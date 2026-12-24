@@ -1,23 +1,25 @@
-//! Offline recovery-key attestation and owner/recovery rotation cutover helpers (`M1`, `R3-ops-2`).
+//! Offline recovery-key attestation and forward-only owner/recovery rotation cutover helpers
+//! (`M1`, `R3-ops-2`, `D-106`).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::bail;
 use serde::Serialize;
 
 use hogman_dag::{
-    AuthorityState, DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey, FRESHNESS_MAX_TTL_SECS,
-    FreshnessAttestation, Gmk, GroupId, HybridKemKeyPair, LogOp, PROTOCOL_VERSION, PenSlugBinding,
-    RecoveryPhrase, RotateOwnerOp, SigAlg, SignedLogEntry, UnsignedLogEntry, compute_key_commit,
-    compute_owner_ek_hash, encrypt_directory, sign_acme_owner_rotate,
-    sign_epoch_freshness_attestation, sign_freshness_attestation, sign_pen_slug_binding, wrap_gmk,
+    AuthorityState, DeviceRecord, DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey,
+    FRESHNESS_MAX_TTL_SECS, FreshnessAttestation, Gmk, GroupId, HybridKemKeyPair,
+    HybridKemPublicKey, LogOp, PROTOCOL_VERSION, PenSlugBinding, RecoveryPhrase, RotateOwnerOp,
+    SigAlg, SignedLogEntry, UnsignedLogEntry, compute_key_commit, compute_owner_ek_hash,
+    encrypt_directory, sign_acme_owner_rotate, sign_epoch_freshness_attestation,
+    sign_freshness_attestation, sign_pen_slug_binding, validate_directory_display_str, wrap_gmk,
 };
 
 use crate::registry_client::{RegistryClient, WrapUpload};
 use crate::state::{
-    ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore, PenLifecycleStatus, ReactivatedDevice,
-    find_reactivated_devices_on_rollback, load_authority_state_from_file_with_pin,
+    ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore, PenClientRecord, PenLifecycleStatus,
+    load_authority_state_from_file_with_pin,
 };
 
 use super::directory::publish_directory_with_state;
@@ -26,14 +28,84 @@ use super::sync_reconstruct::{
     reconstruct_verified_state_for_record,
 };
 use super::{
-    collect_directory_relay_urls, delete_pending_owner_kem_keypair,
-    delete_pending_owner_secret_key, resolve_pen, store_owner_kem_keypair, store_pen_gmk,
-    store_pending_owner_kem_keypair, store_pending_owner_secret_key, unix_now_secs,
+    delete_pending_owner_kem_keypair, delete_pending_owner_secret_key, resolve_pen,
+    store_owner_kem_keypair, store_pen_gmk, store_pending_owner_kem_keypair,
+    store_pending_owner_secret_key, unix_now_secs,
 };
 
-/// Result of executing `RotateOwner` ownership recovery (`hogman recover`), always rotating
-/// both `sk_owner` and `owner_kem` (`owner_dk` / `owner_ek`) with a fresh Layer-0 `owner_ek_hash`
-/// and updated `DirectorySnapshot.owner_ek` (`#4680` §2).
+/// Human-readable device summary reported in `hogman recover` audit output (`D-106`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RecoveryDeviceSummary {
+    pub device_pubkey: Ed25519PublicKey,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_name: Option<String>,
+    pub is_local_device: bool,
+}
+
+/// Device revocation policy for forward-only `RotateOwner` (`hogman recover`, `D-106`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecoveryRevocationPolicy {
+    /// Safe default: revoke EVERY active Layer-0 device except this local device (when active)
+    /// and any explicitly listed `keep_devices`, plus any explicitly listed `extra_revokes`
+    /// (which may also revoke the local device itself).
+    RevokeAllOthers {
+        keep_devices: BTreeSet<Ed25519PublicKey>,
+        extra_revokes: BTreeSet<Ed25519PublicKey>,
+    },
+    /// Surgical revocation (`--keep-all-others`): keep every currently active device except
+    /// those explicitly listed in `revoked_devices`.
+    KeepAllOthers {
+        revoked_devices: BTreeSet<Ed25519PublicKey>,
+    },
+}
+
+impl Default for RecoveryRevocationPolicy {
+    fn default() -> Self {
+        Self::RevokeAllOthers {
+            keep_devices: BTreeSet::new(),
+            extra_revokes: BTreeSet::new(),
+        }
+    }
+}
+
+/// Result of planning forward-only `RotateOwner` ownership recovery (`plan_recover_rotate_owner`)
+/// BEFORE any keygen, signing, registry mutation, or local store/keychain write (`D-106`).
+#[derive(Debug, Clone)]
+pub struct RecoverRotateOwnerPlan {
+    pub group_id: GroupId,
+    pub pen_slug: String,
+    pub previous_owner_epoch: u64,
+    pub new_owner_epoch: u64,
+    pub next_seq: u64,
+    pub next_gmk_epoch: u64,
+    pub cancels_pending_delete: bool,
+    pub unfreezes_equivocation: bool,
+    pub revoked_devices: Vec<Ed25519PublicKey>,
+    pub revoked_device_summaries: Vec<RecoveryDeviceSummary>,
+    pub kept_devices: Vec<Ed25519PublicKey>,
+    pub kept_device_summaries: Vec<RecoveryDeviceSummary>,
+    pub already_revoked_devices: Vec<Ed25519PublicKey>,
+    pub revoked_grants_count: usize,
+    pub stripped_directory_members: usize,
+    pub stripped_directory_shares: usize,
+    pub stripped_share_names: Vec<String>,
+    pub stripped_relay_overrides: bool,
+    pub stripped_relay_urls: Vec<String>,
+    pub local_device_already_revoked: bool,
+    pub local_device_survives: bool,
+    state: AuthorityState,
+    rec: PenClientRecord,
+    revoked_set: BTreeSet<Ed25519PublicKey>,
+    surviving_devices: BTreeMap<Ed25519PublicKey, DeviceRecord>,
+    offline: bool,
+    allow_insecure_http: bool,
+}
+
+/// Result of executing forward-only `RotateOwner` ownership recovery (`hogman recover`), always
+/// rotating both `sk_owner` and `owner_kem` (`owner_dk` / `owner_ek`) with a fresh Layer-0
+/// `owner_ek_hash`, rebuilding a clean `DirectorySnapshot`, and revoking all active `CertGrant`s.
 #[derive(Debug, Clone, Serialize)]
 pub struct RecoverRotateOwnerOutcome {
     pub group_id: GroupId,
@@ -42,44 +114,402 @@ pub struct RecoverRotateOwnerOutcome {
     pub new_owner_epoch: u64,
     pub pk_owner_new: Ed25519PublicKey,
     pub owner_ek_hash_hex: String,
-    pub rollback_to_seq: u64,
     pub entry_seq: u64,
     pub gmk_epoch: u64,
     pub directory_seq: u64,
     pub revoked_devices: Vec<Ed25519PublicKey>,
-    pub reactivated_devices: Vec<ReactivatedDevice>,
+    pub revoked_device_summaries: Vec<RecoveryDeviceSummary>,
+    pub kept_devices: Vec<Ed25519PublicKey>,
+    pub kept_device_summaries: Vec<RecoveryDeviceSummary>,
+    pub already_revoked_devices: Vec<Ed25519PublicKey>,
+    pub revoked_grants_count: usize,
+    pub stripped_directory_members: usize,
+    pub stripped_directory_shares: usize,
+    pub stripped_share_names: Vec<String>,
+    pub stripped_relay_overrides: bool,
+    pub stripped_relay_urls: Vec<String>,
+    pub local_device_already_revoked: bool,
+    pub local_device_survives: bool,
     pub registry_synced: bool,
 }
 
-/// Executes a full `RotateOwner` recovery transition for `pen_slug` using the offline 24-word
-/// [`RecoveryPhrase`]:
-/// - Verifies `derived.pk_recovery() == rec.pk_recovery`
-/// - Reconstructs/verifies live Layer-0 `AuthorityState` (from `authority_log_override`, registry
-///   when `!offline`, or persisted local authority log)
-/// - ALWAYS generates fresh `sk_owner_new` AND fresh `owner_kem_new = HybridKemKeyPair::generate()?`
-/// - Commits `RotateOwnerOp { owner_ek_hash: Some(compute_owner_ek_hash(&owner_ek_new)?), ... }`
-///   and embeds `DirectorySnapshot { owner_ek: Some(owner_ek_new), ... }`
-/// - Rotates local `KeychainSlot::owner_key(group_id)`, `KeychainSlot::owner_kem_key(group_id)`,
-///   and `KeychainSlot::pen_gmk(group_id)` atomically
-/// - When `!offline`, submits `RotateOwner` + wraps for every surviving device to `hogman-registry`
-///   and publishes `SignedDirectorySnapshot` (`dir_seq = 1`) carrying `owner_ek`.
+fn build_device_summary(
+    pk: Ed25519PublicKey,
+    local_device_pubkey: Ed25519PublicKey,
+    prev_dir: Option<&DirectorySnapshot>,
+) -> RecoveryDeviceSummary {
+    let profile = prev_dir.and_then(|d| d.members.get(&pk));
+    RecoveryDeviceSummary {
+        device_pubkey: pk,
+        handle: profile.map(|p| p.handle.clone()),
+        device_name: profile.map(|p| p.device_name.clone()),
+        is_local_device: pk == local_device_pubkey,
+    }
+}
+
+fn resolve_recovery_devices(
+    state: &AuthorityState,
+    local_device_pubkey: Ed25519PublicKey,
+    policy: &RecoveryRevocationPolicy,
+) -> anyhow::Result<(
+    BTreeSet<Ed25519PublicKey>,
+    Vec<Ed25519PublicKey>,
+    Vec<Ed25519PublicKey>,
+)> {
+    let already_revoked: Vec<Ed25519PublicKey> = state.revoked_pubkeys().iter().copied().collect();
+    match policy {
+        RecoveryRevocationPolicy::RevokeAllOthers {
+            keep_devices,
+            extra_revokes,
+        } => {
+            for pk in keep_devices {
+                if extra_revokes.contains(pk) {
+                    bail!(
+                        "device {} cannot be specified in both --keep-device and --revoke",
+                        pk.to_hex()
+                    );
+                }
+                if state.revoked_pubkeys().contains(pk) {
+                    bail!(
+                        "cannot --keep-device {}: device is already permanently revoked in Layer-0 and must re-enroll with a fresh keypair via `hogman open` -> `hogman knock` -> `hogman approve`",
+                        pk.to_hex()
+                    );
+                }
+                if !state.active_devices().contains_key(pk) {
+                    bail!(
+                        "cannot --keep-device {}: device is not an active Layer-0 device",
+                        pk.to_hex()
+                    );
+                }
+            }
+            let mut surviving = keep_devices.clone();
+            if state.active_devices().contains_key(&local_device_pubkey)
+                && !extra_revokes.contains(&local_device_pubkey)
+            {
+                surviving.insert(local_device_pubkey);
+            }
+            let mut revoked = extra_revokes.clone();
+            for &pk in state.active_devices().keys() {
+                if !surviving.contains(&pk) {
+                    revoked.insert(pk);
+                }
+            }
+            Ok((revoked, surviving.into_iter().collect(), already_revoked))
+        }
+        RecoveryRevocationPolicy::KeepAllOthers { revoked_devices } => {
+            let revoked = revoked_devices.clone();
+            let kept = state
+                .active_devices()
+                .keys()
+                .copied()
+                .filter(|pk| !revoked.contains(pk))
+                .collect();
+            Ok((revoked, kept, already_revoked))
+        }
+    }
+}
+
+struct DirectoryCleanupSummary {
+    stripped_members: usize,
+    stripped_share_names: Vec<String>,
+    stripped_relay_urls: Vec<String>,
+}
+
+fn summarize_directory_cleanup(
+    rec: &PenClientRecord,
+    surviving_devices: &BTreeMap<Ed25519PublicKey, DeviceRecord>,
+) -> DirectoryCleanupSummary {
+    let prev_dir = rec.directory.as_ref();
+    let mut stripped_members = 0usize;
+    if let Some(prev) = prev_dir {
+        for (pk, profile) in &prev.members {
+            let keep = surviving_devices.contains_key(pk)
+                && validate_directory_display_str("member.handle", &profile.handle).is_ok()
+                && validate_directory_display_str("member.device_name", &profile.device_name)
+                    .is_ok();
+            if !keep {
+                stripped_members += 1;
+            }
+        }
+    }
+
+    let stripped_share_names: Vec<String> = prev_dir
+        .map(|d| d.shares.keys().cloned().collect())
+        .unwrap_or_default();
+
+    let mut relay_set = BTreeSet::new();
+    let normalize_relay = |raw: &str| -> String {
+        url::Url::parse(raw)
+            .map(|u| u.as_str().trim_end_matches('/').to_owned())
+            .unwrap_or_else(|_| raw.trim_end_matches('/').to_owned())
+    };
+    if let Some(prev) = prev_dir {
+        for url in &prev.allowed_relay_urls {
+            relay_set.insert(normalize_relay(url));
+        }
+    }
+    for url in &rec.owner_signed_relay_urls {
+        relay_set.insert(normalize_relay(url.as_str()));
+    }
+    let stripped_relay_urls: Vec<String> = relay_set.into_iter().collect();
+
+    DirectoryCleanupSummary {
+        stripped_members,
+        stripped_share_names,
+        stripped_relay_urls,
+    }
+}
+
+struct CleanDirectoryBuild {
+    snapshot: DirectorySnapshot,
+    stripped_members: usize,
+    stripped_share_names: Vec<String>,
+    stripped_relay_urls: Vec<String>,
+}
+
+/// Rebuilds a clean [`DirectorySnapshot`] from scratch for `RotateOwner` without trusting
+/// thief-edited directory entries:
+/// - `pen_slug` is always taken from the pinned local `PenClientRecord`
+/// - `members` is strictly filtered to `surviving_devices` only (display-validated)
+/// - `shares` is cleared completely so zero thief-added shares or revoked `CertGrant`s survive
+/// - `allowed_relay_urls` is cleared so zero thief-injected relay overrides survive
+/// - `pen_slug_binding` and `owner_ek` are freshly populated for the new `owner_epoch`.
+fn build_clean_recovery_directory(
+    rec: &PenClientRecord,
+    surviving_devices: &BTreeMap<Ed25519PublicKey, DeviceRecord>,
+    pen_slug_binding: PenSlugBinding,
+    owner_ek_new: HybridKemPublicKey,
+) -> CleanDirectoryBuild {
+    let prev_dir = rec.directory.as_ref();
+    let pen_name = prev_dir
+        .map(|d| d.pen_name.as_str())
+        .filter(|n| !n.is_empty() && validate_directory_display_str("pen_name", n).is_ok())
+        .unwrap_or(&rec.pen_slug)
+        .to_owned();
+
+    let mut members = BTreeMap::new();
+    if let Some(prev) = prev_dir {
+        for (pk, profile) in &prev.members {
+            if surviving_devices.contains_key(pk)
+                && validate_directory_display_str("member.handle", &profile.handle).is_ok()
+                && validate_directory_display_str("member.device_name", &profile.device_name)
+                    .is_ok()
+            {
+                members.insert(*pk, profile.clone());
+            }
+        }
+    }
+
+    let cleanup = summarize_directory_cleanup(rec, surviving_devices);
+
+    let snapshot = DirectorySnapshot {
+        pen_name,
+        pen_slug: rec.pen_slug.clone(),
+        members,
+        shares: BTreeMap::new(),
+        pen_slug_binding: Some(pen_slug_binding),
+        allowed_relay_urls: Vec::new(),
+        owner_ek: Some(owner_ek_new),
+    };
+
+    CleanDirectoryBuild {
+        snapshot,
+        stripped_members: cleanup.stripped_members,
+        stripped_share_names: cleanup.stripped_share_names,
+        stripped_relay_urls: cleanup.stripped_relay_urls,
+    }
+}
+
+/// Plans a forward-only `RotateOwner` recovery transition for `pen_slug` strictly read-only:
+/// performs ZERO keygen, ZERO entry signing, ZERO registry writes, and ZERO local store or
+/// keychain mutations (`D-106`).
 #[allow(clippy::too_many_arguments)]
-pub async fn recover_rotate_owner(
-    store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+pub async fn plan_recover_rotate_owner(
+    store: &ClientStore,
     pen_slug: &str,
     phrase: &RecoveryPhrase,
-    rollback_to_seq: u64,
-    revoked_devices: BTreeSet<Ed25519PublicKey>,
+    policy: RecoveryRevocationPolicy,
     authority_log_override: Option<&Path>,
     offline: bool,
     allow_insecure_http: bool,
-) -> anyhow::Result<RecoverRotateOwnerOutcome> {
+) -> anyhow::Result<RecoverRotateOwnerPlan> {
     let rec = resolve_pen(store, pen_slug)?.clone();
     let derived = phrase.derive_secrets();
     if derived.pk_recovery() != rec.pk_recovery {
         bail!(
             "derived recovery public key does not match pinned pk_recovery for pen '{}'",
+            rec.pen_slug
+        );
+    }
+
+    let state = if let Some(path) = authority_log_override {
+        let st = load_authority_state_from_file_with_pin(
+            path,
+            &rec.genesis_hash,
+            &rec.genesis_pk_owner,
+            rec.min_owner_epoch,
+        )
+        .map_err(|e| map_canonical_cbor_upgrade_error(e.into()))?;
+        rec.verify_authority_state(&st)?;
+        st
+    } else if !offline {
+        let client = RegistryClient::for_state_dir(
+            store.root_dir(),
+            rec.registry_url.clone(),
+            allow_insecure_http,
+        )?;
+        let (stored_entries, _meta) = client
+            .fetch_entries_paginated(derived.sk_recovery(), &rec.group_id, 0)
+            .await?;
+        let pairs = fetch_entry_checkpoint_pairs(
+            &client,
+            derived.sk_recovery(),
+            &rec.group_id,
+            stored_entries,
+        )
+        .await?;
+        reconstruct_verified_state_for_record(&rec, pairs)?
+    } else {
+        let log_path = store.authority_log_path(&rec.group_id);
+        if !log_path.exists() {
+            bail!(
+                "no local authority log found for pen '{}' in --offline mode",
+                rec.pen_slug
+            );
+        }
+        let st = load_authority_state_from_file_with_pin(
+            &log_path,
+            &rec.genesis_hash,
+            &rec.genesis_pk_owner,
+            rec.min_owner_epoch.max(1),
+        )
+        .map_err(|e| map_canonical_cbor_upgrade_error(e.into()))?;
+        rec.verify_authority_state(&st)?;
+        st
+    };
+
+    if derived.pk_recovery() != state.pk_recovery() {
+        bail!(
+            "derived recovery public key does not match active Layer-0 pk_recovery for pen '{}'",
+            rec.pen_slug
+        );
+    }
+
+    let (revoked_set, kept_devices, already_revoked_devices) =
+        resolve_recovery_devices(&state, rec.device_pubkey, &policy)?;
+    let revoked_grants_count = state.active_grants().len();
+
+    let surviving_devices: BTreeMap<Ed25519PublicKey, DeviceRecord> = state
+        .active_devices()
+        .iter()
+        .filter(|(pk, _)| !revoked_set.contains(*pk))
+        .map(|(pk, dev)| (*pk, dev.clone()))
+        .collect();
+
+    let revoked_devices: Vec<Ed25519PublicKey> = revoked_set.iter().copied().collect();
+    let revoked_device_summaries: Vec<RecoveryDeviceSummary> = revoked_devices
+        .iter()
+        .copied()
+        .map(|pk| build_device_summary(pk, rec.device_pubkey, rec.directory.as_ref()))
+        .collect();
+    let kept_device_summaries: Vec<RecoveryDeviceSummary> = kept_devices
+        .iter()
+        .copied()
+        .map(|pk| build_device_summary(pk, rec.device_pubkey, rec.directory.as_ref()))
+        .collect();
+
+    let cleanup = summarize_directory_cleanup(&rec, &surviving_devices);
+    let local_device_already_revoked = state.revoked_pubkeys().contains(&rec.device_pubkey);
+    let local_device_survives = surviving_devices.contains_key(&rec.device_pubkey);
+
+    let previous_owner_epoch = state.owner_epoch();
+    let new_owner_epoch = previous_owner_epoch
+        .checked_add(1)
+        .ok_or_else(|| anyhow::anyhow!("owner_epoch overflow"))?;
+    let next_gmk_epoch = state
+        .gmk_epoch()
+        .checked_add(1)
+        .ok_or_else(|| anyhow::anyhow!("gmk_epoch overflow"))?;
+    let next_seq = state
+        .head_seq()
+        .checked_add(1)
+        .ok_or_else(|| anyhow::anyhow!("head_seq overflow"))?;
+
+    Ok(RecoverRotateOwnerPlan {
+        group_id: rec.group_id,
+        pen_slug: rec.pen_slug.clone(),
+        previous_owner_epoch,
+        new_owner_epoch,
+        next_seq,
+        next_gmk_epoch,
+        cancels_pending_delete: state.is_pending_delete(),
+        unfreezes_equivocation: state.is_frozen(),
+        revoked_devices,
+        revoked_device_summaries,
+        kept_devices,
+        kept_device_summaries,
+        already_revoked_devices,
+        revoked_grants_count,
+        stripped_directory_members: cleanup.stripped_members,
+        stripped_directory_shares: cleanup.stripped_share_names.len(),
+        stripped_share_names: cleanup.stripped_share_names,
+        stripped_relay_overrides: !cleanup.stripped_relay_urls.is_empty(),
+        stripped_relay_urls: cleanup.stripped_relay_urls,
+        local_device_already_revoked,
+        local_device_survives,
+        state,
+        rec,
+        revoked_set,
+        surviving_devices,
+        offline,
+        allow_insecure_http,
+    })
+}
+
+/// Executes a previously previewed [`RecoverRotateOwnerPlan`]: generates fresh `sk_owner_new` and
+/// `owner_kem_new`, signs & submits forward-only `RotateOwner`, rotates local keychain slots,
+/// updates `PenClientRecord` (preserving `Quarantined` status if the local device does not survive),
+/// and publishes a clean rebuilt `DirectorySnapshot`.
+pub async fn execute_recover_rotate_owner(
+    store: &mut ClientStore,
+    keychain: &dyn KeychainStore,
+    phrase: &RecoveryPhrase,
+    plan: RecoverRotateOwnerPlan,
+) -> anyhow::Result<RecoverRotateOwnerOutcome> {
+    let RecoverRotateOwnerPlan {
+        group_id: _,
+        pen_slug: _,
+        previous_owner_epoch: prev_owner_epoch,
+        new_owner_epoch,
+        next_seq: new_seq,
+        next_gmk_epoch,
+        cancels_pending_delete: _,
+        unfreezes_equivocation: _,
+        revoked_devices,
+        revoked_device_summaries,
+        kept_devices,
+        kept_device_summaries,
+        already_revoked_devices,
+        revoked_grants_count,
+        stripped_directory_members: _,
+        stripped_directory_shares: _,
+        stripped_share_names: _,
+        stripped_relay_overrides: _,
+        stripped_relay_urls: _,
+        local_device_already_revoked,
+        local_device_survives,
+        mut state,
+        rec,
+        revoked_set,
+        surviving_devices,
+        offline,
+        allow_insecure_http,
+    } = plan;
+
+    let derived = phrase.derive_secrets();
+    if derived.pk_recovery() != state.pk_recovery() {
+        bail!(
+            "derived recovery public key does not match active Layer-0 pk_recovery for pen '{}'",
             rec.pen_slug
         );
     }
@@ -94,65 +524,8 @@ pub async fn recover_rotate_owner(
         None
     };
 
-    let mut state = if let Some(path) = authority_log_override {
-        let st = load_authority_state_from_file_with_pin(
-            path,
-            &rec.genesis_hash,
-            &rec.genesis_pk_owner,
-            rec.min_owner_epoch,
-        )
-        .map_err(|e| map_canonical_cbor_upgrade_error(e.into()))?;
-        rec.verify_authority_state(&st)?;
-        st
-    } else if let Some(ref client) = client_opt {
-        let (stored_entries, _meta) = client
-            .fetch_entries_paginated(derived.sk_recovery(), &rec.group_id, 0)
-            .await?;
-        let pairs = fetch_entry_checkpoint_pairs(
-            client,
-            derived.sk_recovery(),
-            &rec.group_id,
-            stored_entries,
-        )
-        .await?;
-        reconstruct_verified_state_for_record(&rec, pairs)?
-    } else {
-        store
-            .load_pen_authority_log(&rec.group_id)
-            .map_err(|e| map_canonical_cbor_upgrade_error(e.into()))?
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "no local authority log found for pen '{}' in --offline mode",
-                    rec.pen_slug
-                )
-            })?
-    };
-
-    if derived.pk_recovery() != state.pk_recovery() {
-        bail!(
-            "derived recovery public key does not match active Layer-0 pk_recovery for pen '{}'",
-            rec.pen_slug
-        );
-    }
-
-    let reactivated =
-        find_reactivated_devices_on_rollback(&state, rollback_to_seq, rec.directory.as_ref())?;
-
-    let prev_owner_epoch = state.owner_epoch();
-    let new_owner_epoch = prev_owner_epoch
-        .checked_add(1)
-        .ok_or_else(|| anyhow::anyhow!("owner_epoch overflow"))?;
-    let next_gmk_epoch = state
-        .max_seen_gmk_epoch()
-        .checked_add(1)
-        .ok_or_else(|| anyhow::anyhow!("gmk_epoch overflow"))?;
-    let new_seq = rollback_to_seq
-        .checked_add(1)
-        .ok_or_else(|| anyhow::anyhow!("rollback_to_seq overflow"))?;
-
-    let anchor_hash = state.entry_hash(rollback_to_seq).ok_or_else(|| {
-        anyhow::anyhow!("missing anchor entry hash for rollback_to_seq {rollback_to_seq}")
-    })?;
+    let prev_seq = state.head_seq();
+    let prev_hash = state.head_hash();
 
     // ALWAYS generate fresh `sk_owner_new` AND fresh `owner_kem_new` (`#4680` §2).
     let sk_owner_new = Ed25519SecretKey::generate()?;
@@ -172,27 +545,15 @@ pub async fn recover_rotate_owner(
         &state.pk_recovery(),
     )?;
 
-    let mut dir_snap = rec.directory.clone().unwrap_or_else(|| DirectorySnapshot {
-        pen_name: rec.pen_slug.clone(),
-        pen_slug: rec.pen_slug.clone(),
-        ..Default::default()
-    });
-    if dir_snap.pen_slug.is_empty() {
-        dir_snap.pen_slug = rec.pen_slug.clone();
-    }
-    if dir_snap.pen_name.is_empty() {
-        dir_snap.pen_name = rec.pen_slug.clone();
-    }
-    for dev in &revoked_devices {
-        dir_snap.members.remove(dev);
-    }
-    if dir_snap.allowed_relay_urls.is_empty() && !rec.owner_signed_relay_urls.is_empty() {
-        dir_snap.allowed_relay_urls = collect_directory_relay_urls(&rec.owner_signed_relay_urls)?;
-    }
     let pen_slug_binding =
         sign_pen_slug_binding(&sk_owner_new, rec.group_id, new_owner_epoch, &rec.pen_slug)?;
-    dir_snap.pen_slug_binding = Some(pen_slug_binding.clone());
-    dir_snap.owner_ek = Some(owner_ek_new.clone());
+    let clean_dir = build_clean_recovery_directory(
+        &rec,
+        &surviving_devices,
+        pen_slug_binding.clone(),
+        owner_ek_new,
+    );
+    let dir_snap = clean_dir.snapshot;
 
     let enc_dir = encrypt_directory(
         &new_gmk,
@@ -216,8 +577,8 @@ pub async fn recover_rotate_owner(
         rec.group_id,
         new_owner_epoch,
         state.recovery_epoch(),
-        rollback_to_seq,
-        anchor_hash.0,
+        prev_seq,
+        prev_hash.0,
         now_unix,
     )?;
 
@@ -225,7 +586,7 @@ pub async fn recover_rotate_owner(
         protocol_version: PROTOCOL_VERSION,
         group_id: rec.group_id,
         seq: new_seq,
-        prev_hash: anchor_hash,
+        prev_hash,
         owner_epoch: new_owner_epoch,
         recovery_epoch: state.recovery_epoch(),
         author: derived.pk_recovery(),
@@ -236,8 +597,7 @@ pub async fn recover_rotate_owner(
             new_owner_epoch,
             pk_owner_new,
             pk_owner_new_alg: SigAlg::Ed25519,
-            rollback_to_seq,
-            revoked_device_pubkeys: revoked_devices.clone(),
+            revoked_device_pubkeys: revoked_set,
             gmk_epoch: next_gmk_epoch,
             key_commit,
             recovery_wrap,
@@ -314,12 +674,36 @@ pub async fn recover_rotate_owner(
         updated_rec.gmk_epoch = state.gmk_epoch();
         updated_rec.pk_owner = state.pk_owner();
         updated_rec.pk_recovery = state.pk_recovery();
-        updated_rec.is_host = state.is_host_active(&updated_rec.device_pubkey);
         updated_rec.pen_slug_binding = Some(pen_slug_binding);
         updated_rec.freshness_attestation = Some(post_freshness);
-        updated_rec.status = PenLifecycleStatus::Active;
+        if state
+            .active_devices()
+            .contains_key(&updated_rec.device_pubkey)
+        {
+            updated_rec.status = PenLifecycleStatus::Active;
+            updated_rec.is_host = state.is_host_active(&updated_rec.device_pubkey);
+        } else {
+            let existing_revoked_seq = match &updated_rec.status {
+                PenLifecycleStatus::Quarantined { revoked_at_seq, .. } => *revoked_at_seq,
+                _ => None,
+            };
+            let reason = if local_device_already_revoked {
+                "local device was permanently revoked in Layer-0 prior to RotateOwner; re-enroll a fresh device under the rotated owner key".to_owned()
+            } else {
+                "local device was revoked during RotateOwner; re-enroll a fresh device under the rotated owner key".to_owned()
+            };
+            updated_rec.status = PenLifecycleStatus::Quarantined {
+                reason,
+                revoked_at_seq: Some(existing_revoked_seq.unwrap_or_else(|| state.head_seq())),
+                webview_cache_purged: true,
+            };
+            updated_rec.is_host = false;
+        }
         updated_rec.directory_seq = 0;
         updated_rec.directory = Some(dir_for_store);
+        // Strip any potentially thief-edited relay allowlist overrides before publishing
+        // the clean recovery directory snapshot.
+        updated_rec.owner_signed_relay_urls.clear();
         updated_rec.reset_host_shares_for_new_epoch();
         updated_rec.prune_auto_renew_against_state(&state);
         Ok(())
@@ -337,6 +721,9 @@ pub async fn recover_rotate_owner(
     )
     .await?;
 
+    let stripped_relay_overrides = !clean_dir.stripped_relay_urls.is_empty();
+    let stripped_directory_shares = clean_dir.stripped_share_names.len();
+
     Ok(RecoverRotateOwnerOutcome {
         group_id: rec.group_id,
         pen_slug: rec.pen_slug,
@@ -344,14 +731,50 @@ pub async fn recover_rotate_owner(
         new_owner_epoch,
         pk_owner_new,
         owner_ek_hash_hex: hex::encode(owner_ek_hash_new),
-        rollback_to_seq,
         entry_seq: rotate_entry.body.seq,
         gmk_epoch: next_gmk_epoch,
         directory_seq: pub_out.dir_seq,
-        revoked_devices: revoked_devices.into_iter().collect(),
-        reactivated_devices: reactivated,
+        revoked_devices,
+        revoked_device_summaries,
+        kept_devices,
+        kept_device_summaries,
+        already_revoked_devices,
+        revoked_grants_count,
+        stripped_directory_members: clean_dir.stripped_members,
+        stripped_directory_shares,
+        stripped_share_names: clean_dir.stripped_share_names,
+        stripped_relay_overrides,
+        stripped_relay_urls: clean_dir.stripped_relay_urls,
+        local_device_already_revoked,
+        local_device_survives,
         registry_synced,
     })
+}
+
+/// Plans and executes a full forward-only `RotateOwner` recovery transition for `pen_slug` using
+/// the offline 24-word [`RecoveryPhrase`] (`D-106`).
+#[allow(clippy::too_many_arguments)]
+pub async fn recover_rotate_owner(
+    store: &mut ClientStore,
+    keychain: &dyn KeychainStore,
+    pen_slug: &str,
+    phrase: &RecoveryPhrase,
+    policy: RecoveryRevocationPolicy,
+    authority_log_override: Option<&Path>,
+    offline: bool,
+    allow_insecure_http: bool,
+) -> anyhow::Result<RecoverRotateOwnerOutcome> {
+    let plan = plan_recover_rotate_owner(
+        store,
+        pen_slug,
+        phrase,
+        policy,
+        authority_log_override,
+        offline,
+        allow_insecure_http,
+    )
+    .await?;
+    execute_recover_rotate_owner(store, keychain, phrase, plan).await
 }
 
 /// Mints and self-verifies a 90-day recovery-signed [`FreshnessAttestation`] (`M1`)

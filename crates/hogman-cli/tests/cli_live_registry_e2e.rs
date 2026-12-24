@@ -1027,16 +1027,15 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
     assert_eq!(owner_rec_after_rogue.head_seq, 6);
     assert_eq!(owner_rec_after_rogue.head_hash, seq6_hash);
 
-    // 6. Genuine `RotateOwner` (owner_epoch 1 -> 2, rolling back to seq=3 so RotateOwner is
-    //    seq=4 and post-recovery EmitCheckpoint is seq=5 < pinned head_seq=6!) committed to the
-    //    live registry MUST be accepted cleanly by Charlie's `hogman sync`!
+    // 6. Genuine forward-only `RotateOwner` (owner_epoch 1 -> 2 at seq=7 and post-recovery
+    //    EmitCheckpoint at seq=8) committed to the live registry MUST be accepted cleanly by
+    //    Charlie's `hogman sync`!
     let rec_phrase = RecoveryPhrase::parse(&recovery_phrase_str).unwrap();
     let rec_secrets = rec_phrase.derive_secrets();
     let sk_recovery = rec_secrets.sk_recovery();
     let pk_recovery = rec_secrets.pk_recovery();
     let new_owner_sk = Ed25519SecretKey::generate().unwrap();
     let new_gmk = Gmk::generate().unwrap();
-    let seq3_hash = owner_state_6.entry_hash(3).unwrap();
     let dir_epoch2 = DirectorySnapshot {
         pen_name: "Rollback Pin Pen".to_owned(),
         pen_slug: "rbpen".to_owned(),
@@ -1045,8 +1044,8 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
     let rotate_entry = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id: gid,
-        seq: 4,
-        prev_hash: seq3_hash,
+        seq: 7,
+        prev_hash: seq6_hash,
         owner_epoch: 2,
         recovery_epoch: 1,
         author: pk_recovery,
@@ -1057,7 +1056,6 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
             new_owner_epoch: 2,
             pk_owner_new: new_owner_sk.public_key(),
             pk_owner_new_alg: SigAlg::Ed25519,
-            rollback_to_seq: 3,
             revoked_device_pubkeys: BTreeSet::new(),
             gmk_epoch: 3,
             key_commit: compute_key_commit(&gid, 2, 3, &new_gmk),
@@ -1075,7 +1073,7 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
                 &gid,
                 2,
                 3,
-                4,
+                7,
                 &new_owner_sk.public_key(),
                 &dir_epoch2,
             )
@@ -1091,8 +1089,8 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
                 gid,
                 2,
                 1,
-                3,
-                *owner_state_6.entry_hash(3).unwrap().as_bytes(),
+                6,
+                *seq6_hash.as_bytes(),
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap()
@@ -1106,27 +1104,21 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
     .sign(sk_recovery)
     .unwrap();
 
-    // Build rotated GMK wraps for all 3 devices active at rollback_to_seq=3 (owner, bob, charlie).
+    // Build rotated GMK wraps for all currently active devices (owner and charlie; bob was revoked at seq 6).
     let mut rotate_wraps = Vec::new();
-    for seq in 1..=3u64 {
-        let e = owner_state_6.entry(seq).unwrap();
-        let (dev_pk, dev_ek) = match &e.body.op {
-            LogOp::Genesis(g) => (g.initial_device_pubkey, &g.initial_device_ek),
-            LogOp::AddDevice(a) => (a.device_pubkey, &a.device_ek),
-            other => panic!("unexpected op at seq {seq}: {other:?}"),
-        };
-        let w = wrap_gmk(&new_gmk, dev_ek, &gid, 2, 3, &dev_pk).unwrap();
+    for (&dev_pk, dev_rec) in owner_state_6.active_devices() {
+        let w = wrap_gmk(&new_gmk, &dev_rec.ek, &gid, 2, 3, &dev_pk).unwrap();
         rotate_wraps.push(WrapUpload::from_wrapped_gmk(2, 3, &dev_pk, &w).unwrap());
     }
     let rot_commit = honest_client
         .append_entry(sk_recovery, &gid, &rotate_entry, None, &rotate_wraps)
         .await
         .expect("commit genuine RotateOwner to live registry");
-    assert_eq!(rot_commit.seq, 4);
+    assert_eq!(rot_commit.seq, 7);
     assert_eq!(rot_commit.owner_epoch, 2);
     assert_eq!(rot_commit.gmk_epoch, 3);
 
-    // New owner emits post-recovery EmitCheckpoint at seq=5 (still < Charlie's old head_seq=6!).
+    // New owner emits post-recovery EmitCheckpoint at seq=8.
     let mut post_rot_state = owner_state_6.clone();
     post_rot_state
         .apply_entry(rotate_entry.clone(), None)
@@ -1135,7 +1127,7 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
     let cp_entry = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id: gid,
-        seq: 5,
+        seq: 8,
         prev_hash: post_rot_state.head_hash(),
         owner_epoch: 2,
         recovery_epoch: 1,
@@ -1153,11 +1145,11 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
         .append_entry(&new_owner_sk, &gid, &cp_entry, Some(&cp_blob), &[])
         .await
         .expect("commit post-RotateOwner EmitCheckpoint");
-    assert_eq!(cp_commit.seq, 5);
+    assert_eq!(cp_commit.seq, 8);
     assert_eq!(cp_commit.owner_epoch, 2);
 
     // Charlie (previously pinned at owner_epoch=1, head_seq=6) syncs cleanly into
-    // owner_epoch=2, head_seq=5 (< 6) and unwraps the new epoch-2 GMK!
+    // owner_epoch=2, head_seq=8 and unwraps the new epoch-2 GMK!
     let charlie_sync_rot = run_hogman_json(
         &charlie_dir,
         &[
@@ -1171,14 +1163,14 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
     )
     .await;
     assert_eq!(charlie_sync_rot["owner_epoch"], 2);
-    assert_eq!(charlie_sync_rot["head_seq"], 5);
+    assert_eq!(charlie_sync_rot["head_seq"], 8);
     assert_eq!(charlie_sync_rot["gmk_epoch"], 3);
     assert_eq!(charlie_sync_rot["gmk_unwrap_ok"], true);
     let mut charlie_store_rot = ClientStore::open(charlie_dir.clone()).unwrap();
     let charlie_rec_rot = charlie_store_rot.get_pen(&gid).unwrap();
     assert_eq!(charlie_rec_rot.owner_epoch, 2);
     assert_eq!(charlie_rec_rot.min_owner_epoch, 2);
-    assert_eq!(charlie_rec_rot.head_seq, 5);
+    assert_eq!(charlie_rec_rot.head_seq, 8);
     assert_eq!(charlie_rec_rot.head_hash, cp_entry.entry_hash().unwrap());
     // Persisted post-RotateOwner authority log reloads cleanly from disk!
     let charlie_reloaded = charlie_store_rot
@@ -1186,7 +1178,7 @@ async fn cli_live_registry_rejects_truncated_log_rollback_preserves_registry_url
         .expect("reload post-RotateOwner log from disk")
         .expect("log file present");
     assert_eq!(charlie_reloaded.owner_epoch(), 2);
-    assert_eq!(charlie_reloaded.head_seq(), 5);
+    assert_eq!(charlie_reloaded.head_seq(), 8);
 
     // After advancing to owner_epoch=2, the rogue epoch-1 registry MUST still be rejected!
     let (charlie_downgrade_ok, _, _) = run_hogman(

@@ -57,30 +57,45 @@ impl AclController {
             // fold the `seq <= head_seq` check inside the SINGLE `state.write()` critical
             // section so concurrent streams never race or abort valid trailing entries.
             if skip_existing_or_retired && entry.body.seq <= state.head_seq() {
-                let is_rotate_owner = matches!(entry.body.op, LogOp::RotateOwner(_));
-                let is_duplicate_rotate = is_rotate_owner
-                    && entry.body.owner_epoch == state.owner_epoch()
-                    && entry
-                        .entry_hash()
-                        .ok()
-                        .is_some_and(|h| state.entry_hash(entry.body.seq) == Some(h));
-
-                if !is_rotate_owner || is_duplicate_rotate {
-                    let conflict = state.observe_conflicting_entry(&entry);
-                    let froze_now = !prev_frozen && state.is_frozen();
-                    match conflict {
-                        Ok(EquivocationOutcome::Identical)
-                        | Ok(EquivocationOutcome::IgnoredRetiredEpoch { .. }) => {
-                            return Ok(None);
-                        }
-                        Ok(EquivocationOutcome::Frozen { owner_epoch, seq }) => {
-                            self.frozen.store(state.is_frozen(), Ordering::Release);
-                            self.pending_delete
-                                .store(state.is_pending_delete(), Ordering::Release);
-                            drop(runtime);
+                let conflict = state.observe_conflicting_entry(&entry);
+                let froze_now = !prev_frozen && state.is_frozen();
+                match conflict {
+                    Ok(EquivocationOutcome::Identical)
+                    | Ok(EquivocationOutcome::IgnoredRetiredEpoch { .. }) => {
+                        return Ok(None);
+                    }
+                    Ok(EquivocationOutcome::Frozen { owner_epoch, seq }) => {
+                        self.frozen.store(state.is_frozen(), Ordering::Release);
+                        self.pending_delete
+                            .store(state.is_pending_delete(), Ordering::Release);
+                        drop(runtime);
+                        warn!(
+                            owner_epoch,
+                            seq, "equivocation proven via gossip/push; freezing pen"
+                        );
+                        self.clear_attached_cert_resolver();
+                        self.cancel_all_sessions_and_connections(
+                            HOSTD_CLOSE_CODE_FROZEN,
+                            b"pen frozen due to equivocation",
+                        );
+                        self.state_rev_tx
+                            .send_modify(|rev| *rev = rev.wrapping_add(1));
+                        return Err(HostdError::Dag(DagError::Equivocation {
+                            owner_epoch,
+                            seq,
+                        }));
+                    }
+                    Err(err) => {
+                        let should_cancel =
+                            matches!(err, DagError::Equivocation { .. }) || froze_now;
+                        self.frozen.store(state.is_frozen(), Ordering::Release);
+                        self.pending_delete
+                            .store(state.is_pending_delete(), Ordering::Release);
+                        drop(runtime);
+                        if should_cancel {
                             warn!(
-                                owner_epoch,
-                                seq, "equivocation proven via gossip/push; freezing pen"
+                                %err,
+                                "equivocation detected while inspecting entry; terminating all active peer sessions"
                             );
                             self.clear_attached_cert_resolver();
                             self.cancel_all_sessions_and_connections(
@@ -89,33 +104,8 @@ impl AclController {
                             );
                             self.state_rev_tx
                                 .send_modify(|rev| *rev = rev.wrapping_add(1));
-                            return Err(HostdError::Dag(DagError::Equivocation {
-                                owner_epoch,
-                                seq,
-                            }));
                         }
-                        Err(err) => {
-                            let should_cancel =
-                                matches!(err, DagError::Equivocation { .. }) || froze_now;
-                            self.frozen.store(state.is_frozen(), Ordering::Release);
-                            self.pending_delete
-                                .store(state.is_pending_delete(), Ordering::Release);
-                            drop(runtime);
-                            if should_cancel {
-                                warn!(
-                                    %err,
-                                    "equivocation detected while inspecting entry; terminating all active peer sessions"
-                                );
-                                self.clear_attached_cert_resolver();
-                                self.cancel_all_sessions_and_connections(
-                                    HOSTD_CLOSE_CODE_FROZEN,
-                                    b"pen frozen due to equivocation",
-                                );
-                                self.state_rev_tx
-                                    .send_modify(|rev| *rev = rev.wrapping_add(1));
-                            }
-                            return Err(HostdError::Dag(err));
-                        }
+                        return Err(HostdError::Dag(err));
                     }
                 }
             }
@@ -171,7 +161,7 @@ impl AclController {
                 .collect();
 
             // Peers removed from Root-Pen active devices (RevokeDevice, Relink old key,
-            // RotateOwner rollback, or RaiseAlgFloor).
+            // RotateOwner, SelfRevokeDevice, or RaiseAlgFloor).
             let root_kicked: Vec<Ed25519PublicKey> =
                 prev_active.difference(&post_active).copied().collect();
 
@@ -407,7 +397,7 @@ impl AclController {
     /// Local-first ingestion of a batch of self-verifying Layer-0 entries received via
     /// **direct Owner->`hostd` push** or **peer gossip**.
     ///
-    /// - Entries at `seq > head_seq` or `LogOp::RotateOwner` are applied cleanly.
+    /// - Entries at `seq > head_seq` are applied cleanly.
     /// - Entries at `seq <= head_seq` are checked for equivocation: identical or retired-epoch
     ///   entries are safely skipped; proven active-epoch `pk_owner` equivocation freezes the pen!
     /// - Returns the applied outcomes plus the latest signed [`RevocationAck`].

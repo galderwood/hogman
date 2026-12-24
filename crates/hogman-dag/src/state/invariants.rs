@@ -1,9 +1,9 @@
 use std::collections::BTreeSet;
 
-use super::{AuthorityState, MAX_IN_MEMORY_SNAPSHOTS};
+use super::AuthorityState;
 use crate::crypto::EntryHash;
 use crate::log::{LogOp, SignedLogEntry};
-use crate::{DagError, ROLLBACK_RETENTION_DAYS, Result};
+use crate::{DagError, Result};
 
 impl AuthorityState {
     /// Verifies ALL 8 Gate 5 Quint invariants on the current live state.
@@ -47,13 +47,14 @@ impl AuthorityState {
                 }
             }
         }
-        if !self
-            .active_seqs
-            .iter()
-            .all(|&s| s >= 1 && s <= self.head_seq)
+        if self.active_seqs.len() != self.entries.len()
+            || !self
+                .active_seqs
+                .iter()
+                .all(|&s| s >= 1 && s <= self.head_seq && self.entries.contains_key(&s))
         {
             return Err(DagError::InvalidLog(
-                "Inv1 failed: active_seqs outside 1..=head_seq".to_owned(),
+                "Inv1 failed: active_seqs diverges from live entries".to_owned(),
             ));
         }
         let genesis = self
@@ -93,9 +94,11 @@ impl AuthorityState {
         }
         if self.last_checkpoint_seq != self.checkpoint.as_ref().map(|cp| cp.blob.seq)
             || self.last_checkpoint_hash != self.checkpoint.as_ref().map(|cp| cp.entry_hash)
+            || self.anchor_checkpoint_seq != self.last_checkpoint_seq
         {
             return Err(DagError::InvalidLog(
-                "Inv1 failed: last_checkpoint_seq/hash diverges from active checkpoint".to_owned(),
+                "Inv1 failed: last_checkpoint_seq/hash/anchor diverges from active checkpoint"
+                    .to_owned(),
             ));
         }
         let expected_rot_len = (self.owner_epoch.saturating_sub(1))
@@ -161,9 +164,11 @@ impl AuthorityState {
         }
         if self.frozen
             && (self.frozen_at_head_seq != Some(self.head_seq)
-                || self
-                    .equiv_seq
-                    .is_none_or(|eq| eq <= self.last_owner_rot_seq))
+                || self.equiv_seq.is_none_or(|eq| {
+                    eq <= self.last_owner_rot_seq
+                        || eq > self.head_seq
+                        || self.anchor_checkpoint_seq.is_some_and(|cp| eq < cp)
+                }))
         {
             return Err(DagError::InvalidLog(
                 "Inv1 failed: invalid frozen metadata".to_owned(),
@@ -213,6 +218,7 @@ impl AuthorityState {
             ));
         }
         let mut prev_known_gmk_epoch = 0u64;
+        let mut prev_seq_gmk: Option<u64> = None;
         for (&s, e) in &self.entries {
             if e.body.op.is_gmk_rotate_op() && e.body.op.recovery_wrap_info().is_none() {
                 return Err(DagError::InvalidLog(format!(
@@ -220,6 +226,32 @@ impl AuthorityState {
                 )));
             }
             let cur_gmk = self.entry_gmk_epochs[&s];
+            if s == 1 {
+                if cur_gmk != 1 {
+                    return Err(DagError::InvalidLog(
+                        "Inv2 failed: Genesis gmk_epoch must be 1".to_owned(),
+                    ));
+                }
+            } else if let Some(prev_s) = prev_seq_gmk {
+                let is_contiguous = prev_s.checked_add(1) == Some(s);
+                if e.body.op.is_gmk_rotate_op() {
+                    let min_gmk = prev_known_gmk_epoch.saturating_add(1);
+                    let max_gmk = prev_known_gmk_epoch.saturating_add(s.saturating_sub(prev_s));
+                    if cur_gmk < min_gmk || cur_gmk > max_gmk {
+                        return Err(DagError::InvalidLog(format!(
+                            "Inv2 failed: GMK rotate op at seq {s} has gmk_epoch {cur_gmk} outside {min_gmk}..={max_gmk}"
+                        )));
+                    }
+                } else if is_contiguous && cur_gmk != prev_known_gmk_epoch {
+                    return Err(DagError::InvalidLog(format!(
+                        "Inv2 failed: non-GMK op at contiguous seq {s} changed gmk_epoch"
+                    )));
+                } else if cur_gmk < prev_known_gmk_epoch {
+                    return Err(DagError::InvalidLog(format!(
+                        "Inv2 failed: gmk_epoch regressed at seq {s}"
+                    )));
+                }
+            }
             if matches!(e.body.op, LogOp::RotateRecoveryKey(_))
                 && (e.body.co_signer.is_none()
                     || e.co_signature.is_none()
@@ -233,9 +265,15 @@ impl AuthorityState {
                 )));
             }
             prev_known_gmk_epoch = cur_gmk;
+            prev_seq_gmk = Some(s);
+        }
+        if self.entry_gmk_epochs.get(&self.head_seq) != Some(&self.gmk_epoch) {
+            return Err(DagError::InvalidLog(
+                "Inv2 failed: head_seq gmk_epoch diverges from live gmk_epoch".to_owned(),
+            ));
         }
 
-        // Invariant 3: Theft rollback safety
+        // Invariant 3: Forward-only owner recovery safety
         if self.retired_owner_pks.contains(&self.pk_owner) {
             return Err(DagError::InvalidLog(
                 "Inv3 failed: active pk_owner in retired_owner_pks".to_owned(),
@@ -243,17 +281,22 @@ impl AuthorityState {
         }
         for (&s, e) in &self.entries {
             if let LogOp::RotateOwner(ref ro) = e.body.op {
+                let prev_seq = s.saturating_sub(1);
                 let hash_ok = self
                     .entry_hashes
-                    .get(&ro.rollback_to_seq)
+                    .get(&prev_seq)
                     .is_none_or(|&h| e.body.prev_hash == h);
                 let gmk_ok = self
                     .entry_gmk_epochs
-                    .get(&ro.rollback_to_seq)
-                    .is_none_or(|&g| ro.gmk_epoch > g);
-                if ro.rollback_to_seq.checked_add(1) != Some(s)
+                    .get(&prev_seq)
+                    .is_none_or(|&g| ro.gmk_epoch == g.saturating_add(1));
+                let revoked_ok = ro.revoked_device_pubkeys.iter().all(|dev| {
+                    self.revoked_pubkeys.contains(dev) && !self.active_devices.contains_key(dev)
+                });
+                if s <= 1
                     || !hash_ok
                     || !gmk_ok
+                    || !revoked_ok
                     || !self.active_seqs.contains(&s)
                     || self
                         .entries
@@ -266,44 +309,6 @@ impl AuthorityState {
                 }
             }
         }
-        if self.snapshots.len() > MAX_IN_MEMORY_SNAPSHOTS + 3 {
-            return Err(DagError::InvalidLog(format!(
-                "Inv3 failed: in-memory snapshots ({}) exceeded bound {}",
-                self.snapshots.len(),
-                MAX_IN_MEMORY_SNAPSHOTS + 3
-            )));
-        }
-        if !self.snapshots.contains_key(&self.head_seq) {
-            return Err(DagError::InvalidLog(
-                "Inv3 failed: head_seq missing snapshot".to_owned(),
-            ));
-        }
-        let min_floor = self.last_owner_rot_seq.max(self.last_rec_rot_seq);
-        if self.anchor_checkpoint_seq.is_none_or(|a| min_floor >= a)
-            && !self.snapshots.contains_key(&min_floor)
-        {
-            return Err(DagError::InvalidLog(format!(
-                "Inv3 failed: rollback floor anchor seq {min_floor} missing snapshot"
-            )));
-        }
-        if !self.active_seqs.iter().all(|&s| {
-            s < min_floor || self.snapshots.contains_key(&s) || self.entries.contains_key(&s)
-        }) {
-            return Err(DagError::InvalidLog(
-                "Inv3 failed: active_seqs entry not reconstructible".to_owned(),
-            ));
-        }
-        for (&k, &day) in &self.archived_at_day {
-            if k >= min_floor
-                && self.clock_day.saturating_sub(day) <= ROLLBACK_RETENTION_DAYS
-                && !self.snapshots.contains_key(&k)
-                && !self.entries.contains_key(&k)
-            {
-                return Err(DagError::InvalidLog(format!(
-                    "Inv3 failed: non-expired archived seq {k} not reconstructible"
-                )));
-            }
-        }
         if let Some(ref cp) = self.checkpoint
             && (cp.blob.seq > self.head_seq
                 || cp.blob.owner_epoch > self.owner_epoch
@@ -313,7 +318,6 @@ impl AuthorityState {
                 || cp.blob.freshness_attestation.group_id != self.group_id
                 || cp.blob.freshness_attestation.owner_epoch != cp.blob.owner_epoch
                 || cp.blob.freshness_attestation.recovery_epoch != cp.blob.recovery_epoch
-                || !self.snapshots.contains_key(&cp.blob.seq)
                 || self.entry_hashes.get(&cp.blob.seq) != Some(&cp.entry_hash))
         {
             return Err(DagError::InvalidLog(

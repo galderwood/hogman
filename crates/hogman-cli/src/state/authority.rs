@@ -1,14 +1,14 @@
-//! Layer-0 authority log verification, monotonic intra-epoch prefix pinning (`R8-82-1`),
-//! cold-start spine + checkpoint reconstruction, disk log persistence, and rollback reactivation analysis.
+//! Layer-0 authority log verification, monotonic prefix pinning (`R8-82-1`, `D-106`),
+//! cold-start spine + checkpoint reconstruction, and disk log persistence.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use hogman_dag::{
-    AuthorityState, CanonicalCbor, CheckpointBlob, DirectorySnapshot, Ed25519PublicKey, EntryHash,
+    AuthorityState, CanonicalCbor, CheckpointBlob, Ed25519PublicKey, EntryHash,
     FreshnessAttestation, GroupId, LogOp, SignedLogEntry,
 };
 
@@ -16,112 +16,7 @@ use crate::{CliError, Result};
 
 use super::fs_security::{acquire_state_lock_shared, atomic_write_private};
 use super::storage::{ClientStore, read_persisted_pens};
-use super::types::{PenClientRecord, ReactivatedDevice};
-
-/// Computes the exact set of devices that were revoked after `rollback_to_seq` (via
-/// `RevokeDevice` or `Relink`) and will be **reactivated** by rolling back `state` to
-/// `rollback_to_seq` (`#4322` Low).
-///
-/// Devices revoked at or before `rollback_to_seq` remain revoked and are excluded.
-/// Devices that were both added AND revoked strictly after `rollback_to_seq` were never
-/// active at `rollback_to_seq` and are likewise excluded.
-pub fn find_reactivated_devices_on_rollback(
-    state: &AuthorityState,
-    rollback_to_seq: u64,
-    directory: Option<&DirectorySnapshot>,
-) -> Result<Vec<ReactivatedDevice>> {
-    if rollback_to_seq == 0 || rollback_to_seq > state.head_seq() {
-        return Err(CliError::Config(format!(
-            "rollback_to_seq {rollback_to_seq} out of range 1..={}",
-            state.head_seq()
-        )));
-    }
-    if rollback_to_seq < state.last_owner_rot_seq() || rollback_to_seq < state.last_rec_rot_seq() {
-        return Err(CliError::Config(format!(
-            "rollback_to_seq {rollback_to_seq} cannot cross prior owner/recovery rotation spine (owner={}, recovery={})",
-            state.last_owner_rot_seq(),
-            state.last_rec_rot_seq()
-        )));
-    }
-
-    let mut active_at_target: BTreeSet<Ed25519PublicKey> =
-        state.active_devices().keys().copied().collect();
-    let mut revoked_after: BTreeMap<Ed25519PublicKey, u64> = BTreeMap::new();
-
-    for seq in ((rollback_to_seq + 1)..=state.head_seq()).rev() {
-        let Some(entry) = state.entry(seq) else {
-            return Err(CliError::Config(format!(
-                "missing authority log entry at seq {seq}; cannot compute rollback reactivation list"
-            )));
-        };
-        match &entry.body.op {
-            LogOp::AddDevice(op) => {
-                active_at_target.remove(&op.device_pubkey);
-            }
-            LogOp::RevokeDevice(op) => {
-                active_at_target.insert(op.device_pubkey);
-                revoked_after.entry(op.device_pubkey).or_insert(seq);
-            }
-            LogOp::Relink(op) => {
-                active_at_target.remove(&op.new_device_pubkey);
-                active_at_target.insert(op.old_device_pubkey);
-                revoked_after.entry(op.old_device_pubkey).or_insert(seq);
-            }
-            _ => {}
-        }
-    }
-
-    let mut reactivated = Vec::new();
-    for pk in active_at_target {
-        if state.revoked_pubkeys().contains(&pk)
-            && let Some(&revoked_at_seq) = revoked_after.get(&pk)
-        {
-            let profile = directory.and_then(|d| d.members.get(&pk));
-            reactivated.push(ReactivatedDevice {
-                device_pubkey: pk,
-                revoked_at_seq,
-                handle: profile.map(|p| p.handle.clone()),
-                device_name: profile.map(|p| p.device_name.clone()),
-            });
-        }
-    }
-    reactivated.sort_by_key(|d| (d.revoked_at_seq, d.device_pubkey));
-    Ok(reactivated)
-}
-
-/// Formats a prominent operator warning banner listing every device reactivated by a
-/// `RotateOwner` rollback, reminding the operator to re-revoke any compromised devices.
-pub fn format_reactivated_devices_warning(
-    devices: &[ReactivatedDevice],
-    rollback_to_seq: u64,
-) -> Option<String> {
-    if devices.is_empty() {
-        return None;
-    }
-    let mut out = format!(
-        "WARNING: Rolling back to seq {rollback_to_seq} will REACTIVATE {} previously revoked device(s):\n",
-        devices.len()
-    );
-    for dev in devices {
-        let label = match (&dev.handle, &dev.device_name) {
-            (Some(h), Some(n)) => format!(" ({h} / {n})"),
-            (Some(h), None) => format!(" ({h})"),
-            (None, Some(n)) => format!(" ({n})"),
-            (None, None) => String::new(),
-        };
-        out.push_str(&format!(
-            "  - {}{} [was revoked at seq {}]\n",
-            dev.device_pubkey.to_hex(),
-            label,
-            dev.revoked_at_seq
-        ));
-    }
-    out.push_str(
-        "ACTION REQUIRED: Immediately run `hogman kick --pen <pen> --device <pubkey> --confirm` \
-         for any compromised or untrusted device listed above after recovery completes.",
-    );
-    Some(out)
-}
+use super::types::PenClientRecord;
 
 fn current_unix_secs() -> i64 {
     SystemTime::now()
@@ -190,19 +85,19 @@ impl PenClientRecord {
                 pin_min_wrap
             )));
         }
+        // Monotonic head_seq across ALL epochs (forward-only RotateOwner, D-106).
+        if self.head_seq > 0 && state.head_seq() < self.head_seq {
+            return Err(CliError::Config(format!(
+                "authority log rollback detected: incoming head_seq {} < pinned head_seq {} (incoming owner_epoch={}, pinned owner_epoch={})",
+                state.head_seq(),
+                self.head_seq,
+                state.owner_epoch(),
+                pinned_min_epoch
+            )));
+        }
         // Monotonic intra-epoch prefix pin: within the same owner_epoch, the authority log
-        // MUST NEVER regress in head_seq, revocations, or diverge at the pinned (head_seq,
-        // head_hash, prefix_chain_hash). A verified RotateOwner advances `state.owner_epoch() >
-        // pinned_min_epoch` and is legitimately permitted to roll back head_seq.
+        // MUST NEVER diverge at the pinned (head_seq, head_hash, prefix_chain_hash).
         if self.head_seq > 0 && state.owner_epoch() == pinned_min_epoch {
-            if state.head_seq() < self.head_seq {
-                return Err(CliError::Config(format!(
-                    "authority log rollback detected: incoming head_seq {} < pinned head_seq {} within owner_epoch {}",
-                    state.head_seq(),
-                    self.head_seq,
-                    pinned_min_epoch
-                )));
-            }
             if state.head_seq() == self.head_seq {
                 if state.head_hash() != self.head_hash {
                     return Err(CliError::Config(format!(
@@ -377,14 +272,19 @@ impl PenClientRecord {
                     )));
                 }
             }
+        }
+        // Unconditional monotonic revocation sets across ALL epochs (forward-only RotateOwner, D-106).
+        if self.head_seq > 0 {
             if !self.revoked_pubkeys.is_subset(state.revoked_pubkeys()) {
                 return Err(CliError::Config(format!(
-                    "authority log revoked_pubkeys regressed within owner_epoch {pinned_min_epoch}"
+                    "authority log revoked_pubkeys regressed (incoming owner_epoch={}, pinned owner_epoch={pinned_min_epoch})",
+                    state.owner_epoch()
                 )));
             }
             if !self.revoked_grants.is_subset(state.revoked_grants()) {
                 return Err(CliError::Config(format!(
-                    "authority log revoked_grants regressed within owner_epoch {pinned_min_epoch}"
+                    "authority log revoked_grants regressed (incoming owner_epoch={}, pinned owner_epoch={pinned_min_epoch})",
+                    state.owner_epoch()
                 )));
             }
         }
@@ -902,37 +802,20 @@ pub fn load_authority_state_from_file_with_pin(
         )?)
     };
     if contiguous {
-        let replay_contiguous = || -> Result<AuthorityState> {
-            let mut iter = entries.iter().cloned();
-            let genesis = iter.next().expect("checked non-empty");
-            let mut state = AuthorityState::from_genesis(genesis)?;
-            state.verify_genesis_and_epoch_pin(
-                expected_genesis_hash,
-                expected_genesis_pk_owner,
-                1,
-            )?;
-            for entry in iter {
-                let blob = checkpoints.get(&entry.body.seq).cloned();
-                state.apply_entry(entry, blob)?;
-            }
-            state.verify_genesis_and_epoch_pin(
-                expected_genesis_hash,
-                expected_genesis_pk_owner,
-                effective_min_owner_epoch,
-            )?;
-            Ok(state)
-        };
-        match replay_contiguous() {
-            Ok(state) => Ok(state),
-            Err(CliError::Dag(hogman_dag::DagError::RollbackRejected(_)))
-                if !checkpoints.is_empty() =>
-            {
-                // Active chain after a RotateOwner rollback past a GMK-rotating op may jump
-                // over rolled-back gmk_epochs; reconstruct cleanly via verified spine + checkpoint.
-                reconstruct_from_checkpoint()
-            }
-            Err(err) => Err(err),
+        let mut iter = entries.into_iter();
+        let genesis = iter.next().expect("checked non-empty");
+        let mut state = AuthorityState::from_genesis(genesis)?;
+        state.verify_genesis_and_epoch_pin(expected_genesis_hash, expected_genesis_pk_owner, 1)?;
+        for entry in iter {
+            let blob = checkpoints.get(&entry.body.seq).cloned();
+            state.apply_entry(entry, blob)?;
         }
+        state.verify_genesis_and_epoch_pin(
+            expected_genesis_hash,
+            expected_genesis_pk_owner,
+            effective_min_owner_epoch,
+        )?;
+        Ok(state)
     } else {
         reconstruct_from_checkpoint()
     }

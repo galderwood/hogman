@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use hogman_dag::{
     AuthorityState, CheckpointBlob, DagError, Ed25519PublicKey, EquivocationOutcome, GroupId,
-    LogOp, SigAlg, SignedLogEntry,
+    SigAlg, SignedLogEntry,
 };
 use hogman_net::endpoint::{RevocationAction, RevocationVerifier};
 use hogman_net::transport::{BoxFuture, PenId};
@@ -141,33 +141,32 @@ fn verify_monotonic_replacement(
             candidate.min_wrap_alg()
         ))));
     }
+    if candidate.head_seq() < existing.head_seq() {
+        return Err(MobileError::Dag(DagError::RollbackRejected(format!(
+            "cannot roll back head_seq from {} to {} (existing owner_epoch={}, candidate owner_epoch={})",
+            existing.head_seq(),
+            candidate.head_seq(),
+            existing.owner_epoch(),
+            candidate.owner_epoch()
+        ))));
+    }
+    if !existing
+        .revoked_pubkeys()
+        .is_subset(candidate.revoked_pubkeys())
+    {
+        return Err(MobileError::Dag(DagError::RollbackRejected(
+            "candidate authority state dropped previously revoked device(s)".to_owned(),
+        )));
+    }
+    if !existing
+        .revoked_grants()
+        .is_subset(candidate.revoked_grants())
+    {
+        return Err(MobileError::Dag(DagError::RollbackRejected(
+            "candidate authority state dropped previously revoked CertGrant(s)".to_owned(),
+        )));
+    }
     if candidate.owner_epoch() == existing.owner_epoch() {
-        if !existing
-            .revoked_pubkeys()
-            .is_subset(candidate.revoked_pubkeys())
-        {
-            return Err(MobileError::Dag(DagError::RollbackRejected(
-                "candidate authority state dropped previously revoked device(s) within the same owner_epoch"
-                    .to_owned(),
-            )));
-        }
-        if !existing
-            .revoked_grants()
-            .is_subset(candidate.revoked_grants())
-        {
-            return Err(MobileError::Dag(DagError::RollbackRejected(
-                "candidate authority state dropped previously revoked CertGrant(s) within the same owner_epoch"
-                    .to_owned(),
-            )));
-        }
-        if candidate.head_seq() < existing.head_seq() {
-            return Err(MobileError::Dag(DagError::RollbackRejected(format!(
-                "cannot roll back head_seq from {} to {} within owner_epoch {}",
-                existing.head_seq(),
-                candidate.head_seq(),
-                existing.owner_epoch()
-            ))));
-        }
         if candidate.head_seq() == existing.head_seq() {
             if candidate.head_hash() != existing.head_hash() {
                 return Err(MobileError::Dag(DagError::InvalidLog(
@@ -285,28 +284,19 @@ fn apply_entries_to_staged(
             )));
         }
         if entry.body.seq <= staged.head_seq() {
-            let is_rotate_owner = matches!(entry.body.op, LogOp::RotateOwner(_));
-            let is_duplicate_rotate = is_rotate_owner
-                && entry.body.owner_epoch == staged.owner_epoch()
-                && entry
-                    .entry_hash()
-                    .ok()
-                    .is_some_and(|h| staged.entry_hash(entry.body.seq) == Some(h));
-            if !is_rotate_owner || is_duplicate_rotate {
-                match staged.observe_conflicting_entry(&entry) {
-                    Ok(EquivocationOutcome::Identical)
-                    | Ok(EquivocationOutcome::IgnoredRetiredEpoch { .. }) => continue,
-                    Ok(EquivocationOutcome::Frozen { owner_epoch, seq }) => {
-                        return Ok(Some(DagError::Equivocation { owner_epoch, seq }));
+            match staged.observe_conflicting_entry(&entry) {
+                Ok(EquivocationOutcome::Identical)
+                | Ok(EquivocationOutcome::IgnoredRetiredEpoch { .. }) => continue,
+                Ok(EquivocationOutcome::Frozen { owner_epoch, seq }) => {
+                    return Ok(Some(DagError::Equivocation { owner_epoch, seq }));
+                }
+                Err(err) => {
+                    if matches!(err, DagError::Equivocation { .. })
+                        || (!prev_frozen && staged.is_frozen())
+                    {
+                        return Ok(Some(err));
                     }
-                    Err(err) => {
-                        if matches!(err, DagError::Equivocation { .. })
-                            || (!prev_frozen && staged.is_frozen())
-                        {
-                            return Ok(Some(err));
-                        }
-                        return Err(MobileError::Dag(err));
-                    }
+                    return Err(MobileError::Dag(err));
                 }
             }
         }
@@ -478,12 +468,13 @@ impl RuntimeInner {
                         "Genesis entry hash mismatch against live pen authority state".to_owned(),
                     )));
                 }
-                if staged.state.owner_epoch() > live.owner_epoch() {
-                    true
-                } else if staged.state.owner_epoch() < live.owner_epoch()
+                if staged.state.owner_epoch() < live.owner_epoch()
                     || staged.state.head_seq() < live.head_seq()
                 {
                     false
+                } else if staged.state.owner_epoch() > live.owner_epoch() {
+                    verify_monotonic_replacement(live, &staged.state)?;
+                    true
                 } else {
                     verify_monotonic_replacement(live, &staged.state)?;
                     (staged.state.is_frozen() && !live.is_frozen())

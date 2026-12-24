@@ -181,34 +181,20 @@ pub(super) fn reconstruct_verified_state_for_record(
         Ok(st)
     };
     if contiguous {
-        let replay = || -> anyhow::Result<AuthorityState> {
-            let mut iter = pairs.iter().cloned();
-            let (genesis, _) = iter
-                .next()
-                .ok_or_else(|| anyhow::anyhow!("synced entries list is empty (missing Genesis)"))?;
-            let mut st = AuthorityState::from_genesis(genesis)?;
-            if st.group_id() != rec.group_id {
-                bail!("synced Genesis group_id does not match pinned pen record");
-            }
-            st.verify_genesis_and_epoch_pin(&rec.genesis_hash, &rec.genesis_pk_owner, 1)?;
-            for (entry, blob) in iter {
-                st.apply_entry(entry, blob)?;
-            }
-            rec.verify_authority_state(&st)?;
-            Ok(st)
-        };
-        match replay() {
-            Ok(st) => Ok(st),
-            Err(err)
-                if latest_cp_idx.is_some()
-                    && err.downcast_ref::<hogman_dag::DagError>().is_some_and(|d| {
-                        matches!(d, hogman_dag::DagError::RollbackRejected(_))
-                    }) =>
-            {
-                reconstruct_from_cp(latest_cp_idx.expect("checked Some"))
-            }
-            Err(err) => Err(err),
+        let mut iter = pairs.into_iter();
+        let (genesis, _) = iter
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("synced entries list is empty (missing Genesis)"))?;
+        let mut st = AuthorityState::from_genesis(genesis)?;
+        if st.group_id() != rec.group_id {
+            bail!("synced Genesis group_id does not match pinned pen record");
         }
+        st.verify_genesis_and_epoch_pin(&rec.genesis_hash, &rec.genesis_pk_owner, 1)?;
+        for (entry, blob) in iter {
+            st.apply_entry(entry, blob)?;
+        }
+        rec.verify_authority_state(&st)?;
+        Ok(st)
     } else {
         let cp_idx = latest_cp_idx.ok_or_else(|| {
             anyhow::anyhow!("compacted registry log is missing checkpoint entry/blob")
@@ -250,15 +236,7 @@ fn reconstruct_and_persist_entries(
             .verify_and_load_cold_start_spine(group_id, genesis, &spine, cp_entry, cp_blob, tail)?)
     };
     if contiguous {
-        match store.verify_and_sync_entries(group_id, pairs.clone()) {
-            Ok(st) => Ok(st),
-            Err(crate::CliError::Dag(hogman_dag::DagError::RollbackRejected(_)))
-                if latest_cp_idx.is_some() =>
-            {
-                reconstruct_from_cp(store, latest_cp_idx.expect("checked Some"))
-            }
-            Err(err) => Err(err.into()),
-        }
+        Ok(store.verify_and_sync_entries(group_id, pairs)?)
     } else {
         let cp_idx = latest_cp_idx.ok_or_else(|| {
             anyhow::anyhow!("compacted registry log is missing checkpoint entry/blob")

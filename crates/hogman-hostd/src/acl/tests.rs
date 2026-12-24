@@ -502,7 +502,6 @@ async fn monotonic_min_owner_epoch_persists_and_rejects_downgrade() {
             new_owner_epoch: 2,
             pk_owner_new: owner2_sk.public_key(),
             pk_owner_new_alg: SigAlg::Ed25519,
-            rollback_to_seq: 1,
             revoked_device_pubkeys: BTreeSet::new(),
             gmk_epoch: 2,
             key_commit: compute_key_commit(&group_id, 2, 2, &gmk2),
@@ -1893,7 +1892,6 @@ async fn companion_pin_file_creation_security_checks_and_rebootstrap_guard() {
             new_owner_epoch: 2,
             pk_owner_new: owner2_sk.public_key(),
             pk_owner_new_alg: SigAlg::Ed25519,
-            rollback_to_seq: 1,
             revoked_device_pubkeys: BTreeSet::new(),
             gmk_epoch: 2,
             key_commit: compute_key_commit(&group_id, 2, 2, &gmk2),
@@ -2537,7 +2535,7 @@ fn verify_state_against_pin_enforces_checkpoint_prefix_binding_and_same_epoch_fo
     //    spine carries RotateOwner, so higher owner_epoch succeeds without FreshnessAttestation.
     let new_owner_sk = Ed25519SecretKey::generate().unwrap();
     let new_gmk = Gmk::generate().unwrap();
-    let next_gmk_epoch = state_a.max_seen_gmk_epoch() + 1;
+    let next_gmk_epoch = state_a.gmk_epoch() + 1;
     let rot_seq = state_a.head_seq() + 1;
     let rot = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
@@ -2554,7 +2552,6 @@ fn verify_state_against_pin_enforces_checkpoint_prefix_binding_and_same_epoch_fo
             new_owner_epoch: 2,
             pk_owner_new: new_owner_sk.public_key(),
             pk_owner_new_alg: SigAlg::Ed25519,
-            rollback_to_seq: state_a.head_seq(),
             revoked_device_pubkeys: BTreeSet::new(),
             gmk_epoch: next_gmk_epoch,
             key_commit: compute_key_commit(&group_id, 2, next_gmk_epoch, &new_gmk),
@@ -2712,15 +2709,15 @@ fn security_preaudit_h1_h2_rejects_cross_epoch_freshness_bypass_and_forged_prev_
     );
 
     // --- HIGH #1: Valid owner_epoch=1 attestation with head_seq=10 CANNOT bypass
-    //     a forged owner_epoch=2 compacted checkpoint at seq=6! ---
+    //     a forged owner_epoch=2 compacted checkpoint at seq=15! ---
     let owner2_sk = Ed25519SecretKey::generate().unwrap();
     let gmk2 = Gmk::generate().unwrap();
-    let next_gmk_epoch = ep1_state.max_seen_gmk_epoch() + 1;
+    let next_gmk_epoch = ep1_state.gmk_epoch() + 1;
     let rot_op = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id,
-        seq: 2,
-        prev_hash: genesis_hash,
+        seq: ep1_state.head_seq() + 1,
+        prev_hash: ep1_state.head_hash(),
         owner_epoch: 2,
         recovery_epoch: 1,
         author: rec.pk_recovery,
@@ -2731,7 +2728,6 @@ fn security_preaudit_h1_h2_rejects_cross_epoch_freshness_bypass_and_forged_prev_
             new_owner_epoch: 2,
             pk_owner_new: owner2_sk.public_key(),
             pk_owner_new_alg: SigAlg::Ed25519,
-            rollback_to_seq: 1,
             revoked_device_pubkeys: BTreeSet::new(),
             gmk_epoch: next_gmk_epoch,
             key_commit: compute_key_commit(&group_id, 2, next_gmk_epoch, &gmk2),
@@ -2748,8 +2744,8 @@ fn security_preaudit_h1_h2_rejects_cross_epoch_freshness_bypass_and_forged_prev_
                 &gmk2,
                 &group_id,
                 2,
-                2,
                 next_gmk_epoch,
+                ep1_state.head_seq() + 1,
                 &owner2_sk.public_key(),
                 &DirectorySnapshot::default(),
             )
@@ -2765,8 +2761,8 @@ fn security_preaudit_h1_h2_rejects_cross_epoch_freshness_bypass_and_forged_prev_
                 group_id,
                 2,
                 1,
-                1,
-                *genesis_hash.as_bytes(),
+                ep1_state.head_seq(),
+                *ep1_state.head_hash().as_bytes(),
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap()
@@ -2785,24 +2781,24 @@ fn security_preaudit_h1_h2_rejects_cross_epoch_freshness_bypass_and_forged_prev_
 
     let mut ep2_honest = ep2_base.clone();
     let peer_ep2_honest = Ed25519SecretKey::generate().unwrap();
-    let e3_honest = make_unit_test_add_device(&ep2_honest, &owner2_sk, &gmk2, &peer_ep2_honest);
-    ep2_honest.apply_entry(e3_honest, None).unwrap();
-    let pin_ep2_seq3 = AuthorityPinRecord::from_state(&ep2_honest, 2);
+    let e_honest = make_unit_test_add_device(&ep2_honest, &owner2_sk, &gmk2, &peer_ep2_honest);
+    ep2_honest.apply_entry(e_honest, None).unwrap();
+    let pin_ep2_seq12 = AuthorityPinRecord::from_state(&ep2_honest, 2);
 
-    // Diverged owner_epoch=2 fork compacted at seq=6.
+    // Diverged owner_epoch=2 fork compacted at seq=15.
     let mut ep2_forged = ep2_base.clone();
     for _ in 0..3 {
         let peer = Ed25519SecretKey::generate().unwrap();
         let e = make_unit_test_add_device(&ep2_forged, &owner2_sk, &gmk2, &peer);
         ep2_forged.apply_entry(e, None).unwrap();
     }
-    let forged_cp6_blob = ep2_forged.build_checkpoint_blob().unwrap();
-    assert_eq!(forged_cp6_blob.seq, 6);
-    let forged_cp6_entry = emit_cp(&ep2_forged, &owner2_sk, &forged_cp6_blob);
-    let cold_forged_cp6 = AuthorityState::from_spine_and_checkpoint_with_pin(
+    let forged_cp_blob = ep2_forged.build_checkpoint_blob().unwrap();
+    assert_eq!(forged_cp_blob.seq, 15);
+    let forged_cp_entry = emit_cp(&ep2_forged, &owner2_sk, &forged_cp_blob);
+    let cold_forged_cp = AuthorityState::from_spine_and_checkpoint_with_pin(
         &[genesis, rot_op],
-        Some(&forged_cp6_entry),
-        Some(&forged_cp6_blob),
+        Some(&forged_cp_entry),
+        Some(&forged_cp_blob),
         &genesis_hash,
         &genesis_pk_owner,
         2,
@@ -2811,12 +2807,12 @@ fn security_preaudit_h1_h2_rejects_cross_epoch_freshness_bypass_and_forged_prev_
     .unwrap();
 
     let err_h1 = verify_state_against_pin_with_freshness(
-        &cold_forged_cp6,
-        &pin_ep2_seq3,
+        &cold_forged_cp,
+        &pin_ep2_seq12,
         Some((&att_ep1_seq10, now_unix)),
     )
     .expect_err(
-        "owner_epoch=1 attestation (head_seq=10) MUST NOT bypass owner_epoch=2 checkpoint at seq=6",
+        "owner_epoch=1 attestation (head_seq=10) MUST NOT bypass owner_epoch=2 checkpoint at seq=15",
     );
     assert!(
         err_h1.to_string().contains("owner_epoch"),
@@ -2881,7 +2877,6 @@ async fn b1_b2_hostd_pin_verifies_embedded_freshness_and_rejects_old_epoch_repla
             new_owner_epoch: 2,
             pk_owner_new: owner2_sk.public_key(),
             pk_owner_new_alg: SigAlg::Ed25519,
-            rollback_to_seq: 1,
             revoked_device_pubkeys: BTreeSet::new(),
             gmk_epoch: 2,
             key_commit: compute_key_commit(&group_id, 2, 2, &gmk2),
@@ -3598,7 +3593,7 @@ async fn v022_batch_revoke_device_kicks_all_revoked_peers_in_one_op() {
 
     // Revoke p1 + additional {p2, p3} in ONE batch RevokeDevice op.
     let gmk2 = Gmk::generate().unwrap();
-    let next_gmk_epoch = state.max_seen_gmk_epoch() + 1;
+    let next_gmk_epoch = state.gmk_epoch() + 1;
     let next_seq = state.head_seq() + 1;
     let mut additional = BTreeSet::new();
     additional.insert(p2_pk);

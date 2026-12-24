@@ -2483,7 +2483,6 @@ async fn c5_stale_pen_slug_binding_allows_startup_while_forged_stale_and_future_
             new_owner_epoch: 2,
             pk_owner_new: owner2_sk.public_key(),
             pk_owner_new_alg: SigAlg::Ed25519,
-            rollback_to_seq: 1,
             revoked_device_pubkeys: BTreeSet::new(),
             gmk_epoch: 2,
             key_commit: compute_key_commit(&group_id, 2, 2, &gmk2),

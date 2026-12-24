@@ -16,7 +16,7 @@ use hogman_dag::log::{
     SetDeviceHostOp, SignedLogEntry, UnsignedLogEntry,
 };
 use hogman_dag::recovery::GeneratedRecoveryBundle;
-use hogman_dag::state::{AuthorityState, MAX_IN_MEMORY_SNAPSHOTS};
+use hogman_dag::state::AuthorityState;
 use hogman_dag::{DagError, PROTOCOL_VERSION};
 
 const TEST_NOW_UNIX: i64 = 1_750_000_000;
@@ -184,7 +184,7 @@ impl PenFixture {
 
     fn make_revoke_device(&mut self, dev_pk: Ed25519PublicKey) -> SignedLogEntry {
         let next_gmk = Gmk::generate().unwrap();
-        let next_gmk_epoch = self.state.max_seen_gmk_epoch() + 1;
+        let next_gmk_epoch = self.state.gmk_epoch() + 1;
         let kc = compute_key_commit(
             &self.group_id,
             self.state.owner_epoch(),
@@ -251,13 +251,14 @@ impl PenFixture {
     fn make_rotate_owner_with_gmk(
         &self,
         new_owner_sk: &Ed25519SecretKey,
-        rb_seq: u64,
         gmk_epoch: u64,
         revoked: BTreeSet<Ed25519PublicKey>,
     ) -> (SignedLogEntry, Gmk) {
         let new_owner_epoch = self.state.owner_epoch() + 1;
         let new_owner_pk = new_owner_sk.public_key();
         let new_gmk = Gmk::generate().unwrap();
+        let head_seq = self.state.head_seq();
+        let prev_hash = self.state.head_hash();
         let kc = compute_key_commit(&self.group_id, new_owner_epoch, gmk_epoch, &new_gmk);
         let rec_wrap = wrap_gmk(
             &new_gmk,
@@ -273,16 +274,15 @@ impl PenFixture {
             &self.group_id,
             new_owner_epoch,
             gmk_epoch,
-            rb_seq + 1,
+            head_seq + 1,
             &self.rec_bundle.pk_recovery,
             &DirectorySnapshot::default(),
         )
         .unwrap();
-        let prev_hash = self.state.entry_hash(rb_seq).unwrap();
         let entry = UnsignedLogEntry {
             protocol_version: PROTOCOL_VERSION,
             group_id: self.group_id,
-            seq: rb_seq + 1,
+            seq: head_seq + 1,
             prev_hash,
             owner_epoch: new_owner_epoch,
             recovery_epoch: self.state.recovery_epoch(),
@@ -294,7 +294,6 @@ impl PenFixture {
                 new_owner_epoch,
                 pk_owner_new: new_owner_pk,
                 pk_owner_new_alg: SigAlg::Ed25519,
-                rollback_to_seq: rb_seq,
                 revoked_device_pubkeys: revoked,
                 gmk_epoch,
                 key_commit: kc,
@@ -311,7 +310,7 @@ impl PenFixture {
                     self.group_id,
                     new_owner_epoch,
                     self.state.recovery_epoch(),
-                    rb_seq,
+                    head_seq,
                     *prev_hash.as_bytes(),
                     TEST_NOW_UNIX,
                 )
@@ -325,9 +324,8 @@ impl PenFixture {
     }
 }
 
-/// CORE-1: Replaying an active chain where `RotateOwner` rolled back a GMK-rotating op
-/// (`[Genesis(gmk=1), AddDevice(d2), RotateOwner(ep=2, rb=2, seq=3, gmk=3)]`) MUST succeed,
-/// while `op.gmk_epoch <= max_seen_gmk_epoch` MUST still fail closed with `RollbackRejected`.
+/// CORE-1 (D-106): Forward-only `RotateOwner` strictly requires `gmk_epoch == current + 1`,
+/// replays cleanly from genesis, and rejects both non-monotonic (`<= current`) and gapped (`> current + 1`) values.
 #[test]
 fn core1_rotate_owner_active_chain_replay_and_monotonicity() {
     let mut fx = PenFixture::new();
@@ -335,50 +333,48 @@ fn core1_rotate_owner_active_chain_replay_and_monotonicity() {
     let e2 = fx.make_add_device(&d2, false);
     fx.state.apply_entry(e2.clone(), None).unwrap();
 
-    // Thief revokes honest d2 at seq 3, bumping max_seen_gmk_epoch to 2.
+    // Thief revokes d2 at seq 3, bumping gmk_epoch to 2.
     let e3_thief_revoke = fx.make_revoke_device(d2.pk);
-    fx.state.apply_entry(e3_thief_revoke, None).unwrap();
-    assert_eq!(fx.state.max_seen_gmk_epoch(), 2);
+    fx.state.apply_entry(e3_thief_revoke.clone(), None).unwrap();
+    assert_eq!(fx.state.gmk_epoch(), 2);
 
-    // Owner recovery rolls back to seq 2 with gmk_epoch = 3 (> max_seen_gmk_epoch = 2).
+    // Owner recovery appends forward at seq 4 with strictly gmk_epoch = 3 (current + 1).
     let own2_sk = Ed25519SecretKey::generate().unwrap();
-    let (e3_rotate, _gmk3) = fx.make_rotate_owner_with_gmk(&own2_sk, 2, 3, BTreeSet::new());
-    fx.state.apply_entry(e3_rotate.clone(), None).unwrap();
+    let (e4_rotate, _gmk3) = fx.make_rotate_owner_with_gmk(&own2_sk, 3, BTreeSet::new());
+    fx.state.apply_entry(e4_rotate.clone(), None).unwrap();
     fx.state.check_invariants().unwrap();
+    assert_eq!(fx.state.head_seq(), 4);
     assert_eq!(fx.state.gmk_epoch(), 3);
-    assert_eq!(fx.state.max_seen_gmk_epoch(), 3);
 
-    // Active-chain replay on a fresh device (or post-30d-GC registry reload) sees only:
-    // [Genesis(gmk=1), AddDevice(d2), RotateOwner(ep=2, rb=2, seq=3, gmk=3)].
+    // Full active-chain replay from genesis matches bit-for-bit!
     let mut replayed = AuthorityState::from_genesis(fx.genesis.clone()).unwrap();
     replayed.apply_entry(e2, None).unwrap();
+    replayed.apply_entry(e3_thief_revoke, None).unwrap();
     replayed
-        .apply_entry(e3_rotate, None)
-        .expect("CORE-1: active-chain replay of RotateOwner jumping over rolled-back gmk_epoch must succeed");
+        .apply_entry(e4_rotate, None)
+        .expect("CORE-1: forward-only RotateOwner replay must succeed");
     replayed.check_invariants().unwrap();
-    assert_eq!(replayed.head_seq(), 3);
+    assert_eq!(replayed.head_seq(), 4);
     assert_eq!(replayed.owner_epoch(), 2);
     assert_eq!(replayed.gmk_epoch(), 3);
-    assert_eq!(replayed.max_seen_gmk_epoch(), 3);
 
-    // Non-monotonic gmk_epoch (<= max_seen_gmk_epoch) MUST still be rejected!
+    // Non-monotonic (<= current) and skipped (> current + 1) gmk_epoch MUST fail closed!
     let own3_sk = Ed25519SecretKey::generate().unwrap();
-    for bad_gmk in [0u64, 1, 2, 3] {
-        let (bad_ro, _) = fx.make_rotate_owner_with_gmk(&own3_sk, 3, bad_gmk, BTreeSet::new());
+    for bad_gmk in [0u64, 1, 2, 3, 5] {
+        let (bad_ro, _) = fx.make_rotate_owner_with_gmk(&own3_sk, bad_gmk, BTreeSet::new());
         let err = fx
             .state
             .apply_entry(bad_ro, None)
-            .expect_err("non-monotonic gmk_epoch must fail");
+            .expect_err("invalid gmk_epoch must fail");
         assert!(
-            matches!(err, DagError::RollbackRejected(_)),
-            "expected RollbackRejected for gmk_epoch={bad_gmk}, got {err:?}"
+            matches!(err, DagError::RollbackRejected(_) | DagError::InvalidLog(_)),
+            "expected RollbackRejected/InvalidLog for gmk_epoch={bad_gmk}, got {err:?}"
         );
     }
 }
 
-/// CORE-4: Cold-started Node B whose anchor checkpoint compacted a GMK rotation must use
-/// `cp.blob.key_commit` (not seq-1 `Genesis` `KC_1`) when reconstructing evicted snapshots
-/// containing subsequent `EmitCheckpoint` entries, staying 100% in consensus with full-history Node A.
+/// CORE-4 (D-106): Cold-started Node B whose anchor checkpoint compacted a GMK rotation stays
+/// 100% in consensus with full-history Node A across subsequent checkpoints and forward-only `RotateOwner`.
 #[test]
 fn core4_cold_start_key_commit_reconstruction_node_a_vs_node_b() {
     let mut node_a = PenFixture::new();
@@ -391,7 +387,7 @@ fn core4_cold_start_key_commit_reconstruction_node_a_vs_node_b() {
     node_a.state.apply_entry(e3, None).unwrap();
     assert_eq!(node_a.state.gmk_epoch(), 2);
 
-    // seq 4: EmitCheckpoint (cp4) compacting the seq-3 GMK rotation.
+    // seq 4: EmitCheckpoint (cp4) immediately compacting seqs 2..=3.
     let (e4_cp, cp4_blob) = node_a.make_checkpoint();
     assert_eq!(e4_cp.body.seq, 4);
     assert_eq!(cp4_blob.gmk_epoch, 2);
@@ -413,15 +409,13 @@ fn core4_cold_start_key_commit_reconstruction_node_a_vs_node_b() {
         &[],
     )
     .expect("cold-start Node B from ([seq1], cp4)");
+    assert_eq!(node_a.state.active_seqs(), node_b.active_seqs());
 
-    // Apply 68 non-GMK ops (seqs 5..=72) to BOTH Node A and Node B, including an
-    // EmitCheckpoint at seq 6 (hashed with KC_2) and a later EmitCheckpoint at seq 72
-    // so seqs 5, 6, and 7 are all evicted from the 64-entry hot snapshot cache while
-    // cp4 (Node B's anchor checkpoint) remains pinned!
+    // Apply 68 non-GMK ops (seqs 5..=72) to BOTH Node A and Node B, including EmitCheckpoints
+    // at seq 6 and seq 72 (each immediately compacting older non-spine entries).
     let mut is_host = true;
     for step in 0..68 {
         if step == 1 || step == 67 {
-            // seq 6 and seq 72: EmitCheckpoint whose CheckpointBlob commits to KC_2.
             let (cp_entry, cp_blob) = node_a.make_checkpoint();
             node_a
                 .state
@@ -437,22 +431,20 @@ fn core4_cold_start_key_commit_reconstruction_node_a_vs_node_b() {
     }
     assert_eq!(node_a.state.head_seq(), 72);
     assert_eq!(node_b.head_seq(), 72);
-    assert!(!node_a.state.has_snapshot(6));
-    assert!(!node_b.has_snapshot(6));
-    assert!(!node_a.state.has_snapshot(7));
-    assert!(!node_b.has_snapshot(7));
+    assert_eq!(node_a.state.active_seqs(), node_b.active_seqs());
+    assert!(!node_a.state.active_seqs().contains(&6));
+    assert!(!node_b.active_seqs().contains(&6));
 
-    // RotateOwner(ep=2, rb=7, seq=8): BOTH Node A and Node B must reconstruct seq 7
-    // (replaying EmitCheckpoint at seq 6 with KC_2) and accept identically!
+    // Forward-only RotateOwner(ep=2, gmk=3) at seq 73 succeeds identically on Node A and Node B!
     let own2_sk = Ed25519SecretKey::generate().unwrap();
-    let (ro_entry, _) = node_a.make_rotate_owner_with_gmk(&own2_sk, 7, 3, BTreeSet::new());
+    let (ro_entry, _) = node_a.make_rotate_owner_with_gmk(&own2_sk, 3, BTreeSet::new());
     node_a
         .state
         .apply_entry(ro_entry.clone(), None)
-        .expect("Node A must accept RotateOwner(rb=7)");
+        .expect("Node A must accept forward-only RotateOwner");
     node_b
         .apply_entry(ro_entry, None)
-        .expect("CORE-4: cold-started Node B must also accept RotateOwner(rb=7) with KC_2");
+        .expect("CORE-4: cold-started Node B must also accept forward-only RotateOwner");
 
     node_a.state.check_invariants().unwrap();
     node_b.check_invariants().unwrap();
@@ -460,6 +452,7 @@ fn core4_cold_start_key_commit_reconstruction_node_a_vs_node_b() {
     assert_eq!(node_a.state.head_hash(), node_b.head_hash());
     assert_eq!(node_a.state.key_commit(), node_b.key_commit());
     assert_eq!(node_a.state.prefix_chain_hash(), node_b.prefix_chain_hash());
+    assert_eq!(node_a.state.active_seqs(), node_b.active_seqs());
 }
 
 /// CORE-5: `EncryptedDirectory` enforces a deterministic upper cap (`256 KiB` ciphertext)
@@ -569,11 +562,10 @@ fn core5_encrypted_directory_enforces_max_ciphertext_cap() {
     );
 }
 
-/// CORE-8 (Case 1): 6-entry multi-epoch sequence where `cp5` evicts earlier-epoch `cp2`
-/// (`2 < min_floor=3`), then `RotateOwner(ep=3, rb=4)` restores `cp2` as active checkpoint.
-/// `state.check_invariants()` MUST pass (`cp2` re-pinned in `self.snapshots`).
+/// CORE-8 (Case 1, D-106): Multi-epoch sequence with immediate compaction and forward-only
+/// `RotateOwner` preserves the latest checkpoint intact and matches cold-start reconstruction.
 #[test]
-fn core8_multi_epoch_rotate_owner_repins_evicted_checkpoint() {
+fn core8_multi_epoch_rotate_owner_preserves_anchor_checkpoint_and_compaction() {
     let mut fx = PenFixture::new();
 
     // seq 2: cp2 (owner_epoch=1)
@@ -581,48 +573,63 @@ fn core8_multi_epoch_rotate_owner_repins_evicted_checkpoint() {
     assert_eq!(e2_cp.body.seq, 2);
     fx.state.apply_entry(e2_cp, Some(cp2_blob)).unwrap();
 
-    // seq 3: RotateOwner(ep=2, rb=2, seq=3) -> min_floor = 3, active_cp = cp2 (seq 2).
+    // seq 3: RotateOwner(ep=2) -> preserves cp2 (seq 2).
     let own2_sk = Ed25519SecretKey::generate().unwrap();
-    let (e3_ro, gmk2) = fx.make_rotate_owner_with_gmk(&own2_sk, 2, 2, BTreeSet::new());
-    fx.state.apply_entry(e3_ro, None).unwrap();
+    let (e3_ro, gmk2) = fx.make_rotate_owner_with_gmk(&own2_sk, 2, BTreeSet::new());
+    fx.state.apply_entry(e3_ro.clone(), None).unwrap();
     fx.owner_sk = own2_sk;
     fx.gmk = gmk2;
+    assert_eq!(fx.state.last_checkpoint_seq(), Some(2));
     fx.state.check_invariants().unwrap();
 
-    // seq 4: AddDevice(d2) in owner_epoch=2 (still anchored on cp2).
+    // seq 4: AddDevice(d2) in owner_epoch=2.
     let d2 = TestDevice::new();
     let e4_add = fx.make_add_device(&d2, false);
     assert_eq!(e4_add.body.seq, 4);
     fx.state.apply_entry(e4_add, None).unwrap();
 
-    // seq 5: cp5 (owner_epoch=2) -> active_cp switches to 5, evicting seq 2 (< min_floor=3)!
+    // seq 5: cp5 (owner_epoch=2) -> immediately compacts seq 2 and seq 4, preserving spine {1, 3} + cp5!
     let (e5_cp, cp5_blob) = fx.make_checkpoint();
     assert_eq!(e5_cp.body.seq, 5);
-    fx.state.apply_entry(e5_cp, Some(cp5_blob)).unwrap();
-    assert!(!fx.state.has_snapshot(2));
+    fx.state
+        .apply_entry(e5_cp.clone(), Some(cp5_blob.clone()))
+        .unwrap();
+    assert!(!fx.state.active_seqs().contains(&2));
+    assert!(!fx.state.active_seqs().contains(&4));
+    assert_eq!(fx.state.active_seqs(), &BTreeSet::from([1, 3, 5]));
     fx.state.check_invariants().unwrap();
 
-    // seq 5: RotateOwner(ep=3, rb=4, seq=5) rolls back cp5 and restores cp2!
+    // seq 6: Forward-only RotateOwner(ep=3) preserves cp5 as active checkpoint!
     let own3_sk = Ed25519SecretKey::generate().unwrap();
-    let (e5_ro, _gmk3) = fx.make_rotate_owner_with_gmk(&own3_sk, 4, 3, BTreeSet::new());
-    fx.state.apply_entry(e5_ro, None).unwrap();
+    let (e6_ro, _gmk3) = fx.make_rotate_owner_with_gmk(&own3_sk, 3, BTreeSet::new());
+    fx.state.apply_entry(e6_ro.clone(), None).unwrap();
 
-    assert_eq!(fx.state.last_checkpoint_seq(), Some(2));
-    assert!(
-        fx.state.has_snapshot(2),
-        "CORE-8: restored active checkpoint cp2 must be re-pinned in snapshots"
-    );
+    assert_eq!(fx.state.head_seq(), 6);
+    assert_eq!(fx.state.last_checkpoint_seq(), Some(5));
+    assert_eq!(fx.state.active_seqs(), &BTreeSet::from([1, 3, 5, 6]));
     fx.state
         .check_invariants()
-        .expect("CORE-8: check_invariants must pass after multi-epoch RotateOwner restoring cp2");
+        .expect("CORE-8: check_invariants must pass after multi-epoch forward-only RotateOwner");
+
+    let cold = AuthorityState::from_spine_and_checkpoint_with_pin(
+        &[fx.genesis.clone(), e3_ro],
+        Some(&e5_cp),
+        Some(&cp5_blob),
+        &fx.state.genesis_hash(),
+        &fx.state.genesis_pk_owner(),
+        3,
+        &[(e6_ro, None)],
+    )
+    .expect("cold-start with post-checkpoint RotateOwner tail must match");
+    assert_eq!(cold.head_hash(), fx.state.head_hash());
+    assert_eq!(cold.active_seqs(), fx.state.active_seqs());
+    assert_eq!(cold.last_checkpoint_seq(), Some(5));
 }
 
-/// CORE-8 (Case 2): 71-entry single-epoch eviction sequence where `cp71` evicts `cp2`
-/// beyond `MAX_IN_MEMORY_SNAPSHOTS`, then `RotateOwner(ep=2, rb=3, seq=4)` restores `cp2`.
-/// Re-pinning MUST succeed even though `owner_epoch`/`pk_owner`/`key_rotations`/`freshness`
-/// advance to epoch 2, and `state.check_invariants()` MUST pass.
+/// CORE-8 (Case 2, D-106): 71-entry single-epoch compaction immediately clears all pre-checkpoint
+/// non-spine entries and forward-only `RotateOwner` appends cleanly at seq 72.
 #[test]
-fn core8_single_epoch_71_entry_eviction_rotate_owner_repins_checkpoint() {
+fn core8_single_epoch_71_entry_compaction_and_forward_rotate_owner() {
     let mut fx = PenFixture::new();
 
     // seq 2: cp2 (owner_epoch=1)
@@ -630,41 +637,38 @@ fn core8_single_epoch_71_entry_eviction_rotate_owner_repins_checkpoint() {
     assert_eq!(e2_cp.body.seq, 2);
     fx.state.apply_entry(e2_cp, Some(cp2_blob)).unwrap();
 
-    // seqs 3..=70: 68 non-checkpoint ops (> MAX_IN_MEMORY_SNAPSHOTS = 64).
+    // seqs 3..=70: 68 non-checkpoint ops.
     let mut is_host = true;
-    for _ in 0..(MAX_IN_MEMORY_SNAPSHOTS + 4) {
+    for _ in 0..68 {
         let toggle = fx.make_set_device_host(fx.d1.pk, is_host);
         is_host = !is_host;
         fx.state.apply_entry(toggle, None).unwrap();
     }
     assert_eq!(fx.state.head_seq(), 70);
 
-    // seq 71: cp71 -> switches active_cp from 2 to 71 and evicts seq 2 from snapshots!
+    // seq 71: cp71 -> immediately compacts seqs 2..=70!
     let (e71_cp, cp71_blob) = fx.make_checkpoint();
     assert_eq!(e71_cp.body.seq, 71);
     fx.state.apply_entry(e71_cp, Some(cp71_blob)).unwrap();
-    assert!(!fx.state.has_snapshot(2));
-    assert!(!fx.state.has_snapshot(3));
+    assert_eq!(fx.state.active_seqs(), &BTreeSet::from([1, 71]));
     fx.state.check_invariants().unwrap();
 
-    // RotateOwner(ep=2, rb=3, seq=4): rolls back cp71 and restores cp2!
+    // seq 72: forward-only RotateOwner(ep=2) preserves cp71!
     let own2_sk = Ed25519SecretKey::generate().unwrap();
-    let (e4_ro, _) = fx.make_rotate_owner_with_gmk(&own2_sk, 3, 2, BTreeSet::new());
-    fx.state.apply_entry(e4_ro, None).unwrap();
+    let (e72_ro, _) = fx.make_rotate_owner_with_gmk(&own2_sk, 2, BTreeSet::new());
+    fx.state.apply_entry(e72_ro, None).unwrap();
 
-    assert_eq!(fx.state.last_checkpoint_seq(), Some(2));
-    assert!(
-        fx.state.has_snapshot(2),
-        "CORE-8: restored active checkpoint cp2 must be re-pinned in snapshots after 71-entry eviction"
-    );
+    assert_eq!(fx.state.head_seq(), 72);
+    assert_eq!(fx.state.last_checkpoint_seq(), Some(71));
+    assert_eq!(fx.state.active_seqs(), &BTreeSet::from([1, 71, 72]));
     fx.state
         .check_invariants()
-        .expect("CORE-8: check_invariants must pass after single-epoch 71-entry eviction rollback");
+        .expect("CORE-8: check_invariants must pass after 71-entry compaction + RotateOwner");
 }
 
-/// CORE-4 (companion case): Cold-started Node B ALSO tracks a newer GMK rotation occurring
-/// AFTER the anchor checkpoint `cp4` (e.g., `RevokeDevice` at seq 5 -> `KC_3`, `cp6` -> `KC_3`,
-/// then 66+ non-GMK ops evicting seqs 5-7, then `RotateOwner(ep=2, rb=7, seq=8)`).
+/// CORE-4 (companion case, D-106): Cold-started Node B ALSO tracks a newer GMK rotation occurring
+/// AFTER the anchor checkpoint `cp5` and stays bit-for-bit identical with Node A through `cp73`
+/// and forward-only `RotateOwner`.
 #[test]
 fn core4_cold_start_key_commit_tracks_post_anchor_gmk_rotation() {
     let mut node_a = PenFixture::new();
@@ -677,7 +681,7 @@ fn core4_cold_start_key_commit_tracks_post_anchor_gmk_rotation() {
     // seq 4: RevokeDevice(d2) -> KC_2, gmk_epoch=2.
     let e4 = node_a.make_revoke_device(d2.pk);
     node_a.state.apply_entry(e4, None).unwrap();
-    // seq 5: cp5 compacting seq 4 (KC_2).
+    // seq 5: cp5 compacting seq 2..=4 (KC_2).
     let (e5_cp, cp5_blob) = node_a.make_checkpoint();
     node_a
         .state
@@ -702,7 +706,7 @@ fn core4_cold_start_key_commit_tracks_post_anchor_gmk_rotation() {
     node_a.state.apply_entry(e6_rev.clone(), None).unwrap();
     node_b.apply_entry(e6_rev, None).unwrap();
 
-    // seq 7: cp7 (hashed with KC_3), seq 8: toggle, ..., seq 73: cp73 (evicts seqs 6, 7, 8).
+    // seq 7: cp7 (hashed with KC_3), seq 8..=72: toggles, seq 73: cp73 (compacts seqs 6..=72).
     let mut is_host = true;
     for step in 0..67 {
         if step == 0 || step == 66 {
@@ -719,18 +723,19 @@ fn core4_cold_start_key_commit_tracks_post_anchor_gmk_rotation() {
             node_b.apply_entry(toggle, None).unwrap();
         }
     }
-    assert!(!node_b.has_snapshot(7));
-    assert!(!node_b.has_snapshot(8));
+    assert_eq!(node_a.state.active_seqs(), &BTreeSet::from([1, 73]));
+    assert_eq!(node_b.active_seqs(), &BTreeSet::from([1, 73]));
 
     let own2_sk = Ed25519SecretKey::generate().unwrap();
-    let (ro_entry, _) = node_a.make_rotate_owner_with_gmk(&own2_sk, 8, 4, BTreeSet::new());
+    let (ro_entry, _) = node_a.make_rotate_owner_with_gmk(&own2_sk, 4, BTreeSet::new());
     node_a.state.apply_entry(ro_entry.clone(), None).unwrap();
     node_b
         .apply_entry(ro_entry, None)
-        .expect("cold-started Node B must use post-anchor KC_3 when newer than anchor cp5");
+        .expect("cold-started Node B must match Node A on forward-only RotateOwner");
     node_a.state.check_invariants().unwrap();
     node_b.check_invariants().unwrap();
     assert_eq!(node_a.state.head_hash(), node_b.head_hash());
+    assert_eq!(node_a.state.key_commit(), node_b.key_commit());
 }
 
 /// CL-4: Canonical reserved pen slugs, tier slug validation, and admission voucher primitives

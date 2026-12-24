@@ -63,18 +63,6 @@ pub fn validate_control_plane_url(label: &str, url: &Url, allow_insecure_http: b
     }
 }
 
-/// Device that was revoked after `rollback_to_seq` and is therefore reactivated when
-/// executing a `RotateOwner(rollback_to_seq)` recovery rollback (`#4322` Low).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReactivatedDevice {
-    pub device_pubkey: Ed25519PublicKey,
-    pub revoked_at_seq: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub handle: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub device_name: Option<String>,
-}
-
 /// Mandatory OS Keychain persistence policy for Hogman V2 secret material.
 ///
 /// Mirrors the platform security contract required by Blueprint Section 4.1.3:

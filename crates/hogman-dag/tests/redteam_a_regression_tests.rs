@@ -1,6 +1,6 @@
 //! Regression tests for Red Team A findings in `hogman-dag`:
 //! - A-H1: `CertGrant.issuer_pubkey` tracking, CheckpointBlob round-trip, and revocation enforcement
-//! - A-C2: `AuthorityState::from_spine_and_checkpoint` cold-start reconstruction after 30d GC
+//! - A-C2: `AuthorityState::from_spine_and_checkpoint` cold-start reconstruction after checkpoint compaction
 //! - A-M1: Complete algorithm support enforcement across all ops (cannot brick V2.0 pen)
 //! - A-M2: Canonical ordering & uniqueness on `CheckpointBlob` and `DirectorySnapshot`
 //! - A-L1: CBOR parser recursion limit prevents stack overflow on deeply nested input
@@ -239,7 +239,7 @@ impl PenHarness {
         target: Ed25519PublicKey,
     ) -> SignedLogEntry {
         let new_gmk = Gmk::generate().unwrap();
-        let new_gmk_epoch = self.state.max_seen_gmk_epoch() + 1;
+        let new_gmk_epoch = self.state.gmk_epoch() + 1;
         let kc = compute_key_commit(
             &self.group_id,
             self.state.owner_epoch(),
@@ -355,10 +355,10 @@ fn redteam_a_h1_cert_grant_issuer_pubkey_enforced_and_persisted() {
         )
         .expect("grant active");
 
-    // RotateOwner pinning at current head invalidates grants issued by retired pk_owner!
+    // Forward-only RotateOwner unconditionally revokes grants issued by retired pk_owner!
     let own2_sk = Ed25519SecretKey::generate().unwrap();
     let new_gmk = Gmk::generate().unwrap();
-    let new_gmk_epoch = fx.state.max_seen_gmk_epoch() + 1;
+    let new_gmk_epoch = fx.state.gmk_epoch() + 1;
     let kc = compute_key_commit(&fx.group_id, 2, new_gmk_epoch, &new_gmk);
     let rec_wrap = wrap_gmk(
         &new_gmk,
@@ -394,7 +394,6 @@ fn redteam_a_h1_cert_grant_issuer_pubkey_enforced_and_persisted() {
             new_owner_epoch: 2,
             pk_owner_new: own2_sk.public_key(),
             pk_owner_new_alg: SigAlg::Ed25519,
-            rollback_to_seq: fx.state.head_seq(),
             revoked_device_pubkeys: BTreeSet::new(),
             gmk_epoch: new_gmk_epoch,
             key_commit: kc,
@@ -484,7 +483,7 @@ fn redteam_a_c2_cold_start_from_spine_and_checkpoint_after_gc() {
     let rot_rec_seq = fx.state.head_seq() + 1;
     let rec2 = GeneratedRecoveryBundle::generate(&fx.group_id, 2, WrapAlg::X25519MlKem768).unwrap();
     let gmk2 = Gmk::generate().unwrap();
-    let gmk_ep2 = fx.state.max_seen_gmk_epoch() + 1;
+    let gmk_ep2 = fx.state.gmk_epoch() + 1;
     let kc2 = compute_key_commit(&fx.group_id, 1, gmk_ep2, &gmk2);
     let rec2_wrap = wrap_gmk(
         &gmk2,
@@ -562,11 +561,11 @@ fn redteam_a_c2_cold_start_from_spine_and_checkpoint_after_gc() {
     fx.state.apply_entry(e7, None).unwrap();
 
     // SPINE OP RotateOwner (signed by rec2, installs own2, revokes d3!)
-    let rb_seq = fx.state.head_seq();
-    let rot_own_seq = rb_seq + 1;
+    let head_before_ro = fx.state.head_seq();
+    let rot_own_seq = head_before_ro + 1;
     let own2_sk = Ed25519SecretKey::generate().unwrap();
     let gmk3 = Gmk::generate().unwrap();
-    let gmk_ep3 = fx.state.max_seen_gmk_epoch() + 1;
+    let gmk_ep3 = fx.state.gmk_epoch() + 1;
     let kc3 = compute_key_commit(&fx.group_id, 2, gmk_ep3, &gmk3);
     let rec3_wrap = wrap_gmk(
         &gmk3,
@@ -604,7 +603,6 @@ fn redteam_a_c2_cold_start_from_spine_and_checkpoint_after_gc() {
             new_owner_epoch: 2,
             pk_owner_new: own2_sk.public_key(),
             pk_owner_new_alg: SigAlg::Ed25519,
-            rollback_to_seq: rb_seq,
             revoked_device_pubkeys: rev_d3,
             gmk_epoch: gmk_ep3,
             key_commit: kc3,
@@ -621,7 +619,7 @@ fn redteam_a_c2_cold_start_from_spine_and_checkpoint_after_gc() {
                 fx.group_id,
                 2,
                 2,
-                rb_seq,
+                head_before_ro,
                 *fx.state.head_hash().as_bytes(),
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -666,7 +664,6 @@ fn redteam_a_c2_cold_start_from_spine_and_checkpoint_after_gc() {
 
     // seq 12: EmitCheckpoint
     let (e10_cp, cp10_blob) = fx.make_checkpoint(&own2_sk);
-    let cp_seq = e10_cp.body.seq;
     fx.state
         .apply_entry(e10_cp.clone(), Some(cp10_blob.clone()))
         .unwrap();
@@ -680,7 +677,7 @@ fn redteam_a_c2_cold_start_from_spine_and_checkpoint_after_gc() {
     let genesis_hash = fx.state.genesis_hash();
     let genesis_pk_owner = fx.state.genesis_pk_owner();
     let full_spine = vec![fx.genesis.clone(), e6_rot_rec.clone(), e8_rot_own.clone()];
-    // Simulate >30d GC: reconstruct strictly from Genesis + spine [seq 6, seq 8] + checkpoint + tail!
+    // Reconstruct strictly from Genesis + spine [seq 6, seq 8] + checkpoint + tail after compaction.
     let mut cold = AuthorityState::from_spine_and_checkpoint_with_pin(
         &full_spine,
         Some(&e10_cp),
@@ -704,15 +701,16 @@ fn redteam_a_c2_cold_start_from_spine_and_checkpoint_after_gc() {
     assert_eq!(cold.ek_recovery(), fx.state.ek_recovery());
     assert_eq!(cold.enc_dk_recovery(), fx.state.enc_dk_recovery());
     assert_eq!(cold.gmk_epoch(), fx.state.gmk_epoch());
-    assert_eq!(cold.max_seen_gmk_epoch(), fx.state.max_seen_gmk_epoch());
     assert_eq!(cold.key_commit(), fx.state.key_commit());
     assert_eq!(cold.active_devices(), fx.state.active_devices());
     assert_eq!(cold.revoked_pubkeys(), fx.state.revoked_pubkeys());
     assert_eq!(cold.active_grants(), fx.state.active_grants());
     assert_eq!(cold.revoked_grants(), fx.state.revoked_grants());
+    assert!(!cold.active_grants().contains_key(&g1));
+    assert!(cold.revoked_grants().contains(&g1));
     assert_eq!(
-        cold.active_grants()[&g1].issuer_pubkey,
-        fx.owner_sk.public_key()
+        cold.active_grants()[&g2].issuer_pubkey,
+        own2_sk.public_key()
     );
     let _ = admin;
 
@@ -773,10 +771,12 @@ fn redteam_a_c2_cold_start_from_spine_and_checkpoint_after_gc() {
     )
     .expect("verify ns1 owner rotate sig");
 
-    // Subsequent RotateOwner rolling back to checkpoint MUST succeed on cold-started state!
+    // Subsequent forward-only RotateOwner MUST succeed on cold-started state!
     let own3_sk = Ed25519SecretKey::generate().unwrap();
     let gmk4 = Gmk::generate().unwrap();
-    let gmk_ep4 = cold.max_seen_gmk_epoch() + 1;
+    let gmk_ep4 = cold.gmk_epoch() + 1;
+    let cold_head_seq = cold.head_seq();
+    let cold_head_hash = cold.head_hash();
     let kc4 = compute_key_commit(&fx.group_id, 3, gmk_ep4, &gmk4);
     let rec4_wrap = wrap_gmk(
         &gmk4,
@@ -792,16 +792,16 @@ fn redteam_a_c2_cold_start_from_spine_and_checkpoint_after_gc() {
         &fx.group_id,
         3,
         gmk_ep4,
-        cp_seq + 1,
+        cold_head_seq + 1,
         &rec2.pk_recovery,
         &DirectorySnapshot::default(),
     )
     .unwrap();
-    let rb_to_cp10 = UnsignedLogEntry {
+    let forward_ro = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id: fx.group_id,
-        seq: cp_seq + 1,
-        prev_hash: cold.entry_hash(cp_seq).unwrap(),
+        seq: cold_head_seq + 1,
+        prev_hash: cold_head_hash,
         owner_epoch: 3,
         recovery_epoch: 2,
         author: rec2.pk_recovery,
@@ -812,7 +812,6 @@ fn redteam_a_c2_cold_start_from_spine_and_checkpoint_after_gc() {
             new_owner_epoch: 3,
             pk_owner_new: own3_sk.public_key(),
             pk_owner_new_alg: SigAlg::Ed25519,
-            rollback_to_seq: cp_seq,
             revoked_device_pubkeys: BTreeSet::new(),
             gmk_epoch: gmk_ep4,
             key_commit: kc4,
@@ -829,8 +828,8 @@ fn redteam_a_c2_cold_start_from_spine_and_checkpoint_after_gc() {
                 fx.group_id,
                 3,
                 2,
-                cp_seq,
-                *cold.entry_hash(cp_seq).unwrap().as_bytes(),
+                cold_head_seq,
+                *cold_head_hash.as_bytes(),
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap()
@@ -843,8 +842,10 @@ fn redteam_a_c2_cold_start_from_spine_and_checkpoint_after_gc() {
     }
     .sign(&rec2.sk_recovery)
     .unwrap();
-    cold.apply_entry(rb_to_cp10, None)
-        .expect("RotateOwner rollback to anchor checkpoint must succeed");
+    cold.apply_entry(forward_ro, None)
+        .expect("forward-only RotateOwner on cold-started state must succeed");
+    assert!(cold.active_grants().is_empty());
+    assert!(cold.revoked_grants().contains(&g2));
     cold.check_invariants().unwrap();
 
     // Negative tests:
@@ -1181,7 +1182,6 @@ fn redteam_a_m1_alg_support_checked_on_all_ops_and_cannot_brick_v2_pen() {
             new_owner_epoch: 2,
             pk_owner_new: own2_sk.public_key(),
             pk_owner_new_alg: SigAlg::HybridEd25519MlDsa65,
-            rollback_to_seq: 2,
             revoked_device_pubkeys: BTreeSet::new(),
             gmk_epoch: 2,
             key_commit: kc_ro,
@@ -1356,8 +1356,8 @@ fn redteam_a_m2_canonical_uniqueness_checkpoint_and_directory() {
         blob
     );
 
-    // Reverse every array field (15, 16, 20, 21) -> MUST reject!
-    for field_key in [15u64, 16, 20, 21] {
+    // Reverse every sorted array field (14, 15, 16, 17) -> MUST reject!
+    for field_key in [14u64, 15, 16, 17] {
         let mut val = blob.to_cbor_value().unwrap();
         if let Value::Map(ref mut entries) = val {
             for (k, v) in entries.iter_mut() {

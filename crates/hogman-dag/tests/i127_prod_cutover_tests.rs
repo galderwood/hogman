@@ -209,7 +209,7 @@ impl TestPen {
         let new_owner_sk = Ed25519SecretKey::generate().unwrap();
         let new_owner_pk = new_owner_sk.public_key();
         let next_owner_epoch = self.state.owner_epoch() + 1;
-        let next_gmk_epoch = self.state.max_seen_gmk_epoch() + 1;
+        let next_gmk_epoch = self.state.gmk_epoch() + 1;
         let next_gmk = Gmk::generate().unwrap();
         let kc = compute_key_commit(&self.group_id, next_owner_epoch, next_gmk_epoch, &next_gmk);
         let rec_wrap = wrap_gmk(
@@ -256,7 +256,6 @@ impl TestPen {
                 new_owner_epoch: next_owner_epoch,
                 pk_owner_new: new_owner_pk,
                 pk_owner_new_alg: SigAlg::Ed25519,
-                rollback_to_seq: self.state.head_seq(),
                 revoked_device_pubkeys: BTreeSet::new(),
                 gmk_epoch: next_gmk_epoch,
                 key_commit: kc,
@@ -288,7 +287,7 @@ impl TestPen {
             WrapAlg::X25519MlKem768,
         )
         .unwrap();
-        let next_gmk_epoch = self.state.max_seen_gmk_epoch() + 1;
+        let next_gmk_epoch = self.state.gmk_epoch() + 1;
         let next_gmk = Gmk::generate().unwrap();
         let kc = compute_key_commit(
             &self.group_id,
@@ -1386,7 +1385,7 @@ fn b1_b2_embedded_freshness_strict_epoch_replay_missing_fields_and_day91_pinned(
         "AcmeGrantProofBundle missing freshness_attestation MUST fail closed"
     );
 
-    // CheckpointBlob carries mandatory freshness_attestation; omitting key 32 or swapping an
+    // CheckpointBlob carries mandatory freshness_attestation; omitting key 27 or swapping an
     // old-epoch attestation into a cold-start checkpoint MUST fail closed!
     let (cp_entry, cp_blob) = pen.emit_checkpoint();
     assert_eq!(cp_blob.freshness_attestation.owner_epoch, 2);
@@ -1394,11 +1393,11 @@ fn b1_b2_embedded_freshness_strict_epoch_replay_missing_fields_and_day91_pinned(
 
     let mut cp_val = cp_blob.to_cbor_value().unwrap();
     if let ciborium::Value::Map(ref mut entries) = cp_val {
-        entries.retain(|(k, _)| *k != ciborium::Value::Integer(32.into()));
+        entries.retain(|(k, _)| *k != ciborium::Value::Integer(27.into()));
     }
     assert!(
         CheckpointBlob::from_cbor_value(&cp_val).is_err(),
-        "CheckpointBlob missing CBOR key 32 (freshness_attestation) MUST fail closed"
+        "CheckpointBlob missing CBOR key 27 (freshness_attestation) MUST fail closed"
     );
 
     let mut stale_att_blob = cp_blob.clone();

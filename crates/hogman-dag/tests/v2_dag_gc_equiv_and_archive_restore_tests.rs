@@ -1,28 +1,31 @@
-//! Regression tests for:
-//! - `BUG-C` (`I-148`, P0): expired compacted seq equivocation (before and after
-//!   `gc_expired_archive()`), plus unrecoverable spine / pre-`RotateRecoveryKey`
-//!   equivocation, must never freeze and permanently brick the pen, while still-retained
-//!   compacted seq equivocations freeze and recover cleanly via `RotateOwner`.
-//! - `BUG-A`: `AuthorityState::restore_archived_at_day` preserves exact 30-day compaction
-//!   retention across cold-start reload without allowing mutation of active/unknown seqs.
-//! - Multi-GC + `MAX_IN_MEMORY_SNAPSHOTS` eviction reconstructibility.
+//! Regression tests for D-106 Forward-Only `RotateOwner` and Immediate Checkpoint Compaction:
+//! - Immediate checkpoint compaction prunes all non-spine entries `< cp_seq` on `EmitCheckpoint`
+//!   while retaining spine ops (`Genesis`, `RotateOwner`, `RotateRecoveryKey`) and matching
+//!   `AuthorityState::from_spine_and_checkpoint_with_pin` bit-for-bit.
+//! - Compacted-prefix equivocation conflicts never freeze or brick the pen.
+//! - Active-tail equivocation freezes cleanly and forward-only `RotateOwner` always unfreezes.
+//! - Thief checkpoint spam + equivocation freeze AND thief checkpoint spam + `DeletePen`
+//!   pending-delete can NEVER block `RotateOwner`.
+//! - `RotateOwner` unconditionally revokes ALL active `CertGrant`s and enforces strictly
+//!   monotonic `head_seq`, `owner_epoch`, `gmk_epoch`, `revoked_pubkeys`, and `revoked_grants`.
 
 use std::collections::BTreeSet;
 
 use hogman_dag::acme_proof::{
-    sign_acme_owner_rotate, sign_acme_recovery_rotate, sign_epoch_freshness_attestation,
+    sign_acme_owner_rotate, sign_acme_recovery_rotate, sign_acme_root_grant,
+    sign_epoch_freshness_attestation,
 };
 use hogman_dag::crypto::{
-    DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey, EntryHash, Gmk, GroupId,
+    DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey, EntryHash, Gmk, GrantId, GroupId,
     HybridKemKeyPair, SigAlg, WrapAlg, compute_key_commit, encrypt_directory, sign_device_pop,
     wrap_gmk,
 };
 use hogman_dag::log::{
-    AddDeviceOp, EmitCheckpointOp, GenesisOp, LogOp, RevokeDeviceOp, RotateOwnerOp,
-    RotateRecoveryKeyOp, SetDeviceHostOp, SignedLogEntry, UnsignedLogEntry,
+    AddDeviceOp, DeletePenOp, EmitCheckpointOp, GenesisOp, IssueCertGrantOp, LogOp, RevokeDeviceOp,
+    RotateOwnerOp, RotateRecoveryKeyOp, SignedLogEntry, UnsignedLogEntry,
 };
 use hogman_dag::recovery::GeneratedRecoveryBundle;
-use hogman_dag::state::{AuthorityState, EquivocationOutcome, MAX_IN_MEMORY_SNAPSHOTS};
+use hogman_dag::state::{AuthorityState, EquivocationOutcome};
 use hogman_dag::{DagError, PROTOCOL_VERSION};
 
 const TEST_NOW_UNIX: i64 = 1_750_000_000;
@@ -44,6 +47,7 @@ impl TestDevice {
 
 struct PenFixture {
     group_id: GroupId,
+    genesis: SignedLogEntry,
     owner_sk: Ed25519SecretKey,
     rec_bundle: GeneratedRecoveryBundle,
     d1: TestDevice,
@@ -106,7 +110,7 @@ impl PenFixture {
                 initial_device_key_alg: SigAlg::Ed25519,
                 initial_device_ek: d1_ek,
                 initial_device_pop: d1_pop,
-                initial_device_is_host: false,
+                initial_device_is_host: true,
                 initial_device_wrap: d1_wrap,
                 recovery_wrap: rec_wrap,
                 key_commit: kc,
@@ -125,9 +129,10 @@ impl PenFixture {
         .sign(&owner_sk)
         .unwrap();
 
-        let state = AuthorityState::from_genesis(genesis).unwrap();
+        let state = AuthorityState::from_genesis(genesis.clone()).unwrap();
         Self {
             group_id,
+            genesis,
             owner_sk,
             rec_bundle,
             d1,
@@ -183,7 +188,7 @@ impl PenFixture {
 
     fn revoke_device(&mut self, dev_pk: Ed25519PublicKey) -> SignedLogEntry {
         let next_gmk = Gmk::generate().unwrap();
-        let next_gmk_epoch = self.state.max_seen_gmk_epoch() + 1;
+        let next_gmk_epoch = self.state.gmk_epoch() + 1;
         let kc = compute_key_commit(
             &self.group_id,
             self.state.owner_epoch(),
@@ -225,12 +230,33 @@ impl PenFixture {
         entry
     }
 
-    fn set_device_host(&mut self, dev_pk: Ed25519PublicKey, is_host: bool) -> SignedLogEntry {
+    fn issue_grant(&mut self, host_pk: Ed25519PublicKey, grant_id: GrantId) -> SignedLogEntry {
+        let expires = TEST_NOW_UNIX + 90 * 86_400;
         let entry = self.sign_next(
             None,
-            LogOp::SetDeviceHost(SetDeviceHostOp {
-                device_pubkey: dev_pk,
-                is_host,
+            LogOp::IssueCertGrant(IssueCertGrantOp {
+                grant_id,
+                host_pubkey: host_pk,
+                expires_at_unix: expires,
+                ns1_grant_sig: sign_acme_root_grant(
+                    &self.owner_sk,
+                    &self.group_id,
+                    self.state.owner_epoch(),
+                    &grant_id,
+                    &host_pk,
+                    expires,
+                ),
+            }),
+        );
+        self.state.apply_entry(entry.clone(), None).unwrap();
+        entry
+    }
+
+    fn delete_pen(&mut self) -> SignedLogEntry {
+        let entry = self.sign_next(
+            None,
+            LogOp::DeletePen(DeletePenOp {
+                requested_at_unix: TEST_NOW_UNIX as u64,
             }),
         );
         self.state.apply_entry(entry.clone(), None).unwrap();
@@ -251,45 +277,45 @@ impl PenFixture {
         (entry, blob)
     }
 
-    fn make_rotate_owner_for_state(
+    fn make_rotate_owner(
         &self,
-        state: &AuthorityState,
         new_owner_sk: &Ed25519SecretKey,
-        rb_seq: u64,
         revoked: BTreeSet<Ed25519PublicKey>,
     ) -> (SignedLogEntry, Gmk) {
-        let new_owner_epoch = state.owner_epoch() + 1;
+        let new_owner_epoch = self.state.owner_epoch() + 1;
         let new_owner_pk = new_owner_sk.public_key();
-        let gmk_epoch = state.max_seen_gmk_epoch() + 1;
+        let gmk_epoch = self.state.gmk_epoch() + 1;
         let new_gmk = Gmk::generate().unwrap();
         let kc = compute_key_commit(&self.group_id, new_owner_epoch, gmk_epoch, &new_gmk);
         let rec_wrap = wrap_gmk(
             &new_gmk,
-            state.ek_recovery(),
+            self.state.ek_recovery(),
             &self.group_id,
             new_owner_epoch,
             gmk_epoch,
             &self.rec_bundle.pk_recovery,
         )
         .unwrap();
+        let prev_seq = self.state.head_seq();
+        let prev_hash = self.state.head_hash();
+        let new_seq = prev_seq + 1;
         let dir = encrypt_directory(
             &new_gmk,
             &self.group_id,
             new_owner_epoch,
             gmk_epoch,
-            rb_seq + 1,
+            new_seq,
             &self.rec_bundle.pk_recovery,
             &DirectorySnapshot::default(),
         )
         .unwrap();
-        let prev_hash = state.entry_hash(rb_seq).unwrap();
         let entry = UnsignedLogEntry {
             protocol_version: PROTOCOL_VERSION,
             group_id: self.group_id,
-            seq: rb_seq + 1,
+            seq: new_seq,
             prev_hash,
             owner_epoch: new_owner_epoch,
-            recovery_epoch: state.recovery_epoch(),
+            recovery_epoch: self.state.recovery_epoch(),
             author: self.rec_bundle.pk_recovery,
             co_signer: None,
             sig_alg: SigAlg::Ed25519,
@@ -298,7 +324,6 @@ impl PenFixture {
                 new_owner_epoch,
                 pk_owner_new: new_owner_pk,
                 pk_owner_new_alg: SigAlg::Ed25519,
-                rollback_to_seq: rb_seq,
                 revoked_device_pubkeys: revoked,
                 gmk_epoch,
                 key_commit: kc,
@@ -314,8 +339,8 @@ impl PenFixture {
                     &self.rec_bundle.sk_recovery,
                     self.group_id,
                     new_owner_epoch,
-                    state.recovery_epoch(),
-                    rb_seq,
+                    self.state.recovery_epoch(),
+                    prev_seq,
                     *prev_hash.as_bytes(),
                     TEST_NOW_UNIX,
                 )
@@ -328,25 +353,19 @@ impl PenFixture {
         (entry, new_gmk)
     }
 
-    fn make_rotate_owner(
-        &self,
-        new_owner_sk: &Ed25519SecretKey,
-        rb_seq: u64,
+    fn apply_rotate_owner(
+        &mut self,
         revoked: BTreeSet<Ed25519PublicKey>,
-    ) -> (SignedLogEntry, Gmk) {
-        self.make_rotate_owner_for_state(&self.state, new_owner_sk, rb_seq, revoked)
-    }
-
-    fn apply_rotate_owner(&mut self, rb_seq: u64) -> Ed25519SecretKey {
+    ) -> (Ed25519SecretKey, SignedLogEntry) {
         let new_owner_sk = Ed25519SecretKey::generate().unwrap();
-        let (entry, new_gmk) = self.make_rotate_owner(&new_owner_sk, rb_seq, BTreeSet::new());
-        self.state.apply_entry(entry, None).unwrap();
+        let (entry, new_gmk) = self.make_rotate_owner(&new_owner_sk, revoked);
+        self.state.apply_entry(entry.clone(), None).unwrap();
         self.owner_sk = new_owner_sk.clone();
         self.gmk = new_gmk;
-        new_owner_sk
+        (new_owner_sk, entry)
     }
 
-    fn apply_rotate_recovery_key(&mut self) {
+    fn apply_rotate_recovery_key(&mut self) -> SignedLogEntry {
         let new_rec_epoch = self.state.recovery_epoch() + 1;
         let rec2 = GeneratedRecoveryBundle::generate(
             &self.group_id,
@@ -355,7 +374,7 @@ impl PenFixture {
         )
         .unwrap();
         let gmk2 = Gmk::generate().unwrap();
-        let gmk_epoch = self.state.max_seen_gmk_epoch() + 1;
+        let gmk_epoch = self.state.gmk_epoch() + 1;
         let kc2 = compute_key_commit(&self.group_id, self.state.owner_epoch(), gmk_epoch, &gmk2);
         let rec2_wrap = wrap_gmk(
             &gmk2,
@@ -421,9 +440,10 @@ impl PenFixture {
         }
         .co_sign(&self.owner_sk, &self.rec_bundle.sk_recovery)
         .unwrap();
-        self.state.apply_entry(entry, None).unwrap();
+        self.state.apply_entry(entry.clone(), None).unwrap();
         self.rec_bundle = rec2;
         self.gmk = gmk2;
+        entry
     }
 
     fn make_conflicting_owner_entry(&self, seq: u64, prev_hash: EntryHash) -> SignedLogEntry {
@@ -447,452 +467,263 @@ impl PenFixture {
     }
 }
 
-fn build_bug_c_base_pen() -> (PenFixture, EntryHash) {
+/// Immediate checkpoint compaction: `EmitCheckpoint` immediately deletes every non-spine entry
+/// `< cp_seq` from live state, keeps all spine ops (`Genesis`, `RotateOwner`, `RotateRecoveryKey`),
+/// and matches `AuthorityState::from_spine_and_checkpoint_with_pin` bit-for-bit!
+#[test]
+fn immediate_checkpoint_compaction_matches_cold_start_bit_for_bit() {
     let mut fx = PenFixture::new();
     let d2 = TestDevice::new();
     let d3 = TestDevice::new();
-    // seq 2: AddDevice(d2)
-    fx.add_device(&d2, false);
-    // seq 3: EmitCheckpoint(cp1)
-    fx.emit_checkpoint();
-    // seq 4: RotateOwner(ep=2, rb=3, seq=4)
-    fx.apply_rotate_owner(3);
-    let seq4_hash = fx.state.entry_hash(4).unwrap();
-    // seq 5: AddDevice(d3)
-    fx.add_device(&d3, false);
-    // seq 6: EmitCheckpoint(cp2) — compacts seq 3 (cp1) and seq 5 (AddDevice(d3))
-    fx.emit_checkpoint();
-    assert_eq!(fx.state.head_seq(), 6);
-    assert_eq!(fx.state.owner_epoch(), 2);
-    (fx, seq4_hash)
-}
+    let d4 = TestDevice::new();
 
-/// BUG-C (`I-148`, P0): After >30d + `gc_expired_archive()`, a conflicting active-owner
-/// entry for an already-GC'd compacted seq (seq 5) MUST NOT freeze or permanently brick
-/// the pen, and a subsequent real `RotateOwner` recovery MUST still succeed cleanly.
-#[test]
-fn bug_c_expired_compacted_seq_equivocation_after_gc_does_not_freeze_or_brick_pen() {
-    let (mut fx, seq4_hash) = build_bug_c_base_pen();
-
-    fx.state.advance_day(31);
-    fx.state.gc_expired_archive();
-
-    for expired_seq in [2u64, 3, 5] {
-        assert!(
-            fx.state.entry(expired_seq).is_none(),
-            "BUG-C: gc_expired_archive must prune expired non-spine entry at seq {expired_seq}"
-        );
-        assert!(fx.state.entry_hash(expired_seq).is_none());
-        assert!(!fx.state.has_snapshot(expired_seq));
-        assert!(!fx.state.is_seq_retained(expired_seq));
-    }
-    for kept_seq in [1u64, 4, 6] {
-        assert!(fx.state.entry(kept_seq).is_some());
-        assert!(fx.state.entry_hash(kept_seq).is_some());
-        assert!(fx.state.is_seq_retained(kept_seq));
-    }
-    fx.state.check_invariants().unwrap();
-
-    // Thief submits conflicting owner-signed entry at already-GC'd seq 5.
-    let conflict_at_5 = fx.make_conflicting_owner_entry(5, seq4_hash);
-    let res = fx.state.observe_conflicting_entry(&conflict_at_5);
-    assert!(
-        res.is_err(),
-        "BUG-C: conflicting entry at expired/GC'd seq 5 must be rejected without freezing, got {res:?}"
-    );
-    assert!(!fx.state.is_frozen());
-    assert_eq!(fx.state.equiv_seq(), None);
-
-    // Also via apply_entry path!
-    let apply_res = fx.state.apply_entry(conflict_at_5, None);
-    assert!(
-        !matches!(apply_res, Err(DagError::Equivocation { .. })),
-        "BUG-C: apply_entry on expired/GC'd seq 5 must not freeze, got {apply_res:?}"
-    );
-    assert!(!fx.state.is_frozen());
-    fx.state.check_invariants().unwrap();
-
-    // Real owner recovery via RotateOwner(ep=3, rb=6, seq=7) MUST still succeed!
-    let own3_sk = Ed25519SecretKey::generate().unwrap();
-    let (ro_entry, _) = fx.make_rotate_owner(&own3_sk, 6, BTreeSet::new());
-    fx.state
-        .apply_entry(ro_entry, None)
-        .expect("BUG-C (I-148): real RotateOwner recovery must still succeed after refused expired-seq equivocation");
-    assert_eq!(fx.state.owner_epoch(), 3);
-    assert_eq!(fx.state.head_seq(), 7);
-    assert!(!fx.state.is_frozen());
-    fx.state.check_invariants().unwrap();
-}
-
-/// BUG-C (pre-GC variant): Even if `clock_day` advanced past 30 days and
-/// `gc_expired_archive()` has NOT been called yet, a conflicting owner-signed entry
-/// targeting an expired compacted seq (seq 5) MUST NOT freeze or permanently brick the pen,
-/// and real `RotateOwner` recovery MUST still succeed cleanly.
-#[test]
-fn bug_c_expired_compacted_seq_equivocation_before_gc_does_not_freeze_or_brick_pen() {
-    let (mut fx, seq4_hash) = build_bug_c_base_pen();
-
-    // Advance 31 days WITHOUT calling gc_expired_archive().
-    fx.state.advance_day(31);
-    assert!(!fx.state.is_seq_retained(5));
-
-    let conflict_at_5 = fx.make_conflicting_owner_entry(5, seq4_hash);
-    let res = fx.state.observe_conflicting_entry(&conflict_at_5);
-    assert!(
-        res.is_err(),
-        "BUG-C (pre-GC): conflicting entry at expired seq 5 must not freeze even before gc_expired_archive(), got {res:?}"
-    );
-    assert!(!fx.state.is_frozen());
-    assert_eq!(fx.state.equiv_seq(), None);
-
-    let apply_res = fx.state.apply_entry(conflict_at_5, None);
-    assert!(
-        !matches!(apply_res, Err(DagError::Equivocation { .. })),
-        "BUG-C (pre-GC): apply_entry at expired seq 5 must not freeze, got {apply_res:?}"
-    );
-    assert!(!fx.state.is_frozen());
-    fx.state.check_invariants().unwrap();
-
-    // Real owner recovery via RotateOwner(ep=3, rb=6, seq=7) MUST still succeed!
-    let own3_sk = Ed25519SecretKey::generate().unwrap();
-    let (ro_entry, _) = fx.make_rotate_owner(&own3_sk, 6, BTreeSet::new());
-    fx.state
-        .apply_entry(ro_entry, None)
-        .expect("BUG-C (pre-GC): real RotateOwner recovery must succeed after refused expired-seq equivocation");
-    assert_eq!(fx.state.owner_epoch(), 3);
-    assert_eq!(fx.state.head_seq(), 7);
-    assert!(!fx.state.is_frozen());
-    fx.state.check_invariants().unwrap();
-}
-
-/// BUG-C retained-window variants: when a compacted seq IS still retained (`<= 30d`),
-/// active-owner equivocation freezes at that seq and `RotateOwner` rolling back to that
-/// seq succeeds cleanly — BOTH when `cp1` was compacted together with `seq 5` on Day 29
-/// AND when an earlier `cp1` was GC'd on Day 31 while `cp_mid` + `seq 6` were compacted on Day 29.
-#[test]
-fn bug_c_retained_compacted_seq_equivocation_freezes_and_recovers_via_rotate_owner() {
-    // Variant A: seq 5 (and cp1 at seq 3) compacted by cp2 on Day 29; seq 2 GC'd on Day 31;
-    // equivocation at seq 5 on Day 32 freezes and recovers via RotateOwner(rb=5).
-    {
-        let mut fx = PenFixture::new();
-        let d2 = TestDevice::new();
-        let d3 = TestDevice::new();
-        fx.add_device(&d2, false); // seq 2
-        fx.emit_checkpoint(); // seq 3 (cp1, archives seq 2 on Day 0)
-        fx.apply_rotate_owner(3); // seq 4 (ep=2)
-        let seq4_hash = fx.state.entry_hash(4).unwrap();
-        fx.add_device(&d3, false); // seq 5
-
-        fx.state.advance_day(29);
-        fx.emit_checkpoint(); // seq 6 (cp2, archives seq 3 and seq 5 on Day 29)
-
-        fx.state.advance_day(2); // Day 31
-        fx.state.gc_expired_archive();
-        assert!(fx.state.entry(2).is_none());
-        assert!(fx.state.is_seq_retained(3));
-        assert!(fx.state.is_seq_retained(5));
-        fx.state.check_invariants().unwrap();
-
-        fx.state.advance_day(1); // Day 32 (32 - 29 = 3 <= 30)
-        let conflict_at_5 = fx.make_conflicting_owner_entry(5, seq4_hash);
-        assert_eq!(
-            fx.state.observe_conflicting_entry(&conflict_at_5).unwrap(),
-            EquivocationOutcome::Frozen {
-                owner_epoch: 2,
-                seq: 5,
-            }
-        );
-        assert!(fx.state.is_frozen());
-
-        let own3_sk = Ed25519SecretKey::generate().unwrap();
-        let (ro_entry, _) = fx.make_rotate_owner(&own3_sk, 5, BTreeSet::new());
-        fx.state
-            .apply_entry(ro_entry, None)
-            .expect("RotateOwner(rb=5) must succeed on Day 32 for Day-29 compacted seq 5");
-        assert!(!fx.state.is_frozen());
-        assert_eq!(fx.state.owner_epoch(), 3);
-        assert_eq!(fx.state.head_seq(), 6);
-        assert_eq!(fx.state.last_checkpoint_seq(), Some(3));
-        assert!(fx.state.active_devices().contains_key(&d3.pk));
-        fx.state.check_invariants().unwrap();
-    }
-
-    // Variant B: cp1 (seq 3) compacted by cp_mid (seq 5) on Day 0 and GC'd on Day 31, while
-    // seq 6 (and cp_mid at seq 5) are compacted by cp2 (seq 7) on Day 29; Day 32 equivocation
-    // at seq 6 freezes and recovers cleanly via RotateOwner(rb=6).
-    {
-        let mut fx = PenFixture::new();
-        let d2 = TestDevice::new();
-        let d3 = TestDevice::new();
-        fx.add_device(&d2, false); // seq 2
-        fx.emit_checkpoint(); // seq 3 (cp1)
-        fx.apply_rotate_owner(3); // seq 4 (ep=2)
-        fx.emit_checkpoint(); // seq 5 (cp_mid — compacts cp1 at seq 3 on Day 0!)
-        let seq5_hash = fx.state.entry_hash(5).unwrap();
-
-        fx.state.advance_day(29);
-        fx.add_device(&d3, false); // seq 6
-        fx.emit_checkpoint(); // seq 7 (cp2 — compacts seq 5 and seq 6 on Day 29!)
-
-        fx.state.advance_day(2); // Day 31
-        fx.state.gc_expired_archive();
-        assert!(fx.state.entry(2).is_none());
-        assert!(fx.state.entry(3).is_none());
-        assert!(fx.state.is_seq_retained(5));
-        assert!(fx.state.is_seq_retained(6));
-        fx.state.check_invariants().unwrap();
-
-        fx.state.advance_day(1); // Day 32
-        let conflict_at_6 = fx.make_conflicting_owner_entry(6, seq5_hash);
-        assert_eq!(
-            fx.state.observe_conflicting_entry(&conflict_at_6).unwrap(),
-            EquivocationOutcome::Frozen {
-                owner_epoch: 2,
-                seq: 6,
-            }
-        );
-        assert!(fx.state.is_frozen());
-
-        let own3_sk = Ed25519SecretKey::generate().unwrap();
-        let (ro_entry, _) = fx.make_rotate_owner(&own3_sk, 6, BTreeSet::new());
-        fx.state
-            .apply_entry(ro_entry, None)
-            .expect("RotateOwner(rb=6) must succeed on Day 32 even after cp1(seq 3) was GC'd");
-        assert!(!fx.state.is_frozen());
-        assert_eq!(fx.state.owner_epoch(), 3);
-        assert_eq!(fx.state.head_seq(), 7);
-        assert_eq!(fx.state.last_checkpoint_seq(), Some(5));
-        assert!(fx.state.active_devices().contains_key(&d3.pk));
-        fx.state.check_invariants().unwrap();
-    }
-}
-
-/// Subtle BUG-C edge cases: conflicting active-owner entries targeting either
-/// (a) a spine `RotateRecoveryKey` whose prior `EmitCheckpoint` has been GC'd, or
-/// (b) an entry strictly below `last_rec_rot_seq`, have NO valid `RotateOwner` rollback
-/// target `<= target_seq` and therefore MUST NOT freeze and brick the pen.
-#[test]
-fn bug_c_equivocation_on_unrecoverable_spine_or_pre_rec_rot_seq_does_not_brick_pen() {
-    // Case (a): Genesis(1) -> cp1(2) -> RotateRecoveryKey(3) -> cp2(4), advance 42d + GC.
-    // Spine op seq 3 remains in active_seqs, but its snapshot depends on expired cp1(2).
-    {
-        let mut fx = PenFixture::new();
-        fx.emit_checkpoint(); // seq 2 (cp1)
-        let seq2_hash = fx.state.entry_hash(2).unwrap();
-        fx.apply_rotate_recovery_key(); // seq 3 (spine, last_rec_rot_seq = 3)
-        fx.emit_checkpoint(); // seq 4 (cp2, compacts seq 2)
-
-        fx.state.advance_day(42);
-        fx.state.gc_expired_archive();
-        assert!(fx.state.entry(2).is_none());
-        assert!(fx.state.entry(3).is_some());
-        fx.state.check_invariants().unwrap();
-
-        let conflict_at_3 = fx.make_conflicting_owner_entry(3, seq2_hash);
-        assert!(
-            fx.state.observe_conflicting_entry(&conflict_at_3).is_err(),
-            "conflicting entry at spine seq 3 whose cp1(2) was GC'd must not freeze/brick pen"
-        );
-        assert!(!fx.state.is_frozen());
-
-        let own2_sk = Ed25519SecretKey::generate().unwrap();
-        let (ro_entry, _) = fx.make_rotate_owner(&own2_sk, 4, BTreeSet::new());
-        fx.state
-            .apply_entry(ro_entry, None)
-            .expect("RotateOwner(rb=4) must still succeed");
-        fx.state.check_invariants().unwrap();
-    }
-
-    // Case (b): Genesis(1) -> AddDevice(2) -> RotateRecoveryKey(3) -> AddDevice(4).
-    // seq 2 < last_rec_rot_seq (3), so freezing at equiv_seq=2 would leave no valid rb_seq.
-    {
-        let mut fx = PenFixture::new();
-        let d2 = TestDevice::new();
-        let d3 = TestDevice::new();
-        let seq1_hash = fx.state.entry_hash(1).unwrap();
-        fx.add_device(&d2, false); // seq 2
-        fx.apply_rotate_recovery_key(); // seq 3 (last_rec_rot_seq = 3)
-        fx.add_device(&d3, false); // seq 4
-
-        let conflict_at_2 = fx.make_conflicting_owner_entry(2, seq1_hash);
-        assert!(
-            fx.state.observe_conflicting_entry(&conflict_at_2).is_err(),
-            "conflicting entry at seq 2 < last_rec_rot_seq (3) must not freeze/brick pen"
-        );
-        assert!(!fx.state.is_frozen());
-
-        let own2_sk = Ed25519SecretKey::generate().unwrap();
-        let (ro_entry, _) = fx.make_rotate_owner(&own2_sk, 4, BTreeSet::new());
-        fx.state
-            .apply_entry(ro_entry, None)
-            .expect("RotateOwner(rb=4) must still succeed");
-        fx.state.check_invariants().unwrap();
-    }
-}
-
-/// Multi-GC + `MAX_IN_MEMORY_SNAPSHOTS` eviction: advancing `anchor_checkpoint_seq` across
-/// multiple staggered >30d GC passes reconstructs and pins each new anchor checkpoint BEFORE
-/// pruning earlier entries, even when a prior GMK rotation was compacted and >64 entries
-/// evicted the intermediate checkpoints from the hot snapshot cache.
-#[test]
-fn gc_expired_archive_multi_checkpoint_snapshot_eviction_reconstructs_retained_seqs() {
-    let mut fx = PenFixture::new();
-    let d2 = TestDevice::new();
-    fx.add_device(&d2, false); // seq 2
-    fx.revoke_device(d2.pk); // seq 3 (rotates GMK -> epoch 2, KC_2)
-    fx.emit_checkpoint(); // seq 4 (cp1, commits KC_2, archives seq 2..=3 on Day 0)
-
-    // Day 20: 68 non-GMK toggles (seq 5..=72) + cp2 (seq 73) -> evicts cp1(4) from hot cache!
-    fx.state.advance_day(20);
-    let mut is_host = true;
-    for _ in 0..(MAX_IN_MEMORY_SNAPSHOTS + 4) {
-        fx.set_device_host(fx.d1.pk, is_host);
-        is_host = !is_host;
-    }
-    fx.emit_checkpoint(); // seq 73 (cp2, archives seq 4..=72 on Day 20)
-    assert_eq!(fx.state.head_seq(), 73);
-    assert!(!fx.state.has_snapshot(4));
-    assert!(!fx.state.has_snapshot(6));
-
-    // Day 31: GC expires seq 2..=3, reconstructs & pins cp1(4) as anchor, and retains 4..=72.
-    fx.state.advance_day(11); // Day 31
-    fx.state.gc_expired_archive();
+    fx.add_device(&d2, true); // seq 2
+    fx.revoke_device(d2.pk); // seq 3 (gmk_epoch=2)
+    let (cp1_entry, _cp1_blob) = fx.emit_checkpoint(); // seq 4: compacts seqs 2, 3!
+    assert!(fx.state.entry(1).is_some());
     assert!(fx.state.entry(2).is_none());
     assert!(fx.state.entry(3).is_none());
-    assert!(fx.state.has_snapshot(4));
-    assert!(fx.state.is_seq_retained(6));
+    assert!(fx.state.entry(4).is_some());
+    assert_eq!(fx.state.last_checkpoint_seq(), Some(4));
+    assert_eq!(
+        fx.state.active_seqs(),
+        &BTreeSet::from([1u64, cp1_entry.body.seq])
+    );
     fx.state.check_invariants().unwrap();
 
-    // Rolling back to evicted seq 6 on Day 31 must succeed via pinned cp1(4)!
-    {
-        let mut cloned = fx.state.clone();
-        let own2_sk = Ed25519SecretKey::generate().unwrap();
-        let (ro, _) = fx.make_rotate_owner_for_state(&cloned, &own2_sk, 6, BTreeSet::new());
-        cloned
-            .apply_entry(ro, None)
-            .expect("RotateOwner(rb=6) must reconstruct from GC-pinned anchor cp1(4)");
-        cloned.check_invariants().unwrap();
+    fx.add_device(&d3, true); // seq 5
+    let (_, ro_entry) = fx.apply_rotate_owner(BTreeSet::new()); // seq 6 (spine, gmk_epoch=3)
+    let rr_entry = fx.apply_rotate_recovery_key(); // seq 7 (spine, gmk_epoch=4)
+    fx.add_device(&d4, false); // seq 8
+    let (cp2_entry, cp2_blob) = fx.emit_checkpoint(); // seq 9: compacts seqs 4, 5, 8!
+    fx.state.check_invariants().unwrap();
+
+    for compacted in [2u64, 3, 4, 5, 8] {
+        assert!(fx.state.entry(compacted).is_none());
+        assert!(fx.state.entry_hash(compacted).is_none());
     }
+    assert_eq!(fx.state.active_seqs(), &BTreeSet::from([1u64, 6, 7, 9]));
 
-    // Day 35: 68 more toggles (seq 74..=141) + cp3 (seq 142) -> evicts cp2(73) while cp1(4) stays pinned.
-    fx.state.advance_day(4); // Day 35
-    for _ in 0..(MAX_IN_MEMORY_SNAPSHOTS + 4) {
-        fx.set_device_host(fx.d1.pk, is_host);
-        is_host = !is_host;
-    }
-    fx.emit_checkpoint(); // seq 142 (cp3, archives seq 73..=141 on Day 35)
-    assert!(!fx.state.has_snapshot(73));
-    assert!(!fx.state.has_snapshot(75));
-    assert!(fx.state.has_snapshot(4));
+    let cold = AuthorityState::from_spine_and_checkpoint_with_pin(
+        &[fx.genesis.clone(), ro_entry, rr_entry],
+        Some(&cp2_entry),
+        Some(&cp2_blob),
+        &fx.state.genesis_hash(),
+        &fx.state.genesis_pk_owner(),
+        2,
+        &[],
+    )
+    .expect("cold-start from spine + cp2 must succeed");
 
-    // Day 51: append one op BEFORE calling gc_expired_archive (must NOT evict cp1(4) before GC),
-    // then run GC -> reconstructs & pins cp2(73) with KC_2 and prunes 4..=72.
-    fx.state.advance_day(16); // Day 51 (51 - 20 = 31 > 30; 51 - 35 = 16 <= 30)
-    fx.set_device_host(fx.d1.pk, is_host); // seq 143
-    assert!(fx.state.has_snapshot(4));
-
-    fx.state.gc_expired_archive();
-    assert!(fx.state.entry(4).is_none());
-    assert!(fx.state.entry(72).is_none());
-    assert!(fx.state.has_snapshot(73));
-    assert!(fx.state.is_seq_retained(75));
-    fx.state.check_invariants().unwrap();
-
-    // Rolling back to evicted seq 75 on Day 51 must succeed via newly pinned cp2(73)!
-    let own2_sk = Ed25519SecretKey::generate().unwrap();
-    let (ro, _) = fx.make_rotate_owner(&own2_sk, 75, BTreeSet::new());
-    fx.state
-        .apply_entry(ro, None)
-        .expect("RotateOwner(rb=75) must reconstruct from GC-pinned anchor cp2(73)");
-    assert_eq!(fx.state.head_seq(), 76);
-    assert_eq!(fx.state.owner_epoch(), 2);
-    assert_eq!(fx.state.last_checkpoint_seq(), Some(73));
-    fx.state.check_invariants().unwrap();
+    assert_eq!(cold.head_seq(), fx.state.head_seq());
+    assert_eq!(cold.head_hash(), fx.state.head_hash());
+    assert_eq!(cold.prefix_chain_hash(), fx.state.prefix_chain_hash());
+    assert_eq!(cold.last_spine_seq(), fx.state.last_spine_seq());
+    assert_eq!(cold.last_spine_hash(), fx.state.last_spine_hash());
+    assert_eq!(cold.last_checkpoint_seq(), fx.state.last_checkpoint_seq());
+    assert_eq!(cold.last_checkpoint_hash(), fx.state.last_checkpoint_hash());
+    assert_eq!(cold.owner_epoch(), fx.state.owner_epoch());
+    assert_eq!(cold.recovery_epoch(), fx.state.recovery_epoch());
+    assert_eq!(cold.gmk_epoch(), fx.state.gmk_epoch());
+    assert_eq!(cold.key_commit(), fx.state.key_commit());
+    assert_eq!(cold.active_seqs(), fx.state.active_seqs());
+    assert_eq!(cold.active_devices(), fx.state.active_devices());
+    assert_eq!(cold.revoked_pubkeys(), fx.state.revoked_pubkeys());
+    assert_eq!(cold.active_grants(), fx.state.active_grants());
+    assert_eq!(cold.revoked_grants(), fx.state.revoked_grants());
+    assert_eq!(
+        cold.build_checkpoint_blob().unwrap(),
+        fx.state.build_checkpoint_blob().unwrap()
+    );
 }
 
-/// BUG-A: `AuthorityState::restore_archived_at_day` restores exact compaction days for
-/// already-archived non-active seqs so `advance_day(35)` preserves 30-day rollback
-/// retention after cold-start replay, while returning `false` without mutating for active
-/// or unknown seqs.
+/// Compacted-prefix equivocation refusal: after `EmitCheckpoint` at seq 4 immediately compacts
+/// non-spine seq 2 and finalizes pre-checkpoint spine op `RotateRecoveryKey` at seq 3, conflicting
+/// active-owner entries targeting EITHER compacted seq 2 OR pre-checkpoint spine seq 3 MUST be
+/// rejected without freezing, while an active-tail equivocation at seq 5 freezes cleanly and
+/// forward-only `RotateOwner` unfreezes at seq 6.
 #[test]
-fn bug_a_restore_archived_at_day_preserves_rollback_window_and_guards_active_or_unknown_seqs() {
+fn compacted_seq_equivocation_does_not_freeze_while_active_tail_freezes_and_recovers() {
     let mut fx = PenFixture::new();
     let d2 = TestDevice::new();
     let d3 = TestDevice::new();
+    let seq1_hash = fx.state.entry_hash(1).unwrap();
 
-    // Replay at clock_day == 0 (matching hogman-registry reload_one_pen on a 35-day-old pen
-    // whose EmitCheckpoint occurred 60 seconds before restart).
+    fx.add_device(&d2, false); // seq 2 (non-spine)
+    let seq2_hash = fx.state.head_hash();
+    fx.apply_rotate_recovery_key(); // seq 3 (spine op authored by pk_owner)
+    fx.emit_checkpoint(); // seq 4 (immediately compacts seq 2; finalizes seq 3 behind anchor=4!)
+    let seq4_hash = fx.state.head_hash();
+    fx.add_device(&d3, false); // seq 5 (active tail!)
+
+    assert!(fx.state.entry(2).is_none());
+    assert!(fx.state.entry(3).is_some()); // spine op retained
+    assert!(fx.state.entry(5).is_some());
+
+    // Conflicting owner entry targeting compacted non-spine seq 2 -> refused without freezing!
+    let conflict_at_2 = fx.make_conflicting_owner_entry(2, seq1_hash);
+    assert!(fx.state.observe_conflicting_entry(&conflict_at_2).is_err());
+    assert!(!fx.state.is_frozen());
+    let apply_res = fx.state.apply_entry(conflict_at_2, None);
+    assert!(!matches!(apply_res, Err(DagError::Equivocation { .. })));
+    assert!(!fx.state.is_frozen());
+
+    // Conflicting owner entry targeting finalized pre-checkpoint spine seq 3 (< anchor 4) ->
+    // ALSO refused without freezing (matching Quint `seq >= anchorCheckpointSeq` guard)!
+    let conflict_at_3 = fx.make_conflicting_owner_entry(3, seq2_hash);
+    assert!(fx.state.observe_conflicting_entry(&conflict_at_3).is_err());
+    assert!(!fx.state.is_frozen());
+    let apply_res_3 = fx.state.apply_entry(conflict_at_3, None);
+    assert!(!matches!(apply_res_3, Err(DagError::Equivocation { .. })));
+    assert!(!fx.state.is_frozen());
+
+    // Conflicting owner entry targeting active tail seq 5 -> freezes pen cleanly!
+    let conflict_at_5 = fx.make_conflicting_owner_entry(5, seq4_hash);
+    assert_eq!(
+        fx.state.observe_conflicting_entry(&conflict_at_5).unwrap(),
+        EquivocationOutcome::Frozen {
+            owner_epoch: 1,
+            seq: 5,
+        }
+    );
+    assert!(fx.state.is_frozen());
+    assert_eq!(fx.state.equiv_seq(), Some(5));
+
+    // Forward-only RotateOwner at seq 6 unfreezes and advances cleanly!
+    let own2_sk = Ed25519SecretKey::generate().unwrap();
+    let (ro_entry, _) = fx.make_rotate_owner(&own2_sk, BTreeSet::from([d3.pk]));
+    assert_eq!(ro_entry.body.seq, 6);
+    fx.state
+        .apply_entry(ro_entry, None)
+        .expect("forward-only RotateOwner must always unfreeze active-tail equivocation");
+    assert!(!fx.state.is_frozen());
+    assert_eq!(fx.state.equiv_seq(), None);
+    assert_eq!(fx.state.owner_epoch(), 2);
+    assert_eq!(fx.state.head_seq(), 6);
+    assert!(fx.state.revoked_pubkeys().contains(&d3.pk));
+    assert!(!fx.state.active_devices().contains_key(&d3.pk));
+    assert_eq!(fx.state.last_checkpoint_seq(), Some(4));
+    fx.state.check_invariants().unwrap();
+}
+
+/// D-106 adversarial non-blocking recovery test:
+/// 1. Thief holding `sk_owner` adds `dev_evil`, issues CertGrants (for both `d1` and `dev_evil`),
+///    spams multiple `EmitCheckpoint`s, and equivocates to freeze the pen -> forward-only
+///    `RotateOwner` succeeds unconditionally, unfreezes, revokes `dev_evil`, and wipes ALL grants!
+/// 2. Thief holding `sk_owner` spams multiple `EmitCheckpoint`s and enters `DeletePen`
+///    pending-delete -> forward-only `RotateOwner` cancels `pending_delete` and succeeds
+///    unconditionally!
+#[test]
+fn d106_thief_checkpoint_spam_freeze_and_pending_delete_never_block_rotate_owner() {
+    // Case 1: Checkpoint spam + evil device + CertGrants + equivocation freeze -> RotateOwner succeeds!
+    {
+        let mut fx = PenFixture::new();
+        let dev_evil = TestDevice::new();
+        fx.add_device(&dev_evil, true);
+        let g_d1 = GrantId([0xA1; 16]);
+        let g_evil = GrantId([0xE1; 16]);
+        fx.issue_grant(fx.d1.pk, g_d1);
+        fx.issue_grant(dev_evil.pk, g_evil);
+        assert_eq!(fx.state.active_grants().len(), 2);
+
+        // Thief spams 5 consecutive checkpoints.
+        for _ in 0..5 {
+            fx.emit_checkpoint();
+        }
+        let cp_head_seq = fx.state.head_seq();
+        let cp_prev_hash = fx.state.entry(cp_head_seq).unwrap().body.prev_hash;
+
+        // Thief equivocates on the latest checkpoint entry itself to freeze the pen!
+        let conflict = fx.make_conflicting_owner_entry(cp_head_seq, cp_prev_hash);
+        assert_eq!(
+            fx.state.observe_conflicting_entry(&conflict).unwrap(),
+            EquivocationOutcome::Frozen {
+                owner_epoch: 1,
+                seq: cp_head_seq,
+            }
+        );
+        assert!(fx.state.is_frozen());
+
+        // Forward-only RotateOwner unfreezes, revokes dev_evil, and wipes ALL active CertGrants!
+        let (_, ro) = fx.apply_rotate_owner(BTreeSet::from([dev_evil.pk]));
+        assert_eq!(ro.body.seq, cp_head_seq + 1);
+        assert!(!fx.state.is_frozen());
+        assert_eq!(fx.state.owner_epoch(), 2);
+        assert!(!fx.state.active_devices().contains_key(&dev_evil.pk));
+        assert!(fx.state.revoked_pubkeys().contains(&dev_evil.pk));
+        assert!(fx.state.active_devices().contains_key(&fx.d1.pk));
+        assert!(
+            fx.state.active_grants().is_empty(),
+            "RotateOwner must revoke ALL active CertGrants unconditionally"
+        );
+        assert!(fx.state.revoked_grants().contains(&g_d1));
+        assert!(fx.state.revoked_grants().contains(&g_evil));
+        fx.state.check_invariants().unwrap();
+    }
+
+    // Case 2: Checkpoint spam + DeletePen pending-delete -> RotateOwner cancels pending_delete!
+    {
+        let mut fx = PenFixture::new();
+        let dev_evil = TestDevice::new();
+        fx.add_device(&dev_evil, true);
+        let g_evil = GrantId([0xE2; 16]);
+        fx.issue_grant(dev_evil.pk, g_evil);
+        for _ in 0..4 {
+            fx.emit_checkpoint();
+        }
+        fx.delete_pen();
+        assert!(fx.state.is_pending_delete());
+        let del_seq = fx.state.head_seq();
+
+        let (_, ro) = fx.apply_rotate_owner(BTreeSet::from([dev_evil.pk]));
+        assert_eq!(ro.body.seq, del_seq + 1);
+        assert!(!fx.state.is_pending_delete());
+        assert_eq!(fx.state.pending_delete_seq(), None);
+        assert_eq!(fx.state.owner_epoch(), 2);
+        assert!(fx.state.active_grants().is_empty());
+        assert!(fx.state.revoked_grants().contains(&g_evil));
+        assert!(fx.state.revoked_pubkeys().contains(&dev_evil.pk));
+        fx.state.check_invariants().unwrap();
+    }
+}
+
+/// Forward-only `RotateOwner` strictly enforces `seq == head_seq + 1`, `gmk_epoch == current + 1`,
+/// and strictly monotonic `revoked_pubkeys` (cannot un-revoke a previously revoked key).
+#[test]
+fn forward_only_rotate_owner_rejects_bad_seq_or_gmk_epoch_and_keeps_revocations_monotonic() {
+    let mut fx = PenFixture::new();
+    let d2 = TestDevice::new();
+    let d3 = TestDevice::new();
     fx.add_device(&d2, false); // seq 2
     fx.add_device(&d3, false); // seq 3
-    fx.emit_checkpoint(); // seq 4 — archives seq 2 and seq 3 at clock_day == 0
-    assert_eq!(fx.state.clock_day(), 0);
-    assert!(fx.state.is_seq_retained(2));
-    assert!(fx.state.is_seq_retained(3));
+    fx.revoke_device(d2.pk); // seq 4 (gmk_epoch=2)
 
-    // Without restore_archived_at_day, advancing clock_day to 35 expires seq 2 & 3 immediately
-    // and rejects RotateOwner(rb=2).
-    {
-        let mut unpatched_reload = fx.state.clone();
-        unpatched_reload.advance_day(35);
-        assert!(!unpatched_reload.is_seq_retained(2));
-        assert!(!unpatched_reload.is_seq_retained(3));
-        let own2_sk = Ed25519SecretKey::generate().unwrap();
-        let (ro, _) =
-            fx.make_rotate_owner_for_state(&unpatched_reload, &own2_sk, 2, BTreeSet::new());
-        let err = unpatched_reload
-            .apply_entry(ro, None)
-            .expect_err("without restore_archived_at_day, day-0 archived seq 2 must fail at day 35");
-        assert!(matches!(err, DagError::RollbackRejected(_)));
-    }
-
-    // Active seqs (1 = Genesis, 4 = active checkpoint) and unknown seqs (0, 99) MUST return false
-    // without mutating state.
-    assert!(!fx.state.restore_archived_at_day(0, 35));
-    assert!(!fx.state.restore_archived_at_day(1, 35));
-    assert!(!fx.state.restore_archived_at_day(4, 35));
-    assert!(!fx.state.restore_archived_at_day(99, 35));
-    assert!(!fx.state.is_seq_retained(0));
-    assert!(fx.state.is_seq_retained(1));
-    assert!(fx.state.is_seq_retained(4));
-    assert!(!fx.state.is_seq_retained(99));
-
-    // Archived non-active seqs (2, 3) return true and retain rollback eligibility at day 35.
-    assert!(fx.state.restore_archived_at_day(2, 35));
-    assert!(fx.state.restore_archived_at_day(3, 35));
-    fx.state.advance_day(35);
-    assert!(fx.state.is_seq_retained(2));
-    assert!(fx.state.is_seq_retained(3));
-
-    // GC at day 35 must NOT prune seq 2 or seq 3!
-    fx.state.gc_expired_archive();
-    assert!(fx.state.entry(2).is_some());
-    assert!(fx.state.entry(3).is_some());
-    fx.state.check_invariants().unwrap();
-
-    // Advancing another 31 days (day 66) expires restored seq 2 & 3 cleanly on GC.
-    {
-        let mut expired_clone = fx.state.clone();
-        expired_clone.advance_day(31); // day 66 (66 - 35 = 31 > 30)
-        assert!(!expired_clone.is_seq_retained(2));
-        assert!(!expired_clone.is_seq_retained(3));
-        expired_clone.gc_expired_archive();
-        assert!(expired_clone.entry(2).is_none());
-        assert!(expired_clone.entry(3).is_none());
-        assert!(expired_clone.entry(1).is_some());
-        assert!(expired_clone.entry(4).is_some());
-        expired_clone.check_invariants().unwrap();
-    }
-
-    // At day 35, RotateOwner(ep=2, rb=2, seq=3) succeeds cleanly!
     let own2_sk = Ed25519SecretKey::generate().unwrap();
-    let (ro, _) = fx.make_rotate_owner(&own2_sk, 2, BTreeSet::new());
-    fx.state
-        .apply_entry(ro, None)
-        .expect("BUG-A: RotateOwner(rb=2) must succeed at day 35 after restore_archived_at_day(2, 35)");
-    assert_eq!(fx.state.owner_epoch(), 2);
-    assert_eq!(fx.state.head_seq(), 3);
-    assert!(fx.state.active_devices().contains_key(&fx.d1.pk));
-    assert!(fx.state.active_devices().contains_key(&d2.pk));
+    let (mut bad_seq_ro, _) = fx.make_rotate_owner(&own2_sk, BTreeSet::new());
+    bad_seq_ro.body.seq = 3; // attempting historical rollback seq!
+    let bad_seq_ro = bad_seq_ro.body.sign(&fx.rec_bundle.sk_recovery).unwrap();
+    assert!(matches!(
+        fx.state.apply_entry(bad_seq_ro, None),
+        Err(DagError::RollbackRejected(_))
+    ));
+
+    let (mut bad_gmk_ro, _) = fx.make_rotate_owner(&own2_sk, BTreeSet::new());
+    if let LogOp::RotateOwner(ref mut op) = bad_gmk_ro.body.op {
+        op.gmk_epoch = fx.state.gmk_epoch() + 2; // skipping an epoch (must be strict + 1)!
+    }
+    let bad_gmk_ro = bad_gmk_ro.body.sign(&fx.rec_bundle.sk_recovery).unwrap();
+    assert!(matches!(
+        fx.state.apply_entry(bad_gmk_ro, None),
+        Err(DagError::RollbackRejected(_))
+    ));
+
+    // Valid forward-only RotateOwner succeeds at seq 5, gmk_epoch 3, keeping d2 permanently revoked!
+    fx.apply_rotate_owner(BTreeSet::from([d3.pk]));
+    assert_eq!(fx.state.head_seq(), 5);
+    assert_eq!(fx.state.gmk_epoch(), 3);
+    assert!(fx.state.revoked_pubkeys().contains(&d2.pk));
+    assert!(fx.state.revoked_pubkeys().contains(&d3.pk));
+    assert!(!fx.state.active_devices().contains_key(&d2.pk));
     assert!(!fx.state.active_devices().contains_key(&d3.pk));
     fx.state.check_invariants().unwrap();
 }

@@ -23,7 +23,7 @@ use hogman_dag::{
     DefaultDeviceNameProposal, DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey,
     EmitCheckpointOp, EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId, GroupId,
     HostShareEntry, HostShareKind, HostSharesPayload, HybridKemKeyPair, IssueCertGrantOp, LogOp,
-    MAX_ADDITIONAL_REVOKE_DEVICES, MAX_DEVICE_NAME_LEN, MAX_IN_MEMORY_SNAPSHOTS, MemberProfile,
+    MAX_ADDITIONAL_REVOKE_DEVICES, MAX_DEVICE_NAME_LEN, MemberProfile,
     PROTOCOL_VERSION, RelinkOp, RevokeDeviceOp, RevokeGrantOp, RotateOwnerOp, SetDeviceHostOp,
     SigAlg, SignedLogEntry, UnsignedLogEntry, WrapAlg, compute_key_commit, compute_owner_ek_hash,
     encrypt_and_sign_host_shares, encrypt_directory, format_device_name_for_render,
@@ -216,7 +216,7 @@ impl TestPen {
         additional: BTreeSet<Ed25519PublicKey>,
     ) -> (RevokeDeviceOp, Gmk) {
         let new_gmk = Gmk::generate().unwrap();
-        let new_gmk_epoch = self.state.max_seen_gmk_epoch() + 1;
+        let new_gmk_epoch = self.state.gmk_epoch() + 1;
         let kc = compute_key_commit(
             &self.group_id,
             self.state.owner_epoch(),
@@ -297,7 +297,6 @@ impl TestPen {
 
     fn rotate_owner(
         &mut self,
-        rollback_to_seq: u64,
         revoked: BTreeSet<Ed25519PublicKey>,
         owner_ek_hash: Option<[u8; 32]>,
     ) -> (Ed25519SecretKey, SignedLogEntry) {
@@ -305,7 +304,9 @@ impl TestPen {
         let new_owner_pk = new_owner_sk.public_key();
         let new_owner_epoch = self.state.owner_epoch() + 1;
         let new_gmk = Gmk::generate().unwrap();
-        let new_gmk_epoch = self.state.max_seen_gmk_epoch() + 1;
+        let new_gmk_epoch = self.state.gmk_epoch() + 1;
+        let head_seq = self.state.head_seq();
+        let head_hash = self.state.head_hash();
         let kc = compute_key_commit(&self.group_id, new_owner_epoch, new_gmk_epoch, &new_gmk);
         let rec_wrap = wrap_gmk(
             &new_gmk,
@@ -321,17 +322,16 @@ impl TestPen {
             &self.group_id,
             new_owner_epoch,
             new_gmk_epoch,
-            rollback_to_seq + 1,
+            head_seq + 1,
             &self.rec_bundle.pk_recovery,
             &DirectorySnapshot::default(),
         )
         .unwrap();
-        let rb_hash = self.state.entry_hash(rollback_to_seq).unwrap();
         let ro = UnsignedLogEntry {
             protocol_version: PROTOCOL_VERSION,
             group_id: self.group_id,
-            seq: rollback_to_seq + 1,
-            prev_hash: rb_hash,
+            seq: head_seq + 1,
+            prev_hash: head_hash,
             owner_epoch: new_owner_epoch,
             recovery_epoch: self.state.recovery_epoch(),
             author: self.rec_bundle.pk_recovery,
@@ -342,7 +342,6 @@ impl TestPen {
                 new_owner_epoch,
                 pk_owner_new: new_owner_pk,
                 pk_owner_new_alg: SigAlg::Ed25519,
-                rollback_to_seq,
                 revoked_device_pubkeys: revoked,
                 gmk_epoch: new_gmk_epoch,
                 key_commit: kc,
@@ -359,8 +358,8 @@ impl TestPen {
                     self.group_id,
                     new_owner_epoch,
                     self.state.recovery_epoch(),
-                    rollback_to_seq,
-                    *rb_hash.as_bytes(),
+                    head_seq,
+                    *head_hash.as_bytes(),
                     test_now_unix(),
                 )
                 .unwrap(),
@@ -486,7 +485,6 @@ fn set_device_host_enable_disable_grants_host_shares_checkpoint_and_rollback() {
 
     // Issue a pen-wide CertGrant to d2, and sign HostShares.
     let g_root = pen.issue_root_grant(d2.pk);
-    let seq_with_grants = pen.state.head_seq();
 
     let shares_payload = HostSharesPayload {
         group_id: pen.group_id,
@@ -582,29 +580,30 @@ fn set_device_host_enable_disable_grants_host_shares_checkpoint_and_rollback() {
         Err(DagError::InvalidLog(_))
     ));
 
-    // Toggle d2 enough times to evict hot rollback snapshots (> MAX_IN_MEMORY_SNAPSHOTS) so
-    // RotateOwner exercises `reconstruct_snapshot_at` replaying `SetDeviceHost`!
-    let mut toggle = true;
-    for _ in 0..(MAX_IN_MEMORY_SNAPSHOTS + 6) {
-        let e = pen.sign_next(
-            &pen.owner_sk,
-            None,
-            LogOp::SetDeviceHost(SetDeviceHostOp {
-                device_pubkey: d2.pk,
-                is_host: toggle,
-            }),
-        );
-        pen.state.apply_entry(e, None).unwrap();
-        toggle = !toggle;
-    }
-    assert!(!pen.state.has_snapshot(seq_with_grants));
-
-    // Roll back across evicted snapshots to `seq_with_grants` (right before disable_d2) ->
-    // d2 is host again and grants at seq_with_grants are restored in snapshot!
-    pen.rotate_owner(seq_with_grants, BTreeSet::new(), None);
+    // Re-enable host role on d2 and issue a new grant, then apply forward-only RotateOwner:
+    // RotateOwner preserves d2's host status and d3's permanent revocation while revoking ALL
+    // active CertGrants unconditionally.
+    let enable_again = pen.sign_next(
+        &pen.owner_sk,
+        None,
+        LogOp::SetDeviceHost(SetDeviceHostOp {
+            device_pubkey: d2.pk,
+            is_host: true,
+        }),
+    );
+    pen.state.apply_entry(enable_again, None).unwrap();
+    let g_root2 = pen.issue_root_grant(d2.pk);
     assert!(pen.state.is_host_active(&d2.pk));
-    assert!(pen.state.active_grants().contains_key(&g_root));
-    assert!(!pen.state.revoked_grants().contains(&g_root));
+    assert!(pen.state.active_grants().contains_key(&g_root2));
+
+    let head_before_ro = pen.state.head_seq();
+    pen.rotate_owner(BTreeSet::new(), None);
+    assert_eq!(pen.state.head_seq(), head_before_ro + 1);
+    assert!(pen.state.is_host_active(&d2.pk));
+    assert!(pen.state.revoked_pubkeys().contains(&d3.pk));
+    assert!(pen.state.active_grants().is_empty());
+    assert!(pen.state.revoked_grants().contains(&g_root));
+    assert!(pen.state.revoked_grants().contains(&g_root2));
     pen.state.check_invariants().unwrap();
 }
 
@@ -738,7 +737,7 @@ fn commit_owner_ek_one_shot_legacy_upgrade_and_rotate_owner_overwrite() {
 
     // RotateOwner omitting owner_ek_hash (None) MUST clear owner_ek_hash to None,
     // allowing a fresh one-shot CommitOwnerEk in epoch 2!
-    let (_own2_sk, ro2) = pen.rotate_owner(pen.state.head_seq(), BTreeSet::new(), None);
+    let (_own2_sk, ro2) = pen.rotate_owner(BTreeSet::new(), None);
     assert_eq!(pen.state.owner_epoch(), 2);
     assert_eq!(pen.state.owner_ek_hash(), None);
 
@@ -753,7 +752,7 @@ fn commit_owner_ek_one_shot_legacy_upgrade_and_rotate_owner_overwrite() {
     assert_eq!(pen.state.owner_ek_hash(), Some(&hash2));
 
     // RotateOwner with Some(hash3) sets new hash and rejects CommitOwnerEk in epoch 3!
-    let (_own3_sk, ro3) = pen.rotate_owner(pen.state.head_seq(), BTreeSet::new(), Some(hash3));
+    let (_own3_sk, ro3) = pen.rotate_owner(BTreeSet::new(), Some(hash3));
     assert_eq!(pen.state.owner_epoch(), 3);
     assert_eq!(pen.state.owner_ek_hash(), Some(&hash3));
 
@@ -999,11 +998,10 @@ fn relink_and_rotate_owner_atomic_grant_revocation() {
 
     let g_h1_root = pen.issue_root_grant(h1.pk);
     let g_h2_root = pen.issue_root_grant(h2.pk);
-    let seq_before_mutations = pen.state.head_seq();
 
     // 1. Relink(h1 -> h1_new) immediately invalidates all grants of h1!
     let new_gmk = Gmk::generate().unwrap();
-    let new_gmk_epoch = pen.state.max_seen_gmk_epoch() + 1;
+    let new_gmk_epoch = pen.state.gmk_epoch() + 1;
     let kc = compute_key_commit(
         &pen.group_id,
         pen.state.owner_epoch(),
@@ -1057,16 +1055,15 @@ fn relink_and_rotate_owner_atomic_grant_revocation() {
     assert!(pen.state.is_host_active(&h1_new.pk));
     pen.state.check_invariants().unwrap();
 
-    // 2. RotateOwner rolling back to `seq_before_mutations` while revoking `h2` MUST
-    //    immediately invalidate h2's grant (and all superseded epoch-1 grants)!
+    // 2. Forward-only RotateOwner revoking `h2` MUST immediately revoke `h2` AND
+    //    wipe all active CertGrants unconditionally!
     let mut rev_h2 = BTreeSet::new();
     rev_h2.insert(h2.pk);
-    pen.rotate_owner(seq_before_mutations, rev_h2, None);
+    pen.rotate_owner(rev_h2, None);
     assert!(!pen.state.active_devices().contains_key(&h2.pk));
-    assert!(
-        !pen.state
-            .is_grant_valid(&pen.state.active_grants()[&g_h2_root])
-    );
+    assert!(pen.state.active_grants().is_empty());
+    assert!(pen.state.revoked_grants().contains(&g_h1_root));
+    assert!(pen.state.revoked_grants().contains(&g_h2_root));
     assert!(pen.state.acme_grant_proof_bundle(&g_h2_root).is_err());
     assert_eq!(pen.state.effective_active_grants().count(), 0);
     pen.state.check_invariants().unwrap();

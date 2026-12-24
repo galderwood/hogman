@@ -17,8 +17,7 @@ use crate::recovery::RECOVERY_DK_CIPHERTEXT_LEN;
 use crate::{DagError, Result};
 
 impl AuthorityState {
-    /// Applies the next signed Layer-0 entry (or a `RotateOwner` rollback entry)
-    /// using [`StrictV2Verifier`].
+    /// Applies the next signed Layer-0 entry using [`StrictV2Verifier`].
     ///
     /// Pass `checkpoint_blob = Some(blob)` when applying `EmitCheckpoint`.
     pub fn apply_entry(
@@ -48,8 +47,8 @@ impl AuthorityState {
             verifier.check_wrap_alg_supported(wa)?;
         }
 
-        // RotateOwner is handled on its own rollback path (allowed while frozen,
-        // and sets seq = rollback_to_seq + 1 <= head_seq + 1).
+        // Forward-only RotateOwner is allowed while frozen or pending deletion, and
+        // always appends strictly at `seq == head_seq + 1` with `prev_hash == head_hash`.
         if matches!(entry.body.op, LogOp::RotateOwner(_)) {
             return self.apply_rotate_owner(entry, hash, verifier);
         }
@@ -187,7 +186,7 @@ impl AuthorityState {
             || self.revoked_pubkeys.contains(&op.device_pubkey)
         {
             return Err(DagError::InvalidLog(
-                "device already active or previously revoked (never resurrect without rollback)"
+                "device already active or previously revoked (revoked keys are permanently retired)"
                     .to_owned(),
             ));
         }
@@ -261,7 +260,7 @@ impl AuthorityState {
         }
         op.directory.validate()?;
         op.recovery_wrap.eph_x25519_pk.validate()?;
-        let expected_gmk_epoch = checked_next(self.max_seen_gmk_epoch, "gmk_epoch")?;
+        let expected_gmk_epoch = checked_next(self.gmk_epoch, "gmk_epoch")?;
         if op.gmk_epoch != expected_gmk_epoch {
             return Err(DagError::InvalidLog(format!(
                 "RevokeDevice gmk_epoch must be {expected_gmk_epoch}, got {}",
@@ -278,7 +277,6 @@ impl AuthorityState {
             self.quarantined_pins.insert(*dev, self.pk_recovery);
         }
         self.gmk_epoch = gmk_epoch;
-        self.max_seen_gmk_epoch = gmk_epoch;
         self.key_commit = key_commit;
 
         self.commit_append(entry, hash, floor_at_write);
@@ -334,7 +332,7 @@ impl AuthorityState {
             &op.new_device_ek,
             &op.new_device_pop,
         )?;
-        let expected_gmk_epoch = checked_next(self.max_seen_gmk_epoch, "gmk_epoch")?;
+        let expected_gmk_epoch = checked_next(self.gmk_epoch, "gmk_epoch")?;
         if op.gmk_epoch != expected_gmk_epoch {
             return Err(DagError::InvalidLog(format!(
                 "Relink gmk_epoch must be {expected_gmk_epoch}, got {}",
@@ -357,7 +355,6 @@ impl AuthorityState {
         self.quarantined_pins.insert(old_dev, self.pk_recovery);
         self.active_devices.insert(new_rec.device_pubkey, new_rec);
         self.gmk_epoch = gmk_epoch;
-        self.max_seen_gmk_epoch = gmk_epoch;
         self.key_commit = key_commit;
 
         self.commit_append(entry, hash, floor_at_write);
@@ -394,28 +391,30 @@ impl AuthorityState {
             ));
         }
 
-        // Compact all non-spine entries from active_seqs, NEVER pruning
-        // Genesis, RotateOwner, or RotateRecoveryKey.
+        // Immediately compact all non-spine entries < cp_seq from active_seqs, entries,
+        // entry_hashes, entry_hash_set, entry_gmk_epochs, and entry_floors, NEVER pruning
+        // spine ops (Genesis, RotateOwner, RotateRecoveryKey).
+        let seq = entry.body.seq;
         let compacted: Vec<u64> = self
-            .active_seqs
-            .iter()
-            .copied()
-            .filter(|&k| {
-                self.entries
-                    .get(&k)
-                    .is_some_and(|e| !e.body.op.is_spine_op())
-            })
+            .entries
+            .range(..seq)
+            .filter_map(|(&k, e)| (!e.body.op.is_spine_op()).then_some(k))
             .collect();
-        for k in &compacted {
-            self.active_seqs.remove(k);
-            self.archived_at_day.insert(*k, self.clock_day);
+        for k in compacted {
+            self.active_seqs.remove(&k);
+            self.entries.remove(&k);
+            if let Some(h) = self.entry_hashes.remove(&k) {
+                self.entry_hash_set.remove(&h);
+            }
+            self.entry_gmk_epochs.remove(&k);
+            self.entry_floors.remove(&k);
         }
 
-        let seq = entry.body.seq;
         self.head_seq = seq;
         self.prefix_chain_hash = next_prefix_chain_hash(&self.prefix_chain_hash, &hash);
         self.last_checkpoint_seq = Some(seq);
         self.last_checkpoint_hash = Some(hash);
+        self.anchor_checkpoint_seq = Some(seq);
         self.entries.insert(seq, entry);
         self.entry_hashes.insert(seq, hash);
         self.entry_hash_set.insert(hash);
@@ -426,9 +425,6 @@ impl AuthorityState {
             entry_hash: hash,
             blob,
         }));
-        let snap = self.take_snapshot();
-        self.snapshots.insert(seq, snap);
-        self.prune_excess_snapshots();
         Ok(())
     }
 
@@ -555,7 +551,7 @@ impl AuthorityState {
         op.directory.validate()?;
         op.recovery_wrap.eph_x25519_pk.validate()?;
 
-        let expected_gmk_epoch = checked_next(self.max_seen_gmk_epoch, "gmk_epoch")?;
+        let expected_gmk_epoch = checked_next(self.gmk_epoch, "gmk_epoch")?;
         if op.gmk_epoch != expected_gmk_epoch {
             return Err(DagError::InvalidLog(format!(
                 "RotateRecoveryKey gmk_epoch must be {expected_gmk_epoch}, got {}",
@@ -611,7 +607,6 @@ impl AuthorityState {
         self.last_rec_rot_seq = new_seq;
         self.latest_freshness_attestation = new_freshness_att;
         self.gmk_epoch = new_gmk_epoch;
-        self.max_seen_gmk_epoch = new_gmk_epoch;
         self.key_commit = new_key_commit;
 
         self.commit_append(entry, hash, floor_at_write);

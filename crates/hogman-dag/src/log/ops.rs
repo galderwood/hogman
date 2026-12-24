@@ -162,13 +162,14 @@ pub struct RaiseAlgFloorOp {
 }
 
 /// `RotateOwner` operation payload (signed by `pk_recovery`; spine op, never compacted;
-/// carries mandatory zero-CBOR `ns1` owner rotation attestation signature).
+/// forward-only owner key rotation that revokes listed devices and ALL active `CertGrant`s,
+/// unfreezes equivocation, clears pending deletion, and carries mandatory zero-CBOR `ns1`
+/// owner rotation attestation signature).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RotateOwnerOp {
     pub new_owner_epoch: u64,
     pub pk_owner_new: Ed25519PublicKey,
     pub pk_owner_new_alg: SigAlg,
-    pub rollback_to_seq: u64,
     pub revoked_device_pubkeys: BTreeSet<Ed25519PublicKey>,
     pub gmk_epoch: u64,
     pub key_commit: KeyCommit,
@@ -176,10 +177,10 @@ pub struct RotateOwnerOp {
     pub directory: EncryptedDirectory,
     pub ns1_rotate_sig: Ed25519Signature,
     /// Mandatory recovery-signed freshness attestation bound to `(group_id, new_owner_epoch,
-    /// active_recovery_epoch, rollback_to_seq, prev_hash)` (`M1`).
+    /// active_recovery_epoch, prev_seq, prev_hash)` (`M1`).
     pub freshness_attestation: FreshnessAttestation,
     /// Optional Layer-0 commitment to the new Owner's hybrid KEM encapsulation key
-    /// (CBOR key 12, omitted when `None` for byte-exact pre-v0.2.2 compatibility).
+    /// (CBOR key 11, omitted when `None`).
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -440,15 +441,14 @@ impl CanonicalCbor for LogOp {
                     .insert(1, cbor_u64(r.new_owner_epoch))
                     .insert(2, cbor_bytes(r.pk_owner_new.as_bytes().as_slice()))
                     .insert(3, cbor_u16(r.pk_owner_new_alg.as_u16()))
-                    .insert(4, cbor_u64(r.rollback_to_seq))
-                    .insert(5, Value::Array(revoked_arr))
-                    .insert(6, cbor_u64(r.gmk_epoch))
-                    .insert(7, cbor_bytes(r.key_commit.as_bytes().as_slice()))
-                    .insert(8, r.recovery_wrap.to_cbor_value()?)
-                    .insert(9, r.directory.to_cbor_value()?)
-                    .insert(10, cbor_bytes(r.ns1_rotate_sig.as_bytes().as_slice()))
-                    .insert(11, r.freshness_attestation.to_cbor_value()?)
-                    .insert_opt(12, r.owner_ek_hash.map(|h| cbor_bytes(h.as_slice())));
+                    .insert(4, Value::Array(revoked_arr))
+                    .insert(5, cbor_u64(r.gmk_epoch))
+                    .insert(6, cbor_bytes(r.key_commit.as_bytes().as_slice()))
+                    .insert(7, r.recovery_wrap.to_cbor_value()?)
+                    .insert(8, r.directory.to_cbor_value()?)
+                    .insert(9, cbor_bytes(r.ns1_rotate_sig.as_bytes().as_slice()))
+                    .insert(10, r.freshness_attestation.to_cbor_value()?)
+                    .insert_opt(11, r.owner_ek_hash.map(|h| cbor_bytes(h.as_slice())));
             }
             Self::RotateRecoveryKey(r) => {
                 map.insert(0, cbor_u64(14))
@@ -673,7 +673,7 @@ impl CanonicalCbor for LogOp {
             13 => {
                 let mut revoked = BTreeSet::new();
                 let mut prev: Option<Ed25519PublicKey> = None;
-                for item in expect_array(r.take_required(5)?)? {
+                for item in expect_array(r.take_required(4)?)? {
                     let pk = Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(item)?);
                     if let Some(p) = prev
                         && pk <= p
@@ -691,19 +691,18 @@ impl CanonicalCbor for LogOp {
                         r.take_required(2)?,
                     )?),
                     pk_owner_new_alg: SigAlg::from_u16(expect_u16(r.take_required(3)?)?)?,
-                    rollback_to_seq: expect_u64(r.take_required(4)?)?,
                     revoked_device_pubkeys: revoked,
-                    gmk_epoch: expect_u64(r.take_required(6)?)?,
-                    key_commit: KeyCommit(expect_fixed_bytes::<32>(r.take_required(7)?)?),
-                    recovery_wrap: WrappedGmk::from_cbor_value(r.take_required(8)?)?,
-                    directory: EncryptedDirectory::from_cbor_value(r.take_required(9)?)?,
+                    gmk_epoch: expect_u64(r.take_required(5)?)?,
+                    key_commit: KeyCommit(expect_fixed_bytes::<32>(r.take_required(6)?)?),
+                    recovery_wrap: WrappedGmk::from_cbor_value(r.take_required(7)?)?,
+                    directory: EncryptedDirectory::from_cbor_value(r.take_required(8)?)?,
                     ns1_rotate_sig: Ed25519Signature(expect_fixed_bytes::<ED25519_SIG_LEN>(
-                        r.take_required(10)?,
+                        r.take_required(9)?,
                     )?),
                     freshness_attestation: FreshnessAttestation::from_cbor_value(
-                        r.take_required(11)?,
+                        r.take_required(10)?,
                     )?,
-                    owner_ek_hash: match r.take_optional(12) {
+                    owner_ek_hash: match r.take_optional(11) {
                         Some(v) => Some(expect_fixed_bytes::<32>(v)?),
                         None => None,
                     },

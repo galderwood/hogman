@@ -226,8 +226,6 @@ async fn e2e_owner_kem_init_recover_rotation_and_legacy_commit_owner_ek() {
         false,
     )
     .await;
-    let pre_rotate_seq = registry.authority_state(gid).unwrap().head_seq();
-
     // 2. `hogman recover` (`RotateOwner`) ALWAYS generates a fresh `owner_kem_new`, sets
     //    `RotateOwnerOp.owner_ek_hash = Some(...)`, rotates local `owner_kem_key` away from the
     //    old key, and publishes `DirectorySnapshot.owner_ek = Some(owner_ek_new)` (`#4680` §2)!
@@ -239,8 +237,7 @@ async fn e2e_owner_kem_init_recover_rotation_and_legacy_commit_owner_ek() {
             "recover",
             "--pen",
             "kempen",
-            "--rollback-to-seq",
-            &pre_rotate_seq.to_string(),
+            "--yes",
         ],
         Some(&format!("{phrase}\n")),
     )

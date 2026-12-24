@@ -176,11 +176,12 @@ fn rotate_owner(
     pen: &mut TestPen,
     rec_sk: &Ed25519SecretKey,
     new_owner_sk: &Ed25519SecretKey,
-    rollback_to_seq: u64,
 ) -> SignedLogEntry {
     let new_owner_epoch = pen.state.owner_epoch() + 1;
     let new_gmk = Gmk::generate().unwrap();
-    let new_gmk_epoch = pen.state.max_seen_gmk_epoch() + 1;
+    let new_gmk_epoch = pen.state.gmk_epoch() + 1;
+    let head_seq = pen.state.head_seq();
+    let head_hash = pen.state.head_hash();
     let kc = compute_key_commit(&pen.group_id, new_owner_epoch, new_gmk_epoch, &new_gmk);
     let rec_pk = rec_sk.public_key();
     let rec_wrap = wrap_gmk(
@@ -197,7 +198,7 @@ fn rotate_owner(
         &pen.group_id,
         new_owner_epoch,
         new_gmk_epoch,
-        rollback_to_seq + 1,
+        head_seq + 1,
         &rec_pk,
         &DirectorySnapshot::default(),
     )
@@ -205,8 +206,8 @@ fn rotate_owner(
     let entry = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id: pen.group_id,
-        seq: rollback_to_seq + 1,
-        prev_hash: pen.state.entry_hash(rollback_to_seq).unwrap(),
+        seq: head_seq + 1,
+        prev_hash: head_hash,
         owner_epoch: new_owner_epoch,
         recovery_epoch: pen.state.recovery_epoch(),
         author: rec_pk,
@@ -217,7 +218,6 @@ fn rotate_owner(
             new_owner_epoch,
             pk_owner_new: new_owner_sk.public_key(),
             pk_owner_new_alg: SigAlg::Ed25519,
-            rollback_to_seq,
             revoked_device_pubkeys: BTreeSet::new(),
             gmk_epoch: new_gmk_epoch,
             key_commit: kc,
@@ -234,8 +234,8 @@ fn rotate_owner(
                 pen.group_id,
                 new_owner_epoch,
                 pen.state.recovery_epoch(),
-                rollback_to_seq,
-                *pen.state.entry_hash(rollback_to_seq).unwrap().as_bytes(),
+                head_seq,
+                *head_hash.as_bytes(),
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap()
@@ -263,7 +263,7 @@ fn rotate_recovery(
         GeneratedRecoveryBundle::generate(&pen.group_id, new_rec_epoch, WrapAlg::X25519MlKem768)
             .unwrap();
     let new_gmk = Gmk::generate().unwrap();
-    let new_gmk_epoch = pen.state.max_seen_gmk_epoch() + 1;
+    let new_gmk_epoch = pen.state.gmk_epoch() + 1;
     let kc = compute_key_commit(
         &pen.group_id,
         pen.state.owner_epoch(),
@@ -438,7 +438,7 @@ fn swinherd_4324_3_from_spine_and_checkpoint_with_pin_blocks_retired_owner_fork_
     // Legitimate chain advances to owner_epoch = 2 via RotateOwner, emits checkpoint, adds tail.
     let (_d2_sk, e2_add) = add_device(&mut pen, &o1_sk, false);
     let o2_sk = Ed25519SecretKey::generate().unwrap();
-    let e3_rot = rotate_owner(&mut pen, &r1_sk, &o2_sk, 2);
+    let e3_rot = rotate_owner(&mut pen, &r1_sk, &o2_sk);
     let (_d3_sk, _e4_add) = add_device(&mut pen, &o2_sk, true);
     let (e5_cp, cp5_blob) = emit_checkpoint(&mut pen, &o2_sk);
     let (_d4_sk, e6_tail) = add_device(&mut pen, &o2_sk, false);
@@ -630,15 +630,14 @@ fn swinherd_4324_4_interleaved_rotation_chain_genesis_anchored_proof_and_expiry(
 
     // Rotation 1: RotateOwner(O1 -> O2, owner_epoch = 2, recovery_epoch = 1)
     let o2_sk = Ed25519SecretKey::generate().unwrap();
-    let head = pen.state.head_seq();
-    let rot_o2 = rotate_owner(&mut pen, &r1_sk, &o2_sk, head);
+    let rot_o2 = rotate_owner(&mut pen, &r1_sk, &o2_sk);
 
     // Negative check: RotateRecoveryKey with forged ns1_recovery_rotate_owner_sig OR forged old_sig MUST fail!
     {
         let tmp_rec =
             GeneratedRecoveryBundle::generate(&pen.group_id, 2, WrapAlg::X25519MlKem768).unwrap();
         let tmp_gmk = Gmk::generate().unwrap();
-        let tmp_gmk_ep = pen.state.max_seen_gmk_epoch() + 1;
+        let tmp_gmk_ep = pen.state.gmk_epoch() + 1;
         let tmp_kc = compute_key_commit(&pen.group_id, 2, tmp_gmk_ep, &tmp_gmk);
         let tmp_wrap = wrap_gmk(
             &tmp_gmk,
@@ -719,8 +718,7 @@ fn swinherd_4324_4_interleaved_rotation_chain_genesis_anchored_proof_and_expiry(
 
     // Rotation 3: RotateOwner(O2 -> O3, owner_epoch = 3, recovery_epoch = 2, signed by R2)
     let o3_sk = Ed25519SecretKey::generate().unwrap();
-    let head = pen.state.head_seq();
-    let rot_o3 = rotate_owner(&mut pen, &r2_bundle.sk_recovery, &o3_sk, head);
+    let rot_o3 = rotate_owner(&mut pen, &r2_bundle.sk_recovery, &o3_sk);
 
     // Non-positive expires_at_unix (0 or -1) MUST be rejected fail-closed!
     for bad_exp in [0i64, -1i64] {
@@ -932,7 +930,7 @@ fn swinherd_4324_4_interleaved_rotation_chain_genesis_anchored_proof_and_expiry(
         "forged bundle with different Genesis keys must fail deterministic group_id check"
     );
 
-    // EmitCheckpoint + cold-start after >30d GC retains the complete Genesis anchor & rotation chain!
+    // EmitCheckpoint + cold-start after compaction retains the complete Genesis anchor & rotation chain!
     let (cp_entry, cp_blob) = emit_checkpoint(&mut pen, &o3_sk);
     let cold = AuthorityState::from_spine_and_checkpoint_with_pin(
         &[pen.genesis.clone(), rot_o2, rot_r2, rot_o3],
@@ -1090,7 +1088,7 @@ fn swinherd_4324_4_golden_ed25519_vectors_for_go_challenge_dns() {
 }
 
 #[test]
-fn swinherd_4324_low_entry_hash_set_stays_consistent_across_rollback() {
+fn swinherd_4324_low_entry_hash_set_stays_consistent_across_compaction_and_rotate_owner() {
     let mut pen = new_pen();
     let o1_sk = pen.sk_owner.clone();
     let r1_sk = pen.rec_bundle.sk_recovery.clone();
@@ -1099,8 +1097,10 @@ fn swinherd_4324_low_entry_hash_set_stays_consistent_across_rollback() {
         let _ = add_device(&mut pen, &o1_sk, false);
         pen.state.check_invariants().unwrap();
     }
+    let _ = emit_checkpoint(&mut pen, &o1_sk);
+    pen.state.check_invariants().unwrap();
     let o2_sk = Ed25519SecretKey::generate().unwrap();
-    let _ = rotate_owner(&mut pen, &r1_sk, &o2_sk, 4);
+    let _ = rotate_owner(&mut pen, &r1_sk, &o2_sk);
     pen.state.check_invariants().unwrap();
     for _ in 0..5 {
         let _ = add_device(&mut pen, &o2_sk, true);

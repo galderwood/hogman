@@ -5,16 +5,16 @@
 //!   `AuthorityState::acme_grant_proof_bundle`.
 //! - `#4322 #8`: Equivocation freeze ONLY when BOTH conflicting entries are `pk_owner`-signed
 //!   (non-owner seq collision returns `DagError::Unauthorized` without freezing).
-//! - `#4322 #9`: Bounded in-memory `snapshots` (`MAX_IN_MEMORY_SNAPSHOTS = 64`) over 2,000+
-//!   entries with lossless `RotateOwner` rollback reconstruction across evicted snapshots.
+//! - `#4322 #9`: Bounded live entry state via immediate `EmitCheckpoint` compaction over 2,000+
+//!   entries with forward-only `RotateOwner` and unconditional grant wipe.
 
 use std::collections::BTreeSet;
 
 use hogman_dag::{
     AcmeGrantCheck, AddDeviceOp, AuthorityState, DagError, DirectorySnapshot, Ed25519SecretKey,
     EmitCheckpointOp, EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId, GroupId,
-    HybridKemKeyPair, IssueCertGrantOp, KeyRotationProof, LogOp, MAX_IN_MEMORY_SNAPSHOTS,
-    PROTOCOL_VERSION, RevokeGrantOp, RotateOwnerOp, SigAlg, StrictV2Verifier, UnsignedLogEntry,
+    HybridKemKeyPair, IssueCertGrantOp, KeyRotationProof, LogOp, PROTOCOL_VERSION, RevokeGrantOp,
+    RotateOwnerOp, SigAlg, StrictV2Verifier, UnsignedLogEntry,
     WrapAlg, acme_owner_rotate_payload, acme_root_grant_payload, compute_key_commit,
     encrypt_directory, sign_acme_owner_rotate, sign_acme_root_grant, sign_device_pop,
     verify_acme_owner_rotate, verify_acme_root_grant, wrap_gmk,
@@ -448,13 +448,13 @@ fn swinherd_4322_3_zero_cbor_ns1_attestation_payloads_and_proof_bundles() {
         &rec_pk,
     )
     .unwrap();
-    let rollback_seq = pen.state.head_seq();
+    let head_seq = pen.state.head_seq();
     let dir2 = encrypt_directory(
         &gmk2,
         &pen.group_id,
         2,
         2,
-        rollback_seq + 1,
+        head_seq + 1,
         &rec_pk,
         &DirectorySnapshot::default(),
     )
@@ -464,7 +464,7 @@ fn swinherd_4322_3_zero_cbor_ns1_attestation_payloads_and_proof_bundles() {
     let bad_rot = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id: pen.group_id,
-        seq: rollback_seq + 1,
+        seq: head_seq + 1,
         prev_hash: pen.state.head_hash(),
         owner_epoch: 2,
         recovery_epoch: 1,
@@ -476,7 +476,6 @@ fn swinherd_4322_3_zero_cbor_ns1_attestation_payloads_and_proof_bundles() {
             new_owner_epoch: 2,
             pk_owner_new: owner2_pk,
             pk_owner_new_alg: SigAlg::Ed25519,
-            rollback_to_seq: rollback_seq,
             revoked_device_pubkeys: BTreeSet::new(),
             gmk_epoch: 2,
             key_commit: kc2,
@@ -488,7 +487,7 @@ fn swinherd_4322_3_zero_cbor_ns1_attestation_payloads_and_proof_bundles() {
                 pen.group_id,
                 2,
                 1,
-                rollback_seq,
+                head_seq,
                 *pen.state.head_hash().as_bytes(),
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -512,7 +511,7 @@ fn swinherd_4322_3_zero_cbor_ns1_attestation_payloads_and_proof_bundles() {
     let good_rot = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id: pen.group_id,
-        seq: rollback_seq + 1,
+        seq: head_seq + 1,
         prev_hash: pen.state.head_hash(),
         owner_epoch: 2,
         recovery_epoch: 1,
@@ -524,7 +523,6 @@ fn swinherd_4322_3_zero_cbor_ns1_attestation_payloads_and_proof_bundles() {
             new_owner_epoch: 2,
             pk_owner_new: owner2_pk,
             pk_owner_new_alg: SigAlg::Ed25519,
-            rollback_to_seq: rollback_seq,
             revoked_device_pubkeys: BTreeSet::new(),
             gmk_epoch: 2,
             key_commit: kc2,
@@ -536,7 +534,7 @@ fn swinherd_4322_3_zero_cbor_ns1_attestation_payloads_and_proof_bundles() {
                 pen.group_id,
                 2,
                 1,
-                rollback_seq,
+                head_seq,
                 *pen.state.head_hash().as_bytes(),
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -768,15 +766,15 @@ fn swinherd_4322_8_equivocation_freezes_only_when_both_entries_are_owner_signed(
 }
 
 #[test]
-fn swinherd_4322_9_bounded_snapshots_over_2000_entries_and_deep_rollback_reconstruction() {
+fn swinherd_4322_9_bounded_compacted_entries_over_2000_entries_and_forward_rotate_owner() {
     let mut pen = new_test_pen(None);
     let (sk_host, _) = add_device(&mut pen, true);
     let host_pk = sk_host.public_key();
     let owner_pk = pen.sk_owner.public_key();
 
-    // Apply 2,000 sequential entries (interleaved IssueCertGrant, RevokeGrant, and EmitCheckpoint).
-    let mut active_grant_at_500 = None;
-    let mut active_grant_at_1500 = None;
+    // Apply 2,000 sequential entries (interleaved IssueCertGrant, RevokeGrant, and periodic
+    // EmitCheckpoint every 100 steps) and verify immediate compaction keeps live entries bounded.
+    let mut last_active_grant = None;
     let mut grant_counter: u64 = 0;
 
     for step in 0..1000u64 {
@@ -816,15 +814,7 @@ fn swinherd_4322_9_bounded_snapshots_over_2000_entries_and_deep_rollback_reconst
             .apply_entry_with_verifier(issue_entry, None, &StrictV2Verifier)
             .unwrap();
 
-        if pen.state.head_seq() == 501 {
-            active_grant_at_500 = Some((pen.state.head_seq(), grant_id));
-        }
-        if pen.state.head_seq() == 1501 {
-            active_grant_at_1500 = Some((pen.state.head_seq(), grant_id));
-        }
-
-        // Periodically emit checkpoints to verify checkpoint pruning & replay across checkpoints.
-        if step == 200 || step == 600 {
+        if step > 0 && step % 100 == 0 {
             let blob = pen.state.build_checkpoint_blob().unwrap();
             let blob_hash = blob.blob_hash().unwrap();
             let cp_entry = UnsignedLogEntry {
@@ -845,6 +835,12 @@ fn swinherd_4322_9_bounded_snapshots_over_2000_entries_and_deep_rollback_reconst
             .sign(&pen.sk_owner)
             .unwrap();
             pen.state.apply_entry(cp_entry, Some(blob)).unwrap();
+            // Immediately after EmitCheckpoint, only spine ops + the checkpoint itself remain!
+            assert_eq!(pen.state.active_seqs().len(), 2);
+            last_active_grant = Some(grant_id);
+        } else if step == 999 {
+            // Leave the final grant active to prove RotateOwner wipes ALL active grants.
+            last_active_grant = Some(grant_id);
         } else {
             let revoke_entry = UnsignedLogEntry {
                 protocol_version: PROTOCOL_VERSION,
@@ -867,25 +863,21 @@ fn swinherd_4322_9_bounded_snapshots_over_2000_entries_and_deep_rollback_reconst
         }
 
         assert!(
-            pen.state.snapshot_count() <= MAX_IN_MEMORY_SNAPSHOTS + 3,
-            "snapshot_count {} exceeded bound at seq {}",
-            pen.state.snapshot_count(),
+            pen.state.active_seqs().len() <= 210,
+            "live compacted entry count {} exceeded bound at seq {}",
+            pen.state.active_seqs().len(),
             pen.state.head_seq()
         );
     }
 
+    let expected_wiped_grant = last_active_grant.unwrap();
     assert!(pen.state.head_seq() >= 2000);
-    assert!(pen.state.snapshot_count() <= MAX_IN_MEMORY_SNAPSHOTS + 3);
+    assert!(pen.state.active_grants().contains_key(&expected_wiped_grant));
     pen.state.check_invariants().unwrap();
 
-    // Verify snapshot at seq 1501 (or 501) was evicted from the hot cache, yet RotateOwner
-    // rolling back >500 entries STILL succeeds via deterministic on-demand reconstruction!
-    let (rollback_seq, expected_grant) = active_grant_at_1500.or(active_grant_at_500).unwrap();
-    assert!(
-        !pen.state.has_snapshot(rollback_seq),
-        "deep historical seq {rollback_seq} should be evicted from hot snapshot cache"
-    );
-
+    // Forward-only RotateOwner appends strictly at head_seq + 1 and wipes ALL active grants.
+    let head_seq = pen.state.head_seq();
+    let head_hash = pen.state.head_hash();
     let sk_owner2 = Ed25519SecretKey::generate().unwrap();
     let owner2_pk = sk_owner2.public_key();
     let gmk2 = Gmk::generate().unwrap();
@@ -904,7 +896,7 @@ fn swinherd_4322_9_bounded_snapshots_over_2000_entries_and_deep_rollback_reconst
         &pen.group_id,
         2,
         2,
-        rollback_seq + 1,
+        head_seq + 1,
         &pen.rec_bundle.pk_recovery,
         &DirectorySnapshot::default(),
     )
@@ -914,8 +906,8 @@ fn swinherd_4322_9_bounded_snapshots_over_2000_entries_and_deep_rollback_reconst
     let rot_entry = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id: pen.group_id,
-        seq: rollback_seq + 1,
-        prev_hash: pen.state.entry_hash(rollback_seq).unwrap(),
+        seq: head_seq + 1,
+        prev_hash: head_hash,
         owner_epoch: 2,
         recovery_epoch: 1,
         author: pen.rec_bundle.pk_recovery,
@@ -926,7 +918,6 @@ fn swinherd_4322_9_bounded_snapshots_over_2000_entries_and_deep_rollback_reconst
             new_owner_epoch: 2,
             pk_owner_new: owner2_pk,
             pk_owner_new_alg: SigAlg::Ed25519,
-            rollback_to_seq: rollback_seq,
             revoked_device_pubkeys: BTreeSet::new(),
             gmk_epoch: 2,
             key_commit: kc2,
@@ -938,8 +929,8 @@ fn swinherd_4322_9_bounded_snapshots_over_2000_entries_and_deep_rollback_reconst
                 pen.group_id,
                 2,
                 1,
-                rollback_seq,
-                *pen.state.entry_hash(rollback_seq).unwrap().as_bytes(),
+                head_seq,
+                *head_hash.as_bytes(),
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap()
@@ -954,13 +945,10 @@ fn swinherd_4322_9_bounded_snapshots_over_2000_entries_and_deep_rollback_reconst
     .unwrap();
     pen.state.apply_entry(rot_entry, None).unwrap();
 
-    assert_eq!(pen.state.head_seq(), rollback_seq + 1);
+    assert_eq!(pen.state.head_seq(), head_seq + 1);
     assert_eq!(pen.state.owner_epoch(), 2);
     assert_eq!(pen.state.pk_owner(), owner2_pk);
-    assert!(
-        pen.state.active_grants().contains_key(&expected_grant),
-        "reconstructed rollback state must preserve exact active grant at rollback_seq"
-    );
-    assert!(pen.state.snapshot_count() <= MAX_IN_MEMORY_SNAPSHOTS + 3);
+    assert!(pen.state.active_grants().is_empty());
+    assert!(pen.state.revoked_grants().contains(&expected_wiped_grant));
     pen.state.check_invariants().unwrap();
 }

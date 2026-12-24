@@ -171,47 +171,30 @@ impl PenGenesisPin {
     pub fn advance_from_state(&self, state: &AuthorityState) -> Self {
         let from_state = Self::from_authority_state(state);
         let new_min_owner_epoch = self.min_owner_epoch.max(state.owner_epoch());
-        let (
-            head_seq,
-            head_hash,
-            head_is_checkpoint,
-            prefix_chain_hash,
-            revoked_pubkeys,
-            revoked_grants,
-        ) = if state.owner_epoch() > self.min_owner_epoch {
-            (
-                from_state.head_seq,
-                from_state.head_hash,
-                from_state.head_is_checkpoint,
-                from_state.prefix_chain_hash,
-                from_state.revoked_pubkeys,
-                from_state.revoked_grants,
-            )
-        } else if state.owner_epoch() == self.min_owner_epoch
-            && (self.head_seq == 0 || state.head_seq() >= self.head_seq)
-        {
-            let mut merged_revoked_pubkeys = self.revoked_pubkeys.clone();
-            merged_revoked_pubkeys.extend(from_state.revoked_pubkeys);
-            let mut merged_revoked_grants = self.revoked_grants.clone();
-            merged_revoked_grants.extend(from_state.revoked_grants);
-            (
-                from_state.head_seq,
-                from_state.head_hash,
-                from_state.head_is_checkpoint,
-                from_state.prefix_chain_hash.or(self.prefix_chain_hash),
-                merged_revoked_pubkeys,
-                merged_revoked_grants,
-            )
-        } else {
-            (
-                self.head_seq,
-                self.head_hash,
-                self.head_is_checkpoint,
-                self.prefix_chain_hash,
-                self.revoked_pubkeys.clone(),
-                self.revoked_grants.clone(),
-            )
-        };
+        let mut merged_revoked_pubkeys = self.revoked_pubkeys.clone();
+        merged_revoked_pubkeys.extend(from_state.revoked_pubkeys);
+        let mut merged_revoked_grants = self.revoked_grants.clone();
+        merged_revoked_grants.extend(from_state.revoked_grants);
+        let (head_seq, head_hash, head_is_checkpoint, prefix_chain_hash) =
+            if state.owner_epoch() > self.min_owner_epoch
+                || (state.owner_epoch() == self.min_owner_epoch
+                    && (self.head_seq == 0 || state.head_seq() >= self.head_seq))
+            {
+                (
+                    from_state.head_seq,
+                    from_state.head_hash,
+                    from_state.head_is_checkpoint,
+                    from_state.prefix_chain_hash.or(self.prefix_chain_hash),
+                )
+            } else {
+                (
+                    self.head_seq,
+                    self.head_hash,
+                    self.head_is_checkpoint,
+                    self.prefix_chain_hash,
+                )
+            };
+        let (revoked_pubkeys, revoked_grants) = (merged_revoked_pubkeys, merged_revoked_grants);
         Self {
             genesis_hash: self.genesis_hash,
             pk_owner: self.pk_owner,
@@ -325,15 +308,29 @@ impl PenGenesisPin {
             ))));
         }
 
-        if self.head_seq > 0 && state.owner_epoch() == self.min_owner_epoch {
+        if self.head_seq > 0 {
             if state.head_seq() < self.head_seq {
                 return Err(MobileError::Dag(DagError::RollbackRejected(format!(
-                    "cannot roll back head_seq from pinned {} to {} within owner_epoch {}",
+                    "cannot roll back head_seq from pinned {} to {} (incoming owner_epoch={}, pinned owner_epoch={})",
                     self.head_seq,
                     state.head_seq(),
+                    state.owner_epoch(),
                     self.min_owner_epoch
                 ))));
             }
+            if !self.revoked_pubkeys.is_subset(state.revoked_pubkeys()) {
+                return Err(MobileError::Dag(DagError::RollbackRejected(
+                    "candidate authority state dropped pinned revoked device(s)".to_owned(),
+                )));
+            }
+            if !self.revoked_grants.is_subset(state.revoked_grants()) {
+                return Err(MobileError::Dag(DagError::RollbackRejected(
+                    "candidate authority state dropped pinned revoked CertGrant(s)".to_owned(),
+                )));
+            }
+        }
+
+        if self.head_seq > 0 && state.owner_epoch() == self.min_owner_epoch {
             let pinned_head_hash = EntryHash(self.head_hash.ok_or_else(|| {
                 MobileError::InvalidArgument(
                     "head_hash missing on pin with head_seq > 0".to_owned(),
@@ -471,18 +468,6 @@ impl PenGenesisPin {
                         self.head_seq, cp.blob.seq, self.min_owner_epoch
                     ))));
                 }
-            }
-            if !self.revoked_pubkeys.is_subset(state.revoked_pubkeys()) {
-                return Err(MobileError::Dag(DagError::RollbackRejected(
-                    "candidate authority state dropped pinned revoked device(s) within the same owner_epoch"
-                        .to_owned(),
-                )));
-            }
-            if !self.revoked_grants.is_subset(state.revoked_grants()) {
-                return Err(MobileError::Dag(DagError::RollbackRejected(
-                    "candidate authority state dropped pinned revoked CertGrant(s) within the same owner_epoch"
-                        .to_owned(),
-                )));
             }
         }
         Ok(())

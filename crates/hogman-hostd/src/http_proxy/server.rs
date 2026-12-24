@@ -26,7 +26,9 @@ use super::headers::{
     enforce_set_cookie_guard, extract_url_host_port, harden_response_headers,
     hardened_text_response, verify_triple_lock,
 };
-use super::stream::{BridgeTaskCounterGuard, CancelOnDrop, CancellableIrohBiStream};
+use super::stream::{
+    BridgeTaskCounterGuard, CancelOnDrop, CancellableIrohBiStream, CancellableStream,
+};
 use super::tls::{ShareCertResolver, build_tls_acceptor, build_upstream_tls_connector};
 use crate::acl::{AclController, AclScope, HOSTD_CLOSE_CODE_REVOKED, SessionCancellationGuard};
 use crate::config::{
@@ -35,8 +37,37 @@ use crate::config::{
 };
 use crate::folder::{ConfinedFolderServer, HostdBody};
 use crate::sidecar::{UnixPeerCredPolicy, UnixSocketAccessMode};
-use crate::ssrf::{DEFAULT_UPSTREAM_DIAL_TIMEOUT, IdentityHeaderConfig, UpstreamPolicy};
+use crate::ssrf::{
+    DEFAULT_UPSTREAM_DIAL_TIMEOUT, DialGuard, IdentityHeaderConfig, UpstreamPolicy,
+    is_configured_loopback_host,
+};
 use crate::{HostdError, Result};
+
+/// Default maximum concurrent HTTP/2 streams permitted per `ALPN_WEB` connection.
+pub const DEFAULT_MAX_H2_CONCURRENT_STREAMS: u32 = 128;
+
+/// RAII guard for a per-peer stream semaphore permit that automatically prunes idle
+/// peer entries from [`HttpProxyServer::peer_semaphores`] once all permits return.
+pub(super) struct PeerStreamPermit {
+    peer: Ed25519PublicKey,
+    sem: Arc<Semaphore>,
+    permit: Option<OwnedSemaphorePermit>,
+    map: Arc<DashMap<Ed25519PublicKey, Arc<Semaphore>>>,
+    max_permits: usize,
+}
+
+impl Drop for PeerStreamPermit {
+    fn drop(&mut self) {
+        // Drop the Tokio OwnedSemaphorePermit first (releasing both the permit count
+        // and its internal Arc<Semaphore> reference) before checking refcount.
+        drop(self.permit.take());
+        self.map.remove_if(&self.peer, |_, entry| {
+            Arc::ptr_eq(entry, &self.sem)
+                && entry.available_permits() == self.max_permits
+                && Arc::strong_count(entry) == 2
+        });
+    }
+}
 
 /// Prepared backend route stored inside [`HttpProxyServer`].
 pub(super) enum PreparedBackend {
@@ -44,6 +75,7 @@ pub(super) enum PreparedBackend {
         host: String,
         port: u16,
         upstream_host_header: String,
+        allow_loopback_target: bool,
     },
     Https {
         host: String,
@@ -51,6 +83,7 @@ pub(super) enum PreparedBackend {
         upstream_host_header: String,
         server_name: ServerName<'static>,
         tls_connector: TlsConnector,
+        allow_loopback_target: bool,
     },
     UnixSocket {
         path: std::path::PathBuf,
@@ -91,9 +124,11 @@ pub struct HttpProxyConfig {
     pub upstream_policy: UpstreamPolicy,
     pub max_streams_per_peer: usize,
     pub max_requests_per_share: usize,
+    pub max_h2_concurrent_streams: u32,
     pub tls_handshake_timeout: Duration,
     pub http_header_timeout: Duration,
     pub upstream_dial_timeout: Duration,
+    pub dial_guard: DialGuard,
 }
 
 impl Default for HttpProxyConfig {
@@ -102,9 +137,11 @@ impl Default for HttpProxyConfig {
             upstream_policy: UpstreamPolicy::default(),
             max_streams_per_peer: DEFAULT_MAX_STREAMS_PER_PEER,
             max_requests_per_share: DEFAULT_MAX_REQUESTS_PER_SHARE,
+            max_h2_concurrent_streams: DEFAULT_MAX_H2_CONCURRENT_STREAMS,
             tls_handshake_timeout: DEFAULT_TLS_HANDSHAKE_TIMEOUT,
             http_header_timeout: DEFAULT_HTTP_HEADER_TIMEOUT,
             upstream_dial_timeout: DEFAULT_UPSTREAM_DIAL_TIMEOUT,
+            dial_guard: DialGuard::default(),
         }
     }
 }
@@ -115,7 +152,7 @@ pub struct HttpProxyServer {
     pub(super) tls_acceptor: TlsAcceptor,
     pub(super) cert_resolver: Arc<ShareCertResolver>,
     pub(super) routes: ArcSwap<HashMap<String, Arc<ShareRoute>>>,
-    pub(super) peer_semaphores: DashMap<Ed25519PublicKey, Arc<Semaphore>>,
+    pub(super) peer_semaphores: Arc<DashMap<Ed25519PublicKey, Arc<Semaphore>>>,
     pub(super) config: HttpProxyConfig,
     pub(super) default_upstream_roots: Arc<RootCertStore>,
     pub(super) active_bridge_tasks: Arc<AtomicUsize>,
@@ -138,13 +175,23 @@ impl HttpProxyServer {
         config: HttpProxyConfig,
         default_upstream_roots: RootCertStore,
     ) -> Result<Arc<Self>> {
+        if config.max_streams_per_peer == 0 || config.max_requests_per_share == 0 {
+            return Err(HostdError::Config(
+                "max_streams_per_peer and max_requests_per_share must be >= 1".to_owned(),
+            ));
+        }
+        if config.max_h2_concurrent_streams == 0 {
+            return Err(HostdError::Config(
+                "max_h2_concurrent_streams must be >= 1".to_owned(),
+            ));
+        }
         let tls_acceptor = build_tls_acceptor(Arc::clone(&cert_resolver))?;
         Ok(Arc::new(Self {
             acl,
             tls_acceptor,
             cert_resolver,
             routes: ArcSwap::from_pointee(HashMap::new()),
-            peer_semaphores: DashMap::new(),
+            peer_semaphores: Arc::new(DashMap::new()),
             config,
             default_upstream_roots: Arc::new(default_upstream_roots),
             active_bridge_tasks: Arc::new(AtomicUsize::new(0)),
@@ -155,6 +202,22 @@ impl HttpProxyServer {
     /// HTTP and upgraded `wss://` sessions have closed).
     pub fn active_bridge_tasks(&self) -> usize {
         self.active_bridge_tasks.load(Ordering::Acquire)
+    }
+
+    /// Returns the number of peers currently tracked in `peer_semaphores` (shrinks back
+    /// to `0` once all active streams finish).
+    pub fn tracked_peer_semaphore_count(&self) -> usize {
+        self.peer_semaphores.len()
+    }
+
+    /// Returns the configured HTTP/2 `max_concurrent_streams` cap per connection.
+    pub const fn max_h2_concurrent_streams(&self) -> u32 {
+        self.config.max_h2_concurrent_streams
+    }
+
+    /// Returns the live [`DialGuard`] enforced on upstream dials.
+    pub fn dial_guard(&self) -> &DialGuard {
+        &self.config.dial_guard
     }
 
     /// Returns the certificate resolver for adding/rotating single-SAN certs.
@@ -186,10 +249,12 @@ impl HttpProxyServer {
         let backend = match &share.target {
             UpstreamTarget::Http { url, upstream_host } => {
                 let (host, port, default_host_hdr) = extract_url_host_port(url, 80)?;
+                let allow_loopback_target = is_configured_loopback_host(&host);
                 PreparedBackend::Http {
                     host,
                     port,
                     upstream_host_header: upstream_host.clone().unwrap_or(default_host_hdr),
+                    allow_loopback_target,
                 }
             }
             UpstreamTarget::Https {
@@ -200,6 +265,7 @@ impl HttpProxyServer {
                 upstream_server_name,
             } => {
                 let (host, port, default_host_hdr) = extract_url_host_port(url, 443)?;
+                let allow_loopback_target = is_configured_loopback_host(&host);
                 let tls_name_str = upstream_server_name.as_deref().unwrap_or(&host);
                 let server_name = ServerName::try_from(tls_name_str.to_owned()).map_err(|_| {
                     HostdError::Config(format!("invalid upstream TLS server name {tls_name_str:?}"))
@@ -215,6 +281,7 @@ impl HttpProxyServer {
                     upstream_host_header: upstream_host.clone().unwrap_or(default_host_hdr),
                     server_name,
                     tls_connector,
+                    allow_loopback_target,
                 }
             }
             UpstreamTarget::UnixSocket {
@@ -224,6 +291,7 @@ impl HttpProxyServer {
                 peer_cred_policy,
             } => {
                 peer_cred_policy.validate()?;
+                self.config.dial_guard.check_unix_socket_path(path)?;
                 PreparedBackend::UnixSocket {
                     path: path.clone(),
                     upstream_host_header: upstream_host.clone().unwrap_or_else(|| fqdn.clone()),
@@ -340,15 +408,81 @@ impl HttpProxyServer {
         self.cert_resolver.remove_cert(&key);
     }
 
-    fn acquire_peer_permit(&self, peer: Ed25519PublicKey) -> Result<OwnedSemaphorePermit> {
+    pub(super) fn acquire_peer_permit(&self, peer: Ed25519PublicKey) -> Result<PeerStreamPermit> {
+        let max_permits = self.config.max_streams_per_peer;
         let sem = self
             .peer_semaphores
             .entry(peer)
-            .or_insert_with(|| Arc::new(Semaphore::new(self.config.max_streams_per_peer)))
+            .or_insert_with(|| Arc::new(Semaphore::new(max_permits)))
             .clone();
-        sem.try_acquire_owned().map_err(|_| {
-            HostdError::Forbidden("per-peer concurrent stream cap exceeded".to_owned())
-        })
+        match Arc::clone(&sem).try_acquire_owned() {
+            Ok(permit) => Ok(PeerStreamPermit {
+                peer,
+                sem,
+                permit: Some(permit),
+                map: Arc::clone(&self.peer_semaphores),
+                max_permits,
+            }),
+            Err(_) => {
+                // Clean up if the last active holder dropped right after we cloned `sem`.
+                self.peer_semaphores.remove_if(&peer, |_, entry| {
+                    Arc::ptr_eq(entry, &sem)
+                        && entry.available_permits() == max_permits
+                        && Arc::strong_count(entry) == 2
+                });
+                Err(HostdError::Forbidden(
+                    "per-peer concurrent stream cap exceeded".to_owned(),
+                ))
+            }
+        }
+    }
+
+    /// Handles one in-process `tokio::io::duplex` self-dial `ALPN_WEB` stream carrying a
+    /// [`WebStreamPreamble`] followed by full single-SAN TLS 1.3 + RFC 9113 Triple-Lock +
+    /// `AclController` + `Set-Cookie` guard + ingress header sanitization (zero bypass).
+    pub async fn handle_duplex_web_stream(
+        self: &Arc<Self>,
+        peer_pubkey: Ed25519PublicKey,
+        mut stream: tokio::io::DuplexStream,
+        stream_cancel: CancellationToken,
+    ) -> Result<()> {
+        let peer_permit = self.acquire_peer_permit(peer_pubkey)?;
+
+        let preamble = tokio::select! {
+            biased;
+            _ = stream_cancel.cancelled() => {
+                return Err(HostdError::Forbidden(
+                    "self-dial stream cancelled before preamble".to_owned(),
+                ));
+            }
+            res = tokio::time::timeout(
+                self.config.tls_handshake_timeout,
+                WebStreamPreamble::read_from(&mut stream),
+            ) => res
+                .map_err(|_| HostdError::Protocol("timed out reading ALPN_WEB preamble".to_owned()))??,
+        };
+
+        // Local-first automatic peer gossip ingestion before ACL enforcement (exact parity
+        // with `handle_iroh_web_stream`).
+        if !preamble.gossip_entries_cbor.is_empty()
+            && let Err(err) = self
+                .acl
+                .ingest_peer_gossip_cbor(&preamble.gossip_entries_cbor)
+                .await
+        {
+            debug!(%err, "ignored invalid peer gossip entry on duplex ALPN_WEB preamble");
+        }
+
+        let cancellable =
+            CancellableStream::new(stream, stream_cancel.clone(), HOSTD_CLOSE_CODE_REVOKED);
+        self.serve_tls_stream_inner(
+            peer_pubkey,
+            preamble.target_fqdn,
+            cancellable,
+            stream_cancel,
+            peer_permit,
+        )
+        .await
     }
 
     /// Handles one framed `ALPN_WEB` `iroh` bidirectional stream (`WebStreamPreamble`
@@ -429,7 +563,7 @@ impl HttpProxyServer {
         stream_target_fqdn: String,
         stream: S,
         stream_cancel: CancellationToken,
-        peer_permit: OwnedSemaphorePermit,
+        peer_permit: PeerStreamPermit,
     ) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -541,6 +675,7 @@ impl HttpProxyServer {
         if negotiated_h2 {
             let conn = server_http2::Builder::new(TokioExecutor::new())
                 .timer(TokioTimer::new())
+                .max_concurrent_streams(self.config.max_h2_concurrent_streams)
                 .serve_connection(io, service);
             tokio::select! {
                 biased;
@@ -587,7 +722,7 @@ impl HttpProxyServer {
         stream_target_fqdn: &str,
         tls_sni: &str,
         session_guard: Arc<SessionCancellationGuard>,
-        peer_permit: Arc<OwnedSemaphorePermit>,
+        peer_permit: Arc<PeerStreamPermit>,
         bridge_done_guard: Arc<CancelOnDrop>,
     ) -> Response<HostdBody> {
         let cancel = session_guard.token();

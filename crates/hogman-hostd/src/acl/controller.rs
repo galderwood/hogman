@@ -26,6 +26,11 @@ use crate::config::ShareScope;
 use crate::http_proxy::ShareCertResolver;
 use crate::{HostdError, Result};
 
+/// Callback invoked whenever [`AclController`] ingests newly verified external Layer-0
+/// entries (via `ALPN_REVOCATION_PUSH` or `WebStreamPreamble` peer gossip) so an embedded
+/// daemon's single writer can persist them cleanly.
+pub type ExternalEntriesHook = Arc<dyn Fn(Vec<SignedLogEntry>) + Send + Sync>;
+
 pub(super) struct AuthorityRuntimeState {
     pub(super) state: AuthorityState,
     pub(super) checkpoint_blobs: BTreeMap<u64, CheckpointBlob>,
@@ -53,6 +58,7 @@ pub struct AclController {
     pub(super) pending_delete: AtomicBool,
     pub(super) self_revoked_cancel: CancellationToken,
     cert_resolver: std::sync::RwLock<Option<Arc<ShareCertResolver>>>,
+    pub(super) on_external_entries: std::sync::RwLock<Option<ExternalEntriesHook>>,
     pub(super) latest_ack: std::sync::RwLock<Option<RevocationAck>>,
     pub(super) ack_tx: broadcast::Sender<RevocationAck>,
     pub(super) state_rev_tx: watch::Sender<u64>,
@@ -236,6 +242,7 @@ impl AclController {
             pending_delete: AtomicBool::new(initial_pending_delete),
             self_revoked_cancel,
             cert_resolver: std::sync::RwLock::new(None),
+            on_external_entries: std::sync::RwLock::new(None),
             latest_ack: std::sync::RwLock::new(None),
             ack_tx,
             state_rev_tx,
@@ -261,6 +268,12 @@ impl AclController {
         if let Some(resolver) = self.cert_resolver.read().expect("poisoned").as_ref() {
             resolver.clear();
         }
+    }
+
+    /// Attaches an optional callback invoked with newly applied external Layer-0 entries
+    /// ingested via `ALPN_REVOCATION_PUSH` or `WebStreamPreamble` peer gossip.
+    pub fn set_on_external_entries_hook(&self, hook: Option<ExternalEntriesHook>) {
+        *self.on_external_entries.write().expect("poisoned") = hook;
     }
 
     /// Returns the configured durable persistence path, if any.

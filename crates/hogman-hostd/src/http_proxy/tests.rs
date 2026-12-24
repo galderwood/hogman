@@ -29,7 +29,10 @@ fn triple_lock_enforces_exact_4_way_equality_and_header_rules() {
         .header(header::HOST, "APP--MYPEN.PENS.EXAMPLE:443")
         .body(())
         .unwrap();
-    assert_eq!(verify_triple_lock(&req_443, fqdn, fqdn), Ok(fqdn.to_owned()));
+    assert_eq!(
+        verify_triple_lock(&req_443, fqdn, fqdn),
+        Ok(fqdn.to_owned())
+    );
 
     // 3. SNI != Host -> 421 Misdirected Request
     let req_bad_host = Request::builder()
@@ -136,8 +139,7 @@ fn set_cookie_guard_blocks_wider_domains_and_preserves_exact_and_host_only() {
         HeaderValue::from_static("legacy=1"),
     );
 
-    let stripped =
-        enforce_set_cookie_guard(&mut headers, fqdn, SetCookieGuardMode::Strip).unwrap();
+    let stripped = enforce_set_cookie_guard(&mut headers, fqdn, SetCookieGuardMode::Strip).unwrap();
     assert_eq!(stripped, 3);
     assert!(headers.get("set-cookie2").is_none());
 
@@ -245,7 +247,10 @@ fn websocket_upgrade_validation_rejects_h2c_smuggling_and_verifies_rfc6455_accep
     // strip_hop_by_hop_headers unconditionally strips Connection/Upgrade/HTTP2-Settings and
     // dynamic Connection tokens; when preserve_upgrade=true it inserts ONLY canonical headers.
     let mut hdrs = http::HeaderMap::new();
-    hdrs.insert(header::CONNECTION, HeaderValue::from_static("Upgrade, X-Hogman-Peer-Id"));
+    hdrs.insert(
+        header::CONNECTION,
+        HeaderValue::from_static("Upgrade, X-Hogman-Peer-Id"),
+    );
     hdrs.append(header::UPGRADE, HeaderValue::from_static("websocket"));
     hdrs.append(header::UPGRADE, HeaderValue::from_static("h2c"));
     hdrs.insert(
@@ -266,10 +271,7 @@ fn websocket_upgrade_validation_rejects_h2c_smuggling_and_verifies_rfc6455_accep
 
     let mut stripped_ws = hdrs;
     strip_hop_by_hop_headers(&mut stripped_ws, true);
-    assert_eq!(
-        stripped_ws.get_all(header::CONNECTION).iter().count(),
-        1
-    );
+    assert_eq!(stripped_ws.get_all(header::CONNECTION).iter().count(), 1);
     assert_eq!(stripped_ws.get(header::CONNECTION).unwrap(), "Upgrade");
     assert_eq!(stripped_ws.get_all(header::UPGRADE).iter().count(), 1);
     assert_eq!(stripped_ws.get(header::UPGRADE).unwrap(), "websocket");
@@ -313,4 +315,184 @@ fn websocket_upgrade_validation_rejects_h2c_smuggling_and_verifies_rfc6455_accep
         &wrong_accept_101,
         &expected_accept
     ));
+}
+
+fn make_unit_proxy_acl() -> std::sync::Arc<crate::acl::AclController> {
+    use hogman_dag::{
+        AuthorityState, DirectorySnapshot, Ed25519SecretKey, EntryHash, GeneratedRecoveryBundle,
+        GenesisOp, Gmk, HybridKemKeyPair, LogOp, PROTOCOL_VERSION, SigAlg, UnsignedLogEntry,
+        WrapAlg, compute_key_commit, encrypt_directory, sign_device_pop, wrap_gmk,
+    };
+
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let (group_id, rec) = GeneratedRecoveryBundle::generate_for_genesis(
+        &owner_sk.public_key(),
+        WrapAlg::X25519MlKem768,
+    )
+    .unwrap();
+    let host_sk = Ed25519SecretKey::generate().unwrap();
+    let host_pk = host_sk.public_key();
+    let host_kem = HybridKemKeyPair::generate_with_alg(WrapAlg::X25519MlKem768).unwrap();
+    let host_ek = host_kem.public_key().unwrap();
+    let host_pop = sign_device_pop(&host_sk, &group_id, &host_ek).unwrap();
+    let gmk = Gmk::generate().unwrap();
+    let genesis = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 1,
+        prev_hash: EntryHash::ZERO,
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::Genesis(Box::new(GenesisOp {
+            pk_owner: owner_sk.public_key(),
+            owner_key_alg: SigAlg::Ed25519,
+            pk_recovery: rec.pk_recovery,
+            recovery_key_alg: SigAlg::Ed25519,
+            ek_recovery: rec.ek_recovery.clone(),
+            enc_dk_recovery: rec.enc_dk_recovery.clone(),
+            initial_device_pubkey: host_pk,
+            initial_device_key_alg: SigAlg::Ed25519,
+            initial_device_ek: host_ek.clone(),
+            initial_device_pop: host_pop,
+            initial_device_is_host: true,
+            initial_device_wrap: wrap_gmk(&gmk, &host_ek, &group_id, 1, 1, &host_pk).unwrap(),
+            recovery_wrap: wrap_gmk(&gmk, &rec.ek_recovery, &group_id, 1, 1, &rec.pk_recovery)
+                .unwrap(),
+            key_commit: compute_key_commit(&group_id, 1, 1, &gmk),
+            directory: encrypt_directory(
+                &gmk,
+                &group_id,
+                1,
+                1,
+                1,
+                &owner_sk.public_key(),
+                &DirectorySnapshot::default(),
+            )
+            .unwrap(),
+            min_sig_alg: SigAlg::Ed25519,
+            min_wrap_alg: WrapAlg::X25519MlKem768,
+            freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                &rec.sk_recovery,
+                group_id,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    - 60,
+            )
+            .unwrap(),
+            owner_ek_hash: None,
+        })),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    let state = AuthorityState::from_genesis(genesis).unwrap();
+    crate::acl::AclController::new(state, host_pk, Some(host_sk)).unwrap()
+}
+
+#[test]
+fn peer_semaphores_prune_back_to_zero_across_50_peers_and_h2_limit_is_wired() {
+    use hogman_dag::Ed25519PublicKey;
+
+    hogman_net::ensure_crypto_provider();
+    let acl = make_unit_proxy_acl();
+    let resolver = ShareCertResolver::new();
+
+    // Zero H2 max_concurrent_streams fails closed.
+    let bad_cfg = HttpProxyConfig {
+        max_h2_concurrent_streams: 0,
+        ..HttpProxyConfig::default()
+    };
+    assert!(
+        HttpProxyServer::new(
+            std::sync::Arc::clone(&acl),
+            std::sync::Arc::clone(&resolver),
+            bad_cfg,
+            rustls::RootCertStore::empty(),
+        )
+        .is_err()
+    );
+
+    let cfg = HttpProxyConfig {
+        max_streams_per_peer: 2,
+        max_h2_concurrent_streams: 64,
+        ..HttpProxyConfig::default()
+    };
+    let proxy = HttpProxyServer::new(acl, resolver, cfg, rustls::RootCertStore::empty()).unwrap();
+    assert_eq!(proxy.max_h2_concurrent_streams(), 64);
+    assert_eq!(proxy.tracked_peer_semaphore_count(), 0);
+
+    let mut held_permits = Vec::new();
+    for i in 0u8..50 {
+        let peer = Ed25519PublicKey([i.wrapping_add(1); 32]);
+        let p1 = proxy
+            .acquire_peer_permit(peer)
+            .expect("first permit must succeed");
+        let p2 = proxy
+            .acquire_peer_permit(peer)
+            .expect("second permit must succeed");
+        // Exceeding per-peer cap fails cleanly without leaking or corrupting tracking.
+        assert!(proxy.acquire_peer_permit(peer).is_err());
+        held_permits.push((p1, p2));
+    }
+    assert_eq!(proxy.tracked_peer_semaphore_count(), 50);
+
+    // Dropping one permit per peer still keeps every peer tracked.
+    let mut second_half = Vec::new();
+    for (p1, p2) in held_permits {
+        drop(p1);
+        second_half.push(p2);
+    }
+    assert_eq!(proxy.tracked_peer_semaphore_count(), 50);
+
+    // Dropping remaining permits prunes every idle peer entry back to 0.
+    drop(second_half);
+    assert_eq!(
+        proxy.tracked_peer_semaphore_count(),
+        0,
+        "peer_semaphores must shrink back to 0 once all streams finish"
+    );
+}
+
+#[test]
+fn register_share_rejects_unix_socket_inside_forbidden_prefix() {
+    use crate::config::{ShareConfig, ShareScope, UpstreamTarget};
+    use crate::sidecar::{UnixPeerCredPolicy, UnixSocketAccessMode};
+    use crate::ssrf::{DialGuard, IdentityHeaderConfig};
+
+    hogman_net::ensure_crypto_provider();
+    let acl = make_unit_proxy_acl();
+    let resolver = ShareCertResolver::new();
+    let state_dir = std::env::temp_dir().join(format!("hogman-proxy-state-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&state_dir);
+
+    let cfg = HttpProxyConfig {
+        dial_guard: DialGuard::new().with_forbidden_unix_prefixes(vec![state_dir.clone()]),
+        ..HttpProxyConfig::default()
+    };
+    let proxy = HttpProxyServer::new(acl, resolver, cfg, rustls::RootCertStore::empty()).unwrap();
+
+    let evil_share = ShareConfig {
+        fqdn: "sock--mypen.pens.example".to_owned(),
+        scope: ShareScope::RootPen,
+        target: UpstreamTarget::UnixSocket {
+            path: state_dir.join("daemon.sock"),
+            upstream_host: None,
+            access_mode: UnixSocketAccessMode::PrivateOwnerOnly,
+            peer_cred_policy: UnixPeerCredPolicy::sealed_default(),
+        },
+        identity_headers: IdentityHeaderConfig::default(),
+        set_cookie_guard: SetCookieGuardMode::Strip,
+    };
+    assert!(matches!(
+        proxy.register_share(&evil_share),
+        Err(crate::HostdError::Ssrf(_))
+    ));
+    assert_eq!(proxy.route_count(), 0);
+
+    let _ = std::fs::remove_dir_all(&state_dir);
 }

@@ -4287,3 +4287,178 @@ async fn d100_self_revoke_own_host_triggers_full_quarantine_teardown() {
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn g6_replace_verified_authority_state_fail_closed_and_external_entries_hook() {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    use hogman_dag::{
+        CanonicalCbor, PROTOCOL_VERSION, SelfRevokeDeviceOp, SigAlg, UnsignedLogEntry,
+    };
+
+    use crate::http_proxy::ShareCertResolver;
+
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let host_sk = Ed25519SecretKey::generate().unwrap();
+    let host_pk = host_sk.public_key();
+    let peer_a_sk = Ed25519SecretKey::generate().unwrap();
+    let peer_a_pk = peer_a_sk.public_key();
+    let peer_b_sk = Ed25519SecretKey::generate().unwrap();
+    let peer_b_pk = peer_b_sk.public_key();
+
+    let (group_id, _rec, gmk, genesis) = make_unit_test_genesis(&owner_sk, &host_sk);
+    let mut state = AuthorityState::from_genesis(genesis).unwrap();
+    let add_a = make_unit_test_add_device(&state, &owner_sk, &gmk, &peer_a_sk);
+    state.apply_entry(add_a, None).unwrap();
+    let add_b = make_unit_test_add_device(&state, &owner_sk, &gmk, &peer_b_sk);
+    state.apply_entry(add_b, None).unwrap();
+    let prev_state = state.clone();
+
+    let acl = AclController::new(state.clone(), host_pk, Some(host_sk)).unwrap();
+    assert!(acl.authority_log_path().is_none());
+
+    let forwarded_entries: Arc<Mutex<Vec<SignedLogEntry>>> = Arc::new(Mutex::new(Vec::new()));
+    let forwarded_clone = Arc::clone(&forwarded_entries);
+    acl.set_on_external_entries_hook(Some(Arc::new(move |entries| {
+        forwarded_clone.lock().unwrap().extend(entries);
+    })));
+
+    let cert_resolver = ShareCertResolver::new();
+    let fqdn = "app--g6test.p.example.invalid";
+    cert_resolver.insert_cert(fqdn, make_test_certified_key(fqdn));
+    acl.attach_cert_resolver(Arc::clone(&cert_resolver));
+
+    let sess_a = acl
+        .register_and_authorize(peer_a_pk, AclScope::RootPen)
+        .await
+        .unwrap();
+    let closer_a = Arc::new(RecordingConnCloser::default());
+    let _conn_a = acl
+        .register_and_authorize_connection(
+            peer_a_pk,
+            Arc::clone(&closer_a) as Arc<dyn ConnectionCloser>,
+        )
+        .await
+        .unwrap();
+
+    let sess_b = acl
+        .register_and_authorize(peer_b_pk, AclScope::RootPen)
+        .await
+        .unwrap();
+    let closer_b = Arc::new(RecordingConnCloser::default());
+    let _conn_b = acl
+        .register_and_authorize_connection(
+            peer_b_pk,
+            Arc::clone(&closer_b) as Arc<dyn ConnectionCloser>,
+        )
+        .await
+        .unwrap();
+
+    // 1. replace_verified_authority_state kicks peer_a without invoking on_external_entries.
+    let revoke_a = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: peer_a_pk,
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::SelfRevokeDevice(SelfRevokeDeviceOp {
+            device_pubkey: peer_a_pk,
+        }),
+    }
+    .sign(&peer_a_sk)
+    .unwrap();
+    state.apply_entry(revoke_a, None).unwrap();
+
+    let mut rev_rx = acl.subscribe_state_rev();
+    let rev_before = *rev_rx.borrow_and_update();
+    acl.replace_verified_authority_state(state.clone(), BTreeMap::new())
+        .await
+        .expect("verified replacement state must apply cleanly");
+    assert_eq!(*rev_rx.borrow_and_update(), rev_before + 1);
+    assert!(sess_a.token().is_cancelled());
+    assert_eq!(closer_a.closed_code(), Some(HOSTD_CLOSE_CODE_REVOKED));
+    assert!(!sess_b.token().is_cancelled());
+    assert_eq!(closer_b.closed_code(), None);
+    assert!(
+        forwarded_entries.lock().unwrap().is_empty(),
+        "daemon-pushed replace_verified_authority_state must not echo back to external hook"
+    );
+
+    // 2. Rollback to prev_state (older head_seq) MUST be rejected.
+    let rollback_err = acl
+        .replace_verified_authority_state(prev_state, BTreeMap::new())
+        .await
+        .expect_err("rollback to older head_seq must be rejected");
+    assert!(
+        rollback_err.to_string().contains("rollback"),
+        "unexpected rollback error: {rollback_err}"
+    );
+
+    // 3. Peer gossip entry revoking peer_b IS forwarded to on_external_entries hook.
+    let revoke_b = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: peer_b_pk,
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::SelfRevokeDevice(SelfRevokeDeviceOp {
+            device_pubkey: peer_b_pk,
+        }),
+    }
+    .sign(&peer_b_sk)
+    .unwrap();
+    let gossip_cbor = revoke_b.to_canonical_cbor().unwrap();
+    let applied = acl
+        .ingest_peer_gossip_cbor(&[gossip_cbor])
+        .await
+        .expect("gossip entry must apply cleanly");
+    assert_eq!(applied, 1);
+    assert!(sess_b.token().is_cancelled());
+    assert_eq!(closer_b.closed_code(), Some(HOSTD_CLOSE_CODE_REVOKED));
+    assert_eq!(forwarded_entries.lock().unwrap().len(), 1);
+    assert_eq!(
+        forwarded_entries.lock().unwrap()[0].body.seq,
+        revoke_b.body.seq
+    );
+
+    // 4. fail_closed_unverified_state immediately quarantines, clears certs, cancels host sessions.
+    let host_sess = acl
+        .register_and_authorize(host_pk, AclScope::RootPen)
+        .await
+        .unwrap();
+    let host_closer = Arc::new(RecordingConnCloser::default());
+    let _host_conn = acl
+        .register_and_authorize_connection(
+            host_pk,
+            Arc::clone(&host_closer) as Arc<dyn ConnectionCloser>,
+        )
+        .await
+        .unwrap();
+    let self_revoked_tok = acl.self_revoked_token();
+    let rev_before_fc = *rev_rx.borrow_and_update();
+
+    acl.fail_closed_unverified_state("unverified daemon snapshot");
+
+    assert!(acl.is_self_revoked());
+    assert!(self_revoked_tok.is_cancelled());
+    assert!(cert_resolver.is_empty());
+    assert!(host_sess.token().is_cancelled());
+    assert_eq!(host_closer.closed_code(), Some(HOSTD_CLOSE_CODE_REVOKED));
+    assert_eq!(*rev_rx.borrow_and_update(), rev_before_fc + 1);
+    assert!(
+        acl.register_and_authorize(host_pk, AclScope::RootPen)
+            .await
+            .is_err()
+    );
+}

@@ -13,7 +13,7 @@ use super::headers::{
     enforce_set_cookie_guard, harden_response_headers, hardened_text_response,
     strip_hop_by_hop_headers,
 };
-use super::server::{HttpProxyServer, PreparedBackend, ShareRoute};
+use super::server::{HttpProxyServer, PeerStreamPermit, PreparedBackend, ShareRoute};
 use super::stream::{BoxedUpstreamIo, CancelOnDrop, CancellableIncomingBody};
 use super::websocket::{
     compute_websocket_accept, extract_validated_websocket_key, validate_websocket_upgrade_response,
@@ -21,7 +21,8 @@ use super::websocket::{
 use crate::acl::SessionCancellationGuard;
 use crate::folder::{HostdBody, empty_body};
 use crate::ssrf::{
-    IdentityScope, UpstreamPolicy, resolve_and_dial_tcp, sanitize_and_inject_identity_headers,
+    IdentityScope, UpstreamPolicy, resolve_and_dial_tcp_with_guard,
+    sanitize_and_inject_identity_headers,
 };
 use crate::{HostdError, Result};
 
@@ -31,7 +32,7 @@ impl HttpProxyServer {
         mut client_req: Request<Incoming>,
         route: Arc<ShareRoute>,
         session_guard: Arc<SessionCancellationGuard>,
-        peer_permit: Arc<OwnedSemaphorePermit>,
+        peer_permit: Arc<PeerStreamPermit>,
         share_permit: OwnedSemaphorePermit,
         bridge_done_guard: Arc<CancelOnDrop>,
     ) -> Response<HostdBody> {
@@ -88,7 +89,10 @@ impl HttpProxyServer {
             Err(HostdError::Ssrf(msg)) => {
                 warn!(%msg, "blocked SSRF upstream dial");
                 debug!(share = %route.fqdn, %msg, "blocked SSRF upstream dial details");
-                return hardened_text_response(StatusCode::FORBIDDEN, "upstream blocked by SSRF policy\n");
+                return hardened_text_response(
+                    StatusCode::FORBIDDEN,
+                    "upstream blocked by SSRF policy\n",
+                );
             }
             Err(HostdError::Forbidden(msg)) => {
                 warn!(%msg, "blocked upstream by peer cred / policy");
@@ -102,18 +106,21 @@ impl HttpProxyServer {
             }
         };
 
-        let (mut sender, conn) =
-            match hyper::client::conn::http1::handshake(TokioIo::new(upstream_io)).await {
-                Ok(pair) => pair,
-                Err(err) => {
-                    warn!(%err, "upstream HTTP/1.1 handshake failed");
-                    debug!(share = %route.fqdn, %err, "upstream HTTP/1.1 handshake failure details");
-                    return hardened_text_response(
-                        StatusCode::BAD_GATEWAY,
-                        "upstream handshake failed\n",
-                    );
-                }
-            };
+        let (mut sender, conn) = match hyper::client::conn::http1::handshake(TokioIo::new(
+            upstream_io,
+        ))
+        .await
+        {
+            Ok(pair) => pair,
+            Err(err) => {
+                warn!(%err, "upstream HTTP/1.1 handshake failed");
+                debug!(share = %route.fqdn, %err, "upstream HTTP/1.1 handshake failure details");
+                return hardened_text_response(
+                    StatusCode::BAD_GATEWAY,
+                    "upstream handshake failed\n",
+                );
+            }
+        };
 
         // Drive upstream HTTP/1.1 connection with upgrade support and wire its AbortHandle
         // directly to SessionCancellationGuard!
@@ -289,7 +296,10 @@ impl HttpProxyServer {
             Ok(r) => r,
             Err(_) => {
                 conn_task.abort();
-                return hardened_text_response(StatusCode::BAD_REQUEST, "invalid upstream request\n");
+                return hardened_text_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid upstream request\n",
+                );
             }
         };
 
@@ -334,12 +344,19 @@ impl HttpProxyServer {
         upstream_policy: &UpstreamPolicy,
     ) -> Result<BoxedUpstreamIo> {
         match backend {
-            PreparedBackend::Http { host, port, .. } => {
-                let (tcp, _addr) = resolve_and_dial_tcp(
+            PreparedBackend::Http {
+                host,
+                port,
+                allow_loopback_target,
+                ..
+            } => {
+                let (tcp, _addr) = resolve_and_dial_tcp_with_guard(
                     host,
                     *port,
                     upstream_policy,
                     self.config.upstream_dial_timeout,
+                    &self.config.dial_guard,
+                    *allow_loopback_target,
                 )
                 .await?;
                 Ok(Box::new(tcp))
@@ -349,13 +366,16 @@ impl HttpProxyServer {
                 port,
                 server_name,
                 tls_connector,
+                allow_loopback_target,
                 ..
             } => {
-                let (tcp, _addr) = resolve_and_dial_tcp(
+                let (tcp, _addr) = resolve_and_dial_tcp_with_guard(
                     host,
                     *port,
                     upstream_policy,
                     self.config.upstream_dial_timeout,
+                    &self.config.dial_guard,
+                    *allow_loopback_target,
                 )
                 .await?;
                 let tls = tokio::time::timeout(
@@ -364,7 +384,9 @@ impl HttpProxyServer {
                 )
                 .await
                 .map_err(|_| HostdError::Upstream("upstream TLS handshake timed out".to_owned()))?
-                .map_err(|err| HostdError::Upstream(format!("upstream TLS handshake failed: {err}")))?;
+                .map_err(|err| {
+                    HostdError::Upstream(format!("upstream TLS handshake failed: {err}"))
+                })?;
                 Ok(Box::new(tls))
             }
             PreparedBackend::UnixSocket {
@@ -373,6 +395,9 @@ impl HttpProxyServer {
                 peer_cred_policy,
                 ..
             } => {
+                // Re-validate against live forbidden Unix prefixes right before dialing
+                // (catches symlinks created after share registration).
+                self.config.dial_guard.check_unix_socket_path(path)?;
                 #[cfg(unix)]
                 {
                     let unix = crate::sidecar::connect_verified_unix_socket(

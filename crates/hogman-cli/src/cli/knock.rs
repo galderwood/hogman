@@ -1713,6 +1713,7 @@ mod tests {
         let approved: serde_json::Value = serde_json::from_str(&io_ok.output).unwrap();
         assert_eq!(approved["is_host"], false);
         assert_eq!(approved["handle"], "owner");
+        assert_eq!(approved["sas"], k.sas);
     }
 
     #[tokio::test]

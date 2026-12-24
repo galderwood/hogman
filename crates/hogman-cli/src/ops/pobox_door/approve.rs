@@ -93,6 +93,9 @@ pub struct PoboxApprovedDevice {
     pub auto_cert_grant_seq: Option<u64>,
     pub auto_cert_expires_at_unix: Option<i64>,
     pub auto_renew_enabled: bool,
+    /// 6-digit verification SAS displayed to the approver for `JoinPen` door approvals.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sas: Option<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -258,6 +261,7 @@ async fn commit_pobox_add_device(
         auto_cert_grant_seq,
         auto_cert_expires_at_unix,
         auto_renew_enabled,
+        sas: None,
     })
 }
 
@@ -566,7 +570,7 @@ pub async fn approve_pobox_join_drop(
         );
     }
 
-    let approved = commit_pobox_add_device(
+    let mut approved = commit_pobox_add_device(
         store,
         keychain,
         client,
@@ -583,6 +587,7 @@ pub async fn approve_pobox_join_drop(
         no_auto_renew,
     )
     .await?;
+    approved.sas = Some(drop.sas.clone());
 
     if close_door_after {
         let _ = client

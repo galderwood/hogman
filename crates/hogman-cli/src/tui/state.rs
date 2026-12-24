@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use hogman_dag::pobox::{DoorKind, POBOX_MAX_DROPS_LIMIT};
+use hogman_dag::pobox::DoorKind;
 
 use crate::config::HogmanConfig;
 use crate::daemon::{
@@ -647,7 +647,6 @@ pub enum ModalState {
         pen_slug: String,
         door_kind: DoorKind,
         ttl_preset: DoorTtlPreset,
-        max_drops: u8,
         error: Option<String>,
     },
     OpenDoorAlreadyExists {
@@ -1599,23 +1598,6 @@ impl TuiState {
         if self.log_lines.len() > MAX_LOG_LINES {
             let excess = self.log_lines.len() - MAX_LOG_LINES;
             self.log_lines.drain(0..excess);
-        }
-    }
-
-    /// Clamps `max_drops` according to `door_kind`: locked to `1` for `AddOwnDevice` and
-    /// `1..=POBOX_MAX_DROPS_LIMIT` for `JoinPen`.
-    pub const fn clamp_door_max_drops(door_kind: DoorKind, desired: u8) -> u8 {
-        match door_kind {
-            DoorKind::AddOwnDevice => 1,
-            DoorKind::JoinPen => {
-                if desired < 1 {
-                    1
-                } else if desired > POBOX_MAX_DROPS_LIMIT {
-                    POBOX_MAX_DROPS_LIMIT
-                } else {
-                    desired
-                }
-            }
         }
     }
 }

@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyModifiers};
 use hogman_dag::names::ShareLabel;
-use hogman_dag::pobox::DoorKind;
+use hogman_dag::pobox::{DoorKind, POBOX_DEFAULT_MAX_DROPS};
 
 use super::super::commands::{
     ModalConfirmDecision, check_pen_mutable, evaluate_modal_confirmation,
@@ -104,7 +104,6 @@ pub(super) fn handle_modal_key_event(
             pen_slug,
             door_kind,
             ttl_preset,
-            max_drops,
             error,
         }) => {
             match code {
@@ -116,28 +115,14 @@ pub(super) fn handle_modal_key_event(
                     *ttl_preset = ttl_preset.next();
                     *error = None;
                 }
-                KeyCode::Char('+' | '=') | KeyCode::Up => {
-                    if *door_kind == DoorKind::JoinPen {
-                        *max_drops =
-                            TuiState::clamp_door_max_drops(*door_kind, max_drops.saturating_add(1));
-                        *error = None;
-                    } else {
-                        *error = Some("AddOwnDevice doors are locked to 1 drop.".to_owned());
-                    }
-                }
-                KeyCode::Char('-' | '_') | KeyCode::Down => {
-                    if *door_kind == DoorKind::JoinPen {
-                        *max_drops =
-                            TuiState::clamp_door_max_drops(*door_kind, max_drops.saturating_sub(1));
-                        *error = None;
-                    } else {
-                        *error = Some("AddOwnDevice doors are locked to 1 drop.".to_owned());
-                    }
-                }
                 KeyCode::Enter => {
                     let pen = pen_slug.clone();
                     let ttl_secs = ttl_preset.secs();
-                    let drops = TuiState::clamp_door_max_drops(*door_kind, *max_drops);
+                    let drops = if *door_kind == DoorKind::JoinPen {
+                        POBOX_DEFAULT_MAX_DROPS
+                    } else {
+                        1
+                    };
                     if !check_modal_pen_mutable(state, &pen, now) {
                         return KeyAction::None;
                     }
@@ -405,9 +390,11 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
                         decision: DoorKnockDecision::Decline { knock_id },
                     }
                 } else {
-                    state.push_log(LogLevel::Warn, "Skipped join request.");
-                    state.set_toast(LogLevel::Warn, "Skipped join request.", now);
-                    KeyAction::None
+                    KeyAction::DeclineDoorDrop {
+                        pen_slug,
+                        door_id_hex,
+                        knock_id,
+                    }
                 }
             }
             ModalConfirmDecision::Invalid(err) => {
@@ -462,7 +449,11 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
                         decision: DoorKnockDecision::Decline { knock_id },
                     }
                 } else {
-                    KeyAction::None
+                    KeyAction::DeclineDoorDrop {
+                        pen_slug,
+                        door_id_hex,
+                        knock_id,
+                    }
                 }
             }
             ModalConfirmDecision::Invalid(err) => {

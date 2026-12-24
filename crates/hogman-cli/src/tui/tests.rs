@@ -1491,10 +1491,13 @@ fn open_door_live_band_is_borderless_at_x0_and_never_mentions_join() {
 }
 
 #[test]
-fn open_door_config_enforces_owner_1_to_10_and_non_owner_locked_1() {
-    let now = Instant::now();
+fn open_door_config_uses_streaming_default_for_owner_and_single_use_for_non_owner() {
+    use hogman_dag::pobox::POBOX_DEFAULT_MAX_DROPS;
 
-    // 1. Owner opens JoinPen config (default 1h, max_drops 10, adjustable 1..=10).
+    let now = Instant::now();
+    let theme = Theme::amber();
+
+    // 1. Owner opens JoinPen config (default 1h, no max_drops picker; emits POBOX_DEFAULT_MAX_DROPS = 100).
     let mut owner_state = sample_multi_pen_state();
     let _ = press(&mut owner_state, KeyCode::Char('o'), now);
     assert!(matches!(
@@ -1502,23 +1505,28 @@ fn open_door_config_enforces_owner_1_to_10_and_non_owner_locked_1() {
         Some(ModalState::OpenDoorConfig {
             door_kind: DoorKind::JoinPen,
             ttl_preset: DoorTtlPreset::OneHour,
-            max_drops: 10,
             ..
         })
     ));
+    let modal_text = buffer_text(&render_to_terminal(100, 30, &owner_state, &theme));
+    assert!(modal_text.contains("streams knocks until closed"));
+    assert!(modal_text.contains("Press c anytime to close door & wipe all pending knocks."));
+    assert!(!modal_text.contains("Max drops:"));
+
     let _ = press(&mut owner_state, KeyCode::Right, now);
+    // `+`/`-` are ignored since the max_drops picker was removed.
     let _ = press(&mut owner_state, KeyCode::Char('-'), now);
-    let _ = press(&mut owner_state, KeyCode::Char('-'), now);
+    let _ = press(&mut owner_state, KeyCode::Char('+'), now);
     assert_eq!(
         press(&mut owner_state, KeyCode::Enter, now),
         KeyAction::OpenDoor {
             pen_slug: "pen-a".to_owned(),
             ttl_secs: 86_400,
-            max_drops: 8,
+            max_drops: POBOX_DEFAULT_MAX_DROPS,
         }
     );
 
-    // 2. Non-owner opens AddOwnDevice config locked to max_drops = 1!
+    // 2. Non-owner opens AddOwnDevice config (single-use; emits max_drops = 1).
     let mut mem_state = sample_multi_pen_state();
     mem_state.select_pen("pen-b");
     let _ = press(&mut mem_state, KeyCode::Char('o'), now);
@@ -1526,10 +1534,11 @@ fn open_door_config_enforces_owner_1_to_10_and_non_owner_locked_1() {
         mem_state.modal,
         Some(ModalState::OpenDoorConfig {
             door_kind: DoorKind::AddOwnDevice,
-            max_drops: 1,
             ..
         })
     ));
+    let mem_modal_text = buffer_text(&render_to_terminal(100, 30, &mem_state, &theme));
+    assert!(mem_modal_text.contains("single-use"));
     let _ = press(&mut mem_state, KeyCode::Char('+'), now);
     assert_eq!(
         press(&mut mem_state, KeyCode::Enter, now),
@@ -3391,7 +3400,6 @@ fn p1_5_submit_active_modal_fails_closed_on_lifecycle_toctou_and_stale_snapshot_
                 pen_slug: "homepen".to_owned(),
                 door_kind: DoorKind::JoinPen,
                 ttl_preset: DoorTtlPreset::OneHour,
-                max_drops: 10,
                 error: None,
             },
         ];
@@ -3798,4 +3806,302 @@ fn p2_5_prune_stale_live_door_knocks_closes_live_escalation_modal() {
             ..
         })
     ));
+}
+
+#[test]
+fn standalone_door_decline_emits_decline_door_drop_action() {
+    let t0 = Instant::now();
+    let t_ready = t0 + CONFIRM_ENTER_DEBOUNCE;
+    let door_hex = "01".repeat(16);
+
+    // 1. Standalone ApproveKnock Decline (`n`) emits KeyAction::DeclineDoorDrop.
+    let mut state = sample_populated_state();
+    state.open_modal_at(
+        ModalState::ApproveKnock {
+            pen_slug: "homepen".to_owned(),
+            door_id_hex: door_hex.clone(),
+            knock_id: "kk-1".to_owned(),
+            door_kind: DoorKind::JoinPen,
+            handle: "dave".to_owned(),
+            device_name: "dave-box".to_owned(),
+            fingerprint: "1122-3344-5566-7788".to_owned(),
+            wants_host: false,
+            sas_code: "123-456".to_owned(),
+            is_owner_handle_collision: false,
+            from_live_door: false,
+            input: ModalInput::new("n"),
+            error: None,
+        },
+        t0,
+    );
+    assert_eq!(
+        press(&mut state, KeyCode::Enter, t_ready),
+        KeyAction::DeclineDoorDrop {
+            pen_slug: "homepen".to_owned(),
+            door_id_hex: door_hex.clone(),
+            knock_id: "kk-1".to_owned(),
+        }
+    );
+
+    // 2. Standalone ApproveEscalation Decline (`n`) also emits KeyAction::DeclineDoorDrop.
+    state.open_modal_at(
+        ModalState::ApproveEscalation {
+            pen_slug: "homepen".to_owned(),
+            door_id_hex: door_hex.clone(),
+            knock_id: "kk-2".to_owned(),
+            handle: "dave".to_owned(),
+            device_name: "dave-srv".to_owned(),
+            fingerprint: "1122-3344-5566-7788".to_owned(),
+            required_token: "SERVER",
+            from_live_door: false,
+            input: ModalInput::new("n"),
+            error: None,
+        },
+        t0,
+    );
+    assert_eq!(
+        press(&mut state, KeyCode::Enter, t_ready),
+        KeyAction::DeclineDoorDrop {
+            pen_slug: "homepen".to_owned(),
+            door_id_hex: door_hex,
+            knock_id: "kk-2".to_owned(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn vt100_pobox_open_rejects_out_of_range_max_drops_fail_closed() {
+    use super::pobox_door::PoboxDoorController;
+
+    let fx = setup_pobox_tui_fixture("range-fail-closed").await;
+    let mut owner_door = PoboxDoorController::new(fx.state_dir.clone(), true);
+    let mut member_door = PoboxDoorController::new(fx.member_state_dir.clone(), true);
+
+    for bad in [0u8, 101u8] {
+        let owner_err = owner_door
+            .open("farm", 3600, bad)
+            .await
+            .expect_err("owner open must reject out-of-range max_drops fail-closed");
+        assert!(
+            owner_err.to_string().contains("max_drops"),
+            "unexpected owner error for {bad}: {owner_err}"
+        );
+        let member_err = member_door
+            .open("farm", 3600, bad)
+            .await
+            .expect_err("member open must reject out-of-range max_drops fail-closed");
+        assert!(
+            member_err.to_string().contains("max_drops"),
+            "unexpected member error for {bad}: {member_err}"
+        );
+    }
+    assert!(fx.mock.lock().unwrap().doors.is_empty());
+}
+
+#[tokio::test]
+async fn vt100_pobox_streaming_door_never_auto_closes_and_decline_acks_server_drop() {
+    use super::commands::execute_decline_door_drop;
+    use super::pobox_door::{PoboxDoorController, parse_door_id_hex};
+
+    let fx = setup_pobox_tui_fixture("streaming-decline").await;
+    let ctx = CommandContext {
+        state_dir: fx.state_dir.clone(),
+        using_default_state_dir: false,
+        allow_insecure_http: true,
+        config: crate::config::HogmanConfig::default(),
+    };
+    let mut door = PoboxDoorController::new(fx.state_dir.clone(), true)
+        .with_poll_interval(Duration::from_millis(25));
+
+    // 1. Open JoinPen door with pending buffer cap = 2.
+    let active = door.open("farm", 3600, 2).await.unwrap();
+    let door_id = parse_door_id_hex(&active.window_id_hex).unwrap();
+    let door_hex = active.window_id_hex.clone();
+
+    // 2. Fill pending buffer (2/2): bob + mallory.
+    let bob =
+        submit_test_join_knock(&fx.registry_url, &active.door_code, "bob", "bob-box", false).await;
+    let mallory = submit_test_join_knock(
+        &fx.registry_url,
+        &active.door_code,
+        "mallory",
+        "mal-box",
+        false,
+    )
+    .await;
+
+    let mut state = TuiState::new(
+        Some("farm".to_owned()),
+        load_tui_snapshot(&fx.state_dir, false, &ctx.config).await,
+    );
+    state.active_door = Some(active.clone());
+
+    let mut both_arrived = false;
+    for _ in 0..80 {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        drain_door_events_at(&mut state, &mut door, Instant::now());
+        if state.queued_door_knocks.len() == 2 {
+            both_arrived = true;
+            break;
+        }
+    }
+    assert!(both_arrived, "expected live poller to deliver both knocks");
+
+    // 3. Decline mallory -> acks & deletes mallory's drop on server, freeing 1 buffer slot!
+    let dec = door
+        .resolve_knock(DoorKnockDecision::Decline {
+            knock_id: mallory.device_pubkey.to_hex(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(dec, DoorKnockResolution::Declined);
+    assert_eq!(
+        fx.mock
+            .lock()
+            .unwrap()
+            .doors
+            .get(&door_hex)
+            .unwrap()
+            .1
+            .len(),
+        1,
+        "declining a live knock must delete the drop on the server"
+    );
+
+    // 4. Stream carol into the freed slot and approve both bob & carol -> door MUST NOT auto-close!
+    let carol = submit_test_join_knock(
+        &fx.registry_url,
+        &active.door_code,
+        "carol",
+        "carol-box",
+        false,
+    )
+    .await;
+    let res_bob = door
+        .resolve_knock(DoorKnockDecision::Approve {
+            knock_id: bob.device_pubkey.to_hex(),
+            confirm_server: None,
+            confirm_owner_handle: false,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        res_bob,
+        DoorKnockResolution::ApprovedJoin {
+            door_closed: false,
+            ..
+        }
+    ));
+
+    let carol_rep = execute_commit_join_approval(
+        ctx.clone(),
+        "farm".to_owned(),
+        door_hex.clone(),
+        carol.device_pubkey.to_hex(),
+        None,
+        false,
+    )
+    .await;
+    assert!(
+        carol_rep.close_live_door_id.is_none(),
+        "multi-device door (max_drops=2) must NOT auto-close after streaming 3 drops"
+    );
+    let kc = crate::state::LocalFileKeychain::open(fx.state_dir.join("keys")).unwrap();
+    assert!(
+        crate::state::load_door_secret(&kc, &door_id)
+            .unwrap()
+            .is_some()
+    );
+    assert!(fx.mock.lock().unwrap().close_calls.is_empty());
+
+    // 5. Submit 4th knock (`dave`) and decline via standalone `execute_decline_door_drop` ->
+    //    deletes drop on server and returns resolved_request!
+    let dave = submit_test_join_knock(
+        &fx.registry_url,
+        &active.door_code,
+        "dave",
+        "dave-box",
+        false,
+    )
+    .await;
+    assert_eq!(
+        fx.mock
+            .lock()
+            .unwrap()
+            .doors
+            .get(&door_hex)
+            .unwrap()
+            .1
+            .len(),
+        1
+    );
+    let dec_rep = execute_decline_door_drop(
+        ctx.clone(),
+        "farm".to_owned(),
+        door_hex.clone(),
+        dave.device_pubkey.to_hex(),
+    )
+    .await;
+    assert_eq!(
+        dec_rep.resolved_request,
+        Some((
+            "farm".to_owned(),
+            Some(door_hex.clone()),
+            dave.device_pubkey.to_hex(),
+        ))
+    );
+    assert!(
+        fx.mock
+            .lock()
+            .unwrap()
+            .doors
+            .get(&door_hex)
+            .unwrap()
+            .1
+            .is_empty(),
+        "standalone decline must delete the drop on the server"
+    );
+
+    // 6. Stop live poller before testing passive vs recovery inspection so poller doesn't race.
+    drop(door);
+    let junk = b"corrupt-pobox-drop".to_vec();
+    let junk_id = hogman_dag::pobox::compute_door_drop_id(&junk);
+    fx.mock
+        .lock()
+        .unwrap()
+        .doors
+        .get_mut(&door_hex)
+        .unwrap()
+        .1
+        .push(junk);
+
+    // Passive refresh (`auto_handle_recovery = false`) MUST NEVER mutate server drops!
+    let _ = execute_refresh_approvals(ctx.clone(), "farm".to_owned(), false).await;
+    assert_eq!(
+        fx.mock
+            .lock()
+            .unwrap()
+            .doors
+            .get(&door_hex)
+            .unwrap()
+            .1
+            .len(),
+        1,
+        "passive refresh must NOT ack/delete server drops"
+    );
+
+    // Recovery refresh (`auto_handle_recovery = true`) DOES ack corrupt drops on JoinPen doors!
+    let _ = execute_refresh_approvals(ctx, "farm".to_owned(), true).await;
+    assert!(
+        fx.mock
+            .lock()
+            .unwrap()
+            .doors
+            .get(&door_hex)
+            .unwrap()
+            .1
+            .is_empty(),
+        "recovery refresh must ack invalid drops on JoinPen doors"
+    );
+    assert!(fx.mock.lock().unwrap().acked_door_drops.contains(&junk_id));
 }

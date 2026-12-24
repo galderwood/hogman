@@ -26,10 +26,11 @@ use crate::ops::load_or_hydrate_directory;
 use crate::ops::pobox_door::{
     DEFAULT_KNOCK_POLL_INTERVAL, DEFAULT_KNOCK_WAIT_DURATION, KNOCK_WAIT_TIMEOUT_MANUAL_SYNC_MSG,
     KNOCK_WAIT_TIMEOUT_MSG, KnockWaitOutcome, OpenedPoboxDoor, OwnerRequestAction, SubmittedKnock,
-    VerifiedPoboxDrop, approve_pobox_join_drop, backfill_join_drop_directory_if_missing,
-    close_pobox_door, default_max_drops, fetch_and_verify_door_drops, format_duration_brief,
-    forward_device_add_to_owner, list_pobox_owner_requests, open_pobox_door, parse_pobox_door_ttl,
-    poll_knock_pickup, process_pobox_owner_request, submit_pobox_knock, sweep_expired_doors,
+    VerifiedPoboxDrop, ack_pobox_door_drops, approve_pobox_join_drop,
+    backfill_join_drop_directory_if_missing, close_pobox_door, default_max_drops,
+    fetch_and_verify_door_drops, format_duration_brief, forward_device_add_to_owner,
+    list_pobox_owner_requests, open_pobox_door, parse_pobox_door_ttl, poll_knock_pickup,
+    process_pobox_owner_request, submit_pobox_knock, sweep_expired_doors,
 };
 use crate::ops::{
     load_or_init_master_seed, load_owner_secret_key_opt, resolve_pen,
@@ -303,15 +304,14 @@ pub async fn run_pobox_open<IO: ApprovePromptIo>(
             DoorKind::AddOwnDevice => "device-add requests",
         };
         let dur_label = format_duration_brief(ttl_secs);
-        let req_word = if opened.max_drops == 1 {
-            "request"
+        let cap_label = if opened.max_drops == 1 {
+            "single-use".to_owned()
         } else {
-            "requests"
+            format!("up to {} pending", opened.max_drops)
         };
         io.write_output(&format!(
-            "Pen '{}' is now open to {kind_label} (auto-closes in {dur_label}, max {} {req_word}).\n  Door key: {}\nRun 'hogman approve' to review requests, or 'hogman close' to stop accepting requests.\n",
+            "Pen '{}' is now open to {kind_label} (auto-closes in {dur_label}, {cap_label}).\n  Door key: {}\nRun 'hogman approve' to review requests, or 'hogman close' to stop accepting requests.\n",
             sanitize_cli_display(&opened.pen_slug),
-            opened.max_drops,
             &*opened.door_key,
         ))?;
     }
@@ -925,11 +925,16 @@ pub async fn run_pobox_approve<IO: ApprovePromptIo>(
             .and_then(|m| normalize_member_handle(&m.handle).ok());
 
         let mut door_approved = 0usize;
+        let mut stale_or_invalid_drop_ids: Vec<[u8; 32]> = Vec::new();
+        if batch.door_kind == DoorKind::JoinPen {
+            stale_or_invalid_drop_ids.extend_from_slice(&batch.invalid_drop_ids);
+        }
         for drop in &batch.drops {
             if drop.door_kind != DoorKind::JoinPen {
                 continue;
             }
             if state.revoked_pubkeys().contains(&drop.knock.pk_device) {
+                stale_or_invalid_drop_ids.push(drop.drop_id);
                 io.write_prompt(&format!(
                     "Skipping previously revoked device {} ({}).\n",
                     sanitize_cli_display(&drop.knock.device_name),
@@ -940,6 +945,7 @@ pub async fn run_pobox_approve<IO: ApprovePromptIo>(
             let normalized_handle = match normalize_member_handle(&drop.knock.handle) {
                 Ok(h) => h,
                 Err(err) => {
+                    stale_or_invalid_drop_ids.push(drop.drop_id);
                     io.write_prompt(&format!(
                         "Skipping drop with invalid handle '{}': {err}\n",
                         sanitize_cli_display(&drop.knock.handle),
@@ -953,6 +959,7 @@ pub async fn run_pobox_approve<IO: ApprovePromptIo>(
                     .members
                     .contains_key(&drop.knock.pk_device)
                 {
+                    stale_or_invalid_drop_ids.push(drop.drop_id);
                     continue;
                 }
                 let confirm_owner_handle = if owner_handle.as_deref()
@@ -992,14 +999,17 @@ pub async fn run_pobox_approve<IO: ApprovePromptIo>(
                 )
                 .await
                 {
-                    Ok(Some(_dir_seq)) if !json => {
-                        io.write_output(&format!(
-                            "Backfilled directory entry for '{}' ({}).\n",
-                            sanitize_cli_display(&normalized_handle),
-                            sanitize_cli_display(&drop.knock.device_name),
-                        ))?;
+                    Ok(Some(_dir_seq)) => {
+                        stale_or_invalid_drop_ids.push(drop.drop_id);
+                        if !json {
+                            io.write_output(&format!(
+                                "Backfilled directory entry for '{}' ({}).\n",
+                                sanitize_cli_display(&normalized_handle),
+                                sanitize_cli_display(&drop.knock.device_name),
+                            ))?;
+                        }
                     }
-                    Ok(_) => {}
+                    Ok(None) => {}
                     Err(err) => {
                         io.write_prompt(&format!(
                             "Warning: skipping directory backfill for '{}' ({}): {err}\n",
@@ -1095,9 +1105,8 @@ pub async fn run_pobox_approve<IO: ApprovePromptIo>(
             }
         }
 
-        if (batch.total_raw_drops >= usize::from(batch.max_drops)
-            || (batch.max_drops == 1 && door_approved > 0))
-            && let Err(err) = close_pobox_door(
+        if batch.max_drops == 1 && door_approved > 0 {
+            if let Err(err) = close_pobox_door(
                 &mut store,
                 &keychain,
                 &client,
@@ -1106,9 +1115,24 @@ pub async fn run_pobox_approve<IO: ApprovePromptIo>(
                 &door_id,
             )
             .await
+            {
+                io.write_prompt(&format!(
+                    "Warning: failed closing door {}: {err}\n",
+                    hex::encode(door_id),
+                ))?;
+            }
+        } else if !stale_or_invalid_drop_ids.is_empty()
+            && let Err(err) = ack_pobox_door_drops(
+                &client,
+                &sk_owner,
+                &rec.group_id,
+                &door_id,
+                &stale_or_invalid_drop_ids,
+            )
+            .await
         {
             io.write_prompt(&format!(
-                "Warning: failed closing door {}: {err}\n",
+                "Warning: failed acknowledging stale/invalid drops on door {}: {err}\n",
                 hex::encode(door_id),
             ))?;
         }
@@ -1312,6 +1336,7 @@ mod tests {
             sig: Ed25519Signature([0u8; 64]),
         };
         let drop = VerifiedPoboxDrop {
+            drop_id: [0u8; 32],
             door_id: [1u8; POBOX_ID_LEN],
             door_kind: DoorKind::JoinPen,
             group_id: gid,
@@ -1522,7 +1547,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn approve_two_joiners_in_sequence_through_run_pobox_approve() {
+    async fn approve_streams_past_max_drops_without_closing_and_acks_stale_or_invalid_drops() {
         let fx = setup_local_pen_fixture().await;
         let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
         let mut open_io = ScriptedIo::new(&[]);
@@ -1532,11 +1557,12 @@ mod tests {
             true,
             Some("farm"),
             Some("10m"),
-            Some(3),
+            Some(2),
             &mut open_io,
         )
         .await
         .unwrap();
+        let door_hex = hex::encode(opened.door_id);
 
         let j1_dir = LocalTestDir::new("j1");
         let mut j1_store = ClientStore::open(j1_dir.path().to_path_buf()).unwrap();
@@ -1570,7 +1596,8 @@ mod tests {
         .await
         .unwrap();
 
-        // First run: bob approved (`y`), mallory declined (`n`) -> 1 approved, door still open (2 < 3).
+        // Buffer is full (2/2): first run approves bob (`y`), skips mallory (`n`).
+        // Bob's drop is acked so buffer drops to 1/2, and the door stays open.
         let mut app_io1 = ScriptedIo::new(&["y", "n"]);
         let count1 = run_pobox_approve(
             fx.owner_dir.path(),
@@ -1593,8 +1620,19 @@ mod tests {
         assert!(app_io1.prompts.contains("Skipped join request"));
         let kc = LocalFileKeychain::open(fx.owner_dir.path().join("keys")).unwrap();
         assert!(load_door_secret(&kc, &opened.door_id).unwrap().is_some());
+        assert_eq!(
+            fx.mock
+                .lock()
+                .unwrap()
+                .doors
+                .get(&door_hex)
+                .unwrap()
+                .1
+                .len(),
+            1
+        );
 
-        // Submit 3rd drop (carol) reaching max_drops == 3.
+        // Submit 3rd drop (carol) into the freed slot (2/2 pending).
         let j3_dir = LocalTestDir::new("j3");
         let mut j3_store = ClientStore::open(j3_dir.path().to_path_buf()).unwrap();
         let j3_kc = LocalFileKeychain::open(j3_dir.path().join("keys")).unwrap();
@@ -1611,8 +1649,8 @@ mod tests {
         .await
         .unwrap();
 
-        // Re-run: bob skipped without re-prompting, mallory declined (`n`), carol approved (`yes`),
-        // and door auto-closes & wipes local secret.
+        // Re-run: mallory skipped (`n`), carol approved (`yes`) -> carol acked, multi-drop door
+        // MUST NOT auto-close!
         let mut app_io2 = ScriptedIo::new(&["n", "yes"]);
         let count2 = run_pobox_approve(
             fx.owner_dir.path(),
@@ -1633,6 +1671,141 @@ mod tests {
         );
         assert!(app_io2.output.contains("Approved 'carol'"));
         assert!(!app_io2.output.contains("Approved 'bob'"));
+        assert!(
+            load_door_secret(&kc, &opened.door_id).unwrap().is_some(),
+            "multi-device door (max_drops=2) must NOT auto-close"
+        );
+        assert!(fx.mock.lock().unwrap().close_calls.is_empty());
+
+        // Submit 4th drop (dave) proving > max_drops (2) can stream through the same door!
+        let j4_dir = LocalTestDir::new("j4");
+        let mut j4_store = ClientStore::open(j4_dir.path().to_path_buf()).unwrap();
+        let j4_kc = LocalFileKeychain::open(j4_dir.path().join("keys")).unwrap();
+        let _k4 = submit_pobox_knock(
+            &mut j4_store,
+            &j4_kc,
+            &client,
+            &opened.door_key,
+            "dave",
+            "dave-box",
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        let mut app_io3 = ScriptedIo::new(&["n", "y"]);
+        let count3 = run_pobox_approve(
+            fx.owner_dir.path(),
+            true,
+            false,
+            Some("farm"),
+            None,
+            false,
+            &mut app_io3,
+        )
+        .await
+        .unwrap();
+        assert_eq!(count3, 1);
+        assert!(app_io3.output.contains("Approved 'dave'"));
+        assert!(load_door_secret(&kc, &opened.door_id).unwrap().is_some());
+
+        // Inject an invalid raw drop alongside mallory -> run_pobox_approve acks the invalid drop.
+        let invalid_raw = b"corrupt-drop-payload".to_vec();
+        let invalid_id = hogman_dag::pobox::compute_door_drop_id(&invalid_raw);
+        fx.mock
+            .lock()
+            .unwrap()
+            .doors
+            .get_mut(&door_hex)
+            .unwrap()
+            .1
+            .push(invalid_raw);
+        let mut app_io4 = ScriptedIo::new(&["n"]);
+        let count4 = run_pobox_approve(
+            fx.owner_dir.path(),
+            true,
+            false,
+            Some("farm"),
+            None,
+            false,
+            &mut app_io4,
+        )
+        .await
+        .unwrap();
+        assert_eq!(count4, 0);
+        assert!(
+            fx.mock
+                .lock()
+                .unwrap()
+                .acked_door_drops
+                .contains(&invalid_id)
+        );
+        assert_eq!(
+            fx.mock
+                .lock()
+                .unwrap()
+                .doors
+                .get(&door_hex)
+                .unwrap()
+                .1
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn single_use_door_prints_single_use_and_auto_closes_on_approval() {
+        let fx = setup_local_pen_fixture().await;
+        let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
+        let mut open_io = ScriptedIo::new(&[]);
+        let opened = run_pobox_open(
+            fx.owner_dir.path(),
+            true,
+            false,
+            Some("farm"),
+            Some("10m"),
+            Some(1),
+            &mut open_io,
+        )
+        .await
+        .unwrap();
+        assert_eq!(opened.max_drops, 1);
+        assert!(
+            open_io.output.contains("auto-closes in 10m, single-use"),
+            "unexpected open output: {}",
+            open_io.output
+        );
+
+        let j_dir = LocalTestDir::new("single-use-j");
+        let mut j_store = ClientStore::open(j_dir.path().to_path_buf()).unwrap();
+        let j_kc = LocalFileKeychain::open(j_dir.path().join("keys")).unwrap();
+        let _k = submit_pobox_knock(
+            &mut j_store,
+            &j_kc,
+            &client,
+            &opened.door_key,
+            "erin",
+            "erin-box",
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+
+        let mut app_io = ScriptedIo::new(&["y"]);
+        let count = run_pobox_approve(
+            fx.owner_dir.path(),
+            true,
+            false,
+            Some("farm"),
+            None,
+            false,
+            &mut app_io,
+        )
+        .await
+        .unwrap();
+        assert_eq!(count, 1);
+        let kc = LocalFileKeychain::open(fx.owner_dir.path().join("keys")).unwrap();
         assert!(load_door_secret(&kc, &opened.door_id).unwrap().is_none());
         assert!(
             fx.mock
@@ -2265,11 +2438,11 @@ mod tests {
             opened.expires_at_unix >= before + 3_590 && opened.expires_at_unix <= before + 3_620,
             "default TTL must be 1h (3600s)"
         );
-        assert_eq!(opened.max_drops, 10);
+        assert_eq!(opened.max_drops, 100);
         assert!(
             open_io
                 .output
-                .contains("auto-closes in 1h, max 10 requests")
+                .contains("auto-closes in 1h, up to 100 pending")
         );
         assert!(open_io.output.contains("hogman close"));
 

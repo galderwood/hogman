@@ -11,7 +11,10 @@
 //! - Resolves authoritative handle strictly from `DirectorySnapshot.members[sender_device_pubkey]`
 //!   on owner-lane `DeviceAddRequest` approvals (never `knock.handle`) and always rejects `wants_host`.
 //! - Persists crash-recovery directory backfill or `AddDevice` + `PUT /directory` strictly
-//!   BEFORE calling `pobox_ack_owner`.
+//!   BEFORE calling `pobox_ack_owner` or `pobox_ack_door_drops`.
+//! - Multi-device `JoinPen` doors stream knocks continuously against a pending unacknowledged
+//!   buffer cap (`100` by default) rather than closing after a lifetime total; only `max_drops == 1`
+//!   doors auto-close after one approval.
 
 mod approve;
 mod knock;
@@ -52,14 +55,18 @@ use super::{
 pub(crate) use approve::backfill_join_drop_directory_if_missing;
 pub use approve::{
     ForwardedDeviceAdd, OwnerRequestAction, OwnerRequestsBatch, PoboxApprovedDevice,
-    VerifiedOwnerDeviceAdd, approve_pobox_join_drop, approve_pobox_owner_requests,
-    forward_device_add_to_owner, list_pobox_owner_requests, process_pobox_owner_request,
+    VerifiedOwnerDeviceAdd, ack_pobox_door_drops, approve_pobox_join_drop,
+    approve_pobox_owner_requests, forward_device_add_to_owner, list_pobox_owner_requests,
+    process_pobox_owner_request,
 };
 pub use knock::{
     DoorDropsBatch, KnockWaitOutcome, SubmittedKnock, VerifiedPoboxDrop,
     fetch_and_verify_door_drops, poll_knock_pickup, poll_knock_pickup_with_door_recheck,
     submit_pobox_knock,
 };
+
+/// Maximum number of door drop IDs acknowledged per `POST .../drops/ack` request.
+pub const POBOX_MAX_ACK_BATCH: usize = 256;
 
 /// Default PO Box public door lifetime (1 hour).
 pub const DEFAULT_POBOX_DOOR_TTL_SECS: i64 = 3_600;
@@ -469,7 +476,7 @@ pub async fn close_pobox_door(
     Ok(remote_res?)
 }
 
-/// Convenience helper returning `POBOX_DEFAULT_MAX_DROPS` (`10`) when caller omits `max_drops`.
+/// Convenience helper returning `POBOX_DEFAULT_MAX_DROPS` (`100` pending buffer) when caller omits `max_drops`.
 pub fn default_max_drops() -> u8 {
     POBOX_DEFAULT_MAX_DROPS
 }

@@ -108,7 +108,7 @@ pub(super) fn render_modal(
             format!(" Open PO Box Door · {} ", sanitize_single_line(pen_slug)),
             theme.border_focus(),
             66,
-            13,
+            12,
         ),
         ModalState::OpenDoorAlreadyExists { pen_slug, .. } => (
             format!(" Door Already Open · {} ", sanitize_single_line(pen_slug)),
@@ -218,13 +218,12 @@ pub(super) fn render_modal(
         ModalState::OpenDoorConfig {
             door_kind,
             ttl_preset,
-            max_drops,
             error,
             ..
         } => {
             let kind_desc = match door_kind {
-                DoorKind::JoinPen => "JoinPen (owner)",
-                DoorKind::AddOwnDevice => "AddOwnDevice (member — max_drops locked to 1)",
+                DoorKind::JoinPen => "JoinPen (owner — streams knocks until closed)",
+                DoorKind::AddOwnDevice => "AddOwnDevice (member — single-use)",
             };
             body.push_wrapped(kv_line("Kind:", kind_desc, theme.bright(), theme));
             let mut ttl_spans = vec![Span::styled(format!("{:<14}", "Duration:"), theme.dim())];
@@ -238,18 +237,9 @@ pub(super) fn render_modal(
             ttl_spans.push(Span::styled(" (←/→)", theme.dim()));
             body.push_wrapped(Line::from(ttl_spans));
 
-            let drops_hint = match door_kind {
-                DoorKind::JoinPen => "(1..=10, -/+ to adjust)",
-                DoorKind::AddOwnDevice => "(locked to 1)",
-            };
-            body.push_wrapped(Line::from(vec![
-                Span::styled(format!("{:<14}", "Max drops:"), theme.dim()),
-                Span::styled(format!("{max_drops} "), theme.bright()),
-                Span::styled(drops_hint, theme.dim()),
-            ]));
             body.push_blank();
             body.push_wrapped(Line::from(Span::styled(
-                "Single-door policy: one open door per pen per device. Auto-closes on expiry/limit.",
+                "Press c anytime to close door & wipe all pending knocks.",
                 theme.dim(),
             )));
             body.push_error(error.as_deref(), theme);
@@ -908,12 +898,14 @@ fn render_open_door_live_band(
     let pen = sanitize_single_line(&door.pen_slug);
     let expires = sanitize_single_line(&door.expires_label);
 
+    let buf_label = if door.max_knocks == 1 {
+        format!("{}/1 single-use", door.knocks_count)
+    } else {
+        format!("{}/{} pending", door.knocks_count, door.max_knocks)
+    };
     let mut lines: Vec<Line<'static>> = Vec::with_capacity(usize::from(inner.height));
     lines.push(Line::from(Span::styled(
-        format!(
-            "[DOOR OPEN · {role} · {pen} · {expires} · {}/{} drops]",
-            door.knocks_count, door.max_knocks
-        ),
+        format!("[DOOR OPEN · {role} · {pen} · {expires} · {buf_label}]"),
         theme.banner(),
     )));
     lines.push(Line::from(vec![
@@ -945,7 +937,7 @@ fn render_open_door_live_band(
         Span::styled("[y]", theme.bright()),
         Span::styled(" Copy key   ", theme.base()),
         Span::styled("[c]", theme.err()),
-        Span::styled(" Close door   ", theme.base()),
+        Span::styled(" Close door & wipe pending   ", theme.base()),
         Span::styled("[Esc]", theme.dim()),
         Span::styled(" Keep open in background", theme.dim()),
     ]));

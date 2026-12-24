@@ -10,9 +10,9 @@ use tokio::task::JoinHandle;
 
 use super::super::commands::{
     ActionReport, CommandContext, execute_commit_add_own_forward, execute_commit_join_approval,
-    execute_commit_join_backfill, execute_commit_owner_device_add, execute_doctor,
-    execute_kick_device, execute_refresh_approvals, execute_send_dm, execute_send_shout,
-    execute_share_publish, execute_share_remove, execute_sync_pen,
+    execute_commit_join_backfill, execute_commit_owner_device_add, execute_decline_door_drop,
+    execute_doctor, execute_kick_device, execute_refresh_approvals, execute_send_dm,
+    execute_send_shout, execute_share_publish, execute_share_remove, execute_sync_pen,
 };
 use super::super::sanitize::{format_safe_error, sanitize_single_line};
 use super::super::state::{
@@ -150,6 +150,13 @@ pub(super) fn spawn_foreground_action(
                         confirm_owner_handle,
                     )
                     .await,
+                ),
+                KeyAction::DeclineDoorDrop {
+                    pen_slug,
+                    door_id_hex,
+                    knock_id,
+                } => BgTaskResult::Action(
+                    execute_decline_door_drop(ctx, pen_slug, door_id_hex, knock_id).await,
                 ),
                 KeyAction::CommitAddOwnForward {
                     pen_slug,
@@ -301,14 +308,18 @@ pub(crate) fn apply_bg_task_result(
         BgTaskResult::DoorOpened { result } => match result {
             Ok(view) => {
                 let pen_slug = view.pen_slug.clone();
+                let cap_note = if view.max_knocks == 1 {
+                    "single-use".to_owned()
+                } else {
+                    format!("up to {} pending", view.max_knocks)
+                };
                 state.push_log(
                     LogLevel::Ok,
                     format!(
-                        "Opened {} PO Box door on '{}' ({}, max {} drops).",
+                        "Opened {} PO Box door on '{}' ({}, {cap_note}).",
                         sanitize_single_line(&view.role_label),
                         sanitize_single_line(&view.pen_slug),
                         sanitize_single_line(&view.expires_label),
-                        view.max_knocks,
                     ),
                 );
                 state.active_door = Some(view);
@@ -394,7 +405,7 @@ pub(crate) fn apply_bg_task_result(
                 state.set_toast(LogLevel::Ok, format!("Approved @{h} / {d} ({role})"), now);
                 if door_closed {
                     clear_closed_door_state(state, Some(&door_id_hex), Some(&resolved_pen));
-                    state.push_log(LogLevel::Info, "Door auto-closed (max_drops reached).");
+                    state.push_log(LogLevel::Info, "Single-use door auto-closed.");
                 }
                 state.sync_all_panel_selections();
                 BgApplyOutcome {

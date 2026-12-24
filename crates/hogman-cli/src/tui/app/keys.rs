@@ -214,11 +214,17 @@ pub(crate) fn handle_key_event_at(
             state.scroll_right_down(3);
             KeyAction::None
         }
-        KeyCode::Char('[') if !modifiers.contains(KeyModifiers::CONTROL) => {
+        KeyCode::Char('[') | KeyCode::Left
+            if !modifiers.contains(KeyModifiers::CONTROL)
+                && !modifiers.contains(KeyModifiers::ALT) =>
+        {
             state.set_right_tab(state.right_tab.prev());
             KeyAction::None
         }
-        KeyCode::Char(']') if !modifiers.contains(KeyModifiers::CONTROL) => {
+        KeyCode::Char(']') | KeyCode::Right
+            if !modifiers.contains(KeyModifiers::CONTROL)
+                && !modifiers.contains(KeyModifiers::ALT) =>
+        {
             state.set_right_tab(state.right_tab.next());
             KeyAction::None
         }

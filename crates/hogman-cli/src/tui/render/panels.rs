@@ -145,25 +145,78 @@ pub(super) fn render_single_left_panel(
                     let status = sanitize_single_line(&pen.status);
                     let has_door = state.pen_has_open_door(&pen.pen_slug);
                     let req_n = state.pending_count_for_pen(&pen.pen_slug);
+                    let unread_n = state.unread_messages_for_pen(&pen.pen_slug);
                     let door_dot = if has_door { "●" } else { " " };
                     let req_badge = if req_n > 0 {
                         format!(" ({req_n})")
                     } else {
                         String::new()
                     };
+                    let unread_badge = if unread_n > 0 {
+                        format!(" ●{unread_n}")
+                    } else {
+                        String::new()
+                    };
                     let right = format!("[{status}]");
-                    let left = format!("{marker}{door_dot} {slug}{req_badge}");
-                    lines.push(format_two_col_row(
-                        &left,
-                        &right,
-                        inner_w,
+                    let right_w = display_width(&right);
+                    let right_style = cell_style_on_row(
+                        status_style(&status, theme),
+                        is_sel,
+                        focused,
                         row_style,
-                        if is_sel && focused {
-                            row_style
-                        } else {
-                            status_style(&status, theme)
-                        },
-                    ));
+                        theme,
+                    );
+                    let unread_style =
+                        cell_style_on_row(theme.warn(), is_sel, focused, row_style, theme);
+                    let door_style = if has_door {
+                        cell_style_on_row(theme.bright(), is_sel, focused, row_style, theme)
+                    } else {
+                        row_style
+                    };
+
+                    if right_w + 2 >= inner_w {
+                        let fallback =
+                            format!("{marker}{door_dot} {slug}{req_badge}{unread_badge}");
+                        let fit = truncate_to_width(&fallback, inner_w);
+                        let pad = inner_w.saturating_sub(display_width(&fit));
+                        lines.push(
+                            Line::from(vec![
+                                Span::styled(fit, row_style),
+                                Span::styled(" ".repeat(pad), row_style),
+                            ])
+                            .style(row_style),
+                        );
+                        continue;
+                    }
+
+                    let left_budget = inner_w - right_w - 1;
+                    let prefix_w = display_width(marker) + display_width(door_dot) + 1;
+                    let badges_w = display_width(&req_badge) + display_width(&unread_badge);
+                    let slug_budget = left_budget.saturating_sub(prefix_w + badges_w);
+                    let slug_fit = truncate_to_width(&slug, slug_budget);
+
+                    let mut spans = vec![
+                        Span::styled(marker.to_owned(), row_style),
+                        Span::styled(door_dot.to_owned(), door_style),
+                        Span::styled(format!(" {slug_fit}"), row_style),
+                    ];
+                    let mut used = prefix_w + display_width(&slug_fit);
+                    if !req_badge.is_empty() && used + display_width(&req_badge) <= left_budget {
+                        used += display_width(&req_badge);
+                        spans.push(Span::styled(req_badge, row_style));
+                    }
+                    if !unread_badge.is_empty()
+                        && used + display_width(&unread_badge) <= left_budget
+                    {
+                        used += display_width(&unread_badge);
+                        spans.push(Span::styled(unread_badge, unread_style));
+                    }
+                    let gap = inner_w.saturating_sub(used + right_w);
+                    if gap > 0 {
+                        spans.push(Span::styled(" ".repeat(gap), row_style));
+                    }
+                    spans.push(Span::styled(right, right_style));
+                    lines.push(Line::from(spans).style(row_style));
                 }
             }
         }
@@ -197,11 +250,8 @@ pub(super) fn render_single_left_panel(
                     let handle = sanitize_single_line(&member.handle);
                     let left = format!("{marker} {tag} {dev}{star}");
                     let right = format!("@{handle}");
-                    let right_style = if is_sel && focused {
-                        row_style
-                    } else {
-                        theme.dim()
-                    };
+                    let right_style =
+                        cell_style_on_row(theme.dim(), is_sel, focused, row_style, theme);
                     lines.push(format_two_col_row(
                         &left,
                         &right,
@@ -251,11 +301,7 @@ pub(super) fn render_single_left_panel(
                     let slug_fit = truncate_to_width(&slug, slug_budget);
                     let used = prefix_w + display_width(&slug_fit);
                     let gap = inner_w.saturating_sub(used + right_w);
-                    let b_style = if is_sel && focused {
-                        row_style
-                    } else {
-                        badge_style
-                    };
+                    let b_style = cell_style_on_row(badge_style, is_sel, focused, row_style, theme);
                     let mut spans = vec![
                         Span::styled(format!("{marker} "), row_style),
                         Span::styled(badge, b_style),
@@ -267,11 +313,7 @@ pub(super) fn render_single_left_panel(
                     if !remote_mark.is_empty() {
                         spans.push(Span::styled(
                             remote_mark,
-                            if is_sel && focused {
-                                row_style
-                            } else {
-                                theme.dim()
-                            },
+                            cell_style_on_row(theme.dim(), is_sel, focused, row_style, theme),
                         ));
                     }
                     lines.push(Line::from(spans).style(row_style));
@@ -304,21 +346,19 @@ pub(super) fn render_single_left_panel(
                             let rem = sanitize_single_line(&d.expires_label);
                             let rem_short = rem.strip_suffix(" left").unwrap_or(&rem);
                             let left = format!("{marker}● DOOR OPEN · {rem_short}");
-                            let right = if d.max_knocks == 1 {
-                                format!("({}/1)", d.knocks_count)
-                            } else {
-                                format!("({}/{} buf)", d.knocks_count, d.max_knocks)
-                            };
+                            let right = format!("{}/{}", d.knocks_count, d.max_knocks);
                             lines.push(format_two_col_row(
                                 &left,
                                 &right,
                                 inner_w,
-                                if is_sel { row_style } else { theme.bright() },
-                                if is_sel && focused {
-                                    row_style
-                                } else {
-                                    theme.dim()
-                                },
+                                cell_style_on_row(
+                                    theme.bright(),
+                                    is_sel,
+                                    focused,
+                                    row_style,
+                                    theme,
+                                ),
+                                cell_style_on_row(theme.dim(), is_sel, focused, row_style, theme),
                             ));
                         }
                         DoorPanelRow::PersistedDoor(d) => {
@@ -330,21 +370,23 @@ pub(super) fn render_single_left_panel(
                                 &left,
                                 right,
                                 inner_w,
-                                if is_sel { row_style } else { theme.warn() },
-                                if is_sel && focused {
-                                    row_style
-                                } else {
-                                    theme.dim()
-                                },
+                                cell_style_on_row(theme.warn(), is_sel, focused, row_style, theme),
+                                cell_style_on_row(theme.dim(), is_sel, focused, row_style, theme),
                             ));
                         }
                         DoorPanelRow::NoDoor => {
-                            let text = truncate_to_width(
-                                &format!("{marker} (no open door — o to open)"),
-                                inner_w,
+                            let text =
+                                truncate_to_width(&format!("{marker} (no door — o:open)"), inner_w);
+                            let pad = inner_w.saturating_sub(display_width(&text));
+                            let style =
+                                cell_style_on_row(theme.dim(), is_sel, focused, row_style, theme);
+                            lines.push(
+                                Line::from(vec![
+                                    Span::styled(text, style),
+                                    Span::styled(" ".repeat(pad), style),
+                                ])
+                                .style(style),
                             );
-                            let style = if is_sel { row_style } else { theme.dim() };
-                            lines.push(Line::from(Span::styled(text, style)).style(style));
                         }
                         DoorPanelRow::Request(req) => {
                             // B1: STRICTLY NEVER include 6-digit SAS in passive list rows!
@@ -403,16 +445,18 @@ pub(super) fn render_single_left_panel(
                             let prefix = format!("{marker} {tag} ");
                             let rem = inner_w.saturating_sub(display_width(&prefix));
                             let fit = truncate_to_width(&label, rem);
-                            let tag_style = if is_sel && focused {
-                                row_style
-                            } else {
-                                theme.warn()
-                            };
-                            let spans = vec![
+                            let used = display_width(&prefix) + display_width(&fit);
+                            let pad = inner_w.saturating_sub(used);
+                            let tag_style =
+                                cell_style_on_row(theme.warn(), is_sel, focused, row_style, theme);
+                            let mut spans = vec![
                                 Span::styled(format!("{marker} "), row_style),
                                 Span::styled(tag, tag_style),
                                 Span::styled(format!(" {fit}"), row_style),
                             ];
+                            if pad > 0 {
+                                spans.push(Span::styled(" ".repeat(pad), row_style));
+                            }
                             lines.push(Line::from(spans).style(row_style));
                         }
                     }
@@ -433,6 +477,24 @@ fn row_highlight_style(is_sel: bool, focused: bool, theme: &Theme) -> Style {
         }
     } else {
         theme.base()
+    }
+}
+
+fn cell_style_on_row(
+    base: Style,
+    is_sel: bool,
+    focused: bool,
+    row_style: Style,
+    theme: &Theme,
+) -> Style {
+    if is_sel {
+        if focused {
+            row_style
+        } else {
+            theme.on_selected_inactive(base)
+        }
+    } else {
+        base
     }
 }
 

@@ -46,12 +46,12 @@ pub(crate) use self::keys::{handle_key_event_at, handle_paste_event, resolve_cop
 pub(crate) use self::tasks::{
     BgApplyOutcome, BgTaskResult, PassiveApprovalsResult, apply_action_report,
     apply_bg_task_result, apply_passive_approvals_result, apply_snapshot_if_current,
-    drain_door_events_at,
+    drain_door_events_at, push_tracing_line,
 };
 #[cfg(not(test))]
 use self::tasks::{
     BgTaskResult, PassiveApprovalsResult, apply_bg_task_result, apply_passive_approvals_result,
-    apply_snapshot_if_current, drain_door_events_at,
+    apply_snapshot_if_current, drain_door_events_at, push_tracing_line,
 };
 use self::tasks::{
     drain_tracing_logs, spawn_foreground_action, spawn_local_snapshot_refresh,
@@ -479,7 +479,7 @@ pub(crate) async fn run_terminal_with_door(
     let mut state = TuiState::new(pen, initial_snapshot);
     state.push_log(
         LogLevel::Info,
-        "HÖGMAN VT100 ready. Press 1-4/Tab to focus panels, [/] for tabs, or ? for keybindings.",
+        "HÖGMAN VT100 ready. Press 1-4/Tab to focus panels, ←/→ or [/] for tabs, or ? for keybindings.",
     );
     state.record_snapshot_diagnostics(None, &[]);
 
@@ -769,7 +769,7 @@ pub(crate) async fn run_terminal_with_door(
             }
             maybe_line = tracing_rx.recv() => {
                 if let Some(line) = maybe_line {
-                    state.push_log(LogLevel::Warn, sanitize_single_line(&line));
+                    push_tracing_line(&mut state, &line);
                 }
             }
             _ = refresh_ticker.tick() => {

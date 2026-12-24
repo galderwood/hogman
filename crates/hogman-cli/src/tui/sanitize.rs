@@ -123,10 +123,12 @@ fn strip_all_escape_sequences(raw: &str) -> String {
     out
 }
 
-/// Formats an error message with the untrusted error value sanitized before interpolation so an
-/// unterminated escape sequence inside `err` cannot swallow trusted surrounding text.
+/// Formats an error message with invite tokens and door keys redacted and the untrusted error
+/// value sanitized before interpolation so an unterminated escape sequence inside `err` cannot
+/// swallow trusted surrounding text.
 pub fn format_safe_error(prefix: &str, err: impl std::fmt::Display) -> String {
-    format!("{prefix}: {}", sanitize_single_line(&err.to_string()))
+    let redacted = crate::registry_client::redact_invite_tokens(&err.to_string());
+    format!("{prefix}: {}", sanitize_single_line(&redacted))
 }
 
 fn push_escaped_char(out: &mut String, ch: char) {

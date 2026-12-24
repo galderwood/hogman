@@ -44,7 +44,7 @@ use super::app::{
     AttachDoorOutcome, DoorController, DoorEvent, DoorFuture, DoorKnockDecision,
     DoorKnockResolution,
 };
-use super::sanitize::sanitize_single_line;
+use super::sanitize::{format_safe_error, sanitize_single_line};
 use super::state::{
     ActiveDoorView, LogLevel, PenPendingApprovals, PendingDoorKnockView, PendingRequestItem,
 };
@@ -324,12 +324,14 @@ impl DoorController for PoboxDoorController {
                 }
                 Ok(Some(_)) => {}
                 Err(err) => {
-                    let clean = sanitize_single_line(&err.to_string());
+                    let door_short: String = hex::encode(door_id).chars().take(8).collect();
+                    let clean = sanitize_single_line(
+                        &crate::registry_client::redact_invite_tokens(&err.to_string()),
+                    );
                     self.pending_events.push_back(DoorEvent::Log(
                         LogLevel::Warn,
                         format!(
-                            "Could not verify door {} on registry ({clean}); attached locally and live poller will retry.",
-                            hex::encode(door_id),
+                            "Could not verify door {door_short} on registry ({clean}); attached locally and live poller will retry.",
                         ),
                     ));
                 }
@@ -801,13 +803,10 @@ fn spawn_door_poller(args: DoorPollerArgs) -> JoinHandle<()> {
                     break;
                 }
                 Err(err) => {
-                    let clean = sanitize_single_line(&err.to_string());
-                    if last_error.as_deref() != Some(clean.as_str()) {
-                        last_error = Some(clean.clone());
-                        let _ = args.event_tx.send(DoorEvent::Log(
-                            LogLevel::Warn,
-                            format!("Door poll failed (retrying): {clean}"),
-                        ));
+                    let msg = format_safe_error("Door poll failed (retrying)", err);
+                    if last_error.as_deref() != Some(msg.as_str()) {
+                        last_error = Some(msg.clone());
+                        let _ = args.event_tx.send(DoorEvent::Log(LogLevel::Warn, msg));
                     }
                 }
             }

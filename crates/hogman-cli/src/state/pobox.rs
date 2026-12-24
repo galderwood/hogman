@@ -48,6 +48,10 @@ const MAX_REPLAY_FILE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_SEALED_INDEX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_INBOX_FILE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_AGENT_RESULTS_INDEX_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SENT_DMS_FILE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum number of locally persisted sent DM echo entries retained per pen.
+pub const MAX_SENT_DM_ENTRIES: usize = 500;
 
 fn is_lower_hex_of_len(raw: &str, expected_len: usize) -> bool {
     raw.len() == expected_len && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
@@ -1164,6 +1168,98 @@ pub fn load_agent_result_bytes(
     read_private_file_bounded_readonly(&path, MAX_AGENT_RESULT_BYTES)
 }
 
+// ---------------------------------------------------------------------------
+// 5. Local sent DM echo store (`0600` `<state_dir>/pobox/<gid>/sent_dms.json`)
+// ---------------------------------------------------------------------------
+
+/// Local echo entry for a Direct Message sent from this device, persisted separately in
+/// `<state_dir>/pobox/<gid>/sent_dms.json` (`0600`, bounded to last [`MAX_SENT_DM_ENTRIES`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SentDmEntry {
+    pub msg_id_hex: String,
+    pub recipient: String,
+    pub sent_at_unix: i64,
+    pub body_text: String,
+    pub delivered_devices: usize,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedSentDmsFile {
+    version: u16,
+    entries: Vec<SentDmEntry>,
+}
+
+fn sent_dms_path(root_dir: &Path, group_id: &GroupId) -> PathBuf {
+    pen_pobox_dir(root_dir, group_id).join("sent_dms.json")
+}
+
+fn read_sent_dms_locked(root_dir: &Path, group_id: &GroupId) -> Result<Vec<SentDmEntry>> {
+    let Some(bytes) = read_private_file_bounded_readonly(
+        &sent_dms_path(root_dir, group_id),
+        MAX_SENT_DMS_FILE_BYTES,
+    )?
+    else {
+        return Ok(Vec::new());
+    };
+    let parsed: PersistedSentDmsFile = serde_json::from_slice(&bytes)
+        .map_err(|err| CliError::Config(format!("corrupt PO Box sent_dms.json: {err}")))?;
+    Ok(parsed.entries)
+}
+
+fn write_sent_dms_locked(
+    root_dir: &Path,
+    group_id: &GroupId,
+    entries: &[SentDmEntry],
+) -> Result<()> {
+    let file = PersistedSentDmsFile {
+        version: 1,
+        entries: entries.to_vec(),
+    };
+    let bytes = serde_json::to_vec_pretty(&file).map_err(|err| {
+        CliError::Config(format!("failed serializing PO Box sent_dms.json: {err}"))
+    })?;
+    atomic_write_private(&sent_dms_path(root_dir, group_id), &bytes)
+}
+
+/// Appends one local sent DM echo record to `<state_dir>/pobox/<gid>/sent_dms.json` (`0600`),
+/// deduplicating by `msg_id_hex` and keeping only the most recent [`MAX_SENT_DM_ENTRIES`] items.
+pub fn append_sent_dm_entry(
+    store: &ClientStore,
+    group_id: &GroupId,
+    entry: SentDmEntry,
+) -> Result<()> {
+    if !is_lower_hex_of_len(&entry.msg_id_hex, POBOX_ID_LEN * 2) {
+        return Err(CliError::Config(
+            "sent DM entry msg_id_hex must be 32 lowercase hex chars".to_owned(),
+        ));
+    }
+    if entry.recipient.trim().is_empty() {
+        return Err(CliError::Config(
+            "sent DM entry recipient must not be empty".to_owned(),
+        ));
+    }
+    let _lock = acquire_state_lock_exclusive(store.root_dir())?;
+    ensure_private_dir(&pen_pobox_dir(store.root_dir(), group_id))?;
+    let mut entries = read_sent_dms_locked(store.root_dir(), group_id)?;
+    if entries.iter().any(|e| e.msg_id_hex == entry.msg_id_hex) {
+        return Ok(());
+    }
+    entries.push(entry);
+    if entries.len() > MAX_SENT_DM_ENTRIES {
+        let excess = entries.len() - MAX_SENT_DM_ENTRIES;
+        entries.drain(0..excess);
+    }
+    write_sent_dms_locked(store.root_dir(), group_id, &entries)
+}
+
+/// Lists all locally persisted sent DM echo entries for `group_id`.
+pub fn list_sent_dm_entries(store: &ClientStore, group_id: &GroupId) -> Result<Vec<SentDmEntry>> {
+    let _lock = acquire_state_lock_shared(store.root_dir())?;
+    read_sent_dms_locked(store.root_dir(), group_id)
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -1732,6 +1828,61 @@ mod tests {
                 .unwrap()
                 .as_slice(),
             raw_payload.as_slice()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sent_dm_entries_persist_private_dedup_and_bound_to_500() {
+        let dir = temp_store_dir("sent-dms");
+        let store = ClientStore::open(dir.clone()).unwrap();
+        let gid = GroupId::generate().unwrap();
+
+        assert!(list_sent_dm_entries(&store, &gid).unwrap().is_empty());
+
+        let first = SentDmEntry {
+            msg_id_hex: hex::encode(msg_id_from_u64(1)),
+            recipient: "bob".to_owned(),
+            sent_at_unix: 1_700_000_001,
+            body_text: "hello bob".to_owned(),
+            delivered_devices: 2,
+        };
+        append_sent_dm_entry(&store, &gid, first.clone()).unwrap();
+        // Duplicate msg_id_hex is ignored.
+        append_sent_dm_entry(&store, &gid, first.clone()).unwrap();
+        let loaded = list_sent_dm_entries(&store, &gid).unwrap();
+        assert_eq!(loaded, vec![first]);
+
+        let path = sent_dms_path(&dir, &gid);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Appending past MAX_SENT_DM_ENTRIES retains only the newest 500 entries.
+        for i in 2u64..=(MAX_SENT_DM_ENTRIES as u64 + 15) {
+            append_sent_dm_entry(
+                &store,
+                &gid,
+                SentDmEntry {
+                    msg_id_hex: hex::encode(msg_id_from_u64(i)),
+                    recipient: "carol".to_owned(),
+                    sent_at_unix: 1_700_000_000 + i as i64,
+                    body_text: format!("msg {i}"),
+                    delivered_devices: 1,
+                },
+            )
+            .unwrap();
+        }
+        let bounded = list_sent_dm_entries(&store, &gid).unwrap();
+        assert_eq!(bounded.len(), MAX_SENT_DM_ENTRIES);
+        assert_eq!(bounded[0].body_text, "msg 16");
+        assert_eq!(
+            bounded[MAX_SENT_DM_ENTRIES - 1].body_text,
+            format!("msg {}", MAX_SENT_DM_ENTRIES + 15)
         );
 
         let _ = fs::remove_dir_all(&dir);

@@ -3909,7 +3909,7 @@ async fn low1_v021_upgrade_seeds_from_prev_dir_and_prunes_revoked_notified_devic
 ///    `--keep-all-others --revoke` revokes surgically.
 #[tokio::test]
 async fn d106_recover_default_wipes_thief_device_grants_poisoned_directory_and_supports_keep_policies()
-{
+ {
     use hogman_dag::{ShareDefinition, SignedDirectorySnapshot};
     use std::collections::BTreeSet;
 
@@ -4365,9 +4365,15 @@ async fn d106_r2_recover_dry_run_previews_full_impact_with_zero_mutations() {
     let owner_kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
 
     // Kick bob beforehand so bob appears in all-time already-revoked devices.
-    crate::ops::kick_device(&mut owner_store, &owner_kc, "myfarm", &bob_pk.to_hex(), true)
-        .await
-        .unwrap();
+    crate::ops::kick_device(
+        &mut owner_store,
+        &owner_kc,
+        "myfarm",
+        &bob_pk.to_hex(),
+        true,
+    )
+    .await
+    .unwrap();
 
     // Thief holding `sk_owner` adds `dev_evil` (host), issues two CertGrants, and publishes a
     // poisoned directory with `dev_evil`, share `"phish"`, and rogue relay override.
@@ -4565,12 +4571,14 @@ async fn d106_r2_recover_dry_run_previews_full_impact_with_zero_mutations() {
             .contains("All-time already-revoked devices (1, remain permanently revoked):")
     );
     assert!(io_text.output.contains(&bob_pk.to_hex()));
-    assert!(io_text.output.contains("Active ACME CertGrants to revoke: 2"));
     assert!(
         io_text
             .output
-            .contains("Directory shares to strip (1): phish (all shares must be re-shared after recovery).")
+            .contains("Active ACME CertGrants to revoke: 2")
     );
+    assert!(io_text.output.contains(
+        "Directory shares to strip (1): phish (all shares must be re-shared after recovery)."
+    ));
     assert!(
         io_text
             .output
@@ -4647,7 +4655,9 @@ async fn d106_r2_recover_dry_run_previews_full_impact_with_zero_mutations() {
         owner_ek_before
     );
     assert_eq!(
-        load_verified_pen_gmk(&owner_kc, &reg_after).unwrap().as_bytes(),
+        load_verified_pen_gmk(&owner_kc, &reg_after)
+            .unwrap()
+            .as_bytes(),
         gmk_before.as_bytes()
     );
     assert!(
@@ -4703,12 +4713,14 @@ async fn d106_r2_recover_interactive_declined_or_eof_makes_zero_mutations() {
     )
     .await
     .expect("mismatched confirmation must exit cleanly without signing");
-    assert!(io_mismatch.output.contains("Recovery preview for pen 'myfarm'"));
     assert!(
         io_mismatch
             .output
-            .contains("Type 'myfarm' to confirm irreversible forward-only owner recovery for pen 'myfarm': ")
+            .contains("Recovery preview for pen 'myfarm'")
     );
+    assert!(io_mismatch.output.contains(
+        "Type 'myfarm' to confirm irreversible forward-only owner recovery for pen 'myfarm': "
+    ));
     assert!(
         io_mismatch
             .output
@@ -4795,7 +4807,10 @@ async fn d106_r2_recover_non_tty_without_yes_fails_closed_with_zero_mutations() 
         msg.contains("--dry-run"),
         "error must mention --dry-run: {msg}"
     );
-    assert!(io.output.is_empty(), "fail-closed must not print partial output");
+    assert!(
+        io.output.is_empty(),
+        "fail-closed must not print partial output"
+    );
 
     let reg_after = fx.registry.authority_state(fx.group_id).unwrap();
     assert_eq!(reg_after.head_seq(), reg_before.head_seq());
@@ -4833,7 +4848,7 @@ async fn d106_r2_recover_non_tty_without_yes_fails_closed_with_zero_mutations() 
 ///    under `owner_epoch = 2`!
 #[tokio::test]
 async fn d106_r2_recover_after_thief_revoked_local_device_stays_quarantined_and_enrolls_fresh_device()
-{
+ {
     use hogman_dag::{RevokeDeviceOp, ShareDefinition, SignedDirectorySnapshot};
     use std::collections::BTreeSet;
 
@@ -4993,12 +5008,7 @@ async fn d106_r2_recover_after_thief_revoked_local_device_stays_quarantined_and_
         op: LogOp::RevokeDevice(Box::new(RevokeDeviceOp {
             device_pubkey: fx.owner_dev_pk,
             gmk_epoch: next_gmk_epoch,
-            key_commit: compute_key_commit(
-                &fx.group_id,
-                st.owner_epoch(),
-                next_gmk_epoch,
-                &gmk2,
-            ),
+            key_commit: compute_key_commit(&fx.group_id, st.owner_epoch(), next_gmk_epoch, &gmk2),
             recovery_wrap: wrap_gmk(
                 &gmk2,
                 st.ek_recovery(),
@@ -5072,11 +5082,9 @@ async fn d106_r2_recover_after_thief_revoked_local_device_stays_quarantined_and_
     )
     .await
     .expect("dry-run on already-revoked local device must succeed");
-    assert!(
-        io_dry
-            .output
-            .contains("WARNING: This local device's transport key is ALREADY permanently revoked in Layer-0.")
-    );
+    assert!(io_dry.output.contains(
+        "WARNING: This local device's transport key is ALREADY permanently revoked in Layer-0."
+    ));
     assert!(
         io_dry
             .output
@@ -5094,7 +5102,13 @@ async fn d106_r2_recover_after_thief_revoked_local_device_stays_quarantined_and_
             .contains("All-time already-revoked devices (1, remain permanently revoked):")
     );
     assert!(io_dry.output.contains(&fx.owner_dev_pk.to_hex()));
-    assert_eq!(fx.registry.authority_state(fx.group_id).unwrap().owner_epoch(), 1);
+    assert_eq!(
+        fx.registry
+            .authority_state(fx.group_id)
+            .unwrap()
+            .owner_epoch(),
+        1
+    );
 
     // 4. Confirmed interactive recovery executes forward-only RotateOwner, keeps local status
     //    `Quarantined` (NOT `Active`), wipes evil device/grants/shares/relays, and prints warning.
@@ -5113,11 +5127,9 @@ async fn d106_r2_recover_after_thief_revoked_local_device_stays_quarantined_and_
             .output
             .contains("Rotated ownership for pen 'myfarm' (owner_epoch=1 -> 2")
     );
-    assert!(
-        io_exec
-            .output
-            .contains("WARNING: This local device's transport key is ALREADY permanently revoked in Layer-0.")
-    );
+    assert!(io_exec.output.contains(
+        "WARNING: This local device's transport key is ALREADY permanently revoked in Layer-0."
+    ));
     assert!(io_exec.output.contains("hogman open --pen myfarm"));
     assert!(io_exec.output.contains("hogman knock <door-key>"));
     assert!(io_exec.output.contains("hogman approve --pen myfarm"));
@@ -5144,7 +5156,10 @@ async fn d106_r2_recover_after_thief_revoked_local_device_stays_quarantined_and_
         "local status MUST remain Quarantined when local device does not survive RotateOwner, got {:?}",
         rec_after.status
     );
-    assert!(!rec_after.is_host, "quarantined local device must have is_host=false");
+    assert!(
+        !rec_after.is_host,
+        "quarantined local device must have is_host=false"
+    );
     assert_eq!(rec_after.owner_epoch, 2);
     assert!(rec_after.owner_signed_relay_urls.is_empty());
 
@@ -5216,7 +5231,7 @@ async fn d106_r2_recover_after_thief_revoked_local_device_stays_quarantined_and_
         &reg_client,
         &new_owner_sk,
         drop,
-        &drop.sas,
+        true,
         None,
         None,
         false,
@@ -5236,9 +5251,7 @@ async fn d106_r2_recover_after_thief_revoked_local_device_stays_quarantined_and_
         "fresh device must be active in Layer-0 under owner_epoch=2"
     );
     assert!(
-        !reg_enrolled
-            .active_devices()
-            .contains_key(&fx.owner_dev_pk),
+        !reg_enrolled.active_devices().contains_key(&fx.owner_dev_pk),
         "old revoked owner device must remain revoked"
     );
     assert!(

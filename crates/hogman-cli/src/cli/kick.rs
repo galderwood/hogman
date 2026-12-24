@@ -69,7 +69,7 @@ pub async fn execute_kick_with_io<IO: ApprovePromptIo>(
         json,
         verbose: false,
         allow_insecure_http,
-        config: load_config(state_dir, allow_insecure_http).unwrap_or_default(),
+        config: load_config(state_dir, allow_insecure_http)?,
     };
     run_kick_with_io(&ctx, pen, target, device, all, yes, interactive, io).await
 }

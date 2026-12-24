@@ -17,6 +17,10 @@ pub use self::probes::{
     PrivateRelayObservation, PrivateRelayProbe, SystemPrivateRelayProbe,
     parse_macos_private_relay_output,
 };
+pub use self::state::{
+    OwnedPenKeyInfo, StateResetPlan, backup_and_reset_state_dir, discover_local_owned_pens,
+    plan_state_dir_backup,
+};
 pub use self::types::{
     CheckStatus, DOCTOR_PREFLIGHT_TIMEOUT, DoctorCheck, DoctorConfig, DoctorReport,
 };

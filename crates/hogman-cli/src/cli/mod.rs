@@ -287,6 +287,7 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
         }
         Commands::Close {
             pen,
+            all,
             door_id_flag,
             door_id_pos,
         } => {
@@ -296,6 +297,7 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                 ctx.allow_insecure_http,
                 ctx.json,
                 pen.as_deref(),
+                all,
                 door_id_flag.as_deref().or(door_id_pos.as_deref()),
                 &mut io,
             ))
@@ -421,6 +423,7 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             relays,
             proxy,
             socket,
+            reset_state,
         } => {
             Box::pin(runtime::run_doctor_cmd(
                 &ctx,
@@ -428,6 +431,7 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                 relays,
                 proxy,
                 socket,
+                reset_state,
             ))
             .await
         }
@@ -502,7 +506,10 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
                     "hogman vt100 is interactive and does not support --json; use hogman status --json"
                 );
             }
-            let door = Box::new(crate::tui::app::NoopDoorController);
+            let door = Box::new(crate::tui::PoboxDoorController::new(
+                ctx.state_dir.clone(),
+                ctx.allow_insecure_http,
+            ));
             Box::pin(crate::tui::app::run_terminal_with_door(
                 &ctx,
                 pen,

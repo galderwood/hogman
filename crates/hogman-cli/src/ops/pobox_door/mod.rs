@@ -4,8 +4,8 @@
 //! - Never logs `hgd1.` door keys, `door_secret`, or raw secret material.
 //! - Uses strict `hgd1.<door_id>.<payload_pin>.<door_secret>` parsing with no legacy fallback.
 //! - Binds `door_secret` inside `door_drop_aad` via `hogman_dag::pobox::{seal_door_drop, open_door_drop}`.
-//! - Enforces constant-time typed 6-digit full-transcript SAS matching (`verify_typed_sas`)
-//!   on ALL `JoinPen` approvals and ALL `AddOwnDevice` forwards (`#5005`).
+//! - Requires explicit operator confirmation of the 6-digit full-transcript SAS code
+//!   on ALL `JoinPen` approvals and ALL `AddOwnDevice` forwards.
 //! - Never closes a door or deletes local `DoorHybridKem` state on `device add` until
 //!   `pobox_send_owner` succeeds.
 //! - Resolves authoritative handle strictly from `DirectorySnapshot.members[sender_device_pubkey]`
@@ -39,7 +39,7 @@ use zeroize::Zeroizing;
 use crate::registry_client::RegistryClient;
 use crate::state::{
     ClientStore, KeychainStore, PenClientRecord, StoredDoorSecret, delete_door_secret,
-    encode_hybrid_kem_keypair, save_door_secret, sweep_expired_door_keys,
+    encode_hybrid_kem_keypair, list_door_index, save_door_secret, sweep_expired_door_keys,
 };
 
 use super::directory::load_or_hydrate_directory;
@@ -61,8 +61,8 @@ pub use knock::{
     submit_pobox_knock,
 };
 
-/// Default PO Box public door lifetime (10 minutes).
-pub const DEFAULT_POBOX_DOOR_TTL_SECS: i64 = 600;
+/// Default PO Box public door lifetime (1 hour).
+pub const DEFAULT_POBOX_DOOR_TTL_SECS: i64 = 3_600;
 
 /// Default interactive wait duration for `hogman knock` approval polling (2 minutes).
 pub const DEFAULT_KNOCK_WAIT_DURATION: Duration = Duration::from_secs(120);
@@ -93,12 +93,50 @@ pub fn sweep_expired_doors(
     Ok(sweep_expired_door_keys(store, keychain, unix_now_secs())?)
 }
 
-/// Parses a PO Box door TTL (default `600s`; supports presets `10m`, `24h`, `7d`, `<N>s/m/h/d`,
+/// Formats a positive duration in seconds into a concise human-readable string
+/// (e.g. `45s`, `10m`, `1h`, `1h30m`, `24h`, `7d`).
+pub fn format_duration_brief(secs: i64) -> String {
+    if secs <= 0 {
+        return "0s".to_owned();
+    }
+    if secs % 86_400 == 0 {
+        return format!("{}d", secs / 86_400);
+    }
+    if secs >= 86_400 {
+        let days = secs / 86_400;
+        let hours = (secs % 86_400) / 3_600;
+        return if hours > 0 {
+            format!("{days}d{hours}h")
+        } else {
+            format!("{days}d")
+        };
+    }
+    if secs % 3_600 == 0 {
+        return format!("{}h", secs / 3_600);
+    }
+    if secs >= 3_600 {
+        let hours = secs / 3_600;
+        let mins = (secs % 3_600) / 60;
+        return if mins > 0 {
+            format!("{hours}h{mins}m")
+        } else {
+            format!("{hours}h")
+        };
+    }
+    if secs >= 60 {
+        let mins = (secs + 29) / 60;
+        return format!("{mins}m");
+    }
+    format!("{secs}s")
+}
+
+/// Parses a PO Box door TTL (default `1h`; supports presets `10m`, `1h`, `24h`, `7d`, `<N>s/m/h/d`,
 /// or bare integer seconds) and enforces `1..=POBOX_TTL_SECS`.
 pub fn parse_pobox_door_ttl(raw: Option<&str>) -> anyhow::Result<i64> {
     let secs = match raw.map(str::trim).filter(|s| !s.is_empty()) {
         None => DEFAULT_POBOX_DOOR_TTL_SECS,
         Some("10m") => 600,
+        Some("1h") => 3_600,
         Some("24h") => 86_400,
         Some("7d") => POBOX_TTL_SECS,
         Some(s) => {
@@ -114,7 +152,7 @@ pub fn parse_pobox_door_ttl(raw: Option<&str>) -> anyhow::Result<i64> {
                 (s, 1i64)
             };
             if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-                bail!("invalid door duration '{s}' (expected 10m, 24h, 7d, or <N>[s|m|h|d])");
+                bail!("invalid door duration '{s}' (expected 10m, 1h, 24h, 7d, or <N>[s|m|h|d])");
             }
             let val: i64 = digits
                 .parse()
@@ -246,6 +284,44 @@ pub async fn open_pobox_door_with_client(
         bail!("door TTL {ttl_secs}s must be in 1..={POBOX_TTL_SECS}s");
     }
     let max_drops = validate_max_drops(max_drops)?;
+
+    // Enforce at most one open door per pen on this device. Sweep expired local doors first and
+    // verify whether any still-unexpired local door for this pen is still live on the registry.
+    let now_check = unix_now_secs();
+    let _ = sweep_expired_door_keys(store, keychain, now_check)?;
+    let target_gid_hex = rec.group_id.to_hex();
+    for entry in list_door_index(store)? {
+        if entry.group_id_hex != target_gid_hex || entry.expires_at_unix <= now_check {
+            continue;
+        }
+        let Ok(bytes) = hex::decode(&entry.door_id_hex) else {
+            continue;
+        };
+        let Ok(existing_id): Result<[u8; POBOX_ID_LEN], _> = bytes.try_into() else {
+            continue;
+        };
+        let rem = format_duration_brief(entry.expires_at_unix - now_check);
+        match client.pobox_get_door_payload(&existing_id).await {
+            Ok(None) => {
+                // Already closed or expired remotely — clean up stale local secret and allow open.
+                let _ = delete_door_secret(store, keychain, &existing_id);
+            }
+            Ok(Some(_)) => {
+                bail!(
+                    "pen '{}' already has an open door ({rem} left); run `hogman close --pen {}` (or `/close` in vt100) first to close it or issue a new key",
+                    rec.pen_slug,
+                    rec.pen_slug
+                );
+            }
+            Err(err) => {
+                bail!(
+                    "pen '{}' already has a locally tracked open door ({rem} left) and could not verify its status ({err}); run `hogman close --pen {}` first",
+                    rec.pen_slug,
+                    rec.pen_slug
+                );
+            }
+        }
+    }
 
     let master_seed = load_or_init_master_seed(keychain)?;
     let sk_transport = derive_pen_transport_key(&master_seed, &rec.group_id);

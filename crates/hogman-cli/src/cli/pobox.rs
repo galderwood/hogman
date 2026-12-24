@@ -318,11 +318,26 @@ pub(super) async fn run_inbox(
     let (mut state, _meta) =
         sync_authority_state_from_registry(&mut store, &client, &sk_device, &rec.group_id).await?;
 
-    if let Ok(device_kp) = load_device_hybrid_kem(&keychain, rec.group_id)
-        && let Err(err) =
-            sync_direct_inbox(&client, &store, &state, &sk_device, &device_kp, now_unix).await
-    {
-        tracing::warn!(pen = %rec.pen_slug, %err, "direct inbox sync failed; showing local state");
+    let mut sync_warnings: Vec<String> = Vec::new();
+    match load_device_hybrid_kem(&keychain, rec.group_id) {
+        Ok(device_kp) => {
+            if let Err(err) =
+                sync_direct_inbox(&client, &store, &state, &sk_device, &device_kp, now_unix).await
+            {
+                tracing::warn!(pen = %rec.pen_slug, %err, "direct inbox sync failed; showing local state");
+                sync_warnings.push(format!(
+                    "direct inbox sync failed (showing cached local state): {}",
+                    sanitize_cli_display(&err.to_string())
+                ));
+            }
+        }
+        Err(err) => {
+            tracing::warn!(pen = %rec.pen_slug, %err, "device hybrid KEM key unavailable; skipping direct inbox sync");
+            sync_warnings.push(format!(
+                "device encryption key unavailable; direct inbox sync skipped ({})",
+                sanitize_cli_display(&err.to_string())
+            ));
+        }
     }
     match load_or_unwrap_verified_pen_gmk(&mut store, &keychain, &client, &sk_device, &state).await
     {
@@ -337,11 +352,7 @@ pub(super) async fn run_inbox(
                 .await?;
                 state = resynced_state;
                 match load_or_unwrap_verified_pen_gmk(
-                    &mut store,
-                    &keychain,
-                    &client,
-                    &sk_device,
-                    &state,
+                    &mut store, &keychain, &client, &sk_device, &state,
                 )
                 .await
                 {
@@ -358,41 +369,81 @@ pub(super) async fn run_inbox(
                         .await
                         {
                             tracing::warn!(pen = %rec.pen_slug, %err, "shout retry sync failed after Layer-0 resync");
+                            sync_warnings.push(format!(
+                                "shout sync failed after Layer-0 resync (showing cached local state): {}",
+                                sanitize_cli_display(&err.to_string())
+                            ));
                         }
                     }
                     Err(err) => {
                         tracing::warn!(pen = %rec.pen_slug, %err, "failed reloading/unwrapping verified GMK after Layer-0 resync");
+                        sync_warnings.push(format!(
+                            "failed unwrapping pen GMK after Layer-0 resync; shout sync skipped ({})",
+                            sanitize_cli_display(&err.to_string())
+                        ));
                     }
                 }
             }
             Ok(_) => {}
             Err(err) => {
                 tracing::warn!(pen = %rec.pen_slug, %err, "shout sync failed; showing local state");
+                sync_warnings.push(format!(
+                    "shout sync failed (showing cached local state): {}",
+                    sanitize_cli_display(&err.to_string())
+                ));
             }
         },
         Err(err) => {
             tracing::warn!(pen = %rec.pen_slug, %err, "failed loading/unwrapping verified GMK; skipping shout sync");
+            sync_warnings.push(format!(
+                "failed unwrapping pen GMK; shout sync skipped ({})",
+                sanitize_cli_display(&err.to_string())
+            ));
         }
     }
 
     let entries = list_inbox_entries(&store, &rec.group_id)?;
     let secrets = list_sealed_secrets(&store, &rec.group_id)?;
     let agent_results = list_agent_results(&store, &rec.group_id)?;
-    let display_dir =
-        load_or_hydrate_directory(&store, &keychain, &state, Some(&client), &sk_device)
-            .await
-            .ok()
-            .or_else(|| store.get_pen(&rec.group_id).and_then(|r| r.directory.clone()));
+    let display_dir = match load_or_hydrate_directory(
+        &store,
+        &keychain,
+        &state,
+        Some(&client),
+        &sk_device,
+    )
+    .await
+    {
+        Ok(dir) => Some(dir),
+        Err(err) => {
+            tracing::warn!(pen = %rec.pen_slug, %err, "directory refresh failed; using cached local directory");
+            sync_warnings.push(format!(
+                "member directory refresh failed (sender names may be stale): {}",
+                sanitize_cli_display(&err.to_string())
+            ));
+            store
+                .get_pen(&rec.group_id)
+                .and_then(|r| r.directory.clone())
+        }
+    };
 
     if ctx.json {
-        let json = serde_json::json!({
+        let mut json = serde_json::json!({
             "pen": rec.pen_slug,
             "messages": entries,
             "sealed_secrets": secrets,
             "agent_results": agent_results,
         });
+        if !sync_warnings.is_empty()
+            && let Some(obj) = json.as_object_mut()
+        {
+            obj.insert("warnings".to_owned(), serde_json::json!(sync_warnings));
+        }
         println!("{}", serde_json::to_string_pretty(&json)?);
     } else {
+        for warning in &sync_warnings {
+            eprintln!("Warning: {warning}");
+        }
         println!(
             "{}",
             format_inbox_display(

@@ -255,7 +255,7 @@ pub(crate) fn maybe_auto_setup_after_enrollment_with_verbosity(
     };
     let svc_env = ServiceEnv::from_system(ctx.state_dir.clone());
     let browser_env = BrowserSetupEnv::from_system(ctx.state_dir.clone());
-    let runner = SystemCommandRunner;
+    let runner = SystemCommandRunner::new();
 
     let report = run_post_enrollment_setup(
         &svc_env,
@@ -303,7 +303,7 @@ pub(super) fn maybe_auto_setup_hostd_on_share(ctx: &CliContext, offline: bool) {
         return;
     }
     let svc_env = ServiceEnv::from_system(ctx.state_dir.clone());
-    let runner = SystemCommandRunner;
+    let runner = SystemCommandRunner::new();
     match service_status(&svc_env, &runner, ServiceKind::Hostd) {
         Ok(st) if st.installed && st.running => {}
         Ok(st) if st.installed => match start_service(&svc_env, &runner, ServiceKind::Hostd) {
@@ -361,7 +361,7 @@ pub(super) fn maybe_auto_setup_hostd_on_share(ctx: &CliContext, offline: bool) {
 
 pub(super) fn run_service(ctx: &CliContext, action: ServiceCommand) -> anyhow::Result<()> {
     let env = ServiceEnv::from_system(ctx.state_dir.clone());
-    let runner = SystemCommandRunner;
+    let runner = SystemCommandRunner::new();
 
     match action {
         ServiceCommand::Install {

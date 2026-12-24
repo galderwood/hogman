@@ -13,6 +13,7 @@
 pub mod app;
 pub mod commands;
 pub mod osc8;
+pub mod pobox_door;
 pub mod render;
 pub mod sanitize;
 pub mod state;
@@ -22,11 +23,12 @@ pub mod tracing_sink;
 #[cfg(test)]
 mod tests;
 
-pub use app::{DoorController, DoorEvent, NoopDoorController};
+pub use app::{DoorController, DoorEvent, DoorKnockDecision, DoorKnockResolution};
 pub use commands::{
     CommandContext, CommandOutcome, ConfirmAction, SlashCommand, evaluate_confirmation,
     execute_pending_confirmation, execute_slash_command, parse_slash_command,
 };
+pub use pobox_door::PoboxDoorController;
 pub use render::render;
 pub use sanitize::{format_safe_error, sanitize_multiline, sanitize_single_line};
 pub use state::{

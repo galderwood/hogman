@@ -111,12 +111,13 @@ pub(super) fn check_config_and_proxy(
                 loaded_config = Some(cfg);
             }
             Err(err) => {
+                let cfg_path = crate::config::config_path(state_dir);
                 checks.push(DoctorCheck {
                     name: "config".to_string(),
                     status: CheckStatus::Fail,
-                    detail: format!("invalid config.json: {err}"),
+                    detail: format!("failed loading '{}': {err}", cfg_path.display()),
                     remediation: Some(
-                        "Fix ~/.hogman/config.json permissions (0700 dir, 0600 file) and allowed JSON fields."
+                        "Fix config.json permissions (0700 dir, 0600 file) and allowed JSON fields, or run `hogman doctor --reset-state` to back up and reset local state."
                             .to_string(),
                     ),
                 });
@@ -124,45 +125,64 @@ pub(super) fn check_config_and_proxy(
         }
     }
 
+    let mut proxy_error_reported = false;
     let raw_effective_proxy = match &config.proxy_url {
         Some(cli_proxy) => Some(cli_proxy.clone()),
-        None => loaded_config
-            .as_ref()
-            .and_then(|c| c.validated_proxy_url().ok().flatten()),
-    };
-    let effective_proxy = match raw_effective_proxy {
-        Some(ref candidate) => match crate::config::validate_proxy_url(candidate.as_str()) {
-            Ok(validated) => {
-                checks.push(DoctorCheck {
-                    name: "proxy".to_string(),
-                    status: CheckStatus::Pass,
-                    detail: format!(
-                        "upstream proxy configured: {}",
-                        crate::config::redact_proxy_url(&validated)
-                    ),
-                    remediation: None,
-                });
-                Some(validated)
-            }
-            Err(err) => {
+        None => match loaded_config.as_ref().map(|c| c.validated_proxy_url()) {
+            Some(Ok(url_opt)) => url_opt,
+            Some(Err(err)) => {
+                proxy_error_reported = true;
                 checks.push(DoctorCheck {
                     name: "proxy".to_string(),
                     status: CheckStatus::Fail,
-                    detail: err.to_string(),
+                    detail: format!("invalid proxy in config.json: {err}"),
                     remediation: Some(
-                        "Use http:// or https:// (https:// required when proxy has credentials for non-loopback hosts)."
+                        "Fix or remove `\"proxy\"` in config.json (use http:// or https://; https:// required when proxy has credentials for non-loopback hosts)."
                             .to_string(),
                     ),
                 });
                 None
             }
+            None => None,
         },
-        None => None,
+    };
+    let effective_proxy = if proxy_error_reported {
+        None
+    } else {
+        match raw_effective_proxy {
+            Some(ref candidate) => match crate::config::validate_proxy_url(candidate.as_str()) {
+                Ok(validated) => {
+                    checks.push(DoctorCheck {
+                        name: "proxy".to_string(),
+                        status: CheckStatus::Pass,
+                        detail: format!(
+                            "upstream proxy configured: {}",
+                            crate::config::redact_proxy_url(&validated)
+                        ),
+                        remediation: None,
+                    });
+                    Some(validated)
+                }
+                Err(err) => {
+                    checks.push(DoctorCheck {
+                        name: "proxy".to_string(),
+                        status: CheckStatus::Fail,
+                        detail: err.to_string(),
+                        remediation: Some(
+                            "Use http:// or https:// (https:// required when proxy has credentials for non-loopback hosts)."
+                                .to_string(),
+                        ),
+                    });
+                    None
+                }
+            },
+            None => None,
+        }
     };
 
     if let Some(env_warn) = check_ambient_env_proxy(
         &collect_non_empty_env_proxy_vars(),
-        raw_effective_proxy.is_some(),
+        raw_effective_proxy.is_some() || proxy_error_reported,
     ) {
         checks.push(env_warn);
     }
@@ -179,17 +199,35 @@ pub(super) async fn check_relays(
     effective_proxy: Option<&Url>,
     checks: &mut Vec<DoctorCheck>,
 ) {
+    let mut state_store_err: Option<String> = None;
     let discovered_relays = if config.relay_urls.is_empty() {
-        let from_pens = config
-            .state_dir
-            .as_ref()
-            .and_then(|dir| ClientStore::open_readonly(dir.clone()).ok())
-            .map(|store| collect_active_pen_relays(&store))
-            .unwrap_or_default();
+        let from_pens = match config.state_dir.as_ref() {
+            Some(dir) => match ClientStore::open_readonly(dir.clone()) {
+                Ok(store) => collect_active_pen_relays(&store),
+                Err(err) => {
+                    state_store_err = Some(err.to_string());
+                    Vec::new()
+                }
+            },
+            None => Vec::new(),
+        };
         if from_pens.is_empty() {
-            loaded_config
-                .and_then(|c| c.validated_relays(config.allow_insecure_http).ok())
-                .unwrap_or_default()
+            match loaded_config.map(|c| c.validated_relays(config.allow_insecure_http)) {
+                Some(Ok(relays)) => relays,
+                Some(Err(err)) => {
+                    checks.push(DoctorCheck {
+                        name: "config_relays".to_string(),
+                        status: CheckStatus::Fail,
+                        detail: format!("invalid relays in config.json: {err}"),
+                        remediation: Some(
+                            "Fix `\"relays\"` in config.json to valid https:// URLs (or remove it to use defaults)."
+                                .to_string(),
+                        ),
+                    });
+                    Vec::new()
+                }
+                None => Vec::new(),
+            }
         } else {
             from_pens
         }
@@ -203,14 +241,28 @@ pub(super) async fn check_relays(
     };
 
     if effective_relays.is_empty() {
-        checks.push(DoctorCheck {
-            name: "relay_preflight".to_string(),
-            status: CheckStatus::Warn,
-            detail: "no relay URLs configured to probe".to_string(),
-            remediation: Some(
-                "Pass --relay https://relay.example or join a pen first.".to_string(),
-            ),
-        });
+        if let Some(err) = state_store_err {
+            checks.push(DoctorCheck {
+                name: "relay_preflight".to_string(),
+                status: CheckStatus::Warn,
+                detail: format!(
+                    "skipped relay auto-discovery because client_state.json failed to load ({err})"
+                ),
+                remediation: Some(
+                    "Fix or reset local state (`hogman doctor --reset-state`), or pass --relay https://relay.example explicitly."
+                        .to_string(),
+                ),
+            });
+        } else {
+            checks.push(DoctorCheck {
+                name: "relay_preflight".to_string(),
+                status: CheckStatus::Warn,
+                detail: "no relay URLs configured to probe".to_string(),
+                remediation: Some(
+                    "Pass --relay https://relay.example or join a pen first.".to_string(),
+                ),
+            });
+        }
         return;
     }
 

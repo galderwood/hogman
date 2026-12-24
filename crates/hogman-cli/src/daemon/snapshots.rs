@@ -23,6 +23,9 @@ use super::autorenew::collect_expiring_cert_grants;
 pub struct AdminDashboardSnapshot {
     pub pens: Vec<AdminPenView>,
     pub applied_mutations: Vec<String>,
+    /// Non-fatal local state or verification errors encountered while assembling the snapshot.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Pen summary included in [`AdminDashboardSnapshot`].
@@ -103,19 +106,31 @@ pub fn build_admin_dashboard_snapshot(
 
     let state_dir = store.root_dir().to_path_buf();
     let mut pens = Vec::with_capacity(records.len());
+    let mut warnings = Vec::new();
     for rec in &records {
-        let authority = store.load_pen_authority_log(&rec.group_id).ok().flatten();
+        let authority = match store.load_pen_authority_log(&rec.group_id) {
+            Ok(auth) => auth,
+            Err(err) => {
+                warnings.push(format!(
+                    "pen '{}': failed loading authority log ({err})",
+                    rec.pen_slug
+                ));
+                None
+            }
+        };
         pens.push(build_admin_pen_view(
             &state_dir,
             rec,
             authority.as_ref(),
             proxy_ports.get(&rec.group_id).copied(),
+            &mut warnings,
         ));
     }
 
     AdminDashboardSnapshot {
         pens,
         applied_mutations: Vec::new(),
+        warnings,
     }
 }
 
@@ -124,6 +139,7 @@ fn build_admin_pen_view(
     rec: &PenClientRecord,
     authority: Option<&AuthorityState>,
     proxy_port: Option<u16>,
+    warnings: &mut Vec<String>,
 ) -> AdminPenView {
     let dir = rec.directory.as_ref();
 
@@ -172,9 +188,17 @@ fn build_admin_pen_view(
     let now_unix = ops::unix_now_secs();
     let cert_status_path =
         ops::default_cert_status_path(&ops::default_shares_file_path(state_dir, &rec.group_id));
-    let local_cert_status = ops::load_cert_status_file_optional(&cert_status_path)
-        .ok()
-        .flatten();
+    let local_cert_status = match ops::load_cert_status_file_optional(&cert_status_path) {
+        Ok(st) => st,
+        Err(err) => {
+            warnings.push(format!(
+                "pen '{}': failed loading {} ({err})",
+                rec.pen_slug,
+                cert_status_path.display()
+            ));
+            None
+        }
+    };
     let lookup_cert_status = |fqdn: &str| -> Option<String> {
         let key = fqdn.trim().trim_end_matches('.').to_ascii_lowercase();
         local_cert_status

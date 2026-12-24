@@ -169,8 +169,8 @@ pub enum Commands {
         #[arg(long)]
         pen: Option<String>,
 
-        /// Door lifetime (`10m`, `24h`, `7d`, `<N>s/m/h/d`, or integer seconds; default `10m`, max `7d`).
-        #[arg(long)]
+        /// Door lifetime (`10m`, `1h`, `24h`, `7d`, `<N>s/m/h/d`, or integer seconds; default `1h`, max `7d`).
+        #[arg(long, alias = "for")]
         ttl: Option<String>,
 
         /// Maximum number of knock drops accepted before the door closes (`1..=10`).
@@ -217,16 +217,23 @@ pub enum Commands {
     },
 
     /// Close an open PO Box drop-slot door and wipe its local ephemeral secret.
+    ///
+    /// With no arguments: closes the sole open door immediately, or prompts to pick a pen when
+    /// multiple pens have open doors.
     Close {
-        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
+        /// Pen slug to close (defaults to sole open door, or prompts if multiple pens are open).
         #[arg(long)]
         pen: Option<String>,
 
-        /// 32-hex `door_id` to close (flag form).
+        /// Close open doors across all pens on this device.
+        #[arg(long, conflicts_with_all = ["pen", "door_id_flag", "door_id_pos"])]
+        all: bool,
+
+        /// Specific 32-hex `door_id` to close (flag form, optional).
         #[arg(long = "door-id", value_name = "DOOR_ID")]
         door_id_flag: Option<String>,
 
-        /// 32-hex `door_id` to close (positional form).
+        /// Specific 32-hex `door_id` to close (positional form, optional).
         #[arg(value_name = "DOOR_ID", conflicts_with = "door_id_flag")]
         door_id_pos: Option<String>,
     },
@@ -447,7 +454,11 @@ pub enum Commands {
         keep_all_others: bool,
 
         /// Explicitly revoke every active Layer-0 device except this local device (safe default).
-        #[arg(long = "revoke-all-others", hide = true, conflicts_with = "keep_all_others")]
+        #[arg(
+            long = "revoke-all-others",
+            hide = true,
+            conflicts_with = "keep_all_others"
+        )]
         revoke_all_others: bool,
 
         /// Optional explicit path to a persisted Layer-0 authority log file.
@@ -472,6 +483,11 @@ pub enum Commands {
         /// Local daemon Unix socket path to verify (`0600` + UID ownership).
         #[arg(long, hide = true)]
         socket: Option<PathBuf>,
+
+        /// Move the local state directory to a timestamped sibling backup (preserving all keys and
+        /// logs) and initialize a clean `0700` state directory after explicit `RESET` confirmation.
+        #[arg(long)]
+        reset_state: bool,
     },
 
     /// Run the read-only Chrome/Firefox Native Messaging host (`network.hogman.browser`).

@@ -29,7 +29,7 @@ pub(super) fn run_browser_setup(
     args: BrowserSetupCommandArgs,
 ) -> anyhow::Result<()> {
     let env = BrowserSetupEnv::from_system(ctx.state_dir.clone());
-    let runner = SystemCommandRunner;
+    let runner = SystemCommandRunner::new();
 
     if args.status {
         let status = inspect_browser_setup(&env, &runner)?;
@@ -83,7 +83,9 @@ pub(super) fn run_browser_setup(
 
     let binary_path = match args.binary {
         Some(path) => path,
-        None => std::env::current_exe().context("cannot determine current hogman executable path")?,
+        None => {
+            std::env::current_exe().context("cannot determine current hogman executable path")?
+        }
     };
 
     #[cfg(any(test, debug_assertions))]
@@ -104,7 +106,10 @@ pub(super) fn run_browser_setup(
     if ctx.json {
         println!("{}", serde_json::to_string_pretty(&outcome)?);
     } else {
-        println!("Installed Native Messaging launcher: {}", outcome.launcher_path);
+        println!(
+            "Installed Native Messaging launcher: {}",
+            outcome.launcher_path
+        );
         if outcome.registered.is_empty() {
             println!(
                 "No supported browser profiles were detected. Open your browser once or run `hogman browser-setup --all`."
@@ -117,7 +122,10 @@ pub(super) fn run_browser_setup(
                         entry.display_name, entry.manifest_path
                     );
                 } else {
-                    println!("  Registered {}: {}", entry.display_name, entry.manifest_path);
+                    println!(
+                        "  Registered {}: {}",
+                        entry.display_name, entry.manifest_path
+                    );
                 }
             }
         }

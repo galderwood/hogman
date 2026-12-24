@@ -1,0 +1,1 @@
+- `crates/hogman-cli`: emit live stderr progress indicators during `hogman update` (`Checking for updates...`, `Verifying Ed25519 + ML-DSA-87 signatures...`, streaming `Downloading hogman` / `hogman-hostd` progress with MB/% on TTY or clean single-line status transitions when piped, `Installing ...`, and `Restarting ... service...`), suppressed completely under `--json`.

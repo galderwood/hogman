@@ -1,19 +1,8 @@
-use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
-
 use serde::{Deserialize, Serialize};
 
 use crate::crypto::{Ed25519PublicKey, EntryHash, GrantId, GroupId, SigAlg, WrapAlg};
-use crate::log::{CertGrant, CheckpointBlob, DeviceRecord, SignedLogEntry};
+use crate::log::{CheckpointBlob, SignedLogEntry};
 use crate::{DagError, Result};
-
-/// Maximum number of non-anchor in-memory rollback snapshots retained alongside the
-/// irreversible rollback floor anchor and active checkpoint (`#4322 #9`).
-///
-/// Prevents quadratic snapshot-clone memory growth on long Layer-0 chains while still
-/// supporting full 30-day `RotateOwner` rollback (replaying from the nearest cached
-/// anchor when rolling back beyond the 64-entry hot cache).
-pub const MAX_IN_MEMORY_SNAPSHOTS: usize = 64;
 
 /// Verifier abstraction separating strict V2.0 cryptographic verification
 /// ([`StrictV2Verifier`]) from future algorithm-agility upgrades and tests.
@@ -70,72 +59,6 @@ impl EntryVerifier for StrictV2Verifier {
 pub struct ActiveCheckpoint {
     pub entry_hash: EntryHash,
     pub blob: CheckpointBlob,
-}
-
-/// Retained superseded entry record kept for 30 days after a `RotateOwner` rollback.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SupersededRecord {
-    pub seq: u64,
-    pub entry_hash: EntryHash,
-    pub superseded_day: u64,
-}
-
-/// Point-in-time state snapshot retained for `RotateOwner` rollback.
-///
-/// Uses a compact `(snapshot_seq, active_from_seq, spine_seqs)` representation instead
-/// of cloning the full `active_seqs` set on every entry, and shares `ActiveCheckpoint`
-/// via `Arc` to eliminate quadratic memory growth (`#4322 #9`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StateSnapshot {
-    pub active_devices: BTreeMap<Ed25519PublicKey, DeviceRecord>,
-    pub revoked_pubkeys: BTreeSet<Ed25519PublicKey>,
-    pub grants: BTreeMap<GrantId, CertGrant>,
-    pub revoked_grants: BTreeSet<GrantId>,
-    pub min_sig_alg: SigAlg,
-    pub min_wrap_alg: WrapAlg,
-    pub snapshot_seq: u64,
-    pub active_from_seq: u64,
-    pub spine_seqs: Vec<u64>,
-    pub checkpoint: Option<Arc<ActiveCheckpoint>>,
-    pub last_spine_seq: u64,
-    pub last_spine_hash: EntryHash,
-    pub prefix_chain_hash: EntryHash,
-    pub owner_ek_hash: Option<[u8; 32]>,
-    pub pending_delete: bool,
-    pub pending_delete_seq: Option<u64>,
-    pub pending_delete_requested_at_unix: Option<u64>,
-}
-
-impl StateSnapshot {
-    /// Materializes the exact `active_seqs` set at `self.snapshot_seq`.
-    pub fn active_seqs_set(&self) -> BTreeSet<u64> {
-        let mut out = BTreeSet::new();
-        for &s in &self.spine_seqs {
-            out.insert(s);
-        }
-        if self.active_from_seq <= self.snapshot_seq {
-            for s in self.active_from_seq..=self.snapshot_seq {
-                out.insert(s);
-            }
-        }
-        out
-    }
-
-    pub(super) fn all_active_seqs_match(&self, mut pred: impl FnMut(u64) -> bool) -> bool {
-        for &s in &self.spine_seqs {
-            if !pred(s) {
-                return false;
-            }
-        }
-        if self.active_from_seq <= self.snapshot_seq {
-            for s in self.active_from_seq..=self.snapshot_seq {
-                if !pred(s) {
-                    return false;
-                }
-            }
-        }
-        true
-    }
 }
 
 /// Outcome of inspecting a conflicting/duplicate Layer-0 log entry at `seq <= head_seq`.

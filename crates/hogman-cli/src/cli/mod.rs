@@ -9,6 +9,8 @@ mod grant;
 mod kick;
 pub mod knock;
 mod pen;
+#[cfg(test)]
+pub(crate) use self::pen::format_recovery_audit_summary;
 pub mod pobox;
 pub(crate) mod runtime;
 mod server;
@@ -391,16 +393,19 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
         Commands::Game { action } => Box::pin(runtime::run_game(&ctx, action)).await,
         Commands::Recover {
             pen,
-            rollback_to_seq,
+            keep_devices,
             revoke,
+            keep_all_others,
+            revoke_all_others: _,
             authority_log,
             offline,
         } => {
             Box::pin(pen::run_recover(
                 &ctx,
                 pen,
-                rollback_to_seq,
+                keep_devices,
                 revoke,
+                keep_all_others,
                 authority_log,
                 offline,
             ))

@@ -177,7 +177,7 @@ impl TestLayer0Pen {
 
     fn sign_revoke_mobile(&self) -> SignedLogEntry {
         let new_gmk = Gmk::generate().expect("new_gmk");
-        let next_gmk_epoch = self.state.max_seen_gmk_epoch() + 1;
+        let next_gmk_epoch = self.state.gmk_epoch() + 1;
         let owner_epoch = self.state.owner_epoch();
         let next_seq = self.state.head_seq() + 1;
         let pk_owner = self.sk_owner.public_key();
@@ -1653,7 +1653,6 @@ fn b1_b2_mobile_advances_attestation_high_water_mark_and_rejects_old_epoch_repla
             new_owner_epoch: 2,
             pk_owner_new: owner2_sk.public_key(),
             pk_owner_new_alg: SigAlg::Ed25519,
-            rollback_to_seq: state.head_seq(),
             revoked_device_pubkeys: BTreeSet::new(),
             gmk_epoch: 2,
             key_commit: kc2,
@@ -2141,7 +2140,7 @@ fn delete_pen_then_rotate_owner_clears_pending_delete_and_preserves_gmk() {
     assert!(del_outcome.is_pending_delete);
     assert!(!del_outcome.self_revoked);
 
-    // RotateOwner -> epoch 2 clears pending_delete.
+    // Forward-only RotateOwner -> epoch 2 clears pending_delete.
     let owner2_sk = Ed25519SecretKey::generate().expect("owner2");
     let gmk2 = Gmk::generate().expect("gmk2");
     let now_unix = std::time::SystemTime::now()
@@ -2152,8 +2151,8 @@ fn delete_pen_then_rotate_owner_clears_pending_delete_and_preserves_gmk() {
     let rot_entry = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id: pen_id,
-        seq: pen.state.head_seq() + 1,
-        prev_hash: pen.state.head_hash(),
+        seq: after_delete.head_seq() + 1,
+        prev_hash: after_delete.head_hash(),
         owner_epoch: 2,
         recovery_epoch: 1,
         author: pen.rec_bundle.pk_recovery,
@@ -2164,7 +2163,6 @@ fn delete_pen_then_rotate_owner_clears_pending_delete_and_preserves_gmk() {
             new_owner_epoch: 2,
             pk_owner_new: owner2_sk.public_key(),
             pk_owner_new_alg: SigAlg::Ed25519,
-            rollback_to_seq: pen.state.head_seq(),
             revoked_device_pubkeys: std::collections::BTreeSet::new(),
             gmk_epoch: 2,
             key_commit: compute_key_commit(&pen_id, 2, 2, &gmk2),
@@ -2182,7 +2180,7 @@ fn delete_pen_then_rotate_owner_clears_pending_delete_and_preserves_gmk() {
                 &pen_id,
                 2,
                 2,
-                2,
+                after_delete.head_seq() + 1,
                 &owner2_sk.public_key(),
                 &DirectorySnapshot::default(),
             )
@@ -2198,8 +2196,8 @@ fn delete_pen_then_rotate_owner_clears_pending_delete_and_preserves_gmk() {
                 pen_id,
                 2,
                 1,
-                pen.state.head_seq(),
-                *pen.state.head_hash().as_bytes(),
+                after_delete.head_seq(),
+                *after_delete.head_hash().as_bytes(),
                 now_unix,
             )
             .expect("freshness"),

@@ -170,7 +170,7 @@ pub async fn kick_devices(
 
     let new_gmk = Gmk::generate()?;
     let owner_epoch = state.owner_epoch();
-    let next_gmk_epoch = state.max_seen_gmk_epoch() + 1;
+    let next_gmk_epoch = state.gmk_epoch() + 1;
     let next_seq = state.head_seq() + 1;
     let key_commit = compute_key_commit(&rec.group_id, owner_epoch, next_gmk_epoch, &new_gmk);
     let recovery_wrap = wrap_gmk(

@@ -80,10 +80,6 @@ pub const PAYMENT_PROOF_V2_DOMAIN: &[u8] = b"hogman-payment-proof-v2";
 /// Domain separator for V2 `GroupID`-bound cancellation proofs.
 pub const CANCEL_CONFIRMED_V2_DOMAIN: &[u8] = b"hogman-cancel-confirmed/v2";
 
-/// Retention window (in days) for archived snapshots & superseded history supporting
-/// `RotateOwner` theft rollback.
-pub const ROLLBACK_RETENTION_DAYS: u64 = 30;
-
 /// Grace period (in seconds) between `DeletePen` and final irreversible deletion (72 hours).
 pub const PEN_DELETE_GRACE_SECS: u64 = 72 * 3_600;
 
@@ -226,7 +222,7 @@ pub use crate::recovery::{
 };
 pub use crate::state::{
     AcmeGrantCheck, ActiveCheckpoint, AuthorityState, EntryVerifier, EquivocationOutcome,
-    MAX_IN_MEMORY_SNAPSHOTS, StateSnapshot, StrictV2Verifier, SupersededRecord,
+    StrictV2Verifier,
 };
 pub use crate::voucher::{
     ADMISSION_VOUCHER_DOMAIN, ADMISSION_VOUCHER_MAX_SKEW_SECS, ADMISSION_VOUCHER_MAX_TTL_SECS,

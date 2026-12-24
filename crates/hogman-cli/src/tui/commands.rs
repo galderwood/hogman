@@ -803,7 +803,7 @@ async fn execute_sync(state: &mut TuiState, ctx: &CommandContext<'_>) -> Command
                     state.push_log(
                         LogLevel::Warn,
                         format!(
-                            "{} device(s) left '{slug}' via self-revocation since the last GMK rotation (gmk_epoch={}). Live access is revoked; metadata key clears at the next kick of a remaining device, or immediately via `hogman recover --pen {slug} --rollback-to-seq <seq>` (requires your 24-word recovery phrase and replaces the owner key).",
+                            "{} device(s) left '{slug}' via self-revocation since the last GMK rotation (gmk_epoch={}). Live access is revoked; metadata key clears at the next kick of a remaining device, or immediately via `hogman recover --pen {slug} --keep-all-others` (requires your 24-word recovery phrase and replaces the owner key).",
                             out.self_revokes_since_gmk_rotation, out.gmk_epoch
                         ),
                     );

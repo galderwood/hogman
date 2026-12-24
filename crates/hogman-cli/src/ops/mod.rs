@@ -82,7 +82,8 @@ pub use pen_lifecycle::{
 };
 pub use pen_wipe::{LocalPenWipeReport, wipe_pen_local_state};
 pub use recovery::{
-    RecoverRotateOwnerOutcome, mint_freshness_attestation_for_state, recover_rotate_owner,
+    RecoverRotateOwnerOutcome, RecoveryDeviceSummary, RecoveryRevocationPolicy,
+    mint_freshness_attestation_for_state, recover_rotate_owner,
     sign_rotate_owner_cutover_artifacts, sign_rotate_recovery_freshness,
 };
 pub use resolve::{

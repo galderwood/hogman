@@ -15,8 +15,11 @@ use crate::cli::terminal::{
     MAX_SECRET_LINE_BYTES, read_bounded_secret_line, read_secret_line_no_echo_with_fallback,
     sanitize_cli_display,
 };
-use crate::ops::recover_rotate_owner;
-use crate::state::{ClientStore, LocalFileKeychain, format_reactivated_devices_warning};
+use crate::ops::{
+    RecoverRotateOwnerOutcome, RecoveryDeviceSummary, RecoveryRevocationPolicy,
+    recover_rotate_owner,
+};
+use crate::state::{ClientStore, LocalFileKeychain};
 
 const MAX_RECOVERY_PHRASE_FILE_BYTES: u64 = 1024;
 
@@ -145,11 +148,109 @@ pub(crate) fn format_recovery_phrase_callout(phrase: &str, use_color: bool) -> Z
     out
 }
 
+fn format_recovery_device_line(dev: &RecoveryDeviceSummary) -> String {
+    let label = match (&dev.handle, &dev.device_name) {
+        (Some(h), Some(n)) => format!(
+            " ({} / {})",
+            sanitize_cli_display(h),
+            sanitize_cli_display(n)
+        ),
+        (Some(h), None) => format!(" ({})", sanitize_cli_display(h)),
+        (None, Some(n)) => format!(" ({})", sanitize_cli_display(n)),
+        (None, None) => String::new(),
+    };
+    let local_tag = if dev.is_local_device {
+        " [this device]"
+    } else {
+        ""
+    };
+    format!("  - {}{}{}", dev.device_pubkey.to_hex(), label, local_tag)
+}
+
+pub(crate) fn format_recovery_audit_summary(out: &RecoverRotateOwnerOutcome) -> String {
+    let mut lines = Vec::new();
+    lines.push(format!(
+        "Rotated ownership for pen '{}' (owner_epoch={} -> {}, seq={}, gmk_epoch={}, dir_seq={}, {}).",
+        sanitize_cli_display(&out.pen_slug),
+        out.previous_owner_epoch,
+        out.new_owner_epoch,
+        out.entry_seq,
+        out.gmk_epoch,
+        out.directory_seq,
+        if out.registry_synced {
+            "synced to registry"
+        } else {
+            "offline"
+        }
+    ));
+
+    lines.push(format!(
+        "Active devices revoked ({}):",
+        out.revoked_device_summaries.len()
+    ));
+    if out.revoked_device_summaries.is_empty() {
+        lines.push("  (none)".to_owned());
+    } else {
+        for dev in &out.revoked_device_summaries {
+            lines.push(format_recovery_device_line(dev));
+        }
+    }
+
+    lines.push(format!(
+        "Active devices kept ({}):",
+        out.kept_device_summaries.len()
+    ));
+    if out.kept_device_summaries.is_empty() {
+        lines.push("  (none)".to_owned());
+    } else {
+        for dev in &out.kept_device_summaries {
+            lines.push(format_recovery_device_line(dev));
+        }
+    }
+
+    lines.push(format!(
+        "Active ACME CertGrants revoked: {}",
+        out.revoked_grants_count
+    ));
+    if out.stripped_directory_members > 0
+        || out.stripped_directory_shares > 0
+        || out.stripped_relay_overrides
+    {
+        lines.push(format!(
+            "Directory rebuilt cleanly (stripped {} non-surviving member(s), {} share(s){}).",
+            out.stripped_directory_members,
+            out.stripped_directory_shares,
+            if out.stripped_relay_overrides {
+                ", and relay overrides"
+            } else {
+                ""
+            }
+        ));
+    }
+
+    if !out.already_revoked_devices.is_empty() {
+        lines.push(format!(
+            "Already-revoked devices ({}, remain permanently revoked):",
+            out.already_revoked_devices.len()
+        ));
+        for pk in &out.already_revoked_devices {
+            lines.push(format!("  - {}", pk.to_hex()));
+        }
+    }
+    lines.push(
+        "Note: Any already-revoked devices (including any legitimate device revoked before recovery) remain permanently revoked and must re-enroll with a fresh keypair via `hogman open` -> `hogman knock` -> `hogman approve`."
+            .to_owned(),
+    );
+
+    lines.join("\n")
+}
+
 pub(in crate::cli) async fn run_recover(
     ctx: &CliContext,
     pen: String,
-    rollback_to_seq: u64,
+    keep_devices: Vec<String>,
     revoke: Vec<String>,
+    keep_all_others: bool,
     authority_log: Option<PathBuf>,
     offline: bool,
 ) -> anyhow::Result<()> {
@@ -158,12 +259,28 @@ pub(in crate::cli) async fn run_recover(
     let Some(_rec) = store.find_by_slug(&pen) else {
         bail!("pen '{pen}' not found");
     };
-    let mut revoked_devices = BTreeSet::new();
+    let mut parsed_keep = BTreeSet::new();
+    for raw_pk in keep_devices {
+        let pk = Ed25519PublicKey::from_hex(raw_pk.trim())?;
+        pk.validate()?;
+        parsed_keep.insert(pk);
+    }
+    let mut parsed_revoke = BTreeSet::new();
     for raw_pk in revoke {
         let pk = Ed25519PublicKey::from_hex(raw_pk.trim())?;
         pk.validate()?;
-        revoked_devices.insert(pk);
+        parsed_revoke.insert(pk);
     }
+    let policy = if keep_all_others {
+        RecoveryRevocationPolicy::KeepAllOthers {
+            revoked_devices: parsed_revoke,
+        }
+    } else {
+        RecoveryRevocationPolicy::RevokeAllOthers {
+            keep_devices: parsed_keep,
+            extra_revokes: parsed_revoke,
+        }
+    };
 
     let phrase = read_recovery_phrase_from_stdin().await?;
 
@@ -172,14 +289,12 @@ pub(in crate::cli) async fn run_recover(
         &keychain,
         &pen,
         &phrase,
-        rollback_to_seq,
-        revoked_devices,
+        policy,
         authority_log.as_deref(),
         offline,
         ctx.allow_insecure_http,
     )
     .await?;
-    let warning = format_reactivated_devices_warning(&out.reactivated_devices, rollback_to_seq);
 
     if ctx.json {
         println!(
@@ -191,34 +306,21 @@ pub(in crate::cli) async fn run_recover(
                 "next_owner_epoch": out.new_owner_epoch,
                 "pk_owner_new": out.pk_owner_new.to_hex(),
                 "owner_ek_hash": out.owner_ek_hash_hex,
-                "rollback_to_seq": out.rollback_to_seq,
                 "entry_seq": out.entry_seq,
                 "gmk_epoch": out.gmk_epoch,
                 "directory_seq": out.directory_seq,
                 "revoked_devices": out.revoked_devices.iter().map(Ed25519PublicKey::to_hex).collect::<Vec<_>>(),
-                "reactivated_devices": out.reactivated_devices,
+                "kept_devices": out.kept_devices.iter().map(Ed25519PublicKey::to_hex).collect::<Vec<_>>(),
+                "already_revoked_devices": out.already_revoked_devices.iter().map(Ed25519PublicKey::to_hex).collect::<Vec<_>>(),
+                "revoked_grants_count": out.revoked_grants_count,
+                "stripped_directory_members": out.stripped_directory_members,
+                "stripped_directory_shares": out.stripped_directory_shares,
+                "stripped_relay_overrides": out.stripped_relay_overrides,
                 "registry_synced": out.registry_synced,
-                "warning": warning,
             }))?
         );
     } else {
-        println!(
-            "Rotated ownership for pen '{}' (owner_epoch={} -> {}, seq={}, gmk_epoch={}, dir_seq={}, {}).",
-            sanitize_cli_display(&out.pen_slug),
-            out.previous_owner_epoch,
-            out.new_owner_epoch,
-            out.entry_seq,
-            out.gmk_epoch,
-            out.directory_seq,
-            if out.registry_synced {
-                "synced to registry"
-            } else {
-                "offline"
-            }
-        );
-        if let Some(msg) = warning {
-            println!("\n{msg}");
-        }
+        println!("{}", format_recovery_audit_summary(&out));
     }
     Ok(())
 }

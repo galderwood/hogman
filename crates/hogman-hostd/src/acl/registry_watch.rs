@@ -459,7 +459,6 @@ pub(super) async fn refetch_entries_from_registry_with_caps(
 
         let max_page_seq = parsed.entries.last().map(|e| e.seq);
         let current_head_seq = acl.head_seq().await;
-        let mut saw_rotate_owner = false;
         let mut batch: Vec<(SignedLogEntry, Option<CheckpointBlob>)> =
             Vec::with_capacity(parsed.entries.len());
         for item in parsed.entries {
@@ -482,9 +481,6 @@ pub(super) async fn refetch_entries_from_registry_with_caps(
             if entry.body.seq == 1 {
                 acl.verify_genesis_entry_matches_pin(&entry)?;
             }
-            if matches!(entry.body.op, LogOp::RotateOwner(_)) {
-                saw_rotate_owner = true;
-            }
             saw_any_entry = true;
             max_fetched_owner_epoch = max_fetched_owner_epoch.max(entry.body.owner_epoch);
             let blob = if let LogOp::EmitCheckpoint(ref cp_op) = entry.body.op {
@@ -494,7 +490,7 @@ pub(super) async fn refetch_entries_from_registry_with_caps(
                         &cp_op.checkpoint_blob_hash,
                         bhex,
                     )?)
-                } else if entry.body.seq > current_head_seq || saw_rotate_owner {
+                } else if entry.body.seq > current_head_seq {
                     let rem = budget.remaining_bytes();
                     if rem == 0 {
                         return Err(HostdError::Protocol(format!(
@@ -581,18 +577,6 @@ async fn trigger_catchup_resync(
         Ok(applied) if applied > 0 => {
             debug!(applied, "registry resync catch-up applied missed entries");
             true
-        }
-        Ok(_) if head_seq > 0 => {
-            // Possible RotateOwner rollback to seq <= old head_seq; retry full since_seq=0 fetch.
-            match refetch_entries_from_registry(acl, config, http_client, group_hex, authority, 0)
-                .await
-            {
-                Ok(_) => true,
-                Err(err) => {
-                    warn!(%err, "full since_seq=0 resync fallback failed");
-                    false
-                }
-            }
         }
         Ok(_) => true,
         Err(err) => {
@@ -894,11 +878,9 @@ async fn handle_sse_message(
 
     let (head_seq, head_hash) = acl.head_seq_and_hash().await;
     let expected_next_seq = head_seq.saturating_add(1);
-    let is_rotate_owner = matches!(entry.body.op, LogOp::RotateOwner(_));
 
     let has_seq_gap = entry.body.seq > expected_next_seq;
-    let has_prev_hash_mismatch =
-        entry.body.seq > head_seq && !is_rotate_owner && entry.body.prev_hash != head_hash;
+    let has_prev_hash_mismatch = entry.body.seq > head_seq && entry.body.prev_hash != head_hash;
 
     if has_seq_gap || has_prev_hash_mismatch {
         let reason = if has_seq_gap {
@@ -911,7 +893,7 @@ async fn handle_sse_message(
 
         // If the refetch did not already advance past this entry, apply it now if contiguous.
         let post_head = acl.head_seq().await;
-        if entry.body.seq > post_head || is_rotate_owner {
+        if entry.body.seq > post_head {
             match acl.ingest_log_batch(vec![(entry, blob)]).await {
                 Ok((outcomes, Some(ack))) if !outcomes.is_empty() => {
                     synced = true;

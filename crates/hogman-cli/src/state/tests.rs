@@ -4,11 +4,11 @@ use std::path::PathBuf;
 use url::Url;
 
 use hogman_dag::{
-    AddDeviceOp, AuthorityState, DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey,
-    EmitCheckpointOp, EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk, GroupId,
-    HybridKemKeyPair, LogOp, MemberProfile, PROTOCOL_VERSION, RecoveryPhrase, RelinkOp,
-    RevokeDeviceOp, SigAlg, SignedLogEntry, UnsignedLogEntry, WrapAlg, compute_key_commit,
-    derive_pen_transport_key, encrypt_directory, encrypt_recovery_dk, sign_device_pop, wrap_gmk,
+    AddDeviceOp, AuthorityState, DirectorySnapshot, Ed25519SecretKey, EmitCheckpointOp, EntryHash,
+    GeneratedRecoveryBundle, GenesisOp, Gmk, GroupId, HybridKemKeyPair, LogOp, PROTOCOL_VERSION,
+    RecoveryPhrase, RevokeDeviceOp, SigAlg, SignedLogEntry, UnsignedLogEntry, WrapAlg,
+    compute_key_commit, derive_pen_transport_key, encrypt_directory, encrypt_recovery_dk,
+    sign_device_pop, wrap_gmk,
 };
 
 use super::fs_security::atomic_write_private;
@@ -634,7 +634,6 @@ fn unpinned_authority_log_and_retired_owner_cold_start_fork_fail_closed() {
             new_owner_epoch: 2,
             pk_owner_new: owner2.public_key(),
             pk_owner_new_alg: SigAlg::Ed25519,
-            rollback_to_seq: 2,
             revoked_device_pubkeys: BTreeSet::new(),
             gmk_epoch: 2,
             key_commit: compute_key_commit(&group_id, 2, 2, &gmk2),
@@ -774,217 +773,6 @@ fn control_plane_url_refuses_plaintext_http_by_default_and_restricts_opt_in_to_l
             "non-loopback {non_loopback} MUST be rejected even with allow_insecure_http=true"
         );
     }
-}
-
-#[test]
-fn recover_rollback_identifies_and_surfaces_reactivated_devices() {
-    let sk_owner = Ed25519SecretKey::generate().unwrap();
-    let (group_id, rec) = GeneratedRecoveryBundle::generate_for_genesis(
-        &sk_owner.public_key(),
-        WrapAlg::X25519MlKem768,
-    )
-    .unwrap();
-    let owner_dev = Ed25519SecretKey::generate().unwrap();
-    let owner_kem = HybridKemKeyPair::generate().unwrap();
-    let gmk1 = Gmk::generate().unwrap();
-    let genesis = make_genesis_for_test(group_id, &sk_owner, &rec, &owner_dev, &owner_kem, &gmk1);
-    let mut state = AuthorityState::from_genesis(genesis).unwrap();
-
-    let add_dev = |state: &mut AuthorityState,
-                   dev_sk: &Ed25519SecretKey,
-                   dev_kem: &HybridKemKeyPair,
-                   gmk: &Gmk| {
-        let ek = dev_kem.public_key().unwrap();
-        let pop = sign_device_pop(dev_sk, &group_id, &ek).unwrap();
-        let wrap = wrap_gmk(
-            gmk,
-            &ek,
-            &group_id,
-            state.owner_epoch(),
-            state.gmk_epoch(),
-            &dev_sk.public_key(),
-        )
-        .unwrap();
-        let entry = UnsignedLogEntry {
-            protocol_version: PROTOCOL_VERSION,
-            group_id,
-            seq: state.head_seq() + 1,
-            prev_hash: state.head_hash(),
-            owner_epoch: state.owner_epoch(),
-            recovery_epoch: state.recovery_epoch(),
-            author: sk_owner.public_key(),
-            co_signer: None,
-            sig_alg: SigAlg::Ed25519,
-            wrap_alg: Some(WrapAlg::X25519MlKem768),
-            op: LogOp::AddDevice(Box::new(AddDeviceOp {
-                device_pubkey: dev_sk.public_key(),
-                device_key_alg: SigAlg::Ed25519,
-                device_ek: ek,
-                device_pop: pop,
-                is_host: false,
-                device_wrap: wrap,
-            })),
-        }
-        .sign(&sk_owner)
-        .unwrap();
-        state.apply_entry(entry, None).unwrap();
-    };
-
-    let revoke_dev = |state: &mut AuthorityState, target: Ed25519PublicKey| -> Gmk {
-        let next_gmk = Gmk::generate().unwrap();
-        let next_epoch = state.max_seen_gmk_epoch() + 1;
-        let kc = compute_key_commit(&group_id, state.owner_epoch(), next_epoch, &next_gmk);
-        let rw = wrap_gmk(
-            &next_gmk,
-            &rec.ek_recovery,
-            &group_id,
-            state.owner_epoch(),
-            next_epoch,
-            &rec.pk_recovery,
-        )
-        .unwrap();
-        let dir = encrypt_directory(
-            &next_gmk,
-            &group_id,
-            state.head_seq() + 1,
-            state.owner_epoch(),
-            next_epoch,
-            &sk_owner.public_key(),
-            &DirectorySnapshot::default(),
-        )
-        .unwrap();
-        let entry = UnsignedLogEntry {
-            protocol_version: PROTOCOL_VERSION,
-            group_id,
-            seq: state.head_seq() + 1,
-            prev_hash: state.head_hash(),
-            owner_epoch: state.owner_epoch(),
-            recovery_epoch: state.recovery_epoch(),
-            author: sk_owner.public_key(),
-            co_signer: None,
-            sig_alg: SigAlg::Ed25519,
-            wrap_alg: Some(WrapAlg::X25519MlKem768),
-            op: LogOp::RevokeDevice(Box::new(RevokeDeviceOp {
-                device_pubkey: target,
-                gmk_epoch: next_epoch,
-                key_commit: kc,
-                recovery_wrap: rw,
-                directory: dir,
-                additional_device_pubkeys: std::collections::BTreeSet::new(),
-            })),
-        }
-        .sign(&sk_owner)
-        .unwrap();
-        state.apply_entry(entry, None).unwrap();
-        next_gmk
-    };
-
-    // seq 2: add early_kicked
-    let early_sk = Ed25519SecretKey::generate().unwrap();
-    let early_kem = HybridKemKeyPair::generate().unwrap();
-    add_dev(&mut state, &early_sk, &early_kem, &gmk1);
-    // seq 3: revoke early_kicked BEFORE rollback_to_seq (must STAY revoked!)
-    let gmk2 = revoke_dev(&mut state, early_sk.public_key());
-    // seq 4: add alice (active at rollback_to_seq = 5)
-    let alice_sk = Ed25519SecretKey::generate().unwrap();
-    let alice_kem = HybridKemKeyPair::generate().unwrap();
-    add_dev(&mut state, &alice_sk, &alice_kem, &gmk2);
-    // seq 5: add bob_old (active at rollback_to_seq = 5)
-    let bob_old_sk = Ed25519SecretKey::generate().unwrap();
-    let bob_old_kem = HybridKemKeyPair::generate().unwrap();
-    add_dev(&mut state, &bob_old_sk, &bob_old_kem, &gmk2);
-
-    let rollback_to_seq = state.head_seq(); // seq 5
-
-    // seq 6: thief revokes alice (WILL be reactivated by rollback to seq 5!)
-    let gmk3 = revoke_dev(&mut state, alice_sk.public_key());
-
-    // seq 7: relink bob_old -> bob_new (bob_old WILL be reactivated by rollback to seq 5!)
-    let bob_new_sk = Ed25519SecretKey::generate().unwrap();
-    let bob_new_kem = HybridKemKeyPair::generate().unwrap();
-    let bob_new_ek = bob_new_kem.public_key().unwrap();
-    let bob_new_pop = sign_device_pop(&bob_new_sk, &group_id, &bob_new_ek).unwrap();
-    let gmk4 = Gmk::generate().unwrap();
-    let next_epoch = state.max_seen_gmk_epoch() + 1;
-    let kc4 = compute_key_commit(&group_id, state.owner_epoch(), next_epoch, &gmk4);
-    let relink_entry = UnsignedLogEntry {
-        protocol_version: PROTOCOL_VERSION,
-        group_id,
-        seq: state.head_seq() + 1,
-        prev_hash: state.head_hash(),
-        owner_epoch: state.owner_epoch(),
-        recovery_epoch: state.recovery_epoch(),
-        author: sk_owner.public_key(),
-        co_signer: None,
-        sig_alg: SigAlg::Ed25519,
-        wrap_alg: Some(WrapAlg::X25519MlKem768),
-        op: LogOp::Relink(Box::new(RelinkOp {
-            old_device_pubkey: bob_old_sk.public_key(),
-            new_device_pubkey: bob_new_sk.public_key(),
-            new_device_key_alg: SigAlg::Ed25519,
-            new_device_ek: bob_new_ek,
-            new_device_pop: bob_new_pop,
-            is_host: false,
-            gmk_epoch: next_epoch,
-            key_commit: kc4,
-            recovery_wrap: wrap_gmk(
-                &gmk4,
-                &rec.ek_recovery,
-                &group_id,
-                state.owner_epoch(),
-                next_epoch,
-                &rec.pk_recovery,
-            )
-            .unwrap(),
-            directory: encrypt_directory(
-                &gmk4,
-                &group_id,
-                state.head_seq() + 1,
-                state.owner_epoch(),
-                next_epoch,
-                &sk_owner.public_key(),
-                &DirectorySnapshot::default(),
-            )
-            .unwrap(),
-        })),
-    }
-    .sign(&sk_owner)
-    .unwrap();
-    state.apply_entry(relink_entry, None).unwrap();
-
-    // seq 8 + seq 9: ephemeral device added AND revoked strictly AFTER rollback_to_seq
-    // (was NOT active at seq 5 -> must NOT be reported as reactivated!).
-    let eph_sk = Ed25519SecretKey::generate().unwrap();
-    let eph_kem = HybridKemKeyPair::generate().unwrap();
-    add_dev(&mut state, &eph_sk, &eph_kem, &gmk4);
-    let _gmk5 = revoke_dev(&mut state, eph_sk.public_key());
-
-    let mut dir_snap = DirectorySnapshot::default();
-    dir_snap.members.insert(
-        alice_sk.public_key(),
-        MemberProfile {
-            handle: "alice".to_string(),
-            device_name: "laptop".to_string(),
-        },
-    );
-    let _ = gmk3;
-
-    let reactivated =
-        find_reactivated_devices_on_rollback(&state, rollback_to_seq, Some(&dir_snap))
-            .expect("compute reactivated");
-    assert_eq!(reactivated.len(), 2);
-    assert_eq!(reactivated[0].device_pubkey, alice_sk.public_key());
-    assert_eq!(reactivated[0].revoked_at_seq, 6);
-    assert_eq!(reactivated[0].handle.as_deref(), Some("alice"));
-    assert_eq!(reactivated[1].device_pubkey, bob_old_sk.public_key());
-    assert_eq!(reactivated[1].revoked_at_seq, 7);
-
-    let warning = format_reactivated_devices_warning(&reactivated, rollback_to_seq)
-        .expect("non-empty warning");
-    assert!(warning.contains(&alice_sk.public_key().to_hex()));
-    assert!(warning.contains("alice / laptop"));
-    assert!(warning.contains(&bob_old_sk.public_key().to_hex()));
-    assert!(warning.contains("hogman kick"));
 }
 
 #[test]
@@ -1343,12 +1131,12 @@ fn monotonic_intra_epoch_prefix_pin_blocks_rollback_and_fork_and_allows_rotate_o
     assert_eq!(compacted_ok.head_seq(), 4);
     assert_eq!(store.get_pen(&group_id).unwrap().head_seq, 4);
 
-    // 4. Genuine RotateOwner advancing owner_epoch 1 -> 2 and rolling back to seq 1
-    //    (new head_seq = 2 < pinned head_seq = 4) MUST be accepted cleanly!
+    // 4. D-106 unconditional head_seq monotonicity: even if an alternate branch advances
+    //    owner_epoch 1 -> 2, incoming.head_seq (2) < pinned.head_seq (4) MUST FAIL CLOSED!
     let rec_secrets = rec_bundle.phrase.derive_secrets();
     let rec_sk = rec_secrets.sk_recovery();
-    let gmk_rot = Gmk::generate().unwrap();
-    let rotate_entry = UnsignedLogEntry {
+    let gmk_rot_bad = Gmk::generate().unwrap();
+    let short_branch_rotate = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id,
         seq: 2,
@@ -1363,12 +1151,11 @@ fn monotonic_intra_epoch_prefix_pin_blocks_rollback_and_fork_and_allows_rotate_o
             new_owner_epoch: 2,
             pk_owner_new: owner2.public_key(),
             pk_owner_new_alg: SigAlg::Ed25519,
-            rollback_to_seq: 1,
             revoked_device_pubkeys: BTreeSet::new(),
             gmk_epoch: 2,
-            key_commit: compute_key_commit(&group_id, 2, 2, &gmk_rot),
+            key_commit: compute_key_commit(&group_id, 2, 2, &gmk_rot_bad),
             recovery_wrap: wrap_gmk(
-                &gmk_rot,
+                &gmk_rot_bad,
                 &rec_bundle.ek_recovery,
                 &group_id,
                 2,
@@ -1377,7 +1164,7 @@ fn monotonic_intra_epoch_prefix_pin_blocks_rollback_and_fork_and_allows_rotate_o
             )
             .unwrap(),
             directory: encrypt_directory(
-                &gmk_rot,
+                &gmk_rot_bad,
                 &group_id,
                 2,
                 2,
@@ -1406,18 +1193,96 @@ fn monotonic_intra_epoch_prefix_pin_blocks_rollback_and_fork_and_allows_rotate_o
     }
     .sign(rec_sk)
     .unwrap();
+    assert!(
+        store
+            .verify_and_sync_entries(
+                &group_id,
+                vec![(genesis.clone(), None), (short_branch_rotate, None)],
+            )
+            .is_err(),
+        "D-106: incoming.head_seq (2) < pinned.head_seq (4) MUST fail closed even across owner_epoch increment"
+    );
+
+    // 5. Genuine forward-only RotateOwner advancing owner_epoch 1 -> 2 at seq 5
+    //    (chained onto compacted_ok at seq 4) MUST be accepted cleanly!
+    let gmk_rot = Gmk::generate().unwrap();
+    let next_gmk_epoch = compacted_ok.gmk_epoch() + 1;
+    let rotate_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 5,
+        prev_hash: compacted_ok.head_hash(),
+        owner_epoch: 2,
+        recovery_epoch: 1,
+        author: rec_bundle.pk_recovery,
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::RotateOwner(Box::new(RotateOwnerOp {
+            new_owner_epoch: 2,
+            pk_owner_new: owner2.public_key(),
+            pk_owner_new_alg: SigAlg::Ed25519,
+            revoked_device_pubkeys: BTreeSet::new(),
+            gmk_epoch: next_gmk_epoch,
+            key_commit: compute_key_commit(&group_id, 2, next_gmk_epoch, &gmk_rot),
+            recovery_wrap: wrap_gmk(
+                &gmk_rot,
+                &rec_bundle.ek_recovery,
+                &group_id,
+                2,
+                next_gmk_epoch,
+                &rec_bundle.pk_recovery,
+            )
+            .unwrap(),
+            directory: encrypt_directory(
+                &gmk_rot,
+                &group_id,
+                2,
+                next_gmk_epoch,
+                5,
+                &owner2.public_key(),
+                &DirectorySnapshot::default(),
+            )
+            .unwrap(),
+            ns1_rotate_sig: sign_acme_owner_rotate(rec_sk, &group_id, 2, &owner2.public_key()),
+            freshness_attestation: hogman_dag::sign_epoch_freshness_attestation(
+                rec_sk,
+                group_id,
+                2,
+                1,
+                4,
+                *compacted_ok.head_hash().as_bytes(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    - 60,
+            )
+            .unwrap(),
+            owner_ek_hash: None,
+        })),
+    }
+    .sign(rec_sk)
+    .unwrap();
 
     let rotated = store
-        .verify_and_sync_entries(&group_id, vec![(genesis.clone(), None), (rotate_entry, None)])
-        .expect("genuine RotateOwner with higher owner_epoch must be accepted even when head_seq rolls back");
+        .verify_and_load_cold_start_spine(
+            &group_id,
+            &genesis,
+            &[],
+            &honest_cp_entry,
+            &honest_cp_blob,
+            &[(rotate_entry, None)],
+        )
+        .expect("genuine forward-only RotateOwner at seq 5 must succeed");
     assert_eq!(rotated.owner_epoch(), 2);
-    assert_eq!(rotated.head_seq(), 2);
+    assert_eq!(rotated.head_seq(), 5);
     store.save_pen_authority_log(&rotated).unwrap();
 
     let after_rotate = store.get_pen(&group_id).unwrap();
     assert_eq!(after_rotate.min_owner_epoch, 2);
     assert_eq!(after_rotate.owner_epoch, 2);
-    assert_eq!(after_rotate.head_seq, 2);
+    assert_eq!(after_rotate.head_seq, 5);
     assert_eq!(after_rotate.head_hash, rotated.head_hash());
 
     // Subsequent downgrade back to epoch 1 (even with higher seq=3) MUST fail closed!
@@ -2431,15 +2296,15 @@ fn security_preaudit_h1_h2_m7_checkpoint_freshness_epoch_prev_cp_gate_and_quaran
     );
 
     // --- HIGH #1: Valid owner_epoch=1 attestation with head_seq=10 CANNOT bypass
-    //     a forged owner_epoch=2 compacted checkpoint at seq=6! ---
+    //     a forged owner_epoch=2 compacted checkpoint at seq=15! ---
     let owner2 = Ed25519SecretKey::generate().unwrap();
     let gmk2 = Gmk::generate().unwrap();
-    let next_gmk_epoch = ep1_state.max_seen_gmk_epoch() + 1;
+    let next_gmk_epoch = ep1_state.gmk_epoch() + 1;
     let rot_op = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id,
-        seq: 2,
-        prev_hash: genesis_hash,
+        seq: ep1_state.head_seq() + 1,
+        prev_hash: ep1_state.head_hash(),
         owner_epoch: 2,
         recovery_epoch: 1,
         author: rec_bundle.pk_recovery,
@@ -2450,7 +2315,6 @@ fn security_preaudit_h1_h2_m7_checkpoint_freshness_epoch_prev_cp_gate_and_quaran
             new_owner_epoch: 2,
             pk_owner_new: owner2.public_key(),
             pk_owner_new_alg: SigAlg::Ed25519,
-            rollback_to_seq: 1,
             revoked_device_pubkeys: BTreeSet::new(),
             gmk_epoch: next_gmk_epoch,
             key_commit: compute_key_commit(&group_id, 2, next_gmk_epoch, &gmk2),
@@ -2467,8 +2331,8 @@ fn security_preaudit_h1_h2_m7_checkpoint_freshness_epoch_prev_cp_gate_and_quaran
                 &gmk2,
                 &group_id,
                 2,
-                2,
                 next_gmk_epoch,
+                ep1_state.head_seq() + 1,
                 &owner2.public_key(),
                 &DirectorySnapshot::default(),
             )
@@ -2484,8 +2348,8 @@ fn security_preaudit_h1_h2_m7_checkpoint_freshness_epoch_prev_cp_gate_and_quaran
                 group_id,
                 2,
                 1,
-                1,
-                *genesis_hash.as_bytes(),
+                ep1_state.head_seq(),
+                *ep1_state.head_hash().as_bytes(),
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap()
@@ -2502,47 +2366,47 @@ fn security_preaudit_h1_h2_m7_checkpoint_freshness_epoch_prev_cp_gate_and_quaran
     let mut ep2_base = ep1_state.clone();
     ep2_base.apply_entry(rot_op.clone(), None).unwrap();
     assert_eq!(ep2_base.owner_epoch(), 2);
-    assert_eq!(ep2_base.head_seq(), 2);
+    assert_eq!(ep2_base.head_seq(), 11);
 
-    // Honest client pinned on owner_epoch=2 at seq 3.
+    // Honest client pinned on owner_epoch=2 at seq 12.
     let mut ep2_honest = ep2_base.clone();
-    add_dev(&mut ep2_honest, &owner2, &gmk2); // seq 3
-    let mut rec_ep2_seq3 = rec_ep1_seq2.clone();
-    rec_ep2_seq3.owner_epoch = 2;
-    rec_ep2_seq3.min_owner_epoch = 2;
-    rec_ep2_seq3.pk_owner = owner2.public_key();
-    rec_ep2_seq3.gmk_epoch = next_gmk_epoch;
-    rec_ep2_seq3.record_verified_authority_head(&ep2_honest);
-    assert_eq!(rec_ep2_seq3.head_seq, 3);
-    assert!(!rec_ep2_seq3.head_is_checkpoint);
+    add_dev(&mut ep2_honest, &owner2, &gmk2); // seq 12
+    let mut rec_ep2_seq12 = rec_ep1_seq2.clone();
+    rec_ep2_seq12.owner_epoch = 2;
+    rec_ep2_seq12.min_owner_epoch = 2;
+    rec_ep2_seq12.pk_owner = owner2.public_key();
+    rec_ep2_seq12.gmk_epoch = next_gmk_epoch;
+    rec_ep2_seq12.record_verified_authority_head(&ep2_honest);
+    assert_eq!(rec_ep2_seq12.head_seq, 12);
+    assert!(!rec_ep2_seq12.head_is_checkpoint);
 
-    // Forged owner_epoch=2 branch diverging from seq 2 and compacting at seq 6.
+    // Forged owner_epoch=2 branch diverging from seq 11 and compacting at seq 15.
     let mut ep2_forged = ep2_base.clone();
-    add_dev(&mut ep2_forged, &owner2, &gmk2); // seq 3 (divergent)
-    add_dev(&mut ep2_forged, &owner2, &gmk2); // seq 4
-    add_dev(&mut ep2_forged, &owner2, &gmk2); // seq 5
-    let forged_cp6_blob = ep2_forged.build_checkpoint_blob().unwrap();
-    assert_eq!(forged_cp6_blob.seq, 6);
-    let forged_cp6_entry = emit_cp(&ep2_forged, &owner2, &forged_cp6_blob);
-    let cold_forged_cp6 = AuthorityState::from_spine_and_checkpoint_with_pin(
+    add_dev(&mut ep2_forged, &owner2, &gmk2); // seq 12 (divergent)
+    add_dev(&mut ep2_forged, &owner2, &gmk2); // seq 13
+    add_dev(&mut ep2_forged, &owner2, &gmk2); // seq 14
+    let forged_cp_blob = ep2_forged.build_checkpoint_blob().unwrap();
+    assert_eq!(forged_cp_blob.seq, 15);
+    let forged_cp_entry = emit_cp(&ep2_forged, &owner2, &forged_cp_blob);
+    let cold_forged_cp = AuthorityState::from_spine_and_checkpoint_with_pin(
         &[genesis.clone(), rot_op.clone()],
-        Some(&forged_cp6_entry),
-        Some(&forged_cp6_blob),
+        Some(&forged_cp_entry),
+        Some(&forged_cp_blob),
         &genesis_hash,
         &owner1.public_key(),
         2,
         &[],
     )
     .unwrap();
-    assert_eq!(cold_forged_cp6.owner_epoch(), 2);
-    assert_eq!(cold_forged_cp6.head_seq(), 6);
+    assert_eq!(cold_forged_cp.owner_epoch(), 2);
+    assert_eq!(cold_forged_cp.head_seq(), 15);
 
-    let err_h1 = rec_ep2_seq3
+    let err_h1 = rec_ep2_seq12
         .verify_authority_state_with_freshness(
-            &cold_forged_cp6,
+            &cold_forged_cp,
             Some((&att_ep1_seq10, now_unix + 60)),
         )
-        .expect_err("owner_epoch=1 attestation (head_seq=10) MUST NOT bypass owner_epoch=2 checkpoint at seq=6");
+        .expect_err("owner_epoch=1 attestation (head_seq=10) MUST NOT bypass owner_epoch=2 checkpoint at seq=15");
     assert!(
         err_h1.to_string().contains("owner_epoch"),
         "expected owner_epoch mismatch error, got: {err_h1}"
@@ -2669,7 +2533,6 @@ fn b1_b2_cli_record_verifies_embedded_freshness_advances_high_water_mark_and_rej
             new_owner_epoch: 2,
             pk_owner_new: owner2.public_key(),
             pk_owner_new_alg: SigAlg::Ed25519,
-            rollback_to_seq: 1,
             revoked_device_pubkeys: BTreeSet::new(),
             gmk_epoch: 2,
             key_commit: compute_key_commit(&group_id, 2, 2, &gmk2),

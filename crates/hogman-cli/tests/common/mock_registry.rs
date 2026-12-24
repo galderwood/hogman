@@ -1116,7 +1116,7 @@ async fn handle_append_entry(
     let new_owner_epoch = staged.owner_epoch();
     let new_gmk_epoch = staged.gmk_epoch();
 
-    // Update entries maps according to op semantics (RotateOwner rollback, EmitCheckpoint compaction).
+    // Update entries maps according to op semantics (EmitCheckpoint immediate compaction).
     let stored = MockStoredEntry {
         seq: new_seq,
         owner_epoch: new_owner_epoch,
@@ -1125,15 +1125,7 @@ async fn handle_append_entry(
         cbor_bytes: entry_cbor.clone(),
     };
 
-    if let LogOp::RotateOwner(ref ro) = entry.body.op {
-        pen.all_entries.retain(|&seq, _| seq <= ro.rollback_to_seq);
-        pen.active_entries.clear();
-        for &active_s in staged.active_seqs() {
-            if let Some(e) = pen.all_entries.get(&active_s) {
-                pen.active_entries.insert(active_s, e.clone());
-            }
-        }
-    } else if matches!(entry.body.op, LogOp::EmitCheckpoint(_)) {
+    if matches!(entry.body.op, LogOp::EmitCheckpoint(_)) {
         pen.active_entries
             .retain(|&seq, e| e.is_spine || seq >= new_seq);
         if let Some((ref blob, ref raw)) = cp_blob

@@ -61,7 +61,6 @@ pub struct CheckpointBlob {
     pub min_sig_alg: SigAlg,
     pub min_wrap_alg: WrapAlg,
     pub gmk_epoch: u64,
-    pub max_seen_gmk_epoch: u64,
     pub key_commit: KeyCommit,
     pub active_devices: BTreeMap<Ed25519PublicKey, DeviceRecord>,
     pub revoked_pubkeys: BTreeSet<Ed25519PublicKey>,
@@ -91,7 +90,7 @@ pub struct CheckpointBlob {
     /// op (`Genesis`, `RotateOwner`, or `RotateRecoveryKey`) for `(owner_epoch, recovery_epoch)`.
     pub freshness_attestation: FreshnessAttestation,
     /// Optional Layer-0 commitment to the active Owner's hybrid KEM encapsulation key
-    /// (CBOR key 33, omitted when `None` for byte-exact pre-v0.2.2 compatibility).
+    /// (CBOR key 28, omitted when `None`).
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -155,30 +154,29 @@ impl CanonicalCbor for CheckpointBlob {
             .insert(10, cbor_u16(self.min_sig_alg.as_u16()))
             .insert(11, cbor_u16(self.min_wrap_alg.as_u16()))
             .insert(12, cbor_u64(self.gmk_epoch))
-            .insert(13, cbor_u64(self.max_seen_gmk_epoch))
-            .insert(14, cbor_bytes(self.key_commit.as_bytes().as_slice()))
-            .insert(15, Value::Array(active_arr))
-            .insert(16, Value::Array(revoked_pks_arr))
-            .insert(20, Value::Array(active_grants_arr))
-            .insert(21, Value::Array(revoked_grants_arr))
-            .insert(23, cbor_bytes(self.genesis_pk_owner.as_bytes().as_slice()))
+            .insert(13, cbor_bytes(self.key_commit.as_bytes().as_slice()))
+            .insert(14, Value::Array(active_arr))
+            .insert(15, Value::Array(revoked_pks_arr))
+            .insert(16, Value::Array(active_grants_arr))
+            .insert(17, Value::Array(revoked_grants_arr))
+            .insert(18, cbor_bytes(self.genesis_pk_owner.as_bytes().as_slice()))
             .insert(
-                24,
+                19,
                 cbor_bytes(self.genesis_pk_recovery.as_bytes().as_slice()),
             )
-            .insert(25, Value::Array(key_rotations_arr))
-            .insert(26, cbor_bytes(self.genesis_hash.as_bytes().as_slice()))
-            .insert(27, cbor_u64(self.last_spine_seq))
-            .insert(28, cbor_bytes(self.last_spine_hash.as_bytes().as_slice()))
-            .insert_opt(29, self.prev_checkpoint_seq.map(cbor_u64))
+            .insert(20, Value::Array(key_rotations_arr))
+            .insert(21, cbor_bytes(self.genesis_hash.as_bytes().as_slice()))
+            .insert(22, cbor_u64(self.last_spine_seq))
+            .insert(23, cbor_bytes(self.last_spine_hash.as_bytes().as_slice()))
+            .insert_opt(24, self.prev_checkpoint_seq.map(cbor_u64))
             .insert_opt(
-                30,
+                25,
                 self.prev_checkpoint_hash
                     .map(|h| cbor_bytes(h.as_bytes().as_slice())),
             )
-            .insert(31, cbor_bytes(self.prefix_chain_hash.as_bytes().as_slice()))
-            .insert(32, self.freshness_attestation.to_cbor_value()?)
-            .insert_opt(33, self.owner_ek_hash.map(|h| cbor_bytes(h.as_slice())));
+            .insert(26, cbor_bytes(self.prefix_chain_hash.as_bytes().as_slice()))
+            .insert(27, self.freshness_attestation.to_cbor_value()?)
+            .insert_opt(28, self.owner_ek_hash.map(|h| cbor_bytes(h.as_slice())));
         Ok(map.build())
     }
 
@@ -198,12 +196,11 @@ impl CanonicalCbor for CheckpointBlob {
         let min_sig_alg = SigAlg::from_u16(expect_u16(r.take_required(10)?)?)?;
         let min_wrap_alg = WrapAlg::from_u16(expect_u16(r.take_required(11)?)?)?;
         let gmk_epoch = expect_u64(r.take_required(12)?)?;
-        let max_seen_gmk_epoch = expect_u64(r.take_required(13)?)?;
-        let key_commit = KeyCommit(expect_fixed_bytes::<32>(r.take_required(14)?)?);
+        let key_commit = KeyCommit(expect_fixed_bytes::<32>(r.take_required(13)?)?);
 
         let mut active_devices = BTreeMap::new();
         let mut prev_dev: Option<Ed25519PublicKey> = None;
-        for item in expect_array(r.take_required(15)?)? {
+        for item in expect_array(r.take_required(14)?)? {
             let rec = DeviceRecord::from_cbor_value(item)?;
             if let Some(prev) = prev_dev
                 && rec.device_pubkey <= prev
@@ -218,7 +215,7 @@ impl CanonicalCbor for CheckpointBlob {
 
         let mut revoked_pubkeys = BTreeSet::new();
         let mut prev_rev_pk: Option<Ed25519PublicKey> = None;
-        for item in expect_array(r.take_required(16)?)? {
+        for item in expect_array(r.take_required(15)?)? {
             let pk = Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(item)?);
             if let Some(prev) = prev_rev_pk
                 && pk <= prev
@@ -233,7 +230,7 @@ impl CanonicalCbor for CheckpointBlob {
 
         let mut active_grants = BTreeMap::new();
         let mut prev_grant: Option<GrantId> = None;
-        for item in expect_array(r.take_required(20)?)? {
+        for item in expect_array(r.take_required(16)?)? {
             let g = CertGrant::from_cbor_value(item)?;
             if let Some(prev) = prev_grant
                 && g.grant_id <= prev
@@ -248,7 +245,7 @@ impl CanonicalCbor for CheckpointBlob {
 
         let mut revoked_grants = BTreeSet::new();
         let mut prev_rev_grant: Option<GrantId> = None;
-        for item in expect_array(r.take_required(21)?)? {
+        for item in expect_array(r.take_required(17)?)? {
             let gid = GrantId(expect_fixed_bytes::<GRANT_ID_LEN>(item)?);
             if let Some(prev) = prev_rev_grant
                 && gid <= prev
@@ -262,21 +259,21 @@ impl CanonicalCbor for CheckpointBlob {
         }
 
         let genesis_pk_owner =
-            Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(r.take_required(23)?)?);
+            Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(r.take_required(18)?)?);
         let genesis_pk_recovery =
-            Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(r.take_required(24)?)?);
+            Ed25519PublicKey(expect_fixed_bytes::<ED25519_PK_LEN>(r.take_required(19)?)?);
         let mut key_rotations = Vec::new();
-        for item in expect_array(r.take_required(25)?)? {
+        for item in expect_array(r.take_required(20)?)? {
             key_rotations.push(KeyRotationProof::from_cbor_value(item)?);
         }
-        let genesis_hash = EntryHash(expect_fixed_bytes::<32>(r.take_required(26)?)?);
-        let last_spine_seq = expect_u64(r.take_required(27)?)?;
-        let last_spine_hash = EntryHash(expect_fixed_bytes::<32>(r.take_required(28)?)?);
-        let prev_checkpoint_seq = match r.take_optional(29) {
+        let genesis_hash = EntryHash(expect_fixed_bytes::<32>(r.take_required(21)?)?);
+        let last_spine_seq = expect_u64(r.take_required(22)?)?;
+        let last_spine_hash = EntryHash(expect_fixed_bytes::<32>(r.take_required(23)?)?);
+        let prev_checkpoint_seq = match r.take_optional(24) {
             Some(v) => Some(expect_u64(v)?),
             None => None,
         };
-        let prev_checkpoint_hash = match r.take_optional(30) {
+        let prev_checkpoint_hash = match r.take_optional(25) {
             Some(v) => Some(EntryHash(expect_fixed_bytes::<32>(v)?)),
             None => None,
         };
@@ -286,9 +283,9 @@ impl CanonicalCbor for CheckpointBlob {
                     .to_owned(),
             ));
         }
-        let prefix_chain_hash = EntryHash(expect_fixed_bytes::<32>(r.take_required(31)?)?);
-        let freshness_attestation = FreshnessAttestation::from_cbor_value(r.take_required(32)?)?;
-        let owner_ek_hash = match r.take_optional(33) {
+        let prefix_chain_hash = EntryHash(expect_fixed_bytes::<32>(r.take_required(26)?)?);
+        let freshness_attestation = FreshnessAttestation::from_cbor_value(r.take_required(27)?)?;
+        let owner_ek_hash = match r.take_optional(28) {
             Some(v) => Some(expect_fixed_bytes::<32>(v)?),
             None => None,
         };
@@ -308,7 +305,6 @@ impl CanonicalCbor for CheckpointBlob {
             min_sig_alg,
             min_wrap_alg,
             gmk_epoch,
-            max_seen_gmk_epoch,
             key_commit,
             active_devices,
             revoked_pubkeys,

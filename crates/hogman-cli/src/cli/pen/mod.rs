@@ -41,7 +41,7 @@ pub use self::lifecycle::{
 pub(super) use self::lifecycle::run_leave;
 
 #[cfg(test)]
-pub(crate) use self::recovery::format_recovery_phrase_callout;
+pub(crate) use self::recovery::{format_recovery_audit_summary, format_recovery_phrase_callout};
 pub(super) use self::recovery::run_recover;
 
 pub(super) async fn run_member(ctx: &CliContext, action: MemberCommand) -> anyhow::Result<()> {

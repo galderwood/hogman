@@ -410,22 +410,36 @@ pub enum Commands {
         action: GameCommand,
     },
 
-    /// Recover pen ownership using a 24-word BIP-39 offline recovery phrase (read from stdin).
+    /// Recover pen ownership forward-only using a 24-word BIP-39 offline recovery phrase (read from stdin).
+    ///
+    /// By default, revokes every active Layer-0 device except this local device (when active)
+    /// and revokes all active ACME CertGrants so zero thief-added devices, shares, or grants survive.
     Recover {
         /// Pen slug to recover (explicitly required).
         #[arg(long)]
         pen: String,
 
-        /// Sequence number to roll back to (`RotateOwner`).
-        #[arg(long)]
-        rollback_to_seq: u64,
+        /// Explicit 64-hex active device pubkey(s) to KEEP during default revoke-all-others
+        /// recovery (repeatable; conflicts with `--keep-all-others`).
+        #[arg(long = "keep-device", conflicts_with = "keep_all_others")]
+        keep_devices: Vec<String>,
 
-        /// Optional explicit 64-hex device pubkey(s) to revoke atomically during `RotateOwner`.
-        #[arg(long = "revoke", hide = true)]
+        /// Explicit 64-hex device pubkey(s) to revoke atomically during `RotateOwner` (repeatable).
+        /// By default all other active devices are revoked; pass `--keep-all-others` to revoke
+        /// ONLY the explicitly listed `--revoke` device(s).
+        #[arg(long = "revoke")]
         revoke: Vec<String>,
 
-        /// Optional explicit path to a persisted Layer-0 authority log file used to inspect
-        /// devices reactivated by rolling back to `rollback_to_seq`.
+        /// Keep all currently active devices except those explicitly listed via `--revoke`
+        /// (surgical revocation mode; overrides the safe revoke-all-others default).
+        #[arg(long = "keep-all-others", hide = true, conflicts_with_all = ["keep_devices", "revoke_all_others"])]
+        keep_all_others: bool,
+
+        /// Explicitly revoke every active Layer-0 device except this local device (safe default).
+        #[arg(long = "revoke-all-others", hide = true, conflicts_with = "keep_all_others")]
+        revoke_all_others: bool,
+
+        /// Optional explicit path to a persisted Layer-0 authority log file.
         #[arg(long, hide = true)]
         authority_log: Option<PathBuf>,
 

@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
-use super::{AuthorityState, EntryVerifier, StateSnapshot, StrictV2Verifier};
+use super::{AuthorityState, EntryVerifier, StrictV2Verifier};
 use crate::acme_proof::verify_embedded_freshness_attestation;
 use crate::crypto::{EntryHash, verify_device_pop};
 use crate::log::{DeviceRecord, LogOp, SignedLogEntry, genesis_prefix_chain_hash};
@@ -187,27 +187,6 @@ impl AuthorityState {
         active_seqs.insert(1);
 
         let prefix_chain_hash = genesis_prefix_chain_hash(&hash);
-        let snap = StateSnapshot {
-            active_devices: active_devices.clone(),
-            revoked_pubkeys: BTreeSet::new(),
-            grants: BTreeMap::new(),
-            revoked_grants: BTreeSet::new(),
-            min_sig_alg,
-            min_wrap_alg,
-            snapshot_seq: 1,
-            active_from_seq: 1,
-            spine_seqs: Vec::new(),
-            checkpoint: None,
-            last_spine_seq: 1,
-            last_spine_hash: hash,
-            prefix_chain_hash,
-            owner_ek_hash,
-            pending_delete: false,
-            pending_delete_seq: None,
-            pending_delete_requested_at_unix: None,
-        };
-        let mut snapshots = BTreeMap::new();
-        snapshots.insert(1, snap);
 
         Ok(Self {
             group_id,
@@ -226,9 +205,6 @@ impl AuthorityState {
             active_seqs,
             checkpoint: None,
             anchor_checkpoint_seq: None,
-            snapshots,
-            archived_at_day: BTreeMap::new(),
-            superseded_retained: Vec::new(),
             owner_epoch: 1,
             genesis_pk_owner: pk_owner,
             genesis_pk_recovery: pk_recovery,
@@ -259,7 +235,6 @@ impl AuthorityState {
             min_sig_alg,
             min_wrap_alg,
             gmk_epoch: 1,
-            max_seen_gmk_epoch: 1,
             key_commit,
             active_devices,
             revoked_pubkeys: BTreeSet::new(),
@@ -267,7 +242,6 @@ impl AuthorityState {
             grants: BTreeMap::new(),
             revoked_grants: BTreeSet::new(),
             ever_grants: BTreeSet::new(),
-            clock_day: 0,
         })
     }
 }

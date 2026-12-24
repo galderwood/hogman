@@ -152,22 +152,25 @@ impl RuntimeInner {
                 (Some(a), Some(b)) => Some(a.max(b)),
                 (a, b) => a.or(b),
             };
-            if existing_pin.head_seq > 0
-                && final_pin.min_owner_epoch == existing_pin.min_owner_epoch
-            {
-                if final_pin.head_seq == 0 {
+            if existing_pin.head_seq > 0 {
+                if final_pin.head_seq == 0 && final_pin.min_owner_epoch == existing_pin.min_owner_epoch {
                     final_pin.head_seq = existing_pin.head_seq;
                     final_pin.head_hash = existing_pin.head_hash;
                     final_pin.head_is_checkpoint = existing_pin.head_is_checkpoint;
                     final_pin.prefix_chain_hash = existing_pin.prefix_chain_hash;
                     final_pin.revoked_pubkeys = existing_pin.revoked_pubkeys.clone();
                     final_pin.revoked_grants = existing_pin.revoked_grants.clone();
-                } else if final_pin.head_seq < existing_pin.head_seq {
+                } else if final_pin.head_seq > 0 && final_pin.head_seq < existing_pin.head_seq {
                     return Err(MobileError::Dag(DagError::RollbackRejected(format!(
-                        "cannot lower pinned head_seq from {} to {} within owner_epoch {}",
-                        existing_pin.head_seq, final_pin.head_seq, existing_pin.min_owner_epoch
+                        "cannot lower pinned head_seq from {} to {} (existing owner_epoch={}, candidate owner_epoch={})",
+                        existing_pin.head_seq,
+                        final_pin.head_seq,
+                        existing_pin.min_owner_epoch,
+                        final_pin.min_owner_epoch
                     ))));
-                } else if final_pin.head_seq == existing_pin.head_seq {
+                } else if final_pin.min_owner_epoch == existing_pin.min_owner_epoch
+                    && final_pin.head_seq == existing_pin.head_seq
+                {
                     if final_pin.head_hash != existing_pin.head_hash {
                         return Err(MobileError::Dag(DagError::InvalidLog(format!(
                             "cannot replace pinned head_hash at seq {} within owner_epoch {}",
@@ -179,13 +182,13 @@ impl RuntimeInner {
                     final_pin.prefix_chain_hash = final_pin
                         .prefix_chain_hash
                         .or(existing_pin.prefix_chain_hash);
-                    final_pin
-                        .revoked_pubkeys
-                        .extend(existing_pin.revoked_pubkeys.iter().copied());
-                    final_pin
-                        .revoked_grants
-                        .extend(existing_pin.revoked_grants.iter().copied());
                 }
+                final_pin
+                    .revoked_pubkeys
+                    .extend(existing_pin.revoked_pubkeys.iter().copied());
+                final_pin
+                    .revoked_grants
+                    .extend(existing_pin.revoked_grants.iter().copied());
             }
         }
         if let Some(ref state) = pen.authority_state {

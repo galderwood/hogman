@@ -535,7 +535,7 @@ pub(crate) fn render_status_with_color(report: &StatusReport, use_color: bool) -
 
         if pen.self_revokes_since_gmk_rotation > 0 {
             out.push_str(&format!(
-                "  ! Notice: {} device(s) left via self-revocation since the last GMK rotation (gmk_epoch={}). Live access is revoked; metadata key clears at the next kick of a remaining device, or immediately via `hogman recover --pen {} --rollback-to-seq <seq>` (requires your 24-word recovery phrase and replaces the owner key).\n",
+                "  ! Notice: {} device(s) left via self-revocation since the last GMK rotation (gmk_epoch={}). Live access is revoked; metadata key clears at the next kick of a remaining device, or immediately via `hogman recover --pen {} --keep-all-others` (requires your 24-word recovery phrase and replaces the owner key).\n",
                 pen.self_revokes_since_gmk_rotation, pen.gmk_epoch, pen.pen_slug
             ));
         }

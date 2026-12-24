@@ -1,8 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::Arc;
 
-use super::snapshots::build_checkpoint_snapshot;
-use super::{ActiveCheckpoint, AuthorityState, EntryVerifier, StateSnapshot};
+use super::{ActiveCheckpoint, AuthorityState, EntryVerifier};
 use crate::acme_proof::{
     FreshnessAttestation, KeyRotationProof, verify_acme_root_grant,
     verify_freshness_attestation_pinned,
@@ -41,14 +40,13 @@ pub(super) struct VerifiedSpineState {
     pub retired_rec_eks: BTreeSet<HybridKemPublicKey>,
     pub last_rec_rot_seq: u64,
     pub latest_freshness_attestation: FreshnessAttestation,
-    pub max_seen_gmk_epoch: u64,
+    pub gmk_epoch: u64,
     pub entries: BTreeMap<u64, SignedLogEntry>,
     pub entry_hashes: BTreeMap<u64, EntryHash>,
     pub entry_hash_set: HashSet<EntryHash>,
     pub entry_gmk_epochs: BTreeMap<u64, u64>,
     pub entry_floors: BTreeMap<u64, (SigAlg, WrapAlg)>,
     pub active_seqs: BTreeSet<u64>,
-    pub snapshots: BTreeMap<u64, StateSnapshot>,
     pub last_spine_seq: u64,
     pub last_spine_hash: EntryHash,
 }
@@ -232,14 +230,16 @@ pub(super) fn validate_and_hydrate_checkpoint(
                 .to_owned(),
         ));
     }
+    let max_gap_gmk_rotations = cp_seq.saturating_sub(spine.last_spine_seq).saturating_sub(1);
+    let max_allowed_gmk_epoch = spine.gmk_epoch.saturating_add(max_gap_gmk_rotations);
     if blob.gmk_epoch < 1
-        || blob.max_seen_gmk_epoch < blob.gmk_epoch
-        || blob.max_seen_gmk_epoch < spine.max_seen_gmk_epoch
+        || blob.gmk_epoch < spine.gmk_epoch
+        || blob.gmk_epoch > max_allowed_gmk_epoch
     {
-        return Err(DagError::InvalidLog(
-            "latest_checkpoint_blob gmk_epoch/max_seen_gmk_epoch inconsistent with spine"
-                .to_owned(),
-        ));
+        return Err(DagError::InvalidLog(format!(
+            "latest_checkpoint_blob gmk_epoch {} inconsistent with spine gmk_epoch {} (allowed range {}..={max_allowed_gmk_epoch})",
+            blob.gmk_epoch, spine.gmk_epoch, spine.gmk_epoch
+        )));
     }
 
     // Validate devices, EKs, and CertGrants inside CheckpointBlob.
@@ -336,9 +336,7 @@ pub(super) fn validate_and_hydrate_checkpoint(
         .insert(cp_seq, (blob.min_sig_alg, blob.min_wrap_alg));
     spine.active_seqs.insert(cp_seq);
 
-    // Cold-start hydration builds snapshots starting at `cp_seq` (not for intermediate spine ops
-    // `2..cp_seq`), so `cp_seq` is always the checkpoint anchor even when no non-spine entries
-    // preceded the checkpoint.
+    // Immediate compaction makes `cp_seq` the checkpoint anchor.
     let anchor_checkpoint_seq = Some(cp_seq);
 
     let active_checkpoint = Arc::new(ActiveCheckpoint {
@@ -357,17 +355,9 @@ pub(super) fn validate_and_hydrate_checkpoint(
         .map(|&pk| (pk, spine.pk_recovery))
         .collect();
 
-    let spine_seqs_before_cp: Vec<u64> = spine
-        .active_seqs
-        .iter()
-        .copied()
-        .filter(|&s| s < cp_seq)
-        .collect();
-    let cp_snap = build_checkpoint_snapshot(&active_checkpoint, spine_seqs_before_cp);
-    let cp_prefix_chain_hash = cp_snap.prefix_chain_hash;
-    spine.snapshots.insert(cp_seq, cp_snap);
+    let cp_prefix_chain_hash = next_prefix_chain_hash(&blob.prefix_chain_hash, &cp_hash);
 
-    let mut state = AuthorityState {
+    let state = AuthorityState {
         group_id: spine.group_id,
         genesis_hash: spine.genesis_hash,
         head_seq: cp_seq,
@@ -384,9 +374,6 @@ pub(super) fn validate_and_hydrate_checkpoint(
         active_seqs: spine.active_seqs,
         checkpoint: Some(active_checkpoint),
         anchor_checkpoint_seq,
-        snapshots: spine.snapshots,
-        archived_at_day: BTreeMap::new(),
-        superseded_retained: Vec::new(),
         owner_epoch: spine.owner_epoch,
         genesis_pk_owner: spine.genesis_pk_owner,
         genesis_pk_recovery: spine.genesis_pk_recovery,
@@ -417,7 +404,6 @@ pub(super) fn validate_and_hydrate_checkpoint(
         min_sig_alg: blob.min_sig_alg,
         min_wrap_alg: blob.min_wrap_alg,
         gmk_epoch: blob.gmk_epoch,
-        max_seen_gmk_epoch: blob.max_seen_gmk_epoch,
         key_commit: blob.key_commit,
         active_devices: blob.active_devices.clone(),
         revoked_pubkeys: blob.revoked_pubkeys.clone(),
@@ -425,9 +411,7 @@ pub(super) fn validate_and_hydrate_checkpoint(
         grants: blob.active_grants.clone(),
         revoked_grants: blob.revoked_grants.clone(),
         ever_grants,
-        clock_day: 0,
     };
-    state.prune_excess_snapshots();
     state.check_invariants()?;
     Ok(state)
 }

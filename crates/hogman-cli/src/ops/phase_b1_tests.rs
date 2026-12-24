@@ -60,6 +60,7 @@ struct LivePenFixture {
     owner_sk: Ed25519SecretKey,
     owner_dev_pk: hogman_dag::Ed25519PublicKey,
     gmk: Gmk,
+    recovery_phrase: hogman_dag::RecoveryPhrase,
 }
 
 impl LivePenFixture {
@@ -208,6 +209,7 @@ impl LivePenFixture {
             owner_sk,
             owner_dev_pk,
             gmk,
+            recovery_phrase: rec_bundle.phrase,
         }
     }
 
@@ -2257,8 +2259,7 @@ async fn low_recover_rotate_owner_stages_pending_keys_before_commit_and_promotes
         &kc,
         "recpen",
         &phrase,
-        1,
-        std::collections::BTreeSet::new(),
+        crate::ops::RecoveryRevocationPolicy::default(),
         None,
         false,
         true,
@@ -2301,8 +2302,7 @@ async fn low_recover_rotate_owner_stages_pending_keys_before_commit_and_promotes
         &kc,
         "recpen",
         &phrase,
-        1,
-        std::collections::BTreeSet::new(),
+        crate::ops::RecoveryRevocationPolicy::default(),
         None,
         false,
         true,
@@ -2916,7 +2916,6 @@ async fn n4_notified_member_devices_detects_dir_ahead_of_log_and_survives_frozen
             new_owner_epoch: 2,
             pk_owner_new: owner_sk_v2.public_key(),
             pk_owner_new_alg: SigAlg::Ed25519,
-            rollback_to_seq: 3,
             revoked_device_pubkeys: std::collections::BTreeSet::new(),
             gmk_epoch: 2,
             key_commit: compute_key_commit(&group_id, 2, 2, &gmk2),
@@ -3264,8 +3263,7 @@ async fn n5_sync_promotes_staged_pending_owner_keys_after_dropped_rotate_owner_r
         &kc,
         "n5pen",
         &phrase,
-        1,
-        std::collections::BTreeSet::new(),
+        crate::ops::RecoveryRevocationPolicy::default(),
         None,
         false,
         true,
@@ -3612,7 +3610,6 @@ async fn sf1_pending_owner_keys_survive_pre_rotate_sync_promote_on_match_and_del
             new_owner_epoch: 2,
             pk_owner_new: staged_sk_e2.public_key(),
             pk_owner_new_alg: SigAlg::Ed25519,
-            rollback_to_seq: 1,
             revoked_device_pubkeys: std::collections::BTreeSet::new(),
             gmk_epoch: 2,
             key_commit: compute_key_commit(&group_id, 2, 2, &gmk2),
@@ -3729,7 +3726,6 @@ async fn sf1_pending_owner_keys_survive_pre_rotate_sync_promote_on_match_and_del
             new_owner_epoch: 3,
             pk_owner_new: actual_sk_e3.public_key(),
             pk_owner_new_alg: SigAlg::Ed25519,
-            rollback_to_seq: 2,
             revoked_device_pubkeys: std::collections::BTreeSet::new(),
             gmk_epoch: 3,
             key_commit: compute_key_commit(&group_id, 3, 3, &gmk3),
@@ -3901,4 +3897,411 @@ async fn low1_v021_upgrade_seeds_from_prev_dir_and_prunes_revoked_notified_devic
     );
 
     fx.shutdown().await;
+}
+
+/// D-106 recovery E2E test:
+/// 1. Thief holding `sk_owner` adds `dev_evil` (host), issues CertGrants, and publishes a poisoned
+///    directory with `dev_evil` in `members`, a share pointing at `dev_evil`, and malicious
+///    `allowed_relay_urls` overrides -> default `recover_rotate_owner` (`RevokeAllOthers`) wipes
+///    `dev_evil` (and unkept peers), ALL active `CertGrant`s, poisoned directory members/shares,
+///    AND thief relay overrides, while printing a clear audit summary.
+/// 2. `--keep-device` keeps specified active devices and fails closed on already-revoked keys;
+///    `--keep-all-others --revoke` revokes surgically.
+#[tokio::test]
+async fn d106_recover_default_wipes_thief_device_grants_poisoned_directory_and_supports_keep_policies()
+{
+    use hogman_dag::{ShareDefinition, SignedDirectorySnapshot};
+    use std::collections::BTreeSet;
+
+    // --- Part 1: Default safe recovery wipes thief device, ALL grants, shares, & relay overrides ---
+    let fx = LivePenFixture::setup(true).await;
+    let (_alice_dir, alice_pk, _) = fx
+        .enroll_device(
+            "alice-d106",
+            "alice",
+            "alice-laptop",
+            false,
+            None,
+            ApproveCommitOptions::default(),
+        )
+        .await;
+
+    let reg_client = RegistryClient::new(fx.reg_url.clone(), true).unwrap();
+    let mut owner_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
+    let owner_kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
+
+    // Thief (holding sk_owner) enrolls dev_evil as a host, issues CertGrants for dev_evil & owner,
+    // and poisons the directory with dev_evil, a share pointing at dev_evil, and a thief relay URL.
+    let mut st = fx.registry.authority_state(fx.group_id).unwrap();
+    let evil_sk = Ed25519SecretKey::generate().unwrap();
+    let evil_pk = evil_sk.public_key();
+    let evil_kem = HybridKemKeyPair::generate().unwrap();
+    let evil_ek = evil_kem.public_key().unwrap();
+    let add_evil = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: fx.group_id,
+        seq: st.head_seq() + 1,
+        prev_hash: st.head_hash(),
+        owner_epoch: st.owner_epoch(),
+        recovery_epoch: st.recovery_epoch(),
+        author: fx.owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::AddDevice(Box::new(AddDeviceOp {
+            device_pubkey: evil_pk,
+            device_key_alg: SigAlg::Ed25519,
+            device_ek: evil_ek.clone(),
+            device_pop: sign_device_pop(&evil_sk, &fx.group_id, &evil_ek).unwrap(),
+            is_host: true,
+            device_wrap: wrap_gmk(
+                &fx.gmk,
+                &evil_ek,
+                &fx.group_id,
+                st.owner_epoch(),
+                st.gmk_epoch(),
+                &evil_pk,
+            )
+            .unwrap(),
+        })),
+    }
+    .sign(&fx.owner_sk)
+    .unwrap();
+    st.apply_entry(add_evil.clone(), None).unwrap();
+    reg_client
+        .append_entry(&fx.owner_sk, &fx.group_id, &add_evil, None, &[])
+        .await
+        .unwrap();
+
+    let grant_expiry = unix_now_secs() + 86_400;
+    let g_evil = GrantId::generate().unwrap();
+    let issue_evil = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: fx.group_id,
+        seq: st.head_seq() + 1,
+        prev_hash: st.head_hash(),
+        owner_epoch: st.owner_epoch(),
+        recovery_epoch: st.recovery_epoch(),
+        author: fx.owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::IssueCertGrant(IssueCertGrantOp {
+            grant_id: g_evil,
+            host_pubkey: evil_pk,
+            expires_at_unix: grant_expiry,
+            ns1_grant_sig: sign_acme_root_grant(
+                &fx.owner_sk,
+                &fx.group_id,
+                st.owner_epoch(),
+                &g_evil,
+                &evil_pk,
+                grant_expiry,
+            ),
+        }),
+    }
+    .sign(&fx.owner_sk)
+    .unwrap();
+    st.apply_entry(issue_evil.clone(), None).unwrap();
+    reg_client
+        .append_entry(&fx.owner_sk, &fx.group_id, &issue_evil, None, &[])
+        .await
+        .unwrap();
+
+    let g_owner = GrantId::generate().unwrap();
+    let issue_owner = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: fx.group_id,
+        seq: st.head_seq() + 1,
+        prev_hash: st.head_hash(),
+        owner_epoch: st.owner_epoch(),
+        recovery_epoch: st.recovery_epoch(),
+        author: fx.owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::IssueCertGrant(IssueCertGrantOp {
+            grant_id: g_owner,
+            host_pubkey: fx.owner_dev_pk,
+            expires_at_unix: grant_expiry,
+            ns1_grant_sig: sign_acme_root_grant(
+                &fx.owner_sk,
+                &fx.group_id,
+                st.owner_epoch(),
+                &g_owner,
+                &fx.owner_dev_pk,
+                grant_expiry,
+            ),
+        }),
+    }
+    .sign(&fx.owner_sk)
+    .unwrap();
+    st.apply_entry(issue_owner.clone(), None).unwrap();
+    reg_client
+        .append_entry(&fx.owner_sk, &fx.group_id, &issue_owner, None, &[])
+        .await
+        .unwrap();
+
+    // Thief publishes poisoned directory containing dev_evil, a share, and a rogue relay override.
+    let rec_before = owner_store.get_pen(&fx.group_id).unwrap().clone();
+    let mut poisoned_dir = rec_before.directory.clone().unwrap();
+    poisoned_dir.members.insert(
+        evil_pk,
+        MemberProfile {
+            handle: "evil".to_owned(),
+            device_name: "evil-box".to_owned(),
+        },
+    );
+    poisoned_dir.shares.insert(
+        "phish".to_owned(),
+        ShareDefinition {
+            share_slug: "phish".to_owned(),
+            display_name: "Phish Portal".to_owned(),
+            host_pubkey: evil_pk,
+            grant_id: Some(g_evil),
+        },
+    );
+    poisoned_dir.allowed_relay_urls = vec!["https://evil-relay.example".to_owned()];
+    let signed_poison = SignedDirectorySnapshot::sign(
+        &fx.owner_sk,
+        fx.group_id,
+        st.owner_epoch(),
+        st.gmk_epoch(),
+        rec_before.directory_seq + 1,
+        &fx.gmk,
+        &poisoned_dir,
+    )
+    .unwrap();
+    reg_client
+        .put_directory(
+            &fx.group_id,
+            &fx.owner_sk,
+            &signed_poison.to_canonical_cbor().unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // Owner syncs so local state observes the thief's device, grants, directory, and relay override.
+    sync_pen_once(&mut owner_store, &owner_kc, "myfarm", None, false, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        owner_store
+            .get_pen(&fx.group_id)
+            .unwrap()
+            .owner_signed_relay_urls,
+        vec![Url::parse("https://evil-relay.example").unwrap()]
+    );
+
+    // Run default `hogman recover` (`RevokeAllOthers`, no keep overrides).
+    let out = crate::ops::recover_rotate_owner(
+        &mut owner_store,
+        &owner_kc,
+        "myfarm",
+        &fx.recovery_phrase,
+        crate::ops::RecoveryRevocationPolicy::default(),
+        None,
+        false,
+        true,
+    )
+    .await
+    .expect("default forward-only recover_rotate_owner must succeed");
+
+    assert_eq!(out.new_owner_epoch, 2);
+    assert!(out.registry_synced);
+    assert_eq!(
+        out.kept_devices.iter().copied().collect::<BTreeSet<_>>(),
+        BTreeSet::from([fx.owner_dev_pk])
+    );
+    assert_eq!(
+        out.revoked_devices.iter().copied().collect::<BTreeSet<_>>(),
+        BTreeSet::from([alice_pk, evil_pk])
+    );
+    assert_eq!(out.revoked_grants_count, 2);
+    assert_eq!(out.stripped_directory_members, 2);
+    assert_eq!(out.stripped_directory_shares, 1);
+    assert!(out.stripped_relay_overrides);
+
+    // Layer-0 on registry MUST revoke dev_evil + alice and wipe ALL CertGrants!
+    let reg_st = fx.registry.authority_state(fx.group_id).unwrap();
+    assert_eq!(reg_st.owner_epoch(), 2);
+    assert!(reg_st.active_devices().contains_key(&fx.owner_dev_pk));
+    assert!(!reg_st.active_devices().contains_key(&evil_pk));
+    assert!(!reg_st.active_devices().contains_key(&alice_pk));
+    assert!(reg_st.revoked_pubkeys().contains(&evil_pk));
+    assert!(reg_st.revoked_pubkeys().contains(&alice_pk));
+    assert!(reg_st.active_grants().is_empty());
+    assert!(reg_st.revoked_grants().contains(&g_evil));
+    assert!(reg_st.revoked_grants().contains(&g_owner));
+
+    // Rebuilt directory (locally AND on registry!) MUST contain ONLY owner, zero shares, zero rogue relays!
+    let rec_after = owner_store.get_pen(&fx.group_id).unwrap();
+    assert!(
+        rec_after.owner_signed_relay_urls.is_empty(),
+        "thief owner_signed_relay_urls must be wiped on recovery"
+    );
+    let local_dir = rec_after.directory.as_ref().expect("rebuilt local dir");
+    assert_eq!(
+        local_dir.members.keys().copied().collect::<BTreeSet<_>>(),
+        BTreeSet::from([fx.owner_dev_pk])
+    );
+    assert!(local_dir.shares.is_empty());
+    assert!(local_dir.allowed_relay_urls.is_empty());
+
+    let new_gmk = load_verified_pen_gmk(&owner_kc, &reg_st).unwrap();
+    let new_owner_sk = crate::ops::load_owner_secret_key(&owner_kc, fx.group_id).unwrap();
+    let fetched_dir_bytes = reg_client
+        .get_directory(&fx.group_id, &new_owner_sk)
+        .await
+        .unwrap()
+        .expect("published directory on registry");
+    let fetched_signed = SignedDirectorySnapshot::from_canonical_cbor(&fetched_dir_bytes).unwrap();
+    let fetched_dir = fetched_signed
+        .verify_and_decrypt(
+            &fx.group_id,
+            &reg_st.pk_owner(),
+            reg_st.owner_epoch(),
+            reg_st.gmk_epoch(),
+            &new_gmk,
+        )
+        .unwrap();
+    assert_eq!(
+        fetched_dir.members.keys().copied().collect::<BTreeSet<_>>(),
+        BTreeSet::from([fx.owner_dev_pk])
+    );
+    assert!(fetched_dir.shares.is_empty());
+    assert!(fetched_dir.allowed_relay_urls.is_empty());
+
+    // Audit summary includes revoked devices, kept devices ([this device]), grants, and re-enroll note!
+    let summary = crate::cli::format_recovery_audit_summary(&out);
+    assert!(summary.contains(&evil_pk.to_hex()));
+    assert!(summary.contains(&alice_pk.to_hex()));
+    assert!(summary.contains("[this device]"));
+    assert!(summary.contains("Active ACME CertGrants revoked: 2"));
+    assert!(summary.contains("Directory rebuilt cleanly"));
+    assert!(summary.contains("hogman open"));
+    assert!(summary.contains("hogman knock"));
+    assert!(summary.contains("hogman approve"));
+
+    fx.shutdown().await;
+
+    // --- Part 2: `--keep-device` (including fail-closed on already-revoked) and `--keep-all-others` ---
+    let fx2 = LivePenFixture::setup(true).await;
+    let (_a2_dir, a2_pk, _) = fx2
+        .enroll_device(
+            "a2",
+            "alice",
+            "alice-mac",
+            false,
+            None,
+            ApproveCommitOptions::default(),
+        )
+        .await;
+    let (_b2_dir, b2_pk, _) = fx2
+        .enroll_device(
+            "b2",
+            "bob",
+            "bob-mac",
+            false,
+            None,
+            ApproveCommitOptions::default(),
+        )
+        .await;
+    let (_e2_dir, e2_pk, _) = fx2
+        .enroll_device(
+            "e2",
+            "evil",
+            "evil-mac",
+            false,
+            None,
+            ApproveCommitOptions::default(),
+        )
+        .await;
+
+    let mut store2 = ClientStore::open(fx2.owner_dir.clone()).unwrap();
+    let kc2 = LocalFileKeychain::open(fx2.owner_dir.join("keys")).unwrap();
+    // Kick bob first so bob is already revoked before recovery.
+    crate::ops::kick_device(&mut store2, &kc2, "myfarm", &b2_pk.to_hex(), true)
+        .await
+        .unwrap();
+
+    // Attempting `--keep-device <already-revoked bob>` MUST fail closed!
+    let keep_revoked_err = crate::ops::recover_rotate_owner(
+        &mut store2,
+        &kc2,
+        "myfarm",
+        &fx2.recovery_phrase,
+        crate::ops::RecoveryRevocationPolicy::RevokeAllOthers {
+            keep_devices: BTreeSet::from([b2_pk]),
+            extra_revokes: BTreeSet::new(),
+        },
+        None,
+        false,
+        true,
+    )
+    .await
+    .expect_err("keeping an already-revoked device must fail closed");
+    assert!(
+        keep_revoked_err.to_string().contains("permanently revoked"),
+        "unexpected error: {keep_revoked_err}"
+    );
+
+    // `--keep-device alice`: keeps owner + alice, revokes e2, records bob in already_revoked_devices!
+    let out2 = crate::ops::recover_rotate_owner(
+        &mut store2,
+        &kc2,
+        "myfarm",
+        &fx2.recovery_phrase,
+        crate::ops::RecoveryRevocationPolicy::RevokeAllOthers {
+            keep_devices: BTreeSet::from([a2_pk]),
+            extra_revokes: BTreeSet::new(),
+        },
+        None,
+        false,
+        true,
+    )
+    .await
+    .expect("--keep-device alice must succeed");
+    assert_eq!(
+        out2.kept_devices.iter().copied().collect::<BTreeSet<_>>(),
+        BTreeSet::from([fx2.owner_dev_pk, a2_pk])
+    );
+    assert_eq!(
+        out2.revoked_devices
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([e2_pk])
+    );
+    assert!(out2.already_revoked_devices.contains(&b2_pk));
+
+    // `--keep-all-others --revoke <alice>`: surgical mode keeps owner and revokes ONLY alice!
+    let out3 = crate::ops::recover_rotate_owner(
+        &mut store2,
+        &kc2,
+        "myfarm",
+        &fx2.recovery_phrase,
+        crate::ops::RecoveryRevocationPolicy::KeepAllOthers {
+            revoked_devices: BTreeSet::from([a2_pk]),
+        },
+        None,
+        false,
+        true,
+    )
+    .await
+    .expect("--keep-all-others --revoke must succeed");
+    assert_eq!(out3.new_owner_epoch, 3);
+    assert_eq!(
+        out3.kept_devices.iter().copied().collect::<BTreeSet<_>>(),
+        BTreeSet::from([fx2.owner_dev_pk])
+    );
+    assert_eq!(
+        out3.revoked_devices
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>(),
+        BTreeSet::from([a2_pk])
+    );
+
+    fx2.shutdown().await;
 }

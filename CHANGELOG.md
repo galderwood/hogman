@@ -6,6 +6,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.2.7] - 2026-12-24
+
+### Added
+- `crates/hogman-cli`: emit live stderr progress indicators during `hogman update` (`Checking for updates...`, `Verifying Ed25519 + ML-DSA-87 signatures...`, streaming `Downloading hogman` / `hogman-hostd` progress with MB/% on TTY or clean single-line status transitions when piped, `Installing ...`, and `Restarting ... service...`), suppressed completely under `--json`.
+
+### Fixed
+- `crates/hogman-cli`: surface local state, authority log, daemon IPC, inbox sync, and config errors explicitly across `hogman vt100`, `hogman status`, `hogman inbox`, and `hogman doctor` instead of falling back to misleading empty/healthy UI state, and add confirmed backup-and-reset (`hogman doctor --reset-state`) that preserves existing keys and logs in a timestamped backup directory.
+- `crates/hogman-cli`: prevent `hogman update` hangs by enforcing a 30s hard timeout (with child kill/reap) on `launchctl` / `systemctl` / `schtasks.exe` subprocesses and per-service status/restart deadlines (recording a non-fatal warning with manual restart commands on timeout), and adding bounded transient download retries (up to 3 attempts with backoff, clean byte-0 restarts, and full SHA-256 verification) plus overall per-asset (`300s`) and per-metadata (`60s`) download time budgets.
+- Wired `hogman vt100` `/open`, `/approve`, and `/close` commands to the live Unified PO Box controller (replacing `NoopDoorController`), added instant command echo with an animated wait spinner, removed mouse capture for native text copy, and added a persistent `[DOOR OPEN]` banner (including for shell-opened doors).
+- Updated `hogman open` to default to a 1-hour door lifetime (max `7d`), enforce at most one open door per pen per device, print plain next-step guidance, and updated `hogman close` to auto-close a single open door or prompt to select a pen when multiple pens have open doors (`--all` supported).
+- Updated `hogman approve` (CLI and `vt100`) to display the 6-digit verification code on both screens for visual comparison with `[y/N]` confirmation (retaining explicit `SERVER` and `OWNER-HANDLE` confirmation gates).
+
 ## [0.2.6]
 
 ### Changed

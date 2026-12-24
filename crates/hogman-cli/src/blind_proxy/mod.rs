@@ -140,10 +140,8 @@ impl BlindProxyConfig {
     ) -> Result<Self, BlindProxyError> {
         let pen_slug = pen_slug.into();
         let pen_apex = pen_apex.into();
-        validate_pen_slug(&pen_slug)
-            .map_err(|e| BlindProxyError::InvalidConfig(e.to_string()))?;
-        validate_pen_apex(&pen_apex)
-            .map_err(|e| BlindProxyError::InvalidConfig(e.to_string()))?;
+        validate_pen_slug(&pen_slug).map_err(|e| BlindProxyError::InvalidConfig(e.to_string()))?;
+        validate_pen_apex(&pen_apex).map_err(|e| BlindProxyError::InvalidConfig(e.to_string()))?;
         Ok(Self {
             pen_slug,
             pen_apex,
@@ -191,7 +189,9 @@ pub fn validate_pen_connect_target(
     if raw.contains('@')
         || raw.contains('[')
         || raw.contains(']')
-        || raw.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        || raw
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
     {
         return Err(BlindProxyError::InvalidTarget(
             "userinfo, brackets, and whitespace are forbidden in CONNECT authority".to_string(),
@@ -311,7 +311,7 @@ impl BlindConnectProxy {
                             if let Err(err) =
                                 verify_loopback_tcp_peer_uid_async(peer, conn_local_addr).await
                             {
-                                debug!(%peer, %err, "blind proxy rejected local TCP peer UID");
+                                debug!(reason = %err, "blind proxy rejected local TCP peer UID");
                                 drop(stream);
                                 drop(conn_permit);
                                 return;

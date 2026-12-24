@@ -1,0 +1,15 @@
+[package]
+name = "hogman-darwin-proc"
+description = "Audited minimal macOS libproc FFI wrapper for fail-closed same-UID loopback TCP/UDP peer verification"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true

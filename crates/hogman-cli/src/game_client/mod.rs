@@ -596,7 +596,7 @@ async fn run_tcp_game_forwarder(
                 let task_stats = stats.clone();
                 tokio::spawn(async move {
                     if let Err(err) = verify_loopback_tcp_peer_uid_async(peer, local_addr).await {
-                        debug!(%peer, %err, "local TCP game forwarder rejected peer UID");
+                        debug!(reason = %err, "local TCP game forwarder rejected peer UID");
                         return;
                     }
 
@@ -676,7 +676,7 @@ async fn run_udp_game_forwarder(
                     .await
                     {
                         tx_stats.udp_rejected_senders.fetch_add(1, Ordering::Relaxed);
-                        debug!(%src, reason, "dropped local UDP datagram");
+                        debug!(reason = %reason, "dropped local UDP datagram");
                         continue;
                     }
 

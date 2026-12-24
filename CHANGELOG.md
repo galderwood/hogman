@@ -6,6 +6,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.2.6]
+
+### Changed
+- **Forward-only `RotateOwner` and immediate `EmitCheckpoint` compaction (`hogman-dag`, `hogman-cli`, `hogman-hostd`, `hogman-mobile`, `formal/`):**
+  - Replaced historical `RotateOwner` rollback (`rollback_to_seq`) and 30-day archive/snapshot retention with forward-only `RotateOwner` (strictly appending at `head_seq + 1` and `gmk_epoch + 1`, preserving strictly monotonic device and grant revocations, revoking all active `CertGrant`s unconditionally, unfreezing active-tail equivocation, and cancelling pending deletions) and immediate `EmitCheckpoint` compaction of non-spine entries `< cp_seq`.
+  - Under the clean-slate V2 cutover, `RotateOwnerOp` (`0..=11`) and `CheckpointBlob` (`0..=28`) canonical CBOR map keys are renumbered cleanly with zero compatibility shims.
+  - Updated `hogman recover` to drop `--rollback-to-seq`, revoke all other active devices by default (with visible `--keep-device` and `--dry-run`, interactive pen-slug confirmation on TTYs or `--yes` non-interactively before signing), rebuild the encrypted directory cleanly from surviving devices (stripping shares and relay overrides), keep a thief-revoked local device `Quarantined` with exact re-enrollment guidance, and print a full recovery preview and audit summary.
+  - Updated `formal/hogman_v2.qnt` to model forward-only `RotateOwner`, immediate compaction, recovery-key separation, and unconditional recovery invariants.
+- **Transport, validation, and CLI consolidation (`hogman-dag`, `hogman-net`, `hogman-cli`, `hogman-hostd`, `deploy/`):**
+  - Exported canonical reserved pen slug rules and Ed25519 signup admission voucher primitives from `hogman-dag`, consolidated local target SSRF/D-92 validation and `cert_status.json` sanitizers into `hogman-net`, exposed `hogman_hostd::run_cli`, split `ops/pobox_door.rs`, removed dead shims and retired V1 deploy scripts, and updated `install.sh` / `install.ps1` onboarding copy from `hogman join` to `hogman knock`.
+
+### Fixed
+- **Directory bounds, sync durability, PO Box rotation, endpoint teardown, and recovery stdin (`hogman-dag`, `hogman-cli`, `hogman-net`):**
+  - Enforced a strict `256 KiB` ciphertext upper bound (`MAX_DIRECTORY_CIPHERTEXT_BYTES`) on `EncryptedDirectory` CBOR encoding/decoding, AEAD encryption/decryption, and Layer-0 ops without truncation.
+  - Persisted `logs/<group_id>.json` atomically before advancing `client_state.json` pins and preserved live daemon share routes on unexpected authority-log read errors.
+  - Unwrapped rotated `GMK` epochs automatically in PO Box sync/CLI/daemon wake paths and cleared stale cached directory snapshots on epoch advance.
+  - Serialized `PenEndpointManager::activate_pen` and `deactivate_pen` per pen with a deadlock-free per-pen teardown generation fence in `DaemonRuntime`.
+  - Read the 24-word recovery phrase in `hogman recover` with no-echo on TTYs, bounded input length, and unconditional `Zeroizing` cleanup on parse errors.
+  - Hardened `hogman pen delete` cancel-subscription handling to fail closed on generic 404s and required `github-actions` `app.slug` in the release CI gate.
+
 ## [0.2.5]
 
 ### Added

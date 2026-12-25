@@ -21,6 +21,7 @@ mod framing;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use direct::connect_direct_only_with_alpn;
 pub use direct::{
     DIRECT_BARRIER_RETRY_AT, DIRECT_BARRIER_TIMEOUT, DirectLossReason, DirectPathGuard,
     GAME_CLOSE_CODE_BARRIER_TIMEOUT, GAME_CLOSE_CODE_RELAY_FALLBACK,

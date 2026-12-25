@@ -285,7 +285,7 @@ impl GameClientTunnel {
 
     /// Like [`Self::start_verified`], invoking `on_bound(local_tcp_addr, local_udp_addr)`
     /// synchronously after binding the local loopback listeners and BEFORE spawning the
-    /// TCP/UDP accept/recv loops (so callers such as `daemon/game_ipc` can register bound
+    /// TCP/UDP accept/recv loops (so callers such as `daemon/ipc` can register bound
     /// loopback ports in `DialGuard` before any local traffic can be accepted).
     pub async fn start_verified_with_on_bound<F>(
         endpoint: Arc<ManagedPenEndpoint>,

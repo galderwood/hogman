@@ -19,6 +19,7 @@ pub mod peer_uid;
 pub mod registry_client;
 pub mod service;
 pub mod state;
+pub mod stream_forward;
 pub mod tui;
 pub mod update;
 

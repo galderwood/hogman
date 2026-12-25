@@ -36,7 +36,8 @@ use hogman_net::endpoint::ManagedPenEndpoint;
 use crate::blind_proxy::{BlindProxyError, SelfDialOpener};
 use crate::ops::{self, ResolvedShareRoute};
 use crate::state::{
-    KeychainSlot, KeychainStore, LocalFileKeychain, PenClientRecord, canonical_share_scope_key,
+    ClientStore, KeychainSlot, KeychainStore, LocalFileKeychain, PenClientRecord,
+    PenLifecycleStatus, canonical_share_scope_key,
 };
 
 use super::runtime::DaemonInner;
@@ -561,8 +562,40 @@ impl DaemonInner {
         }
     }
 
+    /// Reconciles embedded hosting immediately for `group_id` after a live `ALPN_STREAM`
+    /// service is registered or unregistered in its [`hogman_hostd::stream_host::StreamHostRegistry`].
+    pub(super) async fn reconcile_stream_host_for_pen(self: &Arc<Self>, group_id: &GroupId) {
+        if self.cancel.is_cancelled() {
+            return;
+        }
+        let disk_info = {
+            let _store_guard = self.store_lock.lock().await;
+            let state_dir = self.config.state_dir.clone();
+            let gid = *group_id;
+            tokio::task::spawn_blocking(move || -> Option<(PenClientRecord, Option<AuthorityState>, bool)> {
+                let mut store = ClientStore::open(state_dir).ok()?;
+                let rec = store.get_pen(&gid)?.clone();
+                if !matches!(rec.status, PenLifecycleStatus::Active) {
+                    return None;
+                }
+                match store.load_pen_authority_log(&gid) {
+                    Ok(state) => Some((rec, state, false)),
+                    Err(_) => Some((rec, None, true)),
+                }
+            })
+            .await
+            .ok()
+            .flatten()
+        };
+        if let Some((rec, state, authority_log_error)) = disk_info {
+            self.reconcile_embedded_host_for_pen(&rec, state, authority_log_error, None)
+                .await;
+        }
+    }
+
     /// Reconciles the embedded per-pen [`HostdServer`] lifecycle against verified Layer-0 state,
-    /// local opt-in `shares.json`, and latest admission metadata (`G2`, `G3`, `G6`, `#4665 §3`).
+    /// local opt-in `shares.json`, live `ALPN_STREAM` listeners, and latest admission metadata
+    /// (`G2`, `G3`, `G6`, `#4665 §3`).
     pub(super) fn reconcile_embedded_host_for_pen<'a>(
         self: &'a Arc<Self>,
         rec: &'a PenClientRecord,
@@ -613,6 +646,7 @@ impl DaemonInner {
             (
                 Arc::clone(&running.endpoint),
                 Arc::clone(&running.self_dial_slot),
+                Arc::clone(&running.stream_registry),
                 running.cancel.clone(),
                 existing_server,
                 finished_host,
@@ -620,8 +654,15 @@ impl DaemonInner {
             )
         };
 
-        let (endpoint, self_dial_slot, pen_cancel, existing_server, finished_host, start_gen) =
-            snapshot;
+        let (
+            endpoint,
+            self_dial_slot,
+            stream_registry,
+            pen_cancel,
+            existing_server,
+            finished_host,
+            start_gen,
+        ) = snapshot;
 
         if let Some(stale) = finished_host {
             stop_embedded_host(stale, &self_dial_slot, &endpoint).await;
@@ -692,9 +733,10 @@ impl DaemonInner {
         let state_allows_hosting = authority_state.as_ref().is_some_and(|st| {
             st.is_host_active(&rec.device_pubkey) && !st.is_frozen() && !st.is_pending_delete()
         });
+        let has_active_stream_listeners = !stream_registry.is_empty();
         let should_run = match (&existing_server, &shares_res) {
             (_, Ok(true)) => state_allows_hosting,
-            (_, Ok(false)) => false,
+            (_, Ok(false)) => state_allows_hosting && has_active_stream_listeners,
             (Some(_), Err(_)) => state_allows_hosting,
             (None, Err(_)) => false,
         };
@@ -711,6 +753,7 @@ impl DaemonInner {
             // Clear cached ACME certs on disk for offline demotion (`existing_server == None`)
             // and as defense-in-depth after live demotion/self-revocation (`P1-3`).
             if host_demoted_or_revoked {
+                stream_registry.cancel_all();
                 clear_pen_acme_certs_on_disk(&self.config.state_dir, &gid).await;
             }
             return;
@@ -721,8 +764,16 @@ impl DaemonInner {
         };
 
         // Case A: Embedded HostdServer is already running (AuthorityState already pushed above)
-        // — reconcile pen_slug_binding / admission_voucher updates.
+        // — reconcile ALPNs (for stream registry updates) and pen_slug_binding / admission_voucher.
         if let Some(hostd) = existing_server {
+            if let Err(err) = hostd.recompute_alpns() {
+                warn!(
+                    group_id = %gid.to_hex(),
+                    pen = %rec.pen_slug,
+                    %err,
+                    "embedded HostdServer failed recomputing endpoint ALPNs"
+                );
+            }
             let candidate_binding = rec.pen_slug_binding.clone().or_else(|| {
                 rec.directory
                     .as_ref()
@@ -800,6 +851,7 @@ impl DaemonInner {
         opts.dial_guard = self.dial_guard.clone();
         opts.inbound_runtime = self.inbound_runtime_handle();
         opts.host_secret_key = Some(Ed25519SecretKey::from_bytes(*sk_transport.as_bytes()));
+        opts.stream_registry = Some(Arc::clone(&stream_registry));
 
         let inner_weak = Arc::downgrade(self);
         let daemon_rt = tokio::runtime::Handle::current();
@@ -1054,13 +1106,32 @@ impl DaemonInner {
                             }
                         }
                         Ok(_) => {
-                            if hostd_opt.is_some() {
-                                info!(
-                                    group_id = %gid.to_hex(),
-                                    "shares.json became empty or was removed; stopping embedded HostdServer"
-                                );
-                                inner.stop_embedded_host_for_pen(&gid).await;
-                                needs_store_refresh = true;
+                            if let Some(hostd) = hostd_opt {
+                                if !hostd.stream_registry().is_empty() {
+                                    match hostd.reload_shares().await {
+                                        Ok(_) => {
+                                            info!(
+                                                group_id = %gid.to_hex(),
+                                                "shares.json became empty or was removed while ALPN_STREAM listeners remain active; cleared share routes and kept embedded HostdServer running"
+                                            );
+                                            needs_store_refresh = true;
+                                        }
+                                        Err(err) => {
+                                            warn!(
+                                                group_id = %gid.to_hex(),
+                                                %err,
+                                                "failed clearing share routes during shares.json removal"
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    info!(
+                                        group_id = %gid.to_hex(),
+                                        "shares.json became empty or was removed; stopping embedded HostdServer"
+                                    );
+                                    inner.stop_embedded_host_for_pen(&gid).await;
+                                    needs_store_refresh = true;
+                                }
                             }
                         }
                         Err(err) => {

@@ -22,11 +22,11 @@ use hogman_net::transport::PeerEndpointAddr;
 use crate::browser_setup::BrowserSetupEnv;
 use crate::config::resolve_effective_pen_arg;
 use crate::daemon::{
-    DaemonConfig, DaemonLockGuard, DaemonRuntime, RotatingDaemonLog, default_game_socket_path,
+    DaemonConfig, DaemonLockGuard, DaemonRuntime, RotatingDaemonLog, default_ipc_socket_path,
     is_daemon_lock_held,
 };
 #[cfg(unix)]
-use crate::daemon::{GameConnectIpcRequest, connect_game_via_daemon_ipc};
+use crate::daemon::{DaemonIpcRequest, connect_game_via_daemon_ipc};
 use crate::doctor::{
     DoctorConfig, OwnedPenKeyInfo, backup_and_reset_state_dir, discover_local_owned_pens,
     plan_state_dir_backup, run_doctor,
@@ -180,15 +180,15 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
             // (RunAtLoad, installer restart, `service start`, or manual start) or a second
             // standalone `hogman game connect` cannot start mid-session with the same
             // `sk_transport` (`I-151`). If another process already holds `daemon.lock`, coordinate
-            // over the daemon's dedicated owner-only `game.sock` tether and fail closed on any
+            // over the daemon's dedicated owner-only `ipc.sock` tether and fail closed on any
             // error — never falling back to a colliding second endpoint.
             let Some(_standalone_lock) =
                 DaemonLockGuard::try_acquire_for_standalone_game(&ctx.state_dir)?
             else {
                 #[cfg(unix)]
                 {
-                    let game_sock = default_game_socket_path(&ctx.state_dir);
-                    let req = GameConnectIpcRequest {
+                    let ipc_sock = default_ipc_socket_path(&ctx.state_dir);
+                    let req = DaemonIpcRequest::GameConnect {
                         group_id_hex: rec.group_id.to_hex(),
                         share_fqdn: resolved_fqdn,
                         host_pubkey_hex: peer_pk.to_hex(),
@@ -200,10 +200,10 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
                         client_addr,
                     };
                     let mut session =
-                        connect_game_via_daemon_ipc(&game_sock, &req).await.map_err(|err| {
+                        connect_game_via_daemon_ipc(&ipc_sock, &req).await.map_err(|err| {
                             anyhow::anyhow!(
-                                "hogman daemon (or another standalone `hogman game connect` session) holds the state lock, and game tunnel coordination via '{}' failed (refusing to bind a conflicting second pen endpoint): {err}",
-                                sanitize_cli_display(&game_sock.display().to_string())
+                                "hogman daemon (or another standalone tunnel session) holds the state lock, and game tunnel coordination via '{}' failed (refusing to bind a conflicting second pen endpoint): {err}",
+                                sanitize_cli_display(&ipc_sock.display().to_string())
                             )
                         })?;
                     if let Some(tcp) = session.local_tcp_addr() {
@@ -788,7 +788,7 @@ pub(super) async fn run_daemon(
     let sock_path = socket.unwrap_or(default_sock);
     let mut cfg = DaemonConfig::new(ctx.state_dir.clone());
     cfg.socket_path = Some(sock_path.clone());
-    cfg.game_socket_path = Some(default_game_socket_path(&ctx.state_dir));
+    cfg.ipc_socket_path = Some(default_ipc_socket_path(&ctx.state_dir));
     cfg.allow_insecure_http = ctx.allow_insecure_http;
 
     let daemon = Arc::new(DaemonRuntime::start_with_lock(cfg, daemon_lock).await?);
@@ -817,7 +817,7 @@ pub(super) async fn run_daemon(
     Ok(())
 }
 
-async fn wait_for_shutdown_signal() {
+pub(super) async fn wait_for_shutdown_signal() {
     #[cfg(unix)]
     {
         match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {

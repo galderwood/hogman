@@ -29,6 +29,7 @@ pub mod game_host;
 pub mod http_proxy;
 pub mod sidecar;
 pub mod ssrf;
+pub mod stream_host;
 
 pub use cli::{run_cli, run_cli_from};
 
@@ -40,9 +41,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
 use hogman_dag::{
-    ALPN_GAME, ALPN_WEB, AuthorityState, ED25519_SIG_LEN, Ed25519PublicKey, Ed25519SecretKey,
-    GroupId, PenSlugBinding, PenSlugBindingStatus, SigAlg, SignupAdmissionVoucher,
-    validate_pen_slug,
+    ALPN_GAME, ALPN_STREAM, ALPN_WEB, AuthorityState, ED25519_SIG_LEN, Ed25519PublicKey,
+    Ed25519SecretKey, GroupId, PenSlugBinding, PenSlugBindingStatus, SigAlg,
+    SignupAdmissionVoucher, validate_pen_slug,
 };
 use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
 use hogman_net::transport::{IrohPeerConnection, PeerConnection, PeerEndpointAddr, PenTransport};
@@ -72,6 +73,37 @@ use crate::http_proxy::{
 };
 use crate::sidecar::{CaBundleReport, load_ca_bundle};
 use crate::ssrf::DialGuard;
+use crate::stream_host::{StreamHostRegistry, StreamHostServer};
+
+/// Computes the exact deterministic ALPN union for a pen endpoint:
+/// - `{ALPN_WEB, ALPN_GAME}` iff `has_shares`
+/// - `{ALPN_STREAM}` iff `has_stream_listeners`
+/// - `{ALPN_REVOCATION_PUSH}` iff `has_shares || has_stream_listeners`
+pub fn compute_endpoint_alpns(has_shares: bool, has_stream_listeners: bool) -> Vec<Vec<u8>> {
+    let mut alpns = Vec::with_capacity(4);
+    if has_shares {
+        alpns.push(ALPN_WEB.to_vec());
+        alpns.push(ALPN_GAME.to_vec());
+    }
+    if has_stream_listeners {
+        alpns.push(ALPN_STREAM.to_vec());
+    }
+    if has_shares || has_stream_listeners {
+        alpns.push(ALPN_REVOCATION_PUSH.to_vec());
+    }
+    alpns
+}
+
+/// Recomputes and applies the exact deterministic ALPN union onto `endpoint`.
+pub fn recompute_endpoint_alpns(
+    endpoint: &ManagedPenEndpoint,
+    has_shares: bool,
+    has_stream_listeners: bool,
+) -> Result<Vec<Vec<u8>>> {
+    let alpns = compute_endpoint_alpns(has_shares, has_stream_listeners);
+    endpoint.set_alpns(alpns.clone())?;
+    Ok(alpns)
+}
 
 /// Crate semantic version.
 pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -147,6 +179,10 @@ pub struct EmbeddedHostdOptions {
     /// no plaintext `hostd.key` file or hex string copy is ever needed. When set,
     /// `config.host_secret_key_hex` must be empty and `config.host_secret_key_file` must be `None`.
     pub host_secret_key: Option<Ed25519SecretKey>,
+    /// Optional caller-owned [`StreamHostRegistry`] shared with the unified daemon's
+    /// `ipc.sock` tunnel manager so `ALPN_STREAM` listeners can be registered before or
+    /// after `HostdServer::start_embedded`. When `None`, a fresh empty registry is created.
+    pub stream_registry: Option<Arc<StreamHostRegistry>>,
 }
 
 impl EmbeddedHostdOptions {
@@ -162,6 +198,7 @@ impl EmbeddedHostdOptions {
             max_h2_concurrent_streams: DEFAULT_MAX_H2_CONCURRENT_STREAMS,
             on_external_authority_entries: None,
             host_secret_key: None,
+            stream_registry: None,
         }
     }
 }
@@ -180,6 +217,7 @@ impl fmt::Debug for EmbeddedHostdOptions {
                 &self.on_external_authority_entries.is_some(),
             )
             .field("has_host_secret_key", &self.host_secret_key.is_some())
+            .field("has_stream_registry", &self.stream_registry.is_some())
             .finish()
     }
 }
@@ -195,6 +233,8 @@ pub struct HostdServer {
     acl: Arc<AclController>,
     http_proxy: Arc<HttpProxyServer>,
     game_host: Arc<GameHostServer>,
+    stream_registry: Arc<StreamHostRegistry>,
+    stream_host: Arc<StreamHostServer>,
     dial_guard: DialGuard,
     inbound_runtime: Option<tokio::runtime::Handle>,
     inbound_conn_sem: Arc<Semaphore>,
@@ -219,6 +259,7 @@ impl fmt::Debug for HostdServer {
             .field("acl", &self.acl)
             .field("http_proxy", &self.http_proxy)
             .field("game_host", &self.game_host)
+            .field("stream_host", &self.stream_host)
             .finish()
     }
 }
@@ -304,11 +345,7 @@ impl HostdServer {
         ep_cfg.allow_relay_disabled = config.allow_relay_disabled;
         ep_cfg.allow_insecure_http = config.allow_insecure_http;
         ep_cfg.bind_addrs = config.bind_addrs.clone();
-        ep_cfg.alpns = vec![
-            ALPN_WEB.to_vec(),
-            ALPN_GAME.to_vec(),
-            ALPN_REVOCATION_PUSH.to_vec(),
-        ];
+        ep_cfg.alpns = Vec::new();
         ep_cfg.ca_mode = ca_report.to_net_ca_root_mode(config.sealed_sidecar);
 
         let pid_file_guard = match preacquired_pid_guard {
@@ -362,6 +399,12 @@ impl HostdServer {
             config.upstream_policy,
             dial_guard.clone(),
         );
+        let stream_registry = StreamHostRegistry::new();
+        let stream_host = StreamHostServer::new(
+            Arc::clone(&acl),
+            Arc::clone(&stream_registry),
+            dial_guard.clone(),
+        );
 
         let target_policy = build_hostd_target_policy(&endpoint, &config, &dial_guard);
         let effective_shares = config.resolve_effective_shares(&target_policy)?;
@@ -373,7 +416,10 @@ impl HostdServer {
 
         let initial_share_configs: Vec<ShareConfig> =
             effective_shares.into_iter().map(|(s, _)| s).collect();
+        let has_initial_shares = !initial_share_configs.is_empty();
         let (shares_tx, _) = watch::channel(initial_share_configs);
+
+        recompute_endpoint_alpns(&endpoint, has_initial_shares, !stream_registry.is_empty())?;
 
         #[cfg(unix)]
         let sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
@@ -386,6 +432,8 @@ impl HostdServer {
             acl,
             http_proxy,
             game_host,
+            stream_registry,
+            stream_host,
             dial_guard,
             inbound_runtime: None,
             inbound_conn_sem: Arc::new(Semaphore::new(DEFAULT_MAX_INBOUND_CONNECTIONS)),
@@ -545,6 +593,12 @@ impl HostdServer {
             config.upstream_policy,
             opts.dial_guard.clone(),
         );
+        let stream_registry = opts.stream_registry.unwrap_or_default();
+        let stream_host = StreamHostServer::new(
+            Arc::clone(&acl),
+            Arc::clone(&stream_registry),
+            opts.dial_guard.clone(),
+        );
 
         let target_policy = build_hostd_target_policy(&opts.endpoint, &config, &opts.dial_guard);
         let effective_shares = config.resolve_effective_shares(&target_policy)?;
@@ -556,15 +610,16 @@ impl HostdServer {
 
         let initial_share_configs: Vec<ShareConfig> =
             effective_shares.into_iter().map(|(s, _)| s).collect();
+        let has_initial_shares = !initial_share_configs.is_empty();
         let (shares_tx, _) = watch::channel(initial_share_configs);
 
-        // Enable inbound hosting ALPNs on the shared endpoint only after all validation
-        // and share preparation have succeeded cleanly.
-        opts.endpoint.set_alpns(vec![
-            ALPN_WEB.to_vec(),
-            ALPN_GAME.to_vec(),
-            ALPN_REVOCATION_PUSH.to_vec(),
-        ])?;
+        // Enable exact deterministic inbound hosting ALPNs on the shared endpoint only after
+        // all validation and share preparation have succeeded cleanly.
+        recompute_endpoint_alpns(
+            &opts.endpoint,
+            has_initial_shares,
+            !stream_registry.is_empty(),
+        )?;
 
         Ok(Arc::new(Self {
             config,
@@ -574,6 +629,8 @@ impl HostdServer {
             acl,
             http_proxy,
             game_host,
+            stream_registry,
+            stream_host,
             dial_guard: opts.dial_guard,
             inbound_runtime: opts.inbound_runtime,
             inbound_conn_sem: Arc::new(Semaphore::new(opts.max_inbound_connections)),
@@ -665,6 +722,34 @@ impl HostdServer {
     /// Returns the [`GameHostServer`].
     pub fn game_host(&self) -> &Arc<GameHostServer> {
         &self.game_host
+    }
+
+    /// Returns the live [`StreamHostRegistry`] backing `ALPN_STREAM` listeners on this server.
+    pub fn stream_registry(&self) -> &Arc<StreamHostRegistry> {
+        &self.stream_registry
+    }
+
+    /// Returns the [`StreamHostServer`] handling inbound `ALPN_STREAM` connections.
+    pub fn stream_host(&self) -> &Arc<StreamHostServer> {
+        &self.stream_host
+    }
+
+    /// Recomputes and applies the exact deterministic ALPN union onto this server's
+    /// endpoint based on current local shares and live `ALPN_STREAM` listeners.
+    ///
+    /// Fails closed to an empty ALPN list if this server has been stopped, quarantined,
+    /// or failed closed due to an unverified authority state.
+    pub fn recompute_alpns(&self) -> Result<Vec<Vec<u8>>> {
+        if self.acl.is_stopped()
+            || self.acl.is_self_revoked()
+            || self.acl.is_unverified_fail_closed()
+        {
+            self.endpoint.set_alpns(Vec::new())?;
+            return Ok(Vec::new());
+        }
+        let has_shares = !self.shares_tx.borrow().is_empty();
+        let has_stream_listeners = !self.stream_registry.is_empty();
+        recompute_endpoint_alpns(&self.endpoint, has_shares, has_stream_listeners)
     }
 
     /// Returns the startup CA bundle resolution report.
@@ -871,6 +956,7 @@ impl HostdServer {
         self.game_host.commit_prepared_shares(prepared_game);
         let count = share_configs.len();
         self.shares_tx.send_replace(share_configs);
+        self.recompute_alpns()?;
 
         info!(
             shares = count,
@@ -914,6 +1000,7 @@ impl HostdServer {
         self.game_host.commit_prepared_shares(prepared_game);
         let count = share_configs.len();
         self.shares_tx.send_replace(share_configs);
+        self.recompute_alpns()?;
 
         info!(
             shares = count,
@@ -1012,6 +1099,7 @@ impl HostdServer {
                     self.server.acl.mark_stopped();
                     self.server.http_proxy.cert_resolver().clear();
                     self.server.clear_share_routes();
+                    self.server.stream_registry.cancel_all();
                     self.server.acl.cancel_all_sessions_and_connections(
                         HOSTD_CLOSE_CODE_REVOKED,
                         b"embedded hostd stopped",
@@ -1097,9 +1185,12 @@ impl HostdServer {
 
         let inbound_rt = self.inbound_runtime_handle();
         let self_revoked = self.acl.self_revoked_token();
+        let mut stream_reg_rx = self.stream_registry.subscribe_changes();
+        let _ = self.recompute_alpns();
         info!(
             peer_id = %hex::encode(self.endpoint.local_peer_id()),
             shares = initial_shares.len(),
+            stream_listeners = self.stream_registry.len(),
             embedded = self.embedded,
             sealed_sidecar = self.config.sealed_sidecar,
             acme_enabled = acme_handle.is_some(),
@@ -1128,6 +1219,14 @@ impl HostdServer {
                     break;
                 }
                 _ = cancel.cancelled() => break,
+                res = stream_reg_rx.changed() => {
+                    if res.is_ok()
+                        && let Err(err) = self.recompute_alpns()
+                    {
+                        debug!(%err, "failed recomputing endpoint ALPNs after stream registry update");
+                    }
+                    continue;
+                }
                 _ = sighup_watcher.recv() => {
                     info!("SIGHUP received; reloading hogman-hostd local shares, pen_slug_binding, and admission_voucher");
                     match self.reload_shares().await {
@@ -1233,6 +1332,7 @@ impl HostdServer {
             self.http_proxy.cert_resolver().clear();
             self.clear_share_routes();
         }
+        self.stream_registry.cancel_all();
         self.acl
             .cancel_all_sessions_and_connections(HOSTD_CLOSE_CODE_REVOKED, close_reason);
         worker_cancel.cancel();
@@ -1331,6 +1431,7 @@ impl HostdServer {
                 }
             }
             ALPN_GAME => {
+                hogman_net::stream::clamp_game_connection_receive_window(conn.inner());
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => {
@@ -1341,6 +1442,15 @@ impl HostdServer {
                             debug!(%err, "ALPN_GAME connection finished with error");
                         }
                     }
+                }
+            }
+            ALPN_STREAM => {
+                if let Err(err) = self
+                    .stream_host
+                    .handle_connection(conn.clone(), cancel.clone())
+                    .await
+                {
+                    debug!(%err, "ALPN_STREAM connection finished with error");
                 }
             }
             ALPN_REVOCATION_PUSH => {
@@ -1912,7 +2022,16 @@ mod nit2_tests {
             ca_bundle: crate::sidecar::CaBundleConfig::default(),
             sealed_sidecar: false,
             upstream_policy: crate::ssrf::UpstreamPolicy::default(),
-            shares: Vec::new(),
+            shares: vec![ShareConfig {
+                fqdn: "app--mypen.p.hogman-test.jp.net".to_owned(),
+                scope: crate::config::ShareScope::RootPen,
+                target: UpstreamTarget::Http {
+                    url: url::Url::parse("http://127.0.0.1:18080").unwrap(),
+                    upstream_host: None,
+                },
+                identity_headers: crate::ssrf::IdentityHeaderConfig::default(),
+                set_cookie_guard: crate::config::SetCookieGuardMode::Strip,
+            }],
             config_path: None,
             shares_file: None,
             pid_file: None,

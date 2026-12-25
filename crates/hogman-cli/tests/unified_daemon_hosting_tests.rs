@@ -2933,7 +2933,7 @@ async fn e2e_b1_daemon_refuses_to_activate_endpoints_when_legacy_hostd_pid_file_
 
 // ============================================================================
 // D-112 / I-151 PR 3: `hogman game connect` daemon endpoint coordination over
-// dedicated `0600` same-UID `game.sock` + `@swinherd` #5448 refcounted
+// dedicated `0600` same-UID `ipc.sock` + `@swinherd` #5448 refcounted
 // `forbidden_self_ports` (`DialGuard`) + revocation & fail-closed security.
 // ============================================================================
 
@@ -3009,8 +3009,7 @@ async fn e2e_d112_pr3_game_connect_daemon_coordination_tcp_udp_and_dial_guard_re
     use std::os::unix::fs::PermissionsExt;
 
     use hogman_cli::daemon::{
-        GameConnectIpcRequest, GameProtocolIpc, connect_game_via_daemon_ipc,
-        default_game_socket_path,
+        DaemonIpcRequest, GameProtocolIpc, connect_game_via_daemon_ipc, default_ipc_socket_path,
     };
 
     let tmp = TempDirGuard::new("g3a");
@@ -3144,7 +3143,7 @@ async fn e2e_d112_pr3_game_connect_daemon_coordination_tcp_udp_and_dial_guard_re
     .await;
 
     // 4. Start host daemon (embedded HostdServer hosting `valheim--gamepen`) and client daemon
-    //    (with both `daemon.sock` and `game.sock`).
+    //    (with both `daemon.sock` and `ipc.sock`).
     let mut host_cfg = DaemonConfig::new(host_dir.clone());
     host_cfg.allow_insecure_http = true;
     host_cfg.allow_relay_disabled = true;
@@ -3162,33 +3161,33 @@ async fn e2e_d112_pr3_game_connect_daemon_coordination_tcp_udp_and_dial_guard_re
         .expect("host local addr");
     let host_pk = hogman_dag::Ed25519PublicKey(host_ep_addr.peer_id);
 
-    let client_game_sock = default_game_socket_path(&client_dir);
+    let client_ipc_sock = default_ipc_socket_path(&client_dir);
     let mut client_cfg = DaemonConfig::new(client_dir.clone());
     client_cfg.socket_path = Some(client_dir.join("daemon.sock"));
-    client_cfg.game_socket_path = Some(client_game_sock.clone());
+    client_cfg.ipc_socket_path = Some(client_ipc_sock.clone());
     client_cfg.allow_insecure_http = true;
     client_cfg.allow_relay_disabled = true;
     client_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
     let client_daemon = DaemonRuntime::start(client_cfg)
         .await
-        .expect("start client daemon with game.sock");
+        .expect("start client daemon with ipc.sock");
     assert!(client_daemon.is_pen_hosting(&pivot_gid).await);
 
-    // Verify `game.sock` has strict 0600 permissions and is blocked by DialGuard Unix prefixes.
-    let sock_mode = std::fs::symlink_metadata(&client_game_sock)
-        .expect("stat game.sock")
+    // Verify `ipc.sock` has strict 0600 permissions and is blocked by DialGuard Unix prefixes.
+    let sock_mode = std::fs::symlink_metadata(&client_ipc_sock)
+        .expect("stat ipc.sock")
         .permissions()
         .mode()
         & 0o777;
-    assert_eq!(sock_mode, 0o600, "game.sock must be strictly 0600");
+    assert_eq!(sock_mode, 0o600, "ipc.sock must be strictly 0600");
     assert!(
         matches!(
             client_daemon
                 .dial_guard()
-                .check_unix_socket_path(&client_game_sock),
+                .check_unix_socket_path(&client_ipc_sock),
             Err(HostdError::Ssrf(_))
         ),
-        "DialGuard must block game.sock as a UnixSocket upstream target"
+        "DialGuard must block ipc.sock as a UnixSocket upstream target"
     );
 
     // Register host's direct_addrs on client_daemon's live route table to verify daemon-side
@@ -3206,8 +3205,8 @@ async fn e2e_d112_pr3_game_connect_daemon_coordination_tcp_udp_and_dial_guard_re
         .await
         .expect("client pen bound sockets");
 
-    // 5. Phase A: Connect TCP+UDP over `game.sock` with ephemeral ports.
-    let req_ephemeral = GameConnectIpcRequest {
+    // 5. Phase A: Connect TCP+UDP over `ipc.sock` with ephemeral ports.
+    let req_ephemeral = DaemonIpcRequest::GameConnect {
         group_id_hex: game_gid.to_hex(),
         share_fqdn: game_fqdn.clone(),
         host_pubkey_hex: host_pk.to_hex(),
@@ -3218,7 +3217,7 @@ async fn e2e_d112_pr3_game_connect_daemon_coordination_tcp_udp_and_dial_guard_re
         advisory_default_port: None,
         client_addr: None,
     };
-    let session = connect_game_via_daemon_ipc(&client_game_sock, &req_ephemeral)
+    let session = connect_game_via_daemon_ipc(&client_ipc_sock, &req_ephemeral)
         .await
         .expect("connect_game_via_daemon_ipc succeeds");
 
@@ -3309,7 +3308,7 @@ async fn e2e_d112_pr3_game_connect_daemon_coordination_tcp_udp_and_dial_guard_re
         assert_eq!(&reply[..n], b"udp-game-ping");
     }
 
-    // Drop the `game.sock` client stream (simulating Ctrl-C / SIGKILL crash) -> daemon must
+    // Drop the `ipc.sock` client stream (simulating Ctrl-C / SIGKILL crash) -> daemon must
     // tear down the tunnel promptly AND unregister both ports from DialGuard!
     drop(session);
     assert!(
@@ -3322,7 +3321,7 @@ async fn e2e_d112_pr3_game_connect_daemon_coordination_tcp_udp_and_dial_guard_re
                     .is_forbidden_loopback_port(udp_addr.port())
         })
         .await,
-        "dropping game.sock tether must immediately remove both TCP and UDP ports from DialGuard"
+        "dropping ipc.sock tether must immediately remove both TCP and UDP ports from DialGuard"
     );
     assert!(
         TcpStream::connect(tcp_addr).await.is_err(),
@@ -3338,7 +3337,7 @@ async fn e2e_d112_pr3_game_connect_daemon_coordination_tcp_udp_and_dial_guard_re
             .is_forbidden_loopback_port(shared_game_port),
         "shared_game_port should not be forbidden before game tunnel binds it"
     );
-    let req_shared_port = GameConnectIpcRequest {
+    let req_shared_port = DaemonIpcRequest::GameConnect {
         group_id_hex: game_gid.to_hex(),
         share_fqdn: game_fqdn,
         host_pubkey_hex: host_pk.to_hex(),
@@ -3349,7 +3348,7 @@ async fn e2e_d112_pr3_game_connect_daemon_coordination_tcp_udp_and_dial_guard_re
         advisory_default_port: None,
         client_addr: None,
     };
-    let session2 = connect_game_via_daemon_ipc(&client_game_sock, &req_shared_port)
+    let session2 = connect_game_via_daemon_ipc(&client_ipc_sock, &req_shared_port)
         .await
         .expect("connect_game_via_daemon_ipc on shared TCP+UDP port");
     assert_eq!(
@@ -3468,7 +3467,7 @@ async fn e2e_d112_pr3_game_connect_daemon_coordination_tcp_udp_and_dial_guard_re
             assert_eq!(&reply, b"cli-sigkill");
         }
 
-        // SIGKILL the child process -> daemon must detect EOF on game.sock immediately and clean up!
+        // SIGKILL the child process -> daemon must detect EOF on ipc.sock immediately and clean up!
         child.kill().await.expect("SIGKILL hogman game connect");
         let _ = child.wait().await;
         assert!(
@@ -3487,8 +3486,8 @@ async fn e2e_d112_pr3_game_connect_daemon_coordination_tcp_udp_and_dial_guard_re
     }
 
     // 8. Phase D: Daemon shutdown while a game tunnel is active cancels the task, sends a close
-    //    notice, releases DialGuard ports, and unlinks `game.sock`.
-    let mut session3 = connect_game_via_daemon_ipc(&client_game_sock, &req_ephemeral)
+    //    notice, releases DialGuard ports, and unlinks `ipc.sock`.
+    let mut session3 = connect_game_via_daemon_ipc(&client_ipc_sock, &req_ephemeral)
         .await
         .expect("connect_game_via_daemon_ipc before daemon shutdown");
     let s3_tcp = session3.local_tcp_addr().unwrap();
@@ -3500,7 +3499,7 @@ async fn e2e_d112_pr3_game_connect_daemon_coordination_tcp_udp_and_dial_guard_re
     client_daemon.shutdown().await;
     let shutdown_notice = tokio::time::timeout(Duration::from_secs(3), session3.wait_closed())
         .await
-        .expect("game.sock client must receive close notice on daemon shutdown");
+        .expect("ipc.sock client must receive close notice on daemon shutdown");
     assert!(
         shutdown_notice.is_some(),
         "expected structured close notice on daemon shutdown"
@@ -3508,8 +3507,8 @@ async fn e2e_d112_pr3_game_connect_daemon_coordination_tcp_udp_and_dial_guard_re
     assert!(!dial_guard_handle.is_forbidden_loopback_port(s3_tcp.port()));
     assert!(!dial_guard_handle.is_forbidden_loopback_port(s3_udp.port()));
     assert!(
-        !client_game_sock.exists(),
-        "daemon shutdown must unlink game.sock cleanly"
+        !client_ipc_sock.exists(),
+        "daemon shutdown must unlink ipc.sock cleanly"
     );
     host_daemon.shutdown().await;
     cancel_game_be.cancel();
@@ -3520,8 +3519,7 @@ async fn e2e_d112_pr3_game_connect_daemon_coordination_tcp_udp_and_dial_guard_re
 #[tokio::test]
 async fn e2e_d112_pr3_game_connect_teardown_on_host_demotion_and_pen_revocation() {
     use hogman_cli::daemon::{
-        GameConnectIpcRequest, GameProtocolIpc, connect_game_via_daemon_ipc,
-        default_game_socket_path,
+        DaemonIpcRequest, GameProtocolIpc, connect_game_via_daemon_ipc, default_ipc_socket_path,
     };
 
     let tmp = TempDirGuard::new("g3b");
@@ -3663,16 +3661,16 @@ async fn e2e_d112_pr3_game_connect_teardown_on_host_demotion_and_pen_revocation(
     let srv_ep_addr = srv_daemon.pen_local_addr(&gid).await.unwrap();
     let srv_pk = hogman_dag::Ed25519PublicKey(srv_ep_addr.peer_id);
 
-    let client_game_sock = default_game_socket_path(&client_dir);
+    let client_ipc_sock = default_ipc_socket_path(&client_dir);
     let mut cli_cfg = DaemonConfig::new(client_dir.clone());
-    cli_cfg.game_socket_path = Some(client_game_sock.clone());
+    cli_cfg.ipc_socket_path = Some(client_ipc_sock.clone());
     cli_cfg.allow_insecure_http = true;
     cli_cfg.allow_relay_disabled = true;
     cli_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
     let client_daemon = DaemonRuntime::start(cli_cfg).await.unwrap();
 
     // --- Subcase A: Remote host demotion (`SetDeviceHost(false)`) ---
-    let req_srv = GameConnectIpcRequest {
+    let req_srv = DaemonIpcRequest::GameConnect {
         group_id_hex: gid.to_hex(),
         share_fqdn: format!("arena--revgame.{TEST_APEX}"),
         host_pubkey_hex: srv_pk.to_hex(),
@@ -3683,7 +3681,7 @@ async fn e2e_d112_pr3_game_connect_teardown_on_host_demotion_and_pen_revocation(
         advisory_default_port: None,
         client_addr: None,
     };
-    let mut sess_srv = connect_game_via_daemon_ipc(&client_game_sock, &req_srv)
+    let mut sess_srv = connect_game_via_daemon_ipc(&client_ipc_sock, &req_srv)
         .await
         .expect("connect to remote server game share");
     let srv_tcp = sess_srv.local_tcp_addr().unwrap();
@@ -3730,7 +3728,7 @@ async fn e2e_d112_pr3_game_connect_teardown_on_host_demotion_and_pen_revocation(
 
     let close_reason = tokio::time::timeout(Duration::from_secs(3), sess_srv.wait_closed())
         .await
-        .expect("game.sock client must see close event promptly after host demotion");
+        .expect("ipc.sock client must see close event promptly after host demotion");
     assert!(
         close_reason.is_some(),
         "expected structured close notice on host demotion"
@@ -3750,16 +3748,16 @@ async fn e2e_d112_pr3_game_connect_teardown_on_host_demotion_and_pen_revocation(
     assert!(TcpStream::connect(srv_tcp).await.is_err());
 
     // Subsequent dial to the demoted host MUST fail closed!
-    let redial_err = connect_game_via_daemon_ipc(&client_game_sock, &req_srv)
+    let redial_err = connect_game_via_daemon_ipc(&client_ipc_sock, &req_srv)
         .await
-        .expect_err("demoted host must fail closed on game.sock");
+        .expect_err("demoted host must fail closed on ipc.sock");
     assert!(
         redial_err.to_string().contains("not an active server"),
         "unexpected redial error: {redial_err:#}"
     );
 
     // --- Subcase B: Pen teardown via RevokeDevice (`hogman kick`) ---
-    let req_owner = GameConnectIpcRequest {
+    let req_owner = DaemonIpcRequest::GameConnect {
         group_id_hex: gid.to_hex(),
         share_fqdn: format!("lobby--revgame.{TEST_APEX}"),
         host_pubkey_hex: owner_pk.to_hex(),
@@ -3770,7 +3768,7 @@ async fn e2e_d112_pr3_game_connect_teardown_on_host_demotion_and_pen_revocation(
         advisory_default_port: None,
         client_addr: None,
     };
-    let mut sess_owner = connect_game_via_daemon_ipc(&client_game_sock, &req_owner)
+    let mut sess_owner = connect_game_via_daemon_ipc(&client_ipc_sock, &req_owner)
         .await
         .expect("connect to owner game share");
     let own_tcp = sess_owner.local_tcp_addr().unwrap();
@@ -3819,7 +3817,7 @@ async fn e2e_d112_pr3_game_connect_teardown_on_host_demotion_and_pen_revocation(
 
     let pen_close_reason = tokio::time::timeout(Duration::from_secs(3), sess_owner.wait_closed())
         .await
-        .expect("game.sock client must see close event promptly on pen teardown");
+        .expect("ipc.sock client must see close event promptly on pen teardown");
     assert!(
         pen_close_reason.is_some(),
         "expected structured close notice on pen revocation/teardown"
@@ -3850,9 +3848,9 @@ async fn e2e_d112_pr3_game_connect_teardown_on_host_demotion_and_pen_revocation(
 #[tokio::test]
 async fn e2e_d112_pr3_game_connect_fail_closed_security_invariants() {
     use hogman_cli::daemon::{
-        GameConnectIpcRequest, GameConnectIpcResponse, GameProtocolIpc,
-        MAX_CONCURRENT_DAEMON_GAME_TUNNELS, MAX_GAME_IPC_REQUEST_BYTES,
-        connect_game_via_daemon_ipc, default_game_socket_path,
+        DaemonIpcRequest, DaemonIpcResponse, GameProtocolIpc,
+        MAX_CONCURRENT_DAEMON_STREAM_LISTENERS, MAX_IPC_REQUEST_BYTES,
+        connect_game_via_daemon_ipc, connect_stream_listen_via_daemon_ipc, default_ipc_socket_path,
     };
     use hogman_cli::native_host::NativeHostSnapshot;
 
@@ -3928,36 +3926,36 @@ async fn e2e_d112_pr3_game_connect_fail_closed_security_invariants() {
     .await;
     let mc_fqdn = format!("craft--secgame.{TEST_APEX}");
 
-    // 1. Start host daemon with BOTH `daemon.sock` AND a custom `game_socket_path` outside
-    //    `host_dir` so we can verify custom `game_socket_path` enters DialGuard AND test all
+    // 1. Start host daemon with BOTH `daemon.sock` AND a custom `ipc_socket_path` outside
+    //    `host_dir` so we can verify custom `ipc_socket_path` enters DialGuard AND test all
     //    server-side fail-closed checks + read-only `daemon.sock` (`G8`).
     let host_daemon_sock = host_dir.join("daemon.sock");
-    let custom_game_sock = custom_sock_dir.join("game.sock");
+    let custom_ipc_sock = custom_sock_dir.join("ipc.sock");
     let mut host_cfg = DaemonConfig::new(host_dir.clone());
     host_cfg.socket_path = Some(host_daemon_sock.clone());
-    host_cfg.game_socket_path = Some(custom_game_sock.clone());
+    host_cfg.ipc_socket_path = Some(custom_ipc_sock.clone());
     host_cfg.allow_insecure_http = true;
     host_cfg.allow_relay_disabled = true;
     host_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
     let host_daemon = DaemonRuntime::start(host_cfg)
         .await
-        .expect("start host daemon with custom game.sock");
+        .expect("start host daemon with custom ipc.sock");
     let host_ep_addr = host_daemon.pen_local_addr(&gid).await.unwrap();
     let host_pk = hogman_dag::Ed25519PublicKey(host_ep_addr.peer_id);
 
-    // Custom `game_socket_path` outside `state_dir` MUST be in DialGuard's forbidden prefixes!
+    // Custom `ipc_socket_path` outside `state_dir` MUST be in DialGuard's forbidden prefixes!
     assert!(
         matches!(
             host_daemon
                 .dial_guard()
-                .check_unix_socket_path(&custom_game_sock),
+                .check_unix_socket_path(&custom_ipc_sock),
             Err(HostdError::Ssrf(_))
         ),
-        "custom game_socket_path outside state_dir must be added to DialGuard forbidden_unix_prefixes"
+        "custom ipc_socket_path outside state_dir must be added to DialGuard forbidden_unix_prefixes"
     );
 
     // 1a. Self-dial rejected fail-closed!
-    let self_dial_req = GameConnectIpcRequest {
+    let self_dial_req = DaemonIpcRequest::GameConnect {
         group_id_hex: gid.to_hex(),
         share_fqdn: mc_fqdn.clone(),
         host_pubkey_hex: host_pk.to_hex(),
@@ -3968,16 +3966,16 @@ async fn e2e_d112_pr3_game_connect_fail_closed_security_invariants() {
         advisory_default_port: None,
         client_addr: None,
     };
-    let self_err = connect_game_via_daemon_ipc(&custom_game_sock, &self_dial_req)
+    let self_err = connect_game_via_daemon_ipc(&custom_ipc_sock, &self_dial_req)
         .await
-        .expect_err("self-dial must be rejected on game.sock");
+        .expect_err("self-dial must be rejected on ipc.sock");
     assert!(
         self_err.to_string().contains("hosted locally"),
         "unexpected self-dial error: {self_err:#}"
     );
 
     // 1b. Non-loopback client_addr rejected fail-closed!
-    let non_loopback_req = GameConnectIpcRequest {
+    let non_loopback_req = DaemonIpcRequest::GameConnect {
         group_id_hex: gid.to_hex(),
         share_fqdn: mc_fqdn.clone(),
         host_pubkey_hex: peer_pk.to_hex(),
@@ -3988,7 +3986,7 @@ async fn e2e_d112_pr3_game_connect_fail_closed_security_invariants() {
         advisory_default_port: None,
         client_addr: Some("10.0.0.9:55555".parse().unwrap()),
     };
-    let nl_err = connect_game_via_daemon_ipc(&custom_game_sock, &non_loopback_req)
+    let nl_err = connect_game_via_daemon_ipc(&custom_ipc_sock, &non_loopback_req)
         .await
         .expect_err("non-loopback client_addr must be rejected");
     assert!(
@@ -3997,7 +3995,7 @@ async fn e2e_d112_pr3_game_connect_fail_closed_security_invariants() {
     );
 
     // 1c. Inactive personal device (`is_host=false`) AND unknown host rejected fail-closed!
-    let inactive_host_req = GameConnectIpcRequest {
+    let inactive_host_req = DaemonIpcRequest::GameConnect {
         group_id_hex: gid.to_hex(),
         share_fqdn: mc_fqdn.clone(),
         host_pubkey_hex: peer_pk.to_hex(),
@@ -4008,9 +4006,9 @@ async fn e2e_d112_pr3_game_connect_fail_closed_security_invariants() {
         advisory_default_port: None,
         client_addr: None,
     };
-    let inactive_err = connect_game_via_daemon_ipc(&custom_game_sock, &inactive_host_req)
+    let inactive_err = connect_game_via_daemon_ipc(&custom_ipc_sock, &inactive_host_req)
         .await
-        .expect_err("is_host=false device must be rejected on game.sock");
+        .expect_err("is_host=false device must be rejected on ipc.sock");
     assert!(
         inactive_err.to_string().contains("not an active server"),
         "unexpected inactive host error: {inactive_err:#}"
@@ -4019,24 +4017,31 @@ async fn e2e_d112_pr3_game_connect_fail_closed_security_invariants() {
     let unknown_pk = hogman_dag::Ed25519SecretKey::generate()
         .unwrap()
         .public_key();
-    let unknown_host_req = GameConnectIpcRequest {
+    let unknown_host_req = DaemonIpcRequest::GameConnect {
+        group_id_hex: gid.to_hex(),
+        share_fqdn: mc_fqdn.clone(),
         host_pubkey_hex: unknown_pk.to_hex(),
-        ..inactive_host_req.clone()
+        direct_addrs: Vec::new(),
+        protocol: GameProtocolIpc::Tcp,
+        local_tcp_port: 0,
+        local_udp_port: 0,
+        advisory_default_port: None,
+        client_addr: None,
     };
     assert!(
-        connect_game_via_daemon_ipc(&custom_game_sock, &unknown_host_req)
+        connect_game_via_daemon_ipc(&custom_ipc_sock, &unknown_host_req)
             .await
             .is_err(),
-        "unknown host pubkey must be rejected on game.sock"
+        "unknown host pubkey must be rejected on ipc.sock"
     );
 
-    // 1d. Oversize (> 4096 bytes) request rejected fail-closed!
+    // 1d. Oversize (> MAX_IPC_REQUEST_BYTES) request rejected fail-closed!
     {
         use tokio::io::{AsyncBufReadExt, BufReader};
-        let mut raw = tokio::net::UnixStream::connect(&custom_game_sock)
+        let mut raw = tokio::net::UnixStream::connect(&custom_ipc_sock)
             .await
-            .expect("connect raw game.sock");
-        let mut huge = vec![b'x'; MAX_GAME_IPC_REQUEST_BYTES + 256];
+            .expect("connect raw ipc.sock");
+        let mut huge = vec![b'x'; MAX_IPC_REQUEST_BYTES + 256];
         huge.push(b'\n');
         let _ = raw.write_all(&huge).await;
         let _ = raw.flush().await;
@@ -4047,64 +4052,79 @@ async fn e2e_d112_pr3_game_connect_fail_closed_security_invariants() {
             .await
             .expect("oversize read timeout")
             .expect("oversize read");
-        let resp: GameConnectIpcResponse = serde_json::from_str(&resp_line)
+        let resp: DaemonIpcResponse = serde_json::from_str(&resp_line)
             .unwrap_or_else(|e| panic!("invalid JSON response {resp_line:?}: {e}"));
         assert!(!resp.ok);
         assert!(
             resp.error
                 .as_deref()
-                .is_some_and(|m| m.contains(&MAX_GAME_IPC_REQUEST_BYTES.to_string())),
+                .is_some_and(|m| m.contains(&MAX_IPC_REQUEST_BYTES.to_string())),
             "unexpected oversize error: {:?}",
             resp.error
         );
     }
 
-    // 1e. MAX_CONCURRENT_DAEMON_GAME_TUNNELS (16) semaphore cap enforcement!
+    // 1e. Partitioned concurrency pools: saturating `stream_listen` (16 permits) rejects the
+    //     17th `stream_listen` while NEVER starving `game_connect`!
     {
-        let mut held_streams = Vec::with_capacity(MAX_CONCURRENT_DAEMON_GAME_TUNNELS);
-        for _ in 0..MAX_CONCURRENT_DAEMON_GAME_TUNNELS {
-            let mut s = tokio::net::UnixStream::connect(&custom_game_sock)
+        let mut held_listeners = Vec::with_capacity(MAX_CONCURRENT_DAEMON_STREAM_LISTENERS);
+        for i in 0..MAX_CONCURRENT_DAEMON_STREAM_LISTENERS {
+            let req = DaemonIpcRequest::StreamListen {
+                group_id_hex: gid.to_hex(),
+                service: format!("svc-{i:02}"),
+                target_tcp: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, be_port))),
+                target_unix: None,
+                allowed_peer_ids_hex: vec![peer_pk.to_hex()],
+                allow_sensitive_port: false,
+                allow_relay: false,
+            };
+            let sess = connect_stream_listen_via_daemon_ipc(&custom_ipc_sock, &req)
                 .await
-                .expect("connect saturation slot");
-            // Send 1 partial byte (no newline) so the server enters read_bounded_line holding
-            // the semaphore permit deterministically.
-            s.write_all(b"{").await.unwrap();
-            s.flush().await.unwrap();
-            held_streams.push(s);
+                .unwrap_or_else(|e| panic!("stream_listen slot {i} should succeed: {e:#}"));
+            held_listeners.push(sess);
         }
 
-        // Wait briefly for the accept loop to acquire all 16 permits.
-        tokio::time::sleep(Duration::from_millis(100)).await;
-
-        let mut overflow = tokio::net::UnixStream::connect(&custom_game_sock)
+        // 17th `stream_listen` MUST fail closed due to `stream_listen` pool saturation (16).
+        let overflow_req = DaemonIpcRequest::StreamListen {
+            group_id_hex: gid.to_hex(),
+            service: "svc-overflow".to_owned(),
+            target_tcp: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, be_port))),
+            target_unix: None,
+            allowed_peer_ids_hex: vec![peer_pk.to_hex()],
+            allow_sensitive_port: false,
+            allow_relay: false,
+        };
+        let overflow_err = connect_stream_listen_via_daemon_ipc(&custom_ipc_sock, &overflow_req)
             .await
-            .expect("connect 17th slot");
-        let mut resp_buf = Vec::new();
-        tokio::time::timeout(Duration::from_secs(2), overflow.read_to_end(&mut resp_buf))
-            .await
-            .expect("saturation response timeout")
-            .expect("saturation response read");
-        let resp: GameConnectIpcResponse = serde_json::from_slice(&resp_buf)
-            .unwrap_or_else(|e| panic!("invalid saturation JSON {resp_buf:?}: {e}"));
-        assert!(!resp.ok);
+            .expect_err("17th stream_listen must be rejected when pool is saturated");
         assert_eq!(
-            resp.error.as_deref(),
-            Some("maximum concurrent daemon game tunnels reached (16)")
+            overflow_err.to_string(),
+            "maximum concurrent daemon stream listeners reached (16)"
         );
 
-        // Release all 16 held streams -> semaphore recovers cleanly.
-        drop(held_streams);
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        let post_err = connect_game_via_daemon_ipc(&custom_game_sock, &self_dial_req)
+        // Meanwhile `game_connect` pool is partitioned and NOT starved by saturated `stream_listen`!
+        let game_err = connect_game_via_daemon_ipc(&custom_ipc_sock, &self_dial_req)
             .await
-            .expect_err("self-dial should now be processed instead of saturated");
+            .expect_err("self-dial should be processed normally, not saturated");
         assert!(
-            post_err.to_string().contains("hosted locally"),
-            "after releasing permits, server must accept again (got: {post_err:#})"
+            game_err.to_string().contains("hosted locally"),
+            "saturated stream_listen pool must not starve game_connect (got: {game_err:#})"
+        );
+
+        // Release all 16 listeners -> `stream_listen` pool recovers cleanly!
+        drop(held_listeners);
+        assert!(
+            wait_until(Duration::from_secs(3), || async {
+                connect_stream_listen_via_daemon_ipc(&custom_ipc_sock, &overflow_req)
+                    .await
+                    .is_ok()
+            })
+            .await,
+            "after dropping all 16 listeners, stream_listen pool must accept again"
         );
     }
 
-    // 1f. `daemon.sock` remains 100% read-only (`G8`): sending a GameConnectIpcRequest to
+    // 1f. `daemon.sock` remains 100% read-only (`G8`): sending a DaemonIpcRequest to
     //     `daemon.sock` returns ONLY the read-only NativeHostSnapshot and mutates nothing!
     {
         let mut ds = tokio::net::UnixStream::connect(&host_daemon_sock)
@@ -4133,19 +4153,19 @@ async fn e2e_d112_pr3_game_connect_fail_closed_security_invariants() {
     }
 
     // 2. Peer daemon running WITH `daemon.lock` held (`is_daemon_lock_held == true`) and NO
-    //    `game.sock`: running the real `hogman game connect` CLI MUST fail closed WITHOUT
+    //    `ipc.sock`: running the real `hogman game connect` CLI MUST fail closed WITHOUT
     //    opening a second ManagedPenEndpoint!
     let mut peer_cfg = DaemonConfig::new(peer_dir.clone());
     peer_cfg.socket_path = Some(peer_dir.join("daemon.sock"));
-    peer_cfg.game_socket_path = None;
+    peer_cfg.ipc_socket_path = None;
     peer_cfg.allow_insecure_http = true;
     peer_cfg.allow_relay_disabled = true;
     peer_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
     let peer_daemon = DaemonRuntime::start(peer_cfg)
         .await
-        .expect("start peer daemon without game.sock");
+        .expect("start peer daemon without ipc.sock");
     assert!(is_daemon_lock_held(&peer_dir));
-    assert!(!default_game_socket_path(&peer_dir).exists());
+    assert!(!default_ipc_socket_path(&peer_dir).exists());
 
     let peer_ep_before = peer_daemon.pen_local_addr(&gid).await.unwrap();
     let peer_sockets_before = peer_daemon.pen_bound_sockets(&gid).await.unwrap();
@@ -4167,11 +4187,11 @@ async fn e2e_d112_pr3_game_connect_fail_closed_security_invariants() {
     .await;
     assert!(
         !ok,
-        "hogman game connect MUST fail closed when daemon.lock is held and game.sock is missing"
+        "hogman game connect MUST fail closed when daemon.lock is held and ipc.sock is missing"
     );
     assert!(
-        stderr.contains("game.sock") && stderr.contains("refusing to bind a conflicting second"),
-        "expected fail-closed game.sock refusal, got stderr:\n{stderr}"
+        stderr.contains("ipc.sock") && stderr.contains("refusing to bind a conflicting second"),
+        "expected fail-closed ipc.sock refusal, got stderr:\n{stderr}"
     );
     assert_eq!(
         peer_daemon.pen_local_addr(&gid).await,
@@ -4183,7 +4203,7 @@ async fn e2e_d112_pr3_game_connect_fail_closed_security_invariants() {
         Some(peer_sockets_before)
     );
 
-    // 3. Symlink `game.sock` refused by BOTH DaemonRuntime::start and client helper!
+    // 3. Symlink `ipc.sock` refused by BOTH DaemonRuntime::start and client helper!
     let sym_dir = tmp.path().join("sy");
     std::fs::create_dir_all(&sym_dir).unwrap();
     {
@@ -4192,23 +4212,23 @@ async fn e2e_d112_pr3_game_connect_fail_closed_security_invariants() {
     }
     let victim = sym_dir.join("victim.txt");
     std::fs::write(&victim, b"do-not-touch").unwrap();
-    let sym_game_sock = sym_dir.join("game.sock");
-    std::os::unix::fs::symlink(&victim, &sym_game_sock).unwrap();
+    let sym_ipc_sock = sym_dir.join("ipc.sock");
+    std::os::unix::fs::symlink(&victim, &sym_ipc_sock).unwrap();
 
     let mut sym_cfg = DaemonConfig::new(sym_dir.clone());
-    sym_cfg.game_socket_path = Some(sym_game_sock.clone());
+    sym_cfg.ipc_socket_path = Some(sym_ipc_sock.clone());
     let sym_start_err = DaemonRuntime::start(sym_cfg)
         .await
-        .expect_err("DaemonRuntime::start must refuse symlink game.sock");
+        .expect_err("DaemonRuntime::start must refuse symlink ipc.sock");
     assert!(
         sym_start_err.to_string().contains("symlink"),
         "unexpected symlink daemon start error: {sym_start_err:#}"
     );
     assert_eq!(std::fs::read(&victim).unwrap(), b"do-not-touch");
 
-    let sym_cli_err = connect_game_via_daemon_ipc(&sym_game_sock, &self_dial_req)
+    let sym_cli_err = connect_game_via_daemon_ipc(&sym_ipc_sock, &self_dial_req)
         .await
-        .expect_err("connect_game_via_daemon_ipc must refuse symlink game.sock");
+        .expect_err("connect_game_via_daemon_ipc must refuse symlink ipc.sock");
     assert!(sym_cli_err.to_string().contains("symlink"));
 
     peer_daemon.shutdown().await;
@@ -4223,13 +4243,13 @@ async fn e2e_d112_pr3_game_connect_fail_closed_security_invariants() {
 ///    `DaemonRuntime::start` fails closed naming the standalone game session (and a second
 ///    standalone `hogman game connect` also fails closed), while the active standalone tunnel
 ///    stays intact; after standalone exits, `DaemonRuntime::start` succeeds cleanly.
-/// 2. `DaemonRuntime::start` starts FIRST (holding `daemon.lock` + `game.sock`) -> subsequent
-///    `hogman game connect` observes the held lock and coordinates cleanly over `game.sock`
+/// 2. `DaemonRuntime::start` starts FIRST (holding `daemon.lock` + `ipc.sock`) -> subsequent
+///    `hogman game connect` observes the held lock and coordinates cleanly over `ipc.sock`
 ///    reusing the daemon's single `ManagedPenEndpoint` and registering `DialGuard` ports.
 #[cfg(unix)]
 #[tokio::test]
 async fn e2e_d112_pr3_game_connect_daemon_lock_mutual_exclusion_both_orders() {
-    use hogman_cli::daemon::default_game_socket_path;
+    use hogman_cli::daemon::default_ipc_socket_path;
     use tokio::io::{AsyncBufReadExt, BufReader};
 
     let tmp = TempDirGuard::new("g3d");
@@ -4299,7 +4319,7 @@ async fn e2e_d112_pr3_game_connect_daemon_lock_mutual_exclusion_both_orders() {
 
     let mut host_cfg = DaemonConfig::new(host_dir.clone());
     host_cfg.socket_path = None;
-    host_cfg.game_socket_path = None;
+    host_cfg.ipc_socket_path = None;
     host_cfg.allow_insecure_http = true;
     host_cfg.allow_relay_disabled = true;
     host_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
@@ -4311,7 +4331,7 @@ async fn e2e_d112_pr3_game_connect_daemon_lock_mutual_exclusion_both_orders() {
 
     // --- Order 1: Standalone `hogman game connect` FIRST, then `DaemonRuntime::start` ---
     assert!(!is_daemon_lock_held(&peer_dir));
-    assert!(!default_game_socket_path(&peer_dir).exists());
+    assert!(!default_ipc_socket_path(&peer_dir).exists());
 
     let mut standalone_child = Command::new(hogman_bin())
         .env("HOGMAN_STATE_DIR", &peer_dir)
@@ -4357,7 +4377,7 @@ async fn e2e_d112_pr3_game_connect_daemon_lock_mutual_exclusion_both_orders() {
     // Mid-session `hogman daemon` start MUST fail closed naming the standalone game session!
     let mut blocked_peer_cfg = DaemonConfig::new(peer_dir.clone());
     blocked_peer_cfg.socket_path = Some(peer_dir.join("daemon.sock"));
-    blocked_peer_cfg.game_socket_path = Some(default_game_socket_path(&peer_dir));
+    blocked_peer_cfg.ipc_socket_path = Some(default_ipc_socket_path(&peer_dir));
     blocked_peer_cfg.allow_insecure_http = true;
     blocked_peer_cfg.allow_relay_disabled = true;
     blocked_peer_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
@@ -4394,7 +4414,7 @@ async fn e2e_d112_pr3_game_connect_daemon_lock_mutual_exclusion_both_orders() {
         "second standalone hogman game connect must fail closed while first holds daemon.lock"
     );
     assert!(
-        stderr2.contains("game.sock") && stderr2.contains("refusing to bind a conflicting second"),
+        stderr2.contains("ipc.sock") && stderr2.contains("refusing to bind a conflicting second"),
         "expected fail-closed refusal for second standalone session, got stderr:\n{stderr2}"
     );
 
@@ -4434,10 +4454,10 @@ async fn e2e_d112_pr3_game_connect_daemon_lock_mutual_exclusion_both_orders() {
         "daemon.lock must be released once standalone game connect exits"
     );
 
-    // --- Order 2: `DaemonRuntime::start` FIRST, then `hogman game connect` coordinates via game.sock ---
+    // --- Order 2: `DaemonRuntime::start` FIRST, then `hogman game connect` coordinates via ipc.sock ---
     let mut peer_cfg = DaemonConfig::new(peer_dir.clone());
     peer_cfg.socket_path = Some(peer_dir.join("daemon.sock"));
-    peer_cfg.game_socket_path = Some(default_game_socket_path(&peer_dir));
+    peer_cfg.ipc_socket_path = Some(default_ipc_socket_path(&peer_dir));
     peer_cfg.allow_insecure_http = true;
     peer_cfg.allow_relay_disabled = true;
     peer_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];

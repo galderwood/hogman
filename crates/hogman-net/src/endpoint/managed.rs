@@ -245,6 +245,7 @@ impl ManagedPenEndpoint {
             .clear_address_lookup()
             .relay_mode(relay_mode)
             .min_relay_protocol_version(RelayProtocolVersion::V3)
+            .transport_config(crate::stream::endpoint_default_transport_config())
             .ca_tls_config(ca_tls)
             .net_report_config(net_report)
             .portmapper_config(portmapper)

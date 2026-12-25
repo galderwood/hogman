@@ -806,16 +806,12 @@ async fn g1_g2_g6_g7_embedded_hostd_end_to_end_self_dial_fail_closed_and_keep_en
     assert!(server.pid_file_path().is_none());
     assert_eq!(server.available_inbound_connection_permits(), 1);
     assert_eq!(server.http_proxy().max_h2_concurrent_streams(), 64);
-    assert_eq!(
-        endpoint.alpns(),
-        vec![
-            ALPN_WEB.to_vec(),
-            ALPN_GAME.to_vec(),
-            ALPN_REVOCATION_PUSH.to_vec(),
-        ]
+    assert!(
+        endpoint.alpns().is_empty(),
+        "0 shares and 0 stream listeners must leave endpoint ALPNs empty"
     );
 
-    // Atomically install share route via set_shares_from_configs.
+    // Atomically install share route via set_shares_from_configs -> enables hosting ALPNs.
     let share_count = server
         .set_shares_from_configs(vec![ShareConfig {
             fqdn: fqdn.to_owned(),
@@ -829,6 +825,14 @@ async fn g1_g2_g6_g7_embedded_hostd_end_to_end_self_dial_fail_closed_and_keep_en
         }])
         .unwrap();
     assert_eq!(share_count, 1);
+    assert_eq!(
+        endpoint.alpns(),
+        vec![
+            ALPN_WEB.to_vec(),
+            ALPN_GAME.to_vec(),
+            ALPN_REVOCATION_PUSH.to_vec(),
+        ]
+    );
 
     let run_cancel = CancellationToken::new();
     let run_server = Arc::clone(&server);
@@ -1078,13 +1082,9 @@ async fn g1_g2_g6_g7_embedded_hostd_end_to_end_self_dial_fail_closed_and_keep_en
         HostdServer::start_embedded(config, updated_state, Arc::clone(&cert_resolver_2), opts2)
             .await
             .expect("second embedded HostdServer must start on surviving shared endpoint");
-    assert_eq!(
-        endpoint.alpns(),
-        vec![
-            ALPN_WEB.to_vec(),
-            ALPN_GAME.to_vec(),
-            ALPN_REVOCATION_PUSH.to_vec(),
-        ]
+    assert!(
+        endpoint.alpns().is_empty(),
+        "0 shares and 0 stream listeners must leave endpoint ALPNs empty on restart"
     );
     server2
         .set_shares_from_configs(vec![ShareConfig {
@@ -1098,6 +1098,14 @@ async fn g1_g2_g6_g7_embedded_hostd_end_to_end_self_dial_fail_closed_and_keep_en
             set_cookie_guard: SetCookieGuardMode::Strip,
         }])
         .unwrap();
+    assert_eq!(
+        endpoint.alpns(),
+        vec![
+            ALPN_WEB.to_vec(),
+            ALPN_GAME.to_vec(),
+            ALPN_REVOCATION_PUSH.to_vec(),
+        ]
+    );
 
     let cancel2 = CancellationToken::new();
     let srv2_run = Arc::clone(&server2);

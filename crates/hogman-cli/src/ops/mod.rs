@@ -76,6 +76,7 @@ pub use membership::{
     prepare_kick_targets_with_owner_info,
 };
 pub(crate) use pen_lifecycle::ensure_not_pen_owner_for_leave;
+pub(crate) use server::device_name_matches_query;
 pub use pen_lifecycle::{
     ActiveSubscriptionBlocked, CancelDeleteOutcome, LeavePenOutcome, PenDeleteOutcome,
     PenDeleteSummary, execute_leave_pen, execute_pen_cancel_delete, execute_pen_delete,

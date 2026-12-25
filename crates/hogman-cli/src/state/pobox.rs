@@ -1854,10 +1854,10 @@ mod tests {
         let loaded = list_sent_dm_entries(&store, &gid).unwrap();
         assert_eq!(loaded, vec![first]);
 
-        let path = sent_dms_path(&dir, &gid);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            let path = sent_dms_path(&dir, &gid);
             let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }

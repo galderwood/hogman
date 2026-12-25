@@ -4003,6 +4003,7 @@ async fn e2e_d112_pr3_game_connect_fail_closed_security_invariants() {
 
     // 1d. Oversize (> 4096 bytes) request rejected fail-closed!
     {
+        use tokio::io::{AsyncBufReadExt, BufReader};
         let mut raw = tokio::net::UnixStream::connect(&custom_game_sock)
             .await
             .expect("connect raw game.sock");
@@ -4010,13 +4011,15 @@ async fn e2e_d112_pr3_game_connect_fail_closed_security_invariants() {
         huge.push(b'\n');
         let _ = raw.write_all(&huge).await;
         let _ = raw.flush().await;
-        let mut resp_buf = Vec::new();
-        tokio::time::timeout(Duration::from_secs(2), raw.read_to_end(&mut resp_buf))
+        let _ = raw.shutdown().await;
+        let mut reader = BufReader::new(raw);
+        let mut resp_line = String::new();
+        tokio::time::timeout(Duration::from_secs(2), reader.read_line(&mut resp_line))
             .await
             .expect("oversize read timeout")
             .expect("oversize read");
-        let resp: GameConnectIpcResponse = serde_json::from_slice(&resp_buf)
-            .unwrap_or_else(|e| panic!("invalid JSON response {resp_buf:?}: {e}"));
+        let resp: GameConnectIpcResponse = serde_json::from_str(&resp_line)
+            .unwrap_or_else(|e| panic!("invalid JSON response {resp_line:?}: {e}"));
         assert!(!resp.ok);
         assert!(
             resp.error
@@ -4081,11 +4084,19 @@ async fn e2e_d112_pr3_game_connect_fail_closed_security_invariants() {
         let mut line = serde_json::to_vec(&self_dial_req).unwrap();
         line.push(b'\n');
         let _ = ds.write_all(&line).await;
+        let _ = ds.shutdown().await;
         let mut snap_bytes = Vec::new();
-        tokio::time::timeout(Duration::from_secs(2), ds.read_to_end(&mut snap_bytes))
+        match tokio::time::timeout(Duration::from_secs(2), ds.read_to_end(&mut snap_bytes))
             .await
             .expect("daemon.sock read timeout")
-            .expect("daemon.sock read");
+        {
+            Ok(_) => {}
+            // On Linux, a write-only Unix server closing with unsolicited unread bytes in its
+            // receive queue may deliver ECONNRESET after the complete snapshot payload is read.
+            Err(err)
+                if err.kind() == std::io::ErrorKind::ConnectionReset && !snap_bytes.is_empty() => {}
+            Err(err) => panic!("daemon.sock read failed: {err:?}"),
+        }
         let snap: NativeHostSnapshot =
             serde_json::from_slice(&snap_bytes).expect("daemon.sock emits read-only snapshot");
         assert!(snap.ok);

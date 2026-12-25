@@ -17,6 +17,7 @@ mod server;
 mod service;
 pub(crate) mod share;
 mod status;
+mod stream;
 pub(crate) mod style;
 mod sync;
 mod terminal;
@@ -64,6 +65,7 @@ pub use status::{
     DeviceStatusView, MemberStatusView, PenStatusView, PendingNoticeStatusView, StatusReport,
     build_status_report, render_status_plain,
 };
+pub use stream::{ResolvedStreamPeer, StreamEndpointArg, parse_stream_endpoint_arg, resolve_stream_peer_arg};
 pub use style::{WRAP_WIDTH, stderr_color};
 pub use sync::execute_sync_with_io;
 pub use terminal::{
@@ -459,6 +461,33 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
         }
         Commands::Hostd { action } => share::run_hostd(&ctx, action),
         Commands::Game { action } => Box::pin(runtime::run_game(&ctx, action)).await,
+        Commands::Listen {
+            pen,
+            service,
+            target,
+            allow_peers,
+            allow_sensitive_port,
+            allow_relay,
+        } => {
+            Box::pin(stream::run_listen(
+                &ctx,
+                pen,
+                service,
+                target,
+                allow_peers,
+                allow_sensitive_port,
+                allow_relay,
+            ))
+            .await
+        }
+        Commands::Dial {
+            pen,
+            service,
+            peer,
+            bind,
+            http,
+            allow_relay,
+        } => Box::pin(stream::run_dial(&ctx, pen, service, peer, bind, http, allow_relay)).await,
         Commands::Recover {
             pen,
             keep_devices,

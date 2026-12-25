@@ -426,6 +426,57 @@ pub enum Commands {
         action: GameCommand,
     },
 
+    /// Expose a local loopback TCP port or Unix socket over direct-first `ALPN_STREAM`.
+    Listen {
+        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
+        pen: Option<String>,
+
+        /// Service slug (`3..=32` lowercase ASCII `[a-z0-9-]`, no leading/trailing `-`).
+        service: String,
+
+        /// Local target to expose (`127.0.0.1:<port>`, `[::1]:<port>`, or `/path/to.sock`).
+        target: String,
+
+        /// Allowed remote peer(s): 64-hex `peer_id` or `@handle/device` (required, repeatable).
+        #[arg(long = "allow-peer", required = true, value_name = "PEER")]
+        allow_peers: Vec<String>,
+
+        /// Explicitly allow exposing a privileged or D-92 sensitive port (e.g. 22, 5432, 6379).
+        #[arg(long)]
+        allow_sensitive_port: bool,
+
+        /// Explicitly permit fallback through `hogman-relay` (default: direct P2P only).
+        #[arg(long, hide = true)]
+        allow_relay: bool,
+    },
+
+    /// Dial a remote peer's `ALPN_STREAM` service (stdio pipe or hardened local forwarder).
+    Dial {
+        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
+        pen: Option<String>,
+
+        /// Remote service slug (`3..=32` lowercase ASCII `[a-z0-9-]`).
+        service: String,
+
+        /// Remote host peer: 64-hex `peer_id` or `@handle/device`.
+        #[arg(long, value_name = "PEER")]
+        peer: String,
+
+        /// Bind a hardened local forwarder (`127.0.0.1:0`, `127.0.0.1:<port>`, `[::1]:<port>`, or `/path/to.sock`) instead of bridging stdio.
+        #[arg(long, value_name = "ADDR_OR_SOCK")]
+        bind: Option<String>,
+
+        /// Allow validated HTTP/1.1 requests on a loopback TCP `--bind` (requires Host match, no Origin, Sec-Fetch-Site absent or `none`).
+        #[arg(long, hide = true)]
+        http: bool,
+
+        /// Explicitly permit connecting through `hogman-relay` (default: direct P2P only).
+        #[arg(long, hide = true)]
+        allow_relay: bool,
+    },
+
     /// Recover pen ownership forward-only using a 24-word BIP-39 offline recovery phrase (read from stdin).
     ///
     /// By default, revokes every active Layer-0 device except this local device (when active)

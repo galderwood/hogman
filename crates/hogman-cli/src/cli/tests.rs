@@ -3332,6 +3332,7 @@ fn status_render_aligns_rows_dims_metadata_formats_delete_time_and_wraps_notices
                     devices: vec![DeviceStatusView {
                         device_name: "laptop".to_owned(),
                         fingerprint: "AAAA-BBBB".to_owned(),
+                        peer_id: "aa".repeat(32),
                         role: "personal",
                         is_this_device: true,
                         share_count: None,
@@ -3343,6 +3344,7 @@ fn status_render_aligns_rows_dims_metadata_formats_delete_time_and_wraps_notices
                         DeviceStatusView {
                             device_name: "home-server".to_owned(),
                             fingerprint: "CCCC-DDDD".to_owned(),
+                            peer_id: "cc".repeat(32),
                             role: "SERVER",
                             is_this_device: false,
                             share_count: Some(1),
@@ -3350,6 +3352,7 @@ fn status_render_aligns_rows_dims_metadata_formats_delete_time_and_wraps_notices
                         DeviceStatusView {
                             device_name: "nas".to_owned(),
                             fingerprint: "EEEE-FFFF".to_owned(),
+                            peer_id: "ee".repeat(32),
                             role: "SERVER",
                             is_this_device: false,
                             share_count: Some(3),

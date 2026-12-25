@@ -180,7 +180,7 @@ pub struct EmbeddedHostdOptions {
     /// `config.host_secret_key_hex` must be empty and `config.host_secret_key_file` must be `None`.
     pub host_secret_key: Option<Ed25519SecretKey>,
     /// Optional caller-owned [`StreamHostRegistry`] shared with the unified daemon's
-    /// `game.sock` tunnel manager so `ALPN_STREAM` listeners can be registered before or
+    /// `ipc.sock` tunnel manager so `ALPN_STREAM` listeners can be registered before or
     /// after `HostdServer::start_embedded`. When `None`, a fresh empty registry is created.
     pub stream_registry: Option<Arc<StreamHostRegistry>>,
 }

@@ -17,6 +17,7 @@ use url::Url;
 use zeroize::Zeroizing;
 
 use hogman_dag::{AuthorityState, Ed25519SecretKey, GroupId, derive_pen_transport_key};
+use hogman_hostd::stream_host::StreamHostRegistry;
 use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
 use hogman_net::transport::PenTransport;
 
@@ -661,6 +662,7 @@ impl DaemonInner {
             head_seq,
             allowed_relays: rec.allowed_relay_urls.clone(),
             self_dial_slot,
+            stream_registry: StreamHostRegistry::new(),
             embedded_host: None,
             registered_endpoint_ports,
             registered_proxy_port,
@@ -1140,6 +1142,7 @@ impl DaemonInner {
             sync_task.abort();
         }
         running.self_dial_slot.store(Arc::new(None));
+        running.stream_registry.cancel_all();
         if let Some(embedded_host) = running.embedded_host.take() {
             stop_embedded_host(embedded_host, &running.self_dial_slot, &running.endpoint).await;
         }

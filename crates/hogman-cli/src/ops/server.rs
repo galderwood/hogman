@@ -93,7 +93,7 @@ pub struct ServerDisableOutcome {
     pub registry_synced: bool,
 }
 
-fn device_name_matches_query(stored_name: &str, query: &str) -> bool {
+pub(crate) fn device_name_matches_query(stored_name: &str, query: &str) -> bool {
     if stored_name.eq_ignore_ascii_case(query) {
         return true;
     }

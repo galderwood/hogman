@@ -96,6 +96,7 @@ pub struct MemberStatusView {
 pub struct DeviceStatusView {
     pub device_name: String,
     pub fingerprint: String,
+    pub peer_id: String,
     pub role: &'static str,
     pub is_this_device: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -237,6 +238,7 @@ fn build_pen_status_view(
             grouped.entry(handle).or_default().push(DeviceStatusView {
                 device_name,
                 fingerprint: short_device_fingerprint(pk),
+                peer_id: pk.to_hex(),
                 role: if is_host { "SERVER" } else { "personal" },
                 is_this_device: *pk == rec.device_pubkey,
                 share_count,
@@ -255,6 +257,7 @@ fn build_pen_status_view(
             grouped.entry(handle).or_default().push(DeviceStatusView {
                 device_name,
                 fingerprint: short_device_fingerprint(pk),
+                peer_id: pk.to_hex(),
                 role: if is_host { "SERVER" } else { "personal" },
                 is_this_device: *pk == rec.device_pubkey,
                 share_count,
@@ -1029,10 +1032,12 @@ mod tests {
         assert!(alice.devices[0].is_this_device);
         assert_eq!(alice.devices[0].role, "personal");
         assert_eq!(alice.devices[0].fingerprint.len(), 9); // XXXX-XXXX
+        assert_eq!(alice.devices[0].peer_id, owner_dev.public_key().to_hex());
 
         let bob = home.members.iter().find(|m| m.handle == "bob").unwrap();
         assert_eq!(bob.devices[0].role, "SERVER");
         assert_eq!(bob.devices[0].share_count, Some(1));
+        assert_eq!(bob.devices[0].peer_id, server_dev.public_key().to_hex());
 
         let pending = report
             .pens
@@ -1059,16 +1064,38 @@ mod tests {
         assert_eq!(filtered.pens.len(), 1);
         assert_eq!(filtered.pens[0].pen_slug, "homepen");
 
-        // #4665 §5 [MUST]: Verify NEITHER plain text NOR JSON leaks ANY secret, key, invite ID,
-        // grant ID, voucher, proxy password, or raw ANSI/BiDi sequences!
+        // #4665 §5 [MUST]: Verify NEITHER plain text NOR JSON leaks ANY secret, private key,
+        // owner pubkey, invite ID, grant ID, voucher, proxy password, or raw ANSI/BiDi sequences,
+        // and human-readable plain text keeps short fingerprints instead of full 64-hex peer_ids
+        // (while `--json` intentionally exposes device `peer_id` for `hogman listen --allow-peer`).
         let plain = render_status_plain(&report);
         let json = serde_json::to_string_pretty(&report).unwrap();
+
+        assert!(
+            !plain.contains(&owner_dev.public_key().to_hex())
+                && !plain.contains(&server_dev.public_key().to_hex()),
+            "human-readable hogman status table must keep short fingerprints only:\n{plain}"
+        );
+        let parsed_json: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let home_json = parsed_json["pens"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["pen_slug"] == "homepen")
+            .unwrap();
+        let emitted_peer_ids: Vec<&str> = home_json["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|m| m["devices"].as_array().unwrap())
+            .map(|d| d["peer_id"].as_str().expect("peer_id string in status --json"))
+            .collect();
+        assert!(emitted_peer_ids.contains(&owner_dev.public_key().to_hex().as_str()));
+        assert!(emitted_peer_ids.contains(&server_dev.public_key().to_hex().as_str()));
 
         let forbidden = [
             hex::encode(sk_owner.as_bytes()),
             sk_owner.public_key().to_hex(),
-            owner_dev.public_key().to_hex(),
-            server_dev.public_key().to_hex(),
             hex::encode(gmk.as_bytes()),
             grant_id.to_hex(),
             gid.to_hex(),

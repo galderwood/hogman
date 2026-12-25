@@ -17,6 +17,7 @@ use url::Url;
 
 use hogman_dag::{CheckpointBlob, Ed25519PublicKey, GroupId, SignedLogEntry};
 use hogman_hostd::ssrf::DialGuard;
+use hogman_hostd::stream_host::StreamHostRegistry;
 use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointManager};
 use hogman_net::transport::{PeerEndpointAddr, PenTransport};
 
@@ -28,11 +29,11 @@ use crate::ops::{self, SyncPenOutcome};
 use crate::state::{ClientStore, LocalFileKeychain, PenLifecycleStatus};
 
 use super::DaemonConfig;
-#[cfg(unix)]
-use super::game_ipc::{BoundGameIpcSocket, UnixDaemonGameIpcServer};
 use super::hosting::{
     EmbeddedHostHandle, SelfDialSlot, clear_pen_acme_certs_on_disk, stop_embedded_host,
 };
+#[cfg(unix)]
+use super::ipc::{BoundIpcSocket, UnixDaemonIpcServer};
 use super::lock_log::DaemonLockGuard;
 use super::reconcile::LockFreeSyncOutcome;
 use super::resolver::LivePenRouteTable;
@@ -52,6 +53,7 @@ pub(super) struct RunningPen {
     pub(super) head_seq: Arc<AtomicU64>,
     pub(super) allowed_relays: Vec<Url>,
     pub(super) self_dial_slot: SelfDialSlot,
+    pub(super) stream_registry: Arc<StreamHostRegistry>,
     pub(super) embedded_host: Option<EmbeddedHostHandle>,
     pub(super) registered_endpoint_ports: Vec<u16>,
     pub(super) registered_proxy_port: u16,
@@ -70,6 +72,7 @@ impl Drop for RunningPen {
             sync_task.abort();
         }
         self.self_dial_slot.store(Arc::new(None));
+        self.stream_registry.cancel_all();
         drop(self.embedded_host.take());
         drop(self.proxy.take());
     }
@@ -104,7 +107,7 @@ pub(crate) struct DaemonInner {
     #[cfg(unix)]
     snapshot_server: Mutex<Option<UnixDaemonSnapshotServer>>,
     #[cfg(unix)]
-    game_ipc_server: Mutex<Option<UnixDaemonGameIpcServer>>,
+    ipc_server: Mutex<Option<UnixDaemonIpcServer>>,
     daemon_lock: std::sync::Mutex<Option<DaemonLockGuard>>,
     pub(super) cancel: CancellationToken,
 }
@@ -242,7 +245,7 @@ impl DaemonRuntime {
         let state_dir_for_prep = config.state_dir.clone();
         let (dial_guard, initial_snap) = {
             let sock_path = config.socket_path.clone();
-            let game_sock_path = config.game_socket_path.clone();
+            let ipc_sock_path = config.ipc_socket_path.clone();
             tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
                 // B1 (S6/I-151): fail closed BEFORE migrating ACME storage or activating ANY pen
                 // endpoints if legacy hostd.json's pid_file names a live standalone hogman-hostd process.
@@ -288,10 +291,10 @@ impl DaemonRuntime {
                 {
                     unix_prefixes.push(sp.clone());
                 }
-                if let Some(ref gsp) = game_sock_path
-                    && !unix_prefixes.iter().any(|p| gsp.starts_with(p))
+                if let Some(ref isp) = ipc_sock_path
+                    && !unix_prefixes.iter().any(|p| isp.starts_with(p))
                 {
-                    unix_prefixes.push(gsp.clone());
+                    unix_prefixes.push(isp.clone());
                 }
                 let dial_guard = DialGuard::new().with_forbidden_unix_prefixes(unix_prefixes);
 
@@ -341,7 +344,7 @@ impl DaemonRuntime {
             #[cfg(unix)]
             snapshot_server: Mutex::new(snapshot_server),
             #[cfg(unix)]
-            game_ipc_server: Mutex::new(None),
+            ipc_server: Mutex::new(None),
             daemon_lock: std::sync::Mutex::new(Some(daemon_lock)),
             cancel: CancellationToken::new(),
         });
@@ -426,20 +429,20 @@ impl DaemonRuntime {
             return Err(err);
         }
 
-        // Bind `game.sock` right before starting `UnixDaemonGameIpcServer` (after initial sync
-        // and `refresh_from_store`) so `hogman game connect` never hangs in an unserviced
-        // listen backlog during slow offline startup.
+        // Bind `ipc.sock` right before starting `UnixDaemonIpcServer` (after initial sync
+        // and `refresh_from_store`) so tunnel clients never hang in an unserviced listen
+        // backlog during slow offline startup.
         #[cfg(unix)]
-        if let Some(ref game_sock_path) = runtime.inner.config.game_socket_path {
-            let bound = match BoundGameIpcSocket::bind(game_sock_path.clone()) {
+        if let Some(ref ipc_sock_path) = runtime.inner.config.ipc_socket_path {
+            let bound = match BoundIpcSocket::bind(ipc_sock_path.clone()) {
                 Ok(bound) => bound,
                 Err(err) => {
                     runtime.shutdown().await;
                     return Err(err.into());
                 }
             };
-            let srv = UnixDaemonGameIpcServer::start(bound, Arc::downgrade(&runtime.inner));
-            *runtime.inner.game_ipc_server.lock().await = Some(srv);
+            let srv = UnixDaemonIpcServer::start(bound, Arc::downgrade(&runtime.inner));
+            *runtime.inner.ipc_server.lock().await = Some(srv);
         }
 
         // Phase 2 legacy hostd cutover (G9 / P2-2): only after active pen endpoints AND any
@@ -879,8 +882,8 @@ impl DaemonInner {
 
         #[cfg(unix)]
         {
-            let game_ipc = self.game_ipc_server.lock().await.take();
-            if let Some(srv) = game_ipc {
+            let ipc = self.ipc_server.lock().await.take();
+            if let Some(srv) = ipc {
                 srv.shutdown().await;
             }
         }
@@ -910,6 +913,7 @@ impl DaemonInner {
                 sync_task.abort();
             }
             running.self_dial_slot.store(Arc::new(None));
+            running.stream_registry.cancel_all();
             if let Some(embedded_host) = running.embedded_host.take() {
                 stop_embedded_host(embedded_host, &running.self_dial_slot, &running.endpoint).await;
             }
@@ -1049,7 +1053,7 @@ mod tests {
         use std::time::Duration;
 
         use super::super::{
-            DaemonConfig, DaemonRuntime, default_game_socket_path, is_daemon_lock_held,
+            DaemonConfig, DaemonRuntime, default_ipc_socket_path, is_daemon_lock_held,
         };
 
         let mut rnd = [0u8; 8];
@@ -1070,7 +1074,7 @@ mod tests {
         #[cfg(unix)]
         {
             cfg.socket_path = Some(root.join("daemon.sock"));
-            cfg.game_socket_path = Some(default_game_socket_path(&root));
+            cfg.ipc_socket_path = Some(default_ipc_socket_path(&root));
         }
 
         let daemon = DaemonRuntime::start(cfg).await.expect("start daemon");

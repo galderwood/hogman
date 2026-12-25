@@ -945,4 +945,88 @@ if grep -Fq "STEP3_SERVICE_" "$LOG12"; then
 fi
 pass "Test 12: fail-closed when legacy per-user hogman-hostd refuses to stop (binary/unit intact, daemon never started)"
 
+# Test 13: Linux with no systemd --user bus MUST verify via pgrep before removing legacy unit!
+# Runs on both Linux and macOS using a Linux-emulated release tree and stubbed uname/systemctl/pgrep.
+ORIG_CLI_ASSET="$CLI_ASSET"
+CLI_ASSET="hogman-linux-${ARCH_NAME}"
+build_case_tree "linux-nobus" "v0.2.0" "20" "1" "cutover"
+printf '%s\n' "v0.2.0" > "$WWW/linux-nobus/releases/latest-tag"
+CLI_ASSET="$ORIG_CLI_ASSET"
+LINUX_NOBUS_INST="$TMPDIR_ROOT/install-linux-nobus.sh"
+make_patched_installer "linux-nobus" "$LINUX_NOBUS_INST"
+
+setup_linux_nobus_stubs() {
+  local stub_dir="$1"
+  local pgrep_exit="$2"
+  mkdir -p "$stub_dir"
+  cat > "$stub_dir/uname" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = "-s" ]; then
+  printf 'Linux\n'
+  exit 0
+fi
+if [ "\${1:-}" = "-m" ]; then
+  printf '%s\n' "$(uname -m)"
+  exit 0
+fi
+exec /usr/bin/uname "\$@"
+EOF
+  chmod 0755 "$stub_dir/uname"
+  if [ "$OS_NAME" = "darwin" ]; then
+    cat > "$stub_dir/stat" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "-c" ] && [ "${2:-}" = "%u" ]; then
+  exec /usr/bin/stat -f '%u' "$3"
+fi
+exec /usr/bin/stat "$@"
+EOF
+    chmod 0755 "$stub_dir/stat"
+  fi
+  cat > "$stub_dir/systemctl" <<'EOF'
+#!/bin/sh
+# Simulate no systemd --user bus available.
+exit 1
+EOF
+  chmod 0755 "$stub_dir/systemctl"
+  cat > "$stub_dir/pgrep" <<EOF
+#!/bin/sh
+exit $pgrep_exit
+EOF
+  chmod 0755 "$stub_dir/pgrep"
+}
+
+# 13a: pgrep reports same-UID hogman-hostd is running -> MUST fail closed (preserve unit & binary)!
+H13A="$TMPDIR_ROOT/home13a"
+B13A="$TMPDIR_ROOT/bin13a"
+S13A="$TMPDIR_ROOT/stubs13a"
+mkdir -p "$H13A/.config/systemd/user" "$B13A"
+UNIT13A="$H13A/.config/systemd/user/hogman-hostd.service"
+printf '[Unit]\nDescription=legacy\n' > "$UNIT13A"
+make_fake_bin "$B13A/hogman" "hogman 0.1.9"
+make_fake_bin "$B13A/hogman-hostd" "hogman-hostd 0.1.9"
+setup_linux_nobus_stubs "$S13A" "0"
+if PATH="$S13A:$PATH" HOME="$H13A" sh "$LINUX_NOBUS_INST" --bin-dir "$B13A" --no-path >/dev/null 2>&1; then
+  fail "Test 13a: Linux no-user-bus installer MUST fail closed when pgrep finds live hogman-hostd"
+fi
+[ -f "$UNIT13A" ] || fail "Test 13a: legacy unit must be preserved when hogman-hostd is still running"
+[ -f "$B13A/hogman-hostd" ] || fail "Test 13a: stale hogman-hostd binary must be preserved when still running"
+[ "$("$B13A/hogman" --version)" = "hogman 0.1.9" ] || fail "Test 13a: existing hogman binary must stay unchanged"
+
+# 13b: pgrep confirms no same-UID hogman-hostd running (exit 1) -> cleans up unit + stale binary + installs!
+H13B="$TMPDIR_ROOT/home13b"
+B13B="$TMPDIR_ROOT/bin13b"
+S13B="$TMPDIR_ROOT/stubs13b"
+mkdir -p "$H13B/.config/systemd/user" "$B13B"
+UNIT13B="$H13B/.config/systemd/user/hogman-hostd.service"
+printf '[Unit]\nDescription=legacy\n' > "$UNIT13B"
+make_fake_bin "$B13B/hogman" "hogman 0.1.9"
+make_fake_bin "$B13B/hogman-hostd" "hogman-hostd 0.1.9"
+setup_linux_nobus_stubs "$S13B" "1"
+PATH="$S13B:$PATH" HOME="$H13B" sh "$LINUX_NOBUS_INST" --bin-dir "$B13B" --no-path >/dev/null \
+  || fail "Test 13b: Linux no-user-bus installer should succeed once pgrep confirms hogman-hostd stopped"
+[ ! -e "$UNIT13B" ] || fail "Test 13b: legacy unit should be removed after pgrep confirms stopped"
+[ ! -e "$B13B/hogman-hostd" ] || fail "Test 13b: stale hogman-hostd binary should be removed"
+[ "$("$B13B/hogman" --version)" = "hogman 0.2.0" ] || fail "Test 13b: new hogman binary not installed"
+pass "Test 13: Linux no-user-bus installer checks pgrep before removing legacy unit (fail-closed when live, cleans up when stopped)"
+
 printf '\nALL INSTALLER TESTS PASSED.\n'

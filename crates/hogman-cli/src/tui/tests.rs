@@ -2617,6 +2617,85 @@ async fn vt100_pobox_live_controller_resolve_knock_auto_closes_single_drop_door(
 }
 
 #[tokio::test]
+async fn i152_single_use_door_close_is_terminal_under_aggressive_1ms_poller() {
+    // Regression test for I-152: with an aggressive 1ms poller cadence repeated across multiple
+    // single-use doors, `resolve_knock` MUST serialize against the poller and make `close_door`
+    // strictly terminal so no trailing `ack_door_drops` ever fires after `close_door`.
+    let fx = setup_pobox_tui_fixture("i152-aggressive").await;
+    let mut door = super::PoboxDoorController::new(fx.state_dir.clone(), true)
+        .with_poll_interval(Duration::from_millis(1));
+
+    for round in 0..8 {
+        let handle = format!("peer{round}");
+        let dev = format!("pad-{round}");
+        let active = door.open("farm", 3600, 1).await.unwrap();
+        let _knocked =
+            submit_test_join_knock(&fx.registry_url, &active.door_code, &handle, &dev, false).await;
+
+        let mut state = TuiState::new(
+            Some("farm".to_owned()),
+            load_tui_snapshot(
+                &fx.state_dir,
+                false,
+                &crate::config::HogmanConfig::default(),
+            )
+            .await,
+        );
+        state.active_door = Some(active.clone());
+
+        let mut arrived = false;
+        for _ in 0..200 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            drain_door_events_at(&mut state, &mut door, Instant::now());
+            if !state.queued_door_knocks.is_empty() {
+                arrived = true;
+                break;
+            }
+        }
+        assert!(
+            arrived,
+            "round {round}: expected live poller to deliver knock"
+        );
+        let knock_id = state.queued_door_knocks[0].knock_id.clone();
+
+        // Let the 1ms poller spin several ticks before resolving to maximize race pressure.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        fx.mock.lock().unwrap().event_log.clear();
+
+        let res = door
+            .resolve_knock(DoorKnockDecision::Approve {
+                door_id_hex: active.window_id_hex.clone(),
+                knock_id,
+                confirm_server: None,
+                confirm_owner_handle: false,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            res,
+            DoorKnockResolution::ApprovedJoin {
+                door_closed: true,
+                ..
+            }
+        ));
+
+        // Yield briefly after resolution to confirm no lingering poller task fires a trailing ack.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let st = fx.mock.lock().unwrap();
+        assert!(
+            !st.event_log.contains(&"ack_door_drops"),
+            "round {round}: I-152 regression — trailing ack_door_drops after close_door: {:?}",
+            st.event_log
+        );
+        assert!(
+            st.event_log.contains(&"close_door"),
+            "round {round}: expected close_door in event_log: {:?}",
+            st.event_log
+        );
+    }
+}
+
+#[tokio::test]
 async fn vt100_pobox_dm_and_shout_executors_surface_results_and_sync_inbox() {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};

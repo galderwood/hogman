@@ -16,6 +16,7 @@
 
 pub mod app;
 pub mod commands;
+pub mod config;
 pub mod osc52;
 pub mod osc8;
 pub mod pobox_door;
@@ -35,9 +36,16 @@ pub use commands::{
     ActionReport, CommandContext, ModalConfirmDecision, check_pen_mutable,
     evaluate_modal_confirmation, format_in_flight_interrupt_warning,
 };
+pub use config::{
+    DEFAULT_REFRESH_SECS, MAX_MUTED_PENS, MAX_REFRESH_SECS, MAX_VT100_CONFIG_BYTES,
+    MIN_REFRESH_SECS, VT100_CONFIG_FILENAME, Vt100ClipboardMode, Vt100Config, Vt100ConfigLoad,
+    Vt100DefaultPanel, Vt100DefaultTab, Vt100ThemePreset, Vt100TimeFormat, Vt100Timezone,
+    load_vt100_config, vt100_config_path,
+};
 pub use osc52::{
-    ClipboardError, ClipboardStrategy, copy_to_clipboard, detect_clipboard_strategy,
-    encode_osc52_sequence, validate_clipboard_payload,
+    ClipboardError, ClipboardStrategy, copy_to_clipboard, copy_to_clipboard_with_mode,
+    detect_clipboard_strategy, detect_clipboard_strategy_for_mode, encode_osc52_sequence,
+    validate_clipboard_payload,
 };
 pub use pobox_door::PoboxDoorController;
 pub use render::{RenderOutput, render, render_with_output};

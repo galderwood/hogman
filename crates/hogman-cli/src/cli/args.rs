@@ -596,9 +596,9 @@ pub enum Commands {
         /// Initial pen slug to focus (optional; switch pens inside [1] Pens with j/k)
         #[arg(long)]
         pen: Option<String>,
-        /// Periodic state refresh interval in seconds (clamped to 2..=300)
-        #[arg(long, default_value_t = 5)]
-        refresh_secs: u64,
+        /// Periodic state refresh interval in seconds (2..=300; overrides vt100.json)
+        #[arg(long, value_parser = clap::value_parser!(u64).range(2..=300))]
+        refresh_secs: Option<u64>,
     },
 }
 

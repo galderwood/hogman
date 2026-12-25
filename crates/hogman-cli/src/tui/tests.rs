@@ -23,9 +23,10 @@ use super::app::{
     DoorKnockDecision, DoorKnockResolution, KeyAction, PassiveApprovalsResult,
     RAPID_BURST_COOLDOWN, RAPID_BURST_ENTER_GAP, RAPID_BURST_KEY_GAP, RapidBurstPasteGuard,
     apply_action_report, apply_bg_task_result, apply_passive_approvals_result,
-    apply_snapshot_if_current, check_tui_panicked, drain_door_events_at, handle_key_event_at,
-    handle_key_event_with_burst_guard_at, handle_paste_event, push_tracing_line,
-    resolve_copy_payload, stop_input_reader_and_restore,
+    apply_snapshot_if_current, check_tui_panicked, drain_door_events_at, emit_bell,
+    execute_open_share_in_browser_with, handle_key_event_at, handle_key_event_with_burst_guard_at,
+    handle_paste_event, push_tracing_line, resolve_copy_payload, resolve_open_share_url,
+    stop_input_reader_and_restore,
 };
 use super::commands::{
     ActionReport, CommandContext, ModalConfirmDecision, check_pen_mutable,
@@ -33,12 +34,16 @@ use super::commands::{
     execute_commit_owner_device_add, execute_kick_device, execute_refresh_approvals,
     execute_send_dm, execute_send_shout, format_in_flight_interrupt_warning,
 };
+use super::config::{
+    Vt100ClipboardMode, Vt100Config, Vt100DefaultPanel, Vt100DefaultTab, Vt100ThemePreset,
+    Vt100TimeFormat, Vt100Timezone,
+};
 use super::osc8::{
     Osc8Link, build_validated_share_https_url, emit_osc8_links, validate_osc8_https_url,
 };
 use super::render::{
-    RenderOutput, abbreviate_hex, kv_line, render, render_with_output, render_with_output_at,
-    wrap_line_to_width, wrap_line_with_hanging_indent,
+    RenderOutput, abbreviate_hex, format_unix_time_in_tz, kv_line, render, render_with_output,
+    render_with_output_at, wrap_line_to_width, wrap_line_with_hanging_indent,
 };
 use super::sanitize::{
     escape_live_input_preserving_spaces, format_safe_error, sanitize_multiline,
@@ -48,7 +53,7 @@ use super::state::{
     ActiveDoorView, CONFIRM_ENTER_DEBOUNCE, ComposeMode, DoorTtlPreset, FocusPanel, LogLevel,
     MAX_INPUT_BYTES, ModalInput, ModalInputInsert, ModalState, NewShareField, PenPendingApprovals,
     PendingDoorKnockView, PendingRequestItem, PersistedDoorBanner, RightTab, ServiceHealthSummary,
-    TuiSnapshot, TuiState, load_tui_snapshot,
+    TuiSnapshot, TuiState, load_tui_snapshot, pen_total_message_items,
 };
 use super::theme::Theme;
 
@@ -1835,11 +1840,17 @@ fn messages_tab_renders_shouts_dms_and_metadata_only_secrets_and_agents() {
     }];
     state.set_right_tab(RightTab::Messages);
 
+    // By default (`show_agent_results == false`), AgentResult rows are hidden from Messages.
+    let rendered_default = buffer_text(&render_to_terminal(120, 36, &state, &theme));
+    assert!(rendered_default.contains("[PIN #4] @alice: Maintenance window at 22:00 UTC"));
+    assert!(rendered_default.contains("DM <-   @bob: NAS backup finished"));
+    assert!(rendered_default.contains("[SECRET deadbeef]"));
+    assert!(rendered_default.contains("hogman inbox read-secret"));
+    assert!(!rendered_default.contains("[AGENT cafebabe]"));
+
+    // Opting into `show_agent_results == true` surfaces metadata-only AgentResult rows.
+    state.config.show_agent_results = true;
     let rendered = buffer_text(&render_to_terminal(120, 36, &state, &theme));
-    assert!(rendered.contains("[PIN #4] @alice: Maintenance window at 22:00 UTC"));
-    assert!(rendered.contains("DM <-   @bob: NAS backup finished"));
-    assert!(rendered.contains("[SECRET deadbeef]"));
-    assert!(rendered.contains("hogman inbox read-secret"));
     assert!(rendered.contains("[AGENT cafebabe]"));
     assert!(rendered.contains("never rendered raw"));
 
@@ -5328,6 +5339,7 @@ fn activity_tab_renders_gutter_normal_body_hanging_indent_dedup_and_tracing_stri
 
     let theme = Theme::amber();
     let mut state = sample_populated_state();
+    state.config.timezone = Vt100Timezone::Utc;
     state.log_lines.clear();
     state.unread_activity_warn = false;
 
@@ -5617,6 +5629,7 @@ fn mud_messages_stream_local_dm_echo_pen_unread_badges_and_shout_alert() {
         expires_at_unix: crate::ops::unix_now_secs() + 3 * 86_400,
         size_bytes: Some(1024),
     }];
+    state.config.show_agent_results = true;
     state.snapshot.dashboard.pens[1].agent_results = vec![AdminAgentResultView {
         msg_id_hex: "cafebabe".repeat(4),
         sender_handle: "carol".to_owned(),
@@ -6319,4 +6332,552 @@ fn t6_04_probe_service_health_skips_retired_hostd_polling_unless_legacy_unit_exi
     );
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+// ---------------------------------------------------------------------------
+// Step 3: vt100.json Preferences, Themes, Timezone/Format, Bell, & `O` Open
+// ---------------------------------------------------------------------------
+
+#[test]
+fn step3_terminal_theme_emits_no_rgb_and_preserves_visible_selections_across_workspace() {
+    let terminal_theme = Theme::from_preset(Vt100ThemePreset::Terminal);
+    let mut state = sample_populated_state();
+    state.active_door = Some(sample_door_view(Vec::new()));
+    let now = Instant::now();
+
+    for modal in [
+        None,
+        Some(ModalState::Help),
+        Some(ModalState::OpenDoorLive {
+            pen_slug: "homepen".to_owned(),
+        }),
+    ] {
+        state.modal = modal;
+        let (term, _) = render_with_output_to_terminal_at(120, 36, &state, &terminal_theme, now);
+        let buf = term.backend().buffer();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width {
+                let cell = &buf[(x, y)];
+                assert!(
+                    !matches!(cell.fg, Color::Rgb(..)),
+                    "terminal theme emitted Rgb fg {:?} at ({x},{y})",
+                    cell.fg
+                );
+                assert!(
+                    !matches!(cell.bg, Color::Rgb(..)),
+                    "terminal theme emitted Rgb bg {:?} at ({x},{y})",
+                    cell.bg
+                );
+            }
+        }
+    }
+
+    // Green and white presets render cleanly without panics or control bytes.
+    state.modal = None;
+    for preset in [Vt100ThemePreset::Green, Vt100ThemePreset::White] {
+        let th = Theme::from_preset(preset);
+        let text = buffer_text(&render_to_terminal(120, 32, &state, &th));
+        assert!(text.contains("homepen"));
+        assert!(!text.contains('\x1b'));
+        assert!(!text.contains('\x07'));
+    }
+}
+
+#[test]
+fn step3_timezone_and_time_format_formatting_and_rendering() {
+    // 2023-11-14T22:13:20Z -> UTC 22:13 (10:13 PM)
+    let ts_evening = 1_700_000_000i64;
+    let utc = jiff::tz::TimeZone::UTC;
+    assert_eq!(
+        format_unix_time_in_tz(ts_evening, &utc, Vt100TimeFormat::H24),
+        "22:13"
+    );
+    assert_eq!(
+        format_unix_time_in_tz(ts_evening, &utc, Vt100TimeFormat::H12),
+        "10:13 PM"
+    );
+
+    // Midnight (00:05 UTC) and noon (12:00 UTC) edge cases.
+    let ts_midnight = 1_700_006_700i64; // 2023-11-15T00:05:00Z
+    assert_eq!(
+        format_unix_time_in_tz(ts_midnight, &utc, Vt100TimeFormat::H24),
+        "00:05"
+    );
+    assert_eq!(
+        format_unix_time_in_tz(ts_midnight, &utc, Vt100TimeFormat::H12),
+        "12:05 AM"
+    );
+    let ts_noon = ts_midnight + 11 * 3600 + 55 * 60; // 12:00:00Z
+    assert_eq!(
+        format_unix_time_in_tz(ts_noon, &utc, Vt100TimeFormat::H24),
+        "12:00"
+    );
+    assert_eq!(
+        format_unix_time_in_tz(ts_noon, &utc, Vt100TimeFormat::H12),
+        "12:00 PM"
+    );
+
+    // Deterministic non-UTC offsets via jiff (UTC-5 and UTC+9).
+    let tz_minus5 = jiff::tz::TimeZone::fixed(jiff::tz::offset(-5));
+    let tz_plus9 = jiff::tz::TimeZone::fixed(jiff::tz::offset(9));
+    assert_eq!(
+        format_unix_time_in_tz(ts_evening, &tz_minus5, Vt100TimeFormat::H24),
+        "17:13"
+    );
+    assert_eq!(
+        format_unix_time_in_tz(ts_evening, &tz_minus5, Vt100TimeFormat::H12),
+        "05:13 PM"
+    );
+    assert_eq!(
+        format_unix_time_in_tz(ts_evening, &tz_plus9, Vt100TimeFormat::H24),
+        "07:13"
+    );
+    assert_eq!(
+        format_unix_time_in_tz(ts_evening, &tz_plus9, Vt100TimeFormat::H12),
+        "07:13 AM"
+    );
+
+    // System local timezone never panics and matches H24/H12 width invariants.
+    let sys_tz = jiff::tz::TimeZone::system();
+    let local_24 = format_unix_time_in_tz(ts_evening, &sys_tz, Vt100TimeFormat::H24);
+    let local_12 = format_unix_time_in_tz(ts_evening, &sys_tz, Vt100TimeFormat::H12);
+    assert_eq!(local_24.len(), 5);
+    assert_eq!(local_12.len(), 8);
+    assert!(local_12.ends_with(" AM") || local_12.ends_with(" PM"));
+
+    // Rendered Messages & Activity honor `timezone: Utc` + `time_format: H12` vs `H24`.
+    let theme = Theme::amber();
+    let mut cfg = Vt100Config {
+        timezone: Vt100Timezone::Utc,
+        time_format: Vt100TimeFormat::H12,
+        ..Vt100Config::default()
+    };
+    let mut snap = sample_populated_state().snapshot;
+    snap.dashboard.pens[0].inbox_messages = vec![AdminInboxMessageView {
+        kind_label: "direct_text".to_owned(),
+        sender_handle: "bob".to_owned(),
+        sender_pubkey_hex: "bb".repeat(32),
+        msg_id_hex: "01".repeat(16),
+        sent_at_unix: ts_evening,
+        shout_seq: None,
+        body_text: "hello time format".to_owned(),
+        pinned: false,
+    }];
+    let mut state = TuiState::new_with_config(None, snap, cfg.clone());
+    state.push_log_at(LogLevel::Info, "activity-time-check", ts_midnight);
+
+    state.set_right_tab(RightTab::Messages);
+    let msg_12h = buffer_text(&render_to_terminal(120, 30, &state, &theme));
+    assert!(
+        msg_12h.contains("10:13 PM  DM <-   @bob: hello time format"),
+        "expected 12h UTC message timestamp:\n{msg_12h}"
+    );
+
+    state.set_right_tab(RightTab::Activity);
+    let act_12h = buffer_text(&render_to_terminal(120, 30, &state, &theme));
+    assert!(
+        act_12h.contains("12:05 AM INFO  activity-time-check"),
+        "expected 12h UTC activity timestamp:\n{act_12h}"
+    );
+
+    cfg.time_format = Vt100TimeFormat::H24;
+    state.config = cfg;
+    let act_24h = buffer_text(&render_to_terminal(120, 30, &state, &theme));
+    assert!(
+        act_24h.contains("00:05 INFO  activity-time-check"),
+        "expected 24h UTC activity timestamp:\n{act_24h}"
+    );
+}
+
+#[test]
+fn step3_default_panel_and_tab_and_agent_result_hiding_and_bell_rules() {
+    let theme = Theme::amber();
+    let cfg = Vt100Config {
+        default_panel: Vt100DefaultPanel::Shares,
+        default_tab: Vt100DefaultTab::Activity,
+        clipboard: Vt100ClipboardMode::Off,
+        bell_on_message: true,
+        muted_pens: vec!["pen-b".to_owned()],
+        show_agent_results: false,
+        ..Vt100Config::default()
+    };
+
+    let base_snap = sample_multi_pen_state().snapshot;
+    let mut state = TuiState::new_with_config(None, base_snap, cfg);
+    assert_eq!(state.focus, FocusPanel::Shares);
+    assert_eq!(state.right_tab, RightTab::Activity);
+    assert_eq!(state.config.clipboard, Vt100ClipboardMode::Off);
+    assert!(!state.take_pending_bell());
+
+    // 1. AgentResult arrives on unmuted pen-a while `show_agent_results == false`:
+    //    MUST NOT increment pen_total_message_items, unread count/badges, Messages rows, or bell!
+    let mut snap_agent = state.snapshot.clone();
+    snap_agent.dashboard.pens[0]
+        .agent_results
+        .push(AdminAgentResultView {
+            msg_id_hex: "aa".repeat(16),
+            sender_handle: "bot".to_owned(),
+            sender_pubkey_hex: "cc".repeat(32),
+            sent_at_unix: 1_700_000_100,
+            size_bytes: 128,
+        });
+    assert_eq!(
+        pen_total_message_items(&snap_agent.dashboard.pens[0], false),
+        0
+    );
+    assert_eq!(
+        pen_total_message_items(&snap_agent.dashboard.pens[0], true),
+        1
+    );
+
+    state.apply_snapshot(snap_agent);
+    assert_eq!(state.unread_messages_for_pen("pen-a"), 0);
+    assert_eq!(state.active_pen_unread_messages(), 0);
+    assert!(
+        !state.take_pending_bell(),
+        "AgentResult must NOT trigger bell when show_agent_results == false"
+    );
+
+    let rendered_details = buffer_text(&render_to_terminal(120, 30, &state, &theme));
+    assert!(!rendered_details.contains("Messages(1)"));
+    assert!(!rendered_details.contains("●1"));
+    assert!(!rendered_details.contains('\x07'));
+
+    state.set_right_tab(RightTab::Messages);
+    let rendered_msg = buffer_text(&render_to_terminal(120, 30, &state, &theme));
+    assert!(!rendered_msg.contains("[AGENT aaaaaaaa]"));
+    state.set_right_tab(RightTab::Details);
+
+    // 2. Human DM arrives on MUTED pen-b -> updates unread count, but MUST NOT ring bell!
+    let mut snap_muted_dm = state.snapshot.clone();
+    snap_muted_dm.dashboard.pens[1]
+        .inbox_messages
+        .push(AdminInboxMessageView {
+            kind_label: "direct_text".to_owned(),
+            sender_handle: "bob".to_owned(),
+            sender_pubkey_hex: "bb".repeat(32),
+            msg_id_hex: "bb".repeat(16),
+            sent_at_unix: 1_700_000_200,
+            shout_seq: None,
+            body_text: "muted pen message".to_owned(),
+            pinned: false,
+        });
+    state.apply_snapshot(snap_muted_dm);
+    assert_eq!(state.unread_messages_for_pen("pen-b"), 1);
+    assert!(
+        !state.take_pending_bell(),
+        "muted_pens entry must suppress bell_on_message"
+    );
+
+    // 3. Human DM arrives on unmuted pen-a -> rings bell ONCE and updates unread count!
+    let mut snap_human_dm = state.snapshot.clone();
+    snap_human_dm.dashboard.pens[0]
+        .inbox_messages
+        .push(AdminInboxMessageView {
+            kind_label: "direct_text".to_owned(),
+            sender_handle: "bob".to_owned(),
+            sender_pubkey_hex: "bb".repeat(32),
+            msg_id_hex: "cc".repeat(16),
+            sent_at_unix: 1_700_000_300,
+            shout_seq: None,
+            body_text: "wake up".to_owned(),
+            pinned: false,
+        });
+    state.apply_snapshot(snap_human_dm);
+    assert_eq!(state.unread_messages_for_pen("pen-a"), 1);
+    assert!(
+        state.take_pending_bell(),
+        "human DM on unmuted pen must ring bell"
+    );
+    assert!(
+        !state.take_pending_bell(),
+        "bell flag must clear after take"
+    );
+
+    // 4. Human shout on unmuted pen-a -> rings bell!
+    let mut snap_shout = state.snapshot.clone();
+    snap_shout.dashboard.pens[0]
+        .inbox_messages
+        .push(AdminInboxMessageView {
+            kind_label: "shout".to_owned(),
+            sender_handle: "alice".to_owned(),
+            sender_pubkey_hex: "aa".repeat(32),
+            msg_id_hex: "dd".repeat(16),
+            sent_at_unix: 1_700_000_400,
+            shout_seq: Some(1),
+            body_text: "team shout".to_owned(),
+            pinned: false,
+        });
+    state.apply_snapshot(snap_shout);
+    assert!(
+        state.take_pending_bell(),
+        "shout on unmuted pen must ring bell"
+    );
+
+    // 5. Live door knock on unmuted pen-a rings bell; live door knock on muted pen-b does NOT!
+    let now = Instant::now();
+    assert!(state.enqueue_live_door_knock("pen-b", sample_knock("kb1", "111-222", false), now));
+    assert!(
+        !state.take_pending_bell(),
+        "door knock on muted pen-b must not ring bell"
+    );
+    assert!(state.enqueue_live_door_knock("pen-a", sample_knock("ka1", "333-444", false), now));
+    assert!(
+        state.take_pending_bell(),
+        "door knock on unmuted pen-a must ring bell"
+    );
+
+    // 6. Passive approvals refresh: initial hydration must NOT ring bell; subsequent new request
+    //    on unmuted pen-a DOES ring bell, while muted pen-b does NOT.
+    state.apply_pen_pending_approvals(
+        "pen-a".to_owned(),
+        PenPendingApprovals {
+            items: vec![PendingRequestItem::OwnerDeviceAdd {
+                msg_id_hex: "11".repeat(16),
+                authoritative_handle: "bob".to_owned(),
+                requester_device_name: "laptop".to_owned(),
+                new_device_name: "tablet".to_owned(),
+                fingerprint: "1111-2222-3333-4444".to_owned(),
+            }],
+            invalid_owner_requests: 0,
+            last_checked_unix: 1_700_000_500,
+        },
+    );
+    assert!(
+        !state.take_pending_bell(),
+        "initial passive approvals hydration must not ring bell"
+    );
+    state.apply_pen_pending_approvals(
+        "pen-a".to_owned(),
+        PenPendingApprovals {
+            items: vec![
+                PendingRequestItem::OwnerDeviceAdd {
+                    msg_id_hex: "11".repeat(16),
+                    authoritative_handle: "bob".to_owned(),
+                    requester_device_name: "laptop".to_owned(),
+                    new_device_name: "tablet".to_owned(),
+                    fingerprint: "1111-2222-3333-4444".to_owned(),
+                },
+                PendingRequestItem::OwnerDeviceAdd {
+                    msg_id_hex: "22".repeat(16),
+                    authoritative_handle: "bob".to_owned(),
+                    requester_device_name: "laptop".to_owned(),
+                    new_device_name: "phone".to_owned(),
+                    fingerprint: "5555-6666-7777-8888".to_owned(),
+                },
+            ],
+            invalid_owner_requests: 0,
+            last_checked_unix: 1_700_000_600,
+        },
+    );
+    assert!(
+        state.take_pending_bell(),
+        "new passive approval request on unmuted pen-a must ring bell"
+    );
+
+    // 7. When `bell_on_message == false`, no bell ever fires.
+    state.config.bell_on_message = false;
+    assert!(state.enqueue_live_door_knock("pen-a", sample_knock("ka2", "555-666", false), now));
+    assert!(!state.take_pending_bell());
+
+    // 8. Post-flush `emit_bell` writes exact BEL (`\x07`).
+    let mut out = Vec::new();
+    emit_bell(&mut out).expect("emit_bell");
+    assert_eq!(out, b"\x07");
+}
+
+#[test]
+fn step3_open_share_in_browser_key_gating_and_ssh_guard() {
+    use std::ffi::OsStr;
+
+    let now = Instant::now();
+    let mut state = sample_populated_state();
+    // Ensure a Folder share exists too alongside Web (`photos`) and Game (`mc`).
+    state.snapshot.dashboard.pens[0]
+        .shares
+        .push(AdminShareView {
+            share_slug: "docs".to_owned(),
+            fqdn: "docs--homepen.p.example.net".to_owned(),
+            display_name: "Docs".to_owned(),
+            kind: HostShareKind::Folder,
+            game_proto: None,
+            default_port: None,
+            host_pubkey_hex: "aa".repeat(32),
+            host_device_name: "mini".to_owned(),
+            hosted_by_this_device: true,
+            upstream_target: Some("/srv/docs".to_owned()),
+            cert_status: Some("ready".to_owned()),
+        });
+    state.sync_all_panel_selections();
+
+    // 1. Pressing `O` outside [3] Shares is ignored with an info toast.
+    state.focus = FocusPanel::Pens;
+    assert_eq!(press(&mut state, KeyCode::Char('O'), now), KeyAction::None);
+    assert!(
+        state
+            .toast
+            .as_ref()
+            .is_some_and(|(_, msg, _)| msg.contains("[3] Shares"))
+    );
+
+    // 2. On [3] Shares with Web share selected on active pen -> OpenShareInBrowser!
+    state.focus = FocusPanel::Shares;
+    assert_eq!(
+        press(&mut state, KeyCode::Char('O'), now),
+        KeyAction::OpenShareInBrowser {
+            url: "https://photos--homepen.p.example.net".to_owned(),
+            share_slug: "photos".to_owned(),
+        }
+    );
+
+    // 3. Game share (`mc`, index 2 after `photos` and `wiki`) -> strictly refused!
+    let _ = press(&mut state, KeyCode::Char('j'), now); // wiki (Web)
+    let _ = press(&mut state, KeyCode::Char('j'), now); // mc (Game)
+    assert_eq!(press(&mut state, KeyCode::Char('O'), now), KeyAction::None);
+    assert!(
+        resolve_open_share_url(&state)
+            .unwrap_err()
+            .contains("Game shares cannot open")
+    );
+
+    // 4. Folder share (`docs`, index 3) -> allowed!
+    let _ = press(&mut state, KeyCode::Char('j'), now);
+    assert_eq!(
+        press(&mut state, KeyCode::Char('O'), now),
+        KeyAction::OpenShareInBrowser {
+            url: "https://docs--homepen.p.example.net".to_owned(),
+            share_slug: "docs".to_owned(),
+        }
+    );
+
+    // 5. Mismatched FQDN pen slug -> strictly refused by ShareLabel::parse_fqdn!
+    let docs_idx = state.snapshot.dashboard.pens[0].shares.len() - 1;
+    state.snapshot.dashboard.pens[0].shares[docs_idx].fqdn =
+        "docs--otherpen.p.example.net".to_owned();
+    state.sync_all_panel_selections();
+    let _ = press(&mut state, KeyCode::Char('G'), now);
+    assert!(
+        resolve_open_share_url(&state)
+            .unwrap_err()
+            .contains("does not match this active pen")
+    );
+    state.snapshot.dashboard.pens[0].shares[docs_idx].fqdn =
+        "docs--homepen.p.example.net".to_owned();
+    state.sync_all_panel_selections();
+    let _ = press(&mut state, KeyCode::Char('g'), now);
+
+    // 6. Non-active pen status (`frozen`, `pending_delete`, `quarantined`) -> strictly refused!
+    for bad_status in ["frozen", "pending_delete", "quarantined", "pending"] {
+        state.snapshot.dashboard.pens[0].status = bad_status.to_owned();
+        let err = resolve_open_share_url(&state).expect_err("non-active pen must fail");
+        assert!(err.contains("must be active"), "status={bad_status}: {err}");
+    }
+    state.snapshot.dashboard.pens[0].status = "active".to_owned();
+
+    // 7. Stale share selection -> strictly refused!
+    state.panel_state_mut(FocusPanel::Shares).stale_disappeared = true;
+    assert!(
+        resolve_open_share_url(&state)
+            .unwrap_err()
+            .contains("Selection changed")
+    );
+    state.panel_state_mut(FocusPanel::Shares).stale_disappeared = false;
+
+    // 8. SSH guard (`SSH_CONNECTION` or `SSH_TTY`) -> NEVER spawns browser, shows exact toast!
+    let mut launched: Vec<String> = Vec::new();
+    execute_open_share_in_browser_with(
+        &mut state,
+        "https://photos--homepen.p.example.net",
+        Some(OsStr::new("192.0.2.1 22 192.0.2.2 22")),
+        None,
+        now,
+        |u| {
+            launched.push(u.to_owned());
+            Ok(())
+        },
+    );
+    assert!(launched.is_empty(), "SSH_CONNECTION must block launcher");
+    assert_eq!(
+        state.toast.as_ref().map(|(_, m, _)| m.as_str()),
+        Some("SSH session — press y to copy URL")
+    );
+
+    execute_open_share_in_browser_with(
+        &mut state,
+        "https://photos--homepen.p.example.net",
+        None,
+        Some(OsStr::new("/dev/pts/0")),
+        now,
+        |u| {
+            launched.push(u.to_owned());
+            Ok(())
+        },
+    );
+    assert!(launched.is_empty(), "SSH_TTY must block launcher");
+    assert_eq!(
+        state.toast.as_ref().map(|(_, m, _)| m.as_str()),
+        Some("SSH session — press y to copy URL")
+    );
+
+    // 9. Local non-SSH session invokes launcher with validated URL.
+    execute_open_share_in_browser_with(
+        &mut state,
+        "https://photos--homepen.p.example.net",
+        None,
+        None,
+        now,
+        |u| {
+            launched.push(u.to_owned());
+            Ok(())
+        },
+    );
+    assert_eq!(launched, vec!["https://photos--homepen.p.example.net"]);
+
+    // 10. Help modal & Share inspector surface `O` hint cleanly.
+    let theme = Theme::amber();
+    state.toast = None;
+    state.set_right_tab(RightTab::Details);
+    let shares_view = buffer_text(&render_to_terminal(120, 32, &state, &theme));
+    assert!(shares_view.contains("[O] open in browser"));
+    assert!(shares_view.contains("O:open-url"));
+
+    state.open_modal_at(ModalState::Help, now);
+    let help_view = buffer_text(&render_to_terminal(120, 36, &state, &theme));
+    assert!(help_view.contains("Open selected web/folder share in browser"));
+}
+
+#[test]
+fn step3_vt100_cli_refresh_secs_clap_parsing_and_precedence() {
+    use crate::cli::{Cli, Commands};
+    use clap::Parser;
+
+    // Omitted `--refresh-secs` parses as None so vt100.json takes precedence over default 5.
+    let cli_none = Cli::try_parse_from(["hogman", "vt100"]).expect("parse vt100");
+    let Commands::Vt100 { refresh_secs, .. } = cli_none.command else {
+        panic!("expected Vt100 command");
+    };
+    assert_eq!(refresh_secs, None);
+
+    let cfg = Vt100Config {
+        refresh_secs: 20,
+        ..Vt100Config::default()
+    };
+    assert_eq!(cfg.effective_refresh_secs(refresh_secs), 20);
+    assert_eq!(
+        Vt100Config::default().effective_refresh_secs(refresh_secs),
+        5
+    );
+
+    // Explicit `--refresh-secs` overrides vt100.json.
+    let cli_override =
+        Cli::try_parse_from(["hogman", "vt100", "--refresh-secs", "9"]).expect("parse 9");
+    let Commands::Vt100 { refresh_secs, .. } = cli_override.command else {
+        panic!("expected Vt100 command");
+    };
+    assert_eq!(refresh_secs, Some(9));
+    assert_eq!(cfg.effective_refresh_secs(refresh_secs), 9);
+
+    // Out-of-range values (< 2 or > 300) are rejected by Clap.
+    assert!(Cli::try_parse_from(["hogman", "vt100", "--refresh-secs", "1"]).is_err());
+    assert!(Cli::try_parse_from(["hogman", "vt100", "--refresh-secs", "301"]).is_err());
 }

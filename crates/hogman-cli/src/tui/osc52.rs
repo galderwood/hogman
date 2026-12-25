@@ -21,6 +21,8 @@ use std::time::Duration;
 use thiserror::Error;
 use zeroize::Zeroizing;
 
+use super::config::Vt100ClipboardMode;
+
 /// Maximum permitted byte length of a clipboard payload.
 pub const MAX_CLIPBOARD_BYTES: usize = 4096;
 
@@ -53,6 +55,9 @@ pub enum ClipboardError {
     #[error("local pbcopy failed with exit status {0}")]
     PbcopyFailed(std::process::ExitStatus),
 
+    #[error("clipboard copy is disabled in vt100.json")]
+    Disabled,
+
     #[error("clipboard I/O error: {0}")]
     Io(#[from] io::Error),
 }
@@ -68,6 +73,8 @@ pub enum ClipboardStrategy {
     /// Fail closed when running in `Apple_Terminal` over SSH (neither OSC 52 nor remote `pbcopy`
     /// can safely reach the operator's local clipboard).
     UnsupportedAppleTerminalSsh,
+    /// Clipboard copy explicitly disabled via `vt100.json` (`"clipboard": "off"`).
+    Disabled,
 }
 
 /// Validates a clipboard payload against length and control/display-character invariants.
@@ -137,19 +144,43 @@ fn env_var_non_empty(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|v| !v.is_empty())
 }
 
-/// Detects the active clipboard strategy from compile-time target OS and process environment.
-pub fn detect_clipboard_strategy() -> ClipboardStrategy {
+/// Selects the clipboard strategy from explicit environment flags and configured mode.
+pub fn detect_clipboard_strategy_from_env_with_mode(
+    mode: Vt100ClipboardMode,
+    is_macos: bool,
+    term_program: Option<&str>,
+    in_ssh: bool,
+    in_tmux: bool,
+) -> ClipboardStrategy {
+    match mode {
+        Vt100ClipboardMode::Off => ClipboardStrategy::Disabled,
+        Vt100ClipboardMode::Osc52 => ClipboardStrategy::Osc52 { in_tmux },
+        Vt100ClipboardMode::Auto => {
+            detect_clipboard_strategy_from_env(is_macos, term_program, in_ssh, in_tmux)
+        }
+    }
+}
+
+/// Detects the active clipboard strategy from compile-time target OS, process environment, and
+/// `vt100.json` clipboard preference.
+pub fn detect_clipboard_strategy_for_mode(mode: Vt100ClipboardMode) -> ClipboardStrategy {
     let term_program = std::env::var("TERM_PROGRAM").ok();
     let in_ssh = env_var_non_empty("SSH_CONNECTION")
         || env_var_non_empty("SSH_TTY")
         || env_var_non_empty("SSH_CLIENT");
     let in_tmux = env_var_non_empty("TMUX");
-    detect_clipboard_strategy_from_env(
+    detect_clipboard_strategy_from_env_with_mode(
+        mode,
         cfg!(target_os = "macos"),
         term_program.as_deref(),
         in_ssh,
         in_tmux,
     )
+}
+
+/// Detects the active clipboard strategy from compile-time target OS and process environment.
+pub fn detect_clipboard_strategy() -> ClipboardStrategy {
+    detect_clipboard_strategy_for_mode(Vt100ClipboardMode::Auto)
 }
 
 /// Writes an encoded OSC 52 sequence directly to `writer` and flushes it.
@@ -212,7 +243,16 @@ pub async fn copy_to_clipboard<W: Write>(
     writer: &mut W,
     raw: &str,
 ) -> Result<ClipboardStrategy, ClipboardError> {
-    let strategy = detect_clipboard_strategy();
+    copy_to_clipboard_with_mode(writer, raw, Vt100ClipboardMode::Auto).await
+}
+
+/// Copies `raw` to the operator's clipboard honoring `mode` from `vt100.json`.
+pub async fn copy_to_clipboard_with_mode<W: Write>(
+    writer: &mut W,
+    raw: &str,
+    mode: Vt100ClipboardMode,
+) -> Result<ClipboardStrategy, ClipboardError> {
+    let strategy = detect_clipboard_strategy_for_mode(mode);
     copy_to_clipboard_with_strategy(writer, raw, strategy).await
 }
 
@@ -221,6 +261,9 @@ async fn copy_to_clipboard_with_strategy<W: Write>(
     raw: &str,
     strategy: ClipboardStrategy,
 ) -> Result<ClipboardStrategy, ClipboardError> {
+    if matches!(strategy, ClipboardStrategy::Disabled) {
+        return Err(ClipboardError::Disabled);
+    }
     validate_clipboard_payload(raw)?;
     match strategy {
         ClipboardStrategy::Osc52 { in_tmux } => {
@@ -234,6 +277,7 @@ async fn copy_to_clipboard_with_strategy<W: Write>(
         ClipboardStrategy::UnsupportedAppleTerminalSsh => {
             Err(ClipboardError::UnsupportedAppleTerminalSsh)
         }
+        ClipboardStrategy::Disabled => Err(ClipboardError::Disabled),
     }
 }
 
@@ -454,5 +498,40 @@ mod tests {
             copy_via_local_pbcopy("paste\njack").await,
             Err(ClipboardError::ForbiddenChar { codepoint: 0x0A })
         ));
+
+        // Configured `clipboard: "off"` fails closed without writing any bytes.
+        let mut off_writer = FlushTrackingWriter::default();
+        let off_err = copy_to_clipboard_with_mode(
+            &mut off_writer,
+            "https://wiki--homepen.p.example.net",
+            Vt100ClipboardMode::Off,
+        )
+        .await
+        .expect_err("clipboard=off must refuse copy");
+        assert!(matches!(off_err, ClipboardError::Disabled));
+        assert!(off_writer.bytes.is_empty());
+        assert_eq!(off_writer.flushes, 0);
+
+        // Configured `clipboard: "osc52"` forces OSC 52 even on Apple_Terminal + SSH.
+        assert_eq!(
+            detect_clipboard_strategy_from_env_with_mode(
+                Vt100ClipboardMode::Osc52,
+                true,
+                Some("Apple_Terminal"),
+                true,
+                true
+            ),
+            ClipboardStrategy::Osc52 { in_tmux: true }
+        );
+        assert_eq!(
+            detect_clipboard_strategy_from_env_with_mode(
+                Vt100ClipboardMode::Off,
+                false,
+                None,
+                false,
+                false
+            ),
+            ClipboardStrategy::Disabled
+        );
     }
 }

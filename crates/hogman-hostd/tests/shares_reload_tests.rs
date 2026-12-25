@@ -675,7 +675,22 @@ async fn hostd_live_sighup_reloads_shares_from_pid_file_and_serves_new_share_liv
     cancel.cancel();
     run_task.await.unwrap().unwrap();
     assert!(!pid_path.exists());
-    assert!(!lock_path.exists());
+    assert!(
+        lock_path.exists(),
+        "hostd.pid.lock inode must be preserved across shutdown to prevent POSIX flock inode-swap races"
+    );
+    let post_meta = fs::symlink_metadata(&lock_path).unwrap();
+    assert_eq!(post_meta.len(), 0);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(post_meta.permissions().mode() & 0o777, 0o600);
+    }
+    let post_probe = fs::File::open(&lock_path).expect("open preserved hostd.pid.lock");
+    post_probe
+        .try_lock()
+        .expect("preserved hostd.pid.lock must be unlocked after HostdServer shutdown");
+    post_probe.unlock().unwrap();
     up1_cancel.cancel();
     up2_cancel.cancel();
 }

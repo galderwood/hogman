@@ -228,7 +228,7 @@ async fn run_hostd(
     let Some(log_path) = cfg.authority_log_path.clone() else {
         bail!("config must set authority_log_path pointing to persisted Layer-0 authority log");
     };
-    probe_no_live_daemon_lock(config_path, &log_path)?;
+    let pid_guard = acquire_pid_lock_and_probe_no_live_daemon(&cfg, config_path, &log_path)?;
     let (authority_state, _disk_min_owner_epoch) =
         load_or_bootstrap_authority_state(&mut cfg, &log_path, rebootstrap)
             .await
@@ -259,8 +259,11 @@ async fn run_hostd(
     )
     .context("failed to preload cached single-SAN certificates from ACME storage")?;
 
+    // Re-verify no live daemon holds daemon.lock immediately prior to binding the endpoint
+    // while continuously holding `pid_guard` (`hostd.pid.lock`).
     probe_no_live_daemon_lock(config_path, &log_path)?;
-    let server = HostdServer::start(cfg, authority_state, cert_resolver).await?;
+    let server =
+        HostdServer::start_with_pid_guard(cfg, authority_state, cert_resolver, pid_guard).await?;
     let cancel = CancellationToken::new();
     let shutdown_cancel = cancel.clone();
 
@@ -342,6 +345,93 @@ async fn run_bridge_cmd(
     }
 }
 
+/// Returns the unique candidate sibling state directories that could belong to a local
+/// `hogman daemon` sharing `sk_transport` with this `hostd` config:
+/// 1. `config_path.parent()`
+/// 2. `authority_log_path.parent().parent()` (`<state_dir>/logs/<gid>.json` -> `<state_dir>`)
+fn sibling_daemon_state_dirs(config_path: &Path, authority_log_path: &Path) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::with_capacity(2);
+    let config_parent = config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    dirs.push(config_parent);
+
+    if let Some(state_dir) = authority_log_path
+        .parent()
+        .and_then(Path::parent)
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        let candidate = state_dir.to_path_buf();
+        if !dirs.contains(&candidate) {
+            dirs.push(candidate);
+        }
+    }
+    dirs
+}
+
+/// Returns `true` if any candidate sibling directory contains a `hogman daemon` state marker
+/// (`daemon.lock`, `client_state.json`, or `daemon.sock`). Fails closed on unexpected metadata
+/// errors other than `NotFound`.
+fn has_sibling_daemon_state_dir(
+    config_path: &Path,
+    authority_log_path: &Path,
+) -> anyhow::Result<bool> {
+    const MARKERS: &[&str] = &["daemon.lock", "client_state.json", "daemon.sock"];
+    for dir in sibling_daemon_state_dirs(config_path, authority_log_path) {
+        for marker in MARKERS {
+            let p = dir.join(marker);
+            match std::fs::symlink_metadata(&p) {
+                Ok(_) => return Ok(true),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => {
+                    bail!(
+                        "failed inspecting sibling daemon state marker {}: {err}",
+                        p.display()
+                    );
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Acquires `hostd.pid.lock` (`PidFileGuard`) **before** probing sibling `daemon.lock`,
+/// closing the symmetric check-then-act mutual-exclusion race window against `hogman daemon`
+/// (which acquires `daemon.lock` first and then probes `hostd.pid.lock`).
+///
+/// When a sibling daemon state directory exists, a `pid_file` (or `shares_file` implying
+/// `<shares_dir>/hostd.pid`) is mandatory so `hogman daemon` can observe the held flock;
+/// sealed containers without any sibling client state directory remain unaffected.
+fn acquire_pid_lock_and_probe_no_live_daemon(
+    cfg: &HostdConfig,
+    config_path: &Path,
+    authority_log_path: &Path,
+) -> anyhow::Result<Option<crate::config::PidFileGuard>> {
+    let sibling_daemon_present = has_sibling_daemon_state_dir(config_path, authority_log_path)?;
+    let pid_guard = match cfg.effective_pid_file() {
+        Some(pid_path) => Some(crate::config::write_pid_file(&pid_path).with_context(|| {
+            format!(
+                "failed acquiring hostd PID lock at {} before daemon.lock exclusion check",
+                pid_path.display()
+            )
+        })?),
+        None if sibling_daemon_present => {
+            bail!(
+                "refusing to start hogman-hostd alongside a sibling hogman daemon state directory without pid_file configured; set pid_file (or shares_file) so hostd.pid.lock can enforce mutual exclusion with hogman daemon"
+            );
+        }
+        None => None,
+    };
+
+    if let Err(err) = probe_no_live_daemon_lock(config_path, authority_log_path) {
+        drop(pid_guard);
+        return Err(err);
+    }
+    Ok(pid_guard)
+}
+
 /// Non-blockingly probes any existing sibling `daemon.lock` next to `config_path` and in
 /// `authority_log_path`'s grandparent `state_dir` (e.g. `<state_dir>/logs/<gid>.json` ->
 /// `<state_dir>/daemon.lock`) to enforce symmetric `sk_transport` / `NodeId` exclusion
@@ -351,26 +441,8 @@ async fn run_bridge_cmd(
 /// client state directory are unaffected; any held lock, symlink, non-regular file, or
 /// foreign-owned lock fails closed.
 fn probe_no_live_daemon_lock(config_path: &Path, authority_log_path: &Path) -> anyhow::Result<()> {
-    let mut candidates: Vec<PathBuf> = Vec::with_capacity(2);
-    let config_parent = config_path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    candidates.push(config_parent.join("daemon.lock"));
-
-    if let Some(state_dir) = authority_log_path
-        .parent()
-        .and_then(Path::parent)
-        .filter(|p| !p.as_os_str().is_empty())
-    {
-        let log_grandparent_lock = state_dir.join("daemon.lock");
-        if !candidates.contains(&log_grandparent_lock) {
-            candidates.push(log_grandparent_lock);
-        }
-    }
-
-    for lock_path in candidates {
-        probe_single_daemon_lock(&lock_path)?;
+    for dir in sibling_daemon_state_dirs(config_path, authority_log_path) {
+        probe_single_daemon_lock(&dir.join("daemon.lock"))?;
     }
     Ok(())
 }
@@ -636,5 +708,181 @@ mod tests {
                 .is_err(),
             "invalid CLI flag must return Err instead of calling process::exit"
         );
+    }
+
+    #[test]
+    fn b2_acquire_pid_lock_before_daemon_probe_requires_pid_file_and_prevents_concurrent_race() {
+        use hogman_dag::GroupId;
+        use std::sync::{Arc, Barrier};
+
+        let mut rnd = [0u8; 8];
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
+            .expect("rng");
+        let root = std::env::temp_dir().join(format!("hm-hostd-b2-race-{}", hex::encode(rnd)));
+        let sealed_dir = root.join("sealed");
+        let state_dir = root.join("state");
+        let logs_dir = state_dir.join("logs");
+        std::fs::create_dir_all(&sealed_dir).unwrap();
+        std::fs::create_dir_all(&logs_dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::set_permissions(&sealed_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+            std::fs::set_permissions(&logs_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let gid = GroupId::generate().unwrap();
+        let make_cfg = |pid_file: Option<PathBuf>| -> HostdConfig {
+            serde_json::from_value(serde_json::json!({
+                "group_id": gid,
+                "pen_apex": "pens.example",
+                "pid_file": pid_file,
+            }))
+            .expect("valid minimal HostdConfig")
+        };
+
+        // 1. Sealed container without sibling daemon state markers & without pid_file -> Ok(None).
+        let sealed_cfg_path = sealed_dir.join("hostd.json");
+        let sealed_log_path = sealed_dir.join("authority.json");
+        let sealed_guard = acquire_pid_lock_and_probe_no_live_daemon(
+            &make_cfg(None),
+            &sealed_cfg_path,
+            &sealed_log_path,
+        )
+        .expect("sealed container without daemon state dir must proceed without pid_file");
+        assert!(sealed_guard.is_none());
+
+        // 2. Sibling daemon state dir (`client_state.json` present) WITHOUT pid_file -> MUST fail closed!
+        std::fs::write(state_dir.join("client_state.json"), b"{}").unwrap();
+        let hostd_cfg_path = state_dir.join("hostd.json");
+        let hostd_log_path = logs_dir.join("pen.json");
+        let err = acquire_pid_lock_and_probe_no_live_daemon(
+            &make_cfg(None),
+            &hostd_cfg_path,
+            &hostd_log_path,
+        )
+        .expect_err("sibling daemon state dir without pid_file must fail closed");
+        assert!(
+            err.to_string().contains("without pid_file configured"),
+            "unexpected error: {err:#}"
+        );
+
+        // 3. Symmetric race window test (50 synchronized rounds):
+        //    Thread A (`hostd`): acquire hostd.pid.lock -> probe daemon.lock
+        //    Thread B (`daemon`): acquire daemon.lock -> probe hostd.pid.lock
+        //    Because both acquire their own flock BEFORE probing the peer flock, BOTH can NEVER
+        //    succeed simultaneously!
+        let pid_path = state_dir.join("hostd.pid");
+        let pid_lock = crate::config::pid_lock_path(&pid_path);
+        let daemon_lock_path = state_dir.join("daemon.lock");
+        {
+            let f = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&daemon_lock_path)
+                .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                f.set_permissions(std::fs::Permissions::from_mode(0o600))
+                    .unwrap();
+            }
+        }
+
+        let mut hostd_wins = 0usize;
+        let mut daemon_wins = 0usize;
+        let mut mutual_backoffs = 0usize;
+        for _ in 0..50 {
+            let start_barrier = Arc::new(Barrier::new(2));
+            let hold_barrier = Arc::new(Barrier::new(2));
+
+            let b1 = Arc::clone(&start_barrier);
+            let h1 = Arc::clone(&hold_barrier);
+            let cfg_a = make_cfg(Some(pid_path.clone()));
+            let cfg_path_a = hostd_cfg_path.clone();
+            let log_path_a = hostd_log_path.clone();
+            let t_hostd = std::thread::spawn(move || {
+                b1.wait();
+                let res =
+                    acquire_pid_lock_and_probe_no_live_daemon(&cfg_a, &cfg_path_a, &log_path_a);
+                let won = res.is_ok();
+                h1.wait();
+                drop(res);
+                won
+            });
+
+            let b2 = Arc::clone(&start_barrier);
+            let h2 = Arc::clone(&hold_barrier);
+            let dlock_path = daemon_lock_path.clone();
+            let plock_path = pid_lock.clone();
+            let t_daemon = std::thread::spawn(move || {
+                b2.wait();
+                let dfile = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&dlock_path)
+                    .unwrap();
+                let mut won = false;
+                if dfile.try_lock().is_ok() {
+                    let hostd_held = match std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(&plock_path)
+                    {
+                        Ok(pf) => match pf.try_lock() {
+                            Ok(()) => {
+                                let _ = pf.unlock();
+                                false
+                            }
+                            Err(std::fs::TryLockError::WouldBlock) => true,
+                            Err(e) => panic!("unexpected pid lock probe err: {e}"),
+                        },
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+                        Err(e) => panic!("unexpected pid lock open err: {e}"),
+                    };
+                    if !hostd_held {
+                        won = true;
+                    } else {
+                        let _ = dfile.unlock();
+                    }
+                }
+                h2.wait();
+                let _ = dfile.unlock();
+                drop(dfile);
+                won
+            });
+
+            let h_won = t_hostd.join().unwrap();
+            let d_won = t_daemon.join().unwrap();
+            assert!(
+                !(h_won && d_won),
+                "hostd serve and hogman daemon MUST NEVER both win mutual exclusion simultaneously!"
+            );
+            match (h_won, d_won) {
+                (true, false) => hostd_wins += 1,
+                (false, true) => daemon_wins += 1,
+                (false, false) => mutual_backoffs += 1,
+                (true, true) => unreachable!(),
+            }
+        }
+        assert!(
+            hostd_wins + daemon_wins + mutual_backoffs == 50,
+            "all 50 race rounds accounted for"
+        );
+        assert!(
+            !pid_path.exists(),
+            "hostd.pid must be cleaned up after guard drop"
+        );
+        let probe = std::fs::File::open(&pid_lock).expect("open preserved hostd.pid.lock");
+        probe
+            .try_lock()
+            .expect("hostd.pid.lock must be unlocked after race rounds");
+        probe.unlock().unwrap();
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

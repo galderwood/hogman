@@ -226,10 +226,24 @@ impl HostdServer {
     /// Initializes a standalone [`HostdServer`] from local [`HostdConfig`], an initial verified
     /// Layer-0 [`AuthorityState`], and a [`ShareCertResolver`] (populated from
     /// `hogman-acme::CertManager` or local single-SAN certs).
+    /// Starts `HostdServer` (binding its dedicated `ManagedPenEndpoint`).
     pub async fn start(
         config: HostdConfig,
         authority_state: AuthorityState,
         cert_resolver: Arc<ShareCertResolver>,
+    ) -> Result<Arc<Self>> {
+        Self::start_with_pid_guard(config, authority_state, cert_resolver, None).await
+    }
+
+    /// Starts `HostdServer`, adopting an already-held `preacquired_pid_guard` if provided
+    /// (used by `hogman hostd serve` to hold `hostd.pid.lock` before probing sibling
+    /// `daemon.lock` and before binding `ManagedPenEndpoint`, eliminating the check-then-act
+    /// mutual-exclusion race window).
+    pub async fn start_with_pid_guard(
+        config: HostdConfig,
+        authority_state: AuthorityState,
+        cert_resolver: Arc<ShareCertResolver>,
+        preacquired_pid_guard: Option<PidFileGuard>,
     ) -> Result<Arc<Self>> {
         hogman_net::ensure_crypto_provider();
         config.validate()?;
@@ -285,6 +299,14 @@ impl HostdServer {
             ALPN_REVOCATION_PUSH.to_vec(),
         ];
         ep_cfg.ca_mode = ca_report.to_net_ca_root_mode(config.sealed_sidecar);
+
+        let pid_file_guard = match preacquired_pid_guard {
+            Some(guard) => Some(guard),
+            None => match config.effective_pid_file() {
+                Some(pid_path) => Some(write_pid_file(&pid_path)?),
+                None => None,
+            },
+        };
 
         let endpoint = ManagedPenEndpoint::bind(ep_cfg).await?;
         let dial_guard = DialGuard::new();
@@ -344,11 +366,6 @@ impl HostdServer {
 
         #[cfg(unix)]
         let sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
-
-        let pid_file_guard = match config.effective_pid_file() {
-            Some(pid_path) => Some(write_pid_file(&pid_path)?),
-            None => None,
-        };
 
         Ok(Arc::new(Self {
             config,

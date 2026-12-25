@@ -941,6 +941,140 @@ fn verify_existing_regular_target(target: &Path) -> anyhow::Result<()> {
     }
 }
 
+/// Legacy standalone host daemon executable filename retired during single-binary cutover.
+pub const LEGACY_HOSTD_BINARY_NAME: &str = if cfg!(windows) {
+    "hogman-hostd.exe"
+} else {
+    "hogman-hostd"
+};
+
+/// Safely removes a stale regular-file same-UID sibling `hogman-hostd` / `hogman-hostd.exe`
+/// binary next to `hogman_binary`, strictly enforcing `O_NOFOLLOW | O_NONBLOCK` on Unix and
+/// rejecting symlinks, reparse points, directories, and foreign-owned files.
+///
+/// Returns `Ok(Some(removed_path))` when a stale binary was removed, `Ok(None)` when absent.
+/// Callers MUST invoke this strictly AFTER confirming legacy per-user `ServiceKind::Hostd`
+/// has stopped (`S6`, `#5413`).
+pub fn remove_stale_sibling_hostd_binary(hogman_binary: &Path) -> anyhow::Result<Option<PathBuf>> {
+    let Some(parent) = hogman_binary.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(None);
+    };
+    let parent_meta = std::fs::symlink_metadata(parent).with_context(|| {
+        format!(
+            "cannot inspect install directory '{}' before removing legacy {LEGACY_HOSTD_BINARY_NAME}",
+            parent.display()
+        )
+    })?;
+    if parent_meta.file_type().is_symlink() || !parent_meta.file_type().is_dir() {
+        bail!(
+            "refusing to remove legacy {LEGACY_HOSTD_BINARY_NAME}: install directory '{}' is a symlink or not a directory",
+            parent.display()
+        );
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (parent_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            bail!(
+                "refusing to remove legacy {LEGACY_HOSTD_BINARY_NAME}: install directory '{}' is a reparse point",
+                parent.display()
+            );
+        }
+    }
+
+    let candidate = parent.join(LEGACY_HOSTD_BINARY_NAME);
+    if candidate == hogman_binary {
+        return Ok(None);
+    }
+
+    let lmeta = match std::fs::symlink_metadata(&candidate) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!(
+                    "failed inspecting stale legacy binary '{}'",
+                    candidate.display()
+                )
+            });
+        }
+    };
+    if lmeta.file_type().is_symlink() {
+        bail!(
+            "refusing to remove symlink legacy binary '{}'",
+            candidate.display()
+        );
+    }
+    if !lmeta.file_type().is_file() {
+        bail!(
+            "refusing to remove non-regular legacy binary '{}'",
+            candidate.display()
+        );
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (lmeta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            bail!(
+                "refusing to remove reparse-point legacy binary '{}'",
+                candidate.display()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        let expected_uid = crate::peer_uid::current_uid().map_err(|e| anyhow::anyhow!("{e}"))?;
+        if lmeta.uid() != expected_uid {
+            bail!(
+                "refusing to remove legacy binary '{}' owned by UID {} (expected UID {expected_uid})",
+                candidate.display(),
+                lmeta.uid()
+            );
+        }
+        let file = match std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(crate::state::unix_o_nofollow() | crate::state::unix_o_nonblock())
+            .open(&candidate)
+        {
+            Ok(f) => f,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                bail!(
+                    "refusing to remove legacy binary '{}' (O_NOFOLLOW check failed): {err}",
+                    candidate.display()
+                );
+            }
+        };
+        let fmeta = file.metadata()?;
+        if !fmeta.file_type().is_file()
+            || fmeta.uid() != expected_uid
+            || fmeta.dev() != lmeta.dev()
+            || fmeta.ino() != lmeta.ino()
+        {
+            bail!(
+                "refusing to remove legacy binary '{}': target changed during O_NOFOLLOW verification",
+                candidate.display()
+            );
+        }
+        drop(file);
+    }
+
+    match std::fs::remove_file(&candidate) {
+        Ok(()) => Ok(Some(candidate)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err).with_context(|| {
+            format!(
+                "failed removing stale legacy binary '{}'",
+                candidate.display()
+            )
+        }),
+    }
+}
+
 /// Safely removes an existing regular file owned by the current user, refusing symlinks,
 /// directories, or foreign-owned files. Returns `Ok(true)` if removed, `Ok(false)` if absent.
 pub(crate) fn remove_verified_regular_file(target: &Path) -> anyhow::Result<bool> {
@@ -1431,6 +1565,12 @@ fn check_legacy_pid_file_not_live(hostd_json: &Path, pid_path: &Path) -> anyhow:
             return Ok(());
         }
         PidLockProbe::Missing => {}
+    }
+
+    if pid == std::process::id() {
+        // Without an active sibling `.lock`, a PID matching our own daemon process can only
+        // come from OS PID reuse of a stale legacy `hostd.pid` file — never self-block.
+        return Ok(());
     }
 
     if is_pid_alive(pid)? {

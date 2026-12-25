@@ -1559,3 +1559,90 @@ fn b1_ensure_no_live_legacy_hostd_blocks_live_pid_and_flock_and_allows_stale_pid
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[cfg(unix)]
+#[test]
+fn b1_ensure_no_live_legacy_hostd_skips_own_pid_without_lock_and_still_blocks_child_pid() {
+    let tmp = make_temp_dir("b1-own-pid-reuse");
+    let state_dir = tmp.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let gid = GroupId::generate().unwrap();
+    let pid_path = state_dir.join("hostd.pid");
+    let hostd_json = state_dir.join("hostd.json");
+    std::fs::write(
+        &hostd_json,
+        serde_json::json!({
+            "group_id": gid.to_hex(),
+            "pid_file": pid_path,
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Own PID in stale `hostd.pid` WITHOUT sibling `.lock` must NOT self-block (#5450).
+    std::fs::write(&pid_path, format!("{}\n", std::process::id())).unwrap();
+    ensure_no_live_legacy_hostd(&state_dir)
+        .expect("own PID in stale pid_file without .lock must not self-block");
+
+    // External live child PID WITHOUT sibling `.lock` MUST still block fail-closed!
+    let mut sleeper = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .spawn()
+        .expect("spawn /bin/sleep");
+    let child_pid = sleeper.id();
+    std::fs::write(&pid_path, format!("{child_pid}\n")).unwrap();
+    let err = ensure_no_live_legacy_hostd(&state_dir)
+        .expect_err("external live child PID without .lock must still block");
+    assert!(
+        err.to_string().contains("live process")
+            && err.to_string().contains(&child_pid.to_string()),
+        "unexpected child PID error: {err:#}"
+    );
+
+    let _ = sleeper.kill();
+    let _ = sleeper.wait();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn remove_stale_sibling_hostd_binary_removes_regular_file_and_refuses_symlinks() {
+    let tmp = make_temp_dir("remove-stale-hostd");
+    let bin_dir = tmp.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let hogman_bin = bin_dir.join("hogman");
+    std::fs::write(&hogman_bin, b"#!/bin/sh\nexit 0\n").unwrap();
+
+    // Absent sibling -> Ok(None).
+    assert_eq!(
+        remove_stale_sibling_hostd_binary(&hogman_bin).unwrap(),
+        None
+    );
+
+    // Regular same-UID sibling -> removed and returned.
+    let stale = bin_dir.join(LEGACY_HOSTD_BINARY_NAME);
+    std::fs::write(&stale, b"#!/bin/sh\necho old-hostd\n").unwrap();
+    let removed = remove_stale_sibling_hostd_binary(&hogman_bin).unwrap();
+    assert_eq!(removed.as_deref(), Some(stale.as_path()));
+    assert!(!stale.exists(), "stale regular sibling must be unlinked");
+
+    // Symlink sibling -> refused and target untouched!
+    #[cfg(unix)]
+    {
+        let decoy = tmp.join("decoy-keep");
+        std::fs::write(&decoy, b"keep-me").unwrap();
+        std::os::unix::fs::symlink(&decoy, &stale).unwrap();
+        let err = remove_stale_sibling_hostd_binary(&hogman_bin)
+            .expect_err("symlink sibling hogman-hostd must be refused");
+        assert!(
+            err.to_string().contains("symlink"),
+            "expected symlink refusal, got: {err:#}"
+        );
+        assert!(
+            std::fs::symlink_metadata(&stale).is_ok(),
+            "symlink itself must not be unlinked on refusal"
+        );
+        assert_eq!(std::fs::read(&decoy).unwrap(), b"keep-me");
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

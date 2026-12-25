@@ -1385,6 +1385,16 @@ async fn daemon_offline_startup_and_sse_reconnect_pobox_sync_and_inbox_watch_ndj
     //    then we drop Bob's open SSE connection so Bob reconnects `/watch`, drains PO Box on
     //    reconnect, emits `MessageReceived` onto `ipc.sock` `events`, and `hogman inbox --watch`
     //    immediately flushes line 2!
+    //    Advance past `msg1`'s integer second so `msg2.received_at_unix > msg1.received_at_unix`
+    //    deterministically for the `--since <msg1_id>` assertion below (independent of random msg_id).
+    let msg1_received_at = obj1["received_at_unix"]
+        .as_i64()
+        .expect("obj1 must carry received_at_unix");
+    let ticked = wait_until(Duration::from_secs(3), || async {
+        unix_now_secs() > msg1_received_at
+    })
+    .await;
+    assert!(ticked, "clock must advance past msg1 received_at_unix");
     let send2 = run_hogman_json(
         &alice_dir,
         &[

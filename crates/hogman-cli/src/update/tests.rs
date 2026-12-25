@@ -17,15 +17,12 @@ use data_encoding::BASE64;
 use tokio::net::TcpListener;
 use url::Url;
 
-#[cfg(unix)]
-use super::download::create_unix_rollback_link;
 use super::download::{
-    DownloadRetryPolicy, HOSTD_BINARY_NAME, StagedBinary, UpdateProgressEvent, apply_update,
-    apply_update_with_policy, apply_update_with_progress, check_for_update,
-    check_for_update_with_progress, check_for_update_with_sibling, cleanup_stale_rollback_backups,
-    cleanup_stale_windows_backups, commit_staged_binaries_with, has_sibling_hostd_next_to,
-    platform_asset_name, platform_hostd_asset_name, refresh_windows_native_host_copy_if_present,
-    validate_redirect_target, validate_releases_base_url, verify_open_staged_file_sha256,
+    DownloadRetryPolicy, UpdateProgressEvent, apply_update, apply_update_with_policy,
+    apply_update_with_progress, check_for_update, check_for_update_with_progress,
+    cleanup_stale_windows_backups, platform_asset_name,
+    refresh_windows_native_host_copy_if_present, validate_redirect_target,
+    validate_releases_base_url, verify_open_staged_file_sha256,
 };
 use super::verifier::{
     MAX_MANIFEST_BYTES, ML_DSA_87_SIG_LEN, PINNED_ED25519_SPKI_B64, PINNED_MLDSA87_PUB_B64,
@@ -1514,37 +1511,18 @@ async fn redirect_policy_lookalike_downgrade_hop_cap_oversized_body_and_windows_
         "{hop_err}"
     );
 
-    // 3. Stale Windows `.hogman-old-*.exe` backup cleanup must NEVER delete an in-flight
-    //    `.hogman-swap-rollback-*.exe` rollback copy, while `cleanup_stale_rollback_backups`
-    //    cleans both Unix `.hogman-rollback-*.tmp` and Windows `.hogman-swap-rollback-*.exe`.
+    // 3. Stale Windows `.hogman-old-*.exe` backup cleanup removes old backups while leaving
+    //    unrelated executables intact.
     let win_parent = dir.join("win-bin");
     std::fs::create_dir_all(&win_parent).unwrap();
     let stale_old = win_parent.join(".hogman-old-deadbeef.exe");
-    let swap_rb = win_parent.join(".hogman-swap-rollback-12345678.exe");
-    let unix_rb = win_parent.join(".hogman-rollback-cafebabe.tmp");
     let unrelated = win_parent.join("keep-me.exe");
     std::fs::write(&stale_old, b"stale").unwrap();
-    std::fs::write(&swap_rb, b"in-flight-rollback").unwrap();
-    std::fs::write(&unix_rb, b"unix-rollback").unwrap();
     std::fs::write(&unrelated, b"keep").unwrap();
     cleanup_stale_windows_backups(&win_parent);
     assert!(
         !stale_old.exists(),
         "stale .hogman-old-*.exe must be removed"
-    );
-    assert!(
-        swap_rb.exists(),
-        "cleanup_stale_windows_backups must NEVER delete .hogman-swap-rollback-*.exe"
-    );
-    assert!(unrelated.exists(), "unrelated executable must stay intact");
-    cleanup_stale_rollback_backups(&win_parent);
-    assert!(
-        !swap_rb.exists(),
-        "cleanup_stale_rollback_backups must remove stale .hogman-swap-rollback-*.exe"
-    );
-    assert!(
-        !unix_rb.exists(),
-        "cleanup_stale_rollback_backups must remove stale .hogman-rollback-*.tmp"
     );
     assert!(unrelated.exists(), "unrelated executable must stay intact");
 
@@ -1615,36 +1593,18 @@ fn open_staged_fd_rehash_rewinds_and_rejects_unix_inode_swap() {
 }
 
 #[tokio::test]
-async fn apply_update_handles_hogman_only_and_sibling_hogman_hostd_atomically() {
+async fn apply_update_replaces_single_hogman_binary_without_requiring_legacy_hostd_asset() {
     let signer = EphemeralSigner::generate();
     let cli_asset = platform_asset_name().unwrap();
-    let hostd_asset = platform_hostd_asset_name().unwrap();
 
     let old_cli = b"#!/bin/sh\necho hogman-0.2.0\n".to_vec();
-    let old_hostd = b"#!/bin/sh\necho hogman-hostd-0.2.0\n".to_vec();
     let new_cli_v21 = b"#!/bin/sh\necho hogman-0.2.1\n".to_vec();
-    let new_hostd_v21 = b"#!/bin/sh\necho hogman-hostd-0.2.1\n".to_vec();
+    let expected_cli_v22 = b"#!/bin/sh\necho hogman-0.2.2\n".to_vec();
 
-    // Release v0.2.1 (serial 510): includes both hogman and hogman-hostd.
-    let manifest_v21 = build_manifest(
-        "0.2.1",
-        510,
-        &[(cli_asset, &new_cli_v21), (hostd_asset, &new_hostd_v21)],
-    );
-    // Release v0.2.2 (serial 520): valid hogman, tampered hogman-hostd bytes!
-    let new_cli_v22 = b"#!/bin/sh\necho hogman-0.2.2\n".to_vec();
-    let expected_hostd_v22 = b"#!/bin/sh\necho hogman-hostd-0.2.2\n".to_vec();
-    let manifest_v22 = build_manifest(
-        "0.2.2",
-        520,
-        &[
-            (cli_asset, &new_cli_v22),
-            (hostd_asset, &expected_hostd_v22),
-        ],
-    );
-    // Release v0.2.3 (serial 530): manifest omits hogman-hostd entry entirely.
-    let new_cli_v23 = b"#!/bin/sh\necho hogman-0.2.3\n".to_vec();
-    let manifest_v23 = build_manifest("0.2.3", 530, &[(cli_asset, &new_cli_v23)]);
+    // Release v0.2.1 (serial 510): strictly single-binary hogman asset (no hogman-hostd-*).
+    let manifest_v21 = build_manifest("0.2.1", 510, &[(cli_asset, &new_cli_v21)]);
+    // Release v0.2.2 (serial 520): tampered hogman binary bytes.
+    let manifest_v22 = build_manifest("0.2.2", 520, &[(cli_asset, &expected_cli_v22)]);
 
     let mut files = BTreeMap::new();
     files.insert("latest/download/latest".to_owned(), b"0.2.1\n".to_vec());
@@ -1652,7 +1612,6 @@ async fn apply_update_handles_hogman_only_and_sibling_hogman_hostd_atomically() 
     for (tag, serial, manifest) in [
         ("v0.2.1", 510u64, &manifest_v21),
         ("v0.2.2", 520u64, &manifest_v22),
-        ("v0.2.3", 530u64, &manifest_v23),
     ] {
         files.insert(
             format!("download/{tag}/hogman-SHA256SUMS"),
@@ -1670,15 +1629,9 @@ async fn apply_update_handles_hogman_only_and_sibling_hogman_hostd_atomically() 
     }
     files.insert(format!("download/v0.2.1/{cli_asset}"), new_cli_v21.clone());
     files.insert(
-        format!("download/v0.2.1/{hostd_asset}"),
-        new_hostd_v21.clone(),
+        format!("download/v0.2.2/{cli_asset}"),
+        b"TAMPERED HOGMAN BYTES".to_vec(),
     );
-    files.insert(format!("download/v0.2.2/{cli_asset}"), new_cli_v22);
-    files.insert(
-        format!("download/v0.2.2/{hostd_asset}"),
-        b"TAMPERED HOSTD BYTES".to_vec(),
-    );
-    files.insert(format!("download/v0.2.3/{cli_asset}"), new_cli_v23);
 
     let base_url = spawn_mock_release_server(MockReleaseServerState {
         files,
@@ -1686,68 +1639,26 @@ async fn apply_update_handles_hogman_only_and_sibling_hogman_hostd_atomically() 
     })
     .await;
 
-    // 1. hogman-only install (no sibling hogman-hostd): only hogman is updated.
-    let dir_only = temp_dir("cli-only");
-    let state_only = dir_only.join("state");
-    let bin_only = dir_only.join("bin");
-    std::fs::create_dir_all(&bin_only).unwrap();
-    let cli_only_path = bin_only.join("hogman");
-    std::fs::write(&cli_only_path, &old_cli).unwrap();
+    let dir = temp_dir("single-binary");
+    let state_dir = dir.join("state");
+    let bin_dir = dir.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let cli_path = bin_dir.join("hogman");
+    let legacy_sibling = bin_dir.join(crate::service::LEGACY_HOSTD_BINARY_NAME);
+    std::fs::write(&cli_path, &old_cli).unwrap();
+    // Even if a stale legacy sibling hogman-hostd file sits next to hogman, apply_update
+    // must strictly update hogman from the single-binary manifest and NEVER touch or delete
+    // the sibling before legacy ServiceKind::Hostd retirement runs in cli/update.rs!
+    std::fs::write(&legacy_sibling, b"#!/bin/sh\necho legacy-hostd\n").unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&cli_only_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&cli_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&legacy_sibling, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    assert!(
-        !has_sibling_hostd_next_to(&cli_only_path),
-        "hogman-only install must report no sibling hogman-hostd"
-    );
-    let chk_only = check_for_update_with_sibling(
-        &state_only,
-        Some(&base_url),
-        None,
-        "0.2.0",
-        false,
-        &signer.keyring,
-        &signer.promotion_keyring,
-    )
-    .await
-    .expect("check_for_update_with_sibling(false) must succeed");
-    assert!(
-        chk_only.hostd_asset_name.is_none(),
-        "check_for_update must omit hostd_asset_name when no sibling hogman-hostd exists"
-    );
-    assert!(
-        chk_only.hostd_sha256.is_none(),
-        "check_for_update must omit hostd_sha256 when no sibling hogman-hostd exists"
-    );
-    assert!(!chk_only.hostd_updated);
-
-    let chk_with_sibling = check_for_update_with_sibling(
-        &state_only,
-        Some(&base_url),
-        None,
-        "0.2.0",
-        true,
-        &signer.keyring,
-        &signer.promotion_keyring,
-    )
-    .await
-    .expect("check_for_update_with_sibling(true) must succeed");
-    assert_eq!(
-        chk_with_sibling.hostd_asset_name.as_deref(),
-        Some(hostd_asset)
-    );
-    assert_eq!(
-        chk_with_sibling.hostd_sha256.as_deref(),
-        Some(hex::encode(digest(&SHA256, &new_hostd_v21).as_ref()).as_str())
-    );
-    assert!(!chk_with_sibling.hostd_updated);
-
-    let res_only = apply_update(
-        &state_only,
-        &cli_only_path,
+    let chk = check_for_update(
+        &state_dir,
         Some(&base_url),
         None,
         "0.2.0",
@@ -1755,46 +1666,14 @@ async fn apply_update_handles_hogman_only_and_sibling_hogman_hostd_atomically() 
         &signer.promotion_keyring,
     )
     .await
-    .expect("hogman-only apply_update must succeed");
-    assert!(res_only.updated);
-    assert!(!res_only.hostd_updated);
-    assert!(res_only.hostd_target_path.is_none());
-    assert!(res_only.hostd_asset_name.is_none());
-    assert_eq!(std::fs::read(&cli_only_path).unwrap(), new_cli_v21);
-    assert!(
-        !bin_only.join(HOSTD_BINARY_NAME).exists(),
-        "hogman-only update must not create hogman-hostd when absent"
-    );
-    assert_eq!(read_update_serial(&state_only).unwrap(), 510);
+    .expect("check_for_update must succeed for single-binary manifest");
+    assert_eq!(chk.asset_name, cli_asset);
+    assert!(!chk.up_to_date);
+    assert!(!chk.updated);
 
-    // 2. hogman + sibling hogman-hostd: BOTH binaries verified against same SHA256SUMS and updated!
-    let dir_both = temp_dir("cli-and-hostd");
-    let state_both = dir_both.join("state");
-    let bin_both = dir_both.join("bin");
-    std::fs::create_dir_all(&bin_both).unwrap();
-    let cli_both_path = bin_both.join("hogman");
-    let hostd_both_path = bin_both.join(HOSTD_BINARY_NAME);
-    std::fs::write(&cli_both_path, &old_cli).unwrap();
-    std::fs::write(&hostd_both_path, &old_hostd).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&cli_both_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::set_permissions(&hostd_both_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
-    assert!(
-        has_sibling_hostd_next_to(&cli_both_path),
-        "install with sibling hogman-hostd must detect it"
-    );
-    // Plant a stray rollback temp file from a hypothetical interrupted prior swap to confirm
-    // startup cleanup in `apply_update` removes it.
-    let stray_rollback = bin_both.join(".hogman-rollback-deadbeefcafebabe.tmp");
-    std::fs::write(&stray_rollback, b"stale-rollback").unwrap();
-
-    let res_both = apply_update(
-        &state_both,
-        &cli_both_path,
+    let res = apply_update(
+        &state_dir,
+        &cli_path,
         Some(&base_url),
         None,
         "0.2.0",
@@ -1802,38 +1681,20 @@ async fn apply_update_handles_hogman_only_and_sibling_hogman_hostd_atomically() 
         &signer.promotion_keyring,
     )
     .await
-    .expect("hogman + sibling hogman-hostd apply_update must succeed");
+    .expect("single-binary apply_update must succeed without hogman-hostd asset");
+    assert!(res.updated);
+    assert!(!res.up_to_date);
+    assert_eq!(std::fs::read(&cli_path).unwrap(), new_cli_v21);
     assert!(
-        !stray_rollback.exists(),
-        "apply_update must clean up stray .hogman-rollback-*.tmp files at startup"
+        legacy_sibling.exists(),
+        "apply_update must leave sibling hogman-hostd removal strictly to post-retirement cutover"
     );
-    assert!(res_both.updated);
-    assert!(res_both.hostd_updated);
-    assert_eq!(res_both.hostd_asset_name.as_deref(), Some(hostd_asset));
-    assert_eq!(
-        res_both.hostd_sha256.as_deref(),
-        Some(hex::encode(digest(&SHA256, &new_hostd_v21).as_ref()).as_str())
-    );
-    assert_eq!(
-        res_both.hostd_target_path.as_deref(),
-        Some(std::fs::canonicalize(&hostd_both_path).unwrap().as_path())
-    );
-    assert_eq!(std::fs::read(&cli_both_path).unwrap(), new_cli_v21);
-    assert_eq!(std::fs::read(&hostd_both_path).unwrap(), new_hostd_v21);
-    assert_eq!(read_update_serial(&state_both).unwrap(), 510);
+    assert_eq!(read_update_serial(&state_dir).unwrap(), 510);
 
-    // JSON output includes sibling hogman-hostd update details.
-    let outcome_json = serde_json::to_value(&res_both).unwrap();
-    assert_eq!(outcome_json["hostd_updated"], serde_json::json!(true));
-    assert_eq!(
-        outcome_json["hostd_asset_name"],
-        serde_json::json!(hostd_asset)
-    );
-
-    // 3. Tampered sibling hogman-hostd (v0.2.2) MUST fail closed without replacing hogman or advancing serial!
+    // Tampered v0.2.2 MUST fail closed without replacing hogman or advancing serial.
     let sha_err = apply_update(
-        &state_both,
-        &cli_both_path,
+        &state_dir,
+        &cli_path,
         Some(&base_url),
         Some("v0.2.2"),
         "0.2.1",
@@ -1841,133 +1702,27 @@ async fn apply_update_handles_hogman_only_and_sibling_hogman_hostd_atomically() 
         &signer.promotion_keyring,
     )
     .await
-    .expect_err("tampered sibling hogman-hostd must fail closed");
+    .expect_err("tampered hogman binary must fail closed");
     assert!(
         sha_err.to_string().contains("SHA-256"),
         "expected SHA-256 mismatch error, got: {sha_err}"
     );
-    assert_eq!(
-        std::fs::read(&cli_both_path).unwrap(),
-        new_cli_v21,
-        "hogman must stay untouched when sibling hogman-hostd fails verification"
-    );
-    assert_eq!(std::fs::read(&hostd_both_path).unwrap(), new_hostd_v21);
-    assert_eq!(read_update_serial(&state_both).unwrap(), 510);
-    // Ensure zero leftover temp files in bin_both!
-    let leftover_tmps: Vec<_> = std::fs::read_dir(&bin_both)
+    assert_eq!(std::fs::read(&cli_path).unwrap(), new_cli_v21);
+    assert_eq!(read_update_serial(&state_dir).unwrap(), 510);
+    let leftover_tmps: Vec<_> = std::fs::read_dir(&bin_dir)
         .unwrap()
         .flatten()
         .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
         .collect();
     assert!(
         leftover_tmps.is_empty(),
-        "failed sibling update must not leave .tmp files behind: {leftover_tmps:?}"
+        "failed update must not leave .tmp files behind: {leftover_tmps:?}"
     );
 
-    // 4. Release manifest omitting hogman-hostd (v0.2.3) MUST fail closed when sibling hogman-hostd exists!
-    let missing_err = apply_update(
-        &state_both,
-        &cli_both_path,
-        Some(&base_url),
-        Some("v0.2.3"),
-        "0.2.1",
-        &signer.keyring,
-        &signer.promotion_keyring,
-    )
-    .await
-    .expect_err("missing sibling hogman-hostd manifest entry must fail closed");
-    assert!(
-        missing_err.to_string().contains(hostd_asset),
-        "expected missing sibling asset error, got: {missing_err}"
-    );
-    assert_eq!(std::fs::read(&cli_both_path).unwrap(), new_cli_v21);
-    assert_eq!(std::fs::read(&hostd_both_path).unwrap(), new_hostd_v21);
-    assert_eq!(read_update_serial(&state_both).unwrap(), 510);
-
-    // 5. Symlink sibling hogman-hostd MUST fail closed before modifying anything!
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir_sym = temp_dir("sibling-symlink");
-        let state_sym = dir_sym.join("state");
-        let bin_sym = dir_sym.join("bin");
-        std::fs::create_dir_all(&bin_sym).unwrap();
-        let cli_sym = bin_sym.join("hogman");
-        let decoy = dir_sym.join("decoy-hostd");
-        std::fs::write(&cli_sym, &old_cli).unwrap();
-        std::fs::write(&decoy, b"keep-decoy").unwrap();
-        std::fs::set_permissions(&cli_sym, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::set_permissions(&decoy, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::os::unix::fs::symlink(&decoy, bin_sym.join(HOSTD_BINARY_NAME)).unwrap();
-
-        let sym_err = apply_update(
-            &state_sym,
-            &cli_sym,
-            Some(&base_url),
-            None,
-            "0.2.0",
-            &signer.keyring,
-            &signer.promotion_keyring,
-        )
-        .await
-        .expect_err("symlink sibling hogman-hostd must fail closed");
-        assert!(
-            sym_err.to_string().contains("symlink"),
-            "expected symlink refusal error, got: {sym_err}"
-        );
-        assert_eq!(std::fs::read(&cli_sym).unwrap(), old_cli);
-        assert_eq!(std::fs::read(&decoy).unwrap(), b"keep-decoy");
-        let _ = std::fs::remove_dir_all(&dir_sym);
-    }
-
-    // 6. Stale sibling `hogman-hostd` MUST be repaired even when `hogman` is already up to date
-    //    (same version & same serial), without bumping `update_serial`!
-    std::fs::write(&hostd_both_path, &old_hostd).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&hostd_both_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    let repaired = apply_update(
-        &state_both,
-        &cli_both_path,
-        Some(&base_url),
-        None,
-        "0.2.1",
-        &signer.keyring,
-        &signer.promotion_keyring,
-    )
-    .await
-    .expect("stale sibling hogman-hostd repair must succeed while hogman is up to date");
-    assert!(
-        !repaired.up_to_date,
-        "repairing stale sibling hogman-hostd should report up_to_date=false"
-    );
-    assert!(
-        !repaired.updated,
-        "hogman itself was already up to date and must report updated=false"
-    );
-    assert!(
-        repaired.hostd_updated,
-        "repaired sibling hogman-hostd must report hostd_updated=true"
-    );
-    assert_eq!(
-        repaired.hostd_target_path.as_deref(),
-        Some(std::fs::canonicalize(&hostd_both_path).unwrap().as_path())
-    );
-    assert_eq!(std::fs::read(&cli_both_path).unwrap(), new_cli_v21);
-    assert_eq!(std::fs::read(&hostd_both_path).unwrap(), new_hostd_v21);
-    assert_eq!(
-        read_update_serial(&state_both).unwrap(),
-        510,
-        "repairing sibling hogman-hostd must not bump update_serial"
-    );
-
-    // Re-running right after repair sees matching SHA-256 and reports up_to_date=true.
-    let after_repair = apply_update(
-        &state_both,
-        &cli_both_path,
+    // Re-running at v0.2.1 reports up_to_date=true without touching serial.
+    let up_to_date = apply_update(
+        &state_dir,
+        &cli_path,
         Some(&base_url),
         None,
         "0.2.1",
@@ -1976,136 +1731,17 @@ async fn apply_update_handles_hogman_only_and_sibling_hogman_hostd_atomically() 
     )
     .await
     .expect("subsequent up-to-date check must succeed");
-    assert!(after_repair.up_to_date);
-    assert!(!after_repair.updated);
-    assert!(!after_repair.hostd_updated);
-    assert_eq!(read_update_serial(&state_both).unwrap(), 510);
-
-    let _ = std::fs::remove_dir_all(&dir_only);
-    let _ = std::fs::remove_dir_all(&dir_both);
-}
-
-#[test]
-fn two_binary_commit_rolls_back_hogman_and_preserves_serial_when_hostd_swap_fails() {
-    use std::io::Write as _;
-
-    let dir = temp_dir("rollback-hostd-fail");
-    let state_dir = dir.join("state");
-    let bin_dir = dir.join("bin");
-    std::fs::create_dir_all(&bin_dir).unwrap();
-
-    write_update_serial(&state_dir, 500).unwrap();
-
-    let cli_target = bin_dir.join("hogman");
-    let hostd_target = bin_dir.join(HOSTD_BINARY_NAME);
-    let old_cli = b"#!/bin/sh\necho hogman-0.2.0\n";
-    let old_hostd = b"#!/bin/sh\necho hogman-hostd-0.2.0\n";
-    let new_cli = b"#!/bin/sh\necho hogman-0.2.1\n";
-    let new_hostd = b"#!/bin/sh\necho hogman-hostd-0.2.1\n";
-
-    std::fs::write(&cli_target, old_cli).unwrap();
-    std::fs::write(&hostd_target, old_hostd).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&cli_target, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::set_permissions(&hostd_target, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
-    let stage_file = |name: &str, bytes: &[u8], target: PathBuf| -> StagedBinary {
-        let tmp_path = bin_dir.join(name);
-        let mut file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-            .unwrap();
-        file.write_all(bytes).unwrap();
-        file.sync_all().unwrap();
-        let expected_sha256: [u8; 32] = digest(&SHA256, bytes).as_ref().try_into().unwrap();
-        StagedBinary {
-            tmp_path,
-            file,
-            target_path: target,
-            expected_sha256,
-        }
-    };
-
-    let staged_cli = stage_file(".hogman-update-rb1.tmp", new_cli, cli_target.clone());
-    let staged_hostd = stage_file(
-        ".hogman-hostd-update-rb1.tmp",
-        new_hostd,
-        hostd_target.clone(),
-    );
-
-    let mut hostd_swap_attempted = false;
-    let err = commit_staged_binaries_with(
-        staged_cli,
-        Some(staged_hostd),
-        &bin_dir,
-        &state_dir,
-        510,
-        |_h_tmp, _h_target, _parent| {
-            hostd_swap_attempted = true;
-            // Prove `hogman` WAS already swapped to `new_cli` before `hogman-hostd` swap failed!
-            assert_eq!(
-                std::fs::read(&cli_target).unwrap(),
-                new_cli,
-                "hogman must be swapped before hostd swap runs"
-            );
-            anyhow::bail!("injected hogman-hostd swap failure")
-        },
-    )
-    .expect_err("injected hostd swap failure must return Err");
-
-    assert!(hostd_swap_attempted);
-    assert!(
-        err.to_string().contains("rolled back"),
-        "expected rollback confirmation in error, got: {err}"
-    );
-    assert_eq!(
-        std::fs::read(&cli_target).unwrap(),
-        old_cli,
-        "hogman must be rolled back to its exact original bytes"
-    );
-    assert_eq!(
-        std::fs::read(&hostd_target).unwrap(),
-        old_hostd,
-        "hogman-hostd must remain untouched"
-    );
-    assert_eq!(
-        read_update_serial(&state_dir).unwrap(),
-        500,
-        "update_serial must remain unchanged after rollback"
-    );
-    let leftover_tmps: Vec<_> = std::fs::read_dir(&bin_dir)
-        .unwrap()
-        .flatten()
-        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
-        .collect();
-    assert!(
-        leftover_tmps.is_empty(),
-        "rollback must leave zero .tmp/rollback files behind: {leftover_tmps:?}"
-    );
-
-    // Also verify `create_unix_rollback_link` fails closed on Unix when backup cannot be created.
-    #[cfg(unix)]
-    {
-        let missing_dir = dir.join("no-such-parent");
-        assert!(
-            create_unix_rollback_link(&cli_target, &missing_dir).is_err(),
-            "create_unix_rollback_link must return Err when rollback backup cannot be created"
-        );
-    }
+    assert!(up_to_date.up_to_date);
+    assert!(!up_to_date.updated);
+    assert_eq!(read_update_serial(&state_dir).unwrap(), 510);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
-async fn update_progress_callbacks_emit_ordered_events_for_check_upgrade_and_hostd_repair() {
+async fn update_progress_callbacks_emit_ordered_events_for_check_and_upgrade() {
     let signer = EphemeralSigner::generate();
     let asset = platform_asset_name().unwrap();
-    let hostd_asset = platform_hostd_asset_name().unwrap();
 
     let dir = temp_dir("progress-events");
     let state_dir = dir.join("state");
@@ -2113,23 +1749,15 @@ async fn update_progress_callbacks_emit_ordered_events_for_check_upgrade_and_hos
     std::fs::create_dir_all(&bin_dir).unwrap();
 
     let cli_path = bin_dir.join("hogman");
-    let hostd_path = bin_dir.join(HOSTD_BINARY_NAME);
     std::fs::write(&cli_path, b"#!/bin/sh\necho old-cli\n").unwrap();
-    std::fs::write(&hostd_path, b"#!/bin/sh\necho old-hostd\n").unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&cli_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::set_permissions(&hostd_path, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     let new_cli = b"#!/bin/sh\necho new-cli-v0.2.7\n".to_vec();
-    let new_hostd = b"#!/bin/sh\necho new-hostd-v0.2.7\n".to_vec();
-    let manifest = build_manifest(
-        "0.2.7",
-        700,
-        &[(asset, &new_cli), (hostd_asset, &new_hostd)],
-    );
+    let manifest = build_manifest("0.2.7", 700, &[(asset, &new_cli)]);
     let ed = signer.sign_ed25519_v2(&manifest);
     let pq = signer.sign_mldsa87_env(&manifest, RELEASE_SIG_CONTEXT);
 
@@ -2146,7 +1774,6 @@ async fn update_progress_callbacks_emit_ordered_events_for_check_upgrade_and_hos
     );
     insert_signed_promotion(&mut files, &signer, "v0.2.7", 700, &manifest);
     files.insert(format!("download/v0.2.7/{asset}"), new_cli.clone());
-    files.insert(format!("download/v0.2.7/{hostd_asset}"), new_hostd.clone());
 
     let base_url = spawn_mock_release_server(MockReleaseServerState {
         files,
@@ -2200,7 +1827,7 @@ async fn update_progress_callbacks_emit_ordered_events_for_check_upgrade_and_hos
     assert!(!check_out.up_to_date);
     assert_eq!(check_events, vec!["check", "verify:0.2.7"]);
 
-    // 2. Full two-binary upgrade emits check -> verify -> hogman dl/done -> hostd dl/done -> install.
+    // 2. Single-binary upgrade emits check -> verify -> hogman dl/done -> install.
     let mut apply_events = Vec::new();
     let mut apply_cb = |ev: UpdateProgressEvent<'_>| record_event(&mut apply_events, ev);
     let apply_out = apply_update_with_progress(
@@ -2216,7 +1843,7 @@ async fn update_progress_callbacks_emit_ordered_events_for_check_upgrade_and_hos
     )
     .await
     .expect("apply_update_with_progress");
-    assert!(apply_out.updated && apply_out.hostd_updated);
+    assert!(apply_out.updated);
     assert_eq!(
         apply_events,
         vec![
@@ -2225,53 +1852,7 @@ async fn update_progress_callbacks_emit_ordered_events_for_check_upgrade_and_hos
             "dl:hogman:0.2.7:0:None".to_owned(),
             format!("dl:hogman:0.2.7:{}:Some({})", new_cli.len(), new_cli.len()),
             format!("done:hogman:0.2.7:{}", new_cli.len()),
-            "dl:hogman-hostd:0.2.7:0:None".to_owned(),
-            format!(
-                "dl:hogman-hostd:0.2.7:{}:Some({})",
-                new_hostd.len(),
-                new_hostd.len()
-            ),
-            format!("done:hogman-hostd:0.2.7:{}", new_hostd.len()),
-            "install:hogman and hogman-hostd:0.2.7".to_owned(),
-        ]
-    );
-
-    // 3. Sibling-only hogman-hostd repair emits hostd-only download & install labels.
-    std::fs::write(&hostd_path, b"#!/bin/sh\necho stale-hostd\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&hostd_path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-    let mut repair_events = Vec::new();
-    let mut repair_cb = |ev: UpdateProgressEvent<'_>| record_event(&mut repair_events, ev);
-    let repair_out = apply_update_with_progress(
-        &state_dir,
-        &cli_path,
-        Some(&base_url),
-        None,
-        "0.2.7",
-        None,
-        &signer.keyring,
-        &signer.promotion_keyring,
-        Some(&mut repair_cb),
-    )
-    .await
-    .expect("sibling hostd repair progress");
-    assert!(!repair_out.updated && repair_out.hostd_updated);
-    assert_eq!(
-        repair_events,
-        vec![
-            "check".to_owned(),
-            "verify:0.2.7".to_owned(),
-            "dl:hogman-hostd:0.2.7:0:None".to_owned(),
-            format!(
-                "dl:hogman-hostd:0.2.7:{}:Some({})",
-                new_hostd.len(),
-                new_hostd.len()
-            ),
-            format!("done:hogman-hostd:0.2.7:{}", new_hostd.len()),
-            "install:hogman-hostd:0.2.7".to_owned(),
+            "install:hogman:0.2.7".to_owned(),
         ]
     );
 

@@ -101,7 +101,7 @@ jobs:
                   ;;
               esac
               case "$f" in
-                Cargo.toml|Cargo.lock|rust-toolchain.toml|deploy/sidecar/*|crates/hogman-hostd/*|crates/hogman-net/*|crates/hogman-dag/*|crates/hogman-acme/*|.github/workflows/ci.yml)
+                Cargo.toml|Cargo.lock|rust-toolchain.toml|deploy/sidecar/*|crates/hogman-cli/*|crates/hogman-hostd/*|crates/hogman-net/*|crates/hogman-dag/*|crates/hogman-acme/*|.github/workflows/ci.yml)
                   run_sidecar=true
                   ;;
               esac
@@ -173,6 +173,16 @@ jobs:
           key: rust-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
           restore-keys: |
             rust-v2-${{ runner.os }}-${{ runner.arch }}-
+      - name: Enforce S1 crate boundary (hogman-hostd must not depend on hogman-cli)
+        run: |
+          set -euo pipefail
+          cargo test -p hogman-hostd --test embedded_hostd_tests --locked s1_crate_boundary
+          tree_out="$(cargo tree -p hogman-hostd --locked --edges normal,build --prefix none -f "{p}")"
+          [ -n "$tree_out" ] || { echo "S1 check: cargo tree produced empty output" >&2; exit 1; }
+          if awk '{print $1}' <<<"$tree_out" | grep -Fx "hogman-cli"; then
+            echo "S1 crate-boundary violation: hogman-hostd depends on hogman-cli" >&2
+            exit 1
+          fi
       - name: Clippy (workspace, all targets)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test (workspace)

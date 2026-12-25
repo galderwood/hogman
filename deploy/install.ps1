@@ -1,4 +1,4 @@
-# Install Hogman (hogman and hogman-hostd) on Windows (PowerShell 5.1 and PowerShell 7+, zero UAC).
+# Install Hogman (single-binary hogman) on Windows (PowerShell 5.1 and PowerShell 7+, zero UAC).
 #
 #   irm https://hogman.network/install.ps1 | iex
 #
@@ -13,7 +13,7 @@
 #     2. On default `latest` installs, domain-separated Ed25519 promotion signature
 #        ("hogman-client-promote-v2\n" || hogman-PROMOTION) against the dedicated pinned promotion
 #        public key, binding sha256sums_sha256, version, and serial to hogman-SHA256SUMS.
-#     3. Binary SHA-256 against the verified manifest before staging and atomic replacement.
+#     3. Binary SHA-256 against the verified manifest before legacy cutover and atomic replacement.
 #   Once installed, `hogman update` enforces strict AND dual Ed25519 + FIPS 204 ML-DSA-87
 #   verification plus monotonic serial anti-rollback.
 #
@@ -617,7 +617,97 @@ function Assert-SafeTargetPaths([string]$TargetDir) {
     }
 }
 
-function Install-StagedBinary([string]$SourceBin, [string]$TargetPath, [switch]$KeepBackup) {
+function Test-HogmanNoService {
+    $raw = $env:HOGMAN_NO_SERVICE
+    if ([string]::IsNullOrWhiteSpace($raw)) { return $false }
+    $norm = $raw.Trim().ToLowerInvariant()
+    return ($norm -ne "0" -and $norm -ne "false" -and $norm -ne "no")
+}
+
+function Get-ScheduledTaskState([string]$SchtasksExe, [string]$TaskName) {
+    if ([string]::IsNullOrEmpty($SchtasksExe)) {
+        return @{ Installed = $false; Running = $false }
+    }
+    $global:LASTEXITCODE = 0
+    $outLines = @(& $SchtasksExe /Query /TN $TaskName /FO LIST 2>&1)
+    if ($LASTEXITCODE -ne 0) {
+        return @{ Installed = $false; Running = $false }
+    }
+    $isRunning = $false
+    foreach ($line in $outLines) {
+        $text = ($line + "").Trim()
+        if ($text -match '^Status\s*:\s*(.+)$') {
+            if ($Matches[1].Trim().ToLowerInvariant() -eq "running") {
+                $isRunning = $true
+            }
+            break
+        }
+    }
+    return @{ Installed = $true; Running = $isRunning }
+}
+
+function Retire-LegacyUserHostd {
+    $schtasksCmd = Get-Command schtasks.exe -ErrorAction SilentlyContinue
+    $schtasksExe = if ($schtasksCmd) { $schtasksCmd.Source } else { "" }
+
+    $daemonState = Get-ScheduledTaskState -SchtasksExe $schtasksExe -TaskName "\HogmanDaemon"
+    $hostdState = Get-ScheduledTaskState -SchtasksExe $schtasksExe -TaskName "\HogmanHostd"
+
+    if ($hostdState.Installed -or $hostdState.Running) {
+        if ([string]::IsNullOrEmpty($schtasksExe)) {
+            Die "schtasks.exe is unavailable; cannot stop legacy Scheduled Task \HogmanHostd"
+        }
+        $global:LASTEXITCODE = 0
+        & $schtasksExe /End /TN "\HogmanHostd" 2>&1 | Out-Null
+
+        # Fail closed if legacy \HogmanHostd is still running before deleting task or binary.
+        $postEnd = Get-ScheduledTaskState -SchtasksExe $schtasksExe -TaskName "\HogmanHostd"
+        if ($postEnd.Running) {
+            Die "legacy Scheduled Task \HogmanHostd is still running after schtasks /End; stop it manually before re-running the installer"
+        }
+
+        $global:LASTEXITCODE = 0
+        $delOut = (& $schtasksExe /Delete /TN "\HogmanHostd" /F 2>&1) | Out-String
+        if ($LASTEXITCODE -ne 0) {
+            $delLower = $delOut.ToLowerInvariant()
+            if (-not ($delLower.Contains("cannot find") -or $delLower.Contains("does not exist"))) {
+                Die "failed deleting legacy Scheduled Task \HogmanHostd: $($delOut.Trim())"
+            }
+        }
+
+        $postDel = Get-ScheduledTaskState -SchtasksExe $schtasksExe -TaskName "\HogmanHostd"
+        if ($postDel.Running -or $postDel.Installed) {
+            Die "legacy Scheduled Task \HogmanHostd is still active or installed after schtasks /Delete; stop and remove it manually before re-running the installer"
+        }
+        Say "  retired: stopped and removed legacy Scheduled Task \HogmanHostd"
+    }
+
+    return @{
+        HostdWasRunning    = [bool]$hostdState.Running
+        DaemonWasInstalled = [bool]$daemonState.Installed
+        DaemonWasRunning   = [bool]$daemonState.Running
+    }
+}
+
+function Remove-StaleSiblingHostd([string]$TargetDir) {
+    if (Test-IsReparsePoint $TargetDir) {
+        Die "refusing to modify symlink or reparse-point directory: $TargetDir"
+    }
+    $stalePath = Join-Path $TargetDir "hogman-hostd.exe"
+    if (Test-IsReparsePoint $stalePath) {
+        Die "refusing to remove symlink or reparse-point legacy binary: $stalePath"
+    }
+    if (Test-Path -LiteralPath $stalePath) {
+        $fi = Get-Item -LiteralPath $stalePath -Force -ErrorAction Stop
+        if ($fi.PSIsContainer) {
+            Die "legacy binary path is a directory: $stalePath"
+        }
+        Remove-Item -LiteralPath $stalePath -Force -ErrorAction Stop
+        Say "  retired: removed stale legacy binary $stalePath"
+    }
+}
+
+function Install-StagedBinary([string]$SourceBin, [string]$TargetPath) {
     $targetDir = Split-Path -Parent $TargetPath
     if (Test-IsReparsePoint $targetDir) {
         Die "refusing to install into symlink or reparse-point directory: $targetDir"
@@ -627,68 +717,39 @@ function Install-StagedBinary([string]$SourceBin, [string]$TargetPath, [switch]$
     }
     $stagePath = Join-Path $targetDir (".hogman.tmp." + [System.IO.Path]::GetRandomFileName() + ".exe")
     $moved = $false
-    $backupPath = ""
     try {
         Copy-Item -LiteralPath $SourceBin -Destination $stagePath -Force
         if (Test-IsReparsePoint $TargetPath) {
             Die "refusing to overwrite symlink or reparse-point binary: $TargetPath"
         }
-        if ($KeepBackup -and (Test-Path -LiteralPath $TargetPath)) {
+        try {
+            Move-Item -LiteralPath $stagePath -Destination $TargetPath -Force
+            $moved = $true
+        } catch {
+            # On Windows a running binary cannot be overwritten in place,
+            # but it can be renamed aside to .old before moving the new binary in.
             $oldPath = $TargetPath + ".old"
             if (Test-IsReparsePoint $oldPath) {
                 Die "refusing to replace symlink backup path: $oldPath"
             }
             if (Test-Path -LiteralPath $oldPath) {
-                $oldItem = Get-Item -LiteralPath $oldPath -Force -ErrorAction Stop
-                if ($oldItem.PSIsContainer) {
-                    Die "backup path is a directory: $oldPath"
-                }
-                Remove-Item -LiteralPath $oldPath -Force -ErrorAction Stop
+                try { Remove-Item -LiteralPath $oldPath -Force -ErrorAction Stop } catch {}
             }
             Move-Item -LiteralPath $TargetPath -Destination $oldPath -Force
             try {
                 Move-Item -LiteralPath $stagePath -Destination $TargetPath -Force
                 $moved = $true
-                $backupPath = $oldPath
             } catch {
                 try { Move-Item -LiteralPath $oldPath -Destination $TargetPath -Force } catch {}
                 throw
             }
-        } else {
-            try {
-                Move-Item -LiteralPath $stagePath -Destination $TargetPath -Force
-                $moved = $true
-            } catch {
-                # On Windows a running binary cannot be overwritten in place,
-                # but it can be renamed aside to .old before moving the new binary in.
-                $oldPath = $TargetPath + ".old"
-                if (Test-IsReparsePoint $oldPath) {
-                    Die "refusing to replace symlink backup path: $oldPath"
-                }
-                if (Test-Path -LiteralPath $oldPath) {
-                    try { Remove-Item -LiteralPath $oldPath -Force -ErrorAction Stop } catch {}
-                }
-                Move-Item -LiteralPath $TargetPath -Destination $oldPath -Force
-                try {
-                    Move-Item -LiteralPath $stagePath -Destination $TargetPath -Force
-                    $moved = $true
-                } catch {
-                    try { Move-Item -LiteralPath $oldPath -Destination $TargetPath -Force } catch {}
-                    throw
-                }
-                if ($KeepBackup) {
-                    $backupPath = $oldPath
-                } else {
-                    try { Remove-Item -LiteralPath $oldPath -Force -ErrorAction SilentlyContinue } catch {}
-                }
-            }
+            try { Remove-Item -LiteralPath $oldPath -Force -ErrorAction SilentlyContinue } catch {}
         }
     } finally {
         if (-not $moved -and (Test-Path -LiteralPath $stagePath)) {
             try { Remove-Item -LiteralPath $stagePath -Force -ErrorAction SilentlyContinue } catch {}
         }
     }
-    return $backupPath
 }
 
 function Add-DirToUserPath([string]$DirPath) {
@@ -728,7 +789,7 @@ function Add-DirToUserPath([string]$DirPath) {
 
 function Invoke-HogmanInstall([string]$VersionArg, [string]$BinDirArg, [bool]$NoPathArg, [bool]$ServerArg) {
     if ($ServerArg) {
-        Say "note: -Server is no longer needed; hogman-hostd is now always installed."
+        Say "note: -Server is no longer needed; hosting is now built into the single hogman binary."
     }
     $curlCmd = Get-Command curl.exe -ErrorAction SilentlyContinue
     if (-not $curlCmd) {
@@ -839,17 +900,11 @@ function Invoke-HogmanInstall([string]$VersionArg, [string]$BinDirArg, [bool]$No
             Say "  verified: promotion signature matches dedicated promotion key"
         }
 
-        # 3. Extract expected SHA-256 checksums strictly from verified hogman-SHA256SUMS.
+        # 3. Extract expected SHA-256 checksum strictly from verified hogman-SHA256SUMS.
         $cliAsset = "hogman-windows-$arch.exe"
         $cliSha = Parse-ExpectedSHA256 -SumsPath $sumsPath -TargetFile $cliAsset
         if ([string]::IsNullOrWhiteSpace($cliSha)) {
             Die "release v$manifestVer does not include $cliAsset"
-        }
-
-        $hostdAsset = "hogman-hostd-windows-$arch.exe"
-        $hostdSha = Parse-ExpectedSHA256 -SumsPath $sumsPath -TargetFile $hostdAsset
-        if ([string]::IsNullOrWhiteSpace($hostdSha)) {
-            Die "release v$manifestVer does not include $hostdAsset"
         }
 
         $showProgress = $false
@@ -857,7 +912,7 @@ function Invoke-HogmanInstall([string]$VersionArg, [string]$BinDirArg, [bool]$No
             try { $showProgress = -not [Console]::IsErrorRedirected } catch { $showProgress = $false }
         }
 
-        # 4. Download and SHA-256-verify both binaries before installing either.
+        # 4. Download and SHA-256-verify the single hogman binary before touching services or files.
         $cliTmp = Join-Path $tmpDir $cliAsset
         Say "  downloading $cliAsset ..."
         if (-not (Invoke-PinnedCurlDownload -CurlExe $curlExe -Url "$baseUrl/$cliAsset" -DestPath $cliTmp -MaxBytes $MaxBinaryBytes -TimeoutSec 300 -ShowProgress:$showProgress)) {
@@ -869,64 +924,51 @@ function Invoke-HogmanInstall([string]$VersionArg, [string]$BinDirArg, [bool]$No
         }
         Say "  verified: $cliAsset SHA-256 matches"
 
-        $hostdTmp = Join-Path $tmpDir $hostdAsset
-        Say "  downloading $hostdAsset ..."
-        if (-not (Invoke-PinnedCurlDownload -CurlExe $curlExe -Url "$baseUrl/$hostdAsset" -DestPath $hostdTmp -MaxBytes $MaxBinaryBytes -TimeoutSec 300 -ShowProgress:$showProgress)) {
-            Die "failed downloading $hostdAsset from $baseUrl"
-        }
-        $hostdGot = Get-FileSHA256Hex -Path $hostdTmp
-        if ($hostdGot -ne $hostdSha) {
-            Die "SHA-256 mismatch for $hostdAsset (expected $hostdSha, got $hostdGot); refusing to install"
-        }
-        Say "  verified: $hostdAsset SHA-256 matches"
-
-        # 5. Create target directory (if absent) and stage binaries cleanly.
+        # 5. Prepare target directory and execute exact single-binary cutover order (S6, #5413):
+        #    Step 1: Stop and delete legacy \HogmanHostd Scheduled Task FIRST (fail closed if still running).
+        #    Step 2: Remove stale regular-file sibling hogman-hostd.exe (refusing symlinks/reparse points).
+        #    Step 3: Atomically install hogman.exe and start/restart unified daemon if previously active.
         Assert-SafeTargetPaths -TargetDir $targetDir
         if (-not (Test-Path -LiteralPath $targetDir)) {
             New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
         }
         Assert-SafeTargetPaths -TargetDir $targetDir
 
-        $cliDest = Join-Path $targetDir "hogman.exe"
-        $hostdDest = Join-Path $targetDir "hogman-hostd.exe"
-        $cliExisted = Test-Path -LiteralPath $cliDest
-        $cliBackup = Install-StagedBinary -SourceBin $cliTmp -TargetPath $cliDest -KeepBackup
-        try {
-            [void](Install-StagedBinary -SourceBin $hostdTmp -TargetPath $hostdDest)
-        } catch {
-            if (-not [string]::IsNullOrEmpty($cliBackup) -and (Test-Path -LiteralPath $cliBackup)) {
-                try {
-                    $cliDisplaced = $cliDest + ".failed." + [System.IO.Path]::GetRandomFileName()
-                    if (Test-Path -LiteralPath $cliDest) {
-                        Move-Item -LiteralPath $cliDest -Destination $cliDisplaced -Force
-                    }
-                    Move-Item -LiteralPath $cliBackup -Destination $cliDest -Force
-                    if (Test-Path -LiteralPath $cliDisplaced) {
-                        try { Remove-Item -LiteralPath $cliDisplaced -Force -ErrorAction SilentlyContinue } catch {}
-                    }
-                } catch {}
-            } elseif (-not $cliExisted -and (Test-Path -LiteralPath $cliDest)) {
-                try { Remove-Item -LiteralPath $cliDest -Force -ErrorAction SilentlyContinue } catch {}
-            }
-            throw
-        }
-        if (-not [string]::IsNullOrEmpty($cliBackup) -and (Test-Path -LiteralPath $cliBackup)) {
-            try { Remove-Item -LiteralPath $cliBackup -Force -ErrorAction SilentlyContinue } catch {}
-        }
+        $cutover = Retire-LegacyUserHostd
+        Remove-StaleSiblingHostd -TargetDir $targetDir
 
-        # 6. Verify installed binary execution.
+        $cliDest = Join-Path $targetDir "hogman.exe"
+        Install-StagedBinary -SourceBin $cliTmp -TargetPath $cliDest
+
+        # 6. Verify installed binary execution and start/restart unified daemon if previously active.
         $global:LASTEXITCODE = 0
         $cliVerOut = (& $cliDest --version) | Out-String
         if ($LASTEXITCODE -ne 0) {
             Die "installed $cliDest failed --version check (exit $LASTEXITCODE)"
         }
         Say "Installed: $cliDest ($($cliVerOut.Trim()))"
-        $global:LASTEXITCODE = 0
-        $hostdVerOut = (& $hostdDest --version) | Out-String
-        if ($LASTEXITCODE -ne 0) {
-            Die "installed $hostdDest failed --version check (exit $LASTEXITCODE)"
+
+        if ($cutover.HostdWasRunning -or $cutover.DaemonWasRunning) {
+            if (Test-HogmanNoService) {
+                Say "Skipped starting unified hogman daemon service (HOGMAN_NO_SERVICE is set)."
+            } else {
+                $svcAction = if ($cutover.DaemonWasInstalled -and $cutover.DaemonWasRunning) {
+                    "restart"
+                } elseif ($cutover.DaemonWasInstalled) {
+                    "start"
+                } else {
+                    "install"
+                }
+                Say "Starting unified hogman daemon service (hogman service $svcAction)..."
+                $global:LASTEXITCODE = 0
+                & $cliDest service $svcAction
+                if ($LASTEXITCODE -eq 0) {
+                    Say "Unified hogman daemon service is active."
+                } else {
+                    [Console]::Error.WriteLine("Warning: hogman service $svcAction failed; run `"$cliDest`" service $svcAction manually.")
+                }
+            }
         }
-        Say "Installed: $hostdDest ($($hostdVerOut.Trim()))"
 
         # 7. Update User PATH unless -NoPath.
         if (-not $NoPathArg) {

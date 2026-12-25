@@ -6,7 +6,7 @@ See [docs/architecture.md](docs/architecture.md) for the architecture specificat
 
 ## Install
 
-Install both signed binaries (`hogman` and `hogman-hostd`) without `sudo` or UAC:
+Install the signed `hogman` binary without `sudo` or UAC:
 
 **macOS / Linux:**
 
@@ -20,7 +20,7 @@ curl -fsSL https://hogman.network/install.sh | sh
 irm https://hogman.network/install.ps1 | iex
 ```
 
-The installer checks the release's Ed25519 signature (plus the dedicated promotion signature on `latest`) and each binary's SHA-256 before installing. When the installer script is fetched from the GitHub release itself, verify it independently first (`gh attestation verify install.sh -R galderwood/hogman`, or compare its SHA-256 against the signed `hogman-SHA256SUMS`). After install, `hogman update` enforces dual Ed25519 + ML-DSA-87 signatures, promotion attestations, and anti-rollback serials for both `hogman` and `hogman-hostd`.
+The installer checks the release's Ed25519 signature (plus the dedicated promotion signature on `latest`) and the binary's SHA-256 before installing. When the installer script is fetched from the GitHub release itself, verify it independently first (`gh attestation verify install.sh -R galderwood/hogman`, or compare its SHA-256 against the signed `hogman-SHA256SUMS`). After install, `hogman update` enforces dual Ed25519 + ML-DSA-87 signatures, promotion attestations, and anti-rollback serials.
 
 ## Quickstart
 
@@ -64,7 +64,7 @@ Optional local defaults live in `~/.hogman/config.json` (`0600` permissions), su
 | `crates/hogman-net` | Library | Internal transport traits over `iroh` / `noq`, lazy per-active-pen `Endpoint` manager (`tls-aws-lc-rs`), authenticated loopback proxy forwarder, `ALPN_GAME` direct-only barrier & 6-byte UDP framer |
 | `crates/hogman-acme` | Library | Pure-Rust ACME DNS-01 client (`instant-acme` + `rustls` + `aws-lc-rs`), Let's Encrypt -> lazy GTS EAB failover, directory-checked ARI, atomic cert store |
 | `crates/hogman-cli` | Lib + `hogman` | Desktop client daemon, blind `CONNECT` PQ SNI-pinning proxy, live `hogman vt100` terminal console, read-only Native Messaging host, `hogman doctor`, game client, dual-signed updater |
-| `crates/hogman-hostd` | Lib + `hogman-hostd` | Host daemon, RFC 9113 triple-lock + `Set-Cookie` guard, `cap-std` confined static folders, Direct-Only game barrier, sealed `FROM scratch` sidecar |
+| `crates/hogman-hostd` | Library | Embedded host daemon & sealed `hogman hostd` library: RFC 9113 triple-lock + `Set-Cookie` guard, `cap-std` confined static folders, Direct-Only game barrier, `FROM scratch` sidecar |
 | `crates/hogman-mobile` | `staticlib` / `cdylib` / `rlib` | Single C-ABI library for iOS 17.0+ (`libhogman.a`) and Android (`libhogman.so`) VPN-free WebView isolation |
 
 All client and host code that runs on users' machines is open source in this repository. The hosted payload-blind registry and relay services are maintained separately in private operations infrastructure.

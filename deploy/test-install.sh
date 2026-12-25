@@ -52,9 +52,13 @@ for req in (
     "[string]$BinDir",
     "[switch]$NoPath",
     "[switch]$Server",
-    "note: -Server is no longer needed; hogman-hostd is now always installed.",
-    "hogman-hostd-windows-",
+    "note: -Server is no longer needed; hosting is now built into the single hogman binary.",
+    "hogman-windows-",
     "hogman-hostd.exe",
+    "Retire-LegacyUserHostd",
+    "Remove-StaleSiblingHostd",
+    r"\HogmanHostd",
+    "HOGMAN_NO_SERVICE",
     "HogmanInstallEd25519V2",
     "hogman-client-release-v2",
     "hogman-client-promote-v2",
@@ -63,14 +67,23 @@ for req in (
 ):
     if req not in ps1_text:
         die(f"deploy/install.ps1 missing expected construct: {req!r}")
+if "hogman-hostd-windows-" in ps1_text:
+    die("deploy/install.ps1 must not download retired hogman-hostd-windows-* release assets")
 
 sh_text = (repo / "deploy/install.sh").read_text(encoding="utf-8")
 for req in (
     "--server)",
-    "note: --server is no longer needed; hogman-hostd is now always installed.",
+    "note: --server is no longer needed; hosting is now built into the single hogman binary.",
+    "retire_legacy_user_hostd",
+    "remove_stale_sibling_hostd",
+    "HOGMAN_NO_SERVICE",
 ):
     if req not in sh_text:
         die(f"deploy/install.sh missing expected construct: {req!r}")
+if "hogman-hostd-${os}" in sh_text:
+    die("deploy/install.sh must not download retired hogman-hostd-${os}-${arch} release assets")
+if "/etc/systemd/system" in sh_text and "NEVER touch system-wide /etc/systemd/system" not in sh_text:
+    die("deploy/install.sh must never modify /etc/systemd/system units")
 
 # Reject insecure HTTP URLs or env-var verification/base-URL overrides in production installers.
 for label, txt in (("deploy/install.sh", sh_text), ("deploy/install.ps1", ps1_text)):
@@ -245,7 +258,25 @@ sign_domain() {
 
 WWW="$TMPDIR_ROOT/www"
 CLI_ASSET="hogman-${OS_NAME}-${ARCH_NAME}"
-HOSTD_ASSET="hogman-hostd-${OS_NAME}-${ARCH_NAME}"
+
+# No-op service manager stubs for Tests 1-10 so running test-install.sh never
+# inspects or modifies the test host's real launchd/systemd services.
+NOOP_SVC_BIN="$TMPDIR_ROOT/noop-svc-bin"
+mkdir -p "$NOOP_SVC_BIN"
+cat > "$NOOP_SVC_BIN/launchctl" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = "print" ]; then
+  echo "Could not find service" >&2
+  exit 113
+fi
+exit 0
+EOF
+chmod 0755 "$NOOP_SVC_BIN/launchctl"
+cat > "$NOOP_SVC_BIN/systemctl" <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+chmod 0755 "$NOOP_SVC_BIN/systemctl"
 
 make_fake_bin() {
   local path="$1" label="$2"
@@ -261,27 +292,56 @@ EOF
   chmod 0755 "$path"
 }
 
+make_cutover_fake_bin() {
+  local path="$1" label="$2"
+  cat > "$path" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = "--version" ]; then
+  printf '%s\n' "$label"
+  exit 0
+fi
+if [ "\${1:-}" = "service" ]; then
+  action="\${2:-}"
+  if [ -n "\${CUTOVER_EXPECT_ABSENT_BIN:-}" ] && [ -e "\$CUTOVER_EXPECT_ABSENT_BIN" ]; then
+    printf 'ORDER_VIOLATION:stale_hostd_bin_still_present_during_service_%s\n' "\$action" >> "\$CUTOVER_EVENT_LOG"
+    exit 91
+  fi
+  if [ -n "\${CUTOVER_EXPECT_ABSENT_UNIT:-}" ] && [ -e "\$CUTOVER_EXPECT_ABSENT_UNIT" ]; then
+    printf 'ORDER_VIOLATION:legacy_unit_still_present_during_service_%s\n' "\$action" >> "\$CUTOVER_EVENT_LOG"
+    exit 92
+  fi
+  printf 'STEP3_SERVICE_%s\n' "\$action" >> "\$CUTOVER_EVENT_LOG"
+  exit 0
+fi
+printf 'unexpected args: %s\n' "\$*" >&2
+exit 1
+EOF
+  chmod 0755 "$path"
+}
+
 build_case_tree() {
   local case_name="$1"
   local tag="$2"
   local ver="${tag#v}"
   local serial="$3"
   local include_promo="$4"
+  local bin_mode="${5:-basic}"
   local dir="$WWW/$case_name/releases/download/$tag"
   mkdir -p "$dir"
 
-  make_fake_bin "$dir/$CLI_ASSET" "hogman $ver"
-  make_fake_bin "$dir/$HOSTD_ASSET" "hogman-hostd $ver"
+  if [ "$bin_mode" = "cutover" ]; then
+    make_cutover_fake_bin "$dir/$CLI_ASSET" "hogman $ver"
+  else
+    make_fake_bin "$dir/$CLI_ASSET" "hogman $ver"
+  fi
 
-  local cli_sha hostd_sha
+  local cli_sha
   cli_sha="$(sha256_hex "$dir/$CLI_ASSET")"
-  hostd_sha="$(sha256_hex "$dir/$HOSTD_ASSET")"
 
   {
     printf '# hogman-release-version: %s\n' "$ver"
     printf '# hogman-release-serial: %s\n' "$serial"
     printf '%s  %s\n' "$cli_sha" "$CLI_ASSET"
-    printf '%s  %s\n' "$hostd_sha" "$HOSTD_ASSET"
   } > "$dir/hogman-SHA256SUMS"
 
   sign_domain "$TMPDIR_ROOT/rel-priv.pem" "hogman-client-release-v2" \
@@ -297,9 +357,10 @@ build_case_tree() {
   fi
 }
 
-# Build isolated fixture cases.
+# Build isolated fixture cases (strictly single-binary hogman).
 build_case_tree "good" "v0.2.0" "100" "1"
 build_case_tree "good" "v0.2.0-rc.1" "99" "0"
+build_case_tree "cutover" "v0.2.0" "100" "1" "cutover"
 
 # Case: corrupted release Ed25519 signature.
 build_case_tree "bad-relsig" "v0.2.0" "100" "1"
@@ -336,10 +397,6 @@ sign_domain "$TMPDIR_ROOT/promo-priv.pem" "hogman-client-promote-v2" \
 # Case: tampered CLI binary bytes (SHA-256 mismatch against verified hogman-SHA256SUMS).
 build_case_tree "bad-binsha" "v0.2.0" "100" "1"
 printf '#!/bin/sh\necho tampered\n' > "$WWW/bad-binsha/releases/download/v0.2.0/$CLI_ASSET"
-
-# Case: tampered hogman-hostd binary bytes (SHA-256 mismatch must fail before installing either binary).
-build_case_tree "bad-hostdsha" "v0.2.0" "100" "1"
-printf '#!/bin/sh\necho tampered-hostd\n' > "$WWW/bad-hostdsha/releases/download/v0.2.0/$HOSTD_ASSET"
 
 # Start local HTTPS server with deterministic FIFO readiness signaling (zero sleep loops).
 READY_FIFO="$TMPDIR_ROOT/server.ready"
@@ -440,29 +497,29 @@ PY
 }
 
 GOOD_INST="$TMPDIR_ROOT/install-good.sh"
+CUTOVER_INST="$TMPDIR_ROOT/install-cutover.sh"
 BAD_RELSIG_INST="$TMPDIR_ROOT/install-bad-relsig.sh"
 RELKEY_PROMO_INST="$TMPDIR_ROOT/install-relkey-promo.sh"
 BAD_PROMOSHA_INST="$TMPDIR_ROOT/install-bad-promosha.sh"
 BAD_BINSHA_INST="$TMPDIR_ROOT/install-bad-binsha.sh"
-BAD_HOSTDSHA_INST="$TMPDIR_ROOT/install-bad-hostdsha.sh"
 
 make_patched_installer "good" "$GOOD_INST"
+make_patched_installer "cutover" "$CUTOVER_INST"
 make_patched_installer "bad-relsig" "$BAD_RELSIG_INST"
 make_patched_installer "relkey-promo" "$RELKEY_PROMO_INST"
 make_patched_installer "bad-promosha" "$BAD_PROMOSHA_INST"
 make_patched_installer "bad-binsha" "$BAD_BINSHA_INST"
-make_patched_installer "bad-hostdsha" "$BAD_HOSTDSHA_INST"
 
 export CURL_CA_BUNDLE="$TMPDIR_ROOT/tls-cert.pem"
+SAFE_PATH="$NOOP_SVC_BIN:$PATH"
 
-# Test 1: Happy path (`latest` installs BOTH hogman and hogman-hostd by default + idempotent .zshrc update).
+# Test 1: Happy path (`latest` installs strictly single-binary hogman + idempotent .zshrc update).
 H1="$TMPDIR_ROOT/home1"
 mkdir -p "$H1"
-out1="$(HOME="$H1" SHELL="/bin/zsh" sh "$GOOD_INST")"
+out1="$(PATH="$SAFE_PATH" HOME="$H1" SHELL="/bin/zsh" sh "$GOOD_INST")"
 [ -x "$H1/.local/bin/hogman" ] || fail "Test 1: hogman not installed"
-[ -x "$H1/.local/bin/hogman-hostd" ] || fail "Test 1: hogman-hostd not installed by default"
+[ ! -e "$H1/.local/bin/hogman-hostd" ] || fail "Test 1: standalone hogman-hostd must not be installed"
 [ "$("$H1/.local/bin/hogman" --version)" = "hogman 0.2.0" ] || fail "Test 1: unexpected hogman --version output"
-[ "$("$H1/.local/bin/hogman-hostd" --version)" = "hogman-hostd 0.2.0" ] || fail "Test 1: unexpected hogman-hostd --version output"
 [ -f "$H1/.zshrc" ] || fail "Test 1: .zshrc not created"
 cnt1="$(grep -Fxc 'export PATH="$HOME/.local/bin:$PATH"' "$H1/.zshrc")"
 [ "$cnt1" = "1" ] || fail "Test 1: expected 1 PATH line in .zshrc, got $cnt1"
@@ -472,98 +529,92 @@ if printf '%s\n' "$out1" | grep -Fq "hogman join"; then
   fail "Test 1: next steps must not direct users to removed 'hogman join': $out1"
 fi
 
-# Re-run to verify idempotent rc update and clean in-place replacement of both binaries.
-HOME="$H1" SHELL="/bin/zsh" sh "$GOOD_INST" >/dev/null
+# Re-run to verify idempotent rc update and clean in-place replacement.
+PATH="$SAFE_PATH" HOME="$H1" SHELL="/bin/zsh" sh "$GOOD_INST" >/dev/null
 cnt2="$(grep -Fxc 'export PATH="$HOME/.local/bin:$PATH"' "$H1/.zshrc")"
 [ "$cnt2" = "1" ] || fail "Test 1: .zshrc PATH line duplicated on re-run ($cnt2)"
 [ "$("$H1/.local/bin/hogman" --version)" = "hogman 0.2.0" ] || fail "Test 1: hogman --version failed after re-run"
-[ "$("$H1/.local/bin/hogman-hostd" --version)" = "hogman-hostd 0.2.0" ] || fail "Test 1: hogman-hostd --version failed after re-run"
-[ ! -e "$H1/.local/bin/hogman.old" ] || fail "Test 1: hogman.old backup must be cleaned up after successful re-run"
-pass "Test 1: happy path latest install installs hogman + hogman-hostd by default with idempotent .zshrc update"
+[ ! -e "$H1/.local/bin/hogman-hostd" ] || fail "Test 1: hogman-hostd must remain absent after re-run"
+pass "Test 1: happy path latest install installs strictly single-binary hogman with idempotent .zshrc update"
 
-# Test 2: Custom --bin-dir + --no-path installs both binaries, and legacy --server is a no-op with note.
+# Test 2: Custom --bin-dir + --no-path installs single hogman binary, and legacy --server is a no-op with note.
 H2="$TMPDIR_ROOT/home2"
 B2="$TMPDIR_ROOT/custom-bin"
 mkdir -p "$H2"
-HOME="$H2" SHELL="/bin/zsh" sh "$GOOD_INST" --bin-dir "$B2" --no-path >/dev/null
+PATH="$SAFE_PATH" HOME="$H2" SHELL="/bin/zsh" sh "$GOOD_INST" --bin-dir "$B2" --no-path >/dev/null
 [ -x "$B2/hogman" ] || fail "Test 2: hogman not installed in custom --bin-dir"
-[ -x "$B2/hogman-hostd" ] || fail "Test 2: hogman-hostd not installed in custom --bin-dir"
+[ ! -e "$B2/hogman-hostd" ] || fail "Test 2: standalone hogman-hostd must not be installed"
 [ "$("$B2/hogman" --version)" = "hogman 0.2.0" ] || fail "Test 2: hogman --version mismatch"
-[ "$("$B2/hogman-hostd" --version)" = "hogman-hostd 0.2.0" ] || fail "Test 2: hogman-hostd --version mismatch"
 [ ! -e "$H2/.zshrc" ] || fail "Test 2: --no-path must not create .zshrc"
 B2_SRV="$TMPDIR_ROOT/legacy-server"
-out_srv="$(HOME="$H2" SHELL="/bin/zsh" sh "$GOOD_INST" --server --bin-dir "$B2_SRV" --no-path)" \
+out_srv="$(PATH="$SAFE_PATH" HOME="$H2" SHELL="/bin/zsh" sh "$GOOD_INST" --server --bin-dir "$B2_SRV" --no-path)" \
   || fail "Test 2: legacy --server flag must succeed as a no-op"
-printf '%s\n' "$out_srv" | grep -Fq "note: --server is no longer needed; hogman-hostd is now always installed." \
+printf '%s\n' "$out_srv" | grep -Fq "note: --server is no longer needed; hosting is now built into the single hogman binary." \
   || fail "Test 2: --server did not print deprecation note: $out_srv"
-[ -x "$B2_SRV/hogman" ] && [ -x "$B2_SRV/hogman-hostd" ] \
-  || fail "Test 2: --server no-op must install both hogman and hogman-hostd"
-pass "Test 2: --bin-dir + --no-path and legacy --server no-op install hogman and hogman-hostd cleanly"
+[ -x "$B2_SRV/hogman" ] && [ ! -e "$B2_SRV/hogman-hostd" ] \
+  || fail "Test 2: --server no-op must install strictly single hogman binary"
+pass "Test 2: --bin-dir + --no-path and legacy --server no-op install single hogman binary cleanly"
 
 # Test 3: --version v0.2.0-rc.1 (prerelease without hogman-PROMOTION) and explicit --version v0.2.0.
 B3="$TMPDIR_ROOT/rc-bin"
-HOME="$H2" sh "$GOOD_INST" --version v0.2.0-rc.1 --bin-dir "$B3" --no-path >/dev/null
+PATH="$SAFE_PATH" HOME="$H2" sh "$GOOD_INST" --version v0.2.0-rc.1 --bin-dir "$B3" --no-path >/dev/null
 [ "$("$B3/hogman" --version)" = "hogman 0.2.0-rc.1" ] || fail "Test 3: prerelease hogman --version mismatch"
-[ "$("$B3/hogman-hostd" --version)" = "hogman-hostd 0.2.0-rc.1" ] || fail "Test 3: prerelease hogman-hostd --version mismatch"
-HOME="$H2" sh "$GOOD_INST" --version v0.2.0 --bin-dir "$B3" --no-path >/dev/null
+[ ! -e "$B3/hogman-hostd" ] || fail "Test 3: standalone hogman-hostd must not be installed"
+PATH="$SAFE_PATH" HOME="$H2" sh "$GOOD_INST" --version v0.2.0 --bin-dir "$B3" --no-path >/dev/null
 [ "$("$B3/hogman" --version)" = "hogman 0.2.0" ] || fail "Test 3: explicit v0.2.0 hogman --version mismatch"
-[ "$("$B3/hogman-hostd" --version)" = "hogman-hostd 0.2.0" ] || fail "Test 3: explicit v0.2.0 hogman-hostd --version mismatch"
-pass "Test 3: --version v0.2.0-rc.1 (no hogman-PROMOTION) and --version v0.2.0 install both binaries"
+pass "Test 3: --version v0.2.0-rc.1 (no hogman-PROMOTION) and --version v0.2.0 install single hogman binary"
 
 # Test 4: Bad release Ed25519 signature fails closed.
 B4="$TMPDIR_ROOT/bad-relsig-bin"
-if HOME="$H2" sh "$BAD_RELSIG_INST" --bin-dir "$B4" --no-path >/dev/null 2>&1; then
+if PATH="$SAFE_PATH" HOME="$H2" sh "$BAD_RELSIG_INST" --bin-dir "$B4" --no-path >/dev/null 2>&1; then
   fail "Test 4: bad release signature must fail closed"
 fi
-[ ! -e "$B4/hogman" ] && [ ! -e "$B4/hogman-hostd" ] || fail "Test 4: binaries must not be installed on bad release sig"
+[ ! -e "$B4/hogman" ] || fail "Test 4: binary must not be installed on bad release sig"
 pass "Test 4: bad release Ed25519 signature fails closed"
 
 # Test 5: Release-key-signed hogman-PROMOTION fails closed (R2-C1 key separation).
 B5="$TMPDIR_ROOT/relkey-promo-bin"
-if HOME="$H2" sh "$RELKEY_PROMO_INST" --bin-dir "$B5" --no-path >/dev/null 2>&1; then
+if PATH="$SAFE_PATH" HOME="$H2" sh "$RELKEY_PROMO_INST" --bin-dir "$B5" --no-path >/dev/null 2>&1; then
   fail "Test 5: release-key-signed hogman-PROMOTION must fail closed (R2-C1)"
 fi
-[ ! -e "$B5/hogman" ] && [ ! -e "$B5/hogman-hostd" ] || fail "Test 5: binaries must not be installed when promotion signed by release key"
+[ ! -e "$B5/hogman" ] || fail "Test 5: binary must not be installed when promotion signed by release key"
 pass "Test 5: release-key-signed hogman-PROMOTION fails closed (R2-C1)"
 
 # Test 6: hogman-PROMOTION with mismatched sha256sums_sha256 fails closed.
 B6="$TMPDIR_ROOT/bad-promosha-bin"
-if HOME="$H2" sh "$BAD_PROMOSHA_INST" --bin-dir "$B6" --no-path >/dev/null 2>&1; then
+if PATH="$SAFE_PATH" HOME="$H2" sh "$BAD_PROMOSHA_INST" --bin-dir "$B6" --no-path >/dev/null 2>&1; then
   fail "Test 6: mismatched sha256sums_sha256 in hogman-PROMOTION must fail closed"
 fi
-[ ! -e "$B6/hogman" ] && [ ! -e "$B6/hogman-hostd" ] || fail "Test 6: binaries must not be installed on promotion sha256 mismatch"
+[ ! -e "$B6/hogman" ] || fail "Test 6: binary must not be installed on promotion sha256 mismatch"
 pass "Test 6: mismatched hogman-PROMOTION sha256sums_sha256 fails closed"
 
-# Test 7: Tampered hogman or hogman-hostd binary SHA-256 fails closed without installing either binary.
+# Test 7: Tampered hogman binary SHA-256 fails closed without installing or touching stale hostd.
 B7="$TMPDIR_ROOT/bad-binsha-bin"
-if HOME="$H2" sh "$BAD_BINSHA_INST" --bin-dir "$B7" --no-path >/dev/null 2>&1; then
+mkdir -p "$B7"
+printf 'keep-existing-hostd\n' > "$B7/hogman-hostd"
+if PATH="$SAFE_PATH" HOME="$H2" sh "$BAD_BINSHA_INST" --bin-dir "$B7" --no-path >/dev/null 2>&1; then
   fail "Test 7: tampered hogman binary SHA-256 must fail closed"
 fi
-[ ! -e "$B7/hogman" ] && [ ! -e "$B7/hogman-hostd" ] || fail "Test 7: tampered hogman binary must not install anything"
-
-B7H="$TMPDIR_ROOT/bad-hostdsha-bin"
-if HOME="$H2" sh "$BAD_HOSTDSHA_INST" --bin-dir "$B7H" --no-path >/dev/null 2>&1; then
-  fail "Test 7: tampered hogman-hostd binary SHA-256 must fail closed"
-fi
-[ ! -e "$B7H/hogman" ] && [ ! -e "$B7H/hogman-hostd" ] || fail "Test 7: tampered hogman-hostd must fail before installing hogman"
-pass "Test 7: tampered hogman and hogman-hostd binary SHA-256 both fail closed"
+[ ! -e "$B7/hogman" ] || fail "Test 7: tampered hogman binary must not install anything"
+[ "$(cat "$B7/hogman-hostd")" = "keep-existing-hostd" ] || fail "Test 7: failed SHA-256 verification must not remove existing hogman-hostd"
+pass "Test 7: tampered hogman binary SHA-256 fails closed without touching existing state"
 
 # Test 8: Invalid --version tags fail closed (traversal, legacy V1 CalVer, double dot).
 B8="$TMPDIR_ROOT/bad-ver-bin"
 for bad_ver in "../bad" "v2026.12.14-f943754" "v0.2..0" "0.2.0"; do
-  if HOME="$H2" sh "$GOOD_INST" --version "$bad_ver" --bin-dir "$B8" --no-path >/dev/null 2>&1; then
+  if PATH="$SAFE_PATH" HOME="$H2" sh "$GOOD_INST" --version "$bad_ver" --bin-dir "$B8" --no-path >/dev/null 2>&1; then
     fail "Test 8: invalid --version '$bad_ver' must fail closed"
   fi
 done
 [ ! -e "$B8/hogman" ] || fail "Test 8: no binary should be installed for invalid --version"
 pass "Test 8: invalid --version tags (../bad, v2026.12.14-f943754, v0.2..0, 0.2.0) fail closed"
 
-# Test 9: Symlink --bin-dir, symlink target binary, and symlink shell rc protections.
+# Test 9: Symlink --bin-dir, symlink target hogman, symlink stale hogman-hostd, and symlink shell rc protections.
 REAL_DIR="$TMPDIR_ROOT/real-dir"
 LINK_DIR="$TMPDIR_ROOT/link-dir"
 mkdir -p "$REAL_DIR"
 ln -s "$REAL_DIR" "$LINK_DIR"
-if HOME="$H2" sh "$GOOD_INST" --bin-dir "$LINK_DIR" --no-path >/dev/null 2>&1; then
+if PATH="$SAFE_PATH" HOME="$H2" sh "$GOOD_INST" --bin-dir "$LINK_DIR" --no-path >/dev/null 2>&1; then
   fail "Test 9: symlink --bin-dir must fail closed"
 fi
 [ ! -e "$REAL_DIR/hogman" ] || fail "Test 9: symlink --bin-dir wrote through symlink"
@@ -573,7 +624,7 @@ DECOY="$TMPDIR_ROOT/decoy-target"
 mkdir -p "$B9"
 printf 'keep-me\n' > "$DECOY"
 ln -s "$DECOY" "$B9/hogman"
-if HOME="$H2" sh "$GOOD_INST" --bin-dir "$B9" --no-path >/dev/null 2>&1; then
+if PATH="$SAFE_PATH" HOME="$H2" sh "$GOOD_INST" --bin-dir "$B9" --no-path >/dev/null 2>&1; then
   fail "Test 9: symlink target hogman binary must fail closed"
 fi
 [ "$(cat "$DECOY")" = "keep-me" ] || fail "Test 9: symlink target hogman binary was clobbered"
@@ -581,20 +632,20 @@ fi
 B9H="$TMPDIR_ROOT/symlink-hostd-bin"
 mkdir -p "$B9H"
 ln -s "$DECOY" "$B9H/hogman-hostd"
-if HOME="$H2" sh "$GOOD_INST" --bin-dir "$B9H" --no-path >/dev/null 2>&1; then
-  fail "Test 9: symlink target hogman-hostd binary must fail closed"
+if PATH="$SAFE_PATH" HOME="$H2" sh "$GOOD_INST" --bin-dir "$B9H" --no-path >/dev/null 2>&1; then
+  fail "Test 9: symlink legacy hogman-hostd binary must fail closed"
 fi
+[ -L "$B9H/hogman-hostd" ] || fail "Test 9: symlink legacy hogman-hostd must not be unlinked"
 [ "$(cat "$DECOY")" = "keep-me" ] || fail "Test 9: symlink target hogman-hostd binary was clobbered"
-[ ! -e "$B9H/hogman" ] || fail "Test 9: hogman must not install when hogman-hostd target is a symlink"
+[ ! -e "$B9H/hogman" ] || fail "Test 9: hogman must not install when legacy hogman-hostd is a symlink"
 
 H9="$TMPDIR_ROOT/home9"
 RC_DECOY="$TMPDIR_ROOT/rc-decoy"
 mkdir -p "$H9"
 printf 'rc-keep\n' > "$RC_DECOY"
 ln -s "$RC_DECOY" "$H9/.zshrc"
-HOME="$H9" SHELL="/bin/zsh" sh "$GOOD_INST" >/dev/null
+PATH="$SAFE_PATH" HOME="$H9" SHELL="/bin/zsh" sh "$GOOD_INST" >/dev/null
 [ -x "$H9/.local/bin/hogman" ] || fail "Test 9: hogman should still install when .zshrc is a symlink"
-[ -x "$H9/.local/bin/hogman-hostd" ] || fail "Test 9: hogman-hostd should still install when .zshrc is a symlink"
 [ "$(cat "$RC_DECOY")" = "rc-keep" ] || fail "Test 9: symlink .zshrc must never be written through"
 pass "Test 9: symlink --bin-dir, symlink hogman/hogman-hostd binaries, and symlink .zshrc protections verified"
 
@@ -605,34 +656,293 @@ if [ "$OS_NAME" = "darwin" ]; then
     # Even if future macOS adds -rawin to /usr/bin/openssl, test with a no-openssl PATH!
     JXA_BIN_WRAP="$TMPDIR_ROOT/jxa-path"
     mkdir -p "$JXA_BIN_WRAP"
-    for cmd in sh cat chmod cp curl dd grep mkdir mktemp mv od printf rm sed tail tr uname wc; do
+    for cmd in sh awk cat chmod cp curl dd grep id mkdir mktemp mv od printf rm sed stat tail tr uname wc; do
       p="$(PATH="$STOCK_PATH" command -v "$cmd" || true)"
       [ -n "$p" ] && ln -s "$p" "$JXA_BIN_WRAP/$cmd"
     done
-    JXA_PATH="$JXA_BIN_WRAP"
+    JXA_PATH="$NOOP_SVC_BIN:$JXA_BIN_WRAP"
   else
-    JXA_PATH="$STOCK_PATH"
+    JXA_PATH="$NOOP_SVC_BIN:$STOCK_PATH"
   fi
 
   B10="$TMPDIR_ROOT/jxa-bin"
   PATH="$JXA_PATH" HOME="$H2" sh "$GOOD_INST" --bin-dir "$B10" --no-path >/dev/null \
     || fail "Test 10: macOS JXA BigInt verifier failed on valid domain-separated release+promotion signatures"
   [ "$("$B10/hogman" --version)" = "hogman 0.2.0" ] || fail "Test 10: JXA installed hogman --version mismatch"
-  [ "$("$B10/hogman-hostd" --version)" = "hogman-hostd 0.2.0" ] || fail "Test 10: JXA installed hogman-hostd --version mismatch"
+  [ ! -e "$B10/hogman-hostd" ] || fail "Test 10: JXA must not install standalone hogman-hostd"
 
   B10_BAD1="$TMPDIR_ROOT/jxa-bad-relsig"
   if PATH="$JXA_PATH" HOME="$H2" sh "$BAD_RELSIG_INST" --bin-dir "$B10_BAD1" --no-path >/dev/null 2>&1; then
     fail "Test 10: macOS JXA BigInt verifier must reject bad release signature"
   fi
-  [ ! -e "$B10_BAD1/hogman" ] && [ ! -e "$B10_BAD1/hogman-hostd" ] || fail "Test 10: JXA bad release sig installed binaries"
+  [ ! -e "$B10_BAD1/hogman" ] || fail "Test 10: JXA bad release sig installed binary"
 
   B10_BAD2="$TMPDIR_ROOT/jxa-relkey-promo"
   if PATH="$JXA_PATH" HOME="$H2" sh "$RELKEY_PROMO_INST" --bin-dir "$B10_BAD2" --no-path >/dev/null 2>&1; then
     fail "Test 10: macOS JXA BigInt verifier must reject release-key-signed promotion"
   fi
-  [ ! -e "$B10_BAD2/hogman" ] && [ ! -e "$B10_BAD2/hogman-hostd" ] || fail "Test 10: JXA release-key-signed promotion installed binaries"
+  [ ! -e "$B10_BAD2/hogman" ] || fail "Test 10: JXA release-key-signed promotion installed binary"
 
   pass "Test 10: macOS stock JXA BigInt RFC 8032 verifier fallback (happy + bad release sig + R2-C1 promo key separation)"
 fi
+
+# ---------------------------------------------------------------------------
+# Test 11 & Test 12: Exact S6 / #5413 single-binary cutover order & fail-closed
+#   Step 1: Stop & unload legacy per-user hogman-hostd service FIRST (binary MUST still exist)
+#   Step 2: Delete stale sibling hogman-hostd binary strictly AFTER Step 1 confirmed stopped
+#   Step 3: Install new hogman binary & start/restart unified hogman daemon (stale binary & unit GONE)
+#   Plus fail-closed test when legacy hostd refuses to stop!
+# ---------------------------------------------------------------------------
+setup_cutover_stubs() {
+  local stub_dir="$1"
+  local running_flag="$2"
+  local refuse_stop="$3"
+  local expect_bin="$4"
+  local event_log="$5"
+  local daemon_running_flag="${6:-}"
+  mkdir -p "$stub_dir"
+
+  cat > "$stub_dir/launchctl" <<EOF
+#!/bin/sh
+sub="\${1:-}"
+target="\${2:-}"
+case "\$sub" in
+  print)
+    case "\$target" in
+      */network.hogman.hostd)
+        if [ -f "$running_flag" ]; then
+          printf 'state = running\npid = 4242\n'
+          exit 0
+        fi
+        echo "Could not find service" >&2
+        exit 113
+        ;;
+      */network.hogman.daemon)
+        if [ -n "$daemon_running_flag" ] && [ -f "$daemon_running_flag" ]; then
+          printf 'state = running\npid = 5151\n'
+          exit 0
+        fi
+        echo "Could not find service" >&2
+        exit 113
+        ;;
+    esac
+    exit 113
+    ;;
+  bootout)
+    if [ ! -f "$expect_bin" ]; then
+      printf 'ORDER_VIOLATION:hostd_bin_deleted_before_bootout\n' >> "$event_log"
+      exit 90
+    fi
+    printf 'STEP1_STOP_UNLOAD_HOSTD\n' >> "$event_log"
+    if [ "$refuse_stop" = "1" ]; then
+      echo "Boot-out failed: 5: Input/output error" >&2
+      exit 5
+    fi
+    rm -f "$running_flag"
+    exit 0
+    ;;
+esac
+exit 0
+EOF
+  chmod 0755 "$stub_dir/launchctl"
+
+  cat > "$stub_dir/systemctl" <<EOF
+#!/bin/sh
+if [ "\${1:-}" = "--user" ]; then
+  shift
+fi
+sub="\${1:-}"
+case "\$sub" in
+  show-environment)
+    echo "PATH=\$PATH"
+    exit 0
+    ;;
+  show)
+    unit=""
+    for arg in "\$@"; do unit="\$arg"; done
+    if [ "\$unit" = "hogman-hostd.service" ]; then
+      if [ -f "$running_flag" ]; then
+        echo "active"
+      else
+        echo "inactive"
+      fi
+      exit 0
+    fi
+    if [ "\$unit" = "hogman-daemon.service" ]; then
+      if [ -n "$daemon_running_flag" ] && [ -f "$daemon_running_flag" ]; then
+        echo "active"
+      else
+        echo "inactive"
+      fi
+      exit 0
+    fi
+    echo "inactive"
+    exit 0
+    ;;
+  disable)
+    if [ ! -f "$expect_bin" ]; then
+      printf 'ORDER_VIOLATION:hostd_bin_deleted_before_disable_now\n' >> "$event_log"
+      exit 90
+    fi
+    printf 'STEP1_STOP_UNLOAD_HOSTD\n' >> "$event_log"
+    if [ "$refuse_stop" = "1" ]; then
+      echo "Failed to stop hogman-hostd.service" >&2
+      exit 1
+    fi
+    rm -f "$running_flag"
+    exit 0
+    ;;
+  daemon-reload)
+    printf 'STEP1_DAEMON_RELOAD\n' >> "$event_log"
+    exit 0
+    ;;
+esac
+exit 0
+EOF
+  chmod 0755 "$stub_dir/systemctl"
+}
+
+# Test 11: Exact #5413 cutover order (legacy hostd running, daemon not installed yet -> service install).
+H11="$TMPDIR_ROOT/home11"
+B11="$TMPDIR_ROOT/cutover-bin"
+S11="$TMPDIR_ROOT/cutover-stubs"
+FLAG11="$TMPDIR_ROOT/t11-hostd.running"
+LOG11="$TMPDIR_ROOT/t11-order.log"
+mkdir -p "$H11" "$B11"
+: > "$FLAG11"
+: > "$LOG11"
+make_fake_bin "$B11/hogman" "hogman 0.1.9"
+make_fake_bin "$B11/hogman-hostd" "hogman-hostd 0.1.9"
+
+if [ "$OS_NAME" = "darwin" ]; then
+  mkdir -p "$H11/Library/LaunchAgents"
+  LEGACY_UNIT11="$H11/Library/LaunchAgents/network.hogman.hostd.plist"
+  printf '<plist/>\n' > "$LEGACY_UNIT11"
+else
+  mkdir -p "$H11/.config/systemd/user/default.target.wants"
+  LEGACY_UNIT11="$H11/.config/systemd/user/hogman-hostd.service"
+  LEGACY_WANTS11="$H11/.config/systemd/user/default.target.wants/hogman-hostd.service"
+  printf '[Unit]\nDescription=legacy\n' > "$LEGACY_UNIT11"
+  ln -s "$LEGACY_UNIT11" "$LEGACY_WANTS11"
+fi
+
+setup_cutover_stubs "$S11" "$FLAG11" "0" "$B11/hogman-hostd" "$LOG11"
+PATH="$S11:$PATH" HOME="$H11" \
+  CUTOVER_EVENT_LOG="$LOG11" \
+  CUTOVER_EXPECT_ABSENT_BIN="$B11/hogman-hostd" \
+  CUTOVER_EXPECT_ABSENT_UNIT="$LEGACY_UNIT11" \
+  sh "$CUTOVER_INST" --bin-dir "$B11" --no-path >/dev/null \
+  || fail "Test 11: single-binary cutover install failed"
+
+[ -x "$B11/hogman" ] || fail "Test 11: new hogman binary not installed"
+[ "$("$B11/hogman" --version)" = "hogman 0.2.0" ] || fail "Test 11: hogman was not upgraded"
+[ ! -e "$B11/hogman-hostd" ] || fail "Test 11: stale sibling hogman-hostd binary was not removed"
+[ ! -e "$LEGACY_UNIT11" ] || fail "Test 11: legacy per-user hostd unit/plist was not removed"
+if [ "$OS_NAME" = "linux" ] && [ -L "$LEGACY_WANTS11" ]; then
+  fail "Test 11: legacy systemd wants symlink was not removed"
+fi
+if grep -Fq "ORDER_VIOLATION" "$LOG11"; then
+  fail "Test 11: #5413 cutover ordering violated: $(cat "$LOG11")"
+fi
+step1_line="$(grep -n '^STEP1_STOP_UNLOAD_HOSTD$' "$LOG11" | head -n 1 | cut -d: -f1)"
+step3_line="$(grep -n '^STEP3_SERVICE_install$' "$LOG11" | head -n 1 | cut -d: -f1)"
+[ -n "$step1_line" ] && [ -n "$step3_line" ] && [ "$step1_line" -lt "$step3_line" ] \
+  || fail "Test 11: expected STEP1_STOP_UNLOAD_HOSTD before STEP3_SERVICE_install, log was:\n$(cat "$LOG11")"
+
+# Subcase 11b: HOGMAN_NO_SERVICE=1 retires legacy hostd + removes stale binary, skips daemon start.
+H11B="$TMPDIR_ROOT/home11b"
+B11B="$TMPDIR_ROOT/cutover-nosvc-bin"
+S11B="$TMPDIR_ROOT/cutover-nosvc-stubs"
+FLAG11B="$TMPDIR_ROOT/t11b-hostd.running"
+LOG11B="$TMPDIR_ROOT/t11b-order.log"
+mkdir -p "$H11B" "$B11B"
+: > "$FLAG11B"
+: > "$LOG11B"
+make_fake_bin "$B11B/hogman-hostd" "hogman-hostd 0.1.9"
+if [ "$OS_NAME" = "darwin" ]; then
+  mkdir -p "$H11B/Library/LaunchAgents"
+  LEGACY_UNIT11B="$H11B/Library/LaunchAgents/network.hogman.hostd.plist"
+  printf '<plist/>\n' > "$LEGACY_UNIT11B"
+else
+  mkdir -p "$H11B/.config/systemd/user"
+  LEGACY_UNIT11B="$H11B/.config/systemd/user/hogman-hostd.service"
+  printf '[Unit]\nDescription=legacy\n' > "$LEGACY_UNIT11B"
+fi
+setup_cutover_stubs "$S11B" "$FLAG11B" "0" "$B11B/hogman-hostd" "$LOG11B"
+PATH="$S11B:$PATH" HOME="$H11B" HOGMAN_NO_SERVICE=1 \
+  CUTOVER_EVENT_LOG="$LOG11B" \
+  CUTOVER_EXPECT_ABSENT_BIN="$B11B/hogman-hostd" \
+  CUTOVER_EXPECT_ABSENT_UNIT="$LEGACY_UNIT11B" \
+  sh "$CUTOVER_INST" --bin-dir "$B11B" --no-path >/dev/null \
+  || fail "Test 11b: HOGMAN_NO_SERVICE=1 cutover failed"
+[ ! -e "$B11B/hogman-hostd" ] || fail "Test 11b: stale sibling hogman-hostd must still be removed"
+[ ! -e "$LEGACY_UNIT11B" ] || fail "Test 11b: legacy unit must still be retired"
+if grep -Fq "STEP3_SERVICE_" "$LOG11B"; then
+  fail "Test 11b: HOGMAN_NO_SERVICE=1 must skip starting unified daemon: $(cat "$LOG11B")"
+fi
+
+# Subcase 11c: Already-running unified daemon with no legacy hostd -> invokes `hogman service restart`.
+H11C="$TMPDIR_ROOT/home11c"
+B11C="$TMPDIR_ROOT/cutover-restart-bin"
+S11C="$TMPDIR_ROOT/cutover-restart-stubs"
+FLAG11C_H="$TMPDIR_ROOT/t11c-hostd.absent"
+FLAG11C_D="$TMPDIR_ROOT/t11c-daemon.running"
+LOG11C="$TMPDIR_ROOT/t11c-order.log"
+mkdir -p "$H11C" "$B11C"
+: > "$FLAG11C_D"
+: > "$LOG11C"
+if [ "$OS_NAME" = "darwin" ]; then
+  mkdir -p "$H11C/Library/LaunchAgents"
+  printf '<plist/>\n' > "$H11C/Library/LaunchAgents/network.hogman.daemon.plist"
+else
+  mkdir -p "$H11C/.config/systemd/user"
+  printf '[Unit]\nDescription=daemon\n' > "$H11C/.config/systemd/user/hogman-daemon.service"
+fi
+setup_cutover_stubs "$S11C" "$FLAG11C_H" "0" "$B11C/hogman-hostd" "$LOG11C" "$FLAG11C_D"
+PATH="$S11C:$PATH" HOME="$H11C" \
+  CUTOVER_EVENT_LOG="$LOG11C" \
+  sh "$CUTOVER_INST" --bin-dir "$B11C" --no-path >/dev/null \
+  || fail "Test 11c: running-daemon restart cutover failed"
+grep -Fxq "STEP3_SERVICE_restart" "$LOG11C" \
+  || fail "Test 11c: expected STEP3_SERVICE_restart for running unified daemon, log was: $(cat "$LOG11C")"
+pass "Test 11: exact #5413 cutover order (stop+unload legacy hostd -> delete stale binary -> install/start/restart unified daemon) + HOGMAN_NO_SERVICE=1 verified"
+
+# Test 12: Fail-closed when legacy per-user hogman-hostd refuses to stop!
+H12="$TMPDIR_ROOT/home12"
+B12="$TMPDIR_ROOT/cutover-fail-bin"
+S12="$TMPDIR_ROOT/cutover-fail-stubs"
+FLAG12="$TMPDIR_ROOT/t12-hostd.running"
+LOG12="$TMPDIR_ROOT/t12-order.log"
+mkdir -p "$H12" "$B12"
+: > "$FLAG12"
+: > "$LOG12"
+make_fake_bin "$B12/hogman" "hogman 0.1.9"
+make_fake_bin "$B12/hogman-hostd" "hogman-hostd 0.1.9"
+if [ "$OS_NAME" = "darwin" ]; then
+  mkdir -p "$H12/Library/LaunchAgents"
+  LEGACY_UNIT12="$H12/Library/LaunchAgents/network.hogman.hostd.plist"
+  printf '<plist/>\n' > "$LEGACY_UNIT12"
+else
+  mkdir -p "$H12/.config/systemd/user"
+  LEGACY_UNIT12="$H12/.config/systemd/user/hogman-hostd.service"
+  printf '[Unit]\nDescription=legacy\n' > "$LEGACY_UNIT12"
+fi
+
+setup_cutover_stubs "$S12" "$FLAG12" "1" "$B12/hogman-hostd" "$LOG12"
+if PATH="$S12:$PATH" HOME="$H12" \
+  CUTOVER_EVENT_LOG="$LOG12" \
+  CUTOVER_EXPECT_ABSENT_BIN="$B12/hogman-hostd" \
+  CUTOVER_EXPECT_ABSENT_UNIT="$LEGACY_UNIT12" \
+  sh "$CUTOVER_INST" --bin-dir "$B12" --no-path >/dev/null 2>&1; then
+  fail "Test 12: installer MUST fail closed when legacy per-user hogman-hostd refuses to stop"
+fi
+
+[ -f "$B12/hogman-hostd" ] || fail "Test 12: stale hogman-hostd binary MUST NOT be deleted when legacy hostd refused to stop"
+[ "$("$B12/hogman" --version)" = "hogman 0.1.9" ] || fail "Test 12: existing hogman binary must remain unchanged when cutover fails closed"
+[ -f "$LEGACY_UNIT12" ] || fail "Test 12: legacy unit/plist must not be removed while process is still running"
+if grep -Fq "STEP3_SERVICE_" "$LOG12"; then
+  fail "Test 12: unified daemon MUST NOT be started when legacy hostd refused to stop: $(cat "$LOG12")"
+fi
+pass "Test 12: fail-closed when legacy per-user hogman-hostd refuses to stop (binary/unit intact, daemon never started)"
 
 printf '\nALL INSTALLER TESTS PASSED.\n'

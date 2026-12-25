@@ -1,5 +1,5 @@
 #!/bin/sh
-# Install Hogman (hogman and hogman-hostd) on macOS or Linux without sudo.
+# Install Hogman (single-binary hogman) on macOS or Linux without sudo.
 #
 #   curl -fsSL https://hogman.network/install.sh | sh
 #
@@ -16,7 +16,7 @@
 #     2. On default `latest` installs, domain-separated Ed25519 promotion signature
 #        (`hogman-client-promote-v2\n || hogman-PROMOTION`) against the dedicated pinned promotion
 #        public key, binding `sha256sums_sha256`, `version`, and `serial` to `hogman-SHA256SUMS`.
-#     3. Binary SHA-256 against the verified manifest before staging and atomic replacement.
+#     3. Binary SHA-256 against the verified manifest before legacy cutover and atomic replacement.
 #   Once installed, `hogman update` enforces strict AND dual Ed25519 + FIPS 204 ML-DSA-87
 #   verification plus monotonic serial anti-rollback.
 set -eu
@@ -47,7 +47,7 @@ usage() {
   cat <<'EOF'
 Usage: install.sh [--version <tag>] [--bin-dir <dir>] [--no-path] [-h|--help]
 
-Install Hogman (hogman and hogman-hostd) into $HOME/.local/bin without sudo.
+Install Hogman into $HOME/.local/bin without sudo.
 
 Options:
   --version <tag>    Install an explicit V2 release or prerelease tag (e.g. v0.2.1)
@@ -128,7 +128,7 @@ while [ $# -gt 0 ]; do
 done
 
 if [ "$legacy_server_flag" = "1" ]; then
-  say "note: --server is no longer needed; hogman-hostd is now always installed."
+  say "note: --server is no longer needed; hosting is now built into the single hogman binary."
 fi
 
 if [ -n "$version_tag" ]; then
@@ -185,15 +185,10 @@ file_size_bytes() {
 
 _tmp=""
 _stage_cli=""
-_stage_hostd=""
 _cleanup() {
   if [ -n "${_stage_cli:-}" ]; then
     rm -f "$_stage_cli" 2>/dev/null || true
     _stage_cli=""
-  fi
-  if [ -n "${_stage_hostd:-}" ]; then
-    rm -f "$_stage_hostd" 2>/dev/null || true
-    _stage_hostd=""
   fi
   if [ -n "${_tmp:-}" ]; then
     rm -rf "$_tmp" 2>/dev/null || true
@@ -205,7 +200,7 @@ trap '_cleanup' EXIT
 trap 'trap - EXIT; _cleanup; exit 130' INT
 trap 'trap - EXIT; _cleanup; exit 143' TERM
 
-# Refuse symlink target directory or symlink target binaries up front.
+# Refuse symlink target directory or symlink target/legacy binaries up front.
 check_target_paths() {
   if [ -L "$bin_dir" ]; then
     die "refusing to install into symlink directory: $bin_dir"
@@ -220,16 +215,10 @@ check_target_paths() {
     die "target path is a directory: $bin_dir/hogman"
   fi
   if [ -L "$bin_dir/hogman-hostd" ]; then
-    die "refusing to overwrite symlink binary: $bin_dir/hogman-hostd"
+    die "refusing to remove symlink legacy binary: $bin_dir/hogman-hostd"
   fi
   if [ -d "$bin_dir/hogman-hostd" ]; then
-    die "target path is a directory: $bin_dir/hogman-hostd"
-  fi
-  if [ -L "$bin_dir/hogman.old" ]; then
-    die "refusing to overwrite symlink backup path: $bin_dir/hogman.old"
-  fi
-  if [ -d "$bin_dir/hogman.old" ]; then
-    die "backup path is a directory: $bin_dir/hogman.old"
+    die "legacy binary path is a directory: $bin_dir/hogman-hostd"
   fi
 }
 
@@ -569,7 +558,7 @@ if [ -z "$version_tag" ]; then
   say "  verified: promotion signature matches dedicated promotion key"
 fi
 
-# 3. Resolve expected SHA-256 checksums strictly from verified hogman-SHA256SUMS.
+# 3. Resolve expected SHA-256 checksum strictly from verified hogman-SHA256SUMS.
 cli_asset="hogman-${os}-${arch}"
 _rc=0
 cli_sha="$(extract_expected_sha256 "$_tmp/hogman-SHA256SUMS" "$cli_asset")" || _rc=$?
@@ -579,16 +568,7 @@ elif [ "$_rc" -ne 0 ] || [ -z "$cli_sha" ]; then
   die "release v${manifest_ver} does not include $cli_asset"
 fi
 
-hostd_asset="hogman-hostd-${os}-${arch}"
-_rc=0
-hostd_sha="$(extract_expected_sha256 "$_tmp/hogman-SHA256SUMS" "$hostd_asset")" || _rc=$?
-if [ "$_rc" -eq 9 ]; then
-  die "hogman-SHA256SUMS lists $hostd_asset more than once; refusing install"
-elif [ "$_rc" -ne 0 ] || [ -z "$hostd_sha" ]; then
-  die "release v${manifest_ver} does not include $hostd_asset"
-fi
-
-# 4. Download and SHA-256-verify both binaries before installing either.
+# 4. Download and SHA-256-verify the single hogman binary before modifying any service or file.
 download_and_verify_binary() {
   _dv_asset="$1"
   _dv_want="$2"
@@ -605,9 +585,13 @@ download_and_verify_binary() {
 }
 
 download_and_verify_binary "$cli_asset" "$cli_sha"
-download_and_verify_binary "$hostd_asset" "$hostd_sha"
 
-# 5. Prepare target directory and atomically install staged binary(ies).
+# 5. Prepare target directory and execute exact single-binary cutover order (S6, #5413):
+#    Step 1: Stop & unload legacy per-user hogman-hostd service FIRST (fail closed if still running;
+#            never touch system-wide /etc/systemd/system units).
+#    Step 2: Remove stale regular-file same-UID sibling hogman-hostd binary (never follow symlinks).
+#    Step 3: Atomically install the new hogman binary and start/restart unified hogman daemon
+#            if legacy hostd or daemon was running (unless HOGMAN_NO_SERVICE is set).
 check_target_paths
 if [ ! -e "$bin_dir" ]; then
   (umask 022 && mkdir -p "$bin_dir" && chmod 0755 "$bin_dir") \
@@ -616,70 +600,307 @@ fi
 check_target_paths
 [ -d "$bin_dir" ] || die "install path is not a directory: $bin_dir"
 
-atomic_install_binary_pair() {
-  _cli_src="$1"
-  _hostd_src="$2"
-  _cli_dst="$bin_dir/hogman"
+env_is_truthy() {
+  _ev="$(printf '%s' "$1" | tr 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' 'abcdefghijklmnopqrstuvwxyz' | tr -d ' \t\r\n')"
+  case "$_ev" in
+    ""|0|false|no) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+file_owner_uid() {
+  if [ "$os" = "darwin" ]; then
+    stat -f '%u' "$1" 2>/dev/null
+  else
+    stat -c '%u' "$1" 2>/dev/null
+  fi
+}
+
+launchctl_output_is_running() {
+  printf '%s\n' "$1" | LC_ALL=C awk '
+    {
+      sub(/\r$/, "")
+      gsub(/^[ \t]+|[ \t]+$/, "")
+      low = tolower($0)
+      if (low ~ /^state[ \t]*=[ \t]*running$/) { found = 1 }
+      if (low ~ /^pid[ \t]*=[ \t]*[1-9][0-9]*$/) { found = 1 }
+    }
+    END { exit (found == 1 ? 0 : 1) }
+  '
+}
+
+legacy_hostd_was_running=0
+daemon_was_installed=0
+daemon_was_running=0
+
+retire_legacy_user_hostd() {
+  _cur_uid="$(id -u)"
+  if [ "$os" = "darwin" ]; then
+    _launchctl_cmd=""
+    if command -v launchctl >/dev/null 2>&1; then
+      _launchctl_cmd="launchctl"
+    elif [ -x /bin/launchctl ]; then
+      _launchctl_cmd="/bin/launchctl"
+    fi
+
+    _la_dir=""
+    _hostd_plist=""
+    _daemon_plist=""
+    if [ -n "${HOME:-}" ] && [ ! -L "$HOME" ]; then
+      _la_dir="$HOME/Library/LaunchAgents"
+      _hostd_plist="$_la_dir/network.hogman.hostd.plist"
+      _daemon_plist="$_la_dir/network.hogman.daemon.plist"
+    fi
+
+    if [ -n "$_daemon_plist" ] && [ ! -L "$_la_dir" ] && [ -f "$_daemon_plist" ] && [ ! -L "$_daemon_plist" ]; then
+      daemon_was_installed=1
+    fi
+    if [ -n "$_launchctl_cmd" ]; then
+      if _d_out="$("$_launchctl_cmd" print "gui/${_cur_uid}/network.hogman.daemon" 2>/dev/null)"; then
+        if launchctl_output_is_running "$_d_out"; then
+          daemon_was_running=1
+        fi
+      fi
+    fi
+
+    _hostd_loaded=0
+    _hostd_plist_present=0
+    if [ -n "$_hostd_plist" ] && [ ! -L "$_la_dir" ]; then
+      if [ -e "$_hostd_plist" ] || [ -L "$_hostd_plist" ]; then
+        _hostd_plist_present=1
+      fi
+    fi
+    if [ -n "$_launchctl_cmd" ]; then
+      if _h_out="$("$_launchctl_cmd" print "gui/${_cur_uid}/network.hogman.hostd" 2>/dev/null)"; then
+        _hostd_loaded=1
+        if launchctl_output_is_running "$_h_out"; then
+          legacy_hostd_was_running=1
+        fi
+      fi
+    fi
+
+    if [ "$_hostd_loaded" = "1" ] || [ "$_hostd_plist_present" = "1" ]; then
+      if [ -n "$_la_dir" ] && [ -L "$_la_dir" ]; then
+        die "refusing to modify symlink LaunchAgents directory: $_la_dir"
+      fi
+      if [ -n "$_hostd_plist" ] && [ -L "$_hostd_plist" ]; then
+        die "refusing to remove symlink legacy plist: $_hostd_plist"
+      fi
+      if [ -n "$_hostd_plist" ] && [ -d "$_hostd_plist" ]; then
+        die "legacy plist path is a directory: $_hostd_plist"
+      fi
+
+      if [ -n "$_launchctl_cmd" ]; then
+        if ! "$_launchctl_cmd" bootout "gui/${_cur_uid}/network.hogman.hostd" >/dev/null 2>&1; then
+          if [ -n "$_hostd_plist" ] && [ -f "$_hostd_plist" ] && [ ! -L "$_hostd_plist" ]; then
+            "$_launchctl_cmd" bootout "gui/${_cur_uid}" "$_hostd_plist" >/dev/null 2>&1 || true
+          fi
+        fi
+        # Fail closed if legacy per-user hostd is still running after bootout.
+        if _post_out="$("$_launchctl_cmd" print "gui/${_cur_uid}/network.hogman.hostd" 2>/dev/null)"; then
+          if launchctl_output_is_running "$_post_out"; then
+            die "legacy per-user LaunchAgent network.hogman.hostd is still running after launchctl bootout; stop it manually before re-running the installer"
+          fi
+        fi
+      elif [ "$legacy_hostd_was_running" = "1" ]; then
+        die "launchctl is unavailable; cannot confirm legacy network.hogman.hostd stopped"
+      fi
+
+      if [ -n "$_hostd_plist" ] && [ -f "$_hostd_plist" ] && [ ! -L "$_hostd_plist" ]; then
+        _plist_uid="$(file_owner_uid "$_hostd_plist" || true)"
+        if [ -n "$_plist_uid" ] && [ "$_plist_uid" != "$_cur_uid" ]; then
+          die "refusing to remove legacy plist owned by UID $_plist_uid (expected $_cur_uid): $_hostd_plist"
+        fi
+        rm -f "$_hostd_plist" || die "failed removing legacy plist: $_hostd_plist"
+        say "  retired: removed legacy per-user LaunchAgent $_hostd_plist"
+      elif [ "$_hostd_loaded" = "1" ]; then
+        say "  retired: unloaded legacy per-user LaunchAgent network.hogman.hostd"
+      fi
+    fi
+  else
+    # Linux: strictly per-user systemd units under XDG_CONFIG_HOME/systemd/user or
+    # $HOME/.config/systemd/user; NEVER touch system-wide /etc/systemd/system units.
+    _systemctl_cmd=""
+    if command -v systemctl >/dev/null 2>&1; then
+      _systemctl_cmd="systemctl"
+    elif [ -x /usr/bin/systemctl ]; then
+      _systemctl_cmd="/usr/bin/systemctl"
+    elif [ -x /bin/systemctl ]; then
+      _systemctl_cmd="/bin/systemctl"
+    fi
+
+    _sd_dir=""
+    if [ -n "${XDG_CONFIG_HOME:-}" ] && [ ! -L "$XDG_CONFIG_HOME" ]; then
+      _sd_dir="$XDG_CONFIG_HOME/systemd/user"
+    elif [ -n "${HOME:-}" ] && [ ! -L "$HOME" ]; then
+      _sd_dir="$HOME/.config/systemd/user"
+    fi
+    _wants_dir=""
+    _hostd_unit=""
+    _hostd_wants=""
+    _daemon_unit=""
+    if [ -n "$_sd_dir" ]; then
+      _wants_dir="$_sd_dir/default.target.wants"
+      _hostd_unit="$_sd_dir/hogman-hostd.service"
+      _hostd_wants="$_wants_dir/hogman-hostd.service"
+      _daemon_unit="$_sd_dir/hogman-daemon.service"
+    fi
+
+    _sd_bus=0
+    if [ -n "$_systemctl_cmd" ] && "$_systemctl_cmd" --user show-environment >/dev/null 2>&1; then
+      _sd_bus=1
+    fi
+
+    if [ -n "$_daemon_unit" ] && [ ! -L "$_sd_dir" ] && [ -f "$_daemon_unit" ] && [ ! -L "$_daemon_unit" ]; then
+      daemon_was_installed=1
+    fi
+    if [ "$_sd_bus" = "1" ]; then
+      _d_state="$("$_systemctl_cmd" --user show --property=ActiveState --value hogman-daemon.service 2>/dev/null | sed -n '1p' | tr -d '\r\n' || true)"
+      if [ "$_d_state" = "active" ]; then
+        daemon_was_running=1
+      fi
+    fi
+
+    _hostd_active=0
+    _hostd_files_present=0
+    if [ -n "$_sd_dir" ] && [ ! -L "$_sd_dir" ]; then
+      if [ -e "$_hostd_unit" ] || [ -L "$_hostd_unit" ]; then
+        _hostd_files_present=1
+      fi
+      if [ ! -L "$_wants_dir" ] && { [ -e "$_hostd_wants" ] || [ -L "$_hostd_wants" ]; }; then
+        _hostd_files_present=1
+      fi
+    fi
+    if [ "$_sd_bus" = "1" ]; then
+      _h_state="$("$_systemctl_cmd" --user show --property=ActiveState --value hogman-hostd.service 2>/dev/null | sed -n '1p' | tr -d '\r\n' || true)"
+      case "$_h_state" in
+        active|activating|deactivating|reloading)
+          _hostd_active=1
+          legacy_hostd_was_running=1
+          ;;
+      esac
+    fi
+
+    if [ "$_hostd_active" = "1" ] || [ "$_hostd_files_present" = "1" ]; then
+      if [ -n "$_sd_dir" ] && [ -L "$_sd_dir" ]; then
+        die "refusing to modify symlink systemd user directory: $_sd_dir"
+      fi
+      if [ -n "$_hostd_unit" ] && [ -L "$_hostd_unit" ]; then
+        die "refusing to remove symlink legacy unit: $_hostd_unit"
+      fi
+      if [ -n "$_hostd_unit" ] && [ -d "$_hostd_unit" ]; then
+        die "legacy unit path is a directory: $_hostd_unit"
+      fi
+      if [ -n "$_hostd_wants" ] && [ ! -L "$_wants_dir" ] && [ -e "$_hostd_wants" ] && [ ! -L "$_hostd_wants" ]; then
+        die "refusing to remove non-symlink systemd wants entry: $_hostd_wants"
+      fi
+
+      if [ "$_sd_bus" = "1" ]; then
+        "$_systemctl_cmd" --user disable --now hogman-hostd.service >/dev/null 2>&1 || true
+        # Fail closed if legacy per-user hogman-hostd.service is still active or cannot be inspected.
+        _post_raw="$("$_systemctl_cmd" --user show --property=ActiveState --value hogman-hostd.service 2>/dev/null)" \
+          || die "failed verifying legacy hogman-hostd.service stopped via systemctl --user show"
+        _post_state="$(printf '%s\n' "$_post_raw" | sed -n '1p' | tr -d '\r\n')"
+        case "$_post_state" in
+          active|activating|deactivating|reloading)
+            die "legacy per-user systemd service hogman-hostd.service is still $_post_state after disable --now; stop it manually before re-running the installer"
+            ;;
+        esac
+      fi
+
+      if [ -n "$_hostd_wants" ] && [ ! -L "$_wants_dir" ] && [ -L "$_hostd_wants" ]; then
+        _wants_uid="$(file_owner_uid "$_hostd_wants" || true)"
+        if [ -n "$_wants_uid" ] && [ "$_wants_uid" != "$_cur_uid" ]; then
+          die "refusing to remove legacy wants symlink owned by UID $_wants_uid (expected $_cur_uid): $_hostd_wants"
+        fi
+        rm -f "$_hostd_wants" || die "failed removing legacy wants symlink: $_hostd_wants"
+      fi
+      if [ -n "$_hostd_unit" ] && [ -f "$_hostd_unit" ] && [ ! -L "$_hostd_unit" ]; then
+        _unit_uid="$(file_owner_uid "$_hostd_unit" || true)"
+        if [ -n "$_unit_uid" ] && [ "$_unit_uid" != "$_cur_uid" ]; then
+          die "refusing to remove legacy unit owned by UID $_unit_uid (expected $_cur_uid): $_hostd_unit"
+        fi
+        rm -f "$_hostd_unit" || die "failed removing legacy unit: $_hostd_unit"
+      fi
+      if [ "$_sd_bus" = "1" ]; then
+        "$_systemctl_cmd" --user daemon-reload >/dev/null 2>&1 || true
+      fi
+      say "  retired: removed legacy per-user systemd service hogman-hostd.service"
+    fi
+  fi
+}
+
+remove_stale_sibling_hostd() {
   _hostd_dst="$bin_dir/hogman-hostd"
-  _cli_old="$bin_dir/hogman.old"
-  _cli_had_old=0
+  [ ! -L "$bin_dir" ] || die "refusing to modify symlink directory: $bin_dir"
+  if [ -L "$_hostd_dst" ]; then
+    die "refusing to remove symlink legacy binary: $_hostd_dst"
+  fi
+  if [ -d "$_hostd_dst" ]; then
+    die "legacy binary path is a directory: $_hostd_dst"
+  fi
+  if [ -e "$_hostd_dst" ]; then
+    [ -f "$_hostd_dst" ] || die "refusing to remove non-regular legacy binary: $_hostd_dst"
+    _cur_uid="$(id -u)"
+    _hostd_uid="$(file_owner_uid "$_hostd_dst" || true)"
+    if [ -n "$_hostd_uid" ] && [ "$_hostd_uid" != "$_cur_uid" ]; then
+      die "refusing to remove legacy binary owned by UID $_hostd_uid (expected $_cur_uid): $_hostd_dst"
+    fi
+    rm -f "$_hostd_dst" || die "failed removing stale legacy binary: $_hostd_dst"
+    say "  retired: removed stale legacy binary $_hostd_dst"
+  fi
+}
+
+atomic_install_binary() {
+  _cli_src="$1"
+  _cli_dst="$bin_dir/hogman"
 
   [ ! -L "$bin_dir" ] || die "refusing to install into symlink directory: $bin_dir"
   [ ! -L "$_cli_dst" ] || die "refusing to overwrite symlink binary: $_cli_dst"
-  [ ! -L "$_hostd_dst" ] || die "refusing to overwrite symlink binary: $_hostd_dst"
-  [ ! -L "$_cli_old" ] || die "refusing to overwrite symlink backup path: $_cli_old"
-  [ ! -d "$_cli_old" ] || die "backup path is a directory: $_cli_old"
+  [ ! -d "$_cli_dst" ] || die "target path is a directory: $_cli_dst"
 
-  # Stage both binaries in $bin_dir before replacing either target.
   _stage_cli="$(mktemp "$bin_dir/.hogman.tmp.XXXXXX")" || die "could not stage temporary hogman file in $bin_dir"
   cp "$_cli_src" "$_stage_cli" || die "failed copying hogman into $bin_dir"
   chmod 0755 "$_stage_cli" || die "failed setting executable permissions on hogman"
 
-  _stage_hostd="$(mktemp "$bin_dir/.hogman-hostd.tmp.XXXXXX")" || die "could not stage temporary hogman-hostd file in $bin_dir"
-  cp "$_hostd_src" "$_stage_hostd" || die "failed copying hogman-hostd into $bin_dir"
-  chmod 0755 "$_stage_hostd" || die "failed setting executable permissions on hogman-hostd"
-
-  # Preserve a .old backup of existing hogman across the hogman-hostd swap so we can
-  # restore hogman if moving hogman-hostd fails.
-  if [ -f "$_cli_dst" ] && [ ! -L "$_cli_dst" ]; then
-    rm -f "$_cli_old"
-    if ln "$_cli_dst" "$_cli_old" 2>/dev/null || cp -p "$_cli_dst" "$_cli_old"; then
-      _cli_had_old=1
-    else
-      rm -f "$_cli_old" 2>/dev/null || true
-      die "failed creating rollback backup $_cli_old before replacing hogman"
-    fi
-  fi
-
-  [ ! -L "$_cli_dst" ] || { [ "$_cli_had_old" = "1" ] && rm -f "$_cli_old" 2>/dev/null || true; die "refusing to overwrite symlink binary: $_cli_dst"; }
-  if ! mv -f "$_stage_cli" "$_cli_dst"; then
-    [ "$_cli_had_old" = "1" ] && rm -f "$_cli_old" 2>/dev/null || true
-    die "failed moving hogman into $_cli_dst"
-  fi
+  [ ! -L "$_cli_dst" ] || die "refusing to overwrite symlink binary: $_cli_dst"
+  mv -f "$_stage_cli" "$_cli_dst" || die "failed moving hogman into $_cli_dst"
   _stage_cli=""
-
-  if [ -L "$_hostd_dst" ] || ! mv -f "$_stage_hostd" "$_hostd_dst"; then
-    if [ "$_cli_had_old" = "1" ]; then
-      mv -f "$_cli_old" "$_cli_dst" 2>/dev/null || true
-    else
-      rm -f "$_cli_dst" 2>/dev/null || true
-    fi
-    die "failed moving hogman-hostd into $_hostd_dst (restored previous hogman state)"
-  fi
-  _stage_hostd=""
-
-  if [ "$_cli_had_old" = "1" ]; then
-    rm -f "$_cli_old" 2>/dev/null || true
-  fi
 }
 
-atomic_install_binary_pair "$_tmp/$cli_asset" "$_tmp/$hostd_asset"
+# Step 1: Retire legacy per-user hogman-hostd service FIRST (fail closed if still running).
+retire_legacy_user_hostd
 
-# 6. Verify installed binary execution.
+# Step 2: Remove any stale sibling hogman-hostd regular file strictly AFTER Step 1 succeeded.
+remove_stale_sibling_hostd
+
+# Step 3: Atomically install the new single hogman binary.
+atomic_install_binary "$_tmp/$cli_asset"
+
+# 6. Verify installed binary execution and start/restart unified daemon if previously active.
 cli_ver_out="$("$bin_dir/hogman" --version)" || die "installed $bin_dir/hogman failed --version check"
 say "Installed: $bin_dir/hogman ($cli_ver_out)"
-hostd_ver_out="$("$bin_dir/hogman-hostd" --version)" || die "installed $bin_dir/hogman-hostd failed --version check"
-say "Installed: $bin_dir/hogman-hostd ($hostd_ver_out)"
+
+if [ "$legacy_hostd_was_running" = "1" ] || [ "$daemon_was_running" = "1" ]; then
+  if env_is_truthy "${HOGMAN_NO_SERVICE:-}"; then
+    say "Skipped starting unified hogman daemon service (HOGMAN_NO_SERVICE is set)."
+  else
+    if [ "$daemon_was_installed" = "1" ] && [ "$daemon_was_running" = "1" ]; then
+      _svc_action="restart"
+    elif [ "$daemon_was_installed" = "1" ]; then
+      _svc_action="start"
+    else
+      _svc_action="install"
+    fi
+    say "Starting unified hogman daemon service (hogman service ${_svc_action})..."
+    if "$bin_dir/hogman" service "$_svc_action"; then
+      say "Unified hogman daemon service is active."
+    else
+      printf 'Warning: hogman service %s failed; run "%s/hogman service %s" manually.\n' \
+        "$_svc_action" "$bin_dir" "$_svc_action" >&2
+    fi
+  fi
+fi
 
 # 7. Ensure install directory is on PATH (unless --no-path).
 case ":${PATH:-}:" in

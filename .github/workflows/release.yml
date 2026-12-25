@@ -157,39 +157,33 @@ jobs:
             os: macos-latest
             target: aarch64-apple-darwin
             kind: darwin
-            bins: "hogman hogman-hostd"
           - label: darwin-amd64
             os: macos-latest
             target: x86_64-apple-darwin
             kind: darwin
-            bins: "hogman hogman-hostd"
           - label: linux-amd64
             os: ubuntu-24.04
             target: x86_64-unknown-linux-musl
             kind: linux-musl
-            bins: "hogman hogman-hostd"
           - label: linux-arm64
             os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-musl
             kind: linux-musl
-            bins: "hogman hogman-hostd"
           - label: windows-amd64
             os: windows-latest
             target: x86_64-pc-windows-msvc
             kind: windows
-            bins: "hogman hogman-hostd"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           ref: ${{ needs.verify.outputs.commit }}
 
-      - name: Compile macOS release binaries
+      - name: Compile macOS release binary
         if: matrix.kind == 'darwin'
         env:
           LABEL: ${{ matrix.label }}
           TARGET: ${{ matrix.target }}
-          BINS: ${{ matrix.bins }}
           VER: ${{ needs.verify.outputs.ver }}
         run: |
           set -euo pipefail
@@ -197,28 +191,27 @@ jobs:
           rustup target add "$TARGET"
           rustc --version
           cargo build --release --locked --target "$TARGET" \
-            -p hogman-cli --bin hogman \
-            -p hogman-hostd --bin hogman-hostd
+            -p hogman-cli --bin hogman
           out="$RUNNER_TEMP/dist"
           mkdir -p "$out"
-          for bin in $BINS; do
-            src="target/${TARGET}/release/${bin}"
-            dst="${out}/${bin}-${LABEL}"
-            install -m 0755 "$src" "$dst"
-            if [ "$LABEL" = "darwin-arm64" ]; then
-              got="$("$dst" --version)"
-              echo "$got"
-              grep -qF "$VER" <<<"$got" || { echo "$dst --version mismatch: $got (want $VER)" >&2; exit 1; }
-            fi
-          done
+          src="target/${TARGET}/release/hogman"
+          dst="${out}/hogman-${LABEL}"
+          install -m 0755 "$src" "$dst"
+          if [ "$LABEL" = "darwin-arm64" ]; then
+            got="$("$dst" --version)"
+            echo "$got"
+            grep -qF "$VER" <<<"$got" || { echo "$dst --version mismatch: $got (want $VER)" >&2; exit 1; }
+            got_hostd="$("$dst" hostd --version)"
+            echo "$got_hostd"
+            grep -qF "$VER" <<<"$got_hostd" || { echo "$dst hostd --version mismatch: $got_hostd (want $VER)" >&2; exit 1; }
+          fi
           ls -lh "$out"
 
-      - name: Compile static Linux musl release binaries
+      - name: Compile static Linux musl release binary
         if: matrix.kind == 'linux-musl'
         env:
           LABEL: ${{ matrix.label }}
           TARGET: ${{ matrix.target }}
-          BINS: ${{ matrix.bins }}
           VER: ${{ needs.verify.outputs.ver }}
         run: |
           set -euo pipefail
@@ -229,7 +222,6 @@ jobs:
             -v "$out:/out" \
             -e "RUST_TARGET=$TARGET" \
             -e "LABEL=$LABEL" \
-            -e "BINS=$BINS" \
             rust:1.96.0-alpine@sha256:f87aa870663e2b57ec8c69de82c7eedf7383bee987eef7612c0359635eaadb41 \
             sh -eu -c '
               apk add --no-cache musl-dev cmake make perl clang >/dev/null
@@ -240,23 +232,21 @@ jobs:
               rustc --version
               rustup target add "$RUST_TARGET"
               RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --locked --target "$RUST_TARGET" \
-                -p hogman-cli --bin hogman \
-                -p hogman-hostd --bin hogman-hostd
-              for bin in $BINS; do
-                cp "target/${RUST_TARGET}/release/${bin}" "/out/${bin}-${LABEL}"
-                chmod 0755 "/out/${bin}-${LABEL}"
-              done
+                -p hogman-cli --bin hogman
+              cp "target/${RUST_TARGET}/release/hogman" "/out/hogman-${LABEL}"
+              chmod 0755 "/out/hogman-${LABEL}"
             '
-          for bin in $BINS; do
-            dst="${out}/${bin}-${LABEL}"
-            file "$dst"
-            got="$("$dst" --version)"
-            echo "$got"
-            grep -qF "$VER" <<<"$got" || { echo "$dst --version mismatch: $got (want $VER)" >&2; exit 1; }
-          done
+          dst="${out}/hogman-${LABEL}"
+          file "$dst"
+          got="$("$dst" --version)"
+          echo "$got"
+          grep -qF "$VER" <<<"$got" || { echo "$dst --version mismatch: $got (want $VER)" >&2; exit 1; }
+          got_hostd="$("$dst" hostd --version)"
+          echo "$got_hostd"
+          grep -qF "$VER" <<<"$got_hostd" || { echo "$dst hostd --version mismatch: $got_hostd (want $VER)" >&2; exit 1; }
           ls -lh "$out"
 
-      - name: Compile Windows release binaries
+      - name: Compile Windows release binary
         if: matrix.kind == 'windows'
         shell: pwsh
         env:
@@ -277,21 +267,24 @@ jobs:
           rustc --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release --locked --target $env:TARGET `
-            -p hogman-cli --bin hogman `
-            -p hogman-hostd --bin hogman-hostd
+            -p hogman-cli --bin hogman
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $out = Join-Path $env:RUNNER_TEMP "dist"
           New-Item -ItemType Directory -Force -Path $out | Out-Null
-          foreach ($bin in @("hogman", "hogman-hostd")) {
-            $src = "target\$($env:TARGET)\release\$bin.exe"
-            $dst = Join-Path $out "$bin-$($env:LABEL).exe"
-            Copy-Item -Force $src $dst
-            $got = & $dst --version
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            Write-Output $got
-            if ($got -notmatch [regex]::Escape($env:VER)) {
-              throw "$dst --version mismatch: $got (want $($env:VER))"
-            }
+          $src = "target\$($env:TARGET)\release\hogman.exe"
+          $dst = Join-Path $out "hogman-$($env:LABEL).exe"
+          Copy-Item -Force $src $dst
+          $got = & $dst --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Output $got
+          if ($got -notmatch [regex]::Escape($env:VER)) {
+            throw "$dst --version mismatch: $got (want $($env:VER))"
+          }
+          $gotHostd = & $dst hostd --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Output $gotHostd
+          if ($gotHostd -notmatch [regex]::Escape($env:VER)) {
+            throw "$dst hostd --version mismatch: $gotHostd (want $($env:VER))"
           }
           Get-ChildItem $out
 
@@ -400,11 +393,6 @@ jobs:
           expected_bins=(
             hogman-darwin-amd64
             hogman-darwin-arm64
-            hogman-hostd-darwin-amd64
-            hogman-hostd-darwin-arm64
-            hogman-hostd-linux-amd64
-            hogman-hostd-linux-arm64
-            hogman-hostd-windows-amd64.exe
             hogman-linux-amd64
             hogman-linux-arm64
             hogman-windows-amd64.exe

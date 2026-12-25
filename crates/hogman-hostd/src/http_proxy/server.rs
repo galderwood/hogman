@@ -46,6 +46,13 @@ use crate::{HostdError, Result};
 /// Default maximum concurrent HTTP/2 streams permitted per `ALPN_WEB` connection.
 pub const DEFAULT_MAX_H2_CONCURRENT_STREAMS: u32 = 128;
 
+/// Default bounded response-header timeout for standard proxied HTTP requests (`30 s`).
+/// Streaming response bodies remain untimed after response headers arrive.
+pub(super) const DEFAULT_UPSTREAM_RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Default bounded timeout for WebSocket upgrade response headers and HTTP upgrade completion (`10 s`).
+pub(super) const DEFAULT_UPSTREAM_WS_UPGRADE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// RAII guard for a per-peer stream semaphore permit that automatically prunes idle
 /// peer entries from [`HttpProxyServer::peer_semaphores`] once all permits return.
 pub(super) struct PeerStreamPermit {
@@ -159,6 +166,8 @@ pub struct HttpProxyServer {
     pub(super) routes: ArcSwap<HashMap<String, Arc<ShareRoute>>>,
     pub(super) peer_semaphores: Arc<DashMap<Ed25519PublicKey, Arc<Semaphore>>>,
     pub(super) config: HttpProxyConfig,
+    pub(super) upstream_response_header_timeout: Duration,
+    pub(super) upstream_ws_upgrade_timeout: Duration,
     pub(super) default_upstream_roots: Arc<RootCertStore>,
     pub(super) active_bridge_tasks: Arc<AtomicUsize>,
 }
@@ -198,6 +207,8 @@ impl HttpProxyServer {
             routes: ArcSwap::from_pointee(HashMap::new()),
             peer_semaphores: Arc::new(DashMap::new()),
             config,
+            upstream_response_header_timeout: DEFAULT_UPSTREAM_RESPONSE_HEADER_TIMEOUT,
+            upstream_ws_upgrade_timeout: DEFAULT_UPSTREAM_WS_UPGRADE_TIMEOUT,
             default_upstream_roots: Arc::new(default_upstream_roots),
             active_bridge_tasks: Arc::new(AtomicUsize::new(0)),
         }))

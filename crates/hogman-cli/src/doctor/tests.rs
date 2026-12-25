@@ -1436,3 +1436,79 @@ async fn doctor_orphaned_share_pins_passes_when_clean_and_warns_with_assign_reme
 
     let _ = std::fs::remove_dir_all(&state_dir);
 }
+
+#[tokio::test]
+async fn i156_doctor_daemon_socket_check_warns_on_windows_and_verifies_unix_socket() {
+    let win_check = super::checks::non_unix_daemon_socket_check(std::path::Path::new(
+        r"\\.\pipe\hogman-daemon",
+    ));
+    assert_eq!(win_check.name, "daemon_socket");
+    assert_eq!(
+        win_check.status,
+        CheckStatus::Warn,
+        "Windows daemon_socket check must emit Warn instead of false-green Pass (I-156)"
+    );
+    assert!(
+        win_check
+            .detail
+            .to_ascii_lowercase()
+            .contains("not yet implemented"),
+        "detail={}",
+        win_check.detail
+    );
+    assert!(win_check.remediation.is_some());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "hm-doc-sock-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sock_path = dir.join("daemon.sock");
+
+        // Missing socket -> Warn
+        let missing_report = run_doctor(&DoctorConfig {
+            daemon_socket_path: Some(sock_path.clone()),
+            private_relay_probe: Arc::new(MockPrivateRelayProbe(
+                PrivateRelayObservation::NotApplicable,
+            )),
+            ..Default::default()
+        })
+        .await;
+        let missing_check = missing_report
+            .checks
+            .iter()
+            .find(|c| c.name == "daemon_socket")
+            .expect("daemon_socket check present");
+        assert_eq!(missing_check.status, CheckStatus::Warn);
+
+        // 0600 owner-only socket -> Pass
+        let _listener = UnixListener::bind(&sock_path).unwrap();
+        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let ok_report = run_doctor(&DoctorConfig {
+            daemon_socket_path: Some(sock_path.clone()),
+            private_relay_probe: Arc::new(MockPrivateRelayProbe(
+                PrivateRelayObservation::NotApplicable,
+            )),
+            ..Default::default()
+        })
+        .await;
+        let ok_check = ok_report
+            .checks
+            .iter()
+            .find(|c| c.name == "daemon_socket")
+            .expect("daemon_socket check present");
+        assert_eq!(ok_check.status, CheckStatus::Pass);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

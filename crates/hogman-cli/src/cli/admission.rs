@@ -369,14 +369,20 @@ pub(crate) fn validate_adopted_pen_slug(
     assigned_pen: &str,
     tier: &str,
 ) -> anyhow::Result<()> {
-    validate_pen_slug(assigned_pen)
-        .with_context(|| format!("signup returned invalid pen slug {assigned_pen:?}"))?;
+    validate_pen_slug(assigned_pen).with_context(|| {
+        format!(
+            "signup returned invalid pen slug '{}'",
+            sanitize_cli_display(assigned_pen)
+        )
+    })?;
     match tier {
         "paid" | "work" => {
             validate_pen_slug(requested_pen)?;
             if assigned_pen != requested_pen {
                 bail!(
-                    "signup returned mismatched {tier} pen slug {assigned_pen:?} (expected exact requested slug {requested_pen:?})"
+                    "signup returned mismatched {tier} pen slug '{}' (expected exact requested slug '{}')",
+                    sanitize_cli_display(assigned_pen),
+                    sanitize_cli_display(requested_pen)
                 );
             }
             Ok(())
@@ -387,7 +393,8 @@ pub(crate) fn validate_adopted_pen_slug(
                     return Ok(());
                 }
                 bail!(
-                    "signup returned invalid automatic free pen slug {assigned_pen:?} (expected 8 unambiguous lowercase base32 characters)"
+                    "signup returned invalid automatic free pen slug '{}' (expected 8 unambiguous lowercase base32 characters)",
+                    sanitize_cli_display(assigned_pen)
                 );
             }
             validate_pen_slug(requested_pen)?;
@@ -396,7 +403,8 @@ pub(crate) fn validate_adopted_pen_slug(
             }
             if requested_pen.len() + 5 > hogman_dag::names::MAX_PEN_LEN {
                 bail!(
-                    "requested pen slug {requested_pen:?} ({} bytes) exceeds maximum free-tier base length ({} bytes) for a 4-character suffix",
+                    "requested pen slug '{}' ({} bytes) exceeds maximum free-tier base length ({} bytes) for a 4-character suffix",
+                    sanitize_cli_display(requested_pen),
                     requested_pen.len(),
                     hogman_dag::names::MAX_PEN_LEN - 5
                 );
@@ -408,10 +416,15 @@ pub(crate) fn validate_adopted_pen_slug(
                 return Ok(());
             }
             bail!(
-                "signup returned free pen slug {assigned_pen:?} that is neither an 8-char random free slug nor {expected_prefix}<4chars>"
+                "signup returned free pen slug '{}' that is neither an 8-char random free slug nor '{}<4chars>'",
+                sanitize_cli_display(assigned_pen),
+                sanitize_cli_display(&expected_prefix)
             );
         }
-        other => bail!("signup returned unsupported tier {other:?} (expected free, paid, or work)"),
+        other => bail!(
+            "signup returned unsupported tier '{}' (expected free, paid, or work)",
+            sanitize_cli_display(other)
+        ),
     }
 }
 
@@ -548,8 +561,12 @@ pub async fn admit_pen_via_signup_with_proxy(
     let parsed: AdmitPenResponse = serde_json::from_slice(&body)
         .context("invalid JSON response from POST /api/v2/admit-pen")?;
 
-    validate_pen_slug(&parsed.pen)
-        .with_context(|| format!("signup returned invalid pen slug {:?}", parsed.pen))?;
+    validate_pen_slug(&parsed.pen).with_context(|| {
+        format!(
+            "signup returned invalid pen slug '{}'",
+            sanitize_cli_display(&parsed.pen)
+        )
+    })?;
     parsed
         .voucher
         .validate()
@@ -557,26 +574,31 @@ pub async fn admit_pen_via_signup_with_proxy(
     if let Some(ref resp_gid) = parsed.group_id
         && *resp_gid != gid_hex
     {
-        bail!("signup response group_id {resp_gid:?} does not match expected group_id {gid_hex:?}");
+        bail!(
+            "signup response group_id '{}' does not match expected group_id '{}'",
+            sanitize_cli_display(resp_gid),
+            sanitize_cli_display(&gid_hex)
+        );
     }
     if parsed.voucher.group_id != gid_hex {
         bail!(
-            "admission voucher group_id {:?} does not match local Genesis group_id {gid_hex:?}",
-            parsed.voucher.group_id
+            "admission voucher group_id '{}' does not match local Genesis group_id '{}'",
+            sanitize_cli_display(&parsed.voucher.group_id),
+            sanitize_cli_display(&gid_hex)
         );
     }
     if parsed.voucher.pen_slug != parsed.pen {
         bail!(
-            "admission voucher pen_slug {:?} does not match signup-assigned pen {:?}",
-            parsed.voucher.pen_slug,
-            parsed.pen
+            "admission voucher pen_slug '{}' does not match signup-assigned pen '{}'",
+            sanitize_cli_display(&parsed.voucher.pen_slug),
+            sanitize_cli_display(&parsed.pen)
         );
     }
     if parsed.voucher.tier != parsed.tier {
         bail!(
-            "admission voucher tier {:?} does not match signup-assigned tier {:?}",
-            parsed.voucher.tier,
-            parsed.tier
+            "admission voucher tier '{}' does not match signup-assigned tier '{}'",
+            sanitize_cli_display(&parsed.voucher.tier),
+            sanitize_cli_display(&parsed.tier)
         );
     }
     validate_adopted_pen_slug(pen, &parsed.pen, &parsed.tier)?;

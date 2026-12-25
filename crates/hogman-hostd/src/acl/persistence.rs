@@ -18,6 +18,9 @@ use crate::{HostdError, Result};
 /// Monotonic nonce for atomic temporary persistence files.
 pub(super) static PERSIST_TMP_NONCE: AtomicU64 = AtomicU64::new(1);
 
+/// Hard upper bound on persisted authority log files read from disk (`32 MiB`).
+pub const MAX_AUTHORITY_LOG_FILE_BYTES: u64 = 32 * 1024 * 1024;
+
 const fn default_persisted_min_owner_epoch() -> u64 {
     1
 }
@@ -140,9 +143,8 @@ pub fn load_authority_log_from_file_with_pin(
 
     let mut decoded_entries = Vec::with_capacity(persisted.entries_cbor_hex.len());
     for entry_hex in &persisted.entries_cbor_hex {
-        let entry_bytes = hex::decode(entry_hex).map_err(|err| {
-            HostdError::Config(format!("invalid authority log entry hex: {err}"))
-        })?;
+        let entry_bytes = hex::decode(entry_hex)
+            .map_err(|err| HostdError::Config(format!("invalid authority log entry hex: {err}")))?;
         decoded_entries.push(SignedLogEntry::from_canonical_cbor(&entry_bytes)?);
     }
 
@@ -178,7 +180,7 @@ fn read_regular_authority_log_file(path: &Path) -> Result<String> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.custom_flags(crate::sidecar::unix_o_nofollow() | crate::sidecar::unix_o_nonblock());
     }
-    let mut file = opts.open(path).map_err(|err| {
+    let file = opts.open(path).map_err(|err| {
         HostdError::Config(format!(
             "failed to read authority log {}: {err}",
             path.display()
@@ -196,14 +198,46 @@ fn read_regular_authority_log_file(path: &Path) -> Result<String> {
             path.display()
         )));
     }
-    let mut raw = String::new();
-    file.read_to_string(&mut raw).map_err(|err| {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mode = meta.permissions().mode() & 0o7777;
+        if (mode & 0o7177) != 0 {
+            return Err(HostdError::Config(format!(
+                "authority log {} has unsafe permissions {:04o}; require owner-only regular file (0600 or 0400)",
+                path.display(),
+                mode
+            )));
+        }
+        let expected_uid = crate::config::current_effective_uid()?;
+        let file_uid = meta.uid();
+        if file_uid != expected_uid {
+            return Err(HostdError::Config(format!(
+                "authority log {} is owned by UID {file_uid}, expected current UID {expected_uid}",
+                path.display()
+            )));
+        }
+    }
+    let limit = MAX_AUTHORITY_LOG_FILE_BYTES.saturating_add(1);
+    let mut bytes = Vec::new();
+    file.take(limit).read_to_end(&mut bytes).map_err(|err| {
         HostdError::Config(format!(
             "failed to read authority log {}: {err}",
             path.display()
         ))
     })?;
-    Ok(raw)
+    if (bytes.len() as u64) > MAX_AUTHORITY_LOG_FILE_BYTES {
+        return Err(HostdError::Config(format!(
+            "authority log {} exceeds maximum allowed size of {MAX_AUTHORITY_LOG_FILE_BYTES} bytes",
+            path.display()
+        )));
+    }
+    String::from_utf8(bytes).map_err(|err| {
+        HostdError::Config(format!(
+            "authority log {} is not valid UTF-8: {err}",
+            path.display()
+        ))
+    })
 }
 
 /// Reconstructs and verifies an [`AuthorityState`] from either a contiguous Layer-0 log
@@ -401,9 +435,7 @@ fn extract_pin_record(persisted: &PersistedAuthorityLog) -> Result<AuthorityPinR
         head_hash,
         head_is_checkpoint: matches!(head_entry.body.op, LogOp::EmitCheckpoint(_)),
         prefix_chain_hash: persisted.prefix_chain_hash,
-        max_attestation_owner_epoch: persisted
-            .max_attestation_owner_epoch
-            .max(min_owner_epoch),
+        max_attestation_owner_epoch: persisted.max_attestation_owner_epoch.max(min_owner_epoch),
         max_attestation_recovery_epoch: persisted
             .max_attestation_recovery_epoch
             .max(head_entry.body.recovery_epoch)
@@ -430,7 +462,9 @@ pub fn save_authority_log_atomic(path: &Path, persisted: &PersistedAuthorityLog)
     persisted_to_write.min_owner_epoch = merged_pin.min_owner_epoch;
 
     let bytes = serde_json::to_vec_pretty(&persisted_to_write).map_err(|err| {
-        HostdError::Protocol(format!("failed to serialize persisted authority log: {err}"))
+        HostdError::Protocol(format!(
+            "failed to serialize persisted authority log: {err}"
+        ))
     })?;
 
     // Crash-consistency order: persist the log first, then advance the companion pin.

@@ -531,3 +531,51 @@ fn peer_stream_permit_concurrent_acquire_and_drop_never_leaks_semaphore() {
         "concurrent PeerStreamPermit acquire/drop must never leak semaphore entries"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn upstream_ca_pem_rejects_symlinks_and_world_writable_files() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = std::env::temp_dir().join(format!(
+        "hm-proxy-ca-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let key_pair = rcgen::KeyPair::generate().unwrap();
+    let mut params = rcgen::CertificateParams::new(vec!["upstream.example".to_owned()]).unwrap();
+    params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    let pem = params.self_signed(&key_pair).unwrap().pem();
+
+    let ca_path = dir.join("ca.pem");
+    std::fs::write(&ca_path, &pem).unwrap();
+    std::fs::set_permissions(&ca_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let default_roots = std::sync::Arc::new(rustls::RootCertStore::empty());
+    assert!(
+        super::tls::build_upstream_tls_connector(Some(&ca_path), None, &default_roots).is_ok(),
+        "valid private upstream_ca_pem must succeed"
+    );
+
+    // Symlink must fail closed via O_NOFOLLOW.
+    let link_path = dir.join("ca-link.pem");
+    std::os::unix::fs::symlink(&ca_path, &link_path).unwrap();
+    assert!(
+        super::tls::build_upstream_tls_connector(Some(&link_path), None, &default_roots).is_err(),
+        "symlink upstream_ca_pem must fail closed"
+    );
+
+    // World-writable PEM file must fail closed.
+    std::fs::set_permissions(&ca_path, std::fs::Permissions::from_mode(0o666)).unwrap();
+    assert!(
+        super::tls::build_upstream_tls_connector(Some(&ca_path), None, &default_roots).is_err(),
+        "world-writable upstream_ca_pem must fail closed"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

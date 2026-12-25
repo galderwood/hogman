@@ -98,7 +98,13 @@ fn unix_socket_verification_rejects_group_writable_parent_and_world_accessible_s
     );
 
     // SharedGid parent dir max is 0750: 0755 must be rejected, 0750 accepted.
+    // PrivateOwnerOnly parent dir MUST reject BOTH 0755 and 0750 (`(perm & 0o077) != 0`).
     fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        verify_unix_socket_parent_nofollow(&sock_dir, UnixSocketAccessMode::PrivateOwnerOnly)
+            .is_err(),
+        "PrivateOwnerOnly must reject 0755 parent directory"
+    );
     assert!(
         verify_unix_socket_parent_nofollow(
             &sock_dir,
@@ -108,12 +114,43 @@ fn unix_socket_verification_rejects_group_writable_parent_and_world_accessible_s
     );
     fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o750)).unwrap();
     assert!(
+        verify_unix_socket_parent_nofollow(&sock_dir, UnixSocketAccessMode::PrivateOwnerOnly)
+            .is_err(),
+        "PrivateOwnerOnly must reject 0750 parent directory"
+    );
+    assert!(
         verify_unix_socket_parent_nofollow(
             &sock_dir,
             UnixSocketAccessMode::SharedGid { gid: 1000 }
         )
         .is_ok()
     );
+
+    // Mismatched expected UID policy must fail parent/socket verification fail-closed.
+    fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let current_uid = {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(&sock_dir).unwrap().uid()
+    };
+    assert!(
+        verify_unix_socket_nofollow_for_policy(
+            &sock_path,
+            UnixSocketAccessMode::PrivateOwnerOnly,
+            &UnixPeerCredPolicy::exact_uid(current_uid.wrapping_add(1)),
+        )
+        .is_err(),
+        "mismatched expected UID policy must fail parent/socket verification"
+    );
+    assert!(
+        verify_unix_socket_nofollow_for_policy(
+            &sock_path,
+            UnixSocketAccessMode::PrivateOwnerOnly,
+            &UnixPeerCredPolicy::exact_uid(current_uid),
+        )
+        .is_ok()
+    );
+    fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o750)).unwrap();
 
     // B-H7: 0666 world-accessible socket rejected in BOTH modes!
     fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o666)).unwrap();
@@ -217,6 +254,45 @@ fn ca_bundle_precedence_and_staleness_detection() {
     let r4 = load_ca_bundle_with_env(&cfg_none, None, None, now_unix).unwrap();
     assert_eq!(r4.source, CaBundleSource::WebpkiRootsOnly);
     assert!(!r4.baked_bundle_stale);
+
+    // 5. Read-only symlink (like /etc/ssl/certs/ca-certificates.crt) is allowed, while
+    //    group/world-writable or oversized (> 1 MiB) bundles fail closed.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let link_ca = base.join("ca-link.crt");
+        let ro_target = base.join("ro-target.crt");
+        fs::write(&ro_target, &pem).unwrap();
+        fs::set_permissions(&ro_target, fs::Permissions::from_mode(0o444)).unwrap();
+        std::os::unix::fs::symlink(&ro_target, &link_ca).unwrap();
+        let r_link = load_ca_bundle_with_env(&cfg_none, Some(&link_ca), None, now_unix)
+            .expect("read-only symlink CA bundle must be permitted");
+        assert_eq!(r_link.source, CaBundleSource::SslCertFileEnv(link_ca));
+
+        let writable_ca = base.join("world-writable.crt");
+        fs::write(&writable_ca, &pem).unwrap();
+        fs::set_permissions(&writable_ca, fs::Permissions::from_mode(0o666)).unwrap();
+        assert!(
+            load_ca_bundle_with_env(&cfg_none, Some(&writable_ca), None, now_unix).is_err(),
+            "world-writable CA bundle must fail closed"
+        );
+        fs::set_permissions(&writable_ca, fs::Permissions::from_mode(0o664)).unwrap();
+        assert!(
+            load_ca_bundle_with_env(&cfg_none, Some(&writable_ca), None, now_unix).is_err(),
+            "group-writable CA bundle must fail closed"
+        );
+        let _ = fs::set_permissions(&ro_target, fs::Permissions::from_mode(0o600));
+    }
+
+    let oversized_ca = base.join("oversized.crt");
+    let mut big = pem.into_bytes();
+    big.resize((ca_bundle::MAX_CA_BUNDLE_FILE_BYTES as usize) + 64, b'\n');
+    fs::write(&oversized_ca, &big).unwrap();
+    assert!(
+        load_ca_bundle_with_env(&cfg_none, Some(&oversized_ca), None, now_unix).is_err(),
+        "oversized (> 1 MiB) CA bundle must fail closed"
+    );
 
     let _ = fs::remove_dir_all(&base);
 }

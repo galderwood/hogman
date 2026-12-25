@@ -75,13 +75,46 @@ pub(super) fn unix_now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-/// Redacts any 1-key `hoginv_[A-Za-z0-9_-]+` invite tokens and `hgd1.[A-Za-z0-9._-]+`
-/// PO Box door keys from diagnostic or error text so secrets can never leak into stderr, logs,
-/// or surfaced errors (`#4369` #5, `#112` S2).
+/// Redacts any 1-key `hoginv_[A-Za-z0-9_-]+` invite tokens, `hgd1.[A-Za-z0-9._-]+`
+/// PO Box door keys, and `PIG-[A-Z0-9]{4}-[A-Z0-9]{4}` sign-up claim codes from diagnostic
+/// or error text so secrets can never leak into stderr, logs, or surfaced errors
+/// (`#4369` #5, `#112` S2, `CC-12`).
 pub fn redact_invite_tokens(input: &str) -> String {
     let redacted_invites =
         redact_prefixed_tokens(input, "hoginv_", "[REDACTED_INVITE_TOKEN]", false);
-    redact_prefixed_tokens(&redacted_invites, "hgd1.", "[REDACTED_DOOR_KEY]", true)
+    let redacted_doors =
+        redact_prefixed_tokens(&redacted_invites, "hgd1.", "[REDACTED_DOOR_KEY]", true);
+    redact_claim_codes(&redacted_doors)
+}
+
+fn redact_claim_codes(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 13 <= bytes.len()
+            && &bytes[i..i + 4] == b"PIG-"
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+            && bytes[i + 4..i + 8]
+                .iter()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            && bytes[i + 8] == b'-'
+            && bytes[i + 9..i + 13]
+                .iter()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            && (i + 13 == bytes.len()
+                || !(bytes[i + 13].is_ascii_alphanumeric() || bytes[i + 13] == b'_'))
+            && &bytes[i..i + 13] != b"PIG-XXXX-XXXX"
+        {
+            out.push_str("[REDACTED_CLAIM_CODE]");
+            i += 13;
+        } else {
+            let ch = input[i..].chars().next().expect("valid UTF-8 boundary");
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
 }
 
 fn redact_prefixed_tokens(input: &str, prefix: &str, replacement: &str, allow_dot: bool) -> String {
@@ -363,6 +396,28 @@ mod tests {
         assert_eq!(
             redact_invite_tokens("expected prefix 'hgd1.'"),
             "expected prefix 'hgd1.'"
+        );
+    }
+
+    #[test]
+    fn redact_invite_tokens_redacts_pig_claim_codes_and_preserves_placeholder() {
+        assert_eq!(
+            redact_invite_tokens("claim code PIG-AB12-CD34 failed"),
+            "claim code [REDACTED_CLAIM_CODE] failed"
+        );
+        assert_eq!(
+            redact_invite_tokens("code=PIG-9K4M-7Q2W&state=abc and 'PIG-AAAA-BBBB'"),
+            "code=[REDACTED_CLAIM_CODE]&state=abc and '[REDACTED_CLAIM_CODE]'"
+        );
+        // Literal format placeholder in help/validation messages stays readable.
+        assert_eq!(
+            redact_invite_tokens("expected PIG-XXXX-XXXX (uppercase letters and digits)"),
+            "expected PIG-XXXX-XXXX (uppercase letters and digits)"
+        );
+        // Non-matching tokens or partial words stay untouched.
+        assert_eq!(
+            redact_invite_tokens("FOOPIG-AB12-CD34 PIG-AB12-CD345 pig-ab12-cd34"),
+            "FOOPIG-AB12-CD34 PIG-AB12-CD345 pig-ab12-cd34"
         );
     }
 }

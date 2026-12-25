@@ -128,11 +128,12 @@ async fn run_sync_with_io<IO: ApprovePromptIo>(
                 if total == 1 {
                     return Err(err);
                 }
-                eprintln!(
-                    "Failed syncing pen '{}': {err}",
-                    sanitize_cli_display(&slug)
-                );
-                failures.push(format!("{slug}: {err}"));
+                let safe_slug = sanitize_cli_display(&slug);
+                let safe_err = sanitize_cli_display(&crate::registry_client::redact_invite_tokens(
+                    &format!("{err:#}"),
+                ));
+                eprintln!("Failed syncing pen '{safe_slug}': {safe_err}");
+                failures.push(format!("{safe_slug}: {safe_err}"));
             }
         }
     }

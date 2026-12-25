@@ -515,19 +515,20 @@ Set-Acl -LiteralPath $target -AclObject $acl
 "#;
     let mut cmd = windows_powershell_command(script);
     cmd.env("HOGMAN_ACL_PATH", path_str);
-    let output = cmd.output().with_context(|| {
-        format!(
-            "failed invoking {} to apply owner-only Windows DACL to '{}'",
-            Path::new(cmd.get_program()).display(),
-            clean.display()
-        )
-    })?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    let output =
+        crate::service::run_std_command_bounded(&mut cmd, crate::service::DEFAULT_COMMAND_TIMEOUT)
+            .with_context(|| {
+                format!(
+                    "failed invoking {} to apply owner-only Windows DACL to '{}'",
+                    Path::new(cmd.get_program()).display(),
+                    clean.display()
+                )
+            })?;
+    if !output.success {
         bail!(
             "failed applying owner-only Windows DACL to '{}': {}",
             clean.display(),
-            stderr.trim()
+            output.stderr.trim()
         );
     }
     Ok(())
@@ -555,28 +556,27 @@ $sddl = (Get-Acl -LiteralPath $env:HOGMAN_ACL_PATH).Sddl
 "#;
     let mut cmd = windows_powershell_command(script);
     cmd.env("HOGMAN_ACL_PATH", path_str);
-    let output = cmd.output().with_context(|| {
-        format!(
-            "failed invoking {} to verify owner-only Windows DACL on '{}'",
-            Path::new(cmd.get_program()).display(),
-            clean_target.display()
-        )
-    })?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
+    let output =
+        crate::service::run_std_command_bounded(&mut cmd, crate::service::DEFAULT_COMMAND_TIMEOUT)
+            .with_context(|| {
+                format!(
+                    "failed invoking {} to verify owner-only Windows DACL on '{}'",
+                    Path::new(cmd.get_program()).display(),
+                    clean_target.display()
+                )
+            })?;
+    if !output.success {
         bail!(
             "Windows owner-only DACL verification failed for '{}': {}",
             clean_target.display(),
-            stderr.trim()
+            output.stderr.trim()
         );
     }
-    let stdout = String::from_utf8(output.stdout).with_context(|| {
-        format!(
-            "non-UTF-8 PowerShell ACL output for '{}'",
-            clean_target.display()
-        )
-    })?;
-    let mut lines = stdout.lines().map(str::trim).filter(|l| !l.is_empty());
+    let mut lines = output
+        .stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty());
     let current_sid = lines.next().ok_or_else(|| {
         anyhow::anyhow!(
             "missing current user SID in Windows ACL output for '{}'",
@@ -647,28 +647,29 @@ $sddl = (Get-Acl -LiteralPath $env:HOGMAN_ACL_PATH).Sddl
         })?;
         let mut cmd = windows_powershell_command(script);
         cmd.env("HOGMAN_ACL_PATH", path_str);
-        let output = cmd.output().with_context(|| {
+        let output = crate::service::run_std_command_bounded(
+            &mut cmd,
+            crate::service::DEFAULT_COMMAND_TIMEOUT,
+        )
+        .with_context(|| {
             format!(
                 "failed invoking {} to verify Windows ACL on '{}'",
                 Path::new(cmd.get_program()).display(),
                 check_path.display()
             )
         })?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
+        if !output.success {
             bail!(
                 "Windows ACL verification failed for '{}': {}",
                 check_path.display(),
-                stderr.trim()
+                output.stderr.trim()
             );
         }
-        let stdout = String::from_utf8(output.stdout).with_context(|| {
-            format!(
-                "non-UTF-8 PowerShell ACL output for '{}'",
-                check_path.display()
-            )
-        })?;
-        let mut lines = stdout.lines().map(str::trim).filter(|l| !l.is_empty());
+        let mut lines = output
+            .stdout
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty());
         let current_sid = lines.next().ok_or_else(|| {
             anyhow::anyhow!(
                 "missing current user SID in Windows ACL output for '{}'",

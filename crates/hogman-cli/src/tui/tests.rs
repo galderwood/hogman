@@ -1970,7 +1970,7 @@ fn tracing_sink_routes_lines_while_active_without_touching_stderr() {
         TuiAwareMakeWriter, activate_tui_tracing_sink, deactivate_tui_tracing_sink, is_tui_active,
     };
 
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (tx, mut rx) = mpsc::channel(256);
     activate_tui_tracing_sink(tx);
     assert!(is_tui_active());
     {

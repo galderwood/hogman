@@ -4,6 +4,10 @@ use std::pin::Pin;
 #[cfg(target_os = "macos")]
 use std::time::Duration;
 
+/// Maximum stdout bytes read from a macOS Private Relay probe subprocess (`256 KiB`).
+#[cfg(target_os = "macos")]
+const MAX_PROBE_OUTPUT_BYTES: u64 = 256 * 1024;
+
 /// Observation returned by [`PrivateRelayProbe`] for macOS Safari iCloud Private Relay detection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrivateRelayObservation {
@@ -77,9 +81,33 @@ async fn probe_macos_icloud_private_relay() -> PrivateRelayObservation {
 
 #[cfg(target_os = "macos")]
 async fn run_short_command(program: &str, args: &[&str]) -> String {
-    let fut = tokio::process::Command::new(program).args(args).output();
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+
+    let fut = async {
+        let mut child = tokio::process::Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .ok()?;
+        let stdout = child.stdout.take()?;
+        let mut limited = stdout.take(MAX_PROBE_OUTPUT_BYTES);
+        let mut buf = Vec::new();
+        let read_res = limited.read_to_end(&mut buf).await;
+        // Close our read end before awaiting child exit so an oversized writer cannot block.
+        drop(limited);
+        let status = child.wait().await.ok()?;
+        if read_res.is_ok() && status.success() {
+            Some(String::from_utf8_lossy(&buf).into_owned())
+        } else {
+            None
+        }
+    };
     match tokio::time::timeout(Duration::from_secs(2), fut).await {
-        Ok(Ok(out)) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+        Ok(Some(out)) => out,
         _ => String::new(),
     }
 }

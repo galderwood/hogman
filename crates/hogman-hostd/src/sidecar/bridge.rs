@@ -5,8 +5,10 @@ use std::path::PathBuf;
 #[cfg(unix)]
 use std::sync::Arc;
 #[cfg(unix)]
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
+#[cfg(unix)]
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 #[cfg(unix)]
 use tokio::net::TcpStream;
 #[cfg(unix)]
@@ -16,11 +18,14 @@ use tokio_util::sync::CancellationToken;
 #[cfg(unix)]
 use tracing::{debug, info, warn};
 
-#[cfg(unix)]
-use super::peercred::verify_unix_socket_parent_nofollow;
 use super::peercred::{
     UnixPeerCredPolicy, UnixSocketAccessMode, validate_loopback_tcp_target,
     validate_unix_socket_path,
+};
+#[cfg(unix)]
+use super::peercred::{
+    unix_o_directory, unix_o_nofollow, verify_safe_ancestor_dirs,
+    verify_unix_socket_parent_nofollow,
 };
 #[cfg(unix)]
 use crate::HostdError;
@@ -82,62 +87,149 @@ pub async fn run_bridge(
     cancel: CancellationToken,
     ready_tx: Option<tokio::sync::oneshot::Sender<()>>,
 ) -> Result<()> {
-    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+    use std::os::unix::fs::{
+        DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt,
+    };
 
     let parent = config.listen_unix.parent().ok_or_else(|| {
         HostdError::Sidecar("bridge listen_unix missing parent directory".to_owned())
     })?;
+    let expected_uid = crate::config::current_effective_uid()?;
 
-    if !parent.exists() {
-        fs::create_dir_all(parent).map_err(|err| {
-            HostdError::Sidecar(format!(
-                "cannot create socket parent directory {}: {err}",
-                parent.display()
-            ))
-        })?;
-        fs::set_permissions(parent, fs::Permissions::from_mode(config.access_mode.dir_mode()))
-            .map_err(|err| {
+    // Verify existing ancestors first, create missing parent with strict mode, and verify the
+    // open O_DIRECTORY | O_NOFOLLOW fd BEFORE any chmod.
+    match fs::symlink_metadata(parent) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            // Check every existing ancestor above `parent` before creating missing directories.
+            // Pass the first missing child so `verify_safe_ancestor_dirs` validates `anc` itself
+            // as well as every ancestor above `anc`.
+            let mut first_missing = parent;
+            while let Some(anc) = first_missing.parent() {
+                if fs::symlink_metadata(anc).is_ok() {
+                    verify_safe_ancestor_dirs(first_missing)?;
+                    break;
+                }
+                first_missing = anc;
+            }
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(config.access_mode.dir_mode())
+                .create(parent)
+                .map_err(|err| {
+                    HostdError::Sidecar(format!(
+                        "cannot create socket parent directory {}: {err}",
+                        parent.display()
+                    ))
+                })?;
+            let dir_file = fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(unix_o_nofollow() | unix_o_directory())
+                .open(parent)
+                .map_err(|err| {
+                    HostdError::Sidecar(format!(
+                        "cannot verify newly created socket parent directory {} with O_DIRECTORY|O_NOFOLLOW: {err}",
+                        parent.display()
+                    ))
+                })?;
+            let meta = dir_file.metadata().map_err(|err| {
                 HostdError::Sidecar(format!(
-                    "cannot chmod socket parent directory {}: {err}",
+                    "cannot fstat socket parent directory {}: {err}",
                     parent.display()
                 ))
             })?;
+            if meta.uid() != expected_uid {
+                return Err(HostdError::Sidecar(format!(
+                    "newly created socket parent directory {} owned by UID {}, expected UID {expected_uid}",
+                    parent.display(),
+                    meta.uid()
+                )));
+            }
+            dir_file
+                .set_permissions(fs::Permissions::from_mode(config.access_mode.dir_mode()))
+                .map_err(|err| {
+                    HostdError::Sidecar(format!(
+                        "cannot chmod socket parent directory {}: {err}",
+                        parent.display()
+                    ))
+                })?;
+        }
+        Err(err) => {
+            return Err(HostdError::Sidecar(format!(
+                "cannot stat socket parent directory {}: {err}",
+                parent.display()
+            )));
+        }
     }
 
     verify_unix_socket_parent_nofollow(parent, config.access_mode)?;
 
-    // Refuse to overwrite an existing symlink or non-socket file.
-    if let Ok(existing) = fs::symlink_metadata(&config.listen_unix)
-        && (existing.file_type().is_symlink() || !existing.file_type().is_socket())
-    {
-        return Err(HostdError::Sidecar(format!(
-            "refusing to overwrite non-socket or symlink at {}",
-            config.listen_unix.display()
-        )));
-    }
+    let verify_replaceable_socket = || -> Result<()> {
+        match fs::symlink_metadata(&config.listen_unix) {
+            Ok(existing) => {
+                if existing.file_type().is_symlink() || !existing.file_type().is_socket() {
+                    return Err(HostdError::Sidecar(format!(
+                        "refusing to overwrite non-socket or symlink at {}",
+                        config.listen_unix.display()
+                    )));
+                }
+                if existing.uid() != expected_uid {
+                    return Err(HostdError::Sidecar(format!(
+                        "refusing to replace Unix socket {} owned by UID {}, expected UID {expected_uid}",
+                        config.listen_unix.display(),
+                        existing.uid()
+                    )));
+                }
+                Ok(())
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(HostdError::Sidecar(format!(
+                "cannot stat existing Unix socket {}: {err}",
+                config.listen_unix.display()
+            ))),
+        }
+    };
+    verify_replaceable_socket()?;
 
-    // Create compact private staging dir inside `parent` so the socket is chmod'd BEFORE
-    // exposure while staying well inside Unix's 104/108-byte sun_path limit.
-    let nonce = (SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.subsec_nanos())
-        .unwrap_or(0)
-        ^ std::process::id())
-        & 0xffff;
-    let stage_dir = parent.join(format!(".b{nonce:04x}"));
-    fs::create_dir(&stage_dir).map_err(|err| {
-        HostdError::Sidecar(format!(
-            "cannot create private socket staging dir {}: {err}",
-            stage_dir.display()
-        ))
+    // Create compact private staging dir inside `parent` atomically with mode 0700 and a
+    // CSPRNG suffix so the socket is chmod'd BEFORE exposure while staying well inside
+    // Unix's 104/108-byte sun_path limit.
+    let mut rand_suffix = [0u8; 4];
+    SystemRandom::new().fill(&mut rand_suffix).map_err(|_| {
+        HostdError::Sidecar(
+            "OS CSPRNG failed generating private socket staging dir suffix".to_owned(),
+        )
     })?;
-    if let Err(err) = fs::set_permissions(&stage_dir, fs::Permissions::from_mode(0o700)) {
+    let stage_dir = parent.join(format!(".b{}", hex::encode(rand_suffix)));
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&stage_dir)
+        .map_err(|err| {
+            HostdError::Sidecar(format!(
+                "cannot create private socket staging dir {}: {err}",
+                stage_dir.display()
+            ))
+        })?;
+    let stage_dir_fd = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(unix_o_nofollow() | unix_o_directory())
+        .open(&stage_dir)
+        .map_err(|err| {
+            let _ = fs::remove_dir_all(&stage_dir);
+            HostdError::Sidecar(format!(
+                "cannot verify private socket staging dir {}: {err}",
+                stage_dir.display()
+            ))
+        })?;
+    if let Err(err) = stage_dir_fd.set_permissions(fs::Permissions::from_mode(0o700)) {
+        drop(stage_dir_fd);
         let _ = fs::remove_dir_all(&stage_dir);
         return Err(HostdError::Sidecar(format!(
             "cannot chmod staging dir {}: {err}",
             stage_dir.display()
         )));
     }
+    drop(stage_dir_fd);
 
     let tmp_sock = stage_dir.join("s");
     let listener = match tokio::net::UnixListener::bind(&tmp_sock) {
@@ -161,6 +253,12 @@ pub async fn run_bridge(
             "cannot chmod Unix socket {}: {err}",
             config.listen_unix.display()
         )));
+    }
+
+    if let Err(err) = verify_replaceable_socket() {
+        drop(listener);
+        let _ = fs::remove_dir_all(&stage_dir);
+        return Err(err);
     }
 
     if let Err(err) = fs::rename(&tmp_sock, &config.listen_unix) {
@@ -256,6 +354,7 @@ pub async fn run_bridge(
     // Best-effort cleanup of our socket path on clean shutdown.
     if let Ok(meta) = fs::symlink_metadata(&config.listen_unix)
         && meta.file_type().is_socket()
+        && meta.uid() == expected_uid
     {
         let _ = fs::remove_file(&config.listen_unix);
     }

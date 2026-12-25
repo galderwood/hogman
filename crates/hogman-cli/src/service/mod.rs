@@ -25,7 +25,7 @@ pub use windows_acl::{
 };
 
 use std::collections::HashSet;
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -259,73 +259,85 @@ impl SystemCommandRunner {
     }
 }
 
+/// Executes a pre-configured `std::process::Command` with `Stdio::null()` stdin, bounded
+/// stdout/stderr pipe drains (`MAX_COMMAND_OUTPUT_BYTES`), and a hard wall-clock `timeout`
+/// (killing and reaping the child process if it exceeds `timeout`).
+pub(crate) fn run_std_command_bounded(
+    cmd: &mut std::process::Command,
+    timeout: Duration,
+) -> io::Result<CmdOutput> {
+    let program = cmd.get_program().to_string_lossy().into_owned();
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let stdout_rx = child.stdout.take().map(|out| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let _ = tx.send(drain_pipe(out));
+        });
+        rx
+    });
+    let stderr_rx = child.stderr.take().map(|err| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let _ = tx.send(drain_pipe(err));
+        });
+        rx
+    });
+
+    let deadline = Instant::now() + timeout;
+    let mut poll_sleep = Duration::from_millis(5);
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!(
+                            "command `{program}` timed out after {}",
+                            format_timeout_duration(timeout)
+                        ),
+                    ));
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(poll_sleep.min(remaining));
+                poll_sleep = (poll_sleep * 2).min(Duration::from_millis(25));
+            }
+        }
+    };
+
+    let stdout_res = recv_pipe_bounded(stdout_rx, deadline, &program, "stdout", timeout)?;
+    let stderr_res = recv_pipe_bounded(stderr_rx, deadline, &program, "stderr", timeout)?;
+    if stdout_res.overflowed || stderr_res.overflowed {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "command `{program}` output exceeded {MAX_COMMAND_OUTPUT_BYTES} byte limit (stdout={} bytes, stderr={} bytes)",
+                stdout_res.total_bytes, stderr_res.total_bytes
+            ),
+        ));
+    }
+
+    Ok(CmdOutput {
+        success: status.success(),
+        exit_code: status.code(),
+        stdout: String::from_utf8_lossy(&stdout_res.bytes).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr_res.bytes).into_owned(),
+    })
+}
+
 impl CommandRunner for SystemCommandRunner {
     fn run(&self, program: &str, args: &[String]) -> io::Result<CmdOutput> {
-        let mut child = std::process::Command::new(program)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-
-        let stdout_rx = child.stdout.take().map(|out| {
-            let (tx, rx) = std::sync::mpsc::sync_channel(1);
-            std::thread::spawn(move || {
-                let _ = tx.send(drain_pipe(out));
-            });
-            rx
-        });
-        let stderr_rx = child.stderr.take().map(|err| {
-            let (tx, rx) = std::sync::mpsc::sync_channel(1);
-            std::thread::spawn(move || {
-                let _ = tx.send(drain_pipe(err));
-            });
-            rx
-        });
-
-        let deadline = Instant::now() + self.timeout;
-        let mut poll_sleep = Duration::from_millis(5);
-        let status = loop {
-            match child.try_wait()? {
-                Some(status) => break status,
-                None => {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            format!(
-                                "command `{program}` timed out after {}",
-                                format_timeout_duration(self.timeout)
-                            ),
-                        ));
-                    }
-                    let remaining = deadline.saturating_duration_since(now);
-                    std::thread::sleep(poll_sleep.min(remaining));
-                    poll_sleep = (poll_sleep * 2).min(Duration::from_millis(25));
-                }
-            }
-        };
-
-        let stdout_res = recv_pipe_bounded(stdout_rx, deadline, program, "stdout", self.timeout)?;
-        let stderr_res = recv_pipe_bounded(stderr_rx, deadline, program, "stderr", self.timeout)?;
-        if stdout_res.overflowed || stderr_res.overflowed {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "command `{program}` output exceeded {MAX_COMMAND_OUTPUT_BYTES} byte limit (stdout={} bytes, stderr={} bytes)",
-                    stdout_res.total_bytes, stderr_res.total_bytes
-                ),
-            ));
-        }
-
-        Ok(CmdOutput {
-            success: status.success(),
-            exit_code: status.code(),
-            stdout: String::from_utf8_lossy(&stdout_res.bytes).into_owned(),
-            stderr: String::from_utf8_lossy(&stderr_res.bytes).into_owned(),
-        })
+        let mut cmd = std::process::Command::new(program);
+        cmd.args(args);
+        run_std_command_bounded(&mut cmd, self.timeout)
     }
 }
 
@@ -1537,11 +1549,89 @@ fn resolve_legacy_hostd_pid_path(
     None
 }
 
+fn read_private_legacy_pid_file_optional(
+    pid_path: &Path,
+    max_bytes: usize,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        match std::fs::symlink_metadata(pid_path) {
+            Ok(sym) => {
+                if sym.file_type().is_symlink()
+                    || (sym.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                {
+                    bail!(
+                        "refusing to read symlink/reparse legacy hostd pid_file {}",
+                        pid_path.display()
+                    );
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(crate::state::unix_o_nofollow() | crate::state::unix_o_nonblock());
+    }
+    let file = match opts.open(pid_path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            bail!(
+                "failed opening legacy hostd pid_file {} with O_NOFOLLOW: {err}",
+                pid_path.display()
+            );
+        }
+    };
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        bail!(
+            "legacy hostd pid_file {} must be a regular file",
+            pid_path.display()
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mode = meta.permissions().mode() & 0o7777;
+        if (mode & 0o7177) != 0 {
+            bail!(
+                "legacy hostd pid_file {} has unsafe permissions {:04o}; require owner-only regular file (0600 or 0400)",
+                pid_path.display(),
+                mode
+            );
+        }
+        let expected_uid = crate::peer_uid::current_uid().map_err(|e| anyhow::anyhow!("{e}"))?;
+        if meta.uid() != expected_uid {
+            bail!(
+                "legacy hostd pid_file {} is owned by UID {}, expected UID {expected_uid}",
+                pid_path.display(),
+                meta.uid()
+            );
+        }
+    }
+    let limit = (max_bytes as u64).saturating_add(1);
+    let mut bytes = Vec::new();
+    file.take(limit).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        bail!(
+            "legacy hostd pid_file {} exceeds maximum {max_bytes} byte limit",
+            pid_path.display()
+        );
+    }
+    Ok(Some(bytes))
+}
+
 fn check_legacy_pid_file_not_live(hostd_json: &Path, pid_path: &Path) -> anyhow::Result<()> {
-    let Some(raw_bytes) = crate::state::read_regular_file_owner_nofollow_bounded_optional(
-        pid_path,
-        MAX_LEGACY_HOSTD_PID_FILE_BYTES,
-    )?
+    let Some(raw_bytes) =
+        read_private_legacy_pid_file_optional(pid_path, MAX_LEGACY_HOSTD_PID_FILE_BYTES)?
     else {
         return Ok(());
     };
@@ -1666,7 +1756,15 @@ fn probe_pid_lock_held(lock_path: &Path) -> anyhow::Result<PidLockProbe> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mode = meta.permissions().mode() & 0o7777;
+        if (mode & 0o7177) != 0 {
+            bail!(
+                "legacy hostd PID lock file {} has unsafe permissions {:04o}; require owner-only regular file (0600 or 0400)",
+                lock_path.display(),
+                mode
+            );
+        }
         let expected_uid = crate::peer_uid::current_uid().map_err(|e| anyhow::anyhow!("{e}"))?;
         if meta.uid() != expected_uid {
             bail!(

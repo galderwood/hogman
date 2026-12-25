@@ -23,6 +23,10 @@ use crate::{HostdError, Result};
 /// (8 MiB, matching `hogman-registry` `MAX_ENTRY_BODY_BYTES`). Oversized responses fail closed.
 pub(super) const MAX_REGISTRY_ENTRIES_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
+/// Per-request timeout enforced on unary registry HTTP calls (`/entries`, `/checkpoints`,
+/// `/revocation-ack`) so a stalled registry never wedges a shared SSE HTTP client.
+pub(super) const REGISTRY_UNARY_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Maximum number of paginated `/entries` pages fetched in a single sync (infinite-loop guard).
 pub(super) const MAX_REGISTRY_ENTRIES_PAGES: usize = 10_000;
 
@@ -141,7 +145,9 @@ pub(super) async fn fetch_entries_page_bounded(
         registry_url.as_str().trim_end_matches('/')
     );
     let req = attach_registry_auth_headers(
-        http_client.get(&url),
+        http_client
+            .get(&url)
+            .timeout(REGISTRY_UNARY_REQUEST_TIMEOUT),
         host_sk,
         authority,
         "GET",

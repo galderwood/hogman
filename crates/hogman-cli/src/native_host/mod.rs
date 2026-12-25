@@ -42,7 +42,10 @@ pub use protocol::{
 pub use transport::NamedPipeSnapshotSource;
 #[cfg(unix)]
 pub(crate) use transport::bind_hardened_unix_listener;
-pub use transport::{MAX_DAEMON_IPC_BYTES, validate_windows_pipe_name};
+pub use transport::{
+    MAX_DAEMON_IPC_BYTES, check_daemon_socket_status, daemon_snapshot_source,
+    validate_windows_pipe_name,
+};
 #[cfg(unix)]
 pub use transport::{
     UnixDaemonSnapshotServer, UnixSocketSnapshotSource, current_effective_uid,

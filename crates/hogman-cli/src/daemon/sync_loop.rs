@@ -247,7 +247,6 @@ pub(super) fn classify_pobox_wake(ev: &SseEvent, expected_group_id: &GroupId) ->
 
 /// Best-effort startup sweep deleting expired ephemeral `DoorHybridKem` keychain slots.
 /// Never panics or crashes the daemon on error.
-#[allow(dead_code)]
 pub(super) fn sweep_expired_door_keys_on_startup(state_dir: &std::path::Path, now_unix: i64) {
     let store = match ClientStore::open(state_dir.to_path_buf()) {
         Ok(s) => s,

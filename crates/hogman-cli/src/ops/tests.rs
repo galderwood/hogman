@@ -1878,7 +1878,7 @@ async fn server_approval_sync_auto_initializes_hostd_config_once_for_hosts_only(
     use crate::mock_registry::MockRegistry;
     use crate::ops::{
         load_or_init_master_seed, load_owner_secret_key, load_verified_pen_gmk,
-        store_device_hybrid_kem, sync_pen_once_with_hostd_init,
+        store_device_hybrid_kem, sync_pen_once,
     };
     use crate::registry_client::RegistryClient;
     use crate::state::LocalFileKeychain;
@@ -2074,12 +2074,10 @@ async fn server_approval_sync_auto_initializes_hostd_config_once_for_hosts_only(
     // 3. Personal client sync MUST NOT auto-create hostd.json or hostd.key.
     let mut cli_store = ClientStore::open(client_dir.clone()).unwrap();
     let cli_kc = LocalFileKeychain::open(client_dir.join("keys")).unwrap();
-    let (cli_out, cli_auto) =
-        sync_pen_once_with_hostd_init(&mut cli_store, &cli_kc, "autohost", None, false, true)
-            .await
-            .expect("client sync succeeds");
+    let cli_out = sync_pen_once(&mut cli_store, &cli_kc, "autohost", None, false, true)
+        .await
+        .expect("client sync succeeds");
     assert!(cli_out.gmk_unwrap_ok);
-    assert!(cli_auto.is_none());
     assert!(!client_dir.join("hostd.json").exists());
     assert!(!client_dir.join("hostd.key").exists());
 
@@ -2087,15 +2085,10 @@ async fn server_approval_sync_auto_initializes_hostd_config_once_for_hosts_only(
     //    hostd.key (unified daemon embeds hosting per-pen from memory without writing hostd.key).
     let mut srv_store = ClientStore::open(server_dir.clone()).unwrap();
     let srv_kc = LocalFileKeychain::open(server_dir.join("keys")).unwrap();
-    let (srv_out, srv_auto) =
-        sync_pen_once_with_hostd_init(&mut srv_store, &srv_kc, "autohost", None, false, true)
-            .await
-            .expect("server sync succeeds");
+    let srv_out = sync_pen_once(&mut srv_store, &srv_kc, "autohost", None, false, true)
+        .await
+        .expect("server sync succeeds");
     assert!(srv_out.gmk_unwrap_ok);
-    assert!(
-        srv_auto.is_none(),
-        "unified daemon sync must NOT auto-init workstation hostd.json"
-    );
     assert!(!server_dir.join("hostd.json").exists());
     assert!(!server_dir.join("hostd.key").exists());
     assert!(
@@ -2111,11 +2104,9 @@ async fn server_approval_sync_auto_initializes_hostd_config_once_for_hosts_only(
     );
 
     // 5. Subsequent server sync also keeps workstation free of hostd.json/hostd.key.
-    let (_srv_out2, srv_auto2) =
-        sync_pen_once_with_hostd_init(&mut srv_store, &srv_kc, "autohost", None, false, true)
-            .await
-            .expect("second server sync succeeds");
-    assert!(srv_auto2.is_none());
+    let _srv_out2 = sync_pen_once(&mut srv_store, &srv_kc, "autohost", None, false, true)
+        .await
+        .expect("second server sync succeeds");
     assert!(!server_dir.join("hostd.json").exists());
     assert!(!server_dir.join("hostd.key").exists());
 

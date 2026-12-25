@@ -493,18 +493,24 @@ pub(crate) const MAX_CUSTOM_ROOT_PEM_BYTES: u64 = 1024 * 1024;
 
 #[cfg(unix)]
 #[inline]
-const fn unix_o_nonblock() -> i32 {
+pub const fn unix_o_nonblock() -> i32 {
     libc::O_NONBLOCK
 }
 
 #[cfg(unix)]
 #[inline]
-const fn unix_o_nofollow() -> i32 {
+pub const fn unix_o_nofollow() -> i32 {
     libc::O_NOFOLLOW
 }
 
 #[cfg(unix)]
-fn current_effective_uid() -> std::result::Result<u32, String> {
+#[inline]
+pub const fn unix_o_directory() -> i32 {
+    libc::O_DIRECTORY
+}
+
+#[cfg(unix)]
+pub fn current_effective_uid() -> std::result::Result<u32, String> {
     use std::sync::OnceLock;
     static CACHED_UID: OnceLock<u32> = OnceLock::new();
     if let Some(&uid) = CACHED_UID.get() {

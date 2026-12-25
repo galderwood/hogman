@@ -331,20 +331,6 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
     }
 }
 
-/// Constructs the platform-appropriate read-only daemon IPC snapshot client for `sock_path`.
-fn daemon_snapshot_source(sock_path: PathBuf) -> Arc<dyn DaemonSnapshotSource> {
-    #[cfg(unix)]
-    {
-        Arc::new(crate::native_host::UnixSocketSnapshotSource::new(sock_path))
-    }
-    #[cfg(windows)]
-    {
-        Arc::new(crate::native_host::NamedPipeSnapshotSource::new(
-            sock_path.to_string_lossy().into_owned(),
-        ))
-    }
-}
-
 /// Maps active (`up && port >= 1024`) entries from a live [`NativeHostSnapshot`] onto
 /// `ClientStore` pen [`GroupId`]s so callers reflect live running daemon proxies.
 pub(crate) fn proxy_ports_from_native_snapshot(
@@ -643,7 +629,7 @@ pub(super) struct NativeHostCommandArgs {
 
 async fn run_native_host_stdio_loop(sock_path: PathBuf) -> anyhow::Result<()> {
     let cancel = CancellationToken::new();
-    let source = daemon_snapshot_source(sock_path);
+    let source = crate::native_host::daemon_snapshot_source(sock_path);
 
     let (watch_rx, watcher_task) = spawn_native_snapshot_watcher(
         Arc::clone(&source),

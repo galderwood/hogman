@@ -9,8 +9,8 @@ use anyhow::{Context, bail};
 use super::{
     CmdOutput, CommandRunner, ServiceEnv, ServiceInstallOutcome, ServiceInstallRequest,
     ServiceKind, ServicePlatform, ServiceStatus, ServiceUninstallOutcome,
-    atomic_write_verified_file, build_service_program_args, remove_verified_regular_file,
-    validate_no_control_chars, verify_executable_binary,
+    UNIFIED_HOSTD_SERVICE_ERROR, atomic_write_verified_file, build_service_program_args,
+    remove_verified_regular_file, validate_no_control_chars, verify_executable_binary,
 };
 
 /// Resolves an absolute system `systemctl` path (`/usr/bin/systemctl` or `/bin/systemctl`)
@@ -88,15 +88,12 @@ pub fn escape_systemd_arg(label: &str, arg: &str) -> anyhow::Result<String> {
     Ok(out)
 }
 
-fn escape_systemd_condition_path(label: &str, value: &str) -> anyhow::Result<String> {
-    validate_no_control_chars(label, value)?;
-    Ok(value.replace('%', "%%"))
-}
-
-/// Renders a hardened `systemd --user` unit (`UMask=0077`, `NoNewPrivileges=yes`,
-/// `PrivateTmp=yes`, `Restart=on-failure`, `RestartSec=5`, plus `ConditionPathExists=` for
-/// `hogman-hostd.service` so `hostd` does not crash-loop before owner approval).
+/// Renders a hardened `systemd --user` unit for [`ServiceKind::Daemon`] (`UMask=0077`,
+/// `NoNewPrivileges=yes`, `PrivateTmp=yes`, `Restart=on-failure`, `RestartSec=5`).
 pub fn render_systemd_unit(kind: ServiceKind, program_args: &[String]) -> anyhow::Result<String> {
+    if kind == ServiceKind::Hostd {
+        bail!("{UNIFIED_HOSTD_SERVICE_ERROR}");
+    }
     if program_args.is_empty() {
         bail!("systemd ExecStart arguments must not be empty");
     }
@@ -107,27 +104,11 @@ pub fn render_systemd_unit(kind: ServiceKind, program_args: &[String]) -> anyhow
     let exec_start = escaped_parts.join(" ");
     let desc = kind.description();
 
-    let condition_line = if kind == ServiceKind::Hostd {
-        let cfg_arg = program_args
-            .windows(2)
-            .find(|pair| pair[0] == "--config")
-            .map(|pair| pair[1].as_str());
-        if let Some(cfg_path) = cfg_arg {
-            let escaped_cfg = escape_systemd_condition_path("ConditionPathExists", cfg_path)?;
-            format!("ConditionPathExists={escaped_cfg}\n")
-        } else {
-            String::new()
-        }
-    } else {
-        String::new()
-    };
-
     Ok(format!(
         "[Unit]\n\
          Description={desc}\n\
          After=network-online.target\n\
          Wants=network-online.target\n\
-         {condition_line}\
          \n\
          [Service]\n\
          Type=simple\n\
@@ -237,6 +218,9 @@ pub(super) fn install(
     runner: &dyn CommandRunner,
     req: &ServiceInstallRequest,
 ) -> anyhow::Result<ServiceInstallOutcome> {
+    if req.kind == ServiceKind::Hostd {
+        bail!("{UNIFIED_HOSTD_SERVICE_ERROR}");
+    }
     // Always enforce #4401 binary ownership & permission rules first, even on headless hosts.
     let verified_bin = verify_executable_binary(&req.binary_path)?;
 
@@ -281,23 +265,6 @@ pub(super) fn install(
         );
     }
 
-    let note = if req.kind == ServiceKind::Hostd {
-        let cfg_path = req
-            .hostd_config
-            .clone()
-            .unwrap_or_else(|| env.state_dir.join("hostd.json"));
-        if !cfg_path.exists() {
-            Some(format!(
-                "hostd config {} does not exist yet; run `hogman hostd init-config` once approved",
-                cfg_path.display()
-            ))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
     Ok(ServiceInstallOutcome::Installed {
         kind: req.kind,
         platform: ServicePlatform::Systemd,
@@ -306,7 +273,7 @@ pub(super) fn install(
         wants_symlink_path: Some(wants_path.display().to_string()),
         binary_path: verified_bin.display().to_string(),
         started: true,
-        note,
+        note: None,
     })
 }
 
@@ -395,6 +362,9 @@ pub(super) fn start(
     runner: &dyn CommandRunner,
     kind: ServiceKind,
 ) -> anyhow::Result<String> {
+    if kind == ServiceKind::Hostd {
+        bail!("{UNIFIED_HOSTD_SERVICE_ERROR}");
+    }
     match check_systemd_user_available(env, runner) {
         SystemdAvailability::Available => {}
         SystemdAvailability::Unavailable(_) => bail!("{}", unavailable_hint(kind)),
@@ -408,14 +378,9 @@ pub(super) fn start(
         .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
     {
         bail!(
-            "systemd unit {} is not installed ({}); run `hogman service install{}` first",
+            "systemd unit {} is not installed ({}); run `hogman service install` first",
             unit_name,
             path.display(),
-            if kind == ServiceKind::Hostd {
-                " --hostd"
-            } else {
-                ""
-            }
         );
     }
     let out = run_systemctl(runner, &["--user", "start", unit_name])?;
@@ -456,6 +421,9 @@ pub(super) fn restart(
     runner: &dyn CommandRunner,
     kind: ServiceKind,
 ) -> anyhow::Result<String> {
+    if kind == ServiceKind::Hostd {
+        bail!("{UNIFIED_HOSTD_SERVICE_ERROR}");
+    }
     match check_systemd_user_available(env, runner) {
         SystemdAvailability::Available => {}
         SystemdAvailability::Unavailable(_) => bail!("{}", unavailable_hint(kind)),
@@ -469,14 +437,9 @@ pub(super) fn restart(
         .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
     {
         bail!(
-            "systemd unit {} is not installed ({}); run `hogman service install{}` first",
+            "systemd unit {} is not installed ({}); run `hogman service install` first",
             unit_name,
             path.display(),
-            if kind == ServiceKind::Hostd {
-                " --hostd"
-            } else {
-                ""
-            }
         );
     }
     let out = run_systemctl(runner, &["--user", "restart", unit_name])?;

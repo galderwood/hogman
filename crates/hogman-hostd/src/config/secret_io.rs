@@ -10,60 +10,11 @@ use crate::{HostdError, Result};
 /// Monotonic nonce for atomic `0600` config saves.
 pub(super) static CONFIG_TMP_NONCE: AtomicU64 = AtomicU64::new(1);
 
-/// Returns the current process's effective Unix UID using zero `unsafe` code.
-///
-/// - On Linux, reads `/proc/self/status` (`Uid:` effective column, falling back to
-///   `metadata("/proc/self").uid()`) with zero external binaries so `FROM scratch`
-///   containers work without `/usr/bin/id`.
-/// - On macOS and other Unix platforms, executes `/usr/bin/id -u` once and caches the result.
+/// Returns the current process's effective Unix UID using zero `unsafe` code,
+/// delegating to [`hogman_acme::storage::current_effective_uid`].
 #[cfg(unix)]
 pub fn current_effective_uid() -> Result<u32> {
-    use std::sync::OnceLock;
-    static CACHED_UID: OnceLock<u32> = OnceLock::new();
-    if let Some(&uid) = CACHED_UID.get() {
-        return Ok(uid);
-    }
-
-    #[cfg(target_os = "linux")]
-    let uid = {
-        use std::os::unix::fs::MetadataExt;
-        if let Ok(status) = std::fs::read_to_string("/proc/self/status")
-            && let Some(euid) = status.lines().find_map(|line| {
-                let rest = line.strip_prefix("Uid:")?;
-                let mut cols = rest.split_whitespace();
-                let _real = cols.next()?;
-                let eff = cols.next()?;
-                eff.parse::<u32>().ok()
-            })
-        {
-            euid
-        } else {
-            std::fs::metadata("/proc/self")
-                .map_err(|err| HostdError::Config(format!("failed to determine effective UID: {err}")))?
-                .uid()
-        }
-    };
-
-    #[cfg(not(target_os = "linux"))]
-    let uid = {
-        let out = std::process::Command::new("/usr/bin/id")
-            .arg("-u")
-            .output()
-            .map_err(|err| HostdError::Config(format!("failed running /usr/bin/id -u: {err}")))?;
-        if !out.status.success() {
-            return Err(HostdError::Config(format!(
-                "/usr/bin/id -u exited with status {}",
-                out.status
-            )));
-        }
-        let s = String::from_utf8_lossy(&out.stdout);
-        s.trim()
-            .parse::<u32>()
-            .map_err(|err| HostdError::Config(format!("invalid UID from /usr/bin/id -u: {err}")))?
-    };
-
-    let _ = CACHED_UID.set(uid);
-    Ok(uid)
+    hogman_acme::storage::current_effective_uid().map_err(HostdError::Config)
 }
 
 /// Maximum size accepted when reading a local `hostd.json` config file (`1 MiB`).
@@ -242,10 +193,7 @@ pub fn read_validated_pem_file(path: &Path, max_bytes: u64) -> Result<Vec<u8>> {
     let limit = max_bytes.saturating_add(1);
     let mut bytes = Vec::new();
     file.take(limit).read_to_end(&mut bytes).map_err(|err| {
-        HostdError::Config(format!(
-            "failed to read PEM file {}: {err}",
-            path.display()
-        ))
+        HostdError::Config(format!("failed to read PEM file {}: {err}", path.display()))
     })?;
     if bytes.is_empty() {
         return Err(HostdError::Config(format!(
@@ -307,11 +255,7 @@ pub fn is_loopback_control_plane_host(url: &Url) -> bool {
 /// Validates a remote control-plane URL (`registry_url`, `allowed_relay_urls`),
 /// refusing plaintext `http://` unless `allow_insecure_http` is explicitly enabled AND the
 /// target host is strictly loopback (`127.0.0.1`, `::1`, `localhost`) (`#4322 #12`, `#4324`).
-pub fn validate_control_plane_url(
-    label: &str,
-    url: &Url,
-    allow_insecure_http: bool,
-) -> Result<()> {
+pub fn validate_control_plane_url(label: &str, url: &Url, allow_insecure_http: bool) -> Result<()> {
     if url.host_str().is_none() {
         return Err(HostdError::Config(format!("{label} missing host")));
     }

@@ -38,7 +38,7 @@ use super::osc8::{
 };
 use super::render::{
     RenderOutput, abbreviate_hex, kv_line, render, render_with_output, render_with_output_at,
-    wrap_line_with_hanging_indent, wrap_lines_to_width,
+    wrap_line_to_width, wrap_line_with_hanging_indent,
 };
 use super::sanitize::{
     escape_live_input_preserving_spaces, format_safe_error, sanitize_multiline,
@@ -284,7 +284,7 @@ fn sample_populated_state() -> TuiState {
         default_pen: Some("homepen".to_owned()),
         services: ServiceHealthSummary {
             daemon: Some(sample_service(ServiceKind::Daemon, true, Some(1010))),
-            hostd: Some(sample_service(ServiceKind::Hostd, true, Some(1011))),
+            legacy_hostd: None,
         },
         daemon_running: true,
         ..TuiSnapshot::default()
@@ -568,12 +568,17 @@ fn render_all_sizes_and_tiny_fallback_without_panic() {
         let _ = render_to_terminal(w, h, &pop, &theme);
     }
 
-    // At 80x24: compact brand `[HÖGMAN]`, `D:OK H:OK`, `Doors/Reqs`, and right-priority badges intact!
+    // At 80x24: compact brand `[HÖGMAN]`, `D:OK` (no `H:`), `Doors/Reqs`, and right-priority badges intact!
     let term80 = render_to_terminal(80, 24, &pop, &theme);
     let rows80 = buffer_rows(&term80);
     assert!(
         rows80[0].contains("[HÖGMAN]"),
         "expected compact brand at 80 cols: {:?}",
+        rows80[0]
+    );
+    assert!(
+        rows80[0].contains("D:OK") && !rows80[0].contains("H:"),
+        "compact top bar must show unified D:OK without legacy H: indicator: {:?}",
         rows80[0]
     );
     assert!(
@@ -592,11 +597,11 @@ fn render_all_sizes_and_tiny_fallback_without_panic() {
         "expected compact rail title Doors/Reqs at 80x24:\n{text80}"
     );
 
-    // At 120x36: full brand `[HÖGMAN VT100]`, `daemon:OK hostd:OK`, `Doors & Requests`.
+    // At 120x36: full brand `[HÖGMAN VT100]`, `daemon:OK` (no `hostd:`), `Doors & Requests`.
     let term120 = render_to_terminal(120, 36, &pop, &theme);
     let rows120 = buffer_rows(&term120);
     assert!(rows120[0].contains("[HÖGMAN VT100]"));
-    assert!(rows120[0].contains("daemon:OK") && rows120[0].contains("hostd:OK"));
+    assert!(rows120[0].contains("daemon:OK") && !rows120[0].contains("hostd:"));
     let text120 = buffer_text(&term120);
     assert!(text120.contains("Doors & Requests"));
     assert!(text120.contains("[1] Pens"));
@@ -3378,8 +3383,7 @@ fn p1_2_right_pane_word_wrap_exact_osc8_row_and_bottom_lines_visible_at_80x24() 
     let full_warn = format!("Diagnostics Warning: {long_warn} — press [D]");
     let full_warn_cols = ratatui::text::Span::raw(full_warn.as_str()).width();
     assert!(
-        wrap_lines_to_width(vec![Line::from(full_warn.clone())], 51).len()
-            > full_warn_cols.div_ceil(51),
+        wrap_line_to_width(Line::from(full_warn.clone()), 51).len() > full_warn_cols.div_ceil(51),
         "test fixture must trigger word-wrap row count > div_ceil"
     );
     state.snapshot.snapshot_warnings = vec![long_warn.to_owned()];
@@ -5267,7 +5271,7 @@ fn activity_tab_renders_gutter_normal_body_hanging_indent_dedup_and_tracing_stri
         "format_safe_error must redact door keys: {safe_err}"
     );
 
-    // 2. Push OK, WARN (with hanging-indent wrap & indented subline), ERR, INFO, CMD, and repeats.
+    // 2. Push OK, WARN (with hanging-indent wrap & indented subline), ERR, INFO, and repeats.
     let ts_base = 12 * 3_600 + 34 * 60; // 12:34 UTC
     state.push_log_at(LogLevel::Ok, "Synced 'homepen': seq=12.", ts_base);
     state.push_log_at(
@@ -5281,7 +5285,7 @@ fn activity_tab_renders_gutter_normal_body_hanging_indent_dedup_and_tracing_stri
         ts_base + 60,
     );
     state.push_log_at(LogLevel::Error, "ERR_BODY_SENTINEL failed", ts_base + 120);
-    state.push_log_at(LogLevel::Command, "sync homepen", ts_base + 180);
+    state.push_log_at(LogLevel::Info, "sync homepen", ts_base + 180);
 
     // Consecutive duplicate collapsing: 3 identical WARN retries collapse into 1 entry `(×3)`,
     // without re-triggering unread_activity_warn once cleared.
@@ -5344,7 +5348,7 @@ fn activity_tab_renders_gutter_normal_body_hanging_indent_dedup_and_tracing_stri
         full.contains("12:36 ERR   ERR_BODY_SENTINEL failed"),
         "{full}"
     );
-    assert!(full.contains("12:37 CMD   sync homepen"), "{full}");
+    assert!(full.contains("12:37 INFO  sync homepen"), "{full}");
     assert!(
         full.contains("12:40 WARN  Door poll retrying (×3)"),
         "{full}"
@@ -5680,13 +5684,27 @@ fn kv_line_hanging_indent_details_polish_and_arrow_tab_navigation() {
         "8b0678a9…2847b"
     );
 
-    // 4. Details tab: split Daemon/Hostd, humanized Authority, abbreviated Ed25519 Pub, no (B1)/D-109 jargon.
+    // 4. Details tab: unified Daemon row (no `Hostd: not installed`), humanized Authority,
+    //    abbreviated Ed25519 Pub, no (B1)/D-109 jargon.
     let mut state = sample_populated_state();
     let details_pen = buffer_text(&render_to_terminal(120, 32, &state, &theme));
     assert!(details_pen.contains("Daemon:"));
-    assert!(details_pen.contains("Hostd:"));
+    assert!(
+        !details_pen.contains("Hostd:"),
+        "unified daemon Pen Overview must omit Hostd row when no legacy unit is present:\n{details_pen}"
+    );
     assert!(details_pen.contains("seq 12 · owner epoch 1 · GMK epoch 2"));
     assert!(details_pen.contains("←/→:tabs"));
+
+    // Legacy installed/running ServiceKind::Hostd surfaces an explicit warning row in Pen Overview.
+    let mut legacy_state = sample_populated_state();
+    legacy_state.snapshot.services.legacy_hostd =
+        Some(sample_service(ServiceKind::Hostd, true, Some(1011)));
+    let details_legacy = buffer_text(&render_to_terminal(120, 32, &legacy_state, &theme));
+    assert!(
+        details_legacy.contains("Legacy Hostd:") && details_legacy.contains("legacy running"),
+        "legacy running ServiceKind::Hostd must surface a clear warning in Pen Overview:\n{details_legacy}"
+    );
 
     state.focus = FocusPanel::Members;
     let _ = press(&mut state, KeyCode::Enter, now); // expand @alice
@@ -6123,4 +6141,115 @@ fn t404_windows_rapid_burst_paste_guard_blocks_confirm_bypass_and_allows_human_t
         t_esc + Duration::from_millis(2),
     );
     assert!(state.modal.is_none());
+}
+
+#[test]
+fn t6_04_probe_service_health_skips_retired_hostd_polling_unless_legacy_unit_exists() {
+    use std::sync::Mutex;
+
+    use super::state::probe_service_health;
+    use crate::service::{CmdOutput, CommandRunner, ServiceEnv, ServicePlatform};
+
+    struct RecordingRunner {
+        calls: Mutex<Vec<(String, Vec<String>)>>,
+        hostd_running: bool,
+    }
+
+    impl CommandRunner for RecordingRunner {
+        fn run(&self, program: &str, args: &[String]) -> std::io::Result<CmdOutput> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((program.to_owned(), args.to_vec()));
+            let joined = args.join(" ");
+            if joined.contains("network.hogman.daemon") {
+                Ok(CmdOutput {
+                    success: true,
+                    exit_code: Some(0),
+                    stdout: "state = running\npid = 4242\n".to_owned(),
+                    stderr: String::new(),
+                })
+            } else if joined.contains("network.hogman.hostd") && self.hostd_running {
+                Ok(CmdOutput {
+                    success: true,
+                    exit_code: Some(0),
+                    stdout: "state = running\npid = 5151\n".to_owned(),
+                    stderr: String::new(),
+                })
+            } else {
+                Ok(CmdOutput {
+                    success: false,
+                    exit_code: Some(113),
+                    stdout: String::new(),
+                    stderr: "Could not find service".to_owned(),
+                })
+            }
+        }
+    }
+
+    let tmp = std::env::temp_dir().join(format!(
+        "hm-tui-t6-04-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let agents_dir = tmp.join("LaunchAgents");
+    std::fs::create_dir_all(&agents_dir).unwrap();
+    std::fs::write(agents_dir.join("network.hogman.daemon.plist"), b"<plist/>").unwrap();
+
+    let env = ServiceEnv {
+        platform: ServicePlatform::Launchd,
+        home_dir: Some(tmp.clone()),
+        xdg_config_home: None,
+        xdg_runtime_dir: None,
+        state_dir: tmp.join("state"),
+        service_dir_override: Some(agents_dir.clone()),
+        uid: Some(501),
+    };
+
+    // 1. Periodic refresh on a normal unified-daemon workstation MUST NOT invoke launchctl for
+    //    retired ServiceKind::Hostd and must return legacy_hostd=None with zero warnings.
+    let clean_runner = RecordingRunner {
+        calls: Mutex::new(Vec::new()),
+        hostd_running: false,
+    };
+    let (clean_summary, clean_warnings) = probe_service_health(&env, &clean_runner, false);
+    assert!(clean_summary.daemon.as_ref().is_some_and(|d| d.running));
+    assert!(clean_summary.legacy_hostd.is_none());
+    assert!(clean_warnings.is_empty(), "{clean_warnings:?}");
+    let clean_calls = clean_runner.calls.lock().unwrap();
+    assert_eq!(
+        clean_calls.len(),
+        1,
+        "expected only daemon check: {clean_calls:?}"
+    );
+    assert!(clean_calls[0].1.iter().any(|a| a.contains("daemon")));
+    assert!(
+        !clean_calls
+            .iter()
+            .any(|(_, a)| a.iter().any(|x| x.contains("hostd")))
+    );
+
+    // 2. When a legacy per-user hostd plist is installed on disk, probe_service_health detects it
+    //    and emits a clear migration warning matching `hogman doctor`.
+    std::fs::write(agents_dir.join("network.hogman.hostd.plist"), b"<plist/>").unwrap();
+    let legacy_runner = RecordingRunner {
+        calls: Mutex::new(Vec::new()),
+        hostd_running: true,
+    };
+    let (legacy_summary, legacy_warnings) = probe_service_health(&env, &legacy_runner, false);
+    assert!(
+        legacy_summary
+            .legacy_hostd
+            .as_ref()
+            .is_some_and(|h| h.installed && h.running && h.pid == Some(5151))
+    );
+    assert_eq!(legacy_warnings.len(), 1, "{legacy_warnings:?}");
+    assert!(
+        legacy_warnings[0].contains("legacy per-user") && legacy_warnings[0].contains("unified"),
+        "{legacy_warnings:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

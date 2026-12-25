@@ -495,7 +495,8 @@ fn check_share_certs(
                 cert_warnings.join("; ")
             ),
             remediation: Some(
-                "Check `hogman share list` and `hogman-hostd` logs for details.".to_string(),
+                "Check `hogman share list` and `hogman daemon` logs (or `hogman hostd` logs on a dedicated server) for details."
+                    .to_string(),
             ),
         });
     } else if cert_ready_count > 0 {

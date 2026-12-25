@@ -1,7 +1,5 @@
 //! Locked commit/apply boundary, pending-owner-key reconciliation, and member device notice detection.
 
-use std::path::PathBuf;
-
 use tracing::warn;
 
 use hogman_dag::names::validate_pen_slug;
@@ -41,25 +39,6 @@ pub fn apply_pen_sync_result(
     save_registry: bool,
     treat_pending_403_as_pending: bool,
 ) -> anyhow::Result<(SyncPenOutcome, Option<AuthorityState>)> {
-    let (outcome, state, _auto_init) = apply_pen_sync_result_with_hostd_init(
-        store,
-        keychain,
-        prepared,
-        fetched,
-        save_registry,
-        treat_pending_403_as_pending,
-    )?;
-    Ok((outcome, state))
-}
-
-pub(super) fn apply_pen_sync_result_with_hostd_init(
-    store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
-    prepared: &PreparedPenSync,
-    fetched: FetchedPenSync,
-    save_registry: bool,
-    treat_pending_403_as_pending: bool,
-) -> anyhow::Result<(SyncPenOutcome, Option<AuthorityState>, Option<PathBuf>)> {
     let group_id = prepared.rec.group_id;
     store.reload()?;
     let latest_rec = store
@@ -78,7 +57,7 @@ pub(super) fn apply_pen_sync_result_with_hostd_init(
                 prepared.allow_insecure_http,
             )?;
             let state = store.load_pen_authority_log(&group_id).ok().flatten();
-            Ok((outcome, state, None))
+            Ok((outcome, state))
         }
         FetchedPenSync::Revoked { state } => {
             latest_rec.verify_authority_state(&state)?;
@@ -130,7 +109,7 @@ pub(super) fn apply_pen_sync_result_with_hostd_init(
                 self_revokes_since_gmk_rotation: 0,
                 directory: None,
             };
-            Ok((outcome, Some(*state), None))
+            Ok((outcome, Some(*state)))
         }
         FetchedPenSync::Frozen { state } => {
             latest_rec.verify_authority_state(&state)?;
@@ -175,7 +154,7 @@ pub(super) fn apply_pen_sync_result_with_hostd_init(
                 self_revokes_since_gmk_rotation: 0,
                 directory: None,
             };
-            Ok((outcome, Some(*state), None))
+            Ok((outcome, Some(*state)))
         }
         FetchedPenSync::PendingDelete {
             state,
@@ -251,7 +230,7 @@ pub(super) fn apply_pen_sync_result_with_hostd_init(
                 self_revokes_since_gmk_rotation: 0,
                 directory: None,
             };
-            Ok((outcome, Some(*state), None))
+            Ok((outcome, Some(*state)))
         }
         FetchedPenSync::Active(active) => {
             let FetchedActivePenSync {
@@ -277,7 +256,7 @@ pub(super) fn apply_pen_sync_result_with_hostd_init(
             let mut new_member_devices: Vec<NewMemberDeviceNotice> = Vec::new();
             let mut hosting_enabled_notice = false;
             let prev_is_host_in_lock = std::cell::Cell::new(false);
-            let (persisted, auto_initialized_hostd_config) =
+            let (persisted, ()) =
                 store.mutate_pen_with_locked_post_commit(
                     &group_id,
                     Some(&state),
@@ -554,7 +533,7 @@ pub(super) fn apply_pen_sync_result_with_hostd_init(
                             }
                         }
 
-                        Ok(None::<PathBuf>)
+                        Ok(())
                     },
                 )?;
             let final_slug = persisted.pen_slug;
@@ -599,7 +578,7 @@ pub(super) fn apply_pen_sync_result_with_hostd_init(
                 self_revokes_since_gmk_rotation,
                 directory: outcome_dir,
             };
-            Ok((outcome, Some(state), auto_initialized_hostd_config))
+            Ok((outcome, Some(state)))
         }
     }
 }

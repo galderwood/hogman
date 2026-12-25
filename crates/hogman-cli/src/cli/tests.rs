@@ -469,14 +469,7 @@ fn clap_parses_all_v2_subcommands() {
             "hogman-browser@hogman.network",
         ],
         vec!["hogman", "service", "install"],
-        vec![
-            "hogman",
-            "service",
-            "install",
-            "--hostd",
-            "--hostd-binary",
-            "/usr/local/bin/hogman-hostd",
-        ],
+        vec!["hogman", "service", "install", "--hostd"],
         vec!["hogman", "service", "status", "--json"],
         vec!["hogman", "service", "status", "--hostd"],
         vec!["hogman", "service", "start"],
@@ -1404,7 +1397,7 @@ fn share_list_line_and_folder_target_defaults_behave_cleanly() {
     assert!(game_line.contains("[game (direct-only)]"));
 
     // Folder share defaults to `allow_directory_listing: true`, `download_only: false`, `trusted_site: false`.
-    let folder = super::share::infer_publish_target("/srv/videos", None, None, false, false, false)
+    let folder = super::share::infer_publish_target("/srv/videos", None, None, false, false)
         .expect("folder target inferred");
     match folder {
         PublishShareTarget::Folder {
@@ -1421,9 +1414,8 @@ fn share_list_line_and_folder_target_defaults_behave_cleanly() {
     }
 
     // `--download-only` sets `download_only: true` on folder shares and fails on web/game shares.
-    let drop_folder =
-        super::share::infer_publish_target("/srv/drop", None, None, false, true, false)
-            .expect("download-only folder target inferred");
+    let drop_folder = super::share::infer_publish_target("/srv/drop", None, None, true, false)
+        .expect("download-only folder target inferred");
     assert!(matches!(
         drop_folder,
         PublishShareTarget::Folder {
@@ -1434,7 +1426,7 @@ fn share_list_line_and_folder_target_defaults_behave_cleanly() {
         }
     ));
     assert!(
-        super::share::infer_publish_target("http://127.0.0.1:8080", None, None, false, true, false)
+        super::share::infer_publish_target("http://127.0.0.1:8080", None, None, true, false)
             .is_err()
     );
     assert!(
@@ -1442,7 +1434,6 @@ fn share_list_line_and_folder_target_defaults_behave_cleanly() {
             "127.0.0.1:25565",
             Some(CliGameProto::Tcp),
             None,
-            false,
             true,
             false
         )
@@ -1451,9 +1442,8 @@ fn share_list_line_and_folder_target_defaults_behave_cleanly() {
 
     // `--trusted-site` sets `trusted_site: true` (with `download_only: false`), fails on web/game
     // shares, and conflicts with `--download-only` at both CLI arg parsing and inference layers.
-    let trusted_folder =
-        super::share::infer_publish_target("/srv/app", None, None, false, false, true)
-            .expect("trusted-site folder target inferred");
+    let trusted_folder = super::share::infer_publish_target("/srv/app", None, None, false, true)
+        .expect("trusted-site folder target inferred");
     assert!(matches!(
         trusted_folder,
         PublishShareTarget::Folder {
@@ -1464,7 +1454,7 @@ fn share_list_line_and_folder_target_defaults_behave_cleanly() {
         }
     ));
     assert!(
-        super::share::infer_publish_target("http://127.0.0.1:8080", None, None, false, false, true)
+        super::share::infer_publish_target("http://127.0.0.1:8080", None, None, false, true)
             .is_err()
     );
     assert!(
@@ -1473,13 +1463,12 @@ fn share_list_line_and_folder_target_defaults_behave_cleanly() {
             Some(CliGameProto::Tcp),
             None,
             false,
-            false,
             true
         )
         .is_err()
     );
     assert!(
-        super::share::infer_publish_target("/srv/app", None, None, false, true, true).is_err(),
+        super::share::infer_publish_target("/srv/app", None, None, true, true).is_err(),
         "--download-only and --trusted-site must conflict"
     );
     assert!(

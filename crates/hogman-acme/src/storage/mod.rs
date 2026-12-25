@@ -49,6 +49,8 @@ pub use fs_helpers::{
     atomic_write_file, check_ephemeral_storage, detect_ephemeral_from_mountinfo,
     detect_ephemeral_from_proc_mounts,
 };
+#[cfg(unix)]
+pub use fs_helpers::{current_effective_uid, unix_o_directory, unix_o_nofollow, unix_o_nonblock};
 pub use lock::{LockMode, STALE_LOCK_TIMEOUT, StorageLockGuard, is_lock_unsupported};
 pub use types::{
     CertMetadata, DEFAULT_RETRY_BACKOFF_SECS, RetryEntry, RetryStateFile, StoragePersistenceStatus,

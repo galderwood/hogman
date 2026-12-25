@@ -201,7 +201,7 @@ fn append_local_device_revoked_warning(
         );
     }
     lines.push(style::wrap_indented(
-        "Local pen status will remain Quarantined on this machine (it cannot connect to shares or host `hogman-hostd`), while this machine holds the rotated owner key.",
+        "Local pen status will remain Quarantined on this machine (it cannot connect to shares or host `hogman daemon` / `hogman hostd`), while this machine holds the rotated owner key.",
         style::WRAP_WIDTH,
         "  ",
         "  ",

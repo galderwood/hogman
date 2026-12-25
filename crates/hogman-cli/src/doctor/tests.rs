@@ -400,7 +400,6 @@ async fn doctor_reports_background_service_and_browser_native_messaging_status()
         &ServiceInstallRequest {
             kind: ServiceKind::Daemon,
             binary_path: bin.clone(),
-            hostd_config: None,
         },
     )
     .unwrap();
@@ -1293,7 +1292,6 @@ async fn doctor_warns_on_legacy_per_user_hostd_service_while_daemon_is_healthy()
         &ServiceInstallRequest {
             kind: ServiceKind::Daemon,
             binary_path: bin,
-            hostd_config: None,
         },
     )
     .unwrap();

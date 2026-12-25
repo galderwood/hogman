@@ -2,7 +2,6 @@ use std::collections::HashSet;
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{Ordering, compiler_fence};
 use std::time::Duration;
 
 use hogman_acme::ns1::validate_contact_mailto;
@@ -14,6 +13,7 @@ use hogman_dag::{
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 use url::Url;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use super::secret_io::{
     MAX_ACME_CUSTOM_ROOT_PEM_BYTES, MAX_HOSTD_CONFIG_FILE_BYTES, MAX_HOSTD_KEY_FILE_BYTES,
@@ -340,24 +340,23 @@ impl fmt::Debug for HostdConfig {
     }
 }
 
-/// Overwrites all allocated bytes (`0..capacity`) of `bytes` with zeroes and prevents dead-store
-/// elimination using only safe Rust (`#![forbid(unsafe_code)]`).
+/// Overwrites all allocated bytes (`0..capacity`) of `bytes` with zeroes via [`Zeroize`].
 fn scrub_secret_vec(bytes: &mut Vec<u8>) {
-    let cap = bytes.capacity();
-    if cap > 0 {
-        bytes.resize(cap, 0);
-        bytes.fill(0);
-        std::hint::black_box(bytes.as_mut_slice());
-        compiler_fence(Ordering::SeqCst);
-    }
-    bytes.clear();
+    bytes.zeroize();
 }
 
-/// Overwrites all allocated bytes of `s` with zeroes before releasing the buffer.
+/// Overwrites all allocated bytes (`0..capacity`) of `s` with zeroes via [`Zeroize`].
 fn scrub_secret_string(s: &mut String) {
-    let mut bytes = std::mem::take(s).into_bytes();
-    scrub_secret_vec(&mut bytes);
+    s.zeroize();
 }
+
+impl Drop for HostdConfig {
+    fn drop(&mut self) {
+        self.scrub_secret_key();
+    }
+}
+
+impl ZeroizeOnDrop for HostdConfig {}
 
 impl HostdConfig {
     /// Overwrites all allocated bytes of `host_secret_key_hex` with zeroes and clears it.
@@ -950,5 +949,11 @@ mod wave4_tests {
         assert!(cfg.host_secret_key_hex.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hostd_config_implements_zeroize_on_drop() {
+        fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<HostdConfig>();
     }
 }

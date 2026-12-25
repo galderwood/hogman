@@ -485,18 +485,30 @@ fn append_pen_overview_lines(
     };
     lines.push(kv_row("Daemon:", daemon_text, daemon_style, theme));
 
-    let (hostd_text, hostd_style) = match state.snapshot.services.hostd.as_ref() {
-        Some(s) if s.running => (
-            match s.pid {
-                Some(pid) => format!("OK (pid {pid})"),
-                None => "OK".to_owned(),
-            },
-            theme.ok(),
-        ),
-        Some(s) if s.installed => ("stopped".to_owned(), theme.warn_text()),
-        _ => ("not installed".to_owned(), theme.dim()),
-    };
-    lines.push(kv_row("Hostd:", hostd_text, hostd_style, theme));
+    if let Some(legacy) = state
+        .snapshot
+        .services
+        .legacy_hostd
+        .as_ref()
+        .filter(|s| s.installed || s.running)
+    {
+        let hostd_text = if legacy.running {
+            match legacy.pid {
+                Some(pid) => {
+                    format!("legacy running (pid {pid}) — run `hogman service install` to retire")
+                }
+                None => "legacy running — run `hogman service install` to retire".to_owned(),
+            }
+        } else {
+            "legacy installed — run `hogman service uninstall --hostd`".to_owned()
+        };
+        lines.push(kv_row(
+            "Legacy Hostd:",
+            hostd_text,
+            theme.warn_text(),
+            theme,
+        ));
+    }
 
     let pending_n = state.pending_count_for_pen(&pen.pen_slug);
     lines.push(kv_row(
@@ -1579,7 +1591,7 @@ fn build_activity_lines(state: &TuiState, theme: &Theme) -> Vec<AnnotatedLine> {
             let sub_style = match entry.level {
                 LogLevel::Error => theme.err_text(),
                 LogLevel::Warn => theme.warn_text(),
-                LogLevel::Ok | LogLevel::Command => theme.base(),
+                LogLevel::Ok => theme.base(),
                 LogLevel::Info => theme.dim(),
             };
             let mut spans = vec![
@@ -1606,7 +1618,6 @@ fn build_activity_lines(state: &TuiState, theme: &Theme) -> Vec<AnnotatedLine> {
             LogLevel::Warn => ("WARN", theme.warn(), theme.base()),
             LogLevel::Error => ("ERR ", theme.err(), theme.err_text()),
             LogLevel::Info => ("INFO", theme.dim(), theme.base()),
-            LogLevel::Command => ("CMD ", theme.bright(), theme.base()),
         };
         let mut spans = vec![
             Span::styled(format!("{ts} "), theme.dim()),

@@ -6,9 +6,9 @@ use anyhow::{Context, bail};
 
 use super::{
     CommandRunner, ServiceEnv, ServiceInstallOutcome, ServiceInstallRequest, ServiceKind,
-    ServicePlatform, ServiceStatus, ServiceUninstallOutcome, atomic_write_verified_file,
-    build_service_program_args, path_to_safe_utf8, remove_verified_regular_file,
-    validate_no_control_chars, verify_executable_binary,
+    ServicePlatform, ServiceStatus, ServiceUninstallOutcome, UNIFIED_HOSTD_SERVICE_ERROR,
+    atomic_write_verified_file, build_service_program_args, path_to_safe_utf8,
+    remove_verified_regular_file, validate_no_control_chars, verify_executable_binary,
 };
 
 const LAUNCHCTL_PATH: &str = "/bin/launchctl";
@@ -51,13 +51,12 @@ pub fn xml_escape_plist_string(label: &str, value: &str) -> anyhow::Result<Strin
     Ok(out)
 }
 
-/// Renders a hardened macOS LaunchAgent `.plist` (`Umask=0077`, XML-escaped, control chars
-/// rejected):
-/// - [`ServiceKind::Daemon`]: `RunAtLoad=true` and `KeepAlive=true`.
-/// - [`ServiceKind::Hostd`]: `KeepAlive.PathState.<abs_hostd_json>=true` (instead of unconditional
-///   `KeepAlive=true`) so `hogman-hostd` does not crash-loop before owner approval creates
-///   `hostd.json`, and starts automatically once `hostd.json` exists.
+/// Renders a hardened macOS LaunchAgent `.plist` for [`ServiceKind::Daemon`]
+/// (`RunAtLoad=true`, `KeepAlive=true`, `Umask=0077`, XML-escaped, control chars rejected).
 pub fn render_launchd_plist(kind: ServiceKind, program_args: &[String]) -> anyhow::Result<String> {
+    if kind == ServiceKind::Hostd {
+        bail!("{UNIFIED_HOSTD_SERVICE_ERROR}");
+    }
     if program_args.is_empty() {
         bail!("LaunchAgent ProgramArguments must not be empty");
     }
@@ -79,34 +78,10 @@ pub fn render_launchd_plist(kind: ServiceKind, program_args: &[String]) -> anyho
     out.push_str("    <array>\n");
     out.push_str(&args_xml);
     out.push_str("    </array>\n");
-    match kind {
-        ServiceKind::Daemon => {
-            out.push_str("    <key>RunAtLoad</key>\n");
-            out.push_str("    <true/>\n");
-            out.push_str("    <key>KeepAlive</key>\n");
-            out.push_str("    <true/>\n");
-        }
-        ServiceKind::Hostd => {
-            let cfg_path = program_args
-                .windows(2)
-                .find(|pair| pair[0] == "--config")
-                .map(|pair| pair[1].as_str())
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "Hostd LaunchAgent ProgramArguments must contain '--config <abs_hostd_json>'"
-                    )
-                })?;
-            let escaped_cfg = xml_escape_plist_string("KeepAlive.PathState", cfg_path)?;
-            out.push_str("    <key>KeepAlive</key>\n");
-            out.push_str("    <dict>\n");
-            out.push_str("        <key>PathState</key>\n");
-            out.push_str("        <dict>\n");
-            out.push_str(&format!("            <key>{escaped_cfg}</key>\n"));
-            out.push_str("            <true/>\n");
-            out.push_str("        </dict>\n");
-            out.push_str("    </dict>\n");
-        }
-    }
+    out.push_str("    <key>RunAtLoad</key>\n");
+    out.push_str("    <true/>\n");
+    out.push_str("    <key>KeepAlive</key>\n");
+    out.push_str("    <true/>\n");
     out.push_str("    <key>ProcessType</key>\n");
     out.push_str("    <string>Background</string>\n");
     out.push_str("    <key>Umask</key>\n");
@@ -166,6 +141,9 @@ pub(super) fn install(
     runner: &dyn CommandRunner,
     req: &ServiceInstallRequest,
 ) -> anyhow::Result<ServiceInstallOutcome> {
+    if req.kind == ServiceKind::Hostd {
+        bail!("{UNIFIED_HOSTD_SERVICE_ERROR}");
+    }
     let verified_bin = verify_executable_binary(&req.binary_path)?;
     let program_args = build_service_program_args(env, req, &verified_bin)?;
     let label = launchd_label(req.kind);
@@ -191,10 +169,7 @@ pub(super) fn install(
             runner,
             &["bootout".to_owned(), domain.clone(), path_str.clone()],
         );
-        let retry = run_launchctl(
-            runner,
-            &["bootstrap".to_owned(), domain, path_str.clone()],
-        )?;
+        let retry = run_launchctl(runner, &["bootstrap".to_owned(), domain, path_str.clone()])?;
         if !retry.success {
             bail!(
                 "launchctl bootstrap failed for {label} ({path_str}): {}",
@@ -203,25 +178,6 @@ pub(super) fn install(
         }
     }
 
-    let (started, note) = if req.kind == ServiceKind::Hostd {
-        let cfg_path = req
-            .hostd_config
-            .clone()
-            .unwrap_or_else(|| env.state_dir.join("hostd.json"));
-        let cfg_exists = cfg_path.exists();
-        let note = if !cfg_exists {
-            Some(format!(
-                "hostd config {} does not exist yet; run `hogman hostd init-config` once approved",
-                cfg_path.display()
-            ))
-        } else {
-            None
-        };
-        (cfg_exists, note)
-    } else {
-        (true, None)
-    };
-
     Ok(ServiceInstallOutcome::Installed {
         kind: req.kind,
         platform: ServicePlatform::Launchd,
@@ -229,8 +185,8 @@ pub(super) fn install(
         unit_path: path_str,
         wants_symlink_path: None,
         binary_path: verified_bin.display().to_string(),
-        started,
-        note,
+        started: true,
+        note: None,
     })
 }
 
@@ -281,20 +237,18 @@ pub(super) fn start(
     runner: &dyn CommandRunner,
     kind: ServiceKind,
 ) -> anyhow::Result<String> {
+    if kind == ServiceKind::Hostd {
+        bail!("{UNIFIED_HOSTD_SERVICE_ERROR}");
+    }
     let label = launchd_label(kind);
     let path = plist_path(env, kind)?;
     if !std::fs::symlink_metadata(&path)
         .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
     {
         bail!(
-            "LaunchAgent {} is not installed ({}); run `hogman service install{}` first",
+            "LaunchAgent {} is not installed ({}); run `hogman service install` first",
             label,
             path.display(),
-            if kind == ServiceKind::Hostd {
-                " --hostd"
-            } else {
-                ""
-            }
         );
     }
     let path_str = path_to_safe_utf8("launchd plist", &path)?.to_owned();
@@ -360,10 +314,7 @@ pub(super) fn uninstall(
         && let Ok(domain) = domain_target(env)
         && let Ok(path_str) = path_to_safe_utf8("launchd plist", &path)
     {
-        let _ = run_launchctl(
-            runner,
-            &["bootout".to_owned(), domain, path_str.to_owned()],
-        );
+        let _ = run_launchctl(runner, &["bootout".to_owned(), domain, path_str.to_owned()]);
     }
 
     let removed = remove_verified_regular_file(&path)?;

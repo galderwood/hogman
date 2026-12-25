@@ -17,7 +17,7 @@ use super::super::commands::{
 use super::super::sanitize::{format_safe_error, sanitize_single_line};
 use super::super::state::{
     ActiveDoorView, LogLevel, ModalState, PenPendingApprovals, RightTab, TuiSnapshot, TuiState,
-    load_tui_snapshot,
+    load_tui_snapshot_with_legacy_probe,
 };
 use super::keys::open_door_config_for_pen;
 use super::{
@@ -66,9 +66,18 @@ pub(crate) struct BgApplyOutcome {
     pub refresh_approvals_pen: Option<String>,
 }
 
-pub(super) fn spawn_local_snapshot_refresh(ctx: CommandContext) -> JoinHandle<TuiSnapshot> {
+pub(super) fn spawn_local_snapshot_refresh(
+    ctx: CommandContext,
+    probe_legacy_hostd_without_file: bool,
+) -> JoinHandle<TuiSnapshot> {
     tokio::spawn(async move {
-        load_tui_snapshot(&ctx.state_dir, ctx.using_default_state_dir, &ctx.config).await
+        load_tui_snapshot_with_legacy_probe(
+            &ctx.state_dir,
+            ctx.using_default_state_dir,
+            &ctx.config,
+            probe_legacy_hostd_without_file,
+        )
+        .await
     })
 }
 
@@ -727,8 +736,7 @@ pub(super) fn drain_tracing_logs(state: &mut TuiState, tracing_rx: &mut mpsc::Re
 
 /// Drains queued [`DoorEvent`]s into `state` without EVER clobbering an open modal.
 ///
-/// Returns `true` when a door opened or closed so the event loop can bump snapshot/approvals
-/// epochs cleanly.
+/// Returns `true` when a door closed so the event loop can bump snapshot/approvals epochs cleanly.
 pub(crate) fn drain_door_events_at(
     state: &mut TuiState,
     door: &mut dyn DoorController,
@@ -737,11 +745,6 @@ pub(crate) fn drain_door_events_at(
     let mut door_lifecycle_changed = false;
     while let Some(ev) = door.poll_event() {
         match ev {
-            DoorEvent::Opened(view) => {
-                state.active_door = Some(view);
-                state.sync_all_panel_selections();
-                door_lifecycle_changed = true;
-            }
             DoorEvent::Updated(view) => {
                 let door_id_hex = view.window_id_hex.clone();
                 let pen_slug = view.pen_slug.clone();

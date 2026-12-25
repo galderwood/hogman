@@ -67,12 +67,11 @@ fn resolve_list_pen_target(
 }
 
 /// Infers [`PublishShareTarget`] from positional `<target>` plus optional `--game`,
-/// `--default-port`, `--allow-dir-listing`, `--download-only`, and `--trusted-site`.
+/// `--default-port`, `--download-only`, and `--trusted-site`.
 pub(crate) fn infer_publish_target(
     raw_target: &str,
     game: Option<CliGameProto>,
     default_port: Option<u16>,
-    allow_dir_listing: bool,
     download_only: bool,
     trusted_site: bool,
 ) -> anyhow::Result<PublishShareTarget> {
@@ -85,9 +84,6 @@ pub(crate) fn infer_publish_target(
     }
 
     if let Some(proto) = game {
-        if allow_dir_listing {
-            bail!("--allow-dir-listing is only valid for folder shares");
-        }
         if download_only {
             bail!("--download-only is only valid for folder shares");
         }
@@ -107,9 +103,6 @@ pub(crate) fn infer_publish_target(
 
     let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") {
-        if allow_dir_listing {
-            bail!("--allow-dir-listing is only valid for folder shares");
-        }
         if download_only {
             bail!("--download-only is only valid for folder shares");
         }
@@ -127,9 +120,6 @@ pub(crate) fn infer_publish_target(
 
     // Bare `host:port` web target (e.g. `127.0.0.1:2283`, `[::1]:8080`, `localhost:3000`).
     if is_bare_host_port(trimmed) {
-        if allow_dir_listing {
-            bail!("--allow-dir-listing is only valid for folder shares");
-        }
         if download_only {
             bail!("--download-only is only valid for folder shares");
         }
@@ -155,7 +145,6 @@ pub(crate) fn infer_publish_target(
         || trimmed.starts_with("./")
         || trimmed.starts_with("../")
     {
-        let _ = allow_dir_listing;
         return Ok(PublishShareTarget::Folder {
             root_dir: PathBuf::from(trimmed),
             allow_directory_listing: true,
@@ -203,7 +192,6 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
         &raw_target,
         args.game,
         args.default_port,
-        args.allow_dir_listing,
         args.download_only,
         args.trusted_site,
     )?;

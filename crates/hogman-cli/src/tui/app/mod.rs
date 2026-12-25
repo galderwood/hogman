@@ -36,7 +36,9 @@ use super::osc8::{Osc8Link, emit_osc8_links};
 use super::osc52::{ClipboardStrategy, copy_to_clipboard};
 use super::render::{RenderOutput, render_with_output};
 use super::sanitize::{format_safe_error, sanitize_single_line};
-use super::state::{ActiveDoorView, LogLevel, TuiSnapshot, TuiState, load_tui_snapshot};
+use super::state::{
+    ActiveDoorView, LogLevel, TuiSnapshot, TuiState, load_tui_snapshot_with_legacy_probe,
+};
 use super::theme::Theme;
 use super::tracing_sink::{
     TUI_LOG_CHANNEL_CAPACITY, activate_tui_tracing_sink, deactivate_tui_tracing_sink,
@@ -76,7 +78,6 @@ const APPROVALS_BACKSTOP_INTERVAL: Duration = Duration::from_secs(60);
 /// Asynchronous event emitted by a live [`DoorController`] implementation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DoorEvent {
-    Opened(ActiveDoorView),
     Updated(ActiveDoorView),
     Log(LogLevel, String),
     Closed(String),
@@ -501,10 +502,11 @@ pub(crate) async fn run_terminal_with_door(
         config: ctx.config.clone(),
     };
 
-    let initial_snapshot = load_tui_snapshot(
+    let initial_snapshot = load_tui_snapshot_with_legacy_probe(
         &cmd_ctx.state_dir,
         cmd_ctx.using_default_state_dir,
         &cmd_ctx.config,
+        true,
     )
     .await;
     let mut state = TuiState::new(pen, initial_snapshot);
@@ -591,7 +593,10 @@ pub(crate) async fn run_terminal_with_door(
             }
             refresh_task = Some((
                 snapshot_epoch,
-                spawn_local_snapshot_refresh(cmd_ctx.clone()),
+                spawn_local_snapshot_refresh(
+                    cmd_ctx.clone(),
+                    state.snapshot.services.legacy_hostd.is_some(),
+                ),
             ));
             approvals_epoch = approvals_epoch.wrapping_add(1);
             if let Some(old_approvals) = approvals_task.take() {
@@ -737,7 +742,10 @@ pub(crate) async fn run_terminal_with_door(
                             }
                             refresh_task = Some((
                                 snapshot_epoch,
-                                spawn_local_snapshot_refresh(cmd_ctx.clone()),
+                                spawn_local_snapshot_refresh(
+                    cmd_ctx.clone(),
+                    state.snapshot.services.legacy_hostd.is_some(),
+                ),
                             ));
                         }
                         if outcome.bump_approvals_epoch {
@@ -777,7 +785,10 @@ pub(crate) async fn run_terminal_with_door(
                         }
                         refresh_task = Some((
                             snapshot_epoch,
-                            spawn_local_snapshot_refresh(cmd_ctx.clone()),
+                            spawn_local_snapshot_refresh(
+                    cmd_ctx.clone(),
+                    state.snapshot.services.legacy_hostd.is_some(),
+                ),
                         ));
                     }
                 }
@@ -820,7 +831,10 @@ pub(crate) async fn run_terminal_with_door(
                 if refresh_task.is_none() {
                     refresh_task = Some((
                         snapshot_epoch,
-                        spawn_local_snapshot_refresh(cmd_ctx.clone()),
+                        spawn_local_snapshot_refresh(
+                    cmd_ctx.clone(),
+                    state.snapshot.services.legacy_hostd.is_some(),
+                ),
                     ));
                 }
             }
@@ -872,7 +886,10 @@ pub(crate) async fn run_terminal_with_door(
                     }
                     refresh_task = Some((
                         snapshot_epoch,
-                        spawn_local_snapshot_refresh(cmd_ctx.clone()),
+                        spawn_local_snapshot_refresh(
+                    cmd_ctx.clone(),
+                    state.snapshot.services.legacy_hostd.is_some(),
+                ),
                     ));
                     approvals_epoch = approvals_epoch.wrapping_add(1);
                     if let Some(old_approvals) = approvals_task.take() {

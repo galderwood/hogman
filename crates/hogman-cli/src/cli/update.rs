@@ -443,7 +443,6 @@ fn restart_updated_services_with_env_and_timeout<R: CommandRunner + 'static>(
                             &ServiceInstallRequest {
                                 kind: ServiceKind::Daemon,
                                 binary_path: bin_path,
-                                hostd_config: None,
                             },
                         )?;
                         if let ServiceInstallOutcome::Installed {

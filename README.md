@@ -14,11 +14,13 @@ Install the signed `hogman` binary without `sudo` or UAC:
 curl -fsSL https://hogman.network/install.sh | sh
 ```
 
-**Windows (PowerShell):**
+**Windows (PowerShell — CLI preview):**
 
 ```powershell
 irm https://hogman.network/install.ps1 | iex
 ```
+
+Windows support is currently a CLI preview (macOS and Linux support the full unified daemon, browser extension proxy, and hosting stack).
 
 The installer checks the release's Ed25519 signature (plus the dedicated promotion signature on `latest`) and the binary's SHA-256 before installing. When the installer script is fetched from the GitHub release itself, verify it independently first (`gh attestation verify install.sh -R galderwood/hogman`, or compare its SHA-256 against the signed `hogman-SHA256SUMS`). After install, `hogman update` enforces dual Ed25519 + ML-DSA-87 signatures, promotion attestations, and anti-rollback serials.
 
@@ -37,7 +39,7 @@ hogman init --handle alice
 hogman share notes http://127.0.0.1:8080
 
 # 3. Open a PO Box door to add a new member or another device
-hogman open                        # prints an hgd1.<id>.<pin>.<secret> door key (default 10m; --for 24h or --for 7d)
+hogman open                        # prints an hgd1.<id>.<pin>.<secret> door key (default 1h; --for 24h or --for 7d)
 hogman knock hgd1.<...>            # on the joining device; compare the 6-digit code out-of-band
 hogman approve                     # on the owner device; confirm the 6-digit code to admit the device
 hogman close                       # optional: close an open door early
@@ -48,7 +50,7 @@ hogman shout "dinner at 6"         # GMK-encrypted #pen shout (--pin for pen own
 hogman inbox                       # sync and display messages (read-secret <id> --out <path> [--force])
 ```
 
-Default `hogman init` requires no `sudo` and prints your 24-word recovery phrase once with no typed confirmation prompt (if `hostd.json` initialization fails, it warns and skips `hogman-hostd` service installation). Note that `hogman init --json` emits `recovery_phrase` on stdout, so avoid piping it to logs or shared terminals. On default installs, the owner key and `hogman-hostd` share one machine and user (so compromising `hostd` compromises the owner key); for separate cold-owner setups, use `hogman init --client-only`, a dedicated server, and `hogman open` / `hogman knock` / `hogman approve` (or `hogman device add`). Always compare the 6-digit verification code over a channel outside Hogman (in person, phone call, or chat).
+Default `hogman init` requires no `sudo` and prints your 24-word recovery phrase once with no typed confirmation prompt. Note that `hogman init --json` emits `recovery_phrase` on stdout, so avoid piping it to logs or shared terminals. On default installs, the owner key and embedded hosting share one machine and user (so compromising the local daemon compromises the owner key); for separate cold-owner setups, use `hogman init --client-only`, a dedicated server running `hogman hostd`, and `hogman open` / `hogman knock` / `hogman approve` (or `hogman device add`). Always compare the 6-digit verification code over a channel outside Hogman (in person, phone call, or chat).
 
 Install the Hogman browser extension ([browser-ext/README.md](browser-ext/README.md)) to open `https://notes--myfarm.p.hogpen.network/` in Chrome or Firefox alongside any OS VPN, and run `hogman vt100` whenever you want the live pen console.
 

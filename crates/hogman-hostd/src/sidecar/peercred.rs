@@ -27,26 +27,10 @@ pub const SHARED_GID_DIR_MODE: u32 = 0o750;
 /// Optional shared-GID Unix socket file mode (`rw-rw----`).
 pub const SHARED_GID_SOCK_MODE: u32 = 0o660;
 
-/// Platform-exact `O_NONBLOCK` flag value for Unix `OpenOptionsExt::custom_flags`.
+/// Platform-exact `O_NONBLOCK`, `O_NOFOLLOW`, and `O_DIRECTORY` flag values re-exported
+/// from [`hogman_acme::storage`].
 #[cfg(unix)]
-#[inline]
-pub const fn unix_o_nonblock() -> i32 {
-    libc::O_NONBLOCK
-}
-
-/// Platform-exact `O_NOFOLLOW` flag value for Unix `OpenOptionsExt::custom_flags`.
-#[cfg(unix)]
-#[inline]
-pub const fn unix_o_nofollow() -> i32 {
-    libc::O_NOFOLLOW
-}
-
-/// Platform-exact `O_DIRECTORY` flag value for Unix `OpenOptionsExt::custom_flags`.
-#[cfg(unix)]
-#[inline]
-pub const fn unix_o_directory() -> i32 {
-    libc::O_DIRECTORY
-}
+pub use hogman_acme::storage::{unix_o_directory, unix_o_nofollow, unix_o_nonblock};
 
 /// Filesystem permission mode for the sealed sidecar <-> bridge Unix socket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

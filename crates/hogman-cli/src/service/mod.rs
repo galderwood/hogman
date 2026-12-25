@@ -116,10 +116,25 @@ pub struct CmdOutput {
     pub stderr: String,
 }
 
+/// Default maximum wall-clock wait for macOS `launchctl bootout` async process exit (`5s`).
+pub const DEFAULT_LAUNCHD_BOOTOUT_WAIT: Duration = Duration::from_secs(5);
+
+/// Default poll interval while confirming macOS `launchctl bootout` exit (`200ms`).
+pub const DEFAULT_LAUNCHD_BOOTOUT_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
 /// Injectable command executor so unit tests exercise every platform manager without
 /// invoking live `launchctl`, `systemctl`, `schtasks.exe`, or `reg.exe`.
 pub trait CommandRunner: Send + Sync {
     fn run(&self, program: &str, args: &[String]) -> io::Result<CmdOutput>;
+
+    /// Maximum wait and poll interval after `launchctl bootout` while confirming legacy
+    /// `network.hogman.hostd` has exited (`5s` at `200ms` in production).
+    fn bootout_poll_budget(&self) -> (Duration, Duration) {
+        (
+            DEFAULT_LAUNCHD_BOOTOUT_WAIT,
+            DEFAULT_LAUNCHD_BOOTOUT_POLL_INTERVAL,
+        )
+    }
 }
 
 /// Default hard wall-clock deadline for service-manager subprocesses (`launchctl`, `systemctl`,
@@ -1398,17 +1413,32 @@ fn verify_legacy_hostd_stopped(
 ) -> anyhow::Result<()> {
     match env.platform {
         ServicePlatform::Launchd => {
-            let post = launchd::status(env, runner, ServiceKind::Hostd).context(
-                "failed re-checking legacy LaunchAgent status after uninstall; refusing to assume hogman-hostd exited",
-            )?;
-            if post.running {
-                let pid_suffix = post.pid.map(|p| format!(" (pid {p})")).unwrap_or_default();
-                bail!(
-                    "legacy LaunchAgent {} is still running{pid_suffix} after uninstall; stop it before starting unified hogman daemon to avoid duplicate NodeId collisions",
-                    post.label
-                );
+            let (max_wait, poll_interval) = runner.bootout_poll_budget();
+            let deadline = Instant::now() + max_wait;
+            loop {
+                let post = launchd::status(env, runner, ServiceKind::Hostd).context(
+                    "failed re-checking legacy LaunchAgent status after uninstall; refusing to assume hogman-hostd exited",
+                )?;
+                if !post.running {
+                    return Ok(());
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    let pid_suffix = post.pid.map(|p| format!(" (pid {p})")).unwrap_or_default();
+                    bail!(
+                        "legacy LaunchAgent {} is still running{pid_suffix} after uninstall; stop it before starting unified hogman daemon to avoid duplicate NodeId collisions",
+                        post.label
+                    );
+                }
+                let sleep_for = if poll_interval.is_zero() {
+                    Duration::ZERO
+                } else {
+                    poll_interval.min(deadline.saturating_duration_since(now))
+                };
+                if !sleep_for.is_zero() {
+                    std::thread::sleep(sleep_for);
+                }
             }
-            Ok(())
         }
         ServicePlatform::Systemd => {
             systemd::verify_stopped(env, runner, ServiceKind::Hostd, was_running)

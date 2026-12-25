@@ -93,10 +93,18 @@ pub const DEFAULT_METADATA_DOWNLOAD_BUDGET: Duration = Duration::from_secs(60);
 /// Default overall wall-clock budget per release binary download across all attempts (`300s`).
 pub const DEFAULT_ASSET_DOWNLOAD_BUDGET: Duration = Duration::from_secs(300);
 
+/// Default minimum sustained download throughput (`64 KiB/s`) before a stalled binary stream is
+/// aborted and retried on a fresh TCP/TLS connection.
+pub const DEFAULT_MIN_DOWNLOAD_SPEED_BPS: u64 = 64 * 1024;
+
+/// Default sustained low-speed measurement window (`10s`) before aborting a stalled binary stream.
+pub const DEFAULT_LOW_SPEED_WINDOW: Duration = Duration::from_secs(10);
+
 /// Maximum single retry backoff delay cap.
 const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(10);
 
-/// Bounded retry and overall wall-clock budget policy for `hogman update` HTTP downloads.
+/// Bounded retry, low-speed stall detection, and overall wall-clock budget policy for
+/// `hogman update` HTTP downloads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DownloadRetryPolicy {
     /// Maximum total attempts per metadata or binary asset download (clamped to `>= 1`).
@@ -107,6 +115,12 @@ pub struct DownloadRetryPolicy {
     pub metadata_budget: Duration,
     /// Overall wall-clock budget across all attempts for a binary asset download.
     pub asset_budget: Duration,
+    /// Minimum sustained throughput (bytes/sec) required over [`Self::low_speed_window`] before
+    /// treating a binary download stream as stalled and retrying on a fresh connection.
+    /// Set to `0` (or [`Self::low_speed_window`] to [`Duration::ZERO`]) to disable.
+    pub min_speed_bytes_per_sec: u64,
+    /// Sustained low-speed measurement window before aborting a stalled binary stream.
+    pub low_speed_window: Duration,
 }
 
 impl Default for DownloadRetryPolicy {
@@ -116,6 +130,8 @@ impl Default for DownloadRetryPolicy {
             initial_backoff: DEFAULT_DOWNLOAD_INITIAL_BACKOFF,
             metadata_budget: DEFAULT_METADATA_DOWNLOAD_BUDGET,
             asset_budget: DEFAULT_ASSET_DOWNLOAD_BUDGET,
+            min_speed_bytes_per_sec: DEFAULT_MIN_DOWNLOAD_SPEED_BPS,
+            low_speed_window: DEFAULT_LOW_SPEED_WINDOW,
         }
     }
 }
@@ -285,6 +301,14 @@ pub fn build_update_http_client_with_proxy(
     base_url: &Url,
     proxy: Option<&Url>,
 ) -> anyhow::Result<reqwest::Client> {
+    build_update_http_client_with_options(base_url, proxy, false)
+}
+
+fn build_update_http_client_with_options(
+    base_url: &Url,
+    proxy: Option<&Url>,
+    disable_connection_pool: bool,
+) -> anyhow::Result<reqwest::Client> {
     validate_releases_base_url(base_url)?;
     let base_host = base_url
         .host_str()
@@ -313,11 +337,15 @@ pub fn build_update_http_client_with_proxy(
         }
     });
 
-    let builder = reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .redirect(policy)
         .connect_timeout(Duration::from_secs(15))
         .read_timeout(Duration::from_secs(30))
+        .http2_adaptive_window(true)
         .user_agent(format!("hogman/{}", crate::CRATE_VERSION));
+    if disable_connection_pool {
+        builder = builder.pool_max_idle_per_host(0);
+    }
     let builder = crate::config::apply_proxy_for_upstream(builder, base_url, proxy)?;
     builder
         .build()
@@ -449,8 +477,11 @@ async fn fetch_bounded_bytes_once(
     Ok(buf)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn fetch_bounded_bytes(
     client: &reqwest::Client,
+    base_url: &Url,
+    proxy: Option<&Url>,
     url: &Url,
     max_bytes: usize,
     label: &str,
@@ -464,7 +495,13 @@ async fn fetch_bounded_bytes(
     let res = tokio::time::timeout(budget, async {
         let mut attempt = 1usize;
         loop {
-            match fetch_bounded_bytes_once(client, url, max_bytes, label).await {
+            let fresh_client = if attempt > 1 {
+                Some(build_update_http_client_with_options(base_url, proxy, true)?)
+            } else {
+                None
+            };
+            let attempt_client = fresh_client.as_ref().unwrap_or(client);
+            match fetch_bounded_bytes_once(attempt_client, url, max_bytes, label).await {
                 Ok(bytes) => return Ok(bytes),
                 Err(AttemptError::Fatal(err)) => return Err(err),
                 Err(AttemptError::Retryable(err)) => {
@@ -512,6 +549,7 @@ async fn fetch_bounded_bytes(
 async fn fetch_and_verify_manifest(
     client: &reqwest::Client,
     base_url: &Url,
+    proxy: Option<&Url>,
     requested_version: Option<&str>,
     keyring: &ReleaseKeyring,
     promotion_keyring: &PromotionKeyring,
@@ -525,6 +563,8 @@ async fn fetch_and_verify_manifest(
             let latest_url = join_release_url(base_url, "latest/download/latest")?;
             let raw_latest = fetch_bounded_bytes(
                 client,
+                base_url,
+                proxy,
                 &latest_url,
                 MAX_LATEST_MARKER_BYTES,
                 "latest marker",
@@ -555,6 +595,8 @@ async fn fetch_and_verify_manifest(
 
     let manifest_bytes = fetch_bounded_bytes(
         client,
+        base_url,
+        proxy,
         &manifest_url,
         MAX_MANIFEST_BYTES,
         "hogman-SHA256SUMS",
@@ -564,6 +606,8 @@ async fn fetch_and_verify_manifest(
     .await?;
     let ed_sig = fetch_bounded_bytes(
         client,
+        base_url,
+        proxy,
         &ed_sig_url,
         MAX_SIG_BYTES,
         "hogman-SHA256SUMS.sig",
@@ -573,6 +617,8 @@ async fn fetch_and_verify_manifest(
     .await?;
     let pq_env = fetch_bounded_bytes(
         client,
+        base_url,
+        proxy,
         &pq_sig_url,
         MAX_SIG_BYTES,
         "hogman-SHA256SUMS.mldsa87.sig",
@@ -600,6 +646,8 @@ async fn fetch_and_verify_manifest(
 
     let promo_bytes = fetch_bounded_bytes(
         client,
+        base_url,
+        proxy,
         &promo_url,
         MAX_PROMOTION_BYTES,
         "hogman-PROMOTION",
@@ -609,6 +657,8 @@ async fn fetch_and_verify_manifest(
     .await?;
     let promo_ed_sig = fetch_bounded_bytes(
         client,
+        base_url,
+        proxy,
         &promo_ed_url,
         MAX_SIG_BYTES,
         "hogman-PROMOTION.sig",
@@ -618,6 +668,8 @@ async fn fetch_and_verify_manifest(
     .await?;
     let promo_pq_env = fetch_bounded_bytes(
         client,
+        base_url,
+        proxy,
         &promo_pq_url,
         MAX_SIG_BYTES,
         "hogman-PROMOTION.ml-dsa-87.sig",
@@ -731,6 +783,7 @@ pub(super) async fn check_for_update_with_policy(
     let (_tag, verified) = fetch_and_verify_manifest(
         &client,
         &base_url,
+        proxy,
         requested_version,
         keyring,
         promotion_keyring,
@@ -892,6 +945,7 @@ pub(super) async fn apply_update_with_policy(
     let (tag, verified) = fetch_and_verify_manifest(
         &client,
         &base_url,
+        proxy,
         requested_version,
         keyring,
         promotion_keyring,
@@ -934,6 +988,8 @@ pub(super) async fn apply_update_with_policy(
     let asset_url = join_release_url(&base_url, &format!("download/{tag}/{asset_name}"))?;
     let committed_prev_serial = download_verify_and_commit_binary(
         &client,
+        &base_url,
+        proxy,
         &asset_url,
         &expected_sha,
         &verified_target,
@@ -983,6 +1039,7 @@ async fn download_and_stage_binary_once(
     tmp_prefix: &str,
     label: &str,
     version: &str,
+    policy: DownloadRetryPolicy,
     progress: &mut Option<UpdateProgressCallback<'_>>,
 ) -> Result<(StagedBinary, u64), AttemptError> {
     let mut resp = client.get(asset_url.clone()).send().await.map_err(|err| {
@@ -1043,11 +1100,51 @@ async fn download_and_stage_binary_once(
     let mut total_written: u64 = 0;
     let mut last_emit_at = Instant::now();
     let mut last_emit_bytes: u64 = 0;
-    while let Some(chunk) = resp.chunk().await.map_err(|err| {
-        classify_reqwest_error(err, || {
-            format!("error streaming {label} release binary download")
-        })
-    })? {
+    let stall_check = if policy.min_speed_bytes_per_sec > 0 && !policy.low_speed_window.is_zero() {
+        let min_window_bytes = (u128::from(policy.min_speed_bytes_per_sec)
+            .saturating_mul(policy.low_speed_window.as_nanos())
+            / 1_000_000_000)
+            .max(1);
+        Some((policy.low_speed_window, min_window_bytes))
+    } else {
+        None
+    };
+    let mut window_start = Instant::now();
+    let mut window_bytes: u64 = 0;
+    let stalled_err = |bytes: u64, started: Instant| -> AttemptError {
+        let elapsed_ms = started.elapsed().as_millis().max(1);
+        let actual_bps = (u128::from(bytes).saturating_mul(1000) / elapsed_ms) as u64;
+        AttemptError::Retryable(anyhow::anyhow!(
+            "downloading {label} release binary stalled at {actual_bps} B/s over {} (minimum {} B/s)",
+            format_timeout_duration(policy.low_speed_window),
+            policy.min_speed_bytes_per_sec,
+        ))
+    };
+
+    loop {
+        let next_chunk = if let Some((window, _)) = stall_check {
+            let remaining = window.saturating_sub(window_start.elapsed());
+            if remaining.is_zero() {
+                return Err(stalled_err(window_bytes, window_start));
+            }
+            match tokio::time::timeout(remaining, resp.chunk()).await {
+                Ok(res) => res.map_err(|err| {
+                    classify_reqwest_error(err, || {
+                        format!("error streaming {label} release binary download")
+                    })
+                })?,
+                Err(_elapsed) => return Err(stalled_err(window_bytes, window_start)),
+            }
+        } else {
+            resp.chunk().await.map_err(|err| {
+                classify_reqwest_error(err, || {
+                    format!("error streaming {label} release binary download")
+                })
+            })?
+        };
+        let Some(chunk) = next_chunk else {
+            break;
+        };
         if chunk.is_empty() {
             continue;
         }
@@ -1064,6 +1161,15 @@ async fn download_and_stage_binary_once(
         hasher.update(&chunk);
         file.write_all(&chunk)
             .map_err(|err| AttemptError::Fatal(err.into()))?;
+        if let Some((window, min_window_bytes)) = stall_check {
+            window_bytes = window_bytes.saturating_add(chunk.len() as u64);
+            if u128::from(window_bytes) >= min_window_bytes {
+                window_start = Instant::now();
+                window_bytes = 0;
+            } else if window_start.elapsed() >= window {
+                return Err(stalled_err(window_bytes, window_start));
+            }
+        }
         if last_emit_bytes == 0
             || last_emit_at.elapsed() >= DOWNLOAD_PROGRESS_MIN_INTERVAL
             || total_written.saturating_sub(last_emit_bytes) >= DOWNLOAD_PROGRESS_MIN_BYTES
@@ -1113,6 +1219,8 @@ async fn download_and_stage_binary_once(
 #[allow(clippy::too_many_arguments)]
 async fn download_and_stage_binary(
     client: &reqwest::Client,
+    base_url: &Url,
+    proxy: Option<&Url>,
     asset_url: &Url,
     expected_sha256: &[u8; 32],
     target_path: &Path,
@@ -1140,8 +1248,14 @@ async fn download_and_stage_binary(
     let res = tokio::time::timeout(budget, async {
         let mut attempt = 1usize;
         loop {
+            let fresh_client = if attempt > 1 {
+                Some(build_update_http_client_with_options(base_url, proxy, true)?)
+            } else {
+                None
+            };
+            let attempt_client = fresh_client.as_ref().unwrap_or(client);
             match download_and_stage_binary_once(
-                client,
+                attempt_client,
                 asset_url,
                 expected_sha256,
                 target_path,
@@ -1149,6 +1263,7 @@ async fn download_and_stage_binary(
                 tmp_prefix,
                 label,
                 version,
+                policy,
                 progress,
             )
             .await
@@ -1282,6 +1397,8 @@ fn commit_staged_binary(
 #[allow(clippy::too_many_arguments)]
 async fn download_verify_and_commit_binary(
     client: &reqwest::Client,
+    base_url: &Url,
+    proxy: Option<&Url>,
     asset_url: &Url,
     expected_sha256: &[u8; 32],
     verified_target: &Path,
@@ -1303,6 +1420,8 @@ async fn download_verify_and_commit_binary(
 
     let staged_cli = download_and_stage_binary(
         client,
+        base_url,
+        proxy,
         asset_url,
         expected_sha256,
         verified_target,

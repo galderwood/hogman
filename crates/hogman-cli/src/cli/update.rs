@@ -809,6 +809,10 @@ mod tests {
     }
 
     impl CommandRunner for FakeRunner {
+        fn bootout_poll_budget(&self) -> (Duration, Duration) {
+            (Duration::ZERO, Duration::ZERO)
+        }
+
         fn run(&self, program: &str, args: &[String]) -> std::io::Result<CmdOutput> {
             self.calls
                 .lock()

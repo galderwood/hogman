@@ -21,6 +21,7 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(unix)]
 use std::fmt;
 #[cfg(unix)]
 use std::io;
@@ -30,6 +31,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
 
+#[cfg(any(unix, test))]
 use anyhow::bail;
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
@@ -45,22 +47,26 @@ use tokio_util::sync::CancellationToken;
 #[cfg(unix)]
 use tracing::{debug, info, warn};
 
+#[cfg(any(unix, test))]
 use hogman_dag::{AuthorityState, Ed25519PublicKey, GroupId};
 #[cfg(unix)]
 use hogman_net::transport::{PeerEndpointAddr, PenTransport};
 
+use crate::game_client::GameProtocol;
+#[cfg(any(unix, test))]
+use crate::game_client::verify_game_host_active;
 #[cfg(unix)]
 use crate::game_client::{
     DEFAULT_HOST_ACTIVITY_CHECK_INTERVAL, DEFAULT_UDP_CLIENT_IDLE_TIMEOUT, GameClientTunnel,
     GameTunnelConfig, LiveHostActivityMonitor,
 };
-use crate::game_client::{GameProtocol, verify_game_host_active};
 #[cfg(unix)]
 use crate::native_host::{
     NativeHostError, bind_hardened_unix_listener, verify_unix_socket_ownership,
 };
 #[cfg(unix)]
 use crate::state::validate_control_plane_url;
+#[cfg(any(unix, test))]
 use crate::state::{ClientStore, PenClientRecord, PenLifecycleStatus};
 
 #[cfg(unix)]
@@ -199,6 +205,7 @@ pub struct GameConnectIpcNotice {
 }
 
 /// Parsed and strictly validated [`GameConnectIpcRequest`].
+#[cfg(any(unix, test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ValidatedGameConnectRequest {
     pub group_id: GroupId,
@@ -214,6 +221,7 @@ pub(crate) struct ValidatedGameConnectRequest {
 
 /// Validates a game share FQDN as a strict ASCII hostname (`1..=253` bytes, RFC 1035 labels)
 /// and returns its canonical lowercase form.
+#[cfg(any(unix, test))]
 pub(crate) fn validate_share_fqdn(raw: &str) -> Result<String, String> {
     if raw.is_empty() {
         return Err("share_fqdn must not be empty".to_owned());
@@ -247,6 +255,7 @@ pub(crate) fn validate_share_fqdn(raw: &str) -> Result<String, String> {
 
 /// Strictly parses and validates a [`GameConnectIpcRequest`] on the daemon side without
 /// trusting any client assertion.
+#[cfg(any(unix, test))]
 pub(crate) fn validate_game_connect_request(
     req: GameConnectIpcRequest,
 ) -> Result<ValidatedGameConnectRequest, String> {
@@ -294,6 +303,7 @@ pub(crate) fn validate_game_connect_request(
 /// Loads and cryptographically verifies the pen's Genesis-pinned Layer-0 [`AuthorityState`]
 /// by `group_id`, rejecting Quarantined, PendingDelete, Frozen, or unknown pens and enforcing
 /// `state.is_host_active(host_pubkey)` fail-closed before dialing `ALPN_GAME`.
+#[cfg(any(unix, test))]
 pub(crate) fn verify_pen_game_host_by_group_id(
     store: &mut ClientStore,
     group_id: &GroupId,

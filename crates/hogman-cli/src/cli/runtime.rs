@@ -22,11 +22,10 @@ use hogman_net::transport::PeerEndpointAddr;
 use crate::browser_setup::BrowserSetupEnv;
 use crate::config::resolve_effective_pen_arg;
 use crate::daemon::{
-    DaemonConfig, DaemonLockGuard, DaemonRuntime, RotatingDaemonLog, default_game_socket_path,
-    is_daemon_lock_held,
+    DaemonConfig, DaemonLockGuard, DaemonRuntime, RotatingDaemonLog, is_daemon_lock_held,
 };
 #[cfg(unix)]
-use crate::daemon::{GameConnectIpcRequest, connect_game_via_daemon_ipc};
+use crate::daemon::{GameConnectIpcRequest, connect_game_via_daemon_ipc, default_game_socket_path};
 use crate::doctor::{
     DoctorConfig, OwnedPenKeyInfo, backup_and_reset_state_dir, discover_local_owned_pens,
     plan_state_dir_backup, run_doctor,

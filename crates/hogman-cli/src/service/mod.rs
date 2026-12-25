@@ -1210,6 +1210,12 @@ pub fn retire_legacy_user_hostd(
     }
 
     let uninstall = uninstall_service(env, runner, ServiceKind::Hostd)?;
+
+    // B1 (S6/I-151): always re-query the service manager after uninstall and fail closed if the
+    // legacy per-user hogman-hostd process is still running (e.g. launchctl bootout or systemctl
+    // disable --now failed).
+    verify_legacy_hostd_stopped(env, runner, hostd_was_running)?;
+
     let mut removed_paths = Vec::new();
     match env.platform {
         ServicePlatform::Launchd => {
@@ -1249,6 +1255,319 @@ pub fn retire_legacy_user_hostd(
         removed_paths,
         warnings: uninstall.warnings,
     })
+}
+
+fn verify_legacy_hostd_stopped(
+    env: &ServiceEnv,
+    runner: &dyn CommandRunner,
+    was_running: bool,
+) -> anyhow::Result<()> {
+    match env.platform {
+        ServicePlatform::Launchd => {
+            let post = launchd::status(env, runner, ServiceKind::Hostd).context(
+                "failed re-checking legacy LaunchAgent status after uninstall; refusing to assume hogman-hostd exited",
+            )?;
+            if post.running {
+                let pid_suffix = post.pid.map(|p| format!(" (pid {p})")).unwrap_or_default();
+                bail!(
+                    "legacy LaunchAgent {} is still running{pid_suffix} after uninstall; stop it before starting unified hogman daemon to avoid duplicate NodeId collisions",
+                    post.label
+                );
+            }
+            Ok(())
+        }
+        ServicePlatform::Systemd => {
+            systemd::verify_stopped(env, runner, ServiceKind::Hostd, was_running)
+        }
+        ServicePlatform::Windows => {
+            let post = windows::status(env, runner, ServiceKind::Hostd).context(
+                "failed re-checking legacy Scheduled Task status after uninstall; refusing to assume hogman-hostd exited",
+            )?;
+            if post.running {
+                bail!(
+                    "legacy Scheduled Task {} is still running after uninstall; stop it before starting unified hogman daemon to avoid duplicate NodeId collisions",
+                    post.label
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+const MAX_LEGACY_HOSTD_PID_FILE_BYTES: usize = 64;
+
+/// Fail-closed pre-activation guard (`B1`/`S6`/`I-151`): inspects legacy `<state_dir>/hostd.json`
+/// (plus any custom `hostd_config_path` recorded in `ClientStore`) and refuses to activate pen
+/// endpoints if the configured or default legacy `pid_file` names a live process or holds an
+/// active PID flock.
+///
+/// Protects against hand-started or unretired standalone `hogman-hostd` processes sharing the
+/// same `sk_transport` (`NodeId`) as unified `hogman daemon`.
+pub fn ensure_no_live_legacy_hostd(state_dir: &Path) -> anyhow::Result<()> {
+    let mut config_paths = vec![state_dir.join("hostd.json")];
+    if let Ok(store) = crate::state::ClientStore::open_readonly(state_dir.to_path_buf()) {
+        for rec in store.list_pens() {
+            if let Some(ref cfg_path) = rec.hostd_config_path
+                && !config_paths.iter().any(|p| p == cfg_path)
+            {
+                config_paths.push(cfg_path.clone());
+            }
+        }
+    }
+
+    for hostd_json in config_paths {
+        let Some(raw) = crate::state::read_regular_file_owner_nofollow_bounded_optional(
+            &hostd_json,
+            MAX_LEGACY_HOSTD_JSON_BYTES,
+        )?
+        else {
+            continue;
+        };
+        let doc: serde_json::Value = serde_json::from_slice(&raw).with_context(|| {
+            format!(
+                "failed parsing legacy hostd config {} while checking for a live legacy hogman-hostd",
+                hostd_json.display()
+            )
+        })?;
+        let pid_path = resolve_legacy_hostd_pid_path(state_dir, &hostd_json, &doc);
+        if let Some(pid_path) = pid_path {
+            check_legacy_pid_file_not_live(&hostd_json, &pid_path)?;
+        }
+    }
+    Ok(())
+}
+
+fn resolve_legacy_hostd_pid_path(
+    state_dir: &Path,
+    hostd_json: &Path,
+    doc: &serde_json::Value,
+) -> Option<PathBuf> {
+    if let Some(raw_pid) = doc.get("pid_file").and_then(serde_json::Value::as_str)
+        && !raw_pid.trim().is_empty()
+    {
+        let p = PathBuf::from(raw_pid);
+        return Some(if p.is_relative() {
+            hostd_json.parent().map(|dir| dir.join(&p)).unwrap_or(p)
+        } else {
+            p
+        });
+    }
+    if let Some(raw_shares) = doc.get("shares_file").and_then(serde_json::Value::as_str)
+        && !raw_shares.trim().is_empty()
+    {
+        let sf = PathBuf::from(raw_shares);
+        let sf = if sf.is_relative() {
+            hostd_json.parent().map(|dir| dir.join(&sf)).unwrap_or(sf)
+        } else {
+            sf
+        };
+        if let Some(dir) = sf.parent() {
+            return Some(dir.join("hostd.pid"));
+        }
+    }
+    if let Some(gid_hex) = doc.get("group_id").and_then(serde_json::Value::as_str)
+        && let Ok(gid) = GroupId::from_hex(gid_hex)
+    {
+        return Some(state_dir.join("pens").join(gid.to_hex()).join("hostd.pid"));
+    }
+    None
+}
+
+fn check_legacy_pid_file_not_live(hostd_json: &Path, pid_path: &Path) -> anyhow::Result<()> {
+    let Some(raw_bytes) = crate::state::read_regular_file_owner_nofollow_bounded_optional(
+        pid_path,
+        MAX_LEGACY_HOSTD_PID_FILE_BYTES,
+    )?
+    else {
+        return Ok(());
+    };
+    let raw = std::str::from_utf8(&raw_bytes).with_context(|| {
+        format!(
+            "legacy hostd pid_file {} (from {}) contains invalid UTF-8",
+            pid_path.display(),
+            hostd_json.display()
+        )
+    })?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        bail!(
+            "legacy hostd pid_file {} (from {}) contains invalid PID data; stop legacy hogman-hostd and remove it before starting unified hogman daemon",
+            pid_path.display(),
+            hostd_json.display()
+        );
+    }
+    let pid: u32 = trimmed.parse().with_context(|| {
+        format!(
+            "legacy hostd pid_file {} (from {}) contains unparseable PID",
+            pid_path.display(),
+            hostd_json.display()
+        )
+    })?;
+    if pid == 0 || pid > i32::MAX as u32 {
+        bail!(
+            "legacy hostd pid_file {} (from {}) contains invalid PID {pid}",
+            pid_path.display(),
+            hostd_json.display()
+        );
+    }
+
+    // Prefer the authoritative sibling `<pid_path>.lock` flock written by `hogman-hostd`
+    // (`write_pid_file`):
+    // - If `<pid_path>.lock` exists and is locked (`WouldBlock`): legacy `hogman-hostd` is LIVE.
+    // - If `<pid_path>.lock` exists and is unlocked (`Ok(())`): the previous `hogman-hostd`
+    //   crashed/exited without removing `hostd.pid` (immune to OS PID reuse).
+    // - If `<pid_path>.lock` does not exist (`NotFound`): fall back to OS PID liveness check so
+    //   hand-started or older `hostd` processes writing only `pid_file` are still caught.
+    let lock_path = crate::ops::pid_lock_path(pid_path);
+    match probe_pid_lock_held(&lock_path)? {
+        PidLockProbe::Held => {
+            bail!(
+                "refusing to activate pen endpoints: legacy hogman-hostd is still running (PID {pid}, active lock at {} referenced by {}); stop legacy hogman-hostd before starting unified hogman daemon to avoid duplicate NodeId collisions",
+                lock_path.display(),
+                hostd_json.display()
+            );
+        }
+        PidLockProbe::Unlocked => {
+            return Ok(());
+        }
+        PidLockProbe::Missing => {}
+    }
+
+    if is_pid_alive(pid)? {
+        bail!(
+            "refusing to activate pen endpoints: legacy hostd pid_file {} (from {}) names a live process (PID {pid}); stop legacy hogman-hostd before starting unified hogman daemon to avoid duplicate NodeId collisions",
+            pid_path.display(),
+            hostd_json.display()
+        );
+    }
+    Ok(())
+}
+
+enum PidLockProbe {
+    Held,
+    Unlocked,
+    Missing,
+}
+
+fn probe_pid_lock_held(lock_path: &Path) -> anyhow::Result<PidLockProbe> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        match std::fs::symlink_metadata(lock_path) {
+            Ok(sym) => {
+                if sym.file_type().is_symlink()
+                    || (sym.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                {
+                    bail!(
+                        "refusing to probe symlink/reparse PID lock file {}",
+                        lock_path.display()
+                    );
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(PidLockProbe::Missing),
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(crate::state::unix_o_nofollow() | crate::state::unix_o_nonblock());
+    }
+    let file = match opts.open(lock_path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(PidLockProbe::Missing),
+        Err(err) => {
+            bail!(
+                "failed opening legacy hostd PID lock file {} with O_NOFOLLOW: {err}",
+                lock_path.display()
+            );
+        }
+    };
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        bail!(
+            "legacy hostd PID lock path {} must be a regular file",
+            lock_path.display()
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let expected_uid = crate::peer_uid::current_uid().map_err(|e| anyhow::anyhow!("{e}"))?;
+        if meta.uid() != expected_uid {
+            bail!(
+                "legacy hostd PID lock file {} is owned by UID {}, expected UID {expected_uid}",
+                lock_path.display(),
+                meta.uid()
+            );
+        }
+    }
+    match file.try_lock() {
+        Err(std::fs::TryLockError::WouldBlock) => Ok(PidLockProbe::Held),
+        Ok(()) => {
+            let _ = file.unlock();
+            Ok(PidLockProbe::Unlocked)
+        }
+        Err(std::fs::TryLockError::Error(err)) => {
+            bail!(
+                "failed probing legacy hostd PID lock file {}: {err}",
+                lock_path.display()
+            );
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_pid_alive(pid: u32) -> anyhow::Result<bool> {
+    let status_path = format!("/proc/{pid}/status");
+    match std::fs::read_to_string(&status_path) {
+        Ok(text) => {
+            let is_zombie = text.lines().any(|line| {
+                line.strip_prefix("State:")
+                    .is_some_and(|rest| rest.trim_start().starts_with('Z'))
+            });
+            Ok(!is_zombie)
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => Ok(true),
+        Err(err) => Err(err.into()),
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn is_pid_alive(pid: u32) -> anyhow::Result<bool> {
+    let out = std::process::Command::new("/bin/ps")
+        .args(["-o", "state=", "-p", &pid.to_string()])
+        .stdin(Stdio::null())
+        .output()
+        .context("failed executing /bin/ps to verify legacy hostd PID liveness")?;
+    if !out.status.success() {
+        return Ok(false);
+    }
+    let state = String::from_utf8_lossy(&out.stdout);
+    let trimmed = state.trim();
+    if trimmed.is_empty() || trimmed.starts_with('Z') {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+#[cfg(windows)]
+fn is_pid_alive(pid: u32) -> anyhow::Result<bool> {
+    let out = std::process::Command::new("tasklist.exe")
+        .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+        .stdin(Stdio::null())
+        .output()
+        .context("failed executing tasklist.exe to verify legacy hostd PID liveness")?;
+    if !out.status.success() {
+        return Ok(false);
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    Ok(text.contains(&format!(",\"{pid}\",")))
 }
 
 /// Retires any legacy per-user `ServiceKind::Hostd` FIRST, then installs `ServiceKind::Daemon`,

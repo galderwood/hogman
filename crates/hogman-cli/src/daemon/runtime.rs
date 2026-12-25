@@ -183,6 +183,9 @@ impl DaemonRuntime {
     pub async fn start(config: DaemonConfig) -> anyhow::Result<Self> {
         hogman_net::ensure_crypto_provider();
         let daemon_lock = DaemonLockGuard::acquire(&config.state_dir)?;
+        // B1 (S6/I-151): fail closed BEFORE migrating ACME storage or activating ANY pen
+        // endpoints if legacy hostd.json's pid_file names a live standalone hogman-hostd process.
+        crate::service::ensure_no_live_legacy_hostd(&config.state_dir)?;
         cleanup_retired_admin_files(&config.state_dir);
         super::sync_loop::sweep_expired_door_keys_on_startup(
             &config.state_dir,

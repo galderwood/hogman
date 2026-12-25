@@ -271,14 +271,21 @@ pub(super) fn maybe_auto_setup_daemon_on_share(ctx: &CliContext, offline: bool) 
             }
         }
         Ok(st) if st.installed => {
-            if let Ok(ret) = retire_legacy_user_hostd(&svc_env, &runner)
-                && !ret.removed_paths.is_empty()
-                && !ctx.json
-            {
-                eprintln!(
-                    "Retired legacy per-user hogman-hostd service (removed: {}).",
-                    ret.removed_paths.join(", ")
-                );
+            match retire_legacy_user_hostd(&svc_env, &runner) {
+                Ok(ret) => {
+                    if !ret.removed_paths.is_empty() && !ctx.json {
+                        eprintln!(
+                            "Retired legacy per-user hogman-hostd service (removed: {}).",
+                            ret.removed_paths.join(", ")
+                        );
+                    }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "Warning: could not confirm legacy hogman-hostd stopped ({err}); refusing to auto-start hogman-daemon."
+                    );
+                    return;
+                }
             }
             match start_service(&svc_env, &runner, ServiceKind::Daemon) {
                 Ok(_) => {

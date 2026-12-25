@@ -67,6 +67,9 @@ impl DaemonInner {
         if self.cancel.is_cancelled() {
             return Ok(());
         }
+        // B1 (S6/I-151): also fail closed on later store refreshes if a legacy hostd.json
+        // pid_file still names a live standalone hogman-hostd process.
+        crate::service::ensure_no_live_legacy_hostd(&self.config.state_dir)?;
 
         let disk_pens: Vec<PenSnapshotFromDisk> = {
             let _guard = self.store_lock.lock().await;

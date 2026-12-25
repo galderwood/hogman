@@ -2773,3 +2773,131 @@ async fn e2e_p2_4_shares_watcher_reloads_after_chmod_0600_fixes_0644_file() {
     cancel_be.cancel();
     registry.shutdown().await;
 }
+
+// ============================================================================
+// B1 (S6/I-151): DaemonRuntime::start refuses to activate pen endpoints when
+// legacy hostd.json's pid_file names a live standalone hogman-hostd process.
+// ============================================================================
+
+#[cfg(unix)]
+#[tokio::test]
+async fn e2e_b1_daemon_refuses_to_activate_endpoints_when_legacy_hostd_pid_file_is_live() {
+    let tmp = TempDirGuard::new("b1-live-legacy-hostd-pid");
+    let owner_dir = tmp.path().join("owner");
+    let registry = MockRegistry::start_with_relays(Vec::new()).await;
+    let reg_url = registry.url_str();
+
+    let init = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "init",
+            "--pen",
+            "b1pen",
+            "--apex",
+            TEST_APEX,
+            "--handle",
+            "alice",
+            "--device-name",
+            "box1",
+            "--registry",
+            &reg_url,
+            "--no-service",
+            "--no-browser-setup",
+        ],
+    )
+    .await;
+    let gid = GroupId::from_hex(init["group_id"].as_str().unwrap()).unwrap();
+
+    // Seed legacy <state_dir>/acme, hostd.key, and hostd.json referencing a pid_file.
+    let legacy_acme = owner_dir.join("acme");
+    std::fs::create_dir_all(&legacy_acme).unwrap();
+    std::fs::write(legacy_acme.join("sentinel.txt"), b"untouched").unwrap();
+    let hostd_key = owner_dir.join("hostd.key");
+    std::fs::write(&hostd_key, b"0".repeat(64)).unwrap();
+    let pid_path = owner_dir.join("hostd.pid");
+    let hostd_json = owner_dir.join("hostd.json");
+    std::fs::write(
+        &hostd_json,
+        serde_json::json!({
+            "group_id": gid.to_hex(),
+            "pid_file": pid_path,
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut cfg = DaemonConfig::new(owner_dir.clone());
+    cfg.allow_insecure_http = true;
+    cfg.allow_relay_disabled = true;
+    cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+
+    // Case 1: Live hand-started process PID in hostd.pid (NO .lock file) -> DaemonRuntime::start
+    // MUST refuse before migrating ACME or activating ANY endpoints!
+    let mut child = std::process::Command::new("/bin/sleep")
+        .arg("30")
+        .spawn()
+        .expect("spawn /bin/sleep");
+    let child_pid = child.id();
+    std::fs::write(&pid_path, format!("{child_pid}\n")).unwrap();
+
+    let err = match DaemonRuntime::start(cfg.clone()).await {
+        Ok(_) => {
+            panic!("DaemonRuntime::start must refuse while legacy hostd.pid names a live process")
+        }
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string()
+            .contains("refusing to activate pen endpoints")
+            && err.to_string().contains(&child_pid.to_string()),
+        "unexpected error: {err:#}"
+    );
+    assert!(
+        legacy_acme.join("sentinel.txt").is_file(),
+        "ACME directory must NOT be migrated while legacy hostd is live"
+    );
+    assert!(
+        hostd_json.is_file() && hostd_key.is_file(),
+        "legacy hostd.json and hostd.key must remain untouched on startup refusal"
+    );
+
+    // Stop the hand-started child process.
+    let _ = child.kill();
+    let _ = child.wait();
+
+    // Case 2: Active `hogman_hostd::config::write_pid_file` guard holding `<pid>.lock` ->
+    // DaemonRuntime::start MUST also refuse!
+    let _ = std::fs::remove_file(&pid_path);
+    let pid_guard = hogman_hostd::config::write_pid_file(&pid_path).expect("write_pid_file");
+    let lock_err = match DaemonRuntime::start(cfg.clone()).await {
+        Ok(_) => panic!("DaemonRuntime::start must refuse while hostd.pid.lock is held"),
+        Err(err) => err,
+    };
+    assert!(
+        lock_err.to_string().contains("active lock"),
+        "unexpected flock refusal error: {lock_err:#}"
+    );
+    drop(pid_guard);
+
+    // Case 3: Once legacy hostd exits, DaemonRuntime::start succeeds, activates the pen endpoint,
+    // migrates legacy ACME storage, and finalizes hostd.key/hostd.json cleanup!
+    let daemon = DaemonRuntime::start(cfg)
+        .await
+        .expect("DaemonRuntime::start must succeed once legacy hostd exited");
+    assert!(daemon.pen_proxy_addr(&gid).await.is_some());
+    assert!(
+        owner_dir
+            .join("pens")
+            .join(gid.to_hex())
+            .join("acme")
+            .join("sentinel.txt")
+            .is_file(),
+        "legacy ACME storage should migrate once legacy hostd is stopped"
+    );
+    assert!(!hostd_key.exists() && !hostd_json.exists());
+
+    daemon.shutdown().await;
+    registry.shutdown().await;
+}

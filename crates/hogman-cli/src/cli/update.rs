@@ -458,6 +458,7 @@ fn restart_updated_services_with_env_and_timeout<R: CommandRunner + 'static>(
     // Retire any installed/running legacy per-user hogman-hostd unit before starting/restarting
     // unified hogman-daemon so no obsolete LaunchAgent / systemd --user unit lingers.
     let mut retired_hostd_note = String::new();
+    let mut legacy_hostd_retire_failed = false;
     if has_legacy_hostd {
         let env_clone = svc_env.clone();
         let runner_clone = Arc::clone(&runner);
@@ -485,19 +486,20 @@ fn restart_updated_services_with_env_and_timeout<R: CommandRunner + 'static>(
                 }
             }
             Err(err) => {
+                legacy_hostd_retire_failed = true;
                 results.push(ServiceRestartResult {
                     service: ServiceKind::Hostd.service_name().to_owned(),
                     restarted: false,
                     message: None,
                     warning: Some(format!(
-                        "could not retire legacy hogman-hostd service after update ({err:#}); run `hogman service uninstall --hostd` manually."
+                        "could not confirm legacy hogman-hostd stopped after update ({err:#}); refusing to start {daemon_service_name} — stop hogman-hostd manually and run `{manual_cmd}`."
                     )),
                 });
             }
         }
     }
 
-    if daemon_installed && should_run_daemon {
+    if daemon_installed && should_run_daemon && !legacy_hostd_retire_failed {
         if let Some(cb) = on_restart {
             cb(daemon_service_name);
         }
@@ -745,7 +747,8 @@ mod tests {
     struct FakeRunner {
         calls: Mutex<Vec<(String, Vec<String>)>>,
         daemon_running: bool,
-        hostd_running: bool,
+        hostd_running: std::sync::atomic::AtomicBool,
+        hostd_refuses_stop: bool,
         fail_restart: bool,
     }
 
@@ -754,8 +757,19 @@ mod tests {
             Self {
                 calls: Mutex::new(Vec::new()),
                 daemon_running,
-                hostd_running,
+                hostd_running: std::sync::atomic::AtomicBool::new(hostd_running),
+                hostd_refuses_stop: false,
                 fail_restart,
+            }
+        }
+
+        fn with_hostd_refusing_stop(daemon_running: bool, hostd_running: bool) -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                daemon_running,
+                hostd_running: std::sync::atomic::AtomicBool::new(hostd_running),
+                hostd_refuses_stop: true,
+                fail_restart: false,
             }
         }
 
@@ -774,8 +788,8 @@ mod tests {
             if args.first().map(String::as_str) == Some("print") {
                 let is_daemon = joined.contains("network.hogman.daemon");
                 let is_hostd = joined.contains("network.hogman.hostd");
-                let running =
-                    (is_daemon && self.daemon_running) || (is_hostd && self.hostd_running);
+                let hostd_live = self.hostd_running.load(std::sync::atomic::Ordering::SeqCst);
+                let running = (is_daemon && self.daemon_running) || (is_hostd && hostd_live);
                 return Ok(CmdOutput {
                     success: true,
                     exit_code: Some(0),
@@ -788,11 +802,25 @@ mod tests {
                 });
             }
             if args.first().map(String::as_str) == Some("bootout") {
+                if joined.contains("network.hogman.hostd") && !self.hostd_refuses_stop {
+                    self.hostd_running
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                }
                 return Ok(CmdOutput {
-                    success: true,
-                    exit_code: Some(0),
+                    success: !self.hostd_refuses_stop || !joined.contains("network.hogman.hostd"),
+                    exit_code: Some(
+                        if self.hostd_refuses_stop && joined.contains("network.hogman.hostd") {
+                            5
+                        } else {
+                            0
+                        },
+                    ),
                     stdout: String::new(),
-                    stderr: String::new(),
+                    stderr: if self.hostd_refuses_stop && joined.contains("network.hogman.hostd") {
+                        "Boot-out failed: 5: Input/output error".to_owned()
+                    } else {
+                        String::new()
+                    },
                 });
             }
             if args.first().map(String::as_str) == Some("bootstrap")
@@ -1232,6 +1260,7 @@ mod tests {
     struct HungRunner {
         gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
         block_only_daemon_kickstart: bool,
+        hostd_booted_out: std::sync::atomic::AtomicBool,
     }
 
     struct HungRunnerRelease(Arc<(Mutex<bool>, std::sync::Condvar)>);
@@ -1252,6 +1281,7 @@ mod tests {
                 Arc::new(Self {
                     gate,
                     block_only_daemon_kickstart,
+                    hostd_booted_out: std::sync::atomic::AtomicBool::new(false),
                 }),
                 release,
             )
@@ -1269,7 +1299,31 @@ mod tests {
         fn run(&self, _program: &str, args: &[String]) -> std::io::Result<CmdOutput> {
             let joined = args.join(" ");
             if self.block_only_daemon_kickstart {
+                if args.first().map(String::as_str) == Some("bootout")
+                    && joined.contains("network.hogman.hostd")
+                {
+                    self.hostd_booted_out
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    return Ok(CmdOutput {
+                        success: true,
+                        exit_code: Some(0),
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    });
+                }
                 if args.first().map(String::as_str) == Some("print") {
+                    if joined.contains("network.hogman.hostd")
+                        && self
+                            .hostd_booted_out
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        return Ok(CmdOutput {
+                            success: false,
+                            exit_code: Some(113),
+                            stdout: String::new(),
+                            stderr: "Could not find service".to_owned(),
+                        });
+                    }
                     return Ok(CmdOutput {
                         success: true,
                         exit_code: Some(0),
@@ -1435,6 +1489,43 @@ mod tests {
         assert_eq!(
             pipe_out,
             "Download of hogman interrupted; retrying (attempt 3/3) in 1s...\n"
+        );
+    }
+
+    #[test]
+    fn b1_update_refuses_to_start_daemon_when_legacy_hostd_still_running_after_bootout() {
+        let tmp = TestDir::new("b1-hostd-stuck-running");
+        let env = setup_launchd_env(tmp.path(), true, true);
+        let runner = Arc::new(FakeRunner::with_hostd_refusing_stop(false, true));
+
+        let results = restart_updated_services_with_env(
+            &env,
+            true,
+            false,
+            false,
+            true,
+            true,
+            Arc::clone(&runner),
+            None,
+        );
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].service, "hogman-hostd");
+        assert!(!results[0].restarted);
+        let warn_msg = results[0].warning.as_deref().expect("B1 failure warning");
+        assert!(
+            warn_msg.contains("still running") && warn_msg.contains("refusing to start"),
+            "expected B1 fail-closed warning, got: {warn_msg}"
+        );
+
+        let calls = runner.recorded_calls();
+        assert!(
+            !calls.iter().any(|(_, args)| {
+                matches!(
+                    args.first().map(String::as_str),
+                    Some("kickstart" | "bootstrap")
+                ) && args.iter().any(|a| a.contains("network.hogman.daemon"))
+            }),
+            "daemon MUST NOT be started while legacy hostd is still running: {calls:?}"
         );
     }
 }

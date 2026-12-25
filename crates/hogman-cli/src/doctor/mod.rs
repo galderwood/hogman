@@ -14,8 +14,8 @@ mod tests;
 pub use self::checks::run_doctor;
 pub use self::network::collect_active_pen_relays;
 pub use self::probes::{
-    PrivateRelayObservation, PrivateRelayProbe, SystemPrivateRelayProbe,
-    parse_macos_private_relay_output,
+    PrivateRelayObservation, PrivateRelayProbe, ProbeOutput, SystemPrivateRelayProbe,
+    parse_macos_private_relay_output, parse_macos_private_relay_probe_outputs,
 };
 pub use self::state::{
     OwnedPenKeyInfo, StateResetPlan, backup_and_reset_state_dir, discover_local_owned_pens,

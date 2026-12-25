@@ -38,7 +38,7 @@ use super::sync_reconstruct::{
     reconstruct_verified_state_for_record,
 };
 use super::{
-    load_device_hybrid_kem, load_owner_secret_key, load_owner_secret_key_opt, resolve_pen,
+    load_device_hybrid_kem_opt, load_owner_secret_key, load_owner_secret_key_opt, resolve_pen,
     unix_now_secs,
 };
 
@@ -571,7 +571,19 @@ pub async fn execute_pen_cancel_delete(
     )?;
 
     let mut gmk_restored = false;
-    if !offline && load_device_hybrid_kem(keychain, rec.group_id).is_ok() {
+    let has_device_kem = match load_device_hybrid_kem_opt(keychain, rec.group_id) {
+        Ok(Some(_)) => true,
+        Ok(None) => false,
+        Err(err) => {
+            warn!(
+                pen = %rec.pen_slug,
+                %err,
+                "failed loading device hybrid KEM key after cancel-delete; skipping GMK re-sync"
+            );
+            false
+        }
+    };
+    if !offline && has_device_kem {
         match prepare_pen_sync(
             store,
             keychain,
@@ -580,7 +592,17 @@ pub async fn execute_pen_cancel_delete(
             allow_insecure_http,
         ) {
             Ok(prepared) => match fetch_pen_sync_network_with_owner_fallback(&prepared, || {
-                load_owner_secret_key(keychain, rec.group_id).ok()
+                match load_owner_secret_key_opt(keychain, rec.group_id) {
+                    Ok(sk) => sk,
+                    Err(err) => {
+                        warn!(
+                            pen = %rec.pen_slug,
+                            %err,
+                            "failed loading owner signing key for post-cancel-delete sync fallback"
+                        );
+                        None
+                    }
+                }
             })
             .await
             {
@@ -737,10 +759,18 @@ pub async fn execute_leave_pen(
                                                         }
                                                         .sign(&sk_transport)?;
 
-                                                        let _ = store
+                                                        if let Err(err) = store
                                                             .persist_pending_op_if_pen_exists(
                                                                 &entry,
+                                                            )
+                                                        {
+                                                            warn!(
+                                                                pen = %rec.pen_slug,
+                                                                seq = entry.body.seq,
+                                                                %err,
+                                                                "failed recording pending SelfRevokeDevice op in journal"
                                                             );
+                                                        }
                                                         match client
                                                             .append_entry(
                                                                 &sk_transport,

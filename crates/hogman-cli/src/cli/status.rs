@@ -668,13 +668,23 @@ pub(super) fn run_status(
     default_sock: &Path,
     pen: Option<String>,
 ) -> anyhow::Result<()> {
-    if ctx.state_dir.join("pobox_doors.json").is_file()
-        && let (Ok(store), Ok(keychain)) = (
+    if ctx.state_dir.join("pobox_doors.json").is_file() {
+        match (
             ClientStore::open(ctx.state_dir.clone()),
             crate::state::LocalFileKeychain::open(ctx.state_dir.join("keys")),
-        )
-    {
-        let _ = crate::ops::pobox_door::sweep_expired_doors(&store, &keychain);
+        ) {
+            (Ok(store), Ok(keychain)) => {
+                if let Err(err) = crate::ops::pobox_door::sweep_expired_doors(&store, &keychain) {
+                    tracing::warn!(%err, "failed sweeping expired PO Box doors during status");
+                }
+            }
+            (Err(err), _) => {
+                tracing::warn!(%err, "failed opening ClientStore to sweep expired PO Box doors during status");
+            }
+            (_, Err(err)) => {
+                tracing::warn!(%err, "failed opening LocalFileKeychain to sweep expired PO Box doors during status");
+            }
+        }
     }
     let report = build_status_report(&ctx.state_dir, &ctx.config, default_sock, pen.as_deref())?;
     if ctx.json {

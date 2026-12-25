@@ -182,8 +182,19 @@ impl CertManager {
             }
         }
 
-        // Enforce persisted exponential retry backoff across restarts.
-        let retry_state = self.storage.load_retry_state().unwrap_or_default();
+        // Enforce persisted exponential retry backoff across restarts, failing closed on
+        // symlink/permission/I/O errors and logging loudly if `retry.json` JSON is corrupt (`SE-09`).
+        let retry_state = match self.storage.load_retry_state_checked()? {
+            crate::storage::RetryStateLoad::Loaded(state) => state,
+            crate::storage::RetryStateLoad::CorruptJson(msg) => {
+                warn!(
+                    fqdn = %canonical,
+                    error = %msg,
+                    "ACME retry.json is corrupt; proceeding without persisted backoff state"
+                );
+                crate::RetryStateFile::default()
+            }
+        };
         if let Some(entry) = retry_state.entries.get(canonical)
             && now < entry.next_attempt_unix
         {

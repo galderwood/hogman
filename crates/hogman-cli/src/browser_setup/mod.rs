@@ -367,12 +367,23 @@ fn replace_native_host_binary_with_backup(
     }
 
     if let Err(err) = std::fs::rename(tmp_path, launcher_path) {
-        let _ = std::fs::rename(&backup_path, launcher_path);
+        if let Err(rollback_err) = std::fs::rename(&backup_path, launcher_path) {
+            return Err(err).with_context(|| {
+                format!(
+                    "failed moving staged native-host launcher '{}' into '{}' AND rollback from backup '{}' failed ({rollback_err}); restore '{}' manually",
+                    tmp_path.display(),
+                    launcher_path.display(),
+                    backup_path.display(),
+                    backup_path.display()
+                )
+            });
+        }
         return Err(err).with_context(|| {
             format!(
-                "failed moving staged native-host launcher '{}' into '{}'",
+                "failed moving staged native-host launcher '{}' into '{}' (previous launcher restored from '{}')",
                 tmp_path.display(),
-                launcher_path.display()
+                launcher_path.display(),
+                backup_path.display()
             )
         });
     }
@@ -679,14 +690,23 @@ pub(crate) fn inspect_manifest_file(
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if let Ok(my_uid) = crate::peer_uid::current_uid()
-            && meta.uid() != my_uid
-        {
-            return (
-                true,
-                false,
-                format!("manifest owned by UID {} (expected {my_uid})", meta.uid()),
-            );
+        match crate::peer_uid::current_uid() {
+            Ok(my_uid) => {
+                if meta.uid() != my_uid {
+                    return (
+                        true,
+                        false,
+                        format!("manifest owned by UID {} (expected {my_uid})", meta.uid()),
+                    );
+                }
+            }
+            Err(err) => {
+                return (
+                    true,
+                    false,
+                    format!("cannot verify manifest owner UID: {err}"),
+                );
+            }
         }
     }
 

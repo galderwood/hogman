@@ -175,8 +175,16 @@ pub(super) async fn run_msg(
     note_implicit_pen(ctx, &resolved_pen);
     let rec = resolve_pen(&store, &resolved_pen.pen)?.clone();
     let now_unix = unix_now_secs();
-    let _ = sweep_expired_doors(&store, &keychain);
-    let _ = sweep_expired_sealed_secrets(&store, &rec.group_id, now_unix);
+    if let Err(err) = sweep_expired_doors(&store, &keychain) {
+        tracing::warn!(pen = %rec.pen_slug, %err, "failed sweeping expired PO Box doors before send");
+    }
+    if let Err(err) = sweep_expired_sealed_secrets(&store, &rec.group_id, now_unix) {
+        tracing::warn!(
+            pen = %rec.pen_slug,
+            %err,
+            "failed sweeping expired sealed secrets before send"
+        );
+    }
     let master_seed = load_master_seed_readonly(&keychain)?;
     let sk_device = derive_pen_transport_key(&master_seed, &rec.group_id);
     let client = RegistryClient::for_state_dir(
@@ -228,8 +236,16 @@ pub(super) async fn run_shout(
     note_implicit_pen(ctx, &resolved_pen);
     let rec = resolve_pen(&store, &resolved_pen.pen)?.clone();
     let now_unix = unix_now_secs();
-    let _ = sweep_expired_doors(&store, &keychain);
-    let _ = sweep_expired_sealed_secrets(&store, &rec.group_id, now_unix);
+    if let Err(err) = sweep_expired_doors(&store, &keychain) {
+        tracing::warn!(pen = %rec.pen_slug, %err, "failed sweeping expired PO Box doors before shout");
+    }
+    if let Err(err) = sweep_expired_sealed_secrets(&store, &rec.group_id, now_unix) {
+        tracing::warn!(
+            pen = %rec.pen_slug,
+            %err,
+            "failed sweeping expired sealed secrets before shout"
+        );
+    }
     let sk_sender = if pinned {
         load_owner_secret_key(&keychain, rec.group_id)?
     } else {
@@ -312,8 +328,16 @@ pub(super) async fn run_inbox(
         }
         return Ok(());
     }
-    let _ = sweep_expired_doors(&store, &keychain);
-    let _ = sweep_expired_sealed_secrets(&store, &rec.group_id, now_unix);
+    if let Err(err) = sweep_expired_doors(&store, &keychain) {
+        tracing::warn!(pen = %rec.pen_slug, %err, "failed sweeping expired PO Box doors before inbox sync");
+    }
+    if let Err(err) = sweep_expired_sealed_secrets(&store, &rec.group_id, now_unix) {
+        tracing::warn!(
+            pen = %rec.pen_slug,
+            %err,
+            "failed sweeping expired sealed secrets before inbox sync"
+        );
+    }
 
     let master_seed = load_master_seed_readonly(&keychain)?;
     let sk_device = derive_pen_transport_key(&master_seed, &rec.group_id);
@@ -480,8 +504,16 @@ pub(super) async fn run_inbox_read_secret(
     note_implicit_pen(ctx, &resolved_pen);
     let rec = resolve_pen(&store, &resolved_pen.pen)?.clone();
     let now_unix = unix_now_secs();
-    let _ = sweep_expired_doors(&store, &keychain);
-    let _ = sweep_expired_sealed_secrets(&store, &rec.group_id, now_unix);
+    if let Err(err) = sweep_expired_doors(&store, &keychain) {
+        tracing::warn!(pen = %rec.pen_slug, %err, "failed sweeping expired PO Box doors before read-secret");
+    }
+    if let Err(err) = sweep_expired_sealed_secrets(&store, &rec.group_id, now_unix) {
+        tracing::warn!(
+            pen = %rec.pen_slug,
+            %err,
+            "failed sweeping expired sealed secrets before read-secret"
+        );
+    }
     let master_seed = load_master_seed_readonly(&keychain)?;
     let sk_device = derive_pen_transport_key(&master_seed, &rec.group_id);
     let client = RegistryClient::for_state_dir(

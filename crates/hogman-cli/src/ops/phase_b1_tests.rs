@@ -945,6 +945,62 @@ async fn publish_remove_host_share_sync_and_resolve_game_share_end_to_end() {
         .is_err()
     );
 
+    // 5. CC-10 #3: Failed registry `put_host_shares` upload MUST leave local `shares.json` AND
+    //    `local_host_shares_seq` completely untouched on disk!
+    let shares_before = std::fs::read(&web_out.shares_file).unwrap();
+    let seq_before = srv_store
+        .get_pen(&fx.group_id)
+        .unwrap()
+        .local_host_shares_seq;
+    assert_eq!(seq_before, 3);
+    fx.registry.set_put_host_shares_status(Some((
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+        "simulated registry upload outage".to_owned(),
+    )));
+    let upload_err = publish_host_share(
+        &mut srv_store,
+        &srv_kc,
+        PublishHostShareRequest {
+            pen_target: parse_pen_target("myfarm").unwrap(),
+            slug: "shouldnotpersist".to_owned(),
+            target: PublishShareTarget::Web {
+                url: "http://127.0.0.1:8088".to_owned(),
+                upstream_host: None,
+                upstream_ca_pem: None,
+                upstream_cert_sha256: None,
+                upstream_server_name: None,
+            },
+            display_name: None,
+            shares_file_override: None,
+            pid_file_override: None,
+            forbidden_self_ports: Vec::new(),
+            offline: false,
+            allow_insecure_http: true,
+        },
+    )
+    .await
+    .expect_err("failed registry upload must return Err");
+    assert!(
+        upload_err.to_string().contains("500"),
+        "expected HTTP 500 error, got: {upload_err:#}"
+    );
+    fx.registry.set_put_host_shares_status(None);
+
+    let shares_after = std::fs::read(&web_out.shares_file).unwrap();
+    assert_eq!(
+        shares_after, shares_before,
+        "shares.json MUST remain untouched on disk when put_host_shares fails"
+    );
+    let reopened = ClientStore::open(srv_store.root_dir().to_path_buf()).unwrap();
+    assert_eq!(
+        reopened
+            .get_pen(&fx.group_id)
+            .unwrap()
+            .local_host_shares_seq,
+        seq_before,
+        "local_host_shares_seq MUST NOT advance when put_host_shares fails"
+    );
+
     fx.shutdown().await;
 }
 

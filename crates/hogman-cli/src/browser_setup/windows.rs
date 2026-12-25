@@ -164,7 +164,12 @@ pub(super) fn install(
                 if !wrote_chrome {
                     let body =
                         render_manifest_for_format(format, &launcher_path, &req.allowed_origins)?;
-                    atomic_write_verified_file(&chrome_manifest_path, body.as_bytes(), 0o644, 0o700)?;
+                    atomic_write_verified_file(
+                        &chrome_manifest_path,
+                        body.as_bytes(),
+                        0o644,
+                        0o700,
+                    )?;
                     wrote_chrome = true;
                 }
                 &chrome_manifest_path
@@ -221,6 +226,58 @@ pub(super) fn install(
     })
 }
 
+/// Extracts the exact `REG_SZ` data value from `reg.exe query <key> /ve` stdout.
+///
+/// Tolerates localized `(Default)` value names on non-English Windows (e.g., `(Standard)`) by
+/// anchoring on the whitespace-delimited `REG_SZ` type token returned by `/ve` (`RX-04`).
+pub(crate) fn parse_reg_query_default_sz(stdout: &str) -> Option<String> {
+    for raw_line in stdout.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let bytes = line.as_bytes();
+        let mut pos = 0usize;
+        while let Some(rel) = line[pos..].find("REG_SZ") {
+            let idx = pos + rel;
+            let before_ok = idx > 0 && bytes[idx - 1].is_ascii_whitespace();
+            let after = idx + "REG_SZ".len();
+            let after_ok = after < bytes.len() && bytes[after].is_ascii_whitespace();
+            if before_ok && after_ok {
+                let data = line[after..].trim();
+                return (!data.is_empty()).then(|| data.to_owned());
+            }
+            pos = after;
+        }
+    }
+    None
+}
+
+/// Normalizes a Windows path for exact case-insensitive comparison (`/` -> `\`, strips `\\?\`,
+/// trims outer quotes and redundant interior/trailing separators) (`RX-04`).
+pub(crate) fn normalize_windows_reg_path(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('"');
+    let stripped = crate::service::strip_windows_verbatim_prefix_str(trimmed);
+    let mut out = String::with_capacity(stripped.len());
+    let mut prev_sep = false;
+    for ch in stripped.chars() {
+        let mapped = if ch == '/' { '\\' } else { ch };
+        if mapped == '\\' {
+            if !prev_sep || out.len() <= 1 {
+                out.push('\\');
+            }
+            prev_sep = true;
+        } else {
+            out.push(mapped);
+            prev_sep = false;
+        }
+    }
+    while out.len() > 3 && out.ends_with('\\') {
+        out.pop();
+    }
+    out.to_ascii_lowercase()
+}
+
 pub(super) fn inspect(
     env: &BrowserSetupEnv,
     runner: &dyn CommandRunner,
@@ -240,12 +297,17 @@ pub(super) fn inspect(
         let detected = is_browser_detected(target, runner);
         let query = run_reg(runner, &["query", &target.host_registry_key, "/ve"])?;
         let (registered, valid, detail) = if query.success {
-            let expected_str = expected_manifest.to_string_lossy();
-            let points_here = query.stdout.contains(expected_str.as_ref());
+            let expected_norm = normalize_windows_reg_path(&expected_manifest.to_string_lossy());
+            let points_here = parse_reg_query_default_sz(&query.stdout)
+                .is_some_and(|actual| normalize_windows_reg_path(&actual) == expected_norm);
             let (file_exists, file_valid, file_detail) =
                 inspect_manifest_file(expected_manifest, format, &launcher_path);
             if points_here && file_exists && file_valid {
-                (true, true, "registered (HKCU + V2 manifest verified)".to_owned())
+                (
+                    true,
+                    true,
+                    "registered (HKCU + V2 manifest verified)".to_owned(),
+                )
             } else if !points_here {
                 (
                     true,

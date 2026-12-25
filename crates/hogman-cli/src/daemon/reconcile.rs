@@ -432,8 +432,16 @@ impl DaemonInner {
         let state_dir = self.config.state_dir.clone();
         let gid = *group_id;
         tokio::task::spawn_blocking(move || {
-            let Ok(store) = ClientStore::open(state_dir.clone()) else {
-                return false;
+            let store = match ClientStore::open(state_dir.clone()) {
+                Ok(s) => s,
+                Err(err) => {
+                    warn!(
+                        group_id = %gid.to_hex(),
+                        %err,
+                        "failed opening ClientStore while checking pen eligibility"
+                    );
+                    return false;
+                }
             };
             let Some(rec) = store.get_pen(&gid) else {
                 return false;
@@ -441,13 +449,38 @@ impl DaemonInner {
             if !matches!(rec.status, PenLifecycleStatus::Active) || rec.head_seq == 0 {
                 return false;
             }
-            let Ok(keychain) = LocalFileKeychain::open(state_dir.join("keys")) else {
-                return false;
+            let keychain = match LocalFileKeychain::open(state_dir.join("keys")) {
+                Ok(kc) => kc,
+                Err(err) => {
+                    warn!(
+                        group_id = %gid.to_hex(),
+                        %err,
+                        "failed opening LocalFileKeychain while checking pen eligibility"
+                    );
+                    return false;
+                }
             };
-            ops::load_pen_gmk(&keychain, gid).ok().flatten().is_some()
+            match ops::load_pen_gmk(&keychain, gid) {
+                Ok(opt) => opt.is_some(),
+                Err(err) => {
+                    warn!(
+                        group_id = %gid.to_hex(),
+                        %err,
+                        "failed loading pen GMK while checking pen eligibility"
+                    );
+                    false
+                }
+            }
         })
         .await
-        .unwrap_or(false)
+        .unwrap_or_else(|err| {
+            warn!(
+                group_id = %group_id.to_hex(),
+                %err,
+                "pen eligibility check task failed"
+            );
+            false
+        })
     }
 
     /// Best-effort asynchronous endpoint deactivation invoked after `Layer0RevocationVerifier`
@@ -796,7 +829,17 @@ impl DaemonInner {
         let state_dir = self.config.state_dir.clone();
         let fetched = match ops::fetch_pen_sync_network_with_owner_fallback(&prepared, || {
             let kc = LocalFileKeychain::open_readonly(state_dir.join("keys"));
-            ops::load_owner_secret_key(&kc, group_id).ok()
+            match ops::load_owner_secret_key_opt(&kc, group_id) {
+                Ok(sk) => sk,
+                Err(err) => {
+                    warn!(
+                        group_id = %group_id.to_hex(),
+                        %err,
+                        "failed loading owner signing key for reconcile sync owner fallback"
+                    );
+                    None
+                }
+            }
         })
         .await
         {

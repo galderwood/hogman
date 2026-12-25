@@ -38,10 +38,11 @@ pub fn classify_acme_problem(problem: Problem) -> AcmeError {
             .r#type
             .as_deref()
             .is_some_and(|t| t.ends_with(":rateLimited"))
-        || problem
-            .subproblems
-            .iter()
-            .any(|s| s.r#type.as_deref().is_some_and(|t| t.ends_with(":rateLimited")));
+        || problem.subproblems.iter().any(|s| {
+            s.r#type
+                .as_deref()
+                .is_some_and(|t| t.ends_with(":rateLimited"))
+        });
 
     let is_server_error = problem.status.is_some_and(|s| s >= 500)
         || problem
@@ -85,19 +86,59 @@ pub(super) fn classify_instant_acme_error(err: instant_acme::Error) -> AcmeError
             }
         }
         instant_acme::Error::Other(e) => {
-            let msg = e.to_string();
-            if msg.contains("replaces field mismatch") {
-                AcmeError::Protocol(msg)
-            } else {
+            if let Some(status) = find_failover_transport_error(e.as_ref()) {
                 AcmeError::CaUnavailable {
-                    status: None,
+                    status,
                     retry_after_unix: None,
-                    message: format!("ACME CA transport/outage error: {msg}"),
+                    message: format!("ACME CA transport/outage error: {e}"),
                 }
+            } else {
+                AcmeError::Protocol(e.to_string())
             }
         }
         other => AcmeError::Protocol(other.to_string()),
     }
+}
+
+/// Walks a boxed `instant_acme::Error::Other` error source chain looking for a typed
+/// transport/HTTP/timeout/IO failure eligible for CA failover (`RX-13`).
+///
+/// Returns `Some(optional_http_status)` ONLY when a typed transport/timeout/5xx/429 error is
+/// present; unknown or protocol errors return `None` so [`classify_instant_acme_error`] fails
+/// closed to [`AcmeError::Protocol`].
+fn find_failover_transport_error(err: &(dyn std::error::Error + 'static)) -> Option<Option<u16>> {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    for _ in 0..16 {
+        let node = current?;
+        if let Some(req_err) = node.downcast_ref::<reqwest::Error>() {
+            if let Some(st) = req_err.status() {
+                let code = st.as_u16();
+                if code == 429 || st.is_server_error() {
+                    return Some(Some(code));
+                }
+                return None;
+            }
+            if req_err.is_timeout()
+                || req_err.is_connect()
+                || req_err.is_request()
+                || req_err.is_body()
+            {
+                return Some(None);
+            }
+        }
+        if node.downcast_ref::<std::io::Error>().is_some() {
+            return Some(None);
+        }
+        current = node
+            .downcast_ref::<std::io::Error>()
+            .and_then(|io_err| {
+                io_err
+                    .get_ref()
+                    .map(|e| e as &(dyn std::error::Error + 'static))
+            })
+            .or_else(|| node.source());
+    }
+    None
 }
 
 fn is_duplicate_cert_rate_limit(problem: &Problem) -> bool {
@@ -113,7 +154,10 @@ fn is_duplicate_cert_rate_limit(problem: &Problem) -> bool {
 }
 
 fn is_too_many_failed_auth(problem: &Problem) -> bool {
-    let check = |s: &str| s.to_ascii_lowercase().contains("too many failed authorizations");
+    let check = |s: &str| {
+        s.to_ascii_lowercase()
+            .contains("too many failed authorizations")
+    };
     problem.detail.as_deref().is_some_and(check)
         || problem
             .subproblems

@@ -10,7 +10,7 @@ use std::io::IsTerminal;
 
 use anyhow::bail;
 
-use crate::config::{config_path, load_config, resolve_effective_pen_arg, save_config};
+use crate::config::{mutate_config_atomic, resolve_effective_pen_arg};
 use crate::ops::{
     canonical_relay_url_str, collect_directory_relay_urls, rename_member, resolve_pen,
     set_pen_relays,
@@ -114,10 +114,11 @@ pub(super) async fn run_pen(ctx: &CliContext, action: PenCommand) -> anyhow::Res
     match action {
         PenCommand::Use { slug, clear } => {
             if clear {
-                if config_path(&ctx.state_dir).exists() {
-                    let mut cfg = load_config(&ctx.state_dir, ctx.allow_insecure_http)?;
-                    cfg.default_pen = None;
-                    save_config(&ctx.state_dir, &cfg, ctx.allow_insecure_http)?;
+                if ctx.state_dir.exists() {
+                    mutate_config_atomic(&ctx.state_dir, ctx.allow_insecure_http, |cfg| {
+                        cfg.default_pen = None;
+                        Ok(())
+                    })?;
                 }
                 if ctx.json {
                     println!(
@@ -142,9 +143,11 @@ pub(super) async fn run_pen(ctx: &CliContext, action: PenCommand) -> anyhow::Res
                         format_lifecycle_status_label(&rec.status)
                     );
                 }
-                let mut cfg = load_config(&ctx.state_dir, ctx.allow_insecure_http)?;
-                cfg.default_pen = Some(rec.pen_slug.clone());
-                save_config(&ctx.state_dir, &cfg, ctx.allow_insecure_http)?;
+                let next_pen = rec.pen_slug.clone();
+                mutate_config_atomic(&ctx.state_dir, ctx.allow_insecure_http, |cfg| {
+                    cfg.default_pen = Some(next_pen.clone());
+                    Ok(())
+                })?;
 
                 if ctx.json {
                     println!(

@@ -788,3 +788,37 @@ fn cc14_resolved_daemon_socket_path_honors_custom_config_socket_and_multicall_lo
         assert!(err.to_string().contains("insecure mode"), "{err:#}");
     }
 }
+
+#[test]
+fn cc10_mutate_config_atomic_preserves_other_fields_and_skips_absent_noop() {
+    let work = TempDirGuard::new("cc10-mutate-cfg");
+    let state_dir = work.path().join("state");
+
+    // 1. No-op mutation when config.json does not exist does not create an empty config.json.
+    let cfg = mutate_config_atomic(&state_dir, false, |c| {
+        c.default_pen = None;
+        Ok(())
+    })
+    .expect("absent no-op succeeds");
+    assert_eq!(cfg.default_pen, None);
+    assert!(!config_path(&state_dir).exists());
+
+    // 2. Setting default_pen creates config.json and preserves other fields across subsequent RMWs.
+    mutate_config_atomic(&state_dir, false, |c| {
+        c.device_name = Some("workstation".to_owned());
+        c.default_pen = Some("alpha".to_owned());
+        Ok(())
+    })
+    .expect("first atomic mutation succeeds");
+
+    let updated = mutate_config_atomic(&state_dir, false, |c| {
+        c.default_pen = Some("beta".to_owned());
+        Ok(())
+    })
+    .expect("second atomic mutation succeeds");
+    assert_eq!(updated.default_pen.as_deref(), Some("beta"));
+    assert_eq!(updated.device_name.as_deref(), Some("workstation"));
+
+    let reloaded = load_config(&state_dir, false).unwrap();
+    assert_eq!(reloaded, updated);
+}

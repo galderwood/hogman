@@ -724,3 +724,35 @@ test("Firefox blocks pending_delete pens from routing when proxy_port is null or
     "live.p.hogpen.network": true,
   });
 });
+
+test("Firefox rebuildRoutesFromCache records state.proxyError on storage failure and clears on recovery (SE-28)", async (t) => {
+  const { createFirefoxBackgroundController } = await loadFirefoxBackgroundModule(t);
+
+  let failStorage = true;
+  const fake = makeFakeBrowser({
+    sendNativeMessage: async () => ({
+      ok: true,
+      version: "2",
+      pens: [{ pen: "alpha", apex: "p.hogpen.network", port: 54310, up: true }],
+    }),
+  });
+  const origGet = fake.browserApi.storage.local.get;
+  fake.browserApi.storage.local.get = async (...args) => {
+    if (failStorage) {
+      throw new Error("storage quota backend offline");
+    }
+    return origGet(...args);
+  };
+
+  const ctrl = createFirefoxBackgroundController(fake.browserApi, { nativeTimeoutMs: 200 });
+  await ctrl.refreshSnapshot(true);
+
+  assert.match(ctrl.state.proxyError, /storage quota backend offline/);
+  assert.deepEqual(ctrl.state.entries, []);
+
+  // Recovery clears state.proxyError back to "".
+  failStorage = false;
+  await ctrl.refreshSnapshot(true);
+  assert.equal(ctrl.state.proxyError, "");
+  assert.equal(ctrl.state.entries.length, 1);
+});

@@ -79,6 +79,10 @@ for req in (
     "Remove-StaleBackupBinaries",
     "Update-NativeHostBinaryIfPresent",
     "hogman-native-host.exe",
+    "Get-ScheduledTask",
+    "Schedule.Service",
+    "System.StringComparer]::Ordinal",
+    "-cmatch",
 ):
     if req not in ps1_text:
         die(f"deploy/install.ps1 missing expected construct: {req!r}")
@@ -88,6 +92,8 @@ if "hogman-hostd-windows-" in ps1_text:
     die("deploy/install.ps1 must not download retired hogman-hostd-windows-* release assets")
 
 sh_text = (repo / "deploy/install.sh").read_text(encoding="utf-8")
+if re.search(r"file_owner_uid[^\n]*\|\|\s*true", sh_text):
+    die("deploy/install.sh must fail closed on file_owner_uid errors (no '|| true')")
 for req in (
     "--server)",
     "note: --server is no longer needed; hosting is now built into the single hogman binary.",

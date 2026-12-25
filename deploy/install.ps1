@@ -69,7 +69,7 @@ function Test-ValidVersionTag([string]$Tag) {
     if ([string]::IsNullOrWhiteSpace($Tag)) { return $false }
     if ($Tag.Length -gt 64) { return $false }
     if ($Tag.Contains("..")) { return $false }
-    return ($Tag -match '^v[0-9]{1,2}\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?\z')
+    return ($Tag -cmatch '^v[0-9]{1,2}\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?\z')
 }
 
 function Get-FileSHA256Hex([string]$Path) {
@@ -384,21 +384,21 @@ function Parse-ManifestHeaders([string]$SumsPath) {
     $lines = Get-Content -LiteralPath $SumsPath
     foreach ($rawLine in $lines) {
         $line = ($rawLine + "").TrimEnd("`r")
-        if ($line.StartsWith("# hogman-release-version: ")) {
-            if ($ver -ne "") { Die "duplicate '# hogman-release-version:' header in hogman-SHA256SUMS" }
+        if ($line.StartsWith("# hogman-release-version: ", [System.StringComparison]::Ordinal)) {
+            if ($ver -cne "") { Die "duplicate '# hogman-release-version:' header in hogman-SHA256SUMS" }
             $v = $line.Substring("# hogman-release-version: ".Length)
-            if ($v.Contains("..") -or ($v -notmatch '^[0-9]{1,2}\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?\z')) {
+            if ($v.Contains("..") -or ($v -cnotmatch '^[0-9]{1,2}\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?\z')) {
                 Die "invalid '# hogman-release-version:' value '$v' in hogman-SHA256SUMS"
             }
             $ver = $v
-        } elseif ($line.StartsWith("# hogman-release-serial: ")) {
-            if ($serial -ne "") { Die "duplicate '# hogman-release-serial:' header in hogman-SHA256SUMS" }
+        } elseif ($line.StartsWith("# hogman-release-serial: ", [System.StringComparison]::Ordinal)) {
+            if ($serial -cne "") { Die "duplicate '# hogman-release-serial:' header in hogman-SHA256SUMS" }
             $s = $line.Substring("# hogman-release-serial: ".Length)
-            if ($s -notmatch '^[1-9][0-9]*\z') {
+            if ($s -cnotmatch '^[1-9][0-9]*\z') {
                 Die "invalid '# hogman-release-serial:' value '$s' in hogman-SHA256SUMS"
             }
             $serial = $s
-        } elseif ($line.StartsWith("#")) {
+        } elseif ($line.StartsWith("#", [System.StringComparison]::Ordinal)) {
             Die "unrecognized header line in hogman-SHA256SUMS"
         }
     }
@@ -413,12 +413,12 @@ function Parse-ExpectedSHA256([string]$SumsPath, [string]$TargetFile) {
     $lines = Get-Content -LiteralPath $SumsPath
     foreach ($rawLine in $lines) {
         $line = ($rawLine + "").TrimEnd("`r")
-        if ([string]::IsNullOrWhiteSpace($line) -or $line.StartsWith("#")) { continue }
-        if ($line -match '^([0-9a-fA-F]{64}) [ \*](.+)\z') {
+        if ([string]::IsNullOrWhiteSpace($line) -or $line.StartsWith("#", [System.StringComparison]::Ordinal)) { continue }
+        if ($line -cmatch '^([0-9a-fA-F]{64}) [ \*](.+)\z') {
             $digest = $Matches[1].ToLowerInvariant()
             $name = $Matches[2]
-            if ($name -eq $TargetFile) {
-                if ($want -ne "") {
+            if ($name -ceq $TargetFile) {
+                if ($want -cne "") {
                     Die "hogman-SHA256SUMS lists $TargetFile more than once; refusing install"
                 }
                 $want = $digest
@@ -451,13 +451,13 @@ function Parse-PromotionStatement([string]$PromoPath) {
     if ($lines.Count -ne 7) {
         Die "malformed hogman-PROMOTION (expected 7 lines, got $($lines.Count))"
     }
-    if ($lines[0] -ne "hogman-client-promote-v2") {
+    if ($lines[0] -cne "hogman-client-promote-v2") {
         Die "unexpected hogman-PROMOTION header '$($lines[0])'"
     }
-    $fields = @{}
+    $fields = [System.Collections.Generic.Dictionary[string,string]]::new([System.StringComparer]::Ordinal)
     for ($i = 1; $i -lt $lines.Count; $i++) {
         $line = $lines[$i]
-        if ($line -match '\s') {
+        if ($line -cmatch '\s') {
             Die "hogman-PROMOTION line contains forbidden whitespace"
         }
         $eq = $line.IndexOf('=')
@@ -486,19 +486,19 @@ function Parse-PromotionStatement([string]$PromoPath) {
     if (-not (Test-ValidVersionTag $fields["version"])) {
         Die "invalid version '$($fields["version"])' in hogman-PROMOTION"
     }
-    if ($fields["serial"] -notmatch '^[1-9][0-9]*\z') {
+    if ($fields["serial"] -cnotmatch '^[1-9][0-9]*\z') {
         Die "invalid serial '$($fields["serial"])' in hogman-PROMOTION"
     }
-    if ($fields["sha256sums_sha256"] -notmatch '^[0-9a-f]{64}\z') {
+    if ($fields["sha256sums_sha256"] -cnotmatch '^[0-9a-f]{64}\z') {
         Die "invalid sha256sums_sha256 in hogman-PROMOTION"
     }
-    if ($fields["decision_ref"] -notmatch '^D-[1-9][0-9]*\z' -or $fields["cutover_decision_ref"] -notmatch '^D-[1-9][0-9]*\z') {
+    if ($fields["decision_ref"] -cnotmatch '^D-[1-9][0-9]*\z' -or $fields["cutover_decision_ref"] -cnotmatch '^D-[1-9][0-9]*\z') {
         Die "invalid decision reference in hogman-PROMOTION"
     }
-    if ($fields["staging_signoff_ref"] -notmatch '^#[1-9][0-9]*\z') {
+    if ($fields["staging_signoff_ref"] -cnotmatch '^#[1-9][0-9]*\z') {
         Die "invalid staging_signoff_ref in hogman-PROMOTION"
     }
-    if ($fields["decision_ref"] -eq $fields["cutover_decision_ref"]) {
+    if ($fields["decision_ref"] -ceq $fields["cutover_decision_ref"]) {
         Die "hogman-PROMOTION cutover_decision_ref must differ from decision_ref"
     }
     return $fields
@@ -666,34 +666,51 @@ function Test-HogmanNoService {
     return ($norm -ne "0" -and $norm -ne "false" -and $norm -ne "no")
 }
 
-function Get-ScheduledTaskState([string]$SchtasksExe, [string]$TaskName) {
-    if ([string]::IsNullOrEmpty($SchtasksExe)) {
-        return @{ Installed = $false; Running = $false }
-    }
-    $global:LASTEXITCODE = 0
-    $outLines = @(& $SchtasksExe /Query /TN $TaskName /FO LIST 2>&1)
-    if ($LASTEXITCODE -ne 0) {
-        return @{ Installed = $false; Running = $false }
-    }
-    $isRunning = $false
-    foreach ($line in $outLines) {
-        $text = ($line + "").Trim()
-        if ($text -match '^Status\s*:\s*(.+)$') {
-            if ($Matches[1].Trim().ToLowerInvariant() -eq "running") {
-                $isRunning = $true
+function Get-ScheduledTaskState([string]$TaskName) {
+    $shortName = $TaskName.TrimStart('\')
+    $getTaskCmd = Get-Command Get-ScheduledTask -ErrorAction SilentlyContinue
+    if ($getTaskCmd) {
+        try {
+            $task = Get-ScheduledTask -TaskPath '\' -TaskName $shortName -ErrorAction Stop
+            $st = $task.State
+            $isRunning = (($st.ToString() -ceq 'Running') -or ([int]$st -eq 4))
+            return @{ Installed = $true; Running = $isRunning }
+        } catch {
+            if ($_.CategoryInfo -and ($_.CategoryInfo.Category -ceq 'ObjectNotFound')) {
+                return @{ Installed = $false; Running = $false }
             }
-            break
+            # Fall through to COM Schedule.Service if ScheduledTasks CIM module failed.
         }
     }
-    return @{ Installed = $true; Running = $isRunning }
+    try {
+        $svc = New-Object -ComObject Schedule.Service
+        $svc.Connect()
+        $folder = $svc.GetFolder("\")
+        try {
+            $comTask = $folder.GetTask($shortName)
+            # TASK_STATE_RUNNING == 4 in Windows Task Scheduler COM API (locale-independent).
+            return @{ Installed = $true; Running = ([int]$comTask.State -eq 4) }
+        } catch [System.IO.FileNotFoundException] {
+            return @{ Installed = $false; Running = $false }
+        } catch {
+            $hr = $_.Exception.HResult
+            # 0x80070002 (ERROR_FILE_NOT_FOUND) / 0x80070003 (ERROR_PATH_NOT_FOUND)
+            if ($hr -eq -2147024894 -or $hr -eq -2147024893) {
+                return @{ Installed = $false; Running = $false }
+            }
+            throw
+        }
+    } catch {
+        Die "cannot determine Scheduled Task state for ${TaskName}: $($_.Exception.Message)"
+    }
 }
 
 function Retire-LegacyUserHostd {
     $schtasksCmd = Get-Command schtasks.exe -ErrorAction SilentlyContinue
     $schtasksExe = if ($schtasksCmd) { $schtasksCmd.Source } else { "" }
 
-    $daemonState = Get-ScheduledTaskState -SchtasksExe $schtasksExe -TaskName "\HogmanDaemon"
-    $hostdState = Get-ScheduledTaskState -SchtasksExe $schtasksExe -TaskName "\HogmanHostd"
+    $daemonState = Get-ScheduledTaskState -TaskName "\HogmanDaemon"
+    $hostdState = Get-ScheduledTaskState -TaskName "\HogmanHostd"
 
     if ($hostdState.Installed -or $hostdState.Running) {
         if ([string]::IsNullOrEmpty($schtasksExe)) {
@@ -705,7 +722,7 @@ function Retire-LegacyUserHostd {
         # Wait up to 5s (25 x 200ms) for schtasks /End drain before failing closed.
         $stillRunning = $false
         for ($i = 0; $i -le $EndWaitAttempts; $i++) {
-            $postEnd = Get-ScheduledTaskState -SchtasksExe $schtasksExe -TaskName "\HogmanHostd"
+            $postEnd = Get-ScheduledTaskState -TaskName "\HogmanHostd"
             $stillRunning = [bool]$postEnd.Running
             if (-not $stillRunning) {
                 break
@@ -720,14 +737,12 @@ function Retire-LegacyUserHostd {
 
         $global:LASTEXITCODE = 0
         $delOut = (& $schtasksExe /Delete /TN "\HogmanHostd" /F 2>&1) | Out-String
-        if ($LASTEXITCODE -ne 0) {
-            $delLower = $delOut.ToLowerInvariant()
-            if (-not ($delLower.Contains("cannot find") -or $delLower.Contains("does not exist"))) {
-                Die "failed deleting legacy Scheduled Task \HogmanHostd: $($delOut.Trim())"
-            }
-        }
+        $delExit = $LASTEXITCODE
 
-        $postDel = Get-ScheduledTaskState -SchtasksExe $schtasksExe -TaskName "\HogmanHostd"
+        $postDel = Get-ScheduledTaskState -TaskName "\HogmanHostd"
+        if ($delExit -ne 0 -and ($postDel.Running -or $postDel.Installed)) {
+            Die "failed deleting legacy Scheduled Task \HogmanHostd: $($delOut.Trim())"
+        }
         if ($postDel.Running -or $postDel.Installed) {
             Die "legacy Scheduled Task \HogmanHostd is still active or installed after schtasks /Delete; stop and remove it manually before re-running the installer"
         }
@@ -824,8 +839,14 @@ function Install-StagedBinary([string]$SourceBin, [string]$TargetPath, [string]$
                 Move-Item -LiteralPath $stagePath -Destination $TargetPath -Force
                 $moved = $true
             } catch {
-                try { Move-Item -LiteralPath $oldPath -Destination $TargetPath -Force } catch {}
-                throw
+                $moveErr = $_.Exception.Message
+                try {
+                    Move-Item -LiteralPath $oldPath -Destination $TargetPath -Force
+                } catch {
+                    $rbErr = $_.Exception.Message
+                    Die "failed installing staged binary into '$TargetPath' ($moveErr) AND rollback from backup '$oldPath' failed ($rbErr); restore '$oldPath' manually"
+                }
+                Die "failed installing staged binary into '$TargetPath' ($moveErr); restored previous binary from '$oldPath'"
             }
             try { Remove-Item -LiteralPath $oldPath -Force -ErrorAction SilentlyContinue } catch {}
         }
@@ -995,7 +1016,7 @@ function Invoke-HogmanInstall([string]$VersionArg, [string]$BinDirArg, [bool]$No
         $manifestSerial = $hdrs.Serial
         if (-not [string]::IsNullOrEmpty($versionTag)) {
             $wantVer = $versionTag.Substring(1)
-            if ($manifestVer -ne $wantVer) {
+            if ($manifestVer -cne $wantVer) {
                 Die "signed release manifest version ($manifestVer) does not match requested -Version ($versionTag)"
             }
         }
@@ -1018,13 +1039,13 @@ function Invoke-HogmanInstall([string]$VersionArg, [string]$BinDirArg, [bool]$No
 
             $promo = Parse-PromotionStatement -PromoPath $promoPath
             $actualSumsSha = Get-FileSHA256Hex -Path $sumsPath
-            if ($promo["sha256sums_sha256"] -ne $actualSumsSha) {
+            if ($promo["sha256sums_sha256"] -cne $actualSumsSha) {
                 Die "hogman-PROMOTION sha256sums_sha256 mismatch (promotion=$($promo["sha256sums_sha256"]), manifest=$actualSumsSha)"
             }
-            if ($promo["version"] -ne "v$manifestVer") {
+            if ($promo["version"] -cne "v$manifestVer") {
                 Die "hogman-PROMOTION version ($($promo["version"])) does not match manifest version (v$manifestVer)"
             }
-            if ($promo["serial"] -ne $manifestSerial) {
+            if ($promo["serial"] -cne $manifestSerial) {
                 Die "hogman-PROMOTION serial ($($promo["serial"])) does not match manifest serial ($manifestSerial)"
             }
             Say "  verified: promotion signature matches dedicated promotion key"
@@ -1049,7 +1070,7 @@ function Invoke-HogmanInstall([string]$VersionArg, [string]$BinDirArg, [bool]$No
             Die "failed downloading $cliAsset from $baseUrl"
         }
         $cliGot = Get-FileSHA256Hex -Path $cliTmp
-        if ($cliGot -ne $cliSha) {
+        if ($cliGot -cne $cliSha) {
             Die "SHA-256 mismatch for $cliAsset (expected $cliSha, got $cliGot); refusing to install"
         }
         Say "  verified: $cliAsset SHA-256 matches"

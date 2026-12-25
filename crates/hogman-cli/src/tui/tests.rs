@@ -1972,9 +1972,11 @@ fn tracing_sink_routes_lines_while_active_without_touching_stderr() {
     use tracing_subscriber::fmt::MakeWriter;
 
     use super::tracing_sink::{
-        TuiAwareMakeWriter, activate_tui_tracing_sink, deactivate_tui_tracing_sink, is_tui_active,
+        SINK_TEST_LOCK, TuiAwareMakeWriter, activate_tui_tracing_sink, deactivate_tui_tracing_sink,
+        is_tui_active,
     };
 
+    let _guard = SINK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (tx, mut rx) = mpsc::channel(256);
     activate_tui_tracing_sink(tx);
     assert!(is_tui_active());
@@ -3790,9 +3792,10 @@ fn p1_6_forwarded_device_add_false_and_door_closed_err_clear_ghost_door() {
         now,
     );
 
-    // Even when remote close returned `door_closed: false`, local door secret is wiped and poller
-    // stopped, so UI MUST unconditionally clear active_door, open_doors_by_pen, and OpenDoorLive!
-    let fwd_out = apply_bg_task_result(
+    // When remote close returned `door_closed: false`, the local door secret was preserved and the
+    // poller kept running, so UI MUST keep active_door, open_doors_by_pen, and OpenDoorLive intact
+    // and warn the user to retry closing (`CC-09b`).
+    let fwd_fail_out = apply_bg_task_result(
         &mut state,
         BgTaskResult::LiveKnockResolved {
             pen_slug: "homepen".to_owned(),
@@ -3806,10 +3809,74 @@ fn p1_6_forwarded_device_add_false_and_door_closed_err_clear_ghost_door() {
         },
         now,
     );
-    assert!(fwd_out.trigger_snapshot);
+    assert!(fwd_fail_out.trigger_snapshot);
+    assert!(
+        state.active_door.is_some(),
+        "door_closed == false must keep active_door live"
+    );
+    assert!(
+        state.snapshot.open_doors_by_pen.contains_key("homepen"),
+        "door_closed == false must keep persisted door banner visible"
+    );
+    assert!(
+        state.modal.is_some(),
+        "door_closed == false must keep OpenDoorLive modal open"
+    );
+    assert!(
+        state.log_lines.iter().any(
+            |l| l.level == LogLevel::Warn && l.text.contains("local door secret was preserved")
+        ),
+        "door_closed == false must log a warning that local door secret was preserved"
+    );
+
+    // ApprovedJoin with `door_closed: false` must also keep door state intact.
+    let join_fail_out = apply_bg_task_result(
+        &mut state,
+        BgTaskResult::LiveKnockResolved {
+            pen_slug: "homepen".to_owned(),
+            door_id_hex: door_hex.clone(),
+            knock_id: "k2".to_owned(),
+            result: Ok(DoorKnockResolution::ApprovedJoin {
+                pen_slug: "homepen".to_owned(),
+                handle: "bob".to_owned(),
+                device_name: "bob-laptop".to_owned(),
+                is_host: false,
+                entry_seq: 3,
+                door_closed: false,
+            }),
+        },
+        now,
+    );
+    assert!(join_fail_out.trigger_snapshot);
+    assert!(state.active_door.is_some());
+    assert!(state.snapshot.open_doors_by_pen.contains_key("homepen"));
+
+    // Once `door_closed: true` arrives, UI MUST clear active_door, open_doors_by_pen, and modal.
+    let fwd_ok_out = apply_bg_task_result(
+        &mut state,
+        BgTaskResult::LiveKnockResolved {
+            pen_slug: "homepen".to_owned(),
+            door_id_hex: door_hex.clone(),
+            knock_id: "k3".to_owned(),
+            result: Ok(DoorKnockResolution::ForwardedDeviceAdd {
+                pen_slug: "homepen".to_owned(),
+                device_name: "alice-tablet".to_owned(),
+                door_closed: true,
+            }),
+        },
+        now,
+    );
+    assert!(fwd_ok_out.trigger_snapshot);
     assert!(state.active_door.is_none());
     assert!(!state.snapshot.open_doors_by_pen.contains_key("homepen"));
     assert!(state.modal.is_none());
+    assert!(
+        state
+            .log_lines
+            .iter()
+            .any(|l| l.level == LogLevel::Ok && l.text.contains("local door secret wiped")),
+        "door_closed == true must report local door secret wiped"
+    );
 
     // `DoorClosed(Err)` MUST return `trigger_snapshot = true` so wiped local secrets refresh out.
     let err_out = apply_bg_task_result(

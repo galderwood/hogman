@@ -61,6 +61,12 @@ pub use types::{
 /// updates and direct `save_cert` / `save_cert_metadata` writes).
 const SHORT_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Result of reading `retry.json` via [`AcmeStorage::load_retry_state_checked`].
+pub(crate) enum RetryStateLoad {
+    Loaded(RetryStateFile),
+    CorruptJson(String),
+}
+
 /// Private on-disk schema for `certs/<fqdn>/bundle.json`.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -424,17 +430,29 @@ impl AcmeStorage {
 
     /// Loads `retry.json` (returns empty state if absent) via strict private-file validation.
     pub fn load_retry_state(&self) -> Result<RetryStateFile> {
+        match self.load_retry_state_checked()? {
+            RetryStateLoad::Loaded(state) => Ok(state),
+            RetryStateLoad::CorruptJson(msg) => Err(AcmeError::Storage(msg)),
+        }
+    }
+
+    /// Loads `retry.json`, propagating all filesystem/symlink/permission/size errors via `Err`
+    /// while distinguishing a syntactically corrupt JSON file (`RetryStateLoad::CorruptJson`)
+    /// so callers can fail closed on security errors without wedging forever on corrupt JSON
+    /// (`SE-09`).
+    pub(crate) fn load_retry_state_checked(&self) -> Result<RetryStateLoad> {
         let path = self.retry_path();
         let Some(bytes) = read_private_file_0600(&path, MAX_RETRY_STATE_BYTES)? else {
-            return Ok(RetryStateFile::default());
+            return Ok(RetryStateLoad::Loaded(RetryStateFile::default()));
         };
-        serde_json::from_slice(&bytes).map_err(|e| {
-            AcmeError::Storage(format!(
+        match serde_json::from_slice(&bytes) {
+            Ok(state) => Ok(RetryStateLoad::Loaded(state)),
+            Err(e) => Ok(RetryStateLoad::CorruptJson(format!(
                 "corrupt retry state {}: {}",
                 path.display(),
                 redact_serde_json_error(&e)
-            ))
-        })
+            ))),
+        }
     }
 
     /// Atomically saves `retry.json` (`0600` on Unix).

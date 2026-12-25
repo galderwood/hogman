@@ -32,7 +32,7 @@ pub use super::sync_reconstruct::{
     sync_authority_state_from_registry, sync_owner_log_or_local,
 };
 use super::{
-    load_device_hybrid_kem, load_master_seed_readonly, load_owner_secret_key, load_pen_gmk,
+    load_device_hybrid_kem_opt, load_master_seed_readonly, load_owner_secret_key_opt, load_pen_gmk,
     resolve_pen,
 };
 pub use apply::apply_pen_sync_result;
@@ -232,7 +232,7 @@ pub fn prepare_pen_sync(
             rec.device_pubkey.to_hex()
         );
     }
-    let kem_kp = load_device_hybrid_kem(keychain, rec.group_id).ok();
+    let kem_kp = load_device_hybrid_kem_opt(keychain, rec.group_id)?;
     let has_local_gmk = load_pen_gmk(keychain, rec.group_id)?.is_some();
     let proxy_url = crate::config::load_configured_proxy(store.root_dir(), allow_insecure_http)?;
 
@@ -270,7 +270,17 @@ pub async fn sync_pen_once(
     let group_id = prepared.rec.group_id;
     let fetched = Box::pin(fetch_pen_sync_network_with_owner_fallback(
         &prepared,
-        || load_owner_secret_key(keychain, group_id).ok(),
+        || match load_owner_secret_key_opt(keychain, group_id) {
+            Ok(sk) => sk,
+            Err(err) => {
+                warn!(
+                    group_id = %group_id.to_hex(),
+                    %err,
+                    "failed loading owner signing key for sync owner fallback"
+                );
+                None
+            }
+        },
     ))
     .await?;
     let (mut outcome, state_opt) =

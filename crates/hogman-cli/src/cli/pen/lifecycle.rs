@@ -931,6 +931,7 @@ pub(super) async fn run_pen_register(
             }
             Err(RegistryClientError::HttpStatus {
                 status: 409,
+                code,
                 message,
             }) => match client.probe_pen_exists(&sk_owner, &rec.group_id).await {
                 Ok(Some(meta))
@@ -947,6 +948,7 @@ pub(super) async fn run_pen_register(
                 _ => {
                     return Err(RegistryClientError::HttpStatus {
                         status: 409,
+                        code,
                         message,
                     }
                     .into());

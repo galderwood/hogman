@@ -29,7 +29,7 @@ use hogman_acme::{
 };
 use hogman_dag::{PenSlugBinding, PenSlugBindingStatus, SignupAdmissionVoucher};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::acl::AclController;
 use crate::config::{
@@ -821,7 +821,15 @@ pub fn spawn_acme_worker(
                         {
                             cert_resolver.remove_cert(fqdn);
                             fqdns_with_active_grant.remove(fqdn);
-                            let _ = cert_manager.gc_deleted_shares(&fqdns_with_active_grant);
+                            if let Err(err) =
+                                cert_manager.gc_deleted_shares(&fqdns_with_active_grant)
+                            {
+                                warn!(
+                                    fqdn = %fqdn,
+                                    %err,
+                                    "failed wiping disk certificate files after losing active Layer-0 CertGrant"
+                                );
+                            }
                             cert_status.set(
                                 fqdn,
                                 ShareCertStatus::error("no active Layer-0 CertGrant for share"),
@@ -1281,11 +1289,21 @@ fn quarantine_clear_certs(
 ) {
     cert_resolver.clear();
     if acl.is_self_revoked() {
-        let _ = cert_manager.gc_deleted_shares(&HashSet::new());
+        let gc_res = cert_manager.gc_deleted_shares(&HashSet::new());
         cert_status.clear();
-        warn!(
-            "hogman-hostd quarantined by Layer-0 revocation; cleared TLS certs and stopping ACME worker"
-        );
+        match gc_res {
+            Ok(_) => {
+                warn!(
+                    "hogman-hostd quarantined by Layer-0 revocation; cleared TLS certs and stopping ACME worker"
+                );
+            }
+            Err(err) => {
+                error!(
+                    %err,
+                    "hogman-hostd quarantined by Layer-0 revocation; in-memory TLS certs cleared, but failed wiping disk certs"
+                );
+            }
+        }
     } else {
         warn!(
             "hogman-hostd failed closed due to unverified authority state; cleared in-memory TLS certs and stopping ACME worker without wiping cached disk certs"

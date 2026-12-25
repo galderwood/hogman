@@ -160,10 +160,12 @@ export function createFirefoxBackgroundController(browserApi, opts = {}) {
     });
   }
 
-  const rebuildRoutesFromCache = createSerializedRunner(rebuildRoutesFromCacheOnce, () => {
+  const rebuildRoutesFromCache = createSerializedRunner(rebuildRoutesFromCacheOnce, (err) => {
     cachedRoutes = {};
     prefsLoaded = false;
     state.entries = [];
+    state.proxyError = formatErrorMessage(err);
+    console.error("[hogman] failed rebuilding Firefox routes:", err);
     updateBadge();
     notifyPopup();
   });
@@ -202,6 +204,7 @@ export function createFirefoxBackgroundController(browserApi, opts = {}) {
       state.pslListed = false;
       state.multiPenWarning = false;
       state.entries = [];
+      state.proxyError = "";
       prefsLoaded = true;
       updateBadge();
       notifyPopup();
@@ -266,6 +269,7 @@ export function createFirefoxBackgroundController(browserApi, opts = {}) {
     state.pslListed = Boolean(snap.pslListed);
     state.multiPenWarning = shouldWarnMultiPenPrePsl(entries, { pslListed: state.pslListed });
     state.entries = entries;
+    state.proxyError = "";
     prefsLoaded = true;
     updateBadge();
     notifyPopup();

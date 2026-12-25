@@ -499,90 +499,105 @@ pub(crate) fn apply_bg_task_result(
             door_id_hex,
             knock_id,
             result,
-        } => match result {
-            Ok(DoorKnockResolution::ApprovedJoin {
-                pen_slug: resolved_pen,
-                handle,
-                device_name,
-                is_host,
-                entry_seq,
-                door_closed,
-            }) => {
-                state.remove_resolved_request(&pen_slug, Some(&door_id_hex), &knock_id);
-                let role = if is_host { "SERVER" } else { "personal" };
-                let h = sanitize_single_line(&handle);
-                let d = sanitize_single_line(&device_name);
-                let p = sanitize_single_line(&resolved_pen);
-                state.push_log(
-                    LogLevel::Ok,
-                    format!("Approved '@{h}' ({d}, {role}) in pen '{p}' (seq={entry_seq})."),
-                );
-                state.set_toast(LogLevel::Ok, format!("Approved @{h} / {d} ({role})"), now);
-                if door_closed {
-                    clear_closed_door_state(state, Some(&door_id_hex), Some(&resolved_pen));
-                    state.push_log(LogLevel::Info, "Single-use door auto-closed.");
+        } => {
+            match result {
+                Ok(DoorKnockResolution::ApprovedJoin {
+                    pen_slug: resolved_pen,
+                    handle,
+                    device_name,
+                    is_host,
+                    entry_seq,
+                    door_closed,
+                }) => {
+                    state.remove_resolved_request(&pen_slug, Some(&door_id_hex), &knock_id);
+                    let role = if is_host { "SERVER" } else { "personal" };
+                    let h = sanitize_single_line(&handle);
+                    let d = sanitize_single_line(&device_name);
+                    let p = sanitize_single_line(&resolved_pen);
+                    state.push_log(
+                        LogLevel::Ok,
+                        format!("Approved '@{h}' ({d}, {role}) in pen '{p}' (seq={entry_seq})."),
+                    );
+                    state.set_toast(LogLevel::Ok, format!("Approved @{h} / {d} ({role})"), now);
+                    if door_closed {
+                        clear_closed_door_state(state, Some(&door_id_hex), Some(&resolved_pen));
+                        state.push_log(LogLevel::Info, "Single-use door auto-closed.");
+                    }
+                    state.sync_all_panel_selections();
+                    BgApplyOutcome {
+                        trigger_snapshot: true,
+                        bump_approvals_epoch: true,
+                        refresh_approvals_pen: Some(resolved_pen),
+                    }
                 }
-                state.sync_all_panel_selections();
-                BgApplyOutcome {
-                    trigger_snapshot: true,
-                    bump_approvals_epoch: true,
-                    refresh_approvals_pen: Some(resolved_pen),
+                Ok(DoorKnockResolution::ForwardedDeviceAdd {
+                    pen_slug: resolved_pen,
+                    device_name,
+                    door_closed,
+                }) => {
+                    state.remove_resolved_request(&pen_slug, Some(&door_id_hex), &knock_id);
+                    let d = sanitize_single_line(&device_name);
+                    let p = sanitize_single_line(&resolved_pen);
+                    if door_closed {
+                        state.push_log(
+                        LogLevel::Ok,
+                        format!(
+                            "Forwarded device-add for '{d}' in '{p}' to pen owner (door closed; local door secret wiped)."
+                        ),
+                    );
+                        state.set_toast(
+                        LogLevel::Ok,
+                        format!("Forwarded '{d}' to pen owner (door closed; local door secret wiped)"),
+                        now,
+                    );
+                        clear_closed_door_state(state, Some(&door_id_hex), Some(&resolved_pen));
+                    } else {
+                        state.push_log(
+                            LogLevel::Ok,
+                            format!("Forwarded device-add for '{d}' in '{p}' to pen owner."),
+                        );
+                        state.push_log(
+                        LogLevel::Warn,
+                        format!(
+                            "Failed closing door for '{p}'; door remains open and local door secret was preserved so you can retry closing."
+                        ),
+                    );
+                        state.set_toast(
+                        LogLevel::Warn,
+                        format!("Forwarded '{d}', but door close failed (local door secret preserved; retry closing)"),
+                        now,
+                    );
+                    }
+                    state.sync_all_panel_selections();
+                    BgApplyOutcome {
+                        trigger_snapshot: true,
+                        bump_approvals_epoch: true,
+                        refresh_approvals_pen: Some(resolved_pen),
+                    }
+                }
+                Ok(DoorKnockResolution::Declined) => {
+                    state.remove_resolved_request(&pen_slug, Some(&door_id_hex), &knock_id);
+                    state.push_log(LogLevel::Warn, "Declined join request.");
+                    state.set_toast(LogLevel::Warn, "Declined join request.", now);
+                    BgApplyOutcome {
+                        trigger_snapshot: false,
+                        bump_approvals_epoch: true,
+                        refresh_approvals_pen: None,
+                    }
+                }
+                Err(err) => {
+                    // Keep the knock visible and retryable on transient errors!
+                    let msg = format_safe_error("Door approval failed", err);
+                    state.push_log(LogLevel::Error, &msg);
+                    state.set_toast(LogLevel::Error, msg, now);
+                    BgApplyOutcome {
+                        trigger_snapshot: true,
+                        bump_approvals_epoch: false,
+                        refresh_approvals_pen: None,
+                    }
                 }
             }
-            Ok(DoorKnockResolution::ForwardedDeviceAdd {
-                pen_slug: resolved_pen,
-                device_name,
-                door_closed,
-            }) => {
-                state.remove_resolved_request(&pen_slug, Some(&door_id_hex), &knock_id);
-                let d = sanitize_single_line(&device_name);
-                let p = sanitize_single_line(&resolved_pen);
-                let suffix = if door_closed {
-                    " (door closed)"
-                } else {
-                    " (local door secret wiped)"
-                };
-                state.push_log(
-                    LogLevel::Ok,
-                    format!("Forwarded device-add for '{d}' in '{p}' to pen owner{suffix}."),
-                );
-                state.set_toast(
-                    LogLevel::Ok,
-                    format!("Forwarded '{d}' to pen owner{suffix}"),
-                    now,
-                );
-                // Local door secret is always wiped and poller stopped after forwarding, so clear
-                // door UI state unconditionally even if remote close returned `false`.
-                clear_closed_door_state(state, Some(&door_id_hex), Some(&resolved_pen));
-                state.sync_all_panel_selections();
-                BgApplyOutcome {
-                    trigger_snapshot: true,
-                    bump_approvals_epoch: true,
-                    refresh_approvals_pen: Some(resolved_pen),
-                }
-            }
-            Ok(DoorKnockResolution::Declined) => {
-                state.remove_resolved_request(&pen_slug, Some(&door_id_hex), &knock_id);
-                state.push_log(LogLevel::Warn, "Declined join request.");
-                state.set_toast(LogLevel::Warn, "Declined join request.", now);
-                BgApplyOutcome {
-                    trigger_snapshot: false,
-                    bump_approvals_epoch: true,
-                    refresh_approvals_pen: None,
-                }
-            }
-            Err(err) => {
-                // Keep the knock visible and retryable on transient errors!
-                let msg = format_safe_error("Door approval failed", err);
-                state.push_log(LogLevel::Error, &msg);
-                state.set_toast(LogLevel::Error, msg, now);
-                BgApplyOutcome {
-                    trigger_snapshot: true,
-                    bump_approvals_epoch: false,
-                    refresh_approvals_pen: None,
-                }
-            }
-        },
+        }
     }
 }
 

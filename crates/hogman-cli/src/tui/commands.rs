@@ -688,8 +688,16 @@ pub async fn execute_send_dm(
         return ActionReport::error(msg.clone(), msg);
     }
     let now_unix = unix_now_secs();
-    let _ = sweep_expired_doors(&store, &keychain);
-    let _ = sweep_expired_sealed_secrets(&store, &rec.group_id, now_unix);
+    if let Err(err) = sweep_expired_doors(&store, &keychain) {
+        tracing::warn!(pen = %rec.pen_slug, %err, "failed sweeping expired PO Box doors before DM");
+    }
+    if let Err(err) = sweep_expired_sealed_secrets(&store, &rec.group_id, now_unix) {
+        tracing::warn!(
+            pen = %rec.pen_slug,
+            %err,
+            "failed sweeping expired sealed secrets before DM"
+        );
+    }
     let master_seed = match load_master_seed_readonly(&keychain) {
         Ok(m) => m,
         Err(err) => {
@@ -847,8 +855,16 @@ pub async fn execute_send_shout(
         return ActionReport::error(msg.clone(), msg);
     }
     let now_unix = unix_now_secs();
-    let _ = sweep_expired_doors(&store, &keychain);
-    let _ = sweep_expired_sealed_secrets(&store, &rec.group_id, now_unix);
+    if let Err(err) = sweep_expired_doors(&store, &keychain) {
+        tracing::warn!(pen = %rec.pen_slug, %err, "failed sweeping expired PO Box doors before shout");
+    }
+    if let Err(err) = sweep_expired_sealed_secrets(&store, &rec.group_id, now_unix) {
+        tracing::warn!(
+            pen = %rec.pen_slug,
+            %err,
+            "failed sweeping expired sealed secrets before shout"
+        );
+    }
     let master_seed = match load_master_seed_readonly(&keychain) {
         Ok(m) => m,
         Err(err) => {
@@ -917,7 +933,14 @@ pub async fn execute_send_shout(
     {
         Ok(out) => {
             // Pull our own shout right back into local `inbox.json` so `Messages` updates immediately.
-            let _ = sync_shouts(&client, &store, &state, &gmk, &sk_device, now_unix).await;
+            if let Err(err) = sync_shouts(&client, &store, &state, &gmk, &sk_device, now_unix).await
+            {
+                tracing::warn!(
+                    pen = %rec.pen_slug,
+                    %err,
+                    "failed syncing shouts back into local inbox immediately after posting shout"
+                );
+            }
             let safe_pen = sanitize_single_line(&rec.pen_slug);
             let label = if out.pinned { "pinned shout" } else { "shout" };
             let msg = format!(
@@ -957,7 +980,13 @@ pub async fn execute_sync_inbox(ctx: CommandContext, pen_slug: String) -> Action
         }
     };
     let now_unix = unix_now_secs();
-    let _ = sweep_expired_sealed_secrets(&store, &rec.group_id, now_unix);
+    if let Err(err) = sweep_expired_sealed_secrets(&store, &rec.group_id, now_unix) {
+        tracing::warn!(
+            pen = %rec.pen_slug,
+            %err,
+            "failed sweeping expired sealed secrets before inbox sync"
+        );
+    }
     let master_seed = match load_master_seed_readonly(&keychain) {
         Ok(m) => m,
         Err(err) => {
@@ -1046,7 +1075,7 @@ pub async fn execute_sync_inbox(ctx: CommandContext, pen_slug: String) -> Action
     {
         Ok(gmk) => match sync_shouts(&client, &store, &state, &gmk, &sk_device, now_unix).await {
             Ok(out) if out.needs_layer0_resync => {
-                if let Ok((resynced, _)) = sync_authority_state_from_registry(
+                match sync_authority_state_from_registry(
                     &mut store,
                     &client,
                     &sk_device,
@@ -1054,25 +1083,61 @@ pub async fn execute_sync_inbox(ctx: CommandContext, pen_slug: String) -> Action
                 )
                 .await
                 {
-                    state = resynced;
-                    if let Ok(new_gmk) = load_or_unwrap_verified_pen_gmk(
-                        &mut store, &keychain, &client, &sk_device, &state,
-                    )
-                    .await
-                        && let Err(err) = sync_shouts_with_options(
-                            &client,
-                            &store,
-                            &state,
-                            &new_gmk,
-                            &sk_device,
-                            now_unix,
-                            &out.future_epoch_seqs,
+                    Ok((resynced, _)) => {
+                        state = resynced;
+                        match load_or_unwrap_verified_pen_gmk(
+                            &mut store, &keychain, &client, &sk_device, &state,
                         )
                         .await
-                    {
+                        {
+                            Ok(new_gmk) => {
+                                if let Err(err) = sync_shouts_with_options(
+                                    &client,
+                                    &store,
+                                    &state,
+                                    &new_gmk,
+                                    &sk_device,
+                                    now_unix,
+                                    &out.future_epoch_seqs,
+                                )
+                                .await
+                                {
+                                    tracing::warn!(
+                                        pen = %rec.pen_slug,
+                                        %err,
+                                        "shout retry sync failed after Layer-0 resync"
+                                    );
+                                    logs.push((
+                                        LogLevel::Warn,
+                                        format_safe_error("Shout retry sync failed", err),
+                                    ));
+                                }
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    pen = %rec.pen_slug,
+                                    %err,
+                                    "failed unwrapping pen GMK after Layer-0 resync for future-epoch shout"
+                                );
+                                logs.push((
+                                    LogLevel::Warn,
+                                    format_safe_error(
+                                        "Pen GMK unwrap failed after Layer-0 resync",
+                                        err,
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            pen = %rec.pen_slug,
+                            %err,
+                            "Layer-0 resync failed for future-epoch shout"
+                        );
                         logs.push((
                             LogLevel::Warn,
-                            format_safe_error("Shout retry sync failed", err),
+                            format_safe_error("Layer-0 resync failed for shout epoch", err),
                         ));
                     }
                 }
@@ -1283,24 +1348,54 @@ pub async fn execute_commit_add_own_forward(
         Ok(out) => {
             let dev = sanitize_single_line(&out.device_name);
             let pen = sanitize_single_line(&pen_slug);
-            let suffix = if out.door_closed {
-                " (door closed)"
+            let (logs, toast, close_live_door_id) = if out.door_closed {
+                (
+                    vec![(
+                        LogLevel::Ok,
+                        format!(
+                            "Forwarded device-add request for '{dev}' in '{pen}' to pen owner (door closed; local door secret wiped)."
+                        ),
+                    )],
+                    Some((
+                        LogLevel::Ok,
+                        format!(
+                            "Forwarded '{dev}' to pen owner (door closed; local door secret wiped)"
+                        ),
+                    )),
+                    Some(door_id_hex.clone()),
+                )
             } else {
-                " (local door secret wiped)"
+                (
+                    vec![
+                        (
+                            LogLevel::Ok,
+                            format!(
+                                "Forwarded device-add request for '{dev}' in '{pen}' to pen owner."
+                            ),
+                        ),
+                        (
+                            LogLevel::Warn,
+                            format!(
+                                "Failed closing door for '{pen}'; door remains open and local door secret was preserved so you can retry closing."
+                            ),
+                        ),
+                    ],
+                    Some((
+                        LogLevel::Warn,
+                        format!(
+                            "Forwarded '{dev}', but door close failed (local door secret preserved; retry closing)"
+                        ),
+                    )),
+                    None,
+                )
             };
-            let msg = format!(
-                "Forwarded device-add request for '{dev}' in '{pen}' to pen owner{suffix}."
-            );
             ActionReport {
-                logs: vec![(LogLevel::Ok, msg)],
-                toast: Some((
-                    LogLevel::Ok,
-                    format!("Forwarded '{dev}' to pen owner{suffix}"),
-                )),
+                logs,
+                toast,
                 refresh_snapshot: true,
-                resolved_request: Some((pen_slug.clone(), Some(door_id_hex.clone()), knock_id)),
+                resolved_request: Some((pen_slug.clone(), Some(door_id_hex), knock_id)),
                 refresh_approvals_pen: Some(pen_slug),
-                close_live_door_id: Some(door_id_hex),
+                close_live_door_id,
                 ..ActionReport::default()
             }
         }

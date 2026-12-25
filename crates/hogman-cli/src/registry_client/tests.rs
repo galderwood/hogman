@@ -105,7 +105,9 @@ fn ensure_success_status_sanitizes_control_chars_and_oversized_error_bodies() {
     let ok_json = br#"{"error":"invite has expired"}"#;
     let err = ensure_success_status(StatusCode::GONE, ok_json).unwrap_err();
     match err {
-        RegistryClientError::HttpStatus { status, message } => {
+        RegistryClientError::HttpStatus {
+            status, message, ..
+        } => {
             assert_eq!(status, 410);
             assert_eq!(message, "invite has expired");
         }
@@ -125,7 +127,9 @@ fn ensure_success_status_sanitizes_control_chars_and_oversized_error_bodies() {
     ] {
         let err = ensure_success_status(StatusCode::BAD_REQUEST, &malicious).unwrap_err();
         match err {
-            RegistryClientError::HttpStatus { status, message } => {
+            RegistryClientError::HttpStatus {
+                status, message, ..
+            } => {
                 assert_eq!(status, 400);
                 assert_eq!(
                     message, "Bad Request",
@@ -143,7 +147,9 @@ fn ensure_success_status_sanitizes_control_chars_and_oversized_error_bodies() {
     let err =
         ensure_success_status(StatusCode::BAD_GATEWAY, oversized_json.as_bytes()).unwrap_err();
     match err {
-        RegistryClientError::HttpStatus { status, message } => {
+        RegistryClientError::HttpStatus {
+            status, message, ..
+        } => {
             assert_eq!(status, 502);
             assert_eq!(message, "Bad Gateway");
         }
@@ -154,7 +160,9 @@ fn ensure_success_status_sanitizes_control_chars_and_oversized_error_bodies() {
     let raw_body = b"\x1b]0;pwned-title\x07<html><body>secret raw proxy dump</body></html>";
     let err = ensure_success_status(StatusCode::INTERNAL_SERVER_ERROR, raw_body).unwrap_err();
     match err {
-        RegistryClientError::HttpStatus { status, message } => {
+        RegistryClientError::HttpStatus {
+            status, message, ..
+        } => {
             assert_eq!(status, 500);
             assert_eq!(message, "Internal Server Error");
         }
@@ -832,4 +840,64 @@ async fn format_http_transport_error_preserves_custom_redirect_and_tls_cert_caus
     assert_eq!(tls_msg, format!("{tls_addr}: TLS certificate error"));
     assert_clean_transport_error(&tls_msg, &gid_hex);
     let _ = tls_srv.await;
+}
+
+#[test]
+fn rx12_and_rx13_claim_code_redaction_proxy_classifier_and_active_subscription_matching() {
+    use super::wire::{is_proxy_transport_error_message, redact_invite_tokens};
+
+    // RX-12: Case-insensitive claim-code redaction preserves PIG-XXXX-XXXX placeholder only.
+    assert_eq!(
+        redact_invite_tokens("code=pig-abcd-2345 mixed=Pig-12aB-34Cd upper=PIG-9Z8Y-7X6W"),
+        "code=[REDACTED_CLAIM_CODE] mixed=[REDACTED_CLAIM_CODE] upper=[REDACTED_CLAIM_CODE]"
+    );
+    assert_eq!(
+        redact_invite_tokens("example PIG-XXXX-XXXX and pig-xxxx-xxxx stay"),
+        "example PIG-XXXX-XXXX and pig-xxxx-xxxx stay"
+    );
+
+    // RX-12: Bare "407" (e.g., port 4070) or hostname "proxy.example.com" must NOT be classified
+    // as a proxy transport failure; genuine 407/proxy-connect errors MUST match.
+    assert!(!is_proxy_transport_error_message(
+        "tcp connect error: connection refused to 127.0.0.1:4070"
+    ));
+    assert!(!is_proxy_transport_error_message(
+        "failed to lookup address for proxy.example.com"
+    ));
+    assert!(is_proxy_transport_error_message(
+        "http status 407 proxy authentication required"
+    ));
+    assert!(is_proxy_transport_error_message(
+        "proxy connect error: connection refused"
+    ));
+    assert!(is_proxy_transport_error_message(
+        "unsuccessful tunnel response"
+    ));
+
+    // RX-13: Active subscription 409 check requires exact `active_subscription` or structured `code`.
+    let exact_err =
+        ensure_success_status(StatusCode::CONFLICT, br#"{"error":"active_subscription"}"#)
+            .unwrap_err();
+    assert!(exact_err.is_active_subscription_block());
+
+    let coded_err = ensure_success_status(
+        StatusCode::CONFLICT,
+        br#"{"code":"active_subscription","error":"cancel Stripe subscription first"}"#,
+    )
+    .unwrap_err();
+    assert!(coded_err.is_active_subscription_block());
+
+    let wrong_code_err = ensure_success_status(
+        StatusCode::CONFLICT,
+        br#"{"code":"other_conflict","error":"active_subscription"}"#,
+    )
+    .unwrap_err();
+    assert!(!wrong_code_err.is_active_subscription_block());
+
+    let prose_only_err = ensure_success_status(
+        StatusCode::CONFLICT,
+        br#"{"error":"cannot modify: not an active_subscription conflict"}"#,
+    )
+    .unwrap_err();
+    assert!(!prose_only_err.is_active_subscription_block());
 }

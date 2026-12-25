@@ -196,8 +196,14 @@ impl CertManager {
         }
 
         if authz_count != 1 {
-            if let Some(guard) = challenge_to_clean.take() {
-                let _ = guard.cleanup().await;
+            if let Some(guard) = challenge_to_clean.take()
+                && let Err(clean_err) = guard.cleanup().await
+            {
+                warn!(
+                    fqdn = %fqdn,
+                    error = %clean_err,
+                    "DNS-01 TXT cleanup failed after single-SAN authorization count mismatch"
+                );
             }
             return Err(AcmeError::SingleSanViolation(format!(
                 "expected exactly 1 ACME authorization, got {authz_count}"

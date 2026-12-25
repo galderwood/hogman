@@ -1633,12 +1633,23 @@ fn replace_binary_atomic(tmp_path: &Path, target: &Path, parent: &Path) -> anyho
         )
     })?;
     if let Err(err) = std::fs::rename(tmp_path, target) {
-        let _ = std::fs::rename(&backup, target);
+        if let Err(rollback_err) = std::fs::rename(&backup, target) {
+            return Err(err).with_context(|| {
+                format!(
+                    "failed moving staged update '{}' into '{}' AND rollback from backup '{}' failed ({rollback_err}); restore '{}' manually",
+                    tmp_path.display(),
+                    target.display(),
+                    backup.display(),
+                    backup.display()
+                )
+            });
+        }
         return Err(err).with_context(|| {
             format!(
-                "failed moving staged update '{}' into '{}'",
+                "failed moving staged update '{}' into '{}' (previous binary restored from '{}')",
                 tmp_path.display(),
-                target.display()
+                target.display(),
+                backup.display()
             )
         });
     }

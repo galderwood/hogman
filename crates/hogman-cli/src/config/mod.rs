@@ -30,9 +30,10 @@ mod types;
 #[cfg(test)]
 mod tests;
 
-pub use io::{clear_default_pen_if_matches, load_config, load_configured_proxy, save_config};
-pub use proxy::{
-    apply_proxy_for_upstream, redact_proxy_str, redact_proxy_url, validate_proxy_url,
+pub use io::{
+    clear_default_pen_if_matches, load_config, load_configured_proxy, mutate_config_atomic,
+    save_config,
 };
+pub use proxy::{apply_proxy_for_upstream, redact_proxy_str, redact_proxy_url, validate_proxy_url};
 pub use resolve::{ResolvedPenArg, resolve_effective_pen_arg};
 pub use types::{CONFIG_FILENAME, HogmanConfig, MAX_CONFIG_BYTES, config_path};

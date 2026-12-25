@@ -93,18 +93,18 @@ fn redact_claim_codes(input: &str) -> String {
     let mut i = 0usize;
     while i < bytes.len() {
         if i + 13 <= bytes.len()
-            && &bytes[i..i + 4] == b"PIG-"
+            && bytes[i..i + 4].eq_ignore_ascii_case(b"PIG-")
             && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
             && bytes[i + 4..i + 8]
                 .iter()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                .all(|b| b.is_ascii_alphanumeric())
             && bytes[i + 8] == b'-'
             && bytes[i + 9..i + 13]
                 .iter()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+                .all(|b| b.is_ascii_alphanumeric())
             && (i + 13 == bytes.len()
                 || !(bytes[i + 13].is_ascii_alphanumeric() || bytes[i + 13] == b'_'))
-            && &bytes[i..i + 13] != b"PIG-XXXX-XXXX"
+            && !bytes[i..i + 13].eq_ignore_ascii_case(b"PIG-XXXX-XXXX")
         {
             out.push_str("[REDACTED_CLAIM_CODE]");
             i += 13;
@@ -153,22 +153,37 @@ pub(super) fn ensure_success_status(status: StatusCode, body: &[u8]) -> Result<(
         .canonical_reason()
         .unwrap_or("unexpected HTTP status")
         .to_owned();
-    let message = if body.len() <= MAX_ERROR_BODY_BYTES
+    let (code, message) = if body.len() <= MAX_ERROR_BODY_BYTES
         && let Ok(parsed) = serde_json::from_slice::<WireErrorBody>(body)
         && is_safe_printable_ascii(&parsed.error)
     {
-        redact_invite_tokens(&parsed.error)
+        let safe_code = parsed
+            .code
+            .filter(|c| is_safe_printable_ascii(c))
+            .map(|c| redact_invite_tokens(&c));
+        (safe_code, redact_invite_tokens(&parsed.error))
     } else {
-        canonical
+        (None, canonical)
     };
     Err(RegistryClientError::HttpStatus {
         status: status.as_u16(),
+        code,
         message,
     })
 }
 
 /// Maximum number of `Error::source()` hops inspected when classifying a `reqwest::Error`.
 const MAX_ERROR_SOURCE_HOPS: usize = 16;
+
+pub(super) fn is_proxy_transport_error_message(lower: &str) -> bool {
+    lower.contains("407 proxy authentication required")
+        || lower.contains("proxy authentication required")
+        || lower.contains("proxy connect")
+        || lower.contains("proxy error")
+        || lower.contains("proxy headers")
+        || lower.contains("unsuccessful tunnel")
+        || lower.contains("tunnel error")
+}
 
 fn classify_io_message_fallback(lower: &str) -> Option<&'static str> {
     if lower.contains("failed to lookup address")
@@ -290,11 +305,7 @@ pub fn format_http_transport_error(err: &reqwest::Error, fallback_host: Option<&
 
         if !proxy_msg {
             let lower = node.to_string().to_ascii_lowercase();
-            if lower.contains("proxy")
-                || lower.contains("unsuccessful tunnel")
-                || lower.contains("tunnel error")
-                || lower.contains("407")
-            {
+            if is_proxy_transport_error_message(&lower) {
                 proxy_msg = true;
             }
         }
@@ -414,10 +425,11 @@ mod tests {
             redact_invite_tokens("expected PIG-XXXX-XXXX (uppercase letters and digits)"),
             "expected PIG-XXXX-XXXX (uppercase letters and digits)"
         );
-        // Non-matching tokens or partial words stay untouched.
+        // Non-matching tokens or partial words stay untouched; lowercase claim codes are redacted
+        // case-insensitively (`RX-12`).
         assert_eq!(
             redact_invite_tokens("FOOPIG-AB12-CD34 PIG-AB12-CD345 pig-ab12-cd34"),
-            "FOOPIG-AB12-CD34 PIG-AB12-CD345 pig-ab12-cd34"
+            "FOOPIG-AB12-CD34 PIG-AB12-CD345 [REDACTED_CLAIM_CODE]"
         );
     }
 }

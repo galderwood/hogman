@@ -8,6 +8,7 @@ use data_encoding::BASE64URL_NOPAD;
 use reqwest::Certificate;
 use tracing::warn;
 use url::Url;
+use zeroize::Zeroizing;
 
 use super::pop::{Ns1Action, sign_host_pop};
 use super::signer::HostKeySigner;
@@ -507,13 +508,18 @@ impl Ns1HttpClient {
             return Err(classify_ns1_error_response("POST /v1/eab", resp, (self.clock)()).await);
         }
 
-        let body = read_bounded_body(resp, MAX_JSON_RESPONSE_BYTES)
-            .await
-            .map_err(|e| {
-                AcmeError::DnsChallenge(format!("ns1 POST /v1/eab response body rejected: {e}"))
-            })?;
+        let body = Zeroizing::new(
+            read_bounded_body(resp, MAX_JSON_RESPONSE_BYTES)
+                .await
+                .map_err(|e| {
+                    AcmeError::DnsChallenge(format!("ns1 POST /v1/eab response body rejected: {e}"))
+                })?,
+        );
         let parsed: EabResponse = serde_json::from_slice(&body).map_err(|e| {
-            AcmeError::DnsChallenge(format!("invalid JSON from ns1 POST /v1/eab: {e}"))
+            AcmeError::DnsChallenge(format!(
+                "invalid JSON from ns1 POST /v1/eab: {}",
+                crate::redact_serde_json_error(&e)
+            ))
         })?;
 
         if parsed.kid.trim().is_empty() {
@@ -536,7 +542,7 @@ impl Ns1HttpClient {
         let contact_mailto = validate_contact_mailto(&parsed.contact)?;
 
         Ok(GtsEabCredentials {
-            key_id: parsed.kid,
+            key_id: parsed.kid.clone(),
             hmac_key,
             contact_mailto,
         })

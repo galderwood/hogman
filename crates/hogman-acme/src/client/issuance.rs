@@ -1,8 +1,12 @@
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
+use bytes::Bytes;
+use http_body_util::BodyExt as _;
 use instant_acme::{
-    Account, AccountBuilder, AuthorizationStatus, ChallengeType, Identifier, NewAccount, NewOrder,
-    OrderStatus,
+    Account, AccountBuilder, AuthorizationStatus, BodyWrapper, BytesResponse, ChallengeType,
+    HttpClient, Identifier, NewAccount, NewOrder, OrderStatus,
 };
 use rcgen::{CertificateParams, DistinguishedName, KeyPair, PKCS_ECDSA_P256_SHA256};
 use tracing::{debug, warn};
@@ -161,9 +165,9 @@ impl CertManager {
                     }
                 }
 
-                let mut challenge = authz
-                    .challenge(ChallengeType::Dns01)
-                    .ok_or_else(|| AcmeError::Protocol("ACME order offered no dns-01 challenge".into()))?;
+                let mut challenge = authz.challenge(ChallengeType::Dns01).ok_or_else(|| {
+                    AcmeError::Protocol("ACME order offered no dns-01 challenge".into())
+                })?;
                 let txt_value = challenge.key_authorization().dns_value();
                 let challenge_fqdn = fqdn.challenge_fqdn();
 
@@ -396,21 +400,78 @@ impl CertManager {
     }
 
     pub(super) fn account_builder(&self) -> Result<AccountBuilder> {
-        match self.resolved_custom_root_pem.as_deref() {
-            Some(pem_bytes) => {
-                // Materialize the already-validated in-memory PEM strictly into a private 0600
-                // ephemeral file inside our 0700 storage directory (immediately unlinked on drop)
-                // so `instant-acme` never re-opens any caller-configured path from disk.
-                let ephemeral_pem = crate::storage::create_ephemeral_0600_file(
-                    self.storage.root_dir(),
-                    "custom-root",
-                    pem_bytes,
-                )?;
-                Account::builder_with_root(ephemeral_pem.path())
-                    .map_err(|e| AcmeError::Protocol(format!("failed to load ACME root CA: {e}")))
-            }
-            None => Account::builder()
-                .map_err(|e| AcmeError::Protocol(format!("failed to init ACME client: {e}"))),
+        Ok(Account::builder_with_http(Box::new(
+            ReqwestAcmeHttpClient::new(self.http.clone(), MAX_CERT_CHAIN_BYTES),
+        )))
+    }
+}
+
+/// Hardened [`instant_acme::HttpClient`] backed by [`CertManager`]'s `reqwest::Client`.
+///
+/// Enforces `connect_timeout`, total request `timeout`, `no_proxy()`, `Policy::none()`,
+/// custom root CA trust, and bounded streaming body reads (`max_response_bytes`) on
+/// every ACME directory, account, order, authorization, challenge, and certificate fetch.
+#[derive(Clone, Debug)]
+pub(super) struct ReqwestAcmeHttpClient {
+    http: reqwest::Client,
+    max_response_bytes: usize,
+}
+
+impl ReqwestAcmeHttpClient {
+    pub(super) fn new(http: reqwest::Client, max_response_bytes: usize) -> Self {
+        Self {
+            http,
+            max_response_bytes,
         }
+    }
+}
+
+impl HttpClient for ReqwestAcmeHttpClient {
+    fn request(
+        &self,
+        req: http::Request<BodyWrapper<Bytes>>,
+    ) -> Pin<Box<dyn Future<Output = std::result::Result<BytesResponse, instant_acme::Error>> + Send>>
+    {
+        let http = self.http.clone();
+        let max_response_bytes = self.max_response_bytes;
+        Box::pin(async move {
+            let (parts, body) = req.into_parts();
+            let Ok(collected) = body.collect().await;
+            let body_bytes = collected.to_bytes();
+
+            let uri = parts.uri.to_string();
+            let mut builder = http.request(parts.method, &uri);
+            for (name, value) in &parts.headers {
+                builder = builder.header(name, value);
+            }
+            if !body_bytes.is_empty() {
+                builder = builder.body(body_bytes);
+            }
+
+            let resp = builder
+                .send()
+                .await
+                .map_err(|err| instant_acme::Error::Other(Box::new(err)))?;
+
+            let mut resp_builder = http::Response::builder()
+                .status(resp.status())
+                .version(resp.version());
+            if let Some(headers) = resp_builder.headers_mut() {
+                *headers = resp.headers().clone();
+            }
+            let (resp_parts, ()) = resp_builder
+                .body(())
+                .map_err(|err| instant_acme::Error::Other(Box::new(err)))?
+                .into_parts();
+
+            let resp_body = crate::read_bounded_body(resp, max_response_bytes)
+                .await
+                .map_err(|err| instant_acme::Error::Other(Box::new(err)))?;
+
+            Ok(BytesResponse {
+                parts: resp_parts,
+                body: Box::new(Bytes::from(resp_body)),
+            })
+        })
     }
 }

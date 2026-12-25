@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use instant_acme::{LetsEncrypt, RetryPolicy};
 use rustls::sign::CertifiedKey;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use super::build_certified_key;
 use crate::Result;
@@ -98,6 +99,14 @@ pub struct IssuedCertificate {
     pub key_pem: String,
     pub metadata: CertMetadata,
 }
+
+impl Drop for IssuedCertificate {
+    fn drop(&mut self) {
+        self.key_pem.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for IssuedCertificate {}
 
 impl fmt::Debug for IssuedCertificate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

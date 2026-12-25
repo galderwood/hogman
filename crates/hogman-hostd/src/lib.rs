@@ -1570,34 +1570,67 @@ pub fn preload_cached_certs_for_config(
             )
             .is_none()
         {
-            if storage.load_cert(&share.fqdn)?.is_some() {
-                warn!(
-                    fqdn = %share.fqdn,
-                    "skipping cached single-SAN certificate on startup because share has no active Layer-0 CertGrant"
-                );
-            } else {
-                info!(
-                    fqdn = %share.fqdn,
-                    "no active Layer-0 CertGrant on startup; background ACME worker will issue once granted"
-                );
+            match storage.load_cert(&share.fqdn) {
+                Ok(Some(_)) => {
+                    warn!(
+                        fqdn = %share.fqdn,
+                        "skipping cached single-SAN certificate on startup because share has no active Layer-0 CertGrant"
+                    );
+                }
+                Ok(None) => {
+                    info!(
+                        fqdn = %share.fqdn,
+                        "no active Layer-0 CertGrant on startup; background ACME worker will issue once granted"
+                    );
+                }
+                Err(err) => {
+                    warn!(
+                        fqdn = %share.fqdn,
+                        %err,
+                        "corrupt or unreadable cached single-SAN certificate on startup; ignoring while waiting for Layer-0 CertGrant"
+                    );
+                }
             }
             continue;
         }
-        if let Some(stored) = storage.load_cert(&share.fqdn)? {
-            let certified_key =
-                hogman_acme::build_certified_key(&stored.cert_pem, &stored.key_pem)?;
-            cert_resolver.insert_cert(&share.fqdn, certified_key);
-        } else if config.acme.is_some() {
-            info!(
-                fqdn = %share.fqdn,
-                "no cached single-SAN certificate yet; background ACME worker will issue once Layer-0 CertGrant is active"
-            );
-        } else {
-            warn!("no cached single-SAN certificate found in ACME storage for configured share");
-            debug!(
-                fqdn = %share.fqdn,
-                "missing cached single-SAN certificate in ACME storage for share"
-            );
+        match storage.load_cert(&share.fqdn) {
+            Ok(Some(stored)) => {
+                match hogman_acme::build_certified_key(&stored.cert_pem, &stored.key_pem) {
+                    Ok(certified_key) => {
+                        cert_resolver.insert_cert(&share.fqdn, certified_key);
+                    }
+                    Err(err) => {
+                        warn!(
+                            fqdn = %share.fqdn,
+                            %err,
+                            "cached single-SAN certificate failed key/cert verification on startup; treating as cache miss so ACME worker can re-issue"
+                        );
+                    }
+                }
+            }
+            Ok(None) => {
+                if config.acme.is_some() {
+                    info!(
+                        fqdn = %share.fqdn,
+                        "no cached single-SAN certificate yet; background ACME worker will issue once Layer-0 CertGrant is active"
+                    );
+                } else {
+                    warn!(
+                        "no cached single-SAN certificate found in ACME storage for configured share"
+                    );
+                    debug!(
+                        fqdn = %share.fqdn,
+                        "missing cached single-SAN certificate in ACME storage for share"
+                    );
+                }
+            }
+            Err(err) => {
+                warn!(
+                    fqdn = %share.fqdn,
+                    %err,
+                    "failed to load cached single-SAN certificate on startup; treating as cache miss so ACME worker can re-issue"
+                );
+            }
         }
     }
     Ok(())
@@ -1831,5 +1864,208 @@ mod nit2_tests {
 
         cli_ep.shutdown().await;
         srv_ep.shutdown().await;
+    }
+
+    #[test]
+    fn preload_cached_certs_for_config_treats_corrupt_and_mismatched_certs_as_cache_miss() {
+        use crate::config::{SetCookieGuardMode, ShareScope};
+        use crate::ssrf::IdentityHeaderConfig;
+        use hogman_acme::{AcmeProvider, AcmeStorage, CertMetadata, StoredCertificate};
+
+        hogman_net::ensure_crypto_provider();
+        let owner_sk = Ed25519SecretKey::generate().unwrap();
+        let owner_pk = owner_sk.public_key();
+        let (gid, rec_bundle) =
+            GeneratedRecoveryBundle::generate_for_genesis(&owner_pk, WrapAlg::X25519MlKem768)
+                .unwrap();
+        let host_sk = Ed25519SecretKey::generate().unwrap();
+        let host_pk = host_sk.public_key();
+        let host_kp = HybridKemKeyPair::generate_with_alg(WrapAlg::X25519MlKem768).unwrap();
+        let host_ek = host_kp.public_key().unwrap();
+        let host_pop = sign_device_pop(&host_sk, &gid, &host_ek).unwrap();
+        let gmk = Gmk::generate().unwrap();
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let genesis = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: gid,
+            seq: 1,
+            prev_hash: EntryHash::ZERO,
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: owner_pk,
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::Genesis(Box::new(GenesisOp {
+                pk_owner: owner_pk,
+                owner_key_alg: SigAlg::Ed25519,
+                pk_recovery: rec_bundle.pk_recovery,
+                recovery_key_alg: SigAlg::Ed25519,
+                ek_recovery: rec_bundle.ek_recovery.clone(),
+                enc_dk_recovery: rec_bundle.enc_dk_recovery.clone(),
+                initial_device_pubkey: host_pk,
+                initial_device_key_alg: SigAlg::Ed25519,
+                initial_device_ek: host_ek,
+                initial_device_pop: host_pop,
+                initial_device_is_host: true,
+                initial_device_wrap: wrap_gmk(
+                    &gmk,
+                    &host_kp.public_key().unwrap(),
+                    &gid,
+                    1,
+                    1,
+                    &host_pk,
+                )
+                .unwrap(),
+                recovery_wrap: wrap_gmk(
+                    &gmk,
+                    &rec_bundle.ek_recovery,
+                    &gid,
+                    1,
+                    1,
+                    &rec_bundle.pk_recovery,
+                )
+                .unwrap(),
+                key_commit: compute_key_commit(&gid, 1, 1, &gmk),
+                directory: encrypt_directory(
+                    &gmk,
+                    &gid,
+                    1,
+                    1,
+                    1,
+                    &owner_pk,
+                    &DirectorySnapshot::default(),
+                )
+                .unwrap(),
+                min_sig_alg: SigAlg::Ed25519,
+                min_wrap_alg: WrapAlg::X25519MlKem768,
+                freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                    &rec_bundle.sk_recovery,
+                    gid,
+                    now_unix - 60,
+                )
+                .unwrap(),
+                owner_ek_hash: None,
+            })),
+        }
+        .sign(&owner_sk)
+        .unwrap();
+        let state = AuthorityState::from_genesis(genesis.clone()).unwrap();
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "hm-preload-selfheal-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let storage = AcmeStorage::open(&temp_dir).unwrap();
+        let pen_apex = "p.hogman-test.example";
+        let valid_fqdn = format!("valid--mypen.{pen_apex}");
+        let mismatch_fqdn = format!("mismatch--mypen.{pen_apex}");
+        let corrupt_fqdn = format!("corrupt--mypen.{pen_apex}");
+
+        let mk_meta = |fqdn: &str| CertMetadata {
+            fqdn: fqdn.to_owned(),
+            provider: AcmeProvider::LetsEncrypt,
+            ca_directory_url: "https://acme.example/directory".to_owned(),
+            account_id: "acct-1".to_owned(),
+            ari_cert_id: None,
+            not_before_unix: now_unix - 60,
+            not_after_unix: now_unix + 86_400 * 60,
+            issued_at_unix: now_unix - 60,
+            ari_next_check_unix: None,
+            ari_window_start_unix: None,
+            ari_window_end_unix: None,
+            ari_selected_renew_unix: None,
+            ari_explanation_url: None,
+        };
+
+        let valid_pair = rcgen::generate_simple_self_signed(vec![valid_fqdn.clone()]).unwrap();
+        storage
+            .save_cert(&StoredCertificate {
+                cert_pem: valid_pair.cert.pem(),
+                key_pem: valid_pair.signing_key.serialize_pem(),
+                meta: mk_meta(&valid_fqdn),
+            })
+            .unwrap();
+
+        let pair_a = rcgen::generate_simple_self_signed(vec![mismatch_fqdn.clone()]).unwrap();
+        let pair_b = rcgen::generate_simple_self_signed(vec![mismatch_fqdn.clone()]).unwrap();
+        storage
+            .save_cert(&StoredCertificate {
+                cert_pem: pair_a.cert.pem(),
+                key_pem: pair_b.signing_key.serialize_pem(),
+                meta: mk_meta(&mismatch_fqdn),
+            })
+            .unwrap();
+
+        hogman_acme::storage::atomic_write_file(
+            &storage.cert_bundle_path(&corrupt_fqdn).unwrap(),
+            b"{corrupt json",
+        )
+        .unwrap();
+
+        let mk_share = |fqdn: &str| ShareConfig {
+            fqdn: fqdn.to_owned(),
+            scope: ShareScope::RootPen,
+            target: UpstreamTarget::Http {
+                url: url::Url::parse("http://127.0.0.1:8080").unwrap(),
+                upstream_host: None,
+            },
+            identity_headers: IdentityHeaderConfig::default(),
+            set_cookie_guard: SetCookieGuardMode::Strip,
+        };
+
+        let cfg = HostdConfig {
+            group_id: gid,
+            pen_apex: pen_apex.to_owned(),
+            host_secret_key_hex: hex::encode(host_sk.as_bytes()),
+            host_secret_key_file: None,
+            pinned_genesis_hash: Some(genesis.entry_hash().unwrap()),
+            pinned_pk_owner: Some(owner_pk),
+            min_owner_epoch: 1,
+            allowed_relay_urls: Vec::new(),
+            allow_relay_disabled: true,
+            allow_insecure_http: true,
+            bind_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            authority_log_path: None,
+            acme_storage_dir: Some(temp_dir.clone()),
+            acme: None,
+            pen_slug_binding: None,
+            admission_voucher: None,
+            registry_watch: None,
+            ca_bundle: crate::sidecar::CaBundleConfig::default(),
+            sealed_sidecar: false,
+            upstream_policy: crate::ssrf::UpstreamPolicy::default(),
+            shares: vec![
+                mk_share(&valid_fqdn),
+                mk_share(&mismatch_fqdn),
+                mk_share(&corrupt_fqdn),
+            ],
+            config_path: None,
+            shares_file: None,
+            pid_file: None,
+            cert_status_file: None,
+            max_streams_per_peer: 16,
+            max_requests_per_share: 16,
+            tls_handshake_timeout_ms: 5_000,
+            http_header_timeout_ms: 5_000,
+        };
+
+        let resolver = ShareCertResolver::new();
+        preload_cached_certs_for_config(&cfg, &state, &host_pk, &resolver, None)
+            .expect("corrupt or mismatched cached certs must NOT abort startup");
+        assert!(
+            resolver.has_cert(&valid_fqdn),
+            "valid sibling share cert must still preload"
+        );
+        assert!(!resolver.has_cert(&mismatch_fqdn));
+        assert!(!resolver.has_cert(&corrupt_fqdn));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

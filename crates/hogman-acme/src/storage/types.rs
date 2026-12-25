@@ -4,20 +4,13 @@ use std::path::PathBuf;
 
 use instant_acme::AccountCredentials;
 use serde::{Deserialize, Serialize};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::AcmeProvider;
 
 /// Default exponential retry backoff schedule persisted in `retry.json` (seconds).
-pub const DEFAULT_RETRY_BACKOFF_SECS: &[u64] = &[
-    5,
-    15,
-    45,
-    2 * 60,
-    5 * 60,
-    15 * 60,
-    30 * 60,
-    60 * 60,
-];
+pub const DEFAULT_RETRY_BACKOFF_SECS: &[u64] =
+    &[5, 15, 45, 2 * 60, 5 * 60, 15 * 60, 30 * 60, 60 * 60];
 
 /// Status returned by ephemeral storage checks (e.g. `tmpfs` detection).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,7 +45,7 @@ impl fmt::Debug for StoredAccount {
     }
 }
 
-/// Persisted certificate metadata (`certs/<fqdn>/meta.json`).
+/// Persisted certificate metadata stored inside `certs/<fqdn>/bundle.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CertMetadata {
     pub fqdn: String,
@@ -76,13 +69,21 @@ pub struct CertMetadata {
     pub ari_explanation_url: Option<String>,
 }
 
-/// Persisted certificate bundle (`cert.pem`, `key.pem`, `meta.json`).
+/// Persisted certificate bundle (`certs/<fqdn>/bundle.json`).
 #[derive(Clone, PartialEq, Eq)]
 pub struct StoredCertificate {
     pub cert_pem: String,
     pub key_pem: String,
     pub meta: CertMetadata,
 }
+
+impl Drop for StoredCertificate {
+    fn drop(&mut self) {
+        self.key_pem.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for StoredCertificate {}
 
 impl fmt::Debug for StoredCertificate {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

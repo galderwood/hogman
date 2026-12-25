@@ -2,14 +2,15 @@ use std::fmt;
 use std::fs::{self, File, TryLockError};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use super::AcmeStorage;
 use super::fs_helpers::{
-    create_new_0600, ensure_dir_0700, open_lock_file_0600, validate_storage_segment,
+    MAX_LOCK_FILE_BYTES, create_new_0600, ensure_dir_0700, open_lock_file_0600,
+    read_private_file_0600, validate_storage_segment,
 };
 use crate::ns1::random_bytes;
 use crate::{AcmeError, Result};
@@ -39,18 +40,13 @@ struct ExclusiveLockPayload {
 
 /// Active lock guard held for a storage key (either OS `flock` or atomic `O_CREAT | O_EXCL` file).
 pub struct StorageLockGuard {
+    key: String,
     kind: LockGuardKind,
 }
 
 enum LockGuardKind {
-    Flock {
-        file: File,
-        path: PathBuf,
-    },
-    ExclusiveFile {
-        path: PathBuf,
-        owner_nonce: String,
-    },
+    Flock { file: File, path: PathBuf },
+    ExclusiveFile { path: PathBuf, owner_nonce: String },
 }
 
 impl fmt::Debug for StorageLockGuard {
@@ -58,11 +54,13 @@ impl fmt::Debug for StorageLockGuard {
         match &self.kind {
             LockGuardKind::Flock { path, .. } => f
                 .debug_struct("StorageLockGuard")
+                .field("key", &self.key)
                 .field("mode", &"flock")
                 .field("path", path)
                 .finish(),
             LockGuardKind::ExclusiveFile { path, .. } => f
                 .debug_struct("StorageLockGuard")
+                .field("key", &self.key)
                 .field("mode", &"exclusive_file")
                 .field("path", path)
                 .finish(),
@@ -74,6 +72,10 @@ impl StorageLockGuard {
     /// Returns `true` if this lock was acquired via the NFS/SMB `O_CREAT | O_EXCL` fallback.
     pub fn is_exclusive_file_fallback(&self) -> bool {
         matches!(self.kind, LockGuardKind::ExclusiveFile { .. })
+    }
+
+    pub(crate) fn key(&self) -> &str {
+        &self.key
     }
 }
 
@@ -87,13 +89,39 @@ impl Drop for StorageLockGuard {
                 // Only remove the lockfile if we are still its owner; a slow holder
                 // whose stale lock was taken over after 5 minutes must never unlink
                 // the new owner's lockfile.
-                if let Ok(raw) = fs::read(path)
+                if let Ok(Some(raw)) = read_private_file_0600(path, MAX_LOCK_FILE_BYTES)
                     && let Ok(payload) = serde_json::from_slice::<ExclusiveLockPayload>(&raw)
                     && payload.owner_nonce == *owner_nonce
                 {
                     let _ = fs::remove_file(path);
                 }
             }
+        }
+    }
+}
+
+pub(super) enum LockAttemptError {
+    Contended(String),
+    Fatal(AcmeError),
+}
+
+impl From<AcmeError> for LockAttemptError {
+    fn from(err: AcmeError) -> Self {
+        Self::Fatal(err)
+    }
+}
+
+impl From<io::Error> for LockAttemptError {
+    fn from(err: io::Error) -> Self {
+        Self::Fatal(AcmeError::Io(err))
+    }
+}
+
+impl LockAttemptError {
+    pub(super) fn into_acme_error(self) -> AcmeError {
+        match self {
+            Self::Contended(msg) => AcmeError::Storage(msg),
+            Self::Fatal(err) => err,
         }
     }
 }
@@ -105,6 +133,42 @@ impl AcmeStorage {
     /// `ENOSYS`, or `ErrorKind::Unsupported`, typical on NFS/SMB mounts), transparently
     /// falls back to an atomic `O_CREAT | O_EXCL` lockfile with 5-minute stale-lock takeover.
     pub fn try_lock(&self, key: &str) -> Result<StorageLockGuard> {
+        self.try_lock_inner(key)
+            .map_err(LockAttemptError::into_acme_error)
+    }
+
+    /// Acquires an exclusive lock for `key`, retrying with bounded backoff up to `timeout`
+    /// when another thread/process momentarily holds the lock. Fatal filesystem/security
+    /// errors fail immediately without retrying.
+    pub(super) fn lock_with_timeout(
+        &self,
+        key: &str,
+        timeout: Duration,
+    ) -> Result<StorageLockGuard> {
+        let deadline = Instant::now() + timeout;
+        let mut delay = Duration::from_millis(2);
+        let max_delay = Duration::from_millis(25);
+        loop {
+            match self.try_lock_inner(key) {
+                Ok(guard) => return Ok(guard),
+                Err(LockAttemptError::Fatal(err)) => return Err(err),
+                Err(LockAttemptError::Contended(msg)) => {
+                    let now = Instant::now();
+                    if now >= deadline {
+                        return Err(AcmeError::Storage(msg));
+                    }
+                    let remaining = deadline.saturating_duration_since(now);
+                    std::thread::sleep(delay.min(remaining));
+                    delay = (delay * 2).min(max_delay);
+                }
+            }
+        }
+    }
+
+    pub(super) fn try_lock_inner(
+        &self,
+        key: &str,
+    ) -> std::result::Result<StorageLockGuard, LockAttemptError> {
         validate_storage_segment(key)?;
         let locks_dir = self.root_dir.join("locks");
         ensure_dir_0700(&locks_dir)?;
@@ -115,6 +179,7 @@ impl AcmeStorage {
             match file.try_lock() {
                 Ok(()) => {
                     return Ok(StorageLockGuard {
+                        key: key.to_owned(),
                         kind: LockGuardKind::Flock {
                             file,
                             path: flock_path,
@@ -122,7 +187,7 @@ impl AcmeStorage {
                     });
                 }
                 Err(TryLockError::WouldBlock) => {
-                    return Err(AcmeError::Storage(format!(
+                    return Err(LockAttemptError::Contended(format!(
                         "lock {key:?} is already held by another process"
                     )));
                 }
@@ -134,7 +199,7 @@ impl AcmeStorage {
                     );
                 }
                 Err(TryLockError::Error(err)) => {
-                    return Err(AcmeError::Io(err));
+                    return Err(LockAttemptError::Fatal(AcmeError::Io(err)));
                 }
             }
         }
@@ -142,7 +207,11 @@ impl AcmeStorage {
         self.acquire_exclusive_lockfile(&locks_dir, key)
     }
 
-    fn acquire_exclusive_lockfile(&self, locks_dir: &Path, key: &str) -> Result<StorageLockGuard> {
+    fn acquire_exclusive_lockfile(
+        &self,
+        locks_dir: &Path,
+        key: &str,
+    ) -> std::result::Result<StorageLockGuard, LockAttemptError> {
         let lock_path = locks_dir.join(format!("{key}.excl.lock"));
         let reclaim_gate_path = locks_dir.join(format!("{key}.excl.reclaim"));
         let owner_nonce = hex::encode(random_bytes(16)?);
@@ -150,13 +219,13 @@ impl AcmeStorage {
 
         for attempt in 0..3 {
             let now = (self.clock)();
-            match create_and_write_exclusive_lock(&lock_path, now, &owner_nonce) {
+            match create_and_write_exclusive_lock(key, &lock_path, now, &owner_nonce) {
                 Ok(guard) => return Ok(guard),
                 Err(ExclusiveCreateError::AlreadyExists) => {
                     match inspect_lockfile_staleness(&lock_path, now, stale_secs) {
                         LockfileStatus::NotFound => continue,
                         LockfileStatus::Fresh => {
-                            return Err(AcmeError::Storage(format!(
+                            return Err(LockAttemptError::Contended(format!(
                                 "exclusive lockfile for {key:?} is already held"
                             )));
                         }
@@ -172,7 +241,7 @@ impl AcmeStorage {
                                 stale_secs,
                             )?
                             else {
-                                return Err(AcmeError::Storage(format!(
+                                return Err(LockAttemptError::Contended(format!(
                                     "exclusive lockfile for {key:?} is already held"
                                 )));
                             };
@@ -183,7 +252,7 @@ impl AcmeStorage {
                                 match inspect_lockfile_staleness(&lock_path, now, stale_secs) {
                                     LockfileStatus::NotFound => continue,
                                     LockfileStatus::Fresh => {
-                                        return Err(AcmeError::Storage(format!(
+                                        return Err(LockAttemptError::Contended(format!(
                                             "exclusive lockfile for {key:?} is already held"
                                         )));
                                     }
@@ -202,7 +271,9 @@ impl AcmeStorage {
                             match fs::rename(&lock_path, &unique_reclaim_path) {
                                 Ok(()) => {}
                                 Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-                                Err(err) => return Err(AcmeError::Io(err)),
+                                Err(err) => {
+                                    return Err(LockAttemptError::Fatal(AcmeError::Io(err)));
+                                }
                             }
 
                             if !verify_reclaimed_lockfile(
@@ -212,7 +283,7 @@ impl AcmeStorage {
                                 stale_secs,
                             ) {
                                 restore_reclaimed_lockfile(&unique_reclaim_path, &lock_path);
-                                return Err(AcmeError::Storage(format!(
+                                return Err(LockAttemptError::Contended(format!(
                                     "exclusive lockfile for {key:?} is already held"
                                 )));
                             }
@@ -225,23 +296,30 @@ impl AcmeStorage {
                             );
                             let _ = fs::remove_file(&unique_reclaim_path);
 
-                            match create_and_write_exclusive_lock(&lock_path, now, &owner_nonce) {
+                            match create_and_write_exclusive_lock(
+                                key,
+                                &lock_path,
+                                now,
+                                &owner_nonce,
+                            ) {
                                 Ok(guard) => return Ok(guard),
                                 Err(ExclusiveCreateError::AlreadyExists) => {
-                                    return Err(AcmeError::Storage(format!(
+                                    return Err(LockAttemptError::Contended(format!(
                                         "exclusive lockfile for {key:?} is already held"
                                     )));
                                 }
-                                Err(ExclusiveCreateError::Other(err)) => return Err(err),
+                                Err(ExclusiveCreateError::Other(err)) => {
+                                    return Err(LockAttemptError::Fatal(err));
+                                }
                             }
                         }
                     }
                 }
-                Err(ExclusiveCreateError::Other(err)) => return Err(err),
+                Err(ExclusiveCreateError::Other(err)) => return Err(LockAttemptError::Fatal(err)),
             }
         }
 
-        Err(AcmeError::Storage(format!(
+        Err(LockAttemptError::Contended(format!(
             "failed to acquire exclusive lockfile for {key:?}"
         )))
     }
@@ -256,7 +334,7 @@ impl AcmeStorage {
     ) -> Result<Option<StorageLockGuard>> {
         let gate_nonce = hex::encode(random_bytes(16)?);
         for attempt in 0..2 {
-            match create_and_write_exclusive_lock(gate_path, now_unix, &gate_nonce) {
+            match create_and_write_exclusive_lock(key, gate_path, now_unix, &gate_nonce) {
                 Ok(guard) => return Ok(Some(guard)),
                 Err(ExclusiveCreateError::AlreadyExists) => {
                     match inspect_lockfile_staleness(gate_path, now_unix, stale_secs) {
@@ -304,6 +382,7 @@ enum ExclusiveCreateError {
 }
 
 fn create_and_write_exclusive_lock(
+    key: &str,
     lock_path: &Path,
     now_unix: i64,
     owner_nonce: &str,
@@ -325,6 +404,7 @@ fn create_and_write_exclusive_lock(
                 return Err(ExclusiveCreateError::Other(AcmeError::Io(err)));
             }
             Ok(StorageLockGuard {
+                key: key.to_owned(),
                 kind: LockGuardKind::ExclusiveFile {
                     path: lock_path.to_path_buf(),
                     owner_nonce: owner_nonce.to_owned(),
@@ -345,9 +425,9 @@ enum LockfileStatus {
 }
 
 fn inspect_lockfile_staleness(lock_path: &Path, now_unix: i64, stale_secs: i64) -> LockfileStatus {
-    let raw = match fs::read(lock_path) {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return LockfileStatus::NotFound,
+    let raw = match read_private_file_0600(lock_path, MAX_LOCK_FILE_BYTES) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => return LockfileStatus::NotFound,
         Err(_) => return LockfileStatus::Fresh,
     };
 
@@ -362,7 +442,8 @@ fn inspect_lockfile_staleness(lock_path: &Path, now_unix: i64, stale_secs: i64) 
 
     // Fall back to filesystem mtime if payload was not yet written or unreadable;
     // treat brand-new empty files as fresh (not stale).
-    if let Ok(meta) = fs::metadata(lock_path)
+    if let Ok(meta) = fs::symlink_metadata(lock_path)
+        && !meta.file_type().is_symlink()
         && let Ok(modified) = meta.modified()
         && let Ok(mod_dur) = modified.duration_since(UNIX_EPOCH)
     {
@@ -380,7 +461,7 @@ fn verify_reclaimed_lockfile(
     now_unix: i64,
     stale_secs: i64,
 ) -> bool {
-    let Ok(raw) = fs::read(reclaimed_path) else {
+    let Ok(Some(raw)) = read_private_file_0600(reclaimed_path, MAX_LOCK_FILE_BYTES) else {
         return false;
     };
     match expected_nonce {

@@ -4,7 +4,7 @@ use std::pin::Pin;
 
 use instant_acme::ExternalAccountKey;
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use super::pop::HostPoP;
 use crate::{AcmeError, Result};
@@ -70,6 +70,8 @@ impl Drop for GtsEabCredentials {
     }
 }
 
+impl ZeroizeOnDrop for GtsEabCredentials {}
+
 impl fmt::Debug for GtsEabCredentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GtsEabCredentials")
@@ -134,12 +136,30 @@ pub struct EabRequest {
 }
 
 /// Wire response body from `POST /v1/eab` (exact field parity with Go `challenge-dns`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EabResponse {
     pub kid: String,
     pub hmac_b64url: String,
     pub contact: String,
+}
+
+impl Drop for EabResponse {
+    fn drop(&mut self) {
+        self.hmac_b64url.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for EabResponse {}
+
+impl fmt::Debug for EabResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EabResponse")
+            .field("kid", &self.kid)
+            .field("hmac_b64url", &"[REDACTED]")
+            .field("contact", &self.contact)
+            .finish()
+    }
 }
 
 /// Object-safe async trait for DNS-01 challenge TXT management and lazy GTS EAB minting.

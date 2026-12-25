@@ -1450,9 +1450,12 @@ name = "hogman-acme"
 version = "0.2.8"
 dependencies = [
  "blake3",
+ "bytes",
  "data-encoding",
  "hex",
  "hogman-dag",
+ "http",
+ "http-body-util",
  "instant-acme",
  "libc",
  "rcgen",

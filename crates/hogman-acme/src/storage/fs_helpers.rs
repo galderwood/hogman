@@ -1,9 +1,9 @@
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read as _, Write};
+use std::io::{self, Read as _, Seek as _, Write};
 use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 
 use super::StoragePersistenceStatus;
 use crate::ns1::random_bytes;
@@ -49,7 +49,10 @@ pub fn detect_ephemeral_from_mountinfo(path: &Path, mountinfo: &str) -> StorageP
         let fs_type = right_fields[0].to_owned();
         if path.starts_with(&mount_point) {
             let score = mount_point.as_os_str().len();
-            if best.as_ref().is_none_or(|(best_len, _, _)| score >= *best_len) {
+            if best
+                .as_ref()
+                .is_none_or(|(best_len, _, _)| score >= *best_len)
+            {
                 best = Some((score, mount_point, fs_type));
             }
         }
@@ -84,7 +87,10 @@ pub fn detect_ephemeral_from_proc_mounts(
         let fs_type = fields[2].to_owned();
         if path.starts_with(&mount_point) {
             let score = mount_point.as_os_str().len();
-            if best.as_ref().is_none_or(|(best_len, _, _)| score >= *best_len) {
+            if best
+                .as_ref()
+                .is_none_or(|(best_len, _, _)| score >= *best_len)
+            {
                 best = Some((score, mount_point, fs_type));
             }
         }
@@ -130,8 +136,30 @@ fn resolve_existing_ancestor(path: &Path) -> PathBuf {
     }
 }
 
-/// Atomically writes `data` to `target` using `write-temp + fsync + rename` with
-/// `0600` permissions on Unix.
+/// Maximum size accepted for `account-{le,gts}.json` (`64 KiB`).
+pub(super) const MAX_ACCOUNT_FILE_BYTES: u64 = 64 * 1024;
+
+/// Maximum size accepted for `retry.json` (`512 KiB`).
+pub(super) const MAX_RETRY_STATE_BYTES: u64 = 512 * 1024;
+
+/// Maximum size accepted for `certs/<fqdn>/bundle.json` (`2 MiB`).
+pub(super) const MAX_CERT_BUNDLE_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Maximum size accepted for legacy `certs/<fqdn>/cert.pem` (`1 MiB`).
+pub(super) const MAX_LEGACY_CERT_PEM_BYTES: u64 = 1024 * 1024;
+
+/// Maximum size accepted for legacy `certs/<fqdn>/key.pem` (`64 KiB`).
+pub(super) const MAX_LEGACY_KEY_PEM_BYTES: u64 = 64 * 1024;
+
+/// Maximum size accepted for legacy `certs/<fqdn>/meta.json` (`64 KiB`).
+pub(super) const MAX_LEGACY_META_BYTES: u64 = 64 * 1024;
+
+/// Maximum size accepted for exclusive lockfile metadata (`4 KiB`).
+pub(super) const MAX_LOCK_FILE_BYTES: u64 = 4 * 1024;
+
+/// Atomically writes `data` to `target` using `write-temp + fsync + rename + dir-fsync`
+/// with `0600` permissions on Unix. Zero-wipes and unlinks the temporary file on any
+/// error so private key material is never left behind in `.tmp-*` files.
 pub fn atomic_write_file(target: &Path, data: &[u8]) -> Result<()> {
     let parent = target.parent().ok_or_else(|| {
         AcmeError::Storage(format!(
@@ -148,33 +176,141 @@ pub fn atomic_write_file(target: &Path, data: &[u8]) -> Result<()> {
     let nonce = hex::encode(random_bytes(8)?);
     let tmp_path = parent.join(format!(".{file_name}.tmp-{}-{nonce}", std::process::id()));
 
+    let mut file = create_new_0600(&tmp_path)?;
     let write_res = (|| -> io::Result<()> {
-        let mut file = create_new_0600(&tmp_path)?;
         file.write_all(data)?;
         file.sync_all()?;
         #[cfg(unix)]
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
         drop(file);
         fs::rename(&tmp_path, target)?;
-        // Best-effort parent directory fsync for crash-safe rename durability.
-        if let Ok(dir) = File::open(parent) {
-            let _ = dir.sync_all();
-        }
+        sync_dir_no_follow(parent)?;
         Ok(())
     })();
 
     if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
+        if fs::symlink_metadata(&tmp_path).is_ok() {
+            zero_wipe_and_remove_file(&tmp_path);
+        }
         return Err(AcmeError::Io(err));
     }
     Ok(())
 }
 
-pub(super) fn ensure_dir_0700(dir: &Path) -> Result<()> {
-    fs::create_dir_all(dir)?;
+/// Best-effort overwrites a regular non-symlink file with zeros and syncs it before
+/// unlinking so private key material does not linger on disk after failed writes or GC.
+pub(super) fn zero_wipe_and_remove_file(path: &Path) {
+    let mut opts = OpenOptions::new();
+    opts.write(true);
     #[cfg(unix)]
     {
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        opts.custom_flags(unix_o_nofollow() | unix_o_nonblock());
+    }
+    if let Ok(mut file) = opts.open(path)
+        && let Ok(meta) = file.metadata()
+        && meta.file_type().is_file()
+    {
+        let len = meta.len();
+        if len > 0 && file.seek(io::SeekFrom::Start(0)).is_ok() {
+            let zeros = [0u8; 8192];
+            let mut remaining = len;
+            while remaining > 0 {
+                let chunk = remaining.min(zeros.len() as u64) as usize;
+                if file.write_all(&zeros[..chunk]).is_err() {
+                    break;
+                }
+                remaining -= chunk as u64;
+            }
+            let _ = file.sync_all();
+        }
+    }
+    let _ = fs::remove_file(path);
+}
+
+fn sync_dir_no_follow(dir: &Path) -> io::Result<()> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        opts.custom_flags(unix_o_nofollow() | unix_o_nonblock());
+    }
+    let dir_file = opts.open(dir)?;
+    match dir_file.sync_all() {
+        Ok(()) => Ok(()),
+        #[cfg(unix)]
+        Err(err)
+            if matches!(
+                err.raw_os_error(),
+                Some(libc::EINVAL) | Some(libc::EOPNOTSUPP) | Some(libc::EROFS)
+            ) || err.kind() == io::ErrorKind::Unsupported =>
+        {
+            Ok(())
+        }
+        #[cfg(not(unix))]
+        Err(err) if err.kind() == io::ErrorKind::Unsupported => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+pub(super) fn ensure_dir_0700(dir: &Path) -> Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(AcmeError::Storage(format!(
+                    "refusing symlink ACME directory {}",
+                    dir.display()
+                )));
+            }
+            if !meta.is_dir() {
+                return Err(AcmeError::Storage(format!(
+                    "ACME storage path {} is not a directory",
+                    dir.display()
+                )));
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            {
+                fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(dir)?;
+            }
+            #[cfg(not(unix))]
+            {
+                fs::create_dir_all(dir)?;
+            }
+        }
+        Err(err) => return Err(AcmeError::Io(err)),
+    }
+
+    #[cfg(unix)]
+    {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        opts.custom_flags(unix_o_nofollow() | unix_o_nonblock());
+        let dir_file = opts.open(dir).map_err(|err| {
+            AcmeError::Storage(format!(
+                "refusing to open ACME directory {} with O_NOFOLLOW: {err}",
+                dir.display()
+            ))
+        })?;
+        let meta = dir_file.metadata()?;
+        if !meta.is_dir() {
+            return Err(AcmeError::Storage(format!(
+                "ACME storage path {} is not a directory",
+                dir.display()
+            )));
+        }
+        let expected_uid = current_effective_uid().map_err(AcmeError::Storage)?;
+        let dir_uid = meta.uid();
+        if dir_uid != expected_uid {
+            return Err(AcmeError::Storage(format!(
+                "ACME directory {} is owned by UID {dir_uid}, expected current UID {expected_uid}",
+                dir.display()
+            )));
+        }
+        dir_file.set_permissions(fs::Permissions::from_mode(0o700))?;
     }
     Ok(())
 }
@@ -183,16 +319,173 @@ pub(super) fn create_new_0600(path: &Path) -> io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
-    opts.mode(0o600);
+    {
+        opts.mode(0o600);
+        opts.custom_flags(unix_o_nofollow() | unix_o_nonblock());
+    }
     opts.open(path)
 }
 
-pub(super) fn open_lock_file_0600(path: &Path) -> io::Result<File> {
+pub(super) fn open_lock_file_0600(path: &Path) -> Result<File> {
     let mut opts = OpenOptions::new();
     opts.read(true).write(true).create(true);
     #[cfg(unix)]
-    opts.mode(0o600);
-    opts.open(path)
+    {
+        opts.mode(0o600);
+        opts.custom_flags(unix_o_nofollow() | unix_o_nonblock());
+    }
+    let file = opts.open(path).map_err(|err| {
+        AcmeError::Storage(format!(
+            "failed to open lock file {} with O_NOFOLLOW: {err}",
+            path.display()
+        ))
+    })?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(AcmeError::Storage(format!(
+            "lock path {} must be a regular file",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        let expected_uid = current_effective_uid().map_err(AcmeError::Storage)?;
+        let file_uid = meta.uid();
+        if file_uid != expected_uid {
+            return Err(AcmeError::Storage(format!(
+                "lock file {} is owned by UID {file_uid}, expected current UID {expected_uid}",
+                path.display()
+            )));
+        }
+        let file_mode = meta.permissions().mode() & 0o7777;
+        if (file_mode & 0o7177) != 0 {
+            return Err(AcmeError::Storage(format!(
+                "lock file {} has unsafe permissions {:04o}; expected 0600",
+                path.display(),
+                file_mode
+            )));
+        }
+        if file_mode != 0o600 {
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    Ok(file)
+}
+
+/// Opens a private ACME storage file strictly with `O_NOFOLLOW | O_NONBLOCK`, verifies
+/// parent non-symlink/ownership, `fstat` regular-file type, `meta.uid() == expected_uid`,
+/// `(mode & 0o7177) == 0`, and reads at most `max_bytes` fail-closed.
+///
+/// Returns `Ok(None)` strictly when the file (or its parent directory) does not exist.
+pub(super) fn read_private_file_0600(path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>> {
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let parent_meta = match fs::symlink_metadata(parent) {
+        Ok(m) => m,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(AcmeError::Storage(format!(
+                "failed to stat parent directory of private ACME file {}: {err}",
+                path.display()
+            )));
+        }
+    };
+    if parent_meta.file_type().is_symlink() || !parent_meta.is_dir() {
+        return Err(AcmeError::Storage(format!(
+            "parent {} of private ACME file {} must be a real directory",
+            parent.display(),
+            path.display()
+        )));
+    }
+
+    #[cfg(unix)]
+    let expected_uid = {
+        let uid = current_effective_uid().map_err(AcmeError::Storage)?;
+        let parent_uid = parent_meta.uid();
+        if parent_uid != uid {
+            return Err(AcmeError::Storage(format!(
+                "parent directory {} of private ACME file {} is owned by UID {parent_uid}, expected current UID {uid}",
+                parent.display(),
+                path.display()
+            )));
+        }
+        let parent_mode = parent_meta.permissions().mode() & 0o7777;
+        if (parent_mode & 0o022) != 0 {
+            return Err(AcmeError::Storage(format!(
+                "parent directory {} of private ACME file {} has unsafe permissions {:04o}; must not be group/world-writable",
+                parent.display(),
+                path.display(),
+                parent_mode
+            )));
+        }
+        uid
+    };
+
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        opts.custom_flags(unix_o_nofollow() | unix_o_nonblock());
+    }
+    let file = match opts.open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(AcmeError::Storage(format!(
+                "refusing to open private ACME file {} with O_NOFOLLOW: {err}",
+                path.display()
+            )));
+        }
+    };
+    let meta = file.metadata().map_err(|err| {
+        AcmeError::Storage(format!(
+            "failed to fstat private ACME file {}: {err}",
+            path.display()
+        ))
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(AcmeError::Storage(format!(
+            "private ACME path {} must be a regular file",
+            path.display()
+        )));
+    }
+
+    #[cfg(unix)]
+    {
+        let file_uid = meta.uid();
+        if file_uid != expected_uid {
+            return Err(AcmeError::Storage(format!(
+                "private ACME file {} is owned by UID {file_uid}, expected current UID {expected_uid}",
+                path.display()
+            )));
+        }
+        let file_mode = meta.permissions().mode() & 0o7777;
+        if (file_mode & 0o7177) != 0 {
+            return Err(AcmeError::Storage(format!(
+                "private ACME file {} has unsafe permissions {:04o}; expected 0600/0400",
+                path.display(),
+                file_mode
+            )));
+        }
+    }
+
+    let limit = max_bytes.saturating_add(1);
+    let mut bytes = Vec::new();
+    file.take(limit).read_to_end(&mut bytes).map_err(|err| {
+        AcmeError::Storage(format!(
+            "failed to read private ACME file {}: {err}",
+            path.display()
+        ))
+    })?;
+    if (bytes.len() as u64) > max_bytes {
+        return Err(AcmeError::Storage(format!(
+            "private ACME file {} exceeds maximum allowed size of {max_bytes} bytes",
+            path.display()
+        )));
+    }
+    Ok(Some(bytes))
 }
 
 /// Maximum size accepted when reading a custom ACME root CA PEM bundle (`1 MiB`).
@@ -211,7 +504,7 @@ const fn unix_o_nofollow() -> i32 {
 }
 
 #[cfg(unix)]
-fn current_effective_uid() -> Result<u32> {
+fn current_effective_uid() -> std::result::Result<u32, String> {
     use std::sync::OnceLock;
     static CACHED_UID: OnceLock<u32> = OnceLock::new();
     if let Some(&uid) = CACHED_UID.get() {
@@ -232,9 +525,7 @@ fn current_effective_uid() -> Result<u32> {
             euid
         } else {
             fs::metadata("/proc/self")
-                .map_err(|err| {
-                    AcmeError::Protocol(format!("failed to determine effective UID: {err}"))
-                })?
+                .map_err(|err| format!("failed to determine effective UID: {err}"))?
                 .uid()
         }
     };
@@ -244,19 +535,14 @@ fn current_effective_uid() -> Result<u32> {
         let out = std::process::Command::new("/usr/bin/id")
             .arg("-u")
             .output()
-            .map_err(|err| AcmeError::Protocol(format!("failed running /usr/bin/id -u: {err}")))?;
+            .map_err(|err| format!("failed running /usr/bin/id -u: {err}"))?;
         if !out.status.success() {
-            return Err(AcmeError::Protocol(format!(
-                "/usr/bin/id -u exited with status {}",
-                out.status
-            )));
+            return Err(format!("/usr/bin/id -u exited with status {}", out.status));
         }
         String::from_utf8_lossy(&out.stdout)
             .trim()
             .parse::<u32>()
-            .map_err(|err| {
-                AcmeError::Protocol(format!("invalid UID from /usr/bin/id -u: {err}"))
-            })?
+            .map_err(|err| format!("invalid UID from /usr/bin/id -u: {err}"))?
     };
 
     let _ = CACHED_UID.set(uid);
@@ -280,7 +566,10 @@ pub(crate) fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Result<V
         ))
     })?;
     let meta = file.metadata().map_err(|err| {
-        AcmeError::Protocol(format!("failed to fstat PEM file {}: {err}", path.display()))
+        AcmeError::Protocol(format!(
+            "failed to fstat PEM file {}: {err}",
+            path.display()
+        ))
     })?;
     if !meta.file_type().is_file() {
         return Err(AcmeError::Protocol(format!(
@@ -291,7 +580,7 @@ pub(crate) fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Result<V
 
     #[cfg(unix)]
     {
-        let expected_uid = current_effective_uid()?;
+        let expected_uid = current_effective_uid().map_err(AcmeError::Protocol)?;
         let file_uid = meta.uid();
         if file_uid != expected_uid && file_uid != 0 {
             return Err(AcmeError::Protocol(format!(
@@ -361,47 +650,6 @@ pub(crate) fn read_bounded_regular_file(path: &Path, max_bytes: u64) -> Result<V
         )));
     }
     Ok(bytes)
-}
-
-/// RAII guard for a private `0600` ephemeral file written inside `0700` ACME storage.
-pub(crate) struct EphemeralFileGuard {
-    path: PathBuf,
-}
-
-impl EphemeralFileGuard {
-    pub(crate) fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for EphemeralFileGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
-}
-
-/// Creates a unique `0600` file inside `dir` (`0700`) containing `data`, removed automatically on drop.
-pub(crate) fn create_ephemeral_0600_file(
-    dir: &Path,
-    prefix: &str,
-    data: &[u8],
-) -> Result<EphemeralFileGuard> {
-    validate_storage_segment(prefix)?;
-    ensure_dir_0700(dir)?;
-    let nonce = hex::encode(random_bytes(8)?);
-    let path = dir.join(format!(".{prefix}-{}-{nonce}.pem", std::process::id()));
-    let write_res = (|| -> io::Result<()> {
-        let mut file = create_new_0600(&path)?;
-        file.write_all(data)?;
-        #[cfg(unix)]
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&path);
-        return Err(AcmeError::Io(err));
-    }
-    Ok(EphemeralFileGuard { path })
 }
 
 pub(super) fn validate_storage_segment(segment: &str) -> Result<()> {

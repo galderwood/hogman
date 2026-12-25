@@ -242,11 +242,7 @@ fn custom_root_pem_in_memory_and_safe_path_loading_fail_closed() {
     let leftover_ephemeral: Vec<_> = std::fs::read_dir(mgr.storage().root_dir())
         .unwrap()
         .filter_map(|e| e.ok())
-        .filter(|e| {
-            e.file_name()
-                .to_string_lossy()
-                .starts_with(".custom-root-")
-        })
+        .filter(|e| e.file_name().to_string_lossy().starts_with(".custom-root-"))
         .collect();
     assert!(
         leftover_ephemeral.is_empty(),
@@ -350,6 +346,234 @@ fn custom_root_pem_in_memory_and_safe_path_loading_fail_closed() {
         );
         std::fs::set_permissions(&unsafe_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn issued_certificate_implements_zeroize_on_drop_and_redacts_debug() {
+    fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+    assert_zeroize_on_drop::<IssuedCertificate>();
+
+    let secret = "SECRET_LEAF_PRIVATE_KEY_ABCDEF";
+    let issued = IssuedCertificate {
+        fqdn: "app--pen.hogmanpens.example".into(),
+        cert_pem: "CERT".into(),
+        key_pem: secret.into(),
+        metadata: crate::storage::CertMetadata {
+            fqdn: "app--pen.hogmanpens.example".into(),
+            provider: crate::AcmeProvider::LetsEncrypt,
+            ca_directory_url: "https://acme.example/directory".into(),
+            account_id: "https://acme.example/acct/1".into(),
+            ari_cert_id: None,
+            not_before_unix: 100,
+            not_after_unix: 200,
+            issued_at_unix: 100,
+            ari_next_check_unix: None,
+            ari_window_start_unix: None,
+            ari_window_end_unix: None,
+            ari_selected_renew_unix: None,
+            ari_explanation_url: None,
+        },
+    };
+    let dbg = format!("{issued:?}");
+    assert!(dbg.contains("[REDACTED]"));
+    assert!(!dbg.contains(secret));
+}
+
+#[tokio::test]
+async fn reqwest_acme_http_client_enforces_body_cap_no_redirect_and_timeout() {
+    use instant_acme::{BodyWrapper, HttpClient};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for _ in 0..5 {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                match path {
+                    "/ok" => {
+                        let body = b"{\"ok\":true}";
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nReplay-Nonce: test-nonce-1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.write_all(body).await;
+                    }
+                    "/oversized-cl" => {
+                        let body = vec![b'A'; 1024];
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.write_all(&body).await;
+                    }
+                    "/oversized-chunked" => {
+                        let _ = sock
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        let chunk = vec![b'B'; 200];
+                        let hdr = format!("{:x}\r\n", chunk.len());
+                        for _ in 0..3 {
+                            if sock.write_all(hdr.as_bytes()).await.is_err()
+                                || sock.write_all(&chunk).await.is_err()
+                                || sock.write_all(b"\r\n").await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                        let _ = sock.write_all(b"0\r\n\r\n").await;
+                    }
+                    "/redirect" => {
+                        let resp = format!(
+                            "HTTP/1.1 302 Found\r\nLocation: http://{addr}/ok\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                    "/stall" => {
+                        tokio::time::sleep(Duration::from_secs(5)).await;
+                    }
+                    _ => {}
+                }
+            });
+        }
+    });
+
+    let reqwest_client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_millis(200))
+        .build()
+        .unwrap();
+    let acme_http = super::issuance::ReqwestAcmeHttpClient::new(reqwest_client, 256);
+
+    // 1. Valid bounded response preserves status, Replay-Nonce header, and body bytes.
+    let req_ok = http::Request::builder()
+        .uri(format!("http://{addr}/ok"))
+        .body(BodyWrapper::default())
+        .unwrap();
+    let mut rsp_ok = acme_http.request(req_ok).await.expect("valid response");
+    assert_eq!(rsp_ok.parts.status, http::StatusCode::OK);
+    assert_eq!(
+        rsp_ok
+            .parts
+            .headers
+            .get("replay-nonce")
+            .and_then(|v| v.to_str().ok()),
+        Some("test-nonce-1")
+    );
+    let ok_bytes = rsp_ok.body.into_bytes().await.unwrap();
+    assert_eq!(&ok_bytes[..], b"{\"ok\":true}");
+
+    // 2. Oversized Content-Length > 256 fails closed.
+    let req_cl = http::Request::builder()
+        .uri(format!("http://{addr}/oversized-cl"))
+        .body(BodyWrapper::default())
+        .unwrap();
+    assert!(
+        acme_http.request(req_cl).await.is_err(),
+        "oversized Content-Length must be rejected"
+    );
+
+    // 3. Oversized chunked response > 256 fails closed mid-stream.
+    let req_chunked = http::Request::builder()
+        .uri(format!("http://{addr}/oversized-chunked"))
+        .body(BodyWrapper::default())
+        .unwrap();
+    assert!(
+        acme_http.request(req_chunked).await.is_err(),
+        "oversized chunked stream must be rejected"
+    );
+
+    // 4. Redirect is NOT followed (Policy::none() returns raw 302).
+    let req_redir = http::Request::builder()
+        .uri(format!("http://{addr}/redirect"))
+        .body(BodyWrapper::default())
+        .unwrap();
+    let rsp_redir = acme_http.request(req_redir).await.unwrap();
+    assert_eq!(rsp_redir.parts.status, http::StatusCode::FOUND);
+
+    // 5. Stalled CA endpoint fails promptly on client timeout.
+    let req_stall = http::Request::builder()
+        .uri(format!("http://{addr}/stall"))
+        .body(BodyWrapper::default())
+        .unwrap();
+    assert!(
+        acme_http.request(req_stall).await.is_err(),
+        "stalled CA response must hit request timeout"
+    );
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn check_ari_renewal_self_heals_mismatched_and_corrupt_bundle() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let nonce = hex::encode(crate::ns1::random_bytes(6).unwrap());
+    let dir = std::env::temp_dir().join(format!("hogman-acme-corrupt-ari-{nonce}"));
+    let mut cfg = AcmeConfig::new("hogmanpens.example", &dir);
+    cfg.primary_ca_url = "https://acme.example/directory".into();
+    cfg.fallback_ca_url = None;
+
+    let mgr = CertManager::new(cfg, Arc::new(DummyDnsClient)).unwrap();
+    let fqdn = "heal--pen.hogmanpens.example";
+
+    // 1. Mismatched cert/key stored in bundle.json -> check_ari_renewal returns RenewNow.
+    let pair_a = rcgen::generate_simple_self_signed(vec![fqdn.to_owned()]).unwrap();
+    let pair_b = rcgen::generate_simple_self_signed(vec![fqdn.to_owned()]).unwrap();
+    mgr.storage()
+        .save_cert(&StoredCertificate {
+            cert_pem: pair_a.cert.pem(),
+            key_pem: pair_b.signing_key.serialize_pem(),
+            meta: crate::storage::CertMetadata {
+                fqdn: fqdn.into(),
+                provider: crate::AcmeProvider::LetsEncrypt,
+                ca_directory_url: "https://acme.example/directory".into(),
+                account_id: "https://acme.example/acct/1".into(),
+                ari_cert_id: None,
+                not_before_unix: 1,
+                not_after_unix: i64::MAX / 2,
+                issued_at_unix: 1,
+                ari_next_check_unix: None,
+                ari_window_start_unix: None,
+                ari_window_end_unix: None,
+                ari_selected_renew_unix: None,
+                ari_explanation_url: None,
+            },
+        })
+        .unwrap();
+    assert!(matches!(
+        mgr.check_ari_renewal(fqdn).await.unwrap(),
+        RenewalDecision::RenewNow { .. }
+    ));
+
+    // 2. Corrupt JSON in bundle.json -> check_ari_renewal returns RenewNow so worker self-heals.
+    crate::storage::atomic_write_file(
+        &mgr.storage().cert_bundle_path(fqdn).unwrap(),
+        b"{not valid json",
+    )
+    .unwrap();
+    assert!(matches!(
+        mgr.check_ari_renewal(fqdn).await.unwrap(),
+        RenewalDecision::RenewNow { .. }
+    ));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

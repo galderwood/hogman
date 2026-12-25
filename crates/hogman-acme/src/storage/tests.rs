@@ -46,20 +46,39 @@ fn atomic_write_sets_0600_and_persists_certs_and_retry() {
     };
 
     storage.save_cert(&stored).unwrap();
-    let loaded = storage.load_cert("app--pen.hogmanpens.example").unwrap().unwrap();
+    let loaded = storage
+        .load_cert("app--pen.hogmanpens.example")
+        .unwrap()
+        .unwrap();
     assert_eq!(loaded, stored);
+
+    let cert_dir = storage.cert_dir("app--pen.hogmanpens.example").unwrap();
+    let bundle_path = cert_dir.join("bundle.json");
+    assert!(bundle_path.exists(), "expected atomic bundle.json");
+    for legacy in ["cert.pem", "key.pem", "meta.json"] {
+        assert!(
+            !cert_dir.join(legacy).exists(),
+            "legacy file {legacy} must not be created by atomic bundle storage"
+        );
+    }
 
     #[cfg(unix)]
     {
-        for rel in ["cert.pem", "key.pem", "meta.json"] {
-            let p = storage
-                .cert_dir("app--pen.hogmanpens.example")
-                .unwrap()
-                .join(rel);
-            let mode = fs::metadata(&p).unwrap().permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "expected 0600 on {rel}");
-        }
+        let mode = fs::metadata(&bundle_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "expected 0600 on bundle.json");
     }
+
+    // save_cert_metadata atomically rewrites bundle.json without tearing cert_pem/key_pem.
+    let mut updated_meta = stored.meta.clone();
+    updated_meta.ari_next_check_unix = Some(4321);
+    storage.save_cert_metadata(&updated_meta).unwrap();
+    let reloaded = storage
+        .load_cert("app--pen.hogmanpens.example")
+        .unwrap()
+        .unwrap();
+    assert_eq!(reloaded.cert_pem, stored.cert_pem);
+    assert_eq!(reloaded.key_pem, stored.key_pem);
+    assert_eq!(reloaded.meta.ari_next_check_unix, Some(4321));
 
     // Test exponential retry backoff persistence across reload
     let e1 = storage
@@ -99,11 +118,19 @@ fn flock_and_nfs_exclusive_fallback_with_five_minute_stale_takeover() {
         None,
     )
     .unwrap();
-    let guard = storage_flock.try_lock("app--pen.hogmanpens.example").unwrap();
+    let guard = storage_flock
+        .try_lock("app--pen.hogmanpens.example")
+        .unwrap();
     assert!(!guard.is_exclusive_file_fallback());
-    assert!(storage_flock.try_lock("app--pen.hogmanpens.example").is_err());
+    assert!(
+        storage_flock
+            .try_lock("app--pen.hogmanpens.example")
+            .is_err()
+    );
     drop(guard);
-    let guard2 = storage_flock.try_lock("app--pen.hogmanpens.example").unwrap();
+    let guard2 = storage_flock
+        .try_lock("app--pen.hogmanpens.example")
+        .unwrap();
     drop(guard2);
 
     // 2. Simulated NFS/SMB ENOLCK/EOPNOTSUPP -> O_CREAT|O_EXCL fallback + 5-min stale takeover
@@ -140,7 +167,9 @@ fn flock_and_nfs_exclusive_fallback_with_five_minute_stale_takeover() {
     drop(g3);
 
     // Verify ENOLCK / EOPNOTSUPP classifier
-    assert!(is_lock_unsupported(&io::Error::from(io::ErrorKind::Unsupported)));
+    assert!(is_lock_unsupported(&io::Error::from(
+        io::ErrorKind::Unsupported
+    )));
     #[cfg(target_os = "macos")]
     {
         assert!(is_lock_unsupported(&io::Error::from_raw_os_error(77))); // ENOLCK
@@ -164,7 +193,10 @@ fn ephemeral_tmpfs_detection_parses_mountinfo_and_proc_mounts() {
     let status = detect_ephemeral_from_mountinfo(Path::new("/var/lib/hogman/acme"), mountinfo);
     assert!(status.is_ephemeral);
     assert_eq!(status.fs_type.as_deref(), Some("tmpfs"));
-    assert_eq!(status.mount_point.as_deref(), Some(Path::new("/var/lib/hogman")));
+    assert_eq!(
+        status.mount_point.as_deref(),
+        Some(Path::new("/var/lib/hogman"))
+    );
 
     let persistent = detect_ephemeral_from_mountinfo(Path::new("/srv/hogman/acme"), mountinfo);
     assert!(!persistent.is_ephemeral);
@@ -225,9 +257,24 @@ fn gc_deleted_shares_removes_stale_certs_and_retries_but_keeps_accounts() {
             "gone2--pen.hogmanpens.example".to_owned(),
         ]
     );
-    assert!(storage.load_cert("keep--pen.hogmanpens.example").unwrap().is_some());
-    assert!(storage.load_cert("gone1--pen.hogmanpens.example").unwrap().is_none());
-    assert!(storage.load_cert("gone2--pen.hogmanpens.example").unwrap().is_none());
+    assert!(
+        storage
+            .load_cert("keep--pen.hogmanpens.example")
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        storage
+            .load_cert("gone1--pen.hogmanpens.example")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        storage
+            .load_cert("gone2--pen.hogmanpens.example")
+            .unwrap()
+            .is_none()
+    );
     assert!(storage.account_path(AcmeProvider::LetsEncrypt).exists());
 
     let retries = storage.load_retry_state().unwrap();
@@ -283,7 +330,10 @@ fn concurrent_stale_exclusive_lockfile_reclaim_never_allows_two_holders() {
                     let acquired = st.try_lock("contended-share");
                     if let Ok(_guard) = acquired {
                         let prev = active.fetch_add(1, Ordering::SeqCst);
-                        assert_eq!(prev, 0, "two contending reclaimers entered critical section!");
+                        assert_eq!(
+                            prev, 0,
+                            "two contending reclaimers entered critical section!"
+                        );
                         wins.fetch_add(1, Ordering::SeqCst);
                         // Keep holding the lock while every other contender finishes trying.
                         std::thread::sleep(Duration::from_millis(2));
@@ -314,6 +364,355 @@ fn concurrent_stale_exclusive_lockfile_reclaim_never_allows_two_holders() {
             "expected clean locks/ dir after guard drop, found {stray:?}"
         );
     }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn sample_meta(fqdn: &str) -> CertMetadata {
+    CertMetadata {
+        fqdn: fqdn.to_owned(),
+        provider: AcmeProvider::LetsEncrypt,
+        ca_directory_url: "https://acme.example/directory".into(),
+        account_id: "https://acme.example/acct/1".into(),
+        ari_cert_id: None,
+        not_before_unix: 1000,
+        not_after_unix: 9000,
+        issued_at_unix: 1000,
+        ari_next_check_unix: None,
+        ari_window_start_unix: None,
+        ari_window_end_unix: None,
+        ari_selected_renew_unix: None,
+        ari_explanation_url: None,
+    }
+}
+
+#[test]
+fn legacy_three_file_cache_migrates_to_bundle_and_rejects_torn_pair() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let dir = temp_dir("legacy-migrate");
+    let storage = AcmeStorage::open(&dir).unwrap();
+    let fqdn = "legacy--pen.hogmanpens.example";
+    let cert_dir = storage.cert_dir(fqdn).unwrap();
+
+    let pair_a = rcgen::generate_simple_self_signed(vec![fqdn.to_owned()]).unwrap();
+    let pair_b = rcgen::generate_simple_self_signed(vec![fqdn.to_owned()]).unwrap();
+    let meta = sample_meta(fqdn);
+
+    // 1. Torn legacy 3-file cache (cert A + key B) must be treated as a cache miss (Ok(None)).
+    atomic_write_file(&cert_dir.join("cert.pem"), pair_a.cert.pem().as_bytes()).unwrap();
+    atomic_write_file(
+        &cert_dir.join("key.pem"),
+        pair_b.signing_key.serialize_pem().as_bytes(),
+    )
+    .unwrap();
+    atomic_write_file(
+        &cert_dir.join("meta.json"),
+        &serde_json::to_vec_pretty(&meta).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        storage.load_cert(fqdn).unwrap().is_none(),
+        "torn legacy cert/key pair must return cache miss"
+    );
+
+    // 2. Valid legacy 3-file cache loads cleanly, then save_cert_metadata upgrades it
+    //    atomically to bundle.json and removes stale legacy files.
+    atomic_write_file(
+        &cert_dir.join("key.pem"),
+        pair_a.signing_key.serialize_pem().as_bytes(),
+    )
+    .unwrap();
+    let loaded = storage
+        .load_cert(fqdn)
+        .unwrap()
+        .expect("valid legacy 3-file cert must load");
+    assert_eq!(loaded.cert_pem, pair_a.cert.pem());
+    assert_eq!(loaded.key_pem, pair_a.signing_key.serialize_pem());
+
+    let mut updated_meta = meta.clone();
+    updated_meta.ari_next_check_unix = Some(2222);
+    storage.save_cert_metadata(&updated_meta).unwrap();
+
+    assert!(cert_dir.join("bundle.json").exists());
+    for legacy in ["cert.pem", "key.pem", "meta.json"] {
+        assert!(
+            !cert_dir.join(legacy).exists(),
+            "stale legacy {legacy} must be removed once bundle.json is durable"
+        );
+    }
+    let migrated = storage.load_cert(fqdn).unwrap().unwrap();
+    assert_eq!(migrated.cert_pem, pair_a.cert.pem());
+    assert_eq!(migrated.meta.ari_next_check_unix, Some(2222));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn atomic_write_file_wipes_and_removes_tmp_on_rename_failure() {
+    let dir = temp_dir("atomic-fail");
+    #[cfg(unix)]
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Place a directory at the target path so fs::rename fails with EISDIR.
+    let target_dir = dir.join("bundle.json");
+    fs::create_dir(&target_dir).unwrap();
+
+    let res = atomic_write_file(&target_dir, b"SECRET_PRIVATE_KEY_MATERIAL");
+    assert!(res.is_err(), "rename over directory must fail");
+
+    let leftover_tmps: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+        .collect();
+    assert!(
+        leftover_tmps.is_empty(),
+        "failed atomic_write_file must leave zero .tmp files, found {leftover_tmps:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn gc_deleted_shares_skips_actively_locked_fqdn_and_preserves_retry() {
+    let dir = temp_dir("gc-locked");
+    let storage = AcmeStorage::open(&dir).unwrap();
+
+    let locked_fqdn = "locked--pen.hogmanpens.example";
+    let stale_fqdn = "stale--pen.hogmanpens.example";
+    for fqdn in [locked_fqdn, stale_fqdn] {
+        storage
+            .save_cert(&StoredCertificate {
+                cert_pem: "CERT".into(),
+                key_pem: "KEY_SECRET".into(),
+                meta: sample_meta(fqdn),
+            })
+            .unwrap();
+        storage.record_failure(fqdn, "transient", None).unwrap();
+    }
+
+    // Hold per-FQDN lock simulating in-flight issuance.
+    let guard = storage.try_lock(locked_fqdn).unwrap();
+    let removed = storage.gc_deleted_shares(&HashSet::new()).unwrap();
+    assert_eq!(removed, vec![stale_fqdn.to_owned()]);
+    assert!(
+        storage.load_cert(locked_fqdn).unwrap().is_some(),
+        "actively locked FQDN must NOT be deleted by GC"
+    );
+    assert!(
+        storage
+            .load_retry_state()
+            .unwrap()
+            .entries
+            .contains_key(locked_fqdn),
+        "retry entry for locked FQDN must be preserved"
+    );
+    assert!(storage.load_cert(stale_fqdn).unwrap().is_none());
+
+    // Once the lock is released, GC cleans up the remaining stale FQDN.
+    drop(guard);
+    let removed2 = storage.gc_deleted_shares(&HashSet::new()).unwrap();
+    assert_eq!(removed2, vec![locked_fqdn.to_owned()]);
+    assert!(storage.load_cert(locked_fqdn).unwrap().is_none());
+    assert!(storage.load_retry_state().unwrap().entries.is_empty());
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn concurrent_retry_state_updates_serialize_without_would_block_drops() {
+    use std::sync::Barrier;
+
+    for mode in [LockMode::Auto, LockMode::ForceExclusiveFallback] {
+        let dir = temp_dir(&format!("retry-contend-{mode:?}"));
+        let storage = AcmeStorage::open_with_options(
+            &dir,
+            mode,
+            STALE_LOCK_TIMEOUT,
+            Arc::new(|| 1_750_000_000),
+            None,
+        )
+        .unwrap();
+
+        const WORKERS: usize = 6;
+        const UPDATES_PER_WORKER: u32 = 5;
+        let barrier = Arc::new(Barrier::new(WORKERS));
+
+        std::thread::scope(|s| {
+            for worker_id in 0..WORKERS {
+                let st = storage.clone();
+                let b = Arc::clone(&barrier);
+                s.spawn(move || {
+                    let fqdn = format!("share{worker_id}--pen.hogmanpens.example");
+                    b.wait();
+                    for _ in 0..UPDATES_PER_WORKER {
+                        st.record_failure_with_scope(&fqdn, "rate-limited", Some(120), Some("pen"))
+                            .expect(
+                                "bounded retry-state lock must not drop updates with WouldBlock",
+                            );
+                    }
+                });
+            }
+        });
+
+        let state = storage.load_retry_state().unwrap();
+        assert_eq!(state.entries.len(), WORKERS);
+        for worker_id in 0..WORKERS {
+            let fqdn = format!("share{worker_id}--pen.hogmanpens.example");
+            let entry = &state.entries[&fqdn];
+            assert_eq!(entry.failures, UPDATES_PER_WORKER);
+            assert!(entry.explicit_retry_after);
+            assert_eq!(entry.rate_limit_scope.as_deref(), Some("pen"));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn strict_private_file_and_dir_hardening_rejects_symlinks_and_bad_modes() {
+    let dir = temp_dir("fs-hardening");
+    let storage = AcmeStorage::open(&dir).unwrap();
+    let fqdn = "hardened--pen.hogmanpens.example";
+
+    storage
+        .save_cert(&StoredCertificate {
+            cert_pem: "CERT".into(),
+            key_pem: "KEY".into(),
+            meta: sample_meta(fqdn),
+        })
+        .unwrap();
+    let bundle_path = storage.cert_bundle_path(fqdn).unwrap();
+
+    // 1. World/group-readable or executable bundle.json MUST fail closed.
+    for bad_mode in [0o644, 0o640, 0o700] {
+        fs::set_permissions(&bundle_path, fs::Permissions::from_mode(bad_mode)).unwrap();
+        assert!(
+            storage.load_cert(fqdn).is_err(),
+            "load_cert must reject mode {:04o}",
+            bad_mode
+        );
+    }
+    fs::set_permissions(&bundle_path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(storage.load_cert(fqdn).unwrap().is_some());
+
+    // 2. Symlink at bundle.json MUST fail closed via O_NOFOLLOW.
+    let target = dir.join("decoy-bundle.json");
+    atomic_write_file(&target, b"{}").unwrap();
+    fs::remove_file(&bundle_path).unwrap();
+    std::os::unix::fs::symlink(&target, &bundle_path).unwrap();
+    assert!(
+        storage.load_cert(fqdn).is_err(),
+        "load_cert must reject symlinked bundle.json"
+    );
+    fs::remove_file(&bundle_path).unwrap();
+
+    // 3. Symlink and bad mode on account-le.json MUST fail closed.
+    let acct_path = storage.account_path(AcmeProvider::LetsEncrypt);
+    atomic_write_file(&acct_path, b"{}").unwrap();
+    fs::set_permissions(&acct_path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(storage.load_account(AcmeProvider::LetsEncrypt).is_err());
+    fs::remove_file(&acct_path).unwrap();
+    std::os::unix::fs::symlink(&target, &acct_path).unwrap();
+    assert!(storage.load_account(AcmeProvider::LetsEncrypt).is_err());
+    fs::remove_file(&acct_path).unwrap();
+
+    // 4. Symlink and bad mode on retry.json MUST fail closed.
+    let retry_path = storage.retry_path();
+    atomic_write_file(&retry_path, b"{}").unwrap();
+    fs::set_permissions(&retry_path, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(storage.load_retry_state().is_err());
+    fs::remove_file(&retry_path).unwrap();
+    std::os::unix::fs::symlink(&target, &retry_path).unwrap();
+    assert!(storage.load_retry_state().is_err());
+    fs::remove_file(&retry_path).unwrap();
+
+    // 5. ensure_dir_0700 MUST refuse symlinks BEFORE chmod 0700 (target keeps 0755).
+    let victim_dir = dir.join("victim-dir");
+    fs::create_dir(&victim_dir).unwrap();
+    fs::set_permissions(&victim_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let symlink_dir = dir.join("symlink-dir");
+    std::os::unix::fs::symlink(&victim_dir, &symlink_dir).unwrap();
+    assert!(
+        ensure_dir_0700(&symlink_dir).is_err(),
+        "ensure_dir_0700 must refuse symlink directory"
+    );
+    let victim_mode = fs::metadata(&victim_dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        victim_mode, 0o755,
+        "ensure_dir_0700 must NOT chmod symlink target"
+    );
+
+    // 6. open_lock_file_0600 / try_lock MUST reject symlinks and 0644 lock files.
+    let locks_dir = dir.join("locks");
+    let bad_lock = locks_dir.join("badmode.lock");
+    fs::write(&bad_lock, b"").unwrap();
+    fs::set_permissions(&bad_lock, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(
+        storage.try_lock("badmode").is_err(),
+        "try_lock must reject 0644 lockfile"
+    );
+    let link_lock = locks_dir.join("linklock.lock");
+    std::os::unix::fs::symlink(&target, &link_lock).unwrap();
+    assert!(
+        storage.try_lock("linklock").is_err(),
+        "try_lock must reject symlinked lockfile"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn secret_hygiene_zeroize_on_drop_redacted_debug_and_redacted_json_errors() {
+    fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+    assert_zeroize_on_drop::<StoredCertificate>();
+
+    let dir = temp_dir("secret-hygiene");
+    let storage = AcmeStorage::open(&dir).unwrap();
+    let secret_key = "SUPER_SECRET_PRIVATE_KEY_9999";
+    let stored = StoredCertificate {
+        cert_pem: "CERT".into(),
+        key_pem: secret_key.into(),
+        meta: sample_meta("app--pen.hogmanpens.example"),
+    };
+    let dbg = format!("{stored:?}");
+    assert!(dbg.contains("[REDACTED]"));
+    assert!(
+        !dbg.contains(secret_key),
+        "StoredCertificate Debug must never include key_pem"
+    );
+
+    // Corrupt account JSON error must NOT leak secret credential substrings.
+    let secret_acct = "SECRET_ACCOUNT_PKCS8_TOKEN_XYZ";
+    atomic_write_file(
+        &storage.account_path(AcmeProvider::LetsEncrypt),
+        format!("{{\"credentials\":\"{secret_acct}\",\"bad\":").as_bytes(),
+    )
+    .unwrap();
+    let acct_err = storage
+        .load_account(AcmeProvider::LetsEncrypt)
+        .unwrap_err()
+        .to_string();
+    assert!(acct_err.contains("line") && acct_err.contains("column"));
+    assert!(
+        !acct_err.contains(secret_acct),
+        "load_account JSON error must redact secret payload: {acct_err}"
+    );
+
+    // Corrupt bundle.json error must NOT leak secret key_pem substrings.
+    let fqdn = "corrupt--pen.hogmanpens.example";
+    atomic_write_file(
+        &storage.cert_bundle_path(fqdn).unwrap(),
+        format!("{{\"key_pem\":\"{secret_key}\",\"meta\":123}}").as_bytes(),
+    )
+    .unwrap();
+    let cert_err = storage.load_cert(fqdn).unwrap_err().to_string();
+    assert!(cert_err.contains("line") && cert_err.contains("column"));
+    assert!(
+        !cert_err.contains(secret_key),
+        "load_cert JSON error must redact secret payload: {cert_err}"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

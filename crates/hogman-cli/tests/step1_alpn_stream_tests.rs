@@ -242,6 +242,68 @@ async fn spawn_http1_backend() -> (SocketAddr, Arc<AtomicUsize>, CancellationTok
     (addr, accepts, cancel)
 }
 
+/// Spawns an HTTP/1.1 TCP backend that reads EVERY byte until upstream EOF (`read_to_end`)
+/// BEFORE sending `200 OK`, recording the exact received payloads. Because test clients keep
+/// their TCP write half open, `read_to_end` can only complete cleanly when `hogman dial --http`
+/// unconditionally half-closes client→remote (`send.finish()`) after the declared request body.
+async fn spawn_eof_recording_http1_backend() -> (
+    SocketAddr,
+    Arc<AtomicUsize>,
+    Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
+    CancellationToken,
+) {
+    let (listener, addr) = bind_non_denied_tcp_listener().await;
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_bg = Arc::clone(&accepts);
+    let recorded = Arc::new(std::sync::Mutex::new(Vec::<Vec<u8>>::new()));
+    let recorded_bg = Arc::clone(&recorded);
+    let cancel = CancellationToken::new();
+    let cancel_bg = cancel.clone();
+
+    tokio::spawn(async move {
+        loop {
+            let accepted = tokio::select! {
+                biased;
+                _ = cancel_bg.cancelled() => break,
+                res = listener.accept() => res,
+            };
+            let Ok((mut stream, _)) = accepted else {
+                break;
+            };
+            accepts_bg.fetch_add(1, Ordering::SeqCst);
+            let conn_cancel = cancel_bg.clone();
+            let rec_clone = Arc::clone(&recorded_bg);
+            tokio::spawn(async move {
+                let mut received = Vec::new();
+                let read_res = tokio::select! {
+                    biased;
+                    _ = conn_cancel.cancelled() => return,
+                    res = stream.read_to_end(&mut received) => res,
+                };
+                if read_res.is_err() {
+                    return;
+                }
+                let idx = {
+                    let mut guard = rec_clone.lock().unwrap();
+                    guard.push(received.clone());
+                    guard.len()
+                };
+                let body = format!("EOF_RECORDED:{idx}:{}", received.len());
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.flush().await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    (addr, accepts, recorded, cancel)
+}
+
 /// Spawns a local Unix domain socket echo server inside a `0700` directory.
 async fn spawn_unix_echo_backend(sock_path: PathBuf) -> (Arc<AtomicUsize>, CancellationToken) {
     let listener = UnixListener::bind(&sock_path).expect("bind unix backend");
@@ -988,6 +1050,140 @@ async fn e2e_step1b_bind_raw_tcp_http_guard_and_explicit_http_mode_and_uds_harde
     }
     assert_eq!(http_accepts.load(Ordering::SeqCst), 2);
     drop(http_bind_sess);
+
+    // --- Part 2b: `--http` unconditional client→remote half-close & anti-smuggling (`#5644`) ---
+    let (eof_be_addr, eof_accepts, eof_recorded, cancel_eof_http) =
+        spawn_eof_recording_http1_backend().await;
+    let _listen_eof_http = connect_stream_listen_via_daemon_ipc(
+        &host_ipc,
+        &DaemonIpcRequest::StreamListen {
+            group_id_hex: gid.to_hex(),
+            service: "http-smuggle-check".to_owned(),
+            target_tcp: Some(eof_be_addr),
+            target_unix: None,
+            allowed_peer_ids_hex: vec![bob_pk.to_hex()],
+            allow_sensitive_port: false,
+            allow_relay: false,
+        },
+    )
+    .await
+    .expect("listen http-smuggle-check");
+
+    let eof_bind_sess = connect_stream_dial_bind_via_daemon_ipc(
+        &cli_ipc,
+        &DaemonIpcRequest::StreamDial {
+            group_id_hex: gid.to_hex(),
+            service: "http-smuggle-check".to_owned(),
+            target_peer_hex: host_pk.to_hex(),
+            bind_tcp: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+            bind_unix: None,
+            http_mode: true,
+            allow_relay: false,
+        },
+    )
+    .await
+    .expect("bind --http eof TCP");
+    let eof_local_addr = eof_bind_sess.local_tcp_addr().expect("bound eof HTTP addr");
+    let ep = eof_local_addr.port();
+
+    // 2b-i. Ambiguous framing smuggling requests MUST fail closed with 400 BEFORE dialing remote!
+    let smuggling_requests = [
+        format!(
+            "POST /cl-te HTTP/1.1\r\nHost: 127.0.0.1:{ep}\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n0\r\n\r\n"
+        ),
+        format!(
+            "POST /dup-cl HTTP/1.1\r\nHost: 127.0.0.1:{ep}\r\nContent-Length: 4\r\nContent-Length: 8\r\n\r\nbody"
+        ),
+        format!(
+            "POST /bad-te HTTP/1.1\r\nHost: 127.0.0.1:{ep}\r\nTransfer-Encoding: gzip, chunked\r\n\r\n"
+        ),
+    ];
+    for bad_req in &smuggling_requests {
+        let mut s = TcpStream::connect(eof_local_addr).await.unwrap();
+        s.write_all(bad_req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), s.read_to_end(&mut resp))
+            .await
+            .expect("400 read timeout")
+            .expect("400 read");
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 400 Bad Request\r\n"),
+            "expected 400 Bad Request for {bad_req:?}, got {resp_str:?}"
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        eof_accepts.load(Ordering::SeqCst),
+        0,
+        "400-rejected smuggling requests MUST NOT dial upstream!"
+    );
+
+    // 2b-ii. Pipelined 2nd requests on GET, POST Content-Length, and POST chunked MUST be cut off
+    // with an immediate client→remote half-close (`send.finish()`) EVEN WHEN the client keeps its
+    // TCP write half open, and the client MUST still receive the complete response to request 1!
+    let pipelined_cases = [
+        (
+            "GET + pipelined 2nd request",
+            format!(
+                "GET /one HTTP/1.1\r\nHost: 127.0.0.1:{ep}\r\nConnection: keep-alive\r\n\r\n\
+                 GET /evil HTTP/1.1\r\nHost: 127.0.0.1:{ep}\r\n\r\n"
+            ),
+            format!("GET /one HTTP/1.1\r\nHost: 127.0.0.1:{ep}\r\nConnection: close\r\n\r\n"),
+        ),
+        (
+            "POST Content-Length + pipelined 2nd request",
+            format!(
+                "POST /cl HTTP/1.1\r\nHost: 127.0.0.1:{ep}\r\nContent-Length: 9\r\n\r\nPAYLOAD_1\
+                 GET /evil HTTP/1.1\r\nHost: 127.0.0.1:{ep}\r\n\r\n"
+            ),
+            format!(
+                "POST /cl HTTP/1.1\r\nHost: 127.0.0.1:{ep}\r\nContent-Length: 9\r\nConnection: close\r\n\r\nPAYLOAD_1"
+            ),
+        ),
+        (
+            "POST Transfer-Encoding: chunked + pipelined 2nd request",
+            format!(
+                "POST /chunked HTTP/1.1\r\nHost: 127.0.0.1:{ep}\r\nTransfer-Encoding: chunked\r\n\r\n\
+                 5\r\nhello\r\n0\r\n\r\n\
+                 GET /evil HTTP/1.1\r\nHost: 127.0.0.1:{ep}\r\n\r\n"
+            ),
+            format!(
+                "POST /chunked HTTP/1.1\r\nHost: 127.0.0.1:{ep}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+                 5\r\nhello\r\n0\r\n\r\n"
+            ),
+        ),
+    ];
+
+    for (idx, (label, wire_req, expected_upstream)) in pipelined_cases.iter().enumerate() {
+        let mut s = TcpStream::connect(eof_local_addr).await.unwrap();
+        // Deliberately do NOT call `s.shutdown()` — keep TCP write half open!
+        s.write_all(wire_req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut resp))
+            .await
+            .unwrap_or_else(|_| panic!("{label}: timed out waiting for response (missing half-close?)"))
+            .unwrap();
+        let resp_str = String::from_utf8_lossy(&resp);
+        let expected_tag = format!("EOF_RECORDED:{}:{}", idx + 1, expected_upstream.len());
+        assert!(
+            resp_str.starts_with("HTTP/1.1 200 OK\r\n") && resp_str.contains(&expected_tag),
+            "{label}: expected 200 OK with {expected_tag:?}, got {resp_str:?}"
+        );
+        let got_upstream = {
+            let guard = eof_recorded.lock().unwrap();
+            String::from_utf8(guard[idx].clone()).unwrap()
+        };
+        assert_eq!(
+            got_upstream, *expected_upstream,
+            "{label}: upstream MUST receive ONLY request 1 + EOF (zero bytes of /evil)"
+        );
+        assert!(!got_upstream.contains("/evil"));
+    }
+    assert_eq!(eof_accepts.load(Ordering::SeqCst), 3);
+    drop(eof_bind_sess);
+    drop(_listen_eof_http);
+    cancel_eof_http.cancel();
 
     // --- Part 3: Hardened `--bind /path.sock` + UDS listener target ---
     // 3a. Non-0700 parent dir MUST be rejected WITHOUT calling chmod on it!

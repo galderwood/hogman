@@ -36,10 +36,10 @@ use std::time::Duration;
 use hogman_dag::{Ed25519PublicKey, GroupId};
 
 pub use api_server::{
-    API_HEADER_READ_TIMEOUT, API_READ_RATE_LIMIT_PER_MIN, API_SOCKET_DIR_NAME,
-    API_SOCKET_FILE_NAME, MAX_API_CONCURRENT_CONNS, MAX_API_EVENT_STREAMS,
-    MAX_API_POST_MESSAGE_BODY_BYTES, MAX_API_POST_SHOUT_BODY_BYTES, default_api_socket_dir,
-    default_api_socket_path, verify_api_peer_uid,
+    API_HEADER_READ_TIMEOUT, API_POST_RATE_LIMIT_PER_MIN, API_READ_RATE_LIMIT_PER_MIN,
+    API_SOCKET_DIR_NAME, API_SOCKET_FILE_NAME, ApiServerLimits, MAX_API_CONCURRENT_CONNS,
+    MAX_API_EVENT_STREAMS, MAX_API_POST_MESSAGE_BODY_BYTES, MAX_API_POST_SHOUT_BODY_BYTES,
+    default_api_socket_dir, default_api_socket_path, verify_api_peer_uid,
 };
 pub use autorenew::{
     AUTO_RENEW_THRESHOLD_SECS, AUTO_RENEW_TTL_DAYS, AutoRenewPassReport,

@@ -18,8 +18,9 @@
 //!   (fail-closed if `allowed_pens` is empty), and re-verifies `PenLifecycleStatus::Active` +
 //!   live `AuthorityState` on every request.
 //! - **Fail-closed `D-56` bounds:** Max `16` concurrent HTTP connections, `60 req/min` read/delete
-//!   rate limit, `5 s` header and body timeouts, hard body caps (`0 B` GET/DELETE, `64 KiB`
-//!   POST `/messages`, `32 KiB` POST `/shouts`) returning `413 Payload Too Large` on overshoot.
+//!   rate limit, dedicated `60 req/min` local `POST` rate limit enforced before `ApiPoboxSender`,
+//!   `5 s` header and body timeouts, hard body caps (`0 B` GET/DELETE, `64 KiB` POST `/messages`,
+//!   `32 KiB` POST `/shouts`) returning `413 Payload Too Large` on overshoot.
 
 #![forbid(unsafe_code)]
 
@@ -90,6 +91,38 @@ pub const MAX_API_EVENT_STREAMS: usize = 16;
 /// Maximum read/delete requests per 60-second sliding window (`§3.4`).
 pub const API_READ_RATE_LIMIT_PER_MIN: usize = 60;
 
+/// Maximum local `POST` requests (`/messages` + `/shouts`) per 60-second sliding window (`#5652`),
+/// enforced BEFORE invoking `ApiPoboxSender` so a runaway local bot hits a local `429` before
+/// burning the registry's PO Box budget.
+pub const API_POST_RATE_LIMIT_PER_MIN: usize = 60;
+
+/// Configurable rate-limit and concurrency bounds for `<state_dir>/api/api.sock`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ApiServerLimits {
+    /// Maximum read/delete requests per `rate_limit_window`.
+    pub read_rate_limit: usize,
+    /// Maximum `POST` (`/messages` + `/shouts`) requests per `rate_limit_window`.
+    pub post_rate_limit: usize,
+    /// Sliding window duration for both read/delete and `POST` rate-limit buckets.
+    pub rate_limit_window: Duration,
+    /// Maximum simultaneous `/v1/events` SSE/NDJSON streams.
+    pub max_event_streams: usize,
+    /// Maximum simultaneous HTTP connections accepted on `api.sock`.
+    pub max_concurrent_conns: usize,
+}
+
+impl Default for ApiServerLimits {
+    fn default() -> Self {
+        Self {
+            read_rate_limit: API_READ_RATE_LIMIT_PER_MIN,
+            post_rate_limit: API_POST_RATE_LIMIT_PER_MIN,
+            rate_limit_window: Duration::from_secs(60),
+            max_event_streams: MAX_API_EVENT_STREAMS,
+            max_concurrent_conns: MAX_API_CONCURRENT_CONNS,
+        }
+    }
+}
+
 /// Maximum time allowed to read HTTP request headers (`§3.2`).
 pub const API_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -154,11 +187,15 @@ impl ApiRateLimiter {
         }
     }
 
-    pub(crate) fn check_and_record(&self) -> bool {
+    pub(crate) fn check_and_record(&self) -> Result<(), u64> {
         self.check_and_record_at(Instant::now())
     }
 
-    pub(crate) fn check_and_record_at(&self, now: Instant) -> bool {
+    /// Checks and records one request at `now`.
+    ///
+    /// Returns `Ok(())` when allowed, or `Err(retry_after_secs)` (`>= 1`) indicating how many
+    /// seconds until the oldest request in the sliding window expires.
+    pub(crate) fn check_and_record_at(&self, now: Instant) -> Result<(), u64> {
         let mut q = self
             .timestamps
             .lock()
@@ -171,10 +208,23 @@ impl ApiRateLimiter {
             }
         }
         if q.len() >= self.max_per_window {
-            return false;
+            let retry_after_secs = q
+                .front()
+                .map(|&oldest| {
+                    let remaining = self.window.saturating_sub(now.duration_since(oldest));
+                    let secs = remaining.as_secs();
+                    if remaining.subsec_nanos() > 0 {
+                        secs.saturating_add(1)
+                    } else {
+                        secs
+                    }
+                    .max(1)
+                })
+                .unwrap_or_else(|| self.window.as_secs().max(1));
+            return Err(retry_after_secs);
         }
         q.push_back(now);
-        true
+        Ok(())
     }
 }
 
@@ -190,8 +240,46 @@ pub(crate) struct ApiServerState {
     pub(crate) pobox_sender: Arc<dyn ApiPoboxSender>,
     pub(crate) proxy_ports: Arc<dyn ApiProxyPortLookup>,
     pub(crate) rate_limiter: Arc<ApiRateLimiter>,
+    pub(crate) post_rate_limiter: Arc<ApiRateLimiter>,
     pub(crate) event_stream_semaphore: Arc<Semaphore>,
+    #[cfg(unix)]
+    pub(crate) max_concurrent_conns: usize,
     pub(crate) cancel: CancellationToken,
+}
+
+impl ApiServerState {
+    #[cfg(unix)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        state_dir: PathBuf,
+        store_lock: Arc<Mutex<()>>,
+        config: DeveloperApiConfig,
+        event_bus: DaemonEventBus,
+        pobox_sender: Arc<dyn ApiPoboxSender>,
+        proxy_ports: Arc<dyn ApiProxyPortLookup>,
+        limits: ApiServerLimits,
+        cancel: CancellationToken,
+    ) -> Self {
+        Self {
+            state_dir,
+            store_lock,
+            config,
+            event_bus,
+            pobox_sender,
+            proxy_ports,
+            rate_limiter: Arc::new(ApiRateLimiter::new(
+                limits.read_rate_limit,
+                limits.rate_limit_window,
+            )),
+            post_rate_limiter: Arc::new(ApiRateLimiter::new(
+                limits.post_rate_limit,
+                limits.rate_limit_window,
+            )),
+            event_stream_semaphore: Arc::new(Semaphore::new(limits.max_event_streams)),
+            max_concurrent_conns: limits.max_concurrent_conns,
+            cancel,
+        }
+    }
 }
 
 impl fmt::Debug for ApiServerState {
@@ -282,6 +370,7 @@ fn error_response(status: StatusCode, message: impl Into<String>) -> Response<Ap
 struct ApiError {
     status: StatusCode,
     message: String,
+    retry_after_secs: Option<u64>,
 }
 
 impl ApiError {
@@ -289,6 +378,7 @@ impl ApiError {
         Self {
             status,
             message: message.into(),
+            retry_after_secs: None,
         }
     }
 
@@ -312,8 +402,12 @@ impl ApiError {
         Self::new(StatusCode::PAYLOAD_TOO_LARGE, msg)
     }
 
-    fn too_many_requests(msg: impl Into<String>) -> Self {
-        Self::new(StatusCode::TOO_MANY_REQUESTS, msg)
+    fn too_many_requests(msg: impl Into<String>, retry_after_secs: u64) -> Self {
+        Self {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            message: msg.into(),
+            retry_after_secs: Some(retry_after_secs.max(1)),
+        }
     }
 
     fn request_timeout(msg: impl Into<String>) -> Self {
@@ -329,7 +423,13 @@ impl ApiError {
     }
 
     fn into_response(self) -> Response<ApiBody> {
-        error_response(self.status, self.message)
+        let mut resp = error_response(self.status, self.message);
+        if let Some(secs) = self.retry_after_secs
+            && let Ok(val) = HeaderValue::from_str(&secs.to_string())
+        {
+            resp.headers_mut().insert(header::RETRY_AFTER, val);
+        }
+        resp
     }
 }
 
@@ -389,10 +489,21 @@ async fn enforce_empty_body(headers: &http::HeaderMap, body: Incoming) -> Result
 }
 
 fn enforce_read_rate_limit(state: &ApiServerState) -> Result<(), ApiError> {
-    if !state.rate_limiter.check_and_record() {
-        return Err(ApiError::too_many_requests(format!(
-            "rate limit exceeded (max {API_READ_RATE_LIMIT_PER_MIN} read/delete requests per minute)"
-        )));
+    if let Err(retry_after_secs) = state.rate_limiter.check_and_record() {
+        return Err(ApiError::too_many_requests(
+            "rate limit exceeded",
+            retry_after_secs,
+        ));
+    }
+    Ok(())
+}
+
+fn enforce_post_rate_limit(state: &ApiServerState) -> Result<(), ApiError> {
+    if let Err(retry_after_secs) = state.post_rate_limiter.check_and_record() {
+        return Err(ApiError::too_many_requests(
+            "rate limit exceeded",
+            retry_after_secs,
+        ));
     }
     Ok(())
 }
@@ -1033,6 +1144,7 @@ async fn handle_post_messages(
 ) -> Result<Response<ApiBody>, ApiError> {
     let raw_body =
         read_bounded_request_body(headers, body, MAX_API_POST_MESSAGE_BODY_BYTES).await?;
+    enforce_post_rate_limit(state)?;
     let auth = authorize_active_pen(state, raw_pen).await?;
 
     let req: ApiSendMessageRequest = serde_json::from_slice(&raw_body)
@@ -1263,6 +1375,7 @@ async fn handle_post_shouts(
     body: Incoming,
 ) -> Result<Response<ApiBody>, ApiError> {
     let raw_body = read_bounded_request_body(headers, body, MAX_API_POST_SHOUT_BODY_BYTES).await?;
+    enforce_post_rate_limit(state)?;
     let auth = authorize_active_pen(state, raw_pen).await?;
 
     let req: ApiSendShoutRequest = serde_json::from_slice(&raw_body)
@@ -1526,7 +1639,7 @@ impl UnixDeveloperApiServer {
         let expected_uid = bound.expected_uid;
         let cancel = state.cancel.child_token();
         let server_cancel = cancel.clone();
-        let conn_semaphore = Arc::new(Semaphore::new(MAX_API_CONCURRENT_CONNS));
+        let conn_semaphore = Arc::new(Semaphore::new(state.max_concurrent_conns));
 
         let accept_task = tokio::spawn(async move {
             let mut active_tasks: JoinSet<()> = JoinSet::new();
@@ -1654,18 +1767,324 @@ mod tests {
         let start = Instant::now();
         for i in 0..API_READ_RATE_LIMIT_PER_MIN {
             assert!(
-                limiter.check_and_record_at(start),
+                limiter.check_and_record_at(start).is_ok(),
                 "request {i} must be allowed within 60/min budget"
             );
         }
+        let retry_after = limiter
+            .check_and_record_at(start + Duration::from_secs(30))
+            .expect_err("61st request inside 60s window must be rejected (429)");
+        assert_eq!(retry_after, 30);
         assert!(
-            !limiter.check_and_record_at(start + Duration::from_secs(30)),
-            "61st request inside 60s window must be rejected (429)"
-        );
-        assert!(
-            limiter.check_and_record_at(start + Duration::from_secs(61)),
+            limiter
+                .check_and_record_at(start + Duration::from_secs(61))
+                .is_ok(),
             "request after 60s window expires must be allowed again"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn api_sock_post_rate_limit_returns_429_with_retry_after_and_skips_pobox_sender() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use http_body_util::Full;
+        use tokio::net::UnixStream;
+
+        use hogman_dag::{
+            DirectorySnapshot, Ed25519SecretKey, EntryHash, GeneratedRecoveryBundle, GenesisOp,
+            Gmk, HybridKemKeyPair, MemberProfile, PROTOCOL_VERSION, SigAlg, UnsignedLogEntry,
+            WrapAlg, compute_key_commit, encrypt_directory, sign_device_pop, wrap_gmk,
+        };
+
+        use super::super::api_pobox::ApiBoxFuture;
+        use crate::ops::pobox::{SendDirectOutcome, SendShoutOutcome};
+
+        struct CountingPoboxSender {
+            dm_calls: AtomicUsize,
+            agent_calls: AtomicUsize,
+            shout_calls: AtomicUsize,
+        }
+
+        impl CountingPoboxSender {
+            fn total_calls(&self) -> usize {
+                self.dm_calls.load(Ordering::SeqCst)
+                    + self.agent_calls.load(Ordering::SeqCst)
+                    + self.shout_calls.load(Ordering::SeqCst)
+            }
+        }
+
+        impl ApiPoboxSender for CountingPoboxSender {
+            fn send_text_dm<'a>(
+                &'a self,
+                _group_id: GroupId,
+                _target: RecipientTarget,
+                _text: String,
+            ) -> ApiBoxFuture<'a, anyhow::Result<SendDirectOutcome>> {
+                self.dm_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {
+                    Ok(SendDirectOutcome {
+                        target_devices: vec![],
+                        accepted_msg_ids: vec![[0x11; 16]],
+                        rejected: vec![],
+                    })
+                })
+            }
+
+            fn send_agent_result<'a>(
+                &'a self,
+                _group_id: GroupId,
+                recipient_device: Ed25519PublicKey,
+                _app: String,
+                _content_type: String,
+                _body: Vec<u8>,
+            ) -> ApiBoxFuture<'a, anyhow::Result<SendDirectOutcome>> {
+                self.agent_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    Ok(SendDirectOutcome {
+                        target_devices: vec![recipient_device],
+                        accepted_msg_ids: vec![[0x22; 16]],
+                        rejected: vec![],
+                    })
+                })
+            }
+
+            fn send_shout<'a>(
+                &'a self,
+                _group_id: GroupId,
+                _text: String,
+            ) -> ApiBoxFuture<'a, anyhow::Result<SendShoutOutcome>> {
+                self.shout_calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async {
+                    Ok(SendShoutOutcome {
+                        msg_id: [0x33; 16],
+                        gmk_epoch: 1,
+                        pinned: false,
+                        seq: 1,
+                    })
+                })
+            }
+        }
+
+        struct EmptyProxyPorts;
+        impl ApiProxyPortLookup for EmptyProxyPorts {
+            fn active_proxy_ports(&self) -> ApiBoxFuture<'_, HashMap<GroupId, u16>> {
+                Box::pin(async { HashMap::new() })
+            }
+        }
+
+        let mut rnd = [0u8; 6];
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
+            .unwrap();
+        let state_dir = std::env::temp_dir().join(format!("hm-api-rl-{}", hex::encode(rnd)));
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Seed one valid active pen in ClientStore.
+        let sk_owner = Ed25519SecretKey::generate().unwrap();
+        let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+            &sk_owner.public_key(),
+            WrapAlg::X25519MlKem768,
+        )
+        .unwrap();
+        let sk_dev = Ed25519SecretKey::generate().unwrap();
+        let dev_pk = sk_dev.public_key();
+        let dev_kem = HybridKemKeyPair::generate().unwrap();
+        let dev_ek = dev_kem.public_key().unwrap();
+        let dev_pop = sign_device_pop(&sk_dev, &group_id, &dev_ek).unwrap();
+        let gmk = Gmk::generate().unwrap();
+        let key_commit = compute_key_commit(&group_id, 1, 1, &gmk);
+        let dev_wrap = wrap_gmk(&gmk, &dev_ek, &group_id, 1, 1, &dev_pk).unwrap();
+        let rec_wrap = wrap_gmk(
+            &gmk,
+            &rec_bundle.ek_recovery,
+            &group_id,
+            1,
+            1,
+            &rec_bundle.pk_recovery,
+        )
+        .unwrap();
+        let mut dir = DirectorySnapshot {
+            pen_name: "Rate Limit Test".to_owned(),
+            pen_slug: "rllab".to_owned(),
+            ..Default::default()
+        };
+        dir.members.insert(
+            dev_pk,
+            MemberProfile {
+                handle: "alice".to_owned(),
+                device_name: "box".to_owned(),
+            },
+        );
+        let enc_dir =
+            encrypt_directory(&gmk, &group_id, 1, 1, 1, &sk_owner.public_key(), &dir).unwrap();
+        let genesis = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: 1,
+            prev_hash: EntryHash::ZERO,
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::Genesis(Box::new(GenesisOp {
+                pk_owner: sk_owner.public_key(),
+                owner_key_alg: SigAlg::Ed25519,
+                pk_recovery: rec_bundle.pk_recovery,
+                recovery_key_alg: SigAlg::Ed25519,
+                ek_recovery: rec_bundle.ek_recovery,
+                enc_dk_recovery: rec_bundle.enc_dk_recovery,
+                initial_device_pubkey: dev_pk,
+                initial_device_key_alg: SigAlg::Ed25519,
+                initial_device_ek: dev_ek,
+                initial_device_pop: dev_pop,
+                initial_device_is_host: true,
+                initial_device_wrap: dev_wrap,
+                recovery_wrap: rec_wrap,
+                key_commit,
+                directory: enc_dir,
+                min_sig_alg: SigAlg::Ed25519,
+                min_wrap_alg: WrapAlg::X25519MlKem768,
+                freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                    &rec_bundle.sk_recovery,
+                    group_id,
+                    unix_now_secs() - 60,
+                )
+                .unwrap(),
+                owner_ek_hash: None,
+            })),
+        }
+        .sign(&sk_owner)
+        .unwrap();
+        let auth_state = AuthorityState::from_genesis(genesis).unwrap();
+
+        let mut store = ClientStore::open(state_dir.clone()).unwrap();
+        let mut rec = PenClientRecord::new_joined_pin(
+            group_id,
+            auth_state.genesis_hash(),
+            sk_owner.public_key(),
+            dev_pk,
+        );
+        rec.pen_slug = "rllab".to_owned();
+        rec.record_verified_authority_head(&auth_state);
+        rec.directory = Some(dir);
+        rec.directory_seq = 1;
+        store.upsert_pen(rec).unwrap();
+        store.save_pen_authority_log(&auth_state).unwrap();
+
+        let sock_path = default_api_socket_path(&state_dir);
+        let bound = BoundApiSocket::bind(sock_path.clone()).expect("bind test api.sock");
+        let sender = Arc::new(CountingPoboxSender {
+            dm_calls: AtomicUsize::new(0),
+            agent_calls: AtomicUsize::new(0),
+            shout_calls: AtomicUsize::new(0),
+        });
+        let limits = ApiServerLimits {
+            post_rate_limit: 3,
+            ..ApiServerLimits::default()
+        };
+        let state = Arc::new(ApiServerState::new(
+            state_dir.clone(),
+            Arc::new(Mutex::new(())),
+            DeveloperApiConfig {
+                enabled: true,
+                allowed_pens: vec!["rllab".to_owned()],
+            },
+            DaemonEventBus::new(),
+            Arc::clone(&sender) as Arc<dyn ApiPoboxSender>,
+            Arc::new(EmptyProxyPorts),
+            limits,
+            CancellationToken::new(),
+        ));
+        let server = UnixDeveloperApiServer::start(bound, state);
+
+        let send_req = |method: Method, uri: &'static str, body: Bytes| {
+            let sock = sock_path.clone();
+            async move {
+                let stream = UnixStream::connect(&sock).await.expect("connect api.sock");
+                let io = TokioIo::new(stream);
+                let (mut client, conn) = hyper::client::conn::http1::handshake(io)
+                    .await
+                    .expect("http1 handshake");
+                let conn_task = tokio::spawn(async move {
+                    let _ = conn.await;
+                });
+                let req = Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(header::HOST, "localhost")
+                    .body(Full::new(body))
+                    .unwrap();
+                let resp = client.send_request(req).await.unwrap();
+                let status = resp.status();
+                let retry_after = resp
+                    .headers()
+                    .get(header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+                conn_task.abort();
+                (status, retry_after, bytes)
+            }
+        };
+
+        let dm_body = Bytes::from(serde_json::to_vec(&serde_json::json!({
+            "peer_id": dev_pk.to_hex(),
+            "text": "hello dm"
+        })).unwrap());
+        let agent_body = Bytes::from(serde_json::to_vec(&serde_json::json!({
+            "peer_id": dev_pk.to_hex(),
+            "app": "ci.bot",
+            "body": {"ok": true}
+        })).unwrap());
+        let shout_body = Bytes::from(serde_json::to_vec(&serde_json::json!({
+            "text": "hello shout"
+        })).unwrap());
+
+        // First 3 POST requests (mixed /messages and /shouts) succeed and invoke ApiPoboxSender.
+        let (st1, _, _) = send_req(Method::POST, "/v1/pens/rllab/messages", dm_body.clone()).await;
+        assert_eq!(st1, StatusCode::OK);
+        let (st2, _, _) =
+            send_req(Method::POST, "/v1/pens/rllab/messages", agent_body.clone()).await;
+        assert_eq!(st2, StatusCode::OK);
+        let (st3, _, _) = send_req(Method::POST, "/v1/pens/rllab/shouts", shout_body.clone()).await;
+        assert_eq!(st3, StatusCode::OK);
+        assert_eq!(sender.total_calls(), 3);
+
+        // 4th and 5th POST requests MUST return 429 Too Many Requests with Retry-After and
+        // MUST NEVER invoke ApiPoboxSender!
+        for (uri, body) in [
+            ("/v1/pens/rllab/messages", dm_body),
+            ("/v1/pens/rllab/shouts", shout_body),
+        ] {
+            let (status, retry_after, resp_bytes) = send_req(Method::POST, uri, body).await;
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+            let ra_secs: u64 = retry_after
+                .expect("429 response must include Retry-After header")
+                .parse()
+                .expect("Retry-After must be a positive integer");
+            assert!(
+                (1..=60).contains(&ra_secs),
+                "unexpected Retry-After={ra_secs}"
+            );
+            let parsed: serde_json::Value = serde_json::from_slice(&resp_bytes).unwrap();
+            assert_eq!(parsed, serde_json::json!({"error": "rate limit exceeded"}));
+        }
+        assert_eq!(
+            sender.total_calls(),
+            3,
+            "rate-limited POST requests MUST NEVER invoke ApiPoboxSender"
+        );
+
+        // Independent GET read/delete rate limit bucket remains unaffected.
+        let (st_get, _, _) = send_req(Method::GET, "/v1/status", Bytes::new()).await;
+        assert_eq!(st_get, StatusCode::OK);
+
+        server.shutdown().await;
+        let _ = std::fs::remove_dir_all(&state_dir);
     }
 
     #[test]

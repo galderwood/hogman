@@ -206,11 +206,7 @@ pub(crate) fn windows_browser_open_command(url: &str) -> (&'static str, [&str; 2
     ("rundll32", ["url.dll,FileProtocolHandler", url])
 }
 
-/// Launches the OS default browser for an `http://` or `https://` URL without blocking the
-/// caller, spawning and reaping the child process on a background thread across macOS
-/// (`open -- <url>`), Linux (`xdg-open <url>`), and Windows
-/// (`rundll32 url.dll,FileProtocolHandler <url>`).
-pub(crate) fn open_url_in_browser_nonblocking(url: &str) -> std::io::Result<()> {
+fn validate_browser_open_url(url: &str) -> std::io::Result<()> {
     if !(url.starts_with("https://") || url.starts_with("http://"))
         || url
             .bytes()
@@ -221,6 +217,26 @@ pub(crate) fn open_url_in_browser_nonblocking(url: &str) -> std::io::Result<()> 
             "refusing to launch browser for non-HTTP(S) or malformed URL",
         ));
     }
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
+fn check_browser_launcher_status(status: std::process::ExitStatus) -> std::io::Result<()> {
+    if status.success() {
+        Ok(())
+    } else {
+        Err(std::io::Error::other(format!(
+            "OS browser launcher exited with status {status}"
+        )))
+    }
+}
+
+/// Launches the OS default browser for an `http://` or `https://` URL without blocking the
+/// caller, spawning and reaping the child process on a background thread across macOS
+/// (`open -- <url>`), Linux (`xdg-open <url>`), and Windows
+/// (`rundll32 url.dll,FileProtocolHandler <url>`).
+pub(crate) fn open_url_in_browser_nonblocking(url: &str) -> std::io::Result<()> {
+    validate_browser_open_url(url)?;
 
     let mut cmd = {
         #[cfg(target_os = "macos")]
@@ -266,6 +282,58 @@ pub(crate) fn open_url_in_browser_nonblocking(url: &str) -> std::io::Result<()> 
         });
 
     Ok(())
+}
+
+/// Launches the OS default browser for the CLI `/cli` sign-up handoff.
+///
+/// On macOS (`open -- <url>`) and Windows (`rundll32 url.dll,FileProtocolHandler <url>`),
+/// waits for the launcher's exit status so a non-zero exit immediately falls back to the
+/// manual paste prompt instead of waiting out the loopback timeout. On Linux/other Unix,
+/// spawns `xdg-open <url>` non-blocking with a background reaper because `xdg-open` may stay
+/// alive for the lifetime of the browser process.
+fn open_url_in_browser(url: &str) -> std::io::Result<()> {
+    validate_browser_open_url(url)?;
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        open_url_in_browser_nonblocking(url)
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    {
+        let mut cmd = {
+            #[cfg(target_os = "macos")]
+            {
+                let (program, args) = macos_browser_open_command(url);
+                let mut c = std::process::Command::new(program);
+                c.args(args);
+                c
+            }
+            #[cfg(windows)]
+            {
+                let (program, args) = windows_browser_open_command(url);
+                let mut c = std::process::Command::new(program);
+                c.args(args);
+                c
+            }
+        };
+
+        let status = cmd
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()?;
+
+        check_browser_launcher_status(status)
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "automatic browser launch is unsupported on this platform",
+        ))
+    }
 }
 
 /// Builds the `GET <signup_url>/cli?port=<u16>&state=<hex32>` URL strictly bound to `127.0.0.1:<port>`.
@@ -500,7 +568,7 @@ pub async fn run_cli_loopback_handoff(
     if should_open {
         eprintln!("Opening sign-up page in your browser:\n");
         eprintln!("  {display_url}\n");
-        match open_url_in_browser_nonblocking(handoff_url.as_str()) {
+        match open_url_in_browser(handoff_url.as_str()) {
             Ok(()) => {
                 browser_launched = true;
             }
@@ -723,7 +791,32 @@ mod tests {
             let err = open_url_in_browser_nonblocking(bad)
                 .expect_err("must reject non-http or malformed url");
             assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+            let blocking_err =
+                open_url_in_browser(bad).expect_err("blocking launcher must also reject bad url");
+            assert_eq!(blocking_err.kind(), std::io::ErrorKind::InvalidInput);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn check_browser_launcher_status_surfaces_nonzero_exit() {
+        let ok_status = std::process::Command::new("sh")
+            .args(["-c", "exit 0"])
+            .status()
+            .expect("spawn sh exit 0");
+        assert!(check_browser_launcher_status(ok_status).is_ok());
+
+        let fail_status = std::process::Command::new("sh")
+            .args(["-c", "exit 1"])
+            .status()
+            .expect("spawn sh exit 1");
+        let err = check_browser_launcher_status(fail_status)
+            .expect_err("non-zero launcher exit must fail closed so handoff prompts immediately");
+        assert!(
+            err.to_string().contains("exited with status"),
+            "unexpected status error: {err}"
+        );
     }
 
     #[test]

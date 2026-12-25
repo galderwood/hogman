@@ -3,7 +3,7 @@
 mod admission;
 mod args;
 mod browser_setup;
-mod cli_handoff;
+pub(crate) mod cli_handoff;
 mod device;
 mod grant;
 mod kick;

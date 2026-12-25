@@ -5,6 +5,7 @@ mod keys;
 mod modals;
 mod tasks;
 
+use std::ffi::OsStr;
 use std::fmt;
 use std::future::Future;
 use std::io::{self, IsTerminal, Write as _};
@@ -32,8 +33,9 @@ use tokio::time::MissedTickBehavior;
 use crate::cli::CliContext;
 
 use super::commands::{CommandContext, format_in_flight_interrupt_warning};
+use super::config::load_vt100_config;
 use super::osc8::{Osc8Link, emit_osc8_links};
-use super::osc52::{ClipboardStrategy, copy_to_clipboard};
+use super::osc52::{ClipboardError, ClipboardStrategy, copy_to_clipboard_with_mode};
 use super::render::{RenderOutput, render_with_output};
 use super::sanitize::{format_safe_error, sanitize_single_line};
 use super::state::{
@@ -48,7 +50,7 @@ use super::tracing_sink::{
 pub(crate) use self::keys::{
     RAPID_BURST_COOLDOWN, RAPID_BURST_ENTER_GAP, RAPID_BURST_KEY_GAP, RapidBurstPasteGuard,
     handle_key_event_at, handle_key_event_with_burst_guard_at, handle_paste_event,
-    resolve_copy_payload,
+    resolve_copy_payload, resolve_open_share_url,
 };
 #[cfg(all(not(test), windows))]
 use self::keys::{RapidBurstPasteGuard, handle_key_event_with_burst_guard_at, handle_paste_event};
@@ -177,6 +179,10 @@ pub(crate) enum KeyAction {
     CopyToClipboard {
         payload: String,
         label: String,
+    },
+    OpenShareInBrowser {
+        url: String,
+        share_slug: String,
     },
     OpenDoor {
         pen_slug: String,
@@ -329,7 +335,8 @@ impl KeyAction {
             Self::None
             | Self::Quit
             | Self::RefreshApprovals { .. }
-            | Self::CopyToClipboard { .. } => None,
+            | Self::CopyToClipboard { .. }
+            | Self::OpenShareInBrowser { .. } => None,
         }
     }
 }
@@ -480,11 +487,51 @@ pub(crate) fn stop_input_reader_and_restore<T: Send + 'static>(
     let _ = reader_handle.join();
 }
 
+/// Emits a single ASCII BEL (`\x07`) directly to the terminal writer post-flush (never inside a
+/// Ratatui `Buffer` cell).
+pub(crate) fn emit_bell<W: io::Write>(writer: &mut W) -> io::Result<()> {
+    writer.write_all(b"\x07")?;
+    writer.flush()
+}
+
+/// Handles `KeyAction::OpenShareInBrowser` with strict SSH detection: when running inside an SSH
+/// session (`SSH_CONNECTION` or `SSH_TTY` non-empty), refuses to spawn a browser and displays the
+/// `"SSH session — press y to copy URL"` toast instead.
+pub(crate) fn execute_open_share_in_browser_with<F>(
+    state: &mut TuiState,
+    url: &str,
+    ssh_connection: Option<&OsStr>,
+    ssh_tty: Option<&OsStr>,
+    now: Instant,
+    launcher: F,
+) where
+    F: FnOnce(&str) -> io::Result<()>,
+{
+    if !crate::cli::cli_handoff::should_open_cli_browser(true, ssh_connection, ssh_tty) {
+        let msg = "SSH session — press y to copy URL";
+        state.push_log(LogLevel::Info, msg);
+        state.set_toast(LogLevel::Info, msg, now);
+        return;
+    }
+    match launcher(url) {
+        Ok(()) => {
+            let msg = format!("Opened {} in browser", sanitize_single_line(url));
+            state.push_log(LogLevel::Ok, &msg);
+            state.set_toast(LogLevel::Ok, msg, now);
+        }
+        Err(err) => {
+            let msg = format_safe_error("Open in browser failed", err);
+            state.push_log(LogLevel::Warn, &msg);
+            state.set_toast(LogLevel::Warn, msg, now);
+        }
+    }
+}
+
 /// Starts `hogman vt100` with an injected [`DoorController`].
 pub(crate) async fn run_terminal_with_door(
     ctx: &CliContext,
     pen: Option<String>,
-    refresh_secs: u64,
+    refresh_secs: Option<u64>,
     door: Box<dyn DoorController>,
 ) -> anyhow::Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
@@ -493,8 +540,9 @@ pub(crate) async fn run_terminal_with_door(
         );
     }
 
-    let theme = Theme::from_env();
-    let refresh_dur = Duration::from_secs(refresh_secs.clamp(2, 300));
+    let vt100_load = load_vt100_config(&ctx.state_dir);
+    let theme = Theme::from_preset_and_env(vt100_load.config.theme);
+    let refresh_dur = Duration::from_secs(vt100_load.config.effective_refresh_secs(refresh_secs));
     let cmd_ctx = CommandContext {
         state_dir: ctx.state_dir.clone(),
         using_default_state_dir: ctx.using_default_state_dir,
@@ -509,11 +557,14 @@ pub(crate) async fn run_terminal_with_door(
         true,
     )
     .await;
-    let mut state = TuiState::new(pen, initial_snapshot);
+    let mut state = TuiState::new_with_config(pen, initial_snapshot, vt100_load.config);
     state.push_log(
         LogLevel::Info,
         "HÖGMAN VT100 ready. Press 1-4/Tab to focus panels, ←/→ or [/] for tabs, or ? for keybindings.",
     );
+    if let Some(config_warning) = vt100_load.warning {
+        state.push_log(LogLevel::Warn, config_warning);
+    }
     state.record_snapshot_diagnostics(None, &[]);
 
     let door = Arc::new(AsyncMutex::new(door));
@@ -615,7 +666,12 @@ pub(crate) async fn run_terminal_with_door(
         state.expire_toast(Instant::now());
 
         match draw_frame_with_osc8(&mut terminal, &state, &theme, &mut prev_links) {
-            Ok(out) => state.record_right_max_scroll(out.right_max_scroll),
+            Ok(out) => {
+                state.record_right_max_scroll(out.right_max_scroll);
+                if state.take_pending_bell() {
+                    let _ = emit_bell(terminal.backend_mut());
+                }
+            }
             Err(err) => break Err(err.into()),
         }
 
@@ -670,7 +726,13 @@ pub(crate) async fn run_terminal_with_door(
                                 }
                             }
                             KeyAction::CopyToClipboard { payload, label } => {
-                                match copy_to_clipboard(terminal.backend_mut(), &payload).await {
+                                match copy_to_clipboard_with_mode(
+                                    terminal.backend_mut(),
+                                    &payload,
+                                    state.config.clipboard,
+                                )
+                                .await
+                                {
                                     Ok(strategy) => {
                                         let via = match strategy {
                                             ClipboardStrategy::Osc52 { in_tmux: true } => {
@@ -683,6 +745,7 @@ pub(crate) async fn run_terminal_with_door(
                                             ClipboardStrategy::UnsupportedAppleTerminalSsh => {
                                                 "unsupported"
                                             }
+                                            ClipboardStrategy::Disabled => "disabled",
                                         };
                                         let msg = format!(
                                             "Copied {} ({via})",
@@ -691,12 +754,30 @@ pub(crate) async fn run_terminal_with_door(
                                         state.push_log(LogLevel::Ok, &msg);
                                         state.set_toast(LogLevel::Ok, msg, Instant::now());
                                     }
+                                    Err(ClipboardError::Disabled) => {
+                                        let msg = "Clipboard copy is disabled in vt100.json.";
+                                        state.push_log(LogLevel::Info, msg);
+                                        state.set_toast(LogLevel::Info, msg, Instant::now());
+                                    }
                                     Err(err) => {
                                         let msg = format_safe_error("Copy failed", err);
                                         state.push_log(LogLevel::Warn, &msg);
                                         state.set_toast(LogLevel::Warn, msg, Instant::now());
                                     }
                                 }
+                            }
+                            KeyAction::OpenShareInBrowser {
+                                url,
+                                share_slug: _,
+                            } => {
+                                execute_open_share_in_browser_with(
+                                    &mut state,
+                                    &url,
+                                    std::env::var_os("SSH_CONNECTION").as_deref(),
+                                    std::env::var_os("SSH_TTY").as_deref(),
+                                    Instant::now(),
+                                    crate::cli::cli_handoff::open_url_in_browser_nonblocking,
+                                );
                             }
                             other => {
                                 if active_task.is_some() || state.in_flight_commit.is_some() {

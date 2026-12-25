@@ -28,6 +28,7 @@ use crate::state::{
     ClientStore, PenLifecycleStatus, SentDmEntry, list_door_index, list_sent_dm_entries,
 };
 
+use super::config::Vt100Config;
 use super::sanitize::{sanitize_multiline, sanitize_single_line};
 
 /// Maximum number of log lines retained in the bounded `Activity` ring buffer.
@@ -905,6 +906,7 @@ pub struct TuiSnapshot {
 /// Mutable in-memory state owned by the `hogman vt100` event loop.
 #[derive(Debug, Clone)]
 pub struct TuiState {
+    pub config: Vt100Config,
     pub active_pen: Option<String>,
     pub snapshot: TuiSnapshot,
     pub active_door: Option<ActiveDoorView>,
@@ -920,6 +922,7 @@ pub struct TuiState {
     seen_message_counts: BTreeMap<String, usize>,
     seen_shout_counts: BTreeMap<String, usize>,
     pub unread_activity_warn: bool,
+    pending_bell: bool,
     pub pending_approvals: BTreeMap<String, PenPendingApprovals>,
     pub log_lines: Vec<LogLine>,
     pub toast: Option<(LogLevel, String, Instant)>,
@@ -932,21 +935,39 @@ pub struct TuiState {
 }
 
 impl TuiState {
-    /// Creates a new [`TuiState`] initialized from `snapshot` and optional explicit pen slug.
+    /// Creates a new [`TuiState`] initialized from `snapshot`, optional explicit pen slug, and
+    /// built-in default [`Vt100Config`].
     pub fn new(requested_pen: Option<String>, snapshot: TuiSnapshot) -> Self {
+        Self::new_with_config(requested_pen, snapshot, Vt100Config::default())
+    }
+
+    /// Creates a new [`TuiState`] initialized from `snapshot`, optional explicit pen slug, and
+    /// validated [`Vt100Config`] preferences (`default_panel`, `default_tab`,
+    /// `show_agent_results`, `bell_on_message`, `muted_pens`, etc.).
+    pub fn new_with_config(
+        requested_pen: Option<String>,
+        snapshot: TuiSnapshot,
+        config: Vt100Config,
+    ) -> Self {
         let active_pen = resolve_initial_active_pen(requested_pen, &snapshot);
         let mut seen_message_counts = BTreeMap::new();
         let mut seen_shout_counts = BTreeMap::new();
         for pen in &snapshot.dashboard.pens {
-            seen_message_counts.insert(pen.pen_slug.clone(), pen_total_message_items(pen));
+            seen_message_counts.insert(
+                pen.pen_slug.clone(),
+                pen_total_message_items(pen, config.show_agent_results),
+            );
             seen_shout_counts.insert(pen.pen_slug.clone(), pen_total_shouts(pen));
         }
+        let focus = config.default_panel.to_focus_panel();
+        let right_tab = config.default_tab.to_right_tab();
         let mut state = Self {
+            config,
             active_pen,
             snapshot,
             active_door: None,
-            focus: FocusPanel::Pens,
-            right_tab: RightTab::Details,
+            focus,
+            right_tab,
             panel_lists: [
                 PanelListState::default(),
                 PanelListState::default(),
@@ -962,6 +983,7 @@ impl TuiState {
             seen_message_counts,
             seen_shout_counts,
             unread_activity_warn: false,
+            pending_bell: false,
             pending_approvals: BTreeMap::new(),
             log_lines: Vec::new(),
             toast: None,
@@ -978,6 +1000,19 @@ impl TuiState {
         }
         state.sync_all_panel_selections();
         state
+    }
+
+    /// Arms a post-flush terminal bell (`\x07`) when `bell_on_message` is enabled and `pen_slug`
+    /// is not listed in `muted_pens`.
+    pub(crate) fn trigger_bell_for_pen(&mut self, pen_slug: &str) {
+        if self.config.bell_on_message && !self.config.is_pen_muted(pen_slug) {
+            self.pending_bell = true;
+        }
+    }
+
+    /// Consumes and returns whether a post-flush `\x07` terminal bell should be emitted.
+    pub fn take_pending_bell(&mut self) -> bool {
+        std::mem::take(&mut self.pending_bell)
     }
 
     /// Advances the active non-blocking busy spinner frame counter.
@@ -1037,6 +1072,7 @@ impl TuiState {
     /// unread message/shout arrivals without prematurely clearing unseen pens, logging newly
     /// surfaced state errors/warnings once per transition, and reconciling all 4 panel cursors.
     pub fn apply_snapshot(&mut self, snapshot: TuiSnapshot) {
+        let show_agent_results = self.config.show_agent_results;
         let prev_state_error = self.snapshot.state_error.clone();
         let prev_warnings = self.snapshot.snapshot_warnings.clone();
         let prev_shout_totals: BTreeMap<String, usize> = self
@@ -1046,13 +1082,41 @@ impl TuiState {
             .iter()
             .map(|p| (p.pen_slug.clone(), pen_total_shouts(p)))
             .collect();
+        let prev_bell_state: BTreeMap<String, (usize, HashSet<(u8, String)>)> = self
+            .snapshot
+            .dashboard
+            .pens
+            .iter()
+            .map(|p| {
+                (
+                    p.pen_slug.clone(),
+                    (
+                        pen_total_message_items(p, show_agent_results),
+                        pen_message_item_ids(p, show_agent_results),
+                    ),
+                )
+            })
+            .collect();
         let mut shout_toast: Option<String> = None;
+        let mut bell_pens: Vec<String> = Vec::new();
 
         // Track unread message & shout counts per pen. Only mark a pen's messages as seen when
         // the operator is actively viewing `RightTab::Messages` on that pen and not paused.
         for pen in &snapshot.dashboard.pens {
-            let new_total = pen_total_message_items(pen);
+            let new_total = pen_total_message_items(pen, show_agent_results);
             let new_shouts = pen_total_shouts(pen);
+            let has_new_bell_item = match prev_bell_state.get(&pen.pen_slug) {
+                Some((prev_total, prev_ids)) => {
+                    new_total > *prev_total
+                        || pen_message_item_ids(pen, show_agent_results)
+                            .iter()
+                            .any(|id| !prev_ids.contains(id))
+                }
+                None => new_total > 0,
+            };
+            if has_new_bell_item {
+                bell_pens.push(pen.pen_slug.clone());
+            }
             let viewing_this_pen_messages = self.active_pen.as_deref()
                 == Some(pen.pen_slug.as_str())
                 && self.right_tab == RightTab::Messages
@@ -1141,12 +1205,15 @@ impl TuiState {
         if let Some(msg) = shout_toast {
             self.set_toast(LogLevel::Warn, msg, Instant::now());
         }
+        for pen_slug in bell_pens {
+            self.trigger_bell_for_pen(&pen_slug);
+        }
         self.record_snapshot_diagnostics(prev_state_error.as_deref(), &prev_warnings);
         self.sync_all_panel_selections();
     }
 
-    /// Returns the number of unread received messages/secrets/agents for `pen_slug`
-    /// (never counting locally sent DMs as unread).
+    /// Returns the number of unread received messages/secrets (and agents when
+    /// `show_agent_results` is enabled) for `pen_slug` (never counting locally sent DMs as unread).
     pub fn unread_messages_for_pen(&self, pen_slug: &str) -> usize {
         let Some(pen) = self
             .snapshot
@@ -1157,7 +1224,7 @@ impl TuiState {
         else {
             return 0;
         };
-        let total = pen_total_message_items(pen);
+        let total = pen_total_message_items(pen, self.config.show_agent_results);
         let seen = self
             .seen_message_counts
             .get(pen_slug)
@@ -1207,9 +1274,10 @@ impl TuiState {
     /// Marks all currently loaded messages and shouts on the active pen as seen.
     fn mark_active_pen_messages_seen(&mut self) {
         self.unread_messages = 0;
+        let show_agent_results = self.config.show_agent_results;
         if let Some(pen) = self.active_pen_view() {
             let slug = pen.pen_slug.clone();
-            let total = pen_total_message_items(pen);
+            let total = pen_total_message_items(pen, show_agent_results);
             let shouts = pen_total_shouts(pen);
             self.seen_message_counts.insert(slug.clone(), total);
             self.seen_shout_counts.insert(slug, shouts);
@@ -1222,7 +1290,24 @@ impl TuiState {
         pen_slug: String,
         approvals: PenPendingApprovals,
     ) {
-        self.pending_approvals.insert(pen_slug, approvals);
+        let had_prior = self.pending_approvals.contains_key(&pen_slug);
+        let prev_keys: HashSet<String> = if had_prior {
+            self.pending_requests_for_pen(&pen_slug)
+                .into_iter()
+                .map(|r| r.key())
+                .collect()
+        } else {
+            HashSet::new()
+        };
+        self.pending_approvals.insert(pen_slug.clone(), approvals);
+        if had_prior
+            && self
+                .pending_requests_for_pen(&pen_slug)
+                .into_iter()
+                .any(|r| !prev_keys.contains(&r.key()))
+        {
+            self.trigger_bell_for_pen(&pen_slug);
+        }
         let door_keys = self.door_panel_keys();
         self.panel_lists[FocusPanel::DoorsRequests.index()].sync_keys(&door_keys);
     }
@@ -1313,6 +1398,7 @@ impl TuiState {
             format!("New knock on '{pen_clean}' — queued in [4] (press a to review)"),
             now,
         );
+        self.trigger_bell_for_pen(pen_slug);
         true
     }
 
@@ -1960,11 +2046,32 @@ fn pen_total_shouts(pen: &AdminPenView) -> usize {
         .count()
 }
 
-fn pen_total_message_items(pen: &AdminPenView) -> usize {
-    pen.inbox_messages
+pub(crate) fn pen_total_message_items(pen: &AdminPenView, show_agent_results: bool) -> usize {
+    let base = pen
+        .inbox_messages
         .len()
-        .saturating_add(pen.sealed_secrets.len())
-        .saturating_add(pen.agent_results.len())
+        .saturating_add(pen.sealed_secrets.len());
+    if show_agent_results {
+        base.saturating_add(pen.agent_results.len())
+    } else {
+        base
+    }
+}
+
+fn pen_message_item_ids(pen: &AdminPenView, show_agent_results: bool) -> HashSet<(u8, String)> {
+    let mut ids = HashSet::new();
+    for msg in &pen.inbox_messages {
+        ids.insert((0, msg.msg_id_hex.clone()));
+    }
+    for sec in &pen.sealed_secrets {
+        ids.insert((1, sec.msg_id_hex.clone()));
+    }
+    if show_agent_results {
+        for ar in &pen.agent_results {
+            ids.insert((2, ar.msg_id_hex.clone()));
+        }
+    }
+    ids
 }
 
 fn resolve_initial_active_pen(requested: Option<String>, snapshot: &TuiSnapshot) -> Option<String> {

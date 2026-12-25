@@ -34,6 +34,7 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph};
 
+use super::config::{Vt100TimeFormat, Vt100Timezone};
 use super::osc8::Osc8Link;
 use super::pobox_door::format_remaining_ttl;
 use super::sanitize::sanitize_single_line;
@@ -346,10 +347,11 @@ fn render_bottom_bar(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme:
             ],
             FocusPanel::Shares => &[
                 ("j/k", "sel"),
+                ("O", "web"),
+                ("y", "copy"),
                 ("n", "new"),
                 ("x", "rem"),
-                ("y", "copy"),
-                ("o", "open"),
+                ("o", "door"),
             ],
             FocusPanel::DoorsRequests => &[
                 ("j/k", "sel"),
@@ -380,10 +382,11 @@ fn render_bottom_bar(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme:
             ],
             FocusPanel::Shares => &[
                 ("j/k", "sel"),
+                ("O", "open-url"),
+                ("y", "copy-url"),
                 ("n", "new"),
                 ("x", "remove"),
-                ("y", "copy-url"),
-                ("o", "open"),
+                ("o", "door"),
                 ("r", "sync"),
             ],
             FocusPanel::DoorsRequests => &[
@@ -581,12 +584,64 @@ pub(crate) fn abbreviate_hex(hex: &str, head: usize, tail: usize) -> String {
     format!("{prefix}…{suffix}")
 }
 
-/// Formats a Unix timestamp as UTC `HH:MM` for compact stream gutters.
-pub(super) fn format_unix_hhmm(ts_unix: i64) -> String {
-    let secs = ts_unix.rem_euclid(86_400);
-    let hours = secs / 3_600;
-    let mins = (secs % 3_600) / 60;
-    format!("{hours:02}:{mins:02}")
+/// Returns the display column width of a formatted timestamp under `time_format`.
+pub(super) const fn time_display_width(time_format: Vt100TimeFormat) -> usize {
+    match time_format {
+        Vt100TimeFormat::H24 => 5, // "HH:MM"
+        Vt100TimeFormat::H12 => 8, // "HH:MM AM"
+    }
+}
+
+/// Returns the fixed-width placeholder for missing timestamps under `time_format`.
+pub(super) const fn missing_time_placeholder(time_format: Vt100TimeFormat) -> &'static str {
+    match time_format {
+        Vt100TimeFormat::H24 => "--:--",
+        Vt100TimeFormat::H12 => "--:-- --",
+    }
+}
+
+/// Formats a Unix timestamp in an explicit `jiff` timezone (`24h` `"HH:MM"` or `12h` `"HH:MM AM"`).
+pub(crate) fn format_unix_time_in_tz(
+    ts_unix: i64,
+    tz: &jiff::tz::TimeZone,
+    time_format: Vt100TimeFormat,
+) -> String {
+    let (hour, minute) = match jiff::Timestamp::from_second(ts_unix) {
+        Ok(ts) => {
+            let dt = tz.to_datetime(ts);
+            (dt.hour(), dt.minute())
+        }
+        Err(_) => {
+            let secs = ts_unix.rem_euclid(86_400);
+            ((secs / 3_600) as i8, ((secs % 3_600) / 60) as i8)
+        }
+    };
+    match time_format {
+        Vt100TimeFormat::H24 => format!("{hour:02}:{minute:02}"),
+        Vt100TimeFormat::H12 => {
+            let (h12, meridiem) = match hour {
+                0 => (12, "AM"),
+                1..=11 => (hour, "AM"),
+                12 => (12, "PM"),
+                _ => (hour - 12, "PM"),
+            };
+            format!("{h12:02}:{minute:02} {meridiem}")
+        }
+    }
+}
+
+/// Formats a Unix timestamp according to `vt100.json`'s `timezone` (`local` vs `utc`) and
+/// `time_format` (`24h` vs `12h`) settings.
+pub(super) fn format_unix_hhmm(
+    ts_unix: i64,
+    timezone: Vt100Timezone,
+    time_format: Vt100TimeFormat,
+) -> String {
+    let tz = match timezone {
+        Vt100Timezone::Utc => jiff::tz::TimeZone::UTC,
+        Vt100Timezone::Local => jiff::tz::TimeZone::system(),
+    };
+    format_unix_time_in_tz(ts_unix, &tz, time_format)
 }
 
 /// Returns the terminal display column width of `s` using Ratatui's built-in Unicode width engine.

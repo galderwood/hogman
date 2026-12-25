@@ -220,7 +220,7 @@ pub(super) fn render_modal(
             " hogman vt100 · Keybindings (lazygit layout) ".to_owned(),
             theme.border_focus(),
             76,
-            20,
+            21,
         ),
     };
 
@@ -872,6 +872,7 @@ pub(super) fn render_modal(
                 ("Enter / Space", "Expand/collapse member in [2] / inspect"),
                 ("x / d", "Kick selected device ([2]) / Remove share ([3])"),
                 ("n", "Publish new local share ([3], local hosts)"),
+                ("O", "Open selected web/folder share in browser ([3])"),
                 ("m / s", "Compose Direct Message / #pen Shout"),
                 ("y", "Copy allowlisted item via OSC 52 / local pbcopy"),
                 ("r / D", "Sync pen + inbox + approvals / Run doctor"),
@@ -1067,11 +1068,7 @@ fn render_modal_input_line(
     }
 
     let input_style = if active {
-        if theme.color_enabled {
-            Style::new().fg(theme.fg_bright).bg(theme.banner_bg)
-        } else {
-            theme.banner()
-        }
+        theme.input_active()
     } else {
         theme.base()
     };
@@ -1080,7 +1077,7 @@ fn render_modal_input_line(
         Span::styled(prompt_fit, prompt_style),
         Span::styled(visible, input_style),
     ];
-    if active && pad_w > 0 && theme.color_enabled {
+    if active && pad_w > 0 && theme.has_surface_bg() {
         spans.push(Span::styled(" ".repeat(pad_w), input_style));
     }
     let line = Line::from(spans);

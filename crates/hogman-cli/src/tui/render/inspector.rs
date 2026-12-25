@@ -15,6 +15,7 @@ use crate::daemon::{
 };
 use crate::state::SentDmEntry;
 
+use super::super::config::Vt100TimeFormat;
 use super::super::osc8::{Osc8Link, build_validated_share_https_url};
 use super::super::pobox_door::format_remaining_ttl;
 use super::super::sanitize::sanitize_single_line;
@@ -26,7 +27,7 @@ use super::super::theme::Theme;
 use super::panels::share_status_badge;
 use super::{
     RenderOutput, abbreviate_hex, display_width, format_unix_hhmm, kv_hanging_indent, kv_line,
-    status_style, wrap_annotated_lines_with_offsets,
+    missing_time_placeholder, status_style, time_display_width, wrap_annotated_lines_with_offsets,
 };
 
 struct PendingOsc8Candidate {
@@ -37,9 +38,20 @@ struct PendingOsc8Candidate {
 
 type AnnotatedLine = (Line<'static>, usize);
 
-const ACTIVITY_GUTTER_WIDTH: usize = 12;
-const MESSAGE_GUTTER_WIDTH: usize = 15;
-const NOTICE_GUTTER_WIDTH: usize = 7;
+const fn activity_gutter_width(time_format: Vt100TimeFormat) -> usize {
+    // "<ts> " + "<BADGE:4>" + "  "
+    time_display_width(time_format) + 7
+}
+
+const fn message_gutter_width(time_format: Vt100TimeFormat) -> usize {
+    // "<ts>  " + "<KIND:8>"
+    time_display_width(time_format) + 10
+}
+
+const fn notice_gutter_width(time_format: Vt100TimeFormat) -> usize {
+    // "<ts>  "
+    time_display_width(time_format) + 2
+}
 
 fn kv_row(
     label: &'static str,
@@ -958,12 +970,15 @@ fn append_share_inspector_lines(
     } else {
         "URL"
     };
-    let mut actions = vec![
-        Span::styled("[y]", theme.bright()),
-        Span::styled(format!(" copy {copy_what}  "), theme.dim()),
-        Span::styled("[n]", theme.bright()),
-        Span::styled(" new share  ", theme.dim()),
-    ];
+    let mut actions = Vec::new();
+    if share.kind != HostShareKind::Game {
+        actions.push(Span::styled("[O]", theme.bright()));
+        actions.push(Span::styled(" open in browser  ", theme.dim()));
+    }
+    actions.push(Span::styled("[y]", theme.bright()));
+    actions.push(Span::styled(format!(" copy {copy_what}  "), theme.dim()));
+    actions.push(Span::styled("[n]", theme.bright()));
+    actions.push(Span::styled(" new share  ", theme.dim()));
     if share.hosted_by_this_device {
         actions.push(Span::styled("[x]", theme.bright()));
         actions.push(Span::styled(" remove share", theme.dim()));
@@ -1423,6 +1438,12 @@ fn build_messages_lines(
 
     // 2. Unified chronological newest-at-bottom stream for the SELECTED pen only.
     let now_unix = crate::ops::unix_now_secs();
+    let tz = state.config.timezone;
+    let tf = state.config.time_format;
+    let msg_gutter = message_gutter_width(tf);
+    let notice_gutter = notice_gutter_width(tf);
+    let notice_pad = " ".repeat(notice_gutter);
+
     let mut items: Vec<(i64, u8, usize, StreamItem<'_>)> = Vec::new();
     for (idx, msg) in pen.inbox_messages.iter().enumerate() {
         items.push((msg.sent_at_unix, 0, idx, StreamItem::Received(msg)));
@@ -1438,8 +1459,10 @@ fn build_messages_lines(
             .unwrap_or_else(|| sec.expires_at_unix.saturating_sub(7 * 86_400));
         items.push((sort_ts, 2, idx, StreamItem::Secret(sec)));
     }
-    for (idx, ar) in pen.agent_results.iter().enumerate() {
-        items.push((ar.sent_at_unix, 3, idx, StreamItem::Agent(ar)));
+    if state.config.show_agent_results {
+        for (idx, ar) in pen.agent_results.iter().enumerate() {
+            items.push((ar.sent_at_unix, 3, idx, StreamItem::Agent(ar)));
+        }
     }
     items.sort_by_key(|(ts, kind_order, idx, _)| (*ts, *kind_order, *idx));
 
@@ -1449,7 +1472,7 @@ fn build_messages_lines(
         }
         match item {
             StreamItem::Received(msg) => {
-                let ts = format_unix_hhmm(msg.sent_at_unix);
+                let ts = format_unix_hhmm(msg.sent_at_unix, tz, tf);
                 let sender = sanitize_single_line(&msg.sender_handle);
                 let body = sanitize_single_line(&msg.body_text);
                 let is_shout =
@@ -1462,7 +1485,7 @@ fn build_messages_lines(
                             Span::styled(format!("@{sender}: "), theme.bright()),
                             Span::styled(body, theme.warn_text()),
                         ]),
-                        MESSAGE_GUTTER_WIDTH,
+                        msg_gutter,
                     ));
                 } else {
                     lines.push((
@@ -1472,12 +1495,12 @@ fn build_messages_lines(
                             Span::styled(format!("@{sender}: "), theme.bright()),
                             Span::styled(body, theme.base()),
                         ]),
-                        MESSAGE_GUTTER_WIDTH,
+                        msg_gutter,
                     ));
                 }
             }
             StreamItem::SentDm(dm) => {
-                let ts = format_unix_hhmm(dm.sent_at_unix);
+                let ts = format_unix_hhmm(dm.sent_at_unix, tz, tf);
                 let recipient = sanitize_single_line(&dm.recipient);
                 let body = sanitize_single_line(&dm.body_text);
                 lines.push((
@@ -1487,15 +1510,15 @@ fn build_messages_lines(
                         Span::styled(format!("You to @{recipient}: "), theme.dim()),
                         Span::styled(body, theme.base()),
                     ]),
-                    MESSAGE_GUTTER_WIDTH,
+                    msg_gutter,
                 ));
             }
             StreamItem::Secret(sec) => {
                 // Strictly metadata-only `SecretDrop` (NEVER plaintext or ciphertext!).
                 let ts_str = sec
                     .sent_at_unix
-                    .map(format_unix_hhmm)
-                    .unwrap_or_else(|| "--:--".to_owned());
+                    .map(|t| format_unix_hhmm(t, tz, tf))
+                    .unwrap_or_else(|| missing_time_placeholder(tf).to_owned());
                 let sender = sanitize_single_line(&sec.sender_handle);
                 let msg_id = sanitize_single_line(&sec.msg_id_hex);
                 let short_id: String = msg_id.chars().take(8).collect();
@@ -1512,19 +1535,21 @@ fn build_messages_lines(
                             theme.base(),
                         ),
                     ]),
-                    NOTICE_GUTTER_WIDTH,
+                    notice_gutter,
                 ));
                 lines.push((
                     Line::from(Span::styled(
-                        format!("       decrypt: hogman inbox read-secret {msg_id} --out <file>"),
+                        format!(
+                            "{notice_pad}decrypt: hogman inbox read-secret {msg_id} --out <file>"
+                        ),
                         theme.dim(),
                     )),
-                    NOTICE_GUTTER_WIDTH,
+                    notice_gutter,
                 ));
             }
             StreamItem::Agent(ar) => {
                 // Strictly metadata-only `AgentResult` (NEVER raw `.bin` bytes!).
-                let ts = format_unix_hhmm(ar.sent_at_unix);
+                let ts = format_unix_hhmm(ar.sent_at_unix, tz, tf);
                 let sender = sanitize_single_line(&ar.sender_handle);
                 let msg_id = sanitize_single_line(&ar.msg_id_hex);
                 let short_id: String = msg_id.chars().take(8).collect();
@@ -1535,14 +1560,14 @@ fn build_messages_lines(
                         Span::styled(format!("[AGENT {short_id}] "), theme.warn()),
                         Span::styled(format!("from @{sender} ({size_str})"), theme.base()),
                     ]),
-                    NOTICE_GUTTER_WIDTH,
+                    notice_gutter,
                 ));
                 lines.push((
                     Line::from(Span::styled(
-                        "       isolated binary artifact (never rendered raw)",
+                        format!("{notice_pad}isolated binary artifact (never rendered raw)"),
                         theme.dim(),
                     )),
-                    NOTICE_GUTTER_WIDTH,
+                    notice_gutter,
                 ));
             }
         }
@@ -1583,6 +1608,9 @@ fn build_activity_lines(state: &TuiState, theme: &Theme) -> Vec<AnnotatedLine> {
         )];
     }
 
+    let tz = state.config.timezone;
+    let tf = state.config.time_format;
+    let activity_gutter = activity_gutter_width(tf);
     let mut out: Vec<AnnotatedLine> = Vec::with_capacity(state.log_lines.len() * 2);
     for entry in &state.log_lines {
         let is_indented_subline = !out.is_empty() && entry.text.starts_with("  ");
@@ -1595,7 +1623,7 @@ fn build_activity_lines(state: &TuiState, theme: &Theme) -> Vec<AnnotatedLine> {
                 LogLevel::Info => theme.dim(),
             };
             let mut spans = vec![
-                Span::styled(" ".repeat(ACTIVITY_GUTTER_WIDTH), theme.dim()),
+                Span::styled(" ".repeat(activity_gutter), theme.dim()),
                 Span::styled(sub_body, sub_style),
             ];
             if entry.repeat_count > 1 {
@@ -1604,7 +1632,7 @@ fn build_activity_lines(state: &TuiState, theme: &Theme) -> Vec<AnnotatedLine> {
                     theme.dim(),
                 ));
             }
-            out.push((Line::from(spans), ACTIVITY_GUTTER_WIDTH));
+            out.push((Line::from(spans), activity_gutter));
             continue;
         }
 
@@ -1612,7 +1640,7 @@ fn build_activity_lines(state: &TuiState, theme: &Theme) -> Vec<AnnotatedLine> {
             out.push((Line::from(""), 0));
         }
 
-        let ts = format_unix_hhmm(entry.timestamp_unix);
+        let ts = format_unix_hhmm(entry.timestamp_unix, tz, tf);
         let (badge, badge_style, body_style) = match entry.level {
             LogLevel::Ok => ("OK  ", theme.badge_ok(), theme.base()),
             LogLevel::Warn => ("WARN", theme.warn(), theme.base()),
@@ -1631,7 +1659,7 @@ fn build_activity_lines(state: &TuiState, theme: &Theme) -> Vec<AnnotatedLine> {
                 theme.dim(),
             ));
         }
-        out.push((Line::from(spans), ACTIVITY_GUTTER_WIDTH));
+        out.push((Line::from(spans), activity_gutter));
     }
     out
 }

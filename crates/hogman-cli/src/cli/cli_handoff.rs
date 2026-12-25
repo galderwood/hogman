@@ -186,6 +186,19 @@ pub(crate) fn should_open_cli_browser(
     !in_ssh
 }
 
+/// Returns the program and argument list used to open `url` in the default macOS browser
+/// (`open -- <url>` prevents leading-dash option injection).
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+pub(crate) fn macos_browser_open_command(url: &str) -> (&'static str, [&str; 2]) {
+    ("open", ["--", url])
+}
+
+/// Returns the program and argument list used to open `url` in the default Linux browser.
+#[cfg_attr(not(any(all(unix, not(target_os = "macos")), test)), allow(dead_code))]
+pub(crate) fn linux_browser_open_command(url: &str) -> (&'static str, [&str; 1]) {
+    ("xdg-open", [url])
+}
+
 /// Returns the program and argument list used to open `url` in the default Windows browser
 /// without invoking `cmd.exe` (so `&state=` query parameters are never split by the shell).
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
@@ -193,52 +206,66 @@ pub(crate) fn windows_browser_open_command(url: &str) -> (&'static str, [&str; 2
     ("rundll32", ["url.dll,FileProtocolHandler", url])
 }
 
-fn open_url_in_browser(url: &str) -> std::io::Result<()> {
-    #[cfg(all(unix, not(target_os = "macos")))]
+/// Launches the OS default browser for an `http://` or `https://` URL without blocking the
+/// caller, spawning and reaping the child process on a background thread across macOS
+/// (`open -- <url>`), Linux (`xdg-open <url>`), and Windows
+/// (`rundll32 url.dll,FileProtocolHandler <url>`).
+pub(crate) fn open_url_in_browser_nonblocking(url: &str) -> std::io::Result<()> {
+    if !(url.starts_with("https://") || url.starts_with("http://"))
+        || url
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
     {
-        let mut child = std::process::Command::new("xdg-open")
-            .arg(url)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()?;
-        let _ = std::thread::Builder::new()
-            .name("hogman-xdg-open-reap".to_owned())
-            .spawn(move || {
-                let _ = child.wait();
-            });
-        Ok(())
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to launch browser for non-HTTP(S) or malformed URL",
+        ));
     }
 
-    #[cfg(not(all(unix, not(target_os = "macos"))))]
-    {
+    let mut cmd = {
         #[cfg(target_os = "macos")]
-        let status = std::process::Command::new("open")
-            .arg(url)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()?;
-
-        #[cfg(windows)]
-        let status = {
-            let (program, args) = windows_browser_open_command(url);
-            std::process::Command::new(program)
-                .args(args)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()?
-        };
-
-        if status.success() {
-            Ok(())
-        } else {
-            Err(std::io::Error::other(format!(
-                "OS browser launcher exited with status {status}"
-            )))
+        {
+            let (program, args) = macos_browser_open_command(url);
+            let mut c = std::process::Command::new(program);
+            c.args(args);
+            c
         }
-    }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            let (program, args) = linux_browser_open_command(url);
+            let mut c = std::process::Command::new(program);
+            c.args(args);
+            c
+        }
+        #[cfg(windows)]
+        {
+            let (program, args) = windows_browser_open_command(url);
+            let mut c = std::process::Command::new(program);
+            c.args(args);
+            c
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "automatic browser launch is unsupported on this platform",
+            ));
+        }
+    };
+
+    let mut child = cmd
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+
+    let _ = std::thread::Builder::new()
+        .name("hogman-browser-reap".to_owned())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+
+    Ok(())
 }
 
 /// Builds the `GET <signup_url>/cli?port=<u16>&state=<hex32>` URL strictly bound to `127.0.0.1:<port>`.
@@ -473,7 +500,7 @@ pub async fn run_cli_loopback_handoff(
     if should_open {
         eprintln!("Opening sign-up page in your browser:\n");
         eprintln!("  {display_url}\n");
-        match open_url_in_browser(handoff_url.as_str()) {
+        match open_url_in_browser_nonblocking(handoff_url.as_str()) {
             Ok(()) => {
                 browser_launched = true;
             }
@@ -665,14 +692,38 @@ mod tests {
     }
 
     #[test]
-    fn windows_browser_open_command_preserves_ampersand_url_without_cmd() {
+    fn browser_open_commands_use_expected_non_shell_argv_across_platforms() {
         let url =
             "https://get.hogman.network/cli?port=12345&state=0123456789abcdef0123456789abcdef";
-        let (program, args) = windows_browser_open_command(url);
-        assert_eq!(program, "rundll32");
-        assert!(!program.eq_ignore_ascii_case("cmd") && !program.eq_ignore_ascii_case("cmd.exe"));
-        assert_eq!(args, ["url.dll,FileProtocolHandler", url]);
-        assert!(args[1].contains("?port=12345&state="));
+
+        let (mac_prog, mac_args) = macos_browser_open_command(url);
+        assert_eq!(mac_prog, "open");
+        assert_eq!(mac_args, ["--", url]);
+
+        let (linux_prog, linux_args) = linux_browser_open_command(url);
+        assert_eq!(linux_prog, "xdg-open");
+        assert_eq!(linux_args, [url]);
+
+        let (win_prog, win_args) = windows_browser_open_command(url);
+        assert_eq!(win_prog, "rundll32");
+        assert!(!win_prog.eq_ignore_ascii_case("cmd") && !win_prog.eq_ignore_ascii_case("cmd.exe"));
+        assert_eq!(win_args, ["url.dll,FileProtocolHandler", url]);
+        assert!(win_args[1].contains("?port=12345&state="));
+    }
+
+    #[test]
+    fn open_url_in_browser_nonblocking_rejects_non_http_and_malformed_urls() {
+        for bad in [
+            "-a Calculator",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "https://app--pen.p.example.net\nfoo",
+            "https://app--pen.p.example.net extra",
+        ] {
+            let err = open_url_in_browser_nonblocking(bad)
+                .expect_err("must reject non-http or malformed url");
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        }
     }
 
     #[test]

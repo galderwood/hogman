@@ -107,6 +107,7 @@ pub(super) fn spawn_foreground_action(
         KeyAction::None
         | KeyAction::Quit
         | KeyAction::CopyToClipboard { .. }
+        | KeyAction::OpenShareInBrowser { .. }
         | KeyAction::RefreshApprovals { .. } => None,
         foreground => Some(tokio::spawn(async move {
             match foreground {
@@ -257,6 +258,7 @@ pub(super) fn spawn_foreground_action(
                 KeyAction::None
                 | KeyAction::Quit
                 | KeyAction::CopyToClipboard { .. }
+                | KeyAction::OpenShareInBrowser { .. }
                 | KeyAction::RefreshApprovals { .. } => unreachable!(),
             }
         })),

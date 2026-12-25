@@ -577,3 +577,21 @@ async fn check_ari_renewal_self_heals_mismatched_and_corrupt_bundle() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn rx13_classify_instant_acme_other_fails_closed_unless_typed_transport_error() {
+    use super::errors::classify_instant_acme_error;
+
+    // Unknown boxed Error::Other must fail closed to AcmeError::Protocol (NEVER failover).
+    let generic =
+        classify_instant_acme_error(instant_acme::Error::Other(Box::new(std::fmt::Error)));
+    assert!(matches!(generic, AcmeError::Protocol(_)));
+    assert!(!should_failover_to_fallback(&generic));
+
+    // Typed std::io::Error inside Error::Other IS eligible for CA failover.
+    let io_outage = classify_instant_acme_error(instant_acme::Error::Other(Box::new(
+        std::io::Error::new(std::io::ErrorKind::ConnectionReset, "peer reset"),
+    )));
+    assert!(matches!(io_outage, AcmeError::CaUnavailable { .. }));
+    assert!(should_failover_to_fallback(&io_outage));
+}

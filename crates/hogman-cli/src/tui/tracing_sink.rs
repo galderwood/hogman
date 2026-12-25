@@ -101,20 +101,62 @@ pub enum TuiAwareWriter {
     },
 }
 
+/// Extra boundary slack captured beyond [`MAX_TRACING_EVENT_BYTES`] so token redaction
+/// (`PIG-XXXX-XXXX`, `hoginv_...`, `hgd1....`) runs over complete boundary-straddling tokens
+/// before final UTF-8 char-boundary truncation (`TR-08`).
+const REDACT_BOUNDARY_SLACK_BYTES: usize = 64;
+
 fn append_bounded(buf: &mut Vec<u8>, truncated: &mut bool, data: &[u8]) {
-    let remaining = MAX_TRACING_EVENT_BYTES.saturating_sub(buf.len());
-    if data.len() <= remaining {
-        buf.extend_from_slice(data);
-    } else {
-        if remaining > 0 {
-            buf.extend_from_slice(&data[..remaining]);
-        }
+    let capture_limit = MAX_TRACING_EVENT_BYTES + REDACT_BOUNDARY_SLACK_BYTES;
+    if buf.len().saturating_add(data.len()) > MAX_TRACING_EVENT_BYTES {
         *truncated = true;
     }
+    let remaining = capture_limit.saturating_sub(buf.len());
+    if remaining == 0 {
+        return;
+    }
+    let take = data.len().min(remaining);
+    buf.extend_from_slice(&data[..take]);
+}
+
+/// Drops any incomplete trailing UTF-8 byte sequence (1..=3 bytes) caused by an arbitrary byte cut
+/// so `String::from_utf8_lossy` never injects a stray `\u{FFFD}` at the truncation boundary.
+fn trim_incomplete_trailing_utf8(bytes: &[u8]) -> &[u8] {
+    let mut end = bytes.len();
+    let mut start = end.saturating_sub(4);
+    while start < end {
+        match std::str::from_utf8(&bytes[start..end]) {
+            Ok(_) => break,
+            Err(err) if err.error_len().is_none() => {
+                end = start + err.valid_up_to();
+                break;
+            }
+            Err(err) => {
+                start += err.valid_up_to() + err.error_len().unwrap_or(1);
+            }
+        }
+    }
+    &bytes[..end]
+}
+
+fn floor_char_boundary_idx(s: &str, max_bytes: usize) -> usize {
+    if max_bytes >= s.len() {
+        return s.len();
+    }
+    let mut idx = max_bytes;
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
 }
 
 fn format_scrubbed_event(buf: &[u8], truncated: bool, preserve_newline: bool) -> String {
-    let raw = String::from_utf8_lossy(buf);
+    let effective = if truncated {
+        trim_incomplete_trailing_utf8(buf)
+    } else {
+        buf
+    };
+    let raw = String::from_utf8_lossy(effective);
     let scrubbed = crate::registry_client::redact_invite_tokens(&raw);
     if !truncated {
         return if preserve_newline {
@@ -123,7 +165,8 @@ fn format_scrubbed_event(buf: &[u8], truncated: bool, preserve_newline: bool) ->
             scrubbed.trim_end_matches(['\r', '\n']).to_owned()
         };
     }
-    let trimmed = scrubbed.trim_end_matches(['\r', '\n']);
+    let cut = floor_char_boundary_idx(&scrubbed, MAX_TRACING_EVENT_BYTES);
+    let trimmed = scrubbed[..cut].trim_end_matches(['\r', '\n']);
     if preserve_newline {
         format!("{trimmed}{TRUNCATION_MARKER}\n")
     } else {
@@ -280,6 +323,53 @@ mod tests {
         assert_eq!(
             out,
             "WARN leaked [REDACTED_INVITE_TOKEN] [REDACTED_DOOR_KEY] [REDACTED_CLAIM_CODE]\n"
+        );
+    }
+
+    #[test]
+    fn tr08_truncation_redacts_boundary_straddling_claim_code_and_avoids_replacement_char() {
+        let _guard = SINK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (tx, mut rx) = mpsc::channel(4);
+        activate_tui_tracing_sink(tx);
+
+        // 1. Claim code `PIG-1234-5678` starts 5 bytes before byte 16384 (after whitespace word
+        //    boundary) and straddles the 16 KiB cap.
+        {
+            let mut w = TuiAwareMakeWriter.make_writer();
+            let prefix = "a".repeat(MAX_TRACING_EVENT_BYTES - 6);
+            let payload = format!("{prefix} PIG-1234-5678 trailing tail");
+            w.write_all(payload.as_bytes()).unwrap();
+        }
+        // 2. 3-byte UTF-8 char '€' (0xE2 0x82 0xAC) straddles byte 16384.
+        {
+            let mut w = TuiAwareMakeWriter.make_writer();
+            let prefix = "b".repeat(MAX_TRACING_EVENT_BYTES - 1);
+            let payload = format!("{prefix}€€€ after");
+            w.write_all(payload.as_bytes()).unwrap();
+        }
+        deactivate_tui_tracing_sink();
+
+        let line1 = rx.try_recv().expect("claim-code event received");
+        assert!(line1.ends_with(TRUNCATION_MARKER));
+        assert!(
+            !line1.contains("PIG-") && !line1.contains("1234") && !line1.contains("5678"),
+            "boundary-straddling claim code must never leak partially unredacted: {:?}",
+            &line1[line1.len().saturating_sub(64)..]
+        );
+        assert!(
+            line1.len() <= MAX_TRACING_EVENT_BYTES + TRUNCATION_MARKER.len(),
+            "truncated line exceeded cap"
+        );
+
+        let line2 = rx.try_recv().expect("utf8 event received");
+        assert!(line2.ends_with(TRUNCATION_MARKER));
+        assert!(
+            !line2.contains('\u{FFFD}'),
+            "UTF-8 truncation boundary must never emit U+FFFD replacement char"
+        );
+        assert!(
+            line2.len() <= MAX_TRACING_EVENT_BYTES + TRUNCATION_MARKER.len(),
+            "truncated utf8 line exceeded cap"
         );
     }
 }

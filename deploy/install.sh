@@ -758,8 +758,9 @@ retire_legacy_user_hostd() {
       fi
 
       if [ -n "$_hostd_plist" ] && [ -f "$_hostd_plist" ] && [ ! -L "$_hostd_plist" ]; then
-        _plist_uid="$(file_owner_uid "$_hostd_plist" || true)"
-        if [ -n "$_plist_uid" ] && [ "$_plist_uid" != "$_cur_uid" ]; then
+        _plist_uid="$(file_owner_uid "$_hostd_plist")" || die "cannot verify owner of legacy plist: $_hostd_plist"
+        [ -n "$_plist_uid" ] || die "cannot verify owner of legacy plist: $_hostd_plist"
+        if [ "$_plist_uid" != "$_cur_uid" ]; then
           die "refusing to remove legacy plist owned by UID $_plist_uid (expected $_cur_uid): $_hostd_plist"
         fi
         rm -f "$_hostd_plist" || die "failed removing legacy plist: $_hostd_plist"
@@ -883,15 +884,17 @@ retire_legacy_user_hostd() {
       fi
 
       if [ -n "$_hostd_wants" ] && [ ! -L "$_wants_dir" ] && [ -L "$_hostd_wants" ]; then
-        _wants_uid="$(file_owner_uid "$_hostd_wants" || true)"
-        if [ -n "$_wants_uid" ] && [ "$_wants_uid" != "$_cur_uid" ]; then
+        _wants_uid="$(file_owner_uid "$_hostd_wants")" || die "cannot verify owner of legacy wants symlink: $_hostd_wants"
+        [ -n "$_wants_uid" ] || die "cannot verify owner of legacy wants symlink: $_hostd_wants"
+        if [ "$_wants_uid" != "$_cur_uid" ]; then
           die "refusing to remove legacy wants symlink owned by UID $_wants_uid (expected $_cur_uid): $_hostd_wants"
         fi
         rm -f "$_hostd_wants" || die "failed removing legacy wants symlink: $_hostd_wants"
       fi
       if [ -n "$_hostd_unit" ] && [ -f "$_hostd_unit" ] && [ ! -L "$_hostd_unit" ]; then
-        _unit_uid="$(file_owner_uid "$_hostd_unit" || true)"
-        if [ -n "$_unit_uid" ] && [ "$_unit_uid" != "$_cur_uid" ]; then
+        _unit_uid="$(file_owner_uid "$_hostd_unit")" || die "cannot verify owner of legacy unit: $_hostd_unit"
+        [ -n "$_unit_uid" ] || die "cannot verify owner of legacy unit: $_hostd_unit"
+        if [ "$_unit_uid" != "$_cur_uid" ]; then
           die "refusing to remove legacy unit owned by UID $_unit_uid (expected $_cur_uid): $_hostd_unit"
         fi
         rm -f "$_hostd_unit" || die "failed removing legacy unit: $_hostd_unit"
@@ -916,8 +919,9 @@ remove_stale_sibling_hostd() {
   if [ -e "$_hostd_dst" ]; then
     [ -f "$_hostd_dst" ] || die "refusing to remove non-regular legacy binary: $_hostd_dst"
     _cur_uid="$(id -u)"
-    _hostd_uid="$(file_owner_uid "$_hostd_dst" || true)"
-    if [ -n "$_hostd_uid" ] && [ "$_hostd_uid" != "$_cur_uid" ]; then
+    _hostd_uid="$(file_owner_uid "$_hostd_dst")" || die "cannot verify owner of legacy binary: $_hostd_dst"
+    [ -n "$_hostd_uid" ] || die "cannot verify owner of legacy binary: $_hostd_dst"
+    if [ "$_hostd_uid" != "$_cur_uid" ]; then
       die "refusing to remove legacy binary owned by UID $_hostd_uid (expected $_cur_uid): $_hostd_dst"
     fi
     rm -f "$_hostd_dst" || die "failed removing stale legacy binary: $_hostd_dst"

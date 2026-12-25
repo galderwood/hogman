@@ -1302,9 +1302,15 @@ pub async fn run_pobox_approve<IO: ApprovePromptIo>(
                 ))?;
             }
 
-            if close_door_after {
+            if approved.door_closed {
                 door_closed = true;
                 break;
+            } else if close_door_after {
+                let short_door = &hex::encode(door_id)[..8];
+                io.write_prompt(&format!(
+                    "Warning: approved device, but failed closing single-use door {short_door}; the door remains open and its local door secret was preserved so you can retry with `hogman close --pen {}`.\n",
+                    sanitize_cli_display(&rec.pen_slug),
+                ))?;
             }
         }
 

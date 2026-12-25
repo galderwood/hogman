@@ -290,6 +290,36 @@ async fn upstream_proxy_strips_loopback_auth_and_honors_no_proxy() {
         &["bypass.example.com".to_string()]
     ));
 
+    // RX-17: Unbracketed/bracketed IPv6 literals, single trailing root dot, and double-dot rejection.
+    assert!(should_bypass_proxy("[::1]", 443, &["::1".to_string()]));
+    assert!(should_bypass_proxy("[::1]", 443, &["[::1]".to_string()]));
+    assert!(should_bypass_proxy("::1", 443, &["[::1]:443".to_string()]));
+    assert!(!should_bypass_proxy(
+        "::1",
+        8443,
+        &["[::1]:443".to_string()]
+    ));
+    assert!(should_bypass_proxy(
+        "relay.example.com.",
+        443,
+        &["example.com".to_string()]
+    ));
+    assert!(should_bypass_proxy(
+        "relay.example.com",
+        443,
+        &[".example.com.".to_string()]
+    ));
+    assert!(!should_bypass_proxy(
+        "relay.example.com",
+        443,
+        &["..example.com".to_string()]
+    ));
+    assert!(!should_bypass_proxy(
+        "relay.example.com",
+        443,
+        &["example.com..".to_string()]
+    ));
+
     forwarder.shutdown().await;
 }
 

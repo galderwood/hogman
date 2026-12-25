@@ -177,8 +177,7 @@ pub(super) fn evaluate_candidate_under_lock(
         return Ok(CandidateDecision::NotDue);
     }
 
-    let owner_sk_opt = ops::load_owner_secret_key(keychain, rec.group_id)
-        .ok()
+    let owner_sk_opt = ops::load_owner_secret_key_opt(keychain, rec.group_id)?
         .filter(|sk| sk.public_key() == state.pk_owner());
     let Some(signer_sk) = owner_sk_opt else {
         return Ok(CandidateDecision::Prune {
@@ -391,7 +390,17 @@ pub async fn run_autorenew_pass_for_pen(
     };
     let fetched = ops::fetch_pen_sync_network_with_owner_fallback(&prepared_sync, || {
         let kc = LocalFileKeychain::open_readonly(state_dir.join("keys"));
-        ops::load_owner_secret_key(&kc, group_id).ok()
+        match ops::load_owner_secret_key_opt(&kc, group_id) {
+            Ok(sk) => sk,
+            Err(err) => {
+                warn!(
+                    group_id = %group_id.to_hex(),
+                    %err,
+                    "failed loading owner signing key for autorenew pre-sync owner fallback"
+                );
+                None
+            }
+        }
     })
     .await?;
     {

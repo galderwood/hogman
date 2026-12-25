@@ -9,8 +9,9 @@ use crate::state::{ClientStore, PenLifecycleStatus};
 
 use super::network::check_ambient_env_proxy;
 use super::{
-    CheckStatus, DoctorConfig, PrivateRelayObservation, PrivateRelayProbe,
-    collect_active_pen_relays, parse_macos_private_relay_output, run_doctor,
+    CheckStatus, DoctorConfig, PrivateRelayObservation, PrivateRelayProbe, ProbeOutput,
+    collect_active_pen_relays, parse_macos_private_relay_output,
+    parse_macos_private_relay_probe_outputs, run_doctor,
 };
 
 #[derive(Debug)]
@@ -37,6 +38,62 @@ fn parses_macos_icloud_private_relay_indicators() {
     let inactive =
         parse_macos_private_relay_output("{\n  PrivacyProxyEnabled = 0;\n}", "<dictionary> {}");
     assert_eq!(inactive, PrivateRelayObservation::Inactive);
+
+    // RX-14: Cached disabled `mask.icloud.com` dicts in NSP plist/JSON must NOT false-positive.
+    let cached_plist = parse_macos_private_relay_output(
+        "{\n  PrivacyProxyEnabled = 0;\n  CachedEndpoints = (\"mask.icloud.com\", \"mask-h2.icloud.com\");\n}",
+        "<dictionary> {}",
+    );
+    assert_eq!(cached_plist, PrivateRelayObservation::Inactive);
+
+    let cached_json = parse_macos_private_relay_probe_outputs(
+        &ProbeOutput::Complete(
+            r#"{"PrivacyProxyEnabled": false, "UserEnabled": 0, "Cached": {"Host": "mask.icloud.com"}}"#
+                .to_owned(),
+        ),
+        &ProbeOutput::Complete("<dictionary> {}".to_owned()),
+    );
+    assert_eq!(cached_json, PrivateRelayObservation::Inactive);
+
+    // RX-14: Structured JSON enabled flag reports Active.
+    let active_json = parse_macos_private_relay_probe_outputs(
+        &ProbeOutput::Complete(r#"{"Nested": {"PrivacyProxyEnabled": true}}"#.to_owned()),
+        &ProbeOutput::Complete("<dictionary> {}".to_owned()),
+    );
+    assert!(matches!(
+        active_json,
+        PrivateRelayObservation::Active { .. }
+    ));
+
+    // TR-06: Truncated or Failed `defaults` output MUST report Indeterminate (never Inactive)
+    // when `scutil` did not positively detect Active.
+    let trunc_nsp = parse_macos_private_relay_probe_outputs(
+        &ProbeOutput::Truncated,
+        &ProbeOutput::Complete("<dictionary> {}".to_owned()),
+    );
+    assert!(
+        matches!(trunc_nsp, PrivateRelayObservation::Indeterminate { .. }),
+        "truncated defaults output must be Indeterminate, got: {trunc_nsp:?}"
+    );
+
+    let failed_nsp = parse_macos_private_relay_probe_outputs(
+        &ProbeOutput::Failed,
+        &ProbeOutput::Complete("<dictionary> {}".to_owned()),
+    );
+    assert!(
+        matches!(failed_nsp, PrivateRelayObservation::Indeterminate { .. }),
+        "failed defaults output must be Indeterminate, got: {failed_nsp:?}"
+    );
+
+    // Positive scutil detection still wins even if defaults was Truncated.
+    let trunc_but_scutil_active = parse_macos_private_relay_probe_outputs(
+        &ProbeOutput::Truncated,
+        &ProbeOutput::Complete("HTTPProxy : mask.icloud.com\n".to_owned()),
+    );
+    assert!(matches!(
+        trunc_but_scutil_active,
+        PrivateRelayObservation::Active { .. }
+    ));
 }
 
 #[tokio::test]

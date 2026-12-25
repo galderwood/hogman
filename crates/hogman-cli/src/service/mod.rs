@@ -1300,14 +1300,14 @@ pub fn retire_legacy_user_hostd(
     env: &ServiceEnv,
     runner: &dyn CommandRunner,
 ) -> anyhow::Result<LegacyHostdRetirementReport> {
-    let daemon_st = service_status(env, runner, ServiceKind::Daemon).ok();
-    let hostd_st = service_status(env, runner, ServiceKind::Hostd).ok();
+    let daemon_st = service_status(env, runner, ServiceKind::Daemon)?;
+    let hostd_st = service_status(env, runner, ServiceKind::Hostd)?;
 
-    let daemon_was_installed = daemon_st.as_ref().is_some_and(|s| s.installed);
-    let daemon_was_running = daemon_st.as_ref().is_some_and(|s| s.running);
-    let hostd_was_installed = hostd_st.as_ref().is_some_and(|s| s.installed);
-    let hostd_was_running = hostd_st.as_ref().is_some_and(|s| s.running);
-    let hostd_was_enabled = hostd_st.as_ref().is_some_and(|s| s.enabled);
+    let daemon_was_installed = daemon_st.installed;
+    let daemon_was_running = daemon_st.running;
+    let hostd_was_installed = hostd_st.installed;
+    let hostd_was_running = hostd_st.running;
+    let hostd_was_enabled = hostd_st.enabled;
 
     let (unit_path_before, wants_path_before) = match env.platform {
         ServicePlatform::Launchd => {

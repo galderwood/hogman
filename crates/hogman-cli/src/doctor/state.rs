@@ -424,7 +424,7 @@ pub(super) fn check_client_state(state_dir: &Path, checks: &mut Vec<DoctorCheck>
         Err(err) => {
             let state_file = state_dir.join("client_state.json");
             let err_str = err.to_string();
-            let remediation = if err_str.contains("corrupt client_state.json") {
+            let remediation = if matches!(err, crate::CliError::CorruptState(_)) {
                 format!(
                     "Local state file '{}' cannot be parsed (for example, corrupt JSON or an incompatible pre-v0.2.6 schema). Stop `hogman daemon` and run `hogman doctor --reset-state` to move '{}' to a timestamped backup directory (do not delete the backup — it holds your owner keys in `keys/`) and start clean.",
                     state_file.display(),

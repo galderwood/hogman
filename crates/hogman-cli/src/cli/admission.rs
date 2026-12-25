@@ -705,8 +705,13 @@ pub async fn cancel_subscription_via_signup_with_proxy(
         let parsed_err = serde_json::from_slice::<SignupErrorResponse>(&body).ok();
         if status == reqwest::StatusCode::NOT_FOUND
             && parsed_err.as_ref().is_some_and(|e| {
-                let lower = e.error.trim().to_ascii_lowercase();
-                lower.contains("no active") && lower.contains("subscription")
+                if let Some(code) = e.code.as_deref() {
+                    code.trim().eq_ignore_ascii_case("no_active_subscription")
+                } else {
+                    // Rollout fallback only for pre-upgrade brokers omitting `code`.
+                    let lower = e.error.trim().to_ascii_lowercase();
+                    lower.contains("no active") && lower.contains("subscription")
+                }
             })
         {
             return Ok(None);
@@ -1185,7 +1190,7 @@ mod tests {
             (Url::parse(&format!("http://{addr}")).unwrap(), cancel, task)
         }
 
-        // Exact hogman-signup 404 JSON -> Ok(None).
+        // Exact hogman-signup 404 JSON -> Ok(None) (pre-upgrade broker without `code`).
         let (url, cancel, task) = spawn_cancel_server(|| async {
             (
                 StatusCode::NOT_FOUND,
@@ -1198,6 +1203,43 @@ mod tests {
             .await
             .expect("exact no-active-subscription 404 must return Ok(None)");
         assert!(res.is_none());
+        cancel.cancel();
+        let _ = task.await;
+
+        // RX-13: Structured `code: "no_active_subscription"` -> Ok(None) regardless of error prose.
+        let (url, cancel, task) = spawn_cancel_server(|| async {
+            (
+                StatusCode::NOT_FOUND,
+                serde_json::json!({
+                    "code": "no_active_subscription",
+                    "error": "nothing to cancel"
+                })
+                .to_string(),
+            )
+        })
+        .await;
+        let res = cancel_subscription_via_signup_with_proxy(&url, &sk_owner, &gid, 1, None)
+            .await
+            .expect("structured no_active_subscription 404 must return Ok(None)");
+        assert!(res.is_none());
+        cancel.cancel();
+        let _ = task.await;
+
+        // RX-13: Structured non-matching `code` fails closed even if prose mentions subscription.
+        let (url, cancel, task) = spawn_cancel_server(|| async {
+            (
+                StatusCode::NOT_FOUND,
+                serde_json::json!({
+                    "code": "pen_not_found",
+                    "error": "no active Stripe subscription found for this pen"
+                })
+                .to_string(),
+            )
+        })
+        .await;
+        cancel_subscription_via_signup_with_proxy(&url, &sk_owner, &gid, 1, None)
+            .await
+            .expect_err("non-matching structured code must fail closed");
         cancel.cancel();
         let _ = task.await;
 

@@ -392,20 +392,18 @@ pub(super) fn read_persisted_pens(root_dir: &Path) -> Result<BTreeMap<GroupId, P
     else {
         return Ok(pens);
     };
-    let parsed: PersistedStoreFile = serde_json::from_slice(&bytes)
-        .map_err(|err| CliError::Config(format!("corrupt client_state.json: {err}")))?;
+    let parsed: PersistedStoreFile =
+        serde_json::from_slice(&bytes).map_err(|err| CliError::CorruptState(err.to_string()))?;
     for (_key, rec) in parsed.pens {
         if rec.genesis_hash == EntryHash::ZERO {
-            return Err(CliError::Config(
-                "corrupt client_state.json: PenClientRecord genesis_hash must be non-zero"
-                    .to_string(),
+            return Err(CliError::CorruptState(
+                "PenClientRecord genesis_hash must be non-zero".to_string(),
             ));
         }
         rec.genesis_pk_owner.validate()?;
         if rec.min_owner_epoch < 1 {
-            return Err(CliError::Config(
-                "corrupt client_state.json: PenClientRecord min_owner_epoch must be >= 1"
-                    .to_string(),
+            return Err(CliError::CorruptState(
+                "PenClientRecord min_owner_epoch must be >= 1".to_string(),
             ));
         }
         pens.insert(rec.group_id, rec);
@@ -781,6 +779,29 @@ impl ClientStore {
         self.dirty_pens.clear();
         self.removed_pens.clear();
         Ok((returned, out))
+    }
+
+    /// Reads the latest persisted pen record under exclusive `<root_dir>/.state.lock`
+    /// (applying any in-memory dirty mutations to a temporary snapshot without touching disk)
+    /// and invokes `inspect(&rec, &root_dir)`.
+    ///
+    /// Used when an operation must read consistent local state and prepare an outbound signed
+    /// payload before performing async network I/O outside `.state.lock`, deferring all disk
+    /// mutations until the remote call succeeds (`CC-10`).
+    pub(crate) fn inspect_pen_locked<T, F>(&self, group_id: &GroupId, inspect: F) -> Result<T>
+    where
+        F: FnOnce(&PenClientRecord, &Path) -> Result<T>,
+    {
+        let _lock = acquire_state_lock_exclusive(&self.root_dir)?;
+        let mut merged = read_persisted_pens(&self.root_dir)?;
+        self.apply_pending_dirty_mutations_to(&mut merged)?;
+        let existing = merged.get(group_id).ok_or_else(|| {
+            CliError::Config(format!(
+                "pen {} not found in client store",
+                group_id.to_hex()
+            ))
+        })?;
+        inspect(existing, &self.root_dir)
     }
 
     /// Atomically reloads `client_state.json` under an exclusive advisory lock, validates

@@ -104,7 +104,12 @@ impl CaBundleReport {
         let mut store = RootCertStore::empty();
         store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         for cert in &self.loaded_pem_certs {
-            let _ = store.add(cert.clone());
+            if let Err(err) = store.add(cert.clone()) {
+                warn!(
+                    %err,
+                    "skipping rejected custom root CA certificate when building RootCertStore"
+                );
+            }
         }
         store
     }

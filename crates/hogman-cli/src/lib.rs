@@ -43,6 +43,9 @@ pub enum CliError {
     #[error("{0}")]
     Config(String),
 
+    #[error("corrupt client_state.json: {0}")]
+    CorruptState(String),
+
     #[error("{0}")]
     Net(#[from] hogman_net::NetError),
 

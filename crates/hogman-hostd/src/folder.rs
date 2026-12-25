@@ -828,9 +828,17 @@ fn list_safe_dir_entries(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RangeParseError;
 
+fn parse_ascii_u64(raw: &str) -> std::result::Result<u64, RangeParseError> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(RangeParseError);
+    }
+    raw.parse::<u64>().map_err(|_| RangeParseError)
+}
+
 /// Parses a single HTTP `Range: bytes=...` header.
 ///
-/// Rejects multi-range amplification (`bytes=0-1, 2-3`) and unsatisfiable ranges.
+/// Rejects multi-range amplification (`bytes=0-1, 2-3`), signed integers (`+0`), and unsatisfiable
+/// ranges (`RX-21`).
 pub fn parse_single_byte_range(
     raw: &str,
     file_len: u64,
@@ -839,10 +847,11 @@ pub fn parse_single_byte_range(
         return Err(RangeParseError);
     }
     let trimmed = raw.trim();
-    let rest = trimmed
-        .strip_prefix("bytes=")
-        .or_else(|| trimmed.strip_prefix("BYTES="))
-        .ok_or(RangeParseError)?;
+    let prefix = trimmed.as_bytes().get(..6).ok_or(RangeParseError)?;
+    if !prefix.eq_ignore_ascii_case(b"bytes=") {
+        return Err(RangeParseError);
+    }
+    let rest = &trimmed[6..];
 
     // Reject multi-range requests (amplification defense).
     if rest.contains(',') {
@@ -855,7 +864,7 @@ pub fn parse_single_byte_range(
 
     if start_str.is_empty() {
         // Suffix range: bytes=-N (last N bytes)
-        let suffix_len: u64 = end_str.parse().map_err(|_| RangeParseError)?;
+        let suffix_len = parse_ascii_u64(end_str)?;
         if suffix_len == 0 {
             return Err(RangeParseError);
         }
@@ -866,7 +875,7 @@ pub fn parse_single_byte_range(
         })
     } else if end_str.is_empty() {
         // Open-ended range: bytes=START-
-        let start: u64 = start_str.parse().map_err(|_| RangeParseError)?;
+        let start = parse_ascii_u64(start_str)?;
         if start >= file_len {
             return Err(RangeParseError);
         }
@@ -876,8 +885,8 @@ pub fn parse_single_byte_range(
         })
     } else {
         // Explicit range: bytes=START-END
-        let start: u64 = start_str.parse().map_err(|_| RangeParseError)?;
-        let end_req: u64 = end_str.parse().map_err(|_| RangeParseError)?;
+        let start = parse_ascii_u64(start_str)?;
+        let end_req = parse_ascii_u64(end_str)?;
         if start > end_req || start >= file_len {
             return Err(RangeParseError);
         }
@@ -1707,5 +1716,35 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rx21_parse_single_byte_range_is_case_insensitive_and_rejects_signed_numbers() {
+        assert_eq!(
+            parse_single_byte_range("Bytes=0-3", 10),
+            Ok(ByteRange { start: 0, end: 3 })
+        );
+        assert_eq!(
+            parse_single_byte_range("ByTeS=-4", 10),
+            Ok(ByteRange { start: 6, end: 9 })
+        );
+        assert_eq!(
+            parse_single_byte_range("bYtEs=5-", 10),
+            Ok(ByteRange { start: 5, end: 9 })
+        );
+
+        for bad in [
+            "bytes=+0-3",
+            "bytes=0-+3",
+            "bytes=-+3",
+            "bytes=+0-",
+            "bytes= 0 - +5",
+        ] {
+            assert_eq!(
+                parse_single_byte_range(bad, 10),
+                Err(RangeParseError),
+                "signed/malformed range {bad:?} must be rejected"
+            );
+        }
     }
 }

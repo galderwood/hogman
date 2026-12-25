@@ -71,10 +71,12 @@ impl RegisteredSession {
 
     pub(super) fn cancel_and_abort(&self) {
         self.token.cancel();
-        if let Ok(mut handles) = self.abort_handles.lock() {
-            for h in handles.drain(..) {
-                h.abort();
-            }
+        let mut handles = self.abort_handles.lock().unwrap_or_else(|e| {
+            tracing::error!("session abort_handles mutex poisoned");
+            e.into_inner()
+        });
+        for h in handles.drain(..) {
+            h.abort();
         }
     }
 
@@ -83,18 +85,26 @@ impl RegisteredSession {
             handle.abort();
             return;
         }
-        if let Ok(mut handles) = self.abort_handles.lock() {
-            if self.token.is_cancelled() {
-                handle.abort();
-            } else {
-                handles.retain(|h| !h.is_finished());
-                handles.push(handle);
-            }
+        let mut handles = self.abort_handles.lock().unwrap_or_else(|e| {
+            tracing::error!("session abort_handles mutex poisoned");
+            e.into_inner()
+        });
+        if self.token.is_cancelled() {
+            handle.abort();
+        } else {
+            handles.retain(|h| !h.is_finished());
+            handles.push(handle);
         }
     }
 
     fn abort_handle_count(&self) -> usize {
-        self.abort_handles.lock().map(|h| h.len()).unwrap_or(0)
+        self.abort_handles
+            .lock()
+            .unwrap_or_else(|e| {
+                tracing::error!("session abort_handles mutex poisoned");
+                e.into_inner()
+            })
+            .len()
     }
 }
 

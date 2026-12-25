@@ -474,7 +474,9 @@ fn parse_and_validate_connect_head(
             seen_host = true;
             let trimmed = value.trim_matches(|c| c == ' ' || c == '\t');
             let expected_with_port = format!("{host}:{ALLOWED_CONNECT_PORT}");
-            if trimmed != expected_with_port && trimmed != host {
+            if !trimmed.eq_ignore_ascii_case(&expected_with_port)
+                && !trimmed.eq_ignore_ascii_case(&host)
+            {
                 return Err(ProxyRejectReason::BadRequest("Host header mismatch"));
             }
         }
@@ -747,6 +749,23 @@ mod tests {
             ),
             Err(ProxyRejectReason::BadRequest(_))
         ));
+
+        // RX-21: Case-insensitive Host header matching CONNECT authority is accepted.
+        let ci_with_port = parse_and_validate_connect_head(
+            b"CONNECT app--home.pens.example:443 HTTP/1.1\r\nHost: APP--HOME.PENS.EXAMPLE:443",
+            &policy,
+            vec![],
+        )
+        .expect("case-insensitive Host with port must be accepted");
+        assert_eq!(ci_with_port.host, "app--home.pens.example");
+
+        let ci_no_port = parse_and_validate_connect_head(
+            b"CONNECT app--home.pens.example:443 HTTP/1.1\r\nHost: App--Home.Pens.Example",
+            &policy,
+            vec![],
+        )
+        .expect("case-insensitive Host without port must be accepted");
+        assert_eq!(ci_no_port.host, "app--home.pens.example");
     }
 
     #[test]

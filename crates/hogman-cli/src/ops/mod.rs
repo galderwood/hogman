@@ -386,20 +386,30 @@ pub fn store_device_hybrid_kem(
     Ok(())
 }
 
+/// Loads this device's hybrid `X25519 + ML-KEM-768` keypair for `group_id` from `keychain`,
+/// returning `Ok(None)` strictly when the slot is absent (`NotFound`) and propagating keychain
+/// I/O, permission, or decode errors (`SE-06`).
+pub fn load_device_hybrid_kem_opt(
+    keychain: &dyn KeychainStore,
+    group_id: GroupId,
+) -> anyhow::Result<Option<HybridKemKeyPair>> {
+    let Some(raw) = keychain.load_secret(&KeychainSlot::device_hybrid_kem(group_id))? else {
+        return Ok(None);
+    };
+    Ok(Some(decode_hybrid_kem_keypair(&raw)?))
+}
+
 /// Loads this device's hybrid `X25519 + ML-KEM-768` keypair for `group_id` from `keychain`.
 pub fn load_device_hybrid_kem(
     keychain: &dyn KeychainStore,
     group_id: GroupId,
 ) -> anyhow::Result<HybridKemKeyPair> {
-    let raw = keychain
-        .load_secret(&KeychainSlot::device_hybrid_kem(group_id))?
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "device hybrid PQ KEM keypair not found in local keychain for pen {}",
-                group_id.to_hex()
-            )
-        })?;
-    Ok(decode_hybrid_kem_keypair(&raw)?)
+    load_device_hybrid_kem_opt(keychain, group_id)?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "device hybrid PQ KEM keypair not found in local keychain for pen {}",
+            group_id.to_hex()
+        )
+    })
 }
 
 /// Persists a pen's 32-byte Group Metadata Key (`GMK`) into `keychain`.

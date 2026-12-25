@@ -1876,3 +1876,71 @@ fn cc08_legacy_pid_and_lock_files_enforce_owner_only_non_exec_mode_and_bounded_c
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn rx07_and_se08_windows_uninstall_locale_independent_and_retire_propagates_status_errors() {
+    let tmp = make_temp_dir("rx07-se08-win");
+    let win_env = ServiceEnv {
+        platform: ServicePlatform::Windows,
+        home_dir: Some(tmp.clone()),
+        xdg_config_home: None,
+        xdg_runtime_dir: None,
+        state_dir: tmp.join("state"),
+        service_dir_override: None,
+        uid: None,
+    };
+
+    // 1. RX-07: Non-English `/Delete` error where subsequent `/Query` exits non-zero (absent) ->
+    //    succeeds cleanly as `already absent` without matching English stderr prose.
+    let absent_runner = MockRunner::with_outputs(vec![
+        MockRunner::err(
+            1,
+            "FEHLER: Das System kann die angegebene Datei nicht finden.",
+        ), // /End
+        MockRunner::err(
+            1,
+            "FEHLER: Das System kann die angegebene Datei nicht finden.",
+        ), // /Delete
+        MockRunner::err(
+            1,
+            "FEHLER: Das System kann die angegebene Datei nicht finden.",
+        ), // /Query
+    ]);
+    let out = uninstall_service(&win_env, &absent_runner, ServiceKind::Hostd)
+        .expect("non-English missing task must succeed via /Query exit code");
+    assert!(!out.removed);
+    assert!(
+        out.detail.contains("already absent"),
+        "detail={}",
+        out.detail
+    );
+
+    // 2. RX-07: Non-English `/Delete` error where `/Query` still succeeds (task exists) ->
+    //    MUST fail closed!
+    let stuck_runner = MockRunner::with_outputs(vec![
+        MockRunner::ok(""),                                // /End
+        MockRunner::err(1, "FEHLER: Zugriff verweigert."), // /Delete fails
+        MockRunner::ok("TaskName: \\HogmanHostd\n"),       // /Query confirms task still exists
+    ]);
+    let err = uninstall_service(&win_env, &stuck_runner, ServiceKind::Hostd)
+        .expect_err("failed /Delete with existing task must fail closed");
+    assert!(
+        err.to_string().contains("schtasks.exe /Delete failed"),
+        "unexpected error: {err:#}"
+    );
+
+    // 3. SE-08: `retire_legacy_user_hostd` MUST propagate operational `service_status` errors
+    //    instead of swallowing them into `None` and falsely reporting `retired: false`.
+    let broken_runner = MockRunner::with_outputs(vec![Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "schtasks.exe blocked",
+    ))]);
+    let retire_err = retire_legacy_user_hostd(&win_env, &broken_runner)
+        .expect_err("SE-08: operational service_status error must propagate");
+    assert!(
+        retire_err.to_string().contains("schtasks.exe"),
+        "unexpected error: {retire_err:#}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

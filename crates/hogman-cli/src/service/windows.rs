@@ -254,8 +254,10 @@ pub(super) fn uninstall(
     let detail = if removed {
         format!("deleted Scheduled Task {task_name}")
     } else {
-        let stderr_lower = del.stderr.to_ascii_lowercase();
-        if stderr_lower.contains("cannot find") || stderr_lower.contains("does not exist") {
+        // Locale-independent absence check: query Task Scheduler exit status rather than relying
+        // on English-only stderr prose (`RX-07`).
+        let still_exists = run_schtasks(runner, &["/Query", "/TN", task_name])?.success;
+        if !still_exists {
             format!("already absent ({task_name})")
         } else {
             bail!(

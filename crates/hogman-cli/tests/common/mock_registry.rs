@@ -76,6 +76,9 @@ pub struct MockFaults {
     pub create_pen_status: Option<(StatusCode, String)>,
     /// If set, `PUT /v2/pens/{group_id}/directory` immediately returns `(status, json_error)`.
     pub put_directory_status: Option<(StatusCode, String)>,
+    /// If set, `PUT /v2/pens/{group_id}/host-shares/{host_pubkey}` immediately returns
+    /// `(status, json_error)`.
+    pub put_host_shares_status: Option<(StatusCode, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -267,6 +270,11 @@ impl MockRegistry {
     /// Injects (or clears) an HTTP error fault on `PUT /v2/pens/{group_id}/directory`.
     pub fn set_put_directory_status(&self, fault: Option<(StatusCode, String)>) {
         self.inner.lock().unwrap().faults.put_directory_status = fault;
+    }
+
+    /// Injects (or clears) an HTTP error fault on `PUT /v2/pens/{group_id}/host-shares/{host_pubkey}`.
+    pub fn set_put_host_shares_status(&self, fault: Option<(StatusCode, String)>) {
+        self.inner.lock().unwrap().faults.put_host_shares_status = fault;
     }
 
     /// Marks (or unmarks) `group_id` as having an active Stripe subscription blocking `DeletePen`.
@@ -1617,6 +1625,16 @@ async fn handle_put_host_shares(
             StatusCode::FORBIDDEN,
             "authenticated signer must match path host_pubkey",
         );
+    }
+    if let Some((status, msg)) = st
+        .inner
+        .lock()
+        .unwrap()
+        .faults
+        .put_host_shares_status
+        .clone()
+    {
+        return err_resp(status, &msg);
     }
 
     let req: PutHostSharesRequest = match serde_json::from_slice(&body) {

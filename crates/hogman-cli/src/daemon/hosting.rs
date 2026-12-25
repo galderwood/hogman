@@ -243,8 +243,18 @@ pub(super) fn merge_local_hosted_shares_for_self_dial(
         return;
     };
     let shares_path = ops::default_shares_file_path(state_dir, &rec.group_id);
-    let Ok(Some(local_file)) = ops::load_local_shares_file_optional(&shares_path) else {
-        return;
+    let local_file = match ops::load_local_shares_file_optional(&shares_path) {
+        Ok(Some(f)) => f,
+        Ok(None) => return,
+        Err(err) => {
+            warn!(
+                group_id = %rec.group_id.to_hex(),
+                path = %shares_path.display(),
+                %err,
+                "failed loading local shares.json while synthesizing loopback share routes"
+            );
+            return;
+        }
     };
     if local_file.shares.is_empty() {
         return;
@@ -455,11 +465,42 @@ impl DaemonInner {
         let group_id = rec.group_id;
         let expected_pubkey = rec.device_pubkey;
         tokio::task::spawn_blocking(move || {
-            let keychain = LocalFileKeychain::open(keys_dir).ok()?;
-            let existing = keychain
-                .load_secret(&KeychainSlot::device_transport_master_seed())
-                .ok()??;
+            let keychain = match LocalFileKeychain::open(keys_dir) {
+                Ok(kc) => kc,
+                Err(err) => {
+                    warn!(
+                        group_id = %group_id.to_hex(),
+                        %err,
+                        "failed opening LocalFileKeychain while loading pen transport key for embedded hosting"
+                    );
+                    return None;
+                }
+            };
+            let existing = match keychain.load_secret(&KeychainSlot::device_transport_master_seed())
+            {
+                Ok(Some(secret)) => secret,
+                Ok(None) => {
+                    warn!(
+                        group_id = %group_id.to_hex(),
+                        "device transport master seed missing from keychain; skipping embedded hosting"
+                    );
+                    return None;
+                }
+                Err(err) => {
+                    warn!(
+                        group_id = %group_id.to_hex(),
+                        %err,
+                        "failed loading device transport master seed from keychain; skipping embedded hosting"
+                    );
+                    return None;
+                }
+            };
             if existing.len() != 32 {
+                warn!(
+                    group_id = %group_id.to_hex(),
+                    len = existing.len(),
+                    "corrupt device transport master seed length; skipping embedded hosting"
+                );
                 return None;
             }
             let mut seed = zeroize::Zeroizing::new([0u8; 32]);
@@ -476,8 +517,14 @@ impl DaemonInner {
             Some(sk)
         })
         .await
-        .ok()
-        .flatten()
+        .unwrap_or_else(|err| {
+            warn!(
+                group_id = %rec.group_id.to_hex(),
+                %err,
+                "embedded hosting transport key loader task panicked"
+            );
+            None
+        })
     }
 
     /// Stops any running embedded [`HostdServer`] for `group_id` while leaving its outbound

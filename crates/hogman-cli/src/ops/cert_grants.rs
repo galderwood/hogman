@@ -72,10 +72,25 @@ pub async fn prepare_issue_grant_target(
     let sk_owner = load_owner_secret_key(keychain, rec.group_id)?;
     let (state, client_opt) =
         sync_owner_log_or_local(store, &rec, &sk_owner, allow_insecure_http, offline).await?;
-    let hydrated_opt =
-        load_or_hydrate_directory(store, keychain, &state, client_opt.as_ref(), &sk_owner)
-            .await
-            .ok();
+    let hydrated_opt = match load_or_hydrate_directory(
+        store,
+        keychain,
+        &state,
+        client_opt.as_ref(),
+        &sk_owner,
+    )
+    .await
+    {
+        Ok(h) => Some(h),
+        Err(err) => {
+            tracing::warn!(
+                pen = %rec.pen_slug,
+                %err,
+                "directory hydration failed while preparing issue-grant target; falling back to cached directory"
+            );
+            None
+        }
+    };
     let empty_dir = DirectorySnapshot {
         pen_slug: rec.pen_slug.clone(),
         ..Default::default()
@@ -138,10 +153,25 @@ pub async fn issue_cert_grant(
         bail!("IssueCertGrant requires pen owner signing key sk_owner");
     }
 
-    let hydrated_opt =
-        load_or_hydrate_directory(store, keychain, &state, client_opt.as_ref(), &sk_owner)
-            .await
-            .ok();
+    let hydrated_opt = match load_or_hydrate_directory(
+        store,
+        keychain,
+        &state,
+        client_opt.as_ref(),
+        &sk_owner,
+    )
+    .await
+    {
+        Ok(h) => Some(h),
+        Err(err) => {
+            tracing::warn!(
+                pen = %rec.pen_slug,
+                %err,
+                "directory hydration failed while issuing CertGrant; falling back to cached directory"
+            );
+            None
+        }
+    };
     let empty_dir = DirectorySnapshot {
         pen_slug: rec.pen_slug.clone(),
         ..Default::default()

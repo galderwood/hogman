@@ -340,6 +340,38 @@ pub fn save_config(
     save_config_bytes_locked(state_dir, &bytes, &dir_guard)
 }
 
+/// Atomically loads `<state_dir>/config.json`, applies `mutate`, validates, and persists the
+/// updated configuration while holding exclusive `<state_dir>/.state.lock` across the entire
+/// read-modify-write cycle (`CC-10`).
+///
+/// When `config.json` does not exist yet and `mutate` makes no change to the default config, no
+/// file is created on disk.
+pub fn mutate_config_atomic<F>(
+    state_dir: &Path,
+    allow_insecure_http: bool,
+    mutate: F,
+) -> Result<HogmanConfig>
+where
+    F: FnOnce(&mut HogmanConfig) -> Result<()>,
+{
+    let dir_guard = verify_or_create_state_dir_strict(state_dir)?;
+    let _lock = crate::state::acquire_state_lock_exclusive(state_dir)?;
+    let existed = match std::fs::symlink_metadata(config_path(state_dir)) {
+        Ok(_) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => return Err(CliError::Io(err)),
+    };
+    let mut cfg = load_config(state_dir, allow_insecure_http)?;
+    let before = cfg.clone();
+    mutate(&mut cfg)?;
+    if !existed && cfg == before {
+        return Ok(cfg);
+    }
+    let bytes = serialize_validated_config(&cfg, allow_insecure_http)?;
+    save_config_bytes_locked(state_dir, &bytes, &dir_guard)?;
+    Ok(cfg)
+}
+
 fn serialize_validated_config(
     config: &HogmanConfig,
     allow_insecure_http: bool,

@@ -585,10 +585,19 @@ pub(crate) async fn spawn_native_snapshot_watcher(
     poll_interval: Duration,
     cancel: CancellationToken,
 ) -> (watch::Receiver<NativeHostSnapshot>, JoinHandle<()>) {
-    let initial = source
-        .fetch_snapshot()
-        .await
-        .unwrap_or_else(|_| NativeHostSnapshot::v2(Vec::new()));
+    let mut last_err_msg: Option<String> = None;
+    let initial = match source.fetch_snapshot().await {
+        Ok(snap) => snap,
+        Err(err) => {
+            let msg = err.to_string();
+            tracing::warn!(
+                error = %msg,
+                "initial native-host daemon snapshot fetch failed; starting with empty snapshot"
+            );
+            last_err_msg = Some(msg);
+            NativeHostSnapshot::v2(Vec::new())
+        }
+    };
     let (tx, rx) = watch::channel(initial);
     let interval_dur = poll_interval.max(Duration::from_millis(50));
 
@@ -602,10 +611,23 @@ pub(crate) async fn spawn_native_snapshot_watcher(
                 biased;
                 _ = cancel.cancelled() => break,
                 _ = ticker.tick() => {
-                    if let Ok(next_snap) = source.fetch_snapshot().await
-                        && next_snap != *tx.borrow()
-                    {
-                        let _ = tx.send(next_snap);
+                    match source.fetch_snapshot().await {
+                        Ok(next_snap) => {
+                            last_err_msg = None;
+                            if next_snap != *tx.borrow() {
+                                let _ = tx.send(next_snap);
+                            }
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            if last_err_msg.as_deref() != Some(msg.as_str()) {
+                                tracing::warn!(
+                                    error = %msg,
+                                    "native-host daemon snapshot poll failed"
+                                );
+                                last_err_msg = Some(msg);
+                            }
+                        }
                     }
                 }
             }

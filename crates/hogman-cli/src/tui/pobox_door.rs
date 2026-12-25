@@ -649,7 +649,7 @@ impl DoorController for PoboxDoorController {
                                     .remove(&knock_id);
                             }
 
-                            if close_door_after {
+                            if approved.door_closed {
                                 let _ = self.stop_active_poller();
                             }
 
@@ -659,7 +659,7 @@ impl DoorController for PoboxDoorController {
                                 device_name: approved.device_name,
                                 is_host: approved.is_host,
                                 entry_seq: approved.entry_seq,
-                                door_closed: close_door_after,
+                                door_closed: approved.door_closed,
                             })
                         }
                         DoorKind::AddOwnDevice => {
@@ -669,7 +669,19 @@ impl DoorController for PoboxDoorController {
                                 &mut store, &keychain, &client, &sk_member, &drop, true,
                             )
                             .await?;
-                            let _ = self.stop_active_poller();
+                            if let Some(ref sess) = self.active {
+                                sess.dismissed_knocks
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(knock_id.clone());
+                                sess.pending_drops
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .remove(&knock_id);
+                            }
+                            if forwarded.door_closed {
+                                let _ = self.stop_active_poller();
+                            }
                             Ok(DoorKnockResolution::ForwardedDeviceAdd {
                                 pen_slug,
                                 device_name: forwarded.device_name,
@@ -1328,7 +1340,8 @@ pub(crate) async fn commit_pobox_join_approval(
     )
     .await?;
 
-    Ok((approved, close_door_after))
+    let door_closed = approved.door_closed;
+    Ok((approved, door_closed))
 }
 
 /// Declines a standalone (e.g. shell-opened) PO Box door knock by acknowledging/deleting its drop
@@ -1493,6 +1506,7 @@ mod unit_tests {
     fn is_door_closed_error_matches_typed_404_only() {
         let http_404: anyhow::Error = RegistryClientError::HttpStatus {
             status: 404,
+            code: None,
             message: "door not found".to_owned(),
         }
         .into();
@@ -1505,6 +1519,7 @@ mod unit_tests {
         // Non-404 HTTP status containing "404" or "closed" in body text must NOT falsely match.
         let http_500: anyhow::Error = RegistryClientError::HttpStatus {
             status: 500,
+            code: None,
             message: "upstream proxy 404 closed expired not found".to_owned(),
         }
         .into();

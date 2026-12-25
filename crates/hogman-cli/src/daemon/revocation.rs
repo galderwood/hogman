@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
 
 use tokio::sync::Mutex;
-use tracing::debug;
+use tracing::{debug, warn};
 use url::Url;
 
 use hogman_dag::{AuthorityState, Ed25519PublicKey, GroupId};
@@ -121,13 +121,50 @@ impl Layer0RevocationVerifier {
             let gid_hex = self.group_id.to_hex();
             let allow_insecure_http = self.allow_insecure_http;
             let opt = tokio::task::spawn_blocking(move || {
-                let store = ClientStore::open(state_dir.clone()).ok()?;
-                let keychain = LocalFileKeychain::open(state_dir.join("keys")).ok()?;
-                ops::prepare_pen_sync(&store, &keychain, &gid_hex, None, allow_insecure_http).ok()
+                let store = match ClientStore::open(state_dir.clone()) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        warn!(
+                            group_id = %gid_hex,
+                            %err,
+                            "Layer0RevocationVerifier failed opening ClientStore in stage 1"
+                        );
+                        return None;
+                    }
+                };
+                let keychain = match LocalFileKeychain::open(state_dir.join("keys")) {
+                    Ok(kc) => kc,
+                    Err(err) => {
+                        warn!(
+                            group_id = %gid_hex,
+                            %err,
+                            "Layer0RevocationVerifier failed opening LocalFileKeychain in stage 1"
+                        );
+                        return None;
+                    }
+                };
+                match ops::prepare_pen_sync(&store, &keychain, &gid_hex, None, allow_insecure_http)
+                {
+                    Ok(p) => Some(p),
+                    Err(err) => {
+                        warn!(
+                            group_id = %gid_hex,
+                            %err,
+                            "Layer0RevocationVerifier failed preparing pen sync in stage 1"
+                        );
+                        None
+                    }
+                }
             })
             .await
-            .ok()
-            .flatten();
+            .unwrap_or_else(|err| {
+                warn!(
+                    group_id = %self.group_id.to_hex(),
+                    %err,
+                    "Layer0RevocationVerifier stage 1 task panicked"
+                );
+                None
+            });
             match opt {
                 Some(p) => p,
                 None => return RevocationAction::KeepRunning,
@@ -137,7 +174,17 @@ impl Layer0RevocationVerifier {
         // Stage 2 (NO lock): async HTTP fetch & cryptographic verification against hogman-registry.
         let fetched = match ops::fetch_pen_sync_network_with_owner_fallback(&prepared, || {
             let kc = LocalFileKeychain::open_readonly(self.state_dir.join("keys"));
-            ops::load_owner_secret_key(&kc, self.group_id).ok()
+            match ops::load_owner_secret_key_opt(&kc, self.group_id) {
+                Ok(sk) => sk,
+                Err(err) => {
+                    warn!(
+                        group_id = %self.group_id.to_hex(),
+                        %err,
+                        "Layer0RevocationVerifier failed loading owner signing key for sync fallback"
+                    );
+                    None
+                }
+            }
         })
         .await
         {
@@ -158,11 +205,27 @@ impl Layer0RevocationVerifier {
             let state_dir = self.state_dir.clone();
             let group_id = self.group_id;
             tokio::task::spawn_blocking(move || {
-                let Ok(mut store) = ClientStore::open(state_dir.clone()) else {
-                    return (false, false);
+                let mut store = match ClientStore::open(state_dir.clone()) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        warn!(
+                            group_id = %group_id.to_hex(),
+                            %err,
+                            "Layer0RevocationVerifier failed opening ClientStore in stage 3"
+                        );
+                        return (false, false);
+                    }
                 };
-                let Ok(keychain) = LocalFileKeychain::open(state_dir.join("keys")) else {
-                    return (false, false);
+                let keychain = match LocalFileKeychain::open(state_dir.join("keys")) {
+                    Ok(kc) => kc,
+                    Err(err) => {
+                        warn!(
+                            group_id = %group_id.to_hex(),
+                            %err,
+                            "Layer0RevocationVerifier failed opening LocalFileKeychain in stage 3"
+                        );
+                        return (false, false);
+                    }
                 };
                 let device_pubkey = prepared.rec.device_pubkey;
                 match ops::apply_pen_sync_result(

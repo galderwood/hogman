@@ -15,7 +15,7 @@ use crate::ops::membership::format_device_fingerprint;
 use crate::ops::share_resolve::apply_fetched_host_shares_and_pins;
 use crate::ops::{
     apply_pinned_relay_hint, canonical_relay_url_str, count_self_revokes_since_last_gmk_rotation,
-    delete_pending_owner_kem_keypair, delete_pending_owner_secret_key, load_owner_secret_key,
+    delete_pending_owner_kem_keypair, delete_pending_owner_secret_key, load_owner_secret_key_opt,
     load_pending_owner_kem_keypair_opt, load_pending_owner_secret_key_opt,
     parse_and_validate_relays, store_owner_kem_keypair, store_owner_secret_key, store_pen_gmk,
     unix_now_secs,
@@ -545,15 +545,24 @@ pub fn apply_pen_sync_result(
                 .collect();
 
             let raw_self_revokes = count_self_revokes_since_last_gmk_rotation(&state);
-            let self_revokes_since_gmk_rotation = if raw_self_revokes > 0
-                && load_owner_secret_key(keychain, group_id)
-                    .ok()
-                    .is_some_and(|sk| sk.public_key() == state.pk_owner())
-            {
-                raw_self_revokes
+            let is_active_owner = if raw_self_revokes > 0 {
+                match load_owner_secret_key_opt(keychain, group_id) {
+                    Ok(Some(sk)) => sk.public_key() == state.pk_owner(),
+                    Ok(None) => false,
+                    Err(err) => {
+                        warn!(
+                            group_id = %group_id.to_hex(),
+                            %err,
+                            "failed loading owner signing key while computing self-revoke notice count"
+                        );
+                        false
+                    }
+                }
             } else {
-                0
+                false
             };
+            let self_revokes_since_gmk_rotation =
+                if is_active_owner { raw_self_revokes } else { 0 };
 
             let outcome = SyncPenOutcome {
                 group_id,

@@ -28,23 +28,71 @@ impl DaemonInner {
             let state_dir = self.config.state_dir.clone();
             let gid = *group_id;
             tokio::task::spawn_blocking(move || {
-                let Ok(mut store) = ClientStore::open(state_dir.clone()) else {
-                    return false;
+                let mut store = match ClientStore::open(state_dir.clone()) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        warn!(
+                            group_id = %gid.to_hex(),
+                            %err,
+                            "failed opening ClientStore while cleaning up expired pending-join pen"
+                        );
+                        return false;
+                    }
                 };
-                let removed_pending = store
+                let removed_pending = match store
                     .remove_pending_pen_if_still_pending(&gid, ops::unix_now_secs())
-                    .unwrap_or(false);
+                {
+                    Ok(removed) => removed,
+                    Err(err) => {
+                        warn!(
+                            group_id = %gid.to_hex(),
+                            %err,
+                            "failed removing expired pending-join pen from ClientStore"
+                        );
+                        return false;
+                    }
+                };
                 if !removed_pending {
                     return false;
                 }
-                if let Ok(keychain) = LocalFileKeychain::open(state_dir.join("keys")) {
-                    let _ = keychain.delete_secret(&KeychainSlot::device_hybrid_kem(gid));
-                    let _ = keychain.delete_secret(&KeychainSlot::pen_gmk(gid));
+                match LocalFileKeychain::open(state_dir.join("keys")) {
+                    Ok(keychain) => {
+                        if let Err(err) =
+                            keychain.delete_secret(&KeychainSlot::device_hybrid_kem(gid))
+                        {
+                            warn!(
+                                group_id = %gid.to_hex(),
+                                %err,
+                                "failed deleting device hybrid KEM key for expired pending-join pen"
+                            );
+                        }
+                        if let Err(err) = keychain.delete_secret(&KeychainSlot::pen_gmk(gid)) {
+                            warn!(
+                                group_id = %gid.to_hex(),
+                                %err,
+                                "failed deleting GMK slot for expired pending-join pen"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        warn!(
+                            group_id = %gid.to_hex(),
+                            %err,
+                            "failed opening LocalFileKeychain to wipe expired pending-join pen secrets"
+                        );
+                    }
                 }
                 true
             })
             .await
-            .unwrap_or(false)
+            .unwrap_or_else(|err| {
+                warn!(
+                    group_id = %group_id.to_hex(),
+                    %err,
+                    "expired pending-join cleanup task panicked"
+                );
+                false
+            })
         };
         if removed {
             info!(
@@ -117,11 +165,16 @@ impl DaemonInner {
                 let expired_or_gone = {
                     let _guard = inner.store_lock.lock().await;
                     let state_dir = inner.config.state_dir.clone();
-                    tokio::task::spawn_blocking(move || {
-                        match ClientStore::open(state_dir)
-                            .ok()
-                            .and_then(|s| s.get_pen(&group_id).cloned())
-                        {
+                    tokio::task::spawn_blocking(move || match ClientStore::open(state_dir) {
+                        Err(err) => {
+                            warn!(
+                                group_id = %group_id.to_hex(),
+                                %err,
+                                "failed opening ClientStore during pending-join TTL check; keeping poller active"
+                            );
+                            None
+                        }
+                        Ok(s) => match s.get_pen(&group_id).cloned() {
                             None => Some(false),
                             Some(rec)
                                 if rec.head_seq > 0
@@ -137,10 +190,17 @@ impl DaemonInner {
                                 Some(true)
                             }
                             Some(_) => None,
-                        }
+                        },
                     })
                     .await
-                    .unwrap_or(None)
+                    .unwrap_or_else(|err| {
+                        warn!(
+                            group_id = %group_id.to_hex(),
+                            %err,
+                            "pending-join TTL check task panicked; keeping poller active"
+                        );
+                        None
+                    })
                 };
                 if let Some(is_expired) = expired_or_gone {
                     if is_expired {

@@ -166,7 +166,17 @@ pub async fn submit_pobox_knock(
     let relays: Vec<Url> = if door.relay_urls.is_empty() {
         Vec::new()
     } else {
-        parse_and_validate_relays(&door.relay_urls, allow_insecure_http).unwrap_or_default()
+        match parse_and_validate_relays(&door.relay_urls, allow_insecure_http) {
+            Ok(urls) => urls,
+            Err(err) => {
+                tracing::warn!(
+                    group_id = %door.group_id.to_hex(),
+                    %err,
+                    "ignoring invalid door relay URL hint(s) in DoorOpenPayload"
+                );
+                Vec::new()
+            }
+        }
     };
     let mut rec = PenClientRecord::new_joined_pin(
         door.group_id,
@@ -248,12 +258,27 @@ pub async fn poll_knock_pickup_with_door_recheck(
     let deadline = start + max_wait;
     // `submit_pobox_knock` just confirmed the door is open, so start the recheck timer now.
     let mut last_door_check = start;
+    let mut last_probe_err: Option<String> = None;
     loop {
         match client.probe_pen_exists(sk_device, group_id).await {
             Ok(Some(_)) => return Ok(KnockWaitOutcome::Approved),
-            Ok(None) => {}
-            Err(err) if matches!(err.http_status(), Some(401 | 403 | 404)) => {}
-            Err(_) => {}
+            Ok(None) => {
+                last_probe_err = None;
+            }
+            Err(err) if matches!(err.http_status(), Some(401 | 403 | 404)) => {
+                last_probe_err = None;
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                if last_probe_err.as_deref() != Some(msg.as_str()) {
+                    tracing::warn!(
+                        group_id = %group_id.to_hex(),
+                        error = %msg,
+                        "transient error while polling registry for knock approval"
+                    );
+                    last_probe_err = Some(msg);
+                }
+            }
         }
 
         let now = tokio::time::Instant::now();

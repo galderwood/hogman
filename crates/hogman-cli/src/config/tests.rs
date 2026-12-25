@@ -736,3 +736,55 @@ fn resolve_effective_pen_arg_order_stale_detection_and_multi_pen_gate() {
         "{q_err}"
     );
 }
+
+#[test]
+fn cc14_resolved_daemon_socket_path_honors_custom_config_socket_and_multicall_loader() {
+    let work = TempDirGuard::new("cc14-sock");
+    let state_dir = work.path().join("state");
+
+    // 1. Default config resolves to `<state_dir>/daemon.sock`.
+    assert_eq!(
+        HogmanConfig::default().resolved_daemon_socket_path(&state_dir),
+        state_dir.join("daemon.sock")
+    );
+
+    // 2. Custom `config.socket` overrides the default path.
+    let custom_sock = work.path().join("custom").join("hogman-custom.sock");
+    let custom_cfg = HogmanConfig {
+        socket: Some(custom_sock.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+    assert_eq!(
+        custom_cfg.resolved_daemon_socket_path(&state_dir),
+        custom_sock
+    );
+
+    // 3. `run_native_host_multicall` socket resolution defaults cleanly when config.json/state_dir
+    //    is absent without creating files.
+    let absent_resolved =
+        crate::cli::runtime::resolve_native_host_multicall_socket_path(&state_dir)
+            .expect("absent config defaults cleanly");
+    assert_eq!(absent_resolved, state_dir.join("daemon.sock"));
+    assert!(
+        !state_dir.exists(),
+        "multicall socket resolution must remain read-only when state_dir is absent"
+    );
+
+    // 4. Persisted custom `config.socket` is honored by `resolve_native_host_multicall_socket_path`.
+    save_config(&state_dir, &custom_cfg, false).expect("save custom config.json");
+    let resolved_custom =
+        crate::cli::runtime::resolve_native_host_multicall_socket_path(&state_dir)
+            .expect("resolve custom socket from config.json");
+    assert_eq!(resolved_custom, custom_sock);
+
+    // 5. Insecure `config.json` permissions fail closed on Unix.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let cfg_file = config_path(&state_dir);
+        std::fs::set_permissions(&cfg_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = crate::cli::runtime::resolve_native_host_multicall_socket_path(&state_dir)
+            .expect_err("insecure config.json must fail closed in multicall socket resolution");
+        assert!(err.to_string().contains("insecure mode"), "{err:#}");
+    }
+}

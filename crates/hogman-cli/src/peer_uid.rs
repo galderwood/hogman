@@ -147,20 +147,22 @@ fn parse_proc_net_addr_port(field: &str, is_v6: bool) -> Option<(IpAddr, u16)> {
     }
 }
 
-/// Parses Linux `/proc/net/tcp` or `/proc/net/tcp6` content and returns the owning UID for
-/// the ESTABLISHED (`01`) client socket matching `(local == peer_ip:peer_port,
-/// remote == server_ip:server_port)`.
-///
-/// Fails closed (`None`) if missing, malformed, or ambiguously duplicated across UIDs/inodes.
-pub fn parse_proc_net_tcp_peer_uid(
-    content: &str,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProcNetTcpMatch<'a> {
+    NotFound,
+    Found { uid: u32, inode: &'a str },
+    AmbiguousOrMalformed,
+}
+
+fn scan_proc_net_tcp_peer_uid<'a>(
+    content: &'a str,
     is_v6: bool,
     peer_ip: IpAddr,
     peer_port: u16,
     server_ip: IpAddr,
     server_port: u16,
-) -> Option<u32> {
-    let mut matched: Option<(u32, &str)> = None;
+) -> ProcNetTcpMatch<'a> {
+    let mut matched: Option<(u32, &'a str)> = None;
     for (idx, raw_line) in content.lines().enumerate() {
         let line = raw_line.trim();
         if idx == 0 && line.starts_with("sl") {
@@ -177,15 +179,21 @@ pub fn parse_proc_net_tcp_peer_uid(
         if fields[3] != "01" {
             continue;
         }
-        let (loc_ip, loc_port) = parse_proc_net_addr_port(fields[1], is_v6)?;
+        let Some((loc_ip, loc_port)) = parse_proc_net_addr_port(fields[1], is_v6) else {
+            return ProcNetTcpMatch::AmbiguousOrMalformed;
+        };
         if loc_port != peer_port || loc_ip != peer_ip {
             continue;
         }
-        let (rem_ip, rem_port) = parse_proc_net_addr_port(fields[2], is_v6)?;
+        let Some((rem_ip, rem_port)) = parse_proc_net_addr_port(fields[2], is_v6) else {
+            return ProcNetTcpMatch::AmbiguousOrMalformed;
+        };
         if rem_port != server_port || rem_ip != server_ip {
             continue;
         }
-        let uid: u32 = fields[7].parse().ok()?;
+        let Ok(uid) = fields[7].parse::<u32>() else {
+            return ProcNetTcpMatch::AmbiguousOrMalformed;
+        };
         let inode = fields[9];
         if let Some((prev_uid, prev_inode)) = matched {
             // Linux seq_file can emit the identical socket twice during hash-table churn;
@@ -193,11 +201,68 @@ pub fn parse_proc_net_tcp_peer_uid(
             if uid == prev_uid && !inode.is_empty() && inode != "0" && inode == prev_inode {
                 continue;
             }
-            return None;
+            return ProcNetTcpMatch::AmbiguousOrMalformed;
         }
         matched = Some((uid, inode));
     }
-    matched.map(|(uid, _)| uid)
+    match matched {
+        Some((uid, inode)) => ProcNetTcpMatch::Found { uid, inode },
+        None => ProcNetTcpMatch::NotFound,
+    }
+}
+
+/// Parses Linux `/proc/net/tcp` or `/proc/net/tcp6` content and returns the owning UID for
+/// the ESTABLISHED (`01`) client socket matching `(local == peer_ip:peer_port,
+/// remote == server_ip:server_port)`.
+///
+/// Fails closed (`None`) if missing, malformed, or ambiguously duplicated across UIDs/inodes.
+pub fn parse_proc_net_tcp_peer_uid(
+    content: &str,
+    is_v6: bool,
+    peer_ip: IpAddr,
+    peer_port: u16,
+    server_ip: IpAddr,
+    server_port: u16,
+) -> Option<u32> {
+    match scan_proc_net_tcp_peer_uid(content, is_v6, peer_ip, peer_port, server_ip, server_port) {
+        ProcNetTcpMatch::Found { uid, .. } => Some(uid),
+        ProcNetTcpMatch::NotFound | ProcNetTcpMatch::AmbiguousOrMalformed => None,
+    }
+}
+
+/// Resolves a Linux loopback TCP peer UID across `/proc/net/tcp` and optional `/proc/net/tcp6`
+/// (supporting dual-stack `AF_INET6` clients connecting to IPv4-mapped `::ffff:127.0.0.1`),
+/// failing closed on malformed tables, missing sockets, or conflicting UID/inode matches across
+/// both tables.
+pub fn parse_proc_net_tcp_dual_stack_peer_uid(
+    tcp_v4: Option<&str>,
+    tcp_v6: Option<&str>,
+    peer_ip: IpAddr,
+    peer_port: u16,
+    server_ip: IpAddr,
+    server_port: u16,
+) -> Option<u32> {
+    let mut combined: Option<(u32, &str)> = None;
+    for (table, is_v6) in [(tcp_v4, false), (tcp_v6, true)] {
+        let Some(content) = table else {
+            continue;
+        };
+        match scan_proc_net_tcp_peer_uid(content, is_v6, peer_ip, peer_port, server_ip, server_port)
+        {
+            ProcNetTcpMatch::NotFound => {}
+            ProcNetTcpMatch::AmbiguousOrMalformed => return None,
+            ProcNetTcpMatch::Found { uid, inode } => {
+                if let Some((prev_uid, prev_inode)) = combined {
+                    if uid == prev_uid && !inode.is_empty() && inode != "0" && inode == prev_inode {
+                        continue;
+                    }
+                    return None;
+                }
+                combined = Some((uid, inode));
+            }
+        }
+    }
+    combined.map(|(uid, _)| uid)
 }
 
 /// Reports whether a kernel UDP socket bound to `(sock_local_ip, sock_local_port)` with
@@ -702,16 +767,25 @@ pub fn verify_loopback_tcp_peer_uid(peer: SocketAddr, local: SocketAddr) -> Resu
 
     #[cfg(target_os = "linux")]
     {
-        let (path, is_v6) = if peer_ip.is_ipv4() {
-            ("/proc/net/tcp", false)
+        let (v4_content, v6_content) = if peer_ip.is_ipv4() {
+            let v4 = std::fs::read_to_string("/proc/net/tcp")
+                .map_err(|err| format!("failed reading /proc/net/tcp: {err}"))?;
+            // Also inspect /proc/net/tcp6 for dual-stack AF_INET6 clients dialing IPv4-mapped
+            // `::ffff:127.0.0.1` sockets, ignoring NotFound when IPv6 is disabled in the kernel.
+            let v6 = match std::fs::read_to_string("/proc/net/tcp6") {
+                Ok(content) => Some(content),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(err) => return Err(format!("failed reading /proc/net/tcp6: {err}")),
+            };
+            (Some(v4), v6)
         } else {
-            ("/proc/net/tcp6", true)
+            let v6 = std::fs::read_to_string("/proc/net/tcp6")
+                .map_err(|err| format!("failed reading /proc/net/tcp6: {err}"))?;
+            (None, Some(v6))
         };
-        let content =
-            std::fs::read_to_string(path).map_err(|err| format!("failed reading {path}: {err}"))?;
-        let Some(peer_uid) = parse_proc_net_tcp_peer_uid(
-            &content,
-            is_v6,
+        let Some(peer_uid) = parse_proc_net_tcp_dual_stack_peer_uid(
+            v4_content.as_deref(),
+            v6_content.as_deref(),
             peer_ip,
             peer_port,
             server_ip,
@@ -870,6 +944,16 @@ mod tests {
         format!("{word:08X}")
     }
 
+    fn proc_ipv6_hex(ip: Ipv6Addr) -> String {
+        let octets = ip.octets();
+        let mut out = String::with_capacity(32);
+        for chunk in octets.chunks_exact(4) {
+            let word = u32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            out.push_str(&format!("{word:08X}"));
+        }
+        out
+    }
+
     fn build_darwin_tcp_pcblist(records: &[Vec<u8>]) -> Vec<u8> {
         let mut out = vec![0u8; DARWIN_XINPGEN_MIN_LEN];
         out[0..4].copy_from_slice(&(DARWIN_XINPGEN_MIN_LEN as u32).to_le_bytes());
@@ -978,6 +1062,112 @@ mod tests {
                 server_port,
             ),
             None
+        );
+    }
+
+    #[test]
+    fn cc16_proc_net_tcp_dual_stack_ipv4_mapped_tcp6_and_conflict_rejection() {
+        let lo4 = proc_ipv4_hex(Ipv4Addr::LOCALHOST);
+        let lo4_mapped_v6 = proc_ipv6_hex(Ipv4Addr::LOCALHOST.to_ipv6_mapped());
+        let lo6 = proc_ipv6_hex(Ipv6Addr::LOCALHOST);
+        let peer_port: u16 = 54321;
+        let server_port: u16 = 8080;
+        let header = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
+
+        let empty_v4 = header.to_owned();
+        let v6_mapped_1000 = format!(
+            "{header}   0: {lo4_mapped_v6}:{peer_port:04X} {lo4_mapped_v6}:{server_port:04X} 01 00000000:00000000 00:00000000 00000000  1000        0 555001\n"
+        );
+
+        // Dual-stack AF_INET6 client dialing `::ffff:127.0.0.1` has no entry in `/proc/net/tcp`
+        // and MUST resolve cleanly from `/proc/net/tcp6`.
+        assert_eq!(
+            parse_proc_net_tcp_dual_stack_peer_uid(
+                Some(&empty_v4),
+                Some(&v6_mapped_1000),
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                peer_port,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                server_port,
+            ),
+            Some(1000)
+        );
+
+        // Conflicting UID across `/proc/net/tcp` (1000) and `/proc/net/tcp6` (1001) MUST fail closed.
+        let v4_1000 = format!(
+            "{header}   0: {lo4}:{peer_port:04X} {lo4}:{server_port:04X} 01 00000000:00000000 00:00000000 00000000  1000        0 444001\n"
+        );
+        let v6_mapped_1001 = format!(
+            "{header}   0: {lo4_mapped_v6}:{peer_port:04X} {lo4_mapped_v6}:{server_port:04X} 01 00000000:00000000 00:00000000 00000000  1001        0 555002\n"
+        );
+        assert_eq!(
+            parse_proc_net_tcp_dual_stack_peer_uid(
+                Some(&v4_1000),
+                Some(&v6_mapped_1001),
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                peer_port,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                server_port,
+            ),
+            None
+        );
+
+        // Same UID with differing inode across both tables also fails closed.
+        assert_eq!(
+            parse_proc_net_tcp_dual_stack_peer_uid(
+                Some(&v4_1000),
+                Some(&v6_mapped_1000),
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                peer_port,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                server_port,
+            ),
+            None
+        );
+
+        // Ambiguous conflict inside `/proc/net/tcp` MUST NOT be masked by `/proc/net/tcp6`.
+        let v4_ambiguous = format!(
+            "{v4_1000}   1: {lo4}:{peer_port:04X} {lo4}:{server_port:04X} 01 00000000:00000000 00:00000000 00000000  1001        0 444002\n"
+        );
+        assert_eq!(
+            parse_proc_net_tcp_dual_stack_peer_uid(
+                Some(&v4_ambiguous),
+                Some(&v6_mapped_1000),
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                peer_port,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                server_port,
+            ),
+            None
+        );
+
+        // IPv6 disabled (`tcp_v6 == None`) falls back cleanly to `/proc/net/tcp`.
+        assert_eq!(
+            parse_proc_net_tcp_dual_stack_peer_uid(
+                Some(&v4_1000),
+                None,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                peer_port,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                server_port,
+            ),
+            Some(1000)
+        );
+
+        // Native IPv6 `::1` peer resolves from `/proc/net/tcp6` alone.
+        let v6_native = format!(
+            "{header}   0: {lo6}:{peer_port:04X} {lo6}:{server_port:04X} 01 00000000:00000000 00:00000000 00000000  1000        0 666001\n"
+        );
+        assert_eq!(
+            parse_proc_net_tcp_dual_stack_peer_uid(
+                None,
+                Some(&v6_native),
+                IpAddr::V6(Ipv6Addr::LOCALHOST),
+                peer_port,
+                IpAddr::V6(Ipv6Addr::LOCALHOST),
+                server_port,
+            ),
+            Some(1000)
         );
     }
 

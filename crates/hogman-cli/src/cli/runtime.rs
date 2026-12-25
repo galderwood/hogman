@@ -637,6 +637,16 @@ async fn run_native_host_stdio_loop(sock_path: PathBuf) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Resolves the daemon socket path for the multi-call Native Messaging entrypoint by loading
+/// `<state_dir>/config.json` read-only (defaulting cleanly when absent) and honoring
+/// `config.socket`.
+pub(crate) fn resolve_native_host_multicall_socket_path(
+    state_dir: &std::path::Path,
+) -> anyhow::Result<PathBuf> {
+    let config = crate::config::load_config(state_dir, false)?;
+    Ok(config.resolved_daemon_socket_path(state_dir))
+}
+
 /// Multi-call entry point invoked when `argv[0]` names `hogman-native-host` (or `.exe`).
 ///
 /// Enforces compiled-in official browser caller origin verification BEFORE touching the
@@ -657,7 +667,7 @@ pub async fn run_native_host_multicall(raw_args: &[OsString]) -> anyhow::Result<
         Some(dir) => PathBuf::from(dir),
         None => super::default_state_dir()?,
     };
-    let sock_path = state_dir.join("daemon.sock");
+    let sock_path = resolve_native_host_multicall_socket_path(&state_dir)?;
     run_native_host_stdio_loop(sock_path).await
 }
 

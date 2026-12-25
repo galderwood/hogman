@@ -1751,3 +1751,123 @@ fn launchd_retire_waits_for_async_bootout_drain_and_fails_closed_on_timeout() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn cc16_systemd_proc_scan_detects_live_same_uid_hostd_and_ignores_zombies_other_uids_and_unrelated()
+{
+    let tmp = make_temp_dir("cc16-proc-scan");
+    let fake_proc = tmp.join("proc");
+    std::fs::create_dir_all(&fake_proc).unwrap();
+
+    let write_proc_entry = |pid: u32, comm: &str, status: &str| {
+        let dir = fake_proc.join(pid.to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("comm"), format!("{comm}\n")).unwrap();
+        std::fs::write(dir.join("status"), status).unwrap();
+    };
+
+    // Direct parser helper assertions.
+    let live_same_uid_status =
+        "Name:\thogman-hostd\nState:\tS (sleeping)\nUid:\t1000\t1000\t1000\t1000\n";
+    let zombie_same_uid_status =
+        "Name:\thogman-hostd\nState:\tZ (zombie)\nUid:\t1000\t1000\t1000\t1000\n";
+    let dead_same_uid_status =
+        "Name:\thogman-hostd\nState:\tX (dead)\nUid:\t1000\t1000\t1000\t1000\n";
+    let other_uid_status =
+        "Name:\thogman-hostd\nState:\tS (sleeping)\nUid:\t2000\t2000\t2000\t2000\n";
+    let unrelated_status = "Name:\tsshd\nState:\tS (sleeping)\nUid:\t1000\t1000\t1000\t1000\n";
+    let malformed_uid_status = "Name:\thogman-hostd\nState:\tS (sleeping)\n";
+
+    assert!(
+        systemd::check_proc_entry_live_match(
+            900_001,
+            "hogman-hostd",
+            live_same_uid_status,
+            "hogman-hostd",
+            1000,
+        )
+        .is_some(),
+        "same-UID live hogman-hostd must be flagged"
+    );
+    assert!(
+        systemd::check_proc_entry_live_match(
+            900_002,
+            "hogman-hostd",
+            zombie_same_uid_status,
+            "hogman-hostd",
+            1000,
+        )
+        .is_none(),
+        "zombie (Z) hogman-hostd must be ignored"
+    );
+    assert!(
+        systemd::check_proc_entry_live_match(
+            900_003,
+            "hogman-hostd",
+            dead_same_uid_status,
+            "hogman-hostd",
+            1000,
+        )
+        .is_none(),
+        "dead (X) hogman-hostd must be ignored"
+    );
+    assert!(
+        systemd::check_proc_entry_live_match(
+            900_004,
+            "hogman-hostd",
+            other_uid_status,
+            "hogman-hostd",
+            1000,
+        )
+        .is_none(),
+        "different-UID hogman-hostd must be ignored"
+    );
+    assert!(
+        systemd::check_proc_entry_live_match(
+            900_005,
+            "sshd",
+            unrelated_status,
+            "hogman-hostd",
+            1000,
+        )
+        .is_none(),
+        "unrelated process must be ignored"
+    );
+    assert!(
+        systemd::check_proc_entry_live_match(
+            900_006,
+            "hogman-hostd",
+            malformed_uid_status,
+            "hogman-hostd",
+            1000,
+        )
+        .is_some(),
+        "malformed status for matching comm must fail closed"
+    );
+
+    // Full directory scan: zombie + different UID + unrelated + non-PID entries -> Ok.
+    std::fs::write(fake_proc.join("uptime"), b"123.45 67.89\n").unwrap();
+    write_proc_entry(900_002, "hogman-hostd", zombie_same_uid_status);
+    write_proc_entry(900_004, "hogman-hostd", other_uid_status);
+    write_proc_entry(900_005, "sshd", unrelated_status);
+    systemd::ensure_no_live_same_uid_proc(&fake_proc, "hogman-hostd", 1000)
+        .expect("zombie, other-UID, and unrelated processes must pass");
+
+    // Adding a live same-UID `hogman-hostd` MUST fail closed!
+    write_proc_entry(900_001, "hogman-hostd", live_same_uid_status);
+    let err = systemd::ensure_no_live_same_uid_proc(&fake_proc, "hogman-hostd", 1000)
+        .expect_err("live same-UID hogman-hostd must fail closed");
+    assert!(
+        err.to_string().contains("hogman-hostd") && err.to_string().contains("900001"),
+        "unexpected error: {err:#}"
+    );
+
+    // Unreadable / missing `/proc` root MUST fail closed!
+    let missing_proc = tmp.join("missing-proc");
+    assert!(
+        systemd::ensure_no_live_same_uid_proc(&missing_proc, "hogman-hostd", 1000).is_err(),
+        "unreadable /proc root must fail closed"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

@@ -584,12 +584,7 @@ pub async fn execute_sync_pen(ctx: CommandContext, pen_slug: String) -> ActionRe
 
 /// Runs `hogman doctor` diagnostics and returns formatted lines for `Activity`.
 pub async fn execute_doctor(ctx: CommandContext) -> ActionReport {
-    let sock_path = ctx
-        .config
-        .socket
-        .as_deref()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| ctx.state_dir.join("daemon.sock"));
+    let sock_path = ctx.config.resolved_daemon_socket_path(&ctx.state_dir);
     let (service_env, browser_setup_env) = if ctx.using_default_state_dir {
         (
             Some(ServiceEnv::from_system(ctx.state_dir.clone())),

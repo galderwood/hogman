@@ -228,20 +228,17 @@ pub(super) fn merge_local_hosted_shares_for_self_dial(
             ops::LocalShareKind::Web => (hogman_dag::HostShareKind::Web, None, None),
             ops::LocalShareKind::Folder => (hogman_dag::HostShareKind::Folder, None, None),
             ops::LocalShareKind::Game => {
-                let proto = spec.game_proto.as_deref().and_then(|s| {
-                    if s.eq_ignore_ascii_case("tcp") {
-                        Some(hogman_dag::GameProtocol::Tcp)
-                    } else if s.eq_ignore_ascii_case("udp") {
-                        Some(hogman_dag::GameProtocol::Udp)
-                    } else {
-                        None
-                    }
-                });
+                let proto = spec
+                    .game_proto
+                    .as_deref()
+                    .and_then(|s| hogman_dag::GameProtocol::parse_strict(s).ok());
                 let port = spec
                     .backend_addr
                     .as_deref()
-                    .and_then(|s| s.parse::<std::net::SocketAddr>().ok())
-                    .map(|a| a.port());
+                    .and_then(ops::extract_port_from_backend_addr)
+                    .filter(|&p| {
+                        p >= hogman_dag::HOST_SHARES_MIN_GAME_PORT && !ops::is_denied_game_port(p)
+                    });
                 (hogman_dag::HostShareKind::Game, proto, port)
             }
         };
@@ -1263,5 +1260,236 @@ pub fn prod_after_inline_mod() {
             fn_slice.contains("handle_self_dial_web_stream(stream, cancel)"),
             "open_local_self_dial MUST invoke HostdServer::handle_self_dial_web_stream(stream, cancel) with no caller-supplied peer_pubkey:\n{fn_slice}"
         );
+    }
+
+    #[test]
+    fn cc13_merge_local_hosted_shares_preserves_tcp_udp_and_localhost_port() {
+        use super::merge_local_hosted_shares_for_self_dial;
+        use crate::ops::{
+            LOCAL_SHARES_FILE_VERSION, LocalShareKind, LocalShareSpec, LocalSharesFile,
+            default_shares_file_path, save_local_shares_file,
+        };
+        use crate::state::PenClientRecord;
+        use hogman_dag::{
+            AuthorityState, DirectorySnapshot, Ed25519SecretKey, EntryHash, GameProtocol,
+            GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId, HostShareKind, HybridKemKeyPair,
+            IssueCertGrantOp, LogOp, MemberProfile, PROTOCOL_VERSION, SigAlg, UnsignedLogEntry,
+            WrapAlg, compute_key_commit, encrypt_directory, sign_acme_root_grant, sign_device_pop,
+            wrap_gmk,
+        };
+        use url::Url;
+
+        hogman_net::ensure_crypto_provider();
+        let mut rnd = [0u8; 6];
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
+            .expect("random suffix");
+        let tmp_dir = std::env::temp_dir().join(format!("hm-cc13-{}", hex::encode(rnd)));
+        std::fs::create_dir_all(&tmp_dir).expect("create temp state dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp_dir, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700 state dir");
+        }
+
+        let sk_owner = Ed25519SecretKey::generate().expect("owner key");
+        let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+            &sk_owner.public_key(),
+            WrapAlg::X25519MlKem768,
+        )
+        .expect("recovery bundle");
+        let sk_host = Ed25519SecretKey::generate().expect("host key");
+        let dev_pk = sk_host.public_key();
+        let dev_kem = HybridKemKeyPair::generate().expect("kem");
+        let dev_ek = dev_kem.public_key().expect("ek");
+        let dev_pop = sign_device_pop(&sk_host, &group_id, &dev_ek).expect("pop");
+        let gmk = Gmk::generate().expect("gmk");
+        let key_commit = compute_key_commit(&group_id, 1, 1, &gmk);
+        let dev_wrap = wrap_gmk(&gmk, &dev_ek, &group_id, 1, 1, &dev_pk).expect("dev wrap");
+        let rec_wrap = wrap_gmk(
+            &gmk,
+            &rec_bundle.ek_recovery,
+            &group_id,
+            1,
+            1,
+            &rec_bundle.pk_recovery,
+        )
+        .expect("rec wrap");
+
+        let mut dir = DirectorySnapshot {
+            pen_name: "Game Pen".to_owned(),
+            pen_slug: "gamepen".to_owned(),
+            ..Default::default()
+        };
+        dir.members.insert(
+            dev_pk,
+            MemberProfile {
+                handle: "owner".to_owned(),
+                device_name: "host-box".to_owned(),
+            },
+        );
+        let enc_dir =
+            encrypt_directory(&gmk, &group_id, 1, 1, 1, &sk_owner.public_key(), &dir).expect("dir");
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("time")
+            .as_secs() as i64;
+        let genesis = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: 1,
+            prev_hash: EntryHash::ZERO,
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::Genesis(Box::new(GenesisOp {
+                pk_owner: sk_owner.public_key(),
+                owner_key_alg: SigAlg::Ed25519,
+                pk_recovery: rec_bundle.pk_recovery,
+                recovery_key_alg: SigAlg::Ed25519,
+                ek_recovery: rec_bundle.ek_recovery,
+                enc_dk_recovery: rec_bundle.enc_dk_recovery,
+                initial_device_pubkey: dev_pk,
+                initial_device_key_alg: SigAlg::Ed25519,
+                initial_device_ek: dev_ek,
+                initial_device_pop: dev_pop,
+                initial_device_is_host: true,
+                initial_device_wrap: dev_wrap,
+                recovery_wrap: rec_wrap,
+                key_commit,
+                directory: enc_dir,
+                min_sig_alg: SigAlg::Ed25519,
+                min_wrap_alg: WrapAlg::X25519MlKem768,
+                freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                    &rec_bundle.sk_recovery,
+                    group_id,
+                    now_unix - 60,
+                )
+                .expect("freshness"),
+                owner_ek_hash: None,
+            })),
+        }
+        .sign(&sk_owner)
+        .expect("sign genesis");
+
+        let mut state = AuthorityState::from_genesis(genesis).expect("state");
+        let grant_id = GrantId::generate().expect("grant id");
+        let expires_at_unix = now_unix + 3_600;
+        let ns1_grant_sig = sign_acme_root_grant(
+            &sk_owner,
+            &group_id,
+            state.owner_epoch(),
+            &grant_id,
+            &dev_pk,
+            expires_at_unix,
+        );
+        let grant_entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: state.head_seq() + 1,
+            prev_hash: state.head_hash(),
+            owner_epoch: state.owner_epoch(),
+            recovery_epoch: state.recovery_epoch(),
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: LogOp::IssueCertGrant(IssueCertGrantOp {
+                grant_id,
+                host_pubkey: dev_pk,
+                expires_at_unix,
+                ns1_grant_sig,
+            }),
+        }
+        .sign(&sk_owner)
+        .expect("sign grant");
+        state.apply_entry(grant_entry, None).expect("apply grant");
+
+        let rec = PenClientRecord::new_active(
+            group_id,
+            state.genesis_hash(),
+            "gamepen".to_owned(),
+            "pens.example".to_owned(),
+            dev_pk,
+            sk_owner.public_key(),
+            rec_bundle.pk_recovery,
+            1,
+            1,
+            1,
+            state.head_seq(),
+            state.head_hash(),
+            Url::parse("https://registry.example").expect("url"),
+            Vec::new(),
+            None,
+        );
+
+        let shares_path = default_shares_file_path(&tmp_dir, &group_id);
+        let shares_file = LocalSharesFile {
+            version: LOCAL_SHARES_FILE_VERSION,
+            pen_slug: Some("gamepen".to_owned()),
+            shares: vec![
+                LocalShareSpec {
+                    slug: "minecraft".to_owned(),
+                    fqdn: None,
+                    kind: LocalShareKind::Game,
+                    upstream_url: None,
+                    upstream_host: None,
+                    upstream_ca_pem: None,
+                    upstream_cert_sha256: None,
+                    upstream_server_name: None,
+                    root_dir: None,
+                    allow_directory_listing: true,
+                    download_only: false,
+                    trusted_site: false,
+                    game_proto: Some("tcp_udp".to_owned()),
+                    backend_addr: Some("localhost:25565".to_owned()),
+                    identity_headers: Default::default(),
+                    set_cookie_guard: Default::default(),
+                },
+                LocalShareSpec {
+                    slug: "v6game".to_owned(),
+                    fqdn: None,
+                    kind: LocalShareKind::Game,
+                    upstream_url: None,
+                    upstream_host: None,
+                    upstream_ca_pem: None,
+                    upstream_cert_sha256: None,
+                    upstream_server_name: None,
+                    root_dir: None,
+                    allow_directory_listing: true,
+                    download_only: false,
+                    trusted_site: false,
+                    game_proto: Some("udp".to_owned()),
+                    backend_addr: Some("[::1]:2456".to_owned()),
+                    identity_headers: Default::default(),
+                    set_cookie_guard: Default::default(),
+                },
+            ],
+        };
+        save_local_shares_file(&shares_path, &shares_file).expect("save shares.json");
+
+        let mut resolved = Vec::new();
+        merge_local_hosted_shares_for_self_dial(&state, &rec, &tmp_dir, now_unix, &mut resolved);
+
+        let mc = resolved
+            .iter()
+            .find(|r| r.share_slug == "minecraft")
+            .expect("minecraft share merged");
+        assert_eq!(mc.kind, HostShareKind::Game);
+        assert_eq!(mc.game_proto, Some(GameProtocol::TcpUdp));
+        assert_eq!(mc.default_port, Some(25565));
+
+        let v6 = resolved
+            .iter()
+            .find(|r| r.share_slug == "v6game")
+            .expect("v6game share merged");
+        assert_eq!(v6.kind, HostShareKind::Game);
+        assert_eq!(v6.game_proto, Some(GameProtocol::Udp));
+        assert_eq!(v6.default_port, Some(2456));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

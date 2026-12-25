@@ -661,6 +661,151 @@ pub(super) fn uninstall(
     })
 }
 
+/// Checks one parsed `/proc/<pid>/{comm,status}` entry and returns an error reason if it
+/// represents a non-zombie process named `target_comm` belonging to `target_uid` (or a
+/// malformed `target_comm` entry whose UID/state cannot be proven safe).
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn check_proc_entry_live_match(
+    pid: u32,
+    comm: &str,
+    status_raw: &str,
+    target_comm: &str,
+    target_uid: u32,
+) -> Option<String> {
+    let mut status_name: Option<&str> = None;
+    let mut state_code: Option<char> = None;
+    let mut uids: Option<(u32, u32)> = None;
+
+    for line in status_raw.lines() {
+        if let Some(rest) = line.strip_prefix("Name:") {
+            status_name = Some(rest.trim());
+        } else if let Some(rest) = line.strip_prefix("State:") {
+            state_code = rest
+                .split_whitespace()
+                .next()
+                .and_then(|tok| tok.chars().next());
+        } else if let Some(rest) = line.strip_prefix("Uid:") {
+            let mut cols = rest.split_whitespace();
+            if let (Some(real_s), Some(eff_s)) = (cols.next(), cols.next())
+                && let (Ok(real), Ok(eff)) = (real_s.parse::<u32>(), eff_s.parse::<u32>())
+            {
+                uids = Some((real, eff));
+            }
+        }
+    }
+
+    let comm_trimmed = comm.trim_end_matches(['\r', '\n']);
+    let name_matches = comm_trimmed == target_comm || status_name == Some(target_comm);
+    if !name_matches {
+        return None;
+    }
+
+    let Some((real_uid, eff_uid)) = uids else {
+        return Some(format!(
+            "cannot confirm legacy {target_comm} (pid {pid}) exited: malformed /proc/{pid}/status Uid field"
+        ));
+    };
+    if real_uid != target_uid && eff_uid != target_uid {
+        return None;
+    }
+
+    if matches!(state_code, Some('Z' | 'X')) {
+        return None;
+    }
+
+    let state_desc = state_code
+        .map(|c| format!("state {c}"))
+        .unwrap_or_else(|| "unknown state".to_owned());
+    Some(format!(
+        "legacy {target_comm} process is still running (pid {pid}, uid {target_uid}, {state_desc}) while systemd --user bus is unavailable; stop it before starting unified hogman daemon to avoid duplicate NodeId collisions"
+    ))
+}
+
+/// Scans `<proc_root>/<pid>/{comm,status}` using pure safe Rust (zero external commands)
+/// and fails closed if `<proc_root>` cannot be read or if any non-zombie process belonging
+/// to `target_uid` is named `target_comm`.
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn ensure_no_live_same_uid_proc(
+    proc_root: &Path,
+    target_comm: &str,
+    target_uid: u32,
+) -> anyhow::Result<()> {
+    let entries = std::fs::read_dir(proc_root).with_context(|| {
+        format!(
+            "cannot confirm legacy {target_comm} exited while systemd --user bus is unavailable: failed reading {}",
+            proc_root.display()
+        )
+    })?;
+
+    let self_pid = std::process::id();
+    for entry_res in entries {
+        let entry = entry_res.with_context(|| {
+            format!(
+                "cannot confirm legacy {target_comm} exited: failed enumerating {}",
+                proc_root.display()
+            )
+        })?;
+        let file_name = entry.file_name();
+        let Some(name_str) = file_name.to_str() else {
+            continue;
+        };
+        if name_str.is_empty() || !name_str.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(pid) = name_str.parse::<u32>() else {
+            continue;
+        };
+        if pid == self_pid {
+            continue;
+        }
+
+        let pid_dir = entry.path();
+        let comm_raw = match std::fs::read_to_string(pid_dir.join("comm")) {
+            Ok(s) => s,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                ) || err.raw_os_error() == Some(3) =>
+            {
+                // Process exited concurrently (ENOENT/ESRCH) or hidden by hidepid.
+                continue;
+            }
+            Err(err) => {
+                bail!(
+                    "cannot confirm legacy {target_comm} exited: failed reading {}/comm: {err}",
+                    pid_dir.display()
+                );
+            }
+        };
+        let comm = comm_raw.trim_end_matches(['\r', '\n']);
+        if comm != target_comm {
+            continue;
+        }
+
+        let status_raw = match std::fs::read_to_string(pid_dir.join("status")) {
+            Ok(s) => s,
+            Err(err) if err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(3) => {
+                // Process exited between reading `comm` and `status`.
+                continue;
+            }
+            Err(err) => {
+                bail!(
+                    "cannot confirm legacy {target_comm} (pid {pid}) exited: failed reading {}/status: {err}",
+                    pid_dir.display()
+                );
+            }
+        };
+
+        if let Some(reason) =
+            check_proc_entry_live_match(pid, comm, &status_raw, target_comm, target_uid)
+        {
+            bail!("{reason}");
+        }
+    }
+    Ok(())
+}
+
 /// Re-queries live `systemd --user` state AFTER [`uninstall`] removed the unit file so
 /// [`super::retire_legacy_user_hostd`] fails closed if `hogman-hostd` is still running (`B1`/`S6`).
 ///
@@ -679,6 +824,15 @@ pub(super) fn verify_stopped(
                 bail!(
                     "cannot confirm legacy systemd user service {unit_name} exited: systemd --user bus unavailable ({reason})"
                 );
+            }
+            #[cfg(target_os = "linux")]
+            if kind == ServiceKind::Hostd {
+                let my_uid = env.effective_uid().with_context(|| {
+                    format!(
+                        "cannot confirm legacy {unit_name} exited while systemd --user bus is unavailable ({reason})"
+                    )
+                })?;
+                ensure_no_live_same_uid_proc(Path::new("/proc"), "hogman-hostd", my_uid)?;
             }
             return Ok(());
         }

@@ -14,7 +14,7 @@ use crate::ops::{
     load_pending_owner_kem_keypair_opt, store_owner_kem_keypair, store_pending_owner_kem_keypair,
 };
 use crate::registry_client::RegistryClient;
-use crate::state::{ClientStore, KeychainStore};
+use crate::state::{ClientStore, KeychainStore, PenLifecycleStatus};
 
 use super::{PreparedPenSync, SyncPenOutcome};
 
@@ -130,8 +130,26 @@ async fn maybe_upgrade_legacy_owner_ek_inner(
         }
 
         if let Some((pending_kem, _)) = pending_to_promote {
-            store_owner_kem_keypair(keychain, group_id, &pending_kem)?;
-            delete_pending_owner_kem_keypair(keychain, group_id)?;
+            store.mutate_pen_with_locked_post_commit(
+                &group_id,
+                None,
+                |r| {
+                    if !matches!(r.status, PenLifecycleStatus::Active) {
+                        return Err(crate::CliError::Config(format!(
+                            "pen {} is not active; refusing to promote owner_kem_key",
+                            group_id.to_hex()
+                        )));
+                    }
+                    Ok(())
+                },
+                |_, _| {
+                    store_owner_kem_keypair(keychain, group_id, &pending_kem)
+                        .map_err(|e| crate::CliError::Config(e.to_string()))?;
+                    delete_pending_owner_kem_keypair(keychain, group_id)
+                        .map_err(|e| crate::CliError::Config(e.to_string()))?;
+                    Ok(())
+                },
+            )?;
         }
 
         if let Some(owner_ek) = ek_to_publish {
@@ -184,7 +202,24 @@ async fn maybe_upgrade_legacy_owner_ek_inner(
         }
         _ => {
             let fresh = HybridKemKeyPair::generate()?;
-            store_pending_owner_kem_keypair(keychain, group_id, state.owner_epoch(), &fresh)?;
+            let target_epoch = state.owner_epoch();
+            store.mutate_pen_with_locked_post_commit(
+                &group_id,
+                None,
+                |r| {
+                    if !matches!(r.status, PenLifecycleStatus::Active) {
+                        return Err(crate::CliError::Config(format!(
+                            "pen {} is not active; refusing to stage pending owner_kem_key",
+                            group_id.to_hex()
+                        )));
+                    }
+                    Ok(())
+                },
+                |_, _| {
+                    store_pending_owner_kem_keypair(keychain, group_id, target_epoch, &fresh)
+                        .map_err(|e| crate::CliError::Config(e.to_string()))
+                },
+            )?;
             fresh
         }
     };
@@ -208,23 +243,31 @@ async fn maybe_upgrade_legacy_owner_ek_inner(
 
     let mut next_state = state.clone();
     next_state.apply_entry(commit_entry.clone(), None)?;
-    store.persist_pending_op(&commit_entry)?;
+    store.persist_pending_op_if_pen_active(&commit_entry)?;
     match client
         .append_entry(&sk_owner, &group_id, &commit_entry, None, &[])
         .await
     {
         Ok(_) => {
             store.clear_pending_op(&group_id, commit_entry.body.seq)?;
-            // Promote pending -> active ONLY after registry accepted CommitOwnerEk!
-            store_owner_kem_keypair(keychain, group_id, &owner_kem)?;
-            delete_pending_owner_kem_keypair(keychain, group_id)?;
-
+            // Promote pending -> active, persist `logs/<gid>.json`, and commit `client_state.json`
+            // atomically under ONE exclusive `.state.lock` ONLY after registry accepted CommitOwnerEk!
             *state = next_state;
-            store.mutate_pen_atomic(&group_id, |updated_rec| {
-                updated_rec.record_verified_authority_head(state);
-                Ok(())
-            })?;
-            store.save_pen_authority_log(state)?;
+            store.mutate_pen_with_locked_post_commit(
+                &group_id,
+                Some(state),
+                |updated_rec| {
+                    updated_rec.record_verified_authority_head(state);
+                    Ok(())
+                },
+                |_, _| {
+                    store_owner_kem_keypair(keychain, group_id, &owner_kem)
+                        .map_err(|e| crate::CliError::Config(e.to_string()))?;
+                    delete_pending_owner_kem_keypair(keychain, group_id)
+                        .map_err(|e| crate::CliError::Config(e.to_string()))?;
+                    Ok(())
+                },
+            )?;
 
             let hydrated =
                 load_or_hydrate_directory(store, keychain, state, Some(&client), &sk_owner).await?;
@@ -258,14 +301,32 @@ async fn maybe_upgrade_legacy_owner_ek_inner(
                 outcome.head_seq = state.head_seq();
                 if let Some(committed_hash) = state.owner_ek_hash() {
                     let matched_ek = if compute_owner_ek_hash(&owner_ek)? == *committed_hash {
-                        store_owner_kem_keypair(keychain, group_id, &owner_kem)?;
-                        delete_pending_owner_kem_keypair(keychain, group_id)?;
+                        store.mutate_pen_with_locked_post_commit(
+                            &group_id,
+                            None,
+                            |_| Ok(()),
+                            |_, _| {
+                                store_owner_kem_keypair(keychain, group_id, &owner_kem)
+                                    .map_err(|e| crate::CliError::Config(e.to_string()))?;
+                                delete_pending_owner_kem_keypair(keychain, group_id)
+                                    .map_err(|e| crate::CliError::Config(e.to_string()))?;
+                                Ok(())
+                            },
+                        )?;
                         Some(owner_ek)
                     } else if let Some(active_kem) = load_owner_kem_keypair_opt(keychain, group_id)?
                     {
                         let active_ek = active_kem.public_key()?;
                         if compute_owner_ek_hash(&active_ek)? == *committed_hash {
-                            delete_pending_owner_kem_keypair(keychain, group_id)?;
+                            store.mutate_pen_with_locked_post_commit(
+                                &group_id,
+                                None,
+                                |_| Ok(()),
+                                |_, _| {
+                                    delete_pending_owner_kem_keypair(keychain, group_id)
+                                        .map_err(|e| crate::CliError::Config(e.to_string()))
+                                },
+                            )?;
                             Some(active_ek)
                         } else {
                             None
@@ -274,7 +335,15 @@ async fn maybe_upgrade_legacy_owner_ek_inner(
                         None
                     };
                     if matched_ek.is_none() {
-                        let _ = delete_pending_owner_kem_keypair(keychain, group_id);
+                        let _ = store.mutate_pen_with_locked_post_commit(
+                            &group_id,
+                            None,
+                            |_| Ok(()),
+                            |_, _| {
+                                delete_pending_owner_kem_keypair(keychain, group_id)
+                                    .map_err(|e| crate::CliError::Config(e.to_string()))
+                            },
+                        );
                         warn!(
                             group_id = %group_id.to_hex(),
                             pen = %outcome.pen_slug,

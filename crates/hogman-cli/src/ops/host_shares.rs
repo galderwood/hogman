@@ -17,7 +17,9 @@ use hogman_dag::{
 };
 
 use crate::registry_client::RegistryClient;
-use crate::state::{ClientStore, KeychainStore, PenClientRecord, canonical_share_scope_key};
+use crate::state::{
+    ClientStore, KeychainStore, PenClientRecord, PenLifecycleStatus, canonical_share_scope_key,
+};
 
 use super::cert_status::default_cert_status_path;
 use super::local_shares_io::{
@@ -292,6 +294,18 @@ async fn load_verified_host_context(
     Ok((rec, sk_host, state, client_opt))
 }
 
+enum LocalSharesMutation {
+    Upsert {
+        pen_slug: String,
+        spec: Box<LocalShareSpec>,
+        display_name: Option<String>,
+        explicit_game_port: Option<u16>,
+    },
+    Remove {
+        slug: String,
+    },
+}
+
 struct PersistHostSharesResult {
     shares_seq: u64,
     gmk_epoch: u64,
@@ -307,90 +321,220 @@ async fn sign_save_upload_and_signal(
     sk_host: &Ed25519SecretKey,
     state: &AuthorityState,
     client_opt: Option<&RegistryClient>,
-    local_file: &LocalSharesFile,
-    entries: Vec<HostShareEntry>,
+    mutation: LocalSharesMutation,
     shares_path: &Path,
     pid_path: &Path,
     pin_scope_key: Option<String>,
 ) -> anyhow::Result<PersistHostSharesResult> {
     let gmk = load_verified_pen_gmk(keychain, state)?;
     let current_gmk_epoch = state.gmk_epoch();
-    store.reload()?;
-    let latest_disk = store.get_pen(&rec.group_id).unwrap_or(rec);
-    let prev_seq = if latest_disk.gmk_epoch == current_gmk_epoch {
-        let pinned_seq = latest_disk
-            .host_shares_pins
-            .get(&rec.device_pubkey)
-            .filter(|(ep, _)| *ep == current_gmk_epoch)
-            .map_or(0, |(_, s)| *s);
-        latest_disk.local_host_shares_seq.max(pinned_seq)
-    } else {
-        0
-    };
-    let next_seq = prev_seq
-        .checked_add(1)
-        .ok_or_else(|| anyhow::anyhow!("shares_seq overflow"))?;
+    let group_id = rec.group_id;
+    let device_pubkey = rec.device_pubkey;
+    let offline = client_opt.is_none();
 
-    let payload = HostSharesPayload {
-        group_id: rec.group_id,
-        host_pubkey: rec.device_pubkey,
-        gmk_epoch: current_gmk_epoch,
-        shares_seq: next_seq,
-        shares: entries.clone(),
-    };
-    let signed = encrypt_and_sign_host_shares(&gmk, sk_host, &payload)?;
+    // Phase 1: Under ONE exclusive `.state.lock`, serialize local `shares.json` RMW together with
+    // monotonic `local_host_shares_seq` reservation (and `logs/<gid>.json` if `state` is current)
+    // BEFORE releasing `.state.lock` for `put_host_shares` network I/O so concurrent `hogman share`
+    // invocations can never clobber each other's `shares.json` entries or collide on `shares_seq`.
+    let mut mutation_opt = Some(mutation);
+    let mut offline_pin_scope = if offline { pin_scope_key.clone() } else { None };
+    let (_, (next_seq, entries, signed)) = store
+        .mutate_pen_with_log_if_current_and_locked_post_commit(
+            &group_id,
+            state,
+            |updated_rec| {
+                if !matches!(updated_rec.status, PenLifecycleStatus::Active) {
+                    return Err(crate::CliError::Config(format!(
+                        "pen '{}' is not active; refusing to update host shares",
+                        updated_rec.pen_slug
+                    )));
+                }
+                if updated_rec.owner_epoch == state.owner_epoch()
+                    && current_gmk_epoch < updated_rec.gmk_epoch
+                {
+                    return Err(crate::CliError::Config(format!(
+                        "host shares GMK epoch {} is behind pinned gmk_epoch {}",
+                        current_gmk_epoch, updated_rec.gmk_epoch
+                    )));
+                }
+                if updated_rec.gmk_epoch != current_gmk_epoch {
+                    updated_rec.reset_host_shares_for_new_epoch();
+                }
+                if state.owner_epoch() > updated_rec.owner_epoch
+                    || (state.owner_epoch() == updated_rec.owner_epoch
+                        && state.head_seq() >= updated_rec.head_seq)
+                {
+                    updated_rec.record_verified_authority_head(state);
+                    updated_rec.owner_epoch = state.owner_epoch();
+                    updated_rec.is_host = state.is_host_active(&device_pubkey);
+                }
+                updated_rec.gmk_epoch = current_gmk_epoch;
+                Ok(())
+            },
+            |updated_rec, _root_dir| {
+                let prev_seq = {
+                    let pinned_seq = updated_rec
+                        .host_shares_pins
+                        .get(&device_pubkey)
+                        .filter(|(ep, _)| *ep == current_gmk_epoch)
+                        .map_or(0, |(_, s)| *s);
+                    updated_rec.local_host_shares_seq.max(pinned_seq)
+                };
+                let next_seq = prev_seq
+                    .checked_add(1)
+                    .ok_or_else(|| crate::CliError::Config("shares_seq overflow".to_owned()))?;
 
-    // Save local 0600 shares.json atomically before uploading/signaling.
-    save_local_shares_file(shares_path, local_file)?;
+                let (mut display_overrides, mut port_overrides) =
+                    collect_existing_host_overrides(updated_rec);
 
+                let local_file = match mutation_opt.take().expect("mutation executed exactly once")
+                {
+                    LocalSharesMutation::Upsert {
+                        pen_slug,
+                        spec,
+                        display_name,
+                        explicit_game_port,
+                    } => {
+                        let this_key = spec.slug.clone();
+                        let mut file = load_local_shares_file_optional(shares_path)
+                            .map_err(|e| crate::CliError::Config(e.to_string()))?
+                            .unwrap_or_else(|| LocalSharesFile::empty(Some(pen_slug.clone())));
+                        if file.pen_slug.is_none() {
+                            file.pen_slug = Some(pen_slug);
+                        }
+                        file.upsert_share(*spec);
+                        match display_name {
+                            Some(dn) => {
+                                display_overrides.insert(this_key.clone(), dn);
+                            }
+                            None => {
+                                display_overrides.remove(&this_key);
+                            }
+                        }
+                        if let Some(p) = explicit_game_port {
+                            port_overrides.insert(this_key, p);
+                        }
+                        file
+                    }
+                    LocalSharesMutation::Remove { slug } => {
+                        let mut file = load_local_shares_file_optional(shares_path)
+                            .map_err(|e| crate::CliError::Config(e.to_string()))?
+                            .ok_or_else(|| {
+                                crate::CliError::Config(format!(
+                                    "no local shares file found at {}",
+                                    shares_path.display()
+                                ))
+                            })?;
+                        if !file.remove_share(&slug) {
+                            return Err(crate::CliError::Config(format!(
+                                "share '{slug}' not found in {}",
+                                shares_path.display()
+                            )));
+                        }
+                        file
+                    }
+                };
+
+                let entries = build_host_share_entries_from_file(
+                    &local_file,
+                    &display_overrides,
+                    &port_overrides,
+                )
+                .map_err(|e| crate::CliError::Config(e.to_string()))?;
+
+                let payload = HostSharesPayload {
+                    group_id,
+                    host_pubkey: device_pubkey,
+                    gmk_epoch: current_gmk_epoch,
+                    shares_seq: next_seq,
+                    shares: entries.clone(),
+                };
+                let signed = encrypt_and_sign_host_shares(&gmk, sk_host, &payload)
+                    .map_err(|e| crate::CliError::Config(e.to_string()))?;
+
+                // Persist local 0600 shares.json atomically under `.state.lock` BEFORE updating
+                // `local_host_shares_seq` in `client_state.json`.
+                save_local_shares_file(shares_path, &local_file)
+                    .map_err(|e| crate::CliError::Config(e.to_string()))?;
+
+                updated_rec.local_host_shares_seq = updated_rec.local_host_shares_seq.max(next_seq);
+                if offline {
+                    let prev_pin = updated_rec.host_shares_pins.get(&device_pubkey).copied();
+                    if prev_pin.is_none_or(|p| (current_gmk_epoch, next_seq) >= p) {
+                        updated_rec
+                            .host_shares_pins
+                            .insert(device_pubkey, (current_gmk_epoch, next_seq));
+                        updated_rec
+                            .cached_host_shares
+                            .insert(device_pubkey, entries.clone());
+                    }
+                    updated_rec.reconcile_share_pins_with_state(state);
+                    if let Some(scope_key) = offline_pin_scope.take()
+                        && !updated_rec.orphaned_share_slugs.contains(&scope_key)
+                    {
+                        updated_rec
+                            .pinned_share_hosts
+                            .entry(scope_key)
+                            .or_insert(device_pubkey);
+                    }
+                }
+                Ok((next_seq, entries, signed))
+            },
+        )?;
+
+    // Phase 2: Perform registry upload strictly outside `.state.lock`.
     let mut registry_synced = false;
     if let Some(client) = client_opt {
-        client
-            .put_host_shares(sk_host, &rec.group_id, &signed)
-            .await?;
+        client.put_host_shares(sk_host, &group_id, &signed).await?;
         registry_synced = true;
-    }
 
-    let device_pubkey = rec.device_pubkey;
-    let persisted_rec = store.mutate_pen_atomic(&rec.group_id, |updated_rec| {
-        if updated_rec.gmk_epoch != current_gmk_epoch {
-            updated_rec.reset_host_shares_for_new_epoch();
-        }
-        if state.owner_epoch() > updated_rec.owner_epoch
-            || (state.owner_epoch() == updated_rec.owner_epoch
-                && state.head_seq() >= updated_rec.head_seq)
-        {
-            updated_rec.record_verified_authority_head(state);
-            updated_rec.owner_epoch = state.owner_epoch();
-            updated_rec.is_host = state.is_host_active(&device_pubkey);
-        }
-        updated_rec.gmk_epoch = current_gmk_epoch;
-        updated_rec.local_host_shares_seq = updated_rec.local_host_shares_seq.max(next_seq);
-        let prev_pin = updated_rec.host_shares_pins.get(&device_pubkey).copied();
-        if prev_pin.is_none_or(|p| (current_gmk_epoch, next_seq) >= p) {
-            updated_rec
-                .host_shares_pins
-                .insert(device_pubkey, (current_gmk_epoch, next_seq));
-            updated_rec
-                .cached_host_shares
-                .insert(device_pubkey, entries);
-        }
-        updated_rec.reconcile_share_pins_with_state(state);
-        if let Some(scope_key) = pin_scope_key
-            && !updated_rec.orphaned_share_slugs.contains(&scope_key)
-        {
-            updated_rec
-                .pinned_share_hosts
-                .entry(scope_key)
-                .or_insert(device_pubkey);
-        }
-        Ok(())
-    })?;
-    if state.owner_epoch() > persisted_rec.owner_epoch
-        || (state.owner_epoch() == persisted_rec.owner_epoch
-            && state.head_seq() >= persisted_rec.head_seq)
-    {
-        store.save_pen_authority_log(state)?;
+        // Phase 3: Commit verified `host_shares_pins`, `cached_host_shares`, and
+        // `pinned_share_hosts` (plus `logs/<gid>.json` if `state` is current) under ONE exclusive
+        // `.state.lock`, never clobbering a concurrent higher `(gmk_epoch, shares_seq)`.
+        let mut entries_opt = Some(entries);
+        let mut pin_scope_opt = pin_scope_key;
+        store.mutate_pen_with_log_if_current_and_locked_post_commit(
+            &group_id,
+            state,
+            |updated_rec| {
+                if state.owner_epoch() > updated_rec.owner_epoch
+                    || (state.owner_epoch() == updated_rec.owner_epoch
+                        && state.head_seq() >= updated_rec.head_seq)
+                {
+                    updated_rec.record_verified_authority_head(state);
+                    updated_rec.owner_epoch = state.owner_epoch();
+                    updated_rec.is_host = state.is_host_active(&device_pubkey);
+                }
+                if updated_rec.owner_epoch == state.owner_epoch()
+                    && updated_rec.gmk_epoch == current_gmk_epoch
+                {
+                    updated_rec.local_host_shares_seq =
+                        updated_rec.local_host_shares_seq.max(next_seq);
+                    let prev_pin = updated_rec.host_shares_pins.get(&device_pubkey).copied();
+                    if prev_pin.is_none_or(|p| (current_gmk_epoch, next_seq) >= p)
+                        && let Some(entries) = entries_opt.take()
+                    {
+                        updated_rec
+                            .host_shares_pins
+                            .insert(device_pubkey, (current_gmk_epoch, next_seq));
+                        updated_rec
+                            .cached_host_shares
+                            .insert(device_pubkey, entries);
+                    }
+                    updated_rec.reconcile_share_pins_with_state(state);
+                    if let Some(scope_key) = pin_scope_opt.take()
+                        && !updated_rec.orphaned_share_slugs.contains(&scope_key)
+                    {
+                        updated_rec
+                            .pinned_share_hosts
+                            .entry(scope_key)
+                            .or_insert(device_pubkey);
+                    }
+                }
+                Ok(())
+            },
+            |_, _| Ok(()),
+        )?;
     }
 
     let signal = signal_hostd_sighup(pid_path)?;
@@ -556,29 +700,6 @@ pub async fn publish_host_share(
         }
     };
 
-    let mut local_file = load_local_shares_file_optional(&shares_path)?
-        .unwrap_or_else(|| LocalSharesFile::empty(Some(rec.pen_slug.clone())));
-    if local_file.pen_slug.is_none() {
-        local_file.pen_slug = Some(rec.pen_slug.clone());
-    }
-    local_file.upsert_share(spec);
-
-    let (mut display_overrides, mut port_overrides) = collect_existing_host_overrides(&rec);
-    let this_key = req.slug.clone();
-    match req.display_name {
-        Some(dn) => {
-            display_overrides.insert(this_key.clone(), dn);
-        }
-        None => {
-            display_overrides.remove(&this_key);
-        }
-    }
-    if let Some(p) = explicit_game_port {
-        port_overrides.insert(this_key, p);
-    }
-
-    let entries =
-        build_host_share_entries_from_file(&local_file, &display_overrides, &port_overrides)?;
     let scope_key = canonical_share_scope_key(&req.slug);
     let persisted = sign_save_upload_and_signal(
         store,
@@ -587,8 +708,12 @@ pub async fn publish_host_share(
         &sk_host,
         &state,
         client_opt.as_ref(),
-        &local_file,
-        entries,
+        LocalSharesMutation::Upsert {
+            pen_slug: rec.pen_slug.clone(),
+            spec: Box::new(spec),
+            display_name: req.display_name,
+            explicit_game_port,
+        },
         &shares_path,
         &pid_path,
         Some(scope_key),
@@ -642,16 +767,6 @@ pub async fn remove_host_share(
         .unwrap_or_else(|| default_shares_file_path(store.root_dir(), &rec.group_id));
     let pid_path = pid_file_override.unwrap_or_else(|| default_hostd_pid_path(&shares_path));
 
-    let mut local_file = load_local_shares_file_optional(&shares_path)?.ok_or_else(|| {
-        anyhow::anyhow!("no local shares file found at {}", shares_path.display())
-    })?;
-    if !local_file.remove_share(slug) {
-        bail!("share '{}' not found in {}", slug, shares_path.display());
-    }
-
-    let (display_overrides, port_overrides) = collect_existing_host_overrides(&rec);
-    let entries =
-        build_host_share_entries_from_file(&local_file, &display_overrides, &port_overrides)?;
     let persisted = sign_save_upload_and_signal(
         store,
         keychain,
@@ -659,8 +774,9 @@ pub async fn remove_host_share(
         &sk_host,
         &state,
         client_opt.as_ref(),
-        &local_file,
-        entries,
+        LocalSharesMutation::Remove {
+            slug: slug.to_owned(),
+        },
         &shares_path,
         &pid_path,
         None,

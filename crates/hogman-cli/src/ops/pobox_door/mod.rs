@@ -40,9 +40,11 @@ use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use crate::registry_client::RegistryClient;
+#[cfg(test)]
+use crate::state::save_door_secret;
 use crate::state::{
     ClientStore, KeychainStore, PenClientRecord, StoredDoorSecret, delete_door_secret,
-    encode_hybrid_kem_keypair, list_door_index, load_door_secret, save_door_secret,
+    encode_hybrid_kem_keypair, list_door_index, load_door_secret, save_door_secret_for_pen,
     sweep_expired_door_keys,
 };
 
@@ -462,7 +464,7 @@ pub async fn open_pobox_door_with_client(
         expires_at_unix,
         door_open_payload_cbor,
     };
-    save_door_secret(store, keychain, &stored)?;
+    save_door_secret_for_pen(store, keychain, &stored)?;
 
     if let Err(err) = client
         .pobox_open_door(&opener_sk, &rec.group_id, &payload)

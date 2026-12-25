@@ -125,6 +125,9 @@ pub struct PoboxApprovedDevice {
     /// 6-digit verification SAS displayed to the approver for `JoinPen` door approvals.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sas: Option<String>,
+    /// Whether the single-use `JoinPen` door was closed (or already closed/404) after approval.
+    #[serde(default)]
+    pub door_closed: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -177,7 +180,7 @@ async fn commit_pobox_add_device(
     .sign(sk_owner)?;
 
     state.apply_entry(add_entry.clone(), None)?;
-    store.persist_pending_op(&add_entry)?;
+    store.persist_pending_op_if_pen_exists(&add_entry)?;
     let commit = client
         .append_entry(sk_owner, &group_id, &add_entry, None, &[])
         .await?;
@@ -223,7 +226,7 @@ async fn commit_pobox_add_device(
         .sign(sk_owner)?;
 
         state.apply_entry(grant_entry.clone(), None)?;
-        store.persist_pending_op(&grant_entry)?;
+        store.persist_pending_op_if_pen_exists(&grant_entry)?;
         let grant_commit = client
             .append_entry(sk_owner, &group_id, &grant_entry, None, &[])
             .await?;
@@ -245,17 +248,21 @@ async fn commit_pobox_add_device(
     }
 
     let auto_renew_enabled = auto_renew_record.is_some();
-    store.mutate_pen_atomic(&group_id, |updated_rec| {
-        updated_rec.record_verified_authority_head(state);
-        updated_rec.owner_epoch = state.owner_epoch();
-        updated_rec.recovery_epoch = state.recovery_epoch();
-        updated_rec.gmk_epoch = state.gmk_epoch();
-        if let Some(ar) = auto_renew_record {
-            updated_rec.record_auto_renew_grant(ar);
-        }
-        Ok(())
-    })?;
-    store.save_pen_authority_log(state)?;
+    store.mutate_pen_with_locked_post_commit(
+        &group_id,
+        Some(state),
+        |updated_rec| {
+            updated_rec.record_verified_authority_head(state);
+            updated_rec.owner_epoch = state.owner_epoch();
+            updated_rec.recovery_epoch = state.recovery_epoch();
+            updated_rec.gmk_epoch = state.gmk_epoch();
+            if let Some(ar) = auto_renew_record {
+                updated_rec.record_auto_renew_grant(ar);
+            }
+            Ok(())
+        },
+        |_, _| Ok(()),
+    )?;
 
     let mut dir = hydrated.snapshot;
     dir.members.insert(
@@ -291,6 +298,7 @@ async fn commit_pobox_add_device(
         auto_cert_expires_at_unix,
         auto_renew_enabled,
         sas: None,
+        door_closed: false,
     })
 }
 
@@ -390,11 +398,29 @@ pub async fn forward_device_add_to_owner(
         .await?;
 
     // Close door and delete local secret strictly AFTER `pobox_send_owner` succeeds.
-    let door_closed = client
+    // Keep the local door secret if closing failed with a non-404 error so `hogman close` can retry.
+    let door_closed = match client
         .pobox_close_door(sk_member, &drop.group_id, &drop.door_id)
         .await
-        .unwrap_or(false);
-    delete_door_secret(store, keychain, &drop.door_id)?;
+    {
+        Ok(_) => {
+            delete_door_secret(store, keychain, &drop.door_id)?;
+            true
+        }
+        Err(err) if err.http_status() == Some(404) => {
+            delete_door_secret(store, keychain, &drop.door_id)?;
+            true
+        }
+        Err(err) => {
+            tracing::warn!(
+                group_id = %drop.group_id.to_hex(),
+                door_id = %hex::encode(drop.door_id),
+                %err,
+                "failed closing AddOwnDevice PO Box door after forwarding request; keeping local door secret so `hogman close` can retry"
+            );
+            false
+        }
+    };
 
     Ok(ForwardedDeviceAdd {
         group_id: drop.group_id,
@@ -619,22 +645,48 @@ pub async fn approve_pobox_join_drop(
     approved.sas = Some(drop.sas.clone());
 
     if close_door_after {
-        let _ = client
+        match client
             .pobox_close_door(sk_owner, &drop.group_id, &drop.door_id)
-            .await;
-        delete_door_secret(store, keychain, &drop.door_id)?;
+            .await
+        {
+            Ok(_) => {
+                delete_door_secret(store, keychain, &drop.door_id)?;
+                approved.door_closed = true;
+            }
+            Err(err) if err.http_status() == Some(404) => {
+                delete_door_secret(store, keychain, &drop.door_id)?;
+                approved.door_closed = true;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    group_id = %drop.group_id.to_hex(),
+                    door_id = %hex::encode(drop.door_id),
+                    %err,
+                    "failed closing JoinPen PO Box door after approval; keeping local door secret so `hogman close` can retry"
+                );
+                approved.door_closed = false;
+            }
+        }
     } else {
         // Best-effort per-drop ack after Layer-0 + directory commit so the pending buffer slot is
-        // freed immediately; transient errors are ignored because subsequent approve passes will
+        // freed immediately; transient errors are logged and subsequent approve passes will
         // auto-ack the already-active drop.
-        let _ = ack_pobox_door_drops(
+        if let Err(err) = ack_pobox_door_drops(
             client,
             sk_owner,
             &drop.group_id,
             &drop.door_id,
             &[drop.drop_id],
         )
-        .await;
+        .await
+        {
+            tracing::warn!(
+                group_id = %drop.group_id.to_hex(),
+                door_id = %hex::encode(drop.door_id),
+                %err,
+                "failed acknowledging approved JoinPen door drop"
+            );
+        }
     }
 
     Ok(approved)
@@ -787,10 +839,15 @@ pub async fn list_pobox_owner_requests(
         });
     }
 
-    if !invalid_msg_ids.is_empty() {
-        let _ = client
-            .pobox_ack_owner(sk_owner, group_id, &invalid_msg_ids)
-            .await;
+    for chunk in invalid_msg_ids.chunks(POBOX_MAX_ACK_BATCH) {
+        if let Err(err) = client.pobox_ack_owner(sk_owner, group_id, chunk).await {
+            tracing::warn!(
+                group_id = %group_id.to_hex(),
+                batch_len = chunk.len(),
+                %err,
+                "failed acknowledging invalid owner-lane PO Box envelopes"
+            );
+        }
     }
 
     Ok(OwnerRequestsBatch {

@@ -15,7 +15,7 @@ use hogman_dag::{
 use crate::registry_client::RegistryClient;
 use crate::state::{ClientStore, KeychainStore, canonical_share_scope_key};
 
-use super::hostd_config::refresh_hostd_config_pen_slug_binding;
+use super::hostd_config::refresh_hostd_config_pen_slug_binding_locked;
 use super::resolve::resolve_host_device_selector;
 use super::share_resolve::active_cert_grant_expiry_for_scope;
 use super::sync::{decrypt_latest_directory, sync_owner_log_or_local};
@@ -299,51 +299,69 @@ async fn publish_directory_with_state_inner(
         parse_and_validate_relays(&snapshot.allowed_relay_urls, false)?
     };
     let published_binding = snapshot.pen_slug_binding.clone();
-    let persisted = store.mutate_pen_atomic(&group_id, |updated_rec| {
-        if state.owner_epoch() > updated_rec.owner_epoch
-            || (state.owner_epoch() == updated_rec.owner_epoch
-                && state.head_seq() >= updated_rec.head_seq)
-        {
-            updated_rec.record_verified_authority_head(state);
-        }
-        updated_rec.owner_epoch = state.owner_epoch();
-        updated_rec.min_owner_epoch = updated_rec.min_owner_epoch.max(state.owner_epoch());
-        updated_rec.recovery_epoch = state.recovery_epoch();
-        updated_rec.gmk_epoch = state.gmk_epoch();
-        updated_rec.pk_owner = state.pk_owner();
-        updated_rec.pk_recovery = state.pk_recovery();
-        if let Some(ref b) = published_binding {
-            updated_rec.pen_slug_binding = Some(b.clone());
-        }
-        if explicit_relay_update {
-            updated_rec.owner_signed_relay_urls = owner_signed_relays.clone();
-            if !owner_signed_relays.is_empty() {
+    let (persisted, ()) = store.mutate_pen_with_log_if_current_and_locked_post_commit(
+        &group_id,
+        state,
+        |updated_rec| {
+            if state.owner_epoch() > updated_rec.owner_epoch
+                || (state.owner_epoch() == updated_rec.owner_epoch
+                    && state.head_seq() >= updated_rec.head_seq)
+            {
+                updated_rec.record_verified_authority_head(state);
+            }
+            updated_rec.owner_epoch = state.owner_epoch();
+            updated_rec.min_owner_epoch = updated_rec.min_owner_epoch.max(state.owner_epoch());
+            updated_rec.recovery_epoch = state.recovery_epoch();
+            updated_rec.gmk_epoch = state.gmk_epoch();
+            updated_rec.pk_owner = state.pk_owner();
+            updated_rec.pk_recovery = state.pk_recovery();
+            if let Some(ref b) = published_binding {
+                updated_rec.pen_slug_binding = Some(b.clone());
+            }
+            if explicit_relay_update {
+                updated_rec.owner_signed_relay_urls = owner_signed_relays.clone();
+                if !owner_signed_relays.is_empty() {
+                    updated_rec.allowed_relay_urls = owner_signed_relays;
+                }
+            } else if !owner_signed_relays.is_empty() {
+                updated_rec.owner_signed_relay_urls = owner_signed_relays.clone();
                 updated_rec.allowed_relay_urls = owner_signed_relays;
             }
-        } else if !owner_signed_relays.is_empty() {
-            updated_rec.owner_signed_relay_urls = owner_signed_relays.clone();
-            updated_rec.allowed_relay_urls = owner_signed_relays;
-        }
-        updated_rec.directory = Some(snapshot);
-        updated_rec.directory_seq = next_dir_seq;
-        updated_rec.reconcile_share_pins_with_state(state);
-        Ok(())
-    })?;
-    if let Some(ref binding) = published_binding {
-        if let Some(ref cfg_path) = persisted.hostd_config_path {
-            let _ = refresh_hostd_config_pen_slug_binding(cfg_path, &group_id, binding);
-        }
-        let default_hostd_cfg = store.root_dir().join("hostd.json");
-        if persisted.hostd_config_path.as_ref() != Some(&default_hostd_cfg) {
-            let _ = refresh_hostd_config_pen_slug_binding(&default_hostd_cfg, &group_id, binding);
-        }
-    }
+            updated_rec.directory = Some(snapshot);
+            updated_rec.directory_seq = next_dir_seq;
+            updated_rec.reconcile_share_pins_with_state(state);
+            Ok(())
+        },
+        |validated_rec, root_dir| {
+            if let Some(ref binding) = published_binding {
+                if let Some(ref cfg_path) = validated_rec.hostd_config_path
+                    && let Err(err) =
+                        refresh_hostd_config_pen_slug_binding_locked(cfg_path, &group_id, binding)
+                {
+                    tracing::warn!(
+                        group_id = %group_id.to_hex(),
+                        "failed refreshing pen_slug_binding in hostd config '{}': {err}",
+                        cfg_path.display()
+                    );
+                }
+                let default_hostd_cfg = root_dir.join("hostd.json");
+                if validated_rec.hostd_config_path.as_ref() != Some(&default_hostd_cfg)
+                    && let Err(err) = refresh_hostd_config_pen_slug_binding_locked(
+                        &default_hostd_cfg,
+                        &group_id,
+                        binding,
+                    )
+                {
+                    tracing::warn!(
+                        group_id = %group_id.to_hex(),
+                        "failed refreshing pen_slug_binding in default hostd.json: {err}"
+                    );
+                }
+            }
+            Ok(())
+        },
+    )?;
     let pen_slug = persisted.pen_slug;
-    if state.owner_epoch() > persisted.owner_epoch
-        || (state.owner_epoch() == persisted.owner_epoch && state.head_seq() >= persisted.head_seq)
-    {
-        store.save_pen_authority_log(state)?;
-    }
 
     Ok(PublishDirectoryOutcome {
         group_id,

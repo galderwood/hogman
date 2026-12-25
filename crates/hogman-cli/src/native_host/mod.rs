@@ -40,6 +40,8 @@ pub use protocol::{
 };
 #[cfg(windows)]
 pub use transport::NamedPipeSnapshotSource;
+#[cfg(unix)]
+pub(crate) use transport::bind_hardened_unix_listener;
 pub use transport::{MAX_DAEMON_IPC_BYTES, validate_windows_pipe_name};
 #[cfg(unix)]
 pub use transport::{

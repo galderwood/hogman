@@ -388,7 +388,7 @@ pub enum Commands {
         offline: bool,
     },
 
-    /// Publish a local web/folder/game share (`hogman share <name> <target>`) or list shares (`hogman share list`).
+    /// Publish a local web/folder/game share (`hogman share <name> <target>`), list shares (`hogman share list`), or assign a share slug (`hogman share assign`).
     Share(ShareArgs),
 
     /// Remove a local host share from `shares.json`, publish updated `SignedHostShares`, and `SIGHUP` `hogman-hostd`.
@@ -707,7 +707,7 @@ pub enum MemberCommand {
     },
 }
 
-/// Arguments for `hogman share <name> <target>` OR `hogman share list`.
+/// Arguments for `hogman share <name> <target>`, `hogman share list`, or `hogman share assign`.
 #[derive(Debug, Args)]
 #[command(args_conflicts_with_subcommands = true)]
 pub struct ShareArgs {
@@ -924,7 +924,7 @@ pub enum ShareCommand {
         /// Pen slug.
         #[arg(long)]
         pen: String,
-        /// Share slug (`1..=20` lowercase RFC 1123 chars, no `--`).
+        /// Share slug (`3..=20` lowercase RFC 1123 chars, no `--`).
         #[arg(long)]
         share: String,
         /// Active host device Ed25519 public key (64 hex chars).
@@ -952,6 +952,28 @@ pub enum ShareCommand {
         share: String,
         /// Persist updated directory locally without PUTting to `hogman-registry`.
         #[arg(long)]
+        offline: bool,
+    },
+
+    /// Assign (or reassign) a share slug to an active server via an Owner-signed directory snapshot.
+    Assign {
+        /// Share slug (`3..=20` lowercase RFC 1123 chars, no `--`).
+        slug: String,
+
+        /// Target active server (`is_host=true`): device name, unambiguous member handle, hex pubkey prefix, or 64-hex pubkey.
+        #[arg(long)]
+        device: String,
+
+        /// Pen target (`<pen>` or 64-hex `GroupID`; defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
+        pen: Option<String>,
+
+        /// Optional human-readable display name (defaults to existing display name or `<slug>`).
+        #[arg(long)]
+        display_name: Option<String>,
+
+        /// Persist updated Owner-signed directory locally without PUTting to `hogman-registry`.
+        #[arg(long, hide = true)]
         offline: bool,
     },
 

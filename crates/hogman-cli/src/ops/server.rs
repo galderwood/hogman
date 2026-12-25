@@ -565,6 +565,7 @@ pub async fn server_disable(
             updated_rec.directory_seq = hydrated_dir_seq;
         }
         updated_rec.remove_auto_renew_for_host(&target_pubkey);
+        updated_rec.reconcile_share_pins_with_state(&state);
         Ok(())
     })?;
     store.save_pen_authority_log(&state)?;

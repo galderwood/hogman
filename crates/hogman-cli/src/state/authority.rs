@@ -406,6 +406,14 @@ fn apply_verified_state_progress_to_record(
         rec.pk_recovery = state.pk_recovery();
         dirty = true;
     }
+    if matches!(rec.status, super::PenLifecycleStatus::Active) {
+        let prev_pinned = rec.pinned_share_hosts.clone();
+        let prev_orphaned = rec.orphaned_share_slugs.clone();
+        rec.reconcile_share_pins_with_state(state);
+        if rec.pinned_share_hosts != prev_pinned || rec.orphaned_share_slugs != prev_orphaned {
+            dirty = true;
+        }
+    }
     dirty
 }
 

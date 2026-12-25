@@ -705,6 +705,7 @@ pub async fn execute_recover_rotate_owner(
         // the clean recovery directory snapshot.
         updated_rec.owner_signed_relay_urls.clear();
         updated_rec.reset_host_shares_for_new_epoch();
+        updated_rec.reconcile_share_pins_with_state(&state);
         updated_rec.prune_auto_renew_against_state(&state);
         Ok(())
     })?;

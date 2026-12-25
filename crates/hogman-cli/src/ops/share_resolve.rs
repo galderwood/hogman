@@ -188,6 +188,7 @@ pub fn resolve_effective_pen_shares(
             let scope_key = canonical_share_scope_key(&entry.slug);
             if owner_claimed_keys.contains(&scope_key)
                 || rec.pinned_share_hosts.contains_key(&scope_key)
+                || rec.orphaned_share_slugs.contains(&scope_key)
             {
                 continue;
             }
@@ -218,7 +219,9 @@ pub fn resolve_effective_pen_shares(
                 continue;
             }
             let scope_key = canonical_share_scope_key(&entry.slug);
-            if owner_claimed_keys.contains(&scope_key) {
+            if owner_claimed_keys.contains(&scope_key)
+                || rec.orphaned_share_slugs.contains(&scope_key)
+            {
                 continue;
             }
 
@@ -354,26 +357,17 @@ pub fn apply_fetched_host_shares_and_pins(
     // Prune local auto-renew records if grant was revoked, host demoted, or pen frozen.
     updated_rec.prune_auto_renew_against_state(state);
 
-    // Update anti-hijack share pins (#4395):
-    // 1. Owner DirectorySnapshot share entries ALWAYS take precedence and update the pin.
-    if let Some(ref dir) = updated_rec.directory {
-        for (share_key, def) in &dir.shares {
-            let Ok(label) = ShareLabel::new(&def.share_slug, &updated_rec.pen_slug) else {
-                continue;
-            };
-            if share_key.as_str() != label.as_label().as_str() {
-                continue;
-            }
-            let scope_key = canonical_share_scope_key(&def.share_slug);
-            updated_rec
-                .pinned_share_hosts
-                .insert(scope_key, def.host_pubkey);
-        }
-    }
+    // Update anti-hijack share pins (#4395, I-155):
+    // Step A: Move pins pointing to revoked/inactive hosts into `orphaned_share_slugs` (keeping
+    //         pins for still-active hosts, including across GMK rotations).
+    // Step B: Owner-signed DirectorySnapshot.shares entries take precedence: active-host bindings
+    //         update `pinned_share_hosts` and clear `orphaned_share_slugs`.
+    updated_rec.reconcile_share_pins_with_state(state);
 
-    // 2. For unpinned shares discovered from SignedHostShares, pin to the authorized active host
-    //    (holding an active non-expired Layer-0 CertGrant) with lowest Layer-0 AddDevice seq.
-    //    NEVER transfer an existing pin when a host drops a slug or loses its grant!
+    // Step C: For truly unpinned and non-orphaned shares discovered from SignedHostShares, pin to
+    //         the authorized active host (holding an active non-expired Layer-0 CertGrant) with
+    //         lowest Layer-0 AddDevice seq. NEVER transfer an existing pin when a host drops a
+    //         slug or loses its grant, and NEVER TOFU-pin an orphaned slug!
     let mut unpinned_advertisers: BTreeMap<String, Vec<Ed25519PublicKey>> = BTreeMap::new();
     for (&host_pk, entries) in &updated_rec.cached_host_shares {
         if !state.is_host_active(&host_pk) {
@@ -384,7 +378,9 @@ pub fn apply_fetched_host_shares_and_pins(
                 continue;
             }
             let scope_key = canonical_share_scope_key(&entry.slug);
-            if updated_rec.pinned_share_hosts.contains_key(&scope_key) {
+            if updated_rec.pinned_share_hosts.contains_key(&scope_key)
+                || updated_rec.orphaned_share_slugs.contains(&scope_key)
+            {
                 continue;
             }
             if active_cert_grant_expiry_for_scope(state, &host_pk, now_unix).is_none() {
@@ -417,6 +413,7 @@ pub fn update_share_host_pin(
     store.mutate_pen_atomic(group_id, |rec| {
         rec.pinned_share_hosts
             .insert(scope_key.to_owned(), new_host_pubkey);
+        rec.orphaned_share_slugs.remove(scope_key);
         Ok(())
     })?;
     Ok(())
@@ -486,4 +483,386 @@ pub fn resolve_game_share(
         game_proto,
         default_port: route.default_port,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hogman_dag::{
+        AddDeviceOp, DirectorySnapshot, Ed25519SecretKey, EntryHash, GeneratedRecoveryBundle,
+        GenesisOp, GrantId, HostShareEntry, HostSharesPayload, HybridKemKeyPair, IssueCertGrantOp,
+        RevokeDeviceOp, ShareDefinition, SigAlg, UnsignedLogEntry, WrapAlg, compute_key_commit,
+        encrypt_and_sign_host_shares, encrypt_directory, sign_acme_root_grant, sign_device_pop,
+        sign_genesis_freshness_attestation, wrap_gmk,
+    };
+    use url::Url;
+
+    struct ShareResolveFixture {
+        group_id: GroupId,
+        sk_owner: Ed25519SecretKey,
+        pk_recovery: Ed25519PublicKey,
+        ek_recovery: hogman_dag::HybridKemPublicKey,
+        host_a_sk: Ed25519SecretKey,
+        host_b_sk: Ed25519SecretKey,
+        host_c_sk: Ed25519SecretKey,
+        gmk: Gmk,
+        state: AuthorityState,
+        rec: PenClientRecord,
+        now: i64,
+    }
+
+    impl ShareResolveFixture {
+        fn setup() -> Self {
+            let now = unix_now_secs();
+            let sk_owner = Ed25519SecretKey::generate().unwrap();
+            let (group_id, rb) = GeneratedRecoveryBundle::generate_for_genesis(
+                &sk_owner.public_key(),
+                WrapAlg::X25519MlKem768,
+            )
+            .unwrap();
+            let host_a_sk = Ed25519SecretKey::generate().unwrap();
+            let host_a_kem = HybridKemKeyPair::generate().unwrap();
+            let host_a_ek = host_a_kem.public_key().unwrap();
+            let gmk = Gmk::generate().unwrap();
+            let dir = DirectorySnapshot {
+                pen_name: "Test Pen".to_owned(),
+                pen_slug: "testpen".to_owned(),
+                ..Default::default()
+            };
+            let genesis = UnsignedLogEntry {
+                protocol_version: hogman_dag::PROTOCOL_VERSION,
+                group_id,
+                seq: 1,
+                prev_hash: EntryHash::ZERO,
+                owner_epoch: 1,
+                recovery_epoch: 1,
+                author: sk_owner.public_key(),
+                co_signer: None,
+                sig_alg: SigAlg::Ed25519,
+                wrap_alg: Some(WrapAlg::X25519MlKem768),
+                op: LogOp::Genesis(Box::new(GenesisOp {
+                    pk_owner: sk_owner.public_key(),
+                    owner_key_alg: SigAlg::Ed25519,
+                    pk_recovery: rb.pk_recovery,
+                    recovery_key_alg: SigAlg::Ed25519,
+                    ek_recovery: rb.ek_recovery.clone(),
+                    enc_dk_recovery: rb.enc_dk_recovery,
+                    initial_device_pubkey: host_a_sk.public_key(),
+                    initial_device_key_alg: SigAlg::Ed25519,
+                    initial_device_ek: host_a_ek.clone(),
+                    initial_device_pop: sign_device_pop(&host_a_sk, &group_id, &host_a_ek).unwrap(),
+                    initial_device_is_host: true,
+                    initial_device_wrap: wrap_gmk(
+                        &gmk,
+                        &host_a_ek,
+                        &group_id,
+                        1,
+                        1,
+                        &host_a_sk.public_key(),
+                    )
+                    .unwrap(),
+                    recovery_wrap: wrap_gmk(
+                        &gmk,
+                        &rb.ek_recovery,
+                        &group_id,
+                        1,
+                        1,
+                        &rb.pk_recovery,
+                    )
+                    .unwrap(),
+                    key_commit: compute_key_commit(&group_id, 1, 1, &gmk),
+                    directory: encrypt_directory(
+                        &gmk,
+                        &group_id,
+                        1,
+                        1,
+                        1,
+                        &sk_owner.public_key(),
+                        &dir,
+                    )
+                    .unwrap(),
+                    min_sig_alg: SigAlg::Ed25519,
+                    min_wrap_alg: WrapAlg::X25519MlKem768,
+                    freshness_attestation: sign_genesis_freshness_attestation(
+                        &rb.sk_recovery,
+                        group_id,
+                        now - 60,
+                    )
+                    .unwrap(),
+                    owner_ek_hash: None,
+                })),
+            }
+            .sign(&sk_owner)
+            .unwrap();
+            let mut state = AuthorityState::from_genesis(genesis).unwrap();
+
+            let host_b_sk = Ed25519SecretKey::generate().unwrap();
+            let host_c_sk = Ed25519SecretKey::generate().unwrap();
+            for host_sk in [&host_b_sk, &host_c_sk] {
+                let kem = HybridKemKeyPair::generate().unwrap();
+                let ek = kem.public_key().unwrap();
+                let add = UnsignedLogEntry {
+                    protocol_version: hogman_dag::PROTOCOL_VERSION,
+                    group_id,
+                    seq: state.head_seq() + 1,
+                    prev_hash: state.head_hash(),
+                    owner_epoch: 1,
+                    recovery_epoch: 1,
+                    author: sk_owner.public_key(),
+                    co_signer: None,
+                    sig_alg: SigAlg::Ed25519,
+                    wrap_alg: Some(WrapAlg::X25519MlKem768),
+                    op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                        device_pubkey: host_sk.public_key(),
+                        device_key_alg: SigAlg::Ed25519,
+                        device_ek: ek.clone(),
+                        device_pop: sign_device_pop(host_sk, &group_id, &ek).unwrap(),
+                        is_host: true,
+                        device_wrap: wrap_gmk(&gmk, &ek, &group_id, 1, 1, &host_sk.public_key())
+                            .unwrap(),
+                    })),
+                }
+                .sign(&sk_owner)
+                .unwrap();
+                state.apply_entry(add, None).unwrap();
+            }
+
+            // Issue active 90-day CertGrants to Host A, Host B, and Host C.
+            for host_sk in [&host_a_sk, &host_b_sk, &host_c_sk] {
+                let grant_id = GrantId::generate().unwrap();
+                let exp = now + 90 * 86_400;
+                let grant = UnsignedLogEntry {
+                    protocol_version: hogman_dag::PROTOCOL_VERSION,
+                    group_id,
+                    seq: state.head_seq() + 1,
+                    prev_hash: state.head_hash(),
+                    owner_epoch: 1,
+                    recovery_epoch: 1,
+                    author: sk_owner.public_key(),
+                    co_signer: None,
+                    sig_alg: SigAlg::Ed25519,
+                    wrap_alg: None,
+                    op: LogOp::IssueCertGrant(IssueCertGrantOp {
+                        grant_id,
+                        host_pubkey: host_sk.public_key(),
+                        expires_at_unix: exp,
+                        ns1_grant_sig: sign_acme_root_grant(
+                            &sk_owner,
+                            &group_id,
+                            1,
+                            &grant_id,
+                            &host_sk.public_key(),
+                            exp,
+                        ),
+                    }),
+                }
+                .sign(&sk_owner)
+                .unwrap();
+                state.apply_entry(grant, None).unwrap();
+            }
+
+            let rec = PenClientRecord::new_active(
+                group_id,
+                state.genesis_hash(),
+                "testpen".to_owned(),
+                "pens.example".to_owned(),
+                host_c_sk.public_key(),
+                sk_owner.public_key(),
+                rb.pk_recovery,
+                1,
+                1,
+                1,
+                state.head_seq(),
+                state.head_hash(),
+                Url::parse("https://registry.example").unwrap(),
+                Vec::new(),
+                Some(dir),
+            );
+
+            Self {
+                group_id,
+                sk_owner,
+                pk_recovery: rb.pk_recovery,
+                ek_recovery: rb.ek_recovery,
+                host_a_sk,
+                host_b_sk,
+                host_c_sk,
+                gmk,
+                state,
+                rec,
+                now,
+            }
+        }
+
+        fn revoke_device(&mut self, target: Ed25519PublicKey) {
+            let next_gmk = Gmk::generate().unwrap();
+            let next_gmk_epoch = self.state.gmk_epoch() + 1;
+            let next_seq = self.state.head_seq() + 1;
+            let dir = self.rec.directory.clone().unwrap_or_default();
+            let revoke = UnsignedLogEntry {
+                protocol_version: hogman_dag::PROTOCOL_VERSION,
+                group_id: self.group_id,
+                seq: next_seq,
+                prev_hash: self.state.head_hash(),
+                owner_epoch: self.state.owner_epoch(),
+                recovery_epoch: self.state.recovery_epoch(),
+                author: self.sk_owner.public_key(),
+                co_signer: None,
+                sig_alg: SigAlg::Ed25519,
+                wrap_alg: Some(WrapAlg::X25519MlKem768),
+                op: LogOp::RevokeDevice(Box::new(RevokeDeviceOp {
+                    device_pubkey: target,
+                    additional_device_pubkeys: BTreeSet::new(),
+                    gmk_epoch: next_gmk_epoch,
+                    key_commit: compute_key_commit(
+                        &self.group_id,
+                        self.state.owner_epoch(),
+                        next_gmk_epoch,
+                        &next_gmk,
+                    ),
+                    recovery_wrap: wrap_gmk(
+                        &next_gmk,
+                        &self.ek_recovery,
+                        &self.group_id,
+                        self.state.owner_epoch(),
+                        next_gmk_epoch,
+                        &self.pk_recovery,
+                    )
+                    .unwrap(),
+                    directory: encrypt_directory(
+                        &next_gmk,
+                        &self.group_id,
+                        self.state.owner_epoch(),
+                        next_gmk_epoch,
+                        next_seq,
+                        &self.sk_owner.public_key(),
+                        &dir,
+                    )
+                    .unwrap(),
+                })),
+            }
+            .sign(&self.sk_owner)
+            .unwrap();
+            self.state.apply_entry(revoke, None).unwrap();
+            self.gmk = next_gmk;
+        }
+
+        fn signed_host_share(
+            &self,
+            host_sk: &Ed25519SecretKey,
+            slug: &str,
+            seq: u64,
+        ) -> SignedHostShares {
+            encrypt_and_sign_host_shares(
+                &self.gmk,
+                host_sk,
+                &HostSharesPayload {
+                    group_id: self.group_id,
+                    host_pubkey: host_sk.public_key(),
+                    gmk_epoch: self.state.gmk_epoch(),
+                    shares_seq: seq,
+                    shares: vec![HostShareEntry {
+                        slug: slug.to_owned(),
+                        kind: HostShareKind::Web,
+                        display_name: Some(slug.to_owned()),
+                        game_proto: None,
+                        default_port: None,
+                    }],
+                },
+            )
+            .unwrap()
+        }
+    }
+
+    #[test]
+    fn revoked_host_pin_orphans_and_blocks_tofu_until_owner_directory_assigns() {
+        let mut fx = ShareResolveFixture::setup();
+        let host_a_pk = fx.host_a_sk.public_key();
+        let host_b_pk = fx.host_b_sk.public_key();
+        let host_c_pk = fx.host_c_sk.public_key();
+
+        // Host A advertises `plex`, Host B advertises `wiki`.
+        let sa = fx.signed_host_share(&fx.host_a_sk, "plex", 1);
+        let sb = fx.signed_host_share(&fx.host_b_sk, "wiki", 1);
+        apply_fetched_host_shares_and_pins(
+            &fx.state,
+            1,
+            1,
+            &mut fx.rec,
+            &fx.gmk,
+            vec![sa, sb],
+            fx.now,
+        )
+        .unwrap();
+        assert_eq!(fx.rec.pinned_share_hosts.get("plex"), Some(&host_a_pk));
+        assert_eq!(fx.rec.pinned_share_hosts.get("wiki"), Some(&host_b_pk));
+        assert!(fx.rec.orphaned_share_slugs.is_empty());
+
+        // Revoke Host A (GMK rotates 1 -> 2); Host B now advertises BOTH `plex` and `wiki`.
+        fx.revoke_device(host_a_pk);
+        let sb_plex = fx.signed_host_share(&fx.host_b_sk, "plex", 1);
+        let sc_wiki = fx.signed_host_share(&fx.host_c_sk, "wiki", 1);
+        apply_fetched_host_shares_and_pins(
+            &fx.state,
+            1,
+            1,
+            &mut fx.rec,
+            &fx.gmk,
+            vec![sb_plex, sc_wiki],
+            fx.now,
+        )
+        .unwrap();
+
+        // `plex` MUST be orphaned and unpinned (NOT hijacked by Host B);
+        // `wiki` pin to still-active Host B MUST survive GMK rotation (NOT hijacked by Host C)!
+        assert!(fx.rec.orphaned_share_slugs.contains("plex"));
+        assert!(!fx.rec.pinned_share_hosts.contains_key("plex"));
+        assert_eq!(fx.rec.pinned_share_hosts.get("wiki"), Some(&host_b_pk));
+        assert!(!fx.rec.orphaned_share_slugs.contains("wiki"));
+
+        let routes = resolve_effective_pen_shares(&fx.state, &fx.rec, fx.now);
+        assert!(
+            routes.iter().all(|r| r.share_slug != "plex"),
+            "orphaned slug must remain unresolved even while Host B advertises it"
+        );
+        assert!(
+            routes.iter().all(|r| r.share_slug != "wiki"),
+            "Host C must not hijack Host B's still-pinned wiki after GMK rotation"
+        );
+
+        // Owner DirectorySnapshot assigns `plex` -> Host B; Host C also advertises `plex`.
+        let label = ShareLabel::new("plex", "testpen").unwrap();
+        fx.rec.directory.as_mut().unwrap().shares.insert(
+            label.as_label(),
+            ShareDefinition {
+                share_slug: "plex".to_owned(),
+                display_name: "Plex".to_owned(),
+                host_pubkey: host_b_pk,
+                grant_id: None,
+            },
+        );
+        let sb_plex2 = fx.signed_host_share(&fx.host_b_sk, "plex", 2);
+        let sc_plex = fx.signed_host_share(&fx.host_c_sk, "plex", 2);
+        apply_fetched_host_shares_and_pins(
+            &fx.state,
+            1,
+            2,
+            &mut fx.rec,
+            &fx.gmk,
+            vec![sb_plex2, sc_plex],
+            fx.now,
+        )
+        .unwrap();
+
+        assert!(!fx.rec.orphaned_share_slugs.contains("plex"));
+        assert_eq!(fx.rec.pinned_share_hosts.get("plex"), Some(&host_b_pk));
+        let routes_after = resolve_effective_pen_shares(&fx.state, &fx.rec, fx.now);
+        let plex_route = routes_after
+            .iter()
+            .find(|r| r.share_slug == "plex")
+            .expect("Owner-assigned plex must resolve to Host B");
+        assert_eq!(plex_route.host_pubkey, host_b_pk);
+        assert!(plex_route.from_owner_directory);
+        assert_ne!(plex_route.host_pubkey, host_c_pk);
+    }
 }

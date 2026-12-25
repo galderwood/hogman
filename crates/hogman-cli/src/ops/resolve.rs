@@ -335,3 +335,212 @@ pub fn active_devices_for_handle(
     out.sort_by_key(|(pk, _)| *pk);
     out
 }
+
+fn format_candidate_list(cands: &[ResolvedDeviceCandidate]) -> String {
+    cands
+        .iter()
+        .map(|c| {
+            format!(
+                "{} ({}, {}, {})",
+                c.handle.as_deref().unwrap_or("unknown"),
+                c.device_name.as_deref().unwrap_or("unknown"),
+                c.role_label(),
+                c.fingerprint
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Resolves `--device <device-name|handle|hex-prefix|64-hex-pubkey>` strictly to one verified
+/// active Layer-0 server (`state.is_host_active`), failing closed with a clear message on
+/// ambiguity, non-host devices, or revoked/unknown devices.
+pub fn resolve_host_device_selector(
+    state: &AuthorityState,
+    dir: &DirectorySnapshot,
+    query: &str,
+) -> anyhow::Result<ResolvedDeviceCandidate> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        bail!("device selector must not be empty");
+    }
+
+    // 1. Exact 64-hex Ed25519PublicKey.
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let pk = Ed25519PublicKey::from_hex(&trimmed.to_ascii_lowercase())?;
+        pk.validate()?;
+        if state.revoked_pubkeys().contains(&pk) {
+            bail!(
+                "device {} has been revoked in this pen; target must be an active server (is_host=true)",
+                pk.to_hex()
+            );
+        }
+        if !state.active_devices().contains_key(&pk) {
+            bail!("device {} is not an active device in this pen", pk.to_hex());
+        }
+        if !state.is_host_active(&pk) {
+            bail!(
+                "device {} is not an active server (is_host=true) in this pen",
+                pk.to_hex()
+            );
+        }
+        return Ok(build_candidate(state, dir, pk).expect("active host device present"));
+    }
+
+    // Collect Layer-0-verified active devices (never accepting stale directory-only entries).
+    let mut all_active: Vec<ResolvedDeviceCandidate> = state
+        .active_devices()
+        .keys()
+        .copied()
+        .filter_map(|pk| build_candidate(state, dir, pk))
+        .collect();
+    all_active.sort_by_key(|a| a.device_pubkey);
+
+    let active_hosts: Vec<ResolvedDeviceCandidate> =
+        all_active.iter().filter(|c| c.is_host).cloned().collect();
+
+    // 2. Exact normalized member handle match (succeeds iff unambiguous single active host).
+    if let Ok(norm_q) = normalize_member_handle(trimmed) {
+        let matching_all: Vec<&ResolvedDeviceCandidate> = all_active
+            .iter()
+            .filter(|c| {
+                c.handle
+                    .as_deref()
+                    .and_then(|h| normalize_member_handle(h).ok())
+                    .is_some_and(|h| h == norm_q)
+            })
+            .collect();
+        if !matching_all.is_empty() {
+            let mut host_matches: Vec<ResolvedDeviceCandidate> = active_hosts
+                .iter()
+                .filter(|c| {
+                    c.handle
+                        .as_deref()
+                        .and_then(|h| normalize_member_handle(h).ok())
+                        .is_some_and(|h| h == norm_q)
+                })
+                .cloned()
+                .collect();
+            match host_matches.len() {
+                1 => return Ok(host_matches.remove(0)),
+                0 => {
+                    bail!(
+                        "handle '{norm_q}' has no active server (is_host=true) devices in this pen"
+                    );
+                }
+                n => {
+                    bail!(
+                        "handle '{norm_q}' is ambiguous ({n} active servers: {}); specify a unique device name or pubkey",
+                        format_candidate_list(&host_matches)
+                    );
+                }
+            }
+        }
+    }
+
+    // 3. Exact case-insensitive `device_name` match across active hosts.
+    let mut name_host_matches: Vec<ResolvedDeviceCandidate> = active_hosts
+        .iter()
+        .filter(|c| {
+            c.device_name
+                .as_deref()
+                .is_some_and(|n| n.eq_ignore_ascii_case(trimmed))
+        })
+        .cloned()
+        .collect();
+    match name_host_matches.len() {
+        1 => return Ok(name_host_matches.remove(0)),
+        n if n > 1 => {
+            bail!(
+                "device name '{trimmed}' is ambiguous ({n} active servers: {}); specify a unique pubkey prefix or full 64-hex pubkey",
+                format_candidate_list(&name_host_matches)
+            );
+        }
+        _ => {}
+    }
+
+    let non_host_name_matches: Vec<ResolvedDeviceCandidate> = all_active
+        .iter()
+        .filter(|c| {
+            !c.is_host
+                && c.device_name
+                    .as_deref()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(trimmed))
+        })
+        .cloned()
+        .collect();
+    if !non_host_name_matches.is_empty() {
+        bail!(
+            "device '{trimmed}' is not an active server (is_host=true) in this pen ({})",
+            format_candidate_list(&non_host_name_matches)
+        );
+    }
+
+    // 4. Short/hex pubkey prefix or dash-separated fingerprint prefix (4..64 hex chars).
+    if !trimmed.starts_with('-')
+        && !trimmed.ends_with('-')
+        && !trimmed.contains("--")
+        && trimmed.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
+    {
+        let hex_prefix: String = trimmed
+            .chars()
+            .filter(|&c| c != '-')
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        if hex_prefix.len() >= 4 && hex_prefix.len() < 64 {
+            let mut prefix_host_matches: Vec<ResolvedDeviceCandidate> = active_hosts
+                .iter()
+                .filter(|c| c.device_pubkey.to_hex().starts_with(&hex_prefix))
+                .cloned()
+                .collect();
+            match prefix_host_matches.len() {
+                1 => return Ok(prefix_host_matches.remove(0)),
+                n if n > 1 => {
+                    bail!(
+                        "device pubkey prefix '{trimmed}' is ambiguous ({n} active servers: {}); specify a longer prefix or full 64-hex pubkey",
+                        format_candidate_list(&prefix_host_matches)
+                    );
+                }
+                _ => {
+                    let non_host_prefix_matches: Vec<ResolvedDeviceCandidate> = all_active
+                        .iter()
+                        .filter(|c| !c.is_host && c.device_pubkey.to_hex().starts_with(&hex_prefix))
+                        .cloned()
+                        .collect();
+                    if !non_host_prefix_matches.is_empty() {
+                        bail!(
+                            "device pubkey prefix '{trimmed}' matches non-server device(s) ({}); target must be an active server (is_host=true)",
+                            format_candidate_list(&non_host_prefix_matches)
+                        );
+                    }
+                    if state
+                        .revoked_pubkeys()
+                        .iter()
+                        .any(|pk| pk.to_hex().starts_with(&hex_prefix))
+                    {
+                        bail!(
+                            "device pubkey prefix '{trimmed}' matches a revoked device; target must be an active server (is_host=true)"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // Surface an explicit revoked diagnostic if stale directory metadata still references it.
+    let revoked_dir_match = dir.members.iter().any(|(pk, profile)| {
+        state.revoked_pubkeys().contains(pk)
+            && (profile.device_name.eq_ignore_ascii_case(trimmed)
+                || normalize_member_handle(trimmed)
+                    .ok()
+                    .zip(normalize_member_handle(&profile.handle).ok())
+                    .is_some_and(|(a, b)| a == b))
+    });
+    if revoked_dir_match {
+        bail!(
+            "device '{trimmed}' matches a revoked device; target must be an active server (is_host=true)"
+        );
+    }
+
+    bail!("no active server (is_host=true) matching '{trimmed}' found in pen directory")
+}

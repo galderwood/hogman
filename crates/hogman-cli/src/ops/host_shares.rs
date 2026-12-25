@@ -375,7 +375,10 @@ async fn sign_save_upload_and_signal(
                 .cached_host_shares
                 .insert(device_pubkey, entries);
         }
-        if let Some(scope_key) = pin_scope_key {
+        updated_rec.reconcile_share_pins_with_state(state);
+        if let Some(scope_key) = pin_scope_key
+            && !updated_rec.orphaned_share_slugs.contains(&scope_key)
+        {
             updated_rec
                 .pinned_share_hosts
                 .entry(scope_key)

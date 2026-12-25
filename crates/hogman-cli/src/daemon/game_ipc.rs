@@ -477,6 +477,7 @@ async fn send_error_and_drain<R: AsyncReadExt + Unpin, W: AsyncWrite + Unpin>(
     reader: &mut R,
     message: &str,
 ) {
+    const MAX_ERROR_DRAIN_BYTES: usize = 8 * 1024;
     let _ = write_json_line(
         writer,
         &GameConnectIpcResponse::err(message),
@@ -484,10 +485,20 @@ async fn send_error_and_drain<R: AsyncReadExt + Unpin, W: AsyncWrite + Unpin>(
     )
     .await;
     let _ = writer.shutdown().await;
-    // Brief read-side drain after half-closing write side so macOS peers do not race
-    // server socket teardown while reading the error response or calling `peer_cred()`.
-    let mut drain = [0u8; 1];
-    let _ = tokio::time::timeout(Duration::from_millis(250), reader.read(&mut drain)).await;
+    // Brief bounded read-side drain after half-closing the write side so macOS peers do not
+    // race `peer_cred()` and Linux peers do not hit `ECONNRESET` from close-with-unread-bytes
+    // before reading the JSON error line.
+    let _ = tokio::time::timeout(Duration::from_millis(250), async {
+        let mut drained: usize = 0;
+        let mut buf = [0u8; 512];
+        while drained < MAX_ERROR_DRAIN_BYTES {
+            match reader.read(&mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => drained = drained.saturating_add(n),
+            }
+        }
+    })
+    .await;
 }
 
 /// Pre-bound owner-only `0600` Unix listener for `game.sock`, automatically unlinking the
@@ -729,13 +740,7 @@ async fn handle_game_ipc_connection(
                     let msg = format!(
                         "game IPC request exceeds maximum size ({MAX_GAME_IPC_REQUEST_BYTES} bytes)"
                     );
-                    let _ = write_json_line(
-                        &mut write_half,
-                        &GameConnectIpcResponse::err(msg),
-                        Duration::from_secs(1),
-                    )
-                    .await;
-                    let _ = write_half.shutdown().await;
+                    send_error_and_drain(&mut write_half, &mut reader, &msg).await;
                     return;
                 }
                 Err(ReadLineError::Timeout) => {

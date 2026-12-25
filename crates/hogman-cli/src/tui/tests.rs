@@ -4471,6 +4471,9 @@ async fn vt100_pobox_reknock_after_decline_same_device_appears_and_approves() {
         .unwrap(),
         DoorKnockResolution::Declined
     );
+    // Drain any pre-Decline duplicate poll events queued before resolve_knock acquired
+    // poll_resolve_lock, then clear id1 from local UI state before the re-knock.
+    drain_door_events_at(&mut state, &mut door, Instant::now());
     state.remove_resolved_request("farm", Some(&door_hex), &id1);
     assert!(
         fx.mock

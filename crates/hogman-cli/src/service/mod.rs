@@ -35,13 +35,17 @@ use hogman_dag::GroupId;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
+/// Error returned whenever a caller attempts to install, start, or restart the retired
+/// per-user `ServiceKind::Hostd` service (unified into `hogman daemon`).
+pub const UNIFIED_HOSTD_SERVICE_ERROR: &str = "per-user `hogman-hostd` has been unified into `hogman daemon`; run `hogman service install` (for dedicated sealed servers, use `hogman hostd serve --config <path>`)";
+
 /// Managed Hogman V2 per-user background service kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ServiceKind {
-    /// Desktop client daemon (`hogman daemon`).
+    /// Unified desktop client and embedded hosting daemon (`hogman daemon`).
     Daemon,
-    /// Host share daemon (`hogman-hostd serve`).
+    /// Legacy per-user host daemon unit (status, stop, uninstall, and retirement only).
     Hostd,
 }
 
@@ -66,7 +70,7 @@ impl ServiceKind {
     pub const fn foreground_command(self) -> &'static str {
         match self {
             Self::Daemon => "hogman daemon",
-            Self::Hostd => "hogman-hostd serve",
+            Self::Hostd => "hogman hostd serve",
         }
     }
 }
@@ -407,9 +411,6 @@ impl ServiceEnv {
 pub struct ServiceInstallRequest {
     pub kind: ServiceKind,
     pub binary_path: PathBuf,
-    /// Optional explicit `hostd.json` path when installing [`ServiceKind::Hostd`].
-    /// Defaults to `<state_dir>/hostd.json`.
-    pub hostd_config: Option<PathBuf>,
 }
 
 /// Structured outcome returned by [`install_service`].
@@ -1143,69 +1144,32 @@ pub(crate) fn build_service_program_args(
     req: &ServiceInstallRequest,
     verified_binary: &Path,
 ) -> anyhow::Result<Vec<String>> {
+    if req.kind == ServiceKind::Hostd {
+        bail!("{UNIFIED_HOSTD_SERVICE_ERROR}");
+    }
     let clean_bin = strip_windows_verbatim_prefix(verified_binary);
     let bin_str = path_to_safe_utf8("service binary", &clean_bin)?.to_owned();
-    let mut argv = vec![bin_str];
-    match req.kind {
-        ServiceKind::Daemon => {
-            let abs_state = resolve_clean_absolute_path(&env.state_dir)?;
-            let state_str = path_to_safe_utf8("state_dir", &abs_state)?.to_owned();
-            argv.push("--state-dir".to_owned());
-            argv.push(state_str);
-            argv.push("daemon".to_owned());
-        }
-        ServiceKind::Hostd => {
-            let cfg_raw = req
-                .hostd_config
-                .clone()
-                .unwrap_or_else(|| env.state_dir.join("hostd.json"));
-            let abs_cfg = resolve_clean_absolute_path(&cfg_raw)?;
-            let cfg_str = path_to_safe_utf8("hostd config", &abs_cfg)?.to_owned();
-            argv.push("serve".to_owned());
-            argv.push("--config".to_owned());
-            argv.push(cfg_str);
-        }
-    }
-    Ok(argv)
-}
-
-/// Locates a sibling `hogman-hostd` (or `hogman-hostd.exe` on Windows) next to the running
-/// `hogman` executable.
-pub fn find_sibling_hostd_binary() -> Option<PathBuf> {
-    let current = std::env::current_exe().ok()?;
-    let dir = current.parent()?;
-    #[cfg(windows)]
-    let name = "hogman-hostd.exe";
-    #[cfg(not(windows))]
-    let name = "hogman-hostd";
-    let candidate = dir.join(name);
-    candidate.is_file().then_some(candidate)
+    let abs_state = resolve_clean_absolute_path(&env.state_dir)?;
+    let state_str = path_to_safe_utf8("state_dir", &abs_state)?.to_owned();
+    Ok(vec![
+        bin_str,
+        "--state-dir".to_owned(),
+        state_str,
+        "daemon".to_owned(),
+    ])
 }
 
 /// Resolves the target executable path for `hogman service install`.
 pub fn resolve_service_binary(
     kind: ServiceKind,
     binary_override: Option<PathBuf>,
-    hostd_binary_override: Option<PathBuf>,
 ) -> anyhow::Result<PathBuf> {
-    match kind {
-        ServiceKind::Daemon => match binary_override {
-            Some(path) => Ok(path),
-            None => {
-                std::env::current_exe().context("cannot determine current hogman executable path")
-            }
-        },
-        ServiceKind::Hostd => {
-            if let Some(path) = hostd_binary_override.or(binary_override) {
-                return Ok(path);
-            }
-            if let Some(sibling) = find_sibling_hostd_binary() {
-                return Ok(sibling);
-            }
-            bail!(
-                "could not find sibling 'hogman-hostd' binary next to 'hogman'; pass --hostd-binary <abs-path>"
-            )
-        }
+    if kind == ServiceKind::Hostd {
+        bail!("{UNIFIED_HOSTD_SERVICE_ERROR}");
+    }
+    match binary_override {
+        Some(path) => Ok(path),
+        None => std::env::current_exe().context("cannot determine current hogman executable path"),
     }
 }
 
@@ -1215,6 +1179,9 @@ pub fn install_service(
     runner: &dyn CommandRunner,
     req: &ServiceInstallRequest,
 ) -> anyhow::Result<ServiceInstallOutcome> {
+    if req.kind == ServiceKind::Hostd {
+        bail!("{UNIFIED_HOSTD_SERVICE_ERROR}");
+    }
     match env.platform {
         ServicePlatform::Launchd => launchd::install(env, runner, req),
         ServicePlatform::Systemd => systemd::install(env, runner, req),
@@ -1241,6 +1208,9 @@ pub fn start_service(
     runner: &dyn CommandRunner,
     kind: ServiceKind,
 ) -> anyhow::Result<String> {
+    if kind == ServiceKind::Hostd {
+        bail!("{UNIFIED_HOSTD_SERVICE_ERROR}");
+    }
     match env.platform {
         ServicePlatform::Launchd => launchd::start(env, runner, kind),
         ServicePlatform::Systemd => systemd::start(env, runner, kind),
@@ -1267,6 +1237,9 @@ pub fn restart_service(
     runner: &dyn CommandRunner,
     kind: ServiceKind,
 ) -> anyhow::Result<String> {
+    if kind == ServiceKind::Hostd {
+        bail!("{UNIFIED_HOSTD_SERVICE_ERROR}");
+    }
     match env.platform {
         ServicePlatform::Launchd => launchd::restart(env, runner, kind),
         ServicePlatform::Systemd => systemd::restart(env, runner, kind),
@@ -1852,7 +1825,6 @@ pub fn install_unified_daemon_service(
         &ServiceInstallRequest {
             kind: ServiceKind::Daemon,
             binary_path,
-            hostd_config: None,
         },
     )?;
 

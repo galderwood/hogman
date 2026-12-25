@@ -146,23 +146,6 @@ fn check_local_owner_readonly(
     Ok(sk.public_key() == *active_pk_owner)
 }
 
-fn check_daemon_socket_status(socket_path: &Path) -> (bool, Option<String>) {
-    #[cfg(unix)]
-    {
-        match crate::native_host::verify_unix_socket_ownership(socket_path) {
-            Ok(_) => (true, None),
-            Err(err) => match std::fs::symlink_metadata(socket_path) {
-                Err(io_err) if io_err.kind() == std::io::ErrorKind::NotFound => (false, None),
-                _ => (false, Some(sanitize_cli_display(&err.to_string()))),
-            },
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        (socket_path.exists(), None)
-    }
-}
-
 fn count_server_shares_local(rec: &PenClientRecord, host_pk: &Ed25519PublicKey) -> usize {
     let mut keys: BTreeSet<String> = BTreeSet::new();
     if let Some(cached) = rec.cached_host_shares.get(host_pk) {
@@ -454,7 +437,9 @@ pub fn build_status_report(
         .map(|rec| build_pen_status_view(state_dir, &store, rec))
         .collect();
 
-    let (daemon_socket_ready, daemon_socket_error) = check_daemon_socket_status(socket_path);
+    let (daemon_socket_ready, raw_socket_error) =
+        crate::native_host::check_daemon_socket_status(socket_path);
+    let daemon_socket_error = raw_socket_error.map(|e| sanitize_cli_display(&e));
     Ok(StatusReport {
         default_pen,
         state_dir: sanitize_cli_display(&state_dir.display().to_string()),

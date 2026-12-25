@@ -9,8 +9,7 @@
 //! - Loads [`ServiceHealthSummary`] once when `using_default_state_dir` is `true`.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hogman_dag::pobox::DoorKind;
@@ -20,8 +19,11 @@ use crate::daemon::{
     AdminDashboardSnapshot, AdminInboxMessageView, AdminMemberView, AdminPenView, AdminShareView,
     build_admin_dashboard_snapshot,
 };
-use crate::native_host::DaemonSnapshotSource;
-use crate::service::{ServiceEnv, ServiceKind, ServiceStatus, SystemCommandRunner, service_status};
+use crate::native_host::{check_daemon_socket_status, daemon_snapshot_source};
+use crate::service::{
+    CommandRunner, ServiceEnv, ServiceKind, ServicePlatform, ServiceStatus, SystemCommandRunner,
+    launchd, service_status, systemd,
+};
 use crate::state::{
     ClientStore, PenLifecycleStatus, SentDmEntry, list_door_index, list_sent_dm_entries,
 };
@@ -48,7 +50,6 @@ pub enum LogLevel {
     Ok,
     Warn,
     Error,
-    Command,
 }
 
 /// One sanitized entry in the bounded `Activity` ring buffer.
@@ -867,7 +868,10 @@ impl ModalState {
 #[derive(Debug, Clone, Default)]
 pub struct ServiceHealthSummary {
     pub daemon: Option<ServiceStatus>,
-    pub hostd: Option<ServiceStatus>,
+    /// Populated ONLY when a retired legacy per-user `ServiceKind::Hostd` unit is still
+    /// installed or running (matching `hogman doctor` semantics; `None` on normal unified-daemon
+    /// workstations).
+    pub legacy_hostd: Option<ServiceStatus>,
 }
 
 /// Locally tracked unexpired PO Box door for a pen (read from `pobox_doors.json` without
@@ -1984,34 +1988,68 @@ fn resolve_initial_active_pen(requested: Option<String>, snapshot: &TuiSnapshot)
     snapshot.dashboard.pens.first().map(|p| p.pen_slug.clone())
 }
 
-fn check_daemon_socket_status(socket_path: &Path) -> (bool, Option<String>) {
-    #[cfg(unix)]
-    {
-        match crate::native_host::verify_unix_socket_ownership(socket_path) {
-            Ok(_) => (true, None),
-            Err(err) => match std::fs::symlink_metadata(socket_path) {
-                Err(io_err) if io_err.kind() == std::io::ErrorKind::NotFound => (false, None),
-                _ => (false, Some(sanitize_single_line(&err.to_string()))),
-            },
+fn legacy_hostd_unit_file_exists(env: &ServiceEnv) -> bool {
+    match env.platform {
+        ServicePlatform::Launchd => launchd::plist_path(env, ServiceKind::Hostd)
+            .ok()
+            .is_some_and(|p| std::fs::symlink_metadata(p).is_ok()),
+        ServicePlatform::Systemd => {
+            systemd::unit_path(env, ServiceKind::Hostd)
+                .ok()
+                .is_some_and(|p| std::fs::symlink_metadata(p).is_ok())
+                || systemd::wants_symlink_path(env, ServiceKind::Hostd)
+                    .ok()
+                    .is_some_and(|p| std::fs::symlink_metadata(p).is_ok())
         }
-    }
-    #[cfg(not(unix))]
-    {
-        (socket_path.exists(), None)
+        ServicePlatform::Windows => false,
     }
 }
 
-fn create_daemon_snapshot_source(sock_path: PathBuf) -> Arc<dyn DaemonSnapshotSource> {
-    #[cfg(unix)]
-    {
-        Arc::new(crate::native_host::UnixSocketSnapshotSource::new(sock_path))
-    }
-    #[cfg(windows)]
-    {
-        Arc::new(crate::native_host::NamedPipeSnapshotSource::new(
-            sock_path.to_string_lossy().into_owned(),
-        ))
-    }
+/// Probes unified `ServiceKind::Daemon` status and only checks retired `ServiceKind::Hostd`
+/// when a legacy unit file is present on disk (or when `probe_legacy_hostd_without_file` is
+/// explicitly set on startup / while a legacy unit is still active), matching `doctor/checks.rs`
+/// semantics without spamming `launchctl`/`systemctl`/`schtasks` on periodic refreshes.
+pub(crate) fn probe_service_health(
+    env: &ServiceEnv,
+    runner: &dyn CommandRunner,
+    probe_legacy_hostd_without_file: bool,
+) -> (ServiceHealthSummary, Vec<String>) {
+    let mut warnings = Vec::new();
+    let daemon = match service_status(env, runner, ServiceKind::Daemon) {
+        Ok(st) => Some(st),
+        Err(err) => {
+            warnings.push(format!(
+                "background service check (hogman-daemon) failed: {err}"
+            ));
+            None
+        }
+    };
+
+    let should_probe_legacy = probe_legacy_hostd_without_file || legacy_hostd_unit_file_exists(env);
+    let legacy_hostd = if should_probe_legacy {
+        match service_status(env, runner, ServiceKind::Hostd) {
+            Ok(h) if h.installed || h.running => {
+                warnings.push(format!(
+                    "legacy per-user {} service ({}) is still {} — hosting is now unified into hogman-daemon; run `hogman service install` to cut over or `hogman service uninstall --hostd`",
+                    h.label,
+                    h.unit_path,
+                    if h.running { "running" } else { "installed" }
+                ));
+                Some(h)
+            }
+            Ok(_) | Err(_) => None,
+        }
+    } else {
+        None
+    };
+
+    (
+        ServiceHealthSummary {
+            daemon,
+            legacy_hostd,
+        },
+        warnings,
+    )
 }
 
 fn unix_now_secs() -> i64 {
@@ -2032,6 +2070,18 @@ pub async fn load_tui_snapshot(
     using_default_state_dir: bool,
     config: &HogmanConfig,
 ) -> TuiSnapshot {
+    load_tui_snapshot_with_legacy_probe(state_dir, using_default_state_dir, config, false).await
+}
+
+/// Like [`load_tui_snapshot`], allowing the caller to opt into probing retired
+/// `ServiceKind::Hostd` even when no legacy unit file is present on disk (used once on startup
+/// or while a previously detected legacy unit is still active).
+pub(crate) async fn load_tui_snapshot_with_legacy_probe(
+    state_dir: &Path,
+    using_default_state_dir: bool,
+    config: &HogmanConfig,
+    probe_legacy_hostd_without_file: bool,
+) -> TuiSnapshot {
     let sock_path = config.resolved_daemon_socket_path(state_dir);
     let mut snapshot_warnings: Vec<String> = Vec::new();
     let mut push_warning = |msg: String| {
@@ -2049,25 +2099,12 @@ pub async fn load_tui_snapshot(
     let services = if using_default_state_dir {
         let env = ServiceEnv::from_system(state_dir.to_path_buf());
         let runner = SystemCommandRunner::new();
-        let daemon = match service_status(&env, &runner, ServiceKind::Daemon) {
-            Ok(st) => Some(st),
-            Err(err) => {
-                push_warning(format!(
-                    "background service check (hogman-daemon) failed: {err}"
-                ));
-                None
-            }
-        };
-        let hostd = match service_status(&env, &runner, ServiceKind::Hostd) {
-            Ok(st) => Some(st),
-            Err(err) => {
-                push_warning(format!(
-                    "background service check (hogman-hostd) failed: {err}"
-                ));
-                None
-            }
-        };
-        ServiceHealthSummary { daemon, hostd }
+        let (summary, svc_warnings) =
+            probe_service_health(&env, &runner, probe_legacy_hostd_without_file);
+        for w in svc_warnings {
+            push_warning(w);
+        }
+        summary
     } else {
         ServiceHealthSummary::default()
     };
@@ -2133,7 +2170,7 @@ pub async fn load_tui_snapshot(
             }
 
             // Fetch live daemon proxy ports once.
-            let source = create_daemon_snapshot_source(sock_path);
+            let source = daemon_snapshot_source(sock_path);
             let proxy_ports =
                 match crate::cli::runtime::fetch_live_daemon_proxy_ports(&store, source.as_ref())
                     .await

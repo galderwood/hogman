@@ -10,13 +10,12 @@ use crate::browser_setup::{BrowserSetupEnv, BrowserSetupInstallRequest, install_
 use crate::native_host::AllowedOrigins;
 use crate::service::{
     CommandRunner, ServiceEnv, ServiceInstallOutcome, ServiceKind, SystemCommandRunner,
-    install_unified_daemon_service, resolve_service_binary, restart_service,
-    retire_legacy_user_hostd, service_status, start_service, stop_service, uninstall_service,
+    UNIFIED_HOSTD_SERVICE_ERROR, install_unified_daemon_service, resolve_service_binary,
+    restart_service, retire_legacy_user_hostd, service_status, start_service, stop_service,
+    uninstall_service,
 };
 
 use super::{CliContext, ServiceCommand};
-
-const UNIFIED_HOSTD_SERVICE_ERROR: &str = "per-user `hogman-hostd` has been unified into `hogman daemon`; run `hogman service install` (for dedicated sealed servers, use `hogman hostd serve --config <path>`)";
 
 /// Non-fatal summary produced by automatic per-user service & browser registration on
 /// `hogman init` and `hogman knock`.
@@ -346,16 +345,11 @@ pub(super) fn run_service(ctx: &CliContext, action: ServiceCommand) -> anyhow::R
     let runner = SystemCommandRunner::new();
 
     match action {
-        ServiceCommand::Install {
-            hostd,
-            binary,
-            hostd_binary: _,
-            config: _,
-        } => {
+        ServiceCommand::Install { hostd, binary } => {
             if hostd {
                 bail!("{UNIFIED_HOSTD_SERVICE_ERROR}");
             }
-            let binary_path = resolve_service_binary(ServiceKind::Daemon, binary, None)?;
+            let binary_path = resolve_service_binary(ServiceKind::Daemon, binary)?;
             let outcome = install_unified_daemon_service(&env, &runner, binary_path)?;
             if ctx.json {
                 let mut val = serde_json::to_value(&outcome.install)?;

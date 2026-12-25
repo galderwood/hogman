@@ -8,7 +8,6 @@ mod owner_ek;
 mod tests;
 
 use std::fmt;
-use std::path::PathBuf;
 
 use anyhow::bail;
 use serde::Serialize;
@@ -25,7 +24,6 @@ use crate::state::{
     ClientStore, KeychainStore, PenClientRecord, PendingNotice, validate_control_plane_url,
 };
 
-use apply::apply_pen_sync_result_with_hostd_init;
 use owner_ek::maybe_upgrade_legacy_owner_ek;
 
 pub use super::sync_reconstruct::{
@@ -249,51 +247,6 @@ pub fn prepare_pen_sync(
     })
 }
 
-/// Performs one full fail-closed sync of `pen_or_group_id` against `hogman-registry`, also
-/// returning the path of `<state_dir>/hostd.json` if it was freshly auto-initialized after
-/// server approval.
-pub async fn sync_pen_once_with_hostd_init(
-    store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
-    pen_or_group_id: &str,
-    registry_override: Option<Url>,
-    save_registry: bool,
-    allow_insecure_http: bool,
-) -> anyhow::Result<(SyncPenOutcome, Option<PathBuf>)> {
-    let prepared = prepare_pen_sync(
-        store,
-        keychain,
-        pen_or_group_id,
-        registry_override,
-        allow_insecure_http,
-    )?;
-    let group_id = prepared.rec.group_id;
-    let fetched = Box::pin(fetch_pen_sync_network_with_owner_fallback(
-        &prepared,
-        || load_owner_secret_key(keychain, group_id).ok(),
-    ))
-    .await?;
-    let (mut outcome, state_opt, auto_init) = apply_pen_sync_result_with_hostd_init(
-        store,
-        keychain,
-        &prepared,
-        fetched,
-        save_registry,
-        false,
-    )?;
-    if let Some(mut state) = state_opt {
-        Box::pin(maybe_upgrade_legacy_owner_ek(
-            store,
-            keychain,
-            &prepared,
-            &mut outcome,
-            &mut state,
-        ))
-        .await;
-    }
-    Ok((outcome, auto_init))
-}
-
 /// Performs one full fail-closed sync of `pen_or_group_id` against `hogman-registry`:
 /// - Preserves monotonic intra-epoch `(head_seq, head_hash)` prefix pinning (`R8-82-1`)
 /// - Never wipes `GMK` or quarantines on an unsigned HTTP 403 (zero cloud kill-switch)
@@ -307,14 +260,30 @@ pub async fn sync_pen_once(
     save_registry: bool,
     allow_insecure_http: bool,
 ) -> anyhow::Result<SyncPenOutcome> {
-    let (outcome, _) = sync_pen_once_with_hostd_init(
+    let prepared = prepare_pen_sync(
         store,
         keychain,
         pen_or_group_id,
         registry_override,
-        save_registry,
         allow_insecure_http,
-    )
+    )?;
+    let group_id = prepared.rec.group_id;
+    let fetched = Box::pin(fetch_pen_sync_network_with_owner_fallback(
+        &prepared,
+        || load_owner_secret_key(keychain, group_id).ok(),
+    ))
     .await?;
+    let (mut outcome, state_opt) =
+        apply_pen_sync_result(store, keychain, &prepared, fetched, save_registry, false)?;
+    if let Some(mut state) = state_opt {
+        Box::pin(maybe_upgrade_legacy_owner_ek(
+            store,
+            keychain,
+            &prepared,
+            &mut outcome,
+            &mut state,
+        ))
+        .await;
+    }
     Ok(outcome)
 }

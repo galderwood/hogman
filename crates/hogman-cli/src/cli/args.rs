@@ -157,7 +157,7 @@ pub enum Commands {
         action: DeviceCommand,
     },
 
-    /// Enable or disable `hogman-hostd` hosting on an active pen device (Owner-only).
+    /// Enable or disable hosting on an active pen device (Owner-only).
     Server {
         #[command(subcommand)]
         action: ServerCommand,
@@ -204,7 +204,7 @@ pub enum Commands {
         #[arg(long)]
         device_name: Option<String>,
 
-        /// Request `hogman-hostd` server authority (requires exact `SERVER` owner confirmation).
+        /// Request hosting server authority (requires exact `SERVER` owner confirmation).
         #[arg(long)]
         server: bool,
 
@@ -391,7 +391,7 @@ pub enum Commands {
     /// Publish a local web/folder/game share (`hogman share <name> <target>`), list shares (`hogman share list`), or assign a share slug (`hogman share assign`).
     Share(ShareArgs),
 
-    /// Remove a local host share from `shares.json`, publish updated `SignedHostShares`, and `SIGHUP` `hogman-hostd`.
+    /// Remove a local host share from `shares.json` and publish updated `SignedHostShares`.
     Unshare {
         /// Share slug to remove (`3..=20` lowercase RFC 1123 chars).
         name: String,
@@ -413,7 +413,7 @@ pub enum Commands {
         offline: bool,
     },
 
-    /// Generate and manage `hogman-hostd` host daemon configuration files.
+    /// Generate `hogman hostd` configuration files for dedicated servers.
     #[command(hide = true)]
     Hostd {
         #[command(subcommand)]
@@ -533,7 +533,7 @@ pub enum Commands {
         origin_args: Vec<String>,
     },
 
-    /// Manage per-user background services (`hogman-daemon` / `hogman-hostd`, zero `sudo`).
+    /// Manage the unified per-user `hogman-daemon` background service (zero `sudo`).
     Service {
         #[command(subcommand)]
         action: ServiceCommand,
@@ -593,7 +593,7 @@ pub enum Commands {
 
     /// Open the live pen console (VT100 terminal)
     Vt100 {
-        /// Initial pen slug to focus (optional; switch pens inside with Tab, 1-9, or /pen)
+        /// Initial pen slug to focus (optional; switch pens inside [1] Pens with j/k)
         #[arg(long)]
         pen: Option<String>,
         /// Periodic state refresh interval in seconds (clamped to 2..=300)
@@ -745,10 +745,6 @@ pub struct ShareArgs {
     #[arg(long, hide = true, conflicts_with = "download_only")]
     pub trusted_site: bool,
 
-    /// Allow sandboxed directory listing for folder shares without an index file (enabled by default).
-    #[arg(long, hide = true)]
-    pub allow_dir_listing: bool,
-
     /// Optional override path to the local `0600` `shares.json` file.
     #[arg(long, hide = true)]
     pub shares_file: Option<PathBuf>,
@@ -757,7 +753,7 @@ pub struct ShareArgs {
     #[arg(long, hide = true)]
     pub pid_file: Option<PathBuf>,
 
-    /// Skip waiting for HTTPS certificate readiness after signaling `hogman-hostd`.
+    /// Skip waiting for HTTPS certificate readiness after publishing a share.
     #[arg(long, hide = true)]
     pub no_wait: bool,
 
@@ -1110,60 +1106,52 @@ pub enum BrowserTarget {
 
 #[derive(Debug, Subcommand)]
 pub enum ServiceCommand {
-    /// Install and start the per-user background service (`hogman-daemon` by default, or `--hostd`).
+    /// Install and start the unified per-user `hogman-daemon` background service.
     Install {
-        /// Install the `hogman-hostd` server background service instead of `hogman-daemon`.
-        #[arg(long)]
+        /// Deprecated: per-user `hogman-hostd` has been unified into `hogman daemon`.
+        #[arg(long, hide = true)]
         hostd: bool,
 
         /// Explicit absolute path to the service binary (defaults to the current `hogman` executable).
         #[arg(long, hide = true)]
         binary: Option<PathBuf>,
-
-        /// Explicit absolute path to the `hogman-hostd` binary when installing with `--hostd`.
-        #[arg(long, hide = true)]
-        hostd_binary: Option<PathBuf>,
-
-        /// Optional explicit `hostd.json` path for `--hostd` (defaults to `<state_dir>/hostd.json`).
-        #[arg(long, hide = true)]
-        config: Option<PathBuf>,
     },
 
     /// Show per-user background service installation and runtime status.
     Status {
-        /// Check `hogman-hostd` status instead of `hogman-daemon`.
+        /// Check legacy `hogman-hostd` service status instead of `hogman-daemon`.
         #[arg(long)]
         hostd: bool,
     },
 
-    /// Start an installed per-user background service.
+    /// Start the installed per-user `hogman-daemon` background service.
     Start {
-        /// Start `hogman-hostd` instead of `hogman-daemon`.
-        #[arg(long)]
+        /// Deprecated: per-user `hogman-hostd` has been unified into `hogman daemon`.
+        #[arg(long, hide = true)]
         hostd: bool,
     },
 
     /// Stop a running per-user background service.
     Stop {
-        /// Stop `hogman-hostd` instead of `hogman-daemon`.
+        /// Stop a legacy `hogman-hostd` service instead of `hogman-daemon`.
         #[arg(long)]
         hostd: bool,
     },
 
-    /// Restart an installed per-user background service.
+    /// Restart the installed per-user `hogman-daemon` background service.
     Restart {
-        /// Restart `hogman-hostd` instead of `hogman-daemon`.
-        #[arg(long)]
+        /// Deprecated: per-user `hogman-hostd` has been unified into `hogman daemon`.
+        #[arg(long, hide = true)]
         hostd: bool,
     },
 
     /// Stop, disable/unload, and remove installed per-user background service files.
     Uninstall {
-        /// Uninstall `hogman-hostd` instead of `hogman-daemon`.
+        /// Uninstall a legacy `hogman-hostd` service instead of `hogman-daemon`.
         #[arg(long, conflicts_with = "all")]
         hostd: bool,
 
-        /// Uninstall both `hogman-daemon` and `hogman-hostd` services cleanly.
+        /// Uninstall both `hogman-daemon` and any legacy `hogman-hostd` service cleanly.
         #[arg(long, conflicts_with = "hostd")]
         all: bool,
     },

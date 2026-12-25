@@ -8,26 +8,10 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::{CliError, Result};
 
-/// Platform-exact `O_NONBLOCK` flag value for Unix `OpenOptionsExt::custom_flags`.
+/// Platform-exact `O_NONBLOCK`, `O_NOFOLLOW`, and `O_DIRECTORY` flag values re-exported
+/// from `hogman_hostd::sidecar` (sourced from `hogman_acme::storage`).
 #[cfg(unix)]
-#[inline]
-pub(crate) const fn unix_o_nonblock() -> i32 {
-    libc::O_NONBLOCK
-}
-
-/// Platform-exact `O_NOFOLLOW` flag value for Unix `OpenOptionsExt::custom_flags`.
-#[cfg(unix)]
-#[inline]
-pub(crate) const fn unix_o_nofollow() -> i32 {
-    libc::O_NOFOLLOW
-}
-
-/// Platform-exact `O_DIRECTORY` flag value for Unix `OpenOptionsExt::custom_flags`.
-#[cfg(unix)]
-#[inline]
-pub(crate) const fn unix_o_directory() -> i32 {
-    libc::O_DIRECTORY
-}
+pub(crate) use hogman_hostd::sidecar::{unix_o_directory, unix_o_nofollow, unix_o_nonblock};
 
 /// Strictly read-only hardened private-file reader (`O_NOFOLLOW | O_NONBLOCK`, regular file,
 /// owner UID + `0600`/`0400` on Unix, non-reparse-point on Windows, bounded to `max_bytes`).

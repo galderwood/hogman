@@ -16,18 +16,18 @@ For native Linux services that can bind a Unix domain socket directly without Do
 
 ## Architecture (3 containers, 1 `FROM scratch` image)
 
-The `hogman-sidecar` image (`deploy/sidecar/Dockerfile.sidecar`) is a `FROM scratch` multi-arch (`linux/amd64` + `linux/arm64`) static musl binary (`/hogman-hostd`) running as `65532:65532` with no shell (`/bin/sh` absent) and a baked Mozilla CA bundle at `/etc/ssl/certs/ca-certificates.crt`.
+The `hogman-sidecar` image (`deploy/sidecar/Dockerfile.sidecar`) is a `FROM scratch` multi-arch (`linux/amd64` + `linux/arm64`) static musl binary (`/hogman`, with `ENTRYPOINT ["/hogman", "hostd"]`) running as `65532:65532` with no shell (`/bin/sh` absent) and a baked Mozilla CA bundle at `/etc/ssl/certs/ca-certificates.crt`.
 
 1. **`app`** (your unmodified image listening on `127.0.0.1:8080`):
    - Runs with `network_mode: none`, `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`.
    - Mounts **no** Hogman sockets or pen secrets.
 2. **`hogman-bridge`** (same `hogman-sidecar` image, `network_mode: "service:app"`):
    - Shares `app`'s zero-internet network namespace (`lo` only).
-   - Runs `hogman-hostd bridge --listen-unix /run/hogman-in/app.sock --forward-tcp 127.0.0.1:8080 --peer-uid 65532`.
+   - Runs `hogman hostd bridge --listen-unix /run/hogman-in/app.sock --forward-tcp 127.0.0.1:8080 --peer-uid 65532`.
    - Creates the shared socket directory with mode `0700` and the Unix socket with mode `0600` owned by UID `65532:65532`.
    - Verifies every connecting peer with `SO_PEERCRED` (`uid == 65532`) and forwards streams strictly to `127.0.0.1:8080`.
 3. **`hogman-sidecar`** (same `hogman-sidecar` image, normal Docker egress network):
-   - Runs `hogman-hostd sidecar --config /etc/hogman/hostd.json` as UID `65532:65532`.
+   - Runs `hogman hostd sidecar --config /etc/hogman/hostd.json` as UID `65532:65532`.
    - Connects outward to allowed Hogman relays, `hogman-registry` watch streams, and ACME endpoints.
    - Connects to `/run/hogman-in/app.sock` using `O_NOFOLLOW` symlink checks and `SO_PEERCRED` verification (`uid == 65532`).
    - Terminates single-SAN TLS 1.3 (`ALPN_WEB`) with RFC 9113 Triple-Lock (`SNI == HTTP Host == Cert SAN`) and enforces Layer-0 pen membership on every request.
@@ -149,7 +149,8 @@ services:
     healthcheck:
       test:
         - CMD
-        - /hogman-hostd
+        - /hogman
+        - hostd
         - bridge
         - --check-unix
         - /run/hogman-in/app.sock
@@ -207,8 +208,8 @@ volumes:
 
 Because the sidecar image is `FROM scratch`, it ships with a baked copy of Mozilla's CA roots at `/etc/ssl/certs/ca-certificates.crt` plus a build timestamp at `/etc/ssl/certs/ca-certificates.timestamp`.
 
-- `hogman-hostd sidecar` always honors `SSL_CERT_FILE` at runtime ahead of the baked bundle. Mount the host's CA bundle read-only (for example `/etc/ssl/certs/ca-certificates.crt:/etc/hogman/ca-certificates.crt:ro`) and set `SSL_CERT_FILE=/etc/hogman/ca-certificates.crt` when you want automatic host CA updates or need to trust an internal corporate inspection CA.
-- If `SSL_CERT_FILE` is not set and the baked bundle is older than 12 months, `hogman-hostd` logs a warning so you know to pull a refreshed sidecar image or mount a current host CA bundle.
+- `hogman hostd sidecar` always honors `SSL_CERT_FILE` at runtime ahead of the baked bundle. Mount the host's CA bundle read-only (for example `/etc/ssl/certs/ca-certificates.crt:/etc/hogman/ca-certificates.crt:ro`) and set `SSL_CERT_FILE=/etc/hogman/ca-certificates.crt` when you want automatic host CA updates or need to trust an internal corporate inspection CA.
+- If `SSL_CERT_FILE` is not set and the baked bundle is older than 12 months, `hogman hostd` logs a warning so you know to pull a refreshed sidecar image or mount a current host CA bundle.
 
 ## Optional 2-Container `SharedGid` Mode
 
@@ -216,6 +217,6 @@ If your sealed application natively speaks HTTP over a Unix domain socket and ru
 
 1. Pick a dedicated numeric GID (for example `10655`), add `group_add: ["10655"]` to both `app` and `hogman-sidecar`, and set the shared socket directory permissions to `0750` and the socket permissions to `0660` (group `10655`).
 2. Configure the share in `hostd.json` with `access_mode: { "mode": "shared_gid", "gid": 10655 }` and `peer_cred_policy: { "policy": "require_uid", "uid": 1000 }` (or `require_gid` for group-level peer verification via `SO_PEERCRED`).
-3. If you use `hogman-bridge` with a shared group instead of private UID `65532`, pass `--shared-gid 10655` to `hogman-hostd bridge`.
+3. If you use `hogman-bridge` with a shared group instead of private UID `65532`, pass `--shared-gid 10655` to `hogman hostd bridge`.
 
 In both 3-container (`0700`/`0600`, UID `65532`) and 2-container `SharedGid` (`0750`/`0660`) modes, `hogman-sidecar` refuses symlinks (`O_NOFOLLOW`), rejects world-accessible directories or sockets, and verifies peer credentials with `SO_PEERCRED` before forwarding traffic.

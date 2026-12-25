@@ -1,7 +1,7 @@
 //! `lazygit`-style DEC VT100 layout renderer for `hogman vt100`.
 //!
 //! Layout (`width >= 64 && height >= 16`):
-//! - Top 1-row bar: brand, active pen + status, `daemon`/`hostd` health, right-priority alert
+//! - Top 1-row bar: brand, active pen + status, unified `daemon` health, right-priority alert
 //!   badges (`[DOOR OPEN · <rem>]`, `[N PENDING]`, `[GMK!]`), and fail-loud `STATE ERROR` override.
 //! - Left accordion rail (~34% width, 4 focusable panels `1`–`4`):
 //!   `[1] Pens`, `[2] Members`, `[3] Shares`, `[4] Doors & Requests` (`Doors/Reqs` `< 34` cols).
@@ -236,11 +236,6 @@ fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &T
             .daemon
             .as_ref()
             .is_some_and(|s| s.running);
-    let (hostd_label, hostd_style) = match state.snapshot.services.hostd.as_ref() {
-        Some(st) if st.running => ("OK", theme.ok()),
-        Some(st) if st.installed => ("OFF", theme.warn()),
-        _ => ("--", theme.dim()),
-    };
     let (daemon_label, daemon_style) = if daemon_ok {
         ("OK", theme.ok())
     } else {
@@ -257,13 +252,9 @@ fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &T
     if compact {
         left_parts.push((" D:".to_owned(), theme.dim()));
         left_parts.push((daemon_label.to_owned(), daemon_style));
-        left_parts.push((" H:".to_owned(), theme.dim()));
-        left_parts.push((hostd_label.to_owned(), hostd_style));
     } else {
         left_parts.push((" daemon:".to_owned(), theme.dim()));
         left_parts.push((daemon_label.to_owned(), daemon_style));
-        left_parts.push((" hostd:".to_owned(), theme.dim()));
-        left_parts.push((hostd_label.to_owned(), hostd_style));
     }
 
     let left_budget = if right_width > 0 {
@@ -327,7 +318,7 @@ fn render_bottom_bar(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme:
             LogLevel::Ok => theme.ok(),
             LogLevel::Warn => theme.warn(),
             LogLevel::Error => theme.err(),
-            LogLevel::Info | LogLevel::Command => theme.bright(),
+            LogLevel::Info => theme.bright(),
         };
         let right = "?:help  q:quit";
         let line = format_two_col_row(&sanitize_single_line(msg), right, width, style, theme.dim());
@@ -885,21 +876,4 @@ pub(crate) fn wrap_annotated_lines_with_offsets(
         wrapped.extend(wrap_line_with_hanging_indent(line, width, indent));
     }
     (wrapped, line_starts)
-}
-
-/// Deterministically word-wraps `lines` to `width` display columns, returning both the flattened
-/// wrapped rows and `line_starts[i]` (the exact visual row index where logical line `i` starts).
-#[allow(dead_code)]
-pub(crate) fn wrap_lines_with_offsets(
-    lines: Vec<Line<'static>>,
-    width: usize,
-) -> (Vec<Line<'static>>, Vec<usize>) {
-    wrap_annotated_lines_with_offsets(lines.into_iter().map(|l| (l, 0)).collect(), width)
-}
-
-/// Deterministically word-wraps `lines` to `width` display columns so `Paragraph::new(...)` can
-/// render them 1:1 without `.wrap(...)`.
-#[allow(dead_code)]
-pub(crate) fn wrap_lines_to_width(lines: Vec<Line<'static>>, width: usize) -> Vec<Line<'static>> {
-    wrap_lines_with_offsets(lines, width).0
 }

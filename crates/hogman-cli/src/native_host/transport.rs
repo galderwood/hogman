@@ -3,9 +3,7 @@
 
 use std::fmt;
 use std::io;
-#[cfg(unix)]
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -120,6 +118,40 @@ pub fn verify_unix_socket_ownership(socket_path: &Path) -> Result<u32, NativeHos
     }
 
     Ok(my_uid)
+}
+
+/// Checks whether the local daemon IPC socket/pipe exists and passes owner-only security
+/// verification. Returns `(ready, error_detail)` where a missing socket is `(false, None)`
+/// and an insecure/foreign-owned/symlink socket returns `(false, Some(detail))`.
+pub fn check_daemon_socket_status(socket_path: &Path) -> (bool, Option<String>) {
+    #[cfg(unix)]
+    {
+        match verify_unix_socket_ownership(socket_path) {
+            Ok(_) => (true, None),
+            Err(err) => match std::fs::symlink_metadata(socket_path) {
+                Err(io_err) if io_err.kind() == io::ErrorKind::NotFound => (false, None),
+                _ => (false, Some(err.to_string())),
+            },
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        (socket_path.exists(), None)
+    }
+}
+
+/// Constructs the platform-appropriate read-only daemon IPC snapshot client for `sock_path`.
+pub fn daemon_snapshot_source(sock_path: PathBuf) -> Arc<dyn DaemonSnapshotSource> {
+    #[cfg(unix)]
+    {
+        Arc::new(UnixSocketSnapshotSource::new(sock_path))
+    }
+    #[cfg(windows)]
+    {
+        Arc::new(NamedPipeSnapshotSource::new(
+            sock_path.to_string_lossy().into_owned(),
+        ))
+    }
 }
 
 /// Read-only daemon snapshot client that verifies `0600` ownership + `peer_cred()` UID

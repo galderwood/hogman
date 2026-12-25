@@ -920,9 +920,9 @@ pub fn write_strict_owner_file(path: &Path, bytes: &[u8], max_bytes: u64) -> Res
         {
             use std::os::unix::fs::OpenOptionsExt;
             let mut dir_opts = std::fs::OpenOptions::new();
-            dir_opts
-                .read(true)
-                .custom_flags(crate::sidecar::unix_o_nofollow());
+            dir_opts.read(true).custom_flags(
+                crate::sidecar::unix_o_directory() | crate::sidecar::unix_o_nofollow(),
+            );
             if let Ok(dir) = dir_opts.open(parent) {
                 let _ = dir.sync_all();
             }
@@ -1069,11 +1069,27 @@ fn create_dir_all_owner_only(dir: &Path) -> Result<()> {
                 match std::fs::symlink_metadata(&cur) {
                     Ok(_) => {}
                     Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                        std::fs::create_dir(&cur)?;
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::PermissionsExt;
-                            std::fs::set_permissions(&cur, std::fs::Permissions::from_mode(0o700))?;
+                        match std::fs::create_dir(&cur) {
+                            Ok(()) => {
+                                #[cfg(unix)]
+                                {
+                                    use std::os::unix::fs::PermissionsExt;
+                                    std::fs::set_permissions(
+                                        &cur,
+                                        std::fs::Permissions::from_mode(0o700),
+                                    )?;
+                                }
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                                let meta = std::fs::symlink_metadata(&cur)?;
+                                if meta.file_type().is_symlink() || !meta.is_dir() {
+                                    return Err(HostdError::Config(format!(
+                                        "ancestor path {} is not a real directory",
+                                        cur.display()
+                                    )));
+                                }
+                            }
+                            Err(e) => return Err(HostdError::Io(e)),
                         }
                     }
                     Err(err) => return Err(HostdError::Io(err)),

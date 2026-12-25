@@ -1,4 +1,4 @@
-//! Thin `hogman sync` CLI wrapper delegating to [`crate::ops::sync_pen_once_with_hostd_init`].
+//! Thin `hogman sync` CLI wrapper delegating to [`crate::ops::sync_pen_once`].
 
 use std::path::Path;
 
@@ -7,7 +7,7 @@ use url::Url;
 
 use hogman_dag::{Ed25519PublicKey, GroupId, format_device_name_for_render};
 
-use crate::ops::{SyncPenOutcome, sync_pen_once_with_hostd_init};
+use crate::ops::{SyncPenOutcome, sync_pen_once};
 use crate::state::{ClientStore, LocalFileKeychain, PendingNotice};
 
 use super::CliContext;
@@ -63,7 +63,7 @@ async fn run_sync_with_io<IO: ApprovePromptIo>(
 
     if group_id.is_some() || pen.is_some() {
         let selector = resolve_sync_selector(&store, group_id.as_deref(), pen.as_deref())?;
-        let (out, auto_init) = sync_pen_once_with_hostd_init(
+        let out = sync_pen_once(
             &mut store,
             &keychain,
             &selector,
@@ -72,8 +72,7 @@ async fn run_sync_with_io<IO: ApprovePromptIo>(
             ctx.allow_insecure_http,
         )
         .await?;
-        let notices_rendered =
-            emit_single_sync_output(ctx.json, ctx.verbose, &out, auto_init.as_deref(), io)?;
+        let notices_rendered = emit_single_sync_output(ctx.json, ctx.verbose, &out, io)?;
         if notices_rendered {
             clear_printed_pending_notices(&mut store, &out)?;
         }
@@ -95,7 +94,7 @@ async fn run_sync_with_io<IO: ApprovePromptIo>(
     let mut failures = Vec::new();
     let mut emitted_any = false;
     for (slug, gid_hex) in pen_selectors {
-        match sync_pen_once_with_hostd_init(
+        match sync_pen_once(
             &mut store,
             &keychain,
             &gid_hex,
@@ -105,14 +104,10 @@ async fn run_sync_with_io<IO: ApprovePromptIo>(
         )
         .await
         {
-            Ok((out, auto_init)) => {
+            Ok(out) => {
                 if !ctx.json {
-                    let (rendered, notices_rendered) = format_sync_outcome(
-                        &out,
-                        auto_init.as_deref(),
-                        ctx.verbose,
-                        io.use_stdout_color(),
-                    );
+                    let (rendered, notices_rendered) =
+                        format_sync_outcome(&out, ctx.verbose, io.use_stdout_color());
                     if emitted_any {
                         io.write_output("\n")?;
                     }
@@ -122,7 +117,7 @@ async fn run_sync_with_io<IO: ApprovePromptIo>(
                         clear_printed_pending_notices(&mut store, &out)?;
                     }
                 }
-                outcomes.push((out, auto_init));
+                outcomes.push(out);
             }
             Err(err) => {
                 if total == 1 {
@@ -139,17 +134,14 @@ async fn run_sync_with_io<IO: ApprovePromptIo>(
     }
 
     if ctx.json {
-        let rows: Vec<serde_json::Value> = outcomes
-            .iter()
-            .map(|(out, auto_init)| sync_outcome_json(out, auto_init.as_deref()))
-            .collect();
+        let rows: Vec<serde_json::Value> = outcomes.iter().map(sync_outcome_json).collect();
         io.write_output(&format!(
             "{}\n",
             serde_json::to_string_pretty(&serde_json::json!({
                 "pens": rows,
             }))?
         ))?;
-        for (out, _) in &outcomes {
+        for out in &outcomes {
             if can_clear_pending_notices_after_sync(out) {
                 clear_printed_pending_notices(&mut store, out)?;
             }
@@ -211,7 +203,7 @@ fn clear_printed_pending_notices(
     Ok(())
 }
 
-fn sync_outcome_json(out: &SyncPenOutcome, auto_init_path: Option<&Path>) -> serde_json::Value {
+fn sync_outcome_json(out: &SyncPenOutcome) -> serde_json::Value {
     let mut obj = serde_json::json!({
         "group_id": out.group_id.to_hex(),
         "pen_slug": out.pen_slug,
@@ -240,14 +232,6 @@ fn sync_outcome_json(out: &SyncPenOutcome, auto_init_path: Option<&Path>) -> ser
             serde_json::json!(out.self_revokes_since_gmk_rotation),
         );
     }
-    if let Some(cfg_path) = auto_init_path
-        && let Some(map) = obj.as_object_mut()
-    {
-        map.insert(
-            "auto_initialized_hostd_config".to_owned(),
-            serde_json::json!(cfg_path),
-        );
-    }
     obj
 }
 
@@ -255,18 +239,16 @@ fn emit_single_sync_output<IO: ApprovePromptIo>(
     json: bool,
     verbose: bool,
     out: &SyncPenOutcome,
-    auto_init_path: Option<&Path>,
     io: &mut IO,
 ) -> anyhow::Result<bool> {
     if json {
         io.write_output(&format!(
             "{}\n",
-            serde_json::to_string_pretty(&sync_outcome_json(out, auto_init_path))?
+            serde_json::to_string_pretty(&sync_outcome_json(out))?
         ))?;
         Ok(can_clear_pending_notices_after_sync(out))
     } else {
-        let (rendered, notices_rendered) =
-            format_sync_outcome(out, auto_init_path, verbose, io.use_stdout_color());
+        let (rendered, notices_rendered) = format_sync_outcome(out, verbose, io.use_stdout_color());
         io.write_output(&rendered)?;
         Ok(notices_rendered)
     }
@@ -282,12 +264,7 @@ fn format_notice_device_name(raw: &str, pk_hex: &str) -> String {
 /// Renders a human-readable sync summary and returns `(rendered, notices_rendered)` where
 /// `notices_rendered` is `true` ONLY when `out.pending_notices` were actually rendered on a
 /// clean verified sync (NEVER on `revoked`, `frozen`, or `registry_access_denied` outcomes, `N3`).
-fn format_sync_outcome(
-    out: &SyncPenOutcome,
-    auto_init_path: Option<&Path>,
-    verbose: bool,
-    use_color: bool,
-) -> (String, bool) {
+fn format_sync_outcome(out: &SyncPenOutcome, verbose: bool, use_color: bool) -> (String, bool) {
     let mut rendered = String::new();
     let mut notices_rendered = false;
     let safe_slug = sanitize_cli_display(&out.pen_slug);
@@ -417,12 +394,6 @@ fn format_sync_outcome(
             rendered.push_str(&format!(
                 "{}\n",
                 style::wrap_indented(&body, style::WRAP_WIDTH, &prefix, "    ")
-            ));
-        }
-        if let Some(cfg_path) = auto_init_path {
-            rendered.push_str(&format!(
-                "  Initialized hostd config {} — hogman-hostd will start automatically.\n",
-                cfg_path.display()
             ));
         }
     }

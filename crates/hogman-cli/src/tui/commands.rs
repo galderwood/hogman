@@ -369,7 +369,7 @@ pub async fn execute_kick_device(
 
 /// Publishes a new local share on the active host (`slug`, `target`, optional `display_name`).
 ///
-/// Drops the dead `allow_dir_listing` flag and fails closed if this device is not an active host.
+/// Fails closed if this device is not an active host.
 pub async fn execute_share_publish(
     ctx: CommandContext,
     pen_slug: String,
@@ -378,8 +378,7 @@ pub async fn execute_share_publish(
     display_name: Option<String>,
 ) -> ActionReport {
     let target =
-        match crate::cli::share::infer_publish_target(&raw_target, None, None, false, false, false)
-        {
+        match crate::cli::share::infer_publish_target(&raw_target, None, None, false, false) {
             Ok(t) => t,
             Err(err) => {
                 let msg = format_safe_error("Invalid share target", err);

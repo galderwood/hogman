@@ -26,7 +26,7 @@ use crate::state::{
     ClientStore, InMemoryKeychain, KeySyncPolicy, KeychainSlot, KeychainStore, PenClientRecord,
 };
 
-use super::apply::apply_pen_sync_result_with_hostd_init;
+use super::apply::apply_pen_sync_result;
 use super::owner_ek::maybe_upgrade_legacy_owner_ek;
 use super::{FetchedPenSync, fetch_pen_sync_network_with_owner_fallback, prepare_pen_sync};
 
@@ -304,22 +304,16 @@ async fn g5_sync_pipeline_never_loads_owner_key_on_happy_path_and_loads_on_self_
         "200 OK network fetch must never load sk_owner"
     );
 
-    // 3. apply_pen_sync_result_with_hostd_init with raw_self_revokes == 0 MUST NOT load sk_owner.
-    let (mut outcome, state_opt, _) = apply_pen_sync_result_with_hostd_init(
-        &mut fx.store,
-        &fx.spy,
-        &prepared,
-        fetched,
-        false,
-        false,
-    )
-    .expect("apply sync");
+    // 3. apply_pen_sync_result with raw_self_revokes == 0 MUST NOT load sk_owner.
+    let (mut outcome, state_opt) =
+        apply_pen_sync_result(&mut fx.store, &fx.spy, &prepared, fetched, false, false)
+            .expect("apply sync");
     let mut state = state_opt.expect("active authority state");
     assert_eq!(outcome.self_revokes_since_gmk_rotation, 0);
     assert_eq!(
         fx.spy.owner_key_loads(fx.group_id),
         0,
-        "apply_pen_sync_result_with_hostd_init must not load sk_owner when raw_self_revokes == 0"
+        "apply_pen_sync_result must not load sk_owner when raw_self_revokes == 0"
     );
 
     // 4. maybe_upgrade_legacy_owner_ek when owner_ek_hash is committed, directory matches, and
@@ -334,7 +328,7 @@ async fn g5_sync_pipeline_never_loads_owner_key_on_happy_path_and_loads_on_self_
     );
 
     // 5. Positive control: when a SelfRevokeDevice lands since last GMK rotation (raw_self_revokes > 0),
-    //    apply_pen_sync_result_with_hostd_init DOES load sk_owner to compute the owner banner count.
+    //    apply_pen_sync_result DOES load sk_owner to compute the owner banner count.
     let member_sk = Ed25519SecretKey::generate().unwrap();
     let member_kem = HybridKemKeyPair::generate().unwrap();
     let member_ek = member_kem.public_key().unwrap();
@@ -411,15 +405,9 @@ async fn g5_sync_pipeline_never_loads_owner_key_on_happy_path_and_loads_on_self_
     .expect("fetch2");
     assert_eq!(fx.spy.owner_key_loads(fx.group_id), 0);
 
-    let (outcome2, _, _) = apply_pen_sync_result_with_hostd_init(
-        &mut fx.store,
-        &fx.spy,
-        &prepared2,
-        fetched2,
-        false,
-        false,
-    )
-    .expect("apply2");
+    let (outcome2, _) =
+        apply_pen_sync_result(&mut fx.store, &fx.spy, &prepared2, fetched2, false, false)
+            .expect("apply2");
     assert_eq!(outcome2.self_revokes_since_gmk_rotation, 1);
     assert_eq!(
         fx.spy.owner_key_loads(fx.group_id),

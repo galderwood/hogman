@@ -15,28 +15,27 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, bail};
-use hogman_dag::pobox::{DoorKind, DoorOpenPayload, POBOX_ID_LEN};
-use hogman_dag::{
-    CanonicalCbor, Ed25519SecretKey, GroupId, derive_pen_transport_key, normalize_member_handle,
-};
+use hogman_dag::pobox::{DoorKind, POBOX_ID_LEN};
+use hogman_dag::{GroupId, derive_pen_transport_key, normalize_member_handle};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 use zeroize::Zeroizing;
 
+pub(crate) use crate::ops::pobox_door::parse_door_id_hex;
 use crate::ops::pobox_door::{
     ForwardedDeviceAdd, OwnerRequestAction, PoboxApprovedDevice, VerifiedOwnerDeviceAdd,
     VerifiedPoboxDrop, ack_pobox_door_drops, approve_pobox_join_drop,
     backfill_join_drop_directory_if_missing, close_pobox_door, fetch_and_verify_door_drops,
     forward_device_add_to_owner, list_pobox_owner_requests, open_pobox_door,
-    process_pobox_owner_request, reconstruct_persisted_door, sweep_expired_doors,
-    validate_max_drops,
+    process_pobox_owner_request, reconstruct_persisted_door, resolve_door_opener_key,
+    sweep_expired_doors, validate_max_drops,
 };
 use crate::ops::{
     load_or_hydrate_directory, load_or_init_master_seed, load_owner_secret_key_opt, resolve_pen,
     sync_authority_state_from_registry, unix_now_secs,
 };
-use crate::registry_client::RegistryClient;
+use crate::registry_client::{RegistryClient, RegistryClientError};
 use crate::state::{
     ClientStore, LocalFileKeychain, delete_door_secret, list_door_index, load_door_secret,
 };
@@ -55,13 +54,6 @@ const DOOR_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Bounded event queue capacity between the PO Box door poller task and `PoboxDoorController`.
 const DOOR_EVENT_CHANNEL_CAPACITY: usize = 64;
-
-pub(crate) fn parse_door_id_hex(raw: &str) -> anyhow::Result<[u8; POBOX_ID_LEN]> {
-    let bytes = hex::decode(raw.trim()).map_err(|e| anyhow::anyhow!("invalid door_id hex: {e}"))?;
-    bytes
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("door_id must be 16 bytes (32 hex chars)"))
-}
 
 pub(crate) fn format_remaining_ttl(expires_at_unix: i64, now_unix: i64) -> String {
     let rem = expires_at_unix.saturating_sub(now_unix);
@@ -89,33 +81,12 @@ pub(crate) fn door_kind_label(kind: DoorKind) -> &'static str {
     }
 }
 
-fn resolve_door_opener_key(
-    keychain: &LocalFileKeychain,
-    group_id: GroupId,
-    door_id: &[u8; POBOX_ID_LEN],
-) -> anyhow::Result<Ed25519SecretKey> {
-    let master_seed = load_or_init_master_seed(keychain)?;
-    let sk_member = derive_pen_transport_key(&master_seed, &group_id);
-    let owner_sk_opt = load_owner_secret_key_opt(keychain, group_id)?;
-    let stored_opener = load_door_secret(keychain, door_id)
-        .ok()
-        .flatten()
-        .and_then(|s| DoorOpenPayload::from_canonical_cbor(&s.door_open_payload_cbor).ok())
-        .map(|p| p.opener_pubkey);
-    Ok(match (stored_opener, owner_sk_opt) {
-        (Some(op), Some(sk_o)) if sk_o.public_key() == op => sk_o,
-        (Some(op), _) if sk_member.public_key() == op => sk_member,
-        (_, Some(sk_o)) => sk_o,
-        (_, None) => sk_member,
-    })
-}
-
 fn is_door_closed_error(err: &anyhow::Error) -> bool {
-    let msg = err.to_string().to_ascii_lowercase();
-    msg.contains("404")
-        || msg.contains("not found")
-        || msg.contains("closed")
-        || msg.contains("expired")
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<RegistryClientError>()
+            .is_some_and(|rc_err| rc_err.http_status() == Some(404))
+    })
 }
 
 #[derive(Debug)]
@@ -1139,6 +1110,9 @@ pub(crate) async fn inspect_pen_pending_approvals(
     let mut auto_handled_notes = Vec::new();
 
     for door_id in door_ids {
+        if load_door_secret(&keychain, &door_id)?.is_none() {
+            continue;
+        }
         let door_id_hex = hex::encode(door_id);
         let sk_opener = resolve_door_opener_key(&keychain, rec.group_id, &door_id)?;
         let batch =
@@ -1372,6 +1346,9 @@ pub(crate) async fn decline_pobox_door_drop(
     let rec = resolve_pen(&store, pen_slug)?.clone();
     let client =
         RegistryClient::for_state_dir(state_dir, rec.registry_url.clone(), allow_insecure_http)?;
+    if load_door_secret(&keychain, &door_id)?.is_none() {
+        return Ok(false);
+    }
     let sk_opener = resolve_door_opener_key(&keychain, rec.group_id, &door_id)?;
     let batch = match fetch_and_verify_door_drops(&keychain, &client, &sk_opener, &door_id).await {
         Ok(b) => b,
@@ -1505,4 +1482,40 @@ pub(crate) async fn commit_pobox_owner_device_add(
             anyhow::anyhow!("owner device-add request {msg_id_hex} is no longer pending")
         })?;
     process_pobox_owner_request(&mut store, &keychain, &client, &sk_owner, req).await
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::is_door_closed_error;
+    use crate::registry_client::RegistryClientError;
+
+    #[test]
+    fn is_door_closed_error_matches_typed_404_only() {
+        let http_404: anyhow::Error = RegistryClientError::HttpStatus {
+            status: 404,
+            message: "door not found".to_owned(),
+        }
+        .into();
+        assert!(is_door_closed_error(&http_404));
+
+        // Wrapped with anyhow context must still downcast through the error chain.
+        let wrapped_404 = http_404.context("polling active door");
+        assert!(is_door_closed_error(&wrapped_404));
+
+        // Non-404 HTTP status containing "404" or "closed" in body text must NOT falsely match.
+        let http_500: anyhow::Error = RegistryClientError::HttpStatus {
+            status: 500,
+            message: "upstream proxy 404 closed expired not found".to_owned(),
+        }
+        .into();
+        assert!(!is_door_closed_error(&http_500));
+
+        // Arbitrary transport/anyhow errors mentioning "404" or "not found" must NOT match.
+        let transport_err: anyhow::Error =
+            RegistryClientError::Transport("connection closed after 404ms".to_owned()).into();
+        assert!(!is_door_closed_error(&transport_err));
+
+        let plain_err = anyhow::anyhow!("something 404 closed expired not found");
+        assert!(!is_door_closed_error(&plain_err));
+    }
 }

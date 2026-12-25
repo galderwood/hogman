@@ -194,14 +194,6 @@ pub(crate) fn windows_browser_open_command(url: &str) -> (&'static str, [&str; 2
 }
 
 fn open_url_in_browser(url: &str) -> std::io::Result<()> {
-    #[cfg(target_os = "macos")]
-    let status = std::process::Command::new("open")
-        .arg(url)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()?;
-
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         let mut child = std::process::Command::new("xdg-open")
@@ -215,26 +207,37 @@ fn open_url_in_browser(url: &str) -> std::io::Result<()> {
             .spawn(move || {
                 let _ = child.wait();
             });
-        return Ok(());
+        Ok(())
     }
 
-    #[cfg(windows)]
-    let status = {
-        let (program, args) = windows_browser_open_command(url);
-        std::process::Command::new(program)
-            .args(args)
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    {
+        #[cfg(target_os = "macos")]
+        let status = std::process::Command::new("open")
+            .arg(url)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .status()?
-    };
+            .status()?;
 
-    if status.success() {
-        Ok(())
-    } else {
-        Err(std::io::Error::other(format!(
-            "OS browser launcher exited with status {status}"
-        )))
+        #[cfg(windows)]
+        let status = {
+            let (program, args) = windows_browser_open_command(url);
+            std::process::Command::new(program)
+                .args(args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()?
+        };
+
+        if status.success() {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(format!(
+                "OS browser launcher exited with status {status}"
+            )))
+        }
     }
 }
 

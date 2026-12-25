@@ -1,0 +1,225 @@
+//! Narrow PO Box send adapter (`ApiPoboxSender`) and live proxy-port lookup
+//! (`ApiProxyPortLookup`) injected into the opt-in `<state_dir>/api/api.sock` server.
+//!
+//! Security boundary (`#5608` — compile-time `sk_owner` isolation):
+//! - `daemon/api_server.rs` NEVER holds a `KeychainStore`, `LocalFileKeychain`, `KeychainSlot`,
+//!   or `DaemonInner` handle.
+//! - This tiny isolated adapter ONLY reads the device transport master seed (`sk_device`) and
+//!   per-pen `GMK` (`KeychainSlot::pen_gmk` via `load_or_unwrap_verified_pen_gmk`) to send
+//!   ordinary device-signed DMs, `AgentResult`s, and non-pinned (`pinned = false`) shouts.
+//! - ZERO code paths here ever read `sk_owner`, `sk_recovery`, or any Owner key/operation.
+
+#![forbid(unsafe_code)]
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::{Arc, Weak};
+
+use tokio::sync::Mutex;
+
+use hogman_dag::pobox::MailBody;
+use hogman_dag::{Ed25519PublicKey, GroupId, derive_pen_transport_key};
+
+use crate::ops::pobox::{
+    RecipientTarget, SendDirectOutcome, SendShoutOutcome, load_or_hydrate_directory,
+    send_agent_result, send_direct_message, send_shout,
+};
+use crate::ops::{
+    load_master_seed_readonly, load_or_unwrap_verified_pen_gmk, sync_authority_state_from_registry,
+    unix_now_secs,
+};
+use crate::registry_client::RegistryClient;
+use crate::state::{ClientStore, LocalFileKeychain};
+
+use super::runtime::DaemonInner;
+
+pub(crate) type ApiBoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Narrow, non-owner PO Box send interface given to `ApiServerState`.
+pub(crate) trait ApiPoboxSender: Send + Sync {
+    fn send_text_dm<'a>(
+        &'a self,
+        group_id: GroupId,
+        target: RecipientTarget,
+        text: String,
+    ) -> ApiBoxFuture<'a, anyhow::Result<SendDirectOutcome>>;
+
+    fn send_agent_result<'a>(
+        &'a self,
+        group_id: GroupId,
+        recipient_device: Ed25519PublicKey,
+        app: String,
+        content_type: String,
+        body: Vec<u8>,
+    ) -> ApiBoxFuture<'a, anyhow::Result<SendDirectOutcome>>;
+
+    fn send_shout<'a>(
+        &'a self,
+        group_id: GroupId,
+        text: String,
+    ) -> ApiBoxFuture<'a, anyhow::Result<SendShoutOutcome>>;
+}
+
+/// Narrow read-only proxy-port lookup interface given to `ApiServerState`.
+pub(crate) trait ApiProxyPortLookup: Send + Sync {
+    fn active_proxy_ports(&self) -> ApiBoxFuture<'_, HashMap<GroupId, u16>>;
+}
+
+/// Live [`ApiProxyPortLookup`] backed by a weak reference to [`DaemonInner`].
+pub(crate) struct DaemonApiProxyPorts {
+    inner: Weak<DaemonInner>,
+}
+
+impl DaemonApiProxyPorts {
+    pub(crate) fn new(inner: Weak<DaemonInner>) -> Self {
+        Self { inner }
+    }
+}
+
+impl ApiProxyPortLookup for DaemonApiProxyPorts {
+    fn active_proxy_ports(&self) -> ApiBoxFuture<'_, HashMap<GroupId, u16>> {
+        Box::pin(async move {
+            let Some(inner) = self.inner.upgrade() else {
+                return HashMap::new();
+            };
+            inner.active_ports_map().await
+        })
+    }
+}
+
+/// Production [`ApiPoboxSender`] reading ONLY device transport key (`sk_device`) and pen `GMK`.
+///
+/// Never accesses `sk_owner`, `sk_recovery`, or pinned-shout signing.
+pub(crate) struct DaemonApiPoboxSender {
+    state_dir: PathBuf,
+    store_lock: Arc<Mutex<()>>,
+    allow_insecure_http: bool,
+}
+
+impl DaemonApiPoboxSender {
+    pub(crate) fn new(
+        state_dir: PathBuf,
+        store_lock: Arc<Mutex<()>>,
+        allow_insecure_http: bool,
+    ) -> Self {
+        Self {
+            state_dir,
+            store_lock,
+            allow_insecure_http,
+        }
+    }
+
+    async fn prepare_device_context(
+        &self,
+        group_id: GroupId,
+    ) -> anyhow::Result<(
+        ClientStore,
+        LocalFileKeychain,
+        RegistryClient,
+        hogman_dag::Ed25519SecretKey,
+    )> {
+        let _guard = self.store_lock.lock().await;
+        let state_dir = self.state_dir.clone();
+        let allow_insecure_http = self.allow_insecure_http;
+        tokio::task::spawn_blocking(move || {
+            let store = ClientStore::open(state_dir.clone())?;
+            let rec = store
+                .get_pen(&group_id)
+                .ok_or_else(|| anyhow::anyhow!("pen {} not found", group_id.to_hex()))?
+                .clone();
+            let keychain = LocalFileKeychain::open(state_dir.join("keys"))?;
+            let master_seed = load_master_seed_readonly(&keychain)?;
+            let sk_device = derive_pen_transport_key(&master_seed, &group_id);
+            let client = RegistryClient::for_state_dir(
+                store.root_dir(),
+                rec.registry_url,
+                allow_insecure_http,
+            )?;
+            Ok((store, keychain, client, sk_device))
+        })
+        .await
+        .map_err(|err| anyhow::anyhow!("api pobox context task panicked: {err}"))?
+    }
+}
+
+impl ApiPoboxSender for DaemonApiPoboxSender {
+    fn send_text_dm<'a>(
+        &'a self,
+        group_id: GroupId,
+        target: RecipientTarget,
+        text: String,
+    ) -> ApiBoxFuture<'a, anyhow::Result<SendDirectOutcome>> {
+        Box::pin(async move {
+            let (mut store, keychain, client, sk_device) =
+                self.prepare_device_context(group_id).await?;
+            let (state, _meta) =
+                sync_authority_state_from_registry(&mut store, &client, &sk_device, &group_id)
+                    .await?;
+            let _gmk =
+                load_or_unwrap_verified_pen_gmk(&mut store, &keychain, &client, &sk_device, &state)
+                    .await?;
+            let dir =
+                load_or_hydrate_directory(&store, &keychain, &state, Some(&client), &sk_device)
+                    .await?;
+            send_direct_message(
+                &client,
+                &sk_device,
+                &state,
+                &dir,
+                target,
+                MailBody::TextMessage(text),
+                unix_now_secs(),
+            )
+            .await
+        })
+    }
+
+    fn send_agent_result<'a>(
+        &'a self,
+        group_id: GroupId,
+        recipient_device: Ed25519PublicKey,
+        app: String,
+        content_type: String,
+        body: Vec<u8>,
+    ) -> ApiBoxFuture<'a, anyhow::Result<SendDirectOutcome>> {
+        Box::pin(async move {
+            let (mut store, _keychain, client, sk_device) =
+                self.prepare_device_context(group_id).await?;
+            let (state, _meta) =
+                sync_authority_state_from_registry(&mut store, &client, &sk_device, &group_id)
+                    .await?;
+            send_agent_result(
+                &client,
+                &sk_device,
+                &state,
+                recipient_device,
+                &app,
+                &content_type,
+                &body,
+                unix_now_secs(),
+            )
+            .await
+        })
+    }
+
+    fn send_shout<'a>(
+        &'a self,
+        group_id: GroupId,
+        text: String,
+    ) -> ApiBoxFuture<'a, anyhow::Result<SendShoutOutcome>> {
+        Box::pin(async move {
+            let (mut store, keychain, client, sk_device) =
+                self.prepare_device_context(group_id).await?;
+            let (state, _meta) =
+                sync_authority_state_from_registry(&mut store, &client, &sk_device, &group_id)
+                    .await?;
+            let gmk =
+                load_or_unwrap_verified_pen_gmk(&mut store, &keychain, &client, &sk_device, &state)
+                    .await?;
+            // Hardcoded `pinned = false`: pinned shouts are Owner-only and forbidden over api.sock.
+            send_shout(&client, &sk_device, &state, &gmk, &text, false, unix_now_secs()).await
+        })
+    }
+}

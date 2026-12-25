@@ -64,6 +64,8 @@ pub enum PublishShareTarget {
         upstream_ca_pem: Option<PathBuf>,
         upstream_cert_sha256: Option<String>,
         upstream_server_name: Option<String>,
+        identity_headers: bool,
+        allow_lan_identity_headers: bool,
     },
     Folder {
         root_dir: PathBuf,
@@ -76,6 +78,65 @@ pub enum PublishShareTarget {
         backend_addr: String,
         default_port: Option<u16>,
     },
+}
+
+/// Validates `--identity-headers` / `--allow-lan-identity-headers` against a parsed web/Unix URL
+/// fail-closed:
+/// - Rejects `--allow-lan-identity-headers` when `--identity-headers` is not set.
+/// - Permits `unix://` local sockets and loopback HTTP/HTTPS hosts (`is_configured_loopback_host`).
+/// - Rejects non-loopback HTTP/HTTPS hosts unless `allow_lan_identity_headers == true`.
+pub fn validate_identity_headers_for_web_url(
+    parsed_url: &url::Url,
+    identity_headers: bool,
+    allow_lan_identity_headers: bool,
+) -> anyhow::Result<()> {
+    if allow_lan_identity_headers && !identity_headers {
+        bail!("--allow-lan-identity-headers requires --identity-headers");
+    }
+    if !identity_headers {
+        return Ok(());
+    }
+    if parsed_url.scheme().eq_ignore_ascii_case("unix") {
+        return Ok(());
+    }
+    let host = parsed_url.host_str().ok_or_else(|| {
+        anyhow::anyhow!("web share target URL is missing a host; refusing --identity-headers")
+    })?;
+    if !hogman_hostd::ssrf::is_configured_loopback_host(host) && !allow_lan_identity_headers {
+        bail!(
+            "--identity-headers is restricted to loopback (127.0.0.1, ::1, localhost) or Unix socket upstreams by default; target host '{}' is non-loopback (pass --allow-lan-identity-headers explicitly to permit LAN identity header forwarding)",
+            host
+        );
+    }
+    Ok(())
+}
+
+/// Validates `--identity-headers` / `--allow-lan-identity-headers` against a resolved
+/// [`hogman_hostd::config::UpstreamTarget`] fail-closed.
+pub fn validate_identity_headers_for_upstream(
+    target: &hogman_hostd::config::UpstreamTarget,
+    identity_headers: bool,
+    allow_lan_identity_headers: bool,
+) -> anyhow::Result<()> {
+    if allow_lan_identity_headers && !identity_headers {
+        bail!("--allow-lan-identity-headers requires --identity-headers");
+    }
+    if !identity_headers {
+        return Ok(());
+    }
+    match target {
+        hogman_hostd::config::UpstreamTarget::Http { url, .. }
+        | hogman_hostd::config::UpstreamTarget::Https { url, .. } => {
+            validate_identity_headers_for_web_url(url, true, allow_lan_identity_headers)
+        }
+        hogman_hostd::config::UpstreamTarget::UnixSocket { .. } => Ok(()),
+        hogman_hostd::config::UpstreamTarget::StaticFolder { .. } => {
+            bail!("--identity-headers is only valid for web (HTTP/HTTPS) shares, not folder shares")
+        }
+        hogman_hostd::config::UpstreamTarget::Game { .. } => {
+            bail!("--identity-headers is only valid for web (HTTP/HTTPS) shares, not game shares")
+        }
+    }
 }
 
 /// Request parameters for [`publish_host_share`].
@@ -715,8 +776,15 @@ pub async fn publish_host_share(
             upstream_ca_pem,
             upstream_cert_sha256,
             upstream_server_name,
+            identity_headers,
+            allow_lan_identity_headers,
         } => {
             let parsed_url = validate_web_target(&url, &policy)?;
+            validate_identity_headers_for_web_url(
+                &parsed_url,
+                identity_headers,
+                allow_lan_identity_headers,
+            )?;
             if parsed_url.scheme() == "http"
                 && (upstream_ca_pem.is_some()
                     || upstream_cert_sha256.is_some()
@@ -740,7 +808,9 @@ pub async fn publish_host_share(
                     trusted_site: false,
                     game_proto: None,
                     backend_addr: None,
-                    identity_headers: LocalIdentityHeaderConfig::default(),
+                    identity_headers: LocalIdentityHeaderConfig {
+                        enabled: identity_headers,
+                    },
                     set_cookie_guard: LocalSetCookieGuardMode::Strip,
                 },
                 HostShareKind::Web,

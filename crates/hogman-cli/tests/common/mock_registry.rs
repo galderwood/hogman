@@ -24,10 +24,12 @@ use ciborium::Value;
 use futures_util::stream::{self, Stream};
 use hogman_dag::cbor::{
     CborMapBuilder, CborMapReader, cbor_bytes, cbor_i64, cbor_u16, cbor_u64,
-    decode_canonical_value_int_keys, encode_canonical_value_int_keys, expect_array,
+    decode_canonical_value_int_keys, encode_canonical_value_int_keys, expect_array, expect_bytes,
     expect_fixed_bytes,
 };
-use hogman_dag::pobox::{DoorKind, DoorOpenPayload, compute_door_drop_id};
+use hogman_dag::pobox::{
+    DirectEnvelope, DoorKind, DoorOpenPayload, POBOX_ID_LEN, ShoutEnvelope, compute_door_drop_id,
+};
 use hogman_dag::{
     AuthorityState, CanonicalCbor, CheckpointBlob, Ed25519PublicKey, Ed25519Signature, EntryHash,
     EquivocationOutcome, GroupId, HOST_SHARES_MAX_BYTES, LogOp, RevocationAck,
@@ -140,6 +142,8 @@ struct HostSharesListResponse {
     hosts: Vec<StoredHostShares>,
 }
 
+type MockDirectQueueEntry = ([u8; POBOX_ID_LEN], Vec<u8>);
+
 struct MockPen {
     state: AuthorityState,
     /// Complete history of non-rolled-back entries by `seq` (for `RotateOwner` restoration).
@@ -160,6 +164,13 @@ struct MockPen {
     dir_watch_tx: watch::Sender<Option<DirectoryUpdateEvent>>,
     host_shares_watch_tx: watch::Sender<Option<HostSharesUpdateEvent>>,
     watch_auth_tx: watch::Sender<u64>,
+    sse_drop_tx: watch::Sender<u64>,
+    sse_connect_count: usize,
+    /// `recipient_device_pubkey_hex -> Vec<(msg_id, raw_direct_envelope_cbor)>`
+    pobox_direct: BTreeMap<String, Vec<MockDirectQueueEntry>>,
+    /// `Vec<(seq, raw_shout_envelope_cbor)>`
+    pobox_shouts: Vec<(u64, Vec<u8>)>,
+    next_shout_seq: u64,
 }
 
 struct MockPoboxDoor {
@@ -397,6 +408,25 @@ impl MockRegistry {
             .map_or(0, |p| p.host_shares.len())
     }
 
+    /// Forces all currently open SSE `/watch` connections on `group_id` to terminate cleanly
+    /// (so clients experience an SSE disconnect + reconnect cycle).
+    pub fn drop_sse_watchers(&self, group_id: GroupId) {
+        let guard = self.inner.lock().unwrap();
+        if let Some(pen) = guard.pens.get(&group_id) {
+            pen.sse_drop_tx.send_modify(|v| *v = v.wrapping_add(1));
+        }
+    }
+
+    /// Returns total number of authorized SSE `/watch` connections accepted for `group_id`.
+    pub fn sse_connect_count(&self, group_id: GroupId) -> usize {
+        let guard = self.inner.lock().unwrap();
+        guard
+            .pens
+            .get(&group_id)
+            .map(|p| p.sse_connect_count)
+            .unwrap_or(0)
+    }
+
     /// Shuts down the loopback mock registry server cleanly.
     pub async fn shutdown(self) {
         self.cancel.cancel();
@@ -464,6 +494,18 @@ fn build_router(state: AppState) -> Router {
         .route(
             "/v2/pens/{group_id}/pobox/doors/{door_id}",
             delete(handle_pobox_close_door),
+        )
+        .route(
+            "/v2/pens/{group_id}/pobox/direct",
+            post(handle_pobox_send_direct).get(handle_pobox_list_direct),
+        )
+        .route(
+            "/v2/pens/{group_id}/pobox/direct/ack",
+            post(handle_pobox_ack_direct),
+        )
+        .route(
+            "/v2/pens/{group_id}/pobox/shouts",
+            post(handle_pobox_send_shout).get(handle_pobox_list_shouts),
         )
         .route("/v2/pens/{group_id}/watch", get(handle_watch_sse))
         .with_state(state)
@@ -949,6 +991,7 @@ async fn handle_create_pen(
     let (dir_watch_tx, _) = watch::channel(None);
     let (host_shares_watch_tx, _) = watch::channel(None);
     let (watch_auth_tx, _) = watch::channel(0u64);
+    let (sse_drop_tx, _) = watch::channel(0u64);
 
     let mut resp_json = commit_response_json(&state, entry_hash, &guard.fleet_relay_urls);
     resp_json["plan_tier"] = serde_json::json!(plan_tier);
@@ -970,6 +1013,11 @@ async fn handle_create_pen(
             dir_watch_tx,
             host_shares_watch_tx,
             watch_auth_tx,
+            sse_drop_tx,
+            sse_connect_count: 0,
+            pobox_direct: BTreeMap::new(),
+            pobox_shouts: Vec::new(),
+            next_shout_seq: 0,
         },
     );
     json_resp(StatusCode::CREATED, resp_json)
@@ -1907,6 +1955,7 @@ struct SseState {
     dir_rx: watch::Receiver<Option<DirectoryUpdateEvent>>,
     host_shares_rx: watch::Receiver<Option<HostSharesUpdateEvent>>,
     auth_rx: watch::Receiver<u64>,
+    drop_rx: watch::Receiver<u64>,
     closing: bool,
 }
 
@@ -1927,8 +1976,8 @@ async fn handle_watch_sse(
     };
 
     let initial = {
-        let guard = st.inner.lock().unwrap();
-        let Some(pen) = guard.pens.get(&group_id) else {
+        let mut guard = st.inner.lock().unwrap();
+        let Some(pen) = guard.pens.get_mut(&group_id) else {
             return err_resp(StatusCode::NOT_FOUND, "pen not found");
         };
         if !CallerRole::inspect(&pen.state, &caller).can_read_pen() {
@@ -1937,6 +1986,7 @@ async fn handle_watch_sse(
                 "caller is not authorized to watch this pen",
             );
         }
+        pen.sse_connect_count = pen.sse_connect_count.saturating_add(1);
         let mut backlog = VecDeque::new();
         if let Some(since) = query.since_seq {
             for (_, entry) in pen.active_entries.range((since.saturating_add(1))..) {
@@ -1968,6 +2018,7 @@ async fn handle_watch_sse(
             dir_rx: pen.dir_watch_tx.subscribe(),
             host_shares_rx: pen.host_shares_watch_tx.subscribe(),
             auth_rx: pen.watch_auth_tx.subscribe(),
+            drop_rx: pen.sse_drop_tx.subscribe(),
             closing: false,
         }
     };
@@ -2003,6 +2054,9 @@ async fn handle_watch_sse(
             }
             tokio::select! {
                 biased;
+                _ = s.drop_rx.changed() => {
+                    return None;
+                }
                 changed = s.auth_rx.changed() => {
                     if changed.is_err() || !is_authorized(&s) {
                         return None;
@@ -2324,4 +2378,234 @@ async fn handle_pobox_close_door(
     }
     inner.pobox_doors.remove(&door_id);
     StatusCode::NO_CONTENT.into_response()
+}
+
+#[derive(Deserialize)]
+struct ShoutsAfterSeqQuery {
+    after_seq: Option<u64>,
+}
+
+async fn handle_pobox_send_direct(
+    State(state): State<AppState>,
+    Path(group_id_hex): Path<String>,
+    method: Method,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let caller = match verify_request_auth(&headers, &method, &uri, &body) {
+        Ok(pk) => pk,
+        Err(resp) => return resp,
+    };
+    let group_id = match decode_hex_fixed::<32>(&group_id_hex, "group_id") {
+        Ok(b) => GroupId(b),
+        Err(resp) => return resp,
+    };
+    let envelopes = match (|| -> Result<Vec<Vec<u8>>, String> {
+        let val = decode_canonical_value_int_keys(&body).map_err(|e| e.to_string())?;
+        let mut r = CborMapReader::new(&val).map_err(|e| e.to_string())?;
+        let arr = expect_array(r.take_required(1).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            out.push(expect_bytes(item).map_err(|e| e.to_string())?.to_vec());
+        }
+        r.finish().map_err(|e| e.to_string())?;
+        Ok(out)
+    })() {
+        Ok(v) => v,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, format!("invalid direct batch: {e}")),
+    };
+
+    let mut inner = state.inner.lock().unwrap();
+    let Some(pen) = inner.pens.get_mut(&group_id) else {
+        return err_resp(StatusCode::NOT_FOUND, "pen not found");
+    };
+    if !CallerRole::inspect(&pen.state, &caller).can_submit_standard() {
+        return err_resp(StatusCode::FORBIDDEN, "caller not authorized");
+    }
+
+    let mut accepted = Vec::new();
+    for raw in envelopes {
+        let env = match DirectEnvelope::from_canonical_cbor(&raw) {
+            Ok(e) => e,
+            Err(err) => {
+                return err_resp(
+                    StatusCode::BAD_REQUEST,
+                    format!("invalid DirectEnvelope: {err}"),
+                );
+            }
+        };
+        pen.pobox_direct
+            .entry(env.recipient_device_pubkey.to_hex())
+            .or_default()
+            .push((env.msg_id, raw));
+        accepted.push(cbor_bytes(env.msg_id.as_slice()));
+    }
+    let mut map = CborMapBuilder::new();
+    map.insert(1, Value::Array(accepted))
+        .insert(2, Value::Array(Vec::new()));
+    let resp = encode_canonical_value_int_keys(&map.build()).unwrap();
+    cbor_resp(StatusCode::OK, resp)
+}
+
+async fn handle_pobox_list_direct(
+    State(state): State<AppState>,
+    Path(group_id_hex): Path<String>,
+    method: Method,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+) -> Response {
+    let caller = match verify_request_auth(&headers, &method, &uri, &[]) {
+        Ok(pk) => pk,
+        Err(resp) => return resp,
+    };
+    let group_id = match decode_hex_fixed::<32>(&group_id_hex, "group_id") {
+        Ok(b) => GroupId(b),
+        Err(resp) => return resp,
+    };
+    let inner = state.inner.lock().unwrap();
+    let Some(pen) = inner.pens.get(&group_id) else {
+        return err_resp(StatusCode::NOT_FOUND, "pen not found");
+    };
+    if !CallerRole::inspect(&pen.state, &caller).can_read_pen() {
+        return err_resp(StatusCode::FORBIDDEN, "caller not authorized");
+    }
+    let items: Vec<Value> = pen
+        .pobox_direct
+        .get(&caller.to_hex())
+        .into_iter()
+        .flatten()
+        .map(|(_, raw)| Value::Bytes(raw.clone()))
+        .collect();
+    let mut map = CborMapBuilder::new();
+    map.insert(1, Value::Array(items));
+    let resp = encode_canonical_value_int_keys(&map.build()).unwrap();
+    cbor_resp(StatusCode::OK, resp)
+}
+
+async fn handle_pobox_ack_direct(
+    State(state): State<AppState>,
+    Path(group_id_hex): Path<String>,
+    method: Method,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let caller = match verify_request_auth(&headers, &method, &uri, &body) {
+        Ok(pk) => pk,
+        Err(resp) => return resp,
+    };
+    let group_id = match decode_hex_fixed::<32>(&group_id_hex, "group_id") {
+        Ok(b) => GroupId(b),
+        Err(resp) => return resp,
+    };
+    let ack_ids = match (|| -> Result<HashSet<[u8; POBOX_ID_LEN]>, String> {
+        let val = decode_canonical_value_int_keys(&body).map_err(|e| e.to_string())?;
+        let mut r = CborMapReader::new(&val).map_err(|e| e.to_string())?;
+        let arr = expect_array(r.take_required(1).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
+        let mut set = HashSet::with_capacity(arr.len());
+        for item in arr {
+            set.insert(expect_fixed_bytes::<POBOX_ID_LEN>(item).map_err(|e| e.to_string())?);
+        }
+        r.finish().map_err(|e| e.to_string())?;
+        Ok(set)
+    })() {
+        Ok(s) => s,
+        Err(e) => return err_resp(StatusCode::BAD_REQUEST, format!("invalid direct ack: {e}")),
+    };
+
+    let mut inner = state.inner.lock().unwrap();
+    let Some(pen) = inner.pens.get_mut(&group_id) else {
+        return err_resp(StatusCode::NOT_FOUND, "pen not found");
+    };
+    if !CallerRole::inspect(&pen.state, &caller).can_read_pen() {
+        return err_resp(StatusCode::FORBIDDEN, "caller not authorized");
+    }
+    let mut deleted = 0u64;
+    if let Some(queue) = pen.pobox_direct.get_mut(&caller.to_hex()) {
+        let before = queue.len();
+        queue.retain(|(id, _)| !ack_ids.contains(id));
+        deleted = (before - queue.len()) as u64;
+    }
+    let mut map = CborMapBuilder::new();
+    map.insert(1, cbor_u64(deleted));
+    let resp = encode_canonical_value_int_keys(&map.build()).unwrap();
+    cbor_resp(StatusCode::OK, resp)
+}
+
+async fn handle_pobox_send_shout(
+    State(state): State<AppState>,
+    Path(group_id_hex): Path<String>,
+    method: Method,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let caller = match verify_request_auth(&headers, &method, &uri, &body) {
+        Ok(pk) => pk,
+        Err(resp) => return resp,
+    };
+    let group_id = match decode_hex_fixed::<32>(&group_id_hex, "group_id") {
+        Ok(b) => GroupId(b),
+        Err(resp) => return resp,
+    };
+    if let Err(err) = ShoutEnvelope::from_canonical_cbor(&body) {
+        return err_resp(
+            StatusCode::BAD_REQUEST,
+            format!("invalid ShoutEnvelope: {err}"),
+        );
+    }
+
+    let mut inner = state.inner.lock().unwrap();
+    let Some(pen) = inner.pens.get_mut(&group_id) else {
+        return err_resp(StatusCode::NOT_FOUND, "pen not found");
+    };
+    if !CallerRole::inspect(&pen.state, &caller).can_submit_standard() {
+        return err_resp(StatusCode::FORBIDDEN, "caller not authorized");
+    }
+    pen.next_shout_seq = pen.next_shout_seq.saturating_add(1);
+    let seq = pen.next_shout_seq;
+    pen.pobox_shouts.push((seq, body.to_vec()));
+    let mut map = CborMapBuilder::new();
+    map.insert(1, cbor_u64(seq));
+    let resp = encode_canonical_value_int_keys(&map.build()).unwrap();
+    cbor_resp(StatusCode::CREATED, resp)
+}
+
+async fn handle_pobox_list_shouts(
+    State(state): State<AppState>,
+    Path(group_id_hex): Path<String>,
+    Query(query): Query<ShoutsAfterSeqQuery>,
+    method: Method,
+    OriginalUri(uri): OriginalUri,
+    headers: HeaderMap,
+) -> Response {
+    let caller = match verify_request_auth(&headers, &method, &uri, &[]) {
+        Ok(pk) => pk,
+        Err(resp) => return resp,
+    };
+    let group_id = match decode_hex_fixed::<32>(&group_id_hex, "group_id") {
+        Ok(b) => GroupId(b),
+        Err(resp) => return resp,
+    };
+    let inner = state.inner.lock().unwrap();
+    let Some(pen) = inner.pens.get(&group_id) else {
+        return err_resp(StatusCode::NOT_FOUND, "pen not found");
+    };
+    if !CallerRole::inspect(&pen.state, &caller).can_read_pen() {
+        return err_resp(StatusCode::FORBIDDEN, "caller not authorized");
+    }
+    let after = query.after_seq.unwrap_or(0);
+    let rows: Vec<Value> = pen
+        .pobox_shouts
+        .iter()
+        .filter(|(seq, _)| *seq > after)
+        .map(|(seq, raw)| Value::Array(vec![cbor_u64(*seq), Value::Bytes(raw.clone())]))
+        .collect();
+    let mut map = CborMapBuilder::new();
+    map.insert(1, Value::Array(rows));
+    let resp = encode_canonical_value_int_keys(&map.build()).unwrap();
+    cbor_resp(StatusCode::OK, resp)
 }

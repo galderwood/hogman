@@ -29,6 +29,7 @@ use crate::state::{
 };
 
 use super::autorenew::run_autorenew_pass_for_pen;
+use super::events::{PenEventSnapshot, diff_pen_event_snapshots, pen_revoked_event};
 use super::hosting::{
     SelfDialSlot, clear_pen_acme_certs_on_disk, make_self_dial_opener,
     merge_local_hosted_shares_for_self_dial, stop_embedded_host,
@@ -36,7 +37,10 @@ use super::hosting::{
 use super::resolver::{DynamicShareHostResolver, LivePenRouteTable, VerifiedAuthorityRoutes};
 use super::revocation::{Layer0RevocationVerifier, confirm_revoked_or_frozen_in_store};
 use super::runtime::{DaemonInner, RunningPen};
-use super::sync_loop::{PenSseWatchParams, spawn_pen_sse_watcher_with_pobox};
+use super::sync_loop::{
+    PenSseWatchParams, PoboxWake, PoboxWakeSignal, spawn_pen_sse_watcher_with_pobox,
+    spawn_pobox_wake_worker_for_pen,
+};
 
 struct PenSnapshotFromDisk {
     rec: PenClientRecord,
@@ -122,6 +126,9 @@ impl Drop for UncommittedPenStartupGuard {
             running.cancel.cancel();
             if let Some(sse) = running.sse_task.take() {
                 sse.abort();
+            }
+            if let Some(pobox) = running.pobox_worker.take() {
+                pobox.abort();
             }
             if let Some(sync) = running.sync_task.take() {
                 sync.abort();
@@ -272,6 +279,7 @@ impl DaemonInner {
                 .collect()
         };
         for gid in stale_active_ids {
+            self.emit_pen_revoked_if_tracked(&gid, None, "pen removed from local state");
             self.teardown_pen(&gid, true, false).await;
         }
         self.prune_pending_tasks_not_in(&known_ids);
@@ -296,6 +304,13 @@ impl DaemonInner {
             }
 
             if !is_active_status || !item.has_gmk {
+                let revoke_reason = match &item.rec.status {
+                    PenLifecycleStatus::Quarantined { reason, .. } => reason.as_str(),
+                    PenLifecycleStatus::Frozen { .. } => "pen frozen due to equivocation",
+                    PenLifecycleStatus::PendingDelete { .. } => "pen pending deletion",
+                    PenLifecycleStatus::Active => "pen GMK unavailable",
+                };
+                self.emit_pen_revoked_if_tracked(&gid, Some(&item.rec.pen_slug), revoke_reason);
                 self.stop_pending_join_task(&gid);
                 self.teardown_pen(&gid, true, false).await;
                 if matches!(item.rec.status, PenLifecycleStatus::Quarantined { .. })
@@ -377,6 +392,16 @@ impl DaemonInner {
                 }
             };
 
+            let next_event_snap = if !item.authority_log_error {
+                Some(PenEventSnapshot::capture(
+                    &item.rec,
+                    item.authority_state.as_ref(),
+                    &item.resolved_shares,
+                ))
+            } else {
+                None
+            };
+
             if needs_restart_or_start {
                 self.teardown_pen(&gid, true, false).await;
                 let sk_for_host = Ed25519SecretKey::from_bytes(*sk_transport.as_bytes());
@@ -386,6 +411,7 @@ impl DaemonInner {
                         sk_transport,
                         item.authority_routes,
                         item.resolved_shares,
+                        next_event_snap,
                     )
                     .await
                 {
@@ -405,6 +431,9 @@ impl DaemonInner {
                     .await;
                 }
             } else {
+                if let Some(next_snap) = next_event_snap {
+                    self.update_and_emit_pen_events(gid, next_snap);
+                }
                 self.reconcile_embedded_host_for_pen(
                     &item.rec,
                     item.authority_state,
@@ -494,12 +523,48 @@ impl DaemonInner {
         }
     }
 
+    pub(super) fn update_and_emit_pen_events(&self, group_id: GroupId, next: PenEventSnapshot) {
+        let events = {
+            let mut map = self
+                .pen_event_state
+                .lock()
+                .expect("pen_event_state lock poisoned");
+            let prev = map.insert(group_id, next.clone());
+            prev.map(|p| diff_pen_event_snapshots(&p, &next))
+                .unwrap_or_default()
+        };
+        for ev in events {
+            self.event_bus.publish(ev);
+        }
+    }
+
+    pub(super) fn emit_pen_revoked_if_tracked(
+        &self,
+        group_id: &GroupId,
+        fallback_pen_slug: Option<&str>,
+        reason: &str,
+    ) {
+        let tracked = self
+            .pen_event_state
+            .lock()
+            .expect("pen_event_state lock poisoned")
+            .remove(group_id);
+        let pen_slug = tracked
+            .map(|s| s.pen_slug)
+            .or_else(|| fallback_pen_slug.map(ToOwned::to_owned));
+        if let Some(slug) = pen_slug {
+            self.event_bus
+                .publish(pen_revoked_event(slug, group_id, reason));
+        }
+    }
+
     async fn start_pen_runtime(
         self: &Arc<Self>,
         rec: &PenClientRecord,
         sk_transport: Ed25519SecretKey,
         authority_routes: VerifiedAuthorityRoutes,
         resolved_shares: Vec<ResolvedShareRoute>,
+        initial_event_snap: Option<PenEventSnapshot>,
     ) -> anyhow::Result<()> {
         for relay in &rec.allowed_relay_urls {
             validate_control_plane_url("relay", relay, self.config.allow_insecure_http)?;
@@ -606,6 +671,15 @@ impl DaemonInner {
         let head_seq = Arc::new(AtomicU64::new(rec.head_seq));
         let sync_notify = Arc::new(Notify::new());
 
+        let (pobox_wake, pobox_worker) = spawn_pobox_wake_worker_for_pen(
+            self.config.state_dir.clone(),
+            rec.group_id,
+            rec.registry_url.clone(),
+            self.config.allow_insecure_http,
+            Some(self.event_bus.clone()),
+            pen_cancel.clone(),
+        );
+
         let sse_proxy_res = {
             let state_dir = self.config.state_dir.clone();
             let allow_insecure_http = self.config.allow_insecure_http;
@@ -630,6 +704,7 @@ impl DaemonInner {
                     cancel: pen_cancel.clone(),
                 },
                 self.config.state_dir.clone(),
+                pobox_wake.clone(),
             )),
             Err(err) => {
                 tracing::error!(
@@ -644,6 +719,7 @@ impl DaemonInner {
         let sync_task = self.spawn_pen_reconcile_loop(
             rec.group_id,
             Arc::clone(&sync_notify),
+            pobox_wake.clone(),
             pen_cancel.clone(),
         );
 
@@ -668,6 +744,7 @@ impl DaemonInner {
             registered_proxy_port,
             cancel: pen_cancel,
             sse_task,
+            pobox_worker: Some(pobox_worker),
             sync_task: Some(sync_task),
         });
         let mut displaced = None;
@@ -679,6 +756,12 @@ impl DaemonInner {
                 let committed = startup_guard.running.take().expect("just set Some");
                 startup_guard.disarm();
                 displaced = pens.insert(rec.group_id, committed);
+                if let Some(snap) = initial_event_snap {
+                    self.pen_event_state
+                        .lock()
+                        .expect("pen_event_state lock poisoned")
+                        .insert(rec.group_id, snap);
+                }
             }
         }
         if let Some(aborted) = startup_guard.running.take() {
@@ -722,6 +805,7 @@ impl DaemonInner {
         self: &Arc<Self>,
         group_id: GroupId,
         sync_notify: Arc<Notify>,
+        pobox_wake: PoboxWakeSignal,
         pen_cancel: CancellationToken,
     ) -> JoinHandle<()> {
         let inner_weak = Arc::downgrade(self);
@@ -732,12 +816,12 @@ impl DaemonInner {
             ticker.tick().await;
 
             loop {
-                tokio::select! {
+                let periodic_tick = tokio::select! {
                     biased;
                     _ = pen_cancel.cancelled() => break,
-                    _ = sync_notify.notified() => {}
-                    _ = ticker.tick() => {}
-                }
+                    _ = sync_notify.notified() => false,
+                    _ = ticker.tick() => true,
+                };
                 if pen_cancel.is_cancelled() {
                     break;
                 }
@@ -756,6 +840,12 @@ impl DaemonInner {
                     }
                     Ok(Some(out)) => {
                         if !out.registry_access_denied && !pen_cancel.is_cancelled() {
+                            // Trigger #3 (`DX-07`/`RT-04`): drain queued direct + shout PO Box
+                            // mail on periodic reconcile ticks so mail queued while offline is
+                            // delivered automatically even if SSE missed a wake frame.
+                            if periodic_tick {
+                                pobox_wake.wake(PoboxWake::Both);
+                            }
                             match run_autorenew_pass_for_pen(
                                 &inner.config.state_dir,
                                 group_id,
@@ -957,6 +1047,7 @@ impl DaemonInner {
                     group_id = %group_id.to_hex(),
                     "pen was removed from local store during sync; tearing down pen proxy and endpoint"
                 );
+                self.emit_pen_revoked_if_tracked(&group_id, None, "pen removed from local state");
                 self.teardown_pen(&group_id, true, from_sync_task).await;
                 self.publish_snapshots().await;
                 return Ok(None);
@@ -972,6 +1063,14 @@ impl DaemonInner {
                 pending_delete = outcome.pending_delete,
                 "verified Layer-0 revocation/freeze/pending-delete detected; tearing down pen proxy and endpoint"
             );
+            let reason = if outcome.revoked {
+                "device revoked in verified Layer-0 authority log"
+            } else if outcome.frozen {
+                "pen frozen due to active-epoch equivocation"
+            } else {
+                "pen pending deletion"
+            };
+            self.emit_pen_revoked_if_tracked(&group_id, Some(&outcome.pen_slug), reason);
             self.teardown_pen(&group_id, true, from_sync_task).await;
             if outcome.revoked {
                 clear_pen_acme_certs_on_disk(&self.config.state_dir, &group_id).await;
@@ -990,6 +1089,8 @@ impl DaemonInner {
         }
 
         if let Some(rec) = updated_rec {
+            let next_event_snap =
+                PenEventSnapshot::capture(&rec, state_opt.as_ref(), &resolved_shares);
             let mut relay_sync_target: Option<Vec<Url>> = None;
             {
                 let mut pens = self.active_pens.lock().await;
@@ -1015,6 +1116,7 @@ impl DaemonInner {
                     }
                 }
             }
+            self.update_and_emit_pen_events(group_id, next_event_snap);
             if let Some(new_relays) = relay_sync_target
                 && let Err(err) = self
                     .endpoint_mgr
@@ -1135,6 +1237,9 @@ impl DaemonInner {
             .clear();
         if let Some(sse_task) = running.sse_task.take() {
             sse_task.abort();
+        }
+        if let Some(pobox_worker) = running.pobox_worker.take() {
+            pobox_worker.abort();
         }
         if let Some(sync_task) = running.sync_task.take()
             && !from_sync_task

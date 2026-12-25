@@ -32,15 +32,21 @@ pub(crate) use fs_security::{
 #[cfg(unix)]
 pub(crate) use fs_security::{unix_o_directory, unix_o_nofollow, unix_o_nonblock};
 pub use pobox::{
-    AgentResultMeta, InboxEntry, InboxKind, MAX_AGENT_RESULTS, MAX_INBOX_ENTRIES,
-    MAX_REPLAY_PER_PEN, MAX_REPLAY_PER_SENDER, MAX_SEALED_SECRETS, POBOX_REPLAY_RETENTION_SECS,
-    PoboxDoorIndexEntry, PoboxReplayCache, SealedSecretIndexEntry, SentDmEntry, StoredDoorSecret,
-    advance_shout_cursor, append_inbox_entries, append_sent_dm_entry, delete_door_secret,
-    delete_sealed_secret, get_shout_cursor, list_agent_results, list_door_index,
-    list_inbox_entries, list_sealed_secrets, list_sent_dm_entries, load_agent_result_bytes,
-    load_door_secret, read_sealed_secret, reset_clock_watermark, save_door_secret,
-    store_agent_result, store_sealed_secret, sweep_expired_door_keys, sweep_expired_sealed_secrets,
-    wipe_pen_pobox_doors_locked,
+    AGENT_RESULT_ENVELOPE_VERSION, AGENT_RESULT_TTL_SECS, AgentResultEnvelope, AgentResultMeta,
+    InboxEntry, InboxKind, MAX_AGENT_RESULT_APP_LEN, MAX_AGENT_RESULT_CONTENT_TYPE_LEN,
+    MAX_AGENT_RESULT_JSON_DEPTH, MAX_AGENT_RESULTS, MAX_AGENT_RESULTS_TOTAL_BYTES,
+    MAX_INBOX_ENTRIES, MAX_REPLAY_PER_PEN, MAX_REPLAY_PER_SENDER, MAX_SEALED_SECRETS,
+    POBOX_REPLAY_RETENTION_SECS, PoboxDoorIndexEntry, PoboxReplayCache, ProjectedAgentResult,
+    SealedSecretIndexEntry, SentDmEntry, StoredDoorSecret, advance_shout_cursor,
+    append_inbox_entries, append_sent_dm_entry, delete_agent_result, delete_door_secret,
+    delete_sealed_secret, get_shout_cursor, list_agent_results, list_agent_results_filtered,
+    list_door_index, list_inbox_entries, list_inbox_entries_in_dir, list_sealed_secrets,
+    list_sealed_secrets_in_dir, list_sent_dm_entries, load_agent_result_bytes,
+    load_agent_result_bytes_in_dir, load_door_secret, project_agent_result, read_sealed_secret,
+    reset_clock_watermark, save_door_secret, sealed_secret_size_bytes_metadata_only,
+    store_agent_result, store_sealed_secret, sweep_expired_agent_results, sweep_expired_door_keys,
+    sweep_expired_sealed_secrets, validate_agent_result_app, validate_agent_result_content_type,
+    validate_json_nesting_depth, wipe_pen_pobox_doors_locked,
 };
 pub(crate) use pobox::{
     PendingInboxMessage, record_and_append_inbox_batch_atomic,

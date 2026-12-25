@@ -41,114 +41,24 @@ pub struct Cli {
 #[derive(Debug, Subcommand)]
 pub enum Commands {
     /// Initialize a new pen, generating a 24-word offline recovery phrase and signed Genesis op.
-    Init {
-        /// Optional single-use `PIG-XXXX-XXXX` sign-up code.
-        #[arg(
-            value_name = "CODE",
-            conflicts_with_all = ["code_flag", "claim_code_file", "claim_code_stdin", "admission_voucher_file"]
-        )]
-        code: Option<String>,
-
-        /// Optional single-use `PIG-XXXX-XXXX` sign-up code (flag form).
-        #[arg(
-            long = "code",
-            value_name = "CODE",
-            hide = true,
-            conflicts_with_all = ["code", "claim_code_file", "claim_code_stdin", "admission_voucher_file"]
-        )]
-        code_flag: Option<String>,
-
-        /// Short pen slug (`3..=20` lowercase RFC 1123 chars, no `--`). Prompted interactively if omitted in a TTY.
-        #[arg(long)]
-        pen: Option<String>,
-
-        /// Human-readable pen display name (defaults to `--pen` slug; stored only inside GMK-encrypted directory).
-        #[arg(long, hide = true)]
-        name: Option<String>,
-
-        /// Dedicated pen apex domain (defaults to `config.json` `apex` or `p.hogpen.network`).
-        #[arg(long, hide = true)]
-        apex: Option<String>,
-
-        /// Member handle for the founding owner device (`[a-z0-9_-]`). Prompted interactively if omitted in a TTY.
-        #[arg(long)]
-        handle: Option<String>,
-
-        /// Device display name for the founding device (`^[a-z0-9][a-z0-9-]{0,31}$`). Prompted interactively if omitted in a TTY.
-        #[arg(long)]
-        device_name: Option<String>,
-
-        /// Registry base URL (defaults to `config.json` `registry_url` or `https://registry.hogman.network`).
-        #[arg(long, hide = true)]
-        registry: Option<Url>,
-
-        /// Authoritative allowed relay URL(s) for this pen.
-        #[arg(long = "relay", hide = true)]
-        relays: Vec<Url>,
-
-        /// Mark the founding device as a `hostd` server (default on unless `--client-only` is set).
-        #[arg(long, hide = true, conflicts_with = "client_only")]
-        server: bool,
-
-        /// Keep this device as a cold-owner client only (disables default hosting on `hogman init`).
-        #[arg(long, conflicts_with = "server")]
-        client_only: bool,
-
-        /// Skip launching the system browser automatically during `/cli` hand-off (prints the link instead).
-        #[arg(long, hide = true)]
-        no_browser_open: bool,
-
-        /// Create Genesis locally without POSTing to `hogman-registry`.
-        #[arg(long, hide = true)]
-        offline: bool,
-
-        /// Skip automatic per-user background service installation (also honored via `HOGMAN_NO_SERVICE=1`).
-        #[arg(long, hide = true)]
-        no_service: bool,
-
-        /// Skip automatic browser Native Messaging host registration.
-        #[arg(long, hide = true)]
-        no_browser_setup: bool,
-
-        /// Path to a JSON `SignupAdmissionVoucher` file (`-` for stdin; never passed directly on argv).
-        #[arg(
-            long,
-            hide = true,
-            env = "HOGMAN_ADMISSION_VOUCHER_FILE",
-            conflicts_with_all = ["code", "code_flag", "claim_code_file", "claim_code_stdin", "email"]
-        )]
-        admission_voucher_file: Option<PathBuf>,
-
-        /// Path to a file containing a single-use `PIG-XXXX-XXXX` signup claim code (`<= 256 B`, `O_NOFOLLOW`).
-        #[arg(
-            long,
-            hide = true,
-            conflicts_with_all = ["code", "code_flag", "claim_code_stdin", "admission_voucher_file"]
-        )]
-        claim_code_file: Option<PathBuf>,
-
-        /// Read a single-use `PIG-XXXX-XXXX` signup claim code from stdin (or interactive no-echo prompt).
-        #[arg(
-            long,
-            hide = true,
-            conflicts_with_all = ["code", "code_flag", "claim_code_file", "admission_voucher_file"]
-        )]
-        claim_code_stdin: bool,
-
-        /// Optional email address for claim-code signup admission.
-        #[arg(long, hide = true, conflicts_with = "admission_voucher_file")]
-        email: Option<String>,
-
-        /// Signup admission service base URL (strictly `https://` in release builds).
-        #[arg(long, hide = true)]
-        signup_url: Option<Url>,
-    },
+    Init(Box<InitArgs>),
 
     /// Show local read-only status of joined pens, members, and devices (zero network calls).
     Status {
         /// Filter status output to a specific pen slug.
         #[arg(long)]
         pen: Option<String>,
+    },
+
+    /// Print the local loopback HTTP CONNECT proxy URL (`http://127.0.0.1:<port>`) for a running pen.
+    ProxyUrl {
+        /// Pen slug or 64-hex `GroupID` (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long, conflicts_with = "all")]
+        pen: Option<String>,
+
+        /// List proxy URLs for all active pens with running daemon proxies.
+        #[arg(long, conflicts_with = "pen")]
+        all: bool,
     },
 
     /// Manage personal devices in a pen (add another device for your member account).
@@ -188,42 +98,7 @@ pub enum Commands {
     },
 
     /// Knock on a PO Box public drop-slot door using a strict `hgd1.` door key.
-    Knock {
-        /// Strict `hgd1.<door_id>.<payload_pin>.<door_secret>` door key from `hogman open`.
-        door_key: Option<String>,
-
-        /// Read the `hgd1.` door key from stdin (avoids shell history and argv exposure).
-        #[arg(long, conflicts_with = "door_key")]
-        stdin: bool,
-
-        /// Member handle to request when joining a pen (prompted if omitted).
-        #[arg(long)]
-        handle: Option<String>,
-
-        /// Device display name (`^[a-z0-9][a-z0-9-]{0,31}$`). Prompted if omitted.
-        #[arg(long)]
-        device_name: Option<String>,
-
-        /// Request hosting server authority (requires exact `SERVER` owner confirmation).
-        #[arg(long)]
-        server: bool,
-
-        /// Return immediately after submitting the knock without polling for approval.
-        #[arg(long, hide = true)]
-        no_wait: bool,
-
-        /// Skip automatic per-user background service installation (also honored via `HOGMAN_NO_SERVICE=1`).
-        #[arg(long, hide = true)]
-        no_service: bool,
-
-        /// Skip automatic browser Native Messaging host registration.
-        #[arg(long, hide = true)]
-        no_browser_setup: bool,
-
-        /// Registry base URL (defaults to `config.json` `registry_url` or `https://registry.hogman.network`).
-        #[arg(long, hide = true)]
-        registry: Option<Url>,
-    },
+    Knock(Box<KnockArgs>),
 
     /// Close an open PO Box drop-slot door and wipe its local ephemeral secret.
     ///
@@ -262,23 +137,8 @@ pub enum Commands {
         no_auto_renew: bool,
     },
 
-    /// Send an end-to-end encrypted direct message or sealed secret to a member handle.
-    Msg {
-        /// Recipient member handle (e.g. `@alice` or `alice`).
-        recipient: String,
-
-        /// Plaintext message body (mutually exclusive with `--secret-file`).
-        #[arg(conflicts_with = "secret_file")]
-        text: Option<String>,
-
-        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
-        #[arg(long)]
-        pen: Option<String>,
-
-        /// Path to a private file to send as a sealed `SecretDrop` (mutually exclusive with text).
-        #[arg(long, conflicts_with = "text")]
-        secret_file: Option<PathBuf>,
-    },
+    /// Send an end-to-end encrypted direct message, sealed secret, or typed `--app` payload.
+    Msg(Box<MsgArgs>),
 
     /// Post a GMK-encrypted shout to a pen (use `--pin` as owner to pin an announcement).
     Shout {
@@ -483,52 +343,7 @@ pub enum Commands {
     /// and revokes all active ACME CertGrants so zero thief-added devices, shares, or grants survive.
     /// Prints a preview plan and requires typing the pen slug to confirm (or `--yes` non-interactively);
     /// pass `--dry-run` to preview without signing or mutating state.
-    Recover {
-        /// Pen slug to recover (explicitly required).
-        #[arg(long)]
-        pen: String,
-
-        /// Explicit 64-hex active device pubkey(s) to KEEP during default revoke-all-others
-        /// recovery (repeatable).
-        #[arg(long = "keep-device", conflicts_with = "keep_all_others")]
-        keep_devices: Vec<String>,
-
-        /// Preview the exact devices, grants, shares, and relays affected without signing,
-        /// submitting, or modifying any local or remote state.
-        #[arg(long)]
-        dry_run: bool,
-
-        /// Skip the interactive pen-slug confirmation prompt (required for non-interactive runs).
-        #[arg(short = 'y', long, hide = true)]
-        yes: bool,
-
-        /// Explicit 64-hex device pubkey(s) to revoke atomically during `RotateOwner` (repeatable).
-        /// By default all other active devices are revoked; pass `--keep-all-others` to revoke
-        /// ONLY the explicitly listed `--revoke` device(s).
-        #[arg(long = "revoke", hide = true)]
-        revoke: Vec<String>,
-
-        /// Keep all currently active devices except those explicitly listed via `--revoke`
-        /// (surgical revocation mode; overrides the safe revoke-all-others default).
-        #[arg(long = "keep-all-others", hide = true, conflicts_with_all = ["keep_devices", "revoke_all_others"])]
-        keep_all_others: bool,
-
-        /// Explicitly revoke every active Layer-0 device except this local device (safe default).
-        #[arg(
-            long = "revoke-all-others",
-            hide = true,
-            conflicts_with = "keep_all_others"
-        )]
-        revoke_all_others: bool,
-
-        /// Optional explicit path to a persisted Layer-0 authority log file.
-        #[arg(long, hide = true)]
-        authority_log: Option<PathBuf>,
-
-        /// Build and persist `RotateOwner` locally without POSTing to `hogman-registry`.
-        #[arg(long, hide = true)]
-        offline: bool,
-    },
+    Recover(Box<RecoverArgs>),
 
     /// Run V2 diagnostics (relay V3/proxy preflight, socket permissions, Safari Private Relay, certs).
     Doctor {
@@ -552,37 +367,7 @@ pub enum Commands {
 
     /// Run the read-only Chrome/Firefox Native Messaging host (`network.hogman.browser`).
     #[command(hide = true)]
-    NativeHost {
-        /// Local daemon Unix socket path (`0600`) or Windows named pipe.
-        #[arg(long)]
-        socket: Option<PathBuf>,
-
-        /// Print Chrome or Firefox Native Messaging manifest JSON instead of running stdio loop.
-        #[arg(long, value_enum)]
-        print_manifest: Option<BrowserTarget>,
-
-        /// Windows Chromium `--parent-window=<hwnd>` argument (optional, hidden).
-        #[arg(long = "parent-window", hide = true)]
-        parent_window: Option<String>,
-
-        /// Debug/test-only extension ID override (compiled out of release builds).
-        #[cfg(any(test, debug_assertions))]
-        #[arg(long = "extension-id")]
-        extension_ids: Vec<String>,
-
-        /// Debug/test-only bypass of browser caller origin verification (compiled out of release builds).
-        #[cfg(any(test, debug_assertions))]
-        #[arg(long, hide = true)]
-        insecure_allow_no_origin: bool,
-
-        /// Browser-supplied caller origin arguments (e.g. `chrome-extension://<id>/` or `<manifest_path> <gecko_id>`).
-        #[arg(
-            trailing_var_arg = true,
-            allow_hyphen_values = true,
-            value_name = "ORIGIN_ARGS"
-        )]
-        origin_args: Vec<String>,
-    },
+    NativeHost(Box<NativeHostArgs>),
 
     /// Manage the unified per-user `hogman-daemon` background service (zero `sudo`).
     Service {
@@ -591,33 +376,7 @@ pub enum Commands {
     },
 
     /// Register or manage browser Native Messaging manifests (`network.hogman.browser.json`, zero `sudo`).
-    BrowserSetup {
-        /// Inspect registered browser manifests and the `hogman-native-host` launcher without making changes.
-        #[arg(long, conflicts_with = "uninstall")]
-        status: bool,
-
-        /// Remove all `network.hogman.browser.json` manifests and the `hogman-native-host` launcher.
-        #[arg(long, conflicts_with = "status")]
-        uninstall: bool,
-
-        /// Register manifests for all supported browsers on this OS even if no profile directory exists yet.
-        #[arg(long, conflicts_with_all = ["status", "uninstall"])]
-        all: bool,
-
-        /// Explicit absolute path to the `hogman` executable (defaults to the current executable).
-        #[arg(long, hide = true)]
-        binary: Option<PathBuf>,
-
-        /// Debug/test-only unpacked Chrome extension ID (`^[a-p]{32}$`, compiled out of release builds).
-        #[cfg(any(test, debug_assertions))]
-        #[arg(long = "chrome-id", hide = true)]
-        chrome_ids: Vec<String>,
-
-        /// Debug/test-only unpacked Firefox Gecko extension ID (compiled out of release builds).
-        #[cfg(any(test, debug_assertions))]
-        #[arg(long = "firefox-id", hide = true)]
-        firefox_ids: Vec<String>,
-    },
+    BrowserSetup(Box<BrowserSetupArgs>),
 
     /// Verify and install a dual-signed (`Ed25519` + `ML-DSA-87`) Hogman V2 client release.
     Update {
@@ -653,6 +412,300 @@ pub enum Commands {
     },
 }
 
+/// Arguments for `hogman init`.
+#[derive(Debug, Args)]
+pub struct InitArgs {
+    /// Optional single-use `PIG-XXXX-XXXX` sign-up code.
+    #[arg(
+        value_name = "CODE",
+        conflicts_with_all = ["code_flag", "claim_code_file", "claim_code_stdin", "admission_voucher_file"]
+    )]
+    pub code: Option<String>,
+
+    /// Optional single-use `PIG-XXXX-XXXX` sign-up code (flag form).
+    #[arg(
+        long = "code",
+        value_name = "CODE",
+        hide = true,
+        conflicts_with_all = ["code", "claim_code_file", "claim_code_stdin", "admission_voucher_file"]
+    )]
+    pub code_flag: Option<String>,
+
+    /// Short pen slug (`3..=20` lowercase RFC 1123 chars, no `--`). Prompted interactively if omitted in a TTY.
+    #[arg(long)]
+    pub pen: Option<String>,
+
+    /// Human-readable pen display name (defaults to `--pen` slug; stored only inside GMK-encrypted directory).
+    #[arg(long, hide = true)]
+    pub name: Option<String>,
+
+    /// Dedicated pen apex domain (defaults to `config.json` `apex` or `p.hogpen.network`).
+    #[arg(long, hide = true)]
+    pub apex: Option<String>,
+
+    /// Member handle for the founding owner device (`[a-z0-9_-]`). Prompted interactively if omitted in a TTY.
+    #[arg(long)]
+    pub handle: Option<String>,
+
+    /// Device display name for the founding device (`^[a-z0-9][a-z0-9-]{0,31}$`). Prompted interactively if omitted in a TTY.
+    #[arg(long)]
+    pub device_name: Option<String>,
+
+    /// Registry base URL (defaults to `config.json` `registry_url` or `https://registry.hogman.network`).
+    #[arg(long, hide = true)]
+    pub registry: Option<Url>,
+
+    /// Authoritative allowed relay URL(s) for this pen.
+    #[arg(long = "relay", hide = true)]
+    pub relays: Vec<Url>,
+
+    /// Mark the founding device as a `hostd` server (default on unless `--client-only` is set).
+    #[arg(long, hide = true, conflicts_with = "client_only")]
+    pub server: bool,
+
+    /// Keep this device as a cold-owner client only (disables default hosting on `hogman init`).
+    #[arg(long, conflicts_with = "server")]
+    pub client_only: bool,
+
+    /// Skip launching the system browser automatically during `/cli` hand-off (prints the link instead).
+    #[arg(long, hide = true)]
+    pub no_browser_open: bool,
+
+    /// Create Genesis locally without POSTing to `hogman-registry`.
+    #[arg(long, hide = true)]
+    pub offline: bool,
+
+    /// Skip automatic per-user background service installation (also honored via `HOGMAN_NO_SERVICE=1`).
+    #[arg(long, hide = true)]
+    pub no_service: bool,
+
+    /// Skip automatic browser Native Messaging host registration.
+    #[arg(long, hide = true)]
+    pub no_browser_setup: bool,
+
+    /// Path to a JSON `SignupAdmissionVoucher` file (`-` for stdin; never passed directly on argv).
+    #[arg(
+        long,
+        hide = true,
+        env = "HOGMAN_ADMISSION_VOUCHER_FILE",
+        conflicts_with_all = ["code", "code_flag", "claim_code_file", "claim_code_stdin", "email"]
+    )]
+    pub admission_voucher_file: Option<PathBuf>,
+
+    /// Path to a file containing a single-use `PIG-XXXX-XXXX` signup claim code (`<= 256 B`, `O_NOFOLLOW`).
+    #[arg(
+        long,
+        hide = true,
+        conflicts_with_all = ["code", "code_flag", "claim_code_stdin", "admission_voucher_file"]
+    )]
+    pub claim_code_file: Option<PathBuf>,
+
+    /// Read a single-use `PIG-XXXX-XXXX` signup claim code from stdin (or interactive no-echo prompt).
+    #[arg(
+        long,
+        hide = true,
+        conflicts_with_all = ["code", "code_flag", "claim_code_file", "admission_voucher_file"]
+    )]
+    pub claim_code_stdin: bool,
+
+    /// Optional email address for claim-code signup admission.
+    #[arg(long, hide = true, conflicts_with = "admission_voucher_file")]
+    pub email: Option<String>,
+
+    /// Signup admission service base URL (strictly `https://` in release builds).
+    #[arg(long, hide = true)]
+    pub signup_url: Option<Url>,
+}
+
+/// Arguments for `hogman knock`.
+#[derive(Debug, Args)]
+pub struct KnockArgs {
+    /// Strict `hgd1.<door_id>.<payload_pin>.<door_secret>` door key from `hogman open`.
+    pub door_key: Option<String>,
+
+    /// Read the `hgd1.` door key from stdin (avoids shell history and argv exposure).
+    #[arg(long, conflicts_with = "door_key")]
+    pub stdin: bool,
+
+    /// Member handle to request when joining a pen (prompted if omitted).
+    #[arg(long)]
+    pub handle: Option<String>,
+
+    /// Device display name (`^[a-z0-9][a-z0-9-]{0,31}$`). Prompted if omitted.
+    #[arg(long)]
+    pub device_name: Option<String>,
+
+    /// Request hosting server authority (requires exact `SERVER` owner confirmation).
+    #[arg(long)]
+    pub server: bool,
+
+    /// Print the 6-digit verification code and return immediately after submitting the knock without waiting up to 120s for owner approval (recommended for scripted/bot joins).
+    #[arg(long)]
+    pub no_wait: bool,
+
+    /// Skip automatic per-user background service installation (also honored via `HOGMAN_NO_SERVICE=1`).
+    #[arg(long, hide = true)]
+    pub no_service: bool,
+
+    /// Skip automatic browser Native Messaging host registration.
+    #[arg(long, hide = true)]
+    pub no_browser_setup: bool,
+
+    /// Registry base URL (defaults to `config.json` `registry_url` or `https://registry.hogman.network`).
+    #[arg(long, hide = true)]
+    pub registry: Option<Url>,
+}
+
+/// Arguments for `hogman msg`.
+#[derive(Debug, Args)]
+pub struct MsgArgs {
+    /// Positional arguments: `<recipient> [text]` for handle DMs, or optional inline
+    /// `<payload>` when `--peer` is set.
+    #[arg(value_name = "ARGS")]
+    pub args: Vec<String>,
+
+    /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
+    #[arg(long)]
+    pub pen: Option<String>,
+
+    /// Target single active device (`64-hex peer_id` or `@handle/device`; required for `--app`).
+    #[arg(long, value_name = "PEER")]
+    pub peer: Option<String>,
+
+    /// Typed `AgentResult` application namespace (`^[a-z0-9][a-z0-9._/-]{0,63}$`, requires `--peer`).
+    #[arg(long, requires = "peer", conflicts_with = "secret_file")]
+    pub app: Option<String>,
+
+    /// MIME type for `--app` payloads (defaults to `application/json`).
+    #[arg(long, hide = true, requires = "app")]
+    pub content_type: Option<String>,
+
+    /// Read payload bytes from stdin (mutually exclusive with `--file` and inline payload).
+    #[arg(long, conflicts_with_all = ["file", "secret_file"])]
+    pub stdin: bool,
+
+    /// Read payload bytes from a private file (`<= 44 KiB` CBOR envelope, mutually exclusive with `--stdin` and inline payload).
+    #[arg(long, conflicts_with_all = ["stdin", "secret_file"])]
+    pub file: Option<PathBuf>,
+
+    /// Path to a private file to send as a sealed `SecretDrop` (mutually exclusive with text and `--app`).
+    #[arg(long, conflicts_with_all = ["app", "stdin", "file"])]
+    pub secret_file: Option<PathBuf>,
+}
+
+/// Arguments for `hogman recover`.
+#[derive(Debug, Args)]
+pub struct RecoverArgs {
+    /// Pen slug to recover (explicitly required).
+    #[arg(long)]
+    pub pen: String,
+
+    /// Explicit 64-hex active device pubkey(s) to KEEP during default revoke-all-others
+    /// recovery (repeatable).
+    #[arg(long = "keep-device", conflicts_with = "keep_all_others")]
+    pub keep_devices: Vec<String>,
+
+    /// Preview the exact devices, grants, shares, and relays affected without signing,
+    /// submitting, or modifying any local or remote state.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Skip the interactive pen-slug confirmation prompt (required for non-interactive runs).
+    #[arg(short = 'y', long, hide = true)]
+    pub yes: bool,
+
+    /// Explicit 64-hex device pubkey(s) to revoke atomically during `RotateOwner` (repeatable).
+    /// By default all other active devices are revoked; pass `--keep-all-others` to revoke
+    /// ONLY the explicitly listed `--revoke` device(s).
+    #[arg(long = "revoke", hide = true)]
+    pub revoke: Vec<String>,
+
+    /// Keep all currently active devices except those explicitly listed via `--revoke`
+    /// (surgical revocation mode; overrides the safe revoke-all-others default).
+    #[arg(long = "keep-all-others", hide = true, conflicts_with_all = ["keep_devices", "revoke_all_others"])]
+    pub keep_all_others: bool,
+
+    /// Explicitly revoke every active Layer-0 device except this local device (safe default).
+    #[arg(
+        long = "revoke-all-others",
+        hide = true,
+        conflicts_with = "keep_all_others"
+    )]
+    pub revoke_all_others: bool,
+
+    /// Optional explicit path to a persisted Layer-0 authority log file.
+    #[arg(long, hide = true)]
+    pub authority_log: Option<PathBuf>,
+
+    /// Build and persist `RotateOwner` locally without POSTing to `hogman-registry`.
+    #[arg(long, hide = true)]
+    pub offline: bool,
+}
+
+/// Arguments for `hogman native-host`.
+#[derive(Debug, Args)]
+pub struct NativeHostArgs {
+    /// Local daemon Unix socket path (`0600`) or Windows named pipe.
+    #[arg(long)]
+    pub socket: Option<PathBuf>,
+
+    /// Print Chrome or Firefox Native Messaging manifest JSON instead of running stdio loop.
+    #[arg(long, value_enum)]
+    pub print_manifest: Option<BrowserTarget>,
+
+    /// Windows Chromium `--parent-window=<hwnd>` argument (optional, hidden).
+    #[arg(long = "parent-window", hide = true)]
+    pub parent_window: Option<String>,
+
+    /// Debug/test-only extension ID override (compiled out of release builds).
+    #[cfg(any(test, debug_assertions))]
+    #[arg(long = "extension-id")]
+    pub extension_ids: Vec<String>,
+
+    /// Debug/test-only bypass of browser caller origin verification (compiled out of release builds).
+    #[cfg(any(test, debug_assertions))]
+    #[arg(long, hide = true)]
+    pub insecure_allow_no_origin: bool,
+
+    /// Browser-supplied caller origin arguments (e.g. `chrome-extension://<id>/` or `<manifest_path> <gecko_id>`).
+    #[arg(
+        trailing_var_arg = true,
+        allow_hyphen_values = true,
+        value_name = "ORIGIN_ARGS"
+    )]
+    pub origin_args: Vec<String>,
+}
+
+/// Arguments for `hogman browser-setup`.
+#[derive(Debug, Args)]
+pub struct BrowserSetupArgs {
+    /// Inspect registered browser manifests and the `hogman-native-host` launcher without making changes.
+    #[arg(long, conflicts_with = "uninstall")]
+    pub status: bool,
+
+    /// Remove all `network.hogman.browser.json` manifests and the `hogman-native-host` launcher.
+    #[arg(long, conflicts_with = "status")]
+    pub uninstall: bool,
+
+    /// Register manifests for all supported browsers on this OS even if no profile directory exists yet.
+    #[arg(long, conflicts_with_all = ["status", "uninstall"])]
+    pub all: bool,
+
+    /// Explicit absolute path to the `hogman` executable (defaults to the current executable).
+    #[arg(long, hide = true)]
+    pub binary: Option<PathBuf>,
+
+    /// Debug/test-only unpacked Chrome extension ID (`^[a-p]{32}$`, compiled out of release builds).
+    #[cfg(any(test, debug_assertions))]
+    #[arg(long = "chrome-id", hide = true)]
+    pub chrome_ids: Vec<String>,
+
+    /// Debug/test-only unpacked Firefox Gecko extension ID (compiled out of release builds).
+    #[cfg(any(test, debug_assertions))]
+    #[arg(long = "firefox-id", hide = true)]
+    pub firefox_ids: Vec<String>,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum DeviceCommand {
     /// Inspect `AddOwnDevice` PO Box drops, verify the 6-digit SAS code, and forward to the owner.
@@ -667,7 +720,7 @@ pub enum DeviceCommand {
     },
 }
 
-/// Arguments for `hogman inbox [--pen <slug>]` OR `hogman inbox read-secret <msg_id> --out <path>`.
+/// Arguments for `hogman inbox [--pen <slug>]`, `--watch`, `--shouts`, `read-secret`, or `delete`.
 #[derive(Debug, Args)]
 #[command(args_conflicts_with_subcommands = true)]
 pub struct InboxArgs {
@@ -677,6 +730,30 @@ pub struct InboxArgs {
     /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
     #[arg(long)]
     pub pen: Option<String>,
+
+    /// Stream incoming messages as compact single-line NDJSON (with `--json`) via `hogman daemon`.
+    #[arg(long, conflicts_with_all = ["shouts", "reset_clock_guard"])]
+    pub watch: bool,
+
+    /// Read non-interactive `#pen` shout history (with `--json`, matches `GET /v1/pens/{pen}/shouts`).
+    #[arg(long, conflicts_with_all = ["watch", "app", "from_start", "standalone", "reset_clock_guard"])]
+    pub shouts: bool,
+
+    /// Filter `--watch` output strictly to `AgentResult` messages matching this app namespace.
+    #[arg(long, requires = "watch")]
+    pub app: Option<String>,
+
+    /// Replay existing local messages before streaming new arrivals (`--watch` only).
+    #[arg(long, requires = "watch", conflicts_with = "since")]
+    pub from_start: bool,
+
+    /// Resume after a previously seen message cursor (`<msg_id>`, `<sender>:<msg_id>`, `<ts>:<sender>:<msg_id>`, or shout seq).
+    #[arg(long, conflicts_with = "from_start")]
+    pub since: Option<String>,
+
+    /// Explicitly run `--watch` in standalone mode (acquires `daemon.lock` and syncs directly without `hogman daemon`).
+    #[arg(long, hide = true, requires = "watch")]
+    pub standalone: bool,
 
     /// Hidden recovery flag: lower only the replay cache's `max_now_seen_unix` clock watermark
     /// to current time after fixing a backward clock jump (preserving all replay entries/floors).
@@ -702,6 +779,20 @@ pub enum InboxCommand {
         /// Overwrite an existing output file at `--out`.
         #[arg(long)]
         force: bool,
+    },
+
+    /// Zero-wipe and delete a consumed local `AgentResult` blob and tombstone `replay.json`.
+    Delete {
+        /// 64-hex `peer_id` of the sender (sender-scoped to avoid cross-sender `msg_id` collisions).
+        #[arg(long, value_name = "PEER_ID_HEX")]
+        sender: String,
+
+        /// 32-hex `msg_id` of the local `AgentResult` blob to delete.
+        msg_id: String,
+
+        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
+        pen: Option<String>,
     },
 }
 
@@ -795,6 +886,14 @@ pub struct ShareArgs {
     /// Disable the folder opaque-origin sandbox CSP (only use for folders whose HTML/JS you fully trust).
     #[arg(long, hide = true, conflicts_with = "download_only")]
     pub trusted_site: bool,
+
+    /// Inject verified `X-Hogman-Peer-Id`, `X-Hogman-Scope`, and `X-Hogman-Share` headers to local HTTP/HTTPS web upstreams (loopback only unless `--allow-lan-identity-headers` is also passed).
+    #[arg(long)]
+    pub identity_headers: bool,
+
+    /// Permit `--identity-headers` on non-loopback LAN HTTP/HTTPS web upstreams (requires `--identity-headers`).
+    #[arg(long, hide = true, requires = "identity_headers")]
+    pub allow_lan_identity_headers: bool,
 
     /// Optional override path to the local `0600` `shares.json` file.
     #[arg(long, hide = true)]

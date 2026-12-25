@@ -31,9 +31,10 @@ use hogman_dag::{
 
 use crate::registry_client::{PoboxDirectRejection, RegistryClient};
 use crate::state::{
-    ClientStore, InboxEntry, InboxKind, KeychainStore, PoboxReplayCache, advance_shout_cursor,
-    append_inbox_entries, delete_sealed_secret, get_shout_cursor, read_sealed_secret,
-    store_agent_result, store_sealed_secret, sweep_expired_sealed_secrets,
+    ClientStore, InboxEntry, InboxKind, KeychainStore, PendingInboxMessage, delete_sealed_secret,
+    get_shout_cursor, read_sealed_secret, record_and_append_inbox_batch_atomic,
+    record_and_store_agent_result_atomic, record_and_store_sealed_secret_atomic,
+    sweep_expired_sealed_secrets,
 };
 
 /// Hydrates and verifies the latest encrypted directory snapshot for PO Box commands.
@@ -740,8 +741,8 @@ pub async fn sync_direct_inbox(
         fetched: raw_envelopes.len(),
         ..Default::default()
     };
-    let mut replay_shadow = PoboxReplayCache::load(store, &group_id)?;
     let mut ack_ids: Vec<[u8; POBOX_ID_LEN]> = Vec::new();
+    let mut pending_texts: Vec<PendingInboxMessage> = Vec::new();
 
     for raw_cbor in raw_envelopes {
         let env = match DirectEnvelope::from_canonical_cbor(&raw_cbor) {
@@ -787,21 +788,10 @@ pub async fn sync_direct_inbox(
             continue;
         }
 
-        // Check anti-replay on a shadow copy first so persistence always happens BEFORE committing
-        // the replay entry (crash-safe: a failed write never turns a message into a silent dup).
         let sender_pk_bytes = *payload.sender_pubkey.as_bytes();
-        let mut probe = replay_shadow.clone();
-        let is_new =
-            probe.check_and_record(sender_pk_bytes, env.msg_id, payload.sent_at_unix, now_unix)?;
-        if !is_new {
-            outcome.duplicates_acked += 1;
-            ack_ids.push(env.msg_id);
-            continue;
-        }
-
-        // Persist strictly BEFORE replay commit and BEFORE /ack.
         let sender_pubkey_hex = payload.sender_pubkey.to_hex();
         let sent_at_unix = payload.sent_at_unix;
+
         match &mut payload.body {
             MailBody::TextMessage(text) => {
                 let entry = InboxEntry {
@@ -813,28 +803,42 @@ pub async fn sync_direct_inbox(
                     shout_seq: None,
                     body_text: std::mem::take(text),
                 };
-                append_inbox_entries(store, &group_id, &[entry])?;
-                outcome.accepted_text += 1;
+                pending_texts.push(PendingInboxMessage {
+                    sender_pk: sender_pk_bytes,
+                    msg_id: env.msg_id,
+                    sent_at_unix,
+                    entry,
+                });
             }
             MailBody::SecretDrop(secret_bytes) => {
                 // Zeroize decrypted secret plaintext immediately before persisting sealed CBOR;
                 // `ZeroizingDirectPayload::drop` also guarantees zeroization on all early exits.
                 secret_bytes.zeroize();
+                drop(payload);
                 let expires_at_unix = sent_at_unix.saturating_add(POBOX_TTL_SECS);
-                store_sealed_secret(
+                let is_new = record_and_store_sealed_secret_atomic(
                     store,
                     &group_id,
+                    sender_pk_bytes,
                     &sender_pubkey_hex,
                     &env.msg_id,
+                    sent_at_unix,
+                    now_unix,
                     &raw_cbor,
                     expires_at_unix,
                 )?;
-                outcome.accepted_secrets += 1;
+                if is_new {
+                    outcome.accepted_secrets += 1;
+                } else {
+                    outcome.duplicates_acked += 1;
+                }
+                ack_ids.push(env.msg_id);
             }
             MailBody::AgentResult(bytes) => {
-                store_agent_result(
+                let is_new = record_and_store_agent_result_atomic(
                     store,
                     &group_id,
+                    sender_pk_bytes,
                     &sender_pubkey_hex,
                     &env.msg_id,
                     sent_at_unix,
@@ -842,17 +846,26 @@ pub async fn sync_direct_inbox(
                     bytes,
                 )?;
                 bytes.zeroize();
-                outcome.accepted_agent_results += 1;
+                drop(payload);
+                if is_new {
+                    outcome.accepted_agent_results += 1;
+                } else {
+                    outcome.duplicates_acked += 1;
+                }
+                ack_ids.push(env.msg_id);
             }
             MailBody::DeviceAddRequest(_) => unreachable!("rejected above"),
         }
-        drop(payload);
+    }
 
-        let _ = PoboxReplayCache::with_locked(store, &group_id, |cache| {
-            cache.check_and_record(sender_pk_bytes, env.msg_id, sent_at_unix, now_unix)
-        })?;
-        replay_shadow = probe;
-        ack_ids.push(env.msg_id);
+    if !pending_texts.is_empty() {
+        let batch =
+            record_and_append_inbox_batch_atomic(store, &group_id, &pending_texts, now_unix, None)?;
+        outcome.accepted_text += batch.accepted_count;
+        outcome.duplicates_acked += batch.duplicate_count;
+        for msg in pending_texts {
+            ack_ids.push(msg.msg_id);
+        }
     }
 
     for chunk in ack_ids.chunks(MAX_DIRECT_ACK_BATCH) {
@@ -918,7 +931,7 @@ pub async fn sync_shouts_with_options(
         shout_cursor: start_cursor,
         ..Default::default()
     };
-    let mut replay_shadow = PoboxReplayCache::load(store, &group_id)?;
+    let mut pending_shouts: Vec<PendingInboxMessage> = Vec::new();
     let mut max_seq = start_cursor;
 
     for (seq, raw_cbor) in rows {
@@ -957,7 +970,7 @@ pub async fn sync_shouts_with_options(
             break;
         }
 
-        let payload = match open_shout_mail(gmk, &group_id, expected_epoch, &env, now_unix) {
+        let mut payload = match open_shout_mail(gmk, &group_id, expected_epoch, &env, now_unix) {
             Ok(p) => p,
             Err(err) => {
                 tracing::warn!(
@@ -973,7 +986,7 @@ pub async fn sync_shouts_with_options(
         };
 
         // Receiver lane-vs-body policy (S3/S5): TextMessage ONLY in shouts.
-        let MailBody::TextMessage(text) = &payload.body else {
+        if !matches!(payload.body, MailBody::TextMessage(_)) {
             tracing::warn!(
                 seq,
                 msg_id = %hex::encode(env.msg_id),
@@ -982,7 +995,7 @@ pub async fn sync_shouts_with_options(
             outcome.rejected += 1;
             max_seq = max_seq.max(seq);
             continue;
-        };
+        }
 
         if env.pinned {
             if payload.sender_pubkey != state.pk_owner() {
@@ -1008,14 +1021,13 @@ pub async fn sync_shouts_with_options(
         }
 
         let sender_pk_bytes = *payload.sender_pubkey.as_bytes();
-        let mut probe = replay_shadow.clone();
-        let is_new =
-            probe.check_and_record(sender_pk_bytes, env.msg_id, payload.sent_at_unix, now_unix)?;
-        if !is_new {
-            outcome.duplicates += 1;
-            max_seq = max_seq.max(seq);
-            continue;
-        }
+        let sender_pubkey_hex = payload.sender_pubkey.to_hex();
+        let sent_at_unix = payload.sent_at_unix;
+        let body_text = match &mut payload.body {
+            MailBody::TextMessage(text) => std::mem::take(text),
+            _ => unreachable!("checked above"),
+        };
+        drop(payload);
 
         let entry = InboxEntry {
             kind: if env.pinned {
@@ -1023,24 +1035,32 @@ pub async fn sync_shouts_with_options(
             } else {
                 InboxKind::Shout
             },
-            sender_pubkey_hex: payload.sender_pubkey.to_hex(),
+            sender_pubkey_hex,
             msg_id_hex: hex::encode(env.msg_id),
-            sent_at_unix: payload.sent_at_unix,
+            sent_at_unix,
             received_at_unix: now_unix,
             shout_seq: Some(seq),
-            body_text: text.clone(),
+            body_text,
         };
-        append_inbox_entries(store, &group_id, &[entry])?;
-
-        let _ = PoboxReplayCache::with_locked(store, &group_id, |cache| {
-            cache.check_and_record(sender_pk_bytes, env.msg_id, payload.sent_at_unix, now_unix)
-        })?;
-        replay_shadow = probe;
-        outcome.accepted += 1;
+        pending_shouts.push(PendingInboxMessage {
+            sender_pk: sender_pk_bytes,
+            msg_id: env.msg_id,
+            sent_at_unix,
+            entry,
+        });
         max_seq = max_seq.max(seq);
     }
 
-    outcome.shout_cursor = advance_shout_cursor(store, &group_id, max_seq)?;
+    let batch = record_and_append_inbox_batch_atomic(
+        store,
+        &group_id,
+        &pending_shouts,
+        now_unix,
+        Some(max_seq),
+    )?;
+    outcome.accepted = batch.accepted_count;
+    outcome.duplicates = batch.duplicate_count;
+    outcome.shout_cursor = batch.shout_cursor;
     Ok(outcome)
 }
 
@@ -2542,5 +2562,158 @@ mod tests {
                 "symlink decoy must remain untouched"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn cc03_concurrent_secret_drop_consume_vs_sync_cannot_resurrect_wiped_secret() {
+        let now = 1_750_000_000i64;
+        let mock_state = Arc::new(Mutex::new(MockPoboxState::default()));
+        let (url, server) = spawn_mock_pobox_server(Arc::clone(&mock_state)).await;
+        let client = RegistryClient::new(url.clone(), true).unwrap();
+        let pen = build_test_pen(url, now);
+        let gid = pen.state.group_id();
+
+        let secret_plaintext = b"one-shot-db-root-password-cc03";
+        send_direct_message(
+            &client,
+            &pen.alice.sk,
+            &pen.state,
+            &pen.dir,
+            "bob",
+            MailBody::SecretDrop(secret_plaintext.to_vec()),
+            now,
+        )
+        .await
+        .unwrap();
+
+        // Capture the unacked direct queue before first sync to simulate a concurrent second
+        // process that fetched the same envelope prior to `/ack`.
+        let unacked_snapshot = mock_state
+            .lock()
+            .unwrap()
+            .direct_queues
+            .get(&pen.bob.sk.public_key().to_hex())
+            .unwrap()
+            .clone();
+        assert_eq!(unacked_snapshot.len(), 1);
+        let (msg_id, raw_env) = unacked_snapshot[0].clone();
+
+        // Process 1 syncs and receives the SecretDrop.
+        let out1 = sync_direct_inbox(
+            &client,
+            &pen.bob.store,
+            &pen.state,
+            &pen.bob.sk,
+            &pen.bob.kp,
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out1.accepted_secrets, 1);
+
+        // User consumes and zero-wipes the sealed SecretDrop.
+        let out_dir = TempDirGuard::new("cc03-consume");
+        let secret_out = out_dir.path().join("consumed.secret");
+        let written = consume_secret_drop_to_file(
+            &pen.bob.store,
+            &pen.state,
+            &pen.bob.sk.public_key(),
+            &pen.bob.kp,
+            &msg_id,
+            &secret_out,
+            now,
+            false,
+        )
+        .unwrap();
+        assert_eq!(written, secret_plaintext.len());
+        assert_eq!(fs::read(&secret_out).unwrap(), secret_plaintext);
+        assert!(
+            list_sealed_secrets(&pen.bob.store, &gid)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Process 2 (which already held the unacked envelope) syncs concurrently / immediately
+        // after consume: MUST NOT resurrect the zero-wiped sealed secret on disk!
+        mock_state
+            .lock()
+            .unwrap()
+            .direct_queues
+            .insert(pen.bob.sk.public_key().to_hex(), unacked_snapshot);
+        let out2 = sync_direct_inbox(
+            &client,
+            &pen.bob.store,
+            &pen.state,
+            &pen.bob.sk,
+            &pen.bob.kp,
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out2.accepted_secrets, 0);
+        assert_eq!(out2.duplicates_acked, 1);
+        assert!(
+            list_sealed_secrets(&pen.bob.store, &gid)
+                .unwrap()
+                .is_empty(),
+            "zero-wiped SecretDrop MUST NEVER be resurrected in sealed_secrets/index.json"
+        );
+        let sealed_path = pen
+            .bob
+            .store
+            .root_dir()
+            .join("pobox")
+            .join(gid.to_hex())
+            .join("sealed_secrets")
+            .join(format!(
+                "{}_{}.cbor",
+                pen.alice.sk.public_key().to_hex(),
+                hex::encode(msg_id)
+            ));
+        assert!(
+            !sealed_path.exists(),
+            "zero-wiped SecretDrop .cbor file MUST NEVER be resurrected on disk"
+        );
+
+        // Also hammer record_and_store_sealed_secret_atomic across 8 concurrent threads with the
+        // same envelope to confirm single-lock replay enforcement accepts zero duplicates.
+        let root_dir = pen.bob.store.root_dir().to_path_buf();
+        let sender_pk = *pen.alice.sk.public_key().as_bytes();
+        let sender_hex = pen.alice.sk.public_key().to_hex();
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let rd = root_dir.clone();
+            let sh = sender_hex.clone();
+            let raw = raw_env.clone();
+            handles.push(std::thread::spawn(move || {
+                let st = ClientStore::open(rd).unwrap();
+                record_and_store_sealed_secret_atomic(
+                    &st,
+                    &gid,
+                    sender_pk,
+                    &sh,
+                    &msg_id,
+                    now,
+                    now,
+                    &raw,
+                    now + POBOX_TTL_SECS,
+                )
+                .unwrap()
+            }));
+        }
+        for h in handles {
+            assert!(
+                !h.join().unwrap(),
+                "concurrent post-consume replay attempts must all return false"
+            );
+        }
+        assert!(!sealed_path.exists());
+        assert!(
+            list_sealed_secrets(&pen.bob.store, &gid)
+                .unwrap()
+                .is_empty()
+        );
+
+        server.abort();
     }
 }

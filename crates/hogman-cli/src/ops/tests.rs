@@ -1207,6 +1207,17 @@ async fn r3_ops2_and_m1_init_signs_pen_slug_binding_freshness_and_writes_and_ref
         .unwrap(),
     )
     .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // CC-10: hostd.json with unsafe mode (0644) MUST fail closed before setting 0600!
+        std::fs::set_permissions(&rot_cfg_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            refresh_hostd_config_pen_slug_binding(&rot_cfg_path, &gid_r, &binding2).is_err(),
+            "0644 hostd.json must be rejected fail-closed"
+        );
+        std::fs::set_permissions(&rot_cfg_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     assert!(
         refresh_hostd_config_pen_slug_binding(&rot_cfg_path, &gid_r, &binding2).unwrap(),
         "newer epoch pen_slug_binding must update hostd.json"

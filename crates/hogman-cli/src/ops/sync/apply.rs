@@ -11,7 +11,7 @@ use hogman_dag::{
 };
 
 use crate::ops::hostd_config::{
-    refresh_hostd_config_pen_slug_binding, strip_stale_hostd_config_pen_slug_binding,
+    refresh_hostd_config_pen_slug_binding_locked, strip_stale_hostd_config_pen_slug_binding_locked,
 };
 use crate::ops::membership::format_device_fingerprint;
 use crate::ops::share_resolve::apply_fetched_host_shares_and_pins;
@@ -99,7 +99,7 @@ pub(super) fn apply_pen_sync_result_with_hostd_init(
                     reconcile_staged_pending_owner_keys(keychain, group_id, &state)
                         .map_err(|e| crate::CliError::Config(e.to_string()))?;
                     keychain.delete_secret(&KeychainSlot::pen_gmk(group_id))?;
-                    crate::config::clear_default_pen_if_matches(
+                    crate::config::HogmanConfig::clear_default_pen_if_matches_locked(
                         root_dir,
                         &q_rec.pen_slug,
                         prepared.allow_insecure_http,
@@ -220,7 +220,7 @@ pub(super) fn apply_pen_sync_result_with_hostd_init(
                     reconcile_staged_pending_owner_keys(keychain, group_id, &state)
                         .map_err(|e| crate::CliError::Config(e.to_string()))?;
                     keychain.delete_secret(&KeychainSlot::pen_gmk(group_id))?;
-                    crate::config::clear_default_pen_if_matches(
+                    crate::config::HogmanConfig::clear_default_pen_if_matches_locked(
                         root_dir,
                         &pd_rec.pen_slug,
                         prepared.allow_insecure_http,
@@ -504,7 +504,7 @@ pub(super) fn apply_pen_sync_result_with_hostd_init(
                         let default_hostd_cfg = root_dir.join("hostd.json");
                         if let Some(ref binding) = *refreshed_binding.borrow() {
                             if let Some(ref cfg_path) = validated_rec.hostd_config_path
-                                && let Err(err) = refresh_hostd_config_pen_slug_binding(
+                                && let Err(err) = refresh_hostd_config_pen_slug_binding_locked(
                                     cfg_path, &group_id, binding,
                                 )
                             {
@@ -515,7 +515,7 @@ pub(super) fn apply_pen_sync_result_with_hostd_init(
                                 );
                             }
                             if validated_rec.hostd_config_path.as_ref() != Some(&default_hostd_cfg)
-                                && let Err(err) = refresh_hostd_config_pen_slug_binding(
+                                && let Err(err) = refresh_hostd_config_pen_slug_binding_locked(
                                     &default_hostd_cfg,
                                     &group_id,
                                     binding,
@@ -528,7 +528,7 @@ pub(super) fn apply_pen_sync_result_with_hostd_init(
                             }
                         } else if validated_rec.pen_slug_binding.is_none() {
                             if let Some(ref cfg_path) = validated_rec.hostd_config_path
-                                && let Err(err) = strip_stale_hostd_config_pen_slug_binding(
+                                && let Err(err) = strip_stale_hostd_config_pen_slug_binding_locked(
                                     cfg_path,
                                     &group_id,
                                     state.owner_epoch(),
@@ -541,7 +541,7 @@ pub(super) fn apply_pen_sync_result_with_hostd_init(
                                 );
                             }
                             if validated_rec.hostd_config_path.as_ref() != Some(&default_hostd_cfg)
-                                && let Err(err) = strip_stale_hostd_config_pen_slug_binding(
+                                && let Err(err) = strip_stale_hostd_config_pen_slug_binding_locked(
                                     &default_hostd_cfg,
                                     &group_id,
                                     state.owner_epoch(),

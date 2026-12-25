@@ -1,6 +1,6 @@
 //! `hogman-hostd` configuration and `0600` secret key file initialization (`init_hostd_config`).
 
-use std::io::{Read as _, Write as _};
+use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
@@ -416,14 +416,15 @@ pub fn init_hostd_config(
 }
 
 /// Maximum size of an existing `hostd.json` file updated in place (`1 MiB`).
-const MAX_HOSTD_CONFIG_UPDATE_BYTES: u64 = 1024 * 1024;
+const MAX_HOSTD_CONFIG_UPDATE_BYTES: usize = 1024 * 1024;
 
 /// Atomically updates `pen_slug_binding` inside an existing `0600` `hostd.json` file for
-/// `group_id` whenever a newer (or previously absent) verified `PenSlugBinding` arrives (`R3-ops-2`).
+/// `group_id` whenever a newer (or previously absent) verified `PenSlugBinding` arrives (`R3-ops-2`),
+/// assuming the caller ALREADY holds exclusive `.state.lock` (never re-acquires `.state.lock`).
 ///
-/// Returns `Ok(true)` if `hostd.json` was updated, `Ok(false)` if the file does not exist,
-/// belongs to a different `group_id`, or already carries an equal-or-newer `owner_epoch`.
-pub fn refresh_hostd_config_pen_slug_binding(
+/// Enforces `O_NOFOLLOW | O_NONBLOCK`, regular file, owner UID, `0600`/`0400` permissions, and
+/// Windows reparse-point checks via `read_private_file_bounded_readonly`.
+pub(crate) fn refresh_hostd_config_pen_slug_binding_locked(
     config_path: &Path,
     group_id: &GroupId,
     binding: &PenSlugBinding,
@@ -431,34 +432,13 @@ pub fn refresh_hostd_config_pen_slug_binding(
     if binding.group_id != *group_id {
         bail!("PenSlugBinding group_id does not match target group_id");
     }
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(crate::state::unix_o_nofollow() | crate::state::unix_o_nonblock());
-    }
-    let file = match opts.open(config_path) {
-        Ok(f) => f,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(err) => return Err(err.into()),
+    let Some(raw) = crate::state::read_private_file_bounded_readonly(
+        config_path,
+        MAX_HOSTD_CONFIG_UPDATE_BYTES,
+    )?
+    else {
+        return Ok(false);
     };
-    let meta = file.metadata()?;
-    if !meta.file_type().is_file() {
-        bail!(
-            "refusing to update non-regular hostd config '{}'",
-            config_path.display()
-        );
-    }
-    let mut raw = Vec::new();
-    file.take(MAX_HOSTD_CONFIG_UPDATE_BYTES + 1)
-        .read_to_end(&mut raw)?;
-    if (raw.len() as u64) > MAX_HOSTD_CONFIG_UPDATE_BYTES {
-        bail!(
-            "hostd config '{}' exceeds {MAX_HOSTD_CONFIG_UPDATE_BYTES}-byte limit",
-            config_path.display()
-        );
-    }
     let mut doc: serde_json::Value = serde_json::from_slice(&raw)?;
     let Some(obj) = doc.as_object_mut() else {
         bail!(
@@ -488,46 +468,51 @@ pub fn refresh_hostd_config_pen_slug_binding(
     Ok(true)
 }
 
+/// Atomically updates `pen_slug_binding` inside an existing `0600` `hostd.json` file for
+/// `group_id` whenever a newer (or previously absent) verified `PenSlugBinding` arrives (`R3-ops-2`),
+/// serialized behind `<parent>/.state.lock`.
+///
+/// Callers already holding `.state.lock` MUST call
+/// [`refresh_hostd_config_pen_slug_binding_locked`] instead to avoid re-entrant locking.
+///
+/// Returns `Ok(true)` if `hostd.json` was updated, `Ok(false)` if the file does not exist,
+/// belongs to a different `group_id`, or already carries an equal-or-newer `owner_epoch`.
+pub fn refresh_hostd_config_pen_slug_binding(
+    config_path: &Path,
+    group_id: &GroupId,
+    binding: &PenSlugBinding,
+) -> anyhow::Result<bool> {
+    if binding.group_id != *group_id {
+        bail!("PenSlugBinding group_id does not match target group_id");
+    }
+    match std::fs::symlink_metadata(config_path) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err.into()),
+    }
+    let parent = config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let _lock = crate::state::acquire_state_lock_exclusive(parent)?;
+    refresh_hostd_config_pen_slug_binding_locked(config_path, group_id, binding)
+}
+
 /// Removes a stale `pen_slug_binding` (`owner_epoch < active_owner_epoch`, mismatched
 /// `group_id`, or unparseable value) from an existing `0600` `hostd.json` file for
-/// `group_id` when `owner_epoch` advances after `RotateOwner` and no current-epoch binding
-/// is available yet (`C5`).
-///
-/// Returns `Ok(true)` if a stale binding was stripped, `Ok(false)` if the file does not
-/// exist, belongs to another pen, has no binding, or already carries a current-epoch binding.
-pub fn strip_stale_hostd_config_pen_slug_binding(
+/// `group_id` while the caller ALREADY holds exclusive `.state.lock` (never re-acquires `.state.lock`).
+pub(crate) fn strip_stale_hostd_config_pen_slug_binding_locked(
     config_path: &Path,
     group_id: &GroupId,
     active_owner_epoch: u64,
 ) -> anyhow::Result<bool> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(crate::state::unix_o_nofollow() | crate::state::unix_o_nonblock());
-    }
-    let file = match opts.open(config_path) {
-        Ok(f) => f,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(err) => return Err(err.into()),
+    let Some(raw) = crate::state::read_private_file_bounded_readonly(
+        config_path,
+        MAX_HOSTD_CONFIG_UPDATE_BYTES,
+    )?
+    else {
+        return Ok(false);
     };
-    let meta = file.metadata()?;
-    if !meta.file_type().is_file() {
-        bail!(
-            "refusing to update non-regular hostd config '{}'",
-            config_path.display()
-        );
-    }
-    let mut raw = Vec::new();
-    file.take(MAX_HOSTD_CONFIG_UPDATE_BYTES + 1)
-        .read_to_end(&mut raw)?;
-    if (raw.len() as u64) > MAX_HOSTD_CONFIG_UPDATE_BYTES {
-        bail!(
-            "hostd config '{}' exceeds {MAX_HOSTD_CONFIG_UPDATE_BYTES}-byte limit",
-            config_path.display()
-        );
-    }
     let mut doc: serde_json::Value = serde_json::from_slice(&raw)?;
     let Some(obj) = doc.as_object_mut() else {
         bail!(
@@ -555,6 +540,34 @@ pub fn strip_stale_hostd_config_pen_slug_binding(
     let updated_bytes = serde_json::to_vec_pretty(&doc)?;
     atomic_write_0600(config_path, &updated_bytes)?;
     Ok(true)
+}
+
+/// Removes a stale `pen_slug_binding` (`owner_epoch < active_owner_epoch`, mismatched
+/// `group_id`, or unparseable value) from an existing `0600` `hostd.json` file for
+/// `group_id` when `owner_epoch` advances after `RotateOwner` and no current-epoch binding
+/// is available yet (`C5`), serialized behind `<parent>/.state.lock`.
+///
+/// Callers already holding `.state.lock` MUST call
+/// [`strip_stale_hostd_config_pen_slug_binding_locked`] instead to avoid re-entrant locking.
+///
+/// Returns `Ok(true)` if a stale binding was stripped, `Ok(false)` if the file does not
+/// exist, belongs to another pen, has no binding, or already carries a current-epoch binding.
+pub fn strip_stale_hostd_config_pen_slug_binding(
+    config_path: &Path,
+    group_id: &GroupId,
+    active_owner_epoch: u64,
+) -> anyhow::Result<bool> {
+    match std::fs::symlink_metadata(config_path) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err.into()),
+    }
+    let parent = config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let _lock = crate::state::acquire_state_lock_exclusive(parent)?;
+    strip_stale_hostd_config_pen_slug_binding_locked(config_path, group_id, active_owner_epoch)
 }
 
 fn validate_contact_mailto_basic(contact: &str) -> anyhow::Result<()> {
@@ -653,6 +666,38 @@ fn validate_private_output_target(target: &Path) -> anyhow::Result<()> {
                     target.display()
                 );
             }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                    bail!(
+                        "refusing to write private file {}: target is a Windows reparse point",
+                        target.display()
+                    );
+                }
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                let expected_uid =
+                    crate::peer_uid::current_uid().map_err(|e| anyhow::anyhow!("{e}"))?;
+                if meta.uid() != expected_uid {
+                    bail!(
+                        "refusing to overwrite private file {} owned by UID {} (expected UID {expected_uid})",
+                        target.display(),
+                        meta.uid()
+                    );
+                }
+                let mode = meta.permissions().mode() & 0o7777;
+                if (mode & 0o7177) != 0 {
+                    bail!(
+                        "refusing to overwrite private file {} with insecure mode {:04o} (must be 0600 or 0400)",
+                        target.display(),
+                        mode
+                    );
+                }
+            }
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => return Err(err.into()),
@@ -740,7 +785,7 @@ fn atomic_write_0600(target: &Path, bytes: &[u8]) -> anyhow::Result<()> {
             let mut dir_opts = std::fs::OpenOptions::new();
             dir_opts
                 .read(true)
-                .custom_flags(crate::state::unix_o_nofollow());
+                .custom_flags(crate::state::unix_o_directory() | crate::state::unix_o_nofollow());
             if let Ok(dir_file) = dir_opts.open(parent) {
                 let _ = dir_file.sync_all();
             }
@@ -749,7 +794,7 @@ fn atomic_write_0600(target: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     })();
 
     if let Err(err) = res {
-        let _ = std::fs::remove_file(&tmp_path);
+        let _ = crate::state::wipe_and_remove_private_file(&tmp_path);
         return Err(err.into());
     }
     Ok(())

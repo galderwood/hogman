@@ -91,8 +91,10 @@ pub(crate) struct MockState {
     pub(crate) doors: std::collections::HashMap<String, (Vec<u8>, Vec<Vec<u8>>)>,
     pub(crate) owner_envelopes: Vec<OwnerEnvelope>,
     pub(crate) acked_owner_ids: Vec<[u8; POBOX_ID_LEN]>,
+    pub(crate) acked_owner_batches: Vec<usize>,
     pub(crate) acked_door_drops: Vec<[u8; 32]>,
     pub(crate) fail_send_owner: bool,
+    pub(crate) fail_close_door: bool,
     pub(crate) close_calls: Vec<String>,
     pub(crate) door_get_calls: usize,
     pub(crate) probe_calls: usize,
@@ -375,6 +377,10 @@ pub(crate) async fn spawn_mock_registry(
                         let mut guard = st.lock().unwrap();
                         guard.close_calls.push(door_id.clone());
                         guard.event_log.push("close_door");
+                        if guard.fail_close_door {
+                            return (StatusCode::INTERNAL_SERVER_ERROR, "close failed")
+                                .into_response();
+                        }
                         if guard.doors.remove(&door_id).is_some() {
                             StatusCode::NO_CONTENT.into_response()
                         } else {
@@ -438,6 +444,7 @@ pub(crate) async fn spawn_mock_registry(
                         let mut r = CborMapReader::new(&val).unwrap();
                         let ids = r.take_required(1).unwrap().as_array().unwrap().clone();
                         let mut guard = st.lock().unwrap();
+                        guard.acked_owner_batches.push(ids.len());
                         if guard.event_log.contains(&"put_directory") {
                             guard.put_dir_before_ack = true;
                         }
@@ -2004,5 +2011,133 @@ async fn reconstruct_persisted_door_reproduces_exact_key_and_fails_closed() {
         reconstruct_persisted_door(&fx.owner_store, &fx.owner_kc, fx.group_id, &opened.door_id)
             .unwrap()
             .is_none()
+    );
+}
+
+#[tokio::test]
+async fn cc09b_close_door_error_preserves_local_secret_and_owner_ack_chunks_by_256() {
+    let mut fx = setup_pen_fixture().await;
+    let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
+
+    // 1. Open single-use JoinPen door, submit knock, and inject HTTP 500 on close_door.
+    let opened = open_pobox_door(
+        &mut fx.owner_store,
+        &fx.owner_kc,
+        "farm",
+        600,
+        Some(1),
+        true,
+    )
+    .await
+    .unwrap();
+    let bob_dir = TestDir::new("cc09b-bob");
+    let mut bob_store = ClientStore::open(bob_dir.path().to_path_buf()).unwrap();
+    let bob_kc = InMemoryKeychain::new();
+    submit_pobox_knock(
+        &mut bob_store,
+        &bob_kc,
+        &client,
+        &opened.door_key,
+        "bob",
+        "bob-mac",
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+
+    let batch = fetch_and_verify_door_drops(&fx.owner_kc, &client, &fx.sk_owner, &opened.door_id)
+        .await
+        .unwrap();
+    assert_eq!(batch.drops.len(), 1);
+
+    fx.mock.lock().unwrap().fail_close_door = true;
+    let approved = approve_pobox_join_drop(
+        &mut fx.owner_store,
+        &fx.owner_kc,
+        &client,
+        &fx.sk_owner,
+        &batch.drops[0],
+        true,
+        None,
+        None,
+        false,
+        true,
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !approved.door_closed,
+        "HTTP 500 on pobox_close_door must report door_closed=false"
+    );
+    assert!(
+        load_door_secret(&fx.owner_kc, &opened.door_id)
+            .unwrap()
+            .is_some(),
+        "local door secret MUST be preserved when remote close failed with non-404 error"
+    );
+
+    // 2. Push 300 invalid owner-lane envelopes (> POBOX_MAX_ACK_BATCH = 256) and verify
+    //    list_pobox_owner_requests chunks pobox_ack_owner calls into [256, 44].
+    let wrong_kp = HybridKemKeyPair::generate().unwrap();
+    let wrong_ek = wrong_kp.public_key().unwrap();
+    let wrong_ek_hash = compute_owner_ek_hash(&wrong_ek).unwrap();
+    let now = unix_now_secs();
+    {
+        let mut guard = fx.mock.lock().unwrap();
+        for i in 0u16..300 {
+            let mut msg_id = [0u8; POBOX_ID_LEN];
+            msg_id[..2].copy_from_slice(&i.to_be_bytes());
+            let mut knock = KnockPayload {
+                version: POBOX_VERSION,
+                door_id: [0x22; POBOX_ID_LEN],
+                group_id: fx.group_id,
+                opener_pubkey: fx.sk_member.public_key(),
+                pk_device: fx.sk_member.public_key(),
+                device_key_alg: SigAlg::Ed25519,
+                ek_device: wrong_ek.clone(),
+                device_pop: sign_device_pop(&fx.sk_member, &fx.group_id, &wrong_ek).unwrap(),
+                handle: "alice".to_owned(),
+                device_name: "invalid-dev".to_owned(),
+                wants_host: false,
+                sent_at_unix: now,
+                sig: Ed25519Signature([0u8; 64]),
+            };
+            knock.sign(&fx.sk_member).unwrap();
+            let mut mail = SignedMailPayload {
+                version: POBOX_VERSION,
+                group_id: fx.group_id,
+                msg_id,
+                sent_at_unix: now,
+                sender_pubkey: fx.sk_member.public_key(),
+                scope: MailScope::Owner { owner_epoch: 1 },
+                body: MailBody::DeviceAddRequest(Box::new(DeviceAddBody {
+                    knock_payload: knock,
+                })),
+                sig: Ed25519Signature([0u8; 64]),
+            };
+            mail.sign(&fx.sk_member).unwrap();
+            // Sealed to wrong KEM so decryption fails and all 300 are classified invalid!
+            let env = seal_owner_mail(&wrong_ek, &wrong_ek_hash, &mail).unwrap();
+            guard.owner_envelopes.push(env);
+        }
+    }
+
+    let owner_batch = list_pobox_owner_requests(
+        &mut fx.owner_store,
+        &fx.owner_kc,
+        &client,
+        &fx.sk_owner,
+        &fx.group_id,
+    )
+    .await
+    .unwrap();
+    assert_eq!(owner_batch.invalid_count, 300);
+    let batches = fx.mock.lock().unwrap().acked_owner_batches.clone();
+    assert_eq!(
+        batches,
+        vec![POBOX_MAX_ACK_BATCH, 300 - POBOX_MAX_ACK_BATCH],
+        "pobox_ack_owner must be chunked by POBOX_MAX_ACK_BATCH (256)"
     );
 }

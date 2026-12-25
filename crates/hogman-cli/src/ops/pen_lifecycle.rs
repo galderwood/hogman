@@ -392,7 +392,7 @@ pub async fn execute_pen_delete(
     let mut registry_synced = false;
     let mut server_delete_at_unix: Option<i64> = None;
     if let Some(ref client) = client_opt {
-        store.persist_pending_op(&entry)?;
+        store.persist_pending_op_if_pen_active(&entry)?;
         match client
             .append_entry(&sk_owner, &rec.group_id, &entry, None, &[])
             .await
@@ -425,23 +425,30 @@ pub async fn execute_pen_delete(
             .and_then(|t| i64::try_from(t).ok())
     });
 
-    keychain.delete_secret(&KeychainSlot::pen_gmk(rec.group_id))?;
-    store.mutate_pen_atomic(&rec.group_id, |updated_rec| {
-        updated_rec.zeroize_gmk_and_caches();
-        updated_rec.record_verified_authority_head(&state);
-        updated_rec.status = PenLifecycleStatus::PendingDelete {
-            delete_seq,
-            requested_at_unix,
-            delete_at_unix,
-        };
-        Ok(())
-    })?;
-    store.save_pen_authority_log(&state)?;
-    crate::config::clear_default_pen_if_matches(
-        store.root_dir(),
-        &rec.pen_slug,
-        allow_insecure_http,
-    );
+    let pen_slug_for_clear = rec.pen_slug.clone();
+    store.mutate_pen_with_locked_post_commit(
+        &rec.group_id,
+        Some(&state),
+        |updated_rec| {
+            updated_rec.zeroize_gmk_and_caches();
+            updated_rec.record_verified_authority_head(&state);
+            updated_rec.status = PenLifecycleStatus::PendingDelete {
+                delete_seq,
+                requested_at_unix,
+                delete_at_unix,
+            };
+            Ok(())
+        },
+        |_updated_rec, root_dir| {
+            keychain.delete_secret(&KeychainSlot::pen_gmk(rec.group_id))?;
+            crate::config::HogmanConfig::clear_default_pen_if_matches_locked(
+                root_dir,
+                &pen_slug_for_clear,
+                allow_insecure_http,
+            );
+            Ok(())
+        },
+    )?;
 
     Ok(PenDeleteOutcome {
         group_id: rec.group_id,
@@ -533,7 +540,7 @@ pub async fn execute_pen_cancel_delete(
 
     let mut registry_synced = false;
     if let Some(ref client) = client_opt {
-        store.persist_pending_op(&entry)?;
+        store.persist_pending_op_if_pen_exists(&entry)?;
         match client
             .append_entry(&signer_sk, &rec.group_id, &entry, None, &[])
             .await
@@ -552,12 +559,16 @@ pub async fn execute_pen_cancel_delete(
     state = staged_state;
     let cancel_seq = entry.body.seq;
 
-    store.mutate_pen_atomic(&rec.group_id, |updated_rec| {
-        updated_rec.record_verified_authority_head(&state);
-        updated_rec.status = PenLifecycleStatus::Active;
-        Ok(())
-    })?;
-    store.save_pen_authority_log(&state)?;
+    store.mutate_pen_with_locked_post_commit(
+        &rec.group_id,
+        Some(&state),
+        |updated_rec| {
+            updated_rec.record_verified_authority_head(&state);
+            updated_rec.status = PenLifecycleStatus::Active;
+            Ok(())
+        },
+        |_, _| Ok(()),
+    )?;
 
     let mut gmk_restored = false;
     if !offline && load_device_hybrid_kem(keychain, rec.group_id).is_ok() {
@@ -726,7 +737,10 @@ pub async fn execute_leave_pen(
                                                         }
                                                         .sign(&sk_transport)?;
 
-                                                        let _ = store.persist_pending_op(&entry);
+                                                        let _ = store
+                                                            .persist_pending_op_if_pen_exists(
+                                                                &entry,
+                                                            );
                                                         match client
                                                             .append_entry(
                                                                 &sk_transport,

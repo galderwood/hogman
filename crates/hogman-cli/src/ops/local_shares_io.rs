@@ -246,10 +246,21 @@ pub fn save_local_shares_file(path: &Path, file_data: &LocalSharesFile) -> anyho
         f.sync_all()?;
         drop(f);
         std::fs::rename(&tmp, path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut dir_opts = std::fs::OpenOptions::new();
+            dir_opts
+                .read(true)
+                .custom_flags(crate::state::unix_o_directory() | crate::state::unix_o_nofollow());
+            if let Ok(dir_file) = dir_opts.open(parent) {
+                let _ = dir_file.sync_all();
+            }
+        }
         Ok(())
     })();
     if let Err(err) = write_res {
-        let _ = std::fs::remove_file(&tmp);
+        let _ = crate::state::wipe_and_remove_private_file(&tmp);
         return Err(err.into());
     }
     Ok(())
@@ -318,9 +329,9 @@ pub fn signal_hostd_sighup(pid_path: &Path) -> anyhow::Result<HostdSignalOutcome
         }
 
         let mut lock_opts = std::fs::OpenOptions::new();
-        lock_opts.read(true).custom_flags(
-            crate::state::unix_o_nofollow() | crate::state::unix_o_nonblock(),
-        );
+        lock_opts
+            .read(true)
+            .custom_flags(crate::state::unix_o_nofollow() | crate::state::unix_o_nonblock());
         let lock_file = match lock_opts.open(&lock_path) {
             Ok(f) => f,
             Err(err) if err.kind() == io::ErrorKind::NotFound => {

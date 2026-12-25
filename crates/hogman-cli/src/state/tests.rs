@@ -3256,6 +3256,18 @@ fn n4_pending_notices_cap_256_overflow_preserved_notified_set_and_bounded_client
     let f = std::fs::File::create(&state_file).unwrap();
     f.set_len((32 * 1024 * 1024 + 1) as u64).unwrap();
     drop(f);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&state_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mode_err = ClientStore::open(dir.clone())
+            .expect_err("CC-10: client_state.json with unsafe mode 0644 must fail closed");
+        assert!(
+            mode_err.to_string().contains("unsafe mode"),
+            "expected unsafe mode error for 0644 client_state.json, got: {mode_err}"
+        );
+        std::fs::set_permissions(&state_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
 
     let err = ClientStore::open(dir.clone())
         .expect_err("N4: client_state.json exceeding 32 MiB must fail closed");
@@ -3303,6 +3315,412 @@ fn local_file_keychain_open_readonly_returns_none_without_creating_dir() {
     .unwrap();
     let loaded = ro.load_secret(&slot).unwrap().expect("stored secret");
     assert_eq!(loaded.as_slice(), b"owner-secret-test-bytes");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn cc01_single_lock_atomicity_writes_authority_log_before_client_state_without_rollback_wedge() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use crate::CliError;
+    use hogman_dag::sign_genesis_freshness_attestation;
+
+    let mut rnd = [0u8; 8];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let dir = std::env::temp_dir().join(format!("hm-cc01-atomic-{}", hex::encode(rnd)));
+    let mut store = ClientStore::open(dir.clone()).unwrap();
+    let kc = LocalFileKeychain::open(dir.join("keys")).unwrap();
+
+    let sk_owner = Ed25519SecretKey::generate().unwrap();
+    let (gid, bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+        &sk_owner.public_key(),
+        WrapAlg::X25519MlKem768,
+    )
+    .unwrap();
+    let sk_dev = Ed25519SecretKey::generate().unwrap();
+    let dev_kem = HybridKemKeyPair::generate().unwrap();
+    let dev_ek = dev_kem.public_key().unwrap();
+    let gmk = Gmk::generate().unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let genesis = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: gid,
+        seq: 1,
+        prev_hash: EntryHash::ZERO,
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::Genesis(Box::new(GenesisOp {
+            pk_owner: sk_owner.public_key(),
+            owner_key_alg: SigAlg::Ed25519,
+            pk_recovery: bundle.pk_recovery,
+            recovery_key_alg: SigAlg::Ed25519,
+            ek_recovery: bundle.ek_recovery.clone(),
+            enc_dk_recovery: bundle.enc_dk_recovery.clone(),
+            initial_device_pubkey: sk_dev.public_key(),
+            initial_device_key_alg: SigAlg::Ed25519,
+            initial_device_ek: dev_ek.clone(),
+            initial_device_pop: sign_device_pop(&sk_dev, &gid, &dev_ek).unwrap(),
+            initial_device_is_host: true,
+            initial_device_wrap: wrap_gmk(&gmk, &dev_ek, &gid, 1, 1, &sk_dev.public_key()).unwrap(),
+            recovery_wrap: wrap_gmk(&gmk, &bundle.ek_recovery, &gid, 1, 1, &bundle.pk_recovery)
+                .unwrap(),
+            key_commit: compute_key_commit(&gid, 1, 1, &gmk),
+            directory: encrypt_directory(
+                &gmk,
+                &gid,
+                1,
+                1,
+                1,
+                &sk_owner.public_key(),
+                &DirectorySnapshot::default(),
+            )
+            .unwrap(),
+            min_sig_alg: SigAlg::Ed25519,
+            min_wrap_alg: WrapAlg::X25519MlKem768,
+            freshness_attestation: sign_genesis_freshness_attestation(
+                &bundle.sk_recovery,
+                gid,
+                now - 60,
+            )
+            .unwrap(),
+            owner_ek_hash: None,
+        })),
+    }
+    .sign(&sk_owner)
+    .unwrap();
+    let state1 = AuthorityState::from_genesis(genesis.clone()).unwrap();
+
+    let mut rec = PenClientRecord::new_active(
+        gid,
+        state1.genesis_hash(),
+        "atomicpen".to_owned(),
+        "pens.example".to_owned(),
+        sk_dev.public_key(),
+        sk_owner.public_key(),
+        bundle.pk_recovery,
+        1,
+        1,
+        1,
+        1,
+        state1.head_hash(),
+        Url::parse("https://registry.example").unwrap(),
+        vec![],
+        None,
+    );
+    rec.record_verified_authority_head(&state1);
+
+    // 1. Failing post_commit in insert_pen_with_authority_log_and_post_commit leaves NEITHER
+    //    logs/<gid>.json NOR client_state.json written.
+    let fail_insert =
+        store.insert_pen_with_authority_log_and_post_commit(rec.clone(), &state1, |_r, _root| {
+            Err::<(), _>(CliError::Config("injected keychain failure".to_owned()))
+        });
+    assert!(fail_insert.is_err());
+    assert!(store.get_pen(&gid).is_none());
+    assert!(!store.authority_log_path(&gid).exists());
+
+    // 2. Succeeding insert writes keychain + pending op + logs/<gid>.json BEFORE client_state.json.
+    store
+        .insert_pen_with_authority_log_and_post_commit(rec, &state1, |_r, root_dir| {
+            ClientStore::write_pending_op_locked(root_dir, &genesis)?;
+            kc.store_secret(
+                &KeychainSlot::owner_key(gid),
+                KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+                sk_owner.as_bytes(),
+            )?;
+            Ok(())
+        })
+        .expect("atomic insert must succeed");
+    assert!(store.authority_log_path(&gid).exists());
+    assert!(store.load_pending_op(&gid, 1).unwrap().is_some());
+    assert_eq!(store.get_pen(&gid).unwrap().head_seq, 1);
+
+    // 3. Build seq=2 state, then obstruct logs/<gid>.json write by replacing it with a directory
+    //    so write_pen_authority_log_prebuilt_locked fails: client_state.json MUST remain at seq=1
+    //    (proving logs/<gid>.json is written strictly BEFORE client_state.json — zero rollback wedge!).
+    let mut state2 = state1.clone();
+    let dev2_sk = Ed25519SecretKey::generate().unwrap();
+    let dev2_kem = HybridKemKeyPair::generate().unwrap();
+    let dev2_ek = dev2_kem.public_key().unwrap();
+    let entry2 = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: gid,
+        seq: 2,
+        prev_hash: state1.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::AddDevice(Box::new(AddDeviceOp {
+            device_pubkey: dev2_sk.public_key(),
+            device_key_alg: SigAlg::Ed25519,
+            device_ek: dev2_ek.clone(),
+            device_pop: sign_device_pop(&dev2_sk, &gid, &dev2_ek).unwrap(),
+            is_host: false,
+            device_wrap: wrap_gmk(&gmk, &dev2_ek, &gid, 1, 1, &dev2_sk.public_key()).unwrap(),
+        })),
+    }
+    .sign(&sk_owner)
+    .unwrap();
+    state2.apply_entry(entry2.clone(), None).unwrap();
+
+    let log_path = store.authority_log_path(&gid);
+    let saved_log_bytes = std::fs::read(&log_path).unwrap();
+    std::fs::remove_file(&log_path).unwrap();
+    std::fs::create_dir(&log_path).unwrap();
+
+    let obstructed_err = store
+        .mutate_pen_with_locked_post_commit(
+            &gid,
+            Some(&state2),
+            |r| {
+                r.record_verified_authority_head(&state2);
+                Ok(())
+            },
+            |_, _| Ok(()),
+        )
+        .expect_err("obstructed logs/<gid>.json must fail before advancing client_state.json");
+    assert!(
+        obstructed_err.to_string().contains("non-regular")
+            || obstructed_err.to_string().contains("refusing"),
+        "unexpected error: {obstructed_err}"
+    );
+    // Re-open store from disk: client_state.json MUST still be at seq=1!
+    std::fs::remove_dir(&log_path).unwrap();
+    super::fs_security::atomic_write_private(&log_path, &saved_log_bytes).unwrap();
+    let mut reopened = ClientStore::open(dir.clone()).unwrap();
+    assert_eq!(reopened.get_pen(&gid).unwrap().head_seq, 1);
+    let loaded_log = reopened
+        .load_pen_authority_log(&gid)
+        .expect("no rollback wedge: seq=1 log loads cleanly against seq=1 client_state")
+        .expect("log present");
+    assert_eq!(loaded_log.head_seq(), 1);
+
+    // 4. persist_pending_op_if_pen_active / _if_pen_exists fail closed after pen removal (hogman leave).
+    assert!(reopened.persist_pending_op_if_pen_active(&entry2).is_ok());
+    reopened.remove_pen(&gid).unwrap();
+    assert!(
+        reopened.persist_pending_op_if_pen_active(&entry2).is_err(),
+        "removed pen must fail closed on persist_pending_op_if_pen_active"
+    );
+    assert!(
+        reopened.persist_pending_op_if_pen_exists(&entry2).is_err(),
+        "removed pen must fail closed on persist_pending_op_if_pen_exists"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn cc10_keychain_pending_op_authority_log_and_ensure_private_dir_reject_symlinks_and_unsafe_modes()
+{
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use hogman_dag::sign_genesis_freshness_attestation;
+
+    let mut rnd = [0u8; 8];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let base = std::env::temp_dir().join(format!("hm-cc10-fs-{}", hex::encode(rnd)));
+    std::fs::create_dir_all(&base).unwrap();
+
+    // 1. ensure_private_dir MUST reject symlink directory WITHOUT chmod-ing the symlink target!
+    let target_dir = base.join("target-dir");
+    std::fs::create_dir_all(&target_dir).unwrap();
+    std::fs::set_permissions(&target_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let sym_dir = base.join("sym-dir");
+    symlink(&target_dir, &sym_dir).unwrap();
+    assert!(
+        super::fs_security::ensure_private_dir(&sym_dir).is_err(),
+        "ensure_private_dir must refuse symlink"
+    );
+    let target_mode = std::fs::metadata(&target_dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        target_mode, 0o755,
+        "ensure_private_dir MUST NOT chmod symlink target directory"
+    );
+
+    // 2. LocalFileKeychain::load_secret MUST reject 0644, symlinks, and >64 KiB files.
+    let keys_dir = base.join("keys");
+    let kc = LocalFileKeychain::open(keys_dir.clone()).unwrap();
+    let gid = GroupId::generate().unwrap();
+    let slot = KeychainSlot::owner_key(gid);
+    kc.store_secret(
+        &slot,
+        KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+        b"super-secret-owner-key",
+    )
+    .unwrap();
+    let slot_path = kc.slot_path(&slot);
+
+    std::fs::set_permissions(&slot_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(
+        kc.load_secret(&slot).is_err(),
+        "LocalFileKeychain::load_secret must reject 0644 key file"
+    );
+    std::fs::set_permissions(&slot_path, std::fs::Permissions::from_mode(0o400)).unwrap();
+    assert_eq!(
+        kc.load_secret(&slot).unwrap().unwrap().as_slice(),
+        b"super-secret-owner-key"
+    );
+
+    let decoy = base.join("decoy.key");
+    std::fs::write(&decoy, b"decoy").unwrap();
+    std::fs::set_permissions(&decoy, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::set_permissions(&slot_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::remove_file(&slot_path).unwrap();
+    symlink(&decoy, &slot_path).unwrap();
+    assert!(
+        kc.load_secret(&slot).is_err(),
+        "LocalFileKeychain::load_secret must reject symlink key file"
+    );
+    std::fs::remove_file(&slot_path).unwrap();
+
+    // Oversized > 64 KiB key file rejected.
+    let huge = vec![0xABu8; 64 * 1024 + 1];
+    super::fs_security::atomic_write_private(&slot_path, &huge).unwrap();
+    assert!(
+        kc.load_secret(&slot).is_err(),
+        "LocalFileKeychain::load_secret must enforce 64 KiB cap"
+    );
+
+    // 3. load_authority_state_from_file_with_pin MUST reject 0644 authority log file.
+    let sk_owner = Ed25519SecretKey::generate().unwrap();
+    let (agid, bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+        &sk_owner.public_key(),
+        WrapAlg::X25519MlKem768,
+    )
+    .unwrap();
+    let dev_sk = Ed25519SecretKey::generate().unwrap();
+    let dev_kem = HybridKemKeyPair::generate().unwrap();
+    let dev_ek = dev_kem.public_key().unwrap();
+    let gmk = Gmk::generate().unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let genesis = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: agid,
+        seq: 1,
+        prev_hash: EntryHash::ZERO,
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::Genesis(Box::new(GenesisOp {
+            pk_owner: sk_owner.public_key(),
+            owner_key_alg: SigAlg::Ed25519,
+            pk_recovery: bundle.pk_recovery,
+            recovery_key_alg: SigAlg::Ed25519,
+            ek_recovery: bundle.ek_recovery.clone(),
+            enc_dk_recovery: bundle.enc_dk_recovery.clone(),
+            initial_device_pubkey: dev_sk.public_key(),
+            initial_device_key_alg: SigAlg::Ed25519,
+            initial_device_ek: dev_ek.clone(),
+            initial_device_pop: sign_device_pop(&dev_sk, &agid, &dev_ek).unwrap(),
+            initial_device_is_host: false,
+            initial_device_wrap: wrap_gmk(&gmk, &dev_ek, &agid, 1, 1, &dev_sk.public_key())
+                .unwrap(),
+            recovery_wrap: wrap_gmk(&gmk, &bundle.ek_recovery, &agid, 1, 1, &bundle.pk_recovery)
+                .unwrap(),
+            key_commit: compute_key_commit(&agid, 1, 1, &gmk),
+            directory: encrypt_directory(
+                &gmk,
+                &agid,
+                1,
+                1,
+                1,
+                &sk_owner.public_key(),
+                &DirectorySnapshot::default(),
+            )
+            .unwrap(),
+            min_sig_alg: SigAlg::Ed25519,
+            min_wrap_alg: WrapAlg::X25519MlKem768,
+            freshness_attestation: sign_genesis_freshness_attestation(
+                &bundle.sk_recovery,
+                agid,
+                now - 60,
+            )
+            .unwrap(),
+            owner_ek_hash: None,
+        })),
+    }
+    .sign(&sk_owner)
+    .unwrap();
+    let st = AuthorityState::from_genesis(genesis.clone()).unwrap();
+    let state_dir = base.join("store");
+    let mut store = ClientStore::open(state_dir.clone()).unwrap();
+    store
+        .upsert_pen(PenClientRecord::new_active(
+            agid,
+            st.genesis_hash(),
+            "permpen".to_owned(),
+            "pens.example".to_owned(),
+            dev_sk.public_key(),
+            sk_owner.public_key(),
+            bundle.pk_recovery,
+            1,
+            1,
+            1,
+            1,
+            st.head_hash(),
+            Url::parse("https://registry.example").unwrap(),
+            vec![],
+            None,
+        ))
+        .unwrap();
+    store.save_pen_authority_log(&st).unwrap();
+    store.persist_pending_op(&genesis).unwrap();
+
+    let log_path = store.authority_log_path(&agid);
+    std::fs::set_permissions(&log_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(
+        load_authority_state_from_file_with_pin(
+            &log_path,
+            &st.genesis_hash(),
+            &sk_owner.public_key(),
+            1,
+        )
+        .is_err(),
+        "load_authority_state_from_file_with_pin must reject 0644 file"
+    );
+
+    let pending_path = state_dir
+        .join("pending")
+        .join(format!("{}-seq1.json", agid.to_hex()));
+    std::fs::set_permissions(&pending_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(
+        store.load_pending_op(&agid, 1).is_err(),
+        "load_pending_op must reject 0644 file"
+    );
+
+    // 4. atomic_write_private cleans up .tmp-* files on rename error (e.g. target is a dir).
+    let dir_target = base.join("atomic-target-dir");
+    std::fs::create_dir_all(&dir_target).unwrap();
+    assert!(super::fs_security::atomic_write_private(&dir_target, b"secret-tmp-bytes").is_err());
+    let tmp_leftovers: Vec<_> = std::fs::read_dir(&base)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
+        .collect();
+    assert!(
+        tmp_leftovers.is_empty(),
+        "atomic_write_private must wipe and unlink temp file on error"
+    );
 
     let _ = std::fs::remove_dir_all(&base);
 }

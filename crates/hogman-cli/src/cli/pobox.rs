@@ -45,12 +45,8 @@ fn resolve_sender_label(sender_pk_hex: &str, dir: Option<&DirectorySnapshot>) ->
     {
         return format!("@{}", sanitize_cli_display(&profile.handle));
     }
-    let short = if sender_pk_hex.len() > 12 {
-        &sender_pk_hex[..12]
-    } else {
-        sender_pk_hex
-    };
-    sanitize_cli_display(short)
+    let short: String = sender_pk_hex.chars().take(12).collect();
+    sanitize_cli_display(&short)
 }
 
 /// Formats a [`SendDirectOutcome`] for terminal output with all peer strings sanitized.
@@ -591,5 +587,31 @@ mod tests {
         assert!(rendered.contains("hogman inbox read-secret "));
         assert!(rendered.contains("[agent result "));
         assert!(rendered.contains("512 bytes"));
+    }
+
+    #[test]
+    fn cc12_resolve_sender_label_non_ascii_does_not_panic_on_truncation() {
+        // Byte offset 12 lands inside a multi-byte UTF-8 codepoint for all of these inputs.
+        for non_ascii in [
+            "🔥".repeat(8),
+            "é".repeat(10),
+            "a🔥b🔥c🔥d🔥e🔥f🔥".to_owned(),
+            "日本語の公開鍵テスト文字列".to_owned(),
+        ] {
+            let label = resolve_sender_label(&non_ascii, None);
+            assert!(!label.is_empty());
+
+            let entries = vec![InboxEntry {
+                kind: InboxKind::DirectText,
+                sender_pubkey_hex: non_ascii,
+                msg_id_hex: "01".repeat(16),
+                sent_at_unix: 1_750_000_000,
+                received_at_unix: 1_750_000_001,
+                shout_seq: None,
+                body_text: "hello".to_owned(),
+            }];
+            let rendered = format_inbox_display("testpen", &entries, &[], &[], None);
+            assert!(rendered.contains("hello"));
+        }
     }
 }

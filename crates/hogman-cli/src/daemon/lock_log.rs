@@ -23,8 +23,51 @@ pub const DAEMON_LOCK_FILE_NAME: &str = "daemon.lock";
 /// Filename of the rotating daemon log inside `<state_dir>`.
 pub const DAEMON_LOG_FILE_NAME: &str = "daemon.log";
 
+/// Identifies which long-running process currently owns `<state_dir>/daemon.lock`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DaemonLockHolder {
+    Daemon,
+    StandaloneGameConnect,
+}
+
+impl DaemonLockHolder {
+    const fn label(self) -> &'static [u8] {
+        match self {
+            Self::Daemon => b"daemon\n",
+            Self::StandaloneGameConnect => b"game-connect\n",
+        }
+    }
+
+    fn parse(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "daemon" => Some(Self::Daemon),
+            "game-connect" => Some(Self::StandaloneGameConnect),
+            _ => None,
+        }
+    }
+}
+
+fn write_lock_holder(file: &mut File, holder: DaemonLockHolder) {
+    use std::io::Seek as _;
+    if file.set_len(0).is_ok()
+        && file.seek(io::SeekFrom::Start(0)).is_ok()
+        && file.write_all(holder.label()).is_ok()
+    {
+        let _ = file.flush();
+    }
+}
+
+fn read_lock_holder(file: &File) -> Option<DaemonLockHolder> {
+    use std::io::Read as _;
+    let mut buf = [0u8; 64];
+    let n = file.take(buf.len() as u64).read(&mut buf).ok()?;
+    let text = std::str::from_utf8(&buf[..n]).ok()?;
+    DaemonLockHolder::parse(text)
+}
+
 /// Exclusive cross-process advisory file lock held by a running [`super::DaemonRuntime`]
-/// on `<state_dir>/daemon.lock` (`O_NOFOLLOW`, `0600` on Unix, regular-file & same-UID verified).
+/// or standalone `hogman game connect` session on `<state_dir>/daemon.lock`
+/// (`O_NOFOLLOW`, `0600` on Unix, regular-file & same-UID verified).
 ///
 /// The lock file inode is intentionally NOT unlinked on drop to avoid flock inode-swap races.
 #[derive(Debug)]
@@ -34,26 +77,63 @@ pub struct DaemonLockGuard {
 }
 
 impl DaemonLockGuard {
-    /// Acquires the exclusive non-blocking lock on `<state_dir>/daemon.lock`, failing closed
-    /// if another daemon already holds the lock or if `<state_dir>` / `daemon.lock` violates
+    /// Acquires the exclusive non-blocking lock on `<state_dir>/daemon.lock` for
+    /// `hogman daemon`, failing closed if another daemon or standalone `hogman game connect`
+    /// session already holds the lock or if `<state_dir>` / `daemon.lock` violates
     /// symlink, regular-file, ownership, or permission invariants.
     pub fn acquire(state_dir: &Path) -> anyhow::Result<Self> {
+        match Self::try_acquire_with_holder(state_dir, DaemonLockHolder::Daemon)? {
+            Ok(guard) => Ok(guard),
+            Err(Some(DaemonLockHolder::StandaloneGameConnect)) => bail!(
+                "a standalone `hogman game connect` session is already running for state directory {} (stop it before starting `hogman daemon`, or start `hogman daemon` first to share its pen endpoint)",
+                state_dir.display()
+            ),
+            Err(Some(DaemonLockHolder::Daemon)) => bail!(
+                "another hogman daemon is already running for state directory {}",
+                state_dir.display()
+            ),
+            Err(None) => bail!(
+                "another hogman daemon is already running (or a standalone `hogman game connect` session holds the lock) for state directory {}",
+                state_dir.display()
+            ),
+        }
+    }
+
+    /// Attempts to acquire the exclusive non-blocking lock on `<state_dir>/daemon.lock` for a
+    /// standalone `hogman game connect` session.
+    ///
+    /// - Returns `Ok(Some(guard))` if the lock was acquired (caller MUST hold `guard` until its
+    ///   standalone `ManagedPenEndpoint` has shut down).
+    /// - Returns `Ok(None)` ONLY when another process already holds `daemon.lock` (`WouldBlock`),
+    ///   signaling the caller to coordinate over `game.sock` fail-closed.
+    /// - Returns `Err(...)` on any symlink, non-regular file, ownership, permission, or I/O error.
+    pub fn try_acquire_for_standalone_game(state_dir: &Path) -> anyhow::Result<Option<Self>> {
+        match Self::try_acquire_with_holder(state_dir, DaemonLockHolder::StandaloneGameConnect)? {
+            Ok(guard) => Ok(Some(guard)),
+            Err(_holder) => Ok(None),
+        }
+    }
+
+    fn try_acquire_with_holder(
+        state_dir: &Path,
+        holder: DaemonLockHolder,
+    ) -> anyhow::Result<Result<Self, Option<DaemonLockHolder>>> {
         verify_dir_not_symlink(state_dir)?;
         ensure_private_dir(state_dir)?;
         verify_dir_not_symlink(state_dir)?;
 
         let lock_path = state_dir.join(DAEMON_LOCK_FILE_NAME);
-        let file = open_verified_owner_0600_file(&lock_path, true, false)?;
+        let mut file = open_verified_owner_0600_file(&lock_path, true, false)?;
 
         match file.try_lock() {
-            Ok(()) => Ok(Self {
-                path: lock_path,
-                file,
-            }),
-            Err(std::fs::TryLockError::WouldBlock) => bail!(
-                "another hogman daemon is already running for state directory {}",
-                state_dir.display()
-            ),
+            Ok(()) => {
+                write_lock_holder(&mut file, holder);
+                Ok(Ok(Self {
+                    path: lock_path,
+                    file,
+                }))
+            }
+            Err(std::fs::TryLockError::WouldBlock) => Ok(Err(read_lock_holder(&file))),
             Err(std::fs::TryLockError::Error(err)) => Err(err).with_context(|| {
                 format!(
                     "failed acquiring exclusive daemon lock {}",
@@ -71,6 +151,7 @@ impl DaemonLockGuard {
 
 impl Drop for DaemonLockGuard {
     fn drop(&mut self) {
+        let _ = self.file.set_len(0);
         let _ = self.file.unlock();
     }
 }
@@ -463,6 +544,65 @@ mod tests {
         drop(guard);
         assert!(!is_daemon_lock_held(&dir));
         let _guard2 = DaemonLockGuard::acquire(&dir).expect("re-acquire after release succeeds");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn standalone_game_lock_blocks_daemon_with_clear_error_and_vice_versa() {
+        let dir = temp_dir("game-lock");
+        assert!(!is_daemon_lock_held(&dir));
+
+        // Order 1: standalone game connect acquires first -> daemon fails closed naming it,
+        // and a second standalone game connect sees WouldBlock (Ok(None)).
+        let game_guard = DaemonLockGuard::try_acquire_for_standalone_game(&dir)
+            .expect("standalone game lock acquire")
+            .expect("lock should be free");
+        assert!(is_daemon_lock_held(&dir));
+
+        let daemon_err = DaemonLockGuard::acquire(&dir)
+            .expect_err("daemon start must fail closed while standalone game connect holds lock");
+        let err_msg = daemon_err.to_string();
+        assert!(
+            err_msg.contains("standalone `hogman game connect` session"),
+            "daemon error must name standalone game session, got: {err_msg}"
+        );
+
+        assert!(
+            DaemonLockGuard::try_acquire_for_standalone_game(&dir)
+                .expect("second standalone try_acquire returns Ok(None)")
+                .is_none(),
+            "second standalone game connect must observe WouldBlock"
+        );
+
+        drop(game_guard);
+        assert!(!is_daemon_lock_held(&dir));
+
+        // Order 2: daemon acquires first -> standalone game connect observes Ok(None) (signals
+        // game.sock coordination) instead of binding a second endpoint.
+        let daemon_guard = DaemonLockGuard::acquire(&dir).expect("daemon lock acquire after drop");
+        assert!(
+            DaemonLockGuard::try_acquire_for_standalone_game(&dir)
+                .expect("standalone try_acquire while daemon holds lock")
+                .is_none(),
+            "standalone game connect must yield to running daemon"
+        );
+        drop(daemon_guard);
+
+        // Security invariant: symlink daemon.lock returns Err (never Ok(None)).
+        #[cfg(unix)]
+        {
+            let sym_dir = temp_dir("game-lock-sym");
+            let victim = sym_dir.join("victim.txt");
+            std::fs::write(&victim, b"keep").unwrap();
+            std::os::unix::fs::symlink(&victim, sym_dir.join(DAEMON_LOCK_FILE_NAME)).unwrap();
+            assert!(
+                DaemonLockGuard::try_acquire_for_standalone_game(&sym_dir).is_err(),
+                "symlink daemon.lock must fail closed with Err, not Ok(None)"
+            );
+            assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
+            let _ = std::fs::remove_dir_all(&sym_dir);
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

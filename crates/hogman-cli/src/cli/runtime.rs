@@ -22,7 +22,8 @@ use hogman_net::transport::PeerEndpointAddr;
 use crate::browser_setup::BrowserSetupEnv;
 use crate::config::resolve_effective_pen_arg;
 use crate::daemon::{
-    DaemonConfig, DaemonRuntime, RotatingDaemonLog, default_game_socket_path, is_daemon_lock_held,
+    DaemonConfig, DaemonLockGuard, DaemonRuntime, RotatingDaemonLog, default_game_socket_path,
+    is_daemon_lock_held,
 };
 #[cfg(unix)]
 use crate::daemon::{GameConnectIpcRequest, connect_game_via_daemon_ipc};
@@ -170,11 +171,15 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
                 validate_control_plane_url("relay", relay, ctx.allow_insecure_http)?;
             }
 
-            // When `hogman daemon` is running, coordinate over its dedicated owner-only
-            // `game.sock` tether so the daemon's single per-pen `ManagedPenEndpoint` is
-            // reused with zero duplicate NodeIds. Never fall back to opening a colliding
-            // second endpoint if coordination fails.
-            if is_daemon_lock_held(&ctx.state_dir) {
+            // Atomically acquire `daemon.lock` when entering standalone mode so `hogman daemon`
+            // (RunAtLoad, installer restart, `service start`, or manual start) or a second
+            // standalone `hogman game connect` cannot start mid-session with the same
+            // `sk_transport` (`I-151`). If another process already holds `daemon.lock`, coordinate
+            // over the daemon's dedicated owner-only `game.sock` tether and fail closed on any
+            // error — never falling back to a colliding second endpoint.
+            let Some(_standalone_lock) =
+                DaemonLockGuard::try_acquire_for_standalone_game(&ctx.state_dir)?
+            else {
                 #[cfg(unix)]
                 {
                     let game_sock = default_game_socket_path(&ctx.state_dir);
@@ -192,7 +197,7 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
                     let mut session =
                         connect_game_via_daemon_ipc(&game_sock, &req).await.map_err(|err| {
                             anyhow::anyhow!(
-                                "hogman daemon is running, but game tunnel coordination via '{}' failed (refusing to bind a conflicting second pen endpoint): {err}",
+                                "hogman daemon (or another standalone `hogman game connect` session) holds the state lock, and game tunnel coordination via '{}' failed (refusing to bind a conflicting second pen endpoint): {err}",
                                 sanitize_cli_display(&game_sock.display().to_string())
                             )
                         })?;
@@ -223,11 +228,11 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
                 #[cfg(not(unix))]
                 {
                     bail!(
-                        "hogman daemon is currently running for '{}'; stop `hogman daemon` before running `hogman game connect` on this platform so a conflicting second pen endpoint is not created",
+                        "hogman daemon (or another standalone `hogman game connect` session) is currently running for '{}'; stop it before running `hogman game connect` on this platform so a conflicting second pen endpoint is not created",
                         sanitize_cli_display(&ctx.state_dir.display().to_string())
                     );
                 }
-            }
+            };
 
             let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
             let master_seed = load_or_init_master_seed(&keychain)?;
@@ -300,6 +305,9 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
             }
             tunnel.shutdown().await;
             endpoint.shutdown().await;
+            // Release `daemon.lock` only after the standalone ManagedPenEndpoint has fully shut
+            // down so `hogman daemon` cannot race with a still-closing `sk_transport` endpoint.
+            drop(_standalone_lock);
             Ok(())
         }
     }

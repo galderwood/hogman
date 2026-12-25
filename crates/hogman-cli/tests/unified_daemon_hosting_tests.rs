@@ -4176,3 +4176,329 @@ async fn e2e_d112_pr3_game_connect_fail_closed_security_invariants() {
     cancel_be.cancel();
     registry.shutdown().await;
 }
+
+/// Regression test for B1 (reverse race -> `I-151`): verifies mutual exclusion on `daemon.lock`
+/// in BOTH startup orders:
+/// 1. Standalone `hogman game connect` starts FIRST (holding `daemon.lock`) -> subsequent
+///    `DaemonRuntime::start` fails closed naming the standalone game session (and a second
+///    standalone `hogman game connect` also fails closed), while the active standalone tunnel
+///    stays intact; after standalone exits, `DaemonRuntime::start` succeeds cleanly.
+/// 2. `DaemonRuntime::start` starts FIRST (holding `daemon.lock` + `game.sock`) -> subsequent
+///    `hogman game connect` observes the held lock and coordinates cleanly over `game.sock`
+///    reusing the daemon's single `ManagedPenEndpoint` and registering `DialGuard` ports.
+#[cfg(unix)]
+#[tokio::test]
+async fn e2e_d112_pr3_game_connect_daemon_lock_mutual_exclusion_both_orders() {
+    use hogman_cli::daemon::default_game_socket_path;
+    use tokio::io::{AsyncBufReadExt, BufReader};
+
+    let tmp = TempDirGuard::new("g3d");
+    let host_dir = tmp.path().join("h");
+    let peer_dir = tmp.path().join("p");
+    std::fs::create_dir_all(&host_dir).unwrap();
+    std::fs::create_dir_all(&peer_dir).unwrap();
+
+    let registry = MockRegistry::start_with_relays(Vec::new()).await;
+    let reg_url = registry.url_str();
+
+    let init = run_hogman_json(
+        &host_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "init",
+            "--pen",
+            "lockgame",
+            "--apex",
+            TEST_APEX,
+            "--handle",
+            "alice",
+            "--device-name",
+            "hostbox",
+            "--registry",
+            &reg_url,
+            "--no-service",
+            "--no-browser-setup",
+        ],
+    )
+    .await;
+    let gid = GroupId::from_hex(init["group_id"].as_str().unwrap()).unwrap();
+    let _ = common::enroll_direct_for_e2e(
+        &host_dir, &peer_dir, "lockgame", &reg_url, "bob", "bob-dev", false, false,
+    )
+    .await;
+
+    let (be_port, cancel_be) = spawn_tcp_udp_game_echo_backend().await;
+    let _ = run_hogman_json(
+        &host_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "share",
+            "craft",
+            &format!("127.0.0.1:{be_port}"),
+            "--game",
+            "tcp_udp",
+            "--pen",
+            "lockgame",
+            "--no-wait",
+        ],
+    )
+    .await;
+    let _ = run_hogman_json(
+        &peer_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "sync",
+            "--pen",
+            "lockgame",
+        ],
+    )
+    .await;
+
+    let mut host_cfg = DaemonConfig::new(host_dir.clone());
+    host_cfg.socket_path = None;
+    host_cfg.game_socket_path = None;
+    host_cfg.allow_insecure_http = true;
+    host_cfg.allow_relay_disabled = true;
+    host_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+    let host_daemon = DaemonRuntime::start(host_cfg)
+        .await
+        .expect("start host daemon");
+    let host_ep_addr = host_daemon.pen_local_addr(&gid).await.unwrap();
+    let host_direct_arg = host_ep_addr.direct_addrs[0].to_string();
+
+    // --- Order 1: Standalone `hogman game connect` FIRST, then `DaemonRuntime::start` ---
+    assert!(!is_daemon_lock_held(&peer_dir));
+    assert!(!default_game_socket_path(&peer_dir).exists());
+
+    let mut standalone_child = Command::new(hogman_bin())
+        .env("HOGMAN_STATE_DIR", &peer_dir)
+        .env("HOGMAN_NO_SERVICE", "1")
+        .env("NO_COLOR", "1")
+        .args([
+            "--allow-insecure-http",
+            "game",
+            "connect",
+            "craft",
+            "--pen",
+            "lockgame",
+            "--addr",
+            &host_direct_arg,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn standalone hogman game connect");
+    let stdout = standalone_child.stdout.take().expect("piped stdout");
+    let mut lines = BufReader::new(stdout).lines();
+
+    let mut standalone_tcp: Option<SocketAddr> = None;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Some(addr_str) = line.strip_prefix("Direct-Only Game TCP listening on ") {
+                standalone_tcp = Some(addr_str.trim().parse().expect("parse standalone TCP addr"));
+            } else if line.contains("Press Ctrl-C") {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for standalone hogman game connect startup");
+    let standalone_tcp = standalone_tcp.expect("standalone TCP addr reported");
+
+    assert!(
+        is_daemon_lock_held(&peer_dir),
+        "standalone hogman game connect must hold daemon.lock for the entire session"
+    );
+
+    // Mid-session `hogman daemon` start MUST fail closed naming the standalone game session!
+    let mut blocked_peer_cfg = DaemonConfig::new(peer_dir.clone());
+    blocked_peer_cfg.socket_path = Some(peer_dir.join("daemon.sock"));
+    blocked_peer_cfg.game_socket_path = Some(default_game_socket_path(&peer_dir));
+    blocked_peer_cfg.allow_insecure_http = true;
+    blocked_peer_cfg.allow_relay_disabled = true;
+    blocked_peer_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+    let daemon_err = match DaemonRuntime::start(blocked_peer_cfg).await {
+        Ok(d) => {
+            d.shutdown().await;
+            panic!("DaemonRuntime::start must fail closed while standalone game connect runs");
+        }
+        Err(err) => err,
+    };
+    let daemon_err_msg = daemon_err.to_string();
+    assert!(
+        daemon_err_msg.contains("standalone `hogman game connect` session"),
+        "daemon startup error must name the standalone game session, got: {daemon_err_msg}"
+    );
+
+    // A second standalone `hogman game connect` MUST also fail closed (no second endpoint)!
+    let (ok_second, _stdout2, stderr2) = run_hogman(
+        &peer_dir,
+        &[
+            "--allow-insecure-http",
+            "game",
+            "connect",
+            "craft",
+            "--pen",
+            "lockgame",
+            "--addr",
+            &host_direct_arg,
+        ],
+    )
+    .await;
+    assert!(
+        !ok_second,
+        "second standalone hogman game connect must fail closed while first holds daemon.lock"
+    );
+    assert!(
+        stderr2.contains("game.sock") && stderr2.contains("refusing to bind a conflicting second"),
+        "expected fail-closed refusal for second standalone session, got stderr:\n{stderr2}"
+    );
+
+    // Original standalone tunnel still works cleanly over its single endpoint!
+    {
+        let mut s = TcpStream::connect(standalone_tcp)
+            .await
+            .expect("connect standalone TCP after blocked daemon start");
+        s.write_all(b"standalone-ok").await.unwrap();
+        let mut reply = [0u8; 13];
+        tokio::time::timeout(Duration::from_secs(3), s.read_exact(&mut reply))
+            .await
+            .expect("standalone tcp echo timeout")
+            .expect("standalone tcp echo read");
+        assert_eq!(&reply, b"standalone-ok");
+    }
+
+    // Gracefully stop standalone session (SIGINT / Ctrl-C) -> verifies `endpoint.shutdown().await`
+    // runs BEFORE releasing `daemon.lock` -> `DaemonRuntime::start` now succeeds cleanly!
+    let standalone_pid = standalone_child.id().expect("standalone child pid");
+    let sig_status = Command::new("kill")
+        .args(["-INT", &standalone_pid.to_string()])
+        .status()
+        .await
+        .expect("send SIGINT to standalone game connect");
+    assert!(sig_status.success(), "kill -INT failed: {sig_status:?}");
+    let exit_status = tokio::time::timeout(Duration::from_secs(5), standalone_child.wait())
+        .await
+        .expect("standalone game connect must exit promptly on SIGINT")
+        .expect("wait standalone child");
+    assert!(
+        exit_status.success(),
+        "standalone game connect should exit cleanly on SIGINT (got {exit_status:?})"
+    );
+    assert!(
+        !is_daemon_lock_held(&peer_dir),
+        "daemon.lock must be released once standalone game connect exits"
+    );
+
+    // --- Order 2: `DaemonRuntime::start` FIRST, then `hogman game connect` coordinates via game.sock ---
+    let mut peer_cfg = DaemonConfig::new(peer_dir.clone());
+    peer_cfg.socket_path = Some(peer_dir.join("daemon.sock"));
+    peer_cfg.game_socket_path = Some(default_game_socket_path(&peer_dir));
+    peer_cfg.allow_insecure_http = true;
+    peer_cfg.allow_relay_disabled = true;
+    peer_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+    let peer_daemon = DaemonRuntime::start(peer_cfg)
+        .await
+        .expect("start peer daemon after standalone game connect exited");
+    assert!(is_daemon_lock_held(&peer_dir));
+    let ep_before = peer_daemon.pen_local_addr(&gid).await.unwrap();
+    let sockets_before = peer_daemon.pen_bound_sockets(&gid).await.unwrap();
+
+    let mut coord_child = Command::new(hogman_bin())
+        .env("HOGMAN_STATE_DIR", &peer_dir)
+        .env("HOGMAN_NO_SERVICE", "1")
+        .env("NO_COLOR", "1")
+        .args([
+            "--allow-insecure-http",
+            "game",
+            "connect",
+            "craft",
+            "--pen",
+            "lockgame",
+            "--addr",
+            &host_direct_arg,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn daemon-coordinated hogman game connect");
+    let coord_stdout = coord_child.stdout.take().expect("piped coord stdout");
+    let mut coord_lines = BufReader::new(coord_stdout).lines();
+
+    let mut coord_tcp: Option<SocketAddr> = None;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Ok(Some(line)) = coord_lines.next_line().await {
+            if let Some(addr_str) = line.strip_prefix("Direct-Only Game TCP listening on ") {
+                coord_tcp = Some(addr_str.trim().parse().expect("parse coordinated TCP addr"));
+            } else if line.contains("Press Ctrl-C") {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for coordinated hogman game connect startup");
+    let coord_tcp = match coord_tcp {
+        Some(addr) => addr,
+        None => {
+            let out = coord_child
+                .wait_with_output()
+                .await
+                .expect("wait coord_child");
+            panic!(
+                "coordinated TCP addr not reported (status={:?})\nstderr:\n{}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    };
+
+    // Daemon endpoint untouched, port tracked in DialGuard, and live TCP echo succeeds!
+    assert_eq!(peer_daemon.pen_local_addr(&gid).await, Some(ep_before));
+    assert_eq!(
+        peer_daemon.pen_bound_sockets(&gid).await,
+        Some(sockets_before)
+    );
+    assert!(
+        peer_daemon
+            .dial_guard()
+            .is_forbidden_loopback_port(coord_tcp.port()),
+        "coordinated game connect must register its TCP port in daemon DialGuard"
+    );
+    {
+        let mut s = TcpStream::connect(coord_tcp)
+            .await
+            .expect("connect coordinated TCP");
+        s.write_all(b"coord-ok").await.unwrap();
+        let mut reply = [0u8; 8];
+        tokio::time::timeout(Duration::from_secs(3), s.read_exact(&mut reply))
+            .await
+            .expect("coord tcp echo timeout")
+            .expect("coord tcp echo read");
+        assert_eq!(&reply, b"coord-ok");
+    }
+
+    coord_child
+        .kill()
+        .await
+        .expect("stop coordinated game connect");
+    let _ = coord_child.wait().await;
+    assert!(
+        wait_until(Duration::from_secs(3), || async {
+            !peer_daemon
+                .dial_guard()
+                .is_forbidden_loopback_port(coord_tcp.port())
+        })
+        .await,
+        "stopping coordinated game connect must clean up DialGuard port"
+    );
+
+    peer_daemon.shutdown().await;
+    host_daemon.shutdown().await;
+    cancel_be.cancel();
+    registry.shutdown().await;
+}

@@ -32,6 +32,20 @@ use crate::state::{
 /// Hard upper bound on any single SSE line or event payload read from `/watch` (4 MiB).
 pub const MAX_SSE_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
+/// Maximum time to wait for SSE `/watch` response headers before reconnecting (`CC-08`).
+pub(super) const SSE_HEADER_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Maximum idle interval without receiving any SSE chunk/keepalive before reconnecting (`CC-08`).
+pub(super) const SSE_IDLE_CHUNK_TIMEOUT: Duration = Duration::from_secs(90);
+
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Parsed SSE frame emitted by [`SseLineParser`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SseEvent {
@@ -265,45 +279,55 @@ pub(super) async fn handle_pobox_wake(
     allow_insecure_http: bool,
     wake: PoboxWake,
 ) {
-    let mut store = match ClientStore::open(state_dir.to_path_buf()) {
-        Ok(s) => s,
-        Err(err) => {
-            warn!(group_id = %group_id.to_hex(), %err, "PO Box wake failed opening ClientStore");
-            return;
+    let sd = state_dir.to_path_buf();
+    let gid = *group_id;
+    let reg_url = registry_url.clone();
+    let init_res = tokio::task::spawn_blocking(move || {
+        let store = match ClientStore::open(sd.clone()) {
+            Ok(s) => s,
+            Err(err) => {
+                warn!(group_id = %gid.to_hex(), %err, "PO Box wake failed opening ClientStore");
+                return None;
+            }
+        };
+        let keychain = match LocalFileKeychain::open(sd.join("keys")) {
+            Ok(kc) => kc,
+            Err(err) => {
+                warn!(group_id = %gid.to_hex(), %err, "PO Box wake failed opening LocalFileKeychain");
+                return None;
+            }
+        };
+        match store.load_pen_authority_log_readonly(&gid) {
+            Ok(Some(_)) => {}
+            Ok(None) => return None,
+            Err(err) => {
+                warn!(group_id = %gid.to_hex(), %err, "PO Box wake failed loading authority log");
+                return None;
+            }
         }
-    };
-    let keychain = match LocalFileKeychain::open(state_dir.join("keys")) {
-        Ok(kc) => kc,
-        Err(err) => {
-            warn!(group_id = %group_id.to_hex(), %err, "PO Box wake failed opening LocalFileKeychain");
-            return;
-        }
-    };
-    match store.load_pen_authority_log_readonly(group_id) {
-        Ok(Some(_)) => {}
-        Ok(None) => return,
-        Err(err) => {
-            warn!(group_id = %group_id.to_hex(), %err, "PO Box wake failed loading authority log");
-            return;
-        }
-    }
-    let master_seed = match ops::load_master_seed_readonly(&keychain) {
-        Ok(s) => s,
-        Err(err) => {
-            warn!(group_id = %group_id.to_hex(), %err, "PO Box wake missing master seed");
-            return;
-        }
-    };
-    let client = match RegistryClient::for_state_dir(
-        store.root_dir(),
-        registry_url.clone(),
-        allow_insecure_http,
-    ) {
-        Ok(c) => c,
-        Err(err) => {
-            warn!(group_id = %group_id.to_hex(), %err, "PO Box wake failed constructing RegistryClient");
-            return;
-        }
+        let master_seed = match ops::load_master_seed_readonly(&keychain) {
+            Ok(s) => s,
+            Err(err) => {
+                warn!(group_id = %gid.to_hex(), %err, "PO Box wake missing master seed");
+                return None;
+            }
+        };
+        let client = match RegistryClient::for_state_dir(
+            store.root_dir(),
+            reg_url,
+            allow_insecure_http,
+        ) {
+            Ok(c) => c,
+            Err(err) => {
+                warn!(group_id = %gid.to_hex(), %err, "PO Box wake failed constructing RegistryClient");
+                return None;
+            }
+        };
+        Some((store, keychain, master_seed, client))
+    })
+    .await;
+    let Some((mut store, keychain, master_seed, client)) = init_res.ok().flatten() else {
+        return;
     };
     let sk_device = derive_pen_transport_key(&master_seed, group_id);
     // Sync Layer-0 authority state before reading direct mail or shouts (fail closed on error).
@@ -322,8 +346,15 @@ pub(super) async fn handle_pobox_wake(
     let bits = wake.bits();
 
     if (bits & POBOX_WAKE_DIRECT) != 0 {
-        match ops::load_device_hybrid_kem(&keychain, *group_id) {
-            Ok(device_kp) => {
+        let keys_dir = state_dir.join("keys");
+        let gid = *group_id;
+        let kem_res = tokio::task::spawn_blocking(move || {
+            let kc = LocalFileKeychain::open(keys_dir)?;
+            ops::load_device_hybrid_kem(&kc, gid)
+        })
+        .await;
+        match kem_res {
+            Ok(Ok(device_kp)) => {
                 if let Err(err) = ops::pobox::sync_direct_inbox(
                     &client, &store, &state, &sk_device, &device_kp, now_unix,
                 )
@@ -332,8 +363,11 @@ pub(super) async fn handle_pobox_wake(
                     warn!(group_id = %group_id.to_hex(), %err, "PO Box direct inbox sync failed");
                 }
             }
-            Err(err) => {
+            Ok(Err(err)) => {
                 warn!(group_id = %group_id.to_hex(), %err, "PO Box wake missing device hybrid KEM");
+            }
+            Err(err) => {
+                warn!(group_id = %group_id.to_hex(), %err, "PO Box wake KEM load task panicked");
             }
         }
     }
@@ -432,14 +466,17 @@ fn spawn_pobox_wake_worker(
                     (false, true) => PoboxWake::Shout,
                     (false, false) => continue,
                 };
-                handle_pobox_wake(
-                    &state_dir,
-                    &group_id,
-                    &registry_url,
-                    allow_insecure_http,
-                    wake,
-                )
-                .await;
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return,
+                    _ = handle_pobox_wake(
+                        &state_dir,
+                        &group_id,
+                        &registry_url,
+                        allow_insecure_http,
+                        wake,
+                    ) => {}
+                }
             }
         }
     })
@@ -467,7 +504,12 @@ fn spawn_pen_sse_watcher_inner(
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         if let Some(ref state_dir) = pobox_state_dir {
-            sweep_expired_door_keys_on_startup(state_dir, ops::unix_now_secs());
+            let sd = state_dir.clone();
+            let now_unix = ops::unix_now_secs();
+            let _ = tokio::task::spawn_blocking(move || {
+                sweep_expired_door_keys_on_startup(&sd, now_unix);
+            })
+            .await;
         }
 
         if let Err(err) =
@@ -509,7 +551,7 @@ fn spawn_pen_sse_watcher_inner(
         let pobox_bits = Arc::new(AtomicU8::new(0));
         let pobox_notify = Arc::new(Notify::new());
         let _pobox_worker = pobox_state_dir.as_ref().map(|state_dir| {
-            spawn_pobox_wake_worker(
+            AbortOnDrop(spawn_pobox_wake_worker(
                 state_dir.clone(),
                 params.group_id,
                 params.registry_url.clone(),
@@ -517,7 +559,7 @@ fn spawn_pen_sse_watcher_inner(
                 Arc::clone(&pobox_bits),
                 Arc::clone(&pobox_notify),
                 params.cancel.clone(),
-            )
+            ))
         });
 
         let dispatch_event = |ev: &SseEvent| {
@@ -575,21 +617,21 @@ fn spawn_pen_sse_watcher_inner(
             let resp = tokio::select! {
                 biased;
                 _ = params.cancel.cancelled() => break,
-                res = req.send() => res,
+                res = tokio::time::timeout(SSE_HEADER_TIMEOUT, req.send()) => res,
             };
 
             match resp {
-                Ok(mut r) if r.status().is_success() => {
+                Ok(Ok(mut r)) if r.status().is_success() => {
                     backoff = min_backoff;
                     let mut parser = SseLineParser::new(MAX_SSE_FRAME_BYTES);
                     loop {
                         let next_chunk = tokio::select! {
                             biased;
                             _ = params.cancel.cancelled() => return,
-                            chunk = r.chunk() => chunk,
+                            chunk = tokio::time::timeout(SSE_IDLE_CHUNK_TIMEOUT, r.chunk()) => chunk,
                         };
                         match next_chunk {
-                            Ok(Some(bytes)) => match parser.push_bytes(&bytes) {
+                            Ok(Ok(Some(bytes))) => match parser.push_bytes(&bytes) {
                                 Ok(events) => {
                                     for ev in events {
                                         dispatch_event(&ev);
@@ -600,7 +642,7 @@ fn spawn_pen_sse_watcher_inner(
                                     break;
                                 }
                             },
-                            Ok(None) => {
+                            Ok(Ok(None)) => {
                                 if let Ok(events) = parser.finish() {
                                     for ev in events {
                                         dispatch_event(&ev);
@@ -610,22 +652,37 @@ fn spawn_pen_sse_watcher_inner(
                                 params.sync_notify.notify_one();
                                 break;
                             }
-                            Err(err) => {
+                            Ok(Err(err)) => {
                                 debug!(%err, group_id = %group_hex, "daemon SSE read error; reconnecting");
+                                break;
+                            }
+                            Err(_) => {
+                                debug!(
+                                    group_id = %group_hex,
+                                    idle_secs = SSE_IDLE_CHUNK_TIMEOUT.as_secs(),
+                                    "daemon SSE watch idle chunk timeout; reconnecting"
+                                );
                                 break;
                             }
                         }
                     }
                 }
-                Ok(r) => {
+                Ok(Ok(r)) => {
                     let status = r.status();
                     debug!(%status, group_id = %group_hex, "daemon SSE watch returned non-2xx; backing off");
                     if status == http::StatusCode::FORBIDDEN {
                         params.sync_notify.notify_one();
                     }
                 }
-                Err(err) => {
+                Ok(Err(err)) => {
                     debug!(%err, group_id = %group_hex, "daemon SSE watch unreachable; continuing offline");
+                }
+                Err(_) => {
+                    debug!(
+                        group_id = %group_hex,
+                        timeout_secs = SSE_HEADER_TIMEOUT.as_secs(),
+                        "daemon SSE watch response header timeout; reconnecting"
+                    );
                 }
             }
 
@@ -775,7 +832,9 @@ mod pobox_tests {
         use axum::routing::get;
         use ciborium::Value;
         use hogman_dag::cbor::{CborMapBuilder, cbor_u64, encode_canonical_value_int_keys};
-        use hogman_dag::pobox::{MailBody, MailScope, POBOX_VERSION, SignedMailPayload, seal_shout_mail};
+        use hogman_dag::pobox::{
+            MailBody, MailScope, POBOX_VERSION, SignedMailPayload, seal_shout_mail,
+        };
         use hogman_dag::{
             AddDeviceOp, AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519Signature,
             EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk, HybridKemKeyPair, LogOp,
@@ -1039,18 +1098,11 @@ mod pobox_tests {
             .unwrap()
             .to_canonical_cbor()
             .unwrap();
-        let signed_dir_epoch2 = SignedDirectorySnapshot::sign(
-            &owner_sk,
-            group_id,
-            1,
-            2,
-            1,
-            &gmk2,
-            &dir_epoch2,
-        )
-        .unwrap()
-        .to_canonical_cbor()
-        .unwrap();
+        let signed_dir_epoch2 =
+            SignedDirectorySnapshot::sign(&owner_sk, group_id, 1, 2, 1, &gmk2, &dir_epoch2)
+                .unwrap()
+                .to_canonical_cbor()
+                .unwrap();
 
         let now_unix = ops::unix_now_secs();
         let mut shout_payload = SignedMailPayload {

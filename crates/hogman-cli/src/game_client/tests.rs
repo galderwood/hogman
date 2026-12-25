@@ -1,3 +1,5 @@
+use std::net::Ipv4Addr;
+
 use super::*;
 
 #[test]
@@ -570,4 +572,205 @@ async fn advisory_game_port_fallback_handles_addr_in_use_and_permission_denied()
     assert_ne!(fallback_udp.local_addr().unwrap().port(), busy_udp);
     drop(fallback_udp);
     drop(occupied_udp);
+}
+
+#[tokio::test]
+async fn game_client_tunnel_on_bound_fast_cancel_and_drop_aborts_tasks() {
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+
+    use hogman_dag::{
+        AuthorityState, DirectorySnapshot, Ed25519SecretKey, EntryHash, GeneratedRecoveryBundle,
+        GenesisOp, Gmk, HybridKemKeyPair, LogOp, PROTOCOL_VERSION, SigAlg, UnsignedLogEntry,
+        WrapAlg, compute_key_commit, encrypt_directory, sign_device_pop, wrap_gmk,
+    };
+    use hogman_net::endpoint::PenEndpointConfig;
+    use hogman_net::game::enforce_server_direct_only;
+    use hogman_net::transport::PenTransport;
+
+    hogman_net::ensure_crypto_provider();
+
+    let host_seed = [0x71u8; 32];
+    let srv_sk = Ed25519SecretKey::from_bytes(host_seed);
+    let sk_owner = Ed25519SecretKey::generate().unwrap();
+    let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+        &sk_owner.public_key(),
+        WrapAlg::X25519MlKem768,
+    )
+    .unwrap();
+    let gmk1 = Gmk::generate().unwrap();
+    let srv_kem = HybridKemKeyPair::generate().unwrap();
+    let srv_ek = srv_kem.public_key().unwrap();
+    let genesis = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 1,
+        prev_hash: EntryHash::ZERO,
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::Genesis(Box::new(GenesisOp {
+            pk_owner: sk_owner.public_key(),
+            owner_key_alg: SigAlg::Ed25519,
+            pk_recovery: rec_bundle.pk_recovery,
+            recovery_key_alg: SigAlg::Ed25519,
+            ek_recovery: rec_bundle.ek_recovery.clone(),
+            enc_dk_recovery: rec_bundle.enc_dk_recovery.clone(),
+            initial_device_pubkey: srv_sk.public_key(),
+            initial_device_key_alg: SigAlg::Ed25519,
+            initial_device_ek: srv_ek.clone(),
+            initial_device_pop: sign_device_pop(&srv_sk, &group_id, &srv_ek).unwrap(),
+            initial_device_is_host: true,
+            initial_device_wrap: wrap_gmk(&gmk1, &srv_ek, &group_id, 1, 1, &srv_sk.public_key())
+                .unwrap(),
+            recovery_wrap: wrap_gmk(
+                &gmk1,
+                &rec_bundle.ek_recovery,
+                &group_id,
+                1,
+                1,
+                &rec_bundle.pk_recovery,
+            )
+            .unwrap(),
+            key_commit: compute_key_commit(&group_id, 1, 1, &gmk1),
+            directory: encrypt_directory(
+                &gmk1,
+                &group_id,
+                1,
+                1,
+                1,
+                &sk_owner.public_key(),
+                &DirectorySnapshot::default(),
+            )
+            .unwrap(),
+            min_sig_alg: SigAlg::Ed25519,
+            min_wrap_alg: WrapAlg::X25519MlKem768,
+            freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                &rec_bundle.sk_recovery,
+                group_id,
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_secs() as i64
+                    - 60,
+            )
+            .unwrap(),
+            owner_ek_hash: None,
+        })),
+    }
+    .sign(&sk_owner)
+    .unwrap();
+    let authority_state = AuthorityState::from_genesis(genesis).unwrap();
+
+    let pen_id = *group_id.as_bytes();
+    let mut host_cfg = PenEndpointConfig::new(pen_id, host_seed, Vec::new());
+    host_cfg.allow_relay_disabled = true;
+    host_cfg.bind_addrs = vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))];
+    let host_ep = ManagedPenEndpoint::bind(host_cfg).await.unwrap();
+
+    let mut client_cfg = PenEndpointConfig::new(pen_id, [0x72u8; 32], Vec::new());
+    client_cfg.allow_relay_disabled = true;
+    client_cfg.bind_addrs = vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))];
+    let client_ep = ManagedPenEndpoint::bind(client_cfg).await.unwrap();
+
+    let host_bg = host_ep.clone();
+    let host_task = tokio::spawn(async move {
+        let incoming = host_bg.endpoint().accept().await.expect("incoming");
+        let conn = incoming.await.expect("accept conn");
+        enforce_server_direct_only(&conn).await.unwrap();
+        let (mut ack_send, mut bind_recv) = conn.accept_bi().await.unwrap();
+        let _ = hogman_net::preamble::GameBindPreamble::read_from(&mut bind_recv)
+            .await
+            .unwrap();
+        ack_send
+            .write_all(&[hogman_net::preamble::GameBindStatus::Authorized.as_byte()])
+            .await
+            .unwrap();
+        ack_send.finish().unwrap();
+        conn.closed().await;
+    });
+
+    // Monitor whose second invocation blocks for 10 seconds to prove supervisor cancellation
+    // races `check_live_host_activity` and `Drop` aborts all tasks immediately.
+    let first_call = Arc::new(AtomicBool::new(true));
+    let slow_entered = Arc::new(tokio::sync::Notify::new());
+    let slow_entered_tx = Arc::clone(&slow_entered);
+    let monitor = LiveHostActivityMonitor {
+        check_host_active: Arc::new(move || {
+            if first_call.swap(false, AtomicOrdering::SeqCst) {
+                return Ok(true);
+            }
+            slow_entered_tx.notify_one();
+            std::thread::sleep(Duration::from_secs(10));
+            Ok(true)
+        }),
+        check_interval: Duration::from_millis(20),
+    };
+
+    let mut bound_tcp = None;
+    let mut bound_udp = None;
+    let tunnel = GameClientTunnel::start_verified_with_on_bound(
+        client_ep.clone(),
+        GameTunnelConfig {
+            share_fqdn: "mc--myfarm.pens.example".to_owned(),
+            host_addr: host_ep.local_addr(),
+            protocol: GameProtocol::TcpAndUdp,
+            local_tcp_port: 0,
+            local_udp_port: 0,
+            advisory_default_port: None,
+            auto_reconnect: true,
+            client_addr: None,
+            udp_client_idle_timeout: DEFAULT_UDP_CLIENT_IDLE_TIMEOUT,
+        },
+        &authority_state,
+        Some(monitor),
+        |tcp, udp| {
+            bound_tcp = tcp;
+            bound_udp = udp;
+        },
+    )
+    .await
+    .expect("start_verified_with_on_bound");
+
+    assert_eq!(bound_tcp, tunnel.local_tcp_addr());
+    assert_eq!(bound_udp, tunnel.local_udp_addr());
+    let tcp_port = bound_tcp.expect("tcp addr").port();
+    let udp_port = bound_udp.expect("udp addr").port();
+
+    // Wait until supervisor enters the slow 10s host-activity check.
+    tokio::time::timeout(Duration::from_secs(2), slow_entered.notified())
+        .await
+        .expect("supervisor entered slow host check");
+
+    // Dropping `tunnel` without calling `.shutdown().await` MUST cancel and abort all tasks
+    // promptly so the local TCP & UDP sockets are released well under 2 seconds!
+    let drop_start = Instant::now();
+    drop(tunnel);
+
+    // Yield briefly for aborted tasks to drop their sockets and re-bind both ports.
+    let mut rebind_ok = false;
+    for _ in 0..40 {
+        if bind_exclusive_loopback(tcp_port).is_ok()
+            && bind_exclusive_loopback_udp(udp_port).is_ok()
+        {
+            rebind_ok = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        rebind_ok,
+        "dropping GameClientTunnel must abort forwarder tasks and release local TCP/UDP ports promptly"
+    );
+    assert!(
+        drop_start.elapsed() < Duration::from_secs(2),
+        "GameClientTunnel drop cleanup took too long: {:?}",
+        drop_start.elapsed()
+    );
+
+    host_task.abort();
+    client_ep.shutdown().await;
+    host_ep.shutdown().await;
 }

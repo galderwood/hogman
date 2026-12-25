@@ -116,13 +116,11 @@ where
     let cli = match Cli::try_parse_from(itr) {
         Ok(c) => c,
         Err(err) => {
-            let code = err.exit_code();
-            if code == 0 {
+            if err.exit_code() == 0 {
                 print!("{err}");
-            } else {
-                eprint!("{err}");
+                return Ok(());
             }
-            std::process::exit(code);
+            return Err(err.into());
         }
     };
     match cli.command {
@@ -230,6 +228,7 @@ async fn run_hostd(
     let Some(log_path) = cfg.authority_log_path.clone() else {
         bail!("config must set authority_log_path pointing to persisted Layer-0 authority log");
     };
+    probe_no_live_daemon_lock(config_path, &log_path)?;
     let (authority_state, _disk_min_owner_epoch) =
         load_or_bootstrap_authority_state(&mut cfg, &log_path, rebootstrap)
             .await
@@ -260,6 +259,7 @@ async fn run_hostd(
     )
     .context("failed to preload cached single-SAN certificates from ACME storage")?;
 
+    probe_no_live_daemon_lock(config_path, &log_path)?;
     let server = HostdServer::start(cfg, authority_state, cert_resolver).await?;
     let cancel = CancellationToken::new();
     let shutdown_cancel = cancel.clone();
@@ -339,6 +339,133 @@ async fn run_bridge_cmd(
             max_conns,
         );
         bail!("hogman-hostd bridge mode requires a Unix platform");
+    }
+}
+
+/// Non-blockingly probes any existing sibling `daemon.lock` next to `config_path` and in
+/// `authority_log_path`'s grandparent `state_dir` (e.g. `<state_dir>/logs/<gid>.json` ->
+/// `<state_dir>/daemon.lock`) to enforce symmetric `sk_transport` / `NodeId` exclusion
+/// against `hogman daemon` and standalone `hogman game connect`.
+///
+/// Missing `daemon.lock` (`NotFound`) proceeds cleanly so sealed containers without a
+/// client state directory are unaffected; any held lock, symlink, non-regular file, or
+/// foreign-owned lock fails closed.
+fn probe_no_live_daemon_lock(config_path: &Path, authority_log_path: &Path) -> anyhow::Result<()> {
+    let mut candidates: Vec<PathBuf> = Vec::with_capacity(2);
+    let config_parent = config_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    candidates.push(config_parent.join("daemon.lock"));
+
+    if let Some(state_dir) = authority_log_path
+        .parent()
+        .and_then(Path::parent)
+        .filter(|p| !p.as_os_str().is_empty())
+    {
+        let log_grandparent_lock = state_dir.join("daemon.lock");
+        if !candidates.contains(&log_grandparent_lock) {
+            candidates.push(log_grandparent_lock);
+        }
+    }
+
+    for lock_path in candidates {
+        probe_single_daemon_lock(&lock_path)?;
+    }
+    Ok(())
+}
+
+fn probe_single_daemon_lock(lock_path: &Path) -> anyhow::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        match std::fs::symlink_metadata(lock_path) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => {
+                bail!(
+                    "failed inspecting sibling daemon lock {}: {err}",
+                    lock_path.display()
+                );
+            }
+            Ok(meta) => {
+                if meta.file_type().is_symlink()
+                    || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                {
+                    bail!(
+                        "refusing to probe symlink/reparse sibling daemon lock {}",
+                        lock_path.display()
+                    );
+                }
+            }
+        }
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(not(unix))]
+    opts.write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(crate::sidecar::unix_o_nofollow() | crate::sidecar::unix_o_nonblock());
+    }
+
+    let file = match opts.open(lock_path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => {
+            bail!(
+                "failed opening sibling daemon lock {} with O_NOFOLLOW: {err}",
+                lock_path.display()
+            );
+        }
+    };
+
+    let meta = file.metadata().with_context(|| {
+        format!(
+            "failed to fstat sibling daemon lock {}",
+            lock_path.display()
+        )
+    })?;
+    if !meta.file_type().is_file() {
+        bail!(
+            "sibling daemon lock {} must be a regular file",
+            lock_path.display()
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let expected_uid = crate::config::current_effective_uid()
+            .map_err(|err| anyhow::anyhow!("failed determining effective UID: {err}"))?;
+        if meta.uid() != expected_uid {
+            bail!(
+                "sibling daemon lock {} is owned by UID {}, expected current UID {expected_uid}",
+                lock_path.display(),
+                meta.uid()
+            );
+        }
+    }
+
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.unlock();
+            Ok(())
+        }
+        Err(std::fs::TryLockError::WouldBlock) => {
+            bail!(
+                "refusing to start hogman-hostd: sibling daemon lock {} is held by a running hogman daemon or standalone game connect session; stop it first to avoid duplicate NodeId / sk_transport collisions",
+                lock_path.display()
+            );
+        }
+        Err(std::fs::TryLockError::Error(err)) => {
+            bail!(
+                "failed probing sibling daemon lock {}: {err}",
+                lock_path.display()
+            );
+        }
     }
 }
 
@@ -427,5 +554,87 @@ mod tests {
             }
             other => panic!("expected Serve, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn probe_no_live_daemon_lock_handles_missing_unlocked_held_and_symlink() {
+        let mut rnd = [0u8; 8];
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
+            .expect("rng");
+        let root = std::env::temp_dir().join(format!("hm-hostd-dlock-{}", hex::encode(rnd)));
+        let cfg_dir = root.join("etc");
+        let state_dir = root.join("state");
+        let logs_dir = state_dir.join("logs");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::create_dir_all(&logs_dir).unwrap();
+
+        let cfg_path = cfg_dir.join("hostd.json");
+        let log_path = logs_dir.join("pen.json");
+
+        // 1. Sealed container / missing daemon.lock -> proceeds cleanly.
+        probe_no_live_daemon_lock(&cfg_path, &log_path).expect("missing daemon.lock allowed");
+
+        // 2. Held daemon.lock next to config_path -> fails closed.
+        let cfg_lock_path = cfg_dir.join("daemon.lock");
+        let cfg_lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&cfg_lock_path)
+            .unwrap();
+        cfg_lock.try_lock().expect("lock cfg daemon.lock");
+        let err = probe_no_live_daemon_lock(&cfg_path, &log_path)
+            .expect_err("held config-sibling daemon.lock must fail closed");
+        assert!(err.to_string().contains("daemon.lock"), "got: {err}");
+        cfg_lock.unlock().unwrap();
+        drop(cfg_lock);
+
+        // Unlocked daemon.lock -> proceeds cleanly.
+        probe_no_live_daemon_lock(&cfg_path, &log_path).expect("unlocked daemon.lock allowed");
+
+        // 3. Held daemon.lock in authority_log_path grandparent state_dir -> fails closed.
+        let state_lock_path = state_dir.join("daemon.lock");
+        let state_lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&state_lock_path)
+            .unwrap();
+        state_lock.try_lock().expect("lock state daemon.lock");
+        let err = probe_no_live_daemon_lock(&cfg_path, &log_path)
+            .expect_err("held state_dir daemon.lock must fail closed");
+        assert!(err.to_string().contains("daemon.lock"), "got: {err}");
+        state_lock.unlock().unwrap();
+        drop(state_lock);
+
+        // 4. Symlink daemon.lock -> fails closed via O_NOFOLLOW.
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&state_lock_path).unwrap();
+            let victim = root.join("victim.txt");
+            std::fs::write(&victim, b"keep").unwrap();
+            std::os::unix::fs::symlink(&victim, &state_lock_path).unwrap();
+            assert!(
+                probe_no_live_daemon_lock(&cfg_path, &log_path).is_err(),
+                "symlinked daemon.lock must fail closed"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn run_cli_from_returns_cleanly_on_help_and_invalid_args_without_process_exit() {
+        run_cli_from(["hogman-hostd", "--help"])
+            .await
+            .expect("--help must return Ok(()) cleanly");
+        assert!(
+            run_cli_from(["hogman-hostd", "--definitely-unknown-flag"])
+                .await
+                .is_err(),
+            "invalid CLI flag must return Err instead of calling process::exit"
+        );
     }
 }

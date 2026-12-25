@@ -348,32 +348,46 @@ pub async fn run_autorenew_pass_for_pen(
     // Quick check under brief lock: skip all network I/O when nothing is tracked locally.
     let tracked_snapshot: Vec<AutoRenewGrantRecord> = {
         let _guard = store_lock.lock().await;
-        let store = ClientStore::open(state_dir.to_path_buf())?;
-        let Some(rec) = store.get_pen(&group_id) else {
-            return Ok(report);
-        };
-        if !matches!(rec.status, PenLifecycleStatus::Active) || rec.head_seq == 0 {
-            return Ok(report);
+        let sd = state_dir.to_path_buf();
+        let snap_opt = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let store = ClientStore::open(sd)?;
+            let Some(rec) = store.get_pen(&group_id) else {
+                return Ok(None);
+            };
+            if !matches!(rec.status, PenLifecycleStatus::Active)
+                || rec.head_seq == 0
+                || rec.auto_renew_grants.is_empty()
+            {
+                return Ok(None);
+            }
+            Ok(Some(rec.auto_renew_grants.clone()))
+        })
+        .await
+        .map_err(|err| anyhow::anyhow!("autorenew tracked snapshot task panicked: {err}"))??;
+        match snap_opt {
+            Some(list) => list,
+            None => return Ok(report),
         }
-        if rec.auto_renew_grants.is_empty() {
-            return Ok(report);
-        }
-        rec.auto_renew_grants.clone()
     };
 
     // Lock-free pre-sync (C5): fetch latest Layer-0 state so a remote RevokeGrant,
     // RevokeDevice, or RotateOwner is ALWAYS seen before signing!
     let prepared_sync = {
         let _guard = store_lock.lock().await;
-        let store = ClientStore::open(state_dir.to_path_buf())?;
-        let keychain = LocalFileKeychain::open(state_dir.join("keys"))?;
-        ops::prepare_pen_sync(
-            &store,
-            &keychain,
-            &group_id.to_hex(),
-            None,
-            allow_insecure_http,
-        )?
+        let sd = state_dir.to_path_buf();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+            let store = ClientStore::open(sd.clone())?;
+            let keychain = LocalFileKeychain::open(sd.join("keys"))?;
+            ops::prepare_pen_sync(
+                &store,
+                &keychain,
+                &group_id.to_hex(),
+                None,
+                allow_insecure_http,
+            )
+        })
+        .await
+        .map_err(|err| anyhow::anyhow!("autorenew pre-sync prepare task panicked: {err}"))??
     };
     let fetched = ops::fetch_pen_sync_network_with_owner_fallback(&prepared_sync, || {
         let kc = LocalFileKeychain::open_readonly(state_dir.join("keys"));
@@ -382,83 +396,114 @@ pub async fn run_autorenew_pass_for_pen(
     .await?;
     {
         let _guard = store_lock.lock().await;
-        let mut store = ClientStore::open(state_dir.to_path_buf())?;
-        let keychain = LocalFileKeychain::open(state_dir.join("keys"))?;
-        let (sync_out, _) = ops::apply_pen_sync_result(
-            &mut store,
-            &keychain,
-            &prepared_sync,
-            fetched,
-            false,
-            false,
-        )?;
-        ops::log_sync_pending_notices_warn(&sync_out);
-        if sync_out.revoked
-            || sync_out.frozen
-            || sync_out.pending_delete
-            || sync_out.registry_access_denied
-        {
+        let sd = state_dir.to_path_buf();
+        let should_stop = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+            let mut store = ClientStore::open(sd.clone())?;
+            let keychain = LocalFileKeychain::open(sd.join("keys"))?;
+            let (sync_out, _) = ops::apply_pen_sync_result(
+                &mut store,
+                &keychain,
+                &prepared_sync,
+                fetched,
+                false,
+                false,
+            )?;
+            ops::log_sync_pending_notices_warn(&sync_out);
+            Ok(sync_out.revoked
+                || sync_out.frozen
+                || sync_out.pending_delete
+                || sync_out.registry_access_denied)
+        })
+        .await
+        .map_err(|err| anyhow::anyhow!("autorenew pre-sync apply task panicked: {err}"))??;
+        if should_stop {
             return Ok(report);
         }
     }
 
+    enum EvalStep {
+        Stop,
+        Pruned,
+        NotDue,
+        Skip,
+        Ready(Box<PreparedRenewalOp>),
+    }
+
     // Iterate over tracked grant IDs; re-read fresh disk state + Layer-0 log for each item.
     for orig_cand in tracked_snapshot {
-        let decision = {
+        let step = {
             let _guard = store_lock.lock().await;
-            let mut store = ClientStore::open(state_dir.to_path_buf())?;
-            let keychain = LocalFileKeychain::open(state_dir.join("keys"))?;
-            let Some(rec) = store.get_pen(&group_id).cloned() else {
-                break;
-            };
-            let Some(cand) = rec
-                .auto_renew_grants
-                .iter()
-                .find(|g| g.grant_id == orig_cand.grant_id)
-                .cloned()
-            else {
-                // Already pruned during pre-sync!
+            let sd = state_dir.to_path_buf();
+            let orig_grant_id = orig_cand.grant_id;
+            tokio::task::spawn_blocking(move || -> anyhow::Result<EvalStep> {
+                let mut store = ClientStore::open(sd.clone())?;
+                let keychain = LocalFileKeychain::open(sd.join("keys"))?;
+                let Some(rec) = store.get_pen(&group_id).cloned() else {
+                    return Ok(EvalStep::Stop);
+                };
+                let Some(cand) = rec
+                    .auto_renew_grants
+                    .iter()
+                    .find(|g| g.grant_id == orig_grant_id)
+                    .cloned()
+                else {
+                    // Already pruned during pre-sync!
+                    return Ok(EvalStep::Pruned);
+                };
+                let Some(state) = store.load_pen_authority_log(&group_id)? else {
+                    return Ok(EvalStep::Skip);
+                };
+                let dec = evaluate_candidate_under_lock(&rec, &state, &keychain, &cand, now_unix)?;
+                match dec {
+                    CandidateDecision::Prune { reason } => {
+                        warn!(
+                            group_id = %group_id.to_hex(),
+                            grant_id = %cand.grant_id.to_hex(),
+                            host_pubkey = %cand.host_pubkey.to_hex(),
+                            reason,
+                            "pruning ineligible local auto-renew grant without renewing"
+                        );
+                        let prune_gid = cand.grant_id;
+                        store.mutate_pen_atomic(&group_id, |latest| {
+                            latest.remove_auto_renew_for_grant(&prune_gid);
+                            Ok(())
+                        })?;
+                        Ok(EvalStep::Pruned)
+                    }
+                    CandidateDecision::NotDue => Ok(EvalStep::NotDue),
+                    CandidateDecision::Ready(prep) => {
+                        store.persist_pending_op_if_pen_active(&prep.entry)?;
+                        Ok(EvalStep::Ready(prep))
+                    }
+                }
+            })
+            .await
+            .map_err(|err| anyhow::anyhow!("autorenew candidate eval task panicked: {err}"))??
+        };
+        let decision = match step {
+            EvalStep::Stop => break,
+            EvalStep::Pruned => {
                 report.pruned += 1;
                 continue;
-            };
-            let Some(state) = store.load_pen_authority_log(&group_id)? else {
-                continue;
-            };
-            let dec = evaluate_candidate_under_lock(&rec, &state, &keychain, &cand, now_unix)?;
-            match dec {
-                CandidateDecision::Prune { reason } => {
-                    warn!(
-                        group_id = %group_id.to_hex(),
-                        grant_id = %cand.grant_id.to_hex(),
-                        host_pubkey = %cand.host_pubkey.to_hex(),
-                        reason,
-                        "pruning ineligible local auto-renew grant without renewing"
-                    );
-                    let prune_gid = cand.grant_id;
-                    store.mutate_pen_atomic(&group_id, |latest| {
-                        latest.remove_auto_renew_for_grant(&prune_gid);
-                        Ok(())
-                    })?;
-                    report.pruned += 1;
-                    continue;
-                }
-                CandidateDecision::NotDue => {
-                    report.skipped_not_due += 1;
-                    continue;
-                }
-                CandidateDecision::Ready(prep) => {
-                    store.persist_pending_op_if_pen_active(&prep.entry)?;
-                    prep
-                }
             }
+            EvalStep::NotDue => {
+                report.skipped_not_due += 1;
+                continue;
+            }
+            EvalStep::Skip => continue,
+            EvalStep::Ready(prep) => prep,
         };
 
         // Network POST without holding `store_lock` (C5).
-        let client = RegistryClient::for_state_dir(
-            state_dir,
-            decision.registry_url.clone(),
-            allow_insecure_http,
-        )?;
+        let client = {
+            let sd = state_dir.to_path_buf();
+            let reg_url = decision.registry_url.clone();
+            tokio::task::spawn_blocking(move || {
+                RegistryClient::for_state_dir(&sd, reg_url, allow_insecure_http)
+            })
+            .await
+            .map_err(|err| anyhow::anyhow!("autorenew client init task panicked: {err}"))??
+        };
         let post_res = client
             .append_entry(&decision.signer_sk, &group_id, &decision.entry, None, &[])
             .await;
@@ -474,14 +519,22 @@ pub async fn run_autorenew_pass_for_pen(
                     expires_at_unix: decision.expires_at_unix,
                 };
                 let _guard = store_lock.lock().await;
-                let mut store = ClientStore::open(state_dir.to_path_buf())?;
-                let _ = apply_committed_renewal_locally(
-                    &mut store,
-                    group_id,
-                    *decision,
-                    &audit_entry,
-                    now_unix,
-                )?;
+                let sd = state_dir.to_path_buf();
+                let audit_clone = audit_entry.clone();
+                let _ = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+                    let mut store = ClientStore::open(sd)?;
+                    apply_committed_renewal_locally(
+                        &mut store,
+                        group_id,
+                        *decision,
+                        &audit_clone,
+                        now_unix,
+                    )
+                })
+                .await
+                .map_err(|err| {
+                    anyhow::anyhow!("autorenew commit persist task panicked: {err}")
+                })??;
                 info!(
                     group_id = %group_id.to_hex(),
                     old_grant_id = %audit_entry.old_grant_id.to_hex(),
@@ -495,12 +548,18 @@ pub async fn run_autorenew_pass_for_pen(
             }
             Err(err) => {
                 let _guard = store_lock.lock().await;
-                if let Ok(store) = ClientStore::open(state_dir.to_path_buf()) {
-                    let _ = store.clear_pending_op(&group_id, decision.entry.body.seq);
-                }
+                let sd = state_dir.to_path_buf();
+                let pending_seq = decision.entry.body.seq;
+                let old_grant_id = decision.old_grant_id;
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Ok(store) = ClientStore::open(sd) {
+                        let _ = store.clear_pending_op(&group_id, pending_seq);
+                    }
+                })
+                .await;
                 debug!(
                     group_id = %group_id.to_hex(),
-                    old_grant_id = %decision.old_grant_id.to_hex(),
+                    old_grant_id = %old_grant_id.to_hex(),
                     %err,
                     "auto-renew append_entry failed; will retry on next reconcile tick"
                 );

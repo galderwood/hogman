@@ -167,6 +167,11 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
             };
 
             let (rec, state) = verify_pen_game_host(&mut store, &pen_target.pen_slug, &peer_pk)?;
+            if peer_pk == rec.device_pubkey {
+                bail!(
+                    "game share is hosted locally on this device — connect directly to its local port instead"
+                );
+            }
             for relay in &rec.allowed_relay_urls {
                 validate_control_plane_url("relay", relay, ctx.allow_insecure_http)?;
             }
@@ -234,6 +239,9 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
                 }
             };
 
+            // Enforce legacy hostd exclusion BEFORE binding a standalone `sk_transport` endpoint.
+            crate::service::ensure_no_live_legacy_hostd(&ctx.state_dir)?;
+
             let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
             let master_seed = load_or_init_master_seed(&keychain)?;
             let sk_transport = derive_pen_transport_key(&master_seed, &rec.group_id);
@@ -243,6 +251,8 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
                 *sk_transport.as_bytes(),
                 rec.allowed_relay_urls.clone(),
             );
+            // Outbound-only standalone client endpoint does not run an inbound accept loop.
+            ep_cfg.alpns = Vec::new();
             ep_cfg.allow_insecure_http = ctx.allow_insecure_http;
             if ep_cfg.allowed_relay_urls.is_empty() {
                 ep_cfg.allow_relay_disabled = true;
@@ -272,7 +282,7 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
                 check_interval: DEFAULT_HOST_ACTIVITY_CHECK_INTERVAL,
             };
 
-            let tunnel = GameClientTunnel::start_verified(
+            let tunnel = match GameClientTunnel::start_verified(
                 endpoint.clone(),
                 GameTunnelConfig {
                     share_fqdn: resolved_fqdn,
@@ -288,7 +298,15 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
                 &state,
                 Some(host_monitor),
             )
-            .await?;
+            .await
+            {
+                Ok(tunnel) => tunnel,
+                Err(err) => {
+                    endpoint.shutdown().await;
+                    drop(_standalone_lock);
+                    return Err(err.into());
+                }
+            };
 
             if let Some(tcp) = tunnel.local_tcp_addr() {
                 println!("Direct-Only Game TCP listening on {tcp}");
@@ -378,14 +396,26 @@ fn format_native_host_ipc_error(err: NativeHostError) -> String {
 fn is_daemon_socket_live(socket_path: &Path) -> bool {
     #[cfg(unix)]
     {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
         match std::fs::symlink_metadata(socket_path) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
             Err(_) => true,
-            Ok(_) => match std::os::unix::net::UnixStream::connect(socket_path) {
-                Ok(_) => true,
-                Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => false,
-                Err(_) => true,
-            },
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+                    return true;
+                }
+                let Ok(my_uid) = crate::peer_uid::current_uid() else {
+                    return true;
+                };
+                if meta.uid() != my_uid {
+                    return true;
+                }
+                match std::os::unix::net::UnixStream::connect(socket_path) {
+                    Ok(_) => true,
+                    Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => false,
+                    Err(_) => true,
+                }
+            }
         }
     }
     #[cfg(not(unix))]
@@ -740,6 +770,9 @@ pub(super) async fn run_daemon(
     default_sock: PathBuf,
     socket: Option<PathBuf>,
 ) -> anyhow::Result<()> {
+    // Acquire the exclusive daemon lock BEFORE opening or activating `RotatingDaemonLog`
+    // so a contending second daemon can never write to or rotate `daemon.log` under a live daemon.
+    let daemon_lock = DaemonLockGuard::acquire(&ctx.state_dir)?;
     let daemon_log = Arc::new(RotatingDaemonLog::open(&ctx.state_dir)?);
     crate::tui::tracing_sink::activate_daemon_log_sink(daemon_log);
     let _log_guard = DaemonLogSinkGuard;
@@ -750,7 +783,7 @@ pub(super) async fn run_daemon(
     cfg.game_socket_path = Some(default_game_socket_path(&ctx.state_dir));
     cfg.allow_insecure_http = ctx.allow_insecure_http;
 
-    let daemon = Arc::new(DaemonRuntime::start(cfg).await?);
+    let daemon = Arc::new(DaemonRuntime::start_with_lock(cfg, daemon_lock).await?);
 
     let initial_snap = daemon.current_admin_snapshot().await;
     for pen in &initial_snap.pens {

@@ -4,6 +4,7 @@ use std::net::SocketAddr;
 use http::HeaderValue;
 use subtle::ConstantTimeEq;
 use url::Url;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::{NetError, Result};
 
@@ -11,7 +12,7 @@ use crate::{NetError, Result};
 pub const LOOPBACK_PROXY_USERNAME: &str = "hogman";
 
 /// In-memory 256-bit secret encoded as 64 lowercase hex characters for loopback proxy auth.
-#[derive(Clone)]
+#[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct ProxySecret {
     hex64: String,
     expected_basic_b64: String,
@@ -26,10 +27,10 @@ impl fmt::Debug for ProxySecret {
 impl ProxySecret {
     /// Generates a fresh 256-bit CSPRNG secret backed by `aws-lc-rs`.
     pub fn generate() -> Result<Self> {
-        let mut raw = [0u8; 32];
+        let mut raw = Zeroizing::new([0u8; 32]);
         rustls::crypto::aws_lc_rs::default_provider()
             .secure_random
-            .fill(&mut raw)
+            .fill(&mut *raw)
             .map_err(|_| NetError::Proxy("CSPRNG failed generating proxy secret".to_string()))?;
         Ok(Self::from_raw_bytes(&raw))
     }
@@ -37,7 +38,7 @@ impl ProxySecret {
     /// Constructs a [`ProxySecret`] from 32 raw secret bytes.
     pub fn from_raw_bytes(raw: &[u8; 32]) -> Self {
         let hex64 = encode_lower_hex(raw);
-        let userpass = format!("{LOOPBACK_PROXY_USERNAME}:{hex64}");
+        let userpass = Zeroizing::new(format!("{LOOPBACK_PROXY_USERNAME}:{hex64}"));
         let expected_basic_b64 = base64_encode(userpass.as_bytes());
         Self {
             hex64,
@@ -80,14 +81,17 @@ pub(crate) fn basic_proxy_auth_header_from_url(url: &Url) -> Option<HeaderValue>
     if url.username().is_empty() && url.password().is_none() {
         return None;
     }
-    let user = percent_decode(url.username().as_bytes());
-    let pass = percent_decode(url.password().unwrap_or_default().as_bytes());
-    let mut combined = Vec::with_capacity(user.len() + 1 + pass.len());
+    let user = Zeroizing::new(percent_decode(url.username().as_bytes()));
+    let pass = Zeroizing::new(percent_decode(
+        url.password().unwrap_or_default().as_bytes(),
+    ));
+    let mut combined = Zeroizing::new(Vec::with_capacity(user.len() + 1 + pass.len()));
     combined.extend_from_slice(&user);
     combined.push(b':');
     combined.extend_from_slice(&pass);
-    let encoded = base64_encode(&combined);
-    let mut val = HeaderValue::from_str(&format!("Basic {encoded}")).ok()?;
+    let encoded = Zeroizing::new(base64_encode(&combined));
+    let raw_hdr = Zeroizing::new(format!("Basic {}", encoded.as_str()));
+    let mut val = HeaderValue::from_str(&raw_hdr).ok()?;
     val.set_sensitive(true);
     Some(val)
 }

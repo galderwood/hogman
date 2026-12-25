@@ -16,6 +16,7 @@ use tokio::task::AbortHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 use url::Url;
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use super::ca::{CaRootMode, build_ca_tls_config};
 use crate::game::connect_game_direct_only;
@@ -95,6 +96,14 @@ impl fmt::Debug for PenEndpointConfig {
             .finish()
     }
 }
+
+impl Drop for PenEndpointConfig {
+    fn drop(&mut self) {
+        self.secret_key_bytes.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for PenEndpointConfig {}
 
 impl PenEndpointConfig {
     /// Creates a hardened V2.0 pen endpoint config with `ALPN_WEB` + `ALPN_GAME`,
@@ -191,7 +200,7 @@ impl ManagedPenEndpoint {
     }
 
     pub(super) async fn bind_internal(
-        config: PenEndpointConfig,
+        mut config: PenEndpointConfig,
         on_revoked_remove: Option<Arc<dyn Fn(PenId) + Send + Sync>>,
     ) -> Result<Arc<Self>> {
         ensure_crypto_provider();
@@ -230,7 +239,7 @@ impl ManagedPenEndpoint {
             PortmapperConfig::Disabled
         };
 
-        let initial_alpns = config.alpns.clone();
+        let initial_alpns = std::mem::take(&mut config.alpns);
         let mut builder = Endpoint::builder(presets::Minimal)
             .secret_key(SecretKey::from_bytes(&config.secret_key_bytes))
             .clear_address_lookup()
@@ -239,15 +248,16 @@ impl ManagedPenEndpoint {
             .ca_tls_config(ca_tls)
             .net_report_config(net_report)
             .portmapper_config(portmapper)
-            .alpns(config.alpns);
+            .alpns(initial_alpns.clone());
 
-        if let Some(proxy_url) = config.proxy_url {
+        if let Some(proxy_url) = config.proxy_url.take() {
             builder = builder.proxy_url(proxy_url);
         }
 
-        if !config.bind_addrs.is_empty() {
+        let bind_addrs = std::mem::take(&mut config.bind_addrs);
+        if !bind_addrs.is_empty() {
             builder = builder.clear_ip_transports();
-            for addr in config.bind_addrs {
+            for addr in bind_addrs {
                 builder = builder.bind_addr(addr).map_err(|err| {
                     NetError::Endpoint(format!("invalid bind addr {addr}: {err}"))
                 })?;
@@ -267,7 +277,7 @@ impl ManagedPenEndpoint {
         let monitor_abort = spawn_revocation_monitor(
             config.pen_id,
             endpoint.clone(),
-            config.revocation_verifier,
+            config.revocation_verifier.take(),
             revoked.clone(),
             revocation_reason.clone(),
             on_revoked_remove,

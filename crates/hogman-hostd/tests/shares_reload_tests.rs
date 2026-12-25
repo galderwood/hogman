@@ -374,9 +374,21 @@ async fn hostd_missing_shares_file_starts_cleanly_writes_pid_file_and_cleans_up_
         "hostd.pid must be removed cleanly on shutdown"
     );
     assert!(
-        !lock_path.exists(),
-        "hostd.pid.lock must be removed cleanly on shutdown"
+        lock_path.exists(),
+        "hostd.pid.lock 0-byte 0600 inode must be preserved on shutdown to prevent POSIX flock inode-swap races"
     );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let lock_meta = fs::symlink_metadata(&lock_path).unwrap();
+        assert_eq!(lock_meta.len(), 0);
+        assert_eq!(lock_meta.permissions().mode() & 0o7777, 0o600);
+        let probe = fs::File::open(&lock_path).expect("open preserved hostd.pid.lock");
+        probe
+            .try_lock()
+            .expect("hostd.pid.lock must be unlocked on shutdown");
+        probe.unlock().unwrap();
+    }
 }
 
 #[tokio::test]

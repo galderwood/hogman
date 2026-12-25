@@ -18,6 +18,7 @@ portmapper = ["iroh/portmapper"]
 [dependencies]
 arc-swap.workspace = true
 bytes.workspace = true
+ciborium.workspace = true
 dashmap.workspace = true
 futures-util.workspace = true
 hogman-dag.workspace = true

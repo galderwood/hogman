@@ -15,6 +15,7 @@ pub mod endpoint;
 pub mod game;
 pub mod preamble;
 pub mod proxy;
+pub mod stream;
 pub mod target_validation;
 pub mod transport;
 
@@ -24,7 +25,8 @@ pub use cert_status::{
     ShareCertStatus, compute_retry_wait_minutes, default_cert_status_path,
     sanitize_cert_status_error, sanitize_rate_limit_scope,
 };
-pub use hogman_dag::{ALPN_GAME, ALPN_WEB, PROTOCOL_VERSION};
+pub use hogman_dag::{ALPN_GAME, ALPN_STREAM, ALPN_WEB, PROTOCOL_VERSION};
+pub use stream::validate_stream_service_slug;
 #[cfg(unix)]
 pub use target_validation::SENSITIVE_SYSTEM_DIRS;
 pub use target_validation::{

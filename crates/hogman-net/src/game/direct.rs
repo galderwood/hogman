@@ -245,14 +245,43 @@ pub async fn connect_game_direct_only_with_budget(
     total_timeout: Duration,
     retry_at: Duration,
 ) -> Result<Connection> {
+    connect_direct_only_with_alpn(
+        endpoint,
+        addr,
+        ALPN_GAME,
+        game_connect_options,
+        total_timeout,
+        retry_at,
+    )
+    .await
+}
+
+/// Shared direct-only connection + Direct-Path Barrier helper with 1 retry used by both
+/// `ALPN_GAME` and direct-only `ALPN_STREAM`.
+pub(crate) async fn connect_direct_only_with_alpn<F>(
+    endpoint: &Endpoint,
+    addr: EndpointAddr,
+    alpn: &[u8],
+    build_opts: F,
+    total_timeout: Duration,
+    retry_at: Duration,
+) -> Result<Connection>
+where
+    F: Fn() -> ConnectOptions,
+{
     let deadline = tokio::time::Instant::now() + total_timeout;
     let first_budget = retry_at.min(total_timeout);
 
     // Attempt 1
-    match try_single_game_attempt(endpoint, addr.clone(), first_budget).await {
+    match try_single_direct_attempt(endpoint, addr.clone(), alpn, build_opts(), first_budget).await
+    {
         Ok(conn) => return Ok(conn),
         Err(err) => {
-            debug!(%err, "ALPN_GAME attempt 1 did not achieve direct path; retrying once");
+            debug!(
+                %err,
+                alpn = %String::from_utf8_lossy(alpn),
+                "direct-only attempt 1 did not achieve direct path; retrying once"
+            );
         }
     }
 
@@ -262,22 +291,26 @@ pub async fn connect_game_direct_only_with_budget(
     }
 
     // Attempt 2 (fresh Connection on the same Endpoint triggers fresh holepunching)
-    try_single_game_attempt(endpoint, addr, remaining).await
+    try_single_direct_attempt(endpoint, addr, alpn, build_opts(), remaining).await
 }
 
-async fn try_single_game_attempt(
+async fn try_single_direct_attempt(
     endpoint: &Endpoint,
     addr: EndpointAddr,
+    alpn: &[u8],
+    opts: ConnectOptions,
     budget: Duration,
 ) -> Result<Connection> {
     let start = tokio::time::Instant::now();
-    let connecting = tokio::time::timeout(
-        budget,
-        endpoint.connect_with_opts(addr, ALPN_GAME, game_connect_options()),
-    )
-    .await
-    .map_err(|_| NetError::DirectPathRequired)?
-    .map_err(|err| NetError::Connection(format!("ALPN_GAME connect failed: {err}")))?;
+    let connecting = tokio::time::timeout(budget, endpoint.connect_with_opts(addr, alpn, opts))
+        .await
+        .map_err(|_| NetError::DirectPathRequired)?
+        .map_err(|err| {
+            NetError::Connection(format!(
+                "{} connect failed: {err}",
+                String::from_utf8_lossy(alpn)
+            ))
+        })?;
 
     let remaining = budget.saturating_sub(start.elapsed());
     if remaining.is_zero() {
@@ -287,7 +320,12 @@ async fn try_single_game_attempt(
     let conn = tokio::time::timeout(remaining, connecting)
         .await
         .map_err(|_| NetError::DirectPathRequired)?
-        .map_err(|err| NetError::Connection(format!("ALPN_GAME handshake failed: {err}")))?;
+        .map_err(|err| {
+            NetError::Connection(format!(
+                "{} handshake failed: {err}",
+                String::from_utf8_lossy(alpn)
+            ))
+        })?;
 
     let barrier_budget = budget.saturating_sub(start.elapsed());
     if barrier_budget.is_zero() && !is_direct_selected(&conn) {

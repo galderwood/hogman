@@ -26,8 +26,11 @@ use crate::registry_client::{
     RegistrySseEvent, canonical_request_auth_message, normalized_url_authority,
 };
 use crate::state::{
-    ClientStore, LocalFileKeychain, sweep_expired_door_keys, validate_control_plane_url,
+    ClientStore, LocalFileKeychain, PenLifecycleStatus, sweep_expired_door_keys,
+    validate_control_plane_url,
 };
+
+use super::events::{DaemonEvent, DaemonEventBus};
 
 /// Hard upper bound on any single SSE line or event payload read from `/watch` (4 MiB).
 pub const MAX_SSE_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -269,14 +272,51 @@ pub(super) fn sweep_expired_door_keys_on_startup(state_dir: &std::path::Path, no
     }
 }
 
-/// Best-effort handler for coalesced PO Box SSE wakeups (`pobox_direct`, `pobox_shout`,
-/// `pobox_resync`). Runs independently of Layer-0 sync and never stalls it.
+/// Coalescing signal handle triggering a pen's background PO Box sync worker (`DX-07`/`RT-04`).
+#[derive(Debug, Clone)]
+pub(super) struct PoboxWakeSignal {
+    bits: Arc<AtomicU8>,
+    notify: Arc<Notify>,
+}
+
+impl PoboxWakeSignal {
+    pub(super) fn new() -> Self {
+        Self {
+            bits: Arc::new(AtomicU8::new(0)),
+            notify: Arc::new(Notify::new()),
+        }
+    }
+
+    pub(super) fn wake(&self, wake: PoboxWake) {
+        self.bits.fetch_or(wake.bits(), Ordering::Release);
+        self.notify.notify_one();
+    }
+}
+
+/// Best-effort handler for coalesced PO Box SSE/startup/reconcile wakeups (`pobox_direct`,
+/// `pobox_shout`, `pobox_resync`). Runs independently of Layer-0 sync and never stalls it.
+///
+/// Emits metadata-only [`DaemonEvent::MessageReceived`] and [`DaemonEvent::ShoutReceived`]
+/// events onto `event_bus` for every newly committed message/shout.
+#[cfg(test)]
 pub(super) async fn handle_pobox_wake(
     state_dir: &std::path::Path,
     group_id: &GroupId,
     registry_url: &Url,
     allow_insecure_http: bool,
     wake: PoboxWake,
+) {
+    handle_pobox_wake_with_bus(state_dir, group_id, registry_url, allow_insecure_http, wake, None)
+        .await;
+}
+
+pub(super) async fn handle_pobox_wake_with_bus(
+    state_dir: &std::path::Path,
+    group_id: &GroupId,
+    registry_url: &Url,
+    allow_insecure_http: bool,
+    wake: PoboxWake,
+    event_bus: Option<&DaemonEventBus>,
 ) {
     let sd = state_dir.to_path_buf();
     let gid = *group_id;
@@ -289,6 +329,11 @@ pub(super) async fn handle_pobox_wake(
                 return None;
             }
         };
+        let rec = store.get_pen(&gid)?;
+        if !matches!(rec.status, PenLifecycleStatus::Active) {
+            return None;
+        }
+        let pen_slug = rec.pen_slug.clone();
         let keychain = match LocalFileKeychain::open(sd.join("keys")) {
             Ok(kc) => kc,
             Err(err) => {
@@ -297,7 +342,11 @@ pub(super) async fn handle_pobox_wake(
             }
         };
         match store.load_pen_authority_log_readonly(&gid) {
-            Ok(Some(_)) => {}
+            Ok(Some(local_state)) => {
+                if local_state.is_frozen() || local_state.is_pending_delete() {
+                    return None;
+                }
+            }
             Ok(None) => return None,
             Err(err) => {
                 warn!(group_id = %gid.to_hex(), %err, "PO Box wake failed loading authority log");
@@ -322,12 +371,13 @@ pub(super) async fn handle_pobox_wake(
                 return None;
             }
         };
-        Some((store, keychain, master_seed, client))
+        Some((store, keychain, master_seed, client, pen_slug))
     })
     .await;
-    let Some((mut store, keychain, master_seed, client)) = init_res.ok().flatten() else {
+    let Some((mut store, keychain, master_seed, client, pen_slug)) = init_res.ok().flatten() else {
         return;
     };
+    let group_id_hex = group_id.to_hex();
     let sk_device = derive_pen_transport_key(&master_seed, group_id);
     // Sync Layer-0 authority state before reading direct mail or shouts (fail closed on error).
     let (mut state, _meta) = match ops::sync_authority_state_from_registry(
@@ -337,10 +387,16 @@ pub(super) async fn handle_pobox_wake(
     {
         Ok(synced) => synced,
         Err(err) => {
-            warn!(group_id = %group_id.to_hex(), %err, "PO Box wake failed syncing Layer-0 state; failing closed");
+            warn!(group_id = %group_id_hex, %err, "PO Box wake failed syncing Layer-0 state; failing closed");
             return;
         }
     };
+    if state.is_frozen()
+        || state.is_pending_delete()
+        || state.revoked_pubkeys().contains(&sk_device.public_key())
+    {
+        return;
+    }
     let now_unix = ops::unix_now_secs();
     let bits = wake.bits();
 
@@ -354,24 +410,55 @@ pub(super) async fn handle_pobox_wake(
         .await;
         match kem_res {
             Ok(Ok(device_kp)) => {
-                if let Err(err) = ops::pobox::sync_direct_inbox(
+                match ops::pobox::sync_direct_inbox(
                     &client, &store, &state, &sk_device, &device_kp, now_unix,
                 )
                 .await
                 {
-                    warn!(group_id = %group_id.to_hex(), %err, "PO Box direct inbox sync failed");
+                    Ok(out) => {
+                        if let Some(bus) = event_bus {
+                            for item in out.committed {
+                                bus.publish(DaemonEvent::MessageReceived {
+                                    pen: pen_slug.clone(),
+                                    group_id: group_id_hex.clone(),
+                                    kind: item.kind.as_str().to_owned(),
+                                    msg_id: item.msg_id_hex,
+                                    sender_peer_id: item.sender_peer_id,
+                                    app: item.app,
+                                    received_at_unix: item.received_at_unix,
+                                });
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        warn!(group_id = %group_id_hex, %err, "PO Box direct inbox sync failed");
+                    }
                 }
             }
             Ok(Err(err)) => {
-                warn!(group_id = %group_id.to_hex(), %err, "PO Box wake missing device hybrid KEM");
+                warn!(group_id = %group_id_hex, %err, "PO Box wake missing device hybrid KEM");
             }
             Err(err) => {
-                warn!(group_id = %group_id.to_hex(), %err, "PO Box wake KEM load task panicked");
+                warn!(group_id = %group_id_hex, %err, "PO Box wake KEM load task panicked");
             }
         }
     }
 
     if (bits & POBOX_WAKE_SHOUT) != 0 {
+        let emit_shouts = |bus_opt: Option<&DaemonEventBus>,
+                           committed: Vec<ops::pobox::CommittedShoutMessage>| {
+            if let Some(bus) = bus_opt {
+                for item in committed {
+                    bus.publish(DaemonEvent::ShoutReceived {
+                        pen: pen_slug.clone(),
+                        group_id: group_id_hex.clone(),
+                        msg_id: item.msg_id_hex,
+                        sender_peer_id: item.sender_peer_id,
+                        received_at_unix: item.received_at_unix,
+                    });
+                }
+            }
+        };
         match ops::load_or_unwrap_verified_pen_gmk(
             &mut store, &keychain, &client, &sk_device, &state,
         )
@@ -382,6 +469,7 @@ pub(super) async fn handle_pobox_wake(
                     .await
                 {
                     Ok(out) if out.needs_layer0_resync => {
+                        emit_shouts(event_bus, out.committed);
                         match ops::sync_authority_state_from_registry(
                             &mut store, &client, &sk_device, group_id,
                         )
@@ -395,7 +483,7 @@ pub(super) async fn handle_pobox_wake(
                                 .await
                                 {
                                     Ok(new_gmk) => {
-                                        if let Err(err) = ops::pobox::sync_shouts_with_options(
+                                        match ops::pobox::sync_shouts_with_options(
                                             &client,
                                             &store,
                                             &state,
@@ -406,32 +494,67 @@ pub(super) async fn handle_pobox_wake(
                                         )
                                         .await
                                         {
-                                            warn!(group_id = %group_id.to_hex(), %err, "PO Box shout retry sync failed after Layer-0 resync");
+                                            Ok(retry_out) => {
+                                                emit_shouts(event_bus, retry_out.committed);
+                                            }
+                                            Err(err) => {
+                                                warn!(group_id = %group_id_hex, %err, "PO Box shout retry sync failed after Layer-0 resync");
+                                            }
                                         }
                                     }
                                     Err(err) => {
-                                        warn!(group_id = %group_id.to_hex(), %err, "PO Box wake failed reloading/unwrapping verified GMK after Layer-0 resync");
+                                        warn!(group_id = %group_id_hex, %err, "PO Box wake failed reloading/unwrapping verified GMK after Layer-0 resync");
                                     }
                                 }
                             }
                             Err(err) => {
-                                warn!(group_id = %group_id.to_hex(), %err, "PO Box wake Layer-0 resync failed for future-epoch shout");
+                                warn!(group_id = %group_id_hex, %err, "PO Box wake Layer-0 resync failed for future-epoch shout");
                             }
                         }
                     }
-                    Ok(_) => {}
+                    Ok(out) => {
+                        emit_shouts(event_bus, out.committed);
+                    }
                     Err(err) => {
-                        warn!(group_id = %group_id.to_hex(), %err, "PO Box shout sync failed");
+                        warn!(group_id = %group_id_hex, %err, "PO Box shout sync failed");
                     }
                 }
             }
             Err(err) => {
-                warn!(group_id = %group_id.to_hex(), %err, "PO Box wake missing/unwrappable verified GMK");
+                warn!(group_id = %group_id_hex, %err, "PO Box wake missing/unwrappable verified GMK");
             }
         }
     }
 }
 
+/// Spawns one coalescing background PO Box sync worker per active pen and immediately schedules
+/// an initial `PoboxWake::Both` startup drain (`DX-07`/`RT-04`) so messages queued while the
+/// device was asleep/offline are delivered automatically on daemon startup.
+pub(super) fn spawn_pobox_wake_worker_for_pen(
+    state_dir: PathBuf,
+    group_id: GroupId,
+    registry_url: Url,
+    allow_insecure_http: bool,
+    event_bus: Option<DaemonEventBus>,
+    cancel: CancellationToken,
+) -> (PoboxWakeSignal, JoinHandle<()>) {
+    let signal = PoboxWakeSignal::new();
+    // Trigger #1 (`DX-07`/`RT-04`): drain queued direct + shout mail on pen startup.
+    signal.wake(PoboxWake::Both);
+    let handle = spawn_pobox_wake_worker(
+        state_dir,
+        group_id,
+        registry_url,
+        allow_insecure_http,
+        Arc::clone(&signal.bits),
+        Arc::clone(&signal.notify),
+        event_bus,
+        cancel,
+    );
+    (signal, handle)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn spawn_pobox_wake_worker(
     state_dir: PathBuf,
     group_id: GroupId,
@@ -439,15 +562,11 @@ fn spawn_pobox_wake_worker(
     allow_insecure_http: bool,
     pending_bits: Arc<AtomicU8>,
     notify: Arc<Notify>,
+    event_bus: Option<DaemonEventBus>,
     cancel: CancellationToken,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         loop {
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => break,
-                _ = notify.notified() => {}
-            }
             loop {
                 if cancel.is_cancelled() {
                     return;
@@ -468,14 +587,20 @@ fn spawn_pobox_wake_worker(
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return,
-                    _ = handle_pobox_wake(
+                    _ = handle_pobox_wake_with_bus(
                         &state_dir,
                         &group_id,
                         &registry_url,
                         allow_insecure_http,
                         wake,
+                        event_bus.as_ref(),
                     ) => {}
                 }
+            }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                _ = notify.notified() => {}
             }
         }
     })
@@ -485,21 +610,24 @@ fn spawn_pobox_wake_worker(
 /// that wakes `sync_notify` whenever `log_entry`, `directory_updated`, `host_shares`, or `resync` arrives.
 #[cfg(test)]
 pub(super) fn spawn_pen_sse_watcher(params: PenSseWatchParams) -> JoinHandle<()> {
-    spawn_pen_sse_watcher_inner(params, None)
+    spawn_pen_sse_watcher_inner(params, None, None)
 }
 
-/// Variant of [`spawn_pen_sse_watcher`] that also sweeps expired door keys on startup and
-/// dispatches coalesced `pobox_direct`, `pobox_shout`, and `pobox_resync` wakeups.
+/// Variant of [`spawn_pen_sse_watcher`] that sweeps expired door keys on startup, drains PO Box
+/// on every SSE `/watch` (re)connect (`DX-07`/`RT-04`), and dispatches coalesced `pobox_direct`,
+/// `pobox_shout`, and `pobox_resync` wakeups through `pobox_signal`.
 pub(super) fn spawn_pen_sse_watcher_with_pobox(
     params: PenSseWatchParams,
     state_dir: PathBuf,
+    pobox_signal: PoboxWakeSignal,
 ) -> JoinHandle<()> {
-    spawn_pen_sse_watcher_inner(params, Some(state_dir))
+    spawn_pen_sse_watcher_inner(params, Some(state_dir), Some(pobox_signal))
 }
 
 fn spawn_pen_sse_watcher_inner(
     params: PenSseWatchParams,
     pobox_state_dir: Option<PathBuf>,
+    external_pobox_signal: Option<PoboxWakeSignal>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         if let Some(ref state_dir) = pobox_state_dir {
@@ -547,27 +675,30 @@ fn spawn_pen_sse_watcher_inner(
             }
         };
 
-        let pobox_bits = Arc::new(AtomicU8::new(0));
-        let pobox_notify = Arc::new(Notify::new());
-        let _pobox_worker = pobox_state_dir.as_ref().map(|state_dir| {
-            AbortOnDrop(spawn_pobox_wake_worker(
-                state_dir.clone(),
-                params.group_id,
-                params.registry_url.clone(),
-                params.allow_insecure_http,
-                Arc::clone(&pobox_bits),
-                Arc::clone(&pobox_notify),
-                params.cancel.clone(),
-            ))
-        });
+        let (pobox_signal, _owned_pobox_worker) = match external_pobox_signal {
+            Some(sig) => (Some(sig), None),
+            None => match pobox_state_dir.as_ref() {
+                Some(state_dir) => {
+                    let (sig, worker) = spawn_pobox_wake_worker_for_pen(
+                        state_dir.clone(),
+                        params.group_id,
+                        params.registry_url.clone(),
+                        params.allow_insecure_http,
+                        None,
+                        params.cancel.clone(),
+                    );
+                    (Some(sig), Some(AbortOnDrop(worker)))
+                }
+                None => (None, None),
+            },
+        };
 
         let dispatch_event = |ev: &SseEvent| {
             if should_wake_sync(ev) {
                 params.sync_notify.notify_one();
             } else if let Some(wake) = classify_pobox_wake(ev, &params.group_id) {
-                if pobox_state_dir.is_some() {
-                    pobox_bits.fetch_or(wake.bits(), Ordering::Release);
-                    pobox_notify.notify_one();
+                if let Some(ref sig) = pobox_signal {
+                    sig.wake(wake);
                 } else {
                     debug!(
                         group_id = %params.group_id.to_hex(),
@@ -622,6 +753,11 @@ fn spawn_pen_sse_watcher_inner(
             match resp {
                 Ok(Ok(mut r)) if r.status().is_success() => {
                     backoff = min_backoff;
+                    // Trigger #2 (`DX-07`/`RT-04`): drain queued PO Box direct + shout mail on
+                    // every SSE `/watch` (re)connect so mail queued while offline is delivered!
+                    if let Some(ref sig) = pobox_signal {
+                        sig.wake(PoboxWake::Both);
+                    }
                     let mut parser = SseLineParser::new(MAX_SSE_FRAME_BYTES);
                     loop {
                         let next_chunk = tokio::select! {
@@ -693,6 +829,93 @@ fn spawn_pen_sse_watcher_inner(
             backoff = (backoff * 2).min(max_backoff);
         }
     })
+}
+
+/// Background handle owning standalone SSE + startup/reconnect/periodic PO Box sync tasks
+/// for `hogman inbox --watch --standalone` (all tasks abort cleanly on [`Drop`]).
+pub(crate) struct StandalonePoboxSyncHandle {
+    cancel: CancellationToken,
+    tasks: Vec<JoinHandle<()>>,
+}
+
+impl Drop for StandalonePoboxSyncHandle {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        for task in self.tasks.drain(..) {
+            task.abort();
+        }
+    }
+}
+
+/// Starts a standalone per-pen PO Box sync loop (startup drain, signed SSE `/watch` with
+/// reconnect drain + live `pobox_*` wakes, and periodic tick drain) publishing metadata-only
+/// [`DaemonEvent`]s onto `event_bus`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn start_standalone_pobox_sync(
+    state_dir: PathBuf,
+    group_id: GroupId,
+    registry_url: Url,
+    proxy: Option<Url>,
+    sk_transport: Ed25519SecretKey,
+    head_seq: u64,
+    allow_insecure_http: bool,
+    sync_interval: Duration,
+    event_bus: DaemonEventBus,
+    parent_cancel: CancellationToken,
+) -> StandalonePoboxSyncHandle {
+    let cancel = parent_cancel.child_token();
+    let (pobox_signal, pobox_worker) = spawn_pobox_wake_worker_for_pen(
+        state_dir.clone(),
+        group_id,
+        registry_url.clone(),
+        allow_insecure_http,
+        Some(event_bus),
+        cancel.clone(),
+    );
+
+    let sync_notify = Arc::new(Notify::new());
+    let sse_task = spawn_pen_sse_watcher_with_pobox(
+        PenSseWatchParams {
+            group_id,
+            registry_url,
+            proxy,
+            sk_transport,
+            head_seq: Arc::new(AtomicU64::new(head_seq)),
+            sync_notify: Arc::clone(&sync_notify),
+            allow_insecure_http,
+            initial_backoff: super::DEFAULT_SSE_INITIAL_BACKOFF,
+            max_backoff: super::DEFAULT_SSE_MAX_BACKOFF,
+            cancel: cancel.clone(),
+        },
+        state_dir,
+        pobox_signal.clone(),
+    );
+
+    let tick_cancel = cancel.clone();
+    let tick_signal = pobox_signal;
+    let tick_interval = sync_interval.max(Duration::from_millis(200));
+    let tick_task = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(tick_interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                biased;
+                _ = tick_cancel.cancelled() => break,
+                _ = sync_notify.notified() => {
+                    tick_signal.wake(PoboxWake::Both);
+                }
+                _ = ticker.tick() => {
+                    tick_signal.wake(PoboxWake::Both);
+                }
+            }
+        }
+    });
+
+    StandalonePoboxSyncHandle {
+        cancel,
+        tasks: vec![pobox_worker, sse_task, tick_task],
+    }
 }
 
 pub(super) fn should_wake_sync(ev: &SseEvent) -> bool {

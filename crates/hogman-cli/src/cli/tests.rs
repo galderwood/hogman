@@ -602,9 +602,9 @@ fn cli_defaults_pen_apex_to_production_p_hogpen_network() {
     ])
     .expect("parse init");
     match init.command {
-        Commands::Init { apex, name, .. } => {
-            assert_eq!(apex, None);
-            assert_eq!(name.as_deref(), Some("My Farm"));
+        Commands::Init(args) => {
+            assert_eq!(args.apex, None);
+            assert_eq!(args.name.as_deref(), Some("My Farm"));
         }
         other => panic!("unexpected command: {other:?}"),
     }
@@ -613,9 +613,9 @@ fn cli_defaults_pen_apex_to_production_p_hogpen_network() {
         Cli::try_parse_from(["hogman", "init", "--pen", "homelab", "--handle", "alice"])
             .expect("parse init without --name");
     match init_default_name.command {
-        Commands::Init { pen, name, .. } => {
-            assert_eq!(pen.as_deref(), Some("homelab"));
-            assert_eq!(name, None);
+        Commands::Init(args) => {
+            assert_eq!(args.pen.as_deref(), Some("homelab"));
+            assert_eq!(args.name, None);
         }
         other => panic!("unexpected command: {other:?}"),
     }
@@ -2365,6 +2365,8 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
             .map(|a| a.get_id().as_str().to_owned())
             .collect();
         let max_flags = match path {
+            "hogman msg" => 6,
+            "hogman inbox" => 6,
             "hogman knock" => 5,
             "hogman init" | "hogman share" => 4,
             _ => 3,
@@ -2480,9 +2482,9 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
         .unwrap()
         .command
     {
-        Commands::Recover { dry_run, yes, .. } => {
-            assert!(dry_run);
-            assert!(!yes);
+        Commands::Recover(args) => {
+            assert!(args.dry_run);
+            assert!(!args.yes);
         }
         other => panic!("unexpected: {other:?}"),
     }
@@ -2490,9 +2492,9 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
         .unwrap()
         .command
     {
-        Commands::Recover { dry_run, yes, .. } => {
-            assert!(!dry_run);
-            assert!(yes);
+        Commands::Recover(args) => {
+            assert!(!args.dry_run);
+            assert!(args.yes);
         }
         other => panic!("unexpected: {other:?}"),
     }
@@ -3326,6 +3328,8 @@ fn status_render_aligns_rows_dims_metadata_formats_delete_time_and_wraps_notices
             head_seq: 7,
             owner_epoch: 1,
             gmk_epoch: 2,
+            dir_seq: 3,
+            directory_etag: "1:2:3".to_owned(),
             members: vec![
                 MemberStatusView {
                     handle: "alice".to_owned(),
@@ -3530,6 +3534,8 @@ fn status_and_share_list_surface_orphaned_share_slugs_with_assign_hint() {
             head_seq: 4,
             owner_epoch: 1,
             gmk_epoch: 2,
+            dir_seq: 1,
+            directory_etag: "1:2:1".to_owned(),
             members: Vec::new(),
             pending_notices: Vec::new(),
             orphaned_share_slugs: vec!["plex".to_owned(), "wiki".to_owned()],

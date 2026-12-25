@@ -270,6 +270,12 @@ impl Layer0RevocationVerifier {
             if let Some(weak) = &self.daemon
                 && let Some(inner) = weak.upgrade()
             {
+                let reason = if confirmed_self_revoked {
+                    "device revoked in verified Layer-0 authority log"
+                } else {
+                    "pen frozen or pending deletion"
+                };
+                inner.emit_pen_revoked_if_tracked(&self.group_id, None, reason);
                 // Do not call endpoint_mgr.deactivate_pen synchronously here because
                 // ManagedPenEndpoint's revocation monitor closes its own endpoint
                 // immediately upon receiving RevocationAction::ShutdownEndpoint.

@@ -1113,13 +1113,40 @@ pub(crate) fn record_and_store_sealed_secret_atomic(
     Ok(true)
 }
 
+/// Lists all pending sealed-at-rest `SecretDrop` index entries for `group_id` rooted at `state_dir`.
+pub fn list_sealed_secrets_in_dir(
+    state_dir: &Path,
+    group_id: &GroupId,
+) -> Result<Vec<SealedSecretIndexEntry>> {
+    let _lock = acquire_state_lock_shared(state_dir)?;
+    read_sealed_index_locked(state_dir, group_id)
+}
+
 /// Lists all pending sealed-at-rest `SecretDrop` index entries for `group_id`.
 pub fn list_sealed_secrets(
     store: &ClientStore,
     group_id: &GroupId,
 ) -> Result<Vec<SealedSecretIndexEntry>> {
-    let _lock = acquire_state_lock_shared(store.root_dir())?;
-    read_sealed_index_locked(store.root_dir(), group_id)
+    list_sealed_secrets_in_dir(store.root_dir(), group_id)
+}
+
+/// Returns the on-disk byte size of a sealed `SecretDrop` envelope using strictly `symlink_metadata`
+/// (`lstat`) — NEVER opens or reads ciphertext or plaintext.
+pub fn sealed_secret_size_bytes_metadata_only(
+    state_dir: &Path,
+    group_id: &GroupId,
+    sender_pubkey_hex: &str,
+    msg_id_hex: &str,
+) -> Option<u64> {
+    if !is_lower_hex_of_len(sender_pubkey_hex, 64)
+        || !is_lower_hex_of_len(msg_id_hex, POBOX_ID_LEN * 2)
+    {
+        return None;
+    }
+    let path = sealed_secrets_dir(state_dir, group_id)
+        .join(format!("{sender_pubkey_hex}_{msg_id_hex}.cbor"));
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    meta.file_type().is_file().then_some(meta.len())
 }
 
 /// Reads a sealed `SecretDrop` CBOR file without deleting it.
@@ -1421,6 +1448,8 @@ pub(crate) struct InboxBatchCommitOutcome {
     pub accepted_count: usize,
     pub duplicate_count: usize,
     pub shout_cursor: u64,
+    /// Metadata of newly committed entries: `(sender_pubkey_hex, msg_id_hex, received_at_unix)`.
+    pub accepted_entries: Vec<(String, String, i64)>,
 }
 
 /// Under ONE exclusive `.state.lock`, reloads authoritative `replay.json` ONCE (zero cloning),
@@ -1469,10 +1498,16 @@ pub(crate) fn record_and_append_inbox_batch_atomic(
         cache.save_to_path(&rp_path)?;
     }
 
+    let committed_meta = accepted_entries
+        .into_iter()
+        .map(|e| (e.sender_pubkey_hex, e.msg_id_hex, e.received_at_unix))
+        .collect();
+
     Ok(InboxBatchCommitOutcome {
         accepted_count,
         duplicate_count,
         shout_cursor,
+        accepted_entries: committed_meta,
     })
 }
 
@@ -1499,10 +1534,15 @@ pub fn append_inbox_entries(
     Ok(inserted)
 }
 
+/// Lists all locally persisted text inbox entries for `group_id` rooted at `state_dir`.
+pub fn list_inbox_entries_in_dir(state_dir: &Path, group_id: &GroupId) -> Result<Vec<InboxEntry>> {
+    let _lock = acquire_state_lock_shared(state_dir)?;
+    Ok(read_inbox_locked(state_dir, group_id)?.entries)
+}
+
 /// Lists all locally persisted text inbox entries for `group_id`.
 pub fn list_inbox_entries(store: &ClientStore, group_id: &GroupId) -> Result<Vec<InboxEntry>> {
-    let _lock = acquire_state_lock_shared(store.root_dir())?;
-    Ok(read_inbox_locked(store.root_dir(), group_id)?.entries)
+    list_inbox_entries_in_dir(store.root_dir(), group_id)
 }
 
 /// Reads the persisted monotonic `#pen` shout `after_seq` cursor for `group_id`.

@@ -48,6 +48,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 #[cfg(any(unix, test))]
+use hogman_dag::names::validate_pen_slug;
+#[cfg(any(unix, test))]
 use hogman_dag::{AuthorityState, Ed25519PublicKey, GroupId};
 #[cfg(any(unix, test))]
 use hogman_hostd::ssrf::unmap_ip;
@@ -81,6 +83,8 @@ use crate::stream_forward::{
 };
 
 #[cfg(unix)]
+use super::events::DaemonEvent;
+#[cfg(unix)]
 use super::resolver::{LivePenRouteTable, MAX_DAEMON_GOSSIP_ENTRIES, extract_recent_gossip_cbor};
 #[cfg(unix)]
 use super::runtime::DaemonInner;
@@ -96,6 +100,14 @@ pub const MAX_CONCURRENT_DAEMON_STREAM_LISTENERS: usize = 16;
 
 /// Hard upper bound on simultaneous daemon-coordinated `ALPN_STREAM` dial sessions.
 pub const MAX_CONCURRENT_DAEMON_STREAM_DIALS: usize = 64;
+
+/// Hard upper bound on simultaneous host-only `ipc.sock` `events` subscribers (`§3.2`, `§4.3`).
+pub const MAX_CONCURRENT_DAEMON_EVENT_SUBSCRIBERS: usize = 16;
+
+/// Maximum serialized byte size (including trailing newline) of a single streamed `DaemonEvent`
+/// frame over `ipc.sock`.
+#[cfg(unix)]
+pub const MAX_IPC_EVENT_BYTES: usize = 16 * 1024;
 
 /// Bounded pre-dispatch handshake concurrency cap (released immediately after parsing `op`
 /// and acquiring the op-specific permit).
@@ -211,6 +223,14 @@ pub enum DaemonIpcRequest {
         #[serde(default)]
         allow_relay: bool,
     },
+    /// Host-only read-only subscription to the daemon's in-memory metadata event bus
+    /// (used by `hogman inbox --watch --json` without requiring `api.sock` or `daemon.lock`).
+    Events {
+        #[serde(default)]
+        group_id_hex: Option<String>,
+        #[serde(default)]
+        pen_slug: Option<String>,
+    },
 }
 
 /// Single newline-delimited JSON response sent by `hogman daemon` over `ipc.sock`.
@@ -245,6 +265,18 @@ impl DaemonIpcResponse {
 
     /// Constructs a successful `stream_listen` response.
     pub fn ok_listen() -> Self {
+        Self {
+            ok: true,
+            local_tcp_addr: None,
+            local_udp_addr: None,
+            local_unix_path: None,
+            relayed: None,
+            error: None,
+        }
+    }
+
+    /// Constructs a successful `events` subscription ack (`{"ok":true}`).
+    pub fn ok_events() -> Self {
         Self {
             ok: true,
             local_tcp_addr: None,
@@ -331,6 +363,36 @@ pub(crate) struct ValidatedStreamDialRequest {
     pub bind_unix: Option<PathBuf>,
     pub http_mode: bool,
     pub allow_relay: bool,
+}
+
+#[cfg(any(unix, test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ValidatedEventsFilter {
+    All,
+    GroupId(GroupId),
+    PenSlug(String),
+}
+
+#[cfg(any(unix, test))]
+pub(crate) fn validate_events_fields(
+    group_id_hex: Option<String>,
+    pen_slug: Option<String>,
+) -> Result<ValidatedEventsFilter, String> {
+    match (group_id_hex, pen_slug) {
+        (Some(_), Some(_)) => {
+            Err("events request must specify at most one of group_id_hex or pen_slug".to_owned())
+        }
+        (Some(raw_gid), None) => {
+            let gid = GroupId::from_hex(&raw_gid)
+                .map_err(|err| format!("invalid group_id_hex: {err}"))?;
+            Ok(ValidatedEventsFilter::GroupId(gid))
+        }
+        (None, Some(raw_slug)) => {
+            validate_pen_slug(&raw_slug).map_err(|err| format!("invalid pen_slug: {err}"))?;
+            Ok(ValidatedEventsFilter::PenSlug(raw_slug))
+        }
+        (None, None) => Ok(ValidatedEventsFilter::All),
+    }
 }
 
 /// Validates a game share FQDN as a strict ASCII hostname (`1..=253` bytes, RFC 1035 labels)
@@ -828,6 +890,7 @@ struct IpcConcurrencyPools {
     game_connect: Arc<Semaphore>,
     stream_listen: Arc<Semaphore>,
     stream_dial: Arc<Semaphore>,
+    events: Arc<Semaphore>,
 }
 
 #[cfg(unix)]
@@ -838,6 +901,7 @@ impl IpcConcurrencyPools {
             game_connect: Arc::new(Semaphore::new(MAX_CONCURRENT_DAEMON_GAME_TUNNELS)),
             stream_listen: Arc::new(Semaphore::new(MAX_CONCURRENT_DAEMON_STREAM_LISTENERS)),
             stream_dial: Arc::new(Semaphore::new(MAX_CONCURRENT_DAEMON_STREAM_DIALS)),
+            events: Arc::new(Semaphore::new(MAX_CONCURRENT_DAEMON_EVENT_SUBSCRIBERS)),
         }
     }
 }
@@ -1223,6 +1287,29 @@ async fn handle_ipc_connection(
                 op_permit,
             )
             .await;
+        }
+        DaemonIpcRequest::Events {
+            group_id_hex,
+            pen_slug,
+        } => {
+            let Ok(op_permit) = Arc::clone(&pools.events).try_acquire_owned() else {
+                drop(handshake_permit);
+                let msg = format!(
+                    "maximum concurrent daemon event subscribers reached ({MAX_CONCURRENT_DAEMON_EVENT_SUBSCRIBERS})"
+                );
+                send_error_and_drain(&mut write_half, &mut reader, &msg).await;
+                return;
+            };
+            drop(handshake_permit);
+
+            let filter = match validate_events_fields(group_id_hex, pen_slug) {
+                Ok(f) => f,
+                Err(err) => {
+                    send_error_and_drain(&mut write_half, &mut reader, &err).await;
+                    return;
+                }
+            };
+            handle_events(filter, reader, write_half, inner, server_cancel, op_permit).await;
         }
     }
 }
@@ -2115,6 +2202,156 @@ async fn handle_stream_dial(
 }
 
 #[cfg(unix)]
+async fn handle_events(
+    filter: ValidatedEventsFilter,
+    mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+    mut write_half: tokio::net::unix::OwnedWriteHalf,
+    inner: Arc<DaemonInner>,
+    server_cancel: CancellationToken,
+    _permit: OwnedSemaphorePermit,
+) {
+    let daemon_cancel = inner.cancel.clone();
+
+    // Resolve optional filter strictly against local active pen state before subscribing.
+    let filter_gid: Option<GroupId> = match filter {
+        ValidatedEventsFilter::All => None,
+        ValidatedEventsFilter::GroupId(gid) => {
+            let state_dir = inner.config.state_dir.clone();
+            let check = {
+                let _guard = inner.store_lock.lock().await;
+                tokio::task::spawn_blocking(move || -> Result<GroupId, String> {
+                    let store = ClientStore::open_readonly(state_dir)
+                        .map_err(|err| format!("failed opening local client store: {err}"))?;
+                    let Some(rec) = store.get_pen(&gid) else {
+                        return Err(format!("pen {} not found", gid.to_hex()));
+                    };
+                    if !matches!(rec.status, PenLifecycleStatus::Active) {
+                        return Err(format!(
+                            "pen '{}' ({}) is not active",
+                            rec.pen_slug,
+                            gid.to_hex()
+                        ));
+                    }
+                    Ok(gid)
+                })
+                .await
+            };
+            match check {
+                Ok(Ok(gid)) => Some(gid),
+                Ok(Err(msg)) => {
+                    send_error_and_drain(&mut write_half, &mut reader, &msg).await;
+                    return;
+                }
+                Err(err) => {
+                    send_error_and_drain(
+                        &mut write_half,
+                        &mut reader,
+                        &format!("pen lookup task failed: {err}"),
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
+        ValidatedEventsFilter::PenSlug(slug) => {
+            let state_dir = inner.config.state_dir.clone();
+            let check = {
+                let _guard = inner.store_lock.lock().await;
+                tokio::task::spawn_blocking(move || -> Result<GroupId, String> {
+                    let store = ClientStore::open_readonly(state_dir)
+                        .map_err(|err| format!("failed opening local client store: {err}"))?;
+                    let matching: Vec<&PenClientRecord> = store
+                        .list_pens()
+                        .into_iter()
+                        .filter(|r| {
+                            r.pen_slug == slug && matches!(r.status, PenLifecycleStatus::Active)
+                        })
+                        .collect();
+                    match matching.as_slice() {
+                        [] => Err(format!("active pen '{slug}' not found")),
+                        [single] => Ok(single.group_id),
+                        _ => Err(format!(
+                            "multiple active pens share slug '{slug}'; specify group_id_hex instead"
+                        )),
+                    }
+                })
+                .await
+            };
+            match check {
+                Ok(Ok(gid)) => Some(gid),
+                Ok(Err(msg)) => {
+                    send_error_and_drain(&mut write_half, &mut reader, &msg).await;
+                    return;
+                }
+                Err(err) => {
+                    send_error_and_drain(
+                        &mut write_half,
+                        &mut reader,
+                        &format!("pen lookup task failed: {err}"),
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
+    };
+
+    // Subscribe BEFORE sending `{"ok":true}\n` so no events immediately following the ack are lost.
+    let mut rx = inner.event_bus.subscribe();
+    let filter_gid_hex = filter_gid.map(|g| g.to_hex());
+
+    if let Err(err) = write_json_line(
+        &mut write_half,
+        &DaemonIpcResponse::ok_events(),
+        IPC_CONNECT_TIMEOUT,
+    )
+    .await
+    {
+        debug!(%err, "failed writing ipc.sock events ok response");
+        return;
+    }
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = daemon_cancel.cancelled() => break,
+            _ = server_cancel.cancelled() => break,
+            _ = wait_for_client_disconnect(&mut reader) => break,
+            recv = rx.recv() => {
+                match recv {
+                    Ok(ev) => {
+                        if let Some(ref want_gid) = filter_gid_hex
+                            && ev.group_id() != want_gid.as_str()
+                        {
+                            continue;
+                        }
+                        let should_close_after = filter_gid_hex.is_some() && ev.is_pen_revoked();
+                        if let Err(err) = write_json_line(
+                            &mut write_half,
+                            &ev,
+                            Duration::from_secs(5),
+                        ).await {
+                            debug!(%err, "disconnecting ipc.sock events subscriber after write error");
+                            break;
+                        }
+                        if should_close_after {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        debug!(skipped, "disconnecting slow ipc.sock events subscriber after lag");
+                        break;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
+    }
+
+    let _ = write_half.shutdown().await;
+}
+
+#[cfg(unix)]
 async fn read_ipc_close_notice(
     reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
 ) -> Option<String> {
@@ -2505,6 +2742,91 @@ pub async fn connect_stream_dial_bind_via_daemon_ipc(
         local_tcp_addr: resp.local_tcp_addr,
         local_unix_path: resp.local_unix_path,
         relayed: resp.relayed.unwrap_or(false),
+        reader,
+        _write_half: write_half,
+    })
+}
+
+/// Live client-side NDJSON stream subscribed to `hogman daemon`'s in-memory event bus over
+/// `<state_dir>/ipc.sock` (`op = "events"`).
+#[cfg(unix)]
+pub struct DaemonEventsIpcStream {
+    reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+    _write_half: tokio::net::unix::OwnedWriteHalf,
+}
+
+#[cfg(unix)]
+impl fmt::Debug for DaemonEventsIpcStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DaemonEventsIpcStream")
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(unix)]
+impl DaemonEventsIpcStream {
+    /// Reads the next compact NDJSON [`DaemonEvent`] frame from `ipc.sock`.
+    ///
+    /// Returns `Ok(None)` on clean EOF (daemon shutdown, slow-reader lag disconnect, or
+    /// single-pen stream completion after `PenRevoked`), and fails closed if any frame exceeds
+    /// [`MAX_IPC_EVENT_BYTES`] or contains invalid JSON.
+    pub async fn next_event(&mut self) -> anyhow::Result<Option<DaemonEvent>> {
+        let mut line = Vec::new();
+        let mut total_bytes: usize = 0;
+
+        loop {
+            let avail = self.reader.fill_buf().await?;
+            if avail.is_empty() {
+                if total_bytes == 0 {
+                    return Ok(None);
+                }
+                bail!("unexpected EOF mid-frame on daemon events IPC stream");
+            }
+
+            if let Some(pos) = avail.iter().position(|&b| b == b'\n') {
+                let chunk_with_nl = pos + 1;
+                if total_bytes.saturating_add(chunk_with_nl) > MAX_IPC_EVENT_BYTES {
+                    self.reader.consume(chunk_with_nl);
+                    bail!("daemon event IPC frame exceeded maximum {MAX_IPC_EVENT_BYTES} bytes");
+                }
+                line.extend_from_slice(&avail[..pos]);
+                self.reader.consume(chunk_with_nl);
+                if line.ends_with(b"\r") {
+                    line.pop();
+                }
+                let ev: DaemonEvent = serde_json::from_slice(&line).map_err(|err| {
+                    anyhow::anyhow!("invalid daemon event JSON from ipc.sock: {err}")
+                })?;
+                return Ok(Some(ev));
+            }
+
+            let avail_len = avail.len();
+            if total_bytes.saturating_add(avail_len) > MAX_IPC_EVENT_BYTES {
+                self.reader.consume(avail_len);
+                bail!("daemon event IPC frame exceeded maximum {MAX_IPC_EVENT_BYTES} bytes");
+            }
+            line.extend_from_slice(avail);
+            total_bytes += avail_len;
+            self.reader.consume(avail_len);
+        }
+    }
+}
+
+/// Connects to `hogman daemon`'s owner-only `ipc.sock` with an `events` subscription request
+/// (used by host-only `hogman inbox --watch --json` without touching `daemon.lock` or
+/// requiring `api.sock`).
+#[cfg(unix)]
+pub async fn subscribe_events_via_daemon_ipc(
+    ipc_socket_path: &Path,
+    group_id_hex: Option<String>,
+) -> anyhow::Result<DaemonEventsIpcStream> {
+    let req = DaemonIpcRequest::Events {
+        group_id_hex,
+        pen_slug: None,
+    };
+    let (_resp, reader, write_half) =
+        send_ipc_request_and_read_response(ipc_socket_path, &req).await?;
+    Ok(DaemonEventsIpcStream {
         reader,
         _write_half: write_half,
     })

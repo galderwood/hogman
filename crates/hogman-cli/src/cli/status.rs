@@ -52,6 +52,8 @@ pub struct PenStatusView {
     pub head_seq: u64,
     pub owner_epoch: u64,
     pub gmk_epoch: u64,
+    pub dir_seq: u64,
+    pub directory_etag: String,
     pub members: Vec<MemberStatusView>,
     pub pending_notices: Vec<PendingNoticeStatusView>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -372,6 +374,9 @@ fn build_pen_status_view(
         .map(|s| sanitize_render(s))
         .collect();
 
+    let dir_seq = rec.directory_seq;
+    let directory_etag = crate::daemon::format_directory_etag(owner_epoch, gmk_epoch, dir_seq);
+
     PenStatusView {
         pen_slug: sanitize_render(&rec.pen_slug),
         pen_apex: sanitize_render(&rec.pen_apex),
@@ -382,6 +387,8 @@ fn build_pen_status_view(
         head_seq,
         owner_epoch,
         gmk_epoch,
+        dir_seq,
+        directory_etag,
         members,
         pending_notices,
         orphaned_share_slugs,
@@ -1025,6 +1032,8 @@ mod tests {
         assert_eq!(home.head_seq, 2);
         assert_eq!(home.owner_epoch, 1);
         assert_eq!(home.gmk_epoch, 1);
+        assert_eq!(home.dir_seq, 1);
+        assert_eq!(home.directory_etag, "1:1:1");
         assert_eq!(home.members.len(), 2);
 
         let alice = home.members.iter().find(|m| m.handle == "alice").unwrap();
@@ -1083,6 +1092,8 @@ mod tests {
             .iter()
             .find(|p| p["pen_slug"] == "homepen")
             .unwrap();
+        assert_eq!(home_json["dir_seq"], 1);
+        assert_eq!(home_json["directory_etag"], "1:1:1");
         let emitted_peer_ids: Vec<&str> = home_json["members"]
             .as_array()
             .unwrap()

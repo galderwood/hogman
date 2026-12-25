@@ -454,6 +454,26 @@ pub(super) fn write_pen_authority_log_prebuilt_locked(
     )
 }
 
+#[derive(Debug, Deserialize)]
+struct ExistingEquivocationHeader {
+    #[serde(default = "default_client_log_min_owner_epoch")]
+    min_owner_epoch: u64,
+    #[serde(default)]
+    equivocation_entry_cbor_hex: Option<String>,
+}
+
+fn read_existing_equivocation_proof_locked(path: &Path) -> Option<(String, u64)> {
+    const MAX_AUTHORITY_LOG_FILE_BYTES: usize = 32 * 1024 * 1024;
+    let raw_bytes =
+        super::fs_security::read_private_file_bounded_readonly(path, MAX_AUTHORITY_LOG_FILE_BYTES)
+            .ok()??;
+    let header: ExistingEquivocationHeader = serde_json::from_slice(&raw_bytes).ok()?;
+    let proof = header
+        .equivocation_entry_cbor_hex
+        .filter(|s| !s.is_empty())?;
+    Some((proof, header.min_owner_epoch.max(1)))
+}
+
 fn write_pen_authority_log_prebuilt_with_equiv_locked(
     root_dir: &Path,
     disk_rec: &mut PenClientRecord,
@@ -465,6 +485,39 @@ fn write_pen_authority_log_prebuilt_with_equiv_locked(
     // Re-verify against the latest on-disk pin under the exclusive state lock so a
     // concurrent writer's advanced head_seq/owner_epoch can never be rolled back.
     disk_rec.verify_authority_state(state)?;
+    let log_path = root_dir
+        .join("logs")
+        .join(format!("{}.json", state.group_id().to_hex()));
+
+    // Monotonic equivocation freeze protection: never allow an unfrozen state within the same
+    // (or lower) `owner_epoch` to overwrite a persisted cryptographic equivocation freeze proof
+    // (`logs/<gid>.json` or `PenLifecycleStatus::Frozen`). Only a strictly higher verified
+    // `owner_epoch` (`RotateOwner`) may clear an existing freeze proof.
+    let mut effective_equivocation_hex = equivocation_entry_cbor_hex;
+    if effective_equivocation_hex.is_none() {
+        let existing_log_equiv = read_existing_equivocation_proof_locked(&log_path);
+        let existing_epoch_floor = existing_log_equiv
+            .as_ref()
+            .map_or(disk_rec.min_owner_epoch, |(_, min_ep)| {
+                disk_rec.min_owner_epoch.max(*min_ep)
+            })
+            .max(1);
+        if state.owner_epoch() <= existing_epoch_floor {
+            let existing_proof = existing_log_equiv.map(|(proof, _)| proof);
+            if state.is_frozen() {
+                effective_equivocation_hex = existing_proof;
+            } else if matches!(disk_rec.status, super::PenLifecycleStatus::Frozen { .. })
+                || existing_proof.is_some()
+            {
+                return Err(CliError::Config(format!(
+                    "refusing to overwrite equivocation-frozen authority log for pen {} within owner_epoch {} without advancing owner_epoch",
+                    state.group_id().to_hex(),
+                    existing_epoch_floor
+                )));
+            }
+        }
+    }
+
     let effective_min_owner_epoch = disk_rec.min_owner_epoch.max(state.owner_epoch()).max(1);
     let payload = PersistedClientAuthorityLog {
         entries_cbor_hex,
@@ -472,13 +525,10 @@ fn write_pen_authority_log_prebuilt_with_equiv_locked(
         pinned_genesis_hash: Some(state.genesis_hash()),
         pinned_pk_owner: Some(state.genesis_pk_owner()),
         min_owner_epoch: effective_min_owner_epoch,
-        equivocation_entry_cbor_hex,
+        equivocation_entry_cbor_hex: effective_equivocation_hex,
     };
     let bytes = serde_json::to_vec_pretty(&payload)
         .map_err(|err| CliError::Config(format!("failed serializing authority log: {err}")))?;
-    let log_path = root_dir
-        .join("logs")
-        .join(format!("{}.json", state.group_id().to_hex()));
     atomic_write_private(&log_path, &bytes)?;
     Ok(apply_verified_state_progress_to_record(disk_rec, state))
 }

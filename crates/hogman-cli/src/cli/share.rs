@@ -790,6 +790,8 @@ fn run_share_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Result<()> {
                         .cloned()
                 };
                 let cs_summary = cs.as_ref().map(|s| s.display_summary(now_unix));
+                let cert_ready = matches!(cs, Some(ShareCertStatus::Ready { .. }));
+                let local_owned = r.host_pubkey == rec.device_pubkey;
                 serde_json::json!({
                     "share_key": r.share_key,
                     "share_slug": r.share_slug,
@@ -801,6 +803,8 @@ fn run_share_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Result<()> {
                     "default_port": r.default_port,
                     "host_pubkey": r.host_pubkey.to_hex(),
                     "grant_active": r.grant_active,
+                    "cert_ready": cert_ready,
+                    "local_owned": local_owned,
                     "cert_status": cs,
                     "cert_status_summary": cs_summary,
                 })

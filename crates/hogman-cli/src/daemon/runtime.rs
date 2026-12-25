@@ -29,6 +29,16 @@ use crate::ops::{self, SyncPenOutcome};
 use crate::state::{ClientStore, LocalFileKeychain, PenLifecycleStatus};
 
 use super::DaemonConfig;
+#[cfg(unix)]
+use super::api_pobox::{DaemonApiPoboxSender, DaemonApiProxyPorts};
+#[cfg(unix)]
+use super::api_server::{
+    API_READ_RATE_LIMIT_PER_MIN, ApiRateLimiter, ApiServerState, BoundApiSocket,
+    MAX_API_EVENT_STREAMS, UnixDeveloperApiServer,
+};
+use super::api_server::{default_api_socket_dir, default_api_socket_path};
+use super::developer_api_config::load_developer_api_config;
+use super::events::{DaemonEventBus, PenEventSnapshot};
 use super::hosting::{
     EmbeddedHostHandle, SelfDialSlot, clear_pen_acme_certs_on_disk, stop_embedded_host,
 };
@@ -59,6 +69,7 @@ pub(super) struct RunningPen {
     pub(super) registered_proxy_port: u16,
     pub(super) cancel: CancellationToken,
     pub(super) sse_task: Option<JoinHandle<()>>,
+    pub(super) pobox_worker: Option<JoinHandle<()>>,
     pub(super) sync_task: Option<JoinHandle<()>>,
 }
 
@@ -67,6 +78,9 @@ impl Drop for RunningPen {
         self.cancel.cancel();
         if let Some(sse_task) = self.sse_task.take() {
             sse_task.abort();
+        }
+        if let Some(pobox_worker) = self.pobox_worker.take() {
+            pobox_worker.abort();
         }
         if let Some(sync_task) = self.sync_task.take() {
             sync_task.abort();
@@ -86,6 +100,8 @@ pub(crate) struct DaemonInner {
     pub(super) reconcile_notify: Arc<Notify>,
     pub(super) endpoint_mgr: Arc<PenEndpointManager>,
     pub(super) dial_guard: DialGuard,
+    pub(super) event_bus: DaemonEventBus,
+    pub(super) pen_event_state: std::sync::Mutex<HashMap<GroupId, PenEventSnapshot>>,
     pub(super) port_refcounts: std::sync::Mutex<HashMap<u16, usize>>,
     pub(super) inbound_runtime: std::sync::Mutex<Option<tokio::runtime::Runtime>>,
     pub(super) active_pens: Mutex<HashMap<GroupId, RunningPen>>,
@@ -108,6 +124,8 @@ pub(crate) struct DaemonInner {
     snapshot_server: Mutex<Option<UnixDaemonSnapshotServer>>,
     #[cfg(unix)]
     ipc_server: Mutex<Option<UnixDaemonIpcServer>>,
+    #[cfg(unix)]
+    api_server: Mutex<Option<UnixDeveloperApiServer>>,
     daemon_lock: std::sync::Mutex<Option<DaemonLockGuard>>,
     pub(super) cancel: CancellationToken,
 }
@@ -243,9 +261,10 @@ impl DaemonRuntime {
     ) -> anyhow::Result<Self> {
         hogman_net::ensure_crypto_provider();
         let state_dir_for_prep = config.state_dir.clone();
-        let (dial_guard, initial_snap) = {
+        let (dial_guard, initial_snap, dev_api_cfg) = {
             let sock_path = config.socket_path.clone();
             let ipc_sock_path = config.ipc_socket_path.clone();
+            let api_sock_path = config.api_socket_path.clone();
             tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
                 // B1 (S6/I-151): fail closed BEFORE migrating ACME storage or activating ANY pen
                 // endpoints if legacy hostd.json's pid_file names a live standalone hogman-hostd process.
@@ -278,13 +297,20 @@ impl DaemonRuntime {
                     }
                 }
 
-                // Condition 3 (`@swinherd` #5425): block daemon <state_dir> (both raw and canonicalized)
-                // for UnixSocket and Folder shares in live DialGuard.
+                // Condition 3 (`@swinherd` #5425) + Step 2 §3.2: block daemon <state_dir>,
+                // <state_dir>/api, api.sock, daemon.sock, and ipc.sock in live DialGuard.
                 let mut unix_prefixes = vec![state_dir_for_prep.clone()];
                 if let Ok(canon) = std::fs::canonicalize(&state_dir_for_prep)
                     && !unix_prefixes.contains(&canon)
                 {
                     unix_prefixes.push(canon);
+                }
+                let default_api_dir = default_api_socket_dir(&state_dir_for_prep);
+                let default_api_sock = default_api_socket_path(&state_dir_for_prep);
+                for p in [default_api_dir, default_api_sock] {
+                    if !unix_prefixes.contains(&p) {
+                        unix_prefixes.push(p);
+                    }
                 }
                 if let Some(ref sp) = sock_path
                     && !unix_prefixes.iter().any(|p| sp.starts_with(p))
@@ -296,11 +322,27 @@ impl DaemonRuntime {
                 {
                     unix_prefixes.push(isp.clone());
                 }
+                if let Some(ref asp) = api_sock_path {
+                    if let Some(parent) = asp.parent()
+                        && !parent.as_os_str().is_empty()
+                        && !unix_prefixes.contains(&parent.to_path_buf())
+                    {
+                        unix_prefixes.push(parent.to_path_buf());
+                    }
+                    if !unix_prefixes.contains(asp) {
+                        unix_prefixes.push(asp.clone());
+                    }
+                }
                 let dial_guard = DialGuard::new().with_forbidden_unix_prefixes(unix_prefixes);
+
+                let (dev_api_cfg, dev_api_warn) = load_developer_api_config(&state_dir_for_prep);
+                if let Some(msg) = dev_api_warn {
+                    warn!("{msg}");
+                }
 
                 let store = ClientStore::open(state_dir_for_prep)?;
                 let initial_snap = build_native_host_snapshot(&store, &HashMap::new());
-                Ok((dial_guard, initial_snap))
+                Ok((dial_guard, initial_snap, dev_api_cfg))
             })
             .await
             .map_err(|err| anyhow::anyhow!("daemon startup prep task panicked: {err}"))??
@@ -333,6 +375,8 @@ impl DaemonRuntime {
             reconcile_notify: Arc::new(Notify::new()),
             endpoint_mgr: Arc::new(PenEndpointManager::new()),
             dial_guard,
+            event_bus: DaemonEventBus::new(),
+            pen_event_state: std::sync::Mutex::new(HashMap::new()),
             port_refcounts: std::sync::Mutex::new(HashMap::new()),
             inbound_runtime: std::sync::Mutex::new(Some(inbound_runtime)),
             active_pens: Mutex::new(HashMap::new()),
@@ -345,6 +389,8 @@ impl DaemonRuntime {
             snapshot_server: Mutex::new(snapshot_server),
             #[cfg(unix)]
             ipc_server: Mutex::new(None),
+            #[cfg(unix)]
+            api_server: Mutex::new(None),
             daemon_lock: std::sync::Mutex::new(Some(daemon_lock)),
             cancel: CancellationToken::new(),
         });
@@ -444,6 +490,60 @@ impl DaemonRuntime {
             let srv = UnixDaemonIpcServer::start(bound, Arc::downgrade(&runtime.inner));
             *runtime.inner.ipc_server.lock().await = Some(srv);
         }
+
+        // Opt-in `<state_dir>/api/api.sock` HTTP/JSON server (`§3.2`, `#5608`):
+        // Fails closed to OFF if `developer_api.json` is absent, disabled, or invalid,
+        // and never takes down daemon sync if binding fails.
+        #[cfg(unix)]
+        if dev_api_cfg.enabled {
+            let api_sock_path = runtime
+                .inner
+                .config
+                .api_socket_path
+                .clone()
+                .unwrap_or_else(|| default_api_socket_path(&runtime.inner.config.state_dir));
+            match BoundApiSocket::bind(api_sock_path.clone()) {
+                Ok(bound) => {
+                    let api_state = Arc::new(ApiServerState {
+                        state_dir: runtime.inner.config.state_dir.clone(),
+                        store_lock: Arc::clone(&runtime.inner.store_lock),
+                        config: dev_api_cfg,
+                        event_bus: runtime.inner.event_bus.clone(),
+                        pobox_sender: Arc::new(DaemonApiPoboxSender::new(
+                            runtime.inner.config.state_dir.clone(),
+                            Arc::clone(&runtime.inner.store_lock),
+                            runtime.inner.config.allow_insecure_http,
+                        )),
+                        proxy_ports: Arc::new(DaemonApiProxyPorts::new(Arc::downgrade(
+                            &runtime.inner,
+                        ))),
+                        rate_limiter: Arc::new(ApiRateLimiter::new(
+                            API_READ_RATE_LIMIT_PER_MIN,
+                            Duration::from_secs(60),
+                        )),
+                        event_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(
+                            MAX_API_EVENT_STREAMS,
+                        )),
+                        cancel: runtime.inner.cancel.child_token(),
+                    });
+                    let srv = UnixDeveloperApiServer::start(bound, api_state);
+                    *runtime.inner.api_server.lock().await = Some(srv);
+                    info!(
+                        socket = %api_sock_path.display(),
+                        "started opt-in developer API Unix socket server"
+                    );
+                }
+                Err(err) => {
+                    warn!(
+                        socket = %api_sock_path.display(),
+                        %err,
+                        "failed binding opt-in developer API socket; continuing with api.sock disabled"
+                    );
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = dev_api_cfg;
 
         // Phase 2 legacy hostd cutover (G9 / P2-2): only after active pen endpoints AND any
         // expected embedded HostdServer are confirmed live, zeroize & unlink legacy
@@ -567,6 +667,17 @@ impl DaemonRuntime {
     /// Returns the daemon's live SSRF [`DialGuard`] (forbidden self-ports and Unix prefixes).
     pub fn dial_guard(&self) -> &DialGuard {
         &self.inner.dial_guard
+    }
+
+    /// Returns a handle to the daemon's bounded in-memory [`DaemonEventBus`].
+    pub fn event_bus(&self) -> &DaemonEventBus {
+        &self.inner.event_bus
+    }
+
+    /// Returns `true` iff the opt-in `<state_dir>/api/api.sock` server is running.
+    #[cfg(unix)]
+    pub async fn is_api_server_running(&self) -> bool {
+        self.inner.api_server.lock().await.is_some()
     }
 
     /// Returns a map of currently active running pen `GroupId -> proxy_port`.
@@ -767,6 +878,14 @@ impl DaemonInner {
         if (outcome.revoked || outcome.frozen || outcome.pending_delete)
             && outcome.layer0_revocation_confirmed
         {
+            let reason = if outcome.revoked {
+                "device revoked in verified Layer-0 authority log"
+            } else if outcome.frozen {
+                "pen frozen due to active-epoch equivocation"
+            } else {
+                "pen pending deletion"
+            };
+            self.emit_pen_revoked_if_tracked(group_id, Some(&outcome.pen_slug), reason);
             self.teardown_pen(group_id, true, false).await;
             if outcome.revoked {
                 clear_pen_acme_certs_on_disk(&self.config.state_dir, group_id).await;
@@ -778,7 +897,7 @@ impl DaemonInner {
         Ok(outcome)
     }
 
-    async fn active_ports_map(&self) -> HashMap<GroupId, u16> {
+    pub(super) async fn active_ports_map(&self) -> HashMap<GroupId, u16> {
         self.active_pens
             .lock()
             .await
@@ -882,6 +1001,10 @@ impl DaemonInner {
 
         #[cfg(unix)]
         {
+            let api = self.api_server.lock().await.take();
+            if let Some(srv) = api {
+                srv.shutdown().await;
+            }
             let ipc = self.ipc_server.lock().await.take();
             if let Some(srv) = ipc {
                 srv.shutdown().await;
@@ -908,6 +1031,9 @@ impl DaemonInner {
                 .clear();
             if let Some(sse_task) = running.sse_task.take() {
                 sse_task.abort();
+            }
+            if let Some(pobox_worker) = running.pobox_worker.take() {
+                pobox_worker.abort();
             }
             if let Some(sync_task) = running.sync_task.take() {
                 sync_task.abort();

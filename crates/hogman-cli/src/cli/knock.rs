@@ -44,7 +44,8 @@ use crate::state::{
 use super::DEFAULT_REGISTRY_URL;
 use super::style;
 use super::terminal::{
-    MAX_SECRET_LINE_BYTES, NoEchoGuard, read_bounded_secret_line, sanitize_cli_display,
+    MAX_SECRET_LINE_BYTES, NoEchoGuard, read_bounded_secret_line,
+    read_secret_line_with_active_guard, sanitize_cli_display,
 };
 
 /// Abstract terminal I/O channel for interactive onboarding commands so prompts never hold
@@ -107,19 +108,17 @@ impl ApprovePromptIo for StdApproveIo {
     }
 
     fn read_secret_line(&mut self, no_echo: bool) -> io::Result<Option<Zeroizing<String>>> {
-        let guard = if no_echo {
-            Some(
+        let res = if no_echo {
+            let guard =
                 NoEchoGuard::disable_echo_with_fallback("pass the door key via --stdin instead")
-                    .map_err(io::Error::other)?,
-            )
-        } else {
-            None
-        };
-        let res = read_bounded_secret_line(io::stdin().lock(), MAX_SECRET_LINE_BYTES);
-        drop(guard);
-        if no_echo {
+                    .map_err(io::Error::other)?;
+            let r = read_secret_line_with_active_guard(&guard, MAX_SECRET_LINE_BYTES);
+            drop(guard);
             let _ = writeln!(io::stderr());
-        }
+            r
+        } else {
+            read_bounded_secret_line(io::stdin().lock(), MAX_SECRET_LINE_BYTES)
+        };
         let secret = res?;
         if secret.is_empty() {
             Ok(None)

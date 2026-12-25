@@ -54,6 +54,8 @@ $MaxBinaryBytes = 134217728
 $DownloadMaxAttempts = 3
 $DownloadSpeedLimit = 65536
 $DownloadSpeedTime = 10
+$EndWaitAttempts = 25
+$EndWaitIntervalMs = 200
 
 function Say([string]$Message) {
     [Console]::Out.WriteLine($Message)
@@ -700,9 +702,19 @@ function Retire-LegacyUserHostd {
         $global:LASTEXITCODE = 0
         & $schtasksExe /End /TN "\HogmanHostd" 2>&1 | Out-Null
 
-        # Fail closed if legacy \HogmanHostd is still running before deleting task or binary.
-        $postEnd = Get-ScheduledTaskState -SchtasksExe $schtasksExe -TaskName "\HogmanHostd"
-        if ($postEnd.Running) {
+        # Wait up to 5s (25 x 200ms) for schtasks /End drain before failing closed.
+        $stillRunning = $false
+        for ($i = 0; $i -le $EndWaitAttempts; $i++) {
+            $postEnd = Get-ScheduledTaskState -SchtasksExe $schtasksExe -TaskName "\HogmanHostd"
+            $stillRunning = [bool]$postEnd.Running
+            if (-not $stillRunning) {
+                break
+            }
+            if ($i -lt $EndWaitAttempts) {
+                Start-Sleep -Milliseconds $EndWaitIntervalMs
+            }
+        }
+        if ($stillRunning) {
             Die "legacy Scheduled Task \HogmanHostd is still running after schtasks /End; stop it manually before re-running the installer"
         }
 
@@ -723,10 +735,38 @@ function Retire-LegacyUserHostd {
     }
 
     return @{
+        HostdWasInstalled  = [bool]$hostdState.Installed
         HostdWasRunning    = [bool]$hostdState.Running
         DaemonWasInstalled = [bool]$daemonState.Installed
         DaemonWasRunning   = [bool]$daemonState.Running
     }
+}
+
+function New-RandomHexSuffix([int]$ByteCount = 8) {
+    $bytes = New-Object byte[] $ByteCount
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try {
+        $rng.GetBytes($bytes)
+    } finally {
+        $rng.Dispose()
+    }
+    return ([System.BitConverter]::ToString($bytes) -replace '-', '').ToLowerInvariant()
+}
+
+function Remove-StaleBackupBinaries([string]$TargetDir, [string]$BackupPrefix = ".hogman-old-") {
+    if ([string]::IsNullOrWhiteSpace($TargetDir) -or -not (Test-Path -LiteralPath $TargetDir) -or (Test-IsReparsePoint $TargetDir)) {
+        return
+    }
+    try {
+        $items = @(Get-ChildItem -LiteralPath $TargetDir -Force -ErrorAction SilentlyContinue)
+        foreach ($item in $items) {
+            if ($null -eq $item -or $item.PSIsContainer) { continue }
+            if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+            if ($item.Name.StartsWith($BackupPrefix, [System.StringComparison]::OrdinalIgnoreCase) -and $item.Name.EndsWith(".exe", [System.StringComparison]::OrdinalIgnoreCase)) {
+                try { Remove-Item -LiteralPath $item.FullName -Force -ErrorAction SilentlyContinue } catch {}
+            }
+        }
+    } catch {}
 }
 
 function Remove-StaleSiblingHostd([string]$TargetDir) {
@@ -747,7 +787,7 @@ function Remove-StaleSiblingHostd([string]$TargetDir) {
     }
 }
 
-function Install-StagedBinary([string]$SourceBin, [string]$TargetPath) {
+function Install-StagedBinary([string]$SourceBin, [string]$TargetPath, [string]$BackupPrefix = ".hogman-old-") {
     $targetDir = Split-Path -Parent $TargetPath
     if (Test-IsReparsePoint $targetDir) {
         Die "refusing to install into symlink or reparse-point directory: $targetDir"
@@ -755,7 +795,8 @@ function Install-StagedBinary([string]$SourceBin, [string]$TargetPath) {
     if (Test-IsReparsePoint $TargetPath) {
         Die "refusing to overwrite symlink or reparse-point binary: $TargetPath"
     }
-    $stagePath = Join-Path $targetDir (".hogman.tmp." + [System.IO.Path]::GetRandomFileName() + ".exe")
+    Remove-StaleBackupBinaries -TargetDir $targetDir -BackupPrefix $BackupPrefix
+    $stagePath = Join-Path $targetDir (".hogman.tmp." + (New-RandomHexSuffix 8) + ".exe")
     $moved = $false
     try {
         Copy-Item -LiteralPath $SourceBin -Destination $stagePath -Force
@@ -767,13 +808,16 @@ function Install-StagedBinary([string]$SourceBin, [string]$TargetPath) {
             $moved = $true
         } catch {
             # On Windows a running binary cannot be overwritten in place,
-            # but it can be renamed aside to .old before moving the new binary in.
-            $oldPath = $TargetPath + ".old"
+            # but it can be renamed aside to a random sibling backup before moving the new binary in.
+            if (-not (Test-Path -LiteralPath $TargetPath)) {
+                throw
+            }
+            if (Test-IsReparsePoint $TargetPath) {
+                Die "refusing to replace symlink or reparse-point binary: $TargetPath"
+            }
+            $oldPath = Join-Path $targetDir ($BackupPrefix + (New-RandomHexSuffix 8) + ".exe")
             if (Test-IsReparsePoint $oldPath) {
                 Die "refusing to replace symlink backup path: $oldPath"
-            }
-            if (Test-Path -LiteralPath $oldPath) {
-                try { Remove-Item -LiteralPath $oldPath -Force -ErrorAction Stop } catch {}
             }
             Move-Item -LiteralPath $TargetPath -Destination $oldPath -Force
             try {
@@ -785,10 +829,56 @@ function Install-StagedBinary([string]$SourceBin, [string]$TargetPath) {
             }
             try { Remove-Item -LiteralPath $oldPath -Force -ErrorAction SilentlyContinue } catch {}
         }
+        Remove-StaleBackupBinaries -TargetDir $targetDir -BackupPrefix $BackupPrefix
     } finally {
         if (-not $moved -and (Test-Path -LiteralPath $stagePath)) {
             try { Remove-Item -LiteralPath $stagePath -Force -ErrorAction SilentlyContinue } catch {}
         }
+    }
+}
+
+function Get-HogmanStateDir {
+    if (-not [string]::IsNullOrWhiteSpace($env:HOGMAN_STATE_DIR)) {
+        return $env:HOGMAN_STATE_DIR.Trim()
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:XDG_STATE_HOME)) {
+        return (Join-Path $env:XDG_STATE_HOME.Trim() "hogman")
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:HOME)) {
+        return (Join-Path $env:HOME.Trim() ".hogman")
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+        return (Join-Path $env:LOCALAPPDATA.Trim() "hogman")
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+        return (Join-Path $env:USERPROFILE.Trim() ".hogman")
+    }
+    return ""
+}
+
+function Update-NativeHostBinaryIfPresent([string]$SourceBin) {
+    $stateDir = Get-HogmanStateDir
+    if ([string]::IsNullOrWhiteSpace($stateDir) -or (Test-IsReparsePoint $stateDir)) {
+        return
+    }
+    $nativeBinDir = Join-Path $stateDir "bin"
+    if (-not (Test-Path -LiteralPath $nativeBinDir) -or (Test-IsReparsePoint $nativeBinDir)) {
+        return
+    }
+    $nativeHostPath = Join-Path $nativeBinDir "hogman-native-host.exe"
+    if (-not (Test-Path -LiteralPath $nativeHostPath) -or (Test-IsReparsePoint $nativeHostPath)) {
+        return
+    }
+    $fi = Get-Item -LiteralPath $nativeHostPath -Force -ErrorAction SilentlyContinue
+    if ($null -eq $fi -or $fi.PSIsContainer) {
+        return
+    }
+    try {
+        Remove-StaleBackupBinaries -TargetDir $nativeBinDir -BackupPrefix ".hogman-native-host-old-"
+        Install-StagedBinary -SourceBin $SourceBin -TargetPath $nativeHostPath -BackupPrefix ".hogman-old-"
+        Say "  updated: refreshed $nativeHostPath"
+    } catch {
+        [Console]::Error.WriteLine("Warning: failed refreshing $nativeHostPath ($($_.Exception.Message)); run 'hogman browser-setup' manually.")
     }
 }
 
@@ -980,7 +1070,8 @@ function Invoke-HogmanInstall([string]$VersionArg, [string]$BinDirArg, [bool]$No
         $cliDest = Join-Path $targetDir "hogman.exe"
         Install-StagedBinary -SourceBin $cliTmp -TargetPath $cliDest
 
-        # 6. Verify installed binary execution and start/restart unified daemon if previously active.
+        # 6. Verify installed binary execution, refresh native-host copy if present, and
+        #    start/restart unified daemon if previously installed or active.
         $global:LASTEXITCODE = 0
         $cliVerOut = (& $cliDest --version) | Out-String
         if ($LASTEXITCODE -ne 0) {
@@ -988,7 +1079,9 @@ function Invoke-HogmanInstall([string]$VersionArg, [string]$BinDirArg, [bool]$No
         }
         Say "Installed: $cliDest ($($cliVerOut.Trim()))"
 
-        if ($cutover.HostdWasRunning -or $cutover.DaemonWasRunning) {
+        Update-NativeHostBinaryIfPresent -SourceBin $cliTmp
+
+        if ($cutover.HostdWasRunning -or $cutover.HostdWasInstalled -or $cutover.DaemonWasRunning -or $cutover.DaemonWasInstalled) {
             if (Test-HogmanNoService) {
                 Say "Skipped starting unified hogman daemon service (HOGMAN_NO_SERVICE is set)."
             } else {

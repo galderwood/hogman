@@ -69,9 +69,21 @@ for req in (
     "hogman-client-promote-v2",
     "ReparsePoint",
     'SetEnvironmentVariable("Path"',
+    "$EndWaitAttempts = 25",
+    "$EndWaitIntervalMs = 200",
+    "Start-Sleep -Milliseconds $EndWaitIntervalMs",
+    "HostdWasInstalled",
+    "$cutover.HostdWasRunning -or $cutover.HostdWasInstalled -or $cutover.DaemonWasRunning -or $cutover.DaemonWasInstalled",
+    "System.Security.Cryptography.RandomNumberGenerator",
+    ".hogman-old-",
+    "Remove-StaleBackupBinaries",
+    "Update-NativeHostBinaryIfPresent",
+    "hogman-native-host.exe",
 ):
     if req not in ps1_text:
         die(f"deploy/install.ps1 missing expected construct: {req!r}")
+if '$TargetPath + ".old"' in ps1_text:
+    die("deploy/install.ps1 must use random .hogman-old-<random>.exe backups instead of fixed .old")
 if "hogman-hostd-windows-" in ps1_text:
     die("deploy/install.ps1 must not download retired hogman-hostd-windows-* release assets")
 

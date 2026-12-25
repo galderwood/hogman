@@ -3,6 +3,11 @@
 # (`deploy/install.sh`, `deploy/install.ps1`) and 5-file pinned key parity (`R2-C1`).
 set -euo pipefail
 
+# Isolate from host/CI-runner XDG_CONFIG_HOME (e.g. GitHub Actions ubuntu-24.04 exports
+# XDG_CONFIG_HOME=/home/runner/.config), which would otherwise override HOME="$H*" when
+# deploy/install.sh resolves per-user systemd unit paths on Linux.
+unset XDG_CONFIG_HOME
+
 REPO="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO"
 

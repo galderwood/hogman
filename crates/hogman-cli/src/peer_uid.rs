@@ -665,6 +665,7 @@ fn map_darwin_lookup_error(proto: &str, err: hogman_darwin_proc::LookupError) ->
 /// preserving the full all-UIDs check whenever `pcblist64` returns records (macOS <= 26)
 /// and invoking `libproc_fallback` strictly on [`DarwinPcbParseError::ZeroRecords`]
 /// (macOS 27+ caller filtering).
+#[cfg(any(target_os = "macos", test))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_darwin_udp_pcblist_with_zero_records_fallback<F>(
     buf: &[u8],

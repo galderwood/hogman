@@ -19,7 +19,8 @@ use super::super::osc8::{Osc8Link, build_validated_share_https_url};
 use super::super::pobox_door::format_remaining_ttl;
 use super::super::sanitize::sanitize_single_line;
 use super::super::state::{
-    DoorPanelRow, FocusPanel, LogLevel, PendingRequestItem, RightTab, TuiState,
+    DoorPanelRow, FocusPanel, LogLevel, MemberGroupView, MemberPanelRow, PendingRequestItem,
+    RightTab, TuiState,
 };
 use super::super::theme::Theme;
 use super::panels::share_status_badge;
@@ -329,16 +330,21 @@ fn build_details_lines(
             append_pen_overview_lines(&mut lines, state, pen, theme);
             (lines, None)
         }
-        FocusPanel::Devices => {
-            match state.selected_device() {
-                Ok(Some(dev)) => append_device_inspector_lines(&mut lines, pen, dev, theme),
+        FocusPanel::Members => {
+            match state.selected_member_row() {
+                Ok(Some(MemberPanelRow::Member(group))) => {
+                    append_member_inspector_lines(&mut lines, state, &group, theme)
+                }
+                Ok(Some(MemberPanelRow::Device(dev))) => {
+                    append_device_inspector_lines(&mut lines, pen, &dev, theme)
+                }
                 Ok(None) => lines.push((
-                    Line::from(Span::styled("No active devices in this pen.", theme.dim())),
+                    Line::from(Span::styled("No active members in this pen.", theme.dim())),
                     0,
                 )),
                 Err(_) => lines.push((
                     Line::from(Span::styled(
-                        "Selection changed after refresh — move with j/k to pick a device.",
+                        "Selection changed after refresh — move with j/k to pick a member.",
                         theme.warn_text(),
                     )),
                     0,
@@ -655,6 +661,76 @@ fn append_pen_overview_lines(
     ));
 }
 
+fn append_member_inspector_lines(
+    lines: &mut Vec<AnnotatedLine>,
+    state: &TuiState,
+    group: &MemberGroupView,
+    theme: &Theme,
+) {
+    let handle = sanitize_single_line(&group.handle);
+    let mut title = format!("Member · @{handle}");
+    if group.is_owner_handle {
+        title.push_str(" · OWNER");
+    }
+    if group.has_this_device {
+        title.push_str(" · YOU");
+    }
+    lines.push((Line::from(Span::styled(title, theme.title())), 0));
+    lines.push((Line::from(""), 0));
+
+    let dev_summary = if group.host_count > 0 {
+        format!(
+            "{} active ({} hosting)",
+            group.devices.len(),
+            group.host_count
+        )
+    } else {
+        format!("{} active", group.devices.len())
+    };
+    lines.push(kv_row("Devices:", dev_summary, theme.base(), theme));
+    lines.push(kv_row(
+        "Shares:",
+        format!("{} active share(s)", group.total_share_count),
+        theme.base(),
+        theme,
+    ));
+
+    lines.push((Line::from(""), 0));
+    lines.push((Line::from(Span::styled("Enrolled Devices", theme.dim())), 0));
+    for dev in &group.devices {
+        let dev_name = sanitize_single_line(&dev.device_name);
+        let star = if dev.is_this_device { "*" } else { "" };
+        let fp = sanitize_single_line(&dev.fingerprint);
+        let mut spans = vec![
+            Span::styled("  • ", theme.dim()),
+            Span::styled(format!("{dev_name}{star}"), theme.bright()),
+        ];
+        if dev.is_host {
+            spans.push(Span::styled("  [HOST]", theme.ok()));
+        }
+        spans.push(Span::styled(format!("  ({fp})"), theme.dim()));
+        lines.push((Line::from(spans), 4));
+    }
+
+    lines.push((Line::from(""), 0));
+    let toggle_label = if state.is_member_expanded(&group.handle) {
+        " collapse devices  "
+    } else {
+        " expand devices  "
+    };
+    lines.push((
+        Line::from(vec![
+            Span::styled("[Enter/Space]", theme.bright()),
+            Span::styled(toggle_label, theme.dim()),
+            Span::styled("[m]", theme.bright()),
+            Span::styled(format!(" DM @{handle}  "), theme.dim()),
+            Span::styled("[y]", theme.bright()),
+            Span::styled(" copy @handle", theme.dim()),
+        ]),
+        0,
+    ));
+}
+
 fn append_device_inspector_lines(
     lines: &mut Vec<AnnotatedLine>,
     pen: &AdminPenView,
@@ -676,9 +752,9 @@ fn append_device_inspector_lines(
     lines.push((Line::from(""), 0));
 
     let mut role = if dev.is_host {
-        "[SRV] SERVER (host)".to_owned()
+        "[HOST] hosting enabled".to_owned()
     } else {
-        "[DEV] personal".to_owned()
+        "device".to_owned()
     };
     if dev.is_this_device {
         role.push_str(" · THIS DEVICE");
@@ -1055,11 +1131,11 @@ fn append_door_inspector_lines(
                         )
                     } else if *wants_host {
                         (
-                            "[SRV] SERVER (requires Step 2 exact SERVER token)",
+                            "[HOST] hosting requested (requires Step 2 exact SERVER token)",
                             theme.err_text(),
                         )
                     } else {
-                        ("[DEV] personal", theme.base())
+                        ("device", theme.base())
                     };
                     lines.push(kv_row("Role:", role_str, role_style, theme));
                     lines.push(kv_row(
@@ -1183,7 +1259,7 @@ fn append_door_inspector_lines(
                         theme.base(),
                         theme,
                     ));
-                    lines.push(kv_row("Role:", "[DEV] personal only", theme.base(), theme));
+                    lines.push(kv_row("Role:", "device (non-host)", theme.base(), theme));
                     lines.push(kv_row(
                         "Key ID:",
                         sanitize_single_line(fingerprint),
@@ -1253,7 +1329,7 @@ fn append_door_inspector_lines(
                         theme.base(),
                         theme,
                     ));
-                    lines.push(kv_row("Role:", "[DEV] personal only", theme.base(), theme));
+                    lines.push(kv_row("Role:", "device (non-host)", theme.base(), theme));
                     lines.push(kv_row(
                         "Key ID:",
                         sanitize_single_line(fingerprint),

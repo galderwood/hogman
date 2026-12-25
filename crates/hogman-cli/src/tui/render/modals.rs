@@ -367,11 +367,11 @@ pub(super) fn render_modal(
                 )
             } else if *wants_host {
                 (
-                    "[SRV] SERVER — Step 2 exact SERVER token required",
+                    "[HOST] hosting requested — Step 2 exact SERVER token required",
                     theme.err_text(),
                 )
             } else {
-                ("[DEV] personal", theme.base())
+                ("device", theme.base())
             };
             body.push_kv("Role:", role_str, role_style, theme);
             body.push_kv(
@@ -418,7 +418,7 @@ pub(super) fn render_modal(
                 body.push_wrapped(Line::from(vec![
                     Span::styled("WARNING: ", theme.err()),
                     Span::styled(
-                        format!("@{h} / {d} requested [SRV] SERVER (host) access on '{p}'."),
+                        format!("@{h} / {d} requested [HOST] hosting access on '{p}'."),
                         theme.err_text(),
                     ),
                 ]));
@@ -492,7 +492,7 @@ pub(super) fn render_modal(
             body.push_kv(
                 "New Device:",
                 format!(
-                    "{} ([DEV] personal only)",
+                    "{} (device, non-host)",
                     sanitize_single_line(new_device_name)
                 ),
                 theme.base(),
@@ -601,7 +601,7 @@ pub(super) fn render_modal(
             error,
             ..
         } => {
-            let role_tag = if *is_host { "[SRV]" } else { "[DEV]" };
+            let host_tag = if *is_host { " [HOST]" } else { "" };
             let own_tag = if *is_owner_handle {
                 " [OWNER-HANDLE]"
             } else {
@@ -610,7 +610,7 @@ pub(super) fn render_modal(
             body.push_kv(
                 "Target:",
                 format!(
-                    "@{} / {} {role_tag}{own_tag}",
+                    "@{} / {}{host_tag}{own_tag}",
                     sanitize_single_line(handle),
                     sanitize_single_line(device_name)
                 ),
@@ -869,7 +869,8 @@ pub(super) fn render_modal(
                     "a / Enter in [4]",
                     "Approve selected knock / device-add / backfill",
                 ),
-                ("x / d", "Kick device ([2]) / Remove local share ([3])"),
+                ("Enter / Space", "Expand/collapse member in [2] / inspect"),
+                ("x / d", "Kick selected device ([2]) / Remove share ([3])"),
                 ("n", "Publish new local share ([3], local hosts)"),
                 ("m / s", "Compose Direct Message / #pen Shout"),
                 ("y", "Copy allowlisted item via OSC 52 / local pbcopy"),

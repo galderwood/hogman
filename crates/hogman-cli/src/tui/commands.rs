@@ -195,7 +195,7 @@ pub fn check_pen_mutable(pen: &AdminPenView) -> Result<(), String> {
 ///   or typed `y`/`yes` otherwise; `n`/`no` declines.
 /// - `ApproveEscalation`: requires exact case-sensitive `SERVER` or `OWNER-HANDLE`; `n`/`no`
 ///   declines.
-/// - `KickDevice`: requires exact case-sensitive `KICK` when `require_exact_kick` (`[SRV]` or
+/// - `KickDevice`: requires exact case-sensitive `KICK` when `require_exact_kick` (`[HOST]` or
 ///   secondary owner-handle), or typed `y`/`yes`/`KICK` for personal non-owner-handle devices.
 pub fn evaluate_modal_confirmation(modal: &ModalState, raw_input: &str) -> ModalConfirmDecision {
     let trimmed = raw_input.trim();

@@ -47,9 +47,10 @@ pub use sanitize::{
 };
 pub use state::{
     ActiveDoorView, CONFIRM_ENTER_DEBOUNCE, ComposeField, ComposeMode, DoorPanelRow, DoorTtlPreset,
-    FocusPanel, LogLevel, LogLine, MAX_INPUT_BYTES, ModalInput, ModalInputInsert, ModalState,
-    NewShareField, PanelListState, PenPendingApprovals, PendingDoorKnockView, PendingRequestItem,
-    PersistedDoorBanner, RightTab, ServiceHealthSummary, TuiSnapshot, TuiState, load_tui_snapshot,
+    FocusPanel, LogLevel, LogLine, MAX_INPUT_BYTES, MemberGroupView, MemberPanelRow, ModalInput,
+    ModalInputInsert, ModalState, NewShareField, PanelListState, PenPendingApprovals,
+    PendingDoorKnockView, PendingRequestItem, PersistedDoorBanner, RightTab, ServiceHealthSummary,
+    TuiSnapshot, TuiState, load_tui_snapshot,
 };
 pub use theme::Theme;
 pub use tracing_sink::{

@@ -11,8 +11,8 @@ use super::super::commands::check_pen_mutable;
 use super::super::osc8::build_validated_share_https_url;
 use super::super::sanitize::sanitize_single_line;
 use super::super::state::{
-    ComposeField, ComposeMode, DoorPanelRow, DoorTtlPreset, FocusPanel, LogLevel, ModalInput,
-    ModalState, NewShareField, PendingRequestItem, RightTab, TuiState,
+    ComposeField, ComposeMode, DoorPanelRow, DoorTtlPreset, FocusPanel, LogLevel, MemberPanelRow,
+    ModalInput, ModalState, NewShareField, PendingRequestItem, RightTab, TuiState,
 };
 use super::KeyAction;
 use super::modals::handle_modal_key_event;
@@ -76,12 +76,19 @@ pub(crate) fn resolve_copy_payload(state: &TuiState) -> Result<(String, String),
             pen.pen_slug.clone(),
             format!("pen slug '{}'", sanitize_single_line(&pen.pen_slug)),
         )),
-        FocusPanel::Devices => match state.selected_device() {
-            Ok(Some(dev)) => Ok((
+        FocusPanel::Members => match state.selected_member_row() {
+            Ok(Some(MemberPanelRow::Member(group))) => {
+                let handle = format!("@{}", group.handle);
+                Ok((
+                    handle.clone(),
+                    format!("handle {}", sanitize_single_line(&handle)),
+                ))
+            }
+            Ok(Some(MemberPanelRow::Device(dev))) => Ok((
                 dev.fingerprint.clone(),
                 format!("Key ID {}", sanitize_single_line(&dev.fingerprint)),
             )),
-            Ok(None) => Err("No device selected.".to_owned()),
+            Ok(None) => Err("No member or device selected.".to_owned()),
             Err(_) => Err("Selection changed after refresh — move with j/k first.".to_owned()),
         },
         FocusPanel::Shares => match state.selected_share() {
@@ -299,7 +306,7 @@ pub(crate) fn handle_key_event_at(
                 return KeyAction::None;
             }
             match state.focus {
-                FocusPanel::Devices => trigger_kick_device(state, now),
+                FocusPanel::Members => trigger_kick_device(state, now),
                 FocusPanel::Shares => trigger_remove_share(state, now),
                 _ => {
                     state.set_toast(
@@ -349,8 +356,30 @@ pub(crate) fn handle_key_event_at(
             state.set_right_tab(RightTab::Activity);
             KeyAction::RunDoctor
         }
+        KeyCode::Char(' ') if !modifiers.contains(KeyModifiers::CONTROL) => {
+            if state.focus == FocusPanel::Members {
+                match state.selected_member_row() {
+                    Ok(Some(MemberPanelRow::Member(group))) => {
+                        state.toggle_member_expanded(&group.handle);
+                        state.reset_details_scroll();
+                    }
+                    Ok(Some(MemberPanelRow::Device(dev))) => {
+                        state.collapse_member_and_select(&dev.handle);
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        state.set_toast(
+                            LogLevel::Warn,
+                            "Selection changed after refresh — move with j/k first.",
+                            now,
+                        );
+                    }
+                }
+            }
+            KeyAction::None
+        }
         KeyCode::Enter => match state.focus {
-            FocusPanel::Pens => set_focus_panel(state, FocusPanel::Devices),
+            FocusPanel::Pens => set_focus_panel(state, FocusPanel::Members),
             FocusPanel::DoorsRequests => {
                 if reject_if_busy(state, now) {
                     return KeyAction::None;
@@ -372,7 +401,27 @@ pub(crate) fn handle_key_event_at(
                     }
                 }
             }
-            FocusPanel::Devices | FocusPanel::Shares => {
+            FocusPanel::Members => {
+                match state.selected_member_row() {
+                    Ok(Some(MemberPanelRow::Member(group))) => {
+                        state.toggle_member_expanded(&group.handle);
+                        state.reset_details_scroll();
+                    }
+                    Ok(Some(MemberPanelRow::Device(_))) => {
+                        state.set_right_tab(RightTab::Details);
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        state.set_toast(
+                            LogLevel::Warn,
+                            "Selection changed after refresh — move with j/k first.",
+                            now,
+                        );
+                    }
+                }
+                KeyAction::None
+            }
+            FocusPanel::Shares => {
                 state.set_right_tab(RightTab::Details);
                 KeyAction::None
             }
@@ -698,10 +747,21 @@ fn trigger_kick_device(state: &mut TuiState, now: Instant) {
         state.set_toast(LogLevel::Warn, msg, now);
         return;
     }
-    let dev = match state.selected_device() {
-        Ok(Some(d)) => d.clone(),
+    let dev = match state.selected_member_row() {
+        Ok(Some(MemberPanelRow::Device(d))) => d,
+        Ok(Some(MemberPanelRow::Member(group))) => {
+            let expanded_now = state.expand_member(&group.handle);
+            let handle = sanitize_single_line(&group.handle);
+            let msg = if expanded_now {
+                format!("Expanded @{handle} — select a device and press x to kick.")
+            } else {
+                format!("Select a device under @{handle} and press x to kick.")
+            };
+            state.set_toast(LogLevel::Info, msg, now);
+            return;
+        }
         Ok(None) => {
-            state.set_toast(LogLevel::Info, "No device selected.", now);
+            state.set_toast(LogLevel::Info, "No member or device selected.", now);
             return;
         }
         Err(_) => {
@@ -828,11 +888,16 @@ fn trigger_compose(state: &mut TuiState, mode: ComposeMode, now: Instant) {
         return;
     }
     let mut prefill_recipient = String::new();
-    if state.focus == FocusPanel::Devices
-        && let Ok(Some(dev)) = state.selected_device()
-        && !dev.is_this_device
-    {
-        prefill_recipient = dev.handle.clone();
+    if state.focus == FocusPanel::Members {
+        match state.selected_member_row() {
+            Ok(Some(MemberPanelRow::Member(group))) if !group.has_this_device => {
+                prefill_recipient = group.handle;
+            }
+            Ok(Some(MemberPanelRow::Device(dev))) if !dev.is_this_device => {
+                prefill_recipient = dev.handle;
+            }
+            _ => {}
+        }
     }
     if prefill_recipient.is_empty()
         && let Some(other) = pen.members.iter().find(|m| !m.is_this_device)

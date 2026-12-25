@@ -4,7 +4,7 @@
 //! - Top 1-row bar: brand, active pen + status, `daemon`/`hostd` health, right-priority alert
 //!   badges (`[DOOR OPEN · <rem>]`, `[N PENDING]`, `[GMK!]`), and fail-loud `STATE ERROR` override.
 //! - Left accordion rail (~34% width, 4 focusable panels `1`–`4`):
-//!   `[1] Pens`, `[2] Devices`, `[3] Shares`, `[4] Doors & Requests` (`Doors/Reqs` `< 34` cols).
+//!   `[1] Pens`, `[2] Members`, `[3] Shares`, `[4] Doors & Requests` (`Doors/Reqs` `< 34` cols).
 //! - Right main pane (~66% width, non-focusable) with `[Details] Messages(N) Activity(!)` sub-tabs.
 //! - Bottom 1-row context-sensitive keyhint bar / transient toast / non-blocking spinner.
 //! - Inline modals rendered with `Clear` (unconditionally clearing `out.links` so OSC 8 hyperlinks
@@ -346,12 +346,12 @@ fn render_bottom_bar(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme:
                 ("r", "sync"),
                 ("D", "doc"),
             ],
-            FocusPanel::Devices => &[
+            FocusPanel::Members => &[
                 ("j/k", "sel"),
+                ("⏎", "exp"),
                 ("m", "dm"),
                 ("x", "kick"),
                 ("y", "copy"),
-                ("o", "open"),
             ],
             FocusPanel::Shares => &[
                 ("j/k", "sel"),
@@ -379,13 +379,13 @@ fn render_bottom_bar(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme:
                 ("D", "doctor"),
                 ("y", "copy"),
             ],
-            FocusPanel::Devices => &[
+            FocusPanel::Members => &[
                 ("j/k", "sel"),
+                ("⏎/Spc", "expand"),
                 ("m", "dm"),
                 ("x", "kick"),
-                ("y", "copy-id"),
+                ("y", "copy"),
                 ("o", "open"),
-                ("r", "sync"),
             ],
             FocusPanel::Shares => &[
                 ("j/k", "sel"),

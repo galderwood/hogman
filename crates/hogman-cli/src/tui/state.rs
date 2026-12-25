@@ -8,7 +8,7 @@
 //! - Loads `pobox_doors.json` once via [`list_door_index`].
 //! - Loads [`ServiceHealthSummary`] once when `using_default_state_dir` is `true`.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -64,18 +64,18 @@ pub struct LogLine {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FocusPanel {
     Pens,
-    Devices,
+    Members,
     Shares,
     DoorsRequests,
 }
 
 impl FocusPanel {
-    pub const ALL: [Self; 4] = [Self::Pens, Self::Devices, Self::Shares, Self::DoorsRequests];
+    pub const ALL: [Self; 4] = [Self::Pens, Self::Members, Self::Shares, Self::DoorsRequests];
 
     pub const fn index(self) -> usize {
         match self {
             Self::Pens => 0,
-            Self::Devices => 1,
+            Self::Members => 1,
             Self::Shares => 2,
             Self::DoorsRequests => 3,
         }
@@ -88,7 +88,7 @@ impl FocusPanel {
     pub const fn from_digit(digit: u8) -> Option<Self> {
         match digit {
             1 => Some(Self::Pens),
-            2 => Some(Self::Devices),
+            2 => Some(Self::Members),
             3 => Some(Self::Shares),
             4 => Some(Self::DoorsRequests),
             _ => None,
@@ -97,8 +97,8 @@ impl FocusPanel {
 
     pub const fn next(self) -> Self {
         match self {
-            Self::Pens => Self::Devices,
-            Self::Devices => Self::Shares,
+            Self::Pens => Self::Members,
+            Self::Members => Self::Shares,
             Self::Shares => Self::DoorsRequests,
             Self::DoorsRequests => Self::Pens,
         }
@@ -107,8 +107,8 @@ impl FocusPanel {
     pub const fn prev(self) -> Self {
         match self {
             Self::Pens => Self::DoorsRequests,
-            Self::Devices => Self::Pens,
-            Self::Shares => Self::Devices,
+            Self::Members => Self::Pens,
+            Self::Shares => Self::Members,
             Self::DoorsRequests => Self::Shares,
         }
     }
@@ -540,6 +540,33 @@ pub struct PenPendingApprovals {
     pub last_checked_unix: i64,
 }
 
+/// Member group in `[2] Members` (one handle owning 1+ active devices).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberGroupView {
+    pub handle: String,
+    pub is_owner_handle: bool,
+    pub has_this_device: bool,
+    pub host_count: usize,
+    pub total_share_count: usize,
+    pub devices: Vec<AdminMemberView>,
+}
+
+/// Selectable row inside `[2] Members` (collapsed member headers + expanded child devices).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemberPanelRow {
+    Member(MemberGroupView),
+    Device(AdminMemberView),
+}
+
+impl MemberPanelRow {
+    pub fn key(&self) -> String {
+        match self {
+            Self::Member(group) => format!("member:{}", group.handle.to_ascii_lowercase()),
+            Self::Device(dev) => format!("dev:{}", dev.device_pubkey_hex),
+        }
+    }
+}
+
 /// Selectable row inside `[4] Doors & Requests`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DoorPanelRow {
@@ -864,6 +891,7 @@ pub struct TuiState {
     pub focus: FocusPanel,
     pub right_tab: RightTab,
     pub panel_lists: [PanelListState; 4],
+    expanded_members: BTreeSet<String>,
     pub right_scroll: [usize; 3],
     pub right_scroll_paused: [bool; 3],
     pub last_right_max_scroll: [usize; 3],
@@ -905,6 +933,7 @@ impl TuiState {
                 PanelListState::default(),
                 PanelListState::default(),
             ],
+            expanded_members: BTreeSet::new(),
             right_scroll: [0; 3],
             right_scroll_paused: [false; 3],
             last_right_max_scroll: [0; 3],
@@ -1071,6 +1100,13 @@ impl TuiState {
         }
 
         self.snapshot = snapshot;
+        let live_member_handles: HashSet<String> = self
+            .member_groups()
+            .into_iter()
+            .map(|g| g.handle.to_ascii_lowercase())
+            .collect();
+        self.expanded_members
+            .retain(|h| live_member_handles.contains(h));
         if self.right_tab == RightTab::Messages
             && !self.right_scroll_paused[RightTab::Messages.index()]
         {
@@ -1238,7 +1274,7 @@ impl TuiState {
         let handle_clean = sanitize_single_line(&knock.handle);
         let dev_clean = sanitize_single_line(&knock.device_name);
         let role_tag = if knock.wants_host && !knock.is_owner_own_device {
-            " [SRV]"
+            " [HOST]"
         } else {
             ""
         };
@@ -1490,16 +1526,102 @@ impl TuiState {
             .collect()
     }
 
-    /// Stable keys for `[2] Devices` on the active pen.
-    pub fn device_keys(&self) -> Vec<String> {
-        self.active_pen_view()
-            .map(|p| {
-                p.members
-                    .iter()
-                    .map(|m| format!("dev:{}", m.device_pubkey_hex))
-                    .collect()
-            })
-            .unwrap_or_default()
+    /// Groups active pen devices by member handle for `[2] Members`.
+    pub fn member_groups(&self) -> Vec<MemberGroupView> {
+        let Some(pen) = self.active_pen_view() else {
+            return Vec::new();
+        };
+        let mut by_handle: BTreeMap<String, MemberGroupView> = BTreeMap::new();
+        for dev in &pen.members {
+            let key = dev.handle.to_ascii_lowercase();
+            let entry = by_handle.entry(key).or_insert_with(|| MemberGroupView {
+                handle: dev.handle.clone(),
+                is_owner_handle: false,
+                has_this_device: false,
+                host_count: 0,
+                total_share_count: 0,
+                devices: Vec::new(),
+            });
+            entry.is_owner_handle |= dev.is_owner_handle;
+            entry.has_this_device |= dev.is_this_device;
+            if dev.is_host {
+                entry.host_count += 1;
+            }
+            entry.total_share_count += dev.share_count;
+            entry.devices.push(dev.clone());
+        }
+        let mut groups: Vec<MemberGroupView> = by_handle.into_values().collect();
+        for group in &mut groups {
+            group.devices.sort_by(|a, b| {
+                a.device_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.device_name.to_ascii_lowercase())
+                    .then_with(|| a.device_pubkey_hex.cmp(&b.device_pubkey_hex))
+            });
+        }
+        groups
+    }
+
+    /// Returns whether `handle`'s device dropdown is currently expanded in `[2] Members`.
+    pub fn is_member_expanded(&self, handle: &str) -> bool {
+        self.expanded_members.contains(&handle.to_ascii_lowercase())
+    }
+
+    /// Expands `handle` in `[2] Members` (idempotent) and reconciles panel keys.
+    pub fn expand_member(&mut self, handle: &str) -> bool {
+        let inserted = self.expanded_members.insert(handle.to_ascii_lowercase());
+        self.sync_all_panel_selections();
+        inserted
+    }
+
+    /// Toggles `handle`'s device dropdown in `[2] Members`, returning `true` if now expanded.
+    pub fn toggle_member_expanded(&mut self, handle: &str) -> bool {
+        let key = handle.to_ascii_lowercase();
+        let now_expanded = if self.expanded_members.contains(&key) {
+            self.expanded_members.remove(&key);
+            false
+        } else {
+            self.expanded_members.insert(key);
+            true
+        };
+        self.sync_all_panel_selections();
+        now_expanded
+    }
+
+    /// Collapses `handle` in `[2] Members` and moves cursor cleanly onto its member header row.
+    pub fn collapse_member_and_select(&mut self, handle: &str) {
+        let norm = handle.to_ascii_lowercase();
+        self.expanded_members.remove(&norm);
+        let keys = self.member_panel_keys();
+        let member_key = format!("member:{norm}");
+        self.panel_lists[FocusPanel::Members.index()].select_key(&member_key, &keys);
+        self.reset_details_scroll();
+    }
+
+    /// Ordered visible rows for `[2] Members` (collapsed member headers + expanded devices).
+    pub fn member_panel_rows(&self) -> Vec<MemberPanelRow> {
+        let mut rows = Vec::new();
+        for group in self.member_groups() {
+            let expanded = self.is_member_expanded(&group.handle);
+            let devices = if expanded {
+                group.devices.clone()
+            } else {
+                Vec::new()
+            };
+            rows.push(MemberPanelRow::Member(group));
+            for dev in devices {
+                rows.push(MemberPanelRow::Device(dev));
+            }
+        }
+        rows
+    }
+
+    /// Stable keys for `[2] Members` on the active pen.
+    pub fn member_panel_keys(&self) -> Vec<String> {
+        self.member_panel_rows()
+            .iter()
+            .map(MemberPanelRow::key)
+            .collect()
     }
 
     /// Stable keys for `[3] Shares` on the active pen.
@@ -1526,7 +1648,7 @@ impl TuiState {
     pub fn keys_for_panel(&self, panel: FocusPanel) -> Vec<String> {
         match panel {
             FocusPanel::Pens => self.pen_keys(),
-            FocusPanel::Devices => self.device_keys(),
+            FocusPanel::Members => self.member_panel_keys(),
             FocusPanel::Shares => self.share_keys(),
             FocusPanel::DoorsRequests => self.door_panel_keys(),
         }
@@ -1536,8 +1658,8 @@ impl TuiState {
     pub fn sync_all_panel_selections(&mut self) {
         let pk = self.pen_keys();
         self.panel_lists[FocusPanel::Pens.index()].sync_keys(&pk);
-        let dk = self.device_keys();
-        self.panel_lists[FocusPanel::Devices.index()].sync_keys(&dk);
+        let mk = self.member_panel_keys();
+        self.panel_lists[FocusPanel::Members.index()].sync_keys(&mk);
         let sk = self.share_keys();
         self.panel_lists[FocusPanel::Shares.index()].sync_keys(&sk);
         let rk = self.door_panel_keys();
@@ -1560,9 +1682,11 @@ impl TuiState {
         }
     }
 
-    /// Resets Devices/Shares/Doors cursors and Details/Messages scroll when switching pens.
+    /// Resets Members/Shares/Doors cursors, expanded members, and Details/Messages scroll when
+    /// switching pens.
     pub fn reset_child_panels(&mut self) {
-        self.panel_lists[FocusPanel::Devices.index()].reset();
+        self.expanded_members.clear();
+        self.panel_lists[FocusPanel::Members.index()].reset();
         self.panel_lists[FocusPanel::Shares.index()].reset();
         self.panel_lists[FocusPanel::DoorsRequests.index()].reset();
         self.right_scroll[RightTab::Details.index()] = 0;
@@ -1621,13 +1745,23 @@ impl TuiState {
         true
     }
 
-    /// Returns the currently highlighted device in `[2] Devices` (fail-closed if stale).
-    pub fn selected_device(&self) -> Result<Option<&AdminMemberView>, StaleSelection> {
-        let keys = self.device_keys();
-        let Some(idx) = self.panel_state(FocusPanel::Devices).resolve_index(&keys)? else {
+    /// Returns the currently highlighted row in `[2] Members` (fail-closed if stale).
+    pub fn selected_member_row(&self) -> Result<Option<MemberPanelRow>, StaleSelection> {
+        let rows = self.member_panel_rows();
+        let keys: Vec<String> = rows.iter().map(MemberPanelRow::key).collect();
+        let Some(idx) = self.panel_state(FocusPanel::Members).resolve_index(&keys)? else {
             return Ok(None);
         };
-        Ok(self.active_pen_view().and_then(|p| p.members.get(idx)))
+        Ok(rows.into_iter().nth(idx))
+    }
+
+    /// Returns the currently highlighted device in `[2] Members` if a child device row is selected
+    /// (returns `Ok(None)` on a member header row or empty list, fail-closed if stale).
+    pub fn selected_device(&self) -> Result<Option<AdminMemberView>, StaleSelection> {
+        match self.selected_member_row()? {
+            Some(MemberPanelRow::Device(dev)) => Ok(Some(dev)),
+            _ => Ok(None),
+        }
     }
 
     /// Returns the currently highlighted share in `[3] Shares` (fail-closed if stale).

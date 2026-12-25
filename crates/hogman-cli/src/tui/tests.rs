@@ -503,10 +503,15 @@ fn render_strips_ansi_bombs_from_all_untrusted_fields_and_escapes_zwsp() {
         pinned: false,
     });
     state.push_log(LogLevel::Info, bomb);
+    state.expand_member(bomb);
+    let member_keys = state.member_panel_keys();
+    state
+        .panel_state_mut(FocusPanel::Members)
+        .select_index(0, &member_keys);
 
     for (focus, tab) in [
         (FocusPanel::Pens, RightTab::Details),
-        (FocusPanel::Devices, RightTab::Details),
+        (FocusPanel::Members, RightTab::Details),
         (FocusPanel::Shares, RightTab::Details),
         (FocusPanel::Pens, RightTab::Messages),
         (FocusPanel::Pens, RightTab::Activity),
@@ -524,10 +529,10 @@ fn render_strips_ansi_bombs_from_all_untrusted_fields_and_escapes_zwsp() {
             );
         }
         assert!(rendered.contains("SAFE"));
-        if focus == FocusPanel::Devices && tab == RightTab::Details {
+        if focus == FocusPanel::Members && tab == RightTab::Details {
             assert!(
                 rendered.contains("laptop\\u{200b}"),
-                "expected escaped U+200B in device view:\n{rendered}"
+                "expected escaped U+200B in member/device view:\n{rendered}"
             );
         }
     }
@@ -593,7 +598,7 @@ fn render_all_sizes_and_tiny_fallback_without_panic() {
     let text120 = buffer_text(&term120);
     assert!(text120.contains("Doors & Requests"));
     assert!(text120.contains("[1] Pens"));
-    assert!(text120.contains("[2] Devices"));
+    assert!(text120.contains("[2] Members"));
     assert!(text120.contains("[3] Shares"));
     assert!(text120.contains("Details"));
     assert!(text120.contains("Messages"));
@@ -859,7 +864,7 @@ fn keymap_navigation_focus_tabs_scrolling_and_k_is_never_kick() {
     // 1..4 & Tab/BackTab focus panels; focusing [4] triggers passive RefreshApprovals.
     assert_eq!(state.focus, FocusPanel::Pens);
     assert_eq!(press(&mut state, KeyCode::Char('2'), now), KeyAction::None);
-    assert_eq!(state.focus, FocusPanel::Devices);
+    assert_eq!(state.focus, FocusPanel::Members);
     assert_eq!(press(&mut state, KeyCode::Tab, now), KeyAction::None);
     assert_eq!(state.focus, FocusPanel::Shares);
     assert_eq!(
@@ -873,12 +878,12 @@ fn keymap_navigation_focus_tabs_scrolling_and_k_is_never_kick() {
     assert_eq!(press(&mut state, KeyCode::BackTab, now), KeyAction::None);
     assert_eq!(state.focus, FocusPanel::Shares);
 
-    // In [2] Devices: `j` moves down, `k` strictly moves UP and NEVER opens KickDevice!
+    // In [2] Members: `j` moves down, `k` strictly moves UP and NEVER opens KickDevice!
     let _ = press(&mut state, KeyCode::Char('2'), now);
     let _ = press(&mut state, KeyCode::Char('j'), now);
-    assert_eq!(state.panel_state(FocusPanel::Devices).selected_index, 1);
+    assert_eq!(state.panel_state(FocusPanel::Members).selected_index, 1);
     let _ = press(&mut state, KeyCode::Char('k'), now);
-    assert_eq!(state.panel_state(FocusPanel::Devices).selected_index, 0);
+    assert_eq!(state.panel_state(FocusPanel::Members).selected_index, 0);
     assert!(state.modal.is_none(), "k must NEVER trigger KickDevice");
 
     // `[` / `]` switch right tabs and clear unread badges.
@@ -977,8 +982,11 @@ fn copy_y_allowlist_for_all_panels_and_live_door_band() {
     state.focus = FocusPanel::Pens;
     assert_eq!(resolve_copy_payload(&state).unwrap().0, "homepen");
 
-    // [2] Devices -> Key ID fingerprint
-    state.focus = FocusPanel::Devices;
+    // [2] Members -> @handle on member row, Key ID fingerprint on expanded device row
+    state.focus = FocusPanel::Members;
+    assert_eq!(resolve_copy_payload(&state).unwrap().0, "@alice");
+    let _ = press(&mut state, KeyCode::Enter, now); // expand @alice
+    let _ = press(&mut state, KeyCode::Char('j'), now); // select laptop
     assert_eq!(
         resolve_copy_payload(&state).unwrap().0,
         "AAAA-AAAA-AAAA-AAAA"
@@ -1051,9 +1059,15 @@ fn copy_y_allowlist_for_all_panels_and_live_door_band() {
 fn confirmation_debounce_repeat_rejection_and_exact_tokens() {
     let t0 = Instant::now();
     let mut state = sample_populated_state();
-    state.focus = FocusPanel::Devices;
+    state.focus = FocusPanel::Members;
 
-    // 1. Self-kick of active owner device is strictly blocked!
+    // 0. Pressing `x` on a collapsed member row expands it safely without opening KickDevice!
+    let _ = press(&mut state, KeyCode::Char('x'), t0);
+    assert!(state.modal.is_none());
+    assert!(state.is_member_expanded("alice"));
+
+    // 1. Self-kick of active owner device (`alice / laptop`, index 1) is strictly blocked!
+    let _ = press(&mut state, KeyCode::Char('j'), t0);
     let _ = press(&mut state, KeyCode::Char('x'), t0);
     assert!(state.modal.is_none());
     assert!(state.log_lines.iter().any(|l| {
@@ -1061,7 +1075,7 @@ fn confirmation_debounce_repeat_rejection_and_exact_tokens() {
             .contains("Cannot kick this active owner device — use hogman recover")
     }));
 
-    // 2. Secondary owner-handle device (`owner-ipad`, index 1) requires exact case-sensitive `KICK`!
+    // 2. Secondary owner-handle device (`owner-ipad`, index 2) requires exact case-sensitive `KICK`!
     let _ = press(&mut state, KeyCode::Char('j'), t0);
     let _ = press(&mut state, KeyCode::Char('x'), t0);
     assert!(matches!(
@@ -1126,8 +1140,10 @@ fn confirmation_debounce_repeat_rejection_and_exact_tokens() {
         }
     );
 
-    // 3. Server `[SRV]` (`bob / nas-box`, index 2) ALSO requires exact `KICK`!
-    let _ = press(&mut state, KeyCode::Char('j'), t0);
+    // 3. Hosting `[HOST]` device (`bob / nas-box`) ALSO requires exact `KICK`!
+    let _ = press(&mut state, KeyCode::Char('j'), t0); // @bob member row
+    let _ = press(&mut state, KeyCode::Enter, t0); // expand @bob
+    let _ = press(&mut state, KeyCode::Char('j'), t0); // nas-box
     let _ = press(&mut state, KeyCode::Char('x'), t0);
     assert!(matches!(
         state.modal,
@@ -1151,8 +1167,10 @@ fn confirmation_debounce_repeat_rejection_and_exact_tokens() {
     );
     state.close_modal();
 
-    // 4. Personal non-owner device (`carol / carol-phone`, index 3) accepts `y`, `yes`, or `KICK`!
-    let _ = press(&mut state, KeyCode::Char('j'), t0);
+    // 4. Non-host, non-owner device (`carol / carol-phone`) accepts `y`, `yes`, or `KICK`!
+    let _ = press(&mut state, KeyCode::Char('j'), t0); // @carol member row
+    let _ = press(&mut state, KeyCode::Enter, t0); // expand @carol
+    let _ = press(&mut state, KeyCode::Char('j'), t0); // carol-phone
     let _ = press(&mut state, KeyCode::Char('x'), t0);
     assert!(matches!(
         state.modal,
@@ -1415,7 +1433,7 @@ fn mutation_guards_block_frozen_quarantined_pending_delete_and_pending_but_allow
         for (panel, key) in [
             (FocusPanel::Pens, KeyCode::Char('o')),
             (FocusPanel::DoorsRequests, KeyCode::Char('a')),
-            (FocusPanel::Devices, KeyCode::Char('x')),
+            (FocusPanel::Members, KeyCode::Char('x')),
             (FocusPanel::Shares, KeyCode::Char('n')),
             (FocusPanel::Pens, KeyCode::Char('m')),
             (FocusPanel::Pens, KeyCode::Char('s')),
@@ -1818,11 +1836,10 @@ fn messages_tab_renders_shouts_dms_and_metadata_only_secrets_and_agents() {
     assert!(rendered.contains("[AGENT cafebabe]"));
     assert!(rendered.contains("never rendered raw"));
 
-    // Compose modal: `m` from [2] Devices pre-fills selected `@handle`; Ctrl-T toggles DM/Shout;
+    // Compose modal: `m` from [2] Members pre-fills selected `@handle`; Ctrl-T toggles DM/Shout;
     // Ctrl-P toggles `--pin` ONLY for owners!
-    state.focus = FocusPanel::Devices;
-    let _ = press(&mut state, KeyCode::Char('j'), now); // owner-ipad
-    let _ = press(&mut state, KeyCode::Char('j'), now); // bob
+    state.focus = FocusPanel::Members;
+    let _ = press(&mut state, KeyCode::Char('j'), now); // @bob (collapsed member row)
     let _ = press(&mut state, KeyCode::Char('m'), now);
     assert!(matches!(
         state.modal,
@@ -3980,7 +3997,7 @@ fn p2_4_wide_cjk_handles_never_clip_right_aligned_badges() {
     state
         .queued_door_knocks
         .push_back(sample_knock("k1", "111-222", false));
-    state.focus = FocusPanel::Devices;
+    state.focus = FocusPanel::Members;
     state.sync_all_panel_selections();
 
     let term = render_to_terminal(80, 24, &state, &theme);
@@ -3990,11 +4007,11 @@ fn p2_4_wide_cjk_handles_never_clip_right_aligned_badges() {
         "wide CJK pen slug clipped top-bar badges: {:?}",
         rows[0]
     );
-    // In Ratatui's cell buffer, each 2-col wide glyph occupies 2 cells (glyph + trailing space),
-    // so `@太郎` spans 5 columns (`@`, `太`, ` `, `郎`, ` `) flush against the right panel border `┃`.
+    // Wide CJK member handle row keeps right-aligned device count `(1)` flush against border `┃`!
     assert!(
-        rows.iter().any(|r| r.contains("@太 郎 ┃")),
-        "wide CJK device name clipped right-aligned @handle badge:\n{}",
+        rows.iter()
+            .any(|r| r.contains("@太 郎") && r.contains("(1)┃")),
+        "wide CJK member row clipped right-aligned device count:\n{}",
         rows.join("\n")
     );
 }
@@ -5666,7 +5683,9 @@ fn kv_line_hanging_indent_details_polish_and_arrow_tab_navigation() {
     assert!(details_pen.contains("seq 12 · owner epoch 1 · GMK epoch 2"));
     assert!(details_pen.contains("←/→:tabs"));
 
-    state.focus = FocusPanel::Devices;
+    state.focus = FocusPanel::Members;
+    let _ = press(&mut state, KeyCode::Enter, now); // expand @alice
+    let _ = press(&mut state, KeyCode::Char('j'), now); // select laptop
     let details_dev = buffer_text(&render_to_terminal(120, 32, &state, &theme));
     assert!(details_dev.contains("aaaaaaaa…aaaaaaaa"));
     assert!(!details_dev.contains(&"aa".repeat(32)));
@@ -5684,7 +5703,7 @@ fn kv_line_hanging_indent_details_polish_and_arrow_tab_navigation() {
     assert!(!details_req.contains("D-109"));
 
     // 5. Inactive panel selection highlight spans full row cleanly (amber bg + NO_COLOR underline).
-    state.focus = FocusPanel::Devices;
+    state.focus = FocusPanel::Members;
     let term_amber = render_to_terminal(120, 32, &state, &theme);
     let rows_amber = buffer_rows(&term_amber);
     let pen_row_y = rows_amber
@@ -5777,4 +5796,73 @@ fn kv_line_hanging_indent_details_polish_and_arrow_tab_navigation() {
             ..
         })
     ));
+}
+
+#[test]
+fn members_panel_grouped_dropdown_badges_and_actions() {
+    let now = Instant::now();
+    let theme = Theme::amber();
+    let mut state = sample_populated_state();
+    state.focus = FocusPanel::Members;
+
+    // Default state: grouped by member, collapsed by default, zero [DEV] or [SRV] tags!
+    let collapsed_text = buffer_text(&render_to_terminal(120, 32, &state, &theme));
+    assert!(collapsed_text.contains("[2] Members"));
+    assert!(collapsed_text.contains("▸ @alice"));
+    assert!(collapsed_text.contains("(2)"));
+    assert!(collapsed_text.contains("▸ @bob"));
+    assert!(collapsed_text.contains("▸ @carol"));
+    assert!(!collapsed_text.contains("[DEV]"));
+    assert!(!collapsed_text.contains("[SRV]"));
+    assert!(collapsed_text.contains("Member · @alice · OWNER · YOU"));
+    assert_eq!(state.member_panel_rows().len(), 3);
+
+    // Expanding @alice via Enter shows indented devices with [HOST] only on hosting devices.
+    let _ = press(&mut state, KeyCode::Enter, now);
+    assert!(state.is_member_expanded("alice"));
+    assert_eq!(state.member_panel_rows().len(), 5);
+    let expanded_rows = buffer_rows(&render_to_terminal(120, 32, &state, &theme));
+    assert!(
+        expanded_rows.iter().any(|r| r.contains("▾ @alice")),
+        "expected expanded @alice caret:\n{}",
+        expanded_rows.join("\n")
+    );
+    assert!(
+        expanded_rows
+            .iter()
+            .any(|r| r.contains("laptop*") && r.contains("[HOST]")),
+        "expected hosting device laptop* with [HOST]:\n{}",
+        expanded_rows.join("\n")
+    );
+    assert!(
+        expanded_rows
+            .iter()
+            .any(|r| r.contains("owner-ipad") && !r.contains("[HOST]") && !r.contains("[DEV]")),
+        "expected non-host device owner-ipad without [HOST]/[DEV]:\n{}",
+        expanded_rows.join("\n")
+    );
+
+    // Selecting child device `owner-ipad` shows Device Inspector, and Space collapses back to @alice.
+    let _ = press(&mut state, KeyCode::Char('j'), now); // laptop*
+    let _ = press(&mut state, KeyCode::Char('j'), now); // owner-ipad
+    let dev_details = buffer_text(&render_to_terminal(120, 32, &state, &theme));
+    assert!(dev_details.contains("Device Inspector · @alice / owner-ipad"));
+    assert!(dev_details.contains("device"));
+    assert!(!dev_details.contains("[DEV]"));
+
+    let _ = press(&mut state, KeyCode::Char(' '), now);
+    assert!(!state.is_member_expanded("alice"));
+    assert_eq!(
+        state
+            .panel_state(FocusPanel::Members)
+            .selected_key
+            .as_deref(),
+        Some("member:alice")
+    );
+
+    // Space also toggles expansion on a member row; switching pens resets expanded state.
+    let _ = press(&mut state, KeyCode::Char(' '), now);
+    assert!(state.is_member_expanded("alice"));
+    state.reset_child_panels();
+    assert!(!state.is_member_expanded("alice"));
 }

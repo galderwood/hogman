@@ -20,10 +20,12 @@ use crate::service::{ServiceKind, ServicePlatform, ServiceStatus};
 
 use super::app::{
     AttachDoorOutcome, BgApplyOutcome, BgTaskResult, DoorController, DoorEvent, DoorFuture,
-    DoorKnockDecision, DoorKnockResolution, KeyAction, PassiveApprovalsResult, apply_action_report,
-    apply_bg_task_result, apply_passive_approvals_result, apply_snapshot_if_current,
-    check_tui_panicked, drain_door_events_at, handle_key_event_at, handle_paste_event,
-    push_tracing_line, resolve_copy_payload,
+    DoorKnockDecision, DoorKnockResolution, KeyAction, PassiveApprovalsResult,
+    RAPID_BURST_COOLDOWN, RAPID_BURST_ENTER_GAP, RAPID_BURST_KEY_GAP, RapidBurstPasteGuard,
+    apply_action_report, apply_bg_task_result, apply_passive_approvals_result,
+    apply_snapshot_if_current, check_tui_panicked, drain_door_events_at, handle_key_event_at,
+    handle_key_event_with_burst_guard_at, handle_paste_event, push_tracing_line,
+    resolve_copy_payload, stop_input_reader_and_restore,
 };
 use super::commands::{
     ActionReport, CommandContext, ModalConfirmDecision, check_pen_mutable,
@@ -5868,4 +5870,257 @@ fn members_panel_grouped_dropdown_badges_and_actions() {
     assert!(state.is_member_expanded("alice"));
     state.reset_child_panels();
     assert!(!state.is_member_expanded("alice"));
+}
+
+#[test]
+fn cc04_shutdown_drops_ev_rx_and_restores_before_joining_full_channel_reader() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::mpsc;
+
+    // 1. Fill a 64-slot channel completely and park a reader thread inside `blocking_send(65)`.
+    let (ev_tx, ev_rx) = mpsc::channel::<u8>(64);
+    for i in 0..64u8 {
+        ev_tx.try_send(i).expect("fill 64-item channel");
+    }
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let reader_entered_send = Arc::new(AtomicBool::new(false));
+    let restore_called = Arc::new(AtomicBool::new(false));
+    let restore_called_for_reader = Arc::clone(&restore_called);
+    let entered_for_reader = Arc::clone(&reader_entered_send);
+
+    let reader_handle = std::thread::spawn(move || {
+        entered_for_reader.store(true, Ordering::Release);
+        // Blocks until `ev_rx` is dropped; MUST return `Err` without deadlocking shutdown.
+        let res = ev_tx.blocking_send(65);
+        assert!(
+            res.is_err(),
+            "blocking_send must fail once ev_rx is dropped"
+        );
+        // Wait briefly for `restore_terminal` so we also prove restore runs BEFORE join() blocks.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !restore_called_for_reader.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            restore_called_for_reader.load(Ordering::Acquire),
+            "terminal restore must execute before reader_handle.join() waits on reader exit"
+        );
+    });
+
+    let wait_start = Instant::now();
+    while !reader_entered_send.load(Ordering::Acquire) {
+        assert!(
+            wait_start.elapsed() < Duration::from_secs(2),
+            "reader thread failed to start"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // Give the reader thread a moment to block inside `blocking_send`.
+    std::thread::sleep(Duration::from_millis(10));
+
+    let started = Instant::now();
+    stop_input_reader_and_restore(&stop_flag, ev_rx, reader_handle, || {
+        restore_called.store(true, Ordering::Release);
+    });
+    assert!(stop_flag.load(Ordering::Relaxed));
+    assert!(restore_called.load(Ordering::Acquire));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "shutdown must not deadlock on a full 64-item event channel"
+    );
+}
+
+#[test]
+fn t404_windows_rapid_burst_paste_guard_blocks_confirm_bypass_and_allows_human_typing() {
+    let t0 = Instant::now();
+    let mut state = sample_populated_state();
+    let mut guard = RapidBurstPasteGuard::default();
+
+    let open_kick = |state: &mut TuiState, at: Instant| {
+        state.open_modal_at(
+            ModalState::KickDevice {
+                pen_slug: "homepen".to_owned(),
+                handle: "carol".to_owned(),
+                device_name: "carol-phone".to_owned(),
+                device_pubkey_hex: "dd".repeat(32),
+                fingerprint: "DDDD-DDDD-DDDD-DDDD".to_owned(),
+                is_host: false,
+                is_owner_handle: false,
+                require_exact_kick: false,
+                input: ModalInput::default(),
+                error: None,
+            },
+            at,
+        );
+    };
+
+    // 1. After 500ms debounce expires, a rapid 2-key `"y\n"` clipboard paste MUST be blocked
+    //    and clear the pasted character so confirmation cannot be bypassed!
+    open_kick(&mut state, t0);
+    let t_paste = t0 + CONFIRM_ENTER_DEBOUNCE + Duration::from_millis(100);
+    assert_eq!(
+        handle_key_event_with_burst_guard_at(
+            &mut state,
+            &mut guard,
+            KeyCode::Char('y'),
+            KeyModifiers::NONE,
+            KeyEventKind::Press,
+            t_paste,
+        ),
+        KeyAction::None
+    );
+    assert_eq!(
+        handle_key_event_with_burst_guard_at(
+            &mut state,
+            &mut guard,
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            KeyEventKind::Press,
+            t_paste + Duration::from_millis(2),
+        ),
+        KeyAction::None,
+        "rapid pasted Enter after 'y' must be blocked"
+    );
+    assert!(state.modal.is_some());
+    if let Some(ModalState::KickDevice {
+        ref input,
+        ref error,
+        ..
+    }) = state.modal
+    {
+        assert!(
+            input.text.is_empty(),
+            "burst guard must wipe pasted input: {:?}",
+            input.text
+        );
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|e| e.contains("Paste disabled during confirmation")),
+            "expected N3 confirmation paste error, got {error:?}"
+        );
+    }
+
+    // 2. Multi-character rapid paste `"KICK\n"` (1ms spacing) after cooldown expires MUST be
+    //    blocked, wipe input, drop trailing chars/Enter, and log only once for the burst.
+    let warn_count_before = state
+        .log_lines
+        .iter()
+        .filter(|l| l.text.contains("Paste disabled during confirmation"))
+        .count();
+    let t_burst = t_paste + RAPID_BURST_COOLDOWN + Duration::from_millis(50);
+    for (idx, code) in [
+        KeyCode::Char('K'),
+        KeyCode::Char('I'),
+        KeyCode::Char('C'),
+        KeyCode::Char('K'),
+        KeyCode::Enter,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let act = handle_key_event_with_burst_guard_at(
+            &mut state,
+            &mut guard,
+            code,
+            KeyModifiers::NONE,
+            KeyEventKind::Press,
+            t_burst + Duration::from_millis(idx as u64),
+        );
+        assert_eq!(act, KeyAction::None);
+    }
+    assert!(state.modal.is_some());
+    if let Some(ModalState::KickDevice { ref input, .. }) = state.modal {
+        assert!(
+            input.text.is_empty(),
+            "multi-char rapid paste must wipe confirmation input"
+        );
+    }
+    let warn_count_after = state
+        .log_lines
+        .iter()
+        .filter(|l| l.text.contains("Paste disabled during confirmation"))
+        .count();
+    assert!(
+        warn_count_after <= warn_count_before + 1,
+        "burst must not spam Activity log per character"
+    );
+
+    // 3. Deliberate human typing after cooldown succeeds cleanly (even with KeyEventKind::Release
+    //    events interleaved, as Windows crossterm emits on every keystroke).
+    let t_human = t_burst + RAPID_BURST_COOLDOWN + Duration::from_millis(100);
+    let step = RAPID_BURST_KEY_GAP + Duration::from_millis(40);
+    for (idx, ch) in "KICK".chars().enumerate() {
+        let press_at = t_human + step * (idx as u32);
+        assert_eq!(
+            handle_key_event_with_burst_guard_at(
+                &mut state,
+                &mut guard,
+                KeyCode::Char(ch),
+                KeyModifiers::NONE,
+                KeyEventKind::Press,
+                press_at,
+            ),
+            KeyAction::None
+        );
+        // Interleaved Windows Release event 5ms later must NOT perturb burst timing!
+        assert_eq!(
+            handle_key_event_with_burst_guard_at(
+                &mut state,
+                &mut guard,
+                KeyCode::Char(ch),
+                KeyModifiers::NONE,
+                KeyEventKind::Release,
+                press_at + Duration::from_millis(5),
+            ),
+            KeyAction::None
+        );
+    }
+    let enter_at = t_human + step * 4 + RAPID_BURST_ENTER_GAP + Duration::from_millis(40);
+    assert_eq!(
+        handle_key_event_with_burst_guard_at(
+            &mut state,
+            &mut guard,
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            KeyEventKind::Press,
+            enter_at,
+        ),
+        KeyAction::KickDevice {
+            pen_slug: "homepen".to_owned(),
+            device_pubkey_hex: "dd".repeat(32),
+            target_summary: "@carol / carol-phone".to_owned(),
+        }
+    );
+
+    // 4. Esc always closes a confirmation modal cleanly even during an active burst cooldown.
+    open_kick(&mut state, enter_at + Duration::from_millis(100));
+    let t_esc = enter_at + Duration::from_millis(700);
+    let _ = handle_key_event_with_burst_guard_at(
+        &mut state,
+        &mut guard,
+        KeyCode::Char('y'),
+        KeyModifiers::NONE,
+        KeyEventKind::Press,
+        t_esc,
+    );
+    let _ = handle_key_event_with_burst_guard_at(
+        &mut state,
+        &mut guard,
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+        KeyEventKind::Press,
+        t_esc + Duration::from_millis(1),
+    );
+    assert!(state.modal.is_some());
+    let _ = handle_key_event_with_burst_guard_at(
+        &mut state,
+        &mut guard,
+        KeyCode::Esc,
+        KeyModifiers::NONE,
+        KeyEventKind::Press,
+        t_esc + Duration::from_millis(2),
+    );
+    assert!(state.modal.is_none());
 }

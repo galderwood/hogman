@@ -292,7 +292,7 @@ async fn send_revocation_ack_to_registry(
         "{}{ack_path}",
         config.registry_url.as_str().trim_end_matches('/')
     );
-    let req = attach_registry_auth_headers(
+    let req = match attach_registry_auth_headers(
         http_client
             .put(&ack_url)
             .header(http::header::CONTENT_TYPE, "application/cbor"),
@@ -301,7 +301,13 @@ async fn send_revocation_ack_to_registry(
         "PUT",
         &ack_path,
         &ack_cbor,
-    );
+    ) {
+        Ok(req) => req,
+        Err(err) => {
+            warn!(%err, "refusing to send registry revocation-ack after CSPRNG nonce failure");
+            return;
+        }
+    };
     let _ = req.body(ack_cbor).send().await;
 }
 
@@ -326,7 +332,7 @@ pub(super) async fn fetch_checkpoint_blob_with_sk(
         "GET",
         &path_and_query,
         &[],
-    );
+    )?;
     let resp = req.send().await.map_err(|err| {
         HostdError::Upstream(format!(
             "failed fetching checkpoint blob from registry: {err}"
@@ -678,7 +684,7 @@ pub fn spawn_registry_watch_loop_with_freshness(
 
             debug!(url = %watch_url, since_seq, "connecting to hogman-registry SSE watch stream");
 
-            let req = attach_registry_auth_headers(
+            let req = match attach_registry_auth_headers(
                 http_client
                     .get(&watch_url)
                     .header(http::header::ACCEPT, "text/event-stream"),
@@ -687,72 +693,54 @@ pub fn spawn_registry_watch_loop_with_freshness(
                 "GET",
                 &watch_path_and_query,
                 &[],
-            );
-            let resp_fut = req.send();
-            tokio::pin!(resp_fut);
-            let resp = loop {
-                let check_delay = freshness.next_check_delay();
-                tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return,
-                    _ = self_revoked.cancelled() => return,
-                    _ = tokio::time::sleep(check_delay) => {
-                        freshness.check_and_warn();
-                    }
-                    r = &mut resp_fut => break r,
+            ) {
+                Ok(req) => Some(req),
+                Err(err) => {
+                    warn!(
+                        %err,
+                        "refusing to connect registry watch stream after CSPRNG nonce failure"
+                    );
+                    freshness.record_disconnect("CSPRNG nonce failure");
+                    None
                 }
             };
 
-            match resp {
-                Ok(mut r) if r.status().is_success() => {
-                    backoff = min_backoff;
-                    freshness.record_connected();
-                    let mut parser = SseStreamParser::new(MAX_LOG_PUSH_FRAME_BYTES);
+            if let Some(req) = req {
+                let resp_fut = req.send();
+                tokio::pin!(resp_fut);
+                let resp = loop {
+                    let check_delay = freshness.next_check_delay();
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return,
+                        _ = self_revoked.cancelled() => return,
+                        _ = tokio::time::sleep(check_delay) => {
+                            freshness.check_and_warn();
+                        }
+                        r = &mut resp_fut => break r,
+                    }
+                };
 
-                    loop {
-                        let check_delay = freshness.next_check_delay();
-                        let next_chunk = tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => return,
-                            _ = self_revoked.cancelled() => return,
-                            _ = tokio::time::sleep(check_delay) => {
-                                freshness.check_and_warn();
-                                continue;
-                            }
-                            c = r.chunk() => c,
-                        };
-                        match next_chunk {
-                            Ok(Some(bytes)) => match parser.push_bytes(&bytes) {
-                                Ok(messages) => {
-                                    if parser.take_keepalive_count() > 0 {
-                                        freshness.record_sync();
-                                    }
-                                    for msg in messages {
-                                        if handle_sse_message(
-                                            &acl,
-                                            &config,
-                                            &http_client,
-                                            &group_hex,
-                                            &authority,
-                                            msg,
-                                        )
-                                        .await
-                                        {
-                                            freshness.record_sync();
-                                        }
-                                    }
+                match resp {
+                    Ok(mut r) if r.status().is_success() => {
+                        backoff = min_backoff;
+                        freshness.record_connected();
+                        let mut parser = SseStreamParser::new(MAX_LOG_PUSH_FRAME_BYTES);
+
+                        loop {
+                            let check_delay = freshness.next_check_delay();
+                            let next_chunk = tokio::select! {
+                                biased;
+                                _ = cancel.cancelled() => return,
+                                _ = self_revoked.cancelled() => return,
+                                _ = tokio::time::sleep(check_delay) => {
+                                    freshness.check_and_warn();
+                                    continue;
                                 }
-                                Err(err) => {
-                                    warn!(
-                                        %err,
-                                        "registry watch SSE frame failed validation (e.g. > 4 MiB); closing stream fail-closed and reconnecting"
-                                    );
-                                    freshness.record_disconnect("SSE frame validation failed");
-                                    break;
-                                }
-                            },
-                            Ok(None) => {
-                                match parser.finish() {
+                                c = r.chunk() => c,
+                            };
+                            match next_chunk {
+                                Ok(Some(bytes)) => match parser.push_bytes(&bytes) {
                                     Ok(messages) => {
                                         if parser.take_keepalive_count() > 0 {
                                             freshness.record_sync();
@@ -773,34 +761,65 @@ pub fn spawn_registry_watch_loop_with_freshness(
                                         }
                                     }
                                     Err(err) => {
-                                        warn!(%err, "registry watch trailing SSE frame failed validation");
+                                        warn!(
+                                            %err,
+                                            "registry watch SSE frame failed validation (e.g. > 4 MiB); closing stream fail-closed and reconnecting"
+                                        );
+                                        freshness.record_disconnect("SSE frame validation failed");
+                                        break;
                                     }
+                                },
+                                Ok(None) => {
+                                    match parser.finish() {
+                                        Ok(messages) => {
+                                            if parser.take_keepalive_count() > 0 {
+                                                freshness.record_sync();
+                                            }
+                                            for msg in messages {
+                                                if handle_sse_message(
+                                                    &acl,
+                                                    &config,
+                                                    &http_client,
+                                                    &group_hex,
+                                                    &authority,
+                                                    msg,
+                                                )
+                                                .await
+                                                {
+                                                    freshness.record_sync();
+                                                }
+                                            }
+                                        }
+                                        Err(err) => {
+                                            warn!(%err, "registry watch trailing SSE frame failed validation");
+                                        }
+                                    }
+                                    freshness.record_disconnect("SSE stream closed (EOF)");
+                                    break;
                                 }
-                                freshness.record_disconnect("SSE stream closed (EOF)");
-                                break;
-                            }
-                            Err(err) => {
-                                warn!(%err, "registry watch stream read error; will reconnect");
-                                freshness.record_disconnect("SSE stream read error");
-                                break;
+                                Err(err) => {
+                                    warn!(%err, "registry watch stream read error; will reconnect");
+                                    freshness.record_disconnect("SSE stream read error");
+                                    break;
+                                }
                             }
                         }
                     }
-                }
-                Ok(r) => {
-                    let status = r.status();
-                    warn!(
-                        %status,
-                        "registry watch stream returned non-2xx; continuing local-first service"
-                    );
-                    freshness.record_disconnect(&format!("HTTP {status}"));
-                }
-                Err(err) => {
-                    warn!(
-                        %err,
-                        "registry watch stream unreachable; continuing local-first service (zero cloud kill-switch)"
-                    );
-                    freshness.record_disconnect("registry unreachable");
+                    Ok(r) => {
+                        let status = r.status();
+                        warn!(
+                            %status,
+                            "registry watch stream returned non-2xx; continuing local-first service"
+                        );
+                        freshness.record_disconnect(&format!("HTTP {status}"));
+                    }
+                    Err(err) => {
+                        warn!(
+                            %err,
+                            "registry watch stream unreachable; continuing local-first service (zero cloud kill-switch)"
+                        );
+                        freshness.record_disconnect("registry unreachable");
+                    }
                 }
             }
 

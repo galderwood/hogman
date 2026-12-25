@@ -1966,14 +1966,6 @@ fn resolve_initial_active_pen(requested: Option<String>, snapshot: &TuiSnapshot)
     snapshot.dashboard.pens.first().map(|p| p.pen_slug.clone())
 }
 
-fn daemon_socket_path(state_dir: &Path, config: &HogmanConfig) -> PathBuf {
-    config
-        .socket
-        .as_deref()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| state_dir.join("daemon.sock"))
-}
-
 fn check_daemon_socket_status(socket_path: &Path) -> (bool, Option<String>) {
     #[cfg(unix)]
     {
@@ -2022,7 +2014,7 @@ pub async fn load_tui_snapshot(
     using_default_state_dir: bool,
     config: &HogmanConfig,
 ) -> TuiSnapshot {
-    let sock_path = daemon_socket_path(state_dir, config);
+    let sock_path = config.resolved_daemon_socket_path(state_dir);
     let mut snapshot_warnings: Vec<String> = Vec::new();
     let mut push_warning = |msg: String| {
         let clean = sanitize_single_line(&msg);

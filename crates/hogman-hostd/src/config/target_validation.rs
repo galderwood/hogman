@@ -17,7 +17,9 @@ use crate::{HostdError, Result};
 /// Validates a target IP address against [`TargetValidationPolicy`], returning the
 /// canonical unmapped [`IpAddr`].
 pub fn validate_target_ip(ip: IpAddr, policy: &TargetValidationPolicy) -> Result<IpAddr> {
-    Ok(hogman_net::target_validation::validate_target_ip(ip, policy)?)
+    Ok(hogman_net::target_validation::validate_target_ip(
+        ip, policy,
+    )?)
 }
 
 /// Checks whether `(ip, is_loopback, port)` collides with one of `hostd`'s own bound
@@ -38,18 +40,18 @@ pub fn check_forbidden_self_target(
 
 /// Strictly validates a local Web share target URL (`http://` or `https://`).
 pub fn validate_web_target(raw_url: &str, policy: &TargetValidationPolicy) -> Result<Url> {
-    Ok(hogman_net::target_validation::validate_web_target(raw_url, policy)?)
+    Ok(hogman_net::target_validation::validate_web_target(
+        raw_url, policy,
+    )?)
 }
 
 /// Strictly parses a Game share transport protocol string (`"tcp"`, `"udp"`, or `"tcp_udp"`).
 pub fn parse_game_protocol(raw: &str) -> Result<GameProtocol> {
-    match raw {
-        "tcp" => Ok(GameProtocol::Tcp),
-        "udp" => Ok(GameProtocol::Udp),
-        "tcp_udp" => Ok(GameProtocol::TcpUdp),
-        other => Err(HostdError::Config(format!(
-            "invalid game protocol {other:?}; expected one of \"tcp\", \"udp\", or \"tcp_udp\""
-        ))),
+    match hogman_dag::GameProtocol::parse_strict(raw) {
+        Ok(hogman_dag::GameProtocol::Tcp) => Ok(GameProtocol::Tcp),
+        Ok(hogman_dag::GameProtocol::Udp) => Ok(GameProtocol::Udp),
+        Ok(hogman_dag::GameProtocol::TcpUdp) => Ok(GameProtocol::TcpUdp),
+        Err(err) => Err(HostdError::Config(err.to_string())),
     }
 }
 
@@ -81,9 +83,7 @@ pub(crate) fn verify_trusted_os_compat_symlink(
     parent_dir: &Path,
     lmeta: &std::fs::Metadata,
 ) -> Result<bool> {
-    Ok(hogman_net::target_validation::verify_trusted_os_compat_symlink(
-        cur, parent_dir, lmeta,
-    )?)
+    Ok(hogman_net::target_validation::verify_trusted_os_compat_symlink(cur, parent_dir, lmeta)?)
 }
 
 pub(crate) fn validate_folder_path_policy(
@@ -132,12 +132,14 @@ pub(crate) fn validate_folder_target_with_home(
     policy: &TargetValidationPolicy,
     home_dir: Option<&Path>,
 ) -> Result<PathBuf> {
-    Ok(hogman_net::target_validation::validate_folder_target_with_home(
-        path,
-        policy,
-        home_dir,
-        open_folder_nofollow,
-    )?)
+    Ok(
+        hogman_net::target_validation::validate_folder_target_with_home(
+            path,
+            policy,
+            home_dir,
+            open_folder_nofollow,
+        )?,
+    )
 }
 
 /// Validates `path` with [`validate_folder_target`] and returns an already-opened

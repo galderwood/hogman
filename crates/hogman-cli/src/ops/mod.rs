@@ -56,6 +56,7 @@ pub use directory::{
     SetPenRelaysOutcome, add_share, list_shares, publish_directory, remove_share, rename_member,
     set_pen_relays,
 };
+pub(crate) use host_shares::extract_port_from_backend_addr;
 pub use host_shares::{
     PublishHostShareOutcome, PublishHostShareRequest, PublishShareTarget, RemoveHostShareOutcome,
     default_hostd_pid_path, default_shares_file_path, publish_host_share, remove_host_share,

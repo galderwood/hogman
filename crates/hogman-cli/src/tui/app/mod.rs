@@ -15,7 +15,9 @@ use std::time::{Duration, Instant};
 
 use anyhow::bail;
 use crossterm::cursor::Show;
-use crossterm::event::{self, DisableBracketedPaste, EnableBracketedPaste, Event};
+use crossterm::event::{self, Event};
+#[cfg(not(windows))]
+use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -38,10 +40,16 @@ use super::state::{ActiveDoorView, LogLevel, TuiSnapshot, TuiState, load_tui_sna
 use super::theme::Theme;
 use super::tracing_sink::{activate_tui_tracing_sink, deactivate_tui_tracing_sink};
 
-#[cfg(not(test))]
-use self::keys::{handle_key_event_at, handle_paste_event};
 #[cfg(test)]
-pub(crate) use self::keys::{handle_key_event_at, handle_paste_event, resolve_copy_payload};
+pub(crate) use self::keys::{
+    RAPID_BURST_COOLDOWN, RAPID_BURST_ENTER_GAP, RAPID_BURST_KEY_GAP, RapidBurstPasteGuard,
+    handle_key_event_at, handle_key_event_with_burst_guard_at, handle_paste_event,
+    resolve_copy_payload,
+};
+#[cfg(all(not(test), windows))]
+use self::keys::{RapidBurstPasteGuard, handle_key_event_with_burst_guard_at, handle_paste_event};
+#[cfg(all(not(test), not(windows)))]
+use self::keys::{handle_key_event_at, handle_paste_event};
 #[cfg(test)]
 pub(crate) use self::tasks::{
     BgApplyOutcome, BgTaskResult, PassiveApprovalsResult, apply_action_report,
@@ -339,12 +347,15 @@ fn restore_terminal_best_effort(restored: &AtomicBool) {
     }
     deactivate_tui_tracing_sink();
     let _ = disable_raw_mode();
+    #[cfg(not(windows))]
     let _ = execute!(
         io::stdout(),
         DisableBracketedPaste,
         LeaveAlternateScreen,
         Show
     );
+    #[cfg(windows)]
+    let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
 }
 
 /// RAII guard guaranteeing terminal restoration on normal exit, error return, and panic.
@@ -376,7 +387,11 @@ impl TerminalGuard {
             return Err(err.into());
         }
         let mut stdout = io::stdout();
-        if let Err(err) = execute!(stdout, EnterAlternateScreen, EnableBracketedPaste) {
+        #[cfg(not(windows))]
+        let enter_res = execute!(stdout, EnterAlternateScreen, EnableBracketedPaste);
+        #[cfg(windows)]
+        let enter_res = execute!(stdout, EnterAlternateScreen);
+        if let Err(err) = enter_res {
             restore_terminal_best_effort(&restored);
             return Err(err.into());
         }
@@ -448,6 +463,20 @@ fn draw_frame_with_osc8(
     Ok(out)
 }
 
+/// Signals the input reader thread to stop, closes `ev_rx` so a full channel can never
+/// deadlock `blocking_send`, restores the terminal immediately (`N2`), and then joins the reader.
+pub(crate) fn stop_input_reader_and_restore<T: Send + 'static>(
+    stop_flag: &AtomicBool,
+    ev_rx: mpsc::Receiver<T>,
+    reader_handle: std::thread::JoinHandle<()>,
+    restore_terminal: impl FnOnce(),
+) {
+    stop_flag.store(true, Ordering::Relaxed);
+    drop(ev_rx);
+    restore_terminal();
+    let _ = reader_handle.join();
+}
+
 /// Starts `hogman vt100` with an injected [`DoorController`].
 pub(crate) async fn run_terminal_with_door(
     ctx: &CliContext,
@@ -488,7 +517,7 @@ pub(crate) async fn run_terminal_with_door(
     let (mut terminal, guard) = TerminalGuard::enter(tracing_tx)?;
 
     let stop_flag = Arc::new(AtomicBool::new(false));
-    let (ev_tx, mut ev_rx) = mpsc::channel::<Event>(64);
+    let (ev_tx, mut ev_rx) = mpsc::channel::<(Event, Instant)>(64);
     let reader_stop = Arc::clone(&stop_flag);
     let reader_handle = std::thread::Builder::new()
         .name("hogman-tui-input".to_owned())
@@ -497,7 +526,7 @@ pub(crate) async fn run_terminal_with_door(
                 match event::poll(Duration::from_millis(50)) {
                     Ok(true) => match event::read() {
                         Ok(ev) => {
-                            if ev_tx.blocking_send(ev).is_err() {
+                            if ev_tx.blocking_send((ev, Instant::now())).is_err() {
                                 break;
                             }
                         }
@@ -508,6 +537,9 @@ pub(crate) async fn run_terminal_with_door(
                 }
             }
         })?;
+
+    #[cfg(windows)]
+    let mut burst_guard = RapidBurstPasteGuard::default();
 
     let mut active_task: Option<JoinHandle<BgTaskResult>> = None;
     let mut approvals_task: Option<JoinHandle<PassiveApprovalsResult>> = None;
@@ -589,12 +621,22 @@ pub(crate) async fn run_terminal_with_door(
                 if let Err(err) = check_tui_panicked(TUI_PANICKED.load(Ordering::SeqCst)) {
                     break Err(err);
                 }
-                let Some(ev) = maybe_ev else {
+                let Some((ev, ev_at)) = maybe_ev else {
                     break Ok(());
                 };
                 match ev {
                     Event::Key(key) => {
-                        let now = Instant::now();
+                        let now = ev_at;
+                        #[cfg(windows)]
+                        let action = handle_key_event_with_burst_guard_at(
+                            &mut state,
+                            &mut burst_guard,
+                            key.code,
+                            key.modifiers,
+                            key.kind,
+                            now,
+                        );
+                        #[cfg(not(windows))]
                         let action = handle_key_event_at(
                             &mut state,
                             key.code,
@@ -871,9 +913,7 @@ pub(crate) async fn run_terminal_with_door(
         // Await cancellation so any held `door` mutex lock releases before `door.shutdown()`.
         let _ = task.await;
     }
-    stop_flag.store(true, Ordering::Relaxed);
-    let _ = reader_handle.join();
-    guard.restore();
+    stop_input_reader_and_restore(&stop_flag, ev_rx, reader_handle, || guard.restore());
 
     // N4: Warn the operator if Ctrl-C interrupted an in-flight mutation commit.
     if let Some(op) = state.in_flight_commit {

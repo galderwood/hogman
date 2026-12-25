@@ -122,12 +122,19 @@ pub struct RemoveHostShareOutcome {
     pub hostd_signal_note: Option<String>,
 }
 
-fn extract_port_from_backend_addr(raw: &str) -> Option<u16> {
+pub(crate) fn extract_port_from_backend_addr(raw: &str) -> Option<u16> {
     if let Ok(sock) = raw.parse::<std::net::SocketAddr>() {
         return Some(sock.port());
     }
-    raw.rsplit_once(':')
-        .and_then(|(_, p)| p.parse::<u16>().ok())
+    let (host, port_str) = raw.split_once(':')?;
+    if !port_str.contains(':')
+        && host.eq_ignore_ascii_case("localhost")
+        && !port_str.is_empty()
+        && port_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        return port_str.parse::<u16>().ok();
+    }
+    None
 }
 
 type ShareOverrideKey = String;

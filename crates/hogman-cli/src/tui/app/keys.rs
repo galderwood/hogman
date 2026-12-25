@@ -1,6 +1,8 @@
 //! Normal-mode keymap handler, bracketed paste guard, allowlisted clipboard resolver, and
 //! panel action triggers for `hogman vt100`.
 
+#[cfg(any(windows, test))]
+use std::time::Duration;
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
@@ -16,6 +18,156 @@ use super::super::state::{
 };
 use super::KeyAction;
 use super::modals::handle_modal_key_event;
+#[cfg(any(windows, test))]
+use super::modals::reject_confirmation_rapid_burst;
+
+/// Maximum inter-key gap considered part of a queued rapid-burst paste on Windows
+/// (where `crossterm` never emits `Event::Paste`).
+#[cfg(any(windows, test))]
+pub(crate) const RAPID_BURST_KEY_GAP: Duration = Duration::from_millis(20);
+
+/// Maximum gap between a prior keypress and `Enter` treated as a pasted newline burst
+/// inside confirmation modals (blocks 2-key `"y\n"` clipboard pastes).
+#[cfg(any(windows, test))]
+pub(crate) const RAPID_BURST_ENTER_GAP: Duration = Duration::from_millis(35);
+
+/// Quiet interval required after a detected rapid-burst paste before confirmation keys are
+/// accepted again, draining any trailing pasted characters and `Enter`.
+#[cfg(any(windows, test))]
+pub(crate) const RAPID_BURST_COOLDOWN: Duration = Duration::from_millis(150);
+
+/// Minimum consecutive sub-`RAPID_BURST_KEY_GAP` intervals (2 gaps = 3 rapid keys) that
+/// trigger rapid-burst paste suppression inside confirmation modals.
+#[cfg(any(windows, test))]
+const RAPID_BURST_MIN_GAPS: u32 = 2;
+
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RapidBurstDecision {
+    Allowed,
+    BlockedFirst,
+    BlockedRepeat,
+}
+
+/// Rapid-burst keystroke detector defending `N3` confirmation modals on Windows consoles
+/// where bracketed paste is disabled and `crossterm` delivers clipboard pastes as queued
+/// `Event::Key` events containing `KeyCode::Enter`.
+#[cfg(any(windows, test))]
+#[derive(Debug, Default)]
+pub(crate) struct RapidBurstPasteGuard {
+    last_key_at: Option<Instant>,
+    rapid_streak: u32,
+    suppress_until: Option<Instant>,
+}
+
+#[cfg(any(windows, test))]
+impl RapidBurstPasteGuard {
+    fn record_non_confirmation_key(&mut self, now: Instant) {
+        if self.suppress_until.is_some_and(|until| now < until) {
+            self.suppress_until = Some(now + RAPID_BURST_COOLDOWN);
+        } else {
+            self.suppress_until = None;
+        }
+        if let Some(prev) = self.last_key_at
+            && now.saturating_duration_since(prev) < RAPID_BURST_KEY_GAP
+        {
+            self.rapid_streak = self.rapid_streak.saturating_add(1);
+        } else {
+            self.rapid_streak = 0;
+        }
+        self.last_key_at = Some(now);
+    }
+
+    fn clear_burst_on_escape(&mut self, now: Instant) {
+        self.suppress_until = None;
+        self.rapid_streak = 0;
+        self.last_key_at = Some(now);
+    }
+
+    fn check_confirmation_key(&mut self, code: KeyCode, now: Instant) -> RapidBurstDecision {
+        if self.suppress_until.is_some_and(|until| now < until) {
+            self.suppress_until = Some(now + RAPID_BURST_COOLDOWN);
+            self.last_key_at = Some(now);
+            return RapidBurstDecision::BlockedRepeat;
+        }
+        self.suppress_until = None;
+
+        let dt = self
+            .last_key_at
+            .map(|prev| now.saturating_duration_since(prev));
+        self.last_key_at = Some(now);
+
+        if code == KeyCode::Enter && dt.is_some_and(|d| d < RAPID_BURST_ENTER_GAP) {
+            self.rapid_streak = self.rapid_streak.saturating_add(1);
+            self.suppress_until = Some(now + RAPID_BURST_COOLDOWN);
+            return RapidBurstDecision::BlockedFirst;
+        }
+
+        if dt.is_some_and(|d| d < RAPID_BURST_KEY_GAP) {
+            self.rapid_streak = self.rapid_streak.saturating_add(1);
+            if self.rapid_streak >= RAPID_BURST_MIN_GAPS {
+                self.suppress_until = Some(now + RAPID_BURST_COOLDOWN);
+                return RapidBurstDecision::BlockedFirst;
+            }
+        } else {
+            self.rapid_streak = 0;
+        }
+
+        RapidBurstDecision::Allowed
+    }
+}
+
+/// Processes a key event through [`RapidBurstPasteGuard`] before [`handle_key_event_at`],
+/// preventing queued rapid-burst keystrokes containing `Enter` from bypassing `N3`
+/// confirmation modals on Windows.
+#[cfg(any(windows, test))]
+pub(crate) fn handle_key_event_with_burst_guard_at(
+    state: &mut TuiState,
+    guard: &mut RapidBurstPasteGuard,
+    code: KeyCode,
+    modifiers: KeyModifiers,
+    kind: KeyEventKind,
+    now: Instant,
+) -> KeyAction {
+    if kind == KeyEventKind::Release {
+        return KeyAction::None;
+    }
+    if modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(code, KeyCode::Char('c') | KeyCode::Char('C'))
+    {
+        state.should_quit = true;
+        return KeyAction::Quit;
+    }
+
+    let in_confirmation = state
+        .modal
+        .as_ref()
+        .is_some_and(ModalState::is_confirmation);
+    if kind == KeyEventKind::Repeat && (code == KeyCode::Enter || in_confirmation) {
+        return KeyAction::None;
+    }
+
+    if in_confirmation {
+        if code == KeyCode::Esc {
+            guard.clear_burst_on_escape(now);
+            return handle_key_event_at(state, code, modifiers, kind, now);
+        }
+        match guard.check_confirmation_key(code, now) {
+            RapidBurstDecision::Allowed => {}
+            RapidBurstDecision::BlockedFirst => {
+                reject_confirmation_rapid_burst(state);
+                return KeyAction::None;
+            }
+            RapidBurstDecision::BlockedRepeat => {
+                return KeyAction::None;
+            }
+        }
+    } else {
+        guard.record_non_confirmation_key(now);
+    }
+
+    handle_key_event_at(state, code, modifiers, kind, now)
+}
 
 /// Handles a bracketed paste event fail-closed (`N3`):
 /// - STRICTLY disabled inside confirmation modals (`Approve*`, `KickDevice`, `RemoveShare`).

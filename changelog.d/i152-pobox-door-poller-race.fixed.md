@@ -1,1 +1,0 @@
-- Fixed a PO Box door poller race in `hogman vt100` where a background poll tick could send a trailing drop acknowledgment after a single-use door closed.

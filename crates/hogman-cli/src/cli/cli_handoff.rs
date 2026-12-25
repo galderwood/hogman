@@ -35,7 +35,8 @@ use zeroize::Zeroizing;
 use super::admission::{
     MAX_CLAIM_CODE_FILE_BYTES, read_claim_code_stdin_or_prompt, validate_pig_claim_code,
 };
-#[cfg(unix)]
+#[cfg(not(unix))]
+use super::terminal::read_secret_line_from_event_source;
 use super::terminal::{MAX_SECRET_LINE_BYTES, NoEchoGuard, read_bounded_secret_line};
 
 /// Maximum accepted `POST /callback` body size in bytes (rejects oversize with HTTP 413).
@@ -193,39 +194,50 @@ pub(crate) fn windows_browser_open_command(url: &str) -> (&'static str, [&str; 2
 }
 
 fn open_url_in_browser(url: &str) -> std::io::Result<()> {
-    #[cfg(target_os = "macos")]
-    let status = std::process::Command::new("open")
-        .arg(url)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()?;
-
     #[cfg(all(unix, not(target_os = "macos")))]
-    let status = std::process::Command::new("xdg-open")
-        .arg(url)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()?;
-
-    #[cfg(windows)]
-    let status = {
-        let (program, args) = windows_browser_open_command(url);
-        std::process::Command::new(program)
-            .args(args)
+    {
+        let mut child = std::process::Command::new("xdg-open")
+            .arg(url)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .status()?
-    };
-
-    if status.success() {
+            .spawn()?;
+        let _ = std::thread::Builder::new()
+            .name("hogman-xdg-open-reap".to_owned())
+            .spawn(move || {
+                let _ = child.wait();
+            });
         Ok(())
-    } else {
-        Err(std::io::Error::other(format!(
-            "OS browser launcher exited with status {status}"
-        )))
+    }
+
+    #[cfg(not(all(unix, not(target_os = "macos"))))]
+    {
+        #[cfg(target_os = "macos")]
+        let status = std::process::Command::new("open")
+            .arg(url)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()?;
+
+        #[cfg(windows)]
+        let status = {
+            let (program, args) = windows_browser_open_command(url);
+            std::process::Command::new(program)
+                .args(args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()?
+        };
+
+        if status.success() {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(format!(
+                "OS browser launcher exited with status {status}"
+            )))
+        }
     }
 }
 
@@ -251,7 +263,6 @@ pub fn build_cli_handoff_url(signup_url: &Url, port: u16, state_hex: &str) -> an
     Ok(u)
 }
 
-#[cfg(unix)]
 fn validate_pasted_claim_code(raw: &str) -> anyhow::Result<Zeroizing<String>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -358,7 +369,67 @@ async fn wait_for_claim_code_paste() -> anyhow::Result<Zeroizing<String>> {
 
 #[cfg(not(unix))]
 async fn wait_for_claim_code_paste() -> anyhow::Result<Zeroizing<String>> {
-    read_claim_code_stdin_or_prompt().await
+    use std::io::{IsTerminal, Write};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    if !std::io::stdin().is_terminal() {
+        let line = tokio::task::spawn_blocking(|| {
+            read_bounded_secret_line(std::io::stdin().lock(), MAX_SECRET_LINE_BYTES)
+        })
+        .await
+        .map_err(|err| anyhow::anyhow!("stdin reader task failed: {err}"))??;
+        return validate_pasted_claim_code(&line);
+    }
+
+    // Hold the cancel flag and NoEchoGuard together so when `tokio::select!`'s browser callback
+    // arm wins (or Ctrl-C fires), `cancel` is set first and raw mode is disabled immediately
+    // before returning, ensuring the polling task never consumes keystrokes meant for `Pen name:`.
+    struct CancelAndRestoreGuard {
+        cancel: Arc<AtomicBool>,
+        _no_echo: NoEchoGuard,
+    }
+
+    impl Drop for CancelAndRestoreGuard {
+        fn drop(&mut self) {
+            self.cancel.store(true, Ordering::Release);
+        }
+    }
+
+    let no_echo = NoEchoGuard::disable_echo()?;
+    {
+        let mut stderr = std::io::stderr().lock();
+        write!(stderr, "Enter sign-up code (PIG-XXXX-XXXX): ")?;
+        stderr.flush()?;
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    let guard = CancelAndRestoreGuard {
+        cancel: Arc::clone(&cancel),
+        _no_echo: no_echo,
+    };
+
+    let reader_handle = tokio::task::spawn_blocking(move || {
+        read_secret_line_from_event_source(
+            MAX_SECRET_LINE_BYTES,
+            &cancel,
+            || crossterm::event::poll(Duration::from_millis(50)),
+            crossterm::event::read,
+        )
+    });
+
+    let read_res: anyhow::Result<Zeroizing<String>> = tokio::select! {
+        biased;
+        _ = tokio::signal::ctrl_c() => Err(anyhow::anyhow!("canceled by interrupt")),
+        res = reader_handle => match res {
+            Ok(Ok(Some(line))) => Ok(line),
+            Ok(Ok(None)) => Err(anyhow::anyhow!("canceled by interrupt")),
+            Ok(Err(err)) => Err(err.into()),
+            Err(err) => Err(anyhow::anyhow!("stdin reader task failed: {err}")),
+        },
+    };
+    drop(guard);
+    let _ = writeln!(std::io::stderr());
+    let entered = read_res?;
+    validate_pasted_claim_code(&entered)
 }
 
 /// Starts a single-use RFC 8252 loopback listener on `127.0.0.1:0`, optionally opens the browser
@@ -711,5 +782,59 @@ mod tests {
                 .expect("wait_readable_non_regular_fd should succeed");
         let _ = std::fs::remove_file(&path);
         assert!(!ready, "empty regular file must report false (fallback)");
+    }
+
+    #[tokio::test]
+    async fn cancellable_event_paste_callback_win_preserves_subsequent_prompt_input() {
+        use super::super::terminal::read_secret_line_from_event_source;
+        use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+        use std::collections::VecDeque;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct CancelOnDrop(Arc<AtomicBool>);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let remaining = Arc::new(std::sync::Mutex::new(VecDeque::from([Event::Key(
+            KeyEvent::new_with_kind(KeyCode::Char('m'), KeyModifiers::NONE, KeyEventKind::Press),
+        )])));
+
+        let (tx, rx) = oneshot::channel::<&'static str>();
+        let _ = tx.send("callback-won");
+
+        let cancel_worker = Arc::clone(&cancel);
+        let remaining_worker = Arc::clone(&remaining);
+        let winner = {
+            let cancel_guard = CancelOnDrop(Arc::clone(&cancel));
+            let mut reader = tokio::task::spawn_blocking(move || {
+                read_secret_line_from_event_source(
+                    MAX_SECRET_LINE_BYTES,
+                    &cancel_worker,
+                    || {
+                        std::thread::sleep(Duration::from_millis(20));
+                        Ok(false)
+                    },
+                    || Ok(remaining_worker.lock().unwrap().pop_front().expect("event")),
+                )
+            });
+            let w = tokio::select! {
+                res = rx => res.unwrap(),
+                _ = &mut reader => "stdin-won",
+            };
+            drop(cancel_guard);
+            let _ = reader.await;
+            w
+        };
+        assert_eq!(winner, "callback-won");
+        assert!(cancel.load(Ordering::Acquire));
+        assert_eq!(
+            remaining.lock().unwrap().len(),
+            1,
+            "subsequent prompt keystroke must remain unconsumed after callback win"
+        );
     }
 }

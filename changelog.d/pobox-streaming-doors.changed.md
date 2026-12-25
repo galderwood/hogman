@@ -1,1 +1,0 @@
-- `cli/pobox`: switched multi-device PO Box doors to stream knocks against a 100-drop pending buffer with per-drop `POST .../drops/ack` cleanup on approval, decline, and stale/invalid drops, simplified `hogman vt100` door opening by removing the `max_drops` picker, and tightened fail-closed `max_drops` validation and multi-pen live-poller log messaging.

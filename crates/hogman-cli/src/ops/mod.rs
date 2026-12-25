@@ -52,10 +52,11 @@ pub use cert_status::{
 };
 pub(crate) use directory::load_or_hydrate_directory;
 pub use directory::{
-    AddShareOutcome, ListedShare, PublishDirectoryOutcome, RemoveShareOutcome, RenameMemberOutcome,
-    SetPenRelaysOutcome, add_share, list_shares, publish_directory, remove_share, rename_member,
-    set_pen_relays,
+    AddShareOutcome, AssignShareOutcome, ListedShare, PublishDirectoryOutcome, RemoveShareOutcome,
+    RenameMemberOutcome, SetPenRelaysOutcome, add_share, assign_share, list_shares,
+    publish_directory, remove_share, rename_member, set_pen_relays,
 };
+pub(crate) use host_shares::extract_port_from_backend_addr;
 pub use host_shares::{
     PublishHostShareOutcome, PublishHostShareRequest, PublishShareTarget, RemoveHostShareOutcome,
     default_hostd_pid_path, default_shares_file_path, publish_host_share, remove_host_share,
@@ -89,7 +90,8 @@ pub use recovery::{
 };
 pub use resolve::{
     PenTarget, ResolveDeviceOpts, ResolvedDeviceCandidate, ResolvedDeviceMatch,
-    active_devices_for_handle, parse_pen_target, resolve_single_device, resolve_target_devices,
+    active_devices_for_handle, parse_pen_target, resolve_host_device_selector,
+    resolve_single_device, resolve_target_devices,
 };
 pub use server::{
     ServerDeviceCandidate, ServerDisableOutcome, ServerEnableOutcome, ServerTargetResolution,
@@ -113,7 +115,7 @@ pub use sync::{
     fetch_pen_sync_network_with_owner_fallback, is_canonical_cbor_error,
     load_or_unwrap_verified_pen_gmk, log_sync_pending_notices_warn,
     map_canonical_cbor_upgrade_error, prepare_pen_sync, sync_authority_state_from_registry,
-    sync_owner_log_or_local, sync_pen_once, sync_pen_once_with_hostd_init,
+    sync_owner_log_or_local, sync_pen_once,
 };
 
 pub(crate) fn unix_now_secs() -> i64 {
@@ -384,20 +386,30 @@ pub fn store_device_hybrid_kem(
     Ok(())
 }
 
+/// Loads this device's hybrid `X25519 + ML-KEM-768` keypair for `group_id` from `keychain`,
+/// returning `Ok(None)` strictly when the slot is absent (`NotFound`) and propagating keychain
+/// I/O, permission, or decode errors (`SE-06`).
+pub fn load_device_hybrid_kem_opt(
+    keychain: &dyn KeychainStore,
+    group_id: GroupId,
+) -> anyhow::Result<Option<HybridKemKeyPair>> {
+    let Some(raw) = keychain.load_secret(&KeychainSlot::device_hybrid_kem(group_id))? else {
+        return Ok(None);
+    };
+    Ok(Some(decode_hybrid_kem_keypair(&raw)?))
+}
+
 /// Loads this device's hybrid `X25519 + ML-KEM-768` keypair for `group_id` from `keychain`.
 pub fn load_device_hybrid_kem(
     keychain: &dyn KeychainStore,
     group_id: GroupId,
 ) -> anyhow::Result<HybridKemKeyPair> {
-    let raw = keychain
-        .load_secret(&KeychainSlot::device_hybrid_kem(group_id))?
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "device hybrid PQ KEM keypair not found in local keychain for pen {}",
-                group_id.to_hex()
-            )
-        })?;
-    Ok(decode_hybrid_kem_keypair(&raw)?)
+    load_device_hybrid_kem_opt(keychain, group_id)?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "device hybrid PQ KEM keypair not found in local keychain for pen {}",
+            group_id.to_hex()
+        )
+    })
 }
 
 /// Persists a pen's 32-byte Group Metadata Key (`GMK`) into `keychain`.

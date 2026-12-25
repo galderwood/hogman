@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.2.8] - 2026-12-25
+
+### Security
+- `net/hostd/cli`: added live ALPN hot-swapping (`ManagedPenEndpoint::set_alpns`), bound non-host daemon endpoints with empty ALPNs, added embedded `hogman-hostd` hosting mode with duplex self-dial, live `DialGuard` loopback/Unix pivot protection, HTTP/2 and connection/blocking-I/O DoS caps, and hardened `hogman-cli` secret residency with `Zeroizing` `master_seed`/`SecretDrop` and lazy read-only `sk_owner` loading.
+
+### Changed
+- `cli/daemon`: coordinated `hogman game connect` with a running `hogman daemon` over a dedicated owner-only (`0600`, same-UID) `game.sock` tether so game tunnels share the daemon's existing per-pen `ManagedPenEndpoint` with zero duplicate `NodeId`s, keeping `daemon.sock` strictly read-only, automatically registering bound loopback TCP/UDP game ports in `DialGuard`'s refcounted `forbidden_self_ports`, failing closed when `game.sock` is unavailable, holding `<state_dir>/daemon.lock` for the full standalone session so `hogman daemon` cannot start mid-session with a colliding `sk_transport`, and immediately tearing down tunnels and releasing ports on Ctrl-C, client crash, pen teardown, or Layer-0 host revocation.
+- `cli/pobox`: switched multi-device PO Box doors to stream knocks against a 100-drop pending buffer with per-drop `POST .../drops/ack` cleanup on approval, decline, and stale/invalid drops, simplified `hogman vt100` door opening by removing the `max_drops` picker, and tightened fail-closed `max_drops` validation and multi-pen live-poller log messaging.
+- `cli/vt100`: overhauled human-readable error formatting, CLI command output layout, and `hogman vt100` typography; grouped panel `[2]` as `[2] Members` with collapsible per-member device trees and a `[HOST]` badge for hosting devices; and redesigned `Messages` as a newest-at-bottom MUD-style chronological stream with local `DM ->` echo, pinned shout banner, bottom-pinned scrollback, per-pen unread badges on `[1] Pens`, shout alerts, and `←`/`→` tab switching.
+- `cli/daemon`: unified per-user workstation hosting into `hogman daemon` with per-pen opt-in embedded `HostdServer` (no separate `hostd.key` file; hosting reuses the device's existing owner-only `0600` key store), in-process `G1` self-dial, live `DialGuard` loopback/state-dir isolation, debounced `pens/*/shares.json` watching, `daemon.lock` + `0600` rotating `daemon.log`, rollback-safe legacy `hogman-hostd` service/ACME cutover, and top-of-`main()` sealed `hogman hostd` dispatch.
+- `release/install/sidecar`: completed single-binary `hogman` cutover — retired the standalone `hogman-hostd` binary (making `hogman-hostd` a pure library crate), simplified `hogman update`, release/promote workflows, and installers (`install.sh`, `install.ps1`) to strictly the 5 single-binary `hogman` assets with ordered fail-closed legacy per-user `hogman-hostd` service and sibling binary retirement, switched the `FROM scratch` sealed sidecar to `ENTRYPOINT ["/hogman", "hostd"]`, and added explicit CI `S1` crate-boundary enforcement.
+- `cli/vt100`: replaced the slash-command REPL and `/admin` overlay with a `lazygit`-style four-panel accordion console (`[1] Pens`, `[2] Members`, `[3] Shares`, `[4] Doors & Requests`) paired with a `Details`/`Messages`/`Activity` inspector, single-pass local snapshot loading, non-blocking async actions, full-width borderless `hgd1.` door key band, non-owner `AddOwnDevice` door flows, live local PO Box inbox display (metadata-only for `SecretDrop`/`AgentResult`), allowlisted OSC 52 clipboard copy (`y`), and typed confirmation modals with 500 ms `Enter` debounce and key-repeat/paste protection.
+
+### Fixed
+- Fixed a PO Box door poller race in `hogman vt100` where a background poll tick could send a trailing drop acknowledgment after a single-use door closed.
+- `hogman-cli`: verify macOS loopback TCP and UDP peer UIDs via bounded `libproc` inspection (`hogman-darwin-proc`) so blind proxy and game tunnels keep working on macOS 27 where `pcblist64` filters non-Apple callers. Note: on macOS 27, game clients whose UDP socket sets `SO_REUSEADDR`/`SO_REUSEPORT` fail closed.
+- `cli/vt100`: added on-demand `hgd1.` door key reconstruction and live poller re-attach for persisted/shell-opened PO Box doors in `hogman vt100` (keeping `pobox_doors.json` secret-free) and added `hogman open --show` to display an existing open door's key without closing or replacing it.
+
 ## [0.2.7] - 2026-12-24
 
 ### Added

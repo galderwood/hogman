@@ -26,7 +26,7 @@ pub mod update;
 #[path = "../tests/common/mock_registry.rs"]
 pub(crate) mod mock_registry;
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io::IsTerminal;
 use std::process::ExitCode;
 
@@ -42,6 +42,9 @@ pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub enum CliError {
     #[error("{0}")]
     Config(String),
+
+    #[error("corrupt client_state.json: {0}")]
+    CorruptState(String),
 
     #[error("{0}")]
     Net(#[from] hogman_net::NetError),
@@ -74,6 +77,42 @@ pub fn should_dispatch_sealed_hostd(raw_args: &[OsString]) -> bool {
     raw_args.get(2).is_none_or(|arg| arg != "init-config")
 }
 
+/// Returns `true` when `val` enables sealed sidecar mode (`HOGMAN_SEALED_SIDECAR=1` or `true`).
+pub fn is_sealed_sidecar_env_truthy(val: Option<&OsStr>) -> bool {
+    let Some(s) = val.and_then(OsStr::to_str) else {
+        return false;
+    };
+    let trimmed = s.trim();
+    trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+}
+
+/// Returns `true` iff `raw_args` is an explicitly permitted sealed sidecar invocation:
+/// `hogman hostd {sidecar|serve|bridge|--version|-V|--help|-h} ...`.
+///
+/// Rejects `init-config`, missing subcommands, multi-call `hogman-native-host`, and all
+/// workstation commands fail-closed so containers with `HOGMAN_SEALED_SIDECAR=1` can never
+/// fall through to workstation initialization (`D-112`, `CC-11`).
+pub fn is_allowed_sealed_sidecar_args(raw_args: &[OsString]) -> bool {
+    let Some(argv0) = raw_args.first() else {
+        return false;
+    };
+    if native_host::is_native_host_argv0(argv0) {
+        return false;
+    }
+    if raw_args.get(1).is_none_or(|arg| arg != "hostd") {
+        return false;
+    }
+    matches!(
+        raw_args.get(2).and_then(|arg| arg.to_str()),
+        Some("sidecar" | "serve" | "bridge" | "--version" | "-V" | "--help" | "-h")
+    )
+}
+
+fn format_safe_stderr_error(err: &(impl std::fmt::Display + ?Sized)) -> String {
+    let redacted = registry_client::redact_invite_tokens(&format!("{err:#}"));
+    format!("Error: {}", cli::sanitize_cli_display(&redacted))
+}
+
 /// Shared binary entrypoint for the unified `hogman` executable.
 ///
 /// Enforces the `S1` top-of-`main()` sealed `hogman hostd` fast-path dispatch directly into
@@ -82,6 +121,14 @@ pub fn should_dispatch_sealed_hostd(raw_args: &[OsString]) -> bool {
 /// for all other invocations.
 pub fn run_entrypoint() -> ExitCode {
     let raw_args: Vec<OsString> = std::env::args_os().collect();
+    if is_sealed_sidecar_env_truthy(std::env::var_os("HOGMAN_SEALED_SIDECAR").as_deref())
+        && !is_allowed_sealed_sidecar_args(&raw_args)
+    {
+        eprintln!(
+            "Error: HOGMAN_SEALED_SIDECAR is enabled; only sealed `hogman hostd` commands (`sidecar`, `serve`, `bridge`, `--version`, `--help`) are permitted"
+        );
+        return ExitCode::FAILURE;
+    }
     if should_dispatch_sealed_hostd(&raw_args) {
         let mut hostd_args: Vec<OsString> = Vec::with_capacity(raw_args.len());
         hostd_args.push(OsString::from("hogman hostd"));
@@ -94,12 +141,12 @@ pub fn run_entrypoint() -> ExitCode {
         {
             Ok(rt) => rt,
             Err(err) => {
-                eprintln!("Error: {err:#}");
+                eprintln!("{}", format_safe_stderr_error(&err));
                 return ExitCode::FAILURE;
             }
         };
         if let Err(err) = rt.block_on(Box::pin(hogman_hostd::run_cli_from(hostd_args))) {
-            eprintln!("Error: {err:#}");
+            eprintln!("{}", format_safe_stderr_error(&err));
             return ExitCode::FAILURE;
         }
         return ExitCode::SUCCESS;
@@ -112,7 +159,7 @@ pub fn run_entrypoint() -> ExitCode {
     {
         Ok(rt) => rt,
         Err(err) => {
-            eprintln!("Error: {err:#}");
+            eprintln!("{}", format_safe_stderr_error(&err));
             return ExitCode::FAILURE;
         }
     };
@@ -234,5 +281,85 @@ mod entrypoint_tests {
             "hostd",
             "serve",
         ])));
+    }
+
+    #[test]
+    fn sealed_sidecar_env_gate_permits_only_sealed_hostd_commands_and_rejects_init_config() {
+        assert!(is_sealed_sidecar_env_truthy(Some(OsStr::new("1"))));
+        assert!(is_sealed_sidecar_env_truthy(Some(OsStr::new("true"))));
+        assert!(is_sealed_sidecar_env_truthy(Some(OsStr::new("TRUE"))));
+        assert!(is_sealed_sidecar_env_truthy(Some(OsStr::new(" 1 "))));
+        assert!(!is_sealed_sidecar_env_truthy(None));
+        assert!(!is_sealed_sidecar_env_truthy(Some(OsStr::new(""))));
+        assert!(!is_sealed_sidecar_env_truthy(Some(OsStr::new("0"))));
+        assert!(!is_sealed_sidecar_env_truthy(Some(OsStr::new("false"))));
+
+        // Permitted sealed sidecar invocations.
+        for allowed in [
+            &[
+                "/hogman",
+                "hostd",
+                "sidecar",
+                "--config",
+                "/etc/hogman/hostd.json",
+            ][..],
+            &[
+                "/hogman",
+                "hostd",
+                "serve",
+                "--config",
+                "/etc/hogman/hostd.json",
+            ][..],
+            &[
+                "/hogman",
+                "hostd",
+                "bridge",
+                "--check-unix",
+                "/run/hogman-in/app.sock",
+            ][..],
+            &["/hogman", "hostd", "--version"][..],
+            &["/hogman", "hostd", "-V"][..],
+            &["/hogman", "hostd", "--help"][..],
+            &["/hogman", "hostd", "-h"][..],
+        ] {
+            assert!(
+                is_allowed_sealed_sidecar_args(&args(allowed)),
+                "expected sealed sidecar to allow {allowed:?}"
+            );
+        }
+
+        // Rejected invocations: init-config, bare hostd, workstation commands, native-host.
+        for rejected in [
+            &["/hogman", "hostd", "init-config"][..],
+            &["/hogman", "hostd", "init-config", "--pen", "demo"][..],
+            &["/hogman", "hostd"][..],
+            &["/hogman", "hostd", "unknown"][..],
+            &["/hogman", "daemon"][..],
+            &["/hogman", "vt100"][..],
+            &["/hogman", "init"][..],
+            &["/hogman", "update"][..],
+            &["/hogman", "--version"][..],
+            &["/hogman"][..],
+            &[][..],
+            &["hogman-native-host", "hostd", "serve"][..],
+        ] {
+            assert!(
+                !is_allowed_sealed_sidecar_args(&args(rejected)),
+                "expected sealed sidecar to reject {rejected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn format_safe_stderr_error_scrubs_secrets_and_ansi_and_preserves_causes() {
+        let root = anyhow::anyhow!("bad \x1b[31mhoginv_secret123\x1b[0m and PIG-AB12-CD34");
+        let wrapped = root.context("hostd startup failed");
+        let rendered = format_safe_stderr_error(&wrapped);
+        assert!(rendered.starts_with("Error: hostd startup failed: "));
+        assert!(rendered.contains("[REDACTED_INVITE_TOKEN]"));
+        assert!(rendered.contains("[REDACTED_CLAIM_CODE]"));
+        assert!(!rendered.contains("hoginv_secret123"));
+        assert!(!rendered.contains("PIG-AB12-CD34"));
+        assert!(!rendered.contains('\x1b'));
     }
 }

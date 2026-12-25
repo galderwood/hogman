@@ -406,6 +406,14 @@ fn apply_verified_state_progress_to_record(
         rec.pk_recovery = state.pk_recovery();
         dirty = true;
     }
+    if matches!(rec.status, super::PenLifecycleStatus::Active) {
+        let prev_pinned = rec.pinned_share_hosts.clone();
+        let prev_orphaned = rec.orphaned_share_slugs.clone();
+        rec.reconcile_share_pins_with_state(state);
+        if rec.pinned_share_hosts != prev_pinned || rec.orphaned_share_slugs != prev_orphaned {
+            dirty = true;
+        }
+    }
     dirty
 }
 
@@ -813,16 +821,81 @@ impl ClientStore {
     }
 }
 
-/// Loads and cryptographically verifies a persisted JSON Layer-0 authority log file
+/// Loads and cryptographically verifies a persisted private JSON Layer-0 authority log file
 /// (either contiguous from Genesis or compacted spine + checkpoint + tail), enforcing
 /// mandatory `(expected_genesis_hash, expected_genesis_pk_owner, min_owner_epoch)` pin
-/// verification fail-closed (`#4324 #2c, #3`).
+/// verification AND strict private file security (`O_NOFOLLOW | O_NONBLOCK`, owner UID,
+/// `0600`/`0400` on Unix, non-reparse-point on Windows, 32 MiB cap) fail-closed (`#4324`, `CC-10`).
 pub fn load_authority_state_from_file_with_pin(
     path: &Path,
     expected_genesis_hash: &EntryHash,
     expected_genesis_pk_owner: &Ed25519PublicKey,
     min_owner_epoch: u64,
 ) -> Result<AuthorityState> {
+    validate_authority_pin_args(
+        expected_genesis_hash,
+        expected_genesis_pk_owner,
+        min_owner_epoch,
+    )?;
+
+    const MAX_AUTHORITY_LOG_FILE_BYTES: usize = 32 * 1024 * 1024;
+    let raw_bytes =
+        super::fs_security::read_private_file_bounded_readonly(path, MAX_AUTHORITY_LOG_FILE_BYTES)?
+            .ok_or_else(|| {
+                CliError::Config(format!(
+                    "refusing file '{}' (O_NOFOLLOW open failed): No such file or directory",
+                    path.display()
+                ))
+            })?;
+    parse_and_verify_authority_log_bytes(
+        path,
+        &raw_bytes,
+        expected_genesis_hash,
+        expected_genesis_pk_owner,
+        min_owner_epoch,
+    )
+}
+
+/// Loads and cryptographically verifies a user-supplied `--authority-log <path>` backup file,
+/// enforcing `O_NOFOLLOW | O_NONBLOCK`, regular file, owner UID on Unix, non-reparse-point on
+/// Windows, 32 MiB cap, and mandatory pin verification without rejecting `0644` backup files.
+pub(crate) fn load_authority_state_from_user_file_with_pin(
+    path: &Path,
+    expected_genesis_hash: &EntryHash,
+    expected_genesis_pk_owner: &Ed25519PublicKey,
+    min_owner_epoch: u64,
+) -> Result<AuthorityState> {
+    validate_authority_pin_args(
+        expected_genesis_hash,
+        expected_genesis_pk_owner,
+        min_owner_epoch,
+    )?;
+
+    const MAX_AUTHORITY_LOG_FILE_BYTES: usize = 32 * 1024 * 1024;
+    let raw_bytes = super::fs_security::read_regular_file_owner_nofollow_bounded_optional(
+        path,
+        MAX_AUTHORITY_LOG_FILE_BYTES,
+    )?
+    .ok_or_else(|| {
+        CliError::Config(format!(
+            "refusing file '{}' (O_NOFOLLOW open failed): No such file or directory",
+            path.display()
+        ))
+    })?;
+    parse_and_verify_authority_log_bytes(
+        path,
+        &raw_bytes,
+        expected_genesis_hash,
+        expected_genesis_pk_owner,
+        min_owner_epoch,
+    )
+}
+
+fn validate_authority_pin_args(
+    expected_genesis_hash: &EntryHash,
+    expected_genesis_pk_owner: &Ed25519PublicKey,
+    min_owner_epoch: u64,
+) -> Result<()> {
     if min_owner_epoch < 1 {
         return Err(CliError::Config("min_owner_epoch must be >= 1".to_string()));
     }
@@ -832,17 +905,23 @@ pub fn load_authority_state_from_file_with_pin(
         ));
     }
     expected_genesis_pk_owner.validate()?;
+    Ok(())
+}
 
-    const MAX_AUTHORITY_LOG_FILE_BYTES: usize = 32 * 1024 * 1024;
-    let raw_bytes =
-        super::fs_security::read_regular_file_nofollow_bounded(path, MAX_AUTHORITY_LOG_FILE_BYTES)?;
-    let raw = String::from_utf8(raw_bytes).map_err(|err| {
+fn parse_and_verify_authority_log_bytes(
+    path: &Path,
+    raw_bytes: &[u8],
+    expected_genesis_hash: &EntryHash,
+    expected_genesis_pk_owner: &Ed25519PublicKey,
+    min_owner_epoch: u64,
+) -> Result<AuthorityState> {
+    let raw = std::str::from_utf8(raw_bytes).map_err(|err| {
         CliError::Config(format!(
             "invalid UTF-8 in authority log {}: {err}",
             path.display()
         ))
     })?;
-    let persisted: PersistedClientAuthorityLog = serde_json::from_str(&raw).map_err(|err| {
+    let persisted: PersistedClientAuthorityLog = serde_json::from_str(raw).map_err(|err| {
         CliError::Config(format!("invalid authority log {}: {err}", path.display()))
     })?;
     if let Some(file_gh) = persisted.pinned_genesis_hash

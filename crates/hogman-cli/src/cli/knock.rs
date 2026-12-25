@@ -13,10 +13,11 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::bail;
-use hogman_dag::pobox::{DoorKind, DoorOpenPayload, POBOX_ID_LEN};
+#[cfg(test)]
+use hogman_dag::CanonicalCbor;
+use hogman_dag::pobox::{DoorKind, POBOX_ID_LEN};
 use hogman_dag::{
-    CanonicalCbor, derive_pen_transport_key, normalize_and_validate_device_name,
-    normalize_member_handle,
+    derive_pen_transport_key, normalize_and_validate_device_name, normalize_member_handle,
 };
 use url::Url;
 use zeroize::Zeroizing;
@@ -29,22 +30,23 @@ use crate::ops::pobox_door::{
     VerifiedPoboxDrop, ack_pobox_door_drops, approve_pobox_join_drop,
     backfill_join_drop_directory_if_missing, close_pobox_door, fetch_and_verify_door_drops,
     format_duration_brief, forward_device_add_to_owner, list_pobox_owner_requests, open_pobox_door,
-    parse_pobox_door_ttl, poll_knock_pickup, process_pobox_owner_request,
-    reconstruct_persisted_door, submit_pobox_knock, sweep_expired_doors,
+    parse_door_id_hex, parse_pobox_door_ttl, poll_knock_pickup, process_pobox_owner_request,
+    reconstruct_persisted_door, resolve_door_opener_key, submit_pobox_knock, sweep_expired_doors,
 };
 use crate::ops::{
     load_or_init_master_seed, load_owner_secret_key_opt, resolve_pen,
     sync_authority_state_from_registry, unix_now_secs,
 };
 use crate::registry_client::RegistryClient;
-use crate::state::{
-    ClientStore, LocalFileKeychain, delete_door_secret, list_door_index, load_door_secret,
-};
+#[cfg(test)]
+use crate::state::load_door_secret;
+use crate::state::{ClientStore, LocalFileKeychain, delete_door_secret, list_door_index};
 
 use super::DEFAULT_REGISTRY_URL;
 use super::style;
 use super::terminal::{
-    MAX_SECRET_LINE_BYTES, NoEchoGuard, read_bounded_secret_line, sanitize_cli_display,
+    MAX_SECRET_LINE_BYTES, NoEchoGuard, read_bounded_secret_line,
+    read_secret_line_with_active_guard, sanitize_cli_display,
 };
 
 /// Abstract terminal I/O channel for interactive onboarding commands so prompts never hold
@@ -107,19 +109,17 @@ impl ApprovePromptIo for StdApproveIo {
     }
 
     fn read_secret_line(&mut self, no_echo: bool) -> io::Result<Option<Zeroizing<String>>> {
-        let guard = if no_echo {
-            Some(
+        let res = if no_echo {
+            let guard =
                 NoEchoGuard::disable_echo_with_fallback("pass the door key via --stdin instead")
-                    .map_err(io::Error::other)?,
-            )
-        } else {
-            None
-        };
-        let res = read_bounded_secret_line(io::stdin().lock(), MAX_SECRET_LINE_BYTES);
-        drop(guard);
-        if no_echo {
+                    .map_err(io::Error::other)?;
+            let r = read_secret_line_with_active_guard(&guard, MAX_SECRET_LINE_BYTES);
+            drop(guard);
             let _ = writeln!(io::stderr());
-        }
+            r
+        } else {
+            read_bounded_secret_line(io::stdin().lock(), MAX_SECRET_LINE_BYTES)
+        };
         let secret = res?;
         if secret.is_empty() {
             Ok(None)
@@ -132,13 +132,6 @@ impl ApprovePromptIo for StdApproveIo {
 /// Prompt asking the operator to confirm the displayed 6-digit verification code matches
 /// the joining device.
 pub const POBOX_SAS_CONFIRM_PROMPT: &str = "Does this code match the joining device? [y/N]: ";
-
-fn parse_door_id_hex(raw: &str) -> anyhow::Result<[u8; POBOX_ID_LEN]> {
-    let bytes = hex::decode(raw.trim()).map_err(|e| anyhow::anyhow!("invalid door_id hex: {e}"))?;
-    bytes
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("door_id must be 16 bytes (32 hex chars)"))
-}
 
 fn format_drop_summary_with_color(drop: &VerifiedPoboxDrop, use_color: bool) -> String {
     let kind = match drop.door_kind {
@@ -479,20 +472,7 @@ async fn close_single_door_for_pen(
         .ok_or_else(|| anyhow::anyhow!("pen {} not found in local store", group_id.to_hex()))?;
     let client =
         RegistryClient::for_state_dir(state_dir, rec.registry_url.clone(), allow_insecure_http)?;
-    let master_seed = load_or_init_master_seed(keychain)?;
-    let sk_member = derive_pen_transport_key(&master_seed, &rec.group_id);
-    let owner_sk_opt = load_owner_secret_key_opt(keychain, rec.group_id)?;
-    let stored_opener = load_door_secret(keychain, door_id)
-        .ok()
-        .flatten()
-        .and_then(|s| DoorOpenPayload::from_canonical_cbor(&s.door_open_payload_cbor).ok())
-        .map(|p| p.opener_pubkey);
-    let sk_opener = match (stored_opener, owner_sk_opt) {
-        (Some(op), Some(sk_o)) if sk_o.public_key() == op => sk_o,
-        (Some(op), _) if sk_member.public_key() == op => sk_member,
-        (_, Some(sk_o)) => sk_o,
-        (_, None) => sk_member,
-    };
+    let sk_opener = resolve_door_opener_key(keychain, rec.group_id, door_id)?;
     let closed =
         close_pobox_door(store, keychain, &client, &sk_opener, &rec.group_id, door_id).await?;
     Ok((rec.pen_slug, closed))
@@ -1322,9 +1302,15 @@ pub async fn run_pobox_approve<IO: ApprovePromptIo>(
                 ))?;
             }
 
-            if close_door_after {
+            if approved.door_closed {
                 door_closed = true;
                 break;
+            } else if close_door_after {
+                let short_door = &hex::encode(door_id)[..8];
+                io.write_prompt(&format!(
+                    "Warning: approved device, but failed closing single-use door {short_door}; the door remains open and its local door secret was preserved so you can retry with `hogman close --pen {}`.\n",
+                    sanitize_cli_display(&rec.pen_slug),
+                ))?;
             }
         }
 

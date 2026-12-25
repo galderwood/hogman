@@ -990,13 +990,17 @@ pub fn wipe_pen_local_state(
             first_keychain_err = Some(err);
         }
 
-        // Clear default_pen in config.json if it matched this pen.
-        crate::config::clear_default_pen_if_matches(root_dir, &rec.pen_slug, allow_insecure_http);
+        // Clear default_pen in config.json if it matched this pen (caller holds `.state.lock`).
+        crate::config::HogmanConfig::clear_default_pen_if_matches_locked(
+            root_dir,
+            &rec.pen_slug,
+            allow_insecure_http,
+        );
         if let Some(removed_slug) = removed_rec
             .map(|r| r.pen_slug.as_str())
             .filter(|s| *s != rec.pen_slug)
         {
-            crate::config::clear_default_pen_if_matches(
+            crate::config::HogmanConfig::clear_default_pen_if_matches_locked(
                 root_dir,
                 removed_slug,
                 allow_insecure_http,

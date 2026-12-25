@@ -47,6 +47,41 @@ pub fn canonical_request_auth_message(
     )
 }
 
+fn attach_registry_auth_headers_with_rng<F>(
+    req: reqwest::RequestBuilder,
+    host_sk: Option<&Ed25519SecretKey>,
+    authority: &str,
+    method: &str,
+    path_and_query: &str,
+    body: &[u8],
+    fill_nonce: F,
+) -> Result<reqwest::RequestBuilder>
+where
+    F: FnOnce(&mut [u8]) -> std::result::Result<(), rustls::crypto::GetRandomFailed>,
+{
+    let req = req.header(http::header::HOST, authority);
+    let Some(sk) = host_sk else {
+        return Ok(req);
+    };
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let mut nonce_bytes = [0u8; 16];
+    fill_nonce(&mut nonce_bytes).map_err(|_| {
+        HostdError::Protocol("OS CSPRNG failed generating registry request auth nonce".to_owned())
+    })?;
+    let nonce_hex = hex::encode(nonce_bytes);
+    let msg =
+        canonical_request_auth_message(authority, method, path_and_query, ts, &nonce_hex, body);
+    let sig = sk.sign(msg.as_bytes());
+    Ok(req
+        .header("x-hogman-pubkey", sk.public_key().to_hex())
+        .header("x-hogman-timestamp", ts.to_string())
+        .header("x-hogman-nonce", nonce_hex)
+        .header("x-hogman-signature", hex::encode(sig.as_bytes())))
+}
+
 pub(super) fn attach_registry_auth_headers(
     req: reqwest::RequestBuilder,
     host_sk: Option<&Ed25519SecretKey>,
@@ -54,27 +89,20 @@ pub(super) fn attach_registry_auth_headers(
     method: &str,
     path_and_query: &str,
     body: &[u8],
-) -> reqwest::RequestBuilder {
-    let req = req.header(http::header::HOST, authority);
-    let Some(sk) = host_sk else {
-        return req;
-    };
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let mut nonce_bytes = [0u8; 16];
-    let _ = rustls::crypto::aws_lc_rs::default_provider()
-        .secure_random
-        .fill(&mut nonce_bytes);
-    let nonce_hex = hex::encode(nonce_bytes);
-    let msg =
-        canonical_request_auth_message(authority, method, path_and_query, ts, &nonce_hex, body);
-    let sig = sk.sign(msg.as_bytes());
-    req.header("x-hogman-pubkey", sk.public_key().to_hex())
-        .header("x-hogman-timestamp", ts.to_string())
-        .header("x-hogman-nonce", nonce_hex)
-        .header("x-hogman-signature", hex::encode(sig.as_bytes()))
+) -> Result<reqwest::RequestBuilder> {
+    attach_registry_auth_headers_with_rng(
+        req,
+        host_sk,
+        authority,
+        method,
+        path_and_query,
+        body,
+        |buf| {
+            rustls::crypto::aws_lc_rs::default_provider()
+                .secure_random
+                .fill(buf)
+        },
+    )
 }
 
 /// One parsed Server-Sent Events (SSE) message frame.
@@ -216,5 +244,95 @@ impl SseStreamParser {
         let event = self.event_type.take();
         let data = std::mem::take(&mut self.data_buf);
         Some(SseMessage { event, data })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cc09a_attach_registry_auth_headers_fails_closed_on_csprng_error() {
+        let client = reqwest::Client::new();
+        let sk = Ed25519SecretKey::generate().expect("host key");
+
+        // OS CSPRNG failure MUST fail closed rather than signing an all-zero nonce.
+        let err = attach_registry_auth_headers_with_rng(
+            client.get("https://registry.example/v2/pens/aa/entries"),
+            Some(&sk),
+            "registry.example",
+            "GET",
+            "/v2/pens/aa/entries",
+            &[],
+            |_buf| Err(rustls::crypto::GetRandomFailed),
+        )
+        .expect_err("CSPRNG failure must fail closed");
+        assert!(
+            matches!(err, HostdError::Protocol(ref msg) if msg.contains("CSPRNG")),
+            "unexpected error: {err:?}"
+        );
+
+        // Unauthenticated requests skip CSPRNG cleanly and attach HOST.
+        let unsigned = attach_registry_auth_headers_with_rng(
+            client.get("https://registry.example/v2/pens/aa/entries"),
+            None,
+            "registry.example",
+            "GET",
+            "/v2/pens/aa/entries",
+            &[],
+            |_buf| Err(rustls::crypto::GetRandomFailed),
+        )
+        .expect("unsigned request does not require CSPRNG")
+        .build()
+        .expect("build unsigned request");
+        assert_eq!(unsigned.headers()[http::header::HOST], "registry.example");
+        assert!(!unsigned.headers().contains_key("x-hogman-nonce"));
+
+        // Healthy CSPRNG attaches verifiable auth headers with non-zero nonce.
+        let signed = attach_registry_auth_headers(
+            client.get("https://registry.example/v2/pens/aa/entries"),
+            Some(&sk),
+            "registry.example",
+            "GET",
+            "/v2/pens/aa/entries",
+            b"payload",
+        )
+        .expect("healthy CSPRNG signs request")
+        .build()
+        .expect("build signed request");
+        assert_eq!(
+            signed.headers()["x-hogman-pubkey"],
+            sk.public_key().to_hex().as_str()
+        );
+        let nonce_hex = signed.headers()["x-hogman-nonce"]
+            .to_str()
+            .expect("nonce utf8");
+        assert_eq!(nonce_hex.len(), 32);
+        let ts: i64 = signed.headers()["x-hogman-timestamp"]
+            .to_str()
+            .expect("ts utf8")
+            .parse()
+            .expect("ts i64");
+        let sig_bytes = hex::decode(
+            signed.headers()["x-hogman-signature"]
+                .to_str()
+                .expect("sig utf8"),
+        )
+        .expect("sig hex");
+        let sig_arr: [u8; 64] = sig_bytes.try_into().expect("64-byte ed25519 sig");
+        let msg = canonical_request_auth_message(
+            "registry.example",
+            "GET",
+            "/v2/pens/aa/entries",
+            ts,
+            nonce_hex,
+            b"payload",
+        );
+        sk.public_key()
+            .verify_strict(
+                msg.as_bytes(),
+                &hogman_dag::Ed25519Signature::from_bytes(sig_arr),
+            )
+            .expect("attached Ed25519 auth signature must verify");
     }
 }

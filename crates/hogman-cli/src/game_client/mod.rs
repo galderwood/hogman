@@ -8,7 +8,7 @@ mod udp_lock;
 mod tests;
 
 use std::fmt;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use iroh::endpoint::Connection;
 use tokio::net::{TcpListener, UdpSocket};
-use tokio::sync::{RwLock, watch};
+use tokio::sync::{RwLock, Semaphore, watch};
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
@@ -32,7 +32,7 @@ use hogman_net::preamble::send_game_bind_control;
 use hogman_net::transport::PeerEndpointAddr;
 use hogman_net::{NetError, Result};
 
-use crate::net_bind::bind_exclusive_loopback;
+use crate::net_bind::{bind_exclusive_loopback, bind_exclusive_loopback_udp};
 use crate::peer_uid::{verify_loopback_tcp_peer_uid_async, verify_loopback_udp_peer_uid_async};
 
 use udp_lock::authorize_udp_sender_with_verifier;
@@ -43,6 +43,21 @@ pub use udp_lock::{
 
 /// Default fallback QUIC `max_datagram_size` if peer does not report one explicitly.
 const FALLBACK_MAX_DATAGRAM_SIZE: usize = 1200;
+
+/// Maximum concurrent local TCP game streams forwarded per [`GameClientTunnel`]
+/// (matching `hogman-hostd`'s `DEFAULT_MAX_GAME_TCP_STREAMS`).
+pub const DEFAULT_MAX_GAME_TCP_STREAMS: usize = 64;
+
+/// Grace timeout awaited by [`GameClientTunnel::shutdown`] before aborting lingering tasks.
+const GAME_TUNNEL_SHUTDOWN_GRACE: Duration = Duration::from_secs(1);
+
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
 
 /// Default interval between live Layer-0 `is_host_active` checks for an active [`GameClientTunnel`].
 pub const DEFAULT_HOST_ACTIVITY_CHECK_INTERVAL: Duration = Duration::from_secs(5);
@@ -264,9 +279,27 @@ impl GameClientTunnel {
         authority_state: &AuthorityState,
         monitor: Option<LiveHostActivityMonitor>,
     ) -> Result<Self> {
+        Self::start_verified_with_on_bound(endpoint, config, authority_state, monitor, |_, _| {})
+            .await
+    }
+
+    /// Like [`Self::start_verified`], invoking `on_bound(local_tcp_addr, local_udp_addr)`
+    /// synchronously after binding the local loopback listeners and BEFORE spawning the
+    /// TCP/UDP accept/recv loops (so callers such as `daemon/game_ipc` can register bound
+    /// loopback ports in `DialGuard` before any local traffic can be accepted).
+    pub async fn start_verified_with_on_bound<F>(
+        endpoint: Arc<ManagedPenEndpoint>,
+        config: GameTunnelConfig,
+        authority_state: &AuthorityState,
+        monitor: Option<LiveHostActivityMonitor>,
+        on_bound: F,
+    ) -> Result<Self>
+    where
+        F: FnOnce(Option<SocketAddr>, Option<SocketAddr>),
+    {
         let peer_pk = Ed25519PublicKey(config.host_addr.peer_id);
         verify_game_host_active(authority_state, &peer_pk)?;
-        Self::start_inner(endpoint, config, monitor).await
+        Self::start_inner(endpoint, config, monitor, on_bound).await
     }
 
     /// Connects to the game host strictly over a direct P2P `ALPN_GAME` path (failing closed
@@ -277,14 +310,18 @@ impl GameClientTunnel {
         endpoint: Arc<ManagedPenEndpoint>,
         config: GameTunnelConfig,
     ) -> Result<Self> {
-        Self::start_inner(endpoint, config, None).await
+        Self::start_inner(endpoint, config, None, |_, _| {}).await
     }
 
-    async fn start_inner(
+    async fn start_inner<F>(
         endpoint: Arc<ManagedPenEndpoint>,
         config: GameTunnelConfig,
         monitor: Option<LiveHostActivityMonitor>,
-    ) -> Result<Self> {
+        on_bound: F,
+    ) -> Result<Self>
+    where
+        F: FnOnce(Option<SocketAddr>, Option<SocketAddr>),
+    {
         if let Some(ca) = config.client_addr
             && !ca.ip().is_loopback()
         {
@@ -310,29 +347,63 @@ impl GameClientTunnel {
             return Err(err);
         }
 
-        let tcp_listener = match config.protocol {
-            GameProtocol::Tcp | GameProtocol::TcpAndUdp => Some(bind_loopback_tcp_with_advisory(
-                config.local_tcp_port,
-                config.advisory_default_port,
-            )?),
-            GameProtocol::Udp => None,
-        };
-        let local_tcp_addr = tcp_listener
-            .as_ref()
-            .map(TcpListener::local_addr)
-            .transpose()?;
+        struct BoundGameListeners {
+            tcp_listener: Option<TcpListener>,
+            local_tcp_addr: Option<SocketAddr>,
+            udp_socket: Option<Arc<UdpSocket>>,
+            local_udp_addr: Option<SocketAddr>,
+        }
 
-        let udp_socket = match config.protocol {
-            GameProtocol::Udp | GameProtocol::TcpAndUdp => Some(Arc::new(
-                bind_loopback_udp_with_advisory(
-                    config.local_udp_port,
-                    config.advisory_default_port,
-                )
-                .await?,
-            )),
-            GameProtocol::Tcp => None,
+        let bind_res = (|| -> std::io::Result<BoundGameListeners> {
+            let tcp_listener = match config.protocol {
+                GameProtocol::Tcp | GameProtocol::TcpAndUdp => {
+                    Some(bind_loopback_tcp_with_advisory(
+                        config.local_tcp_port,
+                        config.advisory_default_port,
+                    )?)
+                }
+                GameProtocol::Udp => None,
+            };
+            let local_tcp_addr = tcp_listener
+                .as_ref()
+                .map(TcpListener::local_addr)
+                .transpose()?;
+
+            let udp_socket = match config.protocol {
+                GameProtocol::Udp | GameProtocol::TcpAndUdp => {
+                    Some(Arc::new(bind_loopback_udp_with_advisory_sync(
+                        config.local_udp_port,
+                        config.advisory_default_port,
+                    )?))
+                }
+                GameProtocol::Tcp => None,
+            };
+            let local_udp_addr = udp_socket.as_ref().map(|s| s.local_addr()).transpose()?;
+            Ok(BoundGameListeners {
+                tcp_listener,
+                local_tcp_addr,
+                udp_socket,
+                local_udp_addr,
+            })
+        })();
+
+        let BoundGameListeners {
+            tcp_listener,
+            local_tcp_addr,
+            udp_socket,
+            local_udp_addr,
+        } = match bind_res {
+            Ok(bound) => bound,
+            Err(err) => {
+                initial_guard.abort();
+                initial_conn.close(0u32.into(), b"local game listener bind failed");
+                return Err(err.into());
+            }
         };
-        let local_udp_addr = udp_socket.as_ref().map(|s| s.local_addr()).transpose()?;
+
+        // Invoke caller hook synchronously AFTER sockets bind and BEFORE spawning any
+        // accept/recv loops (no `.await` between here and returning `Ok(Self)`).
+        on_bound(local_tcp_addr, local_udp_addr);
 
         let (conn_tx, conn_rx) = watch::channel(Some(initial_conn));
         let stats = Arc::new(GameTunnelStats::default());
@@ -380,21 +451,33 @@ impl GameClientTunnel {
                                 None => std::future::pending::<()>().await,
                             }
                         } => {
-                            if let Some(ref mon) = sup_monitor
-                                && let Err(reason) = check_live_host_activity(mon).await
-                            {
-                                warn!(
-                                    %reason,
-                                    "ALPN_GAME host authority revoked/inactive; tearing down active game tunnel"
-                                );
-                                debug!(share = %sup_share, %reason, "ALPN_GAME live host-activity failure details");
-                                guard_abort.abort();
-                                if let Some(conn) = conn_tx.borrow().clone() {
-                                    conn.close(0u32.into(), b"host authority revoked");
+                            if let Some(ref mon) = sup_monitor {
+                                let check_res = tokio::select! {
+                                    biased;
+                                    _ = sup_cancel.cancelled() => {
+                                        guard_abort.abort();
+                                        if let Some(conn) = conn_tx.borrow().clone() {
+                                            conn.close(0u32.into(), b"game tunnel closed");
+                                        }
+                                        let _ = conn_tx.send(None);
+                                        break 'outer;
+                                    }
+                                    res = check_live_host_activity(mon) => res,
+                                };
+                                if let Err(reason) = check_res {
+                                    warn!(
+                                        %reason,
+                                        "ALPN_GAME host authority revoked/inactive; tearing down active game tunnel"
+                                    );
+                                    debug!(share = %sup_share, %reason, "ALPN_GAME live host-activity failure details");
+                                    guard_abort.abort();
+                                    if let Some(conn) = conn_tx.borrow().clone() {
+                                        conn.close(0u32.into(), b"host authority revoked");
+                                    }
+                                    let _ = conn_tx.send(None);
+                                    sup_cancel.cancel();
+                                    break 'outer;
                                 }
-                                let _ = conn_tx.send(None);
-                                sup_cancel.cancel();
-                                break 'outer;
                             }
                         }
                         reason = &mut loss_rx => {
@@ -432,30 +515,57 @@ impl GameClientTunnel {
                 }
 
                 // Re-verify live host authority fail-closed IMMEDIATELY before every reconnect!
-                if let Some(ref mon) = sup_monitor
-                    && let Err(deny_reason) = check_live_host_activity(mon).await
-                {
-                    warn!(
-                        reason = %deny_reason,
-                        "refusing ALPN_GAME reconnect: remote host is no longer an active server"
-                    );
-                    if let Some(conn) = prev {
-                        conn.close(0u32.into(), b"host authority revoked");
+                if let Some(ref mon) = sup_monitor {
+                    let check_res = tokio::select! {
+                        biased;
+                        _ = sup_cancel.cancelled() => {
+                            if let Some(conn) = prev {
+                                conn.close(0u32.into(), b"game tunnel closed");
+                            }
+                            break;
+                        }
+                        res = check_live_host_activity(mon) => res,
+                    };
+                    if let Err(deny_reason) = check_res {
+                        warn!(
+                            reason = %deny_reason,
+                            "refusing ALPN_GAME reconnect: remote host is no longer an active server"
+                        );
+                        if let Some(conn) = prev {
+                            conn.close(0u32.into(), b"host authority revoked");
+                        }
+                        sup_cancel.cancel();
+                        break;
                     }
-                    sup_cancel.cancel();
-                    break;
                 }
 
-                match reconnect_game_direct_only(
-                    sup_endpoint.endpoint(),
-                    target_addr.clone(),
-                    prev.as_ref(),
-                )
-                .await
-                {
+                let reconnect_res = tokio::select! {
+                    biased;
+                    _ = sup_cancel.cancelled() => {
+                        if let Some(conn) = prev {
+                            conn.close(0u32.into(), b"game tunnel closed");
+                        }
+                        break;
+                    }
+                    res = reconnect_game_direct_only(
+                        sup_endpoint.endpoint(),
+                        target_addr.clone(),
+                        prev.as_ref(),
+                    ) => res,
+                };
+                match reconnect_res {
                     Ok(fresh_conn) => {
                         let fresh_guard = watch_direct_only(fresh_conn.clone());
-                        if let Err(err) = send_game_bind_control(&fresh_conn, &sup_share).await {
+                        let bind_res = tokio::select! {
+                            biased;
+                            _ = sup_cancel.cancelled() => {
+                                fresh_guard.abort();
+                                fresh_conn.close(0u32.into(), b"game tunnel closed");
+                                break;
+                            }
+                            res = send_game_bind_control(&fresh_conn, &sup_share) => res,
+                        };
+                        if let Err(err) = bind_res {
                             fresh_guard.abort();
                             fresh_conn.close(0u32.into(), b"game bind rejected");
                             warn!(%err, "direct-only game reconnect bind failed closed");
@@ -549,11 +659,15 @@ impl GameClientTunnel {
         self.cancel.cancelled().await;
     }
 
-    /// Gracefully stops the game tunnel and all forwarding tasks.
+    /// Gracefully stops the game tunnel and all forwarding tasks with a bounded grace period.
     pub async fn shutdown(mut self) {
         self.cancel.cancel();
-        for task in self.tasks.drain(..) {
-            let _ = task.await;
+        let deadline = tokio::time::Instant::now() + GAME_TUNNEL_SHUTDOWN_GRACE;
+        for mut task in self.tasks.drain(..) {
+            if tokio::time::timeout_at(deadline, &mut task).await.is_err() {
+                task.abort();
+                let _ = task.await;
+            }
         }
     }
 }
@@ -561,6 +675,9 @@ impl GameClientTunnel {
 impl Drop for GameClientTunnel {
     fn drop(&mut self) {
         self.cancel.cancel();
+        for task in self.tasks.drain(..) {
+            task.abort();
+        }
     }
 }
 
@@ -573,6 +690,7 @@ async fn run_tcp_game_forwarder(
     let Ok(local_addr) = listener.local_addr() else {
         return;
     };
+    let stream_sem = Arc::new(Semaphore::new(DEFAULT_MAX_GAME_TCP_STREAMS));
     loop {
         tokio::select! {
             biased;
@@ -587,6 +705,14 @@ async fn run_tcp_game_forwarder(
                 };
                 let _ = local_tcp.set_nodelay(true);
 
+                let Ok(permit) = Arc::clone(&stream_sem).try_acquire_owned() else {
+                    debug!(
+                        limit = DEFAULT_MAX_GAME_TCP_STREAMS,
+                        "local TCP game forwarder reached concurrent stream limit; dropping client"
+                    );
+                    continue;
+                };
+
                 let Some(conn) = conn_rx.borrow().clone() else {
                     debug!("no active direct ALPN_GAME connection; dropping local TCP client");
                     continue;
@@ -595,12 +721,23 @@ async fn run_tcp_game_forwarder(
                 let task_cancel = cancel.clone();
                 let task_stats = stats.clone();
                 tokio::spawn(async move {
-                    if let Err(err) = verify_loopback_tcp_peer_uid_async(peer, local_addr).await {
+                    let _permit = permit;
+                    let uid_res = tokio::select! {
+                        biased;
+                        _ = task_cancel.cancelled() => return,
+                        res = verify_loopback_tcp_peer_uid_async(peer, local_addr) => res,
+                    };
+                    if let Err(err) = uid_res {
                         debug!(reason = %err, "local TCP game forwarder rejected peer UID");
                         return;
                     }
 
-                    let (mut send, mut recv) = match conn.open_bi().await {
+                    let open_res = tokio::select! {
+                        biased;
+                        _ = task_cancel.cancelled() => return,
+                        res = conn.open_bi() => res,
+                    };
+                    let (mut send, mut recv) = match open_res {
                         Ok(streams) => streams,
                         Err(err) => {
                             debug!(%err, "ALPN_GAME open_bi failed");
@@ -645,7 +782,7 @@ async fn run_udp_game_forwarder(
     let tx_reply_lock = reply_lock.clone();
     let tx_stats = stats.clone();
     let tx_cancel = cancel.clone();
-    let tx_task = tokio::spawn(async move {
+    let _tx_task_guard = AbortOnDrop(tokio::spawn(async move {
         let mut fragmenter = UdpFragmenter::new();
         let mut neg_cache = UdpNegativeUidCache::new(
             UDP_UID_NEGATIVE_CACHE_TTL,
@@ -695,7 +832,7 @@ async fn run_udp_game_forwarder(
                 }
             }
         }
-    });
+    }));
 
     let mut reassembler = UdpReassembler::new();
     loop {
@@ -735,14 +872,20 @@ async fn run_udp_game_forwarder(
                     }
                     Err(err) => {
                         debug!(%err, "inbound game datagram stream ended; awaiting reconnect or shutdown");
-                        let _ = conn_rx.changed().await;
+                        tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => break,
+                            changed = conn_rx.changed() => {
+                                if changed.is_err() {
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
     }
-
-    tx_task.abort();
 }
 
 #[inline]
@@ -782,17 +925,15 @@ pub fn bind_loopback_tcp_with_advisory(
     bind_exclusive_loopback(0)
 }
 
-/// Binds a strict loopback-only (`127.0.0.1`) UDP socket with advisory `default_port` fallback
-/// to ephemeral `127.0.0.1:0` on `AddrInUse` or `PermissionDenied` (`#4420`).
-pub async fn bind_loopback_udp_with_advisory(
+fn bind_loopback_udp_with_advisory_sync(
     explicit_port: u16,
     advisory_port: Option<u16>,
 ) -> std::io::Result<UdpSocket> {
     if explicit_port != 0 {
-        return UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, explicit_port))).await;
+        return bind_exclusive_loopback_udp(explicit_port);
     }
     if let Some(dp) = advisory_port.filter(|&p| p >= 1024) {
-        match UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, dp))).await {
+        match bind_exclusive_loopback_udp(dp) {
             Ok(sock) => return Ok(sock),
             Err(err) if is_advisory_bind_fallback_error(err.kind()) => {
                 debug!(
@@ -804,5 +945,15 @@ pub async fn bind_loopback_udp_with_advisory(
             Err(err) => return Err(err),
         }
     }
-    UdpSocket::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await
+    bind_exclusive_loopback_udp(0)
+}
+
+/// Binds a strict loopback-only (`127.0.0.1`) UDP socket hardened against local port hijacking
+/// (`SO_EXCLUSIVEADDRUSE` on Windows, `SO_REUSEADDR=false` on Unix), with advisory `default_port`
+/// fallback to ephemeral `127.0.0.1:0` on `AddrInUse` or `PermissionDenied` (`#4420`).
+pub async fn bind_loopback_udp_with_advisory(
+    explicit_port: u16,
+    advisory_port: Option<u16>,
+) -> std::io::Result<UdpSocket> {
+    bind_loopback_udp_with_advisory_sync(explicit_port, advisory_port)
 }

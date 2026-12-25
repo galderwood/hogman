@@ -396,7 +396,10 @@ fn inspect_manifest_requires_exact_official_allowlist_and_strips_windows_verbati
     std::fs::write(&manifest_path, serde_json::to_vec(&unofficial).unwrap()).unwrap();
     let (reg, valid, detail) =
         inspect_manifest_file(&manifest_path, ManifestFormat::Chrome, &launcher);
-    assert!(reg && !valid, "unofficial ID must fail inspection: {detail}");
+    assert!(
+        reg && !valid,
+        "unofficial ID must fail inspection: {detail}"
+    );
 
     // 3. Official + extra unofficial ID MUST fail inspection (`valid == false`).
     let extra = serde_json::json!({
@@ -411,7 +414,10 @@ fn inspect_manifest_requires_exact_official_allowlist_and_strips_windows_verbati
     std::fs::write(&manifest_path, serde_json::to_vec(&extra).unwrap()).unwrap();
     let (reg, valid, detail) =
         inspect_manifest_file(&manifest_path, ManifestFormat::Chrome, &launcher);
-    assert!(reg && !valid, "extra unofficial ID must fail inspection: {detail}");
+    assert!(
+        reg && !valid,
+        "extra unofficial ID must fail inspection: {detail}"
+    );
 
     // 4. Exact official Firefox manifest passes; extra Firefox ID fails.
     let ok_ff = render_manifest_for_format(
@@ -436,7 +442,10 @@ fn inspect_manifest_requires_exact_official_allowlist_and_strips_windows_verbati
     std::fs::write(&manifest_path, serde_json::to_vec(&extra_ff).unwrap()).unwrap();
     let (reg, valid, detail) =
         inspect_manifest_file(&manifest_path, ManifestFormat::Firefox, &launcher);
-    assert!(reg && !valid, "extra Firefox ID must fail inspection: {detail}");
+    assert!(
+        reg && !valid,
+        "extra Firefox ID must fail inspection: {detail}"
+    );
 
     // 5. Windows verbatim `\\?\` prefix is stripped in rendered manifest `"path"`.
     let verbatim_win = Path::new(r"\\?\C:\ProgramData\hogman\bin\hogman-native-host.exe");
@@ -481,12 +490,12 @@ fn windows_browser_setup_uses_hkcu_reg_exe_argv_without_cmd() {
     // 7 targets: Chrome (profile hit -> add), Chromium (query miss), Brave (query miss),
     // Edge (query miss), Vivaldi (query miss), Firefox (profile hit -> add), LibreWolf (query miss).
     let runner = MockRegRunner::with_outputs(vec![
-        MockRegRunner::ok(""),          // Chrome reg add
+        MockRegRunner::ok(""),           // Chrome reg add
         MockRegRunner::err("not found"), // Chromium query
         MockRegRunner::err("not found"), // Brave query
         MockRegRunner::err("not found"), // Edge query
         MockRegRunner::err("not found"), // Vivaldi query
-        MockRegRunner::ok(""),          // Firefox reg add
+        MockRegRunner::ok(""),           // Firefox reg add
         MockRegRunner::err("not found"), // LibreWolf query
     ]);
 
@@ -505,7 +514,11 @@ fn windows_browser_setup_uses_hkcu_reg_exe_argv_without_cmd() {
     let calls = runner.recorded();
     for (prog, args) in &calls {
         assert_eq!(prog, "reg.exe");
-        assert!(!args.iter().any(|a| a.eq_ignore_ascii_case("cmd") || a == "/c"));
+        assert!(
+            !args
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case("cmd") || a == "/c")
+        );
         assert!(!args.iter().any(|a| a.starts_with("HKLM")));
     }
     assert!(calls.iter().any(|(_, args)| {
@@ -535,4 +548,31 @@ fn windows_browser_setup_uses_hkcu_reg_exe_argv_without_cmd() {
     assert_eq!(un.removed_registry_keys.len(), 2);
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn rx04_windows_reg_query_parser_rejects_prefix_and_suffix_hijacks_and_matches_case_insensitively()
+{
+    use super::windows::{normalize_windows_reg_path, parse_reg_query_default_sz};
+
+    let expected = normalize_windows_reg_path(r"C:\ProgramData\Hogman\native-host-chrome.json");
+
+    // 1. Valid exact match with different casing + localized German `(Standard)` label.
+    let valid_out = "\r\nHKEY_CURRENT_USER\\Software\\Google\\Chrome\\NativeMessagingHosts\\network.hogman.browser\r\n    (Standard)    REG_SZ    c:\\programdata\\HOGMAN\\native-host-chrome.json\r\n";
+    let parsed = parse_reg_query_default_sz(valid_out).expect("must parse REG_SZ value");
+    assert_eq!(normalize_windows_reg_path(&parsed), expected);
+
+    // 2. Suffix hijack (`...json.evil`) MUST NOT match.
+    let suffix_hijack = "\nHKEY_CURRENT_USER\\...\n    (Default)    REG_SZ    C:\\ProgramData\\Hogman\\native-host-chrome.json.evil\n";
+    let parsed_suffix = parse_reg_query_default_sz(suffix_hijack).unwrap();
+    assert_ne!(normalize_windows_reg_path(&parsed_suffix), expected);
+
+    // 3. Prefix hijack (`D:\evil\...`) MUST NOT match.
+    let prefix_hijack = "\nHKEY_CURRENT_USER\\...\n    (Default)    REG_SZ    D:\\evil\\C:\\ProgramData\\Hogman\\native-host-chrome.json\n";
+    let parsed_prefix = parse_reg_query_default_sz(prefix_hijack).unwrap();
+    assert_ne!(normalize_windows_reg_path(&parsed_prefix), expected);
+
+    // 4. Non-REG_SZ type (e.g. REG_EXPAND_SZ) must not be accepted as REG_SZ.
+    let wrong_type = "\nHKEY_CURRENT_USER\\...\n    (Default)    REG_EXPAND_SZ    C:\\ProgramData\\Hogman\\native-host-chrome.json\n";
+    assert_eq!(parse_reg_query_default_sz(wrong_type), None);
 }

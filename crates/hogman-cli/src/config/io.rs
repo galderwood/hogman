@@ -326,13 +326,56 @@ pub fn load_configured_proxy(state_dir: &Path, allow_insecure_http: bool) -> Res
 }
 
 /// Atomically persists `config` to `<state_dir>/config.json` (`0600` temp file + `sync_all()` +
-/// `rename()` + dir sync on Unix; owner-only DACL on Windows), refusing to silently `chmod`
-/// overly permissive existing directories or files and refusing symlinks (`#4651` #1–#3).
+/// `rename()` + dir sync on Unix; owner-only DACL on Windows), serialized behind
+/// `<state_dir>/.state.lock`, refusing to silently `chmod` overly permissive existing directories
+/// or files and refusing symlinks (`#4651` #1–#3, `CC-10`).
 pub fn save_config(
     state_dir: &Path,
     config: &HogmanConfig,
     allow_insecure_http: bool,
 ) -> Result<()> {
+    let bytes = serialize_validated_config(config, allow_insecure_http)?;
+    let dir_guard = verify_or_create_state_dir_strict(state_dir)?;
+    let _lock = crate::state::acquire_state_lock_exclusive(state_dir)?;
+    save_config_bytes_locked(state_dir, &bytes, &dir_guard)
+}
+
+/// Atomically loads `<state_dir>/config.json`, applies `mutate`, validates, and persists the
+/// updated configuration while holding exclusive `<state_dir>/.state.lock` across the entire
+/// read-modify-write cycle (`CC-10`).
+///
+/// When `config.json` does not exist yet and `mutate` makes no change to the default config, no
+/// file is created on disk.
+pub fn mutate_config_atomic<F>(
+    state_dir: &Path,
+    allow_insecure_http: bool,
+    mutate: F,
+) -> Result<HogmanConfig>
+where
+    F: FnOnce(&mut HogmanConfig) -> Result<()>,
+{
+    let dir_guard = verify_or_create_state_dir_strict(state_dir)?;
+    let _lock = crate::state::acquire_state_lock_exclusive(state_dir)?;
+    let existed = match std::fs::symlink_metadata(config_path(state_dir)) {
+        Ok(_) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => return Err(CliError::Io(err)),
+    };
+    let mut cfg = load_config(state_dir, allow_insecure_http)?;
+    let before = cfg.clone();
+    mutate(&mut cfg)?;
+    if !existed && cfg == before {
+        return Ok(cfg);
+    }
+    let bytes = serialize_validated_config(&cfg, allow_insecure_http)?;
+    save_config_bytes_locked(state_dir, &bytes, &dir_guard)?;
+    Ok(cfg)
+}
+
+fn serialize_validated_config(
+    config: &HogmanConfig,
+    allow_insecure_http: bool,
+) -> Result<Zeroizing<Vec<u8>>> {
     config.validate(allow_insecure_http)?;
 
     let mut bytes = Zeroizing::new(
@@ -346,49 +389,74 @@ pub fn save_config(
             bytes.len()
         )));
     }
+    Ok(bytes)
+}
 
+struct VerifiedStateDir {
     #[cfg(unix)]
-    let (state_dir_fd, state_dir_id) = match std::fs::symlink_metadata(state_dir) {
-        Ok(_) => {
-            // Existing state_dir MUST already satisfy 0700 + current UID (NEVER silently chmod!).
-            let (fd, dev, ino) = open_and_verify_existing_state_dir_unix(state_dir)?;
-            (fd, (dev, ino))
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            use std::os::unix::fs::DirBuilderExt;
-            std::fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(state_dir)?;
-            let (fd, dev, ino) = open_and_verify_existing_state_dir_unix(state_dir)?;
-            (fd, (dev, ino))
-        }
-        Err(err) => return Err(CliError::Io(err)),
-    };
+    dir_fd: std::fs::File,
+    #[cfg(unix)]
+    dir_id: (u64, u64),
+}
+
+fn verify_or_create_state_dir_strict(state_dir: &Path) -> Result<VerifiedStateDir> {
+    #[cfg(unix)]
+    {
+        let (dir_fd, dir_id) = match std::fs::symlink_metadata(state_dir) {
+            Ok(_) => {
+                // Existing state_dir MUST already satisfy 0700 + current UID (NEVER silently chmod!).
+                let (fd, dev, ino) = open_and_verify_existing_state_dir_unix(state_dir)?;
+                (fd, (dev, ino))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                use std::os::unix::fs::DirBuilderExt;
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(state_dir)?;
+                let (fd, dev, ino) = open_and_verify_existing_state_dir_unix(state_dir)?;
+                (fd, (dev, ino))
+            }
+            Err(err) => return Err(CliError::Io(err)),
+        };
+        Ok(VerifiedStateDir { dir_fd, dir_id })
+    }
 
     #[cfg(windows)]
-    match std::fs::symlink_metadata(state_dir) {
-        Ok(_) => {
-            verify_windows_owner_only_path(state_dir, true)?;
+    {
+        match std::fs::symlink_metadata(state_dir) {
+            Ok(_) => {
+                verify_windows_owner_only_path(state_dir, true)?;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(state_dir)?;
+                apply_windows_owner_only_dacl(state_dir)?;
+                verify_windows_owner_only_path(state_dir, true)?;
+            }
+            Err(err) => return Err(CliError::Io(err)),
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(state_dir)?;
-            apply_windows_owner_only_dacl(state_dir)?;
-            verify_windows_owner_only_path(state_dir, true)?;
-        }
-        Err(err) => return Err(CliError::Io(err)),
+        Ok(VerifiedStateDir {})
     }
 
     #[cfg(all(not(unix), not(windows)))]
-    match std::fs::symlink_metadata(state_dir) {
-        Ok(_) => verify_existing_state_dir_other(state_dir)?,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(state_dir)?;
-            verify_existing_state_dir_other(state_dir)?;
+    {
+        match std::fs::symlink_metadata(state_dir) {
+            Ok(_) => verify_existing_state_dir_other(state_dir)?,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(state_dir)?;
+                verify_existing_state_dir_other(state_dir)?;
+            }
+            Err(err) => return Err(CliError::Io(err)),
         }
-        Err(err) => return Err(CliError::Io(err)),
+        Ok(VerifiedStateDir {})
     }
+}
 
+fn save_config_bytes_locked(
+    state_dir: &Path,
+    bytes: &[u8],
+    dir_guard: &VerifiedStateDir,
+) -> Result<()> {
     let target = config_path(state_dir);
     match std::fs::symlink_metadata(&target) {
         Ok(meta) => {
@@ -461,7 +529,7 @@ pub fn save_config(
                     tmp_path.display()
                 )));
             }
-            file.write_all(&bytes)?;
+            file.write_all(bytes)?;
             file.sync_all()?;
             drop(file);
             std::fs::rename(&tmp_path, &target)?;
@@ -474,16 +542,17 @@ pub fn save_config(
             {
                 use std::os::unix::fs::OpenOptionsExt;
                 opts.mode(0o600);
+                opts.custom_flags(crate::state::unix_o_nofollow());
             }
             let mut file = opts.open(&tmp_path)?;
-            file.write_all(&bytes)?;
+            file.write_all(bytes)?;
             file.sync_all()?;
             drop(file);
             #[cfg(unix)]
             {
                 let (_check_fd, check_dev, check_ino) =
                     open_and_verify_existing_state_dir_unix(state_dir)?;
-                if (check_dev, check_ino) != state_dir_id {
+                if (check_dev, check_ino) != dir_guard.dir_id {
                     return Err(CliError::Config(format!(
                         "refusing config save: state directory '{}' was replaced concurrently",
                         state_dir.display()
@@ -492,43 +561,108 @@ pub fn save_config(
             }
             std::fs::rename(&tmp_path, &target)?;
             #[cfg(unix)]
-            state_dir_fd.sync_all()?;
+            dir_guard.dir_fd.sync_all()?;
         }
         Ok(())
     })();
 
     if write_res.is_err() {
-        let _ = std::fs::remove_file(&tmp_path);
+        let _ = crate::state::wipe_and_remove_private_file(&tmp_path);
     }
     write_res
 }
 
-/// Clears `default_pen` in `<state_dir>/config.json` when it matches `pen_slug` (best-effort
-/// cleanup when a pen is removed, quarantined, or self-kicked; logs a warning on error).
-pub fn clear_default_pen_if_matches(state_dir: &Path, pen_slug: &str, allow_insecure_http: bool) {
-    let path = config_path(state_dir);
-    if !path.exists() {
-        return;
-    }
-    match load_config(state_dir, allow_insecure_http) {
-        Ok(mut cfg) => {
-            if cfg.default_pen.as_deref() == Some(pen_slug) {
-                cfg.default_pen = None;
-                if let Err(err) = save_config(state_dir, &cfg, allow_insecure_http) {
-                    tracing::warn!(
-                        pen = %pen_slug,
-                        %err,
-                        "failed clearing stale default_pen from config.json"
-                    );
-                }
+impl HogmanConfig {
+    /// Same as [`clear_default_pen_if_matches`] for callers ALREADY holding exclusive
+    /// `<state_dir>/.state.lock` (never re-acquires `.state.lock`).
+    pub(crate) fn clear_default_pen_if_matches_locked(
+        state_dir: &Path,
+        pen_slug: &str,
+        allow_insecure_http: bool,
+    ) {
+        let path = config_path(state_dir);
+        match std::fs::symlink_metadata(&path) {
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(err) => {
+                tracing::warn!(
+                    pen = %pen_slug,
+                    %err,
+                    "failed inspecting config.json while checking stale default_pen"
+                );
+                return;
             }
         }
+        match load_config(state_dir, allow_insecure_http) {
+            Ok(mut cfg) => {
+                if cfg.default_pen.as_deref() == Some(pen_slug) {
+                    cfg.default_pen = None;
+                    match serialize_validated_config(&cfg, allow_insecure_http).and_then(|bytes| {
+                        let dir_guard = verify_or_create_state_dir_strict(state_dir)?;
+                        save_config_bytes_locked(state_dir, &bytes, &dir_guard)
+                    }) {
+                        Ok(()) => {}
+                        Err(err) => {
+                            tracing::warn!(
+                                pen = %pen_slug,
+                                %err,
+                                "failed clearing stale default_pen from config.json"
+                            );
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                tracing::warn!(
+                    pen = %pen_slug,
+                    %err,
+                    "failed reading config.json while checking stale default_pen"
+                );
+            }
+        }
+    }
+}
+
+/// Clears `default_pen` in `<state_dir>/config.json` when it matches `pen_slug` (best-effort
+/// cleanup when a pen is removed, quarantined, or self-kicked; serialized behind
+/// `<state_dir>/.state.lock`; logs a warning on error).
+///
+/// Callers already holding `<state_dir>/.state.lock` MUST call
+/// [`HogmanConfig::clear_default_pen_if_matches_locked`] instead to avoid re-entrant locking.
+pub fn clear_default_pen_if_matches(state_dir: &Path, pen_slug: &str, allow_insecure_http: bool) {
+    let path = config_path(state_dir);
+    match std::fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
         Err(err) => {
             tracing::warn!(
                 pen = %pen_slug,
                 %err,
-                "failed reading config.json while checking stale default_pen"
+                "failed inspecting config.json while checking stale default_pen"
             );
+            return;
         }
     }
+    // Verify state_dir strictly BEFORE acquiring `.state.lock` so an insecure existing dir is
+    // never silently chmodded.
+    if let Err(err) = verify_or_create_state_dir_strict(state_dir) {
+        tracing::warn!(
+            pen = %pen_slug,
+            %err,
+            "refusing config.json default_pen cleanup due to unsafe state_dir"
+        );
+        return;
+    }
+    let _lock = match crate::state::acquire_state_lock_exclusive(state_dir) {
+        Ok(l) => l,
+        Err(err) => {
+            tracing::warn!(
+                pen = %pen_slug,
+                %err,
+                "failed locking state_dir while clearing stale default_pen from config.json"
+            );
+            return;
+        }
+    };
+    HogmanConfig::clear_default_pen_if_matches_locked(state_dir, pen_slug, allow_insecure_http);
 }

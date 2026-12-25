@@ -123,11 +123,11 @@ fn strip_all_escape_sequences(raw: &str) -> String {
     out
 }
 
-/// Formats an error message with invite tokens and door keys redacted and the untrusted error
-/// value sanitized before interpolation so an unterminated escape sequence inside `err` cannot
-/// swallow trusted surrounding text.
+/// Formats an error message with invite tokens, door keys, and claim codes redacted and the
+/// untrusted error value (including full `{err:#}` cause chain) sanitized before interpolation so
+/// an unterminated escape sequence inside `err` cannot swallow trusted surrounding text.
 pub fn format_safe_error(prefix: &str, err: impl std::fmt::Display) -> String {
-    let redacted = crate::registry_client::redact_invite_tokens(&err.to_string());
+    let redacted = crate::registry_client::redact_invite_tokens(&format!("{err:#}"));
     format!("{prefix}: {}", sanitize_single_line(&redacted))
 }
 
@@ -215,4 +215,24 @@ pub fn sanitize_multiline(raw: &str) -> Vec<String> {
             line
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_safe_error;
+
+    #[test]
+    fn format_safe_error_preserves_anyhow_root_causes_and_redacts_secrets() {
+        let root = anyhow::anyhow!("registry rejected PIG-AB12-CD34 and hoginv_secret99");
+        let mid = root.context("sync step failed");
+        let outer = mid.context("background sync error");
+
+        let rendered = format_safe_error("Sync failed", outer);
+        assert_eq!(
+            rendered,
+            "Sync failed: background sync error: sync step failed: registry rejected [REDACTED_CLAIM_CODE] and [REDACTED_INVITE_TOKEN]"
+        );
+        assert!(!rendered.contains("PIG-AB12-CD34"));
+        assert!(!rendered.contains("hoginv_secret99"));
+    }
 }

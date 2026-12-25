@@ -30,7 +30,7 @@ use super::fs_security::{
     acquire_state_lock_exclusive, acquire_state_lock_shared, atomic_write_private,
     ensure_private_dir, read_private_file_bounded_readonly, wipe_and_remove_private_file,
 };
-use super::storage::ClientStore;
+use super::storage::{ClientStore, read_persisted_pens};
 use super::types::{KeySyncPolicy, KeychainSlot, KeychainStore};
 
 /// Retention window for persisted anti-replay records (8 days).
@@ -49,6 +49,15 @@ const MAX_SEALED_INDEX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_INBOX_FILE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_AGENT_RESULTS_INDEX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SENT_DMS_FILE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum number of locally persisted text inbox entries retained per pen.
+pub const MAX_INBOX_ENTRIES: usize = 5_000;
+
+/// Maximum number of locally persisted raw `AgentResult` blobs retained per pen.
+pub const MAX_AGENT_RESULTS: usize = 2_000;
+
+/// Maximum number of locally persisted sealed-at-rest `SecretDrop` blobs retained per pen.
+pub const MAX_SEALED_SECRETS: usize = 1_000;
 
 /// Maximum number of locally persisted sent DM echo entries retained per pen.
 pub const MAX_SENT_DM_ENTRIES: usize = 500;
@@ -209,14 +218,53 @@ fn write_doors_index_locked(root_dir: &Path, doors: &[PoboxDoorIndexEntry]) -> R
 }
 
 /// Stores `secret` in [`KeychainSlot::door_hybrid_kem`] and records only
-/// `(door_id_hex, group_id_hex, expires_at_unix)` in `pobox_doors.json` (`0600`).
+/// `(door_id_hex, group_id_hex, expires_at_unix)` in `pobox_doors.json` (`0600`), performing both
+/// mutations under ONE exclusive `.state.lock` while verifying `secret.group_id` still exists in
+/// `client_state.json` when initialized so a concurrent `hogman leave` cannot race it.
 pub fn save_door_secret(
     store: &ClientStore,
     keychain: &dyn KeychainStore,
     secret: &StoredDoorSecret,
 ) -> Result<()> {
+    save_door_secret_inner(store, keychain, secret, false)
+}
+
+/// Same as [`save_door_secret`], unconditionally requiring `secret.group_id` to exist in
+/// `client_state.json` under `.state.lock` (used by `open_pobox_door`).
+pub(crate) fn save_door_secret_for_pen(
+    store: &ClientStore,
+    keychain: &dyn KeychainStore,
+    secret: &StoredDoorSecret,
+) -> Result<()> {
+    save_door_secret_inner(store, keychain, secret, true)
+}
+
+fn save_door_secret_inner(
+    store: &ClientStore,
+    keychain: &dyn KeychainStore,
+    secret: &StoredDoorSecret,
+    require_state_file: bool,
+) -> Result<()> {
     let encoded = secret.to_canonical_cbor()?;
     let slot = KeychainSlot::door_hybrid_kem(secret.door_id);
+
+    let _lock = acquire_state_lock_exclusive(store.root_dir())?;
+    let state_path = store.root_dir().join("client_state.json");
+    let state_exists = match std::fs::symlink_metadata(&state_path) {
+        Ok(_) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => return Err(CliError::Io(err)),
+    };
+    if require_state_file || state_exists {
+        let pens = read_persisted_pens(store.root_dir())?;
+        if !pens.contains_key(&secret.group_id) {
+            return Err(CliError::Config(format!(
+                "pen {} not found in client_state.json; refusing to store door secret",
+                secret.group_id.to_hex()
+            )));
+        }
+    }
+
     keychain.store_secret(
         &slot,
         KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
@@ -224,7 +272,6 @@ pub fn save_door_secret(
     )?;
 
     let res = (|| -> Result<()> {
-        let _lock = acquire_state_lock_exclusive(store.root_dir())?;
         let mut doors = read_doors_index_locked(store.root_dir())?;
         let door_id_hex = hex::encode(secret.door_id);
         doors.retain(|e| e.door_id_hex != door_id_hex);
@@ -264,14 +311,15 @@ pub fn load_door_secret(
     Ok(Some(secret))
 }
 
-/// Deletes a door's secret from [`KeychainSlot::door_hybrid_kem`] and removes it from `pobox_doors.json`.
+/// Deletes a door's secret from [`KeychainSlot::door_hybrid_kem`] and removes it from
+/// `pobox_doors.json` atomically under ONE exclusive `.state.lock`.
 pub fn delete_door_secret(
     store: &ClientStore,
     keychain: &dyn KeychainStore,
     door_id: &[u8; POBOX_ID_LEN],
 ) -> Result<()> {
-    keychain.delete_secret(&KeychainSlot::door_hybrid_kem(*door_id))?;
     let _lock = acquire_state_lock_exclusive(store.root_dir())?;
+    keychain.delete_secret(&KeychainSlot::door_hybrid_kem(*door_id))?;
     let mut doors = read_doors_index_locked(store.root_dir())?;
     let door_id_hex = hex::encode(door_id);
     let before = doors.len();
@@ -730,31 +778,131 @@ fn read_sealed_index_locked(
     Ok(parsed.items)
 }
 
+#[derive(Serialize)]
+struct BorrowedSealedSecretsIndex<'a> {
+    version: u16,
+    items: &'a [SealedSecretIndexEntry],
+}
+
+fn serialize_sealed_index_bounded(
+    items: &mut Vec<SealedSecretIndexEntry>,
+    keep_key: Option<(&str, &str)>,
+    max_entries: usize,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, Vec<SealedSecretIndexEntry>)> {
+    let mut kept_special: Option<SealedSecretIndexEntry> = None;
+    if let Some((keep_sender, keep_msg_id)) = keep_key
+        && let Some(pos) = items
+            .iter()
+            .position(|e| e.sender_pubkey_hex == keep_sender && e.msg_id_hex == keep_msg_id)
+    {
+        kept_special = Some(items.remove(pos));
+    }
+
+    items.sort_by(|a, b| {
+        a.expires_at_unix
+            .cmp(&b.expires_at_unix)
+            .then_with(|| a.sender_pubkey_hex.cmp(&b.sender_pubkey_hex))
+            .then_with(|| a.msg_id_hex.cmp(&b.msg_id_hex))
+    });
+
+    let mut evicted = Vec::new();
+    let max_others = if kept_special.is_some() {
+        max_entries.saturating_sub(1)
+    } else {
+        max_entries
+    };
+    if items.len() > max_others {
+        let excess = items.len() - max_others;
+        evicted.extend(items.drain(0..excess));
+    }
+
+    // Place any newly added entry at the back so dropping oldest `other` entries from the front
+    // preserves the newest entry unless even it alone exceeds `max_bytes`.
+    if let Some(special) = kept_special {
+        items.push(special);
+    }
+
+    let serialize_slice = |slice: &[SealedSecretIndexEntry]| -> Result<Vec<u8>> {
+        serde_json::to_vec_pretty(&BorrowedSealedSecretsIndex {
+            version: 1,
+            items: slice,
+        })
+        .map_err(|err| CliError::Config(format!("failed serializing sealed secrets index: {err}")))
+    };
+
+    let bytes = serialize_slice(items)?;
+    if bytes.len() > max_bytes {
+        let mut lo = 1usize;
+        let mut hi = items.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let probe = serialize_slice(&items[mid..])?;
+            if probe.len() <= max_bytes {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        evicted.extend(items.drain(0..lo));
+    }
+
+    items.sort_by(|a, b| {
+        a.expires_at_unix
+            .cmp(&b.expires_at_unix)
+            .then_with(|| a.sender_pubkey_hex.cmp(&b.sender_pubkey_hex))
+            .then_with(|| a.msg_id_hex.cmp(&b.msg_id_hex))
+    });
+    let final_bytes = serialize_slice(items)?;
+    if final_bytes.len() > max_bytes {
+        return Err(CliError::Config(format!(
+            "sealed secrets index ({} bytes) exceeds maximum {max_bytes}-byte limit",
+            final_bytes.len()
+        )));
+    }
+    Ok((final_bytes, evicted))
+}
+
 fn write_sealed_index_locked(
     root_dir: &Path,
     group_id: &GroupId,
     items: &[SealedSecretIndexEntry],
 ) -> Result<()> {
-    let file = SealedSecretsIndexFile {
-        version: 1,
-        items: items.to_vec(),
-    };
-    let bytes = serde_json::to_vec_pretty(&file).map_err(|err| {
-        CliError::Config(format!("failed serializing sealed secrets index: {err}"))
-    })?;
+    let mut bounded = items.to_vec();
+    let (bytes, _evicted) = serialize_sealed_index_bounded(
+        &mut bounded,
+        None,
+        MAX_SEALED_SECRETS,
+        MAX_SEALED_INDEX_BYTES,
+    )?;
     atomic_write_private(&sealed_secrets_index_path(root_dir, group_id), &bytes)
 }
 
-/// Persists an accepted `SecretDrop` strictly as sealed `DirectEnvelope` canonical CBOR (`0600`)
-/// under a sender-scoped filename `<sender_pubkey_hex>_<msg_id_hex>.cbor` with a local TTL expiry
-/// (NO plaintext is ever written to disk).
-pub fn store_sealed_secret(
-    store: &ClientStore,
+fn wipe_evicted_sealed_blobs(
+    root_dir: &Path,
+    group_id: &GroupId,
+    evicted: &[SealedSecretIndexEntry],
+) {
+    for ev in evicted {
+        if let Ok(msg_id) = decode_lower_hex_fixed::<POBOX_ID_LEN>(&ev.msg_id_hex, "msg_id")
+            && let Ok(path) =
+                sealed_secret_file_path(root_dir, group_id, &ev.sender_pubkey_hex, &msg_id)
+        {
+            let _ = wipe_and_remove_private_file(&path);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn store_sealed_secret_locked_with_limits(
+    root_dir: &Path,
     group_id: &GroupId,
     sender_pubkey_hex: &str,
     msg_id: &[u8; POBOX_ID_LEN],
     envelope_cbor: &[u8],
     expires_at_unix: i64,
+    max_entries: usize,
+    max_bytes: usize,
 ) -> Result<()> {
     validate_sender_pubkey_hex(sender_pubkey_hex)?;
     if envelope_cbor.is_empty() || envelope_cbor.len() > MAX_POBOX_ENVELOPE_BYTES {
@@ -768,25 +916,97 @@ pub fn store_sealed_secret(
             "sealed secret expires_at_unix must be > 0".to_owned(),
         ));
     }
-    let path = sealed_secret_file_path(store.root_dir(), group_id, sender_pubkey_hex, msg_id)?;
-    let _lock = acquire_state_lock_exclusive(store.root_dir())?;
-    ensure_private_dir(&sealed_secrets_dir(store.root_dir(), group_id))?;
+    let path = sealed_secret_file_path(root_dir, group_id, sender_pubkey_hex, msg_id)?;
+    ensure_private_dir(&sealed_secrets_dir(root_dir, group_id))?;
     atomic_write_private(&path, envelope_cbor)?;
-    let mut items = read_sealed_index_locked(store.root_dir(), group_id)?;
+
+    let mut items = read_sealed_index_locked(root_dir, group_id)?;
     let msg_id_hex = hex::encode(msg_id);
     items.retain(|e| !(e.sender_pubkey_hex == sender_pubkey_hex && e.msg_id_hex == msg_id_hex));
     items.push(SealedSecretIndexEntry {
         sender_pubkey_hex: sender_pubkey_hex.to_owned(),
-        msg_id_hex,
+        msg_id_hex: msg_id_hex.clone(),
         expires_at_unix,
     });
-    items.sort_by(|a, b| {
-        a.expires_at_unix
-            .cmp(&b.expires_at_unix)
-            .then_with(|| a.sender_pubkey_hex.cmp(&b.sender_pubkey_hex))
-            .then_with(|| a.msg_id_hex.cmp(&b.msg_id_hex))
-    });
-    write_sealed_index_locked(store.root_dir(), group_id, &items)
+    let (bytes, evicted) = serialize_sealed_index_bounded(
+        &mut items,
+        Some((sender_pubkey_hex, &msg_id_hex)),
+        max_entries,
+        max_bytes,
+    )?;
+    if !items
+        .iter()
+        .any(|e| e.sender_pubkey_hex == sender_pubkey_hex && e.msg_id_hex == msg_id_hex)
+    {
+        let _ = wipe_and_remove_private_file(&path);
+        return Err(CliError::Config(format!(
+            "sealed secrets index cannot fit entry within {max_bytes}-byte cap"
+        )));
+    }
+    atomic_write_private(&sealed_secrets_index_path(root_dir, group_id), &bytes)?;
+    wipe_evicted_sealed_blobs(root_dir, group_id, &evicted);
+    Ok(())
+}
+
+/// Persists an accepted `SecretDrop` strictly as sealed `DirectEnvelope` canonical CBOR (`0600`)
+/// under a sender-scoped filename `<sender_pubkey_hex>_<msg_id_hex>.cbor` with a local TTL expiry
+/// (NO plaintext is ever written to disk), evicting soonest-expiring entries and zero-wiping their
+/// blobs before writing so `index.json` never exceeds `MAX_SEALED_INDEX_BYTES`.
+pub fn store_sealed_secret(
+    store: &ClientStore,
+    group_id: &GroupId,
+    sender_pubkey_hex: &str,
+    msg_id: &[u8; POBOX_ID_LEN],
+    envelope_cbor: &[u8],
+    expires_at_unix: i64,
+) -> Result<()> {
+    let _lock = acquire_state_lock_exclusive(store.root_dir())?;
+    store_sealed_secret_locked_with_limits(
+        store.root_dir(),
+        group_id,
+        sender_pubkey_hex,
+        msg_id,
+        envelope_cbor,
+        expires_at_unix,
+        MAX_SEALED_SECRETS,
+        MAX_SEALED_INDEX_BYTES,
+    )
+}
+
+/// Under ONE exclusive `.state.lock`, reloads authoritative `replay.json`, checks
+/// `check_and_record` BEFORE persisting (skipping persistence when already recorded so a
+/// zero-wiped `SecretDrop` can NEVER be resurrected), and persists the sealed CBOR + index
+/// strictly BEFORE atomically writing `replay.json`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_and_store_sealed_secret_atomic(
+    store: &ClientStore,
+    group_id: &GroupId,
+    sender_pk: [u8; 32],
+    sender_pubkey_hex: &str,
+    msg_id: &[u8; POBOX_ID_LEN],
+    sent_at_unix: i64,
+    now_unix: i64,
+    envelope_cbor: &[u8],
+    expires_at_unix: i64,
+) -> Result<bool> {
+    let _lock = acquire_state_lock_exclusive(store.root_dir())?;
+    let rp_path = replay_path(store.root_dir(), group_id);
+    let mut cache = PoboxReplayCache::load_from_path(&rp_path)?;
+    if !cache.check_and_record(sender_pk, *msg_id, sent_at_unix, now_unix)? {
+        return Ok(false);
+    }
+    store_sealed_secret_locked_with_limits(
+        store.root_dir(),
+        group_id,
+        sender_pubkey_hex,
+        msg_id,
+        envelope_cbor,
+        expires_at_unix,
+        MAX_SEALED_SECRETS,
+        MAX_SEALED_INDEX_BYTES,
+    )?;
+    cache.save_to_path(&rp_path)?;
+    Ok(true)
 }
 
 /// Lists all pending sealed-at-rest `SecretDrop` index entries for `group_id`.
@@ -960,28 +1180,92 @@ fn read_inbox_locked(root_dir: &Path, group_id: &GroupId) -> Result<PersistedInb
         .map_err(|err| CliError::Config(format!("corrupt PO Box inbox: {err}")))
 }
 
-fn write_inbox_locked(
+#[derive(Serialize)]
+struct BorrowedInboxFile<'a> {
+    version: u16,
+    shout_cursor: u64,
+    entries: &'a [InboxEntry],
+}
+
+fn serialize_inbox_bounded(
+    inbox: &mut PersistedInboxFile,
+    max_entries: usize,
+    max_bytes: usize,
+) -> Result<Vec<u8>> {
+    if inbox.entries.len() > max_entries {
+        let excess = inbox.entries.len() - max_entries;
+        inbox.entries.drain(0..excess);
+    }
+    let serialize_slice = |slice: &[InboxEntry]| -> Result<Vec<u8>> {
+        serde_json::to_vec_pretty(&BorrowedInboxFile {
+            version: inbox.version,
+            shout_cursor: inbox.shout_cursor,
+            entries: slice,
+        })
+        .map_err(|err| CliError::Config(format!("failed serializing PO Box inbox: {err}")))
+    };
+
+    let bytes = serialize_slice(&inbox.entries)?;
+    if bytes.len() <= max_bytes {
+        return Ok(bytes);
+    }
+
+    let mut lo = 1usize;
+    let mut hi = inbox.entries.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let probe = serialize_slice(&inbox.entries[mid..])?;
+        if probe.len() <= max_bytes {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    inbox.entries.drain(0..lo);
+    let final_bytes = serialize_slice(&inbox.entries)?;
+    if final_bytes.len() > max_bytes {
+        return Err(CliError::Config(format!(
+            "PO Box inbox ({} bytes) exceeds maximum {max_bytes}-byte limit",
+            final_bytes.len()
+        )));
+    }
+    Ok(final_bytes)
+}
+
+fn write_inbox_locked_with_limits(
     root_dir: &Path,
     group_id: &GroupId,
-    inbox: &PersistedInboxFile,
+    inbox: &mut PersistedInboxFile,
+    max_entries: usize,
+    max_bytes: usize,
 ) -> Result<()> {
-    let bytes = serde_json::to_vec_pretty(inbox)
-        .map_err(|err| CliError::Config(format!("failed serializing PO Box inbox: {err}")))?;
+    let bytes = serialize_inbox_bounded(inbox, max_entries, max_bytes)?;
     atomic_write_private(&inbox_path(root_dir, group_id), &bytes)
 }
 
-/// Appends text inbox entries deduplicated strictly by `(sender_pubkey_hex, msg_id_hex)`.
-/// Returns the number of newly inserted entries.
-pub fn append_inbox_entries(
-    store: &ClientStore,
+fn write_inbox_locked(
+    root_dir: &Path,
+    group_id: &GroupId,
+    inbox: &mut PersistedInboxFile,
+) -> Result<()> {
+    write_inbox_locked_with_limits(
+        root_dir,
+        group_id,
+        inbox,
+        MAX_INBOX_ENTRIES,
+        MAX_INBOX_FILE_BYTES,
+    )
+}
+
+fn append_inbox_entries_locked_with_limits(
+    root_dir: &Path,
     group_id: &GroupId,
     new_entries: &[InboxEntry],
-) -> Result<usize> {
-    if new_entries.is_empty() {
-        return Ok(0);
-    }
-    let _lock = acquire_state_lock_exclusive(store.root_dir())?;
-    let mut inbox = read_inbox_locked(store.root_dir(), group_id)?;
+    advance_shout_cursor_to: Option<u64>,
+    max_entries: usize,
+    max_bytes: usize,
+) -> Result<(usize, u64)> {
+    let mut inbox = read_inbox_locked(root_dir, group_id)?;
     let mut seen: BTreeSet<(String, String)> = inbox
         .entries
         .iter()
@@ -1005,10 +1289,109 @@ pub fn append_inbox_entries(
             inserted += 1;
         }
     }
-    if inserted > 0 {
-        inbox.version = 1;
-        write_inbox_locked(store.root_dir(), group_id, &inbox)?;
+    let mut cursor_changed = false;
+    if let Some(new_after_seq) = advance_shout_cursor_to
+        && new_after_seq > inbox.shout_cursor
+    {
+        inbox.shout_cursor = new_after_seq;
+        cursor_changed = true;
     }
+    if inserted > 0 || cursor_changed {
+        inbox.version = 1;
+        write_inbox_locked_with_limits(root_dir, group_id, &mut inbox, max_entries, max_bytes)?;
+    }
+    Ok((inserted, inbox.shout_cursor))
+}
+
+/// Verified text message (direct or shout) queued for batched single-lock replay check and
+/// inbox persistence.
+pub(crate) struct PendingInboxMessage {
+    pub sender_pk: [u8; 32],
+    pub msg_id: [u8; POBOX_ID_LEN],
+    pub sent_at_unix: i64,
+    pub entry: InboxEntry,
+}
+
+/// Summary returned by [`record_and_append_inbox_batch_atomic`].
+pub(crate) struct InboxBatchCommitOutcome {
+    pub accepted_count: usize,
+    pub duplicate_count: usize,
+    pub shout_cursor: u64,
+}
+
+/// Under ONE exclusive `.state.lock`, reloads authoritative `replay.json` ONCE (zero cloning),
+/// runs `check_and_record` in-place for every message in `messages`, writes all newly accepted
+/// `InboxEntry` items (and optional monotonic `shout_cursor`) to `inbox.json` in ONE bounded
+/// atomic write strictly BEFORE atomically writing `replay.json` ONCE.
+pub(crate) fn record_and_append_inbox_batch_atomic(
+    store: &ClientStore,
+    group_id: &GroupId,
+    messages: &[PendingInboxMessage],
+    now_unix: i64,
+    advance_shout_cursor_to: Option<u64>,
+) -> Result<InboxBatchCommitOutcome> {
+    let _lock = acquire_state_lock_exclusive(store.root_dir())?;
+    let rp_path = replay_path(store.root_dir(), group_id);
+
+    let mut accepted_entries = Vec::with_capacity(messages.len());
+    let mut duplicate_count = 0usize;
+    let mut cache_opt = None;
+
+    if !messages.is_empty() {
+        let mut cache = PoboxReplayCache::load_from_path(&rp_path)?;
+        for msg in messages {
+            if cache.check_and_record(msg.sender_pk, msg.msg_id, msg.sent_at_unix, now_unix)? {
+                accepted_entries.push(msg.entry.clone());
+            } else {
+                duplicate_count += 1;
+            }
+        }
+        cache_opt = Some(cache);
+    }
+
+    let accepted_count = accepted_entries.len();
+    let (_, shout_cursor) = append_inbox_entries_locked_with_limits(
+        store.root_dir(),
+        group_id,
+        &accepted_entries,
+        advance_shout_cursor_to,
+        MAX_INBOX_ENTRIES,
+        MAX_INBOX_FILE_BYTES,
+    )?;
+
+    if accepted_count > 0
+        && let Some(cache) = cache_opt
+    {
+        cache.save_to_path(&rp_path)?;
+    }
+
+    Ok(InboxBatchCommitOutcome {
+        accepted_count,
+        duplicate_count,
+        shout_cursor,
+    })
+}
+
+/// Appends text inbox entries deduplicated strictly by `(sender_pubkey_hex, msg_id_hex)`,
+/// evicting oldest entries before writing so `inbox.json` never exceeds `MAX_INBOX_FILE_BYTES`.
+/// Returns the number of newly inserted entries.
+pub fn append_inbox_entries(
+    store: &ClientStore,
+    group_id: &GroupId,
+    new_entries: &[InboxEntry],
+) -> Result<usize> {
+    if new_entries.is_empty() {
+        return Ok(0);
+    }
+    let _lock = acquire_state_lock_exclusive(store.root_dir())?;
+    let (inserted, _) = append_inbox_entries_locked_with_limits(
+        store.root_dir(),
+        group_id,
+        new_entries,
+        None,
+        MAX_INBOX_ENTRIES,
+        MAX_INBOX_FILE_BYTES,
+    )?;
     Ok(inserted)
 }
 
@@ -1035,7 +1418,7 @@ pub fn advance_shout_cursor(
     if new_after_seq > inbox.shout_cursor {
         inbox.version = 1;
         inbox.shout_cursor = new_after_seq;
-        write_inbox_locked(store.root_dir(), group_id, &inbox)?;
+        write_inbox_locked(store.root_dir(), group_id, &mut inbox)?;
     }
     Ok(inbox.shout_cursor)
 }
@@ -1093,24 +1476,131 @@ fn read_agent_results_index_locked(
     Ok(parsed.items)
 }
 
-fn write_agent_results_index_locked(
+#[derive(Serialize)]
+struct BorrowedAgentResultsIndex<'a> {
+    version: u16,
+    items: &'a [AgentResultMeta],
+}
+
+fn serialize_agent_results_index_bounded(
+    items: &mut Vec<AgentResultMeta>,
+    max_entries: usize,
+    max_bytes: usize,
+) -> Result<(Vec<u8>, Vec<AgentResultMeta>)> {
+    let mut evicted = Vec::new();
+    if items.len() > max_entries {
+        let excess = items.len() - max_entries;
+        evicted.extend(items.drain(0..excess));
+    }
+
+    let serialize_slice = |slice: &[AgentResultMeta]| -> Result<Vec<u8>> {
+        serde_json::to_vec_pretty(&BorrowedAgentResultsIndex {
+            version: 1,
+            items: slice,
+        })
+        .map_err(|err| CliError::Config(format!("failed serializing agent results index: {err}")))
+    };
+
+    let bytes = serialize_slice(items)?;
+    if bytes.len() <= max_bytes {
+        return Ok((bytes, evicted));
+    }
+
+    let mut lo = 1usize;
+    let mut hi = items.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let probe = serialize_slice(&items[mid..])?;
+        if probe.len() <= max_bytes {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    evicted.extend(items.drain(0..lo));
+    let final_bytes = serialize_slice(items)?;
+    if final_bytes.len() > max_bytes {
+        return Err(CliError::Config(format!(
+            "agent results index ({} bytes) exceeds maximum {max_bytes}-byte limit",
+            final_bytes.len()
+        )));
+    }
+    Ok((final_bytes, evicted))
+}
+
+fn wipe_evicted_agent_result_blobs(
     root_dir: &Path,
     group_id: &GroupId,
-    items: &[AgentResultMeta],
-) -> Result<()> {
-    let file = AgentResultsIndexFile {
-        version: 1,
-        items: items.to_vec(),
-    };
-    let bytes = serde_json::to_vec_pretty(&file).map_err(|err| {
-        CliError::Config(format!("failed serializing agent results index: {err}"))
-    })?;
-    atomic_write_private(&agent_results_index_path(root_dir, group_id), &bytes)
+    evicted: &[AgentResultMeta],
+) {
+    for ev in evicted {
+        if let Ok(msg_id) = decode_lower_hex_fixed::<POBOX_ID_LEN>(&ev.msg_id_hex, "msg_id")
+            && let Ok(path) =
+                agent_result_file_path(root_dir, group_id, &ev.sender_pubkey_hex, &msg_id)
+        {
+            let _ = wipe_and_remove_private_file(&path);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn store_agent_result_locked_with_limits(
+    root_dir: &Path,
+    group_id: &GroupId,
+    sender_pubkey_hex: &str,
+    msg_id: &[u8; POBOX_ID_LEN],
+    sent_at_unix: i64,
+    received_at_unix: i64,
+    payload: &[u8],
+    max_entries: usize,
+    max_bytes: usize,
+) -> Result<bool> {
+    validate_sender_pubkey_hex(sender_pubkey_hex)?;
+    if payload.len() > MAX_AGENT_RESULT_BYTES {
+        return Err(CliError::Config(format!(
+            "AgentResult payload ({} bytes) exceeds maximum {MAX_AGENT_RESULT_BYTES}",
+            payload.len()
+        )));
+    }
+    let path = agent_result_file_path(root_dir, group_id, sender_pubkey_hex, msg_id)?;
+    let mut items = read_agent_results_index_locked(root_dir, group_id)?;
+    let msg_id_hex = hex::encode(msg_id);
+    if items
+        .iter()
+        .any(|e| e.sender_pubkey_hex == sender_pubkey_hex && e.msg_id_hex == msg_id_hex)
+    {
+        return Ok(false);
+    }
+    ensure_private_dir(&agent_results_dir(root_dir, group_id))?;
+    atomic_write_private(&path, payload)?;
+    items.push(AgentResultMeta {
+        sender_pubkey_hex: sender_pubkey_hex.to_owned(),
+        msg_id_hex: msg_id_hex.clone(),
+        sent_at_unix,
+        received_at_unix,
+        byte_len: payload.len(),
+    });
+    let (bytes, evicted) =
+        serialize_agent_results_index_bounded(&mut items, max_entries, max_bytes)?;
+    if !items
+        .iter()
+        .any(|e| e.sender_pubkey_hex == sender_pubkey_hex && e.msg_id_hex == msg_id_hex)
+    {
+        let _ = wipe_and_remove_private_file(&path);
+        return Err(CliError::Config(format!(
+            "agent results index cannot fit entry within {max_bytes}-byte cap"
+        )));
+    }
+    atomic_write_private(&agent_results_index_path(root_dir, group_id), &bytes)?;
+    wipe_evicted_agent_result_blobs(root_dir, group_id, &evicted);
+    Ok(true)
 }
 
 /// Persists raw `AgentResult` bytes in a separate sender-scoped `0600` file
 /// (`<sender_pubkey_hex>_<msg_id_hex>.bin`) BEFORE calling `/ack`,
-/// deduplicated by `(sender_pubkey_hex, msg_id_hex)`. Never logs or renders raw bytes.
+/// deduplicated by `(sender_pubkey_hex, msg_id_hex)`, evicting oldest entries and unlinking their
+/// `.bin` blobs before writing so `index.json` never exceeds `MAX_AGENT_RESULTS_INDEX_BYTES`.
+/// Never logs or renders raw bytes.
 pub fn store_agent_result(
     store: &ClientStore,
     group_id: &GroupId,
@@ -1120,33 +1610,52 @@ pub fn store_agent_result(
     received_at_unix: i64,
     payload: &[u8],
 ) -> Result<bool> {
-    validate_sender_pubkey_hex(sender_pubkey_hex)?;
-    if payload.len() > MAX_AGENT_RESULT_BYTES {
-        return Err(CliError::Config(format!(
-            "AgentResult payload ({} bytes) exceeds maximum {MAX_AGENT_RESULT_BYTES}",
-            payload.len()
-        )));
-    }
-    let path = agent_result_file_path(store.root_dir(), group_id, sender_pubkey_hex, msg_id)?;
     let _lock = acquire_state_lock_exclusive(store.root_dir())?;
-    let mut items = read_agent_results_index_locked(store.root_dir(), group_id)?;
-    let msg_id_hex = hex::encode(msg_id);
-    if items
-        .iter()
-        .any(|e| e.sender_pubkey_hex == sender_pubkey_hex && e.msg_id_hex == msg_id_hex)
-    {
-        return Ok(false);
-    }
-    ensure_private_dir(&agent_results_dir(store.root_dir(), group_id))?;
-    atomic_write_private(&path, payload)?;
-    items.push(AgentResultMeta {
-        sender_pubkey_hex: sender_pubkey_hex.to_owned(),
-        msg_id_hex,
+    store_agent_result_locked_with_limits(
+        store.root_dir(),
+        group_id,
+        sender_pubkey_hex,
+        msg_id,
         sent_at_unix,
         received_at_unix,
-        byte_len: payload.len(),
-    });
-    write_agent_results_index_locked(store.root_dir(), group_id, &items)?;
+        payload,
+        MAX_AGENT_RESULTS,
+        MAX_AGENT_RESULTS_INDEX_BYTES,
+    )
+}
+
+/// Under ONE exclusive `.state.lock`, reloads authoritative `replay.json`, checks
+/// `check_and_record` BEFORE persisting, and persists the raw `AgentResult` blob + bounded index
+/// strictly BEFORE atomically writing `replay.json`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_and_store_agent_result_atomic(
+    store: &ClientStore,
+    group_id: &GroupId,
+    sender_pk: [u8; 32],
+    sender_pubkey_hex: &str,
+    msg_id: &[u8; POBOX_ID_LEN],
+    sent_at_unix: i64,
+    now_unix: i64,
+    payload: &[u8],
+) -> Result<bool> {
+    let _lock = acquire_state_lock_exclusive(store.root_dir())?;
+    let rp_path = replay_path(store.root_dir(), group_id);
+    let mut cache = PoboxReplayCache::load_from_path(&rp_path)?;
+    if !cache.check_and_record(sender_pk, *msg_id, sent_at_unix, now_unix)? {
+        return Ok(false);
+    }
+    let _ = store_agent_result_locked_with_limits(
+        store.root_dir(),
+        group_id,
+        sender_pubkey_hex,
+        msg_id,
+        sent_at_unix,
+        now_unix,
+        payload,
+        MAX_AGENT_RESULTS,
+        MAX_AGENT_RESULTS_INDEX_BYTES,
+    )?;
+    cache.save_to_path(&rp_path)?;
     Ok(true)
 }
 
@@ -1208,23 +1717,56 @@ fn read_sent_dms_locked(root_dir: &Path, group_id: &GroupId) -> Result<Vec<SentD
     Ok(parsed.entries)
 }
 
+#[derive(Serialize)]
+struct BorrowedSentDmsFile<'a> {
+    version: u16,
+    entries: &'a [SentDmEntry],
+}
+
 fn write_sent_dms_locked(
     root_dir: &Path,
     group_id: &GroupId,
-    entries: &[SentDmEntry],
+    entries: &mut Vec<SentDmEntry>,
 ) -> Result<()> {
-    let file = PersistedSentDmsFile {
-        version: 1,
-        entries: entries.to_vec(),
+    if entries.len() > MAX_SENT_DM_ENTRIES {
+        let excess = entries.len() - MAX_SENT_DM_ENTRIES;
+        entries.drain(0..excess);
+    }
+    let serialize_slice = |slice: &[SentDmEntry]| -> Result<Vec<u8>> {
+        serde_json::to_vec_pretty(&BorrowedSentDmsFile {
+            version: 1,
+            entries: slice,
+        })
+        .map_err(|err| CliError::Config(format!("failed serializing PO Box sent_dms.json: {err}")))
     };
-    let bytes = serde_json::to_vec_pretty(&file).map_err(|err| {
-        CliError::Config(format!("failed serializing PO Box sent_dms.json: {err}"))
-    })?;
+    let mut bytes = serialize_slice(entries)?;
+    if bytes.len() > MAX_SENT_DMS_FILE_BYTES {
+        let mut lo = 1usize;
+        let mut hi = entries.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let probe = serialize_slice(&entries[mid..])?;
+            if probe.len() <= MAX_SENT_DMS_FILE_BYTES {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        entries.drain(0..lo);
+        bytes = serialize_slice(entries)?;
+        if bytes.len() > MAX_SENT_DMS_FILE_BYTES {
+            return Err(CliError::Config(format!(
+                "PO Box sent_dms.json ({} bytes) exceeds maximum {MAX_SENT_DMS_FILE_BYTES}-byte limit",
+                bytes.len()
+            )));
+        }
+    }
     atomic_write_private(&sent_dms_path(root_dir, group_id), &bytes)
 }
 
 /// Appends one local sent DM echo record to `<state_dir>/pobox/<gid>/sent_dms.json` (`0600`),
-/// deduplicating by `msg_id_hex` and keeping only the most recent [`MAX_SENT_DM_ENTRIES`] items.
+/// deduplicating by `msg_id_hex` and keeping only the most recent [`MAX_SENT_DM_ENTRIES`] items
+/// strictly below `MAX_SENT_DMS_FILE_BYTES`.
 pub fn append_sent_dm_entry(
     store: &ClientStore,
     group_id: &GroupId,
@@ -1247,11 +1789,7 @@ pub fn append_sent_dm_entry(
         return Ok(());
     }
     entries.push(entry);
-    if entries.len() > MAX_SENT_DM_ENTRIES {
-        let excess = entries.len() - MAX_SENT_DM_ENTRIES;
-        entries.drain(0..excess);
-    }
-    write_sent_dms_locked(store.root_dir(), group_id, &entries)
+    write_sent_dms_locked(store.root_dir(), group_id, &mut entries)
 }
 
 /// Lists all locally persisted sent DM echo entries for `group_id`.
@@ -1884,6 +2422,198 @@ mod tests {
             bounded[MAX_SENT_DM_ENTRIES - 1].body_text,
             format!("msg {}", MAX_SENT_DM_ENTRIES + 15)
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cc03_bounded_eviction_never_exceeds_read_caps_and_unlinks_evicted_blobs() {
+        let dir = temp_store_dir("cc03-bounded");
+        let store = ClientStore::open(dir.clone()).unwrap();
+        let gid = GroupId::generate().unwrap();
+        let sender_hex = hex::encode([0x33; 32]);
+
+        // 1. Inbox bounded by BOTH count and byte cap; read_inbox_locked always succeeds.
+        let mut batch = Vec::new();
+        for i in 1u64..=10 {
+            batch.push(InboxEntry {
+                kind: InboxKind::DirectText,
+                sender_pubkey_hex: sender_hex.clone(),
+                msg_id_hex: hex::encode(msg_id_from_u64(i)),
+                sent_at_unix: 1_000 + i as i64,
+                received_at_unix: 1_000 + i as i64,
+                shout_seq: None,
+                body_text: format!("msg-{i}-{}", "x".repeat(400)),
+            });
+        }
+        let tight_inbox_cap = 2_000usize;
+        {
+            let _lock = acquire_state_lock_exclusive(store.root_dir()).unwrap();
+            append_inbox_entries_locked_with_limits(
+                store.root_dir(),
+                &gid,
+                &batch,
+                None,
+                5,
+                tight_inbox_cap,
+            )
+            .unwrap();
+        }
+        let inbox_bytes = fs::read(inbox_path(&dir, &gid)).unwrap();
+        assert!(
+            inbox_bytes.len() <= tight_inbox_cap,
+            "inbox.json ({} bytes) exceeded cap {tight_inbox_cap}",
+            inbox_bytes.len()
+        );
+        let retained_inbox = list_inbox_entries(&store, &gid).unwrap();
+        assert!(!retained_inbox.is_empty() && retained_inbox.len() <= 5);
+        // Newest entry (msg-10) MUST be retained while oldest (msg-1) was evicted.
+        assert!(
+            retained_inbox
+                .last()
+                .unwrap()
+                .body_text
+                .starts_with("msg-10-")
+        );
+        assert!(
+            !retained_inbox
+                .iter()
+                .any(|e| e.body_text.starts_with("msg-1-"))
+        );
+
+        // 2. AgentResult bounded eviction unlinks evicted `.bin` blobs from disk!
+        let tight_agent_cap = 1_100usize;
+        for i in 1u64..=8 {
+            let _lock = acquire_state_lock_exclusive(store.root_dir()).unwrap();
+            store_agent_result_locked_with_limits(
+                store.root_dir(),
+                &gid,
+                &sender_hex,
+                &msg_id_from_u64(i),
+                2_000 + i as i64,
+                2_000 + i as i64,
+                &[i as u8; 64],
+                4,
+                tight_agent_cap,
+            )
+            .unwrap();
+        }
+        let agent_index_bytes = fs::read(agent_results_index_path(&dir, &gid)).unwrap();
+        assert!(
+            agent_index_bytes.len() <= tight_agent_cap,
+            "agent_results/index.json ({} bytes) exceeded cap {tight_agent_cap}",
+            agent_index_bytes.len()
+        );
+        let retained_agents = list_agent_results(&store, &gid).unwrap();
+        assert!(!retained_agents.is_empty() && retained_agents.len() <= 4);
+        assert_eq!(
+            retained_agents.last().unwrap().msg_id_hex,
+            hex::encode(msg_id_from_u64(8))
+        );
+        // Oldest blob (1) MUST be unlinked from disk; newest blob (8) MUST exist.
+        assert!(
+            !agent_result_file_path(&dir, &gid, &sender_hex, &msg_id_from_u64(1))
+                .unwrap()
+                .exists(),
+            "evicted agent_result .bin blob must be unlinked"
+        );
+        assert!(
+            load_agent_result_bytes(&store, &gid, &sender_hex, &msg_id_from_u64(8))
+                .unwrap()
+                .is_some()
+        );
+
+        // 3. SealedSecret bounded eviction zero-wipes & unlinks evicted `.cbor` blobs!
+        let tight_sealed_cap = 950usize;
+        for i in 1u64..=8 {
+            let _lock = acquire_state_lock_exclusive(store.root_dir()).unwrap();
+            store_sealed_secret_locked_with_limits(
+                store.root_dir(),
+                &gid,
+                &sender_hex,
+                &msg_id_from_u64(i),
+                &[i as u8; 64],
+                5_000 + i as i64,
+                4,
+                tight_sealed_cap,
+            )
+            .unwrap();
+        }
+        let sealed_index_bytes = fs::read(sealed_secrets_index_path(&dir, &gid)).unwrap();
+        assert!(
+            sealed_index_bytes.len() <= tight_sealed_cap,
+            "sealed_secrets/index.json ({} bytes) exceeded cap {tight_sealed_cap}",
+            sealed_index_bytes.len()
+        );
+        let retained_sealed = list_sealed_secrets(&store, &gid).unwrap();
+        assert!(!retained_sealed.is_empty() && retained_sealed.len() <= 4);
+        assert_eq!(
+            retained_sealed.last().unwrap().msg_id_hex,
+            hex::encode(msg_id_from_u64(8))
+        );
+        assert!(
+            !sealed_secret_file_path(&dir, &gid, &sender_hex, &msg_id_from_u64(1))
+                .unwrap()
+                .exists(),
+            "evicted sealed secret .cbor blob must be zero-wiped and unlinked"
+        );
+        assert!(
+            read_sealed_secret(&store, &gid, &msg_id_from_u64(8))
+                .unwrap()
+                .is_some()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cc10_save_door_secret_rejects_removed_pen_under_state_lock() {
+        let dir = temp_store_dir("cc10-door-lock");
+        let mut store = ClientStore::open(dir.clone()).unwrap();
+        let kc = LocalFileKeychain::open(dir.join("keys")).unwrap();
+        let sk_owner = hogman_dag::Ed25519SecretKey::generate().unwrap();
+        let sk_dev = hogman_dag::Ed25519SecretKey::generate().unwrap();
+        let sk_rec = hogman_dag::Ed25519SecretKey::generate().unwrap();
+        let gid = GroupId::generate().unwrap();
+        let gh = hogman_dag::EntryHash::from_bytes([0x77; 32]);
+        let rec = crate::state::PenClientRecord::new_active(
+            gid,
+            gh,
+            "doorpen".to_owned(),
+            "pens.example".to_owned(),
+            sk_dev.public_key(),
+            sk_owner.public_key(),
+            sk_rec.public_key(),
+            1,
+            1,
+            1,
+            1,
+            gh,
+            url::Url::parse("https://registry.example").unwrap(),
+            vec![],
+            None,
+        );
+        store.upsert_pen(rec).unwrap();
+
+        let door = StoredDoorSecret {
+            door_id: [0x44; POBOX_ID_LEN],
+            group_id: gid,
+            door_dk: vec![0xaa; 32],
+            door_secret: DoorSecret::from_bytes([0xbb; POBOX_ID_LEN]),
+            expires_at_unix: 9_999,
+            door_open_payload_cbor: vec![1, 2, 3],
+        };
+        save_door_secret_for_pen(&store, &kc, &door).unwrap();
+        assert!(load_door_secret(&kc, &door.door_id).unwrap().is_some());
+        delete_door_secret(&store, &kc, &door.door_id).unwrap();
+
+        // After pen removal (concurrent `hogman leave`), saving a door secret MUST fail closed
+        // and leave zero orphaned keychain slot or doors index entry!
+        store.remove_pen(&gid).unwrap();
+        assert!(save_door_secret(&store, &kc, &door).is_err());
+        assert!(save_door_secret_for_pen(&store, &kc, &door).is_err());
+        assert!(load_door_secret(&kc, &door.door_id).unwrap().is_none());
+        assert!(list_door_index(&store).unwrap().is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

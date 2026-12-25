@@ -72,10 +72,25 @@ pub async fn prepare_issue_grant_target(
     let sk_owner = load_owner_secret_key(keychain, rec.group_id)?;
     let (state, client_opt) =
         sync_owner_log_or_local(store, &rec, &sk_owner, allow_insecure_http, offline).await?;
-    let hydrated_opt =
-        load_or_hydrate_directory(store, keychain, &state, client_opt.as_ref(), &sk_owner)
-            .await
-            .ok();
+    let hydrated_opt = match load_or_hydrate_directory(
+        store,
+        keychain,
+        &state,
+        client_opt.as_ref(),
+        &sk_owner,
+    )
+    .await
+    {
+        Ok(h) => Some(h),
+        Err(err) => {
+            tracing::warn!(
+                pen = %rec.pen_slug,
+                %err,
+                "directory hydration failed while preparing issue-grant target; falling back to cached directory"
+            );
+            None
+        }
+    };
     let empty_dir = DirectorySnapshot {
         pen_slug: rec.pen_slug.clone(),
         ..Default::default()
@@ -138,10 +153,25 @@ pub async fn issue_cert_grant(
         bail!("IssueCertGrant requires pen owner signing key sk_owner");
     }
 
-    let hydrated_opt =
-        load_or_hydrate_directory(store, keychain, &state, client_opt.as_ref(), &sk_owner)
-            .await
-            .ok();
+    let hydrated_opt = match load_or_hydrate_directory(
+        store,
+        keychain,
+        &state,
+        client_opt.as_ref(),
+        &sk_owner,
+    )
+    .await
+    {
+        Ok(h) => Some(h),
+        Err(err) => {
+            tracing::warn!(
+                pen = %rec.pen_slug,
+                %err,
+                "directory hydration failed while issuing CertGrant; falling back to cached directory"
+            );
+            None
+        }
+    };
     let empty_dir = DirectorySnapshot {
         pen_slug: rec.pen_slug.clone(),
         ..Default::default()
@@ -200,7 +230,7 @@ pub async fn issue_cert_grant(
     .sign(&sk_owner)?;
 
     state.apply_entry(entry.clone(), None)?;
-    store.persist_pending_op(&entry)?;
+    store.persist_pending_op_if_pen_active(&entry)?;
     let mut registry_synced = false;
     if let Some(client) = client_opt {
         client
@@ -211,30 +241,34 @@ pub async fn issue_cert_grant(
     }
 
     let auto_renew_enabled = auto_renew;
-    store.mutate_pen_atomic(&rec.group_id, |updated_rec| {
-        updated_rec.record_verified_authority_head(&state);
-        updated_rec.owner_epoch = state.owner_epoch();
-        if let Some(hydrated) = hydrated_opt
-            && (updated_rec.owner_epoch, updated_rec.gmk_epoch)
-                == (state.owner_epoch(), state.gmk_epoch())
-            && hydrated.dir_seq >= updated_rec.directory_seq
-        {
-            updated_rec.directory = Some(hydrated.snapshot);
-            updated_rec.directory_seq = hydrated.dir_seq;
-        }
-        if auto_renew_enabled {
-            updated_rec.record_auto_renew_grant(AutoRenewGrantRecord {
-                grant_id,
-                host_pubkey: host_pk,
-                scope: AutoRenewScope::RootPen,
-                ttl_days,
-                last_renewed_at_unix: now_unix,
-                expires_at_unix,
-            });
-        }
-        Ok(())
-    })?;
-    store.save_pen_authority_log(&state)?;
+    store.mutate_pen_with_locked_post_commit(
+        &rec.group_id,
+        Some(&state),
+        |updated_rec| {
+            updated_rec.record_verified_authority_head(&state);
+            updated_rec.owner_epoch = state.owner_epoch();
+            if let Some(hydrated) = hydrated_opt
+                && (updated_rec.owner_epoch, updated_rec.gmk_epoch)
+                    == (state.owner_epoch(), state.gmk_epoch())
+                && hydrated.dir_seq >= updated_rec.directory_seq
+            {
+                updated_rec.directory = Some(hydrated.snapshot);
+                updated_rec.directory_seq = hydrated.dir_seq;
+            }
+            if auto_renew_enabled {
+                updated_rec.record_auto_renew_grant(AutoRenewGrantRecord {
+                    grant_id,
+                    host_pubkey: host_pk,
+                    scope: AutoRenewScope::RootPen,
+                    ttl_days,
+                    last_renewed_at_unix: now_unix,
+                    expires_at_unix,
+                });
+            }
+            Ok(())
+        },
+        |_, _| Ok(()),
+    )?;
 
     Ok(IssueCertGrantOutcome {
         group_id: rec.group_id,
@@ -301,7 +335,7 @@ pub async fn revoke_cert_grant(
     .sign(&sk_owner)?;
 
     state.apply_entry(entry.clone(), None)?;
-    store.persist_pending_op(&entry)?;
+    store.persist_pending_op_if_pen_active(&entry)?;
     let mut registry_synced = false;
     if let Some(client) = client_opt {
         client
@@ -311,13 +345,17 @@ pub async fn revoke_cert_grant(
         registry_synced = true;
     }
 
-    store.mutate_pen_atomic(&rec.group_id, |updated_rec| {
-        updated_rec.record_verified_authority_head(&state);
-        updated_rec.owner_epoch = state.owner_epoch();
-        updated_rec.remove_auto_renew_for_grant(&grant_id);
-        Ok(())
-    })?;
-    store.save_pen_authority_log(&state)?;
+    store.mutate_pen_with_locked_post_commit(
+        &rec.group_id,
+        Some(&state),
+        |updated_rec| {
+            updated_rec.record_verified_authority_head(&state);
+            updated_rec.owner_epoch = state.owner_epoch();
+            updated_rec.remove_auto_renew_for_grant(&grant_id);
+            Ok(())
+        },
+        |_, _| Ok(()),
+    )?;
 
     Ok(RevokeCertGrantOutcome {
         group_id: rec.group_id,

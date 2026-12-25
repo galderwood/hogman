@@ -9,7 +9,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, Notify, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -46,7 +46,7 @@ pub(super) struct RunningPen {
     pub(super) pen_apex: String,
     pub(super) local_device_pubkey: Ed25519PublicKey,
     pub(super) endpoint: Arc<ManagedPenEndpoint>,
-    pub(super) proxy: BlindConnectProxy,
+    pub(super) proxy: Option<BlindConnectProxy>,
     pub(super) routes: Arc<RwLock<LivePenRouteTable>>,
     pub(super) routes_version: watch::Sender<u64>,
     pub(super) head_seq: Arc<AtomicU64>,
@@ -57,7 +57,22 @@ pub(super) struct RunningPen {
     pub(super) registered_proxy_port: u16,
     pub(super) cancel: CancellationToken,
     pub(super) sse_task: Option<JoinHandle<()>>,
-    pub(super) sync_task: JoinHandle<()>,
+    pub(super) sync_task: Option<JoinHandle<()>>,
+}
+
+impl Drop for RunningPen {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        if let Some(sse_task) = self.sse_task.take() {
+            sse_task.abort();
+        }
+        if let Some(sync_task) = self.sync_task.take() {
+            sync_task.abort();
+        }
+        self.self_dial_slot.store(Arc::new(None));
+        drop(self.embedded_host.take());
+        drop(self.proxy.take());
+    }
 }
 
 pub(crate) struct DaemonInner {
@@ -65,6 +80,7 @@ pub(crate) struct DaemonInner {
     pub(crate) store_lock: Arc<Mutex<()>>,
     pub(super) reconcile_lock: Mutex<()>,
     pub(super) hosting_lock: Mutex<()>,
+    pub(super) reconcile_notify: Arc<Notify>,
     pub(super) endpoint_mgr: Arc<PenEndpointManager>,
     pub(super) dial_guard: DialGuard,
     pub(super) port_refcounts: std::sync::Mutex<HashMap<u16, usize>>,
@@ -95,6 +111,22 @@ pub(crate) struct DaemonInner {
 
 impl Drop for DaemonInner {
     fn drop(&mut self) {
+        self.cancel.cancel();
+        if let Ok(mut watcher) = self.store_watcher_task.try_lock()
+            && let Some(handle) = watcher.take()
+        {
+            handle.abort();
+        }
+        if let Ok(mut shares_watcher) = self.shares_watcher_task.try_lock()
+            && let Some(handle) = shares_watcher.take()
+        {
+            handle.abort();
+        }
+        if let Ok(mut pending) = self.pending_join_tasks.lock() {
+            for (_, handle) in pending.drain() {
+                handle.abort();
+            }
+        }
         if let Ok(mut guard) = self.inbound_runtime.lock()
             && let Some(rt) = guard.take()
         {
@@ -119,6 +151,12 @@ impl fmt::Debug for DaemonInner {
 #[derive(Debug)]
 pub struct DaemonRuntime {
     pub(crate) inner: Arc<DaemonInner>,
+}
+
+impl Drop for DaemonRuntime {
+    fn drop(&mut self) {
+        self.inner.cancel.cancel();
+    }
 }
 
 const MAX_RETIRED_ADMIN_SCAN_ENTRIES: usize = 4096;
@@ -187,70 +225,87 @@ impl DaemonRuntime {
     /// launching per-pen `ManagedPenEndpoint` + `BlindConnectProxy` + opt-in embedded `HostdServer`,
     /// and finalizing legacy `hostd.key`/`hostd.json` cleanup once pen endpoints are active.
     pub async fn start(config: DaemonConfig) -> anyhow::Result<Self> {
+        let state_dir = config.state_dir.clone();
+        let daemon_lock = tokio::task::spawn_blocking(move || DaemonLockGuard::acquire(&state_dir))
+            .await
+            .map_err(|err| anyhow::anyhow!("daemon lock acquisition task panicked: {err}"))??;
+        Self::start_with_lock(config, daemon_lock).await
+    }
+
+    /// Starts the daemon runtime using a pre-acquired exclusive [`DaemonLockGuard`]
+    /// (used by `hogman daemon` so `daemon.lock` is held BEFORE opening `daemon.log`).
+    pub async fn start_with_lock(
+        config: DaemonConfig,
+        daemon_lock: DaemonLockGuard,
+    ) -> anyhow::Result<Self> {
         hogman_net::ensure_crypto_provider();
-        let daemon_lock = DaemonLockGuard::acquire(&config.state_dir)?;
-        // B1 (S6/I-151): fail closed BEFORE migrating ACME storage or activating ANY pen
-        // endpoints if legacy hostd.json's pid_file names a live standalone hogman-hostd process.
-        crate::service::ensure_no_live_legacy_hostd(&config.state_dir)?;
-        cleanup_retired_admin_files(&config.state_dir);
-        super::sync_loop::sweep_expired_door_keys_on_startup(
-            &config.state_dir,
-            ops::unix_now_secs(),
-        );
-
-        // Phase 1 legacy hostd cutover: move <state_dir>/acme -> pens/<gid>/acme BEFORE starting pens
-        // (leaving hostd.key and hostd.json intact until pen endpoints are confirmed active).
-        match crate::service::migrate_legacy_hostd_state(&config.state_dir) {
-            Ok(report) => {
-                if let (Some(from), Some(to)) = (report.moved_acme_from, report.moved_acme_to) {
-                    info!(
-                        from = %from.display(),
-                        to = %to.display(),
-                        "migrated legacy ACME storage into per-pen directory"
-                    );
-                }
-            }
-            Err(err) => {
-                warn!(
-                    %err,
-                    "failed migrating legacy hostd ACME storage; continuing with existing layout"
+        let state_dir_for_prep = config.state_dir.clone();
+        let (dial_guard, initial_snap) = {
+            let sock_path = config.socket_path.clone();
+            let game_sock_path = config.game_socket_path.clone();
+            tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                // B1 (S6/I-151): fail closed BEFORE migrating ACME storage or activating ANY pen
+                // endpoints if legacy hostd.json's pid_file names a live standalone hogman-hostd process.
+                crate::service::ensure_no_live_legacy_hostd(&state_dir_for_prep)?;
+                cleanup_retired_admin_files(&state_dir_for_prep);
+                super::sync_loop::sweep_expired_door_keys_on_startup(
+                    &state_dir_for_prep,
+                    ops::unix_now_secs(),
                 );
-            }
-        }
 
-        // Condition 3 (`@swinherd` #5425): block daemon <state_dir> (both raw and canonicalized)
-        // for UnixSocket and Folder shares in live DialGuard.
-        let mut unix_prefixes = vec![config.state_dir.clone()];
-        if let Ok(canon) = std::fs::canonicalize(&config.state_dir)
-            && !unix_prefixes.contains(&canon)
-        {
-            unix_prefixes.push(canon);
-        }
-        if let Some(ref sock_path) = config.socket_path
-            && !unix_prefixes.iter().any(|p| sock_path.starts_with(p))
-        {
-            unix_prefixes.push(sock_path.clone());
-        }
-        if let Some(ref game_sock_path) = config.game_socket_path
-            && !unix_prefixes.iter().any(|p| game_sock_path.starts_with(p))
-        {
-            unix_prefixes.push(game_sock_path.clone());
-        }
-        let dial_guard = DialGuard::new().with_forbidden_unix_prefixes(unix_prefixes);
+                // Phase 1 legacy hostd cutover: move <state_dir>/acme -> pens/<gid>/acme BEFORE starting pens
+                // (leaving hostd.key and hostd.json intact until pen endpoints are confirmed active).
+                match crate::service::migrate_legacy_hostd_state(&state_dir_for_prep) {
+                    Ok(report) => {
+                        if let (Some(from), Some(to)) =
+                            (report.moved_acme_from, report.moved_acme_to)
+                        {
+                            info!(
+                                from = %from.display(),
+                                to = %to.display(),
+                                "migrated legacy ACME storage into per-pen directory"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        warn!(
+                            %err,
+                            "failed migrating legacy hostd ACME storage; continuing with existing layout"
+                        );
+                    }
+                }
 
-        let initial_snap = {
-            let store = ClientStore::open(config.state_dir.clone())?;
-            build_native_host_snapshot(&store, &HashMap::new())
+                // Condition 3 (`@swinherd` #5425): block daemon <state_dir> (both raw and canonicalized)
+                // for UnixSocket and Folder shares in live DialGuard.
+                let mut unix_prefixes = vec![state_dir_for_prep.clone()];
+                if let Ok(canon) = std::fs::canonicalize(&state_dir_for_prep)
+                    && !unix_prefixes.contains(&canon)
+                {
+                    unix_prefixes.push(canon);
+                }
+                if let Some(ref sp) = sock_path
+                    && !unix_prefixes.iter().any(|p| sp.starts_with(p))
+                {
+                    unix_prefixes.push(sp.clone());
+                }
+                if let Some(ref gsp) = game_sock_path
+                    && !unix_prefixes.iter().any(|p| gsp.starts_with(p))
+                {
+                    unix_prefixes.push(gsp.clone());
+                }
+                let dial_guard = DialGuard::new().with_forbidden_unix_prefixes(unix_prefixes);
+
+                let store = ClientStore::open(state_dir_for_prep)?;
+                let initial_snap = build_native_host_snapshot(&store, &HashMap::new());
+                Ok((dial_guard, initial_snap))
+            })
+            .await
+            .map_err(|err| anyhow::anyhow!("daemon startup prep task panicked: {err}"))??
         };
 
         #[cfg(unix)]
         let snapshot_server = match &config.socket_path {
             Some(path) => Some(UnixDaemonSnapshotServer::bind(path.clone(), initial_snap)?),
-            None => None,
-        };
-        #[cfg(unix)]
-        let bound_game_sock = match &config.game_socket_path {
-            Some(path) => Some(BoundGameIpcSocket::bind(path.clone())?),
             None => None,
         };
         #[cfg(not(unix))]
@@ -272,6 +327,7 @@ impl DaemonRuntime {
             store_lock: Arc::new(Mutex::new(())),
             reconcile_lock: Mutex::new(()),
             hosting_lock: Mutex::new(()),
+            reconcile_notify: Arc::new(Notify::new()),
             endpoint_mgr: Arc::new(PenEndpointManager::new()),
             dial_guard,
             port_refcounts: std::sync::Mutex::new(HashMap::new()),
@@ -294,19 +350,24 @@ impl DaemonRuntime {
         // Expired pending joins are cleaned up locally before any network calls (#4395).
         let initial_pens: Vec<(GroupId, bool, Option<i64>)> = {
             let _guard = inner.store_lock.lock().await;
-            let store = ClientStore::open(inner.config.state_dir.clone())?;
-            store
-                .list_pens()
-                .into_iter()
-                .filter(|p| matches!(p.status, PenLifecycleStatus::Active))
-                .map(|p| {
-                    (
-                        p.group_id,
-                        p.head_seq == 0,
-                        p.pending_invite_expires_at_unix,
-                    )
-                })
-                .collect()
+            let state_dir = inner.config.state_dir.clone();
+            tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+                let store = ClientStore::open(state_dir)?;
+                Ok(store
+                    .list_pens()
+                    .into_iter()
+                    .filter(|p| matches!(p.status, PenLifecycleStatus::Active))
+                    .map(|p| {
+                        (
+                            p.group_id,
+                            p.head_seq == 0,
+                            p.pending_invite_expires_at_unix,
+                        )
+                    })
+                    .collect())
+            })
+            .await
+            .map_err(|err| anyhow::anyhow!("initial pen listing task panicked: {err}"))??
         };
         let now_unix = ops::unix_now_secs();
         for (group_id, is_pending, expires_at_opt) in initial_pens {
@@ -360,10 +421,23 @@ impl DaemonRuntime {
         }
 
         let runtime = Self { inner };
-        runtime.refresh_from_store().await?;
+        if let Err(err) = runtime.refresh_from_store().await {
+            runtime.shutdown().await;
+            return Err(err);
+        }
 
+        // Bind `game.sock` right before starting `UnixDaemonGameIpcServer` (after initial sync
+        // and `refresh_from_store`) so `hogman game connect` never hangs in an unserviced
+        // listen backlog during slow offline startup.
         #[cfg(unix)]
-        if let Some(bound) = bound_game_sock {
+        if let Some(ref game_sock_path) = runtime.inner.config.game_socket_path {
+            let bound = match BoundGameIpcSocket::bind(game_sock_path.clone()) {
+                Ok(bound) => bound,
+                Err(err) => {
+                    runtime.shutdown().await;
+                    return Err(err.into());
+                }
+            };
             let srv = UnixDaemonGameIpcServer::start(bound, Arc::downgrade(&runtime.inner));
             *runtime.inner.game_ipc_server.lock().await = Some(srv);
         }
@@ -374,19 +448,27 @@ impl DaemonRuntime {
         // (active host + local shares configured or unreadable) and embedded HostdServer failed
         // to start, omit that pen so hostd.key and hostd.json stay intact for rollback!
         let confirmed_cutover_pens = runtime.inner.confirmed_legacy_cutover_pens().await;
-        match crate::service::finalize_legacy_hostd_cleanup(
-            &runtime.inner.config.state_dir,
-            &confirmed_cutover_pens,
-        ) {
-            Ok(removed) if !removed.is_empty() => {
+        let cutover_state_dir = runtime.inner.config.state_dir.clone();
+        match tokio::task::spawn_blocking(move || {
+            crate::service::finalize_legacy_hostd_cleanup(
+                &cutover_state_dir,
+                &confirmed_cutover_pens,
+            )
+        })
+        .await
+        {
+            Ok(Ok(removed)) if !removed.is_empty() => {
                 info!(
                     removed_count = removed.len(),
                     "finalized legacy hostd.key/hostd.json cleanup after unified daemon cutover"
                 );
             }
-            Ok(_) => {}
-            Err(err) => {
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
                 warn!(%err, "deferred legacy hostd.key/hostd.json cleanup");
+            }
+            Err(err) => {
+                warn!(%err, "legacy hostd cleanup task panicked");
             }
         }
 
@@ -435,7 +517,7 @@ impl DaemonRuntime {
             .lock()
             .await
             .get(group_id)
-            .map(|p| p.proxy.local_addr())
+            .and_then(|p| p.proxy.as_ref().map(BlindConnectProxy::local_addr))
     }
 
     /// Returns the active negotiated ALPNs on `group_id`'s shared [`ManagedPenEndpoint`], if running.
@@ -476,11 +558,7 @@ impl DaemonRuntime {
             .lock()
             .await
             .get(group_id)
-            .is_some_and(|p| {
-                p.embedded_host
-                    .as_ref()
-                    .is_some_and(|h| !h.run_task.is_finished())
-            })
+            .is_some_and(|p| p.embedded_host.as_ref().is_some_and(|h| h.is_running()))
     }
 
     /// Returns the daemon's live SSRF [`DialGuard`] (forbidden self-ports and Unix prefixes).
@@ -515,8 +593,14 @@ impl DaemonRuntime {
     pub async fn trigger_sync(&self, pen_or_group_id: &str) -> anyhow::Result<SyncPenOutcome> {
         let group_id = {
             let _guard = self.inner.store_lock.lock().await;
-            let store = ClientStore::open(self.inner.config.state_dir.clone())?;
-            ops::resolve_pen(&store, pen_or_group_id)?.group_id
+            let state_dir = self.inner.config.state_dir.clone();
+            let target = pen_or_group_id.to_owned();
+            tokio::task::spawn_blocking(move || -> anyhow::Result<GroupId> {
+                let store = ClientStore::open(state_dir)?;
+                Ok(ops::resolve_pen(&store, &target)?.group_id)
+            })
+            .await
+            .map_err(|err| anyhow::anyhow!("trigger_sync resolve task panicked: {err}"))??
         };
         let outcome = self.inner.sync_and_apply_pen(group_id, false).await?;
         if !outcome.revoked && !outcome.frozen && !outcome.pending_delete {
@@ -577,7 +661,7 @@ impl DaemonInner {
                     let embedded_live = running
                         .embedded_host
                         .as_ref()
-                        .is_some_and(|h| !h.run_task.is_finished());
+                        .is_some_and(|h| h.is_running());
                     (*gid, embedded_live)
                 })
                 .collect()
@@ -597,41 +681,50 @@ impl DaemonInner {
         }
 
         let _guard = self.store_lock.lock().await;
-        let Ok(mut store) = ClientStore::open(self.config.state_dir.clone()) else {
-            return confirmed;
-        };
-        for gid in needs_disk_check {
-            let Some(rec) = store.get_pen(&gid).cloned() else {
-                continue;
+        let state_dir = self.config.state_dir.clone();
+        let disk_confirmed = tokio::task::spawn_blocking(move || {
+            let mut extra = HashSet::new();
+            let Ok(mut store) = ClientStore::open(state_dir.clone()) else {
+                return extra;
             };
-            let host_active = match store.load_pen_authority_log(&gid) {
-                Ok(Some(st)) => {
-                    st.is_host_active(&rec.device_pubkey)
-                        && !st.is_frozen()
-                        && !st.is_pending_delete()
+            for gid in needs_disk_check {
+                let Some(rec) = store.get_pen(&gid).cloned() else {
+                    continue;
+                };
+                let host_active = match store.load_pen_authority_log(&gid) {
+                    Ok(Some(st)) => {
+                        st.is_host_active(&rec.device_pubkey)
+                            && !st.is_frozen()
+                            && !st.is_pending_delete()
+                    }
+                    Ok(None) => rec.is_host,
+                    Err(_) => true, // Fail closed: preserve legacy files if authority log cannot be read.
+                };
+                if !host_active {
+                    extra.insert(gid);
+                    continue;
                 }
-                Ok(None) => rec.is_host,
-                Err(_) => true, // Fail closed: preserve legacy files if authority log cannot be read.
-            };
-            if !host_active {
-                confirmed.insert(gid);
-                continue;
+                let shares_path = ops::default_shares_file_path(&state_dir, &gid);
+                let shares_confirmed_empty = match ops::load_local_shares_file_optional(&shares_path)
+                {
+                    Ok(None) => true,
+                    Ok(Some(f)) => f.shares.is_empty(),
+                    Err(_) => false, // Corrupt/invalid shares.json caused hosting startup failure -> keep legacy files!
+                };
+                if shares_confirmed_empty {
+                    extra.insert(gid);
+                } else {
+                    warn!(
+                        group_id = %gid.to_hex(),
+                        "preserving legacy hostd.key and hostd.json for rollback because embedded HostdServer did not start for an expected host pen"
+                    );
+                }
             }
-            let shares_path = ops::default_shares_file_path(&self.config.state_dir, &gid);
-            let shares_confirmed_empty = match ops::load_local_shares_file_optional(&shares_path) {
-                Ok(None) => true,
-                Ok(Some(f)) => f.shares.is_empty(),
-                Err(_) => false, // Corrupt/invalid shares.json caused hosting startup failure -> keep legacy files!
-            };
-            if shares_confirmed_empty {
-                confirmed.insert(gid);
-            } else {
-                warn!(
-                    group_id = %gid.to_hex(),
-                    "preserving legacy hostd.key and hostd.json for rollback because embedded HostdServer did not start for an expected host pen"
-                );
-            }
-        }
+            extra
+        })
+        .await
+        .unwrap_or_default();
+        confirmed.extend(disk_confirmed);
         confirmed
     }
 
@@ -642,23 +735,30 @@ impl DaemonInner {
     ) -> anyhow::Result<SyncPenOutcome> {
         let outcome = {
             let _guard = self.store_lock.lock().await;
-            let mut store = ClientStore::open(self.config.state_dir.clone())?;
-            let keychain = LocalFileKeychain::open(self.config.state_dir.join("keys"))?;
-            let rec = store
-                .get_pen(group_id)
-                .cloned()
-                .ok_or_else(|| anyhow::anyhow!("pen {} not found", group_id.to_hex()))?;
-            // `verify_and_ingest_entries` handles both full Genesis logs and incremental
-            // gossip/push deltas (including proven active-epoch equivocation conflicts),
-            // atomically persisting `logs/<group_id>.json` before advancing pins (`P2-3`).
-            let state = store.verify_and_ingest_entries(group_id, entries)?;
-            evaluate_local_state_transition(
-                &mut store,
-                &keychain,
-                &rec,
-                &state,
-                self.config.allow_insecure_http,
-            )?
+            let state_dir = self.config.state_dir.clone();
+            let gid = *group_id;
+            let allow_insecure_http = self.config.allow_insecure_http;
+            tokio::task::spawn_blocking(move || -> anyhow::Result<SyncPenOutcome> {
+                let mut store = ClientStore::open(state_dir.clone())?;
+                let keychain = LocalFileKeychain::open(state_dir.join("keys"))?;
+                let rec = store
+                    .get_pen(&gid)
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("pen {} not found", gid.to_hex()))?;
+                // `verify_and_ingest_entries` handles both full Genesis logs and incremental
+                // gossip/push deltas (including proven active-epoch equivocation conflicts),
+                // atomically persisting `logs/<group_id>.json` before advancing pins (`P2-3`).
+                let state = store.verify_and_ingest_entries(&gid, entries)?;
+                evaluate_local_state_transition(
+                    &mut store,
+                    &keychain,
+                    &rec,
+                    &state,
+                    allow_insecure_http,
+                )
+            })
+            .await
+            .map_err(|err| anyhow::anyhow!("layer0 ingest task panicked: {err}"))??
         };
 
         if (outcome.revoked || outcome.frozen || outcome.pending_delete)
@@ -680,19 +780,31 @@ impl DaemonInner {
             .lock()
             .await
             .iter()
-            .map(|(gid, p)| (*gid, p.proxy.port()))
+            .filter_map(|(gid, p)| p.proxy.as_ref().map(|proxy| (*gid, proxy.port())))
             .collect()
     }
 
     async fn build_current_admin_snapshot(&self) -> AdminDashboardSnapshot {
         let ports = self.active_ports_map().await;
         let _guard = self.store_lock.lock().await;
-        match ClientStore::open(self.config.state_dir.clone()) {
+        let state_dir = self.config.state_dir.clone();
+        match tokio::task::spawn_blocking(move || match ClientStore::open(state_dir) {
             Ok(mut store) => build_admin_dashboard_snapshot(&mut store, &ports),
             Err(err) => {
                 tracing::warn!(%err, "daemon failed opening client store for admin snapshot");
                 AdminDashboardSnapshot {
                     warnings: vec![format!("failed opening local client state: {err}")],
+                    ..AdminDashboardSnapshot::default()
+                }
+            }
+        })
+        .await
+        {
+            Ok(snap) => snap,
+            Err(err) => {
+                tracing::warn!(%err, "admin snapshot task panicked");
+                AdminDashboardSnapshot {
+                    warnings: vec![format!("failed building admin snapshot: {err}")],
                     ..AdminDashboardSnapshot::default()
                 }
             }
@@ -702,26 +814,35 @@ impl DaemonInner {
     async fn build_current_native_snapshot(&self) -> NativeHostSnapshot {
         let ports = self.active_ports_map().await;
         let _guard = self.store_lock.lock().await;
-        match ClientStore::open(self.config.state_dir.clone()) {
+        let state_dir = self.config.state_dir.clone();
+        tokio::task::spawn_blocking(move || match ClientStore::open(state_dir) {
             Ok(store) => build_native_host_snapshot(&store, &ports),
             Err(err) => {
                 tracing::warn!(%err, "daemon failed opening client store for native snapshot");
                 NativeHostSnapshot::v2(Vec::new())
             }
-        }
+        })
+        .await
+        .unwrap_or_else(|err| {
+            tracing::warn!(%err, "native snapshot task panicked");
+            NativeHostSnapshot::v2(Vec::new())
+        })
     }
 
     pub(super) async fn publish_snapshots(&self) {
         let ports = self.active_ports_map().await;
         let native_snap = {
             let _guard = self.store_lock.lock().await;
-            match ClientStore::open(self.config.state_dir.clone()) {
+            let state_dir = self.config.state_dir.clone();
+            tokio::task::spawn_blocking(move || match ClientStore::open(state_dir) {
                 Ok(store) => Some(build_native_host_snapshot(&store, &ports)),
                 Err(err) => {
                     warn!(%err, "failed opening ClientStore while publishing daemon snapshots");
                     None
                 }
-            }
+            })
+            .await
+            .unwrap_or(None)
         };
 
         #[cfg(unix)]
@@ -764,29 +885,40 @@ impl DaemonInner {
             }
         }
 
+        // Fence against any in-flight reconcile or embedded-host startup BEFORE tearing down
+        // endpoints and releasing `daemon.lock` (preserving acyclic lock order:
+        // `reconcile_lock` -> `hosting_lock` -> `active_pens` / `endpoint_mgr`).
+        let _reconcile_guard = self.reconcile_lock.lock().await;
+        let _hosting_guard = self.hosting_lock.lock().await;
+
         let drained: Vec<RunningPen> = {
             let mut pens = self.active_pens.lock().await;
             pens.drain().map(|(_, p)| p).collect()
         };
         let mut endpoint_ports_to_remove = Vec::new();
-        for running in drained {
+        for mut running in drained {
             running.cancel.cancel();
             running
                 .routes
                 .write()
                 .expect("route table lock poisoned")
                 .clear();
-            if let Some(sse_task) = running.sse_task {
+            if let Some(sse_task) = running.sse_task.take() {
                 sse_task.abort();
             }
-            running.sync_task.abort();
+            if let Some(sync_task) = running.sync_task.take() {
+                sync_task.abort();
+            }
             running.self_dial_slot.store(Arc::new(None));
-            if let Some(embedded_host) = running.embedded_host {
+            if let Some(embedded_host) = running.embedded_host.take() {
                 stop_embedded_host(embedded_host, &running.self_dial_slot, &running.endpoint).await;
             }
-            running.proxy.shutdown().await;
-            self.unregister_forbidden_port(running.registered_proxy_port);
-            endpoint_ports_to_remove.extend(running.registered_endpoint_ports);
+            if let Some(proxy) = running.proxy.take() {
+                proxy.shutdown().await;
+            }
+            let proxy_port = std::mem::replace(&mut running.registered_proxy_port, 0);
+            self.unregister_forbidden_port(proxy_port);
+            endpoint_ports_to_remove.extend(std::mem::take(&mut running.registered_endpoint_ports));
         }
 
         self.endpoint_mgr.shutdown_all().await;
@@ -908,6 +1040,70 @@ mod tests {
                 .is_symlink(),
             "symlink entry itself should not be followed or removed"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn daemon_runtime_drop_cancels_background_tasks_and_releases_daemon_lock() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        use super::super::{
+            DaemonConfig, DaemonRuntime, default_game_socket_path, is_daemon_lock_held,
+        };
+
+        let mut rnd = [0u8; 8];
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
+            .expect("random bytes");
+        let root = std::env::temp_dir().join(format!("hm-rt-drop-{}", hex::encode(rnd)));
+        std::fs::create_dir_all(&root).expect("create temp state dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+                .expect("chmod 0700");
+        }
+
+        let mut cfg = DaemonConfig::new(root.clone());
+        cfg.sync_interval = Duration::from_millis(50);
+        cfg.shares_watch_interval = Duration::from_millis(50);
+        #[cfg(unix)]
+        {
+            cfg.socket_path = Some(root.join("daemon.sock"));
+            cfg.game_socket_path = Some(default_game_socket_path(&root));
+        }
+
+        let daemon = DaemonRuntime::start(cfg).await.expect("start daemon");
+        assert!(
+            is_daemon_lock_held(&root),
+            "daemon.lock must be held while running"
+        );
+        let weak_inner = Arc::downgrade(&daemon.inner);
+        let cancel = daemon.inner.cancel.clone();
+
+        // Drop DaemonRuntime WITHOUT calling `.shutdown().await`.
+        drop(daemon);
+
+        assert!(
+            cancel.is_cancelled(),
+            "DaemonRuntime::drop must immediately cancel background watcher/sync tasks"
+        );
+
+        // Background tasks hold only Weak<DaemonInner>, so once they observe cancellation
+        // there must be zero Arc cycles keeping DaemonInner or daemon.lock alive.
+        let mut released = false;
+        for _ in 0..40 {
+            if weak_inner.upgrade().is_none() && !is_daemon_lock_held(&root) {
+                released = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            released,
+            "DaemonInner and daemon.lock must be released cleanly after DaemonRuntime drops (no Arc cycle)"
+        );
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

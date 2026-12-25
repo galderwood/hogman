@@ -167,6 +167,11 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
             };
 
             let (rec, state) = verify_pen_game_host(&mut store, &pen_target.pen_slug, &peer_pk)?;
+            if peer_pk == rec.device_pubkey {
+                bail!(
+                    "game share is hosted locally on this device — connect directly to its local port instead"
+                );
+            }
             for relay in &rec.allowed_relay_urls {
                 validate_control_plane_url("relay", relay, ctx.allow_insecure_http)?;
             }
@@ -234,6 +239,9 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
                 }
             };
 
+            // Enforce legacy hostd exclusion BEFORE binding a standalone `sk_transport` endpoint.
+            crate::service::ensure_no_live_legacy_hostd(&ctx.state_dir)?;
+
             let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
             let master_seed = load_or_init_master_seed(&keychain)?;
             let sk_transport = derive_pen_transport_key(&master_seed, &rec.group_id);
@@ -243,6 +251,8 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
                 *sk_transport.as_bytes(),
                 rec.allowed_relay_urls.clone(),
             );
+            // Outbound-only standalone client endpoint does not run an inbound accept loop.
+            ep_cfg.alpns = Vec::new();
             ep_cfg.allow_insecure_http = ctx.allow_insecure_http;
             if ep_cfg.allowed_relay_urls.is_empty() {
                 ep_cfg.allow_relay_disabled = true;
@@ -272,7 +282,7 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
                 check_interval: DEFAULT_HOST_ACTIVITY_CHECK_INTERVAL,
             };
 
-            let tunnel = GameClientTunnel::start_verified(
+            let tunnel = match GameClientTunnel::start_verified(
                 endpoint.clone(),
                 GameTunnelConfig {
                     share_fqdn: resolved_fqdn,
@@ -288,7 +298,15 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
                 &state,
                 Some(host_monitor),
             )
-            .await?;
+            .await
+            {
+                Ok(tunnel) => tunnel,
+                Err(err) => {
+                    endpoint.shutdown().await;
+                    drop(_standalone_lock);
+                    return Err(err.into());
+                }
+            };
 
             if let Some(tcp) = tunnel.local_tcp_addr() {
                 println!("Direct-Only Game TCP listening on {tcp}");
@@ -310,20 +328,6 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
             drop(_standalone_lock);
             Ok(())
         }
-    }
-}
-
-/// Constructs the platform-appropriate read-only daemon IPC snapshot client for `sock_path`.
-fn daemon_snapshot_source(sock_path: PathBuf) -> Arc<dyn DaemonSnapshotSource> {
-    #[cfg(unix)]
-    {
-        Arc::new(crate::native_host::UnixSocketSnapshotSource::new(sock_path))
-    }
-    #[cfg(windows)]
-    {
-        Arc::new(crate::native_host::NamedPipeSnapshotSource::new(
-            sock_path.to_string_lossy().into_owned(),
-        ))
     }
 }
 
@@ -378,14 +382,26 @@ fn format_native_host_ipc_error(err: NativeHostError) -> String {
 fn is_daemon_socket_live(socket_path: &Path) -> bool {
     #[cfg(unix)]
     {
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
         match std::fs::symlink_metadata(socket_path) {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
             Err(_) => true,
-            Ok(_) => match std::os::unix::net::UnixStream::connect(socket_path) {
-                Ok(_) => true,
-                Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => false,
-                Err(_) => true,
-            },
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_socket() {
+                    return true;
+                }
+                let Ok(my_uid) = crate::peer_uid::current_uid() else {
+                    return true;
+                };
+                if meta.uid() != my_uid {
+                    return true;
+                }
+                match std::os::unix::net::UnixStream::connect(socket_path) {
+                    Ok(_) => true,
+                    Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => false,
+                    Err(_) => true,
+                }
+            }
         }
     }
     #[cfg(not(unix))]
@@ -569,10 +585,19 @@ pub(crate) async fn spawn_native_snapshot_watcher(
     poll_interval: Duration,
     cancel: CancellationToken,
 ) -> (watch::Receiver<NativeHostSnapshot>, JoinHandle<()>) {
-    let initial = source
-        .fetch_snapshot()
-        .await
-        .unwrap_or_else(|_| NativeHostSnapshot::v2(Vec::new()));
+    let mut last_err_msg: Option<String> = None;
+    let initial = match source.fetch_snapshot().await {
+        Ok(snap) => snap,
+        Err(err) => {
+            let msg = err.to_string();
+            tracing::warn!(
+                error = %msg,
+                "initial native-host daemon snapshot fetch failed; starting with empty snapshot"
+            );
+            last_err_msg = Some(msg);
+            NativeHostSnapshot::v2(Vec::new())
+        }
+    };
     let (tx, rx) = watch::channel(initial);
     let interval_dur = poll_interval.max(Duration::from_millis(50));
 
@@ -586,10 +611,23 @@ pub(crate) async fn spawn_native_snapshot_watcher(
                 biased;
                 _ = cancel.cancelled() => break,
                 _ = ticker.tick() => {
-                    if let Ok(next_snap) = source.fetch_snapshot().await
-                        && next_snap != *tx.borrow()
-                    {
-                        let _ = tx.send(next_snap);
+                    match source.fetch_snapshot().await {
+                        Ok(next_snap) => {
+                            last_err_msg = None;
+                            if next_snap != *tx.borrow() {
+                                let _ = tx.send(next_snap);
+                            }
+                        }
+                        Err(err) => {
+                            let msg = err.to_string();
+                            if last_err_msg.as_deref() != Some(msg.as_str()) {
+                                tracing::warn!(
+                                    error = %msg,
+                                    "native-host daemon snapshot poll failed"
+                                );
+                                last_err_msg = Some(msg);
+                            }
+                        }
                     }
                 }
             }
@@ -613,7 +651,7 @@ pub(super) struct NativeHostCommandArgs {
 
 async fn run_native_host_stdio_loop(sock_path: PathBuf) -> anyhow::Result<()> {
     let cancel = CancellationToken::new();
-    let source = daemon_snapshot_source(sock_path);
+    let source = crate::native_host::daemon_snapshot_source(sock_path);
 
     let (watch_rx, watcher_task) = spawn_native_snapshot_watcher(
         Arc::clone(&source),
@@ -637,6 +675,16 @@ async fn run_native_host_stdio_loop(sock_path: PathBuf) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Resolves the daemon socket path for the multi-call Native Messaging entrypoint by loading
+/// `<state_dir>/config.json` read-only (defaulting cleanly when absent) and honoring
+/// `config.socket`.
+pub(crate) fn resolve_native_host_multicall_socket_path(
+    state_dir: &std::path::Path,
+) -> anyhow::Result<PathBuf> {
+    let config = crate::config::load_config(state_dir, false)?;
+    Ok(config.resolved_daemon_socket_path(state_dir))
+}
+
 /// Multi-call entry point invoked when `argv[0]` names `hogman-native-host` (or `.exe`).
 ///
 /// Enforces compiled-in official browser caller origin verification BEFORE touching the
@@ -657,7 +705,7 @@ pub async fn run_native_host_multicall(raw_args: &[OsString]) -> anyhow::Result<
         Some(dir) => PathBuf::from(dir),
         None => super::default_state_dir()?,
     };
-    let sock_path = state_dir.join("daemon.sock");
+    let sock_path = resolve_native_host_multicall_socket_path(&state_dir)?;
     run_native_host_stdio_loop(sock_path).await
 }
 
@@ -730,6 +778,9 @@ pub(super) async fn run_daemon(
     default_sock: PathBuf,
     socket: Option<PathBuf>,
 ) -> anyhow::Result<()> {
+    // Acquire the exclusive daemon lock BEFORE opening or activating `RotatingDaemonLog`
+    // so a contending second daemon can never write to or rotate `daemon.log` under a live daemon.
+    let daemon_lock = DaemonLockGuard::acquire(&ctx.state_dir)?;
     let daemon_log = Arc::new(RotatingDaemonLog::open(&ctx.state_dir)?);
     crate::tui::tracing_sink::activate_daemon_log_sink(daemon_log);
     let _log_guard = DaemonLogSinkGuard;
@@ -740,7 +791,7 @@ pub(super) async fn run_daemon(
     cfg.game_socket_path = Some(default_game_socket_path(&ctx.state_dir));
     cfg.allow_insecure_http = ctx.allow_insecure_http;
 
-    let daemon = Arc::new(DaemonRuntime::start(cfg).await?);
+    let daemon = Arc::new(DaemonRuntime::start_with_lock(cfg, daemon_lock).await?);
 
     let initial_snap = daemon.current_admin_snapshot().await;
     for pen in &initial_snap.pens {

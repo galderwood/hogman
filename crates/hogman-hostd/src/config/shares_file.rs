@@ -508,8 +508,10 @@ pub fn pid_lock_path(pid_path: &Path) -> PathBuf {
 }
 
 /// RAII guard for a `0600` `O_NOFOLLOW` `hostd.pid` file and its exclusively `flock`-locked
-/// sibling `<pid_file>.lock` file held for the entire lifetime of `hogman-hostd` and removed
-/// cleanly on shutdown or drop (`87a-L2`).
+/// sibling `<pid_file>.lock` file held for the entire lifetime of `hogman-hostd` (`87a-L2`).
+///
+/// The 0-byte `0600` `<pid_file>.lock` inode is intentionally NOT unlinked on drop or error
+/// (matching `daemon.lock`) to prevent POSIX `flock` inode-swap races.
 #[derive(Debug)]
 pub struct PidFileGuard {
     path: PathBuf,
@@ -535,8 +537,9 @@ impl PidFileGuard {
         self.pid
     }
 
-    /// Removes `hostd.pid` (if it still belongs to this process) and then removes and unlocks
-    /// the sibling `<pid_file>.lock` file. Safe to call multiple times.
+    /// Removes `hostd.pid` (if it still belongs to this process) and releases the exclusive
+    /// lock on `<pid_file>.lock` while preserving the 0-byte `0600` `.lock` inode to avoid
+    /// POSIX `flock` inode-swap races. Safe to call multiple times.
     pub fn remove(&mut self) {
         if self.removed {
             return;
@@ -547,21 +550,9 @@ impl PidFileGuard {
         {
             let _ = std::fs::remove_file(&self.path);
         }
-        #[cfg(unix)]
-        {
-            let _ = std::fs::remove_file(&self.lock_path);
-            if let Some(lock_file) = self.lock_file.take() {
-                let _ = lock_file.unlock();
-                drop(lock_file);
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            if let Some(lock_file) = self.lock_file.take() {
-                let _ = lock_file.unlock();
-                drop(lock_file);
-            }
-            let _ = std::fs::remove_file(&self.lock_path);
+        if let Some(lock_file) = self.lock_file.take() {
+            let _ = lock_file.unlock();
+            drop(lock_file);
         }
     }
 }
@@ -698,7 +689,7 @@ pub fn write_pid_file(path: &Path) -> Result<PidFileGuard> {
     let pid = std::process::id();
     let payload = format!("{pid}\n");
     if let Err(err) = write_strict_owner_file(path, payload.as_bytes(), MAX_HOSTD_PID_FILE_BYTES) {
-        let _ = std::fs::remove_file(&lock_path);
+        // Preserve the `.lock` inode so concurrent contenders never hit a POSIX flock inode swap.
         let _ = lock_file.unlock();
         return Err(err);
     }
@@ -925,6 +916,17 @@ pub fn write_strict_owner_file(path: &Path, bytes: &[u8], max_bytes: u64) -> Res
         file.sync_all()?;
         drop(file);
         std::fs::rename(&tmp_path, path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut dir_opts = std::fs::OpenOptions::new();
+            dir_opts.read(true).custom_flags(
+                crate::sidecar::unix_o_directory() | crate::sidecar::unix_o_nofollow(),
+            );
+            if let Ok(dir) = dir_opts.open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
         Ok(())
     })();
 
@@ -1067,11 +1069,27 @@ fn create_dir_all_owner_only(dir: &Path) -> Result<()> {
                 match std::fs::symlink_metadata(&cur) {
                     Ok(_) => {}
                     Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                        std::fs::create_dir(&cur)?;
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::fs::PermissionsExt;
-                            std::fs::set_permissions(&cur, std::fs::Permissions::from_mode(0o700))?;
+                        match std::fs::create_dir(&cur) {
+                            Ok(()) => {
+                                #[cfg(unix)]
+                                {
+                                    use std::os::unix::fs::PermissionsExt;
+                                    std::fs::set_permissions(
+                                        &cur,
+                                        std::fs::Permissions::from_mode(0o700),
+                                    )?;
+                                }
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                                let meta = std::fs::symlink_metadata(&cur)?;
+                                if meta.file_type().is_symlink() || !meta.is_dir() {
+                                    return Err(HostdError::Config(format!(
+                                        "ancestor path {} is not a real directory",
+                                        cur.display()
+                                    )));
+                                }
+                            }
+                            Err(e) => return Err(HostdError::Io(e)),
                         }
                     }
                     Err(err) => return Err(HostdError::Io(err)),
@@ -1080,4 +1098,67 @@ fn create_dir_all_owner_only(dir: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod shares_file_pid_lock_tests {
+    use super::*;
+
+    #[test]
+    fn pid_file_guard_preserves_lock_inode_across_drop_and_allows_relock() {
+        let nonce = CONFIG_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("hm-pid-lock-inode-{}-{nonce}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let pid_path = dir.join("hostd.pid");
+        let lock_path = pid_lock_path(&pid_path);
+
+        let guard1 = write_pid_file(&pid_path).expect("first write_pid_file");
+        #[cfg(unix)]
+        let ino1 = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::symlink_metadata(&lock_path).unwrap().ino()
+        };
+        drop(guard1);
+
+        assert!(
+            !pid_path.exists(),
+            "hostd.pid must be removed when PidFileGuard drops"
+        );
+        assert!(
+            lock_path.exists(),
+            "hostd.pid.lock inode must be preserved across drop to prevent flock inode-swap races"
+        );
+        let probe = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&lock_path)
+            .expect("open preserved lock file");
+        probe
+            .try_lock()
+            .expect("preserved lock file must be unlocked after PidFileGuard drop");
+        probe.unlock().unwrap();
+        drop(probe);
+
+        let guard2 =
+            write_pid_file(&pid_path).expect("second write_pid_file reuses preserved inode");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let ino2 = std::fs::symlink_metadata(&lock_path).unwrap().ino();
+            assert_eq!(
+                ino1, ino2,
+                "re-acquired PidFileGuard must reuse the exact same .lock inode"
+            );
+        }
+        drop(guard2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

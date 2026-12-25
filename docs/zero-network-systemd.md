@@ -2,7 +2,7 @@
 
 Run an internal web app, ops dashboard, or admin panel on a Linux host with **no network access at all** (`PrivateNetwork=yes`) and **no open TCP ports**, reachable only by active members of a Hogman pen over mutually authenticated HTTPS (`ALPN_WEB`).
 
-Unlike the [Docker 3-container sealed sidecar](sealed-server.md), this setup needs no Docker daemon or bridge container — systemd isolates the app process directly, and the app binds a Unix domain socket that `hogman-hostd` connects to.
+Unlike the [Docker 3-container sealed sidecar](sealed-server.md), this setup needs no Docker daemon or bridge container — systemd isolates the app process directly, and the app binds a Unix domain socket that `hogman hostd` connects to.
 
 ## Why use this pattern
 
@@ -25,7 +25,7 @@ With systemd `PrivateNetwork=yes` and a Unix domain socket:
        |
        | QUIC + TLS 1.3 (ALPN_WEB, direct-first)
        v
-[hogman-hostd]  (User=ops-hostd, UID 90021, SupplementaryGroups=ops-web)
+[hogman hostd]  (User=ops-hostd, UID 90021, SupplementaryGroups=ops-web)
        |        - Terminates single-SAN TLS 1.3
        |        - Verifies pen membership
        |        - Opens socket with O_NOFOLLOW, checks SO_PEERCRED == UID 90020
@@ -43,7 +43,7 @@ With systemd `PrivateNetwork=yes` and a Unix domain socket:
 
 ### 1. Create dedicated static accounts
 
-Pick unused UIDs/GIDs on the host so the app and `hogman-hostd` run as separate users and share only the socket group:
+Pick unused UIDs/GIDs on the host so the app and `hogman hostd` run as separate users and share only the socket group:
 
 ```sh
 # Read-only group for the sanitized snapshot file
@@ -53,7 +53,7 @@ groupadd --system --gid 90019 ops-ro
 groupadd --system --gid 90020 ops-web
 useradd  --system --uid 90020 --gid 90020 --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin ops-web
 
-# hogman-hostd process (member of ops-web so it can open the 0660 socket)
+# hogman hostd process (member of ops-web so it can open the 0660 socket)
 groupadd --system --gid 90021 ops-hostd
 useradd  --system --uid 90021 --gid 90021 --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin ops-hostd
 usermod  --append --groups ops-web ops-hostd
@@ -110,7 +110,7 @@ RestartSec=2
 WantedBy=multi-user.target
 ```
 
-Use `RuntimeDirectoryMode=0750` (not `0755` or `0770`) so `hogman-hostd` accepts the parent directory under `shared_gid` mode.
+Use `RuntimeDirectoryMode=0750` (not `0755` or `0770`) so `hogman hostd` accepts the parent directory under `shared_gid` mode.
 
 ### 3. Configure `hostd.json`
 
@@ -140,7 +140,7 @@ Enroll the host into your pen as a `SERVER` (`hogman open` on the owner device, 
 }
 ```
 
-### 4. Run `hogman-hostd` (`hogman-hostd.service`)
+### 4. Run `hogman hostd` (`hogman-hostd.service`)
 
 ```ini
 [Unit]
@@ -153,7 +153,7 @@ Type=simple
 User=ops-hostd
 Group=ops-hostd
 SupplementaryGroups=ops-web
-ExecStart=/usr/local/bin/hogman-hostd serve \
+ExecStart=/usr/local/bin/hogman hostd serve \
   --config /var/lib/ops-hostd/hostd.json \
   --key-file /var/lib/ops-hostd/hostd.key
 NoNewPrivileges=yes

@@ -1070,8 +1070,8 @@ impl std::fmt::Debug for MailBody {
     }
 }
 
-impl Drop for MailBody {
-    fn drop(&mut self) {
+impl Zeroize for MailBody {
+    fn zeroize(&mut self) {
         match self {
             Self::TextMessage(s) => s.zeroize(),
             Self::SecretDrop(b) | Self::AgentResult(b) => b.zeroize(),
@@ -1079,6 +1079,14 @@ impl Drop for MailBody {
         }
     }
 }
+
+impl Drop for MailBody {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for MailBody {}
 
 impl MailBody {
     pub fn validate(&self) -> Result<()> {
@@ -1196,6 +1204,17 @@ impl std::fmt::Debug for SignedMailPayload {
             .finish_non_exhaustive()
     }
 }
+
+impl Drop for SignedMailPayload {
+    fn drop(&mut self) {
+        self.body.zeroize();
+        self.msg_id.zeroize();
+        self.sent_at_unix.zeroize();
+        self.sig.0.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for SignedMailPayload {}
 
 impl SignedMailPayload {
     fn encode_body_map(&self, include_sig: bool) -> Result<Value> {
@@ -1611,5 +1630,40 @@ impl CanonicalCbor for ShoutEnvelope {
         ensure_bounded_cbor(bytes, MAX_POBOX_ENVELOPE_BYTES, "ShoutEnvelope")?;
         let value = decode_canonical_value_int_keys(bytes)?;
         Self::from_cbor_value(&value)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_send_sync_clone_zeroize_on_drop<T: Send + Sync + Clone + ZeroizeOnDrop>() {}
+
+    #[test]
+    fn cc12_mail_body_and_signed_mail_payload_traits_and_zeroize_on_drop() {
+        assert_send_sync_clone_zeroize_on_drop::<MailBody>();
+        assert_send_sync_clone_zeroize_on_drop::<SignedMailPayload>();
+
+        let mut body = MailBody::SecretDrop(b"top-secret-plaintext-bytes".to_vec());
+        body.zeroize();
+        assert!(matches!(&body, MailBody::SecretDrop(b) if b.is_empty()));
+
+        let sk = Ed25519SecretKey::generate().unwrap();
+        let payload = SignedMailPayload {
+            version: POBOX_VERSION,
+            group_id: GroupId::generate().unwrap(),
+            msg_id: [0x55; POBOX_ID_LEN],
+            sent_at_unix: 1_750_000_000,
+            sender_pubkey: sk.public_key(),
+            scope: MailScope::Direct {
+                recipient_device_pubkey: sk.public_key(),
+            },
+            body: MailBody::SecretDrop(b"drop-zeroize-secret-material".to_vec()),
+            sig: Ed25519Signature([0xAA; 64]),
+        };
+        let cloned = payload.clone();
+        assert_eq!(cloned.msg_id, [0x55; POBOX_ID_LEN]);
+        drop(payload);
+        drop(cloned);
     }
 }

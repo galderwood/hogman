@@ -1,14 +1,21 @@
 //! Pure-Rust (`#![forbid(unsafe_code)]`) terminal input/display helpers:
 //! - OS hostname discovery sanitized for `DirectorySnapshot` `device_name`
-//! - RAII `/bin/stty -echo` guard for no-echo interactive invite key prompts
+//! - RAII no-echo guard (`/bin/stty -echo` on Unix; `crossterm` raw mode on non-Unix) for
+//!   interactive secret/invite/door-key prompts
 //! - Defensive display sanitization for terminal output.
 
 use std::io::{self, BufRead, Write};
 #[cfg(unix)]
 use std::path::Path;
 use std::process::{Command, Stdio};
+#[cfg(any(not(unix), test))]
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::bail;
+#[cfg(any(not(unix), test))]
+use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+#[cfg(any(not(unix), test))]
+use zeroize::Zeroize;
 use zeroize::Zeroizing;
 
 use hogman_dag::names::validate_pen_slug;
@@ -266,18 +273,23 @@ pub(crate) const TRUSTED_STTY_PATHS: &[&str] = &["/bin/stty", "/usr/bin/stty"];
 pub(crate) const UNIX_NO_ECHO_FAIL_MSG: &str =
     "failed to disable terminal echo; pass the invite key via --stdin instead";
 
-/// Actionable error message returned on non-Unix platforms where terminal echo cannot be disabled safely.
+/// Actionable error message returned on non-Unix platforms when disabling terminal echo fails.
 #[cfg(not(unix))]
 pub(crate) const NON_UNIX_NO_ECHO_FAIL_MSG: &str =
-    "cannot disable terminal echo on this platform; pass the invite key via --stdin instead";
+    "failed to disable terminal echo; pass the invite key via --stdin instead";
 
-/// Pure-Rust RAII guard disabling terminal echo via trusted absolute `/bin/stty -echo` or
-/// `/usr/bin/stty -echo` on Unix and restoring `stty echo` unconditionally on [`Drop`].
+/// Pure-Rust RAII guard disabling terminal echo and restoring it unconditionally on [`Drop`]:
+/// - On Unix: invokes trusted absolute `/bin/stty -echo` or `/usr/bin/stty -echo` and restores
+///   `stty echo` on drop.
+/// - On non-Unix (Windows): enables raw mode via `crossterm::terminal::enable_raw_mode()` (which
+///   disables console echo) and restores `crossterm::terminal::disable_raw_mode()` on drop.
 ///
 /// Always fails closed if terminal echo cannot be disabled so secrets are never echoed.
 pub struct NoEchoGuard {
     #[cfg(unix)]
     stty_bin: String,
+    #[cfg(not(unix))]
+    raw_mode_enabled: bool,
 }
 
 impl NoEchoGuard {
@@ -294,7 +306,17 @@ impl NoEchoGuard {
         }
         #[cfg(not(unix))]
         {
-            anyhow::bail!("cannot disable terminal echo on this platform; {fallback_hint}");
+            use std::io::IsTerminal;
+            let msg = format!("failed to disable terminal echo; {fallback_hint}");
+            if !io::stdin().is_terminal() {
+                anyhow::bail!("{msg}");
+            }
+            if crossterm::terminal::enable_raw_mode().is_err() {
+                anyhow::bail!("{msg}");
+            }
+            Ok(Self {
+                raw_mode_enabled: true,
+            })
         }
     }
 
@@ -310,7 +332,16 @@ impl NoEchoGuard {
         }
         #[cfg(not(unix))]
         {
-            anyhow::bail!("{NON_UNIX_NO_ECHO_FAIL_MSG}");
+            use std::io::IsTerminal;
+            if !io::stdin().is_terminal() {
+                anyhow::bail!("{NON_UNIX_NO_ECHO_FAIL_MSG}");
+            }
+            if crossterm::terminal::enable_raw_mode().is_err() {
+                anyhow::bail!("{NON_UNIX_NO_ECHO_FAIL_MSG}");
+            }
+            Ok(Self {
+                raw_mode_enabled: true,
+            })
         }
     }
 
@@ -351,6 +382,12 @@ impl Drop for NoEchoGuard {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status();
+        }
+        #[cfg(not(unix))]
+        {
+            if self.raw_mode_enabled {
+                let _ = crossterm::terminal::disable_raw_mode();
+            }
         }
     }
 }
@@ -422,6 +459,179 @@ pub(crate) fn read_bounded_secret_line<R: BufRead>(
     Ok(Zeroizing::new(text.trim().to_owned()))
 }
 
+/// Step outcome returned by [`apply_secret_key_event`] when processing one terminal event.
+#[cfg(any(not(unix), test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SecretKeyStep {
+    Continue,
+    Submit,
+    Cancel,
+}
+
+/// Applies a single `crossterm::event::Event` to `buf` without echoing, strictly enforcing
+/// `max_bytes` without silent truncation:
+/// - Handles `KeyEventKind::Press` keystrokes only (ignoring `Release` / `Repeat` so Windows
+///   console release events never double characters).
+/// - Supports `Enter` (and Ctrl+M / Ctrl+J) to submit, `Backspace` (and Ctrl+H) to delete,
+///   `Ctrl+C` to zeroize and abort cleanly, printable characters (including Windows AltGr where
+///   both `CONTROL` and `ALT` modifiers are set), and single-line `Event::Paste` payloads.
+#[cfg(any(not(unix), test))]
+pub(crate) fn apply_secret_key_event(
+    buf: &mut Zeroizing<String>,
+    event: Event,
+    max_bytes: usize,
+) -> io::Result<SecretKeyStep> {
+    match event {
+        Event::Key(key) => {
+            if key.kind != KeyEventKind::Press {
+                return Ok(SecretKeyStep::Continue);
+            }
+            let ctrl_only = key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::ALT);
+            let alt_only = key.modifiers.contains(KeyModifiers::ALT)
+                && !key.modifiers.contains(KeyModifiers::CONTROL);
+            if ctrl_only {
+                return match key.code {
+                    KeyCode::Char('c') | KeyCode::Char('C') => {
+                        buf.zeroize();
+                        Ok(SecretKeyStep::Cancel)
+                    }
+                    KeyCode::Char('m')
+                    | KeyCode::Char('M')
+                    | KeyCode::Char('j')
+                    | KeyCode::Char('J') => Ok(SecretKeyStep::Submit),
+                    KeyCode::Char('h') | KeyCode::Char('H') => {
+                        buf.pop();
+                        Ok(SecretKeyStep::Continue)
+                    }
+                    _ => Ok(SecretKeyStep::Continue),
+                };
+            }
+            if alt_only {
+                return Ok(SecretKeyStep::Continue);
+            }
+            match key.code {
+                KeyCode::Enter => Ok(SecretKeyStep::Submit),
+                KeyCode::Backspace => {
+                    buf.pop();
+                    Ok(SecretKeyStep::Continue)
+                }
+                KeyCode::Char('\r') | KeyCode::Char('\n') => Ok(SecretKeyStep::Submit),
+                KeyCode::Char(ch) if !ch.is_control() => {
+                    if buf.len().saturating_add(ch.len_utf8()) > max_bytes {
+                        buf.zeroize();
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("secret input exceeds {max_bytes}-byte limit"),
+                        ));
+                    }
+                    buf.push(ch);
+                    Ok(SecretKeyStep::Continue)
+                }
+                _ => Ok(SecretKeyStep::Continue),
+            }
+        }
+        Event::Paste(mut pasted) => {
+            let (line, saw_newline) = match pasted.find(['\r', '\n']) {
+                Some(idx) => (&pasted[..idx], true),
+                None => (pasted.as_str(), false),
+            };
+            if buf.len().saturating_add(line.len()) > max_bytes {
+                pasted.zeroize();
+                buf.zeroize();
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("secret input exceeds {max_bytes}-byte limit"),
+                ));
+            }
+            buf.push_str(line);
+            pasted.zeroize();
+            if saw_newline {
+                Ok(SecretKeyStep::Submit)
+            } else {
+                Ok(SecretKeyStep::Continue)
+            }
+        }
+        _ => Ok(SecretKeyStep::Continue),
+    }
+}
+
+/// Drives a cancellable terminal-event loop reading one no-echo secret line into a
+/// [`Zeroizing<String>`], bounded strictly to `max_bytes` without truncation.
+///
+/// Checks `cancel` both BEFORE `poll_fn` and IMMEDIATELY AFTER `poll_fn` returns `Ok(true)`
+/// (before calling `read_fn`) so cancelled callers never consume a keystroke meant for a
+/// subsequent prompt. Returns `Ok(None)` when cancelled via `cancel`, `Err(Interrupted)` on
+/// Ctrl-C, or `Ok(Some(trimmed_secret))` on Enter.
+#[cfg(any(not(unix), test))]
+pub(crate) fn read_secret_line_from_event_source<P, R>(
+    max_bytes: u64,
+    cancel: &AtomicBool,
+    mut poll_fn: P,
+    mut read_fn: R,
+) -> io::Result<Option<Zeroizing<String>>>
+where
+    P: FnMut() -> io::Result<bool>,
+    R: FnMut() -> io::Result<Event>,
+{
+    let cap = usize::try_from(max_bytes).unwrap_or(usize::MAX);
+    let mut buf = Zeroizing::new(String::new());
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            buf.zeroize();
+            return Ok(None);
+        }
+        if !poll_fn()? {
+            continue;
+        }
+        if cancel.load(Ordering::Acquire) {
+            buf.zeroize();
+            return Ok(None);
+        }
+        let event = read_fn()?;
+        match apply_secret_key_event(&mut buf, event, cap)? {
+            SecretKeyStep::Continue => {}
+            SecretKeyStep::Submit => {
+                let trimmed = Zeroizing::new(buf.trim().to_owned());
+                buf.zeroize();
+                return Ok(Some(trimmed));
+            }
+            SecretKeyStep::Cancel => {
+                buf.zeroize();
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "canceled by interrupt",
+                ));
+            }
+        }
+    }
+}
+
+/// Synchronously reads a single bounded secret line while `guard` is active:
+/// - On Unix: reads from canonical stdin with `stty -echo` active.
+/// - On non-Unix (Windows): reads keystrokes via `crossterm::event::read()` while raw mode is
+///   active (handling Enter, Backspace, and Ctrl-C cleanly without echoing).
+pub(crate) fn read_secret_line_with_active_guard(
+    _guard: &NoEchoGuard,
+    max_bytes: u64,
+) -> io::Result<Zeroizing<String>> {
+    #[cfg(unix)]
+    {
+        read_bounded_secret_line(io::stdin().lock(), max_bytes)
+    }
+    #[cfg(not(unix))]
+    {
+        let never_cancel = AtomicBool::new(false);
+        read_secret_line_from_event_source(
+            max_bytes,
+            &never_cancel,
+            || Ok(true),
+            crossterm::event::read,
+        )?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::Interrupted, "canceled by interrupt"))
+    }
+}
+
 /// Prompts `prompt` on stderr with terminal echo disabled via [`NoEchoGuard`], reads one line
 /// from stdin into a bounded [`Zeroizing`] buffer (`<= MAX_SECRET_LINE_BYTES`) while handling
 /// Ctrl-C cleanly so echo is always restored, and returns the trimmed secret.
@@ -454,20 +664,72 @@ async fn read_secret_line_with_guard(
     drop(stderr);
 
     let (tx, rx) = tokio::sync::oneshot::channel::<io::Result<Zeroizing<String>>>();
-    std::thread::Builder::new()
-        .name("hogman-secret-stdin".to_owned())
-        .spawn(move || {
-            let res = read_bounded_secret_line(io::stdin().lock(), MAX_SECRET_LINE_BYTES);
-            let _ = tx.send(res);
-        })
-        .map_err(|err| anyhow::anyhow!("failed spawning stdin reader thread: {err}"))?;
 
-    let outcome = read_secret_with_guard_and_cancel(guard, rx, async {
-        let _ = tokio::signal::ctrl_c().await;
-    })
-    .await;
-    let _ = writeln!(io::stderr());
-    outcome
+    #[cfg(unix)]
+    {
+        std::thread::Builder::new()
+            .name("hogman-secret-stdin".to_owned())
+            .spawn(move || {
+                let res = read_bounded_secret_line(io::stdin().lock(), MAX_SECRET_LINE_BYTES);
+                let _ = tx.send(res);
+            })
+            .map_err(|err| anyhow::anyhow!("failed spawning stdin reader thread: {err}"))?;
+
+        let outcome = read_secret_with_guard_and_cancel(guard, rx, async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await;
+        let _ = writeln!(io::stderr());
+        outcome
+    }
+
+    #[cfg(not(unix))]
+    {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        struct CancelAndRestoreGuard {
+            cancel: Arc<AtomicBool>,
+            _no_echo: NoEchoGuard,
+        }
+
+        impl Drop for CancelAndRestoreGuard {
+            fn drop(&mut self) {
+                self.cancel.store(true, Ordering::Release);
+            }
+        }
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_thread = Arc::clone(&cancel);
+        std::thread::Builder::new()
+            .name("hogman-secret-stdin".to_owned())
+            .spawn(move || {
+                let res = read_secret_line_from_event_source(
+                    MAX_SECRET_LINE_BYTES,
+                    &cancel_thread,
+                    || crossterm::event::poll(Duration::from_millis(50)),
+                    crossterm::event::read,
+                )
+                .and_then(|opt| {
+                    opt.ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::Interrupted, "canceled by interrupt")
+                    })
+                });
+                let _ = tx.send(res);
+            })
+            .map_err(|err| anyhow::anyhow!("failed spawning stdin reader thread: {err}"))?;
+
+        let combined_guard = CancelAndRestoreGuard {
+            cancel,
+            _no_echo: guard,
+        };
+        let outcome = read_secret_with_guard_and_cancel(combined_guard, rx, async {
+            let _ = tokio::signal::ctrl_c().await;
+        })
+        .await;
+        let _ = writeln!(io::stderr());
+        outcome
+    }
 }
 
 /// Escapes any forbidden control, BiDi, zero-width, variation-selector, or Unicode tag
@@ -616,6 +878,119 @@ mod tests {
         assert_eq!(
             propose_default_handle_from_os_user(Some("-leading-dash")),
             None
+        );
+    }
+
+    #[test]
+    fn secret_event_reader_handles_press_only_backspace_enter_altgr_paste_ctrl_c_and_cap() {
+        use crossterm::event::KeyEvent;
+        use std::collections::VecDeque;
+
+        let press = |code: KeyCode, mods: KeyModifiers| -> Event {
+            Event::Key(KeyEvent::new_with_kind(code, mods, KeyEventKind::Press))
+        };
+        let release = |code: KeyCode| -> Event {
+            Event::Key(KeyEvent::new_with_kind(
+                code,
+                KeyModifiers::NONE,
+                KeyEventKind::Release,
+            ))
+        };
+
+        // 1. Press-only filtering (Windows Release events ignored), Backspace, AltGr, Ctrl-V
+        //    ignored, and Enter submission with trimming.
+        let mut events = VecDeque::from([
+            press(KeyCode::Char(' '), KeyModifiers::NONE),
+            press(KeyCode::Char('P'), KeyModifiers::SHIFT),
+            release(KeyCode::Char('P')),
+            press(KeyCode::Char('I'), KeyModifiers::SHIFT),
+            press(KeyCode::Char('X'), KeyModifiers::SHIFT),
+            press(KeyCode::Backspace, KeyModifiers::NONE),
+            press(KeyCode::Char('G'), KeyModifiers::SHIFT),
+            // Ctrl-V must NOT append 'v'.
+            press(KeyCode::Char('v'), KeyModifiers::CONTROL),
+            // Windows AltGr (CONTROL | ALT) printable character IS accepted.
+            press(
+                KeyCode::Char('-'),
+                KeyModifiers::CONTROL | KeyModifiers::ALT,
+            ),
+            press(KeyCode::Char('1'), KeyModifiers::NONE),
+            press(KeyCode::Enter, KeyModifiers::NONE),
+        ]);
+        let cancel = AtomicBool::new(false);
+        let got = read_secret_line_from_event_source(
+            MAX_SECRET_LINE_BYTES,
+            &cancel,
+            || Ok(true),
+            || Ok(events.pop_front().expect("event")),
+        )
+        .expect("event read succeeds")
+        .expect("not cancelled");
+        assert_eq!(got.as_str(), "PIG-1");
+
+        // 2. Ctrl-C aborts cleanly with Interrupted.
+        let mut ctrl_c_events = VecDeque::from([
+            press(KeyCode::Char('A'), KeyModifiers::SHIFT),
+            press(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        ]);
+        let err = read_secret_line_from_event_source(
+            MAX_SECRET_LINE_BYTES,
+            &cancel,
+            || Ok(true),
+            || Ok(ctrl_c_events.pop_front().expect("event")),
+        )
+        .expect_err("Ctrl-C must abort");
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+
+        // 3. Oversized input fails closed without silent truncation.
+        let mut over_events = VecDeque::from([
+            press(KeyCode::Char('a'), KeyModifiers::NONE),
+            press(KeyCode::Char('b'), KeyModifiers::NONE),
+            press(KeyCode::Char('c'), KeyModifiers::NONE),
+            press(KeyCode::Char('d'), KeyModifiers::NONE),
+        ]);
+        let err = read_secret_line_from_event_source(
+            3,
+            &cancel,
+            || Ok(true),
+            || Ok(over_events.pop_front().expect("event")),
+        )
+        .expect_err("oversized input must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // 4. Event::Paste submits on embedded newline without consuming trailing lines.
+        let mut paste_events = VecDeque::from([Event::Paste("PIG-AAAA-BBBB\nsecond".to_owned())]);
+        let pasted = read_secret_line_from_event_source(
+            MAX_SECRET_LINE_BYTES,
+            &cancel,
+            || Ok(true),
+            || Ok(paste_events.pop_front().expect("event")),
+        )
+        .expect("paste succeeds")
+        .expect("not cancelled");
+        assert_eq!(pasted.as_str(), "PIG-AAAA-BBBB");
+
+        // 5. External cancel checked AFTER poll_fn prevents stealing a pending keystroke!
+        let cancel_late = AtomicBool::new(false);
+        let mut read_called = false;
+        let res = read_secret_line_from_event_source(
+            MAX_SECRET_LINE_BYTES,
+            &cancel_late,
+            || {
+                // Simulate browser callback setting cancel while poll() was waiting.
+                cancel_late.store(true, Ordering::Release);
+                Ok(true)
+            },
+            || {
+                read_called = true;
+                Ok(press(KeyCode::Char('m'), KeyModifiers::NONE))
+            },
+        )
+        .expect("cancel returns Ok(None)");
+        assert!(res.is_none());
+        assert!(
+            !read_called,
+            "read_fn must never be invoked once cancel flag is set"
         );
     }
 }

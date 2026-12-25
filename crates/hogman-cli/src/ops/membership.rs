@@ -234,33 +234,43 @@ pub async fn kick_devices(
         )?);
     }
 
-    store.persist_pending_op(&revoke_entry)?;
+    store.persist_pending_op_if_pen_active(&revoke_entry)?;
     client
         .append_entry(&sk_owner, &rec.group_id, &revoke_entry, None, &wraps)
         .await?;
     store.clear_pending_op(&rec.group_id, revoke_entry.body.seq)?;
 
-    store_pen_gmk(keychain, rec.group_id, &new_gmk)?;
     let revoked_for_clear = unique_pks.clone();
-    store.mutate_pen_atomic(&rec.group_id, |updated_rec| {
-        updated_rec.record_verified_authority_head(&state);
-        updated_rec.gmk_epoch = state.gmk_epoch();
-        updated_rec.directory_seq = 0;
-        updated_rec.directory = Some(dir_snap);
-        updated_rec.reset_host_shares_for_new_epoch();
-        for pk in &revoked_for_clear {
-            updated_rec.remove_auto_renew_for_host(pk);
-        }
-        Ok(())
-    })?;
-    store.save_pen_authority_log(&state)?;
-    if unique_pks.contains(&rec.device_pubkey) {
-        crate::config::clear_default_pen_if_matches(
-            store.root_dir(),
-            &rec.pen_slug,
-            allow_insecure_http,
-        );
-    }
+    let self_revoked = unique_pks.contains(&rec.device_pubkey);
+    let pen_slug_for_clear = rec.pen_slug.clone();
+    store.mutate_pen_with_locked_post_commit(
+        &rec.group_id,
+        Some(&state),
+        |updated_rec| {
+            updated_rec.record_verified_authority_head(&state);
+            updated_rec.gmk_epoch = state.gmk_epoch();
+            updated_rec.directory_seq = 0;
+            updated_rec.directory = Some(dir_snap);
+            updated_rec.reset_host_shares_for_new_epoch();
+            updated_rec.reconcile_share_pins_with_state(&state);
+            for pk in &revoked_for_clear {
+                updated_rec.remove_auto_renew_for_host(pk);
+            }
+            Ok(())
+        },
+        |_updated_rec, root_dir| {
+            store_pen_gmk(keychain, rec.group_id, &new_gmk)
+                .map_err(|e| crate::CliError::Config(e.to_string()))?;
+            if self_revoked {
+                crate::config::HogmanConfig::clear_default_pen_if_matches_locked(
+                    root_dir,
+                    &pen_slug_for_clear,
+                    allow_insecure_http,
+                );
+            }
+            Ok(())
+        },
+    )?;
 
     Ok(KickDeviceOutcome {
         group_id: rec.group_id,

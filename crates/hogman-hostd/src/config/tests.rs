@@ -1090,9 +1090,17 @@ fn local_shares_file_and_pid_file_enforce_0600_o_nofollow_symlink_and_size_caps(
         "PidFileGuard drop must remove hostd.pid cleanly"
     );
     assert!(
-        !pid_lock.exists(),
-        "PidFileGuard drop must remove hostd.pid.lock cleanly"
+        pid_lock.exists(),
+        "PidFileGuard drop must preserve the 0-byte 0600 hostd.pid.lock inode to prevent POSIX flock inode-swap races"
     );
+    let post_drop_meta = std::fs::symlink_metadata(&pid_lock).unwrap();
+    assert_eq!(post_drop_meta.len(), 0);
+    assert_eq!(post_drop_meta.permissions().mode() & 0o7777, 0o600);
+    let post_drop_probe = std::fs::File::open(&pid_lock).unwrap();
+    post_drop_probe
+        .try_lock()
+        .expect("preserved hostd.pid.lock must be unlocked after PidFileGuard drops");
+    post_drop_probe.unlock().unwrap();
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -54,6 +54,8 @@ pub struct PenStatusView {
     pub gmk_epoch: u64,
     pub members: Vec<MemberStatusView>,
     pub pending_notices: Vec<PendingNoticeStatusView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub orphaned_share_slugs: Vec<String>,
     #[serde(skip_serializing_if = "is_zero_usize")]
     pub self_revokes_since_gmk_rotation: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -142,23 +144,6 @@ fn check_local_owner_readonly(
     };
     let sk = Ed25519SecretKey::from_bytes(*arr);
     Ok(sk.public_key() == *active_pk_owner)
-}
-
-fn check_daemon_socket_status(socket_path: &Path) -> (bool, Option<String>) {
-    #[cfg(unix)]
-    {
-        match crate::native_host::verify_unix_socket_ownership(socket_path) {
-            Ok(_) => (true, None),
-            Err(err) => match std::fs::symlink_metadata(socket_path) {
-                Err(io_err) if io_err.kind() == std::io::ErrorKind::NotFound => (false, None),
-                _ => (false, Some(sanitize_cli_display(&err.to_string()))),
-            },
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        (socket_path.exists(), None)
-    }
 }
 
 fn count_server_shares_local(rec: &PenClientRecord, host_pk: &Ed25519PublicKey) -> usize {
@@ -378,6 +363,12 @@ fn build_pen_status_view(
         0
     };
 
+    let orphaned_share_slugs: Vec<String> = rec
+        .orphaned_share_slugs
+        .iter()
+        .map(|s| sanitize_render(s))
+        .collect();
+
     PenStatusView {
         pen_slug: sanitize_render(&rec.pen_slug),
         pen_apex: sanitize_render(&rec.pen_apex),
@@ -390,6 +381,7 @@ fn build_pen_status_view(
         gmk_epoch,
         members,
         pending_notices,
+        orphaned_share_slugs,
         self_revokes_since_gmk_rotation,
         staged_recovery_keys,
         warnings,
@@ -445,7 +437,9 @@ pub fn build_status_report(
         .map(|rec| build_pen_status_view(state_dir, &store, rec))
         .collect();
 
-    let (daemon_socket_ready, daemon_socket_error) = check_daemon_socket_status(socket_path);
+    let (daemon_socket_ready, raw_socket_error) =
+        crate::native_host::check_daemon_socket_status(socket_path);
+    let daemon_socket_error = raw_socket_error.map(|e| sanitize_cli_display(&e));
     Ok(StatusReport {
         default_pen,
         state_dir: sanitize_cli_display(&state_dir.display().to_string()),
@@ -525,6 +519,24 @@ pub(crate) fn render_status_with_color(report: &StatusReport, use_color: bool) -
                 ));
             }
         }
+        if !pen.orphaned_share_slugs.is_empty() {
+            let prefix = format!("  {} ", super::style::warn("! Orphaned shares:", use_color));
+            let slugs = pen.orphaned_share_slugs.join(", ");
+            let body = format!(
+                "{slugs} (pinned host inactive; blocked from takeover until Owner reassigns):"
+            );
+            out.push_str(&format!(
+                "{}\n",
+                super::style::wrap_indented(&body, super::style::WRAP_WIDTH, &prefix, "    ")
+            ));
+            for slug in &pen.orphaned_share_slugs {
+                out.push_str(&format!(
+                    "    hogman share assign {slug} --device <host> --pen {}\n",
+                    pen.pen_slug
+                ));
+            }
+        }
+
         if !pen.staged_recovery_keys.is_empty() {
             for note in &pen.staged_recovery_keys {
                 let prefix = format!(
@@ -656,13 +668,23 @@ pub(super) fn run_status(
     default_sock: &Path,
     pen: Option<String>,
 ) -> anyhow::Result<()> {
-    if ctx.state_dir.join("pobox_doors.json").is_file()
-        && let (Ok(store), Ok(keychain)) = (
+    if ctx.state_dir.join("pobox_doors.json").is_file() {
+        match (
             ClientStore::open(ctx.state_dir.clone()),
             crate::state::LocalFileKeychain::open(ctx.state_dir.join("keys")),
-        )
-    {
-        let _ = crate::ops::pobox_door::sweep_expired_doors(&store, &keychain);
+        ) {
+            (Ok(store), Ok(keychain)) => {
+                if let Err(err) = crate::ops::pobox_door::sweep_expired_doors(&store, &keychain) {
+                    tracing::warn!(%err, "failed sweeping expired PO Box doors during status");
+                }
+            }
+            (Err(err), _) => {
+                tracing::warn!(%err, "failed opening ClientStore to sweep expired PO Box doors during status");
+            }
+            (_, Err(err)) => {
+                tracing::warn!(%err, "failed opening LocalFileKeychain to sweep expired PO Box doors during status");
+            }
+        }
     }
     let report = build_status_report(&ctx.state_dir, &ctx.config, default_sock, pen.as_deref())?;
     if ctx.json {

@@ -163,7 +163,7 @@ fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
         || is_6to4                        // 2002::/16 6to4
         || is_teredo                      // 2001::/32 Teredo
         || is_documentation               // 2001:db8::/32 documentation
-        || is_discard                     // 100::/64 discard-only
+        || is_discard // 100::/64 discard-only
 }
 
 /// Evaluates standard `NO_PROXY` rules against `(host, port)`.
@@ -171,7 +171,18 @@ fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
 /// If a `NO_PROXY` entry specifies an explicit `:port` suffix, it only matches
 /// requests targeting that exact `port`.
 pub fn should_bypass_proxy(host: &str, port: u16, no_proxy: &[String]) -> bool {
-    let host = host.trim().to_ascii_lowercase();
+    let trimmed_host = host.trim();
+    let unbracketed_host = trimmed_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed_host);
+    let host = unbracketed_host
+        .strip_suffix('.')
+        .unwrap_or(unbracketed_host)
+        .to_ascii_lowercase();
+    if host.is_empty() {
+        return false;
+    }
     for raw_entry in no_proxy {
         for part in raw_entry.split(',') {
             let entry = part.trim().to_ascii_lowercase();
@@ -213,8 +224,12 @@ pub fn should_bypass_proxy(host: &str, port: u16, no_proxy: &[String]) -> bool {
             {
                 continue;
             }
-            let entry_host = raw_host.trim_start_matches('.');
-            if entry_host.is_empty() {
+            let without_leading = raw_host.strip_prefix('.').unwrap_or(raw_host);
+            if without_leading.starts_with('.') {
+                continue;
+            }
+            let entry_host = without_leading.strip_suffix('.').unwrap_or(without_leading);
+            if entry_host.is_empty() || entry_host.ends_with('.') {
                 continue;
             }
             if host == entry_host {

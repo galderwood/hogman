@@ -85,9 +85,11 @@ async fn loopback_proxy_enforces_auth_connect_allowlist_and_masked_debug() {
     assert_eq!(url.username(), LOOPBACK_PROXY_USERNAME);
     let secret_hex = url.password().expect("hex64 password");
     assert_eq!(secret_hex.len(), 64);
-    assert!(secret_hex
-        .bytes()
-        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+    assert!(
+        secret_hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    );
 
     // Masked Debug MUST NOT expose the 64-hex secret anywhere!
     let dbg_str = format!("{forwarder:?}");
@@ -121,12 +123,16 @@ async fn loopback_proxy_enforces_auth_connect_allowlist_and_masked_debug() {
     drop(sock);
 
     // 2. Wrong auth -> 407
-    let bad_auth = base64_encode(b"hogman:0000000000000000000000000000000000000000000000000000000000000000");
+    let bad_auth =
+        base64_encode(b"hogman:0000000000000000000000000000000000000000000000000000000000000000");
     let req = format!(
         "CONNECT relay-1.example.com:443 HTTP/1.1\r\nHost: relay-1.example.com:443\r\nProxy-Authorization: Basic {bad_auth}\r\n\r\n"
     );
     let (resp, _) = send_raw_http(addr, req.as_bytes()).await;
-    assert!(resp.starts_with("HTTP/1.1 407"), "expected 407, got: {resp}");
+    assert!(
+        resp.starts_with("HTTP/1.1 407"),
+        "expected 407, got: {resp}"
+    );
 
     // Missing auth -> 407
     let (resp, _) = send_raw_http(
@@ -134,21 +140,30 @@ async fn loopback_proxy_enforces_auth_connect_allowlist_and_masked_debug() {
         b"CONNECT relay-1.example.com:443 HTTP/1.1\r\nHost: relay-1.example.com:443\r\n\r\n",
     )
     .await;
-    assert!(resp.starts_with("HTTP/1.1 407"), "expected 407, got: {resp}");
+    assert!(
+        resp.starts_with("HTTP/1.1 407"),
+        "expected 407, got: {resp}"
+    );
 
     // 3. Plain HTTP GET rejected (405)
     let req = format!(
         "GET http://relay-1.example.com/generate_204 HTTP/1.1\r\nHost: relay-1.example.com\r\nProxy-Authorization: {valid_auth}\r\n\r\n"
     );
     let (resp, _) = send_raw_http(addr, req.as_bytes()).await;
-    assert!(resp.starts_with("HTTP/1.1 405"), "expected 405, got: {resp}");
+    assert!(
+        resp.starts_with("HTTP/1.1 405"),
+        "expected 405, got: {resp}"
+    );
 
     // 4. Non-443 port rejected (403)
     let req = format!(
         "CONNECT relay-1.example.com:8443 HTTP/1.1\r\nHost: relay-1.example.com:8443\r\nProxy-Authorization: {valid_auth}\r\n\r\n"
     );
     let (resp, _) = send_raw_http(addr, req.as_bytes()).await;
-    assert!(resp.starts_with("HTTP/1.1 403"), "expected 403, got: {resp}");
+    assert!(
+        resp.starts_with("HTTP/1.1 403"),
+        "expected 403, got: {resp}"
+    );
 
     // 5. IP literals, loopback, RFC 1918, IMDS, and non-configured hosts rejected (403)
     for bad_target in [
@@ -275,6 +290,36 @@ async fn upstream_proxy_strips_loopback_auth_and_honors_no_proxy() {
         &["bypass.example.com".to_string()]
     ));
 
+    // RX-17: Unbracketed/bracketed IPv6 literals, single trailing root dot, and double-dot rejection.
+    assert!(should_bypass_proxy("[::1]", 443, &["::1".to_string()]));
+    assert!(should_bypass_proxy("[::1]", 443, &["[::1]".to_string()]));
+    assert!(should_bypass_proxy("::1", 443, &["[::1]:443".to_string()]));
+    assert!(!should_bypass_proxy(
+        "::1",
+        8443,
+        &["[::1]:443".to_string()]
+    ));
+    assert!(should_bypass_proxy(
+        "relay.example.com.",
+        443,
+        &["example.com".to_string()]
+    ));
+    assert!(should_bypass_proxy(
+        "relay.example.com",
+        443,
+        &[".example.com.".to_string()]
+    ));
+    assert!(!should_bypass_proxy(
+        "relay.example.com",
+        443,
+        &["..example.com".to_string()]
+    ));
+    assert!(!should_bypass_proxy(
+        "relay.example.com",
+        443,
+        &["example.com..".to_string()]
+    ));
+
     forwarder.shutdown().await;
 }
 
@@ -296,7 +341,9 @@ fn forbidden_ip_checks_cover_imds_loopback_and_private_ranges() {
     assert!(is_forbidden_ip("::127.0.0.1".parse().unwrap()));
     assert!(is_forbidden_ip("::ffff:0:169.254.169.254".parse().unwrap()));
     assert!(is_forbidden_ip("2002:7f00:0001::1".parse().unwrap()));
-    assert!(is_forbidden_ip("2001:0000:4136:e378:8000:63bf:3fff:fdd2".parse().unwrap()));
+    assert!(is_forbidden_ip(
+        "2001:0000:4136:e378:8000:63bf:3fff:fdd2".parse().unwrap()
+    ));
     assert!(is_forbidden_ip("2001:db8::1".parse().unwrap()));
     assert!(is_forbidden_ip("100::1".parse().unwrap()));
     assert!(!is_forbidden_ip("1.1.1.1".parse().unwrap()));
@@ -392,4 +439,70 @@ async fn loopback_proxy_enforces_concurrent_socket_cap() {
     );
 
     forwarder.shutdown().await;
+}
+
+#[tokio::test]
+async fn loopback_proxy_shutdown_cancels_active_upgraded_connect_tunnel() {
+    fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+    assert_zeroize_on_drop::<ProxySecret>();
+
+    // Silent upstream server that accepts the connection and holds it open indefinitely
+    // (never sending data or closing on its own).
+    let silent_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent_addr = silent_listener.local_addr().unwrap();
+    let upstream_closed = Arc::new(tokio::sync::Notify::new());
+    let upstream_closed_tx = Arc::clone(&upstream_closed);
+    let silent_task = tokio::spawn(async move {
+        let (mut sock, _) = silent_listener.accept().await.unwrap();
+        let mut buf = [0u8; 64];
+        loop {
+            match sock.read(&mut buf).await {
+                Ok(0) | Err(_) => {
+                    upstream_closed_tx.notify_one();
+                    break;
+                }
+                Ok(_) => {}
+            }
+        }
+    });
+
+    let cfg = LoopbackProxyConfig::new(["relay-1.example.com".to_string()]);
+    let forwarder = LoopbackProxyForwarder::start_with_connector(
+        cfg,
+        Arc::new(LocalEchoConnector {
+            echo_addr: silent_addr,
+        }),
+    )
+    .await
+    .unwrap();
+
+    let url = forwarder.proxy_url();
+    let auth = basic_proxy_auth_header_from_url(&url)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string();
+    let req = format!(
+        "CONNECT relay-1.example.com:443 HTTP/1.1\r\nHost: relay-1.example.com:443\r\nProxy-Authorization: {auth}\r\n\r\n"
+    );
+    let (resp, mut client_sock) = send_raw_http(forwarder.local_addr(), req.as_bytes()).await;
+    assert!(resp.starts_with("HTTP/1.1 200"), "got: {resp}");
+
+    // Trigger forwarder shutdown while the upgraded tunnel is idle inside copy_bidirectional.
+    forwarder.shutdown().await;
+
+    // Both client and upstream ends MUST observe EOF/close promptly.
+    let mut eof_buf = [0u8; 16];
+    let client_read = tokio::time::timeout(Duration::from_secs(2), client_sock.read(&mut eof_buf))
+        .await
+        .expect("upgraded CONNECT client must observe close promptly on forwarder shutdown");
+    assert!(
+        matches!(client_read, Ok(0) | Err(_)),
+        "expected EOF/reset on client tunnel, got {client_read:?}"
+    );
+    tokio::time::timeout(Duration::from_secs(2), upstream_closed.notified())
+        .await
+        .expect("upgraded CONNECT upstream must observe close promptly on forwarder shutdown");
+
+    let _ = silent_task.await;
 }

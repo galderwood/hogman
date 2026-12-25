@@ -35,7 +35,7 @@ use instant_acme::Account;
 use reqwest::Certificate;
 use rustls::sign::CertifiedKey;
 use tokio::sync::Mutex;
-use tracing::debug;
+use tracing::{debug, warn};
 use url::Url;
 
 use crate::ari::{
@@ -45,8 +45,8 @@ use crate::ari::{
 use crate::fqdn::{ShareFqdn, validate_pen_apex};
 use crate::ns1::{ClockFn, Dns01Client, system_unix_secs, validate_contact_mailto};
 use crate::storage::{
-    AcmeStorage, MAX_CUSTOM_ROOT_PEM_BYTES, StoragePersistenceStatus, StoredCertificate,
-    read_bounded_regular_file,
+    AcmeStorage, MAX_CUSTOM_ROOT_PEM_BYTES, StorageLockGuard, StoragePersistenceStatus,
+    StoredCertificate, read_bounded_regular_file,
 };
 use crate::x509::{parse_pem_cert_chain, parse_pem_private_key};
 use crate::{AcmeError, Result};
@@ -66,7 +66,6 @@ pub struct CertManager {
     storage: AcmeStorage,
     dns_client: Arc<dyn Dns01Client>,
     http: reqwest::Client,
-    resolved_custom_root_pem: Option<Vec<u8>>,
     clock: ClockFn,
     accounts: Mutex<CachedAccounts>,
     directories: Mutex<HashMap<String, AcmeDirectoryInfo>>,
@@ -85,8 +84,7 @@ impl CertManager {
     /// Constructs a `CertManager`, validating CA URLs & `pen_apex` and initializing
     /// atomic storage (logging a warning if storage is on `tmpfs`/ephemeral media).
     pub fn new(config: AcmeConfig, dns_client: Arc<dyn Dns01Client>) -> Result<Self> {
-        validate_pen_apex(&config.pen_apex)
-            .map_err(|e| AcmeError::InvalidFqdn(e.to_string()))?;
+        validate_pen_apex(&config.pen_apex).map_err(|e| AcmeError::InvalidFqdn(e.to_string()))?;
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         validate_ca_url(
             "primary_ca_url",
@@ -113,20 +111,19 @@ impl CertManager {
             None,
         )?;
 
-        let resolved_custom_root_pem =
-            match (&config.custom_root_pem, &config.custom_root_pem_path) {
-                (Some(pem_bytes), _) => {
-                    validate_custom_root_pem_bytes(pem_bytes)?;
-                    Some(pem_bytes.clone())
-                }
-                (None, Some(pem_path)) => {
-                    let pem_bytes =
-                        read_bounded_regular_file(pem_path, MAX_CUSTOM_ROOT_PEM_BYTES)?;
-                    validate_custom_root_pem_bytes(&pem_bytes)?;
-                    Some(pem_bytes)
-                }
-                (None, None) => None,
-            };
+        let resolved_custom_root_pem = match (&config.custom_root_pem, &config.custom_root_pem_path)
+        {
+            (Some(pem_bytes), _) => {
+                validate_custom_root_pem_bytes(pem_bytes)?;
+                Some(pem_bytes.clone())
+            }
+            (None, Some(pem_path)) => {
+                let pem_bytes = read_bounded_regular_file(pem_path, MAX_CUSTOM_ROOT_PEM_BYTES)?;
+                validate_custom_root_pem_bytes(&pem_bytes)?;
+                Some(pem_bytes)
+            }
+            (None, None) => None,
+        };
 
         let http = build_ca_http_client(
             resolved_custom_root_pem.as_deref(),
@@ -138,7 +135,6 @@ impl CertManager {
             storage,
             dns_client,
             http,
-            resolved_custom_root_pem,
             clock,
             accounts: Mutex::new(CachedAccounts::default()),
             directories: Mutex::new(HashMap::new()),
@@ -163,12 +159,15 @@ impl CertManager {
             .map_err(|e| AcmeError::InvalidFqdn(e.to_string()))?;
         let canonical = parsed_fqdn.as_str();
 
-        let _fqdn_lock = self.storage.try_lock(canonical)?;
+        let fqdn_lock = self.storage.try_lock(canonical)?;
         let now = (self.clock)();
 
-        let prior = self.storage.load_cert(canonical)?;
+        let prior = self.load_valid_cert_locked(canonical)?;
         if let Some(existing) = prior.as_ref() {
-            match self.evaluate_renewal_locked(existing, now).await {
+            match self
+                .evaluate_renewal_locked(existing, now, &fqdn_lock)
+                .await
+            {
                 RenewalDecision::UpToDate { .. } => {
                     return Ok(IssuedCertificate {
                         fqdn: canonical.to_owned(),
@@ -183,8 +182,19 @@ impl CertManager {
             }
         }
 
-        // Enforce persisted exponential retry backoff across restarts.
-        let retry_state = self.storage.load_retry_state().unwrap_or_default();
+        // Enforce persisted exponential retry backoff across restarts, failing closed on
+        // symlink/permission/I/O errors and logging loudly if `retry.json` JSON is corrupt (`SE-09`).
+        let retry_state = match self.storage.load_retry_state_checked()? {
+            crate::storage::RetryStateLoad::Loaded(state) => state,
+            crate::storage::RetryStateLoad::CorruptJson(msg) => {
+                warn!(
+                    fqdn = %canonical,
+                    error = %msg,
+                    "ACME retry.json is corrupt; proceeding without persisted backoff state"
+                );
+                crate::RetryStateFile::default()
+            }
+        };
         if let Some(entry) = retry_state.entries.get(canonical)
             && now < entry.next_attempt_unix
         {
@@ -197,11 +207,14 @@ impl CertManager {
         let prior_meta = prior.as_ref().map(|c| &c.meta);
         match self.issue_with_failover(&parsed_fqdn, prior_meta).await {
             Ok(issued) => {
-                self.storage.save_cert(&StoredCertificate {
-                    cert_pem: issued.cert_pem.clone(),
-                    key_pem: issued.key_pem.clone(),
-                    meta: issued.metadata.clone(),
-                })?;
+                self.storage.save_cert_with_lock(
+                    &StoredCertificate {
+                        cert_pem: issued.cert_pem.clone(),
+                        key_pem: issued.key_pem.clone(),
+                        meta: issued.metadata.clone(),
+                    },
+                    &fqdn_lock,
+                )?;
                 self.storage.clear_retry(canonical)?;
                 Ok(issued)
             }
@@ -210,12 +223,18 @@ impl CertManager {
                     Some((ts, sc)) => (Some(ts.saturating_sub(now).max(1) as u64), Some(sc)),
                     None => (None, None),
                 };
-                let _ = self.storage.record_failure_with_scope(
+                if let Err(persist_err) = self.storage.record_failure_with_scope(
                     canonical,
                     &err.to_string(),
                     retry_after_secs,
                     scope,
-                );
+                ) {
+                    warn!(
+                        fqdn = %canonical,
+                        error = %persist_err,
+                        "failed to persist ACME retry backoff state"
+                    );
+                }
                 Err(err)
             }
         }
@@ -228,17 +247,20 @@ impl CertManager {
             .map_err(|e| AcmeError::InvalidFqdn(e.to_string()))?;
         let canonical = parsed_fqdn.as_str();
 
-        let _fqdn_lock = self.storage.try_lock(canonical)?;
-        let prior = self.storage.load_cert(canonical)?;
+        let fqdn_lock = self.storage.try_lock(canonical)?;
+        let prior = self.load_valid_cert_locked(canonical)?;
         let prior_meta = prior.as_ref().map(|c| &c.meta);
 
         match self.issue_with_failover(&parsed_fqdn, prior_meta).await {
             Ok(issued) => {
-                self.storage.save_cert(&StoredCertificate {
-                    cert_pem: issued.cert_pem.clone(),
-                    key_pem: issued.key_pem.clone(),
-                    meta: issued.metadata.clone(),
-                })?;
+                self.storage.save_cert_with_lock(
+                    &StoredCertificate {
+                        cert_pem: issued.cert_pem.clone(),
+                        key_pem: issued.key_pem.clone(),
+                        meta: issued.metadata.clone(),
+                    },
+                    &fqdn_lock,
+                )?;
                 self.storage.clear_retry(canonical)?;
                 Ok(issued)
             }
@@ -248,30 +270,54 @@ impl CertManager {
                     Some((ts, sc)) => (Some(ts.saturating_sub(now).max(1) as u64), Some(sc)),
                     None => (None, None),
                 };
-                let _ = self.storage.record_failure_with_scope(
+                if let Err(persist_err) = self.storage.record_failure_with_scope(
                     canonical,
                     &err.to_string(),
                     retry_after_secs,
                     scope,
-                );
+                ) {
+                    warn!(
+                        fqdn = %canonical,
+                        error = %persist_err,
+                        "failed to persist ACME retry backoff state"
+                    );
+                }
                 Err(err)
             }
         }
     }
 
     /// Checks RFC 9773 ARI (when advertised by the issuing CA's directory) for a stored
-    /// certificate, updating `meta.json` with the suggested window and jittered renewal time.
+    /// certificate, atomically updating `bundle.json` with the suggested window and
+    /// jittered renewal time.
     pub async fn check_ari_renewal(&self, fqdn: &str) -> Result<RenewalDecision> {
         let parsed = ShareFqdn::parse(fqdn, &self.config.pen_apex)
             .map_err(|e| AcmeError::InvalidFqdn(e.to_string()))?;
-        let _fqdn_lock = self.storage.try_lock(parsed.as_str())?;
-        let Some(existing) = self.storage.load_cert(parsed.as_str())? else {
+        let fqdn_lock = self.storage.try_lock(parsed.as_str())?;
+        let Some(existing) = self.load_valid_cert_locked(parsed.as_str())? else {
             return Ok(RenewalDecision::RenewNow {
-                reason: "no certificate stored".into(),
+                reason: "no valid certificate stored".into(),
             });
         };
         let now = (self.clock)();
-        Ok(self.evaluate_renewal_locked(&existing, now).await)
+        Ok(self
+            .evaluate_renewal_locked(&existing, now, &fqdn_lock)
+            .await)
+    }
+
+    fn load_valid_cert_locked(&self, canonical: &str) -> Result<Option<StoredCertificate>> {
+        let Some(existing) = self.storage.load_cert_for_manager(canonical)? else {
+            return Ok(None);
+        };
+        if let Err(err) = build_certified_key(&existing.cert_pem, &existing.key_pem) {
+            warn!(
+                fqdn = %canonical,
+                error = %err,
+                "cached certificate failed key/cert verification; treating as cache miss for re-issuance"
+            );
+            return Ok(None);
+        }
+        Ok(Some(existing))
     }
 
     /// Loads a cached certificate for `fqdn` and builds a `rustls::sign::CertifiedKey`
@@ -296,6 +342,7 @@ impl CertManager {
         &self,
         existing: &StoredCertificate,
         now_unix: i64,
+        fqdn_lock: &StorageLockGuard,
     ) -> RenewalDecision {
         // Hard expiry check first.
         if now_unix >= existing.meta.not_after_unix {
@@ -321,7 +368,9 @@ impl CertManager {
 
         if ari_check_due
             && let Some(cert_id) = existing.meta.ari_cert_id.as_deref()
-            && let Ok(dir) = self.get_directory_info(&existing.meta.ca_directory_url).await
+            && let Ok(dir) = self
+                .get_directory_info(&existing.meta.ca_directory_url)
+                .await
             && let Some(renewal_info_url) = dir.renewal_info_url()
         {
             if let Err(err) = validate_ca_url(
@@ -337,7 +386,7 @@ impl CertManager {
             } else {
                 match fetch_renewal_info(&self.http, renewal_info_url, cert_id, now_unix).await {
                     Ok(ari) => {
-                        return self.apply_ari_info(existing, &ari, now_unix);
+                        return self.apply_ari_info(existing, &ari, now_unix, fqdn_lock);
                     }
                     Err(err) => {
                         debug!(
@@ -378,6 +427,7 @@ impl CertManager {
         existing: &StoredCertificate,
         ari: &AriRenewalInfo,
         now_unix: i64,
+        fqdn_lock: &StorageLockGuard,
     ) -> RenewalDecision {
         let selected = select_renewal_time_unix(&ari.suggested_window, now_unix)
             .unwrap_or(ari.suggested_window.start_unix);
@@ -392,7 +442,16 @@ impl CertManager {
         updated_meta.ari_selected_renew_unix = Some(selected);
         updated_meta.ari_next_check_unix = Some(next_check);
         updated_meta.ari_explanation_url = ari.explanation_url.clone();
-        let _ = self.storage.save_cert_metadata(&updated_meta);
+        if let Err(err) = self
+            .storage
+            .save_cert_metadata_with_lock(&updated_meta, fqdn_lock)
+        {
+            warn!(
+                fqdn = %updated_meta.fqdn,
+                error = %err,
+                "failed to persist updated ARI certificate metadata"
+            );
+        }
 
         if now_unix >= selected {
             RenewalDecision::RenewNow {
@@ -474,8 +533,9 @@ fn build_ca_http_client(
         .timeout(Duration::from_secs(30));
 
     if let Some(pem_bytes) = custom_root_pem {
-        let certs = Certificate::from_pem_bundle(pem_bytes)
-            .map_err(|e| AcmeError::Protocol(format!("failed to parse custom ACME root CA: {e}")))?;
+        let certs = Certificate::from_pem_bundle(pem_bytes).map_err(|e| {
+            AcmeError::Protocol(format!("failed to parse custom ACME root CA: {e}"))
+        })?;
         builder = builder.tls_certs_only(certs);
     }
 

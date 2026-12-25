@@ -469,14 +469,7 @@ fn clap_parses_all_v2_subcommands() {
             "hogman-browser@hogman.network",
         ],
         vec!["hogman", "service", "install"],
-        vec![
-            "hogman",
-            "service",
-            "install",
-            "--hostd",
-            "--hostd-binary",
-            "/usr/local/bin/hogman-hostd",
-        ],
+        vec!["hogman", "service", "install", "--hostd"],
         vec!["hogman", "service", "status", "--json"],
         vec!["hogman", "service", "status", "--hostd"],
         vec!["hogman", "service", "start"],
@@ -1404,7 +1397,7 @@ fn share_list_line_and_folder_target_defaults_behave_cleanly() {
     assert!(game_line.contains("[game (direct-only)]"));
 
     // Folder share defaults to `allow_directory_listing: true`, `download_only: false`, `trusted_site: false`.
-    let folder = super::share::infer_publish_target("/srv/videos", None, None, false, false, false)
+    let folder = super::share::infer_publish_target("/srv/videos", None, None, false, false)
         .expect("folder target inferred");
     match folder {
         PublishShareTarget::Folder {
@@ -1421,9 +1414,8 @@ fn share_list_line_and_folder_target_defaults_behave_cleanly() {
     }
 
     // `--download-only` sets `download_only: true` on folder shares and fails on web/game shares.
-    let drop_folder =
-        super::share::infer_publish_target("/srv/drop", None, None, false, true, false)
-            .expect("download-only folder target inferred");
+    let drop_folder = super::share::infer_publish_target("/srv/drop", None, None, true, false)
+        .expect("download-only folder target inferred");
     assert!(matches!(
         drop_folder,
         PublishShareTarget::Folder {
@@ -1434,7 +1426,7 @@ fn share_list_line_and_folder_target_defaults_behave_cleanly() {
         }
     ));
     assert!(
-        super::share::infer_publish_target("http://127.0.0.1:8080", None, None, false, true, false)
+        super::share::infer_publish_target("http://127.0.0.1:8080", None, None, true, false)
             .is_err()
     );
     assert!(
@@ -1442,7 +1434,6 @@ fn share_list_line_and_folder_target_defaults_behave_cleanly() {
             "127.0.0.1:25565",
             Some(CliGameProto::Tcp),
             None,
-            false,
             true,
             false
         )
@@ -1451,9 +1442,8 @@ fn share_list_line_and_folder_target_defaults_behave_cleanly() {
 
     // `--trusted-site` sets `trusted_site: true` (with `download_only: false`), fails on web/game
     // shares, and conflicts with `--download-only` at both CLI arg parsing and inference layers.
-    let trusted_folder =
-        super::share::infer_publish_target("/srv/app", None, None, false, false, true)
-            .expect("trusted-site folder target inferred");
+    let trusted_folder = super::share::infer_publish_target("/srv/app", None, None, false, true)
+        .expect("trusted-site folder target inferred");
     assert!(matches!(
         trusted_folder,
         PublishShareTarget::Folder {
@@ -1464,7 +1454,7 @@ fn share_list_line_and_folder_target_defaults_behave_cleanly() {
         }
     ));
     assert!(
-        super::share::infer_publish_target("http://127.0.0.1:8080", None, None, false, false, true)
+        super::share::infer_publish_target("http://127.0.0.1:8080", None, None, false, true)
             .is_err()
     );
     assert!(
@@ -1473,13 +1463,12 @@ fn share_list_line_and_folder_target_defaults_behave_cleanly() {
             Some(CliGameProto::Tcp),
             None,
             false,
-            false,
             true
         )
         .is_err()
     );
     assert!(
-        super::share::infer_publish_target("/srv/app", None, None, false, true, true).is_err(),
+        super::share::infer_publish_target("/srv/app", None, None, true, true).is_err(),
         "--download-only and --trusted-site must conflict"
     );
     assert!(
@@ -3375,6 +3364,7 @@ fn status_render_aligns_rows_dims_metadata_formats_delete_time_and_wraps_notices
                 short_fingerprint: Some("1111-2222".to_owned()),
                 overflow_count: None,
             }],
+            orphaned_share_slugs: Vec::new(),
             self_revokes_since_gmk_rotation: 2,
             staged_recovery_keys: Vec::new(),
             warnings: Vec::new(),
@@ -3454,4 +3444,119 @@ fn inbox_display_groups_sections_uses_human_dates_and_hides_dm_msg_id() {
         "read-secret command must be on its own indented line:\n{rendered}"
     );
     assert!(rendered.contains(&format!("[agent result {ar_id}")));
+}
+
+#[test]
+fn share_assign_cli_parses_all_flags_and_omitted_pen() {
+    let cli = Cli::try_parse_from([
+        "hogman",
+        "share",
+        "assign",
+        "plex",
+        "--device",
+        "nas-2",
+        "--pen",
+        "myfarm",
+        "--display-name",
+        "Plex Media",
+        "--offline",
+    ])
+    .expect("share assign parses with all flags");
+    match cli.command {
+        Commands::Share(ShareArgs {
+            action:
+                Some(ShareCommand::Assign {
+                    slug,
+                    device,
+                    pen,
+                    display_name,
+                    offline,
+                }),
+            ..
+        }) => {
+            assert_eq!(slug, "plex");
+            assert_eq!(device, "nas-2");
+            assert_eq!(pen.as_deref(), Some("myfarm"));
+            assert_eq!(display_name.as_deref(), Some("Plex Media"));
+            assert!(offline);
+        }
+        other => panic!("unexpected parsed command: {other:?}"),
+    }
+
+    let cli_min = Cli::try_parse_from(["hogman", "share", "assign", "wiki", "--device", "alice"])
+        .expect("share assign parses without --pen");
+    match cli_min.command {
+        Commands::Share(ShareArgs {
+            action:
+                Some(ShareCommand::Assign {
+                    slug,
+                    device,
+                    pen,
+                    display_name,
+                    offline,
+                }),
+            ..
+        }) => {
+            assert_eq!(slug, "wiki");
+            assert_eq!(device, "alice");
+            assert_eq!(pen, None);
+            assert_eq!(display_name, None);
+            assert!(!offline);
+        }
+        other => panic!("unexpected parsed command: {other:?}"),
+    }
+}
+
+#[test]
+fn status_and_share_list_surface_orphaned_share_slugs_with_assign_hint() {
+    let report = StatusReport {
+        default_pen: Some("myfarm".to_owned()),
+        state_dir: "/tmp/hogman-test".to_owned(),
+        daemon_socket_ready: true,
+        daemon_socket_error: None,
+        pens: vec![PenStatusView {
+            pen_slug: "myfarm".to_owned(),
+            pen_apex: "p.hogpen.network".to_owned(),
+            status: "active".to_owned(),
+            delete_seq: None,
+            delete_at_unix: None,
+            is_owner: true,
+            head_seq: 4,
+            owner_epoch: 1,
+            gmk_epoch: 2,
+            members: Vec::new(),
+            pending_notices: Vec::new(),
+            orphaned_share_slugs: vec!["plex".to_owned(), "wiki".to_owned()],
+            self_revokes_since_gmk_rotation: 0,
+            staged_recovery_keys: Vec::new(),
+            warnings: Vec::new(),
+        }],
+    };
+    let plain = render_status_plain(&report);
+    assert!(plain.contains("! Orphaned shares:"), "plain=\n{plain}");
+    assert!(plain.contains("plex, wiki"), "plain=\n{plain}");
+    assert!(
+        plain.contains("\n    hogman share assign plex --device <host> --pen myfarm\n"),
+        "plain=\n{plain}"
+    );
+    assert!(
+        plain.contains("\n    hogman share assign wiki --device <host> --pen myfarm\n"),
+        "plain=\n{plain}"
+    );
+    let json_val = serde_json::to_value(&report).unwrap();
+    assert_eq!(
+        json_val["pens"][0]["orphaned_share_slugs"],
+        serde_json::json!(["plex", "wiki"])
+    );
+
+    let line = super::share::format_orphaned_share_line("plex", "myfarm", "p.hogpen.network");
+    assert!(line.contains("plex--myfarm"), "line={line}");
+    assert!(
+        line.contains("[orphaned: pinned host inactive]"),
+        "line={line}"
+    );
+    assert!(
+        line.contains("hogman share assign plex --device <host> --pen myfarm"),
+        "line={line}"
+    );
 }

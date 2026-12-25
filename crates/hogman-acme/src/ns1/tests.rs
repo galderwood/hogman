@@ -978,3 +978,76 @@ async fn admission_voucher_wire_json_parity_and_ns1_forwarding() {
     assert_eq!(recorded[4].1, "/v1/eab");
     assert!(recorded[4].2.get("voucher").is_none());
 }
+
+#[tokio::test]
+async fn eab_response_zeroize_on_drop_redacted_debug_and_redacted_json_error() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+    assert_zeroize_on_drop::<EabResponse>();
+    assert_zeroize_on_drop::<GtsEabCredentials>();
+
+    let secret_hmac = "SUPER_SECRET_EAB_HMAC_B64URL_9876";
+    let resp = EabResponse {
+        kid: "gts-kid-42".into(),
+        hmac_b64url: secret_hmac.into(),
+        contact: "mailto:ops@example.com".into(),
+    };
+    let dbg = format!("{resp:?}");
+    assert!(dbg.contains("[REDACTED]"));
+    assert!(dbg.contains("gts-kid-42"));
+    assert!(
+        !dbg.contains(secret_hmac),
+        "EabResponse Debug must redact hmac_b64url"
+    );
+
+    // Malformed EAB JSON from ns1 must NOT leak raw hmac_b64url bytes in error messages.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let secret_body =
+        format!("{{\"kid\":\"k1\",\"hmac_b64url\":\"{secret_hmac}\",\"contact\":12345}}");
+    let server = tokio::spawn(async move {
+        let (mut sock, _) = listener.accept().await.unwrap();
+        let mut req_buf = [0u8; 4096];
+        let _ = sock.read(&mut req_buf).await;
+        let http_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            secret_body.len(),
+            secret_body
+        );
+        let _ = sock.write_all(http_resp.as_bytes()).await;
+        let _ = sock.shutdown().await;
+    });
+
+    let signer = Arc::new(Ed25519HostSigner::generate().unwrap());
+    let client = Ns1HttpClient::new_with_insecure_http(
+        Ns1ClientConfig {
+            base_url: format!("http://{addr}"),
+            pen_apex: "hogmanpens.example".to_owned(),
+            group_id: "11".repeat(32),
+            signer_pubkey: "22".repeat(32),
+            grant_id: "33".repeat(16),
+            pen_slug_binding: None,
+            admission_voucher: None,
+            host_signer: Arc::clone(&signer) as Arc<dyn HostKeySigner>,
+            custom_root_pem: None,
+            request_timeout: Duration::from_secs(5),
+            clock: Some(Arc::new(|| 1_750_000_000)),
+        },
+        true,
+    )
+    .unwrap();
+
+    let err = client
+        .request_gts_eab_for(None)
+        .await
+        .expect_err("malformed EAB JSON must fail")
+        .to_string();
+    server.await.unwrap();
+    assert!(err.contains("line") && err.contains("column"));
+    assert!(
+        !err.contains(secret_hmac),
+        "request_gts_eab_for JSON error must redact secret payload: {err}"
+    );
+}

@@ -25,7 +25,7 @@ pub use windows_acl::{
 };
 
 use std::collections::HashSet;
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -35,13 +35,17 @@ use hogman_dag::GroupId;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
+/// Error returned whenever a caller attempts to install, start, or restart the retired
+/// per-user `ServiceKind::Hostd` service (unified into `hogman daemon`).
+pub const UNIFIED_HOSTD_SERVICE_ERROR: &str = "per-user `hogman-hostd` has been unified into `hogman daemon`; run `hogman service install` (for dedicated sealed servers, use `hogman hostd serve --config <path>`)";
+
 /// Managed Hogman V2 per-user background service kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ServiceKind {
-    /// Desktop client daemon (`hogman daemon`).
+    /// Unified desktop client and embedded hosting daemon (`hogman daemon`).
     Daemon,
-    /// Host share daemon (`hogman-hostd serve`).
+    /// Legacy per-user host daemon unit (status, stop, uninstall, and retirement only).
     Hostd,
 }
 
@@ -66,7 +70,7 @@ impl ServiceKind {
     pub const fn foreground_command(self) -> &'static str {
         match self {
             Self::Daemon => "hogman daemon",
-            Self::Hostd => "hogman-hostd serve",
+            Self::Hostd => "hogman hostd serve",
         }
     }
 }
@@ -116,10 +120,25 @@ pub struct CmdOutput {
     pub stderr: String,
 }
 
+/// Default maximum wall-clock wait for macOS `launchctl bootout` async process exit (`5s`).
+pub const DEFAULT_LAUNCHD_BOOTOUT_WAIT: Duration = Duration::from_secs(5);
+
+/// Default poll interval while confirming macOS `launchctl bootout` exit (`200ms`).
+pub const DEFAULT_LAUNCHD_BOOTOUT_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
 /// Injectable command executor so unit tests exercise every platform manager without
 /// invoking live `launchctl`, `systemctl`, `schtasks.exe`, or `reg.exe`.
 pub trait CommandRunner: Send + Sync {
     fn run(&self, program: &str, args: &[String]) -> io::Result<CmdOutput>;
+
+    /// Maximum wait and poll interval after `launchctl bootout` while confirming legacy
+    /// `network.hogman.hostd` has exited (`5s` at `200ms` in production).
+    fn bootout_poll_budget(&self) -> (Duration, Duration) {
+        (
+            DEFAULT_LAUNCHD_BOOTOUT_WAIT,
+            DEFAULT_LAUNCHD_BOOTOUT_POLL_INTERVAL,
+        )
+    }
 }
 
 /// Default hard wall-clock deadline for service-manager subprocesses (`launchctl`, `systemctl`,
@@ -244,73 +263,85 @@ impl SystemCommandRunner {
     }
 }
 
+/// Executes a pre-configured `std::process::Command` with `Stdio::null()` stdin, bounded
+/// stdout/stderr pipe drains (`MAX_COMMAND_OUTPUT_BYTES`), and a hard wall-clock `timeout`
+/// (killing and reaping the child process if it exceeds `timeout`).
+pub(crate) fn run_std_command_bounded(
+    cmd: &mut std::process::Command,
+    timeout: Duration,
+) -> io::Result<CmdOutput> {
+    let program = cmd.get_program().to_string_lossy().into_owned();
+    let mut child = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let stdout_rx = child.stdout.take().map(|out| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let _ = tx.send(drain_pipe(out));
+        });
+        rx
+    });
+    let stderr_rx = child.stderr.take().map(|err| {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let _ = tx.send(drain_pipe(err));
+        });
+        rx
+    });
+
+    let deadline = Instant::now() + timeout;
+    let mut poll_sleep = Duration::from_millis(5);
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None => {
+                let now = Instant::now();
+                if now >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!(
+                            "command `{program}` timed out after {}",
+                            format_timeout_duration(timeout)
+                        ),
+                    ));
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                std::thread::sleep(poll_sleep.min(remaining));
+                poll_sleep = (poll_sleep * 2).min(Duration::from_millis(25));
+            }
+        }
+    };
+
+    let stdout_res = recv_pipe_bounded(stdout_rx, deadline, &program, "stdout", timeout)?;
+    let stderr_res = recv_pipe_bounded(stderr_rx, deadline, &program, "stderr", timeout)?;
+    if stdout_res.overflowed || stderr_res.overflowed {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "command `{program}` output exceeded {MAX_COMMAND_OUTPUT_BYTES} byte limit (stdout={} bytes, stderr={} bytes)",
+                stdout_res.total_bytes, stderr_res.total_bytes
+            ),
+        ));
+    }
+
+    Ok(CmdOutput {
+        success: status.success(),
+        exit_code: status.code(),
+        stdout: String::from_utf8_lossy(&stdout_res.bytes).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr_res.bytes).into_owned(),
+    })
+}
+
 impl CommandRunner for SystemCommandRunner {
     fn run(&self, program: &str, args: &[String]) -> io::Result<CmdOutput> {
-        let mut child = std::process::Command::new(program)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
-
-        let stdout_rx = child.stdout.take().map(|out| {
-            let (tx, rx) = std::sync::mpsc::sync_channel(1);
-            std::thread::spawn(move || {
-                let _ = tx.send(drain_pipe(out));
-            });
-            rx
-        });
-        let stderr_rx = child.stderr.take().map(|err| {
-            let (tx, rx) = std::sync::mpsc::sync_channel(1);
-            std::thread::spawn(move || {
-                let _ = tx.send(drain_pipe(err));
-            });
-            rx
-        });
-
-        let deadline = Instant::now() + self.timeout;
-        let mut poll_sleep = Duration::from_millis(5);
-        let status = loop {
-            match child.try_wait()? {
-                Some(status) => break status,
-                None => {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            format!(
-                                "command `{program}` timed out after {}",
-                                format_timeout_duration(self.timeout)
-                            ),
-                        ));
-                    }
-                    let remaining = deadline.saturating_duration_since(now);
-                    std::thread::sleep(poll_sleep.min(remaining));
-                    poll_sleep = (poll_sleep * 2).min(Duration::from_millis(25));
-                }
-            }
-        };
-
-        let stdout_res = recv_pipe_bounded(stdout_rx, deadline, program, "stdout", self.timeout)?;
-        let stderr_res = recv_pipe_bounded(stderr_rx, deadline, program, "stderr", self.timeout)?;
-        if stdout_res.overflowed || stderr_res.overflowed {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!(
-                    "command `{program}` output exceeded {MAX_COMMAND_OUTPUT_BYTES} byte limit (stdout={} bytes, stderr={} bytes)",
-                    stdout_res.total_bytes, stderr_res.total_bytes
-                ),
-            ));
-        }
-
-        Ok(CmdOutput {
-            success: status.success(),
-            exit_code: status.code(),
-            stdout: String::from_utf8_lossy(&stdout_res.bytes).into_owned(),
-            stderr: String::from_utf8_lossy(&stderr_res.bytes).into_owned(),
-        })
+        let mut cmd = std::process::Command::new(program);
+        cmd.args(args);
+        run_std_command_bounded(&mut cmd, self.timeout)
     }
 }
 
@@ -380,9 +411,6 @@ impl ServiceEnv {
 pub struct ServiceInstallRequest {
     pub kind: ServiceKind,
     pub binary_path: PathBuf,
-    /// Optional explicit `hostd.json` path when installing [`ServiceKind::Hostd`].
-    /// Defaults to `<state_dir>/hostd.json`.
-    pub hostd_config: Option<PathBuf>,
 }
 
 /// Structured outcome returned by [`install_service`].
@@ -1116,69 +1144,32 @@ pub(crate) fn build_service_program_args(
     req: &ServiceInstallRequest,
     verified_binary: &Path,
 ) -> anyhow::Result<Vec<String>> {
+    if req.kind == ServiceKind::Hostd {
+        bail!("{UNIFIED_HOSTD_SERVICE_ERROR}");
+    }
     let clean_bin = strip_windows_verbatim_prefix(verified_binary);
     let bin_str = path_to_safe_utf8("service binary", &clean_bin)?.to_owned();
-    let mut argv = vec![bin_str];
-    match req.kind {
-        ServiceKind::Daemon => {
-            let abs_state = resolve_clean_absolute_path(&env.state_dir)?;
-            let state_str = path_to_safe_utf8("state_dir", &abs_state)?.to_owned();
-            argv.push("--state-dir".to_owned());
-            argv.push(state_str);
-            argv.push("daemon".to_owned());
-        }
-        ServiceKind::Hostd => {
-            let cfg_raw = req
-                .hostd_config
-                .clone()
-                .unwrap_or_else(|| env.state_dir.join("hostd.json"));
-            let abs_cfg = resolve_clean_absolute_path(&cfg_raw)?;
-            let cfg_str = path_to_safe_utf8("hostd config", &abs_cfg)?.to_owned();
-            argv.push("serve".to_owned());
-            argv.push("--config".to_owned());
-            argv.push(cfg_str);
-        }
-    }
-    Ok(argv)
-}
-
-/// Locates a sibling `hogman-hostd` (or `hogman-hostd.exe` on Windows) next to the running
-/// `hogman` executable.
-pub fn find_sibling_hostd_binary() -> Option<PathBuf> {
-    let current = std::env::current_exe().ok()?;
-    let dir = current.parent()?;
-    #[cfg(windows)]
-    let name = "hogman-hostd.exe";
-    #[cfg(not(windows))]
-    let name = "hogman-hostd";
-    let candidate = dir.join(name);
-    candidate.is_file().then_some(candidate)
+    let abs_state = resolve_clean_absolute_path(&env.state_dir)?;
+    let state_str = path_to_safe_utf8("state_dir", &abs_state)?.to_owned();
+    Ok(vec![
+        bin_str,
+        "--state-dir".to_owned(),
+        state_str,
+        "daemon".to_owned(),
+    ])
 }
 
 /// Resolves the target executable path for `hogman service install`.
 pub fn resolve_service_binary(
     kind: ServiceKind,
     binary_override: Option<PathBuf>,
-    hostd_binary_override: Option<PathBuf>,
 ) -> anyhow::Result<PathBuf> {
-    match kind {
-        ServiceKind::Daemon => match binary_override {
-            Some(path) => Ok(path),
-            None => {
-                std::env::current_exe().context("cannot determine current hogman executable path")
-            }
-        },
-        ServiceKind::Hostd => {
-            if let Some(path) = hostd_binary_override.or(binary_override) {
-                return Ok(path);
-            }
-            if let Some(sibling) = find_sibling_hostd_binary() {
-                return Ok(sibling);
-            }
-            bail!(
-                "could not find sibling 'hogman-hostd' binary next to 'hogman'; pass --hostd-binary <abs-path>"
-            )
-        }
+    if kind == ServiceKind::Hostd {
+        bail!("{UNIFIED_HOSTD_SERVICE_ERROR}");
+    }
+    match binary_override {
+        Some(path) => Ok(path),
+        None => std::env::current_exe().context("cannot determine current hogman executable path"),
     }
 }
 
@@ -1188,6 +1179,9 @@ pub fn install_service(
     runner: &dyn CommandRunner,
     req: &ServiceInstallRequest,
 ) -> anyhow::Result<ServiceInstallOutcome> {
+    if req.kind == ServiceKind::Hostd {
+        bail!("{UNIFIED_HOSTD_SERVICE_ERROR}");
+    }
     match env.platform {
         ServicePlatform::Launchd => launchd::install(env, runner, req),
         ServicePlatform::Systemd => systemd::install(env, runner, req),
@@ -1214,6 +1208,9 @@ pub fn start_service(
     runner: &dyn CommandRunner,
     kind: ServiceKind,
 ) -> anyhow::Result<String> {
+    if kind == ServiceKind::Hostd {
+        bail!("{UNIFIED_HOSTD_SERVICE_ERROR}");
+    }
     match env.platform {
         ServicePlatform::Launchd => launchd::start(env, runner, kind),
         ServicePlatform::Systemd => systemd::start(env, runner, kind),
@@ -1240,6 +1237,9 @@ pub fn restart_service(
     runner: &dyn CommandRunner,
     kind: ServiceKind,
 ) -> anyhow::Result<String> {
+    if kind == ServiceKind::Hostd {
+        bail!("{UNIFIED_HOSTD_SERVICE_ERROR}");
+    }
     match env.platform {
         ServicePlatform::Launchd => launchd::restart(env, runner, kind),
         ServicePlatform::Systemd => systemd::restart(env, runner, kind),
@@ -1300,14 +1300,14 @@ pub fn retire_legacy_user_hostd(
     env: &ServiceEnv,
     runner: &dyn CommandRunner,
 ) -> anyhow::Result<LegacyHostdRetirementReport> {
-    let daemon_st = service_status(env, runner, ServiceKind::Daemon).ok();
-    let hostd_st = service_status(env, runner, ServiceKind::Hostd).ok();
+    let daemon_st = service_status(env, runner, ServiceKind::Daemon)?;
+    let hostd_st = service_status(env, runner, ServiceKind::Hostd)?;
 
-    let daemon_was_installed = daemon_st.as_ref().is_some_and(|s| s.installed);
-    let daemon_was_running = daemon_st.as_ref().is_some_and(|s| s.running);
-    let hostd_was_installed = hostd_st.as_ref().is_some_and(|s| s.installed);
-    let hostd_was_running = hostd_st.as_ref().is_some_and(|s| s.running);
-    let hostd_was_enabled = hostd_st.as_ref().is_some_and(|s| s.enabled);
+    let daemon_was_installed = daemon_st.installed;
+    let daemon_was_running = daemon_st.running;
+    let hostd_was_installed = hostd_st.installed;
+    let hostd_was_running = hostd_st.running;
+    let hostd_was_enabled = hostd_st.enabled;
 
     let (unit_path_before, wants_path_before) = match env.platform {
         ServicePlatform::Launchd => {
@@ -1398,17 +1398,32 @@ fn verify_legacy_hostd_stopped(
 ) -> anyhow::Result<()> {
     match env.platform {
         ServicePlatform::Launchd => {
-            let post = launchd::status(env, runner, ServiceKind::Hostd).context(
-                "failed re-checking legacy LaunchAgent status after uninstall; refusing to assume hogman-hostd exited",
-            )?;
-            if post.running {
-                let pid_suffix = post.pid.map(|p| format!(" (pid {p})")).unwrap_or_default();
-                bail!(
-                    "legacy LaunchAgent {} is still running{pid_suffix} after uninstall; stop it before starting unified hogman daemon to avoid duplicate NodeId collisions",
-                    post.label
-                );
+            let (max_wait, poll_interval) = runner.bootout_poll_budget();
+            let deadline = Instant::now() + max_wait;
+            loop {
+                let post = launchd::status(env, runner, ServiceKind::Hostd).context(
+                    "failed re-checking legacy LaunchAgent status after uninstall; refusing to assume hogman-hostd exited",
+                )?;
+                if !post.running {
+                    return Ok(());
+                }
+                let now = Instant::now();
+                if now >= deadline {
+                    let pid_suffix = post.pid.map(|p| format!(" (pid {p})")).unwrap_or_default();
+                    bail!(
+                        "legacy LaunchAgent {} is still running{pid_suffix} after uninstall; stop it before starting unified hogman daemon to avoid duplicate NodeId collisions",
+                        post.label
+                    );
+                }
+                let sleep_for = if poll_interval.is_zero() {
+                    Duration::ZERO
+                } else {
+                    poll_interval.min(deadline.saturating_duration_since(now))
+                };
+                if !sleep_for.is_zero() {
+                    std::thread::sleep(sleep_for);
+                }
             }
-            Ok(())
         }
         ServicePlatform::Systemd => {
             systemd::verify_stopped(env, runner, ServiceKind::Hostd, was_running)
@@ -1507,11 +1522,89 @@ fn resolve_legacy_hostd_pid_path(
     None
 }
 
+fn read_private_legacy_pid_file_optional(
+    pid_path: &Path,
+    max_bytes: usize,
+) -> anyhow::Result<Option<Vec<u8>>> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        match std::fs::symlink_metadata(pid_path) {
+            Ok(sym) => {
+                if sym.file_type().is_symlink()
+                    || (sym.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                {
+                    bail!(
+                        "refusing to read symlink/reparse legacy hostd pid_file {}",
+                        pid_path.display()
+                    );
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(crate::state::unix_o_nofollow() | crate::state::unix_o_nonblock());
+    }
+    let file = match opts.open(pid_path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            bail!(
+                "failed opening legacy hostd pid_file {} with O_NOFOLLOW: {err}",
+                pid_path.display()
+            );
+        }
+    };
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        bail!(
+            "legacy hostd pid_file {} must be a regular file",
+            pid_path.display()
+        );
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mode = meta.permissions().mode() & 0o7777;
+        if (mode & 0o7177) != 0 {
+            bail!(
+                "legacy hostd pid_file {} has unsafe permissions {:04o}; require owner-only regular file (0600 or 0400)",
+                pid_path.display(),
+                mode
+            );
+        }
+        let expected_uid = crate::peer_uid::current_uid().map_err(|e| anyhow::anyhow!("{e}"))?;
+        if meta.uid() != expected_uid {
+            bail!(
+                "legacy hostd pid_file {} is owned by UID {}, expected UID {expected_uid}",
+                pid_path.display(),
+                meta.uid()
+            );
+        }
+    }
+    let limit = (max_bytes as u64).saturating_add(1);
+    let mut bytes = Vec::new();
+    file.take(limit).read_to_end(&mut bytes)?;
+    if bytes.len() > max_bytes {
+        bail!(
+            "legacy hostd pid_file {} exceeds maximum {max_bytes} byte limit",
+            pid_path.display()
+        );
+    }
+    Ok(Some(bytes))
+}
+
 fn check_legacy_pid_file_not_live(hostd_json: &Path, pid_path: &Path) -> anyhow::Result<()> {
-    let Some(raw_bytes) = crate::state::read_regular_file_owner_nofollow_bounded_optional(
-        pid_path,
-        MAX_LEGACY_HOSTD_PID_FILE_BYTES,
-    )?
+    let Some(raw_bytes) =
+        read_private_legacy_pid_file_optional(pid_path, MAX_LEGACY_HOSTD_PID_FILE_BYTES)?
     else {
         return Ok(());
     };
@@ -1636,7 +1729,15 @@ fn probe_pid_lock_held(lock_path: &Path) -> anyhow::Result<PidLockProbe> {
     }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::MetadataExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let mode = meta.permissions().mode() & 0o7777;
+        if (mode & 0o7177) != 0 {
+            bail!(
+                "legacy hostd PID lock file {} has unsafe permissions {:04o}; require owner-only regular file (0600 or 0400)",
+                lock_path.display(),
+                mode
+            );
+        }
         let expected_uid = crate::peer_uid::current_uid().map_err(|e| anyhow::anyhow!("{e}"))?;
         if meta.uid() != expected_uid {
             bail!(
@@ -1724,7 +1825,6 @@ pub fn install_unified_daemon_service(
         &ServiceInstallRequest {
             kind: ServiceKind::Daemon,
             binary_path,
-            hostd_config: None,
         },
     )?;
 

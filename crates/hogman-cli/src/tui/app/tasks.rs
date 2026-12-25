@@ -17,7 +17,7 @@ use super::super::commands::{
 use super::super::sanitize::{format_safe_error, sanitize_single_line};
 use super::super::state::{
     ActiveDoorView, LogLevel, ModalState, PenPendingApprovals, RightTab, TuiSnapshot, TuiState,
-    load_tui_snapshot,
+    load_tui_snapshot_with_legacy_probe,
 };
 use super::keys::open_door_config_for_pen;
 use super::{
@@ -66,9 +66,18 @@ pub(crate) struct BgApplyOutcome {
     pub refresh_approvals_pen: Option<String>,
 }
 
-pub(super) fn spawn_local_snapshot_refresh(ctx: CommandContext) -> JoinHandle<TuiSnapshot> {
+pub(super) fn spawn_local_snapshot_refresh(
+    ctx: CommandContext,
+    probe_legacy_hostd_without_file: bool,
+) -> JoinHandle<TuiSnapshot> {
     tokio::spawn(async move {
-        load_tui_snapshot(&ctx.state_dir, ctx.using_default_state_dir, &ctx.config).await
+        load_tui_snapshot_with_legacy_probe(
+            &ctx.state_dir,
+            ctx.using_default_state_dir,
+            &ctx.config,
+            probe_legacy_hostd_without_file,
+        )
+        .await
     })
 }
 
@@ -490,90 +499,105 @@ pub(crate) fn apply_bg_task_result(
             door_id_hex,
             knock_id,
             result,
-        } => match result {
-            Ok(DoorKnockResolution::ApprovedJoin {
-                pen_slug: resolved_pen,
-                handle,
-                device_name,
-                is_host,
-                entry_seq,
-                door_closed,
-            }) => {
-                state.remove_resolved_request(&pen_slug, Some(&door_id_hex), &knock_id);
-                let role = if is_host { "SERVER" } else { "personal" };
-                let h = sanitize_single_line(&handle);
-                let d = sanitize_single_line(&device_name);
-                let p = sanitize_single_line(&resolved_pen);
-                state.push_log(
-                    LogLevel::Ok,
-                    format!("Approved '@{h}' ({d}, {role}) in pen '{p}' (seq={entry_seq})."),
-                );
-                state.set_toast(LogLevel::Ok, format!("Approved @{h} / {d} ({role})"), now);
-                if door_closed {
-                    clear_closed_door_state(state, Some(&door_id_hex), Some(&resolved_pen));
-                    state.push_log(LogLevel::Info, "Single-use door auto-closed.");
+        } => {
+            match result {
+                Ok(DoorKnockResolution::ApprovedJoin {
+                    pen_slug: resolved_pen,
+                    handle,
+                    device_name,
+                    is_host,
+                    entry_seq,
+                    door_closed,
+                }) => {
+                    state.remove_resolved_request(&pen_slug, Some(&door_id_hex), &knock_id);
+                    let role = if is_host { "SERVER" } else { "personal" };
+                    let h = sanitize_single_line(&handle);
+                    let d = sanitize_single_line(&device_name);
+                    let p = sanitize_single_line(&resolved_pen);
+                    state.push_log(
+                        LogLevel::Ok,
+                        format!("Approved '@{h}' ({d}, {role}) in pen '{p}' (seq={entry_seq})."),
+                    );
+                    state.set_toast(LogLevel::Ok, format!("Approved @{h} / {d} ({role})"), now);
+                    if door_closed {
+                        clear_closed_door_state(state, Some(&door_id_hex), Some(&resolved_pen));
+                        state.push_log(LogLevel::Info, "Single-use door auto-closed.");
+                    }
+                    state.sync_all_panel_selections();
+                    BgApplyOutcome {
+                        trigger_snapshot: true,
+                        bump_approvals_epoch: true,
+                        refresh_approvals_pen: Some(resolved_pen),
+                    }
                 }
-                state.sync_all_panel_selections();
-                BgApplyOutcome {
-                    trigger_snapshot: true,
-                    bump_approvals_epoch: true,
-                    refresh_approvals_pen: Some(resolved_pen),
+                Ok(DoorKnockResolution::ForwardedDeviceAdd {
+                    pen_slug: resolved_pen,
+                    device_name,
+                    door_closed,
+                }) => {
+                    state.remove_resolved_request(&pen_slug, Some(&door_id_hex), &knock_id);
+                    let d = sanitize_single_line(&device_name);
+                    let p = sanitize_single_line(&resolved_pen);
+                    if door_closed {
+                        state.push_log(
+                        LogLevel::Ok,
+                        format!(
+                            "Forwarded device-add for '{d}' in '{p}' to pen owner (door closed; local door secret wiped)."
+                        ),
+                    );
+                        state.set_toast(
+                        LogLevel::Ok,
+                        format!("Forwarded '{d}' to pen owner (door closed; local door secret wiped)"),
+                        now,
+                    );
+                        clear_closed_door_state(state, Some(&door_id_hex), Some(&resolved_pen));
+                    } else {
+                        state.push_log(
+                            LogLevel::Ok,
+                            format!("Forwarded device-add for '{d}' in '{p}' to pen owner."),
+                        );
+                        state.push_log(
+                        LogLevel::Warn,
+                        format!(
+                            "Failed closing door for '{p}'; door remains open and local door secret was preserved so you can retry closing."
+                        ),
+                    );
+                        state.set_toast(
+                        LogLevel::Warn,
+                        format!("Forwarded '{d}', but door close failed (local door secret preserved; retry closing)"),
+                        now,
+                    );
+                    }
+                    state.sync_all_panel_selections();
+                    BgApplyOutcome {
+                        trigger_snapshot: true,
+                        bump_approvals_epoch: true,
+                        refresh_approvals_pen: Some(resolved_pen),
+                    }
+                }
+                Ok(DoorKnockResolution::Declined) => {
+                    state.remove_resolved_request(&pen_slug, Some(&door_id_hex), &knock_id);
+                    state.push_log(LogLevel::Warn, "Declined join request.");
+                    state.set_toast(LogLevel::Warn, "Declined join request.", now);
+                    BgApplyOutcome {
+                        trigger_snapshot: false,
+                        bump_approvals_epoch: true,
+                        refresh_approvals_pen: None,
+                    }
+                }
+                Err(err) => {
+                    // Keep the knock visible and retryable on transient errors!
+                    let msg = format_safe_error("Door approval failed", err);
+                    state.push_log(LogLevel::Error, &msg);
+                    state.set_toast(LogLevel::Error, msg, now);
+                    BgApplyOutcome {
+                        trigger_snapshot: true,
+                        bump_approvals_epoch: false,
+                        refresh_approvals_pen: None,
+                    }
                 }
             }
-            Ok(DoorKnockResolution::ForwardedDeviceAdd {
-                pen_slug: resolved_pen,
-                device_name,
-                door_closed,
-            }) => {
-                state.remove_resolved_request(&pen_slug, Some(&door_id_hex), &knock_id);
-                let d = sanitize_single_line(&device_name);
-                let p = sanitize_single_line(&resolved_pen);
-                let suffix = if door_closed {
-                    " (door closed)"
-                } else {
-                    " (local door secret wiped)"
-                };
-                state.push_log(
-                    LogLevel::Ok,
-                    format!("Forwarded device-add for '{d}' in '{p}' to pen owner{suffix}."),
-                );
-                state.set_toast(
-                    LogLevel::Ok,
-                    format!("Forwarded '{d}' to pen owner{suffix}"),
-                    now,
-                );
-                // Local door secret is always wiped and poller stopped after forwarding, so clear
-                // door UI state unconditionally even if remote close returned `false`.
-                clear_closed_door_state(state, Some(&door_id_hex), Some(&resolved_pen));
-                state.sync_all_panel_selections();
-                BgApplyOutcome {
-                    trigger_snapshot: true,
-                    bump_approvals_epoch: true,
-                    refresh_approvals_pen: Some(resolved_pen),
-                }
-            }
-            Ok(DoorKnockResolution::Declined) => {
-                state.remove_resolved_request(&pen_slug, Some(&door_id_hex), &knock_id);
-                state.push_log(LogLevel::Warn, "Declined join request.");
-                state.set_toast(LogLevel::Warn, "Declined join request.", now);
-                BgApplyOutcome {
-                    trigger_snapshot: false,
-                    bump_approvals_epoch: true,
-                    refresh_approvals_pen: None,
-                }
-            }
-            Err(err) => {
-                // Keep the knock visible and retryable on transient errors!
-                let msg = format_safe_error("Door approval failed", err);
-                state.push_log(LogLevel::Error, &msg);
-                state.set_toast(LogLevel::Error, msg, now);
-                BgApplyOutcome {
-                    trigger_snapshot: true,
-                    bump_approvals_epoch: false,
-                    refresh_approvals_pen: None,
-                }
-            }
-        },
+        }
     }
 }
 
@@ -706,19 +730,28 @@ pub(crate) fn push_tracing_line(state: &mut TuiState, raw: &str) {
     }
 }
 
-pub(super) fn drain_tracing_logs(
-    state: &mut TuiState,
-    tracing_rx: &mut mpsc::UnboundedReceiver<String>,
-) {
-    while let Ok(line) = tracing_rx.try_recv() {
-        push_tracing_line(state, &line);
+/// Maximum tracing log lines drained into [`TuiState`] on a single event-loop tick (`CC-08`).
+pub(super) const MAX_TRACING_LINES_PER_TICK: usize = 64;
+
+pub(super) fn drain_tracing_logs(state: &mut TuiState, tracing_rx: &mut mpsc::Receiver<String>) {
+    for _ in 0..MAX_TRACING_LINES_PER_TICK {
+        match tracing_rx.try_recv() {
+            Ok(line) => push_tracing_line(state, &line),
+            Err(_) => break,
+        }
+    }
+    let dropped = super::super::tracing_sink::take_tui_tracing_dropped_delta();
+    if dropped > 0 {
+        state.push_log(
+            LogLevel::Warn,
+            format!("Dropped {dropped} tracing log event(s) due to TUI backpressure."),
+        );
     }
 }
 
 /// Drains queued [`DoorEvent`]s into `state` without EVER clobbering an open modal.
 ///
-/// Returns `true` when a door opened or closed so the event loop can bump snapshot/approvals
-/// epochs cleanly.
+/// Returns `true` when a door closed so the event loop can bump snapshot/approvals epochs cleanly.
 pub(crate) fn drain_door_events_at(
     state: &mut TuiState,
     door: &mut dyn DoorController,
@@ -727,11 +760,6 @@ pub(crate) fn drain_door_events_at(
     let mut door_lifecycle_changed = false;
     while let Some(ev) = door.poll_event() {
         match ev {
-            DoorEvent::Opened(view) => {
-                state.active_door = Some(view);
-                state.sync_all_panel_selections();
-                door_lifecycle_changed = true;
-            }
             DoorEvent::Updated(view) => {
                 let door_id_hex = view.window_id_hex.clone();
                 let pen_slug = view.pen_slug.clone();
@@ -763,4 +791,22 @@ pub(crate) fn drain_door_events_at(
         }
     }
     door_lifecycle_changed
+}
+
+#[cfg(test)]
+mod wave4_task_tests {
+    use super::*;
+
+    #[test]
+    fn drain_tracing_logs_caps_at_64_lines_per_tick() {
+        let mut state = TuiState::new(None, TuiSnapshot::default());
+        let (tx, mut rx) = mpsc::channel(256);
+        for i in 0..100 {
+            tx.try_send(format!("WARN unique-line-{i}")).unwrap();
+        }
+        drain_tracing_logs(&mut state, &mut rx);
+        assert_eq!(state.log_lines.len(), MAX_TRACING_LINES_PER_TICK);
+        drain_tracing_logs(&mut state, &mut rx);
+        assert_eq!(state.log_lines.len(), 100);
+    }
 }

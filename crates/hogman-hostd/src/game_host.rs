@@ -53,6 +53,30 @@ pub const DEFAULT_MAX_GAME_TCP_STREAMS: usize = 64;
 /// Timeout waiting for the initial `ALPN_GAME` share-binding preamble.
 const GAME_BIND_TIMEOUT: Duration = Duration::from_secs(5);
 
+struct CancelOnDrop(CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct AbortHandleOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortHandleOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 /// Local configuration for one Direct-Only game share.
 #[derive(Debug, Clone)]
 pub struct GameShareRoute {
@@ -257,12 +281,12 @@ impl GameHostServer {
         // Step 3: Start continuous direct-path monitor (closes conn immediately if direct path drops).
         let direct_guard = watch_direct_only(conn.clone().into_inner());
         let (mut direct_loss_rx, direct_abort) = direct_guard.into_parts();
+        let _direct_abort_guard = AbortHandleOnDrop(direct_abort);
 
         // Step 4: Read explicit target share FQDN from the initial control bi-stream.
         let bind_res = tokio::select! {
             biased;
             _ = &mut direct_loss_rx => {
-                direct_abort.abort();
                 return Err(HostdError::Net(hogman_net::NetError::DirectPathRequired));
             }
             res = tokio::time::timeout(GAME_BIND_TIMEOUT, read_game_bind_control(&conn)) => res,
@@ -271,12 +295,10 @@ impl GameHostServer {
         let (share_fqdn, mut ack_send) = match bind_res {
             Ok(Ok(pair)) => pair,
             Ok(Err(err)) => {
-                direct_abort.abort();
                 conn.close(HOSTD_CLOSE_CODE_REVOKED, b"invalid game bind");
                 return Err(err);
             }
             Err(_) => {
-                direct_abort.abort();
                 conn.close(HOSTD_CLOSE_CODE_REVOKED, b"game bind timeout");
                 return Err(HostdError::Protocol("game share bind timed out".to_owned()));
             }
@@ -285,7 +307,6 @@ impl GameHostServer {
         let Some(route) = self.shares.load().get(&share_fqdn).cloned() else {
             let _ = ack_send.write_all(&[0x01]).await;
             let _ = ack_send.finish();
-            direct_abort.abort();
             conn.close(HOSTD_CLOSE_CODE_REVOKED, b"unknown game share");
             return Err(HostdError::Config(format!(
                 "unknown game share {share_fqdn:?}"
@@ -298,7 +319,6 @@ impl GameHostServer {
             Err(err) => {
                 let _ = ack_send.write_all(&[0x02]).await;
                 let _ = ack_send.finish();
-                direct_abort.abort();
                 conn.close(HOSTD_CLOSE_CODE_REVOKED, b"game scope forbidden");
                 return Err(err);
             }
@@ -312,7 +332,6 @@ impl GameHostServer {
         {
             let _ = ack_send.write_all(&[0x02]).await;
             let _ = ack_send.finish();
-            direct_abort.abort();
             conn.close(HOSTD_CLOSE_CODE_REVOKED, b"upstream blocked by SSRF policy");
             return Err(HostdError::Ssrf(format!(
                 "game target loopback port {} is a forbidden local daemon/proxy port",
@@ -332,11 +351,8 @@ impl GameHostServer {
             "ALPN_GAME direct-only session authorized"
         );
 
-        let res = self
-            .run_game_bridge(conn, route, session_guard.token(), direct_loss_rx)
-            .await;
-        direct_abort.abort();
-        res
+        self.run_game_bridge(conn, route, session_guard.token(), direct_loss_rx)
+            .await
     }
 
     /// Direct single-share entrypoint enforcing the exact same post-`incoming.await`
@@ -376,12 +392,10 @@ impl GameHostServer {
         // Start continuous direct-path watcher!
         let direct_guard = watch_direct_only(conn.clone().into_inner());
         let (direct_loss_rx, direct_abort) = direct_guard.into_parts();
+        let _direct_abort_guard = AbortHandleOnDrop(direct_abort);
 
-        let res = self
-            .run_game_bridge(conn, route, session_guard.token(), direct_loss_rx)
-            .await;
-        direct_abort.abort();
-        res
+        self.run_game_bridge(conn, route, session_guard.token(), direct_loss_rx)
+            .await
     }
 
     async fn run_game_bridge(
@@ -412,13 +426,14 @@ impl GameHostServer {
         }
 
         let bridge_cancel = session_cancel.child_token();
+        let _bridge_cancel_guard = CancelOnDrop(bridge_cancel.clone());
 
-        let tcp_handle = if route.protocol.allows_tcp() {
+        let _tcp_handle = if route.protocol.allows_tcp() {
             let conn_tcp = conn.clone();
             let cancel_tcp = bridge_cancel.clone();
             let max_streams = self.max_tcp_streams_per_conn;
             let dial_guard_tcp = self.dial_guard.clone();
-            Some(tokio::spawn(async move {
+            Some(AbortOnDrop(tokio::spawn(async move {
                 bridge_tcp_streams(
                     conn_tcp,
                     target_addr,
@@ -427,27 +442,27 @@ impl GameHostServer {
                     cancel_tcp,
                 )
                 .await;
-            }))
+            })))
         } else {
             None
         };
 
-        let udp_handle = if route.protocol.allows_udp() {
+        let _udp_handle = if route.protocol.allows_udp() {
             let conn_udp = conn.clone();
             let cancel_udp = bridge_cancel.clone();
             let dial_guard_udp = self.dial_guard.clone();
-            Some(tokio::spawn(async move {
+            Some(AbortOnDrop(tokio::spawn(async move {
                 if let Err(err) =
                     bridge_udp_datagrams(conn_udp, target_addr, dial_guard_udp, cancel_udp).await
                 {
                     debug!(%err, target = %target_addr, "ALPN_GAME UDP bridge stopped");
                 }
-            }))
+            })))
         } else {
             None
         };
 
-        let outcome = tokio::select! {
+        tokio::select! {
             biased;
             _ = session_cancel.cancelled() => {
                 bridge_cancel.cancel();
@@ -477,15 +492,7 @@ impl GameHostServer {
                     }
                 }
             }
-        };
-
-        if let Some(h) = tcp_handle {
-            h.abort();
         }
-        if let Some(h) = udp_handle {
-            h.abort();
-        }
-        outcome
     }
 }
 
@@ -498,28 +505,33 @@ async fn read_game_bind_control(
 }
 
 /// Client helper that opens the initial `ALPN_GAME` bind control bi-stream and awaits
-/// the host's 1-byte authorization status (`0x00` = authorized).
+/// the host's 1-byte authorization status (`0x00` = authorized), bounded by
+/// [`hogman_net::preamble::DEFAULT_PREAMBLE_READ_TIMEOUT`].
 pub async fn send_game_bind_control(conn: &IrohPeerConnection, share_fqdn: &str) -> Result<()> {
     let preamble = GameBindPreamble::new(share_fqdn);
-    let (mut send, mut recv) = conn.open_bi().await?;
-    preamble.write_to(&mut send).await?;
-    send.finish()?;
+    tokio::time::timeout(hogman_net::preamble::DEFAULT_PREAMBLE_READ_TIMEOUT, async {
+        let (mut send, mut recv) = conn.open_bi().await?;
+        preamble.write_to(&mut send).await?;
+        send.finish()?;
 
-    let mut status = [0u8; 1];
-    recv.read_exact(&mut status).await?;
-    match GameBindStatus::from_byte(status[0]) {
-        Some(GameBindStatus::Authorized) => Ok(()),
-        Some(GameBindStatus::UnknownShare) => Err(HostdError::Config(format!(
-            "remote host does not serve game share {share_fqdn:?}"
-        ))),
-        Some(GameBindStatus::Forbidden) => Err(HostdError::Forbidden(format!(
-            "access denied to game share {share_fqdn:?}"
-        ))),
-        None => Err(HostdError::Protocol(format!(
-            "unexpected game bind response code {}",
-            status[0]
-        ))),
-    }
+        let mut status = [0u8; 1];
+        recv.read_exact(&mut status).await?;
+        match GameBindStatus::from_byte(status[0]) {
+            Some(GameBindStatus::Authorized) => Ok(()),
+            Some(GameBindStatus::UnknownShare) => Err(HostdError::Config(format!(
+                "remote host does not serve game share {share_fqdn:?}"
+            ))),
+            Some(GameBindStatus::Forbidden) => Err(HostdError::Forbidden(format!(
+                "access denied to game share {share_fqdn:?}"
+            ))),
+            None => Err(HostdError::Protocol(format!(
+                "unexpected game bind response code {}",
+                status[0]
+            ))),
+        }
+    })
+    .await
+    .map_err(|_| HostdError::Protocol("game share bind control timed out".to_owned()))?
 }
 
 async fn bridge_tcp_streams(

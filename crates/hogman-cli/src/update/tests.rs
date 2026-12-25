@@ -18,10 +18,10 @@ use tokio::net::TcpListener;
 use url::Url;
 
 use super::download::{
-    DownloadRetryPolicy, UpdateProgressEvent, apply_update, apply_update_with_policy,
-    apply_update_with_progress, check_for_update, check_for_update_with_progress,
-    cleanup_stale_windows_backups, platform_asset_name,
-    refresh_windows_native_host_copy_if_present, validate_redirect_target,
+    DEFAULT_LOW_SPEED_WINDOW, DEFAULT_MIN_DOWNLOAD_SPEED_BPS, DownloadRetryPolicy,
+    UpdateProgressEvent, apply_update, apply_update_with_policy, apply_update_with_progress,
+    check_for_update, check_for_update_with_progress, cleanup_stale_windows_backups,
+    platform_asset_name, refresh_windows_native_host_copy_if_present, validate_redirect_target,
     validate_releases_base_url, verify_open_staged_file_sha256,
 };
 use super::verifier::{
@@ -1874,22 +1874,40 @@ enum FaultBehavior {
         total_bytes: usize,
         interval: std::time::Duration,
     },
+    /// Trickle 16 bytes every `interval` for the first `fail_count` attempts, then serve `body`
+    /// immediately at full speed.
+    TrickleThenOk {
+        fail_count: usize,
+        interval: std::time::Duration,
+        body: Vec<u8>,
+    },
 }
 
 struct FaultyReleaseServerState {
     files: BTreeMap<String, Vec<u8>>,
     faults: BTreeMap<String, FaultBehavior>,
     counts: std::sync::Mutex<BTreeMap<String, usize>>,
+    peer_ports: std::sync::Mutex<BTreeMap<String, Vec<u16>>>,
 }
 
 impl FaultyReleaseServerState {
     fn count_for(&self, path: &str) -> usize {
         *self.counts.lock().unwrap().get(path).unwrap_or(&0)
     }
+
+    fn peer_ports_for(&self, path: &str) -> Vec<u16> {
+        self.peer_ports
+            .lock()
+            .unwrap()
+            .get(path)
+            .cloned()
+            .unwrap_or_default()
+    }
 }
 
 async fn serve_faulty_release(
     State(state): State<Arc<FaultyReleaseServerState>>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
     axum::extract::Path(path): axum::extract::Path<String>,
 ) -> Response {
     let attempt_num = {
@@ -1898,6 +1916,13 @@ async fn serve_faulty_release(
         *entry += 1;
         *entry
     };
+    state
+        .peer_ports
+        .lock()
+        .unwrap()
+        .entry(path.clone())
+        .or_default()
+        .push(peer.port());
 
     if let Some(fault) = state.faults.get(&path) {
         match fault {
@@ -1959,6 +1984,34 @@ async fn serve_faulty_release(
                 );
                 return resp;
             }
+            FaultBehavior::TrickleThenOk {
+                fail_count,
+                interval,
+                body,
+            } => {
+                if attempt_num <= *fail_count {
+                    let total = body.len().max(4096);
+                    let step = *interval;
+                    let stream = futures_util::stream::unfold(0usize, move |sent| async move {
+                        if sent >= total {
+                            return None;
+                        }
+                        tokio::time::sleep(step).await;
+                        let n = (total - sent).min(16);
+                        Some((
+                            Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from(vec![b'z'; n])),
+                            sent + n,
+                        ))
+                    });
+                    let mut resp = Response::new(axum::body::Body::from_stream(stream));
+                    resp.headers_mut().insert(
+                        header::CONTENT_LENGTH,
+                        HeaderValue::from_str(&total.to_string()).unwrap(),
+                    );
+                    return resp;
+                }
+                return (StatusCode::OK, body.clone()).into_response();
+            }
         }
     }
 
@@ -1976,6 +2029,7 @@ async fn spawn_faulty_release_server(
         files,
         faults,
         counts: std::sync::Mutex::new(BTreeMap::new()),
+        peer_ports: std::sync::Mutex::new(BTreeMap::new()),
     });
     let app = Router::new()
         .route("/releases/{*path}", get(serve_faulty_release))
@@ -1983,7 +2037,11 @@ async fn spawn_faulty_release_server(
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {
-        let _ = axum::serve(listener, app).await;
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .await;
     });
     (
         Url::parse(&format!("http://{addr}/releases")).unwrap(),
@@ -1997,6 +2055,8 @@ fn fast_test_retry_policy(asset_budget: std::time::Duration) -> DownloadRetryPol
         initial_backoff: std::time::Duration::from_millis(10),
         metadata_budget: std::time::Duration::from_secs(5),
         asset_budget,
+        min_speed_bytes_per_sec: DEFAULT_MIN_DOWNLOAD_SPEED_BPS,
+        low_speed_window: DEFAULT_LOW_SPEED_WINDOW,
     }
 }
 
@@ -2422,6 +2482,129 @@ async fn trickling_download_aborts_when_overall_asset_budget_expires() {
     assert!(
         leftover_tmps.is_empty(),
         "timed-out download must leave zero .tmp files behind: {leftover_tmps:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn stalled_low_speed_download_aborts_and_retries_on_fresh_connection() {
+    use std::time::{Duration, Instant};
+
+    let signer = EphemeralSigner::generate();
+    let asset = platform_asset_name().unwrap();
+
+    // Realistic payload (> 16 KiB) so attempt 1 trickles far longer than the 250ms stall window,
+    // while attempt 2 transfers immediately and verifies SHA-256 cleanly.
+    let mut new_bin = b"#!/bin/sh\necho hogman-v0.5.1-stall-recovered\n".to_vec();
+    new_bin.resize(64 * 1024, b'#');
+    let manifest = build_manifest("0.5.1", 960, &[(asset, &new_bin)]);
+    let mut files = BTreeMap::new();
+    files.insert("latest/download/latest".to_owned(), b"0.5.1\n".to_vec());
+    files.insert(
+        "download/v0.5.1/hogman-SHA256SUMS".to_owned(),
+        manifest.clone(),
+    );
+    files.insert(
+        "download/v0.5.1/hogman-SHA256SUMS.sig".to_owned(),
+        signer.sign_ed25519_v2(&manifest),
+    );
+    files.insert(
+        "download/v0.5.1/hogman-SHA256SUMS.mldsa87.sig".to_owned(),
+        signer.sign_mldsa87_env(&manifest, RELEASE_SIG_CONTEXT),
+    );
+    insert_signed_promotion(&mut files, &signer, "v0.5.1", 960, &manifest);
+
+    let asset_path = format!("download/v0.5.1/{asset}");
+    let mut faults = BTreeMap::new();
+    faults.insert(
+        asset_path.clone(),
+        FaultBehavior::TrickleThenOk {
+            fail_count: 1,
+            interval: Duration::from_millis(50),
+            body: new_bin.clone(),
+        },
+    );
+
+    let (base_url, server_state) = spawn_faulty_release_server(files, faults).await;
+
+    let dir = temp_dir("stall-retry-fresh-conn");
+    let state_dir = dir.join("state");
+    let bin_dir = dir.join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let target_bin = bin_dir.join("hogman");
+    std::fs::write(&target_bin, b"#!/bin/sh\necho old\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&target_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let policy = DownloadRetryPolicy {
+        max_attempts: 3,
+        initial_backoff: Duration::from_millis(10),
+        metadata_budget: Duration::from_secs(5),
+        asset_budget: Duration::from_secs(5),
+        min_speed_bytes_per_sec: DEFAULT_MIN_DOWNLOAD_SPEED_BPS,
+        low_speed_window: Duration::from_millis(250),
+    };
+
+    let mut retry_events = Vec::new();
+    let mut cb = |ev: UpdateProgressEvent<'_>| {
+        if let UpdateProgressEvent::RetryingDownload {
+            label,
+            attempt,
+            max_attempts,
+            ..
+        } = ev
+        {
+            retry_events.push(format!("{label}:{attempt}/{max_attempts}"));
+        }
+    };
+
+    let started = Instant::now();
+    let out = apply_update_with_policy(
+        &state_dir,
+        &target_bin,
+        Some(&base_url),
+        None,
+        "0.5.0",
+        None,
+        &signer.keyring,
+        &signer.promotion_keyring,
+        policy,
+        Some(&mut cb),
+    )
+    .await
+    .expect("stalled low-speed stream must abort and succeed on fresh-connection retry");
+    let elapsed = started.elapsed();
+
+    assert!(out.updated);
+    assert!(
+        elapsed < Duration::from_secs(3),
+        "stall detection + retry must complete well before 5s budget (took {elapsed:?})"
+    );
+    assert_eq!(std::fs::read(&target_bin).unwrap(), new_bin);
+    assert_eq!(read_update_serial(&state_dir).unwrap(), 960);
+    assert_eq!(server_state.count_for(&asset_path), 2);
+    assert_eq!(retry_events, vec!["hogman:2/3".to_owned()]);
+
+    let ports = server_state.peer_ports_for(&asset_path);
+    assert_eq!(ports.len(), 2, "expected two TCP requests for asset");
+    assert_ne!(
+        ports[0], ports[1],
+        "retry after low-speed stall MUST open a brand-new TCP connection (got reused port {})",
+        ports[0]
+    );
+
+    let leftover_tmps: Vec<_> = std::fs::read_dir(&bin_dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(
+        leftover_tmps.is_empty(),
+        "stall-retried download must leave zero .tmp files behind: {leftover_tmps:?}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

@@ -20,10 +20,12 @@ use crate::service::{ServiceKind, ServicePlatform, ServiceStatus};
 
 use super::app::{
     AttachDoorOutcome, BgApplyOutcome, BgTaskResult, DoorController, DoorEvent, DoorFuture,
-    DoorKnockDecision, DoorKnockResolution, KeyAction, PassiveApprovalsResult, apply_action_report,
-    apply_bg_task_result, apply_passive_approvals_result, apply_snapshot_if_current,
-    check_tui_panicked, drain_door_events_at, handle_key_event_at, handle_paste_event,
-    push_tracing_line, resolve_copy_payload,
+    DoorKnockDecision, DoorKnockResolution, KeyAction, PassiveApprovalsResult,
+    RAPID_BURST_COOLDOWN, RAPID_BURST_ENTER_GAP, RAPID_BURST_KEY_GAP, RapidBurstPasteGuard,
+    apply_action_report, apply_bg_task_result, apply_passive_approvals_result,
+    apply_snapshot_if_current, check_tui_panicked, drain_door_events_at, handle_key_event_at,
+    handle_key_event_with_burst_guard_at, handle_paste_event, push_tracing_line,
+    resolve_copy_payload, stop_input_reader_and_restore,
 };
 use super::commands::{
     ActionReport, CommandContext, ModalConfirmDecision, check_pen_mutable,
@@ -36,7 +38,7 @@ use super::osc8::{
 };
 use super::render::{
     RenderOutput, abbreviate_hex, kv_line, render, render_with_output, render_with_output_at,
-    wrap_line_with_hanging_indent, wrap_lines_to_width,
+    wrap_line_to_width, wrap_line_with_hanging_indent,
 };
 use super::sanitize::{
     escape_live_input_preserving_spaces, format_safe_error, sanitize_multiline,
@@ -282,7 +284,7 @@ fn sample_populated_state() -> TuiState {
         default_pen: Some("homepen".to_owned()),
         services: ServiceHealthSummary {
             daemon: Some(sample_service(ServiceKind::Daemon, true, Some(1010))),
-            hostd: Some(sample_service(ServiceKind::Hostd, true, Some(1011))),
+            legacy_hostd: None,
         },
         daemon_running: true,
         ..TuiSnapshot::default()
@@ -566,12 +568,17 @@ fn render_all_sizes_and_tiny_fallback_without_panic() {
         let _ = render_to_terminal(w, h, &pop, &theme);
     }
 
-    // At 80x24: compact brand `[HÖGMAN]`, `D:OK H:OK`, `Doors/Reqs`, and right-priority badges intact!
+    // At 80x24: compact brand `[HÖGMAN]`, `D:OK` (no `H:`), `Doors/Reqs`, and right-priority badges intact!
     let term80 = render_to_terminal(80, 24, &pop, &theme);
     let rows80 = buffer_rows(&term80);
     assert!(
         rows80[0].contains("[HÖGMAN]"),
         "expected compact brand at 80 cols: {:?}",
+        rows80[0]
+    );
+    assert!(
+        rows80[0].contains("D:OK") && !rows80[0].contains("H:"),
+        "compact top bar must show unified D:OK without legacy H: indicator: {:?}",
         rows80[0]
     );
     assert!(
@@ -590,11 +597,11 @@ fn render_all_sizes_and_tiny_fallback_without_panic() {
         "expected compact rail title Doors/Reqs at 80x24:\n{text80}"
     );
 
-    // At 120x36: full brand `[HÖGMAN VT100]`, `daemon:OK hostd:OK`, `Doors & Requests`.
+    // At 120x36: full brand `[HÖGMAN VT100]`, `daemon:OK` (no `hostd:`), `Doors & Requests`.
     let term120 = render_to_terminal(120, 36, &pop, &theme);
     let rows120 = buffer_rows(&term120);
     assert!(rows120[0].contains("[HÖGMAN VT100]"));
-    assert!(rows120[0].contains("daemon:OK") && rows120[0].contains("hostd:OK"));
+    assert!(rows120[0].contains("daemon:OK") && !rows120[0].contains("hostd:"));
     let text120 = buffer_text(&term120);
     assert!(text120.contains("Doors & Requests"));
     assert!(text120.contains("[1] Pens"));
@@ -1965,10 +1972,12 @@ fn tracing_sink_routes_lines_while_active_without_touching_stderr() {
     use tracing_subscriber::fmt::MakeWriter;
 
     use super::tracing_sink::{
-        TuiAwareMakeWriter, activate_tui_tracing_sink, deactivate_tui_tracing_sink, is_tui_active,
+        SINK_TEST_LOCK, TuiAwareMakeWriter, activate_tui_tracing_sink, deactivate_tui_tracing_sink,
+        is_tui_active,
     };
 
-    let (tx, mut rx) = mpsc::unbounded_channel();
+    let _guard = SINK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let (tx, mut rx) = mpsc::channel(256);
     activate_tui_tracing_sink(tx);
     assert!(is_tui_active());
     {
@@ -3376,8 +3385,7 @@ fn p1_2_right_pane_word_wrap_exact_osc8_row_and_bottom_lines_visible_at_80x24() 
     let full_warn = format!("Diagnostics Warning: {long_warn} — press [D]");
     let full_warn_cols = ratatui::text::Span::raw(full_warn.as_str()).width();
     assert!(
-        wrap_lines_to_width(vec![Line::from(full_warn.clone())], 51).len()
-            > full_warn_cols.div_ceil(51),
+        wrap_line_to_width(Line::from(full_warn.clone()), 51).len() > full_warn_cols.div_ceil(51),
         "test fixture must trigger word-wrap row count > div_ceil"
     );
     state.snapshot.snapshot_warnings = vec![long_warn.to_owned()];
@@ -3784,9 +3792,10 @@ fn p1_6_forwarded_device_add_false_and_door_closed_err_clear_ghost_door() {
         now,
     );
 
-    // Even when remote close returned `door_closed: false`, local door secret is wiped and poller
-    // stopped, so UI MUST unconditionally clear active_door, open_doors_by_pen, and OpenDoorLive!
-    let fwd_out = apply_bg_task_result(
+    // When remote close returned `door_closed: false`, the local door secret was preserved and the
+    // poller kept running, so UI MUST keep active_door, open_doors_by_pen, and OpenDoorLive intact
+    // and warn the user to retry closing (`CC-09b`).
+    let fwd_fail_out = apply_bg_task_result(
         &mut state,
         BgTaskResult::LiveKnockResolved {
             pen_slug: "homepen".to_owned(),
@@ -3800,10 +3809,74 @@ fn p1_6_forwarded_device_add_false_and_door_closed_err_clear_ghost_door() {
         },
         now,
     );
-    assert!(fwd_out.trigger_snapshot);
+    assert!(fwd_fail_out.trigger_snapshot);
+    assert!(
+        state.active_door.is_some(),
+        "door_closed == false must keep active_door live"
+    );
+    assert!(
+        state.snapshot.open_doors_by_pen.contains_key("homepen"),
+        "door_closed == false must keep persisted door banner visible"
+    );
+    assert!(
+        state.modal.is_some(),
+        "door_closed == false must keep OpenDoorLive modal open"
+    );
+    assert!(
+        state.log_lines.iter().any(
+            |l| l.level == LogLevel::Warn && l.text.contains("local door secret was preserved")
+        ),
+        "door_closed == false must log a warning that local door secret was preserved"
+    );
+
+    // ApprovedJoin with `door_closed: false` must also keep door state intact.
+    let join_fail_out = apply_bg_task_result(
+        &mut state,
+        BgTaskResult::LiveKnockResolved {
+            pen_slug: "homepen".to_owned(),
+            door_id_hex: door_hex.clone(),
+            knock_id: "k2".to_owned(),
+            result: Ok(DoorKnockResolution::ApprovedJoin {
+                pen_slug: "homepen".to_owned(),
+                handle: "bob".to_owned(),
+                device_name: "bob-laptop".to_owned(),
+                is_host: false,
+                entry_seq: 3,
+                door_closed: false,
+            }),
+        },
+        now,
+    );
+    assert!(join_fail_out.trigger_snapshot);
+    assert!(state.active_door.is_some());
+    assert!(state.snapshot.open_doors_by_pen.contains_key("homepen"));
+
+    // Once `door_closed: true` arrives, UI MUST clear active_door, open_doors_by_pen, and modal.
+    let fwd_ok_out = apply_bg_task_result(
+        &mut state,
+        BgTaskResult::LiveKnockResolved {
+            pen_slug: "homepen".to_owned(),
+            door_id_hex: door_hex.clone(),
+            knock_id: "k3".to_owned(),
+            result: Ok(DoorKnockResolution::ForwardedDeviceAdd {
+                pen_slug: "homepen".to_owned(),
+                device_name: "alice-tablet".to_owned(),
+                door_closed: true,
+            }),
+        },
+        now,
+    );
+    assert!(fwd_ok_out.trigger_snapshot);
     assert!(state.active_door.is_none());
     assert!(!state.snapshot.open_doors_by_pen.contains_key("homepen"));
     assert!(state.modal.is_none());
+    assert!(
+        state
+            .log_lines
+            .iter()
+            .any(|l| l.level == LogLevel::Ok && l.text.contains("local door secret wiped")),
+        "door_closed == true must report local door secret wiped"
+    );
 
     // `DoorClosed(Err)` MUST return `trigger_snapshot = true` so wiped local secrets refresh out.
     let err_out = apply_bg_task_result(
@@ -5265,7 +5338,7 @@ fn activity_tab_renders_gutter_normal_body_hanging_indent_dedup_and_tracing_stri
         "format_safe_error must redact door keys: {safe_err}"
     );
 
-    // 2. Push OK, WARN (with hanging-indent wrap & indented subline), ERR, INFO, CMD, and repeats.
+    // 2. Push OK, WARN (with hanging-indent wrap & indented subline), ERR, INFO, and repeats.
     let ts_base = 12 * 3_600 + 34 * 60; // 12:34 UTC
     state.push_log_at(LogLevel::Ok, "Synced 'homepen': seq=12.", ts_base);
     state.push_log_at(
@@ -5279,7 +5352,7 @@ fn activity_tab_renders_gutter_normal_body_hanging_indent_dedup_and_tracing_stri
         ts_base + 60,
     );
     state.push_log_at(LogLevel::Error, "ERR_BODY_SENTINEL failed", ts_base + 120);
-    state.push_log_at(LogLevel::Command, "sync homepen", ts_base + 180);
+    state.push_log_at(LogLevel::Info, "sync homepen", ts_base + 180);
 
     // Consecutive duplicate collapsing: 3 identical WARN retries collapse into 1 entry `(×3)`,
     // without re-triggering unread_activity_warn once cleared.
@@ -5342,7 +5415,7 @@ fn activity_tab_renders_gutter_normal_body_hanging_indent_dedup_and_tracing_stri
         full.contains("12:36 ERR   ERR_BODY_SENTINEL failed"),
         "{full}"
     );
-    assert!(full.contains("12:37 CMD   sync homepen"), "{full}");
+    assert!(full.contains("12:37 INFO  sync homepen"), "{full}");
     assert!(
         full.contains("12:40 WARN  Door poll retrying (×3)"),
         "{full}"
@@ -5678,13 +5751,27 @@ fn kv_line_hanging_indent_details_polish_and_arrow_tab_navigation() {
         "8b0678a9…2847b"
     );
 
-    // 4. Details tab: split Daemon/Hostd, humanized Authority, abbreviated Ed25519 Pub, no (B1)/D-109 jargon.
+    // 4. Details tab: unified Daemon row (no `Hostd: not installed`), humanized Authority,
+    //    abbreviated Ed25519 Pub, no (B1)/D-109 jargon.
     let mut state = sample_populated_state();
     let details_pen = buffer_text(&render_to_terminal(120, 32, &state, &theme));
     assert!(details_pen.contains("Daemon:"));
-    assert!(details_pen.contains("Hostd:"));
+    assert!(
+        !details_pen.contains("Hostd:"),
+        "unified daemon Pen Overview must omit Hostd row when no legacy unit is present:\n{details_pen}"
+    );
     assert!(details_pen.contains("seq 12 · owner epoch 1 · GMK epoch 2"));
     assert!(details_pen.contains("←/→:tabs"));
+
+    // Legacy installed/running ServiceKind::Hostd surfaces an explicit warning row in Pen Overview.
+    let mut legacy_state = sample_populated_state();
+    legacy_state.snapshot.services.legacy_hostd =
+        Some(sample_service(ServiceKind::Hostd, true, Some(1011)));
+    let details_legacy = buffer_text(&render_to_terminal(120, 32, &legacy_state, &theme));
+    assert!(
+        details_legacy.contains("Legacy Hostd:") && details_legacy.contains("legacy running"),
+        "legacy running ServiceKind::Hostd must surface a clear warning in Pen Overview:\n{details_legacy}"
+    );
 
     state.focus = FocusPanel::Members;
     let _ = press(&mut state, KeyCode::Enter, now); // expand @alice
@@ -5868,4 +5955,368 @@ fn members_panel_grouped_dropdown_badges_and_actions() {
     assert!(state.is_member_expanded("alice"));
     state.reset_child_panels();
     assert!(!state.is_member_expanded("alice"));
+}
+
+#[test]
+fn cc04_shutdown_drops_ev_rx_and_restores_before_joining_full_channel_reader() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::sync::mpsc;
+
+    // 1. Fill a 64-slot channel completely and park a reader thread inside `blocking_send(65)`.
+    let (ev_tx, ev_rx) = mpsc::channel::<u8>(64);
+    for i in 0..64u8 {
+        ev_tx.try_send(i).expect("fill 64-item channel");
+    }
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let reader_entered_send = Arc::new(AtomicBool::new(false));
+    let restore_called = Arc::new(AtomicBool::new(false));
+    let restore_called_for_reader = Arc::clone(&restore_called);
+    let entered_for_reader = Arc::clone(&reader_entered_send);
+
+    let reader_handle = std::thread::spawn(move || {
+        entered_for_reader.store(true, Ordering::Release);
+        // Blocks until `ev_rx` is dropped; MUST return `Err` without deadlocking shutdown.
+        let res = ev_tx.blocking_send(65);
+        assert!(
+            res.is_err(),
+            "blocking_send must fail once ev_rx is dropped"
+        );
+        // Wait briefly for `restore_terminal` so we also prove restore runs BEFORE join() blocks.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !restore_called_for_reader.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            restore_called_for_reader.load(Ordering::Acquire),
+            "terminal restore must execute before reader_handle.join() waits on reader exit"
+        );
+    });
+
+    let wait_start = Instant::now();
+    while !reader_entered_send.load(Ordering::Acquire) {
+        assert!(
+            wait_start.elapsed() < Duration::from_secs(2),
+            "reader thread failed to start"
+        );
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // Give the reader thread a moment to block inside `blocking_send`.
+    std::thread::sleep(Duration::from_millis(10));
+
+    let started = Instant::now();
+    stop_input_reader_and_restore(&stop_flag, ev_rx, reader_handle, || {
+        restore_called.store(true, Ordering::Release);
+    });
+    assert!(stop_flag.load(Ordering::Relaxed));
+    assert!(restore_called.load(Ordering::Acquire));
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "shutdown must not deadlock on a full 64-item event channel"
+    );
+}
+
+#[test]
+fn t404_windows_rapid_burst_paste_guard_blocks_confirm_bypass_and_allows_human_typing() {
+    let t0 = Instant::now();
+    let mut state = sample_populated_state();
+    let mut guard = RapidBurstPasteGuard::default();
+
+    let open_kick = |state: &mut TuiState, at: Instant| {
+        state.open_modal_at(
+            ModalState::KickDevice {
+                pen_slug: "homepen".to_owned(),
+                handle: "carol".to_owned(),
+                device_name: "carol-phone".to_owned(),
+                device_pubkey_hex: "dd".repeat(32),
+                fingerprint: "DDDD-DDDD-DDDD-DDDD".to_owned(),
+                is_host: false,
+                is_owner_handle: false,
+                require_exact_kick: false,
+                input: ModalInput::default(),
+                error: None,
+            },
+            at,
+        );
+    };
+
+    // 1. After 500ms debounce expires, a rapid 2-key `"y\n"` clipboard paste MUST be blocked
+    //    and clear the pasted character so confirmation cannot be bypassed!
+    open_kick(&mut state, t0);
+    let t_paste = t0 + CONFIRM_ENTER_DEBOUNCE + Duration::from_millis(100);
+    assert_eq!(
+        handle_key_event_with_burst_guard_at(
+            &mut state,
+            &mut guard,
+            KeyCode::Char('y'),
+            KeyModifiers::NONE,
+            KeyEventKind::Press,
+            t_paste,
+        ),
+        KeyAction::None
+    );
+    assert_eq!(
+        handle_key_event_with_burst_guard_at(
+            &mut state,
+            &mut guard,
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            KeyEventKind::Press,
+            t_paste + Duration::from_millis(2),
+        ),
+        KeyAction::None,
+        "rapid pasted Enter after 'y' must be blocked"
+    );
+    assert!(state.modal.is_some());
+    if let Some(ModalState::KickDevice {
+        ref input,
+        ref error,
+        ..
+    }) = state.modal
+    {
+        assert!(
+            input.text.is_empty(),
+            "burst guard must wipe pasted input: {:?}",
+            input.text
+        );
+        assert!(
+            error
+                .as_deref()
+                .is_some_and(|e| e.contains("Paste disabled during confirmation")),
+            "expected N3 confirmation paste error, got {error:?}"
+        );
+    }
+
+    // 2. Multi-character rapid paste `"KICK\n"` (1ms spacing) after cooldown expires MUST be
+    //    blocked, wipe input, drop trailing chars/Enter, and log only once for the burst.
+    let warn_count_before = state
+        .log_lines
+        .iter()
+        .filter(|l| l.text.contains("Paste disabled during confirmation"))
+        .count();
+    let t_burst = t_paste + RAPID_BURST_COOLDOWN + Duration::from_millis(50);
+    for (idx, code) in [
+        KeyCode::Char('K'),
+        KeyCode::Char('I'),
+        KeyCode::Char('C'),
+        KeyCode::Char('K'),
+        KeyCode::Enter,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let act = handle_key_event_with_burst_guard_at(
+            &mut state,
+            &mut guard,
+            code,
+            KeyModifiers::NONE,
+            KeyEventKind::Press,
+            t_burst + Duration::from_millis(idx as u64),
+        );
+        assert_eq!(act, KeyAction::None);
+    }
+    assert!(state.modal.is_some());
+    if let Some(ModalState::KickDevice { ref input, .. }) = state.modal {
+        assert!(
+            input.text.is_empty(),
+            "multi-char rapid paste must wipe confirmation input"
+        );
+    }
+    let warn_count_after = state
+        .log_lines
+        .iter()
+        .filter(|l| l.text.contains("Paste disabled during confirmation"))
+        .count();
+    assert!(
+        warn_count_after <= warn_count_before + 1,
+        "burst must not spam Activity log per character"
+    );
+
+    // 3. Deliberate human typing after cooldown succeeds cleanly (even with KeyEventKind::Release
+    //    events interleaved, as Windows crossterm emits on every keystroke).
+    let t_human = t_burst + RAPID_BURST_COOLDOWN + Duration::from_millis(100);
+    let step = RAPID_BURST_KEY_GAP + Duration::from_millis(40);
+    for (idx, ch) in "KICK".chars().enumerate() {
+        let press_at = t_human + step * (idx as u32);
+        assert_eq!(
+            handle_key_event_with_burst_guard_at(
+                &mut state,
+                &mut guard,
+                KeyCode::Char(ch),
+                KeyModifiers::NONE,
+                KeyEventKind::Press,
+                press_at,
+            ),
+            KeyAction::None
+        );
+        // Interleaved Windows Release event 5ms later must NOT perturb burst timing!
+        assert_eq!(
+            handle_key_event_with_burst_guard_at(
+                &mut state,
+                &mut guard,
+                KeyCode::Char(ch),
+                KeyModifiers::NONE,
+                KeyEventKind::Release,
+                press_at + Duration::from_millis(5),
+            ),
+            KeyAction::None
+        );
+    }
+    let enter_at = t_human + step * 4 + RAPID_BURST_ENTER_GAP + Duration::from_millis(40);
+    assert_eq!(
+        handle_key_event_with_burst_guard_at(
+            &mut state,
+            &mut guard,
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            KeyEventKind::Press,
+            enter_at,
+        ),
+        KeyAction::KickDevice {
+            pen_slug: "homepen".to_owned(),
+            device_pubkey_hex: "dd".repeat(32),
+            target_summary: "@carol / carol-phone".to_owned(),
+        }
+    );
+
+    // 4. Esc always closes a confirmation modal cleanly even during an active burst cooldown.
+    open_kick(&mut state, enter_at + Duration::from_millis(100));
+    let t_esc = enter_at + Duration::from_millis(700);
+    let _ = handle_key_event_with_burst_guard_at(
+        &mut state,
+        &mut guard,
+        KeyCode::Char('y'),
+        KeyModifiers::NONE,
+        KeyEventKind::Press,
+        t_esc,
+    );
+    let _ = handle_key_event_with_burst_guard_at(
+        &mut state,
+        &mut guard,
+        KeyCode::Enter,
+        KeyModifiers::NONE,
+        KeyEventKind::Press,
+        t_esc + Duration::from_millis(1),
+    );
+    assert!(state.modal.is_some());
+    let _ = handle_key_event_with_burst_guard_at(
+        &mut state,
+        &mut guard,
+        KeyCode::Esc,
+        KeyModifiers::NONE,
+        KeyEventKind::Press,
+        t_esc + Duration::from_millis(2),
+    );
+    assert!(state.modal.is_none());
+}
+
+#[test]
+fn t6_04_probe_service_health_skips_retired_hostd_polling_unless_legacy_unit_exists() {
+    use std::sync::Mutex;
+
+    use super::state::probe_service_health;
+    use crate::service::{CmdOutput, CommandRunner, ServiceEnv, ServicePlatform};
+
+    struct RecordingRunner {
+        calls: Mutex<Vec<(String, Vec<String>)>>,
+        hostd_running: bool,
+    }
+
+    impl CommandRunner for RecordingRunner {
+        fn run(&self, program: &str, args: &[String]) -> std::io::Result<CmdOutput> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((program.to_owned(), args.to_vec()));
+            let joined = args.join(" ");
+            if joined.contains("network.hogman.daemon") {
+                Ok(CmdOutput {
+                    success: true,
+                    exit_code: Some(0),
+                    stdout: "state = running\npid = 4242\n".to_owned(),
+                    stderr: String::new(),
+                })
+            } else if joined.contains("network.hogman.hostd") && self.hostd_running {
+                Ok(CmdOutput {
+                    success: true,
+                    exit_code: Some(0),
+                    stdout: "state = running\npid = 5151\n".to_owned(),
+                    stderr: String::new(),
+                })
+            } else {
+                Ok(CmdOutput {
+                    success: false,
+                    exit_code: Some(113),
+                    stdout: String::new(),
+                    stderr: "Could not find service".to_owned(),
+                })
+            }
+        }
+    }
+
+    let tmp = std::env::temp_dir().join(format!(
+        "hm-tui-t6-04-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let agents_dir = tmp.join("LaunchAgents");
+    std::fs::create_dir_all(&agents_dir).unwrap();
+    std::fs::write(agents_dir.join("network.hogman.daemon.plist"), b"<plist/>").unwrap();
+
+    let env = ServiceEnv {
+        platform: ServicePlatform::Launchd,
+        home_dir: Some(tmp.clone()),
+        xdg_config_home: None,
+        xdg_runtime_dir: None,
+        state_dir: tmp.join("state"),
+        service_dir_override: Some(agents_dir.clone()),
+        uid: Some(501),
+    };
+
+    // 1. Periodic refresh on a normal unified-daemon workstation MUST NOT invoke launchctl for
+    //    retired ServiceKind::Hostd and must return legacy_hostd=None with zero warnings.
+    let clean_runner = RecordingRunner {
+        calls: Mutex::new(Vec::new()),
+        hostd_running: false,
+    };
+    let (clean_summary, clean_warnings) = probe_service_health(&env, &clean_runner, false);
+    assert!(clean_summary.daemon.as_ref().is_some_and(|d| d.running));
+    assert!(clean_summary.legacy_hostd.is_none());
+    assert!(clean_warnings.is_empty(), "{clean_warnings:?}");
+    let clean_calls = clean_runner.calls.lock().unwrap();
+    assert_eq!(
+        clean_calls.len(),
+        1,
+        "expected only daemon check: {clean_calls:?}"
+    );
+    assert!(clean_calls[0].1.iter().any(|a| a.contains("daemon")));
+    assert!(
+        !clean_calls
+            .iter()
+            .any(|(_, a)| a.iter().any(|x| x.contains("hostd")))
+    );
+
+    // 2. When a legacy per-user hostd plist is installed on disk, probe_service_health detects it
+    //    and emits a clear migration warning matching `hogman doctor`.
+    std::fs::write(agents_dir.join("network.hogman.hostd.plist"), b"<plist/>").unwrap();
+    let legacy_runner = RecordingRunner {
+        calls: Mutex::new(Vec::new()),
+        hostd_running: true,
+    };
+    let (legacy_summary, legacy_warnings) = probe_service_health(&env, &legacy_runner, false);
+    assert!(
+        legacy_summary
+            .legacy_hostd
+            .as_ref()
+            .is_some_and(|h| h.installed && h.running && h.pid == Some(5151))
+    );
+    assert_eq!(legacy_warnings.len(), 1, "{legacy_warnings:?}");
+    assert!(
+        legacy_warnings[0].contains("legacy per-user") && legacy_warnings[0].contains("unified"),
+        "{legacy_warnings:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

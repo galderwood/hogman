@@ -45,12 +45,8 @@ fn resolve_sender_label(sender_pk_hex: &str, dir: Option<&DirectorySnapshot>) ->
     {
         return format!("@{}", sanitize_cli_display(&profile.handle));
     }
-    let short = if sender_pk_hex.len() > 12 {
-        &sender_pk_hex[..12]
-    } else {
-        sender_pk_hex
-    };
-    sanitize_cli_display(short)
+    let short: String = sender_pk_hex.chars().take(12).collect();
+    sanitize_cli_display(&short)
 }
 
 /// Formats a [`SendDirectOutcome`] for terminal output with all peer strings sanitized.
@@ -179,8 +175,16 @@ pub(super) async fn run_msg(
     note_implicit_pen(ctx, &resolved_pen);
     let rec = resolve_pen(&store, &resolved_pen.pen)?.clone();
     let now_unix = unix_now_secs();
-    let _ = sweep_expired_doors(&store, &keychain);
-    let _ = sweep_expired_sealed_secrets(&store, &rec.group_id, now_unix);
+    if let Err(err) = sweep_expired_doors(&store, &keychain) {
+        tracing::warn!(pen = %rec.pen_slug, %err, "failed sweeping expired PO Box doors before send");
+    }
+    if let Err(err) = sweep_expired_sealed_secrets(&store, &rec.group_id, now_unix) {
+        tracing::warn!(
+            pen = %rec.pen_slug,
+            %err,
+            "failed sweeping expired sealed secrets before send"
+        );
+    }
     let master_seed = load_master_seed_readonly(&keychain)?;
     let sk_device = derive_pen_transport_key(&master_seed, &rec.group_id);
     let client = RegistryClient::for_state_dir(
@@ -232,8 +236,16 @@ pub(super) async fn run_shout(
     note_implicit_pen(ctx, &resolved_pen);
     let rec = resolve_pen(&store, &resolved_pen.pen)?.clone();
     let now_unix = unix_now_secs();
-    let _ = sweep_expired_doors(&store, &keychain);
-    let _ = sweep_expired_sealed_secrets(&store, &rec.group_id, now_unix);
+    if let Err(err) = sweep_expired_doors(&store, &keychain) {
+        tracing::warn!(pen = %rec.pen_slug, %err, "failed sweeping expired PO Box doors before shout");
+    }
+    if let Err(err) = sweep_expired_sealed_secrets(&store, &rec.group_id, now_unix) {
+        tracing::warn!(
+            pen = %rec.pen_slug,
+            %err,
+            "failed sweeping expired sealed secrets before shout"
+        );
+    }
     let sk_sender = if pinned {
         load_owner_secret_key(&keychain, rec.group_id)?
     } else {
@@ -316,8 +328,16 @@ pub(super) async fn run_inbox(
         }
         return Ok(());
     }
-    let _ = sweep_expired_doors(&store, &keychain);
-    let _ = sweep_expired_sealed_secrets(&store, &rec.group_id, now_unix);
+    if let Err(err) = sweep_expired_doors(&store, &keychain) {
+        tracing::warn!(pen = %rec.pen_slug, %err, "failed sweeping expired PO Box doors before inbox sync");
+    }
+    if let Err(err) = sweep_expired_sealed_secrets(&store, &rec.group_id, now_unix) {
+        tracing::warn!(
+            pen = %rec.pen_slug,
+            %err,
+            "failed sweeping expired sealed secrets before inbox sync"
+        );
+    }
 
     let master_seed = load_master_seed_readonly(&keychain)?;
     let sk_device = derive_pen_transport_key(&master_seed, &rec.group_id);
@@ -484,8 +504,16 @@ pub(super) async fn run_inbox_read_secret(
     note_implicit_pen(ctx, &resolved_pen);
     let rec = resolve_pen(&store, &resolved_pen.pen)?.clone();
     let now_unix = unix_now_secs();
-    let _ = sweep_expired_doors(&store, &keychain);
-    let _ = sweep_expired_sealed_secrets(&store, &rec.group_id, now_unix);
+    if let Err(err) = sweep_expired_doors(&store, &keychain) {
+        tracing::warn!(pen = %rec.pen_slug, %err, "failed sweeping expired PO Box doors before read-secret");
+    }
+    if let Err(err) = sweep_expired_sealed_secrets(&store, &rec.group_id, now_unix) {
+        tracing::warn!(
+            pen = %rec.pen_slug,
+            %err,
+            "failed sweeping expired sealed secrets before read-secret"
+        );
+    }
     let master_seed = load_master_seed_readonly(&keychain)?;
     let sk_device = derive_pen_transport_key(&master_seed, &rec.group_id);
     let client = RegistryClient::for_state_dir(
@@ -591,5 +619,31 @@ mod tests {
         assert!(rendered.contains("hogman inbox read-secret "));
         assert!(rendered.contains("[agent result "));
         assert!(rendered.contains("512 bytes"));
+    }
+
+    #[test]
+    fn cc12_resolve_sender_label_non_ascii_does_not_panic_on_truncation() {
+        // Byte offset 12 lands inside a multi-byte UTF-8 codepoint for all of these inputs.
+        for non_ascii in [
+            "🔥".repeat(8),
+            "é".repeat(10),
+            "a🔥b🔥c🔥d🔥e🔥f🔥".to_owned(),
+            "日本語の公開鍵テスト文字列".to_owned(),
+        ] {
+            let label = resolve_sender_label(&non_ascii, None);
+            assert!(!label.is_empty());
+
+            let entries = vec![InboxEntry {
+                kind: InboxKind::DirectText,
+                sender_pubkey_hex: non_ascii,
+                msg_id_hex: "01".repeat(16),
+                sent_at_unix: 1_750_000_000,
+                received_at_unix: 1_750_000_001,
+                shout_seq: None,
+                body_text: "hello".to_owned(),
+            }];
+            let rendered = format_inbox_display("testpen", &entries, &[], &[], None);
+            assert!(rendered.contains("hello"));
+        }
     }
 }

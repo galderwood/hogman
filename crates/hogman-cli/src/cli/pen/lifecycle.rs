@@ -770,17 +770,17 @@ pub(super) async fn run_pen_register(
         AdmissionInput::Voucher(voucher) => {
             if voucher.group_id != rec.group_id.to_hex() {
                 bail!(
-                    "admission voucher group_id {:?} does not match pen '{}' group_id {:?}",
-                    voucher.group_id,
-                    rec.pen_slug,
-                    rec.group_id.to_hex()
+                    "admission voucher group_id '{}' does not match pen '{}' group_id '{}'",
+                    sanitize_cli_display(&voucher.group_id),
+                    sanitize_cli_display(&rec.pen_slug),
+                    sanitize_cli_display(&rec.group_id.to_hex())
                 );
             }
             if voucher.pen_slug != rec.pen_slug {
                 bail!(
-                    "admission voucher pen_slug {:?} does not match local pen_slug {:?}",
-                    voucher.pen_slug,
-                    rec.pen_slug
+                    "admission voucher pen_slug '{}' does not match local pen_slug '{}'",
+                    sanitize_cli_display(&voucher.pen_slug),
+                    sanitize_cli_display(&rec.pen_slug)
                 );
             }
             (rec.pen_slug.clone(), Some(voucher))
@@ -931,6 +931,7 @@ pub(super) async fn run_pen_register(
             }
             Err(RegistryClientError::HttpStatus {
                 status: 409,
+                code,
                 message,
             }) => match client.probe_pen_exists(&sk_owner, &rec.group_id).await {
                 Ok(Some(meta))
@@ -947,6 +948,7 @@ pub(super) async fn run_pen_register(
                 _ => {
                     return Err(RegistryClientError::HttpStatus {
                         status: 409,
+                        code,
                         message,
                     }
                     .into());

@@ -1,7 +1,5 @@
 //! Locked commit/apply boundary, pending-owner-key reconciliation, and member device notice detection.
 
-use std::path::PathBuf;
-
 use tracing::warn;
 
 use hogman_dag::names::validate_pen_slug;
@@ -11,13 +9,13 @@ use hogman_dag::{
 };
 
 use crate::ops::hostd_config::{
-    refresh_hostd_config_pen_slug_binding, strip_stale_hostd_config_pen_slug_binding,
+    refresh_hostd_config_pen_slug_binding_locked, strip_stale_hostd_config_pen_slug_binding_locked,
 };
 use crate::ops::membership::format_device_fingerprint;
 use crate::ops::share_resolve::apply_fetched_host_shares_and_pins;
 use crate::ops::{
     apply_pinned_relay_hint, canonical_relay_url_str, count_self_revokes_since_last_gmk_rotation,
-    delete_pending_owner_kem_keypair, delete_pending_owner_secret_key, load_owner_secret_key,
+    delete_pending_owner_kem_keypair, delete_pending_owner_secret_key, load_owner_secret_key_opt,
     load_pending_owner_kem_keypair_opt, load_pending_owner_secret_key_opt,
     parse_and_validate_relays, store_owner_kem_keypair, store_owner_secret_key, store_pen_gmk,
     unix_now_secs,
@@ -41,25 +39,6 @@ pub fn apply_pen_sync_result(
     save_registry: bool,
     treat_pending_403_as_pending: bool,
 ) -> anyhow::Result<(SyncPenOutcome, Option<AuthorityState>)> {
-    let (outcome, state, _auto_init) = apply_pen_sync_result_with_hostd_init(
-        store,
-        keychain,
-        prepared,
-        fetched,
-        save_registry,
-        treat_pending_403_as_pending,
-    )?;
-    Ok((outcome, state))
-}
-
-pub(super) fn apply_pen_sync_result_with_hostd_init(
-    store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
-    prepared: &PreparedPenSync,
-    fetched: FetchedPenSync,
-    save_registry: bool,
-    treat_pending_403_as_pending: bool,
-) -> anyhow::Result<(SyncPenOutcome, Option<AuthorityState>, Option<PathBuf>)> {
     let group_id = prepared.rec.group_id;
     store.reload()?;
     let latest_rec = store
@@ -78,7 +57,7 @@ pub(super) fn apply_pen_sync_result_with_hostd_init(
                 prepared.allow_insecure_http,
             )?;
             let state = store.load_pen_authority_log(&group_id).ok().flatten();
-            Ok((outcome, state, None))
+            Ok((outcome, state))
         }
         FetchedPenSync::Revoked { state } => {
             latest_rec.verify_authority_state(&state)?;
@@ -99,7 +78,7 @@ pub(super) fn apply_pen_sync_result_with_hostd_init(
                     reconcile_staged_pending_owner_keys(keychain, group_id, &state)
                         .map_err(|e| crate::CliError::Config(e.to_string()))?;
                     keychain.delete_secret(&KeychainSlot::pen_gmk(group_id))?;
-                    crate::config::clear_default_pen_if_matches(
+                    crate::config::HogmanConfig::clear_default_pen_if_matches_locked(
                         root_dir,
                         &q_rec.pen_slug,
                         prepared.allow_insecure_http,
@@ -130,7 +109,7 @@ pub(super) fn apply_pen_sync_result_with_hostd_init(
                 self_revokes_since_gmk_rotation: 0,
                 directory: None,
             };
-            Ok((outcome, Some(*state), None))
+            Ok((outcome, Some(*state)))
         }
         FetchedPenSync::Frozen { state } => {
             latest_rec.verify_authority_state(&state)?;
@@ -175,7 +154,7 @@ pub(super) fn apply_pen_sync_result_with_hostd_init(
                 self_revokes_since_gmk_rotation: 0,
                 directory: None,
             };
-            Ok((outcome, Some(*state), None))
+            Ok((outcome, Some(*state)))
         }
         FetchedPenSync::PendingDelete {
             state,
@@ -220,7 +199,7 @@ pub(super) fn apply_pen_sync_result_with_hostd_init(
                     reconcile_staged_pending_owner_keys(keychain, group_id, &state)
                         .map_err(|e| crate::CliError::Config(e.to_string()))?;
                     keychain.delete_secret(&KeychainSlot::pen_gmk(group_id))?;
-                    crate::config::clear_default_pen_if_matches(
+                    crate::config::HogmanConfig::clear_default_pen_if_matches_locked(
                         root_dir,
                         &pd_rec.pen_slug,
                         prepared.allow_insecure_http,
@@ -251,7 +230,7 @@ pub(super) fn apply_pen_sync_result_with_hostd_init(
                 self_revokes_since_gmk_rotation: 0,
                 directory: None,
             };
-            Ok((outcome, Some(*state), None))
+            Ok((outcome, Some(*state)))
         }
         FetchedPenSync::Active(active) => {
             let FetchedActivePenSync {
@@ -277,7 +256,7 @@ pub(super) fn apply_pen_sync_result_with_hostd_init(
             let mut new_member_devices: Vec<NewMemberDeviceNotice> = Vec::new();
             let mut hosting_enabled_notice = false;
             let prev_is_host_in_lock = std::cell::Cell::new(false);
-            let (persisted, auto_initialized_hostd_config) =
+            let (persisted, ()) =
                 store.mutate_pen_with_locked_post_commit(
                     &group_id,
                     Some(&state),
@@ -504,7 +483,7 @@ pub(super) fn apply_pen_sync_result_with_hostd_init(
                         let default_hostd_cfg = root_dir.join("hostd.json");
                         if let Some(ref binding) = *refreshed_binding.borrow() {
                             if let Some(ref cfg_path) = validated_rec.hostd_config_path
-                                && let Err(err) = refresh_hostd_config_pen_slug_binding(
+                                && let Err(err) = refresh_hostd_config_pen_slug_binding_locked(
                                     cfg_path, &group_id, binding,
                                 )
                             {
@@ -515,7 +494,7 @@ pub(super) fn apply_pen_sync_result_with_hostd_init(
                                 );
                             }
                             if validated_rec.hostd_config_path.as_ref() != Some(&default_hostd_cfg)
-                                && let Err(err) = refresh_hostd_config_pen_slug_binding(
+                                && let Err(err) = refresh_hostd_config_pen_slug_binding_locked(
                                     &default_hostd_cfg,
                                     &group_id,
                                     binding,
@@ -528,7 +507,7 @@ pub(super) fn apply_pen_sync_result_with_hostd_init(
                             }
                         } else if validated_rec.pen_slug_binding.is_none() {
                             if let Some(ref cfg_path) = validated_rec.hostd_config_path
-                                && let Err(err) = strip_stale_hostd_config_pen_slug_binding(
+                                && let Err(err) = strip_stale_hostd_config_pen_slug_binding_locked(
                                     cfg_path,
                                     &group_id,
                                     state.owner_epoch(),
@@ -541,7 +520,7 @@ pub(super) fn apply_pen_sync_result_with_hostd_init(
                                 );
                             }
                             if validated_rec.hostd_config_path.as_ref() != Some(&default_hostd_cfg)
-                                && let Err(err) = strip_stale_hostd_config_pen_slug_binding(
+                                && let Err(err) = strip_stale_hostd_config_pen_slug_binding_locked(
                                     &default_hostd_cfg,
                                     &group_id,
                                     state.owner_epoch(),
@@ -554,7 +533,7 @@ pub(super) fn apply_pen_sync_result_with_hostd_init(
                             }
                         }
 
-                        Ok(None::<PathBuf>)
+                        Ok(())
                     },
                 )?;
             let final_slug = persisted.pen_slug;
@@ -566,15 +545,24 @@ pub(super) fn apply_pen_sync_result_with_hostd_init(
                 .collect();
 
             let raw_self_revokes = count_self_revokes_since_last_gmk_rotation(&state);
-            let self_revokes_since_gmk_rotation = if raw_self_revokes > 0
-                && load_owner_secret_key(keychain, group_id)
-                    .ok()
-                    .is_some_and(|sk| sk.public_key() == state.pk_owner())
-            {
-                raw_self_revokes
+            let is_active_owner = if raw_self_revokes > 0 {
+                match load_owner_secret_key_opt(keychain, group_id) {
+                    Ok(Some(sk)) => sk.public_key() == state.pk_owner(),
+                    Ok(None) => false,
+                    Err(err) => {
+                        warn!(
+                            group_id = %group_id.to_hex(),
+                            %err,
+                            "failed loading owner signing key while computing self-revoke notice count"
+                        );
+                        false
+                    }
+                }
             } else {
-                0
+                false
             };
+            let self_revokes_since_gmk_rotation =
+                if is_active_owner { raw_self_revokes } else { 0 };
 
             let outcome = SyncPenOutcome {
                 group_id,
@@ -599,7 +587,7 @@ pub(super) fn apply_pen_sync_result_with_hostd_init(
                 self_revokes_since_gmk_rotation,
                 directory: outcome_dir,
             };
-            Ok((outcome, Some(state), auto_initialized_hostd_config))
+            Ok((outcome, Some(state)))
         }
     }
 }

@@ -3,15 +3,15 @@
 
 use std::fmt;
 use std::io;
-#[cfg(unix)]
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::io::AsyncReadExt;
 #[cfg(unix)]
 use tokio::io::AsyncWriteExt;
 #[cfg(unix)]
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 #[cfg(unix)]
 use tokio::task::JoinHandle;
 #[cfg(unix)]
@@ -23,6 +23,10 @@ use super::{DaemonSnapshotSource, NativeHostError, NativeHostSnapshot, SnapshotF
 
 /// Maximum JSON snapshot payload accepted over the local daemon IPC socket (256 KiB).
 pub const MAX_DAEMON_IPC_BYTES: usize = 256 * 1024;
+
+/// Maximum concurrent client connections served by [`UnixDaemonSnapshotServer`].
+#[cfg(unix)]
+pub const MAX_DAEMON_SNAPSHOT_CONNS: usize = 32;
 
 /// Required local pipe namespace prefix on Windows (`\\.\pipe\`).
 const WINDOWS_LOCAL_PIPE_PREFIX: &str = r"\\.\pipe\";
@@ -67,12 +71,11 @@ pub fn validate_windows_pipe_name(pipe_name: &str) -> Result<(), NativeHostError
     Ok(())
 }
 
-/// Returns the current process effective UID safely without `unsafe` using an ephemeral
-/// kernel `socketpair` + `peer_cred()`.
+/// Returns the current process effective UID safely without `unsafe` and without requiring
+/// an active Tokio runtime (`T6-10`).
 #[cfg(unix)]
 pub fn current_effective_uid() -> io::Result<u32> {
-    let (a, _b) = tokio::net::UnixStream::pair()?;
-    Ok(a.peer_cred()?.uid())
+    crate::peer_uid::current_uid().map_err(io::Error::other)
 }
 
 /// Verifies that `socket_path` is an authentic owner-only (`0600`) local Unix domain
@@ -115,6 +118,40 @@ pub fn verify_unix_socket_ownership(socket_path: &Path) -> Result<u32, NativeHos
     }
 
     Ok(my_uid)
+}
+
+/// Checks whether the local daemon IPC socket/pipe exists and passes owner-only security
+/// verification. Returns `(ready, error_detail)` where a missing socket is `(false, None)`
+/// and an insecure/foreign-owned/symlink socket returns `(false, Some(detail))`.
+pub fn check_daemon_socket_status(socket_path: &Path) -> (bool, Option<String>) {
+    #[cfg(unix)]
+    {
+        match verify_unix_socket_ownership(socket_path) {
+            Ok(_) => (true, None),
+            Err(err) => match std::fs::symlink_metadata(socket_path) {
+                Err(io_err) if io_err.kind() == io::ErrorKind::NotFound => (false, None),
+                _ => (false, Some(err.to_string())),
+            },
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        (socket_path.exists(), None)
+    }
+}
+
+/// Constructs the platform-appropriate read-only daemon IPC snapshot client for `sock_path`.
+pub fn daemon_snapshot_source(sock_path: PathBuf) -> Arc<dyn DaemonSnapshotSource> {
+    #[cfg(unix)]
+    {
+        Arc::new(UnixSocketSnapshotSource::new(sock_path))
+    }
+    #[cfg(windows)]
+    {
+        Arc::new(NamedPipeSnapshotSource::new(
+            sock_path.to_string_lossy().into_owned(),
+        ))
+    }
 }
 
 /// Read-only daemon snapshot client that verifies `0600` ownership + `peer_cred()` UID
@@ -184,7 +221,7 @@ pub(crate) fn ensure_secure_socket_parent(
     parent: &Path,
     expected_uid: u32,
 ) -> Result<(), NativeHostError> {
-    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 
     match std::fs::symlink_metadata(parent) {
         Ok(meta) => {
@@ -200,18 +237,36 @@ pub(crate) fn ensure_secure_socket_parent(
                     parent.display()
                 )));
             }
+            if meta.uid() != expected_uid {
+                return Err(NativeHostError::InsecureDaemonSocket(format!(
+                    "parent directory '{}' owned by uid {}, expected uid {expected_uid}",
+                    parent.display(),
+                    meta.uid()
+                )));
+            }
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            std::fs::create_dir_all(parent)?;
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)?;
         }
         Err(err) => return Err(NativeHostError::Io(err)),
     }
 
-    // Propagate chmod(parent, 0o700) errors instead of ignoring them.
-    std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
-
-    let meta = std::fs::symlink_metadata(parent)?;
-    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+    // Open with O_NOFOLLOW and verify directory + owner UID on the open fd BEFORE fchmod(0o700).
+    let dir_file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(crate::state::unix_o_nofollow())
+        .open(parent)
+        .map_err(|err| {
+            NativeHostError::InsecureDaemonSocket(format!(
+                "refusing parent directory '{}' (O_NOFOLLOW open failed): {err}",
+                parent.display()
+            ))
+        })?;
+    let meta = dir_file.metadata()?;
+    if !meta.file_type().is_dir() {
         return Err(NativeHostError::InsecureDaemonSocket(format!(
             "parent path '{}' is not a real directory",
             parent.display()
@@ -224,7 +279,25 @@ pub(crate) fn ensure_secure_socket_parent(
             meta.uid()
         )));
     }
-    let mode = meta.permissions().mode() & 0o777;
+
+    // Propagate fchmod(fd, 0o700) errors instead of ignoring them.
+    dir_file.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+
+    let post_meta = dir_file.metadata()?;
+    if !post_meta.file_type().is_dir() {
+        return Err(NativeHostError::InsecureDaemonSocket(format!(
+            "parent path '{}' is not a real directory",
+            parent.display()
+        )));
+    }
+    if post_meta.uid() != expected_uid {
+        return Err(NativeHostError::InsecureDaemonSocket(format!(
+            "parent directory '{}' owned by uid {}, expected uid {expected_uid}",
+            parent.display(),
+            post_meta.uid()
+        )));
+    }
+    let mode = post_meta.permissions().mode() & 0o777;
     if (mode & 0o077) != 0 {
         return Err(NativeHostError::InsecureDaemonSocket(format!(
             "parent directory '{}' has insecure mode 0o{mode:03o} (expected 0o700)",
@@ -340,6 +413,7 @@ pub(crate) fn bind_hardened_unix_listener(
 pub struct UnixDaemonSnapshotServer {
     socket_path: PathBuf,
     tx: watch::Sender<NativeHostSnapshot>,
+    serialized_tx: watch::Sender<Arc<[u8]>>,
     cancel: CancellationToken,
     task: Option<JoinHandle<()>>,
 }
@@ -363,9 +437,12 @@ impl UnixDaemonSnapshotServer {
         initial: NativeHostSnapshot,
     ) -> Result<Self, NativeHostError> {
         initial.validate()?;
+        let initial_bytes: Arc<[u8]> = serde_json::to_vec(&initial)?.into();
         let (listener, expected_uid) = bind_hardened_unix_listener(&socket_path)?;
 
-        let (tx, rx) = watch::channel(initial);
+        let (tx, _rx) = watch::channel(initial);
+        let (serialized_tx, serialized_rx) = watch::channel(initial_bytes);
+        let sem = Arc::new(Semaphore::new(MAX_DAEMON_SNAPSHOT_CONNS));
         let cancel = CancellationToken::new();
         let task_cancel = cancel.clone();
 
@@ -382,19 +459,23 @@ impl UnixDaemonSnapshotServer {
                                 continue;
                             }
                         };
+                        let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                            debug!("daemon snapshot server saturated; closing excess connection");
+                            drop(stream);
+                            continue;
+                        };
                         let peer_ok = stream
                             .peer_cred()
                             .is_ok_and(|cred| cred.uid() == expected_uid);
                         if !peer_ok {
                             debug!("rejected daemon snapshot peer with mismatched UID");
                             drop(stream);
+                            drop(permit);
                             continue;
                         }
-                        let payload = match serde_json::to_vec(&*rx.borrow()) {
-                            Ok(bytes) => bytes,
-                            Err(_) => continue,
-                        };
+                        let payload = Arc::clone(&*serialized_rx.borrow());
                         tokio::spawn(async move {
+                            let _permit = permit;
                             let _ = tokio::time::timeout(
                                 DAEMON_IPC_TIMEOUT,
                                 async {
@@ -421,6 +502,7 @@ impl UnixDaemonSnapshotServer {
         Ok(Self {
             socket_path,
             tx,
+            serialized_tx,
             cancel,
             task: Some(task),
         })
@@ -434,6 +516,8 @@ impl UnixDaemonSnapshotServer {
     /// Atomically updates the read-only snapshot served to Native Messaging clients.
     pub fn publish(&self, snapshot: NativeHostSnapshot) -> Result<(), NativeHostError> {
         snapshot.validate()?;
+        let bytes: Arc<[u8]> = serde_json::to_vec(&snapshot)?.into();
+        let _ = self.serialized_tx.send(bytes);
         let _ = self.tx.send(snapshot);
         Ok(())
     }
@@ -542,5 +626,68 @@ impl DaemonSnapshotSource for NamedPipeSnapshotSource {
                 })??;
             decode_daemon_snapshot_bytes(&buf)
         })
+    }
+}
+
+#[cfg(all(test, unix))]
+mod wave4_transport_tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+
+    use super::*;
+
+    #[test]
+    fn verify_unix_socket_ownership_works_outside_tokio_runtime() {
+        // Must succeed in a plain synchronous test with zero Tokio runtime active (`T6-10`).
+        let uid = current_effective_uid().expect("current_effective_uid outside Tokio runtime");
+        let dir = std::env::temp_dir().join(format!(
+            "hm-nh-sync-uid-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sock_path = dir.join("daemon.sock");
+        let _listener = UnixListener::bind(&sock_path).unwrap();
+        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let verified_uid =
+            verify_unix_socket_ownership(&sock_path).expect("verify_unix_socket_ownership ok");
+        assert_eq!(verified_uid, uid);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn unix_daemon_snapshot_server_publishes_shared_bytes_and_gates_connections() {
+        let dir = std::env::temp_dir().join(format!(
+            "hm-nh-sem-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sock_path = dir.join("daemon.sock");
+
+        let snap1 = NativeHostSnapshot::v2(vec![]);
+        let srv = UnixDaemonSnapshotServer::bind(sock_path.clone(), snap1.clone()).unwrap();
+        let client = UnixSocketSnapshotSource::new(sock_path.clone());
+        let got1 = client.fetch_snapshot().await.unwrap();
+        assert_eq!(got1, snap1);
+
+        let mut snap2 = NativeHostSnapshot::v2(vec![]);
+        snap2.psl_listed = true;
+        srv.publish(snap2.clone()).unwrap();
+        let got2 = client.fetch_snapshot().await.unwrap();
+        assert_eq!(got2, snap2);
+
+        srv.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

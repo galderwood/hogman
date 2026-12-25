@@ -149,6 +149,15 @@ impl HogmanConfig {
         }
     }
 
+    /// Resolves the local daemon socket path, honoring `config.socket` when set and
+    /// otherwise defaulting to `<state_dir>/daemon.sock`.
+    pub fn resolved_daemon_socket_path(&self, state_dir: &Path) -> PathBuf {
+        self.socket
+            .as_deref()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| state_dir.join("daemon.sock"))
+    }
+
     /// Validates every configured field strictly against `#4651` invariants.
     pub fn validate(&self, allow_insecure_http: bool) -> Result<()> {
         if let Some(ref pen) = self.default_pen {

@@ -1207,6 +1207,17 @@ async fn r3_ops2_and_m1_init_signs_pen_slug_binding_freshness_and_writes_and_ref
         .unwrap(),
     )
     .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // CC-10: hostd.json with unsafe mode (0644) MUST fail closed before setting 0600!
+        std::fs::set_permissions(&rot_cfg_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            refresh_hostd_config_pen_slug_binding(&rot_cfg_path, &gid_r, &binding2).is_err(),
+            "0644 hostd.json must be rejected fail-closed"
+        );
+        std::fs::set_permissions(&rot_cfg_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     assert!(
         refresh_hostd_config_pen_slug_binding(&rot_cfg_path, &gid_r, &binding2).unwrap(),
         "newer epoch pen_slug_binding must update hostd.json"
@@ -1867,7 +1878,7 @@ async fn server_approval_sync_auto_initializes_hostd_config_once_for_hosts_only(
     use crate::mock_registry::MockRegistry;
     use crate::ops::{
         load_or_init_master_seed, load_owner_secret_key, load_verified_pen_gmk,
-        store_device_hybrid_kem, sync_pen_once_with_hostd_init,
+        store_device_hybrid_kem, sync_pen_once,
     };
     use crate::registry_client::RegistryClient;
     use crate::state::LocalFileKeychain;
@@ -2063,12 +2074,10 @@ async fn server_approval_sync_auto_initializes_hostd_config_once_for_hosts_only(
     // 3. Personal client sync MUST NOT auto-create hostd.json or hostd.key.
     let mut cli_store = ClientStore::open(client_dir.clone()).unwrap();
     let cli_kc = LocalFileKeychain::open(client_dir.join("keys")).unwrap();
-    let (cli_out, cli_auto) =
-        sync_pen_once_with_hostd_init(&mut cli_store, &cli_kc, "autohost", None, false, true)
-            .await
-            .expect("client sync succeeds");
+    let cli_out = sync_pen_once(&mut cli_store, &cli_kc, "autohost", None, false, true)
+        .await
+        .expect("client sync succeeds");
     assert!(cli_out.gmk_unwrap_ok);
-    assert!(cli_auto.is_none());
     assert!(!client_dir.join("hostd.json").exists());
     assert!(!client_dir.join("hostd.key").exists());
 
@@ -2076,15 +2085,10 @@ async fn server_approval_sync_auto_initializes_hostd_config_once_for_hosts_only(
     //    hostd.key (unified daemon embeds hosting per-pen from memory without writing hostd.key).
     let mut srv_store = ClientStore::open(server_dir.clone()).unwrap();
     let srv_kc = LocalFileKeychain::open(server_dir.join("keys")).unwrap();
-    let (srv_out, srv_auto) =
-        sync_pen_once_with_hostd_init(&mut srv_store, &srv_kc, "autohost", None, false, true)
-            .await
-            .expect("server sync succeeds");
+    let srv_out = sync_pen_once(&mut srv_store, &srv_kc, "autohost", None, false, true)
+        .await
+        .expect("server sync succeeds");
     assert!(srv_out.gmk_unwrap_ok);
-    assert!(
-        srv_auto.is_none(),
-        "unified daemon sync must NOT auto-init workstation hostd.json"
-    );
     assert!(!server_dir.join("hostd.json").exists());
     assert!(!server_dir.join("hostd.key").exists());
     assert!(
@@ -2100,11 +2104,9 @@ async fn server_approval_sync_auto_initializes_hostd_config_once_for_hosts_only(
     );
 
     // 5. Subsequent server sync also keeps workstation free of hostd.json/hostd.key.
-    let (_srv_out2, srv_auto2) =
-        sync_pen_once_with_hostd_init(&mut srv_store, &srv_kc, "autohost", None, false, true)
-            .await
-            .expect("second server sync succeeds");
-    assert!(srv_auto2.is_none());
+    let _srv_out2 = sync_pen_once(&mut srv_store, &srv_kc, "autohost", None, false, true)
+        .await
+        .expect("second server sync succeeds");
     assert!(!server_dir.join("hostd.json").exists());
     assert!(!server_dir.join("hostd.key").exists());
 
@@ -2207,4 +2209,736 @@ async fn cli1_sync_authority_state_from_registry_persists_log_alongside_client_s
     assert_eq!(reopened_ro.head_seq(), 2);
 
     registry.shutdown().await;
+}
+
+struct ShareAssignE2eFixture {
+    _work: TempDirGuard,
+    registry: MockRegistry,
+    reg_url: Url,
+    group_id: GroupId,
+    sk_owner: Ed25519SecretKey,
+    owner_store: ClientStore,
+    owner_kc: InMemoryKeychain,
+    client_store: ClientStore,
+    client_kc: InMemoryKeychain,
+    state: AuthorityState,
+    dir: DirectorySnapshot,
+    gmk: Gmk,
+    now: i64,
+}
+
+impl ShareAssignE2eFixture {
+    async fn setup(tag: &str) -> Self {
+        let work = TempDirGuard::new(tag);
+        let registry = MockRegistry::start().await;
+        let reg_url = registry.public_url().clone();
+        let mut owner_store = ClientStore::open(work.path().join("owner")).unwrap();
+        let owner_kc = InMemoryKeychain::new();
+        let mut fix = build_active_host_pen_fixture(&mut owner_store, &owner_kc, reg_url.clone());
+
+        let client = RegistryClient::new(reg_url.clone(), true).unwrap();
+        let genesis = fix.state.entry(1).unwrap().clone();
+        client
+            .create_pen(&fix.sk_owner, &genesis, &[], None)
+            .await
+            .expect("create pen on mock registry");
+        owner_store.save_pen_authority_log(&fix.state).unwrap();
+
+        let dir = owner_store
+            .get_pen(&fix.group_id)
+            .unwrap()
+            .directory
+            .clone()
+            .unwrap();
+        let now = crate::ops::unix_now_secs();
+
+        // Enroll a non-Owner member client device that syncs from the registry.
+        let mut client_store = ClientStore::open(work.path().join("client")).unwrap();
+        let client_kc = InMemoryKeychain::new();
+        let client_seed = load_or_init_master_seed(&client_kc).unwrap();
+        let client_sk = derive_pen_transport_key(&client_seed, &fix.group_id);
+        let client_pk = client_sk.public_key();
+        let client_kem = HybridKemKeyPair::generate().unwrap();
+        let client_ek = client_kem.public_key().unwrap();
+        store_device_hybrid_kem(&client_kc, fix.group_id, &client_kem).unwrap();
+        let client_wrap = wrap_gmk(&fix.gmk, &client_ek, &fix.group_id, 1, 1, &client_pk).unwrap();
+        let add_client = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: fix.group_id,
+            seq: fix.state.head_seq() + 1,
+            prev_hash: fix.state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: fix.sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                device_pubkey: client_pk,
+                device_key_alg: SigAlg::Ed25519,
+                device_ek: client_ek,
+                device_pop: sign_device_pop(
+                    &client_sk,
+                    &fix.group_id,
+                    &client_kem.public_key().unwrap(),
+                )
+                .unwrap(),
+                is_host: false,
+                device_wrap: client_wrap,
+            })),
+        }
+        .sign(&fix.sk_owner)
+        .unwrap();
+        fix.state.apply_entry(add_client.clone(), None).unwrap();
+        client
+            .append_entry(&fix.sk_owner, &fix.group_id, &add_client, None, &[])
+            .await
+            .unwrap();
+
+        let mut dir = dir;
+        dir.members.insert(
+            client_pk,
+            MemberProfile {
+                handle: "viewer".to_owned(),
+                device_name: "viewer-laptop".to_owned(),
+            },
+        );
+
+        let mut client_rec = PenClientRecord::new_joined_pin(
+            fix.group_id,
+            fix.state.genesis_hash(),
+            fix.sk_owner.public_key(),
+            client_pk,
+        );
+        client_rec.registry_url = reg_url.clone();
+        client_store.upsert_pen(client_rec).unwrap();
+
+        Self {
+            _work: work,
+            registry,
+            reg_url,
+            group_id: fix.group_id,
+            sk_owner: fix.sk_owner,
+            owner_store,
+            owner_kc,
+            client_store,
+            client_kc,
+            state: fix.state,
+            dir,
+            gmk: fix.gmk,
+            now,
+        }
+    }
+
+    async fn enroll_device(
+        &mut self,
+        handle: &str,
+        device_name: &str,
+        is_host: bool,
+        with_cert_grant: bool,
+    ) -> Ed25519SecretKey {
+        let client = RegistryClient::new(self.reg_url.clone(), true).unwrap();
+        let sk = Ed25519SecretKey::generate().unwrap();
+        let pk = sk.public_key();
+        let kem = HybridKemKeyPair::generate().unwrap();
+        let ek = kem.public_key().unwrap();
+        let wrap = wrap_gmk(
+            &self.gmk,
+            &ek,
+            &self.group_id,
+            self.state.owner_epoch(),
+            self.state.gmk_epoch(),
+            &pk,
+        )
+        .unwrap();
+        let add = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: self.group_id,
+            seq: self.state.head_seq() + 1,
+            prev_hash: self.state.head_hash(),
+            owner_epoch: self.state.owner_epoch(),
+            recovery_epoch: self.state.recovery_epoch(),
+            author: self.sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                device_pubkey: pk,
+                device_key_alg: SigAlg::Ed25519,
+                device_ek: ek.clone(),
+                device_pop: sign_device_pop(&sk, &self.group_id, &ek).unwrap(),
+                is_host,
+                device_wrap: wrap,
+            })),
+        }
+        .sign(&self.sk_owner)
+        .unwrap();
+        self.state.apply_entry(add.clone(), None).unwrap();
+        client
+            .append_entry(&self.sk_owner, &self.group_id, &add, None, &[])
+            .await
+            .unwrap();
+
+        if with_cert_grant {
+            let grant_id = hogman_dag::GrantId::generate().unwrap();
+            let exp = self.now + 90 * 86_400;
+            let grant = UnsignedLogEntry {
+                protocol_version: PROTOCOL_VERSION,
+                group_id: self.group_id,
+                seq: self.state.head_seq() + 1,
+                prev_hash: self.state.head_hash(),
+                owner_epoch: self.state.owner_epoch(),
+                recovery_epoch: self.state.recovery_epoch(),
+                author: self.sk_owner.public_key(),
+                co_signer: None,
+                sig_alg: SigAlg::Ed25519,
+                wrap_alg: None,
+                op: LogOp::IssueCertGrant(hogman_dag::IssueCertGrantOp {
+                    grant_id,
+                    host_pubkey: pk,
+                    expires_at_unix: exp,
+                    ns1_grant_sig: hogman_dag::sign_acme_root_grant(
+                        &self.sk_owner,
+                        &self.group_id,
+                        self.state.owner_epoch(),
+                        &grant_id,
+                        &pk,
+                        exp,
+                    ),
+                }),
+            }
+            .sign(&self.sk_owner)
+            .unwrap();
+            self.state.apply_entry(grant.clone(), None).unwrap();
+            client
+                .append_entry(&self.sk_owner, &self.group_id, &grant, None, &[])
+                .await
+                .unwrap();
+        }
+
+        self.dir.members.insert(
+            pk,
+            MemberProfile {
+                handle: handle.to_owned(),
+                device_name: device_name.to_owned(),
+            },
+        );
+        self.owner_store
+            .save_pen_authority_log(&self.state)
+            .unwrap();
+        sk
+    }
+
+    async fn publish_current_directory(&mut self) {
+        super::publish_directory(
+            &mut self.owner_store,
+            &self.owner_kc,
+            "myfarm",
+            self.dir.clone(),
+            false,
+            true,
+        )
+        .await
+        .expect("publish current directory");
+    }
+
+    async fn advertise_host_share(
+        &self,
+        host_sk: &Ed25519SecretKey,
+        gmk: &Gmk,
+        gmk_epoch: u64,
+        shares_seq: u64,
+        slug: &str,
+    ) {
+        let client = RegistryClient::new(self.reg_url.clone(), true).unwrap();
+        let signed = hogman_dag::encrypt_and_sign_host_shares(
+            gmk,
+            host_sk,
+            &hogman_dag::HostSharesPayload {
+                group_id: self.group_id,
+                host_pubkey: host_sk.public_key(),
+                gmk_epoch,
+                shares_seq,
+                shares: vec![hogman_dag::HostShareEntry {
+                    slug: slug.to_owned(),
+                    kind: hogman_dag::HostShareKind::Web,
+                    display_name: Some(slug.to_owned()),
+                    game_proto: None,
+                    default_port: None,
+                }],
+            },
+        )
+        .unwrap();
+        client
+            .put_host_shares(host_sk, &self.group_id, &signed)
+            .await
+            .unwrap();
+    }
+
+    async fn sync_client(&mut self) -> anyhow::Result<super::SyncPenOutcome> {
+        super::sync_pen_once(
+            &mut self.client_store,
+            &self.client_kc,
+            &self.group_id.to_hex(),
+            None,
+            false,
+            true,
+        )
+        .await
+    }
+}
+
+#[tokio::test]
+async fn i155_revoked_host_orphans_pin_owner_assign_rebinds_and_non_assigned_host_ignored() {
+    let mut fx = ShareAssignE2eFixture::setup("i155-orphan-assign").await;
+
+    // Enroll Host A, Host C (lower AddDevice seq than B!), and Host B — all active servers with grants.
+    let host_a = fx.enroll_device("alice", "host-a-box", true, true).await;
+    let host_c = fx.enroll_device("carol", "host-c-box", true, true).await;
+    let host_b = fx.enroll_device("bob", "host-b-box", true, true).await;
+    fx.publish_current_directory().await;
+
+    // 1. Host A advertises `plex` in gmk_epoch=1 -> client syncs and TOFU-pins `plex` -> Host A.
+    fx.advertise_host_share(&host_a, &fx.gmk, 1, 1, "plex")
+        .await;
+    fx.sync_client().await.unwrap();
+    {
+        let rec = fx.client_store.get_pen(&fx.group_id).unwrap().clone();
+        let st = fx
+            .client_store
+            .load_pen_authority_log(&fx.group_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            rec.pinned_share_hosts.get("plex"),
+            Some(&host_a.public_key())
+        );
+        assert!(rec.orphaned_share_slugs.is_empty());
+        let routes = super::resolve_effective_pen_shares(&st, &rec, fx.now);
+        let r = routes.iter().find(|r| r.share_slug == "plex").unwrap();
+        assert_eq!(r.host_pubkey, host_a.public_key());
+    }
+
+    // Revoke Host A (`RevokeDevice` rotates gmk_epoch 1 -> 2), then active Host B advertises `plex`!
+    let kicked = kick_device(
+        &mut fx.owner_store,
+        &fx.owner_kc,
+        "myfarm",
+        &host_a.public_key().to_hex(),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(kicked.gmk_epoch, 2);
+    let gmk2 = load_pen_gmk(&fx.owner_kc, fx.group_id).unwrap().unwrap();
+    fx.advertise_host_share(&host_b, &gmk2, 2, 1, "plex").await;
+
+    // Client syncs -> `plex` MUST remain unresolved and marked orphaned (NOT hijacked by Host B!).
+    fx.sync_client().await.unwrap();
+    {
+        let rec = fx.client_store.get_pen(&fx.group_id).unwrap().clone();
+        let st = fx
+            .client_store
+            .load_pen_authority_log(&fx.group_id)
+            .unwrap()
+            .unwrap();
+        assert!(
+            rec.orphaned_share_slugs.contains("plex"),
+            "revoked Host A's slug must be marked orphaned"
+        );
+        assert!(
+            !rec.pinned_share_hosts.contains_key("plex"),
+            "orphaned slug must not be pinned to Host B via TOFU"
+        );
+        let routes = super::resolve_effective_pen_shares(&st, &rec, fx.now);
+        assert!(
+            routes.iter().all(|r| r.share_slug != "plex"),
+            "orphaned slug must remain unresolved before Owner assignment"
+        );
+    }
+
+    // 2. Owner runs `share assign` binding `plex` -> Host B (resolving by device name `host-b-box`).
+    let assigned = super::assign_share(
+        &mut fx.owner_store,
+        &fx.owner_kc,
+        "myfarm",
+        "plex",
+        "host-b-box",
+        Some("Family Plex".to_owned()),
+        false,
+        true,
+    )
+    .await
+    .expect("Owner share assign must succeed");
+    assert_eq!(assigned.host_pubkey, host_b.public_key());
+    assert!(assigned.registry_synced);
+    assert!(assigned.has_active_cert_grant);
+
+    // Client syncs -> `plex` leaves `orphaned_share_slugs`, pins to Host B, and resolves to Host B!
+    fx.sync_client().await.unwrap();
+    {
+        let rec = fx.client_store.get_pen(&fx.group_id).unwrap().clone();
+        let st = fx
+            .client_store
+            .load_pen_authority_log(&fx.group_id)
+            .unwrap()
+            .unwrap();
+        assert!(!rec.orphaned_share_slugs.contains("plex"));
+        assert_eq!(
+            rec.pinned_share_hosts.get("plex"),
+            Some(&host_b.public_key())
+        );
+        let routes = super::resolve_effective_pen_shares(&st, &rec, fx.now);
+        let r = routes
+            .iter()
+            .find(|r| r.share_slug == "plex")
+            .expect("Owner-assigned plex must resolve");
+        assert_eq!(r.host_pubkey, host_b.public_key());
+        assert!(r.from_owner_directory);
+        assert_eq!(r.display_name, "Family Plex");
+    }
+
+    // 3. Active non-assigned Host C (even with lower AddDevice seq!) advertises `plex` -> ignored!
+    fx.advertise_host_share(&host_c, &gmk2, 2, 1, "plex").await;
+    fx.sync_client().await.unwrap();
+    {
+        let rec = fx.client_store.get_pen(&fx.group_id).unwrap().clone();
+        let st = fx
+            .client_store
+            .load_pen_authority_log(&fx.group_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            rec.pinned_share_hosts.get("plex"),
+            Some(&host_b.public_key())
+        );
+        let routes = super::resolve_effective_pen_shares(&st, &rec, fx.now);
+        let r = routes
+            .iter()
+            .find(|r| r.share_slug == "plex")
+            .expect("plex must still route strictly to Host B");
+        assert_eq!(r.host_pubkey, host_b.public_key());
+        assert_ne!(r.host_pubkey, host_c.public_key());
+    }
+
+    fx.registry.shutdown().await;
+}
+
+#[tokio::test]
+async fn i155_non_owner_and_stale_epoch_assignments_rejected_without_changing_pins() {
+    let mut fx = ShareAssignE2eFixture::setup("i155-reject-forged").await;
+
+    let host_a = fx.enroll_device("alice", "host-a-box", true, true).await;
+    let host_b = fx.enroll_device("bob", "host-b-box", true, true).await;
+    let host_c = fx.enroll_device("carol", "host-c-box", true, true).await;
+    fx.publish_current_directory().await;
+
+    // Pin `plex` to Host A, then revoke Host A so `plex` becomes orphaned at (owner_epoch=1, gmk_epoch=2).
+    fx.advertise_host_share(&host_a, &fx.gmk, 1, 1, "plex")
+        .await;
+    fx.sync_client().await.unwrap();
+
+    kick_device(
+        &mut fx.owner_store,
+        &fx.owner_kc,
+        "myfarm",
+        &host_a.public_key().to_hex(),
+        true,
+    )
+    .await
+    .unwrap();
+    let gmk2 = load_pen_gmk(&fx.owner_kc, fx.group_id).unwrap().unwrap();
+    fx.sync_client().await.unwrap();
+    assert!(
+        fx.client_store
+            .get_pen(&fx.group_id)
+            .unwrap()
+            .orphaned_share_slugs
+            .contains("plex")
+    );
+
+    // 4a. Non-Owner device calling `assign_share` (missing sk_owner AND wrong sk_owner) -> rejected!
+    let err_no_owner = super::assign_share(
+        &mut fx.client_store,
+        &fx.client_kc,
+        "myfarm",
+        "plex",
+        "host-b-box",
+        None,
+        false,
+        true,
+    )
+    .await
+    .expect_err("non-Owner without sk_owner must be rejected");
+    assert!(
+        err_no_owner.to_string().contains("sk_owner"),
+        "unexpected error: {err_no_owner}"
+    );
+
+    let fake_owner_kc = InMemoryKeychain::new();
+    super::store_owner_secret_key(&fake_owner_kc, fx.group_id, &host_c).unwrap();
+    store_pen_gmk(&fake_owner_kc, fx.group_id, &gmk2).unwrap();
+    let err_wrong_owner = super::assign_share(
+        &mut fx.client_store,
+        &fake_owner_kc,
+        "myfarm",
+        "plex",
+        "host-b-box",
+        None,
+        true,
+        true,
+    )
+    .await
+    .expect_err("non-Owner forged sk_owner must be rejected");
+    assert!(
+        err_wrong_owner.to_string().contains("Owner-only")
+            || err_wrong_owner.to_string().contains("pk_owner"),
+        "unexpected error: {err_wrong_owner}"
+    );
+
+    // Helper directory assigning `plex` -> Host C.
+    let mut forged_dir = fx.dir.clone();
+    forged_dir.members.remove(&host_a.public_key());
+    forged_dir.shares.insert(
+        "plex--myfarm".to_owned(),
+        ShareDefinition {
+            share_slug: "plex".to_owned(),
+            display_name: "Hijacked Plex".to_owned(),
+            host_pubkey: host_c.public_key(),
+            grant_id: None,
+        },
+    );
+
+    // 4b. Rogue registry serves SignedDirectorySnapshot signed by non-Owner (`host_c`) -> rejected!
+    let non_owner_signed =
+        SignedDirectorySnapshot::sign(&host_c, fx.group_id, 1, 2, 1, &gmk2, &forged_dir).unwrap();
+    fx.registry.set_faults(crate::mock_registry::MockFaults {
+        directory_raw_body: Some(non_owner_signed.to_canonical_cbor().unwrap()),
+        ..Default::default()
+    });
+    let err_sync_non_owner = fx
+        .sync_client()
+        .await
+        .expect_err("client sync must reject non-Owner SignedDirectorySnapshot");
+    assert!(
+        !err_sync_non_owner.to_string().is_empty(),
+        "must fail closed"
+    );
+    {
+        let rec = fx.client_store.get_pen(&fx.group_id).unwrap();
+        assert!(rec.orphaned_share_slugs.contains("plex"));
+        assert!(!rec.pinned_share_hosts.contains_key("plex"));
+    }
+
+    // 4c. Rogue registry serves real Owner-signed snapshot at STALE gmk_epoch=1 (current=2) -> rejected!
+    let stale_gmk_signed =
+        SignedDirectorySnapshot::sign(&fx.sk_owner, fx.group_id, 1, 1, 9, &fx.gmk, &forged_dir)
+            .unwrap();
+    fx.registry.set_faults(crate::mock_registry::MockFaults {
+        directory_raw_body: Some(stale_gmk_signed.to_canonical_cbor().unwrap()),
+        ..Default::default()
+    });
+    let err_sync_stale_gmk = fx
+        .sync_client()
+        .await
+        .expect_err("client sync must reject stale gmk_epoch SignedDirectorySnapshot");
+    assert!(
+        err_sync_stale_gmk.to_string().contains("gmk_epoch"),
+        "unexpected error: {err_sync_stale_gmk}"
+    );
+    {
+        let rec = fx.client_store.get_pen(&fx.group_id).unwrap();
+        assert!(rec.orphaned_share_slugs.contains("plex"));
+        assert!(!rec.pinned_share_hosts.contains_key("plex"));
+    }
+
+    // 4d. Rogue registry serves real Owner-signed snapshot at STALE owner_epoch=0 (current=1) -> rejected!
+    let stale_owner_ep_signed =
+        SignedDirectorySnapshot::sign(&fx.sk_owner, fx.group_id, 0, 2, 9, &gmk2, &forged_dir)
+            .unwrap();
+    fx.registry.set_faults(crate::mock_registry::MockFaults {
+        directory_raw_body: Some(stale_owner_ep_signed.to_canonical_cbor().unwrap()),
+        ..Default::default()
+    });
+    let err_sync_stale_owner = fx
+        .sync_client()
+        .await
+        .expect_err("client sync must reject stale owner_epoch SignedDirectorySnapshot");
+    assert!(
+        err_sync_stale_owner.to_string().contains("owner_epoch"),
+        "unexpected error: {err_sync_stale_owner}"
+    );
+    {
+        let rec = fx.client_store.get_pen(&fx.group_id).unwrap();
+        assert!(rec.orphaned_share_slugs.contains("plex"));
+        assert!(!rec.pinned_share_hosts.contains_key("plex"));
+    }
+
+    // Clear fault, perform valid Owner assign -> Host B, then confirm forged snapshot ALSO cannot
+    // overwrite an existing valid Owner assignment!
+    fx.registry.set_faults(Default::default());
+    super::assign_share(
+        &mut fx.owner_store,
+        &fx.owner_kc,
+        "myfarm",
+        "plex",
+        &host_b.public_key().to_hex(),
+        None,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    fx.sync_client().await.unwrap();
+    assert_eq!(
+        fx.client_store
+            .get_pen(&fx.group_id)
+            .unwrap()
+            .pinned_share_hosts
+            .get("plex"),
+        Some(&host_b.public_key())
+    );
+
+    fx.registry.set_faults(crate::mock_registry::MockFaults {
+        directory_raw_body: Some(non_owner_signed.to_canonical_cbor().unwrap()),
+        ..Default::default()
+    });
+    let _ = fx
+        .sync_client()
+        .await
+        .expect_err("forged non-Owner directory must not overwrite valid Host B pin");
+    assert_eq!(
+        fx.client_store
+            .get_pen(&fx.group_id)
+            .unwrap()
+            .pinned_share_hosts
+            .get("plex"),
+        Some(&host_b.public_key())
+    );
+
+    fx.registry.shutdown().await;
+}
+
+#[tokio::test]
+async fn i155_active_host_pin_survives_gmk_rotation_while_kicked_host_pin_becomes_orphaned() {
+    let mut fx = ShareAssignE2eFixture::setup("i155-gmk-survive").await;
+
+    let host_a = fx.enroll_device("alice", "host-a-box", true, true).await;
+    let host_b = fx.enroll_device("bob", "host-b-box", true, true).await;
+    let host_c = fx.enroll_device("carol", "host-c-box", true, true).await;
+    let unrelated = fx.enroll_device("dave", "dave-laptop", false, false).await;
+    fx.publish_current_directory().await;
+
+    // Host A advertises `plex`, Host B advertises `wiki` in gmk_epoch=1.
+    fx.advertise_host_share(&host_a, &fx.gmk, 1, 1, "plex")
+        .await;
+    fx.advertise_host_share(&host_b, &fx.gmk, 1, 1, "wiki")
+        .await;
+    fx.sync_client().await.unwrap();
+    {
+        let rec = fx.client_store.get_pen(&fx.group_id).unwrap();
+        assert_eq!(
+            rec.pinned_share_hosts.get("plex"),
+            Some(&host_a.public_key())
+        );
+        assert_eq!(
+            rec.pinned_share_hosts.get("wiki"),
+            Some(&host_b.public_key())
+        );
+        assert!(rec.orphaned_share_slugs.is_empty());
+    }
+
+    // 1. Kick UNRELATED device (`dave-laptop`) -> GMK rotates 1 -> 2.
+    //    Opportunistic Host C advertises `plex` in gmk_epoch=2 BEFORE Host A republishes!
+    let k1 = kick_device(
+        &mut fx.owner_store,
+        &fx.owner_kc,
+        "myfarm",
+        &unrelated.public_key().to_hex(),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(k1.gmk_epoch, 2);
+    let gmk2 = load_pen_gmk(&fx.owner_kc, fx.group_id).unwrap().unwrap();
+    fx.advertise_host_share(&host_c, &gmk2, 2, 1, "plex").await;
+
+    fx.sync_client().await.unwrap();
+    {
+        let rec = fx.client_store.get_pen(&fx.group_id).unwrap().clone();
+        let st = fx
+            .client_store
+            .load_pen_authority_log(&fx.group_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            rec.pinned_share_hosts.get("plex"),
+            Some(&host_a.public_key()),
+            "pin to still-active Host A MUST survive GMK rotation"
+        );
+        assert_eq!(
+            rec.pinned_share_hosts.get("wiki"),
+            Some(&host_b.public_key()),
+            "pin to still-active Host B MUST survive GMK rotation"
+        );
+        assert!(rec.orphaned_share_slugs.is_empty());
+        let routes = super::resolve_effective_pen_shares(&st, &rec, fx.now);
+        assert!(
+            routes.iter().all(|r| r.share_slug != "plex"),
+            "Host C MUST NOT hijack Host A's pinned slug across GMK rotation"
+        );
+    }
+
+    // 2. Now kick Host A -> GMK rotates 2 -> 3.
+    //    Host B (still active) republishes `wiki`; Host C advertises `plex`.
+    let k2 = kick_device(
+        &mut fx.owner_store,
+        &fx.owner_kc,
+        "myfarm",
+        &host_a.public_key().to_hex(),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(k2.gmk_epoch, 3);
+    let gmk3 = load_pen_gmk(&fx.owner_kc, fx.group_id).unwrap().unwrap();
+    fx.advertise_host_share(&host_b, &gmk3, 3, 1, "wiki").await;
+    fx.advertise_host_share(&host_c, &gmk3, 3, 1, "plex").await;
+
+    fx.sync_client().await.unwrap();
+    {
+        let rec = fx.client_store.get_pen(&fx.group_id).unwrap().clone();
+        let st = fx
+            .client_store
+            .load_pen_authority_log(&fx.group_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            rec.pinned_share_hosts.get("wiki"),
+            Some(&host_b.public_key()),
+            "pin to still-active Host B MUST survive kicking Host A"
+        );
+        assert!(!rec.orphaned_share_slugs.contains("wiki"));
+        assert!(
+            !rec.pinned_share_hosts.contains_key("plex"),
+            "pin to kicked Host A must be removed"
+        );
+        assert!(
+            rec.orphaned_share_slugs.contains("plex"),
+            "slug of kicked Host A must become orphaned"
+        );
+
+        let routes = super::resolve_effective_pen_shares(&st, &rec, fx.now);
+        let wiki = routes
+            .iter()
+            .find(|r| r.share_slug == "wiki")
+            .expect("wiki must still resolve to Host B");
+        assert_eq!(wiki.host_pubkey, host_b.public_key());
+        assert!(
+            routes.iter().all(|r| r.share_slug != "plex"),
+            "orphaned plex must remain unresolved despite Host C advertising it"
+        );
+    }
+
+    fx.registry.shutdown().await;
 }

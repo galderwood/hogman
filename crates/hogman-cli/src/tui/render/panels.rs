@@ -523,6 +523,23 @@ fn cell_style_on_row(
     }
 }
 
+fn contains_ascii_word(haystack: &str, needle: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let nlen = needle.len();
+    let mut start = 0usize;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let idx = start + rel;
+        let before_ok = idx == 0 || !bytes[idx - 1].is_ascii_alphanumeric();
+        let after = idx + nlen;
+        let after_ok = after == bytes.len() || !bytes[after].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + 1;
+    }
+    false
+}
+
 pub(super) fn share_status_badge(share: &AdminShareView, theme: &Theme) -> (&'static str, Style) {
     if share.kind == HostShareKind::Game {
         return match share.game_proto {
@@ -533,14 +550,32 @@ pub(super) fn share_status_badge(share: &AdminShareView, theme: &Theme) -> (&'st
     }
     match share.cert_status.as_deref() {
         Some(raw) => {
-            let lower = raw.to_ascii_lowercase();
-            if lower.contains("ready") || lower.contains("valid") || lower.contains("active") {
-                ("[TLS]", theme.ok())
+            let lower = raw.trim().to_ascii_lowercase();
+            // Check negative / error states FIRST so `"invalid"`, `"inactive"`, `"not ready"`,
+            // `"not_valid"`, and `"validation_failed"` never render green `[TLS]` (`RX-11`).
+            if lower.contains("invalid")
+                || lower.contains("inactive")
+                || lower.contains("not ready")
+                || lower.contains("not_ready")
+                || lower.contains("not valid")
+                || lower.contains("not_valid")
+                || lower.contains("err")
+                || lower.contains("fail")
+                || lower.contains("limit")
+                || lower.contains("revok")
+                || lower.contains("denied")
+                || lower.contains("expired")
+            {
+                ("[ERR]", theme.err())
             } else if lower.contains("mint") || lower.contains("pending") || lower.contains("wait")
             {
                 ("[MNT]", theme.warn())
-            } else if lower.contains("err") || lower.contains("fail") || lower.contains("limit") {
-                ("[ERR]", theme.err())
+            } else if matches!(lower.as_str(), "ready" | "valid" | "active")
+                || contains_ascii_word(&lower, "ready")
+                || contains_ascii_word(&lower, "valid")
+                || contains_ascii_word(&lower, "active")
+            {
+                ("[TLS]", theme.ok())
             } else if share.kind == HostShareKind::Folder {
                 ("[DIR]", theme.base())
             } else {
@@ -554,5 +589,69 @@ pub(super) fn share_status_badge(share: &AdminShareView, theme: &Theme) -> (&'st
                 ("[---]", theme.dim())
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::share_status_badge;
+    use crate::daemon::AdminShareView;
+    use crate::tui::theme::Theme;
+    use hogman_dag::HostShareKind;
+
+    fn sample_share(cert_status: Option<&str>) -> AdminShareView {
+        AdminShareView {
+            share_slug: "app".to_owned(),
+            fqdn: "app--pen.pens.example".to_owned(),
+            display_name: "App".to_owned(),
+            kind: HostShareKind::Web,
+            game_proto: None,
+            default_port: None,
+            host_pubkey_hex: String::new(),
+            host_device_name: "host".to_owned(),
+            hosted_by_this_device: true,
+            upstream_target: None,
+            cert_status: cert_status.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn rx11_share_status_badge_never_marks_negative_states_green_tls() {
+        let theme = Theme::amber();
+
+        for neg in [
+            "invalid",
+            "INVALID",
+            "inactive",
+            "not ready",
+            "not_ready",
+            "validation_failed",
+            "not_valid",
+            "not valid",
+            "expired",
+            "revoked",
+            "rate_limited",
+            "error: dns timeout",
+        ] {
+            let (badge, style) = share_status_badge(&sample_share(Some(neg)), &theme);
+            assert_eq!(
+                badge, "[ERR]",
+                "negative cert_status {neg:?} must render [ERR], got {badge}"
+            );
+            assert_eq!(style, theme.err());
+        }
+
+        for pos in ["ready", "Ready", "valid", "active", "cert ready"] {
+            let (badge, style) = share_status_badge(&sample_share(Some(pos)), &theme);
+            assert_eq!(
+                badge, "[TLS]",
+                "positive cert_status {pos:?} must render [TLS], got {badge}"
+            );
+            assert_eq!(style, theme.ok());
+        }
+
+        let (mint_badge, mint_style) = share_status_badge(&sample_share(Some("minting")), &theme);
+        assert_eq!(mint_badge, "[MNT]");
+        assert_eq!(mint_style, theme.warn());
     }
 }

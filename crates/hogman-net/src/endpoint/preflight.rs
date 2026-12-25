@@ -360,30 +360,86 @@ where
 }
 
 fn classify_tls_io_error(relay_host: &str, err: std::io::Error) -> PreflightError {
-    if let Some(rustls_err) = err
-        .get_ref()
-        .and_then(|e| e.downcast_ref::<rustls::Error>())
-        && matches!(
-            rustls_err,
-            rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer)
-        )
-    {
-        return PreflightError::TlsUnknownIssuer {
-            relay_host: relay_host.to_string(),
-            detail: rustls_err.to_string(),
+    use std::error::Error as StdError;
+
+    // Walk both `io::Error::get_ref()` and `StdError::source()` chains to find a typed
+    // `rustls::Error::InvalidCertificate(CertificateError::UnknownIssuer)` before any fallback
+    // (`RX-13`).
+    let mut current: Option<&(dyn StdError + 'static)> = Some(&err);
+    for _ in 0..16 {
+        let Some(node) = current else {
+            break;
         };
+        if let Some(rustls_err) = node.downcast_ref::<rustls::Error>() {
+            if matches!(
+                rustls_err,
+                rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer)
+            ) {
+                return PreflightError::TlsUnknownIssuer {
+                    relay_host: relay_host.to_string(),
+                    detail: rustls_err.to_string(),
+                };
+            }
+            return PreflightError::TlsHandshakeFailed {
+                relay_host: relay_host.to_string(),
+                detail: rustls_err.to_string(),
+            };
+        }
+        current = node
+            .downcast_ref::<std::io::Error>()
+            .and_then(|io_err| io_err.get_ref().map(|e| e as &(dyn StdError + 'static)))
+            .or_else(|| node.source());
     }
 
     let detail = err.to_string();
-    if detail.contains("UnknownIssuer") || detail.contains("unknown issuer") {
-        PreflightError::TlsUnknownIssuer {
-            relay_host: relay_host.to_string(),
-            detail,
+    PreflightError::TlsHandshakeFailed {
+        relay_host: relay_host.to_string(),
+        detail,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct WrapperErr(Box<dyn std::error::Error + Send + Sync>);
+
+    impl std::fmt::Display for WrapperErr {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "wrapped tls error: {}", self.0)
         }
-    } else {
-        PreflightError::TlsHandshakeFailed {
-            relay_host: relay_host.to_string(),
-            detail,
+    }
+
+    impl std::error::Error for WrapperErr {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(self.0.as_ref())
         }
+    }
+
+    #[test]
+    fn rx13_classify_tls_io_error_walks_typed_rustls_chain_and_ignores_prose() {
+        let nested = std::io::Error::other(WrapperErr(Box::new(
+            rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer),
+        )));
+        assert!(matches!(
+            classify_tls_io_error("relay.example", nested),
+            PreflightError::TlsUnknownIssuer { .. }
+        ));
+
+        let other_cert = std::io::Error::other(rustls::Error::InvalidCertificate(
+            rustls::CertificateError::Expired,
+        ));
+        assert!(matches!(
+            classify_tls_io_error("relay.example", other_cert),
+            PreflightError::TlsHandshakeFailed { .. }
+        ));
+
+        // Plain prose containing "UnknownIssuer" without a typed rustls::Error must NOT match.
+        let prose_only = std::io::Error::other("proxy note: UnknownIssuer / unknown issuer");
+        assert!(matches!(
+            classify_tls_io_error("relay.example", prose_only),
+            PreflightError::TlsHandshakeFailed { .. }
+        ));
     }
 }

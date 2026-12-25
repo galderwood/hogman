@@ -151,24 +151,34 @@ impl HttpProxyServer {
                 }
             };
 
+            let ws_timeout = self.upstream_ws_upgrade_timeout;
             let up_resp = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
                     conn_task.abort();
                     return hardened_text_response(StatusCode::FORBIDDEN, "access revoked\n");
                 }
-                res = sender.send_request(up_req) => res,
+                res = tokio::time::timeout(ws_timeout, sender.send_request(up_req)) => res,
             };
 
             let mut up_resp = match up_resp {
-                Ok(r) => r,
-                Err(err) => {
+                Ok(Ok(r)) => r,
+                Ok(Err(err)) => {
                     conn_task.abort();
                     warn!(%err, "upstream WebSocket upgrade request failed");
                     debug!(share = %route.fqdn, %err, "upstream WebSocket upgrade failure details");
                     return hardened_text_response(
                         StatusCode::BAD_GATEWAY,
                         "upstream upgrade failed\n",
+                    );
+                }
+                Err(_) => {
+                    conn_task.abort();
+                    warn!("upstream WebSocket upgrade request timed out");
+                    debug!(share = %route.fqdn, "upstream WebSocket upgrade request timed out");
+                    return hardened_text_response(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "upstream upgrade timed out\n",
                     );
                 }
             };
@@ -227,10 +237,17 @@ impl HttpProxyServer {
                             conn_task.abort();
                             return;
                         }
-                        res = async {
+                        res = tokio::time::timeout(ws_timeout, async {
                             let (c_res, u_res) = tokio::join!(client_upgrade, upstream_upgrade);
                             (c_res, u_res)
-                        } => res,
+                        }) => match res {
+                            Ok(pair) => pair,
+                            Err(_) => {
+                                warn!("WebSocket HTTP upgrade completion timed out");
+                                conn_task.abort();
+                                return;
+                            }
+                        },
                     };
 
                     let (Ok(c_up), Ok(u_up)) = upgrades else {
@@ -307,6 +324,7 @@ impl HttpProxyServer {
         let send_abort = send_task.abort_handle();
         session_guard.attach_abort_handle(send_abort.clone());
 
+        let response_header_timeout = self.upstream_response_header_timeout;
         let up_resp = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
@@ -314,17 +332,27 @@ impl HttpProxyServer {
                 conn_task.abort();
                 return hardened_text_response(StatusCode::FORBIDDEN, "access revoked\n");
             }
-            res = send_task => match res {
-                Ok(Ok(r)) => r,
-                Ok(Err(err)) => {
+            res = tokio::time::timeout(response_header_timeout, send_task) => match res {
+                Ok(Ok(Ok(r))) => r,
+                Ok(Ok(Err(err))) => {
                     conn_task.abort();
                     warn!(%err, "upstream request failed");
                     debug!(share = %route.fqdn, %err, "upstream request failure details");
                     return hardened_text_response(StatusCode::BAD_GATEWAY, "upstream error\n");
                 }
-                Err(_) => {
+                Ok(Err(_)) => {
                     conn_task.abort();
                     return hardened_text_response(StatusCode::FORBIDDEN, "request aborted\n");
+                }
+                Err(_) => {
+                    send_abort.abort();
+                    conn_task.abort();
+                    warn!("upstream HTTP response headers timed out");
+                    debug!(share = %route.fqdn, "upstream HTTP response headers timed out");
+                    return hardened_text_response(
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "upstream response timed out\n",
+                    );
                 }
             },
         };
@@ -400,12 +428,21 @@ impl HttpProxyServer {
                 self.config.dial_guard.check_unix_socket_path(path)?;
                 #[cfg(unix)]
                 {
-                    let unix = crate::sidecar::connect_verified_unix_socket(
-                        path,
-                        *access_mode,
-                        peer_cred_policy,
+                    let unix = tokio::time::timeout(
+                        self.config.upstream_dial_timeout,
+                        crate::sidecar::connect_verified_unix_socket(
+                            path,
+                            *access_mode,
+                            peer_cred_policy,
+                        ),
                     )
-                    .await?;
+                    .await
+                    .map_err(|_| {
+                        HostdError::Upstream(format!(
+                            "upstream Unix socket dial timed out for {}",
+                            path.display()
+                        ))
+                    })??;
                     Ok(Box::new(unix))
                 }
                 #[cfg(not(unix))]

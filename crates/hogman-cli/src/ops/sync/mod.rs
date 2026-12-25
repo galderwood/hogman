@@ -8,7 +8,6 @@ mod owner_ek;
 mod tests;
 
 use std::fmt;
-use std::path::PathBuf;
 
 use anyhow::bail;
 use serde::Serialize;
@@ -25,7 +24,6 @@ use crate::state::{
     ClientStore, KeychainStore, PenClientRecord, PendingNotice, validate_control_plane_url,
 };
 
-use apply::apply_pen_sync_result_with_hostd_init;
 use owner_ek::maybe_upgrade_legacy_owner_ek;
 
 pub use super::sync_reconstruct::{
@@ -34,7 +32,7 @@ pub use super::sync_reconstruct::{
     sync_authority_state_from_registry, sync_owner_log_or_local,
 };
 use super::{
-    load_device_hybrid_kem, load_master_seed_readonly, load_owner_secret_key, load_pen_gmk,
+    load_device_hybrid_kem_opt, load_master_seed_readonly, load_owner_secret_key_opt, load_pen_gmk,
     resolve_pen,
 };
 pub use apply::apply_pen_sync_result;
@@ -234,7 +232,7 @@ pub fn prepare_pen_sync(
             rec.device_pubkey.to_hex()
         );
     }
-    let kem_kp = load_device_hybrid_kem(keychain, rec.group_id).ok();
+    let kem_kp = load_device_hybrid_kem_opt(keychain, rec.group_id)?;
     let has_local_gmk = load_pen_gmk(keychain, rec.group_id)?.is_some();
     let proxy_url = crate::config::load_configured_proxy(store.root_dir(), allow_insecure_http)?;
 
@@ -247,51 +245,6 @@ pub fn prepare_pen_sync(
         kem_kp,
         has_local_gmk,
     })
-}
-
-/// Performs one full fail-closed sync of `pen_or_group_id` against `hogman-registry`, also
-/// returning the path of `<state_dir>/hostd.json` if it was freshly auto-initialized after
-/// server approval.
-pub async fn sync_pen_once_with_hostd_init(
-    store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
-    pen_or_group_id: &str,
-    registry_override: Option<Url>,
-    save_registry: bool,
-    allow_insecure_http: bool,
-) -> anyhow::Result<(SyncPenOutcome, Option<PathBuf>)> {
-    let prepared = prepare_pen_sync(
-        store,
-        keychain,
-        pen_or_group_id,
-        registry_override,
-        allow_insecure_http,
-    )?;
-    let group_id = prepared.rec.group_id;
-    let fetched = Box::pin(fetch_pen_sync_network_with_owner_fallback(
-        &prepared,
-        || load_owner_secret_key(keychain, group_id).ok(),
-    ))
-    .await?;
-    let (mut outcome, state_opt, auto_init) = apply_pen_sync_result_with_hostd_init(
-        store,
-        keychain,
-        &prepared,
-        fetched,
-        save_registry,
-        false,
-    )?;
-    if let Some(mut state) = state_opt {
-        Box::pin(maybe_upgrade_legacy_owner_ek(
-            store,
-            keychain,
-            &prepared,
-            &mut outcome,
-            &mut state,
-        ))
-        .await;
-    }
-    Ok((outcome, auto_init))
 }
 
 /// Performs one full fail-closed sync of `pen_or_group_id` against `hogman-registry`:
@@ -307,14 +260,40 @@ pub async fn sync_pen_once(
     save_registry: bool,
     allow_insecure_http: bool,
 ) -> anyhow::Result<SyncPenOutcome> {
-    let (outcome, _) = sync_pen_once_with_hostd_init(
+    let prepared = prepare_pen_sync(
         store,
         keychain,
         pen_or_group_id,
         registry_override,
-        save_registry,
         allow_insecure_http,
-    )
+    )?;
+    let group_id = prepared.rec.group_id;
+    let fetched = Box::pin(fetch_pen_sync_network_with_owner_fallback(
+        &prepared,
+        || match load_owner_secret_key_opt(keychain, group_id) {
+            Ok(sk) => sk,
+            Err(err) => {
+                warn!(
+                    group_id = %group_id.to_hex(),
+                    %err,
+                    "failed loading owner signing key for sync owner fallback"
+                );
+                None
+            }
+        },
+    ))
     .await?;
+    let (mut outcome, state_opt) =
+        apply_pen_sync_result(store, keychain, &prepared, fetched, save_registry, false)?;
+    if let Some(mut state) = state_opt {
+        Box::pin(maybe_upgrade_legacy_owner_ek(
+            store,
+            keychain,
+            &prepared,
+            &mut outcome,
+            &mut state,
+        ))
+        .await;
+    }
     Ok(outcome)
 }

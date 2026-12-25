@@ -57,6 +57,11 @@ fn restart_manual_command() -> &'static str {
     "hogman service restart"
 }
 
+fn sanitize_service_warning(raw: &str) -> String {
+    let redacted = crate::registry_client::redact_invite_tokens(raw);
+    super::terminal::sanitize_cli_display(&redacted)
+}
+
 fn format_byte_size(bytes: u64) -> String {
     const MIB: f64 = 1024.0 * 1024.0;
     const KIB: f64 = 1024.0;
@@ -299,9 +304,9 @@ fn restart_updated_services_with_env_and_timeout<R: CommandRunner + 'static>(
                     service: daemon_service_name.to_owned(),
                     restarted: false,
                     message: None,
-                    warning: Some(format!(
+                    warning: Some(sanitize_service_warning(&format!(
                         "could not inspect {daemon_service_name} service status after update ({err:#}); run `{manual_cmd}` manually if it is running."
-                    )),
+                    ))),
                 });
                 None
             }
@@ -322,9 +327,9 @@ fn restart_updated_services_with_env_and_timeout<R: CommandRunner + 'static>(
                     service: ServiceKind::Hostd.service_name().to_owned(),
                     restarted: false,
                     message: None,
-                    warning: Some(format!(
+                    warning: Some(sanitize_service_warning(&format!(
                         "could not inspect legacy hogman-hostd service status after update ({err:#}); run `hogman service install` or `{manual_cmd}` manually."
-                    )),
+                    ))),
                 });
                 None
             }
@@ -356,7 +361,7 @@ fn restart_updated_services_with_env_and_timeout<R: CommandRunner + 'static>(
                         service: ServiceKind::Hostd.service_name().to_owned(),
                         restarted: false,
                         message: None,
-                        warning: Some(warn_msg),
+                        warning: Some(sanitize_service_warning(&warn_msg)),
                     });
                 }
                 if ret.retired {
@@ -376,9 +381,9 @@ fn restart_updated_services_with_env_and_timeout<R: CommandRunner + 'static>(
                     service: ServiceKind::Hostd.service_name().to_owned(),
                     restarted: false,
                     message: None,
-                    warning: Some(format!(
+                    warning: Some(sanitize_service_warning(&format!(
                         "could not confirm legacy hogman-hostd stopped after update ({err:#}); refusing to remove legacy hogman-hostd binary or start {daemon_service_name} — stop hogman-hostd manually and run `{manual_cmd}`."
-                    )),
+                    ))),
                 });
             }
         }
@@ -404,9 +409,9 @@ fn restart_updated_services_with_env_and_timeout<R: CommandRunner + 'static>(
                     service: ServiceKind::Hostd.service_name().to_owned(),
                     restarted: false,
                     message: None,
-                    warning: Some(format!(
+                    warning: Some(sanitize_service_warning(&format!(
                         "could not remove stale legacy hogman-hostd binary after update ({err:#})."
-                    )),
+                    ))),
                 });
             }
         }
@@ -438,7 +443,6 @@ fn restart_updated_services_with_env_and_timeout<R: CommandRunner + 'static>(
                             &ServiceInstallRequest {
                                 kind: ServiceKind::Daemon,
                                 binary_path: bin_path,
-                                hostd_config: None,
                             },
                         )?;
                         if let ServiceInstallOutcome::Installed {
@@ -479,9 +483,9 @@ fn restart_updated_services_with_env_and_timeout<R: CommandRunner + 'static>(
                             service: daemon_service_name.to_owned(),
                             restarted: false,
                             message: None,
-                            warning: Some(format!(
+                            warning: Some(sanitize_service_warning(&format!(
                                 "installed unified {label} service{retired_hostd_note}{removed_binary_note} but could not confirm startup{extra}; run `hogman service start` manually."
-                            )),
+                            ))),
                         });
                     }
                     Ok(ServiceInstallOutcome::Skipped { reason, hint, .. }) => {
@@ -489,9 +493,9 @@ fn restart_updated_services_with_env_and_timeout<R: CommandRunner + 'static>(
                             service: daemon_service_name.to_owned(),
                             restarted: false,
                             message: None,
-                            warning: Some(format!(
+                            warning: Some(sanitize_service_warning(&format!(
                                 "skipped unified {daemon_service_name} service install ({reason}); {hint}"
-                            )),
+                            ))),
                         });
                     }
                     Err(err) => {
@@ -499,9 +503,9 @@ fn restart_updated_services_with_env_and_timeout<R: CommandRunner + 'static>(
                             service: daemon_service_name.to_owned(),
                             restarted: false,
                             message: None,
-                            warning: Some(format!(
+                            warning: Some(sanitize_service_warning(&format!(
                                 "could not migrate legacy hogman-hostd to unified {daemon_service_name} after update ({err:#}); run `hogman service install` manually."
-                            )),
+                            ))),
                         });
                     }
                 }
@@ -511,9 +515,9 @@ fn restart_updated_services_with_env_and_timeout<R: CommandRunner + 'static>(
                     service: daemon_service_name.to_owned(),
                     restarted: false,
                     message: None,
-                    warning: Some(format!(
+                    warning: Some(sanitize_service_warning(&format!(
                         "could not migrate legacy hogman-hostd to unified {daemon_service_name} after update ({err:#}); run `hogman service install` manually."
-                    )),
+                    ))),
                 });
             }
         }
@@ -554,9 +558,9 @@ fn restart_updated_services_with_env_and_timeout<R: CommandRunner + 'static>(
                     service: daemon_service_name.to_owned(),
                     restarted: false,
                     message: None,
-                    warning: Some(format!(
+                    warning: Some(sanitize_service_warning(&format!(
                         "could not confirm restart of {daemon_service_name} service after update ({err:#}); the service may be stopped — run `{manual_cmd}` manually."
-                    )),
+                    ))),
                 });
             }
         }
@@ -721,7 +725,7 @@ pub(super) async fn run_update(
                     println!("Restarted {} service.", r.service);
                 }
             } else if let Some(ref warn) = r.warning {
-                eprintln!("Warning: {warn}");
+                eprintln!("Warning: {}", sanitize_service_warning(warn));
             }
         }
     }
@@ -809,6 +813,10 @@ mod tests {
     }
 
     impl CommandRunner for FakeRunner {
+        fn bootout_poll_budget(&self) -> (Duration, Duration) {
+            (Duration::ZERO, Duration::ZERO)
+        }
+
         fn run(&self, program: &str, args: &[String]) -> std::io::Result<CmdOutput> {
             self.calls
                 .lock()
@@ -1683,5 +1691,19 @@ mod tests {
                 "symlink target must never be touched"
             );
         }
+    }
+
+    #[test]
+    fn sanitize_service_warning_scrubs_secrets_and_ansi_controls() {
+        let raw =
+            "restart failed \x1b[31mhoginv_secret77\x1b[0m hgd1.door.secret PIG-AB12-CD34\nnext";
+        let clean = sanitize_service_warning(raw);
+        assert!(clean.contains("[REDACTED_INVITE_TOKEN]"));
+        assert!(clean.contains("[REDACTED_DOOR_KEY]"));
+        assert!(clean.contains("[REDACTED_CLAIM_CODE]"));
+        assert!(!clean.contains("hoginv_secret77"));
+        assert!(!clean.contains("hgd1.door.secret"));
+        assert!(!clean.contains("PIG-AB12-CD34"));
+        assert!(!clean.contains('\x1b'));
     }
 }

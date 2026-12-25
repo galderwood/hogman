@@ -53,10 +53,7 @@ const MAX_INITIAL_BODY_CAPACITY: usize = 16 * 1024;
 
 /// Reads an HTTP response body in streaming chunks, failing closed immediately if
 /// `Content-Length` or the streamed byte total exceeds `max_bytes`.
-pub async fn read_bounded_body(
-    mut resp: reqwest::Response,
-    max_bytes: usize,
-) -> Result<Vec<u8>> {
+pub async fn read_bounded_body(mut resp: reqwest::Response, max_bytes: usize) -> Result<Vec<u8>> {
     if let Some(content_len) = resp.content_length()
         && content_len > max_bytes as u64
     {
@@ -101,6 +98,18 @@ pub(crate) async fn read_bounded_error_text(resp: reqwest::Response, max_bytes: 
         Ok(bytes) => String::from_utf8_lossy(&bytes).trim().to_owned(),
         Err(err) => format!("<error body rejected: {err}>"),
     }
+}
+
+/// Formats a `serde_json::Error` using only its error category and line/column
+/// position so raw JSON payload fragments (private keys, EAB HMAC secrets,
+/// account credentials) can never leak into error messages or logs.
+pub(crate) fn redact_serde_json_error(err: &serde_json::Error) -> String {
+    format!(
+        "JSON {:?} error at line {}, column {}",
+        err.classify(),
+        err.line(),
+        err.column()
+    )
 }
 
 /// Supported ACME certificate authorities in failover order.
@@ -150,10 +159,7 @@ pub enum AcmeError {
     DnsChallenge(String),
 
     #[error("certificate retry backoff active for {fqdn} until unix timestamp {retry_after_unix}")]
-    BackoffActive {
-        fqdn: String,
-        retry_after_unix: i64,
-    },
+    BackoffActive { fqdn: String, retry_after_unix: i64 },
 
     #[error("certificate storage error: {0}")]
     Storage(String),

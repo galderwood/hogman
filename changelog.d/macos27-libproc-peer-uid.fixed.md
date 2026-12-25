@@ -1,1 +1,0 @@
-- `hogman-cli`: verify macOS loopback TCP and UDP peer UIDs via bounded `libproc` inspection (`hogman-darwin-proc`) so blind proxy and game tunnels keep working on macOS 27 where `pcblist64` filters non-Apple callers. Note: on macOS 27, game clients whose UDP socket sets `SO_REUSEADDR`/`SO_REUSEPORT` fail closed.

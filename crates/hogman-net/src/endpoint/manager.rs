@@ -1,5 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 
 use dashmap::DashMap;
@@ -22,6 +23,9 @@ pub struct PenEndpointManager {
     /// Per-pen async serialization locks, pruned on guard drop strictly when no other
     /// caller holds or awaits the lock (`Arc::strong_count == 3` under `pen_locks`).
     pen_locks: StdMutex<HashMap<PenId, Arc<Mutex<()>>>>,
+    /// Monotonic shutdown fence set by [`Self::shutdown_all`] so no new pen endpoint can
+    /// ever bind after manager shutdown begins.
+    closed: AtomicBool,
 }
 
 struct PenLockGuard<'a> {
@@ -56,6 +60,7 @@ impl fmt::Debug for PenEndpointManager {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PenEndpointManager")
             .field("active_count", &self.active.len())
+            .field("closed", &self.closed.load(Ordering::Acquire))
             .finish()
     }
 }
@@ -119,6 +124,10 @@ impl PenEndpointManager {
         let pen_id = config.pen_id;
         let _pen_guard = self.acquire_pen_lock(pen_id).await;
 
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(NetError::Closed);
+        }
+
         if let Some(existing) = self.active.get(&pen_id)
             && !existing.endpoint().is_closed()
         {
@@ -129,6 +138,10 @@ impl PenEndpointManager {
         if let Some((entered, release)) = pause_before_bind {
             let _ = entered.send(());
             let _ = release.await;
+        }
+
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(NetError::Closed);
         }
 
         let active_ref = self.active.clone();
@@ -195,8 +208,9 @@ impl PenEndpointManager {
         }
     }
 
-    /// Gracefully closes all active and in-flight pen endpoints.
+    /// Gracefully closes all active and in-flight pen endpoints and fences off future activations.
     pub async fn shutdown_all(&self) {
+        self.closed.store(true, Ordering::SeqCst);
         let mut ids: BTreeSet<PenId> = self.active.iter().map(|e| *e.key()).collect();
         {
             let map = self.pen_locks.lock().expect("pen_locks mutex poisoned");

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant};
 
 use tokio::sync::Mutex;
-use tracing::debug;
+use tracing::{debug, warn};
 use url::Url;
 
 use hogman_dag::{AuthorityState, Ed25519PublicKey, GroupId};
@@ -117,28 +117,74 @@ impl Layer0RevocationVerifier {
         // Stage 1 (brief lock, zero network): snapshot local pins + keys.
         let prepared = {
             let _guard = self.store_lock.lock().await;
-            let Ok(store) = ClientStore::open(self.state_dir.clone()) else {
-                return RevocationAction::KeepRunning;
-            };
-            let Ok(keychain) = LocalFileKeychain::open(self.state_dir.join("keys")) else {
-                return RevocationAction::KeepRunning;
-            };
-            match ops::prepare_pen_sync(
-                &store,
-                &keychain,
-                &self.group_id.to_hex(),
-                None,
-                self.allow_insecure_http,
-            ) {
-                Ok(p) => p,
-                Err(_) => return RevocationAction::KeepRunning,
+            let state_dir = self.state_dir.clone();
+            let gid_hex = self.group_id.to_hex();
+            let allow_insecure_http = self.allow_insecure_http;
+            let opt = tokio::task::spawn_blocking(move || {
+                let store = match ClientStore::open(state_dir.clone()) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        warn!(
+                            group_id = %gid_hex,
+                            %err,
+                            "Layer0RevocationVerifier failed opening ClientStore in stage 1"
+                        );
+                        return None;
+                    }
+                };
+                let keychain = match LocalFileKeychain::open(state_dir.join("keys")) {
+                    Ok(kc) => kc,
+                    Err(err) => {
+                        warn!(
+                            group_id = %gid_hex,
+                            %err,
+                            "Layer0RevocationVerifier failed opening LocalFileKeychain in stage 1"
+                        );
+                        return None;
+                    }
+                };
+                match ops::prepare_pen_sync(&store, &keychain, &gid_hex, None, allow_insecure_http)
+                {
+                    Ok(p) => Some(p),
+                    Err(err) => {
+                        warn!(
+                            group_id = %gid_hex,
+                            %err,
+                            "Layer0RevocationVerifier failed preparing pen sync in stage 1"
+                        );
+                        None
+                    }
+                }
+            })
+            .await
+            .unwrap_or_else(|err| {
+                warn!(
+                    group_id = %self.group_id.to_hex(),
+                    %err,
+                    "Layer0RevocationVerifier stage 1 task panicked"
+                );
+                None
+            });
+            match opt {
+                Some(p) => p,
+                None => return RevocationAction::KeepRunning,
             }
         };
 
         // Stage 2 (NO lock): async HTTP fetch & cryptographic verification against hogman-registry.
         let fetched = match ops::fetch_pen_sync_network_with_owner_fallback(&prepared, || {
             let kc = LocalFileKeychain::open_readonly(self.state_dir.join("keys"));
-            ops::load_owner_secret_key(&kc, self.group_id).ok()
+            match ops::load_owner_secret_key_opt(&kc, self.group_id) {
+                Ok(sk) => sk,
+                Err(err) => {
+                    warn!(
+                        group_id = %self.group_id.to_hex(),
+                        %err,
+                        "Layer0RevocationVerifier failed loading owner signing key for sync fallback"
+                    );
+                    None
+                }
+            }
         })
         .await
         {
@@ -156,46 +202,68 @@ impl Layer0RevocationVerifier {
         // Stage 3 (brief lock, atomic persist + monotonic verification).
         let (confirmed, confirmed_self_revoked) = {
             let _guard = self.store_lock.lock().await;
-            let Ok(mut store) = ClientStore::open(self.state_dir.clone()) else {
-                return RevocationAction::KeepRunning;
-            };
-            let Ok(keychain) = LocalFileKeychain::open(self.state_dir.join("keys")) else {
-                return RevocationAction::KeepRunning;
-            };
-            let device_pubkey = prepared.rec.device_pubkey;
-            match ops::apply_pen_sync_result(
-                &mut store, &keychain, &prepared, fetched, false, false,
-            ) {
-                Ok((outcome, _)) => {
-                    ops::log_sync_pending_notices_warn(&outcome);
-                    if (outcome.revoked || outcome.frozen || outcome.pending_delete)
-                        && outcome.layer0_revocation_confirmed
-                    {
-                        let confirmed_any = confirm_revoked_or_frozen_in_store(
-                            &mut store,
-                            &self.group_id,
-                            &device_pubkey,
+            let state_dir = self.state_dir.clone();
+            let group_id = self.group_id;
+            tokio::task::spawn_blocking(move || {
+                let mut store = match ClientStore::open(state_dir.clone()) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        warn!(
+                            group_id = %group_id.to_hex(),
+                            %err,
+                            "Layer0RevocationVerifier failed opening ClientStore in stage 3"
                         );
-                        let self_revoked = outcome.revoked
-                            && confirm_self_revoked_in_store(
+                        return (false, false);
+                    }
+                };
+                let keychain = match LocalFileKeychain::open(state_dir.join("keys")) {
+                    Ok(kc) => kc,
+                    Err(err) => {
+                        warn!(
+                            group_id = %group_id.to_hex(),
+                            %err,
+                            "Layer0RevocationVerifier failed opening LocalFileKeychain in stage 3"
+                        );
+                        return (false, false);
+                    }
+                };
+                let device_pubkey = prepared.rec.device_pubkey;
+                match ops::apply_pen_sync_result(
+                    &mut store, &keychain, &prepared, fetched, false, false,
+                ) {
+                    Ok((outcome, _)) => {
+                        ops::log_sync_pending_notices_warn(&outcome);
+                        if (outcome.revoked || outcome.frozen || outcome.pending_delete)
+                            && outcome.layer0_revocation_confirmed
+                        {
+                            let confirmed_any = confirm_revoked_or_frozen_in_store(
                                 &mut store,
-                                &self.group_id,
+                                &group_id,
                                 &device_pubkey,
                             );
-                        (confirmed_any, self_revoked)
-                    } else {
+                            let self_revoked = outcome.revoked
+                                && confirm_self_revoked_in_store(
+                                    &mut store,
+                                    &group_id,
+                                    &device_pubkey,
+                                );
+                            (confirmed_any, self_revoked)
+                        } else {
+                            (false, false)
+                        }
+                    }
+                    Err(err) => {
+                        debug!(
+                            %err,
+                            group_id = %group_id.to_hex(),
+                            "Layer0RevocationVerifier apply failed; keeping endpoint running"
+                        );
                         (false, false)
                     }
                 }
-                Err(err) => {
-                    debug!(
-                        %err,
-                        group_id = %self.group_id.to_hex(),
-                        "Layer0RevocationVerifier apply failed; keeping endpoint running"
-                    );
-                    (false, false)
-                }
-            }
+            })
+            .await
+            .unwrap_or((false, false))
         };
 
         if confirmed {
@@ -205,9 +273,12 @@ impl Layer0RevocationVerifier {
                 // Do not call endpoint_mgr.deactivate_pen synchronously here because
                 // ManagedPenEndpoint's revocation monitor closes its own endpoint
                 // immediately upon receiving RevocationAction::ShutdownEndpoint.
-                // `teardown_pen(..., false, false)` bumps `pen_teardown_gen` and removes
-                // any live RunningPen without touching `reconcile_lock` (100% deadlock-free).
-                inner.teardown_pen(&self.group_id, false, false).await;
+                // `teardown_pen(..., false, false)` bumps `pen_teardown_gen`, removes
+                // any live RunningPen without touching `reconcile_lock` (100% deadlock-free),
+                // and defers `ep_ports` unregistration until the endpoint actually closes.
+                let (closed_ep, ep_ports) = inner
+                    .teardown_pen_deferring_endpoint_close(&self.group_id)
+                    .await;
                 if confirmed_self_revoked {
                     super::hosting::clear_pen_acme_certs_on_disk(
                         &inner.config.state_dir,
@@ -216,11 +287,29 @@ impl Layer0RevocationVerifier {
                     .await;
                 }
                 inner.publish_snapshots().await;
-                // Also deactivate any replacement endpoint asynchronously after this monitor
-                // yields in case `start_pen_runtime` raced revocation verification.
+                // Wait for the revoked endpoint to close and deactivate any raced replacement
+                // endpoint BEFORE unregistering its forbidden loopback/self ports.
                 let bg_inner = Arc::clone(&inner);
                 let bg_gid = self.group_id;
                 tokio::spawn(async move {
+                    struct DeferredPortsGuard {
+                        inner: Arc<DaemonInner>,
+                        ports: Vec<u16>,
+                    }
+                    impl Drop for DeferredPortsGuard {
+                        fn drop(&mut self) {
+                            for port in self.ports.drain(..) {
+                                self.inner.unregister_forbidden_port(port);
+                            }
+                        }
+                    }
+                    let _ports_guard = DeferredPortsGuard {
+                        inner: Arc::clone(&bg_inner),
+                        ports: ep_ports,
+                    };
+                    if let Some(ep) = closed_ep {
+                        ep.endpoint().closed().await;
+                    }
                     bg_inner.deactivate_endpoint_if_inactive(&bg_gid).await;
                 });
             } else if confirmed_self_revoked {

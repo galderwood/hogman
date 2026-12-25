@@ -6,8 +6,8 @@ use anyhow::{Context, bail};
 use super::{
     CmdOutput, CommandRunner, ServiceEnv, ServiceInstallOutcome, ServiceInstallRequest,
     ServiceKind, ServicePlatform, ServiceStatus, ServiceUninstallOutcome,
-    build_service_program_args, strip_windows_verbatim_prefix_str, validate_no_control_chars,
-    verify_executable_binary,
+    UNIFIED_HOSTD_SERVICE_ERROR, build_service_program_args, strip_windows_verbatim_prefix_str,
+    validate_no_control_chars, verify_executable_binary,
 };
 
 const SCHTASKS_PROGRAM: &str = "schtasks.exe";
@@ -33,9 +33,7 @@ pub fn format_schtasks_command(program_args: &[String]) -> anyhow::Result<String
         let arg = strip_windows_verbatim_prefix_str(raw_arg);
         validate_no_control_chars(&format!("schtasks arg[{idx}]"), &arg)?;
         if arg.contains('"') {
-            bail!(
-                "refusing double-quote character in Scheduled Task argument[{idx}] ({arg:?})"
-            );
+            bail!("refusing double-quote character in Scheduled Task argument[{idx}] ({arg:?})");
         }
         if arg.contains('%') {
             bail!(
@@ -118,6 +116,9 @@ pub(super) fn install(
     runner: &dyn CommandRunner,
     req: &ServiceInstallRequest,
 ) -> anyhow::Result<ServiceInstallOutcome> {
+    if req.kind == ServiceKind::Hostd {
+        bail!("{UNIFIED_HOSTD_SERVICE_ERROR}");
+    }
     let verified_bin = verify_executable_binary(&req.binary_path)?;
     let program_args = build_service_program_args(env, req, &verified_bin)?;
     let tr_cmd = format_schtasks_command(&program_args)?;
@@ -127,14 +128,7 @@ pub(super) fn install(
     let create = run_schtasks(
         runner,
         &[
-            "/Create",
-            "/F",
-            "/SC",
-            "ONLOGON",
-            "/TN",
-            task_name,
-            "/TR",
-            &tr_cmd,
+            "/Create", "/F", "/SC", "ONLOGON", "/TN", task_name, "/TR", &tr_cmd,
         ],
     )?;
     if !create.success {
@@ -198,6 +192,9 @@ pub(super) fn start(
     runner: &dyn CommandRunner,
     kind: ServiceKind,
 ) -> anyhow::Result<String> {
+    if kind == ServiceKind::Hostd {
+        bail!("{UNIFIED_HOSTD_SERVICE_ERROR}");
+    }
     let task_name = windows_task_name(kind);
     let out = run_schtasks(runner, &["/Run", "/TN", task_name])?;
     if !out.success {
@@ -230,6 +227,9 @@ pub(super) fn restart(
     runner: &dyn CommandRunner,
     kind: ServiceKind,
 ) -> anyhow::Result<String> {
+    if kind == ServiceKind::Hostd {
+        bail!("{UNIFIED_HOSTD_SERVICE_ERROR}");
+    }
     let task_name = windows_task_name(kind);
     let _ = run_schtasks(runner, &["/End", "/TN", task_name]);
     let out = run_schtasks(runner, &["/Run", "/TN", task_name])?;
@@ -254,8 +254,10 @@ pub(super) fn uninstall(
     let detail = if removed {
         format!("deleted Scheduled Task {task_name}")
     } else {
-        let stderr_lower = del.stderr.to_ascii_lowercase();
-        if stderr_lower.contains("cannot find") || stderr_lower.contains("does not exist") {
+        // Locale-independent absence check: query Task Scheduler exit status rather than relying
+        // on English-only stderr prose (`RX-07`).
+        let still_exists = run_schtasks(runner, &["/Query", "/TN", task_name])?.success;
+        if !still_exists {
             format!("already absent ({task_name})")
         } else {
             bail!(

@@ -23,6 +23,10 @@ use crate::{HostdError, Result};
 /// (8 MiB, matching `hogman-registry` `MAX_ENTRY_BODY_BYTES`). Oversized responses fail closed.
 pub(super) const MAX_REGISTRY_ENTRIES_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
+/// Per-request timeout enforced on unary registry HTTP calls (`/entries`, `/checkpoints`,
+/// `/revocation-ack`) so a stalled registry never wedges a shared SSE HTTP client.
+pub(super) const REGISTRY_UNARY_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Maximum number of paginated `/entries` pages fetched in a single sync (infinite-loop guard).
 pub(super) const MAX_REGISTRY_ENTRIES_PAGES: usize = 10_000;
 
@@ -141,17 +145,18 @@ pub(super) async fn fetch_entries_page_bounded(
         registry_url.as_str().trim_end_matches('/')
     );
     let req = attach_registry_auth_headers(
-        http_client.get(&url),
+        http_client
+            .get(&url)
+            .timeout(REGISTRY_UNARY_REQUEST_TIMEOUT),
         host_sk,
         authority,
         "GET",
         &path_and_query,
         &[],
-    );
-    let resp = req
-        .send()
-        .await
-        .map_err(|err| HostdError::Upstream(format!("{} /entries fetch failed: {err}", budget.label)))?;
+    )?;
+    let resp = req.send().await.map_err(|err| {
+        HostdError::Upstream(format!("{} /entries fetch failed: {err}", budget.label))
+    })?;
     if !resp.status().is_success() {
         return Err(HostdError::Upstream(format!(
             "{} /entries returned HTTP {}",
@@ -217,7 +222,9 @@ pub(super) fn decode_verified_inline_checkpoint_blob(
     bhex: &str,
 ) -> Result<CheckpointBlob> {
     let raw_blob = hex::decode(bhex).map_err(|err| {
-        HostdError::Protocol(format!("invalid checkpoint_blob_cbor_hex at seq {seq}: {err}"))
+        HostdError::Protocol(format!(
+            "invalid checkpoint_blob_cbor_hex at seq {seq}: {err}"
+        ))
     })?;
     let blob = CheckpointBlob::from_canonical_cbor(&raw_blob)?;
     let actual_hash = blob.blob_hash()?;
@@ -284,13 +291,16 @@ pub(super) async fn bootstrap_authority_log_from_registry_with_caps(
 
     let existing_pin = load_authority_pin_file(log_path)?;
     if let Some(ref pin) = existing_pin {
-        verify_pin_matches_genesis(pin, cfg.group_id, &expected_genesis_hash, &expected_pk_owner)?;
+        verify_pin_matches_genesis(
+            pin,
+            cfg.group_id,
+            &expected_genesis_hash,
+            &expected_pk_owner,
+        )?;
     }
-    let effective_min_owner_epoch = existing_pin
-        .as_ref()
-        .map_or(cfg.min_owner_epoch, |pin| {
-            cfg.min_owner_epoch.max(pin.min_owner_epoch)
-        });
+    let effective_min_owner_epoch = existing_pin.as_ref().map_or(cfg.min_owner_epoch, |pin| {
+        cfg.min_owner_epoch.max(pin.min_owner_epoch)
+    });
 
     let Some(mut watch_cfg) = cfg.registry_watch.clone() else {
         return Err(HostdError::Config(
@@ -354,10 +364,7 @@ pub(super) async fn bootstrap_authority_log_from_registry_with_caps(
         let max_page_seq = parsed.entries.last().map(|e| e.seq);
         for item in parsed.entries {
             let raw_entry = hex::decode(&item.entry_cbor_hex).map_err(|err| {
-                HostdError::Protocol(format!(
-                    "invalid entry_cbor_hex at seq {}: {err}",
-                    item.seq
-                ))
+                HostdError::Protocol(format!("invalid entry_cbor_hex at seq {}: {err}", item.seq))
             })?;
             let entry = SignedLogEntry::from_canonical_cbor(&raw_entry)?;
             entry.verify_signatures_strict()?;
@@ -503,7 +510,12 @@ pub async fn load_or_bootstrap_authority_state(
     let (expected_genesis_hash, expected_pk_owner) = cfg.pinned_genesis()?;
     let existing_pin = load_authority_pin_file(log_path)?;
     if let Some(ref pin) = existing_pin {
-        verify_pin_matches_genesis(pin, cfg.group_id, &expected_genesis_hash, &expected_pk_owner)?;
+        verify_pin_matches_genesis(
+            pin,
+            cfg.group_id,
+            &expected_genesis_hash,
+            &expected_pk_owner,
+        )?;
         cfg.min_owner_epoch = cfg.min_owner_epoch.max(pin.min_owner_epoch);
     }
 

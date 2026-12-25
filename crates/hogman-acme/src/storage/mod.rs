@@ -12,9 +12,7 @@
 //! │   └── <key>.lock             (0600)
 //! └── certs/
 //!     └── <fqdn>/
-//!         ├── cert.pem           (0600)
-//!         ├── key.pem            (0600)
-//!         └── meta.json          (0600)
+//!         └── bundle.json        (0600; atomic cert_pem + key_pem + meta)
 //! ```
 
 mod fs_helpers;
@@ -32,25 +30,66 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tracing::warn;
+use serde::{Deserialize, Serialize};
+use tracing::{debug, warn};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-use fs_helpers::{ensure_dir_0700, validate_storage_segment};
+use fs_helpers::{
+    MAX_ACCOUNT_FILE_BYTES, MAX_CERT_BUNDLE_BYTES, MAX_LEGACY_CERT_PEM_BYTES,
+    MAX_LEGACY_KEY_PEM_BYTES, MAX_LEGACY_META_BYTES, MAX_RETRY_STATE_BYTES, ensure_dir_0700,
+    read_private_file_0600, validate_storage_segment, zero_wipe_and_remove_file,
+};
+use lock::LockAttemptError;
 
 use crate::ns1::{ClockFn, system_unix_secs};
-use crate::{AcmeError, AcmeProvider, Result};
+use crate::{AcmeError, AcmeProvider, Result, redact_serde_json_error};
 
-pub(crate) use fs_helpers::{
-    MAX_CUSTOM_ROOT_PEM_BYTES, create_ephemeral_0600_file, read_bounded_regular_file,
-};
+pub(crate) use fs_helpers::{MAX_CUSTOM_ROOT_PEM_BYTES, read_bounded_regular_file};
 pub use fs_helpers::{
     atomic_write_file, check_ephemeral_storage, detect_ephemeral_from_mountinfo,
     detect_ephemeral_from_proc_mounts,
 };
+#[cfg(unix)]
+pub use fs_helpers::{current_effective_uid, unix_o_directory, unix_o_nofollow, unix_o_nonblock};
 pub use lock::{LockMode, STALE_LOCK_TIMEOUT, StorageLockGuard, is_lock_unsupported};
 pub use types::{
     CertMetadata, DEFAULT_RETRY_BACKOFF_SECS, RetryEntry, RetryStateFile, StoragePersistenceStatus,
     StoredAccount, StoredCertificate,
 };
+
+/// Bounded lock acquisition timeout for short-lived critical sections (`retry.json`
+/// updates and direct `save_cert` / `save_cert_metadata` writes).
+const SHORT_LOCK_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Result of reading `retry.json` via [`AcmeStorage::load_retry_state_checked`].
+pub(crate) enum RetryStateLoad {
+    Loaded(RetryStateFile),
+    CorruptJson(String),
+}
+
+/// Private on-disk schema for `certs/<fqdn>/bundle.json`.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CertBundleFile {
+    cert_pem: String,
+    key_pem: String,
+    meta: CertMetadata,
+}
+
+impl Drop for CertBundleFile {
+    fn drop(&mut self) {
+        self.key_pem.zeroize();
+    }
+}
+
+impl ZeroizeOnDrop for CertBundleFile {}
+
+#[derive(Serialize)]
+struct CertBundleFileRef<'a> {
+    cert_pem: &'a str,
+    key_pem: &'a str,
+    meta: &'a CertMetadata,
+}
 
 /// Atomic filesystem storage for ACME accounts, leaf certificates, metadata,
 /// retry backoff state, and cross-process locks.
@@ -150,58 +189,148 @@ impl AcmeStorage {
         Ok(self.root_dir.join("certs").join(fqdn))
     }
 
-    /// Loads `account-{le,gts}.json` if present.
+    /// Path to `certs/<fqdn>/bundle.json`.
+    pub fn cert_bundle_path(&self, fqdn: &str) -> Result<PathBuf> {
+        Ok(self.cert_dir(fqdn)?.join("bundle.json"))
+    }
+
+    /// Loads `account-{le,gts}.json` if present via strict `O_NOFOLLOW | O_NONBLOCK`
+    /// private-file validation.
     pub fn load_account(&self, provider: AcmeProvider) -> Result<Option<StoredAccount>> {
         let path = self.account_path(provider);
-        match fs::read(&path) {
-            Ok(bytes) => {
-                let acct: StoredAccount = serde_json::from_slice(&bytes).map_err(|e| {
-                    AcmeError::Storage(format!("corrupt account file {}: {e}", path.display()))
-                })?;
-                Ok(Some(acct))
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(AcmeError::Io(e)),
-        }
+        let Some(raw) = read_private_file_0600(&path, MAX_ACCOUNT_FILE_BYTES)? else {
+            return Ok(None);
+        };
+        let bytes = Zeroizing::new(raw);
+        let acct: StoredAccount = serde_json::from_slice(&bytes).map_err(|e| {
+            AcmeError::Storage(format!(
+                "corrupt account file {}: {}",
+                path.display(),
+                redact_serde_json_error(&e)
+            ))
+        })?;
+        Ok(Some(acct))
     }
 
     /// Atomically persists `account-{le,gts}.json` (`0600` on Unix).
     pub fn save_account(&self, account: &StoredAccount) -> Result<()> {
         let path = self.account_path(account.provider);
-        let bytes = serde_json::to_vec_pretty(account)
-            .map_err(|e| AcmeError::Storage(format!("failed to encode account JSON: {e}")))?;
+        let bytes = Zeroizing::new(serde_json::to_vec_pretty(account).map_err(|e| {
+            AcmeError::Storage(format!(
+                "failed to encode account JSON: {}",
+                redact_serde_json_error(&e)
+            ))
+        })?);
         atomic_write_file(&path, &bytes)
     }
 
-    /// Loads `certs/<fqdn>/{cert.pem, key.pem, meta.json}` if all three exist.
+    /// Loads the stored certificate for `fqdn`.
+    ///
+    /// Prefers the single atomic `certs/<fqdn>/bundle.json` file. If `bundle.json` is
+    /// absent and legacy `cert.pem` + `key.pem` + `meta.json` exist on disk (e.g. from a
+    /// pre-upgrade deployment), reads all three through the strict `0600` private-file
+    /// reader and validates that the certificate and private key match before returning
+    /// them (treating torn/mismatched legacy files as a cache miss).
     pub fn load_cert(&self, fqdn: &str) -> Result<Option<StoredCertificate>> {
+        self.load_cert_inner(fqdn, false)
+    }
+
+    /// Loads the stored certificate for `CertManager`, treating corrupted `bundle.json`
+    /// JSON syntax as a warning + cache miss so background renewal self-heals, while
+    /// still failing closed on symlink, ownership, permission, or I/O violations.
+    pub(crate) fn load_cert_for_manager(&self, fqdn: &str) -> Result<Option<StoredCertificate>> {
+        self.load_cert_inner(fqdn, true)
+    }
+
+    fn load_cert_inner(
+        &self,
+        fqdn: &str,
+        treat_corrupt_json_as_miss: bool,
+    ) -> Result<Option<StoredCertificate>> {
         let dir = self.cert_dir(fqdn)?;
+        let bundle_path = dir.join("bundle.json");
+        if let Some(raw) = read_private_file_0600(&bundle_path, MAX_CERT_BUNDLE_BYTES)? {
+            let bytes = Zeroizing::new(raw);
+            let mut bundle: CertBundleFile = match serde_json::from_slice(&bytes) {
+                Ok(b) => b,
+                Err(e) => {
+                    let msg = format!(
+                        "corrupt certificate bundle {}: {}",
+                        bundle_path.display(),
+                        redact_serde_json_error(&e)
+                    );
+                    if treat_corrupt_json_as_miss {
+                        warn!(fqdn = %fqdn, error = %msg, "ignoring corrupt cached certificate bundle; treating as cache miss");
+                        return Ok(None);
+                    }
+                    return Err(AcmeError::Storage(msg));
+                }
+            };
+            let cert_pem = std::mem::take(&mut bundle.cert_pem);
+            let key_pem = std::mem::take(&mut bundle.key_pem);
+            let meta = bundle.meta.clone();
+            return Ok(Some(StoredCertificate {
+                cert_pem,
+                key_pem,
+                meta,
+            }));
+        }
+
+        // Legacy 3-file compatibility read for live pre-upgrade caches on disk.
+        let meta_path = dir.join("meta.json");
         let cert_path = dir.join("cert.pem");
         let key_path = dir.join("key.pem");
-        let meta_path = dir.join("meta.json");
 
-        let meta_bytes = match fs::read(&meta_path) {
-            Ok(b) => b,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(AcmeError::Io(e)),
+        let Some(meta_bytes) = read_private_file_0600(&meta_path, MAX_LEGACY_META_BYTES)? else {
+            return Ok(None);
         };
-        let cert_pem = match fs::read_to_string(&cert_path) {
-            Ok(s) => s,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(AcmeError::Io(e)),
+        let Some(cert_bytes) = read_private_file_0600(&cert_path, MAX_LEGACY_CERT_PEM_BYTES)?
+        else {
+            return Ok(None);
         };
-        let key_pem = match fs::read_to_string(&key_path) {
-            Ok(s) => s,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(AcmeError::Io(e)),
+        let Some(key_raw) = read_private_file_0600(&key_path, MAX_LEGACY_KEY_PEM_BYTES)? else {
+            return Ok(None);
         };
+        let key_bytes = Zeroizing::new(key_raw);
 
-        let meta: CertMetadata = serde_json::from_slice(&meta_bytes).map_err(|e| {
+        let meta: CertMetadata = match serde_json::from_slice(&meta_bytes) {
+            Ok(m) => m,
+            Err(e) => {
+                let msg = format!(
+                    "corrupt legacy metadata file {}: {}",
+                    meta_path.display(),
+                    redact_serde_json_error(&e)
+                );
+                if treat_corrupt_json_as_miss {
+                    warn!(fqdn = %fqdn, error = %msg, "ignoring corrupt legacy certificate metadata; treating as cache miss");
+                    return Ok(None);
+                }
+                return Err(AcmeError::Storage(msg));
+            }
+        };
+        let cert_pem = String::from_utf8(cert_bytes).map_err(|_| {
             AcmeError::Storage(format!(
-                "corrupt metadata file {}: {e}",
-                meta_path.display()
+                "legacy cert file {} is not valid UTF-8",
+                cert_path.display()
             ))
         })?;
+        let key_pem = String::from_utf8(key_bytes.to_vec()).map_err(|_| {
+            AcmeError::Storage(format!(
+                "legacy key file {} is not valid UTF-8",
+                key_path.display()
+            ))
+        })?;
+
+        // Validate that the legacy 3-file cert and private key actually match before
+        // serving them; torn crashes between key.pem and cert.pem become a safe miss.
+        if let Err(err) = crate::build_certified_key(&cert_pem, &key_pem) {
+            warn!(
+                fqdn = %fqdn,
+                error = %err,
+                "legacy 3-file cached certificate failed key/cert validation; treating as cache miss"
+            );
+            return Ok(None);
+        }
 
         Ok(Some(StoredCertificate {
             cert_pem,
@@ -210,40 +339,119 @@ impl AcmeStorage {
         }))
     }
 
-    /// Atomically persists `certs/<fqdn>/{cert.pem, key.pem, meta.json}` (`0600` on Unix).
+    /// Atomically persists `(cert_pem, key_pem, meta)` as a single `0600`
+    /// `certs/<fqdn>/bundle.json` file under the per-FQDN lock, then removes any stale
+    /// legacy `key.pem`/`cert.pem`/`meta.json` files after `bundle.json` is durable.
     pub fn save_cert(&self, cert: &StoredCertificate) -> Result<()> {
+        let _lock = self.lock_with_timeout(&cert.meta.fqdn, SHORT_LOCK_TIMEOUT)?;
+        self.save_cert_locked(cert)
+    }
+
+    /// Atomically persists `certs/<fqdn>/bundle.json` when the caller already holds the
+    /// matching per-FQDN [`StorageLockGuard`].
+    pub(crate) fn save_cert_with_lock(
+        &self,
+        cert: &StoredCertificate,
+        lock: &StorageLockGuard,
+    ) -> Result<()> {
+        if lock.key() != cert.meta.fqdn {
+            return Err(AcmeError::Storage(format!(
+                "lock key {:?} does not match certificate FQDN {:?}",
+                lock.key(),
+                cert.meta.fqdn
+            )));
+        }
+        self.save_cert_locked(cert)
+    }
+
+    fn save_cert_locked(&self, cert: &StoredCertificate) -> Result<()> {
+        ensure_dir_0700(&self.root_dir.join("certs"))?;
         let dir = self.cert_dir(&cert.meta.fqdn)?;
         ensure_dir_0700(&dir)?;
 
-        let meta_bytes = serde_json::to_vec_pretty(&cert.meta)
-            .map_err(|e| AcmeError::Storage(format!("failed to encode cert metadata JSON: {e}")))?;
+        let payload = CertBundleFileRef {
+            cert_pem: &cert.cert_pem,
+            key_pem: &cert.key_pem,
+            meta: &cert.meta,
+        };
+        let bundle_bytes = Zeroizing::new(serde_json::to_vec_pretty(&payload).map_err(|e| {
+            AcmeError::Storage(format!(
+                "failed to encode cert bundle JSON: {}",
+                redact_serde_json_error(&e)
+            ))
+        })?);
 
-        // Write key and cert before meta.json so partial crashes never advertise
-        // metadata pointing to missing key/cert material.
-        atomic_write_file(&dir.join("key.pem"), cert.key_pem.as_bytes())?;
-        atomic_write_file(&dir.join("cert.pem"), cert.cert_pem.as_bytes())?;
-        atomic_write_file(&dir.join("meta.json"), &meta_bytes)?;
+        atomic_write_file(&dir.join("bundle.json"), &bundle_bytes)?;
+
+        // Clean up any stale legacy 3-file cache artifacts AFTER bundle.json is durable.
+        let legacy_key = dir.join("key.pem");
+        if fs::symlink_metadata(&legacy_key).is_ok() {
+            zero_wipe_and_remove_file(&legacy_key);
+        }
+        let _ = fs::remove_file(dir.join("cert.pem"));
+        let _ = fs::remove_file(dir.join("meta.json"));
         Ok(())
     }
 
-    /// Atomically updates only `certs/<fqdn>/meta.json` (e.g. after an ARI check).
+    /// Atomically updates certificate metadata inside `certs/<fqdn>/bundle.json` under the
+    /// per-FQDN lock so `cert_pem`, `key_pem`, and `meta` can never tear.
     pub fn save_cert_metadata(&self, meta: &CertMetadata) -> Result<()> {
-        let dir = self.cert_dir(&meta.fqdn)?;
-        ensure_dir_0700(&dir)?;
-        let meta_bytes = serde_json::to_vec_pretty(meta)
-            .map_err(|e| AcmeError::Storage(format!("failed to encode cert metadata JSON: {e}")))?;
-        atomic_write_file(&dir.join("meta.json"), &meta_bytes)
+        let _lock = self.lock_with_timeout(&meta.fqdn, SHORT_LOCK_TIMEOUT)?;
+        self.save_cert_metadata_locked(meta)
     }
 
-    /// Loads `retry.json` (returns empty state if absent).
+    /// Atomically updates certificate metadata inside `certs/<fqdn>/bundle.json` when the
+    /// caller already holds the matching per-FQDN [`StorageLockGuard`].
+    pub(crate) fn save_cert_metadata_with_lock(
+        &self,
+        meta: &CertMetadata,
+        lock: &StorageLockGuard,
+    ) -> Result<()> {
+        if lock.key() != meta.fqdn {
+            return Err(AcmeError::Storage(format!(
+                "lock key {:?} does not match certificate metadata FQDN {:?}",
+                lock.key(),
+                meta.fqdn
+            )));
+        }
+        self.save_cert_metadata_locked(meta)
+    }
+
+    fn save_cert_metadata_locked(&self, meta: &CertMetadata) -> Result<()> {
+        let Some(mut existing) = self.load_cert(&meta.fqdn)? else {
+            return Err(AcmeError::Storage(format!(
+                "cannot update metadata for missing certificate bundle {:?}",
+                meta.fqdn
+            )));
+        };
+        existing.meta = meta.clone();
+        self.save_cert_locked(&existing)
+    }
+
+    /// Loads `retry.json` (returns empty state if absent) via strict private-file validation.
     pub fn load_retry_state(&self) -> Result<RetryStateFile> {
+        match self.load_retry_state_checked()? {
+            RetryStateLoad::Loaded(state) => Ok(state),
+            RetryStateLoad::CorruptJson(msg) => Err(AcmeError::Storage(msg)),
+        }
+    }
+
+    /// Loads `retry.json`, propagating all filesystem/symlink/permission/size errors via `Err`
+    /// while distinguishing a syntactically corrupt JSON file (`RetryStateLoad::CorruptJson`)
+    /// so callers can fail closed on security errors without wedging forever on corrupt JSON
+    /// (`SE-09`).
+    pub(crate) fn load_retry_state_checked(&self) -> Result<RetryStateLoad> {
         let path = self.retry_path();
-        match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
-                AcmeError::Storage(format!("corrupt retry state {}: {e}", path.display()))
-            }),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(RetryStateFile::default()),
-            Err(e) => Err(AcmeError::Io(e)),
+        let Some(bytes) = read_private_file_0600(&path, MAX_RETRY_STATE_BYTES)? else {
+            return Ok(RetryStateLoad::Loaded(RetryStateFile::default()));
+        };
+        match serde_json::from_slice(&bytes) {
+            Ok(state) => Ok(RetryStateLoad::Loaded(state)),
+            Err(e) => Ok(RetryStateLoad::CorruptJson(format!(
+                "corrupt retry state {}: {}",
+                path.display(),
+                redact_serde_json_error(&e)
+            ))),
         }
     }
 
@@ -274,8 +482,14 @@ impl AcmeStorage {
         retry_after_secs: Option<u64>,
         rate_limit_scope: Option<&str>,
     ) -> Result<RetryEntry> {
-        let _lock = self.try_lock("retry-state")?;
-        let mut state = self.load_retry_state().unwrap_or_default();
+        let _lock = self.lock_with_timeout("retry-state", SHORT_LOCK_TIMEOUT)?;
+        let mut state = match self.load_retry_state() {
+            Ok(s) => s,
+            Err(err) => {
+                warn!(error = %err, "failed to load existing retry.json before recording failure; resetting retry state");
+                RetryStateFile::default()
+            }
+        };
         let prev_failures = state.entries.get(fqdn).map_or(0, |e| e.failures);
         let failures = prev_failures.saturating_add(1);
         let idx = usize::try_from(failures.saturating_sub(1))
@@ -297,8 +511,14 @@ impl AcmeStorage {
 
     /// Clears retry backoff state for `fqdn` after a successful issuance/renewal.
     pub fn clear_retry(&self, fqdn: &str) -> Result<()> {
-        let _lock = self.try_lock("retry-state")?;
-        let mut state = self.load_retry_state().unwrap_or_default();
+        let _lock = self.lock_with_timeout("retry-state", SHORT_LOCK_TIMEOUT)?;
+        let mut state = match self.load_retry_state() {
+            Ok(s) => s,
+            Err(err) => {
+                warn!(error = %err, "failed to load existing retry.json before clearing retry entry");
+                return Ok(());
+            }
+        };
         if state.entries.remove(fqdn).is_some() {
             self.save_retry_state(&state)?;
         }
@@ -308,6 +528,10 @@ impl AcmeStorage {
     /// Removes stored certificates, keys, metadata, and retry entries for any share FQDN
     /// not present in `active_fqdns`. Shared ACME accounts (`account-{le,gts}.json`) are
     /// never touched.
+    ///
+    /// Skips any FQDN whose per-FQDN lock is actively held (e.g. by in-flight issuance)
+    /// and zero-wipes private key material (`bundle.json` / `key.pem`) before removing the
+    /// directory.
     ///
     /// Returns the sorted list of garbage-collected FQDNs.
     pub fn gc_deleted_shares(&self, active_fqdns: &HashSet<String>) -> Result<Vec<String>> {
@@ -325,6 +549,7 @@ impl AcmeStorage {
         }
 
         let mut removed = Vec::new();
+        let mut skipped_locked = HashSet::new();
         for entry in fs::read_dir(&certs_root)? {
             let entry = entry?;
             let file_name = entry.file_name();
@@ -336,28 +561,82 @@ impl AcmeStorage {
             }
             let entry_path = entry.path();
             let entry_meta = fs::symlink_metadata(&entry_path)?;
+            let _fqdn_lock = match self.try_lock_inner(name) {
+                Ok(guard) => guard,
+                Err(LockAttemptError::Contended(_)) => {
+                    debug!(
+                        fqdn = %name,
+                        "skipping GC of certificate directory because FQDN lock is actively held"
+                    );
+                    skipped_locked.insert(name.to_owned());
+                    continue;
+                }
+                Err(LockAttemptError::Fatal(err)) => {
+                    warn!(
+                        fqdn = %name,
+                        error = %err,
+                        "skipping GC of certificate directory due to lock error"
+                    );
+                    continue;
+                }
+            };
+
             if entry_meta.file_type().is_symlink() {
                 fs::remove_file(&entry_path)?;
                 removed.push(name.to_owned());
             } else if entry_meta.is_dir() {
+                zero_wipe_private_files_in_dir(&entry_path);
                 fs::remove_dir_all(&entry_path)?;
                 removed.push(name.to_owned());
             }
         }
         removed.sort();
 
-        // Also prune stale entries from retry.json.
-        if let Ok(_lock) = self.try_lock("retry-state") {
-            let mut retry_state = self.load_retry_state().unwrap_or_default();
-            let before = retry_state.entries.len();
-            retry_state
-                .entries
-                .retain(|fqdn, _| active_fqdns.contains(fqdn));
-            if retry_state.entries.len() != before {
-                self.save_retry_state(&retry_state)?;
+        // Also prune stale entries from retry.json using bounded retry locking.
+        match self.lock_with_timeout("retry-state", SHORT_LOCK_TIMEOUT) {
+            Ok(_lock) => {
+                let mut retry_state = match self.load_retry_state() {
+                    Ok(s) => s,
+                    Err(err) => {
+                        warn!(error = %err, "failed to load retry.json during GC; skipping prune");
+                        return Ok(removed);
+                    }
+                };
+                let before = retry_state.entries.len();
+                retry_state
+                    .entries
+                    .retain(|fqdn, _| active_fqdns.contains(fqdn) || skipped_locked.contains(fqdn));
+                if retry_state.entries.len() != before {
+                    self.save_retry_state(&retry_state)?;
+                }
+            }
+            Err(err) => {
+                warn!(
+                    error = %err,
+                    "failed to acquire retry-state lock during GC; skipping retry.json prune"
+                );
             }
         }
 
         Ok(removed)
+    }
+}
+
+fn zero_wipe_private_files_in_dir(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str == "bundle.json"
+            || name_str == "key.pem"
+            || name_str.starts_with(".bundle.json.tmp-")
+            || name_str.starts_with(".key.pem.tmp-")
+        {
+            zero_wipe_and_remove_file(&entry.path());
+        }
     }
 }

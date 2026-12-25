@@ -219,11 +219,7 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
     if !is_doctor && let Some(notice) = config.format_non_default_endpoint_notice() {
         eprintln!("{}", style::dim(&notice, style::stderr_color(cli.json)));
     }
-    let default_sock = config
-        .socket
-        .as_deref()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| state_dir.join("daemon.sock"));
+    let default_sock = config.resolved_daemon_socket_path(&state_dir);
     let ctx = CliContext {
         state_dir,
         using_default_state_dir,

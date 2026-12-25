@@ -1,5 +1,7 @@
 use crate::browser_setup::inspect_browser_setup;
+use crate::cli::sanitize_cli_display;
 use crate::service::{ServiceKind, service_status};
+use crate::state::{ClientStore, PenLifecycleStatus};
 
 use super::network::{check_config_and_proxy, check_relays};
 use super::probes::PrivateRelayObservation;
@@ -32,9 +34,10 @@ pub async fn run_doctor(config: &DoctorConfig) -> DoctorReport {
     check_private_relay(config, &mut checks).await;
 
     // 4. Local client state, quarantine/equivocation, CertGrant expiry (<= 14d),
-    //    `cert_status.json` health (5), and stale staged recovery keys inspection.
+    //    `cert_status.json` health (5), stale staged recovery keys, and orphaned share pins.
     if let Some(state_dir) = &config.state_dir {
         check_client_state(state_dir, &mut checks);
+        check_orphaned_share_pins(state_dir, &mut checks);
     }
 
     // 6. Per-user background service status check (`hogman service`).
@@ -48,6 +51,75 @@ pub async fn run_doctor(config: &DoctorConfig) -> DoctorReport {
     }
 
     DoctorReport { checks }
+}
+
+fn check_orphaned_share_pins(state_dir: &std::path::Path, checks: &mut Vec<DoctorCheck>) {
+    let Ok(store) = ClientStore::open_readonly(state_dir.to_path_buf()) else {
+        // `check_client_state` already emits a `Fail` check when `client_state.json` cannot load.
+        return;
+    };
+
+    let mut active_pens: Vec<_> = store
+        .list_pens()
+        .into_iter()
+        .filter(|pen| matches!(pen.status, PenLifecycleStatus::Active))
+        .collect();
+    active_pens.sort_by(|a, b| {
+        a.pen_slug
+            .cmp(&b.pen_slug)
+            .then_with(|| a.group_id.cmp(&b.group_id))
+    });
+
+    let mut per_pen_details = Vec::new();
+    let mut remediation_cmds = Vec::new();
+    for pen in active_pens {
+        if pen.orphaned_share_slugs.is_empty() {
+            continue;
+        }
+        let safe_pen = sanitize_cli_display(&pen.pen_slug);
+        let safe_slugs: Vec<String> = pen
+            .orphaned_share_slugs
+            .iter()
+            .map(|s| sanitize_cli_display(s))
+            .collect();
+        per_pen_details.push(format!("{safe_pen}: {}", safe_slugs.join(", ")));
+        for slug in safe_slugs {
+            remediation_cmds.push(format!(
+                "`hogman share assign {slug} --device <host> --pen {safe_pen}`"
+            ));
+        }
+    }
+
+    if per_pen_details.is_empty() {
+        checks.push(DoctorCheck {
+            name: "orphaned_share_pins".to_string(),
+            status: CheckStatus::Pass,
+            detail: "no orphaned share pins across active pens".to_string(),
+            remediation: None,
+        });
+    } else {
+        const MAX_SHOWN_CMDS: usize = 8;
+        let cmd_summary = if remediation_cmds.len() <= MAX_SHOWN_CMDS {
+            remediation_cmds.join(", ")
+        } else {
+            format!(
+                "{}, ... ({} more)",
+                remediation_cmds[..MAX_SHOWN_CMDS].join(", "),
+                remediation_cmds.len() - MAX_SHOWN_CMDS
+            )
+        };
+        checks.push(DoctorCheck {
+            name: "orphaned_share_pins".to_string(),
+            status: CheckStatus::Warn,
+            detail: format!(
+                "orphaned share slug(s) whose pinned host is no longer active (blocked from takeover until Owner reassigns): {}",
+                per_pen_details.join("; ")
+            ),
+            remediation: Some(format!(
+                "Reassign from the pen Owner device: {cmd_summary}."
+            )),
+        });
+    }
 }
 
 fn check_daemon_socket(sock_path: &std::path::Path, checks: &mut Vec<DoctorCheck>) {
@@ -76,12 +148,23 @@ fn check_daemon_socket(sock_path: &std::path::Path, checks: &mut Vec<DoctorCheck
     }
     #[cfg(not(unix))]
     {
-        checks.push(DoctorCheck {
-            name: "daemon_socket".to_string(),
-            status: CheckStatus::Pass,
-            detail: format!("configured local IPC path {}", sock_path.display()),
-            remediation: None,
-        });
+        checks.push(non_unix_daemon_socket_check(sock_path));
+    }
+}
+
+#[cfg(any(not(unix), test))]
+pub(super) fn non_unix_daemon_socket_check(sock_path: &std::path::Path) -> DoctorCheck {
+    DoctorCheck {
+        name: "daemon_socket".to_string(),
+        status: CheckStatus::Warn,
+        detail: format!(
+            "Windows local daemon IPC is not yet implemented (configured path: {})",
+            sock_path.display()
+        ),
+        remediation: Some(
+            "Windows local daemon IPC is not yet implemented; verify the daemon directly with `hogman status` or `hogman service status`."
+                .to_string(),
+        ),
     }
 }
 

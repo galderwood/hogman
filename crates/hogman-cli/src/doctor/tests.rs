@@ -9,8 +9,9 @@ use crate::state::{ClientStore, PenLifecycleStatus};
 
 use super::network::check_ambient_env_proxy;
 use super::{
-    CheckStatus, DoctorConfig, PrivateRelayObservation, PrivateRelayProbe,
-    collect_active_pen_relays, parse_macos_private_relay_output, run_doctor,
+    CheckStatus, DoctorConfig, PrivateRelayObservation, PrivateRelayProbe, ProbeOutput,
+    collect_active_pen_relays, parse_macos_private_relay_output,
+    parse_macos_private_relay_probe_outputs, run_doctor,
 };
 
 #[derive(Debug)]
@@ -37,6 +38,62 @@ fn parses_macos_icloud_private_relay_indicators() {
     let inactive =
         parse_macos_private_relay_output("{\n  PrivacyProxyEnabled = 0;\n}", "<dictionary> {}");
     assert_eq!(inactive, PrivateRelayObservation::Inactive);
+
+    // RX-14: Cached disabled `mask.icloud.com` dicts in NSP plist/JSON must NOT false-positive.
+    let cached_plist = parse_macos_private_relay_output(
+        "{\n  PrivacyProxyEnabled = 0;\n  CachedEndpoints = (\"mask.icloud.com\", \"mask-h2.icloud.com\");\n}",
+        "<dictionary> {}",
+    );
+    assert_eq!(cached_plist, PrivateRelayObservation::Inactive);
+
+    let cached_json = parse_macos_private_relay_probe_outputs(
+        &ProbeOutput::Complete(
+            r#"{"PrivacyProxyEnabled": false, "UserEnabled": 0, "Cached": {"Host": "mask.icloud.com"}}"#
+                .to_owned(),
+        ),
+        &ProbeOutput::Complete("<dictionary> {}".to_owned()),
+    );
+    assert_eq!(cached_json, PrivateRelayObservation::Inactive);
+
+    // RX-14: Structured JSON enabled flag reports Active.
+    let active_json = parse_macos_private_relay_probe_outputs(
+        &ProbeOutput::Complete(r#"{"Nested": {"PrivacyProxyEnabled": true}}"#.to_owned()),
+        &ProbeOutput::Complete("<dictionary> {}".to_owned()),
+    );
+    assert!(matches!(
+        active_json,
+        PrivateRelayObservation::Active { .. }
+    ));
+
+    // TR-06: Truncated or Failed `defaults` output MUST report Indeterminate (never Inactive)
+    // when `scutil` did not positively detect Active.
+    let trunc_nsp = parse_macos_private_relay_probe_outputs(
+        &ProbeOutput::Truncated,
+        &ProbeOutput::Complete("<dictionary> {}".to_owned()),
+    );
+    assert!(
+        matches!(trunc_nsp, PrivateRelayObservation::Indeterminate { .. }),
+        "truncated defaults output must be Indeterminate, got: {trunc_nsp:?}"
+    );
+
+    let failed_nsp = parse_macos_private_relay_probe_outputs(
+        &ProbeOutput::Failed,
+        &ProbeOutput::Complete("<dictionary> {}".to_owned()),
+    );
+    assert!(
+        matches!(failed_nsp, PrivateRelayObservation::Indeterminate { .. }),
+        "failed defaults output must be Indeterminate, got: {failed_nsp:?}"
+    );
+
+    // Positive scutil detection still wins even if defaults was Truncated.
+    let trunc_but_scutil_active = parse_macos_private_relay_probe_outputs(
+        &ProbeOutput::Truncated,
+        &ProbeOutput::Complete("HTTPProxy : mask.icloud.com\n".to_owned()),
+    );
+    assert!(matches!(
+        trunc_but_scutil_active,
+        PrivateRelayObservation::Active { .. }
+    ));
 }
 
 #[tokio::test]
@@ -400,7 +457,6 @@ async fn doctor_reports_background_service_and_browser_native_messaging_status()
         &ServiceInstallRequest {
             kind: ServiceKind::Daemon,
             binary_path: bin.clone(),
-            hostd_config: None,
         },
     )
     .unwrap();
@@ -1293,7 +1349,6 @@ async fn doctor_warns_on_legacy_per_user_hostd_service_while_daemon_is_healthy()
         &ServiceInstallRequest {
             kind: ServiceKind::Daemon,
             binary_path: bin,
-            hostd_config: None,
         },
     )
     .unwrap();
@@ -1331,4 +1386,184 @@ async fn doctor_warns_on_legacy_per_user_hostd_service_while_daemon_is_healthy()
     );
 
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn doctor_orphaned_share_pins_passes_when_clean_and_warns_with_assign_remediation() {
+    use crate::state::PenClientRecord;
+    use hogman_dag::{Ed25519SecretKey, EntryHash, GroupId};
+
+    let mut rnd = [0u8; 8];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let state_dir = std::env::temp_dir().join(format!("hm-doc-orphan-{}", hex::encode(rnd)));
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    let gid = GroupId::generate().unwrap();
+    let pk = Ed25519SecretKey::generate().unwrap().public_key();
+    let mut store = ClientStore::open(state_dir.clone()).unwrap();
+    let rec = PenClientRecord::new_active(
+        gid,
+        EntryHash([0x21; 32]),
+        "homepen".to_owned(),
+        "pens.example".to_owned(),
+        pk,
+        pk,
+        pk,
+        1,
+        1,
+        1,
+        1,
+        EntryHash([0x21; 32]),
+        Url::parse("https://registry.example").unwrap(),
+        Vec::new(),
+        None,
+    );
+    store.upsert_pen(rec).unwrap();
+
+    let cfg = DoctorConfig {
+        state_dir: Some(state_dir.clone()),
+        private_relay_probe: Arc::new(MockPrivateRelayProbe(
+            PrivateRelayObservation::NotApplicable,
+        )),
+        ..Default::default()
+    };
+    let clean_report = run_doctor(&cfg).await;
+    let clean_check = clean_report
+        .checks
+        .iter()
+        .find(|c| c.name == "orphaned_share_pins")
+        .expect("orphaned_share_pins check present");
+    assert_eq!(clean_check.status, CheckStatus::Pass);
+
+    // Mark two slugs orphaned on the active pen.
+    store
+        .mutate_pen_atomic(&gid, |r| {
+            r.orphaned_share_slugs.insert("plex".to_owned());
+            r.orphaned_share_slugs.insert("wiki".to_owned());
+            Ok(())
+        })
+        .unwrap();
+
+    let warn_report = run_doctor(&cfg).await;
+    let warn_check = warn_report
+        .checks
+        .iter()
+        .find(|c| c.name == "orphaned_share_pins")
+        .expect("orphaned_share_pins check present");
+    assert_eq!(warn_check.status, CheckStatus::Warn);
+    assert!(
+        warn_check.detail.contains("homepen"),
+        "detail={}",
+        warn_check.detail
+    );
+    assert!(
+        warn_check.detail.contains("plex"),
+        "detail={}",
+        warn_check.detail
+    );
+    assert!(
+        warn_check.detail.contains("wiki"),
+        "detail={}",
+        warn_check.detail
+    );
+    let rem = warn_check
+        .remediation
+        .as_deref()
+        .expect("remediation expected");
+    assert!(
+        rem.contains("hogman share assign plex --device <host> --pen homepen"),
+        "rem={rem}"
+    );
+    assert!(
+        rem.contains("hogman share assign wiki --device <host> --pen homepen"),
+        "rem={rem}"
+    );
+
+    // Quarantined pen should not trigger active orphaned_share_pins warning.
+    store.quarantine_pen(&gid, "revoked", Some(2)).unwrap();
+    let quarantined_report = run_doctor(&cfg).await;
+    let quarantined_check = quarantined_report
+        .checks
+        .iter()
+        .find(|c| c.name == "orphaned_share_pins")
+        .expect("orphaned_share_pins check present");
+    assert_eq!(quarantined_check.status, CheckStatus::Pass);
+
+    let _ = std::fs::remove_dir_all(&state_dir);
+}
+
+#[tokio::test]
+async fn i156_doctor_daemon_socket_check_warns_on_windows_and_verifies_unix_socket() {
+    let win_check = super::checks::non_unix_daemon_socket_check(std::path::Path::new(
+        r"\\.\pipe\hogman-daemon",
+    ));
+    assert_eq!(win_check.name, "daemon_socket");
+    assert_eq!(
+        win_check.status,
+        CheckStatus::Warn,
+        "Windows daemon_socket check must emit Warn instead of false-green Pass (I-156)"
+    );
+    assert!(
+        win_check
+            .detail
+            .to_ascii_lowercase()
+            .contains("not yet implemented"),
+        "detail={}",
+        win_check.detail
+    );
+    assert!(win_check.remediation.is_some());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!(
+            "hm-doc-sock-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sock_path = dir.join("daemon.sock");
+
+        // Missing socket -> Warn
+        let missing_report = run_doctor(&DoctorConfig {
+            daemon_socket_path: Some(sock_path.clone()),
+            private_relay_probe: Arc::new(MockPrivateRelayProbe(
+                PrivateRelayObservation::NotApplicable,
+            )),
+            ..Default::default()
+        })
+        .await;
+        let missing_check = missing_report
+            .checks
+            .iter()
+            .find(|c| c.name == "daemon_socket")
+            .expect("daemon_socket check present");
+        assert_eq!(missing_check.status, CheckStatus::Warn);
+
+        // 0600 owner-only socket -> Pass
+        let _listener = UnixListener::bind(&sock_path).unwrap();
+        std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let ok_report = run_doctor(&DoctorConfig {
+            daemon_socket_path: Some(sock_path.clone()),
+            private_relay_probe: Arc::new(MockPrivateRelayProbe(
+                PrivateRelayObservation::NotApplicable,
+            )),
+            ..Default::default()
+        })
+        .await;
+        let ok_check = ok_report
+            .checks
+            .iter()
+            .find(|c| c.name == "daemon_socket")
+            .expect("daemon_socket check present");
+        assert_eq!(ok_check.status, CheckStatus::Pass);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

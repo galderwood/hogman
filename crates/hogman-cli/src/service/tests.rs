@@ -38,6 +38,7 @@ fn create_test_binary(dir: &Path, name: &str, mode: u32) -> PathBuf {
 struct MockRunner {
     calls: Mutex<Vec<(String, Vec<String>)>>,
     responses: Mutex<VecDeque<io::Result<CmdOutput>>>,
+    bootout_poll: (Duration, Duration),
 }
 
 impl MockRunner {
@@ -45,7 +46,13 @@ impl MockRunner {
         Self {
             calls: Mutex::new(Vec::new()),
             responses: Mutex::new(outputs.into()),
+            bootout_poll: (Duration::ZERO, Duration::ZERO),
         }
+    }
+
+    fn with_bootout_poll(mut self, max_wait: Duration, interval: Duration) -> Self {
+        self.bootout_poll = (max_wait, interval);
+        self
     }
 
     fn ok(stdout: &str) -> io::Result<CmdOutput> {
@@ -82,6 +89,10 @@ impl CommandRunner for MockRunner {
             .unwrap()
             .pop_front()
             .unwrap_or_else(|| Self::ok(""))
+    }
+
+    fn bootout_poll_budget(&self) -> (Duration, Duration) {
+        self.bootout_poll
     }
 }
 
@@ -299,7 +310,7 @@ fn launchd_plist_escaping_and_lifecycle_work_in_isolated_tempdir() {
             &["/usr/local/bin/hogman-hostd".to_owned()]
         )
         .is_err(),
-        "Hostd plist without --config MUST fail closed"
+        "Hostd plist rendering MUST fail closed (unified into hogman daemon)"
     );
 
     let env = ServiceEnv {
@@ -323,7 +334,6 @@ fn launchd_plist_escaping_and_lifecycle_work_in_isolated_tempdir() {
         &ServiceInstallRequest {
             kind: ServiceKind::Daemon,
             binary_path: hogman_bin.clone(),
-            hostd_config: None,
         },
     )
     .expect("install launchd daemon");
@@ -370,95 +380,34 @@ fn launchd_plist_escaping_and_lifecycle_work_in_isolated_tempdir() {
     assert!(st.enabled);
     assert_eq!(st.pid, Some(4242));
 
-    // Install hostd BEFORE hostd.json exists: KeepAlive.PathState waits for hostd.json,
-    // so launchd install MUST report started=false and an explanatory note (#4487).
-    let hostd_runner = MockRunner::with_outputs(vec![
-        MockRunner::err(3, "Could not find service"),
-        MockRunner::ok(""),
-    ]);
-    let hostd_out = install_service(
+    // Installing, starting, or restarting retired ServiceKind::Hostd fails closed with the
+    // unified daemon migration error.
+    let hostd_install_err = install_service(
         &env,
-        &hostd_runner,
-        &ServiceInstallRequest {
-            kind: ServiceKind::Hostd,
-            binary_path: hostd_bin.clone(),
-            hostd_config: None,
-        },
-    )
-    .expect("install launchd hostd");
-    assert!(matches!(
-        hostd_out,
-        ServiceInstallOutcome::Installed {
-            kind: ServiceKind::Hostd,
-            started: false,
-            note: Some(_),
-            ..
-        }
-    ));
-
-    // Once hostd.json exists on disk, installing hostd reports started=true and note=None.
-    std::fs::create_dir_all(&state_dir).unwrap();
-    let hostd_cfg_path = state_dir.join("hostd.json");
-    std::fs::write(&hostd_cfg_path, b"{}").unwrap();
-    let hostd_ready_runner = MockRunner::with_outputs(vec![MockRunner::ok(""), MockRunner::ok("")]);
-    let hostd_ready_out = install_service(
-        &env,
-        &hostd_ready_runner,
+        &MockRunner::default(),
         &ServiceInstallRequest {
             kind: ServiceKind::Hostd,
             binary_path: hostd_bin,
-            hostd_config: None,
         },
     )
-    .expect("install launchd hostd when hostd.json exists");
-    assert!(matches!(
-        hostd_ready_out,
-        ServiceInstallOutcome::Installed {
-            kind: ServiceKind::Hostd,
-            started: true,
-            note: None,
-            ..
-        }
-    ));
-    let _ = std::fs::remove_file(&hostd_cfg_path);
-    let hostd_plist =
-        std::fs::read_to_string(agents_dir.join("network.hogman.hostd.plist")).unwrap();
-    let expected_hostd_cfg =
-        super::resolve_clean_absolute_path(&state_dir.join("hostd.json")).unwrap();
-    let expected_keepalive_xml = format!(
-        "    <key>KeepAlive</key>\n    <dict>\n        <key>PathState</key>\n        <dict>\n            <key>{}</key>\n            <true/>\n        </dict>\n    </dict>",
-        xml_escape_plist_string("expected hostd.json", expected_hostd_cfg.to_str().unwrap())
-            .unwrap()
-    );
-    assert!(hostd_plist.contains("<string>network.hogman.hostd</string>"));
-    assert!(hostd_plist.contains("<string>serve</string>"));
-    assert!(hostd_plist.contains("<string>--config</string>"));
+    .expect_err("install_service(Hostd) must be refused");
     assert!(
-        hostd_plist.contains(&expected_keepalive_xml),
-        "Hostd launchd plist MUST gate KeepAlive on PathState of hostd.json:\n{hostd_plist}"
+        hostd_install_err
+            .to_string()
+            .contains("unified into `hogman daemon`"),
+        "{hostd_install_err}"
     );
     assert!(
-        !hostd_plist.contains("<key>KeepAlive</key>\n    <true/>"),
-        "Hostd launchd plist MUST NOT use unconditional KeepAlive=true:\n{hostd_plist}"
+        start_service(&env, &MockRunner::default(), ServiceKind::Hostd)
+            .unwrap_err()
+            .to_string()
+            .contains("unified into `hogman daemon`")
     );
     assert!(
-        !hostd_plist.contains("<key>RunAtLoad</key>"),
-        "Hostd launchd plist MUST NOT crash-loop via RunAtLoad before hostd.json exists:\n{hostd_plist}"
-    );
-
-    // Also verify XML escaping inside Hostd PathState key when path contains special XML chars.
-    let escaped_hostd = render_launchd_plist(
-        ServiceKind::Hostd,
-        &[
-            "/opt/hogman-hostd".to_owned(),
-            "serve".to_owned(),
-            "--config".to_owned(),
-            "/opt/a&b<c>/hostd.json".to_owned(),
-        ],
-    )
-    .unwrap();
-    assert!(
-        escaped_hostd.contains("<key>/opt/a&amp;b&lt;c&gt;/hostd.json</key>\n            <true/>")
+        restart_service(&env, &MockRunner::default(), ServiceKind::Hostd)
+            .unwrap_err()
+            .to_string()
+            .contains("unified into `hogman daemon`")
     );
 
     // Refuse overwriting a symlink at plist target.
@@ -474,7 +423,6 @@ fn launchd_plist_escaping_and_lifecycle_work_in_isolated_tempdir() {
             &ServiceInstallRequest {
                 kind: ServiceKind::Daemon,
                 binary_path: hogman_bin.clone(),
-                hostd_config: None,
             },
         )
         .expect_err("must refuse overwriting symlink plist");
@@ -483,11 +431,13 @@ fn launchd_plist_escaping_and_lifecycle_work_in_isolated_tempdir() {
         std::fs::remove_file(&plist_file).unwrap();
     }
 
-    // Uninstall removes hostd plist cleanly.
+    // Legacy hostd plist can still be inspected, stopped, and uninstalled cleanly.
+    let legacy_hostd_plist = agents_dir.join("network.hogman.hostd.plist");
+    std::fs::write(&legacy_hostd_plist, b"<plist/>").unwrap();
     let un_runner = MockRunner::with_outputs(vec![MockRunner::ok("")]);
     let un = uninstall_service(&env, &un_runner, ServiceKind::Hostd).unwrap();
     assert!(un.removed);
-    assert!(!agents_dir.join("network.hogman.hostd.plist").exists());
+    assert!(!legacy_hostd_plist.exists());
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -550,7 +500,6 @@ fn systemd_unit_rendering_lifecycle_and_quiet_skip_without_user_bus() {
         &ServiceInstallRequest {
             kind: ServiceKind::Daemon,
             binary_path: hogman_bin.clone(),
-            hostd_config: None,
         },
     )
     .expect("quiet skip must return Ok(Skipped)");
@@ -570,27 +519,48 @@ fn systemd_unit_rendering_lifecycle_and_quiet_skip_without_user_bus() {
         "skipped install must not leave unit files behind"
     );
 
-    // 2. Full install + status + uninstall when user systemd bus is active.
+    // 2. Full daemon install + legacy hostd refusal/status/uninstall when user systemd bus is active.
     let env_active = ServiceEnv {
         xdg_runtime_dir: Some(tmp.join("run")),
         ..env_headless
     };
-    let ok_runner = MockRunner::with_outputs(vec![
-        MockRunner::ok("PATH=/usr/bin"), // show-environment
-        MockRunner::ok(""),              // daemon-reload
-        MockRunner::ok(""),              // enable --now
+    assert!(
+        install_service(
+            &env_active,
+            &MockRunner::default(),
+            &ServiceInstallRequest {
+                kind: ServiceKind::Hostd,
+                binary_path: hostd_bin,
+            },
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("unified into `hogman daemon`")
+    );
+    assert!(
+        render_systemd_unit(
+            ServiceKind::Hostd,
+            &["/usr/local/bin/hogman-hostd".to_owned()]
+        )
+        .is_err()
+    );
+
+    // Install daemon unit and verify `--state-dir` is always baked into ExecStart!
+    let daemon_runner = MockRunner::with_outputs(vec![
+        MockRunner::ok("PATH=/usr/bin"),
+        MockRunner::ok(""),
+        MockRunner::ok(""),
     ]);
     let inst = install_service(
         &env_active,
-        &ok_runner,
+        &daemon_runner,
         &ServiceInstallRequest {
-            kind: ServiceKind::Hostd,
-            binary_path: hostd_bin,
-            hostd_config: None,
+            kind: ServiceKind::Daemon,
+            binary_path: hogman_bin.clone(),
         },
     )
-    .expect("install systemd hostd");
-    let expected_wants = systemd::wants_symlink_path(&env_active, ServiceKind::Hostd).unwrap();
+    .expect("install systemd daemon");
+    let expected_wants = systemd::wants_symlink_path(&env_active, ServiceKind::Daemon).unwrap();
     assert!(matches!(
         inst,
         ServiceInstallOutcome::Installed {
@@ -599,37 +569,16 @@ fn systemd_unit_rendering_lifecycle_and_quiet_skip_without_user_bus() {
             ..
         } if w == &expected_wants.display().to_string()
     ));
-    let hostd_unit_path = unit_dir.join("hogman-hostd.service");
-    let hostd_unit_text = std::fs::read_to_string(&hostd_unit_path).unwrap();
-    assert!(hostd_unit_text.contains("serve --config"));
-    assert!(hostd_unit_text.contains("ConditionPathExists="));
-    assert!(hostd_unit_text.contains("hostd.json"));
-    assert!(hostd_unit_text.contains("UMask=0077"));
-
-    // Also install daemon unit and verify `--state-dir` is always baked into ExecStart!
-    let daemon_runner = MockRunner::with_outputs(vec![
-        MockRunner::ok("PATH=/usr/bin"),
-        MockRunner::ok(""),
-        MockRunner::ok(""),
-    ]);
-    install_service(
-        &env_active,
-        &daemon_runner,
-        &ServiceInstallRequest {
-            kind: ServiceKind::Daemon,
-            binary_path: hogman_bin.clone(),
-            hostd_config: None,
-        },
-    )
-    .expect("install systemd daemon");
-    let daemon_unit_text = std::fs::read_to_string(unit_dir.join("hogman-daemon.service")).unwrap();
+    let daemon_unit_path = unit_dir.join("hogman-daemon.service");
+    let daemon_unit_text = std::fs::read_to_string(&daemon_unit_path).unwrap();
     assert!(daemon_unit_text.contains("--state-dir"));
     assert!(daemon_unit_text.contains("daemon"));
+    assert!(daemon_unit_text.contains("UMask=0077"));
     assert!(!daemon_unit_text.contains("ConditionPathExists="));
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::symlink_metadata(&hostd_unit_path)
+        let mode = std::fs::symlink_metadata(&daemon_unit_path)
             .unwrap()
             .permissions()
             .mode()
@@ -637,6 +586,9 @@ fn systemd_unit_rendering_lifecycle_and_quiet_skip_without_user_bus() {
         assert_eq!(mode, 0o644, "systemd unit must be 0644");
     }
 
+    // Legacy hostd unit can still be inspected and uninstalled cleanly.
+    let hostd_unit_path = unit_dir.join("hogman-hostd.service");
+    std::fs::write(&hostd_unit_path, b"[Unit]\nDescription=Legacy\n").unwrap();
     let status_runner = MockRunner::with_outputs(vec![
         MockRunner::ok("PATH=/usr/bin"),
         MockRunner::ok("active\nenabled\n7777\n"),
@@ -704,7 +656,6 @@ fn windows_schtasks_uses_direct_argv_without_cmd_or_elevation() {
         &ServiceInstallRequest {
             kind: ServiceKind::Daemon,
             binary_path: hogman_bin,
-            hostd_config: None,
         },
     )
     .expect("install windows scheduled task");
@@ -1502,12 +1453,14 @@ fn b1_ensure_no_live_legacy_hostd_blocks_live_pid_and_flock_and_allows_stale_pid
     .unwrap();
 
     // 1. Live child process in pid_file WITHOUT sibling `.lock` -> MUST fail closed!
+    use std::os::unix::fs::PermissionsExt;
     let mut sleeper = std::process::Command::new("/bin/sleep")
         .arg("30")
         .spawn()
         .expect("spawn /bin/sleep");
     let live_pid = sleeper.id();
     std::fs::write(&pid_path, format!("{live_pid}\n")).unwrap();
+    std::fs::set_permissions(&pid_path, std::fs::Permissions::from_mode(0o600)).unwrap();
     let err = ensure_no_live_legacy_hostd(&state_dir)
         .expect_err("live PID in hostd.json pid_file must block daemon activation");
     assert!(
@@ -1580,7 +1533,9 @@ fn b1_ensure_no_live_legacy_hostd_skips_own_pid_without_lock_and_still_blocks_ch
     .unwrap();
 
     // Own PID in stale `hostd.pid` WITHOUT sibling `.lock` must NOT self-block (#5450).
+    use std::os::unix::fs::PermissionsExt;
     std::fs::write(&pid_path, format!("{}\n", std::process::id())).unwrap();
+    std::fs::set_permissions(&pid_path, std::fs::Permissions::from_mode(0o600)).unwrap();
     ensure_no_live_legacy_hostd(&state_dir)
         .expect("own PID in stale pid_file without .lock must not self-block");
 
@@ -1591,6 +1546,7 @@ fn b1_ensure_no_live_legacy_hostd_skips_own_pid_without_lock_and_still_blocks_ch
         .expect("spawn /bin/sleep");
     let child_pid = sleeper.id();
     std::fs::write(&pid_path, format!("{child_pid}\n")).unwrap();
+    std::fs::set_permissions(&pid_path, std::fs::Permissions::from_mode(0o600)).unwrap();
     let err = ensure_no_live_legacy_hostd(&state_dir)
         .expect_err("external live child PID without .lock must still block");
     assert!(
@@ -1643,6 +1599,348 @@ fn remove_stale_sibling_hostd_binary_removes_regular_file_and_refuses_symlinks()
         );
         assert_eq!(std::fs::read(&decoy).unwrap(), b"keep-me");
     }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn launchd_retire_waits_for_async_bootout_drain_and_fails_closed_on_timeout() {
+    let tmp = make_temp_dir("launchd-bootout-drain");
+
+    // Case 1: `launchctl bootout` returns asynchronously while the job is still draining;
+    // post-bootout polls #1 and #2 still report `running`, poll #3 reports `113 Could not find
+    // service` -> `retire_legacy_user_hostd` waits cleanly and succeeds!
+    let agents_dir_ok = tmp.join("LaunchAgents-ok");
+    std::fs::create_dir_all(&agents_dir_ok).unwrap();
+    let legacy_plist_ok = agents_dir_ok.join("network.hogman.hostd.plist");
+    std::fs::write(&legacy_plist_ok, b"<plist>legacy-hostd</plist>").unwrap();
+
+    let env_ok = ServiceEnv {
+        platform: ServicePlatform::Launchd,
+        home_dir: Some(tmp.clone()),
+        xdg_config_home: None,
+        xdg_runtime_dir: None,
+        state_dir: tmp.join("state-ok"),
+        service_dir_override: Some(agents_dir_ok),
+        uid: Some(501),
+    };
+    let drain_runner = MockRunner::with_outputs(vec![
+        // status(Daemon) -> not loaded
+        MockRunner::err(113, "Could not find service"),
+        // status(Hostd) -> running
+        MockRunner::ok("state = running\npid = 7777\n"),
+        // uninstall(Hostd) -> bootout ok
+        MockRunner::ok(""),
+        // Post-bootout drain poll #1 -> still draining
+        MockRunner::ok("state = running\npid = 7777\n"),
+        // Post-bootout drain poll #2 -> still draining
+        MockRunner::ok("state = running\npid = 7777\n"),
+        // Post-bootout drain poll #3 -> gone!
+        MockRunner::err(113, "Could not find service"),
+    ])
+    .with_bootout_poll(Duration::from_millis(500), Duration::from_millis(5));
+
+    let ret = retire_legacy_user_hostd(&env_ok, &drain_runner)
+        .expect("async launchctl bootout drain must succeed within bounded wait");
+    assert!(ret.retired);
+    assert!(ret.hostd_was_running);
+    assert!(!legacy_plist_ok.exists());
+    let print_calls = drain_runner
+        .recorded_calls()
+        .into_iter()
+        .filter(|(_, args)| args.first().map(String::as_str) == Some("print"))
+        .count();
+    assert_eq!(
+        print_calls, 5,
+        "expected 2 initial status prints + 3 post-bootout drain polls"
+    );
+
+    // Case 2: Process genuinely stuck past the bounded bootout wait -> fails closed!
+    let agents_dir_stuck = tmp.join("LaunchAgents-stuck");
+    std::fs::create_dir_all(&agents_dir_stuck).unwrap();
+    std::fs::write(
+        agents_dir_stuck.join("network.hogman.hostd.plist"),
+        b"<plist>legacy-hostd</plist>",
+    )
+    .unwrap();
+
+    let env_stuck = ServiceEnv {
+        platform: ServicePlatform::Launchd,
+        home_dir: Some(tmp.clone()),
+        xdg_config_home: None,
+        xdg_runtime_dir: None,
+        state_dir: tmp.join("state-stuck"),
+        service_dir_override: Some(agents_dir_stuck),
+        uid: Some(501),
+    };
+    let mut stuck_outputs = vec![
+        // status(Daemon) -> not loaded
+        MockRunner::err(113, "Could not find service"),
+        // status(Hostd) -> running
+        MockRunner::ok("state = running\npid = 7777\n"),
+        // uninstall(Hostd) -> bootout ok
+        MockRunner::ok(""),
+    ];
+    for _ in 0..32 {
+        stuck_outputs.push(MockRunner::ok("state = running\npid = 7777\n"));
+    }
+    let stuck_runner = MockRunner::with_outputs(stuck_outputs)
+        .with_bootout_poll(Duration::from_millis(35), Duration::from_millis(10));
+
+    let err = retire_legacy_user_hostd(&env_stuck, &stuck_runner)
+        .expect_err("stuck launchd legacy hostd past bootout wait must fail closed");
+    assert!(
+        err.to_string().contains("still running") && err.to_string().contains("7777"),
+        "unexpected stuck-bootout error: {err:#}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn cc16_systemd_proc_scan_detects_live_same_uid_hostd_and_ignores_zombies_other_uids_and_unrelated()
+{
+    let tmp = make_temp_dir("cc16-proc-scan");
+    let fake_proc = tmp.join("proc");
+    std::fs::create_dir_all(&fake_proc).unwrap();
+
+    let write_proc_entry = |pid: u32, comm: &str, status: &str| {
+        let dir = fake_proc.join(pid.to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("comm"), format!("{comm}\n")).unwrap();
+        std::fs::write(dir.join("status"), status).unwrap();
+    };
+
+    // Direct parser helper assertions.
+    let live_same_uid_status =
+        "Name:\thogman-hostd\nState:\tS (sleeping)\nUid:\t1000\t1000\t1000\t1000\n";
+    let zombie_same_uid_status =
+        "Name:\thogman-hostd\nState:\tZ (zombie)\nUid:\t1000\t1000\t1000\t1000\n";
+    let dead_same_uid_status =
+        "Name:\thogman-hostd\nState:\tX (dead)\nUid:\t1000\t1000\t1000\t1000\n";
+    let other_uid_status =
+        "Name:\thogman-hostd\nState:\tS (sleeping)\nUid:\t2000\t2000\t2000\t2000\n";
+    let unrelated_status = "Name:\tsshd\nState:\tS (sleeping)\nUid:\t1000\t1000\t1000\t1000\n";
+    let malformed_uid_status = "Name:\thogman-hostd\nState:\tS (sleeping)\n";
+
+    assert!(
+        systemd::check_proc_entry_live_match(
+            900_001,
+            "hogman-hostd",
+            live_same_uid_status,
+            "hogman-hostd",
+            1000,
+        )
+        .is_some(),
+        "same-UID live hogman-hostd must be flagged"
+    );
+    assert!(
+        systemd::check_proc_entry_live_match(
+            900_002,
+            "hogman-hostd",
+            zombie_same_uid_status,
+            "hogman-hostd",
+            1000,
+        )
+        .is_none(),
+        "zombie (Z) hogman-hostd must be ignored"
+    );
+    assert!(
+        systemd::check_proc_entry_live_match(
+            900_003,
+            "hogman-hostd",
+            dead_same_uid_status,
+            "hogman-hostd",
+            1000,
+        )
+        .is_none(),
+        "dead (X) hogman-hostd must be ignored"
+    );
+    assert!(
+        systemd::check_proc_entry_live_match(
+            900_004,
+            "hogman-hostd",
+            other_uid_status,
+            "hogman-hostd",
+            1000,
+        )
+        .is_none(),
+        "different-UID hogman-hostd must be ignored"
+    );
+    assert!(
+        systemd::check_proc_entry_live_match(
+            900_005,
+            "sshd",
+            unrelated_status,
+            "hogman-hostd",
+            1000,
+        )
+        .is_none(),
+        "unrelated process must be ignored"
+    );
+    assert!(
+        systemd::check_proc_entry_live_match(
+            900_006,
+            "hogman-hostd",
+            malformed_uid_status,
+            "hogman-hostd",
+            1000,
+        )
+        .is_some(),
+        "malformed status for matching comm must fail closed"
+    );
+
+    // Full directory scan: zombie + different UID + unrelated + non-PID entries -> Ok.
+    std::fs::write(fake_proc.join("uptime"), b"123.45 67.89\n").unwrap();
+    write_proc_entry(900_002, "hogman-hostd", zombie_same_uid_status);
+    write_proc_entry(900_004, "hogman-hostd", other_uid_status);
+    write_proc_entry(900_005, "sshd", unrelated_status);
+    systemd::ensure_no_live_same_uid_proc(&fake_proc, "hogman-hostd", 1000)
+        .expect("zombie, other-UID, and unrelated processes must pass");
+
+    // Adding a live same-UID `hogman-hostd` MUST fail closed!
+    write_proc_entry(900_001, "hogman-hostd", live_same_uid_status);
+    let err = systemd::ensure_no_live_same_uid_proc(&fake_proc, "hogman-hostd", 1000)
+        .expect_err("live same-UID hogman-hostd must fail closed");
+    assert!(
+        err.to_string().contains("hogman-hostd") && err.to_string().contains("900001"),
+        "unexpected error: {err:#}"
+    );
+
+    // Unreadable / missing `/proc` root MUST fail closed!
+    let missing_proc = tmp.join("missing-proc");
+    assert!(
+        systemd::ensure_no_live_same_uid_proc(&missing_proc, "hogman-hostd", 1000).is_err(),
+        "unreadable /proc root must fail closed"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[cfg(unix)]
+#[test]
+fn cc08_legacy_pid_and_lock_files_enforce_owner_only_non_exec_mode_and_bounded_cmd_timeout() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = make_temp_dir("cc08-pid-mode");
+    let state_dir = tmp.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let gid = GroupId::generate().unwrap();
+    let pid_path = state_dir.join("hostd.pid");
+    let lock_path = crate::ops::pid_lock_path(&pid_path);
+    let hostd_json = state_dir.join("hostd.json");
+    std::fs::write(
+        &hostd_json,
+        serde_json::json!({
+            "group_id": gid.to_hex(),
+            "pid_file": pid_path,
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 0644 and 0700 hostd.pid must fail closed.
+    std::fs::write(&pid_path, format!("{}\n", std::process::id())).unwrap();
+    for bad_mode in [0o644u32, 0o640, 0o700] {
+        std::fs::set_permissions(&pid_path, std::fs::Permissions::from_mode(bad_mode)).unwrap();
+        let err = ensure_no_live_legacy_hostd(&state_dir)
+            .expect_err("unsafe hostd.pid permissions must fail closed");
+        assert!(
+            err.to_string().contains("unsafe permissions"),
+            "unexpected error for mode {:04o}: {err:#}",
+            bad_mode
+        );
+    }
+
+    // 0600 hostd.pid + 0644 hostd.pid.lock must fail closed on lock file mode.
+    std::fs::set_permissions(&pid_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(&lock_path, b"").unwrap();
+    std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let lock_err =
+        ensure_no_live_legacy_hostd(&state_dir).expect_err("0644 hostd.pid.lock must fail closed");
+    assert!(
+        lock_err.to_string().contains("unsafe permissions"),
+        "unexpected lock mode error: {lock_err:#}"
+    );
+
+    // 0600 hostd.pid + unlocked 0600 hostd.pid.lock passes cleanly.
+    std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    ensure_no_live_legacy_hostd(&state_dir).expect("0600 pid + unlocked 0600 lock should pass");
+
+    // Verify run_std_command_bounded enforces wall-clock timeout and kills hung child.
+    let mut hung = std::process::Command::new("/bin/sleep");
+    hung.arg("10");
+    let timeout_err = run_std_command_bounded(&mut hung, Duration::from_millis(80))
+        .expect_err("hung command must time out");
+    assert_eq!(timeout_err.kind(), io::ErrorKind::TimedOut);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn rx07_and_se08_windows_uninstall_locale_independent_and_retire_propagates_status_errors() {
+    let tmp = make_temp_dir("rx07-se08-win");
+    let win_env = ServiceEnv {
+        platform: ServicePlatform::Windows,
+        home_dir: Some(tmp.clone()),
+        xdg_config_home: None,
+        xdg_runtime_dir: None,
+        state_dir: tmp.join("state"),
+        service_dir_override: None,
+        uid: None,
+    };
+
+    // 1. RX-07: Non-English `/Delete` error where subsequent `/Query` exits non-zero (absent) ->
+    //    succeeds cleanly as `already absent` without matching English stderr prose.
+    let absent_runner = MockRunner::with_outputs(vec![
+        MockRunner::err(
+            1,
+            "FEHLER: Das System kann die angegebene Datei nicht finden.",
+        ), // /End
+        MockRunner::err(
+            1,
+            "FEHLER: Das System kann die angegebene Datei nicht finden.",
+        ), // /Delete
+        MockRunner::err(
+            1,
+            "FEHLER: Das System kann die angegebene Datei nicht finden.",
+        ), // /Query
+    ]);
+    let out = uninstall_service(&win_env, &absent_runner, ServiceKind::Hostd)
+        .expect("non-English missing task must succeed via /Query exit code");
+    assert!(!out.removed);
+    assert!(
+        out.detail.contains("already absent"),
+        "detail={}",
+        out.detail
+    );
+
+    // 2. RX-07: Non-English `/Delete` error where `/Query` still succeeds (task exists) ->
+    //    MUST fail closed!
+    let stuck_runner = MockRunner::with_outputs(vec![
+        MockRunner::ok(""),                                // /End
+        MockRunner::err(1, "FEHLER: Zugriff verweigert."), // /Delete fails
+        MockRunner::ok("TaskName: \\HogmanHostd\n"),       // /Query confirms task still exists
+    ]);
+    let err = uninstall_service(&win_env, &stuck_runner, ServiceKind::Hostd)
+        .expect_err("failed /Delete with existing task must fail closed");
+    assert!(
+        err.to_string().contains("schtasks.exe /Delete failed"),
+        "unexpected error: {err:#}"
+    );
+
+    // 3. SE-08: `retire_legacy_user_hostd` MUST propagate operational `service_status` errors
+    //    instead of swallowing them into `None` and falsely reporting `retired: false`.
+    let broken_runner = MockRunner::with_outputs(vec![Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        "schtasks.exe blocked",
+    ))]);
+    let retire_err = retire_legacy_user_hostd(&win_env, &broken_runner)
+        .expect_err("SE-08: operational service_status error must propagate");
+    assert!(
+        retire_err.to_string().contains("schtasks.exe"),
+        "unexpected error: {retire_err:#}"
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

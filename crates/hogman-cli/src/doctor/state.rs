@@ -239,7 +239,21 @@ pub fn backup_and_reset_state_dir(plan: &StateResetPlan) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&plan.backup_dir, std::fs::Permissions::from_mode(0o700));
+        if let Err(err) =
+            std::fs::set_permissions(&plan.backup_dir, std::fs::Permissions::from_mode(0o700))
+        {
+            tracing::warn!(
+                path = %plan.backup_dir.display(),
+                %err,
+                "failed setting 0700 permissions on state backup directory"
+            );
+            return Err(err).with_context(|| {
+                format!(
+                    "backup saved at '{}', but failed setting 0700 permissions on backup directory",
+                    plan.backup_dir.display()
+                )
+            });
+        }
     }
 
     ensure_private_dir(&plan.state_dir).with_context(|| {
@@ -410,7 +424,7 @@ pub(super) fn check_client_state(state_dir: &Path, checks: &mut Vec<DoctorCheck>
         Err(err) => {
             let state_file = state_dir.join("client_state.json");
             let err_str = err.to_string();
-            let remediation = if err_str.contains("corrupt client_state.json") {
+            let remediation = if matches!(err, crate::CliError::CorruptState(_)) {
                 format!(
                     "Local state file '{}' cannot be parsed (for example, corrupt JSON or an incompatible pre-v0.2.6 schema). Stop `hogman daemon` and run `hogman doctor --reset-state` to move '{}' to a timestamped backup directory (do not delete the backup — it holds your owner keys in `keys/`) and start clean.",
                     state_file.display(),
@@ -481,7 +495,8 @@ fn check_share_certs(
                 cert_warnings.join("; ")
             ),
             remediation: Some(
-                "Check `hogman share list` and `hogman-hostd` logs for details.".to_string(),
+                "Check `hogman share list` and `hogman daemon` logs (or `hogman hostd` logs on a dedicated server) for details."
+                    .to_string(),
             ),
         });
     } else if cert_ready_count > 0 {

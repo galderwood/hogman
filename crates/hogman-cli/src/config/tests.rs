@@ -736,3 +736,89 @@ fn resolve_effective_pen_arg_order_stale_detection_and_multi_pen_gate() {
         "{q_err}"
     );
 }
+
+#[test]
+fn cc14_resolved_daemon_socket_path_honors_custom_config_socket_and_multicall_loader() {
+    let work = TempDirGuard::new("cc14-sock");
+    let state_dir = work.path().join("state");
+
+    // 1. Default config resolves to `<state_dir>/daemon.sock`.
+    assert_eq!(
+        HogmanConfig::default().resolved_daemon_socket_path(&state_dir),
+        state_dir.join("daemon.sock")
+    );
+
+    // 2. Custom `config.socket` overrides the default path.
+    let custom_sock = work.path().join("custom").join("hogman-custom.sock");
+    let custom_cfg = HogmanConfig {
+        socket: Some(custom_sock.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+    assert_eq!(
+        custom_cfg.resolved_daemon_socket_path(&state_dir),
+        custom_sock
+    );
+
+    // 3. `run_native_host_multicall` socket resolution defaults cleanly when config.json/state_dir
+    //    is absent without creating files.
+    let absent_resolved =
+        crate::cli::runtime::resolve_native_host_multicall_socket_path(&state_dir)
+            .expect("absent config defaults cleanly");
+    assert_eq!(absent_resolved, state_dir.join("daemon.sock"));
+    assert!(
+        !state_dir.exists(),
+        "multicall socket resolution must remain read-only when state_dir is absent"
+    );
+
+    // 4. Persisted custom `config.socket` is honored by `resolve_native_host_multicall_socket_path`.
+    save_config(&state_dir, &custom_cfg, false).expect("save custom config.json");
+    let resolved_custom =
+        crate::cli::runtime::resolve_native_host_multicall_socket_path(&state_dir)
+            .expect("resolve custom socket from config.json");
+    assert_eq!(resolved_custom, custom_sock);
+
+    // 5. Insecure `config.json` permissions fail closed on Unix.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let cfg_file = config_path(&state_dir);
+        std::fs::set_permissions(&cfg_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let err = crate::cli::runtime::resolve_native_host_multicall_socket_path(&state_dir)
+            .expect_err("insecure config.json must fail closed in multicall socket resolution");
+        assert!(err.to_string().contains("insecure mode"), "{err:#}");
+    }
+}
+
+#[test]
+fn cc10_mutate_config_atomic_preserves_other_fields_and_skips_absent_noop() {
+    let work = TempDirGuard::new("cc10-mutate-cfg");
+    let state_dir = work.path().join("state");
+
+    // 1. No-op mutation when config.json does not exist does not create an empty config.json.
+    let cfg = mutate_config_atomic(&state_dir, false, |c| {
+        c.default_pen = None;
+        Ok(())
+    })
+    .expect("absent no-op succeeds");
+    assert_eq!(cfg.default_pen, None);
+    assert!(!config_path(&state_dir).exists());
+
+    // 2. Setting default_pen creates config.json and preserves other fields across subsequent RMWs.
+    mutate_config_atomic(&state_dir, false, |c| {
+        c.device_name = Some("workstation".to_owned());
+        c.default_pen = Some("alpha".to_owned());
+        Ok(())
+    })
+    .expect("first atomic mutation succeeds");
+
+    let updated = mutate_config_atomic(&state_dir, false, |c| {
+        c.default_pen = Some("beta".to_owned());
+        Ok(())
+    })
+    .expect("second atomic mutation succeeds");
+    assert_eq!(updated.default_pen.as_deref(), Some("beta"));
+    assert_eq!(updated.device_name.as_deref(), Some("workstation"));
+
+    let reloaded = load_config(&state_dir, false).unwrap();
+    assert_eq!(reloaded, updated);
+}

@@ -40,9 +40,11 @@ use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use crate::registry_client::RegistryClient;
+#[cfg(test)]
+use crate::state::save_door_secret;
 use crate::state::{
     ClientStore, KeychainStore, PenClientRecord, StoredDoorSecret, delete_door_secret,
-    encode_hybrid_kem_keypair, list_door_index, load_door_secret, save_door_secret,
+    encode_hybrid_kem_keypair, list_door_index, load_door_secret, save_door_secret_for_pen,
     sweep_expired_door_keys,
 };
 
@@ -91,6 +93,38 @@ pub const KNOCK_WAIT_TIMEOUT_MANUAL_SYNC_MSG: &str =
 // ---------------------------------------------------------------------------
 // Startup sweep & duration parsing
 // ---------------------------------------------------------------------------
+
+/// Parses a 32-hex-character PO Box `door_id` into its 16-byte representation.
+pub fn parse_door_id_hex(raw: &str) -> anyhow::Result<[u8; POBOX_ID_LEN]> {
+    let bytes = hex::decode(raw.trim()).map_err(|e| anyhow::anyhow!("invalid door_id hex: {e}"))?;
+    bytes
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("door_id must be 16 bytes (32 hex chars)"))
+}
+
+/// Resolves the opener signing key (`sk_owner` for `JoinPen` doors or per-pen transport key
+/// `sk_member` for `AddOwnDevice` doors), matching any locally stored `DoorOpenPayload.opener_pubkey`
+/// when available.
+pub fn resolve_door_opener_key(
+    keychain: &dyn KeychainStore,
+    group_id: GroupId,
+    door_id: &[u8; POBOX_ID_LEN],
+) -> anyhow::Result<Ed25519SecretKey> {
+    let master_seed = load_or_init_master_seed(keychain)?;
+    let sk_member = derive_pen_transport_key(&master_seed, &group_id);
+    let owner_sk_opt = load_owner_secret_key_opt(keychain, group_id)?;
+    let stored_opener = load_door_secret(keychain, door_id)
+        .ok()
+        .flatten()
+        .and_then(|s| DoorOpenPayload::from_canonical_cbor(&s.door_open_payload_cbor).ok())
+        .map(|p| p.opener_pubkey);
+    Ok(match (stored_opener, owner_sk_opt) {
+        (Some(op), Some(sk_o)) if sk_o.public_key() == op => sk_o,
+        (Some(op), _) if sk_member.public_key() == op => sk_member,
+        (_, Some(sk_o)) => sk_o,
+        (_, None) => sk_member,
+    })
+}
 
 /// Sweeps all expired ephemeral `DoorHybridKem` keychain slots indexed in `pobox_doors.json`
 /// using the current wall-clock timestamp.
@@ -462,7 +496,7 @@ pub async fn open_pobox_door_with_client(
         expires_at_unix,
         door_open_payload_cbor,
     };
-    save_door_secret(store, keychain, &stored)?;
+    save_door_secret_for_pen(store, keychain, &stored)?;
 
     if let Err(err) = client
         .pobox_open_door(&opener_sk, &rec.group_id, &payload)

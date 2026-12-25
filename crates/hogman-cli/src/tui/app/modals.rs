@@ -18,6 +18,22 @@ use super::super::state::{
 use super::keys::{resolve_copy_payload, trigger_close_door_for_pen};
 use super::{DoorKnockDecision, KeyAction};
 
+/// Clears the active confirmation modal input and records a single fail-closed `N3` warning
+/// when a Windows rapid-burst paste is detected.
+#[cfg(any(windows, test))]
+pub(super) fn reject_confirmation_rapid_burst(state: &mut TuiState) {
+    const MSG: &str = "Paste disabled during confirmation prompts — type your answer manually.";
+    if let Some(ref mut modal) = state.modal
+        && modal.is_confirmation()
+    {
+        if let Some(input) = modal.active_input_mut() {
+            input.clear();
+        }
+        modal.set_error(Some(MSG.to_owned()));
+        state.push_log(LogLevel::Warn, MSG);
+    }
+}
+
 /// Re-checks fail-closed pen mutability at submission time so a pen transitioning to
 /// `pending_delete` / `frozen` / `quarantined` / `pending` (or disappearing) while a modal is
 /// already open can never execute a mutation.

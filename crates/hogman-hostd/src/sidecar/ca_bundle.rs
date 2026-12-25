@@ -1,5 +1,5 @@
-use std::fs::{self, File};
-use std::io::BufReader;
+use std::fs::{self, OpenOptions};
+use std::io::{Cursor, Read as _};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -19,6 +19,12 @@ pub const DEFAULT_BAKED_CA_TIMESTAMP_PATH: &str = "/etc/ssl/certs/ca-certificate
 
 /// Staleness warning threshold for the baked CA bundle (12 months = 365 days).
 pub const BAKED_CA_STALE_THRESHOLD_SECS: u64 = 365 * 24 * 60 * 60;
+
+/// Maximum permitted byte size of a CA bundle PEM file (`1 MiB`).
+pub const MAX_CA_BUNDLE_FILE_BYTES: u64 = 1024 * 1024;
+
+/// Maximum permitted byte size of the baked CA bundle timestamp file (`64 bytes`).
+const MAX_CA_TIMESTAMP_FILE_BYTES: u64 = 64;
 
 /// Configuration for CA bundle resolution in `hogman-hostd` / sealed sidecars.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -98,7 +104,12 @@ impl CaBundleReport {
         let mut store = RootCertStore::empty();
         store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         for cert in &self.loaded_pem_certs {
-            let _ = store.add(cert.clone());
+            if let Err(err) = store.add(cert.clone()) {
+                warn!(
+                    %err,
+                    "skipping rejected custom root CA certificate when building RootCertStore"
+                );
+            }
         }
         store
     }
@@ -119,7 +130,12 @@ pub fn load_ca_bundle(
     let env_path = std::env::var_os("SSL_CERT_FILE")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from);
-    load_ca_bundle_with_env(config, ssl_cert_file_override, env_path.as_deref(), now_unix)
+    load_ca_bundle_with_env(
+        config,
+        ssl_cert_file_override,
+        env_path.as_deref(),
+        now_unix,
+    )
 }
 
 /// Internal deterministic implementation of [`load_ca_bundle`] accepting an explicit
@@ -130,8 +146,11 @@ pub(crate) fn load_ca_bundle_with_env(
     env_ssl_cert_file: Option<&Path>,
     now_unix: u64,
 ) -> Result<CaBundleReport> {
-    let (baked_bundle_stale, baked_bundle_age_days) =
-        check_baked_ca_staleness(&config.baked_ca_path, &config.baked_ca_timestamp_path, now_unix);
+    let (baked_bundle_stale, baked_bundle_age_days) = check_baked_ca_staleness(
+        &config.baked_ca_path,
+        &config.baked_ca_timestamp_path,
+        now_unix,
+    );
 
     if baked_bundle_stale {
         warn!(
@@ -189,16 +208,70 @@ pub(crate) fn load_ca_bundle_with_env(
     })
 }
 
+fn read_bounded_readonly_regular_file(path: &Path, max_bytes: u64, label: &str) -> Result<Vec<u8>> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        // Allow standard distro read-only symlinks (e.g. /etc/ssl/certs/ca-certificates.crt)
+        // while still setting O_NONBLOCK so FIFOs/devices can never block startup.
+        opts.custom_flags(super::unix_o_nonblock());
+    }
+    let file = opts.open(path).map_err(|err| {
+        HostdError::Sidecar(format!("failed to open {label} {}: {err}", path.display()))
+    })?;
+    let meta = file.metadata().map_err(|err| {
+        HostdError::Sidecar(format!("failed to fstat {label} {}: {err}", path.display()))
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(HostdError::Sidecar(format!(
+            "{label} {} must be a regular file",
+            path.display()
+        )));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = meta.permissions().mode() & 0o7777;
+        if (mode & 0o022) != 0 {
+            return Err(HostdError::Sidecar(format!(
+                "{label} {} has unsafe permissions {:04o}; must not be group- or world-writable",
+                path.display(),
+                mode
+            )));
+        }
+    }
+
+    let limit = max_bytes.saturating_add(1);
+    let mut bytes = Vec::new();
+    file.take(limit).read_to_end(&mut bytes).map_err(|err| {
+        HostdError::Sidecar(format!("failed to read {label} {}: {err}", path.display()))
+    })?;
+    if (bytes.len() as u64) > max_bytes {
+        return Err(HostdError::Sidecar(format!(
+            "{label} {} exceeds maximum allowed size of {max_bytes} bytes",
+            path.display()
+        )));
+    }
+    Ok(bytes)
+}
+
 fn check_baked_ca_staleness(
     baked_ca_path: &Path,
     timestamp_path: &Path,
     now_unix: u64,
 ) -> (bool, Option<u64>) {
-    let build_unix = if let Ok(raw) = fs::read_to_string(timestamp_path)
+    let build_unix = if let Ok(bytes) = read_bounded_readonly_regular_file(
+        timestamp_path,
+        MAX_CA_TIMESTAMP_FILE_BYTES,
+        "CA bundle timestamp",
+    ) && let Ok(raw) = std::str::from_utf8(&bytes)
         && let Ok(ts) = raw.trim().parse::<u64>()
     {
         Some(ts)
     } else if let Ok(meta) = fs::metadata(baked_ca_path)
+        && meta.file_type().is_file()
         && let Ok(mtime) = meta.modified()
         && let Ok(dur) = mtime.duration_since(UNIX_EPOCH)
     {
@@ -216,10 +289,8 @@ fn check_baked_ca_staleness(
 }
 
 fn read_pem_certs(path: &Path) -> Result<Vec<CertificateDer<'static>>> {
-    let file = File::open(path).map_err(|err| {
-        HostdError::Sidecar(format!("failed to open CA bundle {}: {err}", path.display()))
-    })?;
-    let mut reader = BufReader::new(file);
+    let bytes = read_bounded_readonly_regular_file(path, MAX_CA_BUNDLE_FILE_BYTES, "CA bundle")?;
+    let mut reader = Cursor::new(&bytes);
     let mut certs = Vec::new();
     for item in rustls_pemfile::certs(&mut reader) {
         let cert = item.map_err(|err| {

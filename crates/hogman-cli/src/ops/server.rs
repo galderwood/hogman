@@ -366,7 +366,7 @@ pub async fn server_enable(
         }
         .sign(&sk_owner)?;
         state.apply_entry(set_host_entry.clone(), None)?;
-        store.persist_pending_op(&set_host_entry)?;
+        store.persist_pending_op_if_pen_active(&set_host_entry)?;
         client
             .append_entry(&sk_owner, &rec.group_id, &set_host_entry, None, &[])
             .await?;
@@ -407,7 +407,7 @@ pub async fn server_enable(
     }
     .sign(&sk_owner)?;
     state.apply_entry(grant_entry.clone(), None)?;
-    store.persist_pending_op(&grant_entry)?;
+    store.persist_pending_op_if_pen_active(&grant_entry)?;
     client
         .append_entry(&sk_owner, &rec.group_id, &grant_entry, None, &[])
         .await?;
@@ -430,23 +430,27 @@ pub async fn server_enable(
 
     let hydrated_dir = hydrated.snapshot;
     let hydrated_dir_seq = hydrated.dir_seq;
-    store.mutate_pen_atomic(&rec.group_id, |updated_rec| {
-        updated_rec.record_verified_authority_head(&state);
-        updated_rec.owner_epoch = state.owner_epoch();
-        updated_rec.is_host = state.is_host_active(&updated_rec.device_pubkey);
-        if (updated_rec.owner_epoch, updated_rec.gmk_epoch)
-            == (state.owner_epoch(), state.gmk_epoch())
-            && hydrated_dir_seq >= updated_rec.directory_seq
-        {
-            updated_rec.directory = Some(hydrated_dir);
-            updated_rec.directory_seq = hydrated_dir_seq;
-        }
-        if let Some(ar) = auto_renew_record {
-            updated_rec.record_auto_renew_grant(ar);
-        }
-        Ok(())
-    })?;
-    store.save_pen_authority_log(&state)?;
+    store.mutate_pen_with_locked_post_commit(
+        &rec.group_id,
+        Some(&state),
+        |updated_rec| {
+            updated_rec.record_verified_authority_head(&state);
+            updated_rec.owner_epoch = state.owner_epoch();
+            updated_rec.is_host = state.is_host_active(&updated_rec.device_pubkey);
+            if (updated_rec.owner_epoch, updated_rec.gmk_epoch)
+                == (state.owner_epoch(), state.gmk_epoch())
+                && hydrated_dir_seq >= updated_rec.directory_seq
+            {
+                updated_rec.directory = Some(hydrated_dir);
+                updated_rec.directory_seq = hydrated_dir_seq;
+            }
+            if let Some(ar) = auto_renew_record {
+                updated_rec.record_auto_renew_grant(ar);
+            }
+            Ok(())
+        },
+        |_, _| Ok(()),
+    )?;
 
     Ok(ServerEnableOutcome {
         group_id: rec.group_id,
@@ -544,7 +548,7 @@ pub async fn server_disable(
     }
     .sign(&sk_owner)?;
     state.apply_entry(set_host_entry.clone(), None)?;
-    store.persist_pending_op(&set_host_entry)?;
+    store.persist_pending_op_if_pen_active(&set_host_entry)?;
     client
         .append_entry(&sk_owner, &rec.group_id, &set_host_entry, None, &[])
         .await?;
@@ -553,21 +557,26 @@ pub async fn server_disable(
 
     let hydrated_dir = hydrated.snapshot;
     let hydrated_dir_seq = hydrated.dir_seq;
-    store.mutate_pen_atomic(&rec.group_id, |updated_rec| {
-        updated_rec.record_verified_authority_head(&state);
-        updated_rec.owner_epoch = state.owner_epoch();
-        updated_rec.is_host = state.is_host_active(&updated_rec.device_pubkey);
-        if (updated_rec.owner_epoch, updated_rec.gmk_epoch)
-            == (state.owner_epoch(), state.gmk_epoch())
-            && hydrated_dir_seq >= updated_rec.directory_seq
-        {
-            updated_rec.directory = Some(hydrated_dir);
-            updated_rec.directory_seq = hydrated_dir_seq;
-        }
-        updated_rec.remove_auto_renew_for_host(&target_pubkey);
-        Ok(())
-    })?;
-    store.save_pen_authority_log(&state)?;
+    store.mutate_pen_with_locked_post_commit(
+        &rec.group_id,
+        Some(&state),
+        |updated_rec| {
+            updated_rec.record_verified_authority_head(&state);
+            updated_rec.owner_epoch = state.owner_epoch();
+            updated_rec.is_host = state.is_host_active(&updated_rec.device_pubkey);
+            if (updated_rec.owner_epoch, updated_rec.gmk_epoch)
+                == (state.owner_epoch(), state.gmk_epoch())
+                && hydrated_dir_seq >= updated_rec.directory_seq
+            {
+                updated_rec.directory = Some(hydrated_dir);
+                updated_rec.directory_seq = hydrated_dir_seq;
+            }
+            updated_rec.remove_auto_renew_for_host(&target_pubkey);
+            updated_rec.reconcile_share_pins_with_state(&state);
+            Ok(())
+        },
+        |_, _| Ok(()),
+    )?;
 
     Ok(ServerDisableOutcome {
         group_id: rec.group_id,

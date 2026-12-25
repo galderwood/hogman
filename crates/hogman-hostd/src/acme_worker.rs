@@ -29,7 +29,7 @@ use hogman_acme::{
 };
 use hogman_dag::{PenSlugBinding, PenSlugBindingStatus, SignupAdmissionVoucher};
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 use crate::acl::AclController;
 use crate::config::{
@@ -677,7 +677,16 @@ pub fn spawn_acme_worker(
                     break;
                 }
 
-                match cert_manager.check_ari_renewal(fqdn).await {
+                let ari_res = tokio::select! {
+                    biased;
+                    _ = self_revoked.cancelled() => {
+                        quarantine_clear_certs(&acl, &cert_resolver, &cert_manager, &mut cert_status);
+                        return;
+                    }
+                    _ = cancel.cancelled() => return,
+                    res = cert_manager.check_ari_renewal(fqdn) => res,
+                };
+                match ari_res {
                     Ok(RenewalDecision::UpToDate {
                         renew_at_unix,
                         next_check_unix,
@@ -765,7 +774,16 @@ pub fn spawn_acme_worker(
                     );
                 }
 
-                match cert_manager.ensure_certificate(fqdn).await {
+                let ensure_res = tokio::select! {
+                    biased;
+                    _ = self_revoked.cancelled() => {
+                        quarantine_clear_certs(&acl, &cert_resolver, &cert_manager, &mut cert_status);
+                        return;
+                    }
+                    _ = cancel.cancelled() => return,
+                    res = cert_manager.ensure_certificate(fqdn) => res,
+                };
+                match ensure_res {
                     Ok(issued) => {
                         if self_revoked.is_cancelled() {
                             quarantine_clear_certs(
@@ -803,7 +821,15 @@ pub fn spawn_acme_worker(
                         {
                             cert_resolver.remove_cert(fqdn);
                             fqdns_with_active_grant.remove(fqdn);
-                            let _ = cert_manager.gc_deleted_shares(&fqdns_with_active_grant);
+                            if let Err(err) =
+                                cert_manager.gc_deleted_shares(&fqdns_with_active_grant)
+                            {
+                                warn!(
+                                    fqdn = %fqdn,
+                                    %err,
+                                    "failed wiping disk certificate files after losing active Layer-0 CertGrant"
+                                );
+                            }
                             cert_status.set(
                                 fqdn,
                                 ShareCertStatus::error("no active Layer-0 CertGrant for share"),
@@ -841,7 +867,21 @@ pub fn spawn_acme_worker(
                                 );
                             }
                         }
-                        if let Err(err) = ns1_client.record_issued(fqdn, &issued.cert_pem).await {
+                        let record_res = tokio::select! {
+                            biased;
+                            _ = self_revoked.cancelled() => {
+                                quarantine_clear_certs(
+                                    &acl,
+                                    &cert_resolver,
+                                    &cert_manager,
+                                    &mut cert_status,
+                                );
+                                return;
+                            }
+                            _ = cancel.cancelled() => return,
+                            res = ns1_client.record_issued(fqdn, &issued.cert_pem) => res,
+                        };
+                        if let Err(err) = record_res {
                             warn!(
                                 fqdn = %fqdn,
                                 %err,
@@ -1249,11 +1289,21 @@ fn quarantine_clear_certs(
 ) {
     cert_resolver.clear();
     if acl.is_self_revoked() {
-        let _ = cert_manager.gc_deleted_shares(&HashSet::new());
+        let gc_res = cert_manager.gc_deleted_shares(&HashSet::new());
         cert_status.clear();
-        warn!(
-            "hogman-hostd quarantined by Layer-0 revocation; cleared TLS certs and stopping ACME worker"
-        );
+        match gc_res {
+            Ok(_) => {
+                warn!(
+                    "hogman-hostd quarantined by Layer-0 revocation; cleared TLS certs and stopping ACME worker"
+                );
+            }
+            Err(err) => {
+                error!(
+                    %err,
+                    "hogman-hostd quarantined by Layer-0 revocation; in-memory TLS certs cleared, but failed wiping disk certs"
+                );
+            }
+        }
     } else {
         warn!(
             "hogman-hostd failed closed due to unverified authority state; cleared in-memory TLS certs and stopping ACME worker without wiping cached disk certs"
@@ -1518,6 +1568,183 @@ mod tests {
 
         cancel.cancel();
         let _ = handle.await;
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn acme_worker_cancels_promptly_during_stalled_issuance() {
+        use hogman_dag::{
+            AuthorityState, DirectorySnapshot, EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk,
+            GrantId, HybridKemKeyPair, IssueCertGrantOp, LogOp, PROTOCOL_VERSION, SigAlg,
+            UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_directory, sign_acme_root_grant,
+            sign_device_pop, sign_genesis_freshness_attestation, wrap_gmk,
+        };
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        hogman_net::ensure_crypto_provider();
+        let owner_sk = Ed25519SecretKey::generate().unwrap();
+        let host_sk = Ed25519SecretKey::generate().unwrap();
+        let host_pk = host_sk.public_key();
+        let (group_id, rb) = GeneratedRecoveryBundle::generate_for_genesis(
+            &owner_sk.public_key(),
+            WrapAlg::X25519MlKem768,
+        )
+        .unwrap();
+        let host_kem = HybridKemKeyPair::generate_with_alg(WrapAlg::X25519MlKem768).unwrap();
+        let host_ek = host_kem.public_key().unwrap();
+        let host_pop = sign_device_pop(&host_sk, &group_id, &host_ek).unwrap();
+        let gmk = Gmk::generate().unwrap();
+        let now_unix = system_unix_secs();
+        let dir = DirectorySnapshot {
+            pen_name: "Test Pen".to_owned(),
+            pen_slug: "mypen".to_owned(),
+            ..Default::default()
+        };
+        let genesis = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: 1,
+            prev_hash: EntryHash::ZERO,
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: owner_sk.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::Genesis(Box::new(GenesisOp {
+                pk_owner: owner_sk.public_key(),
+                owner_key_alg: SigAlg::Ed25519,
+                pk_recovery: rb.pk_recovery,
+                recovery_key_alg: SigAlg::Ed25519,
+                ek_recovery: rb.ek_recovery.clone(),
+                enc_dk_recovery: rb.enc_dk_recovery.clone(),
+                initial_device_pubkey: host_pk,
+                initial_device_key_alg: SigAlg::Ed25519,
+                initial_device_ek: host_ek.clone(),
+                initial_device_pop: host_pop,
+                initial_device_is_host: true,
+                initial_device_wrap: wrap_gmk(&gmk, &host_ek, &group_id, 1, 1, &host_pk).unwrap(),
+                recovery_wrap: wrap_gmk(&gmk, &rb.ek_recovery, &group_id, 1, 1, &rb.pk_recovery)
+                    .unwrap(),
+                key_commit: compute_key_commit(&group_id, 1, 1, &gmk),
+                directory: encrypt_directory(
+                    &gmk,
+                    &group_id,
+                    1,
+                    1,
+                    1,
+                    &owner_sk.public_key(),
+                    &dir,
+                )
+                .unwrap(),
+                min_sig_alg: SigAlg::Ed25519,
+                min_wrap_alg: WrapAlg::X25519MlKem768,
+                freshness_attestation: sign_genesis_freshness_attestation(
+                    &rb.sk_recovery,
+                    group_id,
+                    now_unix - 60,
+                )
+                .unwrap(),
+                owner_ek_hash: None,
+            })),
+        }
+        .sign(&owner_sk)
+        .unwrap();
+        let mut state = AuthorityState::from_genesis(genesis).unwrap();
+        let grant_id = GrantId([0x42; 16]);
+        let expires_at_unix = now_unix + 3600;
+        let grant_entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: 2,
+            prev_hash: state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: owner_sk.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: LogOp::IssueCertGrant(IssueCertGrantOp {
+                grant_id,
+                host_pubkey: host_pk,
+                expires_at_unix,
+                ns1_grant_sig: sign_acme_root_grant(
+                    &owner_sk,
+                    &group_id,
+                    1,
+                    &grant_id,
+                    &host_pk,
+                    expires_at_unix,
+                ),
+            }),
+        }
+        .sign(&owner_sk)
+        .unwrap();
+        state.apply_entry(grant_entry, None).unwrap();
+        let acl = AclController::new(state, host_pk, Some(host_sk.clone())).unwrap();
+
+        // Stalled CA listener: accepts TCP connection and never sends a response.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(Notify::new());
+        let accepted_srv = Arc::clone(&accepted);
+        let stalled_srv = tokio::spawn(async move {
+            if let Ok((_sock, _)) = listener.accept().await {
+                accepted_srv.notify_one();
+                std::future::pending::<()>().await;
+            }
+        });
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "hm-worker-cancel-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cancel = CancellationToken::new();
+        let handle = spawn_acme_worker(
+            AcmeWorkerParams {
+                acl,
+                cert_resolver: ShareCertResolver::new(),
+                pen_apex: "pens.example".to_owned(),
+                storage_dir: temp_dir.clone(),
+                cert_status_file: None,
+                acme_config: AcmeHostdConfig {
+                    ns1_url: url::Url::parse(&format!("http://{addr}")).unwrap(),
+                    directory_url: Some(
+                        url::Url::parse(&format!("http://{addr}/directory")).unwrap(),
+                    ),
+                    fallback_directory_url: None,
+                    disable_gts_fallback: true,
+                    contact_email: None,
+                    custom_root_pem_path: None,
+                    propagation_delay_ms: 0,
+                    renewal_check_interval_secs: 3600,
+                },
+                pen_admission: new_pen_admission_slot(None, None),
+                shares: vec![web_share("app--mypen.pens.example")],
+                shares_watch: None,
+                host_secret_key_bytes: *host_sk.as_bytes(),
+                allow_insecure_http: true,
+                clock: Some(Arc::new(move || now_unix)),
+            },
+            cancel.clone(),
+        )
+        .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(3), accepted.notified())
+            .await
+            .expect("worker must enter ensure_certificate and connect to stalled CA");
+
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_millis(500), handle)
+            .await
+            .expect("ACME worker must cancel promptly during stalled issuance instead of waiting for HTTP timeout")
+            .unwrap();
+
+        stalled_srv.abort();
         let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

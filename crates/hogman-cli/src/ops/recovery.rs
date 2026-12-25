@@ -19,7 +19,7 @@ use hogman_dag::{
 use crate::registry_client::{RegistryClient, WrapUpload};
 use crate::state::{
     ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore, PenClientRecord, PenLifecycleStatus,
-    load_authority_state_from_file_with_pin,
+    load_authority_state_from_file_with_pin, load_authority_state_from_user_file_with_pin,
 };
 
 use super::directory::publish_directory_with_state;
@@ -343,7 +343,7 @@ pub async fn plan_recover_rotate_owner(
     }
 
     let state = if let Some(path) = authority_log_override {
-        let st = load_authority_state_from_file_with_pin(
+        let st = load_authority_state_from_user_file_with_pin(
             path,
             &rec.genesis_hash,
             &rec.genesis_pk_owner,
@@ -632,13 +632,29 @@ pub async fn execute_recover_rotate_owner(
         )?);
     }
 
-    // Stage replacement owner keys in pending slots and persist pending RotateOwner BEFORE
-    // network I/O; promote both pending keys to active slots ONLY once accepted by registry
-    // (or immediately in --offline mode) so a transient network failure never clobbers the
-    // active epoch's owner key material.
-    store_pending_owner_secret_key(keychain, rec.group_id, new_owner_epoch, &sk_owner_new)?;
-    store_pending_owner_kem_keypair(keychain, rec.group_id, new_owner_epoch, &owner_kem_new)?;
-    store.persist_pending_op(&rotate_entry)?;
+    // Stage replacement owner keys in pending slots and persist pending RotateOwner under ONE
+    // exclusive `.state.lock` BEFORE network I/O; promote both pending keys to active slots ONLY
+    // once accepted by registry (or immediately in --offline mode) so a transient network failure
+    // never clobbers the active epoch's owner key material and a concurrent `hogman leave` cannot
+    // race with staged files.
+    store.mutate_pen_with_locked_post_commit(
+        &rec.group_id,
+        None,
+        |_| Ok(()),
+        |_rec, root_dir| {
+            store_pending_owner_secret_key(keychain, rec.group_id, new_owner_epoch, &sk_owner_new)
+                .map_err(|e| crate::CliError::Config(e.to_string()))?;
+            store_pending_owner_kem_keypair(
+                keychain,
+                rec.group_id,
+                new_owner_epoch,
+                &owner_kem_new,
+            )
+            .map_err(|e| crate::CliError::Config(e.to_string()))?;
+            ClientStore::write_pending_op_locked(root_dir, &rotate_entry)?;
+            Ok(())
+        },
+    )?;
 
     let mut registry_synced = false;
     if let Some(ref client) = client_opt {
@@ -655,60 +671,70 @@ pub async fn execute_recover_rotate_owner(
         registry_synced = true;
     }
 
-    keychain.store_secret(
-        &KeychainSlot::owner_key(rec.group_id),
-        KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
-        sk_owner_new.as_bytes(),
-    )?;
-    store_owner_kem_keypair(keychain, rec.group_id, &owner_kem_new)?;
-    delete_pending_owner_secret_key(keychain, rec.group_id)?;
-    delete_pending_owner_kem_keypair(keychain, rec.group_id)?;
-    store_pen_gmk(keychain, rec.group_id, &new_gmk)?;
-
     let dir_for_store = dir_snap.clone();
-    store.mutate_pen_atomic(&rec.group_id, |updated_rec| {
-        updated_rec.record_verified_authority_head(&state);
-        updated_rec.owner_epoch = state.owner_epoch();
-        updated_rec.min_owner_epoch = updated_rec.min_owner_epoch.max(state.owner_epoch());
-        updated_rec.recovery_epoch = state.recovery_epoch();
-        updated_rec.gmk_epoch = state.gmk_epoch();
-        updated_rec.pk_owner = state.pk_owner();
-        updated_rec.pk_recovery = state.pk_recovery();
-        updated_rec.pen_slug_binding = Some(pen_slug_binding);
-        updated_rec.freshness_attestation = Some(post_freshness);
-        if state
-            .active_devices()
-            .contains_key(&updated_rec.device_pubkey)
-        {
-            updated_rec.status = PenLifecycleStatus::Active;
-            updated_rec.is_host = state.is_host_active(&updated_rec.device_pubkey);
-        } else {
-            let existing_revoked_seq = match &updated_rec.status {
-                PenLifecycleStatus::Quarantined { revoked_at_seq, .. } => *revoked_at_seq,
-                _ => None,
-            };
-            let reason = if local_device_already_revoked {
-                "local device was permanently revoked in Layer-0 prior to RotateOwner; re-enroll a fresh device under the rotated owner key".to_owned()
+    store.mutate_pen_with_locked_post_commit(
+        &rec.group_id,
+        Some(&state),
+        |updated_rec| {
+            updated_rec.record_verified_authority_head(&state);
+            updated_rec.owner_epoch = state.owner_epoch();
+            updated_rec.min_owner_epoch = updated_rec.min_owner_epoch.max(state.owner_epoch());
+            updated_rec.recovery_epoch = state.recovery_epoch();
+            updated_rec.gmk_epoch = state.gmk_epoch();
+            updated_rec.pk_owner = state.pk_owner();
+            updated_rec.pk_recovery = state.pk_recovery();
+            updated_rec.pen_slug_binding = Some(pen_slug_binding);
+            updated_rec.freshness_attestation = Some(post_freshness);
+            if state
+                .active_devices()
+                .contains_key(&updated_rec.device_pubkey)
+            {
+                updated_rec.status = PenLifecycleStatus::Active;
+                updated_rec.is_host = state.is_host_active(&updated_rec.device_pubkey);
             } else {
-                "local device was revoked during RotateOwner; re-enroll a fresh device under the rotated owner key".to_owned()
-            };
-            updated_rec.status = PenLifecycleStatus::Quarantined {
-                reason,
-                revoked_at_seq: Some(existing_revoked_seq.unwrap_or_else(|| state.head_seq())),
-                webview_cache_purged: true,
-            };
-            updated_rec.is_host = false;
-        }
-        updated_rec.directory_seq = 0;
-        updated_rec.directory = Some(dir_for_store);
-        // Strip any potentially thief-edited relay allowlist overrides before publishing
-        // the clean recovery directory snapshot.
-        updated_rec.owner_signed_relay_urls.clear();
-        updated_rec.reset_host_shares_for_new_epoch();
-        updated_rec.prune_auto_renew_against_state(&state);
-        Ok(())
-    })?;
-    store.save_pen_authority_log(&state)?;
+                let existing_revoked_seq = match &updated_rec.status {
+                    PenLifecycleStatus::Quarantined { revoked_at_seq, .. } => *revoked_at_seq,
+                    _ => None,
+                };
+                let reason = if local_device_already_revoked {
+                    "local device was permanently revoked in Layer-0 prior to RotateOwner; re-enroll a fresh device under the rotated owner key".to_owned()
+                } else {
+                    "local device was revoked during RotateOwner; re-enroll a fresh device under the rotated owner key".to_owned()
+                };
+                updated_rec.status = PenLifecycleStatus::Quarantined {
+                    reason,
+                    revoked_at_seq: Some(existing_revoked_seq.unwrap_or_else(|| state.head_seq())),
+                    webview_cache_purged: true,
+                };
+                updated_rec.is_host = false;
+            }
+            updated_rec.directory_seq = 0;
+            updated_rec.directory = Some(dir_for_store);
+            // Strip any potentially thief-edited relay allowlist overrides before publishing
+            // the clean recovery directory snapshot.
+            updated_rec.owner_signed_relay_urls.clear();
+            updated_rec.reset_host_shares_for_new_epoch();
+            updated_rec.reconcile_share_pins_with_state(&state);
+            updated_rec.prune_auto_renew_against_state(&state);
+            Ok(())
+        },
+        |_updated_rec, _root_dir| {
+            keychain.store_secret(
+                &KeychainSlot::owner_key(rec.group_id),
+                KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+                sk_owner_new.as_bytes(),
+            )?;
+            store_owner_kem_keypair(keychain, rec.group_id, &owner_kem_new)
+                .map_err(|e| crate::CliError::Config(e.to_string()))?;
+            delete_pending_owner_secret_key(keychain, rec.group_id)
+                .map_err(|e| crate::CliError::Config(e.to_string()))?;
+            delete_pending_owner_kem_keypair(keychain, rec.group_id)
+                .map_err(|e| crate::CliError::Config(e.to_string()))?;
+            store_pen_gmk(keychain, rec.group_id, &new_gmk)
+                .map_err(|e| crate::CliError::Config(e.to_string()))?;
+            Ok(())
+        },
+    )?;
 
     let pub_out = publish_directory_with_state(
         store,

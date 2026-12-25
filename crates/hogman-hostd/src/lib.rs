@@ -50,6 +50,7 @@ use thiserror::Error;
 use tokio::sync::{Mutex, Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
+use zeroize::Zeroize;
 
 use crate::acl::{
     ALPN_REVOCATION_PUSH, AclController, DEFAULT_LOG_PUSH_READ_TIMEOUT, ExternalEntriesHook,
@@ -189,7 +190,7 @@ impl fmt::Debug for EmbeddedHostdOptions {
 pub struct HostdServer {
     config: HostdConfig,
     embedded: bool,
-    embedded_host_secret_key: Option<Ed25519SecretKey>,
+    host_secret_key_for_acme: Ed25519SecretKey,
     endpoint: Arc<ManagedPenEndpoint>,
     acl: Arc<AclController>,
     http_proxy: Arc<HttpProxyServer>,
@@ -226,10 +227,24 @@ impl HostdServer {
     /// Initializes a standalone [`HostdServer`] from local [`HostdConfig`], an initial verified
     /// Layer-0 [`AuthorityState`], and a [`ShareCertResolver`] (populated from
     /// `hogman-acme::CertManager` or local single-SAN certs).
+    /// Starts `HostdServer` (binding its dedicated `ManagedPenEndpoint`).
     pub async fn start(
         config: HostdConfig,
         authority_state: AuthorityState,
         cert_resolver: Arc<ShareCertResolver>,
+    ) -> Result<Arc<Self>> {
+        Self::start_with_pid_guard(config, authority_state, cert_resolver, None).await
+    }
+
+    /// Starts `HostdServer`, adopting an already-held `preacquired_pid_guard` if provided
+    /// (used by `hogman hostd serve` to hold `hostd.pid.lock` before probing sibling
+    /// `daemon.lock` and before binding `ManagedPenEndpoint`, eliminating the check-then-act
+    /// mutual-exclusion race window).
+    pub async fn start_with_pid_guard(
+        mut config: HostdConfig,
+        authority_state: AuthorityState,
+        cert_resolver: Arc<ShareCertResolver>,
+        preacquired_pid_guard: Option<PidFileGuard>,
     ) -> Result<Arc<Self>> {
         hogman_net::ensure_crypto_provider();
         config.validate()?;
@@ -255,10 +270,13 @@ impl HostdServer {
         let pen_admission =
             new_pen_admission_slot(initial_pen_slug_binding, config.admission_voucher.clone());
 
-        let secret_bytes = config.secret_key_bytes()?;
+        let mut secret_bytes = config.secret_key_bytes()?;
         let host_sk = Ed25519SecretKey::from_bytes(secret_bytes);
+        let host_secret_key_for_acme = Ed25519SecretKey::from_bytes(secret_bytes);
+        config.scrub_secret_key();
         let host_pubkey = host_sk.public_key();
         if !authority_state.is_host_active(&host_pubkey) {
+            secret_bytes.zeroize();
             return Err(HostdError::Forbidden(
                 "device is not an active server (`is_host=false` or revoked); enroll with `hogman knock --server` to run hogman-hostd"
                     .to_owned(),
@@ -269,13 +287,20 @@ impl HostdServer {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let ca_report = load_ca_bundle(&config.ca_bundle, None, now_unix)?;
+        let ca_report = match load_ca_bundle(&config.ca_bundle, None, now_unix) {
+            Ok(report) => report,
+            Err(err) => {
+                secret_bytes.zeroize();
+                return Err(err);
+            }
+        };
 
         let mut ep_cfg = PenEndpointConfig::new(
             *config.group_id.as_bytes(),
             secret_bytes,
             config.allowed_relay_urls.clone(),
         );
+        secret_bytes.zeroize();
         ep_cfg.allow_relay_disabled = config.allow_relay_disabled;
         ep_cfg.allow_insecure_http = config.allow_insecure_http;
         ep_cfg.bind_addrs = config.bind_addrs.clone();
@@ -285,6 +310,14 @@ impl HostdServer {
             ALPN_REVOCATION_PUSH.to_vec(),
         ];
         ep_cfg.ca_mode = ca_report.to_net_ca_root_mode(config.sealed_sidecar);
+
+        let pid_file_guard = match preacquired_pid_guard {
+            Some(guard) => Some(guard),
+            None => match config.effective_pid_file() {
+                Some(pid_path) => Some(write_pid_file(&pid_path)?),
+                None => None,
+            },
+        };
 
         let endpoint = ManagedPenEndpoint::bind(ep_cfg).await?;
         let dial_guard = DialGuard::new();
@@ -345,15 +378,10 @@ impl HostdServer {
         #[cfg(unix)]
         let sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
 
-        let pid_file_guard = match config.effective_pid_file() {
-            Some(pid_path) => Some(write_pid_file(&pid_path)?),
-            None => None,
-        };
-
         Ok(Arc::new(Self {
             config,
             embedded: false,
-            embedded_host_secret_key: None,
+            host_secret_key_for_acme,
             endpoint,
             acl,
             http_proxy,
@@ -391,13 +419,13 @@ impl HostdServer {
     ///   (`[ALPN_WEB, ALPN_GAME, ALPN_REVOCATION_PUSH]`) on the shared endpoint only after
     ///   all validation and share preparation succeed.
     pub async fn start_embedded(
-        config: HostdConfig,
+        mut config: HostdConfig,
         authority_state: AuthorityState,
         cert_resolver: Arc<ShareCertResolver>,
         opts: EmbeddedHostdOptions,
     ) -> Result<Arc<Self>> {
         hogman_net::ensure_crypto_provider();
-        let (host_sk, embedded_host_secret_key) = match opts.host_secret_key {
+        let (host_sk, host_secret_key_for_acme) = match opts.host_secret_key {
             Some(sk) => {
                 if !config.host_secret_key_hex.trim().is_empty()
                     || config.host_secret_key_file.is_some()
@@ -409,14 +437,18 @@ impl HostdServer {
                 }
                 config.validate_without_secret_key()?;
                 let acme_copy = Ed25519SecretKey::from_bytes(*sk.as_bytes());
-                (sk, Some(acme_copy))
+                (sk, acme_copy)
             }
             None => {
                 config.validate()?;
-                let secret_bytes = config.secret_key_bytes()?;
-                (Ed25519SecretKey::from_bytes(secret_bytes), None)
+                let mut secret_bytes = config.secret_key_bytes()?;
+                let sk = Ed25519SecretKey::from_bytes(secret_bytes);
+                let acme_copy = Ed25519SecretKey::from_bytes(secret_bytes);
+                secret_bytes.zeroize();
+                (sk, acme_copy)
             }
         };
+        config.scrub_secret_key();
 
         if opts.max_inbound_connections == 0 {
             return Err(HostdError::Config(
@@ -537,7 +569,7 @@ impl HostdServer {
         Ok(Arc::new(Self {
             config,
             embedded: true,
-            embedded_host_secret_key,
+            host_secret_key_for_acme,
             endpoint: opts.endpoint,
             acl,
             http_proxy,
@@ -618,6 +650,13 @@ impl HostdServer {
         &self.acl
     }
 
+    /// Cancels all active ACL sessions and closes all tracked inbound QUIC connections
+    /// with `close_code` and `reason` (used during embedded teardown after `run_task.abort()`).
+    pub fn cancel_all_sessions_and_connections(&self, close_code: u32, reason: &[u8]) {
+        self.acl
+            .cancel_all_sessions_and_connections(close_code, reason);
+    }
+
     /// Returns the [`HttpProxyServer`].
     pub fn http_proxy(&self) -> &Arc<HttpProxyServer> {
         &self.http_proxy
@@ -691,7 +730,7 @@ impl HostdServer {
                 let path = cfg_path.clone();
                 let expected_gid = self.config.group_id;
                 tokio::task::spawn_blocking(move || {
-                    let reloaded = HostdConfig::load_from_file_unvalidated(&path)?;
+                    let mut reloaded = HostdConfig::load_from_file_unvalidated(&path)?;
                     if reloaded.group_id != expected_gid {
                         return Err(HostdError::Config(format!(
                             "reloaded hostd config group_id {} does not match running group_id {}",
@@ -709,7 +748,10 @@ impl HostdServer {
                             voucher,
                         )?;
                     }
-                    Ok::<_, HostdError>((reloaded.pen_slug_binding, reloaded.admission_voucher))
+                    Ok::<_, HostdError>((
+                        reloaded.pen_slug_binding.take(),
+                        reloaded.admission_voucher.take(),
+                    ))
                 })
                 .await
                 .map_err(|err| {
@@ -936,9 +978,57 @@ impl HostdServer {
     /// optional background single-SAN ACME worker until `cancel` fires or this host itself is
     /// revoked into Quarantined state.
     pub async fn run(self: &Arc<Self>, cancel: CancellationToken) -> Result<()> {
-        let worker_cancel = cancel.child_token();
+        struct CancelOnDrop(CancellationToken);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.cancel();
+            }
+        }
 
-        let watch_handle = if self.embedded {
+        struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+        impl AbortOnDrop {
+            fn take(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+                self.0.take()
+            }
+            fn is_some(&self) -> bool {
+                self.0.is_some()
+            }
+        }
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                if let Some(h) = self.0.take() {
+                    h.abort();
+                }
+            }
+        }
+
+        struct EmbeddedTeardownGuard<'a> {
+            server: &'a HostdServer,
+            armed: bool,
+        }
+        impl Drop for EmbeddedTeardownGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed && self.server.embedded {
+                    self.server.acl.mark_stopped();
+                    self.server.http_proxy.cert_resolver().clear();
+                    self.server.clear_share_routes();
+                    self.server.acl.cancel_all_sessions_and_connections(
+                        HOSTD_CLOSE_CODE_REVOKED,
+                        b"embedded hostd stopped",
+                    );
+                    let _ = self.server.endpoint.set_alpns(Vec::new());
+                }
+            }
+        }
+
+        let mut embedded_teardown_guard = EmbeddedTeardownGuard {
+            server: self,
+            armed: self.embedded,
+        };
+        let worker_cancel = cancel.child_token();
+        let _worker_cancel_guard = CancelOnDrop(worker_cancel.clone());
+
+        let mut watch_handle = AbortOnDrop(if self.embedded {
             None
         } else if let Some(mut watch_cfg) = self.config.registry_watch.clone() {
             if self.config.allow_insecure_http {
@@ -955,44 +1045,43 @@ impl HostdServer {
             ))
         } else {
             None
-        };
+        });
 
         let initial_shares = self.shares_tx.borrow().clone();
-        let acme_handle = if let (Some(acme_cfg), Some(storage_dir)) =
-            (&self.config.acme, &self.config.acme_storage_dir)
-        {
-            let host_secret_key_bytes = match &self.embedded_host_secret_key {
-                Some(sk) => *sk.as_bytes(),
-                None => self.config.secret_key_bytes()?,
-            };
-            Some(spawn_acme_worker(
-                AcmeWorkerParams {
-                    acl: Arc::clone(&self.acl),
-                    cert_resolver: Arc::clone(self.http_proxy.cert_resolver()),
-                    pen_apex: self.config.pen_apex.clone(),
-                    storage_dir: storage_dir.clone(),
-                    cert_status_file: self.config.effective_cert_status_file(),
-                    acme_config: acme_cfg.clone(),
-                    pen_admission: Arc::clone(&self.pen_admission),
-                    shares: initial_shares.clone(),
-                    shares_watch: Some(self.shares_tx.subscribe()),
-                    host_secret_key_bytes,
-                    allow_insecure_http: self.config.allow_insecure_http,
-                    clock: None,
-                },
-                worker_cancel.clone(),
-            )?)
-        } else {
-            self.config.acme_storage_dir.as_ref().map(|storage_dir| {
-                spawn_cached_cert_watcher(
-                    Arc::clone(&self.acl),
-                    Arc::clone(self.http_proxy.cert_resolver()),
-                    storage_dir.clone(),
-                    self.shares_tx.subscribe(),
+        let mut acme_handle = AbortOnDrop(
+            if let (Some(acme_cfg), Some(storage_dir)) =
+                (&self.config.acme, &self.config.acme_storage_dir)
+            {
+                let host_secret_key_bytes = *self.host_secret_key_for_acme.as_bytes();
+                Some(spawn_acme_worker(
+                    AcmeWorkerParams {
+                        acl: Arc::clone(&self.acl),
+                        cert_resolver: Arc::clone(self.http_proxy.cert_resolver()),
+                        pen_apex: self.config.pen_apex.clone(),
+                        storage_dir: storage_dir.clone(),
+                        cert_status_file: self.config.effective_cert_status_file(),
+                        acme_config: acme_cfg.clone(),
+                        pen_admission: Arc::clone(&self.pen_admission),
+                        shares: initial_shares.clone(),
+                        shares_watch: Some(self.shares_tx.subscribe()),
+                        host_secret_key_bytes,
+                        allow_insecure_http: self.config.allow_insecure_http,
+                        clock: None,
+                    },
                     worker_cancel.clone(),
-                )
-            })
-        };
+                )?)
+            } else {
+                self.config.acme_storage_dir.as_ref().map(|storage_dir| {
+                    spawn_cached_cert_watcher(
+                        Arc::clone(&self.acl),
+                        Arc::clone(self.http_proxy.cert_resolver()),
+                        storage_dir.clone(),
+                        self.shares_tx.subscribe(),
+                        worker_cancel.clone(),
+                    )
+                })
+            },
+        );
 
         #[cfg(unix)]
         let mut sighup_watcher = if self.embedded {
@@ -1124,22 +1213,33 @@ impl HostdServer {
             || self_revoked.is_cancelled()
             || was_true_self_revoked
             || was_unverified_fail_closed;
+        let close_reason: &[u8] = if was_true_self_revoked {
+            b"host quarantined"
+        } else if was_unverified_fail_closed {
+            b"unverified authority state"
+        } else if self.embedded {
+            b"embedded hostd stopped"
+        } else {
+            b"hostd stopped"
+        };
         if was_halted_by_acl || self.embedded {
             self.http_proxy.cert_resolver().clear();
         }
+        // Mark stopped FIRST (SeqCst), clear routes/certs in embedded mode, and cancel all
+        // active ACL sessions + connections BEFORE cancelling workers in BOTH embedded and
+        // standalone modes so racing connections/streams cannot authorize during teardown.
+        self.acl.mark_stopped();
         if self.embedded {
-            // Mark stopped FIRST (SeqCst) and clear in-memory certs + share routes
-            // before cancelling workers so racing connections or self-dial streams
-            // cannot authorize or resolve shares during teardown.
-            self.acl.mark_stopped();
             self.http_proxy.cert_resolver().clear();
             self.clear_share_routes();
         }
+        self.acl
+            .cancel_all_sessions_and_connections(HOSTD_CLOSE_CODE_REVOKED, close_reason);
         worker_cancel.cancel();
-        if let Some(h) = watch_handle {
+        if let Some(h) = watch_handle.take() {
             h.abort();
         }
-        if let Some(mut h) = acme_handle {
+        if let Some(mut h) = acme_handle.take() {
             if was_halted_by_acl {
                 if tokio::time::timeout(Duration::from_secs(2), &mut h)
                     .await
@@ -1164,16 +1264,10 @@ impl HostdServer {
             self.acl.mark_stopped();
             self.http_proxy.cert_resolver().clear();
             self.clear_share_routes();
-            let close_reason: &[u8] = if was_true_self_revoked {
-                b"host quarantined"
-            } else if was_unverified_fail_closed {
-                b"unverified authority state"
-            } else {
-                b"embedded hostd stopped"
-            };
             self.acl
                 .cancel_all_sessions_and_connections(HOSTD_CLOSE_CODE_REVOKED, close_reason);
             let _ = self.endpoint.set_alpns(Vec::new());
+            embedded_teardown_guard.armed = false;
         } else {
             self.endpoint.shutdown().await;
             self.cleanup_pid_file();
@@ -1570,34 +1664,67 @@ pub fn preload_cached_certs_for_config(
             )
             .is_none()
         {
-            if storage.load_cert(&share.fqdn)?.is_some() {
-                warn!(
-                    fqdn = %share.fqdn,
-                    "skipping cached single-SAN certificate on startup because share has no active Layer-0 CertGrant"
-                );
-            } else {
-                info!(
-                    fqdn = %share.fqdn,
-                    "no active Layer-0 CertGrant on startup; background ACME worker will issue once granted"
-                );
+            match storage.load_cert(&share.fqdn) {
+                Ok(Some(_)) => {
+                    warn!(
+                        fqdn = %share.fqdn,
+                        "skipping cached single-SAN certificate on startup because share has no active Layer-0 CertGrant"
+                    );
+                }
+                Ok(None) => {
+                    info!(
+                        fqdn = %share.fqdn,
+                        "no active Layer-0 CertGrant on startup; background ACME worker will issue once granted"
+                    );
+                }
+                Err(err) => {
+                    warn!(
+                        fqdn = %share.fqdn,
+                        %err,
+                        "corrupt or unreadable cached single-SAN certificate on startup; ignoring while waiting for Layer-0 CertGrant"
+                    );
+                }
             }
             continue;
         }
-        if let Some(stored) = storage.load_cert(&share.fqdn)? {
-            let certified_key =
-                hogman_acme::build_certified_key(&stored.cert_pem, &stored.key_pem)?;
-            cert_resolver.insert_cert(&share.fqdn, certified_key);
-        } else if config.acme.is_some() {
-            info!(
-                fqdn = %share.fqdn,
-                "no cached single-SAN certificate yet; background ACME worker will issue once Layer-0 CertGrant is active"
-            );
-        } else {
-            warn!("no cached single-SAN certificate found in ACME storage for configured share");
-            debug!(
-                fqdn = %share.fqdn,
-                "missing cached single-SAN certificate in ACME storage for share"
-            );
+        match storage.load_cert(&share.fqdn) {
+            Ok(Some(stored)) => {
+                match hogman_acme::build_certified_key(&stored.cert_pem, &stored.key_pem) {
+                    Ok(certified_key) => {
+                        cert_resolver.insert_cert(&share.fqdn, certified_key);
+                    }
+                    Err(err) => {
+                        warn!(
+                            fqdn = %share.fqdn,
+                            %err,
+                            "cached single-SAN certificate failed key/cert verification on startup; treating as cache miss so ACME worker can re-issue"
+                        );
+                    }
+                }
+            }
+            Ok(None) => {
+                if config.acme.is_some() {
+                    info!(
+                        fqdn = %share.fqdn,
+                        "no cached single-SAN certificate yet; background ACME worker will issue once Layer-0 CertGrant is active"
+                    );
+                } else {
+                    warn!(
+                        "no cached single-SAN certificate found in ACME storage for configured share"
+                    );
+                    debug!(
+                        fqdn = %share.fqdn,
+                        "missing cached single-SAN certificate in ACME storage for share"
+                    );
+                }
+            }
+            Err(err) => {
+                warn!(
+                    fqdn = %share.fqdn,
+                    %err,
+                    "failed to load cached single-SAN certificate on startup; treating as cache miss so ACME worker can re-issue"
+                );
+            }
         }
     }
     Ok(())
@@ -1831,5 +1958,345 @@ mod nit2_tests {
 
         cli_ep.shutdown().await;
         srv_ep.shutdown().await;
+    }
+
+    #[test]
+    fn preload_cached_certs_for_config_treats_corrupt_and_mismatched_certs_as_cache_miss() {
+        use crate::config::{SetCookieGuardMode, ShareScope};
+        use crate::ssrf::IdentityHeaderConfig;
+        use hogman_acme::{AcmeProvider, AcmeStorage, CertMetadata, StoredCertificate};
+
+        hogman_net::ensure_crypto_provider();
+        let owner_sk = Ed25519SecretKey::generate().unwrap();
+        let owner_pk = owner_sk.public_key();
+        let (gid, rec_bundle) =
+            GeneratedRecoveryBundle::generate_for_genesis(&owner_pk, WrapAlg::X25519MlKem768)
+                .unwrap();
+        let host_sk = Ed25519SecretKey::generate().unwrap();
+        let host_pk = host_sk.public_key();
+        let host_kp = HybridKemKeyPair::generate_with_alg(WrapAlg::X25519MlKem768).unwrap();
+        let host_ek = host_kp.public_key().unwrap();
+        let host_pop = sign_device_pop(&host_sk, &gid, &host_ek).unwrap();
+        let gmk = Gmk::generate().unwrap();
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let genesis = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: gid,
+            seq: 1,
+            prev_hash: EntryHash::ZERO,
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: owner_pk,
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::Genesis(Box::new(GenesisOp {
+                pk_owner: owner_pk,
+                owner_key_alg: SigAlg::Ed25519,
+                pk_recovery: rec_bundle.pk_recovery,
+                recovery_key_alg: SigAlg::Ed25519,
+                ek_recovery: rec_bundle.ek_recovery.clone(),
+                enc_dk_recovery: rec_bundle.enc_dk_recovery.clone(),
+                initial_device_pubkey: host_pk,
+                initial_device_key_alg: SigAlg::Ed25519,
+                initial_device_ek: host_ek,
+                initial_device_pop: host_pop,
+                initial_device_is_host: true,
+                initial_device_wrap: wrap_gmk(
+                    &gmk,
+                    &host_kp.public_key().unwrap(),
+                    &gid,
+                    1,
+                    1,
+                    &host_pk,
+                )
+                .unwrap(),
+                recovery_wrap: wrap_gmk(
+                    &gmk,
+                    &rec_bundle.ek_recovery,
+                    &gid,
+                    1,
+                    1,
+                    &rec_bundle.pk_recovery,
+                )
+                .unwrap(),
+                key_commit: compute_key_commit(&gid, 1, 1, &gmk),
+                directory: encrypt_directory(
+                    &gmk,
+                    &gid,
+                    1,
+                    1,
+                    1,
+                    &owner_pk,
+                    &DirectorySnapshot::default(),
+                )
+                .unwrap(),
+                min_sig_alg: SigAlg::Ed25519,
+                min_wrap_alg: WrapAlg::X25519MlKem768,
+                freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                    &rec_bundle.sk_recovery,
+                    gid,
+                    now_unix - 60,
+                )
+                .unwrap(),
+                owner_ek_hash: None,
+            })),
+        }
+        .sign(&owner_sk)
+        .unwrap();
+        let state = AuthorityState::from_genesis(genesis.clone()).unwrap();
+
+        let temp_dir = std::env::temp_dir().join(format!(
+            "hm-preload-selfheal-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let storage = AcmeStorage::open(&temp_dir).unwrap();
+        let pen_apex = "p.hogman-test.example";
+        let valid_fqdn = format!("valid--mypen.{pen_apex}");
+        let mismatch_fqdn = format!("mismatch--mypen.{pen_apex}");
+        let corrupt_fqdn = format!("corrupt--mypen.{pen_apex}");
+
+        let mk_meta = |fqdn: &str| CertMetadata {
+            fqdn: fqdn.to_owned(),
+            provider: AcmeProvider::LetsEncrypt,
+            ca_directory_url: "https://acme.example/directory".to_owned(),
+            account_id: "acct-1".to_owned(),
+            ari_cert_id: None,
+            not_before_unix: now_unix - 60,
+            not_after_unix: now_unix + 86_400 * 60,
+            issued_at_unix: now_unix - 60,
+            ari_next_check_unix: None,
+            ari_window_start_unix: None,
+            ari_window_end_unix: None,
+            ari_selected_renew_unix: None,
+            ari_explanation_url: None,
+        };
+
+        let valid_pair = rcgen::generate_simple_self_signed(vec![valid_fqdn.clone()]).unwrap();
+        storage
+            .save_cert(&StoredCertificate {
+                cert_pem: valid_pair.cert.pem(),
+                key_pem: valid_pair.signing_key.serialize_pem(),
+                meta: mk_meta(&valid_fqdn),
+            })
+            .unwrap();
+
+        let pair_a = rcgen::generate_simple_self_signed(vec![mismatch_fqdn.clone()]).unwrap();
+        let pair_b = rcgen::generate_simple_self_signed(vec![mismatch_fqdn.clone()]).unwrap();
+        storage
+            .save_cert(&StoredCertificate {
+                cert_pem: pair_a.cert.pem(),
+                key_pem: pair_b.signing_key.serialize_pem(),
+                meta: mk_meta(&mismatch_fqdn),
+            })
+            .unwrap();
+
+        hogman_acme::storage::atomic_write_file(
+            &storage.cert_bundle_path(&corrupt_fqdn).unwrap(),
+            b"{corrupt json",
+        )
+        .unwrap();
+
+        let mk_share = |fqdn: &str| ShareConfig {
+            fqdn: fqdn.to_owned(),
+            scope: ShareScope::RootPen,
+            target: UpstreamTarget::Http {
+                url: url::Url::parse("http://127.0.0.1:8080").unwrap(),
+                upstream_host: None,
+            },
+            identity_headers: IdentityHeaderConfig::default(),
+            set_cookie_guard: SetCookieGuardMode::Strip,
+        };
+
+        let cfg = HostdConfig {
+            group_id: gid,
+            pen_apex: pen_apex.to_owned(),
+            host_secret_key_hex: hex::encode(host_sk.as_bytes()),
+            host_secret_key_file: None,
+            pinned_genesis_hash: Some(genesis.entry_hash().unwrap()),
+            pinned_pk_owner: Some(owner_pk),
+            min_owner_epoch: 1,
+            allowed_relay_urls: Vec::new(),
+            allow_relay_disabled: true,
+            allow_insecure_http: true,
+            bind_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            authority_log_path: None,
+            acme_storage_dir: Some(temp_dir.clone()),
+            acme: None,
+            pen_slug_binding: None,
+            admission_voucher: None,
+            registry_watch: None,
+            ca_bundle: crate::sidecar::CaBundleConfig::default(),
+            sealed_sidecar: false,
+            upstream_policy: crate::ssrf::UpstreamPolicy::default(),
+            shares: vec![
+                mk_share(&valid_fqdn),
+                mk_share(&mismatch_fqdn),
+                mk_share(&corrupt_fqdn),
+            ],
+            config_path: None,
+            shares_file: None,
+            pid_file: None,
+            cert_status_file: None,
+            max_streams_per_peer: 16,
+            max_requests_per_share: 16,
+            tls_handshake_timeout_ms: 5_000,
+            http_header_timeout_ms: 5_000,
+        };
+
+        let resolver = ShareCertResolver::new();
+        preload_cached_certs_for_config(&cfg, &state, &host_pk, &resolver, None)
+            .expect("corrupt or mismatched cached certs must NOT abort startup");
+        assert!(
+            resolver.has_cert(&valid_fqdn),
+            "valid sibling share cert must still preload"
+        );
+        assert!(!resolver.has_cert(&mismatch_fqdn));
+        assert!(!resolver.has_cert(&corrupt_fqdn));
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn hostd_server_start_scrubs_config_secret_hex_while_preserving_acme_key() {
+        hogman_net::ensure_crypto_provider();
+        fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        assert_zeroize_on_drop::<HostdConfig>();
+
+        let owner_sk = Ed25519SecretKey::generate().unwrap();
+        let owner_pk = owner_sk.public_key();
+        let (gid, rec_bundle) =
+            GeneratedRecoveryBundle::generate_for_genesis(&owner_pk, WrapAlg::X25519MlKem768)
+                .unwrap();
+        let host_sk = Ed25519SecretKey::generate().unwrap();
+        let host_pk = host_sk.public_key();
+        let host_kp = HybridKemKeyPair::generate_with_alg(WrapAlg::X25519MlKem768).unwrap();
+        let host_ek = host_kp.public_key().unwrap();
+        let host_pop = sign_device_pop(&host_sk, &gid, &host_ek).unwrap();
+        let gmk = Gmk::generate().unwrap();
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let genesis = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: gid,
+            seq: 1,
+            prev_hash: EntryHash::ZERO,
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: owner_pk,
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::Genesis(Box::new(GenesisOp {
+                pk_owner: owner_pk,
+                owner_key_alg: SigAlg::Ed25519,
+                pk_recovery: rec_bundle.pk_recovery,
+                recovery_key_alg: SigAlg::Ed25519,
+                ek_recovery: rec_bundle.ek_recovery.clone(),
+                enc_dk_recovery: rec_bundle.enc_dk_recovery.clone(),
+                initial_device_pubkey: host_pk,
+                initial_device_key_alg: SigAlg::Ed25519,
+                initial_device_ek: host_ek,
+                initial_device_pop: host_pop,
+                initial_device_is_host: true,
+                initial_device_wrap: wrap_gmk(
+                    &gmk,
+                    &host_kp.public_key().unwrap(),
+                    &gid,
+                    1,
+                    1,
+                    &host_pk,
+                )
+                .unwrap(),
+                recovery_wrap: wrap_gmk(
+                    &gmk,
+                    &rec_bundle.ek_recovery,
+                    &gid,
+                    1,
+                    1,
+                    &rec_bundle.pk_recovery,
+                )
+                .unwrap(),
+                key_commit: compute_key_commit(&gid, 1, 1, &gmk),
+                directory: encrypt_directory(
+                    &gmk,
+                    &gid,
+                    1,
+                    1,
+                    1,
+                    &owner_pk,
+                    &DirectorySnapshot::default(),
+                )
+                .unwrap(),
+                min_sig_alg: SigAlg::Ed25519,
+                min_wrap_alg: WrapAlg::X25519MlKem768,
+                freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                    &rec_bundle.sk_recovery,
+                    gid,
+                    now_unix - 60,
+                )
+                .unwrap(),
+                owner_ek_hash: None,
+            })),
+        }
+        .sign(&owner_sk)
+        .unwrap();
+        let state = AuthorityState::from_genesis(genesis.clone()).unwrap();
+
+        let cfg = HostdConfig {
+            group_id: gid,
+            pen_apex: "p.hogman-test.example".to_owned(),
+            host_secret_key_hex: hex::encode(host_sk.as_bytes()),
+            host_secret_key_file: None,
+            pinned_genesis_hash: Some(genesis.entry_hash().unwrap()),
+            pinned_pk_owner: Some(owner_pk),
+            min_owner_epoch: 1,
+            allowed_relay_urls: Vec::new(),
+            allow_relay_disabled: true,
+            allow_insecure_http: true,
+            bind_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            authority_log_path: None,
+            acme_storage_dir: None,
+            acme: None,
+            pen_slug_binding: None,
+            admission_voucher: None,
+            registry_watch: None,
+            ca_bundle: crate::sidecar::CaBundleConfig::default(),
+            sealed_sidecar: false,
+            upstream_policy: crate::ssrf::UpstreamPolicy::default(),
+            shares: Vec::new(),
+            config_path: None,
+            shares_file: None,
+            pid_file: None,
+            cert_status_file: None,
+            max_streams_per_peer: 16,
+            max_requests_per_share: 16,
+            tls_handshake_timeout_ms: 5_000,
+            http_header_timeout_ms: 5_000,
+        };
+        assert!(!cfg.host_secret_key_hex.is_empty());
+
+        let server = HostdServer::start(cfg, state, ShareCertResolver::new())
+            .await
+            .expect("HostdServer::start succeeds");
+        assert!(
+            server.config.host_secret_key_hex.is_empty(),
+            "HostdServer::start must scrub config.host_secret_key_hex immediately after key extraction"
+        );
+        assert_eq!(
+            server.host_secret_key_for_acme.as_bytes(),
+            host_sk.as_bytes(),
+            "HostdServer must retain ZeroizeOnDrop host_secret_key_for_acme for ACME worker"
+        );
+
+        server.endpoint().shutdown().await;
     }
 }

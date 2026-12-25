@@ -880,18 +880,47 @@ fn load_verified_authority_readonly(
     rec: &PenClientRecord,
 ) -> Option<AuthorityState> {
     let path = store.authority_log_path(&rec.group_id);
-    let _lock = crate::state::acquire_state_lock_shared(store.root_dir()).ok()?;
+    let _lock = match crate::state::acquire_state_lock_shared(store.root_dir()) {
+        Ok(lock) => lock,
+        Err(err) => {
+            tracing::warn!(
+                group_id = %rec.group_id.to_hex(),
+                pen = %rec.pen_slug,
+                %err,
+                "failed acquiring shared state lock while reading verified authority log for snapshot"
+            );
+            return None;
+        }
+    };
     if !path.exists() {
         return None;
     }
-    let state = crate::state::load_authority_state_from_file_with_pin(
+    let state = match crate::state::load_authority_state_from_file_with_pin(
         &path,
         &rec.genesis_hash,
         &rec.genesis_pk_owner,
         rec.min_owner_epoch.max(1),
-    )
-    .ok()?;
-    rec.verify_authority_state(&state).ok()?;
+    ) {
+        Ok(state) => state,
+        Err(err) => {
+            tracing::warn!(
+                group_id = %rec.group_id.to_hex(),
+                pen = %rec.pen_slug,
+                %err,
+                "failed loading pinned authority log for daemon snapshot"
+            );
+            return None;
+        }
+    };
+    if let Err(err) = rec.verify_authority_state(&state) {
+        tracing::warn!(
+            group_id = %rec.group_id.to_hex(),
+            pen = %rec.pen_slug,
+            %err,
+            "authority state failed pin verification while building daemon snapshot"
+        );
+        return None;
+    }
     Some(state)
 }
 

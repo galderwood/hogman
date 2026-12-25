@@ -765,19 +765,10 @@ pub(in crate::cli) async fn run_init_with_verbosity(
         &mut std::io::stdout(),
         &mut std::io::stderr(),
         || {
-            // Persist keys, pending Genesis (seq=1), authority log, adopted pen slug, and
-            // admission_voucher BEFORE calling `POST /v2/pens` so a transient registry failure
-            // never burns a redeemed single-use claim code (`V2`).
-            let pending = store.persist_pending_op(&genesis)?;
-            keychain.store_secret(
-                &KeychainSlot::owner_key(group_id),
-                KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
-                sk_owner.as_bytes(),
-            )?;
-            store_owner_kem_keypair(&keychain, group_id, &owner_kem)?;
-            store_device_hybrid_kem(&keychain, group_id, &dev_kem)?;
-            store_pen_gmk(&keychain, group_id, &gmk)?;
-
+            // Persist pending Genesis (seq=1), keychain slots, and `logs/<gid>.json` strictly
+            // BEFORE inserting the pen into `client_state.json` under ONE exclusive `.state.lock`,
+            // and BEFORE calling `POST /v2/pens` so a transient registry failure never burns a
+            // redeemed single-use claim code (`V2`, `CC-01`).
             let effective_relays = relays;
             let has_admission_voucher = admission_voucher.is_some();
             let mut rec = PenClientRecord::new_active(
@@ -792,7 +783,7 @@ pub(in crate::cli) async fn run_init_with_verbosity(
                 state_check.recovery_epoch(),
                 state_check.gmk_epoch(),
                 state_check.head_seq(),
-                pending.entry_hash,
+                genesis_hash,
                 registry.clone(),
                 effective_relays.clone(),
                 Some(dir_snap),
@@ -803,9 +794,27 @@ pub(in crate::cli) async fn run_init_with_verbosity(
             rec.admission_voucher = admission_voucher.clone();
             rec.freshness_attestation = Some(freshness_att);
             rec.is_host = enable_hosting;
+            let gmk_for_keychain = gmk.clone();
             rec.set_gmk(gmk)?;
-            store.upsert_pen(rec)?;
-            store.save_pen_authority_log(&state_check)?;
+            store.insert_pen_with_authority_log_and_post_commit(
+                rec,
+                &state_check,
+                |_rec, root_dir| {
+                    ClientStore::write_pending_op_locked(root_dir, &genesis)?;
+                    keychain.store_secret(
+                        &KeychainSlot::owner_key(group_id),
+                        KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+                        sk_owner.as_bytes(),
+                    )?;
+                    store_owner_kem_keypair(&keychain, group_id, &owner_kem)
+                        .map_err(|e| crate::CliError::Config(e.to_string()))?;
+                    store_device_hybrid_kem(&keychain, group_id, &dev_kem)
+                        .map_err(|e| crate::CliError::Config(e.to_string()))?;
+                    store_pen_gmk(&keychain, group_id, &gmk_for_keychain)
+                        .map_err(|e| crate::CliError::Config(e.to_string()))?;
+                    Ok(())
+                },
+            )?;
             Ok((effective_relays, has_admission_voucher))
         },
     )?;
@@ -939,12 +948,11 @@ pub(in crate::cli) async fn run_init_with_verbosity(
                 }
                 .sign(&sk_owner)?;
                 state_check.apply_entry(grant_entry.clone(), None)?;
-                store.persist_pending_op(&grant_entry)?;
+                store.persist_pending_op_if_pen_active(&grant_entry)?;
                 client
                     .append_entry(&sk_owner, &group_id, &grant_entry, None, &[])
                     .await?;
                 store.clear_pending_op(&group_id, grant_entry.body.seq)?;
-                store.save_pen_authority_log(&state_check)?;
                 let auto_grant = AutoRenewGrantRecord {
                     grant_id,
                     host_pubkey: sk_transport.public_key(),
@@ -953,11 +961,16 @@ pub(in crate::cli) async fn run_init_with_verbosity(
                     last_renewed_at_unix: now_unix,
                     expires_at_unix,
                 };
-                store.mutate_pen_atomic(&group_id, |updated_rec| {
-                    updated_rec.record_verified_authority_head(&state_check);
-                    updated_rec.auto_renew_grants.push(auto_grant);
-                    Ok(())
-                })?;
+                store.mutate_pen_with_locked_post_commit(
+                    &group_id,
+                    Some(&state_check),
+                    |updated_rec| {
+                        updated_rec.record_verified_authority_head(&state_check);
+                        updated_rec.auto_renew_grants.push(auto_grant);
+                        Ok(())
+                    },
+                    |_, _| Ok(()),
+                )?;
                 Ok(grant_entry.body.seq)
             }
             .await;

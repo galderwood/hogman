@@ -2,32 +2,16 @@
 //! and TOCTOU-free `O_NOFOLLOW | O_NONBLOCK` zero-wipe deletions.
 
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::{CliError, Result};
 
-/// Platform-exact `O_NONBLOCK` flag value for Unix `OpenOptionsExt::custom_flags`.
+/// Platform-exact `O_NONBLOCK`, `O_NOFOLLOW`, and `O_DIRECTORY` flag values re-exported
+/// from `hogman_hostd::sidecar` (sourced from `hogman_acme::storage`).
 #[cfg(unix)]
-#[inline]
-pub(crate) const fn unix_o_nonblock() -> i32 {
-    libc::O_NONBLOCK
-}
-
-/// Platform-exact `O_NOFOLLOW` flag value for Unix `OpenOptionsExt::custom_flags`.
-#[cfg(unix)]
-#[inline]
-pub(crate) const fn unix_o_nofollow() -> i32 {
-    libc::O_NOFOLLOW
-}
-
-/// Platform-exact `O_DIRECTORY` flag value for Unix `OpenOptionsExt::custom_flags`.
-#[cfg(unix)]
-#[inline]
-pub(crate) const fn unix_o_directory() -> i32 {
-    libc::O_DIRECTORY
-}
+pub(crate) use hogman_hostd::sidecar::{unix_o_directory, unix_o_nofollow, unix_o_nonblock};
 
 /// Strictly read-only hardened private-file reader (`O_NOFOLLOW | O_NONBLOCK`, regular file,
 /// owner UID + `0600`/`0400` on Unix, non-reparse-point on Windows, bounded to `max_bytes`).
@@ -246,31 +230,94 @@ fn read_regular_file_nofollow_bounded_optional_inner(
     Ok(Some(buf))
 }
 
-/// Opens and reads a user-supplied regular file (such as `--authority-log`) with `O_NOFOLLOW | O_NONBLOCK`
-/// (and Windows `FILE_ATTRIBUTE_REPARSE_POINT` rejection) up to `max_bytes`, failing closed on missing
-/// files, symlinks, FIFOs/non-regular files, and oversized inputs.
-pub(crate) fn read_regular_file_nofollow_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
-    read_regular_file_nofollow_bounded_optional(path, max_bytes)?.ok_or_else(|| {
-        CliError::Config(format!(
-            "refusing file '{}' (O_NOFOLLOW open failed): No such file or directory",
-            path.display()
-        ))
-    })
-}
-
 pub(crate) fn ensure_private_dir(dir: &Path) -> Result<()> {
-    #[cfg(windows)]
-    let existed = std::fs::symlink_metadata(dir).is_ok();
-    std::fs::create_dir_all(dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    let existed = match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(CliError::Config(format!(
+                    "refusing symlink private directory '{}'",
+                    dir.display()
+                )));
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                    return Err(CliError::Config(format!(
+                        "refusing reparse point private directory '{}'",
+                        dir.display()
+                    )));
+                }
+            }
+            if !meta.file_type().is_dir() {
+                return Err(CliError::Config(format!(
+                    "refusing non-directory private path '{}'",
+                    dir.display()
+                )));
+            }
+            true
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => return Err(CliError::Io(err)),
+    };
+    if !existed {
+        std::fs::create_dir_all(dir)?;
+    }
+
+    // Re-verify metadata after creation before touching permissions/ACLs.
+    let meta = std::fs::symlink_metadata(dir)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(CliError::Config(format!(
+            "refusing symlink or non-directory private path '{}'",
+            dir.display()
+        )));
     }
     #[cfg(windows)]
-    if !existed {
-        crate::service::windows_acl::apply_windows_owner_only_dacl(dir)
-            .map_err(|err| CliError::Config(err.to_string()))?;
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(CliError::Config(format!(
+                "refusing reparse point private directory '{}'",
+                dir.display()
+            )));
+        }
+        if existed {
+            crate::service::windows_acl::verify_windows_owner_only_dacl(dir)
+                .map_err(|err| CliError::Config(format!("{err:#}")))?;
+        } else {
+            crate::service::windows_acl::apply_windows_owner_only_dacl(dir)
+                .map_err(|err| CliError::Config(err.to_string()))?;
+            crate::service::windows_acl::verify_windows_owner_only_dacl(dir)
+                .map_err(|err| CliError::Config(format!("{err:#}")))?;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        let mut dir_opts = std::fs::OpenOptions::new();
+        dir_opts
+            .read(true)
+            .custom_flags(unix_o_directory() | unix_o_nofollow() | unix_o_nonblock());
+        let dir_file = dir_opts.open(dir).map_err(|err| {
+            CliError::Config(format!(
+                "refusing private directory '{}' (O_DIRECTORY|O_NOFOLLOW open failed): {err}",
+                dir.display()
+            ))
+        })?;
+        let fd_meta = dir_file.metadata()?;
+        let expected_uid = crate::peer_uid::current_uid().map_err(CliError::Config)?;
+        if fd_meta.uid() != expected_uid {
+            return Err(CliError::Config(format!(
+                "refusing private directory '{}' owned by UID {} (expected UID {expected_uid})",
+                dir.display(),
+                fd_meta.uid()
+            )));
+        }
+        if (fd_meta.permissions().mode() & 0o7777) != 0o700 {
+            dir_file.set_permissions(std::fs::Permissions::from_mode(0o700))?;
+        }
     }
     Ok(())
 }
@@ -355,15 +402,65 @@ pub(crate) fn wipe_and_remove_private_file(path: &Path) -> Result<()> {
     }
 }
 
+struct PrivateTempFileGuard {
+    path: PathBuf,
+    committed: bool,
+}
+
+impl PrivateTempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            committed: false,
+        }
+    }
+
+    fn commit(&mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for PrivateTempFileGuard {
+    fn drop(&mut self) {
+        if !self.committed {
+            let _ = wipe_and_remove_private_file(&self.path);
+        }
+    }
+}
+
 pub(crate) fn atomic_write_private(target: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = target.parent() {
+    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
         ensure_private_dir(parent)?;
     }
+    match std::fs::symlink_metadata(target) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(CliError::Config(format!(
+                    "refusing to overwrite symlink or non-regular private file '{}'",
+                    target.display()
+                )));
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                    return Err(CliError::Config(format!(
+                        "refusing to overwrite reparse point private file '{}'",
+                        target.display()
+                    )));
+                }
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(CliError::Io(err)),
+    }
+
     let mut rand_suffix = [0u8; 8];
-    let _ = aws_lc_rs::rand::SecureRandom::fill(
-        &aws_lc_rs::rand::SystemRandom::new(),
-        &mut rand_suffix,
-    );
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rand_suffix)
+        .map_err(|_| {
+            CliError::Config("OS CSPRNG failed generating private temp filename".to_owned())
+        })?;
     let tmp_name = format!(
         ".{}.tmp-{}",
         target
@@ -372,7 +469,9 @@ pub(crate) fn atomic_write_private(target: &Path, bytes: &[u8]) -> Result<()> {
             .unwrap_or("hogman"),
         hex::encode(rand_suffix)
     );
+    rand_suffix.zeroize();
     let tmp_path = target.with_file_name(tmp_name);
+    let mut tmp_guard = PrivateTempFileGuard::new(tmp_path.clone());
 
     {
         let mut file = open_private_new_file(&tmp_path)?;
@@ -381,24 +480,54 @@ pub(crate) fn atomic_write_private(target: &Path, bytes: &[u8]) -> Result<()> {
     }
 
     std::fs::rename(&tmp_path, target)?;
+    tmp_guard.commit();
     #[cfg(unix)]
     if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
         use std::os::unix::fs::OpenOptionsExt;
         let mut dir_opts = std::fs::OpenOptions::new();
-        dir_opts.read(true).custom_flags(unix_o_nofollow());
+        dir_opts
+            .read(true)
+            .custom_flags(unix_o_directory() | unix_o_nofollow());
         if let Ok(dir) = dir_opts.open(parent) {
             let _ = dir.sync_all();
         }
     }
-    rand_suffix.zeroize();
     Ok(())
 }
 
 /// Opens `<root_dir>/.state.lock` safely (`0700` parent dir, `0600` + `O_NOFOLLOW | O_NONBLOCK`
-/// on Unix, verified regular file owned by current UID with no group/other permission bits).
+/// on Unix, verified regular file owned by current UID with no group/other permission bits, and
+/// non-reparse-point owner-only DACL on Windows).
 fn open_state_lock_file(root_dir: &Path) -> Result<std::fs::File> {
     ensure_private_dir(root_dir)?;
     let lock_path = root_dir.join(".state.lock");
+    #[cfg(windows)]
+    let existed = match std::fs::symlink_metadata(&lock_path) {
+        Ok(sym) => {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if sym.file_type().is_symlink()
+                || (sym.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+            {
+                return Err(CliError::Config(format!(
+                    "refusing symlink or reparse point client state lock file {}",
+                    lock_path.display()
+                )));
+            }
+            if !sym.file_type().is_file() {
+                return Err(CliError::Config(format!(
+                    "refusing non-regular client state lock file {}",
+                    lock_path.display()
+                )));
+            }
+            crate::service::windows_acl::verify_windows_owner_only_dacl(&lock_path)
+                .map_err(|err| CliError::Config(format!("{err:#}")))?;
+            true
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => return Err(CliError::Io(err)),
+    };
+
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true).write(true).create(true);
     #[cfg(unix)]
@@ -420,6 +549,23 @@ fn open_state_lock_file(root_dir: &Path) -> Result<std::fs::File> {
             lock_path.display()
         )));
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return Err(CliError::Config(format!(
+                "refusing reparse point client state lock file {}",
+                lock_path.display()
+            )));
+        }
+        if !existed {
+            crate::service::windows_acl::apply_windows_owner_only_dacl(&lock_path)
+                .map_err(|err| CliError::Config(err.to_string()))?;
+            crate::service::windows_acl::verify_windows_owner_only_dacl(&lock_path)
+                .map_err(|err| CliError::Config(format!("{err:#}")))?;
+        }
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -431,8 +577,8 @@ fn open_state_lock_file(root_dir: &Path) -> Result<std::fs::File> {
                 meta.uid()
             )));
         }
-        let mode = meta.permissions().mode() & 0o777;
-        if (mode & 0o077) != 0 {
+        let mode = meta.permissions().mode() & 0o7777;
+        if (mode & 0o7177) != 0 {
             return Err(CliError::Config(format!(
                 "refusing client state lock file {} with overly permissive mode {:04o} (must be 0600)",
                 lock_path.display(),
@@ -466,6 +612,7 @@ fn open_private_new_file(path: &Path) -> std::io::Result<std::fs::File> {
     {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
+        opts.custom_flags(unix_o_nofollow());
     }
     opts.open(path)
 }

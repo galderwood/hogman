@@ -22,7 +22,7 @@ use super::authority::{serialize_authority_log_entries, write_pen_authority_log_
 
 use super::fs_security::{
     acquire_state_lock_exclusive, acquire_state_lock_shared, atomic_write_private,
-    ensure_private_dir, read_regular_file_nofollow_bounded_optional, wipe_and_remove_private_file,
+    ensure_private_dir, read_private_file_bounded_readonly, wipe_and_remove_private_file,
 };
 use super::types::{
     KeySyncPolicy, KeychainSlot, KeychainStore, PenClientRecord, PenLifecycleStatus,
@@ -116,6 +116,12 @@ impl LocalFileKeychain {
     }
 }
 
+/// Maximum permitted byte size of a single local keychain secret file (`64 KiB`).
+const MAX_KEYCHAIN_SECRET_FILE_BYTES: usize = 64 * 1024;
+
+/// Maximum permitted byte size of a persisted pending signed op file (`2 MiB`).
+const MAX_PENDING_OP_FILE_BYTES: usize = 2 * 1024 * 1024;
+
 impl KeychainStore for LocalFileKeychain {
     fn store_secret(
         &self,
@@ -135,11 +141,7 @@ impl KeychainStore for LocalFileKeychain {
 
     fn load_secret(&self, slot: &KeychainSlot) -> Result<Option<Zeroizing<Vec<u8>>>> {
         let path = self.slot_path(slot);
-        match std::fs::read(&path) {
-            Ok(bytes) => Ok(Some(Zeroizing::new(bytes))),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(err) => Err(CliError::Io(err)),
-        }
+        read_private_file_bounded_readonly(&path, MAX_KEYCHAIN_SECRET_FILE_BYTES)
     }
 
     fn delete_secret(&self, slot: &KeychainSlot) -> Result<()> {
@@ -360,10 +362,17 @@ fn validate_and_merge_pen_transition(
                         .or_insert_with(|| shares.clone());
                 }
                 for (scope_key, &host_pk) in &existing.pinned_share_hosts {
-                    candidate
-                        .pinned_share_hosts
-                        .entry(scope_key.clone())
-                        .or_insert(host_pk);
+                    if !candidate.orphaned_share_slugs.contains(scope_key) {
+                        candidate
+                            .pinned_share_hosts
+                            .entry(scope_key.clone())
+                            .or_insert(host_pk);
+                    }
+                }
+                for scope_key in &existing.orphaned_share_slugs {
+                    if !candidate.pinned_share_hosts.contains_key(scope_key) {
+                        candidate.orphaned_share_slugs.insert(scope_key.clone());
+                    }
                 }
             }
         }
@@ -379,25 +388,22 @@ const MAX_CLIENT_STATE_FILE_BYTES: usize = 32 * 1024 * 1024;
 pub(super) fn read_persisted_pens(root_dir: &Path) -> Result<BTreeMap<GroupId, PenClientRecord>> {
     let state_path = root_dir.join("client_state.json");
     let mut pens = BTreeMap::new();
-    let Some(bytes) =
-        read_regular_file_nofollow_bounded_optional(&state_path, MAX_CLIENT_STATE_FILE_BYTES)?
+    let Some(bytes) = read_private_file_bounded_readonly(&state_path, MAX_CLIENT_STATE_FILE_BYTES)?
     else {
         return Ok(pens);
     };
-    let parsed: PersistedStoreFile = serde_json::from_slice(&bytes)
-        .map_err(|err| CliError::Config(format!("corrupt client_state.json: {err}")))?;
+    let parsed: PersistedStoreFile =
+        serde_json::from_slice(&bytes).map_err(|err| CliError::CorruptState(err.to_string()))?;
     for (_key, rec) in parsed.pens {
         if rec.genesis_hash == EntryHash::ZERO {
-            return Err(CliError::Config(
-                "corrupt client_state.json: PenClientRecord genesis_hash must be non-zero"
-                    .to_string(),
+            return Err(CliError::CorruptState(
+                "PenClientRecord genesis_hash must be non-zero".to_string(),
             ));
         }
         rec.genesis_pk_owner.validate()?;
         if rec.min_owner_epoch < 1 {
-            return Err(CliError::Config(
-                "corrupt client_state.json: PenClientRecord min_owner_epoch must be >= 1"
-                    .to_string(),
+            return Err(CliError::CorruptState(
+                "PenClientRecord min_owner_epoch must be >= 1".to_string(),
             ));
         }
         pens.insert(rec.group_id, rec);
@@ -713,6 +719,91 @@ impl ClientStore {
         Ok(())
     }
 
+    /// Atomically inserts a brand-new pen under ONE exclusive `.state.lock`, running `post_commit`
+    /// (for keychain slots and pending Genesis op) and persisting `logs/<group_id>.json` strictly
+    /// BEFORE writing `client_state.json` so a crash or disk failure never leaves `client_state.json`
+    /// ahead of `logs/<group_id>.json` or missing key material.
+    ///
+    /// Callers MUST NOT invoke any `ClientStore` method that acquires `.state.lock` inside `post_commit`.
+    pub(crate) fn insert_pen_with_authority_log_and_post_commit<T, FPost>(
+        &mut self,
+        record: PenClientRecord,
+        authority_log: &AuthorityState,
+        post_commit: FPost,
+    ) -> Result<(PenClientRecord, T)>
+    where
+        FPost: FnOnce(&mut PenClientRecord, &Path) -> Result<T>,
+    {
+        let gid = record.group_id;
+        if authority_log.group_id() != gid {
+            return Err(CliError::Config(
+                "authority state group_id does not match target pen".to_string(),
+            ));
+        }
+        let validated = validate_and_merge_pen_transition(self.pens.get(&gid), record)?;
+        validated.verify_authority_state(authority_log)?;
+        let (entries, checkpoints) = serialize_authority_log_entries(authority_log)?;
+
+        let _lock = acquire_state_lock_exclusive(&self.root_dir)?;
+        let mut merged = read_persisted_pens(&self.root_dir)?;
+        self.apply_pending_dirty_mutations_to(&mut merged)?;
+        if merged.contains_key(&gid) {
+            return Err(CliError::Config(format!(
+                "pen {} already exists in client store",
+                gid.to_hex()
+            )));
+        }
+
+        let mut validated = validate_and_merge_pen_transition(None, validated)?;
+        let out = post_commit(&mut validated, &self.root_dir)?;
+        if validated.group_id != gid {
+            return Err(CliError::Config(
+                "insert_pen_with_authority_log_and_post_commit post_commit must not alter pen group_id"
+                    .to_string(),
+            ));
+        }
+        let mut validated = validate_and_merge_pen_transition(None, validated)?;
+        write_pen_authority_log_prebuilt_locked(
+            &self.root_dir,
+            &mut validated,
+            authority_log,
+            entries,
+            checkpoints,
+        )?;
+        merged.insert(gid, validated.clone());
+        write_persisted_pens(&self.root_dir, &merged)?;
+
+        restore_live_gmks(&mut self.pens, &mut merged);
+        let returned = merged.get(&gid).cloned().unwrap_or(validated);
+        self.pens = merged;
+        self.dirty_pens.clear();
+        self.removed_pens.clear();
+        Ok((returned, out))
+    }
+
+    /// Reads the latest persisted pen record under exclusive `<root_dir>/.state.lock`
+    /// (applying any in-memory dirty mutations to a temporary snapshot without touching disk)
+    /// and invokes `inspect(&rec, &root_dir)`.
+    ///
+    /// Used when an operation must read consistent local state and prepare an outbound signed
+    /// payload before performing async network I/O outside `.state.lock`, deferring all disk
+    /// mutations until the remote call succeeds (`CC-10`).
+    pub(crate) fn inspect_pen_locked<T, F>(&self, group_id: &GroupId, inspect: F) -> Result<T>
+    where
+        F: FnOnce(&PenClientRecord, &Path) -> Result<T>,
+    {
+        let _lock = acquire_state_lock_exclusive(&self.root_dir)?;
+        let mut merged = read_persisted_pens(&self.root_dir)?;
+        self.apply_pending_dirty_mutations_to(&mut merged)?;
+        let existing = merged.get(group_id).ok_or_else(|| {
+            CliError::Config(format!(
+                "pen {} not found in client store",
+                group_id.to_hex()
+            ))
+        })?;
+        inspect(existing, &self.root_dir)
+    }
+
     /// Atomically reloads `client_state.json` under an exclusive advisory lock, validates
     /// `existing` exists and passes `authority_log` pin verification (if provided), applies
     /// `mutate`, validates monotonic pins, runs `post_commit` while STILL holding the exclusive
@@ -726,6 +817,54 @@ impl ClientStore {
         &mut self,
         group_id: &GroupId,
         authority_log: Option<&AuthorityState>,
+        mutate: FMut,
+        post_commit: FPost,
+    ) -> Result<(PenClientRecord, T)>
+    where
+        FMut: FnOnce(&mut PenClientRecord) -> Result<()>,
+        FPost: FnOnce(&mut PenClientRecord, &Path) -> Result<T>,
+    {
+        self.mutate_pen_with_locked_post_commit_inner(
+            group_id,
+            authority_log,
+            false,
+            mutate,
+            post_commit,
+        )
+    }
+
+    /// Same as [`Self::mutate_pen_with_locked_post_commit`], except `authority_log` is verified
+    /// and written to `logs/<group_id>.json` ONLY when `authority_log` is not behind the live
+    /// on-disk `existing` record (`owner_epoch > existing.owner_epoch` or same `owner_epoch` with
+    /// `head_seq >= existing.head_seq`). Used by out-of-log mutations (`host_shares`, `directory`)
+    /// so a concurrent Layer-0 sync advancing `head_seq` does not falsely fail an already-uploaded
+    /// share or directory update while still keeping `logs/<gid>.json` strictly ahead of
+    /// `client_state.json` under ONE exclusive `.state.lock`.
+    pub(crate) fn mutate_pen_with_log_if_current_and_locked_post_commit<T, FMut, FPost>(
+        &mut self,
+        group_id: &GroupId,
+        authority_log: &AuthorityState,
+        mutate: FMut,
+        post_commit: FPost,
+    ) -> Result<(PenClientRecord, T)>
+    where
+        FMut: FnOnce(&mut PenClientRecord) -> Result<()>,
+        FPost: FnOnce(&mut PenClientRecord, &Path) -> Result<T>,
+    {
+        self.mutate_pen_with_locked_post_commit_inner(
+            group_id,
+            Some(authority_log),
+            true,
+            mutate,
+            post_commit,
+        )
+    }
+
+    fn mutate_pen_with_locked_post_commit_inner<T, FMut, FPost>(
+        &mut self,
+        group_id: &GroupId,
+        authority_log: Option<&AuthorityState>,
+        skip_log_if_behind: bool,
         mutate: FMut,
         post_commit: FPost,
     ) -> Result<(PenClientRecord, T)>
@@ -756,9 +895,20 @@ impl ClientStore {
                 group_id.to_hex()
             ))
         })?;
-        if let Some((state, _, _)) = &prebuilt_log {
-            existing.verify_authority_state(state)?;
-        }
+        let should_write_log = match &prebuilt_log {
+            Some((state, _, _)) => {
+                let not_behind = state.owner_epoch() > existing.owner_epoch
+                    || (state.owner_epoch() == existing.owner_epoch
+                        && state.head_seq() >= existing.head_seq);
+                if skip_log_if_behind && !not_behind {
+                    false
+                } else {
+                    existing.verify_authority_state(state)?;
+                    true
+                }
+            }
+            None => false,
+        };
         let mut candidate = existing.clone();
         mutate(&mut candidate)?;
         if candidate.group_id != *group_id {
@@ -776,7 +926,7 @@ impl ClientStore {
             ));
         }
         let mut validated = validate_and_merge_pen_transition(Some(&existing), validated)?;
-        if let Some((state, entries, checkpoints)) = prebuilt_log {
+        if should_write_log && let Some((state, entries, checkpoints)) = prebuilt_log {
             write_pen_authority_log_prebuilt_locked(
                 &self.root_dir,
                 &mut validated,
@@ -872,25 +1022,23 @@ impl ClientStore {
         Ok(still_expired_pending)
     }
 
+    /// Writes a pre-validated pending signed op while the caller ALREADY holds exclusive
+    /// `.state.lock` on `root_dir` (e.g. inside `insert_pen_with_authority_log_and_post_commit`).
+    pub(crate) fn write_pending_op_locked(
+        root_dir: &Path,
+        entry: &SignedLogEntry,
+    ) -> Result<PendingSignedOp> {
+        let (record, encoded) = build_pending_signed_op(entry)?;
+        let path = pending_op_path_for(root_dir, &record.group_id, record.seq);
+        atomic_write_private(&path, &encoded)?;
+        Ok(record)
+    }
+
     /// Persists the exact canonical CBOR bytes of a signed Layer-0 op locally *before*
     /// POSTing to `hogman-registry`, so any retry transmits byte-identical bytes.
     pub fn persist_pending_op(&self, entry: &SignedLogEntry) -> Result<PendingSignedOp> {
-        let entry_hash = entry.verify_signatures_strict()?;
-        let canonical_cbor = entry.to_canonical_cbor()?;
-        let created_at_unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let record = PendingSignedOp {
-            group_id: entry.body.group_id,
-            seq: entry.body.seq,
-            entry_hash,
-            canonical_cbor,
-            created_at_unix,
-        };
+        let (record, encoded) = build_pending_signed_op(entry)?;
         let path = self.pending_op_path(&record.group_id, record.seq);
-        let encoded = serde_json::to_vec(&record)
-            .map_err(|err| CliError::Config(format!("failed serializing pending op: {err}")))?;
         atomic_write_private(&path, &encoded)?;
         Ok(record)
     }
@@ -903,22 +1051,27 @@ impl ClientStore {
         &mut self,
         entry: &SignedLogEntry,
     ) -> Result<PendingSignedOp> {
-        let entry_hash = entry.verify_signatures_strict()?;
-        let canonical_cbor = entry.to_canonical_cbor()?;
-        let created_at_unix = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let record = PendingSignedOp {
-            group_id: entry.body.group_id,
-            seq: entry.body.seq,
-            entry_hash,
-            canonical_cbor,
-            created_at_unix,
-        };
+        self.persist_pending_op_locked_checked(entry, true)
+    }
+
+    /// Same as [`Self::persist_pending_op_if_pen_active`], allowing any persisted pen lifecycle
+    /// status (such as `PendingDelete`, `Quarantined`, or `Frozen` during `cancel-delete` or
+    /// `recover`) while still requiring the pen to exist in `client_state.json` under `.state.lock`
+    /// so a concurrent `hogman pen leave` cannot have a stale pending op written back.
+    pub(crate) fn persist_pending_op_if_pen_exists(
+        &mut self,
+        entry: &SignedLogEntry,
+    ) -> Result<PendingSignedOp> {
+        self.persist_pending_op_locked_checked(entry, false)
+    }
+
+    fn persist_pending_op_locked_checked(
+        &mut self,
+        entry: &SignedLogEntry,
+        require_active: bool,
+    ) -> Result<PendingSignedOp> {
+        let (record, encoded) = build_pending_signed_op(entry)?;
         let path = self.pending_op_path(&record.group_id, record.seq);
-        let encoded = serde_json::to_vec(&record)
-            .map_err(|err| CliError::Config(format!("failed serializing pending op: {err}")))?;
 
         let _lock = acquire_state_lock_exclusive(&self.root_dir)?;
         let merged = read_persisted_pens(&self.root_dir)?;
@@ -928,7 +1081,7 @@ impl ClientStore {
                 record.group_id.to_hex()
             )));
         };
-        if !matches!(rec.status, PenLifecycleStatus::Active) {
+        if require_active && !matches!(rec.status, PenLifecycleStatus::Active) {
             return Err(CliError::Config(format!(
                 "pen {} is not active; refusing to persist pending op",
                 record.group_id.to_hex()
@@ -941,10 +1094,9 @@ impl ClientStore {
     /// Loads a persisted pending signed op and verifies its canonical CBOR & `EntryHash`.
     pub fn load_pending_op(&self, group_id: &GroupId, seq: u64) -> Result<Option<PendingSignedOp>> {
         let path = self.pending_op_path(group_id, seq);
-        let bytes = match std::fs::read(&path) {
-            Ok(b) => b,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(CliError::Io(err)),
+        let Some(bytes) = read_private_file_bounded_readonly(&path, MAX_PENDING_OP_FILE_BYTES)?
+        else {
+            return Ok(None);
         };
         let record: PendingSignedOp = serde_json::from_slice(&bytes)
             .map_err(|err| CliError::Config(format!("corrupt pending op file: {err}")))?;
@@ -965,9 +1117,7 @@ impl ClientStore {
     }
 
     fn pending_op_path(&self, group_id: &GroupId, seq: u64) -> PathBuf {
-        self.root_dir
-            .join("pending")
-            .join(format!("{}-seq{seq}.json", group_id.to_hex()))
+        pending_op_path_for(&self.root_dir, group_id, seq)
     }
 
     pub(super) fn apply_pending_dirty_mutations_to(
@@ -1013,4 +1163,29 @@ impl ClientStore {
     pub fn save(&mut self) -> Result<()> {
         self.with_exclusive_pen_tx(|_| Ok(false))
     }
+}
+
+fn pending_op_path_for(root_dir: &Path, group_id: &GroupId, seq: u64) -> PathBuf {
+    root_dir
+        .join("pending")
+        .join(format!("{}-seq{seq}.json", group_id.to_hex()))
+}
+
+fn build_pending_signed_op(entry: &SignedLogEntry) -> Result<(PendingSignedOp, Vec<u8>)> {
+    let entry_hash = entry.verify_signatures_strict()?;
+    let canonical_cbor = entry.to_canonical_cbor()?;
+    let created_at_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let record = PendingSignedOp {
+        group_id: entry.body.group_id,
+        seq: entry.body.seq,
+        entry_hash,
+        canonical_cbor,
+        created_at_unix,
+    };
+    let encoded = serde_json::to_vec(&record)
+        .map_err(|err| CliError::Config(format!("failed serializing pending op: {err}")))?;
+    Ok((record, encoded))
 }

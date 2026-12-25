@@ -304,39 +304,59 @@ impl GameBindPreamble {
 }
 
 /// Opens the initial `ALPN_GAME` bind control bi-stream on `conn`, writes [`GameBindPreamble`],
-/// and awaits the host's 1-byte [`GameBindStatus`] authorization ack (`0x00` = authorized).
+/// and awaits the host's 1-byte [`GameBindStatus`] authorization ack (`0x00` = authorized),
+/// bounded by [`DEFAULT_PREAMBLE_READ_TIMEOUT`].
 pub async fn send_game_bind_control(conn: &Connection, share_fqdn: &str) -> Result<()> {
+    send_game_bind_control_with_timeout(conn, share_fqdn, DEFAULT_PREAMBLE_READ_TIMEOUT).await
+}
+
+/// Like [`send_game_bind_control`], with an explicit overall timeout covering `open_bi`,
+/// preamble transmission, and the 1-byte authorization status read.
+pub async fn send_game_bind_control_with_timeout(
+    conn: &Connection,
+    share_fqdn: &str,
+    timeout: Duration,
+) -> Result<()> {
     let preamble = GameBindPreamble::new(share_fqdn);
     if preamble.share_fqdn.is_empty() || preamble.share_fqdn.len() > MAX_PREAMBLE_FQDN_LEN {
         return Err(NetError::Framing("invalid game share FQDN".to_owned()));
     }
 
-    let (mut send, mut recv) = conn
-        .open_bi()
-        .await
-        .map_err(|err| NetError::Connection(format!("ALPN_GAME bind open_bi failed: {err}")))?;
-    preamble.write_to(&mut send).await?;
-    send.finish()
-        .map_err(|err| NetError::Connection(format!("ALPN_GAME bind finish failed: {err}")))?;
+    tokio::time::timeout(timeout, async {
+        let (mut send, mut recv) = conn
+            .open_bi()
+            .await
+            .map_err(|err| NetError::Connection(format!("ALPN_GAME bind open_bi failed: {err}")))?;
+        preamble.write_to(&mut send).await?;
+        send.finish()
+            .map_err(|err| NetError::Connection(format!("ALPN_GAME bind finish failed: {err}")))?;
 
-    let mut status = [0u8; 1];
-    recv.read_exact(&mut status).await.map_err(|err| {
-        NetError::Connection(format!("ALPN_GAME bind ack read failed: {err}"))
-    })?;
-    match GameBindStatus::from_byte(status[0]) {
-        Some(GameBindStatus::Authorized) => Ok(()),
-        Some(GameBindStatus::UnknownShare) => Err(NetError::Connection(format!(
-            "remote host does not serve game share {:?}",
-            preamble.share_fqdn
-        ))),
-        Some(GameBindStatus::Forbidden) => Err(NetError::Revoked {
-            reason: format!("access denied to game share {:?}", preamble.share_fqdn),
-        }),
-        None => Err(NetError::Framing(format!(
-            "unexpected ALPN_GAME bind status byte 0x{:02x}",
-            status[0]
-        ))),
-    }
+        let mut status = [0u8; 1];
+        recv.read_exact(&mut status).await.map_err(|err| {
+            NetError::Connection(format!("ALPN_GAME bind ack read failed: {err}"))
+        })?;
+        match GameBindStatus::from_byte(status[0]) {
+            Some(GameBindStatus::Authorized) => Ok(()),
+            Some(GameBindStatus::UnknownShare) => Err(NetError::Connection(format!(
+                "remote host does not serve game share {:?}",
+                preamble.share_fqdn
+            ))),
+            Some(GameBindStatus::Forbidden) => Err(NetError::Revoked {
+                reason: format!("access denied to game share {:?}", preamble.share_fqdn),
+            }),
+            None => Err(NetError::Framing(format!(
+                "unexpected ALPN_GAME bind status byte 0x{:02x}",
+                status[0]
+            ))),
+        }
+    })
+    .await
+    .map_err(|_| {
+        NetError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "ALPN_GAME bind control timed out",
+        ))
+    })?
 }
 
 #[cfg(test)]
@@ -373,7 +393,11 @@ mod tests {
         assert_eq!(decoded, orig);
 
         let bad = b"XXXX\x00\x04test";
-        assert!(GameBindPreamble::read_from(&mut bad.as_slice()).await.is_err());
+        assert!(
+            GameBindPreamble::read_from(&mut bad.as_slice())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -419,5 +443,70 @@ mod tests {
             err,
             NetError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::TimedOut
         ));
+    }
+
+    #[tokio::test]
+    async fn send_game_bind_control_times_out_when_host_stalls_without_ack() {
+        use crate::ALPN_GAME;
+        use crate::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
+        use crate::transport::PenTransport;
+
+        crate::ensure_crypto_provider();
+        let pen_id = [0x55u8; 32];
+
+        let mut host_cfg = PenEndpointConfig::new(pen_id, [0x11u8; 32], Vec::new());
+        host_cfg.allow_relay_disabled = true;
+        host_cfg.https_probes = false;
+        host_cfg.alpns = vec![ALPN_GAME.to_vec()];
+        host_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+        let host_ep = ManagedPenEndpoint::bind(host_cfg).await.expect("bind host");
+
+        let mut cli_cfg = PenEndpointConfig::new(pen_id, [0x22u8; 32], Vec::new());
+        cli_cfg.allow_relay_disabled = true;
+        cli_cfg.https_probes = false;
+        cli_cfg.alpns = Vec::new();
+        cli_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+        let cli_ep = ManagedPenEndpoint::bind(cli_cfg)
+            .await
+            .expect("bind client");
+
+        // Host accepts the QUIC connection and bi-stream, reads the preamble, then stalls
+        // forever without sending the 1-byte GameBindStatus ack.
+        let host_bg = host_ep.clone();
+        let host_task = tokio::spawn(async move {
+            let incoming = host_bg.endpoint().accept().await.expect("incoming");
+            let conn = incoming.await.expect("accept conn");
+            let (_send, mut recv) = conn.accept_bi().await.expect("accept_bi");
+            let _ = GameBindPreamble::read_from(&mut recv).await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+
+        let cli_conn = cli_ep
+            .endpoint()
+            .connect(host_ep.local_addr().to_iroh_addr().unwrap(), ALPN_GAME)
+            .await
+            .expect("connect ALPN_GAME");
+
+        let start = std::time::Instant::now();
+        let err = send_game_bind_control_with_timeout(
+            &cli_conn,
+            "mc--mypen.pens.example",
+            Duration::from_millis(120),
+        )
+        .await
+        .expect_err("stalled game bind control must time out");
+        assert!(
+            matches!(err, NetError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::TimedOut),
+            "expected TimedOut error, got {err:?}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "bind control timeout took too long: {:?}",
+            start.elapsed()
+        );
+
+        host_task.abort();
+        cli_ep.shutdown().await;
+        host_ep.shutdown().await;
     }
 }

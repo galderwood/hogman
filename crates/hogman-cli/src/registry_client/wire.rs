@@ -75,13 +75,46 @@ pub(super) fn unix_now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-/// Redacts any 1-key `hoginv_[A-Za-z0-9_-]+` invite tokens and `hgd1.[A-Za-z0-9._-]+`
-/// PO Box door keys from diagnostic or error text so secrets can never leak into stderr, logs,
-/// or surfaced errors (`#4369` #5, `#112` S2).
+/// Redacts any 1-key `hoginv_[A-Za-z0-9_-]+` invite tokens, `hgd1.[A-Za-z0-9._-]+`
+/// PO Box door keys, and `PIG-[A-Z0-9]{4}-[A-Z0-9]{4}` sign-up claim codes from diagnostic
+/// or error text so secrets can never leak into stderr, logs, or surfaced errors
+/// (`#4369` #5, `#112` S2, `CC-12`).
 pub fn redact_invite_tokens(input: &str) -> String {
     let redacted_invites =
         redact_prefixed_tokens(input, "hoginv_", "[REDACTED_INVITE_TOKEN]", false);
-    redact_prefixed_tokens(&redacted_invites, "hgd1.", "[REDACTED_DOOR_KEY]", true)
+    let redacted_doors =
+        redact_prefixed_tokens(&redacted_invites, "hgd1.", "[REDACTED_DOOR_KEY]", true);
+    redact_claim_codes(&redacted_doors)
+}
+
+fn redact_claim_codes(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 13 <= bytes.len()
+            && bytes[i..i + 4].eq_ignore_ascii_case(b"PIG-")
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+            && bytes[i + 4..i + 8]
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric())
+            && bytes[i + 8] == b'-'
+            && bytes[i + 9..i + 13]
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric())
+            && (i + 13 == bytes.len()
+                || !(bytes[i + 13].is_ascii_alphanumeric() || bytes[i + 13] == b'_'))
+            && !bytes[i..i + 13].eq_ignore_ascii_case(b"PIG-XXXX-XXXX")
+        {
+            out.push_str("[REDACTED_CLAIM_CODE]");
+            i += 13;
+        } else {
+            let ch = input[i..].chars().next().expect("valid UTF-8 boundary");
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
 }
 
 fn redact_prefixed_tokens(input: &str, prefix: &str, replacement: &str, allow_dot: bool) -> String {
@@ -120,22 +153,37 @@ pub(super) fn ensure_success_status(status: StatusCode, body: &[u8]) -> Result<(
         .canonical_reason()
         .unwrap_or("unexpected HTTP status")
         .to_owned();
-    let message = if body.len() <= MAX_ERROR_BODY_BYTES
+    let (code, message) = if body.len() <= MAX_ERROR_BODY_BYTES
         && let Ok(parsed) = serde_json::from_slice::<WireErrorBody>(body)
         && is_safe_printable_ascii(&parsed.error)
     {
-        redact_invite_tokens(&parsed.error)
+        let safe_code = parsed
+            .code
+            .filter(|c| is_safe_printable_ascii(c))
+            .map(|c| redact_invite_tokens(&c));
+        (safe_code, redact_invite_tokens(&parsed.error))
     } else {
-        canonical
+        (None, canonical)
     };
     Err(RegistryClientError::HttpStatus {
         status: status.as_u16(),
+        code,
         message,
     })
 }
 
 /// Maximum number of `Error::source()` hops inspected when classifying a `reqwest::Error`.
 const MAX_ERROR_SOURCE_HOPS: usize = 16;
+
+pub(super) fn is_proxy_transport_error_message(lower: &str) -> bool {
+    lower.contains("407 proxy authentication required")
+        || lower.contains("proxy authentication required")
+        || lower.contains("proxy connect")
+        || lower.contains("proxy error")
+        || lower.contains("proxy headers")
+        || lower.contains("unsuccessful tunnel")
+        || lower.contains("tunnel error")
+}
 
 fn classify_io_message_fallback(lower: &str) -> Option<&'static str> {
     if lower.contains("failed to lookup address")
@@ -257,11 +305,7 @@ pub fn format_http_transport_error(err: &reqwest::Error, fallback_host: Option<&
 
         if !proxy_msg {
             let lower = node.to_string().to_ascii_lowercase();
-            if lower.contains("proxy")
-                || lower.contains("unsuccessful tunnel")
-                || lower.contains("tunnel error")
-                || lower.contains("407")
-            {
+            if is_proxy_transport_error_message(&lower) {
                 proxy_msg = true;
             }
         }
@@ -363,6 +407,29 @@ mod tests {
         assert_eq!(
             redact_invite_tokens("expected prefix 'hgd1.'"),
             "expected prefix 'hgd1.'"
+        );
+    }
+
+    #[test]
+    fn redact_invite_tokens_redacts_pig_claim_codes_and_preserves_placeholder() {
+        assert_eq!(
+            redact_invite_tokens("claim code PIG-AB12-CD34 failed"),
+            "claim code [REDACTED_CLAIM_CODE] failed"
+        );
+        assert_eq!(
+            redact_invite_tokens("code=PIG-9K4M-7Q2W&state=abc and 'PIG-AAAA-BBBB'"),
+            "code=[REDACTED_CLAIM_CODE]&state=abc and '[REDACTED_CLAIM_CODE]'"
+        );
+        // Literal format placeholder in help/validation messages stays readable.
+        assert_eq!(
+            redact_invite_tokens("expected PIG-XXXX-XXXX (uppercase letters and digits)"),
+            "expected PIG-XXXX-XXXX (uppercase letters and digits)"
+        );
+        // Non-matching tokens or partial words stay untouched; lowercase claim codes are redacted
+        // case-insensitively (`RX-12`).
+        assert_eq!(
+            redact_invite_tokens("FOOPIG-AB12-CD34 PIG-AB12-CD345 pig-ab12-cd34"),
+            "FOOPIG-AB12-CD34 PIG-AB12-CD345 [REDACTED_CLAIM_CODE]"
         );
     }
 }

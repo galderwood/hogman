@@ -17,7 +17,11 @@ pub enum RegistryClientError {
     Transport(String),
 
     #[error("registry returned HTTP {status}: {message}")]
-    HttpStatus { status: u16, message: String },
+    HttpStatus {
+        status: u16,
+        code: Option<String>,
+        message: String,
+    },
 
     #[error("registry protocol error: {0}")]
     Protocol(String),
@@ -43,10 +47,14 @@ impl RegistryClientError {
         match self {
             Self::HttpStatus {
                 status: 409,
+                code,
                 message,
             } => {
-                let lower = message.to_ascii_lowercase();
-                lower.contains("active_subscription") || lower.contains("active subscription")
+                if let Some(c) = code.as_deref() {
+                    c.trim().eq_ignore_ascii_case("active_subscription")
+                } else {
+                    message.trim().eq_ignore_ascii_case("active_subscription")
+                }
             }
             _ => false,
         }
@@ -209,6 +217,8 @@ pub(super) struct WireEntriesPage {
 #[derive(Debug, Deserialize)]
 pub(super) struct WireErrorBody {
     pub(super) error: String,
+    #[serde(default)]
+    pub(super) code: Option<String>,
 }
 
 /// Cryptographically verified active Layer-0 entry fetched from `GET /v2/pens/{group_id}/entries`.

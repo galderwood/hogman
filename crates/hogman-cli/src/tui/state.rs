@@ -9,8 +9,7 @@
 //! - Loads [`ServiceHealthSummary`] once when `using_default_state_dir` is `true`.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hogman_dag::pobox::DoorKind;
@@ -20,8 +19,11 @@ use crate::daemon::{
     AdminDashboardSnapshot, AdminInboxMessageView, AdminMemberView, AdminPenView, AdminShareView,
     build_admin_dashboard_snapshot,
 };
-use crate::native_host::DaemonSnapshotSource;
-use crate::service::{ServiceEnv, ServiceKind, ServiceStatus, SystemCommandRunner, service_status};
+use crate::native_host::{check_daemon_socket_status, daemon_snapshot_source};
+use crate::service::{
+    CommandRunner, ServiceEnv, ServiceKind, ServicePlatform, ServiceStatus, SystemCommandRunner,
+    launchd, service_status, systemd,
+};
 use crate::state::{
     ClientStore, PenLifecycleStatus, SentDmEntry, list_door_index, list_sent_dm_entries,
 };
@@ -48,7 +50,6 @@ pub enum LogLevel {
     Ok,
     Warn,
     Error,
-    Command,
 }
 
 /// One sanitized entry in the bounded `Activity` ring buffer.
@@ -445,7 +446,7 @@ pub struct PendingDoorKnockView {
 }
 
 /// Live PO Box door session opened inside this `hogman vt100` process.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ActiveDoorView {
     pub window_id_hex: String,
     pub pen_slug: String,
@@ -456,6 +457,22 @@ pub struct ActiveDoorView {
     pub knocks_count: u64,
     pub max_knocks: u64,
     pub pending_knocks: Vec<PendingDoorKnockView>,
+}
+
+impl std::fmt::Debug for ActiveDoorView {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActiveDoorView")
+            .field("window_id_hex", &self.window_id_hex)
+            .field("pen_slug", &self.pen_slug)
+            .field("door_code", &"<redacted>")
+            .field("door_kind", &self.door_kind)
+            .field("role_label", &self.role_label)
+            .field("expires_label", &self.expires_label)
+            .field("knocks_count", &self.knocks_count)
+            .field("max_knocks", &self.max_knocks)
+            .field("pending_knocks", &self.pending_knocks)
+            .finish()
+    }
 }
 
 /// One of the 4 real PO Box pending approval request types surfaced in `[4] Doors & Requests`.
@@ -851,7 +868,10 @@ impl ModalState {
 #[derive(Debug, Clone, Default)]
 pub struct ServiceHealthSummary {
     pub daemon: Option<ServiceStatus>,
-    pub hostd: Option<ServiceStatus>,
+    /// Populated ONLY when a retired legacy per-user `ServiceKind::Hostd` unit is still
+    /// installed or running (matching `hogman doctor` semantics; `None` on normal unified-daemon
+    /// workstations).
+    pub legacy_hostd: Option<ServiceStatus>,
 }
 
 /// Locally tracked unexpired PO Box door for a pen (read from `pobox_doors.json` without
@@ -977,9 +997,10 @@ impl TuiState {
         &mut self.panel_lists[panel.index()]
     }
 
-    /// Sets a transient bottom-bar toast message.
+    /// Sets a transient bottom-bar toast message (redacting secrets and stripping ANSI controls).
     pub fn set_toast(&mut self, level: LogLevel, msg: impl AsRef<str>, now: Instant) {
-        self.toast = Some((level, sanitize_single_line(msg.as_ref()), now));
+        let redacted = crate::registry_client::redact_invite_tokens(msg.as_ref());
+        self.toast = Some((level, sanitize_single_line(&redacted), now));
     }
 
     /// Clears `self.toast` once [`TOAST_TTL`] has elapsed.
@@ -1865,7 +1886,8 @@ impl TuiState {
     pub fn push_log_at(&mut self, level: LogLevel, text: impl AsRef<str>, ts_unix: i64) {
         let mut added = 0usize;
         let mut had_new_entry = false;
-        for line in sanitize_multiline(text.as_ref()) {
+        let redacted = crate::registry_client::redact_invite_tokens(text.as_ref());
+        for line in sanitize_multiline(&redacted) {
             if let Some(last) = self.log_lines.last_mut()
                 && last.level == level
                 && last.text == line
@@ -1966,42 +1988,68 @@ fn resolve_initial_active_pen(requested: Option<String>, snapshot: &TuiSnapshot)
     snapshot.dashboard.pens.first().map(|p| p.pen_slug.clone())
 }
 
-fn daemon_socket_path(state_dir: &Path, config: &HogmanConfig) -> PathBuf {
-    config
-        .socket
-        .as_deref()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| state_dir.join("daemon.sock"))
-}
-
-fn check_daemon_socket_status(socket_path: &Path) -> (bool, Option<String>) {
-    #[cfg(unix)]
-    {
-        match crate::native_host::verify_unix_socket_ownership(socket_path) {
-            Ok(_) => (true, None),
-            Err(err) => match std::fs::symlink_metadata(socket_path) {
-                Err(io_err) if io_err.kind() == std::io::ErrorKind::NotFound => (false, None),
-                _ => (false, Some(sanitize_single_line(&err.to_string()))),
-            },
+fn legacy_hostd_unit_file_exists(env: &ServiceEnv) -> bool {
+    match env.platform {
+        ServicePlatform::Launchd => launchd::plist_path(env, ServiceKind::Hostd)
+            .ok()
+            .is_some_and(|p| std::fs::symlink_metadata(p).is_ok()),
+        ServicePlatform::Systemd => {
+            systemd::unit_path(env, ServiceKind::Hostd)
+                .ok()
+                .is_some_and(|p| std::fs::symlink_metadata(p).is_ok())
+                || systemd::wants_symlink_path(env, ServiceKind::Hostd)
+                    .ok()
+                    .is_some_and(|p| std::fs::symlink_metadata(p).is_ok())
         }
-    }
-    #[cfg(not(unix))]
-    {
-        (socket_path.exists(), None)
+        ServicePlatform::Windows => false,
     }
 }
 
-fn create_daemon_snapshot_source(sock_path: PathBuf) -> Arc<dyn DaemonSnapshotSource> {
-    #[cfg(unix)]
-    {
-        Arc::new(crate::native_host::UnixSocketSnapshotSource::new(sock_path))
-    }
-    #[cfg(windows)]
-    {
-        Arc::new(crate::native_host::NamedPipeSnapshotSource::new(
-            sock_path.to_string_lossy().into_owned(),
-        ))
-    }
+/// Probes unified `ServiceKind::Daemon` status and only checks retired `ServiceKind::Hostd`
+/// when a legacy unit file is present on disk (or when `probe_legacy_hostd_without_file` is
+/// explicitly set on startup / while a legacy unit is still active), matching `doctor/checks.rs`
+/// semantics without spamming `launchctl`/`systemctl`/`schtasks` on periodic refreshes.
+pub(crate) fn probe_service_health(
+    env: &ServiceEnv,
+    runner: &dyn CommandRunner,
+    probe_legacy_hostd_without_file: bool,
+) -> (ServiceHealthSummary, Vec<String>) {
+    let mut warnings = Vec::new();
+    let daemon = match service_status(env, runner, ServiceKind::Daemon) {
+        Ok(st) => Some(st),
+        Err(err) => {
+            warnings.push(format!(
+                "background service check (hogman-daemon) failed: {err}"
+            ));
+            None
+        }
+    };
+
+    let should_probe_legacy = probe_legacy_hostd_without_file || legacy_hostd_unit_file_exists(env);
+    let legacy_hostd = if should_probe_legacy {
+        match service_status(env, runner, ServiceKind::Hostd) {
+            Ok(h) if h.installed || h.running => {
+                warnings.push(format!(
+                    "legacy per-user {} service ({}) is still {} — hosting is now unified into hogman-daemon; run `hogman service install` to cut over or `hogman service uninstall --hostd`",
+                    h.label,
+                    h.unit_path,
+                    if h.running { "running" } else { "installed" }
+                ));
+                Some(h)
+            }
+            Ok(_) | Err(_) => None,
+        }
+    } else {
+        None
+    };
+
+    (
+        ServiceHealthSummary {
+            daemon,
+            legacy_hostd,
+        },
+        warnings,
+    )
 }
 
 fn unix_now_secs() -> i64 {
@@ -2022,7 +2070,19 @@ pub async fn load_tui_snapshot(
     using_default_state_dir: bool,
     config: &HogmanConfig,
 ) -> TuiSnapshot {
-    let sock_path = daemon_socket_path(state_dir, config);
+    load_tui_snapshot_with_legacy_probe(state_dir, using_default_state_dir, config, false).await
+}
+
+/// Like [`load_tui_snapshot`], allowing the caller to opt into probing retired
+/// `ServiceKind::Hostd` even when no legacy unit file is present on disk (used once on startup
+/// or while a previously detected legacy unit is still active).
+pub(crate) async fn load_tui_snapshot_with_legacy_probe(
+    state_dir: &Path,
+    using_default_state_dir: bool,
+    config: &HogmanConfig,
+    probe_legacy_hostd_without_file: bool,
+) -> TuiSnapshot {
+    let sock_path = config.resolved_daemon_socket_path(state_dir);
     let mut snapshot_warnings: Vec<String> = Vec::new();
     let mut push_warning = |msg: String| {
         let clean = sanitize_single_line(&msg);
@@ -2039,25 +2099,12 @@ pub async fn load_tui_snapshot(
     let services = if using_default_state_dir {
         let env = ServiceEnv::from_system(state_dir.to_path_buf());
         let runner = SystemCommandRunner::new();
-        let daemon = match service_status(&env, &runner, ServiceKind::Daemon) {
-            Ok(st) => Some(st),
-            Err(err) => {
-                push_warning(format!(
-                    "background service check (hogman-daemon) failed: {err}"
-                ));
-                None
-            }
-        };
-        let hostd = match service_status(&env, &runner, ServiceKind::Hostd) {
-            Ok(st) => Some(st),
-            Err(err) => {
-                push_warning(format!(
-                    "background service check (hogman-hostd) failed: {err}"
-                ));
-                None
-            }
-        };
-        ServiceHealthSummary { daemon, hostd }
+        let (summary, svc_warnings) =
+            probe_service_health(&env, &runner, probe_legacy_hostd_without_file);
+        for w in svc_warnings {
+            push_warning(w);
+        }
+        summary
     } else {
         ServiceHealthSummary::default()
     };
@@ -2123,7 +2170,7 @@ pub async fn load_tui_snapshot(
             }
 
             // Fetch live daemon proxy ports once.
-            let source = create_daemon_snapshot_source(sock_path);
+            let source = daemon_snapshot_source(sock_path);
             let proxy_ports =
                 match crate::cli::runtime::fetch_live_daemon_proxy_ports(&store, source.as_ref())
                     .await
@@ -2179,5 +2226,54 @@ pub async fn load_tui_snapshot(
         snapshot_warnings,
         daemon_running,
         last_refresh_unix: now_unix,
+    }
+}
+
+#[cfg(test)]
+mod wave4_state_tests {
+    use super::*;
+
+    #[test]
+    fn active_door_view_debug_redacts_door_code_and_state_scrubs_logs_and_toasts() {
+        let door = ActiveDoorView {
+            window_id_hex: "0123456789abcdef0123456789abcdef".to_owned(),
+            pen_slug: "homepen".to_owned(),
+            door_code: "hgd1.0123456789abcdef.secret_payload_xyz".to_owned(),
+            door_kind: DoorKind::JoinPen,
+            role_label: "JoinPen".to_owned(),
+            expires_label: "10m left".to_owned(),
+            knocks_count: 0,
+            max_knocks: 1,
+            pending_knocks: Vec::new(),
+        };
+        let dbg = format!("{door:?}");
+        assert!(dbg.contains("<redacted>"));
+        assert!(!dbg.contains("secret_payload_xyz"));
+        assert!(!dbg.contains("hgd1."));
+
+        let mut state = TuiState::new(None, TuiSnapshot::default());
+        state.push_log_at(
+            LogLevel::Warn,
+            "bad invite hoginv_tok99 door hgd1.abc.def code PIG-AB12-CD34",
+            1_700_000_000,
+        );
+        let logged = &state.log_lines.last().expect("log entry").text;
+        assert!(logged.contains("[REDACTED_INVITE_TOKEN]"));
+        assert!(logged.contains("[REDACTED_DOOR_KEY]"));
+        assert!(logged.contains("[REDACTED_CLAIM_CODE]"));
+        assert!(!logged.contains("hoginv_tok99"));
+        assert!(!logged.contains("hgd1.abc.def"));
+        assert!(!logged.contains("PIG-AB12-CD34"));
+
+        state.set_toast(
+            LogLevel::Error,
+            "failed PIG-9K4M-7Q2W hoginv_toast1",
+            Instant::now(),
+        );
+        let (_, toast, _) = state.toast.as_ref().expect("toast set");
+        assert!(toast.contains("[REDACTED_CLAIM_CODE]"));
+        assert!(toast.contains("[REDACTED_INVITE_TOKEN]"));
+        assert!(!toast.contains("PIG-9K4M-7Q2W"));
+        assert!(!toast.contains("hoginv_toast1"));
     }
 }

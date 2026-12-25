@@ -4828,3 +4828,159 @@ async fn ingest_log_batch_forwards_equivocating_entry_to_on_external_entries() {
     assert_eq!(captured[0].body.seq, 2);
     assert_eq!(captured[0].entry_hash().unwrap(), expected_hash);
 }
+
+#[cfg(unix)]
+#[test]
+fn cc10_authority_log_loader_rejects_group_world_or_exec_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let host_sk = Ed25519SecretKey::generate().unwrap();
+    let (_, _, _, genesis) = make_unit_test_genesis(&owner_sk, &host_sk);
+    let state = AuthorityState::from_genesis(genesis).unwrap();
+    let genesis_hash = state.genesis_hash();
+    let genesis_pk_owner = state.genesis_pk_owner();
+    let tmp = std::env::temp_dir().join(format!(
+        "hm-acl-perms-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let log_path = tmp.join("authority.json");
+    save_authority_state_to_file(&log_path, &state).unwrap();
+
+    // 0644 and 0700 both violate (mode & 0o7177) == 0 and must fail closed.
+    for bad_mode in [0o644u32, 0o640, 0o700] {
+        std::fs::set_permissions(&log_path, std::fs::Permissions::from_mode(bad_mode)).unwrap();
+        assert!(
+            load_authority_log_from_file_with_pin(&log_path, &genesis_hash, &genesis_pk_owner, 1)
+                .is_err(),
+            "authority log with mode {:04o} must fail closed",
+            bad_mode
+        );
+    }
+
+    // 0600 reloads cleanly.
+    std::fs::set_permissions(&log_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(
+        load_authority_log_from_file_with_pin(&log_path, &genesis_hash, &genesis_pk_owner, 1)
+            .is_ok()
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn cc08_registry_watch_enforces_sse_connect_and_idle_read_timeouts() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::io::AsyncWriteExt;
+
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let host_sk = Ed25519SecretKey::generate().unwrap();
+    let host_pk = host_sk.public_key();
+    let (_, _, _, genesis) = make_unit_test_genesis(&owner_sk, &host_sk);
+    let state = AuthorityState::from_genesis(genesis).unwrap();
+    let acl = Arc::new(AclController::new(state, host_pk, Some(host_sk)).unwrap());
+    let freshness = Arc::new(RegistryWatchFreshness::with_thresholds(
+        Duration::from_secs(60),
+        Duration::from_millis(10),
+    ));
+
+    // Mock TCP server:
+    // - Connection 1: stalls without sending response headers (triggers sse_connect_timeout).
+    // - Connection 2: sends 200 text/event-stream headers then goes completely silent
+    //   (triggers sse_idle_timeout).
+    // - Connection 3: sends 200 text/event-stream + keepalive comment -> marks connected/synced.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let conn_count = Arc::new(AtomicUsize::new(0));
+    let conn_count_srv = Arc::clone(&conn_count);
+    let srv_cancel = CancellationToken::new();
+    let srv_cancel_bg = srv_cancel.clone();
+
+    let srv_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = srv_cancel_bg.cancelled() => break,
+                res = listener.accept() => {
+                    let Ok((mut sock, _)) = res else { break };
+                    let idx = conn_count_srv.fetch_add(1, Ordering::SeqCst);
+                    let cancel_conn = srv_cancel_bg.clone();
+                    tokio::spawn(async move {
+                        match idx {
+                            0 => {
+                                // Stall forever without writing HTTP response headers.
+                                cancel_conn.cancelled().await;
+                            }
+                            1 => {
+                                // Send SSE headers then hang silently to trigger idle timeout.
+                                let _ = sock.write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n",
+                                ).await;
+                                cancel_conn.cancelled().await;
+                            }
+                            _ => {
+                                let _ = sock.write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n5\r\n: ok\n\r\n",
+                                ).await;
+                                cancel_conn.cancelled().await;
+                            }
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    let watch_cfg = crate::config::RegistryWatchConfig {
+        registry_url: url::Url::parse(&format!("http://{addr}")).unwrap(),
+        initial_backoff_ms: 100,
+        max_backoff_ms: 1_000,
+        allow_insecure_http: true,
+    };
+    let http_client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let watch_cancel = CancellationToken::new();
+    let handle = super::registry_watch::spawn_registry_watch_loop_with_freshness_and_timeouts(
+        Arc::clone(&acl),
+        watch_cfg,
+        http_client,
+        Arc::clone(&freshness),
+        Duration::from_millis(120),
+        Duration::from_millis(120),
+        watch_cancel.clone(),
+    );
+
+    // Wait until the loop has timed out connection 1 (connect), timed out connection 2 (idle),
+    // and connected to connection 3.
+    let reached_third = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if conn_count.load(Ordering::SeqCst) >= 3 && !freshness.is_stale() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        reached_third.is_ok(),
+        "expected SSE loop to recover past connect and idle timeouts to conn #3 (count={}, warn_count={})",
+        conn_count.load(Ordering::SeqCst),
+        freshness.warn_count()
+    );
+    assert!(
+        freshness.warn_count() >= 2,
+        "expected disconnect warnings for both connect timeout and idle timeout, got {}",
+        freshness.warn_count()
+    );
+
+    watch_cancel.cancel();
+    srv_cancel.cancel();
+    let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    let _ = srv_task.await;
+}

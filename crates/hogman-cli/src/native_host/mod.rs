@@ -40,6 +40,8 @@ pub use protocol::{
 };
 #[cfg(windows)]
 pub use transport::NamedPipeSnapshotSource;
+#[cfg(unix)]
+pub(crate) use transport::bind_hardened_unix_listener;
 pub use transport::{MAX_DAEMON_IPC_BYTES, validate_windows_pipe_name};
 #[cfg(unix)]
 pub use transport::{
@@ -65,7 +67,7 @@ pub enum NativeHostError {
     #[error("native messaging frame size {len} exceeds maximum {max} bytes")]
     FrameTooLarge { len: usize, max: usize },
 
-    #[error("daemon socket security check failed: {0}")]
+    #[error("{0}")]
     InsecureDaemonSocket(String),
 
     #[error("unauthorized native messaging caller origin: {0}")]
@@ -80,7 +82,7 @@ pub enum NativeHostError {
     #[error("JSON serialization error: {0}")]
     Json(#[from] serde_json::Error),
 
-    #[error("I/O error: {0}")]
+    #[error("{0}")]
     Io(#[from] io::Error),
 }
 

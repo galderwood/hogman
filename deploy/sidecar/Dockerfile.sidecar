@@ -3,8 +3,8 @@
 # (static musl Rust binary, UID 65532:65532, zero shell, baked Mozilla CAs).
 #
 # Serves both:
-#   - `hogman-hostd sidecar --config /etc/hogman/hostd.json` (pen-facing egress)
-#   - `hogman-hostd bridge  --listen-unix /run/hogman-in/app.sock --forward-tcp 127.0.0.1:8080`
+#   - `hogman hostd sidecar --config /etc/hogman/hostd.json` (pen-facing egress)
+#   - `hogman hostd bridge  --listen-unix /run/hogman-in/app.sock --forward-tcp 127.0.0.1:8080`
 #     (`network_mode: service:app` zero-internet Unix-socket <-> loopback-TCP forwarder)
 #
 # Build from the repository root:
@@ -26,10 +26,10 @@ RUN set -eu; \
     esac; \
     rustup target add "${RUST_TARGET}"; \
     RUSTFLAGS="-C target-feature=+crt-static" \
-      cargo build --release --locked --target "${RUST_TARGET}" -p hogman-hostd --bin hogman-hostd; \
+      cargo build --release --locked --target "${RUST_TARGET}" -p hogman-cli --bin hogman; \
     mkdir -p /rootfs/var/lib/hogman /rootfs/run/hogman-in /rootfs/etc/hogman /rootfs/etc/ssl/certs; \
-    cp "target/${RUST_TARGET}/release/hogman-hostd" /rootfs/hogman-hostd; \
-    chmod 0555 /rootfs/hogman-hostd; \
+    cp "target/${RUST_TARGET}/release/hogman" /rootfs/hogman; \
+    chmod 0555 /rootfs/hogman; \
     cp /etc/ssl/certs/ca-certificates.crt /rootfs/etc/ssl/certs/ca-certificates.crt; \
     date -u +%s > /rootfs/etc/ssl/certs/ca-certificates.timestamp; \
     chmod 0444 /rootfs/etc/ssl/certs/ca-certificates.crt /rootfs/etc/ssl/certs/ca-certificates.timestamp; \
@@ -41,4 +41,4 @@ RUN set -eu; \
 FROM scratch
 COPY --from=build /rootfs/ /
 USER 65532:65532
-ENTRYPOINT ["/hogman-hostd"]
+ENTRYPOINT ["/hogman", "hostd"]

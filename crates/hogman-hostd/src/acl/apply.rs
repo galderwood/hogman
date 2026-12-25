@@ -1,10 +1,10 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hogman_dag::{
-    CanonicalCbor, CheckpointBlob, DagError, Ed25519PublicKey, EntryHash, EquivocationOutcome,
-    LogOp, RevocationAck, RevocationAckBody, SignedLogEntry,
+    AuthorityState, CanonicalCbor, CheckpointBlob, DagError, Ed25519PublicKey, EntryHash,
+    EquivocationOutcome, LogOp, RevocationAck, RevocationAckBody, SignedLogEntry,
 };
 use tracing::{info, warn};
 
@@ -49,6 +49,14 @@ impl AclController {
             self_revoked_now,
         ) = {
             let mut runtime = self.state.write().await;
+            if self.is_stopped() {
+                return Err(HostdError::Forbidden("host stopped".to_owned()));
+            }
+            if self.is_unverified_fail_closed() {
+                return Err(HostdError::Forbidden(
+                    "hostd failed closed due to unverified authority state".to_owned(),
+                ));
+            }
             let state = &mut runtime.state;
             let prev_frozen = state.is_frozen();
             let prev_pending_delete = state.is_pending_delete();
@@ -80,10 +88,7 @@ impl AclController {
                         );
                         self.state_rev_tx
                             .send_modify(|rev| *rev = rev.wrapping_add(1));
-                        return Err(HostdError::Dag(DagError::Equivocation {
-                            owner_epoch,
-                            seq,
-                        }));
+                        return Err(HostdError::Dag(DagError::Equivocation { owner_epoch, seq }));
                     }
                     Err(err) => {
                         let should_cancel =
@@ -315,6 +320,252 @@ impl AclController {
         }))
     }
 
+    /// Atomically replaces the in-memory Layer-0 [`AuthorityState`] with a verified
+    /// replacement pushed by an embedded daemon single-writer.
+    ///
+    /// Enforces `group_id`, Genesis pin, monotonic `min_owner_epoch`, monotonic
+    /// `(owner_epoch, head_seq)`, monotonic algorithm floors/revocations, and embedded
+    /// `FreshnessAttestation` high-water marks fail-closed BEFORE mutating live state.
+    /// After dropping the write lock, immediately enforces all resulting Root-Pen kicks,
+    /// equivocation freezes, pending-deletion halts, and host quarantine/demotion.
+    ///
+    /// Does NOT write to disk when `authority_log_path` is `None`.
+    pub async fn replace_verified_authority_state(
+        &self,
+        new_state: AuthorityState,
+        checkpoint_blobs: BTreeMap<u64, CheckpointBlob>,
+    ) -> Result<()> {
+        if new_state.group_id() != self.group_id {
+            return Err(HostdError::Forbidden(format!(
+                "replacement authority state group_id {} does not match hosted pen {}",
+                new_state.group_id().to_hex(),
+                self.group_id.to_hex()
+            )));
+        }
+
+        let (
+            seq,
+            root_kicked_peers,
+            became_frozen,
+            became_pending_delete,
+            left_pending_delete,
+            is_pending_delete_now,
+            self_revoked_now,
+        ) = {
+            let mut runtime = self.state.write().await;
+            if self.is_self_revoked() {
+                return Err(HostdError::Forbidden(
+                    "hostd is quarantined; cannot replace authority state".to_owned(),
+                ));
+            }
+            if self.is_unverified_fail_closed() {
+                return Err(HostdError::Forbidden(
+                    "hostd failed closed due to unverified authority state; cannot replace authority state"
+                        .to_owned(),
+                ));
+            }
+            if self.is_stopped() {
+                return Err(HostdError::Forbidden(
+                    "host stopped; cannot replace authority state".to_owned(),
+                ));
+            }
+
+            let current_owner_epoch = runtime.state.owner_epoch();
+            let current_head_seq = runtime.state.head_seq();
+            let current_min_epoch = self.min_owner_epoch().max(current_owner_epoch);
+
+            // Never allow clearing an active-epoch equivocation freeze on the same owner_epoch.
+            if runtime.state.is_frozen()
+                && new_state.owner_epoch() == current_owner_epoch
+                && !new_state.is_frozen()
+            {
+                return Err(HostdError::Dag(DagError::Equivocation {
+                    owner_epoch: current_owner_epoch,
+                    seq: current_head_seq,
+                }));
+            }
+
+            if new_state.owner_epoch() < current_owner_epoch
+                || new_state.head_seq() < current_head_seq
+            {
+                return Err(HostdError::Dag(DagError::RollbackRejected(format!(
+                    "authority state rollback rejected: incoming (owner_epoch={}, head_seq={}) < current (owner_epoch={}, head_seq={})",
+                    new_state.owner_epoch(),
+                    new_state.head_seq(),
+                    current_owner_epoch,
+                    current_head_seq
+                ))));
+            }
+
+            // Enforce full pin continuity against the currently active verified state
+            // (Genesis pin, monotonic owner/attestation epochs, algorithm floors,
+            // revoked_pubkeys, revoked_grants, entry_hash(current_head_seq),
+            // prefix_chain_hash, and compacted-checkpoint fork-then-compact guards).
+            let mut pin =
+                super::pin::AuthorityPinRecord::from_state(&runtime.state, current_min_epoch);
+            pin.pinned_genesis_hash = self.pinned_genesis_hash;
+            pin.pinned_pk_owner = self.pinned_pk_owner;
+            pin.max_attestation_owner_epoch = pin
+                .max_attestation_owner_epoch
+                .max(self.max_attestation_owner_epoch())
+                .max(current_min_epoch);
+            pin.max_attestation_recovery_epoch = pin
+                .max_attestation_recovery_epoch
+                .max(self.max_attestation_recovery_epoch())
+                .max(1);
+            super::pin::verify_state_against_pin(&new_state, &pin)?;
+
+            let prev_frozen = runtime.state.is_frozen();
+            let prev_pending_delete = runtime.state.is_pending_delete();
+            let prev_active: BTreeSet<Ed25519PublicKey> = runtime
+                .state
+                .active_devices()
+                .iter()
+                .filter(|(_, rec)| rec.key_alg >= runtime.state.min_sig_alg())
+                .map(|(pk, _)| *pk)
+                .collect();
+            let post_active: BTreeSet<Ed25519PublicKey> = new_state
+                .active_devices()
+                .iter()
+                .filter(|(_, rec)| rec.key_alg >= new_state.min_sig_alg())
+                .map(|(pk, _)| *pk)
+                .collect();
+            let root_kicked: Vec<Ed25519PublicKey> =
+                prev_active.difference(&post_active).copied().collect();
+
+            let head_seq = new_state.head_seq();
+            let owner_epoch = new_state.owner_epoch();
+            let att = new_state.latest_freshness_attestation();
+            let next_min_epoch = self
+                .min_owner_epoch
+                .fetch_max(owner_epoch, Ordering::AcqRel)
+                .max(owner_epoch);
+            let _ = self
+                .max_attestation_owner_epoch
+                .fetch_max(att.owner_epoch.max(next_min_epoch), Ordering::AcqRel);
+            let _ = self.max_attestation_recovery_epoch.fetch_max(
+                att.recovery_epoch.max(new_state.recovery_epoch()).max(1),
+                Ordering::AcqRel,
+            );
+
+            let is_frozen_now = new_state.is_frozen();
+            let became_frozen = !prev_frozen && is_frozen_now;
+            let is_pending_delete_now = new_state.is_pending_delete();
+            let became_pending_delete = !prev_pending_delete && is_pending_delete_now;
+            let left_pending_delete = prev_pending_delete && !is_pending_delete_now;
+            let self_revoked_now = !new_state.is_host_active(&self.host_pubkey);
+
+            self.frozen.store(is_frozen_now, Ordering::Release);
+            self.pending_delete
+                .store(is_pending_delete_now, Ordering::Release);
+
+            let mut filtered_cps = BTreeMap::new();
+            for (cp_seq, blob) in checkpoint_blobs {
+                if new_state
+                    .entry(cp_seq)
+                    .is_some_and(|e| matches!(e.body.op, LogOp::EmitCheckpoint(_)))
+                {
+                    filtered_cps.insert(cp_seq, blob);
+                }
+            }
+            if let Some(cp) = new_state.checkpoint() {
+                filtered_cps.insert(cp.blob.seq, cp.blob.clone());
+            }
+
+            runtime.state = new_state;
+            runtime.checkpoint_blobs = filtered_cps;
+
+            (
+                head_seq,
+                root_kicked,
+                became_frozen,
+                became_pending_delete,
+                left_pending_delete,
+                is_pending_delete_now,
+                self_revoked_now,
+            )
+        };
+
+        for peer in &root_kicked_peers {
+            self.enforce_root_pen_kick(peer);
+        }
+
+        if became_frozen {
+            warn!(
+                seq,
+                "pen frozen by equivocation in replaced authority state; terminating all active peer sessions"
+            );
+            self.clear_attached_cert_resolver();
+            self.cancel_all_sessions_and_connections(
+                HOSTD_CLOSE_CODE_FROZEN,
+                b"pen frozen due to equivocation",
+            );
+        }
+
+        if is_pending_delete_now && !self_revoked_now {
+            if became_pending_delete {
+                warn!(
+                    seq,
+                    "pen entered pending deletion in replaced authority state; terminating active peer sessions and clearing cached TLS certificates"
+                );
+            }
+            self.clear_attached_cert_resolver();
+            self.cancel_all_sessions_and_connections(
+                HOSTD_CLOSE_CODE_PENDING_DELETE,
+                b"pen pending deletion",
+            );
+        } else if left_pending_delete && !self_revoked_now {
+            info!(
+                seq,
+                "pen left pending deletion in replaced authority state; waking ACME worker"
+            );
+        }
+
+        if self_revoked_now {
+            let newly_revoked = !self.self_revoked.swap(true, Ordering::AcqRel);
+            self.clear_attached_cert_resolver();
+            if newly_revoked {
+                warn!(
+                    seq,
+                    "hostd is no longer an active server in replaced Layer-0 state; entering quarantined state and clearing cached TLS certificates"
+                );
+                self.self_revoked_cancel.cancel();
+                self.cancel_all_sessions_and_connections(
+                    HOSTD_CLOSE_CODE_REVOKED,
+                    b"host quarantined",
+                );
+            }
+        }
+
+        // Only persists when authority_log_path is configured (no-op in embedded mode).
+        self.persist_current_state_if_configured().await?;
+        self.state_rev_tx
+            .send_modify(|rev| *rev = rev.saturating_add(1));
+        Ok(())
+    }
+
+    /// Immediately fails closed when an embedded host observes a newer `AuthorityState`
+    /// it cannot verify: sets `unverified_fail_closed` (without setting `self_revoked`,
+    /// preserving cached ACME disk certificates), cancels `self_revoked_cancel`, clears
+    /// all in-memory TLS certificates, terminates every active session and connection,
+    /// and notifies state watchers.
+    pub fn fail_closed_unverified_state(&self, reason: &str) {
+        warn!(
+            group_id = %self.group_id.to_hex(),
+            reason,
+            "failing closed due to unverified authority state; stopping serving immediately"
+        );
+        self.unverified_fail_closed.store(true, Ordering::SeqCst);
+        self.self_revoked_cancel.cancel();
+        self.clear_attached_cert_resolver();
+        self.cancel_all_sessions_and_connections(
+            HOSTD_CLOSE_CODE_REVOKED,
+            b"unverified authority state",
+        );
+        self.state_rev_tx
+            .send_modify(|rev| *rev = rev.saturating_add(1));
+    }
+
     /// Immediately cancels ALL active sessions for `peer`
     /// AND closes EVERY active `iroh::Connection` held by `peer`.
     fn enforce_root_pen_kick(&self, peer: &Ed25519PublicKey) {
@@ -353,7 +604,7 @@ impl AclController {
         );
     }
 
-    fn cancel_all_sessions_and_connections(&self, close_code: u32, reason: &[u8]) {
+    pub(crate) fn cancel_all_sessions_and_connections(&self, close_code: u32, reason: &[u8]) {
         for bucket in self.sessions.iter() {
             for entry in bucket.value().iter() {
                 entry.value().cancel_and_abort();
@@ -406,10 +657,36 @@ impl AclController {
         items: Vec<(SignedLogEntry, Option<CheckpointBlob>)>,
     ) -> Result<(Vec<ApplyOutcome>, Option<RevocationAck>)> {
         let mut outcomes = Vec::new();
+        let mut applied_entries = Vec::new();
+        let mut batch_err = None;
         for (entry, blob) in items {
-            if let Some(res) = self.apply_log_entry_inner(entry, blob, true).await? {
-                outcomes.push(res);
+            let entry_clone = entry.clone();
+            match self.apply_log_entry_inner(entry, blob, true).await {
+                Ok(Some(res)) => {
+                    applied_entries.push(entry_clone);
+                    outcomes.push(res);
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    if matches!(err, HostdError::Dag(DagError::Equivocation { .. })) {
+                        // Forward the conflicting owner-signed entry so the embedded daemon
+                        // persists the proven equivocation freeze to ClientStore and tears down
+                        // the pen's proxy and endpoint (P2-3 / G6).
+                        applied_entries.push(entry_clone);
+                    }
+                    batch_err = Some(err);
+                    break;
+                }
             }
+        }
+
+        if !applied_entries.is_empty()
+            && let Some(hook) = self.on_external_entries.read().expect("poisoned").clone()
+        {
+            hook(applied_entries);
+        }
+        if let Some(err) = batch_err {
+            return Err(err);
         }
 
         let ack = if let Some(last) = outcomes.last().and_then(|o| o.ack.clone()) {

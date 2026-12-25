@@ -1,36 +1,74 @@
-//! Unit and `TestBackend` rendering tests for `hogman vt100`.
+//! Unit, `TestBackend` rendering, security-invariant, and mock-registry integration tests for
+//! the `lazygit`-style `hogman vt100` console.
 
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
+use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::style::Color;
 
-use hogman_dag::Ed25519PublicKey;
 use hogman_dag::pobox::DoorKind;
+use hogman_dag::{Ed25519PublicKey, GameProtocol, HostShareKind};
 
-use crate::cli::{PenStatusView, StatusReport};
-use crate::daemon::{AdminDashboardSnapshot, AdminMemberView, AdminPenView, AdminShareView};
+use crate::daemon::{
+    AdminAgentResultView, AdminDashboardSnapshot, AdminInboxMessageView, AdminMemberView,
+    AdminPenView, AdminSealedSecretView, AdminShareView,
+};
+use crate::service::{ServiceKind, ServicePlatform, ServiceStatus};
 
 use super::app::{
-    DoorController, DoorEvent, DoorFuture, DoorKnockDecision, DoorKnockResolution, apply_outcome,
+    AttachDoorOutcome, BgApplyOutcome, BgTaskResult, DoorController, DoorEvent, DoorFuture,
+    DoorKnockDecision, DoorKnockResolution, KeyAction, PassiveApprovalsResult, apply_action_report,
+    apply_bg_task_result, apply_passive_approvals_result, apply_snapshot_if_current,
     check_tui_panicked, drain_door_events_at, handle_key_event_at, handle_paste_event,
+    push_tracing_line, resolve_copy_payload,
 };
 use super::commands::{
-    CommandContext, CommandOutcome, ConfirmAction, SlashCommand, evaluate_confirmation,
-    format_in_flight_interrupt_warning, parse_slash_command, tokenize_args,
+    ActionReport, CommandContext, ModalConfirmDecision, check_pen_mutable,
+    evaluate_modal_confirmation, execute_commit_add_own_forward, execute_commit_join_approval,
+    execute_commit_owner_device_add, execute_kick_device, execute_refresh_approvals,
+    execute_send_dm, execute_send_shout, format_in_flight_interrupt_warning,
 };
 use super::osc8::{
     Osc8Link, build_validated_share_https_url, emit_osc8_links, validate_osc8_https_url,
 };
-use super::render::{RenderOutput, render, render_with_output};
-use super::sanitize::{format_safe_error, sanitize_multiline, sanitize_single_line};
+use super::render::{
+    RenderOutput, abbreviate_hex, kv_line, render, render_with_output, render_with_output_at,
+    wrap_line_with_hanging_indent, wrap_lines_to_width,
+};
+use super::sanitize::{
+    escape_live_input_preserving_spaces, format_safe_error, sanitize_multiline,
+    sanitize_single_line,
+};
 use super::state::{
-    ActiveDoorView, CONFIRM_ENTER_DEBOUNCE, LogLevel, MAX_INPUT_BYTES, PendingConfirmation,
-    PendingDoorKnockView, TuiSnapshot, TuiState,
+    ActiveDoorView, CONFIRM_ENTER_DEBOUNCE, ComposeMode, DoorTtlPreset, FocusPanel, LogLevel,
+    MAX_INPUT_BYTES, ModalInput, ModalInputInsert, ModalState, NewShareField, PenPendingApprovals,
+    PendingDoorKnockView, PendingRequestItem, PersistedDoorBanner, RightTab, ServiceHealthSummary,
+    TuiSnapshot, TuiState, load_tui_snapshot,
 };
 use super::theme::Theme;
+
+const SAMPLE_DOOR_KEY_94: &str = "hgd1.9kLmN2pQrStUvWxYzA1b2C.3dEfGhIjKlMnOpQrStUvWxYz0123456789AbCdEfGhI.4jKlMnOpQrStUvWxYzA1b2";
+
+fn render_with_output_to_terminal_at(
+    width: u16,
+    height: u16,
+    state: &TuiState,
+    theme: &Theme,
+    now: Instant,
+) -> (Terminal<TestBackend>, RenderOutput) {
+    let backend = TestBackend::new(width, height);
+    let mut terminal = Terminal::new(backend).expect("test terminal");
+    let mut out = RenderOutput::default();
+    terminal
+        .draw(|frame| {
+            out = render_with_output_at(frame, state, theme, now);
+        })
+        .expect("draw frame");
+    (terminal, out)
+}
 
 fn render_with_output_to_terminal(
     width: u16,
@@ -47,34 +85,6 @@ fn render_with_output_to_terminal(
         })
         .expect("draw frame");
     (terminal, out)
-}
-
-fn sample_status_report(pens: &[(&str, bool)]) -> StatusReport {
-    StatusReport {
-        default_pen: pens.first().map(|(s, _)| (*s).to_owned()),
-        state_dir: "/tmp/hogman-test".to_owned(),
-        daemon_socket_ready: true,
-        daemon_socket_error: None,
-        pens: pens
-            .iter()
-            .map(|(slug, is_owner)| PenStatusView {
-                pen_slug: (*slug).to_owned(),
-                pen_apex: "p.example.net".to_owned(),
-                status: "active".to_owned(),
-                delete_seq: None,
-                delete_at_unix: None,
-                is_owner: *is_owner,
-                head_seq: 12,
-                owner_epoch: 1,
-                gmk_epoch: 2,
-                members: Vec::new(),
-                pending_notices: Vec::new(),
-                self_revokes_since_gmk_rotation: 0,
-                staged_recovery_keys: Vec::new(),
-                warnings: Vec::new(),
-            })
-            .collect(),
-    }
 }
 
 fn render_to_terminal(
@@ -101,10 +111,55 @@ fn buffer_text(terminal: &Terminal<TestBackend>) -> String {
         .collect()
 }
 
+fn buffer_rows(terminal: &Terminal<TestBackend>) -> Vec<String> {
+    let buf = terminal.backend().buffer();
+    let area = buf.area;
+    let mut rows = Vec::with_capacity(usize::from(area.height));
+    for y in 0..area.height {
+        let mut line = String::with_capacity(usize::from(area.width));
+        for x in 0..area.width {
+            line.push_str(buf.cell((x, y)).expect("cell").symbol());
+        }
+        rows.push(line);
+    }
+    rows
+}
+
+fn press(state: &mut TuiState, code: KeyCode, now: Instant) -> KeyAction {
+    handle_key_event_at(state, code, KeyModifiers::NONE, KeyEventKind::Press, now)
+}
+
+fn type_str(state: &mut TuiState, s: &str, now: Instant) {
+    for ch in s.chars() {
+        let _ = handle_key_event_at(
+            state,
+            KeyCode::Char(ch),
+            KeyModifiers::NONE,
+            KeyEventKind::Press,
+            now,
+        );
+    }
+}
+
+fn sample_service(kind: ServiceKind, running: bool, pid: Option<u32>) -> ServiceStatus {
+    ServiceStatus {
+        kind,
+        platform: ServicePlatform::current(),
+        label: kind.service_name().to_owned(),
+        unit_path: "/tmp/service.unit".to_owned(),
+        installed: true,
+        running,
+        enabled: true,
+        pid,
+        detail: if running { "running" } else { "stopped" }.to_owned(),
+    }
+}
+
 fn sample_populated_state() -> TuiState {
     let snapshot = TuiSnapshot {
         dashboard: AdminDashboardSnapshot {
             pens: vec![AdminPenView {
+                group_id_hex: "11".repeat(32),
                 pen_slug: "homepen".to_owned(),
                 pen_apex: "p.example.net".to_owned(),
                 pen_name: "Home Pen".to_owned(),
@@ -113,18 +168,65 @@ fn sample_populated_state() -> TuiState {
                 gmk_epoch: 2,
                 head_seq: 12,
                 proxy_port: Some(43210),
+                local_is_owner: true,
+                local_is_host: true,
+                self_revokes_since_gmk_rotation: 0,
+                staged_recovery_keys: Vec::new(),
+                pending_notices: Vec::new(),
+                delete_at_unix: None,
+                revoked_device_count: 1,
                 members: vec![
                     AdminMemberView {
                         handle: "alice".to_owned(),
                         device_name: "laptop".to_owned(),
                         device_pubkey_hex: "aa".repeat(32),
+                        is_host: true,
+                        fingerprint: "AAAA-AAAA-AAAA-AAAA".to_owned(),
+                        is_this_device: true,
+                        is_owner_handle: true,
+                        active_cert_grant_expires_at_unix: Some(
+                            crate::ops::unix_now_secs() + 80 * 86_400,
+                        ),
+                        auto_renew_enabled: true,
+                        share_count: 1,
+                    },
+                    AdminMemberView {
+                        handle: "alice".to_owned(),
+                        device_name: "owner-ipad".to_owned(),
+                        device_pubkey_hex: "cc".repeat(32),
                         is_host: false,
+                        fingerprint: "CCCC-CCCC-CCCC-CCCC".to_owned(),
+                        is_this_device: false,
+                        is_owner_handle: true,
+                        active_cert_grant_expires_at_unix: None,
+                        auto_renew_enabled: false,
+                        share_count: 0,
                     },
                     AdminMemberView {
                         handle: "bob".to_owned(),
                         device_name: "nas-box".to_owned(),
                         device_pubkey_hex: "bb".repeat(32),
                         is_host: true,
+                        fingerprint: "BBBB-BBBB-BBBB-BBBB".to_owned(),
+                        is_this_device: false,
+                        is_owner_handle: false,
+                        active_cert_grant_expires_at_unix: Some(
+                            crate::ops::unix_now_secs() + 70 * 86_400,
+                        ),
+                        auto_renew_enabled: true,
+                        share_count: 2,
+                    },
+                    AdminMemberView {
+                        handle: "carol".to_owned(),
+                        device_name: "carol-phone".to_owned(),
+                        device_pubkey_hex: "dd".repeat(32),
+                        is_host: false,
+                        fingerprint: "DDDD-DDDD-DDDD-DDDD".to_owned(),
+                        is_this_device: false,
+                        is_owner_handle: false,
+                        active_cert_grant_expires_at_unix: None,
+                        auto_renew_enabled: false,
+                        share_count: 0,
                     },
                 ],
                 shares: vec![
@@ -132,35 +234,196 @@ fn sample_populated_state() -> TuiState {
                         share_slug: "photos".to_owned(),
                         fqdn: "photos--homepen.p.example.net".to_owned(),
                         display_name: "Family Photos".to_owned(),
+                        kind: HostShareKind::Web,
+                        game_proto: None,
+                        default_port: None,
+                        host_pubkey_hex: "aa".repeat(32),
+                        host_device_name: "laptop".to_owned(),
+                        hosted_by_this_device: true,
+                        upstream_target: Some("http://127.0.0.1:8080".to_owned()),
                         cert_status: Some("ready".to_owned()),
                     },
                     AdminShareView {
                         share_slug: "wiki".to_owned(),
                         fqdn: "wiki--homepen.p.example.net".to_owned(),
                         display_name: "Wiki".to_owned(),
+                        kind: HostShareKind::Folder,
+                        game_proto: None,
+                        default_port: None,
+                        host_pubkey_hex: "bb".repeat(32),
+                        host_device_name: "nas-box".to_owned(),
+                        hosted_by_this_device: false,
+                        upstream_target: None,
                         cert_status: Some("minting".to_owned()),
                     },
                     AdminShareView {
                         share_slug: "mc".to_owned(),
                         fqdn: "mc--homepen.p.example.net".to_owned(),
                         display_name: "Minecraft".to_owned(),
+                        kind: HostShareKind::Game,
+                        game_proto: Some(GameProtocol::Tcp),
+                        default_port: Some(25565),
+                        host_pubkey_hex: "bb".repeat(32),
+                        host_device_name: "nas-box".to_owned(),
+                        hosted_by_this_device: false,
+                        upstream_target: None,
                         cert_status: None,
                     },
                 ],
+                inbox_messages: Vec::new(),
+                sealed_secrets: Vec::new(),
+                agent_results: Vec::new(),
                 expiring_cert_grants: Vec::new(),
                 auto_renew_audit: Vec::new(),
             }],
             applied_mutations: Vec::new(),
             warnings: Vec::new(),
         },
+        default_pen: Some("homepen".to_owned()),
+        services: ServiceHealthSummary {
+            daemon: Some(sample_service(ServiceKind::Daemon, true, Some(1010))),
+            hostd: Some(sample_service(ServiceKind::Hostd, true, Some(1011))),
+        },
         daemon_running: true,
-        status: Some(sample_status_report(&[("homepen", true)])),
         ..TuiSnapshot::default()
     };
     let mut state = TuiState::new(Some("homepen".to_owned()), snapshot);
     state.push_log(LogLevel::Ok, "Synced 'homepen': seq=12.");
     state
 }
+
+fn sample_multi_pen_state() -> TuiState {
+    let make_pen = |slug: &str, name: &str, is_owner: bool| AdminPenView {
+        group_id_hex: "22".repeat(32),
+        pen_slug: slug.to_owned(),
+        pen_apex: "p.example.net".to_owned(),
+        pen_name: name.to_owned(),
+        status: "active".to_owned(),
+        owner_epoch: 1,
+        gmk_epoch: 1,
+        head_seq: 5,
+        proxy_port: Some(41000),
+        local_is_owner: is_owner,
+        local_is_host: false,
+        self_revokes_since_gmk_rotation: 0,
+        staged_recovery_keys: Vec::new(),
+        pending_notices: Vec::new(),
+        delete_at_unix: None,
+        revoked_device_count: 0,
+        members: vec![AdminMemberView {
+            handle: "owner".to_owned(),
+            device_name: format!("{slug}-dev"),
+            device_pubkey_hex: "aa".repeat(32),
+            is_host: false,
+            fingerprint: "AAAA-1111-2222-3333".to_owned(),
+            is_this_device: true,
+            is_owner_handle: is_owner,
+            active_cert_grant_expires_at_unix: None,
+            auto_renew_enabled: false,
+            share_count: 0,
+        }],
+        shares: Vec::new(),
+        inbox_messages: Vec::new(),
+        sealed_secrets: Vec::new(),
+        agent_results: Vec::new(),
+        expiring_cert_grants: Vec::new(),
+        auto_renew_audit: Vec::new(),
+    };
+    let snapshot = TuiSnapshot {
+        dashboard: AdminDashboardSnapshot {
+            pens: vec![
+                make_pen("pen-a", "Pen A", true),
+                make_pen("pen-b", "Pen B", false),
+            ],
+            applied_mutations: Vec::new(),
+            warnings: Vec::new(),
+        },
+        default_pen: Some("pen-a".to_owned()),
+        daemon_running: true,
+        ..TuiSnapshot::default()
+    };
+    TuiState::new(Some("pen-a".to_owned()), snapshot)
+}
+
+fn sample_knock(id: &str, sas: &str, wants_host: bool) -> PendingDoorKnockView {
+    PendingDoorKnockView {
+        knock_id: id.to_owned(),
+        door_id_hex: "01".repeat(16),
+        door_kind: DoorKind::JoinPen,
+        handle: "dave".to_owned(),
+        device_name: "tablet".to_owned(),
+        fingerprint: "1122-3344-5566-7788".to_owned(),
+        wants_host,
+        sas_code: sas.to_owned(),
+        warning: None,
+        is_owner_own_device: false,
+    }
+}
+
+fn sample_door_view(knocks: Vec<PendingDoorKnockView>) -> ActiveDoorView {
+    ActiveDoorView {
+        window_id_hex: "01".repeat(16),
+        pen_slug: "homepen".to_owned(),
+        door_code: SAMPLE_DOOR_KEY_94.to_owned(),
+        door_kind: DoorKind::JoinPen,
+        role_label: "JoinPen".to_owned(),
+        expires_label: "58m left".to_owned(),
+        knocks_count: knocks.len() as u64,
+        max_knocks: 10,
+        pending_knocks: knocks,
+    }
+}
+
+#[derive(Debug, Default)]
+struct QueueDoorController {
+    events: VecDeque<DoorEvent>,
+}
+
+impl DoorController for QueueDoorController {
+    fn open<'a>(
+        &'a mut self,
+        _pen_slug: &'a str,
+        _ttl_secs: i64,
+        _max_drops: u8,
+    ) -> DoorFuture<'a, anyhow::Result<ActiveDoorView>> {
+        Box::pin(async { anyhow::bail!("unused") })
+    }
+
+    fn attach<'a>(
+        &'a mut self,
+        _pen_slug: &'a str,
+        _door_id_hex: &'a str,
+    ) -> DoorFuture<'a, anyhow::Result<AttachDoorOutcome>> {
+        Box::pin(async { Ok(AttachDoorOutcome::MissingLocalSecret) })
+    }
+
+    fn close<'a>(
+        &'a mut self,
+        _pen_slug: Option<&'a str>,
+        _explicit_door_id: Option<&'a str>,
+    ) -> DoorFuture<'a, anyhow::Result<String>> {
+        Box::pin(async { Ok("Closed.".to_owned()) })
+    }
+
+    fn resolve_knock<'a>(
+        &'a mut self,
+        _decision: DoorKnockDecision,
+    ) -> DoorFuture<'a, anyhow::Result<DoorKnockResolution>> {
+        Box::pin(async { Ok(DoorKnockResolution::Declined) })
+    }
+
+    fn poll_event(&mut self) -> Option<DoorEvent> {
+        self.events.pop_front()
+    }
+
+    fn shutdown<'a>(&'a mut self) -> DoorFuture<'a, Option<anyhow::Result<String>>> {
+        Box::pin(async { None })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Sanitization & ANSI / BiDi Bomb Protection
+// ---------------------------------------------------------------------------
 
 #[test]
 fn sanitize_strips_all_ansi_bombs_and_bidi_controls() {
@@ -209,908 +472,213 @@ fn sanitize_multiline_strips_cross_line_osc_and_expands_tabs() {
 }
 
 #[test]
-fn parse_slash_commands_and_quotes() {
-    assert_eq!(parse_slash_command("/help"), Ok(SlashCommand::Help));
-    assert_eq!(parse_slash_command("/status"), Ok(SlashCommand::Status));
-    assert_eq!(parse_slash_command("/admin"), Ok(SlashCommand::Admin));
-    assert_eq!(parse_slash_command("/sync"), Ok(SlashCommand::Sync));
-    assert_eq!(parse_slash_command("/doctor"), Ok(SlashCommand::Doctor));
-    assert_eq!(
-        parse_slash_command("/pen homepen"),
-        Ok(SlashCommand::Pen {
-            slug: Some("homepen".to_owned())
-        })
-    );
-    assert_eq!(
-        parse_slash_command("/approve"),
-        Ok(SlashCommand::ApproveInteractive)
-    );
-    assert_eq!(
-        parse_slash_command("/approve list"),
-        Ok(SlashCommand::ApproveList)
-    );
-    assert_eq!(
-        parse_slash_command("/approve 123-456"),
-        Ok(SlashCommand::ApproveCode {
-            verify_code: "123456".to_owned(),
-        })
-    );
-    assert!(parse_slash_command("/approve 123-456 --server").is_err());
-    assert_eq!(
-        parse_slash_command(
-            "/share app 127.0.0.1:8080 --display-name \"My App\" --allow-dir-listing"
-        ),
-        Ok(SlashCommand::SharePublish {
-            slug: "app".to_owned(),
-            target: "127.0.0.1:8080".to_owned(),
-            display_name: Some("My App".to_owned()),
-            allow_dir_listing: true,
-        })
-    );
-    assert_eq!(
-        parse_slash_command("/unshare app"),
-        Ok(SlashCommand::Unshare {
-            slug: "app".to_owned(),
-        })
-    );
-    assert_eq!(
-        parse_slash_command("/kick alice --device laptop"),
-        Ok(SlashCommand::Kick {
-            target: "alice".to_owned(),
-            device: Some("laptop".to_owned()),
-        })
-    );
-    assert_eq!(
-        parse_slash_command("/open"),
-        Ok(SlashCommand::Open {
-            ttl_secs: 3_600,
-            max_drops: 10,
-        })
-    );
-    assert_eq!(
-        parse_slash_command("/open --ttl 2h"),
-        Ok(SlashCommand::Open {
-            ttl_secs: 7_200,
-            max_drops: 10,
-        })
-    );
-    assert_eq!(
-        parse_slash_command("/open --for 10m --max-drops 10"),
-        Ok(SlashCommand::Open {
-            ttl_secs: 600,
-            max_drops: 10,
-        })
-    );
-    assert!(parse_slash_command("/open --no-timeout").is_err());
-    assert!(parse_slash_command("/open --max-drops 0").is_err());
-    assert!(parse_slash_command("/open --max-drops 101").is_err());
-    assert!(parse_slash_command("/open --for 8d").is_err());
-    assert_eq!(
-        parse_slash_command("/close"),
-        Ok(SlashCommand::Close { door_id: None })
-    );
-    assert_eq!(
-        parse_slash_command(&format!("/close {}", "ab".repeat(16))),
-        Ok(SlashCommand::Close {
-            door_id: Some("ab".repeat(16)),
-        })
-    );
-    assert!(parse_slash_command("/close not-a-hex-id").is_err());
-    assert_eq!(parse_slash_command("/quit"), Ok(SlashCommand::Quit));
-    assert_eq!(parse_slash_command("/exit"), Ok(SlashCommand::Quit));
-
-    assert!(parse_slash_command("/open --for 5m --no-timeout").is_err());
-    assert!(parse_slash_command("/approve 12ab").is_err());
-    assert!(parse_slash_command("help").is_err());
-    assert!(tokenize_args("/share a \"unterminated").is_err());
-}
-
-#[test]
-fn confirmation_gate_checks_kick_confirmation() {
-    let kick_pending = PendingConfirmation::Kick {
-        pen_slug: "homepen".to_owned(),
-        target_summary: "alice / phone".to_owned(),
-        device_pubkeys: vec![Ed25519PublicKey([0x44; 32])],
-    };
-    assert_eq!(
-        evaluate_confirmation(&kick_pending, "KICK"),
-        ConfirmAction::Kick { confirmed: true }
-    );
-    assert_eq!(
-        evaluate_confirmation(&kick_pending, "yes"),
-        ConfirmAction::Kick { confirmed: true }
-    );
-    assert_eq!(
-        evaluate_confirmation(&kick_pending, "no"),
-        ConfirmAction::Kick { confirmed: false }
-    );
-}
-
-#[test]
-fn render_empty_populated_door_and_tiny_sizes_without_panic() {
-    let theme = Theme::amber();
-
-    // Empty pen 80x24
-    let empty = TuiState::new(None, TuiSnapshot::default());
-    let term_empty = render_to_terminal(80, 24, &empty, &theme);
-    assert!(buffer_text(&term_empty).contains("HÖGMAN VT100"));
-
-    // Populated pen 100x30 (terminal-first #4906 layout)
-    let mut populated = sample_populated_state();
-    let term_pop = render_to_terminal(100, 30, &populated, &theme);
-    let pop_text = buffer_text(&term_pop);
-    assert!(pop_text.contains("Home Pen"));
-    assert!(pop_text.contains("1 server · 3 shares"));
-    assert!(pop_text.contains("Messages"));
-    assert!(pop_text.contains("Use hogman msg / shout"));
-    assert!(pop_text.contains("Running"));
-    assert!(pop_text.contains("Terminal"));
-    assert!(pop_text.contains("[TLS]"));
-    assert!(pop_text.contains("[MNT]"));
-    assert!(!pop_text.contains("owner_epoch"));
-    assert!(!pop_text.contains("gmk_epoch"));
-    assert!(!pop_text.contains("Msgs: —"));
-    assert!(pop_text.contains("Ctrl-A: admin"));
-
-    // Active PO Box door banner with full 6-digit SAS prompt (expected SAS MUST NEVER render).
-    populated.active_door = Some(ActiveDoorView {
-        window_id_hex: "01".repeat(16),
-        pen_slug: "homepen".to_owned(),
-        door_code: "hgd1.TESTDOORKEY".to_owned(),
-        role_label: "JoinPen".to_owned(),
-        expires_label: "5m left".to_owned(),
-        knocks_count: 1,
-        max_knocks: 10,
-        pending_sas: Some(PendingDoorKnockView {
-            knock_id: "02".repeat(16),
-            door_id_hex: "01".repeat(16),
-            door_kind: DoorKind::JoinPen,
-            handle: "dave".to_owned(),
-            device_name: "tablet".to_owned(),
-            fingerprint: "aa11:bb22:cc33:dd44".to_owned(),
-            wants_host: false,
-            sas_code: "654-321".to_owned(),
-            warning: Some("Confirm directly with dave.".to_owned()),
-            is_owner_own_device: false,
-        }),
-    });
-    populated.install_confirmation_at(
-        PendingConfirmation::DoorKnock {
-            knock_id: "02".repeat(16),
-            door_id_hex: "01".repeat(16),
-            door_kind: DoorKind::JoinPen,
-            pen_slug: "homepen".to_owned(),
-            handle: "dave".to_owned(),
-            device_name: "tablet".to_owned(),
-            fingerprint: "aa11:bb22:cc33:dd44".to_owned(),
-            wants_host: false,
-            sas_code: "654-321".to_owned(),
-            is_owner_own_device: false,
-            from_live_door: true,
-        },
-        Instant::now(),
-    );
-    let term_door = render_to_terminal(100, 30, &populated, &theme);
-    let door_text = buffer_text(&term_door);
-    assert!(door_text.contains("[DOOR OPEN"));
-    assert!(door_text.contains("/close to stop"));
-    assert!(
-        door_text.contains("Code: 654-321"),
-        "expected 6-digit verification code displayed in door banner:\n{door_text}"
-    );
-    assert!(
-        door_text.contains("approve [y/N]>"),
-        "missing y/N approval prompt label:\n{door_text}"
-    );
-
-    // Narrow and tiny terminals
-    let _ = render_to_terminal(50, 16, &populated, &theme);
-    let _ = render_to_terminal(30, 10, &populated, &theme);
-}
-
-#[test]
-fn render_monochrome_emits_no_rgb_colors() {
-    let state = sample_populated_state();
-    let term = render_to_terminal(100, 30, &state, &Theme::monochrome());
-    for cell in term.backend().buffer().content() {
-        assert!(
-            !matches!(cell.fg, Color::Rgb(..)),
-            "unexpected fg={:?}",
-            cell.fg
-        );
-        assert!(
-            !matches!(cell.bg, Color::Rgb(..)),
-            "unexpected bg={:?}",
-            cell.bg
-        );
-    }
-}
-
-#[test]
-fn render_strips_ansi_bombs_from_all_untrusted_fields() {
-    let bomb = "\x1b[31m\x1b]52;c;ZXZpbA==\x07\u{009B}2J\u{009D}0;t\u{009C}\u{202E}\u{200B}SAFE";
-    let snapshot = TuiSnapshot {
-        dashboard: AdminDashboardSnapshot {
-            pens: vec![AdminPenView {
-                pen_slug: "homepen".to_owned(),
-                pen_apex: "p.example.net".to_owned(),
-                pen_name: bomb.to_owned(),
-                status: "active".to_owned(),
-                owner_epoch: 1,
-                gmk_epoch: 1,
-                head_seq: 1,
-                proxy_port: None,
-                members: vec![AdminMemberView {
-                    handle: bomb.to_owned(),
-                    device_name: bomb.to_owned(),
-                    device_pubkey_hex: "aa".repeat(32),
-                    is_host: true,
-                }],
-                shares: vec![AdminShareView {
-                    share_slug: "app".to_owned(),
-                    fqdn: "app--homepen.p.example.net".to_owned(),
-                    display_name: bomb.to_owned(),
-                    cert_status: Some("ready".to_owned()),
-                }],
-                expiring_cert_grants: Vec::new(),
-                auto_renew_audit: Vec::new(),
-            }],
-            applied_mutations: Vec::new(),
-            warnings: Vec::new(),
-        },
-        ..TuiSnapshot::default()
-    };
-    let mut state = TuiState::new(Some("homepen".to_owned()), snapshot);
-    state.log_lines.push(super::state::LogLine {
-        level: LogLevel::Info,
-        text: bomb.to_owned(),
-    });
-
-    let term = render_to_terminal(100, 30, &state, &Theme::amber());
-    let rendered = buffer_text(&term);
-    for forbidden in [
-        '\x1b', '\x07', '\u{009B}', '\u{009D}', '\u{202E}', '\u{200B}',
-    ] {
-        assert!(
-            !rendered.contains(forbidden),
-            "forbidden char {forbidden:?} leaked into rendered buffer"
-        );
-    }
-    assert!(rendered.contains("SAFE"));
-}
-
-fn sample_multi_pen_state() -> TuiState {
-    let make_pen = |slug: &str, name: &str| AdminPenView {
-        pen_slug: slug.to_owned(),
-        pen_apex: "p.example.net".to_owned(),
-        pen_name: name.to_owned(),
-        status: "active".to_owned(),
-        owner_epoch: 1,
-        gmk_epoch: 1,
-        head_seq: 1,
-        proxy_port: None,
-        members: Vec::new(),
-        shares: Vec::new(),
-        expiring_cert_grants: Vec::new(),
-        auto_renew_audit: Vec::new(),
-    };
-    let mut pending_by_pen = std::collections::BTreeMap::new();
-    pending_by_pen.insert("pen-a".to_owned(), 0);
-    pending_by_pen.insert("pen-b".to_owned(), 2);
-    let snapshot = TuiSnapshot {
-        dashboard: AdminDashboardSnapshot {
-            pens: vec![make_pen("pen-a", "Pen A"), make_pen("pen-b", "Pen B")],
-            applied_mutations: Vec::new(),
-            warnings: Vec::new(),
-        },
-        pending_approvals_by_pen: pending_by_pen,
-        status: Some(sample_status_report(&[("pen-a", true), ("pen-b", true)])),
-        ..TuiSnapshot::default()
-    };
-    TuiState::new(Some("pen-a".to_owned()), snapshot)
-}
-
-#[test]
-fn render_pen_switcher_bar_highlights_active_and_badge() {
-    let state = sample_multi_pen_state();
-    let theme = Theme::amber();
-    let term = render_to_terminal(80, 24, &state, &theme);
-    let text = buffer_text(&term);
-    assert!(text.contains("[1:pen-a]"), "missing [1:pen-a] in {text:?}");
-    assert!(
-        text.contains("[2:pen-b (2)]"),
-        "missing [2:pen-b (2)] in {text:?}"
-    );
-
-    // Locate row 1 (top pen switcher bar) and verify active chip and badge have distinct styles.
-    let buf = term.backend().buffer();
-    let row1_cells: Vec<_> = (0..80).map(|x| buf.cell((x, 1)).expect("cell")).collect();
-    let row1_text: String = row1_cells.iter().map(|c| c.symbol()).collect();
-    let active_pos = row1_text.find("[1:pen-a]").expect("active chip");
-    let badge_pos = row1_text.find("(2)").expect("pending badge");
-    let active_cell = row1_cells[active_pos + 1];
-    let badge_cell = row1_cells[badge_pos + 1];
-    assert_eq!(active_cell.bg, theme.bar().bg.unwrap());
-    assert_eq!(badge_cell.fg, theme.warn().fg.unwrap());
-
-    // Footer hint mentions Tab: pen and Ctrl-A: admin.
-    assert!(
-        text.contains("Tab: pen") && text.contains("Ctrl-A: admin"),
-        "missing footer hint in {text:?}"
-    );
-
-    // Non-panicking at 50x16 and 30x10.
-    let _ = render_to_terminal(50, 16, &state, &theme);
-    let _ = render_to_terminal(30, 10, &state, &theme);
-}
-
-#[test]
-fn render_escapes_zero_width_char_in_device_name() {
-    let mut state = sample_populated_state();
-    state.snapshot.dashboard.pens[0].members[0].device_name = "laptop\u{200b}".to_owned();
-    state.open_admin_overlay();
-    let term = render_to_terminal(100, 30, &state, &Theme::amber());
-    let rendered = buffer_text(&term);
-    assert!(
-        rendered.contains("laptop\\u{200b}"),
-        "expected escaped U+200B in rendered admin overlay, got: {rendered}"
-    );
-    assert!(!rendered.contains('\u{200b}'));
-}
-
-#[derive(Debug, Default)]
-struct QueueDoorController {
-    events: VecDeque<DoorEvent>,
-}
-
-impl DoorController for QueueDoorController {
-    fn open<'a>(
-        &'a mut self,
-        _pen_slug: &'a str,
-        _ttl_secs: i64,
-        _max_drops: u8,
-    ) -> DoorFuture<'a, anyhow::Result<ActiveDoorView>> {
-        Box::pin(async { anyhow::bail!("unused") })
-    }
-
-    fn close<'a>(
-        &'a mut self,
-        _pen_slug: Option<&'a str>,
-        _explicit_door_id: Option<&'a str>,
-    ) -> DoorFuture<'a, anyhow::Result<String>> {
-        Box::pin(async { Ok("Closed.".to_owned()) })
-    }
-
-    fn resolve_knock<'a>(
-        &'a mut self,
-        _decision: DoorKnockDecision,
-    ) -> DoorFuture<'a, anyhow::Result<DoorKnockResolution>> {
-        Box::pin(async { Ok(DoorKnockResolution::Declined) })
-    }
-
-    fn poll_event(&mut self) -> Option<DoorEvent> {
-        self.events.pop_front()
-    }
-
-    fn shutdown<'a>(&'a mut self) -> DoorFuture<'a, Option<anyhow::Result<String>>> {
-        Box::pin(async { None })
-    }
-}
-
-fn sample_knock(id: &str, sas: &str) -> PendingDoorKnockView {
-    PendingDoorKnockView {
-        knock_id: id.to_owned(),
-        door_id_hex: "01".repeat(16),
-        door_kind: DoorKind::JoinPen,
-        handle: "dave".to_owned(),
-        device_name: "tablet".to_owned(),
-        fingerprint: "1122:3344:5566:7788".to_owned(),
-        wants_host: false,
-        sas_code: sas.to_owned(),
-        warning: Some("Verify SAS outside Hogman.".to_owned()),
-        is_owner_own_device: false,
-    }
-}
-
-fn sample_door_view(pending_sas: Option<PendingDoorKnockView>) -> ActiveDoorView {
-    ActiveDoorView {
-        window_id_hex: "01".repeat(16),
-        pen_slug: "homepen".to_owned(),
-        door_code: "hgd1.TESTDOORKEY".to_owned(),
-        role_label: "JoinPen".to_owned(),
-        expires_label: "5m left".to_owned(),
-        knocks_count: 1,
-        max_knocks: 10,
-        pending_sas,
-    }
-}
-
-#[test]
-fn door_knock_queues_behind_kick_and_promotes_on_clear() {
-    let t0 = Instant::now();
-    let mut state = sample_populated_state();
-    state.insert_char('y');
-    state.install_confirmation_at(
-        PendingConfirmation::Kick {
-            pen_slug: "homepen".to_owned(),
-            target_summary: "alice / laptop".to_owned(),
-            device_pubkeys: vec![Ed25519PublicKey([0x44; 32])],
-        },
-        t0,
-    );
-    // Input cleared on install.
-    assert!(state.input.is_empty());
-
-    // Incoming knock while Kick is active MUST NOT overwrite Kick.
-    state.insert_char('y');
-    let mut door = QueueDoorController::default();
-    door.events
-        .push_back(DoorEvent::Updated(sample_door_view(Some(sample_knock(
-            "aa", "957-115",
-        )))));
-    drain_door_events_at(&mut state, &mut door, t0 + Duration::from_millis(10));
-
-    assert!(matches!(
-        state.pending_confirm,
-        Some(PendingConfirmation::Kick { .. })
-    ));
-    assert_eq!(state.queued_door_knocks.len(), 1);
-    assert_eq!(state.input, "y");
-
-    // Once Kick clears, queued knock installs automatically and clears input.
-    let t1 = t0 + Duration::from_secs(1);
-    state.clear_confirmation_at(t1);
-    assert!(matches!(
-        state.pending_confirm,
-        Some(PendingConfirmation::DoorKnock { ref knock_id, .. }) if knock_id == "aa"
-    ));
-    assert!(state.queued_door_knocks.is_empty());
-    assert!(state.input.is_empty());
-    assert_eq!(state.confirm_installed_at, Some(t1));
-}
-
-#[test]
-fn door_updated_none_clears_stale_knock_without_touching_kick() {
-    let t0 = Instant::now();
-
-    // 1. Stale live DoorKnock is cleared on Updated(None).
-    let mut state = sample_populated_state();
-    state.install_confirmation_at(
-        PendingConfirmation::DoorKnock {
-            knock_id: "aa".to_owned(),
-            door_id_hex: "01".repeat(16),
-            door_kind: DoorKind::JoinPen,
-            pen_slug: "homepen".to_owned(),
-            handle: "dave".to_owned(),
-            device_name: "tablet".to_owned(),
-            fingerprint: "1122:3344:5566:7788".to_owned(),
-            wants_host: false,
-            sas_code: "957-115".to_owned(),
-            is_owner_own_device: false,
-            from_live_door: true,
-        },
-        t0,
-    );
-    let mut door = QueueDoorController::default();
-    door.events
-        .push_back(DoorEvent::Updated(sample_door_view(None)));
-    drain_door_events_at(&mut state, &mut door, t0 + Duration::from_millis(20));
-    assert!(state.pending_confirm.is_none());
-    assert!(
-        state
-            .log_lines
-            .iter()
-            .any(|l| l.text.contains("approved or removed elsewhere")),
-        "expected explicit log notice when live prompt clears externally: {:?}",
-        state.log_lines
-    );
-
-    // 2. Active Kick is NOT cleared on Updated(None), and stale queued knock is pruned.
-    let mut state = sample_populated_state();
-    state.install_confirmation_at(
-        PendingConfirmation::Kick {
-            pen_slug: "homepen".to_owned(),
-            target_summary: "alice / laptop".to_owned(),
-            device_pubkeys: vec![Ed25519PublicKey([0x44; 32])],
-        },
-        t0,
-    );
-    state
-        .queued_door_knocks
-        .push_back(sample_knock("aa", "957-115"));
-    let mut door = QueueDoorController::default();
-    door.events
-        .push_back(DoorEvent::Updated(sample_door_view(None)));
-    drain_door_events_at(&mut state, &mut door, t0 + Duration::from_millis(20));
-    assert!(matches!(
-        state.pending_confirm,
-        Some(PendingConfirmation::Kick { .. })
-    ));
-    assert!(state.queued_door_knocks.is_empty());
-}
-
-#[tokio::test]
-async fn door_knock_enter_debounce_and_full_six_digit_sas_and_escalations() {
-    use crossterm::event::{KeyCode, KeyModifiers};
-
-    let cfg = crate::config::HogmanConfig::default();
-    let dir = std::path::PathBuf::from("/tmp/hogman-tui-test-nonexistent");
-    let ctx = CommandContext {
-        state_dir: &dir,
-        using_default_state_dir: false,
-        allow_insecure_http: false,
-        config: &cfg,
-    };
-
-    let make_state = |t0: Instant| {
-        let mut state = sample_populated_state();
-        state.install_confirmation_at(
-            PendingConfirmation::DoorKnock {
-                knock_id: "bb".to_owned(),
-                door_id_hex: "01".repeat(16),
-                door_kind: DoorKind::JoinPen,
-                pen_slug: "homepen".to_owned(),
-                handle: "dave".to_owned(),
-                device_name: "tablet".to_owned(),
-                fingerprint: "1122:3344:5566:7788".to_owned(),
-                wants_host: false,
-                sas_code: "957-115".to_owned(),
-                is_owner_own_device: false,
-                from_live_door: true,
-            },
-            t0,
-        );
-        state
-    };
-
-    // 1. Enter within < 500ms is ignored and leaves prompt & input intact.
-    let t0 = Instant::now();
-    let mut state = make_state(t0);
-    state.insert_char('y');
-    let outcome = handle_key_event_at(
-        &mut state,
-        &ctx,
-        KeyCode::Enter,
-        KeyModifiers::NONE,
-        t0 + Duration::from_millis(200),
-    )
-    .await;
-    assert_eq!(outcome, CommandOutcome::None);
-    assert!(state.pending_confirm.is_some());
-    assert_eq!(state.input, "y");
-
-    // 2. After >= 500ms, `y` approves.
-    let outcome = handle_key_event_at(
-        &mut state,
-        &ctx,
-        KeyCode::Enter,
-        KeyModifiers::NONE,
-        t0 + CONFIRM_ENTER_DEBOUNCE,
-    )
-    .await;
-    assert_eq!(
-        outcome,
-        CommandOutcome::ResolveDoorKnock(DoorKnockDecision::Approve {
-            knock_id: "bb".to_owned(),
-            confirm_server: None,
-            confirm_owner_handle: false,
-        })
-    );
-
-    // 3. `y`/`yes` approve; `n`, `no`, empty, or arbitrary text decline.
-    let pending = PendingConfirmation::DoorKnock {
-        knock_id: "bb".to_owned(),
-        door_id_hex: "01".repeat(16),
-        door_kind: DoorKind::JoinPen,
-        pen_slug: "homepen".to_owned(),
-        handle: "dave".to_owned(),
-        device_name: "tablet".to_owned(),
-        fingerprint: "1122:3344:5566:7788".to_owned(),
-        wants_host: false,
-        sas_code: "957-115".to_owned(),
-        is_owner_own_device: false,
-        from_live_door: true,
-    };
-    for bad in ["n", "no", "", "maybe", "115"] {
-        assert_eq!(
-            evaluate_confirmation(&pending, bad),
-            ConfirmAction::DoorKnock {
-                knock_id: "bb".to_owned(),
-                approved: false,
-            },
-            "expected {bad:?} to NOT approve door knock"
-        );
-    }
-    for good in ["y", "yes", "Y", "YES"] {
-        assert_eq!(
-            evaluate_confirmation(&pending, good),
-            ConfirmAction::DoorKnock {
-                knock_id: "bb".to_owned(),
-                approved: true,
-            }
-        );
-    }
-
-    // 4. PoboxEscalation requires exact case-sensitive token ("SERVER" / "OWNER-HANDLE").
-    let srv_esc = PendingConfirmation::PoboxEscalation {
-        pen_slug: "homepen".to_owned(),
-        knock_id: "cc".to_owned(),
-        door_id_hex: "01".repeat(16),
-        handle: "bob".to_owned(),
-        device_name: "srv".to_owned(),
-        fingerprint: "aaaa:bbbb:cccc:dddd".to_owned(),
-        required_token: "SERVER",
-        from_live_door: true,
-        backfill_only: false,
-    };
-    for bad in ["server", "yes", "y", "OWNER-HANDLE", ""] {
-        assert_eq!(
-            evaluate_confirmation(&srv_esc, bad),
-            ConfirmAction::PoboxEscalation { confirmed: false },
-            "expected {bad:?} rejected for SERVER escalation"
-        );
-    }
-    assert_eq!(
-        evaluate_confirmation(&srv_esc, "SERVER"),
-        ConfirmAction::PoboxEscalation { confirmed: true }
-    );
-
-    // 5. OwnerDeviceAdd requires y/yes.
-    let dev_add = PendingConfirmation::OwnerDeviceAdd {
-        pen_slug: "homepen".to_owned(),
-        msg_id_hex: "02".repeat(16),
-        authoritative_handle: "alice".to_owned(),
-        requester_device_name: "laptop".to_owned(),
-        new_device_name: "phone".to_owned(),
-        fingerprint: "1111:2222:3333:4444".to_owned(),
-    };
-    assert_eq!(
-        evaluate_confirmation(&dev_add, "y"),
-        ConfirmAction::OwnerDeviceAdd { confirmed: true }
-    );
-    assert_eq!(
-        evaluate_confirmation(&dev_add, "YES"),
-        ConfirmAction::OwnerDeviceAdd { confirmed: true }
-    );
-    assert_eq!(
-        evaluate_confirmation(&dev_add, "n"),
-        ConfirmAction::OwnerDeviceAdd { confirmed: false }
-    );
-}
-
-#[test]
-fn bracketed_paste_blocks_confirm_rejects_multiline_and_sanitizes_single_line() {
-    let t0 = Instant::now();
-
-    // 1. Blocked completely during active confirmation.
-    let mut state = sample_populated_state();
-    state.install_confirmation_at(
-        PendingConfirmation::Kick {
-            pen_slug: "homepen".to_owned(),
-            target_summary: "alice / laptop".to_owned(),
-            device_pubkeys: vec![Ed25519PublicKey([0x44; 32])],
-        },
-        t0,
-    );
-    handle_paste_event(&mut state, "y");
-    assert!(state.input.is_empty());
-    assert!(
-        state
-            .log_lines
-            .iter()
-            .any(|l| l.text.contains("Paste disabled during confirmation"))
-    );
-
-    // 2. Multi-line paste ("\ry\r") rejected completely.
-    let mut state = sample_populated_state();
-    handle_paste_event(&mut state, "\ry\r");
-    assert!(state.input.is_empty());
-    assert!(
-        state
-            .log_lines
-            .iter()
-            .any(|l| l.text.contains("Multi-line paste rejected"))
-    );
-
-    // 3. Single-line paste sanitized & inserted at cursor without submitting.
-    let mut state = sample_populated_state();
-    handle_paste_event(&mut state, "/pen \x1b[31mhome\u{200b}pen");
-    assert_eq!(state.input, "/pen home\\u{200b}pen");
-    assert_eq!(state.cursor, state.input.len());
-}
-
-#[test]
 fn format_safe_error_preserves_trusted_suffix_after_unterminated_osc() {
     let err = "\x1b]52;c;unterminated_payload";
     let formatted = format_safe_error("Sync failed", err);
     assert_eq!(formatted, "Sync failed: ");
     let with_suffix = format!("Sync failed ({}) — retry later", sanitize_single_line(err));
-    assert!(
-        with_suffix.ends_with(" — retry later"),
-        "trusted suffix swallowed: {with_suffix:?}"
-    );
+    assert!(with_suffix.ends_with(" — retry later"));
     let mut state = sample_populated_state();
     state.push_log(LogLevel::Error, &with_suffix);
     assert_eq!(state.log_lines.last().unwrap().text, with_suffix);
 }
 
 #[test]
-fn tracing_sink_routes_lines_while_active_without_touching_stderr() {
-    use std::io::Write;
-    use tokio::sync::mpsc;
-    use tracing_subscriber::fmt::MakeWriter;
+fn render_strips_ansi_bombs_from_all_untrusted_fields_and_escapes_zwsp() {
+    let bomb = "\x1b[31m\x1b]52;c;ZXZpbA==\x07\u{009B}2J\u{009D}0;t\u{009C}\u{202E}\u{200B}SAFE";
+    let mut state = sample_populated_state();
+    let pen = &mut state.snapshot.dashboard.pens[0];
+    pen.pen_name = bomb.to_owned();
+    pen.members[0].handle = bomb.to_owned();
+    pen.members[0].device_name = "laptop\u{200b}".to_owned();
+    pen.shares[0].display_name = bomb.to_owned();
+    pen.inbox_messages.push(AdminInboxMessageView {
+        kind_label: "direct_text".to_owned(),
+        sender_handle: bomb.to_owned(),
+        sender_pubkey_hex: "bb".repeat(32),
+        msg_id_hex: "11".repeat(16),
+        sent_at_unix: 1_700_000_000,
+        shout_seq: None,
+        body_text: bomb.to_owned(),
+        pinned: false,
+    });
+    state.push_log(LogLevel::Info, bomb);
+    state.expand_member(bomb);
+    let member_keys = state.member_panel_keys();
+    state
+        .panel_state_mut(FocusPanel::Members)
+        .select_index(0, &member_keys);
 
-    use super::tracing_sink::{
-        TuiAwareMakeWriter, activate_tui_tracing_sink, deactivate_tui_tracing_sink, is_tui_active,
-    };
-
-    let (tx, mut rx) = mpsc::unbounded_channel();
-    activate_tui_tracing_sink(tx);
-    assert!(is_tui_active());
-
-    {
-        let mut w = TuiAwareMakeWriter.make_writer();
-        writeln!(w, "WARN test event").expect("write to buffer");
+    for (focus, tab) in [
+        (FocusPanel::Pens, RightTab::Details),
+        (FocusPanel::Members, RightTab::Details),
+        (FocusPanel::Shares, RightTab::Details),
+        (FocusPanel::Pens, RightTab::Messages),
+        (FocusPanel::Pens, RightTab::Activity),
+    ] {
+        state.focus = focus;
+        state.set_right_tab(tab);
+        let term = render_to_terminal(120, 36, &state, &Theme::amber());
+        let rendered = buffer_text(&term);
+        for forbidden in [
+            '\x1b', '\x07', '\u{009B}', '\u{009D}', '\u{202E}', '\u{200B}',
+        ] {
+            assert!(
+                !rendered.contains(forbidden),
+                "forbidden char {forbidden:?} leaked in focus={focus:?} tab={tab:?}"
+            );
+        }
+        assert!(rendered.contains("SAFE"));
+        if focus == FocusPanel::Members && tab == RightTab::Details {
+            assert!(
+                rendered.contains("laptop\\u{200b}"),
+                "expected escaped U+200B in member/device view:\n{rendered}"
+            );
+        }
     }
-
-    deactivate_tui_tracing_sink();
-    assert!(!is_tui_active());
-
-    let captured = rx.try_recv().expect("expected routed log line");
-    assert_eq!(captured, "WARN test event");
 }
 
-#[tokio::test]
-async fn bare_digit_types_and_alt_digit_switches_pen() {
-    use crossterm::event::{KeyCode, KeyModifiers};
+// ---------------------------------------------------------------------------
+// 2. Layout, Responsive Breakpoints, Tiny Fallback, & NO_COLOR
+// ---------------------------------------------------------------------------
 
-    let cfg = crate::config::HogmanConfig::default();
-    let dir = std::path::PathBuf::from("/tmp/hogman-tui-test-nonexistent");
-    let ctx = CommandContext {
-        state_dir: &dir,
-        using_default_state_dir: false,
-        allow_insecure_http: false,
-        config: &cfg,
-    };
+#[test]
+fn render_all_sizes_and_tiny_fallback_without_panic() {
+    let theme = Theme::amber();
+    let empty = TuiState::new(None, TuiSnapshot::default());
+    let mut pop = sample_populated_state();
+    pop.active_door = Some(sample_door_view(vec![sample_knock("k1", "654-321", false)]));
+    pop.queued_door_knocks
+        .push_back(sample_knock("k1", "654-321", false));
+    pop.sync_all_panel_selections();
 
+    // Every size including 0x0, 30x8, 30x10, 50x16, 64x16, 80x24, 120x36 must render cleanly.
+    for (w, h) in [
+        (0, 0),
+        (30, 8),
+        (30, 10),
+        (50, 16),
+        (64, 16),
+        (80, 24),
+        (120, 36),
+    ] {
+        let _ = render_to_terminal(w, h, &empty, &theme);
+        let _ = render_to_terminal(w, h, &pop, &theme);
+    }
+
+    // At 80x24: compact brand `[HÖGMAN]`, `D:OK H:OK`, `Doors/Reqs`, and right-priority badges intact!
+    let term80 = render_to_terminal(80, 24, &pop, &theme);
+    let rows80 = buffer_rows(&term80);
+    assert!(
+        rows80[0].contains("[HÖGMAN]"),
+        "expected compact brand at 80 cols: {:?}",
+        rows80[0]
+    );
+    assert!(
+        rows80[0].contains("[DOOR OPEN · 58m]"),
+        "right-priority DOOR OPEN badge must NOT clip at 80x24: {:?}",
+        rows80[0]
+    );
+    assert!(
+        rows80[0].contains("[1 PENDING]"),
+        "right-priority PENDING badge must NOT clip at 80x24: {:?}",
+        rows80[0]
+    );
+    let text80 = buffer_text(&term80);
+    assert!(
+        text80.contains("Doors/Reqs"),
+        "expected compact rail title Doors/Reqs at 80x24:\n{text80}"
+    );
+
+    // At 120x36: full brand `[HÖGMAN VT100]`, `daemon:OK hostd:OK`, `Doors & Requests`.
+    let term120 = render_to_terminal(120, 36, &pop, &theme);
+    let rows120 = buffer_rows(&term120);
+    assert!(rows120[0].contains("[HÖGMAN VT100]"));
+    assert!(rows120[0].contains("daemon:OK") && rows120[0].contains("hostd:OK"));
+    let text120 = buffer_text(&term120);
+    assert!(text120.contains("Doors & Requests"));
+    assert!(text120.contains("[1] Pens"));
+    assert!(text120.contains("[2] Members"));
+    assert!(text120.contains("[3] Shares"));
+    assert!(text120.contains("Details"));
+    assert!(text120.contains("Messages"));
+    assert!(text120.contains("Activity"));
+}
+
+#[test]
+fn top_bar_shows_gmk_badge_for_owner_only() {
+    let theme = Theme::amber();
+    let mut state = sample_multi_pen_state();
+    state.snapshot.dashboard.pens[0].self_revokes_since_gmk_rotation = 2;
+    let owner_rows = buffer_rows(&render_to_terminal(120, 24, &state, &theme));
+    assert!(
+        owner_rows[0].contains("[GMK!]"),
+        "owner with self-revokes must see [GMK!]: {:?}",
+        owner_rows[0]
+    );
+
+    state.snapshot.dashboard.pens[0].self_revokes_since_gmk_rotation = 0;
+    let zero_rows = buffer_rows(&render_to_terminal(120, 24, &state, &theme));
+    assert!(!zero_rows[0].contains("[GMK!]"));
+
+    // Switch to non-owner pen-b even if count > 0 -> must NOT show [GMK!].
+    state.select_pen("pen-b");
+    state.snapshot.dashboard.pens[1].self_revokes_since_gmk_rotation = 3;
+    let mem_rows = buffer_rows(&render_to_terminal(120, 24, &state, &theme));
+    assert!(!mem_rows[0].contains("[GMK!]"));
+}
+
+#[test]
+fn render_monochrome_emits_no_rgb_colors_across_workspace_and_modals() {
+    let mono = Theme::monochrome();
+    let mut state = sample_populated_state();
+    state.active_door = Some(sample_door_view(Vec::new()));
     let now = Instant::now();
 
-    // 1. Pressing bare '2' on an empty prompt with no pending_confirm types '2' (never jumps pens).
-    let mut state = sample_multi_pen_state();
-    let outcome = handle_key_event_at(
-        &mut state,
-        &ctx,
-        KeyCode::Char('2'),
-        KeyModifiers::NONE,
-        now,
-    )
-    .await;
-    assert_eq!(outcome, CommandOutcome::None);
-    assert_eq!(state.active_pen.as_deref(), Some("pen-a"));
-    assert_eq!(state.input, "2");
-
-    // 2. Pressing '2' when pending_confirm is active inserts '2' and does NOT switch pens.
-    let mut state = sample_multi_pen_state();
-    state.install_confirmation_at(
-        PendingConfirmation::DoorKnock {
-            knock_id: "01".repeat(16),
-            door_id_hex: "02".repeat(16),
+    let modals = vec![
+        None,
+        Some(ModalState::Help),
+        Some(ModalState::OpenDoorLive {
+            pen_slug: "homepen".to_owned(),
+        }),
+        Some(ModalState::ApproveKnock {
+            pen_slug: "homepen".to_owned(),
+            door_id_hex: "01".repeat(16),
+            knock_id: "02".repeat(16),
             door_kind: DoorKind::JoinPen,
-            pen_slug: "pen-a".to_owned(),
-            handle: "alice".to_owned(),
-            device_name: "laptop".to_owned(),
-            fingerprint: "1122:3344:5566:7788".to_owned(),
+            handle: "dave".to_owned(),
+            device_name: "tablet".to_owned(),
+            fingerprint: "1122-3344-5566-7788".to_owned(),
             wants_host: false,
-            sas_code: "957-115".to_owned(),
-            is_owner_own_device: false,
+            sas_code: "654-321".to_owned(),
+            is_owner_handle_collision: false,
             from_live_door: true,
-        },
-        now,
-    );
-    let outcome = handle_key_event_at(
-        &mut state,
-        &ctx,
-        KeyCode::Char('2'),
-        KeyModifiers::NONE,
-        now,
-    )
-    .await;
-    assert_eq!(outcome, CommandOutcome::None);
-    assert_eq!(state.active_pen.as_deref(), Some("pen-a"));
-    assert_eq!(state.input, "2");
+            input: ModalInput::default(),
+            error: None,
+        }),
+    ];
 
-    // 3. Tab / BackTab / Alt+2 switch when no confirmation is pending.
-    let mut state = sample_multi_pen_state();
-    let outcome =
-        handle_key_event_at(&mut state, &ctx, KeyCode::Tab, KeyModifiers::NONE, now).await;
-    assert_eq!(outcome, CommandOutcome::RefreshSnapshot);
-    assert_eq!(state.active_pen.as_deref(), Some("pen-b"));
-
-    let outcome =
-        handle_key_event_at(&mut state, &ctx, KeyCode::BackTab, KeyModifiers::SHIFT, now).await;
-    assert_eq!(outcome, CommandOutcome::RefreshSnapshot);
-    assert_eq!(state.active_pen.as_deref(), Some("pen-a"));
-
-    state.insert_char('x');
-    let outcome =
-        handle_key_event_at(&mut state, &ctx, KeyCode::Char('2'), KeyModifiers::ALT, now).await;
-    assert_eq!(outcome, CommandOutcome::RefreshSnapshot);
-    assert_eq!(state.active_pen.as_deref(), Some("pen-b"));
-    assert_eq!(state.input, "x");
-}
-
-#[test]
-fn n1_panic_flag_check_returns_err() {
-    assert!(check_tui_panicked(false).is_ok());
-    let err = check_tui_panicked(true).expect_err("panicked flag must return Err");
-    assert!(err.to_string().contains("internal panic"));
-}
-
-#[test]
-fn n3_input_and_paste_cap_enforces_4kib_with_single_warning() {
-    // 1. insert_char enforces MAX_INPUT_BYTES and warns only once per saturation.
-    let mut state = sample_populated_state();
-    let start_logs = state.log_lines.len();
-    for _ in 0..MAX_INPUT_BYTES {
-        assert!(state.insert_char('a'));
+    for m in modals {
+        state.modal = m;
+        let (term, _) = render_with_output_to_terminal_at(120, 36, &state, &mono, now);
+        for cell in term.backend().buffer().content() {
+            assert!(
+                !matches!(cell.fg, Color::Rgb(..)),
+                "unexpected fg RGB in monochrome mode: {:?}",
+                cell.fg
+            );
+            assert!(
+                !matches!(cell.bg, Color::Rgb(..)),
+                "unexpected bg RGB in monochrome mode: {:?}",
+                cell.bg
+            );
+        }
     }
-    assert_eq!(state.input.len(), MAX_INPUT_BYTES);
-    assert!(!state.insert_char('b'));
-    assert!(!state.insert_char('c'));
-    assert!(!state.insert_char('d'));
-    assert_eq!(state.input.len(), MAX_INPUT_BYTES);
-    let cap_warnings = state.log_lines[start_logs..]
-        .iter()
-        .filter(|l| l.text.contains("Input limit reached"))
-        .count();
-    assert_eq!(
-        cap_warnings, 1,
-        "expected single warning on repeated cap hits"
-    );
-
-    // 2. Oversized paste rejected before unbounded sanitize_single_line allocation.
-    let mut state = sample_populated_state();
-    let huge = format!("{}{}", "x".repeat(MAX_INPUT_BYTES + 1), "\x1b[31m");
-    handle_paste_event(&mut state, &huge);
-    assert!(state.input.is_empty());
-    assert!(
-        state
-            .log_lines
-            .iter()
-            .any(|l| l.text.contains("Paste rejected"))
-    );
-
-    // 3. Expansion bomb (3-byte U+200B -> 8-byte "\u{200b}") rejected post-sanitize.
-    let mut state = sample_populated_state();
-    let zwsp_bomb = "\u{200b}".repeat(600);
-    assert!(zwsp_bomb.len() <= MAX_INPUT_BYTES);
-    handle_paste_event(&mut state, &zwsp_bomb);
-    assert!(state.input.is_empty());
-    assert!(
-        state
-            .log_lines
-            .iter()
-            .any(|l| l.text.contains("Paste rejected"))
-    );
 }
 
-#[test]
-fn n4_in_flight_commit_warning_and_state_handling() {
-    let mut state = sample_populated_state();
-    assert_eq!(state.in_flight_commit, None);
-    state.in_flight_commit = Some("approve");
-    assert_eq!(
-        format_in_flight_interrupt_warning(state.in_flight_commit.unwrap()),
-        "Interrupted during approve; run `hogman sync` to reconcile local state."
-    );
-    state.in_flight_commit = Some("door approve");
-    assert_eq!(
-        format_in_flight_interrupt_warning(state.in_flight_commit.unwrap()),
-        "Interrupted during door approve; run `hogman sync` to reconcile local state."
-    );
-    state.in_flight_commit = None;
-    assert_eq!(state.in_flight_commit, None);
-}
+// ---------------------------------------------------------------------------
+// 3. Post-Draw OSC 8 Hyperlinks (Web/Folder Only, Never Game, Cleared Under Modals)
+// ---------------------------------------------------------------------------
 
 #[test]
 fn osc8_validates_and_emits_exact_https_sequence() {
@@ -1133,11 +701,7 @@ fn osc8_validates_and_emits_exact_https_sequence() {
         "user@a.example.net",
         "a.example.net\x1b[31m",
     ] {
-        assert_eq!(
-            build_validated_share_https_url(bad_fqdn),
-            None,
-            "expected fqdn rejected: {bad_fqdn:?}"
-        );
+        assert_eq!(build_validated_share_https_url(bad_fqdn), None);
     }
 
     for bad_url in [
@@ -1150,13 +714,9 @@ fn osc8_validates_and_emits_exact_https_sequence() {
         "https://a.example.net\\evil",
         "https://a.example.net space",
     ] {
-        assert!(
-            !validate_osc8_https_url(bad_url),
-            "expected url rejected: {bad_url:?}"
-        );
+        assert!(!validate_osc8_https_url(bad_url));
     }
 
-    // Valid link emits exact OSC 8 open/label/close sequence.
     let theme = Theme::amber();
     let link = Osc8Link {
         x: 2,
@@ -1168,13 +728,9 @@ fn osc8_validates_and_emits_exact_https_sequence() {
     let mut out = Vec::new();
     emit_osc8_links(&mut out, &[link]).expect("emit valid");
     let emitted = String::from_utf8(out).expect("utf8");
-    let expected = format!("\x1b]8;;{url}\x1b\\{url}\x1b]8;;\x1b\\");
-    assert!(
-        emitted.contains(&expected),
-        "expected {expected:?} in {emitted:?}"
-    );
+    assert!(emitted.contains(&format!("\x1b]8;;{url}\x1b\\{url}\x1b]8;;\x1b\\")));
 
-    // Mismatched label != url or invalid URL emits nothing.
+    // Mismatched label != url or http:// emits nothing.
     let mut out = Vec::new();
     emit_osc8_links(
         &mut out,
@@ -1200,337 +756,1281 @@ fn osc8_validates_and_emits_exact_https_sequence() {
 }
 
 #[test]
-fn osc8_omitted_when_truncated_or_occluded_and_zero_esc_in_buffer() {
+fn osc8_web_folder_emitted_game_never_emitted_and_modals_clear_all_links() {
     let theme = Theme::amber();
-    let state = sample_populated_state();
-    // Share URL "https://photos--homepen.p.example.net" is 37 bytes; at width 140 rail inner fits it.
-    let (term_wide, out_wide) = render_with_output_to_terminal(140, 30, &state, &theme);
-    assert!(
-        out_wide
-            .links
-            .iter()
-            .any(|l| l.url == "https://photos--homepen.p.example.net"),
-        "expected OSC 8 link when un-truncated: {:?}",
-        out_wide.links
+    let now = Instant::now();
+    let mut state = sample_populated_state();
+    state.focus = FocusPanel::Shares;
+
+    // 1. Web share (`photos`) emits validated OSC 8 link and zero ESC bytes in Ratatui buffer.
+    let (term_web, out_web) = render_with_output_to_terminal(120, 36, &state, &theme);
+    assert_eq!(out_web.links.len(), 1);
+    assert_eq!(
+        out_web.links[0].url,
+        "https://photos--homepen.p.example.net"
     );
-    assert!(
-        !buffer_text(&term_wide).contains('\x1b'),
-        "ESC must never appear inside Ratatui Buffer cells"
+    assert!(!buffer_text(&term_web).contains('\x1b'));
+
+    // 2. Folder share (`wiki`) also emits validated OSC 8 link.
+    let _ = press(&mut state, KeyCode::Char('j'), now);
+    let (_, out_folder) = render_with_output_to_terminal(120, 36, &state, &theme);
+    assert_eq!(out_folder.links.len(), 1);
+    assert_eq!(
+        out_folder.links[0].url,
+        "https://wiki--homepen.p.example.net"
     );
 
-    // At width 80, left rail is 24 cols (inner 22 cols) -> full URL cannot fit, MUST be omitted.
-    let (term_narrow, out_narrow) = render_with_output_to_terminal(80, 24, &state, &theme);
+    // 3. Game share (`mc`) MUST NEVER emit an OSC 8 link or https:// URL; shows `hogman game connect`.
+    let _ = press(&mut state, KeyCode::Char('j'), now);
+    let (term_game, out_game) = render_with_output_to_terminal(120, 36, &state, &theme);
     assert!(
-        out_narrow.links.is_empty(),
-        "expected truncated OSC 8 link to be omitted: {:?}",
-        out_narrow.links
+        out_game.links.is_empty(),
+        "HostShareKind::Game must NEVER emit OSC 8 links: {:?}",
+        out_game.links
     );
-    assert!(!buffer_text(&term_narrow).contains('\x1b'));
+    let game_text = buffer_text(&term_game);
+    assert!(game_text.contains("hogman game connect --pen homepen mc"));
+    assert!(!game_text.contains("https://mc--homepen.p.example.net"));
 
-    // With Ctrl-A overlay open at width 140, occluded links are dropped.
-    let mut overlay_state = sample_populated_state();
-    overlay_state.open_admin_overlay();
-    let (term_ov, out_ov) = render_with_output_to_terminal(140, 30, &overlay_state, &theme);
-    let popup = out_ov.overlay_rect.expect("overlay rect");
-    for link in &out_ov.links {
-        let end = link.x.saturating_add(link.label.len() as u16);
-        let hits =
-            link.y >= popup.y && link.y < popup.bottom() && link.x < popup.right() && end > popup.x;
-        assert!(!hits, "link {link:?} leaked over overlay {popup:?}");
-    }
-    assert!(!buffer_text(&term_ov).contains('\x1b'));
+    // 4. Back to Web share + open ANY modal -> `out.links` MUST be unconditionally empty!
+    let _ = press(&mut state, KeyCode::Char('g'), now);
+    state.open_modal_at(ModalState::Help, now);
+    let (term_modal, out_modal) = render_with_output_to_terminal(120, 36, &state, &theme);
+    assert!(
+        out_modal.links.is_empty(),
+        "open modal must unconditionally clear all OSC 8 links"
+    );
+    assert!(!buffer_text(&term_modal).contains('\x1b'));
+}
+
+// ---------------------------------------------------------------------------
+// 4. B1 Invariant: 6-Digit SAS Hidden in Passive View, Shown Only in ApproveKnock
+// ---------------------------------------------------------------------------
+
+#[test]
+fn b1_sas_hidden_in_passive_list_and_details_shown_only_in_approve_modal() {
+    let theme = Theme::amber();
+    let now = Instant::now();
+    let mut state = sample_populated_state();
+    state.active_door = Some(sample_door_view(vec![sample_knock("k1", "654-321", false)]));
+    state
+        .queued_door_knocks
+        .push_back(sample_knock("k1", "654-321", false));
+    state.focus = FocusPanel::DoorsRequests;
+    state.sync_all_panel_selections();
+    // Move selection to the pending knock row (index 1, after the LiveDoor row).
+    let _ = press(&mut state, KeyCode::Char('j'), now);
+
+    // Passive list + Details inspector MUST NOT contain the 6-digit SAS code.
+    let passive_text = buffer_text(&render_to_terminal(120, 36, &state, &theme));
+    assert!(passive_text.contains("[KNK]"));
+    assert!(passive_text.contains("dave"));
+    assert!(passive_text.contains("hidden in passive view"));
+    assert!(
+        !passive_text.contains("654-321") && !passive_text.contains("6 5 4 - 3 2 1"),
+        "B1 violated: 6-digit SAS leaked into passive view:\n{passive_text}"
+    );
+
+    // Pressing `a` opens `ApproveKnock` modal showing prominent double-framed `VERIFY CODE:  6 5 4 - 3 2 1`.
+    let _ = press(&mut state, KeyCode::Char('a'), now);
+    assert!(matches!(state.modal, Some(ModalState::ApproveKnock { .. })));
+    let (term_early, _) = render_with_output_to_terminal_at(
+        120,
+        36,
+        &state,
+        &theme,
+        now + Duration::from_millis(100),
+    );
+    let modal_early_text = buffer_text(&term_early);
+    assert!(
+        modal_early_text.contains("VERIFY CODE:  6 5 4 - 3 2 1"),
+        "expected prominent spaced SAS in ApproveKnock modal:\n{modal_early_text}"
+    );
+    assert!(
+        modal_early_text.contains("Wait 500ms"),
+        "expected debounce state rendered during first 500ms:\n{modal_early_text}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 5. Keymap, Key-Stable Selection, & Allowlisted OSC 52 Copy (`y`)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn keymap_navigation_focus_tabs_scrolling_and_k_is_never_kick() {
+    let now = Instant::now();
+    let mut state = sample_populated_state();
+
+    // 1..4 & Tab/BackTab focus panels; focusing [4] triggers passive RefreshApprovals.
+    assert_eq!(state.focus, FocusPanel::Pens);
+    assert_eq!(press(&mut state, KeyCode::Char('2'), now), KeyAction::None);
+    assert_eq!(state.focus, FocusPanel::Members);
+    assert_eq!(press(&mut state, KeyCode::Tab, now), KeyAction::None);
+    assert_eq!(state.focus, FocusPanel::Shares);
+    assert_eq!(
+        press(&mut state, KeyCode::Tab, now),
+        KeyAction::RefreshApprovals {
+            pen_slug: "homepen".to_owned(),
+            auto_handle_recovery: false,
+        }
+    );
+    assert_eq!(state.focus, FocusPanel::DoorsRequests);
+    assert_eq!(press(&mut state, KeyCode::BackTab, now), KeyAction::None);
+    assert_eq!(state.focus, FocusPanel::Shares);
+
+    // In [2] Members: `j` moves down, `k` strictly moves UP and NEVER opens KickDevice!
+    let _ = press(&mut state, KeyCode::Char('2'), now);
+    let _ = press(&mut state, KeyCode::Char('j'), now);
+    assert_eq!(state.panel_state(FocusPanel::Members).selected_index, 1);
+    let _ = press(&mut state, KeyCode::Char('k'), now);
+    assert_eq!(state.panel_state(FocusPanel::Members).selected_index, 0);
+    assert!(state.modal.is_none(), "k must NEVER trigger KickDevice");
+
+    // `[` / `]` switch right tabs and clear unread badges.
+    state.unread_messages = 3;
+    state.unread_activity_warn = true;
+    let _ = press(&mut state, KeyCode::Char(']'), now);
+    assert_eq!(state.right_tab, RightTab::Messages);
+    assert_eq!(state.unread_messages, 0);
+    let _ = press(&mut state, KeyCode::Char(']'), now);
+    assert_eq!(state.right_tab, RightTab::Activity);
+    assert!(!state.unread_activity_warn);
+    let _ = press(&mut state, KeyCode::Char('['), now);
+    assert_eq!(state.right_tab, RightTab::Messages);
+
+    // Ctrl-U / Ctrl-D & J / K scroll right pane and toggle paused indicator.
+    let _ = handle_key_event_at(
+        &mut state,
+        KeyCode::Char('u'),
+        KeyModifiers::CONTROL,
+        KeyEventKind::Press,
+        now,
+    );
+    assert!(state.right_scroll_paused[RightTab::Messages.index()]);
+    let _ = handle_key_event_at(
+        &mut state,
+        KeyCode::Char('d'),
+        KeyModifiers::CONTROL,
+        KeyEventKind::Press,
+        now,
+    );
+    assert!(!state.right_scroll_paused[RightTab::Messages.index()]);
+
+    // `D` focuses Activity and returns RunDoctor; `r` returns SyncPen.
+    assert_eq!(
+        press(&mut state, KeyCode::Char('D'), now),
+        KeyAction::RunDoctor
+    );
+    assert_eq!(state.right_tab, RightTab::Activity);
+    assert_eq!(
+        press(&mut state, KeyCode::Char('r'), now),
+        KeyAction::SyncPen {
+            pen_slug: "homepen".to_owned(),
+        }
+    );
 }
 
 #[test]
-fn admin_overlay_renders_sections_and_hides_pending_from_non_owner() {
-    let theme = Theme::amber();
-    let mut owner_state = sample_populated_state();
-    owner_state.open_admin_overlay();
+fn key_stable_selection_tracks_reorders_and_fails_closed_on_removal() {
+    let now = Instant::now();
+    let mut state = sample_populated_state();
+    state.focus = FocusPanel::Shares;
+    // Select `wiki` (index 1).
+    let _ = press(&mut state, KeyCode::Char('j'), now);
+    assert_eq!(
+        state
+            .panel_state(FocusPanel::Shares)
+            .selected_key
+            .as_deref(),
+        Some("share:wiki--homepen.p.example.net")
+    );
 
-    let term_owner = render_to_terminal(100, 30, &owner_state, &theme);
-    let owner_text = buffer_text(&term_owner);
-    assert!(owner_text.contains("Members & Devices"));
-    assert!(owner_text.contains("Servers & Shares"));
-    assert!(owner_text.contains("Pending Approvals"));
+    // Reorder shares so `wiki` moves to index 0 -> selection tracks `wiki`!
+    let mut reordered = state.snapshot.clone();
+    reordered.dashboard.pens[0].shares.swap(0, 1);
+    state.apply_snapshot(reordered);
+    assert_eq!(state.panel_state(FocusPanel::Shares).selected_index, 0);
+    assert!(!state.panel_state(FocusPanel::Shares).stale_disappeared);
+    assert_eq!(state.selected_share().unwrap().unwrap().share_slug, "wiki");
 
-    // Non-owner does not see Pending Approvals section or pending badge in top bar.
-    let mut member_state = sample_populated_state();
-    member_state.snapshot.status = Some(sample_status_report(&[("homepen", false)]));
-    member_state.open_admin_overlay();
-    let term_mem = render_to_terminal(100, 30, &member_state, &theme);
-    let mem_text = buffer_text(&term_mem);
-    assert!(!mem_text.contains("Pending Approvals"));
-    assert!(!mem_text.contains("1 pending"));
+    // Remove `wiki` completely -> `stale_disappeared` blocks `x` (remove) and `y` (copy) fail-closed!
+    let mut removed = state.snapshot.clone();
+    removed.dashboard.pens[0]
+        .shares
+        .retain(|s| s.share_slug != "wiki");
+    state.apply_snapshot(removed);
+    assert!(state.panel_state(FocusPanel::Shares).stale_disappeared);
+    let _ = press(&mut state, KeyCode::Char('x'), now);
+    assert!(
+        state.modal.is_none(),
+        "stale selection must refuse RemoveShare modal"
+    );
+    assert!(resolve_copy_payload(&state).is_err());
+
+    // Moving cursor explicitly clears stale state and selects live share cleanly.
+    let _ = press(&mut state, KeyCode::Char('j'), now);
+    assert!(!state.panel_state(FocusPanel::Shares).stale_disappeared);
+    assert!(state.selected_share().unwrap().is_some());
 }
 
-#[tokio::test]
-async fn admin_overlay_keys_fill_input_and_confirm_blocks_admin_overlay() {
-    use crossterm::event::{KeyCode, KeyModifiers};
-
-    let cfg = crate::config::HogmanConfig::default();
-    let dir = std::path::PathBuf::from("/tmp/hogman-tui-test-nonexistent");
-    let ctx = CommandContext {
-        state_dir: &dir,
-        using_default_state_dir: false,
-        allow_insecure_http: false,
-        config: &cfg,
-    };
+#[test]
+fn copy_y_allowlist_for_all_panels_and_live_door_band() {
     let now = Instant::now();
-
-    // 1. Ctrl-A opens, Down moves to second member, Enter strictly fills state.input & closes.
     let mut state = sample_populated_state();
+
+    // [1] Pens -> pen slug
+    state.focus = FocusPanel::Pens;
+    assert_eq!(resolve_copy_payload(&state).unwrap().0, "homepen");
+
+    // [2] Members -> @handle on member row, Key ID fingerprint on expanded device row
+    state.focus = FocusPanel::Members;
+    assert_eq!(resolve_copy_payload(&state).unwrap().0, "@alice");
+    let _ = press(&mut state, KeyCode::Enter, now); // expand @alice
+    let _ = press(&mut state, KeyCode::Char('j'), now); // select laptop
     assert_eq!(
-        handle_key_event_at(
-            &mut state,
-            &ctx,
-            KeyCode::Char('a'),
-            KeyModifiers::CONTROL,
-            now
-        )
-        .await,
-        CommandOutcome::None
+        resolve_copy_payload(&state).unwrap().0,
+        "AAAA-AAAA-AAAA-AAAA"
     );
-    assert!(state.admin_overlay_open);
-    let _ = handle_key_event_at(&mut state, &ctx, KeyCode::Down, KeyModifiers::NONE, now).await;
-    assert_eq!(state.admin_selected, 1);
-    let outcome =
-        handle_key_event_at(&mut state, &ctx, KeyCode::Enter, KeyModifiers::NONE, now).await;
-    assert_eq!(outcome, CommandOutcome::None);
-    assert!(!state.admin_overlay_open);
-    assert_eq!(state.input, "/kick bob --device nas-box");
-    assert!(state.pending_confirm.is_none());
 
-    // 2. Esc closes overlay without modifying input.
-    assert!(state.set_input_text("draft".to_owned(), now));
-    let _ = handle_key_event_at(
-        &mut state,
-        &ctx,
-        KeyCode::Char('a'),
-        KeyModifiers::CONTROL,
-        now,
-    )
-    .await;
-    assert!(state.admin_overlay_open);
-    let _ = handle_key_event_at(&mut state, &ctx, KeyCode::Esc, KeyModifiers::NONE, now).await;
-    assert!(!state.admin_overlay_open);
-    assert_eq!(state.input, "draft");
+    // [3] Shares -> Web HTTPS URL, Game connect CLI (never https://)
+    state.focus = FocusPanel::Shares;
+    assert_eq!(
+        resolve_copy_payload(&state).unwrap().0,
+        "https://photos--homepen.p.example.net"
+    );
+    let _ = press(&mut state, KeyCode::Char('G'), now); // Jump to `mc` (Game)
+    assert_eq!(
+        resolve_copy_payload(&state).unwrap().0,
+        "hogman game connect --pen homepen mc"
+    );
 
-    // 3. When pending_confirm is active, Ctrl-A MUST be ignored.
-    let mut state = sample_multi_pen_state();
-    state.install_confirmation_at(
-        PendingConfirmation::DoorKnock {
-            knock_id: "01".repeat(16),
-            door_id_hex: "02".repeat(16),
-            door_kind: DoorKind::JoinPen,
-            pen_slug: "pen-a".to_owned(),
-            handle: "alice".to_owned(),
-            device_name: "laptop".to_owned(),
-            fingerprint: "1122:3344:5566:7788".to_owned(),
-            wants_host: false,
-            sas_code: "957-115".to_owned(),
-            is_owner_own_device: false,
-            from_live_door: true,
+    // [4] Doors & Requests -> LiveDoor copies `hgd1.` key; PersistedDoor fails closed; Request copies Key ID.
+    state.focus = FocusPanel::DoorsRequests;
+    state.snapshot.open_doors_by_pen.insert(
+        "homepen".to_owned(),
+        PersistedDoorBanner {
+            door_id_hex: "01".repeat(16),
+            expires_at_unix: crate::ops::unix_now_secs() + 3600,
+        },
+    );
+    state.sync_all_panel_selections();
+    assert!(
+        resolve_copy_payload(&state)
+            .unwrap_err()
+            .contains("Shell-opened door key")
+    );
+
+    state.active_door = Some(sample_door_view(vec![sample_knock("k1", "111-222", false)]));
+    state
+        .queued_door_knocks
+        .push_back(sample_knock("k1", "111-222", false));
+    state.sync_all_panel_selections();
+    assert_eq!(resolve_copy_payload(&state).unwrap().0, SAMPLE_DOOR_KEY_94);
+
+    // Inside OpenDoorLive modal -> pressing `y` yields CopyToClipboard with `hgd1.` key!
+    state.open_modal_at(
+        ModalState::OpenDoorLive {
+            pen_slug: "homepen".to_owned(),
         },
         now,
     );
-    let _ = handle_key_event_at(
-        &mut state,
-        &ctx,
-        KeyCode::Char('a'),
-        KeyModifiers::CONTROL,
-        now,
-    )
-    .await;
-    assert!(!state.admin_overlay_open);
+    assert_eq!(
+        press(&mut state, KeyCode::Char('y'), now),
+        KeyAction::CopyToClipboard {
+            payload: SAMPLE_DOOR_KEY_94.to_owned(),
+            label: "hgd1. door key (clear clipboard after use; SAS still protects join)".to_owned(),
+        }
+    );
+    state.close_modal();
+
+    // Moving to pending knock row copies request fingerprint (never SAS!).
+    let _ = press(&mut state, KeyCode::Char('j'), now);
+    assert_eq!(
+        resolve_copy_payload(&state).unwrap().0,
+        "1122-3344-5566-7788"
+    );
 }
 
-#[tokio::test]
-async fn overlay_enter_fill_debounces_immediate_submit_and_rejects_oversize_template() {
-    use crossterm::event::{KeyCode, KeyModifiers};
+// ---------------------------------------------------------------------------
+// 6. Confirmation Gates, Debounce, Repeat Rejection, & Exact Escalation Tokens
+// ---------------------------------------------------------------------------
 
-    let cfg = crate::config::HogmanConfig::default();
-    let dir = std::path::PathBuf::from("/tmp/hogman-tui-test-nonexistent");
-    let ctx = CommandContext {
-        state_dir: &dir,
-        using_default_state_dir: false,
-        allow_insecure_http: false,
-        config: &cfg,
-    };
+#[test]
+fn confirmation_debounce_repeat_rejection_and_exact_tokens() {
     let t0 = Instant::now();
-
     let mut state = sample_populated_state();
-    state.snapshot.dashboard.pens[0].shares = vec![AdminShareView {
-        share_slug: "immich".to_owned(),
-        fqdn: "immich--homepen.p.example.net".to_owned(),
-        display_name: "Immich".to_owned(),
-        cert_status: Some("ready".to_owned()),
-    }];
+    state.focus = FocusPanel::Members;
 
-    // Open overlay, move to the `immich` share row (after 2 members -> index 2), press Enter.
-    assert!(state.open_admin_overlay());
-    state.admin_select_next();
-    state.admin_select_next();
-    assert_eq!(
-        state.admin_selected_key.as_deref(),
-        Some("share:immich--homepen.p.example.net")
-    );
-    let outcome =
-        handle_key_event_at(&mut state, &ctx, KeyCode::Enter, KeyModifiers::NONE, t0).await;
-    assert_eq!(outcome, CommandOutcome::None);
-    assert!(!state.admin_overlay_open);
-    assert_eq!(state.input, "/unshare immich");
-    assert_eq!(state.input_filled_at, Some(t0));
+    // 0. Pressing `x` on a collapsed member row expands it safely without opening KickDevice!
+    let _ = press(&mut state, KeyCode::Char('x'), t0);
+    assert!(state.modal.is_none());
+    assert!(state.is_member_expanded("alice"));
 
-    // Immediate second Enter (< 500ms) MUST NOT execute or clear state.input.
-    let outcome_early = handle_key_event_at(
-        &mut state,
-        &ctx,
-        KeyCode::Enter,
-        KeyModifiers::NONE,
-        t0 + Duration::from_millis(100),
-    )
-    .await;
-    assert_eq!(outcome_early, CommandOutcome::None);
-    assert_eq!(state.input, "/unshare immich");
-    assert_eq!(state.history.len(), 0);
-
-    // After >= 500ms, Enter submits cleanly and clears input_filled_at.
-    let outcome_ready = handle_key_event_at(
-        &mut state,
-        &ctx,
-        KeyCode::Enter,
-        KeyModifiers::NONE,
-        t0 + CONFIRM_ENTER_DEBOUNCE,
-    )
-    .await;
-    assert_eq!(outcome_ready, CommandOutcome::None);
-    assert!(state.input.is_empty());
-    assert!(state.input_filled_at.is_none());
-    assert_eq!(state.history, vec!["/unshare immich".to_owned()]);
-
-    // L1: set_input_text rejects (> MAX_INPUT_BYTES) without truncating or overwriting input.
-    assert!(state.set_input_text("keep-me".to_owned(), t0));
-    let before_cursor = state.cursor;
-    let oversized = "x".repeat(MAX_INPUT_BYTES + 10);
-    assert!(!state.set_input_text(oversized, t0 + Duration::from_secs(1)));
-    assert_eq!(state.input, "keep-me");
-    assert_eq!(state.cursor, before_cursor);
-    assert!(state.log_lines.iter().any(|l| {
-        l.level == LogLevel::Warn
-            && l.text
-                .contains("Command template exceeded 4096-byte input limit; rejected.")
-    }));
-}
-
-#[tokio::test]
-async fn admin_overlay_tracks_stable_keys_across_reorders_and_removals() {
-    use crossterm::event::{KeyCode, KeyModifiers};
-
-    let cfg = crate::config::HogmanConfig::default();
-    let dir = std::path::PathBuf::from("/tmp/hogman-tui-test-nonexistent");
-    let ctx = CommandContext {
-        state_dir: &dir,
-        using_default_state_dir: false,
-        allow_insecure_http: false,
-        config: &cfg,
-    };
-    let now = Instant::now();
-
-    let share_a = AdminShareView {
-        share_slug: "alpha".to_owned(),
-        fqdn: "alpha--homepen.p.example.net".to_owned(),
-        display_name: "Alpha".to_owned(),
-        cert_status: Some("ready".to_owned()),
-    };
-    let share_b = AdminShareView {
-        share_slug: "beta".to_owned(),
-        fqdn: "beta--homepen.p.example.net".to_owned(),
-        display_name: "Beta".to_owned(),
-        cert_status: Some("ready".to_owned()),
-    };
-
-    // 1. Keyboard selection tracks stable key across reorder on apply_snapshot.
-    let mut state = sample_populated_state();
-    state.snapshot.dashboard.pens[0].shares = vec![share_b.clone(), share_a.clone()];
-    state.open_admin_overlay();
-    state.admin_select_home();
-    // Move to index 2 (currently share_b in [m1, m2, share_b, share_a]).
-    state.admin_select_next();
-    state.admin_select_next();
-    assert_eq!(
-        state.admin_selected_key.as_deref(),
-        Some("share:beta--homepen.p.example.net")
-    );
-    let mut reordered_back = state.snapshot.clone();
-    reordered_back.dashboard.pens[0].shares = vec![share_a.clone(), share_b.clone()];
-    state.apply_snapshot(reordered_back);
-    assert_eq!(state.admin_selected, 3);
-    assert_eq!(
-        state.admin_selected_key.as_deref(),
-        Some("share:beta--homepen.p.example.net")
-    );
-    let _ = handle_key_event_at(&mut state, &ctx, KeyCode::Enter, KeyModifiers::NONE, now).await;
-    assert_eq!(state.input, "/unshare beta");
-
-    // 2. Removing the selected share refuses on Enter rather than filling the wrong item.
-    state.take_input();
-    state.open_admin_overlay();
-    assert_eq!(
-        state.admin_selected_key.as_deref(),
-        Some("share:beta--homepen.p.example.net")
-    );
-    let mut removed = state.snapshot.clone();
-    removed.dashboard.pens[0].shares = vec![share_a];
-    state.apply_snapshot(removed);
-    let _ = handle_key_event_at(&mut state, &ctx, KeyCode::Enter, KeyModifiers::NONE, now).await;
-    assert!(
-        state.input.is_empty(),
-        "removed key must never fill another row"
-    );
+    // 1. Self-kick of active owner device (`alice / laptop`, index 1) is strictly blocked!
+    let _ = press(&mut state, KeyCode::Char('j'), t0);
+    let _ = press(&mut state, KeyCode::Char('x'), t0);
+    assert!(state.modal.is_none());
     assert!(state.log_lines.iter().any(|l| {
         l.text
-            .contains("Selection changed after refresh — try again.")
+            .contains("Cannot kick this active owner device — use hogman recover")
     }));
+
+    // 2. Secondary owner-handle device (`owner-ipad`, index 2) requires exact case-sensitive `KICK`!
+    let _ = press(&mut state, KeyCode::Char('j'), t0);
+    let _ = press(&mut state, KeyCode::Char('x'), t0);
+    assert!(matches!(
+        state.modal,
+        Some(ModalState::KickDevice {
+            require_exact_kick: true,
+            ..
+        })
+    ));
+    // Repeat keystrokes inside confirmation modal are ignored!
+    let _ = handle_key_event_at(
+        &mut state,
+        KeyCode::Char('K'),
+        KeyModifiers::NONE,
+        KeyEventKind::Repeat,
+        t0 + CONFIRM_ENTER_DEBOUNCE,
+    );
+    if let Some(ModalState::KickDevice { ref input, .. }) = state.modal {
+        assert!(
+            input.text.is_empty(),
+            "Repeat must be blocked in confirm modal"
+        );
+    }
+    // Typing `y` + Enter MUST fail on owner-handle device!
+    type_str(&mut state, "y", t0 + CONFIRM_ENTER_DEBOUNCE);
+    assert_eq!(
+        press(&mut state, KeyCode::Enter, t0 + CONFIRM_ENTER_DEBOUNCE),
+        KeyAction::None
+    );
+    assert!(state.modal.is_some());
+
+    // Typing exact `KICK` within < 500ms is debounced!
+    state.close_modal();
+    let _ = press(&mut state, KeyCode::Char('x'), t0);
+    type_str(&mut state, "KICK", t0 + Duration::from_millis(100));
+    assert_eq!(
+        press(&mut state, KeyCode::Enter, t0 + Duration::from_millis(200)),
+        KeyAction::None
+    );
+    assert!(state.modal.is_some(), "Enter < 500ms must be debounced");
+
+    // Repeat Enter >= 500ms is ALSO rejected!
+    assert_eq!(
+        handle_key_event_at(
+            &mut state,
+            KeyCode::Enter,
+            KeyModifiers::NONE,
+            KeyEventKind::Repeat,
+            t0 + CONFIRM_ENTER_DEBOUNCE,
+        ),
+        KeyAction::None
+    );
+    assert!(state.modal.is_some());
+
+    // Real Press Enter >= 500ms succeeds with exact 64-hex pubkey!
+    assert_eq!(
+        press(&mut state, KeyCode::Enter, t0 + CONFIRM_ENTER_DEBOUNCE),
+        KeyAction::KickDevice {
+            pen_slug: "homepen".to_owned(),
+            device_pubkey_hex: "cc".repeat(32),
+            target_summary: "@alice / owner-ipad".to_owned(),
+        }
+    );
+
+    // 3. Hosting `[HOST]` device (`bob / nas-box`) ALSO requires exact `KICK`!
+    let _ = press(&mut state, KeyCode::Char('j'), t0); // @bob member row
+    let _ = press(&mut state, KeyCode::Enter, t0); // expand @bob
+    let _ = press(&mut state, KeyCode::Char('j'), t0); // nas-box
+    let _ = press(&mut state, KeyCode::Char('x'), t0);
+    assert!(matches!(
+        state.modal,
+        Some(ModalState::KickDevice {
+            require_exact_kick: true,
+            is_host: true,
+            ..
+        })
+    ));
+    assert!(matches!(
+        evaluate_modal_confirmation(state.modal.as_ref().unwrap(), "y"),
+        ModalConfirmDecision::Invalid(_)
+    ));
+    assert!(matches!(
+        evaluate_modal_confirmation(state.modal.as_ref().unwrap(), "kick"),
+        ModalConfirmDecision::Invalid(_)
+    ));
+    assert_eq!(
+        evaluate_modal_confirmation(state.modal.as_ref().unwrap(), "KICK"),
+        ModalConfirmDecision::Confirmed
+    );
+    state.close_modal();
+
+    // 4. Non-host, non-owner device (`carol / carol-phone`) accepts `y`, `yes`, or `KICK`!
+    let _ = press(&mut state, KeyCode::Char('j'), t0); // @carol member row
+    let _ = press(&mut state, KeyCode::Enter, t0); // expand @carol
+    let _ = press(&mut state, KeyCode::Char('j'), t0); // carol-phone
+    let _ = press(&mut state, KeyCode::Char('x'), t0);
+    assert!(matches!(
+        state.modal,
+        Some(ModalState::KickDevice {
+            require_exact_kick: false,
+            ..
+        })
+    ));
+    assert_eq!(
+        evaluate_modal_confirmation(state.modal.as_ref().unwrap(), "y"),
+        ModalConfirmDecision::Confirmed
+    );
+    assert_eq!(
+        evaluate_modal_confirmation(state.modal.as_ref().unwrap(), "yes"),
+        ModalConfirmDecision::Confirmed
+    );
+    assert_eq!(
+        evaluate_modal_confirmation(state.modal.as_ref().unwrap(), "KICK"),
+        ModalConfirmDecision::Confirmed
+    );
+    assert!(matches!(
+        evaluate_modal_confirmation(state.modal.as_ref().unwrap(), ""),
+        ModalConfirmDecision::Invalid(_)
+    ));
+    state.close_modal();
+
+    // 5. ApproveKnock (`wants_host=true`) -> `y` + Enter escalates to exact `SERVER` with fresh debounce!
+    let srv_knock = ModalState::ApproveKnock {
+        pen_slug: "homepen".to_owned(),
+        door_id_hex: "01".repeat(16),
+        knock_id: "02".repeat(16),
+        door_kind: DoorKind::JoinPen,
+        handle: "dave".to_owned(),
+        device_name: "srv-box".to_owned(),
+        fingerprint: "1122-3344-5566-7788".to_owned(),
+        wants_host: true,
+        sas_code: "957-115".to_owned(),
+        is_owner_handle_collision: false,
+        from_live_door: true,
+        input: ModalInput::new("y"),
+        error: None,
+    };
+    state.open_modal_at(srv_knock, t0);
+    let t1 = t0 + CONFIRM_ENTER_DEBOUNCE;
+    assert_eq!(press(&mut state, KeyCode::Enter, t1), KeyAction::None);
+    assert!(matches!(
+        state.modal,
+        Some(ModalState::ApproveEscalation {
+            required_token: "SERVER",
+            ..
+        })
+    ));
+    assert_eq!(state.confirm_installed_at, Some(t1));
+
+    // Lowercase "server" fails; exact "SERVER" after debounce succeeds!
+    type_str(&mut state, "server", t1 + CONFIRM_ENTER_DEBOUNCE);
+    assert_eq!(
+        press(&mut state, KeyCode::Enter, t1 + CONFIRM_ENTER_DEBOUNCE),
+        KeyAction::None
+    );
+    assert!(state.modal.is_some());
+    if let Some(ref mut m) = state.modal {
+        m.active_input_mut().unwrap().clear();
+    }
+    type_str(&mut state, "SERVER", t1 + CONFIRM_ENTER_DEBOUNCE);
+    assert_eq!(
+        press(&mut state, KeyCode::Enter, t1 + CONFIRM_ENTER_DEBOUNCE),
+        KeyAction::ResolveLiveKnock {
+            pen_slug: "homepen".to_owned(),
+            door_id_hex: "01".repeat(16),
+            decision: DoorKnockDecision::Approve {
+                door_id_hex: "01".repeat(16),
+                knock_id: "02".repeat(16),
+                confirm_server: Some("SERVER".to_owned()),
+                confirm_owner_handle: false,
+            },
+        }
+    );
+
+    // 6. ApproveBackfill: normal vs owner-handle collision.
+    let bf_normal = ModalState::ApproveBackfill {
+        pen_slug: "homepen".to_owned(),
+        door_id_hex: "01".repeat(16),
+        knock_id: "03".repeat(16),
+        handle: "dave".to_owned(),
+        device_name: "laptop".to_owned(),
+        fingerprint: "1122-3344-5566-7788".to_owned(),
+        is_owner_handle_collision: false,
+        input: ModalInput::default(),
+        error: None,
+    };
+    assert_eq!(
+        evaluate_modal_confirmation(&bf_normal, "y"),
+        ModalConfirmDecision::Confirmed
+    );
+    let bf_collision = ModalState::ApproveBackfill {
+        pen_slug: "homepen".to_owned(),
+        door_id_hex: "01".repeat(16),
+        knock_id: "03".repeat(16),
+        handle: "dave".to_owned(),
+        device_name: "laptop".to_owned(),
+        fingerprint: "1122-3344-5566-7788".to_owned(),
+        is_owner_handle_collision: true,
+        input: ModalInput::default(),
+        error: None,
+    };
+    assert!(matches!(
+        evaluate_modal_confirmation(&bf_collision, "y"),
+        ModalConfirmDecision::Invalid(_)
+    ));
+    assert_eq!(
+        evaluate_modal_confirmation(&bf_collision, "OWNER-HANDLE"),
+        ModalConfirmDecision::Confirmed
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 7. Bracketed Paste Guards & 4 KiB Cap (`N3`)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn n3_modal_input_4kib_cap_single_warning_and_paste_guards() {
+    let now = Instant::now();
+
+    // 1. ModalInput 4 KiB cap emits SaturatedFirst once, then SaturatedRepeat silently.
+    let mut input = ModalInput::default();
+    for _ in 0..MAX_INPUT_BYTES {
+        assert_eq!(input.insert_char('a'), ModalInputInsert::Inserted);
+    }
+    assert_eq!(input.insert_char('b'), ModalInputInsert::SaturatedFirst);
+    assert_eq!(input.insert_char('c'), ModalInputInsert::SaturatedRepeat);
+    assert_eq!(input.text.len(), MAX_INPUT_BYTES);
+
+    // 2. Bracketed paste is STRICTLY BLOCKED inside confirmation modals!
+    let mut state = sample_populated_state();
+    state.open_modal_at(
+        ModalState::KickDevice {
+            pen_slug: "homepen".to_owned(),
+            handle: "carol".to_owned(),
+            device_name: "carol-phone".to_owned(),
+            device_pubkey_hex: "dd".repeat(32),
+            fingerprint: "DDDD-DDDD-DDDD-DDDD".to_owned(),
+            is_host: false,
+            is_owner_handle: false,
+            require_exact_kick: false,
+            input: ModalInput::default(),
+            error: None,
+        },
+        now,
+    );
+    handle_paste_event(&mut state, "KICK");
+    if let Some(ModalState::KickDevice { ref input, .. }) = state.modal {
+        assert!(input.text.is_empty());
+    }
+    assert!(
+        state
+            .log_lines
+            .iter()
+            .any(|l| l.text.contains("Paste disabled during confirmation"))
+    );
+
+    // 3. Inside ComposeMessage: multi-line paste rejected, oversize rejected, ZWSP bomb rejected,
+    //    and clean single-line paste with ANSI escapes sanitized safely.
+    state.open_modal_at(
+        ModalState::ComposeMessage {
+            pen_slug: "homepen".to_owned(),
+            is_owner: true,
+            mode: ComposeMode::Shout,
+            active_field: super::state::ComposeField::Body,
+            recipient: ModalInput::default(),
+            body: ModalInput::default(),
+            pinned: false,
+            error: None,
+        },
+        now,
+    );
+    handle_paste_event(&mut state, "line1\nline2");
+    assert_eq!(
+        state
+            .modal
+            .as_mut()
+            .unwrap()
+            .active_input_mut()
+            .unwrap()
+            .text,
+        ""
+    );
+
+    let huge = format!("{}\x1b[31m", "x".repeat(MAX_INPUT_BYTES + 1));
+    handle_paste_event(&mut state, &huge);
+    assert_eq!(
+        state
+            .modal
+            .as_mut()
+            .unwrap()
+            .active_input_mut()
+            .unwrap()
+            .text,
+        ""
+    );
+
+    let zwsp_bomb = "\u{200b}".repeat(600);
+    assert!(zwsp_bomb.len() <= MAX_INPUT_BYTES);
+    handle_paste_event(&mut state, &zwsp_bomb);
+    assert_eq!(
+        state
+            .modal
+            .as_mut()
+            .unwrap()
+            .active_input_mut()
+            .unwrap()
+            .text,
+        ""
+    );
+
+    handle_paste_event(&mut state, "hello \x1b[31mworld\u{200b}");
+    assert_eq!(
+        state
+            .modal
+            .as_mut()
+            .unwrap()
+            .active_input_mut()
+            .unwrap()
+            .text,
+        "hello world\\u{200b}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 8. Fail-Closed Mutation Guards on Lifecycle States
+// ---------------------------------------------------------------------------
+
+#[test]
+fn mutation_guards_block_frozen_quarantined_pending_delete_and_pending_but_allow_close() {
+    let now = Instant::now();
+    let cases = [
+        ("pending_delete", 12u64),
+        ("frozen(seq=5)", 5u64),
+        ("quarantined(revoked)", 12u64),
+        ("pending", 0u64),
+    ];
+
+    for (status, head_seq) in cases {
+        let mut state = sample_populated_state();
+        state.snapshot.dashboard.pens[0].status = status.to_owned();
+        state.snapshot.dashboard.pens[0].head_seq = head_seq;
+        state.snapshot.open_doors_by_pen.insert(
+            "homepen".to_owned(),
+            PersistedDoorBanner {
+                door_id_hex: "01".repeat(16),
+                expires_at_unix: crate::ops::unix_now_secs() + 3600,
+            },
+        );
+        assert!(
+            check_pen_mutable(&state.snapshot.dashboard.pens[0]).is_err(),
+            "status={status} head_seq={head_seq} must fail closed"
+        );
+
+        // o, a, x, n, m, s must all be blocked (zero modals opened).
+        for (panel, key) in [
+            (FocusPanel::Pens, KeyCode::Char('o')),
+            (FocusPanel::DoorsRequests, KeyCode::Char('a')),
+            (FocusPanel::Members, KeyCode::Char('x')),
+            (FocusPanel::Shares, KeyCode::Char('n')),
+            (FocusPanel::Pens, KeyCode::Char('m')),
+            (FocusPanel::Pens, KeyCode::Char('s')),
+        ] {
+            state.focus = panel;
+            let act = press(&mut state, key, now);
+            assert_eq!(act, KeyAction::None, "key={key:?} status={status}");
+            assert!(
+                state.modal.is_none(),
+                "key={key:?} on status={status} must NOT open modal"
+            );
+        }
+
+        // `c` (Close Door) MUST remain allowed so local door secrets can always be wiped!
+        let close_act = press(&mut state, KeyCode::Char('c'), now);
+        assert!(
+            matches!(close_act, KeyAction::CloseDoor { .. }),
+            "c must remain allowed on status={status}, got {close_act:?}"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 9. Open Door Full-Width Borderless Band, Config Modal, & Non-Owner Doors
+// ---------------------------------------------------------------------------
+
+#[test]
+fn open_door_live_band_is_borderless_at_x0_and_never_mentions_join() {
+    let theme = Theme::amber();
+    let now = Instant::now();
+    let mut state = sample_populated_state();
+    state.active_door = Some(sample_door_view(Vec::new()));
+    state.open_modal_at(
+        ModalState::OpenDoorLive {
+            pen_slug: "homepen".to_owned(),
+        },
+        now,
+    );
+
+    // 1. At 120x36 (>= 94 cols): single unbroken row starting strictly at x = 0 with zero side borders!
+    let (term120, out120) = render_with_output_to_terminal(120, 36, &state, &theme);
+    assert_eq!(out120.modal_rect.unwrap().x, 0);
+    assert_eq!(out120.modal_rect.unwrap().width, 120);
+    let rows120 = buffer_rows(&term120);
+    let key_row_120 = rows120
+        .iter()
+        .find(|r| r.starts_with(SAMPLE_DOOR_KEY_94))
+        .expect("94-char hgd1. key must start at column x=0 on a single unbroken row at 120 cols");
+    for side_border in ['│', '┃', '║'] {
+        assert!(
+            !key_row_120.contains(side_border),
+            "key row must have ZERO side borders: {key_row_120:?}"
+        );
+    }
+    let text120 = buffer_text(&term120);
+    assert!(text120.contains("hogman knock") && text120.contains("hogman knock --stdin"));
+    assert!(!text120.contains("hogman join"));
+    assert!(text120.contains("Width >= 94 cols"));
+
+    // 2. At 80x24 (< 94 cols): wraps cleanly across ceil(94 / 80) = 2 rows starting at x = 0,
+    //    zero side borders, and shows width warning!
+    let (term80, out80) = render_with_output_to_terminal(80, 24, &state, &theme);
+    assert_eq!(out80.modal_rect.unwrap().x, 0);
+    assert_eq!(out80.modal_rect.unwrap().width, 80);
+    let rows80 = buffer_rows(&term80);
+    let first_part = &SAMPLE_DOOR_KEY_94[..80];
+    let second_part = &SAMPLE_DOOR_KEY_94[80..];
+    let idx = rows80
+        .iter()
+        .position(|r| r == first_part)
+        .expect("first 80 chars of hgd1. key must fill x=0..80 cleanly");
+    assert!(
+        rows80[idx + 1].starts_with(second_part),
+        "remaining 14 chars must start at x=0 on next row: {:?}",
+        rows80[idx + 1]
+    );
+    for side_border in ['│', '┃', '║'] {
+        assert!(!rows80[idx].contains(side_border));
+        assert!(!rows80[idx + 1].contains(side_border));
+    }
+    let text80 = buffer_text(&term80);
+    assert!(text80.contains("Terminal < 94 cols"));
 }
 
 #[test]
-fn top_bar_shows_self_revoke_gmk_warning_for_owner_only() {
+fn open_door_config_uses_streaming_default_for_owner_and_single_use_for_non_owner() {
+    use hogman_dag::pobox::POBOX_DEFAULT_MAX_DROPS;
+
+    let now = Instant::now();
     let theme = Theme::amber();
 
-    // Owner with 1 self-revoke since last GMK rotation sees the badge.
+    // 1. Owner opens JoinPen config (default 1h, no max_drops picker; emits POBOX_DEFAULT_MAX_DROPS = 100).
     let mut owner_state = sample_multi_pen_state();
-    owner_state.snapshot.status.as_mut().unwrap().pens[0].self_revokes_since_gmk_rotation = 1;
-    let owner_text = buffer_text(&render_to_terminal(120, 24, &owner_state, &theme));
-    assert!(
-        owner_text.contains("1 left (GMK unrotated)"),
-        "expected GMK unrotated warning for owner, got:\n{owner_text}"
+    let _ = press(&mut owner_state, KeyCode::Char('o'), now);
+    assert!(matches!(
+        owner_state.modal,
+        Some(ModalState::OpenDoorConfig {
+            door_kind: DoorKind::JoinPen,
+            ttl_preset: DoorTtlPreset::OneHour,
+            ..
+        })
+    ));
+    let modal_text = buffer_text(&render_to_terminal(100, 30, &owner_state, &theme));
+    assert!(modal_text.contains("streams knocks until closed"));
+    assert!(modal_text.contains("Press c anytime to close door & wipe all pending knocks."));
+    assert!(!modal_text.contains("Max drops:"));
+
+    let _ = press(&mut owner_state, KeyCode::Right, now);
+    // `+`/`-` are ignored since the max_drops picker was removed.
+    let _ = press(&mut owner_state, KeyCode::Char('-'), now);
+    let _ = press(&mut owner_state, KeyCode::Char('+'), now);
+    assert_eq!(
+        press(&mut owner_state, KeyCode::Enter, now),
+        KeyAction::OpenDoor {
+            pen_slug: "pen-a".to_owned(),
+            ttl_secs: 86_400,
+            max_drops: POBOX_DEFAULT_MAX_DROPS,
+        }
     );
 
-    // Owner with 0 self-revokes does not see the badge.
-    owner_state.snapshot.status.as_mut().unwrap().pens[0].self_revokes_since_gmk_rotation = 0;
-    let zero_text = buffer_text(&render_to_terminal(120, 24, &owner_state, &theme));
-    assert!(
-        !zero_text.contains("GMK unrotated"),
-        "unexpected GMK unrotated warning when count is 0:\n{zero_text}"
+    // 2. Non-owner opens AddOwnDevice config (single-use; emits max_drops = 1).
+    let mut mem_state = sample_multi_pen_state();
+    mem_state.select_pen("pen-b");
+    let _ = press(&mut mem_state, KeyCode::Char('o'), now);
+    assert!(matches!(
+        mem_state.modal,
+        Some(ModalState::OpenDoorConfig {
+            door_kind: DoorKind::AddOwnDevice,
+            ..
+        })
+    ));
+    let mem_modal_text = buffer_text(&render_to_terminal(100, 30, &mem_state, &theme));
+    assert!(mem_modal_text.contains("single-use"));
+    let _ = press(&mut mem_state, KeyCode::Char('+'), now);
+    assert_eq!(
+        press(&mut mem_state, KeyCode::Enter, now),
+        KeyAction::OpenDoor {
+            pen_slug: "pen-b".to_owned(),
+            ttl_secs: 3_600,
+            max_drops: 1,
+        }
     );
 
-    // Non-owner does not see the badge even if the status field were populated.
-    let mut member_state = sample_multi_pen_state();
-    member_state.active_pen = Some("pen-b".to_owned());
-    member_state.snapshot.status.as_mut().unwrap().pens[1].is_owner = false;
-    member_state.snapshot.status.as_mut().unwrap().pens[1].self_revokes_since_gmk_rotation = 2;
-    let member_text = buffer_text(&render_to_terminal(120, 24, &member_state, &theme));
+    // 3. Existing shell-opened door emits AttachDoor on `o` and on `Enter` in [4] Doors & Requests.
+    let mut existing = sample_multi_pen_state();
+    let persisted_hex = "ab".repeat(16);
+    let persisted_exp = crate::ops::unix_now_secs() + 1800;
+    existing.snapshot.open_doors_by_pen.insert(
+        "pen-a".to_owned(),
+        PersistedDoorBanner {
+            door_id_hex: persisted_hex.clone(),
+            expires_at_unix: persisted_exp,
+        },
+    );
+    existing.sync_all_panel_selections();
+    assert_eq!(
+        press(&mut existing, KeyCode::Char('o'), now),
+        KeyAction::AttachDoor {
+            pen_slug: "pen-a".to_owned(),
+            door_id_hex: persisted_hex.clone(),
+            expires_at_unix: persisted_exp,
+        }
+    );
+    assert!(existing.modal.is_none());
+
+    existing.focus = FocusPanel::DoorsRequests;
+    assert_eq!(
+        press(&mut existing, KeyCode::Enter, now),
+        KeyAction::AttachDoor {
+            pen_slug: "pen-a".to_owned(),
+            door_id_hex: persisted_hex.clone(),
+            expires_at_unix: persisted_exp,
+        }
+    );
+
+    // 3a. Successful attach opens OpenDoorLive with the reconstructed key, never logs `hgd1.`,
+    //     and `[y]` copies the key cleanly.
+    let mut attached_view = sample_door_view(Vec::new());
+    attached_view.pen_slug = "pen-a".to_owned();
+    attached_view.window_id_hex = persisted_hex.clone();
+    let attach_out = apply_bg_task_result(
+        &mut existing,
+        BgTaskResult::DoorAttached {
+            pen_slug: "pen-a".to_owned(),
+            door_id_hex: persisted_hex.clone(),
+            expires_at_unix: persisted_exp,
+            result: Ok(AttachDoorOutcome::Attached(attached_view)),
+        },
+        now,
+    );
+    assert!(attach_out.trigger_snapshot);
+    assert!(matches!(
+        existing.modal,
+        Some(ModalState::OpenDoorLive { ref pen_slug }) if pen_slug == "pen-a"
+    ));
+    assert!(existing.log_lines.iter().all(|l| !l.text.contains("hgd1.")));
+    assert_eq!(
+        press(&mut existing, KeyCode::Char('y'), now),
+        KeyAction::CopyToClipboard {
+            payload: SAMPLE_DOOR_KEY_94.to_owned(),
+            label: "hgd1. door key (clear clipboard after use; SAS still protects join)".to_owned(),
+        }
+    );
+
+    // 3b. RemoteClosedOrExpired clears stale persisted banner and opens OpenDoorConfig immediately.
+    let mut stale_remote = sample_multi_pen_state();
+    stale_remote.snapshot.open_doors_by_pen.insert(
+        "pen-a".to_owned(),
+        PersistedDoorBanner {
+            door_id_hex: persisted_hex.clone(),
+            expires_at_unix: persisted_exp,
+        },
+    );
+    let stale_out = apply_bg_task_result(
+        &mut stale_remote,
+        BgTaskResult::DoorAttached {
+            pen_slug: "pen-a".to_owned(),
+            door_id_hex: persisted_hex.clone(),
+            expires_at_unix: persisted_exp,
+            result: Ok(AttachDoorOutcome::RemoteClosedOrExpired),
+        },
+        now,
+    );
+    assert!(stale_out.trigger_snapshot);
     assert!(
-        !member_text.contains("GMK unrotated"),
-        "unexpected GMK unrotated warning for non-owner:\n{member_text}"
+        !stale_remote
+            .snapshot
+            .open_doors_by_pen
+            .contains_key("pen-a")
+    );
+    assert!(matches!(
+        stale_remote.modal,
+        Some(ModalState::OpenDoorConfig { ref pen_slug, .. }) if pen_slug == "pen-a"
+    ));
+
+    // 3c. MissingLocalSecret falls back to OpenDoorAlreadyExists where `c` closes & reopens.
+    let mut missing = sample_multi_pen_state();
+    missing.snapshot.open_doors_by_pen.insert(
+        "pen-a".to_owned(),
+        PersistedDoorBanner {
+            door_id_hex: persisted_hex.clone(),
+            expires_at_unix: persisted_exp,
+        },
+    );
+    let _ = apply_bg_task_result(
+        &mut missing,
+        BgTaskResult::DoorAttached {
+            pen_slug: "pen-a".to_owned(),
+            door_id_hex: persisted_hex.clone(),
+            expires_at_unix: persisted_exp,
+            result: Ok(AttachDoorOutcome::MissingLocalSecret),
+        },
+        now,
+    );
+    assert!(matches!(
+        missing.modal,
+        Some(ModalState::OpenDoorAlreadyExists { .. })
+    ));
+    let missing_text = buffer_text(&render_to_terminal(100, 30, &missing, &theme));
+    assert!(missing_text.contains("local door key secret is unavailable"));
+    assert_eq!(
+        press(&mut missing, KeyCode::Char('c'), now),
+        KeyAction::CloseDoor {
+            pen_slug: Some("pen-a".to_owned()),
+            door_id: Some(persisted_hex),
+            reopen_after: true,
+        }
     );
 }
 
+// ---------------------------------------------------------------------------
+// 10. Live Door Knock Queuing Without Clobbering Modals & Stale Pruning
+// ---------------------------------------------------------------------------
+
+#[test]
+fn incoming_live_knock_queues_without_clobbering_open_modal_and_prunes_stale() {
+    let t0 = Instant::now();
+    let mut state = sample_populated_state();
+    state.open_modal_at(
+        ModalState::KickDevice {
+            pen_slug: "homepen".to_owned(),
+            handle: "carol".to_owned(),
+            device_name: "carol-phone".to_owned(),
+            device_pubkey_hex: "dd".repeat(32),
+            fingerprint: "DDDD-DDDD-DDDD-DDDD".to_owned(),
+            is_host: false,
+            is_owner_handle: false,
+            require_exact_kick: false,
+            input: ModalInput::new("y"),
+            error: None,
+        },
+        t0,
+    );
+
+    // Incoming knock arrives while KickDevice is open -> MUST NOT clobber KickDevice!
+    let mut door = QueueDoorController::default();
+    door.events
+        .push_back(DoorEvent::Updated(sample_door_view(vec![sample_knock(
+            "aa", "957-115", false,
+        )])));
+    drain_door_events_at(&mut state, &mut door, t0 + Duration::from_millis(10));
+
+    assert!(matches!(state.modal, Some(ModalState::KickDevice { .. })));
+    assert_eq!(state.queued_door_knocks.len(), 1);
+    assert_eq!(state.pending_count_for_pen("homepen"), 1);
+    assert!(state.toast.is_some());
+
+    // Empty Updated clears queued knock WITHOUT touching KickDevice!
+    door.events
+        .push_back(DoorEvent::Updated(sample_door_view(Vec::new())));
+    drain_door_events_at(&mut state, &mut door, t0 + Duration::from_millis(20));
+    assert!(matches!(state.modal, Some(ModalState::KickDevice { .. })));
+    assert!(state.queued_door_knocks.is_empty());
+
+    // Conversely, an active live ApproveKnock whose knock vanished remotely DOES close cleanly!
+    state.open_modal_at(
+        ModalState::ApproveKnock {
+            pen_slug: "homepen".to_owned(),
+            door_id_hex: "01".repeat(16),
+            knock_id: "aa".to_owned(),
+            door_kind: DoorKind::JoinPen,
+            handle: "dave".to_owned(),
+            device_name: "tablet".to_owned(),
+            fingerprint: "1122-3344-5566-7788".to_owned(),
+            wants_host: false,
+            sas_code: "957-115".to_owned(),
+            is_owner_handle_collision: false,
+            from_live_door: true,
+            input: ModalInput::default(),
+            error: None,
+        },
+        t0,
+    );
+    door.events
+        .push_back(DoorEvent::Updated(sample_door_view(Vec::new())));
+    drain_door_events_at(&mut state, &mut door, t0 + Duration::from_millis(30));
+    assert!(state.modal.is_none());
+    assert!(
+        state
+            .log_lines
+            .iter()
+            .any(|l| l.text.contains("approved or removed elsewhere"))
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 11. Messages Metadata-Only Rendering, Compose Modal, & NewShare Modal
+// ---------------------------------------------------------------------------
+
+#[test]
+fn messages_tab_renders_shouts_dms_and_metadata_only_secrets_and_agents() {
+    let theme = Theme::amber();
+    let now = Instant::now();
+    let mut state = sample_populated_state();
+    let pen = &mut state.snapshot.dashboard.pens[0];
+    pen.inbox_messages = vec![
+        AdminInboxMessageView {
+            kind_label: "pinned_shout".to_owned(),
+            sender_handle: "alice".to_owned(),
+            sender_pubkey_hex: "aa".repeat(32),
+            msg_id_hex: "01".repeat(16),
+            sent_at_unix: 1_700_000_100,
+            shout_seq: Some(4),
+            body_text: "Maintenance window at 22:00 UTC".to_owned(),
+            pinned: true,
+        },
+        AdminInboxMessageView {
+            kind_label: "direct_text".to_owned(),
+            sender_handle: "bob".to_owned(),
+            sender_pubkey_hex: "bb".repeat(32),
+            msg_id_hex: "02".repeat(16),
+            sent_at_unix: 1_700_000_200,
+            shout_seq: None,
+            body_text: "NAS backup finished".to_owned(),
+            pinned: false,
+        },
+    ];
+    pen.sealed_secrets = vec![AdminSealedSecretView {
+        msg_id_hex: "deadbeef".repeat(4),
+        sender_handle: "bob".to_owned(),
+        sender_pubkey_hex: "bb".repeat(32),
+        sent_at_unix: None,
+        expires_at_unix: crate::ops::unix_now_secs() + 3 * 86_400,
+        size_bytes: Some(2048),
+    }];
+    pen.agent_results = vec![AdminAgentResultView {
+        msg_id_hex: "cafebabe".repeat(4),
+        sender_handle: "carol".to_owned(),
+        sender_pubkey_hex: "dd".repeat(32),
+        sent_at_unix: 1_700_000_300,
+        size_bytes: 512,
+    }];
+    state.set_right_tab(RightTab::Messages);
+
+    let rendered = buffer_text(&render_to_terminal(120, 36, &state, &theme));
+    assert!(rendered.contains("[PIN #4] @alice: Maintenance window at 22:00 UTC"));
+    assert!(rendered.contains("DM <-   @bob: NAS backup finished"));
+    assert!(rendered.contains("[SECRET deadbeef]"));
+    assert!(rendered.contains("hogman inbox read-secret"));
+    assert!(rendered.contains("[AGENT cafebabe]"));
+    assert!(rendered.contains("never rendered raw"));
+
+    // Compose modal: `m` from [2] Members pre-fills selected `@handle`; Ctrl-T toggles DM/Shout;
+    // Ctrl-P toggles `--pin` ONLY for owners!
+    state.focus = FocusPanel::Members;
+    let _ = press(&mut state, KeyCode::Char('j'), now); // @bob (collapsed member row)
+    let _ = press(&mut state, KeyCode::Char('m'), now);
+    assert!(matches!(
+        state.modal,
+        Some(ModalState::ComposeMessage {
+            mode: ComposeMode::Direct,
+            ref recipient,
+            ..
+        }) if recipient.text == "bob"
+    ));
+    let _ = handle_key_event_at(
+        &mut state,
+        KeyCode::Char('t'),
+        KeyModifiers::CONTROL,
+        KeyEventKind::Press,
+        now,
+    );
+    let _ = handle_key_event_at(
+        &mut state,
+        KeyCode::Char('p'),
+        KeyModifiers::CONTROL,
+        KeyEventKind::Press,
+        now,
+    );
+    type_str(&mut state, "Pinned update", now);
+    assert_eq!(
+        press(&mut state, KeyCode::Enter, now),
+        KeyAction::SendShout {
+            pen_slug: "homepen".to_owned(),
+            body: "Pinned update".to_owned(),
+            pinned: true,
+        }
+    );
+
+    // Non-owner cannot toggle `--pin` via Ctrl-P.
+    let mut mem_state = sample_multi_pen_state();
+    mem_state.select_pen("pen-b");
+    let _ = press(&mut mem_state, KeyCode::Char('s'), now);
+    let _ = handle_key_event_at(
+        &mut mem_state,
+        KeyCode::Char('p'),
+        KeyModifiers::CONTROL,
+        KeyEventKind::Press,
+        now,
+    );
+    type_str(&mut mem_state, "Hello pen", now);
+    assert_eq!(
+        press(&mut mem_state, KeyCode::Enter, now),
+        KeyAction::SendShout {
+            pen_slug: "pen-b".to_owned(),
+            body: "Hello pen".to_owned(),
+            pinned: false,
+        }
+    );
+}
+
+#[test]
+fn new_share_modal_gates_on_local_is_host_and_previews_double_hyphen_fqdn() {
+    let now = Instant::now();
+    let theme = Theme::amber();
+
+    // Non-host blocked from opening NewShare.
+    let mut non_host = sample_populated_state();
+    non_host.snapshot.dashboard.pens[0].local_is_host = false;
+    let _ = press(&mut non_host, KeyCode::Char('n'), now);
+    assert!(non_host.modal.is_none());
+    assert!(
+        non_host
+            .log_lines
+            .iter()
+            .any(|l| l.text.contains("not an active host server"))
+    );
+
+    // Local host opens 3-field NewShare modal with live `https://<slug>--<pen>.<apex>` preview.
+    let mut host = sample_populated_state();
+    let _ = press(&mut host, KeyCode::Char('n'), now);
+    assert!(matches!(
+        host.modal,
+        Some(ModalState::NewShare {
+            active_field: NewShareField::Slug,
+            ..
+        })
+    ));
+    type_str(&mut host, "docs", now);
+    let modal_text = buffer_text(&render_to_terminal(120, 36, &host, &theme));
+    assert!(
+        modal_text.contains("https://docs--homepen.p.example.net"),
+        "expected live double-hyphen FQDN preview:\n{modal_text}"
+    );
+    let _ = press(&mut host, KeyCode::Tab, now);
+    type_str(&mut host, "http://127.0.0.1:9000", now);
+    let _ = press(&mut host, KeyCode::Tab, now);
+    type_str(&mut host, "Team Docs", now);
+    assert_eq!(
+        press(&mut host, KeyCode::Enter, now),
+        KeyAction::PublishShare {
+            pen_slug: "homepen".to_owned(),
+            slug: "docs".to_owned(),
+            target: "http://127.0.0.1:9000".to_owned(),
+            display_name: Some("Team Docs".to_owned()),
+        }
+    );
+
+    // Remote share removal is blocked (`!hosted_by_this_device`).
+    host.focus = FocusPanel::Shares;
+    let _ = press(&mut host, KeyCode::Char('j'), now); // `wiki` hosted on remote `nas-box`
+    let _ = press(&mut host, KeyCode::Char('x'), now);
+    assert!(host.modal.is_none());
+    assert!(
+        host.toast
+            .as_ref()
+            .is_some_and(|(_, m, _)| m.contains("hosted on nas-box"))
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 12. Tracing Sink, Panic Guard (`N1`), In-Flight Commit (`N4`), & Non-Blocking Spinner
+// ---------------------------------------------------------------------------
+
+#[test]
+fn tracing_sink_routes_lines_while_active_without_touching_stderr() {
+    use std::io::Write;
+    use tokio::sync::mpsc;
+    use tracing_subscriber::fmt::MakeWriter;
+
+    use super::tracing_sink::{
+        TuiAwareMakeWriter, activate_tui_tracing_sink, deactivate_tui_tracing_sink, is_tui_active,
+    };
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    activate_tui_tracing_sink(tx);
+    assert!(is_tui_active());
+    {
+        let mut w = TuiAwareMakeWriter.make_writer();
+        writeln!(w, "WARN test event").expect("write to buffer");
+    }
+    deactivate_tui_tracing_sink();
+    assert!(!is_tui_active());
+    assert_eq!(rx.try_recv().expect("captured"), "WARN test event");
+}
+
+#[test]
+fn n1_panic_flag_and_n4_in_flight_commit_and_non_blocking_busy_controls() {
+    assert!(check_tui_panicked(false).is_ok());
+    assert!(check_tui_panicked(true).is_err());
+    assert_eq!(
+        format_in_flight_interrupt_warning("approve"),
+        "Interrupted during approve; run `hogman sync` to reconcile local state."
+    );
+
+    let now = Instant::now();
+    let mut state = sample_populated_state();
+    state.busy_status = Some(("Syncing 'homepen'...".to_owned(), 0));
+    state.in_flight_commit = Some("kick");
+    state.advance_spinner();
+    assert_eq!(state.busy_status.as_ref().unwrap().1, 1);
+
+    let rendered = buffer_text(&render_to_terminal(100, 24, &state, &Theme::amber()));
+    assert!(rendered.contains("[/] Syncing 'homepen'..."));
+
+    // While busy: scrolling and tab switching still work; overlapping mutations are blocked!
+    let _ = press(&mut state, KeyCode::Char(']'), now);
+    assert_eq!(state.right_tab, RightTab::Messages);
+    assert_eq!(press(&mut state, KeyCode::Char('o'), now), KeyAction::None);
+    assert!(state.modal.is_none());
+    assert!(
+        state
+            .toast
+            .as_ref()
+            .is_some_and(|(_, m, _)| m.contains("Operation in progress"))
+    );
+
+    // Ctrl-C always quits immediately even while busy!
+    assert_eq!(
+        handle_key_event_at(
+            &mut state,
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Press,
+            now
+        ),
+        KeyAction::Quit
+    );
+    assert!(state.should_quit);
+}
+
+// ---------------------------------------------------------------------------
+// 13. Single-Pass `load_tui_snapshot`, Corrupt `client_state.json`, & Warnings
+// ---------------------------------------------------------------------------
+
 #[tokio::test]
 async fn broken_client_state_surfaces_error_banner_never_misleading_no_pen() {
-    use super::commands::execute_slash_command;
-    use super::state::load_tui_snapshot;
-
     let rnd: [u8; 8] = hogman_dag::crypto::random_bytes().expect("rng");
     let state_dir = std::env::temp_dir().join(format!("hm-tui-broken-state-{}", hex::encode(rnd)));
     std::fs::create_dir_all(&state_dir).unwrap();
@@ -1540,7 +2040,6 @@ async fn broken_client_state_surfaces_error_banner_never_misleading_no_pen() {
         std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
     let state_file = state_dir.join("client_state.json");
-    // Simulate broken / incompatible local client_state.json (e.g. corrupt or legacy schema).
     std::fs::write(&state_file, b"{ not valid json").unwrap();
     #[cfg(unix)]
     {
@@ -1549,12 +2048,12 @@ async fn broken_client_state_surfaces_error_banner_never_misleading_no_pen() {
     }
 
     let cfg = crate::config::HogmanConfig::default();
-    let snap = load_tui_snapshot(&state_dir, false, false, &cfg, None, false, false).await;
+    let snap = load_tui_snapshot(&state_dir, false, &cfg).await;
     assert!(
         snap.state_error
             .as_deref()
             .is_some_and(|e| e.contains("corrupt client_state.json")),
-        "expected corrupt client_state.json state_error, got: {:?}",
+        "expected corrupt client_state.json error, got: {:?}",
         snap.state_error
     );
 
@@ -1564,84 +2063,31 @@ async fn broken_client_state_surfaces_error_banner_never_misleading_no_pen() {
         state
             .log_lines
             .iter()
-            .any(|l| l.level == LogLevel::Error && l.text.contains("corrupt client_state.json")),
-        "startup diagnostics must log the state error: {:?}",
-        state.log_lines
+            .any(|l| l.level == LogLevel::Error && l.text.contains("corrupt client_state.json"))
     );
 
-    // Identical refresh must not spam duplicate error log lines.
-    let before_len = state.log_lines.len();
-    state.apply_snapshot(snap.clone());
-    assert_eq!(
-        state.log_lines.len(),
-        before_len,
-        "identical refresh must not spam duplicate state error lines"
-    );
+    // Identical refresh does not spam duplicate error lines.
+    let before = state.log_lines.len();
+    state.apply_snapshot(snap);
+    assert_eq!(state.log_lines.len(), before);
 
-    // Rendering must show STATE ERROR banner and MUST NOT mislead with `(no pen)` / `Pens: (none)`.
-    let theme = Theme::amber();
-    let term = render_to_terminal(120, 28, &state, &theme);
-    let text = buffer_text(&term);
+    // Rendering shows STATE ERROR and NEVER misleading `(no pen)`.
+    let text = buffer_text(&render_to_terminal(120, 28, &state, &Theme::amber()));
     assert!(text.contains("STATE ERROR"), "missing STATE ERROR:\n{text}");
-    assert!(
-        text.contains("State Error"),
-        "missing State Error banner:\n{text}"
-    );
-    assert!(
-        text.contains("corrupt client_state.json"),
-        "missing exact cause in banner:\n{text}"
-    );
-    assert!(
-        text.contains("hogman doctor"),
-        "missing recovery guidance in banner:\n{text}"
-    );
-    assert!(
-        !text.contains("(no pen)"),
-        "must not display misleading `(no pen)` on state load error:\n{text}"
-    );
-    assert!(
-        !text.contains("Pens: (none)"),
-        "must not display misleading `Pens: (none)` on state load error:\n{text}"
-    );
-    assert!(
-        !text.contains("(no pen selected)"),
-        "must not display misleading `(no pen selected)` on state load error:\n{text}"
-    );
+    assert!(text.contains("corrupt client_state.json"));
+    assert!(text.contains("hogman doctor --reset-state"));
+    assert!(!text.contains("(no pen)"));
 
-    // Small terminal with error banner must not panic.
-    let _ = render_to_terminal(30, 8, &state, &theme);
+    // Small terminal with error banner never panics.
+    let _ = render_to_terminal(30, 8, &state, &Theme::amber());
 
-    // Slash commands (/status, /pen, /share) surface the state error instead of empty state.
-    let ctx = CommandContext {
-        state_dir: &state_dir,
-        using_default_state_dir: false,
-        allow_insecure_http: false,
-        config: &cfg,
-    };
-    state.log_lines.clear();
-    let _ = execute_slash_command(&mut state, &ctx, SlashCommand::Status).await;
-    let _ = execute_slash_command(&mut state, &ctx, SlashCommand::Pen { slug: None }).await;
-    let _ = execute_slash_command(&mut state, &ctx, SlashCommand::ShareList).await;
-    assert_eq!(
-        state
-            .log_lines
-            .iter()
-            .filter(|l| l.level == LogLevel::Error && l.text.contains("corrupt client_state.json"))
-            .count(),
-        3,
-        "all three commands must surface the actual state error: {:?}",
-        state.log_lines
-    );
-
-    // Recovery transition logs clean recovery when state loads again.
+    // Recovery logs clean transition.
     state.apply_snapshot(TuiSnapshot::default());
     assert!(
         state
             .log_lines
             .iter()
-            .any(|l| l.level == LogLevel::Ok && l.text.contains("Local state loaded cleanly")),
-        "expected recovery log line: {:?}",
-        state.log_lines
+            .any(|l| l.level == LogLevel::Ok && l.text.contains("Local state loaded cleanly"))
     );
 
     let _ = std::fs::remove_dir_all(&state_dir);
@@ -1654,25 +2100,30 @@ fn warnings_banner_renders_and_sanitizes_ansi_escapes() {
         "pen 'homepen': \x1b[31mfailed loading authority log\x1b[0m".to_owned(),
         "second warning".to_owned(),
     ];
-    let term = render_to_terminal(120, 26, &state, &Theme::amber());
-    let text = buffer_text(&term);
-    assert!(
-        !text.contains('\x1b'),
-        "ANSI escapes must never leak into warning banner"
-    );
+    let text = buffer_text(&render_to_terminal(120, 26, &state, &Theme::amber()));
+    assert!(!text.contains('\x1b'));
     assert!(
         text.contains("Diagnostics Warning")
             && text.contains("failed loading authority log")
             && text.contains("+1 more"),
-        "expected sanitized warning banner, got:\n{text}"
+        "expected sanitized warning banner:\n{text}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// 14. End-to-End Mock-Registry Integration Tests (Owner, Non-Owner, Messages)
+// ---------------------------------------------------------------------------
 
 struct PoboxTuiFixture {
     _owner_dir: std::path::PathBuf,
     state_dir: std::path::PathBuf,
+    _member_dir: std::path::PathBuf,
+    member_state_dir: std::path::PathBuf,
     sk_member: hogman_dag::Ed25519SecretKey,
     owner_kp: hogman_dag::HybridKemKeyPair,
+    sk_recovery: hogman_dag::Ed25519SecretKey,
+    pk_recovery: hogman_dag::Ed25519PublicKey,
+    ek_recovery: hogman_dag::HybridKemPublicKey,
     group_id: hogman_dag::GroupId,
     registry_url: url::Url,
     mock: std::sync::Arc<std::sync::Mutex<crate::ops::pobox_door::tests::MockState>>,
@@ -1683,6 +2134,7 @@ impl Drop for PoboxTuiFixture {
     fn drop(&mut self) {
         self._server.abort();
         let _ = std::fs::remove_dir_all(&self._owner_dir);
+        let _ = std::fs::remove_dir_all(&self._member_dir);
     }
 }
 
@@ -1703,16 +2155,22 @@ async fn setup_pobox_tui_fixture(tag: &str) -> PoboxTuiFixture {
     use crate::state::{ClientStore, LocalFileKeychain, PenClientRecord};
 
     let rnd: [u8; 8] = hogman_dag::crypto::random_bytes().expect("rng");
-    let owner_dir = std::env::temp_dir().join(format!("hm-vt100-pobox-{tag}-{}", hex::encode(rnd)));
+    let owner_dir = std::env::temp_dir().join(format!("hm-vt100-owner-{tag}-{}", hex::encode(rnd)));
+    let member_dir =
+        std::env::temp_dir().join(format!("hm-vt100-member-{tag}-{}", hex::encode(rnd)));
     std::fs::create_dir_all(&owner_dir).unwrap();
+    std::fs::create_dir_all(&member_dir).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&owner_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&member_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     let mut owner_store = ClientStore::open(owner_dir.clone()).unwrap();
     let owner_kc = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
+    let mut member_store = ClientStore::open(member_dir.clone()).unwrap();
+    let member_kc = LocalFileKeychain::open(member_dir.join("keys")).unwrap();
 
     let sk_owner = Ed25519SecretKey::generate().unwrap();
     let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
@@ -1783,7 +2241,7 @@ async fn setup_pobox_tui_fixture(tag: &str) -> PoboxTuiFixture {
             owner_key_alg: SigAlg::Ed25519,
             pk_recovery: rec_bundle.pk_recovery,
             recovery_key_alg: SigAlg::Ed25519,
-            ek_recovery: rec_bundle.ek_recovery,
+            ek_recovery: rec_bundle.ek_recovery.clone(),
             enc_dk_recovery: rec_bundle.enc_dk_recovery,
             initial_device_pubkey: sk_owner_dev.public_key(),
             initial_device_key_alg: SigAlg::Ed25519,
@@ -1810,8 +2268,9 @@ async fn setup_pobox_tui_fixture(tag: &str) -> PoboxTuiFixture {
 
     let mut auth_state = AuthorityState::from_genesis(genesis_entry.clone()).unwrap();
 
-    // Add an existing member device (`alice` / `alice-laptop`) so owner-lane device-add can be tested.
-    let sk_member = Ed25519SecretKey::generate().unwrap();
+    // Enroll non-owner member (`alice` / `alice-laptop`) using her real master seed.
+    let member_master_seed = load_or_init_master_seed(&member_kc).unwrap();
+    let sk_member = derive_pen_transport_key(&member_master_seed, &group_id);
     let member_kem = HybridKemKeyPair::generate().unwrap();
     let member_ek = member_kem.public_key().unwrap();
     let member_pop = sign_device_pop(&sk_member, &group_id, &member_ek).unwrap();
@@ -1856,38 +2315,56 @@ async fn setup_pobox_tui_fixture(tag: &str) -> PoboxTuiFixture {
     }));
     let (registry_url, server) = spawn_mock_registry(std::sync::Arc::clone(&mock)).await;
 
-    let mut rec = PenClientRecord::new_active(
-        group_id,
-        auth_state.genesis_hash(),
-        "farm".to_owned(),
-        "p.example.net".to_owned(),
-        sk_owner_dev.public_key(),
-        sk_owner.public_key(),
-        rec_bundle.pk_recovery,
-        1,
-        1,
-        1,
-        auth_state.head_seq(),
-        auth_state.head_hash(),
-        registry_url.clone(),
-        vec![url::Url::parse("https://relay.example").unwrap()],
-        Some(dir_snap),
-    );
-    rec.owner_signed_relay_urls = vec![url::Url::parse("https://relay.example").unwrap()];
-    rec.directory_seq = 1;
-    rec.record_verified_authority_head(&auth_state);
-    owner_store.upsert_pen(rec).unwrap();
+    let make_rec = |dev_pk: Ed25519PublicKey| {
+        let mut rec = PenClientRecord::new_active(
+            group_id,
+            auth_state.genesis_hash(),
+            "farm".to_owned(),
+            "p.example.net".to_owned(),
+            dev_pk,
+            sk_owner.public_key(),
+            rec_bundle.pk_recovery,
+            1,
+            1,
+            1,
+            auth_state.head_seq(),
+            auth_state.head_hash(),
+            registry_url.clone(),
+            vec![url::Url::parse("https://relay.example").unwrap()],
+            Some(dir_snap.clone()),
+        );
+        rec.owner_signed_relay_urls = vec![url::Url::parse("https://relay.example").unwrap()];
+        rec.directory_seq = 1;
+        rec.record_verified_authority_head(&auth_state);
+        rec
+    };
+
+    owner_store
+        .upsert_pen(make_rec(sk_owner_dev.public_key()))
+        .unwrap();
     owner_store.save_pen_authority_log(&auth_state).unwrap();
     store_owner_secret_key(&owner_kc, group_id, &sk_owner).unwrap();
     store_owner_kem_keypair(&owner_kc, group_id, &owner_kp).unwrap();
     store_pen_gmk(&owner_kc, group_id, &gmk).unwrap();
     store_device_hybrid_kem(&owner_kc, group_id, &owner_dev_kem).unwrap();
 
+    member_store
+        .upsert_pen(make_rec(sk_member.public_key()))
+        .unwrap();
+    member_store.save_pen_authority_log(&auth_state).unwrap();
+    store_pen_gmk(&member_kc, group_id, &gmk).unwrap();
+    store_device_hybrid_kem(&member_kc, group_id, &member_kem).unwrap();
+
     PoboxTuiFixture {
         _owner_dir: owner_dir.clone(),
         state_dir: owner_dir,
+        _member_dir: member_dir.clone(),
+        member_state_dir: member_dir,
         sk_member,
         owner_kp,
+        sk_recovery: rec_bundle.sk_recovery,
+        pk_recovery: rec_bundle.pk_recovery,
+        ek_recovery: rec_bundle.ek_recovery,
         group_id,
         registry_url,
         mock,
@@ -1925,87 +2402,29 @@ async fn submit_test_join_knock(
 }
 
 #[tokio::test]
-async fn vt100_pobox_open_approve_escalations_and_close_end_to_end() {
-    use super::commands::{execute_pending_confirmation, execute_slash_command};
+async fn vt100_pobox_owner_open_approve_escalations_and_close_e2e() {
     use super::pobox_door::{PoboxDoorController, parse_door_id_hex};
-    use super::state::load_tui_snapshot;
 
-    let fx = setup_pobox_tui_fixture("e2e").await;
-    let cfg = crate::config::HogmanConfig::default();
+    let fx = setup_pobox_tui_fixture("owner-e2e").await;
     let ctx = CommandContext {
-        state_dir: &fx.state_dir,
+        state_dir: fx.state_dir.clone(),
         using_default_state_dir: false,
         allow_insecure_http: true,
-        config: &cfg,
+        config: crate::config::HogmanConfig::default(),
     };
-    let snap =
-        load_tui_snapshot(&fx.state_dir, false, true, &cfg, Some("farm"), false, false).await;
+    let snap = load_tui_snapshot(&fx.state_dir, false, &ctx.config).await;
     let mut state = TuiState::new(Some("farm".to_owned()), snap);
     let mut door = PoboxDoorController::new(fx.state_dir.clone(), true)
         .with_poll_interval(Duration::from_millis(25));
 
-    // 1. `/open --for 10m --max-drops 10` opens a real PO Box door on the mock registry.
-    let open_cmd = parse_slash_command("/open --for 10m --max-drops 10").unwrap();
-    let outcome = execute_slash_command(&mut state, &ctx, open_cmd).await;
-    apply_outcome(&mut state, &ctx, &mut door, outcome)
-        .await
-        .unwrap();
-    let active_door = state.active_door.clone().expect("active PO Box door");
+    // 1. Open a multi-drop JoinPen door (max 10).
+    let active_door = door.open("farm", 600, 10).await.unwrap();
     assert!(active_door.door_code.starts_with("hgd1."));
+    assert_eq!(active_door.door_kind, DoorKind::JoinPen);
     let door_id = parse_door_id_hex(&active_door.window_id_hex).unwrap();
-    assert!(
-        fx.mock
-            .lock()
-            .unwrap()
-            .doors
-            .contains_key(&active_door.window_id_hex)
-    );
+    state.active_door = Some(active_door.clone());
 
-    // 2. Personal knock arrives -> live poller delivers DoorEvent::Updated; SAS MUST NEVER render.
-    let carol = submit_test_join_knock(
-        &fx.registry_url,
-        &active_door.door_code,
-        "carol",
-        "carol-phone",
-        false,
-    )
-    .await;
-
-    let mut delivered = false;
-    for _ in 0..80 {
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        drain_door_events_at(&mut state, &mut door, Instant::now());
-        if matches!(
-            state.pending_confirm,
-            Some(PendingConfirmation::DoorKnock {
-                from_live_door: true,
-                ..
-            })
-        ) {
-            delivered = true;
-            break;
-        }
-    }
-    assert!(
-        delivered,
-        "expected live poller to surface carol's door knock"
-    );
-
-    let rendered = buffer_text(&render_to_terminal(120, 30, &state, &Theme::amber()));
-    assert!(
-        rendered.contains(&carol.sas),
-        "expected 6-digit verification code displayed on approver screen:\n{rendered}"
-    );
-
-    // 3. Declining (`n`) skips cleanly (does not commit to Layer-0).
-    let outcome = execute_pending_confirmation(&mut state, &ctx, "n").await;
-    apply_outcome(&mut state, &ctx, &mut door, outcome)
-        .await
-        .unwrap();
-    assert_eq!(fx.mock.lock().unwrap().entries.len(), 2);
-    assert!(state.active_door.is_some());
-
-    // 4. Submit personal (`dave`), server (`bob`), and owner-handle collision (`owner`) knocks.
+    // 2. Submit personal (`dave`), server (`bob`), and owner-handle collision (`owner`) knocks.
     let dave = submit_test_join_knock(
         &fx.registry_url,
         &active_door.door_code,
@@ -2014,7 +2433,7 @@ async fn vt100_pobox_open_approve_escalations_and_close_end_to_end() {
         false,
     )
     .await;
-    let bob_srv = submit_test_join_knock(
+    let bob = submit_test_join_knock(
         &fx.registry_url,
         &active_door.door_code,
         "bob",
@@ -2031,109 +2450,115 @@ async fn vt100_pobox_open_approve_escalations_and_close_end_to_end() {
     )
     .await;
 
-    // 5. `/approve list` lists pending drops along with their 6-digit verification codes.
-    state.log_lines.clear();
-    let _ = execute_slash_command(&mut state, &ctx, SlashCommand::ApproveList).await;
-    let list_output: String = state
-        .log_lines
-        .iter()
-        .map(|l| l.text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(list_output.contains("dave / dave-laptop"));
-    assert!(list_output.contains("bob / bob-srv (SERVER"));
-    assert!(list_output.contains("[OWNER-HANDLE warning]"));
-    for sas in [&carol.sas, &dave.sas, &bob_srv.sas, &owner_col.sas] {
-        assert!(
-            list_output.contains(sas),
-            "expected SAS {sas} shown in /approve list:\n{list_output}"
-        );
-    }
+    // 3. Passive `execute_refresh_approvals(..., false)` discovers all 3 drops cleanly.
+    let rep = execute_refresh_approvals(ctx.clone(), "farm".to_owned(), false).await;
+    apply_action_report(&mut state, rep, Instant::now());
+    let pending = state.pending_requests_for_pen("farm");
+    assert_eq!(pending.len(), 3);
 
-    // 6. `/approve <wrong>` logs error and appends nothing.
-    let wrong_cmd = parse_slash_command("/approve 000-000").unwrap();
-    let _ = execute_slash_command(&mut state, &ctx, wrong_cmd).await;
-    assert_eq!(fx.mock.lock().unwrap().entries.len(), 2);
+    let find_join_knock_id = |target_handle: &str| -> String {
+        pending
+            .iter()
+            .find_map(|item| match item {
+                PendingRequestItem::JoinDrop {
+                    handle, knock_id, ..
+                } if handle == target_handle => Some(knock_id.clone()),
+                _ => None,
+            })
+            .expect("expected JoinDrop for handle")
+    };
+    let dave_knock_id = find_join_knock_id("dave");
+    let bob_knock_id = find_join_knock_id("bob");
+    let owner_col_knock_id = find_join_knock_id("owner");
+    assert_ne!(dave_knock_id, dave.device_pubkey.to_hex());
+    assert_ne!(bob_knock_id, bob.device_pubkey.to_hex());
+    assert_ne!(owner_col_knock_id, owner_col.device_pubkey.to_hex());
 
-    // 7. `/approve <dave-sas>` commits personal device immediately (door stays open, max_drops=10).
-    let dave_cmd = parse_slash_command(&format!("/approve {}", dave.sas)).unwrap();
-    let outcome = execute_slash_command(&mut state, &ctx, dave_cmd).await;
-    assert_eq!(outcome, CommandOutcome::RefreshSnapshot);
+    // 4. Approve personal (`dave`) via typed executor (immediately clears pending row on Ok!).
+    let dave_rep = execute_commit_join_approval(
+        ctx.clone(),
+        "farm".to_owned(),
+        active_door.window_id_hex.clone(),
+        dave_knock_id.clone(),
+        None,
+        false,
+    )
+    .await;
+    assert_eq!(
+        dave_rep.resolved_request,
+        Some((
+            "farm".to_owned(),
+            Some(active_door.window_id_hex.clone()),
+            dave_knock_id,
+        ))
+    );
+    assert_eq!(dave_rep.refresh_approvals_pen.as_deref(), Some("farm"));
+    let dave_out = apply_action_report(&mut state, dave_rep, Instant::now());
+    assert!(dave_out.bump_approvals_epoch);
+    assert_eq!(state.pending_requests_for_pen("farm").len(), 2);
     assert_eq!(fx.mock.lock().unwrap().entries.len(), 3);
+
+    // 5. Approve server (`bob`) with exact `SERVER` -> AddDevice(is_host=true) + IssueCertGrant.
+    let bob_rep = execute_commit_join_approval(
+        ctx.clone(),
+        "farm".to_owned(),
+        active_door.window_id_hex.clone(),
+        bob_knock_id,
+        Some("SERVER".to_owned()),
+        false,
+    )
+    .await;
+    apply_action_report(&mut state, bob_rep, Instant::now());
+    assert_eq!(fx.mock.lock().unwrap().entries.len(), 5);
     assert!(matches!(
-        &fx.mock.lock().unwrap().entries[2].1.body.op,
+        &fx.mock.lock().unwrap().entries[4].1.body.op,
+        hogman_dag::LogOp::IssueCertGrant(_)
+    ));
+
+    // 6. Approve owner-handle collision (`owner`) with `confirm_owner_handle = true` -> host forced OFF!
+    let col_rep = execute_commit_join_approval(
+        ctx.clone(),
+        "farm".to_owned(),
+        active_door.window_id_hex.clone(),
+        owner_col_knock_id,
+        None,
+        true,
+    )
+    .await;
+    apply_action_report(&mut state, col_rep, Instant::now());
+    assert_eq!(fx.mock.lock().unwrap().entries.len(), 6);
+    assert!(matches!(
+        &fx.mock.lock().unwrap().entries[5].1.body.op,
         hogman_dag::LogOp::AddDevice(op) if !op.is_host
     ));
-    assert!(state.active_door.is_some());
 
-    // 8. `/approve <bob-srv-sas>` MUST escalate to exact `SERVER` confirmation.
-    let bob_cmd = parse_slash_command(&format!("/approve {}", bob_srv.sas)).unwrap();
-    let _ = execute_slash_command(&mut state, &ctx, bob_cmd.clone()).await;
-    assert!(matches!(
-        state.pending_confirm,
-        Some(PendingConfirmation::PoboxEscalation {
-            required_token: "SERVER",
-            ..
-        })
-    ));
-    assert_eq!(fx.mock.lock().unwrap().entries.len(), 3);
-    // Lowercase "server" is rejected.
-    let _ = execute_pending_confirmation(&mut state, &ctx, "server").await;
-    assert_eq!(fx.mock.lock().unwrap().entries.len(), 3);
-    // Re-run and type exact "SERVER" -> commits AddDevice(is_host=true) + GrantCertAuthority.
-    let _ = execute_slash_command(&mut state, &ctx, bob_cmd).await;
-    let outcome = execute_pending_confirmation(&mut state, &ctx, "SERVER").await;
-    assert_eq!(outcome, CommandOutcome::RefreshSnapshot);
-    {
-        let guard = fx.mock.lock().unwrap();
-        assert_eq!(guard.entries.len(), 5, "expected AddDevice + CertGrant");
-        assert!(matches!(
-            &guard.entries[3].1.body.op,
-            hogman_dag::LogOp::AddDevice(op) if op.is_host
-        ));
-        assert!(matches!(
-            &guard.entries[4].1.body.op,
-            hogman_dag::LogOp::IssueCertGrant(_)
-        ));
-    }
-
-    // 9. `/approve <owner-collision-sas>` MUST escalate to exact `OWNER-HANDLE` and force host OFF.
-    let col_cmd = parse_slash_command(&format!("/approve {}", owner_col.sas)).unwrap();
-    let _ = execute_slash_command(&mut state, &ctx, col_cmd).await;
-    assert!(matches!(
-        state.pending_confirm,
-        Some(PendingConfirmation::PoboxEscalation {
-            required_token: "OWNER-HANDLE",
-            ..
-        })
-    ));
-    let outcome = execute_pending_confirmation(&mut state, &ctx, "OWNER-HANDLE").await;
-    assert_eq!(outcome, CommandOutcome::RefreshSnapshot);
-    {
-        let guard = fx.mock.lock().unwrap();
-        assert_eq!(
-            guard.entries.len(),
-            6,
-            "owner-handle collision must NOT mint CertGrant"
-        );
-        assert!(matches!(
-            &guard.entries[5].1.body.op,
-            hogman_dag::LogOp::AddDevice(op) if !op.is_host
-        ));
-    }
-
-    // 10. `/close` closes remote door, wipes local door secret, and clears active_door banner.
-    let close_cmd = parse_slash_command("/close").unwrap();
-    let outcome = execute_slash_command(&mut state, &ctx, close_cmd).await;
-    apply_outcome(&mut state, &ctx, &mut door, outcome)
-        .await
-        .unwrap();
-    assert!(state.active_door.is_none());
-    assert_eq!(
-        fx.mock.lock().unwrap().close_calls,
-        vec![active_door.window_id_hex.clone()]
+    // 7. `execute_kick_device` refuses kicking the active owner device cleanly!
+    let owner_pk_hex = state
+        .active_pen_view()
+        .unwrap()
+        .members
+        .iter()
+        .find(|m| m.is_this_device)
+        .expect("local owner device")
+        .device_pubkey_hex
+        .clone();
+    let self_kick_rep = execute_kick_device(
+        ctx.clone(),
+        "farm".to_owned(),
+        owner_pk_hex,
+        "@owner / owner-box".to_owned(),
+    )
+    .await;
+    assert!(
+        self_kick_rep
+            .logs
+            .iter()
+            .any(|(_, m)| m.contains("Cannot kick this active owner device"))
     );
-    assert!(fx.mock.lock().unwrap().doors.is_empty());
+
+    // 8. Close door wipes local door secret and closes remotely.
+    let msg = door.close(Some("farm"), None).await.unwrap();
+    assert!(msg.contains("Closed door"));
     let kc = crate::state::LocalFileKeychain::open(fx.state_dir.join("keys")).unwrap();
     assert!(
         crate::state::load_door_secret(&kc, &door_id)
@@ -2143,39 +2568,116 @@ async fn vt100_pobox_open_approve_escalations_and_close_end_to_end() {
 }
 
 #[tokio::test]
-async fn vt100_pobox_live_controller_resolve_knock_auto_closes_single_drop_door() {
-    use super::commands::{execute_pending_confirmation, execute_slash_command};
+async fn vt100_pobox_non_owner_add_own_device_and_owner_device_add_e2e() {
     use super::pobox_door::{PoboxDoorController, parse_door_id_hex};
-    use super::state::load_tui_snapshot;
 
-    let fx = setup_pobox_tui_fixture("live-single").await;
-    let cfg = crate::config::HogmanConfig::default();
-    let ctx = CommandContext {
-        state_dir: &fx.state_dir,
+    let fx = setup_pobox_tui_fixture("non-owner-e2e").await;
+    let member_ctx = CommandContext {
+        state_dir: fx.member_state_dir.clone(),
         using_default_state_dir: false,
         allow_insecure_http: true,
-        config: &cfg,
+        config: crate::config::HogmanConfig::default(),
     };
-    let snap =
-        load_tui_snapshot(&fx.state_dir, false, true, &cfg, Some("farm"), false, false).await;
-    let mut state = TuiState::new(Some("farm".to_owned()), snap);
-    let mut door = PoboxDoorController::new(fx.state_dir.clone(), true)
-        .with_poll_interval(Duration::from_millis(25));
+    let owner_ctx = CommandContext {
+        state_dir: fx.state_dir.clone(),
+        using_default_state_dir: false,
+        allow_insecure_http: true,
+        config: crate::config::HogmanConfig::default(),
+    };
 
-    // Explicitly request a single-drop door (`--max-drops 1`).
-    let outcome = execute_slash_command(
-        &mut state,
-        &ctx,
-        parse_slash_command("/open --max-drops 1").unwrap(),
+    // 1. Non-owner (`alice`) fails closed on max_drops > 1 and opens `AddOwnDevice` with max_drops = 1.
+    let mut mem_door = PoboxDoorController::new(fx.member_state_dir.clone(), true)
+        .with_poll_interval(Duration::from_millis(25));
+    assert!(mem_door.open("farm", 3600, 10).await.is_err());
+    let opened = mem_door.open("farm", 3600, 1).await.unwrap();
+    assert_eq!(opened.door_kind, DoorKind::AddOwnDevice);
+    assert_eq!(opened.max_knocks, 1);
+    let door_id = parse_door_id_hex(&opened.window_id_hex).unwrap();
+
+    // 2. Alice's new phone knocks on her AddOwnDevice door (with a spoofed handle that MUST be ignored!).
+    let phone = submit_test_join_knock(
+        &fx.registry_url,
+        &opened.door_code,
+        "spoofed-handle",
+        "alice-phone",
+        false,
     )
     .await;
-    apply_outcome(&mut state, &ctx, &mut door, outcome)
-        .await
-        .unwrap();
-    let active = state.active_door.clone().expect("active single-drop door");
+
+    // 3. Passive inspection surfaces `PendingRequestItem::AddOwnDrop`.
+    let mem_inspect = execute_refresh_approvals(member_ctx.clone(), "farm".to_owned(), false).await;
+    let (_, mem_approvals) = mem_inspect.updated_approvals.expect("approvals");
+    let phone_knock_id = match mem_approvals.items.as_slice() {
+        [
+            PendingRequestItem::AddOwnDrop {
+                knock_id,
+                device_name,
+                ..
+            },
+        ] if device_name == "alice-phone" => knock_id.clone(),
+        other => panic!("expected AddOwnDrop for alice-phone, got {other:?}"),
+    };
+    assert_ne!(phone_knock_id, phone.device_pubkey.to_hex());
+
+    // 4. Alice forwards SAS-verified AddOwnDevice to pen owner -> closes door & sends owner envelope!
+    let fwd_rep = execute_commit_add_own_forward(
+        member_ctx,
+        "farm".to_owned(),
+        opened.window_id_hex.clone(),
+        phone_knock_id,
+    )
+    .await;
+    assert!(fwd_rep.close_live_door_id.is_some());
+    let mem_kc = crate::state::LocalFileKeychain::open(fx.member_state_dir.join("keys")).unwrap();
+    assert!(
+        crate::state::load_door_secret(&mem_kc, &door_id)
+            .unwrap()
+            .is_none()
+    );
+
+    // 5. Owner passively inspects pending approvals -> sees `OwnerDeviceAdd` with authoritative handle `alice`!
+    let owner_inspect =
+        execute_refresh_approvals(owner_ctx.clone(), "farm".to_owned(), false).await;
+    let (_, owner_approvals) = owner_inspect.updated_approvals.expect("owner approvals");
+    let msg_id_hex = match owner_approvals.items.as_slice() {
+        [
+            PendingRequestItem::OwnerDeviceAdd {
+                msg_id_hex,
+                authoritative_handle,
+                new_device_name,
+                ..
+            },
+        ] => {
+            assert_eq!(authoritative_handle, "alice");
+            assert_eq!(new_device_name, "alice-phone");
+            msg_id_hex.clone()
+        }
+        other => panic!("expected OwnerDeviceAdd, got {other:?}"),
+    };
+
+    // 6. Owner approves `OwnerDeviceAdd` -> commits Layer-0 AddDevice & acks owner envelope!
+    let appr_rep = execute_commit_owner_device_add(owner_ctx, "farm".to_owned(), msg_id_hex).await;
+    assert!(
+        appr_rep
+            .logs
+            .iter()
+            .any(|(lvl, m)| *lvl == LogLevel::Ok && m.contains("alice-phone"))
+    );
+    assert_eq!(fx.mock.lock().unwrap().entries.len(), 3);
+    assert_eq!(fx.mock.lock().unwrap().acked_owner_ids.len(), 1);
+}
+
+#[tokio::test]
+async fn vt100_pobox_live_controller_resolve_knock_auto_closes_single_drop_door() {
+    use super::pobox_door::{PoboxDoorController, parse_door_id_hex};
+
+    let fx = setup_pobox_tui_fixture("live-single").await;
+    let mut door = PoboxDoorController::new(fx.state_dir.clone(), true)
+        .with_poll_interval(Duration::from_millis(25));
+    let active = door.open("farm", 3600, 1).await.unwrap();
     let door_id = parse_door_id_hex(&active.window_id_hex).unwrap();
 
-    let _erin = submit_test_join_knock(
+    let erin = submit_test_join_knock(
         &fx.registry_url,
         &active.door_code,
         "erin",
@@ -2183,35 +2685,58 @@ async fn vt100_pobox_live_controller_resolve_knock_auto_closes_single_drop_door(
         false,
     )
     .await;
+
+    let mut state = TuiState::new(
+        Some("farm".to_owned()),
+        load_tui_snapshot(
+            &fx.state_dir,
+            false,
+            &crate::config::HogmanConfig::default(),
+        )
+        .await,
+    );
+    state.active_door = Some(active.clone());
+
+    let mut arrived = false;
     for _ in 0..80 {
         tokio::time::sleep(Duration::from_millis(25)).await;
         drain_door_events_at(&mut state, &mut door, Instant::now());
-        if state.pending_confirm.is_some() {
+        if !state.queued_door_knocks.is_empty() {
+            arrived = true;
             break;
         }
     }
-    assert!(matches!(
-        state.pending_confirm,
-        Some(PendingConfirmation::DoorKnock {
-            from_live_door: true,
-            ..
-        })
-    ));
+    assert!(arrived, "expected live poller to deliver erin's knock");
+    let erin_knock_id = state.queued_door_knocks[0].knock_id.clone();
+    assert_ne!(erin_knock_id, erin.device_pubkey.to_hex());
 
-    let outcome = execute_pending_confirmation(&mut state, &ctx, "y").await;
-    apply_outcome(&mut state, &ctx, &mut door, outcome)
+    fx.mock.lock().unwrap().event_log.clear();
+    let res = door
+        .resolve_knock(DoorKnockDecision::Approve {
+            door_id_hex: active.window_id_hex.clone(),
+            knock_id: erin_knock_id,
+            confirm_server: None,
+            confirm_owner_handle: false,
+        })
         .await
         .unwrap();
-
-    assert_eq!(fx.mock.lock().unwrap().entries.len(), 3);
-    assert!(
-        state.active_door.is_none(),
-        "max_drops=1 door must auto-close"
-    );
-    assert_eq!(
-        fx.mock.lock().unwrap().close_calls,
-        vec![active.window_id_hex]
-    );
+    assert!(matches!(
+        res,
+        DoorKnockResolution::ApprovedJoin {
+            door_closed: true,
+            ..
+        }
+    ));
+    {
+        let st = fx.mock.lock().unwrap();
+        assert_eq!(st.entries.len(), 3);
+        assert_eq!(st.close_calls, vec![active.window_id_hex.clone()]);
+        assert!(
+            !st.event_log.contains(&"ack_door_drops"),
+            "single-use live approval must close directly without /drops/ack: {:?}",
+            st.event_log
+        );
+    }
     let kc = crate::state::LocalFileKeychain::open(fx.state_dir.join("keys")).unwrap();
     assert!(
         crate::state::load_door_secret(&kc, &door_id)
@@ -2221,223 +2746,3126 @@ async fn vt100_pobox_live_controller_resolve_knock_auto_closes_single_drop_door(
 }
 
 #[tokio::test]
-async fn vt100_pobox_owner_device_add_interactive_approval() {
-    use hogman_dag::pobox::{
-        DeviceAddBody, KnockPayload, MailBody, MailScope, POBOX_ID_LEN, POBOX_VERSION,
-        SignedMailPayload, seal_owner_mail,
-    };
-    use hogman_dag::{
-        Ed25519SecretKey, Ed25519Signature, HybridKemKeyPair, SigAlg, compute_owner_ek_hash,
-        sign_device_pop,
-    };
+async fn i152_single_use_door_close_is_terminal_under_aggressive_1ms_poller() {
+    // Regression test for I-152: with an aggressive 1ms poller cadence repeated across multiple
+    // single-use doors, `resolve_knock` MUST serialize against the poller and make `close_door`
+    // strictly terminal so no trailing `ack_door_drops` ever fires after `close_door`.
+    let fx = setup_pobox_tui_fixture("i152-aggressive").await;
+    let mut door = super::PoboxDoorController::new(fx.state_dir.clone(), true)
+        .with_poll_interval(Duration::from_millis(1));
 
-    use super::commands::{execute_pending_confirmation, execute_slash_command};
-    use super::state::load_tui_snapshot;
+    for round in 0..8 {
+        let handle = format!("peer{round}");
+        let dev = format!("pad-{round}");
+        let active = door.open("farm", 3600, 1).await.unwrap();
+        let _knocked =
+            submit_test_join_knock(&fx.registry_url, &active.door_code, &handle, &dev, false).await;
 
-    let fx = setup_pobox_tui_fixture("owner-dev-add").await;
-    let now = crate::ops::unix_now_secs();
-    let owner_ek = fx.owner_kp.public_key().unwrap();
-    let owner_ek_hash = compute_owner_ek_hash(&owner_ek).unwrap();
+        let mut state = TuiState::new(
+            Some("farm".to_owned()),
+            load_tui_snapshot(
+                &fx.state_dir,
+                false,
+                &crate::config::HogmanConfig::default(),
+            )
+            .await,
+        );
+        state.active_door = Some(active.clone());
 
-    let new_dev_sk = Ed25519SecretKey::generate().unwrap();
-    let new_dev_kp = HybridKemKeyPair::generate().unwrap();
-    let new_dev_ek = new_dev_kp.public_key().unwrap();
-    let mut knock = KnockPayload {
-        version: POBOX_VERSION,
-        door_id: [0x22; POBOX_ID_LEN],
-        group_id: fx.group_id,
-        opener_pubkey: fx.sk_member.public_key(),
-        pk_device: new_dev_sk.public_key(),
-        device_key_alg: SigAlg::Ed25519,
-        ek_device: new_dev_ek.clone(),
-        device_pop: sign_device_pop(&new_dev_sk, &fx.group_id, &new_dev_ek).unwrap(),
-        handle: "spoofed-handle".to_owned(),
-        device_name: "alice-phone".to_owned(),
-        wants_host: false,
-        sent_at_unix: now,
-        sig: Ed25519Signature([0u8; 64]),
-    };
-    knock.sign(&new_dev_sk).unwrap();
-    let msg_id = [0xb2; POBOX_ID_LEN];
-    let mut mail = SignedMailPayload {
-        version: POBOX_VERSION,
-        group_id: fx.group_id,
-        msg_id,
-        sent_at_unix: now,
-        sender_pubkey: fx.sk_member.public_key(),
-        scope: MailScope::Owner { owner_epoch: 1 },
-        body: MailBody::DeviceAddRequest(Box::new(DeviceAddBody {
-            knock_payload: knock,
-        })),
-        sig: Ed25519Signature([0u8; 64]),
-    };
-    mail.sign(&fx.sk_member).unwrap();
-    let env = seal_owner_mail(&owner_ek, &owner_ek_hash, &mail).unwrap();
-    fx.mock.lock().unwrap().owner_envelopes.push(env);
+        let mut arrived = false;
+        for _ in 0..200 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            drain_door_events_at(&mut state, &mut door, Instant::now());
+            if !state.queued_door_knocks.is_empty() {
+                arrived = true;
+                break;
+            }
+        }
+        assert!(
+            arrived,
+            "round {round}: expected live poller to deliver knock"
+        );
+        let knock_id = state.queued_door_knocks[0].knock_id.clone();
 
-    let cfg = crate::config::HogmanConfig::default();
-    let ctx = CommandContext {
-        state_dir: &fx.state_dir,
-        using_default_state_dir: false,
-        allow_insecure_http: true,
-        config: &cfg,
-    };
-    let snap =
-        load_tui_snapshot(&fx.state_dir, false, true, &cfg, Some("farm"), false, false).await;
-    let mut state = TuiState::new(Some("farm".to_owned()), snap);
+        // Let the 1ms poller spin several ticks before resolving to maximize race pressure.
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        fx.mock.lock().unwrap().event_log.clear();
 
-    // `/approve list` shows authoritative handle `alice`, never `spoofed-handle`.
-    let _ = execute_slash_command(&mut state, &ctx, SlashCommand::ApproveList).await;
-    let joined: String = state
-        .log_lines
-        .iter()
-        .map(|l| l.text.as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(joined.contains("[DeviceAdd] alice / alice-phone"));
-    assert!(!joined.contains("spoofed-handle"));
+        let res = door
+            .resolve_knock(DoorKnockDecision::Approve {
+                door_id_hex: active.window_id_hex.clone(),
+                knock_id,
+                confirm_server: None,
+                confirm_owner_handle: false,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            res,
+            DoorKnockResolution::ApprovedJoin {
+                door_closed: true,
+                ..
+            }
+        ));
 
-    // `/approve` installs OwnerDeviceAdd confirmation; declining leaves Layer-0 untouched.
-    let _ = execute_slash_command(&mut state, &ctx, SlashCommand::ApproveInteractive).await;
-    assert!(matches!(
-        state.pending_confirm,
-        Some(PendingConfirmation::OwnerDeviceAdd {
-            ref authoritative_handle,
-            ..
-        }) if authoritative_handle == "alice"
-    ));
-    let _ = execute_pending_confirmation(&mut state, &ctx, "n").await;
-    assert_eq!(fx.mock.lock().unwrap().entries.len(), 2);
-    assert!(fx.mock.lock().unwrap().acked_owner_ids.is_empty());
-
-    // Re-running `/approve` and typing `yes` commits AddDevice + directory + acks owner lane.
-    let _ = execute_slash_command(&mut state, &ctx, SlashCommand::ApproveInteractive).await;
-    let outcome = execute_pending_confirmation(&mut state, &ctx, "yes").await;
-    assert_eq!(outcome, CommandOutcome::RefreshSnapshot);
-    assert_eq!(fx.mock.lock().unwrap().entries.len(), 3);
-    assert_eq!(fx.mock.lock().unwrap().acked_owner_ids, vec![msg_id]);
+        // Yield briefly after resolution to confirm no lingering poller task fires a trailing ack.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let st = fx.mock.lock().unwrap();
+        assert!(
+            !st.event_log.contains(&"ack_door_drops"),
+            "round {round}: I-152 regression — trailing ack_door_drops after close_door: {:?}",
+            st.event_log
+        );
+        assert!(
+            st.event_log.contains(&"close_door"),
+            "round {round}: expected close_door in event_log: {:?}",
+            st.event_log
+        );
+    }
 }
 
 #[tokio::test]
-async fn vt100_surfaces_shell_opened_door_banner_and_closes_via_slash_close() {
-    use super::commands::execute_slash_command;
-    use super::pobox_door::PoboxDoorController;
-    use super::state::load_tui_snapshot;
+async fn vt100_pobox_dm_and_shout_executors_surface_results_and_sync_inbox() {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
 
-    let fx = setup_pobox_tui_fixture("persisted-banner").await;
-    // Simulate `hogman open` run in a separate shell before `hogman vt100` starts.
-    let mut store = crate::state::ClientStore::open(fx.state_dir.clone()).unwrap();
-    let kc = crate::state::LocalFileKeychain::open(fx.state_dir.join("keys")).unwrap();
-    let opened = crate::ops::pobox_door::open_pobox_door(&mut store, &kc, "farm", 3_600, 10, true)
-        .await
-        .unwrap();
+    use axum::Router;
+    use axum::body::Bytes;
+    use axum::extract::{Path as AxumPath, Query};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::routing::{get, post};
+    use ciborium::Value;
+    use hogman_dag::cbor::{
+        CborMapBuilder, CborMapReader, cbor_bytes, cbor_u64, decode_canonical_value_int_keys,
+        encode_canonical_value_int_keys, expect_array, expect_bytes, expect_fixed_bytes,
+    };
+    use hogman_dag::pobox::{DirectEnvelope, POBOX_ID_LEN};
+    use hogman_dag::{CanonicalCbor, EntryHash};
+    use tokio::net::TcpListener;
 
-    let cfg = crate::config::HogmanConfig::default();
-    let ctx = CommandContext {
-        state_dir: &fx.state_dir,
+    let fx = setup_pobox_tui_fixture("msg-shout").await;
+
+    type DirectQueueEntry = ([u8; POBOX_ID_LEN], Vec<u8>);
+
+    #[derive(Default)]
+    struct MsgMock {
+        shouts: Vec<(u64, Vec<u8>)>,
+        direct_queues: HashMap<String, Vec<DirectQueueEntry>>,
+        reject_next_direct: bool,
+    }
+    #[derive(serde::Deserialize)]
+    struct ShoutsQuery {
+        after_seq: Option<u64>,
+    }
+
+    let msg_mock = Arc::new(Mutex::new(MsgMock::default()));
+    let base_mock = Arc::clone(&fx.mock);
+    let cbor_resp = |status: StatusCode, body: Vec<u8>| {
+        (
+            status,
+            [(axum::http::header::CONTENT_TYPE, "application/cbor")],
+            body,
+        )
+            .into_response()
+    };
+
+    let app = Router::new()
+        .route(
+            "/v2/pens/{gid}/entries",
+            get({
+                let st = Arc::clone(&base_mock);
+                move |AxumPath(gid): AxumPath<String>| {
+                    let st = Arc::clone(&st);
+                    async move {
+                        let guard = st.lock().unwrap();
+                        let mut head_seq = 0u64;
+                        let mut head_hash = EntryHash::ZERO;
+                        let mut entries_json = Vec::new();
+                        for (seq, entry) in &guard.entries {
+                            let hash = entry.verify_signatures_strict().unwrap();
+                            head_seq = *seq;
+                            head_hash = hash;
+                            entries_json.push(serde_json::json!({
+                                "seq": seq,
+                                "owner_epoch": entry.body.owner_epoch,
+                                "entry_hash": hash.to_hex(),
+                                "is_spine": entry.body.op.is_spine_op(),
+                                "entry_cbor_hex": hex::encode(entry.to_canonical_cbor().unwrap()),
+                            }));
+                        }
+                        axum::Json(serde_json::json!({
+                            "group_id": gid,
+                            "head_seq": head_seq,
+                            "head_hash": head_hash.to_hex(),
+                            "owner_epoch": 1,
+                            "recovery_epoch": 1,
+                            "gmk_epoch": 1,
+                            "frozen": false,
+                            "pinned_relay_url": "https://relay.example",
+                            "allowed_relay_urls": ["https://relay.example"],
+                            "has_more": false,
+                            "entries": entries_json,
+                        }))
+                        .into_response()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v2/pens/{gid}/directory",
+            get({
+                let st = Arc::clone(&base_mock);
+                move || {
+                    let st = Arc::clone(&st);
+                    async move {
+                        match st.lock().unwrap().directory_cbor.clone() {
+                            Some(cbor) => cbor_resp(StatusCode::OK, cbor),
+                            None => StatusCode::NOT_FOUND.into_response(),
+                        }
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v2/pens/{gid}/pobox/shouts",
+            post({
+                let st = Arc::clone(&msg_mock);
+                move |AxumPath(_gid): AxumPath<String>, body: Bytes| {
+                    let st = Arc::clone(&st);
+                    async move {
+                        let mut guard = st.lock().unwrap();
+                        let seq = (guard.shouts.len() as u64) + 1;
+                        guard.shouts.push((seq, body.to_vec()));
+                        let mut map = CborMapBuilder::new();
+                        map.insert(1, cbor_u64(seq));
+                        cbor_resp(
+                            StatusCode::CREATED,
+                            encode_canonical_value_int_keys(&map.build()).unwrap(),
+                        )
+                    }
+                }
+            })
+            .get({
+                let st = Arc::clone(&msg_mock);
+                move |AxumPath(_gid): AxumPath<String>, Query(q): Query<ShoutsQuery>| {
+                    let st = Arc::clone(&st);
+                    async move {
+                        let after = q.after_seq.unwrap_or(0);
+                        let guard = st.lock().unwrap();
+                        let rows: Vec<Value> = guard
+                            .shouts
+                            .iter()
+                            .filter(|(seq, _)| *seq > after)
+                            .map(|(seq, raw)| {
+                                Value::Array(vec![cbor_u64(*seq), Value::Bytes(raw.clone())])
+                            })
+                            .collect();
+                        let mut map = CborMapBuilder::new();
+                        map.insert(1, Value::Array(rows));
+                        cbor_resp(
+                            StatusCode::OK,
+                            encode_canonical_value_int_keys(&map.build()).unwrap(),
+                        )
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v2/pens/{gid}/pobox/direct",
+            post({
+                let st = Arc::clone(&msg_mock);
+                move |AxumPath(_gid): AxumPath<String>, body: Bytes| {
+                    let st = Arc::clone(&st);
+                    async move {
+                        let val = decode_canonical_value_int_keys(&body).unwrap();
+                        let mut r = CborMapReader::new(&val).unwrap();
+                        let arr = expect_array(r.take_required(1).unwrap()).unwrap();
+                        r.finish().unwrap();
+                        let mut guard = st.lock().unwrap();
+                        let mut accepted = Vec::new();
+                        let mut rejected = Vec::new();
+                        for item in arr {
+                            let raw = expect_bytes(item).unwrap().to_vec();
+                            let env = DirectEnvelope::from_canonical_cbor(&raw).unwrap();
+                            if guard.reject_next_direct {
+                                guard.reject_next_direct = false;
+                                let mut rej = CborMapBuilder::new();
+                                rej.insert(1, cbor_bytes(env.recipient_device_pubkey.as_bytes()))
+                                    .insert(2, cbor_bytes(env.msg_id.as_slice()))
+                                    .insert(3, Value::Text("mailbox full".to_owned()));
+                                rejected.push(rej.build());
+                            } else {
+                                guard
+                                    .direct_queues
+                                    .entry(env.recipient_device_pubkey.to_hex())
+                                    .or_default()
+                                    .push((env.msg_id, raw));
+                                accepted.push(cbor_bytes(env.msg_id.as_slice()));
+                            }
+                        }
+                        let mut resp_map = CborMapBuilder::new();
+                        resp_map
+                            .insert(1, Value::Array(accepted))
+                            .insert(2, Value::Array(rejected));
+                        cbor_resp(
+                            StatusCode::OK,
+                            encode_canonical_value_int_keys(&resp_map.build()).unwrap(),
+                        )
+                    }
+                }
+            })
+            .get({
+                let st = Arc::clone(&msg_mock);
+                move |AxumPath(_gid): AxumPath<String>, headers: axum::http::HeaderMap| {
+                    let st = Arc::clone(&st);
+                    async move {
+                        let pk_hex = headers
+                            .get(crate::registry_client::HEADER_PUBKEY)
+                            .unwrap()
+                            .to_str()
+                            .unwrap()
+                            .to_owned();
+                        let guard = st.lock().unwrap();
+                        let items: Vec<Value> = guard
+                            .direct_queues
+                            .get(&pk_hex)
+                            .map(|q| q.iter().map(|(_, raw)| Value::Bytes(raw.clone())).collect())
+                            .unwrap_or_default();
+                        let mut map = CborMapBuilder::new();
+                        map.insert(1, Value::Array(items));
+                        cbor_resp(
+                            StatusCode::OK,
+                            encode_canonical_value_int_keys(&map.build()).unwrap(),
+                        )
+                    }
+                }
+            }),
+        )
+        .route(
+            "/v2/pens/{gid}/pobox/direct/ack",
+            post({
+                let st = Arc::clone(&msg_mock);
+                move |AxumPath(_gid): AxumPath<String>,
+                      headers: axum::http::HeaderMap,
+                      body: Bytes| {
+                    let st = Arc::clone(&st);
+                    async move {
+                        let pk_hex = headers
+                            .get(crate::registry_client::HEADER_PUBKEY)
+                            .unwrap()
+                            .to_str()
+                            .unwrap()
+                            .to_owned();
+                        let val = decode_canonical_value_int_keys(&body).unwrap();
+                        let mut r = CborMapReader::new(&val).unwrap();
+                        let arr = expect_array(r.take_required(1).unwrap()).unwrap();
+                        r.finish().unwrap();
+                        let ids: Vec<[u8; POBOX_ID_LEN]> = arr
+                            .iter()
+                            .map(|item| expect_fixed_bytes::<POBOX_ID_LEN>(item).unwrap())
+                            .collect();
+                        let mut guard = st.lock().unwrap();
+                        let mut acked = 0u64;
+                        if let Some(q) = guard.direct_queues.get_mut(&pk_hex) {
+                            let before = q.len();
+                            q.retain(|(id, _)| !ids.contains(id));
+                            acked = (before - q.len()) as u64;
+                        }
+                        let mut map = CborMapBuilder::new();
+                        map.insert(1, cbor_u64(acked));
+                        cbor_resp(
+                            StatusCode::OK,
+                            encode_canonical_value_int_keys(&map.build()).unwrap(),
+                        )
+                    }
+                }
+            }),
+        );
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let msg_url = url::Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
+    let msg_server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // Point both owner and member ClientStore records at our messaging-capable mock server.
+    for dir in [&fx.state_dir, &fx.member_state_dir] {
+        let mut store = crate::state::ClientStore::open(dir.clone()).unwrap();
+        let mut rec = store.get_pen(&fx.group_id).unwrap().clone();
+        rec.registry_url = msg_url.clone();
+        store.upsert_pen(rec).unwrap();
+    }
+
+    let owner_ctx = CommandContext {
+        state_dir: fx.state_dir.clone(),
         using_default_state_dir: false,
         allow_insecure_http: true,
-        config: &cfg,
+        config: crate::config::HogmanConfig::default(),
     };
-    let snap =
-        load_tui_snapshot(&fx.state_dir, false, true, &cfg, Some("farm"), false, false).await;
-    assert!(snap.open_doors_by_pen.contains_key("farm"));
+    let member_ctx = CommandContext {
+        state_dir: fx.member_state_dir.clone(),
+        using_default_state_dir: false,
+        allow_insecure_http: true,
+        config: crate::config::HogmanConfig::default(),
+    };
 
-    let mut state = TuiState::new(Some("farm".to_owned()), snap);
-    assert!(state.active_door.is_none());
-    let rendered = buffer_text(&render_to_terminal(120, 30, &state, &Theme::amber()));
+    // 1. Owner posts pinned shout -> succeeds and syncs straight into local `inbox.json`.
+    let shout_rep = execute_send_shout(
+        owner_ctx.clone(),
+        "farm".to_owned(),
+        "Welcome to the farm!".to_owned(),
+        true,
+    )
+    .await;
     assert!(
-        rendered.contains("[DOOR OPEN"),
-        "missing [DOOR OPEN] badge/banner for shell-opened door:\n{rendered}"
-    );
-    assert!(
-        rendered.contains("Pen 'farm' open") && rendered.contains("/close to stop"),
-        "missing persisted open-door banner guidance:\n{rendered}"
+        shout_rep
+            .logs
+            .iter()
+            .any(|(lvl, m)| *lvl == LogLevel::Ok && m.contains("pinned shout")),
+        "expected pinned shout Ok log: {:?}",
+        shout_rep.logs
     );
 
-    // `/close` closes the shell-opened door cleanly and removes the `[DOOR OPEN]` banner.
-    let mut door = PoboxDoorController::new(fx.state_dir.clone(), true);
-    let outcome =
-        execute_slash_command(&mut state, &ctx, parse_slash_command("/close").unwrap()).await;
-    apply_outcome(&mut state, &ctx, &mut door, outcome)
-        .await
-        .unwrap();
-    assert!(!state.snapshot.open_doors_by_pen.contains_key("farm"));
-    assert!(fx.mock.lock().unwrap().doors.is_empty());
+    let snap_after_shout = load_tui_snapshot(&fx.state_dir, false, &owner_ctx.config).await;
+    let msgs = &snap_after_shout.dashboard.pens[0].inbox_messages;
     assert!(
-        crate::state::load_door_secret(&kc, &opened.door_id)
-            .unwrap()
-            .is_none()
+        msgs.iter()
+            .any(|m| m.pinned && m.body_text == "Welcome to the farm!"),
+        "single-pass snapshot must read pinned shout from local inbox.json: {msgs:?}"
     );
-    let after = buffer_text(&render_to_terminal(120, 30, &state, &Theme::amber()));
+
+    // 2. Non-owner attempting pinned shout fails closed!
+    let bad_pin = execute_send_shout(
+        member_ctx.clone(),
+        "farm".to_owned(),
+        "Unauthorized pin".to_owned(),
+        true,
+    )
+    .await;
     assert!(
-        !after.contains("[DOOR OPEN"),
-        "expected [DOOR OPEN] gone after /close:\n{after}"
+        bad_pin
+            .logs
+            .iter()
+            .any(|(lvl, m)| *lvl == LogLevel::Error && m.contains("owner signing key"))
+    );
+
+    // 3. Owner sends DM to `@alice` -> surfaces accepted count cleanly, and member inbox sync reads it!
+    let dm_rep = execute_send_dm(
+        owner_ctx.clone(),
+        "farm".to_owned(),
+        "@alice".to_owned(),
+        "Direct hello!".to_owned(),
+    )
+    .await;
+    assert!(
+        dm_rep
+            .logs
+            .iter()
+            .any(|(lvl, m)| *lvl == LogLevel::Ok && m.contains("1/1 device(s) accepted")),
+        "expected DM accepted count: {:?}",
+        dm_rep.logs
+    );
+    assert!(dm_rep.refresh_snapshot);
+    let owner_snap_after_dm = load_tui_snapshot(&fx.state_dir, false, &owner_ctx.config).await;
+    assert!(
+        owner_snap_after_dm
+            .sent_dms_by_pen
+            .get("farm")
+            .is_some_and(|list| list
+                .iter()
+                .any(|e| e.recipient == "alice" && e.body_text == "Direct hello!")),
+        "owner snapshot should include persisted local sent DM echo: {:?}",
+        owner_snap_after_dm.sent_dms_by_pen
+    );
+    let _ = super::commands::execute_sync_inbox(member_ctx.clone(), "farm".to_owned()).await;
+    let member_snap = load_tui_snapshot(&fx.member_state_dir, false, &member_ctx.config).await;
+    assert!(
+        member_snap.dashboard.pens[0]
+            .inbox_messages
+            .iter()
+            .any(|m| m.body_text == "Direct hello!" && m.sender_handle == "owner"),
+        "member snapshot should include synced DM: {:?}",
+        member_snap.dashboard.pens[0].inbox_messages
+    );
+
+    // 4. Partial/rejected DM delivery surfaces explicit Warn + rejected device reason!
+    msg_mock.lock().unwrap().reject_next_direct = true;
+    let rej_rep = execute_send_dm(
+        owner_ctx,
+        "farm".to_owned(),
+        "@alice".to_owned(),
+        "Will be rejected".to_owned(),
+    )
+    .await;
+    assert!(
+        rej_rep
+            .logs
+            .iter()
+            .any(|(lvl, m)| *lvl == LogLevel::Warn && m.contains("mailbox full")),
+        "expected rejected DM reason surfaced in logs: {:?}",
+        rej_rep.logs
+    );
+    assert!(rej_rep.focus_activity_tab);
+
+    msg_server.abort();
+    let _ = (&fx.sk_member, &fx.owner_kp, fx.group_id);
+}
+
+// ---------------------------------------------------------------------------
+// 15. Red-Team Audit P1 & P2 Regression Tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn p1_1_approvals_remove_resolved_on_ok_keep_on_err_and_discard_stale_epoch() {
+    let now = Instant::now();
+    let mut state = sample_populated_state();
+    let door_hex = "01".repeat(16);
+    let knock = sample_knock("k-live", "123-456", false);
+    state.active_door = Some(sample_door_view(vec![knock.clone()]));
+    state.queued_door_knocks.push_back(knock);
+    state.apply_pen_pending_approvals(
+        "homepen".to_owned(),
+        PenPendingApprovals {
+            items: vec![
+                PendingRequestItem::JoinDrop {
+                    door_id_hex: "02".repeat(16),
+                    knock_id: "k-nonlive".to_owned(),
+                    handle: "eve".to_owned(),
+                    device_name: "eve-box".to_owned(),
+                    fingerprint: "EEEE-1111-2222-3333".to_owned(),
+                    wants_host: false,
+                    sas_code: "222-333".to_owned(),
+                    is_owner_handle_collision: false,
+                    from_live_door: false,
+                },
+                PendingRequestItem::OwnerDeviceAdd {
+                    msg_id_hex: "03".repeat(16),
+                    authoritative_handle: "bob".to_owned(),
+                    requester_device_name: "nas-box".to_owned(),
+                    new_device_name: "bob-phone".to_owned(),
+                    fingerprint: "BBBB-4444-5555-6666".to_owned(),
+                },
+            ],
+            invalid_owner_requests: 0,
+            last_checked_unix: 100,
+        },
+    );
+    assert_eq!(state.pending_requests_for_pen("homepen").len(), 3);
+
+    // 1. LiveKnockResolved(Err) MUST keep the live knock visible and retryable!
+    let err_out = apply_bg_task_result(
+        &mut state,
+        BgTaskResult::LiveKnockResolved {
+            pen_slug: "homepen".to_owned(),
+            door_id_hex: door_hex.clone(),
+            knock_id: "k-live".to_owned(),
+            result: Err(anyhow::anyhow!("transient network timeout")),
+        },
+        now,
+    );
+    assert!(err_out.trigger_snapshot);
+    assert!(!err_out.bump_approvals_epoch);
+    assert_eq!(state.queued_door_knocks.len(), 1);
+    assert_eq!(state.pending_requests_for_pen("homepen").len(), 3);
+
+    // 2. Non-live ActionReport with `resolved_request` immediately removes row and bumps epoch.
+    let act_out = apply_action_report(
+        &mut state,
+        ActionReport {
+            logs: vec![(LogLevel::Ok, "Approved @eve".to_owned())],
+            refresh_snapshot: true,
+            resolved_request: Some((
+                "homepen".to_owned(),
+                Some("02".repeat(16)),
+                "k-nonlive".to_owned(),
+            )),
+            refresh_approvals_pen: Some("homepen".to_owned()),
+            ..ActionReport::default()
+        },
+        now,
+    );
+    assert_eq!(
+        act_out,
+        BgApplyOutcome {
+            trigger_snapshot: true,
+            bump_approvals_epoch: true,
+            refresh_approvals_pen: Some("homepen".to_owned()),
+        }
+    );
+    assert_eq!(state.pending_requests_for_pen("homepen").len(), 2);
+
+    // 3. LiveKnockResolved(Ok(ApprovedJoin)) removes live knock and bumps epoch.
+    let ok_out = apply_bg_task_result(
+        &mut state,
+        BgTaskResult::LiveKnockResolved {
+            pen_slug: "homepen".to_owned(),
+            door_id_hex: door_hex,
+            knock_id: "k-live".to_owned(),
+            result: Ok(DoorKnockResolution::ApprovedJoin {
+                pen_slug: "homepen".to_owned(),
+                handle: "dave".to_owned(),
+                device_name: "tablet".to_owned(),
+                is_host: false,
+                entry_seq: 13,
+                door_closed: false,
+            }),
+        },
+        now,
+    );
+    assert!(ok_out.bump_approvals_epoch);
+    assert_eq!(ok_out.refresh_approvals_pen.as_deref(), Some("homepen"));
+    assert!(state.queued_door_knocks.is_empty());
+    assert_eq!(state.pending_requests_for_pen("homepen").len(), 1);
+
+    // 4. Stale PassiveApprovalsResult (epoch < current_epoch) MUST be discarded (no resurrection!).
+    let stale_applied = apply_passive_approvals_result(
+        &mut state,
+        PassiveApprovalsResult {
+            epoch: 0,
+            pen_slug: "homepen".to_owned(),
+            approvals: Some(PenPendingApprovals {
+                items: vec![PendingRequestItem::JoinDrop {
+                    door_id_hex: "02".repeat(16),
+                    knock_id: "k-nonlive".to_owned(),
+                    handle: "eve".to_owned(),
+                    device_name: "eve-box".to_owned(),
+                    fingerprint: "EEEE-1111-2222-3333".to_owned(),
+                    wants_host: false,
+                    sas_code: "222-333".to_owned(),
+                    is_owner_handle_collision: false,
+                    from_live_door: false,
+                }],
+                invalid_owner_requests: 0,
+                last_checked_unix: 100,
+            }),
+            logs: Vec::new(),
+        },
+        2,
+    );
+    assert!(!stale_applied, "stale approvals refresh must be discarded");
+    assert_eq!(state.pending_requests_for_pen("homepen").len(), 1);
+
+    // 5. Current-epoch PassiveApprovalsResult IS applied cleanly.
+    let fresh_applied = apply_passive_approvals_result(
+        &mut state,
+        PassiveApprovalsResult {
+            epoch: 2,
+            pen_slug: "homepen".to_owned(),
+            approvals: Some(PenPendingApprovals::default()),
+            logs: Vec::new(),
+        },
+        2,
+    );
+    assert!(fresh_applied);
+    assert!(state.pending_requests_for_pen("homepen").is_empty());
+}
+
+#[test]
+fn p1_2_right_pane_word_wrap_exact_osc8_row_and_bottom_lines_visible_at_80x24() {
+    use ratatui::text::Line;
+
+    let theme = Theme::amber();
+    let mut state = sample_populated_state();
+    state.focus = FocusPanel::Shares;
+
+    // Craft a warning & display_name that word-wrap into strictly MORE visual rows than div_ceil
+    // predicts at 80x24 (right pane inner_width = 51): 99 display cols => div_ceil(99, 51) == 2,
+    // but word-wrapping produces 3 visual rows!
+    let long_warn = "verylongwordthatcannotfitonrow1 anotherlongwordthatcannotfitonrow2";
+    let full_warn = format!("Diagnostics Warning: {long_warn} — press [D]");
+    let full_warn_cols = ratatui::text::Span::raw(full_warn.as_str()).width();
+    assert!(
+        wrap_lines_to_width(vec![Line::from(full_warn.clone())], 51).len()
+            > full_warn_cols.div_ceil(51),
+        "test fixture must trigger word-wrap row count > div_ceil"
+    );
+    state.snapshot.snapshot_warnings = vec![long_warn.to_owned()];
+    state.snapshot.dashboard.pens[0].shares[0].display_name =
+        "gallery superlongsharetitlethatwrapsontoanewrow".to_owned();
+
+    let (term, out) = render_with_output_to_terminal(80, 24, &state, &theme);
+    assert_eq!(out.links.len(), 1, "expected 1 OSC 8 link for Web share");
+    let link = &out.links[0];
+    let rows = buffer_rows(&term);
+    let target_row = &rows[usize::from(link.y)];
+    let col_slice: String = target_row.chars().skip(usize::from(link.x)).collect();
+    assert!(
+        col_slice.starts_with(&link.url),
+        "OSC 8 link row {} col {} must start with {:?}, got row {:?}",
+        link.y,
+        link.x,
+        link.url,
+        target_row
+    );
+    assert!(!target_row.contains("HTTPS URL"));
+    assert!(!target_row.contains("Kind:"));
+
+    // Activity tab at bottom scroll: newest line MUST be 100% visible even when older lines
+    // word-wrap into extra rows beyond div_ceil!
+    state.set_right_tab(RightTab::Activity);
+    for i in 0..25 {
+        state.push_log(
+            LogLevel::Info,
+            format!(
+                "entry-{i:02} alpha verylongunbrokenwordforcingwrap{i:02} and anotherlongtoken{i:02}"
+            ),
+        );
+    }
+    state.push_log(LogLevel::Ok, "SENTINEL_NEWEST_ACTIVITY_999");
+    let (act_term, _) = render_with_output_to_terminal(80, 24, &state, &theme);
+    let act_text = buffer_text(&act_term);
+    assert!(
+        act_text.contains("SENTINEL_NEWEST_ACTIVITY_999"),
+        "newest Activity line was clipped at bottom scroll:\n{act_text}"
+    );
+
+    // Messages tab at bottom scroll: newest message + footer MUST be 100% visible!
+    state.set_right_tab(RightTab::Messages);
+    let pen = &mut state.snapshot.dashboard.pens[0];
+    for i in 0..20 {
+        pen.inbox_messages.push(AdminInboxMessageView {
+            kind_label: "direct_text".to_owned(),
+            sender_handle: "bob".to_owned(),
+            sender_pubkey_hex: "bb".repeat(32),
+            msg_id_hex: format!("{i:032x}"),
+            sent_at_unix: 1_700_000_000 + i,
+            shout_seq: None,
+            body_text: format!("msg-{i:02} superlongunbrokentokenforcingwrap{i:02} tailword{i:02}"),
+            pinned: false,
+        });
+    }
+    pen.inbox_messages.push(AdminInboxMessageView {
+        kind_label: "direct_text".to_owned(),
+        sender_handle: "alice".to_owned(),
+        sender_pubkey_hex: "aa".repeat(32),
+        msg_id_hex: "ff".repeat(16),
+        sent_at_unix: 1_700_001_000,
+        shout_seq: None,
+        body_text: "SENTINEL_NEWEST_MSG_999".to_owned(),
+        pinned: false,
+    });
+    let (msg_term, _) = render_with_output_to_terminal(80, 24, &state, &theme);
+    let msg_text = buffer_text(&msg_term);
+    assert!(
+        msg_text.contains("SENTINEL_NEWEST_MSG_999")
+            && msg_text.contains("Synced via hogman-daemon"),
+        "newest Messages lines were clipped at bottom scroll:\n{msg_text}"
     );
 }
 
 #[test]
-fn vt100_enter_echoes_command_immediately_and_renders_wait_spinner() {
-    use crossterm::event::{KeyCode, KeyModifiers};
+fn p1_3_modal_cursor_lands_on_prompt_row_after_wrapping_and_stays_in_bounds() {
+    let theme = Theme::amber();
+    let t0 = Instant::now();
+    let t_ready = t0 + CONFIRM_ENTER_DEBOUNCE;
 
-    use super::app::{PreparedKeyAction, prepare_key_event_at};
+    let cases: Vec<(ModalState, &str)> = vec![
+        (
+            ModalState::ApproveEscalation {
+                pen_slug: "homepen".to_owned(),
+                door_id_hex: "01".repeat(16),
+                knock_id: "02".repeat(16),
+                handle: "dave".to_owned(),
+                device_name: "production-server-node".to_owned(),
+                fingerprint: "1122-3344-5566-7788".to_owned(),
+                required_token: "SERVER",
+                from_live_door: true,
+                input: ModalInput::new("SER"),
+                error: None,
+            },
+            "Type exact SERVER + Enter: SER",
+        ),
+        (
+            ModalState::ApproveEscalation {
+                pen_slug: "homepen".to_owned(),
+                door_id_hex: "01".repeat(16),
+                knock_id: "02".repeat(16),
+                handle: "alice".to_owned(),
+                device_name: "secondary-tablet-device".to_owned(),
+                fingerprint: "1122-3344-5566-7788".to_owned(),
+                required_token: "OWNER-HANDLE",
+                from_live_door: false,
+                input: ModalInput::new("OWN"),
+                error: None,
+            },
+            "Type exact OWNER-HANDLE + Enter: OWN",
+        ),
+        (
+            ModalState::KickDevice {
+                pen_slug: "homepen".to_owned(),
+                handle: "bob".to_owned(),
+                device_name: "nas-box".to_owned(),
+                device_pubkey_hex: "bb".repeat(32),
+                fingerprint: "BBBB-BBBB-BBBB-BBBB".to_owned(),
+                is_host: true,
+                is_owner_handle: false,
+                require_exact_kick: true,
+                input: ModalInput::new("KI"),
+                error: None,
+            },
+            "Type exact KICK + Enter: KI",
+        ),
+    ];
 
-    let mut state = sample_populated_state();
-    for ch in "/open".chars() {
-        state.insert_char(ch);
+    for (modal, expected_prompt_text) in cases {
+        let mut state = sample_populated_state();
+        state.open_modal_at(modal, t0);
+
+        // At 120x36: cursor MUST land on the exact visual row containing the input prompt!
+        let (term120, out120) = render_with_output_to_terminal_at(120, 36, &state, &theme, t_ready);
+        let pos = out120
+            .cursor_pos
+            .expect("expected visible cursor at 120x36");
+        let rows120 = buffer_rows(&term120);
+        assert!(
+            rows120[usize::from(pos.y)].contains(expected_prompt_text),
+            "cursor row {} did not contain {:?}; actual row: {:?}\nfull modal rows:\n{}",
+            pos.y,
+            expected_prompt_text,
+            rows120[usize::from(pos.y)],
+            rows120.join("\n")
+        );
+
+        // At tiny 30x8: cursor MUST be None (when prompt overflows inner.bottom()) or strictly in bounds!
+        let (_, out30) = render_with_output_to_terminal_at(30, 8, &state, &theme, t_ready);
+        if let Some(p30) = out30.cursor_pos {
+            assert!(
+                p30.x < 30 && p30.y < 8,
+                "cursor out of bounds at 30x8: {p30:?}"
+            );
+        }
     }
-    let action = prepare_key_event_at(
+}
+
+#[test]
+fn p1_4_open_door_live_and_reopen_target_modal_pen_not_switched_active_pen() {
+    let now = Instant::now();
+    let theme = Theme::amber();
+    let mut state = sample_multi_pen_state();
+    let door_a_hex = "aa".repeat(16);
+    let door_b_hex = "bb".repeat(16);
+    state.active_door = Some(ActiveDoorView {
+        window_id_hex: door_a_hex.clone(),
+        pen_slug: "pen-a".to_owned(),
+        door_code: SAMPLE_DOOR_KEY_94.to_owned(),
+        door_kind: DoorKind::JoinPen,
+        role_label: "JoinPen".to_owned(),
+        expires_label: "55m left".to_owned(),
+        knocks_count: 0,
+        max_knocks: 10,
+        pending_knocks: Vec::new(),
+    });
+    state.snapshot.open_doors_by_pen.insert(
+        "pen-b".to_owned(),
+        PersistedDoorBanner {
+            door_id_hex: door_b_hex,
+            expires_at_unix: crate::ops::unix_now_secs() + 3600,
+        },
+    );
+
+    // Operator switches active pen to `pen-b` while `OpenDoorLive { pen_slug: "pen-a" }` is open!
+    state.select_pen("pen-b");
+    state.open_modal_at(
+        ModalState::OpenDoorLive {
+            pen_slug: "pen-a".to_owned(),
+        },
+        now,
+    );
+
+    // `y` copies pen-a's key, and `c` strictly closes pen-a (NEVER pen-b!).
+    assert_eq!(resolve_copy_payload(&state).unwrap().0, SAMPLE_DOOR_KEY_94);
+    assert_eq!(
+        press(&mut state, KeyCode::Char('c'), now),
+        KeyAction::CloseDoor {
+            pen_slug: Some("pen-a".to_owned()),
+            door_id: Some(door_a_hex.clone()),
+            reopen_after: false,
+        }
+    );
+
+    // Mismatched `OpenDoorLive { pen_slug: "pen-b" }` when active_door is `pen-a` fails closed!
+    state.open_modal_at(
+        ModalState::OpenDoorLive {
+            pen_slug: "pen-b".to_owned(),
+        },
+        now,
+    );
+    assert!(resolve_copy_payload(&state).is_err());
+    let (term, out) = render_with_output_to_terminal(120, 36, &state, &theme);
+    assert!(out.modal_rect.is_none());
+    assert!(!buffer_text(&term).contains(SAMPLE_DOOR_KEY_94));
+    state.close_modal();
+
+    // `DoorClosed { pen_slug: Some("pen-a"), reopen_after: true }` opens config for `pen-a`, NOT `pen-b`!
+    let _ = apply_bg_task_result(
         &mut state,
-        KeyCode::Enter,
-        KeyModifiers::NONE,
-        Instant::now(),
+        BgTaskResult::DoorClosed {
+            pen_slug: Some("pen-a".to_owned()),
+            door_id: Some(door_a_hex),
+            reopen_after: true,
+            result: Ok("Closed door for pen 'pen-a'.".to_owned()),
+        },
+        now,
+    );
+    assert!(matches!(
+        state.modal,
+        Some(ModalState::OpenDoorConfig {
+            ref pen_slug,
+            door_kind: DoorKind::JoinPen,
+            ..
+        }) if pen_slug == "pen-a"
+    ));
+}
+
+#[test]
+fn p1_5_submit_active_modal_fails_closed_on_lifecycle_toctou_and_stale_snapshot_discarded() {
+    let t0 = Instant::now();
+    let t_ready = t0 + CONFIRM_ENTER_DEBOUNCE;
+
+    // Unknown non-active status must fail closed in `check_pen_mutable`.
+    let mut pen = sample_populated_state().snapshot.dashboard.pens[0].clone();
+    pen.status = "suspended".to_owned();
+    assert!(check_pen_mutable(&pen).is_err());
+
+    // Open modals while pen is active, then transition pen lifecycle before Enter.
+    for new_status in ["pending_delete", "frozen(seq=5)", "quarantined(revoked)"] {
+        let modals = vec![
+            ModalState::KickDevice {
+                pen_slug: "homepen".to_owned(),
+                handle: "carol".to_owned(),
+                device_name: "carol-phone".to_owned(),
+                device_pubkey_hex: "dd".repeat(32),
+                fingerprint: "DDDD-DDDD-DDDD-DDDD".to_owned(),
+                is_host: false,
+                is_owner_handle: false,
+                require_exact_kick: false,
+                input: ModalInput::new("y"),
+                error: None,
+            },
+            ModalState::NewShare {
+                pen_slug: "homepen".to_owned(),
+                pen_apex: "p.example.net".to_owned(),
+                active_field: NewShareField::Slug,
+                slug: ModalInput::new("docs"),
+                target: ModalInput::new("http://127.0.0.1:9000"),
+                display_name: ModalInput::default(),
+                error: None,
+            },
+            ModalState::ComposeMessage {
+                pen_slug: "homepen".to_owned(),
+                is_owner: true,
+                mode: ComposeMode::Shout,
+                active_field: super::state::ComposeField::Body,
+                recipient: ModalInput::default(),
+                body: ModalInput::new("hello"),
+                pinned: false,
+                error: None,
+            },
+            ModalState::OpenDoorConfig {
+                pen_slug: "homepen".to_owned(),
+                door_kind: DoorKind::JoinPen,
+                ttl_preset: DoorTtlPreset::OneHour,
+                error: None,
+            },
+        ];
+
+        for modal in modals {
+            let mut state = sample_populated_state();
+            state.open_modal_at(modal, t0);
+            state.snapshot.dashboard.pens[0].status = new_status.to_owned();
+            let act = press(&mut state, KeyCode::Enter, t_ready);
+            assert_eq!(
+                act,
+                KeyAction::None,
+                "modal submission must fail closed when pen became {new_status}"
+            );
+            assert!(
+                state.modal.is_none(),
+                "TOCTOU-blocked modal must close cleanly for {new_status}"
+            );
+        }
+    }
+
+    // Stale snapshot from earlier epoch MUST be discarded (cannot resurrect closed door!).
+    let mut state = sample_populated_state();
+    let mut stale_snap = state.snapshot.clone();
+    stale_snap.open_doors_by_pen.insert(
+        "homepen".to_owned(),
+        PersistedDoorBanner {
+            door_id_hex: "ab".repeat(16),
+            expires_at_unix: crate::ops::unix_now_secs() + 3600,
+        },
+    );
+    assert!(!apply_snapshot_if_current(
+        &mut state,
+        stale_snap.clone(),
+        1,
+        2
+    ));
+    assert!(!state.snapshot.open_doors_by_pen.contains_key("homepen"));
+    assert!(apply_snapshot_if_current(&mut state, stale_snap, 2, 2));
+    assert!(state.snapshot.open_doors_by_pen.contains_key("homepen"));
+}
+
+#[tokio::test]
+async fn p1_5_dm_and_shout_executors_reject_quarantined_pending_delete_and_frozen_pens() {
+    use crate::state::{ClientStore, PenLifecycleStatus};
+
+    let fx = setup_pobox_tui_fixture("msg-lifecycle").await;
+    let ctx = CommandContext {
+        state_dir: fx.state_dir.clone(),
+        using_default_state_dir: false,
+        allow_insecure_http: true,
+        config: crate::config::HogmanConfig::default(),
+    };
+
+    for bad_status in [
+        PenLifecycleStatus::Quarantined {
+            reason: "revoked".to_owned(),
+            revoked_at_seq: Some(2),
+            webview_cache_purged: false,
+        },
+        PenLifecycleStatus::PendingDelete {
+            delete_seq: 2,
+            requested_at_unix: 100,
+            delete_at_unix: Some(crate::ops::unix_now_secs() + 3600),
+        },
+        PenLifecycleStatus::Frozen { equiv_seq: 2 },
+    ] {
+        let mut store = ClientStore::open(fx.state_dir.clone()).unwrap();
+        let mut rec = store.get_pen(&fx.group_id).unwrap().clone();
+        rec.status = bad_status;
+        store.upsert_pen(rec).unwrap();
+
+        let dm = execute_send_dm(
+            ctx.clone(),
+            "farm".to_owned(),
+            "alice".to_owned(),
+            "blocked".to_owned(),
+        )
+        .await;
+        assert!(
+            dm.logs.iter().any(|(lvl, _)| *lvl == LogLevel::Error),
+            "DM must fail closed on non-active pen: {:?}",
+            dm.logs
+        );
+
+        let shout =
+            execute_send_shout(ctx.clone(), "farm".to_owned(), "blocked".to_owned(), false).await;
+        assert!(
+            shout.logs.iter().any(|(lvl, _)| *lvl == LogLevel::Error),
+            "Shout must fail closed on non-active pen: {:?}",
+            shout.logs
+        );
+    }
+}
+
+#[test]
+fn p1_6_forwarded_device_add_false_and_door_closed_err_clear_ghost_door() {
+    let now = Instant::now();
+    let mut state = sample_populated_state();
+    let door_hex = "01".repeat(16);
+    state.active_door = Some(sample_door_view(vec![sample_knock("k1", "111-222", false)]));
+    state
+        .queued_door_knocks
+        .push_back(sample_knock("k1", "111-222", false));
+    state.snapshot.open_doors_by_pen.insert(
+        "homepen".to_owned(),
+        PersistedDoorBanner {
+            door_id_hex: door_hex.clone(),
+            expires_at_unix: crate::ops::unix_now_secs() + 3600,
+        },
+    );
+    state.open_modal_at(
+        ModalState::OpenDoorLive {
+            pen_slug: "homepen".to_owned(),
+        },
+        now,
+    );
+
+    // Even when remote close returned `door_closed: false`, local door secret is wiped and poller
+    // stopped, so UI MUST unconditionally clear active_door, open_doors_by_pen, and OpenDoorLive!
+    let fwd_out = apply_bg_task_result(
+        &mut state,
+        BgTaskResult::LiveKnockResolved {
+            pen_slug: "homepen".to_owned(),
+            door_id_hex: door_hex.clone(),
+            knock_id: "k1".to_owned(),
+            result: Ok(DoorKnockResolution::ForwardedDeviceAdd {
+                pen_slug: "homepen".to_owned(),
+                device_name: "alice-phone".to_owned(),
+                door_closed: false,
+            }),
+        },
+        now,
+    );
+    assert!(fwd_out.trigger_snapshot);
+    assert!(state.active_door.is_none());
+    assert!(!state.snapshot.open_doors_by_pen.contains_key("homepen"));
+    assert!(state.modal.is_none());
+
+    // `DoorClosed(Err)` MUST return `trigger_snapshot = true` so wiped local secrets refresh out.
+    let err_out = apply_bg_task_result(
+        &mut state,
+        BgTaskResult::DoorClosed {
+            pen_slug: Some("homepen".to_owned()),
+            door_id: Some(door_hex),
+            reopen_after: false,
+            result: Err(anyhow::anyhow!("remote close failed after local wipe")),
+        },
+        now,
+    );
+    assert!(err_out.trigger_snapshot);
+}
+
+#[tokio::test]
+async fn p1_6_pobox_controller_poll_event_clears_active_on_remote_close() {
+    use super::pobox_door::{PoboxDoorController, parse_door_id_hex};
+
+    let fx = setup_pobox_tui_fixture("poll-closed").await;
+    let mut door = PoboxDoorController::new(fx.state_dir.clone(), true)
+        .with_poll_interval(Duration::from_millis(20));
+    let opened = door.open("farm", 3600, 5).await.unwrap();
+    let door_id = parse_door_id_hex(&opened.window_id_hex).unwrap();
+
+    // Simulate external/remote close by deleting local door secret so poller emits `DoorEvent::Closed`.
+    let store = crate::state::ClientStore::open(fx.state_dir.clone()).unwrap();
+    let kc = crate::state::LocalFileKeychain::open(fx.state_dir.join("keys")).unwrap();
+    crate::state::delete_door_secret(&store, &kc, &door_id).unwrap();
+
+    let mut saw_closed = false;
+    for _ in 0..80 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        while let Some(ev) = door.poll_event() {
+            if matches!(ev, DoorEvent::Closed(_)) {
+                saw_closed = true;
+            }
+        }
+        if saw_closed {
+            break;
+        }
+    }
+    assert!(saw_closed, "expected DoorEvent::Closed after external wipe");
+    assert!(
+        door.shutdown().await.is_none(),
+        "shutdown() must return None after DoorEvent::Closed (never falsely claiming door remains open)"
+    );
+}
+
+#[test]
+fn p2_2_right_scroll_clamps_to_max_scroll_and_clears_false_paused_on_short_log() {
+    let theme = Theme::amber();
+    let now = Instant::now();
+    let mut state = sample_populated_state();
+    state.set_right_tab(RightTab::Activity);
+
+    // Short log fits completely -> `right_max_scroll == 0`, so `Ctrl-U` must NOT trigger `[PAUSED]`.
+    let (_, out_short) = render_with_output_to_terminal(80, 24, &state, &theme);
+    assert_eq!(out_short.right_max_scroll, 0);
+    state.record_right_max_scroll(out_short.right_max_scroll);
+    let _ = handle_key_event_at(
+        &mut state,
+        KeyCode::Char('u'),
+        KeyModifiers::CONTROL,
+        KeyEventKind::Press,
+        now,
+    );
+    assert_eq!(state.right_scroll[RightTab::Activity.index()], 0);
+    assert!(!state.right_scroll_paused[RightTab::Activity.index()]);
+    let (short_term, _) = render_with_output_to_terminal(80, 24, &state, &theme);
+    assert!(!buffer_text(&short_term).contains("[PAUSED"));
+
+    // Long log -> scrolling up clamps strictly to `max_scroll` so scrolling down responds immediately.
+    for i in 0..50 {
+        state.push_log(LogLevel::Info, format!("line {i}"));
+    }
+    let (_, out_long) = render_with_output_to_terminal(80, 24, &state, &theme);
+    assert!(out_long.right_max_scroll > 0);
+    state.record_right_max_scroll(out_long.right_max_scroll);
+    for _ in 0..20 {
+        state.scroll_right_up(10);
+    }
+    assert_eq!(
+        state.right_scroll[RightTab::Activity.index()],
+        out_long.right_max_scroll
+    );
+    assert!(state.right_scroll_paused[RightTab::Activity.index()]);
+    state.scroll_right_down(10);
+    assert_eq!(
+        state.right_scroll[RightTab::Activity.index()],
+        out_long.right_max_scroll.saturating_sub(10)
+    );
+}
+
+#[test]
+fn p2_3_live_modal_input_preserves_spaces_and_uses_display_width_cursor() {
+    let theme = Theme::amber();
+    let now = Instant::now();
+
+    assert_eq!(
+        escape_live_input_preserving_spaces("a  b \x1b\u{200b}"),
+        "a  b \\u{1b}\\u{200b}"
+    );
+
+    // Trailing & consecutive spaces remain visibly rendered and cursor follows trailing space.
+    let mut state = sample_populated_state();
+    state.open_modal_at(
+        ModalState::ComposeMessage {
+            pen_slug: "homepen".to_owned(),
+            is_owner: true,
+            mode: ComposeMode::Shout,
+            active_field: super::state::ComposeField::Body,
+            recipient: ModalInput::default(),
+            body: ModalInput::new("hello  "),
+            pinned: false,
+            error: None,
+        },
+        now,
+    );
+    let (term_sp, out_sp) = render_with_output_to_terminal(120, 36, &state, &theme);
+    let pos_sp = out_sp.cursor_pos.expect("cursor pos");
+    let popup_sp = out_sp.modal_rect.expect("modal rect");
+    let inner_x_sp = popup_sp.x + 2;
+    let buf_sp = term_sp.backend().buffer();
+    let rendered_prompt: String = (inner_x_sp..inner_x_sp + 9)
+        .map(|x| buf_sp.cell((x, pos_sp.y)).unwrap().symbol())
+        .collect();
+    assert_eq!(rendered_prompt, "> hello  ");
+    assert_eq!(pos_sp.x, inner_x_sp + 9);
+
+    // Wide CJK characters advance cursor by display column width (2 per CJK char, not 1 per char).
+    let mut cjk_input = ModalInput::new("日本語a");
+    cjk_input.cursor = "日本".len(); // 2 wide chars = 4 display columns
+    state.open_modal_at(
+        ModalState::ComposeMessage {
+            pen_slug: "homepen".to_owned(),
+            is_owner: true,
+            mode: ComposeMode::Shout,
+            active_field: super::state::ComposeField::Body,
+            recipient: ModalInput::default(),
+            body: cjk_input,
+            pinned: false,
+            error: None,
+        },
+        now,
+    );
+    let (term_cjk, out_cjk) = render_with_output_to_terminal(120, 36, &state, &theme);
+    let pos_cjk = out_cjk.cursor_pos.expect("cjk cursor pos");
+    let popup = out_cjk.modal_rect.expect("modal rect");
+    let inner_x = popup.x + 2;
+    // Prompt `"> "` is 2 cols + `"日本"` is 4 display cols => `inner_x + 6`.
+    assert_eq!(pos_cjk.x, inner_x + 6);
+    let buf_cjk = term_cjk.backend().buffer();
+    assert_eq!(
+        buf_cjk.cell((inner_x + 2, pos_cjk.y)).unwrap().symbol(),
+        "日"
+    );
+    assert_eq!(
+        buf_cjk.cell((inner_x + 4, pos_cjk.y)).unwrap().symbol(),
+        "本"
+    );
+    assert_eq!(
+        buf_cjk.cell((inner_x + 6, pos_cjk.y)).unwrap().symbol(),
+        "語"
+    );
+    assert_eq!(
+        buf_cjk.cell((inner_x + 8, pos_cjk.y)).unwrap().symbol(),
+        "a"
+    );
+}
+
+#[test]
+fn p2_4_wide_cjk_handles_never_clip_right_aligned_badges() {
+    let theme = Theme::amber();
+    let mut state = sample_populated_state();
+    state.snapshot.dashboard.pens[0].pen_slug = "日本語のペン名前が長いテスト".to_owned();
+    state.active_pen = Some("日本語のペン名前が長いテスト".to_owned());
+    state.snapshot.dashboard.pens[0].members[0].device_name = "日本語サーバー機械名長い".to_owned();
+    state.snapshot.dashboard.pens[0].members[0].handle = "太郎".to_owned();
+    state.active_door = Some(ActiveDoorView {
+        window_id_hex: "01".repeat(16),
+        pen_slug: "日本語のペン名前が長いテスト".to_owned(),
+        door_code: SAMPLE_DOOR_KEY_94.to_owned(),
+        door_kind: DoorKind::JoinPen,
+        role_label: "JoinPen".to_owned(),
+        expires_label: "58m left".to_owned(),
+        knocks_count: 1,
+        max_knocks: 10,
+        pending_knocks: vec![sample_knock("k1", "111-222", false)],
+    });
+    state
+        .queued_door_knocks
+        .push_back(sample_knock("k1", "111-222", false));
+    state.focus = FocusPanel::Members;
+    state.sync_all_panel_selections();
+
+    let term = render_to_terminal(80, 24, &state, &theme);
+    let rows = buffer_rows(&term);
+    assert!(
+        rows[0].contains("[DOOR OPEN · 58m]") && rows[0].contains("[1 PENDING]"),
+        "wide CJK pen slug clipped top-bar badges: {:?}",
+        rows[0]
+    );
+    // Wide CJK member handle row keeps right-aligned device count `(1)` flush against border `┃`!
+    assert!(
+        rows.iter()
+            .any(|r| r.contains("@太 郎") && r.contains("(1)┃")),
+        "wide CJK member row clipped right-aligned device count:\n{}",
+        rows.join("\n")
+    );
+}
+
+#[test]
+fn p2_5_prune_stale_live_door_knocks_closes_live_escalation_modal() {
+    let t0 = Instant::now();
+    let mut state = sample_populated_state();
+    let mut door = QueueDoorController::default();
+
+    // Step-2 live ApproveEscalation MUST close when its knock disappears remotely!
+    state.open_modal_at(
+        ModalState::ApproveEscalation {
+            pen_slug: "homepen".to_owned(),
+            door_id_hex: "01".repeat(16),
+            knock_id: "aa".to_owned(),
+            handle: "dave".to_owned(),
+            device_name: "srv-box".to_owned(),
+            fingerprint: "1122-3344-5566-7788".to_owned(),
+            required_token: "SERVER",
+            from_live_door: true,
+            input: ModalInput::new("SER"),
+            error: None,
+        },
+        t0,
+    );
+    door.events
+        .push_back(DoorEvent::Updated(sample_door_view(Vec::new())));
+    let _ = drain_door_events_at(&mut state, &mut door, t0 + Duration::from_millis(10));
+    assert!(
+        state.modal.is_none(),
+        "stale live ApproveEscalation must close when knock disappears"
+    );
+
+    // Non-live ApproveEscalation MUST NOT be touched by live door updates!
+    state.open_modal_at(
+        ModalState::ApproveEscalation {
+            pen_slug: "homepen".to_owned(),
+            door_id_hex: "01".repeat(16),
+            knock_id: "aa".to_owned(),
+            handle: "dave".to_owned(),
+            device_name: "srv-box".to_owned(),
+            fingerprint: "1122-3344-5566-7788".to_owned(),
+            required_token: "SERVER",
+            from_live_door: false,
+            input: ModalInput::new("SER"),
+            error: None,
+        },
+        t0,
+    );
+    door.events
+        .push_back(DoorEvent::Updated(sample_door_view(Vec::new())));
+    let _ = drain_door_events_at(&mut state, &mut door, t0 + Duration::from_millis(20));
+    assert!(matches!(
+        state.modal,
+        Some(ModalState::ApproveEscalation {
+            from_live_door: false,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn standalone_door_decline_emits_decline_door_drop_action() {
+    let t0 = Instant::now();
+    let t_ready = t0 + CONFIRM_ENTER_DEBOUNCE;
+    let door_hex = "01".repeat(16);
+
+    // 1. Standalone ApproveKnock Decline (`n`) emits KeyAction::DeclineDoorDrop.
+    let mut state = sample_populated_state();
+    state.open_modal_at(
+        ModalState::ApproveKnock {
+            pen_slug: "homepen".to_owned(),
+            door_id_hex: door_hex.clone(),
+            knock_id: "kk-1".to_owned(),
+            door_kind: DoorKind::JoinPen,
+            handle: "dave".to_owned(),
+            device_name: "dave-box".to_owned(),
+            fingerprint: "1122-3344-5566-7788".to_owned(),
+            wants_host: false,
+            sas_code: "123-456".to_owned(),
+            is_owner_handle_collision: false,
+            from_live_door: false,
+            input: ModalInput::new("n"),
+            error: None,
+        },
+        t0,
+    );
+    assert_eq!(
+        press(&mut state, KeyCode::Enter, t_ready),
+        KeyAction::DeclineDoorDrop {
+            pen_slug: "homepen".to_owned(),
+            door_id_hex: door_hex.clone(),
+            knock_id: "kk-1".to_owned(),
+        }
+    );
+
+    // 2. Standalone ApproveEscalation Decline (`n`) also emits KeyAction::DeclineDoorDrop.
+    state.open_modal_at(
+        ModalState::ApproveEscalation {
+            pen_slug: "homepen".to_owned(),
+            door_id_hex: door_hex.clone(),
+            knock_id: "kk-2".to_owned(),
+            handle: "dave".to_owned(),
+            device_name: "dave-srv".to_owned(),
+            fingerprint: "1122-3344-5566-7788".to_owned(),
+            required_token: "SERVER",
+            from_live_door: false,
+            input: ModalInput::new("n"),
+            error: None,
+        },
+        t0,
+    );
+    assert_eq!(
+        press(&mut state, KeyCode::Enter, t_ready),
+        KeyAction::DeclineDoorDrop {
+            pen_slug: "homepen".to_owned(),
+            door_id_hex: door_hex,
+            knock_id: "kk-2".to_owned(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn vt100_pobox_open_rejects_out_of_range_max_drops_fail_closed() {
+    use super::pobox_door::PoboxDoorController;
+
+    let fx = setup_pobox_tui_fixture("range-fail-closed").await;
+    let mut owner_door = PoboxDoorController::new(fx.state_dir.clone(), true);
+    let mut member_door = PoboxDoorController::new(fx.member_state_dir.clone(), true);
+
+    for bad in [0u8, 101u8] {
+        let owner_err = owner_door
+            .open("farm", 3600, bad)
+            .await
+            .expect_err("owner open must reject out-of-range max_drops fail-closed");
+        assert!(
+            owner_err.to_string().contains("max_drops"),
+            "unexpected owner error for {bad}: {owner_err}"
+        );
+        let member_err = member_door
+            .open("farm", 3600, bad)
+            .await
+            .expect_err("member open must reject out-of-range max_drops fail-closed");
+        assert!(
+            member_err.to_string().contains("max_drops"),
+            "unexpected member error for {bad}: {member_err}"
+        );
+    }
+    assert!(fx.mock.lock().unwrap().doors.is_empty());
+}
+
+#[tokio::test]
+async fn vt100_pobox_streaming_door_never_auto_closes_and_decline_acks_server_drop() {
+    use super::commands::execute_decline_door_drop;
+    use super::pobox_door::{PoboxDoorController, parse_door_id_hex};
+
+    let fx = setup_pobox_tui_fixture("streaming-decline").await;
+    let ctx = CommandContext {
+        state_dir: fx.state_dir.clone(),
+        using_default_state_dir: false,
+        allow_insecure_http: true,
+        config: crate::config::HogmanConfig::default(),
+    };
+    let mut door = PoboxDoorController::new(fx.state_dir.clone(), true)
+        .with_poll_interval(Duration::from_millis(25));
+
+    // 1. Open JoinPen door with pending buffer cap = 2.
+    let active = door.open("farm", 3600, 2).await.unwrap();
+    let door_id = parse_door_id_hex(&active.window_id_hex).unwrap();
+    let door_hex = active.window_id_hex.clone();
+
+    // 2. Fill pending buffer (2/2): bob + mallory.
+    let bob =
+        submit_test_join_knock(&fx.registry_url, &active.door_code, "bob", "bob-box", false).await;
+    let mallory = submit_test_join_knock(
+        &fx.registry_url,
+        &active.door_code,
+        "mallory",
+        "mal-box",
+        false,
+    )
+    .await;
+
+    let mut state = TuiState::new(
+        Some("farm".to_owned()),
+        load_tui_snapshot(&fx.state_dir, false, &ctx.config).await,
+    );
+    state.active_door = Some(active.clone());
+
+    let mut both_arrived = false;
+    for _ in 0..80 {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        drain_door_events_at(&mut state, &mut door, Instant::now());
+        if state.queued_door_knocks.len() == 2 {
+            both_arrived = true;
+            break;
+        }
+    }
+    assert!(both_arrived, "expected live poller to deliver both knocks");
+    let mallory_knock_id = state
+        .queued_door_knocks
+        .iter()
+        .find(|k| k.handle == "mallory")
+        .expect("mallory knock")
+        .knock_id
+        .clone();
+    let bob_knock_id = state
+        .queued_door_knocks
+        .iter()
+        .find(|k| k.handle == "bob")
+        .expect("bob knock")
+        .knock_id
+        .clone();
+    assert_ne!(mallory_knock_id, mallory.device_pubkey.to_hex());
+    assert_ne!(bob_knock_id, bob.device_pubkey.to_hex());
+
+    // 3. Decline mallory -> acks & deletes mallory's drop on server, freeing 1 buffer slot!
+    let dec = door
+        .resolve_knock(DoorKnockDecision::Decline {
+            door_id_hex: door_hex.clone(),
+            knock_id: mallory_knock_id,
+        })
+        .await
+        .unwrap();
+    assert_eq!(dec, DoorKnockResolution::Declined);
+    assert_eq!(
+        fx.mock
+            .lock()
+            .unwrap()
+            .doors
+            .get(&door_hex)
+            .unwrap()
+            .1
+            .len(),
+        1,
+        "declining a live knock must delete the drop on the server"
+    );
+
+    // 4. Stream carol into the freed slot and approve both bob & carol -> door MUST NOT auto-close!
+    let carol = submit_test_join_knock(
+        &fx.registry_url,
+        &active.door_code,
+        "carol",
+        "carol-box",
+        false,
+    )
+    .await;
+    let res_bob = door
+        .resolve_knock(DoorKnockDecision::Approve {
+            door_id_hex: door_hex.clone(),
+            knock_id: bob_knock_id,
+            confirm_server: None,
+            confirm_owner_handle: false,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        res_bob,
+        DoorKnockResolution::ApprovedJoin {
+            door_closed: false,
+            ..
+        }
+    ));
+
+    let carol_refresh = execute_refresh_approvals(ctx.clone(), "farm".to_owned(), false).await;
+    let carol_knock_id = carol_refresh
+        .updated_approvals
+        .expect("carol approvals")
+        .1
+        .items
+        .into_iter()
+        .find_map(|item| match item {
+            PendingRequestItem::JoinDrop {
+                handle, knock_id, ..
+            } if handle == "carol" => Some(knock_id),
+            _ => None,
+        })
+        .expect("expected carol JoinDrop");
+    assert_ne!(carol_knock_id, carol.device_pubkey.to_hex());
+
+    let carol_rep = execute_commit_join_approval(
+        ctx.clone(),
+        "farm".to_owned(),
+        door_hex.clone(),
+        carol_knock_id,
+        None,
+        false,
+    )
+    .await;
+    assert!(
+        carol_rep.close_live_door_id.is_none(),
+        "multi-device door (max_drops=2) must NOT auto-close after streaming 3 drops"
+    );
+    let kc = crate::state::LocalFileKeychain::open(fx.state_dir.join("keys")).unwrap();
+    assert!(
+        crate::state::load_door_secret(&kc, &door_id)
+            .unwrap()
+            .is_some()
+    );
+    assert!(fx.mock.lock().unwrap().close_calls.is_empty());
+
+    // 5. Submit 4th knock (`dave`) and decline via standalone `execute_decline_door_drop` ->
+    //    deletes drop on server and returns resolved_request!
+    let dave = submit_test_join_knock(
+        &fx.registry_url,
+        &active.door_code,
+        "dave",
+        "dave-box",
+        false,
+    )
+    .await;
+    assert_eq!(
+        fx.mock
+            .lock()
+            .unwrap()
+            .doors
+            .get(&door_hex)
+            .unwrap()
+            .1
+            .len(),
+        1
+    );
+    let dave_knock_id = {
+        let st = fx.mock.lock().unwrap();
+        hex::encode(hogman_dag::pobox::compute_door_drop_id(
+            &st.doors.get(&door_hex).unwrap().1[0],
+        ))
+    };
+    assert_ne!(dave_knock_id, dave.device_pubkey.to_hex());
+    let dec_rep = execute_decline_door_drop(
+        ctx.clone(),
+        "farm".to_owned(),
+        door_hex.clone(),
+        dave_knock_id.clone(),
+    )
+    .await;
+    assert_eq!(
+        dec_rep.resolved_request,
+        Some(("farm".to_owned(), Some(door_hex.clone()), dave_knock_id))
     );
     assert!(
-        state.input.is_empty(),
-        "input bar must clear immediately before network call"
+        fx.mock
+            .lock()
+            .unwrap()
+            .doors
+            .get(&door_hex)
+            .unwrap()
+            .1
+            .is_empty(),
+        "standalone decline must delete the drop on the server"
     );
+
+    // 6. Stop live poller before testing passive vs recovery inspection so poller doesn't race.
+    drop(door);
+    let junk = b"corrupt-pobox-drop".to_vec();
+    let junk_id = hogman_dag::pobox::compute_door_drop_id(&junk);
+    fx.mock
+        .lock()
+        .unwrap()
+        .doors
+        .get_mut(&door_hex)
+        .unwrap()
+        .1
+        .push(junk);
+
+    // Passive refresh (`auto_handle_recovery = false`) MUST NEVER mutate server drops!
+    let _ = execute_refresh_approvals(ctx.clone(), "farm".to_owned(), false).await;
+    assert_eq!(
+        fx.mock
+            .lock()
+            .unwrap()
+            .doors
+            .get(&door_hex)
+            .unwrap()
+            .1
+            .len(),
+        1,
+        "passive refresh must NOT ack/delete server drops"
+    );
+
+    // Recovery refresh (`auto_handle_recovery = true`) DOES ack corrupt drops on JoinPen doors!
+    let _ = execute_refresh_approvals(ctx, "farm".to_owned(), true).await;
+    assert!(
+        fx.mock
+            .lock()
+            .unwrap()
+            .doors
+            .get(&door_hex)
+            .unwrap()
+            .1
+            .is_empty(),
+        "recovery refresh must ack invalid drops on JoinPen doors"
+    );
+    assert!(fx.mock.lock().unwrap().acked_door_drops.contains(&junk_id));
+}
+
+#[tokio::test]
+async fn vt100_pobox_reknock_after_decline_same_device_appears_and_approves() {
+    use super::pobox_door::PoboxDoorController;
+
+    let fx = setup_pobox_tui_fixture("reknock-decline").await;
+    let config = crate::config::HogmanConfig::default();
+    let mut door = PoboxDoorController::new(fx.state_dir.clone(), true)
+        .with_poll_interval(Duration::from_millis(25));
+    let active = door.open("farm", 3600, 5).await.unwrap();
+    let door_hex = active.window_id_hex.clone();
+
+    // Persistent joiner identity so both knocks come from the EXACT SAME `pk_device`!
+    let rnd: [u8; 8] = hogman_dag::crypto::random_bytes().expect("rng");
+    let joiner_dir = std::env::temp_dir().join(format!("hm-vt100-reknock-{}", hex::encode(rnd)));
+    std::fs::create_dir_all(&joiner_dir).unwrap();
+    let mut joiner_store = crate::state::ClientStore::open(joiner_dir.clone()).unwrap();
+    let joiner_kc = crate::state::InMemoryKeychain::new();
+    let client =
+        crate::registry_client::RegistryClient::new(fx.registry_url.clone(), true).unwrap();
+
+    let k1 = crate::ops::pobox_door::submit_pobox_knock(
+        &mut joiner_store,
+        &joiner_kc,
+        &client,
+        &active.door_code,
+        "bob",
+        "bob-box",
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+
+    let mut state = TuiState::new(
+        Some("farm".to_owned()),
+        load_tui_snapshot(&fx.state_dir, false, &config).await,
+    );
+    state.active_door = Some(active.clone());
+
+    let mut arrived1 = false;
+    for _ in 0..80 {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        drain_door_events_at(&mut state, &mut door, Instant::now());
+        if state.queued_door_knocks.len() == 1 {
+            arrived1 = true;
+            break;
+        }
+    }
+    assert!(arrived1, "expected first knock to arrive");
+    let id1 = state.queued_door_knocks[0].knock_id.clone();
+    assert_ne!(id1, k1.device_pubkey.to_hex());
+
+    // Decline first knock -> acked on server, removed locally.
+    assert_eq!(
+        door.resolve_knock(DoorKnockDecision::Decline {
+            door_id_hex: door_hex.clone(),
+            knock_id: id1.clone(),
+        })
+        .await
+        .unwrap(),
+        DoorKnockResolution::Declined
+    );
+    // Drain any pre-Decline duplicate poll events queued before resolve_knock acquired
+    // poll_resolve_lock, then clear id1 from local UI state before the re-knock.
+    drain_door_events_at(&mut state, &mut door, Instant::now());
+    state.remove_resolved_request("farm", Some(&door_hex), &id1);
+    assert!(
+        fx.mock
+            .lock()
+            .unwrap()
+            .doors
+            .get(&door_hex)
+            .unwrap()
+            .1
+            .is_empty()
+    );
+
+    // Same `pk_device` re-knocks (fresh `drop_id`) -> MUST NOT be suppressed by dismissed_knocks!
+    let k2 = crate::ops::pobox_door::submit_pobox_knock(
+        &mut joiner_store,
+        &joiner_kc,
+        &client,
+        &active.door_code,
+        "bob",
+        "bob-box",
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(k1.device_pubkey, k2.device_pubkey);
+
+    let mut arrived2 = false;
+    for _ in 0..80 {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        drain_door_events_at(&mut state, &mut door, Instant::now());
+        if state.queued_door_knocks.len() == 1 {
+            arrived2 = true;
+            break;
+        }
+    }
+    assert!(
+        arrived2,
+        "legitimate re-knock after Decline from same pk_device must appear in pending_knocks"
+    );
+    let id2 = state.queued_door_knocks[0].knock_id.clone();
+    assert_ne!(id2, id1);
+
+    let approved = door
+        .resolve_knock(DoorKnockDecision::Approve {
+            door_id_hex: door_hex,
+            knock_id: id2,
+            confirm_server: None,
+            confirm_owner_handle: false,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        approved,
+        DoorKnockResolution::ApprovedJoin { ref handle, .. } if handle == "bob"
+    ));
+
+    let _ = std::fs::remove_dir_all(&joiner_dir);
+}
+
+#[tokio::test]
+async fn vt100_pobox_duplicate_drops_same_device_isolate_decline_and_commit_exact_drop() {
+    use super::pobox_door::PoboxDoorController;
+
+    let fx = setup_pobox_tui_fixture("dup-same-pk").await;
+    let config = crate::config::HogmanConfig::default();
+    let mut door = PoboxDoorController::new(fx.state_dir.clone(), true)
+        .with_poll_interval(Duration::from_millis(25));
+    let active = door.open("farm", 3600, 5).await.unwrap();
+    let door_hex = active.window_id_hex.clone();
+
+    let rnd: [u8; 8] = hogman_dag::crypto::random_bytes().expect("rng");
+    let joiner_dir = std::env::temp_dir().join(format!("hm-vt100-dup-pk-{}", hex::encode(rnd)));
+    std::fs::create_dir_all(&joiner_dir).unwrap();
+    let mut joiner_store = crate::state::ClientStore::open(joiner_dir.clone()).unwrap();
+    let joiner_kc = crate::state::InMemoryKeychain::new();
+    let client =
+        crate::registry_client::RegistryClient::new(fx.registry_url.clone(), true).unwrap();
+
+    // Same `pk_device` submits two knocks with different handles/device_names/SAS!
+    let k1 = crate::ops::pobox_door::submit_pobox_knock(
+        &mut joiner_store,
+        &joiner_kc,
+        &client,
+        &active.door_code,
+        "bob-one",
+        "box-1",
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    let k2 = crate::ops::pobox_door::submit_pobox_knock(
+        &mut joiner_store,
+        &joiner_kc,
+        &client,
+        &active.door_code,
+        "bob-two",
+        "box-2",
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(k1.device_pubkey, k2.device_pubkey);
+
+    let mut state = TuiState::new(
+        Some("farm".to_owned()),
+        load_tui_snapshot(&fx.state_dir, false, &config).await,
+    );
+    state.active_door = Some(active.clone());
+
+    let mut both_arrived = false;
+    for _ in 0..80 {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        drain_door_events_at(&mut state, &mut door, Instant::now());
+        if state.queued_door_knocks.len() == 2 {
+            both_arrived = true;
+            break;
+        }
+    }
+    assert!(
+        both_arrived,
+        "two drops from same pk_device must both surface with distinct drop_id knock_ids"
+    );
+    let drop1_view = state
+        .queued_door_knocks
+        .iter()
+        .find(|k| k.handle == "bob-one")
+        .unwrap()
+        .clone();
+    let drop2_view = state
+        .queued_door_knocks
+        .iter()
+        .find(|k| k.handle == "bob-two")
+        .unwrap()
+        .clone();
+    assert_ne!(drop1_view.knock_id, drop2_view.knock_id);
+    assert_eq!(drop1_view.sas_code, k1.sas);
+    assert_eq!(drop2_view.sas_code, k2.sas);
+
+    // Declining `drop_1` acks ONLY `drop_1` and MUST NOT suppress `drop_2`!
+    assert_eq!(
+        door.resolve_knock(DoorKnockDecision::Decline {
+            door_id_hex: door_hex.clone(),
+            knock_id: drop1_view.knock_id.clone(),
+        })
+        .await
+        .unwrap(),
+        DoorKnockResolution::Declined
+    );
+    state.remove_resolved_request("farm", Some(&door_hex), &drop1_view.knock_id);
+    assert_eq!(
+        fx.mock
+            .lock()
+            .unwrap()
+            .doors
+            .get(&door_hex)
+            .unwrap()
+            .1
+            .len(),
+        1,
+        "declining drop_1 must delete only drop_1"
+    );
+
+    // Submit a 3rd drop from the same `pk_device` so 2 drops (`bob-two`, `bob-three`) coexist.
+    let k3 = crate::ops::pobox_door::submit_pobox_knock(
+        &mut joiner_store,
+        &joiner_kc,
+        &client,
+        &active.door_code,
+        "bob-three",
+        "box-3",
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(k2.device_pubkey, k3.device_pubkey);
+
+    let mut pair_arrived = false;
+    for _ in 0..80 {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        drain_door_events_at(&mut state, &mut door, Instant::now());
+        if state.queued_door_knocks.len() == 2
+            && state
+                .queued_door_knocks
+                .iter()
+                .any(|k| k.handle == "bob-two")
+            && state
+                .queued_door_knocks
+                .iter()
+                .any(|k| k.handle == "bob-three")
+        {
+            pair_arrived = true;
+            break;
+        }
+    }
+    assert!(
+        pair_arrived,
+        "drop_2 must remain visible alongside new drop_3 from same pk_device"
+    );
+    let drop3_view = state
+        .queued_door_knocks
+        .iter()
+        .find(|k| k.handle == "bob-three")
+        .unwrap()
+        .clone();
+    assert_ne!(drop2_view.knock_id, drop3_view.knock_id);
+
+    // Approve `drop_3` specifically -> MUST commit `bob-three` / `box-3` (zero bait-and-switch)!
+    let approved = door
+        .resolve_knock(DoorKnockDecision::Approve {
+            door_id_hex: door_hex,
+            knock_id: drop3_view.knock_id,
+            confirm_server: None,
+            confirm_owner_handle: false,
+        })
+        .await
+        .unwrap();
+    assert!(matches!(
+        approved,
+        DoorKnockResolution::ApprovedJoin {
+            ref handle,
+            ref device_name,
+            ..
+        } if handle == "bob-three" && device_name == "box-3"
+    ));
+
+    let _ = std::fs::remove_dir_all(&joiner_dir);
+}
+
+#[tokio::test]
+async fn vt100_pobox_resolve_knock_fails_closed_on_mismatched_door_or_missing_drop() {
+    use super::pobox_door::PoboxDoorController;
+
+    let fx = setup_pobox_tui_fixture("resolve-fail-closed").await;
+    let config = crate::config::HogmanConfig::default();
+    let mut door = PoboxDoorController::new(fx.state_dir.clone(), true)
+        .with_poll_interval(Duration::from_millis(25));
+
+    // 1. No active door -> Decline MUST fail closed (never silently return Ok(Declined)!).
+    let no_door_err = door
+        .resolve_knock(DoorKnockDecision::Decline {
+            door_id_hex: "11".repeat(16),
+            knock_id: "22".repeat(32),
+        })
+        .await
+        .expect_err("Decline with no active door must fail closed");
+    assert!(no_door_err.to_string().contains("no active PO Box door"));
+
+    // 2. Active door with 1 pending knock -> mismatched door_id_hex MUST fail closed for both
+    //    Decline and Approve, leaving the server drop untouched!
+    let active = door.open("farm", 3600, 5).await.unwrap();
+    let door_hex = active.window_id_hex.clone();
+    let _bob =
+        submit_test_join_knock(&fx.registry_url, &active.door_code, "bob", "bob-box", false).await;
+
+    let mut state = TuiState::new(
+        Some("farm".to_owned()),
+        load_tui_snapshot(&fx.state_dir, false, &config).await,
+    );
+    state.active_door = Some(active);
+    let mut arrived = false;
+    for _ in 0..80 {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        drain_door_events_at(&mut state, &mut door, Instant::now());
+        if state.queued_door_knocks.len() == 1 {
+            arrived = true;
+            break;
+        }
+    }
+    assert!(arrived);
+    let bob_knock_id = state.queued_door_knocks[0].knock_id.clone();
+
+    let mismatch_dec = door
+        .resolve_knock(DoorKnockDecision::Decline {
+            door_id_hex: "ff".repeat(16),
+            knock_id: bob_knock_id.clone(),
+        })
+        .await
+        .expect_err("Decline with mismatched door_id_hex must fail closed");
+    assert!(mismatch_dec.to_string().contains("does not match"));
+
+    let mismatch_app = door
+        .resolve_knock(DoorKnockDecision::Approve {
+            door_id_hex: "ff".repeat(16),
+            knock_id: bob_knock_id,
+            confirm_server: None,
+            confirm_owner_handle: false,
+        })
+        .await
+        .expect_err("Approve with mismatched door_id_hex must fail closed");
+    assert!(mismatch_app.to_string().contains("does not match"));
+
+    // 3. Matching door_id_hex with missing knock_id -> MUST fail closed!
+    let missing_dec = door
+        .resolve_knock(DoorKnockDecision::Decline {
+            door_id_hex: door_hex.clone(),
+            knock_id: "00".repeat(32),
+        })
+        .await
+        .expect_err("Decline with missing knock_id must fail closed");
+    assert!(missing_dec.to_string().contains("no longer available"));
+
+    // Server drop was NEVER acked/deleted by any failed resolve_knock call.
+    assert_eq!(
+        fx.mock
+            .lock()
+            .unwrap()
+            .doors
+            .get(&door_hex)
+            .unwrap()
+            .1
+            .len(),
+        1
+    );
+    assert!(fx.mock.lock().unwrap().acked_door_drops.is_empty());
+}
+
+#[tokio::test]
+async fn vt100_pobox_add_own_device_acks_invalid_and_wants_host_drops_unwedging_slot() {
+    use super::pobox_door::PoboxDoorController;
+    use hogman_dag::pobox::{
+        KnockPayload, POBOX_VERSION, compute_door_drop_id, parse_door_key, seal_door_drop,
+        verify_door_payload_bytes,
+    };
+    use hogman_dag::{CanonicalCbor, Ed25519Signature, HybridKemKeyPair, SigAlg, sign_device_pop};
+
+    let fx = setup_pobox_tui_fixture("add-own-unwedge").await;
+    let member_ctx = CommandContext {
+        state_dir: fx.member_state_dir.clone(),
+        using_default_state_dir: false,
+        allow_insecure_http: true,
+        config: crate::config::HogmanConfig::default(),
+    };
+    let mut mem_door = PoboxDoorController::new(fx.member_state_dir.clone(), true)
+        .with_poll_interval(Duration::from_millis(25));
+    let opened = mem_door.open("farm", 3600, 1).await.unwrap();
+    assert_eq!(opened.door_kind, DoorKind::AddOwnDevice);
+    assert_eq!(opened.max_knocks, 1);
+    let door_hex = opened.window_id_hex.clone();
+
+    // 1. Inject corrupt drop wedging the 1/1 AddOwnDevice slot -> live poller MUST ack it!
+    let junk = b"corrupt-add-own-drop".to_vec();
+    let junk_id = compute_door_drop_id(&junk);
+    fx.mock
+        .lock()
+        .unwrap()
+        .doors
+        .get_mut(&door_hex)
+        .unwrap()
+        .1
+        .push(junk);
+
+    let mut unwedged_corrupt = false;
+    for _ in 0..80 {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let st = fx.mock.lock().unwrap();
+        if st.acked_door_drops.contains(&junk_id) && st.doors.get(&door_hex).unwrap().1.is_empty() {
+            unwedged_corrupt = true;
+            break;
+        }
+    }
+    assert!(
+        unwedged_corrupt,
+        "poll_door_once must ack invalid drops on 1/1 AddOwnDevice doors to un-wedge the slot"
+    );
+
+    // 2. Inject a validly sealed drop from an already-active device (`fx.sk_member`) wedging the
+    //    1/1 slot -> live poller MUST ack it too so the 1/1 slot is never wedged!
+    let (parsed_door_id, payload_pin, door_secret) = parse_door_key(&opened.door_code).unwrap();
+    let door_cbor = fx
+        .mock
+        .lock()
+        .unwrap()
+        .doors
+        .get(&door_hex)
+        .unwrap()
+        .0
+        .clone();
+    let door_payload =
+        verify_door_payload_bytes(&door_cbor, &parsed_door_id, &payload_pin).unwrap();
+    let active_kem = HybridKemKeyPair::generate().unwrap();
+    let active_ek = active_kem.public_key().unwrap();
+    let mut active_knock = KnockPayload {
+        version: POBOX_VERSION,
+        door_id: parsed_door_id,
+        group_id: fx.group_id,
+        opener_pubkey: fx.sk_member.public_key(),
+        pk_device: fx.sk_member.public_key(),
+        device_key_alg: SigAlg::Ed25519,
+        ek_device: active_ek.clone(),
+        device_pop: sign_device_pop(&fx.sk_member, &fx.group_id, &active_ek).unwrap(),
+        handle: "alice".to_owned(),
+        device_name: "dup-active".to_owned(),
+        wants_host: false,
+        sent_at_unix: crate::ops::unix_now_secs(),
+        sig: Ed25519Signature([0u8; 64]),
+    };
+    active_knock.sign(&fx.sk_member).unwrap();
+    let active_raw = seal_door_drop(&door_payload, &door_secret, &active_knock)
+        .unwrap()
+        .to_canonical_cbor()
+        .unwrap();
+    let active_id = compute_door_drop_id(&active_raw);
+    fx.mock
+        .lock()
+        .unwrap()
+        .doors
+        .get_mut(&door_hex)
+        .unwrap()
+        .1
+        .push(active_raw);
+
+    let mut unwedged_active = false;
+    for _ in 0..80 {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let st = fx.mock.lock().unwrap();
+        if st.acked_door_drops.contains(&active_id) && st.doors.get(&door_hex).unwrap().1.is_empty()
+        {
+            unwedged_active = true;
+            break;
+        }
+    }
+    assert!(
+        unwedged_active,
+        "poll_door_once must ack already-active drops on AddOwnDevice doors"
+    );
+
+    // 3. Stop poller and verify `inspect_pen_pending_approvals`: passive does NOT mutate server,
+    //    recovery (`auto_handle_recovery = true`) DOES ack invalid drops on AddOwnDevice!
+    drop(mem_door);
+    let junk2 = b"corrupt-add-own-drop-2".to_vec();
+    let junk2_id = compute_door_drop_id(&junk2);
+    fx.mock
+        .lock()
+        .unwrap()
+        .doors
+        .get_mut(&door_hex)
+        .unwrap()
+        .1
+        .push(junk2);
+
+    let _ = execute_refresh_approvals(member_ctx.clone(), "farm".to_owned(), false).await;
+    assert_eq!(
+        fx.mock
+            .lock()
+            .unwrap()
+            .doors
+            .get(&door_hex)
+            .unwrap()
+            .1
+            .len(),
+        1,
+        "passive refresh on AddOwnDevice must NEVER mutate server state"
+    );
+
+    let _ = execute_refresh_approvals(member_ctx, "farm".to_owned(), true).await;
+    assert!(
+        fx.mock
+            .lock()
+            .unwrap()
+            .doors
+            .get(&door_hex)
+            .unwrap()
+            .1
+            .is_empty(),
+        "recovery refresh on AddOwnDevice must ack invalid drops"
+    );
+    assert!(fx.mock.lock().unwrap().acked_door_drops.contains(&junk2_id));
+
+    // 4. Member's real device can now knock cleanly on the un-wedged 1/1 slot!
+    let phone = submit_test_join_knock(
+        &fx.registry_url,
+        &opened.door_code,
+        "alice",
+        "alice-real-phone",
+        false,
+    )
+    .await;
+    assert_eq!(phone.device_name, "alice-real-phone");
+    assert_eq!(
+        fx.mock
+            .lock()
+            .unwrap()
+            .doors
+            .get(&door_hex)
+            .unwrap()
+            .1
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn vt100_pobox_add_own_device_rejects_max_drops_gt_1_and_stale_owner_after_rotate() {
+    use super::pobox_door::PoboxDoorController;
+    use hogman_dag::{
+        Ed25519SecretKey, Gmk, HybridKemKeyPair, LogOp, PROTOCOL_VERSION, RotateOwnerOp, SigAlg,
+        UnsignedLogEntry, compute_key_commit, compute_owner_ek_hash, encrypt_directory,
+        sign_acme_owner_rotate, sign_epoch_freshness_attestation, sign_pen_slug_binding, wrap_gmk,
+    };
+    use std::collections::BTreeSet;
+
+    let fx = setup_pobox_tui_fixture("p1-3-tui").await;
+
+    // 1. Non-owner passing max_drops = 2 / 10 / 100 MUST fail closed in PoboxDoorController::open.
+    let mut mem_door = PoboxDoorController::new(fx.member_state_dir.clone(), true);
+    for bad in [2u8, 10, 100] {
+        let err = mem_door
+            .open("farm", 3600, bad)
+            .await
+            .expect_err("non-owner max_drops > 1 must fail closed");
+        assert!(
+            err.to_string()
+                .contains("AddOwnDevice doors only support max_drops = 1"),
+            "unexpected error for {bad}: {err}"
+        );
+    }
+    assert!(fx.mock.lock().unwrap().doors.is_empty());
+
+    // 2. Remote `RotateOwner` rotates ownership away from the owner device while keeping its
+    //    device key active. Stale local owner calling `PoboxDoorController::open("farm", 3600, 100)`
+    //    (as `OpenDoorConfig` would before snapshot refresh) MUST fail closed instead of opening
+    //    an `AddOwnDevice` door with `max_drops = 100`!
+    let mut owner_store = crate::state::ClientStore::open(fx.state_dir.clone()).unwrap();
+    let state = owner_store
+        .load_pen_authority_log(&fx.group_id)
+        .unwrap()
+        .unwrap();
+    let owner_rec = owner_store.get_pen(&fx.group_id).unwrap().clone();
+    let sk_owner_new = Ed25519SecretKey::generate().unwrap();
+    let owner_kp_new = HybridKemKeyPair::generate().unwrap();
+    let owner_ek_new = owner_kp_new.public_key().unwrap();
+    let owner_ek_hash_new = compute_owner_ek_hash(&owner_ek_new).unwrap();
+    let gmk2 = Gmk::generate().unwrap();
+    let mut dir2 = owner_rec.directory.clone().unwrap();
+    dir2.owner_ek = Some(owner_ek_new);
+    dir2.pen_slug_binding =
+        Some(sign_pen_slug_binding(&sk_owner_new, fx.group_id, 2, "farm").unwrap());
+    let enc_dir2 = encrypt_directory(&gmk2, &fx.group_id, 2, 2, 2, &fx.pk_recovery, &dir2).unwrap();
+    let rec_wrap2 = wrap_gmk(&gmk2, &fx.ek_recovery, &fx.group_id, 2, 2, &fx.pk_recovery).unwrap();
+    let rotate_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: fx.group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: 2,
+        recovery_epoch: 1,
+        author: fx.pk_recovery,
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(rec_wrap2.wrap_alg),
+        op: LogOp::RotateOwner(Box::new(RotateOwnerOp {
+            new_owner_epoch: 2,
+            pk_owner_new: sk_owner_new.public_key(),
+            pk_owner_new_alg: SigAlg::Ed25519,
+            revoked_device_pubkeys: BTreeSet::new(),
+            gmk_epoch: 2,
+            key_commit: compute_key_commit(&fx.group_id, 2, 2, &gmk2),
+            recovery_wrap: rec_wrap2,
+            directory: enc_dir2,
+            ns1_rotate_sig: sign_acme_owner_rotate(
+                &fx.sk_recovery,
+                &fx.group_id,
+                2,
+                &sk_owner_new.public_key(),
+            ),
+            freshness_attestation: sign_epoch_freshness_attestation(
+                &fx.sk_recovery,
+                fx.group_id,
+                2,
+                1,
+                state.head_seq(),
+                state.head_hash().0,
+                crate::ops::unix_now_secs() - 10,
+            )
+            .unwrap(),
+            owner_ek_hash: Some(owner_ek_hash_new),
+        })),
+    }
+    .sign(&fx.sk_recovery)
+    .unwrap();
+    fx.mock
+        .lock()
+        .unwrap()
+        .entries
+        .push((rotate_entry.body.seq, rotate_entry));
+
+    let mut stale_owner_door = PoboxDoorController::new(fx.state_dir.clone(), true);
+    let err = stale_owner_door
+        .open("farm", 3600, 100)
+        .await
+        .expect_err("stale local owner after RotateOwner must fail closed on max_drops = 100");
+    assert!(
+        err.to_string().contains("no longer the pen owner")
+            && err.to_string().contains("max_drops = 1"),
+        "unexpected stale-owner error: {err}"
+    );
+    assert!(fx.mock.lock().unwrap().doors.is_empty());
+}
+
+#[tokio::test]
+async fn vt100_pobox_attach_reconstructs_key_polls_knocks_and_handles_edge_cases() {
+    use super::pobox_door::PoboxDoorController;
+    use crate::ops::pobox_door::open_pobox_door;
+    use crate::state::{
+        ClientStore, KeychainSlot, KeychainStore, LocalFileKeychain, list_door_index,
+        load_door_secret,
+    };
+
+    let fx = setup_pobox_tui_fixture("door-reattach").await;
+    let config = crate::config::HogmanConfig::default();
+
+    // 1. Open a PO Box door outside `vt100` (simulating shell `hogman open`).
+    let opened = {
+        let mut store = ClientStore::open(fx.state_dir.clone()).unwrap();
+        let kc = LocalFileKeychain::open(fx.state_dir.join("keys")).unwrap();
+        open_pobox_door(&mut store, &kc, "farm", 600, Some(10), true)
+            .await
+            .unwrap()
+    };
+    let door_hex = hex::encode(opened.door_id);
+
+    // Snapshot sees the shell-opened door in `open_doors_by_pen`.
+    let snap = load_tui_snapshot(&fx.state_dir, false, &config).await;
+    assert_eq!(
+        snap.open_doors_by_pen
+            .get("farm")
+            .map(|b| b.door_id_hex.as_str()),
+        Some(door_hex.as_str())
+    );
+
+    // 2. Fresh `PoboxDoorController::attach` reconstructs exact `hgd1.` key and starts live poller.
+    let mut door = PoboxDoorController::new(fx.state_dir.clone(), true)
+        .with_poll_interval(Duration::from_millis(25));
+    let attached = match door.attach("farm", &door_hex).await.unwrap() {
+        AttachDoorOutcome::Attached(view) => view,
+        other => panic!("expected Attached, got {other:?}"),
+    };
+    assert_eq!(attached.window_id_hex, door_hex);
+    assert_eq!(attached.door_code, *opened.door_key);
+    assert_eq!(attached.door_kind, DoorKind::JoinPen);
+    assert_eq!(attached.max_knocks, 10);
+
+    // Submit a knock using the reconstructed key and verify the attached live poller delivers it!
+    let dave = submit_test_join_knock(
+        &fx.registry_url,
+        &attached.door_code,
+        "dave",
+        "dave-laptop",
+        false,
+    )
+    .await;
+    let mut delivered = None;
+    for _ in 0..80 {
+        while let Some(ev) = door.poll_event() {
+            if let DoorEvent::Updated(view) = ev
+                && view
+                    .pending_knocks
+                    .iter()
+                    .any(|k| k.handle == "dave" && k.sas_code == dave.sas)
+            {
+                delivered = Some(view);
+                break;
+            }
+        }
+        if delivered.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        delivered.is_some(),
+        "attached live poller must deliver incoming knocks"
+    );
+
+    // Close attached door cleanly and verify both remote & local secret are cleared.
+    let close_msg = door.close(Some("farm"), None).await.unwrap();
+    assert!(close_msg.contains("Closed door"));
+    assert!(fx.mock.lock().unwrap().doors.is_empty());
+
+    // 3. Remotely closed door -> `attach` returns `RemoteClosedOrExpired` and wipes stale local index.
+    let opened2 = {
+        let mut store = ClientStore::open(fx.state_dir.clone()).unwrap();
+        let kc = LocalFileKeychain::open(fx.state_dir.join("keys")).unwrap();
+        open_pobox_door(&mut store, &kc, "farm", 600, Some(10), true)
+            .await
+            .unwrap()
+    };
+    let door2_hex = hex::encode(opened2.door_id);
+    fx.mock.lock().unwrap().doors.clear();
+    let outcome2 = door.attach("farm", &door2_hex).await.unwrap();
+    assert_eq!(outcome2, AttachDoorOutcome::RemoteClosedOrExpired);
+    {
+        let store = ClientStore::open(fx.state_dir.clone()).unwrap();
+        let kc = LocalFileKeychain::open(fx.state_dir.join("keys")).unwrap();
+        assert!(list_door_index(&store).unwrap().is_empty());
+        assert!(load_door_secret(&kc, &opened2.door_id).unwrap().is_none());
+    }
+
+    // 4. Missing keychain secret -> `attach` returns `MissingLocalSecret`.
+    let opened3 = {
+        let mut store = ClientStore::open(fx.state_dir.clone()).unwrap();
+        let kc = LocalFileKeychain::open(fx.state_dir.join("keys")).unwrap();
+        open_pobox_door(&mut store, &kc, "farm", 600, Some(10), true)
+            .await
+            .unwrap()
+    };
+    let door3_hex = hex::encode(opened3.door_id);
+    {
+        let kc = LocalFileKeychain::open(fx.state_dir.join("keys")).unwrap();
+        kc.delete_secret(&KeychainSlot::door_hybrid_kem(opened3.door_id))
+            .unwrap();
+    }
+    let outcome3 = door.attach("farm", &door3_hex).await.unwrap();
+    assert_eq!(outcome3, AttachDoorOutcome::MissingLocalSecret);
+    let _ = door.close(Some("farm"), Some(&door3_hex)).await.unwrap();
+
+    // 5. Transient network error -> `attach` STILL attaches locally with reconstructed key and
+    //    queues a non-secret warning log.
+    let opened4 = {
+        let mut store = ClientStore::open(fx.state_dir.clone()).unwrap();
+        let kc = LocalFileKeychain::open(fx.state_dir.join("keys")).unwrap();
+        open_pobox_door(&mut store, &kc, "farm", 600, Some(10), true)
+            .await
+            .unwrap()
+    };
+    let door4_hex = hex::encode(opened4.door_id);
+    let dead_port = {
+        let sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        sock.local_addr().unwrap().port()
+    };
+    let orig_url = {
+        let mut store = ClientStore::open(fx.state_dir.clone()).unwrap();
+        let mut rec = store.get_pen(&fx.group_id).unwrap().clone();
+        let orig = rec.registry_url.clone();
+        rec.registry_url = url::Url::parse(&format!("http://127.0.0.1:{dead_port}")).unwrap();
+        store.upsert_pen(rec).unwrap();
+        orig
+    };
+    let attached4 = match door.attach("farm", &door4_hex).await.unwrap() {
+        AttachDoorOutcome::Attached(view) => view,
+        other => panic!("offline/transient attach must still succeed locally, got {other:?}"),
+    };
+    assert_eq!(attached4.door_code, *opened4.door_key);
+    let mut saw_warn = false;
+    while let Some(ev) = door.poll_event() {
+        if let DoorEvent::Log(LogLevel::Warn, msg) = ev {
+            assert!(!msg.contains("hgd1."));
+            assert!(!msg.contains(opened4.door_key.as_str()));
+            saw_warn = true;
+        }
+    }
+    assert!(
+        saw_warn,
+        "expected non-secret warning event on registry error"
+    );
+
+    // Restore registry URL and close door cleanly.
+    {
+        let mut store = ClientStore::open(fx.state_dir.clone()).unwrap();
+        let mut rec = store.get_pen(&fx.group_id).unwrap().clone();
+        rec.registry_url = orig_url;
+        store.upsert_pen(rec).unwrap();
+    }
+    let _ = door.close(Some("farm"), None).await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// 17. Typography Overhaul, Activity Gutter/Dedup, MUD Messages, Unread Badges,
+//     and Arrow-Key Tab Navigation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn activity_tab_renders_gutter_normal_body_hanging_indent_dedup_and_tracing_strip() {
+    use ratatui::style::Modifier;
+
+    let theme = Theme::amber();
+    let mut state = sample_populated_state();
+    state.log_lines.clear();
+    state.unread_activity_warn = false;
+
+    // 1. format_safe_error redacts hgd1. door keys before sanitizing.
+    let safe_err = format_safe_error("Door poll failed", format!("bad key {SAMPLE_DOOR_KEY_94}"));
+    assert!(
+        !safe_err.contains("hgd1.9kLm"),
+        "format_safe_error must redact door keys: {safe_err}"
+    );
+
+    // 2. Push OK, WARN (with hanging-indent wrap & indented subline), ERR, INFO, CMD, and repeats.
+    let ts_base = 12 * 3_600 + 34 * 60; // 12:34 UTC
+    state.push_log_at(LogLevel::Ok, "Synced 'homepen': seq=12.", ts_base);
+    state.push_log_at(
+        LogLevel::Warn,
+        "WARNING_BODY_SENTINEL with extra explanatory text that wraps cleanly across a narrow eighty column terminal pane",
+        ts_base + 60,
+    );
+    state.push_log_at(
+        LogLevel::Info,
+        "       fix: run hogman service install",
+        ts_base + 60,
+    );
+    state.push_log_at(LogLevel::Error, "ERR_BODY_SENTINEL failed", ts_base + 120);
+    state.push_log_at(LogLevel::Command, "sync homepen", ts_base + 180);
+
+    // Consecutive duplicate collapsing: 3 identical WARN retries collapse into 1 entry `(×3)`,
+    // without re-triggering unread_activity_warn once cleared.
+    state.set_right_tab(RightTab::Details);
+    state.push_log_at(LogLevel::Warn, "Door poll retrying", ts_base + 240);
+    assert!(state.unread_activity_warn);
+    state.unread_activity_warn = false;
+    state.push_log_at(LogLevel::Warn, "Door poll retrying", ts_base + 300);
+    state.push_log_at(LogLevel::Warn, "Door poll retrying", ts_base + 360);
+    assert!(
+        !state.unread_activity_warn,
+        "duplicate retries must not re-trigger unread_activity_warn"
+    );
+    let last = state.log_lines.last().expect("last log");
+    assert_eq!(last.repeat_count, 3);
+    assert_eq!(last.timestamp_unix, ts_base + 360);
+
+    // Tracing RFC3339 prefix stripping & level mapping + duplicate collapsing across timestamps.
+    push_tracing_line(
+        &mut state,
+        "2026-12-24T22:34:48.123456Z  WARN hogman_cli::net: relay retry",
+    );
+    push_tracing_line(
+        &mut state,
+        "2026-12-24T22:34:50.654321Z  WARN hogman_cli::net: relay retry",
+    );
+    push_tracing_line(
+        &mut state,
+        "2026-12-24T22:34:51Z ERROR hogman_cli::net: tunnel closed",
+    );
+    push_tracing_line(
+        &mut state,
+        "2026-12-24T22:34:52Z  INFO hogman_cli::net: reconnected",
+    );
+    let n = state.log_lines.len();
+    assert_eq!(state.log_lines[n - 3].level, LogLevel::Warn);
+    assert_eq!(state.log_lines[n - 3].text, "hogman_cli::net: relay retry");
+    assert_eq!(state.log_lines[n - 3].repeat_count, 2);
+    assert_eq!(state.log_lines[n - 2].level, LogLevel::Error);
+    assert_eq!(
+        state.log_lines[n - 2].text,
+        "hogman_cli::net: tunnel closed"
+    );
+    assert_eq!(state.log_lines[n - 1].level, LogLevel::Info);
+    assert_eq!(state.log_lines[n - 1].text, "hogman_cli::net: reconnected");
+
+    // Render Activity tab at 80x32 and inspect badges, normal-weight body, hanging indent,
+    // subline attachment, blank separator, and `(×3)` repeat counter.
+    state.set_right_tab(RightTab::Activity);
+    let term = render_to_terminal(80, 32, &state, &theme);
+    let rows = buffer_rows(&term);
+    let full = rows.join("\n");
+
+    assert!(
+        full.contains("12:34 OK    Synced 'homepen': seq=12."),
+        "{full}"
+    );
+    assert!(full.contains("12:35 WARN  WARNING_BODY_SENTINEL"), "{full}");
+    assert!(
+        full.contains("12:36 ERR   ERR_BODY_SENTINEL failed"),
+        "{full}"
+    );
+    assert!(full.contains("12:37 CMD   sync homepen"), "{full}");
+    assert!(
+        full.contains("12:40 WARN  Door poll retrying (×3)"),
+        "{full}"
+    );
+    assert!(full.contains("hogman_cli::net: relay retry (×2)"), "{full}");
+    assert!(
+        !full.contains("2026-12-24T22:34"),
+        "tracing RFC3339 timestamps must be stripped:\n{full}"
+    );
+
+    // Warning body text must NOT have Modifier::BOLD; WARN badge MUST have Modifier::BOLD!
+    let buf = term.backend().buffer();
+    let warn_row_idx = rows
+        .iter()
+        .position(|r| r.contains("12:35 WARN  WARNING_BODY_SENTINEL"))
+        .expect("warn row");
+    let warn_row = &rows[warn_row_idx];
+    let warn_byte = warn_row.find("WARN").expect("WARN col");
+    let warn_x = warn_row[..warn_byte].chars().count() as u16;
+    assert!(
+        buf.cell((warn_x, warn_row_idx as u16))
+            .unwrap()
+            .modifier
+            .contains(Modifier::BOLD),
+        "WARN badge must be BOLD"
+    );
+    let body_byte = warn_row.find("WARNING_BODY_SENTINEL").expect("body col");
+    let body_x = warn_row[..body_byte].chars().count() as u16;
+    for dx in 0.."WARNING_BODY_SENTINEL".len() as u16 {
+        let cell = buf.cell((body_x + dx, warn_row_idx as u16)).unwrap();
+        assert!(
+            !cell.modifier.contains(Modifier::BOLD),
+            "warning body cell must NOT be BOLD: {cell:?}"
+        );
+    }
+
+    // Continuation row of wrapped warning must align at hanging indent 12 (same x as body_x)!
+    let cont_row = &rows[warn_row_idx + 1];
+    let first_non_space_x = (warn_x.saturating_sub(6)..79)
+        .find(|&x| {
+            let sym = buf.cell((x, (warn_row_idx + 1) as u16)).unwrap().symbol();
+            sym != " " && sym != "│"
+        })
+        .expect("continuation content");
+    assert_eq!(
+        first_non_space_x, body_x,
+        "wrapped Activity continuation row must align at gutter indent 12:\n{cont_row:?}"
+    );
+
+    // Indented `fix:` subline must attach immediately below the wrapped warning (no blank line)
+    // and align at indent 12 (`body_x`), whereas the next entry (`12:36 ERR`) has a blank row before it.
+    let fix_row_idx = rows
+        .iter()
+        .position(|r| r.contains("fix: run hogman service install"))
+        .expect("fix subline row");
+    let fix_byte = rows[fix_row_idx].find("fix:").expect("fix col");
+    let fix_x = rows[fix_row_idx][..fix_byte].chars().count() as u16;
+    assert_eq!(fix_x, body_x, "fix subline must align at indent 12");
+    let prev_before_fix = rows[fix_row_idx - 1].trim();
+    assert!(
+        !prev_before_fix.ends_with("││") && prev_before_fix.contains("pane"),
+        "fix subline must stay attached without blank line; prev row: {:?}",
+        rows[fix_row_idx - 1]
+    );
+    let err_row_idx = rows
+        .iter()
+        .position(|r| r.contains("12:36 ERR"))
+        .expect("err row");
+    let blank_between = &rows[err_row_idx - 1];
+    let right_slice: String = blank_between.chars().skip(usize::from(warn_x)).collect();
+    assert!(
+        right_slice.trim_end_matches('│').trim().is_empty(),
+        "expected blank separator row between distinct Activity entries, got: {blank_between:?}"
+    );
+}
+
+#[test]
+fn mud_messages_stream_local_dm_echo_pen_unread_badges_and_shout_alert() {
+    let theme = Theme::amber();
+    let mut state = sample_multi_pen_state();
+    // Ensure pen-a and pen-b start with 0 messages seen.
+    assert_eq!(state.active_pen.as_deref(), Some("pen-a"));
+    assert_eq!(state.right_tab, RightTab::Details);
+    assert_eq!(state.unread_messages_for_pen("pen-a"), 0);
+    assert_eq!(state.unread_messages_for_pen("pen-b"), 0);
+
+    // 1. Arrive 1 incoming DM + 1 shout on `pen-b`, plus a local sent DM echo on `pen-a`!
+    let mut next_snap = state.snapshot.clone();
+    next_snap.sent_dms_by_pen.insert(
+        "pen-a".to_owned(),
+        vec![crate::state::SentDmEntry {
+            msg_id_hex: "aa".repeat(16),
+            recipient: "bob".to_owned(),
+            sent_at_unix: 1_700_000_250,
+            body_text: "Checking backup now".to_owned(),
+            delivered_devices: 1,
+        }],
+    );
+    next_snap.dashboard.pens[1].inbox_messages = vec![
+        AdminInboxMessageView {
+            kind_label: "pinned_shout".to_owned(),
+            sender_handle: "alice".to_owned(),
+            sender_pubkey_hex: "aa".repeat(32),
+            msg_id_hex: "01".repeat(16),
+            sent_at_unix: 1_700_000_100,
+            shout_seq: Some(7),
+            body_text: "Pinned pen-b update".to_owned(),
+            pinned: true,
+        },
+        AdminInboxMessageView {
+            kind_label: "direct_text".to_owned(),
+            sender_handle: "bob".to_owned(),
+            sender_pubkey_hex: "bb".repeat(32),
+            msg_id_hex: "02".repeat(16),
+            sent_at_unix: 1_700_000_200,
+            shout_seq: None,
+            body_text: "Hello from bob".to_owned(),
+            pinned: false,
+        },
+    ];
+    state.apply_snapshot(next_snap);
+
+    // Local sent DM on pen-a MUST NOT count as unread!
+    assert_eq!(state.unread_messages_for_pen("pen-a"), 0);
+    // pen-b has 2 unread items (1 shout + 1 DM), top bar shows [SHOUT], and toast fires!
+    assert_eq!(state.unread_messages_for_pen("pen-b"), 2);
+    assert!(state.any_unread_shout());
     assert!(
         state
-            .log_lines
-            .last()
-            .is_some_and(|l| l.level == LogLevel::Command && l.text == "hogman> /open"),
-        "command must move into terminal pane immediately: {:?}",
-        state.log_lines
-    );
-    let busy_label = match action {
-        PreparedKeyAction::RunSlash {
-            cmd: SlashCommand::Open { .. },
-            busy_label: Some(label),
-        } => label,
-        other => panic!("expected RunSlash(Open) with busy_label, got {other:?}"),
-    };
-    assert!(busy_label.contains("Opening door"));
-
-    // Rendering with busy_status shows animated spinner line + working prompt and hides cursor.
-    state.busy_status = Some((busy_label, 0));
-    let (term0, out0) = render_with_output_to_terminal(100, 24, &state, &Theme::amber());
-    let text0 = buffer_text(&term0);
-    assert!(
-        text0.contains("hogman> /open"),
-        "missing echoed command:\n{text0}"
-    );
-    assert!(
-        text0.contains("[|] Opening door for 'homepen'..."),
-        "missing frame 0 spinner:\n{text0}"
-    );
-    assert!(
-        text0.contains("working..."),
-        "missing busy prompt:\n{text0}"
-    );
-    assert!(
-        out0.cursor_pos.is_none(),
-        "cursor should hide while working"
+            .toast
+            .as_ref()
+            .is_some_and(|(_, msg, _)| msg.contains("SHOUT @alice (pen-b): Pinned pen-b update")),
+        "expected SHOUT toast on arrival, got: {:?}",
+        state.toast
     );
 
-    state.advance_spinner();
-    let text1 = buffer_text(&render_to_terminal(100, 24, &state, &Theme::amber()));
+    let rows_a = buffer_rows(&render_to_terminal(120, 32, &state, &theme));
     assert!(
-        text1.contains("[/] Opening door for 'homepen'..."),
-        "missing frame 1 spinner:\n{text1}"
+        rows_a[0].contains("[SHOUT]"),
+        "top bar must show [SHOUT] badge: {:?}",
+        rows_a[0]
     );
+    assert!(
+        rows_a
+            .iter()
+            .any(|r| r.contains("pen-b") && r.contains("●2")),
+        "[1] Pens must display ●2 unread badge for pen-b:\n{}",
+        rows_a.join("\n")
+    );
+
+    // 2. Switching to pen-b while still on Details MUST NOT clear pen-b's unread badge!
+    assert!(state.select_pen("pen-b"));
+    assert_eq!(state.right_tab, RightTab::Details);
+    assert_eq!(state.unread_messages_for_pen("pen-b"), 2);
+    assert_eq!(state.active_pen_unread_messages(), 2);
+    let rendered_details_b = buffer_text(&render_to_terminal(120, 32, &state, &theme));
+    assert!(
+        rendered_details_b.contains("Messages(2)"),
+        "Messages(2) tab must remain highlighted until opened"
+    );
+
+    // Switching back to pen-a STILL preserves pen-b's unread count.
+    assert!(state.select_pen("pen-a"));
+    assert_eq!(state.unread_messages_for_pen("pen-b"), 2);
+
+    // 3. Open Messages on pen-a -> shows local `DM ->   You to @bob: Checking backup now`!
+    state.toast = None; // Clear bottom shout toast so we inspect pen-a's Messages stream cleanly.
+    state.set_right_tab(RightTab::Messages);
+    let rendered_msg_a = buffer_text(&render_to_terminal(120, 32, &state, &theme));
+    assert!(
+        rendered_msg_a.contains("DM ->   You to @bob: Checking backup now"),
+        "expected local sent DM echo in pen-a Messages:\n{rendered_msg_a}"
+    );
+    // pen-b is NOT selected, so its messages must NOT leak into pen-a (selected pen only!).
+    assert!(!rendered_msg_a.contains("Pinned pen-b update"));
+    assert_eq!(state.unread_messages_for_pen("pen-b"), 2);
+
+    // 4. Switch to pen-b while on Messages -> clears pen-b's unread count & [SHOUT] badge!
+    assert!(state.select_pen("pen-b"));
+    assert_eq!(state.unread_messages_for_pen("pen-b"), 0);
+    assert!(!state.any_unread_shout());
+
+    // Add a local sent DM echo, sealed secret, and agent result to pen-b in chronological order.
+    state.snapshot.sent_dms_by_pen.insert(
+        "pen-b".to_owned(),
+        vec![crate::state::SentDmEntry {
+            msg_id_hex: "cc".repeat(16),
+            recipient: "bob".to_owned(),
+            sent_at_unix: 1_700_000_250,
+            body_text: "Reply from me".to_owned(),
+            delivered_devices: 1,
+        }],
+    );
+    state.snapshot.dashboard.pens[1].sealed_secrets = vec![AdminSealedSecretView {
+        msg_id_hex: "deadbeef".repeat(4),
+        sender_handle: "bob".to_owned(),
+        sender_pubkey_hex: "bb".repeat(32),
+        sent_at_unix: Some(1_700_000_280),
+        expires_at_unix: crate::ops::unix_now_secs() + 3 * 86_400,
+        size_bytes: Some(1024),
+    }];
+    state.snapshot.dashboard.pens[1].agent_results = vec![AdminAgentResultView {
+        msg_id_hex: "cafebabe".repeat(4),
+        sender_handle: "carol".to_owned(),
+        sender_pubkey_hex: "dd".repeat(32),
+        sent_at_unix: 1_700_000_320,
+        size_bytes: 256,
+    }];
+
+    let rows_b = buffer_rows(&render_to_terminal(120, 36, &state, &theme));
+    let full_b = rows_b.join("\n");
+    assert!(!rows_b[0].contains("[SHOUT]"));
+    let y_pin = rows_b
+        .iter()
+        .position(|r| r.contains("[PIN #7] @alice: Pinned pen-b update"))
+        .expect("pinned header");
+    let y_rule = y_pin + 1;
+    assert!(
+        rows_b[y_rule].contains("────────"),
+        "rule must sit immediately below pin; row {y_rule}: {:?}",
+        rows_b[y_rule]
+    );
+
+    let y_shout = rows_b
+        .iter()
+        .position(|r| r.contains("SHOUT   @alice: Pinned pen-b update"))
+        .expect("SHOUT stream row");
+    let y_dm_in = rows_b
+        .iter()
+        .position(|r| r.contains("DM <-   @bob: Hello from bob"))
+        .expect("DM <- row");
+    let y_dm_out = rows_b
+        .iter()
+        .position(|r| r.contains("DM ->   You to @bob: Reply from me"))
+        .expect("DM -> row");
+    let y_sec = rows_b
+        .iter()
+        .position(|r| r.contains("[SECRET deadbeef]"))
+        .expect("SECRET row");
+    let y_agent = rows_b
+        .iter()
+        .position(|r| r.contains("[AGENT cafebabe]"))
+        .expect("AGENT row");
+    assert!(
+        y_pin < y_rule
+            && y_rule < y_shout
+            && y_shout < y_dm_in
+            && y_dm_in < y_dm_out
+            && y_dm_out < y_sec
+            && y_sec < y_agent,
+        "MUD stream must be chronological newest-at-bottom below anchored pin:\n{full_b}"
+    );
+
+    // 5. Scroll-up pause & bottom-pinned auto-follow on Messages tab!
+    let pen_b = &mut state.snapshot.dashboard.pens[1];
+    for i in 0..25 {
+        pen_b.inbox_messages.push(AdminInboxMessageView {
+            kind_label: "direct_text".to_owned(),
+            sender_handle: "bob".to_owned(),
+            sender_pubkey_hex: "bb".repeat(32),
+            msg_id_hex: format!("{i:032x}"),
+            sent_at_unix: 1_700_001_000 + i,
+            shout_seq: None,
+            body_text: format!("stream-history-msg-{i:02}"),
+            pinned: false,
+        });
+    }
+    let (term_bottom, out_bottom) = render_with_output_to_terminal(100, 24, &state, &theme);
+    assert!(out_bottom.right_max_scroll > 0);
+    state.record_right_max_scroll(out_bottom.right_max_scroll);
+    let bottom_text = buffer_text(&term_bottom);
+    assert!(bottom_text.contains("stream-history-msg-24"));
+    assert!(bottom_text.contains("[PIN #7] @alice: Pinned pen-b update"));
+    assert!(bottom_text.contains("↑↓"), "expected scroll indicator");
+
+    // Scroll up with Shift+K -> pauses auto-follow with `[PAUSED · ↓ new]`.
+    let now = Instant::now();
+    let _ = press(&mut state, KeyCode::Char('K'), now);
+    assert!(state.right_scroll_paused[RightTab::Messages.index()]);
+    let paused_text = buffer_text(&render_to_terminal(100, 24, &state, &theme));
+    assert!(paused_text.contains("[PAUSED · ↓ new]"));
+
+    // Scroll back down to bottom -> resumes auto-follow!
+    let _ = press(&mut state, KeyCode::Char('J'), now);
+    assert!(!state.right_scroll_paused[RightTab::Messages.index()]);
+    assert_eq!(state.right_scroll[RightTab::Messages.index()], 0);
+}
+
+#[test]
+fn kv_line_hanging_indent_details_polish_and_arrow_tab_navigation() {
+    use ratatui::style::Modifier;
+
+    let theme = Theme::amber();
+    let now = Instant::now();
+
+    // 1. kv_line ALWAYS guarantees >= 1 trailing space between label and value even for >=14-char labels.
+    let kv = kv_line("Pending buffer:", "2 / 10", theme.base(), &theme);
+    let kv_str: String = kv.spans.iter().map(|s| s.content.as_ref()).collect();
+    assert_eq!(kv_str, "Pending buffer: 2 / 10");
+
+    // 2. wrap_line_with_hanging_indent indents continuation rows, clamps width-indent >= 16, and falls back < 28.
+    let long_kv = kv_line(
+        "Authority:",
+        "seq 12 · owner epoch 1 · GMK epoch 2 with extra wrapped detail",
+        theme.base(),
+        &theme,
+    );
+    let wrapped44 = wrap_line_with_hanging_indent(long_kv.clone(), 44, 15);
+    assert!(wrapped44.len() >= 2);
+    let row1_str: String = wrapped44[1]
+        .spans
+        .iter()
+        .map(|s| s.content.as_ref())
+        .collect();
+    assert!(
+        row1_str.starts_with(&" ".repeat(15)),
+        "expected 15-col hanging indent at width 44, got: {row1_str:?}"
+    );
+    let wrapped24 = wrap_line_with_hanging_indent(long_kv, 24, 15);
+    let narrow_row1: String = wrapped24[1]
+        .spans
+        .iter()
+        .map(|s| s.content.as_ref())
+        .collect();
+    assert!(
+        !narrow_row1.starts_with("   "),
+        "expected fallback indent 0 when width < 28, got: {narrow_row1:?}"
+    );
+
+    // 3. abbreviate_hex formats 64-hex and 32-hex identifiers cleanly.
+    assert_eq!(
+        abbreviate_hex("8b0678a900112233445566778892847b", 8, 5),
+        "8b0678a9…2847b"
+    );
+
+    // 4. Details tab: split Daemon/Hostd, humanized Authority, abbreviated Ed25519 Pub, no (B1)/D-109 jargon.
+    let mut state = sample_populated_state();
+    let details_pen = buffer_text(&render_to_terminal(120, 32, &state, &theme));
+    assert!(details_pen.contains("Daemon:"));
+    assert!(details_pen.contains("Hostd:"));
+    assert!(details_pen.contains("seq 12 · owner epoch 1 · GMK epoch 2"));
+    assert!(details_pen.contains("←/→:tabs"));
+
+    state.focus = FocusPanel::Members;
+    let _ = press(&mut state, KeyCode::Enter, now); // expand @alice
+    let _ = press(&mut state, KeyCode::Char('j'), now); // select laptop
+    let details_dev = buffer_text(&render_to_terminal(120, 32, &state, &theme));
+    assert!(details_dev.contains("aaaaaaaa…aaaaaaaa"));
+    assert!(!details_dev.contains(&"aa".repeat(32)));
+
+    state.active_door = Some(sample_door_view(vec![sample_knock("k1", "654-321", false)]));
+    state
+        .queued_door_knocks
+        .push_back(sample_knock("k1", "654-321", false));
+    state.focus = FocusPanel::DoorsRequests;
+    state.sync_all_panel_selections();
+    let _ = press(&mut state, KeyCode::Char('j'), now);
+    let details_req = buffer_text(&render_to_terminal(120, 32, &state, &theme));
+    assert!(details_req.contains("hidden in passive view"));
+    assert!(!details_req.contains("(B1)"));
+    assert!(!details_req.contains("D-109"));
+
+    // 5. Inactive panel selection highlight spans full row cleanly (amber bg + NO_COLOR underline).
+    state.focus = FocusPanel::Members;
+    let term_amber = render_to_terminal(120, 32, &state, &theme);
+    let rows_amber = buffer_rows(&term_amber);
+    let pen_row_y = rows_amber
+        .iter()
+        .position(|r| r.contains(">") && r.contains("homepen") && r.contains("[active]"))
+        .expect("inactive selected pen row");
+    let active_byte = rows_amber[pen_row_y].find("[active]").expect("[active]");
+    let active_x = rows_amber[pen_row_y][..active_byte].chars().count() as u16;
+    assert_eq!(
+        term_amber
+            .backend()
+            .buffer()
+            .cell((active_x, pen_row_y as u16))
+            .unwrap()
+            .bg,
+        theme.banner_bg,
+        "inactive-selected status badge must carry banner_bg"
+    );
+
+    let mono = Theme::monochrome();
+    let term_mono = render_to_terminal(120, 32, &state, &mono);
+    assert!(
+        term_mono
+            .backend()
+            .buffer()
+            .cell((active_x, pen_row_y as u16))
+            .unwrap()
+            .modifier
+            .contains(Modifier::UNDERLINED),
+        "NO_COLOR inactive-selected status badge must carry UNDERLINED"
+    );
+
+    // 6. Left/Right arrows switch right tabs in normal mode (guarded against Ctrl/Alt) and
+    //    do NOT interfere with modals!
+    assert_eq!(state.right_tab, RightTab::Details);
+    let _ = press(&mut state, KeyCode::Right, now);
+    assert_eq!(state.right_tab, RightTab::Messages);
+    let _ = press(&mut state, KeyCode::Right, now);
+    assert_eq!(state.right_tab, RightTab::Activity);
+    let _ = press(&mut state, KeyCode::Left, now);
+    assert_eq!(state.right_tab, RightTab::Messages);
+    // Ctrl+Right / Alt+Right do NOT switch tabs.
+    let _ = handle_key_event_at(
+        &mut state,
+        KeyCode::Right,
+        KeyModifiers::CONTROL,
+        KeyEventKind::Press,
+        now,
+    );
+    assert_eq!(state.right_tab, RightTab::Messages);
+    let _ = handle_key_event_at(
+        &mut state,
+        KeyCode::Left,
+        KeyModifiers::ALT,
+        KeyEventKind::Press,
+        now,
+    );
+    assert_eq!(state.right_tab, RightTab::Messages);
+
+    // When ComposeMessage modal is open, Left/Right moves cursor inside input without changing tab!
+    let _ = press(&mut state, KeyCode::Char('s'), now);
+    assert!(matches!(
+        state.modal,
+        Some(ModalState::ComposeMessage { .. })
+    ));
+    type_str(&mut state, "ab", now);
+    let _ = press(&mut state, KeyCode::Left, now);
+    assert_eq!(state.right_tab, RightTab::Messages);
+    if let Some(ModalState::ComposeMessage { ref body, .. }) = state.modal {
+        assert_eq!(body.cursor, 1, "Left arrow must move input cursor in modal");
+    }
+    let _ = press(&mut state, KeyCode::Esc, now);
+
+    // When OpenDoorConfig modal is open, Right arrow advances TTL preset without changing tab!
+    state.active_door = None;
+    let _ = press(&mut state, KeyCode::Char('o'), now);
+    assert!(matches!(
+        state.modal,
+        Some(ModalState::OpenDoorConfig {
+            ttl_preset: DoorTtlPreset::OneHour,
+            ..
+        })
+    ));
+    let _ = press(&mut state, KeyCode::Right, now);
+    assert_eq!(state.right_tab, RightTab::Messages);
+    assert!(matches!(
+        state.modal,
+        Some(ModalState::OpenDoorConfig {
+            ttl_preset: DoorTtlPreset::TwentyFourHours,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn members_panel_grouped_dropdown_badges_and_actions() {
+    let now = Instant::now();
+    let theme = Theme::amber();
+    let mut state = sample_populated_state();
+    state.focus = FocusPanel::Members;
+
+    // Default state: grouped by member, collapsed by default, zero [DEV] or [SRV] tags!
+    let collapsed_text = buffer_text(&render_to_terminal(120, 32, &state, &theme));
+    assert!(collapsed_text.contains("[2] Members"));
+    assert!(collapsed_text.contains("▸ @alice"));
+    assert!(collapsed_text.contains("(2)"));
+    assert!(collapsed_text.contains("▸ @bob"));
+    assert!(collapsed_text.contains("▸ @carol"));
+    assert!(!collapsed_text.contains("[DEV]"));
+    assert!(!collapsed_text.contains("[SRV]"));
+    assert!(collapsed_text.contains("Member · @alice · OWNER · YOU"));
+    assert_eq!(state.member_panel_rows().len(), 3);
+
+    // Expanding @alice via Enter shows indented devices with [HOST] only on hosting devices.
+    let _ = press(&mut state, KeyCode::Enter, now);
+    assert!(state.is_member_expanded("alice"));
+    assert_eq!(state.member_panel_rows().len(), 5);
+    let expanded_rows = buffer_rows(&render_to_terminal(120, 32, &state, &theme));
+    assert!(
+        expanded_rows.iter().any(|r| r.contains("▾ @alice")),
+        "expected expanded @alice caret:\n{}",
+        expanded_rows.join("\n")
+    );
+    assert!(
+        expanded_rows
+            .iter()
+            .any(|r| r.contains("laptop*") && r.contains("[HOST]")),
+        "expected hosting device laptop* with [HOST]:\n{}",
+        expanded_rows.join("\n")
+    );
+    assert!(
+        expanded_rows
+            .iter()
+            .any(|r| r.contains("owner-ipad") && !r.contains("[HOST]") && !r.contains("[DEV]")),
+        "expected non-host device owner-ipad without [HOST]/[DEV]:\n{}",
+        expanded_rows.join("\n")
+    );
+
+    // Selecting child device `owner-ipad` shows Device Inspector, and Space collapses back to @alice.
+    let _ = press(&mut state, KeyCode::Char('j'), now); // laptop*
+    let _ = press(&mut state, KeyCode::Char('j'), now); // owner-ipad
+    let dev_details = buffer_text(&render_to_terminal(120, 32, &state, &theme));
+    assert!(dev_details.contains("Device Inspector · @alice / owner-ipad"));
+    assert!(dev_details.contains("device"));
+    assert!(!dev_details.contains("[DEV]"));
+
+    let _ = press(&mut state, KeyCode::Char(' '), now);
+    assert!(!state.is_member_expanded("alice"));
+    assert_eq!(
+        state
+            .panel_state(FocusPanel::Members)
+            .selected_key
+            .as_deref(),
+        Some("member:alice")
+    );
+
+    // Space also toggles expansion on a member row; switching pens resets expanded state.
+    let _ = press(&mut state, KeyCode::Char(' '), now);
+    assert!(state.is_member_expanded("alice"));
+    state.reset_child_panels();
+    assert!(!state.is_member_expanded("alice"));
 }

@@ -1,0 +1,924 @@
+//! Normal-mode keymap handler, bracketed paste guard, allowlisted clipboard resolver, and
+//! panel action triggers for `hogman vt100`.
+
+use std::time::Instant;
+
+use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
+use hogman_dag::HostShareKind;
+use hogman_dag::pobox::DoorKind;
+
+use super::super::commands::check_pen_mutable;
+use super::super::osc8::build_validated_share_https_url;
+use super::super::sanitize::sanitize_single_line;
+use super::super::state::{
+    ComposeField, ComposeMode, DoorPanelRow, DoorTtlPreset, FocusPanel, LogLevel, MemberPanelRow,
+    ModalInput, ModalState, NewShareField, PendingRequestItem, RightTab, TuiState,
+};
+use super::KeyAction;
+use super::modals::handle_modal_key_event;
+
+/// Handles a bracketed paste event fail-closed (`N3`):
+/// - STRICTLY disabled inside confirmation modals (`Approve*`, `KickDevice`, `RemoveShare`).
+/// - Rejects all multi-line pastes (`\r` / `\n`) and oversize pastes (`> 4096` bytes before or
+///   after sanitization) in editable non-confirmation modals (`NewShare`, `ComposeMessage`).
+pub(crate) fn handle_paste_event(state: &mut TuiState, raw: &str) {
+    let Some(ref mut modal) = state.modal else {
+        return;
+    };
+    if modal.is_confirmation() {
+        let msg = "Paste disabled during confirmation prompts — type your answer manually.";
+        modal.set_error(Some(msg.to_owned()));
+        state.push_log(LogLevel::Warn, msg);
+        return;
+    }
+    let Some(input) = modal.active_input_mut() else {
+        return;
+    };
+    match input.paste(raw) {
+        Ok(()) => {
+            modal.set_error(None);
+        }
+        Err(err) => {
+            modal.set_error(Some(err.clone()));
+            state.push_log(LogLevel::Warn, err);
+        }
+    }
+}
+
+/// Resolves the strictly allowlisted clipboard copy payload for the `y` hotkey.
+///
+/// NEVER copies arbitrary secret plaintext, message bodies, or unvalidated URLs.
+pub(crate) fn resolve_copy_payload(state: &TuiState) -> Result<(String, String), String> {
+    if let Some(ModalState::OpenDoorLive { ref pen_slug }) = state.modal {
+        // Strictly match the modal's `pen_slug` — never fall back to another pen's active door.
+        let door = state
+            .active_door
+            .as_ref()
+            .filter(|d| d.pen_slug == *pen_slug)
+            .ok_or_else(|| {
+                format!(
+                    "No active live door key in memory for '{}'.",
+                    sanitize_single_line(pen_slug)
+                )
+            })?;
+        return Ok((
+            door.door_code.clone(),
+            "hgd1. door key (clear clipboard after use; SAS still protects join)".to_owned(),
+        ));
+    }
+
+    let Some(pen) = state.active_pen_view() else {
+        return Err("No active pen selected.".to_owned());
+    };
+
+    match state.focus {
+        FocusPanel::Pens => Ok((
+            pen.pen_slug.clone(),
+            format!("pen slug '{}'", sanitize_single_line(&pen.pen_slug)),
+        )),
+        FocusPanel::Members => match state.selected_member_row() {
+            Ok(Some(MemberPanelRow::Member(group))) => {
+                let handle = format!("@{}", group.handle);
+                Ok((
+                    handle.clone(),
+                    format!("handle {}", sanitize_single_line(&handle)),
+                ))
+            }
+            Ok(Some(MemberPanelRow::Device(dev))) => Ok((
+                dev.fingerprint.clone(),
+                format!("Key ID {}", sanitize_single_line(&dev.fingerprint)),
+            )),
+            Ok(None) => Err("No member or device selected.".to_owned()),
+            Err(_) => Err("Selection changed after refresh — move with j/k first.".to_owned()),
+        },
+        FocusPanel::Shares => match state.selected_share() {
+            Ok(Some(share)) => {
+                if share.kind == HostShareKind::Game {
+                    let cmd = format!(
+                        "hogman game connect --pen {} {}",
+                        pen.pen_slug, share.share_slug
+                    );
+                    Ok((cmd.clone(), format!("'{}'", sanitize_single_line(&cmd))))
+                } else {
+                    let url = build_validated_share_https_url(&share.fqdn).ok_or_else(|| {
+                        "Share FQDN failed strict HTTPS validation — copy refused.".to_owned()
+                    })?;
+                    Ok((url.clone(), url))
+                }
+            }
+            Ok(None) => Err("No share selected.".to_owned()),
+            Err(_) => Err("Selection changed after refresh — move with j/k first.".to_owned()),
+        },
+        FocusPanel::DoorsRequests => match state.selected_door_row() {
+            Ok(Some(DoorPanelRow::LiveDoor(d))) => Ok((
+                d.door_code,
+                "hgd1. door key (clear clipboard after use; SAS still protects join)".to_owned(),
+            )),
+            Ok(Some(DoorPanelRow::PersistedDoor(_))) => Err(
+                "Shell-opened door key is not attached yet — press o or Enter to attach & copy."
+                    .to_owned(),
+            ),
+            Ok(Some(DoorPanelRow::NoDoor)) | Ok(None) => {
+                Err("No open door or request to copy — press o to open a door.".to_owned())
+            }
+            Ok(Some(DoorPanelRow::Request(req))) => {
+                let fp = req.fingerprint().to_owned();
+                Ok((
+                    fp.clone(),
+                    format!("request Key ID {}", sanitize_single_line(&fp)),
+                ))
+            }
+            Err(_) => Err("Selection changed after refresh — move with j/k first.".to_owned()),
+        },
+    }
+}
+
+/// Returns `true` (and sets a busy toast) if a foreground async operation is already in progress.
+fn reject_if_busy(state: &mut TuiState, now: Instant) -> bool {
+    if state.busy_status.is_some() || state.in_flight_commit.is_some() {
+        state.set_toast(
+            LogLevel::Warn,
+            "Operation in progress — wait for it to finish.",
+            now,
+        );
+        true
+    } else {
+        false
+    }
+}
+
+/// Processes a single key event against `state`, enforcing `KeyEventKind::Repeat` rejection on
+/// `Enter` and confirmation modals, 500ms confirmation debounce, fail-closed mutation guards, and
+/// the full conflict-free `lazygit` keymap.
+pub(crate) fn handle_key_event_at(
+    state: &mut TuiState,
+    code: KeyCode,
+    modifiers: KeyModifiers,
+    kind: KeyEventKind,
+    now: Instant,
+) -> KeyAction {
+    // Reject release events universally.
+    if kind == KeyEventKind::Release {
+        return KeyAction::None;
+    }
+
+    // Ctrl-C always quits cleanly (even on repeat or while busy/modal).
+    if modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(code, KeyCode::Char('c') | KeyCode::Char('C'))
+    {
+        state.should_quit = true;
+        return KeyAction::Quit;
+    }
+
+    // Reject KeyEventKind::Repeat on Enter universally, and reject Repeat on ALL confirmation
+    // modal keys so held keys can never accidentally confirm destructive/privileged actions.
+    if kind == KeyEventKind::Repeat {
+        if code == KeyCode::Enter {
+            return KeyAction::None;
+        }
+        if state
+            .modal
+            .as_ref()
+            .is_some_and(ModalState::is_confirmation)
+        {
+            return KeyAction::None;
+        }
+    }
+
+    // Route to active modal if one is open.
+    if state.modal.is_some() {
+        return handle_modal_key_event(state, code, modifiers, now);
+    }
+
+    // Right-pane scrolling (MacBook-friendly Ctrl-U/Ctrl-D, J/K, PgUp/PgDn).
+    if modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(code, KeyCode::Char('u') | KeyCode::Char('U'))
+    {
+        state.scroll_right_up(10);
+        return KeyAction::None;
+    }
+    if modifiers.contains(KeyModifiers::CONTROL)
+        && matches!(code, KeyCode::Char('d') | KeyCode::Char('D'))
+    {
+        state.scroll_right_down(10);
+        return KeyAction::None;
+    }
+
+    match code {
+        KeyCode::PageUp => {
+            state.scroll_right_up(10);
+            KeyAction::None
+        }
+        KeyCode::PageDown => {
+            state.scroll_right_down(10);
+            KeyAction::None
+        }
+        KeyCode::Char('K') if !modifiers.contains(KeyModifiers::CONTROL) => {
+            state.scroll_right_up(3);
+            KeyAction::None
+        }
+        KeyCode::Char('J') if !modifiers.contains(KeyModifiers::CONTROL) => {
+            state.scroll_right_down(3);
+            KeyAction::None
+        }
+        KeyCode::Char('[') | KeyCode::Left
+            if !modifiers.contains(KeyModifiers::CONTROL)
+                && !modifiers.contains(KeyModifiers::ALT) =>
+        {
+            state.set_right_tab(state.right_tab.prev());
+            KeyAction::None
+        }
+        KeyCode::Char(']') | KeyCode::Right
+            if !modifiers.contains(KeyModifiers::CONTROL)
+                && !modifiers.contains(KeyModifiers::ALT) =>
+        {
+            state.set_right_tab(state.right_tab.next());
+            KeyAction::None
+        }
+        KeyCode::Char('?') if !modifiers.contains(KeyModifiers::CONTROL) => {
+            state.open_modal_at(ModalState::Help, now);
+            KeyAction::None
+        }
+        KeyCode::Char('q') if !modifiers.contains(KeyModifiers::CONTROL) => {
+            state.should_quit = true;
+            KeyAction::Quit
+        }
+        KeyCode::Char(d @ '1'..='4')
+            if !modifiers.contains(KeyModifiers::CONTROL)
+                && !modifiers.contains(KeyModifiers::ALT) =>
+        {
+            if let Some(panel) = FocusPanel::from_digit(d as u8 - b'0') {
+                return set_focus_panel(state, panel);
+            }
+            KeyAction::None
+        }
+        KeyCode::Tab => {
+            let next = state.focus.next();
+            set_focus_panel(state, next)
+        }
+        KeyCode::BackTab => {
+            let prev = state.focus.prev();
+            set_focus_panel(state, prev)
+        }
+        KeyCode::Char('j') | KeyCode::Down if !modifiers.contains(KeyModifiers::CONTROL) => {
+            move_focused_selection(state, ListMove::Next)
+        }
+        KeyCode::Char('k') | KeyCode::Up if !modifiers.contains(KeyModifiers::CONTROL) => {
+            // `k` is STRICTLY Up — NEVER Kick!
+            move_focused_selection(state, ListMove::Prev)
+        }
+        KeyCode::Char('g') | KeyCode::Home if !modifiers.contains(KeyModifiers::CONTROL) => {
+            move_focused_selection(state, ListMove::Home)
+        }
+        KeyCode::Char('G') | KeyCode::End if !modifiers.contains(KeyModifiers::CONTROL) => {
+            move_focused_selection(state, ListMove::End)
+        }
+        KeyCode::Char('y') if !modifiers.contains(KeyModifiers::CONTROL) => {
+            match resolve_copy_payload(state) {
+                Ok((payload, label)) => KeyAction::CopyToClipboard { payload, label },
+                Err(msg) => {
+                    state.set_toast(LogLevel::Warn, msg, now);
+                    KeyAction::None
+                }
+            }
+        }
+        KeyCode::Char('o') if !modifiers.contains(KeyModifiers::CONTROL) => {
+            if reject_if_busy(state, now) {
+                return KeyAction::None;
+            }
+            trigger_open_door(state, now)
+        }
+        KeyCode::Char('c') if !modifiers.contains(KeyModifiers::CONTROL) => {
+            if reject_if_busy(state, now) {
+                return KeyAction::None;
+            }
+            trigger_close_door(state, now)
+        }
+        KeyCode::Char('a') if !modifiers.contains(KeyModifiers::CONTROL) => {
+            if reject_if_busy(state, now) {
+                return KeyAction::None;
+            }
+            trigger_approve_request(state, now);
+            KeyAction::None
+        }
+        KeyCode::Char('x' | 'd') if !modifiers.contains(KeyModifiers::CONTROL) => {
+            if reject_if_busy(state, now) {
+                return KeyAction::None;
+            }
+            match state.focus {
+                FocusPanel::Members => trigger_kick_device(state, now),
+                FocusPanel::Shares => trigger_remove_share(state, now),
+                _ => {
+                    state.set_toast(
+                        LogLevel::Info,
+                        "Select a device in [2] to kick or a local share in [3] to remove.",
+                        now,
+                    );
+                }
+            }
+            KeyAction::None
+        }
+        KeyCode::Char('n') if !modifiers.contains(KeyModifiers::CONTROL) => {
+            if reject_if_busy(state, now) {
+                return KeyAction::None;
+            }
+            trigger_new_share(state, now);
+            KeyAction::None
+        }
+        KeyCode::Char('m') if !modifiers.contains(KeyModifiers::CONTROL) => {
+            if reject_if_busy(state, now) {
+                return KeyAction::None;
+            }
+            trigger_compose(state, ComposeMode::Direct, now);
+            KeyAction::None
+        }
+        KeyCode::Char('s') if !modifiers.contains(KeyModifiers::CONTROL) => {
+            if reject_if_busy(state, now) {
+                return KeyAction::None;
+            }
+            trigger_compose(state, ComposeMode::Shout, now);
+            KeyAction::None
+        }
+        KeyCode::Char('r') if !modifiers.contains(KeyModifiers::CONTROL) => {
+            if reject_if_busy(state, now) {
+                return KeyAction::None;
+            }
+            let Some(pen_slug) = state.active_pen.clone() else {
+                state.set_toast(LogLevel::Warn, "No active pen selected to sync.", now);
+                return KeyAction::None;
+            };
+            KeyAction::SyncPen { pen_slug }
+        }
+        KeyCode::Char('D') if !modifiers.contains(KeyModifiers::CONTROL) => {
+            if reject_if_busy(state, now) {
+                return KeyAction::None;
+            }
+            state.set_right_tab(RightTab::Activity);
+            KeyAction::RunDoctor
+        }
+        KeyCode::Char(' ') if !modifiers.contains(KeyModifiers::CONTROL) => {
+            if state.focus == FocusPanel::Members {
+                match state.selected_member_row() {
+                    Ok(Some(MemberPanelRow::Member(group))) => {
+                        state.toggle_member_expanded(&group.handle);
+                        state.reset_details_scroll();
+                    }
+                    Ok(Some(MemberPanelRow::Device(dev))) => {
+                        state.collapse_member_and_select(&dev.handle);
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        state.set_toast(
+                            LogLevel::Warn,
+                            "Selection changed after refresh — move with j/k first.",
+                            now,
+                        );
+                    }
+                }
+            }
+            KeyAction::None
+        }
+        KeyCode::Enter => match state.focus {
+            FocusPanel::Pens => set_focus_panel(state, FocusPanel::Members),
+            FocusPanel::DoorsRequests => {
+                if reject_if_busy(state, now) {
+                    return KeyAction::None;
+                }
+                match state.selected_door_row() {
+                    Ok(Some(DoorPanelRow::Request(_))) => {
+                        trigger_approve_request(state, now);
+                        KeyAction::None
+                    }
+                    Ok(Some(_)) => trigger_open_door(state, now),
+                    Ok(None) => KeyAction::None,
+                    Err(_) => {
+                        state.set_toast(
+                            LogLevel::Warn,
+                            "Selection changed after refresh — try again.",
+                            now,
+                        );
+                        KeyAction::None
+                    }
+                }
+            }
+            FocusPanel::Members => {
+                match state.selected_member_row() {
+                    Ok(Some(MemberPanelRow::Member(group))) => {
+                        state.toggle_member_expanded(&group.handle);
+                        state.reset_details_scroll();
+                    }
+                    Ok(Some(MemberPanelRow::Device(_))) => {
+                        state.set_right_tab(RightTab::Details);
+                    }
+                    Ok(None) => {}
+                    Err(_) => {
+                        state.set_toast(
+                            LogLevel::Warn,
+                            "Selection changed after refresh — move with j/k first.",
+                            now,
+                        );
+                    }
+                }
+                KeyAction::None
+            }
+            FocusPanel::Shares => {
+                state.set_right_tab(RightTab::Details);
+                KeyAction::None
+            }
+        },
+        _ => KeyAction::None,
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ListMove {
+    Next,
+    Prev,
+    Home,
+    End,
+}
+
+fn set_focus_panel(state: &mut TuiState, panel: FocusPanel) -> KeyAction {
+    state.focus = panel;
+    state.reset_details_scroll();
+    if panel == FocusPanel::DoorsRequests
+        && let Some(slug) = state.active_pen.clone()
+    {
+        return KeyAction::RefreshApprovals {
+            pen_slug: slug,
+            auto_handle_recovery: false,
+        };
+    }
+    KeyAction::None
+}
+
+fn move_focused_selection(state: &mut TuiState, mv: ListMove) -> KeyAction {
+    let panel = state.focus;
+    let keys = state.keys_for_panel(panel);
+    let ps = state.panel_state_mut(panel);
+    match mv {
+        ListMove::Next => ps.move_next(&keys),
+        ListMove::Prev => ps.move_prev(&keys),
+        ListMove::Home => ps.move_home(&keys),
+        ListMove::End => ps.move_end(&keys),
+    }
+    state.reset_details_scroll();
+
+    if panel == FocusPanel::Pens
+        && let Some(new_slug) = state.panel_state(FocusPanel::Pens).selected_key.clone()
+        && state.active_pen.as_deref() != Some(new_slug.as_str())
+    {
+        state.select_pen(&new_slug);
+        return KeyAction::RefreshApprovals {
+            pen_slug: new_slug,
+            auto_handle_recovery: false,
+        };
+    }
+    KeyAction::None
+}
+
+/// Opens [`ModalState::OpenDoorConfig`] explicitly targeting `pen_slug` (never silently falling
+/// back to whichever pen is currently selected in `[1] Pens`).
+pub(super) fn open_door_config_for_pen(state: &mut TuiState, pen_slug: &str, now: Instant) {
+    let Some(pen) = state
+        .snapshot
+        .dashboard
+        .pens
+        .iter()
+        .find(|p| p.pen_slug == pen_slug)
+        .cloned()
+    else {
+        state.set_toast(
+            LogLevel::Warn,
+            format!(
+                "Pen '{}' is no longer available.",
+                sanitize_single_line(pen_slug)
+            ),
+            now,
+        );
+        return;
+    };
+    if let Err(msg) = check_pen_mutable(&pen) {
+        state.push_log(LogLevel::Warn, &msg);
+        state.set_toast(LogLevel::Warn, msg, now);
+        return;
+    }
+    let door_kind = if pen.local_is_owner {
+        DoorKind::JoinPen
+    } else {
+        DoorKind::AddOwnDevice
+    };
+    state.open_modal_at(
+        ModalState::OpenDoorConfig {
+            pen_slug: pen.pen_slug,
+            door_kind,
+            ttl_preset: DoorTtlPreset::OneHour,
+            error: None,
+        },
+        now,
+    );
+}
+
+fn trigger_open_door(state: &mut TuiState, now: Instant) -> KeyAction {
+    let Some(pen) = state.active_pen_view().cloned() else {
+        state.set_toast(LogLevel::Warn, "No active pen selected.", now);
+        return KeyAction::None;
+    };
+    // Reopening the live borderless key band for an already-open live door is always allowed.
+    if state
+        .active_door
+        .as_ref()
+        .is_some_and(|d| d.pen_slug == pen.pen_slug)
+    {
+        state.open_modal_at(
+            ModalState::OpenDoorLive {
+                pen_slug: pen.pen_slug,
+            },
+            now,
+        );
+        return KeyAction::None;
+    }
+    if let Err(msg) = check_pen_mutable(&pen) {
+        state.push_log(LogLevel::Warn, &msg);
+        state.set_toast(LogLevel::Warn, msg, now);
+        return KeyAction::None;
+    }
+    if let Some(persisted) = state.snapshot.open_doors_by_pen.get(&pen.pen_slug).cloned() {
+        return KeyAction::AttachDoor {
+            pen_slug: pen.pen_slug,
+            door_id_hex: persisted.door_id_hex,
+            expires_at_unix: persisted.expires_at_unix,
+        };
+    }
+    open_door_config_for_pen(state, &pen.pen_slug, now);
+    KeyAction::None
+}
+
+/// Closes an open PO Box door for the explicit `pen_slug` (allowed on frozen / pending_delete /
+/// quarantined / pending pens so operators can always wipe local door secrets).
+pub(super) fn trigger_close_door_for_pen(
+    state: &mut TuiState,
+    pen_slug: &str,
+    now: Instant,
+) -> KeyAction {
+    if !state.pen_has_open_door(pen_slug) {
+        state.set_toast(
+            LogLevel::Info,
+            format!(
+                "No open PO Box door on '{}'.",
+                sanitize_single_line(pen_slug)
+            ),
+            now,
+        );
+        return KeyAction::None;
+    }
+    let door_id = state
+        .active_door
+        .as_ref()
+        .filter(|d| d.pen_slug == pen_slug)
+        .map(|d| d.window_id_hex.clone())
+        .or_else(|| {
+            state
+                .snapshot
+                .open_doors_by_pen
+                .get(pen_slug)
+                .map(|d| d.door_id_hex.clone())
+        });
+    KeyAction::CloseDoor {
+        pen_slug: Some(pen_slug.to_owned()),
+        door_id,
+        reopen_after: false,
+    }
+}
+
+fn trigger_close_door(state: &mut TuiState, now: Instant) -> KeyAction {
+    let Some(pen_slug) = state.active_pen.clone() else {
+        state.set_toast(LogLevel::Warn, "No active pen selected.", now);
+        return KeyAction::None;
+    };
+    trigger_close_door_for_pen(state, &pen_slug, now)
+}
+
+fn trigger_approve_request(state: &mut TuiState, now: Instant) {
+    let Some(pen) = state.active_pen_view().cloned() else {
+        state.set_toast(LogLevel::Warn, "No active pen selected.", now);
+        return;
+    };
+    if let Err(msg) = check_pen_mutable(&pen) {
+        state.push_log(LogLevel::Warn, &msg);
+        state.set_toast(LogLevel::Warn, msg, now);
+        return;
+    }
+    let selected_req = if state.focus == FocusPanel::DoorsRequests {
+        match state.selected_door_row() {
+            Ok(Some(DoorPanelRow::Request(req))) => Some(req),
+            Ok(Some(_)) => state
+                .pending_requests_for_pen(&pen.pen_slug)
+                .into_iter()
+                .next(),
+            Ok(None) => None,
+            Err(_) => {
+                state.set_toast(
+                    LogLevel::Warn,
+                    "Selection changed after refresh — try again.",
+                    now,
+                );
+                return;
+            }
+        }
+    } else {
+        state.focus = FocusPanel::DoorsRequests;
+        state
+            .pending_requests_for_pen(&pen.pen_slug)
+            .into_iter()
+            .next()
+    };
+
+    let Some(req) = selected_req else {
+        state.set_toast(
+            LogLevel::Info,
+            format!(
+                "No pending requests on '{}' (press r to refresh).",
+                sanitize_single_line(&pen.pen_slug)
+            ),
+            now,
+        );
+        return;
+    };
+
+    let modal = match req {
+        PendingRequestItem::JoinDrop {
+            door_id_hex,
+            knock_id,
+            handle,
+            device_name,
+            fingerprint,
+            wants_host,
+            sas_code,
+            is_owner_handle_collision,
+            from_live_door,
+        } => ModalState::ApproveKnock {
+            pen_slug: pen.pen_slug,
+            door_id_hex,
+            knock_id,
+            door_kind: DoorKind::JoinPen,
+            handle,
+            device_name,
+            fingerprint,
+            wants_host,
+            sas_code,
+            is_owner_handle_collision,
+            from_live_door,
+            input: ModalInput::default(),
+            error: None,
+        },
+        PendingRequestItem::AddOwnDrop {
+            door_id_hex,
+            knock_id,
+            handle,
+            device_name,
+            fingerprint,
+            sas_code,
+            from_live_door,
+        } => ModalState::ApproveKnock {
+            pen_slug: pen.pen_slug,
+            door_id_hex,
+            knock_id,
+            door_kind: DoorKind::AddOwnDevice,
+            handle,
+            device_name,
+            fingerprint,
+            wants_host: false,
+            sas_code,
+            is_owner_handle_collision: false,
+            from_live_door,
+            input: ModalInput::default(),
+            error: None,
+        },
+        PendingRequestItem::OwnerDeviceAdd {
+            msg_id_hex,
+            authoritative_handle,
+            requester_device_name,
+            new_device_name,
+            fingerprint,
+        } => ModalState::ApproveOwnerDeviceAdd {
+            pen_slug: pen.pen_slug,
+            msg_id_hex,
+            authoritative_handle,
+            requester_device_name,
+            new_device_name,
+            fingerprint,
+            input: ModalInput::default(),
+            error: None,
+        },
+        PendingRequestItem::JoinBackfill {
+            door_id_hex,
+            knock_id,
+            handle,
+            device_name,
+            fingerprint,
+            is_owner_handle_collision,
+        } => ModalState::ApproveBackfill {
+            pen_slug: pen.pen_slug,
+            door_id_hex,
+            knock_id,
+            handle,
+            device_name,
+            fingerprint,
+            is_owner_handle_collision,
+            input: ModalInput::default(),
+            error: None,
+        },
+    };
+    state.open_modal_at(modal, now);
+}
+
+fn trigger_kick_device(state: &mut TuiState, now: Instant) {
+    let Some(pen) = state.active_pen_view().cloned() else {
+        state.set_toast(LogLevel::Warn, "No active pen selected.", now);
+        return;
+    };
+    if !pen.local_is_owner {
+        state.set_toast(LogLevel::Warn, "Only the pen owner can kick devices.", now);
+        return;
+    }
+    if let Err(msg) = check_pen_mutable(&pen) {
+        state.push_log(LogLevel::Warn, &msg);
+        state.set_toast(LogLevel::Warn, msg, now);
+        return;
+    }
+    let dev = match state.selected_member_row() {
+        Ok(Some(MemberPanelRow::Device(d))) => d,
+        Ok(Some(MemberPanelRow::Member(group))) => {
+            let expanded_now = state.expand_member(&group.handle);
+            let handle = sanitize_single_line(&group.handle);
+            let msg = if expanded_now {
+                format!("Expanded @{handle} — select a device and press x to kick.")
+            } else {
+                format!("Select a device under @{handle} and press x to kick.")
+            };
+            state.set_toast(LogLevel::Info, msg, now);
+            return;
+        }
+        Ok(None) => {
+            state.set_toast(LogLevel::Info, "No member or device selected.", now);
+            return;
+        }
+        Err(_) => {
+            state.set_toast(
+                LogLevel::Warn,
+                "Selection changed after refresh — try again.",
+                now,
+            );
+            return;
+        }
+    };
+    if dev.is_this_device {
+        let msg = "Cannot kick this active owner device — use hogman recover";
+        state.push_log(LogLevel::Error, msg);
+        state.set_toast(LogLevel::Error, msg, now);
+        return;
+    }
+    let require_exact_kick = dev.is_host || dev.is_owner_handle;
+    state.open_modal_at(
+        ModalState::KickDevice {
+            pen_slug: pen.pen_slug,
+            handle: dev.handle,
+            device_name: dev.device_name,
+            device_pubkey_hex: dev.device_pubkey_hex,
+            fingerprint: dev.fingerprint,
+            is_host: dev.is_host,
+            is_owner_handle: dev.is_owner_handle,
+            require_exact_kick,
+            input: ModalInput::default(),
+            error: None,
+        },
+        now,
+    );
+}
+
+fn trigger_new_share(state: &mut TuiState, now: Instant) {
+    let Some(pen) = state.active_pen_view().cloned() else {
+        state.set_toast(LogLevel::Warn, "No active pen selected.", now);
+        return;
+    };
+    if let Err(msg) = check_pen_mutable(&pen) {
+        state.push_log(LogLevel::Warn, &msg);
+        state.set_toast(LogLevel::Warn, msg, now);
+        return;
+    }
+    if !pen.local_is_host {
+        let msg = format!(
+            "This device is not an active host server for '{}' — publish shares from a host device.",
+            sanitize_single_line(&pen.pen_slug)
+        );
+        state.push_log(LogLevel::Warn, &msg);
+        state.set_toast(LogLevel::Warn, msg, now);
+        return;
+    }
+    state.focus = FocusPanel::Shares;
+    state.open_modal_at(
+        ModalState::NewShare {
+            pen_slug: pen.pen_slug,
+            pen_apex: pen.pen_apex,
+            active_field: NewShareField::Slug,
+            slug: ModalInput::default(),
+            target: ModalInput::default(),
+            display_name: ModalInput::default(),
+            error: None,
+        },
+        now,
+    );
+}
+
+fn trigger_remove_share(state: &mut TuiState, now: Instant) {
+    let Some(pen) = state.active_pen_view().cloned() else {
+        state.set_toast(LogLevel::Warn, "No active pen selected.", now);
+        return;
+    };
+    if let Err(msg) = check_pen_mutable(&pen) {
+        state.push_log(LogLevel::Warn, &msg);
+        state.set_toast(LogLevel::Warn, msg, now);
+        return;
+    }
+    let share = match state.selected_share() {
+        Ok(Some(s)) => s.clone(),
+        Ok(None) => {
+            state.set_toast(LogLevel::Info, "No share selected.", now);
+            return;
+        }
+        Err(_) => {
+            state.set_toast(
+                LogLevel::Warn,
+                "Selection changed after refresh — try again.",
+                now,
+            );
+            return;
+        }
+    };
+    if !share.hosted_by_this_device {
+        let msg = format!(
+            "Share '{}' is hosted on {} — remove it from that host.",
+            sanitize_single_line(&share.share_slug),
+            sanitize_single_line(&share.host_device_name),
+        );
+        state.set_toast(LogLevel::Warn, msg, now);
+        return;
+    }
+    state.open_modal_at(
+        ModalState::RemoveShare {
+            pen_slug: pen.pen_slug,
+            share_slug: share.share_slug,
+            fqdn: share.fqdn,
+            input: ModalInput::default(),
+            error: None,
+        },
+        now,
+    );
+}
+
+fn trigger_compose(state: &mut TuiState, mode: ComposeMode, now: Instant) {
+    let Some(pen) = state.active_pen_view().cloned() else {
+        state.set_toast(LogLevel::Warn, "No active pen selected.", now);
+        return;
+    };
+    if let Err(msg) = check_pen_mutable(&pen) {
+        state.push_log(LogLevel::Warn, &msg);
+        state.set_toast(LogLevel::Warn, msg, now);
+        return;
+    }
+    let mut prefill_recipient = String::new();
+    if state.focus == FocusPanel::Members {
+        match state.selected_member_row() {
+            Ok(Some(MemberPanelRow::Member(group))) if !group.has_this_device => {
+                prefill_recipient = group.handle;
+            }
+            Ok(Some(MemberPanelRow::Device(dev))) if !dev.is_this_device => {
+                prefill_recipient = dev.handle;
+            }
+            _ => {}
+        }
+    }
+    if prefill_recipient.is_empty()
+        && let Some(other) = pen.members.iter().find(|m| !m.is_this_device)
+    {
+        prefill_recipient = other.handle.clone();
+    }
+    let active_field = match mode {
+        ComposeMode::Direct if prefill_recipient.is_empty() => ComposeField::Recipient,
+        _ => ComposeField::Body,
+    };
+    state.open_modal_at(
+        ModalState::ComposeMessage {
+            pen_slug: pen.pen_slug,
+            is_owner: pen.local_is_owner,
+            mode,
+            active_field,
+            recipient: ModalInput::new(prefill_recipient),
+            body: ModalInput::default(),
+            pinned: false,
+            error: None,
+        },
+        now,
+    );
+}

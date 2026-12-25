@@ -41,8 +41,7 @@ use crate::cli::{
 };
 use crate::config::HogmanConfig;
 use crate::ops::{
-    InitHostdConfigRequest, collect_directory_relay_urls, default_acme_ns1_for_auto_init,
-    init_hostd_config, mint_freshness_attestation_for_state, store_owner_kem_keypair,
+    collect_directory_relay_urls, mint_freshness_attestation_for_state, store_owner_kem_keypair,
     unix_now_secs,
 };
 use crate::registry_client::RegistryClient;
@@ -59,7 +58,10 @@ use super::recovery::{emit_recovery_phrase_callout, run_with_recovery_phrase_gua
 pub const CLAIM_CODE_UNUSED_NOTICE: &str = "Your sign-up code was NOT used; it is still valid.";
 
 /// Warning emitted on stderr when a `PIG-XXXX-XXXX` sign-up code is passed via argv (`#4651` inv. 10).
-pub const POSITIONAL_CLAIM_CODE_ARGV_WARNING: &str = "Warning: passing a sign-up code on the command line can appear in shell history and process listings. Run `hogman init` without the code in a terminal or use `--claim-code-stdin` on shared machines.";
+pub const POSITIONAL_CLAIM_CODE_ARGV_WARNING: &str = "\
+Warning: passing a sign-up code on the command line can appear in shell\n\
+         history and process listings. Run `hogman init` without the code in a\n\
+         terminal or use `--claim-code-stdin` on shared machines.";
 
 /// Arguments for `hogman init`.
 ///
@@ -207,15 +209,8 @@ pub(super) async fn load_admission_input(
     })
 }
 
-fn attach_unused_code_notice(
-    ctx: &CliContext,
-    claim_code_supplied: bool,
-    err: anyhow::Error,
-) -> anyhow::Error {
+fn attach_unused_code_notice(claim_code_supplied: bool, err: anyhow::Error) -> anyhow::Error {
     if claim_code_supplied {
-        if !ctx.json {
-            eprintln!("{CLAIM_CODE_UNUSED_NOTICE}");
-        }
         anyhow::anyhow!("{err}\n{CLAIM_CODE_UNUSED_NOTICE}")
     } else {
         err
@@ -360,7 +355,14 @@ pub(in crate::cli) async fn run_init_with_verbosity(
     let enable_hosting = !client_only;
 
     if code.is_some() {
-        eprintln!("{POSITIONAL_CLAIM_CODE_ARGV_WARNING}");
+        if style::stderr_color(ctx.json) {
+            let rest = POSITIONAL_CLAIM_CODE_ARGV_WARNING
+                .strip_prefix("Warning:")
+                .unwrap_or(POSITIONAL_CLAIM_CODE_ARGV_WARNING);
+            eprintln!("{}{rest}", style::warn("Warning:", true));
+        } else {
+            eprintln!("{POSITIONAL_CLAIM_CODE_ARGV_WARNING}");
+        }
     }
     let mut claim_code_supplied = code.is_some() || claim_code_file.is_some() || claim_code_stdin;
 
@@ -585,7 +587,7 @@ pub(in crate::cli) async fn run_init_with_verbosity(
         ))
     }
     .await;
-    let pre = pre_res.map_err(|err| attach_unused_code_notice(ctx, claim_code_supplied, err))?;
+    let pre = pre_res.map_err(|err| attach_unused_code_notice(claim_code_supplied, err))?;
 
     let (
         pen,
@@ -662,9 +664,9 @@ pub(in crate::cli) async fn run_init_with_verbosity(
                             proxy.as_ref(),
                         )
                         .await
-                        .map_err(|e| attach_unused_code_notice(ctx, true, e))?
+                        .map_err(|e| attach_unused_code_notice(true, e))?
                     } else {
-                        return Err(attach_unused_code_notice(ctx, true, err));
+                        return Err(attach_unused_code_notice(true, err));
                     }
                 }
                 Err(err) => return Err(err),
@@ -831,7 +833,7 @@ pub(in crate::cli) async fn run_init_with_verbosity(
         }
     }
 
-    let post_persist_res: anyhow::Result<bool> = async {
+    let post_persist_res: anyhow::Result<()> = async {
         let mut registry_synced = false;
         let mut host_grant_seq: Option<u64> = None;
         if !offline {
@@ -852,11 +854,11 @@ pub(in crate::cli) async fn run_init_with_verbosity(
                 Err(err) => {
                     if has_admission_voucher {
                         bail!(
-                            "POST /v2/pens to {registry} failed: {err}; pen '{effective_pen}' and its admission voucher were saved locally — retry with `hogman pen register {effective_pen}` before the voucher expires without spending another claim code"
+                            "could not register pen '{effective_pen}' with the registry: {err}\nPen '{effective_pen}' and its admission voucher were saved locally — retry with `hogman pen register {effective_pen}` before the voucher expires without spending another claim code."
                         );
                     }
                     bail!(
-                        "POST /v2/pens to {registry} failed: {err}; pen '{effective_pen}' was saved locally — retry with `hogman pen register {effective_pen}`"
+                        "could not register pen '{effective_pen}' with the registry: {err}\nPen '{effective_pen}' was saved locally — retry with `hogman pen register {effective_pen}`."
                     );
                 }
             };
@@ -979,50 +981,6 @@ pub(in crate::cli) async fn run_init_with_verbosity(
         }
     }
 
-    let mut install_hostd = enable_hosting;
-    if enable_hosting && !offline && ctx.using_default_state_dir {
-        let default_hostd_cfg = ctx.state_dir.join("hostd.json");
-        match std::fs::symlink_metadata(&default_hostd_cfg) {
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                let acme_ns1 = default_acme_ns1_for_auto_init(&registry, ctx.allow_insecure_http);
-                if let Err(err) = init_hostd_config(
-                    &mut store,
-                    &keychain,
-                    InitHostdConfigRequest {
-                        pen: group_id.to_hex(),
-                        out_path: default_hostd_cfg,
-                        key_out_path: ctx.state_dir.join("hostd.key"),
-                        acme_ns1,
-                        acme_dir: None,
-                        acme_storage_dir: None,
-                        acme_contact: None,
-                        bind_addrs: Vec::new(),
-                        allow_insecure_http: ctx.allow_insecure_http,
-                        force: false,
-                    },
-                ) {
-                    eprintln!(
-                        "Warning: could not initialize hostd.json ({err}); skipping hogman-hostd service installation."
-                    );
-                    install_hostd = false;
-                }
-            }
-            Ok(_) => {
-                eprintln!(
-                    "Note: {} already exists; leaving existing hostd.json unchanged.",
-                    default_hostd_cfg.display()
-                );
-            }
-            Err(err) => {
-                eprintln!(
-                    "Warning: could not inspect {} ({err}); skipping hogman-hostd service installation.",
-                    default_hostd_cfg.display()
-                );
-                install_hostd = false;
-            }
-        }
-    }
-
     let relay_url_out = effective_relays.first().map(Url::to_string);
 
     if ctx.json {
@@ -1074,24 +1032,21 @@ pub(in crate::cli) async fn run_init_with_verbosity(
         json_buf.zeroize();
     }
 
-        Ok(install_hostd)
+        Ok(())
     }
     .await;
-    let install_hostd = match post_persist_res {
-        Ok(install_hostd) => install_hostd,
-        Err(err) => {
-            if ctx.json
-                && !phrase_printed
-                && let Err(io_err) =
-                    emit_recovery_phrase_callout(&mut std::io::stderr(), &words, false, false)
-            {
-                return Err(err.context(format!(
-                    "failed writing recovery phrase to stderr ({io_err})"
-                )));
-            }
-            return Err(err);
+    if let Err(err) = post_persist_res {
+        if ctx.json
+            && !phrase_printed
+            && let Err(io_err) =
+                emit_recovery_phrase_callout(&mut std::io::stderr(), &words, false, false)
+        {
+            return Err(err.context(format!(
+                "failed writing recovery phrase to stderr ({io_err})"
+            )));
         }
-    };
+        return Err(err);
+    }
 
     crate::cli::service::maybe_auto_setup_after_enrollment_with_verbosity(
         ctx,
@@ -1099,7 +1054,6 @@ pub(in crate::cli) async fn run_init_with_verbosity(
         no_service,
         no_browser_setup,
         true,
-        install_hostd,
         verbose,
     );
     if !ctx.json {

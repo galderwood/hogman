@@ -21,7 +21,12 @@ use hogman_net::transport::PeerEndpointAddr;
 
 use crate::browser_setup::BrowserSetupEnv;
 use crate::config::resolve_effective_pen_arg;
-use crate::daemon::{DaemonConfig, DaemonRuntime};
+use crate::daemon::{
+    DaemonConfig, DaemonLockGuard, DaemonRuntime, RotatingDaemonLog, default_game_socket_path,
+    is_daemon_lock_held,
+};
+#[cfg(unix)]
+use crate::daemon::{GameConnectIpcRequest, connect_game_via_daemon_ipc};
 use crate::doctor::{
     DoctorConfig, OwnedPenKeyInfo, backup_and_reset_state_dir, discover_local_owned_pens,
     plan_state_dir_backup, run_doctor,
@@ -31,12 +36,15 @@ use crate::game_client::{
     GameProtocol, GameTunnelConfig, LiveHostActivityMonitor, verify_game_host_active,
 };
 use crate::native_host::{
-    AllowedOrigins, DaemonSnapshotSource, NativeHostSnapshot, chrome_native_manifest_json,
-    firefox_native_manifest_json, run_native_host_loop, verify_browser_caller_origin,
+    AllowedOrigins, DaemonSnapshotSource, NativeHostError, NativeHostSnapshot,
+    chrome_native_manifest_json, firefox_native_manifest_json, run_native_host_loop,
+    verify_browser_caller_origin,
 };
 use crate::ops::{parse_pen_target, resolve_game_share, resolve_pen, unix_now_secs};
 use crate::service::{ServiceEnv, ServiceKind, SystemCommandRunner, service_status};
-use crate::state::{ClientStore, LocalFileKeychain, PenClientRecord, validate_control_plane_url};
+use crate::state::{
+    ClientStore, LocalFileKeychain, PenClientRecord, PenLifecycleStatus, validate_control_plane_url,
+};
 
 use super::knock::{ApprovePromptIo, PromptOutcome, StdApproveIo, prompt_exact_token};
 use super::terminal::sanitize_cli_display;
@@ -62,6 +70,9 @@ pub(crate) fn verify_pen_game_host(
         bail!(
             "pen '{pen}' is pending deletion; run `hogman pen cancel-delete {pen}` before connecting"
         );
+    }
+    if matches!(rec.status, PenLifecycleStatus::Frozen { .. }) {
+        bail!("pen '{pen}' is frozen due to active-epoch equivocation");
     }
     let state = store
         .load_pen_authority_log(&rec.group_id)?
@@ -159,6 +170,70 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
             for relay in &rec.allowed_relay_urls {
                 validate_control_plane_url("relay", relay, ctx.allow_insecure_http)?;
             }
+
+            // Atomically acquire `daemon.lock` when entering standalone mode so `hogman daemon`
+            // (RunAtLoad, installer restart, `service start`, or manual start) or a second
+            // standalone `hogman game connect` cannot start mid-session with the same
+            // `sk_transport` (`I-151`). If another process already holds `daemon.lock`, coordinate
+            // over the daemon's dedicated owner-only `game.sock` tether and fail closed on any
+            // error — never falling back to a colliding second endpoint.
+            let Some(_standalone_lock) =
+                DaemonLockGuard::try_acquire_for_standalone_game(&ctx.state_dir)?
+            else {
+                #[cfg(unix)]
+                {
+                    let game_sock = default_game_socket_path(&ctx.state_dir);
+                    let req = GameConnectIpcRequest {
+                        group_id_hex: rec.group_id.to_hex(),
+                        share_fqdn: resolved_fqdn,
+                        host_pubkey_hex: peer_pk.to_hex(),
+                        direct_addrs,
+                        protocol: effective_proto.into(),
+                        local_tcp_port,
+                        local_udp_port,
+                        advisory_default_port,
+                        client_addr,
+                    };
+                    let mut session =
+                        connect_game_via_daemon_ipc(&game_sock, &req).await.map_err(|err| {
+                            anyhow::anyhow!(
+                                "hogman daemon (or another standalone `hogman game connect` session) holds the state lock, and game tunnel coordination via '{}' failed (refusing to bind a conflicting second pen endpoint): {err}",
+                                sanitize_cli_display(&game_sock.display().to_string())
+                            )
+                        })?;
+                    if let Some(tcp) = session.local_tcp_addr() {
+                        println!("Direct-Only Game TCP listening on {tcp}");
+                    }
+                    if let Some(udp) = session.local_udp_addr() {
+                        println!("Direct-Only Game UDP listening on {udp}");
+                    }
+                    println!("Press Ctrl-C to stop.");
+                    tokio::select! {
+                        _ = wait_for_shutdown_signal() => {}
+                        closed_reason = session.wait_closed() => {
+                            match closed_reason {
+                                Some(reason) => eprintln!(
+                                    "Direct-Only Game tunnel closed ({}).",
+                                    sanitize_cli_display(&reason)
+                                ),
+                                None => eprintln!(
+                                    "Direct-Only Game tunnel closed (remote host is no longer an active server or connection ended)."
+                                ),
+                            }
+                        }
+                    }
+                    drop(session);
+                    return Ok(());
+                }
+                #[cfg(not(unix))]
+                {
+                    bail!(
+                        "hogman daemon (or another standalone `hogman game connect` session) is currently running for '{}'; stop it before running `hogman game connect` on this platform so a conflicting second pen endpoint is not created",
+                        sanitize_cli_display(&ctx.state_dir.display().to_string())
+                    );
+                }
+            };
+
             let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
             let master_seed = load_or_init_master_seed(&keychain)?;
             let sk_transport = derive_pen_transport_key(&master_seed, &rec.group_id);
@@ -230,6 +305,9 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
             }
             tunnel.shutdown().await;
             endpoint.shutdown().await;
+            // Release `daemon.lock` only after the standalone ManagedPenEndpoint has fully shut
+            // down so `hogman daemon` cannot race with a still-closing `sk_transport` endpoint.
+            drop(_standalone_lock);
             Ok(())
         }
     }
@@ -274,10 +352,23 @@ pub(crate) async fn fetch_live_daemon_proxy_ports(
     store: &ClientStore,
     source: &dyn DaemonSnapshotSource,
 ) -> Result<HashMap<GroupId, u16>, String> {
-    match tokio::time::timeout(Duration::from_secs(2), source.fetch_snapshot()).await {
+    match tokio::time::timeout(Duration::from_secs(5), source.fetch_snapshot()).await {
         Ok(Ok(snap)) => Ok(proxy_ports_from_native_snapshot(store, &snap)),
-        Ok(Err(err)) => Err(err.to_string()),
-        Err(_) => Err("daemon snapshot IPC timed out after 2s".to_owned()),
+        Ok(Err(err)) => Err(format_native_host_ipc_error(err)),
+        Err(_) => Err("timed out".to_owned()),
+    }
+}
+
+fn format_native_host_ipc_error(err: NativeHostError) -> String {
+    match err {
+        NativeHostError::Io(io_err) => match io_err.kind() {
+            std::io::ErrorKind::TimedOut => "timed out".to_owned(),
+            std::io::ErrorKind::ConnectionRefused => "connection refused (stale socket)".to_owned(),
+            std::io::ErrorKind::NotFound => "daemon socket not found".to_owned(),
+            _ => io_err.to_string(),
+        },
+        NativeHostError::InvalidSnapshot(msg) | NativeHostError::InsecureDaemonSocket(msg) => msg,
+        other => other.to_string(),
     }
 }
 
@@ -303,38 +394,21 @@ fn is_daemon_socket_live(socket_path: &Path) -> bool {
     }
 }
 
-fn format_owned_pens_and_restore_notice(
-    owned_pens: &[OwnedPenKeyInfo],
-    state_dir: &Path,
-    backup_dir: &Path,
-) -> String {
-    let safe_state = sanitize_cli_display(&state_dir.display().to_string());
-    let safe_backup = sanitize_cli_display(&backup_dir.display().to_string());
+fn format_owned_pens_list(owned_pens: &[OwnedPenKeyInfo]) -> String {
     let mut out = String::new();
-    if owned_pens.is_empty() {
-        out.push_str("  Owned pens on this machine: (none detected in keys/)\n");
-    } else {
-        out.push_str("  Owned pens on this machine (local owner keys in keys/):\n");
-        for pen in owned_pens {
-            match pen.pen_slug.as_deref() {
-                Some(slug) => out.push_str(&format!(
-                    "    - {} (group_id={})\n",
-                    sanitize_cli_display(slug),
-                    pen.group_id_hex
-                )),
-                None => out.push_str(&format!(
-                    "    - group_id={} (pen slug unreadable from client_state.json)\n",
-                    pen.group_id_hex
-                )),
-            }
+    for pen in owned_pens {
+        match pen.pen_slug.as_deref() {
+            Some(slug) => out.push_str(&format!(
+                "  - {} (group_id={})\n",
+                sanitize_cli_display(slug),
+                pen.group_id_hex
+            )),
+            None => out.push_str(&format!(
+                "  - group_id={} (pen slug unreadable from client_state.json)\n",
+                pen.group_id_hex
+            )),
         }
     }
-    out.push_str(
-        "  IMPORTANT: The backup holds your owner keys (keys/); do NOT delete it. For a sole-device owner, deleting the backup permanently loses ownership of those pens.\n",
-    );
-    out.push_str(&format!(
-        "  To restore from backup later: stop hogman services, remove '{safe_state}', and run: mv '{safe_backup}' '{safe_state}'\n"
-    ));
     out
 }
 
@@ -354,33 +428,48 @@ pub(crate) fn run_doctor_reset_state_with_io<IO: ApprovePromptIo>(
             "refusing `hogman doctor --reset-state` without an interactive terminal; run interactively to confirm typing RESET"
         );
     }
-    if daemon_service_running || is_daemon_socket_live(socket_path) {
+    if daemon_service_running
+        || is_daemon_socket_live(socket_path)
+        || is_daemon_lock_held(state_dir)
+    {
         bail!(
-            "refusing `hogman doctor --reset-state` while `hogman daemon` is running (active socket at '{}'); stop it first with `hogman service stop` (or stop the running daemon process) and retry",
+            "refusing `hogman doctor --reset-state` while `hogman daemon` is running (active daemon lock or socket at '{}'); stop it first with `hogman service stop` (or stop the running daemon process) and retry",
             sanitize_cli_display(&socket_path.display().to_string())
         );
     }
     let plan = plan_state_dir_backup(state_dir)?;
     let owned_pens = discover_local_owned_pens(&plan.state_dir);
-    let owned_and_restore =
-        format_owned_pens_and_restore_notice(&owned_pens, &plan.state_dir, &plan.backup_dir);
+    let safe_state = sanitize_cli_display(&plan.state_dir.display().to_string());
+    let safe_backup = sanitize_cli_display(&plan.backup_dir.display().to_string());
+    let owned_list = format_owned_pens_list(&owned_pens);
 
     let mut summary = String::new();
     summary
         .push_str("\nBackup-and-reset plan (existing files are preserved; nothing is deleted):\n");
+    summary.push_str(&format!("  Current state dir: {safe_state}\n"));
+    summary.push_str(&format!("  Backup directory:  {safe_backup}\n"));
+    summary.push_str(&format!("  Fresh state dir:   {safe_state} (0700)\n\n"));
+
+    if owned_pens.is_empty() {
+        summary.push_str("Owned pens on this machine: (none detected in keys/)\n\n");
+    } else {
+        summary.push_str("Owned pens on this machine (local owner keys in keys/):\n");
+        summary.push_str(&owned_list);
+        summary.push('\n');
+    }
+
+    let warning = super::style::wrap_indented(
+        "The backup holds your owner keys (keys/); do NOT delete it. For a sole-device owner, deleting the backup permanently loses ownership of those pens.",
+        super::style::WRAP_WIDTH,
+        "IMPORTANT: ",
+        "  ",
+    );
+    summary.push_str(&format!("{warning}\n\n"));
+
+    summary.push_str("To restore from backup later:\n");
     summary.push_str(&format!(
-        "  Current state dir: {}\n",
-        sanitize_cli_display(&plan.state_dir.display().to_string())
+        "  Stop hogman services, remove '{safe_state}', and run:\n  mv '{safe_backup}' '{safe_state}'\n\n"
     ));
-    summary.push_str(&format!(
-        "  Backup directory:  {}\n",
-        sanitize_cli_display(&plan.backup_dir.display().to_string())
-    ));
-    summary.push_str(&format!(
-        "  Fresh state dir:   {} (0700)\n",
-        sanitize_cli_display(&plan.state_dir.display().to_string())
-    ));
-    summary.push_str(&owned_and_restore);
     io.write_prompt(&summary)?;
 
     match prompt_exact_token(
@@ -394,12 +483,17 @@ pub(crate) fn run_doctor_reset_state_with_io<IO: ApprovePromptIo>(
     }
 
     backup_and_reset_state_dir(&plan)?;
-    io.write_output(&format!(
-        "Backed up previous state to {}.\nInitialized clean state directory at {}.\n{}Next: run `hogman init` to create a new pen, or `hogman knock` to join an existing pen.\n",
-        sanitize_cli_display(&plan.backup_dir.display().to_string()),
-        sanitize_cli_display(&plan.state_dir.display().to_string()),
-        owned_and_restore,
-    ))?;
+    let mut done = format!(
+        "\nBacked up previous state to: {safe_backup}\nInitialized clean state dir: {safe_state}\n"
+    );
+    if !owned_pens.is_empty() {
+        done.push_str("\nOwned pens saved in backup (keys/):\n");
+        done.push_str(&owned_list);
+    }
+    done.push_str(&format!(
+        "\nKeep this backup: the backup holds your owner keys (keys/) — do NOT delete it.\nRestore: mv '{safe_backup}' '{safe_state}'\n\nNext: run `hogman init` to create a new pen, or `hogman knock` to join an existing pen.\n"
+    ));
+    io.write_output(&done)?;
     Ok(())
 }
 
@@ -623,14 +717,27 @@ pub(super) async fn run_native_host(
     run_native_host_stdio_loop(sock_path).await
 }
 
+struct DaemonLogSinkGuard;
+
+impl Drop for DaemonLogSinkGuard {
+    fn drop(&mut self) {
+        crate::tui::tracing_sink::deactivate_daemon_log_sink();
+    }
+}
+
 pub(super) async fn run_daemon(
     ctx: &CliContext,
     default_sock: PathBuf,
     socket: Option<PathBuf>,
 ) -> anyhow::Result<()> {
+    let daemon_log = Arc::new(RotatingDaemonLog::open(&ctx.state_dir)?);
+    crate::tui::tracing_sink::activate_daemon_log_sink(daemon_log);
+    let _log_guard = DaemonLogSinkGuard;
+
     let sock_path = socket.unwrap_or(default_sock);
     let mut cfg = DaemonConfig::new(ctx.state_dir.clone());
     cfg.socket_path = Some(sock_path.clone());
+    cfg.game_socket_path = Some(default_game_socket_path(&ctx.state_dir));
     cfg.allow_insecure_http = ctx.allow_insecure_http;
 
     let daemon = Arc::new(DaemonRuntime::start(cfg).await?);

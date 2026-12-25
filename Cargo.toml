@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/hogman-dag",
+    "crates/hogman-darwin-proc",
     "crates/hogman-net",
     "crates/hogman-acme",
     "crates/hogman-cli",
@@ -10,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.7"
+version = "0.2.8"
 edition = "2024"
 rust-version = "1.91"
 license = "AGPL-3.0-only"
@@ -27,6 +28,7 @@ all = { level = "warn", priority = -1 }
 [workspace.dependencies]
 # Internal workspace crates
 hogman-dag = { path = "crates/hogman-dag" }
+hogman-darwin-proc = { path = "crates/hogman-darwin-proc" }
 hogman-net = { path = "crates/hogman-net" }
 hogman-acme = { path = "crates/hogman-acme" }
 

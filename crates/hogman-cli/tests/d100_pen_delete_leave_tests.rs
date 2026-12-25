@@ -1765,7 +1765,7 @@ async fn d100_inflight_sync_after_wipe_fails_closed_without_resurrecting_state()
 
     let prepared =
         hogman_cli::ops::prepare_pen_sync(&store_sync, &kc, "race-sync", None, true).unwrap();
-    let fetched = hogman_cli::ops::fetch_pen_sync_network(&prepared)
+    let fetched = hogman_cli::ops::fetch_pen_sync_network_with_owner_fallback(&prepared, || None)
         .await
         .unwrap();
 
@@ -1877,7 +1877,7 @@ async fn d100_inflight_server_first_sync_after_wipe_does_not_auto_init_or_promot
 
     let prepared =
         hogman_cli::ops::prepare_pen_sync(&store_sync, &server_kc, "race-srv", None, true).unwrap();
-    let fetched = hogman_cli::ops::fetch_pen_sync_network(&prepared)
+    let fetched = hogman_cli::ops::fetch_pen_sync_network_with_owner_fallback(&prepared, || None)
         .await
         .unwrap();
 
@@ -2223,13 +2223,18 @@ async fn i141_cli_cancel_subscription_flag_prompt_and_fail_closed_guards() {
         assert_eq!(gid, st.expected_gid.to_hex());
         assert_eq!(owner_epoch, 1);
         assert_eq!(nonce.len(), 32);
-        assert!(nonce.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert!(
+            nonce
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
         let sig_bytes: [u8; 64] = hex::decode(sig_hex).unwrap().try_into().unwrap();
         let payload = owner_cancel_sub_payload(gid, owner_epoch, ts_unix, nonce);
         st.expected_pk
             .verify_strict(payload.as_bytes(), &Ed25519Signature::from_bytes(sig_bytes))
             .expect("cancel request signature must verify against pk_owner");
-        st.registry.set_pen_active_subscription(st.expected_gid, false);
+        st.registry
+            .set_pen_active_subscription(st.expected_gid, false);
         (
             StatusCode::OK,
             Json(serde_json::json!({
@@ -2314,9 +2319,15 @@ async fn i141_cli_cancel_subscription_flag_prompt_and_fail_closed_guards() {
         .await
         .expect_err("failed cancel response must abort delete");
         if fail_code == 302 {
-            assert!(err.to_string().contains("redirect"), "unexpected err: {err}");
+            assert!(
+                err.to_string().contains("redirect"),
+                "unexpected err: {err}"
+            );
         } else {
-            assert!(err.to_string().contains(&fail_code.to_string()), "unexpected err: {err}");
+            assert!(
+                err.to_string().contains(&fail_code.to_string()),
+                "unexpected err: {err}"
+            );
         }
         let store = ClientStore::open_readonly(owner_dir.clone()).unwrap();
         assert!(matches!(
@@ -2684,9 +2695,11 @@ async fn i141_cli_cancel_subscription_skips_absent_sub_and_reports_retry_hint() 
 
     // Wrong base path on --signup-url (route does not exist -> Axum default 404) also fails closed.
     {
-        let wrong_signup_url =
-            Url::parse(&format!("{}/wrong-prefix", signup_url.as_str().trim_end_matches('/')))
-                .unwrap();
+        let wrong_signup_url = Url::parse(&format!(
+            "{}/wrong-prefix",
+            signup_url.as_str().trim_end_matches('/')
+        ))
+        .unwrap();
         let mut io = MockIo::new([]);
         let err = execute_pen_delete_with_io(
             &owner_dir,
@@ -2735,7 +2748,9 @@ async fn i141_cli_cancel_subscription_skips_absent_sub_and_reports_retry_hint() 
         &mut io,
     )
     .await
-    .expect("exact no-active-subscription 404 must proceed cleanly when no active sub blocks delete");
+    .expect(
+        "exact no-active-subscription 404 must proceed cleanly when no active sub blocks delete",
+    );
     let out_404: Value = serde_json::from_str(&io.output).unwrap();
     assert_eq!(out_404["subscription_canceled"], false);
     assert!(out_404["subscription_id"].is_null());
@@ -2763,7 +2778,9 @@ async fn i141_cli_cancel_subscription_skips_absent_sub_and_reports_retry_hint() 
     assert_eq!(*calls.lock().unwrap(), 1);
     assert!(
         io.output.contains("Paid subscription notice:")
-            && io.output.contains("Continuing cancels your yearly Stripe subscription immediately"),
+            && io
+                .output
+                .contains("Continuing cancels your yearly Stripe subscription immediately"),
         "non-interactive --confirm --cancel-subscription must still show Paid subscription notice:\n{}",
         io.output
     );

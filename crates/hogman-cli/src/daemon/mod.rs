@@ -8,6 +8,9 @@
 //! - Live `NativeHostSnapshot` (`0600` Unix socket) and `AdminDashboardSnapshot` publishing.
 
 mod autorenew;
+mod game_ipc;
+mod hosting;
+mod lock_log;
 mod pending;
 mod reconcile;
 mod resolver;
@@ -33,6 +36,18 @@ pub use autorenew::{
     EXPIRING_GRANT_WARN_THRESHOLD_SECS, ExpiringCertGrantInfo, collect_expiring_cert_grants,
     run_autorenew_pass_for_pen,
 };
+#[cfg(unix)]
+pub use game_ipc::{DaemonGameIpcSession, connect_game_via_daemon_ipc};
+pub use game_ipc::{
+    GAME_SOCKET_FILE_NAME, GameConnectIpcNotice, GameConnectIpcRequest, GameConnectIpcResponse,
+    GameProtocolIpc, MAX_CONCURRENT_DAEMON_GAME_TUNNELS, MAX_GAME_IPC_DIRECT_ADDRS,
+    MAX_GAME_IPC_REQUEST_BYTES, default_game_socket_path,
+};
+pub use hosting::DEFAULT_SHARES_WATCH_INTERVAL;
+pub use lock_log::{
+    DAEMON_LOCK_FILE_NAME, DAEMON_LOG_FILE_NAME, DEFAULT_DAEMON_LOG_MAX_BYTES, DaemonLockGuard,
+    RotatingDaemonLog, is_daemon_lock_held,
+};
 pub use resolver::{
     DynamicShareHostResolver, LivePenRouteTable, MAX_DAEMON_GOSSIP_ENTRIES,
     VerifiedAuthorityRoutes, extract_recent_gossip_cbor,
@@ -40,8 +55,10 @@ pub use resolver::{
 pub use revocation::{DEFAULT_DENY_RECHECK_COOLDOWN, Layer0RevocationVerifier};
 pub use runtime::DaemonRuntime;
 pub use snapshots::{
-    AdminAutoRenewAuditView, AdminDashboardSnapshot, AdminExpiringGrantView, AdminMemberView,
-    AdminPenView, AdminShareView, build_admin_dashboard_snapshot, build_native_host_snapshot,
+    AdminAgentResultView, AdminAutoRenewAuditView, AdminDashboardSnapshot, AdminExpiringGrantView,
+    AdminInboxMessageView, AdminMemberView, AdminPenView, AdminPendingNoticeView,
+    AdminSealedSecretView, AdminShareView, build_admin_dashboard_snapshot,
+    build_native_host_snapshot,
 };
 pub use sync_loop::{MAX_SSE_FRAME_BYTES, SseEvent, SseLineParser};
 
@@ -61,6 +78,8 @@ pub struct DaemonConfig {
     pub state_dir: PathBuf,
     /// Optional local `0600` Unix socket path for `UnixDaemonSnapshotServer`.
     pub socket_path: Option<PathBuf>,
+    /// Optional local `0600` Unix socket path for `hogman game connect` daemon coordination.
+    pub game_socket_path: Option<PathBuf>,
     /// Periodic reconciliation interval per active pen (default `30 s`).
     pub sync_interval: Duration,
     /// Initial SSE reconnect backoff (default `1 s`).
@@ -75,6 +94,10 @@ pub struct DaemonConfig {
     pub bind_addrs: Vec<SocketAddr>,
     /// Optional direct host socket hints keyed by `(GroupId, host_pubkey)` (tests / LAN hints).
     pub direct_addrs: HashMap<GroupId, HashMap<Ed25519PublicKey, Vec<SocketAddr>>>,
+    /// Optional explicit ACME DNS-01 configuration override for embedded hosting (tests / custom CA).
+    pub acme_override: Option<hogman_hostd::config::AcmeHostdConfig>,
+    /// Debounced polling interval for `pens/*/shares.json` live share watching (default `200 ms`).
+    pub shares_watch_interval: Duration,
 }
 
 impl DaemonConfig {
@@ -83,6 +106,7 @@ impl DaemonConfig {
         Self {
             state_dir,
             socket_path: None,
+            game_socket_path: None,
             sync_interval: DEFAULT_DAEMON_SYNC_INTERVAL,
             sse_initial_backoff: DEFAULT_SSE_INITIAL_BACKOFF,
             sse_max_backoff: DEFAULT_SSE_MAX_BACKOFF,
@@ -90,6 +114,8 @@ impl DaemonConfig {
             allow_relay_disabled: false,
             bind_addrs: Vec::new(),
             direct_addrs: HashMap::new(),
+            acme_override: None,
+            shares_watch_interval: DEFAULT_SHARES_WATCH_INTERVAL,
         }
     }
 }

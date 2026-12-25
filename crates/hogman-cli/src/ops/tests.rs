@@ -2072,7 +2072,8 @@ async fn server_approval_sync_auto_initializes_hostd_config_once_for_hosts_only(
     assert!(!client_dir.join("hostd.json").exists());
     assert!(!client_dir.join("hostd.key").exists());
 
-    // 4. First server sync after approval MUST auto-create 0600 hostd.json + hostd.key (acme=None for HTTP).
+    // 4. Server sync after approval MUST NOT auto-create plaintext workstation hostd.json or
+    //    hostd.key (unified daemon embeds hosting per-pen from memory without writing hostd.key).
     let mut srv_store = ClientStore::open(server_dir.clone()).unwrap();
     let srv_kc = LocalFileKeychain::open(server_dir.join("keys")).unwrap();
     let (srv_out, srv_auto) =
@@ -2080,51 +2081,32 @@ async fn server_approval_sync_auto_initializes_hostd_config_once_for_hosts_only(
             .await
             .expect("server sync succeeds");
     assert!(srv_out.gmk_unwrap_ok);
-    let expected_cfg = server_dir.join("hostd.json");
-    let expected_key = server_dir.join("hostd.key");
-    assert!(srv_auto.is_some(), "server sync must auto-init hostd.json");
-    assert!(expected_cfg.exists());
-    assert!(expected_key.exists());
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            std::fs::metadata(&expected_cfg)
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
-        assert_eq!(
-            std::fs::metadata(&expected_key)
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o600
-        );
-    }
-    let cfg_json: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&expected_cfg).unwrap()).unwrap();
     assert!(
-        cfg_json.get("acme").is_none(),
-        "local HTTP registry auto-init must keep acme=None"
+        srv_auto.is_none(),
+        "unified daemon sync must NOT auto-init workstation hostd.json"
+    );
+    assert!(!server_dir.join("hostd.json").exists());
+    assert!(!server_dir.join("hostd.key").exists());
+    assert!(
+        srv_store.find_by_slug("autohost").unwrap().is_host,
+        "server record must still reflect verified is_host=true"
     );
     assert!(
         srv_store
             .find_by_slug("autohost")
             .unwrap()
             .hostd_config_path
-            .is_some()
+            .is_none()
     );
 
-    // 5. Subsequent server sync MUST NOT re-initialize or overwrite existing hostd.json.
+    // 5. Subsequent server sync also keeps workstation free of hostd.json/hostd.key.
     let (_srv_out2, srv_auto2) =
         sync_pen_once_with_hostd_init(&mut srv_store, &srv_kc, "autohost", None, false, true)
             .await
             .expect("second server sync succeeds");
     assert!(srv_auto2.is_none());
+    assert!(!server_dir.join("hostd.json").exists());
+    assert!(!server_dir.join("hostd.key").exists());
 
     registry.shutdown().await;
     let _ = std::fs::remove_dir_all(&work);
@@ -2165,15 +2147,7 @@ async fn cli1_sync_authority_state_from_registry_persists_log_alongside_client_s
     let bob_sk = Ed25519SecretKey::generate().unwrap();
     let bob_kem = HybridKemKeyPair::generate().unwrap();
     let bob_ek = bob_kem.public_key().unwrap();
-    let bob_wrap = wrap_gmk(
-        &fix.gmk,
-        &bob_ek,
-        &fix.group_id,
-        1,
-        1,
-        &bob_sk.public_key(),
-    )
-    .unwrap();
+    let bob_wrap = wrap_gmk(&fix.gmk, &bob_ek, &fix.group_id, 1, 1, &bob_sk.public_key()).unwrap();
     let add_bob = UnsignedLogEntry {
         protocol_version: PROTOCOL_VERSION,
         group_id: fix.group_id,

@@ -159,7 +159,8 @@ pub fn prompt_device_name_proposal_with_io<IO: ApprovePromptIo>(
     proposal: &DefaultDeviceNameProposal,
     io: &mut IO,
 ) -> anyhow::Result<String> {
-    io.write_prompt(&format!("{DEVICE_NAME_VISIBILITY_HINT}\n"))?;
+    let hint = super::style::dim(DEVICE_NAME_VISIBILITY_HINT, io.use_stderr_color());
+    io.write_prompt(&format!("{hint}\n"))?;
     match proposal {
         DefaultDeviceNameProposal::Valid(default) => {
             io.write_prompt(&format!(

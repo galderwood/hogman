@@ -1,17 +1,22 @@
-//! DEC VT100-styled interactive terminal UI (`hogman vt100`).
+//! DEC VT100-styled `lazygit`-layout interactive terminal UI (`hogman vt100`).
 //!
 //! Security invariants:
-//! - Strictly fails closed when stdin or stdout is not an interactive TTY.
-//! - Restores raw mode, alternate screen, and cursor visibility on normal exit, error, and panic.
+//! - Strictly fails closed when stdin or stdout is not an interactive TTY (and rejects `--json`).
+//! - Restores raw mode, alternate screen, bracketed paste, and cursor visibility on normal exit,
+//!   error, and panic (mouse capture is strictly OFF).
 //! - Sanitizes every untrusted/dynamic string rendered to the terminal via [`sanitize_single_line`]
-//!   or [`sanitize_multiline`], stripping 7-bit/8-bit ANSI escape sequences (CSI, OSC, DCS, SOS, PM,
-//!   APC, nF, 2-byte ESC) and escaping all `hogman_dag::is_forbidden_display_char` control/BiDi
-//!   characters as `\u{xxxx}`.
-//! - Requires explicit operator confirmation before executing destructive or high-privilege actions
-//!   (`/approve`, `/kick`, and door-knock approvals).
+//!   or [`sanitize_multiline`], stripping 7-bit/8-bit ANSI escape sequences (CSI, OSC, DCS, SOS,
+//!   PM, APC, nF, 2-byte ESC) and escaping all `hogman_dag::is_forbidden_display_char`
+//!   control/BiDi characters as `\u{xxxx}`.
+//! - Emits zero `\x1b` bytes into Ratatui `Buffer` cells; validated HTTPS OSC 8 hyperlinks and
+//!   allowlisted OSC 52 clipboard payloads are emitted post-flush, with OSC 8 cleared under modals.
+//! - Requires explicit typed confirmation (`y`/`yes` + `Enter`, or exact case-sensitive `KICK`,
+//!   `SERVER`, or `OWNER-HANDLE` + `Enter`) with 500ms `Enter` debounce, key-repeat rejection,
+//!   and bracketed paste blocking before executing destructive or privileged actions.
 
 pub mod app;
 pub mod commands;
+pub mod osc52;
 pub mod osc8;
 pub mod pobox_door;
 pub mod render;
@@ -23,17 +28,29 @@ pub mod tracing_sink;
 #[cfg(test)]
 mod tests;
 
-pub use app::{DoorController, DoorEvent, DoorKnockDecision, DoorKnockResolution};
+pub use app::{
+    AttachDoorOutcome, DoorController, DoorEvent, DoorKnockDecision, DoorKnockResolution,
+};
 pub use commands::{
-    CommandContext, CommandOutcome, ConfirmAction, SlashCommand, evaluate_confirmation,
-    execute_pending_confirmation, execute_slash_command, parse_slash_command,
+    ActionReport, CommandContext, ModalConfirmDecision, check_pen_mutable,
+    evaluate_modal_confirmation, format_in_flight_interrupt_warning,
+};
+pub use osc52::{
+    ClipboardError, ClipboardStrategy, copy_to_clipboard, detect_clipboard_strategy,
+    encode_osc52_sequence, validate_clipboard_payload,
 };
 pub use pobox_door::PoboxDoorController;
-pub use render::render;
-pub use sanitize::{format_safe_error, sanitize_multiline, sanitize_single_line};
+pub use render::{RenderOutput, render, render_with_output};
+pub use sanitize::{
+    escape_live_input_preserving_spaces, format_safe_error, sanitize_multiline,
+    sanitize_single_line,
+};
 pub use state::{
-    ActiveDoorView, CONFIRM_ENTER_DEBOUNCE, LogLevel, LogLine, PendingConfirmation,
-    PendingDoorKnockView, ServiceHealthSummary, TuiSnapshot, TuiState, load_tui_snapshot,
+    ActiveDoorView, CONFIRM_ENTER_DEBOUNCE, ComposeField, ComposeMode, DoorPanelRow, DoorTtlPreset,
+    FocusPanel, LogLevel, LogLine, MAX_INPUT_BYTES, MemberGroupView, MemberPanelRow, ModalInput,
+    ModalInputInsert, ModalState, NewShareField, PanelListState, PenPendingApprovals,
+    PendingDoorKnockView, PendingRequestItem, PersistedDoorBanner, RightTab, ServiceHealthSummary,
+    TuiSnapshot, TuiState, load_tui_snapshot,
 };
 pub use theme::Theme;
 pub use tracing_sink::{

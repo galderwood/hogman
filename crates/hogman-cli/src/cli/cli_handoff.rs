@@ -396,23 +396,25 @@ pub async fn run_cli_loopback_handoff(
         std::env::var_os("SSH_CONNECTION").as_deref(),
         std::env::var_os("SSH_TTY").as_deref(),
     );
+    let use_color = super::style::stderr_color(false);
+    let display_url = super::style::url(handoff_url.as_str(), use_color);
     let mut browser_launched = false;
     if should_open {
-        eprintln!("Opening sign-up page in your browser:");
-        eprintln!("  {handoff_url}");
+        eprintln!("Opening sign-up page in your browser:\n");
+        eprintln!("  {display_url}\n");
         match open_url_in_browser(handoff_url.as_str()) {
             Ok(()) => {
                 browser_launched = true;
             }
             Err(err) => {
                 eprintln!(
-                    "Could not open browser automatically ({err}); open the link above in a browser and paste your PIG-XXXX-XXXX code below."
+                    "Could not open browser automatically ({err}); open the link above in a browser and paste your PIG-XXXX-XXXX code below.\n"
                 );
             }
         }
     } else {
-        eprintln!("Open this sign-up page in a browser:");
-        eprintln!("  {handoff_url}");
+        eprintln!("Open this sign-up page in a browser:\n");
+        eprintln!("  {display_url}\n");
     }
 
     if !browser_launched {

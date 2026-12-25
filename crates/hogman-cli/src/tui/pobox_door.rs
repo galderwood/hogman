@@ -1,14 +1,16 @@
-//! Live Unified PO Box door controller and `/approve` / `/close` helpers for `hogman vt100`.
+//! Live Unified PO Box door controller and approval helpers for `hogman vt100`.
 //!
 //! Security invariants:
 //! - Delegates strictly to [`crate::ops::pobox_door`] with zero duplicated crypto or policy logic.
+//! - Supports both owners (`DoorKind::JoinPen`, `max_drops` pending buffer in `1..=100`) and
+//!   non-owners (`DoorKind::AddOwnDevice`, single-use `max_drops` locked to `1`).
 //! - NEVER logs `hgd1.` door keys via `tracing::*`.
-//! - Shows the 6-digit full-transcript SAS code on both screens for visual comparison with `[y/N]`
-//!   confirmation, plus exact `OWNER-HANDLE` confirmation (with host/server forced OFF) on
-//!   owner-handle collisions and exact `SERVER` confirmation for `wants_host == true` join drops.
+//! - Exposes all 4 PO Box request types (`JoinDrop`, `JoinBackfill`, `AddOwnDrop`,
+//!   `OwnerDeviceAdd`) and only runs recovery writes when `auto_handle_recovery == true`.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -23,20 +25,29 @@ use tokio::time::MissedTickBehavior;
 
 use crate::ops::pobox_door::{
     ForwardedDeviceAdd, OwnerRequestAction, PoboxApprovedDevice, VerifiedOwnerDeviceAdd,
-    VerifiedPoboxDrop, approve_pobox_join_drop, backfill_join_drop_directory_if_missing,
-    close_pobox_door, fetch_and_verify_door_drops, forward_device_add_to_owner,
-    list_pobox_owner_requests, open_pobox_door, process_pobox_owner_request, sweep_expired_doors,
+    VerifiedPoboxDrop, ack_pobox_door_drops, approve_pobox_join_drop,
+    backfill_join_drop_directory_if_missing, close_pobox_door, fetch_and_verify_door_drops,
+    forward_device_add_to_owner, list_pobox_owner_requests, open_pobox_door,
+    process_pobox_owner_request, reconstruct_persisted_door, sweep_expired_doors,
+    validate_max_drops,
 };
 use crate::ops::{
     load_or_hydrate_directory, load_or_init_master_seed, load_owner_secret_key_opt, resolve_pen,
     sync_authority_state_from_registry, unix_now_secs,
 };
 use crate::registry_client::RegistryClient;
-use crate::state::{ClientStore, LocalFileKeychain, list_door_index, load_door_secret};
+use crate::state::{
+    ClientStore, LocalFileKeychain, delete_door_secret, list_door_index, load_door_secret,
+};
 
-use super::app::{DoorController, DoorEvent, DoorFuture, DoorKnockDecision, DoorKnockResolution};
-use super::sanitize::sanitize_single_line;
-use super::state::{ActiveDoorView, LogLevel, PendingDoorKnockView};
+use super::app::{
+    AttachDoorOutcome, DoorController, DoorEvent, DoorFuture, DoorKnockDecision,
+    DoorKnockResolution,
+};
+use super::sanitize::{format_safe_error, sanitize_single_line};
+use super::state::{
+    ActiveDoorView, LogLevel, PenPendingApprovals, PendingDoorKnockView, PendingRequestItem,
+};
 
 /// Polling cadence while a PO Box door is open inside `hogman vt100`.
 const DOOR_POLL_INTERVAL: Duration = Duration::from_secs(2);
@@ -113,11 +124,13 @@ struct ActivePoboxSession {
     max_drops: u8,
     poll_task: JoinHandle<()>,
     event_rx: mpsc::UnboundedReceiver<DoorEvent>,
-    pending_drops: Arc<Mutex<HashMap<String, (VerifiedPoboxDrop, usize)>>>,
+    pending_drops: Arc<Mutex<HashMap<String, VerifiedPoboxDrop>>>,
     dismissed_knocks: Arc<Mutex<HashSet<String>>>,
+    poll_resolve_lock: Arc<tokio::sync::Mutex<()>>,
+    closed: Arc<AtomicBool>,
 }
 
-/// Live Unified PO Box [`DoorController`] backing `/open`, `/close`, and live knock arrival in
+/// Live Unified PO Box [`DoorController`] backing `o`, `c`, and live knock arrival in
 /// `hogman vt100`.
 #[derive(Debug)]
 pub struct PoboxDoorController {
@@ -148,6 +161,7 @@ impl PoboxDoorController {
 
     fn stop_active_poller(&mut self) -> Option<ActivePoboxSession> {
         let sess = self.active.take()?;
+        sess.closed.store(true, Ordering::Release);
         sess.poll_task.abort();
         Some(sess)
     }
@@ -156,6 +170,7 @@ impl PoboxDoorController {
 impl Drop for PoboxDoorController {
     fn drop(&mut self) {
         if let Some(sess) = self.active.take() {
+            sess.closed.store(true, Ordering::Release);
             sess.poll_task.abort();
         }
     }
@@ -174,24 +189,35 @@ impl DoorController for PoboxDoorController {
             let keychain = LocalFileKeychain::open(self.state_dir.join("keys"))?;
             let _ = sweep_expired_doors(&store, &keychain)?;
 
+            // Fail closed on out-of-range `max_drops` (`0` or `> POBOX_MAX_DROPS_LIMIT`) and
+            // on non-owner `AddOwnDevice` doors with `max_drops != 1` (no silent clamping).
+            // `open_pobox_door` also re-enforces `max_drops == 1` post-Layer-0 sync in case
+            // ownership rotated remotely before `open` ran.
+            let validated_max_drops = validate_max_drops(max_drops)?;
+            let rec = resolve_pen(&store, &pen)?.clone();
+            let is_local_owner = load_owner_secret_key_opt(&keychain, rec.group_id)?
+                .is_some_and(|sk| sk.public_key() == rec.pk_owner);
+            if !is_local_owner && validated_max_drops != 1 {
+                bail!("AddOwnDevice doors only support max_drops = 1 (got {validated_max_drops})");
+            }
+
             let opened = open_pobox_door(
                 &mut store,
                 &keychain,
                 &pen,
                 ttl_secs,
-                max_drops,
+                Some(validated_max_drops),
                 self.allow_insecure_http,
             )
             .await?;
 
             if let Some(prev) = self.stop_active_poller() {
+                let prev_slug = sanitize_single_line(&prev.pen_slug);
                 self.pending_events.push_back(DoorEvent::Log(
                     LogLevel::Info,
                     format!(
-                        "Previous door {} for '{}' remains open on registry until expiry or `/close {}`.",
+                        "Stopped live polling for pen '{prev_slug}' (its door {} stays open on the registry until expiry; switch to '{prev_slug}' and press c or run `hogman close --pen {prev_slug}` to close it).",
                         prev.door_id_hex,
-                        sanitize_single_line(&prev.pen_slug),
-                        prev.door_id_hex
                     ),
                 ));
             }
@@ -202,16 +228,19 @@ impl DoorController for PoboxDoorController {
                 window_id_hex: door_id_hex.clone(),
                 pen_slug: opened.pen_slug.clone(),
                 door_code: (*opened.door_key).clone(),
+                door_kind: opened.door_kind,
                 role_label: door_kind_label(opened.door_kind).to_owned(),
                 expires_label: format_remaining_ttl(opened.expires_at_unix, now_unix),
                 knocks_count: 0,
                 max_knocks: u64::from(opened.max_drops),
-                pending_sas: None,
+                pending_knocks: Vec::new(),
             };
 
             let (event_tx, event_rx) = mpsc::unbounded_channel();
             let pending_drops = Arc::new(Mutex::new(HashMap::new()));
             let dismissed_knocks = Arc::new(Mutex::new(HashSet::new()));
+            let poll_resolve_lock = Arc::new(tokio::sync::Mutex::new(()));
+            let closed = Arc::new(AtomicBool::new(false));
 
             let poll_task = spawn_door_poller(DoorPollerArgs {
                 state_dir: self.state_dir.clone(),
@@ -228,6 +257,8 @@ impl DoorController for PoboxDoorController {
                 event_tx,
                 pending_drops: Arc::clone(&pending_drops),
                 dismissed_knocks: Arc::clone(&dismissed_knocks),
+                poll_resolve_lock: Arc::clone(&poll_resolve_lock),
+                closed: Arc::clone(&closed),
             });
 
             self.active = Some(ActivePoboxSession {
@@ -241,9 +272,139 @@ impl DoorController for PoboxDoorController {
                 event_rx,
                 pending_drops,
                 dismissed_knocks,
+                poll_resolve_lock,
+                closed,
             });
 
             Ok(view)
+        })
+    }
+
+    fn attach<'a>(
+        &'a mut self,
+        pen_slug: &'a str,
+        door_id_hex: &'a str,
+    ) -> DoorFuture<'a, anyhow::Result<AttachDoorOutcome>> {
+        let pen = pen_slug.to_owned();
+        let raw_door_id = door_id_hex.to_owned();
+        Box::pin(async move {
+            let store = ClientStore::open(self.state_dir.clone())?;
+            let keychain = LocalFileKeychain::open(self.state_dir.join("keys"))?;
+            let _ = sweep_expired_doors(&store, &keychain)?;
+            let rec = resolve_pen(&store, &pen)?.clone();
+            let door_id = parse_door_id_hex(&raw_door_id)?;
+
+            let Some(reconstructed) =
+                reconstruct_persisted_door(&store, &keychain, rec.group_id, &door_id)?
+            else {
+                return Ok(AttachDoorOutcome::MissingLocalSecret);
+            };
+
+            let now_unix = unix_now_secs();
+            if reconstructed.expires_at_unix <= now_unix {
+                let _ = delete_door_secret(&store, &keychain, &door_id);
+                if self.active.as_ref().is_some_and(|s| s.door_id == door_id) {
+                    let _ = self.stop_active_poller();
+                }
+                return Ok(AttachDoorOutcome::RemoteClosedOrExpired);
+            }
+
+            let client = RegistryClient::for_state_dir(
+                &self.state_dir,
+                rec.registry_url.clone(),
+                self.allow_insecure_http,
+            )?;
+            match client.pobox_get_door_payload(&door_id).await {
+                Ok(None) => {
+                    let _ = delete_door_secret(&store, &keychain, &door_id);
+                    if self.active.as_ref().is_some_and(|s| s.door_id == door_id) {
+                        let _ = self.stop_active_poller();
+                    }
+                    return Ok(AttachDoorOutcome::RemoteClosedOrExpired);
+                }
+                Ok(Some(_)) => {}
+                Err(err) => {
+                    let door_short: String = hex::encode(door_id).chars().take(8).collect();
+                    let clean = sanitize_single_line(
+                        &crate::registry_client::redact_invite_tokens(&err.to_string()),
+                    );
+                    self.pending_events.push_back(DoorEvent::Log(
+                        LogLevel::Warn,
+                        format!(
+                            "Could not verify door {door_short} on registry ({clean}); attached locally and live poller will retry.",
+                        ),
+                    ));
+                }
+            }
+
+            if let Some(prev) = self.stop_active_poller()
+                && prev.door_id != door_id
+            {
+                let prev_slug = sanitize_single_line(&prev.pen_slug);
+                self.pending_events.push_back(DoorEvent::Log(
+                    LogLevel::Info,
+                    format!(
+                        "Stopped live polling for pen '{prev_slug}' (its door {} stays open on the registry until expiry; switch to '{prev_slug}' and press c or run `hogman close --pen {prev_slug}` to close it).",
+                        prev.door_id_hex,
+                    ),
+                ));
+            }
+
+            let door_id_hex = hex::encode(reconstructed.door_id);
+            let now_unix = unix_now_secs();
+            let view = ActiveDoorView {
+                window_id_hex: door_id_hex.clone(),
+                pen_slug: reconstructed.pen_slug.clone(),
+                door_code: (*reconstructed.door_key).clone(),
+                door_kind: reconstructed.door_kind,
+                role_label: door_kind_label(reconstructed.door_kind).to_owned(),
+                expires_label: format_remaining_ttl(reconstructed.expires_at_unix, now_unix),
+                knocks_count: 0,
+                max_knocks: u64::from(reconstructed.max_drops),
+                pending_knocks: Vec::new(),
+            };
+
+            let (event_tx, event_rx) = mpsc::unbounded_channel();
+            let pending_drops = Arc::new(Mutex::new(HashMap::new()));
+            let dismissed_knocks = Arc::new(Mutex::new(HashSet::new()));
+            let poll_resolve_lock = Arc::new(tokio::sync::Mutex::new(()));
+            let closed = Arc::new(AtomicBool::new(false));
+
+            let poll_task = spawn_door_poller(DoorPollerArgs {
+                state_dir: self.state_dir.clone(),
+                allow_insecure_http: self.allow_insecure_http,
+                poll_interval: self.poll_interval,
+                group_id: reconstructed.group_id,
+                pen_slug: reconstructed.pen_slug.clone(),
+                door_id: reconstructed.door_id,
+                door_id_hex: door_id_hex.clone(),
+                door_key_display: (*reconstructed.door_key).clone(),
+                door_kind: reconstructed.door_kind,
+                expires_at_unix: reconstructed.expires_at_unix,
+                max_drops: reconstructed.max_drops,
+                event_tx,
+                pending_drops: Arc::clone(&pending_drops),
+                dismissed_knocks: Arc::clone(&dismissed_knocks),
+                poll_resolve_lock: Arc::clone(&poll_resolve_lock),
+                closed: Arc::clone(&closed),
+            });
+
+            self.active = Some(ActivePoboxSession {
+                door_id: reconstructed.door_id,
+                door_id_hex,
+                group_id: reconstructed.group_id,
+                pen_slug: reconstructed.pen_slug,
+                door_kind: reconstructed.door_kind,
+                max_drops: reconstructed.max_drops,
+                poll_task,
+                event_rx,
+                pending_drops,
+                dismissed_knocks,
+                poll_resolve_lock,
+                closed,
+            });
+
+            Ok(AttachDoorOutcome::Attached(view))
         })
     }
 
@@ -317,6 +478,22 @@ impl DoorController for PoboxDoorController {
             )?;
             let mut any_closed = false;
             for target_door_id in &target_door_ids {
+                let active_lock = self
+                    .active
+                    .as_ref()
+                    .filter(|s| s.door_id == *target_door_id)
+                    .map(|s| Arc::clone(&s.poll_resolve_lock));
+                let _close_guard = match active_lock {
+                    Some(ref lock) => Some(lock.lock().await),
+                    None => None,
+                };
+                if self
+                    .active
+                    .as_ref()
+                    .is_some_and(|s| s.door_id == *target_door_id)
+                {
+                    let _ = self.stop_active_poller();
+                }
                 let sk_opener = resolve_door_opener_key(&keychain, rec.group_id, target_door_id)?;
                 let closed = close_pobox_door(
                     &mut store,
@@ -328,13 +505,6 @@ impl DoorController for PoboxDoorController {
                 )
                 .await?;
                 any_closed |= closed;
-                if self
-                    .active
-                    .as_ref()
-                    .is_some_and(|s| s.door_id == *target_door_id)
-                {
-                    let _ = self.stop_active_poller();
-                }
             }
 
             if any_closed {
@@ -357,8 +527,57 @@ impl DoorController for PoboxDoorController {
     ) -> DoorFuture<'a, anyhow::Result<DoorKnockResolution>> {
         Box::pin(async move {
             match decision {
-                DoorKnockDecision::Decline { knock_id } => {
-                    if let Some(ref sess) = self.active {
+                DoorKnockDecision::Decline {
+                    door_id_hex,
+                    knock_id,
+                } => {
+                    let (drop_id, group_id, door_id, pen_slug, poll_resolve_lock) = {
+                        let Some(ref sess) = self.active else {
+                            bail!("no active PO Box door is open");
+                        };
+                        if sess.door_id_hex != door_id_hex {
+                            bail!(
+                                "active PO Box door {} does not match target door {door_id_hex}",
+                                sess.door_id_hex
+                            );
+                        }
+                        let drop = sess
+                            .pending_drops
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(&knock_id)
+                            .cloned()
+                            .ok_or_else(|| {
+                                anyhow::anyhow!(
+                                    "pending door drop {knock_id} is no longer available; press r to refresh"
+                                )
+                            })?;
+                        (
+                            drop.drop_id,
+                            sess.group_id,
+                            sess.door_id,
+                            sess.pen_slug.clone(),
+                            Arc::clone(&sess.poll_resolve_lock),
+                        )
+                    };
+                    let _resolve_guard = poll_resolve_lock.lock().await;
+                    let store = ClientStore::open(self.state_dir.clone())?;
+                    let keychain = LocalFileKeychain::open(self.state_dir.join("keys"))?;
+                    let rec = store
+                        .get_pen(&group_id)
+                        .cloned()
+                        .ok_or_else(|| anyhow::anyhow!("pen '{pen_slug}' not found"))?;
+                    let client = RegistryClient::for_state_dir(
+                        &self.state_dir,
+                        rec.registry_url.clone(),
+                        self.allow_insecure_http,
+                    )?;
+                    let sk_opener = resolve_door_opener_key(&keychain, group_id, &door_id)?;
+                    ack_pobox_door_drops(&client, &sk_opener, &group_id, &door_id, &[drop_id])
+                        .await?;
+                    if let Some(ref sess) = self.active
+                        && sess.door_id_hex == door_id_hex
+                    {
                         sess.dismissed_knocks
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -371,15 +590,22 @@ impl DoorController for PoboxDoorController {
                     Ok(DoorKnockResolution::Declined)
                 }
                 DoorKnockDecision::Approve {
+                    door_id_hex,
                     knock_id,
                     confirm_server,
                     confirm_owner_handle,
                 } => {
-                    let (drop, total_raw_drops, group_id, door_id, door_kind, max_drops, pen_slug) = {
+                    let (drop, group_id, door_kind, max_drops, pen_slug, poll_resolve_lock) = {
                         let Some(ref sess) = self.active else {
                             bail!("no active PO Box door is open");
                         };
-                        let (drop, total_raw_drops) = sess
+                        if sess.door_id_hex != door_id_hex {
+                            bail!(
+                                "active PO Box door {} does not match target door {door_id_hex}",
+                                sess.door_id_hex
+                            );
+                        }
+                        let drop = sess
                             .pending_drops
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -387,19 +613,19 @@ impl DoorController for PoboxDoorController {
                             .cloned()
                             .ok_or_else(|| {
                                 anyhow::anyhow!(
-                                    "pending door drop {knock_id} is no longer available; run `/approve` to refresh"
+                                    "pending door drop {knock_id} is no longer available; press r to refresh"
                                 )
                             })?;
                         (
                             drop,
-                            total_raw_drops,
                             sess.group_id,
-                            sess.door_id,
                             sess.door_kind,
                             sess.max_drops,
                             sess.pen_slug.clone(),
+                            Arc::clone(&sess.poll_resolve_lock),
                         )
                     };
+                    let _resolve_guard = poll_resolve_lock.lock().await;
 
                     let mut store = ClientStore::open(self.state_dir.clone())?;
                     let keychain = LocalFileKeychain::open(self.state_dir.join("keys"))?;
@@ -421,6 +647,7 @@ impl DoorController for PoboxDoorController {
                                         "owner signing key not found for pen '{pen_slug}'"
                                     )
                                 })?;
+                            let close_door_after = max_drops == 1;
                             let approved = approve_pobox_join_drop(
                                 &mut store,
                                 &keychain,
@@ -431,35 +658,24 @@ impl DoorController for PoboxDoorController {
                                 confirm_server.as_deref(),
                                 None,
                                 confirm_owner_handle,
-                                false,
+                                close_door_after,
                                 false,
                             )
                             .await?;
 
-                            let remaining_pending = if let Some(ref sess) = self.active {
+                            if let Some(ref sess) = self.active {
                                 sess.dismissed_knocks
                                     .lock()
                                     .unwrap_or_else(|e| e.into_inner())
                                     .insert(knock_id.clone());
-                                let mut pending_guard =
-                                    sess.pending_drops.lock().unwrap_or_else(|e| e.into_inner());
-                                pending_guard.remove(&knock_id);
-                                pending_guard.len()
-                            } else {
-                                0
-                            };
+                                sess.pending_drops
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .remove(&knock_id);
+                            }
 
-                            let mut door_closed = false;
-                            if max_drops == 1
-                                || (total_raw_drops >= usize::from(max_drops)
-                                    && remaining_pending == 0)
-                            {
-                                let _ = close_pobox_door(
-                                    &mut store, &keychain, &client, &sk_owner, &group_id, &door_id,
-                                )
-                                .await;
+                            if close_door_after {
                                 let _ = self.stop_active_poller();
-                                door_closed = true;
                             }
 
                             Ok(DoorKnockResolution::ApprovedJoin {
@@ -468,7 +684,7 @@ impl DoorController for PoboxDoorController {
                                 device_name: approved.device_name,
                                 is_host: approved.is_host,
                                 entry_seq: approved.entry_seq,
-                                door_closed,
+                                door_closed: close_door_after,
                             })
                         }
                         DoorKind::AddOwnDevice => {
@@ -492,10 +708,17 @@ impl DoorController for PoboxDoorController {
     }
 
     fn poll_event(&mut self) -> Option<DoorEvent> {
+        let mut saw_closed = false;
         if let Some(ref mut sess) = self.active {
             while let Ok(ev) = sess.event_rx.try_recv() {
+                if matches!(ev, DoorEvent::Closed(_)) {
+                    saw_closed = true;
+                }
                 self.pending_events.push_back(ev);
             }
+        }
+        if saw_closed {
+            let _ = self.stop_active_poller();
         }
         self.pending_events.pop_front()
     }
@@ -524,8 +747,10 @@ struct DoorPollerArgs {
     expires_at_unix: i64,
     max_drops: u8,
     event_tx: mpsc::UnboundedSender<DoorEvent>,
-    pending_drops: Arc<Mutex<HashMap<String, (VerifiedPoboxDrop, usize)>>>,
+    pending_drops: Arc<Mutex<HashMap<String, VerifiedPoboxDrop>>>,
     dismissed_knocks: Arc<Mutex<HashSet<String>>>,
+    poll_resolve_lock: Arc<tokio::sync::Mutex<()>>,
+    closed: Arc<AtomicBool>,
 }
 
 fn spawn_door_poller(args: DoorPollerArgs) -> JoinHandle<()> {
@@ -539,11 +764,24 @@ fn spawn_door_poller(args: DoorPollerArgs) -> JoinHandle<()> {
 
         loop {
             ticker.tick().await;
+            if args.closed.load(Ordering::Acquire) {
+                break;
+            }
             let now_unix = unix_now_secs();
             if now_unix >= args.expires_at_unix {
                 let _ = args
                     .event_tx
                     .send(DoorEvent::Closed("PO Box door expired.".to_owned()));
+                break;
+            }
+
+            // I-152: serialize poller ticks against resolve_knock/close so a single-use
+            // close_door is strictly terminal and no in-flight or racing poller tick can emit
+            // a trailing ack_door_drops after close_door.
+            let Ok(_poll_guard) = args.poll_resolve_lock.try_lock() else {
+                continue;
+            };
+            if args.closed.load(Ordering::Acquire) {
                 break;
             }
 
@@ -565,13 +803,10 @@ fn spawn_door_poller(args: DoorPollerArgs) -> JoinHandle<()> {
                     break;
                 }
                 Err(err) => {
-                    let clean = sanitize_single_line(&err.to_string());
-                    if last_error.as_deref() != Some(clean.as_str()) {
-                        last_error = Some(clean.clone());
-                        let _ = args.event_tx.send(DoorEvent::Log(
-                            LogLevel::Warn,
-                            format!("Door poll failed (retrying): {clean}"),
-                        ));
+                    let msg = format_safe_error("Door poll failed (retrying)", err);
+                    if last_error.as_deref() != Some(msg.as_str()) {
+                        last_error = Some(msg.clone());
+                        let _ = args.event_tx.send(DoorEvent::Log(LogLevel::Warn, msg));
                     }
                 }
             }
@@ -604,7 +839,22 @@ async fn poll_door_once(
             Err(err) => return Err(err),
         };
 
+    let mut stale_or_invalid_ids: Vec<[u8; 32]> = batch.invalid_drop_ids.clone();
+
     if batch.drops.is_empty() {
+        let mut pending_buf_count = batch.total_raw_drops;
+        if !stale_or_invalid_ids.is_empty()
+            && let Ok(deleted) = ack_pobox_door_drops(
+                &client,
+                &sk_opener,
+                &args.group_id,
+                &args.door_id,
+                &stale_or_invalid_ids,
+            )
+            .await
+        {
+            pending_buf_count = pending_buf_count.saturating_sub(deleted as usize);
+        }
         args.pending_drops
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -613,11 +863,12 @@ async fn poll_door_once(
             window_id_hex: args.door_id_hex.clone(),
             pen_slug: args.pen_slug.clone(),
             door_code: args.door_key_display.clone(),
+            door_kind: args.door_kind,
             role_label: door_kind_label(args.door_kind).to_owned(),
             expires_label: format_remaining_ttl(args.expires_at_unix, now_unix),
-            knocks_count: batch.total_raw_drops as u64,
+            knocks_count: pending_buf_count as u64,
             max_knocks: u64::from(args.max_drops),
-            pending_sas: None,
+            pending_knocks: Vec::new(),
         }));
     }
 
@@ -630,66 +881,100 @@ async fn poll_door_once(
         .members
         .get(&rec.device_pubkey)
         .and_then(|m| normalize_member_handle(&m.handle).ok());
+    let own_member_handle = hydrated
+        .snapshot
+        .members
+        .get(&rec.device_pubkey)
+        .map(|m| m.handle.clone());
 
     let dismissed = args
         .dismissed_knocks
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    let mut next_pending: HashMap<String, (VerifiedPoboxDrop, usize)> = HashMap::new();
-    let mut first_pending_view: Option<PendingDoorKnockView> = None;
+    let mut next_pending: HashMap<String, VerifiedPoboxDrop> = HashMap::new();
+    let mut pending_knocks: Vec<PendingDoorKnockView> = Vec::new();
 
     for drop in batch.drops {
         if drop.door_kind != args.door_kind {
             continue;
         }
         if drop.door_kind == DoorKind::AddOwnDevice && drop.knock.wants_host {
+            stale_or_invalid_ids.push(drop.drop_id);
             continue;
         }
         if state.revoked_pubkeys().contains(&drop.knock.pk_device) {
+            stale_or_invalid_ids.push(drop.drop_id);
             continue;
         }
         if state.active_devices().contains_key(&drop.knock.pk_device) {
+            if args.door_kind == DoorKind::AddOwnDevice
+                || hydrated
+                    .snapshot
+                    .members
+                    .contains_key(&drop.knock.pk_device)
+            {
+                stale_or_invalid_ids.push(drop.drop_id);
+            }
             continue;
         }
-        let knock_id = drop.knock.pk_device.to_hex();
-        if dismissed.contains(&knock_id) {
+        let knock_id = hex::encode(drop.drop_id);
+        if dismissed.contains(&knock_id) || next_pending.contains_key(&knock_id) {
             continue;
         }
-        let norm_handle = match normalize_member_handle(&drop.knock.handle) {
-            Ok(h) => h,
-            Err(_) => continue,
+        let (display_handle, is_owner_handle_collision) = match args.door_kind {
+            DoorKind::JoinPen => {
+                let Ok(norm_handle) = normalize_member_handle(&drop.knock.handle) else {
+                    stale_or_invalid_ids.push(drop.drop_id);
+                    continue;
+                };
+                let collision = owner_handle.as_deref() == Some(norm_handle.as_str());
+                (drop.knock.handle.clone(), collision)
+            }
+            DoorKind::AddOwnDevice => (
+                own_member_handle
+                    .clone()
+                    .unwrap_or_else(|| drop.knock.handle.clone()),
+                false,
+            ),
         };
-        let is_owner_handle_collision = args.door_kind == DoorKind::JoinPen
-            && owner_handle.as_deref() == Some(norm_handle.as_str());
-        if first_pending_view.is_none() {
-            let warning = if is_owner_handle_collision {
-                Some(
-                    "WARNING: knock uses the owner's handle; host/server role forced OFF (requires OWNER-HANDLE after SAS)."
-                        .to_owned(),
-                )
-            } else if drop.knock.wants_host {
-                Some(
-                    "SERVER access requested (requires typing SERVER after 6-digit SAS)."
-                        .to_owned(),
-                )
-            } else {
-                None
-            };
-            first_pending_view = Some(PendingDoorKnockView {
-                knock_id: knock_id.clone(),
-                door_id_hex: args.door_id_hex.clone(),
-                door_kind: drop.door_kind,
-                handle: drop.knock.handle.clone(),
-                device_name: drop.knock.device_name.clone(),
-                fingerprint: drop.fingerprint.clone(),
-                wants_host: drop.knock.wants_host && !is_owner_handle_collision,
-                sas_code: drop.sas.clone(),
-                warning,
-                is_owner_own_device: is_owner_handle_collision,
-            });
-        }
-        next_pending.insert(knock_id, (drop, batch.total_raw_drops));
+        let warning = if is_owner_handle_collision {
+            Some(
+                "WARNING: knock uses the owner's handle; host/server role forced OFF (requires OWNER-HANDLE after SAS)."
+                    .to_owned(),
+            )
+        } else if drop.knock.wants_host {
+            Some("SERVER access requested (requires typing SERVER after 6-digit SAS).".to_owned())
+        } else {
+            None
+        };
+        pending_knocks.push(PendingDoorKnockView {
+            knock_id: knock_id.clone(),
+            door_id_hex: args.door_id_hex.clone(),
+            door_kind: drop.door_kind,
+            handle: display_handle,
+            device_name: drop.knock.device_name.clone(),
+            fingerprint: drop.fingerprint.clone(),
+            wants_host: drop.knock.wants_host && !is_owner_handle_collision,
+            sas_code: drop.sas.clone(),
+            warning,
+            is_owner_own_device: is_owner_handle_collision,
+        });
+        next_pending.insert(knock_id, drop);
+    }
+
+    let mut pending_buf_count = batch.total_raw_drops;
+    if !stale_or_invalid_ids.is_empty()
+        && let Ok(deleted) = ack_pobox_door_drops(
+            &client,
+            &sk_opener,
+            &args.group_id,
+            &args.door_id,
+            &stale_or_invalid_ids,
+        )
+        .await
+    {
+        pending_buf_count = pending_buf_count.saturating_sub(deleted as usize);
     }
 
     *args.pending_drops.lock().unwrap_or_else(|e| e.into_inner()) = next_pending;
@@ -698,16 +983,17 @@ async fn poll_door_once(
         window_id_hex: args.door_id_hex.clone(),
         pen_slug: args.pen_slug.clone(),
         door_code: args.door_key_display.clone(),
+        door_kind: args.door_kind,
         role_label: door_kind_label(args.door_kind).to_owned(),
         expires_label: format_remaining_ttl(args.expires_at_unix, now_unix),
-        knocks_count: batch.total_raw_drops as u64,
+        knocks_count: pending_buf_count as u64,
         max_knocks: u64::from(args.max_drops),
-        pending_sas: first_pending_view,
+        pending_knocks,
     }))
 }
 
 // ---------------------------------------------------------------------------
-// Standalone `/approve` inspection & commit helpers (Unified PO Box)
+// Standalone PO Box approval inspection & commit helpers (all 4 request types)
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -723,6 +1009,7 @@ pub(crate) struct InspectedJoinDrop {
 pub(crate) struct InspectedAddOwnDrop {
     pub door_id_hex: String,
     pub knock_id: String,
+    pub handle: String,
     pub drop: VerifiedPoboxDrop,
 }
 
@@ -736,8 +1023,69 @@ pub(crate) struct PendingApprovalsSnapshot {
     pub invalid_owner_requests: usize,
 }
 
-/// Inspects all open PO Box door drops and (for owners) pending owner-lane `DeviceAddRequest`s
-/// for `pen_slug`. Auto-acks already-active/revoked owner requests cleanly just like `hogman approve`.
+impl PendingApprovalsSnapshot {
+    /// Projects all 4 real PO Box request types into [`PenPendingApprovals`] for `[4] Doors & Requests`.
+    pub(crate) fn into_pen_pending_approvals(self, now_unix: i64) -> PenPendingApprovals {
+        let mut items = Vec::with_capacity(
+            self.join_drops.len() + self.add_own_drops.len() + self.owner_requests.len(),
+        );
+        for d in self.join_drops {
+            if d.needs_backfill_only {
+                items.push(PendingRequestItem::JoinBackfill {
+                    door_id_hex: d.door_id_hex,
+                    knock_id: d.knock_id,
+                    handle: d.drop.knock.handle,
+                    device_name: d.drop.knock.device_name,
+                    fingerprint: d.drop.fingerprint,
+                    is_owner_handle_collision: d.is_owner_handle_collision,
+                });
+            } else {
+                items.push(PendingRequestItem::JoinDrop {
+                    door_id_hex: d.door_id_hex,
+                    knock_id: d.knock_id,
+                    handle: d.drop.knock.handle,
+                    device_name: d.drop.knock.device_name,
+                    fingerprint: d.drop.fingerprint,
+                    wants_host: d.drop.knock.wants_host && !d.is_owner_handle_collision,
+                    sas_code: d.drop.sas,
+                    is_owner_handle_collision: d.is_owner_handle_collision,
+                    from_live_door: false,
+                });
+            }
+        }
+        for d in self.add_own_drops {
+            items.push(PendingRequestItem::AddOwnDrop {
+                door_id_hex: d.door_id_hex,
+                knock_id: d.knock_id,
+                handle: d.handle,
+                device_name: d.drop.knock.device_name,
+                fingerprint: d.drop.fingerprint,
+                sas_code: d.drop.sas,
+                from_live_door: false,
+            });
+        }
+        for req in self.owner_requests {
+            items.push(PendingRequestItem::OwnerDeviceAdd {
+                msg_id_hex: hex::encode(req.msg_id),
+                authoritative_handle: req.authoritative_handle,
+                requester_device_name: req.requester_device_name,
+                new_device_name: req.knock.device_name,
+                fingerprint: req.fingerprint,
+            });
+        }
+        PenPendingApprovals {
+            items,
+            invalid_owner_requests: self.invalid_owner_requests,
+            last_checked_unix: now_unix,
+        }
+    }
+}
+
+/// Inspects all open PO Box door drops (for both owners and non-owners) and (for owners) pending
+/// owner-lane `DeviceAddRequest`s for `pen_slug`.
+///
+/// Only runs recovery writes (directory backfill / auto-ack of already-active or revoked owner
+/// requests) when `auto_handle_recovery == true` (explicit `r` / `a`), NEVER during passive listing.
 pub(crate) async fn inspect_pen_pending_approvals(
     state_dir: &Path,
     allow_insecure_http: bool,
@@ -763,11 +1111,14 @@ pub(crate) async fn inspect_pen_pending_approvals(
 
     let mut hydrated =
         load_or_hydrate_directory(&store, &keychain, &state, Some(&client), sync_sk).await?;
-    let owner_handle = hydrated
+    let own_handle = hydrated
         .snapshot
         .members
         .get(&rec.device_pubkey)
-        .and_then(|m| normalize_member_handle(&m.handle).ok());
+        .map(|m| m.handle.clone());
+    let owner_handle = own_handle
+        .as_deref()
+        .and_then(|h| normalize_member_handle(h).ok());
 
     let door_ids: Vec<[u8; POBOX_ID_LEN]> = list_door_index(&store)?
         .into_iter()
@@ -789,14 +1140,31 @@ pub(crate) async fn inspect_pen_pending_approvals(
                 Err(err) => return Err(err),
             };
 
+        let mut ack_drop_ids: Vec<[u8; 32]> = Vec::new();
+        if auto_handle_recovery
+            && ((is_owner && batch.door_kind == DoorKind::JoinPen)
+                || (!is_owner && batch.door_kind == DoorKind::AddOwnDevice))
+        {
+            ack_drop_ids.extend_from_slice(&batch.invalid_drop_ids);
+        }
+
         for drop in batch.drops {
             if state.revoked_pubkeys().contains(&drop.knock.pk_device) {
+                if auto_handle_recovery
+                    && ((is_owner && drop.door_kind == DoorKind::JoinPen)
+                        || (!is_owner && drop.door_kind == DoorKind::AddOwnDevice))
+                {
+                    ack_drop_ids.push(drop.drop_id);
+                }
                 continue;
             }
-            let knock_id = drop.knock.pk_device.to_hex();
+            let knock_id = hex::encode(drop.drop_id);
             match drop.door_kind {
                 DoorKind::JoinPen if is_owner => {
                     let Ok(norm_handle) = normalize_member_handle(&drop.knock.handle) else {
+                        if auto_handle_recovery {
+                            ack_drop_ids.push(drop.drop_id);
+                        }
                         continue;
                     };
                     let is_owner_handle_collision =
@@ -807,6 +1175,9 @@ pub(crate) async fn inspect_pen_pending_approvals(
                             .members
                             .contains_key(&drop.knock.pk_device)
                         {
+                            if auto_handle_recovery {
+                                ack_drop_ids.push(drop.drop_id);
+                            }
                             continue;
                         }
                         if auto_handle_recovery && !is_owner_handle_collision {
@@ -826,6 +1197,7 @@ pub(crate) async fn inspect_pen_pending_approvals(
                             )
                             .await
                             {
+                                ack_drop_ids.push(drop.drop_id);
                                 auto_handled_notes.push(format!(
                                     "Backfilled missing directory entry for '{}' ({}).",
                                     sanitize_single_line(&norm_handle),
@@ -853,6 +1225,9 @@ pub(crate) async fn inspect_pen_pending_approvals(
                 }
                 DoorKind::AddOwnDevice if !is_owner => {
                     if drop.knock.wants_host {
+                        if auto_handle_recovery {
+                            ack_drop_ids.push(drop.drop_id);
+                        }
                         auto_handled_notes.push(format!(
                             "Rejected AddOwnDevice drop for '{}': server/host role is forbidden.",
                             sanitize_single_line(&drop.knock.device_name)
@@ -860,16 +1235,29 @@ pub(crate) async fn inspect_pen_pending_approvals(
                         continue;
                     }
                     if state.active_devices().contains_key(&drop.knock.pk_device) {
+                        if auto_handle_recovery {
+                            ack_drop_ids.push(drop.drop_id);
+                        }
                         continue;
                     }
+                    let handle = own_handle
+                        .clone()
+                        .unwrap_or_else(|| drop.knock.handle.clone());
                     add_own_drops.push(InspectedAddOwnDrop {
                         door_id_hex: door_id_hex.clone(),
                         knock_id,
+                        handle,
                         drop,
                     });
                 }
                 _ => {}
             }
+        }
+
+        if auto_handle_recovery && !ack_drop_ids.is_empty() {
+            let _ =
+                ack_pobox_door_drops(&client, &sk_opener, &rec.group_id, &door_id, &ack_drop_ids)
+                    .await;
         }
     }
 
@@ -937,11 +1325,12 @@ pub(crate) async fn commit_pobox_join_approval(
     let drop = batch
         .drops
         .iter()
-        .find(|d| d.door_kind == DoorKind::JoinPen && d.knock.pk_device.to_hex() == knock_id)
+        .find(|d| d.door_kind == DoorKind::JoinPen && hex::encode(d.drop_id) == knock_id)
         .ok_or_else(|| {
             anyhow::anyhow!("door drop {knock_id} is no longer present on door {door_id_hex}")
         })?;
 
+    let close_door_after = batch.max_drops == 1;
     let approved = approve_pobox_join_drop(
         &mut store,
         &keychain,
@@ -952,44 +1341,51 @@ pub(crate) async fn commit_pobox_join_approval(
         confirm_server,
         None,
         confirm_owner_handle,
-        false,
+        close_door_after,
         false,
     )
     .await?;
 
-    let mut door_closed = false;
-    let should_auto_close = if batch.max_drops == 1 {
-        true
-    } else if batch.total_raw_drops >= usize::from(batch.max_drops) {
-        let (state_after, _) =
-            sync_authority_state_from_registry(&mut store, &client, &sk_owner, &rec.group_id)
-                .await?;
-        let remaining_unapproved = batch.drops.iter().any(|d| {
-            d.door_kind == DoorKind::JoinPen
-                && d.knock.pk_device != drop.knock.pk_device
-                && !state_after
-                    .active_devices()
-                    .contains_key(&d.knock.pk_device)
-                && !state_after.revoked_pubkeys().contains(&d.knock.pk_device)
-        });
-        !remaining_unapproved
-    } else {
-        false
-    };
-    if should_auto_close {
-        let _ = close_pobox_door(
-            &mut store,
-            &keychain,
-            &client,
-            &sk_owner,
-            &rec.group_id,
-            &door_id,
-        )
-        .await;
-        door_closed = true;
-    }
+    Ok((approved, close_door_after))
+}
 
-    Ok((approved, door_closed))
+/// Declines a standalone (e.g. shell-opened) PO Box door knock by acknowledging/deleting its drop
+/// on the registry to immediately free the pending buffer slot.
+pub(crate) async fn decline_pobox_door_drop(
+    state_dir: &Path,
+    allow_insecure_http: bool,
+    pen_slug: &str,
+    door_id_hex: &str,
+    knock_id: &str,
+) -> anyhow::Result<bool> {
+    let door_id = parse_door_id_hex(door_id_hex)?;
+    let store = ClientStore::open(state_dir.to_path_buf())?;
+    let keychain = LocalFileKeychain::open(state_dir.join("keys"))?;
+    let rec = resolve_pen(&store, pen_slug)?.clone();
+    let client =
+        RegistryClient::for_state_dir(state_dir, rec.registry_url.clone(), allow_insecure_http)?;
+    let sk_opener = resolve_door_opener_key(&keychain, rec.group_id, &door_id)?;
+    let batch = match fetch_and_verify_door_drops(&keychain, &client, &sk_opener, &door_id).await {
+        Ok(b) => b,
+        Err(err) if is_door_closed_error(&err) => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    let Some(drop) = batch
+        .drops
+        .iter()
+        .find(|d| hex::encode(d.drop_id) == knock_id)
+    else {
+        return Ok(false);
+    };
+    let deleted = ack_pobox_door_drops(
+        &client,
+        &sk_opener,
+        &rec.group_id,
+        &door_id,
+        &[drop.drop_id],
+    )
+    .await?;
+    Ok(deleted > 0)
 }
 
 pub(crate) async fn commit_pobox_join_backfill(
@@ -1012,7 +1408,7 @@ pub(crate) async fn commit_pobox_join_backfill(
     let drop = batch
         .drops
         .iter()
-        .find(|d| d.door_kind == DoorKind::JoinPen && d.knock.pk_device.to_hex() == knock_id)
+        .find(|d| d.door_kind == DoorKind::JoinPen && hex::encode(d.drop_id) == knock_id)
         .ok_or_else(|| {
             anyhow::anyhow!("door drop {knock_id} is no longer present on door {door_id_hex}")
         })?;
@@ -1035,6 +1431,15 @@ pub(crate) async fn commit_pobox_join_backfill(
         confirm_owner_handle,
     )
     .await?;
+    if res.is_some()
+        || hydrated
+            .snapshot
+            .members
+            .contains_key(&drop.knock.pk_device)
+    {
+        let _ = ack_pobox_door_drops(&client, &sk_owner, &rec.group_id, &door_id, &[drop.drop_id])
+            .await;
+    }
     Ok(res.map(|dir_seq| (norm_handle, drop.knock.device_name.clone(), dir_seq)))
 }
 
@@ -1057,7 +1462,7 @@ pub(crate) async fn commit_pobox_add_own_forward(
     let drop = batch
         .drops
         .iter()
-        .find(|d| d.door_kind == DoorKind::AddOwnDevice && d.knock.pk_device.to_hex() == knock_id)
+        .find(|d| d.door_kind == DoorKind::AddOwnDevice && hex::encode(d.drop_id) == knock_id)
         .ok_or_else(|| {
             anyhow::anyhow!("door drop {knock_id} is no longer present on door {door_id_hex}")
         })?;

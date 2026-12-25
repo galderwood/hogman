@@ -30,8 +30,9 @@ pub mod http_proxy;
 pub mod sidecar;
 pub mod ssrf;
 
-pub use cli::run_cli;
+pub use cli::{run_cli, run_cli_from};
 
+use std::collections::HashSet;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -51,22 +52,31 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use crate::acl::{
-    ALPN_REVOCATION_PUSH, AclController, DEFAULT_LOG_PUSH_READ_TIMEOUT, HOSTD_CLOSE_CODE_REVOKED,
-    MAX_CONCURRENT_REVOCATION_PUSHES, handle_direct_log_push_stream, spawn_registry_watch_loop,
+    ALPN_REVOCATION_PUSH, AclController, DEFAULT_LOG_PUSH_READ_TIMEOUT, ExternalEntriesHook,
+    HOSTD_CLOSE_CODE_REVOKED, MAX_CONCURRENT_REVOCATION_PUSHES, handle_direct_log_push_stream,
+    spawn_registry_watch_loop,
 };
 use crate::acme_worker::{
     AcmeWorkerParams, PenAdmissionState, new_pen_admission_slot, spawn_acme_worker,
     spawn_cached_cert_watcher,
 };
 use crate::config::{
-    HostdConfig, PidFileGuard, ShareConfig, TargetValidationPolicy, write_pid_file,
+    HostdConfig, PidFileGuard, ShareConfig, TargetValidationPolicy, UpstreamTarget,
+    enforce_inline_share_policy, write_pid_file,
 };
 use crate::game_host::GameHostServer;
-use crate::http_proxy::{CancellableIrohBiStream, HttpProxyConfig, HttpProxyServer, ShareCertResolver};
+use crate::http_proxy::{
+    CancellableIrohBiStream, DEFAULT_MAX_H2_CONCURRENT_STREAMS, HttpProxyConfig, HttpProxyServer,
+    ShareCertResolver,
+};
 use crate::sidecar::{CaBundleReport, load_ca_bundle};
+use crate::ssrf::DialGuard;
 
 /// Crate semantic version.
 pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Default global cap on concurrent inbound QUIC connections accepted by [`HostdServer`].
+pub const DEFAULT_MAX_INBOUND_CONNECTIONS: usize = 512;
 
 /// Production Hogman V2 dedicated pen apex domain (`p.hogpen.network`).
 pub use hogman_dag::DEFAULT_PEN_APEX;
@@ -119,20 +129,81 @@ impl From<hogman_net::TargetValidationError> for HostdError {
 
 pub type Result<T> = std::result::Result<T, HostdError>;
 
+/// Narrow dependency injection options for [`HostdServer::start_embedded`].
+///
+/// Deliberately excludes daemon stores and OS keychain handles: embedded hosting only
+/// receives the shared pen [`ManagedPenEndpoint`], live [`DialGuard`], optional bounded
+/// inbound Tokio runtime handle, concurrency caps, and an optional callback for forwarding
+/// externally ingested Layer-0 entries back to the daemon's single writer.
+pub struct EmbeddedHostdOptions {
+    pub endpoint: Arc<ManagedPenEndpoint>,
+    pub dial_guard: DialGuard,
+    pub inbound_runtime: Option<tokio::runtime::Handle>,
+    pub max_inbound_connections: usize,
+    pub max_h2_concurrent_streams: u32,
+    pub on_external_authority_entries: Option<ExternalEntriesHook>,
+    /// Optional in-memory `ZeroizeOnDrop` host secret key for embedded daemon hosting so
+    /// no plaintext `hostd.key` file or hex string copy is ever needed. When set,
+    /// `config.host_secret_key_hex` must be empty and `config.host_secret_key_file` must be `None`.
+    pub host_secret_key: Option<Ed25519SecretKey>,
+}
+
+impl EmbeddedHostdOptions {
+    /// Creates embedded hosting options for `endpoint` using safe default resource caps
+    /// ([`DEFAULT_MAX_INBOUND_CONNECTIONS`], [`DEFAULT_MAX_H2_CONCURRENT_STREAMS`]), an
+    /// empty [`DialGuard`], and the current Tokio runtime.
+    pub fn new(endpoint: Arc<ManagedPenEndpoint>) -> Self {
+        Self {
+            endpoint,
+            dial_guard: DialGuard::default(),
+            inbound_runtime: None,
+            max_inbound_connections: DEFAULT_MAX_INBOUND_CONNECTIONS,
+            max_h2_concurrent_streams: DEFAULT_MAX_H2_CONCURRENT_STREAMS,
+            on_external_authority_entries: None,
+            host_secret_key: None,
+        }
+    }
+}
+
+impl fmt::Debug for EmbeddedHostdOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EmbeddedHostdOptions")
+            .field("pen_id", &hex::encode(self.endpoint.pen_id()))
+            .field("peer_id", &hex::encode(self.endpoint.local_peer_id()))
+            .field("dial_guard", &self.dial_guard)
+            .field("has_inbound_runtime", &self.inbound_runtime.is_some())
+            .field("max_inbound_connections", &self.max_inbound_connections)
+            .field("max_h2_concurrent_streams", &self.max_h2_concurrent_streams)
+            .field(
+                "has_on_external_authority_entries",
+                &self.on_external_authority_entries.is_some(),
+            )
+            .field("has_host_secret_key", &self.host_secret_key.is_some())
+            .finish()
+    }
+}
+
 /// Top-level Hogman V2 host daemon wiring `hogman-dag`, `hogman-net`, `hogman-acme`,
 /// Triple-Lock HTTPS/folder proxy, Direct-Only `ALPN_GAME` host, local-first revocation,
-/// and live `SIGHUP` share reloading.
+/// and live `SIGHUP` share reloading (or embedded daemon hosting via [`HostdServer::start_embedded`]).
 pub struct HostdServer {
     config: HostdConfig,
+    embedded: bool,
+    embedded_host_secret_key: Option<Ed25519SecretKey>,
     endpoint: Arc<ManagedPenEndpoint>,
     acl: Arc<AclController>,
     http_proxy: Arc<HttpProxyServer>,
     game_host: Arc<GameHostServer>,
+    dial_guard: DialGuard,
+    inbound_runtime: Option<tokio::runtime::Handle>,
+    inbound_conn_sem: Arc<Semaphore>,
+    max_inbound_connections: usize,
     ca_report: CaBundleReport,
     revocation_push_sem: Arc<Semaphore>,
     shares_tx: watch::Sender<Vec<ShareConfig>>,
     pen_admission: Arc<ArcSwap<PenAdmissionState>>,
     reload_lock: Mutex<()>,
+    share_commit_lock: std::sync::Mutex<()>,
     #[cfg(unix)]
     sighup: Mutex<Option<tokio::signal::unix::Signal>>,
     pid_file_guard: std::sync::Mutex<Option<PidFileGuard>>,
@@ -142,6 +213,8 @@ impl fmt::Debug for HostdServer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HostdServer")
             .field("config", &self.config)
+            .field("embedded", &self.embedded)
+            .field("max_inbound_connections", &self.max_inbound_connections)
             .field("acl", &self.acl)
             .field("http_proxy", &self.http_proxy)
             .field("game_host", &self.game_host)
@@ -150,7 +223,7 @@ impl fmt::Debug for HostdServer {
 }
 
 impl HostdServer {
-    /// Initializes a [`HostdServer`] from local [`HostdConfig`], an initial verified
+    /// Initializes a standalone [`HostdServer`] from local [`HostdConfig`], an initial verified
     /// Layer-0 [`AuthorityState`], and a [`ShareCertResolver`] (populated from
     /// `hogman-acme::CertManager` or local single-SAN certs).
     pub async fn start(
@@ -214,6 +287,16 @@ impl HostdServer {
         ep_cfg.ca_mode = ca_report.to_net_ca_root_mode(config.sealed_sidecar);
 
         let endpoint = ManagedPenEndpoint::bind(ep_cfg).await?;
+        let dial_guard = DialGuard::new();
+        for addr in endpoint
+            .bound_sockets()
+            .into_iter()
+            .chain(config.bind_addrs.iter().copied())
+            .chain(endpoint.local_addr().direct_addrs)
+        {
+            dial_guard.add_forbidden_port(addr.port());
+        }
+
         let acl = AclController::with_pin_and_persistence(
             authority_state,
             host_pubkey,
@@ -229,9 +312,11 @@ impl HostdServer {
             upstream_policy: config.upstream_policy,
             max_streams_per_peer: config.max_streams_per_peer,
             max_requests_per_share: config.max_requests_per_share,
+            max_h2_concurrent_streams: DEFAULT_MAX_H2_CONCURRENT_STREAMS,
             tls_handshake_timeout: config.tls_handshake_timeout(),
             http_header_timeout: config.http_header_timeout(),
             upstream_dial_timeout: crate::ssrf::DEFAULT_UPSTREAM_DIAL_TIMEOUT,
+            dial_guard: dial_guard.clone(),
         };
         let http_proxy = HttpProxyServer::new(
             Arc::clone(&acl),
@@ -239,9 +324,13 @@ impl HostdServer {
             proxy_cfg,
             ca_report.to_root_cert_store(),
         )?;
-        let game_host = GameHostServer::new(Arc::clone(&acl), config.upstream_policy);
+        let game_host = GameHostServer::new_with_dial_guard(
+            Arc::clone(&acl),
+            config.upstream_policy,
+            dial_guard.clone(),
+        );
 
-        let target_policy = build_hostd_target_policy(&endpoint, &config);
+        let target_policy = build_hostd_target_policy(&endpoint, &config, &dial_guard);
         let effective_shares = config.resolve_effective_shares(&target_policy)?;
         let prepared_http =
             http_proxy.prepare_shares_with_policy(&effective_shares, &target_policy)?;
@@ -263,19 +352,255 @@ impl HostdServer {
 
         Ok(Arc::new(Self {
             config,
+            embedded: false,
+            embedded_host_secret_key: None,
             endpoint,
             acl,
             http_proxy,
             game_host,
+            dial_guard,
+            inbound_runtime: None,
+            inbound_conn_sem: Arc::new(Semaphore::new(DEFAULT_MAX_INBOUND_CONNECTIONS)),
+            max_inbound_connections: DEFAULT_MAX_INBOUND_CONNECTIONS,
             ca_report,
             revocation_push_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_REVOCATION_PUSHES)),
             shares_tx,
             pen_admission,
             reload_lock: Mutex::new(()),
+            share_commit_lock: std::sync::Mutex::new(()),
             #[cfg(unix)]
             sighup: Mutex::new(Some(sighup)),
             pid_file_guard: std::sync::Mutex::new(pid_file_guard),
         }))
+    }
+
+    /// Initializes an embedded [`HostdServer`] sharing an existing [`ManagedPenEndpoint`]
+    /// owned by the unified `hogman daemon`.
+    ///
+    /// Security and isolation invariants:
+    /// - Enforces identical fail-closed config, Genesis/epoch pin, and active-host checks
+    ///   as [`Self::start`].
+    /// - Verifies `opts.endpoint` matches both `config.group_id` and `host_pubkey`.
+    /// - Leaves `authority_log_path = None` on [`AclController`] so the daemon remains the
+    ///   sole durable writer for `logs/<gid>.json`, optionally forwarding externally
+    ///   ingested gossip/push entries via `opts.on_external_authority_entries`.
+    /// - Wires `opts.dial_guard` (live `forbidden_self_ports` + `forbidden_unix_prefixes`),
+    ///   `opts.max_inbound_connections`, `opts.max_h2_concurrent_streams`, and optional
+    ///   dedicated bounded `opts.inbound_runtime`.
+    /// - Skips `SIGHUP`, `pid_file`, and `registry_watch`, and activates inbound ALPNs
+    ///   (`[ALPN_WEB, ALPN_GAME, ALPN_REVOCATION_PUSH]`) on the shared endpoint only after
+    ///   all validation and share preparation succeed.
+    pub async fn start_embedded(
+        config: HostdConfig,
+        authority_state: AuthorityState,
+        cert_resolver: Arc<ShareCertResolver>,
+        opts: EmbeddedHostdOptions,
+    ) -> Result<Arc<Self>> {
+        hogman_net::ensure_crypto_provider();
+        let (host_sk, embedded_host_secret_key) = match opts.host_secret_key {
+            Some(sk) => {
+                if !config.host_secret_key_hex.trim().is_empty()
+                    || config.host_secret_key_file.is_some()
+                {
+                    return Err(HostdError::Config(
+                        "configure either EmbeddedHostdOptions::host_secret_key or config host secret key, not both"
+                            .to_owned(),
+                    ));
+                }
+                config.validate_without_secret_key()?;
+                let acme_copy = Ed25519SecretKey::from_bytes(*sk.as_bytes());
+                (sk, Some(acme_copy))
+            }
+            None => {
+                config.validate()?;
+                let secret_bytes = config.secret_key_bytes()?;
+                (Ed25519SecretKey::from_bytes(secret_bytes), None)
+            }
+        };
+
+        if opts.max_inbound_connections == 0 {
+            return Err(HostdError::Config(
+                "embedded max_inbound_connections must be >= 1".to_owned(),
+            ));
+        }
+        if opts.max_h2_concurrent_streams == 0 {
+            return Err(HostdError::Config(
+                "embedded max_h2_concurrent_streams must be >= 1".to_owned(),
+            ));
+        }
+
+        if authority_state.group_id() != config.group_id {
+            return Err(HostdError::Config(format!(
+                "authority_state group_id {} does not match hostd config group_id {}",
+                authority_state.group_id().to_hex(),
+                config.group_id.to_hex()
+            )));
+        }
+        let (expected_genesis_hash, expected_pk_owner) = config.pinned_genesis()?;
+        authority_state.verify_genesis_and_epoch_pin(
+            &expected_genesis_hash,
+            &expected_pk_owner,
+            config.min_owner_epoch,
+        )?;
+        let initial_pen_slug_binding = resolve_pen_slug_binding_for_state(
+            &authority_state,
+            config.group_id,
+            config.pen_slug_binding.as_ref(),
+        )?;
+        let pen_admission =
+            new_pen_admission_slot(initial_pen_slug_binding, config.admission_voucher.clone());
+
+        let host_pubkey = host_sk.public_key();
+        if !authority_state.is_host_active(&host_pubkey) {
+            return Err(HostdError::Forbidden(
+                "device is not an active server (`is_host=false` or revoked); enroll with `hogman knock --server` to run embedded hosting"
+                    .to_owned(),
+            ));
+        }
+
+        if opts.endpoint.pen_id() != *config.group_id.as_bytes() {
+            return Err(HostdError::Config(format!(
+                "embedded endpoint pen_id {} does not match hostd config group_id {}",
+                hex::encode(opts.endpoint.pen_id()),
+                config.group_id.to_hex()
+            )));
+        }
+        if opts.endpoint.local_peer_id() != *host_pubkey.as_bytes() {
+            return Err(HostdError::Config(format!(
+                "embedded endpoint local_peer_id {} does not match host_pubkey {}",
+                hex::encode(opts.endpoint.local_peer_id()),
+                hex::encode(host_pubkey.as_bytes())
+            )));
+        }
+
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let ca_report = load_ca_bundle(&config.ca_bundle, None, now_unix)?;
+
+        // Embedded daemon owns durable Layer-0 log persistence -> authority_log_path = None.
+        let acl = AclController::with_pin_and_persistence(
+            authority_state,
+            host_pubkey,
+            Some(host_sk),
+            expected_genesis_hash,
+            expected_pk_owner,
+            config.min_owner_epoch,
+            None,
+        )?;
+        acl.attach_cert_resolver(Arc::clone(&cert_resolver));
+        acl.set_on_external_entries_hook(opts.on_external_authority_entries);
+
+        let proxy_cfg = HttpProxyConfig {
+            upstream_policy: config.upstream_policy,
+            max_streams_per_peer: config.max_streams_per_peer,
+            max_requests_per_share: config.max_requests_per_share,
+            max_h2_concurrent_streams: opts.max_h2_concurrent_streams,
+            tls_handshake_timeout: config.tls_handshake_timeout(),
+            http_header_timeout: config.http_header_timeout(),
+            upstream_dial_timeout: crate::ssrf::DEFAULT_UPSTREAM_DIAL_TIMEOUT,
+            dial_guard: opts.dial_guard.clone(),
+        };
+        let http_proxy = HttpProxyServer::new(
+            Arc::clone(&acl),
+            cert_resolver,
+            proxy_cfg,
+            ca_report.to_root_cert_store(),
+        )?;
+        let game_host = GameHostServer::new_with_dial_guard(
+            Arc::clone(&acl),
+            config.upstream_policy,
+            opts.dial_guard.clone(),
+        );
+
+        let target_policy = build_hostd_target_policy(&opts.endpoint, &config, &opts.dial_guard);
+        let effective_shares = config.resolve_effective_shares(&target_policy)?;
+        let prepared_http =
+            http_proxy.prepare_shares_with_policy(&effective_shares, &target_policy)?;
+        let prepared_game = game_host.prepare_shares_with_policy(&effective_shares)?;
+        let _ = http_proxy.commit_prepared_shares(prepared_http);
+        game_host.commit_prepared_shares(prepared_game);
+
+        let initial_share_configs: Vec<ShareConfig> =
+            effective_shares.into_iter().map(|(s, _)| s).collect();
+        let (shares_tx, _) = watch::channel(initial_share_configs);
+
+        // Enable inbound hosting ALPNs on the shared endpoint only after all validation
+        // and share preparation have succeeded cleanly.
+        opts.endpoint.set_alpns(vec![
+            ALPN_WEB.to_vec(),
+            ALPN_GAME.to_vec(),
+            ALPN_REVOCATION_PUSH.to_vec(),
+        ])?;
+
+        Ok(Arc::new(Self {
+            config,
+            embedded: true,
+            embedded_host_secret_key,
+            endpoint: opts.endpoint,
+            acl,
+            http_proxy,
+            game_host,
+            dial_guard: opts.dial_guard,
+            inbound_runtime: opts.inbound_runtime,
+            inbound_conn_sem: Arc::new(Semaphore::new(opts.max_inbound_connections)),
+            max_inbound_connections: opts.max_inbound_connections,
+            ca_report,
+            revocation_push_sem: Arc::new(Semaphore::new(MAX_CONCURRENT_REVOCATION_PUSHES)),
+            shares_tx,
+            pen_admission,
+            reload_lock: Mutex::new(()),
+            share_commit_lock: std::sync::Mutex::new(()),
+            #[cfg(unix)]
+            sighup: Mutex::new(None),
+            pid_file_guard: std::sync::Mutex::new(None),
+        }))
+    }
+
+    /// Returns `true` if this server was started via [`Self::start_embedded`].
+    pub const fn is_embedded(&self) -> bool {
+        self.embedded
+    }
+
+    /// Returns the live [`DialGuard`] enforced by this server's HTTP and game upstreams.
+    pub fn dial_guard(&self) -> &DialGuard {
+        &self.dial_guard
+    }
+
+    /// Returns the Tokio runtime handle used for inbound hosting tasks (the configured
+    /// dedicated bounded inbound runtime in embedded mode, or the current runtime).
+    pub fn inbound_runtime_handle(&self) -> tokio::runtime::Handle {
+        self.inbound_runtime
+            .clone()
+            .unwrap_or_else(tokio::runtime::Handle::current)
+    }
+
+    /// Returns the number of currently available global inbound QUIC connection permits.
+    pub fn available_inbound_connection_permits(&self) -> usize {
+        self.inbound_conn_sem.available_permits()
+    }
+
+    /// Handles an in-process `tokio::io::duplex` self-dial `ALPN_WEB` stream on this
+    /// server's bounded inbound runtime, enforcing full single-SAN TLS 1.3 + RFC 9113
+    /// Triple-Lock + `AclController` + `Set-Cookie` guard + header sanitization.
+    ///
+    /// Security invariant (`@swinherd` `#5425` Condition 1): peer identity is unconditionally
+    /// derived inside `HostdServer` from `self.endpoint.local_peer_id()`; callers can never
+    /// supply or spoof a different `peer_pubkey`.
+    pub fn handle_self_dial_web_stream(
+        self: &Arc<Self>,
+        stream: tokio::io::DuplexStream,
+        stream_cancel: CancellationToken,
+    ) -> tokio::task::JoinHandle<Result<()>> {
+        let local_peer = Ed25519PublicKey(self.endpoint.local_peer_id());
+        let proxy = Arc::clone(&self.http_proxy);
+        let handle = self.inbound_runtime_handle();
+        handle.spawn(async move {
+            proxy
+                .handle_duplex_web_stream(local_peer, stream, stream_cancel)
+                .await
+        })
     }
 
     /// Returns this host's local `PeerEndpointAddr` (Ed25519 peer ID + direct & relay addrs).
@@ -316,7 +641,8 @@ impl HostdServer {
     /// Returns the list of `hostd`'s own bound/configured ports that are always refused
     /// as loopback/local share targets.
     pub fn forbidden_self_ports(&self) -> Vec<u16> {
-        build_hostd_target_policy(&self.endpoint, &self.config).forbidden_self_ports
+        build_hostd_target_policy(&self.endpoint, &self.config, &self.dial_guard)
+            .forbidden_self_ports
     }
 
     /// Returns the active PID file path if a PID file was written for this daemon.
@@ -360,43 +686,65 @@ impl HostdServer {
     ///   mutating either live `pen_slug_binding` or live `admission_voucher`.
     pub async fn reload_pen_admission(&self) -> Result<PenAdmissionState> {
         let _guard = self.reload_lock.lock().await;
-        let (candidate_binding, candidate_voucher) = if let Some(ref cfg_path) = self.config.config_path
-        {
-            let path = cfg_path.clone();
-            let expected_gid = self.config.group_id;
-            tokio::task::spawn_blocking(move || {
-                let reloaded = HostdConfig::load_from_file_unvalidated(&path)?;
-                if reloaded.group_id != expected_gid {
-                    return Err(HostdError::Config(format!(
-                        "reloaded hostd config group_id {} does not match running group_id {}",
-                        reloaded.group_id.to_hex(),
-                        expected_gid.to_hex()
-                    )));
-                }
-                if let Some(ref binding) = reloaded.pen_slug_binding {
-                    validate_pen_slug_binding_shape(expected_gid, binding)?;
-                }
-                if let Some(ref voucher) = reloaded.admission_voucher {
-                    validate_admission_voucher_for_hostd(
-                        expected_gid,
-                        reloaded.pen_slug_binding.as_ref(),
-                        voucher,
-                    )?;
-                }
-                Ok::<_, HostdError>((reloaded.pen_slug_binding, reloaded.admission_voucher))
-            })
-            .await
-            .map_err(|err| {
-                HostdError::Config(format!("pen admission reload task panicked: {err}"))
-            })??
-        } else {
-            let current = self.pen_admission.load_full();
-            (
-                current.pen_slug_binding.clone(),
-                current.admission_voucher.clone(),
-            )
-        };
+        let (candidate_binding, candidate_voucher) =
+            if let Some(ref cfg_path) = self.config.config_path {
+                let path = cfg_path.clone();
+                let expected_gid = self.config.group_id;
+                tokio::task::spawn_blocking(move || {
+                    let reloaded = HostdConfig::load_from_file_unvalidated(&path)?;
+                    if reloaded.group_id != expected_gid {
+                        return Err(HostdError::Config(format!(
+                            "reloaded hostd config group_id {} does not match running group_id {}",
+                            reloaded.group_id.to_hex(),
+                            expected_gid.to_hex()
+                        )));
+                    }
+                    if let Some(ref binding) = reloaded.pen_slug_binding {
+                        validate_pen_slug_binding_shape(expected_gid, binding)?;
+                    }
+                    if let Some(ref voucher) = reloaded.admission_voucher {
+                        validate_admission_voucher_for_hostd(
+                            expected_gid,
+                            reloaded.pen_slug_binding.as_ref(),
+                            voucher,
+                        )?;
+                    }
+                    Ok::<_, HostdError>((reloaded.pen_slug_binding, reloaded.admission_voucher))
+                })
+                .await
+                .map_err(|err| {
+                    HostdError::Config(format!("pen admission reload task panicked: {err}"))
+                })??
+            } else {
+                let current = self.pen_admission.load_full();
+                (
+                    current.pen_slug_binding.clone(),
+                    current.admission_voucher.clone(),
+                )
+            };
 
+        self.apply_pen_admission_update(candidate_binding, candidate_voucher)
+            .await
+    }
+
+    /// Atomically updates in-memory `pen_slug_binding` and `admission_voucher` for embedded
+    /// daemon hosting without reading `hostd.json` from disk, enforcing identical fail-closed
+    /// signature/epoch/voucher validation as [`Self::reload_pen_admission`].
+    pub async fn update_pen_admission(
+        &self,
+        candidate_binding: Option<PenSlugBinding>,
+        candidate_voucher: Option<SignupAdmissionVoucher>,
+    ) -> Result<PenAdmissionState> {
+        let _guard = self.reload_lock.lock().await;
+        self.apply_pen_admission_update(candidate_binding, candidate_voucher)
+            .await
+    }
+
+    async fn apply_pen_admission_update(
+        &self,
+        candidate_binding: Option<PenSlugBinding>,
+        candidate_voucher: Option<SignupAdmissionVoucher>,
+    ) -> Result<PenAdmissionState> {
         if let Some(ref voucher) = candidate_voucher {
             validate_admission_voucher_for_hostd(
                 self.config.group_id,
@@ -418,7 +766,7 @@ impl HostdServer {
                         warn!(
                             binding_owner_epoch,
                             active_owner_epoch,
-                            "hostd.json carries stale pen_slug_binding from superseded owner_epoch; clearing in-memory binding and keeping hostd online"
+                            "hostd carries stale pen_slug_binding from superseded owner_epoch; clearing in-memory binding and keeping hostd online"
                         );
                         None
                     }
@@ -435,6 +783,61 @@ impl HostdServer {
         Ok(next)
     }
 
+    /// Atomically replaces the active share routing tables from an in-memory list of
+    /// [`ShareConfig`]s (used by embedded daemon hosting) using this server's live
+    /// [`DialGuard`] and [`TargetValidationPolicy`].
+    ///
+    /// Fails closed without mutating any live HTTP/Folder/Game routes if validation or
+    /// backend preparation fails for any share.
+    pub fn set_shares_from_configs(&self, shares: Vec<ShareConfig>) -> Result<usize> {
+        if self.acl.is_stopped() {
+            return Err(HostdError::Forbidden("host stopped".to_owned()));
+        }
+        let target_policy =
+            build_hostd_target_policy(&self.endpoint, &self.config, &self.dial_guard);
+        let mut effective = Vec::with_capacity(shares.len());
+        let mut seen_fqdns = HashSet::with_capacity(shares.len());
+
+        for share in shares {
+            if self.config.sealed_sidecar
+                && !matches!(share.target, UpstreamTarget::UnixSocket { .. })
+            {
+                return Err(HostdError::Config(format!(
+                    "sealed sidecar mode permits ONLY UnixSocket share targets; share {:?} is forbidden",
+                    share.fqdn
+                )));
+            }
+            let parsed = share.validate(&self.config.pen_apex, &self.config.upstream_policy)?;
+            enforce_inline_share_policy(&share, &target_policy, true)?;
+            if !seen_fqdns.insert(parsed.as_str().to_owned()) {
+                return Err(HostdError::Config(format!(
+                    "duplicate share FQDN {:?} in share update",
+                    parsed.as_str()
+                )));
+            }
+            effective.push((share, self.config.upstream_policy));
+        }
+
+        let prepared_http = self
+            .http_proxy
+            .prepare_shares_with_policy(&effective, &target_policy)?;
+        let prepared_game = self.game_host.prepare_shares_with_policy(&effective)?;
+        let share_configs: Vec<ShareConfig> = effective.into_iter().map(|(s, _)| s).collect();
+
+        let _commit_guard = self.share_commit_lock.lock().expect("poisoned");
+        let removed_http = self.http_proxy.commit_prepared_shares(prepared_http);
+        self.game_host.commit_prepared_shares(prepared_game);
+        let count = share_configs.len();
+        self.shares_tx.send_replace(share_configs);
+
+        info!(
+            shares = count,
+            removed_http = removed_http.len(),
+            "updated hogman-hostd share routes from configs"
+        );
+        Ok(count)
+    }
+
     /// Atomically reloads local shares from `config.shares_file` (merged with inline
     /// `config.shares`), enforcing `0600`/`0400` + `O_NOFOLLOW` file security and full
     /// target validation (SSRF allowlist, D-92 game ports, folder symlink rejection, and
@@ -446,14 +849,16 @@ impl HostdServer {
     /// Returns the new total number of active shares on success.
     pub async fn reload_shares(&self) -> Result<usize> {
         let _guard = self.reload_lock.lock().await;
-        let target_policy = build_hostd_target_policy(&self.endpoint, &self.config);
+        let target_policy =
+            build_hostd_target_policy(&self.endpoint, &self.config, &self.dial_guard);
         let config = self.config.clone();
         let http_proxy = Arc::clone(&self.http_proxy);
         let game_host = Arc::clone(&self.game_host);
 
         let prepared = tokio::task::spawn_blocking(move || {
             let effective = config.resolve_effective_shares(&target_policy)?;
-            let prepared_http = http_proxy.prepare_shares_with_policy(&effective, &target_policy)?;
+            let prepared_http =
+                http_proxy.prepare_shares_with_policy(&effective, &target_policy)?;
             let prepared_game = game_host.prepare_shares_with_policy(&effective)?;
             let share_configs: Vec<ShareConfig> = effective.into_iter().map(|(s, _)| s).collect();
             Ok::<_, HostdError>((share_configs, prepared_http, prepared_game))
@@ -462,6 +867,7 @@ impl HostdServer {
         .map_err(|err| HostdError::Config(format!("share reload task panicked: {err}")))??;
 
         let (share_configs, prepared_http, prepared_game) = prepared;
+        let _commit_guard = self.share_commit_lock.lock().expect("poisoned");
         let removed_http = self.http_proxy.commit_prepared_shares(prepared_http);
         self.game_host.commit_prepared_shares(prepared_game);
         let count = share_configs.len();
@@ -473,6 +879,22 @@ impl HostdServer {
             "reloaded hogman-hostd local shares"
         );
         Ok(count)
+    }
+
+    fn clear_share_routes(&self) {
+        let default_policy = TargetValidationPolicy::default();
+        let empty_http = self
+            .http_proxy
+            .prepare_shares_with_policy(&[], &default_policy)
+            .expect("empty HTTP share table always prepares");
+        let empty_game = self
+            .game_host
+            .prepare_shares_with_policy(&[])
+            .expect("empty game share table always prepares");
+        let _commit_guard = self.share_commit_lock.lock().expect("poisoned");
+        let _ = self.http_proxy.commit_prepared_shares(empty_http);
+        self.game_host.commit_prepared_shares(empty_game);
+        self.shares_tx.send_replace(Vec::new());
     }
 
     fn cleanup_pid_file(&self) {
@@ -510,21 +932,21 @@ impl HostdServer {
         self.revocation_push_sem.available_permits()
     }
 
-    /// Runs the accept loop, optional `hogman-registry` watch loop, and optional background
-    /// single-SAN ACME worker until `cancel` fires or this host itself is revoked into
-    /// Quarantined state.
+    /// Runs the accept loop, optional `hogman-registry` watch loop (standalone only), and
+    /// optional background single-SAN ACME worker until `cancel` fires or this host itself is
+    /// revoked into Quarantined state.
     pub async fn run(self: &Arc<Self>, cancel: CancellationToken) -> Result<()> {
         let worker_cancel = cancel.child_token();
 
-        let watch_handle = if let Some(mut watch_cfg) = self.config.registry_watch.clone() {
+        let watch_handle = if self.embedded {
+            None
+        } else if let Some(mut watch_cfg) = self.config.registry_watch.clone() {
             if self.config.allow_insecure_http {
                 watch_cfg.allow_insecure_http = true;
             }
             watch_cfg.validate(self.config.allow_insecure_http)?;
-            let http_client = build_registry_watch_http_client(
-                &watch_cfg,
-                &self.ca_report.loaded_pem_certs,
-            )?;
+            let http_client =
+                build_registry_watch_http_client(&watch_cfg, &self.ca_report.loaded_pem_certs)?;
             Some(spawn_registry_watch_loop(
                 Arc::clone(&self.acl),
                 watch_cfg,
@@ -539,7 +961,10 @@ impl HostdServer {
         let acme_handle = if let (Some(acme_cfg), Some(storage_dir)) =
             (&self.config.acme, &self.config.acme_storage_dir)
         {
-            let host_secret_key_bytes = self.config.secret_key_bytes()?;
+            let host_secret_key_bytes = match &self.embedded_host_secret_key {
+                Some(sk) => *sk.as_bytes(),
+                None => self.config.secret_key_bytes()?,
+            };
             Some(spawn_acme_worker(
                 AcmeWorkerParams {
                     acl: Arc::clone(&self.acl),
@@ -570,19 +995,26 @@ impl HostdServer {
         };
 
         #[cfg(unix)]
-        let mut sighup_watcher = SighupWatcher(Some(match self.sighup.lock().await.take() {
-            Some(sig) => sig,
-            None => tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?,
-        }));
+        let mut sighup_watcher = if self.embedded {
+            SighupWatcher(None)
+        } else {
+            SighupWatcher(Some(match self.sighup.lock().await.take() {
+                Some(sig) => sig,
+                None => tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?,
+            }))
+        };
         #[cfg(not(unix))]
         let mut sighup_watcher = SighupWatcher;
 
+        let inbound_rt = self.inbound_runtime_handle();
         let self_revoked = self.acl.self_revoked_token();
         info!(
             peer_id = %hex::encode(self.endpoint.local_peer_id()),
             shares = initial_shares.len(),
+            embedded = self.embedded,
             sealed_sidecar = self.config.sealed_sidecar,
             acme_enabled = acme_handle.is_some(),
+            max_inbound_connections = self.max_inbound_connections,
             "hogman-hostd serving pen endpoint"
         );
 
@@ -593,9 +1025,17 @@ impl HostdServer {
                 _ = self_revoked.cancelled() => {
                     quarantined = true;
                     self.http_proxy.cert_resolver().clear();
-                    warn!(
-                        "hogman-hostd quarantined (no longer an active server in Layer-0 state); cleared TLS certificates and shutting down endpoint"
-                    );
+                    if self.acl.is_self_revoked() {
+                        warn!(
+                            embedded = self.embedded,
+                            "hogman-hostd quarantined (no longer an active server in Layer-0 state); cleared TLS certificates and stopping hosting"
+                        );
+                    } else {
+                        warn!(
+                            embedded = self.embedded,
+                            "hogman-hostd failed closed due to unverified authority state; cleared in-memory TLS certificates and stopping hosting"
+                        );
+                    }
                     break;
                 }
                 _ = cancel.cancelled() => break,
@@ -644,30 +1084,63 @@ impl HostdServer {
                 break;
             };
 
+            let Ok(conn_permit) = Arc::clone(&self.inbound_conn_sem).try_acquire_owned() else {
+                warn!(
+                    limit = self.max_inbound_connections,
+                    "global inbound QUIC connection limit reached; refusing incoming connection"
+                );
+                incoming.refuse();
+                continue;
+            };
+
             let server = Arc::clone(self);
             let conn_cancel = worker_cancel.child_token();
-            tokio::spawn(async move {
-                let conn = match incoming.await {
-                    Ok(c) => IrohPeerConnection::new(c),
-                    Err(err) => {
-                        debug!(%err, "incoming QUIC handshake failed");
+            inbound_rt.spawn(async move {
+                let _conn_permit = conn_permit;
+                if conn_cancel.is_cancelled() || server.acl.is_stopped() {
+                    incoming.refuse();
+                    return;
+                }
+                let conn = tokio::select! {
+                    biased;
+                    _ = conn_cancel.cancelled() => {
                         return;
                     }
+                    res = incoming => match res {
+                        Ok(c) => IrohPeerConnection::new(c),
+                        Err(err) => {
+                            debug!(%err, "incoming QUIC handshake failed");
+                            return;
+                        }
+                    },
                 };
                 server.dispatch_connection(conn, conn_cancel).await;
             });
         }
 
-        let was_self_revoked = quarantined || self_revoked.is_cancelled();
-        if was_self_revoked {
+        let was_true_self_revoked = self.acl.is_self_revoked();
+        let was_unverified_fail_closed = self.acl.is_unverified_fail_closed();
+        let was_halted_by_acl = quarantined
+            || self_revoked.is_cancelled()
+            || was_true_self_revoked
+            || was_unverified_fail_closed;
+        if was_halted_by_acl || self.embedded {
             self.http_proxy.cert_resolver().clear();
+        }
+        if self.embedded {
+            // Mark stopped FIRST (SeqCst) and clear in-memory certs + share routes
+            // before cancelling workers so racing connections or self-dial streams
+            // cannot authorize or resolve shares during teardown.
+            self.acl.mark_stopped();
+            self.http_proxy.cert_resolver().clear();
+            self.clear_share_routes();
         }
         worker_cancel.cancel();
         if let Some(h) = watch_handle {
             h.abort();
         }
         if let Some(mut h) = acme_handle {
-            if was_self_revoked {
+            if was_halted_by_acl {
                 if tokio::time::timeout(Duration::from_secs(2), &mut h)
                     .await
                     .is_err()
@@ -679,14 +1152,32 @@ impl HostdServer {
                 h.abort();
             }
         }
-        if was_self_revoked {
+        if was_true_self_revoked {
             self.http_proxy.cert_resolver().clear();
             if let Some(storage_dir) = self.config.acme_storage_dir.clone() {
                 clear_acme_disk_certs_on_quarantine(storage_dir).await;
             }
         }
-        self.endpoint.shutdown().await;
-        self.cleanup_pid_file();
+        if self.embedded {
+            // Stop accepting new inbound hosting handshakes on the shared endpoint WITHOUT
+            // shutting down the endpoint so outbound BlindConnectProxy stays alive.
+            self.acl.mark_stopped();
+            self.http_proxy.cert_resolver().clear();
+            self.clear_share_routes();
+            let close_reason: &[u8] = if was_true_self_revoked {
+                b"host quarantined"
+            } else if was_unverified_fail_closed {
+                b"unverified authority state"
+            } else {
+                b"embedded hostd stopped"
+            };
+            self.acl
+                .cancel_all_sessions_and_connections(HOSTD_CLOSE_CODE_REVOKED, close_reason);
+            let _ = self.endpoint.set_alpns(Vec::new());
+        } else {
+            self.endpoint.shutdown().await;
+            self.cleanup_pid_file();
+        }
         Ok(())
     }
 
@@ -695,7 +1186,21 @@ impl HostdServer {
         conn: IrohPeerConnection,
         cancel: CancellationToken,
     ) {
+        if cancel.is_cancelled() || self.acl.is_stopped() {
+            conn.close(HOSTD_CLOSE_CODE_REVOKED, b"host stopped");
+            return;
+        }
         let alpn = conn.alpn().to_vec();
+        // Defense in depth: drop any connection whose negotiated ALPN is no longer in the
+        // endpoint's active ALPN list (covers handshakes racing `set_alpns([])`).
+        if !self.endpoint.alpns().iter().any(|allowed| allowed == &alpn) {
+            debug!(
+                alpn = %String::from_utf8_lossy(&alpn),
+                "rejecting inbound connection whose negotiated ALPN is disabled on endpoint"
+            );
+            conn.close(HOSTD_CLOSE_CODE_REVOKED, b"alpn disabled");
+            return;
+        }
         match alpn.as_slice() {
             ALPN_WEB => {
                 let peer = Ed25519PublicKey(conn.remote_peer_id());
@@ -710,7 +1215,10 @@ impl HostdServer {
                 loop {
                     let accepted = tokio::select! {
                         biased;
-                        _ = cancel.cancelled() => break,
+                        _ = cancel.cancelled() => {
+                            conn.close(HOSTD_CLOSE_CODE_REVOKED, b"host stopped");
+                            break;
+                        }
                         res = conn.accept_bi() => res,
                     };
                     let (send, recv) = match accepted {
@@ -721,7 +1229,7 @@ impl HostdServer {
                         }
                     };
                     let proxy = Arc::clone(&self.http_proxy);
-                    tokio::spawn(async move {
+                    self.inbound_runtime_handle().spawn(async move {
                         if let Err(err) = proxy.handle_iroh_web_stream(peer, send, recv).await {
                             debug!(%err, "ALPN_WEB stream finished with error");
                         }
@@ -729,8 +1237,16 @@ impl HostdServer {
                 }
             }
             ALPN_GAME => {
-                if let Err(err) = self.game_host.handle_connection(conn).await {
-                    debug!(%err, "ALPN_GAME connection finished with error");
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        conn.close(HOSTD_CLOSE_CODE_REVOKED, b"host stopped");
+                    }
+                    res = self.game_host.handle_connection(conn.clone()) => {
+                        if let Err(err) = res {
+                            debug!(%err, "ALPN_GAME connection finished with error");
+                        }
+                    }
                 }
             }
             ALPN_REVOCATION_PUSH => {
@@ -758,24 +1274,33 @@ impl HostdServer {
                     }
                 };
 
-                let accept_res = tokio::time::timeout(
-                    DEFAULT_LOG_PUSH_READ_TIMEOUT,
-                    conn.accept_bi(),
-                )
-                .await;
+                let accept_res = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        conn.close(HOSTD_CLOSE_CODE_REVOKED, b"host stopped");
+                        return;
+                    }
+                    res = tokio::time::timeout(DEFAULT_LOG_PUSH_READ_TIMEOUT, conn.accept_bi()) => res,
+                };
                 if let Ok(Ok((send, recv))) = accept_res {
                     use tokio::io::AsyncWriteExt;
                     let mut stream = CancellableIrohBiStream::new(
                         send,
                         recv,
-                        cancel,
+                        cancel.clone(),
                         HOSTD_CLOSE_CODE_REVOKED,
                     );
-                    let push_res = tokio::time::timeout(
-                        DEFAULT_LOG_PUSH_READ_TIMEOUT,
-                        handle_direct_log_push_stream(&self.acl, &mut stream),
-                    )
-                    .await;
+                    let push_res = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            conn.close(HOSTD_CLOSE_CODE_REVOKED, b"host stopped");
+                            return;
+                        }
+                        res = tokio::time::timeout(
+                            DEFAULT_LOG_PUSH_READ_TIMEOUT,
+                            handle_direct_log_push_stream(&self.acl, &mut stream),
+                        ) => res,
+                    };
                     match push_res {
                         Ok(Ok(())) => {
                             let _ = stream.shutdown().await;
@@ -837,10 +1362,26 @@ pub(crate) fn build_registry_watch_http_client(
         .map_err(|err| HostdError::Tls(format!("failed to build registry HTTP client: {err}")))
 }
 
-async fn clear_acme_disk_certs_on_quarantine(storage_dir: std::path::PathBuf) {
+/// Safely deletes all cached single-SAN ACME certificates/keys in `storage_dir` on host
+/// demotion (`SetDeviceHost(false)`) or self-revocation (`RevokeDevice(self)`), refusing to
+/// traverse symlinks or non-directories.
+pub async fn clear_acme_disk_certs_on_quarantine(storage_dir: std::path::PathBuf) {
     let res = tokio::task::spawn_blocking(move || {
-        if std::fs::symlink_metadata(&storage_dir).is_err() {
-            return Ok(Vec::new());
+        let meta = match std::fs::symlink_metadata(&storage_dir) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => {
+                return Err(hogman_acme::AcmeError::Storage(format!(
+                    "failed inspecting ACME storage dir '{}': {err}",
+                    storage_dir.display()
+                )));
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(hogman_acme::AcmeError::Storage(format!(
+                "refusing ACME disk cert cleanup on symlink or non-directory '{}'",
+                storage_dir.display()
+            )));
         }
         let storage = hogman_acme::AcmeStorage::open(&storage_dir)?;
         storage.gc_deleted_shares(&std::collections::HashSet::new())
@@ -956,8 +1497,110 @@ fn resolve_pen_slug_binding_for_state(
 fn build_hostd_target_policy(
     endpoint: &ManagedPenEndpoint,
     config: &HostdConfig,
+    dial_guard: &DialGuard,
 ) -> TargetValidationPolicy {
-    config.target_validation_policy(endpoint.local_addr().direct_addrs)
+    TargetValidationPolicy::with_self_listeners(
+        dial_guard.snapshot_forbidden_ports(),
+        endpoint
+            .bound_sockets()
+            .into_iter()
+            .chain(config.bind_addrs.iter().copied())
+            .chain(endpoint.local_addr().direct_addrs),
+    )
+    .with_forbidden_folder_roots(
+        config
+            .forbidden_folder_roots()
+            .into_iter()
+            .chain(dial_guard.forbidden_unix_prefixes().iter().cloned()),
+    )
+}
+
+/// Pre-loads cached single-SAN TLS certificates from `config.acme_storage_dir` into
+/// `cert_resolver` using the exact same fail-closed active-host, Frozen, PendingDelete,
+/// and Layer-0 `CertGrant` checks shared by standalone `hogman hostd serve` and embedded
+/// daemon hosting.
+pub fn preload_cached_certs_for_config(
+    config: &HostdConfig,
+    authority_state: &AuthorityState,
+    host_pubkey: &Ed25519PublicKey,
+    cert_resolver: &ShareCertResolver,
+    dial_guard: Option<&DialGuard>,
+) -> Result<()> {
+    let Some(acme_dir) = &config.acme_storage_dir else {
+        return Ok(());
+    };
+    if !authority_state.is_host_active(host_pubkey) {
+        return Ok(());
+    }
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+    let storage = hogman_acme::AcmeStorage::open(acme_dir)?;
+    let startup_policy = match dial_guard {
+        Some(dg) => TargetValidationPolicy::with_self_listeners(
+            dg.snapshot_forbidden_ports(),
+            config.bind_addrs.iter().copied(),
+        )
+        .with_forbidden_folder_roots(
+            config
+                .forbidden_folder_roots()
+                .into_iter()
+                .chain(dg.forbidden_unix_prefixes().iter().cloned()),
+        ),
+        None => config.target_validation_policy(std::iter::empty()),
+    };
+    let initial_shares = config.resolve_effective_shares(&startup_policy)?;
+    for (share, _) in &initial_shares {
+        if matches!(share.target, UpstreamTarget::Game { .. }) {
+            continue;
+        }
+        if authority_state.is_pending_delete() || authority_state.is_frozen() {
+            info!(
+                fqdn = %share.fqdn,
+                "skipping cached single-SAN certificate on startup because pen is pending deletion or frozen"
+            );
+            continue;
+        }
+        if config.acme.is_some()
+            && crate::acl::find_active_cert_grant_in_state(
+                authority_state,
+                host_pubkey,
+                &share.scope,
+                now_unix,
+            )
+            .is_none()
+        {
+            if storage.load_cert(&share.fqdn)?.is_some() {
+                warn!(
+                    fqdn = %share.fqdn,
+                    "skipping cached single-SAN certificate on startup because share has no active Layer-0 CertGrant"
+                );
+            } else {
+                info!(
+                    fqdn = %share.fqdn,
+                    "no active Layer-0 CertGrant on startup; background ACME worker will issue once granted"
+                );
+            }
+            continue;
+        }
+        if let Some(stored) = storage.load_cert(&share.fqdn)? {
+            let certified_key =
+                hogman_acme::build_certified_key(&stored.cert_pem, &stored.key_pem)?;
+            cert_resolver.insert_cert(&share.fqdn, certified_key);
+        } else if config.acme.is_some() {
+            info!(
+                fqdn = %share.fqdn,
+                "no cached single-SAN certificate yet; background ACME worker will issue once Layer-0 CertGrant is active"
+            );
+        } else {
+            warn!("no cached single-SAN certificate found in ACME storage for configured share");
+            debug!(
+                fqdn = %share.fqdn,
+                "missing cached single-SAN certificate in ACME storage for share"
+            );
+        }
+    }
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -985,5 +1628,208 @@ struct SighupWatcher;
 impl SighupWatcher {
     async fn recv(&mut self) {
         std::future::pending::<()>().await
+    }
+}
+
+#[cfg(test)]
+mod nit2_tests {
+    use super::*;
+    use hogman_dag::{
+        AddDeviceOp, DirectorySnapshot, EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk,
+        HybridKemKeyPair, LogOp, PROTOCOL_VERSION, SigAlg, UnsignedLogEntry, WrapAlg,
+        compute_key_commit, encrypt_directory, sign_device_pop, wrap_gmk,
+    };
+    use hogman_net::endpoint::PenEndpointConfig;
+    use hogman_net::transport::PeerConnection;
+
+    #[tokio::test]
+    async fn swinherd_5425_nit2_dispatch_connection_drops_disabled_alpn() {
+        hogman_net::ensure_crypto_provider();
+        let owner_sk = Ed25519SecretKey::generate().unwrap();
+        let owner_pk = owner_sk.public_key();
+        let (gid, rec_bundle) =
+            GeneratedRecoveryBundle::generate_for_genesis(&owner_pk, WrapAlg::X25519MlKem768)
+                .unwrap();
+
+        let host_sk = Ed25519SecretKey::generate().unwrap();
+        let host_pk = host_sk.public_key();
+        let host_kp = HybridKemKeyPair::generate_with_alg(WrapAlg::X25519MlKem768).unwrap();
+        let host_ek = host_kp.public_key().unwrap();
+        let host_pop = sign_device_pop(&host_sk, &gid, &host_ek).unwrap();
+
+        let gmk = Gmk::generate().unwrap();
+        let key_commit = compute_key_commit(&gid, 1, 1, &gmk);
+        let host_wrap = wrap_gmk(&gmk, &host_ek, &gid, 1, 1, &host_pk).unwrap();
+        let rec_wrap = wrap_gmk(
+            &gmk,
+            &rec_bundle.ek_recovery,
+            &gid,
+            1,
+            1,
+            &rec_bundle.pk_recovery,
+        )
+        .unwrap();
+        let dir = encrypt_directory(
+            &gmk,
+            &gid,
+            1,
+            1,
+            1,
+            &owner_pk,
+            &DirectorySnapshot::default(),
+        )
+        .unwrap();
+
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let genesis = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: gid,
+            seq: 1,
+            prev_hash: EntryHash::ZERO,
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: owner_pk,
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::Genesis(Box::new(GenesisOp {
+                pk_owner: owner_pk,
+                owner_key_alg: SigAlg::Ed25519,
+                pk_recovery: rec_bundle.pk_recovery,
+                recovery_key_alg: SigAlg::Ed25519,
+                ek_recovery: rec_bundle.ek_recovery.clone(),
+                enc_dk_recovery: rec_bundle.enc_dk_recovery.clone(),
+                initial_device_pubkey: host_pk,
+                initial_device_key_alg: SigAlg::Ed25519,
+                initial_device_ek: host_ek,
+                initial_device_pop: host_pop,
+                initial_device_is_host: true,
+                initial_device_wrap: host_wrap,
+                recovery_wrap: rec_wrap,
+                key_commit,
+                directory: dir,
+                min_sig_alg: SigAlg::Ed25519,
+                min_wrap_alg: WrapAlg::X25519MlKem768,
+                freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                    &rec_bundle.sk_recovery,
+                    gid,
+                    now_unix - 60,
+                )
+                .unwrap(),
+                owner_ek_hash: None,
+            })),
+        }
+        .sign(&owner_sk)
+        .unwrap();
+
+        let mut state = AuthorityState::from_genesis(genesis.clone()).unwrap();
+        let peer_sk = Ed25519SecretKey::generate().unwrap();
+        let peer_pk = peer_sk.public_key();
+        let peer_kp = HybridKemKeyPair::generate_with_alg(WrapAlg::X25519MlKem768).unwrap();
+        let peer_ek = peer_kp.public_key().unwrap();
+        let peer_pop = sign_device_pop(&peer_sk, &gid, &peer_ek).unwrap();
+        let peer_wrap = wrap_gmk(&gmk, &peer_ek, &gid, 1, 1, &peer_pk).unwrap();
+        let add_peer = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: gid,
+            seq: 2,
+            prev_hash: state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: owner_pk,
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                device_pubkey: peer_pk,
+                device_key_alg: SigAlg::Ed25519,
+                device_ek: peer_ek,
+                device_pop: peer_pop,
+                is_host: false,
+                device_wrap: peer_wrap,
+            })),
+        }
+        .sign(&owner_sk)
+        .unwrap();
+        state.apply_entry(add_peer, None).unwrap();
+
+        let mut srv_ep_cfg =
+            PenEndpointConfig::new(*gid.as_bytes(), *host_sk.as_bytes(), Vec::new());
+        srv_ep_cfg.allow_relay_disabled = true;
+        srv_ep_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+        let srv_ep = ManagedPenEndpoint::bind(srv_ep_cfg).await.unwrap();
+
+        let mut opts = EmbeddedHostdOptions::new(Arc::clone(&srv_ep));
+        opts.host_secret_key = Some(Ed25519SecretKey::from_bytes(*host_sk.as_bytes()));
+        let cfg = HostdConfig {
+            group_id: gid,
+            pen_apex: "p.hogman-test.jp.net".to_owned(),
+            host_secret_key_hex: String::new(),
+            host_secret_key_file: None,
+            pinned_genesis_hash: Some(genesis.entry_hash().unwrap()),
+            pinned_pk_owner: Some(owner_pk),
+            min_owner_epoch: 1,
+            allowed_relay_urls: Vec::new(),
+            allow_relay_disabled: true,
+            allow_insecure_http: true,
+            bind_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+            authority_log_path: None,
+            acme_storage_dir: None,
+            acme: None,
+            pen_slug_binding: None,
+            admission_voucher: None,
+            registry_watch: None,
+            ca_bundle: crate::sidecar::CaBundleConfig::default(),
+            sealed_sidecar: false,
+            upstream_policy: crate::ssrf::UpstreamPolicy::default(),
+            shares: Vec::new(),
+            config_path: None,
+            shares_file: None,
+            pid_file: None,
+            cert_status_file: None,
+            max_streams_per_peer: 16,
+            max_requests_per_share: 16,
+            tls_handshake_timeout_ms: 5_000,
+            http_header_timeout_ms: 5_000,
+        };
+        let hostd = HostdServer::start_embedded(cfg, state, ShareCertResolver::new(), opts)
+            .await
+            .expect("start_embedded");
+
+        let mut cli_ep_cfg =
+            PenEndpointConfig::new(*gid.as_bytes(), *peer_sk.as_bytes(), Vec::new());
+        cli_ep_cfg.allow_relay_disabled = true;
+        cli_ep_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+        let cli_ep = ManagedPenEndpoint::bind(cli_ep_cfg).await.unwrap();
+
+        // Complete the QUIC handshake while ALPN_WEB is still enabled on srv_ep.
+        let srv_addr = srv_ep.local_addr();
+        let (cli_conn_res, srv_inc_opt) =
+            tokio::join!(cli_ep.connect(srv_addr, ALPN_WEB), srv_ep.accept());
+        let cli_conn = cli_conn_res.expect("peer connects while ALPN_WEB is enabled");
+        let srv_conn = srv_inc_opt
+            .expect("endpoint yielded incoming")
+            .expect("server accepted handshake");
+
+        // Simulate handshake racing `set_alpns([])`: disable ALPN_WEB BEFORE dispatch_connection.
+        srv_ep.set_alpns(Vec::new()).expect("clear ALPNs");
+        hostd
+            .dispatch_connection(srv_conn, CancellationToken::new())
+            .await;
+
+        // Peer must observe the connection closed by dispatch_connection ("alpn disabled").
+        let accept_err = tokio::time::timeout(Duration::from_secs(3), cli_conn.accept_bi())
+            .await
+            .expect("accept_bi must observe close frame promptly");
+        assert!(
+            accept_err.is_err(),
+            "connection with disabled ALPN must be closed by dispatch_connection"
+        );
+
+        cli_ep.shutdown().await;
+        srv_ep.shutdown().await;
     }
 }

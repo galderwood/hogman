@@ -24,6 +24,7 @@ pub use cert_status::{
     sanitize_cert_status_error, sanitize_rate_limit_scope, save_cert_status_file,
 };
 
+pub(crate) use hostd::enforce_inline_share_policy;
 pub use hostd::{
     AcmeHostdConfig, DEFAULT_ACME_PROPAGATION_DELAY_MS, DEFAULT_ACME_RENEWAL_CHECK_INTERVAL_SECS,
     DEFAULT_HTTP_HEADER_TIMEOUT, DEFAULT_MAX_REQUESTS_PER_SHARE, DEFAULT_MAX_STREAMS_PER_PEER,

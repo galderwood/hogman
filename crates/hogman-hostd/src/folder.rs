@@ -41,7 +41,7 @@ use futures_util::stream;
 use http::{HeaderMap, HeaderValue, Method, Response, StatusCode, header};
 use http_body_util::{BodyExt, Full, StreamBody, combinators::BoxBody};
 use hyper::body::Frame;
-use tokio::sync::OwnedSemaphorePermit;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio_util::sync::CancellationToken;
 
 #[cfg(unix)]
@@ -53,6 +53,9 @@ const MAX_SYMLINK_HOPS: usize = 16;
 
 /// Bounded streaming read chunk size (`64 KiB`).
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Default maximum concurrent blocking filesystem operations across one [`ConfinedFolderServer`].
+pub const DEFAULT_MAX_FOLDER_BLOCKING_IO: usize = 64;
 
 /// Sandbox Content-Security-Policy applied to all responses in strict `download_only` mode.
 pub const FOLDER_SANDBOX_CSP: &str =
@@ -88,6 +91,7 @@ pub struct ConfinedFolderServer {
     allow_directory_listing: bool,
     download_only: bool,
     trusted_site: bool,
+    blocking_io_sem: Arc<Semaphore>,
 }
 
 impl fmt::Debug for ConfinedFolderServer {
@@ -147,7 +151,20 @@ impl ConfinedFolderServer {
             allow_directory_listing,
             download_only,
             trusted_site,
+            blocking_io_sem: Arc::new(Semaphore::new(DEFAULT_MAX_FOLDER_BLOCKING_IO)),
         })
+    }
+
+    /// Overrides the maximum concurrent blocking filesystem I/O operations for this folder
+    /// server (clamped to `>= 1`).
+    pub fn with_max_blocking_io(mut self, max_blocking_io: usize) -> Self {
+        self.blocking_io_sem = Arc::new(Semaphore::new(max_blocking_io.max(1)));
+        self
+    }
+
+    /// Returns the number of currently available blocking filesystem I/O permits.
+    pub fn available_blocking_io_permits(&self) -> usize {
+        self.blocking_io_sem.available_permits()
     }
 
     /// Serves a single `GET` or `HEAD` request against the confined folder.
@@ -210,9 +227,29 @@ impl ConfinedFolderServer {
         let root = Arc::clone(&self.root);
         let allow_listing = self.allow_directory_listing;
 
+        // Acquire bounded blocking-I/O permit before entering Tokio's blocking pool so
+        // concurrent folder requests cannot saturate blocking threads.
+        let io_permit = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                return plain_response(StatusCode::FORBIDDEN, "access revoked\n", error_csp);
+            }
+            res = Arc::clone(&self.blocking_io_sem).acquire_owned() => match res {
+                Ok(permit) => permit,
+                Err(_) => {
+                    return plain_response(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "internal filesystem error\n",
+                        error_csp,
+                    );
+                }
+            },
+        };
+
         // Run filesystem metadata walk + non-blocking open inside spawn_blocking so
         // async executor threads are never blocked on disk I/O.
         let open_outcome = tokio::task::spawn_blocking(move || {
+            let _io_permit = io_permit;
             open_confined_target(
                 &root,
                 &parsed.segments,
@@ -345,7 +382,14 @@ impl ConfinedFolderServer {
                 let body = if is_head || length == 0 {
                     empty_body()
                 } else {
-                    stream_bounded_file(file, start, length, cancel, share_permit)
+                    stream_bounded_file(
+                        file,
+                        start,
+                        length,
+                        cancel,
+                        share_permit,
+                        Arc::clone(&self.blocking_io_sem),
+                    )
                 };
 
                 builder.body(body).expect("file response build")
@@ -843,13 +887,15 @@ pub fn parse_single_byte_range(
 }
 
 /// Streams exactly `length` bytes starting at `offset` in bounded `64 KiB` chunks,
-/// holding `share_permit` inside the stream state for the entire streaming body lifetime.
+/// holding `share_permit` inside the stream state for the entire streaming body lifetime
+/// and acquiring a `blocking_io_sem` permit around every blocking chunk read.
 fn stream_bounded_file(
     mut file: std::fs::File,
     offset: u64,
     length: u64,
     cancel: CancellationToken,
     share_permit: Option<OwnedSemaphorePermit>,
+    blocking_io_sem: Arc<Semaphore>,
 ) -> HostdBody {
     let seek_res = if offset > 0 {
         file.seek(SeekFrom::Start(offset))
@@ -862,10 +908,10 @@ fn stream_bounded_file(
         return stream::once(async move { Err(HostdError::Io(err)) }).pipe_to_box_body();
     }
 
-    let state = (Some(file), length, cancel, share_permit);
+    let state = (Some(file), length, cancel, share_permit, blocking_io_sem);
     let body_stream = stream::unfold(
         state,
-        |(file_opt, remaining, cancel, share_permit)| async move {
+        |(file_opt, remaining, cancel, share_permit, blocking_io_sem)| async move {
             if remaining == 0 || cancel.is_cancelled() {
                 drop(share_permit);
                 return None;
@@ -874,8 +920,27 @@ fn stream_bounded_file(
                 drop(share_permit);
                 return None;
             };
+            let io_permit = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    drop(share_permit);
+                    return None;
+                }
+                res = Arc::clone(&blocking_io_sem).acquire_owned() => match res {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        return Some((
+                            Err(HostdError::Io(io::Error::other(
+                                "folder blocking I/O semaphore closed",
+                            ))),
+                            (None, 0, cancel, share_permit, blocking_io_sem),
+                        ));
+                    }
+                },
+            };
             let to_read = remaining.min(STREAM_CHUNK_BYTES as u64) as usize;
             let read_res = tokio::task::spawn_blocking(move || {
+                let _io_permit = io_permit;
                 let mut buf = vec![0u8; to_read];
                 let n = file.read(&mut buf)?;
                 buf.truncate(n);
@@ -892,14 +957,17 @@ fn stream_bounded_file(
                         let next_rem = remaining.saturating_sub(buf.len() as u64);
                         Some((
                             Ok(Frame::data(Bytes::from(buf))),
-                            (Some(file), next_rem, cancel, share_permit),
+                            (Some(file), next_rem, cancel, share_permit, blocking_io_sem),
                         ))
                     }
                 }
-                Ok(Err(err)) => Some((Err(HostdError::Io(err)), (None, 0, cancel, share_permit))),
+                Ok(Err(err)) => Some((
+                    Err(HostdError::Io(err)),
+                    (None, 0, cancel, share_permit, blocking_io_sem),
+                )),
                 Err(err) => Some((
                     Err(HostdError::Io(io::Error::other(err))),
-                    (None, 0, cancel, share_permit),
+                    (None, 0, cancel, share_permit, blocking_io_sem),
                 )),
             }
         },
@@ -1592,6 +1660,51 @@ mod tests {
         .await
         .expect("planted FIFO index.html must NEVER block/deadlock");
         assert_eq!(fifo_resp.status(), StatusCode::FORBIDDEN);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn blocking_io_semaphore_bounds_concurrent_folder_reads_and_releases_permits() {
+        let base = temp_folder_dir("blocking-io-cap");
+        let root = base.join("site");
+        std::fs::create_dir_all(&root).unwrap();
+        // > 2 * STREAM_CHUNK_BYTES (64 KiB) so streaming exercises multiple spawn_blocking reads.
+        let payload = vec![b'A'; 200 * 1024];
+        std::fs::write(root.join("big.bin"), &payload).unwrap();
+
+        let server = Arc::new(
+            ConfinedFolderServer::open(&root, false)
+                .unwrap()
+                .with_max_blocking_io(2),
+        );
+        assert_eq!(server.available_blocking_io_permits(), 2);
+
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let srv = Arc::clone(&server);
+            tasks.push(tokio::spawn(async move {
+                let resp = srv
+                    .serve_request(
+                        &Method::GET,
+                        "/big.bin",
+                        &HeaderMap::new(),
+                        CancellationToken::new(),
+                    )
+                    .await;
+                assert_eq!(resp.status(), StatusCode::OK);
+                let body = resp.into_body().collect().await.unwrap().to_bytes();
+                assert_eq!(body.len(), 200 * 1024);
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+        assert_eq!(
+            server.available_blocking_io_permits(),
+            2,
+            "all blocking I/O permits must be released after concurrent downloads finish"
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

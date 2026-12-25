@@ -1,5 +1,5 @@
 //! Pure-safe-Rust (`#![forbid(unsafe_code)]`) loopback TCP and UDP local peer UID
-//! verification for `hogman-cli` local listeners (`#4322 #6`).
+//! verification for `hogman-cli` local listeners (`#4322 #6`, `I-150`).
 //!
 //! Security contract (V1 parity):
 //! - Prevents other local OS users on a multi-user host from connecting to the
@@ -8,14 +8,16 @@
 //! - Linux: parses `/proc/net/tcp`, `/proc/net/tcp6`, `/proc/net/udp`, and
 //!   `/proc/net/udp6` directly; reads current effective UID from `/proc/self/status`
 //!   (falling back to `/proc/self` metadata UID).
-//! - macOS: runs `/usr/sbin/sysctl -b net.inet.tcp.pcblist64` and
-//!   `/usr/sbin/sysctl -b net.inet.udp.pcblist64` and parses the XNU binary
-//!   `xinpgen` / `xtcpcb64` / `xinpcb64` records (ABI-identical `#pragma pack(4)`
-//!   layout on `darwin/arm64` and `darwin/amd64`); caches current UID via
-//!   `/usr/bin/id -u`.
+//! - macOS: verifies peer socket ownership directly via the audited `hogman-darwin-proc`
+//!   `libproc` crate (`proc_listpids` + `proc_pidinfo(PROC_PIDTBSDINFO/PROC_PIDLISTFDS)` +
+//!   `proc_pidfdinfo(PROC_PIDFDSOCKETINFO)`) with strict PID/FD/wall-clock bounds and
+//!   reads current effective UID via `hogman_darwin_proc::effective_uid()`. On macOS 27+,
+//!   `net.inet.{tcp,udp}.pcblist64` filters non-Apple callers to zero peer records, while
+//!   same-UID `libproc` inspection remains authoritative.
 //! - Fails closed if the peer socket is missing, non-loopback, ambiguous across
 //!   UIDs (e.g. multi-UID `SO_REUSEPORT`), or owned by a different UID.
 
+use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::OnceLock;
 
@@ -49,7 +51,10 @@ pub fn current_uid() -> Result<u32, String> {
         }
     };
 
-    #[cfg(all(unix, not(target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    let uid = hogman_darwin_proc::effective_uid();
+
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
     let uid = {
         let out = std::process::Command::new("/usr/bin/id")
             .arg("-u")
@@ -337,65 +342,117 @@ fn read_u64_le(buf: &[u8], off: usize) -> Option<u64> {
     Some(u64::from_le_bytes(bytes))
 }
 
+/// Detailed error returned when parsing raw macOS `pcblist64` binary tables.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DarwinPcbParseError {
+    /// Buffer shorter than the leading `xinpgen` header.
+    TooShort,
+    /// Leading `xinpgen` header length is smaller than 24 bytes or exceeds the buffer.
+    MalformedHeader,
+    /// A record length is smaller than `xinpgen` (24 bytes).
+    InvalidRecordLen,
+    /// A record extends past the end of the buffer, or partial trailing bytes remain.
+    Truncated,
+    /// Kernel returned header + terminator with zero PCB records (e.g. macOS 27 caller filtering).
+    ZeroRecords,
+    /// Buffer ended without a trailing `xinpgen` terminator record.
+    MissingTerminator,
+    /// Multiple distinct sockets or UIDs matched the same TCP 4-tuple.
+    Ambiguous,
+    /// Table parsed cleanly with records, but no matching socket was found.
+    NotFound,
+}
+
+impl fmt::Display for DarwinPcbParseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let msg = match self {
+            Self::TooShort => "kernel pcblist64 buffer too short",
+            Self::MalformedHeader => "kernel pcblist64 header length is malformed",
+            Self::InvalidRecordLen => "kernel pcblist64 record length is invalid",
+            Self::Truncated => "kernel pcblist64 buffer is truncated",
+            Self::ZeroRecords => "kernel pcblist64 returned zero records",
+            Self::MissingTerminator => "kernel pcblist64 missing trailing terminator",
+            Self::Ambiguous => "kernel pcblist64 matched ambiguous sockets",
+            Self::NotFound => "loopback peer not found in kernel pcblist64 table",
+        };
+        f.write_str(msg)
+    }
+}
+
+impl std::error::Error for DarwinPcbParseError {}
+
 /// Parses raw bytes from macOS `sysctl -b net.inet.tcp.pcblist64` and returns `so_uid`
 /// for the ESTABLISHED client TCP socket matching `(local == peer_ip:peer_port,
-/// foreign == server_ip:server_port)`.
-pub fn parse_darwin_tcp_pcblist64(
+/// foreign == server_ip:server_port)`, reporting a structured [`DarwinPcbParseError`]
+/// on failure.
+pub fn parse_darwin_tcp_pcblist64_detailed(
     buf: &[u8],
     peer_ip: IpAddr,
     peer_port: u16,
     server_ip: IpAddr,
     server_port: u16,
-) -> Option<u32> {
+) -> Result<u32, DarwinPcbParseError> {
     if buf.len() < DARWIN_XINPGEN_MIN_LEN {
-        return None;
+        return Err(DarwinPcbParseError::TooShort);
     }
-    let head_len = read_u32_le(buf, 0)? as usize;
+    let head_len = read_u32_le(buf, 0).ok_or(DarwinPcbParseError::TooShort)? as usize;
     if head_len < DARWIN_XINPGEN_MIN_LEN || head_len > buf.len() {
-        return None;
+        return Err(DarwinPcbParseError::MalformedHeader);
     }
 
     let mut matched: Option<(u32, u64)> = None;
+    let mut record_count = 0usize;
+    let mut saw_terminator = false;
     let mut off = head_len;
     let total = buf.len();
 
     while off.saturating_add(DARWIN_XINPGEN_MIN_LEN) <= total {
-        let xlen = read_u32_le(buf, off)? as usize;
+        let xlen = read_u32_le(buf, off).ok_or(DarwinPcbParseError::Truncated)? as usize;
         if xlen < DARWIN_XINPGEN_MIN_LEN {
-            return None;
+            return Err(DarwinPcbParseError::InvalidRecordLen);
         }
         if xlen == DARWIN_XINPGEN_MIN_LEN {
             // Trailing struct xinpgen terminator.
+            saw_terminator = true;
             break;
         }
         if xlen > total - off {
-            return None;
+            return Err(DarwinPcbParseError::Truncated);
         }
+        record_count += 1;
         if xlen >= DARWIN_XTCPCB64_MIN_LEN {
             let rec = &buf[off..off + xlen];
-            let state = read_u32_le(rec, DARWIN_TCP_OFF_T_STATE)?;
+            let state =
+                read_u32_le(rec, DARWIN_TCP_OFF_T_STATE).ok_or(DarwinPcbParseError::Truncated)?;
             if state == DARWIN_TCPS_ESTABLISHED {
-                let fport = read_u16_be(rec, DARWIN_TCP_OFF_INP_FPORT)?;
-                let lport = read_u16_be(rec, DARWIN_TCP_OFF_INP_LPORT)?;
+                let fport = read_u16_be(rec, DARWIN_TCP_OFF_INP_FPORT)
+                    .ok_or(DarwinPcbParseError::Truncated)?;
+                let lport = read_u16_be(rec, DARWIN_TCP_OFF_INP_LPORT)
+                    .ok_or(DarwinPcbParseError::Truncated)?;
                 if lport == peer_port && fport == server_port {
                     let vflag = rec[DARWIN_TCP_OFF_INP_VFLAG];
                     let addrs = if (vflag & DARWIN_INP_IPV4) != 0 {
-                        let l4: [u8; 4] = rec[DARWIN_TCP_OFF_INP_LADDR4..DARWIN_TCP_OFF_INP_LADDR4 + 4]
+                        let l4: [u8; 4] = rec
+                            [DARWIN_TCP_OFF_INP_LADDR4..DARWIN_TCP_OFF_INP_LADDR4 + 4]
                             .try_into()
-                            .ok()?;
-                        let f4: [u8; 4] = rec[DARWIN_TCP_OFF_INP_FADDR4..DARWIN_TCP_OFF_INP_FADDR4 + 4]
+                            .map_err(|_| DarwinPcbParseError::Truncated)?;
+                        let f4: [u8; 4] = rec
+                            [DARWIN_TCP_OFF_INP_FADDR4..DARWIN_TCP_OFF_INP_FADDR4 + 4]
                             .try_into()
-                            .ok()?;
-                        Some((IpAddr::V4(Ipv4Addr::from(l4)), IpAddr::V4(Ipv4Addr::from(f4))))
+                            .map_err(|_| DarwinPcbParseError::Truncated)?;
+                        Some((
+                            IpAddr::V4(Ipv4Addr::from(l4)),
+                            IpAddr::V4(Ipv4Addr::from(f4)),
+                        ))
                     } else if (vflag & DARWIN_INP_IPV6) != 0 {
-                        let l16: [u8; 16] =
-                            rec[DARWIN_TCP_OFF_INP_LADDR6..DARWIN_TCP_OFF_INP_LADDR6 + 16]
-                                .try_into()
-                                .ok()?;
-                        let f16: [u8; 16] =
-                            rec[DARWIN_TCP_OFF_INP_FADDR6..DARWIN_TCP_OFF_INP_FADDR6 + 16]
-                                .try_into()
-                                .ok()?;
+                        let l16: [u8; 16] = rec
+                            [DARWIN_TCP_OFF_INP_LADDR6..DARWIN_TCP_OFF_INP_LADDR6 + 16]
+                            .try_into()
+                            .map_err(|_| DarwinPcbParseError::Truncated)?;
+                        let f16: [u8; 16] = rec
+                            [DARWIN_TCP_OFF_INP_FADDR6..DARWIN_TCP_OFF_INP_FADDR6 + 16]
+                            .try_into()
+                            .map_err(|_| DarwinPcbParseError::Truncated)?;
                         Some((
                             unmap_ip(IpAddr::V6(Ipv6Addr::from(l16))),
                             unmap_ip(IpAddr::V6(Ipv6Addr::from(f16))),
@@ -407,14 +464,16 @@ pub fn parse_darwin_tcp_pcblist64(
                         && loc_ip == peer_ip
                         && rem_ip == server_ip
                     {
-                        let uid = read_u32_le(rec, DARWIN_TCP_OFF_SO_UID)?;
-                        let so_ptr = read_u64_le(rec, DARWIN_TCP_OFF_XSO_SO)?;
+                        let uid = read_u32_le(rec, DARWIN_TCP_OFF_SO_UID)
+                            .ok_or(DarwinPcbParseError::Truncated)?;
+                        let so_ptr = read_u64_le(rec, DARWIN_TCP_OFF_XSO_SO)
+                            .ok_or(DarwinPcbParseError::Truncated)?;
                         if let Some((prev_uid, prev_so)) = matched {
                             if uid == prev_uid && so_ptr != 0 && so_ptr == prev_so {
                                 off += xlen;
                                 continue;
                             }
-                            return None;
+                            return Err(DarwinPcbParseError::Ambiguous);
                         }
                         matched = Some((uid, so_ptr));
                     }
@@ -424,67 +483,100 @@ pub fn parse_darwin_tcp_pcblist64(
         off += xlen;
     }
 
-    matched.map(|(uid, _)| uid)
+    if !saw_terminator {
+        return Err(if off < total {
+            DarwinPcbParseError::Truncated
+        } else {
+            DarwinPcbParseError::MissingTerminator
+        });
+    }
+    if record_count == 0 {
+        return Err(DarwinPcbParseError::ZeroRecords);
+    }
+
+    matched
+        .map(|(uid, _)| uid)
+        .ok_or(DarwinPcbParseError::NotFound)
+}
+
+/// Parses raw bytes from macOS `sysctl -b net.inet.tcp.pcblist64` and returns `so_uid`
+/// for the ESTABLISHED client TCP socket matching `(local == peer_ip:peer_port,
+/// foreign == server_ip:server_port)`.
+pub fn parse_darwin_tcp_pcblist64(
+    buf: &[u8],
+    peer_ip: IpAddr,
+    peer_port: u16,
+    server_ip: IpAddr,
+    server_port: u16,
+) -> Option<u32> {
+    parse_darwin_tcp_pcblist64_detailed(buf, peer_ip, peer_port, server_ip, server_port).ok()
 }
 
 /// Parses raw bytes from macOS `sysctl -b net.inet.udp.pcblist64` and returns `so_uid`
 /// for EVERY matching UDP PCB that could have sent a datagram from `peer_ip:peer_port`
-/// to `server_ip:server_port`. Fails closed (`None`) if truncated or missing terminator.
-pub fn parse_darwin_udp_pcblist64(
+/// to `server_ip:server_port`, reporting a structured [`DarwinPcbParseError`] on failure.
+pub fn parse_darwin_udp_pcblist64_detailed(
     buf: &[u8],
     server_ip: IpAddr,
     server_port: u16,
     peer_ip: IpAddr,
     peer_port: u16,
-) -> Option<Vec<u32>> {
+) -> Result<Vec<u32>, DarwinPcbParseError> {
     if buf.len() < DARWIN_XINPGEN_MIN_LEN {
-        return None;
+        return Err(DarwinPcbParseError::TooShort);
     }
-    let head_len = read_u32_le(buf, 0)? as usize;
+    let head_len = read_u32_le(buf, 0).ok_or(DarwinPcbParseError::TooShort)? as usize;
     if head_len < DARWIN_XINPGEN_MIN_LEN || head_len > buf.len() {
-        return None;
+        return Err(DarwinPcbParseError::MalformedHeader);
     }
 
     let mut uids = Vec::new();
+    let mut record_count = 0usize;
     let mut saw_terminator = false;
     let mut off = head_len;
     let total = buf.len();
 
     while off.saturating_add(DARWIN_XINPGEN_MIN_LEN) <= total {
-        let xlen = read_u32_le(buf, off)? as usize;
+        let xlen = read_u32_le(buf, off).ok_or(DarwinPcbParseError::Truncated)? as usize;
         if xlen < DARWIN_XINPGEN_MIN_LEN {
-            return None;
+            return Err(DarwinPcbParseError::InvalidRecordLen);
         }
         if xlen == DARWIN_XINPGEN_MIN_LEN {
             saw_terminator = true;
             break;
         }
         if xlen > total - off {
-            return None;
+            return Err(DarwinPcbParseError::Truncated);
         }
+        record_count += 1;
         if xlen >= DARWIN_XINPCB64_MIN_LEN {
             let rec = &buf[off..off + xlen];
-            let fport = read_u16_be(rec, DARWIN_UDP_OFF_INP_FPORT)?;
-            let lport = read_u16_be(rec, DARWIN_UDP_OFF_INP_LPORT)?;
+            let fport =
+                read_u16_be(rec, DARWIN_UDP_OFF_INP_FPORT).ok_or(DarwinPcbParseError::Truncated)?;
+            let lport =
+                read_u16_be(rec, DARWIN_UDP_OFF_INP_LPORT).ok_or(DarwinPcbParseError::Truncated)?;
             if lport == peer_port {
                 let vflag = rec[DARWIN_UDP_OFF_INP_VFLAG];
                 let addrs = if (vflag & DARWIN_INP_IPV4) != 0 {
                     let l4: [u8; 4] = rec[DARWIN_UDP_OFF_INP_LADDR4..DARWIN_UDP_OFF_INP_LADDR4 + 4]
                         .try_into()
-                        .ok()?;
+                        .map_err(|_| DarwinPcbParseError::Truncated)?;
                     let f4: [u8; 4] = rec[DARWIN_UDP_OFF_INP_FADDR4..DARWIN_UDP_OFF_INP_FADDR4 + 4]
                         .try_into()
-                        .ok()?;
-                    Some((IpAddr::V4(Ipv4Addr::from(l4)), IpAddr::V4(Ipv4Addr::from(f4))))
+                        .map_err(|_| DarwinPcbParseError::Truncated)?;
+                    Some((
+                        IpAddr::V4(Ipv4Addr::from(l4)),
+                        IpAddr::V4(Ipv4Addr::from(f4)),
+                    ))
                 } else if (vflag & DARWIN_INP_IPV6) != 0 {
-                    let l16: [u8; 16] =
-                        rec[DARWIN_UDP_OFF_INP_LADDR6..DARWIN_UDP_OFF_INP_LADDR6 + 16]
-                            .try_into()
-                            .ok()?;
-                    let f16: [u8; 16] =
-                        rec[DARWIN_UDP_OFF_INP_FADDR6..DARWIN_UDP_OFF_INP_FADDR6 + 16]
-                            .try_into()
-                            .ok()?;
+                    let l16: [u8; 16] = rec
+                        [DARWIN_UDP_OFF_INP_LADDR6..DARWIN_UDP_OFF_INP_LADDR6 + 16]
+                        .try_into()
+                        .map_err(|_| DarwinPcbParseError::Truncated)?;
+                    let f16: [u8; 16] = rec
+                        [DARWIN_UDP_OFF_INP_FADDR6..DARWIN_UDP_OFF_INP_FADDR6 + 16]
+                        .try_into()
+                        .map_err(|_| DarwinPcbParseError::Truncated)?;
                     Some((
                         unmap_ip(IpAddr::V6(Ipv6Addr::from(l16))),
                         unmap_ip(IpAddr::V6(Ipv6Addr::from(f16))),
@@ -504,7 +596,8 @@ pub fn parse_darwin_udp_pcblist64(
                         peer_port,
                     )
                 {
-                    let uid = read_u32_le(rec, DARWIN_UDP_OFF_SO_UID)?;
+                    let uid = read_u32_le(rec, DARWIN_UDP_OFF_SO_UID)
+                        .ok_or(DarwinPcbParseError::Truncated)?;
                     uids.push(uid);
                 }
             }
@@ -513,9 +606,92 @@ pub fn parse_darwin_udp_pcblist64(
     }
 
     if !saw_terminator {
-        return None;
+        return Err(if off < total {
+            DarwinPcbParseError::Truncated
+        } else {
+            DarwinPcbParseError::MissingTerminator
+        });
     }
-    Some(uids)
+    if record_count == 0 {
+        return Err(DarwinPcbParseError::ZeroRecords);
+    }
+    if uids.is_empty() {
+        return Err(DarwinPcbParseError::NotFound);
+    }
+    Ok(uids)
+}
+
+/// Parses raw bytes from macOS `sysctl -b net.inet.udp.pcblist64` and returns `so_uid`
+/// for EVERY matching UDP PCB that could have sent a datagram from `peer_ip:peer_port`
+/// to `server_ip:server_port`. Fails closed (`None`) if truncated or missing terminator.
+pub fn parse_darwin_udp_pcblist64(
+    buf: &[u8],
+    server_ip: IpAddr,
+    server_port: u16,
+    peer_ip: IpAddr,
+    peer_port: u16,
+) -> Option<Vec<u32>> {
+    match parse_darwin_udp_pcblist64_detailed(buf, server_ip, server_port, peer_ip, peer_port) {
+        Ok(uids) => Some(uids),
+        Err(DarwinPcbParseError::NotFound) => Some(Vec::new()),
+        Err(_) => None,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn map_darwin_lookup_error(proto: &str, err: hogman_darwin_proc::LookupError) -> String {
+    match err {
+        hogman_darwin_proc::LookupError::NotFound => {
+            format!("loopback {proto} peer not found among same-UID processes")
+        }
+        hogman_darwin_proc::LookupError::SharedPortOptions => {
+            format!(
+                "loopback {proto} peer rejected: matching same-UID socket enables SO_REUSEPORT/SO_REUSEADDR"
+            )
+        }
+        hogman_darwin_proc::LookupError::ZeroPids => {
+            format!("loopback {proto} peer verification failed: libproc zero PIDs")
+        }
+        hogman_darwin_proc::LookupError::BudgetExceeded => {
+            format!("loopback {proto} peer verification failed: libproc scan budget exceeded")
+        }
+        hogman_darwin_proc::LookupError::SyscallFailed(call) => {
+            format!("loopback {proto} peer verification failed: libproc syscall error ({call})")
+        }
+    }
+}
+
+/// Resolves macOS loopback UDP peer ownership from a `net.inet.udp.pcblist64` buffer,
+/// preserving the full all-UIDs check whenever `pcblist64` returns records (macOS <= 26)
+/// and invoking `libproc_fallback` strictly on [`DarwinPcbParseError::ZeroRecords`]
+/// (macOS 27+ caller filtering).
+#[cfg(any(target_os = "macos", test))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_darwin_udp_pcblist_with_zero_records_fallback<F>(
+    buf: &[u8],
+    my_uid: u32,
+    server_ip: IpAddr,
+    server_port: u16,
+    peer_ip: IpAddr,
+    peer_port: u16,
+    libproc_fallback: F,
+) -> Result<(), String>
+where
+    F: FnOnce() -> Result<(), String>,
+{
+    match parse_darwin_udp_pcblist64_detailed(buf, server_ip, server_port, peer_ip, peer_port) {
+        Ok(uids) => verify_matching_uids(&uids, my_uid),
+        Err(DarwinPcbParseError::ZeroRecords) => {
+            tracing::debug!(
+                "kernel udp pcblist64 returned zero records; verifying loopback UDP peer via bounded same-UID libproc"
+            );
+            libproc_fallback()
+        }
+        Err(DarwinPcbParseError::NotFound) => {
+            Err("loopback UDP peer not found in kernel UDP PCB table".to_owned())
+        }
+        Err(err) => Err(format!("failed parsing kernel UDP PCB table: {err}")),
+    }
 }
 
 /// Verifies that the remote loopback TCP client (`peer`) connected to our listener (`local`)
@@ -531,8 +707,8 @@ pub fn verify_loopback_tcp_peer_uid(peer: SocketAddr, local: SocketAddr) -> Resu
         } else {
             ("/proc/net/tcp6", true)
         };
-        let content = std::fs::read_to_string(path)
-            .map_err(|err| format!("failed reading {path}: {err}"))?;
+        let content =
+            std::fs::read_to_string(path).map_err(|err| format!("failed reading {path}: {err}"))?;
         let Some(peer_uid) = parse_proc_net_tcp_peer_uid(
             &content,
             is_v6,
@@ -553,31 +729,15 @@ pub fn verify_loopback_tcp_peer_uid(peer: SocketAddr, local: SocketAddr) -> Resu
 
     #[cfg(target_os = "macos")]
     {
-        let out = std::process::Command::new("/usr/sbin/sysctl")
-            .args(["-b", "net.inet.tcp.pcblist64"])
-            .output()
-            .map_err(|err| format!("failed executing /usr/sbin/sysctl net.inet.tcp.pcblist64: {err}"))?;
-        if !out.status.success() {
-            return Err(format!(
-                "sysctl net.inet.tcp.pcblist64 failed with status {}",
-                out.status
-            ));
-        }
-        let Some(peer_uid) = parse_darwin_tcp_pcblist64(
-            &out.stdout,
+        hogman_darwin_proc::verify_same_uid_tcp_peer(
+            my_uid,
             peer_ip,
             peer_port,
             server_ip,
             server_port,
-        ) else {
-            return Err("loopback TCP peer not found in kernel TCP PCB table".to_owned());
-        };
-        if peer_uid != my_uid {
-            return Err(format!(
-                "loopback TCP peer UID {peer_uid} does not match current UID {my_uid}"
-            ));
-        }
-        Ok(())
+            hogman_darwin_proc::ScanLimits::default(),
+        )
+        .map_err(|err| map_darwin_lookup_error("TCP", err))
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -630,15 +790,9 @@ pub fn verify_loopback_udp_peer_uid(local: SocketAddr, peer: SocketAddr) -> Resu
         } else {
             let v6 = std::fs::read_to_string("/proc/net/udp6")
                 .map_err(|err| format!("failed reading /proc/net/udp6: {err}"))?;
-            let u6 = parse_proc_net_udp_peer_uids(
-                &v6,
-                true,
-                server_ip,
-                server_port,
-                peer_ip,
-                peer_port,
-            )
-            .ok_or_else(|| "malformed /proc/net/udp6 table".to_owned())?;
+            let u6 =
+                parse_proc_net_udp_peer_uids(&v6, true, server_ip, server_port, peer_ip, peer_port)
+                    .ok_or_else(|| "malformed /proc/net/udp6 table".to_owned())?;
             all_uids.extend(u6);
         }
         verify_matching_uids(&all_uids, my_uid)
@@ -649,23 +803,34 @@ pub fn verify_loopback_udp_peer_uid(local: SocketAddr, peer: SocketAddr) -> Resu
         let out = std::process::Command::new("/usr/sbin/sysctl")
             .args(["-b", "net.inet.udp.pcblist64"])
             .output()
-            .map_err(|err| format!("failed executing /usr/sbin/sysctl net.inet.udp.pcblist64: {err}"))?;
+            .map_err(|err| {
+                format!("failed executing /usr/sbin/sysctl net.inet.udp.pcblist64: {err}")
+            })?;
         if !out.status.success() {
             return Err(format!(
                 "sysctl net.inet.udp.pcblist64 failed with status {}",
                 out.status
             ));
         }
-        let Some(uids) = parse_darwin_udp_pcblist64(
+        verify_darwin_udp_pcblist_with_zero_records_fallback(
             &out.stdout,
+            my_uid,
             server_ip,
             server_port,
             peer_ip,
             peer_port,
-        ) else {
-            return Err("failed parsing kernel UDP PCB table".to_owned());
-        };
-        verify_matching_uids(&uids, my_uid)
+            || {
+                hogman_darwin_proc::verify_same_uid_udp_peer(
+                    my_uid,
+                    server_ip,
+                    server_port,
+                    peer_ip,
+                    peer_port,
+                    hogman_darwin_proc::ScanLimits::default(),
+                )
+                .map_err(|err| map_darwin_lookup_error("UDP", err))
+            },
+        )
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -924,6 +1089,222 @@ mod tests {
                 peer_port,
             )
             .is_none()
+        );
+        assert_eq!(
+            parse_darwin_udp_pcblist64_detailed(
+                truncated,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                server_port,
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                peer_port,
+            ),
+            Err(DarwinPcbParseError::MissingTerminator)
+        );
+    }
+
+    #[test]
+    fn darwin_pcblist64_captured_macos27_blob_and_zero_records_error() {
+        // Captured loopback-only 992-byte macOS 27.2.1 `net.inet.tcp.pcblist64` table
+        // containing both ends of 127.0.0.1:54186 <-> 127.0.0.1:54185 (UID 501).
+        const CAPTURED_BLOB_B64: &str = "GAAAADMAAABXZQEAAAAAAP8ZBQAAAAAA2AEAAAAAAAAAAAAAAAAAAAAAAADTqtOpAAAAAAAAAAAAAAAAAAAAAPnL4MZjWoQMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABXZQEAAAAAAAAAgAAAAgsAAUAAAAAAAAAAAAAAAAAAAH8AAAEAAAAAAAAAAAAAAAB/AAABAAAAAAAAAAAAAAAAAAAAAGwAAACy2DzfzUnxJgEAAAAAAAIAZ0ooupkDPscGAAAAAgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAALgGAgAAAAAAwDUQAAEAAAAEBAAAAAAAALgGAgAAAAAAwDUQAAAIAAAABAAA9QEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABImS4CAAAAAAQAAADgAwJEAAAAAAT0f+AE9H/gBPR/4AT0f+C+IWcoBPR/4AP0f+C9IWcoviFnKH4oaSi4BgIAviFnKAA7BgAxnQAAAMD/P8QPAABIvMABSLzAAQAAAAAAAAAA5gAAALgPAAAgAAAACAAAAAAAAAAeAAAAAQAAAAA7BgAAAAAAAAAGBgYGAADVarIGSLzAAb4hZygAAAAAAAAAAAT0f+AAAAAAAMD/PwAAAAAAAAAAAAAAANgBAAAAAAAAAAAAAAAAAAAAAAAA06nTqgAAAAAAAAAAAAAAAAAAAAALKhYFzV2v1AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAVWUBAAAAAABACIAAAAAAAAFAAAAAAAAAAAAAAAAAAAB/AAABAAAAAAAAAAAAAAAAfwAAAQAAAAAAAAAAAAAAAAAAAABsAAAAMmwVKe8SlJYBAAAAAAACAAE05yKR2vvJBgAAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADsOgYAAAAAAGDXMQABAAAABAQAAAAAAAAsPgIAAAAAAGDxEQAACAAAAAQAAPUBAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAASJkuAgAAAAAEAAAA4AMCRAAAAAC+IWcoviFnKL4hZyi+IWcoBPR/4L4hZyi9IWcoA/R/4AT0f+AEL4bgADsGAAT0f+DABgIA+H0CAADA/z/YPwAASLzAAUe8wAEAAAAAvSFnKOYAAADMPwAAIAAAAAgAAAAAAAAAHgAAAAEAAADABgIAAAAAAAAABgYGBgAARzNooUi8wAEE9H/gAAAAAAAAAAC9IWcoAAAAAADA/z8AAAAAAAAAAAAAAAAYAAAAMwAAAFdlAQAAAAAA/xkFAAAAAAA=";
+
+        let blob = data_encoding::BASE64
+            .decode(CAPTURED_BLOB_B64.as_bytes())
+            .expect("valid captured base64 pcblist64 blob");
+        assert_eq!(blob.len(), 992);
+
+        let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        assert_eq!(
+            parse_darwin_tcp_pcblist64_detailed(&blob, lo, 54186, lo, 54185),
+            Ok(501)
+        );
+        assert_eq!(
+            parse_darwin_tcp_pcblist64_detailed(&blob, lo, 54185, lo, 54186),
+            Ok(501)
+        );
+        assert_eq!(
+            parse_darwin_tcp_pcblist64_detailed(&blob, lo, 54187, lo, 54185),
+            Err(DarwinPcbParseError::NotFound)
+        );
+
+        // 48-byte zero-record blob (24-byte header + 24-byte trailer) returned by macOS 27
+        // when `sysctl -b net.inet.tcp.pcblist64` is invoked by a non-Apple binary.
+        let zero_records = build_darwin_tcp_pcblist(&[]);
+        assert_eq!(zero_records.len(), 48);
+        let tcp_err = parse_darwin_tcp_pcblist64_detailed(&zero_records, lo, 54186, lo, 54185)
+            .expect_err("zero-record table must fail closed");
+        assert_eq!(tcp_err, DarwinPcbParseError::ZeroRecords);
+        assert_eq!(
+            tcp_err.to_string(),
+            "kernel pcblist64 returned zero records"
+        );
+        assert!(tcp_err.to_string().contains("zero records"));
+
+        let udp_err = parse_darwin_udp_pcblist64_detailed(&zero_records, lo, 54185, lo, 54186)
+            .expect_err("zero-record UDP table must fail closed");
+        assert_eq!(udp_err, DarwinPcbParseError::ZeroRecords);
+        assert!(udp_err.to_string().contains("zero records"));
+
+        // Malformed / short / ambiguous error variants also fail closed with distinct errors.
+        assert_eq!(
+            parse_darwin_tcp_pcblist64_detailed(&blob[..8], lo, 54186, lo, 54185),
+            Err(DarwinPcbParseError::TooShort)
+        );
+        let mut bad_head = zero_records.clone();
+        bad_head[0..4].copy_from_slice(&8u32.to_le_bytes());
+        assert_eq!(
+            parse_darwin_tcp_pcblist64_detailed(&bad_head, lo, 54186, lo, 54185),
+            Err(DarwinPcbParseError::MalformedHeader)
+        );
+        assert_eq!(
+            parse_darwin_tcp_pcblist64_detailed(&blob[..blob.len() - 4], lo, 54186, lo, 54185),
+            Err(DarwinPcbParseError::Truncated)
+        );
+        assert_eq!(
+            parse_darwin_tcp_pcblist64_detailed(
+                &blob[..blob.len() - DARWIN_XINPGEN_MIN_LEN],
+                lo,
+                54186,
+                lo,
+                54185,
+            ),
+            Err(DarwinPcbParseError::MissingTerminator)
+        );
+        let dup_a = make_darwin_tcp_v4_record(
+            Ipv4Addr::LOCALHOST,
+            54186,
+            Ipv4Addr::LOCALHOST,
+            54185,
+            DARWIN_TCPS_ESTABLISHED,
+            501,
+            0x1111,
+        );
+        let dup_b = make_darwin_tcp_v4_record(
+            Ipv4Addr::LOCALHOST,
+            54186,
+            Ipv4Addr::LOCALHOST,
+            54185,
+            DARWIN_TCPS_ESTABLISHED,
+            502,
+            0x2222,
+        );
+        let ambig = build_darwin_tcp_pcblist(&[dup_a, dup_b]);
+        assert_eq!(
+            parse_darwin_tcp_pcblist64_detailed(&ambig, lo, 54186, lo, 54185),
+            Err(DarwinPcbParseError::Ambiguous)
+        );
+    }
+
+    #[test]
+    fn darwin_udp_pcblist_keeps_all_uid_check_and_only_falls_back_on_zero_records() {
+        let lo = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let server_port = 7777;
+        let peer_port = 5353;
+
+        // 1. Non-empty pcblist64 with single same-UID match -> accepts without calling fallback.
+        let own_rec = make_darwin_udp_v4_record(
+            Ipv4Addr::UNSPECIFIED,
+            peer_port,
+            Ipv4Addr::UNSPECIFIED,
+            0,
+            501,
+        );
+        let single_buf = build_darwin_tcp_pcblist(std::slice::from_ref(&own_rec));
+        verify_darwin_udp_pcblist_with_zero_records_fallback(
+            &single_buf,
+            501,
+            lo,
+            server_port,
+            lo,
+            peer_port,
+            || panic!("libproc fallback must NOT run when pcblist64 returns records"),
+        )
+        .expect("single matching same-UID record in pcblist64 should accept");
+
+        // 2. Non-empty pcblist64 with multi-UID SO_REUSEPORT -> rejects without calling fallback.
+        let other_rec = make_darwin_udp_v4_record(
+            Ipv4Addr::LOCALHOST,
+            peer_port,
+            Ipv4Addr::UNSPECIFIED,
+            0,
+            502,
+        );
+        let multi_uid_buf = build_darwin_tcp_pcblist(&[own_rec, other_rec]);
+        let err = verify_darwin_udp_pcblist_with_zero_records_fallback(
+            &multi_uid_buf,
+            501,
+            lo,
+            server_port,
+            lo,
+            peer_port,
+            || panic!("libproc fallback must NOT run on multi-UID pcblist64 mismatch"),
+        )
+        .unwrap_err();
+        assert!(err.contains("502"), "unexpected error: {err}");
+
+        // 3. Non-empty pcblist64 missing the peer -> rejects fail-closed without calling fallback.
+        let unrelated_rec =
+            make_darwin_udp_v4_record(Ipv4Addr::LOCALHOST, 40000, Ipv4Addr::UNSPECIFIED, 0, 501);
+        let not_found_buf = build_darwin_tcp_pcblist(&[unrelated_rec]);
+        let nf_err = verify_darwin_udp_pcblist_with_zero_records_fallback(
+            &not_found_buf,
+            501,
+            lo,
+            server_port,
+            lo,
+            peer_port,
+            || panic!("libproc fallback must NOT run when non-empty pcblist64 omits peer"),
+        )
+        .unwrap_err();
+        assert!(nf_err.contains("not found"), "unexpected error: {nf_err}");
+
+        // 4. Truncated/malformed pcblist64 -> rejects fail-closed without calling fallback.
+        let trunc_err = verify_darwin_udp_pcblist_with_zero_records_fallback(
+            &[0u8; 8],
+            501,
+            lo,
+            server_port,
+            lo,
+            peer_port,
+            || panic!("libproc fallback must NOT run on malformed pcblist64"),
+        )
+        .unwrap_err();
+        assert!(
+            trunc_err.contains("failed parsing"),
+            "unexpected error: {trunc_err}"
+        );
+
+        // 5. 48-byte zero-record pcblist64 (macOS 27 caller filtering) -> invokes fallback.
+        let zero_buf = build_darwin_tcp_pcblist(&[]);
+        let mut called = false;
+        verify_darwin_udp_pcblist_with_zero_records_fallback(
+            &zero_buf,
+            501,
+            lo,
+            server_port,
+            lo,
+            peer_port,
+            || {
+                called = true;
+                Ok(())
+            },
+        )
+        .expect("ZeroRecords fallback Ok should accept");
+        assert!(called, "libproc fallback must run on ZeroRecords");
+
+        let fb_err = verify_darwin_udp_pcblist_with_zero_records_fallback(
+            &zero_buf,
+            501,
+            lo,
+            server_port,
+            lo,
+            peer_port,
+            || Err("SO_REUSEPORT rejected".to_owned()),
+        )
+        .unwrap_err();
+        assert!(
+            fb_err.contains("SO_REUSEPORT"),
+            "unexpected error: {fb_err}"
         );
     }
 

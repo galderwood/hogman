@@ -12,6 +12,7 @@ use hogman_dag::{Ed25519PublicKey, RecoveryPhrase};
 use crate::cli::CliContext;
 use crate::cli::admission::{read_regular_file_bounded, read_stdin_bounded};
 use crate::cli::knock::{ApprovePromptIo, StdApproveIo};
+use crate::cli::style;
 use crate::cli::terminal::{
     MAX_SECRET_LINE_BYTES, read_bounded_secret_line, read_secret_line_no_echo_with_fallback,
     sanitize_cli_display,
@@ -187,6 +188,7 @@ fn append_local_device_revoked_warning(
     local_device_already_revoked: bool,
 ) {
     let safe_slug = sanitize_cli_display(pen_slug);
+    lines.push(String::new());
     if local_device_already_revoked {
         lines.push(
             "WARNING: This local device's transport key is ALREADY permanently revoked in Layer-0."
@@ -198,23 +200,31 @@ fn append_local_device_revoked_warning(
                 .to_owned(),
         );
     }
-    lines.push(
-        "  Local pen status will remain Quarantined on this machine (it cannot connect to shares or host `hogman-hostd`), while this machine holds the rotated owner key."
-            .to_owned(),
-    );
+    lines.push(style::wrap_indented(
+        "Local pen status will remain Quarantined on this machine (it cannot connect to shares or host `hogman-hostd`), while this machine holds the rotated owner key.",
+        style::WRAP_WIDTH,
+        "  ",
+        "  ",
+    ));
+    lines.push(String::new());
     lines.push("  Re-enroll a fresh active device under the rotated owner key:".to_owned());
     lines.push(format!(
-        "    1. On this recovering machine (keep its state directory until ownership moves): `hogman open --pen {safe_slug}`"
+        "    1. On this recovering machine: `hogman open --pen {safe_slug}`\n       (Keep its state directory until ownership moves.)"
     ));
     lines.push(
-        "    2. On a fresh device (or fresh `--state-dir` on this machine): `hogman knock <door-key>`"
+        "    2. On a fresh device (or fresh `--state-dir` on this machine):\n       `hogman knock <door-key>`"
             .to_owned(),
     );
     lines.push(format!(
         "    3. Back on this recovering machine: `hogman approve --pen {safe_slug}`"
     ));
-    lines.push(format!(
-        "    4. (Optional, to move ownership onto the newly enrolled active device): run `hogman recover --pen {safe_slug}` (with `--keep-device <pubkey>` for any other known-good devices) from that newly enrolled device using your 24-word recovery phrase, then retire this quarantined state directory."
+    lines.push(style::wrap_indented(
+        &format!(
+            "(Optional, to move ownership onto the newly enrolled active device): run `hogman recover --pen {safe_slug}` (with `--keep-device <pubkey>` for any other known-good devices) from that newly enrolled device using your 24-word recovery phrase, then retire this quarantined state directory."
+        ),
+        style::WRAP_WIDTH,
+        "    4. ",
+        "       ",
     ));
 }
 
@@ -232,6 +242,7 @@ pub(crate) fn format_recovery_preview_plan(plan: &RecoverRotateOwnerPlan) -> Str
         lines.push("  - Cancels pending pen deletion.".to_owned());
     }
 
+    lines.push(String::new());
     lines.push(format!(
         "Active devices to revoke ({}):",
         plan.revoked_device_summaries.len()
@@ -244,6 +255,7 @@ pub(crate) fn format_recovery_preview_plan(plan: &RecoverRotateOwnerPlan) -> Str
         }
     }
 
+    lines.push(String::new());
     lines.push(format!(
         "Active devices to keep ({}):",
         plan.kept_device_summaries.len()
@@ -256,6 +268,7 @@ pub(crate) fn format_recovery_preview_plan(plan: &RecoverRotateOwnerPlan) -> Str
         }
     }
 
+    lines.push(String::new());
     lines.push(format!(
         "All-time already-revoked devices ({}, remain permanently revoked):",
         plan.already_revoked_devices.len()
@@ -268,6 +281,7 @@ pub(crate) fn format_recovery_preview_plan(plan: &RecoverRotateOwnerPlan) -> Str
         }
     }
 
+    lines.push(String::new());
     lines.push(format!(
         "Active ACME CertGrants to revoke: {}",
         plan.revoked_grants_count
@@ -315,10 +329,13 @@ pub(crate) fn format_recovery_preview_plan(plan: &RecoverRotateOwnerPlan) -> Str
         );
     }
 
-    lines.push(
-        "Note: Any all-time already-revoked devices (including any legitimate device revoked before recovery) remain permanently revoked and must re-enroll with a fresh keypair via `hogman open` -> `hogman knock` -> `hogman approve`."
-            .to_owned(),
-    );
+    lines.push(String::new());
+    lines.push(style::wrap_indented(
+        "Any all-time already-revoked devices (including any legitimate device revoked before recovery) remain permanently revoked and must re-enroll with a fresh keypair:\n`hogman open` -> `hogman knock` -> `hogman approve`",
+        style::WRAP_WIDTH,
+        "Note: ",
+        "      ",
+    ));
 
     lines.join("\n")
 }
@@ -340,6 +357,7 @@ pub(crate) fn format_recovery_audit_summary(out: &RecoverRotateOwnerOutcome) -> 
         }
     ));
 
+    lines.push(String::new());
     lines.push(format!(
         "Active devices revoked ({}):",
         out.revoked_device_summaries.len()
@@ -352,6 +370,7 @@ pub(crate) fn format_recovery_audit_summary(out: &RecoverRotateOwnerOutcome) -> 
         }
     }
 
+    lines.push(String::new());
     lines.push(format!(
         "Active devices kept ({}):",
         out.kept_device_summaries.len()
@@ -364,6 +383,7 @@ pub(crate) fn format_recovery_audit_summary(out: &RecoverRotateOwnerOutcome) -> 
         }
     }
 
+    lines.push(String::new());
     lines.push(format!(
         "Active ACME CertGrants revoked: {}",
         out.revoked_grants_count
@@ -396,6 +416,7 @@ pub(crate) fn format_recovery_audit_summary(out: &RecoverRotateOwnerOutcome) -> 
     }
 
     if !out.already_revoked_devices.is_empty() {
+        lines.push(String::new());
         lines.push(format!(
             "All-time already-revoked devices ({}, remain permanently revoked):",
             out.already_revoked_devices.len()
@@ -413,10 +434,13 @@ pub(crate) fn format_recovery_audit_summary(out: &RecoverRotateOwnerOutcome) -> 
         );
     }
 
-    lines.push(
-        "Note: Any all-time already-revoked devices (including any legitimate device revoked before recovery) remain permanently revoked and must re-enroll with a fresh keypair via `hogman open` -> `hogman knock` -> `hogman approve`."
-            .to_owned(),
-    );
+    lines.push(String::new());
+    lines.push(style::wrap_indented(
+        "Any all-time already-revoked devices (including any legitimate device revoked before recovery) remain permanently revoked and must re-enroll with a fresh keypair:\n`hogman open` -> `hogman knock` -> `hogman approve`",
+        style::WRAP_WIDTH,
+        "Note: ",
+        "      ",
+    ));
 
     lines.join("\n")
 }
@@ -519,7 +543,7 @@ pub(crate) async fn run_recover_with_io<IO: ApprovePromptIo>(
             io.write_output(&format!("{json_out}\n"))?;
         } else {
             io.write_output(&format!(
-                "{}\nDry run: no RotateOwner entry was signed, submitted, or persisted.\n",
+                "{}\n\nDry run: no RotateOwner entry was signed, submitted, or persisted.\n",
                 format_recovery_preview_plan(&plan)
             ))?;
         }
@@ -528,7 +552,7 @@ pub(crate) async fn run_recover_with_io<IO: ApprovePromptIo>(
 
     if interactive && !opts.yes {
         let slug = sanitize_cli_display(&plan.pen_slug);
-        io.write_prompt(&format!("{}\n", format_recovery_preview_plan(&plan)))?;
+        io.write_prompt(&format!("{}\n\n", format_recovery_preview_plan(&plan)))?;
         io.write_prompt(&format!(
             "Type '{slug}' to confirm irreversible forward-only owner recovery for pen '{slug}': "
         ))?;

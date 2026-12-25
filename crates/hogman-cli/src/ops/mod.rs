@@ -110,10 +110,10 @@ pub use share_target_validation::{
 pub use sync::{
     FetchedActivePenSync, FetchedPenSync, NEWER_FORMAT_UPGRADE_MSG, NewMemberDeviceNotice,
     PreparedPenSync, SyncPenOutcome, apply_pen_sync_result, decrypt_latest_directory,
-    fetch_pen_sync_network, is_canonical_cbor_error, load_or_unwrap_verified_pen_gmk,
-    log_sync_pending_notices_warn, map_canonical_cbor_upgrade_error, prepare_pen_sync,
-    sync_authority_state_from_registry, sync_owner_log_or_local, sync_pen_once,
-    sync_pen_once_with_hostd_init,
+    fetch_pen_sync_network_with_owner_fallback, is_canonical_cbor_error,
+    load_or_unwrap_verified_pen_gmk, log_sync_pending_notices_warn,
+    map_canonical_cbor_upgrade_error, prepare_pen_sync, sync_authority_state_from_registry,
+    sync_owner_log_or_local, sync_pen_once, sync_pen_once_with_hostd_init,
 };
 
 pub(crate) fn unix_now_secs() -> i64 {
@@ -260,9 +260,7 @@ pub fn load_pending_owner_kem_keypair_opt(
     if raw.len() < 8 {
         bail!("corrupt pending_owner_kem_key length in local keychain");
     }
-    let epoch_bytes: [u8; 8] = raw[..8]
-        .try_into()
-        .expect("slice length checked >= 8");
+    let epoch_bytes: [u8; 8] = raw[..8].try_into().expect("slice length checked >= 8");
     let target_epoch = u64::from_be_bytes(epoch_bytes);
     Ok(Some((target_epoch, decode_hybrid_kem_keypair(&raw[8..])?)))
 }
@@ -307,12 +305,8 @@ pub fn load_pending_owner_secret_key_opt(
     if raw.len() != 40 {
         bail!("corrupt pending_owner_key length in local keychain");
     }
-    let epoch_bytes: [u8; 8] = raw[..8]
-        .try_into()
-        .expect("slice length checked == 40");
-    let sk_bytes: [u8; 32] = raw[8..]
-        .try_into()
-        .expect("slice length checked == 40");
+    let epoch_bytes: [u8; 8] = raw[..8].try_into().expect("slice length checked == 40");
+    let sk_bytes: [u8; 32] = raw[8..].try_into().expect("slice length checked == 40");
     Ok(Some((
         u64::from_be_bytes(epoch_bytes),
         Ed25519SecretKey::from_bytes(sk_bytes),
@@ -554,9 +548,8 @@ pub fn load_master_seed_opt(keychain: &dyn KeychainStore) -> anyhow::Result<Opti
 /// Loads the device's 32-byte transport master seed from `keychain`, failing closed if absent
 /// (never generates or persists a new seed).
 pub fn load_master_seed_readonly(keychain: &dyn KeychainStore) -> anyhow::Result<[u8; 32]> {
-    load_master_seed_opt(keychain)?.ok_or_else(|| {
-        anyhow::anyhow!("device transport master seed not found in local keychain")
-    })
+    load_master_seed_opt(keychain)?
+        .ok_or_else(|| anyhow::anyhow!("device transport master seed not found in local keychain"))
 }
 
 /// Loads the device's 32-byte transport master seed from `keychain`, generating and persisting

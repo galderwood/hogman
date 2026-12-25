@@ -36,23 +36,26 @@ pub(super) fn run_browser_setup(
         if ctx.json {
             println!("{}", serde_json::to_string_pretty(&status)?);
         } else {
+            let use_color = super::style::stdout_color(ctx.json);
             println!(
                 "Native Messaging launcher: {} ({})",
                 status.launcher_path, status.launcher_detail
             );
+            println!();
             for b in &status.browsers {
-                let tag = if b.registered && b.valid {
-                    "OK"
+                let badge = if b.registered && b.valid {
+                    format!("{}          ", super::style::ok("[OK]", use_color))
                 } else if b.registered {
-                    "WARN"
+                    format!("{}        ", super::style::warn("[WARN]", use_color))
                 } else if b.detected {
-                    "MISSING"
+                    format!("{}     ", super::style::warn("[MISSING]", use_color))
                 } else {
-                    "NOT DETECTED"
+                    super::style::dim("[NOT DETECTED]", use_color)
                 };
+                println!("  {badge} {}: {}", b.display_name, b.detail);
                 println!(
-                    "  [{tag}] {}: {} ({})",
-                    b.display_name, b.detail, b.manifest_path
+                    "                 {}",
+                    super::style::dim(&b.manifest_path, use_color)
                 );
             }
         }

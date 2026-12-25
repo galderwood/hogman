@@ -9,9 +9,9 @@ use hogman_dag::pobox::{
     MAX_DOOR_DROP_BYTES, MAX_POBOX_ENVELOPE_BYTES, MAX_SECRET_DROP_BYTES, MAX_TEXT_MESSAGE_BYTES,
     MailBody, MailScope, OwnerEnvelope, POBOX_CLOCK_SKEW_SECS, POBOX_DEFAULT_MAX_DROPS,
     POBOX_MAX_DROPS_LIMIT, POBOX_SHOUT_PAD_BUCKETS, POBOX_TTL_SECS, POBOX_VERSION, ShoutEnvelope,
-    SignedMailPayload, compute_door_sas, open_direct_mail, open_door_drop, open_owner_mail,
-    open_shout_mail, parse_door_key, seal_direct_mail, seal_door_drop, seal_owner_mail,
-    seal_shout_mail, verify_door_payload_bytes,
+    SignedMailPayload, compute_door_drop_id, compute_door_sas, open_direct_mail, open_door_drop,
+    open_owner_mail, open_shout_mail, parse_door_key, seal_direct_mail, seal_door_drop,
+    seal_owner_mail, seal_shout_mail, verify_door_payload_bytes,
 };
 use hogman_dag::{
     AEAD_TAG_LEN, Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature, EntryHash, Gmk, GroupId,
@@ -318,14 +318,24 @@ fn door_key_pinning_drop_roundtrip_wire_size_and_sas() {
     );
     assert!(seal_door_drop(&member_door, &door_secret, &host_knock).is_err());
 
-    // TTL > 7d and max_drops > 10 (POBOX_MAX_DROPS_LIMIT) must fail validation.
+    // TTL > 7d and max_drops > 100 (POBOX_MAX_DROPS_LIMIT) must fail validation.
     let mut bad_ttl = door.clone();
     bad_ttl.expires_at_unix = bad_ttl.opened_at_unix + POBOX_TTL_SECS + 1;
     assert!(bad_ttl.validate().is_err());
-    assert_eq!(POBOX_MAX_DROPS_LIMIT, 10);
+    assert_eq!(POBOX_DEFAULT_MAX_DROPS, 100);
+    assert_eq!(POBOX_MAX_DROPS_LIMIT, 100);
+    let mut max_ok = door.clone();
+    max_ok.max_drops = 100;
+    assert!(max_ok.validate().is_ok());
     let mut bad_drops = door;
-    bad_drops.max_drops = 11;
+    bad_drops.max_drops = 101;
     assert!(bad_drops.validate().is_err());
+
+    // Door drop IDs are deterministic and domain-separated from raw BLAKE3.
+    let drop_id = compute_door_drop_id(b"sample-sealed-cbor");
+    assert_eq!(drop_id, compute_door_drop_id(b"sample-sealed-cbor"));
+    assert_ne!(drop_id, compute_door_drop_id(b"other-sealed-cbor"));
+    assert_ne!(drop_id, *blake3::hash(b"sample-sealed-cbor").as_bytes());
 }
 
 #[test]
@@ -863,7 +873,8 @@ fn compute_door_sas_known_answer_and_mismatch_rejection() {
         door_ek: kem_ek.clone(),
         opened_at_unix: NOW_UNIX,
         expires_at_unix: NOW_UNIX + 600,
-        max_drops: POBOX_DEFAULT_MAX_DROPS,
+        // Keep fixed literal `10` so the frozen SAS known-answer vector below stays pinned.
+        max_drops: 10,
         sig: Ed25519Signature::from_bytes([0u8; 64]),
     };
     door.sign(&owner_sk).unwrap();

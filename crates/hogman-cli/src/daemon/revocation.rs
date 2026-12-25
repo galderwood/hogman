@@ -136,7 +136,12 @@ impl Layer0RevocationVerifier {
         };
 
         // Stage 2 (NO lock): async HTTP fetch & cryptographic verification against hogman-registry.
-        let fetched = match ops::fetch_pen_sync_network(&prepared).await {
+        let fetched = match ops::fetch_pen_sync_network_with_owner_fallback(&prepared, || {
+            let kc = LocalFileKeychain::open_readonly(self.state_dir.join("keys"));
+            ops::load_owner_secret_key(&kc, self.group_id).ok()
+        })
+        .await
+        {
             Ok(f) => f,
             Err(err) => {
                 debug!(
@@ -149,7 +154,7 @@ impl Layer0RevocationVerifier {
         };
 
         // Stage 3 (brief lock, atomic persist + monotonic verification).
-        let confirmed = {
+        let (confirmed, confirmed_self_revoked) = {
             let _guard = self.store_lock.lock().await;
             let Ok(mut store) = ClientStore::open(self.state_dir.clone()) else {
                 return RevocationAction::KeepRunning;
@@ -166,13 +171,20 @@ impl Layer0RevocationVerifier {
                     if (outcome.revoked || outcome.frozen || outcome.pending_delete)
                         && outcome.layer0_revocation_confirmed
                     {
-                        confirm_revoked_or_frozen_in_store(
+                        let confirmed_any = confirm_revoked_or_frozen_in_store(
                             &mut store,
                             &self.group_id,
                             &device_pubkey,
-                        )
+                        );
+                        let self_revoked = outcome.revoked
+                            && confirm_self_revoked_in_store(
+                                &mut store,
+                                &self.group_id,
+                                &device_pubkey,
+                            );
+                        (confirmed_any, self_revoked)
                     } else {
-                        false
+                        (false, false)
                     }
                 }
                 Err(err) => {
@@ -181,7 +193,7 @@ impl Layer0RevocationVerifier {
                         group_id = %self.group_id.to_hex(),
                         "Layer0RevocationVerifier apply failed; keeping endpoint running"
                     );
-                    false
+                    (false, false)
                 }
             }
         };
@@ -196,6 +208,13 @@ impl Layer0RevocationVerifier {
                 // `teardown_pen(..., false, false)` bumps `pen_teardown_gen` and removes
                 // any live RunningPen without touching `reconcile_lock` (100% deadlock-free).
                 inner.teardown_pen(&self.group_id, false, false).await;
+                if confirmed_self_revoked {
+                    super::hosting::clear_pen_acme_certs_on_disk(
+                        &inner.config.state_dir,
+                        &self.group_id,
+                    )
+                    .await;
+                }
                 inner.publish_snapshots().await;
                 // Also deactivate any replacement endpoint asynchronously after this monitor
                 // yields in case `start_pen_runtime` raced revocation verification.
@@ -204,6 +223,8 @@ impl Layer0RevocationVerifier {
                 tokio::spawn(async move {
                     bg_inner.deactivate_endpoint_if_inactive(&bg_gid).await;
                 });
+            } else if confirmed_self_revoked {
+                super::hosting::clear_pen_acme_certs_on_disk(&self.state_dir, &self.group_id).await;
             }
             RevocationAction::ShutdownEndpoint
         } else {
@@ -247,6 +268,17 @@ pub(super) fn confirm_revoked_or_frozen_in_store(
                 || state.is_frozen()
                 || state.is_pending_delete()
         }
+        _ => false,
+    }
+}
+
+fn confirm_self_revoked_in_store(
+    store: &mut ClientStore,
+    group_id: &GroupId,
+    device_pubkey: &Ed25519PublicKey,
+) -> bool {
+    match store.load_pen_authority_log(group_id) {
+        Ok(Some(state)) => state.revoked_pubkeys().contains(device_pubkey),
         _ => false,
     }
 }

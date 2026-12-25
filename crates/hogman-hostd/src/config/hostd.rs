@@ -129,11 +129,7 @@ impl AcmeHostdConfig {
             validate_control_plane_url("acme.directory_url", dir_url, allow_insecure_http)?;
         }
         if let Some(ref fb_url) = self.fallback_directory_url {
-            validate_control_plane_url(
-                "acme.fallback_directory_url",
-                fb_url,
-                allow_insecure_http,
-            )?;
+            validate_control_plane_url("acme.fallback_directory_url", fb_url, allow_insecure_http)?;
         }
         if let Some(ref contact) = self.contact_email {
             validate_contact_mailto(contact)
@@ -444,9 +440,7 @@ impl HostdConfig {
     pub fn secret_key_bytes(&self) -> Result<[u8; 32]> {
         let inline_trimmed = self.host_secret_key_hex.trim();
         let hex_source = match (&self.host_secret_key_file, inline_trimmed.is_empty()) {
-            (Some(key_path), true) => {
-                read_private_secret_file(key_path, MAX_HOSTD_KEY_FILE_BYTES)?
-            }
+            (Some(key_path), true) => read_private_secret_file(key_path, MAX_HOSTD_KEY_FILE_BYTES)?,
             (Some(_), false) => {
                 return Err(HostdError::Config(
                     "configure either host_secret_key_file or host_secret_key_hex, not both"
@@ -462,9 +456,8 @@ impl HostdConfig {
             }
         };
 
-        let decoded = hex::decode(hex_source.trim()).map_err(|err| {
-            HostdError::Config(format!("invalid hex in host secret key: {err}"))
-        })?;
+        let decoded = hex::decode(hex_source.trim())
+            .map_err(|err| HostdError::Config(format!("invalid hex in host secret key: {err}")))?;
         if decoded.len() != 32 {
             return Err(HostdError::Config(format!(
                 "host secret key must decode to 32 bytes, got {}",
@@ -628,9 +621,16 @@ impl HostdConfig {
     /// Validates all local config invariants, FQDNs, uniqueness, sealed-mode constraints,
     /// HTTPS control-plane enforcement, and SSRF bounds.
     pub fn validate(&self) -> Result<()> {
+        let _ = self.secret_key_bytes()?;
+        self.validate_without_secret_key()
+    }
+
+    /// Validates all local config invariants EXCEPT the host secret key source (used by
+    /// embedded daemon hosting when an in-memory `ZeroizeOnDrop` [`Ed25519SecretKey`] is
+    /// supplied via [`crate::EmbeddedHostdOptions::host_secret_key`]).
+    pub fn validate_without_secret_key(&self) -> Result<()> {
         validate_pen_apex(&self.pen_apex)
             .map_err(|err| HostdError::Config(format!("invalid pen_apex: {err}")))?;
-        let _ = self.secret_key_bytes()?;
 
         let _ = self.pinned_genesis()?;
         if self.min_owner_epoch < 1 {
@@ -699,9 +699,9 @@ impl HostdConfig {
             }
         }
         if let Some(ref voucher) = self.admission_voucher {
-            voucher.validate().map_err(|err| {
-                HostdError::Config(format!("invalid admission_voucher: {err}"))
-            })?;
+            voucher
+                .validate()
+                .map_err(|err| HostdError::Config(format!("invalid admission_voucher: {err}")))?;
             if voucher.group_id != self.group_id.to_hex() {
                 return Err(HostdError::Config(format!(
                     "admission_voucher group_id {} does not match hostd config group_id {}",
@@ -778,7 +778,7 @@ impl HostdConfig {
     }
 }
 
-fn enforce_inline_share_policy(
+pub(crate) fn enforce_inline_share_policy(
     share: &ShareConfig,
     policy: &TargetValidationPolicy,
     require_folder_on_disk: bool,

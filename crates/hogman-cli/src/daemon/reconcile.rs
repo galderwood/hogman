@@ -7,15 +7,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use tokio::sync::Notify;
+use arc_swap::ArcSwap;
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 use url::Url;
+use zeroize::Zeroizing;
 
-use hogman_dag::{Ed25519SecretKey, GroupId, derive_pen_transport_key};
+use hogman_dag::{AuthorityState, Ed25519SecretKey, GroupId, derive_pen_transport_key};
 use hogman_net::endpoint::PenEndpointConfig;
+use hogman_net::transport::PenTransport;
 
 use crate::blind_proxy::{BlindConnectProxy, BlindProxyConfig, IrohPenTunnelDialer};
 use crate::ops::{self, ResolvedShareRoute, SyncPenOutcome};
@@ -25,6 +28,10 @@ use crate::state::{
 };
 
 use super::autorenew::run_autorenew_pass_for_pen;
+use super::hosting::{
+    SelfDialSlot, clear_pen_acme_certs_on_disk, make_self_dial_opener,
+    merge_local_hosted_shares_for_self_dial, stop_embedded_host,
+};
 use super::resolver::{DynamicShareHostResolver, LivePenRouteTable, VerifiedAuthorityRoutes};
 use super::revocation::{Layer0RevocationVerifier, confirm_revoked_or_frozen_in_store};
 use super::runtime::{DaemonInner, RunningPen};
@@ -33,15 +40,17 @@ use super::sync_loop::{PenSseWatchParams, spawn_pen_sse_watcher_with_pobox};
 struct PenSnapshotFromDisk {
     rec: PenClientRecord,
     has_gmk: bool,
+    authority_state: Option<AuthorityState>,
     authority_routes: VerifiedAuthorityRoutes,
     resolved_shares: Vec<ResolvedShareRoute>,
     authority_log_error: bool,
-    master_seed: Option<[u8; 32]>,
+    master_seed: Option<Zeroizing<[u8; 32]>>,
 }
 
 pub(super) type LockFreeSyncResult = (
     SyncPenOutcome,
     Option<PenClientRecord>,
+    Option<AuthorityState>,
     VerifiedAuthorityRoutes,
     Vec<ResolvedShareRoute>,
     bool,
@@ -58,6 +67,9 @@ impl DaemonInner {
         if self.cancel.is_cancelled() {
             return Ok(());
         }
+        // B1 (S6/I-151): also fail closed on later store refreshes if a legacy hostd.json
+        // pid_file still names a live standalone hogman-hostd process.
+        crate::service::ensure_no_live_legacy_hostd(&self.config.state_dir)?;
 
         let disk_pens: Vec<PenSnapshotFromDisk> = {
             let _guard = self.store_lock.lock().await;
@@ -72,10 +84,12 @@ impl DaemonInner {
                 let master_seed =
                     match keychain.load_secret(&KeychainSlot::device_transport_master_seed())? {
                         Some(existing) => {
-                            let arr: [u8; 32] = existing.as_slice().try_into().map_err(|_| {
-                                anyhow::anyhow!("corrupt device transport master seed length")
-                            })?;
-                            Some(arr)
+                            if existing.len() != 32 {
+                                anyhow::bail!("corrupt device transport master seed length");
+                            }
+                            let mut seed = Zeroizing::new([0u8; 32]);
+                            seed.copy_from_slice(existing.as_slice());
+                            Some(seed)
                         }
                         None => None,
                     };
@@ -83,14 +97,24 @@ impl DaemonInner {
                 let now_unix = ops::unix_now_secs();
                 for rec in records {
                     let has_gmk = ops::load_pen_gmk(&keychain, rec.group_id)?.is_some();
-                    let (authority_routes, resolved_shares, authority_log_error) =
+                    let (authority_state, authority_routes, resolved_shares, authority_log_error) =
                         match store.load_pen_authority_log(&rec.group_id) {
-                            Ok(Some(st)) => (
-                                VerifiedAuthorityRoutes::from_authority_state(&st),
-                                ops::resolve_effective_pen_shares(&st, &rec, now_unix),
-                                false,
-                            ),
-                            Ok(None) => (VerifiedAuthorityRoutes::default(), Vec::new(), false),
+                            Ok(Some(st)) => {
+                                let routes = VerifiedAuthorityRoutes::from_authority_state(&st);
+                                let mut shares =
+                                    ops::resolve_effective_pen_shares(&st, &rec, now_unix);
+                                merge_local_hosted_shares_for_self_dial(
+                                    &st,
+                                    &rec,
+                                    &self.config.state_dir,
+                                    now_unix,
+                                    &mut shares,
+                                );
+                                (Some(st), routes, shares, false)
+                            }
+                            Ok(None) => {
+                                (None, VerifiedAuthorityRoutes::default(), Vec::new(), false)
+                            }
                             Err(err) => {
                                 warn!(
                                     group_id = %rec.group_id.to_hex(),
@@ -98,16 +122,22 @@ impl DaemonInner {
                                     %err,
                                     "failed loading persisted authority log during daemon reconcile; preserving existing live routes"
                                 );
-                                (VerifiedAuthorityRoutes::default(), Vec::new(), true)
+                                (None, VerifiedAuthorityRoutes::default(), Vec::new(), true)
                             }
                         };
+                    let pen_master_seed = master_seed.as_ref().map(|seed| {
+                        let mut copy = Zeroizing::new([0u8; 32]);
+                        copy.copy_from_slice(seed.as_slice());
+                        copy
+                    });
                     out.push(PenSnapshotFromDisk {
                         rec,
                         has_gmk,
+                        authority_state,
                         authority_routes,
                         resolved_shares,
                         authority_log_error,
-                        master_seed,
+                        master_seed: pen_master_seed,
                     });
                 }
                 out
@@ -151,6 +181,14 @@ impl DaemonInner {
             if !is_active_status || !item.has_gmk {
                 self.stop_pending_join_task(&gid);
                 self.teardown_pen(&gid, true, false).await;
+                if matches!(item.rec.status, PenLifecycleStatus::Quarantined { .. })
+                    || item
+                        .authority_state
+                        .as_ref()
+                        .is_some_and(|st| st.revoked_pubkeys().contains(&item.rec.device_pubkey))
+                {
+                    clear_pen_acme_certs_on_disk(&self.config.state_dir, &gid).await;
+                }
                 continue;
             }
 
@@ -165,6 +203,7 @@ impl DaemonInner {
                 continue;
             };
             let sk_transport = derive_pen_transport_key(&master_seed, &gid);
+            drop(master_seed);
             if sk_transport.public_key() != item.rec.device_pubkey {
                 warn!(
                     group_id = %gid.to_hex(),
@@ -192,6 +231,9 @@ impl DaemonInner {
                                     item.rec.allowed_relay_urls.clone(),
                                     item.authority_routes.clone(),
                                 );
+                            running
+                                .routes_version
+                                .send_modify(|v| *v = v.wrapping_add(1));
                         }
                         let relays_changed = running.allowed_relays != item.rec.allowed_relay_urls
                             && !item.rec.allowed_relay_urls.is_empty();
@@ -218,6 +260,7 @@ impl DaemonInner {
 
             if needs_restart_or_start {
                 self.teardown_pen(&gid, true, false).await;
+                let sk_for_host = Ed25519SecretKey::from_bytes(*sk_transport.as_bytes());
                 if let Err(err) = self
                     .start_pen_runtime(
                         &item.rec,
@@ -233,7 +276,23 @@ impl DaemonInner {
                         %err,
                         "failed starting live pen endpoint/proxy"
                     );
+                } else {
+                    self.reconcile_embedded_host_for_pen(
+                        &item.rec,
+                        item.authority_state,
+                        item.authority_log_error,
+                        Some(sk_for_host),
+                    )
+                    .await;
                 }
+            } else {
+                self.reconcile_embedded_host_for_pen(
+                    &item.rec,
+                    item.authority_state,
+                    item.authority_log_error,
+                    Some(sk_transport),
+                )
+                .await;
             }
         }
 
@@ -305,6 +364,8 @@ impl DaemonInner {
             *sk_transport.as_bytes(),
             rec.allowed_relay_urls.clone(),
         );
+        // Non-host daemon endpoints only dial outbound and do not run an accept loop (G2).
+        ep_cfg.alpns = Vec::new();
         ep_cfg.allow_insecure_http = self.config.allow_insecure_http;
         ep_cfg.allow_relay_disabled =
             self.config.allow_relay_disabled && ep_cfg.allowed_relay_urls.is_empty();
@@ -315,11 +376,28 @@ impl DaemonInner {
         )));
 
         let endpoint = self.endpoint_mgr.activate_pen(ep_cfg).await?;
+        let mut registered_endpoint_ports = Vec::new();
+        for addr in endpoint
+            .bound_sockets()
+            .into_iter()
+            .chain(self.config.bind_addrs.iter().copied())
+            .chain(endpoint.local_addr().direct_addrs)
+        {
+            let port = addr.port();
+            if port != 0 && !registered_endpoint_ports.contains(&port) {
+                self.register_forbidden_port(port);
+                registered_endpoint_ports.push(port);
+            }
+        }
+
         if self.cancel.is_cancelled() || self.current_teardown_gen(&rec.group_id) != start_gen {
             let _ = self
                 .endpoint_mgr
                 .deactivate_pen(rec.group_id.as_bytes())
                 .await;
+            for port in registered_endpoint_ports {
+                self.unregister_forbidden_port(port);
+            }
             return Ok(());
         }
 
@@ -337,17 +415,34 @@ impl DaemonInner {
             hints,
         )));
         let resolver = Arc::new(DynamicShareHostResolver::new(Arc::clone(&routes)));
+        let self_dial_slot: SelfDialSlot = Arc::new(ArcSwap::from_pointee(None));
         let dialer = Arc::new(
-            IrohPenTunnelDialer::new(endpoint, Arc::clone(&resolver) as _)
-                .with_gossip_provider(resolver.gossip_provider()),
+            IrohPenTunnelDialer::new(Arc::clone(&endpoint), Arc::clone(&resolver) as _)
+                .with_gossip_provider(resolver.gossip_provider())
+                .with_self_dial_opener(make_self_dial_opener(Arc::clone(&self_dial_slot))),
         );
-        let proxy = match BlindConnectProxy::start(proxy_cfg, dialer).await {
+        let mut registered_proxy_port: u16 = 0;
+        let inner_for_bind = Arc::clone(self);
+        let proxy = match BlindConnectProxy::start_with_on_bound(proxy_cfg, dialer, |addr| {
+            // Condition 2 (`@swinherd` #5425): register bound proxy port in live DialGuard
+            // synchronously BEFORE the accept loop starts.
+            inner_for_bind.register_forbidden_port(addr.port());
+            registered_proxy_port = addr.port();
+        })
+        .await
+        {
             Ok(p) => p,
             Err(err) => {
+                if registered_proxy_port != 0 {
+                    self.unregister_forbidden_port(registered_proxy_port);
+                }
                 let _ = self
                     .endpoint_mgr
                     .deactivate_pen(rec.group_id.as_bytes())
                     .await;
+                for port in registered_endpoint_ports {
+                    self.unregister_forbidden_port(port);
+                }
                 return Err(err.into());
             }
         };
@@ -392,13 +487,21 @@ impl DaemonInner {
         );
 
         let proxy_addr = proxy.local_addr();
+        let (routes_version, _routes_rx) = watch::channel(0u64);
         let running = RunningPen {
             pen_slug: rec.pen_slug.clone(),
             pen_apex: rec.pen_apex.clone(),
+            local_device_pubkey: rec.device_pubkey,
+            endpoint,
             proxy,
             routes,
+            routes_version,
             head_seq,
             allowed_relays: rec.allowed_relay_urls.clone(),
+            self_dial_slot,
+            embedded_host: None,
+            registered_endpoint_ports,
+            registered_proxy_port,
             cancel: pen_cancel,
             sse_task,
             sync_task,
@@ -410,10 +513,8 @@ impl DaemonInner {
             let mut pens = self.active_pens.lock().await;
             raced_teardown = self.current_teardown_gen(&rec.group_id) != start_gen;
             if !self.cancel.is_cancelled() && !raced_teardown {
-                displaced = pens.insert(
-                    rec.group_id,
-                    pending_running.take().expect("just set Some"),
-                );
+                displaced =
+                    pens.insert(rec.group_id, pending_running.take().expect("just set Some"));
             }
         }
         if let Some(aborted) = pending_running {
@@ -423,11 +524,14 @@ impl DaemonInner {
                     "aborted pen runtime startup because a concurrent teardown/revocation occurred during activation"
                 );
             }
-            teardown_running_pen(aborted, false).await;
+            let ep_ports = self.teardown_running_pen(aborted, false).await;
             let _ = self
                 .endpoint_mgr
                 .deactivate_pen(rec.group_id.as_bytes())
                 .await;
+            for port in ep_ports {
+                self.unregister_forbidden_port(port);
+            }
             return Ok(());
         }
         info!(
@@ -441,7 +545,10 @@ impl DaemonInner {
                 group_id = %rec.group_id.to_hex(),
                 "displaced an existing RunningPen during reconcile; tearing down previous instance"
             );
-            teardown_running_pen(prev, false).await;
+            let prev_ep_ports = self.teardown_running_pen(prev, false).await;
+            for port in prev_ep_ports {
+                self.unregister_forbidden_port(port);
+            }
         }
         Ok(())
     }
@@ -540,7 +647,13 @@ impl DaemonInner {
         };
 
         // Stage 2 (ZERO locks): async registry fetch + cryptographic verification.
-        let fetched = match ops::fetch_pen_sync_network(&prepared).await {
+        let state_dir = self.config.state_dir.clone();
+        let fetched = match ops::fetch_pen_sync_network_with_owner_fallback(&prepared, || {
+            let kc = LocalFileKeychain::open_readonly(state_dir.join("keys"));
+            ops::load_owner_secret_key(&kc, group_id).ok()
+        })
+        .await
+        {
             Ok(res) => res,
             Err(err) => {
                 let removed_locally = {
@@ -595,12 +708,23 @@ impl DaemonInner {
                 .unwrap_or_default();
             let now_unix = ops::unix_now_secs();
             let resolved_shares = match (&state_opt, &updated_rec) {
-                (Some(st), Some(rec)) => ops::resolve_effective_pen_shares(st, rec, now_unix),
+                (Some(st), Some(rec)) => {
+                    let mut shares = ops::resolve_effective_pen_shares(st, rec, now_unix);
+                    merge_local_hosted_shares_for_self_dial(
+                        st,
+                        rec,
+                        &self.config.state_dir,
+                        now_unix,
+                        &mut shares,
+                    );
+                    shares
+                }
                 _ => Vec::new(),
             };
             (
                 outcome,
                 updated_rec,
+                state_opt,
                 authority_routes,
                 resolved_shares,
                 verified_revoked_or_frozen,
@@ -615,19 +739,25 @@ impl DaemonInner {
         group_id: GroupId,
         from_sync_task: bool,
     ) -> anyhow::Result<Option<SyncPenOutcome>> {
-        let (outcome, updated_rec, authority_routes, resolved_shares, verified_revoked_or_frozen) =
-            match self.sync_pen_lock_free(group_id, false).await? {
-                LockFreeSyncOutcome::PenRemovedLocally => {
-                    info!(
-                        group_id = %group_id.to_hex(),
-                        "pen was removed from local store during sync; tearing down pen proxy and endpoint"
-                    );
-                    self.teardown_pen(&group_id, true, from_sync_task).await;
-                    self.publish_snapshots().await;
-                    return Ok(None);
-                }
-                LockFreeSyncOutcome::Applied(res) => *res,
-            };
+        let (
+            outcome,
+            updated_rec,
+            state_opt,
+            authority_routes,
+            resolved_shares,
+            verified_revoked_or_frozen,
+        ) = match self.sync_pen_lock_free(group_id, false).await? {
+            LockFreeSyncOutcome::PenRemovedLocally => {
+                info!(
+                    group_id = %group_id.to_hex(),
+                    "pen was removed from local store during sync; tearing down pen proxy and endpoint"
+                );
+                self.teardown_pen(&group_id, true, from_sync_task).await;
+                self.publish_snapshots().await;
+                return Ok(None);
+            }
+            LockFreeSyncOutcome::Applied(res) => *res,
+        };
 
         if verified_revoked_or_frozen {
             warn!(
@@ -638,6 +768,9 @@ impl DaemonInner {
                 "verified Layer-0 revocation/freeze/pending-delete detected; tearing down pen proxy and endpoint"
             );
             self.teardown_pen(&group_id, true, from_sync_task).await;
+            if outcome.revoked {
+                clear_pen_acme_certs_on_disk(&self.config.state_dir, &group_id).await;
+            }
             self.publish_snapshots().await;
             return Ok(Some(outcome));
         }
@@ -666,6 +799,9 @@ impl DaemonInner {
                             rec.allowed_relay_urls.clone(),
                             authority_routes,
                         );
+                    running
+                        .routes_version
+                        .send_modify(|v| *v = v.wrapping_add(1));
                     if running.allowed_relays != rec.allowed_relay_urls
                         && !rec.allowed_relay_urls.is_empty()
                     {
@@ -682,6 +818,8 @@ impl DaemonInner {
             {
                 warn!(%err, group_id = %group_id.to_hex(), "failed syncing updated pen relays");
             }
+            self.reconcile_embedded_host_for_pen(&rec, state_opt, false, None)
+                .await;
             self.publish_snapshots().await;
         }
 
@@ -714,7 +852,7 @@ impl DaemonInner {
     ) {
         // Atomically advance the per-pen teardown generation fence while removing any active
         // RunningPen so a concurrent `start_pen_runtime` cannot commit after teardown begins.
-        // Never acquires `reconcile_lock` or `store_lock` (deadlock-free from revocation monitor).
+        // Never acquires `reconcile_lock`, `hosting_lock`, or `store_lock` (deadlock-free from revocation monitor).
         let removed = {
             let mut pens = self.active_pens.lock().await;
             {
@@ -727,27 +865,38 @@ impl DaemonInner {
             }
             pens.remove(group_id)
         };
-        if let Some(running) = removed {
-            teardown_running_pen(running, from_sync_task).await;
-        }
+        let ep_ports = if let Some(running) = removed {
+            self.teardown_running_pen(running, from_sync_task).await
+        } else {
+            Vec::new()
+        };
         if deactivate_endpoint {
             let _ = self.endpoint_mgr.deactivate_pen(group_id.as_bytes()).await;
         }
+        for port in ep_ports {
+            self.unregister_forbidden_port(port);
+        }
     }
-}
 
-async fn teardown_running_pen(running: RunningPen, from_sync_task: bool) {
-    running.cancel.cancel();
-    running
-        .routes
-        .write()
-        .expect("route table lock poisoned")
-        .clear();
-    if let Some(sse_task) = running.sse_task {
-        sse_task.abort();
+    async fn teardown_running_pen(&self, running: RunningPen, from_sync_task: bool) -> Vec<u16> {
+        running.cancel.cancel();
+        running
+            .routes
+            .write()
+            .expect("route table lock poisoned")
+            .clear();
+        if let Some(sse_task) = running.sse_task {
+            sse_task.abort();
+        }
+        if !from_sync_task {
+            running.sync_task.abort();
+        }
+        running.self_dial_slot.store(Arc::new(None));
+        if let Some(embedded_host) = running.embedded_host {
+            stop_embedded_host(embedded_host, &running.self_dial_slot, &running.endpoint).await;
+        }
+        running.proxy.shutdown().await;
+        self.unregister_forbidden_port(running.registered_proxy_port);
+        running.registered_endpoint_ports
     }
-    if !from_sync_task {
-        running.sync_task.abort();
-    }
-    running.proxy.shutdown().await;
 }

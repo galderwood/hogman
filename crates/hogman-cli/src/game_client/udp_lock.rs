@@ -1,6 +1,7 @@
 //! Local loopback UDP reply-address lock and bounded negative UID verification cache
 //! for [`super::GameClientTunnel`] (`#4322 #6`, `#4324`).
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
@@ -184,7 +185,7 @@ pub(super) async fn authorize_udp_sender_with_verifier<F, Fut>(
     src: SocketAddr,
     now: Instant,
     verifier: F,
-) -> std::result::Result<(), &'static str>
+) -> std::result::Result<(), Cow<'static, str>>
 where
     F: FnOnce(SocketAddr) -> Fut,
     Fut: std::future::Future<Output = std::result::Result<(), String>>,
@@ -192,14 +193,14 @@ where
     let check = reply_lock.write().await.check_sender(src, now);
     match check {
         UdpLockCheck::AcceptLocked => Ok(()),
-        UdpLockCheck::DropLocked { .. } => Err("non-locked sender"),
+        UdpLockCheck::DropLocked { .. } => Err(Cow::Borrowed("non-locked sender")),
         UdpLockCheck::RequiresUidVerification => {
             if neg_cache.is_negatively_cached(src, now) {
-                return Err("negatively cached unverified sender");
+                return Err(Cow::Borrowed("negatively cached unverified sender"));
             }
-            if verifier(src).await.is_err() {
+            if let Err(err) = verifier(src).await {
                 neg_cache.record_failure(src, now);
-                return Err("peer UID verification failed");
+                return Err(Cow::Owned(err));
             }
             neg_cache.clear(src);
             reply_lock.write().await.commit_verified_sender(src, now);

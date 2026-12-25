@@ -585,3 +585,251 @@ async fn put_and_get_host_shares_roundtrip_against_mock_registry() {
 
     registry.shutdown().await;
 }
+
+fn assert_clean_transport_error(msg: &str, group_id_hex: &str) {
+    assert!(
+        !msg.contains("/v2/pens/"),
+        "transport error must not leak URL path: {msg}"
+    );
+    assert!(
+        !msg.contains(group_id_hex),
+        "transport error must not leak 64-hex pen ID: {msg}"
+    );
+    assert!(
+        !msg.contains("since_seq="),
+        "transport error must not leak query string: {msg}"
+    );
+    assert!(
+        !msg.contains("error sending request for url ("),
+        "transport error must not leak raw reqwest boilerplate: {msg}"
+    );
+    assert!(
+        !msg.contains("registry HTTP transport error"),
+        "transport error must not add redundant wrapper prefix: {msg}"
+    );
+}
+
+#[tokio::test]
+async fn format_http_transport_error_dead_loopback_port_reports_connection_refused() {
+    use std::net::Ipv4Addr;
+
+    use hogman_dag::{Ed25519SecretKey, GroupId};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let sk = Ed25519SecretKey::generate().unwrap();
+    let gid = GroupId::generate().unwrap();
+    let gid_hex = gid.to_hex();
+    let client = RegistryClient::new(Url::parse(&format!("http://{addr}")).unwrap(), true).unwrap();
+
+    let err = client
+        .probe_pen_exists(&sk, &gid)
+        .await
+        .expect_err("dead loopback port must fail");
+    let msg = err.to_string();
+    assert_eq!(msg, format!("{addr}: connection refused"));
+    assert_clean_transport_error(&msg, &gid_hex);
+
+    // Unauthenticated PO Box routes must also format cleanly.
+    let door_err = client
+        .pobox_get_door_payload(&[0xab; 16])
+        .await
+        .expect_err("dead loopback door fetch must fail");
+    assert_eq!(door_err.to_string(), format!("{addr}: connection refused"));
+    assert!(!door_err.to_string().contains("/v2/pobox/"));
+}
+
+#[tokio::test]
+async fn format_http_transport_error_hanging_server_reports_timed_out() {
+    use std::net::Ipv4Addr;
+    use std::time::Duration;
+
+    use hogman_dag::GroupId;
+    use tokio::net::TcpListener;
+    use tokio_util::sync::CancellationToken;
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let cancel = CancellationToken::new();
+    let srv_cancel = cancel.clone();
+    let srv = tokio::spawn(async move {
+        if let Ok((_stream, _)) = listener.accept().await {
+            srv_cancel.cancelled().await;
+        }
+    });
+
+    let gid_hex = GroupId::generate().unwrap().to_hex();
+    let url = format!("http://{addr}/v2/pens/{gid_hex}/entries?since_seq=0&limit=200");
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_millis(150))
+        .build()
+        .unwrap();
+    let err = http
+        .get(&url)
+        .send()
+        .await
+        .expect_err("hanging server must time out");
+
+    let msg = format_http_transport_error(&err, None);
+    assert_eq!(msg, format!("{addr}: timed out"));
+    assert_clean_transport_error(&msg, &gid_hex);
+
+    cancel.cancel();
+    let _ = srv.await;
+}
+
+#[tokio::test]
+async fn format_http_transport_error_invalid_host_reports_dns_lookup_failed() {
+    use hogman_dag::{Ed25519SecretKey, GroupId};
+
+    let sk = Ed25519SecretKey::generate().unwrap();
+    let gid = GroupId::generate().unwrap();
+    let gid_hex = gid.to_hex();
+    let client = RegistryClient::new(
+        Url::parse("https://nonexistent-hogman-test-host.invalid").unwrap(),
+        false,
+    )
+    .unwrap();
+
+    let err = client
+        .probe_pen_exists(&sk, &gid)
+        .await
+        .expect_err("invalid .invalid hostname must fail DNS lookup");
+    let msg = err.to_string();
+    assert_eq!(
+        msg,
+        "nonexistent-hogman-test-host.invalid: DNS lookup failed"
+    );
+    assert_clean_transport_error(&msg, &gid_hex);
+}
+
+#[tokio::test]
+async fn format_http_transport_error_abrupt_mid_body_close_reports_clean_cause() {
+    use std::net::Ipv4Addr;
+
+    use hogman_dag::{Ed25519SecretKey, GroupId};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut req_buf = [0u8; 2048];
+            let _ = stream.read(&mut req_buf).await;
+            let _ = stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\n\r\npartial-body")
+                .await;
+            let _ = stream.flush().await;
+            drop(stream);
+        }
+    });
+
+    let sk = Ed25519SecretKey::generate().unwrap();
+    let gid = GroupId::generate().unwrap();
+    let gid_hex = gid.to_hex();
+    let client = RegistryClient::new(Url::parse(&format!("http://{addr}")).unwrap(), true).unwrap();
+
+    let err = client
+        .probe_pen_exists(&sk, &gid)
+        .await
+        .expect_err("truncated response body must fail");
+    let msg = err.to_string();
+    assert!(
+        msg == format!("{addr}: connection closed unexpectedly")
+            || msg == format!("{addr}: connection reset"),
+        "expected clean mid-body close message, got: {msg}"
+    );
+    assert_clean_transport_error(&msg, &gid_hex);
+    assert!(
+        !msg.contains("failed reading response body"),
+        "must not leak old read_bounded_response prefix: {msg}"
+    );
+
+    let _ = srv.await;
+}
+
+#[tokio::test]
+async fn format_http_transport_error_preserves_custom_redirect_and_tls_cert_causes() {
+    use std::net::Ipv4Addr;
+    use std::sync::Arc;
+
+    use hogman_dag::GroupId;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // 1. Custom redirect policy error message is preserved verbatim (without raw URL boilerplate).
+    let redir_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let redir_addr = redir_listener.local_addr().unwrap();
+    let redir_srv = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = redir_listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf).await;
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 302 Found\r\nLocation: https://evil.example/bin\r\nContent-Length: 0\r\n\r\n",
+                )
+                .await;
+        }
+    });
+    let gid_hex = GroupId::generate().unwrap().to_hex();
+    let redir_http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::custom(|attempt| {
+            attempt.error("refusing redirect to untrusted host 'evil.example'")
+        }))
+        .build()
+        .unwrap();
+    let redir_err = redir_http
+        .get(format!(
+            "http://{redir_addr}/v2/pens/{gid_hex}/entries?since_seq=0"
+        ))
+        .send()
+        .await
+        .expect_err("custom redirect rejection must fail");
+    let redir_msg = format_http_transport_error(&redir_err, None);
+    assert_eq!(
+        redir_msg,
+        format!("{redir_addr}: refusing redirect to untrusted host 'evil.example'")
+    );
+    assert_clean_transport_error(&redir_msg, &gid_hex);
+    let _ = redir_srv.await;
+
+    // 2. Untrusted self-signed TLS server -> "TLS certificate error" via io::Error -> rustls::Error.
+    hogman_net::ensure_crypto_provider();
+    let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()]).unwrap();
+    let cert_der = rustls_pki_types::CertificateDer::from(cert.cert.der().to_vec());
+    let key_der = rustls_pki_types::PrivateKeyDer::Pkcs8(
+        rustls_pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()),
+    );
+    let tls_cfg = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert_der], key_der)
+    .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls_cfg));
+    let tls_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let tls_addr = tls_listener.local_addr().unwrap();
+    let tls_srv = tokio::spawn(async move {
+        if let Ok((stream, _)) = tls_listener.accept().await {
+            let _ = acceptor.accept(stream).await;
+        }
+    });
+    let tls_http = reqwest::Client::builder().build().unwrap();
+    let tls_err = tls_http
+        .get(format!(
+            "https://{tls_addr}/v2/pens/{gid_hex}/entries?since_seq=0"
+        ))
+        .send()
+        .await
+        .expect_err("self-signed TLS cert must fail verification");
+    let tls_msg = format_http_transport_error(&tls_err, None);
+    assert_eq!(tls_msg, format!("{tls_addr}: TLS certificate error"));
+    assert_clean_transport_error(&tls_msg, &gid_hex);
+    let _ = tls_srv.await;
+}

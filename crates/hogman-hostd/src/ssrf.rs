@@ -6,7 +6,11 @@
 //! `HostdError`-typed wrappers, async DNS-validated TCP dialing, and ingress HTTP
 //! header sanitization.
 
+use std::collections::{HashSet, VecDeque};
+use std::ffi::OsString;
 use std::net::{IpAddr, SocketAddr};
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use hogman_dag::Ed25519PublicKey;
@@ -15,14 +19,384 @@ use serde::{Deserialize, Serialize};
 use tokio::net::TcpStream;
 
 pub use hogman_net::target_validation::{
-    UpstreamPolicy, is_blocked_metadata_hostname, is_private_lan_ip,
-    is_unconditionally_blocked_ip, unmap_ip,
+    UpstreamPolicy, is_blocked_metadata_hostname, is_private_lan_ip, is_unconditionally_blocked_ip,
+    unmap_ip,
 };
 
 use crate::{HostdError, Result};
 
 /// Default timeout when resolving and dialing an upstream TCP target.
 pub const DEFAULT_UPSTREAM_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum symlink hops followed when checking Unix socket targets against forbidden prefixes.
+const MAX_UNIX_PREFIX_SYMLINK_HOPS: usize = 16;
+
+/// Live dial-time SSRF and local-pivot guard shared between embedded/standalone hosting
+/// components and live daemon listeners.
+///
+/// Enforces:
+/// - Dynamic `forbidden_self_ports`: loopback TCP/UDP ports owned by local daemon listeners
+///   (e.g. `BlindConnectProxy`, daemon/TUI IPC, `hostd` endpoints) are rejected at dial time
+///   even if bound AFTER a share was registered.
+/// - `forbidden_unix_prefixes`: filesystem directory prefixes (e.g. daemon `<state_dir>`)
+///   that `UpstreamTarget::UnixSocket` targets must never resolve into (lexically,
+///   canonically, or through parent/leaf symlinks).
+/// - Loopback target pinning: non-loopback shares can never DNS-rebind to any loopback IP,
+///   and loopback shares can only dial their exact configured port.
+#[derive(Debug, Clone, Default)]
+pub struct DialGuard {
+    forbidden_self_ports: Arc<RwLock<HashSet<u16>>>,
+    forbidden_unix_prefixes: Arc<Vec<PathBuf>>,
+}
+
+impl DialGuard {
+    /// Creates an empty [`DialGuard`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a [`DialGuard`] backed by a caller-owned shared `forbidden_self_ports` set
+    /// so listener bind/unbind events take effect immediately on the next dial.
+    pub fn with_shared_ports(forbidden_self_ports: Arc<RwLock<HashSet<u16>>>) -> Self {
+        Self {
+            forbidden_self_ports,
+            forbidden_unix_prefixes: Arc::new(Vec::new()),
+        }
+    }
+
+    /// Configures filesystem directory prefixes forbidden for `UpstreamTarget::UnixSocket`
+    /// targets (e.g. the daemon state directory containing `daemon.sock`).
+    pub fn with_forbidden_unix_prefixes(mut self, prefixes: Vec<PathBuf>) -> Self {
+        let filtered: Vec<PathBuf> = prefixes
+            .into_iter()
+            .filter(|p| !p.as_os_str().is_empty())
+            .collect();
+        self.forbidden_unix_prefixes = Arc::new(filtered);
+        self
+    }
+
+    /// Returns a clone of the shared live `forbidden_self_ports` handle.
+    pub fn forbidden_ports_handle(&self) -> Arc<RwLock<HashSet<u16>>> {
+        Arc::clone(&self.forbidden_self_ports)
+    }
+
+    /// Returns the configured forbidden Unix socket directory prefixes.
+    pub fn forbidden_unix_prefixes(&self) -> &[PathBuf] {
+        &self.forbidden_unix_prefixes
+    }
+
+    /// Returns a sorted snapshot of currently forbidden loopback self-ports.
+    pub fn snapshot_forbidden_ports(&self) -> Vec<u16> {
+        let mut ports: Vec<u16> = match self.forbidden_self_ports.read() {
+            Ok(guard) => guard.iter().copied().collect(),
+            Err(poisoned) => poisoned.into_inner().iter().copied().collect(),
+        };
+        ports.sort_unstable();
+        ports
+    }
+
+    /// Dynamically adds a live local listener port to the forbidden loopback port set.
+    pub fn add_forbidden_port(&self, port: u16) {
+        if port == 0 {
+            return;
+        }
+        let mut guard = match self.forbidden_self_ports.write() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.insert(port);
+    }
+
+    /// Dynamically removes a closed local listener port from the forbidden loopback port set.
+    pub fn remove_forbidden_port(&self, port: u16) {
+        let mut guard = match self.forbidden_self_ports.write() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        guard.remove(&port);
+    }
+
+    /// Returns `true` if `port` is forbidden for loopback upstream dials.
+    ///
+    /// Fails closed (returns `true`) for port `0` or if the internal lock is poisoned.
+    pub fn is_forbidden_loopback_port(&self, port: u16) -> bool {
+        if port == 0 {
+            return true;
+        }
+        match self.forbidden_self_ports.read() {
+            Ok(guard) => guard.contains(&port),
+            Err(_) => true,
+        }
+    }
+
+    /// Rejects any `UpstreamTarget::UnixSocket` path that equals or falls inside any
+    /// configured `forbidden_unix_prefixes` (checked lexically, canonically, and across
+    /// existing or dangling parent/leaf symlinks).
+    pub fn check_unix_socket_path(&self, path: &Path) -> Result<()> {
+        if self.forbidden_unix_prefixes.is_empty() {
+            return Ok(());
+        }
+        if path.as_os_str().is_empty() {
+            return Err(HostdError::Ssrf(
+                "Unix socket upstream path must not be empty".to_owned(),
+            ));
+        }
+
+        let path_candidates = expand_path_candidates(path)?;
+        for prefix in self.forbidden_unix_prefixes.iter() {
+            if prefix.as_os_str().is_empty() {
+                continue;
+            }
+            let prefix_candidates = expand_path_candidates(prefix)?;
+            for cand in &path_candidates {
+                for pfx in &prefix_candidates {
+                    if !pfx.as_os_str().is_empty() && cand.starts_with(pfx) {
+                        return Err(HostdError::Ssrf(format!(
+                            "Unix socket upstream path '{}' is inside forbidden local state prefix '{}'",
+                            path.display(),
+                            prefix.display()
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates a single-resolve list of `SocketAddr`s against `policy` and this
+    /// [`DialGuard`], enforcing loopback target pinning and live `forbidden_self_ports`.
+    ///
+    /// - `expected_loopback_port == None`: the share was NOT configured as a loopback
+    ///   target, so ANY resolved loopback address is rejected with [`HostdError::Ssrf`].
+    /// - `expected_loopback_port == Some(port)`: the share was explicitly configured as
+    ///   a loopback target on `port`; any resolved loopback address must match `port`
+    ///   and must not appear in `forbidden_self_ports`.
+    pub fn validate_dial_addrs(
+        &self,
+        host: &str,
+        addrs: Vec<SocketAddr>,
+        policy: &UpstreamPolicy,
+        expected_loopback_port: Option<u16>,
+    ) -> Result<Vec<SocketAddr>> {
+        let validated = validate_resolved_addrs(host, addrs, policy)?;
+        for addr in &validated {
+            let canonical_ip = unmap_ip(addr.ip());
+            if canonical_ip.is_loopback() {
+                match expected_loopback_port {
+                    None => {
+                        return Err(HostdError::Ssrf(format!(
+                            "upstream host '{host}' is not configured as loopback but resolved to loopback address {addr}"
+                        )));
+                    }
+                    Some(expected_port) => {
+                        if addr.port() != expected_port {
+                            return Err(HostdError::Ssrf(format!(
+                                "upstream loopback address {addr} port {} does not match configured port {expected_port}",
+                                addr.port()
+                            )));
+                        }
+                        if self.is_forbidden_loopback_port(addr.port()) {
+                            return Err(HostdError::Ssrf(format!(
+                                "upstream loopback port {} is a forbidden local daemon/proxy port",
+                                addr.port()
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(validated)
+    }
+}
+
+/// Returns `true` iff unbracketed lowercase trimmed `host` is `"localhost"` or parses as
+/// an [`IpAddr`] whose unmapped canonical IP is loopback (`127.0.0.0/8` or `::1`).
+pub fn is_configured_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if unbracketed.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    unbracketed
+        .parse::<IpAddr>()
+        .map(|ip| unmap_ip(ip).is_loopback())
+        .unwrap_or(false)
+}
+
+fn lexical_normalize_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() && !out.has_root() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            Component::Normal(seg) => out.push(seg),
+        }
+    }
+    out
+}
+
+enum OwnedPathComponent {
+    Prefix(OsString),
+    RootDir,
+    ParentDir,
+    Normal(OsString),
+}
+
+fn owned_path_components(path: &Path) -> Vec<OwnedPathComponent> {
+    let mut comps = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => comps.push(OwnedPathComponent::Prefix(p.as_os_str().into())),
+            Component::RootDir => comps.push(OwnedPathComponent::RootDir),
+            Component::CurDir => {}
+            Component::ParentDir => comps.push(OwnedPathComponent::ParentDir),
+            Component::Normal(seg) => comps.push(OwnedPathComponent::Normal(seg.into())),
+        }
+    }
+    comps
+}
+
+/// Expands `raw` into lexical and symlink-resolved candidate paths (handling both real and
+/// dangling symlinks, `..` traversal across existing or nonexistent components, and OS
+/// compat symlinks such as `/tmp -> /private/tmp`).
+///
+/// Fails closed with [`HostdError::Ssrf`] if symlink resolution exceeds
+/// [`MAX_UNIX_PREFIX_SYMLINK_HOPS`], encounters a symlink cycle, or hits unreadable
+/// symlink metadata.
+fn expand_path_candidates(raw: &Path) -> Result<Vec<PathBuf>> {
+    const MAX_COMPONENT_STEPS: usize = 4096;
+
+    let abs = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(raw)
+    } else {
+        raw.to_path_buf()
+    };
+
+    let mut out = Vec::new();
+    let push_unique = |list: &mut Vec<PathBuf>, p: PathBuf| {
+        if !p.as_os_str().is_empty() && !list.contains(&p) {
+            list.push(p);
+        }
+    };
+
+    push_unique(&mut out, lexical_normalize_path(&abs));
+
+    // Walk path components left-to-right expanding every existing symlink (including
+    // dangling leaf/parent symlinks) and normalizing `..` on every step so both:
+    // - real symlink dir + `..` (kernel semantics), and
+    // - dangling symlink targeting `../nonexistent/../<forbidden>/daemon.sock`
+    // canonicalize cleanly against forbidden prefixes.
+    let mut queue: VecDeque<OwnedPathComponent> = owned_path_components(&abs).into();
+    let mut resolved = PathBuf::new();
+    let mut symlink_hops: usize = 0;
+    let mut steps: usize = 0;
+
+    while let Some(comp) = queue.pop_front() {
+        steps += 1;
+        if steps > MAX_COMPONENT_STEPS {
+            return Err(HostdError::Ssrf(format!(
+                "Unix socket path '{}' exceeded maximum path resolution steps",
+                raw.display()
+            )));
+        }
+
+        match comp {
+            OwnedPathComponent::Prefix(p) => resolved.push(p),
+            OwnedPathComponent::RootDir => resolved.push(Path::new("/")),
+            OwnedPathComponent::ParentDir => {
+                if !resolved.pop() && !resolved.has_root() {
+                    resolved.push("..");
+                }
+            }
+            OwnedPathComponent::Normal(seg) => {
+                resolved.push(&seg);
+                match std::fs::symlink_metadata(&resolved) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        symlink_hops += 1;
+                        if symlink_hops > MAX_UNIX_PREFIX_SYMLINK_HOPS {
+                            return Err(HostdError::Ssrf(format!(
+                                "Unix socket path '{}' exceeded maximum symlink depth ({MAX_UNIX_PREFIX_SYMLINK_HOPS})",
+                                raw.display()
+                            )));
+                        }
+                        let target = std::fs::read_link(&resolved).map_err(|err| {
+                            HostdError::Ssrf(format!(
+                                "failed to read symlink '{}' while validating Unix socket path '{}': {err}",
+                                resolved.display(),
+                                raw.display()
+                            ))
+                        })?;
+                        // Record the intermediate symlink path itself (and the remaining tail)
+                        // so a symlink planted inside a forbidden prefix pointing outside is
+                        // still caught.
+                        let mut via_link = resolved.clone();
+                        for rem in &queue {
+                            match rem {
+                                OwnedPathComponent::Prefix(p) => via_link.push(p),
+                                OwnedPathComponent::RootDir => via_link.push(Path::new("/")),
+                                OwnedPathComponent::ParentDir => via_link.push(".."),
+                                OwnedPathComponent::Normal(s) => via_link.push(s),
+                            }
+                        }
+                        push_unique(&mut out, lexical_normalize_path(&via_link));
+
+                        if target.is_absolute() {
+                            resolved.clear();
+                        } else {
+                            resolved.pop();
+                        }
+                        for target_comp in owned_path_components(&target).into_iter().rev() {
+                            queue.push_front(target_comp);
+                        }
+
+                        // Record the normalized post-hop candidate as well.
+                        let mut post_hop = resolved.clone();
+                        for rem in &queue {
+                            match rem {
+                                OwnedPathComponent::Prefix(p) => post_hop.push(p),
+                                OwnedPathComponent::RootDir => post_hop.push(Path::new("/")),
+                                OwnedPathComponent::ParentDir => post_hop.push(".."),
+                                OwnedPathComponent::Normal(s) => post_hop.push(s),
+                            }
+                        }
+                        push_unique(&mut out, lexical_normalize_path(&post_hop));
+                    }
+                    Ok(_) => {}
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                        ) => {}
+                    Err(err) => {
+                        return Err(HostdError::Ssrf(format!(
+                            "failed to inspect path component '{}' for Unix socket '{}': {err}",
+                            resolved.display(),
+                            raw.display()
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
+    let final_norm = lexical_normalize_path(&resolved);
+    push_unique(&mut out, final_norm);
+    if let Ok(canon) = std::fs::canonicalize(&resolved) {
+        push_unique(&mut out, canon);
+    }
+    Ok(out)
+}
 
 /// Scope of an authenticated share request used when injecting identity headers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -46,14 +420,18 @@ pub struct IdentityHeaderConfig {
 /// Validates a target hostname string before DNS resolution, rejecting cloud
 /// metadata hostnames and malformed values unconditionally.
 pub fn validate_upstream_hostname(host: &str) -> Result<()> {
-    Ok(hogman_net::target_validation::validate_upstream_hostname(host)?)
+    Ok(hogman_net::target_validation::validate_upstream_hostname(
+        host,
+    )?)
 }
 
 /// Validates a resolved `IpAddr` against [`UpstreamPolicy`] immediately before dialing.
 ///
 /// Returns the unmapped canonical `IpAddr` if allowed, or [`HostdError::Ssrf`] if denied.
 pub fn validate_upstream_ip(ip: IpAddr, policy: &UpstreamPolicy) -> Result<IpAddr> {
-    Ok(hogman_net::target_validation::validate_upstream_ip(ip, policy)?)
+    Ok(hogman_net::target_validation::validate_upstream_ip(
+        ip, policy,
+    )?)
 }
 
 /// Validates every resolved socket address from DNS (or literal parse) against
@@ -64,17 +442,21 @@ pub fn validate_resolved_addrs(
     addrs: impl IntoIterator<Item = SocketAddr>,
     policy: &UpstreamPolicy,
 ) -> Result<Vec<SocketAddr>> {
-    Ok(hogman_net::target_validation::validate_resolved_addrs(host, addrs, policy)?)
+    Ok(hogman_net::target_validation::validate_resolved_addrs(
+        host, addrs, policy,
+    )?)
 }
 
-/// Resolves `host:port`, validates EVERY resolved IP against [`UpstreamPolicy`]
-/// after DNS resolution, and dials the validated `SocketAddr` directly (never
-/// re-resolving by hostname).
-pub async fn resolve_and_dial_tcp(
+/// Resolves `host:port` **once**, validates EVERY resolved IP against [`UpstreamPolicy`]
+/// and `dial_guard` (enforcing loopback target pinning and live `forbidden_self_ports`),
+/// and dials the validated `SocketAddr` directly (never re-resolving by hostname).
+pub async fn resolve_and_dial_tcp_with_guard(
     host: &str,
     port: u16,
     policy: &UpstreamPolicy,
     timeout: Duration,
+    dial_guard: &DialGuard,
+    allow_loopback_target: bool,
 ) -> Result<(TcpStream, SocketAddr)> {
     validate_upstream_hostname(host)?;
     if port == 0 {
@@ -101,7 +483,9 @@ pub async fn resolve_and_dial_tcp(
         iter.collect()
     };
 
-    let validated = validate_resolved_addrs(host, resolved, policy)?;
+    let expected_loopback_port = allow_loopback_target.then_some(port);
+    let validated =
+        dial_guard.validate_dial_addrs(host, resolved, policy, expected_loopback_port)?;
 
     let mut last_err: Option<String> = None;
     for sock_addr in validated {
@@ -119,6 +503,26 @@ pub async fn resolve_and_dial_tcp(
         "failed to connect to validated upstream '{host}:{port}': {}",
         last_err.unwrap_or_else(|| "no reachable address".to_owned())
     )))
+}
+
+/// Resolves `host:port`, validates EVERY resolved IP against [`UpstreamPolicy`]
+/// after DNS resolution, and dials the validated `SocketAddr` directly (never
+/// re-resolving by hostname).
+pub async fn resolve_and_dial_tcp(
+    host: &str,
+    port: u16,
+    policy: &UpstreamPolicy,
+    timeout: Duration,
+) -> Result<(TcpStream, SocketAddr)> {
+    resolve_and_dial_tcp_with_guard(
+        host,
+        port,
+        policy,
+        timeout,
+        &DialGuard::default(),
+        is_configured_loopback_host(host),
+    )
+    .await
 }
 
 /// Returns `true` if a header name belongs to the reserved `X-Hogman-*` / `X_Hogman_*`
@@ -405,5 +809,224 @@ mod tests {
             "Connection header must drop untrusted proxy-auth tokens"
         );
         assert_eq!(headers.get("x-app-safe").unwrap(), "preserved");
+    }
+
+    #[test]
+    fn is_configured_loopback_host_classifies_loopback_and_non_loopback() {
+        assert!(is_configured_loopback_host("localhost"));
+        assert!(is_configured_loopback_host("LOCALHOST"));
+        assert!(is_configured_loopback_host("  LocalHost "));
+        assert!(is_configured_loopback_host("127.0.0.1"));
+        assert!(is_configured_loopback_host("127.0.0.42"));
+        assert!(is_configured_loopback_host("::1"));
+        assert!(is_configured_loopback_host("[::1]"));
+        assert!(is_configured_loopback_host("::ffff:127.0.0.1"));
+        assert!(is_configured_loopback_host("[::ffff:127.0.0.1]"));
+
+        assert!(!is_configured_loopback_host("192.168.1.10"));
+        assert!(!is_configured_loopback_host("10.0.0.5"));
+        assert!(!is_configured_loopback_host("service.internal"));
+        assert!(!is_configured_loopback_host("sub.localhost"));
+        assert!(!is_configured_loopback_host("0.0.0.0"));
+    }
+
+    #[test]
+    fn dial_guard_blocks_non_loopback_dns_rebinding_and_enforces_dynamic_ports() {
+        let shared_ports = Arc::new(RwLock::new(HashSet::new()));
+        let guard = DialGuard::with_shared_ports(Arc::clone(&shared_ports));
+        let lan_policy = UpstreamPolicy {
+            allow_lan_upstreams: true,
+            allow_public_upstreams: false,
+        };
+
+        // Non-loopback share (expected_loopback_port = None) resolving to loopback MUST fail closed.
+        for loopback_addr in [
+            "127.0.0.1:8080".parse::<SocketAddr>().unwrap(),
+            "[::1]:8080".parse::<SocketAddr>().unwrap(),
+            "[::ffff:127.0.0.1]:8080".parse::<SocketAddr>().unwrap(),
+        ] {
+            assert!(
+                matches!(
+                    guard.validate_dial_addrs("rebind.lan", vec![loopback_addr], &lan_policy, None),
+                    Err(HostdError::Ssrf(_))
+                ),
+                "non-loopback share must reject DNS rebinding to {loopback_addr}"
+            );
+        }
+
+        // Dual-answer DNS containing both a LAN IP and a loopback IP must fail closed.
+        assert!(matches!(
+            guard.validate_dial_addrs(
+                "dual.lan",
+                vec![
+                    "192.168.1.20:8080".parse().unwrap(),
+                    "127.0.0.1:8080".parse().unwrap(),
+                ],
+                &lan_policy,
+                None,
+            ),
+            Err(HostdError::Ssrf(_))
+        ));
+
+        // Loopback share pinned to port 8080 succeeds when 8080 is not forbidden.
+        let addr_8080: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let ok = guard
+            .validate_dial_addrs("127.0.0.1", vec![addr_8080], &lan_policy, Some(8080))
+            .expect("allowed loopback target must pass");
+        assert_eq!(ok, vec![addr_8080]);
+
+        // Mismatched loopback port is rejected.
+        assert!(matches!(
+            guard.validate_dial_addrs("127.0.0.1", vec![addr_8080], &lan_policy, Some(9090)),
+            Err(HostdError::Ssrf(_))
+        ));
+
+        // Dynamically adding 8080 to forbidden_self_ports rejects immediately.
+        guard.add_forbidden_port(8080);
+        assert!(guard.is_forbidden_loopback_port(8080));
+        assert!(matches!(
+            guard.validate_dial_addrs("127.0.0.1", vec![addr_8080], &lan_policy, Some(8080)),
+            Err(HostdError::Ssrf(_))
+        ));
+        assert!(matches!(
+            guard.validate_dial_addrs(
+                "::ffff:127.0.0.1",
+                vec!["[::ffff:127.0.0.1]:8080".parse().unwrap()],
+                &lan_policy,
+                Some(8080),
+            ),
+            Err(HostdError::Ssrf(_))
+        ));
+
+        // Removing 8080 restores dialing cleanly.
+        guard.remove_forbidden_port(8080);
+        assert!(!guard.is_forbidden_loopback_port(8080));
+        assert!(
+            guard
+                .validate_dial_addrs("127.0.0.1", vec![addr_8080], &lan_policy, Some(8080))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn dial_guard_blocks_forbidden_unix_prefixes_including_symlinks() {
+        let base =
+            std::env::temp_dir().join(format!("hogman-dialguard-unix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let state_dir = base.join("state");
+        let sibling_dir = base.join("state-other");
+        let app_dir = base.join("app");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&sibling_dir).unwrap();
+        std::fs::create_dir_all(&app_dir).unwrap();
+
+        let guard = DialGuard::new().with_forbidden_unix_prefixes(vec![state_dir.clone()]);
+
+        // Exact prefix and child paths inside state_dir are rejected.
+        assert!(matches!(
+            guard.check_unix_socket_path(&state_dir),
+            Err(HostdError::Ssrf(_))
+        ));
+        assert!(matches!(
+            guard.check_unix_socket_path(&state_dir.join("daemon.sock")),
+            Err(HostdError::Ssrf(_))
+        ));
+        assert!(matches!(
+            guard.check_unix_socket_path(&state_dir.join("nested/sub.sock")),
+            Err(HostdError::Ssrf(_))
+        ));
+
+        // Lexical `..` traversal into state_dir is rejected.
+        assert!(matches!(
+            guard.check_unix_socket_path(&app_dir.join("../state/daemon.sock")),
+            Err(HostdError::Ssrf(_))
+        ));
+
+        // Sibling directory sharing a string prefix (state-other) and unrelated app_dir pass.
+        assert!(
+            guard
+                .check_unix_socket_path(&sibling_dir.join("app.sock"))
+                .is_ok()
+        );
+        assert!(
+            guard
+                .check_unix_socket_path(&app_dir.join("app.sock"))
+                .is_ok()
+        );
+
+        #[cfg(unix)]
+        {
+            // Parent symlink pointing into state_dir is rejected.
+            let link_parent = base.join("link-to-state");
+            std::os::unix::fs::symlink(&state_dir, &link_parent).unwrap();
+            assert!(matches!(
+                guard.check_unix_socket_path(&link_parent.join("daemon.sock")),
+                Err(HostdError::Ssrf(_))
+            ));
+
+            // Leaf dangling symlink pointing into state_dir/daemon.sock is rejected.
+            let leaf_link = app_dir.join("sneaky.sock");
+            std::os::unix::fs::symlink(state_dir.join("daemon.sock"), &leaf_link).unwrap();
+            assert!(matches!(
+                guard.check_unix_socket_path(&leaf_link),
+                Err(HostdError::Ssrf(_))
+            ));
+
+            // Dangling parent symlink pointing to a non-existent subdir inside state_dir is rejected.
+            let dangling_parent = base.join("dangling-parent");
+            std::os::unix::fs::symlink(state_dir.join("future-sub"), &dangling_parent).unwrap();
+            assert!(matches!(
+                guard.check_unix_socket_path(&dangling_parent.join("daemon.sock")),
+                Err(HostdError::Ssrf(_))
+            ));
+
+            // Dangling symlink with `..` targeting inside a canonical forbidden prefix is rejected.
+            let canon_state = std::fs::canonicalize(&state_dir).unwrap();
+            let canon_guard = DialGuard::new().with_forbidden_unix_prefixes(vec![canon_state]);
+            let dotdot_link = app_dir.join("dotdot-sneaky.sock");
+            std::os::unix::fs::symlink("../nonexistent/../state/daemon.sock", &dotdot_link)
+                .unwrap();
+            assert!(matches!(
+                canon_guard.check_unix_socket_path(&dotdot_link),
+                Err(HostdError::Ssrf(_))
+            ));
+
+            // Real symlink into state_dir/sub combined with `../daemon.sock` is also rejected.
+            let state_sub = state_dir.join("sub");
+            std::fs::create_dir_all(&state_sub).unwrap();
+            let real_sub_link = app_dir.join("sub-link");
+            std::os::unix::fs::symlink(&state_sub, &real_sub_link).unwrap();
+            let escape_link = app_dir.join("escape.sock");
+            std::os::unix::fs::symlink("sub-link/../daemon.sock", &escape_link).unwrap();
+            assert!(matches!(
+                canon_guard.check_unix_socket_path(&escape_link),
+                Err(HostdError::Ssrf(_))
+            ));
+
+            // Dangling symlink chain exceeding MAX_UNIX_PREFIX_SYMLINK_HOPS (16) fails closed.
+            let chain_dir = base.join("chain");
+            std::fs::create_dir_all(&chain_dir).unwrap();
+            for i in 0..=18 {
+                let link_path = chain_dir.join(format!("hop-{i}"));
+                let next_target = chain_dir.join(format!("hop-{}", i + 1));
+                std::os::unix::fs::symlink(&next_target, &link_path).unwrap();
+            }
+            assert!(matches!(
+                canon_guard.check_unix_socket_path(&chain_dir.join("hop-0")),
+                Err(HostdError::Ssrf(_))
+            ));
+
+            // Symlink cycle fails closed with HostdError::Ssrf.
+            let cyc_a = chain_dir.join("cycle-a");
+            let cyc_b = chain_dir.join("cycle-b");
+            std::os::unix::fs::symlink(&cyc_b, &cyc_a).unwrap();
+            std::os::unix::fs::symlink(&cyc_a, &cyc_b).unwrap();
+            assert!(matches!(
+                canon_guard.check_unix_socket_path(&cyc_a),
+                Err(HostdError::Ssrf(_))
+            ));
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

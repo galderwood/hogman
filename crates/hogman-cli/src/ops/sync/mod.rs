@@ -4,6 +4,8 @@
 mod apply;
 mod fetch;
 mod owner_ek;
+#[cfg(test)]
+mod tests;
 
 use std::fmt;
 use std::path::PathBuf;
@@ -26,8 +28,6 @@ use crate::state::{
 use apply::apply_pen_sync_result_with_hostd_init;
 use owner_ek::maybe_upgrade_legacy_owner_ek;
 
-pub use apply::apply_pen_sync_result;
-pub use fetch::fetch_pen_sync_network;
 pub use super::sync_reconstruct::{
     NEWER_FORMAT_UPGRADE_MSG, decrypt_latest_directory, is_canonical_cbor_error,
     load_or_unwrap_verified_pen_gmk, map_canonical_cbor_upgrade_error,
@@ -37,6 +37,8 @@ use super::{
     load_device_hybrid_kem, load_master_seed_readonly, load_owner_secret_key, load_pen_gmk,
     resolve_pen,
 };
+pub use apply::apply_pen_sync_result;
+pub use fetch::fetch_pen_sync_network_with_owner_fallback;
 
 /// Newly enrolled active device discovered under this device's own member handle during sync
 /// (`#4665` §2 stolen-device visibility notice).
@@ -120,7 +122,6 @@ pub struct PreparedPenSync {
     pub proxy_url: Option<Url>,
     pub allow_insecure_http: bool,
     pub sk_transport: Ed25519SecretKey,
-    pub owner_sk_opt: Option<Ed25519SecretKey>,
     pub kem_kp: Option<HybridKemKeyPair>,
     pub has_local_gmk: bool,
 }
@@ -134,7 +135,6 @@ impl fmt::Debug for PreparedPenSync {
             .field("target_registry", &self.target_registry)
             .field("proxy_url", &proxy)
             .field("allow_insecure_http", &self.allow_insecure_http)
-            .field("has_owner_sk", &self.owner_sk_opt.is_some())
             .field("has_kem_kp", &self.kem_kp.is_some())
             .field("has_local_gmk", &self.has_local_gmk)
             .finish_non_exhaustive()
@@ -234,7 +234,6 @@ pub fn prepare_pen_sync(
             rec.device_pubkey.to_hex()
         );
     }
-    let owner_sk_opt = load_owner_secret_key(keychain, rec.group_id).ok();
     let kem_kp = load_device_hybrid_kem(keychain, rec.group_id).ok();
     let has_local_gmk = load_pen_gmk(keychain, rec.group_id)?.is_some();
     let proxy_url = crate::config::load_configured_proxy(store.root_dir(), allow_insecure_http)?;
@@ -245,7 +244,6 @@ pub fn prepare_pen_sync(
         proxy_url,
         allow_insecure_http,
         sk_transport,
-        owner_sk_opt,
         kem_kp,
         has_local_gmk,
     })
@@ -269,7 +267,12 @@ pub async fn sync_pen_once_with_hostd_init(
         registry_override,
         allow_insecure_http,
     )?;
-    let fetched = Box::pin(fetch_pen_sync_network(&prepared)).await?;
+    let group_id = prepared.rec.group_id;
+    let fetched = Box::pin(fetch_pen_sync_network_with_owner_fallback(
+        &prepared,
+        || load_owner_secret_key(keychain, group_id).ok(),
+    ))
+    .await?;
     let (mut outcome, state_opt, auto_init) = apply_pen_sync_result_with_hostd_init(
         store,
         keychain,

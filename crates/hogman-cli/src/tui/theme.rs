@@ -136,7 +136,19 @@ impl Theme {
         }
     }
 
-    /// Warning/pending status style.
+    /// Bold positive badge style (`OK  ` gutter badge).
+    pub const fn badge_ok(self) -> Style {
+        if self.color_enabled {
+            Style::new()
+                .fg(self.ok)
+                .bg(self.bg)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::new().add_modifier(Modifier::BOLD)
+        }
+    }
+
+    /// Warning/pending badge & header style (bold).
     pub const fn warn(self) -> Style {
         if self.color_enabled {
             Style::new()
@@ -148,7 +160,16 @@ impl Theme {
         }
     }
 
-    /// Error/revoked/quarantined status style.
+    /// Normal-weight warning body text style (no `BOLD`).
+    pub const fn warn_text(self) -> Style {
+        if self.color_enabled {
+            Style::new().fg(self.warn).bg(self.bg)
+        } else {
+            Style::new()
+        }
+    }
+
+    /// Error/revoked/quarantined badge & header style (bold; reversed in `NO_COLOR`).
     pub const fn err(self) -> Style {
         if self.color_enabled {
             Style::new()
@@ -159,6 +180,15 @@ impl Theme {
             Style::new()
                 .add_modifier(Modifier::BOLD)
                 .add_modifier(Modifier::REVERSED)
+        }
+    }
+
+    /// Normal-weight error body text style (no `BOLD`, no `REVERSED`).
+    pub const fn err_text(self) -> Style {
+        if self.color_enabled {
+            Style::new().fg(self.err).bg(self.bg)
+        } else {
+            Style::new().add_modifier(Modifier::UNDERLINED)
         }
     }
 
@@ -178,5 +208,85 @@ impl Theme {
         } else {
             Style::new().add_modifier(Modifier::BOLD)
         }
+    }
+
+    /// Selected row style inside an unfocused/inactive pane.
+    pub const fn selected_inactive(&self) -> Style {
+        if !self.color_enabled {
+            Style::new()
+                .fg(Color::Reset)
+                .bg(Color::Reset)
+                .add_modifier(Modifier::UNDERLINED)
+        } else {
+            Style::new().fg(self.fg_bright).bg(self.banner_bg)
+        }
+    }
+
+    /// Applies the inactive-panel selection background (amber mode) or underline (`NO_COLOR`)
+    /// onto `base` while preserving its semantic foreground color and modifiers.
+    pub const fn on_selected_inactive(self, base: Style) -> Style {
+        if self.color_enabled {
+            base.bg(self.banner_bg)
+        } else {
+            base.add_modifier(Modifier::UNDERLINED)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selected_inactive_styles_amber_and_monochrome() {
+        let amber = Theme::amber();
+        let amber_style = amber.selected_inactive();
+        assert_eq!(amber_style.fg, Some(amber.fg_bright));
+        assert_eq!(amber_style.bg, Some(amber.banner_bg));
+        assert_eq!(amber_style.add_modifier, Modifier::empty());
+
+        let mono = Theme::monochrome();
+        let mono_style = mono.selected_inactive();
+        assert_eq!(mono_style.fg, Some(Color::Reset));
+        assert_eq!(mono_style.bg, Some(Color::Reset));
+        assert!(mono_style.add_modifier.contains(Modifier::UNDERLINED));
+        assert!(!matches!(mono_style.fg, Some(Color::Rgb(..))));
+        assert!(!matches!(mono_style.bg, Some(Color::Rgb(..))));
+    }
+
+    #[test]
+    fn body_and_inactive_overlay_styles_respect_weight_and_no_color() {
+        let amber = Theme::amber();
+        assert_eq!(amber.warn_text().fg, Some(amber.warn));
+        assert!(!amber.warn_text().add_modifier.contains(Modifier::BOLD));
+        assert_eq!(amber.err_text().fg, Some(amber.err));
+        assert!(!amber.err_text().add_modifier.contains(Modifier::BOLD));
+        assert!(!amber.err_text().add_modifier.contains(Modifier::REVERSED));
+        assert!(amber.badge_ok().add_modifier.contains(Modifier::BOLD));
+        assert_eq!(amber.badge_ok().fg, Some(amber.ok));
+
+        let overlaid = amber.on_selected_inactive(amber.ok());
+        assert_eq!(overlaid.fg, Some(amber.ok));
+        assert_eq!(overlaid.bg, Some(amber.banner_bg));
+
+        let mono = Theme::monochrome();
+        for st in [
+            mono.warn_text(),
+            mono.err_text(),
+            mono.badge_ok(),
+            mono.on_selected_inactive(mono.warn()),
+        ] {
+            assert!(!matches!(st.fg, Some(Color::Rgb(..))));
+            assert!(!matches!(st.bg, Some(Color::Rgb(..))));
+        }
+        assert!(!mono.warn_text().add_modifier.contains(Modifier::BOLD));
+        assert!(!mono.err_text().add_modifier.contains(Modifier::BOLD));
+        assert!(!mono.err_text().add_modifier.contains(Modifier::REVERSED));
+        assert!(mono.badge_ok().add_modifier.contains(Modifier::BOLD));
+        assert!(
+            mono.on_selected_inactive(mono.dim())
+                .add_modifier
+                .contains(Modifier::UNDERLINED)
+        );
     }
 }

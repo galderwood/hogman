@@ -29,6 +29,7 @@ dashmap.workspace = true
 data-encoding.workspace = true
 hex.workspace = true
 hogman-dag.workspace = true
+hogman-hostd = { path = "../hogman-hostd" }
 hogman-net = { workspace = true, features = ["portmapper"] }
 http.workspace = true
 http-body-util.workspace = true
@@ -56,8 +57,10 @@ zeroize.workspace = true
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+hogman-darwin-proc.workspace = true
+
 [dev-dependencies]
 futures-util.workspace = true
 hogman-acme.workspace = true
-hogman-hostd = { path = "../hogman-hostd" }
 rcgen.workspace = true

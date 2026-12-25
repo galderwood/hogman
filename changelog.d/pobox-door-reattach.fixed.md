@@ -1,0 +1,1 @@
+- `cli/vt100`: added on-demand `hgd1.` door key reconstruction and live poller re-attach for persisted/shell-opened PO Box doors in `hogman vt100` (keeping `pobox_doors.json` secret-free) and added `hogman open --show` to display an existing open door's key without closing or replacing it.

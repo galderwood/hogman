@@ -1,6 +1,8 @@
 //! Shared HTTP authority normalization, 7-line `hogman-registry-auth-v2` signing transcript,
 //! bounded response streaming, and fail-closed error sanitization helpers.
 
+use std::error::Error as StdError;
+use std::io;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
@@ -132,9 +134,182 @@ pub(super) fn ensure_success_status(status: StatusCode, body: &[u8]) -> Result<(
     })
 }
 
+/// Maximum number of `Error::source()` hops inspected when classifying a `reqwest::Error`.
+const MAX_ERROR_SOURCE_HOPS: usize = 16;
+
+fn classify_io_message_fallback(lower: &str) -> Option<&'static str> {
+    if lower.contains("failed to lookup address")
+        || lower.contains("nodename nor servname")
+        || lower.contains("name or service not known")
+        || lower.contains("no such host")
+        || lower.contains("dns error")
+    {
+        return Some("DNS lookup failed");
+    }
+    if lower.contains("tls")
+        || lower.contains("ssl")
+        || lower.contains("certificate")
+        || lower.contains("handshake")
+    {
+        return Some("TLS error");
+    }
+    if lower.contains("network is unreachable")
+        || lower.contains("no route to host")
+        || lower.contains("host is unreachable")
+    {
+        return Some("offline / network unreachable");
+    }
+    if lower.contains("connection refused") {
+        return Some("connection refused");
+    }
+    if lower.contains("timed out") {
+        return Some("timed out");
+    }
+    None
+}
+
+fn format_host_and_cause(host: Option<&str>, cause: &str) -> String {
+    match host {
+        Some(h) => redact_invite_tokens(&format!("{h}: {cause}")),
+        None => redact_invite_tokens(cause),
+    }
+}
+
+/// Formats a [`reqwest::Error`] into a concise, human-readable `{host}: {cause}` string without
+/// leaking URL paths, 64-hex pen IDs, query parameters, userinfo, or raw `reqwest` boilerplate.
+pub fn format_http_transport_error(err: &reqwest::Error, fallback_host: Option<&str>) -> String {
+    let extracted_host = err.url().and_then(|u| normalized_url_authority(u).ok());
+    let host = extracted_host
+        .as_deref()
+        .or(fallback_host)
+        .filter(|h| !h.is_empty());
+
+    if err.is_timeout() {
+        return format_host_and_cause(host, "timed out");
+    }
+
+    if err.is_redirect() {
+        let cause = StdError::source(err)
+            .map(|s| redact_invite_tokens(&s.to_string()))
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "redirect blocked".to_owned());
+        return format_host_and_cause(host, &cause);
+    }
+
+    if err.is_dns() {
+        return format_host_and_cause(host, "DNS lookup failed");
+    }
+
+    let mut tls_cert = false;
+    let mut tls_other = false;
+    let mut io_typed: Option<&'static str> = None;
+    let mut hyper_typed: Option<&'static str> = None;
+    let mut proxy_msg = false;
+    let mut io_msg: Option<&'static str> = None;
+
+    let mut current: Option<&(dyn StdError + 'static)> = StdError::source(err);
+    for _ in 0..MAX_ERROR_SOURCE_HOPS {
+        let Some(node) = current else {
+            break;
+        };
+
+        if let Some(tls_err) = node.downcast_ref::<rustls::Error>() {
+            match tls_err {
+                rustls::Error::InvalidCertificate(_) => tls_cert = true,
+                _ => tls_other = true,
+            }
+        }
+
+        if let Some(io_err) = node.downcast_ref::<io::Error>() {
+            if io_typed.is_none() {
+                io_typed = match io_err.kind() {
+                    io::ErrorKind::TimedOut => Some("timed out"),
+                    io::ErrorKind::ConnectionRefused => Some("connection refused"),
+                    io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::BrokenPipe => Some("connection reset"),
+                    io::ErrorKind::UnexpectedEof => Some("connection closed unexpectedly"),
+                    io::ErrorKind::NetworkUnreachable
+                    | io::ErrorKind::HostUnreachable
+                    | io::ErrorKind::AddrNotAvailable => Some("offline / network unreachable"),
+                    _ => None,
+                };
+            }
+            if io_msg.is_none() {
+                let lower = io_err.to_string().to_ascii_lowercase();
+                io_msg = classify_io_message_fallback(&lower);
+            }
+        }
+
+        if hyper_typed.is_none()
+            && let Some(hyper_err) = node.downcast_ref::<hyper::Error>()
+        {
+            hyper_typed = if hyper_err.is_timeout() {
+                Some("timed out")
+            } else if hyper_err.is_incomplete_message() || hyper_err.is_closed() {
+                Some("connection closed unexpectedly")
+            } else if hyper_err.is_canceled() {
+                Some("request canceled")
+            } else {
+                None
+            };
+        }
+
+        if !proxy_msg {
+            let lower = node.to_string().to_ascii_lowercase();
+            if lower.contains("proxy")
+                || lower.contains("unsuccessful tunnel")
+                || lower.contains("tunnel error")
+                || lower.contains("407")
+            {
+                proxy_msg = true;
+            }
+        }
+
+        // `std::io::Error::source` delegates to its inner error's `source`, skipping the directly
+        // wrapped custom payload (`get_ref`). Step into `get_ref()` first so typed `rustls::Error`
+        // payloads wrapped in `io::Error` are always inspected.
+        current = node
+            .downcast_ref::<io::Error>()
+            .and_then(|io_err| {
+                io_err
+                    .get_ref()
+                    .map(|inner| inner as &(dyn StdError + 'static))
+            })
+            .or_else(|| node.source());
+    }
+
+    let cause = if tls_cert {
+        "TLS certificate error"
+    } else if tls_other {
+        "TLS error"
+    } else if let Some(c) = io_typed {
+        c
+    } else if let Some(c) = hyper_typed {
+        c
+    } else if proxy_msg {
+        "proxy connection failed"
+    } else if let Some(c) = io_msg {
+        c
+    } else if err.is_connect() {
+        "connection failed"
+    } else if err.is_body() {
+        "response stream interrupted"
+    } else if err.is_decode() {
+        "invalid response body"
+    } else if err.is_builder() {
+        "invalid HTTP request"
+    } else {
+        "network error"
+    };
+
+    format_host_and_cause(host, cause)
+}
+
 pub(super) async fn read_bounded_response(
     mut resp: reqwest::Response,
     max_bytes: usize,
+    authority: &str,
 ) -> Result<Vec<u8>> {
     if let Some(cl) = resp.content_length()
         && cl > max_bytes as u64
@@ -145,7 +320,7 @@ pub(super) async fn read_bounded_response(
     }
     let mut out = Vec::new();
     while let Some(chunk) = resp.chunk().await.map_err(|err| {
-        RegistryClientError::Transport(format!("failed reading response body: {err}"))
+        RegistryClientError::Transport(format_http_transport_error(&err, Some(authority)))
     })? {
         if out.len().saturating_add(chunk.len()) > max_bytes {
             return Err(RegistryClientError::Protocol(format!(

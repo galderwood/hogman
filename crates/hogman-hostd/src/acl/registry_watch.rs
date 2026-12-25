@@ -661,7 +661,11 @@ pub fn spawn_registry_watch_loop_with_freshness(
         let self_revoked = acl.self_revoked_token();
 
         loop {
-            if cancel.is_cancelled() || acl.is_self_revoked() {
+            if cancel.is_cancelled()
+                || acl.is_self_revoked()
+                || acl.is_unverified_fail_closed()
+                || acl.is_stopped()
+            {
                 break;
             }
 

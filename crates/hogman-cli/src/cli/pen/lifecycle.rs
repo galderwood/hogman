@@ -18,6 +18,7 @@ use crate::cli::admission::{
 };
 use crate::cli::args::PenRegisterArgs;
 use crate::cli::knock::{ApprovePromptIo, StdApproveIo};
+use crate::cli::style;
 use crate::cli::terminal::{read_secret_line_no_echo_with_fallback, sanitize_cli_display};
 use crate::cli::{CliContext, parse_and_validate_relays};
 use crate::config::load_config;
@@ -109,13 +110,8 @@ fn format_pen_delete_summary(
         "shares"
     };
     let mut out = format!(
-        "Pen '{}' (GroupID: {})\n  Scope: {} {members_word}, {} {devices_word}, {} {shares_word} (head_seq={})\n",
-        slug,
-        summary.group_id.to_hex(),
-        summary.member_count,
-        summary.device_count,
-        summary.share_count,
-        summary.head_seq,
+        "Pen '{slug}'\n  Scope: {} {members_word}, {} {devices_word}, {} {shares_word}\n",
+        summary.member_count, summary.device_count, summary.share_count,
     );
     match summary.plan_tier.as_deref() {
         Some(tier @ ("paid" | "work")) => {
@@ -141,8 +137,9 @@ fn format_pen_delete_summary(
     if summary.already_pending_delete {
         out.push_str("  Status: already pending deletion\n");
     }
+    out.push('\n');
     out.push_str(&format!(
-        "  Freeze window: 72-hour freeze before permanent purge (cancel with `hogman pen cancel-delete {slug}`).\n"
+        "  Freeze window:   72-hour freeze before permanent purge (cancel with `hogman pen cancel-delete {slug}`).\n"
     ));
     out.push_str(&format!(
         "  Slug retirement: '{slug}' will be permanently retired and cannot be re-registered.\n"
@@ -231,7 +228,7 @@ pub(super) async fn run_pen_delete_with_io<IO: ApprovePromptIo>(
 
     if interactive_prompt {
         io.write_prompt(&format!(
-            "Type '{slug}' to confirm deletion of pen '{slug}': "
+            "\nType '{slug}' to confirm deletion of pen '{slug}': "
         ))?;
         let Some(raw) = io.read_line()? else {
             io.write_output("Cancelled.\n")?;
@@ -283,7 +280,7 @@ pub(super) async fn run_pen_delete_with_io<IO: ApprovePromptIo>(
                     && err.downcast_ref::<ActiveSubscriptionBlocked>().is_some() =>
             {
                 io.write_prompt(&format!(
-                    "Pen '{slug}' has an active Stripe subscription.\nCancelling now cancels your yearly Stripe subscription immediately with no refund for unused time and stops hosted sync/relay right away.\nCancel subscription and delete '{slug}'? [y/N]: "
+                    "\nPen '{slug}' has an active Stripe subscription.\nCancelling now cancels your yearly Stripe subscription immediately with no refund for unused time and stops hosted sync/relay right away.\n\nCancel subscription and delete '{slug}'? [y/N]: "
                 ))?;
                 let Some(raw) = io.read_line()? else {
                     io.write_output("Cancelled.\n")?;
@@ -359,13 +356,15 @@ pub(super) async fn run_pen_delete_with_io<IO: ApprovePromptIo>(
         match out.delete_at_unix {
             Some(ts) => {
                 msg.push_str(&format!(
-                    "Scheduled purge: unix {ts} (72-hour freeze window).\n"
+                    "Scheduled purge: {} (72-hour freeze window).\n",
+                    style::format_unix_brief(ts)
                 ));
             }
             None => {
                 msg.push_str("Freeze window: 72 hours before permanent purge.\n");
             }
         }
+        msg.push('\n');
         msg.push_str(&format!(
             "To cancel deletion during the freeze window: hogman pen cancel-delete {out_slug}\n"
         ));
@@ -798,18 +797,16 @@ pub(super) async fn run_pen_register(
             match client.probe_pen_exists(&sk_owner, &rec.group_id).await {
                 Ok(Some(_meta)) => {
                     bail!(
-                        "pen '{}' ({}) is already registered on {} — refusing to spend a new claim code",
+                        "pen '{}' is already registered on {} — refusing to spend a new claim code",
                         rec.pen_slug,
-                        rec.group_id.to_hex(),
                         target_registry
                     );
                 }
                 Ok(None) => {}
                 Err(err) => {
                     bail!(
-                        "failed checking whether pen '{}' ({}) already exists on {} before spending claim code: {err}",
+                        "failed checking whether pen '{}' already exists on {} before spending claim code: {err}",
                         rec.pen_slug,
-                        rec.group_id.to_hex(),
                         target_registry
                     );
                 }
@@ -904,7 +901,7 @@ pub(super) async fn run_pen_register(
                 Err(err) => {
                     if has_admission_voucher {
                         bail!(
-                            "POST /v2/pens to {target_registry} failed: {err}; pen '{effective_pen_slug}' and its admission voucher were saved locally — retry with `hogman pen register {effective_pen_slug}` before the voucher expires without spending another claim code"
+                            "could not register pen '{effective_pen_slug}' with the registry: {err}\nPen '{effective_pen_slug}' and its admission voucher were saved locally — retry with `hogman pen register {effective_pen_slug}` before the voucher expires without spending another claim code."
                         );
                     }
                     return Err(err.into());
@@ -983,8 +980,7 @@ pub(super) async fn run_pen_register(
     {
         if has_admission_voucher {
             bail!(
-                "PUT /v2/pens/{}/directory on {target_registry} failed: {err}; pen '{effective_pen_slug}' and its admission voucher were saved locally — retry with `hogman pen register {effective_pen_slug}` without spending another claim code",
-                rec.group_id.to_hex()
+                "could not publish directory for pen '{effective_pen_slug}' to the registry: {err}\nPen '{effective_pen_slug}' and its admission voucher were saved locally — retry with `hogman pen register {effective_pen_slug}` without spending another claim code."
             );
         }
         return Err(err.into());
@@ -1045,12 +1041,18 @@ pub(super) async fn run_pen_register(
                 "has_admission_voucher": has_admission_voucher,
             }))?
         );
-    } else {
+    } else if ctx.verbose {
         println!(
             "Registered pen '{effective_pen_slug}' (GroupID: {}) on {} (plan_tier={}, dir_seq={next_dir_seq}).",
             rec.group_id.to_hex(),
             target_registry,
             plan_tier
+        );
+    } else {
+        println!(
+            "Registered pen '{}' on {} (plan: {plan_tier}).",
+            sanitize_cli_display(&effective_pen_slug),
+            target_registry,
         );
     }
     Ok(())

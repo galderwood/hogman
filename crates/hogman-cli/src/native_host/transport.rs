@@ -180,7 +180,10 @@ impl DaemonSnapshotSource for UnixSocketSnapshotSource {
 }
 
 #[cfg(unix)]
-fn ensure_secure_socket_parent(parent: &Path, expected_uid: u32) -> Result<(), NativeHostError> {
+pub(crate) fn ensure_secure_socket_parent(
+    parent: &Path,
+    expected_uid: u32,
+) -> Result<(), NativeHostError> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
     match std::fs::symlink_metadata(parent) {
@@ -232,7 +235,7 @@ fn ensure_secure_socket_parent(parent: &Path, expected_uid: u32) -> Result<(), N
 }
 
 #[cfg(unix)]
-fn ensure_replaceable_socket_target(
+pub(crate) fn ensure_replaceable_socket_target(
     socket_path: &Path,
     expected_uid: u32,
 ) -> Result<(), NativeHostError> {
@@ -262,6 +265,71 @@ fn ensure_replaceable_socket_target(
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(NativeHostError::Io(err)),
     }
+}
+
+/// Binds a `0600` Unix domain socket at `socket_path` inside a verified `0700` owner-only
+/// parent directory by staging inside a `0700` temp subdir → `bind` → `chmod 0o600` →
+/// atomic `fs::rename` onto `socket_path`, returning `(listener, expected_uid)`.
+#[cfg(unix)]
+pub(crate) fn bind_hardened_unix_listener(
+    socket_path: &Path,
+) -> Result<(tokio::net::UnixListener, u32), NativeHostError> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    let parent = socket_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            NativeHostError::InsecureDaemonSocket(format!(
+                "daemon socket path '{}' has no parent directory",
+                socket_path.display()
+            ))
+        })?;
+    if socket_path.file_name().is_none() {
+        return Err(NativeHostError::InsecureDaemonSocket(format!(
+            "daemon socket path '{}' has no file name",
+            socket_path.display()
+        )));
+    }
+
+    let expected_uid = current_effective_uid()?;
+    ensure_secure_socket_parent(parent, expected_uid)?;
+    ensure_replaceable_socket_target(socket_path, expected_uid)?;
+
+    let mut rand_suffix = [0u8; 4];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rand_suffix)
+        .map_err(|_| {
+            NativeHostError::Io(io::Error::other(
+                "OS CSPRNG failed generating socket staging directory name",
+            ))
+        })?;
+    let stage_dir = parent.join(format!(".s-{}", hex::encode(rand_suffix)));
+    std::fs::DirBuilder::new().mode(0o700).create(&stage_dir)?;
+    if let Err(err) = std::fs::set_permissions(&stage_dir, std::fs::Permissions::from_mode(0o700)) {
+        let _ = std::fs::remove_dir(&stage_dir);
+        return Err(NativeHostError::Io(err));
+    }
+
+    let staged_sock = stage_dir.join("s");
+    let listener = match (|| -> Result<tokio::net::UnixListener, NativeHostError> {
+        let listener = tokio::net::UnixListener::bind(&staged_sock)?;
+        std::fs::set_permissions(&staged_sock, std::fs::Permissions::from_mode(0o600))?;
+        ensure_replaceable_socket_target(socket_path, expected_uid)?;
+        std::fs::rename(&staged_sock, socket_path)?;
+        Ok(listener)
+    })() {
+        Ok(listener) => {
+            let _ = std::fs::remove_dir(&stage_dir);
+            listener
+        }
+        Err(err) => {
+            let _ = std::fs::remove_file(&staged_sock);
+            let _ = std::fs::remove_dir(&stage_dir);
+            return Err(err);
+        }
+    };
+
+    Ok((listener, expected_uid))
 }
 
 /// Daemon-side read-only snapshot server bound to a `0600` local Unix socket.
@@ -294,66 +362,8 @@ impl UnixDaemonSnapshotServer {
         socket_path: PathBuf,
         initial: NativeHostSnapshot,
     ) -> Result<Self, NativeHostError> {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-
         initial.validate()?;
-        let parent = socket_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .ok_or_else(|| {
-                NativeHostError::InsecureDaemonSocket(format!(
-                    "daemon socket path '{}' has no parent directory",
-                    socket_path.display()
-                ))
-            })?;
-        if socket_path.file_name().is_none() {
-            return Err(NativeHostError::InsecureDaemonSocket(format!(
-                "daemon socket path '{}' has no file name",
-                socket_path.display()
-            )));
-        }
-
-        let expected_uid = current_effective_uid()?;
-        ensure_secure_socket_parent(parent, expected_uid)?;
-        ensure_replaceable_socket_target(&socket_path, expected_uid)?;
-
-        let mut rand_suffix = [0u8; 4];
-        aws_lc_rs::rand::SecureRandom::fill(
-            &aws_lc_rs::rand::SystemRandom::new(),
-            &mut rand_suffix,
-        )
-        .map_err(|_| {
-            NativeHostError::Io(io::Error::other(
-                "OS CSPRNG failed generating socket staging directory name",
-            ))
-        })?;
-        let stage_dir = parent.join(format!(".s-{}", hex::encode(rand_suffix)));
-        std::fs::DirBuilder::new().mode(0o700).create(&stage_dir)?;
-        if let Err(err) =
-            std::fs::set_permissions(&stage_dir, std::fs::Permissions::from_mode(0o700))
-        {
-            let _ = std::fs::remove_dir(&stage_dir);
-            return Err(NativeHostError::Io(err));
-        }
-
-        let staged_sock = stage_dir.join("s");
-        let listener = match (|| -> Result<tokio::net::UnixListener, NativeHostError> {
-            let listener = tokio::net::UnixListener::bind(&staged_sock)?;
-            std::fs::set_permissions(&staged_sock, std::fs::Permissions::from_mode(0o600))?;
-            ensure_replaceable_socket_target(&socket_path, expected_uid)?;
-            std::fs::rename(&staged_sock, &socket_path)?;
-            Ok(listener)
-        })() {
-            Ok(listener) => {
-                let _ = std::fs::remove_dir(&stage_dir);
-                listener
-            }
-            Err(err) => {
-                let _ = std::fs::remove_file(&staged_sock);
-                let _ = std::fs::remove_dir(&stage_dir);
-                return Err(err);
-            }
-        };
+        let (listener, expected_uid) = bind_hardened_unix_listener(&socket_path)?;
 
         let (tx, rx) = watch::channel(initial);
         let cancel = CancellationToken::new();

@@ -103,6 +103,14 @@ impl LocalFileKeychain {
         Ok(Self { dir })
     }
 
+    /// Opens a read-only view of `dir` without creating or chmod-ing directories on disk.
+    ///
+    /// [`KeychainStore::load_secret`] returns `Ok(None)` when `dir` or a slot file does not
+    /// exist, avoiding recreating a concurrently wiped `<state_dir>/keys` directory.
+    pub fn open_readonly(dir: PathBuf) -> Self {
+        Self { dir }
+    }
+
     pub(super) fn slot_path(&self, slot: &KeychainSlot) -> PathBuf {
         self.dir.join(format!("{}.key", slot.slot_id()))
     }

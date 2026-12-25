@@ -1,4 +1,4 @@
-//! Unified PO Box canonical `application/cbor` HTTP client (13 endpoints) and
+//! Unified PO Box canonical `application/cbor` HTTP client (14 endpoints) and
 //! SSE wake-event parser (`RegistrySseEvent`).
 //!
 //! Security contracts:
@@ -24,7 +24,7 @@ use http::{Method, StatusCode, header};
 use serde::Deserialize;
 
 use super::client::RegistryClient;
-use super::wire::{ensure_success_status, read_bounded_response};
+use super::wire::{ensure_success_status, format_http_transport_error, read_bounded_response};
 use super::{MAX_RESPONSE_BYTES, MAX_SMALL_BODY_BYTES, RegistryClientError, Result};
 
 const CONTENT_TYPE_CBOR: &str = "application/cbor";
@@ -213,6 +213,14 @@ fn encode_ack_request(msg_ids: &[[u8; POBOX_ID_LEN]]) -> Result<Vec<u8>> {
     encode_key1_cbor(Value::Array(items))
 }
 
+fn encode_door_drop_ack_request(drop_ids: &[[u8; 32]]) -> Result<Vec<u8>> {
+    let items = drop_ids
+        .iter()
+        .map(|id| cbor_bytes(id.as_slice()))
+        .collect::<Vec<_>>();
+    encode_key1_cbor(Value::Array(items))
+}
+
 fn decode_ack_response(body: &[u8]) -> Result<u64> {
     let field = decode_key1_value(body)?;
     Ok(expect_u64(&field)?)
@@ -281,14 +289,11 @@ impl RegistryClient {
     ) -> Result<Option<Vec<u8>>> {
         let rel = format!("/v2/pobox/doors/{}", hex::encode(door_id));
         let url = self.build_path_and_url(&rel).1;
-        let resp = self
-            .http
-            .get(&url)
-            .send()
-            .await
-            .map_err(|err| RegistryClientError::Transport(err.to_string()))?;
+        let resp = self.http.get(&url).send().await.map_err(|err| {
+            RegistryClientError::Transport(format_http_transport_error(&err, Some(&self.authority)))
+        })?;
         let status = resp.status();
-        let body = read_bounded_response(resp, MAX_SMALL_BODY_BYTES).await?;
+        let body = read_bounded_response(resp, MAX_SMALL_BODY_BYTES, &self.authority).await?;
         if status == StatusCode::NOT_FOUND {
             return Ok(None);
         }
@@ -325,9 +330,14 @@ impl RegistryClient {
             .body(sealed_box_cbor.to_vec())
             .send()
             .await
-            .map_err(|err| RegistryClientError::Transport(err.to_string()))?;
+            .map_err(|err| {
+                RegistryClientError::Transport(format_http_transport_error(
+                    &err,
+                    Some(&self.authority),
+                ))
+            })?;
         let status = resp.status();
-        let resp_bytes = read_bounded_response(resp, MAX_SMALL_BODY_BYTES).await?;
+        let resp_bytes = read_bounded_response(resp, MAX_SMALL_BODY_BYTES, &self.authority).await?;
         match status {
             StatusCode::NO_CONTENT => Ok(true),
             StatusCode::NOT_FOUND => Ok(false),
@@ -364,6 +374,35 @@ impl RegistryClient {
             .await?;
         ensure_success_status(status, &resp_bytes)?;
         decode_byte_list_response(&resp_bytes)
+    }
+
+    /// 4b. `POST /v2/pens/{group_id}/pobox/doors/{door_id}/drops/ack` — deletes processed/declined
+    /// door drops by `compute_door_drop_id` digest, freeing pending buffer slots on an open door.
+    pub async fn pobox_ack_door_drops(
+        &self,
+        sk_opener: &Ed25519SecretKey,
+        group_id: &GroupId,
+        door_id: &[u8; POBOX_ID_LEN],
+        drop_ids: &[[u8; 32]],
+    ) -> Result<u64> {
+        let body = encode_door_drop_ack_request(drop_ids)?;
+        let rel = format!(
+            "/v2/pens/{}/pobox/doors/{}/drops/ack",
+            group_id.to_hex(),
+            hex::encode(door_id)
+        );
+        let (status, resp_bytes) = self
+            .send_signed_bounded(
+                sk_opener,
+                Method::POST,
+                &rel,
+                body,
+                Some(CONTENT_TYPE_CBOR),
+                MAX_SMALL_BODY_BYTES,
+            )
+            .await?;
+        ensure_success_status(status, &resp_bytes)?;
+        decode_ack_response(&resp_bytes)
     }
 
     /// 5. `DELETE /v2/pens/{group_id}/pobox/doors/{door_id}` — closes a door.
@@ -735,6 +774,20 @@ mod tests {
         assert_eq!(ack_items.len(), 2);
         let ack_resp = encode_key1_cbor(cbor_u64(2)).unwrap();
         assert_eq!(decode_ack_response(&ack_resp).unwrap(), 2);
+
+        // Door drop ack request ({ 1: [bstr(32), ...] })
+        let drop_ack_req = encode_door_drop_ack_request(&[[0xaa; 32], [0xbb; 32]]).unwrap();
+        let drop_ack_val = decode_key1_value(&drop_ack_req).unwrap();
+        let drop_ack_items = expect_array(&drop_ack_val).unwrap();
+        assert_eq!(drop_ack_items.len(), 2);
+        assert_eq!(
+            expect_fixed_bytes::<32>(&drop_ack_items[0]).unwrap(),
+            [0xaa; 32]
+        );
+        assert_eq!(
+            expect_fixed_bytes::<32>(&drop_ack_items[1]).unwrap(),
+            [0xbb; 32]
+        );
 
         // SendOwner / SendShout / ShoutList
         let owner_resp = encode_key1_cbor(Value::Bool(true)).unwrap();
@@ -1145,6 +1198,92 @@ mod tests {
                 .await
                 .is_err()
         );
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn pobox_ack_door_drops_handles_ok_404_and_403() {
+        let sk_owner = Ed25519SecretKey::generate().unwrap();
+        let sk_other = Ed25519SecretKey::generate().unwrap();
+        let gid = GroupId::generate().unwrap();
+        let open_door_id = [0x11; POBOX_ID_LEN];
+        let closed_door_id = [0x22; POBOX_ID_LEN];
+        let open_hex = hex::encode(open_door_id);
+        let owner_pk_hex = sk_owner.public_key().to_hex();
+        let received_ids: Arc<Mutex<Vec<[u8; 32]>>> = Arc::new(Mutex::new(Vec::new()));
+        let received_ids_srv = Arc::clone(&received_ids);
+
+        let app = Router::new().route(
+            "/v2/pens/{gid}/pobox/doors/{did}/drops/ack",
+            post(
+                move |Path((_gid, did)): Path<(String, String)>,
+                      headers: HeaderMap,
+                      body: Bytes| {
+                    let open_hex = open_hex.clone();
+                    let owner_pk_hex = owner_pk_hex.clone();
+                    let slot = Arc::clone(&received_ids_srv);
+                    async move {
+                        assert_eq!(
+                            headers.get(header::CONTENT_TYPE).unwrap(),
+                            CONTENT_TYPE_CBOR
+                        );
+                        assert!(headers.contains_key(HEADER_SIGNATURE));
+                        let caller_hex = headers
+                            .get(HEADER_PUBKEY)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        if caller_hex != owner_pk_hex {
+                            return (StatusCode::FORBIDDEN, "forbidden").into_response();
+                        }
+                        if did != open_hex {
+                            return (StatusCode::NOT_FOUND, "door not found").into_response();
+                        }
+                        let arr_val = decode_key1_value(&body).unwrap();
+                        let arr = expect_array(&arr_val).unwrap();
+                        let mut parsed = Vec::with_capacity(arr.len());
+                        for item in arr {
+                            parsed.push(expect_fixed_bytes::<32>(item).unwrap());
+                        }
+                        let n = parsed.len() as u64;
+                        *slot.lock().unwrap() = parsed;
+                        cbor_response(StatusCode::OK, encode_key1_cbor(cbor_u64(n)).unwrap())
+                    }
+                },
+            ),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client =
+            RegistryClient::new(Url::parse(&format!("http://{addr}")).unwrap(), true).unwrap();
+
+        let ids = [[0xaa; 32], [0xbb; 32]];
+        // 200 OK deleted count
+        let deleted = client
+            .pobox_ack_door_drops(&sk_owner, &gid, &open_door_id, &ids)
+            .await
+            .unwrap();
+        assert_eq!(deleted, 2);
+        assert_eq!(*received_ids.lock().unwrap(), ids.to_vec());
+
+        // 404 closed door
+        let err_404 = client
+            .pobox_ack_door_drops(&sk_owner, &gid, &closed_door_id, &ids)
+            .await
+            .unwrap_err();
+        assert_eq!(err_404.http_status(), Some(404));
+
+        // 403 unauthorized
+        let err_403 = client
+            .pobox_ack_door_drops(&sk_other, &gid, &open_door_id, &ids)
+            .await
+            .unwrap_err();
+        assert_eq!(err_403.http_status(), Some(403));
 
         srv.abort();
     }

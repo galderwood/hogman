@@ -52,7 +52,8 @@ services:
     healthcheck:
       test:
         - CMD
-        - /hogman-hostd
+        - /hogman
+        - hostd
         - bridge
         - --check-unix
         - /run/hogman-in/app.sock

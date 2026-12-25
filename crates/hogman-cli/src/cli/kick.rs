@@ -17,6 +17,7 @@ use crate::ops::{
 use crate::state::{ClientStore, LocalFileKeychain};
 
 use super::knock::{ApprovePromptIo, StdApproveIo};
+use super::style;
 use super::terminal::sanitize_cli_display;
 use super::{CliContext, note_implicit_pen};
 
@@ -169,7 +170,7 @@ async fn run_kick_with_io<IO: ApprovePromptIo>(
                 bail!("RevokeDevice is a high-privilege Owner mutation; pass --yes to proceed");
             }
             io.write_prompt(&format!(
-                "Revoke device in pen '{}':\n  {}\nProceed? [y/N]: ",
+                "Revoke device in pen '{}':\n  {}\n\nProceed? [y/N]: ",
                 sanitize_cli_display(&pen),
                 format_kick_candidate_line(&cand),
             ))?;
@@ -193,7 +194,7 @@ async fn run_kick_with_io<IO: ApprovePromptIo>(
             for cand in &candidates {
                 prompt.push_str(&format!("  - {}\n", format_kick_candidate_line(cand)));
             }
-            prompt.push_str("Revoke all listed devices? [y/N]: ");
+            prompt.push_str("\nRevoke all listed devices? [y/N]: ");
             io.write_prompt(&prompt)?;
             confirm_yes_no_default_no(io, "kick canceled")?;
         }
@@ -211,7 +212,7 @@ async fn run_kick_with_io<IO: ApprovePromptIo>(
                 format_kick_candidate_line(cand)
             ));
         }
-        prompt.push_str("Select device number to revoke (or press Enter to cancel): ");
+        prompt.push_str("\nSelect device number to revoke (or press Enter to cancel): ");
         io.write_prompt(&prompt)?;
         let Some(line) = io.read_line()? else {
             bail!("kick canceled");
@@ -287,16 +288,31 @@ async fn run_kick_with_io<IO: ApprovePromptIo>(
             ))?;
         }
     } else if out.revoked_devices.len() == 1 {
-        io.write_output(&format!(
-            "Revoked device {} in pen '{}' (GroupID: {}, seq: {}, new GMK epoch: {}, registry_synced: {})\n",
-            out.revoked_device.to_hex(),
-            sanitize_cli_display(&out.pen_slug),
-            out.group_id.to_hex(),
-            out.entry_seq,
-            out.gmk_epoch,
-            out.registry_synced,
-        ))?;
-    } else {
+        if ctx.verbose {
+            io.write_output(&format!(
+                "Revoked device {} in pen '{}' (GroupID: {}, seq: {}, new GMK epoch: {}, registry_synced: {})\n",
+                out.revoked_device.to_hex(),
+                sanitize_cli_display(&out.pen_slug),
+                out.group_id.to_hex(),
+                out.entry_seq,
+                out.gmk_epoch,
+                out.registry_synced,
+            ))?;
+        } else {
+            let fp = style::short_hex_fingerprint(&out.revoked_device.to_hex());
+            let offline_note = if out.registry_synced {
+                ""
+            } else {
+                " (offline)"
+            };
+            io.write_output(&format!(
+                "Revoked device [{fp}] from pen '{}'{offline_note}.\n  GMK rotated to epoch {} (seq {}).\n",
+                sanitize_cli_display(&out.pen_slug),
+                out.gmk_epoch,
+                out.entry_seq,
+            ))?;
+        }
+    } else if ctx.verbose {
         io.write_output(&format!(
             "Revoked {} devices atomically in pen '{}' (GroupID: {}, seq: {}, new GMK epoch: {}, registry_synced: {}):\n",
             out.revoked_devices.len(),
@@ -308,6 +324,25 @@ async fn run_kick_with_io<IO: ApprovePromptIo>(
         ))?;
         for pk in &out.revoked_devices {
             io.write_output(&format!("  - {}\n", pk.to_hex()))?;
+        }
+    } else {
+        let offline_note = if out.registry_synced {
+            ""
+        } else {
+            " (offline)"
+        };
+        io.write_output(&format!(
+            "Revoked {} devices from pen '{}'{offline_note} (GMK epoch {}, seq {}):\n",
+            out.revoked_devices.len(),
+            sanitize_cli_display(&out.pen_slug),
+            out.gmk_epoch,
+            out.entry_seq,
+        ))?;
+        for pk in &out.revoked_devices {
+            io.write_output(&format!(
+                "  - [{}]\n",
+                style::short_hex_fingerprint(&pk.to_hex())
+            ))?;
         }
     }
 

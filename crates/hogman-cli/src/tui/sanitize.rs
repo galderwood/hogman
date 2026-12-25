@@ -123,10 +123,12 @@ fn strip_all_escape_sequences(raw: &str) -> String {
     out
 }
 
-/// Formats an error message with the untrusted error value sanitized before interpolation so an
-/// unterminated escape sequence inside `err` cannot swallow trusted surrounding text.
+/// Formats an error message with invite tokens and door keys redacted and the untrusted error
+/// value sanitized before interpolation so an unterminated escape sequence inside `err` cannot
+/// swallow trusted surrounding text.
 pub fn format_safe_error(prefix: &str, err: impl std::fmt::Display) -> String {
-    format!("{prefix}: {}", sanitize_single_line(&err.to_string()))
+    let redacted = crate::registry_client::redact_invite_tokens(&err.to_string());
+    format!("{prefix}: {}", sanitize_single_line(&redacted))
 }
 
 fn push_escaped_char(out: &mut String, ch: char) {
@@ -170,6 +172,21 @@ pub fn sanitize_single_line(raw: &str) -> String {
 
     if out.ends_with(' ') {
         out.pop();
+    }
+    out
+}
+
+/// Escapes control and forbidden display characters for a live editable [`ModalInput`] without
+/// collapsing consecutive spaces or stripping trailing spaces, so spaces typed by the operator
+/// remain visibly intact under the cursor.
+pub fn escape_live_input_preserving_spaces(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\r' | '\n' | '\t' => out.push(' '),
+            c if is_forbidden_display_char(c) => push_escaped_char(&mut out, c),
+            c => out.push(c),
+        }
     }
     out
 }

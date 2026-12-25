@@ -28,7 +28,10 @@ pub use types::{
     ListHostSharesResponse, PutHostSharesResponse, RegistryClientError, Result, StoredEntry,
     StoredHostSharesItem, WrapUpload,
 };
-pub use wire::{canonical_request_auth_message, normalized_url_authority, redact_invite_tokens};
+pub use wire::{
+    canonical_request_auth_message, format_http_transport_error, normalized_url_authority,
+    redact_invite_tokens,
+};
 
 /// Domain prefix signed by clients for `hogman-registry` Ed25519 HTTP request proofs.
 pub const REQUEST_AUTH_DOMAIN: &str = "hogman-registry-auth-v2";

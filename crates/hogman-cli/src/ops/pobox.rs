@@ -17,7 +17,7 @@ use std::io::{Read, Write};
 use std::path::Path;
 
 use anyhow::{Context, bail};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use hogman_dag::pobox::{
     DirectEnvelope, MAX_AGENT_RESULT_BYTES, MAX_SECRET_DROP_BYTES, MAX_TEXT_MESSAGE_BYTES,
@@ -49,6 +49,59 @@ pub(crate) async fn load_or_hydrate_directory(
             .await?
             .snapshot,
     )
+}
+
+#[cfg(test)]
+thread_local! {
+    static ZEROIZING_DIRECT_PAYLOAD_DROPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// RAII wrapper around a decrypted direct-mail [`SignedMailPayload`] that guarantees `MailBody`
+/// secret/text/agent buffers are zeroized on every exit path (normal scope exit, `continue`, or
+/// `?` error) and allows eager zeroization before persisting sealed `SecretDrop` CBOR (`G5`).
+struct ZeroizingDirectPayload(SignedMailPayload);
+
+impl ZeroizingDirectPayload {
+    fn new(payload: SignedMailPayload) -> Self {
+        Self(payload)
+    }
+
+    fn zeroize_body(&mut self) {
+        match &mut self.0.body {
+            MailBody::SecretDrop(bytes) | MailBody::AgentResult(bytes) => bytes.zeroize(),
+            MailBody::TextMessage(text) => text.zeroize(),
+            MailBody::DeviceAddRequest(_) => {}
+        }
+    }
+}
+
+impl std::ops::Deref for ZeroizingDirectPayload {
+    type Target = SignedMailPayload;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ZeroizingDirectPayload {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for ZeroizingDirectPayload {
+    fn drop(&mut self) {
+        self.zeroize_body();
+        #[cfg(test)]
+        {
+            debug_assert!(match &self.0.body {
+                MailBody::SecretDrop(b) | MailBody::AgentResult(b) => b.is_empty(),
+                MailBody::TextMessage(s) => s.is_empty(),
+                MailBody::DeviceAddRequest(_) => true,
+            });
+            ZEROIZING_DIRECT_PAYLOAD_DROPS.with(|c| c.set(c.get().saturating_add(1)));
+        }
+    }
 }
 
 /// Maximum number of sealed direct envelopes sent per `POST /v2/pens/{group_id}/pobox/direct`.
@@ -531,18 +584,19 @@ pub async fn sync_direct_inbox(
             }
         };
 
-        let payload = match open_direct_mail(device_kp, &group_id, &my_device_pk, &env, now_unix) {
-            Ok(p) => p,
-            Err(err) => {
-                tracing::warn!(
-                    msg_id = %hex::encode(env.msg_id),
-                    %err,
-                    "rejecting invalid direct PO Box envelope"
-                );
-                outcome.rejected += 1;
-                continue;
-            }
-        };
+        let mut payload =
+            match open_direct_mail(device_kp, &group_id, &my_device_pk, &env, now_unix) {
+                Ok(p) => ZeroizingDirectPayload::new(p),
+                Err(err) => {
+                    tracing::warn!(
+                        msg_id = %hex::encode(env.msg_id),
+                        %err,
+                        "rejecting invalid direct PO Box envelope"
+                    );
+                    outcome.rejected += 1;
+                    continue;
+                }
+            };
 
         // Receiver lane-vs-body policy (S3): reject DeviceAddRequest on direct lane.
         if matches!(payload.body, MailBody::DeviceAddRequest(_)) {
@@ -578,22 +632,26 @@ pub async fn sync_direct_inbox(
 
         // Persist strictly BEFORE replay commit and BEFORE /ack.
         let sender_pubkey_hex = payload.sender_pubkey.to_hex();
-        match &payload.body {
+        let sent_at_unix = payload.sent_at_unix;
+        match &mut payload.body {
             MailBody::TextMessage(text) => {
                 let entry = InboxEntry {
                     kind: InboxKind::DirectText,
                     sender_pubkey_hex,
                     msg_id_hex: hex::encode(env.msg_id),
-                    sent_at_unix: payload.sent_at_unix,
+                    sent_at_unix,
                     received_at_unix: now_unix,
                     shout_seq: None,
-                    body_text: text.clone(),
+                    body_text: std::mem::take(text),
                 };
                 append_inbox_entries(store, &group_id, &[entry])?;
                 outcome.accepted_text += 1;
             }
-            MailBody::SecretDrop(_) => {
-                let expires_at_unix = payload.sent_at_unix.saturating_add(POBOX_TTL_SECS);
+            MailBody::SecretDrop(secret_bytes) => {
+                // Zeroize decrypted secret plaintext immediately before persisting sealed CBOR;
+                // `ZeroizingDirectPayload::drop` also guarantees zeroization on all early exits.
+                secret_bytes.zeroize();
+                let expires_at_unix = sent_at_unix.saturating_add(POBOX_TTL_SECS);
                 store_sealed_secret(
                     store,
                     &group_id,
@@ -610,17 +668,19 @@ pub async fn sync_direct_inbox(
                     &group_id,
                     &sender_pubkey_hex,
                     &env.msg_id,
-                    payload.sent_at_unix,
+                    sent_at_unix,
                     now_unix,
                     bytes,
                 )?;
+                bytes.zeroize();
                 outcome.accepted_agent_results += 1;
             }
             MailBody::DeviceAddRequest(_) => unreachable!("rejected above"),
         }
+        drop(payload);
 
         let _ = PoboxReplayCache::with_locked(store, &group_id, |cache| {
-            cache.check_and_record(sender_pk_bytes, env.msg_id, payload.sent_at_unix, now_unix)
+            cache.check_and_record(sender_pk_bytes, env.msg_id, sent_at_unix, now_unix)
         })?;
         replay_shadow = probe;
         ack_ids.push(env.msg_id);
@@ -844,7 +904,9 @@ pub fn consume_secret_drop_to_file(
     if env.msg_id != *msg_id {
         bail!("sealed secret envelope msg_id mismatch");
     }
-    let mut payload = open_direct_mail(device_kp, &group_id, device_pk, &env, now_unix)?;
+    let mut payload = ZeroizingDirectPayload::new(open_direct_mail(
+        device_kp, &group_id, device_pk, &env, now_unix,
+    )?);
     if !is_active_non_revoked_device(state, &payload.sender_pubkey) {
         bail!("refusing sealed secret from inactive or revoked sender");
     }
@@ -856,6 +918,7 @@ pub fn consume_secret_drop_to_file(
         MailBody::SecretDrop(bytes) => Zeroizing::new(std::mem::take(bytes)),
         _ => bail!("sealed secret envelope did not contain a MailBody::SecretDrop"),
     };
+    drop(payload);
     let len = secret_bytes.len();
     if force {
         write_secret_file_atomic_private(out_path, &secret_bytes)?;
@@ -2189,5 +2252,69 @@ mod tests {
         assert_eq!(inbox[0].body_text, "valid after bogus");
 
         server.abort();
+    }
+
+    #[test]
+    fn g5_zeroizing_direct_payload_zeroizes_secret_drop_on_drop() {
+        let sender_pk = Ed25519SecretKey::generate().unwrap().public_key();
+        let recipient_pk = Ed25519SecretKey::generate().unwrap().public_key();
+        let group_id = hogman_dag::GroupId::generate().unwrap();
+        let mk_payload = |body: MailBody| SignedMailPayload {
+            version: POBOX_VERSION,
+            group_id,
+            msg_id: [0x42; POBOX_ID_LEN],
+            sent_at_unix: 1_700_000_000,
+            sender_pubkey: sender_pk,
+            scope: MailScope::Direct {
+                recipient_device_pubkey: recipient_pk,
+            },
+            body,
+            sig: Ed25519Signature([0u8; 64]),
+        };
+
+        // 1. Explicit zeroize_body() wipes SecretDrop, TextMessage, and AgentResult buffers.
+        let mut secret_wrapped = ZeroizingDirectPayload::new(mk_payload(MailBody::SecretDrop(
+            b"TOP-SECRET-TOKEN-MATERIAL".to_vec(),
+        )));
+        assert!(matches!(&secret_wrapped.body, MailBody::SecretDrop(b) if !b.is_empty()));
+        secret_wrapped.zeroize_body();
+        assert!(
+            matches!(&secret_wrapped.body, MailBody::SecretDrop(b) if b.is_empty()),
+            "zeroize_body must clear and zeroize SecretDrop buffer"
+        );
+        drop(secret_wrapped);
+
+        let mut text_wrapped = ZeroizingDirectPayload::new(mk_payload(MailBody::TextMessage(
+            "sensitive direct message".to_owned(),
+        )));
+        text_wrapped.zeroize_body();
+        assert!(matches!(&text_wrapped.body, MailBody::TextMessage(s) if s.is_empty()));
+        drop(text_wrapped);
+
+        let mut agent_wrapped = ZeroizingDirectPayload::new(mk_payload(MailBody::AgentResult(
+            b"raw-agent-output-bytes".to_vec(),
+        )));
+        agent_wrapped.zeroize_body();
+        assert!(matches!(&agent_wrapped.body, MailBody::AgentResult(b) if b.is_empty()));
+        drop(agent_wrapped);
+
+        // 2. Drop runs automatically on normal scope exit AND on early `?` error exit,
+        //    asserting inside Drop that the SecretDrop buffer is zeroized before deallocation.
+        ZEROIZING_DIRECT_PAYLOAD_DROPS.with(|c| c.set(0));
+        {
+            let _on_scope_exit = ZeroizingDirectPayload::new(mk_payload(MailBody::SecretDrop(
+                b"SCOPE-EXIT-SECRET".to_vec(),
+            )));
+        }
+        assert_eq!(ZEROIZING_DIRECT_PAYLOAD_DROPS.with(|c| c.get()), 1);
+
+        let early_err = (|| -> anyhow::Result<()> {
+            let _on_early_return = ZeroizingDirectPayload::new(mk_payload(MailBody::SecretDrop(
+                b"EARLY-RETURN-SECRET".to_vec(),
+            )));
+            bail!("simulated validation failure");
+        })();
+        assert!(early_err.is_err());
+        assert_eq!(ZEROIZING_DIRECT_PAYLOAD_DROPS.with(|c| c.get()), 2);
     }
 }

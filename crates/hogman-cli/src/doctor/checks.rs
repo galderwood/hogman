@@ -148,12 +148,23 @@ fn check_daemon_socket(sock_path: &std::path::Path, checks: &mut Vec<DoctorCheck
     }
     #[cfg(not(unix))]
     {
-        checks.push(DoctorCheck {
-            name: "daemon_socket".to_string(),
-            status: CheckStatus::Pass,
-            detail: format!("configured local IPC path {}", sock_path.display()),
-            remediation: None,
-        });
+        checks.push(non_unix_daemon_socket_check(sock_path));
+    }
+}
+
+#[cfg(any(not(unix), test))]
+pub(super) fn non_unix_daemon_socket_check(sock_path: &std::path::Path) -> DoctorCheck {
+    DoctorCheck {
+        name: "daemon_socket".to_string(),
+        status: CheckStatus::Warn,
+        detail: format!(
+            "Windows local daemon IPC is not yet implemented (configured path: {})",
+            sock_path.display()
+        ),
+        remediation: Some(
+            "Windows local daemon IPC is not yet implemented; verify the daemon directly with `hogman status` or `hogman service status`."
+                .to_string(),
+        ),
     }
 }
 

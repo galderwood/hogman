@@ -1,9 +1,8 @@
 use std::collections::HashSet;
 use std::fmt;
-use std::io::Write as _;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{Ordering, compiler_fence};
 use std::time::Duration;
 
 use hogman_acme::ns1::validate_contact_mailto;
@@ -17,12 +16,11 @@ use tracing::warn;
 use url::Url;
 
 use super::secret_io::{
-    CONFIG_TMP_NONCE, MAX_ACME_CUSTOM_ROOT_PEM_BYTES, MAX_HOSTD_CONFIG_FILE_BYTES,
-    MAX_HOSTD_KEY_FILE_BYTES, read_private_secret_file, read_validated_pem_file,
-    validate_control_plane_url,
+    MAX_ACME_CUSTOM_ROOT_PEM_BYTES, MAX_HOSTD_CONFIG_FILE_BYTES, MAX_HOSTD_KEY_FILE_BYTES,
+    read_private_secret_file, read_validated_pem_file, validate_control_plane_url,
 };
 use super::share::{ShareConfig, UpstreamTarget};
-use super::shares_file::LocalSharesFile;
+use super::shares_file::{LocalSharesFile, write_strict_owner_file};
 use super::target_validation::{
     TargetValidationPolicy, check_forbidden_self_target, validate_folder_path_policy,
     validate_folder_target,
@@ -342,7 +340,31 @@ impl fmt::Debug for HostdConfig {
     }
 }
 
+/// Overwrites all allocated bytes (`0..capacity`) of `bytes` with zeroes and prevents dead-store
+/// elimination using only safe Rust (`#![forbid(unsafe_code)]`).
+fn scrub_secret_vec(bytes: &mut Vec<u8>) {
+    let cap = bytes.capacity();
+    if cap > 0 {
+        bytes.resize(cap, 0);
+        bytes.fill(0);
+        std::hint::black_box(bytes.as_mut_slice());
+        compiler_fence(Ordering::SeqCst);
+    }
+    bytes.clear();
+}
+
+/// Overwrites all allocated bytes of `s` with zeroes before releasing the buffer.
+fn scrub_secret_string(s: &mut String) {
+    let mut bytes = std::mem::take(s).into_bytes();
+    scrub_secret_vec(&mut bytes);
+}
+
 impl HostdConfig {
+    /// Overwrites all allocated bytes of `host_secret_key_hex` with zeroes and clears it.
+    pub fn scrub_secret_key(&mut self) {
+        scrub_secret_string(&mut self.host_secret_key_hex);
+    }
+
     /// Loads and validates a local JSON `HostdConfig` file from disk, enforcing
     /// non-symlink regular file + `0600`/`0400` + current-UID ownership (`#4322 #11`).
     pub fn load_from_file(path: &Path) -> Result<Self> {
@@ -355,58 +377,69 @@ impl HostdConfig {
     /// owner UID, 1 MiB cap) without running `validate()` yet (for CLI flag overrides such as
     /// `--key-file` or `sidecar`).
     pub fn load_from_file_unvalidated(path: &Path) -> Result<Self> {
-        let raw = read_private_secret_file(path, MAX_HOSTD_CONFIG_FILE_BYTES)?;
-        let mut cfg: Self = serde_json::from_str(&raw).map_err(|err| {
+        let mut raw = read_private_secret_file(path, MAX_HOSTD_CONFIG_FILE_BYTES)?;
+        let parsed: std::result::Result<Self, serde_json::Error> = serde_json::from_str(&raw);
+        scrub_secret_string(&mut raw);
+        let mut cfg = parsed.map_err(|err| {
+            let category = match err.classify() {
+                serde_json::error::Category::Io => "I/O error",
+                serde_json::error::Category::Syntax => "syntax error",
+                serde_json::error::Category::Data => "data/schema error",
+                serde_json::error::Category::Eof => "unexpected EOF",
+            };
             HostdError::Config(format!(
-                "failed to parse hostd config {}: {err}",
-                path.display()
+                "failed to parse hostd config {}: {category} at line {}, column {} (details redacted)",
+                path.display(),
+                err.line(),
+                err.column()
             ))
         })?;
         cfg.config_path = Some(path.to_path_buf());
         Ok(cfg)
     }
 
-    /// Atomically writes this `HostdConfig` to `path` with strict `0600` permissions on Unix.
+    /// Atomically writes this `HostdConfig` to `path` with strict `0600` permissions on Unix,
+    /// `0700` parent directory enforcement, ancestor/target symlink refusal, `O_NOFOLLOW` temp
+    /// file creation, and parent-directory `sync_all()`.
     pub fn save_to_file(&self, path: &Path) -> Result<()> {
-        let bytes = serde_json::to_vec_pretty(self).map_err(|err| {
+        let mut bytes = serde_json::to_vec_pretty(self).map_err(|err| {
             HostdError::Config(format!("failed to serialize hostd config: {err}"))
         })?;
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        std::fs::create_dir_all(parent)?;
-        let base_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("hostd.json");
-        let nonce = CONFIG_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = parent.join(format!(".{base_name}.tmp.{}.{nonce}", std::process::id()));
+        let write_res = write_strict_owner_file(path, &bytes, MAX_HOSTD_CONFIG_FILE_BYTES);
+        scrub_secret_vec(&mut bytes);
+        write_res?;
 
-        let write_res: std::io::Result<()> = (|| {
-            let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            let mut file = opts.open(&tmp_path)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-            }
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-            drop(file);
-            std::fs::rename(&tmp_path, path)?;
-            Ok(())
-        })();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
-        if let Err(err) = write_res {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(HostdError::Io(err));
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let dir = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(
+                    crate::sidecar::unix_o_nofollow() | crate::sidecar::unix_o_directory(),
+                )
+                .open(parent)
+                .map_err(|err| {
+                    HostdError::Config(format!(
+                        "failed opening hostd config parent {} with O_DIRECTORY|O_NOFOLLOW: {err}",
+                        parent.display()
+                    ))
+                })?;
+            let meta = dir.metadata().map_err(HostdError::Io)?;
+            let expected_uid = super::secret_io::current_effective_uid()?;
+            if parent != Path::new(".")
+                && parent != Path::new("/")
+                && meta.uid() == expected_uid
+                && (meta.permissions().mode() & 0o077) != 0
+            {
+                dir.set_permissions(std::fs::Permissions::from_mode(0o700))
+                    .map_err(HostdError::Io)?;
+            }
+            let _ = dir.sync_all();
         }
         Ok(())
     }
@@ -439,7 +472,7 @@ impl HostdConfig {
     /// `host_secret_key_hex`.
     pub fn secret_key_bytes(&self) -> Result<[u8; 32]> {
         let inline_trimmed = self.host_secret_key_hex.trim();
-        let hex_source = match (&self.host_secret_key_file, inline_trimmed.is_empty()) {
+        let mut hex_source = match (&self.host_secret_key_file, inline_trimmed.is_empty()) {
             (Some(key_path), true) => read_private_secret_file(key_path, MAX_HOSTD_KEY_FILE_BYTES)?,
             (Some(_), false) => {
                 return Err(HostdError::Config(
@@ -456,16 +489,20 @@ impl HostdConfig {
             }
         };
 
-        let decoded = hex::decode(hex_source.trim())
+        let decoded_res = hex::decode(hex_source.trim());
+        scrub_secret_string(&mut hex_source);
+        let mut decoded = decoded_res
             .map_err(|err| HostdError::Config(format!("invalid hex in host secret key: {err}")))?;
         if decoded.len() != 32 {
+            let len = decoded.len();
+            scrub_secret_vec(&mut decoded);
             return Err(HostdError::Config(format!(
-                "host secret key must decode to 32 bytes, got {}",
-                decoded.len()
+                "host secret key must decode to 32 bytes, got {len}"
             )));
         }
         let mut out = [0u8; 32];
         out.copy_from_slice(&decoded);
+        scrub_secret_vec(&mut decoded);
         Ok(out)
     }
 
@@ -816,4 +853,102 @@ pub(crate) fn enforce_inline_share_policy(
         UpstreamTarget::UnixSocket { .. } => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod wave4_tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn load_from_file_unvalidated_redacts_json_parse_error_and_save_hardens_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "hm-hostd-w4-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Malformed JSON containing a secret sentinel must NOT echo the secret in the parse error.
+        let secret_sentinel = "SECRET_SENTINEL_DEAD_BEEF_99887766";
+        let bad_path = dir.join("bad-hostd.json");
+        std::fs::write(
+            &bad_path,
+            format!("{{\"group_id\": \"{secret_sentinel}\", \"pen_apex\": 123}}"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bad_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let err = HostdConfig::load_from_file_unvalidated(&bad_path)
+            .expect_err("malformed JSON must fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("line 1") && msg.contains("details redacted"),
+            "expected redacted line/column parse error, got: {msg}"
+        );
+        assert!(
+            !msg.contains(secret_sentinel),
+            "parse error MUST NOT echo secret values from hostd.json: {msg}"
+        );
+
+        // save_to_file enforces 0700 parent dir, 0600 file, and refuses symlink target.
+        let sk = Ed25519SecretKey::generate().unwrap();
+        let mut cfg = HostdConfig {
+            group_id: GroupId::generate().unwrap(),
+            pen_apex: "pens.example".to_owned(),
+            host_secret_key_hex: hex::encode(sk.as_bytes()),
+            host_secret_key_file: None,
+            pinned_genesis_hash: Some(EntryHash([0x11; 32])),
+            pinned_pk_owner: Some(sk.public_key()),
+            min_owner_epoch: 1,
+            allowed_relay_urls: vec![],
+            allow_relay_disabled: true,
+            allow_insecure_http: false,
+            bind_addrs: vec![],
+            authority_log_path: None,
+            acme_storage_dir: None,
+            acme: None,
+            pen_slug_binding: None,
+            admission_voucher: None,
+            registry_watch: None,
+            ca_bundle: CaBundleConfig::default(),
+            sealed_sidecar: false,
+            upstream_policy: UpstreamPolicy::default(),
+            shares: vec![],
+            config_path: None,
+            shares_file: None,
+            pid_file: None,
+            cert_status_file: None,
+            max_streams_per_peer: DEFAULT_MAX_STREAMS_PER_PEER,
+            max_requests_per_share: DEFAULT_MAX_REQUESTS_PER_SHARE,
+            tls_handshake_timeout_ms: 5_000,
+            http_header_timeout_ms: 10_000,
+        };
+        let cfg_path = dir.join("hostd.json");
+        cfg.save_to_file(&cfg_path).unwrap();
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let link_target = dir.join("link.json");
+        std::os::unix::fs::symlink(&cfg_path, &link_target).unwrap();
+        assert!(cfg.save_to_file(&link_target).is_err());
+
+        // scrub_secret_key clears host_secret_key_hex.
+        assert!(!cfg.host_secret_key_hex.is_empty());
+        cfg.scrub_secret_key();
+        assert!(cfg.host_secret_key_hex.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

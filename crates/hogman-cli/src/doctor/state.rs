@@ -239,7 +239,21 @@ pub fn backup_and_reset_state_dir(plan: &StateResetPlan) -> anyhow::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&plan.backup_dir, std::fs::Permissions::from_mode(0o700));
+        if let Err(err) =
+            std::fs::set_permissions(&plan.backup_dir, std::fs::Permissions::from_mode(0o700))
+        {
+            tracing::warn!(
+                path = %plan.backup_dir.display(),
+                %err,
+                "failed setting 0700 permissions on state backup directory"
+            );
+            return Err(err).with_context(|| {
+                format!(
+                    "backup saved at '{}', but failed setting 0700 permissions on backup directory",
+                    plan.backup_dir.display()
+                )
+            });
+        }
     }
 
     ensure_private_dir(&plan.state_dir).with_context(|| {

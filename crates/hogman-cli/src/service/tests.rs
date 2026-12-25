@@ -1513,12 +1513,14 @@ fn b1_ensure_no_live_legacy_hostd_blocks_live_pid_and_flock_and_allows_stale_pid
     .unwrap();
 
     // 1. Live child process in pid_file WITHOUT sibling `.lock` -> MUST fail closed!
+    use std::os::unix::fs::PermissionsExt;
     let mut sleeper = std::process::Command::new("/bin/sleep")
         .arg("30")
         .spawn()
         .expect("spawn /bin/sleep");
     let live_pid = sleeper.id();
     std::fs::write(&pid_path, format!("{live_pid}\n")).unwrap();
+    std::fs::set_permissions(&pid_path, std::fs::Permissions::from_mode(0o600)).unwrap();
     let err = ensure_no_live_legacy_hostd(&state_dir)
         .expect_err("live PID in hostd.json pid_file must block daemon activation");
     assert!(
@@ -1591,7 +1593,9 @@ fn b1_ensure_no_live_legacy_hostd_skips_own_pid_without_lock_and_still_blocks_ch
     .unwrap();
 
     // Own PID in stale `hostd.pid` WITHOUT sibling `.lock` must NOT self-block (#5450).
+    use std::os::unix::fs::PermissionsExt;
     std::fs::write(&pid_path, format!("{}\n", std::process::id())).unwrap();
+    std::fs::set_permissions(&pid_path, std::fs::Permissions::from_mode(0o600)).unwrap();
     ensure_no_live_legacy_hostd(&state_dir)
         .expect("own PID in stale pid_file without .lock must not self-block");
 
@@ -1602,6 +1606,7 @@ fn b1_ensure_no_live_legacy_hostd_skips_own_pid_without_lock_and_still_blocks_ch
         .expect("spawn /bin/sleep");
     let child_pid = sleeper.id();
     std::fs::write(&pid_path, format!("{child_pid}\n")).unwrap();
+    std::fs::set_permissions(&pid_path, std::fs::Permissions::from_mode(0o600)).unwrap();
     let err = ensure_no_live_legacy_hostd(&state_dir)
         .expect_err("external live child PID without .lock must still block");
     assert!(
@@ -1868,6 +1873,66 @@ fn cc16_systemd_proc_scan_detects_live_same_uid_hostd_and_ignores_zombies_other_
         systemd::ensure_no_live_same_uid_proc(&missing_proc, "hogman-hostd", 1000).is_err(),
         "unreadable /proc root must fail closed"
     );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[cfg(unix)]
+#[test]
+fn cc08_legacy_pid_and_lock_files_enforce_owner_only_non_exec_mode_and_bounded_cmd_timeout() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = make_temp_dir("cc08-pid-mode");
+    let state_dir = tmp.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let gid = GroupId::generate().unwrap();
+    let pid_path = state_dir.join("hostd.pid");
+    let lock_path = crate::ops::pid_lock_path(&pid_path);
+    let hostd_json = state_dir.join("hostd.json");
+    std::fs::write(
+        &hostd_json,
+        serde_json::json!({
+            "group_id": gid.to_hex(),
+            "pid_file": pid_path,
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 0644 and 0700 hostd.pid must fail closed.
+    std::fs::write(&pid_path, format!("{}\n", std::process::id())).unwrap();
+    for bad_mode in [0o644u32, 0o640, 0o700] {
+        std::fs::set_permissions(&pid_path, std::fs::Permissions::from_mode(bad_mode)).unwrap();
+        let err = ensure_no_live_legacy_hostd(&state_dir)
+            .expect_err("unsafe hostd.pid permissions must fail closed");
+        assert!(
+            err.to_string().contains("unsafe permissions"),
+            "unexpected error for mode {:04o}: {err:#}",
+            bad_mode
+        );
+    }
+
+    // 0600 hostd.pid + 0644 hostd.pid.lock must fail closed on lock file mode.
+    std::fs::set_permissions(&pid_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(&lock_path, b"").unwrap();
+    std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let lock_err =
+        ensure_no_live_legacy_hostd(&state_dir).expect_err("0644 hostd.pid.lock must fail closed");
+    assert!(
+        lock_err.to_string().contains("unsafe permissions"),
+        "unexpected lock mode error: {lock_err:#}"
+    );
+
+    // 0600 hostd.pid + unlocked 0600 hostd.pid.lock passes cleanly.
+    std::fs::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    ensure_no_live_legacy_hostd(&state_dir).expect("0600 pid + unlocked 0600 lock should pass");
+
+    // Verify run_std_command_bounded enforces wall-clock timeout and kills hung child.
+    let mut hung = std::process::Command::new("/bin/sleep");
+    hung.arg("10");
+    let timeout_err = run_std_command_bounded(&mut hung, Duration::from_millis(80))
+        .expect_err("hung command must time out");
+    assert_eq!(timeout_err.kind(), io::ErrorKind::TimedOut);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

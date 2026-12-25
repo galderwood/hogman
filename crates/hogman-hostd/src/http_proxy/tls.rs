@@ -15,7 +15,9 @@ use rustls::{DigitallySignedStruct, RootCertStore, ServerConfig, SignatureScheme
 use rustls_pki_types::{CertificateDer, ServerName, UnixTime};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-use crate::config::parse_spki_sha256_pin;
+use crate::config::{
+    MAX_ACME_CUSTOM_ROOT_PEM_BYTES, parse_spki_sha256_pin, read_validated_pem_file,
+};
 use crate::{HostdError, Result};
 
 /// Single-SAN TLS certificate store and SNI resolver for `hogman-hostd`.
@@ -141,13 +143,8 @@ pub(super) fn build_upstream_tls_connector(
             .with_custom_certificate_verifier(verifier)
             .with_no_client_auth()
     } else if let Some(ca_path) = upstream_ca_pem {
-        let file = std::fs::File::open(ca_path).map_err(|err| {
-            HostdError::Config(format!(
-                "failed to open upstream_ca_pem {}: {err}",
-                ca_path.display()
-            ))
-        })?;
-        let mut reader = io::BufReader::new(file);
+        let pem_bytes = read_validated_pem_file(ca_path, MAX_ACME_CUSTOM_ROOT_PEM_BYTES)?;
+        let mut reader = io::Cursor::new(&pem_bytes);
         let mut store = RootCertStore::empty();
         for item in rustls_pemfile::certs(&mut reader) {
             let cert = item.map_err(|err| {
@@ -162,6 +159,12 @@ pub(super) fn build_upstream_tls_connector(
                     ca_path.display()
                 ))
             })?;
+        }
+        if store.is_empty() {
+            return Err(HostdError::Config(format!(
+                "upstream_ca_pem {} contains zero valid CA certificates",
+                ca_path.display()
+            )));
         }
         base_builder
             .with_root_certificates(store)

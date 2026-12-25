@@ -706,12 +706,22 @@ pub(crate) fn push_tracing_line(state: &mut TuiState, raw: &str) {
     }
 }
 
-pub(super) fn drain_tracing_logs(
-    state: &mut TuiState,
-    tracing_rx: &mut mpsc::UnboundedReceiver<String>,
-) {
-    while let Ok(line) = tracing_rx.try_recv() {
-        push_tracing_line(state, &line);
+/// Maximum tracing log lines drained into [`TuiState`] on a single event-loop tick (`CC-08`).
+pub(super) const MAX_TRACING_LINES_PER_TICK: usize = 64;
+
+pub(super) fn drain_tracing_logs(state: &mut TuiState, tracing_rx: &mut mpsc::Receiver<String>) {
+    for _ in 0..MAX_TRACING_LINES_PER_TICK {
+        match tracing_rx.try_recv() {
+            Ok(line) => push_tracing_line(state, &line),
+            Err(_) => break,
+        }
+    }
+    let dropped = super::super::tracing_sink::take_tui_tracing_dropped_delta();
+    if dropped > 0 {
+        state.push_log(
+            LogLevel::Warn,
+            format!("Dropped {dropped} tracing log event(s) due to TUI backpressure."),
+        );
     }
 }
 
@@ -763,4 +773,22 @@ pub(crate) fn drain_door_events_at(
         }
     }
     door_lifecycle_changed
+}
+
+#[cfg(test)]
+mod wave4_task_tests {
+    use super::*;
+
+    #[test]
+    fn drain_tracing_logs_caps_at_64_lines_per_tick() {
+        let mut state = TuiState::new(None, TuiSnapshot::default());
+        let (tx, mut rx) = mpsc::channel(256);
+        for i in 0..100 {
+            tx.try_send(format!("WARN unique-line-{i}")).unwrap();
+        }
+        drain_tracing_logs(&mut state, &mut rx);
+        assert_eq!(state.log_lines.len(), MAX_TRACING_LINES_PER_TICK);
+        drain_tracing_logs(&mut state, &mut rx);
+        assert_eq!(state.log_lines.len(), 100);
+    }
 }

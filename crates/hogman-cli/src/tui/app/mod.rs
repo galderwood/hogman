@@ -38,7 +38,9 @@ use super::render::{RenderOutput, render_with_output};
 use super::sanitize::{format_safe_error, sanitize_single_line};
 use super::state::{ActiveDoorView, LogLevel, TuiSnapshot, TuiState, load_tui_snapshot};
 use super::theme::Theme;
-use super::tracing_sink::{activate_tui_tracing_sink, deactivate_tui_tracing_sink};
+use super::tracing_sink::{
+    TUI_LOG_CHANNEL_CAPACITY, activate_tui_tracing_sink, deactivate_tui_tracing_sink,
+};
 
 #[cfg(test)]
 pub(crate) use self::keys::{
@@ -368,7 +370,7 @@ struct TerminalGuard {
 
 impl TerminalGuard {
     fn enter(
-        tracing_tx: mpsc::UnboundedSender<String>,
+        tracing_tx: mpsc::Sender<String>,
     ) -> anyhow::Result<(Terminal<CrosstermBackend<io::Stdout>>, Self)> {
         TUI_PANICKED.store(false, Ordering::SeqCst);
         let restored = Arc::new(AtomicBool::new(false));
@@ -513,7 +515,7 @@ pub(crate) async fn run_terminal_with_door(
     state.record_snapshot_diagnostics(None, &[]);
 
     let door = Arc::new(AsyncMutex::new(door));
-    let (tracing_tx, mut tracing_rx) = mpsc::unbounded_channel::<String>();
+    let (tracing_tx, mut tracing_rx) = mpsc::channel::<String>(TUI_LOG_CHANNEL_CAPACITY);
     let (mut terminal, guard) = TerminalGuard::enter(tracing_tx)?;
 
     let stop_flag = Arc::new(AtomicBool::new(false));
@@ -928,8 +930,8 @@ pub(crate) async fn run_terminal_with_door(
         }
         Some(Err(err)) => {
             eprintln!(
-                "Warning: failed shutting down door watcher cleanly: {}",
-                sanitize_single_line(&err.to_string())
+                "Warning: {}",
+                format_safe_error("failed shutting down door watcher cleanly", err)
             );
         }
     }

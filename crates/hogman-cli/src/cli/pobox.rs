@@ -593,7 +593,10 @@ mod tests {
             msg_id_hex: "bb".repeat(16),
             sent_at_unix: 1_750_000_010,
             received_at_unix: 1_750_000_011,
+            expires_at_unix: 1_750_604_811,
             byte_len: 512,
+            app: None,
+            content_type: None,
         }];
 
         let rendered = format_inbox_display(

@@ -12,6 +12,7 @@ mod pen;
 #[cfg(test)]
 pub(crate) use self::pen::{RecoverCliOptions, format_recovery_audit_summary, run_recover_with_io};
 pub mod pobox;
+mod proxy_url;
 pub(crate) mod runtime;
 mod server;
 mod service;
@@ -373,6 +374,9 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
             .map(|_| ())
         }
         Commands::Status { pen } => status::run_status(&ctx, &default_sock, pen),
+        Commands::ProxyUrl { pen, all } => {
+            Box::pin(proxy_url::run_proxy_url(&ctx, &default_sock, pen, all)).await
+        }
         Commands::Device { action } => Box::pin(device::run_device(&ctx, action)).await,
         Commands::Server { action } => Box::pin(server::run_server(&ctx, action)).await,
         Commands::Approve {

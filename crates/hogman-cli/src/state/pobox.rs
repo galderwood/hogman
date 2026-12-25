@@ -13,14 +13,15 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use hogman_dag::cbor::{
-    CborMapBuilder, CborMapReader, cbor_bytes, cbor_i64, decode_canonical_value_int_keys,
-    encode_canonical_value_int_keys, expect_bytes, expect_fixed_bytes, expect_i64,
+    CborMapBuilder, CborMapReader, cbor_bytes, cbor_i64, cbor_text, cbor_u16,
+    decode_canonical_value_int_keys, encode_canonical_value_int_keys, expect_bytes,
+    expect_fixed_bytes, expect_i64, expect_text, expect_u16,
 };
 use hogman_dag::pobox::{
     DoorSecret, MAX_AGENT_RESULT_BYTES, MAX_POBOX_ENVELOPE_BYTES, POBOX_CLOCK_SKEW_SECS,
     POBOX_ID_LEN,
 };
-use hogman_dag::{GROUP_ID_LEN, GroupId};
+use hogman_dag::{Ed25519PublicKey, GROUP_ID_LEN, GroupId};
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
@@ -53,8 +54,26 @@ const MAX_SENT_DMS_FILE_BYTES: usize = 4 * 1024 * 1024;
 /// Maximum number of locally persisted text inbox entries retained per pen.
 pub const MAX_INBOX_ENTRIES: usize = 5_000;
 
-/// Maximum number of locally persisted raw `AgentResult` blobs retained per pen.
-pub const MAX_AGENT_RESULTS: usize = 2_000;
+/// Maximum number of locally persisted `AgentResult` blobs retained per pen.
+pub const MAX_AGENT_RESULTS: usize = 500;
+
+/// Maximum cumulative disk size (16 MiB) of locally persisted `AgentResult` `.bin` blobs per pen.
+pub const MAX_AGENT_RESULTS_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+
+/// Local TTL (7 days) for persisted `AgentResult` blobs before sweeping.
+pub const AGENT_RESULT_TTL_SECS: u64 = 7 * 86_400;
+
+/// Current schema version for canonical CBOR [`AgentResultEnvelope`] payloads.
+pub const AGENT_RESULT_ENVELOPE_VERSION: u16 = 1;
+
+/// Maximum permitted JSON container nesting depth (`{...}` / `[...]`) in `AgentResult` payloads.
+pub const MAX_AGENT_RESULT_JSON_DEPTH: usize = 32;
+
+/// Maximum permitted length of `AgentResultEnvelope::app` (`^[a-z0-9][a-z0-9._/-]{0,63}$`).
+pub const MAX_AGENT_RESULT_APP_LEN: usize = 64;
+
+/// Maximum permitted length of `AgentResultEnvelope::content_type` (`<= 127` bytes).
+pub const MAX_AGENT_RESULT_CONTENT_TYPE_LEN: usize = 127;
 
 /// Maximum number of locally persisted sealed-at-rest `SecretDrop` blobs retained per pen.
 pub const MAX_SEALED_SECRETS: usize = 1_000;
@@ -671,6 +690,91 @@ impl PoboxReplayCache {
             {
                 return Ok(false);
             }
+        }
+
+        self.entries
+            .entry(sender_pk)
+            .or_default()
+            .insert(msg_id, sent_at_unix);
+        Ok(true)
+    }
+
+    /// Ensures `(sender_pk, msg_id)` is tombstoned in the replay cache without triggering
+    /// clock-jump pruning, closing the crash-between-index-and-replay resurrection window
+    /// when deleting a local `AgentResult`. Returns `Ok(true)` if the cache was modified.
+    pub(crate) fn ensure_tombstone(
+        &mut self,
+        sender_pk: [u8; 32],
+        msg_id: [u8; POBOX_ID_LEN],
+        sent_at_unix: i64,
+    ) -> Result<bool> {
+        self.ensure_tombstone_with_limits(
+            sender_pk,
+            msg_id,
+            sent_at_unix,
+            MAX_REPLAY_PER_SENDER,
+            MAX_REPLAY_PER_PEN,
+        )
+    }
+
+    pub(crate) fn ensure_tombstone_with_limits(
+        &mut self,
+        sender_pk: [u8; 32],
+        msg_id: [u8; POBOX_ID_LEN],
+        sent_at_unix: i64,
+        max_per_sender: usize,
+        max_per_pen: usize,
+    ) -> Result<bool> {
+        if self
+            .entries
+            .get(&sender_pk)
+            .is_some_and(|msgs| msgs.contains_key(&msg_id))
+        {
+            return Ok(false);
+        }
+        if let Some(&floor) = self.min_accepted_sent_at.get(&sender_pk)
+            && sent_at_unix <= floor
+        {
+            return Ok(false);
+        }
+
+        let sender_present = self.entries.contains_key(&sender_pk);
+        let active_senders = self.entries.len() + usize::from(!sender_present);
+        if active_senders > max_per_pen {
+            return Err(CliError::Config(format!(
+                "PO Box replay cache exceeded maximum active senders ({max_per_pen}); failing closed"
+            )));
+        }
+
+        let mut effective_cap = max_per_sender;
+        if self.total_entries() >= max_per_pen {
+            effective_cap = max_per_sender.min(max_per_pen / active_senders);
+            let senders: Vec<[u8; 32]> = self.entries.keys().copied().collect();
+            for s in senders {
+                self.evict_sender_to(&s, effective_cap);
+            }
+            if let Some(&floor) = self.min_accepted_sent_at.get(&sender_pk)
+                && sent_at_unix <= floor
+            {
+                return Ok(true);
+            }
+        }
+
+        if let Some(msgs) = self.entries.get(&sender_pk)
+            && msgs.len() >= effective_cap
+            && let Some((min_ts, _)) = min_entry(msgs)
+        {
+            if sent_at_unix <= min_ts {
+                let floor = self
+                    .min_accepted_sent_at
+                    .entry(sender_pk)
+                    .or_insert(sent_at_unix);
+                if sent_at_unix > *floor {
+                    *floor = sent_at_unix;
+                }
+                return Ok(true);
+            }
+            self.evict_sender_to(&sender_pk, effective_cap.saturating_sub(1));
         }
 
         self.entries
@@ -1423,6 +1527,343 @@ pub fn advance_shout_cursor(
     Ok(inbox.shout_cursor)
 }
 
+// ---------------------------------------------------------------------------
+// 4b. AgentResult canonical CBOR envelope codec, iterative JSON depth check,
+//     fault-isolated projection, indexed TTL/byte-cap storage, & delete
+// ---------------------------------------------------------------------------
+
+/// Validates an `AgentResult` application namespace against `^[a-z0-9][a-z0-9._/-]{0,63}$`.
+pub fn validate_agent_result_app(app: &str) -> Result<()> {
+    let bytes = app.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_AGENT_RESULT_APP_LEN {
+        return Err(CliError::Config(format!(
+            "invalid AgentResult app namespace: length {} out of bounds (1..={MAX_AGENT_RESULT_APP_LEN})",
+            bytes.len()
+        )));
+    }
+    if !matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9') {
+        return Err(CliError::Config(
+            "invalid AgentResult app namespace: must start with [a-z0-9]".to_owned(),
+        ));
+    }
+    if !bytes[1..]
+        .iter()
+        .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'.' | b'_' | b'/' | b'-'))
+    {
+        return Err(CliError::Config(
+            "invalid AgentResult app namespace: allowed characters are [a-z0-9._/-]".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn is_valid_mime_segment(seg: &str) -> bool {
+    let bytes = seg.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9')
+        && bytes[1..].iter().all(|b| {
+            matches!(
+                b,
+                b'a'..=b'z'
+                    | b'0'..=b'9'
+                    | b'!'
+                    | b'#'
+                    | b'$'
+                    | b'&'
+                    | b'^'
+                    | b'_'
+                    | b'.'
+                    | b'+'
+                    | b'-'
+            )
+        })
+}
+
+/// Strictly validates an `AgentResult` MIME `content_type` against
+/// `^[a-z0-9][a-z0-9!#$&^_.+-]{0,63}/[a-z0-9][a-z0-9!#$&^_.+-]{0,63}$` and `<= 127` bytes.
+pub fn validate_agent_result_content_type(content_type: &str) -> Result<()> {
+    if content_type.is_empty() || content_type.len() > MAX_AGENT_RESULT_CONTENT_TYPE_LEN {
+        return Err(CliError::Config(format!(
+            "invalid AgentResult content_type: length {} out of bounds (1..={MAX_AGENT_RESULT_CONTENT_TYPE_LEN})",
+            content_type.len()
+        )));
+    }
+    let Some((ty, sub)) = content_type.split_once('/') else {
+        return Err(CliError::Config(
+            "invalid AgentResult content_type: expected '<type>/<subtype>'".to_owned(),
+        ));
+    };
+    if !is_valid_mime_segment(ty) || !is_valid_mime_segment(sub) {
+        return Err(CliError::Config(
+            "invalid AgentResult content_type: violates strict MIME token syntax".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Iteratively verifies that UTF-8 JSON `bytes` do not nest `{...}` / `[...]` containers
+/// deeper than `max_depth` without any recursion (defeating stack-overflow poison pills).
+///
+/// Properly ignores brackets/braces inside quoted JSON string literals and backslash escapes.
+pub fn validate_json_nesting_depth(bytes: &[u8], max_depth: usize) -> Result<()> {
+    if std::str::from_utf8(bytes).is_err() {
+        return Err(CliError::Config(
+            "JSON payload is not valid UTF-8".to_owned(),
+        ));
+    }
+    let mut stack: Vec<u8> = Vec::with_capacity(max_depth.min(64));
+    let mut in_string = false;
+    let mut escaped = false;
+
+    for &b in bytes {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_string = true,
+            b'{' => {
+                if stack.len() >= max_depth {
+                    return Err(CliError::Config(format!(
+                        "JSON nesting depth exceeds maximum {max_depth}"
+                    )));
+                }
+                stack.push(b'}');
+            }
+            b'[' => {
+                if stack.len() >= max_depth {
+                    return Err(CliError::Config(format!(
+                        "JSON nesting depth exceeds maximum {max_depth}"
+                    )));
+                }
+                stack.push(b']');
+            }
+            b'}' | b']' if stack.pop() != Some(b) => {
+                return Err(CliError::Config(
+                    "mismatched or unexpected closing JSON delimiter".to_owned(),
+                ));
+            }
+            _ => {}
+        }
+    }
+    if in_string || !stack.is_empty() {
+        return Err(CliError::Config(
+            "unterminated JSON container or string".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Canonical CBOR envelope carried inside `MailBody::AgentResult(Vec<u8>)` (`<= 44 KiB`).
+///
+/// Wire map (integer keys only, RFC 8949 canonical CBOR, unknown keys rejected fail-closed):
+/// - `1`: `v` (`u16`, must equal `1`)
+/// - `2`: `app` (`tstr`, `^[a-z0-9][a-z0-9._/-]{0,63}$`)
+/// - `3`: `content_type` (`tstr`, strict MIME `type/subtype`, `<= 127` bytes)
+/// - `4`: `body` (`bstr`, raw payload bytes)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentResultEnvelope {
+    pub version: u16,
+    pub app: String,
+    pub content_type: String,
+    pub body: Vec<u8>,
+}
+
+impl AgentResultEnvelope {
+    /// Constructs a validated `v = 1` [`AgentResultEnvelope`].
+    pub fn new(
+        app: impl Into<String>,
+        content_type: impl Into<String>,
+        body: Vec<u8>,
+    ) -> Result<Self> {
+        let app = app.into();
+        let content_type = content_type.into();
+        validate_agent_result_app(&app)?;
+        validate_agent_result_content_type(&content_type)?;
+        Ok(Self {
+            version: AGENT_RESULT_ENVELOPE_VERSION,
+            app,
+            content_type,
+            body,
+        })
+    }
+
+    /// Enforces outbound send-time validation (envelope metadata, `<= 44 KiB` encoded CBOR,
+    /// JSON syntax + iterative nesting depth `<= 32` when `content_type == "application/json"`,
+    /// and valid UTF-8 when `content_type` starts with `"text/"`).
+    pub fn validate_for_send(&self) -> Result<()> {
+        if self.version != AGENT_RESULT_ENVELOPE_VERSION {
+            return Err(CliError::Config(format!(
+                "unsupported AgentResult envelope version {} (expected {AGENT_RESULT_ENVELOPE_VERSION})",
+                self.version
+            )));
+        }
+        validate_agent_result_app(&self.app)?;
+        validate_agent_result_content_type(&self.content_type)?;
+        if self.content_type == "application/json" {
+            validate_json_nesting_depth(&self.body, MAX_AGENT_RESULT_JSON_DEPTH)?;
+            let _: serde_json::Value = serde_json::from_slice(&self.body).map_err(|err| {
+                CliError::Config(format!(
+                    "AgentResult application/json payload is invalid JSON: {err}"
+                ))
+            })?;
+        } else if self.content_type.starts_with("text/") && std::str::from_utf8(&self.body).is_err()
+        {
+            return Err(CliError::Config(format!(
+                "AgentResult {} payload is not valid UTF-8",
+                self.content_type
+            )));
+        }
+        Ok(())
+    }
+
+    /// Encodes `self` into canonical integer-keyed RFC 8949 CBOR, failing closed if the total
+    /// encoded envelope exceeds [`MAX_AGENT_RESULT_BYTES`] (`44 KiB`).
+    pub fn to_canonical_cbor(&self) -> Result<Vec<u8>> {
+        if self.version != AGENT_RESULT_ENVELOPE_VERSION {
+            return Err(CliError::Config(format!(
+                "unsupported AgentResult envelope version {} (expected {AGENT_RESULT_ENVELOPE_VERSION})",
+                self.version
+            )));
+        }
+        validate_agent_result_app(&self.app)?;
+        validate_agent_result_content_type(&self.content_type)?;
+
+        let mut map = CborMapBuilder::new();
+        map.insert(1, cbor_u16(self.version))
+            .insert(2, cbor_text(self.app.as_str()))
+            .insert(3, cbor_text(self.content_type.as_str()))
+            .insert(4, cbor_bytes(self.body.as_slice()));
+        let encoded = encode_canonical_value_int_keys(&map.build())?;
+        if encoded.len() > MAX_AGENT_RESULT_BYTES {
+            return Err(CliError::Config(format!(
+                "AgentResult CBOR envelope ({} bytes) exceeds maximum {MAX_AGENT_RESULT_BYTES} bytes (never truncated)",
+                encoded.len()
+            )));
+        }
+        Ok(encoded)
+    }
+
+    /// Decodes a canonical integer-keyed [`AgentResultEnvelope`] fail-closed, rejecting
+    /// oversize (`> 44 KiB`), non-canonical CBOR, unknown keys, unsupported versions, and
+    /// invalid `app` or `content_type` fields.
+    pub fn from_canonical_cbor(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() > MAX_AGENT_RESULT_BYTES {
+            return Err(CliError::Config(format!(
+                "AgentResult CBOR envelope ({} bytes) exceeds maximum {MAX_AGENT_RESULT_BYTES} bytes",
+                bytes.len()
+            )));
+        }
+        let val = decode_canonical_value_int_keys(bytes)?;
+        let mut r = CborMapReader::new(&val)?;
+        let version = expect_u16(r.take_required(1)?)?;
+        if version != AGENT_RESULT_ENVELOPE_VERSION {
+            return Err(CliError::Config(format!(
+                "unsupported AgentResult envelope version {version} (expected {AGENT_RESULT_ENVELOPE_VERSION})"
+            )));
+        }
+        let app = expect_text(r.take_required(2)?)?.to_owned();
+        validate_agent_result_app(&app)?;
+        let content_type = expect_text(r.take_required(3)?)?.to_owned();
+        validate_agent_result_content_type(&content_type)?;
+        let body = expect_bytes(r.take_required(4)?)?.to_vec();
+        r.finish()?;
+        Ok(Self {
+            version,
+            app,
+            content_type,
+            body,
+        })
+    }
+}
+
+/// Fault-isolated JSON projection of a stored `AgentResult` blob for `api.sock` and
+/// `hogman inbox --watch --json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProjectedAgentResult {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body_b64: Option<String>,
+    pub envelope_valid: bool,
+}
+
+/// Projects raw `AgentResult` bytes into a fault-isolated [`ProjectedAgentResult`].
+///
+/// Never returns an error or panics on malformed CBOR, invalid envelope fields, invalid JSON,
+/// invalid UTF-8, or deeply nested JSON (`> 32` levels): isolates the offending item as
+/// `body: None`, `body_b64: Some(...)`, `envelope_valid: false`.
+pub fn project_agent_result(raw_bytes: &[u8]) -> ProjectedAgentResult {
+    let Ok(env) = AgentResultEnvelope::from_canonical_cbor(raw_bytes) else {
+        return ProjectedAgentResult {
+            app: None,
+            content_type: None,
+            body: None,
+            body_b64: Some(data_encoding::BASE64.encode(raw_bytes)),
+            envelope_valid: false,
+        };
+    };
+
+    if env.content_type == "application/json" {
+        if validate_json_nesting_depth(&env.body, MAX_AGENT_RESULT_JSON_DEPTH).is_ok()
+            && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&env.body)
+        {
+            return ProjectedAgentResult {
+                app: Some(env.app),
+                content_type: Some(env.content_type),
+                body: Some(val),
+                body_b64: None,
+                envelope_valid: true,
+            };
+        }
+        return ProjectedAgentResult {
+            app: Some(env.app),
+            content_type: Some(env.content_type),
+            body: None,
+            body_b64: Some(data_encoding::BASE64.encode(&env.body)),
+            envelope_valid: false,
+        };
+    }
+
+    if env.content_type.starts_with("text/") {
+        if let Ok(text) = std::str::from_utf8(&env.body) {
+            return ProjectedAgentResult {
+                app: Some(env.app),
+                content_type: Some(env.content_type),
+                body: Some(serde_json::Value::String(text.to_owned())),
+                body_b64: None,
+                envelope_valid: true,
+            };
+        }
+        return ProjectedAgentResult {
+            app: Some(env.app),
+            content_type: Some(env.content_type),
+            body: None,
+            body_b64: Some(data_encoding::BASE64.encode(&env.body)),
+            envelope_valid: false,
+        };
+    }
+
+    ProjectedAgentResult {
+        app: Some(env.app),
+        content_type: Some(env.content_type),
+        body: None,
+        body_b64: Some(data_encoding::BASE64.encode(&env.body)),
+        envelope_valid: true,
+    }
+}
+
 /// Metadata for a raw `AgentResult` blob stored separately (`0600`, never rendered raw to TTY).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1431,7 +1872,42 @@ pub struct AgentResultMeta {
     pub msg_id_hex: String,
     pub sent_at_unix: i64,
     pub received_at_unix: i64,
+    #[serde(default)]
+    pub expires_at_unix: u64,
     pub byte_len: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_type: Option<String>,
+}
+
+impl AgentResultMeta {
+    /// Returns the deterministic monotonic cursor `<received_at_unix>:<sender_pubkey_hex>:<msg_id_hex>`
+    /// used by [`list_agent_results_filtered`] so pagination remains stable even if an earlier
+    /// item is deleted or evicted.
+    pub fn cursor(&self) -> String {
+        format!(
+            "{}:{}:{}",
+            self.received_at_unix, self.sender_pubkey_hex, self.msg_id_hex
+        )
+    }
+
+    fn effective_expires_at_unix(&self) -> u64 {
+        if self.expires_at_unix > 0 {
+            self.expires_at_unix
+        } else {
+            (self.received_at_unix.max(0) as u64).saturating_add(AGENT_RESULT_TTL_SECS)
+        }
+    }
+}
+
+fn sort_agent_results_ascending(items: &mut [AgentResultMeta]) {
+    items.sort_by(|a, b| {
+        a.received_at_unix
+            .cmp(&b.received_at_unix)
+            .then_with(|| a.sender_pubkey_hex.cmp(&b.sender_pubkey_hex))
+            .then_with(|| a.msg_id_hex.cmp(&b.msg_id_hex))
+    });
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -1471,8 +1947,9 @@ fn read_agent_results_index_locked(
     else {
         return Ok(Vec::new());
     };
-    let parsed: AgentResultsIndexFile = serde_json::from_slice(&bytes)
+    let mut parsed: AgentResultsIndexFile = serde_json::from_slice(&bytes)
         .map_err(|err| CliError::Config(format!("corrupt agent results index: {err}")))?;
+    sort_agent_results_ascending(&mut parsed.items);
     Ok(parsed.items)
 }
 
@@ -1485,12 +1962,24 @@ struct BorrowedAgentResultsIndex<'a> {
 fn serialize_agent_results_index_bounded(
     items: &mut Vec<AgentResultMeta>,
     max_entries: usize,
-    max_bytes: usize,
+    max_total_bin_bytes: usize,
+    max_index_bytes: usize,
 ) -> Result<(Vec<u8>, Vec<AgentResultMeta>)> {
+    sort_agent_results_ascending(items);
     let mut evicted = Vec::new();
     if items.len() > max_entries {
         let excess = items.len() - max_entries;
         evicted.extend(items.drain(0..excess));
+    }
+
+    // Enforce cumulative `.bin` disk byte cap (evicting oldest-first).
+    let mut total_bin_bytes: usize = items
+        .iter()
+        .fold(0usize, |acc, item| acc.saturating_add(item.byte_len));
+    while total_bin_bytes > max_total_bin_bytes && !items.is_empty() {
+        let oldest = items.remove(0);
+        total_bin_bytes = total_bin_bytes.saturating_sub(oldest.byte_len);
+        evicted.push(oldest);
     }
 
     let serialize_slice = |slice: &[AgentResultMeta]| -> Result<Vec<u8>> {
@@ -1502,7 +1991,7 @@ fn serialize_agent_results_index_bounded(
     };
 
     let bytes = serialize_slice(items)?;
-    if bytes.len() <= max_bytes {
+    if bytes.len() <= max_index_bytes {
         return Ok((bytes, evicted));
     }
 
@@ -1511,7 +2000,7 @@ fn serialize_agent_results_index_bounded(
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
         let probe = serialize_slice(&items[mid..])?;
-        if probe.len() <= max_bytes {
+        if probe.len() <= max_index_bytes {
             hi = mid;
         } else {
             lo = mid + 1;
@@ -1519,9 +2008,9 @@ fn serialize_agent_results_index_bounded(
     }
     evicted.extend(items.drain(0..lo));
     let final_bytes = serialize_slice(items)?;
-    if final_bytes.len() > max_bytes {
+    if final_bytes.len() > max_index_bytes {
         return Err(CliError::Config(format!(
-            "agent results index ({} bytes) exceeds maximum {max_bytes}-byte limit",
+            "agent results index ({} bytes) exceeds maximum {max_index_bytes}-byte limit",
             final_bytes.len()
         )));
     }
@@ -1553,7 +2042,8 @@ fn store_agent_result_locked_with_limits(
     received_at_unix: i64,
     payload: &[u8],
     max_entries: usize,
-    max_bytes: usize,
+    max_total_bin_bytes: usize,
+    max_index_bytes: usize,
 ) -> Result<bool> {
     validate_sender_pubkey_hex(sender_pubkey_hex)?;
     if payload.len() > MAX_AGENT_RESULT_BYTES {
@@ -1571,6 +2061,11 @@ fn store_agent_result_locked_with_limits(
     {
         return Ok(false);
     }
+    let (app, content_type) = match AgentResultEnvelope::from_canonical_cbor(payload) {
+        Ok(env) => (Some(env.app), Some(env.content_type)),
+        Err(_) => (None, None),
+    };
+    let expires_at_unix = (received_at_unix.max(0) as u64).saturating_add(AGENT_RESULT_TTL_SECS);
     ensure_private_dir(&agent_results_dir(root_dir, group_id))?;
     atomic_write_private(&path, payload)?;
     items.push(AgentResultMeta {
@@ -1578,17 +2073,24 @@ fn store_agent_result_locked_with_limits(
         msg_id_hex: msg_id_hex.clone(),
         sent_at_unix,
         received_at_unix,
+        expires_at_unix,
         byte_len: payload.len(),
+        app,
+        content_type,
     });
-    let (bytes, evicted) =
-        serialize_agent_results_index_bounded(&mut items, max_entries, max_bytes)?;
+    let (bytes, evicted) = serialize_agent_results_index_bounded(
+        &mut items,
+        max_entries,
+        max_total_bin_bytes,
+        max_index_bytes,
+    )?;
     if !items
         .iter()
         .any(|e| e.sender_pubkey_hex == sender_pubkey_hex && e.msg_id_hex == msg_id_hex)
     {
         let _ = wipe_and_remove_private_file(&path);
         return Err(CliError::Config(format!(
-            "agent results index cannot fit entry within {max_bytes}-byte cap"
+            "agent results store cannot fit entry within limits (max_total_bin_bytes={max_total_bin_bytes}, max_index_bytes={max_index_bytes})"
         )));
     }
     atomic_write_private(&agent_results_index_path(root_dir, group_id), &bytes)?;
@@ -1598,9 +2100,11 @@ fn store_agent_result_locked_with_limits(
 
 /// Persists raw `AgentResult` bytes in a separate sender-scoped `0600` file
 /// (`<sender_pubkey_hex>_<msg_id_hex>.bin`) BEFORE calling `/ack`,
-/// deduplicated by `(sender_pubkey_hex, msg_id_hex)`, evicting oldest entries and unlinking their
-/// `.bin` blobs before writing so `index.json` never exceeds `MAX_AGENT_RESULTS_INDEX_BYTES`.
-/// Never logs or renders raw bytes.
+/// deduplicated by `(sender_pubkey_hex, msg_id_hex)`, keeping `index.json` sorted by
+/// `received_at_unix` ascending, indexing valid envelope `app`/`content_type`/`expires_at_unix`,
+/// and evicting oldest entries with zero-wipe before unlink so the pen never exceeds
+/// [`MAX_AGENT_RESULTS`] (`500` items), [`MAX_AGENT_RESULTS_TOTAL_BYTES`] (`16 MiB` `.bin` disk
+/// usage), or `MAX_AGENT_RESULTS_INDEX_BYTES`. Never logs or renders raw bytes.
 pub fn store_agent_result(
     store: &ClientStore,
     group_id: &GroupId,
@@ -1620,6 +2124,7 @@ pub fn store_agent_result(
         received_at_unix,
         payload,
         MAX_AGENT_RESULTS,
+        MAX_AGENT_RESULTS_TOTAL_BYTES,
         MAX_AGENT_RESULTS_INDEX_BYTES,
     )
 }
@@ -1653,16 +2158,275 @@ pub(crate) fn record_and_store_agent_result_atomic(
         now_unix,
         payload,
         MAX_AGENT_RESULTS,
+        MAX_AGENT_RESULTS_TOTAL_BYTES,
         MAX_AGENT_RESULTS_INDEX_BYTES,
     )?;
     cache.save_to_path(&rp_path)?;
     Ok(true)
 }
 
+/// Zero-wipes and deletes all expired `AgentResult` `.bin` blobs (`expires_at_unix <= now_unix`)
+/// for `group_id` and updates `index.json` atomically under exclusive `.state.lock`.
+/// Returns the number of expired items swept.
+pub fn sweep_expired_agent_results(
+    state_dir: &Path,
+    group_id: &GroupId,
+    now_unix: u64,
+) -> Result<usize> {
+    let _lock = acquire_state_lock_exclusive(state_dir)?;
+    let items = read_agent_results_index_locked(state_dir, group_id)?;
+    if items.is_empty() {
+        return Ok(0);
+    }
+    let mut kept = Vec::with_capacity(items.len());
+    let mut swept = 0usize;
+    for entry in items {
+        if entry.effective_expires_at_unix() <= now_unix {
+            let msg_id = decode_lower_hex_fixed::<POBOX_ID_LEN>(&entry.msg_id_hex, "msg_id")?;
+            let path =
+                agent_result_file_path(state_dir, group_id, &entry.sender_pubkey_hex, &msg_id)?;
+            wipe_and_remove_private_file(&path)?;
+            swept += 1;
+        } else {
+            kept.push(entry);
+        }
+    }
+    if swept > 0 {
+        let (bytes, evicted) = serialize_agent_results_index_bounded(
+            &mut kept,
+            MAX_AGENT_RESULTS,
+            MAX_AGENT_RESULTS_TOTAL_BYTES,
+            MAX_AGENT_RESULTS_INDEX_BYTES,
+        )?;
+        atomic_write_private(&agent_results_index_path(state_dir, group_id), &bytes)?;
+        wipe_evicted_agent_result_blobs(state_dir, group_id, &evicted);
+    }
+    Ok(swept)
+}
+
+/// Sender-scoped deletion of one local `AgentResult` blob: under exclusive `.state.lock`,
+/// zero-wipes & removes `<sender_hex>_<msg_id_hex>.bin`, removes the matching index entry, and
+/// ensures `(sender_peer_id, msg_id)` is tombstoned in `replay.json` if absent (closing the
+/// crash-between-index-and-replay resurrection window).
+///
+/// Returns `Ok(true)` if the blob or index entry existed and was deleted, `Ok(false)` otherwise.
+pub fn delete_agent_result(
+    state_dir: &Path,
+    group_id: &GroupId,
+    sender_peer_id: &Ed25519PublicKey,
+    msg_id: &[u8; POBOX_ID_LEN],
+) -> Result<bool> {
+    let sender_pubkey_hex = sender_peer_id.to_hex();
+    let sender_pk_bytes = *sender_peer_id.as_bytes();
+    let msg_id_hex = hex::encode(msg_id);
+    let path = agent_result_file_path(state_dir, group_id, &sender_pubkey_hex, msg_id)?;
+
+    let _lock = acquire_state_lock_exclusive(state_dir)?;
+    let file_existed = match path.symlink_metadata() {
+        Ok(_) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+        Err(err) => return Err(CliError::Io(err)),
+    };
+    if file_existed {
+        wipe_and_remove_private_file(&path)?;
+    }
+
+    let mut items = read_agent_results_index_locked(state_dir, group_id)?;
+    let mut removed_meta: Option<AgentResultMeta> = None;
+    if let Some(pos) = items
+        .iter()
+        .position(|e| e.sender_pubkey_hex == sender_pubkey_hex && e.msg_id_hex == msg_id_hex)
+    {
+        removed_meta = Some(items.remove(pos));
+        let (bytes, evicted) = serialize_agent_results_index_bounded(
+            &mut items,
+            MAX_AGENT_RESULTS,
+            MAX_AGENT_RESULTS_TOTAL_BYTES,
+            MAX_AGENT_RESULTS_INDEX_BYTES,
+        )?;
+        atomic_write_private(&agent_results_index_path(state_dir, group_id), &bytes)?;
+        wipe_evicted_agent_result_blobs(state_dir, group_id, &evicted);
+    }
+
+    let existed = file_existed || removed_meta.is_some();
+    if existed {
+        let tombstone_ts = removed_meta
+            .as_ref()
+            .map(|m| m.sent_at_unix)
+            .unwrap_or_else(crate::ops::unix_now_secs);
+        let rp_path = replay_path(state_dir, group_id);
+        let mut cache = PoboxReplayCache::load_from_path(&rp_path)?;
+        if cache.ensure_tombstone(sender_pk_bytes, *msg_id, tombstone_ts)? {
+            cache.save_to_path(&rp_path)?;
+        }
+    }
+
+    Ok(existed)
+}
+
+enum ParsedAgentResultCursor {
+    Composite {
+        received_at_unix: i64,
+        sender_pubkey_hex: String,
+        msg_id_hex: String,
+    },
+    SenderMsg {
+        sender_pubkey_hex: String,
+        msg_id_hex: String,
+    },
+    MsgId(String),
+}
+
+fn parse_agent_result_cursor(raw: &str) -> Result<ParsedAgentResultCursor> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CliError::Config(
+            "since cursor must not be empty".to_owned(),
+        ));
+    }
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    match parts.as_slice() {
+        [ts_str, sender, msg] => {
+            let received_at_unix = ts_str.parse::<i64>().map_err(|_| {
+                CliError::Config("invalid since cursor timestamp component".to_owned())
+            })?;
+            validate_sender_pubkey_hex(sender)?;
+            if !is_lower_hex_of_len(msg, POBOX_ID_LEN * 2) {
+                return Err(CliError::Config(
+                    "invalid since cursor msg_id component: expected 32 lowercase hex chars"
+                        .to_owned(),
+                ));
+            }
+            Ok(ParsedAgentResultCursor::Composite {
+                received_at_unix,
+                sender_pubkey_hex: (*sender).to_owned(),
+                msg_id_hex: (*msg).to_owned(),
+            })
+        }
+        [sender, msg] => {
+            validate_sender_pubkey_hex(sender)?;
+            if !is_lower_hex_of_len(msg, POBOX_ID_LEN * 2) {
+                return Err(CliError::Config(
+                    "invalid since cursor msg_id component: expected 32 lowercase hex chars"
+                        .to_owned(),
+                ));
+            }
+            Ok(ParsedAgentResultCursor::SenderMsg {
+                sender_pubkey_hex: (*sender).to_owned(),
+                msg_id_hex: (*msg).to_owned(),
+            })
+        }
+        [msg] => {
+            if !is_lower_hex_of_len(msg, POBOX_ID_LEN * 2) {
+                return Err(CliError::Config(
+                    "invalid since cursor: expected 32-hex msg_id or <ts>:<sender>:<msg_id>"
+                        .to_owned(),
+                ));
+            }
+            Ok(ParsedAgentResultCursor::MsgId((*msg).to_owned()))
+        }
+        _ => Err(CliError::Config(
+            "invalid since cursor syntax: expected <msg_id>, <sender>:<msg_id>, or <ts>:<sender>:<msg_id>"
+                .to_owned(),
+        )),
+    }
+}
+
+/// Queries indexed [`AgentResultMeta`] entries sorted by `received_at_unix` ascending,
+/// filtering by indexed `app`, optional `since_cursor`, and optional `limit` **strictly from
+/// `index.json` without reading any `.bin` files from disk**.
+pub fn list_agent_results_filtered(
+    state_dir: &Path,
+    group_id: &GroupId,
+    app_filter: Option<&str>,
+    since_cursor: Option<&str>,
+    limit: Option<usize>,
+) -> Result<Vec<AgentResultMeta>> {
+    if let Some(app) = app_filter {
+        validate_agent_result_app(app)?;
+    }
+    let parsed_cursor = since_cursor.map(parse_agent_result_cursor).transpose()?;
+
+    let _lock = acquire_state_lock_shared(state_dir)?;
+    let items = read_agent_results_index_locked(state_dir, group_id)?;
+
+    // Apply cursor over the full sorted index first so cursor positions stay consistent even
+    // when combined with `app_filter`.
+    let after_cursor: Vec<AgentResultMeta> = match parsed_cursor {
+        None => items,
+        Some(ParsedAgentResultCursor::Composite {
+            received_at_unix,
+            sender_pubkey_hex,
+            msg_id_hex,
+        }) => items
+            .into_iter()
+            .filter(|item| {
+                (
+                    item.received_at_unix,
+                    item.sender_pubkey_hex.as_str(),
+                    item.msg_id_hex.as_str(),
+                ) > (
+                    received_at_unix,
+                    sender_pubkey_hex.as_str(),
+                    msg_id_hex.as_str(),
+                )
+            })
+            .collect(),
+        Some(ParsedAgentResultCursor::SenderMsg {
+            sender_pubkey_hex,
+            msg_id_hex,
+        }) => {
+            if let Some(pos) = items.iter().position(|item| {
+                item.sender_pubkey_hex == sender_pubkey_hex && item.msg_id_hex == msg_id_hex
+            }) {
+                items.into_iter().skip(pos + 1).collect()
+            } else {
+                return Err(CliError::Config(format!(
+                    "since cursor '{sender_pubkey_hex}:{msg_id_hex}' not found in local agent results"
+                )));
+            }
+        }
+        Some(ParsedAgentResultCursor::MsgId(msg_id_hex)) => {
+            if let Some(pos) = items.iter().rposition(|item| item.msg_id_hex == msg_id_hex) {
+                items.into_iter().skip(pos + 1).collect()
+            } else {
+                return Err(CliError::Config(format!(
+                    "since cursor '{msg_id_hex}' not found in local agent results"
+                )));
+            }
+        }
+    };
+
+    let mut filtered: Vec<AgentResultMeta> = match app_filter {
+        Some(app) => after_cursor
+            .into_iter()
+            .filter(|item| item.app.as_deref() == Some(app))
+            .collect(),
+        None => after_cursor,
+    };
+
+    if let Some(max_items) = limit {
+        filtered.truncate(max_items);
+    }
+    Ok(filtered)
+}
+
 /// Lists metadata for all locally stored `AgentResult` blobs for `group_id`.
 pub fn list_agent_results(store: &ClientStore, group_id: &GroupId) -> Result<Vec<AgentResultMeta>> {
     let _lock = acquire_state_lock_shared(store.root_dir())?;
     read_agent_results_index_locked(store.root_dir(), group_id)
+}
+
+/// Loads raw `AgentResult` bytes from its sender-scoped private `0600` file rooted at `state_dir`.
+pub fn load_agent_result_bytes_in_dir(
+    state_dir: &Path,
+    group_id: &GroupId,
+    sender_pubkey_hex: &str,
+    msg_id: &[u8; POBOX_ID_LEN],
+) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    let path = agent_result_file_path(state_dir, group_id, sender_pubkey_hex, msg_id)?;
+    let _lock = acquire_state_lock_shared(state_dir)?;
+    read_private_file_bounded_readonly(&path, MAX_AGENT_RESULT_BYTES)
 }
 
 /// Loads raw `AgentResult` bytes from its sender-scoped private `0600` file.
@@ -1672,9 +2436,7 @@ pub fn load_agent_result_bytes(
     sender_pubkey_hex: &str,
     msg_id: &[u8; POBOX_ID_LEN],
 ) -> Result<Option<Zeroizing<Vec<u8>>>> {
-    let path = agent_result_file_path(store.root_dir(), group_id, sender_pubkey_hex, msg_id)?;
-    let _lock = acquire_state_lock_shared(store.root_dir())?;
-    read_private_file_bounded_readonly(&path, MAX_AGENT_RESULT_BYTES)
+    load_agent_result_bytes_in_dir(store.root_dir(), group_id, sender_pubkey_hex, msg_id)
 }
 
 // ---------------------------------------------------------------------------
@@ -2482,7 +3244,7 @@ mod tests {
         );
 
         // 2. AgentResult bounded eviction unlinks evicted `.bin` blobs from disk!
-        let tight_agent_cap = 1_100usize;
+        let tight_agent_cap = 1_200usize;
         for i in 1u64..=8 {
             let _lock = acquire_state_lock_exclusive(store.root_dir()).unwrap();
             store_agent_result_locked_with_limits(
@@ -2494,6 +3256,7 @@ mod tests {
                 2_000 + i as i64,
                 &[i as u8; 64],
                 4,
+                MAX_AGENT_RESULTS_TOTAL_BYTES,
                 tight_agent_cap,
             )
             .unwrap();
@@ -2614,6 +3377,472 @@ mod tests {
         assert!(save_door_secret_for_pen(&store, &kc, &door).is_err());
         assert!(load_door_secret(&kc, &door.door_id).unwrap().is_none());
         assert!(list_door_index(&store).unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_result_cbor_codec_validation_and_size_bounds() {
+        // 1. Valid canonical round-trip (JSON, text, binary).
+        let env = AgentResultEnvelope::new(
+            "ci-bot/v1.0_alpha-2",
+            "application/json",
+            br#"{"ok":true,"count":3}"#.to_vec(),
+        )
+        .unwrap();
+        env.validate_for_send().unwrap();
+        let cbor = env.to_canonical_cbor().unwrap();
+        let decoded = AgentResultEnvelope::from_canonical_cbor(&cbor).unwrap();
+        assert_eq!(decoded, env);
+
+        // Exact max-length boundaries: app=64 B, content_type=127 B.
+        let max_app = format!("a{}", "b".repeat(63));
+        assert_eq!(max_app.len(), 64);
+        assert!(validate_agent_result_app(&max_app).is_ok());
+        assert!(validate_agent_result_app(&format!("{max_app}x")).is_err());
+
+        let max_mime = format!("a{}/b{}", "x".repeat(62), "y".repeat(62));
+        assert_eq!(max_mime.len(), 127);
+        assert!(validate_agent_result_content_type(&max_mime).is_ok());
+        let over_mime = format!("a{}/b{}", "x".repeat(63), "y".repeat(62));
+        assert_eq!(over_mime.len(), 128);
+        assert!(validate_agent_result_content_type(&over_mime).is_err());
+
+        // 2. Invalid app namespaces rejected fail-closed.
+        for bad_app in [
+            "",
+            "UPPER",
+            "-leading-dash",
+            "/leading-slash",
+            ".leading-dot",
+            "_leading-underscore",
+            "has space",
+            "has\r\ncrlf",
+            "app:colon",
+            "app;semi",
+        ] {
+            assert!(
+                validate_agent_result_app(bad_app).is_err(),
+                "expected app {bad_app:?} to be rejected"
+            );
+        }
+
+        // 3. Invalid MIME types rejected fail-closed (CRLF, spaces, params, uppercase, oversize).
+        for bad_mime in [
+            "",
+            "application",
+            "application/",
+            "/json",
+            "application/json\r\nX-Injected: 1",
+            "application/json; charset=utf-8",
+            "application/json ",
+            " text/plain",
+            "Text/Plain",
+            "application/a/b",
+            "-type/sub",
+            "type/-sub",
+        ] {
+            assert!(
+                validate_agent_result_content_type(bad_mime).is_err(),
+                "expected MIME {bad_mime:?} to be rejected"
+            );
+        }
+        for good_mime in [
+            "application/json",
+            "text/plain",
+            "application/vnd.hogman.event+json",
+            "application/octet-stream",
+            "x-custom/a!#$&^_.+-0",
+        ] {
+            assert!(
+                validate_agent_result_content_type(good_mime).is_ok(),
+                "expected MIME {good_mime:?} to pass"
+            );
+        }
+
+        // 4. Unknown CBOR map key and wrong version rejected fail-closed.
+        let mut unknown_map = CborMapBuilder::new();
+        unknown_map
+            .insert(1, cbor_u16(1))
+            .insert(2, cbor_text("bot/v1"))
+            .insert(3, cbor_text("text/plain"))
+            .insert(4, cbor_bytes(b"hi".as_slice()))
+            .insert(99, cbor_text("unexpected"));
+        let unknown_cbor = encode_canonical_value_int_keys(&unknown_map.build()).unwrap();
+        assert!(AgentResultEnvelope::from_canonical_cbor(&unknown_cbor).is_err());
+
+        let mut bad_ver_map = CborMapBuilder::new();
+        bad_ver_map
+            .insert(1, cbor_u16(2))
+            .insert(2, cbor_text("bot/v1"))
+            .insert(3, cbor_text("text/plain"))
+            .insert(4, cbor_bytes(b"hi".as_slice()));
+        let bad_ver_cbor = encode_canonical_value_int_keys(&bad_ver_map.build()).unwrap();
+        assert!(AgentResultEnvelope::from_canonical_cbor(&bad_ver_cbor).is_err());
+
+        // 5. > 44 KiB rejected fail-closed on encode AND decode (never truncated).
+        let oversize = AgentResultEnvelope::new(
+            "bot/v1",
+            "application/octet-stream",
+            vec![0xab; MAX_AGENT_RESULT_BYTES],
+        )
+        .unwrap();
+        assert!(oversize.to_canonical_cbor().is_err());
+        let fake_oversize_raw = vec![0u8; MAX_AGENT_RESULT_BYTES + 1];
+        assert!(AgentResultEnvelope::from_canonical_cbor(&fake_oversize_raw).is_err());
+    }
+
+    #[test]
+    fn agent_result_json_depth_and_poison_pill_projection_isolation() {
+        fn nested_json_arrays(depth: usize) -> Vec<u8> {
+            let mut buf = Vec::with_capacity(depth * 2 + 1);
+            buf.extend(std::iter::repeat_n(b'[', depth));
+            buf.push(b'0');
+            buf.extend(std::iter::repeat_n(b']', depth));
+            buf
+        }
+
+        // Depth 32 passes; depth 33 and depth 20_000 fail cleanly without stack overflow.
+        let depth_32 = nested_json_arrays(MAX_AGENT_RESULT_JSON_DEPTH);
+        let depth_33 = nested_json_arrays(MAX_AGENT_RESULT_JSON_DEPTH + 1);
+        let depth_20k = nested_json_arrays(20_000);
+
+        assert!(validate_json_nesting_depth(&depth_32, MAX_AGENT_RESULT_JSON_DEPTH).is_ok());
+        assert!(validate_json_nesting_depth(&depth_33, MAX_AGENT_RESULT_JSON_DEPTH).is_err());
+        assert!(validate_json_nesting_depth(&depth_20k, MAX_AGENT_RESULT_JSON_DEPTH).is_err());
+
+        // Brackets inside quoted strings (with escaped quotes and escaped backslashes) do NOT count!
+        let string_with_brackets =
+            br#"{"msg":"[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[\\\"\\\\\"","ok":true}"#;
+        assert!(
+            validate_json_nesting_depth(string_with_brackets, MAX_AGENT_RESULT_JSON_DEPTH).is_ok()
+        );
+
+        // Projection 1: valid application/json with depth 32 -> inline body, envelope_valid=true.
+        let cbor_json_32 = AgentResultEnvelope::new("bot/v1", "application/json", depth_32.clone())
+            .unwrap()
+            .to_canonical_cbor()
+            .unwrap();
+        let proj_32 = project_agent_result(&cbor_json_32);
+        assert!(proj_32.envelope_valid);
+        assert_eq!(proj_32.app.as_deref(), Some("bot/v1"));
+        assert_eq!(proj_32.content_type.as_deref(), Some("application/json"));
+        assert!(proj_32.body.is_some());
+        assert!(proj_32.body_b64.is_none());
+
+        // Projection 2: depth 33 & 20_000 poison pills -> isolated, NO panic/error, envelope_valid=false.
+        for poison in [&depth_33, &depth_20k] {
+            let env =
+                AgentResultEnvelope::new("bot/v1", "application/json", poison.clone()).unwrap();
+            assert!(env.validate_for_send().is_err());
+            let cbor = env.to_canonical_cbor().unwrap();
+            let proj = project_agent_result(&cbor);
+            assert!(!proj.envelope_valid);
+            assert!(proj.body.is_none());
+            assert_eq!(
+                proj.body_b64.as_deref(),
+                Some(data_encoding::BASE64.encode(poison).as_str())
+            );
+        }
+
+        // Projection 3: malformed JSON inside application/json -> isolated, envelope_valid=false.
+        let bad_json_cbor =
+            AgentResultEnvelope::new("bot/v1", "application/json", b"{not valid json".to_vec())
+                .unwrap()
+                .to_canonical_cbor()
+                .unwrap();
+        let proj_bad_json = project_agent_result(&bad_json_cbor);
+        assert!(!proj_bad_json.envelope_valid);
+        assert!(proj_bad_json.body.is_none());
+        assert!(proj_bad_json.body_b64.is_some());
+
+        // Projection 4: valid text/* UTF-8 -> Value::String, envelope_valid=true; invalid UTF-8 -> false.
+        let text_cbor = AgentResultEnvelope::new("bot/v1", "text/plain", b"hello text".to_vec())
+            .unwrap()
+            .to_canonical_cbor()
+            .unwrap();
+        let proj_text = project_agent_result(&text_cbor);
+        assert!(proj_text.envelope_valid);
+        assert_eq!(
+            proj_text.body,
+            Some(serde_json::Value::String("hello text".to_owned()))
+        );
+        assert!(proj_text.body_b64.is_none());
+
+        let bad_utf8_cbor =
+            AgentResultEnvelope::new("bot/v1", "text/plain", vec![0xff, 0xfe, 0xfd])
+                .unwrap()
+                .to_canonical_cbor()
+                .unwrap();
+        let proj_bad_utf8 = project_agent_result(&bad_utf8_cbor);
+        assert!(!proj_bad_utf8.envelope_valid);
+        assert!(proj_bad_utf8.body.is_none());
+        assert!(proj_bad_utf8.body_b64.is_some());
+
+        // Projection 5: valid binary MIME -> body_b64, envelope_valid=true.
+        let bin_bytes = vec![0x00, 0x01, 0x02, 0xff];
+        let bin_cbor =
+            AgentResultEnvelope::new("bot/v1", "application/octet-stream", bin_bytes.clone())
+                .unwrap()
+                .to_canonical_cbor()
+                .unwrap();
+        let proj_bin = project_agent_result(&bin_cbor);
+        assert!(proj_bin.envelope_valid);
+        assert!(proj_bin.body.is_none());
+        assert_eq!(
+            proj_bin.body_b64.as_deref(),
+            Some(data_encoding::BASE64.encode(&bin_bytes).as_str())
+        );
+
+        // Projection 6: raw non-CBOR poison pill -> isolated, envelope_valid=false.
+        let raw_poison = b"\xff\xfe\xfdnot-cbor-at-all";
+        let proj_poison = project_agent_result(raw_poison);
+        assert!(!proj_poison.envelope_valid);
+        assert!(proj_poison.app.is_none());
+        assert!(proj_poison.content_type.is_none());
+        assert!(proj_poison.body.is_none());
+        assert_eq!(
+            proj_poison.body_b64.as_deref(),
+            Some(data_encoding::BASE64.encode(raw_poison).as_str())
+        );
+    }
+
+    #[test]
+    fn agent_result_delete_sender_scoped_tombstone_ttl_byte_cap_and_filtered_query() {
+        let dir = temp_store_dir("agent-hardening");
+        let store = ClientStore::open(dir.clone()).unwrap();
+        let gid = GroupId::generate().unwrap();
+        let sender_a_sk = hogman_dag::Ed25519SecretKey::generate().unwrap();
+        let sender_b_sk = hogman_dag::Ed25519SecretKey::generate().unwrap();
+        let sender_a = sender_a_sk.public_key();
+        let sender_b = sender_b_sk.public_key();
+        let sender_a_hex = sender_a.to_hex();
+        let sender_b_hex = sender_b.to_hex();
+        let shared_msg_id = msg_id_from_u64(42);
+        let now = 1_750_000_000i64;
+
+        let cbor_alpha =
+            AgentResultEnvelope::new("alpha/v1", "application/json", br#"{"n":1}"#.to_vec())
+                .unwrap()
+                .to_canonical_cbor()
+                .unwrap();
+        let cbor_beta = AgentResultEnvelope::new("beta/v1", "text/plain", b"from-b".to_vec())
+            .unwrap()
+            .to_canonical_cbor()
+            .unwrap();
+
+        // 1. Store same msg_id from two different senders WITHOUT writing replay.json
+        //    (simulating crash between index write and replay.json commit).
+        assert!(
+            store_agent_result(
+                &store,
+                &gid,
+                &sender_a_hex,
+                &shared_msg_id,
+                now,
+                now,
+                &cbor_alpha
+            )
+            .unwrap()
+        );
+        assert!(
+            store_agent_result(
+                &store,
+                &gid,
+                &sender_b_hex,
+                &shared_msg_id,
+                now,
+                now + 5,
+                &cbor_beta
+            )
+            .unwrap()
+        );
+        let listed = list_agent_results(&store, &gid).unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].app.as_deref(), Some("alpha/v1"));
+        assert_eq!(listed[0].content_type.as_deref(), Some("application/json"));
+        assert_eq!(
+            listed[0].expires_at_unix,
+            (now as u64) + AGENT_RESULT_TTL_SECS
+        );
+        assert_eq!(listed[1].app.as_deref(), Some("beta/v1"));
+
+        // Sender-scoped delete of sender_a leaves sender_b untouched AND tombstones replay.json!
+        assert!(delete_agent_result(&dir, &gid, &sender_a, &shared_msg_id).unwrap());
+        assert!(!delete_agent_result(&dir, &gid, &sender_a, &shared_msg_id).unwrap());
+        assert!(
+            load_agent_result_bytes_in_dir(&dir, &gid, &sender_a_hex, &shared_msg_id)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            load_agent_result_bytes_in_dir(&dir, &gid, &sender_b_hex, &shared_msg_id)
+                .unwrap()
+                .is_some()
+        );
+
+        // Post-delete resurrection via record_and_store_agent_result_atomic MUST be blocked!
+        let resurrected = record_and_store_agent_result_atomic(
+            &store,
+            &gid,
+            *sender_a.as_bytes(),
+            &sender_a_hex,
+            &shared_msg_id,
+            now,
+            now + 10,
+            &cbor_alpha,
+        )
+        .unwrap();
+        assert!(
+            !resurrected,
+            "tombstoned deleted AgentResult MUST NOT resurrect on replay"
+        );
+        assert!(
+            load_agent_result_bytes_in_dir(&dir, &gid, &sender_a_hex, &shared_msg_id)
+                .unwrap()
+                .is_none()
+        );
+
+        // 2. 7-day TTL sweep removes expired blobs (zero-wiped + unlinked) and keeps fresh ones.
+        let fresh_id = msg_id_from_u64(99);
+        assert!(
+            store_agent_result(
+                &store,
+                &gid,
+                &sender_b_hex,
+                &fresh_id,
+                now + 1000,
+                now + 1000,
+                &cbor_beta,
+            )
+            .unwrap()
+        );
+        // Sweep at (now + 5 + 7d) expires shared_msg_id (received at now + 5) but keeps fresh_id.
+        let swept =
+            sweep_expired_agent_results(&dir, &gid, ((now + 5) as u64) + AGENT_RESULT_TTL_SECS)
+                .unwrap();
+        assert_eq!(swept, 1);
+        assert!(
+            !agent_result_file_path(&dir, &gid, &sender_b_hex, &shared_msg_id)
+                .unwrap()
+                .exists()
+        );
+        assert!(
+            agent_result_file_path(&dir, &gid, &sender_b_hex, &fresh_id)
+                .unwrap()
+                .exists()
+        );
+
+        // 3. Indexed ?app filter + cursor + limit (never reads .bin files!).
+        let m1 = msg_id_from_u64(101);
+        let m2 = msg_id_from_u64(102);
+        let m3 = msg_id_from_u64(103);
+        let m4 = msg_id_from_u64(104);
+        // Insert intentionally out-of-order by received_at_unix to verify ascending sort.
+        store_agent_result(
+            &store,
+            &gid,
+            &sender_a_hex,
+            &m3,
+            now,
+            now + 3000,
+            &cbor_alpha,
+        )
+        .unwrap();
+        store_agent_result(
+            &store,
+            &gid,
+            &sender_a_hex,
+            &m1,
+            now,
+            now + 2000,
+            &cbor_alpha,
+        )
+        .unwrap();
+        store_agent_result(
+            &store,
+            &gid,
+            &sender_a_hex,
+            &m2,
+            now,
+            now + 2500,
+            &cbor_beta,
+        )
+        .unwrap();
+        store_agent_result(
+            &store,
+            &gid,
+            &sender_a_hex,
+            &m4,
+            now,
+            now + 3500,
+            &cbor_alpha,
+        )
+        .unwrap();
+
+        // Remove beta's .bin file on disk to prove indexed ?app=alpha/v1 query NEVER touches .bin!
+        let beta_path = agent_result_file_path(&dir, &gid, &sender_a_hex, &m2).unwrap();
+        fs::remove_file(&beta_path).unwrap();
+
+        let alpha_all =
+            list_agent_results_filtered(&dir, &gid, Some("alpha/v1"), None, None).unwrap();
+        assert_eq!(alpha_all.len(), 3);
+        assert_eq!(alpha_all[0].msg_id_hex, hex::encode(m1));
+        assert_eq!(alpha_all[1].msg_id_hex, hex::encode(m3));
+        assert_eq!(alpha_all[2].msg_id_hex, hex::encode(m4));
+
+        // Pagination with composite cursor survives even if cursor item is deleted afterwards!
+        let cursor_m1 = alpha_all[0].cursor();
+        assert!(delete_agent_result(&dir, &gid, &sender_a, &m1).unwrap());
+        let page =
+            list_agent_results_filtered(&dir, &gid, Some("alpha/v1"), Some(&cursor_m1), Some(1))
+                .unwrap();
+        assert_eq!(page.len(), 1);
+        assert_eq!(page[0].msg_id_hex, hex::encode(m3));
+
+        // Bare msg_id cursor also works for existing items.
+        let after_m3 =
+            list_agent_results_filtered(&dir, &gid, Some("alpha/v1"), Some(&hex::encode(m3)), None)
+                .unwrap();
+        assert_eq!(after_m3.len(), 1);
+        assert_eq!(after_m3[0].msg_id_hex, hex::encode(m4));
+
+        // 4. Cumulative `.bin` disk byte cap + item count cap oldest-first zero-wipe eviction.
+        assert_eq!(MAX_AGENT_RESULTS, 500);
+        assert_eq!(MAX_AGENT_RESULTS_TOTAL_BYTES, 16 * 1024 * 1024);
+        let cap_gid = GroupId::generate().unwrap();
+        // 3 items * 1_000 bytes with cap 2_000 bytes -> oldest item evicted and unlinked!
+        for i in 1u64..=3 {
+            let _lock = acquire_state_lock_exclusive(&dir).unwrap();
+            store_agent_result_locked_with_limits(
+                &dir,
+                &cap_gid,
+                &sender_a_hex,
+                &msg_id_from_u64(i),
+                now + i as i64,
+                now + i as i64,
+                &vec![i as u8; 1_000],
+                500,
+                2_000,
+                MAX_AGENT_RESULTS_INDEX_BYTES,
+            )
+            .unwrap();
+        }
+        let retained = list_agent_results(&store, &cap_gid).unwrap();
+        assert_eq!(retained.len(), 2);
+        assert_eq!(retained[0].msg_id_hex, hex::encode(msg_id_from_u64(2)));
+        assert_eq!(retained[1].msg_id_hex, hex::encode(msg_id_from_u64(3)));
+        assert!(
+            !agent_result_file_path(&dir, &cap_gid, &sender_a_hex, &msg_id_from_u64(1))
+                .unwrap()
+                .exists(),
+            "oldest .bin exceeding cumulative byte cap must be zero-wiped and unlinked"
+        );
+        assert!(
+            agent_result_file_path(&dir, &cap_gid, &sender_a_hex, &msg_id_from_u64(3))
+                .unwrap()
+                .exists()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

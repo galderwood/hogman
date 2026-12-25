@@ -60,6 +60,7 @@ pub(crate) use host_shares::extract_port_from_backend_addr;
 pub use host_shares::{
     PublishHostShareOutcome, PublishHostShareRequest, PublishShareTarget, RemoveHostShareOutcome,
     default_hostd_pid_path, default_shares_file_path, publish_host_share, remove_host_share,
+    validate_identity_headers_for_upstream, validate_identity_headers_for_web_url,
 };
 pub use hostd_config::{
     DEFAULT_ACME_NS1_URL, InitHostdConfigOutcome, InitHostdConfigRequest,

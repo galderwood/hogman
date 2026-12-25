@@ -20,7 +20,7 @@ use crate::ops::{
     default_acme_ns1_for_init_config, default_cert_status_path, default_shares_file_path,
     init_hostd_config, list_effective_shares, list_shares, load_cert_status_file_optional,
     parse_pen_target, poll_share_cert_status, publish_host_share, remove_host_share, remove_share,
-    resolve_pen, unix_now_secs,
+    resolve_pen, unix_now_secs, validate_identity_headers_for_web_url,
 };
 use crate::pac::{PacPenEntry, generate_static_pac};
 use crate::state::{ClientStore, LocalFileKeychain, canonical_share_scope_key};
@@ -75,12 +75,38 @@ pub(crate) fn infer_publish_target(
     download_only: bool,
     trusted_site: bool,
 ) -> anyhow::Result<PublishShareTarget> {
+    infer_publish_target_with_identity_headers(
+        raw_target,
+        game,
+        default_port,
+        download_only,
+        trusted_site,
+        false,
+        false,
+    )
+}
+
+/// Infers [`PublishShareTarget`] from positional `<target>` plus optional `--game`,
+/// `--default-port`, `--download-only`, `--trusted-site`, `--identity-headers`, and
+/// `--allow-lan-identity-headers`, enforcing fail-closed identity header target rules.
+pub(crate) fn infer_publish_target_with_identity_headers(
+    raw_target: &str,
+    game: Option<CliGameProto>,
+    default_port: Option<u16>,
+    download_only: bool,
+    trusted_site: bool,
+    identity_headers: bool,
+    allow_lan_identity_headers: bool,
+) -> anyhow::Result<PublishShareTarget> {
     let trimmed = raw_target.trim();
     if trimmed.is_empty() {
         bail!("share target must not be empty");
     }
     if download_only && trusted_site {
         bail!("--trusted-site cannot be combined with --download-only");
+    }
+    if allow_lan_identity_headers && !identity_headers {
+        bail!("--allow-lan-identity-headers requires --identity-headers");
     }
 
     if let Some(proto) = game {
@@ -89,6 +115,9 @@ pub(crate) fn infer_publish_target(
         }
         if trusted_site {
             bail!("--trusted-site is only valid for folder shares");
+        }
+        if identity_headers {
+            bail!("--identity-headers is only valid for web (HTTP/HTTPS) shares, not game shares");
         }
         return Ok(PublishShareTarget::Game {
             proto: proto.into(),
@@ -109,12 +138,23 @@ pub(crate) fn infer_publish_target(
         if trusted_site {
             bail!("--trusted-site is only valid for folder shares");
         }
+        if identity_headers {
+            let parsed_url = url::Url::parse(trimmed).map_err(|err| {
+                anyhow::anyhow!(
+                    "invalid web share URL '{}': {err}",
+                    sanitize_cli_display(trimmed)
+                )
+            })?;
+            validate_identity_headers_for_web_url(&parsed_url, true, allow_lan_identity_headers)?;
+        }
         return Ok(PublishShareTarget::Web {
             url: trimmed.to_owned(),
             upstream_host: None,
             upstream_ca_pem: None,
             upstream_cert_sha256: None,
             upstream_server_name: None,
+            identity_headers,
+            allow_lan_identity_headers,
         });
     }
 
@@ -126,12 +166,24 @@ pub(crate) fn infer_publish_target(
         if trusted_site {
             bail!("--trusted-site is only valid for folder shares");
         }
+        let normalized_url = format!("http://{trimmed}");
+        if identity_headers {
+            let parsed_url = url::Url::parse(&normalized_url).map_err(|err| {
+                anyhow::anyhow!(
+                    "invalid web share target '{}': {err}",
+                    sanitize_cli_display(trimmed)
+                )
+            })?;
+            validate_identity_headers_for_web_url(&parsed_url, true, allow_lan_identity_headers)?;
+        }
         return Ok(PublishShareTarget::Web {
-            url: format!("http://{trimmed}"),
+            url: normalized_url,
             upstream_host: None,
             upstream_ca_pem: None,
             upstream_cert_sha256: None,
             upstream_server_name: None,
+            identity_headers,
+            allow_lan_identity_headers,
         });
     }
 
@@ -145,6 +197,11 @@ pub(crate) fn infer_publish_target(
         || trimmed.starts_with("./")
         || trimmed.starts_with("../")
     {
+        if identity_headers {
+            bail!(
+                "--identity-headers is only valid for web (HTTP/HTTPS) shares, not folder shares"
+            );
+        }
         return Ok(PublishShareTarget::Folder {
             root_dir: PathBuf::from(trimmed),
             allow_directory_listing: true,
@@ -188,12 +245,14 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
         bail!("missing <target> for `hogman share {name} <target>`");
     };
 
-    let target = infer_publish_target(
+    let target = infer_publish_target_with_identity_headers(
         &raw_target,
         args.game,
         args.default_port,
         args.download_only,
         args.trusted_site,
+        args.identity_headers,
+        args.allow_lan_identity_headers,
     )?;
 
     if args.trusted_site {

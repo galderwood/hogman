@@ -8,6 +8,7 @@
 //! - Live `NativeHostSnapshot` (`0600` Unix socket) and `AdminDashboardSnapshot` publishing.
 
 mod autorenew;
+mod developer_api_config;
 mod hosting;
 mod ipc;
 mod lock_log;
@@ -35,6 +36,10 @@ pub use autorenew::{
     AUTO_RENEW_THRESHOLD_SECS, AUTO_RENEW_TTL_DAYS, AutoRenewPassReport,
     EXPIRING_GRANT_WARN_THRESHOLD_SECS, ExpiringCertGrantInfo, collect_expiring_cert_grants,
     run_autorenew_pass_for_pen,
+};
+pub use developer_api_config::{
+    DEVELOPER_API_CONFIG_FILENAME, DeveloperApiConfig, MAX_ALLOWED_PENS,
+    MAX_DEVELOPER_API_CONFIG_BYTES, developer_api_config_path, load_developer_api_config,
 };
 #[cfg(unix)]
 pub use ipc::{

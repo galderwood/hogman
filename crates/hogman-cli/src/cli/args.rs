@@ -151,6 +151,17 @@ pub enum Commands {
         pen: Option<String>,
     },
 
+    /// Print the local loopback HTTP CONNECT proxy URL (`http://127.0.0.1:<port>`) for a running pen.
+    ProxyUrl {
+        /// Pen slug or 64-hex `GroupID` (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long, conflicts_with = "all")]
+        pen: Option<String>,
+
+        /// List proxy URLs for all active pens with running daemon proxies.
+        #[arg(long, conflicts_with = "pen")]
+        all: bool,
+    },
+
     /// Manage personal devices in a pen (add another device for your member account).
     Device {
         #[command(subcommand)]
@@ -208,8 +219,8 @@ pub enum Commands {
         #[arg(long)]
         server: bool,
 
-        /// Return immediately after submitting the knock without polling for approval.
-        #[arg(long, hide = true)]
+        /// Print the 6-digit verification code and return immediately after submitting the knock without waiting up to 120s for owner approval (recommended for scripted/bot joins).
+        #[arg(long)]
         no_wait: bool,
 
         /// Skip automatic per-user background service installation (also honored via `HOGMAN_NO_SERVICE=1`).
@@ -795,6 +806,14 @@ pub struct ShareArgs {
     /// Disable the folder opaque-origin sandbox CSP (only use for folders whose HTML/JS you fully trust).
     #[arg(long, hide = true, conflicts_with = "download_only")]
     pub trusted_site: bool,
+
+    /// Inject verified `X-Hogman-Peer-Id`, `X-Hogman-Scope`, and `X-Hogman-Share` headers to local HTTP/HTTPS web upstreams (loopback only unless `--allow-lan-identity-headers` is also passed).
+    #[arg(long)]
+    pub identity_headers: bool,
+
+    /// Permit `--identity-headers` on non-loopback LAN HTTP/HTTPS web upstreams (requires `--identity-headers`).
+    #[arg(long, hide = true, requires = "identity_headers")]
+    pub allow_lan_identity_headers: bool,
 
     /// Optional override path to the local `0600` `shares.json` file.
     #[arg(long, hide = true)]

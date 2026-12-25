@@ -31,9 +31,10 @@ use hogman_dag::{
 
 use crate::registry_client::{PoboxDirectRejection, RegistryClient};
 use crate::state::{
-    ClientStore, InboxEntry, InboxKind, KeychainStore, PendingInboxMessage, delete_sealed_secret,
-    get_shout_cursor, read_sealed_secret, record_and_append_inbox_batch_atomic,
-    record_and_store_agent_result_atomic, record_and_store_sealed_secret_atomic,
+    AgentResultEnvelope, ClientStore, InboxEntry, InboxKind, KeychainStore, PendingInboxMessage,
+    delete_sealed_secret, get_shout_cursor, read_sealed_secret,
+    record_and_append_inbox_batch_atomic, record_and_store_agent_result_atomic,
+    record_and_store_sealed_secret_atomic, sweep_expired_agent_results,
     sweep_expired_sealed_secrets,
 };
 
@@ -118,7 +119,58 @@ fn random_bytes<const N: usize>() -> anyhow::Result<[u8; N]> {
     Ok(out)
 }
 
-/// Outcome of fanning out a direct PO Box message to a member handle's active devices.
+/// Recipient selector for [`send_direct_message`]: either member-handle fan-out to all
+/// active non-revoked devices of `@handle` (text / secret drops only), or mandatory single-device
+/// targeting by verified [`Ed25519PublicKey`] (required for `MailBody::AgentResult`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecipientTarget {
+    Handle(String),
+    Device(Ed25519PublicKey),
+}
+
+impl From<&str> for RecipientTarget {
+    fn from(handle: &str) -> Self {
+        Self::Handle(handle.to_owned())
+    }
+}
+
+impl From<&String> for RecipientTarget {
+    fn from(handle: &String) -> Self {
+        Self::Handle(handle.clone())
+    }
+}
+
+impl From<String> for RecipientTarget {
+    fn from(handle: String) -> Self {
+        Self::Handle(handle)
+    }
+}
+
+impl From<Ed25519PublicKey> for RecipientTarget {
+    fn from(device: Ed25519PublicKey) -> Self {
+        Self::Device(device)
+    }
+}
+
+/// Resolves a single exact device public key against live `state.active_devices()`, failing
+/// closed if the device is unknown, inactive, or in `state.revoked_pubkeys()`.
+pub fn resolve_recipient_device(
+    state: &AuthorityState,
+    device_pk: &Ed25519PublicKey,
+) -> anyhow::Result<(Ed25519PublicKey, HybridKemPublicKey)> {
+    if state.revoked_pubkeys().contains(device_pk) {
+        bail!("recipient device {} has been revoked", device_pk.to_hex());
+    }
+    let Some(rec) = state.active_devices().get(device_pk) else {
+        bail!(
+            "recipient device {} is not an active device in this pen",
+            device_pk.to_hex()
+        );
+    };
+    Ok((*device_pk, rec.ek.clone()))
+}
+
+/// Outcome of sending a direct PO Box message to a member handle's active devices or one device.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SendDirectOutcome {
     pub target_devices: Vec<Ed25519PublicKey>,
@@ -596,22 +648,14 @@ fn is_active_non_revoked_device(state: &AuthorityState, pk: &Ed25519PublicKey) -
     state.active_devices().contains_key(pk) && !state.revoked_pubkeys().contains(pk)
 }
 
-/// Seals and fans out a direct PO Box message (`TextMessage`, `SecretDrop`, or `AgentResult`)
-/// to every active non-revoked device belonging to `recipient_handle`, in batches of `<= 32`.
-///
-/// Partial success is returned explicitly in [`SendDirectOutcome`]. Never truncates oversize
-/// payloads and never logs message bodies or secrets.
-pub async fn send_direct_message(
+async fn send_direct_to_targets(
     client: &RegistryClient,
     sk_sender: &Ed25519SecretKey,
     state: &AuthorityState,
-    dir: &DirectorySnapshot,
-    recipient_handle: &str,
+    targets: Vec<(Ed25519PublicKey, HybridKemPublicKey)>,
     body: MailBody,
     now_unix: i64,
 ) -> anyhow::Result<SendDirectOutcome> {
-    validate_direct_body(&body)?;
-    let targets = resolve_recipient_devices(state, dir, recipient_handle)?;
     let group_id = state.group_id();
     let sender_pubkey = sk_sender.public_key();
 
@@ -654,6 +698,69 @@ pub async fn send_direct_message(
         accepted_msg_ids,
         rejected,
     })
+}
+
+/// Seals and sends a direct PO Box message (`TextMessage`, `SecretDrop`, or `AgentResult`)
+/// to either every active non-revoked device of a member handle (`RecipientTarget::Handle`)
+/// or a single verified active device (`RecipientTarget::Device`), in batches of `<= 32`.
+///
+/// `MailBody::AgentResult` strictly requires `RecipientTarget::Device` (zero `@handle` fan-out).
+/// Partial success is returned explicitly in [`SendDirectOutcome`]. Never truncates oversize
+/// payloads and never logs message bodies or secrets.
+pub async fn send_direct_message(
+    client: &RegistryClient,
+    sk_sender: &Ed25519SecretKey,
+    state: &AuthorityState,
+    dir: &DirectorySnapshot,
+    recipient: impl Into<RecipientTarget>,
+    body: MailBody,
+    now_unix: i64,
+) -> anyhow::Result<SendDirectOutcome> {
+    validate_direct_body(&body)?;
+    let target = recipient.into();
+    if matches!(body, MailBody::AgentResult(_)) && matches!(target, RecipientTarget::Handle(_)) {
+        bail!(
+            "MailBody::AgentResult requires single-device targeting (RecipientTarget::Device); @handle fan-out is forbidden"
+        );
+    }
+    let targets = match target {
+        RecipientTarget::Handle(raw_handle) => resolve_recipient_devices(state, dir, &raw_handle)?,
+        RecipientTarget::Device(device_pk) => vec![resolve_recipient_device(state, &device_pk)?],
+    };
+    send_direct_to_targets(client, sk_sender, state, targets, body, now_unix).await
+}
+
+/// Validates, canonical-CBOR encodes, and sends a typed [`AgentResultEnvelope`] directly to one
+/// verified active non-revoked peer device (`Ed25519PublicKey`; mandatory single-device
+/// targeting, zero `@handle` fan-out).
+///
+/// Fails closed on invalid `app` namespace, invalid MIME `content_type`, invalid JSON or JSON
+/// nesting depth `> 32` when `content_type == "application/json"`, invalid UTF-8 for `text/*`,
+/// encoded CBOR `> 44 KiB`, or inactive/revoked recipient device.
+#[allow(clippy::too_many_arguments)]
+pub async fn send_agent_result(
+    client: &RegistryClient,
+    sk_sender: &Ed25519SecretKey,
+    state: &AuthorityState,
+    recipient_device: Ed25519PublicKey,
+    app: &str,
+    content_type: &str,
+    body: &[u8],
+    now_unix: i64,
+) -> anyhow::Result<SendDirectOutcome> {
+    let envelope = AgentResultEnvelope::new(app, content_type, body.to_vec())?;
+    envelope.validate_for_send()?;
+    let encoded_cbor = envelope.to_canonical_cbor()?;
+    let target = resolve_recipient_device(state, &recipient_device)?;
+    send_direct_to_targets(
+        client,
+        sk_sender,
+        state,
+        vec![target],
+        MailBody::AgentResult(encoded_cbor),
+        now_unix,
+    )
+    .await
 }
 
 /// Seals and posts a `GMK`-encrypted `#pen` shout (`TextMessage` only) for `state.gmk_epoch()`.
@@ -873,6 +980,7 @@ pub async fn sync_direct_inbox(
     }
 
     outcome.swept_secrets = sweep_expired_sealed_secrets(store, &group_id, now_unix)?;
+    let _ = sweep_expired_agent_results(store.root_dir(), &group_id, now_unix.max(0) as u64)?;
     Ok(outcome)
 }
 
@@ -1682,20 +1790,35 @@ mod tests {
         .unwrap();
         assert_eq!(secret_out.accepted_msg_ids.len(), 2);
 
-        // 3. Send AgentResult to "bob" -> stored in isolated 0600 file.
+        // 3. Send AgentResult to Bob's exact device (handle fan-out is rejected fail-closed).
         let agent_payload = b"\x00\x01\xffraw-agent-output".to_vec();
+        assert!(
+            send_direct_message(
+                &client,
+                &pen.alice.sk,
+                &pen.state,
+                &pen.dir,
+                "bob",
+                MailBody::AgentResult(agent_payload.clone()),
+                now,
+            )
+            .await
+            .is_err(),
+            "AgentResult MUST reject @handle fan-out fail-closed"
+        );
         let agent_out = send_direct_message(
             &client,
             &pen.alice.sk,
             &pen.state,
             &pen.dir,
-            "bob",
+            RecipientTarget::Device(pen.bob.sk.public_key()),
             MailBody::AgentResult(agent_payload.clone()),
             now,
         )
         .await
         .unwrap();
-        assert_eq!(agent_out.accepted_msg_ids.len(), 2);
+        assert_eq!(agent_out.target_devices, vec![pen.bob.sk.public_key()]);
+        assert_eq!(agent_out.accepted_msg_ids.len(), 1);
 
         // Capture a copy of bob's queue before sync to test replay rejection + clean drain later.
         let replay_snapshot: Vec<([u8; POBOX_ID_LEN], Vec<u8>)> = mock_state
@@ -2713,6 +2836,201 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn send_agent_result_enforces_single_device_targeting_codec_and_delete_tombstone() {
+        use crate::state::{
+            MAX_AGENT_RESULT_JSON_DEPTH, delete_agent_result, list_agent_results_filtered,
+            project_agent_result,
+        };
+
+        let now = 1_750_000_000i64;
+        let mock_state = Arc::new(Mutex::new(MockPoboxState::default()));
+        let (url, server) = spawn_mock_pobox_server(Arc::clone(&mock_state)).await;
+        let client = RegistryClient::new(url.clone(), true).unwrap();
+        let pen = build_test_pen(url, now);
+        let gid = pen.state.group_id();
+        let bob_pk = pen.bob.sk.public_key();
+        let bob_laptop_pk = pen._bob_laptop.sk.public_key();
+
+        // 1. Valid JSON AgentResult targeted to Bob's primary device ONLY (Bob's laptop gets 0!).
+        let out = send_agent_result(
+            &client,
+            &pen.alice.sk,
+            &pen.state,
+            bob_pk,
+            "ci-bot/v1",
+            "application/json",
+            br#"{"status":"ok","build":42}"#,
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.target_devices, vec![bob_pk]);
+        assert_eq!(out.accepted_msg_ids.len(), 1);
+        let msg_id = out.accepted_msg_ids[0];
+        assert!(
+            mock_state
+                .lock()
+                .unwrap()
+                .direct_queues
+                .get(&bob_laptop_pk.to_hex())
+                .is_none_or(Vec::is_empty),
+            "single-device send_agent_result must NOT fan out to bob's second device"
+        );
+
+        // 2. Reject invalid app, invalid MIME, invalid JSON, deep JSON (>32), revoked/unknown device.
+        assert!(
+            send_agent_result(
+                &client,
+                &pen.alice.sk,
+                &pen.state,
+                bob_pk,
+                "BAD APP!",
+                "application/json",
+                b"{}",
+                now,
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            send_agent_result(
+                &client,
+                &pen.alice.sk,
+                &pen.state,
+                bob_pk,
+                "ci-bot/v1",
+                "application/json\r\nEvil: 1",
+                b"{}",
+                now,
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            send_agent_result(
+                &client,
+                &pen.alice.sk,
+                &pen.state,
+                bob_pk,
+                "ci-bot/v1",
+                "application/json",
+                b"{broken",
+                now,
+            )
+            .await
+            .is_err()
+        );
+        let mut too_deep = vec![b'['; MAX_AGENT_RESULT_JSON_DEPTH + 1];
+        too_deep.push(b'0');
+        too_deep.extend(std::iter::repeat_n(b']', MAX_AGENT_RESULT_JSON_DEPTH + 1));
+        assert!(
+            send_agent_result(
+                &client,
+                &pen.alice.sk,
+                &pen.state,
+                bob_pk,
+                "ci-bot/v1",
+                "application/json",
+                &too_deep,
+                now,
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            send_agent_result(
+                &client,
+                &pen.alice.sk,
+                &pen.state,
+                pen.charlie_revoked_sk.public_key(),
+                "ci-bot/v1",
+                "application/json",
+                b"{}",
+                now,
+            )
+            .await
+            .is_err()
+        );
+
+        // 3. Bob syncs -> indexed app + content_type + valid JSON projection.
+        let unacked_copy = mock_state
+            .lock()
+            .unwrap()
+            .direct_queues
+            .get(&bob_pk.to_hex())
+            .unwrap()
+            .clone();
+        let sync_out = sync_direct_inbox(
+            &client,
+            &pen.bob.store,
+            &pen.state,
+            &pen.bob.sk,
+            &pen.bob.kp,
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(sync_out.accepted_agent_results, 1);
+
+        let filtered = list_agent_results_filtered(
+            pen.bob.store.root_dir(),
+            &gid,
+            Some("ci-bot/v1"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].msg_id_hex, hex::encode(msg_id));
+        let raw = load_agent_result_bytes(
+            &pen.bob.store,
+            &gid,
+            &pen.alice.sk.public_key().to_hex(),
+            &msg_id,
+        )
+        .unwrap()
+        .unwrap();
+        let projected = project_agent_result(&raw);
+        assert!(projected.envelope_valid);
+        assert_eq!(projected.app.as_deref(), Some("ci-bot/v1"));
+        assert_eq!(
+            projected.body,
+            Some(serde_json::json!({"status": "ok", "build": 42}))
+        );
+
+        // 4. Delete AgentResult, then re-inject unacked copy -> MUST NOT resurrect!
+        assert!(
+            delete_agent_result(
+                pen.bob.store.root_dir(),
+                &gid,
+                &pen.alice.sk.public_key(),
+                &msg_id,
+            )
+            .unwrap()
+        );
+        mock_state
+            .lock()
+            .unwrap()
+            .direct_queues
+            .insert(bob_pk.to_hex(), unacked_copy);
+        let resync = sync_direct_inbox(
+            &client,
+            &pen.bob.store,
+            &pen.state,
+            &pen.bob.sk,
+            &pen.bob.kp,
+            now + 5,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resync.accepted_agent_results, 0);
+        assert_eq!(resync.duplicates_acked, 1);
+        assert!(list_agent_results(&pen.bob.store, &gid).unwrap().is_empty());
 
         server.abort();
     }

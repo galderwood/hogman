@@ -28,8 +28,8 @@ use crate::ops::{
 use crate::registry_client::RegistryClient;
 use crate::service::ServiceEnv;
 use crate::state::{
-    ClientStore, LocalFileKeychain, PenClientRecord, PenLifecycleStatus,
-    sweep_expired_sealed_secrets,
+    ClientStore, LocalFileKeychain, PenClientRecord, PenLifecycleStatus, SentDmEntry,
+    append_sent_dm_entry, sweep_expired_sealed_secrets,
 };
 
 use super::pobox_door::{
@@ -195,7 +195,7 @@ pub fn check_pen_mutable(pen: &AdminPenView) -> Result<(), String> {
 ///   or typed `y`/`yes` otherwise; `n`/`no` declines.
 /// - `ApproveEscalation`: requires exact case-sensitive `SERVER` or `OWNER-HANDLE`; `n`/`no`
 ///   declines.
-/// - `KickDevice`: requires exact case-sensitive `KICK` when `require_exact_kick` (`[SRV]` or
+/// - `KickDevice`: requires exact case-sensitive `KICK` when `require_exact_kick` (`[HOST]` or
 ///   secondary owner-handle), or typed `y`/`yes`/`KICK` for personal non-owner-handle devices.
 pub fn evaluate_modal_confirmation(modal: &ModalState, raw_input: &str) -> ModalConfirmDecision {
     let trimmed = raw_input.trim();
@@ -744,6 +744,7 @@ pub async fn execute_send_dm(
         }
     };
 
+    let sent_body = body_text.clone();
     match send_direct_message(
         &client,
         &sk_device,
@@ -760,9 +761,27 @@ pub async fn execute_send_dm(
             let accepted = out.accepted_msg_ids.len();
             let total = out.target_devices.len();
             let mut logs = Vec::new();
-            let summary = format!(
-                "Sent DM to @{safe_recipient}: {accepted}/{total} device(s) accepted (DMs do not echo in local inbox)."
-            );
+            if accepted > 0
+                && let Some(first_msg_id) = out.accepted_msg_ids.first()
+                && let Err(err) = append_sent_dm_entry(
+                    &store,
+                    &rec.group_id,
+                    SentDmEntry {
+                        msg_id_hex: hex::encode(first_msg_id),
+                        recipient: recipient.clone(),
+                        sent_at_unix: now_unix,
+                        body_text: sent_body,
+                        delivered_devices: accepted,
+                    },
+                )
+            {
+                logs.push((
+                    LogLevel::Warn,
+                    format_safe_error("Could not persist local sent DM echo", err),
+                ));
+            }
+            let summary =
+                format!("Sent DM to @{safe_recipient} ({accepted}/{total} device(s) accepted).");
             let level = if out.rejected.is_empty() {
                 LogLevel::Ok
             } else {
@@ -792,6 +811,7 @@ pub async fn execute_send_dm(
             ActionReport {
                 logs,
                 toast: Some((level, toast_msg)),
+                refresh_snapshot: accepted > 0,
                 focus_messages_tab: out.rejected.is_empty(),
                 focus_activity_tab: !out.rejected.is_empty(),
                 ..ActionReport::default()

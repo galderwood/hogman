@@ -19,11 +19,11 @@ use crate::daemon::{
 use crate::service::{ServiceKind, ServicePlatform, ServiceStatus};
 
 use super::app::{
-    BgApplyOutcome, BgTaskResult, DoorController, DoorEvent, DoorFuture, DoorKnockDecision,
-    DoorKnockResolution, KeyAction, PassiveApprovalsResult, apply_action_report,
+    AttachDoorOutcome, BgApplyOutcome, BgTaskResult, DoorController, DoorEvent, DoorFuture,
+    DoorKnockDecision, DoorKnockResolution, KeyAction, PassiveApprovalsResult, apply_action_report,
     apply_bg_task_result, apply_passive_approvals_result, apply_snapshot_if_current,
     check_tui_panicked, drain_door_events_at, handle_key_event_at, handle_paste_event,
-    resolve_copy_payload,
+    push_tracing_line, resolve_copy_payload,
 };
 use super::commands::{
     ActionReport, CommandContext, ModalConfirmDecision, check_pen_mutable,
@@ -35,7 +35,8 @@ use super::osc8::{
     Osc8Link, build_validated_share_https_url, emit_osc8_links, validate_osc8_https_url,
 };
 use super::render::{
-    RenderOutput, render, render_with_output, render_with_output_at, wrap_lines_to_width,
+    RenderOutput, abbreviate_hex, kv_line, render, render_with_output, render_with_output_at,
+    wrap_line_with_hanging_indent, wrap_lines_to_width,
 };
 use super::sanitize::{
     escape_live_input_preserving_spaces, format_safe_error, sanitize_multiline,
@@ -388,6 +389,14 @@ impl DoorController for QueueDoorController {
         Box::pin(async { anyhow::bail!("unused") })
     }
 
+    fn attach<'a>(
+        &'a mut self,
+        _pen_slug: &'a str,
+        _door_id_hex: &'a str,
+    ) -> DoorFuture<'a, anyhow::Result<AttachDoorOutcome>> {
+        Box::pin(async { Ok(AttachDoorOutcome::MissingLocalSecret) })
+    }
+
     fn close<'a>(
         &'a mut self,
         _pen_slug: Option<&'a str>,
@@ -494,10 +503,15 @@ fn render_strips_ansi_bombs_from_all_untrusted_fields_and_escapes_zwsp() {
         pinned: false,
     });
     state.push_log(LogLevel::Info, bomb);
+    state.expand_member(bomb);
+    let member_keys = state.member_panel_keys();
+    state
+        .panel_state_mut(FocusPanel::Members)
+        .select_index(0, &member_keys);
 
     for (focus, tab) in [
         (FocusPanel::Pens, RightTab::Details),
-        (FocusPanel::Devices, RightTab::Details),
+        (FocusPanel::Members, RightTab::Details),
         (FocusPanel::Shares, RightTab::Details),
         (FocusPanel::Pens, RightTab::Messages),
         (FocusPanel::Pens, RightTab::Activity),
@@ -515,10 +529,10 @@ fn render_strips_ansi_bombs_from_all_untrusted_fields_and_escapes_zwsp() {
             );
         }
         assert!(rendered.contains("SAFE"));
-        if focus == FocusPanel::Devices && tab == RightTab::Details {
+        if focus == FocusPanel::Members && tab == RightTab::Details {
             assert!(
                 rendered.contains("laptop\\u{200b}"),
-                "expected escaped U+200B in device view:\n{rendered}"
+                "expected escaped U+200B in member/device view:\n{rendered}"
             );
         }
     }
@@ -584,7 +598,7 @@ fn render_all_sizes_and_tiny_fallback_without_panic() {
     let text120 = buffer_text(&term120);
     assert!(text120.contains("Doors & Requests"));
     assert!(text120.contains("[1] Pens"));
-    assert!(text120.contains("[2] Devices"));
+    assert!(text120.contains("[2] Members"));
     assert!(text120.contains("[3] Shares"));
     assert!(text120.contains("Details"));
     assert!(text120.contains("Messages"));
@@ -850,7 +864,7 @@ fn keymap_navigation_focus_tabs_scrolling_and_k_is_never_kick() {
     // 1..4 & Tab/BackTab focus panels; focusing [4] triggers passive RefreshApprovals.
     assert_eq!(state.focus, FocusPanel::Pens);
     assert_eq!(press(&mut state, KeyCode::Char('2'), now), KeyAction::None);
-    assert_eq!(state.focus, FocusPanel::Devices);
+    assert_eq!(state.focus, FocusPanel::Members);
     assert_eq!(press(&mut state, KeyCode::Tab, now), KeyAction::None);
     assert_eq!(state.focus, FocusPanel::Shares);
     assert_eq!(
@@ -864,12 +878,12 @@ fn keymap_navigation_focus_tabs_scrolling_and_k_is_never_kick() {
     assert_eq!(press(&mut state, KeyCode::BackTab, now), KeyAction::None);
     assert_eq!(state.focus, FocusPanel::Shares);
 
-    // In [2] Devices: `j` moves down, `k` strictly moves UP and NEVER opens KickDevice!
+    // In [2] Members: `j` moves down, `k` strictly moves UP and NEVER opens KickDevice!
     let _ = press(&mut state, KeyCode::Char('2'), now);
     let _ = press(&mut state, KeyCode::Char('j'), now);
-    assert_eq!(state.panel_state(FocusPanel::Devices).selected_index, 1);
+    assert_eq!(state.panel_state(FocusPanel::Members).selected_index, 1);
     let _ = press(&mut state, KeyCode::Char('k'), now);
-    assert_eq!(state.panel_state(FocusPanel::Devices).selected_index, 0);
+    assert_eq!(state.panel_state(FocusPanel::Members).selected_index, 0);
     assert!(state.modal.is_none(), "k must NEVER trigger KickDevice");
 
     // `[` / `]` switch right tabs and clear unread badges.
@@ -968,8 +982,11 @@ fn copy_y_allowlist_for_all_panels_and_live_door_band() {
     state.focus = FocusPanel::Pens;
     assert_eq!(resolve_copy_payload(&state).unwrap().0, "homepen");
 
-    // [2] Devices -> Key ID fingerprint
-    state.focus = FocusPanel::Devices;
+    // [2] Members -> @handle on member row, Key ID fingerprint on expanded device row
+    state.focus = FocusPanel::Members;
+    assert_eq!(resolve_copy_payload(&state).unwrap().0, "@alice");
+    let _ = press(&mut state, KeyCode::Enter, now); // expand @alice
+    let _ = press(&mut state, KeyCode::Char('j'), now); // select laptop
     assert_eq!(
         resolve_copy_payload(&state).unwrap().0,
         "AAAA-AAAA-AAAA-AAAA"
@@ -1042,9 +1059,15 @@ fn copy_y_allowlist_for_all_panels_and_live_door_band() {
 fn confirmation_debounce_repeat_rejection_and_exact_tokens() {
     let t0 = Instant::now();
     let mut state = sample_populated_state();
-    state.focus = FocusPanel::Devices;
+    state.focus = FocusPanel::Members;
 
-    // 1. Self-kick of active owner device is strictly blocked!
+    // 0. Pressing `x` on a collapsed member row expands it safely without opening KickDevice!
+    let _ = press(&mut state, KeyCode::Char('x'), t0);
+    assert!(state.modal.is_none());
+    assert!(state.is_member_expanded("alice"));
+
+    // 1. Self-kick of active owner device (`alice / laptop`, index 1) is strictly blocked!
+    let _ = press(&mut state, KeyCode::Char('j'), t0);
     let _ = press(&mut state, KeyCode::Char('x'), t0);
     assert!(state.modal.is_none());
     assert!(state.log_lines.iter().any(|l| {
@@ -1052,7 +1075,7 @@ fn confirmation_debounce_repeat_rejection_and_exact_tokens() {
             .contains("Cannot kick this active owner device — use hogman recover")
     }));
 
-    // 2. Secondary owner-handle device (`owner-ipad`, index 1) requires exact case-sensitive `KICK`!
+    // 2. Secondary owner-handle device (`owner-ipad`, index 2) requires exact case-sensitive `KICK`!
     let _ = press(&mut state, KeyCode::Char('j'), t0);
     let _ = press(&mut state, KeyCode::Char('x'), t0);
     assert!(matches!(
@@ -1117,8 +1140,10 @@ fn confirmation_debounce_repeat_rejection_and_exact_tokens() {
         }
     );
 
-    // 3. Server `[SRV]` (`bob / nas-box`, index 2) ALSO requires exact `KICK`!
-    let _ = press(&mut state, KeyCode::Char('j'), t0);
+    // 3. Hosting `[HOST]` device (`bob / nas-box`) ALSO requires exact `KICK`!
+    let _ = press(&mut state, KeyCode::Char('j'), t0); // @bob member row
+    let _ = press(&mut state, KeyCode::Enter, t0); // expand @bob
+    let _ = press(&mut state, KeyCode::Char('j'), t0); // nas-box
     let _ = press(&mut state, KeyCode::Char('x'), t0);
     assert!(matches!(
         state.modal,
@@ -1142,8 +1167,10 @@ fn confirmation_debounce_repeat_rejection_and_exact_tokens() {
     );
     state.close_modal();
 
-    // 4. Personal non-owner device (`carol / carol-phone`, index 3) accepts `y`, `yes`, or `KICK`!
-    let _ = press(&mut state, KeyCode::Char('j'), t0);
+    // 4. Non-host, non-owner device (`carol / carol-phone`) accepts `y`, `yes`, or `KICK`!
+    let _ = press(&mut state, KeyCode::Char('j'), t0); // @carol member row
+    let _ = press(&mut state, KeyCode::Enter, t0); // expand @carol
+    let _ = press(&mut state, KeyCode::Char('j'), t0); // carol-phone
     let _ = press(&mut state, KeyCode::Char('x'), t0);
     assert!(matches!(
         state.modal,
@@ -1406,7 +1433,7 @@ fn mutation_guards_block_frozen_quarantined_pending_delete_and_pending_but_allow
         for (panel, key) in [
             (FocusPanel::Pens, KeyCode::Char('o')),
             (FocusPanel::DoorsRequests, KeyCode::Char('a')),
-            (FocusPanel::Devices, KeyCode::Char('x')),
+            (FocusPanel::Members, KeyCode::Char('x')),
             (FocusPanel::Shares, KeyCode::Char('n')),
             (FocusPanel::Pens, KeyCode::Char('m')),
             (FocusPanel::Pens, KeyCode::Char('s')),
@@ -1550,25 +1577,128 @@ fn open_door_config_uses_streaming_default_for_owner_and_single_use_for_non_owne
         }
     );
 
-    // 3. Existing shell-opened door opens OpenDoorAlreadyExists; `c` triggers CloseDoor(reopen_after: true).
+    // 3. Existing shell-opened door emits AttachDoor on `o` and on `Enter` in [4] Doors & Requests.
     let mut existing = sample_multi_pen_state();
+    let persisted_hex = "ab".repeat(16);
+    let persisted_exp = crate::ops::unix_now_secs() + 1800;
     existing.snapshot.open_doors_by_pen.insert(
         "pen-a".to_owned(),
         PersistedDoorBanner {
-            door_id_hex: "ab".repeat(16),
-            expires_at_unix: crate::ops::unix_now_secs() + 1800,
+            door_id_hex: persisted_hex.clone(),
+            expires_at_unix: persisted_exp,
         },
     );
-    let _ = press(&mut existing, KeyCode::Char('o'), now);
+    existing.sync_all_panel_selections();
+    assert_eq!(
+        press(&mut existing, KeyCode::Char('o'), now),
+        KeyAction::AttachDoor {
+            pen_slug: "pen-a".to_owned(),
+            door_id_hex: persisted_hex.clone(),
+            expires_at_unix: persisted_exp,
+        }
+    );
+    assert!(existing.modal.is_none());
+
+    existing.focus = FocusPanel::DoorsRequests;
+    assert_eq!(
+        press(&mut existing, KeyCode::Enter, now),
+        KeyAction::AttachDoor {
+            pen_slug: "pen-a".to_owned(),
+            door_id_hex: persisted_hex.clone(),
+            expires_at_unix: persisted_exp,
+        }
+    );
+
+    // 3a. Successful attach opens OpenDoorLive with the reconstructed key, never logs `hgd1.`,
+    //     and `[y]` copies the key cleanly.
+    let mut attached_view = sample_door_view(Vec::new());
+    attached_view.pen_slug = "pen-a".to_owned();
+    attached_view.window_id_hex = persisted_hex.clone();
+    let attach_out = apply_bg_task_result(
+        &mut existing,
+        BgTaskResult::DoorAttached {
+            pen_slug: "pen-a".to_owned(),
+            door_id_hex: persisted_hex.clone(),
+            expires_at_unix: persisted_exp,
+            result: Ok(AttachDoorOutcome::Attached(attached_view)),
+        },
+        now,
+    );
+    assert!(attach_out.trigger_snapshot);
     assert!(matches!(
         existing.modal,
+        Some(ModalState::OpenDoorLive { ref pen_slug }) if pen_slug == "pen-a"
+    ));
+    assert!(existing.log_lines.iter().all(|l| !l.text.contains("hgd1.")));
+    assert_eq!(
+        press(&mut existing, KeyCode::Char('y'), now),
+        KeyAction::CopyToClipboard {
+            payload: SAMPLE_DOOR_KEY_94.to_owned(),
+            label: "hgd1. door key (clear clipboard after use; SAS still protects join)".to_owned(),
+        }
+    );
+
+    // 3b. RemoteClosedOrExpired clears stale persisted banner and opens OpenDoorConfig immediately.
+    let mut stale_remote = sample_multi_pen_state();
+    stale_remote.snapshot.open_doors_by_pen.insert(
+        "pen-a".to_owned(),
+        PersistedDoorBanner {
+            door_id_hex: persisted_hex.clone(),
+            expires_at_unix: persisted_exp,
+        },
+    );
+    let stale_out = apply_bg_task_result(
+        &mut stale_remote,
+        BgTaskResult::DoorAttached {
+            pen_slug: "pen-a".to_owned(),
+            door_id_hex: persisted_hex.clone(),
+            expires_at_unix: persisted_exp,
+            result: Ok(AttachDoorOutcome::RemoteClosedOrExpired),
+        },
+        now,
+    );
+    assert!(stale_out.trigger_snapshot);
+    assert!(
+        !stale_remote
+            .snapshot
+            .open_doors_by_pen
+            .contains_key("pen-a")
+    );
+    assert!(matches!(
+        stale_remote.modal,
+        Some(ModalState::OpenDoorConfig { ref pen_slug, .. }) if pen_slug == "pen-a"
+    ));
+
+    // 3c. MissingLocalSecret falls back to OpenDoorAlreadyExists where `c` closes & reopens.
+    let mut missing = sample_multi_pen_state();
+    missing.snapshot.open_doors_by_pen.insert(
+        "pen-a".to_owned(),
+        PersistedDoorBanner {
+            door_id_hex: persisted_hex.clone(),
+            expires_at_unix: persisted_exp,
+        },
+    );
+    let _ = apply_bg_task_result(
+        &mut missing,
+        BgTaskResult::DoorAttached {
+            pen_slug: "pen-a".to_owned(),
+            door_id_hex: persisted_hex.clone(),
+            expires_at_unix: persisted_exp,
+            result: Ok(AttachDoorOutcome::MissingLocalSecret),
+        },
+        now,
+    );
+    assert!(matches!(
+        missing.modal,
         Some(ModalState::OpenDoorAlreadyExists { .. })
     ));
+    let missing_text = buffer_text(&render_to_terminal(100, 30, &missing, &theme));
+    assert!(missing_text.contains("local door key secret is unavailable"));
     assert_eq!(
-        press(&mut existing, KeyCode::Char('c'), now),
+        press(&mut missing, KeyCode::Char('c'), now),
         KeyAction::CloseDoor {
             pen_slug: Some("pen-a".to_owned()),
-            door_id: Some("ab".repeat(16)),
+            door_id: Some(persisted_hex),
             reopen_after: true,
         }
     );
@@ -1700,17 +1830,16 @@ fn messages_tab_renders_shouts_dms_and_metadata_only_secrets_and_agents() {
 
     let rendered = buffer_text(&render_to_terminal(120, 36, &state, &theme));
     assert!(rendered.contains("[PIN #4] @alice: Maintenance window at 22:00 UTC"));
-    assert!(rendered.contains("[DM] @bob: NAS backup finished"));
+    assert!(rendered.contains("DM <-   @bob: NAS backup finished"));
     assert!(rendered.contains("[SECRET deadbeef]"));
     assert!(rendered.contains("hogman inbox read-secret"));
     assert!(rendered.contains("[AGENT cafebabe]"));
     assert!(rendered.contains("never rendered raw"));
 
-    // Compose modal: `m` from [2] Devices pre-fills selected `@handle`; Ctrl-T toggles DM/Shout;
+    // Compose modal: `m` from [2] Members pre-fills selected `@handle`; Ctrl-T toggles DM/Shout;
     // Ctrl-P toggles `--pin` ONLY for owners!
-    state.focus = FocusPanel::Devices;
-    let _ = press(&mut state, KeyCode::Char('j'), now); // owner-ipad
-    let _ = press(&mut state, KeyCode::Char('j'), now); // bob
+    state.focus = FocusPanel::Members;
+    let _ = press(&mut state, KeyCode::Char('j'), now); // @bob (collapsed member row)
     let _ = press(&mut state, KeyCode::Char('m'), now);
     assert!(matches!(
         state.modal,
@@ -3037,6 +3166,18 @@ async fn vt100_pobox_dm_and_shout_executors_surface_results_and_sync_inbox() {
         "expected DM accepted count: {:?}",
         dm_rep.logs
     );
+    assert!(dm_rep.refresh_snapshot);
+    let owner_snap_after_dm = load_tui_snapshot(&fx.state_dir, false, &owner_ctx.config).await;
+    assert!(
+        owner_snap_after_dm
+            .sent_dms_by_pen
+            .get("farm")
+            .is_some_and(|list| list
+                .iter()
+                .any(|e| e.recipient == "alice" && e.body_text == "Direct hello!")),
+        "owner snapshot should include persisted local sent DM echo: {:?}",
+        owner_snap_after_dm.sent_dms_by_pen
+    );
     let _ = super::commands::execute_sync_inbox(member_ctx.clone(), "farm".to_owned()).await;
     let member_snap = load_tui_snapshot(&fx.member_state_dir, false, &member_ctx.config).await;
     assert!(
@@ -3785,7 +3926,7 @@ fn p2_3_live_modal_input_preserves_spaces_and_uses_display_width_cursor() {
     let (term_sp, out_sp) = render_with_output_to_terminal(120, 36, &state, &theme);
     let pos_sp = out_sp.cursor_pos.expect("cursor pos");
     let popup_sp = out_sp.modal_rect.expect("modal rect");
-    let inner_x_sp = popup_sp.x + 1;
+    let inner_x_sp = popup_sp.x + 2;
     let buf_sp = term_sp.backend().buffer();
     let rendered_prompt: String = (inner_x_sp..inner_x_sp + 9)
         .map(|x| buf_sp.cell((x, pos_sp.y)).unwrap().symbol())
@@ -3812,7 +3953,7 @@ fn p2_3_live_modal_input_preserves_spaces_and_uses_display_width_cursor() {
     let (term_cjk, out_cjk) = render_with_output_to_terminal(120, 36, &state, &theme);
     let pos_cjk = out_cjk.cursor_pos.expect("cjk cursor pos");
     let popup = out_cjk.modal_rect.expect("modal rect");
-    let inner_x = popup.x + 1;
+    let inner_x = popup.x + 2;
     // Prompt `"> "` is 2 cols + `"日本"` is 4 display cols => `inner_x + 6`.
     assert_eq!(pos_cjk.x, inner_x + 6);
     let buf_cjk = term_cjk.backend().buffer();
@@ -3856,7 +3997,7 @@ fn p2_4_wide_cjk_handles_never_clip_right_aligned_badges() {
     state
         .queued_door_knocks
         .push_back(sample_knock("k1", "111-222", false));
-    state.focus = FocusPanel::Devices;
+    state.focus = FocusPanel::Members;
     state.sync_all_panel_selections();
 
     let term = render_to_terminal(80, 24, &state, &theme);
@@ -3866,11 +4007,11 @@ fn p2_4_wide_cjk_handles_never_clip_right_aligned_badges() {
         "wide CJK pen slug clipped top-bar badges: {:?}",
         rows[0]
     );
-    // In Ratatui's cell buffer, each 2-col wide glyph occupies 2 cells (glyph + trailing space),
-    // so `@太郎` spans 5 columns (`@`, `太`, ` `, `郎`, ` `) flush against the right panel border `┃`.
+    // Wide CJK member handle row keeps right-aligned device count `(1)` flush against border `┃`!
     assert!(
-        rows.iter().any(|r| r.contains("@太 郎 ┃")),
-        "wide CJK device name clipped right-aligned @handle badge:\n{}",
+        rows.iter()
+            .any(|r| r.contains("@太 郎") && r.contains("(1)┃")),
+        "wide CJK member row clipped right-aligned device count:\n{}",
         rows.join("\n")
     );
 }
@@ -4931,4 +5072,797 @@ async fn vt100_pobox_add_own_device_rejects_max_drops_gt_1_and_stale_owner_after
         "unexpected stale-owner error: {err}"
     );
     assert!(fx.mock.lock().unwrap().doors.is_empty());
+}
+
+#[tokio::test]
+async fn vt100_pobox_attach_reconstructs_key_polls_knocks_and_handles_edge_cases() {
+    use super::pobox_door::PoboxDoorController;
+    use crate::ops::pobox_door::open_pobox_door;
+    use crate::state::{
+        ClientStore, KeychainSlot, KeychainStore, LocalFileKeychain, list_door_index,
+        load_door_secret,
+    };
+
+    let fx = setup_pobox_tui_fixture("door-reattach").await;
+    let config = crate::config::HogmanConfig::default();
+
+    // 1. Open a PO Box door outside `vt100` (simulating shell `hogman open`).
+    let opened = {
+        let mut store = ClientStore::open(fx.state_dir.clone()).unwrap();
+        let kc = LocalFileKeychain::open(fx.state_dir.join("keys")).unwrap();
+        open_pobox_door(&mut store, &kc, "farm", 600, Some(10), true)
+            .await
+            .unwrap()
+    };
+    let door_hex = hex::encode(opened.door_id);
+
+    // Snapshot sees the shell-opened door in `open_doors_by_pen`.
+    let snap = load_tui_snapshot(&fx.state_dir, false, &config).await;
+    assert_eq!(
+        snap.open_doors_by_pen
+            .get("farm")
+            .map(|b| b.door_id_hex.as_str()),
+        Some(door_hex.as_str())
+    );
+
+    // 2. Fresh `PoboxDoorController::attach` reconstructs exact `hgd1.` key and starts live poller.
+    let mut door = PoboxDoorController::new(fx.state_dir.clone(), true)
+        .with_poll_interval(Duration::from_millis(25));
+    let attached = match door.attach("farm", &door_hex).await.unwrap() {
+        AttachDoorOutcome::Attached(view) => view,
+        other => panic!("expected Attached, got {other:?}"),
+    };
+    assert_eq!(attached.window_id_hex, door_hex);
+    assert_eq!(attached.door_code, *opened.door_key);
+    assert_eq!(attached.door_kind, DoorKind::JoinPen);
+    assert_eq!(attached.max_knocks, 10);
+
+    // Submit a knock using the reconstructed key and verify the attached live poller delivers it!
+    let dave = submit_test_join_knock(
+        &fx.registry_url,
+        &attached.door_code,
+        "dave",
+        "dave-laptop",
+        false,
+    )
+    .await;
+    let mut delivered = None;
+    for _ in 0..80 {
+        while let Some(ev) = door.poll_event() {
+            if let DoorEvent::Updated(view) = ev
+                && view
+                    .pending_knocks
+                    .iter()
+                    .any(|k| k.handle == "dave" && k.sas_code == dave.sas)
+            {
+                delivered = Some(view);
+                break;
+            }
+        }
+        if delivered.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        delivered.is_some(),
+        "attached live poller must deliver incoming knocks"
+    );
+
+    // Close attached door cleanly and verify both remote & local secret are cleared.
+    let close_msg = door.close(Some("farm"), None).await.unwrap();
+    assert!(close_msg.contains("Closed door"));
+    assert!(fx.mock.lock().unwrap().doors.is_empty());
+
+    // 3. Remotely closed door -> `attach` returns `RemoteClosedOrExpired` and wipes stale local index.
+    let opened2 = {
+        let mut store = ClientStore::open(fx.state_dir.clone()).unwrap();
+        let kc = LocalFileKeychain::open(fx.state_dir.join("keys")).unwrap();
+        open_pobox_door(&mut store, &kc, "farm", 600, Some(10), true)
+            .await
+            .unwrap()
+    };
+    let door2_hex = hex::encode(opened2.door_id);
+    fx.mock.lock().unwrap().doors.clear();
+    let outcome2 = door.attach("farm", &door2_hex).await.unwrap();
+    assert_eq!(outcome2, AttachDoorOutcome::RemoteClosedOrExpired);
+    {
+        let store = ClientStore::open(fx.state_dir.clone()).unwrap();
+        let kc = LocalFileKeychain::open(fx.state_dir.join("keys")).unwrap();
+        assert!(list_door_index(&store).unwrap().is_empty());
+        assert!(load_door_secret(&kc, &opened2.door_id).unwrap().is_none());
+    }
+
+    // 4. Missing keychain secret -> `attach` returns `MissingLocalSecret`.
+    let opened3 = {
+        let mut store = ClientStore::open(fx.state_dir.clone()).unwrap();
+        let kc = LocalFileKeychain::open(fx.state_dir.join("keys")).unwrap();
+        open_pobox_door(&mut store, &kc, "farm", 600, Some(10), true)
+            .await
+            .unwrap()
+    };
+    let door3_hex = hex::encode(opened3.door_id);
+    {
+        let kc = LocalFileKeychain::open(fx.state_dir.join("keys")).unwrap();
+        kc.delete_secret(&KeychainSlot::door_hybrid_kem(opened3.door_id))
+            .unwrap();
+    }
+    let outcome3 = door.attach("farm", &door3_hex).await.unwrap();
+    assert_eq!(outcome3, AttachDoorOutcome::MissingLocalSecret);
+    let _ = door.close(Some("farm"), Some(&door3_hex)).await.unwrap();
+
+    // 5. Transient network error -> `attach` STILL attaches locally with reconstructed key and
+    //    queues a non-secret warning log.
+    let opened4 = {
+        let mut store = ClientStore::open(fx.state_dir.clone()).unwrap();
+        let kc = LocalFileKeychain::open(fx.state_dir.join("keys")).unwrap();
+        open_pobox_door(&mut store, &kc, "farm", 600, Some(10), true)
+            .await
+            .unwrap()
+    };
+    let door4_hex = hex::encode(opened4.door_id);
+    let dead_port = {
+        let sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        sock.local_addr().unwrap().port()
+    };
+    let orig_url = {
+        let mut store = ClientStore::open(fx.state_dir.clone()).unwrap();
+        let mut rec = store.get_pen(&fx.group_id).unwrap().clone();
+        let orig = rec.registry_url.clone();
+        rec.registry_url = url::Url::parse(&format!("http://127.0.0.1:{dead_port}")).unwrap();
+        store.upsert_pen(rec).unwrap();
+        orig
+    };
+    let attached4 = match door.attach("farm", &door4_hex).await.unwrap() {
+        AttachDoorOutcome::Attached(view) => view,
+        other => panic!("offline/transient attach must still succeed locally, got {other:?}"),
+    };
+    assert_eq!(attached4.door_code, *opened4.door_key);
+    let mut saw_warn = false;
+    while let Some(ev) = door.poll_event() {
+        if let DoorEvent::Log(LogLevel::Warn, msg) = ev {
+            assert!(!msg.contains("hgd1."));
+            assert!(!msg.contains(opened4.door_key.as_str()));
+            saw_warn = true;
+        }
+    }
+    assert!(
+        saw_warn,
+        "expected non-secret warning event on registry error"
+    );
+
+    // Restore registry URL and close door cleanly.
+    {
+        let mut store = ClientStore::open(fx.state_dir.clone()).unwrap();
+        let mut rec = store.get_pen(&fx.group_id).unwrap().clone();
+        rec.registry_url = orig_url;
+        store.upsert_pen(rec).unwrap();
+    }
+    let _ = door.close(Some("farm"), None).await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// 17. Typography Overhaul, Activity Gutter/Dedup, MUD Messages, Unread Badges,
+//     and Arrow-Key Tab Navigation
+// ---------------------------------------------------------------------------
+
+#[test]
+fn activity_tab_renders_gutter_normal_body_hanging_indent_dedup_and_tracing_strip() {
+    use ratatui::style::Modifier;
+
+    let theme = Theme::amber();
+    let mut state = sample_populated_state();
+    state.log_lines.clear();
+    state.unread_activity_warn = false;
+
+    // 1. format_safe_error redacts hgd1. door keys before sanitizing.
+    let safe_err = format_safe_error("Door poll failed", format!("bad key {SAMPLE_DOOR_KEY_94}"));
+    assert!(
+        !safe_err.contains("hgd1.9kLm"),
+        "format_safe_error must redact door keys: {safe_err}"
+    );
+
+    // 2. Push OK, WARN (with hanging-indent wrap & indented subline), ERR, INFO, CMD, and repeats.
+    let ts_base = 12 * 3_600 + 34 * 60; // 12:34 UTC
+    state.push_log_at(LogLevel::Ok, "Synced 'homepen': seq=12.", ts_base);
+    state.push_log_at(
+        LogLevel::Warn,
+        "WARNING_BODY_SENTINEL with extra explanatory text that wraps cleanly across a narrow eighty column terminal pane",
+        ts_base + 60,
+    );
+    state.push_log_at(
+        LogLevel::Info,
+        "       fix: run hogman service install",
+        ts_base + 60,
+    );
+    state.push_log_at(LogLevel::Error, "ERR_BODY_SENTINEL failed", ts_base + 120);
+    state.push_log_at(LogLevel::Command, "sync homepen", ts_base + 180);
+
+    // Consecutive duplicate collapsing: 3 identical WARN retries collapse into 1 entry `(×3)`,
+    // without re-triggering unread_activity_warn once cleared.
+    state.set_right_tab(RightTab::Details);
+    state.push_log_at(LogLevel::Warn, "Door poll retrying", ts_base + 240);
+    assert!(state.unread_activity_warn);
+    state.unread_activity_warn = false;
+    state.push_log_at(LogLevel::Warn, "Door poll retrying", ts_base + 300);
+    state.push_log_at(LogLevel::Warn, "Door poll retrying", ts_base + 360);
+    assert!(
+        !state.unread_activity_warn,
+        "duplicate retries must not re-trigger unread_activity_warn"
+    );
+    let last = state.log_lines.last().expect("last log");
+    assert_eq!(last.repeat_count, 3);
+    assert_eq!(last.timestamp_unix, ts_base + 360);
+
+    // Tracing RFC3339 prefix stripping & level mapping + duplicate collapsing across timestamps.
+    push_tracing_line(
+        &mut state,
+        "2026-12-24T22:34:48.123456Z  WARN hogman_cli::net: relay retry",
+    );
+    push_tracing_line(
+        &mut state,
+        "2026-12-24T22:34:50.654321Z  WARN hogman_cli::net: relay retry",
+    );
+    push_tracing_line(
+        &mut state,
+        "2026-12-24T22:34:51Z ERROR hogman_cli::net: tunnel closed",
+    );
+    push_tracing_line(
+        &mut state,
+        "2026-12-24T22:34:52Z  INFO hogman_cli::net: reconnected",
+    );
+    let n = state.log_lines.len();
+    assert_eq!(state.log_lines[n - 3].level, LogLevel::Warn);
+    assert_eq!(state.log_lines[n - 3].text, "hogman_cli::net: relay retry");
+    assert_eq!(state.log_lines[n - 3].repeat_count, 2);
+    assert_eq!(state.log_lines[n - 2].level, LogLevel::Error);
+    assert_eq!(
+        state.log_lines[n - 2].text,
+        "hogman_cli::net: tunnel closed"
+    );
+    assert_eq!(state.log_lines[n - 1].level, LogLevel::Info);
+    assert_eq!(state.log_lines[n - 1].text, "hogman_cli::net: reconnected");
+
+    // Render Activity tab at 80x32 and inspect badges, normal-weight body, hanging indent,
+    // subline attachment, blank separator, and `(×3)` repeat counter.
+    state.set_right_tab(RightTab::Activity);
+    let term = render_to_terminal(80, 32, &state, &theme);
+    let rows = buffer_rows(&term);
+    let full = rows.join("\n");
+
+    assert!(
+        full.contains("12:34 OK    Synced 'homepen': seq=12."),
+        "{full}"
+    );
+    assert!(full.contains("12:35 WARN  WARNING_BODY_SENTINEL"), "{full}");
+    assert!(
+        full.contains("12:36 ERR   ERR_BODY_SENTINEL failed"),
+        "{full}"
+    );
+    assert!(full.contains("12:37 CMD   sync homepen"), "{full}");
+    assert!(
+        full.contains("12:40 WARN  Door poll retrying (×3)"),
+        "{full}"
+    );
+    assert!(full.contains("hogman_cli::net: relay retry (×2)"), "{full}");
+    assert!(
+        !full.contains("2026-12-24T22:34"),
+        "tracing RFC3339 timestamps must be stripped:\n{full}"
+    );
+
+    // Warning body text must NOT have Modifier::BOLD; WARN badge MUST have Modifier::BOLD!
+    let buf = term.backend().buffer();
+    let warn_row_idx = rows
+        .iter()
+        .position(|r| r.contains("12:35 WARN  WARNING_BODY_SENTINEL"))
+        .expect("warn row");
+    let warn_row = &rows[warn_row_idx];
+    let warn_byte = warn_row.find("WARN").expect("WARN col");
+    let warn_x = warn_row[..warn_byte].chars().count() as u16;
+    assert!(
+        buf.cell((warn_x, warn_row_idx as u16))
+            .unwrap()
+            .modifier
+            .contains(Modifier::BOLD),
+        "WARN badge must be BOLD"
+    );
+    let body_byte = warn_row.find("WARNING_BODY_SENTINEL").expect("body col");
+    let body_x = warn_row[..body_byte].chars().count() as u16;
+    for dx in 0.."WARNING_BODY_SENTINEL".len() as u16 {
+        let cell = buf.cell((body_x + dx, warn_row_idx as u16)).unwrap();
+        assert!(
+            !cell.modifier.contains(Modifier::BOLD),
+            "warning body cell must NOT be BOLD: {cell:?}"
+        );
+    }
+
+    // Continuation row of wrapped warning must align at hanging indent 12 (same x as body_x)!
+    let cont_row = &rows[warn_row_idx + 1];
+    let first_non_space_x = (warn_x.saturating_sub(6)..79)
+        .find(|&x| {
+            let sym = buf.cell((x, (warn_row_idx + 1) as u16)).unwrap().symbol();
+            sym != " " && sym != "│"
+        })
+        .expect("continuation content");
+    assert_eq!(
+        first_non_space_x, body_x,
+        "wrapped Activity continuation row must align at gutter indent 12:\n{cont_row:?}"
+    );
+
+    // Indented `fix:` subline must attach immediately below the wrapped warning (no blank line)
+    // and align at indent 12 (`body_x`), whereas the next entry (`12:36 ERR`) has a blank row before it.
+    let fix_row_idx = rows
+        .iter()
+        .position(|r| r.contains("fix: run hogman service install"))
+        .expect("fix subline row");
+    let fix_byte = rows[fix_row_idx].find("fix:").expect("fix col");
+    let fix_x = rows[fix_row_idx][..fix_byte].chars().count() as u16;
+    assert_eq!(fix_x, body_x, "fix subline must align at indent 12");
+    let prev_before_fix = rows[fix_row_idx - 1].trim();
+    assert!(
+        !prev_before_fix.ends_with("││") && prev_before_fix.contains("pane"),
+        "fix subline must stay attached without blank line; prev row: {:?}",
+        rows[fix_row_idx - 1]
+    );
+    let err_row_idx = rows
+        .iter()
+        .position(|r| r.contains("12:36 ERR"))
+        .expect("err row");
+    let blank_between = &rows[err_row_idx - 1];
+    let right_slice: String = blank_between.chars().skip(usize::from(warn_x)).collect();
+    assert!(
+        right_slice.trim_end_matches('│').trim().is_empty(),
+        "expected blank separator row between distinct Activity entries, got: {blank_between:?}"
+    );
+}
+
+#[test]
+fn mud_messages_stream_local_dm_echo_pen_unread_badges_and_shout_alert() {
+    let theme = Theme::amber();
+    let mut state = sample_multi_pen_state();
+    // Ensure pen-a and pen-b start with 0 messages seen.
+    assert_eq!(state.active_pen.as_deref(), Some("pen-a"));
+    assert_eq!(state.right_tab, RightTab::Details);
+    assert_eq!(state.unread_messages_for_pen("pen-a"), 0);
+    assert_eq!(state.unread_messages_for_pen("pen-b"), 0);
+
+    // 1. Arrive 1 incoming DM + 1 shout on `pen-b`, plus a local sent DM echo on `pen-a`!
+    let mut next_snap = state.snapshot.clone();
+    next_snap.sent_dms_by_pen.insert(
+        "pen-a".to_owned(),
+        vec![crate::state::SentDmEntry {
+            msg_id_hex: "aa".repeat(16),
+            recipient: "bob".to_owned(),
+            sent_at_unix: 1_700_000_250,
+            body_text: "Checking backup now".to_owned(),
+            delivered_devices: 1,
+        }],
+    );
+    next_snap.dashboard.pens[1].inbox_messages = vec![
+        AdminInboxMessageView {
+            kind_label: "pinned_shout".to_owned(),
+            sender_handle: "alice".to_owned(),
+            sender_pubkey_hex: "aa".repeat(32),
+            msg_id_hex: "01".repeat(16),
+            sent_at_unix: 1_700_000_100,
+            shout_seq: Some(7),
+            body_text: "Pinned pen-b update".to_owned(),
+            pinned: true,
+        },
+        AdminInboxMessageView {
+            kind_label: "direct_text".to_owned(),
+            sender_handle: "bob".to_owned(),
+            sender_pubkey_hex: "bb".repeat(32),
+            msg_id_hex: "02".repeat(16),
+            sent_at_unix: 1_700_000_200,
+            shout_seq: None,
+            body_text: "Hello from bob".to_owned(),
+            pinned: false,
+        },
+    ];
+    state.apply_snapshot(next_snap);
+
+    // Local sent DM on pen-a MUST NOT count as unread!
+    assert_eq!(state.unread_messages_for_pen("pen-a"), 0);
+    // pen-b has 2 unread items (1 shout + 1 DM), top bar shows [SHOUT], and toast fires!
+    assert_eq!(state.unread_messages_for_pen("pen-b"), 2);
+    assert!(state.any_unread_shout());
+    assert!(
+        state
+            .toast
+            .as_ref()
+            .is_some_and(|(_, msg, _)| msg.contains("SHOUT @alice (pen-b): Pinned pen-b update")),
+        "expected SHOUT toast on arrival, got: {:?}",
+        state.toast
+    );
+
+    let rows_a = buffer_rows(&render_to_terminal(120, 32, &state, &theme));
+    assert!(
+        rows_a[0].contains("[SHOUT]"),
+        "top bar must show [SHOUT] badge: {:?}",
+        rows_a[0]
+    );
+    assert!(
+        rows_a
+            .iter()
+            .any(|r| r.contains("pen-b") && r.contains("●2")),
+        "[1] Pens must display ●2 unread badge for pen-b:\n{}",
+        rows_a.join("\n")
+    );
+
+    // 2. Switching to pen-b while still on Details MUST NOT clear pen-b's unread badge!
+    assert!(state.select_pen("pen-b"));
+    assert_eq!(state.right_tab, RightTab::Details);
+    assert_eq!(state.unread_messages_for_pen("pen-b"), 2);
+    assert_eq!(state.active_pen_unread_messages(), 2);
+    let rendered_details_b = buffer_text(&render_to_terminal(120, 32, &state, &theme));
+    assert!(
+        rendered_details_b.contains("Messages(2)"),
+        "Messages(2) tab must remain highlighted until opened"
+    );
+
+    // Switching back to pen-a STILL preserves pen-b's unread count.
+    assert!(state.select_pen("pen-a"));
+    assert_eq!(state.unread_messages_for_pen("pen-b"), 2);
+
+    // 3. Open Messages on pen-a -> shows local `DM ->   You to @bob: Checking backup now`!
+    state.toast = None; // Clear bottom shout toast so we inspect pen-a's Messages stream cleanly.
+    state.set_right_tab(RightTab::Messages);
+    let rendered_msg_a = buffer_text(&render_to_terminal(120, 32, &state, &theme));
+    assert!(
+        rendered_msg_a.contains("DM ->   You to @bob: Checking backup now"),
+        "expected local sent DM echo in pen-a Messages:\n{rendered_msg_a}"
+    );
+    // pen-b is NOT selected, so its messages must NOT leak into pen-a (selected pen only!).
+    assert!(!rendered_msg_a.contains("Pinned pen-b update"));
+    assert_eq!(state.unread_messages_for_pen("pen-b"), 2);
+
+    // 4. Switch to pen-b while on Messages -> clears pen-b's unread count & [SHOUT] badge!
+    assert!(state.select_pen("pen-b"));
+    assert_eq!(state.unread_messages_for_pen("pen-b"), 0);
+    assert!(!state.any_unread_shout());
+
+    // Add a local sent DM echo, sealed secret, and agent result to pen-b in chronological order.
+    state.snapshot.sent_dms_by_pen.insert(
+        "pen-b".to_owned(),
+        vec![crate::state::SentDmEntry {
+            msg_id_hex: "cc".repeat(16),
+            recipient: "bob".to_owned(),
+            sent_at_unix: 1_700_000_250,
+            body_text: "Reply from me".to_owned(),
+            delivered_devices: 1,
+        }],
+    );
+    state.snapshot.dashboard.pens[1].sealed_secrets = vec![AdminSealedSecretView {
+        msg_id_hex: "deadbeef".repeat(4),
+        sender_handle: "bob".to_owned(),
+        sender_pubkey_hex: "bb".repeat(32),
+        sent_at_unix: Some(1_700_000_280),
+        expires_at_unix: crate::ops::unix_now_secs() + 3 * 86_400,
+        size_bytes: Some(1024),
+    }];
+    state.snapshot.dashboard.pens[1].agent_results = vec![AdminAgentResultView {
+        msg_id_hex: "cafebabe".repeat(4),
+        sender_handle: "carol".to_owned(),
+        sender_pubkey_hex: "dd".repeat(32),
+        sent_at_unix: 1_700_000_320,
+        size_bytes: 256,
+    }];
+
+    let rows_b = buffer_rows(&render_to_terminal(120, 36, &state, &theme));
+    let full_b = rows_b.join("\n");
+    assert!(!rows_b[0].contains("[SHOUT]"));
+    let y_pin = rows_b
+        .iter()
+        .position(|r| r.contains("[PIN #7] @alice: Pinned pen-b update"))
+        .expect("pinned header");
+    let y_rule = y_pin + 1;
+    assert!(
+        rows_b[y_rule].contains("────────"),
+        "rule must sit immediately below pin; row {y_rule}: {:?}",
+        rows_b[y_rule]
+    );
+
+    let y_shout = rows_b
+        .iter()
+        .position(|r| r.contains("SHOUT   @alice: Pinned pen-b update"))
+        .expect("SHOUT stream row");
+    let y_dm_in = rows_b
+        .iter()
+        .position(|r| r.contains("DM <-   @bob: Hello from bob"))
+        .expect("DM <- row");
+    let y_dm_out = rows_b
+        .iter()
+        .position(|r| r.contains("DM ->   You to @bob: Reply from me"))
+        .expect("DM -> row");
+    let y_sec = rows_b
+        .iter()
+        .position(|r| r.contains("[SECRET deadbeef]"))
+        .expect("SECRET row");
+    let y_agent = rows_b
+        .iter()
+        .position(|r| r.contains("[AGENT cafebabe]"))
+        .expect("AGENT row");
+    assert!(
+        y_pin < y_rule
+            && y_rule < y_shout
+            && y_shout < y_dm_in
+            && y_dm_in < y_dm_out
+            && y_dm_out < y_sec
+            && y_sec < y_agent,
+        "MUD stream must be chronological newest-at-bottom below anchored pin:\n{full_b}"
+    );
+
+    // 5. Scroll-up pause & bottom-pinned auto-follow on Messages tab!
+    let pen_b = &mut state.snapshot.dashboard.pens[1];
+    for i in 0..25 {
+        pen_b.inbox_messages.push(AdminInboxMessageView {
+            kind_label: "direct_text".to_owned(),
+            sender_handle: "bob".to_owned(),
+            sender_pubkey_hex: "bb".repeat(32),
+            msg_id_hex: format!("{i:032x}"),
+            sent_at_unix: 1_700_001_000 + i,
+            shout_seq: None,
+            body_text: format!("stream-history-msg-{i:02}"),
+            pinned: false,
+        });
+    }
+    let (term_bottom, out_bottom) = render_with_output_to_terminal(100, 24, &state, &theme);
+    assert!(out_bottom.right_max_scroll > 0);
+    state.record_right_max_scroll(out_bottom.right_max_scroll);
+    let bottom_text = buffer_text(&term_bottom);
+    assert!(bottom_text.contains("stream-history-msg-24"));
+    assert!(bottom_text.contains("[PIN #7] @alice: Pinned pen-b update"));
+    assert!(bottom_text.contains("↑↓"), "expected scroll indicator");
+
+    // Scroll up with Shift+K -> pauses auto-follow with `[PAUSED · ↓ new]`.
+    let now = Instant::now();
+    let _ = press(&mut state, KeyCode::Char('K'), now);
+    assert!(state.right_scroll_paused[RightTab::Messages.index()]);
+    let paused_text = buffer_text(&render_to_terminal(100, 24, &state, &theme));
+    assert!(paused_text.contains("[PAUSED · ↓ new]"));
+
+    // Scroll back down to bottom -> resumes auto-follow!
+    let _ = press(&mut state, KeyCode::Char('J'), now);
+    assert!(!state.right_scroll_paused[RightTab::Messages.index()]);
+    assert_eq!(state.right_scroll[RightTab::Messages.index()], 0);
+}
+
+#[test]
+fn kv_line_hanging_indent_details_polish_and_arrow_tab_navigation() {
+    use ratatui::style::Modifier;
+
+    let theme = Theme::amber();
+    let now = Instant::now();
+
+    // 1. kv_line ALWAYS guarantees >= 1 trailing space between label and value even for >=14-char labels.
+    let kv = kv_line("Pending buffer:", "2 / 10", theme.base(), &theme);
+    let kv_str: String = kv.spans.iter().map(|s| s.content.as_ref()).collect();
+    assert_eq!(kv_str, "Pending buffer: 2 / 10");
+
+    // 2. wrap_line_with_hanging_indent indents continuation rows, clamps width-indent >= 16, and falls back < 28.
+    let long_kv = kv_line(
+        "Authority:",
+        "seq 12 · owner epoch 1 · GMK epoch 2 with extra wrapped detail",
+        theme.base(),
+        &theme,
+    );
+    let wrapped44 = wrap_line_with_hanging_indent(long_kv.clone(), 44, 15);
+    assert!(wrapped44.len() >= 2);
+    let row1_str: String = wrapped44[1]
+        .spans
+        .iter()
+        .map(|s| s.content.as_ref())
+        .collect();
+    assert!(
+        row1_str.starts_with(&" ".repeat(15)),
+        "expected 15-col hanging indent at width 44, got: {row1_str:?}"
+    );
+    let wrapped24 = wrap_line_with_hanging_indent(long_kv, 24, 15);
+    let narrow_row1: String = wrapped24[1]
+        .spans
+        .iter()
+        .map(|s| s.content.as_ref())
+        .collect();
+    assert!(
+        !narrow_row1.starts_with("   "),
+        "expected fallback indent 0 when width < 28, got: {narrow_row1:?}"
+    );
+
+    // 3. abbreviate_hex formats 64-hex and 32-hex identifiers cleanly.
+    assert_eq!(
+        abbreviate_hex("8b0678a900112233445566778892847b", 8, 5),
+        "8b0678a9…2847b"
+    );
+
+    // 4. Details tab: split Daemon/Hostd, humanized Authority, abbreviated Ed25519 Pub, no (B1)/D-109 jargon.
+    let mut state = sample_populated_state();
+    let details_pen = buffer_text(&render_to_terminal(120, 32, &state, &theme));
+    assert!(details_pen.contains("Daemon:"));
+    assert!(details_pen.contains("Hostd:"));
+    assert!(details_pen.contains("seq 12 · owner epoch 1 · GMK epoch 2"));
+    assert!(details_pen.contains("←/→:tabs"));
+
+    state.focus = FocusPanel::Members;
+    let _ = press(&mut state, KeyCode::Enter, now); // expand @alice
+    let _ = press(&mut state, KeyCode::Char('j'), now); // select laptop
+    let details_dev = buffer_text(&render_to_terminal(120, 32, &state, &theme));
+    assert!(details_dev.contains("aaaaaaaa…aaaaaaaa"));
+    assert!(!details_dev.contains(&"aa".repeat(32)));
+
+    state.active_door = Some(sample_door_view(vec![sample_knock("k1", "654-321", false)]));
+    state
+        .queued_door_knocks
+        .push_back(sample_knock("k1", "654-321", false));
+    state.focus = FocusPanel::DoorsRequests;
+    state.sync_all_panel_selections();
+    let _ = press(&mut state, KeyCode::Char('j'), now);
+    let details_req = buffer_text(&render_to_terminal(120, 32, &state, &theme));
+    assert!(details_req.contains("hidden in passive view"));
+    assert!(!details_req.contains("(B1)"));
+    assert!(!details_req.contains("D-109"));
+
+    // 5. Inactive panel selection highlight spans full row cleanly (amber bg + NO_COLOR underline).
+    state.focus = FocusPanel::Members;
+    let term_amber = render_to_terminal(120, 32, &state, &theme);
+    let rows_amber = buffer_rows(&term_amber);
+    let pen_row_y = rows_amber
+        .iter()
+        .position(|r| r.contains(">") && r.contains("homepen") && r.contains("[active]"))
+        .expect("inactive selected pen row");
+    let active_byte = rows_amber[pen_row_y].find("[active]").expect("[active]");
+    let active_x = rows_amber[pen_row_y][..active_byte].chars().count() as u16;
+    assert_eq!(
+        term_amber
+            .backend()
+            .buffer()
+            .cell((active_x, pen_row_y as u16))
+            .unwrap()
+            .bg,
+        theme.banner_bg,
+        "inactive-selected status badge must carry banner_bg"
+    );
+
+    let mono = Theme::monochrome();
+    let term_mono = render_to_terminal(120, 32, &state, &mono);
+    assert!(
+        term_mono
+            .backend()
+            .buffer()
+            .cell((active_x, pen_row_y as u16))
+            .unwrap()
+            .modifier
+            .contains(Modifier::UNDERLINED),
+        "NO_COLOR inactive-selected status badge must carry UNDERLINED"
+    );
+
+    // 6. Left/Right arrows switch right tabs in normal mode (guarded against Ctrl/Alt) and
+    //    do NOT interfere with modals!
+    assert_eq!(state.right_tab, RightTab::Details);
+    let _ = press(&mut state, KeyCode::Right, now);
+    assert_eq!(state.right_tab, RightTab::Messages);
+    let _ = press(&mut state, KeyCode::Right, now);
+    assert_eq!(state.right_tab, RightTab::Activity);
+    let _ = press(&mut state, KeyCode::Left, now);
+    assert_eq!(state.right_tab, RightTab::Messages);
+    // Ctrl+Right / Alt+Right do NOT switch tabs.
+    let _ = handle_key_event_at(
+        &mut state,
+        KeyCode::Right,
+        KeyModifiers::CONTROL,
+        KeyEventKind::Press,
+        now,
+    );
+    assert_eq!(state.right_tab, RightTab::Messages);
+    let _ = handle_key_event_at(
+        &mut state,
+        KeyCode::Left,
+        KeyModifiers::ALT,
+        KeyEventKind::Press,
+        now,
+    );
+    assert_eq!(state.right_tab, RightTab::Messages);
+
+    // When ComposeMessage modal is open, Left/Right moves cursor inside input without changing tab!
+    let _ = press(&mut state, KeyCode::Char('s'), now);
+    assert!(matches!(
+        state.modal,
+        Some(ModalState::ComposeMessage { .. })
+    ));
+    type_str(&mut state, "ab", now);
+    let _ = press(&mut state, KeyCode::Left, now);
+    assert_eq!(state.right_tab, RightTab::Messages);
+    if let Some(ModalState::ComposeMessage { ref body, .. }) = state.modal {
+        assert_eq!(body.cursor, 1, "Left arrow must move input cursor in modal");
+    }
+    let _ = press(&mut state, KeyCode::Esc, now);
+
+    // When OpenDoorConfig modal is open, Right arrow advances TTL preset without changing tab!
+    state.active_door = None;
+    let _ = press(&mut state, KeyCode::Char('o'), now);
+    assert!(matches!(
+        state.modal,
+        Some(ModalState::OpenDoorConfig {
+            ttl_preset: DoorTtlPreset::OneHour,
+            ..
+        })
+    ));
+    let _ = press(&mut state, KeyCode::Right, now);
+    assert_eq!(state.right_tab, RightTab::Messages);
+    assert!(matches!(
+        state.modal,
+        Some(ModalState::OpenDoorConfig {
+            ttl_preset: DoorTtlPreset::TwentyFourHours,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn members_panel_grouped_dropdown_badges_and_actions() {
+    let now = Instant::now();
+    let theme = Theme::amber();
+    let mut state = sample_populated_state();
+    state.focus = FocusPanel::Members;
+
+    // Default state: grouped by member, collapsed by default, zero [DEV] or [SRV] tags!
+    let collapsed_text = buffer_text(&render_to_terminal(120, 32, &state, &theme));
+    assert!(collapsed_text.contains("[2] Members"));
+    assert!(collapsed_text.contains("▸ @alice"));
+    assert!(collapsed_text.contains("(2)"));
+    assert!(collapsed_text.contains("▸ @bob"));
+    assert!(collapsed_text.contains("▸ @carol"));
+    assert!(!collapsed_text.contains("[DEV]"));
+    assert!(!collapsed_text.contains("[SRV]"));
+    assert!(collapsed_text.contains("Member · @alice · OWNER · YOU"));
+    assert_eq!(state.member_panel_rows().len(), 3);
+
+    // Expanding @alice via Enter shows indented devices with [HOST] only on hosting devices.
+    let _ = press(&mut state, KeyCode::Enter, now);
+    assert!(state.is_member_expanded("alice"));
+    assert_eq!(state.member_panel_rows().len(), 5);
+    let expanded_rows = buffer_rows(&render_to_terminal(120, 32, &state, &theme));
+    assert!(
+        expanded_rows.iter().any(|r| r.contains("▾ @alice")),
+        "expected expanded @alice caret:\n{}",
+        expanded_rows.join("\n")
+    );
+    assert!(
+        expanded_rows
+            .iter()
+            .any(|r| r.contains("laptop*") && r.contains("[HOST]")),
+        "expected hosting device laptop* with [HOST]:\n{}",
+        expanded_rows.join("\n")
+    );
+    assert!(
+        expanded_rows
+            .iter()
+            .any(|r| r.contains("owner-ipad") && !r.contains("[HOST]") && !r.contains("[DEV]")),
+        "expected non-host device owner-ipad without [HOST]/[DEV]:\n{}",
+        expanded_rows.join("\n")
+    );
+
+    // Selecting child device `owner-ipad` shows Device Inspector, and Space collapses back to @alice.
+    let _ = press(&mut state, KeyCode::Char('j'), now); // laptop*
+    let _ = press(&mut state, KeyCode::Char('j'), now); // owner-ipad
+    let dev_details = buffer_text(&render_to_terminal(120, 32, &state, &theme));
+    assert!(dev_details.contains("Device Inspector · @alice / owner-ipad"));
+    assert!(dev_details.contains("device"));
+    assert!(!dev_details.contains("[DEV]"));
+
+    let _ = press(&mut state, KeyCode::Char(' '), now);
+    assert!(!state.is_member_expanded("alice"));
+    assert_eq!(
+        state
+            .panel_state(FocusPanel::Members)
+            .selected_key
+            .as_deref(),
+        Some("member:alice")
+    );
+
+    // Space also toggles expansion on a member row; switching pens resets expanded state.
+    let _ = press(&mut state, KeyCode::Char(' '), now);
+    assert!(state.is_member_expanded("alice"));
+    state.reset_child_panels();
+    assert!(!state.is_member_expanded("alice"));
 }

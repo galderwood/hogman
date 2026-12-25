@@ -20,13 +20,21 @@ use super::super::state::{
     load_tui_snapshot,
 };
 use super::keys::open_door_config_for_pen;
-use super::{DoorController, DoorEvent, DoorKnockDecision, DoorKnockResolution, KeyAction};
+use super::{
+    AttachDoorOutcome, DoorController, DoorEvent, DoorKnockDecision, DoorKnockResolution, KeyAction,
+};
 
 /// Completed non-blocking foreground background-task result awaited directly via `JoinHandle`.
 pub(crate) enum BgTaskResult {
     Action(ActionReport),
     DoorOpened {
         result: anyhow::Result<ActiveDoorView>,
+    },
+    DoorAttached {
+        pen_slug: String,
+        door_id_hex: String,
+        expires_at_unix: i64,
+        result: anyhow::Result<AttachDoorOutcome>,
     },
     DoorClosed {
         pen_slug: Option<String>,
@@ -101,6 +109,20 @@ pub(super) fn spawn_foreground_action(
                     let mut guard = door.lock().await;
                     let result = guard.open(&pen_slug, ttl_secs, max_drops).await;
                     BgTaskResult::DoorOpened { result }
+                }
+                KeyAction::AttachDoor {
+                    pen_slug,
+                    door_id_hex,
+                    expires_at_unix,
+                } => {
+                    let mut guard = door.lock().await;
+                    let result = guard.attach(&pen_slug, &door_id_hex).await;
+                    BgTaskResult::DoorAttached {
+                        pen_slug,
+                        door_id_hex,
+                        expires_at_unix,
+                        result,
+                    }
                 }
                 KeyAction::CloseDoor {
                     pen_slug,
@@ -343,6 +365,90 @@ pub(crate) fn apply_bg_task_result(
                 BgApplyOutcome::default()
             }
         },
+        BgTaskResult::DoorAttached {
+            pen_slug,
+            door_id_hex,
+            expires_at_unix,
+            result,
+        } => match result {
+            Ok(AttachDoorOutcome::Attached(view)) => {
+                let attached_pen = view.pen_slug.clone();
+                let cap_note = if view.max_knocks == 1 {
+                    "single-use".to_owned()
+                } else {
+                    format!("up to {} pending", view.max_knocks)
+                };
+                state.push_log(
+                    LogLevel::Ok,
+                    format!(
+                        "Attached to open {} PO Box door on '{}' ({}, {cap_note}).",
+                        sanitize_single_line(&view.role_label),
+                        sanitize_single_line(&view.pen_slug),
+                        sanitize_single_line(&view.expires_label),
+                    ),
+                );
+                state.active_door = Some(view);
+                state.sync_all_panel_selections();
+                state.open_modal_at(
+                    ModalState::OpenDoorLive {
+                        pen_slug: attached_pen.clone(),
+                    },
+                    now,
+                );
+                BgApplyOutcome {
+                    trigger_snapshot: true,
+                    bump_approvals_epoch: true,
+                    refresh_approvals_pen: Some(attached_pen),
+                }
+            }
+            Ok(AttachDoorOutcome::RemoteClosedOrExpired) => {
+                clear_closed_door_state(state, Some(&door_id_hex), Some(&pen_slug));
+                state.sync_all_panel_selections();
+                let msg = format!(
+                    "Previous door on '{}' was already closed/expired.",
+                    sanitize_single_line(&pen_slug),
+                );
+                state.push_log(LogLevel::Info, &msg);
+                state.set_toast(LogLevel::Info, msg, now);
+                open_door_config_for_pen(state, &pen_slug, now);
+                BgApplyOutcome {
+                    trigger_snapshot: true,
+                    bump_approvals_epoch: true,
+                    refresh_approvals_pen: Some(pen_slug),
+                }
+            }
+            Ok(AttachDoorOutcome::MissingLocalSecret) => {
+                let msg = format!(
+                    "Local door key secret for '{}' is unavailable on this device — close and open a new door.",
+                    sanitize_single_line(&pen_slug),
+                );
+                state.push_log(LogLevel::Warn, &msg);
+                state.set_toast(LogLevel::Warn, msg, now);
+                state.open_modal_at(
+                    ModalState::OpenDoorAlreadyExists {
+                        pen_slug,
+                        door_id_hex,
+                        expires_at_unix,
+                    },
+                    now,
+                );
+                BgApplyOutcome::default()
+            }
+            Err(err) => {
+                let msg = format_safe_error("Attach to open door failed", err);
+                state.push_log(LogLevel::Warn, &msg);
+                state.set_toast(LogLevel::Warn, msg, now);
+                state.open_modal_at(
+                    ModalState::OpenDoorAlreadyExists {
+                        pen_slug,
+                        door_id_hex,
+                        expires_at_unix,
+                    },
+                    now,
+                );
+                BgApplyOutcome::default()
+            }
+        },
         BgTaskResult::DoorClosed {
             pen_slug,
             door_id,
@@ -511,12 +617,101 @@ pub(crate) fn apply_action_report(
     }
 }
 
+fn strip_leading_rfc3339_timestamp(s: &str) -> &str {
+    let b = s.as_bytes();
+    // Minimum RFC3339 timestamp: `YYYY-MM-DDTHH:MM:SSZ` (20 bytes)
+    if b.len() < 20 {
+        return s;
+    }
+    let digits = |range: std::ops::Range<usize>| b[range].iter().all(u8::is_ascii_digit);
+    if !(digits(0..4)
+        && b[4] == b'-'
+        && digits(5..7)
+        && b[7] == b'-'
+        && digits(8..10)
+        && matches!(b[10], b'T' | b't' | b' ')
+        && digits(11..13)
+        && b[13] == b':'
+        && digits(14..16)
+        && b[16] == b':'
+        && digits(17..19))
+    {
+        return s;
+    }
+    let mut i = 19usize;
+    if i < b.len() && b[i] == b'.' {
+        i += 1;
+        let frac_start = i;
+        while i < b.len() && b[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == frac_start {
+            return s;
+        }
+    }
+    if i < b.len() && matches!(b[i], b'Z' | b'z') {
+        i += 1;
+    } else if i + 6 <= b.len()
+        && matches!(b[i], b'+' | b'-')
+        && b[i + 1..i + 3].iter().all(u8::is_ascii_digit)
+        && b[i + 3] == b':'
+        && b[i + 4..i + 6].iter().all(u8::is_ascii_digit)
+    {
+        i += 6;
+    } else {
+        return s;
+    }
+    if i < b.len() && b[i] == b' ' {
+        s[i..].trim_start()
+    } else {
+        s
+    }
+}
+
+/// Parses and logs a single `tracing` sink line, stripping any leading RFC3339 timestamp and
+/// mapping `ERROR`/`WARN`/`INFO` prefixes to [`LogLevel`] so tracing lines do not display
+/// duplicate timestamps and repeated retries collapse cleanly in `Activity`.
+pub(crate) fn push_tracing_line(state: &mut TuiState, raw: &str) {
+    let redacted = crate::registry_client::redact_invite_tokens(raw);
+    let clean = sanitize_single_line(&redacted);
+    if clean.is_empty() {
+        return;
+    }
+    let without_ts = strip_leading_rfc3339_timestamp(&clean);
+    let (level, body) = if let Some(rest) = without_ts.strip_prefix("ERROR")
+        && (rest.is_empty() || rest.starts_with(' '))
+    {
+        (LogLevel::Error, rest.trim_start())
+    } else if let Some(rest) = without_ts.strip_prefix("WARN")
+        && (rest.is_empty() || rest.starts_with(' '))
+    {
+        (LogLevel::Warn, rest.trim_start())
+    } else if let Some(rest) = without_ts.strip_prefix("INFO")
+        && (rest.is_empty() || rest.starts_with(' '))
+    {
+        (LogLevel::Info, rest.trim_start())
+    } else if let Some(rest) = without_ts.strip_prefix("DEBUG")
+        && (rest.is_empty() || rest.starts_with(' '))
+    {
+        (LogLevel::Info, rest.trim_start())
+    } else if let Some(rest) = without_ts.strip_prefix("TRACE")
+        && (rest.is_empty() || rest.starts_with(' '))
+    {
+        (LogLevel::Info, rest.trim_start())
+    } else {
+        (LogLevel::Warn, without_ts)
+    };
+    if !body.is_empty() {
+        state.push_log(level, body);
+    }
+}
+
 pub(super) fn drain_tracing_logs(
     state: &mut TuiState,
     tracing_rx: &mut mpsc::UnboundedReceiver<String>,
 ) {
     while let Ok(line) = tracing_rx.try_recv() {
-        state.push_log(LogLevel::Warn, sanitize_single_line(&line));
+        push_tracing_line(state, &line);
     }
 }
 

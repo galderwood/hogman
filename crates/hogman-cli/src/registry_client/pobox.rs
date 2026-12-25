@@ -24,7 +24,7 @@ use http::{Method, StatusCode, header};
 use serde::Deserialize;
 
 use super::client::RegistryClient;
-use super::wire::{ensure_success_status, read_bounded_response};
+use super::wire::{ensure_success_status, format_http_transport_error, read_bounded_response};
 use super::{MAX_RESPONSE_BYTES, MAX_SMALL_BODY_BYTES, RegistryClientError, Result};
 
 const CONTENT_TYPE_CBOR: &str = "application/cbor";
@@ -289,14 +289,11 @@ impl RegistryClient {
     ) -> Result<Option<Vec<u8>>> {
         let rel = format!("/v2/pobox/doors/{}", hex::encode(door_id));
         let url = self.build_path_and_url(&rel).1;
-        let resp = self
-            .http
-            .get(&url)
-            .send()
-            .await
-            .map_err(|err| RegistryClientError::Transport(err.to_string()))?;
+        let resp = self.http.get(&url).send().await.map_err(|err| {
+            RegistryClientError::Transport(format_http_transport_error(&err, Some(&self.authority)))
+        })?;
         let status = resp.status();
-        let body = read_bounded_response(resp, MAX_SMALL_BODY_BYTES).await?;
+        let body = read_bounded_response(resp, MAX_SMALL_BODY_BYTES, &self.authority).await?;
         if status == StatusCode::NOT_FOUND {
             return Ok(None);
         }
@@ -333,9 +330,14 @@ impl RegistryClient {
             .body(sealed_box_cbor.to_vec())
             .send()
             .await
-            .map_err(|err| RegistryClientError::Transport(err.to_string()))?;
+            .map_err(|err| {
+                RegistryClientError::Transport(format_http_transport_error(
+                    &err,
+                    Some(&self.authority),
+                ))
+            })?;
         let status = resp.status();
-        let resp_bytes = read_bounded_response(resp, MAX_SMALL_BODY_BYTES).await?;
+        let resp_bytes = read_bounded_response(resp, MAX_SMALL_BODY_BYTES, &self.authority).await?;
         match status {
             StatusCode::NO_CONTENT => Ok(true),
             StatusCode::NOT_FOUND => Ok(false),

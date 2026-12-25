@@ -493,104 +493,158 @@ pub(crate) fn render_status_with_color(report: &StatusReport, use_color: bool) -
             pen.pen_apex,
             super::style::heading(&pen.status, use_color)
         ));
-        out.push_str(&format!(
-            "  seq={}, owner_epoch={}, gmk_epoch={}\n",
+        let meta = format!(
+            "  seq={}, owner_epoch={}, gmk_epoch={}",
             pen.head_seq, pen.owner_epoch, pen.gmk_epoch
-        ));
+        );
+        out.push_str(&format!("{}\n", super::style::dim(&meta, use_color)));
         if let Some(delete_seq) = pen.delete_seq {
             let when = match pen.delete_at_unix {
-                Some(ts) => format!(", scheduled purge at unix {ts}"),
+                Some(ts) => format!(", scheduled purge {}", super::style::format_unix_brief(ts)),
                 None => String::new(),
             };
+            let prefix = format!(
+                "  {} ",
+                super::style::warn("! Pending deletion:", use_color)
+            );
+            let body = format!(
+                "delete_seq={delete_seq}{when} (72-hour freeze window) — cancel with `hogman pen cancel-delete {}`",
+                pen.pen_slug
+            );
             out.push_str(&format!(
-                "  {}\n",
-                super::style::warn(
-                    &format!(
-                        "! Pending deletion (delete_seq={delete_seq}{when}; 72-hour freeze window) — cancel with `hogman pen cancel-delete {}`",
-                        pen.pen_slug
-                    ),
-                    use_color
-                )
+                "{}\n",
+                super::style::wrap_indented(&body, super::style::WRAP_WIDTH, &prefix, "    ")
             ));
         }
         if !pen.warnings.is_empty() {
             for warn in &pen.warnings {
+                let prefix = format!("  {} ", super::style::error("! Warning:", use_color));
                 out.push_str(&format!(
-                    "  {}\n",
-                    super::style::error(&format!("! Warning: {warn}"), use_color)
+                    "{}\n",
+                    super::style::wrap_indented(warn, super::style::WRAP_WIDTH, &prefix, "    ")
                 ));
             }
         }
         if !pen.staged_recovery_keys.is_empty() {
             for note in &pen.staged_recovery_keys {
+                let prefix = format!(
+                    "  {} ",
+                    super::style::warn("! Staged recovery key:", use_color)
+                );
+                let body = format!("{note} — run `hogman sync`");
                 out.push_str(&format!(
-                    "  {}\n",
-                    super::style::warn(
-                        &format!("! Staged recovery key: {note} — run `hogman sync`"),
-                        use_color
-                    )
+                    "{}\n",
+                    super::style::wrap_indented(&body, super::style::WRAP_WIDTH, &prefix, "    ")
                 ));
             }
         }
 
+        out.push('\n');
         if pen.members.is_empty() {
             out.push_str("  Members: (none synced yet)\n");
         } else {
             out.push_str("  Members:\n");
+            let name_width = pen
+                .members
+                .iter()
+                .flat_map(|m| m.devices.iter())
+                .map(|d| d.device_name.chars().count())
+                .max()
+                .unwrap_or(0)
+                .clamp(1, 32);
+            let share_col_width = pen
+                .members
+                .iter()
+                .flat_map(|m| m.devices.iter())
+                .filter_map(|d| d.share_count)
+                .map(|n| {
+                    if n == 1 {
+                        "1 share".len()
+                    } else {
+                        format!("{n} shares").len()
+                    }
+                })
+                .max()
+                .unwrap_or(0);
             for member in &pen.members {
                 out.push_str(&format!("    {}\n", member.handle));
                 for dev in &member.devices {
-                    let self_marker = if dev.is_this_device {
-                        " (this device)"
-                    } else {
-                        ""
-                    };
-                    let shares_suffix = match dev.share_count {
-                        Some(n) => format!(", {n} share(s)"),
+                    let name_pad = name_width.saturating_sub(dev.device_name.chars().count());
+                    let role_padded = format!("{:<8}", dev.role);
+                    let shares_text = match dev.share_count {
+                        Some(1) => "1 share".to_owned(),
+                        Some(n) => format!("{n} shares"),
                         None => String::new(),
                     };
-                    out.push_str(&format!(
-                        "      - {} [{}] ({}{shares_suffix}){self_marker}\n",
-                        dev.device_name, dev.fingerprint, dev.role
-                    ));
+                    let mut row = format!(
+                        "      {}{}  [{}]  {role_padded}",
+                        dev.device_name,
+                        " ".repeat(name_pad),
+                        dev.fingerprint,
+                    );
+                    if share_col_width > 0 {
+                        if !shares_text.is_empty() {
+                            row.push_str("  ");
+                            row.push_str(&shares_text);
+                            if dev.is_this_device {
+                                let pad = share_col_width.saturating_sub(shares_text.len());
+                                row.push_str(&" ".repeat(pad));
+                            }
+                        } else if dev.is_this_device {
+                            row.push_str(&" ".repeat(share_col_width + 2));
+                        }
+                    }
+                    if dev.is_this_device {
+                        row.push_str("  ");
+                        row.push_str(&super::style::pen_name("← this device", use_color));
+                    }
+                    out.push_str(row.trim_end());
+                    out.push('\n');
                 }
             }
         }
 
         if !pen.pending_notices.is_empty() {
-            out.push_str("  Pending notices:\n");
+            out.push_str("\n  Pending notices:\n");
+            let prefix = format!("    {} ", super::style::warn("! Notice:", use_color));
             for notice in &pen.pending_notices {
-                match notice.kind {
+                let body = match notice.kind {
                     "new_member_device" => {
                         let dn = notice.device_name.as_deref().unwrap_or("device");
                         let fp = notice.short_fingerprint.as_deref().unwrap_or("????-????");
                         let handle = notice.handle.as_deref().unwrap_or("your account");
-                        out.push_str(&format!(
-                            "    ! Notice: new device \"{dn}\" [{fp}] was added to your account '{handle}'. If you did not request this, contact your pen owner.\n"
-                        ));
+                        format!(
+                            "new device \"{dn}\" [{fp}] was added to your account '{handle}'. If you did not request this, contact your pen owner."
+                        )
                     }
                     "new_member_device_overflow" => {
                         let count = notice.overflow_count.unwrap_or(0);
-                        out.push_str(&format!(
-                            "    ! Notice: {count} additional new device(s) were added to your account (notice queue cap reached). If you did not request this, contact your pen owner.\n"
-                        ));
+                        format!(
+                            "{count} additional new device(s) were added to your account (notice queue cap reached). If you did not request this, contact your pen owner."
+                        )
                     }
                     "hosting_enabled" => {
-                        out.push_str(
-                            "    ! Notice: hosting enabled for this device; run 'hogman share' to start.\n",
-                        );
+                        "hosting enabled for this device; run 'hogman share' to start.".to_owned()
                     }
-                    other => {
-                        out.push_str(&format!("    ! Notice: {other}\n"));
-                    }
-                }
+                    other => other.to_owned(),
+                };
+                out.push_str(&format!(
+                    "{}\n",
+                    super::style::wrap_indented(&body, super::style::WRAP_WIDTH, &prefix, "      ")
+                ));
             }
         }
 
         if pen.self_revokes_since_gmk_rotation > 0 {
-            out.push_str(&format!(
-                "  ! Notice: {} device(s) left via self-revocation since the last GMK rotation (gmk_epoch={}). Live access is revoked; metadata key clears at the next kick of a remaining device, or immediately via `hogman recover --pen {} --keep-device <pubkey>...` (requires your 24-word recovery phrase and replaces the owner key).\n",
+            let prefix = format!("  {} ", super::style::warn("! Notice:", use_color));
+            let body = format!(
+                "{} device(s) left via self-revocation since the last GMK rotation (gmk_epoch={}). Live access is revoked; metadata key clears at the next kick of a remaining device, or immediately via `hogman recover --pen {} --keep-device <pubkey>...` (requires your 24-word recovery phrase and replaces the owner key).",
                 pen.self_revokes_since_gmk_rotation, pen.gmk_epoch, pen.pen_slug
+            );
+            out.push('\n');
+            out.push_str(&format!(
+                "{}\n",
+                super::style::wrap_indented(&body, super::style::WRAP_WIDTH, &prefix, "    ")
             ));
         }
     }

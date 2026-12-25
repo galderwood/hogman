@@ -385,20 +385,24 @@ pub(super) fn run_service(ctx: &CliContext, action: ServiceCommand) -> anyhow::R
                         note,
                         ..
                     } => {
+                        let use_color = super::style::stdout_color(ctx.json);
                         let verb = if started {
                             "Installed and started"
                         } else {
                             "Installed"
                         };
                         println!(
-                            "{verb} {} service ({label}) at {unit_path}. Manage with: hogman service status | stop | uninstall",
-                            ServiceKind::Daemon.service_name()
+                            "{} {} ({label})",
+                            super::style::ok(verb, use_color),
+                            ServiceKind::Daemon.service_name(),
                         );
+                        println!("  Unit:   {unit_path}");
                         if let Some(wants) = wants_symlink_path {
-                            println!("  Wants symlink: {wants}");
+                            println!("  Wants:  {wants}");
                         }
+                        println!("  Manage: hogman service status | stop | uninstall");
                         if let Some(msg) = note {
-                            println!("Note: {msg}");
+                            println!("\nNote: {msg}");
                         }
                     }
                     ServiceInstallOutcome::Skipped { hint, .. } => {
@@ -418,18 +422,19 @@ pub(super) fn run_service(ctx: &CliContext, action: ServiceCommand) -> anyhow::R
             if ctx.json {
                 println!("{}", serde_json::to_string_pretty(&status)?);
             } else {
+                let use_color = super::style::stdout_color(ctx.json);
+                let state_badge = if status.running {
+                    super::style::ok("[RUNNING]", use_color)
+                } else if status.installed {
+                    super::style::warn("[STOPPED]", use_color)
+                } else {
+                    super::style::dim("[NOT INSTALLED]", use_color)
+                };
                 println!(
-                    "{} ({}, {}): {} — {}",
+                    "{state_badge} {} ({}, {}) — {}",
                     kind.service_name(),
                     status.label,
                     status.platform.as_str(),
-                    if status.running {
-                        "running"
-                    } else if status.installed {
-                        "stopped"
-                    } else {
-                        "not installed"
-                    },
                     status.detail
                 );
                 println!("  Unit/Path: {}", status.unit_path);

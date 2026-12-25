@@ -54,19 +54,106 @@ impl DoctorReport {
 
     /// Formats a terminal report with semantic ANSI colors when `use_color` is `true`.
     pub fn render_with_color(&self, use_color: bool) -> String {
-        let mut out = String::new();
+        use crate::cli::style;
+
+        let mut passed = 0usize;
+        let mut warnings = 0usize;
+        let mut failed = 0usize;
         for c in &self.checks {
+            match c.status {
+                CheckStatus::Pass => passed += 1,
+                CheckStatus::Warn => warnings += 1,
+                CheckStatus::Fail => failed += 1,
+            }
+        }
+
+        let warn_word = if warnings == 1 { "warning" } else { "warnings" };
+        let header =
+            format!("Hogman Doctor — {passed} passed, {warnings} {warn_word}, {failed} failed");
+        let mut out = format!("{}\n", style::heading(&header, use_color));
+        if !self.checks.is_empty() {
+            out.push('\n');
+        }
+
+        for (idx, c) in self.checks.iter().enumerate() {
             let tag = match c.status {
-                CheckStatus::Pass => crate::cli::style::ok("[PASS]", use_color),
-                CheckStatus::Warn => crate::cli::style::warn("[WARN]", use_color),
-                CheckStatus::Fail => crate::cli::style::error("[FAIL]", use_color),
+                CheckStatus::Pass => format!("{}  ", style::ok("[OK]", use_color)),
+                CheckStatus::Warn => style::warn("[WARN]", use_color),
+                CheckStatus::Fail => style::error("[FAIL]", use_color),
             };
-            out.push_str(&format!("{tag} {}: {}\n", c.name, c.detail));
+
+            if c.detail.contains("; ") {
+                let (opt_heading, items_raw) = split_doctor_list_detail(&c.detail);
+                if let Some(head) = opt_heading {
+                    let first_prefix = format!("{tag} {}: ", c.name);
+                    out.push_str(&style::wrap_indented(
+                        &format!("{head}:"),
+                        style::WRAP_WIDTH,
+                        &first_prefix,
+                        "       ",
+                    ));
+                    out.push('\n');
+                } else {
+                    out.push_str(&format!("{tag} {}:\n", c.name));
+                }
+                for item in items_raw.split("; ") {
+                    let trimmed = item.trim();
+                    if !trimmed.is_empty() {
+                        out.push_str(&style::wrap_indented(
+                            trimmed,
+                            style::WRAP_WIDTH,
+                            "       - ",
+                            "         ",
+                        ));
+                        out.push('\n');
+                    }
+                }
+            } else if c.detail.is_empty() {
+                out.push_str(&format!("{tag} {}\n", c.name));
+            } else {
+                let first_prefix = format!("{tag} {}: ", c.name);
+                out.push_str(&style::wrap_indented(
+                    &c.detail,
+                    style::WRAP_WIDTH,
+                    &first_prefix,
+                    "       ",
+                ));
+                out.push('\n');
+            }
+
             if let Some(fix) = &c.remediation {
-                out.push_str(&format!("       fix: {fix}\n"));
+                let fix_prefix = format!("       {} ", style::dim("fix:", use_color));
+                out.push_str(&style::wrap_indented(
+                    fix,
+                    style::WRAP_WIDTH,
+                    &fix_prefix,
+                    "            ",
+                ));
+                out.push('\n');
+            }
+
+            if matches!(c.status, CheckStatus::Warn | CheckStatus::Fail)
+                && idx + 1 < self.checks.len()
+            {
+                out.push('\n');
             }
         }
         out
+    }
+}
+
+/// Splits a `; `-separated doctor detail into an optional leading list heading (before `": "`)
+/// and the `; `-separated item list.
+fn split_doctor_list_detail(detail: &str) -> (Option<&str>, &str) {
+    if let Some((head, tail)) = detail.split_once(": ")
+        && !head.contains("; ")
+        && !head.contains("://")
+        && tail.contains("; ")
+        && head.contains(' ')
+    {
+        (Some(head), tail)
+    } else {
+        (None, detail)
     }
 }
 

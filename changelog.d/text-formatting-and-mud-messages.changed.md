@@ -1,0 +1,1 @@
+- `cli/vt100`: overhauled human-readable error formatting, CLI command output layout, and `hogman vt100` typography; redesigned `Messages` as a newest-at-bottom MUD-style chronological stream with local `DM ->` echo, pinned shout banner, bottom-pinned scrollback, per-pen unread badges on `[1] Pens`, shout alerts, and `←`/`→` tab switching.

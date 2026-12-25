@@ -4,7 +4,7 @@
 //! - Top 1-row bar: brand, active pen + status, `daemon`/`hostd` health, right-priority alert
 //!   badges (`[DOOR OPEN · <rem>]`, `[N PENDING]`, `[GMK!]`), and fail-loud `STATE ERROR` override.
 //! - Left accordion rail (~34% width, 4 focusable panels `1`–`4`):
-//!   `[1] Pens`, `[2] Devices`, `[3] Shares`, `[4] Doors & Requests` (`Doors/Reqs` `< 34` cols).
+//!   `[1] Pens`, `[2] Members`, `[3] Shares`, `[4] Doors & Requests` (`Doors/Reqs` `< 34` cols).
 //! - Right main pane (~66% width, non-focusable) with `[Details] Messages(N) Activity(!)` sub-tabs.
 //! - Bottom 1-row context-sensitive keyhint bar / transient toast / non-blocking spinner.
 //! - Inline modals rendered with `Clear` (unconditionally clearing `out.links` so OSC 8 hyperlinks
@@ -197,6 +197,10 @@ fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &T
         right_spans.push((format!("[{pending_count} PENDING]"), theme.warn()));
     }
 
+    if state.any_unread_shout() {
+        right_spans.push(("[SHOUT]".to_owned(), theme.warn()));
+    }
+
     let show_gmk =
         pen_view.is_some_and(|p| p.local_is_owner && p.self_revokes_since_gmk_rotation > 0);
     if show_gmk {
@@ -331,28 +335,148 @@ fn render_bottom_bar(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme:
         return;
     }
 
-    let left = if area.width < 88 {
+    let compact = area.width < 88;
+    let left_hints: &[(&str, &str)] = if compact {
         match state.focus {
-            FocusPanel::Pens => "j/k:pen o:open m:dm s:shout r:sync D:doc",
-            FocusPanel::Devices => "j/k:sel m:dm x:kick y:copy o:open",
-            FocusPanel::Shares => "j/k:sel n:new x:rem y:copy o:open",
-            FocusPanel::DoorsRequests => "j/k:sel a:appr o:open c:close y:copy",
+            FocusPanel::Pens => &[
+                ("j/k", "pen"),
+                ("o", "open"),
+                ("m", "dm"),
+                ("s", "shout"),
+                ("r", "sync"),
+                ("D", "doc"),
+            ],
+            FocusPanel::Members => &[
+                ("j/k", "sel"),
+                ("⏎", "exp"),
+                ("m", "dm"),
+                ("x", "kick"),
+                ("y", "copy"),
+            ],
+            FocusPanel::Shares => &[
+                ("j/k", "sel"),
+                ("n", "new"),
+                ("x", "rem"),
+                ("y", "copy"),
+                ("o", "open"),
+            ],
+            FocusPanel::DoorsRequests => &[
+                ("j/k", "sel"),
+                ("a", "appr"),
+                ("o", "open"),
+                ("c", "close"),
+                ("y", "copy"),
+            ],
         }
     } else {
         match state.focus {
-            FocusPanel::Pens => "j/k:pen  o:open  m:dm  s:shout  r:sync  D:doctor  y:copy",
-            FocusPanel::Devices => "j/k:sel  m:dm  x:kick  y:copy-id  o:open  r:sync",
-            FocusPanel::Shares => "j/k:sel  n:new  x:remove  y:copy-url  o:open  r:sync",
-            FocusPanel::DoorsRequests => "j/k:sel  a:approve  o:open  c:close  y:copy  r:sync",
+            FocusPanel::Pens => &[
+                ("j/k", "pen"),
+                ("o", "open"),
+                ("m", "dm"),
+                ("s", "shout"),
+                ("r", "sync"),
+                ("D", "doctor"),
+                ("y", "copy"),
+            ],
+            FocusPanel::Members => &[
+                ("j/k", "sel"),
+                ("⏎/Spc", "expand"),
+                ("m", "dm"),
+                ("x", "kick"),
+                ("y", "copy"),
+                ("o", "open"),
+            ],
+            FocusPanel::Shares => &[
+                ("j/k", "sel"),
+                ("n", "new"),
+                ("x", "remove"),
+                ("y", "copy-url"),
+                ("o", "open"),
+                ("r", "sync"),
+            ],
+            FocusPanel::DoorsRequests => &[
+                ("j/k", "sel"),
+                ("a", "approve"),
+                ("o", "open"),
+                ("c", "close"),
+                ("y", "copy"),
+                ("r", "sync"),
+            ],
         }
     };
-    let right = if area.width < 88 {
-        "?:help q:quit"
+    let right_hints: &[(&str, &str)] = if compact {
+        &[("←/→", "tabs"), ("?", "help"), ("q", "quit")]
     } else {
-        "[/]:tabs  Ctrl-U/D:scroll  ?:help  q:quit"
+        &[
+            ("←/→", "tabs"),
+            ("Ctrl-U/D", "scroll"),
+            ("?", "help"),
+            ("q", "quit"),
+        ]
     };
-    let line = format_two_col_row(left, right, width, theme.base(), theme.dim());
+    let line = format_keyhints_bar(left_hints, right_hints, width, compact, theme);
     frame.render_widget(Paragraph::new(line).style(theme.base()), area);
+}
+
+fn format_keyhints_bar(
+    left: &[(&str, &str)],
+    right: &[(&str, &str)],
+    width: usize,
+    compact: bool,
+    theme: &Theme,
+) -> Line<'static> {
+    if width == 0 {
+        return Line::from(Vec::new());
+    }
+    let sep = if compact { " " } else { "  " };
+    let sep_w = display_width(sep);
+
+    let mut right_spans: Vec<Span<'static>> = Vec::new();
+    let mut right_w: usize = 0;
+    for (idx, &(key, label)) in right.iter().enumerate() {
+        let item_w = display_width(key) + 1 + display_width(label);
+        let needed = if idx > 0 { sep_w + item_w } else { item_w };
+        if right_w + needed > width {
+            break;
+        }
+        if idx > 0 {
+            right_spans.push(Span::styled(sep, theme.dim()));
+            right_w += sep_w;
+        }
+        right_spans.push(Span::styled(key.to_owned(), theme.bright()));
+        right_spans.push(Span::styled(format!(":{label}"), theme.dim()));
+        right_w += item_w;
+    }
+
+    let left_budget = if right_w > 0 {
+        width.saturating_sub(right_w + 1)
+    } else {
+        width
+    };
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut left_w: usize = 0;
+    for (idx, &(key, label)) in left.iter().enumerate() {
+        let item_w = display_width(key) + 1 + display_width(label);
+        let needed = if idx > 0 { sep_w + item_w } else { item_w };
+        if left_w + needed > left_budget {
+            break;
+        }
+        if idx > 0 {
+            spans.push(Span::styled(sep, theme.dim()));
+            left_w += sep_w;
+        }
+        spans.push(Span::styled(key.to_owned(), theme.bright()));
+        spans.push(Span::styled(format!(":{label}"), theme.dim()));
+        left_w += item_w;
+    }
+
+    let gap = width.saturating_sub(left_w + right_w);
+    if gap > 0 {
+        spans.push(Span::styled(" ".repeat(gap), theme.base()));
+    }
+    spans.extend(right_spans);
+    Line::from(spans).style(theme.base())
 }
 
 // ---------------------------------------------------------------------------
@@ -437,16 +561,41 @@ pub(super) fn status_style(status: &str, theme: &Theme) -> Style {
     }
 }
 
-pub(super) fn kv_line(
+pub(crate) fn kv_line(
     label: &'static str,
     value: impl Into<String>,
     value_style: Style,
     theme: &Theme,
 ) -> Line<'static> {
     Line::from(vec![
-        Span::styled(format!("{label:<14}"), theme.dim()),
+        Span::styled(format!("{label:<14} "), theme.dim()),
         Span::styled(value.into(), value_style),
     ])
+}
+
+/// Returns the hanging indent column for wrapped continuation rows of [`kv_line`].
+pub(super) fn kv_hanging_indent(label: &str) -> usize {
+    display_width(label).max(14).saturating_add(1)
+}
+
+/// Abbreviates long hexadecimal identifiers as `<head>…<tail>` after single-line sanitization.
+pub(crate) fn abbreviate_hex(hex: &str, head: usize, tail: usize) -> String {
+    let clean = sanitize_single_line(hex);
+    let chars: Vec<char> = clean.chars().collect();
+    if chars.len() <= head.saturating_add(tail).saturating_add(1) {
+        return clean;
+    }
+    let prefix: String = chars[..head].iter().collect();
+    let suffix: String = chars[chars.len() - tail..].iter().collect();
+    format!("{prefix}…{suffix}")
+}
+
+/// Formats a Unix timestamp as UTC `HH:MM` for compact stream gutters.
+pub(super) fn format_unix_hhmm(ts_unix: i64) -> String {
+    let secs = ts_unix.rem_euclid(86_400);
+    let hours = secs / 3_600;
+    let mins = (secs % 3_600) / 60;
+    format!("{hours:02}:{mins:02}")
 }
 
 /// Returns the terminal display column width of `s` using Ratatui's built-in Unicode width engine.
@@ -565,16 +714,27 @@ fn flush_styled_row(
     *current_w = 0;
 }
 
-/// Deterministically word-wraps a single [`Line`] to at most `width` terminal display columns.
+/// Deterministically word-wraps a single [`Line`] to at most `width` terminal display columns,
+/// prepending `hanging_indent` spaces to wrapped continuation rows (`>= 1`).
 ///
-/// Preserves per-character [`Style`], line alignment, and leading indentation on the first visual
-/// row, breaking words wider than `width` by terminal display column width so the resulting rows
-/// render 1:1 with `Paragraph::new(...)` (without `.wrap(...)`).
-pub(crate) fn wrap_line_to_width(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
+/// The hanging indent is clamped so `width.saturating_sub(indent) >= 16` (falling back to `0`
+/// when `width < 28`). Preserves per-character [`Style`], line alignment, and leading indentation
+/// on the first visual row so wrapped rows render 1:1 with `Paragraph::new(...)` (without `.wrap`).
+pub(crate) fn wrap_line_with_hanging_indent(
+    line: Line<'static>,
+    width: usize,
+    hanging_indent: usize,
+) -> Vec<Line<'static>> {
     let max_w = width.max(1);
     if line.spans.is_empty() || line.width() <= max_w {
         return vec![line];
     }
+
+    let indent = if max_w < 28 {
+        0
+    } else {
+        hanging_indent.min(max_w.saturating_sub(16))
+    };
 
     let line_style = line.style;
     let alignment = line.alignment;
@@ -598,6 +758,14 @@ pub(crate) fn wrap_line_to_width(line: Line<'static>, width: usize) -> Vec<Line<
     let mut current_w: usize = 0;
     let mut pending_space: Vec<(char, Style)> = Vec::new();
     let mut pending_space_w: usize = 0;
+
+    let start_continuation_indent =
+        |rows: &[Line<'static>], current: &mut Vec<(char, Style)>, current_w: &mut usize| {
+            if !rows.is_empty() && current.is_empty() && indent > 0 {
+                current.extend(std::iter::repeat_n((' ', line_style), indent));
+                *current_w = indent;
+            }
+        };
 
     for token in tokens {
         match token {
@@ -653,13 +821,17 @@ pub(crate) fn wrap_line_to_width(line: Line<'static>, width: usize) -> Vec<Line<
                     pending_space_w = 0;
                 }
 
-                if word_w <= max_w {
+                start_continuation_indent(&rows, &mut current, &mut current_w);
+                let row_budget = max_w.saturating_sub(current_w);
+
+                if word_w <= row_budget {
                     current.extend(word);
-                    current_w = word_w;
+                    current_w += word_w;
                 } else {
                     for (ch, st) in word {
                         let cw = char_display_width(ch);
-                        if !current.is_empty() && current_w + cw > max_w {
+                        let min_content_w = if rows.is_empty() { 0 } else { indent };
+                        if current_w > min_content_w && current_w + cw > max_w {
                             flush_styled_row(
                                 &mut rows,
                                 &mut current,
@@ -667,6 +839,7 @@ pub(crate) fn wrap_line_to_width(line: Line<'static>, width: usize) -> Vec<Line<
                                 line_style,
                                 alignment,
                             );
+                            start_continuation_indent(&rows, &mut current, &mut current_w);
                         }
                         current.push((ch, st));
                         current_w += cw;
@@ -689,19 +862,39 @@ pub(crate) fn wrap_line_to_width(line: Line<'static>, width: usize) -> Vec<Line<
     rows
 }
 
-/// Deterministically word-wraps `lines` to `width` display columns, returning both the flattened
-/// wrapped rows and `line_starts[i]` (the exact visual row index where logical line `i` starts).
-pub(crate) fn wrap_lines_with_offsets(
-    lines: Vec<Line<'static>>,
+/// Deterministically word-wraps a single [`Line`] to at most `width` terminal display columns.
+///
+/// Preserves per-character [`Style`], line alignment, and leading indentation on the first visual
+/// row, breaking words wider than `width` by terminal display column width so the resulting rows
+/// render 1:1 with `Paragraph::new(...)` (without `.wrap(...)`).
+pub(crate) fn wrap_line_to_width(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
+    wrap_line_with_hanging_indent(line, width, 0)
+}
+
+/// Deterministically word-wraps `(line, hanging_indent)` pairs to `width` display columns,
+/// returning both the flattened wrapped rows and `line_starts[i]` (the exact visual row index
+/// where logical line `i` starts).
+pub(crate) fn wrap_annotated_lines_with_offsets(
+    lines: Vec<(Line<'static>, usize)>,
     width: usize,
 ) -> (Vec<Line<'static>>, Vec<usize>) {
     let mut wrapped = Vec::with_capacity(lines.len());
     let mut line_starts = Vec::with_capacity(lines.len());
-    for line in lines {
+    for (line, indent) in lines {
         line_starts.push(wrapped.len());
-        wrapped.extend(wrap_line_to_width(line, width));
+        wrapped.extend(wrap_line_with_hanging_indent(line, width, indent));
     }
     (wrapped, line_starts)
+}
+
+/// Deterministically word-wraps `lines` to `width` display columns, returning both the flattened
+/// wrapped rows and `line_starts[i]` (the exact visual row index where logical line `i` starts).
+#[allow(dead_code)]
+pub(crate) fn wrap_lines_with_offsets(
+    lines: Vec<Line<'static>>,
+    width: usize,
+) -> (Vec<Line<'static>>, Vec<usize>) {
+    wrap_annotated_lines_with_offsets(lines.into_iter().map(|l| (l, 0)).collect(), width)
 }
 
 /// Deterministically word-wraps `lines` to `width` display columns so `Paragraph::new(...)` can

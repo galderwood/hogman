@@ -18,8 +18,8 @@ use super::types::{
 pub(super) use super::wire::MAX_ERROR_BODY_BYTES;
 pub(super) use super::wire::ensure_success_status;
 use super::wire::{
-    canonical_request_auth_message, generate_nonce_hex, normalized_url_authority,
-    read_bounded_response, redact_invite_tokens, unix_now_secs,
+    canonical_request_auth_message, format_http_transport_error, generate_nonce_hex,
+    normalized_url_authority, read_bounded_response, unix_now_secs,
 };
 use super::{
     AppendEntryResponse, CreatePenResponse, DEFAULT_ENTRIES_PAGE_LIMIT, DEFAULT_REQUEST_TIMEOUT,
@@ -173,10 +173,10 @@ impl RegistryClient {
         }
 
         let resp = req.body(body).send().await.map_err(|err| {
-            RegistryClientError::Transport(redact_invite_tokens(&format!("{url}: {err}")))
+            RegistryClientError::Transport(format_http_transport_error(&err, Some(&self.authority)))
         })?;
         let status = resp.status();
-        let bytes = read_bounded_response(resp, max_response_bytes).await?;
+        let bytes = read_bounded_response(resp, max_response_bytes, &self.authority).await?;
         Ok((status, bytes))
     }
 

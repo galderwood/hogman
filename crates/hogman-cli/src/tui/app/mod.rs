@@ -46,12 +46,12 @@ pub(crate) use self::keys::{handle_key_event_at, handle_paste_event, resolve_cop
 pub(crate) use self::tasks::{
     BgApplyOutcome, BgTaskResult, PassiveApprovalsResult, apply_action_report,
     apply_bg_task_result, apply_passive_approvals_result, apply_snapshot_if_current,
-    drain_door_events_at,
+    drain_door_events_at, push_tracing_line,
 };
 #[cfg(not(test))]
 use self::tasks::{
     BgTaskResult, PassiveApprovalsResult, apply_bg_task_result, apply_passive_approvals_result,
-    apply_snapshot_if_current, drain_door_events_at,
+    apply_snapshot_if_current, drain_door_events_at, push_tracing_line,
 };
 use self::tasks::{
     drain_tracing_logs, spawn_foreground_action, spawn_local_snapshot_refresh,
@@ -109,6 +109,14 @@ pub enum DoorKnockResolution {
     Declined,
 }
 
+/// Outcome of attempting to attach live polling and key display to a persisted PO Box door.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttachDoorOutcome {
+    Attached(ActiveDoorView),
+    RemoteClosedOrExpired,
+    MissingLocalSecret,
+}
+
 /// Hook interface decoupling the TUI event loop from door controllers.
 pub trait DoorController: fmt::Debug + Send {
     /// Opens a Unified PO Box door for `pen_slug` with TTL `ttl_secs` (`1..=7d`) and `max_drops`.
@@ -118,6 +126,13 @@ pub trait DoorController: fmt::Debug + Send {
         ttl_secs: i64,
         max_drops: u8,
     ) -> DoorFuture<'a, anyhow::Result<ActiveDoorView>>;
+
+    /// Re-attaches live polling and reconstructs the `hgd1.` key for an existing persisted PO Box door.
+    fn attach<'a>(
+        &'a mut self,
+        pen_slug: &'a str,
+        door_id_hex: &'a str,
+    ) -> DoorFuture<'a, anyhow::Result<AttachDoorOutcome>>;
 
     /// Closes the active PO Box door (or an explicit/persisted open door for `pen_slug`).
     fn close<'a>(
@@ -156,6 +171,11 @@ pub(crate) enum KeyAction {
         pen_slug: String,
         ttl_secs: i64,
         max_drops: u8,
+    },
+    AttachDoor {
+        pen_slug: String,
+        door_id_hex: String,
+        expires_at_unix: i64,
     },
     CloseDoor {
         pen_slug: Option<String>,
@@ -234,6 +254,13 @@ impl KeyAction {
         match self {
             Self::OpenDoor { pen_slug, .. } => Some((
                 format!("Opening door for '{}'...", sanitize_single_line(pen_slug)),
+                None,
+            )),
+            Self::AttachDoor { pen_slug, .. } => Some((
+                format!(
+                    "Attaching to open door for '{}'...",
+                    sanitize_single_line(pen_slug)
+                ),
                 None,
             )),
             Self::CloseDoor { pen_slug, .. } => {
@@ -452,7 +479,7 @@ pub(crate) async fn run_terminal_with_door(
     let mut state = TuiState::new(pen, initial_snapshot);
     state.push_log(
         LogLevel::Info,
-        "HÖGMAN VT100 ready. Press 1-4/Tab to focus panels, [/] for tabs, or ? for keybindings.",
+        "HÖGMAN VT100 ready. Press 1-4/Tab to focus panels, ←/→ or [/] for tabs, or ? for keybindings.",
     );
     state.record_snapshot_diagnostics(None, &[]);
 
@@ -742,7 +769,7 @@ pub(crate) async fn run_terminal_with_door(
             }
             maybe_line = tracing_rx.recv() => {
                 if let Some(line) = maybe_line {
-                    state.push_log(LogLevel::Warn, sanitize_single_line(&line));
+                    push_tracing_line(&mut state, &line);
                 }
             }
             _ = refresh_ticker.tick() => {

@@ -58,7 +58,10 @@ use super::recovery::{emit_recovery_phrase_callout, run_with_recovery_phrase_gua
 pub const CLAIM_CODE_UNUSED_NOTICE: &str = "Your sign-up code was NOT used; it is still valid.";
 
 /// Warning emitted on stderr when a `PIG-XXXX-XXXX` sign-up code is passed via argv (`#4651` inv. 10).
-pub const POSITIONAL_CLAIM_CODE_ARGV_WARNING: &str = "Warning: passing a sign-up code on the command line can appear in shell history and process listings. Run `hogman init` without the code in a terminal or use `--claim-code-stdin` on shared machines.";
+pub const POSITIONAL_CLAIM_CODE_ARGV_WARNING: &str = "\
+Warning: passing a sign-up code on the command line can appear in shell\n\
+         history and process listings. Run `hogman init` without the code in a\n\
+         terminal or use `--claim-code-stdin` on shared machines.";
 
 /// Arguments for `hogman init`.
 ///
@@ -206,15 +209,8 @@ pub(super) async fn load_admission_input(
     })
 }
 
-fn attach_unused_code_notice(
-    ctx: &CliContext,
-    claim_code_supplied: bool,
-    err: anyhow::Error,
-) -> anyhow::Error {
+fn attach_unused_code_notice(claim_code_supplied: bool, err: anyhow::Error) -> anyhow::Error {
     if claim_code_supplied {
-        if !ctx.json {
-            eprintln!("{CLAIM_CODE_UNUSED_NOTICE}");
-        }
         anyhow::anyhow!("{err}\n{CLAIM_CODE_UNUSED_NOTICE}")
     } else {
         err
@@ -359,7 +355,14 @@ pub(in crate::cli) async fn run_init_with_verbosity(
     let enable_hosting = !client_only;
 
     if code.is_some() {
-        eprintln!("{POSITIONAL_CLAIM_CODE_ARGV_WARNING}");
+        if style::stderr_color(ctx.json) {
+            let rest = POSITIONAL_CLAIM_CODE_ARGV_WARNING
+                .strip_prefix("Warning:")
+                .unwrap_or(POSITIONAL_CLAIM_CODE_ARGV_WARNING);
+            eprintln!("{}{rest}", style::warn("Warning:", true));
+        } else {
+            eprintln!("{POSITIONAL_CLAIM_CODE_ARGV_WARNING}");
+        }
     }
     let mut claim_code_supplied = code.is_some() || claim_code_file.is_some() || claim_code_stdin;
 
@@ -584,7 +587,7 @@ pub(in crate::cli) async fn run_init_with_verbosity(
         ))
     }
     .await;
-    let pre = pre_res.map_err(|err| attach_unused_code_notice(ctx, claim_code_supplied, err))?;
+    let pre = pre_res.map_err(|err| attach_unused_code_notice(claim_code_supplied, err))?;
 
     let (
         pen,
@@ -661,9 +664,9 @@ pub(in crate::cli) async fn run_init_with_verbosity(
                             proxy.as_ref(),
                         )
                         .await
-                        .map_err(|e| attach_unused_code_notice(ctx, true, e))?
+                        .map_err(|e| attach_unused_code_notice(true, e))?
                     } else {
-                        return Err(attach_unused_code_notice(ctx, true, err));
+                        return Err(attach_unused_code_notice(true, err));
                     }
                 }
                 Err(err) => return Err(err),
@@ -851,11 +854,11 @@ pub(in crate::cli) async fn run_init_with_verbosity(
                 Err(err) => {
                     if has_admission_voucher {
                         bail!(
-                            "POST /v2/pens to {registry} failed: {err}; pen '{effective_pen}' and its admission voucher were saved locally — retry with `hogman pen register {effective_pen}` before the voucher expires without spending another claim code"
+                            "could not register pen '{effective_pen}' with the registry: {err}\nPen '{effective_pen}' and its admission voucher were saved locally — retry with `hogman pen register {effective_pen}` before the voucher expires without spending another claim code."
                         );
                     }
                     bail!(
-                        "POST /v2/pens to {registry} failed: {err}; pen '{effective_pen}' was saved locally — retry with `hogman pen register {effective_pen}`"
+                        "could not register pen '{effective_pen}' with the registry: {err}\nPen '{effective_pen}' was saved locally — retry with `hogman pen register {effective_pen}`."
                     );
                 }
             };

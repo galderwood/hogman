@@ -148,6 +148,7 @@ fn clap_parses_all_v2_subcommands() {
             "--no-browser-setup",
         ],
         vec!["hogman", "open", "--pen", "myfarm"],
+        vec!["hogman", "open", "--show", "--pen", "myfarm"],
         vec!["hogman", "open", "--pen", "myfarm", "--for", "2h"],
         vec![
             "hogman",
@@ -3147,4 +3148,310 @@ async fn init_client_only_sets_founding_device_is_host_false() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn open_show_flag_conflicts_with_ttl_and_max_drops() {
+    assert!(Cli::try_parse_from(["hogman", "open", "--show", "--pen", "myfarm"]).is_ok());
+    assert!(
+        Cli::try_parse_from(["hogman", "open", "--show", "--ttl", "1h", "--pen", "myfarm"])
+            .is_err()
+    );
+    assert!(
+        Cli::try_parse_from([
+            "hogman",
+            "open",
+            "--show",
+            "--max-drops",
+            "5",
+            "--pen",
+            "myfarm"
+        ])
+        .is_err()
+    );
+}
+
+#[test]
+fn format_cli_error_renders_causes_redacts_tokens_and_colors_on_tty() {
+    let single = anyhow::anyhow!("simple failure");
+    let plain_single = format_cli_error(&single, false, Some(WRAP_WIDTH));
+    assert_eq!(plain_single, "Error: simple failure");
+    assert!(!plain_single.contains("Caused by:"));
+    assert!(!plain_single.contains('\x1b'));
+
+    let nested = anyhow::anyhow!("inner cause leaked hgd1.secret_door_key_12345")
+        .context("outer failure with hoginv_secret_token_999\nSecond line preserved");
+    let rendered_plain = format_cli_error(&nested, false, Some(WRAP_WIDTH));
+    assert!(rendered_plain.starts_with("Error: outer failure with [REDACTED_INVITE_TOKEN]"));
+    assert!(rendered_plain.contains("\n       Second line preserved"));
+    assert!(
+        rendered_plain.contains("\n  Caused by: inner cause leaked [REDACTED_DOOR_KEY]"),
+        "rendered={rendered_plain}"
+    );
+    assert!(!rendered_plain.contains("secret_door_key"));
+    assert!(!rendered_plain.contains("secret_token"));
+
+    let rendered_color = format_cli_error(&nested, true, Some(WRAP_WIDTH));
+    assert!(rendered_color.contains("\x1b[1;91mError:\x1b[0m"));
+    assert!(rendered_color.contains("\x1b[2mCaused by:\x1b[0m"));
+}
+
+#[test]
+fn doctor_report_render_summary_alignment_bullets_and_wrapping() {
+    use crate::doctor::{CheckStatus, DoctorCheck, DoctorReport};
+
+    let report = DoctorReport {
+        checks: vec![
+            DoctorCheck {
+                name: "client_state".to_owned(),
+                status: CheckStatus::Pass,
+                detail: "2 pen(s) healthy".to_owned(),
+                remediation: None,
+            },
+            DoctorCheck {
+                name: "share_certs".to_owned(),
+                status: CheckStatus::Warn,
+                detail: "share certificate attention needed: photos--myfarm.p.hogpen.network: rate_limited; docs--myfarm.p.hogpen.network: minting".to_owned(),
+                remediation: Some(
+                    "Check `hogman share list` and inspect local `hogman-hostd` logs to verify ACME issuance progress and retry timing."
+                        .to_owned(),
+                ),
+            },
+            DoctorCheck {
+                name: "relay_preflight(https://relay.example)".to_owned(),
+                status: CheckStatus::Fail,
+                detail: "connection refused".to_owned(),
+                remediation: Some("Verify outbound TCP/443 connectivity.".to_owned()),
+            },
+        ],
+    };
+
+    let plain = report.render_plain();
+    assert!(!plain.contains('\x1b'));
+    assert!(plain.starts_with("Hogman Doctor — 1 passed, 1 warning, 1 failed\n\n"));
+    assert!(plain.contains("[OK]   client_state: 2 pen(s) healthy\n"));
+    assert!(plain.contains("[WARN] share_certs: share certificate attention needed:\n"));
+    assert!(plain.contains("       - photos--myfarm.p.hogpen.network: rate_limited\n"));
+    assert!(plain.contains("       - docs--myfarm.p.hogpen.network: minting\n"));
+    assert!(plain.contains("       fix: "));
+    assert!(
+        plain.contains("\n\n[FAIL] relay_preflight(https://relay.example): connection refused\n"),
+        "expected blank line after [WARN] block:\n{plain}"
+    );
+
+    let colored = report.render_with_color(true);
+    assert!(colored.contains("\x1b[1;92m[OK]\x1b[0m  "));
+    assert!(colored.contains("\x1b[1;93m[WARN]\x1b[0m"));
+    assert!(colored.contains("\x1b[1;91m[FAIL]\x1b[0m"));
+}
+
+#[test]
+fn share_list_line_shortens_64hex_host_pubkey() {
+    use hogman_dag::HostShareKind;
+
+    let full_pk = format!("a1b2c3d4{}", "ef".repeat(28));
+    let line = super::share::format_share_list_line(
+        "photos--myfarm",
+        "https://photos--myfarm.p.hogpen.network/",
+        &full_pk,
+        HostShareKind::Web,
+        true,
+        None,
+        1_750_000_000,
+        "Family Photos",
+    );
+    assert!(line.contains("host=A1B2-C3D4"), "line={line}");
+    assert!(!line.contains(&full_pk), "must not show raw 64-hex: {line}");
+}
+
+#[tokio::test]
+async fn fetch_live_daemon_proxy_ports_maps_native_host_errors_cleanly() {
+    use crate::native_host::{DaemonSnapshotSource, NativeHostError, SnapshotFuture};
+
+    #[derive(Debug)]
+    struct ErrSource(fn() -> NativeHostError);
+
+    impl DaemonSnapshotSource for ErrSource {
+        fn fetch_snapshot(&self) -> SnapshotFuture<'_> {
+            let err = (self.0)();
+            Box::pin(async move { Err(err) })
+        }
+    }
+
+    let mut rnd = [0u8; 8];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let dir = std::env::temp_dir().join(format!("hm-cli-ipc-err-{}", hex::encode(rnd)));
+    let store = ClientStore::open(dir.clone()).unwrap();
+
+    let timed_out = super::runtime::fetch_live_daemon_proxy_ports(
+        &store,
+        &ErrSource(|| {
+            NativeHostError::Io(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "inner timeout",
+            ))
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(timed_out, "timed out");
+
+    let refused = super::runtime::fetch_live_daemon_proxy_ports(
+        &store,
+        &ErrSource(|| {
+            NativeHostError::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "refused",
+            ))
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused, "connection refused (stale socket)");
+
+    let insecure = super::runtime::fetch_live_daemon_proxy_ports(
+        &store,
+        &ErrSource(|| NativeHostError::InsecureDaemonSocket("socket mode 0666".to_owned())),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(insecure, "socket mode 0666");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn status_render_aligns_rows_dims_metadata_formats_delete_time_and_wraps_notices() {
+    let report = StatusReport {
+        default_pen: Some("myfarm".to_owned()),
+        state_dir: "/tmp/hogman-test".to_owned(),
+        daemon_socket_ready: true,
+        daemon_socket_error: None,
+        pens: vec![PenStatusView {
+            pen_slug: "myfarm".to_owned(),
+            pen_apex: "p.hogpen.network".to_owned(),
+            status: "pending delete".to_owned(),
+            delete_seq: Some(7),
+            delete_at_unix: Some(1_750_000_000),
+            is_owner: true,
+            head_seq: 7,
+            owner_epoch: 1,
+            gmk_epoch: 2,
+            members: vec![
+                MemberStatusView {
+                    handle: "alice".to_owned(),
+                    devices: vec![DeviceStatusView {
+                        device_name: "laptop".to_owned(),
+                        fingerprint: "AAAA-BBBB".to_owned(),
+                        role: "personal",
+                        is_this_device: true,
+                        share_count: None,
+                    }],
+                },
+                MemberStatusView {
+                    handle: "bob".to_owned(),
+                    devices: vec![
+                        DeviceStatusView {
+                            device_name: "home-server".to_owned(),
+                            fingerprint: "CCCC-DDDD".to_owned(),
+                            role: "SERVER",
+                            is_this_device: false,
+                            share_count: Some(1),
+                        },
+                        DeviceStatusView {
+                            device_name: "nas".to_owned(),
+                            fingerprint: "EEEE-FFFF".to_owned(),
+                            role: "SERVER",
+                            is_this_device: false,
+                            share_count: Some(3),
+                        },
+                    ],
+                },
+            ],
+            pending_notices: vec![PendingNoticeStatusView {
+                kind: "new_member_device",
+                handle: Some("alice".to_owned()),
+                device_name: Some("phone".to_owned()),
+                short_fingerprint: Some("1111-2222".to_owned()),
+                overflow_count: None,
+            }],
+            self_revokes_since_gmk_rotation: 2,
+            staged_recovery_keys: Vec::new(),
+            warnings: Vec::new(),
+        }],
+    };
+
+    let plain = render_status_plain(&report);
+    assert!(!plain.contains('\x1b'));
+    assert!(plain.contains("2025-06-15 15:06 UTC"), "plain=\n{plain}");
+    assert!(!plain.contains("unix 1750000000"), "plain=\n{plain}");
+    assert!(plain.contains("1 share"), "plain=\n{plain}");
+    assert!(plain.contains("3 shares"), "plain=\n{plain}");
+    assert!(plain.contains("← this device"), "plain=\n{plain}");
+    assert!(
+        plain.contains("self-revocation since the last GMK rotation"),
+        "plain=\n{plain}"
+    );
+    for line in plain.lines() {
+        assert!(
+            line.chars().count() <= 80,
+            "line exceeded expected wrap width: {line:?}"
+        );
+    }
+
+    let colored = super::status::render_status_with_color(&report, true);
+    assert!(colored.contains("\x1b[2m  seq=7, owner_epoch=1, gmk_epoch=2\x1b[0m"));
+}
+
+#[test]
+fn inbox_display_groups_sections_uses_human_dates_and_hides_dm_msg_id() {
+    use crate::state::{AgentResultMeta, InboxEntry, InboxKind, SealedSecretIndexEntry};
+
+    let dm_id = "01".repeat(16);
+    let sec_id = "aa".repeat(16);
+    let ar_id = "bb".repeat(16);
+    let rendered = super::pobox::format_inbox_display(
+        "myfarm",
+        &[InboxEntry {
+            kind: InboxKind::DirectText,
+            sender_pubkey_hex: "cc".repeat(32),
+            msg_id_hex: dm_id.clone(),
+            sent_at_unix: 1_750_000_000,
+            received_at_unix: 1_750_000_001,
+            shout_seq: None,
+            body_text: "hello there".to_owned(),
+        }],
+        &[SealedSecretIndexEntry {
+            sender_pubkey_hex: "cc".repeat(32),
+            msg_id_hex: sec_id.clone(),
+            expires_at_unix: 1_750_604_800,
+        }],
+        &[AgentResultMeta {
+            sender_pubkey_hex: "cc".repeat(32),
+            msg_id_hex: ar_id.clone(),
+            sent_at_unix: 1_750_000_010,
+            received_at_unix: 1_750_000_011,
+            byte_len: 512,
+        }],
+        None,
+    );
+
+    assert!(rendered.starts_with("Inbox — myfarm\n"));
+    assert!(rendered.contains("\n\nSealed secrets:\n"));
+    assert!(rendered.contains("\n\nAgent results:\n"));
+    assert!(rendered.contains("2025-06-15 15:06 UTC"));
+    assert!(rendered.contains("2025-06-22 15:06 UTC"));
+    assert!(!rendered.contains("ts=1750000000"));
+    assert!(!rendered.contains("expires 1750604800"));
+    assert!(
+        !rendered.contains(&dm_id),
+        "normal text DM line must not include raw 32-hex msg_id:\n{rendered}"
+    );
+    assert!(
+        rendered.contains(&format!(
+            "\n    hogman inbox read-secret {sec_id} --out <path>"
+        )),
+        "read-secret command must be on its own indented line:\n{rendered}"
+    );
+    assert!(rendered.contains(&format!("[agent result {ar_id}")));
 }

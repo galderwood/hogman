@@ -8,7 +8,7 @@
 //! - Loads `pobox_doors.json` once via [`list_door_index`].
 //! - Loads [`ServiceHealthSummary`] once when `using_default_state_dir` is `true`.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -17,12 +17,14 @@ use hogman_dag::pobox::DoorKind;
 
 use crate::config::HogmanConfig;
 use crate::daemon::{
-    AdminDashboardSnapshot, AdminMemberView, AdminPenView, AdminShareView,
+    AdminDashboardSnapshot, AdminInboxMessageView, AdminMemberView, AdminPenView, AdminShareView,
     build_admin_dashboard_snapshot,
 };
 use crate::native_host::DaemonSnapshotSource;
 use crate::service::{ServiceEnv, ServiceKind, ServiceStatus, SystemCommandRunner, service_status};
-use crate::state::{ClientStore, PenLifecycleStatus, list_door_index};
+use crate::state::{
+    ClientStore, PenLifecycleStatus, SentDmEntry, list_door_index, list_sent_dm_entries,
+};
 
 use super::sanitize::{sanitize_multiline, sanitize_single_line};
 
@@ -54,24 +56,26 @@ pub enum LogLevel {
 pub struct LogLine {
     pub level: LogLevel,
     pub text: String,
+    pub timestamp_unix: i64,
+    pub repeat_count: usize,
 }
 
 /// Focusable accordion panels in the left rail (`1`–`4` / `Tab` / `Shift+Tab`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FocusPanel {
     Pens,
-    Devices,
+    Members,
     Shares,
     DoorsRequests,
 }
 
 impl FocusPanel {
-    pub const ALL: [Self; 4] = [Self::Pens, Self::Devices, Self::Shares, Self::DoorsRequests];
+    pub const ALL: [Self; 4] = [Self::Pens, Self::Members, Self::Shares, Self::DoorsRequests];
 
     pub const fn index(self) -> usize {
         match self {
             Self::Pens => 0,
-            Self::Devices => 1,
+            Self::Members => 1,
             Self::Shares => 2,
             Self::DoorsRequests => 3,
         }
@@ -84,7 +88,7 @@ impl FocusPanel {
     pub const fn from_digit(digit: u8) -> Option<Self> {
         match digit {
             1 => Some(Self::Pens),
-            2 => Some(Self::Devices),
+            2 => Some(Self::Members),
             3 => Some(Self::Shares),
             4 => Some(Self::DoorsRequests),
             _ => None,
@@ -93,8 +97,8 @@ impl FocusPanel {
 
     pub const fn next(self) -> Self {
         match self {
-            Self::Pens => Self::Devices,
-            Self::Devices => Self::Shares,
+            Self::Pens => Self::Members,
+            Self::Members => Self::Shares,
             Self::Shares => Self::DoorsRequests,
             Self::DoorsRequests => Self::Pens,
         }
@@ -103,8 +107,8 @@ impl FocusPanel {
     pub const fn prev(self) -> Self {
         match self {
             Self::Pens => Self::DoorsRequests,
-            Self::Devices => Self::Pens,
-            Self::Shares => Self::Devices,
+            Self::Members => Self::Pens,
+            Self::Shares => Self::Members,
             Self::DoorsRequests => Self::Shares,
         }
     }
@@ -536,6 +540,33 @@ pub struct PenPendingApprovals {
     pub last_checked_unix: i64,
 }
 
+/// Member group in `[2] Members` (one handle owning 1+ active devices).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemberGroupView {
+    pub handle: String,
+    pub is_owner_handle: bool,
+    pub has_this_device: bool,
+    pub host_count: usize,
+    pub total_share_count: usize,
+    pub devices: Vec<AdminMemberView>,
+}
+
+/// Selectable row inside `[2] Members` (collapsed member headers + expanded child devices).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemberPanelRow {
+    Member(MemberGroupView),
+    Device(AdminMemberView),
+}
+
+impl MemberPanelRow {
+    pub fn key(&self) -> String {
+        match self {
+            Self::Member(group) => format!("member:{}", group.handle.to_ascii_lowercase()),
+            Self::Device(dev) => format!("dev:{}", dev.device_pubkey_hex),
+        }
+    }
+}
+
 /// Selectable row inside `[4] Doors & Requests`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DoorPanelRow {
@@ -840,6 +871,8 @@ pub struct TuiSnapshot {
     pub services: ServiceHealthSummary,
     /// Unexpired locally tracked PO Box doors keyed by pen slug.
     pub open_doors_by_pen: BTreeMap<String, PersistedDoorBanner>,
+    /// Locally persisted sent DM echo entries keyed by pen slug (`sent_dms.json`).
+    pub sent_dms_by_pen: BTreeMap<String, Vec<SentDmEntry>>,
     /// Fatal local state load error (e.g. corrupt/incompatible `client_state.json`), surfaced
     /// prominently in the TUI instead of falling back to `(no pen)`.
     pub state_error: Option<String>,
@@ -858,12 +891,14 @@ pub struct TuiState {
     pub focus: FocusPanel,
     pub right_tab: RightTab,
     pub panel_lists: [PanelListState; 4],
+    expanded_members: BTreeSet<String>,
     pub right_scroll: [usize; 3],
     pub right_scroll_paused: [bool; 3],
     pub last_right_max_scroll: [usize; 3],
     right_max_scroll_measured: [bool; 3],
     pub unread_messages: usize,
     seen_message_counts: BTreeMap<String, usize>,
+    seen_shout_counts: BTreeMap<String, usize>,
     pub unread_activity_warn: bool,
     pub pending_approvals: BTreeMap<String, PenPendingApprovals>,
     pub log_lines: Vec<LogLine>,
@@ -881,8 +916,10 @@ impl TuiState {
     pub fn new(requested_pen: Option<String>, snapshot: TuiSnapshot) -> Self {
         let active_pen = resolve_initial_active_pen(requested_pen, &snapshot);
         let mut seen_message_counts = BTreeMap::new();
+        let mut seen_shout_counts = BTreeMap::new();
         for pen in &snapshot.dashboard.pens {
             seen_message_counts.insert(pen.pen_slug.clone(), pen_total_message_items(pen));
+            seen_shout_counts.insert(pen.pen_slug.clone(), pen_total_shouts(pen));
         }
         let mut state = Self {
             active_pen,
@@ -896,12 +933,14 @@ impl TuiState {
                 PanelListState::default(),
                 PanelListState::default(),
             ],
+            expanded_members: BTreeSet::new(),
             right_scroll: [0; 3],
             right_scroll_paused: [false; 3],
             last_right_max_scroll: [0; 3],
             right_max_scroll_measured: [false; 3],
             unread_messages: 0,
             seen_message_counts,
+            seen_shout_counts,
             unread_activity_warn: false,
             pending_approvals: BTreeMap::new(),
             log_lines: Vec::new(),
@@ -973,30 +1012,71 @@ impl TuiState {
                 .is_some_and(|t| now.saturating_duration_since(t) < CONFIRM_ENTER_DEBOUNCE)
     }
 
-    /// Replaces `self.snapshot`, keeping `active_pen` stable when possible, tracking unread
-    /// message arrivals, logging newly surfaced state errors/warnings once per transition, and
-    /// reconciling all 4 key-stable panel cursors.
+    /// Replaces `self.snapshot`, keeping `active_pen` stable when possible, tracking per-pen
+    /// unread message/shout arrivals without prematurely clearing unseen pens, logging newly
+    /// surfaced state errors/warnings once per transition, and reconciling all 4 panel cursors.
     pub fn apply_snapshot(&mut self, snapshot: TuiSnapshot) {
         let prev_state_error = self.snapshot.state_error.clone();
         let prev_warnings = self.snapshot.snapshot_warnings.clone();
+        let prev_shout_totals: BTreeMap<String, usize> = self
+            .snapshot
+            .dashboard
+            .pens
+            .iter()
+            .map(|p| (p.pen_slug.clone(), pen_total_shouts(p)))
+            .collect();
+        let mut shout_toast: Option<String> = None;
 
-        // Update unread message count for the active pen if new local inbox/secret/agent items
-        // appeared while the operator is not looking at `RightTab::Messages`.
+        // Track unread message & shout counts per pen. Only mark a pen's messages as seen when
+        // the operator is actively viewing `RightTab::Messages` on that pen and not paused.
         for pen in &snapshot.dashboard.pens {
             let new_total = pen_total_message_items(pen);
-            let prev_seen = self
-                .seen_message_counts
-                .insert(pen.pen_slug.clone(), new_total);
-            if let Some(prev) = prev_seen
-                && new_total > prev
-                && self.active_pen.as_deref() == Some(pen.pen_slug.as_str())
-                && self.right_tab != RightTab::Messages
-            {
-                self.unread_messages = self.unread_messages.saturating_add(new_total - prev);
+            let new_shouts = pen_total_shouts(pen);
+            let viewing_this_pen_messages = self.active_pen.as_deref()
+                == Some(pen.pen_slug.as_str())
+                && self.right_tab == RightTab::Messages
+                && !self.right_scroll_paused[RightTab::Messages.index()];
+
+            if !self.seen_message_counts.contains_key(&pen.pen_slug) || viewing_this_pen_messages {
+                self.seen_message_counts
+                    .insert(pen.pen_slug.clone(), new_total);
+                self.seen_shout_counts
+                    .insert(pen.pen_slug.clone(), new_shouts);
+            } else {
+                if let Some(seen) = self.seen_message_counts.get_mut(&pen.pen_slug)
+                    && new_total < *seen
+                {
+                    *seen = new_total;
+                }
+                if let Some(seen_s) = self.seen_shout_counts.get_mut(&pen.pen_slug)
+                    && new_shouts < *seen_s
+                {
+                    *seen_s = new_shouts;
+                }
+                let prev_shouts = prev_shout_totals.get(&pen.pen_slug).copied().unwrap_or(0);
+                if new_shouts > prev_shouts
+                    && let Some(latest_shout) = pen
+                        .inbox_messages
+                        .iter()
+                        .rev()
+                        .find(|m| is_shout_message(m))
+                {
+                    let sender = sanitize_single_line(&latest_shout.sender_handle);
+                    let pen_clean = sanitize_single_line(&pen.pen_slug);
+                    let body_clean = sanitize_single_line(&latest_shout.body_text);
+                    let snippet = if body_clean.chars().count() > 48 {
+                        let mut s: String = body_clean.chars().take(47).collect();
+                        s.push('…');
+                        s
+                    } else {
+                        body_clean
+                    };
+                    shout_toast = Some(format!("SHOUT @{sender} ({pen_clean}): {snippet}"));
+                }
             }
         }
 
-        // Prune cached pending approvals for removed pens.
+        // Prune cached pending approvals and unread trackers for removed pens.
         let live_slugs: HashSet<&str> = snapshot
             .dashboard
             .pens
@@ -1004,6 +1084,10 @@ impl TuiState {
             .map(|p| p.pen_slug.as_str())
             .collect();
         self.pending_approvals
+            .retain(|slug, _| live_slugs.contains(slug.as_str()));
+        self.seen_message_counts
+            .retain(|slug, _| live_slugs.contains(slug.as_str()));
+        self.seen_shout_counts
             .retain(|slug, _| live_slugs.contains(slug.as_str()));
 
         let current_valid = self
@@ -1016,8 +1100,99 @@ impl TuiState {
         }
 
         self.snapshot = snapshot;
+        let live_member_handles: HashSet<String> = self
+            .member_groups()
+            .into_iter()
+            .map(|g| g.handle.to_ascii_lowercase())
+            .collect();
+        self.expanded_members
+            .retain(|h| live_member_handles.contains(h));
+        if self.right_tab == RightTab::Messages
+            && !self.right_scroll_paused[RightTab::Messages.index()]
+        {
+            self.mark_active_pen_messages_seen();
+        } else {
+            self.unread_messages = self
+                .active_pen
+                .as_deref()
+                .map_or(0, |slug| self.unread_messages_for_pen(slug));
+        }
+        if let Some(msg) = shout_toast {
+            self.set_toast(LogLevel::Warn, msg, Instant::now());
+        }
         self.record_snapshot_diagnostics(prev_state_error.as_deref(), &prev_warnings);
         self.sync_all_panel_selections();
+    }
+
+    /// Returns the number of unread received messages/secrets/agents for `pen_slug`
+    /// (never counting locally sent DMs as unread).
+    pub fn unread_messages_for_pen(&self, pen_slug: &str) -> usize {
+        let Some(pen) = self
+            .snapshot
+            .dashboard
+            .pens
+            .iter()
+            .find(|p| p.pen_slug == pen_slug)
+        else {
+            return 0;
+        };
+        let total = pen_total_message_items(pen);
+        let seen = self
+            .seen_message_counts
+            .get(pen_slug)
+            .copied()
+            .unwrap_or(total);
+        total.saturating_sub(seen)
+    }
+
+    /// Returns the number of unread received shouts for `pen_slug`.
+    pub fn unread_shouts_for_pen(&self, pen_slug: &str) -> usize {
+        let Some(pen) = self
+            .snapshot
+            .dashboard
+            .pens
+            .iter()
+            .find(|p| p.pen_slug == pen_slug)
+        else {
+            return 0;
+        };
+        let total = pen_total_shouts(pen);
+        let seen = self
+            .seen_shout_counts
+            .get(pen_slug)
+            .copied()
+            .unwrap_or(total);
+        total.saturating_sub(seen)
+    }
+
+    /// Returns `true` if any pen has at least one unread received shout.
+    pub fn any_unread_shout(&self) -> bool {
+        self.snapshot
+            .dashboard
+            .pens
+            .iter()
+            .any(|p| self.unread_shouts_for_pen(&p.pen_slug) > 0)
+    }
+
+    /// Returns the effective unread message count for the active pen's `Messages(N)` tab header.
+    pub fn active_pen_unread_messages(&self) -> usize {
+        let pen_unread = self
+            .active_pen
+            .as_deref()
+            .map_or(0, |slug| self.unread_messages_for_pen(slug));
+        self.unread_messages.max(pen_unread)
+    }
+
+    /// Marks all currently loaded messages and shouts on the active pen as seen.
+    fn mark_active_pen_messages_seen(&mut self) {
+        self.unread_messages = 0;
+        if let Some(pen) = self.active_pen_view() {
+            let slug = pen.pen_slug.clone();
+            let total = pen_total_message_items(pen);
+            let shouts = pen_total_shouts(pen);
+            self.seen_message_counts.insert(slug.clone(), total);
+            self.seen_shout_counts.insert(slug, shouts);
+        }
     }
 
     /// Updates cached pending approvals for `pen_slug` and re-syncs `[4] Doors & Requests`.
@@ -1099,7 +1274,7 @@ impl TuiState {
         let handle_clean = sanitize_single_line(&knock.handle);
         let dev_clean = sanitize_single_line(&knock.device_name);
         let role_tag = if knock.wants_host && !knock.is_owner_own_device {
-            " [SRV]"
+            " [HOST]"
         } else {
             ""
         };
@@ -1351,16 +1526,102 @@ impl TuiState {
             .collect()
     }
 
-    /// Stable keys for `[2] Devices` on the active pen.
-    pub fn device_keys(&self) -> Vec<String> {
-        self.active_pen_view()
-            .map(|p| {
-                p.members
-                    .iter()
-                    .map(|m| format!("dev:{}", m.device_pubkey_hex))
-                    .collect()
-            })
-            .unwrap_or_default()
+    /// Groups active pen devices by member handle for `[2] Members`.
+    pub fn member_groups(&self) -> Vec<MemberGroupView> {
+        let Some(pen) = self.active_pen_view() else {
+            return Vec::new();
+        };
+        let mut by_handle: BTreeMap<String, MemberGroupView> = BTreeMap::new();
+        for dev in &pen.members {
+            let key = dev.handle.to_ascii_lowercase();
+            let entry = by_handle.entry(key).or_insert_with(|| MemberGroupView {
+                handle: dev.handle.clone(),
+                is_owner_handle: false,
+                has_this_device: false,
+                host_count: 0,
+                total_share_count: 0,
+                devices: Vec::new(),
+            });
+            entry.is_owner_handle |= dev.is_owner_handle;
+            entry.has_this_device |= dev.is_this_device;
+            if dev.is_host {
+                entry.host_count += 1;
+            }
+            entry.total_share_count += dev.share_count;
+            entry.devices.push(dev.clone());
+        }
+        let mut groups: Vec<MemberGroupView> = by_handle.into_values().collect();
+        for group in &mut groups {
+            group.devices.sort_by(|a, b| {
+                a.device_name
+                    .to_ascii_lowercase()
+                    .cmp(&b.device_name.to_ascii_lowercase())
+                    .then_with(|| a.device_pubkey_hex.cmp(&b.device_pubkey_hex))
+            });
+        }
+        groups
+    }
+
+    /// Returns whether `handle`'s device dropdown is currently expanded in `[2] Members`.
+    pub fn is_member_expanded(&self, handle: &str) -> bool {
+        self.expanded_members.contains(&handle.to_ascii_lowercase())
+    }
+
+    /// Expands `handle` in `[2] Members` (idempotent) and reconciles panel keys.
+    pub fn expand_member(&mut self, handle: &str) -> bool {
+        let inserted = self.expanded_members.insert(handle.to_ascii_lowercase());
+        self.sync_all_panel_selections();
+        inserted
+    }
+
+    /// Toggles `handle`'s device dropdown in `[2] Members`, returning `true` if now expanded.
+    pub fn toggle_member_expanded(&mut self, handle: &str) -> bool {
+        let key = handle.to_ascii_lowercase();
+        let now_expanded = if self.expanded_members.contains(&key) {
+            self.expanded_members.remove(&key);
+            false
+        } else {
+            self.expanded_members.insert(key);
+            true
+        };
+        self.sync_all_panel_selections();
+        now_expanded
+    }
+
+    /// Collapses `handle` in `[2] Members` and moves cursor cleanly onto its member header row.
+    pub fn collapse_member_and_select(&mut self, handle: &str) {
+        let norm = handle.to_ascii_lowercase();
+        self.expanded_members.remove(&norm);
+        let keys = self.member_panel_keys();
+        let member_key = format!("member:{norm}");
+        self.panel_lists[FocusPanel::Members.index()].select_key(&member_key, &keys);
+        self.reset_details_scroll();
+    }
+
+    /// Ordered visible rows for `[2] Members` (collapsed member headers + expanded devices).
+    pub fn member_panel_rows(&self) -> Vec<MemberPanelRow> {
+        let mut rows = Vec::new();
+        for group in self.member_groups() {
+            let expanded = self.is_member_expanded(&group.handle);
+            let devices = if expanded {
+                group.devices.clone()
+            } else {
+                Vec::new()
+            };
+            rows.push(MemberPanelRow::Member(group));
+            for dev in devices {
+                rows.push(MemberPanelRow::Device(dev));
+            }
+        }
+        rows
+    }
+
+    /// Stable keys for `[2] Members` on the active pen.
+    pub fn member_panel_keys(&self) -> Vec<String> {
+        self.member_panel_rows()
+            .iter()
+            .map(MemberPanelRow::key)
+            .collect()
     }
 
     /// Stable keys for `[3] Shares` on the active pen.
@@ -1387,7 +1648,7 @@ impl TuiState {
     pub fn keys_for_panel(&self, panel: FocusPanel) -> Vec<String> {
         match panel {
             FocusPanel::Pens => self.pen_keys(),
-            FocusPanel::Devices => self.device_keys(),
+            FocusPanel::Members => self.member_panel_keys(),
             FocusPanel::Shares => self.share_keys(),
             FocusPanel::DoorsRequests => self.door_panel_keys(),
         }
@@ -1397,8 +1658,8 @@ impl TuiState {
     pub fn sync_all_panel_selections(&mut self) {
         let pk = self.pen_keys();
         self.panel_lists[FocusPanel::Pens.index()].sync_keys(&pk);
-        let dk = self.device_keys();
-        self.panel_lists[FocusPanel::Devices.index()].sync_keys(&dk);
+        let mk = self.member_panel_keys();
+        self.panel_lists[FocusPanel::Members.index()].sync_keys(&mk);
         let sk = self.share_keys();
         self.panel_lists[FocusPanel::Shares.index()].sync_keys(&sk);
         let rk = self.door_panel_keys();
@@ -1421,9 +1682,11 @@ impl TuiState {
         }
     }
 
-    /// Resets Devices/Shares/Doors cursors and Details scroll when switching pens.
+    /// Resets Members/Shares/Doors cursors, expanded members, and Details/Messages scroll when
+    /// switching pens.
     pub fn reset_child_panels(&mut self) {
-        self.panel_lists[FocusPanel::Devices.index()].reset();
+        self.expanded_members.clear();
+        self.panel_lists[FocusPanel::Members.index()].reset();
         self.panel_lists[FocusPanel::Shares.index()].reset();
         self.panel_lists[FocusPanel::DoorsRequests.index()].reset();
         self.right_scroll[RightTab::Details.index()] = 0;
@@ -1432,7 +1695,6 @@ impl TuiState {
         self.right_scroll[RightTab::Messages.index()] = 0;
         self.right_scroll_paused[RightTab::Messages.index()] = false;
         self.right_max_scroll_measured[RightTab::Messages.index()] = false;
-        self.unread_messages = 0;
     }
 
     /// Resets the `Details` right-pane scroll offset when focus or list selection changes.
@@ -1454,10 +1716,16 @@ impl TuiState {
         }
         if max_scroll == 0 || self.right_scroll[idx] == 0 {
             self.right_scroll_paused[idx] = false;
+            if self.right_tab == RightTab::Messages {
+                self.mark_active_pen_messages_seen();
+            }
         }
     }
 
     /// Selects pen `slug` if present, resetting child cursors and syncing keys.
+    ///
+    /// Does NOT mark the newly selected pen's messages as seen unless `self.right_tab ==
+    /// RightTab::Messages` so unread badges stay visible until the operator opens `Messages`.
     pub fn select_pen(&mut self, slug: &str) -> bool {
         let pen_keys = self.pen_keys();
         if !self.panel_lists[FocusPanel::Pens.index()].select_key(slug, &pen_keys) {
@@ -1467,22 +1735,33 @@ impl TuiState {
         self.active_pen = Some(slug.to_owned());
         if changed {
             self.reset_child_panels();
-            if let Some(pen) = self.active_pen_view() {
-                let total = pen_total_message_items(pen);
-                self.seen_message_counts.insert(slug.to_owned(), total);
+            if self.right_tab == RightTab::Messages {
+                self.mark_active_pen_messages_seen();
+            } else {
+                self.unread_messages = self.unread_messages_for_pen(slug);
             }
         }
         self.sync_all_panel_selections();
         true
     }
 
-    /// Returns the currently highlighted device in `[2] Devices` (fail-closed if stale).
-    pub fn selected_device(&self) -> Result<Option<&AdminMemberView>, StaleSelection> {
-        let keys = self.device_keys();
-        let Some(idx) = self.panel_state(FocusPanel::Devices).resolve_index(&keys)? else {
+    /// Returns the currently highlighted row in `[2] Members` (fail-closed if stale).
+    pub fn selected_member_row(&self) -> Result<Option<MemberPanelRow>, StaleSelection> {
+        let rows = self.member_panel_rows();
+        let keys: Vec<String> = rows.iter().map(MemberPanelRow::key).collect();
+        let Some(idx) = self.panel_state(FocusPanel::Members).resolve_index(&keys)? else {
             return Ok(None);
         };
-        Ok(self.active_pen_view().and_then(|p| p.members.get(idx)))
+        Ok(rows.into_iter().nth(idx))
+    }
+
+    /// Returns the currently highlighted device in `[2] Members` if a child device row is selected
+    /// (returns `Ok(None)` on a member header row or empty list, fail-closed if stale).
+    pub fn selected_device(&self) -> Result<Option<AdminMemberView>, StaleSelection> {
+        match self.selected_member_row()? {
+            Some(MemberPanelRow::Device(dev)) => Ok(Some(dev)),
+            _ => Ok(None),
+        }
     }
 
     /// Returns the currently highlighted share in `[3] Shares` (fail-closed if stale).
@@ -1512,12 +1791,7 @@ impl TuiState {
         self.right_tab = tab;
         match tab {
             RightTab::Messages => {
-                self.unread_messages = 0;
-                if let Some(pen) = self.active_pen_view() {
-                    let slug = pen.pen_slug.clone();
-                    let total = pen_total_message_items(pen);
-                    self.seen_message_counts.insert(slug, total);
-                }
+                self.mark_active_pen_messages_seen();
             }
             RightTab::Activity => {
                 self.unread_activity_warn = false;
@@ -1564,6 +1838,9 @@ impl TuiState {
                 self.right_scroll[idx] = if measured { next.min(max_scroll) } else { next };
                 self.right_scroll_paused[idx] =
                     self.right_scroll[idx] > 0 && (!measured || max_scroll > 0);
+                if self.right_tab == RightTab::Messages && !self.right_scroll_paused[idx] {
+                    self.mark_active_pen_messages_seen();
+                }
             }
             RightTab::Details => {
                 if measured && max_scroll == 0 {
@@ -1578,18 +1855,41 @@ impl TuiState {
         }
     }
 
-    /// Appends a sanitized (possibly multi-line) entry to the bounded `Activity` ring buffer.
+    /// Appends a sanitized (possibly multi-line) entry to the bounded `Activity` ring buffer,
+    /// collapsing consecutive identical `(level, text)` entries by incrementing `repeat_count`.
     pub fn push_log(&mut self, level: LogLevel, text: impl AsRef<str>) {
+        self.push_log_at(level, text, unix_now_secs());
+    }
+
+    /// Deterministic-timestamp variant of [`Self::push_log`].
+    pub fn push_log_at(&mut self, level: LogLevel, text: impl AsRef<str>, ts_unix: i64) {
         let mut added = 0usize;
+        let mut had_new_entry = false;
         for line in sanitize_multiline(text.as_ref()) {
-            self.log_lines.push(LogLine { level, text: line });
+            if let Some(last) = self.log_lines.last_mut()
+                && last.level == level
+                && last.text == line
+            {
+                last.repeat_count = last.repeat_count.saturating_add(1);
+                last.timestamp_unix = ts_unix;
+                continue;
+            }
+            self.log_lines.push(LogLine {
+                level,
+                text: line,
+                timestamp_unix: ts_unix,
+                repeat_count: 1,
+            });
             added += 1;
+            had_new_entry = true;
         }
-        if matches!(level, LogLevel::Warn | LogLevel::Error) && self.right_tab != RightTab::Activity
+        if had_new_entry
+            && matches!(level, LogLevel::Warn | LogLevel::Error)
+            && self.right_tab != RightTab::Activity
         {
             self.unread_activity_warn = true;
         }
-        if self.right_scroll_paused[RightTab::Activity.index()] {
+        if added > 0 && self.right_scroll_paused[RightTab::Activity.index()] {
             self.right_scroll[RightTab::Activity.index()] = self.right_scroll
                 [RightTab::Activity.index()]
             .saturating_add(added)
@@ -1625,6 +1925,17 @@ fn live_knock_to_request(k: &PendingDoorKnockView) -> PendingRequestItem {
             from_live_door: true,
         },
     }
+}
+
+fn is_shout_message(msg: &AdminInboxMessageView) -> bool {
+    msg.pinned || matches!(msg.kind_label.as_str(), "shout" | "pinned_shout")
+}
+
+fn pen_total_shouts(pen: &AdminPenView) -> usize {
+    pen.inbox_messages
+        .iter()
+        .filter(|m| is_shout_message(m))
+        .count()
 }
 
 fn pen_total_message_items(pen: &AdminPenView) -> usize {
@@ -1722,7 +2033,7 @@ pub async fn load_tui_snapshot(
 
     let (daemon_socket_ready, daemon_socket_error) = check_daemon_socket_status(&sock_path);
     if let Some(sock_err) = daemon_socket_error {
-        push_warning(format!("daemon socket error: {sock_err}"));
+        push_warning(format!("daemon socket: {sock_err}"));
     }
 
     let services = if using_default_state_dir {
@@ -1752,6 +2063,7 @@ pub async fn load_tui_snapshot(
     };
 
     let mut open_doors_by_pen = BTreeMap::new();
+    let mut sent_dms_by_pen = BTreeMap::new();
     let mut state_error = None;
     let mut default_pen = None;
     let mut daemon_running = daemon_socket_ready;
@@ -1822,9 +2134,7 @@ pub async fn load_tui_snapshot(
                     }
                     Err(err) => {
                         if daemon_socket_ready {
-                            push_warning(format!(
-                                "daemon socket is ready but live snapshot IPC failed: {err}"
-                            ));
+                            push_warning(format!("daemon IPC failed: {err}"));
                         }
                         std::collections::HashMap::new()
                     }
@@ -1834,6 +2144,22 @@ pub async fn load_tui_snapshot(
             let snap = build_admin_dashboard_snapshot(&mut store, &proxy_ports);
             for warn in &snap.warnings {
                 push_warning(warn.clone());
+            }
+            for pen in &snap.pens {
+                if let Ok(gid) = hogman_dag::GroupId::from_hex(&pen.group_id_hex) {
+                    match list_sent_dm_entries(&store, &gid) {
+                        Ok(entries) if !entries.is_empty() => {
+                            sent_dms_by_pen.insert(pen.pen_slug.clone(), entries);
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            push_warning(format!(
+                                "failed loading sent DMs for '{}': {err}",
+                                sanitize_single_line(&pen.pen_slug)
+                            ));
+                        }
+                    }
+                }
             }
             snap
         }
@@ -1848,6 +2174,7 @@ pub async fn load_tui_snapshot(
         default_pen,
         services,
         open_doors_by_pen,
+        sent_dms_by_pen,
         state_error,
         snapshot_warnings,
         daemon_running,

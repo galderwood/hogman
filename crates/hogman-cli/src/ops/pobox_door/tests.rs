@@ -1934,3 +1934,75 @@ async fn open_pobox_door_enforces_add_own_single_use_and_fails_closed_after_rota
     );
     assert!(fx.mock.lock().unwrap().doors.is_empty());
 }
+
+#[tokio::test]
+async fn reconstruct_persisted_door_reproduces_exact_key_and_fails_closed() {
+    let mut fx = setup_pen_fixture().await;
+    let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
+    let owner_rec = fx.owner_store.get_pen(&fx.group_id).unwrap().clone();
+
+    let opened = open_pobox_door_with_client(
+        &mut fx.owner_store,
+        &fx.owner_kc,
+        &client,
+        &owner_rec,
+        600,
+        Some(10),
+    )
+    .await
+    .unwrap();
+
+    // `pobox_doors.json` must remain strictly secret-free.
+    let index_raw =
+        std::fs::read_to_string(fx.owner_store.root_dir().join("pobox_doors.json")).unwrap();
+    assert!(!index_raw.contains("hgd1."));
+    assert!(!index_raw.contains(opened.door_key.as_str()));
+
+    // On-demand reconstruction reproduces the exact `hgd1.` key and metadata.
+    let reconstructed =
+        reconstruct_persisted_door(&fx.owner_store, &fx.owner_kc, fx.group_id, &opened.door_id)
+            .unwrap()
+            .expect("expected reconstructed door");
+    assert_eq!(reconstructed.door_id, opened.door_id);
+    assert_eq!(reconstructed.group_id, opened.group_id);
+    assert_eq!(reconstructed.pen_slug, opened.pen_slug);
+    assert_eq!(reconstructed.pen_apex, opened.pen_apex);
+    assert_eq!(reconstructed.door_kind, opened.door_kind);
+    assert_eq!(*reconstructed.door_key, *opened.door_key);
+    assert_eq!(*reconstructed.qr_text, *opened.qr_text);
+    assert_eq!(reconstructed.expires_at_unix, opened.expires_at_unix);
+    assert_eq!(reconstructed.max_drops, opened.max_drops);
+
+    // Absent door returns `Ok(None)`.
+    assert!(
+        reconstruct_persisted_door(&fx.owner_store, &fx.owner_kc, fx.group_id, &[0xEE; 16])
+            .unwrap()
+            .is_none()
+    );
+
+    // Group ID mismatch fails closed.
+    let wrong_gid = GroupId([0x99; 32]);
+    assert!(
+        reconstruct_persisted_door(&fx.owner_store, &fx.owner_kc, wrong_gid, &opened.door_id)
+            .is_err()
+    );
+
+    // Tampered payload CBOR fails closed.
+    let mut tampered = load_door_secret(&fx.owner_kc, &opened.door_id)
+        .unwrap()
+        .unwrap();
+    tampered.door_open_payload_cbor.push(0xFF);
+    save_door_secret(&fx.owner_store, &fx.owner_kc, &tampered).unwrap();
+    assert!(
+        reconstruct_persisted_door(&fx.owner_store, &fx.owner_kc, fx.group_id, &opened.door_id)
+            .is_err()
+    );
+
+    // After deletion, reconstruction returns `Ok(None)`.
+    delete_door_secret(&fx.owner_store, &fx.owner_kc, &opened.door_id).unwrap();
+    assert!(
+        reconstruct_persisted_door(&fx.owner_store, &fx.owner_kc, fx.group_id, &opened.door_id)
+            .unwrap()
+            .is_none()
+    );
+}

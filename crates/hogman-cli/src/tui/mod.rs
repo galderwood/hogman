@@ -28,7 +28,9 @@ pub mod tracing_sink;
 #[cfg(test)]
 mod tests;
 
-pub use app::{DoorController, DoorEvent, DoorKnockDecision, DoorKnockResolution};
+pub use app::{
+    AttachDoorOutcome, DoorController, DoorEvent, DoorKnockDecision, DoorKnockResolution,
+};
 pub use commands::{
     ActionReport, CommandContext, ModalConfirmDecision, check_pen_mutable,
     evaluate_modal_confirmation, format_in_flight_interrupt_warning,
@@ -45,9 +47,10 @@ pub use sanitize::{
 };
 pub use state::{
     ActiveDoorView, CONFIRM_ENTER_DEBOUNCE, ComposeField, ComposeMode, DoorPanelRow, DoorTtlPreset,
-    FocusPanel, LogLevel, LogLine, MAX_INPUT_BYTES, ModalInput, ModalInputInsert, ModalState,
-    NewShareField, PanelListState, PenPendingApprovals, PendingDoorKnockView, PendingRequestItem,
-    PersistedDoorBanner, RightTab, ServiceHealthSummary, TuiSnapshot, TuiState, load_tui_snapshot,
+    FocusPanel, LogLevel, LogLine, MAX_INPUT_BYTES, MemberGroupView, MemberPanelRow, ModalInput,
+    ModalInputInsert, ModalState, NewShareField, PanelListState, PenPendingApprovals,
+    PendingDoorKnockView, PendingRequestItem, PersistedDoorBanner, RightTab, ServiceHealthSummary,
+    TuiSnapshot, TuiState, load_tui_snapshot,
 };
 pub use theme::Theme;
 pub use tracing_sink::{

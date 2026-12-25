@@ -483,12 +483,18 @@ pub async fn admit_pen_via_signup_with_proxy(
         email: norm_email.as_deref(),
     };
 
+    let fallback_host = crate::registry_client::normalized_url_authority(signup_url).ok();
     let mut resp = client
         .post(&endpoint)
         .json(&req_body)
         .send()
         .await
-        .map_err(|err| anyhow::anyhow!("signup admission request to {endpoint} failed: {err}"))?;
+        .map_err(|err| {
+            anyhow::anyhow!(
+                "signup admission failed: {}",
+                crate::registry_client::format_http_transport_error(&err, fallback_host.as_deref(),)
+            )
+        })?;
 
     let status = resp.status();
     if status.is_redirection() {
@@ -499,11 +505,12 @@ pub async fn admit_pen_via_signup_with_proxy(
     }
 
     let mut body = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .context("failed reading signup admission response body")?
-    {
+    while let Some(chunk) = resp.chunk().await.map_err(|err| {
+        anyhow::anyhow!(
+            "signup admission failed: {}",
+            crate::registry_client::format_http_transport_error(&err, fallback_host.as_deref())
+        )
+    })? {
         if body.len().saturating_add(chunk.len()) > MAX_SIGNUP_RESPONSE_BYTES {
             bail!(
                 "signup admission response exceeded maximum {MAX_SIGNUP_RESPONSE_BYTES}-byte limit"
@@ -636,12 +643,18 @@ pub async fn cancel_subscription_via_signup_with_proxy(
         signature_hex: &sig_hex,
     };
 
+    let fallback_host = crate::registry_client::normalized_url_authority(signup_url).ok();
     let mut resp = client
         .post(&endpoint)
         .json(&req_body)
         .send()
         .await
-        .map_err(|err| anyhow::anyhow!("subscription cancellation request to {endpoint} failed: {err}"))?;
+        .map_err(|err| {
+            anyhow::anyhow!(
+                "subscription cancellation failed: {}",
+                crate::registry_client::format_http_transport_error(&err, fallback_host.as_deref(),)
+            )
+        })?;
 
     let status = resp.status();
     if status.is_redirection() {
@@ -652,11 +665,12 @@ pub async fn cancel_subscription_via_signup_with_proxy(
     }
 
     let mut body = Vec::new();
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .context("failed reading subscription cancellation response body")?
-    {
+    while let Some(chunk) = resp.chunk().await.map_err(|err| {
+        anyhow::anyhow!(
+            "subscription cancellation failed: {}",
+            crate::registry_client::format_http_transport_error(&err, fallback_host.as_deref())
+        )
+    })? {
         if body.len().saturating_add(chunk.len()) > MAX_SIGNUP_RESPONSE_BYTES {
             bail!(
                 "subscription cancellation response exceeded maximum {MAX_SIGNUP_RESPONSE_BYTES}-byte limit"
@@ -1167,7 +1181,10 @@ mod tests {
 
         // Generic plain-text/HTML 404 (e.g. wrong --signup-url) -> fails closed.
         let (url, cancel, task) = spawn_cancel_server(|| async {
-            (StatusCode::NOT_FOUND, "<html>404 Not Found</html>".to_owned())
+            (
+                StatusCode::NOT_FOUND,
+                "<html>404 Not Found</html>".to_owned(),
+            )
         })
         .await;
         let err = cancel_subscription_via_signup_with_proxy(&url, &sk_owner, &gid, 1, None)
@@ -1201,5 +1218,39 @@ mod tests {
         );
         cancel.cancel();
         let _ = task.await;
+    }
+
+    #[tokio::test]
+    async fn signup_and_cancel_transport_errors_format_cleanly_without_url_duplication() {
+        let gid = GroupId::generate().unwrap();
+        let sk_owner = Ed25519SecretKey::generate().unwrap();
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let dead_url = Url::parse(&format!("http://{addr}")).unwrap();
+
+        let admit_err = admit_pen_via_signup(&dead_url, "PIG-AB12-CD34", &gid, "myhome", None)
+            .await
+            .expect_err("dead loopback signup endpoint must fail");
+        let admit_msg = format!("{admit_err:#}");
+        assert_eq!(
+            admit_msg,
+            format!("signup admission failed: {addr}: connection refused")
+        );
+        assert!(!admit_msg.contains("/api/v2/admit-pen"));
+        assert!(!admit_msg.contains("error sending request for url ("));
+
+        let cancel_err =
+            cancel_subscription_via_signup_with_proxy(&dead_url, &sk_owner, &gid, 1, None)
+                .await
+                .expect_err("dead loopback cancel endpoint must fail");
+        let cancel_msg = format!("{cancel_err:#}");
+        assert_eq!(
+            cancel_msg,
+            format!("subscription cancellation failed: {addr}: connection refused")
+        );
+        assert!(!cancel_msg.contains("/api/v2/cancel-subscription"));
+        assert!(!cancel_msg.contains("error sending request for url ("));
     }
 }

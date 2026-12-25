@@ -26,26 +26,26 @@ use self::lifecycle::{
     run_pen_register,
 };
 
+#[cfg(test)]
+pub(crate) use self::init::should_use_color;
 pub use self::init::{
     CLAIM_CODE_UNUSED_NOTICE, POSITIONAL_CLAIM_CODE_ARGV_WARNING, resolve_init_prompts_with_io,
     resolve_init_prompts_with_proposal_io,
 };
-#[cfg(test)]
-pub(crate) use self::init::should_use_color;
 pub(super) use self::init::{InitCommandArgs, run_init_with_verbosity};
 
+pub(super) use self::lifecycle::run_leave;
 pub use self::lifecycle::{
     B2_BACKUP_RETENTION_DISCLOSURE, PenDeleteCliOptions, execute_leave_pen_with_io,
     execute_pen_cancel_delete_with_io, execute_pen_delete_with_io,
 };
-pub(super) use self::lifecycle::run_leave;
 
+pub(crate) use self::recovery::RecoverCliOptions;
+pub(super) use self::recovery::run_recover;
 #[cfg(test)]
 pub(crate) use self::recovery::{
     format_recovery_audit_summary, format_recovery_phrase_callout, run_recover_with_io,
 };
-pub(crate) use self::recovery::RecoverCliOptions;
-pub(super) use self::recovery::run_recover;
 
 pub(super) async fn run_member(ctx: &CliContext, action: MemberCommand) -> anyhow::Result<()> {
     match action {
@@ -72,7 +72,7 @@ pub(super) async fn run_member(ctx: &CliContext, action: MemberCommand) -> anyho
 
             if ctx.json {
                 println!("{}", serde_json::to_string_pretty(&out)?);
-            } else {
+            } else if ctx.verbose {
                 println!(
                     "Renamed member '{}' -> '{}' across {} active device(s) in pen '{}' (dir_seq={}, {}).",
                     sanitize_cli_display(&out.old_handle),
@@ -85,6 +85,24 @@ pub(super) async fn run_member(ctx: &CliContext, action: MemberCommand) -> anyho
                     } else {
                         "offline"
                     }
+                );
+            } else {
+                let offline_note = if out.registry_synced {
+                    ""
+                } else {
+                    " (offline)"
+                };
+                let dev_word = if out.updated_device_count == 1 {
+                    "device"
+                } else {
+                    "devices"
+                };
+                println!(
+                    "Renamed member '{}' -> '{}' across {} active {dev_word} in pen '{}'{offline_note}.",
+                    sanitize_cli_display(&out.old_handle),
+                    sanitize_cli_display(&out.new_handle),
+                    out.updated_device_count,
+                    sanitize_cli_display(&out.pen_slug),
                 );
             }
             Ok(())
@@ -189,11 +207,17 @@ pub(super) async fn run_pen(ctx: &CliContext, action: PenCommand) -> anyhow::Res
                     }))?
                 );
             } else {
-                println!(
-                    "Pen '{}' (GroupID: {}):",
-                    rec.pen_slug,
-                    rec.group_id.to_hex()
-                );
+                let use_color = super::style::stdout_color(ctx.json);
+                let safe_slug = sanitize_cli_display(&rec.pen_slug);
+                if ctx.verbose {
+                    println!(
+                        "Pen '{}' (GroupID: {}):",
+                        super::style::pen_name(&safe_slug, use_color),
+                        rec.group_id.to_hex()
+                    );
+                } else {
+                    println!("Pen '{}':", super::style::pen_name(&safe_slug, use_color));
+                }
                 if owner_signed.is_empty() {
                     println!("  Owner-signed relays: (none — using unsigned registry relays)");
                 } else {
@@ -262,29 +286,48 @@ pub(super) async fn run_pen(ctx: &CliContext, action: PenCommand) -> anyhow::Res
 
             if ctx.json {
                 println!("{}", serde_json::to_string_pretty(&out)?);
-            } else if out.owner_signed_relay_urls.is_empty() {
-                println!(
-                    "Published cleared owner-signed relay list for pen '{}' (dir_seq={}, {}).",
-                    out.pen_slug,
-                    out.dir_seq,
-                    if out.registry_synced {
-                        "synced to registry"
-                    } else {
-                        "offline"
-                    }
-                );
+            } else if ctx.verbose {
+                if out.owner_signed_relay_urls.is_empty() {
+                    println!(
+                        "Published cleared owner-signed relay list for pen '{}' (dir_seq={}, {}).",
+                        out.pen_slug,
+                        out.dir_seq,
+                        if out.registry_synced {
+                            "synced to registry"
+                        } else {
+                            "offline"
+                        }
+                    );
+                } else {
+                    println!(
+                        "Published {} owner-signed relay URL(s) for pen '{}' (dir_seq={}, {}).",
+                        out.owner_signed_relay_urls.len(),
+                        out.pen_slug,
+                        out.dir_seq,
+                        if out.registry_synced {
+                            "synced to registry"
+                        } else {
+                            "offline"
+                        }
+                    );
+                }
             } else {
-                println!(
-                    "Published {} owner-signed relay URL(s) for pen '{}' (dir_seq={}, {}).",
-                    out.owner_signed_relay_urls.len(),
-                    out.pen_slug,
-                    out.dir_seq,
-                    if out.registry_synced {
-                        "synced to registry"
-                    } else {
-                        "offline"
-                    }
-                );
+                let offline_note = if out.registry_synced {
+                    ""
+                } else {
+                    " (offline)"
+                };
+                let safe_slug = sanitize_cli_display(&out.pen_slug);
+                if out.owner_signed_relay_urls.is_empty() {
+                    println!(
+                        "Cleared owner-signed relay list for pen '{safe_slug}'{offline_note}."
+                    );
+                } else {
+                    println!(
+                        "Published {} owner-signed relay URL(s) for pen '{safe_slug}'{offline_note}.",
+                        out.owner_signed_relay_urls.len(),
+                    );
+                }
             }
             Ok(())
         }

@@ -8,7 +8,7 @@ use ratatui::Frame;
 use ratatui::layout::{Alignment, Position, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, BorderType, Borders, Clear, Padding, Paragraph};
 
 use super::super::pobox_door::format_remaining_ttl;
 use super::super::sanitize::{escape_live_input_preserving_spaces, sanitize_single_line};
@@ -18,8 +18,8 @@ use super::super::state::{
 };
 use super::super::theme::Theme;
 use super::{
-    DOOR_KEY_RECOMMENDED_COLS, RenderOutput, char_display_width, display_width, kv_line,
-    truncate_to_width, wrap_line_to_width,
+    DOOR_KEY_RECOMMENDED_COLS, RenderOutput, char_display_width, display_width, kv_hanging_indent,
+    kv_line, truncate_to_width, wrap_line_to_width, wrap_line_with_hanging_indent,
 };
 
 struct ModalBody {
@@ -42,6 +42,25 @@ impl ModalBody {
         self.lines.extend(wrap_line_to_width(line, width));
     }
 
+    fn push_wrapped_indent(&mut self, line: Line<'static>, hanging_indent: usize) {
+        let width = usize::from(self.inner.width).max(1);
+        self.lines
+            .extend(wrap_line_with_hanging_indent(line, width, hanging_indent));
+    }
+
+    fn push_kv(
+        &mut self,
+        label: &'static str,
+        value: impl Into<String>,
+        value_style: Style,
+        theme: &Theme,
+    ) {
+        self.push_wrapped_indent(
+            kv_line(label, value, value_style, theme),
+            kv_hanging_indent(label),
+        );
+    }
+
     fn push_blank(&mut self) {
         self.lines.push(Line::from(""));
     }
@@ -50,9 +69,19 @@ impl ModalBody {
         if let Some(err) = error {
             self.push_wrapped(Line::from(Span::styled(
                 sanitize_single_line(err),
-                theme.err(),
+                theme.err_text(),
             )));
         }
+    }
+
+    fn push_esc_cancel_footer(&mut self, theme: &Theme) {
+        self.push_blank();
+        self.push_wrapped(Line::from(vec![
+            Span::styled("[Enter]", theme.bar()),
+            Span::styled(" Confirm   ", theme.base()),
+            Span::styled("[Esc]", theme.dim()),
+            Span::styled(" Cancel", theme.dim()),
+        ]));
     }
 
     fn push_input(
@@ -114,7 +143,7 @@ pub(super) fn render_modal(
             format!(" Door Already Open · {} ", sanitize_single_line(pen_slug)),
             theme.warn(),
             66,
-            10,
+            11,
         ),
         ModalState::OpenDoorLive { .. } => unreachable!(),
         ModalState::ApproveKnock {
@@ -130,14 +159,14 @@ pub(super) fn render_modal(
                 format!(" Approve {kind} · {} ", sanitize_single_line(pen_slug)),
                 theme.warn(),
                 72,
-                16,
+                18,
             )
         }
         ModalState::ApproveEscalation { required_token, .. } => (
             format!(" SECURITY ESCALATION · {required_token} "),
             theme.err(),
             72,
-            13,
+            14,
         ),
         ModalState::ApproveOwnerDeviceAdd { pen_slug, .. } => (
             format!(
@@ -146,7 +175,7 @@ pub(super) fn render_modal(
             ),
             theme.warn(),
             72,
-            13,
+            14,
         ),
         ModalState::ApproveBackfill { pen_slug, .. } => (
             format!(
@@ -155,7 +184,7 @@ pub(super) fn render_modal(
             ),
             theme.warn(),
             72,
-            13,
+            15,
         ),
         ModalState::KickDevice { pen_slug, .. } => (
             format!(
@@ -164,19 +193,19 @@ pub(super) fn render_modal(
             ),
             theme.err(),
             72,
-            14,
+            15,
         ),
         ModalState::NewShare { pen_slug, .. } => (
             format!(" New Local Share · {} ", sanitize_single_line(pen_slug)),
             theme.border_focus(),
             74,
-            14,
+            16,
         ),
         ModalState::RemoveShare { pen_slug, .. } => (
             format!(" Remove Local Share · {} ", sanitize_single_line(pen_slug)),
             theme.err(),
             70,
-            11,
+            12,
         ),
         ModalState::ComposeMessage { pen_slug, .. } => (
             format!(
@@ -185,13 +214,13 @@ pub(super) fn render_modal(
             ),
             theme.border_focus(),
             74,
-            13,
+            15,
         ),
         ModalState::Help => (
             " hogman vt100 · Keybindings (lazygit layout) ".to_owned(),
             theme.border_focus(),
             76,
-            19,
+            20,
         ),
     };
 
@@ -203,6 +232,7 @@ pub(super) fn render_modal(
         .borders(Borders::ALL)
         .border_type(BorderType::Thick)
         .border_style(border_style)
+        .padding(Padding::horizontal(1))
         .title(Span::styled(title, border_style))
         .style(theme.base());
     let inner = block.inner(popup);
@@ -225,7 +255,7 @@ pub(super) fn render_modal(
                 DoorKind::JoinPen => "JoinPen (owner — streams knocks until closed)",
                 DoorKind::AddOwnDevice => "AddOwnDevice (member — single-use)",
             };
-            body.push_wrapped(kv_line("Kind:", kind_desc, theme.bright(), theme));
+            body.push_kv("Kind:", kind_desc, theme.bright(), theme);
             let mut ttl_spans = vec![Span::styled(format!("{:<14}", "Duration:"), theme.dim())];
             for preset in DoorTtlPreset::ALL {
                 let active = *ttl_preset == preset;
@@ -258,16 +288,19 @@ pub(super) fn render_modal(
         } => {
             let short_id: String = sanitize_single_line(door_id_hex).chars().take(12).collect();
             let rem = format_remaining_ttl(*expires_at_unix, crate::ops::unix_now_secs());
-            body.push_wrapped(Line::from(Span::styled(
-                format!(
-                    "A shell-opened door ({short_id}…) is already live on '{}' ({rem}).",
-                    sanitize_single_line(pen_slug)
+            body.push_wrapped(Line::from(vec![
+                Span::styled("DOOR OPEN: ", theme.warn()),
+                Span::styled(
+                    format!(
+                        "Door ({short_id}…) is already open on '{}' ({rem}), but its local door key secret is unavailable on this device.",
+                        sanitize_single_line(pen_slug)
+                    ),
+                    theme.base(),
                 ),
-                theme.warn(),
-            )));
+            ]));
             body.push_blank();
             body.push_wrapped(Line::from(Span::styled(
-                "Single-door policy allows one open door per pen per device.",
+                "Single-door policy allows one open door per pen per device. Close it to open a fresh door.",
                 theme.dim(),
             )));
             body.push_blank();
@@ -315,38 +348,38 @@ pub(super) fn render_modal(
                 .alignment(Alignment::Center),
             );
             body.push_blank();
-            body.push_wrapped(kv_line(
+            body.push_kv(
                 "Handle:",
                 format!("@{}", sanitize_single_line(handle)),
                 theme.bright(),
                 theme,
-            ));
-            body.push_wrapped(kv_line(
+            );
+            body.push_kv(
                 "Device:",
                 sanitize_single_line(device_name),
                 theme.base(),
                 theme,
-            ));
+            );
             let (role_str, role_style) = if *is_owner_handle_collision {
                 (
                     "[!OWN] OWNER-HANDLE collision (host forced OFF; Step 2 OWNER-HANDLE)",
-                    theme.err(),
+                    theme.err_text(),
                 )
             } else if *wants_host {
                 (
-                    "[SRV] SERVER — Step 2 exact SERVER token required",
-                    theme.err(),
+                    "[HOST] hosting requested — Step 2 exact SERVER token required",
+                    theme.err_text(),
                 )
             } else {
-                ("[DEV] personal", theme.base())
+                ("device", theme.base())
             };
-            body.push_wrapped(kv_line("Role:", role_str, role_style, theme));
-            body.push_wrapped(kv_line(
+            body.push_kv("Role:", role_str, role_style, theme);
+            body.push_kv(
                 "Key ID:",
                 sanitize_single_line(fingerprint),
                 theme.bright(),
                 theme,
-            ));
+            );
             body.push_blank();
 
             let prompt = if debouncing {
@@ -366,6 +399,7 @@ pub(super) fn render_modal(
                 true,
             );
             body.push_error(error.as_deref(), theme);
+            body.push_esc_cancel_footer(theme);
         }
         ModalState::ApproveEscalation {
             pen_slug,
@@ -381,28 +415,35 @@ pub(super) fn render_modal(
             let d = sanitize_single_line(device_name);
             let p = sanitize_single_line(pen_slug);
             if *required_token == "SERVER" {
-                body.push_wrapped(Line::from(Span::styled(
-                    format!("WARNING: @{h} / {d} requested [SRV] SERVER (host) access on '{p}'."),
-                    theme.err(),
-                )));
+                body.push_wrapped(Line::from(vec![
+                    Span::styled("WARNING: ", theme.err()),
+                    Span::styled(
+                        format!("@{h} / {d} requested [HOST] hosting access on '{p}'."),
+                        theme.err_text(),
+                    ),
+                ]));
                 body.push_wrapped(Line::from(Span::styled(
                     "Servers can publish shares and receive an auto-renewing 90-day host CertGrant.",
                     theme.base(),
                 )));
             } else {
-                body.push_wrapped(Line::from(Span::styled(
-                    format!(
-                        "WARNING: join request for @{h} / {d} uses the owner's handle on '{p}'; host role forced OFF."
+                body.push_wrapped(Line::from(vec![
+                    Span::styled("WARNING: ", theme.err()),
+                    Span::styled(
+                        format!(
+                            "Join request for @{h} / {d} uses the owner's handle on '{p}'; host role forced OFF."
+                        ),
+                        theme.err_text(),
                     ),
-                    theme.err(),
-                )));
+                ]));
             }
-            body.push_wrapped(kv_line(
+            body.push_blank();
+            body.push_kv(
                 "Key ID:",
                 sanitize_single_line(fingerprint),
                 theme.bright(),
                 theme,
-            ));
+            );
             body.push_blank();
 
             let prompt = if debouncing {
@@ -418,6 +459,7 @@ pub(super) fn render_modal(
                 true,
             );
             body.push_error(error.as_deref(), theme);
+            body.push_esc_cancel_footer(theme);
         }
         ModalState::ApproveOwnerDeviceAdd {
             authoritative_handle,
@@ -429,7 +471,7 @@ pub(super) fn render_modal(
             ..
         } => {
             // NO SAS displayed for OwnerDeviceAdd (already verified by member's existing device).
-            body.push_wrapped(kv_line(
+            body.push_kv(
                 "Handle:",
                 format!(
                     "@{} (authoritative directory handle)",
@@ -437,31 +479,31 @@ pub(super) fn render_modal(
                 ),
                 theme.bright(),
                 theme,
-            ));
-            body.push_wrapped(kv_line(
-                "Requested via:",
+            );
+            body.push_kv(
+                "Via Device:",
                 format!(
                     "{} (SAS already verified by member)",
                     sanitize_single_line(requester_device_name)
                 ),
                 theme.base(),
                 theme,
-            ));
-            body.push_wrapped(kv_line(
+            );
+            body.push_kv(
                 "New Device:",
                 format!(
-                    "{} ([DEV] personal only)",
+                    "{} (device, non-host)",
                     sanitize_single_line(new_device_name)
                 ),
                 theme.base(),
                 theme,
-            ));
-            body.push_wrapped(kv_line(
+            );
+            body.push_kv(
                 "Key ID:",
                 sanitize_single_line(fingerprint),
                 theme.bright(),
                 theme,
-            ));
+            );
             body.push_blank();
             let prompt = if debouncing {
                 "Wait 500ms... [y/N]: "
@@ -480,6 +522,7 @@ pub(super) fn render_modal(
                 true,
             );
             body.push_error(error.as_deref(), theme);
+            body.push_esc_cancel_footer(theme);
         }
         ModalState::ApproveBackfill {
             handle,
@@ -494,29 +537,34 @@ pub(super) fn render_modal(
                 "Device is already active in Layer-0 but missing its encrypted directory entry.",
                 theme.base(),
             )));
-            body.push_wrapped(kv_line(
+            body.push_blank();
+            body.push_kv(
                 "Handle:",
                 format!("@{}", sanitize_single_line(handle)),
                 theme.bright(),
                 theme,
-            ));
-            body.push_wrapped(kv_line(
+            );
+            body.push_kv(
                 "Device:",
                 sanitize_single_line(device_name),
                 theme.base(),
                 theme,
-            ));
-            body.push_wrapped(kv_line(
+            );
+            body.push_kv(
                 "Key ID:",
                 sanitize_single_line(fingerprint),
                 theme.bright(),
                 theme,
-            ));
+            );
             if *is_owner_handle_collision {
-                body.push_wrapped(Line::from(Span::styled(
-                    "WARNING: uses owner's handle — host role forced OFF.",
-                    theme.err(),
-                )));
+                body.push_blank();
+                body.push_wrapped(Line::from(vec![
+                    Span::styled("WARNING: ", theme.err()),
+                    Span::styled(
+                        "Uses owner's handle — host role forced OFF.",
+                        theme.err_text(),
+                    ),
+                ]));
             }
             body.push_blank();
             let prompt = if debouncing {
@@ -540,6 +588,7 @@ pub(super) fn render_modal(
                 true,
             );
             body.push_error(error.as_deref(), theme);
+            body.push_esc_cancel_footer(theme);
         }
         ModalState::KickDevice {
             handle,
@@ -552,40 +601,43 @@ pub(super) fn render_modal(
             error,
             ..
         } => {
-            let role_tag = if *is_host { "[SRV]" } else { "[DEV]" };
+            let host_tag = if *is_host { " [HOST]" } else { "" };
             let own_tag = if *is_owner_handle {
                 " [OWNER-HANDLE]"
             } else {
                 ""
             };
-            body.push_wrapped(kv_line(
+            body.push_kv(
                 "Target:",
                 format!(
-                    "@{} / {} {role_tag}{own_tag}",
+                    "@{} / {}{host_tag}{own_tag}",
                     sanitize_single_line(handle),
                     sanitize_single_line(device_name)
                 ),
                 theme.bright(),
                 theme,
-            ));
-            body.push_wrapped(kv_line(
+            );
+            body.push_kv(
                 "Key ID:",
                 sanitize_single_line(fingerprint),
                 theme.base(),
                 theme,
-            ));
+            );
             body.push_blank();
             let extra = if *is_host {
                 " Hosted shares on this server will stop serving."
             } else {
                 ""
             };
-            body.push_wrapped(Line::from(Span::styled(
-                format!(
-                    "Appends irreversible Layer-0 RevokeDevice & rotates GMK immediately.{extra}"
+            body.push_wrapped(Line::from(vec![
+                Span::styled("WARNING: ", theme.err()),
+                Span::styled(
+                    format!(
+                        "Appends irreversible Layer-0 RevokeDevice & rotates GMK immediately.{extra}"
+                    ),
+                    theme.err_text(),
                 ),
-                theme.err(),
-            )));
+            ]));
             body.push_blank();
             let prompt = if debouncing {
                 "Wait 500ms... "
@@ -602,6 +654,7 @@ pub(super) fn render_modal(
                 true,
             );
             body.push_error(error.as_deref(), theme);
+            body.push_esc_cancel_footer(theme);
         }
         ModalState::NewShare {
             pen_slug,
@@ -627,7 +680,7 @@ pub(super) fn render_modal(
             );
 
             body.push_input(
-                "Slug:         ",
+                "Slug:          ",
                 slug,
                 if *active_field == NewShareField::Slug {
                     theme.bright()
@@ -637,9 +690,10 @@ pub(super) fn render_modal(
                 theme,
                 *active_field == NewShareField::Slug,
             );
-            body.push_wrapped(kv_line("Preview:", fqdn_preview, theme.ok(), theme));
+            body.push_kv("Preview:", fqdn_preview, theme.ok(), theme);
+            body.push_blank();
             body.push_input(
-                "Target:       ",
+                "Target:        ",
                 target,
                 if *active_field == NewShareField::Target {
                     theme.bright()
@@ -650,7 +704,7 @@ pub(super) fn render_modal(
                 *active_field == NewShareField::Target,
             );
             body.push_input(
-                "Display Name: ",
+                "Display Name:  ",
                 display_name,
                 if *active_field == NewShareField::DisplayName {
                     theme.bright()
@@ -666,6 +720,7 @@ pub(super) fn render_modal(
                 theme.dim(),
             )));
             body.push_error(error.as_deref(), theme);
+            body.push_blank();
             body.push_wrapped(Line::from(vec![
                 Span::styled("[Tab]", theme.bright()),
                 Span::styled(" Next field   ", theme.dim()),
@@ -682,14 +737,17 @@ pub(super) fn render_modal(
             error,
             ..
         } => {
-            body.push_wrapped(Line::from(Span::styled(
-                format!(
-                    "Unpublish '{}' ({}) from this host immediately?",
-                    sanitize_single_line(share_slug),
-                    sanitize_single_line(fqdn)
+            body.push_wrapped(Line::from(vec![
+                Span::styled("Unpublish ", theme.base()),
+                Span::styled(sanitize_single_line(share_slug), theme.bright()),
+                Span::styled(
+                    format!(
+                        " ({}) from this host immediately?",
+                        sanitize_single_line(fqdn)
+                    ),
+                    theme.base(),
                 ),
-                theme.bright(),
-            )));
+            ]));
             body.push_blank();
             let prompt = if debouncing {
                 "Wait 500ms... "
@@ -704,6 +762,7 @@ pub(super) fn render_modal(
                 true,
             );
             body.push_error(error.as_deref(), theme);
+            body.push_esc_cancel_footer(theme);
         }
         ModalState::ComposeMessage {
             pen_slug,
@@ -736,6 +795,7 @@ pub(super) fn render_modal(
                 ),
                 Span::styled("  (Ctrl-T)", theme.dim()),
             ]));
+            body.push_blank();
 
             match mode {
                 ComposeMode::Direct => {
@@ -767,10 +827,8 @@ pub(super) fn render_modal(
                 }
             }
 
-            body.push_wrapped(Line::from(Span::styled(
-                "Message (4 KiB cap; multi-line paste rejected):",
-                theme.dim(),
-            )));
+            body.push_blank();
+            body.push_wrapped(Line::from(Span::styled("Message:", theme.dim())));
             let body_active = *mode == ComposeMode::Shout || *active_field == ComposeField::Body;
             body.push_input(
                 "> ",
@@ -801,14 +859,18 @@ pub(super) fn render_modal(
                     "j/k or ↑/↓, g/G",
                     "Move list selection (k is Up — never Kick)",
                 ),
-                ("[ / ]", "Switch right tab (Details / Messages / Activity)"),
+                (
+                    "[ / ] or ←/→",
+                    "Switch right tab (Details / Messages / Activity)",
+                ),
                 ("Ctrl-U/D, J/K, PgUp/Dn", "Scroll right pane"),
                 ("o / c", "Open PO Box door (or key band) / Close door"),
                 (
                     "a / Enter in [4]",
                     "Approve selected knock / device-add / backfill",
                 ),
-                ("x / d", "Kick device ([2]) / Remove local share ([3])"),
+                ("Enter / Space", "Expand/collapse member in [2] / inspect"),
+                ("x / d", "Kick selected device ([2]) / Remove share ([3])"),
                 ("n", "Publish new local share ([3], local hosts)"),
                 ("m / s", "Compose Direct Message / #pen Shout"),
                 ("y", "Copy allowlisted item via OSC 52 / local pbcopy"),
@@ -1004,11 +1066,24 @@ fn render_modal_input_line(
         vis_w += w;
     }
 
-    let input_style = if active { theme.banner() } else { theme.base() };
-    let line = Line::from(vec![
+    let input_style = if active {
+        if theme.color_enabled {
+            Style::new().fg(theme.fg_bright).bg(theme.banner_bg)
+        } else {
+            theme.banner()
+        }
+    } else {
+        theme.base()
+    };
+    let pad_w = avail.saturating_sub(vis_w);
+    let mut spans = vec![
         Span::styled(prompt_fit, prompt_style),
         Span::styled(visible, input_style),
-    ]);
+    ];
+    if active && pad_w > 0 && theme.color_enabled {
+        spans.push(Span::styled(" ".repeat(pad_w), input_style));
+    }
+    let line = Line::from(spans);
     let pos = if active && line_y < area_bottom {
         let col = prompt_w.saturating_add(before_w);
         let max_x = area_x.saturating_add(area_width.saturating_sub(1));

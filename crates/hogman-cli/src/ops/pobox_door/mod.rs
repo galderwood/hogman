@@ -42,7 +42,8 @@ use zeroize::Zeroizing;
 use crate::registry_client::RegistryClient;
 use crate::state::{
     ClientStore, KeychainStore, PenClientRecord, StoredDoorSecret, delete_door_secret,
-    encode_hybrid_kem_keypair, list_door_index, save_door_secret, sweep_expired_door_keys,
+    encode_hybrid_kem_keypair, list_door_index, load_door_secret, save_door_secret,
+    sweep_expired_door_keys,
 };
 
 use super::directory::load_or_hydrate_directory;
@@ -324,14 +325,16 @@ pub async fn open_pobox_door_with_client(
             }
             Ok(Some(_)) => {
                 bail!(
-                    "pen '{}' already has an open door ({rem} left); run `hogman close --pen {}` (or `/close` in vt100) first to close it or issue a new key",
+                    "pen '{}' already has an open door ({rem} left); run `hogman open --show --pen {}` to view its key, or `hogman close --pen {}` to close it",
+                    rec.pen_slug,
                     rec.pen_slug,
                     rec.pen_slug
                 );
             }
             Err(err) => {
                 bail!(
-                    "pen '{}' already has a locally tracked open door ({rem} left) and could not verify its status ({err}); run `hogman close --pen {}` first",
+                    "pen '{}' already has a locally tracked open door ({rem} left) and could not verify its status ({err}); run `hogman open --show --pen {}` to view its key, or `hogman close --pen {}` to close it",
+                    rec.pen_slug,
                     rec.pen_slug,
                     rec.pen_slug
                 );
@@ -480,6 +483,47 @@ pub async fn open_pobox_door_with_client(
         expires_at_unix,
         max_drops: effective_max_drops,
     })
+}
+
+/// Reconstructs an [`OpenedPoboxDoor`] (including its `hgd1.` door key and `qr_text`) strictly
+/// on demand from the local `0600` [`StoredDoorSecret`] in `keychain`.
+///
+/// Returns `Ok(None)` when no local secret is stored for `door_id`. Never writes secrets to
+/// `pobox_doors.json` or logs secret material.
+pub fn reconstruct_persisted_door(
+    store: &ClientStore,
+    keychain: &dyn KeychainStore,
+    group_id: GroupId,
+    door_id: &[u8; POBOX_ID_LEN],
+) -> anyhow::Result<Option<OpenedPoboxDoor>> {
+    let Some(stored) = load_door_secret(keychain, door_id)? else {
+        return Ok(None);
+    };
+    if stored.group_id != group_id || stored.door_id != *door_id {
+        bail!("stored door secret does not match expected pen or door_id");
+    }
+    let payload = DoorOpenPayload::from_canonical_cbor(&stored.door_open_payload_cbor)?;
+    payload.verify()?;
+    if payload.group_id != group_id || payload.door_id != *door_id {
+        bail!("stored door payload does not match expected pen or door_id");
+    }
+    let door_key = payload.format_door_key(&stored.door_secret)?;
+    let qr_text = door_key.clone();
+    let (pen_slug, pen_apex) = match store.get_pen(&group_id) {
+        Some(rec) => (rec.pen_slug.clone(), rec.pen_apex.clone()),
+        None => (payload.pen_slug.clone(), payload.pen_apex.clone()),
+    };
+    Ok(Some(OpenedPoboxDoor {
+        door_id: *door_id,
+        group_id,
+        pen_slug,
+        pen_apex,
+        door_kind: payload.door_kind,
+        door_key,
+        qr_text,
+        expires_at_unix: payload.expires_at_unix,
+        max_drops: payload.max_drops,
+    }))
 }
 
 /// Closes a PO Box public door on the registry and ALWAYS deletes its local ephemeral door secret.

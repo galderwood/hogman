@@ -34,6 +34,7 @@ use crate::state::{
 };
 
 use super::knock::{PromptOutcome, StdApproveIo, prompt_exact_token};
+use super::style;
 use super::terminal::sanitize_cli_display;
 use super::{CliContext, note_implicit_pen};
 
@@ -56,15 +57,14 @@ fn resolve_sender_label(sender_pk_hex: &str, dir: Option<&DirectorySnapshot>) ->
 pub fn format_send_direct_summary(recipient_handle: &str, outcome: &SendDirectOutcome) -> String {
     let safe_recipient = sanitize_cli_display(recipient_handle);
     let mut lines = vec![format!(
-        "sent to {safe_recipient}: {}/{} device(s) accepted",
+        "Sent to {safe_recipient}: {}/{} device(s) accepted",
         outcome.accepted_msg_ids.len(),
         outcome.target_devices.len()
     )];
     for rej in &outcome.rejected {
         lines.push(format!(
-            "  rejected {} (msg {}): {}",
-            sanitize_cli_display(&rej.recipient_device_pubkey.to_hex()[..12]),
-            hex::encode(rej.msg_id),
+            "  rejected [{}]: {}",
+            style::short_hex_fingerprint(&rej.recipient_device_pubkey.to_hex()),
             sanitize_cli_display(&rej.reason)
         ));
     }
@@ -79,11 +79,10 @@ pub fn format_send_shout_summary(pen_slug: &str, outcome: &SendShoutOutcome) -> 
         "shout"
     };
     format!(
-        "posted {label} #{} to {} (epoch {}, msg {})",
+        "Posted {label} #{} to '{}' (epoch {}).",
         outcome.seq,
         sanitize_cli_display(pen_slug),
         outcome.gmk_epoch,
-        hex::encode(outcome.msg_id)
     )
 }
 
@@ -100,10 +99,11 @@ pub fn format_inbox_display(
 ) -> String {
     let safe_pen = sanitize_cli_display(pen_slug);
     if entries.is_empty() && secrets.is_empty() && agent_results.is_empty() {
-        return format!("inbox for {safe_pen} is empty");
+        return format!("Inbox — {safe_pen} (empty)");
     }
 
-    let mut lines = vec![format!("inbox for {safe_pen}:")];
+    let mut sections: Vec<String> = Vec::new();
+    let mut main_section = format!("Inbox — {safe_pen}");
     for entry in entries {
         let sender = resolve_sender_label(&entry.sender_pubkey_hex, dir);
         let tag = match entry.kind {
@@ -118,28 +118,37 @@ pub fn format_inbox_display(
             },
         };
         let safe_body = sanitize_cli_display(&entry.body_text);
-        let safe_id = sanitize_cli_display(&entry.msg_id_hex);
-        lines.push(format!(
-            "  {tag} {sender} ({safe_id}, ts={}): {safe_body}",
-            entry.sent_at_unix
-        ));
+        let when = style::format_unix_brief(entry.sent_at_unix);
+        main_section.push_str(&format!("\n  {tag} {sender} ({when}): {safe_body}"));
     }
-    for sec in secrets {
-        let safe_id = sanitize_cli_display(&sec.msg_id_hex);
-        lines.push(format!(
-            "  [sealed secret {safe_id} expires {} — run 'hogman inbox read-secret {safe_id} --out <path>']",
-            sec.expires_at_unix
-        ));
+    sections.push(main_section);
+
+    if !secrets.is_empty() {
+        let mut block = String::from("Sealed secrets:");
+        for sec in secrets {
+            let safe_id = sanitize_cli_display(&sec.msg_id_hex);
+            let exp = style::format_unix_brief(sec.expires_at_unix);
+            block.push_str(&format!(
+                "\n  [sealed secret {safe_id} — expires {exp}]\n    hogman inbox read-secret {safe_id} --out <path>"
+            ));
+        }
+        sections.push(block);
     }
-    for ar in agent_results {
-        let safe_id = sanitize_cli_display(&ar.msg_id_hex);
-        let sender = resolve_sender_label(&ar.sender_pubkey_hex, dir);
-        lines.push(format!(
-            "  [agent result {safe_id} {} bytes from {sender}]",
-            ar.byte_len
-        ));
+
+    if !agent_results.is_empty() {
+        let mut block = String::from("Agent results:");
+        for ar in agent_results {
+            let safe_id = sanitize_cli_display(&ar.msg_id_hex);
+            let sender = resolve_sender_label(&ar.sender_pubkey_hex, dir);
+            block.push_str(&format!(
+                "\n  [agent result {safe_id} — {} bytes from {sender}]",
+                ar.byte_len
+            ));
+        }
+        sections.push(block);
     }
-    lines.join("\n")
+
+    sections.join("\n\n")
 }
 
 /// CLI entrypoint for `hogman msg [--pen <pen>] <@handle> (<text> | --secret-file <path>)`.
@@ -299,8 +308,10 @@ pub(super) async fn run_inbox(
             println!("{}", serde_json::to_string_pretty(&json)?);
         } else {
             println!(
-                "Lowered PO Box clock watermark for pen '{}' from {previous} to {new} (all replay entries and floors preserved).",
+                "Lowered PO Box clock watermark for pen '{}' from {} to {} (all replay entries and floors preserved).",
                 sanitize_cli_display(&rec.pen_slug),
+                style::format_unix_brief(previous),
+                style::format_unix_brief(new),
             );
         }
         return Ok(());

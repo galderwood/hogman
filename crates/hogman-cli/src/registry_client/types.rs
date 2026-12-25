@@ -13,7 +13,7 @@ pub enum RegistryClientError {
     #[error("invalid registry URL or configuration: {0}")]
     Config(String),
 
-    #[error("registry HTTP transport error: {0}")]
+    #[error("{0}")]
     Transport(String),
 
     #[error("registry returned HTTP {status}: {message}")]

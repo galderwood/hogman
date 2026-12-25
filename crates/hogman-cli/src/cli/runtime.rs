@@ -31,8 +31,9 @@ use crate::game_client::{
     GameProtocol, GameTunnelConfig, LiveHostActivityMonitor, verify_game_host_active,
 };
 use crate::native_host::{
-    AllowedOrigins, DaemonSnapshotSource, NativeHostSnapshot, chrome_native_manifest_json,
-    firefox_native_manifest_json, run_native_host_loop, verify_browser_caller_origin,
+    AllowedOrigins, DaemonSnapshotSource, NativeHostError, NativeHostSnapshot,
+    chrome_native_manifest_json, firefox_native_manifest_json, run_native_host_loop,
+    verify_browser_caller_origin,
 };
 use crate::ops::{parse_pen_target, resolve_game_share, resolve_pen, unix_now_secs};
 use crate::service::{ServiceEnv, ServiceKind, SystemCommandRunner, service_status};
@@ -274,10 +275,23 @@ pub(crate) async fn fetch_live_daemon_proxy_ports(
     store: &ClientStore,
     source: &dyn DaemonSnapshotSource,
 ) -> Result<HashMap<GroupId, u16>, String> {
-    match tokio::time::timeout(Duration::from_secs(2), source.fetch_snapshot()).await {
+    match tokio::time::timeout(Duration::from_secs(5), source.fetch_snapshot()).await {
         Ok(Ok(snap)) => Ok(proxy_ports_from_native_snapshot(store, &snap)),
-        Ok(Err(err)) => Err(err.to_string()),
-        Err(_) => Err("daemon snapshot IPC timed out after 2s".to_owned()),
+        Ok(Err(err)) => Err(format_native_host_ipc_error(err)),
+        Err(_) => Err("timed out".to_owned()),
+    }
+}
+
+fn format_native_host_ipc_error(err: NativeHostError) -> String {
+    match err {
+        NativeHostError::Io(io_err) => match io_err.kind() {
+            std::io::ErrorKind::TimedOut => "timed out".to_owned(),
+            std::io::ErrorKind::ConnectionRefused => "connection refused (stale socket)".to_owned(),
+            std::io::ErrorKind::NotFound => "daemon socket not found".to_owned(),
+            _ => io_err.to_string(),
+        },
+        NativeHostError::InvalidSnapshot(msg) | NativeHostError::InsecureDaemonSocket(msg) => msg,
+        other => other.to_string(),
     }
 }
 
@@ -303,38 +317,21 @@ fn is_daemon_socket_live(socket_path: &Path) -> bool {
     }
 }
 
-fn format_owned_pens_and_restore_notice(
-    owned_pens: &[OwnedPenKeyInfo],
-    state_dir: &Path,
-    backup_dir: &Path,
-) -> String {
-    let safe_state = sanitize_cli_display(&state_dir.display().to_string());
-    let safe_backup = sanitize_cli_display(&backup_dir.display().to_string());
+fn format_owned_pens_list(owned_pens: &[OwnedPenKeyInfo]) -> String {
     let mut out = String::new();
-    if owned_pens.is_empty() {
-        out.push_str("  Owned pens on this machine: (none detected in keys/)\n");
-    } else {
-        out.push_str("  Owned pens on this machine (local owner keys in keys/):\n");
-        for pen in owned_pens {
-            match pen.pen_slug.as_deref() {
-                Some(slug) => out.push_str(&format!(
-                    "    - {} (group_id={})\n",
-                    sanitize_cli_display(slug),
-                    pen.group_id_hex
-                )),
-                None => out.push_str(&format!(
-                    "    - group_id={} (pen slug unreadable from client_state.json)\n",
-                    pen.group_id_hex
-                )),
-            }
+    for pen in owned_pens {
+        match pen.pen_slug.as_deref() {
+            Some(slug) => out.push_str(&format!(
+                "  - {} (group_id={})\n",
+                sanitize_cli_display(slug),
+                pen.group_id_hex
+            )),
+            None => out.push_str(&format!(
+                "  - group_id={} (pen slug unreadable from client_state.json)\n",
+                pen.group_id_hex
+            )),
         }
     }
-    out.push_str(
-        "  IMPORTANT: The backup holds your owner keys (keys/); do NOT delete it. For a sole-device owner, deleting the backup permanently loses ownership of those pens.\n",
-    );
-    out.push_str(&format!(
-        "  To restore from backup later: stop hogman services, remove '{safe_state}', and run: mv '{safe_backup}' '{safe_state}'\n"
-    ));
     out
 }
 
@@ -365,25 +362,37 @@ pub(crate) fn run_doctor_reset_state_with_io<IO: ApprovePromptIo>(
     }
     let plan = plan_state_dir_backup(state_dir)?;
     let owned_pens = discover_local_owned_pens(&plan.state_dir);
-    let owned_and_restore =
-        format_owned_pens_and_restore_notice(&owned_pens, &plan.state_dir, &plan.backup_dir);
+    let safe_state = sanitize_cli_display(&plan.state_dir.display().to_string());
+    let safe_backup = sanitize_cli_display(&plan.backup_dir.display().to_string());
+    let owned_list = format_owned_pens_list(&owned_pens);
 
     let mut summary = String::new();
     summary
         .push_str("\nBackup-and-reset plan (existing files are preserved; nothing is deleted):\n");
+    summary.push_str(&format!("  Current state dir: {safe_state}\n"));
+    summary.push_str(&format!("  Backup directory:  {safe_backup}\n"));
+    summary.push_str(&format!("  Fresh state dir:   {safe_state} (0700)\n\n"));
+
+    if owned_pens.is_empty() {
+        summary.push_str("Owned pens on this machine: (none detected in keys/)\n\n");
+    } else {
+        summary.push_str("Owned pens on this machine (local owner keys in keys/):\n");
+        summary.push_str(&owned_list);
+        summary.push('\n');
+    }
+
+    let warning = super::style::wrap_indented(
+        "The backup holds your owner keys (keys/); do NOT delete it. For a sole-device owner, deleting the backup permanently loses ownership of those pens.",
+        super::style::WRAP_WIDTH,
+        "IMPORTANT: ",
+        "  ",
+    );
+    summary.push_str(&format!("{warning}\n\n"));
+
+    summary.push_str("To restore from backup later:\n");
     summary.push_str(&format!(
-        "  Current state dir: {}\n",
-        sanitize_cli_display(&plan.state_dir.display().to_string())
+        "  Stop hogman services, remove '{safe_state}', and run:\n  mv '{safe_backup}' '{safe_state}'\n\n"
     ));
-    summary.push_str(&format!(
-        "  Backup directory:  {}\n",
-        sanitize_cli_display(&plan.backup_dir.display().to_string())
-    ));
-    summary.push_str(&format!(
-        "  Fresh state dir:   {} (0700)\n",
-        sanitize_cli_display(&plan.state_dir.display().to_string())
-    ));
-    summary.push_str(&owned_and_restore);
     io.write_prompt(&summary)?;
 
     match prompt_exact_token(
@@ -397,12 +406,17 @@ pub(crate) fn run_doctor_reset_state_with_io<IO: ApprovePromptIo>(
     }
 
     backup_and_reset_state_dir(&plan)?;
-    io.write_output(&format!(
-        "Backed up previous state to {}.\nInitialized clean state directory at {}.\n{}Next: run `hogman init` to create a new pen, or `hogman knock` to join an existing pen.\n",
-        sanitize_cli_display(&plan.backup_dir.display().to_string()),
-        sanitize_cli_display(&plan.state_dir.display().to_string()),
-        owned_and_restore,
-    ))?;
+    let mut done = format!(
+        "\nBacked up previous state to: {safe_backup}\nInitialized clean state dir: {safe_state}\n"
+    );
+    if !owned_pens.is_empty() {
+        done.push_str("\nOwned pens saved in backup (keys/):\n");
+        done.push_str(&owned_list);
+    }
+    done.push_str(&format!(
+        "\nKeep this backup: the backup holds your owner keys (keys/) — do NOT delete it.\nRestore: mv '{safe_backup}' '{safe_state}'\n\nNext: run `hogman init` to create a new pen, or `hogman knock` to join an existing pen.\n"
+    ));
+    io.write_output(&done)?;
     Ok(())
 }
 

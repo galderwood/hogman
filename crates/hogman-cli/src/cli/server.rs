@@ -14,6 +14,7 @@ use crate::ops::{
 use crate::state::{ClientStore, LocalFileKeychain};
 
 use super::knock::{ApprovePromptIo, StdApproveIo};
+use super::style;
 use super::terminal::sanitize_cli_display;
 use super::{CliContext, ServerCommand, note_implicit_pen};
 
@@ -91,7 +92,7 @@ async fn run_server_with_io<IO: ApprovePromptIo>(
 
             if ctx.json {
                 io.write_output(&format!("{}\n", serde_json::to_string_pretty(&out)?))?;
-            } else {
+            } else if ctx.verbose {
                 io.write_output(&format!(
                     "Enabled hosting on '{}' ({}, {}) in pen '{}' (seq={}, cert_grant={}, *.{}, 90d, auto_renew={}).\n",
                     sanitize_cli_display(&out.handle),
@@ -102,6 +103,22 @@ async fn run_server_with_io<IO: ApprovePromptIo>(
                     out.cert_grant_id.to_hex(),
                     sanitize_cli_display(&out.pen_apex),
                     out.auto_renew_enabled,
+                ))?;
+            } else {
+                let grant_short = style::short_hex_fingerprint(&out.cert_grant_id.to_hex());
+                let renew_note = if out.auto_renew_enabled {
+                    "auto-renew on"
+                } else {
+                    "auto-renew off"
+                };
+                io.write_output(&format!(
+                    "Enabled hosting on '{}' ({}, [{}]) in pen '{}'.\n  Cert grant [{grant_short}] for *.{} (90d, {renew_note}, seq {}).\n",
+                    sanitize_cli_display(&out.handle),
+                    sanitize_cli_display(&out.device_name),
+                    out.short_fingerprint,
+                    sanitize_cli_display(&out.pen_slug),
+                    sanitize_cli_display(&out.pen_apex),
+                    out.set_host_seq,
                 ))?;
             }
             Ok(())
@@ -144,7 +161,7 @@ async fn run_server_with_io<IO: ApprovePromptIo>(
 
             if ctx.json {
                 io.write_output(&format!("{}\n", serde_json::to_string_pretty(&out)?))?;
-            } else {
+            } else if ctx.verbose {
                 io.write_output(&format!(
                     "Disabled hosting on '{}' ({}, {}) in pen '{}' (seq={}, grants_revoked={}).\n",
                     sanitize_cli_display(&out.handle),
@@ -153,6 +170,20 @@ async fn run_server_with_io<IO: ApprovePromptIo>(
                     sanitize_cli_display(&out.pen_slug),
                     out.set_host_seq,
                     out.revoked_grants.len(),
+                ))?;
+            } else {
+                let grants_note = match out.revoked_grants.len() {
+                    0 => "no active grants revoked".to_owned(),
+                    1 => "1 grant revoked".to_owned(),
+                    n => format!("{n} grants revoked"),
+                };
+                io.write_output(&format!(
+                    "Disabled hosting on '{}' ({}, [{}]) in pen '{}' ({grants_note}, seq {}).\n",
+                    sanitize_cli_display(&out.handle),
+                    sanitize_cli_display(&out.device_name),
+                    out.short_fingerprint,
+                    sanitize_cli_display(&out.pen_slug),
+                    out.set_host_seq,
                 ))?;
             }
             Ok(())
@@ -197,7 +228,7 @@ fn pick_server_device_with_io<IO: ApprovePromptIo>(
                         c.role_label(),
                     ));
                 }
-                prompt.push_str("Select device number (or press Enter to cancel): ");
+                prompt.push_str("\nSelect device number (or press Enter to cancel): ");
                 io.write_prompt(&prompt)?;
                 let Some(line) = io.read_line()? else {
                     bail!("server {verb} canceled");

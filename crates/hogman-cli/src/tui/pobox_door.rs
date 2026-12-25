@@ -10,6 +10,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -119,6 +120,8 @@ struct ActivePoboxSession {
     event_rx: mpsc::UnboundedReceiver<DoorEvent>,
     pending_drops: Arc<Mutex<HashMap<String, VerifiedPoboxDrop>>>,
     dismissed_knocks: Arc<Mutex<HashSet<String>>>,
+    poll_resolve_lock: Arc<tokio::sync::Mutex<()>>,
+    closed: Arc<AtomicBool>,
 }
 
 /// Live Unified PO Box [`DoorController`] backing `o`, `c`, and live knock arrival in
@@ -152,6 +155,7 @@ impl PoboxDoorController {
 
     fn stop_active_poller(&mut self) -> Option<ActivePoboxSession> {
         let sess = self.active.take()?;
+        sess.closed.store(true, Ordering::Release);
         sess.poll_task.abort();
         Some(sess)
     }
@@ -160,6 +164,7 @@ impl PoboxDoorController {
 impl Drop for PoboxDoorController {
     fn drop(&mut self) {
         if let Some(sess) = self.active.take() {
+            sess.closed.store(true, Ordering::Release);
             sess.poll_task.abort();
         }
     }
@@ -228,6 +233,8 @@ impl DoorController for PoboxDoorController {
             let (event_tx, event_rx) = mpsc::unbounded_channel();
             let pending_drops = Arc::new(Mutex::new(HashMap::new()));
             let dismissed_knocks = Arc::new(Mutex::new(HashSet::new()));
+            let poll_resolve_lock = Arc::new(tokio::sync::Mutex::new(()));
+            let closed = Arc::new(AtomicBool::new(false));
 
             let poll_task = spawn_door_poller(DoorPollerArgs {
                 state_dir: self.state_dir.clone(),
@@ -244,6 +251,8 @@ impl DoorController for PoboxDoorController {
                 event_tx,
                 pending_drops: Arc::clone(&pending_drops),
                 dismissed_knocks: Arc::clone(&dismissed_knocks),
+                poll_resolve_lock: Arc::clone(&poll_resolve_lock),
+                closed: Arc::clone(&closed),
             });
 
             self.active = Some(ActivePoboxSession {
@@ -257,6 +266,8 @@ impl DoorController for PoboxDoorController {
                 event_rx,
                 pending_drops,
                 dismissed_knocks,
+                poll_resolve_lock,
+                closed,
             });
 
             Ok(view)
@@ -333,6 +344,22 @@ impl DoorController for PoboxDoorController {
             )?;
             let mut any_closed = false;
             for target_door_id in &target_door_ids {
+                let active_lock = self
+                    .active
+                    .as_ref()
+                    .filter(|s| s.door_id == *target_door_id)
+                    .map(|s| Arc::clone(&s.poll_resolve_lock));
+                let _close_guard = match active_lock {
+                    Some(ref lock) => Some(lock.lock().await),
+                    None => None,
+                };
+                if self
+                    .active
+                    .as_ref()
+                    .is_some_and(|s| s.door_id == *target_door_id)
+                {
+                    let _ = self.stop_active_poller();
+                }
                 let sk_opener = resolve_door_opener_key(&keychain, rec.group_id, target_door_id)?;
                 let closed = close_pobox_door(
                     &mut store,
@@ -344,13 +371,6 @@ impl DoorController for PoboxDoorController {
                 )
                 .await?;
                 any_closed |= closed;
-                if self
-                    .active
-                    .as_ref()
-                    .is_some_and(|s| s.door_id == *target_door_id)
-                {
-                    let _ = self.stop_active_poller();
-                }
             }
 
             if any_closed {
@@ -377,7 +397,7 @@ impl DoorController for PoboxDoorController {
                     door_id_hex,
                     knock_id,
                 } => {
-                    let (drop_id, group_id, door_id, pen_slug) = {
+                    let (drop_id, group_id, door_id, pen_slug, poll_resolve_lock) = {
                         let Some(ref sess) = self.active else {
                             bail!("no active PO Box door is open");
                         };
@@ -403,8 +423,10 @@ impl DoorController for PoboxDoorController {
                             sess.group_id,
                             sess.door_id,
                             sess.pen_slug.clone(),
+                            Arc::clone(&sess.poll_resolve_lock),
                         )
                     };
+                    let _resolve_guard = poll_resolve_lock.lock().await;
                     let store = ClientStore::open(self.state_dir.clone())?;
                     let keychain = LocalFileKeychain::open(self.state_dir.join("keys"))?;
                     let rec = store
@@ -439,7 +461,7 @@ impl DoorController for PoboxDoorController {
                     confirm_server,
                     confirm_owner_handle,
                 } => {
-                    let (drop, group_id, door_kind, max_drops, pen_slug) = {
+                    let (drop, group_id, door_kind, max_drops, pen_slug, poll_resolve_lock) = {
                         let Some(ref sess) = self.active else {
                             bail!("no active PO Box door is open");
                         };
@@ -466,8 +488,10 @@ impl DoorController for PoboxDoorController {
                             sess.door_kind,
                             sess.max_drops,
                             sess.pen_slug.clone(),
+                            Arc::clone(&sess.poll_resolve_lock),
                         )
                     };
+                    let _resolve_guard = poll_resolve_lock.lock().await;
 
                     let mut store = ClientStore::open(self.state_dir.clone())?;
                     let keychain = LocalFileKeychain::open(self.state_dir.join("keys"))?;
@@ -591,6 +615,8 @@ struct DoorPollerArgs {
     event_tx: mpsc::UnboundedSender<DoorEvent>,
     pending_drops: Arc<Mutex<HashMap<String, VerifiedPoboxDrop>>>,
     dismissed_knocks: Arc<Mutex<HashSet<String>>>,
+    poll_resolve_lock: Arc<tokio::sync::Mutex<()>>,
+    closed: Arc<AtomicBool>,
 }
 
 fn spawn_door_poller(args: DoorPollerArgs) -> JoinHandle<()> {
@@ -604,11 +630,24 @@ fn spawn_door_poller(args: DoorPollerArgs) -> JoinHandle<()> {
 
         loop {
             ticker.tick().await;
+            if args.closed.load(Ordering::Acquire) {
+                break;
+            }
             let now_unix = unix_now_secs();
             if now_unix >= args.expires_at_unix {
                 let _ = args
                     .event_tx
                     .send(DoorEvent::Closed("PO Box door expired.".to_owned()));
+                break;
+            }
+
+            // I-152: serialize poller ticks against resolve_knock/close so a single-use
+            // close_door is strictly terminal and no in-flight or racing poller tick can emit
+            // a trailing ack_door_drops after close_door.
+            let Ok(_poll_guard) = args.poll_resolve_lock.try_lock() else {
+                continue;
+            };
+            if args.closed.load(Ordering::Acquire) {
                 break;
             }
 

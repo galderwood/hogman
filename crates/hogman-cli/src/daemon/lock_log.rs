@@ -7,6 +7,9 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender, TrySendError};
+use std::thread;
 
 use anyhow::{Context, bail};
 
@@ -218,18 +221,89 @@ pub fn is_daemon_lock_held(state_dir: &Path) -> bool {
     }
 }
 
-struct RotatingLogInner {
+/// Bounded queue capacity for the dedicated [`RotatingDaemonLog`] background writer thread.
+const DAEMON_LOG_QUEUE_CAPACITY: usize = 256;
+
+enum LogWriteMsg {
+    Write(Vec<u8>),
+    Flush(SyncSender<io::Result<()>>),
+}
+
+struct RotatingLogWriter {
+    path: PathBuf,
+    rotated_path: PathBuf,
+    max_bytes: u64,
     file: Option<File>,
     current_size: u64,
 }
 
+impl RotatingLogWriter {
+    fn write_scrubbed_bytes(&mut self, raw: &[u8]) -> io::Result<()> {
+        if raw.is_empty() {
+            return Ok(());
+        }
+        let scrubbed = redact_invite_tokens(&String::from_utf8_lossy(raw));
+        let bytes = scrubbed.as_bytes();
+        let write_len = bytes.len() as u64;
+
+        let needs_rotate = self.current_size >= self.max_bytes
+            || (self.current_size > 0
+                && self.current_size.saturating_add(write_len) > self.max_bytes);
+        if needs_rotate {
+            if let Some(mut old_file) = self.file.take() {
+                let _ = old_file.flush();
+                drop(old_file);
+            }
+            verify_optional_regular_owner_file(&self.path)
+                .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
+            verify_optional_regular_owner_file(&self.rotated_path)
+                .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
+            match std::fs::rename(&self.path, &self.rotated_path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    // External unlink before rotation threshold: recover cleanly by recreating
+                    // `self.path` with verified owner-only 0600 permissions instead of failing.
+                    self.current_size = 0;
+                }
+                Err(err) => return Err(err),
+            }
+            let fresh = open_verified_owner_0600_file(&self.path, true, true)
+                .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
+            self.current_size = fresh.metadata()?.len();
+            self.file = Some(fresh);
+        }
+
+        let file = match self.file.as_mut() {
+            Some(f) => f,
+            None => {
+                let reopened =
+                    open_verified_owner_0600_file(&self.path, true, true).map_err(|err| {
+                        io::Error::new(io::ErrorKind::PermissionDenied, err.to_string())
+                    })?;
+                self.current_size = reopened.metadata()?.len();
+                self.file = Some(reopened);
+                self.file.as_mut().expect("just opened")
+            }
+        };
+        file.write_all(bytes)?;
+        file.flush()?;
+        self.current_size = self.current_size.saturating_add(write_len);
+        Ok(())
+    }
+}
+
 /// Mode-`0600`, `O_NOFOLLOW`, symlink-refusing, secret-scrubbing rotating log writer
 /// (`daemon.log` -> `daemon.log.1` when size crosses `max_bytes`, default `5 MiB`).
+///
+/// Disk writes and rotations are offloaded onto a dedicated background thread over a bounded
+/// channel so Tokio worker threads never block on `write_all`/`flush`/`rename`.
 pub struct RotatingDaemonLog {
     path: PathBuf,
     rotated_path: PathBuf,
     max_bytes: u64,
-    inner: Mutex<RotatingLogInner>,
+    tx: Mutex<Option<SyncSender<LogWriteMsg>>>,
+    worker: Mutex<Option<thread::JoinHandle<()>>>,
+    dropped_writes: AtomicU64,
 }
 
 impl std::fmt::Debug for RotatingDaemonLog {
@@ -238,7 +312,24 @@ impl std::fmt::Debug for RotatingDaemonLog {
             .field("path", &self.path)
             .field("rotated_path", &self.rotated_path)
             .field("max_bytes", &self.max_bytes)
+            .field(
+                "dropped_writes",
+                &self.dropped_writes.load(Ordering::Relaxed),
+            )
             .finish_non_exhaustive()
+    }
+}
+
+impl Drop for RotatingDaemonLog {
+    fn drop(&mut self) {
+        if let Ok(mut tx_guard) = self.tx.lock() {
+            let _ = tx_guard.take();
+        }
+        if let Ok(mut worker_guard) = self.worker.lock()
+            && let Some(handle) = worker_guard.take()
+        {
+            let _ = handle.join();
+        }
     }
 }
 
@@ -275,14 +366,53 @@ impl RotatingDaemonLog {
         let file = open_verified_owner_0600_file(&path, true, true)?;
         let current_size = file.metadata()?.len();
 
+        let (tx, rx) = mpsc::sync_channel::<LogWriteMsg>(DAEMON_LOG_QUEUE_CAPACITY);
+        let mut writer = RotatingLogWriter {
+            path: path.clone(),
+            rotated_path: rotated_path.clone(),
+            max_bytes,
+            file: Some(file),
+            current_size,
+        };
+        let worker = thread::Builder::new()
+            .name("hogman-daemon-log".to_owned())
+            .spawn(move || {
+                let mut last_err: Option<io::Error> = None;
+                while let Ok(msg) = rx.recv() {
+                    match msg {
+                        LogWriteMsg::Write(raw) => {
+                            if let Err(err) = writer.write_scrubbed_bytes(&raw) {
+                                last_err = Some(err);
+                            }
+                        }
+                        LogWriteMsg::Flush(ack) => {
+                            let res = match last_err.take() {
+                                Some(err) => Err(err),
+                                None => {
+                                    if let Some(ref mut f) = writer.file {
+                                        f.flush()
+                                    } else {
+                                        Ok(())
+                                    }
+                                }
+                            };
+                            let _ = ack.send(res);
+                        }
+                    }
+                }
+                if let Some(ref mut f) = writer.file {
+                    let _ = f.flush();
+                }
+            })
+            .context("failed spawning dedicated daemon log writer thread")?;
+
         Ok(Self {
             path,
             rotated_path,
             max_bytes,
-            inner: Mutex::new(RotatingLogInner {
-                file: Some(file),
-                current_size,
-            }),
+            tx: Mutex::new(Some(tx)),
+            worker: Mutex::new(Some(worker)),
+            dropped_writes: AtomicU64::new(0),
         })
     }
 
@@ -296,61 +426,53 @@ impl RotatingDaemonLog {
         &self.rotated_path
     }
 
-    /// Scrubs invite tokens (`hoginv_*`) and PO Box door keys (`hgd1.*`) from `raw`,
-    /// rotates `daemon.log` -> `daemon.log.1` when size reaches `max_bytes`, and appends
-    /// the scrubbed bytes to `daemon.log`.
+    /// Enqueues `raw` onto the bounded log writer channel without blocking the caller
+    /// (the dedicated writer thread scrubs invite tokens and PO Box door keys, rotates
+    /// `daemon.log` -> `daemon.log.1` when size reaches `max_bytes`, and appends to disk).
     pub fn write_scrubbed_bytes(&self, raw: &[u8]) -> io::Result<()> {
         if raw.is_empty() {
             return Ok(());
         }
-        let scrubbed = redact_invite_tokens(&String::from_utf8_lossy(raw));
-        let bytes = scrubbed.as_bytes();
-        let write_len = bytes.len() as u64;
-
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let needs_rotate = guard.current_size >= self.max_bytes
-            || (guard.current_size > 0
-                && guard.current_size.saturating_add(write_len) > self.max_bytes);
-        if needs_rotate {
-            if let Some(mut old_file) = guard.file.take() {
-                let _ = old_file.flush();
-                drop(old_file);
-            }
-            verify_optional_regular_owner_file(&self.path)
-                .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
-            verify_optional_regular_owner_file(&self.rotated_path)
-                .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
-            match std::fs::rename(&self.path, &self.rotated_path) {
-                Ok(()) => {}
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    // External unlink before rotation threshold: recover cleanly by recreating
-                    // `self.path` with verified owner-only 0600 permissions instead of failing.
-                    guard.current_size = 0;
-                }
-                Err(err) => return Err(err),
-            }
-            let fresh = open_verified_owner_0600_file(&self.path, true, true)
-                .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
-            guard.current_size = fresh.metadata()?.len();
-            guard.file = Some(fresh);
-        }
-
-        let file = match guard.file.as_mut() {
-            Some(f) => f,
-            None => {
-                let reopened =
-                    open_verified_owner_0600_file(&self.path, true, true).map_err(|err| {
-                        io::Error::new(io::ErrorKind::PermissionDenied, err.to_string())
-                    })?;
-                guard.current_size = reopened.metadata()?.len();
-                guard.file = Some(reopened);
-                guard.file.as_mut().expect("just opened")
-            }
+        let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(ref tx) = *guard else {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "daemon log writer closed",
+            ));
         };
-        file.write_all(bytes)?;
-        file.flush()?;
-        guard.current_size = guard.current_size.saturating_add(write_len);
-        Ok(())
+        match tx.try_send(LogWriteMsg::Write(raw.to_vec())) {
+            Ok(()) => Ok(()),
+            Err(TrySendError::Full(_)) => {
+                self.dropped_writes.fetch_add(1, Ordering::Relaxed);
+                Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "daemon log writer queue full",
+                ))
+            }
+            Err(TrySendError::Disconnected(_)) => Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "daemon log writer disconnected",
+            )),
+        }
+    }
+
+    /// Waits until all previously enqueued log writes have been processed and flushed by the
+    /// background writer thread.
+    pub fn flush(&self) -> io::Result<()> {
+        let tx_clone = {
+            let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+            guard.clone()
+        };
+        let Some(tx) = tx_clone else {
+            return Ok(());
+        };
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        tx.send(LogWriteMsg::Flush(ack_tx)).map_err(|_| {
+            io::Error::new(io::ErrorKind::BrokenPipe, "daemon log writer disconnected")
+        })?;
+        ack_rx
+            .recv()
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "daemon log writer exited"))?
     }
 
     /// Convenience helper appending a scrubbed log line (adding a trailing `\n` if absent).
@@ -412,6 +534,7 @@ fn verify_optional_regular_owner_file(path: &Path) -> anyhow::Result<()> {
                 if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
                     bail!("refusing reparse point file '{}'", path.display());
                 }
+                crate::service::windows_acl::verify_windows_owner_only_dacl(path)?;
             }
             #[cfg(unix)]
             {
@@ -442,6 +565,12 @@ fn verify_optional_regular_owner_file(path: &Path) -> anyhow::Result<()> {
 }
 
 fn open_verified_owner_0600_file(path: &Path, create: bool, append: bool) -> anyhow::Result<File> {
+    #[cfg(windows)]
+    let existed_before = match std::fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+        Err(err) => return Err(err.into()),
+    };
     verify_optional_regular_owner_file(path)?;
 
     let mut opts = OpenOptions::new();
@@ -475,6 +604,10 @@ fn open_verified_owner_0600_file(path: &Path, create: bool, append: bool) -> any
         if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
             bail!("refusing reparse point file '{}'", path.display());
         }
+        if !existed_before {
+            crate::service::windows_acl::apply_windows_owner_only_dacl(path)?;
+        }
+        crate::service::windows_acl::verify_windows_owner_only_dacl(path)?;
     }
     #[cfg(unix)]
     {
@@ -629,6 +762,7 @@ mod tests {
             "warn invite=hoginv_SuperSecretInviteToken123 door=hgd1.0123456789abcdef.pin.secretXYZ",
         )
         .expect("write line 1");
+        log.flush().expect("flush line 1");
         let first_text = std::fs::read_to_string(&log_path).expect("read daemon.log");
         assert!(!first_text.contains("SuperSecretInviteToken123"));
         assert!(!first_text.contains("secretXYZ"));
@@ -638,6 +772,7 @@ mod tests {
         // Second write crosses 120-byte threshold -> rotates daemon.log -> daemon.log.1!
         let big_line = "x".repeat(80);
         log.write_log_line(&big_line).expect("write line 2");
+        log.flush().expect("flush line 2");
         assert!(
             log.rotated_path().is_file(),
             "expected daemon.log.1 after rotation"
@@ -690,6 +825,7 @@ mod tests {
 
         // Write initial bytes below threshold, then externally remove `daemon.log`.
         log.write_log_line("before-unlink-line").expect("write 1");
+        log.flush().expect("flush 1");
         std::fs::remove_file(&log_path).expect("externally unlink daemon.log");
         assert!(!log_path.exists());
 
@@ -698,6 +834,7 @@ mod tests {
         let post_line = format!("after-unlink-{}", "a".repeat(75));
         log.write_log_line(&post_line)
             .expect("write crossing threshold after external unlink must succeed");
+        log.flush().expect("flush post_line");
         assert!(
             log_path.is_file(),
             "daemon.log must be recreated after external unlink"
@@ -719,6 +856,7 @@ mod tests {
         let next_line = format!("post-rotate-{}", "b".repeat(75));
         log.write_log_line(&next_line)
             .expect("subsequent rotation must succeed");
+        log.flush().expect("flush next_line");
         assert!(log.rotated_path().is_file());
         assert!(
             std::fs::read_to_string(log.rotated_path())

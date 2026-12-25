@@ -52,7 +52,50 @@ pub(super) type SelfDialSlot = Arc<ArcSwap<Option<(Arc<HostdServer>, Cancellatio
 pub(super) struct EmbeddedHostHandle {
     pub(super) server: Arc<HostdServer>,
     pub(super) cancel: CancellationToken,
-    pub(super) run_task: JoinHandle<()>,
+    pub(super) run_task: Option<JoinHandle<()>>,
+}
+
+impl EmbeddedHostHandle {
+    pub(super) fn is_running(&self) -> bool {
+        self.run_task.as_ref().is_some_and(|h| !h.is_finished())
+    }
+}
+
+impl Drop for EmbeddedHostHandle {
+    fn drop(&mut self) {
+        self.server.acl().mark_stopped();
+        self.cancel.cancel();
+        if let Some(run_task) = self.run_task.take() {
+            run_task.abort();
+        }
+    }
+}
+
+/// RAII guard for an uncommitted [`EmbeddedHostHandle`] during embedded host startup so
+/// task cancellation before committing into `active_pens` cannot orphan `HostdServer` or
+/// leave inbound hosting ALPNs enabled on the shared pen endpoint.
+struct UncommittedEmbeddedHostGuard {
+    handle: Option<EmbeddedHostHandle>,
+    self_dial_slot: SelfDialSlot,
+    endpoint: Arc<ManagedPenEndpoint>,
+}
+
+impl Drop for UncommittedEmbeddedHostGuard {
+    fn drop(&mut self) {
+        if let Some(mut handle) = self.handle.take() {
+            self.self_dial_slot.store(Arc::new(None));
+            handle.server.acl().mark_stopped();
+            handle.server.cancel_all_sessions_and_connections(
+                hogman_hostd::acl::HOSTD_CLOSE_CODE_REVOKED,
+                b"embedded host startup cancelled",
+            );
+            handle.cancel.cancel();
+            if let Some(run_task) = handle.run_task.take() {
+                run_task.abort();
+            }
+            let _ = self.endpoint.set_alpns(Vec::new());
+        }
+    }
 }
 
 /// Single self-dial entry point in `hogman-cli` (`@swinherd` `#5425` Condition 1, `P2-1`).
@@ -99,56 +142,72 @@ pub(super) fn make_self_dial_opener(slot: SelfDialSlot) -> SelfDialOpener {
 /// without following symlinks (`P1-3`: offline demotion `SetDeviceHost(false)` and confirmed
 /// `RevokeDevice(self)` quarantine cleanup).
 pub(super) async fn clear_pen_acme_certs_on_disk(state_dir: &Path, group_id: &GroupId) {
-    let pens_dir = state_dir.join("pens");
-    let pen_dir = pens_dir.join(group_id.to_hex());
-    let acme_dir = pen_dir.join("acme");
+    let state_dir_owned = state_dir.to_path_buf();
+    let gid = *group_id;
+    let acme_dir_opt = tokio::task::spawn_blocking(move || {
+        let pens_dir = state_dir_owned.join("pens");
+        let pen_dir = pens_dir.join(gid.to_hex());
+        let acme_dir = pen_dir.join("acme");
 
-    for dir in [state_dir, &pens_dir, &pen_dir, &acme_dir] {
-        match std::fs::symlink_metadata(dir) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        for dir in [&state_dir_owned, &pens_dir, &pen_dir, &acme_dir] {
+            match std::fs::symlink_metadata(dir) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                        warn!(
+                            path = %dir.display(),
+                            group_id = %gid.to_hex(),
+                            "refusing ACME disk cert cleanup through symlink or non-directory"
+                        );
+                        return None;
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+                Err(err) => {
                     warn!(
                         path = %dir.display(),
-                        group_id = %group_id.to_hex(),
-                        "refusing ACME disk cert cleanup through symlink or non-directory"
+                        group_id = %gid.to_hex(),
+                        %err,
+                        "failed inspecting per-pen ACME directory during cleanup"
                     );
-                    return;
+                    return None;
                 }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
-            Err(err) => {
-                warn!(
-                    path = %dir.display(),
-                    group_id = %group_id.to_hex(),
-                    %err,
-                    "failed inspecting per-pen ACME directory during cleanup"
-                );
-                return;
-            }
         }
-    }
+        Some(acme_dir)
+    })
+    .await
+    .ok()
+    .flatten();
 
-    hogman_hostd::clear_acme_disk_certs_on_quarantine(acme_dir).await;
+    if let Some(acme_dir) = acme_dir_opt {
+        hogman_hostd::clear_acme_disk_certs_on_quarantine(acme_dir).await;
+    }
 }
 
 /// Stops an embedded [`HostdServer`] cleanly while keeping the shared [`ManagedPenEndpoint`]
 /// and outbound [`crate::blind_proxy::BlindConnectProxy`] alive (`G2`).
 pub(super) async fn stop_embedded_host(
-    host: EmbeddedHostHandle,
+    mut host: EmbeddedHostHandle,
     self_dial_slot: &SelfDialSlot,
     endpoint: &Arc<ManagedPenEndpoint>,
 ) {
     self_dial_slot.store(Arc::new(None));
     host.server.acl().mark_stopped();
     host.cancel.cancel();
-    let mut run_task = host.run_task;
-    if tokio::time::timeout(Duration::from_secs(2), &mut run_task)
-        .await
-        .is_err()
+    if let Some(mut run_task) = host.run_task.take()
+        && tokio::time::timeout(Duration::from_secs(3), &mut run_task)
+            .await
+            .is_err()
     {
         run_task.abort();
         let _ = run_task.await;
     }
+    // Ensure all active sessions and connections are closed even if `run_task` had to be
+    // aborted or exited abnormally.
+    host.server.cancel_all_sessions_and_connections(
+        hogman_hostd::acl::HOSTD_CLOSE_CODE_REVOKED,
+        b"embedded hostd stopped",
+    );
     let _ = endpoint.set_alpns(Vec::new());
 }
 
@@ -392,25 +451,33 @@ impl DaemonInner {
 
     async fn load_pen_transport_key(&self, rec: &PenClientRecord) -> Option<Ed25519SecretKey> {
         let _guard = self.store_lock.lock().await;
-        let keychain = LocalFileKeychain::open(self.config.state_dir.join("keys")).ok()?;
-        let existing = keychain
-            .load_secret(&KeychainSlot::device_transport_master_seed())
-            .ok()??;
-        if existing.len() != 32 {
-            return None;
-        }
-        let mut seed = zeroize::Zeroizing::new([0u8; 32]);
-        seed.copy_from_slice(existing.as_slice());
-        let sk = derive_pen_transport_key(&seed, &rec.group_id);
-        drop(seed);
-        if sk.public_key() != rec.device_pubkey {
-            warn!(
-                group_id = %rec.group_id.to_hex(),
-                "derived sk_transport does not match stored device_pubkey; skipping embedded hosting"
-            );
-            return None;
-        }
-        Some(sk)
+        let keys_dir = self.config.state_dir.join("keys");
+        let group_id = rec.group_id;
+        let expected_pubkey = rec.device_pubkey;
+        tokio::task::spawn_blocking(move || {
+            let keychain = LocalFileKeychain::open(keys_dir).ok()?;
+            let existing = keychain
+                .load_secret(&KeychainSlot::device_transport_master_seed())
+                .ok()??;
+            if existing.len() != 32 {
+                return None;
+            }
+            let mut seed = zeroize::Zeroizing::new([0u8; 32]);
+            seed.copy_from_slice(existing.as_slice());
+            let sk = derive_pen_transport_key(&seed, &group_id);
+            drop(seed);
+            if sk.public_key() != expected_pubkey {
+                warn!(
+                    group_id = %group_id.to_hex(),
+                    "derived sk_transport does not match stored device_pubkey; skipping embedded hosting"
+                );
+                return None;
+            }
+            Some(sk)
+        })
+        .await
+        .ok()
+        .flatten()
     }
 
     /// Stops any running embedded [`HostdServer`] for `group_id` while leaving its outbound
@@ -485,7 +552,7 @@ impl DaemonInner {
             let finished_host = if running
                 .embedded_host
                 .as_ref()
-                .is_some_and(|h| h.run_task.is_finished())
+                .is_some_and(|h| !h.is_running())
             {
                 running.self_dial_slot.store(Arc::new(None));
                 running.embedded_host.take()
@@ -555,7 +622,14 @@ impl DaemonInner {
             }
         }
 
-        let shares_res = has_local_opt_in_shares(&self.config.state_dir, &gid);
+        let shares_res = {
+            let state_dir = self.config.state_dir.clone();
+            tokio::task::spawn_blocking(move || has_local_opt_in_shares(&state_dir, &gid))
+                .await
+                .unwrap_or_else(|err| {
+                    Err(anyhow::anyhow!("shares opt-in check task panicked: {err}"))
+                })
+        };
         if let Err(ref err) = shares_res {
             warn!(
                 group_id = %gid.to_hex(),
@@ -636,20 +710,43 @@ impl DaemonInner {
 
         let hostd_cfg = self.build_embedded_hostd_config(rec);
         let cert_resolver = ShareCertResolver::new();
-        if let Err(err) = hogman_hostd::preload_cached_certs_for_config(
-            &hostd_cfg,
-            &state,
-            &rec.device_pubkey,
-            &cert_resolver,
-            Some(&self.dial_guard),
-        ) {
-            warn!(
-                group_id = %gid.to_hex(),
-                pen = %rec.pen_slug,
-                %err,
-                "failed preloading cached single-SAN certs for embedded hosting"
-            );
-            return;
+        {
+            let preload_cfg = hostd_cfg.clone();
+            let preload_state = state.clone();
+            let preload_pk = rec.device_pubkey;
+            let preload_resolver = Arc::clone(&cert_resolver);
+            let preload_dg = self.dial_guard.clone();
+            let preload_res = tokio::task::spawn_blocking(move || {
+                hogman_hostd::preload_cached_certs_for_config(
+                    &preload_cfg,
+                    &preload_state,
+                    &preload_pk,
+                    &preload_resolver,
+                    Some(&preload_dg),
+                )
+            })
+            .await;
+            match preload_res {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    warn!(
+                        group_id = %gid.to_hex(),
+                        pen = %rec.pen_slug,
+                        %err,
+                        "failed preloading cached single-SAN certs for embedded hosting"
+                    );
+                    return;
+                }
+                Err(err) => {
+                    warn!(
+                        group_id = %gid.to_hex(),
+                        pen = %rec.pen_slug,
+                        %err,
+                        "cert preload task panicked for embedded hosting"
+                    );
+                    return;
+                }
+            }
         }
 
         let mut opts = EmbeddedHostdOptions::new(Arc::clone(&endpoint));
@@ -704,7 +801,14 @@ impl DaemonInner {
         let handle = EmbeddedHostHandle {
             server: Arc::clone(&server),
             cancel: host_cancel.clone(),
-            run_task,
+            run_task: Some(run_task),
+        };
+        // Guard the uncommitted embedded host across `active_pens.lock().await` so task
+        // cancellation can never orphan `HostdServer` or leave inbound ALPNs enabled.
+        let mut uncommitted_guard = UncommittedEmbeddedHostGuard {
+            handle: Some(handle),
+            self_dial_slot: Arc::clone(&self_dial_slot),
+            endpoint: Arc::clone(&endpoint),
         };
 
         let commit_ok = {
@@ -715,13 +819,16 @@ impl DaemonInner {
                 && Arc::ptr_eq(&running.endpoint, &endpoint)
                 && running.embedded_host.is_none()
             {
+                let committed = uncommitted_guard.handle.take().expect("just set Some");
                 self_dial_slot.store(Arc::new(Some((server, host_cancel))));
-                running.embedded_host = Some(handle);
+                running.embedded_host = Some(committed);
                 true
             } else {
                 // Raced teardown/cancel during startup: stop the freshly started host cleanly.
                 drop(pens);
-                stop_embedded_host(handle, &self_dial_slot, &endpoint).await;
+                if let Some(aborted) = uncommitted_guard.handle.take() {
+                    stop_embedded_host(aborted, &self_dial_slot, &endpoint).await;
+                }
                 false
             }
         };
@@ -737,7 +844,7 @@ impl DaemonInner {
 
     /// Spawns a debounced `pens/*/shares.json` watcher keeping `daemon.sock` 100% read-only (`G8`).
     pub(super) fn spawn_shares_watcher(self: &Arc<Self>) -> JoinHandle<()> {
-        let inner = Arc::clone(self);
+        let inner_weak = Arc::downgrade(self);
         let cancel = self.cancel.clone();
         let poll_interval = self
             .config
@@ -750,11 +857,23 @@ impl DaemonInner {
             let mut pending: HashMap<GroupId, (Option<SharesFileStamp>, Instant)> = HashMap::new();
 
             // Seed initial stamps for pens that are already active at watcher start.
-            {
-                let pens = inner.active_pens.lock().await;
-                for gid in pens.keys() {
-                    let shares_path = ops::default_shares_file_path(&inner.config.state_dir, gid);
-                    last_applied.insert(*gid, stat_shares_file(&shares_path));
+            if let Some(inner) = inner_weak.upgrade() {
+                let initial_gids: Vec<GroupId> =
+                    inner.active_pens.lock().await.keys().copied().collect();
+                let state_dir = inner.config.state_dir.clone();
+                let initial_stamps = tokio::task::spawn_blocking(move || {
+                    initial_gids
+                        .into_iter()
+                        .map(|gid| {
+                            let shares_path = ops::default_shares_file_path(&state_dir, &gid);
+                            (gid, stat_shares_file(&shares_path))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await
+                .unwrap_or_default();
+                for (gid, stamp) in initial_stamps {
+                    last_applied.insert(gid, stamp);
                 }
             }
 
@@ -771,6 +890,9 @@ impl DaemonInner {
                 if cancel.is_cancelled() {
                     break;
                 }
+                let Some(inner) = inner_weak.upgrade() else {
+                    break;
+                };
 
                 let active_snapshot: Vec<(GroupId, Option<Arc<HostdServer>>)> = {
                     let pens = inner.active_pens.lock().await;
@@ -781,7 +903,7 @@ impl DaemonInner {
                                 running
                                     .embedded_host
                                     .as_ref()
-                                    .filter(|h| !h.run_task.is_finished())
+                                    .filter(|h| h.is_running())
                                     .map(|h| Arc::clone(&h.server)),
                             )
                         })
@@ -793,12 +915,28 @@ impl DaemonInner {
                 last_applied.retain(|gid, _| active_ids.contains(gid));
                 pending.retain(|gid, _| active_ids.contains(gid));
 
+                let stat_targets: Vec<GroupId> =
+                    active_snapshot.iter().map(|(gid, _)| *gid).collect();
+                let state_dir_for_stat = inner.config.state_dir.clone();
+                let current_stamps: HashMap<GroupId, Option<SharesFileStamp>> =
+                    tokio::task::spawn_blocking(move || {
+                        stat_targets
+                            .into_iter()
+                            .map(|gid| {
+                                let shares_path =
+                                    ops::default_shares_file_path(&state_dir_for_stat, &gid);
+                                (gid, stat_shares_file(&shares_path))
+                            })
+                            .collect()
+                    })
+                    .await
+                    .unwrap_or_default();
+
                 let now = Instant::now();
                 let mut ready_actions: Vec<(GroupId, Option<Arc<HostdServer>>)> = Vec::new();
 
                 for (gid, hostd_opt) in active_snapshot {
-                    let shares_path = ops::default_shares_file_path(&inner.config.state_dir, &gid);
-                    let cur_stamp = stat_shares_file(&shares_path);
+                    let cur_stamp = current_stamps.get(&gid).cloned().flatten();
 
                     // Initialize unseen active pens (added after watcher start).
                     last_applied.entry(gid).or_insert_with(|| {
@@ -835,7 +973,12 @@ impl DaemonInner {
                 let mut needs_store_refresh = false;
                 for (gid, hostd_opt) in ready_actions {
                     let shares_path = ops::default_shares_file_path(&inner.config.state_dir, &gid);
-                    match ops::load_local_shares_file_optional(&shares_path) {
+                    let load_res = tokio::task::spawn_blocking(move || {
+                        ops::load_local_shares_file_optional(&shares_path)
+                    })
+                    .await
+                    .unwrap_or_else(|err| Err(anyhow::anyhow!("shares load task panicked: {err}")));
+                    match load_res {
                         Ok(Some(local_file)) if !local_file.shares.is_empty() => {
                             if let Some(hostd) = hostd_opt {
                                 match hostd.reload_shares().await {
@@ -883,8 +1026,11 @@ impl DaemonInner {
                     }
                 }
 
-                if needs_store_refresh && !cancel.is_cancelled() {
-                    let _ = inner.refresh_from_store().await;
+                if needs_store_refresh
+                    && !cancel.is_cancelled()
+                    && let Err(err) = inner.refresh_from_store().await
+                {
+                    warn!(%err, "daemon shares watcher refresh_from_store failed");
                 }
             }
         })

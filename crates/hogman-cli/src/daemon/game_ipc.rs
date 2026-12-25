@@ -863,18 +863,27 @@ async fn handle_game_ipc_connection(
     // 3. Re-verify Genesis-pinned Layer-0 authority state inside daemon (never trusting client).
     let (rec, state) = {
         let _store_guard = inner.store_lock.lock().await;
-        match ClientStore::open(inner.config.state_dir.clone())
-            .map_err(anyhow::Error::from)
-            .and_then(|mut store| {
-                verify_pen_game_host_by_group_id(
-                    &mut store,
-                    &validated.group_id,
-                    &validated.host_pubkey,
-                )
-            }) {
-            Ok(pair) => pair,
-            Err(err) => {
+        let state_dir = inner.config.state_dir.clone();
+        let gid = validated.group_id;
+        let host_pk = validated.host_pubkey;
+        let verify_res = tokio::task::spawn_blocking(move || {
+            let mut store = ClientStore::open(state_dir)?;
+            verify_pen_game_host_by_group_id(&mut store, &gid, &host_pk)
+        })
+        .await;
+        match verify_res {
+            Ok(Ok(pair)) => pair,
+            Ok(Err(err)) => {
                 send_error_and_drain(&mut write_half, &mut reader, &err.to_string()).await;
+                return;
+            }
+            Err(err) => {
+                send_error_and_drain(
+                    &mut write_half,
+                    &mut reader,
+                    &format!("host verification task failed: {err}"),
+                )
+                .await;
                 return;
             }
         }
@@ -956,7 +965,9 @@ async fn handle_game_ipc_connection(
     // (closing local listeners) BEFORE `ports_guard` unregisters the ports from `DialGuard`.
     let mut ports_guard = ForbiddenPortsGuard::new(Arc::clone(&inner));
 
-    // 4. Start Direct-Only `GameClientTunnel` on the daemon's EXISTING `ManagedPenEndpoint`.
+    // 4. Start Direct-Only `GameClientTunnel` on the daemon's EXISTING `ManagedPenEndpoint`,
+    //    registering ALL bound loopback TCP/UDP game ports in `DialGuard` synchronously via
+    //    `on_bound` BEFORE any accept/recv loop starts (`CC-06` / `@swinherd` #5448).
     let tunnel = tokio::select! {
         biased;
         _ = daemon_cancel.cancelled() => {
@@ -974,7 +985,20 @@ async fn handle_game_ipc_connection(
         _ = wait_for_client_disconnect(&mut reader) => {
             return;
         }
-        res = GameClientTunnel::start_verified(endpoint, tunnel_cfg, &state, Some(host_monitor)) => {
+        res = GameClientTunnel::start_verified_with_on_bound(
+            endpoint,
+            tunnel_cfg,
+            &state,
+            Some(host_monitor),
+            |tcp, udp| {
+                if let Some(addr) = tcp {
+                    ports_guard.register(addr.port());
+                }
+                if let Some(addr) = udp {
+                    ports_guard.register(addr.port());
+                }
+            },
+        ) => {
             match res {
                 Ok(t) => t,
                 Err(err) => {
@@ -985,16 +1009,8 @@ async fn handle_game_ipc_connection(
         }
     };
 
-    // 5. CRITICAL (`@swinherd` #5448 Nit): Register ALL bound loopback TCP/UDP game ports in
-    //    refcounted `forbidden_self_ports` (`DialGuard`) BEFORE sending `ok: true`.
     let local_tcp_addr = tunnel.local_tcp_addr();
     let local_udp_addr = tunnel.local_udp_addr();
-    if let Some(tcp) = local_tcp_addr {
-        ports_guard.register(tcp.port());
-    }
-    if let Some(udp) = local_udp_addr {
-        ports_guard.register(udp.port());
-    }
 
     if let Err(err) = write_json_line(
         &mut write_half,

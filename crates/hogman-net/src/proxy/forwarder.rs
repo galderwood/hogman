@@ -167,12 +167,14 @@ impl LoopbackProxyForwarder {
                         tokio::spawn(async move {
                             let io = TokioIo::new(stream);
                             let svc_permit = conn_permit.clone();
+                            let svc_cancel = conn_cancel.clone();
                             let svc = service_fn(move |req: Request<Incoming>| {
                                 let st = conn_state.clone();
                                 let p = svc_permit.clone();
+                                let c = svc_cancel.clone();
                                 async move {
                                     Ok::<_, std::convert::Infallible>(
-                                        handle_proxy_request(req, st, p).await,
+                                        handle_proxy_request(req, st, p, c).await,
                                     )
                                 }
                             });
@@ -260,6 +262,7 @@ async fn handle_proxy_request(
     req: Request<Incoming>,
     state: Arc<ForwarderState>,
     conn_permit: Arc<std::sync::Mutex<Option<OwnedSemaphorePermit>>>,
+    conn_cancel: CancellationToken,
 ) -> Response<Full<Bytes>> {
     // 1. Constant-time Proxy-Authorization check (must happen before any egress work).
     let authed = req
@@ -353,15 +356,29 @@ async fn handle_proxy_request(
     };
 
     // 5. Complete HTTP CONNECT upgrade and transfer the socket permit into the tunnel task
-    //    so the <= 64 concurrent socket cap holds for the entire tunnel lifetime.
+    //    so the <= 64 concurrent socket cap holds for the entire tunnel lifetime and shutdown
+    //    promptly cancels any upgraded tunnel.
     let tunnel_permit = conn_permit.lock().expect("poisoned").take();
     tokio::spawn(async move {
         let _tunnel_permit = tunnel_permit;
-        match tokio::time::timeout(UPSTREAM_UPGRADE_TIMEOUT, hyper::upgrade::on(req)).await {
+        let upgrade_res = tokio::select! {
+            biased;
+            _ = conn_cancel.cancelled() => return,
+            res = tokio::time::timeout(UPSTREAM_UPGRADE_TIMEOUT, hyper::upgrade::on(req)) => res,
+        };
+        match upgrade_res {
             Ok(Ok(upgraded)) => {
                 let mut client = TokioIo::new(upgraded);
-                if let Err(err) = tokio::io::copy_bidirectional(&mut client, &mut upstream).await {
-                    debug!(%err, "CONNECT tunnel closed");
+                tokio::select! {
+                    biased;
+                    _ = conn_cancel.cancelled() => {
+                        debug!("CONNECT tunnel cancelled on loopback proxy shutdown");
+                    }
+                    res = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {
+                        if let Err(err) = res {
+                            debug!(%err, "CONNECT tunnel closed");
+                        }
+                    }
                 }
             }
             Ok(Err(err)) => {

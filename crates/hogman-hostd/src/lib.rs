@@ -226,10 +226,24 @@ impl HostdServer {
     /// Initializes a standalone [`HostdServer`] from local [`HostdConfig`], an initial verified
     /// Layer-0 [`AuthorityState`], and a [`ShareCertResolver`] (populated from
     /// `hogman-acme::CertManager` or local single-SAN certs).
+    /// Starts `HostdServer` (binding its dedicated `ManagedPenEndpoint`).
     pub async fn start(
         config: HostdConfig,
         authority_state: AuthorityState,
         cert_resolver: Arc<ShareCertResolver>,
+    ) -> Result<Arc<Self>> {
+        Self::start_with_pid_guard(config, authority_state, cert_resolver, None).await
+    }
+
+    /// Starts `HostdServer`, adopting an already-held `preacquired_pid_guard` if provided
+    /// (used by `hogman hostd serve` to hold `hostd.pid.lock` before probing sibling
+    /// `daemon.lock` and before binding `ManagedPenEndpoint`, eliminating the check-then-act
+    /// mutual-exclusion race window).
+    pub async fn start_with_pid_guard(
+        config: HostdConfig,
+        authority_state: AuthorityState,
+        cert_resolver: Arc<ShareCertResolver>,
+        preacquired_pid_guard: Option<PidFileGuard>,
     ) -> Result<Arc<Self>> {
         hogman_net::ensure_crypto_provider();
         config.validate()?;
@@ -285,6 +299,14 @@ impl HostdServer {
             ALPN_REVOCATION_PUSH.to_vec(),
         ];
         ep_cfg.ca_mode = ca_report.to_net_ca_root_mode(config.sealed_sidecar);
+
+        let pid_file_guard = match preacquired_pid_guard {
+            Some(guard) => Some(guard),
+            None => match config.effective_pid_file() {
+                Some(pid_path) => Some(write_pid_file(&pid_path)?),
+                None => None,
+            },
+        };
 
         let endpoint = ManagedPenEndpoint::bind(ep_cfg).await?;
         let dial_guard = DialGuard::new();
@@ -344,11 +366,6 @@ impl HostdServer {
 
         #[cfg(unix)]
         let sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
-
-        let pid_file_guard = match config.effective_pid_file() {
-            Some(pid_path) => Some(write_pid_file(&pid_path)?),
-            None => None,
-        };
 
         Ok(Arc::new(Self {
             config,
@@ -616,6 +633,13 @@ impl HostdServer {
     /// Returns the [`AclController`] for revocation ingestion and session inspection.
     pub fn acl(&self) -> &Arc<AclController> {
         &self.acl
+    }
+
+    /// Cancels all active ACL sessions and closes all tracked inbound QUIC connections
+    /// with `close_code` and `reason` (used during embedded teardown after `run_task.abort()`).
+    pub fn cancel_all_sessions_and_connections(&self, close_code: u32, reason: &[u8]) {
+        self.acl
+            .cancel_all_sessions_and_connections(close_code, reason);
     }
 
     /// Returns the [`HttpProxyServer`].
@@ -936,9 +960,57 @@ impl HostdServer {
     /// optional background single-SAN ACME worker until `cancel` fires or this host itself is
     /// revoked into Quarantined state.
     pub async fn run(self: &Arc<Self>, cancel: CancellationToken) -> Result<()> {
-        let worker_cancel = cancel.child_token();
+        struct CancelOnDrop(CancellationToken);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.cancel();
+            }
+        }
 
-        let watch_handle = if self.embedded {
+        struct AbortOnDrop(Option<tokio::task::JoinHandle<()>>);
+        impl AbortOnDrop {
+            fn take(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+                self.0.take()
+            }
+            fn is_some(&self) -> bool {
+                self.0.is_some()
+            }
+        }
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                if let Some(h) = self.0.take() {
+                    h.abort();
+                }
+            }
+        }
+
+        struct EmbeddedTeardownGuard<'a> {
+            server: &'a HostdServer,
+            armed: bool,
+        }
+        impl Drop for EmbeddedTeardownGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed && self.server.embedded {
+                    self.server.acl.mark_stopped();
+                    self.server.http_proxy.cert_resolver().clear();
+                    self.server.clear_share_routes();
+                    self.server.acl.cancel_all_sessions_and_connections(
+                        HOSTD_CLOSE_CODE_REVOKED,
+                        b"embedded hostd stopped",
+                    );
+                    let _ = self.server.endpoint.set_alpns(Vec::new());
+                }
+            }
+        }
+
+        let mut embedded_teardown_guard = EmbeddedTeardownGuard {
+            server: self,
+            armed: self.embedded,
+        };
+        let worker_cancel = cancel.child_token();
+        let _worker_cancel_guard = CancelOnDrop(worker_cancel.clone());
+
+        let mut watch_handle = AbortOnDrop(if self.embedded {
             None
         } else if let Some(mut watch_cfg) = self.config.registry_watch.clone() {
             if self.config.allow_insecure_http {
@@ -955,44 +1027,46 @@ impl HostdServer {
             ))
         } else {
             None
-        };
+        });
 
         let initial_shares = self.shares_tx.borrow().clone();
-        let acme_handle = if let (Some(acme_cfg), Some(storage_dir)) =
-            (&self.config.acme, &self.config.acme_storage_dir)
-        {
-            let host_secret_key_bytes = match &self.embedded_host_secret_key {
-                Some(sk) => *sk.as_bytes(),
-                None => self.config.secret_key_bytes()?,
-            };
-            Some(spawn_acme_worker(
-                AcmeWorkerParams {
-                    acl: Arc::clone(&self.acl),
-                    cert_resolver: Arc::clone(self.http_proxy.cert_resolver()),
-                    pen_apex: self.config.pen_apex.clone(),
-                    storage_dir: storage_dir.clone(),
-                    cert_status_file: self.config.effective_cert_status_file(),
-                    acme_config: acme_cfg.clone(),
-                    pen_admission: Arc::clone(&self.pen_admission),
-                    shares: initial_shares.clone(),
-                    shares_watch: Some(self.shares_tx.subscribe()),
-                    host_secret_key_bytes,
-                    allow_insecure_http: self.config.allow_insecure_http,
-                    clock: None,
-                },
-                worker_cancel.clone(),
-            )?)
-        } else {
-            self.config.acme_storage_dir.as_ref().map(|storage_dir| {
-                spawn_cached_cert_watcher(
-                    Arc::clone(&self.acl),
-                    Arc::clone(self.http_proxy.cert_resolver()),
-                    storage_dir.clone(),
-                    self.shares_tx.subscribe(),
+        let mut acme_handle = AbortOnDrop(
+            if let (Some(acme_cfg), Some(storage_dir)) =
+                (&self.config.acme, &self.config.acme_storage_dir)
+            {
+                let host_secret_key_bytes = match &self.embedded_host_secret_key {
+                    Some(sk) => *sk.as_bytes(),
+                    None => self.config.secret_key_bytes()?,
+                };
+                Some(spawn_acme_worker(
+                    AcmeWorkerParams {
+                        acl: Arc::clone(&self.acl),
+                        cert_resolver: Arc::clone(self.http_proxy.cert_resolver()),
+                        pen_apex: self.config.pen_apex.clone(),
+                        storage_dir: storage_dir.clone(),
+                        cert_status_file: self.config.effective_cert_status_file(),
+                        acme_config: acme_cfg.clone(),
+                        pen_admission: Arc::clone(&self.pen_admission),
+                        shares: initial_shares.clone(),
+                        shares_watch: Some(self.shares_tx.subscribe()),
+                        host_secret_key_bytes,
+                        allow_insecure_http: self.config.allow_insecure_http,
+                        clock: None,
+                    },
                     worker_cancel.clone(),
-                )
-            })
-        };
+                )?)
+            } else {
+                self.config.acme_storage_dir.as_ref().map(|storage_dir| {
+                    spawn_cached_cert_watcher(
+                        Arc::clone(&self.acl),
+                        Arc::clone(self.http_proxy.cert_resolver()),
+                        storage_dir.clone(),
+                        self.shares_tx.subscribe(),
+                        worker_cancel.clone(),
+                    )
+                })
+            },
+        );
 
         #[cfg(unix)]
         let mut sighup_watcher = if self.embedded {
@@ -1124,22 +1198,33 @@ impl HostdServer {
             || self_revoked.is_cancelled()
             || was_true_self_revoked
             || was_unverified_fail_closed;
+        let close_reason: &[u8] = if was_true_self_revoked {
+            b"host quarantined"
+        } else if was_unverified_fail_closed {
+            b"unverified authority state"
+        } else if self.embedded {
+            b"embedded hostd stopped"
+        } else {
+            b"hostd stopped"
+        };
         if was_halted_by_acl || self.embedded {
             self.http_proxy.cert_resolver().clear();
         }
+        // Mark stopped FIRST (SeqCst), clear routes/certs in embedded mode, and cancel all
+        // active ACL sessions + connections BEFORE cancelling workers in BOTH embedded and
+        // standalone modes so racing connections/streams cannot authorize during teardown.
+        self.acl.mark_stopped();
         if self.embedded {
-            // Mark stopped FIRST (SeqCst) and clear in-memory certs + share routes
-            // before cancelling workers so racing connections or self-dial streams
-            // cannot authorize or resolve shares during teardown.
-            self.acl.mark_stopped();
             self.http_proxy.cert_resolver().clear();
             self.clear_share_routes();
         }
+        self.acl
+            .cancel_all_sessions_and_connections(HOSTD_CLOSE_CODE_REVOKED, close_reason);
         worker_cancel.cancel();
-        if let Some(h) = watch_handle {
+        if let Some(h) = watch_handle.take() {
             h.abort();
         }
-        if let Some(mut h) = acme_handle {
+        if let Some(mut h) = acme_handle.take() {
             if was_halted_by_acl {
                 if tokio::time::timeout(Duration::from_secs(2), &mut h)
                     .await
@@ -1164,16 +1249,10 @@ impl HostdServer {
             self.acl.mark_stopped();
             self.http_proxy.cert_resolver().clear();
             self.clear_share_routes();
-            let close_reason: &[u8] = if was_true_self_revoked {
-                b"host quarantined"
-            } else if was_unverified_fail_closed {
-                b"unverified authority state"
-            } else {
-                b"embedded hostd stopped"
-            };
             self.acl
                 .cancel_all_sessions_and_connections(HOSTD_CLOSE_CODE_REVOKED, close_reason);
             let _ = self.endpoint.set_alpns(Vec::new());
+            embedded_teardown_guard.armed = false;
         } else {
             self.endpoint.shutdown().await;
             self.cleanup_pid_file();

@@ -647,3 +647,63 @@ async fn set_alpns_hot_swaps_inbound_acceptance_without_closing_endpoint() {
     ));
     client_ep.shutdown().await;
 }
+
+#[tokio::test]
+async fn shutdown_all_closed_fence_rejects_post_shutdown_activate_pen() {
+    ensure_crypto_provider();
+    fn assert_zeroize_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+    assert_zeroize_on_drop::<PenEndpointConfig>();
+
+    let mgr = Arc::new(PenEndpointManager::new());
+    let pen_a = [0xC1u8; 32];
+    let pen_b = [0xC2u8; 32];
+    let make_cfg = |pen_id: PenId, seed: u8| {
+        let mut cfg = PenEndpointConfig::new(pen_id, [seed; 32], Vec::new());
+        cfg.allow_relay_disabled = true;
+        cfg.https_probes = false;
+        cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+        cfg
+    };
+
+    let ep_a = mgr
+        .activate_pen(make_cfg(pen_a, 1))
+        .await
+        .expect("activate A");
+    assert_eq!(mgr.active_pen_ids(), vec![pen_a]);
+
+    // Pause an in-flight activation for pen_b, then trigger shutdown_all concurrently.
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let mgr_bg = Arc::clone(&mgr);
+    let act_b = tokio::spawn(async move {
+        mgr_bg
+            .activate_pen_paused(make_cfg(pen_b, 2), entered_tx, release_rx)
+            .await
+    });
+    entered_rx.await.expect("pen_b entered paused window");
+
+    let mgr_shut = Arc::clone(&mgr);
+    let shut_task = tokio::spawn(async move {
+        mgr_shut.shutdown_all().await;
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let _ = release_tx.send(());
+
+    let act_b_res = act_b.await.expect("join act_b");
+    shut_task.await.expect("join shutdown_all");
+
+    assert!(
+        matches!(act_b_res, Err(NetError::Closed)),
+        "in-flight activation resumed after shutdown_all must fail closed with NetError::Closed, got {act_b_res:?}"
+    );
+    assert!(ep_a.endpoint().is_closed());
+    assert!(mgr.active_pen_ids().is_empty());
+
+    // Any fresh post-shutdown activation must also be rejected with NetError::Closed.
+    let post_err = mgr
+        .activate_pen(make_cfg([0xC3u8; 32], 3))
+        .await
+        .expect_err("post-shutdown activate_pen must return NetError::Closed");
+    assert!(matches!(post_err, NetError::Closed), "got {post_err:?}");
+    assert!(mgr.active_pen_ids().is_empty());
+}

@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 use hogman_dag::GroupId;
 
@@ -25,20 +25,26 @@ impl DaemonInner {
     pub(super) async fn cleanup_expired_pending_pen(&self, group_id: &GroupId) {
         let removed = {
             let _guard = self.store_lock.lock().await;
-            let Ok(mut store) = ClientStore::open(self.config.state_dir.clone()) else {
-                return;
-            };
-            let removed_pending = store
-                .remove_pending_pen_if_still_pending(group_id, ops::unix_now_secs())
-                .unwrap_or(false);
-            if !removed_pending {
-                return;
-            }
-            if let Ok(keychain) = LocalFileKeychain::open(self.config.state_dir.join("keys")) {
-                let _ = keychain.delete_secret(&KeychainSlot::device_hybrid_kem(*group_id));
-                let _ = keychain.delete_secret(&KeychainSlot::pen_gmk(*group_id));
-            }
-            true
+            let state_dir = self.config.state_dir.clone();
+            let gid = *group_id;
+            tokio::task::spawn_blocking(move || {
+                let Ok(mut store) = ClientStore::open(state_dir.clone()) else {
+                    return false;
+                };
+                let removed_pending = store
+                    .remove_pending_pen_if_still_pending(&gid, ops::unix_now_secs())
+                    .unwrap_or(false);
+                if !removed_pending {
+                    return false;
+                }
+                if let Ok(keychain) = LocalFileKeychain::open(state_dir.join("keys")) {
+                    let _ = keychain.delete_secret(&KeychainSlot::device_hybrid_kem(gid));
+                    let _ = keychain.delete_secret(&KeychainSlot::pen_gmk(gid));
+                }
+                true
+            })
+            .await
+            .unwrap_or(false)
         };
         if removed {
             info!(
@@ -86,7 +92,7 @@ impl DaemonInner {
         {
             return;
         }
-        let inner = Arc::clone(self);
+        let inner_weak = Arc::downgrade(self);
         let cancel = self.cancel.clone();
         let interval_dur = self.config.sync_interval.max(Duration::from_millis(50));
         let handle = tokio::spawn(async move {
@@ -103,30 +109,38 @@ impl DaemonInner {
                 if cancel.is_cancelled() {
                     break;
                 }
+                let Some(inner) = inner_weak.upgrade() else {
+                    break;
+                };
 
                 // Check TTL expiry locally before hitting the registry (#4395).
                 let expired_or_gone = {
                     let _guard = inner.store_lock.lock().await;
-                    match ClientStore::open(inner.config.state_dir.clone())
-                        .ok()
-                        .and_then(|s| s.get_pen(&group_id).cloned())
-                    {
-                        None => Some(false),
-                        Some(rec)
-                            if rec.head_seq > 0
-                                || !matches!(rec.status, PenLifecycleStatus::Active) =>
+                    let state_dir = inner.config.state_dir.clone();
+                    tokio::task::spawn_blocking(move || {
+                        match ClientStore::open(state_dir)
+                            .ok()
+                            .and_then(|s| s.get_pen(&group_id).cloned())
                         {
-                            Some(false)
+                            None => Some(false),
+                            Some(rec)
+                                if rec.head_seq > 0
+                                    || !matches!(rec.status, PenLifecycleStatus::Active) =>
+                            {
+                                Some(false)
+                            }
+                            Some(rec)
+                                if rec
+                                    .pending_invite_expires_at_unix
+                                    .is_some_and(|exp| ops::unix_now_secs() >= exp) =>
+                            {
+                                Some(true)
+                            }
+                            Some(_) => None,
                         }
-                        Some(rec)
-                            if rec
-                                .pending_invite_expires_at_unix
-                                .is_some_and(|exp| ops::unix_now_secs() >= exp) =>
-                        {
-                            Some(true)
-                        }
-                        Some(_) => None,
-                    }
+                    })
+                    .await
+                    .unwrap_or(None)
                 };
                 if let Some(is_expired) = expired_or_gone {
                     if is_expired {
@@ -152,7 +166,13 @@ impl DaemonInner {
                             .lock()
                             .expect("pending_join_tasks lock poisoned")
                             .remove(&group_id);
-                        let _ = inner.refresh_from_store().await;
+                        if let Err(err) = inner.refresh_from_store().await {
+                            warn!(
+                                group_id = %group_id.to_hex(),
+                                %err,
+                                "pending join removal refresh_from_store failed"
+                            );
+                        }
                         break;
                     }
                     Ok(LockFreeSyncOutcome::Applied(res))
@@ -171,13 +191,19 @@ impl DaemonInner {
                         );
                         // Detach this poller's own JoinHandle without aborting before
                         // `refresh_from_store()` calls `stop_pending_join_task(&group_id)` so
-                        // we never self-abort mid-activation.
+                        // we never self-abort mid-activation (`H1`).
                         let _ = inner
                             .pending_join_tasks
                             .lock()
                             .expect("pending_join_tasks lock poisoned")
                             .remove(&group_id);
-                        let _ = inner.refresh_from_store().await;
+                        if let Err(err) = inner.refresh_from_store().await {
+                            warn!(
+                                group_id = %group_id.to_hex(),
+                                %err,
+                                "pending join activation refresh_from_store failed"
+                            );
+                        }
                         break;
                     }
                     Ok(LockFreeSyncOutcome::Applied(res))
@@ -205,10 +231,12 @@ impl DaemonInner {
     }
 
     /// Spawns a lightweight background watcher that notices newly joined pens written to
-    /// `client_state.json` by `hogman join` while the daemon is already running (`#4392`).
+    /// `client_state.json` by `hogman join` while the daemon is already running (`#4392`),
+    /// and also consumes daemon-wide [`Self::reconcile_notify`] wakeups from per-pen loops.
     pub(super) fn spawn_store_watcher(self: &Arc<Self>) -> JoinHandle<()> {
-        let inner = Arc::clone(self);
+        let inner_weak = Arc::downgrade(self);
         let cancel = self.cancel.clone();
+        let reconcile_notify = Arc::clone(&self.reconcile_notify);
         let interval_dur = self.config.sync_interval.max(Duration::from_millis(100));
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(interval_dur);
@@ -216,31 +244,49 @@ impl DaemonInner {
             ticker.tick().await;
 
             loop {
-                tokio::select! {
+                let forced_reconcile = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => break,
-                    _ = ticker.tick() => {}
-                }
+                    _ = reconcile_notify.notified() => true,
+                    _ = ticker.tick() => false,
+                };
                 if cancel.is_cancelled() {
                     break;
+                }
+                let Some(inner) = inner_weak.upgrade() else {
+                    break;
+                };
+
+                if forced_reconcile {
+                    if let Err(err) = inner.refresh_from_store().await {
+                        warn!(%err, "daemon reconcile refresh_from_store failed");
+                    }
+                    continue;
                 }
 
                 let disk_active_ids: Vec<(GroupId, bool, Option<i64>)> = {
                     let _guard = inner.store_lock.lock().await;
-                    match ClientStore::open(inner.config.state_dir.clone()) {
-                        Ok(store) => store
-                            .list_pens()
-                            .into_iter()
-                            .filter(|p| matches!(p.status, PenLifecycleStatus::Active))
-                            .map(|p| {
-                                (
-                                    p.group_id,
-                                    p.head_seq == 0,
-                                    p.pending_invite_expires_at_unix,
-                                )
-                            })
-                            .collect(),
-                        Err(_) => continue,
+                    let state_dir = inner.config.state_dir.clone();
+                    match tokio::task::spawn_blocking(move || {
+                        ClientStore::open(state_dir).map(|store| {
+                            store
+                                .list_pens()
+                                .into_iter()
+                                .filter(|p| matches!(p.status, PenLifecycleStatus::Active))
+                                .map(|p| {
+                                    (
+                                        p.group_id,
+                                        p.head_seq == 0,
+                                        p.pending_invite_expires_at_unix,
+                                    )
+                                })
+                                .collect()
+                        })
+                    })
+                    .await
+                    {
+                        Ok(Ok(ids)) => ids,
+                        _ => continue,
                     }
                 };
                 let now_unix = ops::unix_now_secs();
@@ -276,8 +322,8 @@ impl DaemonInner {
                     .iter()
                     .any(|gid| !disk_active_ready.contains(gid))
                     || pending_keys.iter().any(|gid| !disk_pending.contains(gid));
-                if needs_refresh {
-                    let _ = inner.refresh_from_store().await;
+                if needs_refresh && let Err(err) = inner.refresh_from_store().await {
+                    warn!(%err, "daemon store watcher refresh_from_store failed");
                 }
             }
         })

@@ -806,6 +806,27 @@ retire_legacy_user_hostd() {
             die "legacy per-user systemd service hogman-hostd.service is still $_post_state after disable --now; stop it manually before re-running the installer"
             ;;
         esac
+      else
+        # Fail closed when systemd --user bus is unavailable: verify no same-UID hogman-hostd
+        # process is running before removing the legacy unit file (or die if process inspection
+        # is unavailable).
+        if command -v pgrep >/dev/null 2>&1; then
+          _pg_rc=0
+          pgrep -u "$_cur_uid" -x hogman-hostd >/dev/null 2>&1 || _pg_rc=$?
+          if [ "$_pg_rc" = "0" ]; then
+            die "legacy hogman-hostd process is still running (systemd --user bus unavailable); stop hogman-hostd manually before re-running the installer"
+          elif [ "$_pg_rc" != "1" ]; then
+            die "failed verifying legacy hogman-hostd stopped via pgrep (exit $_pg_rc, systemd --user bus unavailable); stop hogman-hostd manually before re-running the installer"
+          fi
+        elif command -v ps >/dev/null 2>&1; then
+          _ps_out="$(ps -u "$_cur_uid" -o comm= 2>/dev/null)" \
+            || die "failed verifying legacy hogman-hostd stopped via ps (systemd --user bus unavailable); stop hogman-hostd manually before re-running the installer"
+          if printf '%s\n' "$_ps_out" | LC_ALL=C awk '{ gsub(/^[ \t]+|[ \t]+$/, ""); if ($0 == "hogman-hostd") found=1 } END { exit (found==1 ? 0 : 1) }'; then
+            die "legacy hogman-hostd process is still running (systemd --user bus unavailable); stop hogman-hostd manually before re-running the installer"
+          fi
+        else
+          die "systemd --user bus is unavailable and neither pgrep nor ps is available to verify legacy hogman-hostd stopped; stop hogman-hostd manually and remove $_hostd_unit before re-running the installer"
+        fi
       fi
 
       if [ -n "$_hostd_wants" ] && [ ! -L "$_wants_dir" ] && [ -L "$_hostd_wants" ]; then

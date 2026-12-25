@@ -1,7 +1,8 @@
-//! Live mock-registry E2E tests for `v0.2.3` default-hosting `hogman init` (`#4805`, `B3`, `S9`):
+//! Live mock-registry E2E tests for default-hosting `hogman init` (`#4805`, `B3`, `S9`):
 //! - Happy path (no `--client-only`): verifies `head_seq == 2`, 90-day Root-Pen `IssueCertGrant`,
-//!   `hostd.json` + `hostd.key` (mode `0600` on Unix, holding `sk_transport`), and the 24-word
-//!   recovery phrase printed strictly once.
+//!   zero plaintext workstation `hostd.json` / `hostd.key` on disk (unified `hogman daemon` embeds
+//!   hosting using in-memory `ZeroizeOnDrop` `sk_transport`), and the 24-word recovery phrase
+//!   printed strictly once.
 //! - B3 regression: mock registry returns HTTP 500 on seq=2 `POST /v2/pens/{gid}/entries` and
 //!   verifies the 24-word recovery phrase is STILL printed cleanly with a `hogman server enable`
 //!   warning instead of being lost on post-Genesis failure.
@@ -27,9 +28,8 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use common::mock_registry::MockRegistry;
-use hogman_cli::ops::load_or_init_master_seed;
-use hogman_cli::state::{ClientStore, LocalFileKeychain};
-use hogman_dag::{LogOp, RecoveryPhrase, derive_pen_transport_key};
+use hogman_cli::state::ClientStore;
+use hogman_dag::{LogOp, RecoveryPhrase};
 
 const PHRASE_HEADER: &str = "Write down your 24-word offline recovery phrase (shown ONCE):";
 
@@ -202,28 +202,16 @@ async fn default_hosting_init_creates_seq2_grant_hostd_files_and_prints_phrase_o
         other => panic!("expected seq=2 IssueCertGrant, got {other:?}"),
     }
 
+    // Unified daemon hosting never writes plaintext workstation hostd.json / hostd.key on init.
     let hostd_json = state_dir.join("hostd.json");
     let hostd_key = state_dir.join("hostd.key");
-    assert!(hostd_json.is_file(), "expected hostd.json to be created");
-    assert!(hostd_key.is_file(), "expected hostd.key to be created");
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        for p in [&hostd_json, &hostd_key] {
-            let mode = std::fs::metadata(p).expect("metadata").permissions().mode() & 0o777;
-            assert_eq!(mode, 0o600, "expected 0600 on {}", p.display());
-        }
-    }
-
-    let keychain = LocalFileKeychain::open(state_dir.join("keys")).expect("open keychain");
-    let master_seed = load_or_init_master_seed(&keychain).expect("load master seed");
-    let sk_transport = derive_pen_transport_key(&master_seed, &rec.group_id);
-    let key_hex = std::fs::read_to_string(&hostd_key).expect("read hostd.key");
-    assert_eq!(
-        key_hex.trim(),
-        hex::encode(sk_transport.as_bytes()),
-        "hostd.key must hold hex-encoded sk_transport"
+    assert!(
+        !hostd_json.exists(),
+        "unified init must NOT auto-create workstation hostd.json"
+    );
+    assert!(
+        !hostd_key.exists(),
+        "unified init must NOT auto-create plaintext workstation hostd.key"
     );
 }
 

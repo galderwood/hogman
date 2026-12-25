@@ -322,15 +322,12 @@ fn post_enrollment_auto_setup_handles_personal_server_and_non_fatal_fallbacks() 
     )
     .unwrap();
     let ok_hogman = bin_dir.join("hogman");
-    let ok_hostd = bin_dir.join("hogman-hostd");
     std::fs::write(&ok_hogman, b"#!/bin/sh\nexit 0\n").unwrap();
-    std::fs::write(&ok_hostd, b"#!/bin/sh\nexit 0\n").unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&bin_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         std::fs::set_permissions(&ok_hogman, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::set_permissions(&ok_hostd, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     let svc_env = ServiceEnv {
@@ -351,16 +348,14 @@ fn post_enrollment_auto_setup_handles_personal_server_and_non_fatal_fallbacks() 
         state_dir,
     };
 
-    // 1. Personal init/join auto-installs daemon + Chrome manifest with transparent lines.
+    // 1. Personal init/join auto-installs unified daemon + Chrome manifest with transparent lines.
     let personal = run_post_enrollment_setup(
         &svc_env,
         &browser_env,
         &RecordingRunner::default(),
         true,
-        false,
         true,
         &ok_hogman,
-        None,
     );
     assert!(personal.warning_lines.is_empty(), "{personal:?}");
     assert!(
@@ -377,43 +372,31 @@ fn post_enrollment_auto_setup_handles_personal_server_and_non_fatal_fallbacks() 
             .any(|l| l.contains("Browser Native Messaging registered for: Chrome"))
     );
 
-    // 2. Server join auto-installs hostd when sibling exists (no browser-setup).
-    let srv = run_post_enrollment_setup(
+    // 2. Unified post-enrollment retires any legacy per-user hostd plist while installing daemon.
+    let legacy_hostd_plist = agents_dir.join("network.hogman.hostd.plist");
+    std::fs::write(&legacy_hostd_plist, b"<plist/>").unwrap();
+    let migrated = run_post_enrollment_setup(
         &svc_env,
         &browser_env,
         &RecordingRunner::default(),
-        false,
         true,
         false,
         &ok_hogman,
-        Some(&ok_hostd),
     );
-    assert!(srv.warning_lines.is_empty(), "{srv:?}");
+    assert!(migrated.warning_lines.is_empty(), "{migrated:?}");
     assert!(
-        srv.info_lines
-            .iter()
-            .any(|l| l.contains("network.hogman.hostd"))
-    );
-
-    // 3. Server join prints a clean hint when sibling hogman-hostd is absent.
-    let srv_missing = run_post_enrollment_setup(
-        &svc_env,
-        &browser_env,
-        &RecordingRunner::default(),
-        false,
-        true,
-        false,
-        &ok_hogman,
-        None,
+        !legacy_hostd_plist.exists(),
+        "post-enrollment unified setup must retire legacy per-user hostd plist"
     );
     assert!(
-        srv_missing
+        migrated
             .info_lines
             .iter()
-            .any(|l| l.contains("hogman service install --hostd"))
+            .any(|l| l.contains("Retired legacy per-user hogman-hostd")
+                && l.contains("network.hogman.hostd.plist"))
     );
 
-    // 4. Non-fatal fallback warns cleanly if binary fails #4401 writable check.
+    // 3. Non-fatal fallback warns cleanly if binary fails #4401 writable check.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -426,10 +409,8 @@ fn post_enrollment_auto_setup_handles_personal_server_and_non_fatal_fallbacks() 
             &browser_env,
             &RecordingRunner::default(),
             true,
-            false,
             true,
             &bad_bin,
-            None,
         );
         assert_eq!(fallback.warning_lines.len(), 2, "{fallback:?}");
         assert!(fallback.warning_lines[0].contains("writable"));

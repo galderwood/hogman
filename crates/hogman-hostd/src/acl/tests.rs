@@ -4776,3 +4776,55 @@ async fn replace_verified_authority_state_rejects_resurrection_after_fail_closed
     assert!(acl_revoked.is_self_revoked());
     assert_eq!(acl_revoked.head_seq().await, 2);
 }
+
+#[tokio::test]
+async fn ingest_log_batch_forwards_equivocating_entry_to_on_external_entries() {
+    use hogman_dag::DagError;
+
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let host_sk = Ed25519SecretKey::generate().unwrap();
+    let host_pk = host_sk.public_key();
+    let (_group_id, _rec, gmk, genesis) = make_unit_test_genesis(&owner_sk, &host_sk);
+
+    let base_state = AuthorityState::from_genesis(genesis).unwrap();
+    let peer_a_sk = Ed25519SecretKey::generate().unwrap();
+    let peer_b_sk = Ed25519SecretKey::generate().unwrap();
+
+    // Two conflicting owner-signed entries at (owner_epoch=1, seq=2).
+    let entry_2a = make_unit_test_add_device(&base_state, &owner_sk, &gmk, &peer_a_sk);
+    let entry_2b = make_unit_test_add_device(&base_state, &owner_sk, &gmk, &peer_b_sk);
+    let expected_hash = entry_2b.entry_hash().unwrap();
+
+    let mut state = base_state;
+    state.apply_entry(entry_2a, None).unwrap();
+
+    let acl = AclController::new(state, host_pk, Some(host_sk)).unwrap();
+    let forwarded: Arc<std::sync::Mutex<Vec<SignedLogEntry>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let forwarded_clone = Arc::clone(&forwarded);
+    acl.set_on_external_entries_hook(Some(Arc::new(move |entries| {
+        forwarded_clone.lock().unwrap().extend(entries);
+    })));
+
+    let err = acl
+        .ingest_log_batch(vec![(entry_2b, None)])
+        .await
+        .expect_err("equivocating entry must return DagError::Equivocation");
+    assert!(matches!(
+        err,
+        HostdError::Dag(DagError::Equivocation {
+            owner_epoch: 1,
+            seq: 2
+        })
+    ));
+    assert!(acl.is_frozen().await);
+
+    let captured = forwarded.lock().unwrap();
+    assert_eq!(
+        captured.len(),
+        1,
+        "ingest_log_batch MUST forward conflicting equivocating entry to on_external_entries"
+    );
+    assert_eq!(captured[0].body.seq, 2);
+    assert_eq!(captured[0].entry_hash().unwrap(), expected_hash);
+}

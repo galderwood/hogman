@@ -1,6 +1,7 @@
 //! CLI handler for `hogman update [--check-only] [--version <tag>] [--releases-base-url <url>]`.
 
 use std::io::{IsTerminal, Write};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,8 +10,9 @@ use serde::Serialize;
 use url::Url;
 
 use crate::service::{
-    CommandRunner, DEFAULT_COMMAND_TIMEOUT, ServiceEnv, ServiceKind, SystemCommandRunner,
-    format_timeout_duration, restart_service, service_status,
+    CommandRunner, DEFAULT_COMMAND_TIMEOUT, ServiceEnv, ServiceInstallOutcome, ServiceKind,
+    SystemCommandRunner, format_timeout_duration, install_unified_daemon_service, restart_service,
+    retire_legacy_user_hostd, service_status, start_service,
 };
 use crate::update::{
     PromotionKeyring, ReleaseKeyring, UpdateOutcome, UpdateProgressEvent,
@@ -50,11 +52,8 @@ fn env_var_truthy(name: &str) -> bool {
     })
 }
 
-fn restart_manual_command(kind: ServiceKind) -> &'static str {
-    match kind {
-        ServiceKind::Daemon => "hogman service restart",
-        ServiceKind::Hostd => "hogman service restart --hostd",
-    }
+fn restart_manual_command() -> &'static str {
+    "hogman service restart"
 }
 
 fn format_byte_size(bytes: u64) -> String {
@@ -260,6 +259,7 @@ fn restart_updated_services_with_env<R: CommandRunner + 'static>(
         check_only,
         daemon_updated,
         hostd_updated,
+        None,
         runner,
         DEFAULT_COMMAND_TIMEOUT,
         on_restart,
@@ -274,66 +274,256 @@ fn restart_updated_services_with_env_and_timeout<R: CommandRunner + 'static>(
     check_only: bool,
     daemon_updated: bool,
     hostd_updated: bool,
+    daemon_binary: Option<PathBuf>,
     runner: Arc<R>,
     timeout: Duration,
-    mut on_restart: Option<&mut dyn FnMut(&str)>,
+    on_restart: Option<&mut dyn FnMut(&str)>,
 ) -> Vec<ServiceRestartResult> {
-    if check_only || !using_default_state_dir || no_service {
+    if check_only || !using_default_state_dir || no_service || !(daemon_updated || hostd_updated) {
         return Vec::new();
     }
 
     let mut results = Vec::new();
-    for (kind, updated) in [
-        (ServiceKind::Daemon, daemon_updated),
-        (ServiceKind::Hostd, hostd_updated),
-    ] {
-        if !updated {
-            continue;
-        }
-        let service_name = kind.service_name();
-        let manual_cmd = restart_manual_command(kind);
-        let status_res = {
-            let env_clone = svc_env.clone();
-            let runner_clone = Arc::clone(&runner);
-            run_with_timeout(
-                timeout,
-                &format!("inspecting {service_name} service status"),
-                move || service_status(&env_clone, runner_clone.as_ref(), kind),
-            )
-        };
-        let status = match status_res {
-            Ok(st) => st,
+    let manual_cmd = restart_manual_command();
+    let daemon_service_name = ServiceKind::Daemon.service_name();
+
+    let daemon_status = {
+        let env_clone = svc_env.clone();
+        let runner_clone = Arc::clone(&runner);
+        match run_with_timeout(
+            timeout,
+            "inspecting hogman-daemon service status",
+            move || service_status(&env_clone, runner_clone.as_ref(), ServiceKind::Daemon),
+        ) {
+            Ok(st) => Some(st),
             Err(err) => {
                 results.push(ServiceRestartResult {
-                    service: service_name.to_owned(),
+                    service: daemon_service_name.to_owned(),
                     restarted: false,
                     message: None,
                     warning: Some(format!(
-                        "could not inspect {service_name} service status after update ({err:#}); run `{manual_cmd}` manually if it is running."
+                        "could not inspect {daemon_service_name} service status after update ({err:#}); run `{manual_cmd}` manually if it is running."
                     )),
                 });
-                continue;
+                None
             }
-        };
-        if !(status.installed && status.running) {
-            continue;
         }
-        if let Some(cb) = on_restart.as_deref_mut() {
-            cb(service_name);
-        }
-        let restart_res = {
-            let env_clone = svc_env.clone();
-            let runner_clone = Arc::clone(&runner);
-            run_with_timeout(
-                timeout,
-                &format!("restarting {service_name} service"),
-                move || restart_service(&env_clone, runner_clone.as_ref(), kind),
-            )
-        };
-        match restart_res {
-            Ok(msg) => {
+    };
+
+    let hostd_status = {
+        let env_clone = svc_env.clone();
+        let runner_clone = Arc::clone(&runner);
+        match run_with_timeout(
+            timeout,
+            "inspecting legacy hogman-hostd service status",
+            move || service_status(&env_clone, runner_clone.as_ref(), ServiceKind::Hostd),
+        ) {
+            Ok(st) => Some(st),
+            Err(err) => {
                 results.push(ServiceRestartResult {
-                    service: service_name.to_owned(),
+                    service: ServiceKind::Hostd.service_name().to_owned(),
+                    restarted: false,
+                    message: None,
+                    warning: Some(format!(
+                        "could not inspect legacy hogman-hostd service status after update ({err:#}); run `hogman service install` or `{manual_cmd}` manually."
+                    )),
+                });
+                None
+            }
+        }
+    };
+
+    let daemon_installed = daemon_status.as_ref().is_some_and(|s| s.installed);
+    let daemon_was_running = daemon_status.as_ref().is_some_and(|s| s.running);
+    let hostd_installed = hostd_status.as_ref().is_some_and(|s| s.installed);
+    let hostd_was_running = hostd_status.as_ref().is_some_and(|s| s.running);
+    let hostd_was_enabled = hostd_status.as_ref().is_some_and(|s| s.enabled);
+    let has_legacy_hostd = hostd_installed || hostd_was_running || hostd_was_enabled;
+    let should_run_daemon = daemon_was_running || hostd_was_running;
+
+    // S6 / I-151 cutover: when legacy per-user hogman-hostd was running and unified
+    // hogman-daemon is not installed yet, retire legacy hostd and install + start unified daemon.
+    if daemon_status.is_some() && !daemon_installed && should_run_daemon {
+        if let Some(cb) = on_restart {
+            cb(daemon_service_name);
+        }
+        let bin_res = match daemon_binary {
+            Some(path) => Ok(path),
+            None => std::env::current_exe().context(
+                "cannot determine hogman binary path to install unified hogman-daemon service",
+            ),
+        };
+        match bin_res {
+            Ok(bin_path) => {
+                let env_clone = svc_env.clone();
+                let runner_clone = Arc::clone(&runner);
+                let install_res = run_with_timeout(
+                    timeout,
+                    "migrating legacy hogman-hostd to unified hogman-daemon service",
+                    move || {
+                        install_unified_daemon_service(&env_clone, runner_clone.as_ref(), bin_path)
+                    },
+                );
+                match install_res {
+                    Ok(unified) => {
+                        for warn_msg in unified.retirement.warnings {
+                            results.push(ServiceRestartResult {
+                                service: ServiceKind::Hostd.service_name().to_owned(),
+                                restarted: false,
+                                message: None,
+                                warning: Some(warn_msg),
+                            });
+                        }
+                        let retired_note = if unified.retirement.retired {
+                            if unified.retirement.removed_paths.is_empty() {
+                                " (retired legacy per-user hogman-hostd service)".to_owned()
+                            } else {
+                                format!(
+                                    " (retired legacy per-user hogman-hostd: removed {})",
+                                    unified.retirement.removed_paths.join(", ")
+                                )
+                            }
+                        } else {
+                            String::new()
+                        };
+                        match unified.install {
+                            ServiceInstallOutcome::Installed {
+                                label,
+                                started: true,
+                                ..
+                            } => {
+                                results.push(ServiceRestartResult {
+                                    service: daemon_service_name.to_owned(),
+                                    restarted: true,
+                                    message: Some(format!(
+                                        "Installed and started unified {label} service{retired_note}."
+                                    )),
+                                    warning: None,
+                                });
+                            }
+                            ServiceInstallOutcome::Installed {
+                                label,
+                                started: false,
+                                note,
+                                ..
+                            } => {
+                                let extra = note.map(|n| format!(" ({n})")).unwrap_or_default();
+                                results.push(ServiceRestartResult {
+                                    service: daemon_service_name.to_owned(),
+                                    restarted: false,
+                                    message: None,
+                                    warning: Some(format!(
+                                        "installed unified {label} service{retired_note} but could not confirm startup{extra}; run `hogman service start` manually."
+                                    )),
+                                });
+                            }
+                            ServiceInstallOutcome::Skipped { reason, hint, .. } => {
+                                results.push(ServiceRestartResult {
+                                    service: daemon_service_name.to_owned(),
+                                    restarted: false,
+                                    message: None,
+                                    warning: Some(format!(
+                                        "skipped unified {daemon_service_name} service install ({reason}); {hint}"
+                                    )),
+                                });
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        results.push(ServiceRestartResult {
+                            service: daemon_service_name.to_owned(),
+                            restarted: false,
+                            message: None,
+                            warning: Some(format!(
+                                "could not migrate legacy hogman-hostd to unified {daemon_service_name} after update ({err:#}); run `hogman service install` manually."
+                            )),
+                        });
+                    }
+                }
+            }
+            Err(err) => {
+                results.push(ServiceRestartResult {
+                    service: daemon_service_name.to_owned(),
+                    restarted: false,
+                    message: None,
+                    warning: Some(format!(
+                        "could not migrate legacy hogman-hostd to unified {daemon_service_name} after update ({err:#}); run `hogman service install` manually."
+                    )),
+                });
+            }
+        }
+        return results;
+    }
+
+    // Retire any installed/running legacy per-user hogman-hostd unit before starting/restarting
+    // unified hogman-daemon so no obsolete LaunchAgent / systemd --user unit lingers.
+    let mut retired_hostd_note = String::new();
+    let mut legacy_hostd_retire_failed = false;
+    if has_legacy_hostd {
+        let env_clone = svc_env.clone();
+        let runner_clone = Arc::clone(&runner);
+        match run_with_timeout(timeout, "retiring legacy hogman-hostd service", move || {
+            retire_legacy_user_hostd(&env_clone, runner_clone.as_ref())
+        }) {
+            Ok(ret) => {
+                for warn_msg in ret.warnings {
+                    results.push(ServiceRestartResult {
+                        service: ServiceKind::Hostd.service_name().to_owned(),
+                        restarted: false,
+                        message: None,
+                        warning: Some(warn_msg),
+                    });
+                }
+                if ret.retired {
+                    retired_hostd_note = if ret.removed_paths.is_empty() {
+                        " Retired legacy per-user hogman-hostd service.".to_owned()
+                    } else {
+                        format!(
+                            " Retired legacy per-user hogman-hostd (removed: {}).",
+                            ret.removed_paths.join(", ")
+                        )
+                    };
+                }
+            }
+            Err(err) => {
+                legacy_hostd_retire_failed = true;
+                results.push(ServiceRestartResult {
+                    service: ServiceKind::Hostd.service_name().to_owned(),
+                    restarted: false,
+                    message: None,
+                    warning: Some(format!(
+                        "could not confirm legacy hogman-hostd stopped after update ({err:#}); refusing to start {daemon_service_name} — stop hogman-hostd manually and run `{manual_cmd}`."
+                    )),
+                });
+            }
+        }
+    }
+
+    if daemon_installed && should_run_daemon && !legacy_hostd_retire_failed {
+        if let Some(cb) = on_restart {
+            cb(daemon_service_name);
+        }
+        let op_label = if daemon_was_running {
+            "restarting hogman-daemon service"
+        } else {
+            "starting hogman-daemon service"
+        };
+        let env_clone = svc_env.clone();
+        let runner_clone = Arc::clone(&runner);
+        let action_res = run_with_timeout(timeout, op_label, move || {
+            if daemon_was_running {
+                restart_service(&env_clone, runner_clone.as_ref(), ServiceKind::Daemon)
+            } else {
+                start_service(&env_clone, runner_clone.as_ref(), ServiceKind::Daemon)
+            }
+        });
+        match action_res {
+            Ok(mut msg) => {
+                if !retired_hostd_note.is_empty() {
+                    msg.push_str(&retired_hostd_note);
+                }
+                results.push(ServiceRestartResult {
+                    service: daemon_service_name.to_owned(),
                     restarted: true,
                     message: Some(msg),
                     warning: None,
@@ -341,11 +531,11 @@ fn restart_updated_services_with_env_and_timeout<R: CommandRunner + 'static>(
             }
             Err(err) => {
                 results.push(ServiceRestartResult {
-                    service: service_name.to_owned(),
+                    service: daemon_service_name.to_owned(),
                     restarted: false,
                     message: None,
                     warning: Some(format!(
-                        "could not confirm restart of {service_name} service after update ({err:#}); the service may be stopped — run `{manual_cmd}` manually."
+                        "could not confirm restart of {daemon_service_name} service after update ({err:#}); the service may be stopped — run `{manual_cmd}` manually."
                     )),
                 });
             }
@@ -410,6 +600,10 @@ pub(super) async fn run_update(
 
     let svc_env = ServiceEnv::from_system(ctx.state_dir.clone());
     let runner = Arc::new(SystemCommandRunner::new());
+    let daemon_binary = outcome
+        .target_path
+        .clone()
+        .or_else(|| std::env::current_exe().ok());
     let restart_results = {
         let mut on_restart = |service_name: &str| {
             if let Some(ref mut renderer) = progress_renderer {
@@ -424,6 +618,7 @@ pub(super) async fn run_update(
             check_only,
             outcome.updated,
             outcome.hostd_updated,
+            daemon_binary,
             runner,
             SERVICE_STEP_WATCHDOG_TIMEOUT,
             restart_cb,
@@ -552,7 +747,8 @@ mod tests {
     struct FakeRunner {
         calls: Mutex<Vec<(String, Vec<String>)>>,
         daemon_running: bool,
-        hostd_running: bool,
+        hostd_running: std::sync::atomic::AtomicBool,
+        hostd_refuses_stop: bool,
         fail_restart: bool,
     }
 
@@ -561,8 +757,19 @@ mod tests {
             Self {
                 calls: Mutex::new(Vec::new()),
                 daemon_running,
-                hostd_running,
+                hostd_running: std::sync::atomic::AtomicBool::new(hostd_running),
+                hostd_refuses_stop: false,
                 fail_restart,
+            }
+        }
+
+        fn with_hostd_refusing_stop(daemon_running: bool, hostd_running: bool) -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                daemon_running,
+                hostd_running: std::sync::atomic::AtomicBool::new(hostd_running),
+                hostd_refuses_stop: true,
+                fail_restart: false,
             }
         }
 
@@ -581,8 +788,8 @@ mod tests {
             if args.first().map(String::as_str) == Some("print") {
                 let is_daemon = joined.contains("network.hogman.daemon");
                 let is_hostd = joined.contains("network.hogman.hostd");
-                let running =
-                    (is_daemon && self.daemon_running) || (is_hostd && self.hostd_running);
+                let hostd_live = self.hostd_running.load(std::sync::atomic::Ordering::SeqCst);
+                let running = (is_daemon && self.daemon_running) || (is_hostd && hostd_live);
                 return Ok(CmdOutput {
                     success: true,
                     exit_code: Some(0),
@@ -594,7 +801,31 @@ mod tests {
                     stderr: String::new(),
                 });
             }
-            if args.first().map(String::as_str) == Some("kickstart") {
+            if args.first().map(String::as_str) == Some("bootout") {
+                if joined.contains("network.hogman.hostd") && !self.hostd_refuses_stop {
+                    self.hostd_running
+                        .store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+                return Ok(CmdOutput {
+                    success: !self.hostd_refuses_stop || !joined.contains("network.hogman.hostd"),
+                    exit_code: Some(
+                        if self.hostd_refuses_stop && joined.contains("network.hogman.hostd") {
+                            5
+                        } else {
+                            0
+                        },
+                    ),
+                    stdout: String::new(),
+                    stderr: if self.hostd_refuses_stop && joined.contains("network.hogman.hostd") {
+                        "Boot-out failed: 5: Input/output error".to_owned()
+                    } else {
+                        String::new()
+                    },
+                });
+            }
+            if args.first().map(String::as_str) == Some("bootstrap")
+                || args.first().map(String::as_str) == Some("kickstart")
+            {
                 if self.fail_restart {
                     return Ok(CmdOutput {
                         success: false,
@@ -638,8 +869,8 @@ mod tests {
     }
 
     #[test]
-    fn restarts_only_running_updated_daemon_and_leaves_hostd_untouched() {
-        let tmp = TestDir::new("daemon-only");
+    fn restarts_running_daemon_and_retires_legacy_hostd_on_update() {
+        let tmp = TestDir::new("daemon-cutover");
         let env = setup_launchd_env(tmp.path(), true, true);
         let runner = Arc::new(FakeRunner::new(true, true, false));
 
@@ -657,8 +888,27 @@ mod tests {
         assert_eq!(results[0].service, "hogman-daemon");
         assert!(results[0].restarted);
         assert!(results[0].warning.is_none());
+        assert!(
+            !tmp.path().join("network.hogman.hostd.plist").exists(),
+            "legacy per-user hostd plist must be retired during update"
+        );
+        assert!(
+            results[0]
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("Retired legacy per-user hogman-hostd")),
+            "expected retirement notice in message: {:?}",
+            results[0].message
+        );
 
         let calls = runner.recorded_calls();
+        assert!(
+            calls.iter().any(
+                |(_, args)| args.first().map(String::as_str) == Some("bootout")
+                    && args.iter().any(|s| s.contains("network.hogman.hostd"))
+            ),
+            "expected legacy hostd bootout call, got: {calls:?}"
+        );
         assert!(
             calls.iter().any(
                 |(_, args)| args.first().map(String::as_str) == Some("kickstart")
@@ -667,15 +917,124 @@ mod tests {
             "expected daemon kickstart call, got: {calls:?}"
         );
         assert!(
-            !calls
-                .iter()
-                .any(|(_, args)| args.iter().any(|s| s.contains("hostd"))),
-            "hostd must not be touched when hostd_updated=false: {calls:?}"
+            !calls.iter().any(
+                |(_, args)| args.first().map(String::as_str) == Some("kickstart")
+                    && args.iter().any(|s| s.contains("hostd"))
+            ),
+            "legacy hostd must never be restarted: {calls:?}"
         );
     }
 
     #[test]
-    fn does_not_start_installed_but_stopped_hostd() {
+    fn s6_cutover_daemon_stopped_and_legacy_hostd_running_retires_hostd_and_starts_daemon() {
+        // Regression for P1-4 / I-151: workstation with daemon installed & stopped while
+        // legacy per-user hogman-hostd is running -> must retire hostd AND start daemon!
+        let tmp = TestDir::new("s6-daemon-stopped-hostd-running");
+        let env = setup_launchd_env(tmp.path(), true, true);
+        let runner = Arc::new(FakeRunner::new(false, true, false));
+        let mut restarted_events = Vec::new();
+        let mut cb = |svc: &str| restarted_events.push(svc.to_owned());
+
+        let results = restart_updated_services_with_env(
+            &env,
+            true,
+            false,
+            false,
+            true,
+            false,
+            Arc::clone(&runner),
+            Some(&mut cb),
+        );
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].service, "hogman-daemon");
+        assert!(results[0].restarted);
+        assert!(results[0].warning.is_none());
+        assert_eq!(restarted_events, vec!["hogman-daemon".to_owned()]);
+        assert!(
+            !tmp.path().join("network.hogman.hostd.plist").exists(),
+            "legacy hostd plist must be retired and unlinked"
+        );
+        assert!(
+            tmp.path().join("network.hogman.daemon.plist").is_file(),
+            "unified daemon plist must remain installed"
+        );
+
+        let calls = runner.recorded_calls();
+        let hostd_bootout_idx = calls
+            .iter()
+            .position(|(_, args)| {
+                args.first().map(String::as_str) == Some("bootout")
+                    && args.iter().any(|s| s.contains("network.hogman.hostd"))
+            })
+            .expect("legacy hostd must be booted out");
+        let daemon_start_idx = calls
+            .iter()
+            .position(|(_, args)| {
+                matches!(
+                    args.first().map(String::as_str),
+                    Some("kickstart" | "bootstrap")
+                ) && args.iter().any(|s| s.contains("network.hogman.daemon"))
+            })
+            .expect("unified daemon must be started");
+        assert!(
+            hostd_bootout_idx < daemon_start_idx,
+            "legacy hostd must be retired BEFORE starting unified daemon: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn s6_cutover_daemon_uninstalled_and_legacy_hostd_running_installs_and_starts_unified_daemon() {
+        let tmp = TestDir::new("s6-daemon-missing-hostd-running");
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).expect("create bin dir");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&bin_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let fake_bin = bin_dir.join("hogman");
+        std::fs::write(&fake_bin, b"#!/bin/sh\nexit 0\n").expect("write fake binary");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let env = setup_launchd_env(tmp.path(), false, true);
+        let runner = Arc::new(FakeRunner::new(false, true, false));
+
+        let results = restart_updated_services_with_env_and_timeout(
+            &env,
+            true,
+            false,
+            false,
+            true,
+            false,
+            Some(fake_bin),
+            Arc::clone(&runner),
+            DEFAULT_COMMAND_TIMEOUT,
+            None,
+        );
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].service, "hogman-daemon");
+        assert!(
+            results[0].restarted,
+            "expected unified daemon install+start: {:?}",
+            results[0]
+        );
+        assert!(results[0].warning.is_none());
+        assert!(
+            !tmp.path().join("network.hogman.hostd.plist").exists(),
+            "legacy hostd plist must be removed"
+        );
+        assert!(
+            tmp.path().join("network.hogman.daemon.plist").is_file(),
+            "unified daemon plist must be created"
+        );
+    }
+
+    #[test]
+    fn does_not_start_installed_but_stopped_hostd_and_retires_stale_unit() {
         let tmp = TestDir::new("hostd-stopped");
         let env = setup_launchd_env(tmp.path(), false, true);
         let runner = Arc::new(FakeRunner::new(false, false, false));
@@ -690,7 +1049,11 @@ mod tests {
             Arc::clone(&runner),
             None,
         );
-        assert!(results.is_empty(), "stopped hostd must not be started");
+        assert!(results.is_empty(), "stopped hostd must not start daemon");
+        assert!(
+            !tmp.path().join("network.hogman.hostd.plist").exists(),
+            "obsolete stopped legacy hostd plist should be retired cleanly"
+        );
 
         let calls = runner.recorded_calls();
         assert!(
@@ -753,27 +1116,22 @@ mod tests {
     }
 
     #[test]
-    fn restart_failure_produces_non_fatal_warning_with_manual_command() {
+    fn restart_failure_produces_non_fatal_warning_without_removed_hostd_restart_flag() {
         let tmp = TestDir::new("fail");
         let env = setup_launchd_env(tmp.path(), true, true);
         let runner = Arc::new(FakeRunner::new(true, true, true));
 
         let results =
             restart_updated_services_with_env(&env, true, false, false, true, true, runner, None);
-        assert_eq!(results.len(), 2);
+        assert_eq!(results.len(), 1);
         assert_eq!(results[0].service, "hogman-daemon");
         assert!(!results[0].restarted);
-        assert!(results[0].warning.as_deref().is_some_and(
-            |w| w.contains("hogman service restart") && w.contains("simulated kickstart error")
-        ));
-        assert_eq!(results[1].service, "hogman-hostd");
-        assert!(!results[1].restarted);
+        let warn_msg = results[0].warning.as_deref().expect("daemon warning");
         assert!(
-            results[1]
-                .warning
-                .as_deref()
-                .is_some_and(|w| w.contains("hogman service restart --hostd")
-                    && w.contains("simulated kickstart error"))
+            warn_msg.contains("hogman service restart")
+                && warn_msg.contains("simulated kickstart error")
+                && !warn_msg.contains("--hostd"),
+            "unexpected warning: {warn_msg}"
         );
     }
 
@@ -902,6 +1260,7 @@ mod tests {
     struct HungRunner {
         gate: Arc<(Mutex<bool>, std::sync::Condvar)>,
         block_only_daemon_kickstart: bool,
+        hostd_booted_out: std::sync::atomic::AtomicBool,
     }
 
     struct HungRunnerRelease(Arc<(Mutex<bool>, std::sync::Condvar)>);
@@ -922,6 +1281,7 @@ mod tests {
                 Arc::new(Self {
                     gate,
                     block_only_daemon_kickstart,
+                    hostd_booted_out: std::sync::atomic::AtomicBool::new(false),
                 }),
                 release,
             )
@@ -939,7 +1299,31 @@ mod tests {
         fn run(&self, _program: &str, args: &[String]) -> std::io::Result<CmdOutput> {
             let joined = args.join(" ");
             if self.block_only_daemon_kickstart {
+                if args.first().map(String::as_str) == Some("bootout")
+                    && joined.contains("network.hogman.hostd")
+                {
+                    self.hostd_booted_out
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                    return Ok(CmdOutput {
+                        success: true,
+                        exit_code: Some(0),
+                        stdout: String::new(),
+                        stderr: String::new(),
+                    });
+                }
                 if args.first().map(String::as_str) == Some("print") {
+                    if joined.contains("network.hogman.hostd")
+                        && self
+                            .hostd_booted_out
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                    {
+                        return Ok(CmdOutput {
+                            success: false,
+                            exit_code: Some(113),
+                            stdout: String::new(),
+                            stderr: "Could not find service".to_owned(),
+                        });
+                    }
                     return Ok(CmdOutput {
                         success: true,
                         exit_code: Some(0),
@@ -983,6 +1367,7 @@ mod tests {
             false,
             true,
             true,
+            None,
             runner,
             Duration::from_millis(100),
             None,
@@ -1001,7 +1386,9 @@ mod tests {
             .as_deref()
             .expect("daemon timeout warning");
         assert!(
-            daemon_warn.contains("timed out") && daemon_warn.contains("hogman service restart"),
+            daemon_warn.contains("timed out")
+                && daemon_warn.contains("hogman service restart")
+                && !daemon_warn.contains("restart --hostd"),
             "unexpected daemon warning: {daemon_warn}"
         );
 
@@ -1013,13 +1400,14 @@ mod tests {
             .expect("hostd timeout warning");
         assert!(
             hostd_warn.contains("timed out")
-                && hostd_warn.contains("hogman service restart --hostd"),
+                && hostd_warn.contains("hogman service install")
+                && !hostd_warn.contains("restart --hostd"),
             "unexpected hostd warning: {hostd_warn}"
         );
     }
 
     #[test]
-    fn hung_command_runner_on_restart_times_out_daemon_and_still_restarts_hostd() {
+    fn hung_command_runner_on_restart_retires_legacy_hostd_and_times_out_daemon_promptly() {
         let tmp = TestDir::new("hung-restart");
         let env = setup_launchd_env(tmp.path(), true, true);
         let (runner, _release) = HungRunner::new(true);
@@ -1032,6 +1420,7 @@ mod tests {
             false,
             true,
             true,
+            None,
             runner,
             Duration::from_millis(100),
             None,
@@ -1039,10 +1428,13 @@ mod tests {
         let elapsed = started.elapsed();
         assert!(
             elapsed < Duration::from_secs(2),
-            "hung daemon restart must time out promptly and still restart hostd, took {elapsed:?}"
+            "hung daemon restart must time out promptly, took {elapsed:?}"
         );
-        assert_eq!(results.len(), 2);
-
+        assert!(
+            !tmp.path().join("network.hogman.hostd.plist").exists(),
+            "legacy hostd must still be retired cleanly before daemon restart times out"
+        );
+        assert_eq!(results.len(), 1);
         assert_eq!(results[0].service, "hogman-daemon");
         assert!(!results[0].restarted);
         let daemon_warn = results[0]
@@ -1052,17 +1444,10 @@ mod tests {
         assert!(
             daemon_warn.contains("timed out")
                 && daemon_warn.contains("service may be stopped")
-                && daemon_warn.contains("hogman service restart"),
+                && daemon_warn.contains("hogman service restart")
+                && !daemon_warn.contains("--hostd"),
             "unexpected daemon warning: {daemon_warn}"
         );
-
-        assert_eq!(results[1].service, "hogman-hostd");
-        assert!(
-            results[1].restarted,
-            "hostd must still be restarted after daemon restart timed out: {:?}",
-            results[1]
-        );
-        assert!(results[1].warning.is_none());
     }
 
     #[test]
@@ -1104,6 +1489,43 @@ mod tests {
         assert_eq!(
             pipe_out,
             "Download of hogman interrupted; retrying (attempt 3/3) in 1s...\n"
+        );
+    }
+
+    #[test]
+    fn b1_update_refuses_to_start_daemon_when_legacy_hostd_still_running_after_bootout() {
+        let tmp = TestDir::new("b1-hostd-stuck-running");
+        let env = setup_launchd_env(tmp.path(), true, true);
+        let runner = Arc::new(FakeRunner::with_hostd_refusing_stop(false, true));
+
+        let results = restart_updated_services_with_env(
+            &env,
+            true,
+            false,
+            false,
+            true,
+            true,
+            Arc::clone(&runner),
+            None,
+        );
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].service, "hogman-hostd");
+        assert!(!results[0].restarted);
+        let warn_msg = results[0].warning.as_deref().expect("B1 failure warning");
+        assert!(
+            warn_msg.contains("still running") && warn_msg.contains("refusing to start"),
+            "expected B1 fail-closed warning, got: {warn_msg}"
+        );
+
+        let calls = runner.recorded_calls();
+        assert!(
+            !calls.iter().any(|(_, args)| {
+                matches!(
+                    args.first().map(String::as_str),
+                    Some("kickstart" | "bootstrap")
+                ) && args.iter().any(|a| a.contains("network.hogman.daemon"))
+            }),
+            "daemon MUST NOT be started while legacy hostd is still running: {calls:?}"
         );
     }
 }

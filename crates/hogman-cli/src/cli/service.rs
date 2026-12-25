@@ -1,20 +1,25 @@
 //! CLI command handlers for `hogman service {install,status,start,stop,restart,uninstall}`
-//! and non-fatal post-enrollment auto-setup helpers for `hogman init` and `hogman join`.
+//! and non-fatal post-enrollment auto-setup helpers for `hogman init`, `hogman knock`,
+//! and `hogman share`.
 
 use std::path::Path;
+
+use anyhow::bail;
 
 use crate::browser_setup::{BrowserSetupEnv, BrowserSetupInstallRequest, install_browser_setup};
 use crate::native_host::AllowedOrigins;
 use crate::service::{
-    CommandRunner, ServiceEnv, ServiceInstallOutcome, ServiceInstallRequest, ServiceKind,
-    SystemCommandRunner, find_sibling_hostd_binary, install_service, resolve_service_binary,
-    restart_service, service_status, start_service, stop_service, uninstall_service,
+    CommandRunner, ServiceEnv, ServiceInstallOutcome, ServiceKind, SystemCommandRunner,
+    install_unified_daemon_service, resolve_service_binary, restart_service,
+    retire_legacy_user_hostd, service_status, start_service, stop_service, uninstall_service,
 };
 
 use super::{CliContext, ServiceCommand};
 
+const UNIFIED_HOSTD_SERVICE_ERROR: &str = "per-user `hogman-hostd` has been unified into `hogman daemon`; run `hogman service install` (for dedicated sealed servers, use `hogman hostd serve --config <path>`)";
+
 /// Non-fatal summary produced by automatic per-user service & browser registration on
-/// `hogman init` and `hogman join`.
+/// `hogman init` and `hogman knock`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AutoSetupReport {
     pub info_lines: Vec<String>,
@@ -31,95 +36,57 @@ fn env_var_truthy(name: &str) -> bool {
     })
 }
 
-/// Runs post-enrollment service & browser Native Messaging auto-setup using injectable
-/// environments and command runner (never fails the caller's completed `init`/`join`).
-#[allow(clippy::too_many_arguments)]
+/// Runs post-enrollment unified `hogman-daemon` service & browser Native Messaging auto-setup
+/// using injectable environments and command runner (never fails the caller's completed
+/// `init`/`knock`, and automatically retires any legacy per-user `ServiceKind::Hostd` unit).
 pub fn run_post_enrollment_setup(
     svc_env: &ServiceEnv,
     browser_env: &BrowserSetupEnv,
     runner: &dyn CommandRunner,
     install_daemon: bool,
-    install_hostd: bool,
     run_browser_setup: bool,
     hogman_bin: &Path,
-    hostd_bin: Option<&Path>,
 ) -> AutoSetupReport {
     let mut report = AutoSetupReport::default();
 
     if install_daemon {
-        match install_service(
-            svc_env,
-            runner,
-            &ServiceInstallRequest {
-                kind: ServiceKind::Daemon,
-                binary_path: hogman_bin.to_path_buf(),
-                hostd_config: None,
-            },
-        ) {
-            Ok(ServiceInstallOutcome::Installed {
-                label,
-                unit_path,
-                wants_symlink_path,
-                ..
-            }) => {
-                let extra = match wants_symlink_path {
-                    Some(wants) => format!(", wants symlink: {wants}"),
-                    None => String::new(),
-                };
-                report.info_lines.push(format!(
-                    "Background service installed: {label} ({unit_path}{extra}) — manage with `hogman service status|stop|uninstall`."
-                ));
-            }
-            Ok(ServiceInstallOutcome::Skipped { hint, .. }) => {
-                report.info_lines.push(hint);
+        match install_unified_daemon_service(svc_env, runner, hogman_bin.to_path_buf()) {
+            Ok(outcome) => {
+                if !outcome.retirement.removed_paths.is_empty() {
+                    report.info_lines.push(format!(
+                        "Retired legacy per-user hogman-hostd service (removed: {}).",
+                        outcome.retirement.removed_paths.join(", ")
+                    ));
+                }
+                for w in outcome.retirement.warnings {
+                    report
+                        .warning_lines
+                        .push(format!("Warning retiring legacy hogman-hostd: {w}"));
+                }
+                match outcome.install {
+                    ServiceInstallOutcome::Installed {
+                        label,
+                        unit_path,
+                        wants_symlink_path,
+                        ..
+                    } => {
+                        let extra = match wants_symlink_path {
+                            Some(wants) => format!(", wants symlink: {wants}"),
+                            None => String::new(),
+                        };
+                        report.info_lines.push(format!(
+                            "Background service installed: {label} ({unit_path}{extra}) — manage with `hogman service status|stop|uninstall`."
+                        ));
+                    }
+                    ServiceInstallOutcome::Skipped { hint, .. } => {
+                        report.info_lines.push(hint);
+                    }
+                }
             }
             Err(err) => {
                 report.warning_lines.push(format!(
                     "Warning: could not auto-install hogman-daemon service ({err}); run `hogman service install` or `hogman daemon` manually."
                 ));
-            }
-        }
-    }
-
-    if install_hostd {
-        match hostd_bin {
-            Some(path) => match install_service(
-                svc_env,
-                runner,
-                &ServiceInstallRequest {
-                    kind: ServiceKind::Hostd,
-                    binary_path: path.to_path_buf(),
-                    hostd_config: None,
-                },
-            ) {
-                Ok(ServiceInstallOutcome::Installed {
-                    label,
-                    unit_path,
-                    wants_symlink_path,
-                    ..
-                }) => {
-                    let extra = match wants_symlink_path {
-                        Some(wants) => format!(", wants symlink: {wants}"),
-                        None => String::new(),
-                    };
-                    report.info_lines.push(format!(
-                        "Background service installed: {label} ({unit_path}{extra}) — manage with `hogman service status --hostd|stop --hostd|uninstall --hostd`."
-                    ));
-                }
-                Ok(ServiceInstallOutcome::Skipped { hint, .. }) => {
-                    report.info_lines.push(hint);
-                }
-                Err(err) => {
-                    report.warning_lines.push(format!(
-                        "Warning: could not auto-install hogman-hostd service ({err}); run `hogman service install --hostd` or `hogman-hostd serve` manually."
-                    ));
-                }
-            },
-            None => {
-                report.info_lines.push(
-                    "Hint: sibling `hogman-hostd` binary not found next to `hogman`; install `hogman-hostd` and run `hogman service install --hostd` once approved."
-                        .to_owned(),
-                );
             }
         }
     }
@@ -170,14 +137,12 @@ pub(crate) fn format_concise_auto_setup_lines(info_lines: &[String]) -> Vec<Stri
     for line in info_lines {
         if line.starts_with("Background service installed:") {
             if !services_ready_emitted {
-                out.push("✓ Background services running".to_owned());
+                out.push("✓ Background service running".to_owned());
                 services_ready_emitted = true;
             }
         } else if let Some(rest) = line.strip_prefix("Browser Native Messaging registered for: ") {
             let names = rest.split(" (manage with ").next().unwrap_or(rest).trim();
             out.push(format!("✓ Browser extension bridge ready ({names})"));
-        } else if line.starts_with("Hint: sibling `hogman-hostd`") {
-            continue;
         } else {
             out.push(line.clone());
         }
@@ -203,7 +168,6 @@ pub(super) fn maybe_auto_setup_after_enrollment(
     no_service: bool,
     no_browser_setup: bool,
     install_daemon: bool,
-    install_hostd: bool,
 ) {
     maybe_auto_setup_after_enrollment_with_verbosity(
         ctx,
@@ -211,7 +175,6 @@ pub(super) fn maybe_auto_setup_after_enrollment(
         no_service,
         no_browser_setup,
         install_daemon,
-        install_hostd,
         false,
     );
 }
@@ -219,14 +182,12 @@ pub(super) fn maybe_auto_setup_after_enrollment(
 /// Verbosity-aware variant of [`maybe_auto_setup_after_enrollment`]:
 /// when `verbose == false`, prints concise `✓` lines; when `verbose == true`, prints the full
 /// `report.info_lines` verbatim (including unit labels, plist paths, and manage commands).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn maybe_auto_setup_after_enrollment_with_verbosity(
     ctx: &CliContext,
     offline: bool,
     no_service: bool,
     no_browser_setup: bool,
     install_daemon: bool,
-    install_hostd: bool,
     verbose: bool,
 ) {
     if !ctx.using_default_state_dir || offline || no_service || env_var_truthy("HOGMAN_NO_SERVICE")
@@ -234,10 +195,9 @@ pub(crate) fn maybe_auto_setup_after_enrollment_with_verbosity(
         return;
     }
     let effective_install_daemon = install_daemon && ctx.config.auto_service_enabled();
-    let effective_install_hostd = install_hostd && ctx.config.auto_service_enabled();
     let run_browser =
         install_daemon && !no_browser_setup && ctx.config.auto_browser_setup_enabled();
-    if !effective_install_daemon && !effective_install_hostd && !run_browser {
+    if !effective_install_daemon && !run_browser {
         return;
     }
     let Ok(hogman_bin) = std::env::current_exe() else {
@@ -248,11 +208,6 @@ pub(crate) fn maybe_auto_setup_after_enrollment_with_verbosity(
         }
         return;
     };
-    let hostd_bin = if effective_install_hostd {
-        find_sibling_hostd_binary()
-    } else {
-        None
-    };
     let svc_env = ServiceEnv::from_system(ctx.state_dir.clone());
     let browser_env = BrowserSetupEnv::from_system(ctx.state_dir.clone());
     let runner = SystemCommandRunner::new();
@@ -262,10 +217,8 @@ pub(crate) fn maybe_auto_setup_after_enrollment_with_verbosity(
         &browser_env,
         &runner,
         effective_install_daemon,
-        effective_install_hostd,
         run_browser,
         &hogman_bin,
-        hostd_bin.as_deref(),
     );
 
     if ctx.json {
@@ -289,12 +242,12 @@ pub(crate) fn maybe_auto_setup_after_enrollment_with_verbosity(
     }
 }
 
-/// Ensures the per-user `hogman-hostd` background service is installed and running locally when
-/// the user invokes `hogman share` on a verified host device (`#4665` §3, `#4669`).
+/// Ensures the unified per-user `hogman-daemon` background service is installed and running
+/// locally when the user invokes `hogman share` on a verified host device (`#4665` §3, `G9`).
 ///
 /// Strictly skips touching host user directories whenever `--state-dir` / `HOGMAN_STATE_DIR`
 /// is overridden, `--offline` is set, or `HOGMAN_NO_SERVICE=1` is set.
-pub(super) fn maybe_auto_setup_hostd_on_share(ctx: &CliContext, offline: bool) {
+pub(super) fn maybe_auto_setup_daemon_on_share(ctx: &CliContext, offline: bool) {
     if !ctx.using_default_state_dir
         || offline
         || env_var_truthy("HOGMAN_NO_SERVICE")
@@ -304,56 +257,85 @@ pub(super) fn maybe_auto_setup_hostd_on_share(ctx: &CliContext, offline: bool) {
     }
     let svc_env = ServiceEnv::from_system(ctx.state_dir.clone());
     let runner = SystemCommandRunner::new();
-    match service_status(&svc_env, &runner, ServiceKind::Hostd) {
-        Ok(st) if st.installed && st.running => {}
-        Ok(st) if st.installed => match start_service(&svc_env, &runner, ServiceKind::Hostd) {
-            Ok(_) => {
-                if !ctx.json {
-                    eprintln!("Started hogman-hostd background service.");
-                }
-            }
-            Err(err) => {
+    match service_status(&svc_env, &runner, ServiceKind::Daemon) {
+        Ok(st) if st.installed && st.running => {
+            // Still retire any lingering legacy per-user hogman-hostd unit cleanly.
+            if let Ok(ret) = retire_legacy_user_hostd(&svc_env, &runner)
+                && !ret.removed_paths.is_empty()
+                && !ctx.json
+            {
                 eprintln!(
-                    "Warning: could not auto-start hogman-hostd service ({err}); run `hogman service start --hostd` manually."
+                    "Retired legacy per-user hogman-hostd service (removed: {}).",
+                    ret.removed_paths.join(", ")
                 );
             }
-        },
-        _ => match find_sibling_hostd_binary() {
-            Some(path) => match install_service(
-                &svc_env,
-                &runner,
-                &ServiceInstallRequest {
-                    kind: ServiceKind::Hostd,
-                    binary_path: path,
-                    hostd_config: None,
-                },
-            ) {
-                Ok(ServiceInstallOutcome::Installed {
-                    label, unit_path, ..
-                }) => {
-                    if !ctx.json {
+        }
+        Ok(st) if st.installed => {
+            match retire_legacy_user_hostd(&svc_env, &runner) {
+                Ok(ret) => {
+                    if !ret.removed_paths.is_empty() && !ctx.json {
                         eprintln!(
-                            "Background service installed: {label} ({unit_path}) — manage with `hogman service status --hostd|stop --hostd|uninstall --hostd`."
+                            "Retired legacy per-user hogman-hostd service (removed: {}).",
+                            ret.removed_paths.join(", ")
                         );
-                    }
-                }
-                Ok(ServiceInstallOutcome::Skipped { hint, .. }) => {
-                    if !ctx.json {
-                        eprintln!("{hint}");
                     }
                 }
                 Err(err) => {
                     eprintln!(
-                        "Warning: could not auto-install hogman-hostd service ({err}); run `hogman service install --hostd` or `hogman-hostd serve` manually."
+                        "Warning: could not confirm legacy hogman-hostd stopped ({err}); refusing to auto-start hogman-daemon."
+                    );
+                    return;
+                }
+            }
+            match start_service(&svc_env, &runner, ServiceKind::Daemon) {
+                Ok(_) => {
+                    if !ctx.json {
+                        eprintln!("Started hogman-daemon background service.");
+                    }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "Warning: could not auto-start hogman-daemon service ({err}); run `hogman service start` manually."
+                    );
+                }
+            }
+        }
+        _ => match std::env::current_exe() {
+            Ok(hogman_bin) => match install_unified_daemon_service(&svc_env, &runner, hogman_bin) {
+                Ok(outcome) => {
+                    if !outcome.retirement.removed_paths.is_empty() && !ctx.json {
+                        eprintln!(
+                            "Retired legacy per-user hogman-hostd service (removed: {}).",
+                            outcome.retirement.removed_paths.join(", ")
+                        );
+                    }
+                    match outcome.install {
+                        ServiceInstallOutcome::Installed {
+                            label, unit_path, ..
+                        } => {
+                            if !ctx.json {
+                                eprintln!(
+                                    "Background service installed: {label} ({unit_path}) — manage with `hogman service status|stop|uninstall`."
+                                );
+                            }
+                        }
+                        ServiceInstallOutcome::Skipped { hint, .. } => {
+                            if !ctx.json {
+                                eprintln!("{hint}");
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "Warning: could not auto-install hogman-daemon service ({err}); run `hogman service install` or `hogman daemon` manually."
                     );
                 }
             },
-            None => {
-                if !ctx.json {
-                    eprintln!(
-                        "Hint: sibling `hogman-hostd` binary not found next to `hogman`; install `hogman-hostd` and run `hogman service install --hostd`."
-                    );
-                }
+            Err(err) => {
+                eprintln!(
+                    "Warning: could not determine current `hogman` path ({err}); run `hogman service install` manually."
+                );
             }
         },
     }
@@ -367,28 +349,34 @@ pub(super) fn run_service(ctx: &CliContext, action: ServiceCommand) -> anyhow::R
         ServiceCommand::Install {
             hostd,
             binary,
-            hostd_binary,
-            config,
+            hostd_binary: _,
+            config: _,
         } => {
-            let kind = if hostd {
-                ServiceKind::Hostd
-            } else {
-                ServiceKind::Daemon
-            };
-            let binary_path = resolve_service_binary(kind, binary, hostd_binary)?;
-            let outcome = install_service(
-                &env,
-                &runner,
-                &ServiceInstallRequest {
-                    kind,
-                    binary_path,
-                    hostd_config: config,
-                },
-            )?;
+            if hostd {
+                bail!("{UNIFIED_HOSTD_SERVICE_ERROR}");
+            }
+            let binary_path = resolve_service_binary(ServiceKind::Daemon, binary, None)?;
+            let outcome = install_unified_daemon_service(&env, &runner, binary_path)?;
             if ctx.json {
-                println!("{}", serde_json::to_string_pretty(&outcome)?);
+                let mut val = serde_json::to_value(&outcome.install)?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert(
+                        "retired_legacy_hostd".to_owned(),
+                        serde_json::to_value(&outcome.retirement)?,
+                    );
+                }
+                println!("{}", serde_json::to_string_pretty(&val)?);
             } else {
-                match outcome {
+                if !outcome.retirement.removed_paths.is_empty() {
+                    println!(
+                        "Retired legacy per-user hogman-hostd service (removed: {}).",
+                        outcome.retirement.removed_paths.join(", ")
+                    );
+                }
+                for warn_line in &outcome.retirement.warnings {
+                    eprintln!("Warning retiring legacy hogman-hostd: {warn_line}");
+                }
+                match outcome.install {
                     ServiceInstallOutcome::Installed {
                         label,
                         unit_path,
@@ -402,10 +390,9 @@ pub(super) fn run_service(ctx: &CliContext, action: ServiceCommand) -> anyhow::R
                         } else {
                             "Installed"
                         };
-                        let flag = if hostd { " --hostd" } else { "" };
                         println!(
-                            "{verb} {} service ({label}) at {unit_path}. Manage with: hogman service status{flag} | stop{flag} | uninstall{flag}",
-                            kind.service_name()
+                            "{verb} {} service ({label}) at {unit_path}. Manage with: hogman service status | stop | uninstall",
+                            ServiceKind::Daemon.service_name()
                         );
                         if let Some(wants) = wants_symlink_path {
                             println!("  Wants symlink: {wants}");
@@ -450,18 +437,16 @@ pub(super) fn run_service(ctx: &CliContext, action: ServiceCommand) -> anyhow::R
             Ok(())
         }
         ServiceCommand::Start { hostd } => {
-            let kind = if hostd {
-                ServiceKind::Hostd
-            } else {
-                ServiceKind::Daemon
-            };
-            let msg = start_service(&env, &runner, kind)?;
+            if hostd {
+                bail!("{UNIFIED_HOSTD_SERVICE_ERROR}");
+            }
+            let msg = start_service(&env, &runner, ServiceKind::Daemon)?;
             if ctx.json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "ok": true,
-                        "service": kind.service_name(),
+                        "service": ServiceKind::Daemon.service_name(),
                         "message": msg,
                     }))?
                 );
@@ -492,18 +477,16 @@ pub(super) fn run_service(ctx: &CliContext, action: ServiceCommand) -> anyhow::R
             Ok(())
         }
         ServiceCommand::Restart { hostd } => {
-            let kind = if hostd {
-                ServiceKind::Hostd
-            } else {
-                ServiceKind::Daemon
-            };
-            let msg = restart_service(&env, &runner, kind)?;
+            if hostd {
+                bail!("{UNIFIED_HOSTD_SERVICE_ERROR}");
+            }
+            let msg = restart_service(&env, &runner, ServiceKind::Daemon)?;
             if ctx.json {
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "ok": true,
-                        "service": kind.service_name(),
+                        "service": ServiceKind::Daemon.service_name(),
                         "message": msg,
                     }))?
                 );
@@ -553,15 +536,13 @@ mod tests {
     fn format_concise_auto_setup_lines_summarizes_and_dedupes() {
         let info = vec![
             "Background service installed: network.hogman.daemon (/tmp/daemon.plist) — manage with `hogman service status|stop|uninstall`.".to_owned(),
-            "Background service installed: network.hogman.hostd (/tmp/hostd.plist) — manage with `hogman service status --hostd|stop --hostd|uninstall --hostd`.".to_owned(),
-            "Hint: sibling `hogman-hostd` binary not found next to `hogman`; install `hogman-hostd` and run `hogman service install --hostd` once approved.".to_owned(),
             "Browser Native Messaging registered for: Chrome, Firefox (manage with `hogman browser-setup --status|--uninstall`).".to_owned(),
             "systemd --user is not available here; run 'hogman daemon' in the foreground when needed.".to_owned(),
         ];
         assert_eq!(
             format_concise_auto_setup_lines(&info),
             vec![
-                "✓ Background services running".to_owned(),
+                "✓ Background service running".to_owned(),
                 "✓ Browser extension bridge ready (Chrome, Firefox)".to_owned(),
                 "systemd --user is not available here; run 'hogman daemon' in the foreground when needed.".to_owned(),
             ]

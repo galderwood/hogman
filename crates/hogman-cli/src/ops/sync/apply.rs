@@ -11,7 +11,6 @@ use hogman_dag::{
 };
 
 use crate::ops::hostd_config::{
-    InitHostdConfigRequest, default_acme_ns1_for_auto_init, init_hostd_config_locked,
     refresh_hostd_config_pen_slug_binding, strip_stale_hostd_config_pen_slug_binding,
 };
 use crate::ops::membership::format_device_fingerprint;
@@ -278,8 +277,6 @@ pub(super) fn apply_pen_sync_result_with_hostd_init(
             let mut new_member_devices: Vec<NewMemberDeviceNotice> = Vec::new();
             let mut hosting_enabled_notice = false;
             let prev_is_host_in_lock = std::cell::Cell::new(false);
-            let prev_head_seq_in_lock = std::cell::Cell::new(0u64);
-            let now_is_host_in_lock = std::cell::Cell::new(false);
             let (persisted, auto_initialized_hostd_config) =
                 store.mutate_pen_with_locked_post_commit(
                     &group_id,
@@ -289,7 +286,6 @@ pub(super) fn apply_pen_sync_result_with_hostd_init(
                         let prev_owner_epoch = updated_rec.owner_epoch;
                         let prev_gmk_epoch = updated_rec.gmk_epoch;
                         prev_is_host_in_lock.set(updated_rec.is_host);
-                        prev_head_seq_in_lock.set(updated_rec.head_seq);
                         let prev_dir_in_lock = updated_rec.directory.clone();
                         if save_registry {
                             updated_rec.registry_url = target_registry;
@@ -477,7 +473,6 @@ pub(super) fn apply_pen_sync_result_with_hostd_init(
                         // atomically using persisted `notified_member_devices` so daemon syncs, lag
                         // between directory and authority log, and post-Frozen recoveries never drop them.
                         let now_is_host = state.is_host_active(&updated_rec.device_pubkey);
-                        now_is_host_in_lock.set(now_is_host);
                         hosting_enabled_notice = !prev_is_host_in_lock.get() && now_is_host;
                         new_member_devices = detect_new_member_devices(
                             &state,
@@ -503,113 +498,63 @@ pub(super) fn apply_pen_sync_result_with_hostd_init(
                         store_pen_gmk(keychain, group_id, &gmk)
                             .map_err(|e| crate::CliError::Config(e.to_string()))?;
 
+                        // Unified single-daemon hosting never auto-creates workstation hostd.json /
+                        // hostd.key during sync. Keep pen_slug_binding refresh/strip strictly for
+                        // configs explicitly created via `hogman hostd init-config`.
                         let default_hostd_cfg = root_dir.join("hostd.json");
-                        let mut auto_init = None;
-                        // #4665 §3 [MUST]: NEVER auto-init or start `hogman-hostd` when `is_host`
-                        // flips `false -> true` remotely via `SetDeviceHost`. Only complete
-                        // first-sync `hostd.json` initialization when the local user explicitly
-                        // enrolled this machine with `--server` (`prev_is_host && prev_head_seq == 0`).
-                        if prev_is_host_in_lock.get()
-                            && prev_head_seq_in_lock.get() == 0
-                            && now_is_host_in_lock.get()
-                            && validated_rec.hostd_config_path.is_none()
-                            && matches!(
-                                std::fs::symlink_metadata(&default_hostd_cfg),
-                                Err(ref err) if err.kind() == std::io::ErrorKind::NotFound
-                            )
-                        {
-                            let default_hostd_key = root_dir.join("hostd.key");
-                            let acme_ns1 = default_acme_ns1_for_auto_init(
-                                &validated_rec.registry_url,
-                                prepared.allow_insecure_http,
-                            );
-                            match init_hostd_config_locked(
-                                root_dir,
-                                validated_rec,
-                                Some(&state),
-                                keychain,
-                                InitHostdConfigRequest {
-                                    pen: group_id.to_hex(),
-                                    out_path: default_hostd_cfg.clone(),
-                                    key_out_path: default_hostd_key,
-                                    acme_ns1,
-                                    acme_dir: None,
-                                    acme_storage_dir: None,
-                                    acme_contact: None,
-                                    bind_addrs: Vec::new(),
-                                    allow_insecure_http: prepared.allow_insecure_http,
-                                    force: false,
-                                },
-                            ) {
-                                Ok(init_out) => {
-                                    auto_init = Some(init_out.config_path);
-                                }
-                                Err(err) => {
-                                    warn!(
-                                        group_id = %group_id.to_hex(),
-                                        "failed auto-initializing hostd.json after host approval sync: {err}"
-                                    );
-                                }
+                        if let Some(ref binding) = *refreshed_binding.borrow() {
+                            if let Some(ref cfg_path) = validated_rec.hostd_config_path
+                                && let Err(err) = refresh_hostd_config_pen_slug_binding(
+                                    cfg_path, &group_id, binding,
+                                )
+                            {
+                                warn!(
+                                    group_id = %group_id.to_hex(),
+                                    "failed refreshing pen_slug_binding in hostd config '{}': {err}",
+                                    cfg_path.display()
+                                );
+                            }
+                            if validated_rec.hostd_config_path.as_ref() != Some(&default_hostd_cfg)
+                                && let Err(err) = refresh_hostd_config_pen_slug_binding(
+                                    &default_hostd_cfg,
+                                    &group_id,
+                                    binding,
+                                )
+                            {
+                                warn!(
+                                    group_id = %group_id.to_hex(),
+                                    "failed refreshing pen_slug_binding in default hostd.json: {err}"
+                                );
+                            }
+                        } else if validated_rec.pen_slug_binding.is_none() {
+                            if let Some(ref cfg_path) = validated_rec.hostd_config_path
+                                && let Err(err) = strip_stale_hostd_config_pen_slug_binding(
+                                    cfg_path,
+                                    &group_id,
+                                    state.owner_epoch(),
+                                )
+                            {
+                                warn!(
+                                    group_id = %group_id.to_hex(),
+                                    "failed stripping stale pen_slug_binding from hostd config '{}': {err}",
+                                    cfg_path.display()
+                                );
+                            }
+                            if validated_rec.hostd_config_path.as_ref() != Some(&default_hostd_cfg)
+                                && let Err(err) = strip_stale_hostd_config_pen_slug_binding(
+                                    &default_hostd_cfg,
+                                    &group_id,
+                                    state.owner_epoch(),
+                                )
+                            {
+                                warn!(
+                                    group_id = %group_id.to_hex(),
+                                    "failed stripping stale pen_slug_binding from default hostd.json: {err}"
+                                );
                             }
                         }
 
-                        if auto_init.is_none() {
-                            if let Some(ref binding) = *refreshed_binding.borrow() {
-                                if let Some(ref cfg_path) = validated_rec.hostd_config_path
-                                    && let Err(err) = refresh_hostd_config_pen_slug_binding(
-                                        cfg_path, &group_id, binding,
-                                    )
-                                {
-                                    warn!(
-                                        group_id = %group_id.to_hex(),
-                                        "failed refreshing pen_slug_binding in hostd config '{}': {err}",
-                                        cfg_path.display()
-                                    );
-                                }
-                                if validated_rec.hostd_config_path.as_ref()
-                                    != Some(&default_hostd_cfg)
-                                    && let Err(err) = refresh_hostd_config_pen_slug_binding(
-                                        &default_hostd_cfg,
-                                        &group_id,
-                                        binding,
-                                    )
-                                {
-                                    warn!(
-                                        group_id = %group_id.to_hex(),
-                                        "failed refreshing pen_slug_binding in default hostd.json: {err}"
-                                    );
-                                }
-                            } else if validated_rec.pen_slug_binding.is_none() {
-                                if let Some(ref cfg_path) = validated_rec.hostd_config_path
-                                    && let Err(err) = strip_stale_hostd_config_pen_slug_binding(
-                                        cfg_path,
-                                        &group_id,
-                                        state.owner_epoch(),
-                                    )
-                                {
-                                    warn!(
-                                        group_id = %group_id.to_hex(),
-                                        "failed stripping stale pen_slug_binding from hostd config '{}': {err}",
-                                        cfg_path.display()
-                                    );
-                                }
-                                if validated_rec.hostd_config_path.as_ref()
-                                    != Some(&default_hostd_cfg)
-                                    && let Err(err) = strip_stale_hostd_config_pen_slug_binding(
-                                        &default_hostd_cfg,
-                                        &group_id,
-                                        state.owner_epoch(),
-                                    )
-                                {
-                                    warn!(
-                                        group_id = %group_id.to_hex(),
-                                        "failed stripping stale pen_slug_binding from default hostd.json: {err}"
-                                    );
-                                }
-                            }
-                        }
-
-                        Ok(auto_init)
+                        Ok(None::<PathBuf>)
                     },
                 )?;
             let final_slug = persisted.pen_slug;

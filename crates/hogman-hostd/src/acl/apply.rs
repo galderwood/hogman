@@ -668,6 +668,12 @@ impl AclController {
                 }
                 Ok(None) => {}
                 Err(err) => {
+                    if matches!(err, HostdError::Dag(DagError::Equivocation { .. })) {
+                        // Forward the conflicting owner-signed entry so the embedded daemon
+                        // persists the proven equivocation freeze to ClientStore and tears down
+                        // the pen's proxy and endpoint (P2-3 / G6).
+                        applied_entries.push(entry_clone);
+                    }
                     batch_err = Some(err);
                     break;
                 }

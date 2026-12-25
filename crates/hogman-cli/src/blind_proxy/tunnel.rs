@@ -9,7 +9,8 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio_util::sync::CancellationToken;
 
 use hogman_dag::ALPN_WEB;
 use hogman_dag::names::ShareLabel;
@@ -104,11 +105,77 @@ pub trait ShareHostResolver: fmt::Debug + Send + Sync + 'static {
 /// outgoing `ALPN_WEB` [`WebStreamPreamble`] headers.
 pub type GossipProvider = Arc<dyn Fn() -> Vec<Vec<u8>> + Send + Sync + 'static>;
 
+/// Callback opening an in-process self-dial `ALPN_WEB` stream on the local embedded host.
+/// Deliberately takes NO `peer_pubkey` argument: the embedded host always binds self-dial
+/// identity strictly to `hostd.endpoint().local_peer_id()`.
+///
+/// Returns the child [`CancellationToken`] wired into `handle_self_dial_web_stream` so the
+/// caller's [`SelfDialClientStream`] drop guard immediately cancels the spawned self-dial task
+/// whenever the client stream drops or fails preamble transmission (`P1-2`).
+pub type SelfDialOpener = Arc<
+    dyn Fn(tokio::io::DuplexStream) -> Result<CancellationToken, BlindProxyError>
+        + Send
+        + Sync
+        + 'static,
+>;
+
+/// Client half of an in-process self-dial `tokio::io::duplex` stream paired with the server
+/// task's [`CancellationToken`]. Dropping this stream immediately cancels `self.cancel` so
+/// abandoned or slow-backend self-dial tasks release both per-share and per-peer permits
+/// promptly with zero leak (`P1-2`).
+struct SelfDialClientStream {
+    inner: tokio::io::DuplexStream,
+    cancel: CancellationToken,
+}
+
+impl fmt::Debug for SelfDialClientStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SelfDialClientStream")
+            .field("cancelled", &self.cancel.is_cancelled())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for SelfDialClientStream {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+impl AsyncRead for SelfDialClientStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for SelfDialClientStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
 /// Production [`PenTunnelDialer`] backed by a per-pen `hogman-net` [`ManagedPenEndpoint`].
 pub struct IrohPenTunnelDialer {
     endpoint: Arc<ManagedPenEndpoint>,
     resolver: Arc<dyn ShareHostResolver>,
     gossip_provider: Option<GossipProvider>,
+    self_dial_opener: Option<SelfDialOpener>,
 }
 
 impl fmt::Debug for IrohPenTunnelDialer {
@@ -116,6 +183,7 @@ impl fmt::Debug for IrohPenTunnelDialer {
         f.debug_struct("IrohPenTunnelDialer")
             .field("pen_id", &self.endpoint.pen_id())
             .field("has_gossip_provider", &self.gossip_provider.is_some())
+            .field("has_self_dial_opener", &self.self_dial_opener.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -127,12 +195,19 @@ impl IrohPenTunnelDialer {
             endpoint,
             resolver,
             gossip_provider: None,
+            self_dial_opener: None,
         }
     }
 
     /// Attaches an optional Layer-0 peer gossip provider for outgoing `ALPN_WEB` streams.
     pub fn with_gossip_provider(mut self, provider: GossipProvider) -> Self {
         self.gossip_provider = Some(provider);
+        self
+    }
+
+    /// Attaches an optional in-process self-dial opener for shares hosted on this device (`G1`).
+    pub fn with_self_dial_opener(mut self, opener: SelfDialOpener) -> Self {
+        self.self_dial_opener = Some(opener);
         self
     }
 }
@@ -145,6 +220,39 @@ impl PenTunnelDialer for IrohPenTunnelDialer {
                     "no active host registered for share '{target}'"
                 ))
             })?;
+            if host_addr.peer_id == self.endpoint.local_peer_id() {
+                let opener = self.self_dial_opener.as_ref().ok_or_else(|| {
+                    BlindProxyError::UpstreamDial(
+                        "self-dial share is not hosted on this device".to_owned(),
+                    )
+                })?;
+                let (client_half, server_half) = tokio::io::duplex(64 * 1024);
+                let stream_cancel = (opener)(server_half)?;
+                // Wrap immediately so any error or cancellation during `preamble.write_to`
+                // or `flush` drops `client_stream` and cancels the spawned server task.
+                let mut client_stream = SelfDialClientStream {
+                    inner: client_half,
+                    cancel: stream_cancel,
+                };
+                let gossip_entries_cbor = self
+                    .gossip_provider
+                    .as_ref()
+                    .map(|f| f())
+                    .unwrap_or_default();
+                let preamble = WebStreamPreamble {
+                    target_fqdn: fqdn,
+                    gossip_entries_cbor,
+                };
+                preamble
+                    .write_to(&mut client_stream)
+                    .await
+                    .map_err(|err| BlindProxyError::UpstreamDial(err.to_string()))?;
+                client_stream
+                    .flush()
+                    .await
+                    .map_err(|err| BlindProxyError::UpstreamDial(err.to_string()))?;
+                return Ok(Box::new(client_stream) as BoxedPenTunnelStream);
+            }
             let conn = self
                 .endpoint
                 .connect(host_addr, ALPN_WEB)

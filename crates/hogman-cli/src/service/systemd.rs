@@ -660,3 +660,72 @@ pub(super) fn uninstall(
         warnings,
     })
 }
+
+/// Re-queries live `systemd --user` state AFTER [`uninstall`] removed the unit file so
+/// [`super::retire_legacy_user_hostd`] fails closed if `hogman-hostd` is still running (`B1`/`S6`).
+///
+/// Unlike [`status`], this does NOT short-circuit when the `.service` file is absent on disk.
+pub(super) fn verify_stopped(
+    env: &ServiceEnv,
+    runner: &dyn CommandRunner,
+    kind: ServiceKind,
+    was_running: bool,
+) -> anyhow::Result<()> {
+    let unit_name = systemd_unit_name(kind);
+    match check_systemd_user_available(env, runner) {
+        SystemdAvailability::Available => {}
+        SystemdAvailability::Unavailable(reason) => {
+            if was_running {
+                bail!(
+                    "cannot confirm legacy systemd user service {unit_name} exited: systemd --user bus unavailable ({reason})"
+                );
+            }
+            return Ok(());
+        }
+        SystemdAvailability::TimedOut(msg) => {
+            bail!(
+                "cannot confirm legacy systemd user service {unit_name} exited: timed out ({msg})"
+            );
+        }
+    }
+
+    let show = run_systemctl(
+        runner,
+        &[
+            "--user",
+            "show",
+            "--property=ActiveState,UnitFileState,MainPID",
+            "--value",
+            unit_name,
+        ],
+    )
+    .with_context(|| {
+        format!("failed verifying stopped state via `systemctl --user show {unit_name}`")
+    })?;
+    if !show.success {
+        bail!(
+            "cannot confirm legacy systemd user service {unit_name} exited: `systemctl --user show` failed ({})",
+            show.stderr.trim()
+        );
+    }
+
+    let active_state = show
+        .stdout
+        .lines()
+        .next()
+        .map(str::trim)
+        .unwrap_or_default();
+    let (running, _enabled, pid, _detail) = parse_systemd_show_values(&show.stdout);
+    let still_active = running
+        || matches!(
+            active_state,
+            "active" | "activating" | "deactivating" | "reloading"
+        );
+    if still_active {
+        let pid_suffix = pid.map(|p| format!(" (pid {p})")).unwrap_or_default();
+        bail!(
+            "legacy systemd user service {unit_name} is still {active_state}{pid_suffix} after uninstall; stop it before starting unified hogman daemon to avoid duplicate NodeId collisions"
+        );
+    }
+    Ok(())
+}

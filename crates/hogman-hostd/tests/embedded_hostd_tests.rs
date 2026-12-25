@@ -836,11 +836,11 @@ async fn g1_g2_g6_g7_embedded_hostd_end_to_end_self_dial_fail_closed_and_keep_en
     let run_handle = tokio::spawn(async move { run_server.run(run_cancel_child).await });
 
     // 4. G1 Self-dial via tokio::io::duplex + WebStreamPreamble + TLS + HTTP/1.1:
-    //    - Authorized peer gets 200 OK with hardened headers & authenticated identity header.
+    //    - Host self-dial (`handle_self_dial_web_stream`, unconditionally deriving local host_pk)
+    //      gets 200 OK with hardened headers & authenticated host identity header.
     {
         let (client_s, server_s) = tokio::io::duplex(64 * 1024);
-        let srv_task =
-            server.handle_self_dial_web_stream(pen.peer_pk, server_s, CancellationToken::new());
+        let srv_task = server.handle_self_dial_web_stream(server_s, CancellationToken::new());
         let (status, headers, body) =
             send_duplex_http1_request(client_s, fqdn, cert_der.clone(), Vec::new(), true)
                 .await
@@ -856,8 +856,8 @@ async fn g1_g2_g6_g7_embedded_hostd_end_to_end_self_dial_fail_closed_and_keep_en
         assert_eq!(hsts, "max-age=31536000");
         assert_eq!(
             seen_hogman_hdr.lock().await.as_deref(),
-            Some(hex::encode(pen.peer_pk.as_bytes()).as_str()),
-            "spoofed x-hogman-peer-id must be stripped and replaced with verified peer ID"
+            Some(hex::encode(pen.host_pk.as_bytes()).as_str()),
+            "spoofed x-hogman-peer-id must be stripped and replaced with verified local host peer ID"
         );
         let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
         assert_eq!(server.http_proxy().tracked_peer_semaphore_count(), 0);
@@ -867,8 +867,12 @@ async fn g1_g2_g6_g7_embedded_hostd_end_to_end_self_dial_fail_closed_and_keep_en
     {
         let stranger_pk = Ed25519SecretKey::generate().unwrap().public_key();
         let (client_s, server_s) = tokio::io::duplex(64 * 1024);
-        let srv_task =
-            server.handle_self_dial_web_stream(stranger_pk, server_s, CancellationToken::new());
+        let proxy = Arc::clone(server.http_proxy());
+        let srv_task = server.inbound_runtime_handle().spawn(async move {
+            proxy
+                .handle_duplex_web_stream(stranger_pk, server_s, CancellationToken::new())
+                .await
+        });
         let client_res =
             send_duplex_http1_request(client_s, fqdn, cert_der.clone(), Vec::new(), false).await;
         assert!(client_res.is_err(), "unknown peer must be refused");
@@ -889,8 +893,7 @@ async fn g1_g2_g6_g7_embedded_hostd_end_to_end_self_dial_fail_closed_and_keep_en
         .unwrap();
     {
         let (client_s, server_s) = tokio::io::duplex(64 * 1024);
-        let srv_task =
-            server.handle_self_dial_web_stream(pen.peer_pk, server_s, CancellationToken::new());
+        let srv_task = server.handle_self_dial_web_stream(server_s, CancellationToken::new());
         let (status, _hdrs, _body) = send_duplex_http1_request(
             client_s,
             fqdn,
@@ -899,7 +902,7 @@ async fn g1_g2_g6_g7_embedded_hostd_end_to_end_self_dial_fail_closed_and_keep_en
             false,
         )
         .await
-        .expect("authorized peer carrying valid gossip must succeed");
+        .expect("authorized self-dial carrying valid gossip must succeed");
         assert_eq!(status, StatusCode::OK);
         let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
         assert_eq!(captured_external_entries.lock().unwrap().len(), 1);
@@ -910,8 +913,13 @@ async fn g1_g2_g6_g7_embedded_hostd_end_to_end_self_dial_fail_closed_and_keep_en
 
         // peer2 is now revoked and refused!
         let (client_s2, server_s2) = tokio::io::duplex(64 * 1024);
-        let srv_task2 =
-            server.handle_self_dial_web_stream(pen.peer2_pk, server_s2, CancellationToken::new());
+        let proxy2 = Arc::clone(server.http_proxy());
+        let peer2_pk = pen.peer2_pk;
+        let srv_task2 = server.inbound_runtime_handle().spawn(async move {
+            proxy2
+                .handle_duplex_web_stream(peer2_pk, server_s2, CancellationToken::new())
+                .await
+        });
         assert!(
             send_duplex_http1_request(client_s2, fqdn, cert_der.clone(), Vec::new(), false)
                 .await
@@ -995,8 +1003,13 @@ async fn g1_g2_g6_g7_embedded_hostd_end_to_end_self_dial_fail_closed_and_keep_en
         .expect("replace_verified_authority_state must succeed");
     {
         let (client_s, server_s) = tokio::io::duplex(64 * 1024);
-        let srv_task =
-            server.handle_self_dial_web_stream(pen.peer_pk, server_s, CancellationToken::new());
+        let proxy = Arc::clone(server.http_proxy());
+        let peer_pk = pen.peer_pk;
+        let srv_task = server.inbound_runtime_handle().spawn(async move {
+            proxy
+                .handle_duplex_web_stream(peer_pk, server_s, CancellationToken::new())
+                .await
+        });
         assert!(
             send_duplex_http1_request(client_s, fqdn, cert_der.clone(), Vec::new(), false)
                 .await
@@ -1022,8 +1035,7 @@ async fn g1_g2_g6_g7_embedded_hostd_end_to_end_self_dial_fail_closed_and_keep_en
     assert!(server.http_proxy().cert_resolver().is_empty());
     {
         let (client_s, server_s) = tokio::io::duplex(64 * 1024);
-        let srv_task =
-            server.handle_self_dial_web_stream(pen.host_pk, server_s, CancellationToken::new());
+        let srv_task = server.handle_self_dial_web_stream(server_s, CancellationToken::new());
         assert!(
             send_duplex_http1_request(client_s, fqdn, cert_der.clone(), Vec::new(), false)
                 .await
@@ -1094,8 +1106,7 @@ async fn g1_g2_g6_g7_embedded_hostd_end_to_end_self_dial_fail_closed_and_keep_en
 
     {
         let (client_s, server_s) = tokio::io::duplex(64 * 1024);
-        let srv_task =
-            server2.handle_self_dial_web_stream(pen.host_pk, server_s, CancellationToken::new());
+        let srv_task = server2.handle_self_dial_web_stream(server_s, CancellationToken::new());
         let (status, _hdrs, body) =
             send_duplex_http1_request(client_s, fqdn, cert_der_2, Vec::new(), false)
                 .await
@@ -1312,7 +1323,7 @@ async fn embedded_stop_marks_acl_stopped_clears_routes_rejects_racing_auth_and_p
     client_s.flush().await.unwrap();
     let self_dial_res = tokio::time::timeout(
         Duration::from_secs(2),
-        server.handle_self_dial_web_stream(pen.peer_pk, server_s, CancellationToken::new()),
+        server.handle_self_dial_web_stream(server_s, CancellationToken::new()),
     )
     .await
     .expect("racing self-dial after stop must reject promptly")
@@ -1502,4 +1513,198 @@ async fn duplex_stream_cancel_aborts_stalled_tls_and_idle_http1_promptly_with_ze
     }
 
     backend_cancel.cancel();
+}
+
+// ============================================================================
+// B2 (S1): Crate-boundary enforcement — `hogman-hostd` MUST NEVER depend
+// (directly or transitively) on `hogman-cli` or any client store / keychain
+// crate, preserving strict sidecar / server isolation.
+// ============================================================================
+
+#[test]
+fn s1_crate_boundary_hogman_hostd_never_depends_on_client_store_or_keychain() {
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
+    use std::path::Path;
+
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let workspace_root = manifest_dir
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root");
+
+    // 1. Parse workspace `Cargo.lock` directly (offline, zero subprocesses) to build the exact
+    //    transitive dependency graph of `hogman-hostd`.
+    let lock_path = workspace_root.join("Cargo.lock");
+    let lock_text = std::fs::read_to_string(&lock_path)
+        .unwrap_or_else(|e| panic!("failed reading {}: {e}", lock_path.display()));
+
+    #[derive(Default)]
+    struct LockPkg {
+        has_source: bool,
+        deps: Vec<String>,
+    }
+
+    let mut packages: BTreeMap<String, LockPkg> = BTreeMap::new();
+    let mut cur_name: Option<String> = None;
+    let mut cur_pkg = LockPkg::default();
+    let mut in_deps_array = false;
+
+    let flush =
+        |packages: &mut BTreeMap<String, LockPkg>, name: &mut Option<String>, pkg: &mut LockPkg| {
+            if let Some(pkg_name) = name.take() {
+                let entry = packages.entry(pkg_name).or_default();
+                entry.has_source |= pkg.has_source;
+                entry.deps.append(&mut pkg.deps);
+                *pkg = LockPkg::default();
+            }
+        };
+
+    for raw_line in lock_text.lines() {
+        let line = raw_line.trim();
+        if line == "[[package]]" {
+            flush(&mut packages, &mut cur_name, &mut cur_pkg);
+            in_deps_array = false;
+            continue;
+        }
+        if in_deps_array {
+            if line == "]" {
+                in_deps_array = false;
+                continue;
+            }
+            if let Some(stripped) = line.strip_prefix('"')
+                && let Some(end) = stripped.find('"')
+            {
+                let dep_spec = &stripped[..end];
+                if let Some(dep_name) = dep_spec.split_whitespace().next() {
+                    cur_pkg.deps.push(dep_name.to_owned());
+                }
+            }
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("name = \"")
+            && let Some(end) = rest.find('"')
+        {
+            cur_name = Some(rest[..end].to_owned());
+        } else if line.starts_with("source = ") {
+            cur_pkg.has_source = true;
+        } else if line.starts_with("dependencies = [") {
+            if line.ends_with(']') {
+                // Single-line array (e.g. `dependencies = ["foo"]`).
+                for part in line.split('"').skip(1).step_by(2) {
+                    if let Some(dep_name) = part.split_whitespace().next() {
+                        cur_pkg.deps.push(dep_name.to_owned());
+                    }
+                }
+            } else {
+                in_deps_array = true;
+            }
+        }
+    }
+    flush(&mut packages, &mut cur_name, &mut cur_pkg);
+
+    assert!(
+        packages.contains_key("hogman-hostd"),
+        "Cargo.lock must contain hogman-hostd"
+    );
+
+    let mut visited: BTreeSet<String> = BTreeSet::new();
+    let mut queue: VecDeque<String> = VecDeque::new();
+    visited.insert("hogman-hostd".to_owned());
+    queue.push_back("hogman-hostd".to_owned());
+    while let Some(pkg_name) = queue.pop_front() {
+        if let Some(pkg) = packages.get(&pkg_name) {
+            for dep in &pkg.deps {
+                if visited.insert(dep.clone()) {
+                    queue.push_back(dep.clone());
+                }
+            }
+        }
+    }
+    assert!(
+        visited.len() > 10,
+        "sanity check: expected non-trivial transitive closure for hogman-hostd, got {}",
+        visited.len()
+    );
+
+    // 2. Strict workspace-crate allowlist: `hogman-hostd` may ONLY depend on these local crates
+    //    (blocks `hogman-cli`, `hogman-mobile`, `hogman-darwin-proc`, and any future client
+    //    store or keychain workspace crate).
+    let allowed_workspace_crates: BTreeSet<&str> =
+        ["hogman-hostd", "hogman-dag", "hogman-net", "hogman-acme"]
+            .into_iter()
+            .collect();
+    for pkg_name in &visited {
+        let is_workspace_pkg = packages.get(pkg_name).is_some_and(|p| !p.has_source)
+            || pkg_name.starts_with("hogman-");
+        if is_workspace_pkg {
+            assert!(
+                allowed_workspace_crates.contains(pkg_name.as_str()),
+                "S1 crate-boundary violation: hogman-hostd transitively depends on disallowed workspace crate '{pkg_name}'"
+            );
+        }
+    }
+
+    // 3. Explicit forbidden external crate denylist for OS keychains, client UI, and client stores.
+    let forbidden_external_crates = [
+        "hogman-cli",
+        "hogman-mobile",
+        "hogman-darwin-proc",
+        "keyring",
+        "secret-service",
+        "oo7",
+        "libsecret",
+        "zbus",
+        "windows-credentials",
+        "ratatui",
+        "crossterm",
+        "rusqlite",
+        "redb",
+        "sled",
+    ];
+    for forbidden in forbidden_external_crates {
+        assert!(
+            !visited.contains(forbidden),
+            "S1 crate-boundary violation: hogman-hostd transitively pulls in forbidden crate '{forbidden}'"
+        );
+    }
+
+    // 4. Direct Cargo.toml + production source audit: `hogman-hostd/src` must never reference
+    //    `hogman_cli` or client-store / keychain types.
+    let hostd_toml = std::fs::read_to_string(manifest_dir.join("Cargo.toml"))
+        .expect("read hogman-hostd Cargo.toml");
+    assert!(
+        !hostd_toml.contains("hogman-cli"),
+        "hogman-hostd/Cargo.toml must never depend on hogman-cli"
+    );
+
+    let forbidden_src_tokens = [
+        "hogman_cli",
+        "ClientStore",
+        "KeychainStore",
+        "LocalFileKeychain",
+        "DaemonRuntime",
+        "BlindConnectProxy",
+    ];
+    let mut stack = vec![manifest_dir.join("src")];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read_dir src") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                let src = std::fs::read_to_string(&path).expect("read rs");
+                for (line_idx, raw_line) in src.lines().enumerate() {
+                    let code_part = raw_line.split("//").next().unwrap_or("");
+                    for token in forbidden_src_tokens {
+                        assert!(
+                            !code_part.contains(token),
+                            "S1 source-boundary violation: {}:{} references forbidden client symbol '{token}'",
+                            path.display(),
+                            line_idx + 1
+                        );
+                    }
+                }
+            }
+        }
+    }
 }

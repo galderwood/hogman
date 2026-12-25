@@ -8,6 +8,7 @@
 //! - Live `NativeHostSnapshot` (`0600` Unix socket) and `AdminDashboardSnapshot` publishing.
 
 mod autorenew;
+mod game_ipc;
 mod hosting;
 mod lock_log;
 mod pending;
@@ -34,6 +35,13 @@ pub use autorenew::{
     AUTO_RENEW_THRESHOLD_SECS, AUTO_RENEW_TTL_DAYS, AutoRenewPassReport,
     EXPIRING_GRANT_WARN_THRESHOLD_SECS, ExpiringCertGrantInfo, collect_expiring_cert_grants,
     run_autorenew_pass_for_pen,
+};
+#[cfg(unix)]
+pub use game_ipc::{DaemonGameIpcSession, connect_game_via_daemon_ipc};
+pub use game_ipc::{
+    GAME_SOCKET_FILE_NAME, GameConnectIpcNotice, GameConnectIpcRequest, GameConnectIpcResponse,
+    GameProtocolIpc, MAX_CONCURRENT_DAEMON_GAME_TUNNELS, MAX_GAME_IPC_DIRECT_ADDRS,
+    MAX_GAME_IPC_REQUEST_BYTES, default_game_socket_path,
 };
 pub use hosting::DEFAULT_SHARES_WATCH_INTERVAL;
 pub use lock_log::{
@@ -70,6 +78,8 @@ pub struct DaemonConfig {
     pub state_dir: PathBuf,
     /// Optional local `0600` Unix socket path for `UnixDaemonSnapshotServer`.
     pub socket_path: Option<PathBuf>,
+    /// Optional local `0600` Unix socket path for `hogman game connect` daemon coordination.
+    pub game_socket_path: Option<PathBuf>,
     /// Periodic reconciliation interval per active pen (default `30 s`).
     pub sync_interval: Duration,
     /// Initial SSE reconnect backoff (default `1 s`).
@@ -96,6 +106,7 @@ impl DaemonConfig {
         Self {
             state_dir,
             socket_path: None,
+            game_socket_path: None,
             sync_interval: DEFAULT_DAEMON_SYNC_INTERVAL,
             sse_initial_backoff: DEFAULT_SSE_INITIAL_BACKOFF,
             sse_max_backoff: DEFAULT_SSE_MAX_BACKOFF,

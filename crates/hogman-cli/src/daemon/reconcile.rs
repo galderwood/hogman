@@ -8,7 +8,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
@@ -231,6 +231,9 @@ impl DaemonInner {
                                     item.rec.allowed_relay_urls.clone(),
                                     item.authority_routes.clone(),
                                 );
+                            running
+                                .routes_version
+                                .send_modify(|v| *v = v.wrapping_add(1));
                         }
                         let relays_changed = running.allowed_relays != item.rec.allowed_relay_urls
                             && !item.rec.allowed_relay_urls.is_empty();
@@ -484,12 +487,15 @@ impl DaemonInner {
         );
 
         let proxy_addr = proxy.local_addr();
+        let (routes_version, _routes_rx) = watch::channel(0u64);
         let running = RunningPen {
             pen_slug: rec.pen_slug.clone(),
             pen_apex: rec.pen_apex.clone(),
+            local_device_pubkey: rec.device_pubkey,
             endpoint,
             proxy,
             routes,
+            routes_version,
             head_seq,
             allowed_relays: rec.allowed_relay_urls.clone(),
             self_dial_slot,
@@ -793,6 +799,9 @@ impl DaemonInner {
                             rec.allowed_relay_urls.clone(),
                             authority_routes,
                         );
+                    running
+                        .routes_version
+                        .send_modify(|v| *v = v.wrapping_add(1));
                     if running.allowed_relays != rec.allowed_relay_urls
                         && !rec.allowed_relay_urls.is_empty()
                     {

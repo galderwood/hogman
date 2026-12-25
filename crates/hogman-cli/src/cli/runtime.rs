@@ -21,7 +21,11 @@ use hogman_net::transport::PeerEndpointAddr;
 
 use crate::browser_setup::BrowserSetupEnv;
 use crate::config::resolve_effective_pen_arg;
-use crate::daemon::{DaemonConfig, DaemonRuntime, RotatingDaemonLog, is_daemon_lock_held};
+use crate::daemon::{
+    DaemonConfig, DaemonRuntime, RotatingDaemonLog, default_game_socket_path, is_daemon_lock_held,
+};
+#[cfg(unix)]
+use crate::daemon::{GameConnectIpcRequest, connect_game_via_daemon_ipc};
 use crate::doctor::{
     DoctorConfig, OwnedPenKeyInfo, backup_and_reset_state_dir, discover_local_owned_pens,
     plan_state_dir_backup, run_doctor,
@@ -37,7 +41,9 @@ use crate::native_host::{
 };
 use crate::ops::{parse_pen_target, resolve_game_share, resolve_pen, unix_now_secs};
 use crate::service::{ServiceEnv, ServiceKind, SystemCommandRunner, service_status};
-use crate::state::{ClientStore, LocalFileKeychain, PenClientRecord, validate_control_plane_url};
+use crate::state::{
+    ClientStore, LocalFileKeychain, PenClientRecord, PenLifecycleStatus, validate_control_plane_url,
+};
 
 use super::knock::{ApprovePromptIo, PromptOutcome, StdApproveIo, prompt_exact_token};
 use super::terminal::sanitize_cli_display;
@@ -63,6 +69,9 @@ pub(crate) fn verify_pen_game_host(
         bail!(
             "pen '{pen}' is pending deletion; run `hogman pen cancel-delete {pen}` before connecting"
         );
+    }
+    if matches!(rec.status, PenLifecycleStatus::Frozen { .. }) {
+        bail!("pen '{pen}' is frozen due to active-epoch equivocation");
     }
     let state = store
         .load_pen_authority_log(&rec.group_id)?
@@ -160,6 +169,66 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
             for relay in &rec.allowed_relay_urls {
                 validate_control_plane_url("relay", relay, ctx.allow_insecure_http)?;
             }
+
+            // When `hogman daemon` is running, coordinate over its dedicated owner-only
+            // `game.sock` tether so the daemon's single per-pen `ManagedPenEndpoint` is
+            // reused with zero duplicate NodeIds. Never fall back to opening a colliding
+            // second endpoint if coordination fails.
+            if is_daemon_lock_held(&ctx.state_dir) {
+                #[cfg(unix)]
+                {
+                    let game_sock = default_game_socket_path(&ctx.state_dir);
+                    let req = GameConnectIpcRequest {
+                        group_id_hex: rec.group_id.to_hex(),
+                        share_fqdn: resolved_fqdn,
+                        host_pubkey_hex: peer_pk.to_hex(),
+                        direct_addrs,
+                        protocol: effective_proto.into(),
+                        local_tcp_port,
+                        local_udp_port,
+                        advisory_default_port,
+                        client_addr,
+                    };
+                    let mut session =
+                        connect_game_via_daemon_ipc(&game_sock, &req).await.map_err(|err| {
+                            anyhow::anyhow!(
+                                "hogman daemon is running, but game tunnel coordination via '{}' failed (refusing to bind a conflicting second pen endpoint): {err}",
+                                sanitize_cli_display(&game_sock.display().to_string())
+                            )
+                        })?;
+                    if let Some(tcp) = session.local_tcp_addr() {
+                        println!("Direct-Only Game TCP listening on {tcp}");
+                    }
+                    if let Some(udp) = session.local_udp_addr() {
+                        println!("Direct-Only Game UDP listening on {udp}");
+                    }
+                    println!("Press Ctrl-C to stop.");
+                    tokio::select! {
+                        _ = wait_for_shutdown_signal() => {}
+                        closed_reason = session.wait_closed() => {
+                            match closed_reason {
+                                Some(reason) => eprintln!(
+                                    "Direct-Only Game tunnel closed ({}).",
+                                    sanitize_cli_display(&reason)
+                                ),
+                                None => eprintln!(
+                                    "Direct-Only Game tunnel closed (remote host is no longer an active server or connection ended)."
+                                ),
+                            }
+                        }
+                    }
+                    drop(session);
+                    return Ok(());
+                }
+                #[cfg(not(unix))]
+                {
+                    bail!(
+                        "hogman daemon is currently running for '{}'; stop `hogman daemon` before running `hogman game connect` on this platform so a conflicting second pen endpoint is not created",
+                        sanitize_cli_display(&ctx.state_dir.display().to_string())
+                    );
+                }
+            }
+
             let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
             let master_seed = load_or_init_master_seed(&keychain)?;
             let sk_transport = derive_pen_transport_key(&master_seed, &rec.group_id);
@@ -660,6 +729,7 @@ pub(super) async fn run_daemon(
     let sock_path = socket.unwrap_or(default_sock);
     let mut cfg = DaemonConfig::new(ctx.state_dir.clone());
     cfg.socket_path = Some(sock_path.clone());
+    cfg.game_socket_path = Some(default_game_socket_path(&ctx.state_dir));
     cfg.allow_insecure_http = ctx.allow_insecure_http;
 
     let daemon = Arc::new(DaemonRuntime::start(cfg).await?);

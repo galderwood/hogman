@@ -9,7 +9,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -28,6 +28,8 @@ use crate::ops::{self, SyncPenOutcome};
 use crate::state::{ClientStore, LocalFileKeychain, PenLifecycleStatus};
 
 use super::DaemonConfig;
+#[cfg(unix)]
+use super::game_ipc::{BoundGameIpcSocket, UnixDaemonGameIpcServer};
 use super::hosting::{
     EmbeddedHostHandle, SelfDialSlot, clear_pen_acme_certs_on_disk, stop_embedded_host,
 };
@@ -42,9 +44,11 @@ use super::snapshots::{
 pub(super) struct RunningPen {
     pub(super) pen_slug: String,
     pub(super) pen_apex: String,
+    pub(super) local_device_pubkey: Ed25519PublicKey,
     pub(super) endpoint: Arc<ManagedPenEndpoint>,
     pub(super) proxy: BlindConnectProxy,
     pub(super) routes: Arc<RwLock<LivePenRouteTable>>,
+    pub(super) routes_version: watch::Sender<u64>,
     pub(super) head_seq: Arc<AtomicU64>,
     pub(super) allowed_relays: Vec<Url>,
     pub(super) self_dial_slot: SelfDialSlot,
@@ -83,6 +87,8 @@ pub(crate) struct DaemonInner {
     pub(super) direct_hints: RwLock<HashMap<GroupId, HashMap<Ed25519PublicKey, Vec<SocketAddr>>>>,
     #[cfg(unix)]
     snapshot_server: Mutex<Option<UnixDaemonSnapshotServer>>,
+    #[cfg(unix)]
+    game_ipc_server: Mutex<Option<UnixDaemonGameIpcServer>>,
     daemon_lock: std::sync::Mutex<Option<DaemonLockGuard>>,
     pub(super) cancel: CancellationToken,
 }
@@ -225,14 +231,12 @@ impl DaemonRuntime {
         {
             unix_prefixes.push(sock_path.clone());
         }
+        if let Some(ref game_sock_path) = config.game_socket_path
+            && !unix_prefixes.iter().any(|p| game_sock_path.starts_with(p))
+        {
+            unix_prefixes.push(game_sock_path.clone());
+        }
         let dial_guard = DialGuard::new().with_forbidden_unix_prefixes(unix_prefixes);
-
-        // Dedicated bounded inbound Tokio runtime (G7).
-        let inbound_runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("hogman-inbound")
-            .enable_all()
-            .build()?;
 
         let initial_snap = {
             let store = ClientStore::open(config.state_dir.clone())?;
@@ -244,8 +248,23 @@ impl DaemonRuntime {
             Some(path) => Some(UnixDaemonSnapshotServer::bind(path.clone(), initial_snap)?),
             None => None,
         };
+        #[cfg(unix)]
+        let bound_game_sock = match &config.game_socket_path {
+            Some(path) => Some(BoundGameIpcSocket::bind(path.clone())?),
+            None => None,
+        };
         #[cfg(not(unix))]
         let _ = &initial_snap;
+
+        // Dedicated bounded inbound Tokio runtime (G7): built only after all fallible
+        // synchronous setup above so early `?` returns never drop a `tokio::runtime::Runtime`
+        // directly inside an async context (once inside `DaemonInner`, `Drop` calls
+        // `shutdown_background()`).
+        let inbound_runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("hogman-inbound")
+            .enable_all()
+            .build()?;
 
         let direct_hints = config.direct_addrs.clone();
         let inner = Arc::new(DaemonInner {
@@ -265,6 +284,8 @@ impl DaemonRuntime {
             direct_hints: RwLock::new(direct_hints),
             #[cfg(unix)]
             snapshot_server: Mutex::new(snapshot_server),
+            #[cfg(unix)]
+            game_ipc_server: Mutex::new(None),
             daemon_lock: std::sync::Mutex::new(Some(daemon_lock)),
             cancel: CancellationToken::new(),
         });
@@ -340,6 +361,12 @@ impl DaemonRuntime {
 
         let runtime = Self { inner };
         runtime.refresh_from_store().await?;
+
+        #[cfg(unix)]
+        if let Some(bound) = bound_game_sock {
+            let srv = UnixDaemonGameIpcServer::start(bound, Arc::downgrade(&runtime.inner));
+            *runtime.inner.game_ipc_server.lock().await = Some(srv);
+        }
 
         // Phase 2 legacy hostd cutover (G9 / P2-2): only after active pen endpoints AND any
         // expected embedded HostdServer are confirmed live, zeroize & unlink legacy
@@ -726,6 +753,14 @@ impl DaemonInner {
                 .expect("pending_join_tasks lock poisoned");
             for (_, handle) in pending.drain() {
                 handle.abort();
+            }
+        }
+
+        #[cfg(unix)]
+        {
+            let game_ipc = self.game_ipc_server.lock().await.take();
+            if let Some(srv) = game_ipc {
+                srv.shutdown().await;
             }
         }
 

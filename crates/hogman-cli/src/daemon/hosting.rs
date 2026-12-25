@@ -204,7 +204,7 @@ pub(super) fn merge_local_hosted_shares_for_self_dial(
 
     for spec in &local_file.shares {
         let scope_key = canonical_share_scope_key(&spec.slug);
-        if owner_claimed.contains(&scope_key) {
+        if owner_claimed.contains(&scope_key) || rec.orphaned_share_slugs.contains(&scope_key) {
             continue;
         }
         if let Some(&pinned_pk) = rec.pinned_share_hosts.get(&scope_key)

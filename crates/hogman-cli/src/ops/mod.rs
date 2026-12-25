@@ -52,9 +52,9 @@ pub use cert_status::{
 };
 pub(crate) use directory::load_or_hydrate_directory;
 pub use directory::{
-    AddShareOutcome, ListedShare, PublishDirectoryOutcome, RemoveShareOutcome, RenameMemberOutcome,
-    SetPenRelaysOutcome, add_share, list_shares, publish_directory, remove_share, rename_member,
-    set_pen_relays,
+    AddShareOutcome, AssignShareOutcome, ListedShare, PublishDirectoryOutcome, RemoveShareOutcome,
+    RenameMemberOutcome, SetPenRelaysOutcome, add_share, assign_share, list_shares,
+    publish_directory, remove_share, rename_member, set_pen_relays,
 };
 pub use host_shares::{
     PublishHostShareOutcome, PublishHostShareRequest, PublishShareTarget, RemoveHostShareOutcome,
@@ -89,7 +89,8 @@ pub use recovery::{
 };
 pub use resolve::{
     PenTarget, ResolveDeviceOpts, ResolvedDeviceCandidate, ResolvedDeviceMatch,
-    active_devices_for_handle, parse_pen_target, resolve_single_device, resolve_target_devices,
+    active_devices_for_handle, parse_pen_target, resolve_host_device_selector,
+    resolve_single_device, resolve_target_devices,
 };
 pub use server::{
     ServerDeviceCandidate, ServerDisableOutcome, ServerEnableOutcome, ServerTargetResolution,

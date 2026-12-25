@@ -360,10 +360,17 @@ fn validate_and_merge_pen_transition(
                         .or_insert_with(|| shares.clone());
                 }
                 for (scope_key, &host_pk) in &existing.pinned_share_hosts {
-                    candidate
-                        .pinned_share_hosts
-                        .entry(scope_key.clone())
-                        .or_insert(host_pk);
+                    if !candidate.orphaned_share_slugs.contains(scope_key) {
+                        candidate
+                            .pinned_share_hosts
+                            .entry(scope_key.clone())
+                            .or_insert(host_pk);
+                    }
+                }
+                for scope_key in &existing.orphaned_share_slugs {
+                    if !candidate.pinned_share_hosts.contains_key(scope_key) {
+                        candidate.orphaned_share_slugs.insert(scope_key.clone());
+                    }
                 }
             }
         }

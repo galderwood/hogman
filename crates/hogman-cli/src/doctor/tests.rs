@@ -1332,3 +1332,107 @@ async fn doctor_warns_on_legacy_per_user_hostd_service_while_daemon_is_healthy()
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn doctor_orphaned_share_pins_passes_when_clean_and_warns_with_assign_remediation() {
+    use crate::state::PenClientRecord;
+    use hogman_dag::{Ed25519SecretKey, EntryHash, GroupId};
+
+    let mut rnd = [0u8; 8];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let state_dir = std::env::temp_dir().join(format!("hm-doc-orphan-{}", hex::encode(rnd)));
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    let gid = GroupId::generate().unwrap();
+    let pk = Ed25519SecretKey::generate().unwrap().public_key();
+    let mut store = ClientStore::open(state_dir.clone()).unwrap();
+    let rec = PenClientRecord::new_active(
+        gid,
+        EntryHash([0x21; 32]),
+        "homepen".to_owned(),
+        "pens.example".to_owned(),
+        pk,
+        pk,
+        pk,
+        1,
+        1,
+        1,
+        1,
+        EntryHash([0x21; 32]),
+        Url::parse("https://registry.example").unwrap(),
+        Vec::new(),
+        None,
+    );
+    store.upsert_pen(rec).unwrap();
+
+    let cfg = DoctorConfig {
+        state_dir: Some(state_dir.clone()),
+        private_relay_probe: Arc::new(MockPrivateRelayProbe(
+            PrivateRelayObservation::NotApplicable,
+        )),
+        ..Default::default()
+    };
+    let clean_report = run_doctor(&cfg).await;
+    let clean_check = clean_report
+        .checks
+        .iter()
+        .find(|c| c.name == "orphaned_share_pins")
+        .expect("orphaned_share_pins check present");
+    assert_eq!(clean_check.status, CheckStatus::Pass);
+
+    // Mark two slugs orphaned on the active pen.
+    store
+        .mutate_pen_atomic(&gid, |r| {
+            r.orphaned_share_slugs.insert("plex".to_owned());
+            r.orphaned_share_slugs.insert("wiki".to_owned());
+            Ok(())
+        })
+        .unwrap();
+
+    let warn_report = run_doctor(&cfg).await;
+    let warn_check = warn_report
+        .checks
+        .iter()
+        .find(|c| c.name == "orphaned_share_pins")
+        .expect("orphaned_share_pins check present");
+    assert_eq!(warn_check.status, CheckStatus::Warn);
+    assert!(
+        warn_check.detail.contains("homepen"),
+        "detail={}",
+        warn_check.detail
+    );
+    assert!(
+        warn_check.detail.contains("plex"),
+        "detail={}",
+        warn_check.detail
+    );
+    assert!(
+        warn_check.detail.contains("wiki"),
+        "detail={}",
+        warn_check.detail
+    );
+    let rem = warn_check
+        .remediation
+        .as_deref()
+        .expect("remediation expected");
+    assert!(
+        rem.contains("hogman share assign plex --device <host> --pen homepen"),
+        "rem={rem}"
+    );
+    assert!(
+        rem.contains("hogman share assign wiki --device <host> --pen homepen"),
+        "rem={rem}"
+    );
+
+    // Quarantined pen should not trigger active orphaned_share_pins warning.
+    store.quarantine_pen(&gid, "revoked", Some(2)).unwrap();
+    let quarantined_report = run_doctor(&cfg).await;
+    let quarantined_check = quarantined_report
+        .checks
+        .iter()
+        .find(|c| c.name == "orphaned_share_pins")
+        .expect("orphaned_share_pins check present");
+    assert_eq!(quarantined_check.status, CheckStatus::Pass);
+
+    let _ = std::fs::remove_dir_all(&state_dir);
+}

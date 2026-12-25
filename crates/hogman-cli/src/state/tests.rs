@@ -78,6 +78,7 @@ fn quarantine_zeroes_gmk_and_preserves_identity_and_recovery_pin() {
         cached_host_shares: std::collections::BTreeMap::new(),
         local_host_shares_seq: 0,
         pinned_share_hosts: std::collections::BTreeMap::new(),
+        orphaned_share_slugs: std::collections::BTreeSet::new(),
         auto_renew_grants: Vec::new(),
         auto_renew_audit: Vec::new(),
         pending_notices: Vec::new(),

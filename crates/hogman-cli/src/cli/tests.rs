@@ -3375,6 +3375,7 @@ fn status_render_aligns_rows_dims_metadata_formats_delete_time_and_wraps_notices
                 short_fingerprint: Some("1111-2222".to_owned()),
                 overflow_count: None,
             }],
+            orphaned_share_slugs: Vec::new(),
             self_revokes_since_gmk_rotation: 2,
             staged_recovery_keys: Vec::new(),
             warnings: Vec::new(),
@@ -3454,4 +3455,119 @@ fn inbox_display_groups_sections_uses_human_dates_and_hides_dm_msg_id() {
         "read-secret command must be on its own indented line:\n{rendered}"
     );
     assert!(rendered.contains(&format!("[agent result {ar_id}")));
+}
+
+#[test]
+fn share_assign_cli_parses_all_flags_and_omitted_pen() {
+    let cli = Cli::try_parse_from([
+        "hogman",
+        "share",
+        "assign",
+        "plex",
+        "--device",
+        "nas-2",
+        "--pen",
+        "myfarm",
+        "--display-name",
+        "Plex Media",
+        "--offline",
+    ])
+    .expect("share assign parses with all flags");
+    match cli.command {
+        Commands::Share(ShareArgs {
+            action:
+                Some(ShareCommand::Assign {
+                    slug,
+                    device,
+                    pen,
+                    display_name,
+                    offline,
+                }),
+            ..
+        }) => {
+            assert_eq!(slug, "plex");
+            assert_eq!(device, "nas-2");
+            assert_eq!(pen.as_deref(), Some("myfarm"));
+            assert_eq!(display_name.as_deref(), Some("Plex Media"));
+            assert!(offline);
+        }
+        other => panic!("unexpected parsed command: {other:?}"),
+    }
+
+    let cli_min = Cli::try_parse_from(["hogman", "share", "assign", "wiki", "--device", "alice"])
+        .expect("share assign parses without --pen");
+    match cli_min.command {
+        Commands::Share(ShareArgs {
+            action:
+                Some(ShareCommand::Assign {
+                    slug,
+                    device,
+                    pen,
+                    display_name,
+                    offline,
+                }),
+            ..
+        }) => {
+            assert_eq!(slug, "wiki");
+            assert_eq!(device, "alice");
+            assert_eq!(pen, None);
+            assert_eq!(display_name, None);
+            assert!(!offline);
+        }
+        other => panic!("unexpected parsed command: {other:?}"),
+    }
+}
+
+#[test]
+fn status_and_share_list_surface_orphaned_share_slugs_with_assign_hint() {
+    let report = StatusReport {
+        default_pen: Some("myfarm".to_owned()),
+        state_dir: "/tmp/hogman-test".to_owned(),
+        daemon_socket_ready: true,
+        daemon_socket_error: None,
+        pens: vec![PenStatusView {
+            pen_slug: "myfarm".to_owned(),
+            pen_apex: "p.hogpen.network".to_owned(),
+            status: "active".to_owned(),
+            delete_seq: None,
+            delete_at_unix: None,
+            is_owner: true,
+            head_seq: 4,
+            owner_epoch: 1,
+            gmk_epoch: 2,
+            members: Vec::new(),
+            pending_notices: Vec::new(),
+            orphaned_share_slugs: vec!["plex".to_owned(), "wiki".to_owned()],
+            self_revokes_since_gmk_rotation: 0,
+            staged_recovery_keys: Vec::new(),
+            warnings: Vec::new(),
+        }],
+    };
+    let plain = render_status_plain(&report);
+    assert!(plain.contains("! Orphaned shares:"), "plain=\n{plain}");
+    assert!(plain.contains("plex, wiki"), "plain=\n{plain}");
+    assert!(
+        plain.contains("\n    hogman share assign plex --device <host> --pen myfarm\n"),
+        "plain=\n{plain}"
+    );
+    assert!(
+        plain.contains("\n    hogman share assign wiki --device <host> --pen myfarm\n"),
+        "plain=\n{plain}"
+    );
+    let json_val = serde_json::to_value(&report).unwrap();
+    assert_eq!(
+        json_val["pens"][0]["orphaned_share_slugs"],
+        serde_json::json!(["plex", "wiki"])
+    );
+
+    let line = super::share::format_orphaned_share_line("plex", "myfarm", "p.hogpen.network");
+    assert!(line.contains("plex--myfarm"), "line={line}");
+    assert!(
+        line.contains("[orphaned: pinned host inactive]"),
+        "line={line}"
+    );
+    assert!(
+        line.contains("hogman share assign plex --device <host> --pen myfarm"),
+        "line={line}"
+    );
 }

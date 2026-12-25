@@ -54,6 +54,8 @@ pub struct PenStatusView {
     pub gmk_epoch: u64,
     pub members: Vec<MemberStatusView>,
     pub pending_notices: Vec<PendingNoticeStatusView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub orphaned_share_slugs: Vec<String>,
     #[serde(skip_serializing_if = "is_zero_usize")]
     pub self_revokes_since_gmk_rotation: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -378,6 +380,12 @@ fn build_pen_status_view(
         0
     };
 
+    let orphaned_share_slugs: Vec<String> = rec
+        .orphaned_share_slugs
+        .iter()
+        .map(|s| sanitize_render(s))
+        .collect();
+
     PenStatusView {
         pen_slug: sanitize_render(&rec.pen_slug),
         pen_apex: sanitize_render(&rec.pen_apex),
@@ -390,6 +398,7 @@ fn build_pen_status_view(
         gmk_epoch,
         members,
         pending_notices,
+        orphaned_share_slugs,
         self_revokes_since_gmk_rotation,
         staged_recovery_keys,
         warnings,
@@ -525,6 +534,24 @@ pub(crate) fn render_status_with_color(report: &StatusReport, use_color: bool) -
                 ));
             }
         }
+        if !pen.orphaned_share_slugs.is_empty() {
+            let prefix = format!("  {} ", super::style::warn("! Orphaned shares:", use_color));
+            let slugs = pen.orphaned_share_slugs.join(", ");
+            let body = format!(
+                "{slugs} (pinned host inactive; blocked from takeover until Owner reassigns):"
+            );
+            out.push_str(&format!(
+                "{}\n",
+                super::style::wrap_indented(&body, super::style::WRAP_WIDTH, &prefix, "    ")
+            ));
+            for slug in &pen.orphaned_share_slugs {
+                out.push_str(&format!(
+                    "    hogman share assign {slug} --device <host> --pen {}\n",
+                    pen.pen_slug
+                ));
+            }
+        }
+
         if !pen.staged_recovery_keys.is_empty() {
             for note in &pen.staged_recovery_keys {
                 let prefix = format!(

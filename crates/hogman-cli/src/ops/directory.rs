@@ -13,13 +13,15 @@ use hogman_dag::{
 };
 
 use crate::registry_client::RegistryClient;
-use crate::state::{ClientStore, KeychainStore};
+use crate::state::{ClientStore, KeychainStore, canonical_share_scope_key};
 
 use super::hostd_config::refresh_hostd_config_pen_slug_binding;
+use super::resolve::resolve_host_device_selector;
+use super::share_resolve::active_cert_grant_expiry_for_scope;
 use super::sync::{decrypt_latest_directory, sync_owner_log_or_local};
 use super::{
     collect_directory_relay_urls, load_owner_secret_key, load_verified_pen_gmk,
-    parse_and_validate_relays, resolve_pen,
+    parse_and_validate_relays, resolve_pen, unix_now_secs,
 };
 
 /// Result of signing and publishing an out-of-log [`SignedDirectorySnapshot`].
@@ -39,6 +41,30 @@ pub struct SetPenRelaysOutcome {
     pub group_id: GroupId,
     pub pen_slug: String,
     pub owner_signed_relay_urls: Vec<String>,
+    pub owner_epoch: u64,
+    pub gmk_epoch: u64,
+    pub dir_seq: u64,
+    pub registry_synced: bool,
+}
+
+/// Result of assigning (or reassigning) a share slug to an active server via an Owner-signed
+/// [`SignedDirectorySnapshot`].
+#[derive(Debug, Clone, Serialize)]
+pub struct AssignShareOutcome {
+    pub group_id: GroupId,
+    pub pen_slug: String,
+    pub share_key: String,
+    pub fqdn: String,
+    pub url: String,
+    pub share_slug: String,
+    pub display_name: String,
+    pub host_pubkey: Ed25519PublicKey,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_device_name: Option<String>,
+    pub was_orphaned: bool,
+    pub has_active_cert_grant: bool,
     pub owner_epoch: u64,
     pub gmk_epoch: u64,
     pub dir_seq: u64,
@@ -194,6 +220,9 @@ async fn publish_directory_with_state_inner(
     if state.is_frozen() {
         bail!("cannot publish directory while pen is frozen pending RotateOwner");
     }
+    if state.is_pending_delete() {
+        bail!("cannot publish directory while pen is pending deletion");
+    }
     if sk_owner.public_key() != state.pk_owner() {
         bail!("local sk_owner does not match active Layer-0 pk_owner");
     }
@@ -297,6 +326,7 @@ async fn publish_directory_with_state_inner(
         }
         updated_rec.directory = Some(snapshot);
         updated_rec.directory_seq = next_dir_seq;
+        updated_rec.reconcile_share_pins_with_state(state);
         Ok(())
     })?;
     if let Some(ref binding) = published_binding {
@@ -456,6 +486,155 @@ pub(crate) async fn load_or_hydrate_directory(
     })
 }
 
+/// Owner-only share assignment (`hogman share assign <slug> --device <selector>`):
+/// resolves `device_selector` strictly against verified active Layer-0 `is_host=true` devices,
+/// binds `share_slug -> host_pubkey` in the pen's Owner-signed [`SignedDirectorySnapshot`],
+/// and reconciles local `pinned_share_hosts` / `orphaned_share_slugs`.
+#[allow(clippy::too_many_arguments)]
+pub async fn assign_share(
+    store: &mut ClientStore,
+    keychain: &dyn KeychainStore,
+    pen_slug: &str,
+    share_slug: &str,
+    device_selector: &str,
+    display_name: Option<String>,
+    offline: bool,
+    allow_insecure_http: bool,
+) -> anyhow::Result<AssignShareOutcome> {
+    let rec = resolve_pen(store, pen_slug)?.clone();
+    let label = ShareLabel::new(share_slug, &rec.pen_slug)?;
+    let fqdn = label.to_fqdn(&rec.pen_apex)?;
+    if let Some(ref dn) = display_name {
+        validate_directory_display_str("display_name", dn)?;
+    }
+
+    let sk_owner = load_owner_secret_key(keychain, rec.group_id)?;
+    let (state, client_opt) =
+        sync_owner_log_or_local(store, &rec, &sk_owner, allow_insecure_http, offline).await?;
+    if state.is_frozen() {
+        bail!(
+            "cannot assign share while pen '{}' is frozen pending RotateOwner",
+            rec.pen_slug
+        );
+    }
+    if state.is_pending_delete() {
+        bail!(
+            "cannot assign share while pen '{}' is pending deletion",
+            rec.pen_slug
+        );
+    }
+    if sk_owner.public_key() != state.pk_owner() {
+        bail!(
+            "share assign is an Owner-only operation (local sk_owner does not match active pk_owner for pen '{}')",
+            rec.pen_slug
+        );
+    }
+
+    let hydrated =
+        load_or_hydrate_directory(store, keychain, &state, client_opt.as_ref(), &sk_owner).await?;
+    let mut dir = hydrated.snapshot;
+
+    let target = resolve_host_device_selector(&state, &dir, device_selector)?;
+    if !state.is_host_active(&target.device_pubkey) {
+        bail!(
+            "device {} is not an active host (is_host=true) in pen '{}'",
+            target.device_pubkey.to_hex(),
+            rec.pen_slug
+        );
+    }
+
+    let share_key = label.as_label();
+    let effective_display = match display_name {
+        Some(dn) => dn,
+        None => dir
+            .shares
+            .get(&share_key)
+            .map(|existing| existing.display_name.clone())
+            .filter(|dn| validate_directory_display_str("display_name", dn).is_ok())
+            .unwrap_or_else(|| share_slug.to_owned()),
+    };
+    validate_directory_display_str("display_name", &effective_display)?;
+
+    let scope_key = canonical_share_scope_key(share_slug);
+    let was_orphaned = store
+        .get_pen(&rec.group_id)
+        .is_some_and(|r| r.orphaned_share_slugs.contains(&scope_key));
+    let has_active_cert_grant =
+        active_cert_grant_expiry_for_scope(&state, &target.device_pubkey, unix_now_secs())
+            .is_some();
+
+    let published = upsert_directory_share_with_state(
+        store,
+        keychain,
+        &state,
+        client_opt.as_ref(),
+        &sk_owner,
+        &mut dir,
+        hydrated.dir_seq,
+        &share_key,
+        share_slug,
+        &effective_display,
+        target.device_pubkey,
+        None,
+    )
+    .await?;
+
+    Ok(AssignShareOutcome {
+        group_id: published.group_id,
+        pen_slug: published.pen_slug,
+        share_key,
+        url: format!("https://{fqdn}/"),
+        fqdn,
+        share_slug: share_slug.to_owned(),
+        display_name: effective_display,
+        host_pubkey: target.device_pubkey,
+        host_handle: target.handle,
+        host_device_name: target.device_name,
+        was_orphaned,
+        has_active_cert_grant,
+        owner_epoch: published.owner_epoch,
+        gmk_epoch: published.gmk_epoch,
+        dir_seq: published.dir_seq,
+        registry_synced: published.registry_synced,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upsert_directory_share_with_state(
+    store: &mut ClientStore,
+    keychain: &dyn KeychainStore,
+    state: &AuthorityState,
+    client_opt: Option<&RegistryClient>,
+    sk_owner: &Ed25519SecretKey,
+    dir: &mut DirectorySnapshot,
+    base_dir_seq: u64,
+    share_key: &str,
+    share_slug: &str,
+    display_name: &str,
+    host_pk: Ed25519PublicKey,
+    grant_id: Option<GrantId>,
+) -> anyhow::Result<PublishDirectoryOutcome> {
+    dir.shares.insert(
+        share_key.to_owned(),
+        ShareDefinition {
+            share_slug: share_slug.to_owned(),
+            display_name: display_name.to_owned(),
+            host_pubkey: host_pk,
+            grant_id,
+        },
+    );
+    publish_directory_with_state(
+        store,
+        keychain,
+        state,
+        client_opt,
+        sk_owner,
+        dir.clone(),
+        base_dir_seq,
+    )
+    .await
+}
+
 /// Adds or updates a share definition in `pen_slug`'s GMK-encrypted directory and publishes it.
 #[allow(clippy::too_many_arguments)]
 pub async fn add_share(
@@ -499,24 +678,19 @@ pub async fn add_share(
     let mut dir = hydrated.snapshot;
 
     let share_key = label.as_label();
-    dir.shares.insert(
-        share_key.clone(),
-        ShareDefinition {
-            share_slug: share_slug.to_owned(),
-            display_name: effective_display.clone(),
-            host_pubkey: host_pk,
-            grant_id,
-        },
-    );
-
-    let published = publish_directory_with_state(
+    let published = upsert_directory_share_with_state(
         store,
         keychain,
         &state,
         client_opt.as_ref(),
         &sk_owner,
-        dir,
+        &mut dir,
         hydrated.dir_seq,
+        &share_key,
+        share_slug,
+        &effective_display,
+        host_pk,
+        grant_id,
     )
     .await?;
 
@@ -728,4 +902,305 @@ pub fn list_shares(store: &ClientStore, pen_or_group_id: &str) -> anyhow::Result
         });
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use hogman_dag::{
+        AddDeviceOp, AuthorityState, DirectorySnapshot, Ed25519SecretKey, EntryHash,
+        GeneratedRecoveryBundle, GenesisOp, Gmk, HybridKemKeyPair, LogOp, MemberProfile,
+        PROTOCOL_VERSION, RevokeDeviceOp, SigAlg, UnsignedLogEntry, WrapAlg, compute_key_commit,
+        encrypt_directory, sign_device_pop, sign_genesis_freshness_attestation, wrap_gmk,
+    };
+
+    use crate::ops::resolve_host_device_selector;
+
+    #[test]
+    fn share_assign_device_resolution_handles_names_handles_prefixes_ambiguity_nonhosts_and_revoked()
+     {
+        let sk_owner = Ed25519SecretKey::generate().unwrap();
+        let (group_id, rb) = GeneratedRecoveryBundle::generate_for_genesis(
+            &sk_owner.public_key(),
+            WrapAlg::X25519MlKem768,
+        )
+        .unwrap();
+        let gmk = Gmk::generate().unwrap();
+        let now = crate::ops::unix_now_secs();
+
+        // Owner personal device (non-host)
+        let owner_dev = Ed25519SecretKey::generate().unwrap();
+        let owner_kem = HybridKemKeyPair::generate().unwrap();
+        let owner_ek = owner_kem.public_key().unwrap();
+
+        let genesis = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: 1,
+            prev_hash: EntryHash::ZERO,
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::Genesis(Box::new(GenesisOp {
+                pk_owner: sk_owner.public_key(),
+                owner_key_alg: SigAlg::Ed25519,
+                pk_recovery: rb.pk_recovery,
+                recovery_key_alg: SigAlg::Ed25519,
+                ek_recovery: rb.ek_recovery.clone(),
+                enc_dk_recovery: rb.enc_dk_recovery,
+                initial_device_pubkey: owner_dev.public_key(),
+                initial_device_key_alg: SigAlg::Ed25519,
+                initial_device_ek: owner_ek.clone(),
+                initial_device_pop: sign_device_pop(&owner_dev, &group_id, &owner_ek).unwrap(),
+                initial_device_is_host: false,
+                initial_device_wrap: wrap_gmk(
+                    &gmk,
+                    &owner_ek,
+                    &group_id,
+                    1,
+                    1,
+                    &owner_dev.public_key(),
+                )
+                .unwrap(),
+                recovery_wrap: wrap_gmk(&gmk, &rb.ek_recovery, &group_id, 1, 1, &rb.pk_recovery)
+                    .unwrap(),
+                key_commit: compute_key_commit(&group_id, 1, 1, &gmk),
+                directory: encrypt_directory(
+                    &gmk,
+                    &group_id,
+                    1,
+                    1,
+                    1,
+                    &sk_owner.public_key(),
+                    &DirectorySnapshot::default(),
+                )
+                .unwrap(),
+                min_sig_alg: SigAlg::Ed25519,
+                min_wrap_alg: WrapAlg::X25519MlKem768,
+                freshness_attestation: sign_genesis_freshness_attestation(
+                    &rb.sk_recovery,
+                    group_id,
+                    now - 60,
+                )
+                .unwrap(),
+                owner_ek_hash: None,
+            })),
+        }
+        .sign(&sk_owner)
+        .unwrap();
+        let mut state = AuthorityState::from_genesis(genesis).unwrap();
+
+        let mut add_dev = |is_host: bool| -> Ed25519SecretKey {
+            let sk = Ed25519SecretKey::generate().unwrap();
+            let kem = HybridKemKeyPair::generate().unwrap();
+            let ek = kem.public_key().unwrap();
+            let entry = UnsignedLogEntry {
+                protocol_version: PROTOCOL_VERSION,
+                group_id,
+                seq: state.head_seq() + 1,
+                prev_hash: state.head_hash(),
+                owner_epoch: 1,
+                recovery_epoch: 1,
+                author: sk_owner.public_key(),
+                co_signer: None,
+                sig_alg: SigAlg::Ed25519,
+                wrap_alg: Some(WrapAlg::X25519MlKem768),
+                op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                    device_pubkey: sk.public_key(),
+                    device_key_alg: SigAlg::Ed25519,
+                    device_ek: ek.clone(),
+                    device_pop: sign_device_pop(&sk, &group_id, &ek).unwrap(),
+                    is_host,
+                    device_wrap: wrap_gmk(&gmk, &ek, &group_id, 1, 1, &sk.public_key()).unwrap(),
+                })),
+            }
+            .sign(&sk_owner)
+            .unwrap();
+            state.apply_entry(entry, None).unwrap();
+            sk
+        };
+
+        // Alice: 1 active host (`alice-nas`) + 1 personal device (`alice-laptop`).
+        let alice_host = add_dev(true);
+        let alice_laptop = add_dev(false);
+        // Bob: 2 active hosts (`bob-box`, `shared-nas`) -> ambiguous handle!
+        let bob_host_1 = add_dev(true);
+        let bob_host_2 = add_dev(true);
+        // Carol: 1 active host ALSO named `shared-nas` -> ambiguous device name!
+        let carol_host = add_dev(true);
+        // Dave: 1 personal device only (non-host).
+        let dave_phone = add_dev(false);
+        // Revoked host (`old-nas`).
+        let revoked_host = add_dev(true);
+
+        let gmk2 = Gmk::generate().unwrap();
+        let revoke_entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: state.head_seq() + 1,
+            prev_hash: state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::RevokeDevice(Box::new(RevokeDeviceOp {
+                device_pubkey: revoked_host.public_key(),
+                additional_device_pubkeys: BTreeSet::new(),
+                gmk_epoch: 2,
+                key_commit: compute_key_commit(&group_id, 1, 2, &gmk2),
+                recovery_wrap: wrap_gmk(&gmk2, &rb.ek_recovery, &group_id, 1, 2, &rb.pk_recovery)
+                    .unwrap(),
+                directory: encrypt_directory(
+                    &gmk2,
+                    &group_id,
+                    1,
+                    2,
+                    state.head_seq() + 1,
+                    &sk_owner.public_key(),
+                    &DirectorySnapshot::default(),
+                )
+                .unwrap(),
+            })),
+        }
+        .sign(&sk_owner)
+        .unwrap();
+        state.apply_entry(revoke_entry, None).unwrap();
+
+        let mut dir = DirectorySnapshot {
+            pen_name: "Test Pen".to_owned(),
+            pen_slug: "testpen".to_owned(),
+            ..Default::default()
+        };
+        dir.members.insert(
+            owner_dev.public_key(),
+            MemberProfile {
+                handle: "owner".to_owned(),
+                device_name: "owner-mac".to_owned(),
+            },
+        );
+        dir.members.insert(
+            alice_host.public_key(),
+            MemberProfile {
+                handle: "alice".to_owned(),
+                device_name: "alice-nas".to_owned(),
+            },
+        );
+        dir.members.insert(
+            alice_laptop.public_key(),
+            MemberProfile {
+                handle: "alice".to_owned(),
+                device_name: "alice-laptop".to_owned(),
+            },
+        );
+        dir.members.insert(
+            bob_host_1.public_key(),
+            MemberProfile {
+                handle: "bob".to_owned(),
+                device_name: "bob-box".to_owned(),
+            },
+        );
+        dir.members.insert(
+            bob_host_2.public_key(),
+            MemberProfile {
+                handle: "bob".to_owned(),
+                device_name: "shared-nas".to_owned(),
+            },
+        );
+        dir.members.insert(
+            carol_host.public_key(),
+            MemberProfile {
+                handle: "carol".to_owned(),
+                device_name: "shared-nas".to_owned(),
+            },
+        );
+        dir.members.insert(
+            dave_phone.public_key(),
+            MemberProfile {
+                handle: "dave".to_owned(),
+                device_name: "dave-phone".to_owned(),
+            },
+        );
+        // Intentionally leave stale revoked entry in dir to confirm Layer-0 enforcement.
+        dir.members.insert(
+            revoked_host.public_key(),
+            MemberProfile {
+                handle: "retired".to_owned(),
+                device_name: "old-nas".to_owned(),
+            },
+        );
+
+        // 1. Exact device name (case-insensitive) -> succeeds.
+        let by_name = resolve_host_device_selector(&state, &dir, "ALICE-NAS").unwrap();
+        assert_eq!(by_name.device_pubkey, alice_host.public_key());
+
+        // 2. Unambiguous handle with 1 active host (+ 1 personal device) -> succeeds.
+        let by_handle = resolve_host_device_selector(&state, &dir, "alice").unwrap();
+        assert_eq!(by_handle.device_pubkey, alice_host.public_key());
+
+        // 3. Ambiguous handle with 2 active hosts -> rejected.
+        let err_ambig_handle = resolve_host_device_selector(&state, &dir, "bob").unwrap_err();
+        assert!(
+            err_ambig_handle.to_string().contains("ambiguous"),
+            "unexpected error: {err_ambig_handle}"
+        );
+
+        // 4. Ambiguous device name shared by 2 active hosts -> rejected.
+        let err_ambig_name = resolve_host_device_selector(&state, &dir, "shared-nas").unwrap_err();
+        assert!(
+            err_ambig_name.to_string().contains("ambiguous"),
+            "unexpected error: {err_ambig_name}"
+        );
+
+        // 5. Non-host rejected by device name, handle, short hex prefix, and full 64-hex pubkey.
+        for bad in [
+            "dave-phone".to_owned(),
+            "dave".to_owned(),
+            dave_phone.public_key().to_hex()[..12].to_owned(),
+            dave_phone.public_key().to_hex(),
+            "alice-laptop".to_owned(),
+        ] {
+            let err = resolve_host_device_selector(&state, &dir, &bad).unwrap_err();
+            assert!(
+                err.to_string().contains("is_host=true"),
+                "non-host '{bad}' must fail closed with clear is_host=true message: {err}"
+            );
+        }
+
+        // 6. Revoked host rejected by full 64-hex pubkey, short hex prefix, and stale dir name.
+        for bad in [
+            revoked_host.public_key().to_hex(),
+            revoked_host.public_key().to_hex()[..12].to_owned(),
+            "old-nas".to_owned(),
+        ] {
+            let err = resolve_host_device_selector(&state, &dir, &bad).unwrap_err();
+            assert!(
+                err.to_string().contains("revoked"),
+                "revoked host '{bad}' must fail closed with clear revoked message: {err}"
+            );
+        }
+
+        // 7. Short hex prefix & dash-separated fingerprint prefix -> resolves uniquely.
+        let bob_hex = bob_host_1.public_key().to_hex();
+        let by_prefix = resolve_host_device_selector(&state, &dir, &bob_hex[..12]).unwrap();
+        assert_eq!(by_prefix.device_pubkey, bob_host_1.public_key());
+
+        let fp_prefix = format!(
+            "{}-{}",
+            &bob_hex[0..4].to_ascii_uppercase(),
+            &bob_hex[4..8].to_ascii_uppercase()
+        );
+        let by_fp = resolve_host_device_selector(&state, &dir, &fp_prefix).unwrap();
+        assert_eq!(by_fp.device_pubkey, bob_host_1.public_key());
+
+        // 8. Full 64-hex pubkey -> resolves cleanly even when device_name is ambiguous.
+        let by_full =
+            resolve_host_device_selector(&state, &dir, &carol_host.public_key().to_hex()).unwrap();
+        assert_eq!(by_full.device_pubkey, carol_host.public_key());
+    }
 }

@@ -248,6 +248,7 @@ pub async fn kick_devices(
         updated_rec.directory_seq = 0;
         updated_rec.directory = Some(dir_snap);
         updated_rec.reset_host_shares_for_new_epoch();
+        updated_rec.reconcile_share_pins_with_state(&state);
         for pk in &revoked_for_clear {
             updated_rec.remove_auto_renew_for_host(pk);
         }

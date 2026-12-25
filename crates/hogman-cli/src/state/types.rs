@@ -502,6 +502,12 @@ pub struct PenClientRecord {
     /// to its pinned owning `host_pubkey`. Never silently transferred when a host drops a slug.
     #[serde(default)]
     pub pinned_share_hosts: BTreeMap<String, Ed25519PublicKey>,
+    /// Canonical share scope keys (`"<slug>"`) whose pinned host is no longer active in Layer-0
+    /// (revoked or demoted). Orphaned slugs remain unresolved and blocked from `SignedHostShares`
+    /// TOFU re-pinning until an Owner-signed `DirectorySnapshot.shares` assignment explicitly
+    /// binds them to an active host.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub orphaned_share_slugs: BTreeSet<String>,
     /// Local-only `0600` auto-renew grant list (`#4402`, `#4416`, `#4433`). Never populated
     /// from registry or Admin UI.
     #[serde(default)]
@@ -565,6 +571,10 @@ impl fmt::Debug for PenClientRecord {
             )
             .field("directory_seq", &self.directory_seq)
             .field("local_host_shares_seq", &self.local_host_shares_seq)
+            .field(
+                "orphaned_share_slugs_count",
+                &self.orphaned_share_slugs.len(),
+            )
             .field("auto_renew_grants_count", &self.auto_renew_grants.len())
             .field("pending_notices_count", &self.pending_notices.len())
             .field(
@@ -641,6 +651,7 @@ impl PenClientRecord {
             cached_host_shares: BTreeMap::new(),
             local_host_shares_seq: 0,
             pinned_share_hosts: BTreeMap::new(),
+            orphaned_share_slugs: BTreeSet::new(),
             auto_renew_grants: Vec::new(),
             auto_renew_audit: Vec::new(),
             pending_notices: Vec::new(),
@@ -700,6 +711,7 @@ impl PenClientRecord {
             cached_host_shares: BTreeMap::new(),
             local_host_shares_seq: 0,
             pinned_share_hosts: BTreeMap::new(),
+            orphaned_share_slugs: BTreeSet::new(),
             auto_renew_grants: Vec::new(),
             auto_renew_audit: Vec::new(),
             pending_notices: Vec::new(),
@@ -798,10 +810,61 @@ impl PenClientRecord {
     }
 
     /// Clears epoch-scoped host share pins, cached shares, and local publication seq on GMK/owner rotation.
+    ///
+    /// Intentionally preserves `pinned_share_hosts` and `orphaned_share_slugs` so pins for
+    /// still-active hosts survive GMK rotations; call [`Self::reconcile_share_pins_with_state`]
+    /// against verified Layer-0 state to move revoked/inactive host pins into
+    /// `orphaned_share_slugs`.
     pub fn reset_host_shares_for_new_epoch(&mut self) {
         self.host_shares_pins.clear();
         self.cached_host_shares.clear();
         self.local_host_shares_seq = 0;
+    }
+
+    /// Reconciles `pinned_share_hosts` and `orphaned_share_slugs` against verified Layer-0
+    /// `state` and any locally verified Owner-signed `DirectorySnapshot.shares`:
+    ///
+    /// - Step A: Moves every pin whose `host_pubkey` is no longer active in Layer-0
+    ///   (`!state.is_host_active`) out of `pinned_share_hosts` and into `orphaned_share_slugs`,
+    ///   preserving all pins pointing to still-active hosts (including across GMK rotations).
+    /// - Step B: Applies valid Owner-signed `DirectorySnapshot.shares` assignments. Entries
+    ///   targeting an active host update `pinned_share_hosts` and clear `orphaned_share_slugs`;
+    ///   entries whose host is no longer active remain unpinned and marked orphaned so no other
+    ///   host can hijack the slug via TOFU.
+    pub fn reconcile_share_pins_with_state(&mut self, state: &AuthorityState) {
+        let mut newly_orphaned = Vec::new();
+        self.pinned_share_hosts.retain(|scope_key, pinned_pk| {
+            if state.is_host_active(pinned_pk) {
+                true
+            } else {
+                newly_orphaned.push(scope_key.clone());
+                false
+            }
+        });
+        for scope_key in newly_orphaned {
+            self.orphaned_share_slugs.insert(scope_key);
+        }
+
+        if let Some(ref dir) = self.directory {
+            for (share_key, def) in &dir.shares {
+                let Ok(label) = hogman_dag::names::ShareLabel::new(&def.share_slug, &self.pen_slug)
+                else {
+                    continue;
+                };
+                if share_key.as_str() != label.as_label().as_str() {
+                    continue;
+                }
+                let scope_key = canonical_share_scope_key(&def.share_slug);
+                if state.is_host_active(&def.host_pubkey) {
+                    self.pinned_share_hosts
+                        .insert(scope_key.clone(), def.host_pubkey);
+                    self.orphaned_share_slugs.remove(&scope_key);
+                } else {
+                    self.pinned_share_hosts.remove(&scope_key);
+                    self.orphaned_share_slugs.insert(scope_key);
+                }
+            }
+        }
     }
 
     /// Upserts a local `0600` auto-renew grant record, replacing any prior grant for the same

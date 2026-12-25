@@ -16,13 +16,14 @@ use hogman_dag::names::ShareLabel;
 use crate::config::resolve_effective_pen_arg;
 use crate::ops::{
     InitHostdConfigRequest, PenTarget, PublishHostShareRequest, PublishShareTarget,
-    ShareCertStatus, add_share, compute_retry_wait_minutes, default_acme_ns1_for_init_config,
-    default_cert_status_path, default_shares_file_path, init_hostd_config, list_effective_shares,
-    list_shares, load_cert_status_file_optional, parse_pen_target, poll_share_cert_status,
-    publish_host_share, remove_host_share, remove_share, resolve_pen, unix_now_secs,
+    ShareCertStatus, add_share, assign_share, compute_retry_wait_minutes,
+    default_acme_ns1_for_init_config, default_cert_status_path, default_shares_file_path,
+    init_hostd_config, list_effective_shares, list_shares, load_cert_status_file_optional,
+    parse_pen_target, poll_share_cert_status, publish_host_share, remove_host_share, remove_share,
+    resolve_pen, unix_now_secs,
 };
 use crate::pac::{PacPenEntry, generate_static_pac};
-use crate::state::{ClientStore, LocalFileKeychain};
+use crate::state::{ClientStore, LocalFileKeychain, canonical_share_scope_key};
 
 use super::args::{CliGameProto, ShareArgs};
 use super::terminal::sanitize_cli_display;
@@ -191,7 +192,7 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
 
     let Some(name) = args.name else {
         bail!(
-            "usage: `hogman share <name> <target> [--pen <pen>]` or `hogman share <list|url|pac|add|remove>`"
+            "usage: `hogman share <name> <target> [--pen <pen>]` or `hogman share <list|assign>`"
         );
     };
     let Some(raw_target) = args.target else {
@@ -563,6 +564,86 @@ async fn run_share_subcommand(ctx: &CliContext, action: ShareCommand) -> anyhow:
             }
             Ok(())
         }
+        ShareCommand::Assign {
+            slug,
+            device,
+            pen,
+            display_name,
+            offline,
+        } => {
+            let mut store = ClientStore::open(ctx.state_dir.clone())?;
+            let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+            let resolved = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
+            note_implicit_pen(ctx, &resolved);
+            let out = assign_share(
+                &mut store,
+                &keychain,
+                &resolved.pen,
+                &slug,
+                &device,
+                display_name,
+                offline,
+                ctx.allow_insecure_http,
+            )
+            .await?;
+
+            if ctx.json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                let target_desc = match (&out.host_device_name, &out.host_handle) {
+                    (Some(dn), Some(h)) => format!(
+                        "'{}' ({}) [{}]",
+                        sanitize_cli_display(dn),
+                        sanitize_cli_display(h),
+                        super::style::short_hex_fingerprint(&out.host_pubkey.to_hex())
+                    ),
+                    (Some(dn), None) => format!(
+                        "'{}' [{}]",
+                        sanitize_cli_display(dn),
+                        super::style::short_hex_fingerprint(&out.host_pubkey.to_hex())
+                    ),
+                    _ => format!(
+                        "[{}]",
+                        super::style::short_hex_fingerprint(&out.host_pubkey.to_hex())
+                    ),
+                };
+                let orphan_note = if out.was_orphaned {
+                    " (cleared orphaned pin)"
+                } else {
+                    ""
+                };
+                if ctx.verbose {
+                    println!(
+                        "Assigned share '{}' ({}) to {target_desc} (host_pubkey={}, owner_epoch={}, gmk_epoch={}, dir_seq={}, registry_synced={}){orphan_note}.",
+                        sanitize_cli_display(&out.share_key),
+                        sanitize_cli_display(&out.url),
+                        out.host_pubkey.to_hex(),
+                        out.owner_epoch,
+                        out.gmk_epoch,
+                        out.dir_seq,
+                        out.registry_synced,
+                    );
+                } else {
+                    let offline_note = if out.registry_synced {
+                        ""
+                    } else {
+                        " (offline)"
+                    };
+                    println!(
+                        "Assigned share '{}' ({}) to {target_desc}{orphan_note}{offline_note}.",
+                        sanitize_cli_display(&out.share_key),
+                        sanitize_cli_display(&out.url),
+                    );
+                }
+                if !out.has_active_cert_grant {
+                    eprintln!(
+                        "note: assigned server does not currently hold an active CertGrant; clients will route once a grant is active (`hogman issue-grant --pen {}`).",
+                        sanitize_cli_display(&out.pen_slug)
+                    );
+                }
+            }
+            Ok(())
+        }
         ShareCommand::List { pen } => run_share_list(ctx, pen),
     }
 }
@@ -614,9 +695,24 @@ fn run_share_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Result<()> {
         );
     }
 
+    let auth_state = store
+        .load_pen_authority_log_readonly(&rec.group_id)
+        .ok()
+        .flatten();
+    let mut orphaned_slugs = rec.orphaned_share_slugs.clone();
+
     // Also include Owner-signed directory catalog entries whose CertGrant is not yet active
-    // so `hogman share list` never hides configured catalog shares.
+    // so `hogman share list` never hides configured catalog shares. Exclude entries whose
+    // host is no longer active or whose slug is orphaned so they appear clearly as orphaned.
     for s in list_shares(&store, &rec.pen_slug)? {
+        let scope_key = canonical_share_scope_key(&s.share_slug);
+        let host_inactive = auth_state
+            .as_ref()
+            .is_some_and(|st| !st.is_host_active(&s.host_pubkey));
+        if orphaned_slugs.contains(&scope_key) || host_inactive {
+            orphaned_slugs.insert(scope_key);
+            continue;
+        }
         by_fqdn.entry(s.fqdn.clone()).or_insert(ShareListItem {
             share_key: s.share_key,
             share_slug: s.share_slug,
@@ -632,6 +728,7 @@ fn run_share_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Result<()> {
     }
 
     let items: Vec<ShareListItem> = by_fqdn.into_values().collect();
+    let orphaned_list: Vec<String> = orphaned_slugs.into_iter().collect();
 
     if ctx.json {
         let rows: Vec<serde_json::Value> = items
@@ -662,15 +759,40 @@ fn run_share_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Result<()> {
                 })
             })
             .collect();
+        let orphaned_rows: Vec<serde_json::Value> = orphaned_list
+            .iter()
+            .map(|slug| {
+                let share_key = ShareLabel::new(slug, &rec.pen_slug)
+                    .map(|l| l.as_label().to_owned())
+                    .unwrap_or_else(|_| slug.clone());
+                let fqdn = ShareLabel::new(slug, &rec.pen_slug)
+                    .and_then(|l| l.to_fqdn(&rec.pen_apex))
+                    .ok();
+                serde_json::json!({
+                    "share_key": share_key,
+                    "share_slug": slug,
+                    "fqdn": fqdn,
+                    "status": "orphaned",
+                    "remediation": format!(
+                        "hogman share assign {} --device <host> --pen {}",
+                        slug, rec.pen_slug
+                    ),
+                })
+            })
+            .collect();
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "pen": rec.pen_slug,
                 "shares": rows,
+                "orphaned_shares": orphaned_rows,
             }))?
         );
-    } else if items.is_empty() {
-        println!("No shares configured in pen '{}'.", rec.pen_slug);
+    } else if items.is_empty() && orphaned_list.is_empty() {
+        println!(
+            "No shares configured in pen '{}'.",
+            sanitize_cli_display(&rec.pen_slug)
+        );
     } else {
         for r in &items {
             let cert_status = cert_file.as_ref().and_then(|f| f.shares.get(&r.fqdn));
@@ -688,8 +810,31 @@ fn run_share_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Result<()> {
                 )
             );
         }
+        for slug in &orphaned_list {
+            println!(
+                "{}",
+                format_orphaned_share_line(slug, &rec.pen_slug, &rec.pen_apex)
+            );
+        }
     }
     Ok(())
+}
+
+pub(crate) fn format_orphaned_share_line(slug: &str, pen_slug: &str, pen_apex: &str) -> String {
+    let share_key = ShareLabel::new(slug, pen_slug)
+        .map(|l| l.as_label().to_owned())
+        .unwrap_or_else(|_| slug.to_owned());
+    let url_col = ShareLabel::new(slug, pen_slug)
+        .and_then(|l| l.to_fqdn(pen_apex))
+        .map(|fqdn| format!("https://{fqdn}/"))
+        .unwrap_or_else(|_| slug.to_owned());
+    format!(
+        "{}  {}  [orphaned: pinned host inactive]  (Owner: `hogman share assign {} --device <host> --pen {}`)",
+        sanitize_cli_display(&share_key),
+        sanitize_cli_display(&url_col),
+        sanitize_cli_display(slug),
+        sanitize_cli_display(pen_slug),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

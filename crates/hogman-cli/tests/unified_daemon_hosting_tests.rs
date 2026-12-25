@@ -2833,14 +2833,43 @@ async fn e2e_b1_daemon_refuses_to_activate_endpoints_when_legacy_hostd_pid_file_
     cfg.allow_relay_disabled = true;
     cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
 
-    // Case 1: Live hand-started process PID in hostd.pid (NO .lock file) -> DaemonRuntime::start
-    // MUST refuse before migrating ACME or activating ANY endpoints!
+    // Case 0: World/group-readable 0644 hostd.pid -> DaemonRuntime::start MUST fail closed
+    // before migrating ACME or activating ANY endpoints!
     let mut child = std::process::Command::new("/bin/sleep")
         .arg("30")
         .spawn()
         .expect("spawn /bin/sleep");
     let child_pid = child.id();
     std::fs::write(&pid_path, format!("{child_pid}\n")).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&pid_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    let mode_err = match DaemonRuntime::start(cfg.clone()).await {
+        Ok(_) => panic!("DaemonRuntime::start must refuse unsafe 0644 legacy hostd.pid"),
+        Err(err) => err,
+    };
+    assert!(
+        mode_err.to_string().contains("unsafe permissions")
+            && mode_err.to_string().contains("0644"),
+        "expected unsafe permissions refusal for 0644 hostd.pid, got: {mode_err:#}"
+    );
+    assert!(
+        legacy_acme.join("sentinel.txt").is_file(),
+        "ACME directory must NOT be migrated on unsafe-mode hostd.pid refusal"
+    );
+    assert!(
+        hostd_json.is_file() && hostd_key.is_file(),
+        "legacy hostd.json and hostd.key must remain untouched on unsafe-mode refusal"
+    );
+
+    // Case 1: 0600 live hand-started process PID in hostd.pid (NO .lock file) ->
+    // DaemonRuntime::start MUST refuse before migrating ACME or activating ANY endpoints!
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&pid_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
 
     let err = match DaemonRuntime::start(cfg.clone()).await {
         Ok(_) => {

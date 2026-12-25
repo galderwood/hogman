@@ -308,14 +308,14 @@ fi
 if [ "\${1:-}" = "service" ]; then
   action="\${2:-}"
   if [ -n "\${CUTOVER_EXPECT_ABSENT_BIN:-}" ] && [ -e "\$CUTOVER_EXPECT_ABSENT_BIN" ]; then
-    printf 'ORDER_VIOLATION:stale_hostd_bin_still_present_during_service_%s\n' "\$action" >> "\$CUTOVER_EVENT_LOG"
+    [ -n "\${CUTOVER_EVENT_LOG:-}" ] && printf 'ORDER_VIOLATION:stale_hostd_bin_still_present_during_service_%s\n' "\$action" >> "\$CUTOVER_EVENT_LOG"
     exit 91
   fi
   if [ -n "\${CUTOVER_EXPECT_ABSENT_UNIT:-}" ] && [ -e "\$CUTOVER_EXPECT_ABSENT_UNIT" ]; then
-    printf 'ORDER_VIOLATION:legacy_unit_still_present_during_service_%s\n' "\$action" >> "\$CUTOVER_EVENT_LOG"
+    [ -n "\${CUTOVER_EVENT_LOG:-}" ] && printf 'ORDER_VIOLATION:legacy_unit_still_present_during_service_%s\n' "\$action" >> "\$CUTOVER_EVENT_LOG"
     exit 92
   fi
-  printf 'STEP3_SERVICE_%s\n' "\$action" >> "\$CUTOVER_EVENT_LOG"
+  [ -n "\${CUTOVER_EVENT_LOG:-}" ] && printf 'STEP3_SERVICE_%s\n' "\$action" >> "\$CUTOVER_EVENT_LOG"
   exit 0
 fi
 printf 'unexpected args: %s\n' "\$*" >&2
@@ -403,6 +403,33 @@ sign_domain "$TMPDIR_ROOT/promo-priv.pem" "hogman-client-promote-v2" \
 build_case_tree "bad-binsha" "v0.2.0" "100" "1"
 printf '#!/bin/sh\necho tampered\n' > "$WWW/bad-binsha/releases/download/v0.2.0/$CLI_ASSET"
 
+# Case: low-speed stalled binary download on attempt 1, full speed on attempt 2 (Test 14).
+build_case_tree "stall-once" "v0.2.0" "100" "1"
+python3 -IB - "$WWW/stall-once/releases/download/v0.2.0/$CLI_ASSET" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+# Pad fake shell script with comments (~256 KiB) so attempt 1 trickles long enough to trip speed limit.
+body = p.read_text(encoding="utf-8")
+pad = ("#" + "x" * 1022 + "\n") * 256
+p.write_text(body + pad, encoding="utf-8")
+p.chmod(0o755)
+PY
+STALL_CLI_SHA="$(sha256_hex "$WWW/stall-once/releases/download/v0.2.0/$CLI_ASSET")"
+{
+  printf '# hogman-release-version: 0.2.0\n'
+  printf '# hogman-release-serial: 100\n'
+  printf '%s  %s\n' "$STALL_CLI_SHA" "$CLI_ASSET"
+} > "$WWW/stall-once/releases/download/v0.2.0/hogman-SHA256SUMS"
+sign_domain "$TMPDIR_ROOT/rel-priv.pem" "hogman-client-release-v2" \
+  "$WWW/stall-once/releases/download/v0.2.0/hogman-SHA256SUMS" \
+  "$WWW/stall-once/releases/download/v0.2.0/hogman-SHA256SUMS.sig"
+STALL_SUMS_SHA="$(sha256_hex "$WWW/stall-once/releases/download/v0.2.0/hogman-SHA256SUMS")"
+printf 'hogman-client-promote-v2\nversion=v0.2.0\nserial=100\nsha256sums_sha256=%s\ndecision_ref=D-90\nstaging_signoff_ref=#4064\ncutover_decision_ref=D-99\n' \
+  "$STALL_SUMS_SHA" > "$WWW/stall-once/releases/download/v0.2.0/hogman-PROMOTION"
+sign_domain "$TMPDIR_ROOT/promo-priv.pem" "hogman-client-promote-v2" \
+  "$WWW/stall-once/releases/download/v0.2.0/hogman-PROMOTION" \
+  "$WWW/stall-once/releases/download/v0.2.0/hogman-PROMOTION.sig"
+
 # Start local HTTPS server with deterministic FIFO readiness signaling (zero sleep loops).
 READY_FIFO="$TMPDIR_ROOT/server.ready"
 mkfifo "$READY_FIFO"
@@ -413,11 +440,15 @@ import http.server
 import pathlib
 import ssl
 import sys
+import threading
+import time
 
 root = pathlib.Path(sys.argv[1]).resolve()
 cert = sys.argv[2]
 key = sys.argv[3]
 ready_fifo = sys.argv[4]
+stall_lock = threading.Lock()
+stall_counts = {}
 
 class Handler(http.server.SimpleHTTPRequestHandler):
     def log_message(self, fmt, *args):
@@ -438,6 +469,38 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
+        # Simulate a stalled ~256 B/s GitHub CDN stream on attempt 1 of stall-once binary,
+        # then full speed on attempt 2+.
+        if (
+            len(parts) == 5
+            and parts[0] == "stall-once"
+            and parts[1] == "releases"
+            and parts[2] == "download"
+            and parts[4].startswith("hogman-")
+            and not parts[4].startswith("hogman-SHA256SUMS")
+            and not parts[4].startswith("hogman-PROMOTION")
+        ):
+            with stall_lock:
+                n = stall_counts.get(self.path, 0) + 1
+                stall_counts[self.path] = n
+            if n == 1:
+                fpath = (root / self.path.lstrip("/")).resolve()
+                data = fpath.read_bytes()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                off = 0
+                try:
+                    while off < len(data):
+                        chunk = data[off : off + 64]
+                        self.wfile.write(chunk)
+                        self.wfile.flush()
+                        off += len(chunk)
+                        time.sleep(0.25)
+                except OSError:
+                    pass
+                return
         super().do_GET()
 
 handler_cls = functools.partial(Handler, directory=str(root))
@@ -461,10 +524,12 @@ IFS=' ' read -r ready_tag PORT < "$READY_FIFO"
 make_patched_installer() {
   local case_name="$1"
   local out_path="$2"
+  local fast_speed_time="${3:-}"
   python3 -IB - "$INSTALL_SH" "$out_path" \
     "https://127.0.0.1:${PORT}/${case_name}/releases" \
     "$TMPDIR_ROOT/rel-pub.pem" \
-    "$TMPDIR_ROOT/promo-pub.pem" <<'PY'
+    "$TMPDIR_ROOT/promo-pub.pem" \
+    "$fast_speed_time" <<'PY'
 import pathlib, re, sys
 
 src = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")
@@ -472,6 +537,7 @@ dst = pathlib.Path(sys.argv[2])
 base_url = sys.argv[3]
 rel_pub = pathlib.Path(sys.argv[4]).read_text(encoding="ascii").strip()
 promo_pub = pathlib.Path(sys.argv[5]).read_text(encoding="ascii").strip()
+fast_speed_time = sys.argv[6]
 
 src, n0 = re.subn(
     r"HOGMAN_RELEASES_BASE_URL='https://github\.com/galderwood/hogman/releases'",
@@ -496,6 +562,16 @@ src, n2 = re.subn(
 )
 assert n2 == 1, f"expected 1 promotion pubkey replacement, got {n2}"
 
+# Keep bootout poll fast in unit tests while still exercising bounded retries (3 x 0.05s).
+src, n3 = re.subn(r"BOOTOUT_WAIT_ATTEMPTS=25", "BOOTOUT_WAIT_ATTEMPTS=3", src)
+assert n3 == 1, f"expected 1 BOOTOUT_WAIT_ATTEMPTS replacement, got {n3}"
+src, n4 = re.subn(r"BOOTOUT_WAIT_INTERVAL=0\.2", "BOOTOUT_WAIT_INTERVAL=0.05", src)
+assert n4 == 1, f"expected 1 BOOTOUT_WAIT_INTERVAL replacement, got {n4}"
+
+if fast_speed_time:
+    src, n5 = re.subn(r"DOWNLOAD_SPEED_TIME=10", f"DOWNLOAD_SPEED_TIME={fast_speed_time}", src)
+    assert n5 == 1, f"expected 1 DOWNLOAD_SPEED_TIME replacement, got {n5}"
+
 dst.write_text(src, encoding="utf-8")
 dst.chmod(0o755)
 PY
@@ -503,6 +579,7 @@ PY
 
 GOOD_INST="$TMPDIR_ROOT/install-good.sh"
 CUTOVER_INST="$TMPDIR_ROOT/install-cutover.sh"
+STALL_INST="$TMPDIR_ROOT/install-stall.sh"
 BAD_RELSIG_INST="$TMPDIR_ROOT/install-bad-relsig.sh"
 RELKEY_PROMO_INST="$TMPDIR_ROOT/install-relkey-promo.sh"
 BAD_PROMOSHA_INST="$TMPDIR_ROOT/install-bad-promosha.sh"
@@ -510,6 +587,7 @@ BAD_BINSHA_INST="$TMPDIR_ROOT/install-bad-binsha.sh"
 
 make_patched_installer "good" "$GOOD_INST"
 make_patched_installer "cutover" "$CUTOVER_INST"
+make_patched_installer "stall-once" "$STALL_INST" "1"
 make_patched_installer "bad-relsig" "$BAD_RELSIG_INST"
 make_patched_installer "relkey-promo" "$RELKEY_PROMO_INST"
 make_patched_installer "bad-promosha" "$BAD_PROMOSHA_INST"
@@ -1033,5 +1111,92 @@ PATH="$S13B:$PATH" HOME="$H13B" sh "$LINUX_NOBUS_INST" --bin-dir "$B13B" --no-pa
 [ ! -e "$B13B/hogman-hostd" ] || fail "Test 13b: stale hogman-hostd binary should be removed"
 [ "$("$B13B/hogman" --version)" = "hogman 0.2.0" ] || fail "Test 13b: new hogman binary not installed"
 pass "Test 13: Linux no-user-bus installer checks pgrep before removing legacy unit (fail-closed when live, cleans up when stopped)"
+
+# Test 14: Low-speed stalled download (~256 B/s on attempt 1) aborts cleanly and retries on a
+# fresh connection (attempt 2 succeeds with verified SHA-256).
+H14="$TMPDIR_ROOT/home14"
+B14="$TMPDIR_ROOT/stall-bin"
+mkdir -p "$H14"
+stall_err="$(PATH="$SAFE_PATH" HOME="$H14" sh "$STALL_INST" --bin-dir "$B14" --no-path 2>&1 >/dev/null)" \
+  || fail "Test 14: installer failed to recover from stalled download on attempt 1: $stall_err"
+printf '%s\n' "$stall_err" | grep -Fq "download stalled or interrupted (attempt 1/3); retrying with a fresh connection..." \
+  || fail "Test 14: expected retry notice on stderr, got: $stall_err"
+[ -x "$B14/hogman" ] || fail "Test 14: hogman binary not installed after retry"
+[ "$("$B14/hogman" --version)" = "hogman 0.2.0" ] || fail "Test 14: hogman --version mismatch after retry"
+pass "Test 14: low-speed stalled download aborts and retries on a fresh connection with SHA-256 verification"
+
+# Test 15: macOS async launchctl bootout drain wait + retried-install daemon startup recovery (#5491/#5493).
+if [ "$OS_NAME" = "darwin" ]; then
+  # 15a: launchctl print reports running for 2 post-bootout polls, then exits 113 on poll 3 -> succeeds!
+  H15A="$TMPDIR_ROOT/home15a"
+  B15A="$TMPDIR_ROOT/async-drain-bin"
+  S15A="$TMPDIR_ROOT/async-drain-stubs"
+  CNT15A="$TMPDIR_ROOT/t15a-polls"
+  LOG15A="$TMPDIR_ROOT/t15a-order.log"
+  mkdir -p "$H15A/Library/LaunchAgents" "$B15A" "$S15A"
+  printf '0\n' > "$CNT15A"
+  : > "$LOG15A"
+  UNIT15A="$H15A/Library/LaunchAgents/network.hogman.hostd.plist"
+  printf '<plist/>\n' > "$UNIT15A"
+  make_fake_bin "$B15A/hogman" "hogman 0.1.9"
+  make_fake_bin "$B15A/hogman-hostd" "hogman-hostd 0.1.9"
+  cat > "$S15A/launchctl" <<EOF
+#!/bin/sh
+sub="\${1:-}"
+target="\${2:-}"
+case "\$sub" in
+  print)
+    case "\$target" in
+      */network.hogman.hostd)
+        c="\$(cat "$CNT15A")"
+        if [ "\$c" -lt 3 ]; then
+          printf '%s\n' "\$((c + 1))" > "$CNT15A"
+          printf 'state = running\npid = 4242\n'
+          exit 0
+        fi
+        echo "Could not find service" >&2
+        exit 113
+        ;;
+    esac
+    exit 113
+    ;;
+  bootout)
+    # Simulate async launchd return: bootout succeeds immediately while hostd takes 2 polls to exit.
+    printf 'STEP1_ASYNC_BOOTOUT\n' >> "$LOG15A"
+    exit 0
+    ;;
+esac
+exit 0
+EOF
+  chmod 0755 "$S15A/launchctl"
+  PATH="$S15A:$PATH" HOME="$H15A" \
+    CUTOVER_EVENT_LOG="$LOG15A" \
+    CUTOVER_EXPECT_ABSENT_BIN="$B15A/hogman-hostd" \
+    CUTOVER_EXPECT_ABSENT_UNIT="$UNIT15A" \
+    sh "$CUTOVER_INST" --bin-dir "$B15A" --no-path >/dev/null \
+    || fail "Test 15a: installer must wait for async launchctl bootout drain instead of failing prematurely"
+  [ ! -e "$UNIT15A" ] || fail "Test 15a: legacy plist not removed after async drain"
+  [ ! -e "$B15A/hogman-hostd" ] || fail "Test 15a: stale hogman-hostd not removed after async drain"
+  grep -Fxq "STEP3_SERVICE_install" "$LOG15A" \
+    || fail "Test 15a: unified daemon was not started after async bootout drain: $(cat "$LOG15A")"
+
+  # 15b: Retried install where legacy plist existed (hostd already stopped) still starts unified daemon!
+  H15B="$TMPDIR_ROOT/home15b"
+  B15B="$TMPDIR_ROOT/retry-install-bin"
+  LOG15B="$TMPDIR_ROOT/t15b-order.log"
+  mkdir -p "$H15B/Library/LaunchAgents" "$B15B"
+  : > "$LOG15B"
+  UNIT15B="$H15B/Library/LaunchAgents/network.hogman.hostd.plist"
+  printf '<plist/>\n' > "$UNIT15B"
+  PATH="$NOOP_SVC_BIN:$PATH" HOME="$H15B" \
+    CUTOVER_EVENT_LOG="$LOG15B" \
+    CUTOVER_EXPECT_ABSENT_UNIT="$UNIT15B" \
+    sh "$CUTOVER_INST" --bin-dir "$B15B" --no-path >/dev/null \
+    || fail "Test 15b: retried install with stopped legacy plist failed"
+  [ ! -e "$UNIT15B" ] || fail "Test 15b: legacy plist not removed on retried install"
+  grep -Fxq "STEP3_SERVICE_install" "$LOG15B" \
+    || fail "Test 15b: retried install must start unified daemon when legacy plist existed: $(cat "$LOG15B")"
+  pass "Test 15: macOS async launchctl bootout drain wait and retried-install daemon startup verified"
+fi
 
 printf '\nALL INSTALLER TESTS PASSED.\n'

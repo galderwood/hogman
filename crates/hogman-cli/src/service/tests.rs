@@ -38,6 +38,7 @@ fn create_test_binary(dir: &Path, name: &str, mode: u32) -> PathBuf {
 struct MockRunner {
     calls: Mutex<Vec<(String, Vec<String>)>>,
     responses: Mutex<VecDeque<io::Result<CmdOutput>>>,
+    bootout_poll: (Duration, Duration),
 }
 
 impl MockRunner {
@@ -45,7 +46,13 @@ impl MockRunner {
         Self {
             calls: Mutex::new(Vec::new()),
             responses: Mutex::new(outputs.into()),
+            bootout_poll: (Duration::ZERO, Duration::ZERO),
         }
+    }
+
+    fn with_bootout_poll(mut self, max_wait: Duration, interval: Duration) -> Self {
+        self.bootout_poll = (max_wait, interval);
+        self
     }
 
     fn ok(stdout: &str) -> io::Result<CmdOutput> {
@@ -82,6 +89,10 @@ impl CommandRunner for MockRunner {
             .unwrap()
             .pop_front()
             .unwrap_or_else(|| Self::ok(""))
+    }
+
+    fn bootout_poll_budget(&self) -> (Duration, Duration) {
+        self.bootout_poll
     }
 }
 
@@ -1643,6 +1654,100 @@ fn remove_stale_sibling_hostd_binary_removes_regular_file_and_refuses_symlinks()
         );
         assert_eq!(std::fs::read(&decoy).unwrap(), b"keep-me");
     }
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn launchd_retire_waits_for_async_bootout_drain_and_fails_closed_on_timeout() {
+    let tmp = make_temp_dir("launchd-bootout-drain");
+
+    // Case 1: `launchctl bootout` returns asynchronously while the job is still draining;
+    // post-bootout polls #1 and #2 still report `running`, poll #3 reports `113 Could not find
+    // service` -> `retire_legacy_user_hostd` waits cleanly and succeeds!
+    let agents_dir_ok = tmp.join("LaunchAgents-ok");
+    std::fs::create_dir_all(&agents_dir_ok).unwrap();
+    let legacy_plist_ok = agents_dir_ok.join("network.hogman.hostd.plist");
+    std::fs::write(&legacy_plist_ok, b"<plist>legacy-hostd</plist>").unwrap();
+
+    let env_ok = ServiceEnv {
+        platform: ServicePlatform::Launchd,
+        home_dir: Some(tmp.clone()),
+        xdg_config_home: None,
+        xdg_runtime_dir: None,
+        state_dir: tmp.join("state-ok"),
+        service_dir_override: Some(agents_dir_ok),
+        uid: Some(501),
+    };
+    let drain_runner = MockRunner::with_outputs(vec![
+        // status(Daemon) -> not loaded
+        MockRunner::err(113, "Could not find service"),
+        // status(Hostd) -> running
+        MockRunner::ok("state = running\npid = 7777\n"),
+        // uninstall(Hostd) -> bootout ok
+        MockRunner::ok(""),
+        // Post-bootout drain poll #1 -> still draining
+        MockRunner::ok("state = running\npid = 7777\n"),
+        // Post-bootout drain poll #2 -> still draining
+        MockRunner::ok("state = running\npid = 7777\n"),
+        // Post-bootout drain poll #3 -> gone!
+        MockRunner::err(113, "Could not find service"),
+    ])
+    .with_bootout_poll(Duration::from_millis(500), Duration::from_millis(5));
+
+    let ret = retire_legacy_user_hostd(&env_ok, &drain_runner)
+        .expect("async launchctl bootout drain must succeed within bounded wait");
+    assert!(ret.retired);
+    assert!(ret.hostd_was_running);
+    assert!(!legacy_plist_ok.exists());
+    let print_calls = drain_runner
+        .recorded_calls()
+        .into_iter()
+        .filter(|(_, args)| args.first().map(String::as_str) == Some("print"))
+        .count();
+    assert_eq!(
+        print_calls, 5,
+        "expected 2 initial status prints + 3 post-bootout drain polls"
+    );
+
+    // Case 2: Process genuinely stuck past the bounded bootout wait -> fails closed!
+    let agents_dir_stuck = tmp.join("LaunchAgents-stuck");
+    std::fs::create_dir_all(&agents_dir_stuck).unwrap();
+    std::fs::write(
+        agents_dir_stuck.join("network.hogman.hostd.plist"),
+        b"<plist>legacy-hostd</plist>",
+    )
+    .unwrap();
+
+    let env_stuck = ServiceEnv {
+        platform: ServicePlatform::Launchd,
+        home_dir: Some(tmp.clone()),
+        xdg_config_home: None,
+        xdg_runtime_dir: None,
+        state_dir: tmp.join("state-stuck"),
+        service_dir_override: Some(agents_dir_stuck),
+        uid: Some(501),
+    };
+    let mut stuck_outputs = vec![
+        // status(Daemon) -> not loaded
+        MockRunner::err(113, "Could not find service"),
+        // status(Hostd) -> running
+        MockRunner::ok("state = running\npid = 7777\n"),
+        // uninstall(Hostd) -> bootout ok
+        MockRunner::ok(""),
+    ];
+    for _ in 0..32 {
+        stuck_outputs.push(MockRunner::ok("state = running\npid = 7777\n"));
+    }
+    let stuck_runner = MockRunner::with_outputs(stuck_outputs)
+        .with_bootout_poll(Duration::from_millis(35), Duration::from_millis(10));
+
+    let err = retire_legacy_user_hostd(&env_stuck, &stuck_runner)
+        .expect_err("stuck launchd legacy hostd past bootout wait must fail closed");
+    assert!(
+        err.to_string().contains("still running") && err.to_string().contains("7777"),
+        "unexpected stuck-bootout error: {err:#}"
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

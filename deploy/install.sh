@@ -39,6 +39,11 @@ MAX_MANIFEST_BYTES=262144
 MAX_PROMOTION_BYTES=16384
 MAX_SIG_BYTES=16384
 MAX_BINARY_BYTES=134217728
+DOWNLOAD_MAX_ATTEMPTS=3
+DOWNLOAD_SPEED_LIMIT=65536
+DOWNLOAD_SPEED_TIME=10
+BOOTOUT_WAIT_ATTEMPTS=25
+BOOTOUT_WAIT_INTERVAL=0.2
 
 say() { printf '%s\n' "$*"; }
 die() { printf '\nERROR: %s\n' "$*" >&2; exit 1; }
@@ -230,24 +235,53 @@ curl_fetch_bounded() {
   _cf_max="$3"
   _cf_timeout="$4"
   _cf_progress="${5:-0}"
-  rm -f "$_cf_dest"
-  if [ "$_cf_progress" = "1" ] && [ -t 2 ] && [ "${TERM:-}" != "dumb" ]; then
-    curl -fL --progress-bar \
-      --tlsv1.2 --proto '=https' --proto-redir '=https' \
-      --max-redirs 5 --connect-timeout 15 --max-time "$_cf_timeout" \
-      --max-filesize "$_cf_max" \
-      "$_cf_url" -o "$_cf_dest" || return 1
-  else
-    curl -fsSL \
-      --tlsv1.2 --proto '=https' --proto-redir '=https' \
-      --max-redirs 5 --connect-timeout 15 --max-time "$_cf_timeout" \
-      --max-filesize "$_cf_max" \
-      "$_cf_url" -o "$_cf_dest" || return 1
-  fi
-  [ -f "$_cf_dest" ] || return 1
-  _cf_sz="$(file_size_bytes "$_cf_dest")"
-  [ -n "$_cf_sz" ] && [ "$_cf_sz" -gt 0 ] && [ "$_cf_sz" -le "$_cf_max" ] || return 2
-  return 0
+  _cf_attempt=1
+  while [ "$_cf_attempt" -le "$DOWNLOAD_MAX_ATTEMPTS" ]; do
+    rm -f "$_cf_dest"
+    _cf_rc=0
+    if [ "$_cf_progress" = "1" ] && [ -t 2 ] && [ "${TERM:-}" != "dumb" ]; then
+      _cf_http="$(curl -fL --progress-bar \
+        --tlsv1.2 --proto '=https' --proto-redir '=https' \
+        --max-redirs 5 --connect-timeout 15 --max-time "$_cf_timeout" \
+        --speed-limit "$DOWNLOAD_SPEED_LIMIT" --speed-time "$DOWNLOAD_SPEED_TIME" \
+        --max-filesize "$_cf_max" \
+        -w '%{http_code}' \
+        "$_cf_url" -o "$_cf_dest")" || _cf_rc=$?
+    else
+      _cf_http="$(curl -fsSL \
+        --tlsv1.2 --proto '=https' --proto-redir '=https' \
+        --max-redirs 5 --connect-timeout 15 --max-time "$_cf_timeout" \
+        --speed-limit "$DOWNLOAD_SPEED_LIMIT" --speed-time "$DOWNLOAD_SPEED_TIME" \
+        --max-filesize "$_cf_max" \
+        -w '%{http_code}' \
+        "$_cf_url" -o "$_cf_dest")" || _cf_rc=$?
+    fi
+    if [ "$_cf_rc" -eq 0 ]; then
+      [ -f "$_cf_dest" ] || return 1
+      _cf_sz="$(file_size_bytes "$_cf_dest")"
+      [ -n "$_cf_sz" ] && [ "$_cf_sz" -gt 0 ] && [ "$_cf_sz" -le "$_cf_max" ] || return 2
+      return 0
+    fi
+    rm -f "$_cf_dest"
+    # Never retry oversize responses (exit 63) or non-transient HTTP 4xx errors.
+    if [ "$_cf_rc" -eq 63 ]; then
+      return 1
+    fi
+    if [ "$_cf_rc" -eq 22 ]; then
+      case "${_cf_http:-}" in
+        408|429|5[0-9][0-9]) ;;
+        *) return 1 ;;
+      esac
+    fi
+    if [ "$_cf_attempt" -ge "$DOWNLOAD_MAX_ATTEMPTS" ]; then
+      return 1
+    fi
+    printf '  download stalled or interrupted (attempt %s/%s); retrying with a fresh connection...\n' \
+      "$_cf_attempt" "$DOWNLOAD_MAX_ATTEMPTS" >&2
+    sleep "$_cf_attempt"
+    _cf_attempt=$((_cf_attempt + 1))
+  done
+  return 1
 }
 
 decode_base64_stdin() {
@@ -630,6 +664,7 @@ launchctl_output_is_running() {
 }
 
 legacy_hostd_was_running=0
+legacy_hostd_unit_existed=0
 daemon_was_installed=0
 daemon_was_running=0
 
@@ -668,6 +703,7 @@ retire_legacy_user_hostd() {
     if [ -n "$_hostd_plist" ] && [ ! -L "$_la_dir" ]; then
       if [ -e "$_hostd_plist" ] || [ -L "$_hostd_plist" ]; then
         _hostd_plist_present=1
+        legacy_hostd_unit_existed=1
       fi
     fi
     if [ -n "$_launchctl_cmd" ]; then
@@ -696,11 +732,26 @@ retire_legacy_user_hostd() {
             "$_launchctl_cmd" bootout "gui/${_cur_uid}" "$_hostd_plist" >/dev/null 2>&1 || true
           fi
         fi
-        # Fail closed if legacy per-user hostd is still running after bootout.
-        if _post_out="$("$_launchctl_cmd" print "gui/${_cur_uid}/network.hogman.hostd" 2>/dev/null)"; then
-          if launchctl_output_is_running "$_post_out"; then
-            die "legacy per-user LaunchAgent network.hogman.hostd is still running after launchctl bootout; stop it manually before re-running the installer"
+        # Wait up to 5s (25 x 200ms) for launchd's async SIGTERM drain before failing closed.
+        _still_running=0
+        _bw_i=0
+        while [ "$_bw_i" -le "$BOOTOUT_WAIT_ATTEMPTS" ]; do
+          _still_running=0
+          if _post_out="$("$_launchctl_cmd" print "gui/${_cur_uid}/network.hogman.hostd" 2>/dev/null)"; then
+            if launchctl_output_is_running "$_post_out"; then
+              _still_running=1
+            fi
           fi
+          if [ "$_still_running" = "0" ]; then
+            break
+          fi
+          if [ "$_bw_i" -lt "$BOOTOUT_WAIT_ATTEMPTS" ]; then
+            sleep "$BOOTOUT_WAIT_INTERVAL" 2>/dev/null || sleep 1
+          fi
+          _bw_i=$((_bw_i + 1))
+        done
+        if [ "$_still_running" = "1" ]; then
+          die "legacy per-user LaunchAgent network.hogman.hostd is still running after launchctl bootout; stop it manually before re-running the installer"
         fi
       elif [ "$legacy_hostd_was_running" = "1" ]; then
         die "launchctl is unavailable; cannot confirm legacy network.hogman.hostd stopped"
@@ -766,9 +817,11 @@ retire_legacy_user_hostd() {
     if [ -n "$_sd_dir" ] && [ ! -L "$_sd_dir" ]; then
       if [ -e "$_hostd_unit" ] || [ -L "$_hostd_unit" ]; then
         _hostd_files_present=1
+        legacy_hostd_unit_existed=1
       fi
       if [ ! -L "$_wants_dir" ] && { [ -e "$_hostd_wants" ] || [ -L "$_hostd_wants" ]; }; then
         _hostd_files_present=1
+        legacy_hostd_unit_existed=1
       fi
     fi
     if [ "$_sd_bus" = "1" ]; then
@@ -902,7 +955,7 @@ atomic_install_binary "$_tmp/$cli_asset"
 cli_ver_out="$("$bin_dir/hogman" --version)" || die "installed $bin_dir/hogman failed --version check"
 say "Installed: $bin_dir/hogman ($cli_ver_out)"
 
-if [ "$legacy_hostd_was_running" = "1" ] || [ "$daemon_was_running" = "1" ]; then
+if [ "$legacy_hostd_was_running" = "1" ] || [ "$legacy_hostd_unit_existed" = "1" ] || [ "$daemon_was_running" = "1" ] || [ "$daemon_was_installed" = "1" ]; then
   if env_is_truthy "${HOGMAN_NO_SERVICE:-}"; then
     say "Skipped starting unified hogman daemon service (HOGMAN_NO_SERVICE is set)."
   else

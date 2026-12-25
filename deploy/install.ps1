@@ -51,6 +51,9 @@ $MaxManifestBytes = 262144
 $MaxPromotionBytes = 16384
 $MaxSigBytes = 16384
 $MaxBinaryBytes = 134217728
+$DownloadMaxAttempts = 3
+$DownloadSpeedLimit = 65536
+$DownloadSpeedTime = 10
 
 function Say([string]$Message) {
     [Console]::Out.WriteLine($Message)
@@ -521,65 +524,102 @@ function Invoke-PinnedCurlDownload([string]$CurlExe, [string]$Url, [string]$Dest
         Die "refusing non-HTTPS or credentialed download URL"
     }
     $expectedHost = $origUri.Host.ToLowerInvariant()
-    $baseArgs = @("--tlsv1.2", "--connect-timeout", "15", "--max-time", "$TimeoutSec", "--max-filesize", "$MaxBytes", "--proto", "=https")
+    $baseArgs = @(
+        "--tlsv1.2",
+        "--connect-timeout", "15",
+        "--max-time", "$TimeoutSec",
+        "--speed-limit", "$DownloadSpeedLimit",
+        "--speed-time", "$DownloadSpeedTime",
+        "--max-filesize", "$MaxBytes",
+        "--proto", "=https"
+    )
     if ($ShowProgress) {
         $modeArgs = @("-f", "--progress-bar")
     } else {
         $modeArgs = @("-fsS")
     }
 
-    $curUrl = $Url
-    for ($hop = 0; $hop -le 5; $hop++) {
-        if (Test-Path -LiteralPath $DestPath) {
-            Remove-Item -LiteralPath $DestPath -Force -ErrorAction SilentlyContinue
-        }
-        $curlArgs = $modeArgs + $baseArgs + @("-w", '%{http_code}\n%{redirect_url}', "-o", $DestPath, $curUrl)
-        $metaLines = @(& $CurlExe @curlArgs)
-        if ($LASTEXITCODE -ne 0) {
+    for ($attempt = 1; $attempt -le $DownloadMaxAttempts; $attempt++) {
+        $curUrl = $Url
+        $retryable = $false
+        for ($hop = 0; $hop -le 5; $hop++) {
+            if (Test-Path -LiteralPath $DestPath) {
+                Remove-Item -LiteralPath $DestPath -Force -ErrorAction SilentlyContinue
+            }
+            $curlArgs = $modeArgs + $baseArgs + @("-w", '%{http_code}\n%{redirect_url}', "-o", $DestPath, $curUrl)
+            $global:LASTEXITCODE = 0
+            $metaLines = @(& $CurlExe @curlArgs)
+            $exitCode = $LASTEXITCODE
+            $statusCode = 0
+            if ($metaLines.Count -ge 1) {
+                [void][int]::TryParse(($metaLines[0] + "").Trim(), [ref]$statusCode)
+            }
+            if ($exitCode -ne 0) {
+                if (Test-Path -LiteralPath $DestPath) {
+                    Remove-Item -LiteralPath $DestPath -Force -ErrorAction SilentlyContinue
+                }
+                if ($exitCode -eq 63) {
+                    return $false
+                }
+                if ($exitCode -eq 22) {
+                    if ($statusCode -eq 408 -or $statusCode -eq 429 -or ($statusCode -ge 500 -and $statusCode -le 599)) {
+                        $retryable = $true
+                    } else {
+                        return $false
+                    }
+                } else {
+                    $retryable = $true
+                }
+                break
+            }
+            $redirUrl = if ($metaLines.Count -ge 2) { ($metaLines[1] + "").TrimEnd("`r", "`n") } else { "" }
+            if ($statusCode -in @(301, 302, 303, 307, 308)) {
+                if ($hop -ge 5) {
+                    Die "too many redirects while downloading from $expectedHost"
+                }
+                if ([string]::IsNullOrWhiteSpace($redirUrl) -or ($redirUrl -match '[\s\x00-\x1f]')) {
+                    Die "invalid redirect URL while downloading from $expectedHost"
+                }
+                $nextUri = $null
+                if (-not [System.Uri]::TryCreate($redirUrl, [System.UriKind]::Absolute, [ref]$nextUri)) {
+                    Die "invalid redirect URL while downloading from $expectedHost"
+                }
+                if ($nextUri.Scheme -ne "https" -or -not [string]::IsNullOrEmpty($nextUri.UserInfo)) {
+                    Die "refusing non-HTTPS or credentialed redirect target"
+                }
+                if (-not (Test-AllowedRedirectHost -ExpectedHost $expectedHost -GotHost $nextUri.Host)) {
+                    Die "refusing redirect to untrusted host $($nextUri.Host)"
+                }
+                if ($origUri.IsDefaultPort) {
+                    if (-not $nextUri.IsDefaultPort) {
+                        Die "refusing redirect to non-default port $($nextUri.Port) on $($nextUri.Host)"
+                    }
+                } elseif ($nextUri.Port -ne $origUri.Port) {
+                    Die "refusing redirect to unexpected port $($nextUri.Port) on $($nextUri.Host)"
+                }
+                $curUrl = $nextUri.OriginalString
+                continue
+            }
+            if ($statusCode -eq 200) {
+                if (-not (Test-Path -LiteralPath $DestPath)) { return $false }
+                $fi = Get-Item -LiteralPath $DestPath -ErrorAction Stop
+                if ($fi.Length -le 0 -or $fi.Length -gt $MaxBytes) {
+                    Remove-Item -LiteralPath $DestPath -Force -ErrorAction SilentlyContinue
+                    return $false
+                }
+                return $true
+            }
+            if ($statusCode -eq 408 -or $statusCode -eq 429 -or ($statusCode -ge 500 -and $statusCode -le 599)) {
+                $retryable = $true
+                break
+            }
             return $false
         }
-        $statusCode = 0
-        if ($metaLines.Count -ge 1) {
-            [void][int]::TryParse(($metaLines[0] + "").Trim(), [ref]$statusCode)
+        if (-not $retryable -or $attempt -ge $DownloadMaxAttempts) {
+            return $false
         }
-        $redirUrl = if ($metaLines.Count -ge 2) { ($metaLines[1] + "").TrimEnd("`r", "`n") } else { "" }
-        if ($statusCode -in @(301, 302, 303, 307, 308)) {
-            if ($hop -ge 5) {
-                Die "too many redirects while downloading from $expectedHost"
-            }
-            if ([string]::IsNullOrWhiteSpace($redirUrl) -or ($redirUrl -match '[\s\x00-\x1f]')) {
-                Die "invalid redirect URL while downloading from $expectedHost"
-            }
-            $nextUri = $null
-            if (-not [System.Uri]::TryCreate($redirUrl, [System.UriKind]::Absolute, [ref]$nextUri)) {
-                Die "invalid redirect URL while downloading from $expectedHost"
-            }
-            if ($nextUri.Scheme -ne "https" -or -not [string]::IsNullOrEmpty($nextUri.UserInfo)) {
-                Die "refusing non-HTTPS or credentialed redirect target"
-            }
-            if (-not (Test-AllowedRedirectHost -ExpectedHost $expectedHost -GotHost $nextUri.Host)) {
-                Die "refusing redirect to untrusted host $($nextUri.Host)"
-            }
-            if ($origUri.IsDefaultPort) {
-                if (-not $nextUri.IsDefaultPort) {
-                    Die "refusing redirect to non-default port $($nextUri.Port) on $($nextUri.Host)"
-                }
-            } elseif ($nextUri.Port -ne $origUri.Port) {
-                Die "refusing redirect to unexpected port $($nextUri.Port) on $($nextUri.Host)"
-            }
-            $curUrl = $nextUri.OriginalString
-            continue
-        }
-        if ($statusCode -eq 200) {
-            if (-not (Test-Path -LiteralPath $DestPath)) { return $false }
-            $fi = Get-Item -LiteralPath $DestPath -ErrorAction Stop
-            if ($fi.Length -le 0 -or $fi.Length -gt $MaxBytes) {
-                Remove-Item -LiteralPath $DestPath -Force -ErrorAction SilentlyContinue
-                return $false
-            }
-            return $true
-        }
-        return $false
+        [Console]::Error.WriteLine("  download stalled or interrupted (attempt $attempt/$DownloadMaxAttempts); retrying with a fresh connection...")
+        Start-Sleep -Seconds $attempt
     }
     return $false
 }

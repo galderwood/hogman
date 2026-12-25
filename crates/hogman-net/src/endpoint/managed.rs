@@ -299,6 +299,12 @@ impl ManagedPenEndpoint {
         &self.endpoint
     }
 
+    /// Returns the actual local IP sockets synchronously bound by the underlying `iroh::Endpoint`
+    /// (including OS-assigned ephemeral IPv4/IPv6 wildcard ports before `net_report` completes).
+    pub fn bound_sockets(&self) -> Vec<SocketAddr> {
+        self.endpoint.bound_sockets()
+    }
+
     /// Returns `true` if the revocation monitor confirmed revocation and closed this endpoint.
     pub fn is_revoked(&self) -> bool {
         self.revoked.load(Ordering::Acquire)

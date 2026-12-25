@@ -1691,3 +1691,1085 @@ async fn e2e_s1_s2_s3_s7_sealed_hogman_hostd_subprocess_isolation() {
         }
     }
 }
+
+// ============================================================================
+// 7. Adversarial Red-Team Regression Tests (P1-1, P1-2, P1-3, P2-2, P2-3, P2-4)
+// ============================================================================
+
+#[tokio::test]
+async fn e2e_p1_1_empty_bind_addrs_bound_sockets_immediately_forbidden_ipv4_and_ipv6() {
+    use std::net::Ipv6Addr;
+
+    let tmp = TempDirGuard::new("p1-1-bound-sockets");
+    let state_dir = tmp.path().join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    let init = run_hogman_json(
+        &state_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "init",
+            "--pen",
+            "bindpen",
+            "--apex",
+            TEST_APEX,
+            "--handle",
+            "alice",
+            "--device-name",
+            "box1",
+            "--offline",
+            "--no-service",
+            "--no-browser-setup",
+        ],
+    )
+    .await;
+    let gid = GroupId::from_hex(init["group_id"].as_str().unwrap()).unwrap();
+
+    // Start DaemonRuntime with EMPTY bind_addrs (default OS wildcard IPv4 + IPv6 bind).
+    let mut cfg = DaemonConfig::new(state_dir.clone());
+    cfg.allow_insecure_http = true;
+    cfg.allow_relay_disabled = true;
+    cfg.bind_addrs = Vec::new();
+    let daemon = DaemonRuntime::start(cfg)
+        .await
+        .expect("daemon start with default empty bind_addrs");
+
+    let bound_sockets = daemon
+        .pen_bound_sockets(&gid)
+        .await
+        .expect("active pen bound_sockets");
+    assert!(
+        !bound_sockets.is_empty(),
+        "endpoint.bound_sockets() must report actual OS-bound sockets synchronously"
+    );
+
+    let forbidden = daemon.dial_guard().snapshot_forbidden_ports();
+    for addr in &bound_sockets {
+        let port = addr.port();
+        assert_ne!(port, 0, "OS-bound socket port must be non-zero");
+        assert!(
+            forbidden.contains(&port),
+            "bound socket {addr} port {port} must be immediately present in DialGuard forbidden ports: {forbidden:?}"
+        );
+        // Must be blocked on BOTH IPv4 loopback and IPv6 loopback!
+        let v4_err = daemon.dial_guard().validate_dial_addrs(
+            "127.0.0.1",
+            vec![SocketAddr::from((Ipv4Addr::LOCALHOST, port))],
+            &UpstreamPolicy::default(),
+            Some(port),
+        );
+        assert!(
+            matches!(v4_err, Err(HostdError::Ssrf(_))),
+            "bound socket port {port} must be blocked on 127.0.0.1, got {v4_err:?}"
+        );
+        let v6_err = daemon.dial_guard().validate_dial_addrs(
+            "::1",
+            vec![SocketAddr::from((Ipv6Addr::LOCALHOST, port))],
+            &UpstreamPolicy::default(),
+            Some(port),
+        );
+        assert!(
+            matches!(v6_err, Err(HostdError::Ssrf(_))),
+            "bound socket port {port} must be blocked on [::1], got {v6_err:?}"
+        );
+    }
+
+    daemon.shutdown().await;
+
+    // Also verify standalone HostdServer::start with empty bind_addrs registers all bound_sockets().
+    let mut store = ClientStore::open(state_dir.clone()).unwrap();
+    let rec = store.get_pen(&gid).unwrap().clone();
+    let state = store.load_pen_authority_log(&gid).unwrap().unwrap();
+    let kc = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
+    let seed = hogman_cli::ops::load_or_init_master_seed(&kc).unwrap();
+    let sk = hogman_dag::derive_pen_transport_key(&seed, &gid);
+
+    let standalone_cfg = HostdConfig {
+        group_id: gid,
+        pen_apex: TEST_APEX.to_owned(),
+        host_secret_key_hex: hex::encode(sk.as_bytes()),
+        host_secret_key_file: None,
+        pinned_genesis_hash: Some(rec.genesis_hash),
+        pinned_pk_owner: Some(rec.genesis_pk_owner),
+        min_owner_epoch: rec.min_owner_epoch.max(1),
+        allowed_relay_urls: Vec::new(),
+        allow_relay_disabled: true,
+        allow_insecure_http: true,
+        bind_addrs: Vec::new(),
+        authority_log_path: None,
+        acme_storage_dir: None,
+        acme: None,
+        pen_slug_binding: None,
+        admission_voucher: None,
+        registry_watch: None,
+        ca_bundle: CaBundleConfig::default(),
+        sealed_sidecar: false,
+        upstream_policy: UpstreamPolicy::default(),
+        shares: Vec::new(),
+        config_path: None,
+        shares_file: None,
+        pid_file: None,
+        cert_status_file: None,
+        max_streams_per_peer: 16,
+        max_requests_per_share: 16,
+        tls_handshake_timeout_ms: 5_000,
+        http_header_timeout_ms: 5_000,
+    };
+    let hostd = HostdServer::start(standalone_cfg, state, ShareCertResolver::new())
+        .await
+        .expect("standalone HostdServer::start with empty bind_addrs");
+    let hostd_bound = hostd.endpoint().bound_sockets();
+    assert!(!hostd_bound.is_empty());
+    let hostd_forbidden = hostd.dial_guard().snapshot_forbidden_ports();
+    let policy_forbidden = hostd.forbidden_self_ports();
+    for addr in &hostd_bound {
+        let port = addr.port();
+        assert!(hostd_forbidden.contains(&port));
+        assert!(policy_forbidden.contains(&port));
+        assert!(matches!(
+            hostd.dial_guard().validate_dial_addrs(
+                "::1",
+                vec![SocketAddr::from((Ipv6Addr::LOCALHOST, port))],
+                &UpstreamPolicy::default(),
+                Some(port),
+            ),
+            Err(HostdError::Ssrf(_))
+        ));
+    }
+    hostd.endpoint().shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_p1_2_self_dial_drop_guard_cancels_hung_backend_and_releases_permits() {
+    use hogman_cli::blind_proxy::{IrohPenTunnelDialer, PenTunnelDialer, ShareHostResolver};
+    use hogman_dag::names::ShareLabel;
+    use hogman_net::transport::PeerEndpointAddr;
+    use tokio::sync::Notify;
+
+    let tmp = TempDirGuard::new("p1-2-drop-guard");
+    let state_dir = tmp.path().join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    let init = run_hogman_json(
+        &state_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "init",
+            "--pen",
+            "hungpen",
+            "--apex",
+            TEST_APEX,
+            "--handle",
+            "alice",
+            "--device-name",
+            "box1",
+            "--offline",
+            "--no-service",
+            "--no-browser-setup",
+        ],
+    )
+    .await;
+    let gid = GroupId::from_hex(init["group_id"].as_str().unwrap()).unwrap();
+
+    // Spawn a local HTTP backend where `/hang` holds the response open indefinitely
+    // and `/fast` responds immediately with 200 OK.
+    let hang_reached = Arc::new(Notify::new());
+    let hang_release = Arc::new(Notify::new());
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let backend_addr = listener.local_addr().unwrap();
+    let backend_cancel = CancellationToken::new();
+    {
+        let hang_reached = Arc::clone(&hang_reached);
+        let hang_release = Arc::clone(&hang_release);
+        let cancel = backend_cancel.clone();
+        tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => break,
+                    res = listener.accept() => res,
+                };
+                let Ok((tcp, _)) = accepted else { break };
+                let hang_reached = Arc::clone(&hang_reached);
+                let hang_release = Arc::clone(&hang_release);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let hang_reached = Arc::clone(&hang_reached);
+                        let hang_release = Arc::clone(&hang_release);
+                        async move {
+                            if req.uri().path() == "/hang" {
+                                hang_reached.notify_one();
+                                hang_release.notified().await;
+                            }
+                            Ok::<_, std::convert::Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(bytes::Bytes::from_static(b"fast-ok")))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(tcp), svc)
+                        .await;
+                });
+            }
+        });
+    }
+
+    let mut store = ClientStore::open(state_dir.clone()).unwrap();
+    let rec = store.get_pen(&gid).unwrap().clone();
+    let state = store.load_pen_authority_log(&gid).unwrap().unwrap();
+    let kc = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
+    let seed = hogman_cli::ops::load_or_init_master_seed(&kc).unwrap();
+    let sk = hogman_dag::derive_pen_transport_key(&seed, &gid);
+
+    let mut ep_cfg = PenEndpointConfig::new(*gid.as_bytes(), *sk.as_bytes(), Vec::new());
+    ep_cfg.allow_relay_disabled = true;
+    ep_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+    let endpoint = ManagedPenEndpoint::bind(ep_cfg).await.unwrap();
+
+    let fqdn = format!("slow--hungpen.{TEST_APEX}");
+    let cert_key = rcgen::generate_simple_self_signed(vec![fqdn.clone()]).unwrap();
+    let cert_der = cert_key.cert.der().clone();
+    let certified = hogman_acme::build_certified_key(
+        &cert_key.cert.pem(),
+        &cert_key.signing_key.serialize_pem(),
+    )
+    .unwrap();
+    let cert_resolver = ShareCertResolver::new();
+    cert_resolver.insert_cert(&fqdn, certified);
+
+    // Configure strict caps: max_streams_per_peer = 1, max_requests_per_share = 1!
+    // Any leaked permit would immediately self-DoS the next request!
+    let mut opts = EmbeddedHostdOptions::new(Arc::clone(&endpoint));
+    opts.host_secret_key = Some(hogman_dag::Ed25519SecretKey::from_bytes(*sk.as_bytes()));
+    let hostd_cfg = HostdConfig {
+        group_id: gid,
+        pen_apex: TEST_APEX.to_owned(),
+        host_secret_key_hex: String::new(),
+        host_secret_key_file: None,
+        pinned_genesis_hash: Some(rec.genesis_hash),
+        pinned_pk_owner: Some(rec.genesis_pk_owner),
+        min_owner_epoch: rec.min_owner_epoch.max(1),
+        allowed_relay_urls: Vec::new(),
+        allow_relay_disabled: true,
+        allow_insecure_http: true,
+        bind_addrs: vec!["127.0.0.1:0".parse().unwrap()],
+        authority_log_path: None,
+        acme_storage_dir: None,
+        acme: None,
+        pen_slug_binding: None,
+        admission_voucher: None,
+        registry_watch: None,
+        ca_bundle: CaBundleConfig::default(),
+        sealed_sidecar: false,
+        upstream_policy: UpstreamPolicy::default(),
+        shares: Vec::new(),
+        config_path: None,
+        shares_file: None,
+        pid_file: None,
+        cert_status_file: None,
+        max_streams_per_peer: 1,
+        max_requests_per_share: 1,
+        tls_handshake_timeout_ms: 5_000,
+        http_header_timeout_ms: 5_000,
+    };
+    let hostd = HostdServer::start_embedded(hostd_cfg, state, cert_resolver, opts)
+        .await
+        .expect("start_embedded");
+    hostd
+        .set_shares_from_configs(vec![ShareConfig {
+            fqdn: fqdn.clone(),
+            scope: ShareScope::RootPen,
+            target: UpstreamTarget::Http {
+                url: url::Url::parse(&format!("http://{backend_addr}")).unwrap(),
+                upstream_host: None,
+            },
+            identity_headers: IdentityHeaderConfig::default(),
+            set_cookie_guard: SetCookieGuardMode::Strip,
+        }])
+        .unwrap();
+
+    #[derive(Debug)]
+    struct StaticSelfResolver(PeerEndpointAddr);
+    impl ShareHostResolver for StaticSelfResolver {
+        fn resolve_host(&self, _label: &ShareLabel) -> Option<PeerEndpointAddr> {
+            Some(self.0.clone())
+        }
+    }
+
+    let host_cancel = CancellationToken::new();
+    let captured_tokens = Arc::new(std::sync::Mutex::new(Vec::<CancellationToken>::new()));
+    let opener_tokens = Arc::clone(&captured_tokens);
+    let opener_hostd = Arc::clone(&hostd);
+    let opener_cancel = host_cancel.clone();
+    let dialer = IrohPenTunnelDialer::new(
+        Arc::clone(&endpoint),
+        Arc::new(StaticSelfResolver(endpoint.local_addr())),
+    )
+    .with_self_dial_opener(Arc::new(move |server_stream| {
+        let child = opener_cancel.child_token();
+        opener_tokens.lock().unwrap().push(child.clone());
+        drop(opener_hostd.handle_self_dial_web_stream(server_stream, child.clone()));
+        Ok(child)
+    }));
+
+    let label = ShareLabel::parse_fqdn(&fqdn, TEST_APEX).unwrap();
+    let build_tls_connector = |cert: CertificateDer<'static>| {
+        let mut roots = RootCertStore::empty();
+        roots.add(cert).unwrap();
+        let mut tls_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        TlsConnector::from(Arc::new(tls_cfg))
+    };
+
+    // 1. Open self-dial stream to `/hang`, wait until backend holds response open, then drop
+    //    the client stream -> `stream_cancel` MUST fire immediately and release BOTH share
+    //    and per-peer permits!
+    {
+        let client_stream = dialer
+            .dial_share(label.clone(), fqdn.clone())
+            .await
+            .expect("dial self-dial stream");
+        let tls = build_tls_connector(cert_der.clone())
+            .connect(ServerName::try_from(fqdn.clone()).unwrap(), client_stream)
+            .await
+            .expect("TLS connect over self-dial");
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+            .await
+            .expect("h1 handshake");
+        let conn_task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let req = Request::builder()
+            .version(Version::HTTP_11)
+            .uri("/hang")
+            .header(header::HOST, &fqdn)
+            .body(Empty::<bytes::Bytes>::new())
+            .unwrap();
+        let in_flight = tokio::spawn(async move { sender.send_request(req).await });
+
+        tokio::time::timeout(Duration::from_secs(3), hang_reached.notified())
+            .await
+            .expect("hung backend must receive request");
+        assert_eq!(
+            hostd.http_proxy().tracked_peer_semaphore_count(),
+            1,
+            "peer permit must be held while request is in-flight"
+        );
+
+        let token_1 = captured_tokens.lock().unwrap()[0].clone();
+        assert!(
+            !token_1.is_cancelled(),
+            "stream_cancel must not fire while stream is still open"
+        );
+
+        // Drop the client connection (aborts conn_task which drops SelfDialClientStream).
+        in_flight.abort();
+        conn_task.abort();
+        let _ = conn_task.await;
+        let _ = in_flight.await;
+
+        assert!(
+            token_1.is_cancelled(),
+            "dropping SelfDialClientStream MUST cancel stream_cancel immediately"
+        );
+    }
+
+    // Both per-peer and per-share permits must be released promptly!
+    let permits_released = wait_until(Duration::from_secs(2), || async {
+        hostd.http_proxy().tracked_peer_semaphore_count() == 0
+    })
+    .await;
+    assert!(
+        permits_released,
+        "per-peer stream permit must be released promptly after SelfDialClientStream drop"
+    );
+
+    // 2. With max_streams_per_peer = 1 and max_requests_per_share = 1, a fresh self-dial
+    //    request to `/fast` MUST succeed with 200 OK (zero leaked share or peer permits!).
+    {
+        let client_stream = dialer
+            .dial_share(label.clone(), fqdn.clone())
+            .await
+            .expect("second self-dial stream must succeed");
+        let tls = build_tls_connector(cert_der)
+            .connect(ServerName::try_from(fqdn.clone()).unwrap(), client_stream)
+            .await
+            .expect("second TLS handshake");
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+            .await
+            .expect("second h1 handshake");
+        let conn_task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let req = Request::builder()
+            .version(Version::HTTP_11)
+            .uri("/fast")
+            .header(header::HOST, &fqdn)
+            .body(Empty::<bytes::Bytes>::new())
+            .unwrap();
+        let resp = tokio::time::timeout(Duration::from_secs(3), sender.send_request(req))
+            .await
+            .expect("second request must not time out")
+            .expect("second request must succeed");
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "second request must get 200 OK (not 503 share busy or 403 peer cap)"
+        );
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body.as_ref(), b"fast-ok");
+        conn_task.abort();
+    }
+
+    // 3. Also verify that if `preamble.write_to` fails immediately (server drops stream),
+    //    `SelfDialClientStream` drop-guard STILL cancels `stream_cancel` immediately!
+    let fail_token = CancellationToken::new();
+    let fail_token_check = fail_token.clone();
+    let failing_dialer = IrohPenTunnelDialer::new(
+        Arc::clone(&endpoint),
+        Arc::new(StaticSelfResolver(endpoint.local_addr())),
+    )
+    .with_self_dial_opener(Arc::new(move |server_stream| {
+        drop(server_stream); // Force preamble.write_to(&mut client_stream) to fail with BrokenPipe!
+        Ok(fail_token.clone())
+    }));
+    let err = failing_dialer.dial_share(label, fqdn).await;
+    assert!(
+        err.is_err(),
+        "preamble write to closed server half must fail"
+    );
+    assert!(
+        fail_token_check.is_cancelled(),
+        "stream_cancel MUST be cancelled when preamble.write_to fails"
+    );
+
+    hang_release.notify_waiters();
+    backend_cancel.cancel();
+    host_cancel.cancel();
+    endpoint.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_p1_3_acme_disk_certs_deleted_on_demotion_live_and_offline_and_self_revoke() {
+    let tmp = TempDirGuard::new("p1-3-acme-cleanup");
+    let owner_dir = tmp.path().join("owner");
+    let member_dir = tmp.path().join("member");
+    std::fs::create_dir_all(&owner_dir).unwrap();
+    std::fs::create_dir_all(&member_dir).unwrap();
+
+    let registry = MockRegistry::start_with_relays(Vec::new()).await;
+    let reg_url = registry.url_str();
+
+    // Owner initializes pen.
+    let init = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "init",
+            "--pen",
+            "certpen",
+            "--apex",
+            TEST_APEX,
+            "--handle",
+            "alice",
+            "--device-name",
+            "ownerbox",
+            "--registry",
+            &reg_url,
+            "--no-service",
+            "--no-browser-setup",
+        ],
+    )
+    .await;
+    let gid = GroupId::from_hex(init["group_id"].as_str().unwrap()).unwrap();
+
+    // Enroll member as a host (`is_host=true`) and sync.
+    let (member_pk, _) = common::enroll_direct_for_e2e(
+        &owner_dir,
+        &member_dir,
+        "certpen",
+        &reg_url,
+        "bob",
+        "bobhost",
+        true,
+        false,
+    )
+    .await;
+    let _ = run_hogman_json(
+        &member_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "sync",
+            "--pen",
+            "certpen",
+        ],
+    )
+    .await;
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let (backend_addr, cancel_be) = spawn_test_http_backend("cert-ok", Arc::clone(&hits)).await;
+    let fqdn = format!("app--certpen.{TEST_APEX}");
+    let member_acme_dir = member_dir.join("pens").join(gid.to_hex()).join("acme");
+
+    // Configure local share + cached cert on member_dir so embedded HostdServer starts live.
+    let _ = run_hogman_json(
+        &member_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "share",
+            "app",
+            &format!("http://{backend_addr}"),
+            "--pen",
+            "certpen",
+            "--no-wait",
+        ],
+    )
+    .await;
+    let _ = store_self_signed_cert_in_pen_acme(&member_acme_dir, &fqdn);
+    assert!(
+        AcmeStorage::open(&member_acme_dir)
+            .unwrap()
+            .load_cert(&fqdn)
+            .unwrap()
+            .is_some(),
+        "cached cert must exist before demotion"
+    );
+
+    let mut member_cfg = DaemonConfig::new(member_dir.clone());
+    member_cfg.allow_insecure_http = true;
+    member_cfg.allow_relay_disabled = true;
+    member_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+    let member_daemon = DaemonRuntime::start(member_cfg.clone())
+        .await
+        .expect("start member daemon");
+    assert!(
+        member_daemon.is_pen_hosting(&gid).await,
+        "member daemon must be hosting live before demotion"
+    );
+
+    // Case 1: Live embedded host demotion (`SetDeviceHost(false)`).
+    let _ = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "server",
+            "disable",
+            "bob",
+            "bobhost",
+            "--pen",
+            "certpen",
+        ],
+    )
+    .await;
+    member_daemon
+        .trigger_sync("certpen")
+        .await
+        .expect("member daemon syncs SetDeviceHost(false)");
+    assert!(
+        !member_daemon.is_pen_hosting(&gid).await,
+        "embedded host must stop after SetDeviceHost(false)"
+    );
+    assert!(
+        member_daemon.pen_proxy_addr(&gid).await.is_some(),
+        "G2: outbound proxy must stay alive after demotion"
+    );
+    assert!(
+        AcmeStorage::open(&member_acme_dir)
+            .unwrap()
+            .load_cert(&fqdn)
+            .unwrap()
+            .is_none(),
+        "P1-3: cached ACME cert/key files MUST be deleted on live SetDeviceHost(false)"
+    );
+
+    // Case 2: Offline demotion (`existing_server == None` when reconciling SetDeviceHost(false)).
+    let _ = store_self_signed_cert_in_pen_acme(&member_acme_dir, &fqdn);
+    assert!(
+        AcmeStorage::open(&member_acme_dir)
+            .unwrap()
+            .load_cert(&fqdn)
+            .unwrap()
+            .is_some()
+    );
+    member_daemon
+        .refresh_from_store()
+        .await
+        .expect("reconcile demoted pen with existing_server == None");
+    assert!(
+        AcmeStorage::open(&member_acme_dir)
+            .unwrap()
+            .load_cert(&fqdn)
+            .unwrap()
+            .is_none(),
+        "P1-3: cached ACME cert/key files MUST be deleted on offline SetDeviceHost(false) reconcile"
+    );
+
+    // Case 3: Confirmed `RevokeDevice(self)` deletes cached ACME cert/key files on teardown.
+    // Re-promote member briefly so it has a live cert, then revoke it (`hogman kick`).
+    let _ = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "server",
+            "enable",
+            "bob",
+            "bobhost",
+            "--pen",
+            "certpen",
+        ],
+    )
+    .await;
+    let _ = store_self_signed_cert_in_pen_acme(&member_acme_dir, &fqdn);
+    member_daemon
+        .trigger_sync("certpen")
+        .await
+        .expect("member syncs re-promotion");
+    assert!(member_daemon.is_pen_hosting(&gid).await);
+    assert!(
+        AcmeStorage::open(&member_acme_dir)
+            .unwrap()
+            .load_cert(&fqdn)
+            .unwrap()
+            .is_some()
+    );
+
+    let _ = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "kick",
+            "--pen",
+            "certpen",
+            &member_pk.to_hex(),
+            "--yes",
+        ],
+    )
+    .await;
+    // Deliver the verified owner-signed Layer-0 entries (including RevokeDevice(member_pk))
+    // so member confirms self-revocation cryptographically (zero unsigned-403 cloud kill-switch).
+    let owner_entries = {
+        let mut owner_store = ClientStore::open(owner_dir.clone()).unwrap();
+        let owner_state = owner_store
+            .load_pen_authority_log(&gid)
+            .unwrap()
+            .expect("owner authority log");
+        (1..=owner_state.head_seq())
+            .map(|seq| (owner_state.entry(seq).unwrap().clone(), None))
+            .collect::<Vec<_>>()
+    };
+    let rev_out = member_daemon
+        .ingest_verified_layer0_entries(&gid, owner_entries)
+        .await
+        .expect("member daemon ingests verified RevokeDevice(self)");
+    assert!(rev_out.revoked && rev_out.layer0_revocation_confirmed);
+    assert!(member_daemon.pen_proxy_addr(&gid).await.is_none());
+    assert!(
+        AcmeStorage::open(&member_acme_dir)
+            .unwrap()
+            .load_cert(&fqdn)
+            .unwrap()
+            .is_none(),
+        "P1-3: cached ACME cert/key files MUST be deleted on confirmed RevokeDevice(self)"
+    );
+
+    member_daemon.shutdown().await;
+    cancel_be.cancel();
+    registry.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_p2_2_failed_embedded_host_startup_preserves_legacy_hostd_files_for_rollback() {
+    let tmp = TempDirGuard::new("p2-2-rollback-safe");
+    let state_dir = tmp.path().join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    let init = run_hogman_json(
+        &state_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "init",
+            "--pen",
+            "rollpen",
+            "--apex",
+            TEST_APEX,
+            "--handle",
+            "alice",
+            "--device-name",
+            "box1",
+            "--offline",
+            "--no-service",
+            "--no-browser-setup",
+        ],
+    )
+    .await;
+    let gid = GroupId::from_hex(init["group_id"].as_str().unwrap()).unwrap();
+
+    // Write a corrupt `pens/<gid>/shares.json` (mode 0600) so embedded HostdServer fails to start.
+    let shares_path = default_shares_file_path(&state_dir, &gid);
+    std::fs::create_dir_all(shares_path.parent().unwrap()).unwrap();
+    std::fs::write(&shares_path, b"{ this is not valid json").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&shares_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    // Seed legacy hostd.json and hostd.key for this pen.
+    let legacy_json_path = state_dir.join("hostd.json");
+    let legacy_key_path = state_dir.join("hostd.key");
+    let legacy_json_body = serde_json::json!({ "group_id": gid.to_hex() }).to_string();
+    let legacy_key_body = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n";
+    std::fs::write(&legacy_json_path, &legacy_json_body).unwrap();
+    std::fs::write(&legacy_key_path, legacy_key_body).unwrap();
+
+    let mut cfg = DaemonConfig::new(state_dir.clone());
+    cfg.allow_insecure_http = true;
+    cfg.allow_relay_disabled = true;
+    cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+    let daemon = DaemonRuntime::start(cfg)
+        .await
+        .expect("daemon starts even when embedded hosting fails for corrupt shares.json");
+
+    assert!(
+        daemon.pen_proxy_addr(&gid).await.is_some(),
+        "outbound pen proxy should still be running"
+    );
+    assert!(
+        !daemon.is_pen_hosting(&gid).await,
+        "embedded HostdServer must NOT have started with corrupt shares.json"
+    );
+    assert!(
+        legacy_key_path.is_file(),
+        "P2-2: legacy hostd.key MUST remain intact for rollback when embedded host fails to start"
+    );
+    assert!(
+        legacy_json_path.is_file(),
+        "P2-2: legacy hostd.json MUST remain intact for rollback when embedded host fails to start"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&legacy_key_path).unwrap(),
+        legacy_key_body
+    );
+    assert_eq!(
+        std::fs::read_to_string(&legacy_json_path).unwrap(),
+        legacy_json_body
+    );
+
+    daemon.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_p2_3_equivocation_push_to_embedded_host_freezes_daemon_and_tears_down_pen() {
+    use hogman_cli::state::{KeychainSlot, KeychainStore, PenLifecycleStatus};
+    use hogman_dag::{LogOp, PROTOCOL_VERSION, SetDeviceHostOp, SigAlg, UnsignedLogEntry};
+    use hogman_hostd::acl::{LogPushItem, send_direct_log_push};
+    use hogman_net::transport::PeerConnection;
+
+    let tmp = TempDirGuard::new("p2-3-equiv-push");
+    let host_dir = tmp.path().join("host");
+    let peer_dir = tmp.path().join("peer");
+    std::fs::create_dir_all(&host_dir).unwrap();
+    std::fs::create_dir_all(&peer_dir).unwrap();
+
+    let registry = MockRegistry::start_with_relays(Vec::new()).await;
+    let reg_url = registry.url_str();
+
+    let init = run_hogman_json(
+        &host_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "init",
+            "--pen",
+            "equivpen",
+            "--apex",
+            TEST_APEX,
+            "--handle",
+            "alice",
+            "--device-name",
+            "hostbox",
+            "--registry",
+            &reg_url,
+            "--no-service",
+            "--no-browser-setup",
+        ],
+    )
+    .await;
+    let gid = GroupId::from_hex(init["group_id"].as_str().unwrap()).unwrap();
+
+    // Enroll a remote peer (creating seq 2 authored by pk_owner in owner_epoch 1).
+    let (peer_pk, _) = common::enroll_direct_for_e2e(
+        &host_dir, &peer_dir, "equivpen", &reg_url, "bob", "bobbox", false, false,
+    )
+    .await;
+    let _ = run_hogman_json(
+        &host_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "sync",
+            "--pen",
+            "equivpen",
+        ],
+    )
+    .await;
+
+    // Configure a local share on host_dir so embedded HostdServer starts listening on
+    // ALPN_REVOCATION_PUSH!
+    let hits = Arc::new(AtomicUsize::new(0));
+    let (backend_addr, cancel_be) = spawn_test_http_backend("equiv-ok", Arc::clone(&hits)).await;
+    let _ = run_hogman_json(
+        &host_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "share",
+            "app",
+            &format!("http://{backend_addr}"),
+            "--pen",
+            "equivpen",
+            "--no-wait",
+        ],
+    )
+    .await;
+
+    let mut cfg = DaemonConfig::new(host_dir.clone());
+    cfg.allow_insecure_http = true;
+    cfg.allow_relay_disabled = true;
+    cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+    let daemon = DaemonRuntime::start(cfg)
+        .await
+        .expect("start host daemon with embedded hostd");
+    assert!(daemon.is_pen_hosting(&gid).await);
+    let host_addr = daemon.pen_local_addr(&gid).await.expect("host local addr");
+
+    // Forge an active-epoch conflicting owner-signed entry at seq 2 (different op than
+    // committed AddDevice(peer_pk), same prev_hash = genesis_hash, same owner_epoch = 1).
+    let conflicting_seq2 = {
+        let mut store = ClientStore::open(host_dir.clone()).unwrap();
+        let state = store.load_pen_authority_log(&gid).unwrap().unwrap();
+        assert!(state.head_seq() >= 2);
+        let genesis_hash = state.genesis_hash();
+        let host_kc = LocalFileKeychain::open(host_dir.join("keys")).unwrap();
+        let owner_sk = hogman_cli::ops::load_owner_secret_key(&host_kc, gid).unwrap();
+        UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: gid,
+            seq: 2,
+            prev_hash: genesis_hash,
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: owner_sk.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: LogOp::SetDeviceHost(SetDeviceHostOp {
+                device_pubkey: peer_pk,
+                is_host: true,
+            }),
+        }
+        .sign(&owner_sk)
+        .unwrap()
+    };
+
+    // Connect as the authorized peer over live ALPN_REVOCATION_PUSH and push the conflicting entry!
+    let peer_kc = LocalFileKeychain::open(peer_dir.join("keys")).unwrap();
+    let peer_seed = hogman_cli::ops::load_or_init_master_seed(&peer_kc).unwrap();
+    let peer_sk = hogman_dag::derive_pen_transport_key(&peer_seed, &gid);
+    let mut cli_ep_cfg = PenEndpointConfig::new(*gid.as_bytes(), *peer_sk.as_bytes(), Vec::new());
+    cli_ep_cfg.allow_relay_disabled = true;
+    cli_ep_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+    let cli_ep = ManagedPenEndpoint::bind(cli_ep_cfg).await.unwrap();
+
+    let conn = cli_ep
+        .connect(host_addr, ALPN_REVOCATION_PUSH)
+        .await
+        .expect("peer connects to embedded host ALPN_REVOCATION_PUSH");
+    let (send, recv) = conn.open_bi().await.expect("open push bi-stream");
+    let bi = hogman_cli::blind_proxy::JoinedBiStream::new(send, recv);
+    let item = LogPushItem::from_entry(&conflicting_seq2, None).unwrap();
+    // Host rejects the push with Equivocation after freezing AND forwards the proof to the daemon!
+    let _ = send_direct_log_push(bi, vec![item]).await;
+
+    // Wait for daemon to persist Frozen and tear down the pen's proxy + endpoint!
+    let torn_down = wait_until(Duration::from_secs(5), || async {
+        daemon.pen_proxy_addr(&gid).await.is_none() && daemon.pen_local_addr(&gid).await.is_none()
+    })
+    .await;
+    assert!(
+        torn_down,
+        "P2-3: equivocation push to embedded host MUST tear down pen proxy + endpoint"
+    );
+
+    // Verify ClientStore persisted PenLifecycleStatus::Frozen AND frozen authority log + wiped GMK!
+    let mut post_store = ClientStore::open(host_dir.clone()).unwrap();
+    let post_rec = post_store.get_pen(&gid).expect("pen record exists");
+    assert_eq!(
+        post_rec.status,
+        PenLifecycleStatus::Frozen { equiv_seq: 2 },
+        "ClientStore must persist Frozen {{ equiv_seq: 2 }}"
+    );
+    let reloaded_state = post_store
+        .load_pen_authority_log(&gid)
+        .unwrap()
+        .expect("persisted authority log");
+    assert!(
+        reloaded_state.is_frozen() && reloaded_state.equiv_seq() == Some(2),
+        "reloaded logs/<gid>.json must retain cryptographic equivocation freeze proof"
+    );
+    let post_kc = LocalFileKeychain::open(host_dir.join("keys")).unwrap();
+    assert!(
+        post_kc
+            .load_secret(&KeychainSlot::pen_gmk(gid))
+            .unwrap()
+            .is_none(),
+        "pen GMK must be wiped on equivocation freeze"
+    );
+
+    let snap = daemon.current_native_snapshot().await;
+    let pen_snap = snap.pens.iter().find(|p| p.pen == "equivpen").unwrap();
+    assert_eq!(pen_snap.port, 0);
+    assert!(!pen_snap.up);
+
+    cli_ep.shutdown().await;
+    daemon.shutdown().await;
+    cancel_be.cancel();
+    registry.shutdown().await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn e2e_p2_4_shares_watcher_reloads_after_chmod_0600_fixes_0644_file() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDirGuard::new("p2-4-chmod-reload");
+    let state_dir = tmp.path().join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+
+    let registry = MockRegistry::start_with_relays(Vec::new()).await;
+    let reg_url = registry.url_str();
+
+    let init = run_hogman_json(
+        &state_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "init",
+            "--pen",
+            "chmodpen",
+            "--apex",
+            TEST_APEX,
+            "--handle",
+            "alice",
+            "--device-name",
+            "box1",
+            "--registry",
+            &reg_url,
+            "--no-service",
+            "--no-browser-setup",
+        ],
+    )
+    .await;
+    let gid = GroupId::from_hex(init["group_id"].as_str().unwrap()).unwrap();
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let (backend_addr, cancel_be) = spawn_test_http_backend("chmod-ok", Arc::clone(&hits)).await;
+    let fqdn = format!("app--chmodpen.{TEST_APEX}");
+    let cert_der = store_self_signed_cert_in_pen_acme(
+        &state_dir.join("pens").join(gid.to_hex()).join("acme"),
+        &fqdn,
+    );
+
+    let mut cfg = DaemonConfig::new(state_dir.clone());
+    cfg.allow_insecure_http = true;
+    cfg.allow_relay_disabled = true;
+    cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+    cfg.shares_watch_interval = Duration::from_millis(30);
+    let daemon = DaemonRuntime::start(cfg)
+        .await
+        .expect("start daemon with fast shares watcher");
+    assert!(!daemon.is_pen_hosting(&gid).await);
+
+    // Write valid shares.json with UNSAFE mode 0644 -> watcher must reject it fail-closed.
+    let shares_path = default_shares_file_path(&state_dir, &gid);
+    let shares_file = LocalSharesFile {
+        version: 1,
+        pen_slug: Some("chmodpen".to_owned()),
+        shares: vec![LocalShareSpec {
+            slug: "app".to_owned(),
+            fqdn: Some(fqdn.clone()),
+            kind: LocalShareKind::Web,
+            upstream_url: Some(format!("http://{backend_addr}")),
+            upstream_host: None,
+            upstream_ca_pem: None,
+            upstream_cert_sha256: None,
+            upstream_server_name: None,
+            root_dir: None,
+            allow_directory_listing: true,
+            download_only: true,
+            trusted_site: false,
+            game_proto: None,
+            backend_addr: None,
+            identity_headers: LocalIdentityHeaderConfig::default(),
+            set_cookie_guard: LocalSetCookieGuardMode::Strip,
+        }],
+    };
+    let pen_dir = shares_path.parent().unwrap();
+    std::fs::create_dir_all(pen_dir).unwrap();
+    std::fs::set_permissions(pen_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let staging_path = pen_dir.join("shares.json.tmp");
+    let json_bytes = serde_json::to_vec_pretty(&shares_file).unwrap();
+    std::fs::write(&staging_path, &json_bytes).unwrap();
+    std::fs::set_permissions(&staging_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::rename(&staging_path, &shares_path).unwrap();
+
+    // Give watcher multiple poll intervals to observe and reject the 0644 file.
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(
+        !daemon.is_pen_hosting(&gid).await,
+        "0644 shares.json must be rejected fail-closed"
+    );
+
+    // Fix ONLY permissions (`chmod 0600`) without touching contents or mtime!
+    std::fs::set_permissions(&shares_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let started = wait_until(Duration::from_secs(3), || async {
+        daemon.is_pen_hosting(&gid).await
+    })
+    .await;
+    assert!(
+        started,
+        "P2-4: chmod 0600 on previously rejected 0644 shares.json MUST change SharesFileStamp and start embedded HostdServer"
+    );
+
+    let proxy_addr = daemon.pen_proxy_addr(&gid).await.unwrap();
+    let (status, _, body) =
+        connect_via_blind_proxy_tls_http1(proxy_addr, &fqdn, &fqdn, cert_der, false)
+            .await
+            .expect("self-dial must succeed once chmod 0600 reloaded shares.json");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, "chmod-ok");
+
+    daemon.shutdown().await;
+    cancel_be.cancel();
+    registry.shutdown().await;
+}

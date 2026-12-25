@@ -10,6 +10,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio_util::sync::CancellationToken;
 
 use hogman_dag::ALPN_WEB;
 use hogman_dag::names::ShareLabel;
@@ -107,8 +108,67 @@ pub type GossipProvider = Arc<dyn Fn() -> Vec<Vec<u8>> + Send + Sync + 'static>;
 /// Callback opening an in-process self-dial `ALPN_WEB` stream on the local embedded host.
 /// Deliberately takes NO `peer_pubkey` argument: the embedded host always binds self-dial
 /// identity strictly to `hostd.endpoint().local_peer_id()`.
-pub type SelfDialOpener =
-    Arc<dyn Fn(tokio::io::DuplexStream) -> Result<(), BlindProxyError> + Send + Sync + 'static>;
+///
+/// Returns the child [`CancellationToken`] wired into `handle_self_dial_web_stream` so the
+/// caller's [`SelfDialClientStream`] drop guard immediately cancels the spawned self-dial task
+/// whenever the client stream drops or fails preamble transmission (`P1-2`).
+pub type SelfDialOpener = Arc<
+    dyn Fn(tokio::io::DuplexStream) -> Result<CancellationToken, BlindProxyError>
+        + Send
+        + Sync
+        + 'static,
+>;
+
+/// Client half of an in-process self-dial `tokio::io::duplex` stream paired with the server
+/// task's [`CancellationToken`]. Dropping this stream immediately cancels `self.cancel` so
+/// abandoned or slow-backend self-dial tasks release both per-share and per-peer permits
+/// promptly with zero leak (`P1-2`).
+struct SelfDialClientStream {
+    inner: tokio::io::DuplexStream,
+    cancel: CancellationToken,
+}
+
+impl fmt::Debug for SelfDialClientStream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SelfDialClientStream")
+            .field("cancelled", &self.cancel.is_cancelled())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for SelfDialClientStream {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+impl AsyncRead for SelfDialClientStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_read(cx, buf)
+    }
+}
+
+impl AsyncWrite for SelfDialClientStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.get_mut().inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
 
 /// Production [`PenTunnelDialer`] backed by a per-pen `hogman-net` [`ManagedPenEndpoint`].
 pub struct IrohPenTunnelDialer {
@@ -166,8 +226,14 @@ impl PenTunnelDialer for IrohPenTunnelDialer {
                         "self-dial share is not hosted on this device".to_owned(),
                     )
                 })?;
-                let (mut client_half, server_half) = tokio::io::duplex(64 * 1024);
-                (opener)(server_half)?;
+                let (client_half, server_half) = tokio::io::duplex(64 * 1024);
+                let stream_cancel = (opener)(server_half)?;
+                // Wrap immediately so any error or cancellation during `preamble.write_to`
+                // or `flush` drops `client_stream` and cancels the spawned server task.
+                let mut client_stream = SelfDialClientStream {
+                    inner: client_half,
+                    cancel: stream_cancel,
+                };
                 let gossip_entries_cbor = self
                     .gossip_provider
                     .as_ref()
@@ -178,14 +244,14 @@ impl PenTunnelDialer for IrohPenTunnelDialer {
                     gossip_entries_cbor,
                 };
                 preamble
-                    .write_to(&mut client_half)
+                    .write_to(&mut client_stream)
                     .await
                     .map_err(|err| BlindProxyError::UpstreamDial(err.to_string()))?;
-                client_half
+                client_stream
                     .flush()
                     .await
                     .map_err(|err| BlindProxyError::UpstreamDial(err.to_string()))?;
-                return Ok(Box::new(client_half) as BoxedPenTunnelStream);
+                return Ok(Box::new(client_stream) as BoxedPenTunnelStream);
             }
             let conn = self
                 .endpoint

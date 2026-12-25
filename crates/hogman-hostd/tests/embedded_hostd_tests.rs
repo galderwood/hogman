@@ -836,11 +836,11 @@ async fn g1_g2_g6_g7_embedded_hostd_end_to_end_self_dial_fail_closed_and_keep_en
     let run_handle = tokio::spawn(async move { run_server.run(run_cancel_child).await });
 
     // 4. G1 Self-dial via tokio::io::duplex + WebStreamPreamble + TLS + HTTP/1.1:
-    //    - Authorized peer gets 200 OK with hardened headers & authenticated identity header.
+    //    - Host self-dial (`handle_self_dial_web_stream`, unconditionally deriving local host_pk)
+    //      gets 200 OK with hardened headers & authenticated host identity header.
     {
         let (client_s, server_s) = tokio::io::duplex(64 * 1024);
-        let srv_task =
-            server.handle_self_dial_web_stream(pen.peer_pk, server_s, CancellationToken::new());
+        let srv_task = server.handle_self_dial_web_stream(server_s, CancellationToken::new());
         let (status, headers, body) =
             send_duplex_http1_request(client_s, fqdn, cert_der.clone(), Vec::new(), true)
                 .await
@@ -856,8 +856,8 @@ async fn g1_g2_g6_g7_embedded_hostd_end_to_end_self_dial_fail_closed_and_keep_en
         assert_eq!(hsts, "max-age=31536000");
         assert_eq!(
             seen_hogman_hdr.lock().await.as_deref(),
-            Some(hex::encode(pen.peer_pk.as_bytes()).as_str()),
-            "spoofed x-hogman-peer-id must be stripped and replaced with verified peer ID"
+            Some(hex::encode(pen.host_pk.as_bytes()).as_str()),
+            "spoofed x-hogman-peer-id must be stripped and replaced with verified local host peer ID"
         );
         let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
         assert_eq!(server.http_proxy().tracked_peer_semaphore_count(), 0);
@@ -867,8 +867,12 @@ async fn g1_g2_g6_g7_embedded_hostd_end_to_end_self_dial_fail_closed_and_keep_en
     {
         let stranger_pk = Ed25519SecretKey::generate().unwrap().public_key();
         let (client_s, server_s) = tokio::io::duplex(64 * 1024);
-        let srv_task =
-            server.handle_self_dial_web_stream(stranger_pk, server_s, CancellationToken::new());
+        let proxy = Arc::clone(server.http_proxy());
+        let srv_task = server.inbound_runtime_handle().spawn(async move {
+            proxy
+                .handle_duplex_web_stream(stranger_pk, server_s, CancellationToken::new())
+                .await
+        });
         let client_res =
             send_duplex_http1_request(client_s, fqdn, cert_der.clone(), Vec::new(), false).await;
         assert!(client_res.is_err(), "unknown peer must be refused");
@@ -889,8 +893,7 @@ async fn g1_g2_g6_g7_embedded_hostd_end_to_end_self_dial_fail_closed_and_keep_en
         .unwrap();
     {
         let (client_s, server_s) = tokio::io::duplex(64 * 1024);
-        let srv_task =
-            server.handle_self_dial_web_stream(pen.peer_pk, server_s, CancellationToken::new());
+        let srv_task = server.handle_self_dial_web_stream(server_s, CancellationToken::new());
         let (status, _hdrs, _body) = send_duplex_http1_request(
             client_s,
             fqdn,
@@ -899,7 +902,7 @@ async fn g1_g2_g6_g7_embedded_hostd_end_to_end_self_dial_fail_closed_and_keep_en
             false,
         )
         .await
-        .expect("authorized peer carrying valid gossip must succeed");
+        .expect("authorized self-dial carrying valid gossip must succeed");
         assert_eq!(status, StatusCode::OK);
         let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
         assert_eq!(captured_external_entries.lock().unwrap().len(), 1);
@@ -910,8 +913,13 @@ async fn g1_g2_g6_g7_embedded_hostd_end_to_end_self_dial_fail_closed_and_keep_en
 
         // peer2 is now revoked and refused!
         let (client_s2, server_s2) = tokio::io::duplex(64 * 1024);
-        let srv_task2 =
-            server.handle_self_dial_web_stream(pen.peer2_pk, server_s2, CancellationToken::new());
+        let proxy2 = Arc::clone(server.http_proxy());
+        let peer2_pk = pen.peer2_pk;
+        let srv_task2 = server.inbound_runtime_handle().spawn(async move {
+            proxy2
+                .handle_duplex_web_stream(peer2_pk, server_s2, CancellationToken::new())
+                .await
+        });
         assert!(
             send_duplex_http1_request(client_s2, fqdn, cert_der.clone(), Vec::new(), false)
                 .await
@@ -995,8 +1003,13 @@ async fn g1_g2_g6_g7_embedded_hostd_end_to_end_self_dial_fail_closed_and_keep_en
         .expect("replace_verified_authority_state must succeed");
     {
         let (client_s, server_s) = tokio::io::duplex(64 * 1024);
-        let srv_task =
-            server.handle_self_dial_web_stream(pen.peer_pk, server_s, CancellationToken::new());
+        let proxy = Arc::clone(server.http_proxy());
+        let peer_pk = pen.peer_pk;
+        let srv_task = server.inbound_runtime_handle().spawn(async move {
+            proxy
+                .handle_duplex_web_stream(peer_pk, server_s, CancellationToken::new())
+                .await
+        });
         assert!(
             send_duplex_http1_request(client_s, fqdn, cert_der.clone(), Vec::new(), false)
                 .await
@@ -1022,8 +1035,7 @@ async fn g1_g2_g6_g7_embedded_hostd_end_to_end_self_dial_fail_closed_and_keep_en
     assert!(server.http_proxy().cert_resolver().is_empty());
     {
         let (client_s, server_s) = tokio::io::duplex(64 * 1024);
-        let srv_task =
-            server.handle_self_dial_web_stream(pen.host_pk, server_s, CancellationToken::new());
+        let srv_task = server.handle_self_dial_web_stream(server_s, CancellationToken::new());
         assert!(
             send_duplex_http1_request(client_s, fqdn, cert_der.clone(), Vec::new(), false)
                 .await
@@ -1094,8 +1106,7 @@ async fn g1_g2_g6_g7_embedded_hostd_end_to_end_self_dial_fail_closed_and_keep_en
 
     {
         let (client_s, server_s) = tokio::io::duplex(64 * 1024);
-        let srv_task =
-            server2.handle_self_dial_web_stream(pen.host_pk, server_s, CancellationToken::new());
+        let srv_task = server2.handle_self_dial_web_stream(server_s, CancellationToken::new());
         let (status, _hdrs, body) =
             send_duplex_http1_request(client_s, fqdn, cert_der_2, Vec::new(), false)
                 .await
@@ -1312,7 +1323,7 @@ async fn embedded_stop_marks_acl_stopped_clears_routes_rejects_racing_auth_and_p
     client_s.flush().await.unwrap();
     let self_dial_res = tokio::time::timeout(
         Duration::from_secs(2),
-        server.handle_self_dial_web_stream(pen.peer_pk, server_s, CancellationToken::new()),
+        server.handle_self_dial_web_stream(server_s, CancellationToken::new()),
     )
     .await
     .expect("racing self-dial after stop must reject promptly")

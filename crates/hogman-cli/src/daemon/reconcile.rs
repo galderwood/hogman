@@ -29,8 +29,8 @@ use crate::state::{
 
 use super::autorenew::run_autorenew_pass_for_pen;
 use super::hosting::{
-    HostCancelSlot, SelfDialSlot, make_self_dial_opener, merge_local_hosted_shares_for_self_dial,
-    stop_embedded_host,
+    SelfDialSlot, clear_pen_acme_certs_on_disk, make_self_dial_opener,
+    merge_local_hosted_shares_for_self_dial, stop_embedded_host,
 };
 use super::resolver::{DynamicShareHostResolver, LivePenRouteTable, VerifiedAuthorityRoutes};
 use super::revocation::{Layer0RevocationVerifier, confirm_revoked_or_frozen_in_store};
@@ -178,6 +178,14 @@ impl DaemonInner {
             if !is_active_status || !item.has_gmk {
                 self.stop_pending_join_task(&gid);
                 self.teardown_pen(&gid, true, false).await;
+                if matches!(item.rec.status, PenLifecycleStatus::Quarantined { .. })
+                    || item
+                        .authority_state
+                        .as_ref()
+                        .is_some_and(|st| st.revoked_pubkeys().contains(&item.rec.device_pubkey))
+                {
+                    clear_pen_acme_certs_on_disk(&self.config.state_dir, &gid).await;
+                }
                 continue;
             }
 
@@ -364,10 +372,10 @@ impl DaemonInner {
         let endpoint = self.endpoint_mgr.activate_pen(ep_cfg).await?;
         let mut registered_endpoint_ports = Vec::new();
         for addr in endpoint
-            .local_addr()
-            .direct_addrs
+            .bound_sockets()
             .into_iter()
             .chain(self.config.bind_addrs.iter().copied())
+            .chain(endpoint.local_addr().direct_addrs)
         {
             let port = addr.port();
             if port != 0 && !registered_endpoint_ports.contains(&port) {
@@ -402,15 +410,10 @@ impl DaemonInner {
         )));
         let resolver = Arc::new(DynamicShareHostResolver::new(Arc::clone(&routes)));
         let self_dial_slot: SelfDialSlot = Arc::new(ArcSwap::from_pointee(None));
-        let host_cancel_slot: HostCancelSlot =
-            Arc::new(ArcSwap::from_pointee(CancellationToken::new()));
         let dialer = Arc::new(
             IrohPenTunnelDialer::new(Arc::clone(&endpoint), Arc::clone(&resolver) as _)
                 .with_gossip_provider(resolver.gossip_provider())
-                .with_self_dial_opener(make_self_dial_opener(
-                    Arc::clone(&self_dial_slot),
-                    Arc::clone(&host_cancel_slot),
-                )),
+                .with_self_dial_opener(make_self_dial_opener(Arc::clone(&self_dial_slot))),
         );
         let mut registered_proxy_port: u16 = 0;
         let inner_for_bind = Arc::clone(self);
@@ -487,7 +490,6 @@ impl DaemonInner {
             head_seq,
             allowed_relays: rec.allowed_relay_urls.clone(),
             self_dial_slot,
-            host_cancel_slot,
             embedded_host: None,
             registered_endpoint_ports,
             registered_proxy_port,
@@ -757,6 +759,9 @@ impl DaemonInner {
                 "verified Layer-0 revocation/freeze/pending-delete detected; tearing down pen proxy and endpoint"
             );
             self.teardown_pen(&group_id, true, from_sync_task).await;
+            if outcome.revoked {
+                clear_pen_acme_certs_on_disk(&self.config.state_dir, &group_id).await;
+            }
             self.publish_snapshots().await;
             return Ok(Some(outcome));
         }

@@ -239,7 +239,15 @@ impl RotatingDaemonLog {
                 .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
             verify_optional_regular_owner_file(&self.rotated_path)
                 .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
-            std::fs::rename(&self.path, &self.rotated_path)?;
+            match std::fs::rename(&self.path, &self.rotated_path) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    // External unlink before rotation threshold: recover cleanly by recreating
+                    // `self.path` with verified owner-only 0600 permissions instead of failing.
+                    guard.current_size = 0;
+                }
+                Err(err) => return Err(err),
+            }
             let fresh = open_verified_owner_0600_file(&self.path, true, true)
                 .map_err(|err| io::Error::new(io::ErrorKind::PermissionDenied, err.to_string()))?;
             guard.current_size = fresh.metadata()?.len();
@@ -529,6 +537,59 @@ mod tests {
                 "must refuse symlink rotated backup path"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotating_daemon_log_recovers_after_external_unlink_past_threshold() {
+        let dir = temp_dir("rotlog-unlink");
+        let log_path = dir.join("daemon.log");
+        let log = RotatingDaemonLog::open_with_max_bytes(log_path.clone(), 80)
+            .expect("open rotating log");
+
+        // Write initial bytes below threshold, then externally remove `daemon.log`.
+        log.write_log_line("before-unlink-line").expect("write 1");
+        std::fs::remove_file(&log_path).expect("externally unlink daemon.log");
+        assert!(!log_path.exists());
+
+        // Subsequent writes cross the 80-byte threshold: `rename` hits NotFound, must NOT fail,
+        // and must recreate a fresh 0600 `daemon.log` with the new lines.
+        let post_line = format!("after-unlink-{}", "a".repeat(75));
+        log.write_log_line(&post_line)
+            .expect("write crossing threshold after external unlink must succeed");
+        assert!(
+            log_path.is_file(),
+            "daemon.log must be recreated after external unlink"
+        );
+        let recreated = std::fs::read_to_string(&log_path).expect("read recreated daemon.log");
+        assert!(recreated.contains(&post_line));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::symlink_metadata(&log_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Another large write now rotates the recreated daemon.log -> daemon.log.1 cleanly!
+        let next_line = format!("post-rotate-{}", "b".repeat(75));
+        log.write_log_line(&next_line)
+            .expect("subsequent rotation must succeed");
+        assert!(log.rotated_path().is_file());
+        assert!(
+            std::fs::read_to_string(log.rotated_path())
+                .unwrap()
+                .contains(&post_line)
+        );
+        assert!(
+            std::fs::read_to_string(&log_path)
+                .unwrap()
+                .contains(&next_line)
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

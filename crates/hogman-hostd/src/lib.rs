@@ -288,10 +288,10 @@ impl HostdServer {
 
         let endpoint = ManagedPenEndpoint::bind(ep_cfg).await?;
         let dial_guard = DialGuard::new();
-        for addr in config
-            .bind_addrs
-            .iter()
-            .copied()
+        for addr in endpoint
+            .bound_sockets()
+            .into_iter()
+            .chain(config.bind_addrs.iter().copied())
             .chain(endpoint.local_addr().direct_addrs)
         {
             dial_guard.add_forbidden_port(addr.port());
@@ -584,17 +584,21 @@ impl HostdServer {
     /// Handles an in-process `tokio::io::duplex` self-dial `ALPN_WEB` stream on this
     /// server's bounded inbound runtime, enforcing full single-SAN TLS 1.3 + RFC 9113
     /// Triple-Lock + `AclController` + `Set-Cookie` guard + header sanitization.
+    ///
+    /// Security invariant (`@swinherd` `#5425` Condition 1): peer identity is unconditionally
+    /// derived inside `HostdServer` from `self.endpoint.local_peer_id()`; callers can never
+    /// supply or spoof a different `peer_pubkey`.
     pub fn handle_self_dial_web_stream(
         self: &Arc<Self>,
-        peer_pubkey: Ed25519PublicKey,
         stream: tokio::io::DuplexStream,
         stream_cancel: CancellationToken,
     ) -> tokio::task::JoinHandle<Result<()>> {
+        let local_peer = Ed25519PublicKey(self.endpoint.local_peer_id());
         let proxy = Arc::clone(&self.http_proxy);
         let handle = self.inbound_runtime_handle();
         handle.spawn(async move {
             proxy
-                .handle_duplex_web_stream(peer_pubkey, stream, stream_cancel)
+                .handle_duplex_web_stream(local_peer, stream, stream_cancel)
                 .await
         })
     }
@@ -1358,10 +1362,26 @@ pub(crate) fn build_registry_watch_http_client(
         .map_err(|err| HostdError::Tls(format!("failed to build registry HTTP client: {err}")))
 }
 
-async fn clear_acme_disk_certs_on_quarantine(storage_dir: std::path::PathBuf) {
+/// Safely deletes all cached single-SAN ACME certificates/keys in `storage_dir` on host
+/// demotion (`SetDeviceHost(false)`) or self-revocation (`RevokeDevice(self)`), refusing to
+/// traverse symlinks or non-directories.
+pub async fn clear_acme_disk_certs_on_quarantine(storage_dir: std::path::PathBuf) {
     let res = tokio::task::spawn_blocking(move || {
-        if std::fs::symlink_metadata(&storage_dir).is_err() {
-            return Ok(Vec::new());
+        let meta = match std::fs::symlink_metadata(&storage_dir) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => {
+                return Err(hogman_acme::AcmeError::Storage(format!(
+                    "failed inspecting ACME storage dir '{}': {err}",
+                    storage_dir.display()
+                )));
+            }
+        };
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(hogman_acme::AcmeError::Storage(format!(
+                "refusing ACME disk cert cleanup on symlink or non-directory '{}'",
+                storage_dir.display()
+            )));
         }
         let storage = hogman_acme::AcmeStorage::open(&storage_dir)?;
         storage.gc_deleted_shares(&std::collections::HashSet::new())
@@ -1481,10 +1501,10 @@ fn build_hostd_target_policy(
 ) -> TargetValidationPolicy {
     TargetValidationPolicy::with_self_listeners(
         dial_guard.snapshot_forbidden_ports(),
-        config
-            .bind_addrs
-            .iter()
-            .copied()
+        endpoint
+            .bound_sockets()
+            .into_iter()
+            .chain(config.bind_addrs.iter().copied())
             .chain(endpoint.local_addr().direct_addrs),
     )
     .with_forbidden_folder_roots(

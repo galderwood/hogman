@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use hogman_dag::{
-    AuthorityState, CheckpointBlob, Ed25519PublicKey, Ed25519SecretKey, GroupId, SignedLogEntry,
+    AuthorityState, CheckpointBlob, Ed25519SecretKey, GroupId, SignedLogEntry,
     derive_pen_transport_key,
 };
 use hogman_hostd::config::{
@@ -32,7 +32,6 @@ use hogman_hostd::sidecar::CaBundleConfig;
 use hogman_hostd::ssrf::UpstreamPolicy;
 use hogman_hostd::{EmbeddedHostdOptions, HostdServer};
 use hogman_net::endpoint::ManagedPenEndpoint;
-use hogman_net::transport::PenTransport;
 
 use crate::blind_proxy::{BlindProxyError, SelfDialOpener};
 use crate::ops::{self, ResolvedShareRoute};
@@ -45,11 +44,9 @@ use super::runtime::DaemonInner;
 /// Default polling interval for the debounced `pens/*/shares.json` watcher (`200 ms`).
 pub const DEFAULT_SHARES_WATCH_INTERVAL: Duration = Duration::from_millis(200);
 
-/// Live per-pen slot holding the active embedded [`HostdServer`] for in-process self-dial.
-pub(super) type SelfDialSlot = Arc<ArcSwap<Option<Arc<HostdServer>>>>;
-
-/// Live per-pen slot holding the active embedded host's [`CancellationToken`].
-pub(super) type HostCancelSlot = Arc<ArcSwap<CancellationToken>>;
+/// Live per-pen slot atomically pairing the active embedded [`HostdServer`] and its
+/// lifecycle [`CancellationToken`] for in-process self-dial (`P1-2`).
+pub(super) type SelfDialSlot = Arc<ArcSwap<Option<(Arc<HostdServer>, CancellationToken)>>>;
 
 /// Running embedded [`HostdServer`] lifecycle handle owned by a [`super::runtime::RunningPen`].
 pub(super) struct EmbeddedHostHandle {
@@ -58,27 +55,28 @@ pub(super) struct EmbeddedHostHandle {
     pub(super) run_task: JoinHandle<()>,
 }
 
-/// Single caller-asserted self-dial entry point (`@swinherd` `#5425` Condition 1).
+/// Single self-dial entry point in `hogman-cli` (`@swinherd` `#5425` Condition 1, `P2-1`).
 ///
-/// Unconditionally binds the self-dial peer identity to `hostd.endpoint().local_peer_id()`.
-/// No `daemon.sock`, TUI, or proxy input may ever select `peer_pubkey`.
+/// `HostdServer::handle_self_dial_web_stream` unconditionally derives peer identity inside
+/// `hogman-hostd` from `self.endpoint.local_peer_id()`. No `daemon.sock`, TUI, or proxy
+/// input can ever supply or spoof `peer_pubkey`.
 fn open_local_self_dial(
     hostd: &Arc<HostdServer>,
     stream: tokio::io::DuplexStream,
     cancel: CancellationToken,
 ) {
-    let local_device_pubkey = Ed25519PublicKey(hostd.endpoint().local_peer_id());
-    drop(hostd.handle_self_dial_web_stream(local_device_pubkey, stream, cancel));
+    drop(hostd.handle_self_dial_web_stream(stream, cancel));
 }
 
 /// Builds the [`SelfDialOpener`] closure wired into a pen's [`crate::blind_proxy::IrohPenTunnelDialer`].
-pub(super) fn make_self_dial_opener(
-    slot: SelfDialSlot,
-    host_cancel_slot: HostCancelSlot,
-) -> SelfDialOpener {
+///
+/// Loads `(HostdServer, CancellationToken)` atomically from one [`SelfDialSlot`] and returns
+/// the child token wired into `handle_self_dial_web_stream` so the caller's
+/// `SelfDialClientStream` drop-guard immediately cancels abandoned or slow self-dial streams (`P1-2`).
+pub(super) fn make_self_dial_opener(slot: SelfDialSlot) -> SelfDialOpener {
     Arc::new(move |stream| {
         let guard = slot.load();
-        let Some(hostd) = guard.as_ref() else {
+        let Some((hostd, host_cancel)) = guard.as_ref() else {
             return Err(BlindProxyError::UpstreamDial(
                 "self-dial share is not hosted on this device".to_owned(),
             ));
@@ -91,10 +89,46 @@ pub(super) fn make_self_dial_opener(
                 "self-dial share host is stopped".to_owned(),
             ));
         }
-        let cancel = (**host_cancel_slot.load()).child_token();
-        open_local_self_dial(hostd, stream, cancel);
-        Ok(())
+        let stream_cancel = host_cancel.child_token();
+        open_local_self_dial(hostd, stream, stream_cancel.clone());
+        Ok(stream_cancel)
     })
+}
+
+/// Safely removes cached single-SAN ACME certificates/keys under `<state_dir>/pens/<gid>/acme`
+/// without following symlinks (`P1-3`: offline demotion `SetDeviceHost(false)` and confirmed
+/// `RevokeDevice(self)` quarantine cleanup).
+pub(super) async fn clear_pen_acme_certs_on_disk(state_dir: &Path, group_id: &GroupId) {
+    let pens_dir = state_dir.join("pens");
+    let pen_dir = pens_dir.join(group_id.to_hex());
+    let acme_dir = pen_dir.join("acme");
+
+    for dir in [state_dir, &pens_dir, &pen_dir, &acme_dir] {
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    warn!(
+                        path = %dir.display(),
+                        group_id = %group_id.to_hex(),
+                        "refusing ACME disk cert cleanup through symlink or non-directory"
+                    );
+                    return;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+            Err(err) => {
+                warn!(
+                    path = %dir.display(),
+                    group_id = %group_id.to_hex(),
+                    %err,
+                    "failed inspecting per-pen ACME directory during cleanup"
+                );
+                return;
+            }
+        }
+    }
+
+    hogman_hostd::clear_acme_disk_certs_on_quarantine(acme_dir).await;
 }
 
 /// Stops an embedded [`HostdServer`] cleanly while keeping the shared [`ManagedPenEndpoint`]
@@ -236,6 +270,12 @@ struct SharesFileStamp {
     ino: u64,
     #[cfg(unix)]
     dev: u64,
+    #[cfg(unix)]
+    mode: u32,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
 }
 
 fn stat_shares_file(path: &Path) -> Option<SharesFileStamp> {
@@ -251,6 +291,9 @@ fn stat_shares_file(path: &Path) -> Option<SharesFileStamp> {
             modified: meta.modified().ok(),
             ino: meta.ino(),
             dev: meta.dev(),
+            mode: meta.mode(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
         })
     }
     #[cfg(not(unix))]
@@ -459,7 +502,6 @@ impl DaemonInner {
             (
                 Arc::clone(&running.endpoint),
                 Arc::clone(&running.self_dial_slot),
-                Arc::clone(&running.host_cancel_slot),
                 running.cancel.clone(),
                 existing_server,
                 finished_host,
@@ -467,15 +509,8 @@ impl DaemonInner {
             )
         };
 
-        let (
-            endpoint,
-            self_dial_slot,
-            host_cancel_slot,
-            pen_cancel,
-            existing_server,
-            finished_host,
-            start_gen,
-        ) = snapshot;
+        let (endpoint, self_dial_slot, pen_cancel, existing_server, finished_host, start_gen) =
+            snapshot;
 
         if let Some(stale) = finished_host {
             stop_embedded_host(stale, &self_dial_slot, &endpoint).await;
@@ -491,6 +526,38 @@ impl DaemonInner {
             return;
         }
 
+        // Push verified Layer-0 state into any running embedded HostdServer BEFORE checking
+        // `if !should_run` so demotion (`SetDeviceHost(false)`) and self-revocation
+        // (`RevokeDevice(self)`) trigger `self_revoked = true` and `HostdServer::run`'s
+        // `clear_acme_disk_certs_on_quarantine` path (`P1-3`).
+        if let (Some(hostd), Some(state)) = (&existing_server, &authority_state) {
+            let (cur_seq, cur_hash) = hostd.acl().head_seq_and_hash().await;
+            let cur_min_epoch = hostd.acl().min_owner_epoch();
+            let same_head = state.head_seq() == cur_seq
+                && state.head_hash() == cur_hash
+                && state.owner_epoch() == cur_min_epoch;
+            let stale_behind_gossip =
+                state.head_seq() < cur_seq && state.owner_epoch() <= cur_min_epoch;
+
+            if !same_head
+                && !stale_behind_gossip
+                && let Err(err) = hostd
+                    .acl()
+                    .replace_verified_authority_state(state.clone(), BTreeMap::new())
+                    .await
+            {
+                warn!(
+                    group_id = %gid.to_hex(),
+                    pen = %rec.pen_slug,
+                    %err,
+                    "embedded HostdServer rejected updated AuthorityState; failing closed"
+                );
+                hostd.acl().fail_closed_unverified_state(&err.to_string());
+                self.stop_embedded_host_for_pen_locked(&gid).await;
+                return;
+            }
+        }
+
         let shares_res = has_local_opt_in_shares(&self.config.state_dir, &gid);
         if let Err(ref err) = shares_res {
             warn!(
@@ -501,6 +568,9 @@ impl DaemonInner {
             );
         }
 
+        let host_demoted_or_revoked = authority_state
+            .as_ref()
+            .is_some_and(|st| !st.is_host_active(&rec.device_pubkey));
         let state_allows_hosting = authority_state.as_ref().is_some_and(|st| {
             st.is_host_active(&rec.device_pubkey) && !st.is_frozen() && !st.is_pending_delete()
         });
@@ -520,6 +590,11 @@ impl DaemonInner {
                     let _ = endpoint.set_alpns(Vec::new());
                 }
             }
+            // Clear cached ACME certs on disk for offline demotion (`existing_server == None`)
+            // and as defense-in-depth after live demotion/self-revocation (`P1-3`).
+            if host_demoted_or_revoked {
+                clear_pen_acme_certs_on_disk(&self.config.state_dir, &gid).await;
+            }
             return;
         }
 
@@ -527,34 +602,9 @@ impl DaemonInner {
             return;
         };
 
-        // Case A: Embedded HostdServer is already running — push live AuthorityState + admission.
+        // Case A: Embedded HostdServer is already running (AuthorityState already pushed above)
+        // — reconcile pen_slug_binding / admission_voucher updates.
         if let Some(hostd) = existing_server {
-            let (cur_seq, cur_hash) = hostd.acl().head_seq_and_hash().await;
-            let cur_min_epoch = hostd.acl().min_owner_epoch();
-            let same_head = state.head_seq() == cur_seq
-                && state.head_hash() == cur_hash
-                && state.owner_epoch() == cur_min_epoch;
-            let stale_behind_gossip =
-                state.head_seq() < cur_seq && state.owner_epoch() <= cur_min_epoch;
-
-            if !same_head
-                && !stale_behind_gossip
-                && let Err(err) = hostd
-                    .acl()
-                    .replace_verified_authority_state(state, BTreeMap::new())
-                    .await
-            {
-                warn!(
-                    group_id = %gid.to_hex(),
-                    pen = %rec.pen_slug,
-                    %err,
-                    "embedded HostdServer rejected updated AuthorityState; failing closed"
-                );
-                hostd.acl().fail_closed_unverified_state(&err.to_string());
-                self.stop_embedded_host_for_pen_locked(&gid).await;
-                return;
-            }
-
             let candidate_binding = rec.pen_slug_binding.clone().or_else(|| {
                 rec.directory
                     .as_ref()
@@ -668,8 +718,7 @@ impl DaemonInner {
                 && Arc::ptr_eq(&running.endpoint, &endpoint)
                 && running.embedded_host.is_none()
             {
-                host_cancel_slot.store(Arc::new(host_cancel));
-                self_dial_slot.store(Arc::new(Some(server)));
+                self_dial_slot.store(Arc::new(Some((server, host_cancel))));
                 running.embedded_host = Some(handle);
                 true
             } else {
@@ -861,12 +910,292 @@ mod tests {
         }
     }
 
-    fn strip_cfg_test_tail(src: &str) -> &str {
-        if let Some(idx) = src.find("#[cfg(test)]") {
-            &src[..idx]
-        } else {
-            src
+    /// Advances `i` past a Rust string literal (`"..."`, `b"..."`), raw string (`r#"..."#`,
+    /// `br#"..."#`), char literal (`'a'`), line comment (`//...`), or nested block comment
+    /// (`/* ... */`). Returns `true` if a literal or comment was consumed.
+    fn skip_rust_comment_or_literal(bytes: &[u8], i: &mut usize) -> bool {
+        let n = bytes.len();
+        if *i >= n {
+            return false;
         }
+        // Line comment
+        if bytes[*i] == b'/' && *i + 1 < n && bytes[*i + 1] == b'/' {
+            *i += 2;
+            while *i < n && bytes[*i] != b'\n' {
+                *i += 1;
+            }
+            return true;
+        }
+        // Nested block comment
+        if bytes[*i] == b'/' && *i + 1 < n && bytes[*i + 1] == b'*' {
+            *i += 2;
+            let mut depth = 1usize;
+            while *i < n && depth > 0 {
+                if bytes[*i] == b'/' && *i + 1 < n && bytes[*i + 1] == b'*' {
+                    depth += 1;
+                    *i += 2;
+                } else if bytes[*i] == b'*' && *i + 1 < n && bytes[*i + 1] == b'/' {
+                    depth -= 1;
+                    *i += 2;
+                } else {
+                    *i += 1;
+                }
+            }
+            return true;
+        }
+        // Raw string: r#"..."#, br#"..."#, cr#"..."#
+        let raw_start = if bytes[*i] == b'r' {
+            Some(*i + 1)
+        } else if matches!(bytes[*i], b'b' | b'c') && *i + 1 < n && bytes[*i + 1] == b'r' {
+            Some(*i + 2)
+        } else {
+            None
+        };
+        if let Some(mut j) = raw_start {
+            let mut hashes = 0usize;
+            while j < n && bytes[j] == b'#' {
+                hashes += 1;
+                j += 1;
+            }
+            if j < n && bytes[j] == b'"' {
+                j += 1;
+                while j < n {
+                    if bytes[j] == b'"' {
+                        let mut k = j + 1;
+                        let mut matched = 0usize;
+                        while k < n && matched < hashes && bytes[k] == b'#' {
+                            matched += 1;
+                            k += 1;
+                        }
+                        if matched == hashes {
+                            *i = k;
+                            return true;
+                        }
+                    }
+                    j += 1;
+                }
+                *i = n;
+                return true;
+            }
+        }
+        // Normal / byte / c string literal
+        let str_quote = if bytes[*i] == b'"' {
+            Some(*i)
+        } else if matches!(bytes[*i], b'b' | b'c') && *i + 1 < n && bytes[*i + 1] == b'"' {
+            Some(*i + 1)
+        } else {
+            None
+        };
+        if let Some(q) = str_quote {
+            let mut j = q + 1;
+            while j < n {
+                if bytes[j] == b'\\' {
+                    j = (j + 2).min(n);
+                } else if bytes[j] == b'"' {
+                    *i = j + 1;
+                    return true;
+                } else {
+                    j += 1;
+                }
+            }
+            *i = n;
+            return true;
+        }
+        // Char / byte literal (avoid confusing lifetimes like `'a` with char literals)
+        if bytes[*i] == b'\'' {
+            if *i + 2 < n && bytes[*i + 1] == b'\\' {
+                let mut j = *i + 3;
+                while j < n && bytes[j] != b'\'' && bytes[j] != b'\n' {
+                    j += 1;
+                }
+                if j < n && bytes[j] == b'\'' {
+                    *i = j + 1;
+                    return true;
+                }
+            } else if *i + 2 < n && bytes[*i + 2] == b'\'' {
+                *i += 3;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Checks if `bytes[pos..]` starts a `#[cfg(test)]` outer attribute (tolerating internal
+    /// whitespace) and returns the index immediately after its closing `]`.
+    fn match_cfg_test_attr(bytes: &[u8], pos: usize) -> Option<usize> {
+        let n = bytes.len();
+        if pos + 2 > n || bytes[pos] != b'#' || bytes[pos + 1] != b'[' {
+            return None;
+        }
+        let mut i = pos + 2;
+        let mut depth = 1usize;
+        let start = i;
+        while i < n && depth > 0 {
+            if skip_rust_comment_or_literal(bytes, &mut i) {
+                continue;
+            }
+            match bytes[i] {
+                b'[' => depth += 1,
+                b']' => depth -= 1,
+                _ => {}
+            }
+            i += 1;
+        }
+        if depth != 0 {
+            return None;
+        }
+        let inner = std::str::from_utf8(&bytes[start..i - 1]).ok()?;
+        let compact: String = inner.chars().filter(|c| !c.is_whitespace()).collect();
+        (compact == "cfg(test)").then_some(i)
+    }
+
+    /// Strips ONLY actual `#[cfg(test)]`-annotated items/blocks from Rust source while
+    /// preserving all following production code (including files that declare
+    /// `#[cfg(test)] mod tests;` or `#[cfg(test)] use ...;` near the top of the file) and
+    /// preserving original line numbers (`P2-1`).
+    fn strip_cfg_test_items(src: &str) -> String {
+        let bytes = src.as_bytes();
+        let n = bytes.len();
+        let mut out = String::with_capacity(n);
+        let mut i = 0usize;
+
+        while i < n {
+            let start_i = i;
+            if skip_rust_comment_or_literal(bytes, &mut i) {
+                out.push_str(&src[start_i..i]);
+                continue;
+            }
+            if let Some(after_attr) = match_cfg_test_attr(bytes, i) {
+                let mut j = after_attr;
+                // Skip any stacked outer attributes (e.g. `#[allow(...)]`), comments, and
+                // whitespace before the annotated item itself.
+                loop {
+                    while j < n && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    let before = j;
+                    if skip_rust_comment_or_literal(bytes, &mut j) {
+                        continue;
+                    }
+                    if j + 1 < n && bytes[j] == b'#' && bytes[j + 1] == b'[' {
+                        j += 2;
+                        let mut adepth = 1usize;
+                        while j < n && adepth > 0 {
+                            if skip_rust_comment_or_literal(bytes, &mut j) {
+                                continue;
+                            }
+                            match bytes[j] {
+                                b'[' => adepth += 1,
+                                b']' => adepth -= 1,
+                                _ => {}
+                            }
+                            j += 1;
+                        }
+                        continue;
+                    }
+                    if j == before {
+                        break;
+                    }
+                }
+
+                // Skip the single item annotated by `#[cfg(test)]`: either up to `;` at
+                // delimiter depth 0 (e.g. `mod tests;`, `use ...;`) or through the matching
+                // closing `}` of its block body (e.g. `mod tests { ... }`, `fn f() { ... }`).
+                let mut brace_depth = 0usize;
+                let mut paren_depth = 0usize;
+                let mut bracket_depth = 0usize;
+                while j < n {
+                    if skip_rust_comment_or_literal(bytes, &mut j) {
+                        continue;
+                    }
+                    match bytes[j] {
+                        b'(' => {
+                            paren_depth += 1;
+                            j += 1;
+                        }
+                        b')' => {
+                            paren_depth = paren_depth.saturating_sub(1);
+                            j += 1;
+                        }
+                        b'[' => {
+                            bracket_depth += 1;
+                            j += 1;
+                        }
+                        b']' => {
+                            bracket_depth = bracket_depth.saturating_sub(1);
+                            j += 1;
+                        }
+                        b'{' => {
+                            brace_depth += 1;
+                            j += 1;
+                        }
+                        b'}' => {
+                            j += 1;
+                            if brace_depth > 0 {
+                                brace_depth -= 1;
+                                if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 {
+                                    break;
+                                }
+                            }
+                        }
+                        b';' if brace_depth == 0 && paren_depth == 0 && bracket_depth == 0 => {
+                            j += 1;
+                            break;
+                        }
+                        _ => j += 1,
+                    }
+                }
+                // Preserve exact line numbering for diagnostics.
+                for &b in &bytes[start_i..j] {
+                    if b == b'\n' {
+                        out.push('\n');
+                    }
+                }
+                i = j;
+                continue;
+            }
+
+            let ch = src[i..].chars().next().expect("valid utf-8 boundary");
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out
+    }
+
+    #[test]
+    fn strip_cfg_test_items_preserves_production_code_after_mod_tests_decl() {
+        let sample = r#"
+mod tunnel;
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(test)]
+use std::collections::HashMap;
+
+pub fn prod_after_decl() {
+    call_real_prod_fn();
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+mod inline_tests {
+    fn helper() {
+        let decoy = "}";
+        /* nested /* } */ comment */
+        handle_duplex_web_stream();
+    }
+}
+
+pub fn prod_after_inline_mod() {
+    still_audited();
+}
+"#;
+        let stripped = strip_cfg_test_items(sample);
+        assert!(stripped.contains("call_real_prod_fn()"));
+        assert!(stripped.contains("still_audited()"));
+        assert!(!stripped.contains("mod tests;"));
+        assert!(!stripped.contains("handle_duplex_web_stream"));
     }
 
     #[test]
@@ -876,44 +1205,54 @@ mod tests {
         collect_rs_files(&cli_src_dir, &mut files);
         files.sort();
 
-        let mut call_sites: Vec<(String, usize, String)> = Vec::new();
+        let mut self_dial_sites: Vec<(String, usize, String)> = Vec::new();
+        let mut forbidden_bypass_sites: Vec<(String, usize, String)> = Vec::new();
         for path in files {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if name == "tests.rs" || name.ends_with("_tests.rs") {
                 continue;
             }
             let content = std::fs::read_to_string(&path).expect("read source file");
-            let prod_code = strip_cfg_test_tail(&content);
+            let prod_code = strip_cfg_test_items(&content);
+            let rel = path
+                .strip_prefix(&cli_src_dir)
+                .unwrap_or(&path)
+                .display()
+                .to_string();
             for (idx, line) in prod_code.lines().enumerate() {
                 let trimmed = line.trim();
                 if trimmed.starts_with("//") {
                     continue;
                 }
                 if trimmed.contains("handle_self_dial_web_stream") {
-                    let rel = path
-                        .strip_prefix(&cli_src_dir)
-                        .unwrap_or(&path)
-                        .display()
-                        .to_string();
-                    call_sites.push((rel, idx + 1, trimmed.to_owned()));
+                    self_dial_sites.push((rel.clone(), idx + 1, trimmed.to_owned()));
+                }
+                if trimmed.contains("handle_duplex_web_stream")
+                    || trimmed.contains("handle_tls_stream")
+                {
+                    forbidden_bypass_sites.push((rel.clone(), idx + 1, trimmed.to_owned()));
                 }
             }
         }
 
         assert_eq!(
-            call_sites.len(),
+            self_dial_sites.len(),
             1,
-            "handle_self_dial_web_stream must appear at EXACTLY ONE production call site across crates/hogman-cli/src, found: {call_sites:?}"
+            "handle_self_dial_web_stream must appear at EXACTLY ONE production call site across crates/hogman-cli/src, found: {self_dial_sites:?}"
         );
-        let (rel_path, line_no, _) = &call_sites[0];
+        let (rel_path, line_no, _) = &self_dial_sites[0];
         assert!(
             rel_path.ends_with("daemon/hosting.rs") || rel_path.ends_with("daemon\\hosting.rs"),
             "single self-dial call site must live in daemon/hosting.rs, found {rel_path}:{line_no}"
         );
+        assert!(
+            forbidden_bypass_sites.is_empty(),
+            "handle_duplex_web_stream and handle_tls_stream MUST appear at ZERO production call sites in crates/hogman-cli/src, found: {forbidden_bypass_sites:?}"
+        );
 
         let hosting_src = std::fs::read_to_string(cli_src_dir.join("daemon").join("hosting.rs"))
             .expect("read hosting.rs");
-        let prod_hosting = strip_cfg_test_tail(&hosting_src);
+        let prod_hosting = strip_cfg_test_items(&hosting_src);
         let fn_start = prod_hosting
             .find("fn open_local_self_dial(")
             .expect("open_local_self_dial function must exist");
@@ -921,12 +1260,8 @@ mod tests {
         let fn_end = fn_body.find("\n}").expect("end of open_local_self_dial");
         let fn_slice = &fn_body[..fn_end];
         assert!(
-            fn_slice.contains("local_peer_id()"),
-            "open_local_self_dial MUST bind peer_pubkey strictly from endpoint().local_peer_id():\n{fn_slice}"
-        );
-        assert!(
-            fn_slice.contains("handle_self_dial_web_stream(local_device_pubkey, stream, cancel)"),
-            "open_local_self_dial MUST pass local_device_pubkey derived from local_peer_id():\n{fn_slice}"
+            fn_slice.contains("handle_self_dial_web_stream(stream, cancel)"),
+            "open_local_self_dial MUST invoke HostdServer::handle_self_dial_web_stream(stream, cancel) with no caller-supplied peer_pubkey:\n{fn_slice}"
         );
     }
 }

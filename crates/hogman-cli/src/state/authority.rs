@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use hogman_dag::{
     AuthorityState, CanonicalCbor, CheckpointBlob, Ed25519PublicKey, EntryHash,
-    FreshnessAttestation, GroupId, LogOp, SignedLogEntry,
+    EquivocationOutcome, FreshnessAttestation, GroupId, LogOp, SignedLogEntry,
 };
 
 use crate::{CliError, Result};
@@ -307,6 +307,8 @@ struct PersistedClientAuthorityLog {
     pinned_pk_owner: Option<Ed25519PublicKey>,
     #[serde(default = "default_client_log_min_owner_epoch")]
     min_owner_epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    equivocation_entry_cbor_hex: Option<String>,
 }
 
 fn apply_verified_state_progress_to_record(
@@ -434,6 +436,24 @@ pub(super) fn write_pen_authority_log_prebuilt_locked(
     entries_cbor_hex: Vec<String>,
     checkpoints_cbor_hex: BTreeMap<u64, String>,
 ) -> Result<bool> {
+    write_pen_authority_log_prebuilt_with_equiv_locked(
+        root_dir,
+        disk_rec,
+        state,
+        entries_cbor_hex,
+        checkpoints_cbor_hex,
+        None,
+    )
+}
+
+fn write_pen_authority_log_prebuilt_with_equiv_locked(
+    root_dir: &Path,
+    disk_rec: &mut PenClientRecord,
+    state: &AuthorityState,
+    entries_cbor_hex: Vec<String>,
+    checkpoints_cbor_hex: BTreeMap<u64, String>,
+    equivocation_entry_cbor_hex: Option<String>,
+) -> Result<bool> {
     // Re-verify against the latest on-disk pin under the exclusive state lock so a
     // concurrent writer's advanced head_seq/owner_epoch can never be rolled back.
     disk_rec.verify_authority_state(state)?;
@@ -444,6 +464,7 @@ pub(super) fn write_pen_authority_log_prebuilt_locked(
         pinned_genesis_hash: Some(state.genesis_hash()),
         pinned_pk_owner: Some(state.genesis_pk_owner()),
         min_owner_epoch: effective_min_owner_epoch,
+        equivocation_entry_cbor_hex,
     };
     let bytes = serde_json::to_vec_pretty(&payload)
         .map_err(|err| CliError::Config(format!("failed serializing authority log: {err}")))?;
@@ -569,6 +590,101 @@ impl ClientStore {
         Ok(state)
     }
 
+    /// Verifies and ingests either a full Layer-0 log (starting at Genesis) OR incremental
+    /// delta/gossip/push entries (including proven active-epoch equivocation conflicts at
+    /// `seq <= head_seq`) against the locally persisted `logs/<group_id>.json`.
+    ///
+    /// When a verified active-epoch `pk_owner` conflicting entry proves equivocation, transitions
+    /// the in-memory state to `is_frozen() == true` and persists the self-verifying conflicting
+    /// proof entry alongside `logs/<group_id>.json` so subsequent reloads remain frozen (`P2-3`).
+    pub fn verify_and_ingest_entries(
+        &mut self,
+        group_id: &GroupId,
+        entries: Vec<(SignedLogEntry, Option<CheckpointBlob>)>,
+    ) -> Result<AuthorityState> {
+        let (genesis_hash, genesis_pk_owner) = {
+            let Some(rec) = self.pens.get(group_id) else {
+                return Err(CliError::Config(
+                    "pen not found in client store".to_string(),
+                ));
+            };
+            (rec.genesis_hash, rec.genesis_pk_owner)
+        };
+        if entries.is_empty() {
+            return Err(CliError::Config(
+                "ingested entries list is empty".to_string(),
+            ));
+        }
+
+        let existing_opt = self.load_pen_authority_log(group_id)?;
+        let was_already_frozen = existing_opt.as_ref().is_some_and(AuthorityState::is_frozen);
+
+        let (mut state, remaining): (
+            AuthorityState,
+            Vec<(SignedLogEntry, Option<CheckpointBlob>)>,
+        ) = match existing_opt {
+            Some(existing) => (existing, entries),
+            None => {
+                let mut iter = entries.into_iter();
+                let (genesis, _) = iter.next().expect("checked non-empty");
+                let state = AuthorityState::from_genesis(genesis)?;
+                if state.group_id() != *group_id {
+                    return Err(CliError::Config(
+                        "ingested Genesis group_id does not match pinned pen record".to_string(),
+                    ));
+                }
+                state.verify_genesis_and_epoch_pin(&genesis_hash, &genesis_pk_owner, 1)?;
+                (state, iter.collect())
+            }
+        };
+
+        let mut equiv_proof: Option<SignedLogEntry> = None;
+        for (entry, blob) in remaining {
+            if entry.body.seq <= state.head_seq() {
+                match state.observe_conflicting_entry(&entry) {
+                    Ok(EquivocationOutcome::Identical)
+                    | Ok(EquivocationOutcome::IgnoredRetiredEpoch { .. }) => continue,
+                    Ok(EquivocationOutcome::Frozen { .. }) => {
+                        equiv_proof = Some(entry);
+                        break;
+                    }
+                    Err(err) => {
+                        if state.is_frozen() {
+                            break;
+                        }
+                        return Err(err.into());
+                    }
+                }
+            } else {
+                if state.is_frozen() && !matches!(entry.body.op, LogOp::RotateOwner(_)) {
+                    break;
+                }
+                match state.apply_entry(entry, blob) {
+                    Ok(_) => {
+                        if !state.is_frozen() {
+                            equiv_proof = None;
+                        }
+                    }
+                    Err(hogman_dag::DagError::Equivocation { .. }) if state.is_frozen() => {
+                        break;
+                    }
+                    Err(err) => return Err(err.into()),
+                }
+            }
+        }
+
+        self.pens
+            .get(group_id)
+            .expect("checked present")
+            .verify_authority_state(&state)?;
+
+        // Preserve any previously persisted equivocation proof if already frozen and unchanged.
+        if !was_already_frozen || equiv_proof.is_some() || !state.is_frozen() {
+            self.save_pen_authority_log_with_equivocation(&state, equiv_proof.as_ref())?;
+        }
+        Ok(state)
+    }
+
     /// Atomically persists a verified pen's Layer-0 authority log to `logs/<group_id>.json`
     /// with `0600` permissions on Unix.
     ///
@@ -576,6 +692,14 @@ impl ClientStore {
     /// enforces `verify_genesis_and_epoch_pin`, and monotonically bumps `min_owner_epoch`
     /// when a higher verified `owner_epoch` is observed (`#4324 #2c, #3`).
     pub fn save_pen_authority_log(&mut self, state: &AuthorityState) -> Result<()> {
+        self.save_pen_authority_log_with_equivocation(state, None)
+    }
+
+    fn save_pen_authority_log_with_equivocation(
+        &mut self,
+        state: &AuthorityState,
+        equivocation_proof: Option<&SignedLogEntry>,
+    ) -> Result<()> {
         let gid = state.group_id();
         let Some(rec) = self.pens.get(&gid) else {
             return Err(CliError::Config(
@@ -585,6 +709,10 @@ impl ClientStore {
         rec.verify_authority_state(state)?;
 
         let (entries_cbor_hex, checkpoints_cbor_hex) = serialize_authority_log_entries(state)?;
+        let equivocation_entry_cbor_hex = match equivocation_proof {
+            Some(proof) => Some(hex::encode(proof.to_canonical_cbor()?)),
+            None => None,
+        };
         let root_dir = self.root_dir.clone();
         self.with_exclusive_pen_tx(move |merged| {
             let Some(disk_rec) = merged.get_mut(&gid) else {
@@ -593,12 +721,13 @@ impl ClientStore {
                         .to_string(),
                 ));
             };
-            write_pen_authority_log_prebuilt_locked(
+            write_pen_authority_log_prebuilt_with_equiv_locked(
                 &root_dir,
                 disk_rec,
                 state,
                 entries_cbor_hex,
                 checkpoints_cbor_hex,
+                equivocation_entry_cbor_hex,
             )
         })
     }
@@ -801,7 +930,7 @@ pub fn load_authority_state_from_file_with_pin(
             &tail,
         )?)
     };
-    if contiguous {
+    let mut state = if contiguous {
         let mut iter = entries.into_iter();
         let genesis = iter.next().expect("checked non-empty");
         let mut state = AuthorityState::from_genesis(genesis)?;
@@ -815,8 +944,17 @@ pub fn load_authority_state_from_file_with_pin(
             expected_genesis_pk_owner,
             effective_min_owner_epoch,
         )?;
-        Ok(state)
+        state
     } else {
-        reconstruct_from_checkpoint()
+        reconstruct_from_checkpoint()?
+    };
+
+    if let Some(ref eq_hex) = persisted.equivocation_entry_cbor_hex {
+        let eq_raw = hex::decode(eq_hex)
+            .map_err(|err| CliError::Config(format!("invalid equivocation entry hex: {err}")))?;
+        let eq_entry = SignedLogEntry::from_canonical_cbor(&eq_raw)?;
+        let _ = state.observe_conflicting_entry(&eq_entry)?;
     }
+
+    Ok(state)
 }

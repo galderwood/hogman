@@ -28,7 +28,9 @@ use crate::ops::{self, SyncPenOutcome};
 use crate::state::{ClientStore, LocalFileKeychain, PenLifecycleStatus};
 
 use super::DaemonConfig;
-use super::hosting::{EmbeddedHostHandle, HostCancelSlot, SelfDialSlot, stop_embedded_host};
+use super::hosting::{
+    EmbeddedHostHandle, SelfDialSlot, clear_pen_acme_certs_on_disk, stop_embedded_host,
+};
 use super::lock_log::DaemonLockGuard;
 use super::reconcile::LockFreeSyncOutcome;
 use super::resolver::LivePenRouteTable;
@@ -46,7 +48,6 @@ pub(super) struct RunningPen {
     pub(super) head_seq: Arc<AtomicU64>,
     pub(super) allowed_relays: Vec<Url>,
     pub(super) self_dial_slot: SelfDialSlot,
-    pub(super) host_cancel_slot: HostCancelSlot,
     pub(super) embedded_host: Option<EmbeddedHostHandle>,
     pub(super) registered_endpoint_ports: Vec<u16>,
     pub(super) registered_proxy_port: u16,
@@ -337,19 +338,15 @@ impl DaemonRuntime {
         let runtime = Self { inner };
         runtime.refresh_from_store().await?;
 
-        // Phase 2 legacy hostd cutover: only after active pen endpoints are confirmed live,
-        // zeroize & unlink legacy <state_dir>/hostd.key and <state_dir>/hostd.json.
-        let active_ids: HashSet<GroupId> = runtime
-            .inner
-            .active_pens
-            .lock()
-            .await
-            .keys()
-            .copied()
-            .collect();
+        // Phase 2 legacy hostd cutover (G9 / P2-2): only after active pen endpoints AND any
+        // expected embedded HostdServer are confirmed live, zeroize & unlink legacy
+        // <state_dir>/hostd.key and <state_dir>/hostd.json. If hosting was expected for a pen
+        // (active host + local shares configured or unreadable) and embedded HostdServer failed
+        // to start, omit that pen so hostd.key and hostd.json stay intact for rollback!
+        let confirmed_cutover_pens = runtime.inner.confirmed_legacy_cutover_pens().await;
         match crate::service::finalize_legacy_hostd_cleanup(
             &runtime.inner.config.state_dir,
-            &active_ids,
+            &confirmed_cutover_pens,
         ) {
             Ok(removed) if !removed.is_empty() => {
                 info!(
@@ -429,6 +426,17 @@ impl DaemonRuntime {
             .await
             .get(group_id)
             .map(|p| p.endpoint.local_addr())
+    }
+
+    /// Returns the synchronously bound local IP sockets of `group_id`'s shared
+    /// [`ManagedPenEndpoint`], if running.
+    pub async fn pen_bound_sockets(&self, group_id: &GroupId) -> Option<Vec<SocketAddr>> {
+        self.inner
+            .active_pens
+            .lock()
+            .await
+            .get(group_id)
+            .map(|p| p.endpoint.bound_sockets())
     }
 
     /// Returns `true` iff `group_id` currently has an active embedded [`hogman_hostd::HostdServer`].
@@ -527,6 +535,76 @@ impl DaemonInner {
             .map(|rt| rt.handle().clone())
     }
 
+    /// Computes the set of running pens confirmed safe for Phase 2 legacy `hostd.key`/
+    /// `hostd.json` cleanup (`P2-2`): includes `gid` ONLY if its embedded `HostdServer` is live
+    /// OR hosting is confirmed not expected (`!is_host_active` or no local shares in
+    /// `pens/<gid>/shares.json`).
+    async fn confirmed_legacy_cutover_pens(&self) -> HashSet<GroupId> {
+        let running_snapshot: Vec<(GroupId, bool)> = {
+            let pens = self.active_pens.lock().await;
+            pens.iter()
+                .map(|(gid, running)| {
+                    let embedded_live = running
+                        .embedded_host
+                        .as_ref()
+                        .is_some_and(|h| !h.run_task.is_finished());
+                    (*gid, embedded_live)
+                })
+                .collect()
+        };
+
+        let mut confirmed = HashSet::new();
+        let mut needs_disk_check = Vec::new();
+        for (gid, embedded_live) in running_snapshot {
+            if embedded_live {
+                confirmed.insert(gid);
+            } else {
+                needs_disk_check.push(gid);
+            }
+        }
+        if needs_disk_check.is_empty() {
+            return confirmed;
+        }
+
+        let _guard = self.store_lock.lock().await;
+        let Ok(mut store) = ClientStore::open(self.config.state_dir.clone()) else {
+            return confirmed;
+        };
+        for gid in needs_disk_check {
+            let Some(rec) = store.get_pen(&gid).cloned() else {
+                continue;
+            };
+            let host_active = match store.load_pen_authority_log(&gid) {
+                Ok(Some(st)) => {
+                    st.is_host_active(&rec.device_pubkey)
+                        && !st.is_frozen()
+                        && !st.is_pending_delete()
+                }
+                Ok(None) => rec.is_host,
+                Err(_) => true, // Fail closed: preserve legacy files if authority log cannot be read.
+            };
+            if !host_active {
+                confirmed.insert(gid);
+                continue;
+            }
+            let shares_path = ops::default_shares_file_path(&self.config.state_dir, &gid);
+            let shares_confirmed_empty = match ops::load_local_shares_file_optional(&shares_path) {
+                Ok(None) => true,
+                Ok(Some(f)) => f.shares.is_empty(),
+                Err(_) => false, // Corrupt/invalid shares.json caused hosting startup failure -> keep legacy files!
+            };
+            if shares_confirmed_empty {
+                confirmed.insert(gid);
+            } else {
+                warn!(
+                    group_id = %gid.to_hex(),
+                    "preserving legacy hostd.key and hostd.json for rollback because embedded HostdServer did not start for an expected host pen"
+                );
+            }
+        }
+        confirmed
+    }
+
     pub(super) async fn ingest_verified_layer0_entries(
         self: &Arc<Self>,
         group_id: &GroupId,
@@ -540,9 +618,10 @@ impl DaemonInner {
                 .get_pen(group_id)
                 .cloned()
                 .ok_or_else(|| anyhow::anyhow!("pen {} not found", group_id.to_hex()))?;
-            // `verify_and_sync_entries` atomically persists `logs/<group_id>.json` before
-            // advancing `client_state.json` pins.
-            let state = store.verify_and_sync_entries(group_id, entries)?;
+            // `verify_and_ingest_entries` handles both full Genesis logs and incremental
+            // gossip/push deltas (including proven active-epoch equivocation conflicts),
+            // atomically persisting `logs/<group_id>.json` before advancing pins (`P2-3`).
+            let state = store.verify_and_ingest_entries(group_id, entries)?;
             evaluate_local_state_transition(
                 &mut store,
                 &keychain,
@@ -556,6 +635,9 @@ impl DaemonInner {
             && outcome.layer0_revocation_confirmed
         {
             self.teardown_pen(group_id, true, false).await;
+            if outcome.revoked {
+                clear_pen_acme_certs_on_disk(&self.config.state_dir, group_id).await;
+            }
             self.publish_snapshots().await;
         } else {
             self.refresh_from_store().await?;

@@ -14,10 +14,8 @@ use crate::daemon::RotatingDaemonLog;
 /// Bounded channel capacity for TUI tracing log lines (`CC-08`).
 pub const TUI_LOG_CHANNEL_CAPACITY: usize = 256;
 
-/// Hard per-event buffer cap (`16 KiB`) for [`TuiAwareWriter`] (`CC-08`).
+/// Hard per-event buffer cap (`16 KiB`) for [`TuiAwareWriter`] (`CC-08`, `D-56`).
 pub const MAX_TRACING_EVENT_BYTES: usize = 16 * 1024;
-
-const TRUNCATION_MARKER: &str = " [truncated]";
 
 static TUI_ACTIVE: AtomicBool = AtomicBool::new(false);
 static TUI_LOG_TX: OnceLock<Mutex<Option<mpsc::Sender<String>>>> = OnceLock::new();
@@ -88,99 +86,61 @@ pub struct TuiAwareMakeWriter;
 pub enum TuiAwareWriter {
     Stderr {
         buf: Vec<u8>,
-        truncated: bool,
+        total_bytes: usize,
     },
     TuiBuffer {
         buf: Vec<u8>,
-        truncated: bool,
+        total_bytes: usize,
     },
     DaemonLogAndStderr {
         buf: Vec<u8>,
-        truncated: bool,
+        total_bytes: usize,
         sink: Arc<RotatingDaemonLog>,
     },
 }
 
-/// Extra boundary slack captured beyond [`MAX_TRACING_EVENT_BYTES`] so token redaction
-/// (`PIG-XXXX-XXXX`, `hoginv_...`, `hgd1....`) runs over complete boundary-straddling tokens
-/// before final UTF-8 char-boundary truncation (`TR-08`).
-const REDACT_BOUNDARY_SLACK_BYTES: usize = 64;
-
-fn append_bounded(buf: &mut Vec<u8>, truncated: &mut bool, data: &[u8]) {
-    let capture_limit = MAX_TRACING_EVENT_BYTES + REDACT_BOUNDARY_SLACK_BYTES;
-    if buf.len().saturating_add(data.len()) > MAX_TRACING_EVENT_BYTES {
-        *truncated = true;
-    }
-    let remaining = capture_limit.saturating_sub(buf.len());
-    if remaining == 0 {
+fn append_bounded(buf: &mut Vec<u8>, total_bytes: &mut usize, data: &[u8]) {
+    *total_bytes = total_bytes.saturating_add(data.len());
+    if *total_bytes > MAX_TRACING_EVENT_BYTES {
+        // D-56: omit oversized events wholesale without retaining payload bytes so no secret
+        // token (including long `hgd1.` door keys or `hoginv_` invites) can ever be split at a
+        // cut boundary and survive redaction.
+        buf.clear();
         return;
     }
-    let take = data.len().min(remaining);
-    buf.extend_from_slice(&data[..take]);
+    buf.extend_from_slice(data);
 }
 
-/// Drops any incomplete trailing UTF-8 byte sequence (1..=3 bytes) caused by an arbitrary byte cut
-/// so `String::from_utf8_lossy` never injects a stray `\u{FFFD}` at the truncation boundary.
-fn trim_incomplete_trailing_utf8(bytes: &[u8]) -> &[u8] {
-    let mut end = bytes.len();
-    let mut start = end.saturating_sub(4);
-    while start < end {
-        match std::str::from_utf8(&bytes[start..end]) {
-            Ok(_) => break,
-            Err(err) if err.error_len().is_none() => {
-                end = start + err.valid_up_to();
-                break;
-            }
-            Err(err) => {
-                start += err.valid_up_to() + err.error_len().unwrap_or(1);
-            }
-        }
-    }
-    &bytes[..end]
-}
-
-fn floor_char_boundary_idx(s: &str, max_bytes: usize) -> usize {
-    if max_bytes >= s.len() {
-        return s.len();
-    }
-    let mut idx = max_bytes;
-    while idx > 0 && !s.is_char_boundary(idx) {
-        idx -= 1;
-    }
-    idx
-}
-
-fn format_scrubbed_event(buf: &[u8], truncated: bool, preserve_newline: bool) -> String {
-    let effective = if truncated {
-        trim_incomplete_trailing_utf8(buf)
-    } else {
-        buf
-    };
-    let raw = String::from_utf8_lossy(effective);
-    let scrubbed = crate::registry_client::redact_invite_tokens(&raw);
-    if !truncated {
+fn format_scrubbed_event(buf: &[u8], total_bytes: usize, preserve_newline: bool) -> String {
+    if total_bytes > MAX_TRACING_EVENT_BYTES {
         return if preserve_newline {
-            scrubbed
+            format!(
+                "<tracing event omitted: {total_bytes} bytes exceeds {MAX_TRACING_EVENT_BYTES}>\n"
+            )
         } else {
-            scrubbed.trim_end_matches(['\r', '\n']).to_owned()
+            format!(
+                "<tracing event omitted: {total_bytes} bytes exceeds {MAX_TRACING_EVENT_BYTES}>"
+            )
         };
     }
-    let cut = floor_char_boundary_idx(&scrubbed, MAX_TRACING_EVENT_BYTES);
-    let trimmed = scrubbed[..cut].trim_end_matches(['\r', '\n']);
+    let raw = String::from_utf8_lossy(buf);
+    let scrubbed = crate::registry_client::redact_invite_tokens(&raw);
     if preserve_newline {
-        format!("{trimmed}{TRUNCATION_MARKER}\n")
+        scrubbed
     } else {
-        format!("{trimmed}{TRUNCATION_MARKER}")
+        scrubbed.trim_end_matches(['\r', '\n']).to_owned()
     }
 }
 
 impl io::Write for TuiAwareWriter {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         match self {
-            Self::Stderr { buf, truncated }
-            | Self::TuiBuffer { buf, truncated }
-            | Self::DaemonLogAndStderr { buf, truncated, .. } => {
-                append_bounded(buf, truncated, data);
+            Self::Stderr { buf, total_bytes }
+            | Self::TuiBuffer { buf, total_bytes }
+            | Self::DaemonLogAndStderr {
+                buf, total_bytes, ..
+            } => {
+                append_bounded(buf, total_bytes, data);
                 Ok(data.len())
             }
         }
@@ -194,8 +154,8 @@ impl io::Write for TuiAwareWriter {
 impl Drop for TuiAwareWriter {
     fn drop(&mut self) {
         match self {
-            Self::TuiBuffer { buf, truncated } if !buf.is_empty() => {
-                let line = format_scrubbed_event(buf, *truncated, false);
+            Self::TuiBuffer { buf, total_bytes } if *total_bytes > 0 => {
+                let line = format_scrubbed_event(buf, *total_bytes, false);
                 if !line.is_empty()
                     && let Some(tx) = log_tx_slot()
                         .lock()
@@ -207,16 +167,16 @@ impl Drop for TuiAwareWriter {
                     TUI_LOG_DROPPED_DELTA.fetch_add(1, Ordering::AcqRel);
                 }
             }
-            Self::Stderr { buf, truncated } if !buf.is_empty() => {
-                let scrubbed = format_scrubbed_event(buf, *truncated, true);
+            Self::Stderr { buf, total_bytes } if *total_bytes > 0 => {
+                let scrubbed = format_scrubbed_event(buf, *total_bytes, true);
                 let _ = io::Write::write_all(&mut io::stderr(), scrubbed.as_bytes());
             }
             Self::DaemonLogAndStderr {
                 buf,
-                truncated,
+                total_bytes,
                 sink,
-            } if !buf.is_empty() => {
-                let scrubbed = format_scrubbed_event(buf, *truncated, true);
+            } if *total_bytes > 0 => {
+                let scrubbed = format_scrubbed_event(buf, *total_bytes, true);
                 let _ = sink.write_scrubbed_bytes(scrubbed.as_bytes());
                 let _ = io::Write::write_all(&mut io::stderr(), scrubbed.as_bytes());
             }
@@ -232,7 +192,7 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for TuiAwareMakeWriter {
         if is_tui_active() {
             TuiAwareWriter::TuiBuffer {
                 buf: Vec::new(),
-                truncated: false,
+                total_bytes: 0,
             }
         } else if let Some(sink) = daemon_log_slot()
             .lock()
@@ -241,28 +201,27 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for TuiAwareMakeWriter {
         {
             TuiAwareWriter::DaemonLogAndStderr {
                 buf: Vec::new(),
-                truncated: false,
+                total_bytes: 0,
                 sink,
             }
         } else {
             TuiAwareWriter::Stderr {
                 buf: Vec::new(),
-                truncated: false,
+                total_bytes: 0,
             }
         }
     }
 }
 
 #[cfg(test)]
+pub(super) static SINK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use std::io::Write;
-    use std::sync::Mutex as StdMutex;
     use tracing_subscriber::fmt::MakeWriter;
 
     use super::*;
-
-    // Serialize tests that touch global `TUI_ACTIVE` / `TUI_LOG_TX` state.
-    static SINK_TEST_LOCK: StdMutex<()> = StdMutex::new(());
 
     #[test]
     fn bounded_tui_tracing_channel_drops_excess_and_tracks_counter() {
@@ -293,33 +252,32 @@ mod tests {
     }
 
     #[test]
-    fn tui_aware_writer_caps_per_event_buffer_at_16kib_with_truncation_marker() {
+    fn tui_aware_writer_omits_oversized_events_under_d56_sentinel() {
         let _guard = SINK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (tx, mut rx) = mpsc::channel(4);
         activate_tui_tracing_sink(tx);
 
+        let oversized_len = MAX_TRACING_EVENT_BYTES + 4096;
         {
             let mut w = TuiAwareMakeWriter.make_writer();
-            let oversized = "x".repeat(MAX_TRACING_EVENT_BYTES + 4096);
+            let oversized = "x".repeat(oversized_len);
             w.write_all(oversized.as_bytes()).unwrap();
         }
         deactivate_tui_tracing_sink();
 
-        let line = rx.try_recv().expect("truncated event received");
-        assert!(line.ends_with(TRUNCATION_MARKER));
+        let line = rx.try_recv().expect("omitted event sentinel received");
         assert_eq!(
-            line.len(),
-            MAX_TRACING_EVENT_BYTES + TRUNCATION_MARKER.len()
+            line,
+            format!(
+                "<tracing event omitted: {oversized_len} bytes exceeds {MAX_TRACING_EVENT_BYTES}>"
+            )
         );
     }
 
     #[test]
     fn format_scrubbed_event_redacts_secrets_for_stderr_mode() {
-        let out = format_scrubbed_event(
-            b"WARN leaked hoginv_abc hgd1.door.secret PIG-AB12-CD34\n",
-            false,
-            true,
-        );
+        let raw = b"WARN leaked hoginv_abc hgd1.door.secret PIG-AB12-CD34\n";
+        let out = format_scrubbed_event(raw, raw.len(), true);
         assert_eq!(
             out,
             "WARN leaked [REDACTED_INVITE_TOKEN] [REDACTED_DOOR_KEY] [REDACTED_CLAIM_CODE]\n"
@@ -327,49 +285,49 @@ mod tests {
     }
 
     #[test]
-    fn tr08_truncation_redacts_boundary_straddling_claim_code_and_avoids_replacement_char() {
+    fn tr08_oversized_event_with_boundary_secrets_emits_sentinel_with_zero_payload() {
         let _guard = SINK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (tx, mut rx) = mpsc::channel(4);
         activate_tui_tracing_sink(tx);
 
-        // 1. Claim code `PIG-1234-5678` starts 5 bytes before byte 16384 (after whitespace word
-        //    boundary) and straddles the 16 KiB cap.
+        // 1. Long `hgd1.` door key + `PIG-1234-5678` starting near byte 16384.
+        let payload1 = format!(
+            "{} hgd1.{}.{}.{} PIG-1234-5678",
+            "a".repeat(MAX_TRACING_EVENT_BYTES - 20),
+            "A".repeat(40),
+            "B".repeat(40),
+            "C".repeat(40),
+        );
         {
             let mut w = TuiAwareMakeWriter.make_writer();
-            let prefix = "a".repeat(MAX_TRACING_EVENT_BYTES - 6);
-            let payload = format!("{prefix} PIG-1234-5678 trailing tail");
-            w.write_all(payload.as_bytes()).unwrap();
+            w.write_all(payload1.as_bytes()).unwrap();
         }
-        // 2. 3-byte UTF-8 char '€' (0xE2 0x82 0xAC) straddles byte 16384.
+        // 2. Multi-byte UTF-8 char '€' straddling byte 16384.
+        let payload2 = format!("{}€€€ after", "b".repeat(MAX_TRACING_EVENT_BYTES - 1));
         {
             let mut w = TuiAwareMakeWriter.make_writer();
-            let prefix = "b".repeat(MAX_TRACING_EVENT_BYTES - 1);
-            let payload = format!("{prefix}€€€ after");
-            w.write_all(payload.as_bytes()).unwrap();
+            w.write_all(payload2.as_bytes()).unwrap();
         }
         deactivate_tui_tracing_sink();
 
-        let line1 = rx.try_recv().expect("claim-code event received");
-        assert!(line1.ends_with(TRUNCATION_MARKER));
-        assert!(
-            !line1.contains("PIG-") && !line1.contains("1234") && !line1.contains("5678"),
-            "boundary-straddling claim code must never leak partially unredacted: {:?}",
-            &line1[line1.len().saturating_sub(64)..]
+        let line1 = rx.try_recv().expect("oversized secret sentinel received");
+        assert_eq!(
+            line1,
+            format!(
+                "<tracing event omitted: {} bytes exceeds {MAX_TRACING_EVENT_BYTES}>",
+                payload1.len()
+            )
         );
-        assert!(
-            line1.len() <= MAX_TRACING_EVENT_BYTES + TRUNCATION_MARKER.len(),
-            "truncated line exceeded cap"
-        );
+        assert!(!line1.contains("hgd1.") && !line1.contains("PIG-") && !line1.contains("aaaa"));
 
-        let line2 = rx.try_recv().expect("utf8 event received");
-        assert!(line2.ends_with(TRUNCATION_MARKER));
-        assert!(
-            !line2.contains('\u{FFFD}'),
-            "UTF-8 truncation boundary must never emit U+FFFD replacement char"
+        let line2 = rx.try_recv().expect("oversized utf8 sentinel received");
+        assert_eq!(
+            line2,
+            format!(
+                "<tracing event omitted: {} bytes exceeds {MAX_TRACING_EVENT_BYTES}>",
+                payload2.len()
+            )
         );
-        assert!(
-            line2.len() <= MAX_TRACING_EVENT_BYTES + TRUNCATION_MARKER.len(),
-            "truncated utf8 line exceeded cap"
-        );
+        assert!(!line2.contains('\u{FFFD}') && !line2.contains("bbbb"));
     }
 }

@@ -1972,9 +1972,11 @@ fn tracing_sink_routes_lines_while_active_without_touching_stderr() {
     use tracing_subscriber::fmt::MakeWriter;
 
     use super::tracing_sink::{
-        TuiAwareMakeWriter, activate_tui_tracing_sink, deactivate_tui_tracing_sink, is_tui_active,
+        SINK_TEST_LOCK, TuiAwareMakeWriter, activate_tui_tracing_sink, deactivate_tui_tracing_sink,
+        is_tui_active,
     };
 
+    let _guard = SINK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let (tx, mut rx) = mpsc::channel(256);
     activate_tui_tracing_sink(tx);
     assert!(is_tui_active());

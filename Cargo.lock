@@ -1447,7 +1447,7 @@ dependencies = [
 
 [[package]]
 name = "hogman-acme"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "blake3",
  "bytes",
@@ -1475,7 +1475,7 @@ dependencies = [
 
 [[package]]
 name = "hogman-cli"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1524,7 +1524,7 @@ dependencies = [
 
 [[package]]
 name = "hogman-dag"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "aws-lc-rs",
  "bip39",
@@ -1544,14 +1544,14 @@ dependencies = [
 
 [[package]]
 name = "hogman-darwin-proc"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "hogman-hostd"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1594,7 +1594,7 @@ dependencies = [
 
 [[package]]
 name = "hogman-mobile"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "bytes",
  "hex",
@@ -1617,7 +1617,7 @@ dependencies = [
 
 [[package]]
 name = "hogman-net"
-version = "0.2.9"
+version = "0.2.10"
 dependencies = [
  "arc-swap",
  "bytes",

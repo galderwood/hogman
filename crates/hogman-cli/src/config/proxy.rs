@@ -77,6 +77,7 @@ pub fn validate_proxy_url(raw: &str) -> Result<Url> {
             redact_proxy_url(&url)
         )));
     }
+    crate::dev_guard::reject_prod_url_in_dev_client("proxy", &url)?;
     Ok(url)
 }
 

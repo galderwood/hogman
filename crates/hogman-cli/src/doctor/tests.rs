@@ -358,9 +358,9 @@ async fn doctor_reports_background_service_and_browser_native_messaging_status()
     impl CommandRunner for RunningLaunchdRunner {
         fn run(&self, _program: &str, args: &[String]) -> std::io::Result<CmdOutput> {
             if args.first().map(String::as_str) == Some("print")
-                && args
-                    .get(1)
-                    .is_some_and(|t| t.ends_with("network.hogman.daemon"))
+                && args.get(1).is_some_and(|t| {
+                    t.ends_with(crate::service::launchd::launchd_label(ServiceKind::Daemon))
+                })
             {
                 return Ok(CmdOutput {
                     success: true,
@@ -487,7 +487,11 @@ async fn doctor_reports_background_service_and_browser_native_messaging_status()
         .find(|c| c.name == "background_service")
         .expect("background_service check present");
     assert_eq!(s_pass.status, CheckStatus::Pass);
-    assert!(s_pass.detail.contains("network.hogman.daemon"));
+    assert!(
+        s_pass
+            .detail
+            .contains(crate::service::launchd::launchd_label(ServiceKind::Daemon))
+    );
 
     let b_pass = after
         .checks

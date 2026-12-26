@@ -11,6 +11,14 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+# Non-production side-by-side dev client (`hogman-dev`, D-117):
+# defaults to `hogman-v2-dev` endpoints + `~/.hogman-dev`, uses distinct
+# background service names, disables prod self-update, and fails closed on
+# any prod state directory, prod endpoint, prod apex, or prod identity.
+dev-client = []
+
 [[bin]]
 name = "hogman"
 path = "src/main.rs"

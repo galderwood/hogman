@@ -5,9 +5,9 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use hogman_dag::names::{validate_pen_apex, validate_pen_slug};
-use hogman_dag::{DEFAULT_PEN_APEX, MAX_DIRECTORY_RELAY_URLS, normalize_and_validate_device_name};
+use hogman_dag::{MAX_DIRECTORY_RELAY_URLS, normalize_and_validate_device_name};
 
-use crate::cli::{DEFAULT_REGISTRY_URL, DEFAULT_SIGNUP_URL};
+use crate::cli::{DEFAULT_PEN_APEX, DEFAULT_REGISTRY_URL, DEFAULT_SIGNUP_URL};
 use crate::state::validate_control_plane_url;
 use crate::{CliError, Result};
 
@@ -180,6 +180,7 @@ impl HogmanConfig {
         if let Some(ref apex) = self.apex {
             validate_pen_apex(apex)
                 .map_err(|err| CliError::Config(format!("invalid config.apex: {err}")))?;
+            crate::dev_guard::reject_prod_domain_in_dev_client("config.apex", apex)?;
         }
         if let Some(ref sock) = self.socket {
             validate_plain_path_str("config.socket", sock)?;

@@ -50,27 +50,58 @@ pub enum ServiceKind {
 }
 
 impl ServiceKind {
-    /// Short CLI/service identifier (`hogman-daemon` or `hogman-hostd`).
+    /// Short CLI/service identifier (`hogman-daemon`/`hogman-hostd` in prod;
+    /// `hogman-dev-daemon`/`hogman-dev-hostd` under `--features dev-client`).
     pub const fn service_name(self) -> &'static str {
-        match self {
-            Self::Daemon => "hogman-daemon",
-            Self::Hostd => "hogman-hostd",
+        #[cfg(not(feature = "dev-client"))]
+        {
+            match self {
+                Self::Daemon => "hogman-daemon",
+                Self::Hostd => "hogman-hostd",
+            }
+        }
+        #[cfg(feature = "dev-client")]
+        {
+            match self {
+                Self::Daemon => "hogman-dev-daemon",
+                Self::Hostd => "hogman-dev-hostd",
+            }
         }
     }
 
     /// Human-readable description embedded in service descriptors.
     pub const fn description(self) -> &'static str {
-        match self {
-            Self::Daemon => "Hogman V2 background client daemon",
-            Self::Hostd => "Hogman V2 host share daemon",
+        #[cfg(not(feature = "dev-client"))]
+        {
+            match self {
+                Self::Daemon => "Hogman V2 background client daemon",
+                Self::Hostd => "Hogman V2 host share daemon",
+            }
+        }
+        #[cfg(feature = "dev-client")]
+        {
+            match self {
+                Self::Daemon => "Hogman V2 dev-client background daemon (non-prod)",
+                Self::Hostd => "Hogman V2 dev-client host share daemon (non-prod)",
+            }
         }
     }
 
     /// Foreground fallback command shown when no per-user service manager is active.
     pub const fn foreground_command(self) -> &'static str {
-        match self {
-            Self::Daemon => "hogman daemon",
-            Self::Hostd => "hogman hostd serve",
+        #[cfg(not(feature = "dev-client"))]
+        {
+            match self {
+                Self::Daemon => "hogman daemon",
+                Self::Hostd => "hogman hostd serve",
+            }
+        }
+        #[cfg(feature = "dev-client")]
+        {
+            match self {
+                Self::Daemon => "hogman-dev daemon",
+                Self::Hostd => "hogman-dev hostd serve",
+            }
         }
     }
 }
@@ -984,6 +1015,15 @@ pub const LEGACY_HOSTD_BINARY_NAME: &str = if cfg!(windows) {
 /// Callers MUST invoke this strictly AFTER confirming legacy per-user `ServiceKind::Hostd`
 /// has stopped (`S6`, `#5413`).
 pub fn remove_stale_sibling_hostd_binary(hogman_binary: &Path) -> anyhow::Result<Option<PathBuf>> {
+    // Under `dev-client`, never remove a user's side-by-side prod `hogman-hostd` binary.
+    #[cfg(feature = "dev-client")]
+    {
+        let _ = hogman_binary;
+        Ok(None)
+    }
+
+    #[cfg(not(feature = "dev-client"))]
+    {
     let Some(parent) = hogman_binary.parent().filter(|p| !p.as_os_str().is_empty()) else {
         return Ok(None);
     };
@@ -1101,6 +1141,7 @@ pub fn remove_stale_sibling_hostd_binary(hogman_binary: &Path) -> anyhow::Result
             )
         }),
     }
+    }
 }
 
 /// Safely removes an existing regular file owned by the current user, refusing symlinks,
@@ -1147,6 +1188,7 @@ pub(crate) fn build_service_program_args(
     if req.kind == ServiceKind::Hostd {
         bail!("{UNIFIED_HOSTD_SERVICE_ERROR}");
     }
+    crate::dev_guard::ensure_not_prod_state_dir(&env.state_dir)?;
     let clean_bin = strip_windows_verbatim_prefix(verified_binary);
     let bin_str = path_to_safe_utf8("service binary", &clean_bin)?.to_owned();
     let abs_state = resolve_clean_absolute_path(&env.state_dir)?;
@@ -1182,6 +1224,7 @@ pub fn install_service(
     if req.kind == ServiceKind::Hostd {
         bail!("{UNIFIED_HOSTD_SERVICE_ERROR}");
     }
+    crate::dev_guard::ensure_not_prod_state_dir(&env.state_dir)?;
     match env.platform {
         ServicePlatform::Launchd => launchd::install(env, runner, req),
         ServicePlatform::Systemd => systemd::install(env, runner, req),

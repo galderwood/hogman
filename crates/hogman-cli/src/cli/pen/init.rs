@@ -380,6 +380,7 @@ pub(in crate::cli) async fn run_init_with_verbosity(
             .or_else(|| ctx.config.apex.clone())
             .unwrap_or_else(|| DEFAULT_PEN_APEX.to_owned());
         validate_pen_apex(&apex)?;
+        crate::dev_guard::reject_prod_domain_in_dev_client("apex", &apex)?;
         if let Some(ref explicit_name) = name {
             validate_directory_display_str("pen_name", explicit_name)?;
         }

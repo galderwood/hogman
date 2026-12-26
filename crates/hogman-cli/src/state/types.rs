@@ -43,6 +43,7 @@ pub fn validate_control_plane_url(label: &str, url: &Url, allow_insecure_http: b
             "{label} must not embed username/password credentials"
         )));
     }
+    crate::dev_guard::reject_prod_url_in_dev_client(label, url)?;
     match url.scheme() {
         "https" => Ok(()),
         "http" if allow_insecure_http => {
@@ -676,7 +677,7 @@ impl PenClientRecord {
             genesis_hash,
             genesis_pk_owner,
             pen_slug: placeholder_slug,
-            pen_apex: hogman_dag::DEFAULT_PEN_APEX.to_string(),
+            pen_apex: crate::cli::DEFAULT_PEN_APEX.to_string(),
             device_pubkey,
             is_host: false,
             pk_owner: genesis_pk_owner,

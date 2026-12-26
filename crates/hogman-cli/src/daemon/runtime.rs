@@ -258,6 +258,7 @@ impl DaemonRuntime {
         config: DaemonConfig,
         daemon_lock: DaemonLockGuard,
     ) -> anyhow::Result<Self> {
+        crate::dev_guard::ensure_not_prod_state_dir(&config.state_dir)?;
         hogman_net::ensure_crypto_provider();
         let state_dir_for_prep = config.state_dir.clone();
         let (dial_guard, initial_snap, dev_api_cfg) = {

@@ -491,6 +491,7 @@ pub(super) async fn run_unshare(
 async fn run_share_subcommand(ctx: &CliContext, action: ShareCommand) -> anyhow::Result<()> {
     match action {
         ShareCommand::Url { pen, share, apex } => {
+            crate::dev_guard::reject_prod_domain_in_dev_client("apex", &apex)?;
             let parsed = parse_pen_target(&pen)?;
             let label = ShareLabel::new(&share, &parsed.pen_slug)?;
             let fqdn = label.to_fqdn(&apex)?;
@@ -514,6 +515,7 @@ async fn run_share_subcommand(ctx: &CliContext, action: ShareCommand) -> anyhow:
             apex,
             no_fail_closed,
         } => {
+            crate::dev_guard::reject_prod_domain_in_dev_client("apex", &apex)?;
             let entry = PacPenEntry::new(pen, apex, port)?;
             let script = generate_static_pac(&[entry], !no_fail_closed)?;
             print!("{script}");

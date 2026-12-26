@@ -1,5 +1,7 @@
 //! CLI handler for `hogman update [--check-only] [--version <tag>] [--releases-base-url <url>]`.
 
+#![cfg_attr(feature = "dev-client", allow(dead_code, unused_imports))]
+
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -575,7 +577,15 @@ pub(super) async fn run_update(
     version: Option<String>,
     releases_base_url: Option<Url>,
 ) -> anyhow::Result<()> {
-    let keyring = ReleaseKeyring::production()?;
+    #[cfg(feature = "dev-client")]
+    {
+        let _ = (ctx, check_only, version, releases_base_url);
+        anyhow::bail!("{}", crate::dev_guard::DEV_CLIENT_UPDATE_REFUSED_MSG);
+    }
+
+    #[cfg(not(feature = "dev-client"))]
+    {
+        let keyring = ReleaseKeyring::production()?;
     let promotion_keyring = PromotionKeyring::production()?;
     let proxy = ctx.config.validated_proxy_url()?;
     let emit_progress = !ctx.json;
@@ -730,6 +740,7 @@ pub(super) async fn run_update(
         }
     }
     Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -823,9 +834,11 @@ mod tests {
                 .expect("lock")
                 .push((program.to_owned(), args.to_vec()));
             let joined = args.join(" ");
+            let daemon_label = crate::service::launchd::launchd_label(ServiceKind::Daemon);
+            let hostd_label = crate::service::launchd::launchd_label(ServiceKind::Hostd);
             if args.first().map(String::as_str) == Some("print") {
-                let is_daemon = joined.contains("network.hogman.daemon");
-                let is_hostd = joined.contains("network.hogman.hostd");
+                let is_daemon = joined.contains(daemon_label);
+                let is_hostd = joined.contains(hostd_label);
                 let hostd_live = self.hostd_running.load(std::sync::atomic::Ordering::SeqCst);
                 let running = (is_daemon && self.daemon_running) || (is_hostd && hostd_live);
                 return Ok(CmdOutput {
@@ -840,7 +853,7 @@ mod tests {
                 });
             }
             if args.first().map(String::as_str) == Some("bootout") {
-                if joined.contains("network.hogman.hostd") {
+                if joined.contains(hostd_label) {
                     if let Some(ref p) = self.observed_sibling_hostd {
                         self.order_observations.lock().expect("lock").push(format!(
                             "bootout_hostd:sibling_exists={}",
@@ -853,16 +866,16 @@ mod tests {
                     }
                 }
                 return Ok(CmdOutput {
-                    success: !self.hostd_refuses_stop || !joined.contains("network.hogman.hostd"),
+                    success: !self.hostd_refuses_stop || !joined.contains(hostd_label),
                     exit_code: Some(
-                        if self.hostd_refuses_stop && joined.contains("network.hogman.hostd") {
+                        if self.hostd_refuses_stop && joined.contains(hostd_label) {
                             5
                         } else {
                             0
                         },
                     ),
                     stdout: String::new(),
-                    stderr: if self.hostd_refuses_stop && joined.contains("network.hogman.hostd") {
+                    stderr: if self.hostd_refuses_stop && joined.contains(hostd_label) {
                         "Boot-out failed: 5: Input/output error".to_owned()
                     } else {
                         String::new()
@@ -872,7 +885,7 @@ mod tests {
             if args.first().map(String::as_str) == Some("bootstrap")
                 || args.first().map(String::as_str) == Some("kickstart")
             {
-                if joined.contains("network.hogman.daemon")
+                if joined.contains(daemon_label)
                     && let Some(ref p) = self.observed_sibling_hostd
                 {
                     self.order_observations.lock().expect("lock").push(format!(
@@ -905,12 +918,26 @@ mod tests {
         }
     }
 
+    fn daemon_plist_name() -> String {
+        format!(
+            "{}.plist",
+            crate::service::launchd::launchd_label(ServiceKind::Daemon)
+        )
+    }
+
+    fn hostd_plist_name() -> String {
+        format!(
+            "{}.plist",
+            crate::service::launchd::launchd_label(ServiceKind::Hostd)
+        )
+    }
+
     fn setup_launchd_env(tmp: &Path, install_daemon: bool, install_hostd: bool) -> ServiceEnv {
         if install_daemon {
-            std::fs::write(tmp.join("network.hogman.daemon.plist"), b"plist").expect("write plist");
+            std::fs::write(tmp.join(daemon_plist_name()), b"plist").expect("write plist");
         }
         if install_hostd {
-            std::fs::write(tmp.join("network.hogman.hostd.plist"), b"plist").expect("write plist");
+            std::fs::write(tmp.join(hostd_plist_name()), b"plist").expect("write plist");
         }
         ServiceEnv {
             platform: ServicePlatform::Launchd,
@@ -939,11 +966,11 @@ mod tests {
             None,
         );
         assert_eq!(results.len(), 1);
-        assert_eq!(results[0].service, "hogman-daemon");
+        assert_eq!(results[0].service, ServiceKind::Daemon.service_name());
         assert!(results[0].restarted);
         assert!(results[0].warning.is_none());
         assert!(
-            !tmp.path().join("network.hogman.hostd.plist").exists(),
+            !tmp.path().join(hostd_plist_name()).exists(),
             "legacy per-user hostd plist must be retired during update"
         );
         assert!(
@@ -956,10 +983,11 @@ mod tests {
         );
 
         let calls = runner.recorded_calls();
+        let hostd_label = crate::service::launchd::launchd_label(ServiceKind::Hostd);
         assert!(
             calls.iter().any(
                 |(_, args)| args.first().map(String::as_str) == Some("bootout")
-                    && args.iter().any(|s| s.contains("network.hogman.hostd"))
+                    && args.iter().any(|s| s.contains(hostd_label))
             ),
             "expected legacy hostd bootout call, got: {calls:?}"
         );
@@ -999,25 +1027,30 @@ mod tests {
             Some(&mut cb),
         );
         assert_eq!(results.len(), 1);
-        assert_eq!(results[0].service, "hogman-daemon");
+        assert_eq!(results[0].service, ServiceKind::Daemon.service_name());
         assert!(results[0].restarted);
         assert!(results[0].warning.is_none());
-        assert_eq!(restarted_events, vec!["hogman-daemon".to_owned()]);
+        assert_eq!(
+            restarted_events,
+            vec![ServiceKind::Daemon.service_name().to_owned()]
+        );
         assert!(
-            !tmp.path().join("network.hogman.hostd.plist").exists(),
+            !tmp.path().join(hostd_plist_name()).exists(),
             "legacy hostd plist must be retired and unlinked"
         );
         assert!(
-            tmp.path().join("network.hogman.daemon.plist").is_file(),
+            tmp.path().join(daemon_plist_name()).is_file(),
             "unified daemon plist must remain installed"
         );
 
         let calls = runner.recorded_calls();
+        let hostd_label = crate::service::launchd::launchd_label(ServiceKind::Hostd);
+        let daemon_label = crate::service::launchd::launchd_label(ServiceKind::Daemon);
         let hostd_bootout_idx = calls
             .iter()
             .position(|(_, args)| {
                 args.first().map(String::as_str) == Some("bootout")
-                    && args.iter().any(|s| s.contains("network.hogman.hostd"))
+                    && args.iter().any(|s| s.contains(hostd_label))
             })
             .expect("legacy hostd must be booted out");
         let daemon_start_idx = calls
@@ -1026,7 +1059,7 @@ mod tests {
                 matches!(
                     args.first().map(String::as_str),
                     Some("kickstart" | "bootstrap")
-                ) && args.iter().any(|s| s.contains("network.hogman.daemon"))
+                ) && args.iter().any(|s| s.contains(daemon_label))
             })
             .expect("unified daemon must be started");
         assert!(
@@ -1068,7 +1101,7 @@ mod tests {
             None,
         );
         assert_eq!(results.len(), 1);
-        assert_eq!(results[0].service, "hogman-daemon");
+        assert_eq!(results[0].service, ServiceKind::Daemon.service_name());
         assert!(
             results[0].restarted,
             "expected unified daemon install+start: {:?}",
@@ -1076,11 +1109,11 @@ mod tests {
         );
         assert!(results[0].warning.is_none());
         assert!(
-            !tmp.path().join("network.hogman.hostd.plist").exists(),
+            !tmp.path().join(hostd_plist_name()).exists(),
             "legacy hostd plist must be removed"
         );
         assert!(
-            tmp.path().join("network.hogman.daemon.plist").is_file(),
+            tmp.path().join(daemon_plist_name()).is_file(),
             "unified daemon plist must be created"
         );
     }
@@ -1102,7 +1135,7 @@ mod tests {
         );
         assert!(results.is_empty(), "stopped hostd must not start daemon");
         assert!(
-            !tmp.path().join("network.hogman.hostd.plist").exists(),
+            !tmp.path().join(hostd_plist_name()).exists(),
             "obsolete stopped legacy hostd plist should be retired cleanly"
         );
 
@@ -1184,7 +1217,7 @@ mod tests {
         let results =
             restart_updated_services_with_env(&env, true, false, false, true, runner, None);
         assert_eq!(results.len(), 1);
-        assert_eq!(results[0].service, "hogman-daemon");
+        assert_eq!(results[0].service, ServiceKind::Daemon.service_name());
         assert!(!results[0].restarted);
         let warn_msg = results[0].warning.as_deref().expect("daemon warning");
         assert!(
@@ -1306,7 +1339,10 @@ mod tests {
             Some(&mut cb),
         );
         assert_eq!(results.len(), 1);
-        assert_eq!(restarted_events, vec!["hogman-daemon".to_owned()]);
+        assert_eq!(
+            restarted_events,
+            vec![ServiceKind::Daemon.service_name().to_owned()]
+        );
     }
 
     /// Blocks forever inside `CommandRunner::run` until the test's `Drop` guard releases it,
@@ -1352,9 +1388,11 @@ mod tests {
     impl CommandRunner for HungRunner {
         fn run(&self, _program: &str, args: &[String]) -> std::io::Result<CmdOutput> {
             let joined = args.join(" ");
+            let daemon_label = crate::service::launchd::launchd_label(ServiceKind::Daemon);
+            let hostd_label = crate::service::launchd::launchd_label(ServiceKind::Hostd);
             if self.block_only_daemon_kickstart {
                 if args.first().map(String::as_str) == Some("bootout")
-                    && joined.contains("network.hogman.hostd")
+                    && joined.contains(hostd_label)
                 {
                     self.hostd_booted_out
                         .store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1366,7 +1404,7 @@ mod tests {
                     });
                 }
                 if args.first().map(String::as_str) == Some("print") {
-                    if joined.contains("network.hogman.hostd")
+                    if joined.contains(hostd_label)
                         && self
                             .hostd_booted_out
                             .load(std::sync::atomic::Ordering::SeqCst)
@@ -1386,7 +1424,7 @@ mod tests {
                     });
                 }
                 if args.first().map(String::as_str) == Some("kickstart")
-                    && joined.contains("network.hogman.daemon")
+                    && joined.contains(daemon_label)
                 {
                     self.block_until_released();
                 }
@@ -1432,7 +1470,7 @@ mod tests {
         );
         assert_eq!(results.len(), 2);
 
-        assert_eq!(results[0].service, "hogman-daemon");
+        assert_eq!(results[0].service, ServiceKind::Daemon.service_name());
         assert!(!results[0].restarted);
         let daemon_warn = results[0]
             .warning
@@ -1445,7 +1483,7 @@ mod tests {
             "unexpected daemon warning: {daemon_warn}"
         );
 
-        assert_eq!(results[1].service, "hogman-hostd");
+        assert_eq!(results[1].service, ServiceKind::Hostd.service_name());
         assert!(!results[1].restarted);
         let hostd_warn = results[1]
             .warning
@@ -1483,11 +1521,11 @@ mod tests {
             "hung daemon restart must time out promptly, took {elapsed:?}"
         );
         assert!(
-            !tmp.path().join("network.hogman.hostd.plist").exists(),
+            !tmp.path().join(hostd_plist_name()).exists(),
             "legacy hostd must still be retired cleanly before daemon restart times out"
         );
         assert_eq!(results.len(), 1);
-        assert_eq!(results[0].service, "hogman-daemon");
+        assert_eq!(results[0].service, ServiceKind::Daemon.service_name());
         assert!(!results[0].restarted);
         let daemon_warn = results[0]
             .warning
@@ -1568,7 +1606,7 @@ mod tests {
             None,
         );
         assert_eq!(results.len(), 1);
-        assert_eq!(results[0].service, "hogman-hostd");
+        assert_eq!(results[0].service, ServiceKind::Hostd.service_name());
         assert!(!results[0].restarted);
         let warn_msg = results[0].warning.as_deref().expect("B1 failure warning");
         assert!(
@@ -1581,12 +1619,13 @@ mod tests {
         );
 
         let calls = runner.recorded_calls();
+        let daemon_label = crate::service::launchd::launchd_label(ServiceKind::Daemon);
         assert!(
             !calls.iter().any(|(_, args)| {
                 matches!(
                     args.first().map(String::as_str),
                     Some("kickstart" | "bootstrap")
-                ) && args.iter().any(|a| a.contains("network.hogman.daemon"))
+                ) && args.iter().any(|a| a.contains(daemon_label))
             }),
             "daemon MUST NOT be started while legacy hostd is still running: {calls:?}"
         );
@@ -1634,29 +1673,46 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert!(results[0].restarted, "expected daemon start: {results:?}");
         assert!(results[0].warning.is_none());
-        assert!(
-            !stale_hostd.exists(),
-            "stale sibling hogman-hostd binary must be removed after legacy hostd retirement"
-        );
-        assert!(
-            results[0]
-                .message
-                .as_deref()
-                .is_some_and(|m| m.contains("Removed stale legacy binary")),
-            "expected stale binary removal note in message: {:?}",
-            results[0].message
-        );
-        assert_eq!(
-            runner.recorded_observations(),
-            vec![
-                "bootout_hostd:sibling_exists=true".to_owned(),
-                "bootstrap_daemon:sibling_exists=false".to_owned(),
-            ],
-            "exact #5413 order violated: stale sibling must exist during bootout and be gone before daemon bootstrap"
-        );
+        #[cfg(feature = "dev-client")]
+        {
+            assert!(
+                stale_hostd.exists(),
+                "dev-client must NEVER remove a side-by-side prod sibling hogman-hostd binary"
+            );
+            assert_eq!(
+                runner.recorded_observations(),
+                vec![
+                    "bootout_hostd:sibling_exists=true".to_owned(),
+                    "bootstrap_daemon:sibling_exists=true".to_owned(),
+                ]
+            );
+        }
+        #[cfg(not(feature = "dev-client"))]
+        {
+            assert!(
+                !stale_hostd.exists(),
+                "stale sibling hogman-hostd binary must be removed after legacy hostd retirement"
+            );
+            assert!(
+                results[0]
+                    .message
+                    .as_deref()
+                    .is_some_and(|m| m.contains("Removed stale legacy binary")),
+                "expected stale binary removal note in message: {:?}",
+                results[0].message
+            );
+            assert_eq!(
+                runner.recorded_observations(),
+                vec![
+                    "bootout_hostd:sibling_exists=true".to_owned(),
+                    "bootstrap_daemon:sibling_exists=false".to_owned(),
+                ],
+                "exact #5413 order violated: stale sibling must exist during bootout and be gone before daemon bootstrap"
+            );
+        }
 
         // Case B: symlink sibling hogman-hostd MUST NEVER be followed or unlinked!
-        #[cfg(unix)]
+        #[cfg(all(unix, not(feature = "dev-client")))]
         {
             let decoy = tmp.path().join("decoy-keep");
             std::fs::write(&decoy, b"do-not-delete").unwrap();

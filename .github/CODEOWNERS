@@ -1,5 +1,6 @@
 # Require maintainer (@celtiberi) approval via "Require review from Code Owners"
 # in the protect-main ruleset.
+/.claude/    @celtiberi
 /.github/    @celtiberi
 /deny.toml   @celtiberi
 /deploy/     @celtiberi

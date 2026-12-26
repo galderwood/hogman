@@ -347,7 +347,7 @@ pub enum Commands {
         allow_sensitive_port: bool,
 
         /// Explicitly permit fallback through `hogman-relay` (default: direct P2P only).
-        #[arg(long, hide = true)]
+        #[arg(long)]
         allow_relay: bool,
 
         /// Bridge strictly one HTTP/1.1 request per QUIC bi-stream, stripping untrusted ingress
@@ -362,13 +362,12 @@ pub enum Commands {
 
         /// Explicitly allow `--http-identity` with a loopback TCP target (requires `--http-identity`;
         /// any same-host process on loopback can connect directly and spoof identity headers).
-        #[arg(long, hide = true, requires = "http_identity")]
+        #[arg(long, requires = "http_identity")]
         allow_loopback_identity_headers: bool,
 
         /// Maximum HTTP/1.1 request body size in bytes for `--http-identity` (`1..=536870912`, default `67108864` = 64 MiB).
         #[arg(
             long,
-            hide = true,
             default_value_t = DEFAULT_STREAM_MAX_BODY_BYTES,
             value_parser = parse_stream_max_body_bytes
         )]
@@ -377,7 +376,6 @@ pub enum Commands {
         /// Maximum concurrent streams per remote peer (`1..=64`, default `8`).
         #[arg(
             long,
-            hide = true,
             default_value_t = DEFAULT_STREAM_MAX_PER_PEER,
             value_parser = parse_stream_max_streams_per_peer
         )]
@@ -386,7 +384,6 @@ pub enum Commands {
         /// Maximum total concurrent streams for this service (`1..=256`, default `32`).
         #[arg(
             long,
-            hide = true,
             default_value_t = DEFAULT_STREAM_MAX_CONCURRENT,
             value_parser = parse_stream_max_concurrent_streams
         )]
@@ -411,7 +408,7 @@ pub enum Commands {
         bind: Option<String>,
 
         /// Allow validated HTTP/1.1 requests on a loopback TCP `--bind` (requires Host match, no Origin, Sec-Fetch-Site absent or `none`).
-        #[arg(long, hide = true)]
+        #[arg(long)]
         http: bool,
 
         /// Explicitly permit connecting through `hogman-relay` (default: direct P2P only).
@@ -802,7 +799,7 @@ pub enum DeviceCommand {
     },
 }
 
-/// Arguments for `hogman inbox [--pen <slug>]`, `--watch`, `--shouts`, `read-secret`, or `delete`.
+/// Arguments for `hogman inbox [--pen <slug>]`, `--watch`, `--shouts`, `read-secret`, `read-result`, or `delete`.
 #[derive(Debug, Args)]
 #[command(args_conflicts_with_subcommands = true)]
 pub struct InboxArgs {
@@ -861,6 +858,20 @@ pub enum InboxCommand {
         /// Overwrite an existing output file at `--out`.
         #[arg(long)]
         force: bool,
+    },
+
+    /// Read a stored local `AgentResult` payload by sender and message ID without deleting it.
+    ReadResult {
+        /// 64-hex `peer_id` of the sender (sender-scoped to avoid cross-sender `msg_id` collisions).
+        #[arg(long, value_name = "PEER_ID_HEX")]
+        sender: String,
+
+        /// 32-hex `msg_id` of the local `AgentResult` blob to read.
+        msg_id: String,
+
+        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
+        pen: Option<String>,
     },
 
     /// Zero-wipe and delete a consumed local `AgentResult` blob and tombstone `replay.json`.

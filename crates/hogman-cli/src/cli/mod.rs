@@ -453,6 +453,11 @@ fn dispatch_cli_command(
                     pen,
                     force,
                 }) => pobox::run_inbox_read_secret(&ctx, pen, msg_id, out, force).await,
+                Some(InboxCommand::ReadResult {
+                    sender,
+                    msg_id,
+                    pen,
+                }) => pobox::run_inbox_read_result(&ctx, pen, sender, msg_id).await,
                 Some(InboxCommand::Delete {
                     sender,
                     msg_id,

@@ -53,17 +53,18 @@ pub use developer_api_config::{
 pub use events::{DAEMON_EVENT_BUS_CAPACITY, DaemonEvent, DaemonEventBus, format_directory_etag};
 #[cfg(unix)]
 pub use ipc::{
-    DaemonEventsIpcStream, DaemonGameIpcSession, DaemonStreamBindSession,
+    DaemonEventsIpcStream, DaemonGameIpcSession, DaemonIpcError, DaemonStreamBindSession,
     DaemonStreamListenSession, DaemonStreamStdioSession, connect_game_via_daemon_ipc,
     connect_stream_dial_bind_via_daemon_ipc, connect_stream_dial_stdio_via_daemon_ipc,
-    connect_stream_listen_via_daemon_ipc, subscribe_events_via_daemon_ipc,
+    connect_stream_listen_via_daemon_ipc, list_stream_services_via_daemon_ipc,
+    subscribe_events_via_daemon_ipc,
 };
 pub use ipc::{
     DaemonIpcNotice, DaemonIpcRequest, DaemonIpcResponse, GameProtocolIpc, IPC_SOCKET_FILE_NAME,
     MAX_CONCURRENT_DAEMON_EVENT_SUBSCRIBERS, MAX_CONCURRENT_DAEMON_GAME_TUNNELS,
     MAX_CONCURRENT_DAEMON_STREAM_DIALS, MAX_CONCURRENT_DAEMON_STREAM_LISTENERS,
     MAX_GAME_IPC_DIRECT_ADDRS, MAX_IPC_REQUEST_BYTES, MAX_STREAM_LISTEN_ALLOWED_PEERS,
-    default_ipc_socket_path,
+    StreamServiceListEntry, default_ipc_socket_path,
 };
 pub use hosting::DEFAULT_SHARES_WATCH_INTERVAL;
 pub use lock_log::{

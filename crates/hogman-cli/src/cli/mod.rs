@@ -438,6 +438,7 @@ fn dispatch_cli_command(
                         pobox::InboxWatchArgs {
                             pen: args.pen,
                             app: args.app,
+                            shouts_only: args.shouts,
                             from_start: args.from_start,
                             since: args.since,
                             standalone: args.standalone,
@@ -506,6 +507,7 @@ fn dispatch_cli_command(
         Commands::Game { action } => Box::pin(async move { runtime::run_game(&ctx, action).await }),
         Commands::Listen {
             pen,
+            list,
             service,
             target,
             allow_peers,
@@ -516,11 +518,13 @@ fn dispatch_cli_command(
             max_body_bytes,
             max_streams_per_peer,
             max_concurrent_streams,
+            log_requests,
         } => Box::pin(async move {
             stream::run_listen(
                 &ctx,
                 stream::StreamListenArgs {
                     pen,
+                    list,
                     service,
                     target,
                     allow_peers,
@@ -531,6 +535,7 @@ fn dispatch_cli_command(
                     max_body_bytes,
                     max_streams_per_peer,
                     max_concurrent_streams,
+                    log_requests,
                 },
             )
             .await

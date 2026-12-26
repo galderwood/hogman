@@ -326,20 +326,40 @@ pub enum Commands {
         action: GameCommand,
     },
 
-    /// Expose a local loopback TCP port or Unix socket over direct-first `ALPN_STREAM`.
+    /// Expose a local loopback TCP port or Unix socket over direct-first `ALPN_STREAM`
+    /// (requires `is_host=true` on this device; only the pen owner can enable hosting with
+    /// `hogman server enable`).
     Listen {
         /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
         #[arg(long)]
         pen: Option<String>,
 
+        /// List active `ALPN_STREAM` services currently registered with `hogman daemon`.
+        #[arg(
+            long,
+            conflicts_with_all = [
+                "service",
+                "target",
+                "allow_peers",
+                "allow_sensitive_port",
+                "allow_relay",
+                "http_identity",
+                "allow_loopback_identity_headers",
+                "log_requests",
+            ]
+        )]
+        list: bool,
+
         /// Service slug (`3..=32` lowercase ASCII `[a-z0-9-]`, no leading/trailing `-`).
-        service: String,
+        #[arg(required_unless_present = "list")]
+        service: Option<String>,
 
         /// Local target to expose (`127.0.0.1:<port>`, `[::1]:<port>`, or `/path/to.sock`).
-        target: String,
+        #[arg(required_unless_present = "list")]
+        target: Option<String>,
 
         /// Allowed remote peer(s): 64-hex `peer_id` or `@handle/device` (required, repeatable).
-        #[arg(long = "allow-peer", required = true, value_name = "PEER")]
+        #[arg(long = "allow-peer", required_unless_present = "list", value_name = "PEER")]
         allow_peers: Vec<String>,
 
         /// Explicitly allow exposing a privileged or D-92 sensitive port (e.g. 22, 5432, 6379).
@@ -388,9 +408,16 @@ pub enum Commands {
             value_parser = parse_stream_max_concurrent_streams
         )]
         max_concurrent_streams: usize,
+
+        /// Log accepted streams, HTTP status codes (in `--http-identity` mode), and allowlist
+        /// denials to stderr/tracing (logs only 12-hex peer prefix, service name, and outcome/status;
+        /// never request headers, query strings, or bodies).
+        #[arg(long)]
+        log_requests: bool,
     },
 
-    /// Dial a remote peer's `ALPN_STREAM` service (stdio pipe or hardened local forwarder).
+    /// Dial a remote peer's `ALPN_STREAM` service (remote listener must have hosting enabled
+    /// with `is_host=true`; stdio pipe or hardened local forwarder).
     Dial {
         /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
         #[arg(long)]
@@ -399,7 +426,7 @@ pub enum Commands {
         /// Remote service slug (`3..=32` lowercase ASCII `[a-z0-9-]`).
         service: String,
 
-        /// Remote host peer: 64-hex `peer_id` or `@handle/device`.
+        /// Remote host peer (`is_host=true`): 64-hex `peer_id` or `@handle/device`.
         #[arg(long, value_name = "PEER")]
         peer: String,
 
@@ -810,23 +837,23 @@ pub struct InboxArgs {
     #[arg(long)]
     pub pen: Option<String>,
 
-    /// Stream incoming messages as compact single-line NDJSON (with `--json`) via `hogman daemon`.
-    #[arg(long, conflicts_with_all = ["shouts", "reset_clock_guard"])]
+    /// Stream incoming messages (or `#pen` shouts with `--shouts`) as compact single-line NDJSON (with `--json`) via `hogman daemon`.
+    #[arg(long, conflicts_with = "reset_clock_guard")]
     pub watch: bool,
 
-    /// Read non-interactive `#pen` shout history (with `--json`, matches `GET /v1/pens/{pen}/shouts`).
-    #[arg(long, conflicts_with_all = ["watch", "app", "from_start", "standalone", "reset_clock_guard"])]
+    /// Read non-interactive `#pen` shout history, or filter `--watch` strictly to `#pen` shouts (with `--json`, matches `GET /v1/pens/{pen}/shouts`).
+    #[arg(long, conflicts_with_all = ["app", "reset_clock_guard"])]
     pub shouts: bool,
 
     /// Filter `--watch` output strictly to `AgentResult` messages matching this app namespace.
     #[arg(long, requires = "watch")]
     pub app: Option<String>,
 
-    /// Replay existing local messages before streaming new arrivals (`--watch` only).
+    /// Replay existing local messages (or shouts with `--shouts`) before streaming new arrivals (`--watch` only).
     #[arg(long, requires = "watch", conflicts_with = "since")]
     pub from_start: bool,
 
-    /// Resume after a previously seen message cursor (`<msg_id>`, `<sender>:<msg_id>`, `<ts>:<sender>:<msg_id>`, or shout seq).
+    /// Resume after a previously seen cursor (works with both `--watch` and `--shouts`: `<msg_id>`, `<sender>:<msg_id>`, `<ts>:<sender>:<msg_id>`, or shout seq for `--shouts`; pass `--from-start` with `--watch` to replay from the beginning).
     #[arg(long, conflicts_with = "from_start")]
     pub since: Option<String>,
 
@@ -862,8 +889,8 @@ pub enum InboxCommand {
 
     /// Read a stored local `AgentResult` payload by sender and message ID without deleting it.
     ReadResult {
-        /// 64-hex `peer_id` of the sender (sender-scoped to avoid cross-sender `msg_id` collisions).
-        #[arg(long, value_name = "PEER_ID_HEX")]
+        /// Sender device: 64-hex `peer_id` or `@handle/device` (sender-scoped to avoid cross-sender `msg_id` collisions).
+        #[arg(long, value_name = "PEER")]
         sender: String,
 
         /// 32-hex `msg_id` of the local `AgentResult` blob to read.
@@ -876,8 +903,8 @@ pub enum InboxCommand {
 
     /// Zero-wipe and delete a consumed local `AgentResult` blob and tombstone `replay.json`.
     Delete {
-        /// 64-hex `peer_id` of the sender (sender-scoped to avoid cross-sender `msg_id` collisions).
-        #[arg(long, value_name = "PEER_ID_HEX")]
+        /// Sender device: 64-hex `peer_id` or `@handle/device` (sender-scoped to avoid cross-sender `msg_id` collisions).
+        #[arg(long, value_name = "PEER")]
         sender: String,
 
         /// 32-hex `msg_id` of the local `AgentResult` blob to delete.

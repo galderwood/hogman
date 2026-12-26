@@ -2377,7 +2377,7 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
             .map(|a| a.get_id().as_str().to_owned())
             .collect();
         let max_flags = match path {
-            "hogman listen" => 9,
+            "hogman listen" => 11,
             "hogman msg" => 6,
             "hogman inbox" => 6,
             "hogman knock" => 5,
@@ -3341,6 +3341,8 @@ fn status_render_aligns_rows_dims_metadata_formats_delete_time_and_wraps_notices
             delete_seq: Some(7),
             delete_at_unix: Some(1_750_000_000),
             is_owner: true,
+            owner_handle: Some("alice".to_owned()),
+            owner_peer_id: Some("aa".repeat(32)),
             head_seq: 7,
             owner_epoch: 1,
             gmk_epoch: 2,
@@ -3354,6 +3356,7 @@ fn status_render_aligns_rows_dims_metadata_formats_delete_time_and_wraps_notices
                         fingerprint: "AAAA-BBBB".to_owned(),
                         peer_id: "aa".repeat(32),
                         role: "personal",
+                        is_host: false,
                         is_this_device: true,
                         share_count: None,
                     }],
@@ -3366,6 +3369,7 @@ fn status_render_aligns_rows_dims_metadata_formats_delete_time_and_wraps_notices
                             fingerprint: "CCCC-DDDD".to_owned(),
                             peer_id: "cc".repeat(32),
                             role: "SERVER",
+                            is_host: true,
                             is_this_device: false,
                             share_count: Some(1),
                         },
@@ -3374,6 +3378,7 @@ fn status_render_aligns_rows_dims_metadata_formats_delete_time_and_wraps_notices
                             fingerprint: "EEEE-FFFF".to_owned(),
                             peer_id: "ee".repeat(32),
                             role: "SERVER",
+                            is_host: true,
                             is_this_device: false,
                             share_count: Some(3),
                         },
@@ -3550,6 +3555,8 @@ fn status_and_share_list_surface_orphaned_share_slugs_with_assign_hint() {
             delete_seq: None,
             delete_at_unix: None,
             is_owner: true,
+            owner_handle: Some("alice".to_owned()),
+            owner_peer_id: Some("bb".repeat(32)),
             head_seq: 4,
             owner_epoch: 1,
             gmk_epoch: 2,
@@ -3926,14 +3933,20 @@ fn run001_listen_dial_dev_flags_visible_and_inbox_standalone_hidden_in_help() {
         "--max-body-bytes",
         "--allow-loopback-identity-headers",
         "--allow-relay",
+        "--log-requests",
+        "--list",
     ] {
         assert!(
             listen_help.contains(visible_flag),
             "listen --help must expose {visible_flag}:\n{listen_help}"
         );
     }
+    assert!(
+        listen_help.contains("is_host=true"),
+        "listen --help must explain is_host=true hosting requirement:\n{listen_help}"
+    );
 
-    // FRIC-007: `dial --http` is visible in `hogman dial --help`.
+    // FRIC-007 & FRIC-012: `dial --http` is visible and mentions `is_host=true`.
     let dial_help = root
         .find_subcommand_mut("dial")
         .unwrap()
@@ -3943,8 +3956,13 @@ fn run001_listen_dial_dev_flags_visible_and_inbox_standalone_hidden_in_help() {
         dial_help.contains("--http"),
         "dial --help must expose --http:\n{dial_help}"
     );
+    assert!(
+        dial_help.contains("is_host=true"),
+        "dial --help must explain remote is_host=true requirement:\n{dial_help}"
+    );
 
-    // `inbox --standalone` stays intentionally hidden; `inbox read-result` is visible.
+    // `inbox --standalone` stays intentionally hidden; `inbox read-result` is visible;
+    // FRIC-013: `--since` documents both `--watch` and `--shouts`.
     let inbox_help = root
         .find_subcommand_mut("inbox")
         .unwrap()
@@ -3957,5 +3975,9 @@ fn run001_listen_dial_dev_flags_visible_and_inbox_standalone_hidden_in_help() {
     assert!(
         inbox_help.contains("read-result"),
         "inbox --help must expose read-result subcommand:\n{inbox_help}"
+    );
+    assert!(
+        inbox_help.contains("both `--watch` and `--shouts`"),
+        "inbox --help --since must mention both --watch and --shouts:\n{inbox_help}"
     );
 }

@@ -962,6 +962,7 @@ async fn serve_http_identity_io<S>(
                 status = status.as_u16(),
                 "ALPN_STREAM HTTP identity pre-validation rejected request"
             );
+            service.emit_request_log(&peer, "http_rejected", Some(status.as_u16()));
             write_raw_http1_error_and_close(&mut tracked_stream, status, body, &stream_cancel)
                 .await;
             return;
@@ -1027,7 +1028,7 @@ async fn handle_http_identity_request(
 ) -> Response<HostdBody> {
     if ctx.stream_cancel.is_cancelled() {
         return log_and_return(
-            &ctx.peer_prefix,
+            &ctx,
             identity_text_response(StatusCode::FORBIDDEN, "access revoked\n"),
         );
     }
@@ -1036,7 +1037,7 @@ async fn handle_http_identity_request(
     if let Err((status, msg)) =
         validate_parsed_http1_request(&client_req, ctx.service.max_body_bytes())
     {
-        return log_and_return(&ctx.peer_prefix, identity_text_response(status, msg));
+        return log_and_return(&ctx, identity_text_response(status, msg));
     }
 
     let method = client_req.method().clone();
@@ -1060,7 +1061,7 @@ async fn handle_http_identity_request(
     };
     let Ok(host_hv) = HeaderValue::from_str(&upstream_host) else {
         return log_and_return(
-            &ctx.peer_prefix,
+            &ctx,
             identity_text_response(StatusCode::BAD_GATEWAY, "invalid upstream host\n"),
         );
     };
@@ -1088,25 +1089,25 @@ async fn handle_http_identity_request(
         Ok(io) => io,
         Err(HostdError::Ssrf(_)) => {
             return log_and_return(
-                &ctx.peer_prefix,
+                &ctx,
                 identity_text_response(StatusCode::FORBIDDEN, "upstream blocked by policy\n"),
             );
         }
         Err(HostdError::Forbidden(_)) => {
             return log_and_return(
-                &ctx.peer_prefix,
+                &ctx,
                 identity_text_response(StatusCode::FORBIDDEN, "access denied\n"),
             );
         }
         Err(HostdError::Upstream(msg)) if msg.contains("timed out") => {
             return log_and_return(
-                &ctx.peer_prefix,
+                &ctx,
                 identity_text_response(StatusCode::GATEWAY_TIMEOUT, "upstream dial timed out\n"),
             );
         }
         Err(_) => {
             return log_and_return(
-                &ctx.peer_prefix,
+                &ctx,
                 identity_text_response(StatusCode::BAD_GATEWAY, "upstream unavailable\n"),
             );
         }
@@ -1117,7 +1118,7 @@ async fn handle_http_identity_request(
         biased;
         _ = ctx.stream_cancel.cancelled() => {
             return log_and_return(
-                &ctx.peer_prefix,
+                &ctx,
                 identity_text_response(StatusCode::FORBIDDEN, "access revoked\n"),
             );
         }
@@ -1131,13 +1132,13 @@ async fn handle_http_identity_request(
         Ok(Ok(pair)) => pair,
         Ok(Err(_)) => {
             return log_and_return(
-                &ctx.peer_prefix,
+                &ctx,
                 identity_text_response(StatusCode::BAD_GATEWAY, "upstream handshake failed\n"),
             );
         }
         Err(_) => {
             return log_and_return(
-                &ctx.peer_prefix,
+                &ctx,
                 identity_text_response(
                     StatusCode::GATEWAY_TIMEOUT,
                     "upstream handshake timed out\n",
@@ -1179,7 +1180,7 @@ async fn handle_http_identity_request(
         Err(_) => {
             conn_abort.abort();
             return log_and_return(
-                &ctx.peer_prefix,
+                &ctx,
                 identity_text_response(StatusCode::BAD_REQUEST, "invalid upstream request\n"),
             );
         }
@@ -1194,7 +1195,7 @@ async fn handle_http_identity_request(
             send_abort.abort();
             conn_abort.abort();
             return log_and_return(
-                &ctx.peer_prefix,
+                &ctx,
                 identity_text_response(StatusCode::FORBIDDEN, "access revoked\n"),
             );
         }
@@ -1204,7 +1205,7 @@ async fn handle_http_identity_request(
                 conn_abort.abort();
                 if body_overflowed.load(Ordering::Acquire) {
                     return log_and_return(
-                        &ctx.peer_prefix,
+                        &ctx,
                         identity_text_response(
                             StatusCode::PAYLOAD_TOO_LARGE,
                             "request body exceeds max_body_bytes\n",
@@ -1213,12 +1214,12 @@ async fn handle_http_identity_request(
                 }
                 if ctx.stream_cancel.is_cancelled() {
                     return log_and_return(
-                        &ctx.peer_prefix,
+                        &ctx,
                         identity_text_response(StatusCode::FORBIDDEN, "access revoked\n"),
                     );
                 }
                 return log_and_return(
-                    &ctx.peer_prefix,
+                    &ctx,
                     identity_text_response(StatusCode::BAD_GATEWAY, "upstream error\n"),
                 );
             }
@@ -1227,7 +1228,7 @@ async fn handle_http_identity_request(
                 conn_abort.abort();
                 if body_overflowed.load(Ordering::Acquire) {
                     return log_and_return(
-                        &ctx.peer_prefix,
+                        &ctx,
                         identity_text_response(
                             StatusCode::PAYLOAD_TOO_LARGE,
                             "request body exceeds max_body_bytes\n",
@@ -1235,7 +1236,7 @@ async fn handle_http_identity_request(
                     );
                 }
                 return log_and_return(
-                    &ctx.peer_prefix,
+                    &ctx,
                     identity_text_response(
                         StatusCode::GATEWAY_TIMEOUT,
                         "upstream response timed out\n",
@@ -1248,7 +1249,7 @@ async fn handle_http_identity_request(
     if body_overflowed.load(Ordering::Acquire) {
         conn_abort.abort();
         return log_and_return(
-            &ctx.peer_prefix,
+            &ctx,
             identity_text_response(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "request body exceeds max_body_bytes\n",
@@ -1264,9 +1265,12 @@ async fn handle_http_identity_request(
             status = StatusCode::BAD_GATEWAY.as_u16(),
             "rejected unexpected upstream 101 Switching Protocols on ALPN_STREAM HTTP identity bridge"
         );
-        return identity_text_response(
-            StatusCode::BAD_GATEWAY,
-            "unexpected upstream protocol switch\n",
+        return log_and_return(
+            &ctx,
+            identity_text_response(
+                StatusCode::BAD_GATEWAY,
+                "unexpected upstream protocol switch\n",
+            ),
         );
     }
 
@@ -1286,16 +1290,19 @@ async fn handle_http_identity_request(
         *h = resp_headers;
     }
     let resp = builder.body(body).expect("proxied identity response build");
-    log_and_return(&ctx.peer_prefix, resp)
+    log_and_return(&ctx, resp)
 }
 
 #[inline]
-fn log_and_return(peer_prefix: &str, resp: Response<HostdBody>) -> Response<HostdBody> {
+fn log_and_return(ctx: &HttpIdentityContext, resp: Response<HostdBody>) -> Response<HostdBody> {
+    let code = resp.status().as_u16();
     debug!(
-        peer = %peer_prefix,
-        status = resp.status().as_u16(),
+        peer = %ctx.peer_prefix,
+        status = code,
         "ALPN_STREAM HTTP identity response"
     );
+    ctx.service
+        .emit_request_log(&ctx.peer, "http_response", Some(code));
     resp
 }
 

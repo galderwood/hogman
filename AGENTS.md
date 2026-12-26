@@ -50,6 +50,7 @@ evidence:
 ## Deeper docs
 
 - Architecture & threat model: [docs/architecture.md](docs/architecture.md)
+- Developer API, tunnels, PO Box & `api.sock`: [docs/developer-api.md](docs/developer-api.md)
 - Zero-network / sealed hosting: [docs/zero-network-systemd.md](docs/zero-network-systemd.md), [docs/sealed-server.md](docs/sealed-server.md)
 - Formal model & tooling: [formal/hogman_v2.qnt](formal/hogman_v2.qnt), [deploy/README.md](deploy/README.md), [changelog.d/README.md](changelog.d/README.md)
 - Policy: [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md)

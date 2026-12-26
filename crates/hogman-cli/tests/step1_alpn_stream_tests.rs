@@ -494,6 +494,7 @@ async fn e2e_step1b_zero_share_listen_stdio_banner_duplicate_self_dial_and_demot
         max_body_bytes: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_BODY_BYTES,
         max_concurrent_streams: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_CONCURRENT,
         max_streams_per_peer: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_PER_PEER,
+        log_requests: false,
     };
     let listen_sess = connect_stream_listen_via_daemon_ipc(&host_ipc, &listen_req)
         .await
@@ -895,6 +896,7 @@ async fn e2e_step1b_bind_raw_tcp_http_guard_and_explicit_http_mode_and_uds_harde
             max_body_bytes: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_BODY_BYTES,
             max_concurrent_streams: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_CONCURRENT,
             max_streams_per_peer: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_PER_PEER,
+            log_requests: false,
         },
     )
     .await
@@ -987,6 +989,7 @@ async fn e2e_step1b_bind_raw_tcp_http_guard_and_explicit_http_mode_and_uds_harde
             max_body_bytes: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_BODY_BYTES,
             max_concurrent_streams: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_CONCURRENT,
             max_streams_per_peer: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_PER_PEER,
+            log_requests: false,
         },
     )
     .await
@@ -1084,6 +1087,7 @@ async fn e2e_step1b_bind_raw_tcp_http_guard_and_explicit_http_mode_and_uds_harde
             max_body_bytes: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_BODY_BYTES,
             max_concurrent_streams: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_CONCURRENT,
             max_streams_per_peer: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_PER_PEER,
+            log_requests: false,
         },
     )
     .await
@@ -1306,6 +1310,7 @@ async fn e2e_step1b_bind_raw_tcp_http_guard_and_explicit_http_mode_and_uds_harde
             max_body_bytes: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_BODY_BYTES,
             max_concurrent_streams: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_CONCURRENT,
             max_streams_per_peer: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_PER_PEER,
+            log_requests: false,
         },
     )
     .await
@@ -1586,6 +1591,7 @@ async fn e2e_step1b_relative_uds_bind_ambiguity_and_standalone_listen_lock_exclu
             max_body_bytes: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_BODY_BYTES,
             max_concurrent_streams: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_CONCURRENT,
             max_streams_per_peer: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_PER_PEER,
+            log_requests: false,
         },
     )
     .await
@@ -2187,9 +2193,9 @@ async fn e2e_stream_http_identity_uds_and_dial_http_end_to_end() {
         .await
         .expect("initial UDS SSE event timeout");
 
-        let stop_started = tokio::time::Instant::now();
         stop_listen.kill().await.unwrap();
         let _ = stop_listen.wait().await;
+        let stop_started = tokio::time::Instant::now();
 
         let end_res = tokio::time::timeout(Duration::from_secs(1), sse_uds.read(&mut tmp))
             .await
@@ -2233,8 +2239,8 @@ async fn e2e_stream_http_identity_uds_and_dial_http_end_to_end() {
             ],
         )
         .await;
-        let kick_applied = tokio::time::Instant::now();
         host_daemon.trigger_sync("idlab").await.unwrap();
+        let kick_applied = tokio::time::Instant::now();
 
         let end_res = tokio::time::timeout(Duration::from_secs(1), sse_stream.read(&mut tmp))
             .await
@@ -2254,5 +2260,363 @@ async fn e2e_stream_http_identity_uds_and_dial_http_end_to_end() {
     host_daemon.shutdown().await;
     cancel_uds_be.cancel();
     cancel_tcp_be.cancel();
+    registry.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_stage1_dx_dial_errors_non_owner_listen_and_observability() {
+    let tmp = TempDirGuard::new("dx-obs");
+    let host_dir = tmp.path().join("h");
+    let bob_dir = tmp.path().join("b");
+    let carol_dir = tmp.path().join("c");
+    for d in [&host_dir, &bob_dir, &carol_dir] {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let registry = MockRegistry::start_with_relays(Vec::new()).await;
+    let reg_url = registry.url_str();
+
+    let init = run_hogman_json(
+        &host_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "init",
+            "--pen",
+            "dxlab",
+            "--apex",
+            TEST_APEX,
+            "--handle",
+            "alice",
+            "--device-name",
+            "srv",
+            "--registry",
+            &reg_url,
+            "--no-service",
+            "--no-browser-setup",
+        ],
+    )
+    .await;
+    let gid = GroupId::from_hex(init["group_id"].as_str().unwrap()).unwrap();
+    let alice_pk_hex = init["device_pubkey"].as_str().unwrap().to_owned();
+
+    let (bob_pk, _) = common::enroll_direct_for_e2e(
+        &host_dir, &bob_dir, "dxlab", &reg_url, "bob", "worker", false, false,
+    )
+    .await;
+    let (carol_pk, _) = common::enroll_direct_for_e2e(
+        &host_dir, &carol_dir, "dxlab", &reg_url, "carol", "guest", false, false,
+    )
+    .await;
+    for d in [&host_dir, &bob_dir, &carol_dir] {
+        let _ = run_hogman_json(
+            d,
+            &["--allow-insecure-http", "--json", "sync", "--pen", "dxlab"],
+        )
+        .await;
+    }
+
+    // --- FRIC-012: status --json exposes owner_handle, owner_peer_id, and explicit is_host ---
+    let bob_status = run_hogman_json(&bob_dir, &["--json", "status", "--pen", "dxlab"]).await;
+    let pen_view = &bob_status["pens"][0];
+    assert_eq!(pen_view["is_owner"], false);
+    assert_eq!(pen_view["owner_handle"], "alice");
+    assert_eq!(pen_view["owner_peer_id"], alice_pk_hex);
+    let members = pen_view["members"].as_array().unwrap();
+    let alice_dev = members
+        .iter()
+        .find(|m| m["handle"] == "alice")
+        .unwrap()["devices"][0]
+        .clone();
+    assert_eq!(alice_dev["role"], "SERVER");
+    assert_eq!(alice_dev["is_host"], true);
+    let bob_dev = members
+        .iter()
+        .find(|m| m["handle"] == "bob")
+        .unwrap()["devices"][0]
+        .clone();
+    assert_eq!(bob_dev["role"], "personal");
+    assert_eq!(bob_dev["is_host"], false);
+
+    // --- FRIC-012: non-owner non-host `hogman listen` error explains owner-only `is_host=true` ---
+    let (non_host_ok, _, non_host_err) = run_hogman(
+        &bob_dir,
+        &[
+            "--allow-insecure-http",
+            "listen",
+            "--pen",
+            "dxlab",
+            "my-svc",
+            "127.0.0.1:18080",
+            "--allow-peer",
+            "@alice/srv",
+        ],
+    )
+    .await;
+    assert!(!non_host_ok, "non-host listen must fail closed");
+    assert!(
+        non_host_err.contains("is_host=true")
+            && non_host_err.contains("only the pen owner can enable hosting")
+            && non_host_err.contains("@alice")
+            && non_host_err.contains("hogman server enable bob worker --pen dxlab"),
+        "expected crystal-clear non-owner listen error:\n{non_host_err}"
+    );
+
+    // --- FRIC-014: `hogman listen --list --json` with no daemon running returns daemon_running=false ---
+    let no_daemon_list =
+        run_hogman_json(&host_dir, &["--json", "listen", "--list", "--pen", "dxlab"]).await;
+    assert_eq!(no_daemon_list["daemon_running"], false);
+    assert_eq!(no_daemon_list["services"].as_array().unwrap().len(), 0);
+
+    // Start host, bob, and carol daemons.
+    let host_ipc = default_ipc_socket_path(&host_dir);
+    let mut host_cfg = DaemonConfig::new(host_dir.clone());
+    host_cfg.ipc_socket_path = Some(host_ipc.clone());
+    host_cfg.allow_insecure_http = true;
+    host_cfg.allow_relay_disabled = true;
+    host_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+    let host_daemon = DaemonRuntime::start(host_cfg).await.unwrap();
+    let host_ep = host_daemon.pen_local_addr(&gid).await.unwrap();
+    let host_pk = Ed25519PublicKey(host_ep.peer_id);
+
+    let bob_ipc = default_ipc_socket_path(&bob_dir);
+    let mut bob_cfg = DaemonConfig::new(bob_dir.clone());
+    bob_cfg.ipc_socket_path = Some(bob_ipc.clone());
+    bob_cfg.allow_insecure_http = true;
+    bob_cfg.allow_relay_disabled = true;
+    bob_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+    let bob_daemon = DaemonRuntime::start(bob_cfg).await.unwrap();
+
+    let carol_ipc = default_ipc_socket_path(&carol_dir);
+    let mut carol_cfg = DaemonConfig::new(carol_dir.clone());
+    carol_cfg.ipc_socket_path = Some(carol_ipc.clone());
+    carol_cfg.allow_insecure_http = true;
+    carol_cfg.allow_relay_disabled = true;
+    carol_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+    let carol_daemon = DaemonRuntime::start(carol_cfg).await.unwrap();
+
+    // --- FRIC-010: remote dial timeout via running daemon NEVER blames state lock or game bytes! ---
+    // Point bob at an unused local UDP port so the direct-only barrier actually times out!
+    let unused_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let dead_addr = unused_udp.local_addr().unwrap();
+    drop(unused_udp);
+    bob_daemon
+        .set_host_direct_addrs(gid, host_pk, vec![dead_addr])
+        .await;
+    let (timeout_ok, _, timeout_err) = run_hogman(
+        &bob_dir,
+        &[
+            "--allow-insecure-http",
+            "dial",
+            "--pen",
+            "dxlab",
+            "missing-svc",
+            "--peer",
+            "@alice/srv",
+        ],
+    )
+    .await;
+    assert!(!timeout_ok, "dial to unreachable peer must fail");
+    assert!(
+        timeout_err.contains("stream dial to peer")
+            && timeout_err.contains("service 'missing-svc' failed:")
+            && timeout_err.contains("zero stream bytes relayed"),
+        "expected accurate remote stream dial error:\n{timeout_err}"
+    );
+    assert!(
+        !timeout_err.contains("state lock") && !timeout_err.contains("game bytes"),
+        "remote dial error must NEVER blame state lock or game bytes:\n{timeout_err}"
+    );
+
+    // Now wire direct hints for bob & carol -> host.
+    bob_daemon
+        .set_host_direct_addrs(gid, host_pk, host_ep.direct_addrs.clone())
+        .await;
+    carol_daemon
+        .set_host_direct_addrs(gid, host_pk, host_ep.direct_addrs.clone())
+        .await;
+
+    // --- FRIC-014: `listen --list --json` while daemon running with 0 listeners ---
+    let empty_list =
+        run_hogman_json(&host_dir, &["--json", "listen", "--list", "--pen", "dxlab"]).await;
+    assert_eq!(empty_list["daemon_running"], true);
+    assert_eq!(empty_list["services"].as_array().unwrap().len(), 0);
+
+    // Start local HTTP/1.1 backend and spawn `hogman listen --http-identity --log-requests`.
+    let (be_addr, _be_hits, cancel_be) = spawn_http1_backend().await;
+    let mut listen_child = Command::new(hogman_bin())
+        .env("HOGMAN_STATE_DIR", &host_dir)
+        .env("HOGMAN_NO_SERVICE", "1")
+        .env("NO_COLOR", "1")
+        .args([
+            "--allow-insecure-http",
+            "listen",
+            "--pen",
+            "dxlab",
+            "obs-api",
+            &be_addr.to_string(),
+            "--allow-peer",
+            "@bob/worker",
+            "--http-identity",
+            "--allow-loopback-identity-headers",
+            "--log-requests",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn hogman listen --log-requests");
+
+    let mut listen_stderr = BufReader::new(listen_child.stderr.take().unwrap()).lines();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while let Ok(Some(line)) = listen_stderr.next_line().await {
+            if line.contains("Listening for ALPN_STREAM service 'obs-api'") {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for obs-api listener startup");
+
+    // --- FRIC-014: `hogman listen --list --json` shows registered listener metadata ---
+    let active_list =
+        run_hogman_json(&host_dir, &["--json", "listen", "--list", "--pen", "dxlab"]).await;
+    assert_eq!(active_list["daemon_running"], true);
+    let services = active_list["services"].as_array().unwrap();
+    assert_eq!(services.len(), 1);
+    assert_eq!(services[0]["service"], "obs-api");
+    assert_eq!(services[0]["target"], be_addr.to_string());
+    assert_eq!(services[0]["http_identity"], true);
+    assert_eq!(services[0]["allow_relay"], false);
+    assert_eq!(services[0]["log_requests"], true);
+    assert_eq!(services[0]["allowed_peers_count"], 1);
+    assert_eq!(services[0]["active_streams"], 0);
+    assert_eq!(services[0]["max_concurrent_streams"], 32);
+    assert_eq!(services[0]["max_streams_per_peer"], 8);
+
+    // Authorized bob makes an HTTP request with sensitive header/query/body canaries!
+    let dial_sess = connect_stream_dial_bind_via_daemon_ipc(
+        &bob_ipc,
+        &DaemonIpcRequest::StreamDial {
+            group_id_hex: gid.to_hex(),
+            service: "obs-api".to_owned(),
+            target_peer_hex: host_pk.to_hex(),
+            bind_tcp: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+            bind_unix: None,
+            http_mode: true,
+            allow_relay: false,
+        },
+    )
+    .await
+    .expect("bob dial obs-api");
+    let local_http = dial_sess.local_tcp_addr().unwrap();
+    {
+        let mut s = TcpStream::connect(local_http).await.unwrap();
+        let body = b"BODY_SECRET_CANARY_XYZ";
+        let req = format!(
+            "POST /private?key=QUERY_SECRET_CANARY_XYZ HTTP/1.1\r\n\
+             Host: 127.0.0.1:{}\r\n\
+             Authorization: Bearer HEADER_SECRET_CANARY_XYZ\r\n\
+             Content-Length: {}\r\n\r\n",
+            local_http.port(),
+            body.len()
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        s.write_all(body).await.unwrap();
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut resp))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200 OK"));
+    }
+
+    // Unauthorized carol dials obs-api -> denied_allowlist (and FRIC-010: no state lock / game bytes)!
+    let (carol_ok, _, carol_err) = run_hogman(
+        &carol_dir,
+        &[
+            "--allow-insecure-http",
+            "dial",
+            "--pen",
+            "dxlab",
+            "obs-api",
+            "--peer",
+            "@alice/srv",
+        ],
+    )
+    .await;
+    assert!(!carol_ok, "non-allowlisted carol dial must fail");
+    assert!(
+        carol_err.contains("stream dial to peer")
+            && carol_err.contains("service 'obs-api' failed:")
+            && !carol_err.contains("state lock")
+            && !carol_err.contains("game bytes"),
+        "expected clean remote denial without state lock / game bytes:\n{carol_err}"
+    );
+
+    // Collect the two `--log-requests` stderr lines from `hogman listen`!
+    let bob_prefix = &bob_pk.to_hex()[..12];
+    let carol_prefix = &carol_pk.to_hex()[..12];
+    let mut logged_lines = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while logged_lines.len() < 2 {
+            if let Ok(Some(line)) = listen_stderr.next_line().await
+                && line.starts_with("[stream] ")
+            {
+                logged_lines.push(line);
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for --log-requests stderr lines");
+
+    let joined = logged_lines.join("\n");
+    assert!(
+        joined.contains(&format!(
+            "[stream] service=obs-api peer={bob_prefix} outcome=http_response status=200"
+        )),
+        "missing 200 log line:\n{joined}"
+    );
+    assert!(
+        joined.contains(&format!(
+            "[stream] service=obs-api peer={carol_prefix} outcome=denied_allowlist"
+        )),
+        "missing denied_allowlist log line:\n{joined}"
+    );
+    for canary in [
+        "HEADER_SECRET_CANARY_XYZ",
+        "QUERY_SECRET_CANARY_XYZ",
+        "BODY_SECRET_CANARY_XYZ",
+        "/private",
+    ] {
+        assert!(
+            !joined.contains(canary),
+            "--log-requests must NEVER log headers/query/body ({canary}):\n{joined}"
+        );
+    }
+
+    // Stop `hogman listen` -> `listen --list --json` returns empty again.
+    drop(dial_sess);
+    listen_child.kill().await.unwrap();
+    let _ = listen_child.wait().await;
+    assert!(
+        wait_until(Duration::from_secs(3), || {
+            let host_dir = host_dir.clone();
+            async move {
+                let res =
+                    run_hogman_json(&host_dir, &["--json", "listen", "--list", "--pen", "dxlab"])
+                        .await;
+                res["services"].as_array().is_some_and(|a| a.is_empty())
+            }
+        })
+        .await,
+        "stopping listener must remove it from `hogman listen --list`"
+    );
+
+    carol_daemon.shutdown().await;
+    bob_daemon.shutdown().await;
+    host_daemon.shutdown().await;
+    cancel_be.cancel();
     registry.shutdown().await;
 }

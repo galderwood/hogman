@@ -53,6 +53,13 @@ use hogman_dag::names::validate_pen_slug;
 use hogman_dag::{AuthorityState, Ed25519PublicKey, GroupId};
 #[cfg(any(unix, test))]
 use hogman_hostd::ssrf::unmap_ip;
+use hogman_hostd::stream_host::{
+    DEFAULT_STREAM_MAX_BODY_BYTES, DEFAULT_STREAM_MAX_CONCURRENT, DEFAULT_STREAM_MAX_PER_PEER,
+};
+#[cfg(any(unix, test))]
+use hogman_hostd::stream_host::{
+    MAX_STREAM_MAX_BODY_BYTES, MAX_STREAM_MAX_CONCURRENT, MAX_STREAM_MAX_PER_PEER,
+};
 #[cfg(unix)]
 use hogman_hostd::stream_host::{StreamServiceSpec, StreamTarget};
 #[cfg(any(unix, test))]
@@ -177,6 +184,18 @@ impl From<GameProtocolIpc> for GameProtocol {
     }
 }
 
+const fn default_stream_max_body_bytes() -> u64 {
+    DEFAULT_STREAM_MAX_BODY_BYTES
+}
+
+const fn default_stream_max_concurrent_streams() -> usize {
+    DEFAULT_STREAM_MAX_CONCURRENT
+}
+
+const fn default_stream_max_streams_per_peer() -> usize {
+    DEFAULT_STREAM_MAX_PER_PEER
+}
+
 /// Single newline-delimited tagged JSON request sent by host CLI commands over `ipc.sock`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
@@ -209,6 +228,16 @@ pub enum DaemonIpcRequest {
         allow_sensitive_port: bool,
         #[serde(default)]
         allow_relay: bool,
+        #[serde(default)]
+        http_identity: bool,
+        #[serde(default)]
+        allow_loopback_identity_headers: bool,
+        #[serde(default = "default_stream_max_body_bytes")]
+        max_body_bytes: u64,
+        #[serde(default = "default_stream_max_concurrent_streams")]
+        max_concurrent_streams: usize,
+        #[serde(default = "default_stream_max_streams_per_peer")]
+        max_streams_per_peer: usize,
     },
     StreamDial {
         group_id_hex: String,
@@ -351,6 +380,11 @@ pub(crate) struct ValidatedStreamListenRequest {
     pub allowed_peers: Vec<Ed25519PublicKey>,
     pub allow_sensitive_port: bool,
     pub allow_relay: bool,
+    pub http_identity: bool,
+    pub allow_loopback_identity_headers: bool,
+    pub max_body_bytes: u64,
+    pub max_concurrent_streams: usize,
+    pub max_streams_per_peer: usize,
 }
 
 #[cfg(any(unix, test))]
@@ -493,11 +527,42 @@ pub(crate) fn validate_stream_listen_fields(
     allowed_peer_ids_hex: Vec<String>,
     allow_sensitive_port: bool,
     allow_relay: bool,
+    http_identity: bool,
+    allow_loopback_identity_headers: bool,
+    max_body_bytes: u64,
+    max_concurrent_streams: usize,
+    max_streams_per_peer: usize,
 ) -> Result<ValidatedStreamListenRequest, String> {
     let group_id =
         GroupId::from_hex(&group_id_hex).map_err(|err| format!("invalid group_id_hex: {err}"))?;
     let service = validate_stream_service_slug(&service)
         .map_err(|err| format!("invalid stream service slug: {err}"))?;
+
+    if allow_loopback_identity_headers && !http_identity {
+        return Err(
+            "allow_loopback_identity_headers requires http_identity = true".to_owned(),
+        );
+    }
+    if max_body_bytes == 0 || max_body_bytes > MAX_STREAM_MAX_BODY_BYTES {
+        return Err(format!(
+            "max_body_bytes must be in 1..={MAX_STREAM_MAX_BODY_BYTES}, got {max_body_bytes}"
+        ));
+    }
+    if max_concurrent_streams == 0 || max_concurrent_streams > MAX_STREAM_MAX_CONCURRENT {
+        return Err(format!(
+            "max_concurrent_streams must be in 1..={MAX_STREAM_MAX_CONCURRENT}, got {max_concurrent_streams}"
+        ));
+    }
+    if max_streams_per_peer == 0 || max_streams_per_peer > MAX_STREAM_MAX_PER_PEER {
+        return Err(format!(
+            "max_streams_per_peer must be in 1..={MAX_STREAM_MAX_PER_PEER}, got {max_streams_per_peer}"
+        ));
+    }
+    if max_streams_per_peer > max_concurrent_streams {
+        return Err(format!(
+            "max_streams_per_peer ({max_streams_per_peer}) must not exceed max_concurrent_streams ({max_concurrent_streams})"
+        ));
+    }
 
     match (&target_tcp, &target_unix) {
         (Some(addr), None) => {
@@ -508,6 +573,12 @@ pub(crate) fn validate_stream_listen_fields(
             }
             if addr.port() == 0 {
                 return Err("target_tcp port must be non-zero".to_owned());
+            }
+            if http_identity && !allow_loopback_identity_headers {
+                return Err(
+                    "http_identity over loopback target_tcp fails closed unless allow_loopback_identity_headers is explicitly set"
+                        .to_owned(),
+                );
             }
         }
         (None, Some(path)) => {
@@ -561,6 +632,11 @@ pub(crate) fn validate_stream_listen_fields(
         allowed_peers,
         allow_sensitive_port,
         allow_relay,
+        http_identity,
+        allow_loopback_identity_headers,
+        max_body_bytes,
+        max_concurrent_streams,
+        max_streams_per_peer,
     })
 }
 
@@ -1208,6 +1284,11 @@ async fn handle_ipc_connection(
             allowed_peer_ids_hex,
             allow_sensitive_port,
             allow_relay,
+            http_identity,
+            allow_loopback_identity_headers,
+            max_body_bytes,
+            max_concurrent_streams,
+            max_streams_per_peer,
         } => {
             let Ok(op_permit) = Arc::clone(&pools.stream_listen).try_acquire_owned() else {
                 drop(handshake_permit);
@@ -1227,6 +1308,11 @@ async fn handle_ipc_connection(
                 allowed_peer_ids_hex,
                 allow_sensitive_port,
                 allow_relay,
+                http_identity,
+                allow_loopback_identity_headers,
+                max_body_bytes,
+                max_concurrent_streams,
+                max_streams_per_peer,
             ) {
                 Ok(v) => v,
                 Err(err) => {
@@ -1671,6 +1757,11 @@ async fn handle_stream_listen(
     let mut spec = StreamServiceSpec::new(validated.service.clone(), target, allowed_peers);
     spec.allow_relay = validated.allow_relay;
     spec.allow_sensitive_port = validated.allow_sensitive_port;
+    spec.http_identity = validated.http_identity;
+    spec.allow_loopback_identity_headers = validated.allow_loopback_identity_headers;
+    spec.max_body_bytes = validated.max_body_bytes;
+    spec.max_concurrent_streams = validated.max_concurrent_streams;
+    spec.max_streams_per_peer = validated.max_streams_per_peer;
 
     // 3. Register atomically in StreamHostRegistry (validates D-92, DialGuard, 0700 UDS parent,
     //    and fails closed on duplicate service name).
@@ -2913,7 +3004,7 @@ mod tests {
             .contains("non-loopback")
         );
 
-        // StreamListen: non-empty allowed_peers, TCP XOR Unix, loopback-only
+        // StreamListen: non-empty allowed_peers, TCP XOR Unix, loopback-only, http_identity & bounds
         assert!(
             validate_stream_listen_fields(
                 gid.clone(),
@@ -2923,6 +3014,11 @@ mod tests {
                 vec![pk.to_hex()],
                 true,
                 false,
+                false,
+                false,
+                DEFAULT_STREAM_MAX_BODY_BYTES,
+                DEFAULT_STREAM_MAX_CONCURRENT,
+                DEFAULT_STREAM_MAX_PER_PEER,
             )
             .is_ok()
         );
@@ -2935,6 +3031,11 @@ mod tests {
                 Vec::new(),
                 true,
                 false,
+                false,
+                false,
+                DEFAULT_STREAM_MAX_BODY_BYTES,
+                DEFAULT_STREAM_MAX_CONCURRENT,
+                DEFAULT_STREAM_MAX_PER_PEER,
             )
             .is_err()
         );
@@ -2947,6 +3048,11 @@ mod tests {
                 vec![pk.to_hex()],
                 true,
                 false,
+                false,
+                false,
+                DEFAULT_STREAM_MAX_BODY_BYTES,
+                DEFAULT_STREAM_MAX_CONCURRENT,
+                DEFAULT_STREAM_MAX_PER_PEER,
             )
             .is_err()
         );
@@ -2959,6 +3065,11 @@ mod tests {
                 vec![pk.to_hex()],
                 true,
                 false,
+                false,
+                false,
+                DEFAULT_STREAM_MAX_BODY_BYTES,
+                DEFAULT_STREAM_MAX_CONCURRENT,
+                DEFAULT_STREAM_MAX_PER_PEER,
             )
             .is_err()
         );
@@ -2971,6 +3082,149 @@ mod tests {
                 vec![pk.to_hex()],
                 false,
                 false,
+                false,
+                false,
+                DEFAULT_STREAM_MAX_BODY_BYTES,
+                DEFAULT_STREAM_MAX_CONCURRENT,
+                DEFAULT_STREAM_MAX_PER_PEER,
+            )
+            .is_err()
+        );
+        // http_identity fail-closed on loopback TCP without explicit opt-in, and opt-in without http_identity
+        assert!(
+            validate_stream_listen_fields(
+                gid.clone(),
+                "id-api".to_owned(),
+                Some("127.0.0.1:18080".parse().unwrap()),
+                None,
+                vec![pk.to_hex()],
+                false,
+                false,
+                true,
+                false,
+                DEFAULT_STREAM_MAX_BODY_BYTES,
+                DEFAULT_STREAM_MAX_CONCURRENT,
+                DEFAULT_STREAM_MAX_PER_PEER,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_stream_listen_fields(
+                gid.clone(),
+                "id-api".to_owned(),
+                Some("127.0.0.1:18080".parse().unwrap()),
+                None,
+                vec![pk.to_hex()],
+                false,
+                false,
+                false,
+                true,
+                DEFAULT_STREAM_MAX_BODY_BYTES,
+                DEFAULT_STREAM_MAX_CONCURRENT,
+                DEFAULT_STREAM_MAX_PER_PEER,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_stream_listen_fields(
+                gid.clone(),
+                "id-api".to_owned(),
+                Some("127.0.0.1:18080".parse().unwrap()),
+                None,
+                vec![pk.to_hex()],
+                false,
+                false,
+                true,
+                true,
+                1024,
+                16,
+                8,
+            )
+            .is_ok()
+        );
+        // Bounds fail closed: max_body_bytes=0, max_body_bytes>512MiB, max_per_peer>max_concurrent, >64, >256
+        assert!(
+            validate_stream_listen_fields(
+                gid.clone(),
+                "id-api".to_owned(),
+                None,
+                Some(PathBuf::from("/run/app.sock")),
+                vec![pk.to_hex()],
+                false,
+                false,
+                true,
+                false,
+                0,
+                32,
+                8,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_stream_listen_fields(
+                gid.clone(),
+                "id-api".to_owned(),
+                None,
+                Some(PathBuf::from("/run/app.sock")),
+                vec![pk.to_hex()],
+                false,
+                false,
+                true,
+                false,
+                MAX_STREAM_MAX_BODY_BYTES + 1,
+                32,
+                8,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_stream_listen_fields(
+                gid.clone(),
+                "id-api".to_owned(),
+                None,
+                Some(PathBuf::from("/run/app.sock")),
+                vec![pk.to_hex()],
+                false,
+                false,
+                true,
+                false,
+                1024,
+                4,
+                8,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_stream_listen_fields(
+                gid.clone(),
+                "id-api".to_owned(),
+                None,
+                Some(PathBuf::from("/run/app.sock")),
+                vec![pk.to_hex()],
+                false,
+                false,
+                true,
+                false,
+                1024,
+                MAX_STREAM_MAX_CONCURRENT + 1,
+                8,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_stream_listen_fields(
+                gid.clone(),
+                "id-api".to_owned(),
+                None,
+                Some(PathBuf::from("/run/app.sock")),
+                vec![pk.to_hex()],
+                false,
+                false,
+                true,
+                false,
+                1024,
+                128,
+                MAX_STREAM_MAX_PER_PEER + 1,
             )
             .is_err()
         );

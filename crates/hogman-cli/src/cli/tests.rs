@@ -2368,7 +2368,7 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
             "hogman msg" => 6,
             "hogman inbox" => 6,
             "hogman knock" => 5,
-            "hogman init" | "hogman share" => 4,
+            "hogman init" | "hogman share" | "hogman listen" => 4,
             _ => 3,
         };
         assert!(

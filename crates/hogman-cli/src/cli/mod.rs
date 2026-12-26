@@ -477,15 +477,27 @@ fn dispatch_cli_command(
             allow_peers,
             allow_sensitive_port,
             allow_relay,
+            http_identity,
+            allow_loopback_identity_headers,
+            max_body_bytes,
+            max_streams_per_peer,
+            max_concurrent_streams,
         } => Box::pin(async move {
             stream::run_listen(
                 &ctx,
-                pen,
-                service,
-                target,
-                allow_peers,
-                allow_sensitive_port,
-                allow_relay,
+                stream::StreamListenArgs {
+                    pen,
+                    service,
+                    target,
+                    allow_peers,
+                    allow_sensitive_port,
+                    allow_relay,
+                    http_identity,
+                    allow_loopback_identity_headers,
+                    max_body_bytes,
+                    max_streams_per_peer,
+                    max_concurrent_streams,
+                },
             )
             .await
         }),

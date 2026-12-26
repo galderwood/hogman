@@ -4,7 +4,47 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use hogman_hostd::stream_host::{
+    DEFAULT_STREAM_MAX_BODY_BYTES, DEFAULT_STREAM_MAX_CONCURRENT, DEFAULT_STREAM_MAX_PER_PEER,
+    MAX_STREAM_MAX_BODY_BYTES, MAX_STREAM_MAX_CONCURRENT, MAX_STREAM_MAX_PER_PEER,
+};
 use url::Url;
+
+fn parse_stream_max_body_bytes(raw: &str) -> Result<u64, String> {
+    let val: u64 = raw
+        .parse()
+        .map_err(|_| format!("invalid byte count '{raw}'"))?;
+    if val == 0 || val > MAX_STREAM_MAX_BODY_BYTES {
+        return Err(format!(
+            "max-body-bytes must be in 1..={MAX_STREAM_MAX_BODY_BYTES} (512 MiB)"
+        ));
+    }
+    Ok(val)
+}
+
+fn parse_stream_max_streams_per_peer(raw: &str) -> Result<usize, String> {
+    let val: usize = raw
+        .parse()
+        .map_err(|_| format!("invalid stream count '{raw}'"))?;
+    if val == 0 || val > MAX_STREAM_MAX_PER_PEER {
+        return Err(format!(
+            "max-streams-per-peer must be in 1..={MAX_STREAM_MAX_PER_PEER}"
+        ));
+    }
+    Ok(val)
+}
+
+fn parse_stream_max_concurrent_streams(raw: &str) -> Result<usize, String> {
+    let val: usize = raw
+        .parse()
+        .map_err(|_| format!("invalid stream count '{raw}'"))?;
+    if val == 0 || val > MAX_STREAM_MAX_CONCURRENT {
+        return Err(format!(
+            "max-concurrent-streams must be in 1..={MAX_STREAM_MAX_CONCURRENT}"
+        ));
+    }
+    Ok(val)
+}
 
 use crate::game_client::GameProtocol;
 
@@ -309,6 +349,48 @@ pub enum Commands {
         /// Explicitly permit fallback through `hogman-relay` (default: direct P2P only).
         #[arg(long, hide = true)]
         allow_relay: bool,
+
+        /// Bridge strictly one HTTP/1.1 request per QUIC bi-stream, stripping untrusted ingress
+        /// headers and injecting verified GMK-free identity headers (`X-Hogman-Peer-Id`,
+        /// `X-Hogman-Group-Id`, `X-Hogman-Service`, `X-Hogman-Scope: root`).
+        ///
+        /// For Unix socket targets, the backend trust domain is the daemon UID (any same-UID
+        /// local process can connect directly to that socket; co-located containers must use
+        /// the dual-socket pattern and never mount the identity-trusted socket).
+        #[arg(long)]
+        http_identity: bool,
+
+        /// Explicitly allow `--http-identity` with a loopback TCP target (requires `--http-identity`;
+        /// any same-host process on loopback can connect directly and spoof identity headers).
+        #[arg(long, hide = true, requires = "http_identity")]
+        allow_loopback_identity_headers: bool,
+
+        /// Maximum HTTP/1.1 request body size in bytes for `--http-identity` (`1..=536870912`, default `67108864` = 64 MiB).
+        #[arg(
+            long,
+            hide = true,
+            default_value_t = DEFAULT_STREAM_MAX_BODY_BYTES,
+            value_parser = parse_stream_max_body_bytes
+        )]
+        max_body_bytes: u64,
+
+        /// Maximum concurrent streams per remote peer (`1..=64`, default `8`).
+        #[arg(
+            long,
+            hide = true,
+            default_value_t = DEFAULT_STREAM_MAX_PER_PEER,
+            value_parser = parse_stream_max_streams_per_peer
+        )]
+        max_streams_per_peer: usize,
+
+        /// Maximum total concurrent streams for this service (`1..=256`, default `32`).
+        #[arg(
+            long,
+            hide = true,
+            default_value_t = DEFAULT_STREAM_MAX_CONCURRENT,
+            value_parser = parse_stream_max_concurrent_streams
+        )]
+        max_concurrent_streams: usize,
     },
 
     /// Dial a remote peer's `ALPN_STREAM` service (stdio pipe or hardened local forwarder).

@@ -26,7 +26,7 @@ use crate::daemon::{
     is_daemon_lock_held,
 };
 #[cfg(unix)]
-use crate::daemon::{DaemonIpcRequest, connect_game_via_daemon_ipc};
+use crate::daemon::{DaemonIpcError, DaemonIpcRequest, connect_game_via_daemon_ipc};
 use crate::doctor::{
     DoctorConfig, OwnedPenKeyInfo, backup_and_reset_state_dir, discover_local_owned_pens,
     plan_state_dir_backup, run_doctor,
@@ -190,6 +190,7 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
                 #[cfg(unix)]
                 {
                     let ipc_sock = default_ipc_socket_path(&ctx.state_dir);
+                    let req_share_fqdn = resolved_fqdn.clone();
                     let req = DaemonIpcRequest::GameConnect {
                         group_id_hex: rec.group_id.to_hex(),
                         share_fqdn: resolved_fqdn,
@@ -202,11 +203,15 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
                         client_addr,
                     };
                     let mut session =
-                        connect_game_via_daemon_ipc(&ipc_sock, &req).await.map_err(|err| {
-                            anyhow::anyhow!(
-                                "hogman daemon (or another standalone tunnel session) holds the state lock, and game tunnel coordination via '{}' failed (refusing to bind a conflicting second pen endpoint): {err}",
+                        connect_game_via_daemon_ipc(&ipc_sock, &req).await.map_err(|err| match err {
+                            DaemonIpcError::DaemonRejected(reason) => anyhow::anyhow!(
+                                "game tunnel to share '{}' failed: {reason}",
+                                sanitize_cli_display(&req_share_fqdn)
+                            ),
+                            DaemonIpcError::LocalIpc(err) => anyhow::anyhow!(
+                                "hogman daemon (or another standalone tunnel session) holds the state lock, and local daemon IPC via '{}' failed (refusing to bind a conflicting second pen endpoint): {err}",
                                 sanitize_cli_display(&ipc_sock.display().to_string())
-                            )
+                            ),
                         })?;
                     if let Some(tcp) = session.local_tcp_addr() {
                         println!("Direct-Only Game TCP listening on {tcp}");

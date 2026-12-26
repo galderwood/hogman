@@ -2610,14 +2610,48 @@ async fn e2e_p2_3_equivocation_push_to_embedded_host_freezes_daemon_and_tears_do
     // Host rejects the push with Equivocation after freezing AND forwards the proof to the daemon!
     let _ = send_direct_log_push(bi, vec![item]).await;
 
-    // Wait for daemon to persist Frozen and tear down the pen's proxy + endpoint!
-    let torn_down = wait_until(Duration::from_secs(5), || async {
-        daemon.pen_proxy_addr(&gid).await.is_none() && daemon.pen_local_addr(&gid).await.is_none()
+    // Wait for daemon to tear down the pen's proxy + endpoint AND finish persisting
+    // PenLifecycleStatus::Frozen, frozen authority log, and wiped GMK (avoids racing
+    // in-memory teardown vs on-disk persistence under parallel load).
+    let daemon_ref = &daemon;
+    let torn_down = wait_until(Duration::from_secs(5), || {
+        let host_dir = host_dir.clone();
+        async move {
+            if daemon_ref.pen_proxy_addr(&gid).await.is_some()
+                || daemon_ref.pen_local_addr(&gid).await.is_some()
+            {
+                return false;
+            }
+            let Ok(post_store) = ClientStore::open_readonly(host_dir.clone()) else {
+                return false;
+            };
+            let is_frozen = post_store
+                .get_pen(&gid)
+                .is_some_and(|r| r.status == PenLifecycleStatus::Frozen { equiv_seq: 2 });
+            if !is_frozen {
+                return false;
+            }
+            let log_frozen = post_store
+                .load_pen_authority_log_readonly(&gid)
+                .ok()
+                .flatten()
+                .is_some_and(|st| st.is_frozen() && st.equiv_seq() == Some(2));
+            if !log_frozen {
+                return false;
+            }
+            let Ok(post_kc) = LocalFileKeychain::open(host_dir.join("keys")) else {
+                return false;
+            };
+            post_kc
+                .load_secret(&KeychainSlot::pen_gmk(gid))
+                .ok()
+                .is_some_and(|s| s.is_none())
+        }
     })
     .await;
     assert!(
         torn_down,
-        "P2-3: equivocation push to embedded host MUST tear down pen proxy + endpoint"
+        "P2-3: equivocation push to embedded host MUST tear down pen proxy + endpoint, persist Frozen, and wipe GMK"
     );
 
     // Verify ClientStore persisted PenLifecycleStatus::Frozen AND frozen authority log + wiped GMK!
@@ -4082,6 +4116,7 @@ async fn e2e_d112_pr3_game_connect_fail_closed_security_invariants() {
                 max_body_bytes: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_BODY_BYTES,
                 max_concurrent_streams: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_CONCURRENT,
                 max_streams_per_peer: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_PER_PEER,
+                log_requests: false,
             };
             let sess = connect_stream_listen_via_daemon_ipc(&custom_ipc_sock, &req)
                 .await
@@ -4103,6 +4138,7 @@ async fn e2e_d112_pr3_game_connect_fail_closed_security_invariants() {
             max_body_bytes: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_BODY_BYTES,
             max_concurrent_streams: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_CONCURRENT,
             max_streams_per_peer: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_PER_PEER,
+            log_requests: false,
         };
         let overflow_err = connect_stream_listen_via_daemon_ipc(&custom_ipc_sock, &overflow_req)
             .await

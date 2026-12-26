@@ -2087,3 +2087,355 @@ async fn inbox_read_result_cli_json_isolation_sender_scope_expiry_and_sanitizati
 
     reg.shutdown().await;
 }
+
+#[tokio::test]
+async fn e2e_fric013_inbox_watch_shouts_since_hint_and_handle_sender() {
+    use hogman_cli::state::{
+        AgentResultEnvelope, InboxEntry, InboxKind, append_inbox_entries, store_agent_result,
+    };
+
+    hogman_net::ensure_crypto_provider();
+    let reg = MockRegistry::start().await;
+    let work = TempDirGuard::new("fric013");
+    let alice_dir = work.path().join("alice");
+    let bob_dir = work.path().join("bob");
+    let carol1_dir = work.path().join("carol1");
+    let carol2_dir = work.path().join("carol2");
+    std::fs::create_dir_all(&alice_dir).unwrap();
+    std::fs::set_permissions(&alice_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let reg_url_str = reg.url_str();
+    let (ok, stdout, stderr) = run_hogman(
+        &alice_dir,
+        &[
+            "--allow-insecure-http",
+            "init",
+            "--pen",
+            "ergo-pen",
+            "--apex",
+            TEST_APEX,
+            "--handle",
+            "alice",
+            "--device-name",
+            "alice-box",
+            "--registry",
+            &reg_url_str,
+            "--no-service",
+            "--no-browser-setup",
+        ],
+    )
+    .await;
+    assert!(ok, "init failed:\n{stdout}\n{stderr}");
+
+    let (gid, bob_pk) = enroll_member_device(
+        &alice_dir,
+        &bob_dir,
+        "ergo-pen",
+        reg.public_url(),
+        "bob",
+        "worker",
+    )
+    .await;
+    let (_, _carol1_pk) = enroll_member_device(
+        &alice_dir,
+        &carol1_dir,
+        "ergo-pen",
+        reg.public_url(),
+        "carol",
+        "dup",
+    )
+    .await;
+    let (_, _carol2_pk) = enroll_member_device(
+        &alice_dir,
+        &carol2_dir,
+        "ergo-pen",
+        reg.public_url(),
+        "carol",
+        "dup",
+    )
+    .await;
+
+    let (sync_ok, sync_out, sync_err) = run_hogman(
+        &alice_dir,
+        &["--allow-insecure-http", "sync", "--pen", "ergo-pen"],
+    )
+    .await;
+    assert!(sync_ok, "alice sync failed:\n{sync_out}\n{sync_err}");
+
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let dm_id = [0x10u8; 16];
+    let shout1_id = [0x21u8; 16];
+    let shout2_id = [0x22u8; 16];
+    let live_shout_id = [0x23u8; 16];
+    let live_dm_id = [0x24u8; 16];
+    let txt_res_id = [0x31u8; 16];
+    {
+        let store = ClientStore::open(alice_dir.clone()).unwrap();
+        append_inbox_entries(
+            &store,
+            &gid,
+            &[
+                InboxEntry {
+                    kind: InboxKind::DirectText,
+                    sender_pubkey_hex: bob_pk.to_hex(),
+                    msg_id_hex: hex::encode(dm_id),
+                    sent_at_unix: now_unix - 30,
+                    received_at_unix: now_unix - 30,
+                    shout_seq: None,
+                    body_text: "dm-should-be-filtered".to_owned(),
+                },
+                InboxEntry {
+                    kind: InboxKind::Shout,
+                    sender_pubkey_hex: bob_pk.to_hex(),
+                    msg_id_hex: hex::encode(shout1_id),
+                    sent_at_unix: now_unix - 20,
+                    received_at_unix: now_unix - 20,
+                    shout_seq: Some(1),
+                    body_text: "shout-one".to_owned(),
+                },
+                InboxEntry {
+                    kind: InboxKind::PinnedShout,
+                    sender_pubkey_hex: bob_pk.to_hex(),
+                    msg_id_hex: hex::encode(shout2_id),
+                    sent_at_unix: now_unix - 10,
+                    received_at_unix: now_unix - 10,
+                    shout_seq: Some(2),
+                    body_text: "shout-two".to_owned(),
+                },
+            ],
+        )
+        .unwrap();
+
+        let multiline_env = AgentResultEnvelope::new(
+            "log-bot/v1",
+            "text/plain",
+            "first line \x1b[31mred\nsecond line \u{202e}spoof".as_bytes().to_vec(),
+        )
+        .unwrap()
+        .to_canonical_cbor()
+        .unwrap();
+        store_agent_result(
+            &store,
+            &gid,
+            &bob_pk.to_hex(),
+            &txt_res_id,
+            now_unix - 5,
+            now_unix - 5,
+            &multiline_env,
+        )
+        .unwrap();
+    }
+
+    // 1. `@handle/device` works for `inbox read-result` (both JSON & human multiline text/plain),
+    //    while bare `@bob` and ambiguous `@carol/dup` fail closed!
+    let (rr_ok, rr_out, rr_err) = run_hogman(
+        &alice_dir,
+        &[
+            "inbox",
+            "read-result",
+            "--sender",
+            "@bob/worker",
+            &hex::encode(txt_res_id),
+            "--pen",
+            "ergo-pen",
+        ],
+    )
+    .await;
+    assert!(rr_ok, "read-result with @bob/worker failed:\n{rr_out}\n{rr_err}");
+    assert!(!rr_out.contains('\x1b') && !rr_out.contains('\u{202e}'));
+    assert!(
+        !rr_out.contains("\\u{a}")
+            && rr_out.contains("first line \\u{1b}[31mred\nsecond line \\u{202e}spoof"),
+        "multiline text/plain must preserve real newlines while escaping ANSI/BiDi:\n{rr_out}"
+    );
+
+    let (bare_ok, _, bare_err) = run_hogman(
+        &alice_dir,
+        &[
+            "inbox",
+            "read-result",
+            "--sender",
+            "@bob",
+            &hex::encode(txt_res_id),
+            "--pen",
+            "ergo-pen",
+        ],
+    )
+    .await;
+    assert!(!bare_ok, "bare @bob must fail closed");
+    assert!(bare_err.contains("expected a 64-hex peer_id or @handle/device"), "err={bare_err}");
+
+    let (ambig_ok, _, ambig_err) = run_hogman(
+        &alice_dir,
+        &[
+            "inbox",
+            "read-result",
+            "--sender",
+            "@carol/dup",
+            &hex::encode(txt_res_id),
+            "--pen",
+            "ergo-pen",
+        ],
+    )
+    .await;
+    assert!(!ambig_ok, "ambiguous @carol/dup must fail closed");
+    assert!(ambig_err.contains("ambiguous"), "err={ambig_err}");
+
+    // 2. `@handle/device` works for `inbox delete --sender @bob/worker`!
+    let del_json = run_hogman_json(
+        &alice_dir,
+        &[
+            "--json",
+            "inbox",
+            "delete",
+            "--sender",
+            "@bob/worker",
+            &hex::encode(txt_res_id),
+            "--pen",
+            "ergo-pen",
+        ],
+    )
+    .await;
+    assert_eq!(del_json["deleted"], true);
+    assert_eq!(del_json["sender_peer_id"], bob_pk.to_hex());
+
+    // Start alice's daemon to verify `--watch --since 0` hint AND `--watch --shouts` live stream!
+    let mut cfg = DaemonConfig::new(alice_dir.clone());
+    cfg.ipc_socket_path = Some(default_ipc_socket_path(&alice_dir));
+    cfg.allow_insecure_http = true;
+    cfg.allow_relay_disabled = true;
+    cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+    cfg.sync_interval = Duration::from_secs(300);
+    let alice_daemon = DaemonRuntime::start(cfg).await.expect("start alice daemon");
+
+    // 3. `hogman inbox --watch --since 0` emits explicit `--from-start` hint!
+    let (since0_ok, _, since0_err) = run_hogman(
+        &alice_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "inbox",
+            "--watch",
+            "--since",
+            "0",
+            "--pen",
+            "ergo-pen",
+        ],
+    )
+    .await;
+    assert!(!since0_ok, "--watch --since 0 must fail closed");
+    assert!(
+        since0_err.contains("(pass --from-start to replay from the beginning)"),
+        "expected --from-start hint:\n{since0_err}"
+    );
+
+    // 4. `hogman inbox --watch --shouts --from-start --json` replays ONLY shouts and streams
+    //    newly arriving `ShoutReceived` events while ignoring DMs!
+    let mut watch_child = Command::new(hogman_bin())
+        .env("HOGMAN_STATE_DIR", &alice_dir)
+        .env("HOGMAN_NO_SERVICE", "1")
+        .env("NO_COLOR", "1")
+        .args([
+            "--allow-insecure-http",
+            "--json",
+            "inbox",
+            "--watch",
+            "--shouts",
+            "--from-start",
+            "--pen",
+            "ergo-pen",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn inbox --watch --shouts");
+
+    let mut lines = BufReader::new(watch_child.stdout.take().unwrap()).lines();
+    let s1: serde_json::Value = serde_json::from_str(
+        &tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("expected shout 1"),
+    )
+    .unwrap();
+    let s2: serde_json::Value = serde_json::from_str(
+        &tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("expected shout 2"),
+    )
+    .unwrap();
+    assert_eq!(s1["kind"], "shout");
+    assert_eq!(s1["body"], "shout-one");
+    assert_eq!(s2["kind"], "shout");
+    assert_eq!(s2["body"], "shout-two");
+    assert_eq!(s2["pinned"], true);
+
+    // Persist + publish a live DM (must be ignored!) AND a live shout (must be streamed!).
+    {
+        let store = ClientStore::open(alice_dir.clone()).unwrap();
+        append_inbox_entries(
+            &store,
+            &gid,
+            &[
+                InboxEntry {
+                    kind: InboxKind::DirectText,
+                    sender_pubkey_hex: bob_pk.to_hex(),
+                    msg_id_hex: hex::encode(live_dm_id),
+                    sent_at_unix: now_unix,
+                    received_at_unix: now_unix,
+                    shout_seq: None,
+                    body_text: "live-dm-ignored".to_owned(),
+                },
+                InboxEntry {
+                    kind: InboxKind::Shout,
+                    sender_pubkey_hex: bob_pk.to_hex(),
+                    msg_id_hex: hex::encode(live_shout_id),
+                    sent_at_unix: now_unix + 1,
+                    received_at_unix: now_unix + 1,
+                    shout_seq: Some(3),
+                    body_text: "shout-live-three".to_owned(),
+                },
+            ],
+        )
+        .unwrap();
+    }
+    alice_daemon.event_bus().publish(DaemonEvent::MessageReceived {
+        pen: "ergo-pen".to_owned(),
+        group_id: gid.to_hex(),
+        kind: "dm".to_owned(),
+        msg_id: hex::encode(live_dm_id),
+        sender_peer_id: bob_pk.to_hex(),
+        app: None,
+        received_at_unix: now_unix,
+    });
+    alice_daemon.event_bus().publish(DaemonEvent::ShoutReceived {
+        pen: "ergo-pen".to_owned(),
+        group_id: gid.to_hex(),
+        msg_id: hex::encode(live_shout_id),
+        sender_peer_id: bob_pk.to_hex(),
+        received_at_unix: now_unix + 1,
+    });
+
+    let s3: serde_json::Value = serde_json::from_str(
+        &tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("expected live shout 3"),
+    )
+    .unwrap();
+    assert_eq!(s3["kind"], "shout");
+    assert_eq!(s3["body"], "shout-live-three");
+    assert_eq!(s3["shout_seq"], 3);
+
+    let _ = watch_child.kill().await;
+    let _ = watch_child.wait().await;
+    alice_daemon.shutdown().await;
+    reg.shutdown().await;
+}

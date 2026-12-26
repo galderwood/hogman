@@ -13,8 +13,8 @@ use serde::Serialize;
 use zeroize::Zeroizing;
 
 use hogman_dag::{
-    Ed25519PublicKey, Ed25519SecretKey, GroupId, format_device_name_for_render,
-    sanitize_device_name_for_render,
+    AuthorityState, Ed25519PublicKey, Ed25519SecretKey, GroupId, LogOp,
+    format_device_name_for_render, sanitize_device_name_for_render,
 };
 
 use crate::config::HogmanConfig;
@@ -53,6 +53,8 @@ pub struct PenStatusView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delete_at_unix: Option<i64>,
     pub is_owner: bool,
+    pub owner_handle: Option<String>,
+    pub owner_peer_id: Option<String>,
     pub head_seq: u64,
     pub owner_epoch: u64,
     pub gmk_epoch: u64,
@@ -104,6 +106,7 @@ pub struct DeviceStatusView {
     pub fingerprint: String,
     pub peer_id: String,
     pub role: &'static str,
+    pub is_host: bool,
     pub is_this_device: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub share_count: Option<usize>,
@@ -122,7 +125,7 @@ fn short_device_fingerprint(pk: &Ed25519PublicKey) -> String {
     format!("{}-{}", &hex_str[0..4], &hex_str[4..8])
 }
 
-fn check_local_owner_readonly(
+pub(crate) fn check_local_owner_readonly(
     state_dir: &Path,
     group_id: GroupId,
     active_pk_owner: &Ed25519PublicKey,
@@ -151,6 +154,41 @@ fn check_local_owner_readonly(
     };
     let sk = Ed25519SecretKey::from_bytes(*arr);
     Ok(sk.public_key() == *active_pk_owner)
+}
+
+/// Derives `(owner_handle, owner_peer_id)` strictly from local read-only verified
+/// Layer-0 authority state and decrypted directory snapshot (never guesses after an unowned
+/// `RotateOwner`).
+pub(crate) fn resolve_pen_owner_info(
+    auth_state: Option<&AuthorityState>,
+    rec: &PenClientRecord,
+    effective_pk_owner: &Ed25519PublicKey,
+    is_owner: bool,
+) -> (Option<String>, Option<String>) {
+    let dir = rec.directory.as_ref();
+    let owner_device_pk: Option<Ed25519PublicKey> = if is_owner {
+        Some(rec.device_pubkey)
+    } else if auth_state.is_some_and(|st| st.active_devices().contains_key(effective_pk_owner))
+        || dir.is_some_and(|d| d.members.contains_key(effective_pk_owner))
+    {
+        Some(*effective_pk_owner)
+    } else if let Some(st) = auth_state
+        && st.owner_epoch() == 1
+        && let Some(entry) = st.entry(1)
+        && let LogOp::Genesis(ref g) = entry.body.op
+        && st.active_devices().contains_key(&g.initial_device_pubkey)
+    {
+        Some(g.initial_device_pubkey)
+    } else {
+        None
+    };
+
+    let owner_handle = owner_device_pk.and_then(|pk| {
+        dir.and_then(|d| d.members.get(&pk))
+            .map(|p| sanitize_render(&p.handle))
+    });
+    let owner_peer_id = owner_device_pk.map(|pk| pk.to_hex());
+    (owner_handle, owner_peer_id)
 }
 
 fn count_server_shares_local(rec: &PenClientRecord, host_pk: &Ed25519PublicKey) -> usize {
@@ -223,6 +261,8 @@ fn build_pen_status_view(
             false
         }
     };
+    let (owner_handle, owner_peer_id) =
+        resolve_pen_owner_info(auth_state.as_ref(), rec, &effective_pk_owner, is_owner);
 
     let mut grouped: BTreeMap<String, Vec<DeviceStatusView>> = BTreeMap::new();
     if let Some(ref st) = auth_state {
@@ -246,6 +286,7 @@ fn build_pen_status_view(
                 fingerprint: short_device_fingerprint(pk),
                 peer_id: pk.to_hex(),
                 role: if is_host { "SERVER" } else { "personal" },
+                is_host,
                 is_this_device: *pk == rec.device_pubkey,
                 share_count,
             });
@@ -265,6 +306,7 @@ fn build_pen_status_view(
                 fingerprint: short_device_fingerprint(pk),
                 peer_id: pk.to_hex(),
                 role: if is_host { "SERVER" } else { "personal" },
+                is_host,
                 is_this_device: *pk == rec.device_pubkey,
                 share_count,
             });
@@ -390,6 +432,8 @@ fn build_pen_status_view(
         delete_seq,
         delete_at_unix,
         is_owner,
+        owner_handle,
+        owner_peer_id,
         head_seq,
         owner_epoch,
         gmk_epoch,

@@ -51,10 +51,10 @@ use hogman_net::target_validation::is_denied_game_port;
 use hogman_net::transport::{IrohPeerConnection, NetRecvStream, NetSendStream, PeerConnection};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::AbortHandle;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::acl::{AclController, AclScope, HOSTD_CLOSE_CODE_REVOKED};
 use crate::ssrf::{DialGuard, unmap_ip};
@@ -124,6 +124,20 @@ pub enum StreamTarget {
     UnixSocket(PathBuf),
 }
 
+/// Privacy-safe observability event emitted when `log_requests = true` on a registered
+/// `ALPN_STREAM` service.
+///
+/// Strictly contains ONLY the 12-hex `peer_id` prefix, service slug, and outcome / HTTP status —
+/// NEVER request headers, paths, query strings, or bodies.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StreamRequestLogEvent {
+    pub peer_prefix: String,
+    pub service: String,
+    pub outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+}
+
 /// Registration specification for one live `ALPN_STREAM` listener service.
 #[derive(Debug, Clone)]
 pub struct StreamServiceSpec {
@@ -145,6 +159,12 @@ pub struct StreamServiceSpec {
     /// D-56 per-request body byte cap enforced in `http_identity = true` mode
     /// (`1..=512 MiB`, default `64 MiB`).
     pub max_body_bytes: u64,
+    /// Opt-in concise request/stream observability logging (default `false`). When `true`,
+    /// emits ONLY 12-hex `peer_id` prefix, service name, and outcome/HTTP status.
+    pub log_requests: bool,
+    /// Optional non-blocking observer channel receiving [`StreamRequestLogEvent`]s when
+    /// `log_requests == true` (drops events if full; never blocks QUIC I/O).
+    pub request_log_tx: Option<mpsc::Sender<StreamRequestLogEvent>>,
 }
 
 impl StreamServiceSpec {
@@ -152,7 +172,7 @@ impl StreamServiceSpec {
     /// `allow_relay = false`, `allow_sensitive_port = false`,
     /// `http_identity = false`, `allow_loopback_identity_headers = false`,
     /// `max_body_bytes = 64 MiB`, `max_concurrent_streams = 32`,
-    /// `max_streams_per_peer = 8`, `idle_timeout = 30m`.
+    /// `max_streams_per_peer = 8`, `idle_timeout = 30m`, `log_requests = false`.
     pub fn new(
         service: impl Into<String>,
         target: StreamTarget,
@@ -170,6 +190,8 @@ impl StreamServiceSpec {
             http_identity: false,
             allow_loopback_identity_headers: false,
             max_body_bytes: DEFAULT_STREAM_MAX_BODY_BYTES,
+            log_requests: false,
+            request_log_tx: None,
         }
     }
 }
@@ -182,12 +204,14 @@ pub struct StreamServiceInfo {
     pub allowed_peers: Vec<Ed25519PublicKey>,
     pub allow_relay: bool,
     pub allow_sensitive_port: bool,
+    pub active_streams: usize,
     pub max_concurrent_streams: usize,
     pub max_streams_per_peer: usize,
     pub idle_timeout: Duration,
     pub http_identity: bool,
     pub allow_loopback_identity_headers: bool,
     pub max_body_bytes: u64,
+    pub log_requests: bool,
 }
 
 /// Validates a [`StreamServiceSpec`] fail-closed against slug grammar, non-empty
@@ -381,6 +405,8 @@ pub struct LiveStreamService {
     http_identity: bool,
     allow_loopback_identity_headers: bool,
     max_body_bytes: u64,
+    log_requests: bool,
+    request_log_tx: Option<mpsc::Sender<StreamRequestLogEvent>>,
     cancel: CancellationToken,
     total_sem: Arc<Semaphore>,
     peer_sems: Arc<DashMap<Ed25519PublicKey, Arc<Semaphore>>>,
@@ -395,6 +421,7 @@ impl fmt::Debug for LiveStreamService {
             .field("allowed_peers_count", &self.allowed_peers.len())
             .field("allow_relay", &self.allow_relay)
             .field("allow_sensitive_port", &self.allow_sensitive_port)
+            .field("active_streams", &self.active_streams())
             .field("max_concurrent_streams", &self.max_concurrent_streams)
             .field("max_streams_per_peer", &self.max_streams_per_peer)
             .field("idle_timeout", &self.idle_timeout)
@@ -404,6 +431,7 @@ impl fmt::Debug for LiveStreamService {
                 &self.allow_loopback_identity_headers,
             )
             .field("max_body_bytes", &self.max_body_bytes)
+            .field("log_requests", &self.log_requests)
             .field("cancelled", &self.cancel.is_cancelled())
             .finish()
     }
@@ -430,6 +458,11 @@ impl LiveStreamService {
         self.allow_sensitive_port
     }
 
+    pub fn active_streams(&self) -> usize {
+        self.max_concurrent_streams
+            .saturating_sub(self.total_sem.available_permits())
+    }
+
     pub const fn max_concurrent_streams(&self) -> usize {
         self.max_concurrent_streams
     }
@@ -454,6 +487,51 @@ impl LiveStreamService {
         self.max_body_bytes
     }
 
+    pub const fn log_requests(&self) -> bool {
+        self.log_requests
+    }
+
+    /// Emits a privacy-safe observability event when `log_requests == true`, containing ONLY
+    /// the 12-hex `peer_id` prefix, service slug, and outcome/HTTP status (never headers,
+    /// query strings, or bodies).
+    pub(crate) fn emit_request_log(
+        &self,
+        peer: &Ed25519PublicKey,
+        outcome: &str,
+        status: Option<u16>,
+    ) {
+        if !self.log_requests {
+            return;
+        }
+        let peer_prefix = hex::encode(&peer.as_bytes()[..6]);
+        if let Some(code) = status {
+            info!(
+                target: "hogman::stream_request",
+                peer = %peer_prefix,
+                service = %self.service,
+                outcome = %outcome,
+                status = code,
+                "ALPN_STREAM request"
+            );
+        } else {
+            info!(
+                target: "hogman::stream_request",
+                peer = %peer_prefix,
+                service = %self.service,
+                outcome = %outcome,
+                "ALPN_STREAM request"
+            );
+        }
+        if let Some(ref tx) = self.request_log_tx {
+            let _ = tx.try_send(StreamRequestLogEvent {
+                peer_prefix,
+                service: self.service.clone(),
+                outcome: outcome.to_owned(),
+                status,
+            });
+        }
+    }
+
     pub fn cancel_token(&self) -> CancellationToken {
         self.cancel.clone()
     }
@@ -467,12 +545,14 @@ impl LiveStreamService {
             allowed_peers: peers,
             allow_relay: self.allow_relay,
             allow_sensitive_port: self.allow_sensitive_port,
+            active_streams: self.active_streams(),
             max_concurrent_streams: self.max_concurrent_streams,
             max_streams_per_peer: self.max_streams_per_peer,
             idle_timeout: self.idle_timeout,
             http_identity: self.http_identity,
             allow_loopback_identity_headers: self.allow_loopback_identity_headers,
             max_body_bytes: self.max_body_bytes,
+            log_requests: self.log_requests,
         }
     }
 
@@ -614,6 +694,8 @@ impl StreamHostRegistry {
             http_identity: spec.http_identity,
             allow_loopback_identity_headers: spec.allow_loopback_identity_headers,
             max_body_bytes: spec.max_body_bytes,
+            log_requests: spec.log_requests,
+            request_log_tx: spec.request_log_tx,
             cancel: cancel.clone(),
             total_sem: Arc::new(Semaphore::new(spec.max_concurrent_streams)),
             peer_sems: Arc::new(DashMap::new()),
@@ -974,7 +1056,12 @@ impl StreamHostServer {
             return;
         };
         let service_cancel = service.cancel_token();
-        if service_cancel.is_cancelled() || !service.allowed_peers().contains(&peer) {
+        if service_cancel.is_cancelled() {
+            send_denied_and_close(&mut send, &mut recv).await;
+            return;
+        }
+        if !service.allowed_peers().contains(&peer) {
+            service.emit_request_log(&peer, "denied_allowlist", None);
             send_denied_and_close(&mut send, &mut recv).await;
             return;
         }
@@ -1146,6 +1233,7 @@ impl StreamHostServer {
                     let _ = recv.stop(HOSTD_CLOSE_CODE_REVOKED);
                     return;
                 }
+                service.emit_request_log(&peer, "accepted", None);
 
                 // 9. Bidirectional raw byte splice with idle timeout and instant cancel.
                 splice_bidirectional_with_idle_timeout(
@@ -1223,6 +1311,7 @@ impl StreamHostServer {
                         let _ = recv.stop(HOSTD_CLOSE_CODE_REVOKED);
                         return;
                     }
+                    service.emit_request_log(&peer, "accepted", None);
 
                     splice_bidirectional_with_idle_timeout(
                         send,

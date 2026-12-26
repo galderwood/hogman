@@ -389,10 +389,222 @@ fn verify_pen_active_and_load_state(
     Ok((rec, state))
 }
 
+#[cfg(unix)]
+#[derive(Debug, Serialize)]
+struct StreamListenListJson {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pen: Option<String>,
+    daemon_running: bool,
+    services: Vec<crate::daemon::StreamServiceListEntry>,
+}
+
+#[cfg(unix)]
+fn format_stream_request_log_line(
+    service: &str,
+    peer_prefix: &str,
+    outcome: &str,
+    status: Option<u16>,
+) -> String {
+    match status {
+        Some(code) => format!(
+            "[stream] service={} peer={} outcome={} status={code}",
+            sanitize_cli_display(service),
+            sanitize_cli_display(peer_prefix),
+            sanitize_cli_display(outcome),
+        ),
+        None => format!(
+            "[stream] service={} peer={} outcome={}",
+            sanitize_cli_display(service),
+            sanitize_cli_display(peer_prefix),
+            sanitize_cli_display(outcome),
+        ),
+    }
+}
+
+#[cfg(unix)]
+fn format_stream_dial_ipc_error(
+    ipc_sock: &Path,
+    peer_prefix: &str,
+    service: &str,
+    err: crate::daemon::DaemonIpcError,
+) -> anyhow::Error {
+    match err {
+        crate::daemon::DaemonIpcError::DaemonRejected(reason) => anyhow::anyhow!(
+            "stream dial to peer {peer_prefix} service '{}' failed: {reason}",
+            sanitize_cli_display(service)
+        ),
+        crate::daemon::DaemonIpcError::LocalIpc(local_err) => anyhow::anyhow!(
+            "hogman daemon (or another standalone tunnel session) holds the state lock, and local daemon IPC via '{}' failed (refusing to bind a conflicting second pen endpoint): {local_err}",
+            sanitize_cli_display(&ipc_sock.display().to_string())
+        ),
+    }
+}
+
+#[cfg(unix)]
+fn format_stream_listen_ipc_error(
+    ipc_sock: &Path,
+    service: &str,
+    err: crate::daemon::DaemonIpcError,
+) -> anyhow::Error {
+    match err {
+        crate::daemon::DaemonIpcError::DaemonRejected(reason) => anyhow::anyhow!(
+            "stream listener registration for service '{}' failed: {reason}",
+            sanitize_cli_display(service)
+        ),
+        crate::daemon::DaemonIpcError::LocalIpc(local_err) => anyhow::anyhow!(
+            "hogman daemon (or another standalone tunnel session) holds the state lock, and local daemon IPC via '{}' failed (refusing to bind a conflicting second pen endpoint): {local_err}",
+            sanitize_cli_display(&ipc_sock.display().to_string())
+        ),
+    }
+}
+
+fn format_listen_not_host_error(
+    rec: &crate::state::PenClientRecord,
+    state: &AuthorityState,
+    is_owner: bool,
+) -> String {
+    let profile = rec
+        .directory
+        .as_ref()
+        .and_then(|d| d.members.get(&rec.device_pubkey));
+    let device_display = profile
+        .map(|p| format_device_name_for_render(&p.device_name, &rec.device_pubkey))
+        .unwrap_or_else(|| short_fingerprint(&rec.device_pubkey));
+    let handle_display = profile
+        .map(|p| sanitize_device_name_for_render(&p.handle))
+        .unwrap_or_else(|| "<handle>".to_owned());
+    let pen_display = sanitize_cli_display(&rec.pen_slug);
+    let cmd = format!(
+        "hogman server enable {} {} --pen {}",
+        sanitize_cli_display(&handle_display),
+        sanitize_cli_display(&device_display),
+        pen_display
+    );
+    if is_owner {
+        format!(
+            "this device ({}) is not an active server (is_host=true) in pen '{pen_display}'; \
+             `hogman listen` requires `is_host=true` on this device (only the pen owner can enable hosting) — \
+             run `{cmd}` first",
+            sanitize_cli_display(&device_display),
+        )
+    } else {
+        let (owner_handle, _) =
+            super::status::resolve_pen_owner_info(Some(state), rec, &state.pk_owner(), false);
+        let owner_who = match owner_handle {
+            Some(h) => format!(" (@{h})"),
+            None => String::new(),
+        };
+        format!(
+            "this device ({}) is not an active server (is_host=true) in pen '{pen_display}'; \
+             `hogman listen` requires `is_host=true` on this device, and only the pen owner can enable hosting — \
+             ask the pen owner{owner_who} to run `{cmd}`",
+            sanitize_cli_display(&device_display),
+        )
+    }
+}
+
+#[cfg(unix)]
+async fn run_listen_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Result<()> {
+    use crate::daemon::{
+        DaemonIpcError, default_ipc_socket_path, is_daemon_lock_held,
+        list_stream_services_via_daemon_ipc,
+    };
+    use crate::ops::{parse_pen_target, resolve_pen};
+    use crate::state::ClientStore;
+
+    let (pen_filter_slug, group_id_hex) = if let Some(raw_pen) = pen {
+        let store = ClientStore::open_readonly(ctx.state_dir.clone())?;
+        let pen_target = parse_pen_target(&raw_pen)?;
+        let rec = resolve_pen(&store, &pen_target.pen_slug)?;
+        (Some(rec.pen_slug.clone()), Some(rec.group_id.to_hex()))
+    } else {
+        (None, None)
+    };
+
+    let ipc_sock = default_ipc_socket_path(&ctx.state_dir);
+    let sock_missing = matches!(
+        std::fs::symlink_metadata(&ipc_sock),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound
+    );
+
+    let (daemon_running, services) = if sock_missing {
+        if is_daemon_lock_held(&ctx.state_dir) {
+            bail!(
+                "another standalone tunnel session holds daemon.lock without '{}'; cannot query registered listeners",
+                sanitize_cli_display(&ipc_sock.display().to_string())
+            );
+        }
+        (false, Vec::new())
+    } else {
+        let list = list_stream_services_via_daemon_ipc(&ipc_sock, group_id_hex)
+            .await
+            .map_err(|err| match err {
+                DaemonIpcError::DaemonRejected(reason) => {
+                    anyhow::anyhow!("failed listing stream listeners: {reason}")
+                }
+                DaemonIpcError::LocalIpc(local_err) => anyhow::anyhow!(
+                    "failed querying hogman daemon via '{}': {local_err}",
+                    sanitize_cli_display(&ipc_sock.display().to_string())
+                ),
+            })?;
+        (true, list)
+    };
+
+    if ctx.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&StreamListenListJson {
+                pen: pen_filter_slug,
+                daemon_running,
+                services,
+            })?
+        );
+        return Ok(());
+    }
+
+    if !daemon_running {
+        println!("No active ALPN_STREAM listeners (hogman daemon is not running).");
+        return Ok(());
+    }
+    if services.is_empty() {
+        match pen_filter_slug {
+            Some(slug) => println!(
+                "No active ALPN_STREAM listeners in pen '{}'.",
+                sanitize_cli_display(&slug)
+            ),
+            None => println!("No active ALPN_STREAM listeners."),
+        }
+        return Ok(());
+    }
+
+    println!("Active ALPN_STREAM listeners:");
+    for entry in &services {
+        let mode = if entry.http_identity {
+            "http-identity"
+        } else {
+            "raw"
+        };
+        let path = if entry.allow_relay { "relay-ok" } else { "direct" };
+        let log_tag = if entry.log_requests { " log-requests" } else { "" };
+        println!(
+            "  {} (pen {}) -> {}  [{mode}, {path}{log_tag}, peers={}, streams={}/{} (per-peer max {})]",
+            sanitize_cli_display(&entry.service),
+            sanitize_cli_display(&entry.pen_slug),
+            sanitize_cli_display(&entry.target),
+            entry.allowed_peers_count,
+            entry.active_streams,
+            entry.max_concurrent_streams,
+            entry.max_streams_per_peer,
+        );
+    }
+    Ok(())
+}
+
 pub(super) struct StreamListenArgs {
     pub(super) pen: Option<String>,
-    pub(super) service: String,
-    pub(super) target: String,
+    pub(super) list: bool,
+    pub(super) service: Option<String>,
+    pub(super) target: Option<String>,
     pub(super) allow_peers: Vec<String>,
     pub(super) allow_sensitive_port: bool,
     pub(super) allow_relay: bool,
@@ -401,6 +613,7 @@ pub(super) struct StreamListenArgs {
     pub(super) max_body_bytes: u64,
     pub(super) max_streams_per_peer: usize,
     pub(super) max_concurrent_streams: usize,
+    pub(super) log_requests: bool,
 }
 
 #[cfg(unix)]
@@ -435,6 +648,7 @@ pub(super) async fn run_listen(ctx: &CliContext, args: StreamListenArgs) -> anyh
 
     let StreamListenArgs {
         pen,
+        list,
         service,
         target,
         allow_peers,
@@ -445,7 +659,17 @@ pub(super) async fn run_listen(ctx: &CliContext, args: StreamListenArgs) -> anyh
         max_body_bytes,
         max_streams_per_peer,
         max_concurrent_streams,
+        log_requests,
     } = args;
+
+    if list {
+        return run_listen_list(ctx, pen).await;
+    }
+
+    let service = service
+        .ok_or_else(|| anyhow::anyhow!("missing required <SERVICE> argument (or pass --list)"))?;
+    let target = target
+        .ok_or_else(|| anyhow::anyhow!("missing required <TARGET> argument (or pass --list)"))?;
 
     let service = validate_stream_service_slug(&service)?;
     let parsed_target = parse_stream_endpoint_arg(&target, false)?;
@@ -491,10 +715,13 @@ pub(super) async fn run_listen(ctx: &CliContext, args: StreamListenArgs) -> anyh
     let (rec, state) = verify_pen_active_and_load_state(&mut store, &pen_target.pen_slug)?;
 
     if !state.is_host_active(&rec.device_pubkey) {
-        bail!(
-            "this device is not an active server (is_host=true) in pen '{}'; enable hosting with `hogman server enable` first",
-            rec.pen_slug
-        );
+        let is_owner = super::status::check_local_owner_readonly(
+            &ctx.state_dir,
+            rec.group_id,
+            &state.pk_owner(),
+        )
+        .unwrap_or(false);
+        bail!("{}", format_listen_not_host_error(&rec, &state, is_owner));
     }
 
     // Resolve all `--allow-peer` entries ONCE at startup and never re-resolve handles later.
@@ -551,33 +778,49 @@ pub(super) async fn run_listen(ctx: &CliContext, args: StreamListenArgs) -> anyh
             max_body_bytes,
             max_concurrent_streams,
             max_streams_per_peer,
+            log_requests,
         };
         let mut session = connect_stream_listen_via_daemon_ipc(&ipc_sock, &req)
             .await
-            .map_err(|err| {
-                anyhow::anyhow!(
-                    "hogman daemon (or another standalone tunnel session) holds the state lock, and stream listener registration via '{}' failed (refusing to bind a conflicting second pen endpoint): {err}",
-                    sanitize_cli_display(&ipc_sock.display().to_string())
-                )
-            })?;
+            .map_err(|err| format_stream_listen_ipc_error(&ipc_sock, &service, err))?;
         eprintln!(
             "Listening for ALPN_STREAM service '{}' -> {} (via hogman daemon). Press Ctrl-C to stop.",
             sanitize_cli_display(&service),
             sanitize_cli_display(&target)
         );
-        tokio::select! {
-            _ = super::runtime::wait_for_shutdown_signal() => {}
-            closed_reason = session.wait_closed() => {
-                match closed_reason {
-                    Some(reason) => eprintln!(
-                        "ALPN_STREAM listener '{}' closed ({}).",
-                        sanitize_cli_display(&service),
-                        sanitize_cli_display(&reason)
-                    ),
-                    None => eprintln!(
-                        "ALPN_STREAM listener '{}' closed (daemon disconnected).",
-                        sanitize_cli_display(&service)
-                    ),
+        let shutdown = super::runtime::wait_for_shutdown_signal();
+        tokio::pin!(shutdown);
+        loop {
+            tokio::select! {
+                _ = &mut shutdown => break,
+                notice = session.next_notice() => {
+                    match notice {
+                        Some(n) if n.event == "request_log" => {
+                            let peer = n.peer_prefix.as_deref().unwrap_or("unknown");
+                            let svc = n.service.as_deref().unwrap_or(service.as_str());
+                            let outcome = n.outcome.as_deref().unwrap_or("unknown");
+                            eprintln!(
+                                "{}",
+                                format_stream_request_log_line(svc, peer, outcome, n.status)
+                            );
+                        }
+                        Some(n) if n.event == "closed" => {
+                            eprintln!(
+                                "ALPN_STREAM listener '{}' closed ({}).",
+                                sanitize_cli_display(&service),
+                                sanitize_cli_display(&n.reason)
+                            );
+                            break;
+                        }
+                        Some(_) => {}
+                        None => {
+                            eprintln!(
+                                "ALPN_STREAM listener '{}' closed (daemon disconnected).",
+                                sanitize_cli_display(&service)
+                            );
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -618,6 +861,9 @@ pub(super) async fn run_listen(ctx: &CliContext, args: StreamListenArgs) -> anyh
         StreamEndpointArg::Tcp(addr) => StreamTarget::LoopbackTcp(addr),
         StreamEndpointArg::Unix(path) => StreamTarget::UnixSocket(path),
     };
+    let mut standalone_log_rx: Option<
+        tokio::sync::mpsc::Receiver<hogman_hostd::stream_host::StreamRequestLogEvent>,
+    > = None;
     let mut spec = StreamServiceSpec::new(service.clone(), stream_target, seen_pks);
     spec.allow_relay = allow_relay;
     spec.allow_sensitive_port = allow_sensitive_port;
@@ -626,6 +872,12 @@ pub(super) async fn run_listen(ctx: &CliContext, args: StreamListenArgs) -> anyh
     spec.max_body_bytes = max_body_bytes;
     spec.max_concurrent_streams = max_concurrent_streams;
     spec.max_streams_per_peer = max_streams_per_peer;
+    spec.log_requests = log_requests;
+    if log_requests {
+        let (tx, rx) = tokio::sync::mpsc::channel(128);
+        spec.request_log_tx = Some(tx);
+        standalone_log_rx = Some(rx);
+    }
     let registration = match stream_registry.register(spec, &dial_guard) {
         Ok(reg) => reg,
         Err(err) => {
@@ -720,19 +972,45 @@ pub(super) async fn run_listen(ctx: &CliContext, args: StreamListenArgs) -> anyh
         sanitize_cli_display(&target)
     );
 
-    tokio::select! {
-        _ = super::runtime::wait_for_shutdown_signal() => {}
-        _ = reg_cancel.cancelled() => {
-            eprintln!(
-                "ALPN_STREAM listener '{}' stopped (host demoted or revoked).",
-                sanitize_cli_display(&service)
-            );
-        }
-        res = &mut server_task => {
-            if let Ok(Err(err)) = res {
+    let shutdown = super::runtime::wait_for_shutdown_signal();
+    tokio::pin!(shutdown);
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => break,
+            _ = reg_cancel.cancelled() => {
                 eprintln!(
-                    "ALPN_STREAM standalone host exited with error: {}",
-                    sanitize_cli_display(&err.to_string())
+                    "ALPN_STREAM listener '{}' stopped (host demoted or revoked).",
+                    sanitize_cli_display(&service)
+                );
+                break;
+            }
+            res = &mut server_task => {
+                if let Ok(Err(err)) = res {
+                    eprintln!(
+                        "ALPN_STREAM standalone host exited with error: {}",
+                        sanitize_cli_display(&err.to_string())
+                    );
+                }
+                break;
+            }
+            maybe_ev = async {
+                match standalone_log_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let Some(ev) = maybe_ev else {
+                    standalone_log_rx = None;
+                    continue;
+                };
+                eprintln!(
+                    "{}",
+                    format_stream_request_log_line(
+                        &ev.service,
+                        &ev.peer_prefix,
+                        &ev.outcome,
+                        ev.status
+                    )
                 );
             }
         }
@@ -852,6 +1130,9 @@ pub(super) async fn run_dial(
         Ok(())
     };
 
+    let peer_hex = resolved_peer.peer_id.to_hex();
+    let peer_prefix = &peer_hex[..12];
+
     // Acquire `daemon.lock` when entering standalone mode; if already held, coordinate over `ipc.sock`!
     let Some(standalone_lock) = DaemonLockGuard::try_acquire_for_standalone_stream(&ctx.state_dir)?
     else {
@@ -859,7 +1140,7 @@ pub(super) async fn run_dial(
         let req = DaemonIpcRequest::StreamDial {
             group_id_hex: rec.group_id.to_hex(),
             service: service.clone(),
-            target_peer_hex: resolved_peer.peer_id.to_hex(),
+            target_peer_hex: peer_hex.clone(),
             bind_tcp,
             bind_unix,
             http_mode: http,
@@ -869,12 +1150,7 @@ pub(super) async fn run_dial(
         if parsed_bind.is_none() {
             let session = connect_stream_dial_stdio_via_daemon_ipc(&ipc_sock, &req)
                 .await
-                .map_err(|err| {
-                    anyhow::anyhow!(
-                        "hogman daemon (or another standalone tunnel session) holds the state lock, and stream dial via '{}' failed (refusing to bind a conflicting second pen endpoint): {err}",
-                        sanitize_cli_display(&ipc_sock.display().to_string())
-                    )
-                })?;
+                .map_err(|err| format_stream_dial_ipc_error(&ipc_sock, peer_prefix, &service, err))?;
             emit_relay_warning(session.relayed());
             let cancel = CancellationToken::new();
             let sig_cancel = cancel.clone();
@@ -891,12 +1167,7 @@ pub(super) async fn run_dial(
 
         let mut session = connect_stream_dial_bind_via_daemon_ipc(&ipc_sock, &req)
             .await
-            .map_err(|err| {
-                anyhow::anyhow!(
-                    "hogman daemon (or another standalone tunnel session) holds the state lock, and stream dial via '{}' failed (refusing to bind a conflicting second pen endpoint): {err}",
-                    sanitize_cli_display(&ipc_sock.display().to_string())
-                )
-            })?;
+            .map_err(|err| format_stream_dial_ipc_error(&ipc_sock, peer_prefix, &service, err))?;
         emit_relay_warning(session.relayed());
         let bound_str = if let Some(tcp) = session.local_tcp_addr() {
             tcp.to_string()
@@ -963,7 +1234,10 @@ pub(super) async fn run_dial(
             Err(err) => {
                 endpoint.shutdown().await;
                 drop(standalone_lock);
-                return Err(err);
+                bail!(
+                    "stream dial to peer {peer_prefix} service '{}' failed: {err}",
+                    sanitize_cli_display(&service)
+                );
             }
         };
     let relayed = stream_conn.is_relayed();
@@ -1029,7 +1303,10 @@ pub(super) async fn run_dial(
                 sig_task.abort();
                 Ok(())
             }
-            Err(err) => Err(err),
+            Err(err) => Err(anyhow::anyhow!(
+                "stream dial to peer {peer_prefix} service '{}' failed: {err}",
+                sanitize_cli_display(&service)
+            )),
         },
         Some(StreamEndpointArg::Tcp(addr)) => {
             let fwd_res = StreamLocalForwarder::start_tcp(
@@ -1335,6 +1612,7 @@ mod tests {
         match parsed.command {
             Commands::Listen {
                 pen,
+                list,
                 service,
                 target,
                 allow_peers,
@@ -1345,15 +1623,18 @@ mod tests {
                 max_body_bytes,
                 max_streams_per_peer,
                 max_concurrent_streams,
+                log_requests,
             } => {
                 assert_eq!(pen.as_deref(), Some("dev-lab"));
-                assert_eq!(service, "box-ssh");
-                assert_eq!(target, "127.0.0.1:22");
+                assert!(!list);
+                assert_eq!(service.as_deref(), Some("box-ssh"));
+                assert_eq!(target.as_deref(), Some("127.0.0.1:22"));
                 assert_eq!(allow_peers, vec!["@alice/laptop", "@bob/box"]);
                 assert!(allow_sensitive_port);
                 assert!(allow_relay);
                 assert!(!http_identity);
                 assert!(!allow_loopback_identity_headers);
+                assert!(!log_requests);
                 assert_eq!(
                     max_body_bytes,
                     hogman_hostd::stream_host::DEFAULT_STREAM_MAX_BODY_BYTES
@@ -1369,6 +1650,34 @@ mod tests {
             }
             other => panic!("expected Listen, got {other:?}"),
         }
+
+        // `hogman listen --list [--pen <slug>] [--json]` parses cleanly without service/target/--allow-peer.
+        let list_parsed =
+            Cli::try_parse_from(["hogman", "listen", "--list", "--pen", "dev-lab", "--json"])
+                .expect("parse hogman listen --list");
+        assert!(list_parsed.json);
+        match list_parsed.command {
+            Commands::Listen {
+                pen,
+                list,
+                service,
+                target,
+                allow_peers,
+                log_requests,
+                ..
+            } => {
+                assert!(list);
+                assert_eq!(pen.as_deref(), Some("dev-lab"));
+                assert!(service.is_none());
+                assert!(target.is_none());
+                assert!(allow_peers.is_empty());
+                assert!(!log_requests);
+            }
+            other => panic!("expected Listen --list, got {other:?}"),
+        }
+        // `--list` conflicts with `<SERVICE>` / `--allow-peer` / `--log-requests`.
+        assert!(Cli::try_parse_from(["hogman", "listen", "--list", "api"]).is_err());
+        assert!(Cli::try_parse_from(["hogman", "listen", "--list", "--log-requests"]).is_err());
 
         // `--allow-loopback-identity-headers` without `--http-identity` fails clap parsing.
         assert!(
@@ -1441,8 +1750,9 @@ mod tests {
             "16",
             "--max-concurrent-streams",
             "64",
+            "--log-requests",
         ])
-        .expect("parse hogman listen --http-identity");
+        .expect("parse hogman listen --http-identity --log-requests");
         match id_parsed.command {
             Commands::Listen {
                 http_identity,
@@ -1450,6 +1760,7 @@ mod tests {
                 max_body_bytes,
                 max_streams_per_peer,
                 max_concurrent_streams,
+                log_requests,
                 ..
             } => {
                 assert!(http_identity);
@@ -1457,6 +1768,7 @@ mod tests {
                 assert_eq!(max_body_bytes, 4096);
                 assert_eq!(max_streams_per_peer, 16);
                 assert_eq!(max_concurrent_streams, 64);
+                assert!(log_requests);
             }
             other => panic!("expected Listen, got {other:?}"),
         }
@@ -1495,5 +1807,90 @@ mod tests {
             }
             other => panic!("expected Dial, got {other:?}"),
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fric010_stream_dial_error_separates_daemon_remote_error_from_local_ipc() {
+        use crate::daemon::DaemonIpcError;
+
+        let sock = PathBuf::from("/tmp/fake/ipc.sock");
+        let remote_err = format_stream_dial_ipc_error(
+            &sock,
+            "a1b2c3d4e5f6",
+            "my-api",
+            DaemonIpcError::DaemonRejected(
+                "direct-only path barrier timed out (zero stream bytes relayed; ensure remote peer is online and listening)".to_owned(),
+            ),
+        )
+        .to_string();
+        assert!(
+            remote_err.contains("stream dial to peer a1b2c3d4e5f6 service 'my-api' failed:"),
+            "err={remote_err}"
+        );
+        assert!(remote_err.contains("zero stream bytes relayed"), "err={remote_err}");
+        assert!(
+            !remote_err.contains("state lock"),
+            "remote dial error must never blame state lock: {remote_err}"
+        );
+        assert!(
+            !remote_err.contains("game bytes"),
+            "ALPN_STREAM error must never mention game bytes: {remote_err}"
+        );
+
+        let local_err = format_stream_dial_ipc_error(
+            &sock,
+            "a1b2c3d4e5f6",
+            "my-api",
+            DaemonIpcError::LocalIpc("Connection refused".to_owned()),
+        )
+        .to_string();
+        assert!(local_err.contains("holds the state lock"), "err={local_err}");
+        assert!(local_err.contains("local daemon IPC"), "err={local_err}");
+    }
+
+    #[test]
+    fn fric012_listen_not_host_error_explains_owner_only_and_real_command() {
+        let (state, dir, keys) = build_test_pen_with_devices(&[
+            ("alice", "owner-box", true),
+            ("bob", "worker-box", false),
+        ]);
+        let mut bob_rec = crate::state::PenClientRecord::new_active(
+            state.group_id(),
+            state.genesis_hash(),
+            "dev-lab".to_owned(),
+            "pens.example".to_owned(),
+            keys[1],
+            state.pk_owner(),
+            state.pk_recovery(),
+            state.owner_epoch(),
+            state.recovery_epoch(),
+            state.gmk_epoch(),
+            state.head_seq(),
+            state.head_hash(),
+            url::Url::parse("https://registry.example").unwrap(),
+            vec![],
+            None,
+        );
+        bob_rec.directory = Some(dir);
+
+        let non_owner_msg = format_listen_not_host_error(&bob_rec, &state, false);
+        assert!(non_owner_msg.contains("is_host=true"), "msg={non_owner_msg}");
+        assert!(
+            non_owner_msg.contains("only the pen owner can enable hosting"),
+            "msg={non_owner_msg}"
+        );
+        assert!(non_owner_msg.contains("@alice"), "msg={non_owner_msg}");
+        assert!(
+            non_owner_msg.contains("hogman server enable bob worker-box --pen dev-lab"),
+            "msg={non_owner_msg}"
+        );
+
+        let owner_msg = format_listen_not_host_error(&bob_rec, &state, true);
+        assert!(owner_msg.contains("is_host=true"), "msg={owner_msg}");
+        assert!(
+            owner_msg.contains("run `hogman server enable bob worker-box --pen dev-lab`"),
+            "msg={owner_msg}"
+        );
     }
 }

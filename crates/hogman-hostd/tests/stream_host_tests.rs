@@ -2503,3 +2503,268 @@ async fn http_identity_headers_trailers_sse_idle_kick_101_and_raw_regression() {
     peer1_ep.shutdown().await;
     host_ep.shutdown().await;
 }
+
+#[tokio::test]
+async fn stream_host_log_requests_and_active_streams_observability() {
+    use hogman_hostd::stream_host::StreamRequestLogEvent;
+
+    let pen = TestPen::new();
+    let host_ep = pen.bind_endpoint(&pen.host_sk).await;
+    let peer1_ep = pen.bind_endpoint(&pen.peer1_sk).await;
+    let peer2_ep = pen.bind_endpoint(&pen.peer2_sk).await;
+
+    // Raw echo backend that holds the stream until client finishes sending.
+    let raw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let raw_addr = raw_listener.local_addr().unwrap();
+    let raw_task = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = raw_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 256];
+                while let Ok(n) = sock.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    if sock.write_all(&buf[..n]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    // Simple HTTP/1.1 200 OK backend.
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    let http_task = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = http_listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                    .await;
+            });
+        }
+    });
+
+    let (log_tx, mut log_rx) = tokio::sync::mpsc::channel::<StreamRequestLogEvent>(32);
+    let registry = StreamHostRegistry::new();
+    let dial_guard = DialGuard::new();
+
+    let mut raw_spec = StreamServiceSpec::new(
+        "obs-raw",
+        StreamTarget::LoopbackTcp(raw_addr),
+        HashSet::from([pen.peer1_pk]),
+    );
+    raw_spec.log_requests = true;
+    raw_spec.request_log_tx = Some(log_tx.clone());
+    let _reg_raw = registry.register(raw_spec, &dial_guard).unwrap();
+
+    let mut http_spec = StreamServiceSpec::new(
+        "obs-http",
+        StreamTarget::LoopbackTcp(http_addr),
+        HashSet::from([pen.peer1_pk]),
+    );
+    http_spec.http_identity = true;
+    http_spec.allow_loopback_identity_headers = true;
+    http_spec.log_requests = true;
+    http_spec.request_log_tx = Some(log_tx);
+    let _reg_http = registry.register(http_spec, &dial_guard).unwrap();
+
+    let mut opts = EmbeddedHostdOptions::new(Arc::clone(&host_ep));
+    opts.host_secret_key = Some(Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()));
+    opts.dial_guard = dial_guard;
+    opts.stream_registry = Some(Arc::clone(&registry));
+
+    let server = HostdServer::start_embedded(
+        pen.embedded_hostd_config(),
+        pen.state.clone(),
+        ShareCertResolver::new(),
+        opts,
+    )
+    .await
+    .unwrap();
+
+    let cancel = CancellationToken::new();
+    let run_srv = Arc::clone(&server);
+    let run_cancel = cancel.clone();
+    let run_handle = tokio::spawn(async move { run_srv.run(run_cancel).await });
+
+    let p1_prefix = hex::encode(&pen.peer1_pk.as_bytes()[..6]);
+    let p2_prefix = hex::encode(&pen.peer2_pk.as_bytes()[..6]);
+
+    // 1. Unauthorized peer2 denied -> emits `denied_allowlist` with 12-hex prefix.
+    let (p2_conn, _g2) = connect_stream_direct(
+        peer2_ep.endpoint(),
+        host_ep.local_addr().to_iroh_addr().unwrap(),
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    {
+        let (mut send, mut recv) = p2_conn.open_bi().await.unwrap();
+        let ack = exchange_stream_bind(
+            &mut send,
+            &mut recv,
+            &StreamBindPreamble::new("obs-raw").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ack, StreamBindAck::denied());
+    }
+    let ev_deny = tokio::time::timeout(Duration::from_secs(2), log_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ev_deny.peer_prefix, p2_prefix);
+    assert_eq!(ev_deny.service, "obs-raw");
+    assert_eq!(ev_deny.outcome, "denied_allowlist");
+    assert_eq!(ev_deny.status, None);
+
+    // 2. Authorized peer1 raw stream -> `accepted` + live `active_streams` count!
+    let (p1_conn, _g1) = connect_stream_direct(
+        peer1_ep.endpoint(),
+        host_ep.local_addr().to_iroh_addr().unwrap(),
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+    {
+        let (mut send, mut recv) = p1_conn.open_bi().await.unwrap();
+        let ack = exchange_stream_bind(
+            &mut send,
+            &mut recv,
+            &StreamBindPreamble::new("obs-raw").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ack, StreamBindAck::ok());
+
+        let ev_acc = tokio::time::timeout(Duration::from_secs(2), log_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ev_acc.peer_prefix, p1_prefix);
+        assert_eq!(ev_acc.service, "obs-raw");
+        assert_eq!(ev_acc.outcome, "accepted");
+        assert_eq!(ev_acc.status, None);
+
+        // Stream is open -> active_streams MUST be 1!
+        let live_info = registry
+            .list_services()
+            .into_iter()
+            .find(|s| s.service == "obs-raw")
+            .unwrap();
+        assert_eq!(live_info.active_streams, 1);
+        assert!(live_info.log_requests);
+
+        send.write_all(b"ping").await.unwrap();
+        let mut echo = [0u8; 4];
+        recv.read_exact(&mut echo).await.unwrap();
+        assert_eq!(&echo, b"ping");
+        send.finish().unwrap();
+        let _ = recv.read_to_end(64).await;
+    }
+
+    // Wait briefly for stream handler drop -> active_streams returns to 0!
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let active = registry
+                .list_services()
+                .into_iter()
+                .find(|s| s.service == "obs-raw")
+                .unwrap()
+                .active_streams;
+            if active == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("active_streams should drop back to 0");
+
+    // 3. HTTP identity request with sensitive header, query string, and body -> logs ONLY
+    //    12-hex peer prefix, service name, and HTTP 200 status (zero header/query/body leakage!).
+    {
+        let (mut send, mut recv) = p1_conn.open_bi().await.unwrap();
+        let ack = exchange_stream_bind(
+            &mut send,
+            &mut recv,
+            &StreamBindPreamble::new("obs-http").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ack, StreamBindAck::ok());
+        let body = b"SECRET_BODY_CANARY_999";
+        let req = format!(
+            "POST /secret-path?token=SECRET_QUERY_CANARY_888 HTTP/1.1\r\n\
+             Host: localhost\r\n\
+             Authorization: Bearer SECRET_HEADER_CANARY_777\r\n\
+             Content-Length: {}\r\n\r\n",
+            body.len()
+        );
+        send.write_all(req.as_bytes()).await.unwrap();
+        send.write_all(body).await.unwrap();
+        send.finish().unwrap();
+        let resp = recv.read_to_end(4096).await.unwrap();
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 200 OK"));
+    }
+    let ev_http = tokio::time::timeout(Duration::from_secs(2), log_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ev_http.peer_prefix, p1_prefix);
+    assert_eq!(ev_http.service, "obs-http");
+    assert_eq!(ev_http.outcome, "http_response");
+    assert_eq!(ev_http.status, Some(200));
+    let serialized = serde_json::to_string(&ev_http).unwrap();
+    for canary in [
+        "SECRET_HEADER_CANARY_777",
+        "SECRET_QUERY_CANARY_888",
+        "SECRET_BODY_CANARY_999",
+        "secret-path",
+    ] {
+        assert!(
+            !serialized.contains(canary),
+            "log event leaked sensitive data {canary}: {serialized}"
+        );
+    }
+
+    // 4. Malformed HTTP request -> emits `http_rejected` with 400 status.
+    {
+        let (mut send, mut recv) = p1_conn.open_bi().await.unwrap();
+        let ack = exchange_stream_bind(
+            &mut send,
+            &mut recv,
+            &StreamBindPreamble::new("obs-http").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ack, StreamBindAck::ok());
+        send.write_all(b"CONNECT evil.example:443 HTTP/1.1\r\nHost: evil.example:443\r\n\r\n")
+            .await
+            .unwrap();
+        send.finish().unwrap();
+        let resp = recv.read_to_end(4096).await.unwrap();
+        assert!(String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 400 Bad Request"));
+    }
+    let ev_bad = tokio::time::timeout(Duration::from_secs(2), log_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ev_bad.peer_prefix, p1_prefix);
+    assert_eq!(ev_bad.service, "obs-http");
+    assert_eq!(ev_bad.outcome, "http_rejected");
+    assert_eq!(ev_bad.status, Some(400));
+
+    cancel.cancel();
+    run_handle.await.unwrap().unwrap();
+    raw_task.abort();
+    http_task.abort();
+    p1_conn.close(0u32.into(), b"done");
+    p2_conn.close(0u32.into(), b"done");
+    peer1_ep.shutdown().await;
+    peer2_ep.shutdown().await;
+    host_ep.shutdown().await;
+}

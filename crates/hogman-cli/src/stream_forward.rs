@@ -149,7 +149,13 @@ impl StreamClientConnection {
             iroh_addr,
             STREAM_DIRECT_BARRIER_TIMEOUT,
         )
-        .await?;
+        .await
+        .map_err(|err| match err {
+            hogman_net::NetError::DirectPathRequired => anyhow::anyhow!(
+                "direct-only path barrier timed out (zero stream bytes relayed; ensure remote peer is online and listening)"
+            ),
+            other => anyhow::Error::from(other),
+        })?;
         let (loss_rx, watch_abort) = direct_guard.into_parts();
         let loss_cancel = direct_loss_cancel.clone();
         let watch_task = tokio::spawn(async move {

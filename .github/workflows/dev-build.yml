@@ -1,0 +1,352 @@
+# Manual dev-client (`hogman-dev`) build and GitHub Pre-Release pipeline (`D-117`).
+#
+# Triggered strictly via `workflow_dispatch` (ZERO `push:` or `pull_request:` triggers).
+# Builds `hogman-cli` with `--features dev-client`, verifies all `dev-client` unit and
+# guard tests BEFORE packaging, packages unsigned `hogman-dev-<target>.tar.gz` archives
+# plus `hogman-dev-SHA256SUMS` and `install-dev.sh`, and publishes strictly as a GitHub
+# Pre-Release (`prerelease: true`, `latest: false`, tag `dev-latest` or `dev-<suffix>`).
+#
+# Security boundaries:
+# - ZERO production release or promotion signing secrets or protected signing environments.
+# - NEVER creates production promotion attestations and NEVER updates `/releases/latest`.
+# - Least-privilege permissions: `contents: read` everywhere except `contents: write`
+#   strictly on the final `publish` job.
+name: dev-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Git ref (branch, tag, or commit SHA) to build hogman-dev from (default: dev)."
+        required: false
+        default: "dev"
+        type: string
+      tag_suffix:
+        description: "Optional prerelease tag suffix (empty publishes 'dev-latest'; non-empty publishes 'dev-<suffix>')."
+        required: false
+        default: ""
+        type: string
+
+concurrency:
+  group: dev-build-${{ inputs.tag_suffix || 'latest' }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: verify dev-client guards and resolve ref
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.resolve.outputs.commit }}
+      short_sha: ${{ steps.resolve.outputs.short_sha }}
+      tag: ${{ steps.resolve.outputs.tag }}
+      ver: ${{ steps.resolve.outputs.ver }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Validate inputs and check out target commit
+        id: resolve
+        env:
+          REF_INPUT: ${{ inputs.ref }}
+          TAG_SUFFIX: ${{ inputs.tag_suffix }}
+        run: |
+          set -euo pipefail
+          ref="${REF_INPUT:-dev}"
+          if ! [[ "$ref" =~ ^[0-9A-Za-z._/-]{1,128}$ ]] || [[ "$ref" == -* ]] || [[ "$ref" == *..* ]]; then
+            echo "dev-build: invalid ref input '$ref'" >&2
+            exit 1
+          fi
+          suffix="${TAG_SUFFIX:-}"
+          if [ -z "$suffix" ]; then
+            tag="dev-latest"
+          else
+            if ! [[ "$suffix" =~ ^[0-9A-Za-z][0-9A-Za-z._-]{0,47}$ ]] || [[ "$suffix" == *..* ]]; then
+              echo "dev-build: invalid tag_suffix '$suffix' (expected [0-9A-Za-z][0-9A-Za-z._-]{0,47})" >&2
+              exit 1
+            fi
+            tag="dev-${suffix}"
+          fi
+          if [[ "$tag" != dev-* ]]; then
+            echo "dev-build: refusing non-dev prerelease tag '$tag'" >&2
+            exit 1
+          fi
+
+          git fetch --no-tags origin "$ref"
+          full="$(git rev-parse --verify "FETCH_HEAD^{commit}")"
+          [[ "$full" =~ ^[0-9a-f]{40}$ ]] || { echo "dev-build: resolved invalid commit '$full'" >&2; exit 1; }
+          git checkout --detach "$full"
+
+          cargo_ver="$(awk '
+            /^\[workspace\.package\]/ { in_sec=1; next }
+            /^\[/ { in_sec=0 }
+            in_sec && /^version[[:space:]]*=/ {
+              gsub(/^[^"]*"|".*$/, "")
+              print
+              exit
+            }
+          ' Cargo.toml)"
+          [ -n "$cargo_ver" ] || { echo "dev-build: could not parse Cargo.toml workspace version" >&2; exit 1; }
+
+          short_sha="${full:0:12}"
+          {
+            echo "commit=$full"
+            echo "short_sha=$short_sha"
+            echo "tag=$tag"
+            echo "ver=$cargo_ver"
+          } >> "$GITHUB_OUTPUT"
+          echo "dev-build: resolved ref=$ref commit=$full tag=$tag ver=$cargo_ver"
+
+      - name: Verify pinned Rust toolchain and run dev-client clippy + guard tests
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain
+          rustc --version
+          cargo --version
+          cargo clippy -p hogman-cli --all-targets --features dev-client --locked -- -D warnings
+          cargo test --locked -p hogman-cli --features dev-client --lib
+          cargo test --locked -p hogman-cli --features dev-client --test dev_client_guards
+          ./deploy/test-install-dev.sh
+
+  build:
+    name: build hogman-dev (${{ matrix.label }})
+    needs: verify
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - label: darwin-arm64
+            os: macos-15
+            target: aarch64-apple-darwin
+            kind: darwin
+          - label: darwin-amd64
+            os: macos-15
+            target: x86_64-apple-darwin
+            kind: darwin
+          - label: linux-amd64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            kind: linux-musl
+          - label: linux-arm64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            kind: linux-musl
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.verify.outputs.commit }}
+
+      - name: Compile and package macOS hogman-dev archive
+        if: matrix.kind == 'darwin'
+        env:
+          LABEL: ${{ matrix.label }}
+          TARGET: ${{ matrix.target }}
+          VER: ${{ needs.verify.outputs.ver }}
+        run: |
+          set -euo pipefail
+          rustup show active-toolchain
+          rustup target add "$TARGET"
+          rustc --version
+          cargo build --release --locked --target "$TARGET" \
+            -p hogman-cli --bin hogman --features dev-client
+          stage="$RUNNER_TEMP/stage"
+          out="$RUNNER_TEMP/dist"
+          rm -rf "$stage" "$out"
+          mkdir -p "$stage" "$out"
+          install -m 0755 "target/${TARGET}/release/hogman" "${stage}/hogman-dev"
+          if [ "$LABEL" = "darwin-arm64" ]; then
+            got="$("${stage}/hogman-dev" --version)"
+            echo "$got"
+            grep -qF "${VER}-dev" <<<"$got" || { echo "hogman-dev --version mismatch: $got" >&2; exit 1; }
+            grep -qF "dev-client" <<<"$got" || { echo "hogman-dev --version missing dev-client marker: $got" >&2; exit 1; }
+          fi
+          archive="${out}/hogman-dev-${TARGET}.tar.gz"
+          COPYFILE_DISABLE=1 tar -czf "$archive" -C "$stage" hogman-dev
+          entries="$(tar -tzf "$archive")"
+          [ "$entries" = "hogman-dev" ] || { echo "unexpected archive entries: $entries" >&2; exit 1; }
+          ls -lh "$out"
+
+      - name: Compile and package static Linux musl hogman-dev archive
+        if: matrix.kind == 'linux-musl'
+        env:
+          LABEL: ${{ matrix.label }}
+          TARGET: ${{ matrix.target }}
+          VER: ${{ needs.verify.outputs.ver }}
+        run: |
+          set -euo pipefail
+          stage="$RUNNER_TEMP/stage"
+          out="$RUNNER_TEMP/dist"
+          rm -rf "$stage" "$out"
+          mkdir -p "$stage" "$out"
+          docker run --rm \
+            -v "$PWD:/src:ro" \
+            -v "$stage:/out" \
+            -e "RUST_TARGET=$TARGET" \
+            rust:1.96.0-alpine@sha256:f87aa870663e2b57ec8c69de82c7eedf7383bee987eef7612c0359635eaadb41 \
+            sh -eu -c '
+              apk add --no-cache musl-dev cmake make perl clang >/dev/null
+              mkdir -p /work
+              cp /src/Cargo.toml /src/Cargo.lock /work/
+              cp -R /src/crates /work/crates
+              cd /work
+              rustc --version
+              rustup target add "$RUST_TARGET"
+              RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --locked --target "$RUST_TARGET" \
+                -p hogman-cli --bin hogman --features dev-client
+              cp "target/${RUST_TARGET}/release/hogman" "/out/hogman-dev"
+              chmod 0755 "/out/hogman-dev"
+            '
+          file "${stage}/hogman-dev"
+          got="$("${stage}/hogman-dev" --version)"
+          echo "$got"
+          grep -qF "${VER}-dev" <<<"$got" || { echo "hogman-dev --version mismatch: $got" >&2; exit 1; }
+          grep -qF "dev-client" <<<"$got" || { echo "hogman-dev --version missing dev-client marker: $got" >&2; exit 1; }
+          archive="${out}/hogman-dev-${TARGET}.tar.gz"
+          tar -czf "$archive" -C "$stage" hogman-dev
+          entries="$(tar -tzf "$archive")"
+          [ "$entries" = "hogman-dev" ] || { echo "unexpected archive entries: $entries" >&2; exit 1; }
+          ls -lh "$out"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dev-bin-${{ matrix.label }}
+          path: ${{ runner.temp }}/dist/
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    name: publish unsigned dev prerelease
+    needs: [verify, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ needs.verify.outputs.commit }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: dev-bin-*
+          path: ${{ runner.temp }}/dev-assets
+          merge-multiple: true
+
+      - name: Generate hogman-dev-SHA256SUMS and verify archive set
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/dev-assets"
+          expected_archives=(
+            hogman-dev-aarch64-apple-darwin.tar.gz
+            hogman-dev-aarch64-unknown-linux-musl.tar.gz
+            hogman-dev-x86_64-apple-darwin.tar.gz
+            hogman-dev-x86_64-unknown-linux-musl.tar.gz
+          )
+          actual_archives="$(LC_ALL=C ls -1)"
+          want_archives="$(printf '%s\n' "${expected_archives[@]}" | LC_ALL=C sort)"
+          if [ "$actual_archives" != "$want_archives" ]; then
+            echo "dev-build: unexpected archive asset set" >&2
+            diff -u <(printf '%s\n' "$want_archives") <(printf '%s\n' "$actual_archives") >&2 || true
+            exit 1
+          fi
+          install -m 0755 "$GITHUB_WORKSPACE/deploy/install-dev.sh" "$RUNNER_TEMP/dev-assets/install-dev.sh"
+          expected_assets=(
+            "${expected_archives[@]}"
+            install-dev.sh
+          )
+          sha256sum "${expected_assets[@]}" > hogman-dev-SHA256SUMS
+          sha256sum -c --strict hogman-dev-SHA256SUMS
+          cat hogman-dev-SHA256SUMS
+
+      - name: Publish GitHub Pre-Release (strictly prerelease, never latest)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
+          COMMIT: ${{ needs.verify.outputs.commit }}
+          SHORT_SHA: ${{ needs.verify.outputs.short_sha }}
+          VER: ${{ needs.verify.outputs.ver }}
+        run: |
+          set -euo pipefail
+          if [[ "$TAG" != dev-* ]]; then
+            echo "dev-build: refusing to publish non-dev tag '$TAG'" >&2
+            exit 1
+          fi
+          [[ "$COMMIT" =~ ^[0-9a-f]{40}$ ]] || { echo "dev-build: invalid commit '$COMMIT'" >&2; exit 1; }
+
+          notes="$RUNNER_TEMP/dev-release-notes.md"
+          {
+            printf '## Hogman Dev Client (`%s`, unsigned)\n\n' "$TAG"
+            printf '> **WARNING (dev-only, non-prod):** Unsigned development build compiled with `--features dev-client`. '
+            printf '`hogman-dev-SHA256SUMS` verifies download integrity only, NOT cryptographic release provenance.\n\n'
+            printf -- '- Commit: `%s`\n' "$COMMIT"
+            printf -- '- Crate version: `%s-dev`\n' "$VER"
+            printf -- '- Default endpoints: `https://registry.dev.hogman-test.jp.net`, `https://get.dev.hogman-test.jp.net`, `p.dev.hogman-test.jp.net`\n'
+            printf -- '- Default state dir: `~/.hogman-dev` (refuses `~/.hogman` and `*.hogman.network` / `*.hogpen.network` fail-closed)\n'
+            printf -- '- Install: `curl -fsSL https://github.com/galderwood/hogman/releases/download/%s/install-dev.sh | bash`\n' "$TAG"
+          } > "$notes"
+
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            is_pre="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isPrerelease -q '.isPrerelease')"
+            if [ "$is_pre" != "true" ]; then
+              echo "dev-build: existing release '$TAG' is NOT a prerelease; refusing to overwrite" >&2
+              exit 1
+            fi
+            # Advance the rolling dev-* tag to the newly built commit before clobbering assets.
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/git/refs/tags/${TAG}" \
+              -f sha="$COMMIT" \
+              -F force=true >/dev/null
+            gh release upload "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --clobber \
+              "$RUNNER_TEMP/dev-assets/"*
+            gh release edit "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "Hogman Dev Client (${TAG} @ ${SHORT_SHA})" \
+              --notes-file "$notes" \
+              --draft=false \
+              --prerelease \
+              --latest=false
+          else
+            gh release create "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --target "$COMMIT" \
+              --title "Hogman Dev Client (${TAG} @ ${SHORT_SHA})" \
+              --notes-file "$notes" \
+              --draft \
+              --prerelease \
+              --latest=false \
+              "$RUNNER_TEMP/dev-assets/"*
+            gh release edit "$TAG" \
+              --repo "$GITHUB_REPOSITORY" \
+              --draft=false \
+              --prerelease \
+              --latest=false
+          fi
+
+          state="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease)"
+          python3 -c '
+          import json, sys
+          d = json.load(sys.stdin)
+          if d.get("isDraft") is not False or d.get("isPrerelease") is not True:
+              sys.exit(f"dev-build: expected published prerelease, got {d}")
+          ' <<<"$state"
+
+          latest_tag="$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName -q '.tagName' 2>/dev/null || true)"
+          if [ -n "$latest_tag" ] && [ "$latest_tag" = "$TAG" ]; then
+            echo "dev-build: ERROR: dev prerelease '$TAG' unexpectedly became /releases/latest" >&2
+            exit 1
+          fi
+          echo "published unsigned dev prerelease $TAG at $COMMIT (releases/latest unchanged: ${latest_tag:-<none>})"

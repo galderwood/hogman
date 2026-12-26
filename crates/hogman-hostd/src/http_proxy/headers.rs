@@ -307,7 +307,7 @@ pub fn harden_response_headers(headers: &mut http::HeaderMap) {
     }
 }
 
-pub(super) fn strip_hop_by_hop_headers(headers: &mut http::HeaderMap, preserve_upgrade: bool) {
+pub(crate) fn strip_hop_by_hop_headers(headers: &mut http::HeaderMap, preserve_upgrade: bool) {
     let mut dynamic_remove: Vec<HeaderName> = Vec::new();
     for val in headers.get_all(header::CONNECTION) {
         if let Ok(s) = val.to_str() {

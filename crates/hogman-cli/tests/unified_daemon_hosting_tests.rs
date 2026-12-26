@@ -4077,6 +4077,11 @@ async fn e2e_d112_pr3_game_connect_fail_closed_security_invariants() {
                 allowed_peer_ids_hex: vec![peer_pk.to_hex()],
                 allow_sensitive_port: false,
                 allow_relay: false,
+                http_identity: false,
+                allow_loopback_identity_headers: false,
+                max_body_bytes: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_BODY_BYTES,
+                max_concurrent_streams: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_CONCURRENT,
+                max_streams_per_peer: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_PER_PEER,
             };
             let sess = connect_stream_listen_via_daemon_ipc(&custom_ipc_sock, &req)
                 .await
@@ -4093,6 +4098,11 @@ async fn e2e_d112_pr3_game_connect_fail_closed_security_invariants() {
             allowed_peer_ids_hex: vec![peer_pk.to_hex()],
             allow_sensitive_port: false,
             allow_relay: false,
+            http_identity: false,
+            allow_loopback_identity_headers: false,
+            max_body_bytes: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_BODY_BYTES,
+            max_concurrent_streams: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_CONCURRENT,
+            max_streams_per_peer: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_PER_PEER,
         };
         let overflow_err = connect_stream_listen_via_daemon_ipc(&custom_ipc_sock, &overflow_req)
             .await

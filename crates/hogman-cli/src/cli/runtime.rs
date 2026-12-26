@@ -167,6 +167,8 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
             };
 
             let (rec, state) = verify_pen_game_host(&mut store, &pen_target.pen_slug, &peer_pk)?;
+            crate::dev_guard::reject_prod_domain_in_dev_client("pen_apex", &rec.pen_apex)?;
+            crate::dev_guard::reject_prod_domain_in_dev_client("share_fqdn", &resolved_fqdn)?;
             if peer_pk == rec.device_pubkey {
                 bail!(
                     "game share is hosted locally on this device — connect directly to its local port instead"
@@ -705,6 +707,7 @@ pub async fn run_native_host_multicall(raw_args: &[OsString]) -> anyhow::Result<
         Some(dir) => PathBuf::from(dir),
         None => super::default_state_dir()?,
     };
+    crate::dev_guard::ensure_not_prod_state_dir(&state_dir)?;
     let sock_path = resolve_native_host_multicall_socket_path(&state_dir)?;
     run_native_host_stdio_loop(sock_path).await
 }

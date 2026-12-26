@@ -19,8 +19,13 @@ use hogman_dag::{
 
 use super::terminal::{read_secret_line_no_echo, sanitize_cli_display};
 
-/// Production Hogman V2 signup admission base URL.
+/// Default Hogman V2 signup admission base URL (`https://get.hogman.network` in prod;
+/// `https://get.dev.hogman-test.jp.net` under `--features dev-client`).
+#[cfg(not(feature = "dev-client"))]
 pub const DEFAULT_SIGNUP_URL: &str = "https://get.hogman.network";
+/// Default Hogman V2 signup admission base URL (`hogman-v2-dev` under `--features dev-client`).
+#[cfg(feature = "dev-client")]
+pub const DEFAULT_SIGNUP_URL: &str = crate::dev_guard::DEV_DEFAULT_SIGNUP_URL;
 
 /// Domain-separation prefix for `POST <signup-url>/api/v2/cancel-subscription` owner signatures.
 pub const OWNER_CANCEL_SUB_DOMAIN: &str = "hogman-v2-cancel-subscription/v1";
@@ -147,6 +152,7 @@ pub fn validate_signup_url(url: &Url) -> anyhow::Result<()> {
     if url.query().is_some() || url.fragment().is_some() {
         bail!("signup URL must not contain query string or fragment");
     }
+    crate::dev_guard::reject_prod_url_in_dev_client("signup", url)?;
     match url.scheme() {
         "https" => Ok(()),
         #[cfg(any(test, debug_assertions))]
@@ -510,6 +516,7 @@ pub async fn admit_pen_via_signup_with_proxy(
         })?;
 
     let status = resp.status();
+    crate::dev_guard::reject_prod_http_response_headers_in_dev_client("signup", resp.headers())?;
     if status.is_redirection() {
         bail!(
             "signup admission endpoint returned redirect HTTP {} (redirects are refused)",
@@ -679,6 +686,7 @@ pub async fn cancel_subscription_via_signup_with_proxy(
         })?;
 
     let status = resp.status();
+    crate::dev_guard::reject_prod_http_response_headers_in_dev_client("signup", resp.headers())?;
     if status.is_redirection() {
         bail!(
             "subscription cancellation endpoint returned redirect HTTP {} (redirects are refused)",

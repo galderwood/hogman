@@ -358,11 +358,16 @@ fn post_enrollment_auto_setup_handles_personal_server_and_non_fatal_fallbacks() 
         &ok_hogman,
     );
     assert!(personal.warning_lines.is_empty(), "{personal:?}");
+    let daemon_label =
+        hogman_cli::service::launchd::launchd_label(hogman_cli::service::ServiceKind::Daemon);
+    let hostd_label =
+        hogman_cli::service::launchd::launchd_label(hogman_cli::service::ServiceKind::Hostd);
+    let hostd_plist_name = format!("{hostd_label}.plist");
     assert!(
         personal
             .info_lines
             .iter()
-            .any(|l| l.contains("network.hogman.daemon")
+            .any(|l| l.contains(daemon_label)
                 && l.contains("hogman service status|stop|uninstall"))
     );
     assert!(
@@ -373,7 +378,7 @@ fn post_enrollment_auto_setup_handles_personal_server_and_non_fatal_fallbacks() 
     );
 
     // 2. Unified post-enrollment retires any legacy per-user hostd plist while installing daemon.
-    let legacy_hostd_plist = agents_dir.join("network.hogman.hostd.plist");
+    let legacy_hostd_plist = agents_dir.join(&hostd_plist_name);
     std::fs::write(&legacy_hostd_plist, b"<plist/>").unwrap();
     let migrated = run_post_enrollment_setup(
         &svc_env,
@@ -393,7 +398,7 @@ fn post_enrollment_auto_setup_handles_personal_server_and_non_fatal_fallbacks() 
             .info_lines
             .iter()
             .any(|l| l.contains("Retired legacy per-user hogman-hostd")
-                && l.contains("network.hogman.hostd.plist"))
+                && l.contains(&hostd_plist_name))
     );
 
     // 3. Non-fatal fallback warns cleanly if binary fails #4401 writable check.

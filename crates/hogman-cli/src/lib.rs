@@ -9,6 +9,7 @@ pub mod browser_setup;
 pub mod cli;
 pub mod config;
 pub mod daemon;
+pub mod dev_guard;
 pub mod doctor;
 pub mod game_client;
 pub mod native_host;
@@ -37,6 +38,9 @@ use tracing_subscriber::EnvFilter;
 
 /// Crate semantic version.
 pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// CLI version string displayed by `--version` (annotated under `--features dev-client`).
+pub use dev_guard::CLI_VERSION_DISPLAY;
 
 /// Top-level error type for `hogman-cli`.
 #[derive(Debug, Error)]

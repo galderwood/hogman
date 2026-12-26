@@ -338,7 +338,8 @@ fn launchd_plist_escaping_and_lifecycle_work_in_isolated_tempdir() {
     )
     .expect("install launchd daemon");
 
-    let plist_file = agents_dir.join("network.hogman.daemon.plist");
+    let daemon_label = launchd_label(ServiceKind::Daemon);
+    let plist_file = agents_dir.join(format!("{daemon_label}.plist"));
     assert!(matches!(
         out,
         ServiceInstallOutcome::Installed {
@@ -347,10 +348,10 @@ fn launchd_plist_escaping_and_lifecycle_work_in_isolated_tempdir() {
             ref label,
             started: true,
             ..
-        } if label == launchd_label(ServiceKind::Daemon)
+        } if label == daemon_label
     ));
     let plist_text = std::fs::read_to_string(&plist_file).unwrap();
-    assert!(plist_text.contains("<string>network.hogman.daemon</string>"));
+    assert!(plist_text.contains(&format!("<string>{daemon_label}</string>")));
     assert!(plist_text.contains("<key>RunAtLoad</key>\n    <true/>"));
     assert!(plist_text.contains("<key>KeepAlive</key>\n    <true/>"));
     assert!(plist_text.contains("<string>--state-dir</string>"));
@@ -432,7 +433,7 @@ fn launchd_plist_escaping_and_lifecycle_work_in_isolated_tempdir() {
     }
 
     // Legacy hostd plist can still be inspected, stopped, and uninstalled cleanly.
-    let legacy_hostd_plist = agents_dir.join("network.hogman.hostd.plist");
+    let legacy_hostd_plist = agents_dir.join(format!("{}.plist", launchd_label(ServiceKind::Hostd)));
     std::fs::write(&legacy_hostd_plist, b"<plist/>").unwrap();
     let un_runner = MockRunner::with_outputs(vec![MockRunner::ok("")]);
     let un = uninstall_service(&env, &un_runner, ServiceKind::Hostd).unwrap();
@@ -507,7 +508,10 @@ fn systemd_unit_rendering_lifecycle_and_quiet_skip_without_user_bus() {
         ServiceInstallOutcome::Skipped { hint, .. } => {
             assert_eq!(
                 hint,
-                "systemd --user is not available here; run 'hogman daemon' in the foreground when needed."
+                format!(
+                    "systemd --user is not available here; run '{}' in the foreground when needed.",
+                    ServiceKind::Daemon.foreground_command()
+                )
             );
         }
         other => panic!("expected Skipped, got {other:?}"),
@@ -569,7 +573,7 @@ fn systemd_unit_rendering_lifecycle_and_quiet_skip_without_user_bus() {
             ..
         } if w == &expected_wants.display().to_string()
     ));
-    let daemon_unit_path = unit_dir.join("hogman-daemon.service");
+    let daemon_unit_path = unit_dir.join(systemd_unit_name(ServiceKind::Daemon));
     let daemon_unit_text = std::fs::read_to_string(&daemon_unit_path).unwrap();
     assert!(daemon_unit_text.contains("--state-dir"));
     assert!(daemon_unit_text.contains("daemon"));
@@ -587,7 +591,7 @@ fn systemd_unit_rendering_lifecycle_and_quiet_skip_without_user_bus() {
     }
 
     // Legacy hostd unit can still be inspected and uninstalled cleanly.
-    let hostd_unit_path = unit_dir.join("hogman-hostd.service");
+    let hostd_unit_path = unit_dir.join(systemd_unit_name(ServiceKind::Hostd));
     std::fs::write(&hostd_unit_path, b"[Unit]\nDescription=Legacy\n").unwrap();
     let status_runner = MockRunner::with_outputs(vec![
         MockRunner::ok("PATH=/usr/bin"),
@@ -616,8 +620,16 @@ fn windows_schtasks_uses_direct_argv_without_cmd_or_elevation() {
     std::fs::create_dir_all(&bin_dir).unwrap();
     let hogman_bin = create_test_binary(&bin_dir, "hogman", 0o755);
 
-    assert_eq!(windows_task_name(ServiceKind::Daemon), r"\HogmanDaemon");
-    assert_eq!(windows_task_name(ServiceKind::Hostd), r"\HogmanHostd");
+    #[cfg(not(feature = "dev-client"))]
+    {
+        assert_eq!(windows_task_name(ServiceKind::Daemon), r"\HogmanDaemon");
+        assert_eq!(windows_task_name(ServiceKind::Hostd), r"\HogmanHostd");
+    }
+    #[cfg(feature = "dev-client")]
+    {
+        assert_eq!(windows_task_name(ServiceKind::Daemon), r"\HogmanDevDaemon");
+        assert_eq!(windows_task_name(ServiceKind::Hostd), r"\HogmanDevHostd");
+    }
     assert_eq!(
         format_schtasks_command(&[
             r"C:\Program Files\hogman\hogman.exe".to_owned(),
@@ -674,8 +686,9 @@ fn windows_schtasks_uses_direct_argv_without_cmd_or_elevation() {
             .any(|a| a.eq_ignore_ascii_case("cmd") || a == "/c")
     );
     assert!(!calls[0].1.iter().any(|a| a.eq_ignore_ascii_case("HIGHEST")));
+    let daemon_task = windows_task_name(ServiceKind::Daemon);
     assert!(calls[0].1.contains(&"ONLOGON".to_owned()));
-    assert!(calls[0].1.contains(&r"\HogmanDaemon".to_owned()));
+    assert!(calls[0].1.contains(&daemon_task.to_owned()));
     let tr_idx = calls[0]
         .1
         .iter()
@@ -687,11 +700,11 @@ fn windows_schtasks_uses_direct_argv_without_cmd_or_elevation() {
         calls[0].1[tr_idx + 1]
     );
     assert_eq!(calls[1].0, "schtasks.exe");
-    assert_eq!(calls[1].1, vec!["/Run", "/TN", r"\HogmanDaemon"]);
+    assert_eq!(calls[1].1, vec!["/Run", "/TN", daemon_task]);
 
-    let status_runner = MockRunner::with_outputs(vec![MockRunner::ok(
-        "TaskName: \\HogmanDaemon\nStatus: Running\n",
-    )]);
+    let status_runner = MockRunner::with_outputs(vec![MockRunner::ok(&format!(
+        "TaskName: {daemon_task}\nStatus: Running\n"
+    ))]);
     let st = service_status(&env, &status_runner, ServiceKind::Daemon).unwrap();
     assert!(st.installed && st.running && st.enabled);
 
@@ -722,8 +735,8 @@ fn b6_systemd_uninstall_unlinks_wants_symlink_and_warns_when_systemctl_fails_or_
 
     // Case 1: User systemd bus unreachable -> uninstall STILL unlinks wants symlink & unit file,
     // and surfaces an explicit warning rather than claiming "disabled and removed".
-    let daemon_unit = unit_dir.join("hogman-daemon.service");
-    let daemon_wants = wants_dir.join("hogman-daemon.service");
+    let daemon_unit = unit_dir.join(systemd_unit_name(ServiceKind::Daemon));
+    let daemon_wants = wants_dir.join(systemd_unit_name(ServiceKind::Daemon));
     std::fs::write(&daemon_unit, b"[Unit]\nDescription=test\n").unwrap();
     std::os::unix::fs::symlink(&daemon_unit, &daemon_wants).unwrap();
 
@@ -751,8 +764,8 @@ fn b6_systemd_uninstall_unlinks_wants_symlink_and_warns_when_systemctl_fails_or_
 
     // Case 2: Systemd bus reachable, but `systemctl --user disable --now` fails -> still unlinks
     // wants symlink & unit file and surfaces an explicit warning!
-    let hostd_unit = unit_dir.join("hogman-hostd.service");
-    let hostd_wants = wants_dir.join("hogman-hostd.service");
+    let hostd_unit = unit_dir.join(systemd_unit_name(ServiceKind::Hostd));
+    let hostd_wants = wants_dir.join(systemd_unit_name(ServiceKind::Hostd));
     std::fs::write(&hostd_unit, b"[Unit]\nDescription=test\n").unwrap();
     std::os::unix::fs::symlink(&hostd_unit, &hostd_wants).unwrap();
 
@@ -1095,7 +1108,7 @@ fn g9_retire_legacy_user_hostd_and_unified_cutover_starts_daemon_and_prints_remo
     // 1. macOS LaunchAgent mac-mini cutover: ONLY legacy hostd was running, daemon was not installed.
     let agents_dir = tmp.join("LaunchAgents");
     std::fs::create_dir_all(&agents_dir).unwrap();
-    let legacy_plist = agents_dir.join("network.hogman.hostd.plist");
+    let legacy_plist = agents_dir.join(format!("{}.plist", launchd_label(ServiceKind::Hostd)));
     std::fs::write(&legacy_plist, b"<plist>legacy-hostd</plist>").unwrap();
     let unrelated_sys_unit = tmp.join("hogman-v2-ops-hostd.service");
     std::fs::write(&unrelated_sys_unit, b"[Unit]\nDescription=system-ops\n").unwrap();
@@ -1136,7 +1149,9 @@ fn g9_retire_legacy_user_hostd_and_unified_cutover_starts_daemon_and_prints_remo
     );
     assert!(!legacy_plist.exists(), "legacy hostd plist must be removed");
     assert!(
-        agents_dir.join("network.hogman.daemon.plist").is_file(),
+        agents_dir
+            .join(format!("{}.plist", launchd_label(ServiceKind::Daemon)))
+            .is_file(),
         "daemon plist must be installed"
     );
     assert!(
@@ -1156,11 +1171,11 @@ fn g9_retire_legacy_user_hostd_and_unified_cutover_starts_daemon_and_prints_remo
     let systemd_dir = tmp.join("systemd-user");
     let wants_dir = systemd_dir.join("default.target.wants");
     std::fs::create_dir_all(&wants_dir).unwrap();
-    let legacy_unit = systemd_dir.join("hogman-hostd.service");
+    let legacy_unit = systemd_dir.join(systemd_unit_name(ServiceKind::Hostd));
     std::fs::write(&legacy_unit, b"[Unit]\nDescription=legacy\n").unwrap();
     #[cfg(unix)]
     {
-        let wants_link = wants_dir.join("hogman-hostd.service");
+        let wants_link = wants_dir.join(systemd_unit_name(ServiceKind::Hostd));
         std::os::unix::fs::symlink(&legacy_unit, &wants_link).unwrap();
     }
     let systemd_env = ServiceEnv {
@@ -1196,7 +1211,7 @@ fn g9_retire_legacy_user_hostd_and_unified_cutover_starts_daemon_and_prints_remo
         linux_ret
             .removed_paths
             .iter()
-            .any(|p| p.ends_with("hogman-hostd.service"))
+            .any(|p| p.ends_with(systemd_unit_name(ServiceKind::Hostd)))
     );
     assert!(unrelated_sys_unit.is_file());
 
@@ -1328,7 +1343,7 @@ fn b1_retire_legacy_user_hostd_fails_closed_when_still_running_after_uninstall()
     //    install_unified_daemon_service MUST fail closed WITHOUT installing/starting daemon!
     let agents_dir = tmp.join("LaunchAgents");
     std::fs::create_dir_all(&agents_dir).unwrap();
-    let legacy_plist = agents_dir.join("network.hogman.hostd.plist");
+    let legacy_plist = agents_dir.join(format!("{}.plist", launchd_label(ServiceKind::Hostd)));
     std::fs::write(&legacy_plist, b"<plist>legacy-hostd</plist>").unwrap();
     let launchd_env = ServiceEnv {
         platform: ServicePlatform::Launchd,
@@ -1357,7 +1372,9 @@ fn b1_retire_legacy_user_hostd_fails_closed_when_still_running_after_uninstall()
         "unexpected error: {err:#}"
     );
     assert!(
-        !agents_dir.join("network.hogman.daemon.plist").exists(),
+        !agents_dir
+            .join(format!("{}.plist", launchd_label(ServiceKind::Daemon)))
+            .exists(),
         "unified daemon plist MUST NOT be installed while legacy hostd is still running"
     );
 
@@ -1367,7 +1384,7 @@ fn b1_retire_legacy_user_hostd_fails_closed_when_still_running_after_uninstall()
     let systemd_dir = tmp.join("systemd-user");
     std::fs::create_dir_all(&systemd_dir).unwrap();
     std::fs::write(
-        systemd_dir.join("hogman-hostd.service"),
+        systemd_dir.join(systemd_unit_name(ServiceKind::Hostd)),
         b"[Unit]\nDescription=legacy\n",
     )
     .unwrap();
@@ -1574,30 +1591,42 @@ fn remove_stale_sibling_hostd_binary_removes_regular_file_and_refuses_symlinks()
         None
     );
 
-    // Regular same-UID sibling -> removed and returned.
+    // Regular same-UID sibling -> removed in prod builds; preserved in dev-client builds so
+    // side-by-side `hogman-dev` never deletes a user's prod sibling `hogman-hostd`.
     let stale = bin_dir.join(LEGACY_HOSTD_BINARY_NAME);
     std::fs::write(&stale, b"#!/bin/sh\necho old-hostd\n").unwrap();
     let removed = remove_stale_sibling_hostd_binary(&hogman_bin).unwrap();
-    assert_eq!(removed.as_deref(), Some(stale.as_path()));
-    assert!(!stale.exists(), "stale regular sibling must be unlinked");
-
-    // Symlink sibling -> refused and target untouched!
-    #[cfg(unix)]
+    #[cfg(feature = "dev-client")]
     {
-        let decoy = tmp.join("decoy-keep");
-        std::fs::write(&decoy, b"keep-me").unwrap();
-        std::os::unix::fs::symlink(&decoy, &stale).unwrap();
-        let err = remove_stale_sibling_hostd_binary(&hogman_bin)
-            .expect_err("symlink sibling hogman-hostd must be refused");
+        assert_eq!(removed, None);
         assert!(
-            err.to_string().contains("symlink"),
-            "expected symlink refusal, got: {err:#}"
+            stale.exists(),
+            "dev-client must preserve side-by-side prod hogman-hostd"
         );
-        assert!(
-            std::fs::symlink_metadata(&stale).is_ok(),
-            "symlink itself must not be unlinked on refusal"
-        );
-        assert_eq!(std::fs::read(&decoy).unwrap(), b"keep-me");
+    }
+    #[cfg(not(feature = "dev-client"))]
+    {
+        assert_eq!(removed.as_deref(), Some(stale.as_path()));
+        assert!(!stale.exists(), "stale regular sibling must be unlinked");
+
+        // Symlink sibling -> refused and target untouched!
+        #[cfg(unix)]
+        {
+            let decoy = tmp.join("decoy-keep");
+            std::fs::write(&decoy, b"keep-me").unwrap();
+            std::os::unix::fs::symlink(&decoy, &stale).unwrap();
+            let err = remove_stale_sibling_hostd_binary(&hogman_bin)
+                .expect_err("symlink sibling hogman-hostd must be refused");
+            assert!(
+                err.to_string().contains("symlink"),
+                "expected symlink refusal, got: {err:#}"
+            );
+            assert!(
+                std::fs::symlink_metadata(&stale).is_ok(),
+                "symlink itself must not be unlinked on refusal"
+            );
+            assert_eq!(std::fs::read(&decoy).unwrap(), b"keep-me");
+        }
     }
 
     let _ = std::fs::remove_dir_all(&tmp);
@@ -1612,7 +1641,8 @@ fn launchd_retire_waits_for_async_bootout_drain_and_fails_closed_on_timeout() {
     // service` -> `retire_legacy_user_hostd` waits cleanly and succeeds!
     let agents_dir_ok = tmp.join("LaunchAgents-ok");
     std::fs::create_dir_all(&agents_dir_ok).unwrap();
-    let legacy_plist_ok = agents_dir_ok.join("network.hogman.hostd.plist");
+    let legacy_plist_ok =
+        agents_dir_ok.join(format!("{}.plist", launchd_label(ServiceKind::Hostd)));
     std::fs::write(&legacy_plist_ok, b"<plist>legacy-hostd</plist>").unwrap();
 
     let env_ok = ServiceEnv {
@@ -1659,7 +1689,7 @@ fn launchd_retire_waits_for_async_bootout_drain_and_fails_closed_on_timeout() {
     let agents_dir_stuck = tmp.join("LaunchAgents-stuck");
     std::fs::create_dir_all(&agents_dir_stuck).unwrap();
     std::fs::write(
-        agents_dir_stuck.join("network.hogman.hostd.plist"),
+        agents_dir_stuck.join(format!("{}.plist", launchd_label(ServiceKind::Hostd))),
         b"<plist>legacy-hostd</plist>",
     )
     .unwrap();

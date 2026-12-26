@@ -4,7 +4,47 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use hogman_hostd::stream_host::{
+    DEFAULT_STREAM_MAX_BODY_BYTES, DEFAULT_STREAM_MAX_CONCURRENT, DEFAULT_STREAM_MAX_PER_PEER,
+    MAX_STREAM_MAX_BODY_BYTES, MAX_STREAM_MAX_CONCURRENT, MAX_STREAM_MAX_PER_PEER,
+};
 use url::Url;
+
+fn parse_stream_max_body_bytes(raw: &str) -> Result<u64, String> {
+    let val: u64 = raw
+        .parse()
+        .map_err(|_| format!("invalid byte count '{raw}'"))?;
+    if val == 0 || val > MAX_STREAM_MAX_BODY_BYTES {
+        return Err(format!(
+            "max-body-bytes must be in 1..={MAX_STREAM_MAX_BODY_BYTES} (512 MiB)"
+        ));
+    }
+    Ok(val)
+}
+
+fn parse_stream_max_streams_per_peer(raw: &str) -> Result<usize, String> {
+    let val: usize = raw
+        .parse()
+        .map_err(|_| format!("invalid stream count '{raw}'"))?;
+    if val == 0 || val > MAX_STREAM_MAX_PER_PEER {
+        return Err(format!(
+            "max-streams-per-peer must be in 1..={MAX_STREAM_MAX_PER_PEER}"
+        ));
+    }
+    Ok(val)
+}
+
+fn parse_stream_max_concurrent_streams(raw: &str) -> Result<usize, String> {
+    let val: usize = raw
+        .parse()
+        .map_err(|_| format!("invalid stream count '{raw}'"))?;
+    if val == 0 || val > MAX_STREAM_MAX_CONCURRENT {
+        return Err(format!(
+            "max-concurrent-streams must be in 1..={MAX_STREAM_MAX_CONCURRENT}"
+        ));
+    }
+    Ok(val)
+}
 
 use crate::game_client::GameProtocol;
 
@@ -13,8 +53,8 @@ use super::DEFAULT_PEN_APEX;
 /// Top-level `hogman` V2 CLI parser.
 #[derive(Debug, Parser)]
 #[command(
-    name = "hogman",
-    version = crate::CRATE_VERSION,
+    name = crate::dev_guard::CLI_BINARY_NAME,
+    version = crate::CLI_VERSION_DISPLAY,
     about = "Hogman V2 private HTTPS and direct-only game sharing client"
 )]
 pub struct Cli {
@@ -307,8 +347,47 @@ pub enum Commands {
         allow_sensitive_port: bool,
 
         /// Explicitly permit fallback through `hogman-relay` (default: direct P2P only).
-        #[arg(long, hide = true)]
+        #[arg(long)]
         allow_relay: bool,
+
+        /// Bridge strictly one HTTP/1.1 request per QUIC bi-stream, stripping untrusted ingress
+        /// headers and injecting verified GMK-free identity headers (`X-Hogman-Peer-Id`,
+        /// `X-Hogman-Group-Id`, `X-Hogman-Service`, `X-Hogman-Scope: root`).
+        ///
+        /// For Unix socket targets, the backend trust domain is the daemon UID (any same-UID
+        /// local process can connect directly to that socket; co-located containers must use
+        /// the dual-socket pattern and never mount the identity-trusted socket).
+        #[arg(long)]
+        http_identity: bool,
+
+        /// Explicitly allow `--http-identity` with a loopback TCP target (requires `--http-identity`;
+        /// any same-host process on loopback can connect directly and spoof identity headers).
+        #[arg(long, requires = "http_identity")]
+        allow_loopback_identity_headers: bool,
+
+        /// Maximum HTTP/1.1 request body size in bytes for `--http-identity` (`1..=536870912`, default `67108864` = 64 MiB).
+        #[arg(
+            long,
+            default_value_t = DEFAULT_STREAM_MAX_BODY_BYTES,
+            value_parser = parse_stream_max_body_bytes
+        )]
+        max_body_bytes: u64,
+
+        /// Maximum concurrent streams per remote peer (`1..=64`, default `8`).
+        #[arg(
+            long,
+            default_value_t = DEFAULT_STREAM_MAX_PER_PEER,
+            value_parser = parse_stream_max_streams_per_peer
+        )]
+        max_streams_per_peer: usize,
+
+        /// Maximum total concurrent streams for this service (`1..=256`, default `32`).
+        #[arg(
+            long,
+            default_value_t = DEFAULT_STREAM_MAX_CONCURRENT,
+            value_parser = parse_stream_max_concurrent_streams
+        )]
+        max_concurrent_streams: usize,
     },
 
     /// Dial a remote peer's `ALPN_STREAM` service (stdio pipe or hardened local forwarder).
@@ -329,7 +408,7 @@ pub enum Commands {
         bind: Option<String>,
 
         /// Allow validated HTTP/1.1 requests on a loopback TCP `--bind` (requires Host match, no Origin, Sec-Fetch-Site absent or `none`).
-        #[arg(long, hide = true)]
+        #[arg(long)]
         http: bool,
 
         /// Explicitly permit connecting through `hogman-relay` (default: direct P2P only).
@@ -720,7 +799,7 @@ pub enum DeviceCommand {
     },
 }
 
-/// Arguments for `hogman inbox [--pen <slug>]`, `--watch`, `--shouts`, `read-secret`, or `delete`.
+/// Arguments for `hogman inbox [--pen <slug>]`, `--watch`, `--shouts`, `read-secret`, `read-result`, or `delete`.
 #[derive(Debug, Args)]
 #[command(args_conflicts_with_subcommands = true)]
 pub struct InboxArgs {
@@ -779,6 +858,20 @@ pub enum InboxCommand {
         /// Overwrite an existing output file at `--out`.
         #[arg(long)]
         force: bool,
+    },
+
+    /// Read a stored local `AgentResult` payload by sender and message ID without deleting it.
+    ReadResult {
+        /// 64-hex `peer_id` of the sender (sender-scoped to avoid cross-sender `msg_id` collisions).
+        #[arg(long, value_name = "PEER_ID_HEX")]
+        sender: String,
+
+        /// 32-hex `msg_id` of the local `AgentResult` blob to read.
+        msg_id: String,
+
+        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
+        pen: Option<String>,
     },
 
     /// Zero-wipe and delete a consumed local `AgentResult` blob and tombstone `replay.json`.

@@ -452,13 +452,13 @@ fn init_summary_and_ready_footer_format_cleanly() {
     let online_plain = format_init_created_line("myfarm", DEFAULT_PEN_APEX, false, false);
     assert_eq!(
         online_plain,
-        "✓ Created pen 'myfarm' (myfarm.p.hogpen.network)"
+        format!("✓ Created pen 'myfarm' (myfarm.{DEFAULT_PEN_APEX})")
     );
     assert!(!online_plain.contains('\x1b'));
 
     let online_color = format_init_created_line("myfarm", DEFAULT_PEN_APEX, false, true);
     assert!(online_color.contains("✓ Created pen"));
-    assert!(online_color.contains("(myfarm.p.hogpen.network)"));
+    assert!(online_color.contains(&format!("(myfarm.{DEFAULT_PEN_APEX})")));
 
     let offline_plain = format_init_created_line("myfarm", DEFAULT_PEN_APEX, true, false);
     assert_eq!(offline_plain, "✓ Created pen 'myfarm' (offline)");

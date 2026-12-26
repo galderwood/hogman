@@ -470,6 +470,7 @@ impl ClientStore {
     /// Opens or initializes a local client store inside `root_dir` (`0700` on Unix),
     /// taking a shared advisory lock while reading `client_state.json`.
     pub fn open(root_dir: PathBuf) -> Result<Self> {
+        crate::dev_guard::ensure_not_prod_state_dir(&root_dir)?;
         ensure_private_dir(&root_dir)?;
         ensure_private_dir(&root_dir.join("pending"))?;
         ensure_private_dir(&root_dir.join("logs"))?;
@@ -489,6 +490,7 @@ impl ClientStore {
     /// Opens an existing local client store strictly read-only without creating directories,
     /// lock files, or mutating any file on disk (`hogman status`).
     pub fn open_readonly(root_dir: PathBuf) -> Result<Self> {
+        crate::dev_guard::ensure_not_prod_state_dir(&root_dir)?;
         let state_path = root_dir.join("client_state.json");
         if !state_path.exists() {
             return Ok(Self {

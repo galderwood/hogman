@@ -4,11 +4,9 @@ use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use url::Url;
 
-use hogman_dag::{
-    DEFAULT_PEN_APEX, Ed25519SecretKey, EntryHash, GroupId, MAX_DIRECTORY_RELAY_URLS,
-};
+use hogman_dag::{Ed25519SecretKey, EntryHash, GroupId, MAX_DIRECTORY_RELAY_URLS};
 
-use crate::cli::{DEFAULT_REGISTRY_URL, DEFAULT_SIGNUP_URL};
+use crate::cli::{DEFAULT_PEN_APEX, DEFAULT_REGISTRY_URL, DEFAULT_SIGNUP_URL};
 use crate::doctor::{
     CheckStatus, DoctorConfig, PrivateRelayObservation, PrivateRelayProbe, run_doctor,
 };

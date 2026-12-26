@@ -263,6 +263,12 @@ impl RegistryClient {
         group_id: &GroupId,
         payload: &DoorOpenPayload,
     ) -> Result<PoboxOpenDoorResponse> {
+        crate::dev_guard::reject_prod_domain_in_dev_client("door.pen_apex", &payload.pen_apex)
+            .map_err(|err| RegistryClientError::Config(err.to_string()))?;
+        for relay in &payload.relay_urls {
+            crate::dev_guard::reject_prod_url_str_in_dev_client("door.relay_url", relay)
+                .map_err(|err| RegistryClientError::Config(err.to_string()))?;
+        }
         let body = payload.to_canonical_cbor()?;
         let rel = format!("/v2/pens/{}/pobox/doors", group_id.to_hex());
         let (status, resp_bytes) = self
@@ -696,7 +702,7 @@ mod tests {
             genesis_pk_owner: None,
             owner_ek_hash: None,
             pen_slug: "myfarm".to_owned(),
-            pen_apex: "p.hogpen.network".to_owned(),
+            pen_apex: crate::cli::DEFAULT_PEN_APEX.to_owned(),
             relay_urls: vec!["https://relay.example".to_owned()],
             door_kind: DoorKind::JoinPen,
             opener_pubkey: sk_owner.public_key(),

@@ -489,6 +489,11 @@ async fn e2e_step1b_zero_share_listen_stdio_banner_duplicate_self_dial_and_demot
         allowed_peer_ids_hex: vec![bob_pk.to_hex()],
         allow_sensitive_port: false,
         allow_relay: false,
+        http_identity: false,
+        allow_loopback_identity_headers: false,
+        max_body_bytes: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_BODY_BYTES,
+        max_concurrent_streams: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_CONCURRENT,
+        max_streams_per_peer: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_PER_PEER,
     };
     let listen_sess = connect_stream_listen_via_daemon_ipc(&host_ipc, &listen_req)
         .await
@@ -885,6 +890,11 @@ async fn e2e_step1b_bind_raw_tcp_http_guard_and_explicit_http_mode_and_uds_harde
             allowed_peer_ids_hex: vec![bob_pk.to_hex()],
             allow_sensitive_port: false,
             allow_relay: false,
+            http_identity: false,
+            allow_loopback_identity_headers: false,
+            max_body_bytes: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_BODY_BYTES,
+            max_concurrent_streams: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_CONCURRENT,
+            max_streams_per_peer: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_PER_PEER,
         },
     )
     .await
@@ -972,6 +982,11 @@ async fn e2e_step1b_bind_raw_tcp_http_guard_and_explicit_http_mode_and_uds_harde
             allowed_peer_ids_hex: vec![bob_pk.to_hex()],
             allow_sensitive_port: false,
             allow_relay: false,
+            http_identity: false,
+            allow_loopback_identity_headers: false,
+            max_body_bytes: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_BODY_BYTES,
+            max_concurrent_streams: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_CONCURRENT,
+            max_streams_per_peer: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_PER_PEER,
         },
     )
     .await
@@ -1064,6 +1079,11 @@ async fn e2e_step1b_bind_raw_tcp_http_guard_and_explicit_http_mode_and_uds_harde
             allowed_peer_ids_hex: vec![bob_pk.to_hex()],
             allow_sensitive_port: false,
             allow_relay: false,
+            http_identity: false,
+            allow_loopback_identity_headers: false,
+            max_body_bytes: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_BODY_BYTES,
+            max_concurrent_streams: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_CONCURRENT,
+            max_streams_per_peer: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_PER_PEER,
         },
     )
     .await
@@ -1281,6 +1301,11 @@ async fn e2e_step1b_bind_raw_tcp_http_guard_and_explicit_http_mode_and_uds_harde
             allowed_peer_ids_hex: vec![bob_pk.to_hex()],
             allow_sensitive_port: false,
             allow_relay: false,
+            http_identity: false,
+            allow_loopback_identity_headers: false,
+            max_body_bytes: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_BODY_BYTES,
+            max_concurrent_streams: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_CONCURRENT,
+            max_streams_per_peer: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_PER_PEER,
         },
     )
     .await
@@ -1556,6 +1581,11 @@ async fn e2e_step1b_relative_uds_bind_ambiguity_and_standalone_listen_lock_exclu
             allowed_peer_ids_hex: vec![bob1_pk.to_hex()],
             allow_sensitive_port: false,
             allow_relay: false,
+            http_identity: false,
+            allow_loopback_identity_headers: false,
+            max_body_bytes: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_BODY_BYTES,
+            max_concurrent_streams: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_CONCURRENT,
+            max_streams_per_peer: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_PER_PEER,
         },
     )
     .await
@@ -1626,5 +1656,603 @@ async fn e2e_step1b_relative_uds_bind_ambiguity_and_standalone_listen_lock_exclu
     cli_daemon.shutdown().await;
     host_daemon.shutdown().await;
     cancel_be.cancel();
+    registry.shutdown().await;
+}
+
+/// Spawns a local HTTP/1.1 test backend on a `0700` Unix domain socket (supporting `/inspect`,
+/// `/chunked`, `/sse`, `/101`) that records received raw requests for `--http-identity` e2e tests.
+async fn spawn_http_identity_uds_backend(
+    sock_path: PathBuf,
+) -> (Arc<AtomicUsize>, CancellationToken) {
+    let listener = UnixListener::bind(&sock_path).expect("bind identity uds backend");
+    std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600))
+        .expect("chmod 0600 identity uds backend");
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_bg = Arc::clone(&accepts);
+    let cancel = CancellationToken::new();
+    let cancel_bg = cancel.clone();
+
+    tokio::spawn(async move {
+        loop {
+            let accepted = tokio::select! {
+                biased;
+                _ = cancel_bg.cancelled() => break,
+                res = listener.accept() => res,
+            };
+            let Ok((mut stream, _)) = accepted else {
+                break;
+            };
+            accepts_bg.fetch_add(1, Ordering::SeqCst);
+            let conn_cancel = cancel_bg.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let head_end = loop {
+                    let n = tokio::select! {
+                        biased;
+                        _ = conn_cancel.cancelled() => return,
+                        res = stream.read(&mut tmp) => match res {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => n,
+                        }
+                    };
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                };
+
+                let head_str = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+                let path = head_str
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split(' ').nth(1))
+                    .unwrap_or("/");
+
+                if path == "/chunked" {
+                    while !buf[head_end..].windows(5).any(|w| w == b"0\r\n\r\n") {
+                        let n = tokio::select! {
+                            biased;
+                            _ = conn_cancel.cancelled() => return,
+                            res = stream.read(&mut tmp) => match res {
+                                Ok(0) | Err(_) => return,
+                                Ok(n) => n,
+                            }
+                        };
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let full = String::from_utf8_lossy(&buf).into_owned();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        full.len(),
+                        full
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.flush().await;
+                    return;
+                }
+
+                if path == "/101" {
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+                        )
+                        .await;
+                    let _ = stream.flush().await;
+                    let _ = tokio::time::timeout(Duration::from_secs(5), conn_cancel.cancelled()).await;
+                    return;
+                }
+
+                if path == "/sse" {
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n\
+                              e\r\ndata: live-1\n\n\r\n",
+                        )
+                        .await;
+                    let _ = stream.flush().await;
+                    let _ = tokio::time::timeout(Duration::from_secs(30), conn_cancel.cancelled()).await;
+                    return;
+                }
+
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    head_str.len(),
+                    head_str
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+                let _ = stream.flush().await;
+            });
+        }
+    });
+
+    (accepts, cancel)
+}
+
+#[tokio::test]
+async fn e2e_stream_http_identity_uds_and_dial_http_end_to_end() {
+    let tmp = TempDirGuard::new("httpid");
+    let host_dir = tmp.path().join("h");
+    let cli_dir = tmp.path().join("c");
+    let uds_backend_dir = tmp.path().join("be");
+    let dial_uds_dir = tmp.path().join("du");
+    for d in [&host_dir, &cli_dir, &uds_backend_dir, &dial_uds_dir] {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let registry = MockRegistry::start_with_relays(Vec::new()).await;
+    let reg_url = registry.url_str();
+
+    let init = run_hogman_json(
+        &host_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "init",
+            "--pen",
+            "idlab",
+            "--apex",
+            TEST_APEX,
+            "--handle",
+            "alice",
+            "--device-name",
+            "srv",
+            "--registry",
+            &reg_url,
+            "--no-service",
+            "--no-browser-setup",
+        ],
+    )
+    .await;
+    let gid = GroupId::from_hex(init["group_id"].as_str().unwrap()).unwrap();
+    let (bob_pk, _) = common::enroll_direct_for_e2e(
+        &host_dir, &cli_dir, "idlab", &reg_url, "bob", "lap", false, false,
+    )
+    .await;
+    for d in [&host_dir, &cli_dir] {
+        let _ = run_hogman_json(
+            d,
+            &["--allow-insecure-http", "--json", "sync", "--pen", "idlab"],
+        )
+        .await;
+    }
+
+    let host_ipc = default_ipc_socket_path(&host_dir);
+    let mut host_cfg = DaemonConfig::new(host_dir.clone());
+    host_cfg.ipc_socket_path = Some(host_ipc.clone());
+    host_cfg.allow_insecure_http = true;
+    host_cfg.allow_relay_disabled = true;
+    host_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+    let host_daemon = DaemonRuntime::start(host_cfg).await.unwrap();
+    let host_ep = host_daemon.pen_local_addr(&gid).await.unwrap();
+    let host_pk = Ed25519PublicKey(host_ep.peer_id);
+
+    let cli_ipc = default_ipc_socket_path(&cli_dir);
+    let mut cli_cfg = DaemonConfig::new(cli_dir.clone());
+    cli_cfg.ipc_socket_path = Some(cli_ipc.clone());
+    cli_cfg.allow_insecure_http = true;
+    cli_cfg.allow_relay_disabled = true;
+    cli_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+    let cli_daemon = DaemonRuntime::start(cli_cfg).await.unwrap();
+    cli_daemon
+        .set_host_direct_addrs(gid, host_pk, host_ep.direct_addrs.clone())
+        .await;
+
+    // 1. CLI fail-closed: `--http-identity` on loopback TCP WITHOUT `--allow-loopback-identity-headers` fails!
+    let (tcp_be_addr, _tcp_accepts, cancel_tcp_be) = spawn_http1_backend().await;
+    let (ok_no_opt, _, stderr_no_opt) = run_hogman(
+        &host_dir,
+        &[
+            "--allow-insecure-http",
+            "listen",
+            "--pen",
+            "idlab",
+            "bad-lb",
+            &tcp_be_addr.to_string(),
+            "--allow-peer",
+            "@bob/lap",
+            "--http-identity",
+        ],
+    )
+    .await;
+    assert!(!ok_no_opt, "--http-identity on loopback TCP must fail closed");
+    assert!(
+        stderr_no_opt.contains("--allow-loopback-identity-headers"),
+        "stderr={stderr_no_opt}"
+    );
+
+    // `--http-identity --allow-loopback-identity-headers` on loopback TCP emits clear spoofing warning!
+    let mut lb_listen_child = Command::new(hogman_bin())
+        .env("HOGMAN_STATE_DIR", &host_dir)
+        .env("HOGMAN_NO_SERVICE", "1")
+        .env("NO_COLOR", "1")
+        .args([
+            "--allow-insecure-http",
+            "listen",
+            "--pen",
+            "idlab",
+            "lb-id",
+            &tcp_be_addr.to_string(),
+            "--allow-peer",
+            "@bob/lap",
+            "--http-identity",
+            "--allow-loopback-identity-headers",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn loopback http-identity listen");
+    let mut lb_stderr_lines = BufReader::new(lb_listen_child.stderr.take().unwrap()).lines();
+    let mut saw_loopback_warn = false;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Ok(Some(line)) = lb_stderr_lines.next_line().await {
+            if line.contains("WARNING:") && line.contains("spoof") {
+                saw_loopback_warn = true;
+            }
+            if line.contains("Listening for ALPN_STREAM") {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("loopback http-identity listen startup timeout");
+    assert!(
+        saw_loopback_warn,
+        "loopback --http-identity --allow-loopback-identity-headers must warn about same-host spoofing"
+    );
+    lb_listen_child.kill().await.unwrap();
+    let _ = lb_listen_child.wait().await;
+
+    // 2. Start real UDS HTTP/1.1 backend + real `hogman listen --http-identity` subprocess!
+    let backend_sock = uds_backend_dir.join("id.sock");
+    let (uds_accepts, cancel_uds_be) = spawn_http_identity_uds_backend(backend_sock.clone()).await;
+
+    let mut listen_child = Command::new(hogman_bin())
+        .env("HOGMAN_STATE_DIR", &host_dir)
+        .env("HOGMAN_NO_SERVICE", "1")
+        .env("NO_COLOR", "1")
+        .args([
+            "--allow-insecure-http",
+            "listen",
+            "--pen",
+            "idlab",
+            "id-api",
+            backend_sock.to_str().unwrap(),
+            "--allow-peer",
+            "@bob/lap",
+            "--http-identity",
+            "--max-body-bytes",
+            "1024",
+            "--max-streams-per-peer",
+            "4",
+            "--max-concurrent-streams",
+            "8",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn hogman listen --http-identity");
+
+    let mut listen_stderr = BufReader::new(listen_child.stderr.take().unwrap()).lines();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Ok(Some(line)) = listen_stderr.next_line().await {
+            if line.contains("Listening for ALPN_STREAM") {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("hogman listen --http-identity startup timeout");
+
+    // 3. Start BOTH `hogman dial --bind <uds>` AND `hogman dial --bind 127.0.0.1:0 --http`!
+    let dial_sock = dial_uds_dir.join("client.sock");
+    let dial_uds_sess = connect_stream_dial_bind_via_daemon_ipc(
+        &cli_ipc,
+        &DaemonIpcRequest::StreamDial {
+            group_id_hex: gid.to_hex(),
+            service: "id-api".to_owned(),
+            target_peer_hex: host_pk.to_hex(),
+            bind_tcp: None,
+            bind_unix: Some(dial_sock.clone()),
+            http_mode: false,
+            allow_relay: false,
+        },
+    )
+    .await
+    .expect("dial --bind <uds>");
+
+    let dial_http_sess = connect_stream_dial_bind_via_daemon_ipc(
+        &cli_ipc,
+        &DaemonIpcRequest::StreamDial {
+            group_id_hex: gid.to_hex(),
+            service: "id-api".to_owned(),
+            target_peer_hex: host_pk.to_hex(),
+            bind_tcp: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+            bind_unix: None,
+            http_mode: true,
+            allow_relay: false,
+        },
+    )
+    .await
+    .expect("dial --bind 127.0.0.1:0 --http");
+    let http_addr = dial_http_sess.local_tcp_addr().unwrap();
+
+    // Helper asserting verified GMK-free identity headers & stripped spoofed headers.
+    let assert_verified_headers = |body: &str, mode: &str| {
+        let lower = body.to_ascii_lowercase();
+        assert!(lower.contains("host: localhost\r\n"), "{mode}: {body}");
+        assert!(lower.contains("connection: close\r\n"), "{mode}: {body}");
+        assert!(
+            lower.contains(&format!("x-hogman-peer-id: {}\r\n", bob_pk.to_hex())),
+            "{mode}: {body}"
+        );
+        assert!(
+            lower.contains(&format!("x-hogman-group-id: {}\r\n", gid.to_hex())),
+            "{mode}: {body}"
+        );
+        assert!(lower.contains("x-hogman-service: id-api\r\n"), "{mode}: {body}");
+        assert!(lower.contains("x-hogman-scope: root\r\n"), "{mode}: {body}");
+        for forbidden in [
+            "spoofed-peer",
+            "x-hogman-handle",
+            "idlab",
+            "x-forwarded-for",
+            "remote-user",
+        ] {
+            assert!(
+                !lower.contains(forbidden),
+                "{mode}: forbidden {forbidden:?} leaked:\n{body}"
+            );
+        }
+    };
+
+    // 3a. GET + spoofed headers over BOTH `--bind <uds>` AND `--bind 127.0.0.1:0 --http`!
+    {
+        let mut s = UnixStream::connect(&dial_sock).await.unwrap();
+        s.write_all(
+            b"GET /inspect HTTP/1.1\r\nHost: fake.example\r\nX-Hogman-Peer-Id: spoofed-peer\r\nX-Hogman-Handle: bob\r\nX-Forwarded-For: 9.9.9.9\r\nRemote-User: root\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut resp))
+            .await
+            .unwrap()
+            .unwrap();
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(resp_str.starts_with("HTTP/1.1 200 OK\r\n"), "uds resp={resp_str}");
+        let (_, body) = resp_str.split_once("\r\n\r\n").unwrap();
+        assert_verified_headers(body, "dial --bind <uds>");
+    }
+    {
+        let mut s = TcpStream::connect(http_addr).await.unwrap();
+        let req = format!(
+            "GET /inspect HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Hogman-Peer-Id: spoofed-peer\r\nX-Hogman-Handle: bob\r\nX-Forwarded-For: 9.9.9.9\r\nRemote-User: root\r\n\r\n",
+            http_addr.port()
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut resp))
+            .await
+            .unwrap()
+            .unwrap();
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(resp_str.starts_with("HTTP/1.1 200 OK\r\n"), "http resp={resp_str}");
+        let (_, body) = resp_str.split_once("\r\n\r\n").unwrap();
+        assert_verified_headers(body, "dial --bind 127.0.0.1:0 --http");
+    }
+
+    // 3b. Chunked POST + inbound chunked trailer (`X-Hogman-Peer-Id` in trailer) dropped over BOTH!
+    {
+        let mut s = UnixStream::connect(&dial_sock).await.unwrap();
+        s.write_all(
+            b"POST /chunked HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nTrailer: X-Hogman-Peer-Id\r\n\r\n5\r\nhello\r\n0\r\nX-Hogman-Peer-Id: spoofed-trailer\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut resp))
+            .await
+            .unwrap()
+            .unwrap();
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(resp_str.starts_with("HTTP/1.1 200 OK\r\n"), "uds chunked={resp_str}");
+        assert!(resp_str.contains("hello") && !resp_str.contains("spoofed-trailer"));
+    }
+    {
+        let mut s = TcpStream::connect(http_addr).await.unwrap();
+        let req = format!(
+            "POST /chunked HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nTransfer-Encoding: chunked\r\nTrailer: X-Hogman-Peer-Id\r\n\r\n5\r\nworld\r\n0\r\nX-Hogman-Peer-Id: spoofed-trailer\r\n\r\n",
+            http_addr.port()
+        );
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut resp))
+            .await
+            .unwrap()
+            .unwrap();
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(resp_str.starts_with("HTTP/1.1 200 OK\r\n"), "http chunked={resp_str}");
+        assert!(resp_str.contains("world") && !resp_str.contains("spoofed-trailer"));
+    }
+
+    // 3c. Upstream `101 Switching Protocols` rejected as `502 Bad Gateway` over `--http`!
+    {
+        let mut s = TcpStream::connect(http_addr).await.unwrap();
+        let req = format!("GET /101 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", http_addr.port());
+        s.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut resp))
+            .await
+            .unwrap()
+            .unwrap();
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 502 Bad Gateway\r\n"),
+            "expected 502 for upstream 101, got {resp_str:?}"
+        );
+    }
+
+    // 3d. Declared `Content-Length > 1024` -> `413 Payload Too Large` without dialing upstream!
+    let accepts_before_413 = uds_accepts.load(Ordering::SeqCst);
+    {
+        let mut s = TcpStream::connect(http_addr).await.unwrap();
+        let mut req = format!(
+            "POST /inspect HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: 1500\r\n\r\n",
+            http_addr.port()
+        )
+        .into_bytes();
+        req.extend(std::iter::repeat_n(b'X', 1500));
+        s.write_all(&req).await.unwrap();
+        let mut resp = Vec::new();
+        tokio::time::timeout(Duration::from_secs(3), s.read_to_end(&mut resp))
+            .await
+            .unwrap()
+            .unwrap();
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 413 Payload Too Large\r\n"),
+            "expected 413 Payload Too Large, got {resp_str:?}"
+        );
+    }
+    assert_eq!(uds_accepts.load(Ordering::SeqCst), accepts_before_413);
+
+    // 3e. Streaming SSE over `--bind <uds>` + stopping `hogman listen` (`service_cancel`) tears down < 1s!
+    {
+        let mut stop_listen = Command::new(hogman_bin())
+            .env("HOGMAN_STATE_DIR", &host_dir)
+            .env("HOGMAN_NO_SERVICE", "1")
+            .env("NO_COLOR", "1")
+            .args([
+                "--allow-insecure-http",
+                "listen",
+                "--pen",
+                "idlab",
+                "id-sse-stop",
+                backend_sock.to_str().unwrap(),
+                "--allow-peer",
+                "@bob/lap",
+                "--http-identity",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn id-sse-stop listen");
+        let mut stop_stderr = BufReader::new(stop_listen.stderr.take().unwrap()).lines();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Ok(Some(line)) = stop_stderr.next_line().await {
+                if line.contains("Listening for ALPN_STREAM") {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("id-sse-stop startup timeout");
+
+        let stop_dial_sock = dial_uds_dir.join("sse-stop.sock");
+        let _stop_dial = connect_stream_dial_bind_via_daemon_ipc(
+            &cli_ipc,
+            &DaemonIpcRequest::StreamDial {
+                group_id_hex: gid.to_hex(),
+                service: "id-sse-stop".to_owned(),
+                target_peer_hex: host_pk.to_hex(),
+                bind_tcp: None,
+                bind_unix: Some(stop_dial_sock.clone()),
+                http_mode: false,
+                allow_relay: false,
+            },
+        )
+        .await
+        .expect("dial id-sse-stop");
+
+        let mut sse_uds = UnixStream::connect(&stop_dial_sock).await.unwrap();
+        sse_uds
+            .write_all(b"GET /sse HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 512];
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !String::from_utf8_lossy(&buf).contains("data: live-1") {
+                let n = sse_uds.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "unexpected EOF before initial UDS SSE event");
+                buf.extend_from_slice(&tmp[..n]);
+            }
+        })
+        .await
+        .expect("initial UDS SSE event timeout");
+
+        let stop_started = tokio::time::Instant::now();
+        stop_listen.kill().await.unwrap();
+        let _ = stop_listen.wait().await;
+
+        let end_res = tokio::time::timeout(Duration::from_secs(1), sse_uds.read(&mut tmp))
+            .await
+            .expect("stopping hogman listen MUST tear down idle SSE stream within < 1s");
+        assert!(
+            matches!(end_res, Ok(0) | Err(_)),
+            "expected SSE EOF/reset on service stop, got {end_res:?}"
+        );
+        assert!(stop_started.elapsed() < Duration::from_secs(1));
+    }
+
+    // 3f. Streaming SSE over `--bind 127.0.0.1:0 --http` + mid-stream `hogman kick` tears down < 1s!
+    {
+        let mut sse_stream = TcpStream::connect(http_addr).await.unwrap();
+        let req = format!("GET /sse HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", http_addr.port());
+        sse_stream.write_all(req.as_bytes()).await.unwrap();
+
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 512];
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !String::from_utf8_lossy(&buf).contains("data: live-1") {
+                let n = sse_stream.read(&mut tmp).await.unwrap();
+                assert!(n > 0, "unexpected EOF before initial SSE event");
+                buf.extend_from_slice(&tmp[..n]);
+            }
+        })
+        .await
+        .expect("timed out waiting for initial SSE event");
+
+        // Owner kicks `bob` and triggers host daemon sync -> SSE stream MUST abort in < 1s!
+        let _ = run_hogman_json(
+            &host_dir,
+            &[
+                "--allow-insecure-http",
+                "--json",
+                "kick",
+                "--pen",
+                "idlab",
+                "bob",
+                "--yes",
+            ],
+        )
+        .await;
+        let kick_applied = tokio::time::Instant::now();
+        host_daemon.trigger_sync("idlab").await.unwrap();
+
+        let end_res = tokio::time::timeout(Duration::from_secs(1), sse_stream.read(&mut tmp))
+            .await
+            .expect("hogman kick MUST tear down idle SSE stream within < 1s");
+        assert!(
+            matches!(end_res, Ok(0) | Err(_)),
+            "expected SSE EOF/reset after kick, got {end_res:?}"
+        );
+        assert!(kick_applied.elapsed() < Duration::from_secs(1));
+    }
+
+    drop(dial_http_sess);
+    drop(dial_uds_sess);
+    listen_child.kill().await.unwrap();
+    let _ = listen_child.wait().await;
+    cli_daemon.shutdown().await;
+    host_daemon.shutdown().await;
+    cancel_uds_be.cancel();
+    cancel_tcp_be.cancel();
     registry.shutdown().await;
 }

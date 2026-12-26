@@ -194,6 +194,14 @@ pub(crate) fn maybe_auto_setup_after_enrollment_with_verbosity(
         return;
     }
     let effective_install_daemon = install_daemon && ctx.config.auto_service_enabled();
+    // Under `dev-client`, do not auto-overwrite the user's prod `network.hogman.browser.json`
+    // Native Messaging manifest during post-enrollment setup.
+    #[cfg(feature = "dev-client")]
+    let run_browser = {
+        let _ = no_browser_setup;
+        false
+    };
+    #[cfg(not(feature = "dev-client"))]
     let run_browser =
         install_daemon && !no_browser_setup && ctx.config.auto_browser_setup_enabled();
     if !effective_install_daemon && !run_browser {

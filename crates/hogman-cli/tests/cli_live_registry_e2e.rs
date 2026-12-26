@@ -134,7 +134,7 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_grant_ki
     let owner_dev_pk_hex = init_json["device_pubkey"].as_str().unwrap().to_owned();
     let pk_recovery_hex = init_json["pk_recovery"].as_str().unwrap().to_owned();
     assert_eq!(init_json["pen_slug"], "myfarm");
-    assert_eq!(init_json["pen_apex"], "p.hogpen.network");
+    assert_eq!(init_json["pen_apex"], hogman_cli::cli::DEFAULT_PEN_APEX);
     assert_eq!(init_json["registry_synced"], true);
     assert_eq!(
         init_json["relay_url"].as_str(),
@@ -315,11 +315,10 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_grant_ki
         None,
     )
     .await;
-    assert_eq!(share_url_json["fqdn"], "photos--myfarm.p.hogpen.network");
-    assert_eq!(
-        share_url_json["url"],
-        "https://photos--myfarm.p.hogpen.network/"
-    );
+    let want_photos_fqdn = format!("photos--myfarm.{}", hogman_cli::cli::DEFAULT_PEN_APEX);
+    let want_photos_url = format!("https://{want_photos_fqdn}/");
+    assert_eq!(share_url_json["fqdn"], want_photos_fqdn);
+    assert_eq!(share_url_json["url"], want_photos_url);
     let (plain_ok, plain_stdout, _) = run_hogman(
         &owner_dir,
         &["share", "url", "--pen", "myfarm", "--share", "photos"],
@@ -327,10 +326,7 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_grant_ki
     )
     .await;
     assert!(plain_ok);
-    assert_eq!(
-        plain_stdout.trim(),
-        "https://photos--myfarm.p.hogpen.network/"
-    );
+    assert_eq!(plain_stdout.trim(), want_photos_url);
 
     // 10. Owner: `hogman kick` revokes Bob and rotates GMK (epoch 1 -> 2, seq = 6)!
     let kick_bob = run_hogman_json(
@@ -1324,8 +1320,10 @@ async fn cli_live_registry_directory_shares_hostd_init_config_and_rollback_pin()
         None,
     )
     .await;
+    let want_photos_fqdn = format!("photos--myfarm.{}", hogman_cli::cli::DEFAULT_PEN_APEX);
+    let want_git_fqdn = format!("git--myfarm.{}", hogman_cli::cli::DEFAULT_PEN_APEX);
     assert_eq!(share_photos["share_key"], "photos--myfarm");
-    assert_eq!(share_photos["fqdn"], "photos--myfarm.p.hogpen.network");
+    assert_eq!(share_photos["fqdn"], want_photos_fqdn);
     assert_eq!(share_photos["host_pubkey"], bob_pk_hex);
     assert_eq!(share_photos["dir_seq"], 3);
     assert_eq!(share_photos["registry_synced"], true);
@@ -1348,7 +1346,7 @@ async fn cli_live_registry_directory_shares_hostd_init_config_and_rollback_pin()
     )
     .await;
     assert_eq!(share_git["share_key"], "git--myfarm");
-    assert_eq!(share_git["fqdn"], "git--myfarm.p.hogpen.network");
+    assert_eq!(share_git["fqdn"], want_git_fqdn);
     assert_eq!(share_git["dir_seq"], 4);
 
     // Capture the signed dir_seq=4 CBOR from registry for the rollback-rejection test below.
@@ -1384,7 +1382,7 @@ async fn cli_live_registry_directory_shares_hostd_init_config_and_rollback_pin()
         .iter()
         .find(|s| s["share_key"] == "photos--myfarm")
         .expect("Charlie must discover photos--myfarm");
-    assert_eq!(photos_entry["fqdn"], "photos--myfarm.p.hogpen.network");
+    assert_eq!(photos_entry["fqdn"], want_photos_fqdn);
     assert_eq!(photos_entry["host_pubkey"], bob_pk_hex);
     assert_eq!(photos_entry["display_name"], "Family Photos");
 
@@ -1392,7 +1390,7 @@ async fn cli_live_registry_directory_shares_hostd_init_config_and_rollback_pin()
         .iter()
         .find(|s| s["share_key"] == "git--myfarm")
         .expect("Charlie must discover git--myfarm");
-    assert_eq!(git_entry["fqdn"], "git--myfarm.p.hogpen.network");
+    assert_eq!(git_entry["fqdn"], want_git_fqdn);
     assert_eq!(git_entry["host_pubkey"], bob_pk_hex);
 
     // Verify Charlie's decrypted directory also carries Bob's member handle `host1`.

@@ -6242,14 +6242,16 @@ fn t6_04_probe_service_health_skips_retired_hostd_polling_unless_legacy_unit_exi
                 .unwrap()
                 .push((program.to_owned(), args.to_vec()));
             let joined = args.join(" ");
-            if joined.contains("network.hogman.daemon") {
+            if joined.contains(crate::service::launchd::launchd_label(ServiceKind::Daemon)) {
                 Ok(CmdOutput {
                     success: true,
                     exit_code: Some(0),
                     stdout: "state = running\npid = 4242\n".to_owned(),
                     stderr: String::new(),
                 })
-            } else if joined.contains("network.hogman.hostd") && self.hostd_running {
+            } else if joined.contains(crate::service::launchd::launchd_label(ServiceKind::Hostd))
+                && self.hostd_running
+            {
                 Ok(CmdOutput {
                     success: true,
                     exit_code: Some(0),
@@ -6276,7 +6278,14 @@ fn t6_04_probe_service_health_skips_retired_hostd_polling_unless_legacy_unit_exi
     ));
     let agents_dir = tmp.join("LaunchAgents");
     std::fs::create_dir_all(&agents_dir).unwrap();
-    std::fs::write(agents_dir.join("network.hogman.daemon.plist"), b"<plist/>").unwrap();
+    std::fs::write(
+        agents_dir.join(format!(
+            "{}.plist",
+            crate::service::launchd::launchd_label(ServiceKind::Daemon)
+        )),
+        b"<plist/>",
+    )
+    .unwrap();
 
     let env = ServiceEnv {
         platform: ServicePlatform::Launchd,
@@ -6313,7 +6322,14 @@ fn t6_04_probe_service_health_skips_retired_hostd_polling_unless_legacy_unit_exi
 
     // 2. When a legacy per-user hostd plist is installed on disk, probe_service_health detects it
     //    and emits a clear migration warning matching `hogman doctor`.
-    std::fs::write(agents_dir.join("network.hogman.hostd.plist"), b"<plist/>").unwrap();
+    std::fs::write(
+        agents_dir.join(format!(
+            "{}.plist",
+            crate::service::launchd::launchd_label(ServiceKind::Hostd)
+        )),
+        b"<plist/>",
+    )
+    .unwrap();
     let legacy_runner = RecordingRunner {
         calls: Mutex::new(Vec::new()),
         hostd_running: true,

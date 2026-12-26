@@ -13,11 +13,22 @@ use super::{
 
 const LAUNCHCTL_PATH: &str = "/bin/launchctl";
 
-/// LaunchAgent job label (`network.hogman.daemon` or `network.hogman.hostd`).
+/// LaunchAgent job label (`network.hogman.{daemon,hostd}` in prod;
+/// `network.hogman.dev.{daemon,hostd}` under `--features dev-client`).
 pub const fn launchd_label(kind: ServiceKind) -> &'static str {
-    match kind {
-        ServiceKind::Daemon => "network.hogman.daemon",
-        ServiceKind::Hostd => "network.hogman.hostd",
+    #[cfg(not(feature = "dev-client"))]
+    {
+        match kind {
+            ServiceKind::Daemon => "network.hogman.daemon",
+            ServiceKind::Hostd => "network.hogman.hostd",
+        }
+    }
+    #[cfg(feature = "dev-client")]
+    {
+        match kind {
+            ServiceKind::Daemon => "network.hogman.dev.daemon",
+            ServiceKind::Hostd => "network.hogman.dev.hostd",
+        }
     }
 }
 

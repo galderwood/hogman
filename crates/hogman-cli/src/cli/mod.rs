@@ -79,11 +79,19 @@ pub use terminal::{
     resolve_default_device_name_non_interactive, sanitize_cli_display,
 };
 
-/// Production Hogman V2 dedicated pen apex domain (`p.hogpen.network`).
+/// Dedicated pen apex domain (`p.hogpen.network` in prod; `p.dev.hogman-test.jp.net` under `--features dev-client`).
+#[cfg(not(feature = "dev-client"))]
 pub use hogman_dag::DEFAULT_PEN_APEX;
+/// Dedicated pen apex domain (`p.dev.hogman-test.jp.net` under `--features dev-client`).
+#[cfg(feature = "dev-client")]
+pub const DEFAULT_PEN_APEX: &str = crate::dev_guard::DEV_DEFAULT_PEN_APEX;
 
-/// Default registry URL placeholder used when `--registry` is omitted.
+/// Default registry URL used when `--registry` is omitted.
+#[cfg(not(feature = "dev-client"))]
 pub const DEFAULT_REGISTRY_URL: &str = "https://registry.hogman.network";
+/// Default registry URL used when `--registry` is omitted (`hogman-v2-dev` under `--features dev-client`).
+#[cfg(feature = "dev-client")]
+pub const DEFAULT_REGISTRY_URL: &str = crate::dev_guard::DEV_DEFAULT_REGISTRY_URL;
 
 pub(crate) struct CliContext {
     pub(crate) state_dir: PathBuf,
@@ -163,15 +171,25 @@ fn resolve_default_state_dir(
     xdg_state_home: Option<&OsStr>,
     home: Option<&OsStr>,
 ) -> anyhow::Result<PathBuf> {
+    #[cfg(not(feature = "dev-client"))]
+    const XDG_DIR_NAME: &str = "hogman";
+    #[cfg(feature = "dev-client")]
+    const XDG_DIR_NAME: &str = "hogman-dev";
+
+    #[cfg(not(feature = "dev-client"))]
+    const HOME_DIR_NAME: &str = ".hogman";
+    #[cfg(feature = "dev-client")]
+    const HOME_DIR_NAME: &str = ".hogman-dev";
+
     if let Some(xdg) = xdg_state_home
         && !xdg.is_empty()
     {
-        return Ok(PathBuf::from(xdg).join("hogman"));
+        return Ok(PathBuf::from(xdg).join(XDG_DIR_NAME));
     }
     if let Some(home) = home
         && !home.is_empty()
     {
-        return Ok(PathBuf::from(home).join(".hogman"));
+        return Ok(PathBuf::from(home).join(HOME_DIR_NAME));
     }
     bail!(
         "cannot determine local Hogman state directory: neither XDG_STATE_HOME nor HOME is set \
@@ -186,18 +204,28 @@ pub fn default_state_dir() -> anyhow::Result<PathBuf> {
     let home = std::env::var_os("HOME");
     #[cfg(windows)]
     {
+        #[cfg(not(feature = "dev-client"))]
+        const WIN_LOCAL_DIR_NAME: &str = "hogman";
+        #[cfg(feature = "dev-client")]
+        const WIN_LOCAL_DIR_NAME: &str = "hogman-dev";
+
+        #[cfg(not(feature = "dev-client"))]
+        const WIN_PROFILE_DIR_NAME: &str = ".hogman";
+        #[cfg(feature = "dev-client")]
+        const WIN_PROFILE_DIR_NAME: &str = ".hogman-dev";
+
         if xdg.as_deref().is_none_or(|v| v.is_empty())
             && home.as_deref().is_none_or(|v| v.is_empty())
         {
             if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA")
                 && !local_app_data.is_empty()
             {
-                return Ok(PathBuf::from(local_app_data).join("hogman"));
+                return Ok(PathBuf::from(local_app_data).join(WIN_LOCAL_DIR_NAME));
             }
             if let Some(user_profile) = std::env::var_os("USERPROFILE")
                 && !user_profile.is_empty()
             {
-                return Ok(PathBuf::from(user_profile).join(".hogman"));
+                return Ok(PathBuf::from(user_profile).join(WIN_PROFILE_DIR_NAME));
             }
         }
     }
@@ -216,6 +244,7 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
         Some(dir) => dir,
         None => default_state_dir()?,
     };
+    crate::dev_guard::ensure_not_prod_state_dir(&state_dir)?;
     let is_doctor = matches!(cli.command, Commands::Doctor { .. });
     let config = if is_doctor {
         load_config(&state_dir, cli.allow_insecure_http).unwrap_or_default()
@@ -424,6 +453,11 @@ fn dispatch_cli_command(
                     pen,
                     force,
                 }) => pobox::run_inbox_read_secret(&ctx, pen, msg_id, out, force).await,
+                Some(InboxCommand::ReadResult {
+                    sender,
+                    msg_id,
+                    pen,
+                }) => pobox::run_inbox_read_result(&ctx, pen, sender, msg_id).await,
                 Some(InboxCommand::Delete {
                     sender,
                     msg_id,
@@ -477,15 +511,27 @@ fn dispatch_cli_command(
             allow_peers,
             allow_sensitive_port,
             allow_relay,
+            http_identity,
+            allow_loopback_identity_headers,
+            max_body_bytes,
+            max_streams_per_peer,
+            max_concurrent_streams,
         } => Box::pin(async move {
             stream::run_listen(
                 &ctx,
-                pen,
-                service,
-                target,
-                allow_peers,
-                allow_sensitive_port,
-                allow_relay,
+                stream::StreamListenArgs {
+                    pen,
+                    service,
+                    target,
+                    allow_peers,
+                    allow_sensitive_port,
+                    allow_relay,
+                    http_identity,
+                    allow_loopback_identity_headers,
+                    max_body_bytes,
+                    max_streams_per_peer,
+                    max_concurrent_streams,
+                },
             )
             .await
         }),

@@ -566,6 +566,8 @@ impl DaemonInner {
         resolved_shares: Vec<ResolvedShareRoute>,
         initial_event_snap: Option<PenEventSnapshot>,
     ) -> anyhow::Result<()> {
+        validate_control_plane_url("registry", &rec.registry_url, self.config.allow_insecure_http)?;
+        crate::dev_guard::reject_prod_domain_in_dev_client("pen_apex", &rec.pen_apex)?;
         for relay in &rec.allowed_relay_urls {
             validate_control_plane_url("relay", relay, self.config.allow_insecure_http)?;
         }

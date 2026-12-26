@@ -300,10 +300,12 @@ async fn e2e_one_command_share_sighup_cert_status_share_list_doctor_and_unshare(
 
     // 3. 1-command Web share WITHOUT `--pen` (auto-defaults to sole active host pen `homelab`!)
     //    Write Ready status into `cert_status.json` (0600) so `--wait` observes Ready cleanly.
+    let immich_fqdn = format!("immich--homelab.{}", hogman_cli::cli::DEFAULT_PEN_APEX);
+    let photos_fqdn = format!("photos--homelab.{}", hogman_cli::cli::DEFAULT_PEN_APEX);
     let now = unix_now();
     let mut status_file = CertStatusFile::new();
     status_file.set_share(
-        "immich--homelab.p.hogpen.network",
+        &immich_fqdn,
         ShareCertStatus::Ready {
             issued_at_unix: now,
         },
@@ -329,7 +331,7 @@ async fn e2e_one_command_share_sighup_cert_status_share_list_doctor_and_unshare(
         "expected cert wait prompt, got:\n{out_web}"
     );
     assert!(
-        out_web.contains("Ready: https://immich--homelab.p.hogpen.network/"),
+        out_web.contains(&format!("Ready: https://{immich_fqdn}/")),
         "expected Ready URL, got:\n{out_web}"
     );
 
@@ -345,10 +347,7 @@ async fn e2e_one_command_share_sighup_cert_status_share_list_doctor_and_unshare(
         assert_eq!(mode, 0o600, "shares.json must be 0600");
     }
     tokio::time::timeout(Duration::from_secs(5), async {
-        while !hostd
-            .http_proxy()
-            .has_route("immich--homelab.p.hogpen.network")
-        {
+        while !hostd.http_proxy().has_route(&immich_fqdn) {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
@@ -358,7 +357,7 @@ async fn e2e_one_command_share_sighup_cert_status_share_list_doctor_and_unshare(
     // 4. 1-command Folder share with RateLimited (real Retry-After + scope, NO guessed wait time!).
     let retry_after_unix = unix_now() + 18 * 60;
     status_file.set_share(
-        "photos--homelab.p.hogpen.network",
+        &photos_fqdn,
         ShareCertStatus::rate_limited(retry_after_unix, "pen"),
     );
     save_cert_status_file(&status_file, &cert_status_path).unwrap();
@@ -389,10 +388,7 @@ async fn e2e_one_command_share_sighup_cert_status_share_list_doctor_and_unshare(
     assert!(out_folder.contains("hogman share list"));
 
     tokio::time::timeout(Duration::from_secs(5), async {
-        while !hostd
-            .http_proxy()
-            .has_route("photos--homelab.p.hogpen.network")
-        {
+        while !hostd.http_proxy().has_route(&photos_fqdn) {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
@@ -480,10 +476,7 @@ async fn e2e_one_command_share_sighup_cert_status_share_list_doctor_and_unshare(
         .find(|c| c.name == "share_certs")
         .expect("doctor must include share_certs check");
     assert!(
-        cert_check
-            .detail
-            .contains("photos--homelab.p.hogpen.network")
-            && cert_check.detail.contains("rate_limited"),
+        cert_check.detail.contains(&photos_fqdn) && cert_check.detail.contains("rate_limited"),
         "doctor share_certs must surface rate_limited status, got: {}",
         cert_check.detail
     );
@@ -523,10 +516,7 @@ async fn e2e_one_command_share_sighup_cert_status_share_list_doctor_and_unshare(
     assert_eq!(unshared["registry_synced"], true);
 
     tokio::time::timeout(Duration::from_secs(5), async {
-        while hostd
-            .http_proxy()
-            .has_route("immich--homelab.p.hogpen.network")
-        {
+        while hostd.http_proxy().has_route(&immich_fqdn) {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
@@ -1228,7 +1218,10 @@ async fn e2e_game_connect_share_resolution_advisory_port_fallback_and_live_teard
     )
     .expect("player must resolve verified game share mcsrv");
     assert_eq!(resolved.host_pubkey, host_pk);
-    assert_eq!(resolved.fqdn, "mcsrv--gamepen.p.hogpen.network");
+    assert_eq!(
+        resolved.fqdn,
+        format!("mcsrv--gamepen.{}", hogman_cli::cli::DEFAULT_PEN_APEX)
+    );
     assert_eq!(resolved.default_port, Some(advisory_port));
 
     // Start `GameClientTunnel` with busy advisory_default_port -> binds ephemeral 127.0.0.1!

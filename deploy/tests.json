@@ -1,0 +1,186 @@
+{
+  "$comment": "Single source of truth for galderwood/hogman local and release test suites. deploy/run-tests.sh <pr|formal|full> executes each suite's cmd argv array directly via python3 -I subprocess (shell=False, no eval). Tiers: pr = fast/standard offline checks required before opening a PR into dev; formal = Gate 5 Quint spec verification (requires formal/node_modules/.bin/quint); full = pr + formal + heavier prerequisite checks (cargo-deny, iOS cross-check, Docker sidecar).",
+  "suites": [
+    {
+      "name": "diff-guards",
+      "tier": "pr",
+      "path": "deploy/check-diff-guards.py",
+      "cmd": [
+        "python3",
+        "-I",
+        "deploy/check-diff-guards.py"
+      ],
+      "note": "test-integrity, repository privacy/anonymity, and hard-coded secret guards"
+    },
+    {
+      "name": "diff-guards-test",
+      "tier": "pr",
+      "path": "deploy/test_check_diff_guards.py",
+      "cmd": [
+        "python3",
+        "-IB",
+        "deploy/test_check_diff_guards.py"
+      ],
+      "note": "unit and temp-repo integration tests for deploy/check-diff-guards.py"
+    },
+    {
+      "name": "changelog-check",
+      "tier": "pr",
+      "path": "deploy/changelog-fold.sh",
+      "cmd": [
+        "deploy/changelog-fold.sh",
+        "--check"
+      ]
+    },
+    {
+      "name": "changelog-test",
+      "tier": "pr",
+      "path": "deploy/test-changelog-fold.sh",
+      "cmd": [
+        "deploy/test-changelog-fold.sh"
+      ]
+    },
+    {
+      "name": "workflows-check",
+      "tier": "pr",
+      "path": "deploy/check-workflows.py",
+      "cmd": [
+        "python3",
+        "-IB",
+        "deploy/check-workflows.py",
+        ".github/workflows"
+      ]
+    },
+    {
+      "name": "release-ci-gate",
+      "tier": "pr",
+      "path": "deploy/test-release-ci-gate.sh",
+      "cmd": [
+        "bash",
+        "deploy/test-release-ci-gate.sh"
+      ]
+    },
+    {
+      "name": "install-test",
+      "tier": "pr",
+      "path": "deploy/test-install.sh",
+      "cmd": [
+        "deploy/test-install.sh"
+      ]
+    },
+    {
+      "name": "install-dev-test",
+      "tier": "pr",
+      "path": "deploy/test-install-dev.sh",
+      "cmd": [
+        "deploy/test-install-dev.sh"
+      ],
+      "note": "offline verification tests for unsigned side-by-side deploy/install-dev.sh and dev-build.yml"
+    },
+    {
+      "name": "browser-ext-node",
+      "tier": "pr",
+      "path": "browser-ext/test",
+      "cmd": [
+        "node",
+        "--test",
+        "browser-ext/test"
+      ]
+    },
+    {
+      "name": "browser-ext-py",
+      "tier": "pr",
+      "path": "browser-ext/test/test_build.py",
+      "cmd": [
+        "python3",
+        "-IB",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "browser-ext/test",
+        "-p",
+        "test_*.py"
+      ]
+    },
+    {
+      "name": "s1-crate-boundary",
+      "tier": "pr",
+      "path": "deploy/check-s1-boundary.sh",
+      "cmd": [
+        "deploy/check-s1-boundary.sh"
+      ],
+      "note": "enforces S1 boundary: hogman-hostd never depends on hogman-cli"
+    },
+    {
+      "name": "rust-clippy",
+      "tier": "pr",
+      "path": "Cargo.toml",
+      "cmd": [
+        "cargo",
+        "clippy",
+        "--workspace",
+        "--all-targets",
+        "--locked",
+        "--",
+        "-D",
+        "warnings"
+      ]
+    },
+    {
+      "name": "rust-test",
+      "tier": "pr",
+      "path": "Cargo.toml",
+      "cmd": [
+        "cargo",
+        "test",
+        "--workspace",
+        "--locked"
+      ]
+    },
+    {
+      "name": "quint",
+      "tier": "formal",
+      "path": "formal/hogman_v2.qnt",
+      "cmd": [
+        "deploy/check-quint.sh"
+      ],
+      "note": "Gate 5 Quint spec verification; prereq: (cd formal && npm ci --ignore-scripts --no-audit --no-fund)"
+    },
+    {
+      "name": "cargo-deny",
+      "tier": "full",
+      "path": "deny.toml",
+      "cmd": [
+        "cargo",
+        "deny",
+        "check"
+      ],
+      "note": "RustSec advisories, licenses, bans, and sources; prereq: cargo-deny on PATH"
+    },
+    {
+      "name": "ios-check",
+      "tier": "full",
+      "path": "crates/hogman-mobile/Cargo.toml",
+      "cmd": [
+        "cargo",
+        "check",
+        "-p",
+        "hogman-mobile",
+        "--target",
+        "aarch64-apple-ios",
+        "--locked"
+      ],
+      "note": "prereq: rustup target add aarch64-apple-ios"
+    },
+    {
+      "name": "sidecar-check",
+      "tier": "full",
+      "path": "deploy/sidecar/Dockerfile.sidecar",
+      "cmd": [
+        "deploy/check-sidecar.sh"
+      ],
+      "note": "FROM scratch linux/amd64 sidecar image build and verification; prereq: Docker buildx"
+    }
+  ]
+}

@@ -1,2 +1,0 @@
-- `hogman vt100`: added isolated, non-executable `<state_dir>/vt100.json` preferences (`theme`, `default_panel`, `default_tab`, `refresh_secs`, `timezone`, `time_format`, `clipboard`, `bell_on_message`, `muted_pens`, `show_agent_results`) with redacted fail-safe fallback to defaults on invalid config.
-- `hogman vt100`: added non-blocking `O` open-in-browser shortcut on `[3] Shares` (gated on active pen, non-stale Web/Folder share, FQDN validation, and SSH guard) backed by cross-platform non-blocking `open_url_in_browser_nonblocking`.

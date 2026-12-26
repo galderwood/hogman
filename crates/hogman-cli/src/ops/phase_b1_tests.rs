@@ -801,6 +801,8 @@ async fn publish_remove_host_share_sync_and_resolve_game_share_end_to_end() {
                 upstream_ca_pem: None,
                 upstream_cert_sha256: None,
                 upstream_server_name: None,
+                identity_headers: false,
+                allow_lan_identity_headers: false,
             },
             display_name: None,
             shares_file_override: None,
@@ -835,6 +837,8 @@ async fn publish_remove_host_share_sync_and_resolve_game_share_end_to_end() {
                 upstream_ca_pem: None,
                 upstream_cert_sha256: None,
                 upstream_server_name: None,
+                identity_headers: false,
+                allow_lan_identity_headers: false,
             },
             display_name: Some("Plex Media".to_owned()),
             shares_file_override: None,
@@ -969,6 +973,8 @@ async fn publish_remove_host_share_sync_and_resolve_game_share_end_to_end() {
                 upstream_ca_pem: None,
                 upstream_cert_sha256: None,
                 upstream_server_name: None,
+                identity_headers: false,
+                allow_lan_identity_headers: false,
             },
             display_name: None,
             shares_file_override: None,
@@ -1539,9 +1545,12 @@ async fn b2_daemon_sync_queues_pending_notices_status_displays_readonly_and_cli_
             && status_json.contains(&alice2_fp),
         "status JSON must surface safe pending_notices, got:\n{status_json}"
     );
+    let pending_notices_json =
+        serde_json::to_string(&status_report.pens[0].pending_notices).unwrap();
     assert!(
-        !status_plain.contains(&alice2_pk.to_hex()) && !status_json.contains(&alice2_pk.to_hex()),
-        "status output MUST NOT leak raw 64-hex pubkeys in pending_notices"
+        !status_plain.contains(&alice2_pk.to_hex())
+            && !pending_notices_json.contains(&alice2_pk.to_hex()),
+        "status plain output and pending_notices JSON MUST NOT leak raw 64-hex pubkeys"
     );
     assert_eq!(
         ClientStore::open_readonly(alice1_dir.clone())

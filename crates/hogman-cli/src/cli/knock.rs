@@ -45,8 +45,10 @@ use crate::state::{ClientStore, LocalFileKeychain, delete_door_secret, list_door
 use super::DEFAULT_REGISTRY_URL;
 use super::style;
 use super::terminal::{
-    MAX_SECRET_LINE_BYTES, NoEchoGuard, read_bounded_secret_line,
-    read_secret_line_with_active_guard, sanitize_cli_display,
+    MAX_SECRET_LINE_BYTES, NoEchoGuard, prompt_device_name_proposal_with_io,
+    propose_default_device_name_with_config, read_bounded_secret_line,
+    read_secret_line_with_active_guard, resolve_default_device_name_non_interactive,
+    sanitize_cli_display,
 };
 
 /// Abstract terminal I/O channel for interactive onboarding commands so prompts never hold
@@ -798,6 +800,10 @@ pub async fn run_pobox_knock<IO: ApprovePromptIo>(
     poll_interval: Option<Duration>,
     io: &mut IO,
 ) -> anyhow::Result<(SubmittedKnock, KnockWaitOutcome)> {
+    if stdin && handle.is_none() {
+        bail!("--handle is required when using --stdin");
+    }
+
     let mut store = ClientStore::open(state_dir.to_path_buf())?;
     let keychain = LocalFileKeychain::open(state_dir.join("keys"))?;
     let _ = sweep_expired_doors(&store, &keychain)?;
@@ -835,12 +841,13 @@ pub async fn run_pobox_knock<IO: ApprovePromptIo>(
     };
     let effective_device_name = match device_name {
         Some(d) => normalize_and_validate_device_name(d)?,
+        None if stdin || !io.is_interactive() => {
+            let proposal = propose_default_device_name_with_config(&config);
+            resolve_default_device_name_non_interactive(&proposal)?
+        }
         None => {
-            io.write_prompt("Device name: ")?;
-            let Some(line) = io.read_line()? else {
-                bail!("canceled (EOF)");
-            };
-            normalize_and_validate_device_name(line.trim())?
+            let proposal = propose_default_device_name_with_config(&config);
+            prompt_device_name_proposal_with_io(&proposal, io)?
         }
     };
 
@@ -1063,6 +1070,16 @@ pub async fn run_pobox_device_add<IO: ApprovePromptIo>(
     Ok(forwarded)
 }
 
+fn approve_pending_eof_error(is_interactive: bool, item_kind: &str) -> anyhow::Error {
+    if is_interactive {
+        anyhow::anyhow!("canceled (EOF) while pending {item_kind} await confirmation")
+    } else {
+        anyhow::anyhow!(
+            "stdin reached EOF while pending {item_kind} require confirmation (non-interactive terminal); run `hogman approve` in an interactive terminal to verify the 6-digit code and confirm (or pipe explicit confirmation lines on stdin)"
+        )
+    }
+}
+
 /// Runs `hogman approve` across both open `JoinPen` door drops (requiring typed 6-digit SAS on
 /// every drop + exact `SERVER` for `wants_host`) and pending owner-lane `DeviceAddRequest`s.
 pub async fn run_pobox_approve<IO: ApprovePromptIo>(
@@ -1116,6 +1133,7 @@ pub async fn run_pobox_approve<IO: ApprovePromptIo>(
 
         let close_door_after = batch.max_drops == 1;
         let mut door_closed = false;
+        let mut hit_eof = false;
         let mut stale_or_invalid_drop_ids: Vec<[u8; 32]> = Vec::new();
         if batch.door_kind == DoorKind::JoinPen {
             stale_or_invalid_drop_ids.extend_from_slice(&batch.invalid_drop_ids);
@@ -1174,7 +1192,10 @@ pub async fn run_pobox_approve<IO: ApprovePromptIo>(
                             )?;
                             continue;
                         }
-                        PromptOutcome::Eof => break,
+                        PromptOutcome::Eof => {
+                            hit_eof = true;
+                            break;
+                        }
                     }
                 } else {
                     false
@@ -1227,7 +1248,10 @@ pub async fn run_pobox_approve<IO: ApprovePromptIo>(
                     io.write_prompt("Skipped join request.\n")?;
                     continue;
                 }
-                PromptOutcome::Eof => break,
+                PromptOutcome::Eof => {
+                    hit_eof = true;
+                    break;
+                }
             }
 
             let (confirm_owner_handle, confirm_server) = if owner_handle.as_deref()
@@ -1244,7 +1268,10 @@ pub async fn run_pobox_approve<IO: ApprovePromptIo>(
                         io.write_prompt("Owner-handle confirmation mismatch; skipping drop.\n")?;
                         continue;
                     }
-                    PromptOutcome::Eof => break,
+                    PromptOutcome::Eof => {
+                        hit_eof = true;
+                        break;
+                    }
                 }
             } else if drop.knock.wants_host {
                 let prompt = format!(
@@ -1261,7 +1288,10 @@ pub async fn run_pobox_approve<IO: ApprovePromptIo>(
                         )?;
                         continue;
                     }
-                    PromptOutcome::Eof => break,
+                    PromptOutcome::Eof => {
+                        hit_eof = true;
+                        break;
+                    }
                 }
             } else {
                 (false, None)
@@ -1330,6 +1360,12 @@ pub async fn run_pobox_approve<IO: ApprovePromptIo>(
                 "Warning: failed acknowledging stale/invalid drops on door {short_door}: {err}\n",
             ))?;
         }
+        if hit_eof {
+            return Err(approve_pending_eof_error(
+                io.is_interactive(),
+                "join request(s)",
+            ));
+        }
     }
 
     // 2. Owner-lane `DeviceAddRequest` envelopes (`pobox/owner`).
@@ -1351,7 +1387,10 @@ pub async fn run_pobox_approve<IO: ApprovePromptIo>(
                 req.fingerprint,
             ))?;
             let Some(line) = io.read_line()? else {
-                continue;
+                return Err(approve_pending_eof_error(
+                    io.is_interactive(),
+                    "device-add request(s)",
+                ));
             };
             let trimmed = line.trim();
             if !trimmed.eq_ignore_ascii_case("y") && !trimmed.eq_ignore_ascii_case("yes") {
@@ -3189,5 +3228,253 @@ mod tests {
         assert!(gone_err.to_string().contains("already closed or expired"));
         let store = ClientStore::open(fx.owner_dir.path().to_path_buf()).unwrap();
         assert!(list_door_index(&store).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn step2a_knock_stdin_requires_handle_and_falls_back_to_default_device_name() {
+        let fx = setup_local_pen_fixture().await;
+        let mut open_io = ScriptedIo::new(&[]);
+        let opened = run_pobox_open(
+            fx.owner_dir.path(),
+            true,
+            true,
+            Some("farm"),
+            Some("10m"),
+            Some(5),
+            &mut open_io,
+        )
+        .await
+        .unwrap();
+
+        // 1. `--stdin` without `--handle` fails fast with the exact clear error (never "canceled (EOF)").
+        let joiner_err_dir = LocalTestDir::new("stdin-no-handle");
+        let mut err_io = ScriptedIo::new(&[opened.door_key.as_str()]);
+        let err = run_pobox_knock(
+            joiner_err_dir.path(),
+            true,
+            true,
+            None,
+            true, // --stdin
+            None, // missing --handle
+            None,
+            false,
+            true,
+            false,
+            Some(fx.registry_url.clone()),
+            None,
+            None,
+            &mut err_io,
+        )
+        .await
+        .expect_err("knock --stdin without --handle must fail fast");
+        assert!(
+            err.to_string()
+                .contains("--handle is required when using --stdin"),
+            "unexpected error: {err}"
+        );
+
+        // 2. `--stdin` with `--handle` and omitted `--device-name` falls back to
+        //    config.device_name (non-interactive default) without prompting for device name!
+        let joiner_ok_dir = LocalTestDir::new("stdin-default-dn");
+        let _init_store = ClientStore::open(joiner_ok_dir.path().to_path_buf()).unwrap();
+        let cfg = crate::config::HogmanConfig {
+            device_name: Some("ci-worker-01".to_owned()),
+            ..Default::default()
+        };
+        crate::config::save_config(joiner_ok_dir.path(), &cfg, true).unwrap();
+
+        let mut ok_io = ScriptedIo::new(&[opened.door_key.as_str()]);
+        let (submitted, outcome) = run_pobox_knock(
+            joiner_ok_dir.path(),
+            true,
+            true,
+            None,
+            true,           // --stdin
+            Some("ci-bot"), // --handle
+            None,           // --device-name omitted -> falls back to config.device_name!
+            false,
+            true, // --no-wait
+            false,
+            Some(fx.registry_url.clone()),
+            None,
+            None,
+            &mut ok_io,
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, KnockWaitOutcome::TimedOut);
+        assert!(
+            !ok_io.prompts.contains("Device name"),
+            "non-interactive knock --stdin must not prompt for device name: {}",
+            ok_io.prompts
+        );
+
+        // Verify the submitted drop actually carries device_name == "ci-worker-01".
+        let owner_kc = LocalFileKeychain::open(fx.owner_dir.path().join("keys")).unwrap();
+        let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
+        let batch = fetch_and_verify_door_drops(&owner_kc, &client, &fx.sk_owner, &opened.door_id)
+            .await
+            .unwrap();
+        assert_eq!(batch.drops.len(), 1);
+        assert_eq!(batch.drops[0].knock.device_name, "ci-worker-01");
+        assert_eq!(batch.drops[0].knock.pk_device, submitted.device_pubkey);
+    }
+
+    #[tokio::test]
+    async fn step2a_approve_non_tty_eof_fails_closed_for_join_pen_and_device_add_requests() {
+        let fx = setup_local_pen_fixture().await;
+        let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
+
+        // 0. With NO pending items, non-TTY EOF succeeds cleanly with Ok(0).
+        let mut empty_io = ScriptedIo::new(&[]);
+        assert_eq!(
+            run_pobox_approve(
+                fx.owner_dir.path(),
+                true,
+                false,
+                Some("farm"),
+                None,
+                false,
+                &mut empty_io,
+            )
+            .await
+            .unwrap(),
+            0
+        );
+
+        // 1. Loop 1 (`JoinPen` door drop): non-TTY EOF MUST exit non-zero with a clear hint!
+        let mut open_io = ScriptedIo::new(&[]);
+        let opened = run_pobox_open(
+            fx.owner_dir.path(),
+            true,
+            false,
+            Some("farm"),
+            Some("10m"),
+            Some(5),
+            &mut open_io,
+        )
+        .await
+        .unwrap();
+
+        let alice_dir = LocalTestDir::new("eof-alice");
+        let mut alice_store = ClientStore::open(alice_dir.path().to_path_buf()).unwrap();
+        let alice_kc = LocalFileKeychain::open(alice_dir.path().join("keys")).unwrap();
+        let _k1 = submit_pobox_knock(
+            &mut alice_store,
+            &alice_kc,
+            &client,
+            &opened.door_key,
+            "alice",
+            "alice-laptop",
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+
+        let mut eof_loop1_io = ScriptedIo::new(&[]);
+        let loop1_err = run_pobox_approve(
+            fx.owner_dir.path(),
+            true,
+            false,
+            Some("farm"),
+            None,
+            false,
+            &mut eof_loop1_io,
+        )
+        .await
+        .expect_err("approve on non-TTY EOF with pending JoinPen drop must return Err");
+        assert!(
+            loop1_err.to_string().contains("EOF")
+                && loop1_err.to_string().contains("hogman approve"),
+            "unexpected Loop 1 EOF error: {loop1_err}"
+        );
+
+        // Approve alice cleanly so she can open an AddOwnDevice door and forward a DeviceAddRequest.
+        let mut approve_alice_io = ScriptedIo::new(&["y"]);
+        assert_eq!(
+            run_pobox_approve(
+                fx.owner_dir.path(),
+                true,
+                false,
+                Some("farm"),
+                None,
+                false,
+                &mut approve_alice_io,
+            )
+            .await
+            .unwrap(),
+            1
+        );
+
+        // Sync alice's state so she can open an AddOwnDevice door.
+        let mut alice_store = ClientStore::open(alice_dir.path().to_path_buf()).unwrap();
+        let alice_kc = LocalFileKeychain::open(alice_dir.path().join("keys")).unwrap();
+        crate::ops::sync_pen_once(&mut alice_store, &alice_kc, "farm", None, false, true)
+            .await
+            .unwrap();
+        let mut alice_open_io = ScriptedIo::new(&[]);
+        let own_door = run_pobox_open(
+            alice_dir.path(),
+            true,
+            false,
+            Some("farm"),
+            Some("10m"),
+            None,
+            &mut alice_open_io,
+        )
+        .await
+        .unwrap();
+
+        let phone_dir = LocalTestDir::new("eof-alice-phone");
+        let mut phone_store = ClientStore::open(phone_dir.path().to_path_buf()).unwrap();
+        let phone_kc = LocalFileKeychain::open(phone_dir.path().join("keys")).unwrap();
+        let _phone_knock = submit_pobox_knock(
+            &mut phone_store,
+            &phone_kc,
+            &client,
+            &own_door.door_key,
+            "alice",
+            "alice-phone",
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+
+        let mut dev_add_io = ScriptedIo::new(&["y"]);
+        assert_eq!(
+            run_pobox_device_add(
+                alice_dir.path(),
+                true,
+                false,
+                Some("farm"),
+                None,
+                &mut dev_add_io,
+            )
+            .await
+            .unwrap(),
+            1
+        );
+
+        // 2. Loop 2 (`DeviceAddRequest`): non-TTY EOF MUST exit non-zero with a clear hint!
+        let mut eof_loop2_io = ScriptedIo::new(&[]);
+        let loop2_err = run_pobox_approve(
+            fx.owner_dir.path(),
+            true,
+            false,
+            Some("farm"),
+            None,
+            false,
+            &mut eof_loop2_io,
+        )
+        .await
+        .expect_err("approve on non-TTY EOF with pending DeviceAddRequest must return Err");
+        assert!(
+            loop2_err.to_string().contains("EOF")
+                && loop2_err.to_string().contains("device-add")
+                && loop2_err.to_string().contains("hogman approve"),
+            "unexpected Loop 2 EOF error: {loop2_err}"
+        );
     }
 }

@@ -38,6 +38,14 @@ pub const MAX_PREAMBLE_TOTAL_BYTES: usize = 512 * 1024;
 /// Default read timeout for stream preambles (5 seconds).
 pub const DEFAULT_PREAMBLE_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
+pub use crate::stream::preamble::{
+    MAX_STREAM_ACK_BYTES, MAX_STREAM_ACK_CBOR_BYTES, MAX_STREAM_PREAMBLE_BYTES,
+    MAX_STREAM_PREAMBLE_CBOR_BYTES, MAX_STREAM_PREAMBLE_GOSSIP_COUNT,
+    MAX_STREAM_SERVICE_SLUG_LEN, MIN_STREAM_SERVICE_SLUG_LEN, STREAM_BIND_ACK_MAGIC,
+    STREAM_BIND_MAGIC, StreamBindAck, StreamBindPreamble, StreamBindStatus, exchange_stream_bind,
+    exchange_stream_bind_with_timeout, validate_stream_service_slug,
+};
+
 /// Decoded `ALPN_WEB` stream target preamble sent before the TLS `ClientHello`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WebStreamPreamble {

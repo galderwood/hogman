@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
 use hogman_dag::HostShareKind;
+use hogman_dag::names::ShareLabel;
 use hogman_dag::pobox::DoorKind;
 
 use super::super::commands::check_pen_mutable;
@@ -285,6 +286,52 @@ pub(crate) fn resolve_copy_payload(state: &TuiState) -> Result<(String, String),
     }
 }
 
+/// Resolves and strictly validates the `https://<fqdn>` share URL for the uppercase `O`
+/// ("open share in browser") hotkey on `[3] Shares`.
+///
+/// Fails closed unless:
+/// - the active pen has `status == "active"`,
+/// - the selected share is non-stale and is a `Web` or `Folder` share (never `Game`),
+/// - `ShareLabel::parse_fqdn(&share.fqdn, &pen.pen_apex)` succeeds and matches `pen.pen_slug`, and
+/// - `build_validated_share_https_url(&share.fqdn)` returns a strictly valid HTTPS URL.
+pub(crate) fn resolve_open_share_url(state: &TuiState) -> Result<(String, String), String> {
+    let Some(pen) = state.active_pen_view() else {
+        return Err("No active pen selected.".to_owned());
+    };
+    if pen.status != "active" {
+        return Err(format!(
+            "Cannot open share while pen '{}' is {} (must be active).",
+            sanitize_single_line(&pen.pen_slug),
+            sanitize_single_line(&pen.status),
+        ));
+    }
+    let share = match state.selected_share() {
+        Ok(Some(s)) => s,
+        Ok(None) => return Err("No share selected.".to_owned()),
+        Err(_) => {
+            return Err("Selection changed after refresh — move with j/k first.".to_owned());
+        }
+    };
+    if share.kind == HostShareKind::Game {
+        return Err(
+            "Game shares cannot open in a browser — press y to copy the connect command."
+                .to_owned(),
+        );
+    }
+    match ShareLabel::parse_fqdn(&share.fqdn, &pen.pen_apex) {
+        Ok(label) if label.pen() == pen.pen_slug => {}
+        _ => {
+            return Err(
+                "Share FQDN does not match this active pen — browser open refused.".to_owned(),
+            );
+        }
+    }
+    let url = build_validated_share_https_url(&share.fqdn).ok_or_else(|| {
+        "Share FQDN failed strict HTTPS validation — browser open refused.".to_owned()
+    })?;
+    Ok((url, share.share_slug.clone()))
+}
+
 /// Returns `true` (and sets a busy toast) if a foreground async operation is already in progress.
 fn reject_if_busy(state: &mut TuiState, now: Instant) -> bool {
     if state.busy_status.is_some() || state.in_flight_commit.is_some() {
@@ -428,6 +475,23 @@ pub(crate) fn handle_key_event_at(
         KeyCode::Char('y') if !modifiers.contains(KeyModifiers::CONTROL) => {
             match resolve_copy_payload(state) {
                 Ok((payload, label)) => KeyAction::CopyToClipboard { payload, label },
+                Err(msg) => {
+                    state.set_toast(LogLevel::Warn, msg, now);
+                    KeyAction::None
+                }
+            }
+        }
+        KeyCode::Char('O') if !modifiers.contains(KeyModifiers::CONTROL) => {
+            if state.focus != FocusPanel::Shares {
+                state.set_toast(
+                    LogLevel::Info,
+                    "Select a web/folder share in [3] Shares and press O to open in browser.",
+                    now,
+                );
+                return KeyAction::None;
+            }
+            match resolve_open_share_url(state) {
+                Ok((url, share_slug)) => KeyAction::OpenShareInBrowser { url, share_slug },
                 Err(msg) => {
                     state.set_toast(LogLevel::Warn, msg, now);
                     KeyAction::None

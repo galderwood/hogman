@@ -36,6 +36,7 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 iroh.workspace = true
+jiff.workspace = true
 rand.workspace = true
 ratatui.workspace = true
 reqwest.workspace = true

@@ -3724,3 +3724,174 @@ fn cc10_keychain_pending_op_authority_log_and_ensure_private_dir_reject_symlinks
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn equivocation_freeze_proof_cannot_be_overwritten_within_same_owner_epoch() {
+    use hogman_dag::{SetDeviceHostOp, sign_genesis_freshness_attestation};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let dir = temp_dir("equiv-freeze-monotone");
+    let mut store = ClientStore::open(dir.clone()).expect("open store");
+    let sk_owner = Ed25519SecretKey::generate().unwrap();
+    let (gid, bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+        &sk_owner.public_key(),
+        WrapAlg::X25519MlKem768,
+    )
+    .unwrap();
+    let dev_sk = Ed25519SecretKey::generate().unwrap();
+    let dev_kem = HybridKemKeyPair::generate().unwrap();
+    let dev_ek = dev_kem.public_key().unwrap();
+    let gmk = Gmk::generate().unwrap();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+
+    let genesis = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: gid,
+        seq: 1,
+        prev_hash: EntryHash::ZERO,
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::Genesis(Box::new(GenesisOp {
+            pk_owner: sk_owner.public_key(),
+            owner_key_alg: SigAlg::Ed25519,
+            pk_recovery: bundle.pk_recovery,
+            recovery_key_alg: SigAlg::Ed25519,
+            ek_recovery: bundle.ek_recovery.clone(),
+            enc_dk_recovery: bundle.enc_dk_recovery.clone(),
+            initial_device_pubkey: dev_sk.public_key(),
+            initial_device_key_alg: SigAlg::Ed25519,
+            initial_device_ek: dev_ek.clone(),
+            initial_device_pop: sign_device_pop(&dev_sk, &gid, &dev_ek).unwrap(),
+            initial_device_is_host: true,
+            initial_device_wrap: wrap_gmk(&gmk, &dev_ek, &gid, 1, 1, &dev_sk.public_key()).unwrap(),
+            recovery_wrap: wrap_gmk(&gmk, &bundle.ek_recovery, &gid, 1, 1, &bundle.pk_recovery)
+                .unwrap(),
+            key_commit: compute_key_commit(&gid, 1, 1, &gmk),
+            directory: encrypt_directory(
+                &gmk,
+                &gid,
+                1,
+                1,
+                1,
+                &sk_owner.public_key(),
+                &DirectorySnapshot::default(),
+            )
+            .unwrap(),
+            min_sig_alg: SigAlg::Ed25519,
+            min_wrap_alg: WrapAlg::X25519MlKem768,
+            freshness_attestation: sign_genesis_freshness_attestation(
+                &bundle.sk_recovery,
+                gid,
+                now - 60,
+            )
+            .unwrap(),
+            owner_ek_hash: None,
+        })),
+    }
+    .sign(&sk_owner)
+    .unwrap();
+
+    let mut clean_state = AuthorityState::from_genesis(genesis.clone()).unwrap();
+    let bob_sk = Ed25519SecretKey::generate().unwrap();
+    let bob_kem = HybridKemKeyPair::generate().unwrap();
+    let bob_ek = bob_kem.public_key().unwrap();
+    let seq2_add = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: gid,
+        seq: 2,
+        prev_hash: clean_state.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::AddDevice(Box::new(AddDeviceOp {
+            device_pubkey: bob_sk.public_key(),
+            device_key_alg: SigAlg::Ed25519,
+            device_ek: bob_ek.clone(),
+            device_pop: sign_device_pop(&bob_sk, &gid, &bob_ek).unwrap(),
+            is_host: false,
+            device_wrap: wrap_gmk(&gmk, &bob_ek, &gid, 1, 1, &bob_sk.public_key()).unwrap(),
+        })),
+    }
+    .sign(&sk_owner)
+    .unwrap();
+    let seq2_conflict = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: gid,
+        seq: 2,
+        prev_hash: clean_state.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::SetDeviceHost(SetDeviceHostOp {
+            device_pubkey: dev_sk.public_key(),
+            is_host: false,
+        }),
+    }
+    .sign(&sk_owner)
+    .unwrap();
+    clean_state.apply_entry(seq2_add.clone(), None).unwrap();
+
+    store
+        .upsert_pen(PenClientRecord::new_active(
+            gid,
+            clean_state.genesis_hash(),
+            "freezepen".to_owned(),
+            "pens.example".to_owned(),
+            dev_sk.public_key(),
+            sk_owner.public_key(),
+            bundle.pk_recovery,
+            1,
+            1,
+            1,
+            clean_state.head_seq(),
+            clean_state.head_hash(),
+            Url::parse("https://registry.example").unwrap(),
+            vec![],
+            None,
+        ))
+        .unwrap();
+    store.save_pen_authority_log(&clean_state).unwrap();
+
+    // Ingesting active-epoch conflicting seq 2 freezes and persists the cryptographic proof.
+    let frozen_state = store
+        .verify_and_ingest_entries(&gid, vec![(seq2_conflict, None)])
+        .expect("conflicting seq 2 freezes local log");
+    assert!(frozen_state.is_frozen());
+    assert_eq!(frozen_state.equiv_seq(), Some(2));
+
+    // A concurrent writer syncing clean entries [1, 2] within the same owner_epoch MUST fail
+    // closed and NEVER erase the persisted equivocation freeze proof.
+    assert!(
+        store
+            .verify_and_sync_entries(&gid, vec![(genesis, None), (seq2_add, None)])
+            .is_err(),
+        "verify_and_sync_entries must refuse overwriting frozen log within same owner_epoch"
+    );
+    assert!(
+        store.save_pen_authority_log(&clean_state).is_err(),
+        "save_pen_authority_log must refuse overwriting frozen log within same owner_epoch"
+    );
+
+    let mut reopened = ClientStore::open(dir.clone()).unwrap();
+    let reloaded = reopened
+        .load_pen_authority_log(&gid)
+        .unwrap()
+        .expect("persisted log");
+    assert!(reloaded.is_frozen());
+    assert_eq!(reloaded.equiv_seq(), Some(2));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

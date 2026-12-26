@@ -7,9 +7,13 @@
 //!   periodic reconciliation loop
 //! - Live `NativeHostSnapshot` (`0600` Unix socket) and `AdminDashboardSnapshot` publishing.
 
+mod api_pobox;
+mod api_server;
 mod autorenew;
-mod game_ipc;
+mod developer_api_config;
+mod events;
 mod hosting;
+mod ipc;
 mod lock_log;
 mod pending;
 mod reconcile;
@@ -31,17 +35,35 @@ use std::time::Duration;
 
 use hogman_dag::{Ed25519PublicKey, GroupId};
 
+pub use api_server::{
+    API_HEADER_READ_TIMEOUT, API_POST_RATE_LIMIT_PER_MIN, API_READ_RATE_LIMIT_PER_MIN,
+    API_SOCKET_DIR_NAME, API_SOCKET_FILE_NAME, ApiServerLimits, MAX_API_CONCURRENT_CONNS,
+    MAX_API_EVENT_STREAMS, MAX_API_POST_MESSAGE_BODY_BYTES, MAX_API_POST_SHOUT_BODY_BYTES,
+    default_api_socket_dir, default_api_socket_path, verify_api_peer_uid,
+};
 pub use autorenew::{
     AUTO_RENEW_THRESHOLD_SECS, AUTO_RENEW_TTL_DAYS, AutoRenewPassReport,
     EXPIRING_GRANT_WARN_THRESHOLD_SECS, ExpiringCertGrantInfo, collect_expiring_cert_grants,
     run_autorenew_pass_for_pen,
 };
+pub use developer_api_config::{
+    DEVELOPER_API_CONFIG_FILENAME, DeveloperApiConfig, MAX_ALLOWED_PENS,
+    MAX_DEVELOPER_API_CONFIG_BYTES, developer_api_config_path, load_developer_api_config,
+};
+pub use events::{DAEMON_EVENT_BUS_CAPACITY, DaemonEvent, DaemonEventBus, format_directory_etag};
 #[cfg(unix)]
-pub use game_ipc::{DaemonGameIpcSession, connect_game_via_daemon_ipc};
-pub use game_ipc::{
-    GAME_SOCKET_FILE_NAME, GameConnectIpcNotice, GameConnectIpcRequest, GameConnectIpcResponse,
-    GameProtocolIpc, MAX_CONCURRENT_DAEMON_GAME_TUNNELS, MAX_GAME_IPC_DIRECT_ADDRS,
-    MAX_GAME_IPC_REQUEST_BYTES, default_game_socket_path,
+pub use ipc::{
+    DaemonEventsIpcStream, DaemonGameIpcSession, DaemonStreamBindSession,
+    DaemonStreamListenSession, DaemonStreamStdioSession, connect_game_via_daemon_ipc,
+    connect_stream_dial_bind_via_daemon_ipc, connect_stream_dial_stdio_via_daemon_ipc,
+    connect_stream_listen_via_daemon_ipc, subscribe_events_via_daemon_ipc,
+};
+pub use ipc::{
+    DaemonIpcNotice, DaemonIpcRequest, DaemonIpcResponse, GameProtocolIpc, IPC_SOCKET_FILE_NAME,
+    MAX_CONCURRENT_DAEMON_EVENT_SUBSCRIBERS, MAX_CONCURRENT_DAEMON_GAME_TUNNELS,
+    MAX_CONCURRENT_DAEMON_STREAM_DIALS, MAX_CONCURRENT_DAEMON_STREAM_LISTENERS,
+    MAX_GAME_IPC_DIRECT_ADDRS, MAX_IPC_REQUEST_BYTES, MAX_STREAM_LISTEN_ALLOWED_PEERS,
+    default_ipc_socket_path,
 };
 pub use hosting::DEFAULT_SHARES_WATCH_INTERVAL;
 pub use lock_log::{
@@ -61,6 +83,7 @@ pub use snapshots::{
     build_native_host_snapshot,
 };
 pub use sync_loop::{MAX_SSE_FRAME_BYTES, SseEvent, SseLineParser};
+pub(crate) use sync_loop::start_standalone_pobox_sync;
 
 /// Default background reconciliation interval for each active pen (30 seconds).
 pub const DEFAULT_DAEMON_SYNC_INTERVAL: Duration = Duration::from_secs(30);
@@ -78,8 +101,11 @@ pub struct DaemonConfig {
     pub state_dir: PathBuf,
     /// Optional local `0600` Unix socket path for `UnixDaemonSnapshotServer`.
     pub socket_path: Option<PathBuf>,
-    /// Optional local `0600` Unix socket path for `hogman game connect` daemon coordination.
-    pub game_socket_path: Option<PathBuf>,
+    /// Optional local `0600` Unix socket path for host-only CLI ↔ daemon IPC (`ipc.sock`).
+    pub ipc_socket_path: Option<PathBuf>,
+    /// Optional override path for the opt-in `<state_dir>/api/api.sock` developer API socket
+    /// (defaults to `<state_dir>/api/api.sock` when `<state_dir>/developer_api.json` has `enabled: true`).
+    pub api_socket_path: Option<PathBuf>,
     /// Periodic reconciliation interval per active pen (default `30 s`).
     pub sync_interval: Duration,
     /// Initial SSE reconnect backoff (default `1 s`).
@@ -106,7 +132,8 @@ impl DaemonConfig {
         Self {
             state_dir,
             socket_path: None,
-            game_socket_path: None,
+            ipc_socket_path: None,
+            api_socket_path: None,
             sync_interval: DEFAULT_DAEMON_SYNC_INTERVAL,
             sse_initial_backoff: DEFAULT_SSE_INITIAL_BACKOFF,
             sse_max_backoff: DEFAULT_SSE_MAX_BACKOFF,

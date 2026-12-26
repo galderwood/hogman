@@ -602,9 +602,9 @@ fn cli_defaults_pen_apex_to_production_p_hogpen_network() {
     ])
     .expect("parse init");
     match init.command {
-        Commands::Init { apex, name, .. } => {
-            assert_eq!(apex, None);
-            assert_eq!(name.as_deref(), Some("My Farm"));
+        Commands::Init(args) => {
+            assert_eq!(args.apex, None);
+            assert_eq!(args.name.as_deref(), Some("My Farm"));
         }
         other => panic!("unexpected command: {other:?}"),
     }
@@ -613,9 +613,9 @@ fn cli_defaults_pen_apex_to_production_p_hogpen_network() {
         Cli::try_parse_from(["hogman", "init", "--pen", "homelab", "--handle", "alice"])
             .expect("parse init without --name");
     match init_default_name.command {
-        Commands::Init { pen, name, .. } => {
-            assert_eq!(pen.as_deref(), Some("homelab"));
-            assert_eq!(name, None);
+        Commands::Init(args) => {
+            assert_eq!(args.pen.as_deref(), Some("homelab"));
+            assert_eq!(args.name, None);
         }
         other => panic!("unexpected command: {other:?}"),
     }
@@ -2364,10 +2364,12 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
             })
             .map(|a| a.get_id().as_str().to_owned())
             .collect();
-        let max_flags = if matches!(path, "hogman init" | "hogman knock") {
-            4
-        } else {
-            3
+        let max_flags = match path {
+            "hogman msg" => 6,
+            "hogman inbox" => 6,
+            "hogman knock" => 5,
+            "hogman init" | "hogman share" => 4,
+            _ => 3,
         };
         assert!(
             visible_opts.len() <= max_flags,
@@ -2480,9 +2482,9 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
         .unwrap()
         .command
     {
-        Commands::Recover { dry_run, yes, .. } => {
-            assert!(dry_run);
-            assert!(!yes);
+        Commands::Recover(args) => {
+            assert!(args.dry_run);
+            assert!(!args.yes);
         }
         other => panic!("unexpected: {other:?}"),
     }
@@ -2490,9 +2492,9 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
         .unwrap()
         .command
     {
-        Commands::Recover { dry_run, yes, .. } => {
-            assert!(!dry_run);
-            assert!(yes);
+        Commands::Recover(args) => {
+            assert!(!args.dry_run);
+            assert!(args.yes);
         }
         other => panic!("unexpected: {other:?}"),
     }
@@ -3326,12 +3328,15 @@ fn status_render_aligns_rows_dims_metadata_formats_delete_time_and_wraps_notices
             head_seq: 7,
             owner_epoch: 1,
             gmk_epoch: 2,
+            dir_seq: 3,
+            directory_etag: "1:2:3".to_owned(),
             members: vec![
                 MemberStatusView {
                     handle: "alice".to_owned(),
                     devices: vec![DeviceStatusView {
                         device_name: "laptop".to_owned(),
                         fingerprint: "AAAA-BBBB".to_owned(),
+                        peer_id: "aa".repeat(32),
                         role: "personal",
                         is_this_device: true,
                         share_count: None,
@@ -3343,6 +3348,7 @@ fn status_render_aligns_rows_dims_metadata_formats_delete_time_and_wraps_notices
                         DeviceStatusView {
                             device_name: "home-server".to_owned(),
                             fingerprint: "CCCC-DDDD".to_owned(),
+                            peer_id: "cc".repeat(32),
                             role: "SERVER",
                             is_this_device: false,
                             share_count: Some(1),
@@ -3350,6 +3356,7 @@ fn status_render_aligns_rows_dims_metadata_formats_delete_time_and_wraps_notices
                         DeviceStatusView {
                             device_name: "nas".to_owned(),
                             fingerprint: "EEEE-FFFF".to_owned(),
+                            peer_id: "ee".repeat(32),
                             role: "SERVER",
                             is_this_device: false,
                             share_count: Some(3),
@@ -3421,7 +3428,10 @@ fn inbox_display_groups_sections_uses_human_dates_and_hides_dm_msg_id() {
             msg_id_hex: ar_id.clone(),
             sent_at_unix: 1_750_000_010,
             received_at_unix: 1_750_000_011,
+            expires_at_unix: 1_750_604_811,
             byte_len: 512,
+            app: None,
+            content_type: None,
         }],
         None,
     );
@@ -3524,6 +3534,8 @@ fn status_and_share_list_surface_orphaned_share_slugs_with_assign_hint() {
             head_seq: 4,
             owner_epoch: 1,
             gmk_epoch: 2,
+            dir_seq: 1,
+            directory_etag: "1:2:1".to_owned(),
             members: Vec::new(),
             pending_notices: Vec::new(),
             orphaned_share_slugs: vec!["plex".to_owned(), "wiki".to_owned()],
@@ -3559,4 +3571,320 @@ fn status_and_share_list_surface_orphaned_share_slugs_with_assign_hint() {
         line.contains("hogman share assign plex --device <host> --pen myfarm"),
         "line={line}"
     );
+}
+
+#[test]
+fn step2a_knock_no_wait_visible_and_proxy_url_and_share_identity_headers_cli() {
+    use clap::CommandFactory;
+
+    let mut root = Cli::command();
+
+    // 1. `hogman knock --no-wait` is visible in `hogman knock --help`.
+    let knock_help = root
+        .find_subcommand_mut("knock")
+        .unwrap()
+        .render_help()
+        .to_string();
+    assert!(
+        knock_help.contains("--no-wait"),
+        "knock --help must expose --no-wait:\n{knock_help}"
+    );
+
+    // 2. `hogman proxy-url` parses default, `--pen`, `--all --json`, and rejects `--pen` + `--all`.
+    match Cli::try_parse_from(["hogman", "proxy-url"])
+        .unwrap()
+        .command
+    {
+        Commands::ProxyUrl { pen, all } => {
+            assert_eq!(pen, None);
+            assert!(!all);
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+    let parsed_all = Cli::try_parse_from(["hogman", "proxy-url", "--all", "--json"]).unwrap();
+    assert!(parsed_all.json);
+    match parsed_all.command {
+        Commands::ProxyUrl { pen, all } => {
+            assert_eq!(pen, None);
+            assert!(all);
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+    assert!(Cli::try_parse_from(["hogman", "proxy-url", "--pen", "farm", "--all"]).is_err());
+
+    // 3. `hogman share --allow-lan-identity-headers` without `--identity-headers` fails clap parse.
+    assert!(
+        Cli::try_parse_from([
+            "hogman",
+            "share",
+            "app",
+            "http://192.168.1.10:8000",
+            "--allow-lan-identity-headers",
+        ])
+        .is_err(),
+        "--allow-lan-identity-headers without --identity-headers must fail closed"
+    );
+
+    // 4. `infer_publish_target_with_identity_headers` enforces fail-closed rules for Folder, Game,
+    //    LAN without flag, and succeeds on 127.0.0.1 / localhost / [::1] / LAN with flag.
+    assert!(
+        super::share::infer_publish_target_with_identity_headers(
+            "/srv/files",
+            None,
+            None,
+            false,
+            false,
+            true,
+            false,
+        )
+        .is_err(),
+        "Folder share with --identity-headers must fail closed"
+    );
+    assert!(
+        super::share::infer_publish_target_with_identity_headers(
+            "127.0.0.1:25565",
+            Some(CliGameProto::Udp),
+            None,
+            false,
+            false,
+            true,
+            false,
+        )
+        .is_err(),
+        "Game share with --identity-headers must fail closed"
+    );
+    assert!(
+        super::share::infer_publish_target_with_identity_headers(
+            "http://127.0.0.1:8000",
+            None,
+            None,
+            false,
+            false,
+            false,
+            true,
+        )
+        .is_err(),
+        "--allow-lan-identity-headers without --identity-headers must fail closed"
+    );
+    for lan_target in [
+        "http://192.168.1.50:8000",
+        "https://10.0.0.5:8443",
+        "192.168.1.50:8000",
+    ] {
+        assert!(
+            super::share::infer_publish_target_with_identity_headers(
+                lan_target, None, None, false, false, true, false,
+            )
+            .is_err(),
+            "LAN target {lan_target} with --identity-headers and no --allow-lan-identity-headers must fail closed"
+        );
+        match super::share::infer_publish_target_with_identity_headers(
+            lan_target, None, None, false, false, true, true,
+        )
+        .unwrap()
+        {
+            crate::ops::PublishShareTarget::Web {
+                identity_headers,
+                allow_lan_identity_headers,
+                ..
+            } => {
+                assert!(identity_headers);
+                assert!(allow_lan_identity_headers);
+            }
+            other => panic!("expected Web target, got {other:?}"),
+        }
+    }
+    for loopback_target in [
+        "http://127.0.0.1:8000",
+        "http://localhost:8000",
+        "http://[::1]:8000",
+        "127.0.0.1:8000",
+        "localhost:3000",
+    ] {
+        match super::share::infer_publish_target_with_identity_headers(
+            loopback_target,
+            None,
+            None,
+            false,
+            false,
+            true,
+            false,
+        )
+        .unwrap()
+        {
+            crate::ops::PublishShareTarget::Web {
+                identity_headers,
+                allow_lan_identity_headers,
+                ..
+            } => {
+                assert!(identity_headers);
+                assert!(!allow_lan_identity_headers);
+            }
+            other => panic!("expected Web target, got {other:?}"),
+        }
+    }
+
+    // 5. UDS (`unix://` URL and `UpstreamTarget::UnixSocket`) succeeds with --identity-headers
+    //    without requiring --allow-lan-identity-headers!
+    let unix_url = url::Url::parse("unix:///run/hogman-app/app.sock").unwrap();
+    crate::ops::validate_identity_headers_for_web_url(&unix_url, true, false).unwrap();
+    let uds_target = hogman_hostd::config::UpstreamTarget::UnixSocket {
+        path: std::path::PathBuf::from("/run/hogman-app/app.sock"),
+        upstream_host: None,
+        access_mode: Default::default(),
+        peer_cred_policy: Default::default(),
+    };
+    crate::ops::validate_identity_headers_for_upstream(&uds_target, true, false).unwrap();
+    let folder_target = hogman_hostd::config::UpstreamTarget::StaticFolder {
+        root_dir: std::path::PathBuf::from("/srv/files"),
+        allow_directory_listing: true,
+        download_only: false,
+        trusted_site: false,
+    };
+    assert!(
+        crate::ops::validate_identity_headers_for_upstream(&folder_target, true, false).is_err()
+    );
+    let game_target = hogman_hostd::config::UpstreamTarget::Game {
+        protocol: hogman_hostd::config::GameProtocol::Udp,
+        target: "127.0.0.1:25565".parse().unwrap(),
+    };
+    assert!(crate::ops::validate_identity_headers_for_upstream(&game_target, true, false).is_err());
+}
+
+#[tokio::test]
+async fn step2a_publish_host_share_persists_identity_headers_and_rejects_lan_without_flag() {
+    use crate::ops::{
+        PublishHostShareRequest, PublishShareTarget, load_local_shares_file_optional,
+        parse_pen_target, publish_host_share,
+    };
+    use crate::state::{ClientStore, LocalFileKeychain};
+
+    let mut rnd = [0u8; 8];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let state_dir = std::env::temp_dir().join(format!("hm-share-idhdr-{}", hex::encode(rnd)));
+
+    // Initialize an offline host pen (founding device defaults to is_host=true).
+    run_cli(
+        Cli::try_parse_from([
+            "hogman",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "init",
+            "--offline",
+            "--pen",
+            "idpen",
+            "--handle",
+            "alice",
+            "--device-name",
+            "alice-host",
+            "--no-service",
+            "--no-browser-setup",
+        ])
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let mut store = ClientStore::open(state_dir.clone()).unwrap();
+    let keychain = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
+
+    // 1. LAN target with identity_headers=true and allow_lan_identity_headers=false MUST fail closed!
+    let lan_err = publish_host_share(
+        &mut store,
+        &keychain,
+        PublishHostShareRequest {
+            pen_target: parse_pen_target("idpen").unwrap(),
+            slug: "lanfail".to_owned(),
+            target: PublishShareTarget::Web {
+                url: "http://192.168.1.50:8000".to_owned(),
+                upstream_host: None,
+                upstream_ca_pem: None,
+                upstream_cert_sha256: None,
+                upstream_server_name: None,
+                identity_headers: true,
+                allow_lan_identity_headers: false,
+            },
+            display_name: None,
+            shares_file_override: None,
+            pid_file_override: None,
+            forbidden_self_ports: Vec::new(),
+            offline: true,
+            allow_insecure_http: true,
+        },
+    )
+    .await
+    .expect_err("LAN share with --identity-headers without --allow-lan-identity-headers must fail");
+    assert!(lan_err.to_string().contains("--allow-lan-identity-headers"));
+
+    // 2. Loopback target with identity_headers=true persists IdentityHeaderConfig { enabled: true }!
+    let loop_out = publish_host_share(
+        &mut store,
+        &keychain,
+        PublishHostShareRequest {
+            pen_target: parse_pen_target("idpen").unwrap(),
+            slug: "hello".to_owned(),
+            target: PublishShareTarget::Web {
+                url: "http://127.0.0.1:8000".to_owned(),
+                upstream_host: None,
+                upstream_ca_pem: None,
+                upstream_cert_sha256: None,
+                upstream_server_name: None,
+                identity_headers: true,
+                allow_lan_identity_headers: false,
+            },
+            display_name: None,
+            shares_file_override: None,
+            pid_file_override: None,
+            forbidden_self_ports: Vec::new(),
+            offline: true,
+            allow_insecure_http: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    // 3. LAN target with allow_lan_identity_headers=true ALSO succeeds and persists enabled=true!
+    let _lan_ok = publish_host_share(
+        &mut store,
+        &keychain,
+        PublishHostShareRequest {
+            pen_target: parse_pen_target("idpen").unwrap(),
+            slug: "lanok".to_owned(),
+            target: PublishShareTarget::Web {
+                url: "http://192.168.1.50:8000".to_owned(),
+                upstream_host: None,
+                upstream_ca_pem: None,
+                upstream_cert_sha256: None,
+                upstream_server_name: None,
+                identity_headers: true,
+                allow_lan_identity_headers: true,
+            },
+            display_name: None,
+            shares_file_override: None,
+            pid_file_override: None,
+            forbidden_self_ports: Vec::new(),
+            offline: true,
+            allow_insecure_http: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    let shares_file = load_local_shares_file_optional(&loop_out.shares_file)
+        .unwrap()
+        .expect("shares.json must exist");
+    let hello_spec = shares_file
+        .shares
+        .iter()
+        .find(|s| s.slug == "hello")
+        .expect("hello share must exist");
+    assert!(hello_spec.identity_headers.enabled);
+    let lan_spec = shares_file
+        .shares
+        .iter()
+        .find(|s| s.slug == "lanok")
+        .expect("lanok share must exist");
+    assert!(lan_spec.identity_headers.enabled);
+
+    let _ = std::fs::remove_dir_all(&state_dir);
 }

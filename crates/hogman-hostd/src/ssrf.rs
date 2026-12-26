@@ -31,6 +31,20 @@ pub const DEFAULT_UPSTREAM_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Maximum symlink hops followed when checking Unix socket targets against forbidden prefixes.
 const MAX_UNIX_PREFIX_SYMLINK_HOPS: usize = 16;
 
+/// Built-in privileged/system Unix domain socket prefixes unconditionally forbidden
+/// as upstream targets (expanded across symlinks alongside dynamic `/run/user/<uid>/...`
+/// and `$SSH_AUTH_SOCK` checks).
+pub const FORBIDDEN_SYSTEM_UNIX_PREFIXES: &[&str] = &[
+    "/var/run/docker.sock",
+    "/run/docker.sock",
+    "/run/containerd",
+    "/var/run/containerd",
+    "/run/podman",
+    "/run/systemd",
+    "/var/run/dbus",
+    "/run/dbus",
+];
+
 /// Live dial-time SSRF and local-pivot guard shared between embedded/standalone hosting
 /// components and live daemon listeners.
 ///
@@ -129,13 +143,29 @@ impl DialGuard {
         }
     }
 
-    /// Rejects any `UpstreamTarget::UnixSocket` path that equals or falls inside any
-    /// configured `forbidden_unix_prefixes` (checked lexically, canonically, and across
-    /// existing or dangling parent/leaf symlinks).
+    /// Rejects any `UpstreamTarget::UnixSocket` or `StreamTarget::UnixSocket` path that
+    /// equals or falls inside:
+    /// - built-in [`FORBIDDEN_SYSTEM_UNIX_PREFIXES`] (Docker, containerd, Podman, systemd, D-Bus)
+    /// - dynamic per-user system sockets (`/run/user/<digits>/{systemd,bus,gnupg}`)
+    /// - `$SSH_AUTH_SOCK` (when set and non-empty in the process environment)
+    /// - any caller-configured `forbidden_unix_prefixes` (e.g. daemon `<state_dir>`)
+    ///
+    /// Every check runs across lexical, canonical, and symlink-expanded candidates so
+    /// symlink tricks cannot bypass any prefix.
     pub fn check_unix_socket_path(&self, path: &Path) -> Result<()> {
-        if self.forbidden_unix_prefixes.is_empty() {
-            return Ok(());
-        }
+        let ssh_auth_sock = std::env::var_os("SSH_AUTH_SOCK")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        self.check_unix_socket_path_with_ssh_auth_sock(path, ssh_auth_sock.as_deref())
+    }
+
+    /// Evaluates [`Self::check_unix_socket_path`] with an explicit optional `ssh_auth_sock`
+    /// override (enables deterministic unit tests without mutating process environment).
+    pub(crate) fn check_unix_socket_path_with_ssh_auth_sock(
+        &self,
+        path: &Path,
+        ssh_auth_sock: Option<&Path>,
+    ) -> Result<()> {
         if path.as_os_str().is_empty() {
             return Err(HostdError::Ssrf(
                 "Unix socket upstream path must not be empty".to_owned(),
@@ -143,6 +173,51 @@ impl DialGuard {
         }
 
         let path_candidates = expand_path_candidates(path)?;
+
+        // 1. Unconditional built-in privileged system Unix socket prefixes.
+        for raw_prefix in FORBIDDEN_SYSTEM_UNIX_PREFIXES {
+            let prefix = Path::new(raw_prefix);
+            let prefix_candidates = expand_prefix_candidates_best_effort(prefix);
+            for cand in &path_candidates {
+                for pfx in &prefix_candidates {
+                    if !pfx.as_os_str().is_empty() && cand.starts_with(pfx) {
+                        return Err(HostdError::Ssrf(format!(
+                            "Unix socket upstream path '{}' matches forbidden system socket prefix '{raw_prefix}'",
+                            path.display()
+                        )));
+                    }
+                }
+            }
+        }
+
+        // 2. Dynamic per-user system sockets: /run/user/<digits>/{systemd,bus,gnupg}.
+        for cand in &path_candidates {
+            if is_forbidden_run_user_socket_path(cand) {
+                return Err(HostdError::Ssrf(format!(
+                    "Unix socket upstream path '{}' matches forbidden per-user system socket directory",
+                    path.display()
+                )));
+            }
+        }
+
+        // 3. Active SSH agent socket ($SSH_AUTH_SOCK), when set and non-empty.
+        if let Some(ssh_sock) = ssh_auth_sock
+            && !ssh_sock.as_os_str().is_empty()
+        {
+            let ssh_candidates = expand_prefix_candidates_best_effort(ssh_sock);
+            for cand in &path_candidates {
+                for pfx in &ssh_candidates {
+                    if !pfx.as_os_str().is_empty() && cand.starts_with(pfx) {
+                        return Err(HostdError::Ssrf(format!(
+                            "Unix socket upstream path '{}' matches forbidden SSH_AUTH_SOCK",
+                            path.display()
+                        )));
+                    }
+                }
+            }
+        }
+
+        // 4. Caller-configured forbidden Unix socket prefixes (e.g. daemon <state_dir>).
         for prefix in self.forbidden_unix_prefixes.iter() {
             if prefix.as_os_str().is_empty() {
                 continue;
@@ -396,6 +471,57 @@ fn expand_path_candidates(raw: &Path) -> Result<Vec<PathBuf>> {
         push_unique(&mut out, canon);
     }
     Ok(out)
+}
+
+/// Expands a built-in system prefix or `$SSH_AUTH_SOCK` path across symlinks, falling back
+/// to lexical normalization if an unreadable system path denies `lstat` so unrelated valid
+/// sockets are never falsely blocked.
+fn expand_prefix_candidates_best_effort(prefix: &Path) -> Vec<PathBuf> {
+    match expand_path_candidates(prefix) {
+        Ok(cands) if !cands.is_empty() => cands,
+        _ => {
+            let norm = lexical_normalize_path(prefix);
+            if norm.as_os_str().is_empty() {
+                Vec::new()
+            } else {
+                vec![norm]
+            }
+        }
+    }
+}
+
+/// Returns `true` iff `cand` falls at or under `/run/user/<digits>/{systemd,bus,gnupg}`
+/// (including `/var/run/user/...` and `/private/var/run/user/...` OS compatibility paths).
+fn is_forbidden_run_user_socket_path(cand: &Path) -> bool {
+    if !cand.has_root() {
+        return false;
+    }
+    let segs: Vec<&str> = cand
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect();
+    let rest = if segs.len() >= 4 && segs[0] == "run" && segs[1] == "user" {
+        &segs[2..]
+    } else if segs.len() >= 5 && segs[0] == "var" && segs[1] == "run" && segs[2] == "user" {
+        &segs[3..]
+    } else if segs.len() >= 6
+        && segs[0] == "private"
+        && segs[1] == "var"
+        && segs[2] == "run"
+        && segs[3] == "user"
+    {
+        &segs[4..]
+    } else {
+        return false;
+    };
+    let uid_seg = rest[0];
+    let sub_seg = rest[1];
+    !uid_seg.is_empty()
+        && uid_seg.bytes().all(|b| b.is_ascii_digit())
+        && matches!(sub_seg, "systemd" | "bus" | "gnupg")
 }
 
 /// Scope of an authenticated share request used when injecting identity headers.
@@ -1023,6 +1149,113 @@ mod tests {
             std::os::unix::fs::symlink(&cyc_a, &cyc_b).unwrap();
             assert!(matches!(
                 canon_guard.check_unix_socket_path(&cyc_a),
+                Err(HostdError::Ssrf(_))
+            ));
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dial_guard_unconditionally_blocks_system_unix_sockets_symlinks_and_ssh_auth_sock() {
+        // Empty DialGuard (zero caller-configured prefixes) must STILL block all system prefixes!
+        let guard = DialGuard::new();
+
+        for blocked in [
+            "/var/run/docker.sock",
+            "/run/docker.sock",
+            "/run/containerd",
+            "/run/containerd/containerd.sock",
+            "/var/run/containerd/containerd.sock",
+            "/run/podman/podman.sock",
+            "/run/systemd/private",
+            "/var/run/dbus/system_bus_socket",
+            "/run/dbus/system_bus_socket",
+            "/run/user/1000/systemd",
+            "/run/user/1000/systemd/private",
+            "/run/user/1000/bus",
+            "/run/user/1000/gnupg",
+            "/run/user/1000/gnupg/S.gpg-agent",
+            "/var/run/user/501/bus",
+            "/run/user/0/gnupg/S.gpg-agent.extra",
+            "/tmp/../var/run/docker.sock",
+            "/tmp/../run/user/1000/gnupg/S.gpg-agent",
+        ] {
+            assert!(
+                matches!(
+                    guard.check_unix_socket_path_with_ssh_auth_sock(Path::new(blocked), None),
+                    Err(HostdError::Ssrf(_))
+                ),
+                "system Unix socket path {blocked:?} MUST be blocked"
+            );
+        }
+
+        // Unrelated user app sockets in /run/user/<uid>/ remain allowed (not systemd/bus/gnupg).
+        for allowed in [
+            "/run/user/1000/hogman-ollama.sock",
+            "/run/user/1000/myapp/app.sock",
+            "/run/user/1000/systemd-custom.sock",
+            "/run/user/1000/bus-custom.sock",
+            "/run/user/notdigits/bus",
+        ] {
+            assert!(
+                guard
+                    .check_unix_socket_path_with_ssh_auth_sock(Path::new(allowed), None)
+                    .is_ok(),
+                "non-system user socket path {allowed:?} should be allowed"
+            );
+        }
+
+        // SSH_AUTH_SOCK blocking (exact path + symlink escape).
+        let base = std::env::temp_dir().join(format!(
+            "hogman-dialguard-sys-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let app_dir = base.join("app");
+        let agent_dir = base.join("ssh-agent");
+        std::fs::create_dir_all(&app_dir).unwrap();
+        std::fs::create_dir_all(&agent_dir).unwrap();
+        let ssh_sock = agent_dir.join("agent.sock");
+
+        assert!(matches!(
+            guard.check_unix_socket_path_with_ssh_auth_sock(&ssh_sock, Some(&ssh_sock)),
+            Err(HostdError::Ssrf(_))
+        ));
+        assert!(
+            guard
+                .check_unix_socket_path_with_ssh_auth_sock(
+                    &app_dir.join("ok.sock"),
+                    Some(&ssh_sock)
+                )
+                .is_ok()
+        );
+
+        #[cfg(unix)]
+        {
+            // Symlink escaping into /var/run/docker.sock
+            let docker_link = app_dir.join("not-docker.sock");
+            std::os::unix::fs::symlink("/var/run/docker.sock", &docker_link).unwrap();
+            assert!(matches!(
+                guard.check_unix_socket_path_with_ssh_auth_sock(&docker_link, None),
+                Err(HostdError::Ssrf(_))
+            ));
+
+            // Symlink escaping into /run/user/1000/gnupg/S.gpg-agent
+            let gpg_link = app_dir.join("not-gpg.sock");
+            std::os::unix::fs::symlink("/run/user/1000/gnupg/S.gpg-agent", &gpg_link).unwrap();
+            assert!(matches!(
+                guard.check_unix_socket_path_with_ssh_auth_sock(&gpg_link, None),
+                Err(HostdError::Ssrf(_))
+            ));
+
+            // Symlink escaping into $SSH_AUTH_SOCK
+            let ssh_link = app_dir.join("not-ssh.sock");
+            std::os::unix::fs::symlink(&ssh_sock, &ssh_link).unwrap();
+            assert!(matches!(
+                guard.check_unix_socket_path_with_ssh_auth_sock(&ssh_link, Some(&ssh_sock)),
                 Err(HostdError::Ssrf(_))
             ));
         }

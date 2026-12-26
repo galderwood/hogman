@@ -6,6 +6,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [0.2.10] - 2026-12-26
+
+### Added
+- `net/hostd/cli`: added direct-first generic bidirectional P2P stream tunnels (`ALPN_STREAM = hogman-stream/1`) with `hogman listen` and `hogman dial` (raw stdio pipe, hardened loopback TCP forwarder with unconditional HTTP/h2c prefix guard and explicit `--http` `Host`/`Origin`/`Sec-Fetch-Site` validation, and hardened `0600` Unix domain socket forwarder).
+- `cli/daemon`: replaced `<state_dir>/game.sock` with the unified host-only tagged IPC socket `<state_dir>/ipc.sock` featuring partitioned per-op concurrency pools (`game_connect`, `stream_listen`, `stream_dial`), automatic embedded `HostdServer` start/stop on zero-share hosts for live `ALPN_STREAM` listeners, and a built-in `DialGuard` blocklist for sensitive system Unix sockets (`docker.sock`, `containerd`, `podman`, `systemd`, `dbus`, `gnupg`, `$SSH_AUTH_SOCK`).
+- `cli/status`: exposed each active device's 64-hex `peer_id` in `hogman status --json` while keeping the human-readable `hogman status` table unchanged.
+- `cli/daemon`: added opt-in local HTTP/JSON/SSE daemon socket `<state_dir>/api/api.sock` configured via isolated fail-closed `<state_dir>/developer_api.json` (`0700` dir + atomic `0600` socket rename for `:ro` container bind-mounts, `SO_PEERCRED` owner-UID auth permitting Linux cross-PID-namespace `pid == 0`, compile-time `sk_owner` exclusion, shared pen allowlist/active-state middleware, `409 Conflict` on duplicate slugs, `D-56` bounds/timeouts/rate limits, and v1 discovery, events, messages, shouts, and sender-scoped delete endpoints).
+- `cli/daemon`: added bounded in-memory metadata event bus (`DaemonEventBus`, capacity 64, slow-reader lag disconnect), always-on host-only `events` subscription op on `<state_dir>/ipc.sock`, and offline-tolerant PO Box sync draining direct mail and shouts automatically on pen startup, every SSE `/watch` (re)connect, and periodic reconcile ticks.
+- `cli`: added `hogman proxy-url [--pen <slug>] [--all] [--json]`, fail-closed `hogman share --identity-headers` (`--allow-lan-identity-headers`), `dir_seq` and `directory_etag` in `hogman status --json`, `cert_ready` and `local_owned` in `hogman share list --json`, single-device `hogman msg --peer <peer> --app <namespace> [--content-type <mime>] [--stdin | --file <path> | '<payload>']` with canonical CBOR `AgentResult` envelope + iterative `<= 32` JSON depth validation, daemon-only-by-default NDJSON `hogman inbox --watch --json` (`--app`, `--from-start`, `--since`, explicit `--standalone`), `hogman inbox --shouts --json`, `hogman inbox delete --sender <64-hex> <msg_id>` with replay tombstoning + 7-day TTL + 16 MiB cap + poison-pill isolation, and scripting DX fixes for `hogman knock --stdin`/`--no-wait` and `hogman approve` non-TTY EOF exit status.
+- `hogman vt100`: added isolated, non-executable `<state_dir>/vt100.json` preferences (`theme`, `default_panel`, `default_tab`, `refresh_secs`, `timezone`, `time_format`, `clipboard`, `bell_on_message`, `muted_pens`, `show_agent_results`) with redacted fail-safe fallback to defaults on invalid config.
+- `hogman vt100`: added non-blocking `O` open-in-browser shortcut on `[3] Shares` (gated on active pen, non-stale Web/Folder share, FQDN validation, and SSH guard) backed by cross-platform non-blocking `open_url_in_browser_nonblocking`.
+
+### Fixed
+- `cli/handoff`: restored blocking browser launcher status checks for `hogman init` `/cli` sign-up handoff on macOS (`open -- <url>`) and Windows (`rundll32 url.dll,FileProtocolHandler`) so non-zero launcher exits immediately fall back to manual code paste, while keeping Linux `xdg-open` and TUI `O` launches non-blocking.
+- `cli/stream`: hardened `hogman dial --http` against HTTP/1.1 request smuggling and keep-alive/pipelined second requests by rejecting ambiguous `Transfer-Encoding` + `Content-Length`, conflicting duplicate `Content-Length`, and unsupported `Transfer-Encoding` headers with `400 Bad Request` before dialing upstream, and unconditionally half-closing client→remote (`send.finish()`) immediately after forwarding the declared request body (`0` bytes, exact `Content-Length`, or bounded `Transfer-Encoding: chunked`).
+- `cli/daemon`: added a dedicated local `POST` sliding-window rate limit (`60 req/min`, configurable via `ApiServerLimits`) on `<state_dir>/api/api.sock` `/messages` and `/shouts` enforced before invoking `ApiPoboxSender`, returning `429 Too Many Requests` with `Retry-After` before burning registry PO Box budget.
+
 ## [0.2.9] - 2026-12-25
 
 ### Changed

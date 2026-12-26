@@ -33,8 +33,7 @@ use super::DaemonConfig;
 use super::api_pobox::{DaemonApiPoboxSender, DaemonApiProxyPorts};
 #[cfg(unix)]
 use super::api_server::{
-    API_READ_RATE_LIMIT_PER_MIN, ApiRateLimiter, ApiServerState, BoundApiSocket,
-    MAX_API_EVENT_STREAMS, UnixDeveloperApiServer,
+    ApiServerLimits, ApiServerState, BoundApiSocket, UnixDeveloperApiServer,
 };
 use super::api_server::{default_api_socket_dir, default_api_socket_path};
 use super::developer_api_config::load_developer_api_config;
@@ -504,28 +503,22 @@ impl DaemonRuntime {
                 .unwrap_or_else(|| default_api_socket_path(&runtime.inner.config.state_dir));
             match BoundApiSocket::bind(api_sock_path.clone()) {
                 Ok(bound) => {
-                    let api_state = Arc::new(ApiServerState {
-                        state_dir: runtime.inner.config.state_dir.clone(),
-                        store_lock: Arc::clone(&runtime.inner.store_lock),
-                        config: dev_api_cfg,
-                        event_bus: runtime.inner.event_bus.clone(),
-                        pobox_sender: Arc::new(DaemonApiPoboxSender::new(
+                    let api_state = Arc::new(ApiServerState::new(
+                        runtime.inner.config.state_dir.clone(),
+                        Arc::clone(&runtime.inner.store_lock),
+                        dev_api_cfg,
+                        runtime.inner.event_bus.clone(),
+                        Arc::new(DaemonApiPoboxSender::new(
                             runtime.inner.config.state_dir.clone(),
                             Arc::clone(&runtime.inner.store_lock),
                             runtime.inner.config.allow_insecure_http,
                         )),
-                        proxy_ports: Arc::new(DaemonApiProxyPorts::new(Arc::downgrade(
+                        Arc::new(DaemonApiProxyPorts::new(Arc::downgrade(
                             &runtime.inner,
                         ))),
-                        rate_limiter: Arc::new(ApiRateLimiter::new(
-                            API_READ_RATE_LIMIT_PER_MIN,
-                            Duration::from_secs(60),
-                        )),
-                        event_stream_semaphore: Arc::new(tokio::sync::Semaphore::new(
-                            MAX_API_EVENT_STREAMS,
-                        )),
-                        cancel: runtime.inner.cancel.child_token(),
-                    });
+                        ApiServerLimits::default(),
+                        runtime.inner.cancel.child_token(),
+                    ));
                     let srv = UnixDeveloperApiServer::start(bound, api_state);
                     *runtime.inner.api_server.lock().await = Some(srv);
                     info!(

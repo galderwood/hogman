@@ -389,16 +389,22 @@ fn verify_pen_active_and_load_state(
     Ok((rec, state))
 }
 
+pub(super) struct StreamListenArgs {
+    pub(super) pen: Option<String>,
+    pub(super) service: String,
+    pub(super) target: String,
+    pub(super) allow_peers: Vec<String>,
+    pub(super) allow_sensitive_port: bool,
+    pub(super) allow_relay: bool,
+    pub(super) http_identity: bool,
+    pub(super) allow_loopback_identity_headers: bool,
+    pub(super) max_body_bytes: u64,
+    pub(super) max_streams_per_peer: usize,
+    pub(super) max_concurrent_streams: usize,
+}
+
 #[cfg(unix)]
-pub(super) async fn run_listen(
-    ctx: &CliContext,
-    pen: Option<String>,
-    service: String,
-    target: String,
-    allow_peers: Vec<String>,
-    allow_sensitive_port: bool,
-    allow_relay: bool,
-) -> anyhow::Result<()> {
+pub(super) async fn run_listen(ctx: &CliContext, args: StreamListenArgs) -> anyhow::Result<()> {
     use std::collections::HashSet;
 
     use hogman_dag::derive_pen_transport_key;
@@ -410,7 +416,10 @@ pub(super) async fn run_listen(
     use hogman_hostd::http_proxy::ShareCertResolver;
     use hogman_hostd::sidecar::CaBundleConfig;
     use hogman_hostd::ssrf::UpstreamPolicy;
-    use hogman_hostd::stream_host::{StreamHostRegistry, StreamServiceSpec, StreamTarget};
+    use hogman_hostd::stream_host::{
+        MAX_STREAM_MAX_BODY_BYTES, MAX_STREAM_MAX_CONCURRENT, MAX_STREAM_MAX_PER_PEER,
+        StreamHostRegistry, StreamServiceSpec, StreamTarget,
+    };
     use hogman_hostd::{EmbeddedHostdOptions, HostdServer};
     use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
     use hogman_net::stream::validate_stream_service_slug;
@@ -424,10 +433,56 @@ pub(super) async fn run_listen(
     use crate::ops::parse_pen_target;
     use crate::state::{ClientStore, LocalFileKeychain, validate_control_plane_url};
 
+    let StreamListenArgs {
+        pen,
+        service,
+        target,
+        allow_peers,
+        allow_sensitive_port,
+        allow_relay,
+        http_identity,
+        allow_loopback_identity_headers,
+        max_body_bytes,
+        max_streams_per_peer,
+        max_concurrent_streams,
+    } = args;
+
     let service = validate_stream_service_slug(&service)?;
     let parsed_target = parse_stream_endpoint_arg(&target, false)?;
     if allow_peers.is_empty() {
         bail!("at least one --allow-peer <64-hex | @handle/device> is required (default-deny)");
+    }
+    if allow_loopback_identity_headers && !http_identity {
+        bail!("--allow-loopback-identity-headers requires --http-identity");
+    }
+    if max_body_bytes == 0 || max_body_bytes > MAX_STREAM_MAX_BODY_BYTES {
+        bail!(
+            "--max-body-bytes must be in 1..={MAX_STREAM_MAX_BODY_BYTES}, got {max_body_bytes}"
+        );
+    }
+    if max_streams_per_peer == 0 || max_streams_per_peer > MAX_STREAM_MAX_PER_PEER {
+        bail!(
+            "--max-streams-per-peer must be in 1..={MAX_STREAM_MAX_PER_PEER}, got {max_streams_per_peer}"
+        );
+    }
+    if max_concurrent_streams == 0 || max_concurrent_streams > MAX_STREAM_MAX_CONCURRENT {
+        bail!(
+            "--max-concurrent-streams must be in 1..={MAX_STREAM_MAX_CONCURRENT}, got {max_concurrent_streams}"
+        );
+    }
+    if max_streams_per_peer > max_concurrent_streams {
+        bail!(
+            "--max-streams-per-peer ({max_streams_per_peer}) must not exceed --max-concurrent-streams ({max_concurrent_streams})"
+        );
+    }
+    if http_identity
+        && matches!(parsed_target, StreamEndpointArg::Tcp(_))
+        && !allow_loopback_identity_headers
+    {
+        bail!(
+            "--http-identity over a loopback TCP target fails closed unless --allow-loopback-identity-headers is passed \
+             (same-host processes can connect directly to loopback and spoof identity headers; prefer a 0700 owner-only Unix socket target)"
+        );
     }
 
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
@@ -460,6 +515,12 @@ pub(super) async fn run_listen(
     for peer in &resolved_peers {
         eprintln!("  - {}", peer.display_label());
     }
+    if http_identity && matches!(parsed_target, StreamEndpointArg::Tcp(_)) {
+        eprintln!(
+            "WARNING: --http-identity with --allow-loopback-identity-headers is active on loopback TCP target {}; any same-host process connecting directly to loopback can spoof X-Hogman-* identity headers.",
+            sanitize_cli_display(&target)
+        );
+    }
     if allow_relay {
         eprintln!(
             "WARNING: RELAYED — --allow-relay is enabled; stream traffic may traverse hogman-relay and count toward pen relay limits."
@@ -485,6 +546,11 @@ pub(super) async fn run_listen(
             allowed_peer_ids_hex,
             allow_sensitive_port,
             allow_relay,
+            http_identity,
+            allow_loopback_identity_headers,
+            max_body_bytes,
+            max_concurrent_streams,
+            max_streams_per_peer,
         };
         let mut session = connect_stream_listen_via_daemon_ipc(&ipc_sock, &req)
             .await
@@ -555,6 +621,11 @@ pub(super) async fn run_listen(
     let mut spec = StreamServiceSpec::new(service.clone(), stream_target, seen_pks);
     spec.allow_relay = allow_relay;
     spec.allow_sensitive_port = allow_sensitive_port;
+    spec.http_identity = http_identity;
+    spec.allow_loopback_identity_headers = allow_loopback_identity_headers;
+    spec.max_body_bytes = max_body_bytes;
+    spec.max_concurrent_streams = max_concurrent_streams;
+    spec.max_streams_per_peer = max_streams_per_peer;
     let registration = match stream_registry.register(spec, &dial_guard) {
         Ok(reg) => reg,
         Err(err) => {
@@ -686,12 +757,7 @@ pub(super) async fn run_listen(
 #[cfg(not(unix))]
 pub(super) async fn run_listen(
     _ctx: &CliContext,
-    _pen: Option<String>,
-    _service: String,
-    _target: String,
-    _allow_peers: Vec<String>,
-    _allow_sensitive_port: bool,
-    _allow_relay: bool,
+    _args: StreamListenArgs,
 ) -> anyhow::Result<()> {
     bail!(
         "`hogman listen` is not yet supported on Windows (named-pipe IPC and loopback peer-UID verification are tracked in I-156)"
@@ -1274,6 +1340,11 @@ mod tests {
                 allow_peers,
                 allow_sensitive_port,
                 allow_relay,
+                http_identity,
+                allow_loopback_identity_headers,
+                max_body_bytes,
+                max_streams_per_peer,
+                max_concurrent_streams,
             } => {
                 assert_eq!(pen.as_deref(), Some("dev-lab"));
                 assert_eq!(service, "box-ssh");
@@ -1281,6 +1352,111 @@ mod tests {
                 assert_eq!(allow_peers, vec!["@alice/laptop", "@bob/box"]);
                 assert!(allow_sensitive_port);
                 assert!(allow_relay);
+                assert!(!http_identity);
+                assert!(!allow_loopback_identity_headers);
+                assert_eq!(
+                    max_body_bytes,
+                    hogman_hostd::stream_host::DEFAULT_STREAM_MAX_BODY_BYTES
+                );
+                assert_eq!(
+                    max_streams_per_peer,
+                    hogman_hostd::stream_host::DEFAULT_STREAM_MAX_PER_PEER
+                );
+                assert_eq!(
+                    max_concurrent_streams,
+                    hogman_hostd::stream_host::DEFAULT_STREAM_MAX_CONCURRENT
+                );
+            }
+            other => panic!("expected Listen, got {other:?}"),
+        }
+
+        // `--allow-loopback-identity-headers` without `--http-identity` fails clap parsing.
+        assert!(
+            Cli::try_parse_from([
+                "hogman",
+                "listen",
+                "api",
+                "127.0.0.1:18080",
+                "--allow-peer",
+                "@alice/laptop",
+                "--allow-loopback-identity-headers",
+            ])
+            .is_err()
+        );
+
+        // Bounds on `--max-body-bytes`, `--max-streams-per-peer`, `--max-concurrent-streams`.
+        assert!(
+            Cli::try_parse_from([
+                "hogman",
+                "listen",
+                "api",
+                "/tmp/a.sock",
+                "--allow-peer",
+                "@alice/laptop",
+                "--http-identity",
+                "--max-body-bytes",
+                "0",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "hogman",
+                "listen",
+                "api",
+                "/tmp/a.sock",
+                "--allow-peer",
+                "@alice/laptop",
+                "--max-streams-per-peer",
+                "65",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "hogman",
+                "listen",
+                "api",
+                "/tmp/a.sock",
+                "--allow-peer",
+                "@alice/laptop",
+                "--max-concurrent-streams",
+                "257",
+            ])
+            .is_err()
+        );
+
+        let id_parsed = Cli::try_parse_from([
+            "hogman",
+            "listen",
+            "api",
+            "127.0.0.1:18080",
+            "--allow-peer",
+            "@alice/laptop",
+            "--http-identity",
+            "--allow-loopback-identity-headers",
+            "--max-body-bytes",
+            "4096",
+            "--max-streams-per-peer",
+            "16",
+            "--max-concurrent-streams",
+            "64",
+        ])
+        .expect("parse hogman listen --http-identity");
+        match id_parsed.command {
+            Commands::Listen {
+                http_identity,
+                allow_loopback_identity_headers,
+                max_body_bytes,
+                max_streams_per_peer,
+                max_concurrent_streams,
+                ..
+            } => {
+                assert!(http_identity);
+                assert!(allow_loopback_identity_headers);
+                assert_eq!(max_body_bytes, 4096);
+                assert_eq!(max_streams_per_peer, 16);
+                assert_eq!(max_concurrent_streams, 64);
             }
             other => panic!("expected Listen, got {other:?}"),
         }

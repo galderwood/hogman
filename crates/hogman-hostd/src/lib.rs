@@ -30,6 +30,7 @@ pub mod http_proxy;
 pub mod sidecar;
 pub mod ssrf;
 pub mod stream_host;
+mod stream_host_http;
 
 pub use cli::{run_cli, run_cli_from};
 

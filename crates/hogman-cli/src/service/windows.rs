@@ -12,11 +12,22 @@ use super::{
 
 const SCHTASKS_PROGRAM: &str = "schtasks.exe";
 
-/// Windows per-user Scheduled Task name (`\HogmanDaemon` or `\HogmanHostd`).
+/// Windows per-user Scheduled Task name (`\Hogman{Daemon,Hostd}` in prod;
+/// `\HogmanDev{Daemon,Hostd}` under `--features dev-client`).
 pub const fn windows_task_name(kind: ServiceKind) -> &'static str {
-    match kind {
-        ServiceKind::Daemon => r"\HogmanDaemon",
-        ServiceKind::Hostd => r"\HogmanHostd",
+    #[cfg(not(feature = "dev-client"))]
+    {
+        match kind {
+            ServiceKind::Daemon => r"\HogmanDaemon",
+            ServiceKind::Hostd => r"\HogmanHostd",
+        }
+    }
+    #[cfg(feature = "dev-client")]
+    {
+        match kind {
+            ServiceKind::Daemon => r"\HogmanDevDaemon",
+            ServiceKind::Hostd => r"\HogmanDevHostd",
+        }
     }
 }
 

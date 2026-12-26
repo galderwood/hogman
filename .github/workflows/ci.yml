@@ -144,7 +144,10 @@ jobs:
           python3 -IB deploy/check-workflows.py .github/workflows
           bash deploy/test-release-ci-gate.sh
       - name: Test V2 installers and pinned key parity
-        run: ./deploy/test-install.sh
+        run: |
+          set -euo pipefail
+          ./deploy/test-install.sh
+          ./deploy/test-install-dev.sh
 
   rust:
     name: rust workspace (clippy, test)

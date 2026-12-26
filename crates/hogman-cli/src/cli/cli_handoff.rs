@@ -217,6 +217,8 @@ fn validate_browser_open_url(url: &str) -> std::io::Result<()> {
             "refusing to launch browser for non-HTTP(S) or malformed URL",
         ));
     }
+    crate::dev_guard::reject_prod_url_str_in_dev_client("browser", url)
+        .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidInput, err.to_string()))?;
     Ok(())
 }
 
@@ -338,6 +340,7 @@ fn open_url_in_browser(url: &str) -> std::io::Result<()> {
 
 /// Builds the `GET <signup_url>/cli?port=<u16>&state=<hex32>` URL strictly bound to `127.0.0.1:<port>`.
 pub fn build_cli_handoff_url(signup_url: &Url, port: u16, state_hex: &str) -> anyhow::Result<Url> {
+    crate::dev_guard::reject_prod_url_in_dev_client("signup", signup_url)?;
     if port < 1024 {
         bail!("invalid loopback port {port} (must be 1024..=65535)");
     }

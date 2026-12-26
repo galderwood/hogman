@@ -207,9 +207,15 @@ impl RegistryClient {
             )
             .await?;
         ensure_success_status(status, &resp_bytes)?;
-        serde_json::from_slice(&resp_bytes).map_err(|err| {
+        let resp: CreatePenResponse = serde_json::from_slice(&resp_bytes).map_err(|err| {
             RegistryClientError::Protocol(format!("invalid CreatePenResponse JSON: {err}"))
-        })
+        })?;
+        crate::dev_guard::reject_prod_registry_metadata_in_dev_client(
+            &resp.pinned_relay_url,
+            &resp.allowed_relay_urls,
+        )
+        .map_err(|err| RegistryClientError::Protocol(err.to_string()))?;
+        Ok(resp)
     }
 
     /// Performs a single-request read-only probe (`GET /v2/pens/{group_id}/entries?since_seq=0&limit=1`)
@@ -243,6 +249,11 @@ impl RegistryClient {
         let page: WireEntriesPage = serde_json::from_slice(&resp_bytes).map_err(|err| {
             RegistryClientError::Protocol(format!("invalid /entries JSON response: {err}"))
         })?;
+        crate::dev_guard::reject_prod_registry_metadata_in_dev_client(
+            &page.pinned_relay_url,
+            &page.allowed_relay_urls,
+        )
+        .map_err(|err| RegistryClientError::Protocol(err.to_string()))?;
         let resp_gid = GroupId::from_hex(&page.group_id)?;
         if resp_gid != *group_id {
             return Err(RegistryClientError::Protocol(format!(
@@ -326,9 +337,15 @@ impl RegistryClient {
             )
             .await?;
         ensure_success_status(status, &resp_bytes)?;
-        serde_json::from_slice(&resp_bytes).map_err(|err| {
+        let resp: AppendEntryResponse = serde_json::from_slice(&resp_bytes).map_err(|err| {
             RegistryClientError::Protocol(format!("invalid AppendEntryResponse JSON: {err}"))
-        })
+        })?;
+        crate::dev_guard::reject_prod_registry_metadata_in_dev_client(
+            &resp.pinned_relay_url,
+            &resp.allowed_relay_urls,
+        )
+        .map_err(|err| RegistryClientError::Protocol(err.to_string()))?;
+        Ok(resp)
     }
 
     /// Paginates `GET /v2/pens/{group_id}/entries?since_seq=<cursor>&limit=200` until `!has_more`,
@@ -426,6 +443,11 @@ impl RegistryClient {
             let page: WireEntriesPage = serde_json::from_slice(&resp_bytes).map_err(|err| {
                 RegistryClientError::Protocol(format!("invalid /entries JSON response: {err}"))
             })?;
+            crate::dev_guard::reject_prod_registry_metadata_in_dev_client(
+                &page.pinned_relay_url,
+                &page.allowed_relay_urls,
+            )
+            .map_err(|err| RegistryClientError::Protocol(err.to_string()))?;
 
             if all_entries.len().saturating_add(page.entries.len()) > max_total_entries {
                 return Err(RegistryClientError::Protocol(format!(

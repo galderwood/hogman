@@ -30,6 +30,8 @@ use super::terminal::sanitize_cli_display;
 /// invite IDs, tokens, or grant material per `#4665` §5).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StatusReport {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_channel: Option<String>,
     pub default_pen: Option<String>,
     pub state_dir: String,
     pub daemon_socket_ready: bool,
@@ -450,7 +452,13 @@ pub fn build_status_report(
     let (daemon_socket_ready, raw_socket_error) =
         crate::native_host::check_daemon_socket_status(socket_path);
     let daemon_socket_error = raw_socket_error.map(|e| sanitize_cli_display(&e));
+    #[cfg(feature = "dev-client")]
+    let client_channel = Some("dev-client".to_owned());
+    #[cfg(not(feature = "dev-client"))]
+    let client_channel = None;
+
     Ok(StatusReport {
+        client_channel,
         default_pen,
         state_dir: sanitize_cli_display(&state_dir.display().to_string()),
         daemon_socket_ready,
@@ -477,6 +485,11 @@ pub(crate) fn render_status_with_color(report: &StatusReport, use_color: bool) -
     } else {
         super::style::warn("not running", use_color)
     };
+    #[cfg(feature = "dev-client")]
+    out.push_str(&format!(
+        "Client:      {}\n",
+        super::style::warn("hogman-dev (dev-client, non-prod)", use_color)
+    ));
     out.push_str(&format!(
         "Default pen: {}\n",
         super::style::pen_name(default_label, use_color)

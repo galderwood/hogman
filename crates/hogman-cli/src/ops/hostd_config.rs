@@ -24,16 +24,28 @@ use crate::state::{
 use super::host_shares::{default_hostd_pid_path, default_shares_file_path};
 use super::{load_master_seed_readonly, load_owner_secret_key, resolve_pen};
 
-/// Default production ACME DNS-01 `ns1` (`challenge-dns`) HTTPS endpoint.
+/// Default ACME DNS-01 `ns1` (`challenge-dns`) HTTPS endpoint (`https://acme.hogman.network`
+/// in prod; `https://acme.dev.hogman-test.jp.net` under `--features dev-client`).
+#[cfg(not(feature = "dev-client"))]
 pub const DEFAULT_ACME_NS1_URL: &str = "https://acme.hogman.network";
+/// Default ACME DNS-01 `ns1` (`challenge-dns`) HTTPS endpoint (`hogman-v2-dev` under
+/// `--features dev-client`).
+#[cfg(feature = "dev-client")]
+pub const DEFAULT_ACME_NS1_URL: &str = crate::dev_guard::DEV_DEFAULT_ACME_NS1_URL;
 
-/// Returns `true` when `registry_url` points at the default production Hogman registry
-/// (`https://registry.hogman.network`).
+/// Returns `true` when `registry_url` points at the default Hogman registry for this build
+/// (`https://registry.hogman.network` in prod; `https://registry.dev.hogman-test.jp.net` under
+/// `--features dev-client`).
 pub fn is_default_prod_registry(registry_url: &Url) -> bool {
+    #[cfg(not(feature = "dev-client"))]
+    const EXPECTED_HOST: &str = "registry.hogman.network";
+    #[cfg(feature = "dev-client")]
+    const EXPECTED_HOST: &str = "registry.dev.hogman-test.jp.net";
+
     registry_url.scheme() == "https"
         && registry_url
             .host_str()
-            .is_some_and(|h| h.eq_ignore_ascii_case("registry.hogman.network"))
+            .is_some_and(|h| h.eq_ignore_ascii_case(EXPECTED_HOST))
         && registry_url.port().is_none()
 }
 
@@ -177,6 +189,7 @@ pub(crate) fn init_hostd_config_locked(
     }
 
     validate_control_plane_url("registry", &rec.registry_url, req.allow_insecure_http)?;
+    crate::dev_guard::reject_prod_domain_in_dev_client("pen_apex", &rec.pen_apex)?;
     for relay in &rec.allowed_relay_urls {
         validate_control_plane_url("relay", relay, req.allow_insecure_http)?;
     }

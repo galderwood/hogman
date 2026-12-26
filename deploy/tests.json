@@ -69,6 +69,15 @@
       ]
     },
     {
+      "name": "install-dev-test",
+      "tier": "pr",
+      "path": "deploy/test-install-dev.sh",
+      "cmd": [
+        "deploy/test-install-dev.sh"
+      ],
+      "note": "offline verification tests for unsigned side-by-side deploy/install-dev.sh and dev-build.yml"
+    },
+    {
       "name": "browser-ext-node",
       "tier": "pr",
       "path": "browser-ext/test",

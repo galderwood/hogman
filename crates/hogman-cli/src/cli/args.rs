@@ -13,8 +13,8 @@ use super::DEFAULT_PEN_APEX;
 /// Top-level `hogman` V2 CLI parser.
 #[derive(Debug, Parser)]
 #[command(
-    name = "hogman",
-    version = crate::CRATE_VERSION,
+    name = crate::dev_guard::CLI_BINARY_NAME,
+    version = crate::CLI_VERSION_DISPLAY,
     about = "Hogman V2 private HTTPS and direct-only game sharing client"
 )]
 pub struct Cli {

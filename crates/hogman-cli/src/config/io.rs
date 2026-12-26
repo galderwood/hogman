@@ -157,6 +157,7 @@ fn format_redacted_json_error(path: &Path, err: &serde_json::Error) -> CliError 
 ///
 /// Returns `Ok(HogmanConfig::default())` when `config.json` does not exist.
 pub fn load_config(state_dir: &Path, allow_insecure_http: bool) -> Result<HogmanConfig> {
+    crate::dev_guard::ensure_not_prod_state_dir(state_dir)?;
     let path = config_path(state_dir);
 
     #[cfg(unix)]
@@ -334,6 +335,7 @@ pub fn save_config(
     config: &HogmanConfig,
     allow_insecure_http: bool,
 ) -> Result<()> {
+    crate::dev_guard::ensure_not_prod_state_dir(state_dir)?;
     let bytes = serialize_validated_config(config, allow_insecure_http)?;
     let dir_guard = verify_or_create_state_dir_strict(state_dir)?;
     let _lock = crate::state::acquire_state_lock_exclusive(state_dir)?;

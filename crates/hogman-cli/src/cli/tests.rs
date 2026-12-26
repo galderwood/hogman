@@ -595,7 +595,10 @@ fn clap_parses_all_v2_subcommands() {
 
 #[test]
 fn cli_defaults_pen_apex_to_production_p_hogpen_network() {
+    #[cfg(not(feature = "dev-client"))]
     assert_eq!(DEFAULT_PEN_APEX, "p.hogpen.network");
+    #[cfg(feature = "dev-client")]
+    assert_eq!(DEFAULT_PEN_APEX, "p.dev.hogman-test.jp.net");
 
     let init = Cli::try_parse_from([
         "hogman", "init", "--pen", "myfarm", "--handle", "alice", "--name", "My Farm",
@@ -628,7 +631,7 @@ fn cli_defaults_pen_apex_to_production_p_hogpen_network() {
         Commands::Share(ShareArgs {
             action: Some(ShareCommand::Url { apex, .. }),
             ..
-        }) => assert_eq!(apex, "p.hogpen.network"),
+        }) => assert_eq!(apex, DEFAULT_PEN_APEX),
         other => panic!("unexpected command: {other:?}"),
     }
 
@@ -640,29 +643,34 @@ fn cli_defaults_pen_apex_to_production_p_hogpen_network() {
         Commands::Share(ShareArgs {
             action: Some(ShareCommand::Pac { apex, .. }),
             ..
-        }) => assert_eq!(apex, "p.hogpen.network"),
+        }) => assert_eq!(apex, DEFAULT_PEN_APEX),
         other => panic!("unexpected command: {other:?}"),
     }
 }
 
 #[test]
 fn default_state_dir_errors_when_xdg_and_home_unset_without_tmp_fallback() {
+    #[cfg(not(feature = "dev-client"))]
+    let (want_xdg, want_home) = ("/srv/state/hogman", "/srv/home/.hogman");
+    #[cfg(feature = "dev-client")]
+    let (want_xdg, want_home) = ("/srv/state/hogman-dev", "/srv/home/.hogman-dev");
+
     assert_eq!(
         resolve_default_state_dir(
             Some(OsStr::new("/srv/state")),
             Some(OsStr::new("/srv/home"))
         )
         .expect("xdg wins"),
-        PathBuf::from("/srv/state/hogman")
+        PathBuf::from(want_xdg)
     );
     assert_eq!(
         resolve_default_state_dir(None, Some(OsStr::new("/srv/home"))).expect("home fallback"),
-        PathBuf::from("/srv/home/.hogman")
+        PathBuf::from(want_home)
     );
     assert_eq!(
         resolve_default_state_dir(Some(OsStr::new("")), Some(OsStr::new("/srv/home")))
             .expect("empty xdg falls back to home"),
-        PathBuf::from("/srv/home/.hogman")
+        PathBuf::from(want_home)
     );
 
     let err_none = resolve_default_state_dir(None, None)
@@ -1204,7 +1212,7 @@ async fn hostd_init_config_uses_smart_defaults_and_respects_no_acme() {
             "--device-name",
             "alice-srv",
             "--registry",
-            "https://registry.hogman.network",
+            DEFAULT_REGISTRY_URL,
             "--no-service",
             "--no-browser-setup",
         ])
@@ -1232,7 +1240,10 @@ async fn hostd_init_config_uses_smart_defaults_and_respects_no_acme() {
     assert!(default_key_path.exists());
     let cfg_val: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&default_cfg_path).unwrap()).unwrap();
-    assert_eq!(cfg_val["acme"]["ns1_url"], "https://acme.hogman.network/");
+    assert_eq!(
+        cfg_val["acme"]["ns1_url"],
+        format!("{}/", crate::ops::DEFAULT_ACME_NS1_URL)
+    );
 
     // 2. `--no-acme` disables default ACME even on HTTPS registry.
     run_cli(
@@ -1728,7 +1739,8 @@ async fn phase2b_pen_use_lifecycle_local_relays_and_hostd_config_isolation() {
         serde_json::from_slice(&std::fs::read(state_dir.join("hostd.json")).unwrap()).unwrap();
     let hostd_str = serde_json::to_string(&hostd_json).unwrap();
     assert_eq!(
-        hostd_json["acme"]["ns1_url"], "https://acme.hogman.network/",
+        hostd_json["acme"]["ns1_url"],
+        format!("{}/", crate::ops::DEFAULT_ACME_NS1_URL),
         "hostd init-config must use default ns1 URL, never config.acme_ns1"
     );
     assert!(
@@ -3314,6 +3326,7 @@ async fn fetch_live_daemon_proxy_ports_maps_native_host_errors_cleanly() {
 #[test]
 fn status_render_aligns_rows_dims_metadata_formats_delete_time_and_wraps_notices() {
     let report = StatusReport {
+        client_channel: None,
         default_pen: Some("myfarm".to_owned()),
         state_dir: "/tmp/hogman-test".to_owned(),
         daemon_socket_ready: true,
@@ -3520,6 +3533,7 @@ fn share_assign_cli_parses_all_flags_and_omitted_pen() {
 #[test]
 fn status_and_share_list_surface_orphaned_share_slugs_with_assign_hint() {
     let report = StatusReport {
+        client_channel: None,
         default_pen: Some("myfarm".to_owned()),
         state_dir: "/tmp/hogman-test".to_owned(),
         daemon_socket_ready: true,

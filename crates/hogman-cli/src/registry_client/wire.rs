@@ -355,6 +355,8 @@ pub(super) async fn read_bounded_response(
     max_bytes: usize,
     authority: &str,
 ) -> Result<Vec<u8>> {
+    crate::dev_guard::reject_prod_http_response_headers_in_dev_client("registry", resp.headers())
+        .map_err(|err| RegistryClientError::Protocol(err.to_string()))?;
     if let Some(cl) = resp.content_length()
         && cl > max_bytes as u64
     {

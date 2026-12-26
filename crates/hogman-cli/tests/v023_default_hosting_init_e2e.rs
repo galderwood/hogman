@@ -120,7 +120,10 @@ async fn run_default_state_dir_hogman(home: &Path, args: &[&str]) -> (bool, Stri
 async fn default_hosting_init_creates_seq2_grant_hostd_files_and_prints_phrase_once() {
     let registry = MockRegistry::start().await;
     let home = TempDirGuard::new("happy");
-    let state_dir = home.path().join("xdg").join("hogman");
+    let state_dir = home
+        .path()
+        .join("xdg")
+        .join(hogman_cli::dev_guard::CLI_BINARY_NAME);
 
     let reg_url = registry.url_str();
     let (ok, stdout, stderr) = run_default_state_dir_hogman(
@@ -148,7 +151,10 @@ async fn default_hosting_init_creates_seq2_grant_hostd_files_and_prints_phrase_o
 
     let _phrase = extract_single_recovery_phrase(&stdout, &stderr);
     assert!(
-        stdout.contains("✓ Created pen 'myfarm' (myfarm.p.hogpen.network)"),
+        stdout.contains(&format!(
+            "✓ Created pen 'myfarm' (myfarm.{})",
+            hogman_cli::cli::DEFAULT_PEN_APEX
+        )),
         "expected concise created checkmark on stdout:\n{stdout}"
     );
     assert!(
@@ -296,7 +302,10 @@ async fn b3_init_still_prints_recovery_phrase_when_seq2_append_returns_500() {
     });
 
     let home = TempDirGuard::new("b3-500");
-    let state_dir = home.path().join("xdg").join("hogman");
+    let state_dir = home
+        .path()
+        .join("xdg")
+        .join(hogman_cli::dev_guard::CLI_BINARY_NAME);
 
     let (ok, stdout, stderr) = run_default_state_dir_hogman(
         home.path(),
@@ -323,7 +332,10 @@ async fn b3_init_still_prints_recovery_phrase_when_seq2_append_returns_500() {
 
     let _phrase = extract_single_recovery_phrase(&stdout, &stderr);
     assert!(
-        stdout.contains("✓ Created pen 'b3farm' (b3farm.p.hogpen.network)"),
+        stdout.contains(&format!(
+            "✓ Created pen 'b3farm' (b3farm.{})",
+            hogman_cli::cli::DEFAULT_PEN_APEX
+        )),
         "expected concise created checkmark on stdout:\n{stdout}"
     );
     assert!(

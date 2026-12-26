@@ -1840,35 +1840,36 @@ fn hostd_default_acme_ns1_helpers_distinguish_prod_https_and_http_registries() {
         DEFAULT_ACME_NS1_URL, default_acme_ns1_for_auto_init, default_acme_ns1_for_init_config,
     };
 
-    let prod = Url::parse("https://registry.hogman.network").unwrap();
+    let default_reg = Url::parse(crate::cli::DEFAULT_REGISTRY_URL).unwrap();
     let custom_https = Url::parse("https://registry.custom.example").unwrap();
     let local_http = Url::parse("http://127.0.0.1:8080").unwrap();
+    let want_acme = format!("{DEFAULT_ACME_NS1_URL}/");
 
-    // `hogman hostd init-config`: defaults to production ACME for any HTTPS registry unless
+    // `hogman hostd init-config`: defaults to channel ACME for any HTTPS registry unless
     // `--allow-insecure-http` is active or registry is `http://`.
     assert_eq!(
-        default_acme_ns1_for_init_config(&prod, false)
+        default_acme_ns1_for_init_config(&default_reg, false)
             .as_ref()
             .map(Url::as_str),
-        Some("https://acme.hogman.network/")
+        Some(want_acme.as_str())
     );
     assert_eq!(
         default_acme_ns1_for_init_config(&custom_https, false)
             .as_ref()
             .map(Url::as_str),
-        Some("https://acme.hogman.network/")
+        Some(want_acme.as_str())
     );
-    assert_eq!(default_acme_ns1_for_init_config(&prod, true), None);
+    assert_eq!(default_acme_ns1_for_init_config(&default_reg, true), None);
     assert_eq!(default_acme_ns1_for_init_config(&local_http, true), None);
     assert_eq!(default_acme_ns1_for_init_config(&local_http, false), None);
 
-    // Auto-init during server approval sync: uses production ACME ONLY for default prod registry.
+    // Auto-init during server approval sync: uses default ACME ONLY for the build's default registry.
     assert_eq!(
-        default_acme_ns1_for_auto_init(&prod, false),
+        default_acme_ns1_for_auto_init(&default_reg, false),
         Some(Url::parse(DEFAULT_ACME_NS1_URL).unwrap())
     );
     assert_eq!(default_acme_ns1_for_auto_init(&custom_https, false), None);
-    assert_eq!(default_acme_ns1_for_auto_init(&prod, true), None);
+    assert_eq!(default_acme_ns1_for_auto_init(&default_reg, true), None);
     assert_eq!(default_acme_ns1_for_auto_init(&local_http, true), None);
 }
 

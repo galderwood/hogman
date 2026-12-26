@@ -752,6 +752,15 @@ fn spawn_pen_sse_watcher_inner(
 
             match resp {
                 Ok(Ok(mut r)) if r.status().is_success() => {
+                    if let Err(err) =
+                        crate::dev_guard::reject_prod_http_response_headers_in_dev_client(
+                            "registry-sse",
+                            r.headers(),
+                        )
+                    {
+                        warn!(%err, group_id = %group_hex, "refusing daemon SSE watch due to prod server identity");
+                        return;
+                    }
                     backoff = min_backoff;
                     // Trigger #2 (`DX-07`/`RT-04`): drain queued PO Box direct + shout mail on
                     // every SSE `/watch` (re)connect so mail queued while offline is delivered!

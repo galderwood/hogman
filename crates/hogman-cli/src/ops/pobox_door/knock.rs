@@ -106,6 +106,10 @@ pub async fn submit_pobox_knock(
     let door = verify_door_payload_bytes(&door_cbor, &door_id, &payload_pin)?;
     let now_unix = unix_now_secs();
     door.verify_active_at(now_unix)?;
+    crate::dev_guard::reject_prod_domain_in_dev_client("door.pen_apex", &door.pen_apex)?;
+    for relay in &door.relay_urls {
+        crate::dev_guard::reject_prod_url_str_in_dev_client("door.relay_url", relay)?;
+    }
 
     if is_server && door.door_kind == DoorKind::AddOwnDevice {
         bail!("cannot pass --server when knocking on an AddOwnDevice door");

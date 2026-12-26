@@ -27,9 +27,9 @@ use crate::daemon::{
 use crate::ops::pobox::{
     RecipientTarget, SendDirectOutcome, SendShoutOutcome, UnifiedMessageView,
     consume_secret_drop_to_file, load_or_hydrate_directory, lookup_local_message,
-    parse_msg_id_hex, query_local_messages, query_local_shouts, read_secret_drop_file,
-    send_agent_result, send_direct_message, send_shout, sync_direct_inbox, sync_shouts,
-    sync_shouts_with_options,
+    parse_msg_id_hex, project_agent_result_meta, query_local_messages, query_local_shouts,
+    read_secret_drop_file, send_agent_result, send_direct_message, send_shout, sync_direct_inbox,
+    sync_shouts, sync_shouts_with_options,
 };
 use crate::ops::pobox_door::sweep_expired_doors;
 use crate::ops::{
@@ -41,8 +41,9 @@ use crate::registry_client::RegistryClient;
 use crate::state::{
     AgentResultEnvelope, AgentResultMeta, ClientStore, InboxEntry, InboxKind, LocalFileKeychain,
     PenLifecycleStatus, SealedSecretIndexEntry, delete_agent_result, list_agent_results,
-    list_inbox_entries, list_sealed_secrets, reset_clock_watermark, sweep_expired_sealed_secrets,
-    validate_agent_result_app, validate_agent_result_content_type,
+    list_agent_results_filtered, list_inbox_entries, list_sealed_secrets, reset_clock_watermark,
+    sweep_expired_agent_results, sweep_expired_sealed_secrets, validate_agent_result_app,
+    validate_agent_result_content_type,
 };
 
 use super::knock::{PromptOutcome, StdApproveIo, prompt_exact_token};
@@ -1406,6 +1407,136 @@ pub(super) async fn run_inbox_shouts(
     Ok(())
 }
 
+fn parse_sender_pubkey_arg(sender_hex: &str) -> anyhow::Result<Ed25519PublicKey> {
+    let trimmed_sender = sender_hex.trim();
+    if trimmed_sender.len() != 64 || !trimmed_sender.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("invalid --sender '{trimmed_sender}': expected 64 hex characters");
+    }
+    Ok(Ed25519PublicKey::from_hex(
+        &trimmed_sender.to_ascii_lowercase(),
+    )?)
+}
+
+/// Renders one projected `AgentResult` [`UnifiedMessageView`] for human terminal output with
+/// every peer-controlled metadata field and UTF-8 body sanitized through [`sanitize_cli_display`].
+///
+/// Binary payloads and invalid envelopes never dump raw bytes to stdout, printing
+/// `<binary N bytes; pass --json for body_b64>` instead.
+pub fn format_agent_result_display(view: &UnifiedMessageView) -> String {
+    let sender_line = match (&view.sender_handle, &view.sender_device_name) {
+        (Some(h), Some(d)) => format!(
+            "@{} ({}) [{}]",
+            sanitize_cli_display(h),
+            sanitize_cli_display(d),
+            sanitize_cli_display(&view.sender_peer_id)
+        ),
+        (Some(h), None) => format!(
+            "@{} [{}]",
+            sanitize_cli_display(h),
+            sanitize_cli_display(&view.sender_peer_id)
+        ),
+        _ => sanitize_cli_display(&view.sender_peer_id),
+    };
+    let app_label = view
+        .app
+        .as_deref()
+        .map(sanitize_cli_display)
+        .unwrap_or_else(|| "(unknown)".to_owned());
+    let content_type_label = view
+        .content_type
+        .as_deref()
+        .map(sanitize_cli_display)
+        .unwrap_or_else(|| "(unknown)".to_owned());
+    let envelope_valid = view.envelope_valid.unwrap_or(false);
+    let received_label = style::format_unix_brief(view.received_at_unix);
+    let bytes_label = view.byte_len.unwrap_or(0);
+
+    let body_section = match (view.envelope_valid, &view.body) {
+        (Some(true), Some(serde_json::Value::String(text)))
+            if view
+                .content_type
+                .as_deref()
+                .is_some_and(|ct| ct.starts_with("text/")) =>
+        {
+            sanitize_cli_display(text)
+        }
+        (Some(true), Some(val)) => {
+            let rendered =
+                serde_json::to_string_pretty(val).unwrap_or_else(|_| val.to_string());
+            rendered
+                .lines()
+                .map(sanitize_cli_display)
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        _ => {
+            let binary_bytes = view
+                .body_b64
+                .as_deref()
+                .and_then(|b64| data_encoding::BASE64.decode(b64.as_bytes()).ok())
+                .map(|raw| raw.len() as u64)
+                .unwrap_or(bytes_label);
+            format!("<binary {binary_bytes} bytes; pass --json for body_b64>")
+        }
+    };
+
+    format!(
+        "Pen:            {}\nMessage ID:     {}\nSender:         {sender_line}\nApp:            {app_label}\nContent-Type:   {content_type_label}\nEnvelope Valid: {envelope_valid}\nReceived:       {received_label}\nBytes:          {bytes_label}\n\n{body_section}",
+        sanitize_cli_display(&view.pen),
+        sanitize_cli_display(&view.msg_id),
+    )
+}
+
+/// CLI entrypoint for `hogman inbox read-result --sender <64-hex> <msg_id> [--pen <slug>] [--json]`.
+///
+/// Strictly reads from the local `agent_results/` store only (never decrypts `SecretDrop`s and
+/// never auto-deletes — callers explicitly run `hogman inbox delete`).
+pub(super) async fn run_inbox_read_result(
+    ctx: &CliContext,
+    pen: Option<String>,
+    sender_hex: String,
+    msg_id_hex: String,
+) -> anyhow::Result<()> {
+    let sender_pk = parse_sender_pubkey_arg(&sender_hex)?;
+    let msg_id = parse_msg_id_hex(&msg_id_hex)?;
+    let sender_lower = sender_pk.to_hex();
+    let msg_id_lower = hex::encode(msg_id);
+
+    let store = ClientStore::open_readonly(ctx.state_dir.clone())?;
+    let resolved_pen = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
+    note_implicit_pen(ctx, &resolved_pen);
+    let rec = resolve_pen(&store, &resolved_pen.pen)?.clone();
+
+    let now_unix = unix_now_secs().max(0) as u64;
+    let _ = sweep_expired_agent_results(&ctx.state_dir, &rec.group_id, now_unix)?;
+
+    let metas = list_agent_results_filtered(&ctx.state_dir, &rec.group_id, None, None, None)?;
+    let Some(meta) = metas
+        .into_iter()
+        .find(|m| m.sender_pubkey_hex == sender_lower && m.msg_id_hex == msg_id_lower)
+    else {
+        bail!(
+            "agent result {msg_id_lower} from sender {sender_lower} not found in pen '{}'",
+            sanitize_cli_display(&rec.pen_slug)
+        );
+    };
+
+    let view = project_agent_result_meta(
+        &ctx.state_dir,
+        &rec.group_id,
+        &rec.pen_slug,
+        rec.directory.as_ref(),
+        &meta,
+    );
+
+    if ctx.json {
+        println!("{}", serde_json::to_string_pretty(&view)?);
+    } else {
+        println!("{}", format_agent_result_display(&view));
+    }
+    Ok(())
+}
+
 /// CLI entrypoint for `hogman inbox delete --sender <64-hex> <msg_id> [--pen <slug>]`.
 pub(super) async fn run_inbox_delete(
     ctx: &CliContext,
@@ -1413,11 +1544,7 @@ pub(super) async fn run_inbox_delete(
     sender_hex: String,
     msg_id_hex: String,
 ) -> anyhow::Result<()> {
-    let trimmed_sender = sender_hex.trim();
-    if trimmed_sender.len() != 64 || !trimmed_sender.bytes().all(|b| b.is_ascii_hexdigit()) {
-        bail!("invalid --sender '{trimmed_sender}': expected 64 hex characters");
-    }
-    let sender_pk = Ed25519PublicKey::from_hex(&trimmed_sender.to_ascii_lowercase())?;
+    let sender_pk = parse_sender_pubkey_arg(&sender_hex)?;
     let msg_id = parse_msg_id_hex(&msg_id_hex)?;
 
     let store = ClientStore::open_readonly(ctx.state_dir.clone())?;
@@ -1724,6 +1851,35 @@ mod tests {
                 assert!(!a.watch);
                 assert_eq!(a.since.as_deref(), Some("5"));
             }
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let read_res = Cli::try_parse_from([
+            "hogman",
+            "inbox",
+            "read-result",
+            "--sender",
+            &"aa".repeat(32),
+            &"11".repeat(16),
+            "--pen",
+            "dev-lab",
+            "--json",
+        ])
+        .unwrap();
+        assert!(read_res.json);
+        match read_res.command {
+            Commands::Inbox(a) => match a.action {
+                Some(InboxCommand::ReadResult {
+                    sender,
+                    msg_id,
+                    pen,
+                }) => {
+                    assert_eq!(sender, "aa".repeat(32));
+                    assert_eq!(msg_id, "11".repeat(16));
+                    assert_eq!(pen.as_deref(), Some("dev-lab"));
+                }
+                other => panic!("unexpected: {other:?}"),
+            },
             other => panic!("unexpected: {other:?}"),
         }
 

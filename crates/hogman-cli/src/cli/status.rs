@@ -45,6 +45,8 @@ pub struct StatusReport {
 pub struct PenStatusView {
     pub pen_slug: String,
     pub pen_apex: String,
+    pub group_id: String,
+    pub this_peer_id: String,
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delete_seq: Option<u64>,
@@ -382,6 +384,8 @@ fn build_pen_status_view(
     PenStatusView {
         pen_slug: sanitize_render(&rec.pen_slug),
         pen_apex: sanitize_render(&rec.pen_apex),
+        group_id: rec.group_id.to_hex(),
+        this_peer_id: rec.device_pubkey.to_hex(),
         status,
         delete_seq,
         delete_at_unix,
@@ -1041,6 +1045,8 @@ mod tests {
             .find(|p| p.pen_slug == "homepen")
             .unwrap();
         assert_eq!(home.status, "active");
+        assert_eq!(home.group_id, gid.to_hex());
+        assert_eq!(home.this_peer_id, owner_dev.public_key().to_hex());
         assert!(home.is_owner);
         assert_eq!(home.head_seq, 2);
         assert_eq!(home.owner_epoch, 1);
@@ -1089,12 +1095,14 @@ mod tests {
         // #4665 §5 [MUST]: Verify NEITHER plain text NOR JSON leaks ANY secret, private key,
         // owner pubkey, invite ID, grant ID, voucher, proxy password, or raw ANSI/BiDi sequences,
         // and human-readable plain text keeps short fingerprints instead of full 64-hex peer_ids
-        // (while `--json` intentionally exposes device `peer_id` for `hogman listen --allow-peer`).
+        // or group_ids (while `--json` intentionally exposes `group_id`, `this_peer_id`, and
+        // device `peer_id` for developer CLI/API workflows).
         let plain = render_status_plain(&report);
         let json = serde_json::to_string_pretty(&report).unwrap();
 
         assert!(
-            !plain.contains(&owner_dev.public_key().to_hex())
+            !plain.contains(&gid.to_hex())
+                && !plain.contains(&owner_dev.public_key().to_hex())
                 && !plain.contains(&server_dev.public_key().to_hex()),
             "human-readable hogman status table must keep short fingerprints only:\n{plain}"
         );
@@ -1105,6 +1113,8 @@ mod tests {
             .iter()
             .find(|p| p["pen_slug"] == "homepen")
             .unwrap();
+        assert_eq!(home_json["group_id"], gid.to_hex());
+        assert_eq!(home_json["this_peer_id"], owner_dev.public_key().to_hex());
         assert_eq!(home_json["dir_seq"], 1);
         assert_eq!(home_json["directory_etag"], "1:1:1");
         let emitted_peer_ids: Vec<&str> = home_json["members"]
@@ -1122,7 +1132,6 @@ mod tests {
             sk_owner.public_key().to_hex(),
             hex::encode(gmk.as_bytes()),
             grant_id.to_hex(),
-            gid.to_hex(),
             "VOUCHER_SECRET_NONCE_999".to_owned(),
             "VOUCHER_SECRET_SIG_888".to_owned(),
             "proxyuser".to_owned(),

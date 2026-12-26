@@ -401,11 +401,27 @@ async fn api_sock_all_v1_endpoints_bounds_security_and_owner_isolation() {
         &serde_json::to_vec_pretty(&cert_file).unwrap(),
     );
 
-    // 4. Verify `hogman status --json` exposes `dir_seq` and `directory_etag`, and
-    //    `hogman share list --json` exposes `cert_ready: true` and `local_owned: true`.
+    // 4. Verify `hogman status --json` exposes `group_id`, `this_peer_id`, `dir_seq`, and
+    //    `directory_etag`, and `hogman share list --json` exposes `cert_ready: true` and
+    //    `local_owned: true`.
+    let expected_alice_pk = ClientStore::open_readonly(alice_dir.clone())
+        .unwrap()
+        .get_pen(&gid)
+        .unwrap()
+        .device_pubkey;
     let status_json = run_hogman_json(&alice_dir, &["--json", "status"]).await;
     let pen_status = &status_json["pens"][0];
     assert_eq!(pen_status["pen_slug"], "dev-lab");
+    let status_gid = pen_status["group_id"]
+        .as_str()
+        .expect("group_id in status --json");
+    assert_eq!(status_gid.len(), 64);
+    assert_eq!(status_gid, gid.to_hex());
+    let status_this_peer_id = pen_status["this_peer_id"]
+        .as_str()
+        .expect("this_peer_id in status --json");
+    assert_eq!(status_this_peer_id.len(), 64);
+    assert_eq!(status_this_peer_id, expected_alice_pk.to_hex());
     let dir_seq = pen_status["dir_seq"].as_u64().expect("dir_seq in status --json");
     assert!(dir_seq >= 1);
     assert_eq!(
@@ -1590,5 +1606,484 @@ async fn daemon_offline_startup_and_sse_reconnect_pobox_sync_and_inbox_watch_ndj
     );
 
     bob_daemon.shutdown().await;
+    reg.shutdown().await;
+}
+
+#[tokio::test]
+async fn inbox_read_result_cli_json_isolation_sender_scope_expiry_and_sanitization_e2e() {
+    hogman_net::ensure_crypto_provider();
+    let reg = MockRegistry::start().await;
+    let work = TempDirGuard::new("read-result");
+    let alice_dir = work.path().join("alice");
+    let bob_dir = work.path().join("bob");
+    std::fs::create_dir_all(&alice_dir).unwrap();
+    std::fs::set_permissions(&alice_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let reg_url_str = reg.url_str();
+    let (ok, stdout, stderr) = run_hogman(
+        &alice_dir,
+        &[
+            "--allow-insecure-http",
+            "init",
+            "--pen",
+            "dx-pen",
+            "--apex",
+            TEST_APEX,
+            "--handle",
+            "alice",
+            "--device-name",
+            "alice-box",
+            "--registry",
+            &reg_url_str,
+            "--no-service",
+            "--no-browser-setup",
+        ],
+    )
+    .await;
+    assert!(ok, "init failed:\n{stdout}\n{stderr}");
+
+    let (gid, bob_pk) = enroll_member_device(
+        &alice_dir,
+        &bob_dir,
+        "dx-pen",
+        reg.public_url(),
+        "bob",
+        "bob-worker",
+    )
+    .await;
+
+    let alice_store = ClientStore::open(alice_dir.clone()).unwrap();
+    let alice_pk = alice_store.get_pen(&gid).unwrap().device_pubkey;
+    let now = unix_now_secs();
+
+    // 1. Valid application/json AgentResult from Bob.
+    let json_id = [0x11u8; 16];
+    let json_cbor = AgentResultEnvelope::new(
+        "build-bot/v1",
+        "application/json",
+        br#"{"status":"ok","steps":3}"#.to_vec(),
+    )
+    .unwrap()
+    .to_canonical_cbor()
+    .unwrap();
+    store_agent_result(
+        &alice_store,
+        &gid,
+        &bob_pk.to_hex(),
+        &json_id,
+        now - 30,
+        now - 30,
+        &json_cbor,
+    )
+    .unwrap();
+
+    // 2. Poison-pill raw invalid CBOR AgentResult from Bob.
+    let poison_id = [0x22u8; 16];
+    let poison_raw = b"\xff\xfe\x1b[31mnot-valid-cbor-poison-pill";
+    store_agent_result(
+        &alice_store,
+        &gid,
+        &bob_pk.to_hex(),
+        &poison_id,
+        now - 25,
+        now - 25,
+        poison_raw,
+    )
+    .unwrap();
+
+    // 3. Valid text/plain AgentResult containing ANSI CSI, OSC 52, BEL, and BiDi overrides.
+    let escape_id = [0x33u8; 16];
+    let escape_text = "hello \x1b[31mred\x1b]52;c;ZXZpbA==\x07 \u{202e}spoof";
+    let escape_cbor =
+        AgentResultEnvelope::new("log-bot/v1", "text/plain", escape_text.as_bytes().to_vec())
+            .unwrap()
+            .to_canonical_cbor()
+            .unwrap();
+    store_agent_result(
+        &alice_store,
+        &gid,
+        &bob_pk.to_hex(),
+        &escape_id,
+        now - 20,
+        now - 20,
+        &escape_cbor,
+    )
+    .unwrap();
+
+    // 4. Valid application/json AgentResult containing BiDi and ESC inside JSON strings.
+    let json_escape_id = [0x34u8; 16];
+    let json_escape_payload = serde_json::to_vec(&serde_json::json!({
+        "msg": "val \x1b[31mred\x07 \u{202e}spoof"
+    }))
+    .unwrap();
+    let json_escape_cbor =
+        AgentResultEnvelope::new("log-bot/v1", "application/json", json_escape_payload)
+            .unwrap()
+            .to_canonical_cbor()
+            .unwrap();
+    store_agent_result(
+        &alice_store,
+        &gid,
+        &bob_pk.to_hex(),
+        &json_escape_id,
+        now - 18,
+        now - 18,
+        &json_escape_cbor,
+    )
+    .unwrap();
+
+    // 5. Valid binary (application/octet-stream) AgentResult.
+    let bin_id = [0x44u8; 16];
+    let bin_payload = vec![0x00, 0x1b, 0x7f, 0xff, 0xde, 0xad, 0xbe, 0xef];
+    let bin_cbor = AgentResultEnvelope::new(
+        "bin-bot/v1",
+        "application/octet-stream",
+        bin_payload.clone(),
+    )
+    .unwrap()
+    .to_canonical_cbor()
+    .unwrap();
+    store_agent_result(
+        &alice_store,
+        &gid,
+        &bob_pk.to_hex(),
+        &bin_id,
+        now - 15,
+        now - 15,
+        &bin_cbor,
+    )
+    .unwrap();
+
+    // 6. Expired AgentResult (> 7 days old) — must be swept and fail closed as not found!
+    let expired_id = [0x55u8; 16];
+    let old_ts = now - (8 * 86_400);
+    store_agent_result(
+        &alice_store,
+        &gid,
+        &bob_pk.to_hex(),
+        &expired_id,
+        old_ts,
+        old_ts,
+        &json_cbor,
+    )
+    .unwrap();
+
+    // 7. Sealed SecretDrop from Bob — MUST NEVER be decrypted or returned by `inbox read-result`!
+    let alice_kc = LocalFileKeychain::open(alice_dir.join("keys")).unwrap();
+    let alice_kem = hogman_cli::ops::load_device_hybrid_kem(&alice_kc, gid).unwrap();
+    let bob_kc = LocalFileKeychain::open(bob_dir.join("keys")).unwrap();
+    let bob_seed = load_master_seed_readonly(&bob_kc).unwrap();
+    let bob_sk = derive_pen_transport_key(&bob_seed, &gid);
+    let secret_id = [0x66u8; 16];
+    let mut secret_payload = SignedMailPayload {
+        version: POBOX_VERSION,
+        group_id: gid,
+        msg_id: secret_id,
+        sent_at_unix: now - 5,
+        sender_pubkey: bob_pk,
+        scope: MailScope::Direct {
+            recipient_device_pubkey: alice_pk,
+        },
+        body: MailBody::SecretDrop(b"SECRET_DROP_CANARY_NEVER_READ_RESULT".to_vec()),
+        sig: Ed25519Signature([0u8; 64]),
+    };
+    secret_payload.sign(&bob_sk).unwrap();
+    let sealed_env = seal_direct_mail(&alice_kem.public_key().unwrap(), &secret_payload)
+        .unwrap()
+        .to_canonical_cbor()
+        .unwrap();
+    store_sealed_secret(
+        &alice_store,
+        &gid,
+        &bob_pk.to_hex(),
+        &secret_id,
+        &sealed_env,
+        now + 86_400 * 7,
+    )
+    .unwrap();
+    drop(alice_store);
+
+    let bob_hex = bob_pk.to_hex();
+    let alice_hex = alice_pk.to_hex();
+
+    // (a) Valid application/json AgentResult via `inbox read-result --json`
+    let res_json = run_hogman_json(
+        &alice_dir,
+        &[
+            "inbox",
+            "read-result",
+            "--sender",
+            &bob_hex,
+            &hex::encode(json_id),
+            "--pen",
+            "dx-pen",
+            "--json",
+        ],
+    )
+    .await;
+    assert_eq!(res_json["kind"], "agent_result");
+    assert_eq!(res_json["pen"], "dx-pen");
+    assert_eq!(res_json["sender_peer_id"], bob_hex);
+    assert_eq!(res_json["sender_handle"], "bob");
+    assert_eq!(res_json["sender_device_name"], "bob-worker");
+    assert_eq!(res_json["msg_id"], hex::encode(json_id));
+    assert_eq!(res_json["app"], "build-bot/v1");
+    assert_eq!(res_json["content_type"], "application/json");
+    assert_eq!(res_json["envelope_valid"], true);
+    assert_eq!(res_json["body"], serde_json::json!({"status": "ok", "steps": 3}));
+    assert!(res_json.get("body_b64").is_none());
+
+    // Confirm non-destructive read: a second read-result still returns the exact same payload!
+    let res_json_again = run_hogman_json(
+        &alice_dir,
+        &[
+            "--json",
+            "inbox",
+            "read-result",
+            "--sender",
+            &bob_hex,
+            &hex::encode(json_id),
+            "--pen",
+            "dx-pen",
+        ],
+    )
+    .await;
+    assert_eq!(res_json_again, res_json);
+
+    // (b) Poison-pill / invalid CBOR bytes isolate cleanly (`envelope_valid: false`, `body_b64`).
+    let poison_json = run_hogman_json(
+        &alice_dir,
+        &[
+            "inbox",
+            "read-result",
+            "--sender",
+            &bob_hex,
+            &hex::encode(poison_id),
+            "--pen",
+            "dx-pen",
+            "--json",
+        ],
+    )
+    .await;
+    assert_eq!(poison_json["kind"], "agent_result");
+    assert_eq!(poison_json["envelope_valid"], false);
+    assert!(poison_json.get("body").is_none());
+    assert_eq!(
+        poison_json["body_b64"],
+        data_encoding::BASE64.encode(poison_raw)
+    );
+
+    // Human-readable output on poison pill and binary payload never dumps raw bytes/escapes.
+    let (ok_poison_txt, poison_stdout, poison_stderr) = run_hogman(
+        &alice_dir,
+        &[
+            "inbox",
+            "read-result",
+            "--sender",
+            &bob_hex,
+            &hex::encode(poison_id),
+            "--pen",
+            "dx-pen",
+        ],
+    )
+    .await;
+    assert!(
+        ok_poison_txt,
+        "human read-result on poison pill failed:\n{poison_stdout}\n{poison_stderr}"
+    );
+    assert!(!poison_stdout.contains('\x1b'));
+    assert!(
+        poison_stdout.contains(&format!(
+            "<binary {} bytes; pass --json for body_b64>",
+            poison_raw.len()
+        )),
+        "expected binary fallback notice:\n{poison_stdout}"
+    );
+
+    let (ok_bin_txt, bin_stdout, bin_stderr) = run_hogman(
+        &alice_dir,
+        &[
+            "inbox",
+            "read-result",
+            "--sender",
+            &bob_hex,
+            &hex::encode(bin_id),
+            "--pen",
+            "dx-pen",
+        ],
+    )
+    .await;
+    assert!(
+        ok_bin_txt,
+        "human read-result on binary payload failed:\n{bin_stdout}\n{bin_stderr}"
+    );
+    assert!(!bin_stdout.contains('\x1b'));
+    assert!(
+        bin_stdout.contains(&format!(
+            "<binary {} bytes; pass --json for body_b64>",
+            bin_payload.len()
+        )),
+        "expected binary fallback notice:\n{bin_stdout}"
+    );
+
+    // (c) Wrong `--sender` fails closed (sender-scoped isolation).
+    let (wrong_ok, wrong_out, wrong_err) = run_hogman(
+        &alice_dir,
+        &[
+            "inbox",
+            "read-result",
+            "--sender",
+            &alice_hex,
+            &hex::encode(json_id),
+            "--pen",
+            "dx-pen",
+            "--json",
+        ],
+    )
+    .await;
+    assert!(
+        !wrong_ok,
+        "wrong --sender MUST fail closed:\nstdout={wrong_out}\nstderr={wrong_err}"
+    );
+    assert!(wrong_err.contains("not found"), "stderr={wrong_err}");
+
+    // (d) SecretDrop msg_id fails closed and NEVER decrypts or leaks plaintext.
+    let (sec_ok, sec_out, sec_err) = run_hogman(
+        &alice_dir,
+        &[
+            "inbox",
+            "read-result",
+            "--sender",
+            &bob_hex,
+            &hex::encode(secret_id),
+            "--pen",
+            "dx-pen",
+            "--json",
+        ],
+    )
+    .await;
+    assert!(!sec_ok, "SecretDrop MUST NEVER be returned by read-result");
+    assert!(!sec_out.contains("SECRET_DROP_CANARY_NEVER_READ_RESULT"));
+    assert!(!sec_err.contains("SECRET_DROP_CANARY_NEVER_READ_RESULT"));
+
+    // (e) Expired AgentResult was swept on read-result and exits non-zero.
+    let (exp_ok, _, exp_err) = run_hogman(
+        &alice_dir,
+        &[
+            "inbox",
+            "read-result",
+            "--sender",
+            &bob_hex,
+            &hex::encode(expired_id),
+            "--pen",
+            "dx-pen",
+            "--json",
+        ],
+    )
+    .await;
+    assert!(!exp_ok, "expired AgentResult must be swept and fail closed");
+    assert!(exp_err.contains("not found"), "stderr={exp_err}");
+
+    // (f) Missing msg_id and explicitly deleted msg_id both exit non-zero.
+    let (miss_ok, _, miss_err) = run_hogman(
+        &alice_dir,
+        &[
+            "inbox",
+            "read-result",
+            "--sender",
+            &bob_hex,
+            &"99".repeat(16),
+            "--pen",
+            "dx-pen",
+        ],
+    )
+    .await;
+    assert!(!miss_ok, "missing msg_id must exit non-zero");
+    assert!(miss_err.contains("not found"), "stderr={miss_err}");
+
+    let del_json = run_hogman_json(
+        &alice_dir,
+        &[
+            "--json",
+            "inbox",
+            "delete",
+            "--sender",
+            &bob_hex,
+            &hex::encode(json_id),
+            "--pen",
+            "dx-pen",
+        ],
+    )
+    .await;
+    assert_eq!(del_json["deleted"], true);
+
+    let (after_del_ok, _, after_del_err) = run_hogman(
+        &alice_dir,
+        &[
+            "inbox",
+            "read-result",
+            "--sender",
+            &bob_hex,
+            &hex::encode(json_id),
+            "--pen",
+            "dx-pen",
+            "--json",
+        ],
+    )
+    .await;
+    assert!(
+        !after_del_ok,
+        "deleted msg_id must exit non-zero on read-result"
+    );
+    assert!(after_del_err.contains("not found"), "stderr={after_del_err}");
+
+    // (g) Human-readable output sanitizes ANSI CSI, OSC 52, BEL, and BiDi control sequences
+    //     for both `text/plain` and `application/json` payloads.
+    let (esc_ok, esc_out, esc_err) = run_hogman(
+        &alice_dir,
+        &[
+            "inbox",
+            "read-result",
+            "--sender",
+            &bob_hex,
+            &hex::encode(escape_id),
+            "--pen",
+            "dx-pen",
+        ],
+    )
+    .await;
+    assert!(esc_ok, "human read-result text failed:\n{esc_out}\n{esc_err}");
+    assert!(!esc_out.contains('\x1b'), "raw ESC leaked:\n{esc_out}");
+    assert!(!esc_out.contains('\x07'), "raw BEL leaked:\n{esc_out}");
+    assert!(!esc_out.contains('\u{202e}'), "raw BiDi leaked:\n{esc_out}");
+    assert!(
+        esc_out.contains("\\u{1b}[31mred\\u{1b}]52;c;ZXZpbA==\\u{7} \\u{202e}spoof"),
+        "expected visibly escaped text body:\n{esc_out}"
+    );
+    assert!(esc_out.contains("App:            log-bot/v1"));
+    assert!(esc_out.contains("Content-Type:   text/plain"));
+
+    let (jesc_ok, jesc_out, jesc_err) = run_hogman(
+        &alice_dir,
+        &[
+            "inbox",
+            "read-result",
+            "--sender",
+            &bob_hex,
+            &hex::encode(json_escape_id),
+            "--pen",
+            "dx-pen",
+        ],
+    )
+    .await;
+    assert!(
+        jesc_ok,
+        "human read-result json failed:\n{jesc_out}\n{jesc_err}"
+    );
+    assert!(!jesc_out.contains('\x1b'), "raw ESC leaked:\n{jesc_out}");
+    assert!(!jesc_out.contains('\x07'), "raw BEL leaked:\n{jesc_out}");
+    assert!(!jesc_out.contains('\u{202e}'), "raw BiDi leaked:\n{jesc_out}");
+    assert!(jesc_out.contains("\\u{202e}spoof"), "BiDi must be escaped:\n{jesc_out}");
+
     reg.shutdown().await;
 }

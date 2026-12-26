@@ -2377,10 +2377,11 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
             .map(|a| a.get_id().as_str().to_owned())
             .collect();
         let max_flags = match path {
+            "hogman listen" => 9,
             "hogman msg" => 6,
             "hogman inbox" => 6,
             "hogman knock" => 5,
-            "hogman init" | "hogman share" | "hogman listen" => 4,
+            "hogman init" | "hogman share" | "hogman dial" => 4,
             _ => 3,
         };
         assert!(
@@ -3334,6 +3335,8 @@ fn status_render_aligns_rows_dims_metadata_formats_delete_time_and_wraps_notices
         pens: vec![PenStatusView {
             pen_slug: "myfarm".to_owned(),
             pen_apex: "p.hogpen.network".to_owned(),
+            group_id: "11".repeat(32),
+            this_peer_id: "aa".repeat(32),
             status: "pending delete".to_owned(),
             delete_seq: Some(7),
             delete_at_unix: Some(1_750_000_000),
@@ -3541,6 +3544,8 @@ fn status_and_share_list_surface_orphaned_share_slugs_with_assign_hint() {
         pens: vec![PenStatusView {
             pen_slug: "myfarm".to_owned(),
             pen_apex: "p.hogpen.network".to_owned(),
+            group_id: "22".repeat(32),
+            this_peer_id: "bb".repeat(32),
             status: "active".to_owned(),
             delete_seq: None,
             delete_at_unix: None,
@@ -3901,4 +3906,56 @@ async fn step2a_publish_host_share_persists_identity_headers_and_rejects_lan_wit
     assert!(lan_spec.identity_headers.enabled);
 
     let _ = std::fs::remove_dir_all(&state_dir);
+}
+
+#[test]
+fn run001_listen_dial_dev_flags_visible_and_inbox_standalone_hidden_in_help() {
+    use clap::CommandFactory;
+
+    let mut root = Cli::command();
+
+    // FRIC-007: developer-facing `listen` flags are visible in `hogman listen --help`.
+    let listen_help = root
+        .find_subcommand_mut("listen")
+        .unwrap()
+        .render_help()
+        .to_string();
+    for visible_flag in [
+        "--max-streams-per-peer",
+        "--max-concurrent-streams",
+        "--max-body-bytes",
+        "--allow-loopback-identity-headers",
+        "--allow-relay",
+    ] {
+        assert!(
+            listen_help.contains(visible_flag),
+            "listen --help must expose {visible_flag}:\n{listen_help}"
+        );
+    }
+
+    // FRIC-007: `dial --http` is visible in `hogman dial --help`.
+    let dial_help = root
+        .find_subcommand_mut("dial")
+        .unwrap()
+        .render_help()
+        .to_string();
+    assert!(
+        dial_help.contains("--http"),
+        "dial --help must expose --http:\n{dial_help}"
+    );
+
+    // `inbox --standalone` stays intentionally hidden; `inbox read-result` is visible.
+    let inbox_help = root
+        .find_subcommand_mut("inbox")
+        .unwrap()
+        .render_help()
+        .to_string();
+    assert!(
+        !inbox_help.contains("--standalone"),
+        "inbox --help must keep --standalone hidden:\n{inbox_help}"
+    );
+    assert!(
+        inbox_help.contains("read-result"),
+        "inbox --help must expose read-result subcommand:\n{inbox_help}"
+    );
 }

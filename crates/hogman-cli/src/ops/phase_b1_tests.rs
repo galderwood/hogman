@@ -5339,3 +5339,948 @@ async fn d106_r2_recover_after_thief_revoked_local_device_stays_quarantined_and_
 
     fx.shutdown().await;
 }
+
+fn write_private_0600_bytes(path: &std::path::Path, bytes: &[u8]) {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(path, bytes).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+fn make_unix_socket_share(fqdn: &str, sock_path: &str, gid: u32) -> hogman_hostd::config::ShareConfig {
+    hogman_hostd::config::ShareConfig {
+        fqdn: fqdn.to_owned(),
+        scope: hogman_hostd::config::ShareScope::RootPen,
+        target: hogman_hostd::config::UpstreamTarget::UnixSocket {
+            path: PathBuf::from(sock_path),
+            upstream_host: None,
+            access_mode: hogman_hostd::sidecar::UnixSocketAccessMode::SharedGid { gid },
+            peer_cred_policy: hogman_hostd::sidecar::UnixPeerCredPolicy::shared_gid(
+                Some(hogman_hostd::sidecar::SIDECAR_UID),
+                gid,
+            ),
+        },
+        identity_headers: Default::default(),
+        set_cookie_guard: Default::default(),
+    }
+}
+
+#[tokio::test]
+async fn i160_publish_hostd_shares_inline_unix_socket_idempotent_and_member_sync() {
+    use axum::http::StatusCode;
+    use crate::ops::{
+        InitHostdConfigRequest, PublishHostdSharesRequest, default_hostd_pid_path,
+        default_shares_file_path, init_hostd_config, list_effective_shares, publish_hostd_shares,
+    };
+
+    let fx = LivePenFixture::setup(true).await;
+
+    // Enroll a dedicated server host (auto-receives a 90-day RootPen CertGrant) and a second
+    // member client that will verify published shares after sync.
+    let (host_dir, host_pk, host_approve) = fx
+        .enroll_device(
+            "sealed-host",
+            "ops",
+            "sealed-box",
+            true,
+            None,
+            ApproveCommitOptions::default(),
+        )
+        .await;
+    assert!(host_approve.auto_cert_grant_id.is_some());
+
+    let (member_dir, _member_pk, _) = fx
+        .enroll_device(
+            "member-client",
+            "bob",
+            "bob-laptop",
+            false,
+            None,
+            ApproveCommitOptions::default(),
+        )
+        .await;
+
+    let mut host_store = ClientStore::open(host_dir.clone()).unwrap();
+    let host_kc = LocalFileKeychain::open(host_dir.join("keys")).unwrap();
+
+    // Generate 0600 hostd.json and hostd.key, then patch hostd.json with an inline sealed
+    // UnixSocket share (shared_gid + peer_cred_policy) and sealed_sidecar = true.
+    let cfg_path = host_dir.join("hostd.json");
+    let key_path = host_dir.join("hostd.key");
+    init_hostd_config(
+        &mut host_store,
+        &host_kc,
+        InitHostdConfigRequest {
+            pen: "myfarm".to_owned(),
+            out_path: cfg_path.clone(),
+            key_out_path: key_path.clone(),
+            acme_ns1: None,
+            acme_dir: None,
+            acme_storage_dir: None,
+            acme_contact: None,
+            bind_addrs: Vec::new(),
+            allow_insecure_http: true,
+            force: false,
+        },
+    )
+    .expect("init_hostd_config for sealed host");
+
+    let mut hostd_cfg = hogman_hostd::config::HostdConfig::load_from_file(&cfg_path).unwrap();
+    hostd_cfg.sealed_sidecar = true;
+    hostd_cfg.shares.push(make_unix_socket_share(
+        "fleet--myfarm.pens.example",
+        "/run/hogman-in/fleet.sock",
+        999,
+    ));
+    let before_bytes = serde_json::to_vec_pretty(&hostd_cfg).unwrap();
+    write_private_0600_bytes(&cfg_path, &before_bytes);
+
+    let shares_file_path = default_shares_file_path(&host_dir, &fx.group_id);
+    let pid_file_path = default_hostd_pid_path(&shares_file_path);
+    assert!(
+        !shares_file_path.exists(),
+        "shares.json must not exist prior to publish_hostd_shares"
+    );
+
+    // 1. First publish (omitting --pen so pen resolves strictly via cfg.group_id).
+    let out1 = publish_hostd_shares(
+        &mut host_store,
+        &host_kc,
+        PublishHostdSharesRequest {
+            config_path: cfg_path.clone(),
+            pen: None,
+            key_file_override: None,
+            shares_file_override: None,
+            offline: false,
+            allow_insecure_http: true,
+        },
+    )
+    .await
+    .expect("first publish_hostd_shares must succeed");
+
+    assert!(out1.changed);
+    assert!(out1.registry_synced);
+    assert_eq!(out1.group_id, fx.group_id);
+    assert_eq!(out1.pen_slug, "myfarm");
+    assert_eq!(out1.host_pubkey, host_pk);
+    assert_eq!(out1.shares_seq, 1);
+    assert_eq!(out1.gmk_epoch, 1);
+    assert_eq!(out1.shares.len(), 1);
+    assert_eq!(out1.shares[0].slug, "fleet");
+    assert_eq!(out1.shares[0].fqdn, "fleet--myfarm.pens.example");
+    assert_eq!(out1.shares[0].url, "https://fleet--myfarm.pens.example/");
+    assert_eq!(out1.shares[0].kind, HostShareKind::Web);
+    assert_eq!(out1.shares[0].game_proto, None);
+    assert_eq!(out1.shares[0].default_port, None);
+
+    // Verify strictly read-only on hostd files: hostd.json byte-for-byte identical,
+    // shares.json and hostd.pid NOT created.
+    assert_eq!(
+        std::fs::read(&cfg_path).unwrap(),
+        before_bytes,
+        "hostd.json must remain byte-for-byte identical"
+    );
+    assert!(
+        !shares_file_path.exists(),
+        "publish_hostd_shares must NOT create shares.json"
+    );
+    assert!(
+        !pid_file_path.exists(),
+        "publish_hostd_shares must NOT create hostd.pid"
+    );
+
+    // 2. Second member client syncs the pen and sees `fleet` (HostShareKind::Web) in list_effective_shares!
+    let mut member_store = ClientStore::open(member_dir.clone()).unwrap();
+    let member_kc = LocalFileKeychain::open(member_dir.join("keys")).unwrap();
+    sync_pen_once(&mut member_store, &member_kc, "myfarm", None, false, true)
+        .await
+        .expect("member sync must succeed");
+    let member_shares = list_effective_shares(&mut member_store, "myfarm").unwrap();
+    assert_eq!(member_shares.len(), 1);
+    assert_eq!(member_shares[0].share_slug, "fleet");
+    assert_eq!(member_shares[0].fqdn, "fleet--myfarm.pens.example");
+    assert_eq!(member_shares[0].kind, HostShareKind::Web);
+    assert_eq!(member_shares[0].host_pubkey, host_pk);
+
+    // 3. Idempotency: re-running with unchanged hostd.json MUST NOT issue a PUT or bump shares_seq!
+    //    Inject a 500 fault on PUT /hosts/{pk}/shares to prove zero PUT traffic happens.
+    fx.registry.set_put_host_shares_status(Some((
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "must not PUT when shares are unchanged".to_owned(),
+    )));
+    let out2 = publish_hostd_shares(
+        &mut host_store,
+        &host_kc,
+        PublishHostdSharesRequest {
+            config_path: cfg_path.clone(),
+            pen: Some("myfarm".to_owned()),
+            key_file_override: None,
+            shares_file_override: None,
+            offline: false,
+            allow_insecure_http: true,
+        },
+    )
+    .await
+    .expect("idempotent second publish_hostd_shares must succeed without calling PUT");
+    assert!(!out2.changed, "unchanged publish must report changed=false");
+    assert!(out2.registry_synced);
+    assert_eq!(out2.shares_seq, 1, "unchanged publish must not bump shares_seq");
+    assert_eq!(out2.shares, out1.shares);
+    fx.registry.set_put_host_shares_status(None);
+
+    // 4. Modifying hostd.json (adding a second UnixSocket share) bumps shares_seq -> 2 (changed=true),
+    //    and preserves an existing display_name override from cached_host_shares.
+    host_store
+        .mutate_pen_atomic(&fx.group_id, |r| {
+            if let Some(entries) = r.cached_host_shares.get_mut(&host_pk)
+                && let Some(fleet) = entries.iter_mut().find(|e| e.slug == "fleet")
+            {
+                fleet.display_name = Some("Fleet Console".to_owned());
+            }
+            Ok(())
+        })
+        .unwrap();
+    hostd_cfg.shares.push(make_unix_socket_share(
+        "status--myfarm.pens.example",
+        "/run/hogman-in/status.sock",
+        999,
+    ));
+    write_private_0600_bytes(&cfg_path, &serde_json::to_vec_pretty(&hostd_cfg).unwrap());
+
+    let out3 = publish_hostd_shares(
+        &mut host_store,
+        &host_kc,
+        PublishHostdSharesRequest {
+            config_path: cfg_path.clone(),
+            pen: None,
+            key_file_override: None,
+            shares_file_override: None,
+            offline: false,
+            allow_insecure_http: true,
+        },
+    )
+    .await
+    .expect("modified publish_hostd_shares must succeed");
+    assert!(out3.changed);
+    assert_eq!(out3.shares_seq, 2);
+    assert_eq!(out3.shares.len(), 2);
+    assert_eq!(out3.shares[0].slug, "fleet");
+    assert_eq!(out3.shares[0].display_name.as_deref(), Some("Fleet Console"));
+    assert_eq!(out3.shares[1].slug, "status");
+
+    // 5. Re-publishing with empty `shares: []` cleanly clears published shares at shares_seq = 3.
+    hostd_cfg.shares.clear();
+    write_private_0600_bytes(&cfg_path, &serde_json::to_vec_pretty(&hostd_cfg).unwrap());
+
+    let out4 = publish_hostd_shares(
+        &mut host_store,
+        &host_kc,
+        PublishHostdSharesRequest {
+            config_path: cfg_path.clone(),
+            pen: None,
+            key_file_override: None,
+            shares_file_override: None,
+            offline: false,
+            allow_insecure_http: true,
+        },
+    )
+    .await
+    .expect("empty shares publish_hostd_shares must clear published shares");
+    assert!(out4.changed);
+    assert_eq!(out4.shares_seq, 3);
+    assert!(out4.shares.is_empty());
+
+    // Member sync observes 0 effective shares after clear.
+    sync_pen_once(&mut member_store, &member_kc, "myfarm", None, false, true)
+        .await
+        .expect("member sync after clear");
+    assert!(
+        list_effective_shares(&mut member_store, "myfarm")
+            .unwrap()
+            .is_empty()
+    );
+
+    // Re-running with empty shares is also idempotent (no PUT, stays at shares_seq = 3).
+    fx.registry.set_put_host_shares_status(Some((
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "must not PUT when empty shares unchanged".to_owned(),
+    )));
+    let out5 = publish_hostd_shares(
+        &mut host_store,
+        &host_kc,
+        PublishHostdSharesRequest {
+            config_path: cfg_path,
+            pen: None,
+            key_file_override: None,
+            shares_file_override: None,
+            offline: false,
+            allow_insecure_http: true,
+        },
+    )
+    .await
+    .expect("idempotent empty publish_hostd_shares must succeed");
+    assert!(!out5.changed);
+    assert_eq!(out5.shares_seq, 3);
+    fx.registry.set_put_host_shares_status(None);
+
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn i160_publish_hostd_shares_merges_inline_and_shares_file_and_rejects_duplicates() {
+    use crate::ops::{
+        InitHostdConfigRequest, PublishHostdSharesRequest, init_hostd_config, publish_hostd_shares,
+    };
+
+    let fx = LivePenFixture::setup(true).await;
+    let (host_dir, _host_pk, _) = fx
+        .enroll_device(
+            "merge-host",
+            "ops",
+            "merge-box",
+            true,
+            None,
+            ApproveCommitOptions::default(),
+        )
+        .await;
+
+    let mut host_store = ClientStore::open(host_dir.clone()).unwrap();
+    let host_kc = LocalFileKeychain::open(host_dir.join("keys")).unwrap();
+
+    let cfg_path = host_dir.join("hostd.json");
+    let key_path = host_dir.join("hostd.key");
+    init_hostd_config(
+        &mut host_store,
+        &host_kc,
+        InitHostdConfigRequest {
+            pen: "myfarm".to_owned(),
+            out_path: cfg_path.clone(),
+            key_out_path: key_path.clone(),
+            acme_ns1: None,
+            acme_dir: None,
+            acme_storage_dir: None,
+            acme_contact: None,
+            bind_addrs: Vec::new(),
+            allow_insecure_http: true,
+            force: false,
+        },
+    )
+    .unwrap();
+
+    // Inline hostd.json shares: UnixSocket (`fleet`) + (on Unix) StaticFolder (`files`).
+    let mut hostd_cfg = hogman_hostd::config::HostdConfig::load_from_file(&cfg_path).unwrap();
+    hostd_cfg.shares.push(make_unix_socket_share(
+        "fleet--myfarm.pens.example",
+        "/run/hogman-in/fleet.sock",
+        999,
+    ));
+
+    #[cfg(unix)]
+    let folder_root = {
+        let dir = unique_tmp_dir("hm-i160-folder");
+        std::fs::canonicalize(&dir).unwrap_or(dir)
+    };
+    #[cfg(unix)]
+    hostd_cfg.shares.push(hogman_hostd::config::ShareConfig {
+        fqdn: "files--myfarm.pens.example".to_owned(),
+        scope: hogman_hostd::config::ShareScope::RootPen,
+        target: hogman_hostd::config::UpstreamTarget::StaticFolder {
+            root_dir: folder_root.clone(),
+            allow_directory_listing: true,
+            download_only: false,
+            trusted_site: false,
+        },
+        identity_headers: Default::default(),
+        set_cookie_guard: Default::default(),
+    });
+    write_private_0600_bytes(&cfg_path, &serde_json::to_vec_pretty(&hostd_cfg).unwrap());
+
+    // Local 0600 shares.json with a Web share (`docs`) and Game share (`arena`).
+    let custom_shares_path = host_dir.join("custom-shares.json");
+    let mut local_shares = LocalSharesFile::empty(Some("myfarm".to_owned()));
+    local_shares.upsert_share(LocalShareSpec {
+        slug: "docs".to_owned(),
+        fqdn: Some("docs--myfarm.pens.example".to_owned()),
+        kind: LocalShareKind::Web,
+        upstream_url: Some("http://127.0.0.1:8080".to_owned()),
+        upstream_host: None,
+        upstream_ca_pem: None,
+        upstream_cert_sha256: None,
+        upstream_server_name: None,
+        root_dir: None,
+        allow_directory_listing: false,
+        download_only: false,
+        trusted_site: false,
+        game_proto: None,
+        backend_addr: None,
+        identity_headers: LocalIdentityHeaderConfig::default(),
+        set_cookie_guard: LocalSetCookieGuardMode::Strip,
+    });
+    local_shares.upsert_share(LocalShareSpec {
+        slug: "arena".to_owned(),
+        fqdn: Some("arena--myfarm.pens.example".to_owned()),
+        kind: LocalShareKind::Game,
+        upstream_url: None,
+        upstream_host: None,
+        upstream_ca_pem: None,
+        upstream_cert_sha256: None,
+        upstream_server_name: None,
+        root_dir: None,
+        allow_directory_listing: false,
+        download_only: false,
+        trusted_site: false,
+        game_proto: Some("udp".to_owned()),
+        backend_addr: Some("127.0.0.1:27015".to_owned()),
+        identity_headers: LocalIdentityHeaderConfig::default(),
+        set_cookie_guard: LocalSetCookieGuardMode::Strip,
+    });
+    let shares_before = serde_json::to_vec_pretty(&local_shares).unwrap();
+    write_private_0600_bytes(&custom_shares_path, &shares_before);
+
+    let out = publish_hostd_shares(
+        &mut host_store,
+        &host_kc,
+        PublishHostdSharesRequest {
+            config_path: cfg_path.clone(),
+            pen: None,
+            key_file_override: None,
+            shares_file_override: Some(custom_shares_path.clone()),
+            offline: false,
+            allow_insecure_http: true,
+        },
+    )
+    .await
+    .expect("merged inline + shares_file publish must succeed");
+
+    assert!(out.changed);
+    assert_eq!(out.shares_seq, 1);
+    assert_eq!(
+        std::fs::read(&custom_shares_path).unwrap(),
+        shares_before,
+        "shares_file must not be modified by publish_hostd_shares"
+    );
+
+    let slugs: Vec<&str> = out.shares.iter().map(|s| s.slug.as_str()).collect();
+    #[cfg(unix)]
+    assert_eq!(slugs, vec!["arena", "docs", "files", "fleet"]);
+    #[cfg(not(unix))]
+    assert_eq!(slugs, vec!["arena", "docs", "fleet"]);
+
+    let arena = out.shares.iter().find(|s| s.slug == "arena").unwrap();
+    assert_eq!(arena.kind, HostShareKind::Game);
+    assert_eq!(arena.game_proto, Some(GameProtocol::Udp));
+    assert_eq!(arena.default_port, Some(27015));
+
+    let docs = out.shares.iter().find(|s| s.slug == "docs").unwrap();
+    assert_eq!(docs.kind, HostShareKind::Web);
+
+    let fleet = out.shares.iter().find(|s| s.slug == "fleet").unwrap();
+    assert_eq!(fleet.kind, HostShareKind::Web);
+
+    #[cfg(unix)]
+    {
+        let files = out.shares.iter().find(|s| s.slug == "files").unwrap();
+        assert_eq!(files.kind, HostShareKind::Folder);
+    }
+
+    // Duplicate FQDN across hostd.json and shares_file MUST fail closed!
+    local_shares.upsert_share(LocalShareSpec {
+        slug: "fleet".to_owned(),
+        fqdn: Some("fleet--myfarm.pens.example".to_owned()),
+        kind: LocalShareKind::Web,
+        upstream_url: Some("http://127.0.0.1:9090".to_owned()),
+        upstream_host: None,
+        upstream_ca_pem: None,
+        upstream_cert_sha256: None,
+        upstream_server_name: None,
+        root_dir: None,
+        allow_directory_listing: false,
+        download_only: false,
+        trusted_site: false,
+        game_proto: None,
+        backend_addr: None,
+        identity_headers: LocalIdentityHeaderConfig::default(),
+        set_cookie_guard: LocalSetCookieGuardMode::Strip,
+    });
+    write_private_0600_bytes(
+        &custom_shares_path,
+        &serde_json::to_vec_pretty(&local_shares).unwrap(),
+    );
+
+    let dup_err = publish_hostd_shares(
+        &mut host_store,
+        &host_kc,
+        PublishHostdSharesRequest {
+            config_path: cfg_path.clone(),
+            pen: None,
+            key_file_override: None,
+            shares_file_override: Some(custom_shares_path),
+            offline: false,
+            allow_insecure_http: true,
+        },
+    )
+    .await
+    .expect_err("duplicate FQDN across hostd.json and shares_file must fail closed");
+    assert!(
+        format!("{dup_err:#}").contains("duplicate share FQDN"),
+        "unexpected duplicate error: {dup_err:#}"
+    );
+
+    // Folder share pointing inside ClientStore root_dir must fail closed!
+    #[cfg(unix)]
+    {
+        let mut bad_folder_cfg = hostd_cfg.clone();
+        bad_folder_cfg.shares = vec![hogman_hostd::config::ShareConfig {
+            fqdn: "leak--myfarm.pens.example".to_owned(),
+            scope: hogman_hostd::config::ShareScope::RootPen,
+            target: hogman_hostd::config::UpstreamTarget::StaticFolder {
+                root_dir: std::fs::canonicalize(&host_dir).unwrap_or(host_dir.clone()),
+                allow_directory_listing: true,
+                download_only: false,
+                trusted_site: false,
+            },
+            identity_headers: Default::default(),
+            set_cookie_guard: Default::default(),
+        }];
+        let bad_folder_cfg_path = host_dir.join("bad-folder-hostd.json");
+        write_private_0600_bytes(
+            &bad_folder_cfg_path,
+            &serde_json::to_vec_pretty(&bad_folder_cfg).unwrap(),
+        );
+        assert!(
+            publish_hostd_shares(
+                &mut host_store,
+                &host_kc,
+                PublishHostdSharesRequest {
+                    config_path: bad_folder_cfg_path,
+                    pen: None,
+                    key_file_override: None,
+                    shares_file_override: None,
+                    offline: true,
+                    allow_insecure_http: true,
+                },
+            )
+            .await
+            .is_err(),
+            "folder share exposing ClientStore state_dir must fail closed"
+        );
+        let _ = std::fs::remove_dir_all(&folder_root);
+    }
+
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn i160_publish_hostd_shares_fail_closed_and_cc10_and_offline_idempotency() {
+    use axum::http::StatusCode;
+    use crate::ops::{
+        InitHostdConfigRequest, PublishHostdSharesRequest, init_hostd_config, publish_hostd_shares,
+    };
+
+    let fx = LivePenFixture::setup(true).await;
+
+    // Host device (is_host = true) and non-host device (is_host = false).
+    let (host_dir, host_pk, _) = fx
+        .enroll_device(
+            "guard-host",
+            "ops",
+            "guard-box",
+            true,
+            None,
+            ApproveCommitOptions::default(),
+        )
+        .await;
+    let (client_only_dir, _client_pk, _) = fx
+        .enroll_device(
+            "client-only",
+            "carol",
+            "carol-laptop",
+            false,
+            None,
+            ApproveCommitOptions::default(),
+        )
+        .await;
+
+    let mut host_store = ClientStore::open(host_dir.clone()).unwrap();
+    let host_kc = LocalFileKeychain::open(host_dir.join("keys")).unwrap();
+
+    let cfg_path = host_dir.join("hostd.json");
+    let key_path = host_dir.join("hostd.key");
+    init_hostd_config(
+        &mut host_store,
+        &host_kc,
+        InitHostdConfigRequest {
+            pen: "myfarm".to_owned(),
+            out_path: cfg_path.clone(),
+            key_out_path: key_path.clone(),
+            acme_ns1: None,
+            acme_dir: None,
+            acme_storage_dir: None,
+            acme_contact: None,
+            bind_addrs: Vec::new(),
+            allow_insecure_http: true,
+            force: false,
+        },
+    )
+    .unwrap();
+
+    let mut base_cfg = hogman_hostd::config::HostdConfig::load_from_file(&cfg_path).unwrap();
+    base_cfg.shares.push(make_unix_socket_share(
+        "fleet--myfarm.pens.example",
+        "/run/hogman-in/fleet.sock",
+        999,
+    ));
+    write_private_0600_bytes(&cfg_path, &serde_json::to_vec_pretty(&base_cfg).unwrap());
+
+    // 1. Mismatched hostd.key (via --key-file override) MUST fail closed.
+    let wrong_sk = Ed25519SecretKey::generate().unwrap();
+    let wrong_key_path = host_dir.join("wrong.key");
+    write_private_0600_bytes(
+        &wrong_key_path,
+        format!("{}\n", hex::encode(wrong_sk.as_bytes())).as_bytes(),
+    );
+    let err_key = publish_hostd_shares(
+        &mut host_store,
+        &host_kc,
+        PublishHostdSharesRequest {
+            config_path: cfg_path.clone(),
+            pen: None,
+            key_file_override: Some(wrong_key_path),
+            shares_file_override: None,
+            offline: true,
+            allow_insecure_http: true,
+        },
+    )
+    .await
+    .expect_err("mismatched hostd.key must fail closed");
+    assert!(
+        err_key.to_string().contains("does not match local pen"),
+        "unexpected error: {err_key:#}"
+    );
+
+    // 2. Mismatched --pen (different pen in ClientStore) vs cfg.group_id MUST fail closed.
+    let other_gid = hogman_dag::GroupId::generate().unwrap();
+    let other_owner = Ed25519SecretKey::generate().unwrap();
+    let other_rec = PenClientRecord::new_joined_pin(
+        other_gid,
+        EntryHash([0x22; 32]),
+        other_owner.public_key(),
+        host_pk,
+    );
+    let mut other_rec = other_rec;
+    other_rec.pen_slug = "otherpen".to_owned();
+    other_rec.pen_apex = "pens.example".to_owned();
+    host_store.upsert_pen(other_rec).unwrap();
+
+    let err_pen = publish_hostd_shares(
+        &mut host_store,
+        &host_kc,
+        PublishHostdSharesRequest {
+            config_path: cfg_path.clone(),
+            pen: Some("otherpen".to_owned()),
+            key_file_override: None,
+            shares_file_override: None,
+            offline: true,
+            allow_insecure_http: true,
+        },
+    )
+    .await
+    .expect_err("mismatched --pen vs cfg.group_id must fail closed");
+    assert!(
+        err_pen.to_string().contains("does not match hostd config group_id"),
+        "unexpected error: {err_pen:#}"
+    );
+
+    // 3. Mismatched pinned_genesis_hash MUST fail closed.
+    let mut bad_gen_cfg = base_cfg.clone();
+    bad_gen_cfg.pinned_genesis_hash = Some(EntryHash([0x99; 32]));
+    let bad_gen_path = host_dir.join("bad-genesis.json");
+    write_private_0600_bytes(
+        &bad_gen_path,
+        &serde_json::to_vec_pretty(&bad_gen_cfg).unwrap(),
+    );
+    let err_gen = publish_hostd_shares(
+        &mut host_store,
+        &host_kc,
+        PublishHostdSharesRequest {
+            config_path: bad_gen_path,
+            pen: None,
+            key_file_override: None,
+            shares_file_override: None,
+            offline: true,
+            allow_insecure_http: true,
+        },
+    )
+    .await
+    .expect_err("mismatched pinned_genesis_hash must fail closed");
+    assert!(
+        err_gen.to_string().contains("pinned_genesis_hash"),
+        "unexpected error: {err_gen:#}"
+    );
+
+    // 4. Mismatched pinned_pk_owner MUST fail closed.
+    let mut bad_owner_cfg = base_cfg.clone();
+    bad_owner_cfg.pinned_pk_owner = Some(Ed25519SecretKey::generate().unwrap().public_key());
+    let bad_owner_path = host_dir.join("bad-owner.json");
+    write_private_0600_bytes(
+        &bad_owner_path,
+        &serde_json::to_vec_pretty(&bad_owner_cfg).unwrap(),
+    );
+    let err_owner = publish_hostd_shares(
+        &mut host_store,
+        &host_kc,
+        PublishHostdSharesRequest {
+            config_path: bad_owner_path,
+            pen: None,
+            key_file_override: None,
+            shares_file_override: None,
+            offline: true,
+            allow_insecure_http: true,
+        },
+    )
+    .await
+    .expect_err("mismatched pinned_pk_owner must fail closed");
+    assert!(
+        err_owner.to_string().contains("pinned_pk_owner"),
+        "unexpected error: {err_owner:#}"
+    );
+
+    // 5. Share FQDN with wrong pen slug MUST fail closed.
+    let mut wrong_pen_share_cfg = base_cfg.clone();
+    wrong_pen_share_cfg.shares = vec![make_unix_socket_share(
+        "fleet--wrongpen.pens.example",
+        "/run/hogman-in/fleet.sock",
+        999,
+    )];
+    let wrong_pen_share_path = host_dir.join("wrong-pen-share.json");
+    write_private_0600_bytes(
+        &wrong_pen_share_path,
+        &serde_json::to_vec_pretty(&wrong_pen_share_cfg).unwrap(),
+    );
+    let err_fqdn_pen = publish_hostd_shares(
+        &mut host_store,
+        &host_kc,
+        PublishHostdSharesRequest {
+            config_path: wrong_pen_share_path,
+            pen: None,
+            key_file_override: None,
+            shares_file_override: None,
+            offline: true,
+            allow_insecure_http: true,
+        },
+    )
+    .await
+    .expect_err("share FQDN with wrong pen slug must fail closed");
+    assert!(
+        err_fqdn_pen.to_string().contains("targets pen"),
+        "unexpected error: {err_fqdn_pen:#}"
+    );
+
+    // 6. Non-0600 hostd.json and symlink hostd.json MUST fail closed (Unix).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let world_readable_path = host_dir.join("insecure-hostd.json");
+        std::fs::write(
+            &world_readable_path,
+            serde_json::to_vec_pretty(&base_cfg).unwrap(),
+        )
+        .unwrap();
+        std::fs::set_permissions(&world_readable_path, std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        assert!(
+            publish_hostd_shares(
+                &mut host_store,
+                &host_kc,
+                PublishHostdSharesRequest {
+                    config_path: world_readable_path,
+                    pen: None,
+                    key_file_override: None,
+                    shares_file_override: None,
+                    offline: true,
+                    allow_insecure_http: true,
+                },
+            )
+            .await
+            .is_err(),
+            "0644 hostd.json must fail closed"
+        );
+
+        let symlink_path = host_dir.join("symlink-hostd.json");
+        std::os::unix::fs::symlink(&cfg_path, &symlink_path).unwrap();
+        assert!(
+            publish_hostd_shares(
+                &mut host_store,
+                &host_kc,
+                PublishHostdSharesRequest {
+                    config_path: symlink_path,
+                    pen: None,
+                    key_file_override: None,
+                    shares_file_override: None,
+                    offline: true,
+                    allow_insecure_http: true,
+                },
+            )
+            .await
+            .is_err(),
+            "symlink hostd.json must fail closed"
+        );
+    }
+
+    // 7. Non-host device (is_host = false) MUST fail closed even with --force generated hostd.json.
+    let mut non_host_store = ClientStore::open(client_only_dir.clone()).unwrap();
+    let non_host_kc = LocalFileKeychain::open(client_only_dir.join("keys")).unwrap();
+    let non_host_cfg_path = client_only_dir.join("hostd.json");
+    let non_host_key_path = client_only_dir.join("hostd.key");
+    init_hostd_config(
+        &mut non_host_store,
+        &non_host_kc,
+        InitHostdConfigRequest {
+            pen: "myfarm".to_owned(),
+            out_path: non_host_cfg_path.clone(),
+            key_out_path: non_host_key_path,
+            acme_ns1: None,
+            acme_dir: None,
+            acme_storage_dir: None,
+            acme_contact: None,
+            bind_addrs: Vec::new(),
+            allow_insecure_http: true,
+            force: true,
+        },
+    )
+    .unwrap();
+    let err_non_host = publish_hostd_shares(
+        &mut non_host_store,
+        &non_host_kc,
+        PublishHostdSharesRequest {
+            config_path: non_host_cfg_path,
+            pen: None,
+            key_file_override: None,
+            shares_file_override: None,
+            offline: false,
+            allow_insecure_http: true,
+        },
+    )
+    .await
+    .expect_err("non-host device must fail closed");
+    assert!(
+        err_non_host.to_string().contains("Hosting is not enabled"),
+        "unexpected error: {err_non_host:#}"
+    );
+
+    // 8. CC-10: failed registry PUT MUST fail closed AND leave local_host_shares_seq and
+    //    cached_host_shares completely untouched!
+    fx.registry.set_put_host_shares_status(Some((
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "simulated registry PUT failure".to_owned(),
+    )));
+    assert!(
+        publish_hostd_shares(
+            &mut host_store,
+            &host_kc,
+            PublishHostdSharesRequest {
+                config_path: cfg_path.clone(),
+                pen: None,
+                key_file_override: None,
+                shares_file_override: None,
+                offline: false,
+                allow_insecure_http: true,
+            },
+        )
+        .await
+        .is_err(),
+        "failed registry PUT must return Err"
+    );
+    fx.registry.set_put_host_shares_status(None);
+
+    host_store.reload().unwrap();
+    let rec_after_fail = host_store.get_pen(&fx.group_id).unwrap();
+    assert_eq!(
+        rec_after_fail.local_host_shares_seq, 0,
+        "CC-10: failed PUT must NOT advance local_host_shares_seq"
+    );
+    assert!(
+        !rec_after_fail.cached_host_shares.contains_key(&host_pk),
+        "CC-10: failed PUT must NOT populate cached_host_shares"
+    );
+
+    // 9. Offline mode + offline idempotency:
+    //    1st offline call -> changed=true, shares_seq=1, registry_synced=false.
+    //    2nd offline call (unchanged) -> changed=false, shares_seq=1, registry_synced=false.
+    //    3rd offline call (modified) -> changed=true, shares_seq=2, registry_synced=false.
+    let off1 = publish_hostd_shares(
+        &mut host_store,
+        &host_kc,
+        PublishHostdSharesRequest {
+            config_path: cfg_path.clone(),
+            pen: None,
+            key_file_override: None,
+            shares_file_override: None,
+            offline: true,
+            allow_insecure_http: true,
+        },
+    )
+    .await
+    .expect("first offline publish must succeed");
+    assert!(off1.changed);
+    assert!(!off1.registry_synced);
+    assert_eq!(off1.shares_seq, 1);
+
+    let off2 = publish_hostd_shares(
+        &mut host_store,
+        &host_kc,
+        PublishHostdSharesRequest {
+            config_path: cfg_path.clone(),
+            pen: None,
+            key_file_override: None,
+            shares_file_override: None,
+            offline: true,
+            allow_insecure_http: true,
+        },
+    )
+    .await
+    .expect("second offline publish (unchanged) must succeed");
+    assert!(
+        !off2.changed,
+        "unchanged offline publish must report changed=false"
+    );
+    assert!(!off2.registry_synced);
+    assert_eq!(
+        off2.shares_seq, 1,
+        "unchanged offline publish must NOT bump shares_seq"
+    );
+
+    base_cfg.shares.push(make_unix_socket_share(
+        "metrics--myfarm.pens.example",
+        "/run/hogman-in/metrics.sock",
+        999,
+    ));
+    write_private_0600_bytes(&cfg_path, &serde_json::to_vec_pretty(&base_cfg).unwrap());
+
+    let off3 = publish_hostd_shares(
+        &mut host_store,
+        &host_kc,
+        PublishHostdSharesRequest {
+            config_path: cfg_path,
+            pen: None,
+            key_file_override: None,
+            shares_file_override: None,
+            offline: true,
+            allow_insecure_http: true,
+        },
+    )
+    .await
+    .expect("modified offline publish must succeed");
+    assert!(off3.changed);
+    assert!(!off3.registry_synced);
+    assert_eq!(off3.shares_seq, 2);
+    assert_eq!(off3.shares.len(), 2);
+
+    fx.shutdown().await;
+}

@@ -15,12 +15,13 @@ use hogman_dag::names::ShareLabel;
 
 use crate::config::resolve_effective_pen_arg;
 use crate::ops::{
-    InitHostdConfigRequest, PenTarget, PublishHostShareRequest, PublishShareTarget,
-    ShareCertStatus, add_share, assign_share, compute_retry_wait_minutes,
-    default_acme_ns1_for_init_config, default_cert_status_path, default_shares_file_path,
-    init_hostd_config, list_effective_shares, list_shares, load_cert_status_file_optional,
-    parse_pen_target, poll_share_cert_status, publish_host_share, remove_host_share, remove_share,
-    resolve_pen, unix_now_secs, validate_identity_headers_for_web_url,
+    InitHostdConfigRequest, PenTarget, PublishHostShareRequest, PublishHostdSharesOutcome,
+    PublishHostdSharesRequest, PublishShareTarget, ShareCertStatus, add_share, assign_share,
+    compute_retry_wait_minutes, default_acme_ns1_for_init_config, default_cert_status_path,
+    default_shares_file_path, init_hostd_config, list_effective_shares, list_shares,
+    load_cert_status_file_optional, parse_pen_target, poll_share_cert_status, publish_host_share,
+    publish_hostd_shares, remove_host_share, remove_share, resolve_pen, unix_now_secs,
+    validate_identity_headers_for_web_url,
 };
 use crate::pac::{PacPenEntry, generate_static_pac};
 use crate::state::{ClientStore, LocalFileKeychain, canonical_share_scope_key};
@@ -929,20 +930,96 @@ pub(crate) fn format_share_list_line(
     }
 }
 
-pub(super) fn run_hostd(ctx: &CliContext, action: HostdCommand) -> anyhow::Result<()> {
+pub(crate) fn format_publish_hostd_shares_output(
+    out: &PublishHostdSharesOutcome,
+    json: bool,
+    verbose: bool,
+) -> anyhow::Result<String> {
+    if json {
+        return Ok(serde_json::to_string_pretty(out)?);
+    }
+
+    let safe_pen = sanitize_cli_display(&out.pen_slug);
+    let offline_note = if out.registry_synced {
+        ""
+    } else {
+        " (offline)"
+    };
+    let host_label = if verbose {
+        format!("host_pubkey={}", out.host_pubkey.to_hex())
+    } else {
+        format!(
+            "host [{}]",
+            super::style::short_hex_fingerprint(&out.host_pubkey.to_hex())
+        )
+    };
+    let status_verb = if out.changed {
+        if out.shares.is_empty() {
+            "Published 0 shares (cleared)"
+        } else if out.shares.len() == 1 {
+            "Published 1 share"
+        } else {
+            "Published shares"
+        }
+    } else {
+        "Shares unchanged"
+    };
+    let count_suffix = if out.changed && out.shares.len() > 1 {
+        format!(" ({})", out.shares.len())
+    } else if !out.changed {
+        format!(" ({} share(s))", out.shares.len())
+    } else {
+        String::new()
+    };
+    let trailing = if out.shares.is_empty() { "." } else { ":" };
+    let mut lines = Vec::with_capacity(out.shares.len() + 1);
+    if verbose {
+        lines.push(format!(
+            "{status_verb}{count_suffix} for pen '{safe_pen}' ({host_label}, gmk_epoch={}, shares_seq={}, changed={}, registry_synced={}){trailing}",
+            out.gmk_epoch, out.shares_seq, out.changed, out.registry_synced,
+        ));
+    } else {
+        lines.push(format!(
+            "{status_verb}{count_suffix} for pen '{safe_pen}' ({host_label}, gmk_epoch={}, shares_seq={}){offline_note}{trailing}",
+            out.gmk_epoch, out.shares_seq,
+        ));
+    }
+
+    for share in &out.shares {
+        let kind_label = match share.kind {
+            HostShareKind::Web => "web".to_owned(),
+            HostShareKind::Folder => "folder".to_owned(),
+            HostShareKind::Game => match (share.game_proto, share.default_port) {
+                (Some(proto), Some(port)) => format!("game {}:{}", proto.as_str(), port),
+                (Some(proto), None) => format!("game {}", proto.as_str()),
+                _ => "game".to_owned(),
+            },
+        };
+        lines.push(format!(
+            "  {}  [{}]",
+            sanitize_cli_display(&share.fqdn),
+            sanitize_cli_display(&kind_label),
+        ));
+    }
+
+    Ok(lines.join("\n"))
+}
+
+pub(super) async fn run_hostd(ctx: &CliContext, action: HostdCommand) -> anyhow::Result<()> {
     match action {
-        HostdCommand::InitConfig {
-            pen,
-            out,
-            key_out,
-            acme_ns1,
-            no_acme,
-            acme_dir,
-            acme_storage_dir,
-            acme_contact,
-            bind_addrs,
-            force,
-        } => {
+        HostdCommand::InitConfig(args) => {
+            let super::HostdInitConfigArgs {
+                pen,
+                out,
+                key_out,
+                acme_ns1,
+                no_acme,
+                acme_dir,
+                acme_storage_dir,
+                acme_contact,
+                bind_addrs,
+                force,
+            } = *args;
             let mut store = ClientStore::open(ctx.state_dir.clone())?;
             let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
             let resolved = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
@@ -994,6 +1071,33 @@ pub(super) fn run_hostd(ctx: &CliContext, action: HostdCommand) -> anyhow::Resul
                 println!("  Config: {} (0600)", res.config_path.display());
                 println!("  Key:    {} (0600)", res.key_path.display());
             }
+            Ok(())
+        }
+        HostdCommand::PublishShares {
+            config,
+            pen,
+            key_file,
+            shares_file,
+            offline,
+        } => {
+            let mut store = ClientStore::open(ctx.state_dir.clone())?;
+            let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+            let out = publish_hostd_shares(
+                &mut store,
+                &keychain,
+                PublishHostdSharesRequest {
+                    config_path: config,
+                    pen,
+                    key_file_override: key_file,
+                    shares_file_override: shares_file,
+                    offline,
+                    allow_insecure_http: ctx.allow_insecure_http,
+                },
+            )
+            .await?;
+
+            let rendered = format_publish_hostd_shares_output(&out, ctx.json, ctx.verbose)?;
+            println!("{rendered}");
             Ok(())
         }
     }

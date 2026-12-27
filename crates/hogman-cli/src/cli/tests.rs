@@ -337,6 +337,21 @@ fn clap_parses_all_v2_subcommands() {
         vec!["hogman", "sync"],
         vec!["hogman", "hostd", "init-config"],
         vec!["hogman", "hostd", "init-config", "--no-acme"],
+        vec!["hogman", "hostd", "publish-shares", "--config", "/tmp/hostd.json"],
+        vec![
+            "hogman",
+            "hostd",
+            "publish-shares",
+            "--config",
+            "/tmp/hostd.json",
+            "--pen",
+            "homelab",
+            "--key-file",
+            "/tmp/hostd.key",
+            "--shares-file",
+            "/tmp/shares.json",
+            "--offline",
+        ],
         vec![
             "hogman",
             "share",
@@ -4087,4 +4102,203 @@ fn status_plain_displays_sanitized_owner_handle_without_leaking_peer_ids() {
         1,
         "pens with unknown owner_handle must omit Owner line:\n{plain}"
     );
+}
+
+#[tokio::test]
+async fn i160_cli_hostd_publish_shares_invocation_and_secret_free_output() {
+    use crate::mock_registry::MockRegistry;
+    use crate::ops::{
+        PublishHostdSharesRequest, load_master_seed_readonly, load_verified_pen_gmk,
+        publish_hostd_shares,
+    };
+    use crate::state::LocalFileKeychain;
+
+    let mut rnd = [0u8; 8];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let work = std::env::temp_dir().join(format!("hm-cli-i160-pub-{}", hex::encode(rnd)));
+    let state_dir = work.join("state");
+    let registry = MockRegistry::start().await;
+    let reg_url = registry.public_url().clone();
+
+    // 1. Initialize pen online via CLI (founding device defaults to is_host=true).
+    run_cli(
+        Cli::try_parse_from([
+            "hogman",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--allow-insecure-http",
+            "init",
+            "--pen",
+            "opspen",
+            "--handle",
+            "alice",
+            "--device-name",
+            "ops-box",
+            "--registry",
+            reg_url.as_str(),
+            "--no-service",
+            "--no-browser-setup",
+        ])
+        .unwrap(),
+    )
+    .await
+    .expect("cli init");
+
+    // 2. Generate 0600 hostd.json and hostd.key via `hogman hostd init-config`.
+    let cfg_path = state_dir.join("hostd.json");
+    let key_path = state_dir.join("hostd.key");
+    run_cli(
+        Cli::try_parse_from([
+            "hogman",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--allow-insecure-http",
+            "hostd",
+            "init-config",
+            "--pen",
+            "opspen",
+            "--out",
+            cfg_path.to_str().unwrap(),
+            "--key-out",
+            key_path.to_str().unwrap(),
+            "--no-acme",
+        ])
+        .unwrap(),
+    )
+    .await
+    .expect("cli hostd init-config");
+
+    // Patch hostd.json with a sealed UnixSocket share.
+    let sock_path = "/run/hogman-in/fleet-secret-sock.sock";
+    let mut hostd_cfg = hogman_hostd::config::HostdConfig::load_from_file(&cfg_path).unwrap();
+    let host_sk_hex = hex::encode(hostd_cfg.secret_key_bytes().unwrap());
+    hostd_cfg.sealed_sidecar = true;
+    hostd_cfg.shares.push(hogman_hostd::config::ShareConfig {
+        fqdn: format!("fleet--opspen.{}", hostd_cfg.pen_apex),
+        scope: hogman_hostd::config::ShareScope::RootPen,
+        target: hogman_hostd::config::UpstreamTarget::UnixSocket {
+            path: std::path::PathBuf::from(sock_path),
+            upstream_host: None,
+            access_mode: hogman_hostd::sidecar::UnixSocketAccessMode::SharedGid { gid: 999 },
+            peer_cred_policy: hogman_hostd::sidecar::UnixPeerCredPolicy::shared_gid(
+                Some(hogman_hostd::sidecar::SIDECAR_UID),
+                999,
+            ),
+        },
+        identity_headers: Default::default(),
+        set_cookie_guard: Default::default(),
+    });
+    hostd_cfg.save_to_file(&cfg_path).unwrap();
+    let cfg_bytes_before = std::fs::read(&cfg_path).unwrap();
+
+    // 3. Run `hogman --state-dir ... --allow-insecure-http --json hostd publish-shares --config ...`!
+    run_cli(
+        Cli::try_parse_from([
+            "hogman",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--allow-insecure-http",
+            "--json",
+            "hostd",
+            "publish-shares",
+            "--config",
+            cfg_path.to_str().unwrap(),
+        ])
+        .unwrap(),
+    )
+    .await
+    .expect("cli hostd publish-shares --json must succeed");
+
+    // Verify hostd.json was not modified and state advanced to shares_seq = 1.
+    assert_eq!(std::fs::read(&cfg_path).unwrap(), cfg_bytes_before);
+    let mut store = ClientStore::open(state_dir.clone()).unwrap();
+    let kc = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
+    let rec = store.find_by_slug("opspen").unwrap().clone();
+    assert_eq!(rec.local_host_shares_seq, 1);
+    assert_eq!(registry.count_host_shares(rec.group_id), 1);
+
+    // 4. Verify rendered CLI output (--json, plain, --verbose) for both changed and unchanged
+    //    contains ONLY expected metadata and NEVER any secret key, master seed, GMK, or socket path.
+    let state = store.load_pen_authority_log(&rec.group_id).unwrap().unwrap();
+    let gmk = load_verified_pen_gmk(&kc, &state).unwrap();
+    let master_seed = load_master_seed_readonly(&kc).unwrap();
+    let gmk_hex = hex::encode(gmk.as_bytes());
+    let master_seed_hex = hex::encode(master_seed);
+
+    let unchanged_out = publish_hostd_shares(
+        &mut store,
+        &kc,
+        PublishHostdSharesRequest {
+            config_path: cfg_path.clone(),
+            pen: None,
+            key_file_override: None,
+            shares_file_override: None,
+            offline: false,
+            allow_insecure_http: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!unchanged_out.changed);
+    assert_eq!(unchanged_out.shares_seq, 1);
+
+    let mut changed_out = unchanged_out.clone();
+    changed_out.changed = true;
+
+    let expected_fqdn = format!("fleet--opspen.{}", rec.pen_apex);
+    let short_host = style::short_hex_fingerprint(&rec.device_pubkey.to_hex());
+
+    for (label, out_val) in [("changed", &changed_out), ("unchanged", &unchanged_out)] {
+        let json_rendered =
+            share::format_publish_hostd_shares_output(out_val, true, false).unwrap();
+        let plain_rendered =
+            share::format_publish_hostd_shares_output(out_val, false, false).unwrap();
+        let verbose_rendered =
+            share::format_publish_hostd_shares_output(out_val, false, true).unwrap();
+
+        let parsed_json: serde_json::Value = serde_json::from_str(&json_rendered).unwrap();
+        assert_eq!(parsed_json["changed"], out_val.changed);
+        assert_eq!(parsed_json["gmk_epoch"], out_val.gmk_epoch);
+        assert_eq!(parsed_json["shares_seq"], out_val.shares_seq);
+        assert_eq!(parsed_json["host_pubkey"], rec.device_pubkey.to_hex());
+        assert_eq!(parsed_json["shares"][0]["fqdn"], expected_fqdn);
+        assert_eq!(parsed_json["shares"][0]["kind"], "web");
+
+        assert!(
+            plain_rendered.contains(&expected_fqdn)
+                && plain_rendered.contains("[web]")
+                && plain_rendered.contains(&short_host)
+                && plain_rendered.contains("gmk_epoch=1")
+                && plain_rendered.contains("shares_seq=1"),
+            "plain ({label}) missing expected metadata:\n{plain_rendered}"
+        );
+        if out_val.changed {
+            assert!(plain_rendered.contains("Published"));
+        } else {
+            assert!(plain_rendered.contains("unchanged"));
+        }
+
+        for (mode, rendered) in [
+            ("json", &json_rendered),
+            ("plain", &plain_rendered),
+            ("verbose", &verbose_rendered),
+        ] {
+            for (secret_name, secret_val) in [
+                ("host_secret_key_hex", host_sk_hex.as_str()),
+                ("master_seed_hex", master_seed_hex.as_str()),
+                ("gmk_hex", gmk_hex.as_str()),
+                ("unix_socket_path", sock_path),
+            ] {
+                assert!(
+                    !rendered
+                        .to_ascii_lowercase()
+                        .contains(&secret_val.to_ascii_lowercase()),
+                    "{mode} ({label}) output MUST NEVER contain {secret_name}:\n{rendered}"
+                );
+            }
+        }
+    }
+
+    registry.shutdown().await;
+    let _ = std::fs::remove_dir_all(&work);
 }

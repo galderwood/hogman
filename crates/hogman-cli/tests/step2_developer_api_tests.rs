@@ -34,7 +34,7 @@ use tokio::net::UnixStream;
 use tokio::process::Command;
 
 use hogman_cli::daemon::{
-    DAEMON_EVENT_BUS_CAPACITY, DaemonConfig, DaemonEvent, DaemonRuntime,
+    DAEMON_EVENT_BUS_CAPACITY, DaemonConfig, DaemonEvent, DaemonRuntime, EventsConsumer,
     default_api_socket_dir, default_api_socket_path, default_ipc_socket_path,
     developer_api_config_path, subscribe_events_via_daemon_ipc,
 };
@@ -1551,9 +1551,10 @@ async fn daemon_offline_startup_and_sse_reconnect_pobox_sync_and_inbox_watch_ndj
     // 8. Verify `ipc.sock` `events` slow-reader lag disconnect (> 64 events) AND single-pen
     //    `PenRevoked` clean auto-close!
     let bob_ipc = default_ipc_socket_path(&bob_dir);
-    let mut lagged_sub = subscribe_events_via_daemon_ipc(&bob_ipc, Some(gid.to_hex()))
-        .await
-        .expect("subscribe lagged");
+    let mut lagged_sub =
+        subscribe_events_via_daemon_ipc(&bob_ipc, Some(gid.to_hex()), EventsConsumer::InboxWatch)
+            .await
+            .expect("subscribe lagged");
     for i in 0..(DAEMON_EVENT_BUS_CAPACITY + 10) {
         bob_daemon.event_bus().publish(DaemonEvent::ShoutReceived {
             pen: "bot-pen".to_owned(),
@@ -1582,9 +1583,10 @@ async fn daemon_offline_startup_and_sse_reconnect_pobox_sync_and_inbox_watch_ndj
     );
 
     // Single-pen `PenRevoked` delivers final event then closes cleanly!
-    let mut revoke_sub = subscribe_events_via_daemon_ipc(&bob_ipc, Some(gid.to_hex()))
-        .await
-        .expect("subscribe revoke");
+    let mut revoke_sub =
+        subscribe_events_via_daemon_ipc(&bob_ipc, Some(gid.to_hex()), EventsConsumer::InboxWatch)
+            .await
+            .expect("subscribe revoke");
     bob_daemon.event_bus().publish(DaemonEvent::PenRevoked {
         pen: "bot-pen".to_owned(),
         group_id: gid.to_hex(),

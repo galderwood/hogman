@@ -10,7 +10,8 @@
 //!   after `connect()` + `verify_unix_socket_ownership()` (client).
 //! - Tagged JSON schema (`#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]`)
 //!   with partitioned concurrency semaphores (`game_connect: 16`, `stream_listen: 16`,
-//!   `stream_dial: 64`) so active listeners or `ProxyCommand` sessions never starve each other.
+//!   `stream_dial: 64`, `events_inbox_watch: 16`, `events_cli: 16`) so active listeners,
+//!   `ProxyCommand` sessions, `hogman inbox --watch`, and `hogman events` never starve each other.
 //! - Reuses each pen's existing [`hogman_net::endpoint::ManagedPenEndpoint`] (ZERO duplicate
 //!   `NodeId`s or relay evictions), re-verifies Genesis-pinned Layer-0 authority state inside
 //!   the daemon, refuses self-dial, registers every bound loopback TCP/UDP port in
@@ -108,8 +109,11 @@ pub const MAX_CONCURRENT_DAEMON_STREAM_LISTENERS: usize = 16;
 /// Hard upper bound on simultaneous daemon-coordinated `ALPN_STREAM` dial sessions.
 pub const MAX_CONCURRENT_DAEMON_STREAM_DIALS: usize = 64;
 
-/// Hard upper bound on simultaneous host-only `ipc.sock` `events` subscribers (`§3.2`, `§4.3`).
-pub const MAX_CONCURRENT_DAEMON_EVENT_SUBSCRIBERS: usize = 16;
+/// Hard upper bound on simultaneous `hogman inbox --watch` `ipc.sock` event subscribers (`RT-1`).
+pub const MAX_CONCURRENT_INBOX_WATCH_STREAMS: usize = 16;
+
+/// Hard upper bound on simultaneous `hogman events` `ipc.sock` event subscribers (`RT-1`).
+pub const MAX_CONCURRENT_EVENTS_CLI_STREAMS: usize = 16;
 
 /// Maximum serialized byte size (including trailing newline) of a single streamed `DaemonEvent`
 /// frame over `ipc.sock`.
@@ -163,6 +167,15 @@ pub enum GameProtocolIpc {
     Tcp,
     Udp,
     TcpAndUdp,
+}
+
+/// Consumer pool selector for host-only `ipc.sock` `events` subscriptions so `hogman events`
+/// scripts cannot starve `hogman inbox --watch` sessions (and vice versa, `RT-1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventsConsumer {
+    InboxWatch,
+    EventsCli,
 }
 
 impl From<GameProtocol> for GameProtocolIpc {
@@ -291,12 +304,14 @@ pub enum DaemonIpcRequest {
         group_id_hex: Option<String>,
     },
     /// Host-only read-only subscription to the daemon's in-memory metadata event bus
-    /// (used by `hogman inbox --watch --json` without requiring `api.sock` or `daemon.lock`).
+    /// (used by `hogman inbox --watch` and `hogman events` with partitioned permit pools,
+    /// without requiring `api.sock` or `daemon.lock`).
     Events {
         #[serde(default)]
         group_id_hex: Option<String>,
         #[serde(default)]
         pen_slug: Option<String>,
+        consumer: EventsConsumer,
     },
 }
 
@@ -1062,7 +1077,8 @@ struct IpcConcurrencyPools {
     game_connect: Arc<Semaphore>,
     stream_listen: Arc<Semaphore>,
     stream_dial: Arc<Semaphore>,
-    events: Arc<Semaphore>,
+    events_inbox_watch: Arc<Semaphore>,
+    events_cli: Arc<Semaphore>,
 }
 
 #[cfg(unix)]
@@ -1073,7 +1089,8 @@ impl IpcConcurrencyPools {
             game_connect: Arc::new(Semaphore::new(MAX_CONCURRENT_DAEMON_GAME_TUNNELS)),
             stream_listen: Arc::new(Semaphore::new(MAX_CONCURRENT_DAEMON_STREAM_LISTENERS)),
             stream_dial: Arc::new(Semaphore::new(MAX_CONCURRENT_DAEMON_STREAM_DIALS)),
-            events: Arc::new(Semaphore::new(MAX_CONCURRENT_DAEMON_EVENT_SUBSCRIBERS)),
+            events_inbox_watch: Arc::new(Semaphore::new(MAX_CONCURRENT_INBOX_WATCH_STREAMS)),
+            events_cli: Arc::new(Semaphore::new(MAX_CONCURRENT_EVENTS_CLI_STREAMS)),
         }
     }
 }
@@ -1479,11 +1496,24 @@ async fn handle_ipc_connection(
         DaemonIpcRequest::Events {
             group_id_hex,
             pen_slug,
+            consumer,
         } => {
-            let Ok(op_permit) = Arc::clone(&pools.events).try_acquire_owned() else {
+            let (pool, label, cap) = match consumer {
+                EventsConsumer::InboxWatch => (
+                    &pools.events_inbox_watch,
+                    "inbox --watch",
+                    MAX_CONCURRENT_INBOX_WATCH_STREAMS,
+                ),
+                EventsConsumer::EventsCli => (
+                    &pools.events_cli,
+                    "events CLI",
+                    MAX_CONCURRENT_EVENTS_CLI_STREAMS,
+                ),
+            };
+            let Ok(op_permit) = Arc::clone(pool).try_acquire_owned() else {
                 drop(handshake_permit);
                 let msg = format!(
-                    "maximum concurrent daemon event subscribers reached ({MAX_CONCURRENT_DAEMON_EVENT_SUBSCRIBERS})"
+                    "maximum concurrent daemon {label} event subscribers reached ({cap})"
                 );
                 send_error_and_drain(&mut write_half, &mut reader, &msg).await;
                 return;
@@ -3156,16 +3186,18 @@ impl DaemonEventsIpcStream {
 }
 
 /// Connects to `hogman daemon`'s owner-only `ipc.sock` with an `events` subscription request
-/// (used by host-only `hogman inbox --watch --json` without touching `daemon.lock` or
-/// requiring `api.sock`).
+/// partitioned by [`EventsConsumer`] (used by host-only `hogman inbox --watch` and
+/// `hogman events` without touching `daemon.lock` or requiring `api.sock`).
 #[cfg(unix)]
 pub async fn subscribe_events_via_daemon_ipc(
     ipc_socket_path: &Path,
     group_id_hex: Option<String>,
+    consumer: EventsConsumer,
 ) -> Result<DaemonEventsIpcStream, DaemonIpcError> {
     let req = DaemonIpcRequest::Events {
         group_id_hex,
         pen_slug: None,
+        consumer,
     };
     let (_resp, reader, write_half) =
         send_ipc_request_and_read_response(ipc_socket_path, &req).await?;
@@ -3217,6 +3249,31 @@ mod tests {
         // StreamDial must reject client-supplied `direct_addrs` (deny_unknown_fields).
         let with_direct = r#"{"op":"stream_dial","group_id_hex":"00","service":"ssh","target_peer_hex":"00","direct_addrs":["127.0.0.1:1234"]}"#;
         assert!(serde_json::from_str::<DaemonIpcRequest>(with_direct).is_err());
+
+        // Events requires explicit `consumer` (`inbox_watch` | `events_cli`) and rejects unknown values.
+        let ev_req = DaemonIpcRequest::Events {
+            group_id_hex: None,
+            pen_slug: None,
+            consumer: EventsConsumer::EventsCli,
+        };
+        let ev_json = serde_json::to_string(&ev_req).unwrap();
+        assert!(ev_json.contains("\"op\":\"events\""));
+        assert!(ev_json.contains("\"consumer\":\"events_cli\""));
+        assert_eq!(
+            serde_json::from_str::<DaemonIpcRequest>(&ev_json).unwrap(),
+            ev_req
+        );
+        assert!(
+            serde_json::from_str::<DaemonIpcRequest>(r#"{"op":"events"}"#).is_err(),
+            "missing consumer must fail closed"
+        );
+        assert!(
+            serde_json::from_str::<DaemonIpcRequest>(
+                r#"{"op":"events","consumer":"unknown_pool"}"#
+            )
+            .is_err(),
+            "unknown consumer must fail closed"
+        );
     }
 
     #[test]
@@ -3660,6 +3717,109 @@ mod tests {
             "RAII ForbiddenPortsGuard::drop must clear forbidden port even across panic unwind"
         );
 
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn events_ipc_permit_pools_are_partitioned_between_events_cli_and_inbox_watch() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use super::super::{DaemonConfig, DaemonRuntime};
+
+        let mut rnd = [0u8; 8];
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
+            .unwrap();
+        let state_dir = std::env::temp_dir().join(format!("hm-ipc-ev-part-{}", hex::encode(rnd)));
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let ipc_sock = default_ipc_socket_path(&state_dir);
+        let mut cfg = DaemonConfig::new(state_dir.clone());
+        cfg.ipc_socket_path = Some(ipc_sock.clone());
+        let daemon = DaemonRuntime::start(cfg).await.expect("start daemon");
+
+        // 1. Fill all 16 `EventsCli` permits -> 17th `EventsCli` is rejected.
+        let mut cli_subs = Vec::with_capacity(MAX_CONCURRENT_EVENTS_CLI_STREAMS);
+        for _ in 0..MAX_CONCURRENT_EVENTS_CLI_STREAMS {
+            cli_subs.push(
+                subscribe_events_via_daemon_ipc(&ipc_sock, None, EventsConsumer::EventsCli)
+                    .await
+                    .expect("acquire events_cli permit"),
+            );
+        }
+        let err_17th_cli =
+            subscribe_events_via_daemon_ipc(&ipc_sock, None, EventsConsumer::EventsCli)
+                .await
+                .expect_err("17th EventsCli subscriber must be rejected");
+        assert!(
+            matches!(err_17th_cli, DaemonIpcError::DaemonRejected(ref m) if m.contains("events CLI")),
+            "expected DaemonRejected for events CLI saturation, got: {err_17th_cli:?}"
+        );
+
+        // While all 16 `EventsCli` slots are saturated, `InboxWatch` STILL connects and receives
+        // live events immediately!
+        let mut watch_sub =
+            subscribe_events_via_daemon_ipc(&ipc_sock, None, EventsConsumer::InboxWatch)
+                .await
+                .expect("InboxWatch must not be starved by saturated EventsCli pool");
+        let ev1 = DaemonEvent::ShoutReceived {
+            pen: "demo".to_owned(),
+            group_id: "11".repeat(32),
+            msg_id: "aa".repeat(16),
+            sender_peer_id: "bb".repeat(32),
+            received_at_unix: 1_750_000_000,
+        };
+        daemon.event_bus().publish(ev1.clone());
+        let got1 = tokio::time::timeout(Duration::from_secs(2), watch_sub.next_event())
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("InboxWatch must receive live event");
+        assert_eq!(got1, ev1);
+
+        // 2. Release `EventsCli` permits, fill all 16 `InboxWatch` permits -> 17th `InboxWatch`
+        //    is rejected while `EventsCli` STILL connects and receives events immediately!
+        drop(cli_subs);
+        let mut watch_subs = Vec::with_capacity(MAX_CONCURRENT_INBOX_WATCH_STREAMS);
+        watch_subs.push(watch_sub);
+        for _ in 1..MAX_CONCURRENT_INBOX_WATCH_STREAMS {
+            watch_subs.push(
+                subscribe_events_via_daemon_ipc(&ipc_sock, None, EventsConsumer::InboxWatch)
+                    .await
+                    .expect("acquire inbox_watch permit"),
+            );
+        }
+        let err_17th_watch =
+            subscribe_events_via_daemon_ipc(&ipc_sock, None, EventsConsumer::InboxWatch)
+                .await
+                .expect_err("17th InboxWatch subscriber must be rejected");
+        assert!(
+            matches!(err_17th_watch, DaemonIpcError::DaemonRejected(ref m) if m.contains("inbox --watch")),
+            "expected DaemonRejected for inbox --watch saturation, got: {err_17th_watch:?}"
+        );
+
+        let mut cli_sub =
+            subscribe_events_via_daemon_ipc(&ipc_sock, None, EventsConsumer::EventsCli)
+                .await
+                .expect("EventsCli must not be starved by saturated InboxWatch pool");
+        let ev2 = DaemonEvent::ShareUpdated {
+            pen: "demo".to_owned(),
+            group_id: "11".repeat(32),
+            share_slug: "app".to_owned(),
+            fqdn: "app--demo.p.hogpen.network".to_owned(),
+        };
+        daemon.event_bus().publish(ev2.clone());
+        let got2 = tokio::time::timeout(Duration::from_secs(2), cli_sub.next_event())
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("EventsCli must receive live event");
+        assert_eq!(got2, ev2);
+
+        drop(watch_subs);
+        drop(cli_sub);
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&state_dir);
     }

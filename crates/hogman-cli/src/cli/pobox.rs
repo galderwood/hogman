@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::{load_configured_proxy, resolve_effective_pen_arg};
 #[cfg(unix)]
-use crate::daemon::subscribe_events_via_daemon_ipc;
+use crate::daemon::{EventsConsumer, subscribe_events_via_daemon_ipc};
 use crate::daemon::{
     DEFAULT_DAEMON_SYNC_INTERVAL, DaemonEvent, DaemonEventBus, DaemonLockGuard,
     default_ipc_socket_path, start_standalone_pobox_sync,
@@ -1259,10 +1259,13 @@ pub(crate) async fn run_inbox_watch_to_writer<W: std::io::Write>(
             let ipc_sock = default_ipc_socket_path(&ctx.state_dir);
             // Subscribe FIRST before scanning local store so arrivals during initial catch-up
             // are buffered on the socket and deduplicated cleanly via `seen`.
-            let mut stream =
-                subscribe_events_via_daemon_ipc(&ipc_sock, Some(rec.group_id.to_hex()))
-                    .await
-                    .map_err(|err| {
+            let mut stream = subscribe_events_via_daemon_ipc(
+                &ipc_sock,
+                Some(rec.group_id.to_hex()),
+                EventsConsumer::InboxWatch,
+            )
+            .await
+            .map_err(|err| {
                         anyhow::anyhow!(
                             "hogman daemon is not running or ipc.sock '{}' is unavailable ({err}); start `hogman daemon` or pass `--standalone` for headless mode without a daemon",
                             sanitize_cli_display(&ipc_sock.display().to_string())

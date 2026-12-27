@@ -2387,6 +2387,8 @@ fn quint_13_set_device_host_batch_revoke_and_commit_owner_ek() {
             display_name: Some("App 1".to_owned()),
             game_proto: None,
             default_port: None,
+            stream_http_identity: false,
+            stream_allow_relay: false,
         }],
     };
     let signed_shares = encrypt_and_sign_host_shares(&fx.gmk, &d2.sk, &shares_payload).unwrap();
@@ -2526,6 +2528,8 @@ fn quint_d100_delete_pen_cancel_by_owner_and_blocks() {
             display_name: Some("App 1".to_owned()),
             game_proto: None,
             default_port: None,
+            stream_http_identity: false,
+            stream_allow_relay: false,
         }],
     };
     let signed_shares = encrypt_and_sign_host_shares(&fx.gmk, &h1.sk, &shares_payload).unwrap();

@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::{load_configured_proxy, resolve_effective_pen_arg};
 #[cfg(unix)]
-use crate::daemon::subscribe_events_via_daemon_ipc;
+use crate::daemon::{EventsConsumer, subscribe_events_via_daemon_ipc};
 use crate::daemon::{
     DEFAULT_DAEMON_SYNC_INTERVAL, DaemonEvent, DaemonEventBus, DaemonLockGuard,
     default_ipc_socket_path, start_standalone_pobox_sync,
@@ -937,6 +937,7 @@ pub(super) async fn run_inbox_read_secret(
 pub(crate) struct InboxWatchArgs {
     pub pen: Option<String>,
     pub app: Option<String>,
+    pub shouts_only: bool,
     pub from_start: bool,
     pub since: Option<String>,
     pub standalone: bool,
@@ -1021,12 +1022,47 @@ fn emit_initial_watch_backlog<W: std::io::Write>(
     pen_slug: &str,
     dir: Option<&DirectorySnapshot>,
     app_filter: Option<&str>,
+    shouts_only: bool,
     from_start: bool,
     since: Option<&str>,
     json: bool,
     writer: &mut W,
 ) -> anyhow::Result<HashSet<(String, String, String)>> {
     let mut seen = HashSet::new();
+
+    if shouts_only {
+        if from_start {
+            let existing = query_local_shouts(state_dir, group_id, pen_slug, dir, None, None)?;
+            for item in existing {
+                if seen.insert(dedup_key(&item)) {
+                    write_watch_item(writer, &item, json)?;
+                }
+            }
+        } else if let Some(cursor) = since {
+            let all_existing = query_local_shouts(state_dir, group_id, pen_slug, dir, None, None)?;
+            let replay =
+                query_local_shouts(state_dir, group_id, pen_slug, dir, Some(cursor), None)
+                    .map_err(|err| {
+                        anyhow::anyhow!(
+                            "{err} (pass --from-start to replay from the beginning)"
+                        )
+                    })?;
+            for item in all_existing {
+                seen.insert(dedup_key(&item));
+            }
+            for item in replay {
+                seen.insert(dedup_key(&item));
+                write_watch_item(writer, &item, json)?;
+            }
+        } else {
+            let all_existing = query_local_shouts(state_dir, group_id, pen_slug, dir, None, None)?;
+            for item in all_existing {
+                seen.insert(dedup_key(&item));
+            }
+        }
+        return Ok(seen);
+    }
+
     let include_shouts = app_filter.is_none();
 
     if from_start {
@@ -1067,7 +1103,10 @@ fn emit_initial_watch_backlog<W: std::io::Write>(
             Some(cursor),
             None,
             include_shouts,
-        )?;
+        )
+        .map_err(|err| {
+            anyhow::anyhow!("{err} (pass --from-start to replay from the beginning)")
+        })?;
         for item in all_existing {
             seen.insert(dedup_key(&item));
         }
@@ -1101,6 +1140,7 @@ fn handle_live_daemon_event<W: std::io::Write>(
     group_id: &GroupId,
     pen_slug: &str,
     app_filter: Option<&str>,
+    shouts_only: bool,
     json: bool,
     ev: DaemonEvent,
     seen: &mut HashSet<(String, String, String)>,
@@ -1120,6 +1160,9 @@ fn handle_live_daemon_event<W: std::io::Write>(
             app,
             ..
         } => {
+            if shouts_only {
+                return Ok(true);
+            }
             if let Some(want_app) = app_filter
                 && (kind != "agent_result" || app.as_deref() != Some(want_app))
             {
@@ -1179,7 +1222,7 @@ fn handle_live_daemon_event<W: std::io::Write>(
     }
 }
 
-/// Core testable runner for `hogman inbox --watch [--json] [--app <ns>] [--from-start | --since <cursor>] [--standalone]`.
+/// Core testable runner for `hogman inbox --watch [--shouts] [--json] [--app <ns>] [--from-start | --since <cursor>] [--standalone]`.
 ///
 /// - **Default (`!args.standalone`):** Strictly daemon-only via `<state_dir>/ipc.sock` `events`
 ///   op — NEVER acquires `daemon.lock`!
@@ -1191,6 +1234,9 @@ pub(crate) async fn run_inbox_watch_to_writer<W: std::io::Write>(
     writer: &mut W,
     cancel: CancellationToken,
 ) -> anyhow::Result<()> {
+    if args.shouts_only && args.app.is_some() {
+        bail!("--shouts cannot be combined with --app");
+    }
     if let Some(ref app) = args.app {
         validate_agent_result_app(app)?;
     }
@@ -1213,10 +1259,13 @@ pub(crate) async fn run_inbox_watch_to_writer<W: std::io::Write>(
             let ipc_sock = default_ipc_socket_path(&ctx.state_dir);
             // Subscribe FIRST before scanning local store so arrivals during initial catch-up
             // are buffered on the socket and deduplicated cleanly via `seen`.
-            let mut stream =
-                subscribe_events_via_daemon_ipc(&ipc_sock, Some(rec.group_id.to_hex()))
-                    .await
-                    .map_err(|err| {
+            let mut stream = subscribe_events_via_daemon_ipc(
+                &ipc_sock,
+                Some(rec.group_id.to_hex()),
+                EventsConsumer::InboxWatch,
+            )
+            .await
+            .map_err(|err| {
                         anyhow::anyhow!(
                             "hogman daemon is not running or ipc.sock '{}' is unavailable ({err}); start `hogman daemon` or pass `--standalone` for headless mode without a daemon",
                             sanitize_cli_display(&ipc_sock.display().to_string())
@@ -1229,6 +1278,7 @@ pub(crate) async fn run_inbox_watch_to_writer<W: std::io::Write>(
                 &rec.pen_slug,
                 rec.directory.as_ref(),
                 args.app.as_deref(),
+                args.shouts_only,
                 args.from_start,
                 args.since.as_deref(),
                 ctx.json,
@@ -1250,6 +1300,7 @@ pub(crate) async fn run_inbox_watch_to_writer<W: std::io::Write>(
                     &rec.group_id,
                     &rec.pen_slug,
                     args.app.as_deref(),
+                    args.shouts_only,
                     ctx.json,
                     ev,
                     &mut seen,
@@ -1282,6 +1333,7 @@ pub(crate) async fn run_inbox_watch_to_writer<W: std::io::Write>(
         &rec.pen_slug,
         rec.directory.as_ref(),
         args.app.as_deref(),
+        args.shouts_only,
         args.from_start,
         args.since.as_deref(),
         ctx.json,
@@ -1320,6 +1372,7 @@ pub(crate) async fn run_inbox_watch_to_writer<W: std::io::Write>(
                             &rec.group_id,
                             &rec.pen_slug,
                             args.app.as_deref(),
+                            args.shouts_only,
                             ctx.json,
                             ev,
                             &mut seen,
@@ -1407,14 +1460,35 @@ pub(super) async fn run_inbox_shouts(
     Ok(())
 }
 
-fn parse_sender_pubkey_arg(sender_hex: &str) -> anyhow::Result<Ed25519PublicKey> {
-    let trimmed_sender = sender_hex.trim();
-    if trimmed_sender.len() != 64 || !trimmed_sender.bytes().all(|b| b.is_ascii_hexdigit()) {
-        bail!("invalid --sender '{trimmed_sender}': expected 64 hex characters");
+fn resolve_inbox_sender_arg(
+    store: &ClientStore,
+    rec: &crate::state::PenClientRecord,
+    raw_sender: &str,
+) -> anyhow::Result<Ed25519PublicKey> {
+    let trimmed = raw_sender.trim();
+    if trimmed.is_empty() {
+        bail!("--sender must not be empty (expected 64-hex peer_id or @handle/device)");
     }
-    Ok(Ed25519PublicKey::from_hex(
-        &trimmed_sender.to_ascii_lowercase(),
-    )?)
+    // Accept an exact 64-hex peer_id directly (works even if the sender was later revoked
+    // or if local authority log hasn't been synced yet).
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let pk = Ed25519PublicKey::from_hex(&trimmed.to_ascii_lowercase())?;
+        pk.validate()?;
+        return Ok(pk);
+    }
+    // Otherwise resolve `@handle/device` using the exact same single-device helper as
+    // `hogman msg --peer` / `hogman dial --peer` (failing closed on bare/ambiguous handles).
+    let state = store
+        .load_pen_authority_log_readonly(&rec.group_id)?
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "no verified local Layer-0 authority log found for pen '{}' to resolve '{}'; run `hogman sync` or pass a 64-hex peer_id",
+                sanitize_cli_display(&rec.pen_slug),
+                sanitize_cli_display(trimmed),
+            )
+        })?;
+    let resolved = resolve_stream_peer_arg(&state, rec.directory.as_ref(), trimmed, false)?;
+    Ok(resolved.peer_id)
 }
 
 /// Renders one projected `AgentResult` [`UnifiedMessageView`] for human terminal output with
@@ -1458,7 +1532,10 @@ pub fn format_agent_result_display(view: &UnifiedMessageView) -> String {
                 .as_deref()
                 .is_some_and(|ct| ct.starts_with("text/")) =>
         {
-            sanitize_cli_display(text)
+            text.lines()
+                .map(sanitize_cli_display)
+                .collect::<Vec<_>>()
+                .join("\n")
         }
         (Some(true), Some(val)) => {
             let rendered =
@@ -1487,25 +1564,25 @@ pub fn format_agent_result_display(view: &UnifiedMessageView) -> String {
     )
 }
 
-/// CLI entrypoint for `hogman inbox read-result --sender <64-hex> <msg_id> [--pen <slug>] [--json]`.
+/// CLI entrypoint for `hogman inbox read-result --sender <64-hex|@handle/device> <msg_id> [--pen <slug>] [--json]`.
 ///
 /// Strictly reads from the local `agent_results/` store only (never decrypts `SecretDrop`s and
 /// never auto-deletes — callers explicitly run `hogman inbox delete`).
 pub(super) async fn run_inbox_read_result(
     ctx: &CliContext,
     pen: Option<String>,
-    sender_hex: String,
+    sender_arg: String,
     msg_id_hex: String,
 ) -> anyhow::Result<()> {
-    let sender_pk = parse_sender_pubkey_arg(&sender_hex)?;
     let msg_id = parse_msg_id_hex(&msg_id_hex)?;
-    let sender_lower = sender_pk.to_hex();
     let msg_id_lower = hex::encode(msg_id);
 
     let store = ClientStore::open_readonly(ctx.state_dir.clone())?;
     let resolved_pen = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
     note_implicit_pen(ctx, &resolved_pen);
     let rec = resolve_pen(&store, &resolved_pen.pen)?.clone();
+    let sender_pk = resolve_inbox_sender_arg(&store, &rec, &sender_arg)?;
+    let sender_lower = sender_pk.to_hex();
 
     let now_unix = unix_now_secs().max(0) as u64;
     let _ = sweep_expired_agent_results(&ctx.state_dir, &rec.group_id, now_unix)?;
@@ -1537,20 +1614,20 @@ pub(super) async fn run_inbox_read_result(
     Ok(())
 }
 
-/// CLI entrypoint for `hogman inbox delete --sender <64-hex> <msg_id> [--pen <slug>]`.
+/// CLI entrypoint for `hogman inbox delete --sender <64-hex|@handle/device> <msg_id> [--pen <slug>]`.
 pub(super) async fn run_inbox_delete(
     ctx: &CliContext,
     pen: Option<String>,
-    sender_hex: String,
+    sender_arg: String,
     msg_id_hex: String,
 ) -> anyhow::Result<()> {
-    let sender_pk = parse_sender_pubkey_arg(&sender_hex)?;
     let msg_id = parse_msg_id_hex(&msg_id_hex)?;
 
     let store = ClientStore::open_readonly(ctx.state_dir.clone())?;
     let resolved_pen = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
     note_implicit_pen(ctx, &resolved_pen);
     let rec = resolve_pen(&store, &resolved_pen.pen)?.clone();
+    let sender_pk = resolve_inbox_sender_arg(&store, &rec, &sender_arg)?;
 
     let deleted = delete_agent_result(&ctx.state_dir, &rec.group_id, &sender_pk, &msg_id)?;
     if !deleted {
@@ -1910,13 +1987,75 @@ mod tests {
             other => panic!("unexpected: {other:?}"),
         }
 
+        // `--watch --shouts [--from-start | --since <cursor>]` parses cleanly (`FRIC-013`).
+        let watch_shouts = Cli::try_parse_from([
+            "hogman",
+            "inbox",
+            "--watch",
+            "--shouts",
+            "--from-start",
+            "--json",
+            "--pen",
+            "dev-lab",
+        ])
+        .expect("parse --watch --shouts --from-start");
+        assert!(watch_shouts.json);
+        match watch_shouts.command {
+            Commands::Inbox(a) => {
+                assert!(a.watch);
+                assert!(a.shouts);
+                assert!(a.from_start);
+                assert_eq!(a.pen.as_deref(), Some("dev-lab"));
+            }
+            other => panic!("unexpected: {other:?}"),
+        }
+
         // Mutually exclusive flags fail closed:
         assert!(
-            Cli::try_parse_from(["hogman", "inbox", "--watch", "--shouts"]).is_err()
+            Cli::try_parse_from(["hogman", "inbox", "--watch", "--shouts", "--app", "bot/v1"])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["hogman", "inbox", "--shouts", "--from-start"]).is_err()
         );
         assert!(
             Cli::try_parse_from(["hogman", "inbox", "--watch", "--from-start", "--since", "11"])
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn format_agent_result_display_preserves_multiline_text_newlines_and_escapes_controls() {
+        let view = UnifiedMessageView {
+            kind: "agent_result",
+            pen: "dx-pen".to_owned(),
+            msg_id: "ab".repeat(16),
+            sender_peer_id: "cd".repeat(32),
+            sender_handle: Some("bob".to_owned()),
+            sender_device_name: Some("worker".to_owned()),
+            sent_at_unix: Some(1_750_000_000),
+            received_at_unix: 1_750_000_001,
+            shout_seq: None,
+            pinned: None,
+            app: Some("log-bot/v1".to_owned()),
+            content_type: Some("text/plain".to_owned()),
+            body: Some(serde_json::Value::String(
+                "line1 \x1b[31mred\nline2 \u{202e}spoof\nline3\roverwrite".to_owned(),
+            )),
+            body_b64: None,
+            envelope_valid: Some(true),
+            byte_len: Some(42),
+            expires_at_unix: None,
+            cursor: "c".to_owned(),
+        };
+        let rendered = format_agent_result_display(&view);
+        assert!(!rendered.contains('\x1b'));
+        assert!(!rendered.contains('\u{202e}'));
+        assert!(!rendered.contains('\r'));
+        assert!(!rendered.contains("\\u{a}"), "real newlines must be preserved:\n{rendered}");
+        assert!(
+            rendered.contains("line1 \\u{1b}[31mred\nline2 \\u{202e}spoof\nline3\\u{d}overwrite"),
+            "rendered:\n{rendered}"
         );
     }
 
@@ -1970,6 +2109,7 @@ mod tests {
             InboxWatchArgs {
                 pen: Some("dev-lab".to_owned()),
                 app: None,
+                shouts_only: false,
                 from_start: false,
                 since: None,
                 standalone: false,

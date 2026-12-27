@@ -206,7 +206,8 @@ impl fmt::Debug for FetchedPenSync {
     }
 }
 
-/// Stage 1 of lock-free sync (`C5`): loads pen pins and local keys with zero network I/O.
+/// Stage 1 of lock-free sync (`C5`): sweeps any residual `pen_gmk` keychain slots left behind
+/// for non-`Active` pens and loads pen pins and local keys with zero network I/O.
 pub fn prepare_pen_sync(
     store: &ClientStore,
     keychain: &dyn KeychainStore,
@@ -214,6 +215,9 @@ pub fn prepare_pen_sync(
     registry_override: Option<Url>,
     allow_insecure_http: bool,
 ) -> anyhow::Result<PreparedPenSync> {
+    if let Err(err) = store.sweep_non_active_pen_gmks(keychain) {
+        warn!(%err, "sync pre-flight non-Active pen GMK sweep failed");
+    }
     let rec = resolve_pen(store, pen_or_group_id)?.clone();
     let target_registry = match registry_override {
         Some(ref url) => {

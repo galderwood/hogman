@@ -127,6 +127,9 @@ fn count_members_and_shares(
     }
     for shares in rec.cached_host_shares.values() {
         for entry in shares {
+            if entry.kind == hogman_dag::HostShareKind::Stream {
+                continue;
+            }
             share_keys.insert(canonical_share_scope_key(&entry.slug));
         }
     }

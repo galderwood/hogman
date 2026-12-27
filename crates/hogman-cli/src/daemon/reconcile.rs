@@ -8,6 +8,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
+use dashmap::DashMap;
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
@@ -29,6 +30,7 @@ use crate::state::{
 };
 
 use super::autorenew::run_autorenew_pass_for_pen;
+use super::dials::DialSupervisor;
 use super::events::{PenEventSnapshot, diff_pen_event_snapshots, pen_revoked_event};
 use super::hosting::{
     SelfDialSlot, clear_pen_acme_certs_on_disk, make_self_dial_opener,
@@ -201,6 +203,13 @@ impl DaemonInner {
                     return Ok(Vec::new());
                 }
                 let keychain = LocalFileKeychain::open(state_dir.join("keys"))?;
+                if records
+                    .iter()
+                    .any(|r| !matches!(r.status, PenLifecycleStatus::Active))
+                    && let Err(err) = store.sweep_non_active_pen_gmks(&keychain)
+                {
+                    warn!(%err, "daemon reconcile non-Active pen GMK sweep failed");
+                }
                 // Never initialize a new master seed here so a running daemon cannot
                 // regenerate a seed wiped by `hogman leave` (#4928 B3).
                 let master_seed =
@@ -285,6 +294,17 @@ impl DaemonInner {
         self.prune_pending_tasks_not_in(&known_ids);
 
         let now_unix = ops::unix_now_secs();
+        let mut host_reconcile_queue: Vec<(
+            PenClientRecord,
+            Option<AuthorityState>,
+            bool,
+            Ed25519SecretKey,
+        )> = Vec::new();
+
+        // Phase 1: Start/update every active pen's endpoint, proxy, routes, AND reconcile its
+        // persistent `dials.json` (`DialSupervisor`) BEFORE Phase 2 starts or reloads any
+        // embedded `HostdServer` (`RT-5`: every dial TCP port & UDS path is registered in
+        // `DialGuard` before `HostdServer` starts or reconciles `streams.json`).
         for item in disk_pens {
             let gid = item.rec.group_id;
             let is_active_status = matches!(item.rec.status, PenLifecycleStatus::Active);
@@ -422,29 +442,73 @@ impl DaemonInner {
                         "failed starting live pen endpoint/proxy"
                     );
                 } else {
-                    self.reconcile_embedded_host_for_pen(
-                        &item.rec,
+                    if let Err(err) = self.reconcile_dials_for_pen(&gid).await {
+                        warn!(
+                            pen = %item.rec.pen_slug,
+                            group_id = %gid.to_hex(),
+                            %err,
+                            "failed reconciling persistent dials.json during pen startup (fail-closed)"
+                        );
+                    }
+                    host_reconcile_queue.push((
+                        item.rec,
                         item.authority_state,
                         item.authority_log_error,
-                        Some(sk_for_host),
-                    )
-                    .await;
+                        sk_for_host,
+                    ));
                 }
             } else {
                 if let Some(next_snap) = next_event_snap {
                     self.update_and_emit_pen_events(gid, next_snap);
                 }
-                self.reconcile_embedded_host_for_pen(
-                    &item.rec,
+                if let Err(err) = self.reconcile_dials_for_pen(&gid).await {
+                    warn!(
+                        pen = %item.rec.pen_slug,
+                        group_id = %gid.to_hex(),
+                        %err,
+                        "failed reconciling persistent dials.json during daemon refresh (fail-closed)"
+                    );
+                }
+                host_reconcile_queue.push((
+                    item.rec,
                     item.authority_state,
                     item.authority_log_error,
-                    Some(sk_transport),
-                )
-                .await;
+                    sk_transport,
+                ));
             }
         }
 
+        // Phase 2: Reconcile embedded `HostdServer` (`shares.json` + `streams.json`) strictly
+        // AFTER all active pens' persistent dials have claimed their `DialGuard` ports/UDS paths.
+        for (rec, authority_state, authority_log_error, sk_transport) in host_reconcile_queue {
+            self.reconcile_embedded_host_for_pen(
+                &rec,
+                authority_state,
+                authority_log_error,
+                Some(sk_transport),
+            )
+            .await;
+        }
+
         self.publish_snapshots().await;
+        Ok(())
+    }
+
+    /// Reconciles persistent `dials.json` into the active `RunningPen`'s [`DialSupervisor`].
+    pub(super) async fn reconcile_dials_for_pen(
+        self: &Arc<Self>,
+        group_id: &GroupId,
+    ) -> anyhow::Result<()> {
+        if self.cancel.is_cancelled() {
+            return Ok(());
+        }
+        let supervisor_opt = {
+            let pens = self.active_pens.lock().await;
+            pens.get(group_id).map(|r| Arc::clone(&r.dial_supervisor))
+        };
+        if let Some(supervisor) = supervisor_opt {
+            supervisor.reconcile_from_disk(self).await?;
+        }
         Ok(())
     }
 
@@ -727,6 +791,17 @@ impl DaemonInner {
 
         let proxy_addr = proxy.local_addr();
         let (routes_version, _routes_rx) = watch::channel(0u64);
+        let dial_supervisor = DialSupervisor::new(
+            rec.pen_slug.clone(),
+            rec.group_id,
+            rec.device_pubkey,
+            Arc::clone(&endpoint),
+            Arc::clone(&routes),
+            routes_version.clone(),
+            self.dial_guard.clone(),
+            self.event_bus.clone(),
+            self.config.allow_insecure_http,
+        );
         let registered_endpoint_ports = std::mem::take(&mut startup_guard.endpoint_ports);
         let registered_proxy_port = std::mem::replace(&mut startup_guard.proxy_port, 0);
         startup_guard.running = Some(RunningPen {
@@ -741,6 +816,9 @@ impl DaemonInner {
             allowed_relays: rec.allowed_relay_urls.clone(),
             self_dial_slot,
             stream_registry: StreamHostRegistry::new(),
+            dial_supervisor,
+            ephemeral_dials: Arc::new(DashMap::new()),
+            next_ephemeral_dial_id: AtomicU64::new(1),
             embedded_host: None,
             registered_endpoint_ports,
             registered_proxy_port,
@@ -1232,6 +1310,11 @@ impl DaemonInner {
         from_sync_task: bool,
     ) -> (Arc<ManagedPenEndpoint>, Vec<u16>) {
         running.cancel.cancel();
+        // Shut down persistent dials BEFORE clearing `running.routes` so every dial emits
+        // terminal `DialStateChanged { state: "stopped", reason: Some("pen_revoked") }`
+        // cleanly and releases DialGuard UDS paths & TCP ports (`RT-1`, `RT-5`).
+        running.dial_supervisor.shutdown(Some("pen_revoked")).await;
+        running.ephemeral_dials.clear();
         running
             .routes
             .write()

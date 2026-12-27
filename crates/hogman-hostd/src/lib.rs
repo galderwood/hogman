@@ -74,7 +74,9 @@ use crate::http_proxy::{
 };
 use crate::sidecar::{CaBundleReport, load_ca_bundle};
 use crate::ssrf::DialGuard;
-use crate::stream_host::{StreamHostRegistry, StreamHostServer};
+use crate::stream_host::{
+    StreamHostRegistry, StreamHostServer, StreamReconcileOutcome, StreamServiceSpec, StreamTarget,
+};
 
 /// Computes the exact deterministic ALPN union for a pen endpoint:
 /// - `{ALPN_WEB, ALPN_GAME}` iff `has_shares`
@@ -1009,6 +1011,41 @@ impl HostdServer {
             "reloaded hogman-hostd local shares"
         );
         Ok(count)
+    }
+
+    /// Atomically reconciles persistent `ALPN_STREAM` listeners in [`Self::stream_registry`]
+    /// against `specs`, enforcing `sealed_sidecar` UDS-only policy and this server's live
+    /// [`DialGuard`], and immediately recomputes endpoint ALPNs (`RT-3`, `RT-7`).
+    ///
+    /// Fails closed without mutating any live listeners if validation or ephemeral collision
+    /// checks fail for any spec.
+    pub fn reload_streams(&self, specs: Vec<StreamServiceSpec>) -> Result<StreamReconcileOutcome> {
+        if self.acl.is_stopped() {
+            return Err(HostdError::Forbidden("host stopped".to_owned()));
+        }
+        if self.config.sealed_sidecar {
+            for spec in &specs {
+                if !matches!(spec.target, StreamTarget::UnixSocket(_)) {
+                    return Err(HostdError::Config(format!(
+                        "sealed sidecar mode permits ONLY UnixSocket stream targets; service {:?} is forbidden",
+                        spec.service
+                    )));
+                }
+            }
+        }
+        let outcome = self
+            .stream_registry
+            .reconcile_persistent(specs, &self.dial_guard)?;
+        self.recompute_alpns()?;
+        info!(
+            added = outcome.added,
+            updated = outcome.updated,
+            removed = outcome.removed,
+            unchanged = outcome.unchanged,
+            total_persistent = outcome.total_persistent,
+            "reconciled hogman-hostd persistent ALPN_STREAM listeners"
+        );
+        Ok(outcome)
     }
 
     fn clear_share_routes(&self) {

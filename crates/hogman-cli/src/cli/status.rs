@@ -13,8 +13,8 @@ use serde::Serialize;
 use zeroize::Zeroizing;
 
 use hogman_dag::{
-    Ed25519PublicKey, Ed25519SecretKey, GroupId, format_device_name_for_render,
-    sanitize_device_name_for_render,
+    AuthorityState, Ed25519PublicKey, Ed25519SecretKey, GroupId, LogOp,
+    format_device_name_for_render, sanitize_device_name_for_render,
 };
 
 use crate::config::HogmanConfig;
@@ -53,12 +53,16 @@ pub struct PenStatusView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delete_at_unix: Option<i64>,
     pub is_owner: bool,
+    pub owner_handle: Option<String>,
+    pub owner_peer_id: Option<String>,
     pub head_seq: u64,
     pub owner_epoch: u64,
     pub gmk_epoch: u64,
     pub dir_seq: u64,
     pub directory_etag: String,
     pub members: Vec<MemberStatusView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_service_count: Option<usize>,
     pub pending_notices: Vec<PendingNoticeStatusView>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub orphaned_share_slugs: Vec<String>,
@@ -104,9 +108,12 @@ pub struct DeviceStatusView {
     pub fingerprint: String,
     pub peer_id: String,
     pub role: &'static str,
+    pub is_host: bool,
     pub is_this_device: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub share_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_service_count: Option<usize>,
 }
 
 fn sanitize_render(raw: &str) -> String {
@@ -122,7 +129,7 @@ fn short_device_fingerprint(pk: &Ed25519PublicKey) -> String {
     format!("{}-{}", &hex_str[0..4], &hex_str[4..8])
 }
 
-fn check_local_owner_readonly(
+pub(crate) fn check_local_owner_readonly(
     state_dir: &Path,
     group_id: GroupId,
     active_pk_owner: &Ed25519PublicKey,
@@ -153,10 +160,48 @@ fn check_local_owner_readonly(
     Ok(sk.public_key() == *active_pk_owner)
 }
 
+/// Derives `(owner_handle, owner_peer_id)` strictly from local read-only verified
+/// Layer-0 authority state and decrypted directory snapshot (never guesses after an unowned
+/// `RotateOwner`).
+pub(crate) fn resolve_pen_owner_info(
+    auth_state: Option<&AuthorityState>,
+    rec: &PenClientRecord,
+    effective_pk_owner: &Ed25519PublicKey,
+    is_owner: bool,
+) -> (Option<String>, Option<String>) {
+    let dir = rec.directory.as_ref();
+    let owner_device_pk: Option<Ed25519PublicKey> = if is_owner {
+        Some(rec.device_pubkey)
+    } else if auth_state.is_some_and(|st| st.active_devices().contains_key(effective_pk_owner))
+        || dir.is_some_and(|d| d.members.contains_key(effective_pk_owner))
+    {
+        Some(*effective_pk_owner)
+    } else if let Some(st) = auth_state
+        && st.owner_epoch() == 1
+        && let Some(entry) = st.entry(1)
+        && let LogOp::Genesis(ref g) = entry.body.op
+        && st.active_devices().contains_key(&g.initial_device_pubkey)
+    {
+        Some(g.initial_device_pubkey)
+    } else {
+        None
+    };
+
+    let owner_handle = owner_device_pk.and_then(|pk| {
+        dir.and_then(|d| d.members.get(&pk))
+            .map(|p| sanitize_render(&p.handle))
+    });
+    let owner_peer_id = owner_device_pk.map(|pk| pk.to_hex());
+    (owner_handle, owner_peer_id)
+}
+
 fn count_server_shares_local(rec: &PenClientRecord, host_pk: &Ed25519PublicKey) -> usize {
     let mut keys: BTreeSet<String> = BTreeSet::new();
     if let Some(cached) = rec.cached_host_shares.get(host_pk) {
         for entry in cached {
+            if entry.kind == hogman_dag::HostShareKind::Stream {
+                continue;
+            }
             keys.insert(entry.slug.clone());
         }
     }
@@ -168,6 +213,27 @@ fn count_server_shares_local(rec: &PenClientRecord, host_pk: &Ed25519PublicKey) 
         }
     }
     keys.len()
+}
+
+fn count_server_stream_services_local(
+    auth_state: Option<&AuthorityState>,
+    rec: &PenClientRecord,
+    host_pk: &Ed25519PublicKey,
+) -> usize {
+    if let Some(st) = auth_state {
+        return crate::ops::resolve_effective_stream_services(st, rec)
+            .into_iter()
+            .filter(|s| s.host_peer_id == *host_pk)
+            .count();
+    }
+    rec.cached_host_shares
+        .get(host_pk)
+        .map_or(0, |entries| {
+            entries
+                .iter()
+                .filter(|e| e.kind == hogman_dag::HostShareKind::Stream && e.validate().is_ok())
+                .count()
+        })
 }
 
 fn build_pen_status_view(
@@ -223,6 +289,8 @@ fn build_pen_status_view(
             false
         }
     };
+    let (owner_handle, owner_peer_id) =
+        resolve_pen_owner_info(auth_state.as_ref(), rec, &effective_pk_owner, is_owner);
 
     let mut grouped: BTreeMap<String, Vec<DeviceStatusView>> = BTreeMap::new();
     if let Some(ref st) = auth_state {
@@ -241,13 +309,21 @@ fn build_pen_status_view(
             } else {
                 None
             };
+            let stream_service_count = if is_host {
+                let n = count_server_stream_services_local(Some(st), rec, pk);
+                (n > 0).then_some(n)
+            } else {
+                None
+            };
             grouped.entry(handle).or_default().push(DeviceStatusView {
                 device_name,
                 fingerprint: short_device_fingerprint(pk),
                 peer_id: pk.to_hex(),
                 role: if is_host { "SERVER" } else { "personal" },
+                is_host,
                 is_this_device: *pk == rec.device_pubkey,
                 share_count,
+                stream_service_count,
             });
         }
     } else if let Some(ref dir) = rec.directory {
@@ -260,13 +336,21 @@ fn build_pen_status_view(
             } else {
                 None
             };
+            let stream_service_count = if is_host {
+                let n = count_server_stream_services_local(None, rec, pk);
+                (n > 0).then_some(n)
+            } else {
+                None
+            };
             grouped.entry(handle).or_default().push(DeviceStatusView {
                 device_name,
                 fingerprint: short_device_fingerprint(pk),
                 peer_id: pk.to_hex(),
                 role: if is_host { "SERVER" } else { "personal" },
+                is_host,
                 is_this_device: *pk == rec.device_pubkey,
                 share_count,
+                stream_service_count,
             });
         }
     }
@@ -380,6 +464,10 @@ fn build_pen_status_view(
 
     let dir_seq = rec.directory_seq;
     let directory_etag = crate::daemon::format_directory_etag(owner_epoch, gmk_epoch, dir_seq);
+    let stream_service_count = auth_state
+        .as_ref()
+        .map(|st| crate::ops::resolve_effective_stream_services(st, rec).len())
+        .filter(|&n| n > 0);
 
     PenStatusView {
         pen_slug: sanitize_render(&rec.pen_slug),
@@ -390,12 +478,15 @@ fn build_pen_status_view(
         delete_seq,
         delete_at_unix,
         is_owner,
+        owner_handle,
+        owner_peer_id,
         head_seq,
         owner_epoch,
         gmk_epoch,
         dir_seq,
         directory_etag,
         members,
+        stream_service_count,
         pending_notices,
         orphaned_share_slugs,
         self_revokes_since_gmk_rotation,
@@ -519,6 +610,14 @@ pub(crate) fn render_status_with_color(report: &StatusReport, use_color: bool) -
             pen.head_seq, pen.owner_epoch, pen.gmk_epoch
         );
         out.push_str(&format!("{}\n", super::style::dim(&meta, use_color)));
+        if let Some(ref owner_handle) = pen.owner_handle
+            && !owner_handle.is_empty()
+        {
+            out.push_str(&format!(
+                "  Owner: @{}\n",
+                sanitize_cli_display(owner_handle)
+            ));
+        }
         if let Some(delete_seq) = pen.delete_seq {
             let when = match pen.delete_at_unix {
                 Some(ts) => format!(", scheduled purge {}", super::style::format_unix_brief(ts)),
@@ -610,10 +709,16 @@ pub(crate) fn render_status_with_color(report: &StatusReport, use_color: bool) -
                 for dev in &member.devices {
                     let name_pad = name_width.saturating_sub(dev.device_name.chars().count());
                     let role_padded = format!("{:<8}", dev.role);
-                    let shares_text = match dev.share_count {
-                        Some(1) => "1 share".to_owned(),
-                        Some(n) => format!("{n} shares"),
-                        None => String::new(),
+                    let shares_text = match (dev.share_count, dev.stream_service_count) {
+                        (Some(1), Some(1)) => "1 share, 1 stream".to_owned(),
+                        (Some(1), Some(m)) => format!("1 share, {m} streams"),
+                        (Some(n), Some(1)) => format!("{n} shares, 1 stream"),
+                        (Some(n), Some(m)) => format!("{n} shares, {m} streams"),
+                        (Some(1), None) => "1 share".to_owned(),
+                        (Some(n), None) => format!("{n} shares"),
+                        (None, Some(1)) => "1 stream".to_owned(),
+                        (None, Some(m)) => format!("{m} streams"),
+                        (None, None) => String::new(),
                     };
                     let mut row = format!(
                         "      {}{}  [{}]  {role_padded}",
@@ -1100,6 +1205,10 @@ mod tests {
         let plain = render_status_plain(&report);
         let json = serde_json::to_string_pretty(&report).unwrap();
 
+        assert!(
+            plain.contains("  Owner: @alice\n"),
+            "plain hogman status should display Owner: @<handle> when known:\n{plain}"
+        );
         assert!(
             !plain.contains(&gid.to_hex())
                 && !plain.contains(&owner_dev.public_key().to_hex())

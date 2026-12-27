@@ -272,6 +272,31 @@ pub(super) fn sweep_expired_door_keys_on_startup(state_dir: &std::path::Path, no
     }
 }
 
+/// Best-effort idempotent startup sweep deleting residual `pen_gmk` keychain slots for every
+/// pen whose persisted status is not [`PenLifecycleStatus::Active`] (`Frozen`, `Quarantined`,
+/// or `PendingDelete`). Never panics or crashes the daemon on error.
+pub(super) fn sweep_non_active_pen_gmks_on_startup(state_dir: &std::path::Path) {
+    let store = match ClientStore::open(state_dir.to_path_buf()) {
+        Ok(s) => s,
+        Err(err) => {
+            warn!(%err, "daemon startup non-Active GMK sweep: failed opening ClientStore");
+            return;
+        }
+    };
+    let keychain = match LocalFileKeychain::open(state_dir.join("keys")) {
+        Ok(kc) => kc,
+        Err(err) => {
+            warn!(%err, "daemon startup non-Active GMK sweep: failed opening LocalFileKeychain");
+            return;
+        }
+    };
+    match store.sweep_non_active_pen_gmks(&keychain) {
+        Ok(0) => {}
+        Ok(swept) => debug!(swept, "daemon startup swept non-Active pen GMK slots"),
+        Err(err) => warn!(%err, "daemon startup non-Active GMK sweep failed"),
+    }
+}
+
 /// Coalescing signal handle triggering a pen's background PO Box sync worker (`DX-07`/`RT-04`).
 #[derive(Debug, Clone)]
 pub(super) struct PoboxWakeSignal {

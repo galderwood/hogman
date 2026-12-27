@@ -60,15 +60,12 @@ pub const STREAM_DIRECT_BARRIER_TIMEOUT: Duration = DIRECT_BARRIER_TIMEOUT;
 /// Default retry split for `ALPN_STREAM` direct-only connection attempts (`2.5 s`).
 pub const STREAM_DIRECT_BARRIER_RETRY_AT: Duration = DIRECT_BARRIER_RETRY_AT;
 
+/// Default QUIC keepalive interval for active cached `ALPN_STREAM` connections (`15 s`, `RT-6`).
+pub const STREAM_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
+
 /// Builds the bounded endpoint-level [`QuicTransportConfig`] used by
 /// [`crate::endpoint::ManagedPenEndpoint`] (`4 MiB` stream rx / `8 MiB` conn rx / `8 MiB` send).
 pub fn endpoint_default_transport_config() -> QuicTransportConfig {
-    stream_direct_transport_config()
-}
-
-/// Builds the [`QuicTransportConfig`] for direct `ALPN_STREAM` connections
-/// (`4 MiB` stream rx / `8 MiB` conn rx / `8 MiB` send).
-pub fn stream_direct_transport_config() -> QuicTransportConfig {
     QuicTransportConfig::builder()
         .stream_receive_window(VarInt::from_u32(STREAM_DIRECT_STREAM_RECEIVE_WINDOW_BYTES))
         .receive_window(VarInt::from_u32(STREAM_DIRECT_RECEIVE_WINDOW_BYTES))
@@ -76,10 +73,24 @@ pub fn stream_direct_transport_config() -> QuicTransportConfig {
         .build()
 }
 
+/// Builds the [`QuicTransportConfig`] for direct `ALPN_STREAM` connections
+/// (`4 MiB` stream rx / `8 MiB` conn rx / `8 MiB` send, `15 s` QUIC keepalive).
+pub fn stream_direct_transport_config() -> QuicTransportConfig {
+    QuicTransportConfig::builder()
+        .default_path_keep_alive_interval(STREAM_KEEP_ALIVE_INTERVAL)
+        .keep_alive_interval(STREAM_KEEP_ALIVE_INTERVAL)
+        .stream_receive_window(VarInt::from_u32(STREAM_DIRECT_STREAM_RECEIVE_WINDOW_BYTES))
+        .receive_window(VarInt::from_u32(STREAM_DIRECT_RECEIVE_WINDOW_BYTES))
+        .send_window(STREAM_DIRECT_SEND_WINDOW_BYTES)
+        .build()
+}
+
 /// Builds the [`QuicTransportConfig`] for explicitly relayed `ALPN_STREAM` connections
-/// (`256 KiB` stream rx / `256 KiB` conn rx / `256 KiB` send).
+/// (`256 KiB` stream rx / `256 KiB` conn rx / `256 KiB` send, `15 s` QUIC keepalive).
 pub fn stream_relayed_transport_config() -> QuicTransportConfig {
     QuicTransportConfig::builder()
+        .default_path_keep_alive_interval(STREAM_KEEP_ALIVE_INTERVAL)
+        .keep_alive_interval(STREAM_KEEP_ALIVE_INTERVAL)
         .stream_receive_window(VarInt::from_u32(STREAM_RELAYED_STREAM_RECEIVE_WINDOW_BYTES))
         .receive_window(VarInt::from_u32(STREAM_RELAYED_RECEIVE_WINDOW_BYTES))
         .send_window(STREAM_RELAYED_SEND_WINDOW_BYTES)

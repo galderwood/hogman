@@ -34,7 +34,7 @@ use tokio::net::UnixStream;
 use tokio::process::Command;
 
 use hogman_cli::daemon::{
-    DAEMON_EVENT_BUS_CAPACITY, DaemonConfig, DaemonEvent, DaemonRuntime,
+    DAEMON_EVENT_BUS_CAPACITY, DaemonConfig, DaemonEvent, DaemonRuntime, EventsConsumer,
     default_api_socket_dir, default_api_socket_path, default_ipc_socket_path,
     developer_api_config_path, subscribe_events_via_daemon_ipc,
 };
@@ -1551,9 +1551,10 @@ async fn daemon_offline_startup_and_sse_reconnect_pobox_sync_and_inbox_watch_ndj
     // 8. Verify `ipc.sock` `events` slow-reader lag disconnect (> 64 events) AND single-pen
     //    `PenRevoked` clean auto-close!
     let bob_ipc = default_ipc_socket_path(&bob_dir);
-    let mut lagged_sub = subscribe_events_via_daemon_ipc(&bob_ipc, Some(gid.to_hex()))
-        .await
-        .expect("subscribe lagged");
+    let mut lagged_sub =
+        subscribe_events_via_daemon_ipc(&bob_ipc, Some(gid.to_hex()), EventsConsumer::InboxWatch)
+            .await
+            .expect("subscribe lagged");
     for i in 0..(DAEMON_EVENT_BUS_CAPACITY + 10) {
         bob_daemon.event_bus().publish(DaemonEvent::ShoutReceived {
             pen: "bot-pen".to_owned(),
@@ -1582,9 +1583,10 @@ async fn daemon_offline_startup_and_sse_reconnect_pobox_sync_and_inbox_watch_ndj
     );
 
     // Single-pen `PenRevoked` delivers final event then closes cleanly!
-    let mut revoke_sub = subscribe_events_via_daemon_ipc(&bob_ipc, Some(gid.to_hex()))
-        .await
-        .expect("subscribe revoke");
+    let mut revoke_sub =
+        subscribe_events_via_daemon_ipc(&bob_ipc, Some(gid.to_hex()), EventsConsumer::InboxWatch)
+            .await
+            .expect("subscribe revoke");
     bob_daemon.event_bus().publish(DaemonEvent::PenRevoked {
         pen: "bot-pen".to_owned(),
         group_id: gid.to_hex(),
@@ -2085,5 +2087,775 @@ async fn inbox_read_result_cli_json_isolation_sender_scope_expiry_and_sanitizati
     assert!(!jesc_out.contains('\u{202e}'), "raw BiDi leaked:\n{jesc_out}");
     assert!(jesc_out.contains("\\u{202e}spoof"), "BiDi must be escaped:\n{jesc_out}");
 
+    reg.shutdown().await;
+}
+
+#[tokio::test]
+async fn e2e_fric013_inbox_watch_shouts_since_hint_and_handle_sender() {
+    use hogman_cli::state::{
+        AgentResultEnvelope, InboxEntry, InboxKind, append_inbox_entries, store_agent_result,
+    };
+
+    hogman_net::ensure_crypto_provider();
+    let reg = MockRegistry::start().await;
+    let work = TempDirGuard::new("fric013");
+    let alice_dir = work.path().join("alice");
+    let bob_dir = work.path().join("bob");
+    let carol1_dir = work.path().join("carol1");
+    let carol2_dir = work.path().join("carol2");
+    std::fs::create_dir_all(&alice_dir).unwrap();
+    std::fs::set_permissions(&alice_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let reg_url_str = reg.url_str();
+    let (ok, stdout, stderr) = run_hogman(
+        &alice_dir,
+        &[
+            "--allow-insecure-http",
+            "init",
+            "--pen",
+            "ergo-pen",
+            "--apex",
+            TEST_APEX,
+            "--handle",
+            "alice",
+            "--device-name",
+            "alice-box",
+            "--registry",
+            &reg_url_str,
+            "--no-service",
+            "--no-browser-setup",
+        ],
+    )
+    .await;
+    assert!(ok, "init failed:\n{stdout}\n{stderr}");
+
+    let (gid, bob_pk) = enroll_member_device(
+        &alice_dir,
+        &bob_dir,
+        "ergo-pen",
+        reg.public_url(),
+        "bob",
+        "worker",
+    )
+    .await;
+    let (_, _carol1_pk) = enroll_member_device(
+        &alice_dir,
+        &carol1_dir,
+        "ergo-pen",
+        reg.public_url(),
+        "carol",
+        "dup",
+    )
+    .await;
+    let (_, _carol2_pk) = enroll_member_device(
+        &alice_dir,
+        &carol2_dir,
+        "ergo-pen",
+        reg.public_url(),
+        "carol",
+        "dup",
+    )
+    .await;
+
+    let (sync_ok, sync_out, sync_err) = run_hogman(
+        &alice_dir,
+        &["--allow-insecure-http", "sync", "--pen", "ergo-pen"],
+    )
+    .await;
+    assert!(sync_ok, "alice sync failed:\n{sync_out}\n{sync_err}");
+
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let dm_id = [0x10u8; 16];
+    let shout1_id = [0x21u8; 16];
+    let shout2_id = [0x22u8; 16];
+    let live_shout_id = [0x23u8; 16];
+    let live_dm_id = [0x24u8; 16];
+    let txt_res_id = [0x31u8; 16];
+    {
+        let store = ClientStore::open(alice_dir.clone()).unwrap();
+        append_inbox_entries(
+            &store,
+            &gid,
+            &[
+                InboxEntry {
+                    kind: InboxKind::DirectText,
+                    sender_pubkey_hex: bob_pk.to_hex(),
+                    msg_id_hex: hex::encode(dm_id),
+                    sent_at_unix: now_unix - 30,
+                    received_at_unix: now_unix - 30,
+                    shout_seq: None,
+                    body_text: "dm-should-be-filtered".to_owned(),
+                },
+                InboxEntry {
+                    kind: InboxKind::Shout,
+                    sender_pubkey_hex: bob_pk.to_hex(),
+                    msg_id_hex: hex::encode(shout1_id),
+                    sent_at_unix: now_unix - 20,
+                    received_at_unix: now_unix - 20,
+                    shout_seq: Some(1),
+                    body_text: "shout-one".to_owned(),
+                },
+                InboxEntry {
+                    kind: InboxKind::PinnedShout,
+                    sender_pubkey_hex: bob_pk.to_hex(),
+                    msg_id_hex: hex::encode(shout2_id),
+                    sent_at_unix: now_unix - 10,
+                    received_at_unix: now_unix - 10,
+                    shout_seq: Some(2),
+                    body_text: "shout-two".to_owned(),
+                },
+            ],
+        )
+        .unwrap();
+
+        let multiline_env = AgentResultEnvelope::new(
+            "log-bot/v1",
+            "text/plain",
+            "first line \x1b[31mred\nsecond line \u{202e}spoof".as_bytes().to_vec(),
+        )
+        .unwrap()
+        .to_canonical_cbor()
+        .unwrap();
+        store_agent_result(
+            &store,
+            &gid,
+            &bob_pk.to_hex(),
+            &txt_res_id,
+            now_unix - 5,
+            now_unix - 5,
+            &multiline_env,
+        )
+        .unwrap();
+    }
+
+    // 1. `@handle/device` works for `inbox read-result` (both JSON & human multiline text/plain),
+    //    while bare `@bob` and ambiguous `@carol/dup` fail closed!
+    let (rr_ok, rr_out, rr_err) = run_hogman(
+        &alice_dir,
+        &[
+            "inbox",
+            "read-result",
+            "--sender",
+            "@bob/worker",
+            &hex::encode(txt_res_id),
+            "--pen",
+            "ergo-pen",
+        ],
+    )
+    .await;
+    assert!(rr_ok, "read-result with @bob/worker failed:\n{rr_out}\n{rr_err}");
+    assert!(!rr_out.contains('\x1b') && !rr_out.contains('\u{202e}'));
+    assert!(
+        !rr_out.contains("\\u{a}")
+            && rr_out.contains("first line \\u{1b}[31mred\nsecond line \\u{202e}spoof"),
+        "multiline text/plain must preserve real newlines while escaping ANSI/BiDi:\n{rr_out}"
+    );
+
+    let (bare_ok, _, bare_err) = run_hogman(
+        &alice_dir,
+        &[
+            "inbox",
+            "read-result",
+            "--sender",
+            "@bob",
+            &hex::encode(txt_res_id),
+            "--pen",
+            "ergo-pen",
+        ],
+    )
+    .await;
+    assert!(!bare_ok, "bare @bob must fail closed");
+    assert!(bare_err.contains("expected a 64-hex peer_id or @handle/device"), "err={bare_err}");
+
+    let (ambig_ok, _, ambig_err) = run_hogman(
+        &alice_dir,
+        &[
+            "inbox",
+            "read-result",
+            "--sender",
+            "@carol/dup",
+            &hex::encode(txt_res_id),
+            "--pen",
+            "ergo-pen",
+        ],
+    )
+    .await;
+    assert!(!ambig_ok, "ambiguous @carol/dup must fail closed");
+    assert!(ambig_err.contains("ambiguous"), "err={ambig_err}");
+
+    // 2. `@handle/device` works for `inbox delete --sender @bob/worker`!
+    let del_json = run_hogman_json(
+        &alice_dir,
+        &[
+            "--json",
+            "inbox",
+            "delete",
+            "--sender",
+            "@bob/worker",
+            &hex::encode(txt_res_id),
+            "--pen",
+            "ergo-pen",
+        ],
+    )
+    .await;
+    assert_eq!(del_json["deleted"], true);
+    assert_eq!(del_json["sender_peer_id"], bob_pk.to_hex());
+
+    // Start alice's daemon to verify `--watch --since 0` hint AND `--watch --shouts` live stream!
+    let mut cfg = DaemonConfig::new(alice_dir.clone());
+    cfg.ipc_socket_path = Some(default_ipc_socket_path(&alice_dir));
+    cfg.allow_insecure_http = true;
+    cfg.allow_relay_disabled = true;
+    cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+    cfg.sync_interval = Duration::from_secs(300);
+    let alice_daemon = DaemonRuntime::start(cfg).await.expect("start alice daemon");
+
+    // 3. `hogman inbox --watch --since 0` emits explicit `--from-start` hint!
+    let (since0_ok, _, since0_err) = run_hogman(
+        &alice_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "inbox",
+            "--watch",
+            "--since",
+            "0",
+            "--pen",
+            "ergo-pen",
+        ],
+    )
+    .await;
+    assert!(!since0_ok, "--watch --since 0 must fail closed");
+    assert!(
+        since0_err.contains("(pass --from-start to replay from the beginning)"),
+        "expected --from-start hint:\n{since0_err}"
+    );
+
+    // 4. `hogman inbox --watch --shouts --from-start --json` replays ONLY shouts and streams
+    //    newly arriving `ShoutReceived` events while ignoring DMs!
+    let mut watch_child = Command::new(hogman_bin())
+        .env("HOGMAN_STATE_DIR", &alice_dir)
+        .env("HOGMAN_NO_SERVICE", "1")
+        .env("NO_COLOR", "1")
+        .args([
+            "--allow-insecure-http",
+            "--json",
+            "inbox",
+            "--watch",
+            "--shouts",
+            "--from-start",
+            "--pen",
+            "ergo-pen",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn inbox --watch --shouts");
+
+    let mut lines = BufReader::new(watch_child.stdout.take().unwrap()).lines();
+    let s1: serde_json::Value = serde_json::from_str(
+        &tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("expected shout 1"),
+    )
+    .unwrap();
+    let s2: serde_json::Value = serde_json::from_str(
+        &tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("expected shout 2"),
+    )
+    .unwrap();
+    assert_eq!(s1["kind"], "shout");
+    assert_eq!(s1["body"], "shout-one");
+    assert_eq!(s2["kind"], "shout");
+    assert_eq!(s2["body"], "shout-two");
+    assert_eq!(s2["pinned"], true);
+
+    // Persist + publish a live DM (must be ignored!) AND a live shout (must be streamed!).
+    {
+        let store = ClientStore::open(alice_dir.clone()).unwrap();
+        append_inbox_entries(
+            &store,
+            &gid,
+            &[
+                InboxEntry {
+                    kind: InboxKind::DirectText,
+                    sender_pubkey_hex: bob_pk.to_hex(),
+                    msg_id_hex: hex::encode(live_dm_id),
+                    sent_at_unix: now_unix,
+                    received_at_unix: now_unix,
+                    shout_seq: None,
+                    body_text: "live-dm-ignored".to_owned(),
+                },
+                InboxEntry {
+                    kind: InboxKind::Shout,
+                    sender_pubkey_hex: bob_pk.to_hex(),
+                    msg_id_hex: hex::encode(live_shout_id),
+                    sent_at_unix: now_unix + 1,
+                    received_at_unix: now_unix + 1,
+                    shout_seq: Some(3),
+                    body_text: "shout-live-three".to_owned(),
+                },
+            ],
+        )
+        .unwrap();
+    }
+    alice_daemon.event_bus().publish(DaemonEvent::MessageReceived {
+        pen: "ergo-pen".to_owned(),
+        group_id: gid.to_hex(),
+        kind: "dm".to_owned(),
+        msg_id: hex::encode(live_dm_id),
+        sender_peer_id: bob_pk.to_hex(),
+        app: None,
+        received_at_unix: now_unix,
+    });
+    alice_daemon.event_bus().publish(DaemonEvent::ShoutReceived {
+        pen: "ergo-pen".to_owned(),
+        group_id: gid.to_hex(),
+        msg_id: hex::encode(live_shout_id),
+        sender_peer_id: bob_pk.to_hex(),
+        received_at_unix: now_unix + 1,
+    });
+
+    let s3: serde_json::Value = serde_json::from_str(
+        &tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("expected live shout 3"),
+    )
+    .unwrap();
+    assert_eq!(s3["kind"], "shout");
+    assert_eq!(s3["body"], "shout-live-three");
+    assert_eq!(s3["shout_seq"], 3);
+
+    let _ = watch_child.kill().await;
+    let _ = watch_child.wait().await;
+    alice_daemon.shutdown().await;
+    reg.shutdown().await;
+}
+
+/// `#5608` / `RT-1` live isolation test: `DaemonEvent::DialStateChanged` MUST be delivered to
+/// host-only `ipc.sock` (`hogman events`) and MUST NEVER cross onto opt-in container
+/// `api.sock` `GET /v1/events`, while `DirectoryUpdated` reaches both.
+#[tokio::test]
+async fn rt1_5608_dial_state_changed_reaches_ipc_events_and_is_strictly_hidden_from_api_sock() {
+    let reg = MockRegistry::start().await;
+    let work = TempDirGuard::new("rt1-5608");
+    let state_dir = work.path().join("alice");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let reg_url_str = reg.url_str();
+    let init = run_hogman_json(
+        &state_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "init",
+            "--pen",
+            "iso-pen",
+            "--apex",
+            TEST_APEX,
+            "--handle",
+            "alice",
+            "--device-name",
+            "host-box",
+            "--registry",
+            &reg_url_str,
+            "--no-service",
+            "--no-browser-setup",
+        ],
+    )
+    .await;
+    let gid_hex = init["group_id"].as_str().unwrap().to_owned();
+
+    // Explicitly enable opt-in `api.sock` for `iso-pen`.
+    let dev_api_cfg = serde_json::json!({
+        "enabled": true,
+        "allowed_pens": [gid_hex],
+    });
+    write_private_file(
+        &developer_api_config_path(&state_dir),
+        serde_json::to_vec_pretty(&dev_api_cfg).unwrap().as_slice(),
+    );
+
+    let ipc_sock = default_ipc_socket_path(&state_dir);
+    let api_sock = default_api_socket_path(&state_dir);
+    let mut cfg = DaemonConfig::new(state_dir.clone());
+    cfg.ipc_socket_path = Some(ipc_sock.clone());
+    cfg.api_socket_path = Some(api_sock.clone());
+    cfg.allow_insecure_http = true;
+    cfg.allow_relay_disabled = true;
+    cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+    cfg.sync_interval = Duration::from_secs(300);
+    let daemon = DaemonRuntime::start(cfg).await.expect("start daemon");
+    assert!(
+        daemon.is_api_server_running().await,
+        "api.sock must be running for #5608 isolation test"
+    );
+
+    // 1. Subscribe on host-only `ipc.sock` (`hogman events` consumer pool).
+    let mut ipc_events = subscribe_events_via_daemon_ipc(
+        &ipc_sock,
+        Some(gid_hex.clone()),
+        EventsConsumer::EventsCli,
+    )
+    .await
+    .expect("subscribe ipc.sock events");
+
+    // 2. Subscribe on container `api.sock` `GET /v1/events` (NDJSON).
+    let api_stream = UnixStream::connect(&api_sock)
+        .await
+        .expect("connect api.sock");
+    let (mut api_sender, api_conn) = hyper::client::conn::http1::handshake(TokioIo::new(api_stream))
+        .await
+        .expect("api.sock http1 handshake");
+    let api_conn_task = tokio::spawn(async move {
+        let _ = api_conn.await;
+    });
+    let api_req = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/events?pen=iso-pen")
+        .header(header::HOST, "localhost")
+        .header(header::ACCEPT, "application/x-ndjson")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let api_resp = api_sender
+        .send_request(api_req)
+        .await
+        .expect("GET /v1/events");
+    assert_eq!(api_resp.status(), StatusCode::OK);
+    let mut api_body = api_resp.into_body();
+
+    // Allow the background SSE/NDJSON forwarder task to register its bus subscription cleanly.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // 3. Emit `DialStateChanged` (host-only!) followed by `DirectoryUpdated` (API-visible).
+    let dial_ev = DaemonEvent::DialStateChanged {
+        pen: "iso-pen".to_owned(),
+        group_id: gid_hex.clone(),
+        name: "tickets".to_owned(),
+        service: "tickets".to_owned(),
+        peer_id: "ab".repeat(32),
+        state: "connected".to_owned(),
+        reason: None,
+    };
+    assert!(!dial_ev.is_api_visible());
+    let dir_ev = DaemonEvent::DirectoryUpdated {
+        pen: "iso-pen".to_owned(),
+        group_id: gid_hex.clone(),
+        owner_epoch: 1,
+        gmk_epoch: 2,
+        dir_seq: 9,
+        directory_etag: "1:2:9".to_owned(),
+    };
+    assert!(dir_ev.is_api_visible());
+
+    daemon.event_bus().publish(dial_ev.clone());
+    daemon.event_bus().publish(dir_ev.clone());
+
+    // 4. Host-only `ipc.sock` MUST receive BOTH events in order (`DialStateChanged` then `DirectoryUpdated`).
+    let ipc_ev1 = tokio::time::timeout(Duration::from_secs(3), ipc_events.next_event())
+        .await
+        .expect("ipc ev1 timeout")
+        .expect("ipc ev1 ok")
+        .expect("ipc ev1 some");
+    let ipc_ev2 = tokio::time::timeout(Duration::from_secs(3), ipc_events.next_event())
+        .await
+        .expect("ipc ev2 timeout")
+        .expect("ipc ev2 ok")
+        .expect("ipc ev2 some");
+    assert_eq!(ipc_ev1, dial_ev, "ipc.sock must receive DialStateChanged");
+    assert_eq!(ipc_ev2, dir_ev, "ipc.sock must receive DirectoryUpdated");
+
+    // 5. Container `api.sock` `GET /v1/events` MUST receive ONLY `DirectoryUpdated` and NEVER `DialStateChanged`!
+    let first_frame = tokio::time::timeout(Duration::from_secs(3), api_body.frame())
+        .await
+        .expect("api.sock frame timeout")
+        .expect("api.sock stream open")
+        .expect("api.sock frame ok");
+    let frame_bytes = first_frame.into_data().expect("data frame");
+    let frame_str = String::from_utf8(frame_bytes.to_vec()).unwrap();
+    assert!(
+        !frame_str.contains("dial_state_changed") && !frame_str.contains("tickets"),
+        "DialStateChanged leaked onto api.sock (#5608): {frame_str:?}"
+    );
+    let parsed: DaemonEvent = serde_json::from_str(frame_str.trim()).unwrap();
+    assert_eq!(
+        parsed, dir_ev,
+        "api.sock first event must be DirectoryUpdated (DialStateChanged must be dropped)"
+    );
+
+    drop(api_body);
+    api_conn_task.abort();
+    drop(ipc_events);
+    daemon.shutdown().await;
+    reg.shutdown().await;
+}
+
+/// Live PR 3 `api.sock` E2E test:
+/// - `GET /v1/pens/{pen}/shares` keeps `shares[]` strictly `Web | Folder | Game` (non-null
+///   `fqdn: String` & `cert_ready: bool`) and returns additive `stream_services[]` from
+///   `resolve_effective_stream_services`.
+/// - `GET /v1/events` emits `DaemonEvent::StreamShareUpdated` (`action: "added"` / `"removed"`)
+///   when a host publishes/removes a persistent stream listener and the daemon syncs!
+#[tokio::test]
+async fn pr3_api_sock_shares_exposes_stream_services_and_events_emits_stream_share_updated() {
+    let reg = MockRegistry::start().await;
+    let reg_url_str = reg.url_str();
+    let work = TempDirGuard::new("pr3-api-streams");
+    let host_dir = work.path().join("host");
+    let client_dir = work.path().join("client");
+    for d in [&host_dir, &client_dir] {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let init = run_hogman_json(
+        &host_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "init",
+            "--pen",
+            "apilab",
+            "--apex",
+            TEST_APEX,
+            "--handle",
+            "alice",
+            "--device-name",
+            "srv",
+            "--registry",
+            &reg_url_str,
+            "--no-service",
+            "--no-browser-setup",
+        ],
+    )
+    .await;
+    let gid_hex = init["group_id"].as_str().unwrap().to_owned();
+    let host_pk_hex = init["device_pubkey"].as_str().unwrap().to_owned();
+
+    let (client_pk, _) = common::enroll_direct_for_e2e(
+        &host_dir, &client_dir, "apilab", &reg_url_str, "bob", "agent-box", false, false,
+    )
+    .await;
+    for d in [&host_dir, &client_dir] {
+        let _ = run_hogman_json(
+            d,
+            &["--allow-insecure-http", "--json", "sync", "--pen", "apilab"],
+        )
+        .await;
+    }
+
+    // Host publishes one Web share `docs` (`shares.json`).
+    let _ = run_hogman_json(
+        &host_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "share",
+            "docs",
+            "http://127.0.0.1:18088",
+            "--pen",
+            "apilab",
+            "--no-wait",
+        ],
+    )
+    .await;
+
+    // Enable opt-in `api.sock` on Bob's client daemon for `apilab`.
+    let dev_api_cfg = serde_json::json!({
+        "enabled": true,
+        "allowed_pens": [gid_hex],
+    });
+    write_private_file(
+        &developer_api_config_path(&client_dir),
+        serde_json::to_vec_pretty(&dev_api_cfg).unwrap().as_slice(),
+    );
+
+    let api_sock = default_api_socket_path(&client_dir);
+    let mut cfg = DaemonConfig::new(client_dir.clone());
+    cfg.ipc_socket_path = Some(default_ipc_socket_path(&client_dir));
+    cfg.api_socket_path = Some(api_sock.clone());
+    cfg.allow_insecure_http = true;
+    cfg.allow_relay_disabled = true;
+    cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+    cfg.sync_interval = Duration::from_secs(300);
+    let client_daemon = DaemonRuntime::start(cfg).await.expect("start client daemon");
+    client_daemon.trigger_sync("apilab").await.expect("initial sync");
+
+    // 1. Before any stream listener: `shares[]` has `docs`, `stream_services[]` is empty.
+    let (st0, body0) = unix_http_request(
+        &api_sock,
+        Method::GET,
+        "/v1/pens/apilab/shares",
+        Bytes::new(),
+        &[],
+    )
+    .await;
+    assert_eq!(st0, StatusCode::OK);
+    let v0: serde_json::Value = serde_json::from_slice(&body0).unwrap();
+    assert_eq!(v0["shares"].as_array().unwrap().len(), 1);
+    assert_eq!(v0["shares"][0]["share_slug"], "docs");
+    assert!(v0["shares"][0]["fqdn"].is_string());
+    assert!(v0["shares"][0]["cert_ready"].is_boolean());
+    assert_eq!(v0["stream_services"].as_array().unwrap().len(), 0);
+
+    // 2. Subscribe to `GET /v1/events?pen=apilab` (NDJSON) on `api.sock`.
+    let api_stream = UnixStream::connect(&api_sock).await.expect("connect api.sock");
+    let (mut api_sender, api_conn) = hyper::client::conn::http1::handshake(TokioIo::new(api_stream))
+        .await
+        .expect("api.sock http1 handshake");
+    let api_conn_task = tokio::spawn(async move {
+        let _ = api_conn.await;
+    });
+    let api_req = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/events?pen=apilab")
+        .header(header::HOST, "localhost")
+        .header(header::ACCEPT, "application/x-ndjson")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let api_resp = api_sender.send_request(api_req).await.expect("GET /v1/events");
+    assert_eq!(api_resp.status(), StatusCode::OK);
+    let mut api_body = api_resp.into_body();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // 3. Host persists stream `tickets` -> Bob syncs -> `api.sock` `/v1/events` receives
+    //    `StreamShareUpdated(action="added")` AND `GET /v1/pens/apilab/shares` keeps `shares[]`
+    //    unchanged (`docs` only) while returning `stream_services: [tickets]`!
+    let _ = run_hogman_json(
+        &host_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "listen",
+            "--persist",
+            "--pen",
+            "apilab",
+            "tickets",
+            "127.0.0.1:18099",
+            "--allow-peer",
+            &client_pk.to_hex(),
+            "--http-identity",
+            "--allow-loopback-identity-headers",
+        ],
+    )
+    .await;
+    client_daemon
+        .trigger_sync("apilab")
+        .await
+        .expect("sync after stream add");
+
+    let added_frame = tokio::time::timeout(Duration::from_secs(3), api_body.frame())
+        .await
+        .expect("added frame timeout")
+        .expect("stream open")
+        .expect("added frame ok")
+        .into_data()
+        .expect("data frame");
+    let added_ev: DaemonEvent =
+        serde_json::from_str(std::str::from_utf8(&added_frame).unwrap().trim()).unwrap();
+    assert_eq!(
+        added_ev,
+        DaemonEvent::StreamShareUpdated {
+            pen: "apilab".to_owned(),
+            group_id: gid_hex.clone(),
+            slug: "tickets".to_owned(),
+            host_peer_id: host_pk_hex.clone(),
+            action: "added".to_owned(),
+        }
+    );
+
+    let (st1, body1) = unix_http_request(
+        &api_sock,
+        Method::GET,
+        "/v1/pens/apilab/shares",
+        Bytes::new(),
+        &[],
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK);
+    let v1: serde_json::Value = serde_json::from_slice(&body1).unwrap();
+    assert_eq!(
+        v1["shares"].as_array().unwrap().len(),
+        1,
+        "RT-4: Stream must NEVER enter api.sock shares[]"
+    );
+    assert_eq!(v1["shares"][0]["share_slug"], "docs");
+    let ss1 = v1["stream_services"].as_array().unwrap();
+    assert_eq!(ss1.len(), 1);
+    assert_eq!(ss1[0]["slug"], "tickets");
+    assert_eq!(ss1[0]["host_peer_id"], host_pk_hex);
+    assert_eq!(ss1[0]["host_handle"], "alice");
+    assert_eq!(ss1[0]["host_device_name"], "srv");
+    assert_eq!(ss1[0]["http_identity"], true);
+    assert_eq!(ss1[0]["allow_relay"], false);
+    assert_eq!(ss1[0]["local_owned"], false);
+
+    // 4. Host removes persistent stream `tickets` -> Bob syncs -> `api.sock` `/v1/events`
+    //    receives `StreamShareUpdated(action="removed")` AND `stream_services[]` is empty!
+    let _ = run_hogman_json(
+        &host_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "listen",
+            "--remove",
+            "tickets",
+            "--pen",
+            "apilab",
+        ],
+    )
+    .await;
+    client_daemon
+        .trigger_sync("apilab")
+        .await
+        .expect("sync after stream remove");
+
+    let rem_frame = tokio::time::timeout(Duration::from_secs(3), api_body.frame())
+        .await
+        .expect("removed frame timeout")
+        .expect("stream open")
+        .expect("removed frame ok")
+        .into_data()
+        .expect("data frame");
+    let rem_ev: DaemonEvent =
+        serde_json::from_str(std::str::from_utf8(&rem_frame).unwrap().trim()).unwrap();
+    assert_eq!(
+        rem_ev,
+        DaemonEvent::StreamShareUpdated {
+            pen: "apilab".to_owned(),
+            group_id: gid_hex,
+            slug: "tickets".to_owned(),
+            host_peer_id: host_pk_hex,
+            action: "removed".to_owned(),
+        }
+    );
+
+    let (st2, body2) = unix_http_request(
+        &api_sock,
+        Method::GET,
+        "/v1/pens/apilab/shares",
+        Bytes::new(),
+        &[],
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK);
+    let v2: serde_json::Value = serde_json::from_slice(&body2).unwrap();
+    assert_eq!(v2["shares"].as_array().unwrap().len(), 1);
+    assert_eq!(v2["stream_services"].as_array().unwrap().len(), 0);
+
+    drop(api_body);
+    api_conn_task.abort();
+    client_daemon.shutdown().await;
     reg.shutdown().await;
 }

@@ -53,7 +53,7 @@ use tracing::debug;
 use hogman_dag::names::validate_pen_slug;
 use hogman_dag::pobox::{MAX_AGENT_RESULT_BYTES, MAX_TEXT_MESSAGE_BYTES};
 use hogman_dag::{
-    AuthorityState, Ed25519PublicKey, GroupId, HostShareKind, LogOp, normalize_member_handle,
+    AuthorityState, Ed25519PublicKey, GroupId, LogOp, normalize_member_handle,
 };
 
 #[cfg(unix)]
@@ -64,7 +64,7 @@ use crate::ops::pobox::{
 use crate::ops::{
     ShareCertStatus, default_cert_status_path, default_shares_file_path,
     format_short_device_fingerprint, load_cert_status_file_optional, resolve_effective_pen_shares,
-    unix_now_secs,
+    resolve_effective_stream_services, unix_now_secs,
 };
 use crate::state::{
     AgentResultEnvelope, ClientStore, PenClientRecord, PenLifecycleStatus, delete_agent_result,
@@ -925,37 +925,56 @@ async fn handle_get_shares(
     let state_dir = state.state_dir.clone();
     let now_unix = unix_now_secs();
 
-    let shares_json = tokio::task::spawn_blocking(move || -> Vec<serde_json::Value> {
-        let cert_path =
-            default_cert_status_path(&default_shares_file_path(&state_dir, &auth.rec.group_id));
-        let cert_file = load_cert_status_file_optional(&cert_path).ok().flatten();
-        let mut resolved = resolve_effective_pen_shares(&auth.authority, &auth.rec, now_unix);
-        resolved.sort_by(|a, b| a.fqdn.cmp(&b.fqdn));
+    let (shares_json, stream_services_json) = tokio::task::spawn_blocking(
+        move || -> (Vec<serde_json::Value>, Vec<serde_json::Value>) {
+            let cert_path =
+                default_cert_status_path(&default_shares_file_path(&state_dir, &auth.rec.group_id));
+            let cert_file = load_cert_status_file_optional(&cert_path).ok().flatten();
+            let mut resolved = resolve_effective_pen_shares(&auth.authority, &auth.rec, now_unix);
+            resolved.sort_by(|a, b| a.fqdn.cmp(&b.fqdn));
 
-        resolved
-            .into_iter()
-            .map(|r| {
-                let cert_ready = if r.kind == HostShareKind::Game {
-                    false
-                } else {
-                    let key = r.fqdn.trim().trim_end_matches('.').to_ascii_lowercase();
-                    matches!(
-                        cert_file.as_ref().and_then(|f| f.shares.get(&key)),
-                        Some(ShareCertStatus::Ready { .. })
-                    )
-                };
-                let local_owned = r.host_pubkey == auth.rec.device_pubkey;
-                serde_json::json!({
-                    "share_slug": r.share_slug,
-                    "fqdn": r.fqdn,
-                    "kind": r.kind,
-                    "host_peer_id": r.host_pubkey.to_hex(),
-                    "cert_ready": cert_ready,
-                    "local_owned": local_owned,
+            let shares = resolved
+                .into_iter()
+                .map(|r| {
+                    let cert_ready = if !r.kind.requires_cert_grant() {
+                        false
+                    } else {
+                        let key = r.fqdn.trim().trim_end_matches('.').to_ascii_lowercase();
+                        matches!(
+                            cert_file.as_ref().and_then(|f| f.shares.get(&key)),
+                            Some(ShareCertStatus::Ready { .. })
+                        )
+                    };
+                    let local_owned = r.host_pubkey == auth.rec.device_pubkey;
+                    serde_json::json!({
+                        "share_slug": r.share_slug,
+                        "fqdn": r.fqdn,
+                        "kind": r.kind,
+                        "host_peer_id": r.host_pubkey.to_hex(),
+                        "cert_ready": cert_ready,
+                        "local_owned": local_owned,
+                    })
                 })
-            })
-            .collect()
-    })
+                .collect();
+
+            let stream_services = resolve_effective_stream_services(&auth.authority, &auth.rec)
+                .into_iter()
+                .map(|s| {
+                    serde_json::json!({
+                        "slug": s.slug,
+                        "host_peer_id": s.host_peer_id.to_hex(),
+                        "host_handle": s.host_handle,
+                        "host_device_name": s.host_device_name,
+                        "http_identity": s.http_identity,
+                        "allow_relay": s.allow_relay,
+                        "local_owned": s.local_owned,
+                    })
+                })
+                .collect();
+
+            (shares, stream_services)
+        },
+    )
     .await
     .map_err(|err| ApiError::internal(format!("share resolution task panicked: {err}")))?;
 
@@ -963,6 +982,7 @@ async fn handle_get_shares(
         StatusCode::OK,
         &serde_json::json!({
             "shares": shares_json,
+            "stream_services": stream_services_json,
         }),
     ))
 }
@@ -1007,6 +1027,9 @@ async fn handle_get_events(
                 recv = bus_rx.recv() => {
                     match recv {
                         Ok(ev) => {
+                            if !ev.is_api_visible() {
+                                continue;
+                            }
                             let Ok(ev_gid) = GroupId::from_hex(ev.group_id()) else {
                                 continue;
                             };

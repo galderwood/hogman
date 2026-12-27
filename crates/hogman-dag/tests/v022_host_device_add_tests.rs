@@ -497,6 +497,8 @@ fn set_device_host_enable_disable_grants_host_shares_checkpoint_and_rollback() {
             display_name: Some("Portal".to_owned()),
             game_proto: None,
             default_port: None,
+            stream_http_identity: false,
+            stream_allow_relay: false,
         }],
     };
     let signed_shares = encrypt_and_sign_host_shares(&pen.gmk, &d2.sk, &shares_payload).unwrap();

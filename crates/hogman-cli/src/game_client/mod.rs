@@ -490,8 +490,11 @@ impl GameClientTunnel {
                 let Some(reason) = loss_reason else {
                     break;
                 };
+                let prev = conn_tx.borrow().clone();
+                let _ = conn_tx.send(None);
                 warn!(
                     ?reason,
+                    close_reason = ?prev.as_ref().and_then(|c| c.close_reason()),
                     "ALPN_GAME direct path lost; clearing active game connection"
                 );
                 debug!(
@@ -499,9 +502,6 @@ impl GameClientTunnel {
                     ?reason,
                     "ALPN_GAME direct path lost for share"
                 );
-
-                let prev = conn_tx.borrow().clone();
-                let _ = conn_tx.send(None);
 
                 if !sup_auto_reconnect
                     || matches!(reason, DirectLossReason::ConnectionClosed)

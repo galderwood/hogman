@@ -9,7 +9,8 @@ use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use tokio::sync::{Mutex, Notify, watch};
+use dashmap::DashMap;
+use tokio::sync::{Mutex, Notify, Semaphore, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -37,6 +38,7 @@ use super::api_server::{
 };
 use super::api_server::{default_api_socket_dir, default_api_socket_path};
 use super::developer_api_config::load_developer_api_config;
+use super::dials::{DialSupervisor, EphemeralDialEntry, MAX_PERSISTENT_DIALS_TOTAL};
 use super::events::{DaemonEventBus, PenEventSnapshot};
 use super::hosting::{
     EmbeddedHostHandle, SelfDialSlot, clear_pen_acme_certs_on_disk, stop_embedded_host,
@@ -63,6 +65,9 @@ pub(super) struct RunningPen {
     pub(super) allowed_relays: Vec<Url>,
     pub(super) self_dial_slot: SelfDialSlot,
     pub(super) stream_registry: Arc<StreamHostRegistry>,
+    pub(super) dial_supervisor: Arc<DialSupervisor>,
+    pub(super) ephemeral_dials: Arc<DashMap<u64, EphemeralDialEntry>>,
+    pub(super) next_ephemeral_dial_id: AtomicU64,
     pub(super) embedded_host: Option<EmbeddedHostHandle>,
     pub(super) registered_endpoint_ports: Vec<u16>,
     pub(super) registered_proxy_port: u16,
@@ -102,6 +107,8 @@ pub(crate) struct DaemonInner {
     pub(super) event_bus: DaemonEventBus,
     pub(super) pen_event_state: std::sync::Mutex<HashMap<GroupId, PenEventSnapshot>>,
     pub(super) port_refcounts: std::sync::Mutex<HashMap<u16, usize>>,
+    pub(super) claimed_dial_tcp_binds: std::sync::Mutex<HashSet<SocketAddr>>,
+    pub(super) persistent_dial_slots: Arc<Semaphore>,
     pub(super) inbound_runtime: std::sync::Mutex<Option<tokio::runtime::Runtime>>,
     pub(super) active_pens: Mutex<HashMap<GroupId, RunningPen>>,
     /// Monotonic per-pen teardown generation fence serializing `start_pen_runtime` against
@@ -274,6 +281,7 @@ impl DaemonRuntime {
                     &state_dir_for_prep,
                     ops::unix_now_secs(),
                 );
+                super::sync_loop::sweep_non_active_pen_gmks_on_startup(&state_dir_for_prep);
 
                 // Phase 1 legacy hostd cutover: move <state_dir>/acme -> pens/<gid>/acme BEFORE starting pens
                 // (leaving hostd.key and hostd.json intact until pen endpoints are confirmed active).
@@ -378,6 +386,8 @@ impl DaemonRuntime {
             event_bus: DaemonEventBus::new(),
             pen_event_state: std::sync::Mutex::new(HashMap::new()),
             port_refcounts: std::sync::Mutex::new(HashMap::new()),
+            claimed_dial_tcp_binds: std::sync::Mutex::new(HashSet::new()),
+            persistent_dial_slots: Arc::new(Semaphore::new(MAX_PERSISTENT_DIALS_TOTAL)),
             inbound_runtime: std::sync::Mutex::new(Some(inbound_runtime)),
             active_pens: Mutex::new(HashMap::new()),
             pen_teardown_gen: std::sync::Mutex::new(HashMap::new()),
@@ -819,7 +829,14 @@ impl DaemonInner {
                     Ok(Some(f)) => f.shares.is_empty(),
                     Err(_) => false, // Corrupt/invalid shares.json caused hosting startup failure -> keep legacy files!
                 };
-                if shares_confirmed_empty {
+                let streams_path = ops::default_streams_file_path(&state_dir, &gid);
+                let streams_confirmed_empty =
+                    match ops::LocalStreamsFile::load_from_file_optional(&streams_path) {
+                        Ok(None) => true,
+                        Ok(Some(f)) => f.streams.is_empty(),
+                        Err(_) => false,
+                    };
+                if shares_confirmed_empty && streams_confirmed_empty {
                     extra.insert(gid);
                 } else {
                     warn!(
@@ -1018,6 +1035,8 @@ impl DaemonInner {
         let mut endpoint_ports_to_remove = Vec::new();
         for mut running in drained {
             running.cancel.cancel();
+            running.dial_supervisor.shutdown(None).await;
+            running.ephemeral_dials.clear();
             running
                 .routes
                 .write()

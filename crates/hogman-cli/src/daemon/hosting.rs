@@ -29,7 +29,8 @@ use hogman_hostd::config::{
 };
 use hogman_hostd::http_proxy::ShareCertResolver;
 use hogman_hostd::sidecar::CaBundleConfig;
-use hogman_hostd::ssrf::UpstreamPolicy;
+use hogman_hostd::ssrf::{DialGuard, UpstreamPolicy};
+use hogman_hostd::stream_host::StreamServiceSpec;
 use hogman_hostd::{EmbeddedHostdOptions, HostdServer};
 use hogman_net::endpoint::ManagedPenEndpoint;
 
@@ -212,11 +213,64 @@ pub(super) async fn stop_embedded_host(
     let _ = endpoint.set_alpns(Vec::new());
 }
 
+/// Safely removes local `<state_dir>/pens/<gid>/streams.json` on confirmed host demotion
+/// or self-revocation without following symlinks (`RT-7`), so re-enabling hosting later
+/// cannot silently revive forgotten persistent listeners.
+async fn clear_pen_streams_file_on_demotion(state_dir: &Path, group_id: &GroupId) {
+    let streams_path = ops::default_streams_file_path(state_dir, group_id);
+    let gid_hex = group_id.to_hex();
+    let _ = tokio::task::spawn_blocking(move || match std::fs::symlink_metadata(&streams_path) {
+        Ok(meta) if meta.file_type().is_file() => {
+            if let Err(err) = std::fs::remove_file(&streams_path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                warn!(
+                    path = %streams_path.display(),
+                    group_id = %gid_hex,
+                    %err,
+                    "failed removing local streams.json after host demotion/revocation"
+                );
+            }
+        }
+        Ok(_) => {
+            warn!(
+                path = %streams_path.display(),
+                group_id = %gid_hex,
+                "refusing streams.json cleanup on symlink or non-regular file"
+            );
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            warn!(
+                path = %streams_path.display(),
+                group_id = %gid_hex,
+                %err,
+                "failed inspecting streams.json during host demotion cleanup"
+            );
+        }
+    })
+    .await;
+}
+
 /// Returns `Ok(true)` iff `<state_dir>/pens/<gid>/shares.json` exists, passes strict `0600`
 /// `O_NOFOLLOW` validation, and declares at least one local share (`#4665 §3` opt-in gate).
 fn has_local_opt_in_shares(state_dir: &Path, group_id: &GroupId) -> anyhow::Result<bool> {
     let shares_path = ops::default_shares_file_path(state_dir, group_id);
     Ok(ops::load_local_shares_file_optional(&shares_path)?.is_some_and(|f| !f.shares.is_empty()))
+}
+
+/// Loads and validates `<state_dir>/pens/<gid>/streams.json` against `dial_guard`, returning
+/// `Ok(Vec::new())` when absent or empty, or `Err` fail-closed on unsafe/invalid files (`RT-3`).
+fn load_local_opt_in_streams(
+    state_dir: &Path,
+    group_id: &GroupId,
+    dial_guard: &DialGuard,
+) -> anyhow::Result<Vec<StreamServiceSpec>> {
+    let streams_path = ops::default_streams_file_path(state_dir, group_id);
+    let Some(file) = ops::LocalStreamsFile::load_from_file_optional(&streams_path)? else {
+        return Ok(Vec::new());
+    };
+    Ok(file.to_stream_service_specs(dial_guard, false)?)
 }
 
 /// Augments `resolved` with locally hosted shares from `<state_dir>/pens/<gid>/shares.json`
@@ -329,8 +383,15 @@ pub(super) fn merge_local_hosted_shares_for_self_dial(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum WatchedFileKind {
+    Shares,
+    Streams,
+    Dials,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct SharesFileStamp {
+struct FileStamp {
     len: u64,
     modified: Option<SystemTime>,
     #[cfg(unix)]
@@ -345,7 +406,7 @@ struct SharesFileStamp {
     ctime_nsec: i64,
 }
 
-fn stat_shares_file(path: &Path) -> Option<SharesFileStamp> {
+fn stat_watched_file(path: &Path) -> Option<FileStamp> {
     let meta = std::fs::symlink_metadata(path).ok()?;
     if !meta.file_type().is_file() {
         return None;
@@ -353,7 +414,7 @@ fn stat_shares_file(path: &Path) -> Option<SharesFileStamp> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        Some(SharesFileStamp {
+        Some(FileStamp {
             len: meta.len(),
             modified: meta.modified().ok(),
             ino: meta.ino(),
@@ -365,7 +426,7 @@ fn stat_shares_file(path: &Path) -> Option<SharesFileStamp> {
     }
     #[cfg(not(unix))]
     {
-        Some(SharesFileStamp {
+        Some(FileStamp {
             len: meta.len(),
             modified: meta.modified().ok(),
         })
@@ -562,6 +623,62 @@ impl DaemonInner {
         }
     }
 
+    /// Reloads `<state_dir>/pens/<gid>/streams.json` immediately into `group_id`'s
+    /// `StreamHostRegistry` and embedded `HostdServer` (`RT-3`, `RT-7`), returning an error
+    /// fail-closed if `streams.json` fails validation, collides with a live ephemeral listener,
+    /// or violates `DialGuard`.
+    pub(super) async fn reload_persistent_streams_for_pen(
+        self: &Arc<Self>,
+        group_id: &GroupId,
+    ) -> anyhow::Result<()> {
+        if self.cancel.is_cancelled() {
+            return Ok(());
+        }
+        let state_dir = self.config.state_dir.clone();
+        let gid = *group_id;
+        let dg = self.dial_guard.clone();
+        let specs = tokio::task::spawn_blocking(move || load_local_opt_in_streams(&state_dir, &gid, &dg))
+            .await
+            .map_err(|err| anyhow::anyhow!("streams.json reload task panicked: {err}"))??;
+
+        let (stream_registry, hostd_opt) = {
+            let pens = self.active_pens.lock().await;
+            let Some(running) = pens.get(group_id) else {
+                anyhow::bail!("pen {} is not active in hogman daemon", group_id.to_hex());
+            };
+            (
+                Arc::clone(&running.stream_registry),
+                running
+                    .embedded_host
+                    .as_ref()
+                    .filter(|h| h.is_running())
+                    .map(|h| Arc::clone(&h.server)),
+            )
+        };
+
+        if let Some(hostd) = hostd_opt {
+            hostd.reload_streams(specs)?;
+            if hostd.active_shares().is_empty() && hostd.stream_registry().is_empty() {
+                info!(
+                    group_id = %group_id.to_hex(),
+                    "both shares.json and streams.json/ephemeral listeners are empty; stopping embedded HostdServer"
+                );
+                self.stop_embedded_host_for_pen(group_id).await;
+            }
+            return Ok(());
+        }
+
+        // Embedded HostdServer is not currently running: reconcile persistent specs first
+        // (failing closed on any ephemeral collision or validation error), then start
+        // HostdServer if non-empty and `is_host_active`.
+        let is_non_empty = !specs.is_empty();
+        stream_registry.reconcile_persistent(specs, &self.dial_guard)?;
+        if is_non_empty {
+            self.reconcile_stream_host_for_pen(group_id).await;
+        }
+        Ok(())
+    }
+
     /// Reconciles embedded hosting immediately for `group_id` after a live `ALPN_STREAM`
     /// service is registered or unregistered in its [`hogman_hostd::stream_host::StreamHostRegistry`].
     pub(super) async fn reconcile_stream_host_for_pen(self: &Arc<Self>, group_id: &GroupId) {
@@ -733,12 +850,55 @@ impl DaemonInner {
         let state_allows_hosting = authority_state.as_ref().is_some_and(|st| {
             st.is_host_active(&rec.device_pubkey) && !st.is_frozen() && !st.is_pending_delete()
         });
+
+        // Reconcile persistent `<state_dir>/pens/<gid>/streams.json` into `stream_registry`
+        // BEFORE checking `stream_registry.is_empty()` so stream-only hosts with 0 `shares.json`
+        // start embedded `HostdServer` cleanly (with zero ACME/ALPN_WEB) and removed streams
+        // tear down before evaluating stop (`RT-3`, `RT-7`).
+        let mut streams_file_error = false;
+        if state_allows_hosting {
+            let state_dir = self.config.state_dir.clone();
+            let dg = self.dial_guard.clone();
+            let streams_res = tokio::task::spawn_blocking(move || {
+                load_local_opt_in_streams(&state_dir, &gid, &dg)
+            })
+            .await
+            .unwrap_or_else(|err| Err(anyhow::anyhow!("streams.json check task panicked: {err}")));
+            match streams_res {
+                Ok(specs) => {
+                    if let Err(err) = stream_registry.reconcile_persistent(specs, &self.dial_guard)
+                    {
+                        streams_file_error = true;
+                        warn!(
+                            group_id = %gid.to_hex(),
+                            pen = %rec.pen_slug,
+                            %err,
+                            "failed reconciling persistent streams.json into StreamHostRegistry (fail-closed)"
+                        );
+                    }
+                }
+                Err(err) => {
+                    streams_file_error = true;
+                    warn!(
+                        group_id = %gid.to_hex(),
+                        pen = %rec.pen_slug,
+                        %err,
+                        "failed reading local streams.json during embedded hosting reconcile (fail-closed)"
+                    );
+                }
+            }
+        }
+
         let has_active_stream_listeners = !stream_registry.is_empty();
         let should_run = match (&existing_server, &shares_res) {
             (_, Ok(true)) => state_allows_hosting,
-            (_, Ok(false)) => state_allows_hosting && has_active_stream_listeners,
+            (_, Ok(false)) => {
+                state_allows_hosting
+                    && (has_active_stream_listeners
+                        || (existing_server.is_some() && streams_file_error))
+            }
             (Some(_), Err(_)) => state_allows_hosting,
-            (None, Err(_)) => false,
+            (None, Err(_)) => state_allows_hosting && has_active_stream_listeners,
         };
 
         if !should_run {
@@ -750,11 +910,13 @@ impl DaemonInner {
                     let _ = endpoint.set_alpns(Vec::new());
                 }
             }
-            // Clear cached ACME certs on disk for offline demotion (`existing_server == None`)
-            // and as defense-in-depth after live demotion/self-revocation (`P1-3`).
+            // Clear cached ACME certs and local streams.json on disk for offline demotion
+            // (`existing_server == None`) and as defense-in-depth after live demotion/revocation
+            // (`P1-3`, `RT-7`).
             if host_demoted_or_revoked {
                 stream_registry.cancel_all();
                 clear_pen_acme_certs_on_disk(&self.config.state_dir, &gid).await;
+                clear_pen_streams_file_on_demotion(&self.config.state_dir, &gid).await;
             }
             return;
         }
@@ -941,7 +1103,8 @@ impl DaemonInner {
         }
     }
 
-    /// Spawns a debounced `pens/*/shares.json` watcher keeping `daemon.sock` 100% read-only (`G8`).
+    /// Spawns a debounced `pens/*/{shares,streams,dials}.json` watcher keeping `daemon.sock`
+    /// 100% read-only (`G8`, `RT-3`, `RT-7`).
     pub(super) fn spawn_shares_watcher(self: &Arc<Self>) -> JoinHandle<()> {
         let inner_weak = Arc::downgrade(self);
         let cancel = self.cancel.clone();
@@ -952,27 +1115,38 @@ impl DaemonInner {
         let debounce_window = (poll_interval / 2).max(Duration::from_millis(20));
 
         tokio::spawn(async move {
-            let mut last_applied: HashMap<GroupId, Option<SharesFileStamp>> = HashMap::new();
-            let mut pending: HashMap<GroupId, (Option<SharesFileStamp>, Instant)> = HashMap::new();
+            let mut last_applied: HashMap<(GroupId, WatchedFileKind), Option<FileStamp>> =
+                HashMap::new();
+            let mut pending: HashMap<(GroupId, WatchedFileKind), (Option<FileStamp>, Instant)> =
+                HashMap::new();
+
+            let stat_all_for_gids = |state_dir: std::path::PathBuf, gids: Vec<GroupId>| {
+                let mut out = HashMap::with_capacity(gids.len() * 3);
+                for gid in gids {
+                    let shares_path = ops::default_shares_file_path(&state_dir, &gid);
+                    let streams_path = ops::default_streams_file_path(&state_dir, &gid);
+                    let dials_path = super::dials::default_dials_file_path(&state_dir, &gid);
+                    out.insert((gid, WatchedFileKind::Shares), stat_watched_file(&shares_path));
+                    out.insert(
+                        (gid, WatchedFileKind::Streams),
+                        stat_watched_file(&streams_path),
+                    );
+                    out.insert((gid, WatchedFileKind::Dials), stat_watched_file(&dials_path));
+                }
+                out
+            };
 
             // Seed initial stamps for pens that are already active at watcher start.
             if let Some(inner) = inner_weak.upgrade() {
                 let initial_gids: Vec<GroupId> =
                     inner.active_pens.lock().await.keys().copied().collect();
                 let state_dir = inner.config.state_dir.clone();
-                let initial_stamps = tokio::task::spawn_blocking(move || {
-                    initial_gids
-                        .into_iter()
-                        .map(|gid| {
-                            let shares_path = ops::default_shares_file_path(&state_dir, &gid);
-                            (gid, stat_shares_file(&shares_path))
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .await
-                .unwrap_or_default();
-                for (gid, stamp) in initial_stamps {
-                    last_applied.insert(gid, stamp);
+                let initial_stamps =
+                    tokio::task::spawn_blocking(move || stat_all_for_gids(state_dir, initial_gids))
+                        .await
+                        .unwrap_or_default();
+                for (key, stamp) in initial_stamps {
+                    last_applied.insert(key, stamp);
                 }
             }
 
@@ -1011,135 +1185,170 @@ impl DaemonInner {
 
                 let active_ids: std::collections::HashSet<GroupId> =
                     active_snapshot.iter().map(|(gid, _)| *gid).collect();
-                last_applied.retain(|gid, _| active_ids.contains(gid));
-                pending.retain(|gid, _| active_ids.contains(gid));
+                last_applied.retain(|(gid, _), _| active_ids.contains(gid));
+                pending.retain(|(gid, _), _| active_ids.contains(gid));
 
                 let stat_targets: Vec<GroupId> =
                     active_snapshot.iter().map(|(gid, _)| *gid).collect();
                 let state_dir_for_stat = inner.config.state_dir.clone();
-                let current_stamps: HashMap<GroupId, Option<SharesFileStamp>> =
+                let current_stamps: HashMap<(GroupId, WatchedFileKind), Option<FileStamp>> =
                     tokio::task::spawn_blocking(move || {
-                        stat_targets
-                            .into_iter()
-                            .map(|gid| {
-                                let shares_path =
-                                    ops::default_shares_file_path(&state_dir_for_stat, &gid);
-                                (gid, stat_shares_file(&shares_path))
-                            })
-                            .collect()
+                        stat_all_for_gids(state_dir_for_stat, stat_targets)
                     })
                     .await
                     .unwrap_or_default();
 
                 let now = Instant::now();
-                let mut ready_actions: Vec<(GroupId, Option<Arc<HostdServer>>)> = Vec::new();
+                let mut ready_actions: Vec<(GroupId, WatchedFileKind, Option<Arc<HostdServer>>)> =
+                    Vec::new();
 
                 for (gid, hostd_opt) in active_snapshot {
-                    let cur_stamp = current_stamps.get(&gid).cloned().flatten();
+                    for kind in [
+                        WatchedFileKind::Dials,
+                        WatchedFileKind::Shares,
+                        WatchedFileKind::Streams,
+                    ] {
+                        let key = (gid, kind);
+                        let cur_stamp = current_stamps.get(&key).cloned().flatten();
 
-                    // Initialize unseen active pens (added after watcher start).
-                    last_applied.entry(gid).or_insert_with(|| {
-                        if hostd_opt.is_some() {
-                            cur_stamp.clone()
-                        } else {
-                            None
-                        }
-                    });
-
-                    let applied_stamp = last_applied.get(&gid).and_then(|s| s.clone());
-                    if cur_stamp == applied_stamp {
-                        pending.remove(&gid);
-                        continue;
-                    }
-
-                    match pending.get_mut(&gid) {
-                        Some((prev_pending, since)) => {
-                            if *prev_pending != cur_stamp {
-                                *prev_pending = cur_stamp;
-                                *since = now;
-                            } else if now.duration_since(*since) >= debounce_window {
-                                pending.remove(&gid);
-                                last_applied.insert(gid, cur_stamp);
-                                ready_actions.push((gid, hostd_opt));
+                        // Initialize unseen active pens (added after watcher start).
+                        last_applied.entry(key).or_insert_with(|| match kind {
+                            WatchedFileKind::Dials => cur_stamp.clone(),
+                            WatchedFileKind::Shares | WatchedFileKind::Streams => {
+                                if hostd_opt.is_some() {
+                                    cur_stamp.clone()
+                                } else {
+                                    None
+                                }
                             }
+                        });
+
+                        let applied_stamp = last_applied.get(&key).and_then(|s| s.clone());
+                        if cur_stamp == applied_stamp {
+                            pending.remove(&key);
+                            continue;
                         }
-                        None => {
-                            pending.insert(gid, (cur_stamp, now));
+
+                        match pending.get_mut(&key) {
+                            Some((prev_pending, since)) => {
+                                if *prev_pending != cur_stamp {
+                                    *prev_pending = cur_stamp;
+                                    *since = now;
+                                } else if now.duration_since(*since) >= debounce_window {
+                                    pending.remove(&key);
+                                    last_applied.insert(key, cur_stamp);
+                                    ready_actions.push((gid, kind, hostd_opt.clone()));
+                                }
+                            }
+                            None => {
+                                pending.insert(key, (cur_stamp, now));
+                            }
                         }
                     }
                 }
 
+                // Process `Dials` BEFORE `Shares`/`Streams` so newly registered dial UDS/TCP
+                // bind guards enter `DialGuard` before any `HostdServer` starts or reloads (`RT-5`).
+                ready_actions.sort_by_key(|(_, kind, _)| match kind {
+                    WatchedFileKind::Dials => 0u8,
+                    WatchedFileKind::Shares => 1u8,
+                    WatchedFileKind::Streams => 2u8,
+                });
+
                 let mut needs_store_refresh = false;
-                for (gid, hostd_opt) in ready_actions {
-                    let shares_path = ops::default_shares_file_path(&inner.config.state_dir, &gid);
-                    let load_res = tokio::task::spawn_blocking(move || {
-                        ops::load_local_shares_file_optional(&shares_path)
-                    })
-                    .await
-                    .unwrap_or_else(|err| Err(anyhow::anyhow!("shares load task panicked: {err}")));
-                    match load_res {
-                        Ok(Some(local_file)) if !local_file.shares.is_empty() => {
-                            if let Some(hostd) = hostd_opt {
-                                match hostd.reload_shares().await {
-                                    Ok(count) => {
-                                        info!(
+                for (gid, kind, hostd_opt) in ready_actions {
+                    match kind {
+                        WatchedFileKind::Dials => {
+                            if let Err(err) = inner.reconcile_dials_for_pen(&gid).await {
+                                warn!(
+                                    group_id = %gid.to_hex(),
+                                    %err,
+                                    "ignoring invalid or unsafe dials.json change (fail-closed)"
+                                );
+                            }
+                        }
+                        WatchedFileKind::Shares => {
+                            let shares_path =
+                                ops::default_shares_file_path(&inner.config.state_dir, &gid);
+                            let load_res = tokio::task::spawn_blocking(move || {
+                                ops::load_local_shares_file_optional(&shares_path)
+                            })
+                            .await
+                            .unwrap_or_else(|err| {
+                                Err(anyhow::anyhow!("shares load task panicked: {err}"))
+                            });
+                            match load_res {
+                                Ok(Some(local_file)) if !local_file.shares.is_empty() => {
+                                    if let Some(hostd) = hostd_opt {
+                                        match hostd.reload_shares().await {
+                                            Ok(count) => {
+                                                info!(
+                                                    group_id = %gid.to_hex(),
+                                                    shares = count,
+                                                    "debounced shares.json watcher reloaded embedded HostdServer shares"
+                                                );
+                                                needs_store_refresh = true;
+                                            }
+                                            Err(err) => {
+                                                warn!(
+                                                    group_id = %gid.to_hex(),
+                                                    %err,
+                                                    "debounced shares.json reload failed validation; keeping existing verified share routes"
+                                                );
+                                            }
+                                        }
+                                    } else {
+                                        debug!(
                                             group_id = %gid.to_hex(),
-                                            shares = count,
-                                            "debounced shares.json watcher reloaded embedded HostdServer shares"
+                                            "shares.json appeared for non-hosted pen; scheduling daemon reconcile"
                                         );
                                         needs_store_refresh = true;
                                     }
-                                    Err(err) => {
-                                        warn!(
-                                            group_id = %gid.to_hex(),
-                                            %err,
-                                            "debounced shares.json reload failed validation; keeping existing verified share routes"
-                                        );
-                                    }
                                 }
-                            } else {
-                                debug!(
-                                    group_id = %gid.to_hex(),
-                                    "shares.json appeared for non-hosted pen; scheduling daemon reconcile"
-                                );
-                                needs_store_refresh = true;
-                            }
-                        }
-                        Ok(_) => {
-                            if let Some(hostd) = hostd_opt {
-                                if !hostd.stream_registry().is_empty() {
-                                    match hostd.reload_shares().await {
-                                        Ok(_) => {
-                                            info!(
-                                                group_id = %gid.to_hex(),
-                                                "shares.json became empty or was removed while ALPN_STREAM listeners remain active; cleared share routes and kept embedded HostdServer running"
-                                            );
-                                            needs_store_refresh = true;
-                                        }
-                                        Err(err) => {
+                                Ok(_) => {
+                                    if let Some(hostd) = hostd_opt {
+                                        // `RT-7` lifecycle fix: ALWAYS reconcile `reload_shares()`
+                                        // FIRST, then stop `HostdServer` ONLY when both shares AND
+                                        // `stream_registry.is_empty()`.
+                                        if let Err(err) = hostd.reload_shares().await {
                                             warn!(
                                                 group_id = %gid.to_hex(),
                                                 %err,
                                                 "failed clearing share routes during shares.json removal"
                                             );
                                         }
+                                        if hostd.stream_registry().is_empty() {
+                                            info!(
+                                                group_id = %gid.to_hex(),
+                                                "shares.json became empty or was removed with zero active stream listeners; stopping embedded HostdServer"
+                                            );
+                                            inner.stop_embedded_host_for_pen(&gid).await;
+                                        } else {
+                                            info!(
+                                                group_id = %gid.to_hex(),
+                                                "shares.json became empty or was removed while ALPN_STREAM listeners remain active; cleared share routes and kept embedded HostdServer running"
+                                            );
+                                        }
+                                        needs_store_refresh = true;
                                     }
-                                } else {
-                                    info!(
+                                }
+                                Err(err) => {
+                                    warn!(
                                         group_id = %gid.to_hex(),
-                                        "shares.json became empty or was removed; stopping embedded HostdServer"
+                                        %err,
+                                        "ignoring invalid or unsafe shares.json change (fail-closed)"
                                     );
-                                    inner.stop_embedded_host_for_pen(&gid).await;
-                                    needs_store_refresh = true;
                                 }
                             }
                         }
-                        Err(err) => {
-                            warn!(
-                                group_id = %gid.to_hex(),
-                                %err,
-                                "ignoring invalid or unsafe shares.json change (fail-closed)"
-                            );
+                        WatchedFileKind::Streams => {
+                            if let Err(err) = inner.reload_persistent_streams_for_pen(&gid).await {
+                                warn!(
+                                    group_id = %gid.to_hex(),
+                                    %err,
+                                    "ignoring invalid or unsafe streams.json change (fail-closed)"
+                                );
+                            }
                         }
                     }
                 }

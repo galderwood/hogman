@@ -5,6 +5,7 @@ mod args;
 mod browser_setup;
 pub(crate) mod cli_handoff;
 mod device;
+mod events;
 mod grant;
 mod kick;
 pub mod knock;
@@ -48,10 +49,11 @@ pub use admission::{
 };
 pub use args::{
     BrowserSetupArgs, BrowserTarget, Cli, CliGameProto, Commands, DeviceCommand, GameCommand,
-    HostdCommand, InboxArgs, InboxCommand, InitArgs, KnockArgs, MemberCommand, MsgArgs,
-    NativeHostArgs, PenCommand, RecoverArgs, ServerCommand, ServiceCommand, ShareArgs,
+    HostdCommand, HostdInitConfigArgs, InboxArgs, InboxCommand, InitArgs, KnockArgs, MemberCommand,
+    MsgArgs, NativeHostArgs, PenCommand, RecoverArgs, ServerCommand, ServiceCommand, ShareArgs,
     ShareCommand,
 };
+pub use events::format_daemon_event_plain;
 pub use kick::execute_kick_with_io;
 pub use knock::ApprovePromptIo;
 pub use pen::{
@@ -387,6 +389,9 @@ fn dispatch_cli_command(
             .map(|_| ())
         }),
         Commands::Status { pen } => Box::pin(async move { status::run_status(&ctx, &default_sock, pen) }),
+        Commands::Events { pen } => {
+            Box::pin(async move { events::run_events(&ctx, pen).await })
+        }
         Commands::ProxyUrl { pen, all } => {
             Box::pin(async move { proxy_url::run_proxy_url(&ctx, &default_sock, pen, all).await })
         }
@@ -438,6 +443,7 @@ fn dispatch_cli_command(
                         pobox::InboxWatchArgs {
                             pen: args.pen,
                             app: args.app,
+                            shouts_only: args.shouts,
                             from_start: args.from_start,
                             since: args.since,
                             standalone: args.standalone,
@@ -502,10 +508,13 @@ fn dispatch_cli_command(
         } => Box::pin(async move {
             share::run_unshare(&ctx, name, pen, shares_file, pid_file, offline).await
         }),
-        Commands::Hostd { action } => Box::pin(async move { share::run_hostd(&ctx, action) }),
+        Commands::Hostd { action } => Box::pin(async move { share::run_hostd(&ctx, action).await }),
         Commands::Game { action } => Box::pin(async move { runtime::run_game(&ctx, action).await }),
         Commands::Listen {
             pen,
+            list,
+            persist,
+            remove,
             service,
             target,
             allow_peers,
@@ -516,11 +525,15 @@ fn dispatch_cli_command(
             max_body_bytes,
             max_streams_per_peer,
             max_concurrent_streams,
+            log_requests,
         } => Box::pin(async move {
             stream::run_listen(
                 &ctx,
                 stream::StreamListenArgs {
                     pen,
+                    list,
+                    persist,
+                    remove,
                     service,
                     target,
                     allow_peers,
@@ -531,19 +544,39 @@ fn dispatch_cli_command(
                     max_body_bytes,
                     max_streams_per_peer,
                     max_concurrent_streams,
+                    log_requests,
                 },
             )
             .await
         }),
         Commands::Dial {
             pen,
+            list,
+            persist,
+            remove,
+            name,
             service,
             peer,
             bind,
             http,
             allow_relay,
         } => Box::pin(async move {
-            stream::run_dial(&ctx, pen, service, peer, bind, http, allow_relay).await
+            stream::run_dial(
+                &ctx,
+                stream::StreamDialArgs {
+                    pen,
+                    list,
+                    persist,
+                    remove,
+                    name,
+                    service,
+                    peer,
+                    bind,
+                    http,
+                    allow_relay,
+                },
+            )
+            .await
         }),
         Commands::Recover(args) => Box::pin(async move {
             let a = *args;

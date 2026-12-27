@@ -79,7 +79,9 @@ pub fn should_dispatch_sealed_hostd(raw_args: &[OsString]) -> bool {
     if raw_args.get(1).is_none_or(|arg| arg != "hostd") {
         return false;
     }
-    raw_args.get(2).is_none_or(|arg| arg != "init-config")
+    raw_args
+        .get(2)
+        .is_none_or(|arg| arg != "init-config" && arg != "publish-shares")
 }
 
 /// Returns `true` when `val` enables sealed sidecar mode (`HOGMAN_SEALED_SIDECAR=1` or `true`).
@@ -94,8 +96,8 @@ pub fn is_sealed_sidecar_env_truthy(val: Option<&OsStr>) -> bool {
 /// Returns `true` iff `raw_args` is an explicitly permitted sealed sidecar invocation:
 /// `hogman hostd {sidecar|serve|bridge|--version|-V|--help|-h} ...`.
 ///
-/// Rejects `init-config`, missing subcommands, multi-call `hogman-native-host`, and all
-/// workstation commands fail-closed so containers with `HOGMAN_SEALED_SIDECAR=1` can never
+/// Rejects `init-config`, `publish-shares`, missing subcommands, multi-call `hogman-native-host`,
+/// and all workstation commands fail-closed so containers with `HOGMAN_SEALED_SIDECAR=1` can never
 /// fall through to workstation initialization (`D-112`, `CC-11`).
 pub fn is_allowed_sealed_sidecar_args(raw_args: &[OsString]) -> bool {
     let Some(argv0) = raw_args.first() else {
@@ -261,11 +263,23 @@ mod entrypoint_tests {
         ])));
         assert!(should_dispatch_sealed_hostd(&args(&["hogman", "hostd"])));
 
-        // Workstation config generator and client commands must NOT take the sealed fast path.
+        // Workstation config generator, hostd share publisher, and client commands must NOT take the sealed fast path.
         assert!(!should_dispatch_sealed_hostd(&args(&[
             "hogman",
             "hostd",
             "init-config",
+        ])));
+        assert!(!should_dispatch_sealed_hostd(&args(&[
+            "hogman",
+            "hostd",
+            "publish-shares",
+        ])));
+        assert!(!should_dispatch_sealed_hostd(&args(&[
+            "hogman",
+            "hostd",
+            "publish-shares",
+            "--config",
+            "/etc/hogman/hostd.json",
         ])));
         assert!(!should_dispatch_sealed_hostd(&args(&["hogman", "daemon"])));
         assert!(!should_dispatch_sealed_hostd(&args(&[
@@ -333,10 +347,18 @@ mod entrypoint_tests {
             );
         }
 
-        // Rejected invocations: init-config, bare hostd, workstation commands, native-host.
+        // Rejected invocations: init-config, publish-shares, bare hostd, workstation commands, native-host.
         for rejected in [
             &["/hogman", "hostd", "init-config"][..],
             &["/hogman", "hostd", "init-config", "--pen", "demo"][..],
+            &["/hogman", "hostd", "publish-shares"][..],
+            &[
+                "/hogman",
+                "hostd",
+                "publish-shares",
+                "--config",
+                "/etc/hogman/hostd.json",
+            ][..],
             &["/hogman", "hostd"][..],
             &["/hogman", "hostd", "unknown"][..],
             &["/hogman", "daemon"][..],

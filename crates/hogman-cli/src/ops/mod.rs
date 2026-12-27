@@ -58,8 +58,12 @@ pub use directory::{
 };
 pub(crate) use host_shares::extract_port_from_backend_addr;
 pub use host_shares::{
-    PublishHostShareOutcome, PublishHostShareRequest, PublishShareTarget, RemoveHostShareOutcome,
-    default_hostd_pid_path, default_shares_file_path, publish_host_share, remove_host_share,
+    PublishHostShareOutcome, PublishHostShareRequest, PublishHostStreamOutcome,
+    PublishHostStreamRequest, PublishHostdSharesOutcome, PublishHostdSharesRequest,
+    PublishShareTarget, PublishedHostdShareSummary, RemoveHostShareOutcome,
+    RemoveHostStreamOutcome, default_hostd_pid_path, default_shares_file_path, publish_host_share,
+    publish_host_stream_service, publish_host_stream_service_with_validator, publish_hostd_shares,
+    remove_host_share, remove_host_stream_service, restore_host_streams_file,
     validate_identity_headers_for_upstream, validate_identity_headers_for_web_url,
 };
 pub use hostd_config::{
@@ -67,6 +71,10 @@ pub use hostd_config::{
     default_acme_ns1_for_auto_init, default_acme_ns1_for_init_config, init_hostd_config,
     is_default_prod_registry, refresh_hostd_config_pen_slug_binding,
     strip_stale_hostd_config_pen_slug_binding,
+};
+pub use hogman_hostd::config::{
+    LOCAL_STREAMS_FILE_VERSION, LocalStreamSpec, LocalStreamsFile, MAX_LOCAL_STREAMS_FILE_BYTES,
+    MAX_PERSISTENT_STREAMS_PER_PEN, MAX_STREAM_ALLOWED_PEERS, default_streams_file_path,
 };
 pub use local_shares_io::{
     HostdSignalOutcome, load_local_shares_file_optional, pid_lock_path, save_local_shares_file,
@@ -101,9 +109,10 @@ pub use server::{
     server_enable,
 };
 pub use share_resolve::{
-    ResolvedGameShare, ResolvedShareRoute, active_cert_grant_expiry_for_scope,
-    apply_fetched_host_shares_and_pins, host_add_seq, list_effective_shares,
-    resolve_effective_pen_shares, resolve_game_share, update_share_host_pin,
+    ResolvedGameShare, ResolvedShareRoute, ResolvedStreamService,
+    active_cert_grant_expiry_for_scope, apply_fetched_host_shares_and_pins, host_add_seq,
+    list_effective_shares, resolve_effective_pen_shares, resolve_effective_stream_services,
+    resolve_game_share, update_share_host_pin,
 };
 pub use share_target_validation::{
     GAME_PORT_DENYLIST, GAME_PORT_MIN, LOCAL_SHARES_FILE_VERSION, LocalIdentityHeaderConfig,

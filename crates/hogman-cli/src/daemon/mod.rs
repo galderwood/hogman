@@ -11,6 +11,7 @@ mod api_pobox;
 mod api_server;
 mod autorenew;
 mod developer_api_config;
+mod dials;
 mod events;
 mod hosting;
 mod ipc;
@@ -50,20 +51,29 @@ pub use developer_api_config::{
     DEVELOPER_API_CONFIG_FILENAME, DeveloperApiConfig, MAX_ALLOWED_PENS,
     MAX_DEVELOPER_API_CONFIG_BYTES, developer_api_config_path, load_developer_api_config,
 };
+pub use dials::{
+    DIAL_BACKOFF_INITIAL, DIAL_BACKOFF_MAX, DIAL_BIND_ERROR_RETRY_INTERVAL,
+    DIAL_IDLE_CONN_CLOSE_AFTER, DIAL_SLEEP_WAKE_JUMP_THRESHOLD, DIAL_STATE_MIN_EMIT_INTERVAL,
+    DialBindTarget, DialEventDamper, DialListEntry, EphemeralDialEntry, LOCAL_DIALS_FILE_VERSION,
+    LocalDialSpec, LocalDialsFile, MAX_LOCAL_DIALS_FILE_BYTES, MAX_PERSISTENT_DIALS_PER_PEN,
+    MAX_PERSISTENT_DIALS_TOTAL, SleepWakeDetector, ValidatedDialSpec, default_dials_file_path,
+};
 pub use events::{DAEMON_EVENT_BUS_CAPACITY, DaemonEvent, DaemonEventBus, format_directory_etag};
 #[cfg(unix)]
 pub use ipc::{
-    DaemonEventsIpcStream, DaemonGameIpcSession, DaemonStreamBindSession,
+    DaemonEventsIpcStream, DaemonGameIpcSession, DaemonIpcError, DaemonStreamBindSession,
     DaemonStreamListenSession, DaemonStreamStdioSession, connect_game_via_daemon_ipc,
     connect_stream_dial_bind_via_daemon_ipc, connect_stream_dial_stdio_via_daemon_ipc,
-    connect_stream_listen_via_daemon_ipc, subscribe_events_via_daemon_ipc,
+    connect_stream_listen_via_daemon_ipc, list_dials_via_daemon_ipc,
+    list_stream_services_via_daemon_ipc, reload_dials_via_daemon_ipc,
+    reload_streams_via_daemon_ipc, subscribe_events_via_daemon_ipc,
 };
 pub use ipc::{
-    DaemonIpcNotice, DaemonIpcRequest, DaemonIpcResponse, GameProtocolIpc, IPC_SOCKET_FILE_NAME,
-    MAX_CONCURRENT_DAEMON_EVENT_SUBSCRIBERS, MAX_CONCURRENT_DAEMON_GAME_TUNNELS,
-    MAX_CONCURRENT_DAEMON_STREAM_DIALS, MAX_CONCURRENT_DAEMON_STREAM_LISTENERS,
-    MAX_GAME_IPC_DIRECT_ADDRS, MAX_IPC_REQUEST_BYTES, MAX_STREAM_LISTEN_ALLOWED_PEERS,
-    default_ipc_socket_path,
+    DaemonIpcNotice, DaemonIpcRequest, DaemonIpcResponse, EventsConsumer, GameProtocolIpc,
+    IPC_SOCKET_FILE_NAME, MAX_CONCURRENT_DAEMON_GAME_TUNNELS, MAX_CONCURRENT_DAEMON_STREAM_DIALS,
+    MAX_CONCURRENT_DAEMON_STREAM_LISTENERS, MAX_CONCURRENT_EVENTS_CLI_STREAMS,
+    MAX_CONCURRENT_INBOX_WATCH_STREAMS, MAX_GAME_IPC_DIRECT_ADDRS, MAX_IPC_REQUEST_BYTES,
+    MAX_STREAM_LISTEN_ALLOWED_PEERS, StreamServiceListEntry, default_ipc_socket_path,
 };
 pub use hosting::DEFAULT_SHARES_WATCH_INTERVAL;
 pub use lock_log::{

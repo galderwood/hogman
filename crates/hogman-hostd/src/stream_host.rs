@@ -51,10 +51,10 @@ use hogman_net::target_validation::is_denied_game_port;
 use hogman_net::transport::{IrohPeerConnection, NetRecvStream, NetSendStream, PeerConnection};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::AbortHandle;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::acl::{AclController, AclScope, HOSTD_CLOSE_CODE_REVOKED};
 use crate::ssrf::{DialGuard, unmap_ip};
@@ -124,6 +124,20 @@ pub enum StreamTarget {
     UnixSocket(PathBuf),
 }
 
+/// Privacy-safe observability event emitted when `log_requests = true` on a registered
+/// `ALPN_STREAM` service.
+///
+/// Strictly contains ONLY the 12-hex `peer_id` prefix, service slug, and outcome / HTTP status —
+/// NEVER request headers, paths, query strings, or bodies.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct StreamRequestLogEvent {
+    pub peer_prefix: String,
+    pub service: String,
+    pub outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+}
+
 /// Registration specification for one live `ALPN_STREAM` listener service.
 #[derive(Debug, Clone)]
 pub struct StreamServiceSpec {
@@ -145,6 +159,12 @@ pub struct StreamServiceSpec {
     /// D-56 per-request body byte cap enforced in `http_identity = true` mode
     /// (`1..=512 MiB`, default `64 MiB`).
     pub max_body_bytes: u64,
+    /// Opt-in concise request/stream observability logging (default `false`). When `true`,
+    /// emits ONLY 12-hex `peer_id` prefix, service name, and outcome/HTTP status.
+    pub log_requests: bool,
+    /// Optional non-blocking observer channel receiving [`StreamRequestLogEvent`]s when
+    /// `log_requests == true` (drops events if full; never blocks QUIC I/O).
+    pub request_log_tx: Option<mpsc::Sender<StreamRequestLogEvent>>,
 }
 
 impl StreamServiceSpec {
@@ -152,7 +172,7 @@ impl StreamServiceSpec {
     /// `allow_relay = false`, `allow_sensitive_port = false`,
     /// `http_identity = false`, `allow_loopback_identity_headers = false`,
     /// `max_body_bytes = 64 MiB`, `max_concurrent_streams = 32`,
-    /// `max_streams_per_peer = 8`, `idle_timeout = 30m`.
+    /// `max_streams_per_peer = 8`, `idle_timeout = 30m`, `log_requests = false`.
     pub fn new(
         service: impl Into<String>,
         target: StreamTarget,
@@ -170,8 +190,29 @@ impl StreamServiceSpec {
             http_identity: false,
             allow_loopback_identity_headers: false,
             max_body_bytes: DEFAULT_STREAM_MAX_BODY_BYTES,
+            log_requests: false,
+            request_log_tx: None,
         }
     }
+}
+
+/// Origin of a registered `ALPN_STREAM` service inside [`StreamHostRegistry`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StreamRegistrationSource {
+    /// Ephemeral foreground listener (`hogman listen` tethered to an `ipc.sock` session).
+    Ephemeral,
+    /// Persistent daemon-managed listener reconciled from `<state_dir>/pens/<gid>/streams.json`.
+    Persistent,
+}
+
+/// Summary returned by [`StreamHostRegistry::reconcile_persistent`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StreamReconcileOutcome {
+    pub added: usize,
+    pub updated: usize,
+    pub removed: usize,
+    pub unchanged: usize,
+    pub total_persistent: usize,
 }
 
 /// Read-only snapshot metadata for a registered [`LiveStreamService`].
@@ -182,12 +223,15 @@ pub struct StreamServiceInfo {
     pub allowed_peers: Vec<Ed25519PublicKey>,
     pub allow_relay: bool,
     pub allow_sensitive_port: bool,
+    pub active_streams: usize,
     pub max_concurrent_streams: usize,
     pub max_streams_per_peer: usize,
     pub idle_timeout: Duration,
     pub http_identity: bool,
     pub allow_loopback_identity_headers: bool,
     pub max_body_bytes: u64,
+    pub log_requests: bool,
+    pub persistent: bool,
 }
 
 /// Validates a [`StreamServiceSpec`] fail-closed against slug grammar, non-empty
@@ -370,6 +414,7 @@ impl Drop for ServicePeerPermit {
 /// Active live `ALPN_STREAM` service entry registered in [`StreamHostRegistry`].
 pub struct LiveStreamService {
     registration_id: u64,
+    source: StreamRegistrationSource,
     service: String,
     target: StreamTarget,
     allowed_peers: HashSet<Ed25519PublicKey>,
@@ -381,6 +426,8 @@ pub struct LiveStreamService {
     http_identity: bool,
     allow_loopback_identity_headers: bool,
     max_body_bytes: u64,
+    log_requests: bool,
+    request_log_tx: Option<mpsc::Sender<StreamRequestLogEvent>>,
     cancel: CancellationToken,
     total_sem: Arc<Semaphore>,
     peer_sems: Arc<DashMap<Ed25519PublicKey, Arc<Semaphore>>>,
@@ -395,6 +442,7 @@ impl fmt::Debug for LiveStreamService {
             .field("allowed_peers_count", &self.allowed_peers.len())
             .field("allow_relay", &self.allow_relay)
             .field("allow_sensitive_port", &self.allow_sensitive_port)
+            .field("active_streams", &self.active_streams())
             .field("max_concurrent_streams", &self.max_concurrent_streams)
             .field("max_streams_per_peer", &self.max_streams_per_peer)
             .field("idle_timeout", &self.idle_timeout)
@@ -404,6 +452,7 @@ impl fmt::Debug for LiveStreamService {
                 &self.allow_loopback_identity_headers,
             )
             .field("max_body_bytes", &self.max_body_bytes)
+            .field("log_requests", &self.log_requests)
             .field("cancelled", &self.cancel.is_cancelled())
             .finish()
     }
@@ -412,6 +461,28 @@ impl fmt::Debug for LiveStreamService {
 impl LiveStreamService {
     pub fn service(&self) -> &str {
         &self.service
+    }
+
+    pub const fn source(&self) -> StreamRegistrationSource {
+        self.source
+    }
+
+    pub const fn is_persistent(&self) -> bool {
+        matches!(self.source, StreamRegistrationSource::Persistent)
+    }
+
+    fn matches_spec(&self, target: &StreamTarget, spec: &StreamServiceSpec) -> bool {
+        self.target == *target
+            && self.allowed_peers == spec.allowed_peers
+            && self.allow_relay == spec.allow_relay
+            && self.allow_sensitive_port == spec.allow_sensitive_port
+            && self.max_concurrent_streams == spec.max_concurrent_streams
+            && self.max_streams_per_peer == spec.max_streams_per_peer
+            && self.idle_timeout == spec.idle_timeout
+            && self.http_identity == spec.http_identity
+            && self.allow_loopback_identity_headers == spec.allow_loopback_identity_headers
+            && self.max_body_bytes == spec.max_body_bytes
+            && self.log_requests == spec.log_requests
     }
 
     pub fn target(&self) -> &StreamTarget {
@@ -428,6 +499,11 @@ impl LiveStreamService {
 
     pub const fn allow_sensitive_port(&self) -> bool {
         self.allow_sensitive_port
+    }
+
+    pub fn active_streams(&self) -> usize {
+        self.max_concurrent_streams
+            .saturating_sub(self.total_sem.available_permits())
     }
 
     pub const fn max_concurrent_streams(&self) -> usize {
@@ -454,6 +530,51 @@ impl LiveStreamService {
         self.max_body_bytes
     }
 
+    pub const fn log_requests(&self) -> bool {
+        self.log_requests
+    }
+
+    /// Emits a privacy-safe observability event when `log_requests == true`, containing ONLY
+    /// the 12-hex `peer_id` prefix, service slug, and outcome/HTTP status (never headers,
+    /// query strings, or bodies).
+    pub(crate) fn emit_request_log(
+        &self,
+        peer: &Ed25519PublicKey,
+        outcome: &str,
+        status: Option<u16>,
+    ) {
+        if !self.log_requests {
+            return;
+        }
+        let peer_prefix = hex::encode(&peer.as_bytes()[..6]);
+        if let Some(code) = status {
+            info!(
+                target: "hogman::stream_request",
+                peer = %peer_prefix,
+                service = %self.service,
+                outcome = %outcome,
+                status = code,
+                "ALPN_STREAM request"
+            );
+        } else {
+            info!(
+                target: "hogman::stream_request",
+                peer = %peer_prefix,
+                service = %self.service,
+                outcome = %outcome,
+                "ALPN_STREAM request"
+            );
+        }
+        if let Some(ref tx) = self.request_log_tx {
+            let _ = tx.try_send(StreamRequestLogEvent {
+                peer_prefix,
+                service: self.service.clone(),
+                outcome: outcome.to_owned(),
+                status,
+            });
+        }
+    }
+
     pub fn cancel_token(&self) -> CancellationToken {
         self.cancel.clone()
     }
@@ -467,12 +588,15 @@ impl LiveStreamService {
             allowed_peers: peers,
             allow_relay: self.allow_relay,
             allow_sensitive_port: self.allow_sensitive_port,
+            active_streams: self.active_streams(),
             max_concurrent_streams: self.max_concurrent_streams,
             max_streams_per_peer: self.max_streams_per_peer,
             idle_timeout: self.idle_timeout,
             http_identity: self.http_identity,
             allow_loopback_identity_headers: self.allow_loopback_identity_headers,
             max_body_bytes: self.max_body_bytes,
+            log_requests: self.log_requests,
+            persistent: self.is_persistent(),
         }
     }
 
@@ -603,6 +727,7 @@ impl StreamHostRegistry {
 
         let live = Arc::new(LiveStreamService {
             registration_id,
+            source: StreamRegistrationSource::Ephemeral,
             service: service.clone(),
             target,
             allowed_peers: spec.allowed_peers,
@@ -614,6 +739,8 @@ impl StreamHostRegistry {
             http_identity: spec.http_identity,
             allow_loopback_identity_headers: spec.allow_loopback_identity_headers,
             max_body_bytes: spec.max_body_bytes,
+            log_requests: spec.log_requests,
+            request_log_tx: spec.request_log_tx,
             cancel: cancel.clone(),
             total_sem: Arc::new(Semaphore::new(spec.max_concurrent_streams)),
             peer_sems: Arc::new(DashMap::new()),
@@ -621,9 +748,13 @@ impl StreamHostRegistry {
 
         {
             let mut guard = self.services.write().expect("poisoned");
-            if guard.contains_key(&service) {
+            if let Some(existing) = guard.get(&service) {
+                let kind = match existing.source {
+                    StreamRegistrationSource::Persistent => "persistent",
+                    StreamRegistrationSource::Ephemeral => "ephemeral",
+                };
                 return Err(HostdError::Config(format!(
-                    "stream service {service:?} is already registered"
+                    "stream service {service:?} is already registered as a {kind} listener"
                 )));
             }
             guard.insert(service.clone(), live);
@@ -638,6 +769,136 @@ impl StreamHostRegistry {
             cancel,
             released: AtomicBool::new(false),
         })
+    }
+
+    /// Atomically reconciles all [`StreamRegistrationSource::Persistent`] listeners in this
+    /// registry against `desired`:
+    /// - Validates every spec in `desired` against `dial_guard` and checks for duplicates
+    ///   BEFORE mutating any live registration (invalid input leaves live listeners untouched).
+    /// - Fails closed if any desired persistent slug collides with an active
+    ///   [`StreamRegistrationSource::Ephemeral`] listener.
+    /// - Leaves unchanged persistent listeners running without dropping active streams.
+    /// - Cancels and replaces modified persistent listeners (immediately tearing down active
+    ///   streams, e.g. from peers removed from `allowed_peers`).
+    /// - Cancels and removes persistent listeners omitted from `desired` (never touching
+    ///   ephemeral listeners).
+    pub fn reconcile_persistent(
+        &self,
+        desired: Vec<StreamServiceSpec>,
+        dial_guard: &DialGuard,
+    ) -> Result<StreamReconcileOutcome> {
+        use crate::config::MAX_PERSISTENT_STREAMS_PER_PEN;
+
+        if desired.len() > MAX_PERSISTENT_STREAMS_PER_PEN {
+            return Err(HostdError::Config(format!(
+                "persistent stream count {} exceeds maximum ({MAX_PERSISTENT_STREAMS_PER_PEN}) per pen",
+                desired.len()
+            )));
+        }
+
+        let mut validated = Vec::with_capacity(desired.len());
+        let mut seen = HashSet::with_capacity(desired.len());
+        for spec in desired {
+            let (service, target) = validate_stream_service_spec(&spec, dial_guard)?;
+            if !seen.insert(service.clone()) {
+                return Err(HostdError::Config(format!(
+                    "duplicate persistent stream service {service:?}"
+                )));
+            }
+            validated.push((service, target, spec));
+        }
+
+        let mut outcome = StreamReconcileOutcome {
+            total_persistent: validated.len(),
+            ..Default::default()
+        };
+        let mut to_cancel: Vec<Arc<LiveStreamService>> = Vec::new();
+
+        {
+            let mut guard = self.services.write().expect("poisoned");
+
+            // Check ephemeral collisions BEFORE mutating any entry (fail-closed atomic reconcile).
+            for (service, _, _) in &validated {
+                if let Some(existing) = guard.get(service)
+                    && existing.source == StreamRegistrationSource::Ephemeral
+                {
+                    return Err(HostdError::Config(format!(
+                        "persistent stream service {service:?} collides with an active ephemeral listener"
+                    )));
+                }
+            }
+
+            let desired_names: HashSet<&str> =
+                validated.iter().map(|(s, _, _)| s.as_str()).collect();
+            let stale_persistent: Vec<String> = guard
+                .iter()
+                .filter(|(name, live)| {
+                    live.source == StreamRegistrationSource::Persistent
+                        && !desired_names.contains(name.as_str())
+                })
+                .map(|(name, _)| name.clone())
+                .collect();
+            for stale in stale_persistent {
+                if let Some(old) = guard.remove(&stale) {
+                    to_cancel.push(old);
+                    outcome.removed += 1;
+                }
+            }
+
+            for (service, target, spec) in validated {
+                if let Some(existing) = guard.get(&service)
+                    && existing.source == StreamRegistrationSource::Persistent
+                    && existing.matches_spec(&target, &spec)
+                {
+                    outcome.unchanged += 1;
+                    continue;
+                }
+                let registration_id = self.next_reg_id.fetch_add(1, Ordering::Relaxed);
+                let live = Arc::new(LiveStreamService {
+                    registration_id,
+                    source: StreamRegistrationSource::Persistent,
+                    service: service.clone(),
+                    target,
+                    allowed_peers: spec.allowed_peers,
+                    allow_relay: spec.allow_relay,
+                    allow_sensitive_port: spec.allow_sensitive_port,
+                    max_concurrent_streams: spec.max_concurrent_streams,
+                    max_streams_per_peer: spec.max_streams_per_peer,
+                    idle_timeout: spec.idle_timeout,
+                    http_identity: spec.http_identity,
+                    allow_loopback_identity_headers: spec.allow_loopback_identity_headers,
+                    max_body_bytes: spec.max_body_bytes,
+                    log_requests: spec.log_requests,
+                    request_log_tx: spec.request_log_tx,
+                    cancel: CancellationToken::new(),
+                    total_sem: Arc::new(Semaphore::new(spec.max_concurrent_streams)),
+                    peer_sems: Arc::new(DashMap::new()),
+                });
+                if let Some(old) = guard.insert(service, live) {
+                    to_cancel.push(old);
+                    outcome.updated += 1;
+                } else {
+                    outcome.added += 1;
+                }
+            }
+        }
+
+        for old in to_cancel {
+            old.cancel.cancel();
+        }
+        if outcome.added > 0 || outcome.updated > 0 || outcome.removed > 0 {
+            self.notify_changed();
+        }
+        Ok(outcome)
+    }
+
+    /// Returns `true` iff `service` is currently registered as an ephemeral listener.
+    pub fn has_ephemeral_service(&self, service: &str) -> bool {
+        self.services
+            .read()
+            .expect("poisoned")
+            .get(service)
+            .is_some_and(|s| s.source == StreamRegistrationSource::Ephemeral)
     }
 
     /// Unregisters `service` by name, immediately cancelling its [`CancellationToken`] and
@@ -974,7 +1235,12 @@ impl StreamHostServer {
             return;
         };
         let service_cancel = service.cancel_token();
-        if service_cancel.is_cancelled() || !service.allowed_peers().contains(&peer) {
+        if service_cancel.is_cancelled() {
+            send_denied_and_close(&mut send, &mut recv).await;
+            return;
+        }
+        if !service.allowed_peers().contains(&peer) {
+            service.emit_request_log(&peer, "denied_allowlist", None);
             send_denied_and_close(&mut send, &mut recv).await;
             return;
         }
@@ -1146,6 +1412,7 @@ impl StreamHostServer {
                     let _ = recv.stop(HOSTD_CLOSE_CODE_REVOKED);
                     return;
                 }
+                service.emit_request_log(&peer, "accepted", None);
 
                 // 9. Bidirectional raw byte splice with idle timeout and instant cancel.
                 splice_bidirectional_with_idle_timeout(
@@ -1223,6 +1490,7 @@ impl StreamHostServer {
                         let _ = recv.stop(HOSTD_CLOSE_CODE_REVOKED);
                         return;
                     }
+                    service.emit_request_log(&peer, "accepted", None);
 
                     splice_bidirectional_with_idle_timeout(
                         send,
@@ -1486,5 +1754,126 @@ async fn splice_bidirectional_with_idle_timeout<S>(
         }
         // `copy_both` drops at end of block, running ResetSendOnAbort / StopRecvOnAbort
         // deterministically if `abort_flag` is set.
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hogman_dag::Ed25519SecretKey;
+
+    fn sample_peer() -> Ed25519PublicKey {
+        Ed25519SecretKey::generate().unwrap().public_key()
+    }
+
+    fn tcp_spec(service: &str, port: u16, peers: &[Ed25519PublicKey]) -> StreamServiceSpec {
+        StreamServiceSpec::new(
+            service,
+            StreamTarget::LoopbackTcp(SocketAddr::from(([127, 0, 0, 1], port))),
+            peers.iter().copied().collect(),
+        )
+    }
+
+    #[test]
+    fn reconcile_persistent_preserves_unchanged_cancels_modified_and_blocks_ephemeral_collisions() {
+        let dg = DialGuard::new();
+        let reg = StreamHostRegistry::new();
+        let peer_a = sample_peer();
+        let peer_b = sample_peer();
+
+        // Register an ephemeral listener first.
+        let eph_guard = reg
+            .register(tcp_spec("eph-svc", 18080, &[peer_a]), &dg)
+            .expect("register ephemeral");
+        let eph_cancel = eph_guard.cancel_token();
+
+        // Persistent reconcile colliding with live ephemeral fails closed without mutating anything.
+        let collide = reg.reconcile_persistent(
+            vec![
+                tcp_spec("pers-a", 18081, &[peer_a]),
+                tcp_spec("eph-svc", 18082, &[peer_a]),
+            ],
+            &dg,
+        );
+        assert!(collide.is_err());
+        assert!(reg.get("pers-a").is_none());
+        assert!(!eph_cancel.is_cancelled());
+
+        // Reconcile two valid persistent listeners.
+        let out1 = reg
+            .reconcile_persistent(
+                vec![
+                    tcp_spec("pers-a", 18081, &[peer_a, peer_b]),
+                    tcp_spec("pers-b", 18082, &[peer_a]),
+                ],
+                &dg,
+            )
+            .expect("reconcile persistent");
+        assert_eq!(out1.added, 2);
+        assert_eq!(out1.updated, 0);
+        assert_eq!(out1.removed, 0);
+        assert_eq!(out1.unchanged, 0);
+        assert_eq!(out1.total_persistent, 2);
+
+        let a_cancel_1 = reg.get("pers-a").unwrap().cancel_token();
+        let b_cancel_1 = reg.get("pers-b").unwrap().cancel_token();
+        assert!(reg.get("pers-a").unwrap().is_persistent());
+        assert!(!reg.get("eph-svc").unwrap().is_persistent());
+
+        // Ephemeral register colliding with persistent fails closed!
+        let eph_collide = reg.register(tcp_spec("pers-a", 18090, &[peer_a]), &dg);
+        assert!(eph_collide.is_err());
+        assert!(!a_cancel_1.is_cancelled());
+
+        // Reconcile with pers-a modified (peer_b removed!), pers-b unchanged, pers-c added:
+        // - pers-a old cancel token fires immediately (tearing down peer_b streams!)
+        // - pers-b keeps exact same live registration & cancel token (zero dropped streams!)
+        // - eph-svc stays completely untouched!
+        let out2 = reg
+            .reconcile_persistent(
+                vec![
+                    tcp_spec("pers-a", 18081, &[peer_a]),
+                    tcp_spec("pers-b", 18082, &[peer_a]),
+                    tcp_spec("pers-c", 18083, &[peer_b]),
+                ],
+                &dg,
+            )
+            .expect("reconcile update");
+        assert_eq!(out2.added, 1);
+        assert_eq!(out2.updated, 1);
+        assert_eq!(out2.removed, 0);
+        assert_eq!(out2.unchanged, 1);
+        assert!(a_cancel_1.is_cancelled(), "modified persistent service must cancel old token");
+        assert!(!b_cancel_1.is_cancelled(), "unchanged persistent service must stay alive");
+        assert!(!eph_cancel.is_cancelled(), "ephemeral service must stay untouched");
+
+        let a_live_2 = reg.get("pers-a").unwrap();
+        assert!(!a_live_2.cancel_token().is_cancelled());
+        assert!(a_live_2.allowed_peers().contains(&peer_a));
+        assert!(!a_live_2.allowed_peers().contains(&peer_b));
+
+        // Verify list_services exposes persistent flag accurately.
+        let list = reg.list_services();
+        assert_eq!(list.len(), 4);
+        assert!(!list.iter().find(|s| s.service == "eph-svc").unwrap().persistent);
+        assert!(list.iter().find(|s| s.service == "pers-a").unwrap().persistent);
+        assert!(list.iter().find(|s| s.service == "pers-b").unwrap().persistent);
+        assert!(list.iter().find(|s| s.service == "pers-c").unwrap().persistent);
+
+        // Invalid batch (empty allowlist) fails closed without dropping existing persistent listeners.
+        let bad = reg.reconcile_persistent(vec![tcp_spec("pers-d", 18084, &[])], &dg);
+        assert!(bad.is_err());
+        assert!(!b_cancel_1.is_cancelled());
+        assert_eq!(reg.len(), 4);
+
+        // Reconcile to empty clears all persistent listeners while leaving eph-svc alive.
+        let out3 = reg.reconcile_persistent(Vec::new(), &dg).expect("clear persistent");
+        assert_eq!(out3.removed, 3);
+        assert_eq!(out3.total_persistent, 0);
+        assert!(b_cancel_1.is_cancelled());
+        assert!(!eph_cancel.is_cancelled());
+        assert_eq!(reg.len(), 1);
+        drop(eph_guard);
+        assert!(reg.is_empty());
     }
 }

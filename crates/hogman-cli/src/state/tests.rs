@@ -1699,6 +1699,8 @@ fn cross_process_mutate_pen_atomic_and_upsert_preserve_host_shares_pins_and_reje
         display_name: Some("App".to_owned()),
         game_proto: None,
         default_port: None,
+        stream_http_identity: false,
+        stream_allow_relay: false,
     };
     store_b
         .mutate_pen_atomic(&gid, |rec| {

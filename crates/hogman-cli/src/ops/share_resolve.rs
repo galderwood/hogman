@@ -50,6 +50,27 @@ pub struct ResolvedGameShare {
     pub default_port: Option<u16>,
 }
 
+/// Verified `ALPN_STREAM` service entry discovered from a host's GMK-encrypted
+/// [`SignedHostShares`] (`HostShareKind::Stream = 4`, `RT-4`).
+///
+/// Strictly separated from [`ResolvedShareRoute`]: keyed by `(host_peer_id, slug)`, requires ONLY
+/// active Layer-0 `is_host_active` + verified `SignedHostShares` at the current `gmk_epoch` (zero
+/// `CertGrant` and zero TOFU single-host restriction, because multiple hosts may legitimately
+/// advertise the same stream slug and callers disambiguate via `--peer`).
+///
+/// `http_identity` and `allow_relay` are strictly display-only hints (`RT-9`); CLI and daemon
+/// MUST NEVER auto-enable `--http` or `--allow-relay` from them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ResolvedStreamService {
+    pub slug: String,
+    pub host_peer_id: Ed25519PublicKey,
+    pub host_handle: Option<String>,
+    pub host_device_name: Option<String>,
+    pub http_identity: bool,
+    pub allow_relay: bool,
+    pub local_owned: bool,
+}
+
 /// Returns the Layer-0 log sequence at which `host_pk` was added (`Genesis`, `AddDevice`, or
 /// `Relink`), used as deterministic tie-breaker for initial unpinned share discovery (`#4395`).
 pub fn host_add_seq(state: &AuthorityState, host_pk: &Ed25519PublicKey) -> u64 {
@@ -138,14 +159,17 @@ pub fn resolve_effective_pen_shares(
                 continue;
             };
 
-            // Optional metadata enrichment strictly from the SAME owning host's SignedHostShares.
+            // Optional metadata enrichment strictly from the SAME owning host's SignedHostShares
+            // (strictly ignoring `HostShareKind::Stream` entries per `RT-4`).
             let matching_host_entry =
                 rec.cached_host_shares
                     .get(&def.host_pubkey)
                     .and_then(|entries| {
-                        entries
-                            .iter()
-                            .find(|e| e.slug == def.share_slug && e.validate().is_ok())
+                        entries.iter().find(|e| {
+                            e.slug == def.share_slug
+                                && e.kind != HostShareKind::Stream
+                                && e.validate().is_ok()
+                        })
                     });
             let (kind, game_proto, default_port, has_verified_host_metadata) =
                 match matching_host_entry {
@@ -182,7 +206,7 @@ pub fn resolve_effective_pen_shares(
             continue;
         }
         for entry in entries {
-            if entry.validate().is_err() {
+            if entry.kind == HostShareKind::Stream || entry.validate().is_err() {
                 continue;
             }
             let scope_key = canonical_share_scope_key(&entry.slug);
@@ -210,12 +234,14 @@ pub fn resolve_effective_pen_shares(
     }
 
     // Pass 2: Verified decrypted SignedHostShares enforcing anti-hijack host pinning (#4395).
+    // Strictly skips `HostShareKind::Stream` entries (`RT-4`) so streams NEVER enter
+    // `LivePenRouteTable`, `BlindConnectProxy`, `NativeHostSnapshot`, or `api.sock` `shares[]`.
     for (&host_pk, entries) in &rec.cached_host_shares {
         if !state.is_host_active(&host_pk) {
             continue;
         }
         for entry in entries {
-            if entry.validate().is_err() {
+            if entry.kind == HostShareKind::Stream || entry.validate().is_err() {
                 continue;
             }
             let scope_key = canonical_share_scope_key(&entry.slug);
@@ -274,6 +300,71 @@ pub fn resolve_effective_pen_shares(
     let mut out: Vec<ResolvedShareRoute> = resolved.into_values().collect();
     out.sort_by(|a, b| a.fqdn.cmp(&b.fqdn));
     out
+}
+
+/// Resolves all advertised `ALPN_STREAM` services (`HostShareKind::Stream = 4`) for a pen,
+/// strictly separate from [`resolve_effective_pen_shares`] (`RT-4`):
+///
+/// 1. Pen must be active (not frozen, pending delete, or quarantined).
+/// 2. Advertising host must be active in verified Layer-0 (`state.is_host_active(&host_pk)`).
+/// 3. Host's `SignedHostShares` pin must match the current `state.gmk_epoch()` (zero stale-epoch
+///    entries survive GMK rotation).
+/// 4. Zero `CertGrant` required and zero single-host TOFU / orphan restriction: multiple active
+///    hosts MAY advertise the same stream slug (keyed by `(host_pubkey, slug)` and returned
+///    deterministically sorted by `(slug, host_pubkey)`).
+pub fn resolve_effective_stream_services(
+    state: &AuthorityState,
+    rec: &PenClientRecord,
+) -> Vec<ResolvedStreamService> {
+    if state.is_frozen()
+        || state.is_pending_delete()
+        || rec.is_quarantined()
+        || rec.is_pending_delete()
+    {
+        return Vec::new();
+    }
+    let current_gmk_epoch = state.gmk_epoch();
+    if rec.gmk_epoch != current_gmk_epoch {
+        return Vec::new();
+    }
+    let dir = rec.directory.as_ref();
+    let mut resolved: BTreeMap<(String, Ed25519PublicKey), ResolvedStreamService> = BTreeMap::new();
+
+    for (&host_pk, entries) in &rec.cached_host_shares {
+        if !state.is_host_active(&host_pk) {
+            continue;
+        }
+        let Some(&(pinned_epoch, _)) = rec.host_shares_pins.get(&host_pk) else {
+            continue;
+        };
+        if pinned_epoch != current_gmk_epoch {
+            continue;
+        }
+        let profile = dir.and_then(|d| d.members.get(&host_pk));
+        let host_handle = profile.map(|p| p.handle.clone());
+        let host_device_name = profile.map(|p| p.device_name.clone());
+        let local_owned = host_pk == rec.device_pubkey;
+
+        for entry in entries {
+            if entry.kind != HostShareKind::Stream || entry.validate().is_err() {
+                continue;
+            }
+            resolved.insert(
+                (entry.slug.clone(), host_pk),
+                ResolvedStreamService {
+                    slug: entry.slug.clone(),
+                    host_peer_id: host_pk,
+                    host_handle: host_handle.clone(),
+                    host_device_name: host_device_name.clone(),
+                    http_identity: entry.stream_http_identity,
+                    allow_relay: entry.stream_allow_relay,
+                    local_owned,
+                },
+            );
+        }
+    }
+
+    resolved.into_values().collect()
 }
 
 /// Verifies, decrypts, rollback-pins, and merges fetched [`SignedHostShares`] into
@@ -367,14 +458,15 @@ pub fn apply_fetched_host_shares_and_pins(
     // Step C: For truly unpinned and non-orphaned shares discovered from SignedHostShares, pin to
     //         the authorized active host (holding an active non-expired Layer-0 CertGrant) with
     //         lowest Layer-0 AddDevice seq. NEVER transfer an existing pin when a host drops a
-    //         slug or loses its grant, and NEVER TOFU-pin an orphaned slug!
+    //         slug or loses its grant, NEVER TOFU-pin an orphaned slug, and NEVER pin
+    //         `HostShareKind::Stream` entries (`RT-4`)!
     let mut unpinned_advertisers: BTreeMap<String, Vec<Ed25519PublicKey>> = BTreeMap::new();
     for (&host_pk, entries) in &updated_rec.cached_host_shares {
         if !state.is_host_active(&host_pk) {
             continue;
         }
         for entry in entries {
-            if entry.validate().is_err() {
+            if entry.kind == HostShareKind::Stream || entry.validate().is_err() {
                 continue;
             }
             let scope_key = canonical_share_scope_key(&entry.slug);
@@ -767,6 +859,8 @@ mod tests {
                         display_name: Some(slug.to_owned()),
                         game_proto: None,
                         default_port: None,
+                        stream_http_identity: false,
+                        stream_allow_relay: false,
                     }],
                 },
             )
@@ -864,5 +958,234 @@ mod tests {
         assert_eq!(plex_route.host_pubkey, host_b_pk);
         assert!(plex_route.from_owner_directory);
         assert_ne!(plex_route.host_pubkey, host_c_pk);
+    }
+
+    #[test]
+    fn pr3_stream_services_require_only_is_host_zero_cert_grant_and_isolate_from_pen_shares_rt4() {
+        use hogman_dag::{MemberProfile, SetDeviceHostOp};
+
+        let mut fx = ShareResolveFixture::setup();
+        let host_a_pk = fx.host_a_sk.public_key();
+        let host_b_pk = fx.host_b_sk.public_key();
+
+        // Add Host D with `is_host = true` and ZERO `CertGrant`!
+        let host_d_sk = Ed25519SecretKey::generate().unwrap();
+        let host_d_pk = host_d_sk.public_key();
+        let host_d_kem = HybridKemKeyPair::generate().unwrap();
+        let host_d_ek = host_d_kem.public_key().unwrap();
+        let add_d = UnsignedLogEntry {
+            protocol_version: hogman_dag::PROTOCOL_VERSION,
+            group_id: fx.group_id,
+            seq: fx.state.head_seq() + 1,
+            prev_hash: fx.state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: fx.sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                device_pubkey: host_d_pk,
+                device_key_alg: SigAlg::Ed25519,
+                device_ek: host_d_ek.clone(),
+                device_pop: sign_device_pop(&host_d_sk, &fx.group_id, &host_d_ek).unwrap(),
+                is_host: true,
+                device_wrap: wrap_gmk(
+                    &fx.gmk,
+                    &host_d_ek,
+                    &fx.group_id,
+                    1,
+                    1,
+                    &host_d_pk,
+                )
+                .unwrap(),
+            })),
+        }
+        .sign(&fx.sk_owner)
+        .unwrap();
+        fx.state.apply_entry(add_d, None).unwrap();
+        assert!(fx.state.is_host_active(&host_d_pk));
+        assert!(
+            active_cert_grant_expiry_for_scope(&fx.state, &host_d_pk, fx.now).is_none(),
+            "Host D intentionally has ZERO CertGrant"
+        );
+
+        let dir = fx.rec.directory.as_mut().unwrap();
+        dir.members.insert(
+            host_a_pk,
+            MemberProfile {
+                handle: "alice".to_owned(),
+                device_name: "box-a".to_owned(),
+            },
+        );
+        dir.members.insert(
+            host_d_pk,
+            MemberProfile {
+                handle: "dave".to_owned(),
+                device_name: "stream-only".to_owned(),
+            },
+        );
+
+        // Host A (has CertGrant) advertises Web `app` + Stream `tickets`;
+        // Host D (ZERO CertGrant) ALSO advertises Stream `tickets` (same slug!) + Stream `metrics`.
+        let signed_a = encrypt_and_sign_host_shares(
+            &fx.gmk,
+            &fx.host_a_sk,
+            &HostSharesPayload {
+                group_id: fx.group_id,
+                host_pubkey: host_a_pk,
+                gmk_epoch: fx.state.gmk_epoch(),
+                shares_seq: 1,
+                shares: vec![
+                    HostShareEntry {
+                        slug: "app".to_owned(),
+                        kind: HostShareKind::Web,
+                        display_name: Some("App".to_owned()),
+                        game_proto: None,
+                        default_port: None,
+                        stream_http_identity: false,
+                        stream_allow_relay: false,
+                    },
+                    HostShareEntry {
+                        slug: "tickets".to_owned(),
+                        kind: HostShareKind::Stream,
+                        display_name: None,
+                        game_proto: None,
+                        default_port: None,
+                        stream_http_identity: true,
+                        stream_allow_relay: false,
+                    },
+                ],
+            },
+        )
+        .unwrap();
+        let signed_d = encrypt_and_sign_host_shares(
+            &fx.gmk,
+            &host_d_sk,
+            &HostSharesPayload {
+                group_id: fx.group_id,
+                host_pubkey: host_d_pk,
+                gmk_epoch: fx.state.gmk_epoch(),
+                shares_seq: 1,
+                shares: vec![
+                    HostShareEntry {
+                        slug: "metrics".to_owned(),
+                        kind: HostShareKind::Stream,
+                        display_name: None,
+                        game_proto: None,
+                        default_port: None,
+                        stream_http_identity: false,
+                        stream_allow_relay: true,
+                    },
+                    HostShareEntry {
+                        slug: "tickets".to_owned(),
+                        kind: HostShareKind::Stream,
+                        display_name: None,
+                        game_proto: None,
+                        default_port: None,
+                        stream_http_identity: false,
+                        stream_allow_relay: false,
+                    },
+                ],
+            },
+        )
+        .unwrap();
+
+        apply_fetched_host_shares_and_pins(
+            &fx.state,
+            1,
+            1,
+            &mut fx.rec,
+            &fx.gmk,
+            vec![signed_a, signed_d],
+            fx.now,
+        )
+        .unwrap();
+
+        // RT-4: `pinned_share_hosts` and `resolve_effective_pen_shares` MUST contain ONLY Web `app`,
+        // NEVER Stream `tickets` or `metrics`!
+        assert_eq!(fx.rec.pinned_share_hosts.get("app"), Some(&host_a_pk));
+        assert!(
+            !fx.rec.pinned_share_hosts.contains_key("tickets"),
+            "Stream slug must NEVER enter pinned_share_hosts"
+        );
+        assert!(
+            !fx.rec.pinned_share_hosts.contains_key("metrics"),
+            "Stream slug must NEVER enter pinned_share_hosts"
+        );
+        let pen_routes = resolve_effective_pen_shares(&fx.state, &fx.rec, fx.now);
+        assert_eq!(pen_routes.len(), 1);
+        assert_eq!(pen_routes[0].share_slug, "app");
+        assert_eq!(pen_routes[0].kind, HostShareKind::Web);
+
+        // LivePenRouteTable MUST also stay strictly Web|Folder|Game (never route Stream)!
+        let live_rt = crate::daemon::LivePenRouteTable::from_verified_state(
+            &fx.state,
+            &fx.rec,
+            std::collections::HashMap::new(),
+            fx.now,
+        );
+        let tickets_label = ShareLabel::new("tickets", "testpen").unwrap();
+        assert!(
+            live_rt.resolve_at(&tickets_label, fx.now).is_none(),
+            "LivePenRouteTable must NEVER resolve Stream slug"
+        );
+        let app_label = ShareLabel::new("app", "testpen").unwrap();
+        assert!(live_rt.resolve_at(&app_label, fx.now).is_some());
+
+        // `resolve_effective_stream_services` returns BOTH Host A & Host D (zero CertGrant!)
+        // deterministically sorted by `(slug, host_peer_id)`.
+        let streams = resolve_effective_stream_services(&fx.state, &fx.rec);
+        assert_eq!(streams.len(), 3);
+        assert_eq!(streams[0].slug, "metrics");
+        assert_eq!(streams[0].host_peer_id, host_d_pk);
+        assert_eq!(streams[0].host_handle.as_deref(), Some("dave"));
+        assert_eq!(streams[0].host_device_name.as_deref(), Some("stream-only"));
+        assert!(!streams[0].http_identity);
+        assert!(streams[0].allow_relay);
+        assert!(!streams[0].local_owned);
+
+        let ticket_hosts: Vec<Ed25519PublicKey> = streams
+            .iter()
+            .filter(|s| s.slug == "tickets")
+            .map(|s| s.host_peer_id)
+            .collect();
+        let mut expected_ticket_hosts = vec![host_a_pk, host_d_pk];
+        expected_ticket_hosts.sort();
+        assert_eq!(ticket_hosts, expected_ticket_hosts);
+
+        // Demoting Host D (`SetDeviceHost(false)`) immediately excludes Host D's streams
+        // without needing GMK rotation or touching Host A!
+        let disable_d = UnsignedLogEntry {
+            protocol_version: hogman_dag::PROTOCOL_VERSION,
+            group_id: fx.group_id,
+            seq: fx.state.head_seq() + 1,
+            prev_hash: fx.state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: fx.sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: LogOp::SetDeviceHost(SetDeviceHostOp {
+                device_pubkey: host_d_pk,
+                is_host: false,
+            }),
+        }
+        .sign(&fx.sk_owner)
+        .unwrap();
+        fx.state.apply_entry(disable_d, None).unwrap();
+        let after_demote = resolve_effective_stream_services(&fx.state, &fx.rec);
+        assert_eq!(after_demote.len(), 1);
+        assert_eq!(after_demote[0].slug, "tickets");
+        assert_eq!(after_demote[0].host_peer_id, host_a_pk);
+
+        // Revoking Host A rotates GMK epoch (1 -> 2) -> stale epoch-1 cached_host_shares fail closed!
+        let _ = host_b_pk;
+        fx.revoke_device(host_a_pk);
+        assert!(
+            resolve_effective_stream_services(&fx.state, &fx.rec).is_empty(),
+            "revoked host and stale gmk_epoch must return empty stream services"
+        );
     }
 }

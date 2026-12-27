@@ -237,6 +237,9 @@ fn clap_parses_all_v2_subcommands() {
             "--pin",
         ],
         vec!["hogman", "inbox", "--pen", "myfarm"],
+        vec!["hogman", "events"],
+        vec!["hogman", "events", "--json"],
+        vec!["hogman", "events", "--pen", "demo", "--json"],
         vec![
             "hogman",
             "inbox",
@@ -337,6 +340,21 @@ fn clap_parses_all_v2_subcommands() {
         vec!["hogman", "sync"],
         vec!["hogman", "hostd", "init-config"],
         vec!["hogman", "hostd", "init-config", "--no-acme"],
+        vec!["hogman", "hostd", "publish-shares", "--config", "/tmp/hostd.json"],
+        vec![
+            "hogman",
+            "hostd",
+            "publish-shares",
+            "--config",
+            "/tmp/hostd.json",
+            "--pen",
+            "homelab",
+            "--key-file",
+            "/tmp/hostd.key",
+            "--shares-file",
+            "/tmp/shares.json",
+            "--offline",
+        ],
         vec![
             "hogman",
             "share",
@@ -2377,11 +2395,12 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
             .map(|a| a.get_id().as_str().to_owned())
             .collect();
         let max_flags = match path {
-            "hogman listen" => 9,
-            "hogman msg" => 6,
+            "hogman listen" => 13,
+            "hogman dial" => 9,
+            "hogman msg" => 7,
             "hogman inbox" => 6,
             "hogman knock" => 5,
-            "hogman init" | "hogman share" | "hogman dial" => 4,
+            "hogman init" | "hogman share" => 4,
             _ => 3,
         };
         assert!(
@@ -3341,6 +3360,8 @@ fn status_render_aligns_rows_dims_metadata_formats_delete_time_and_wraps_notices
             delete_seq: Some(7),
             delete_at_unix: Some(1_750_000_000),
             is_owner: true,
+            owner_handle: Some("alice".to_owned()),
+            owner_peer_id: Some("aa".repeat(32)),
             head_seq: 7,
             owner_epoch: 1,
             gmk_epoch: 2,
@@ -3354,8 +3375,10 @@ fn status_render_aligns_rows_dims_metadata_formats_delete_time_and_wraps_notices
                         fingerprint: "AAAA-BBBB".to_owned(),
                         peer_id: "aa".repeat(32),
                         role: "personal",
+                        is_host: false,
                         is_this_device: true,
                         share_count: None,
+                        stream_service_count: None,
                     }],
                 },
                 MemberStatusView {
@@ -3366,20 +3389,25 @@ fn status_render_aligns_rows_dims_metadata_formats_delete_time_and_wraps_notices
                             fingerprint: "CCCC-DDDD".to_owned(),
                             peer_id: "cc".repeat(32),
                             role: "SERVER",
+                            is_host: true,
                             is_this_device: false,
                             share_count: Some(1),
+                            stream_service_count: None,
                         },
                         DeviceStatusView {
                             device_name: "nas".to_owned(),
                             fingerprint: "EEEE-FFFF".to_owned(),
                             peer_id: "ee".repeat(32),
                             role: "SERVER",
+                            is_host: true,
                             is_this_device: false,
                             share_count: Some(3),
+                            stream_service_count: None,
                         },
                     ],
                 },
             ],
+            stream_service_count: None,
             pending_notices: vec![PendingNoticeStatusView {
                 kind: "new_member_device",
                 handle: Some("alice".to_owned()),
@@ -3396,6 +3424,7 @@ fn status_render_aligns_rows_dims_metadata_formats_delete_time_and_wraps_notices
 
     let plain = render_status_plain(&report);
     assert!(!plain.contains('\x1b'));
+    assert!(plain.contains("  Owner: @alice\n"), "plain=\n{plain}");
     assert!(plain.contains("2025-06-15 15:06 UTC"), "plain=\n{plain}");
     assert!(!plain.contains("unix 1750000000"), "plain=\n{plain}");
     assert!(plain.contains("1 share"), "plain=\n{plain}");
@@ -3550,12 +3579,15 @@ fn status_and_share_list_surface_orphaned_share_slugs_with_assign_hint() {
             delete_seq: None,
             delete_at_unix: None,
             is_owner: true,
+            owner_handle: Some("alice".to_owned()),
+            owner_peer_id: Some("bb".repeat(32)),
             head_seq: 4,
             owner_epoch: 1,
             gmk_epoch: 2,
             dir_seq: 1,
             directory_etag: "1:2:1".to_owned(),
             members: Vec::new(),
+            stream_service_count: None,
             pending_notices: Vec::new(),
             orphaned_share_slugs: vec!["plex".to_owned(), "wiki".to_owned()],
             self_revokes_since_gmk_rotation: 0,
@@ -3926,25 +3958,71 @@ fn run001_listen_dial_dev_flags_visible_and_inbox_standalone_hidden_in_help() {
         "--max-body-bytes",
         "--allow-loopback-identity-headers",
         "--allow-relay",
+        "--log-requests",
+        "--list",
+        "--persist",
+        "--remove",
     ] {
         assert!(
             listen_help.contains(visible_flag),
             "listen --help must expose {visible_flag}:\n{listen_help}"
         );
     }
+    assert!(
+        listen_help.contains("is_host=true"),
+        "listen --help must explain is_host=true hosting requirement:\n{listen_help}"
+    );
+    assert!(
+        listen_help.contains("both listener and dialer"),
+        "listen --help --allow-relay must clarify dual-sided opt-in:\n{listen_help}"
+    );
 
-    // FRIC-007: `dial --http` is visible in `hogman dial --help`.
+    // FRIC-007, FRIC-012, FRIC-015 & RT-10: `dial` exposes `--http`, `--allow-relay`,
+    // `--list`, `--persist`, `--remove`, `--name` and mentions `is_host=true` + dual-sided relay opt-in.
     let dial_help = root
         .find_subcommand_mut("dial")
         .unwrap()
         .render_help()
         .to_string();
+    for visible_flag in [
+        "--http",
+        "--allow-relay",
+        "--list",
+        "--persist",
+        "--remove",
+        "--name",
+    ] {
+        assert!(
+            dial_help.contains(visible_flag),
+            "dial --help must expose {visible_flag}:\n{dial_help}"
+        );
+    }
     assert!(
-        dial_help.contains("--http"),
-        "dial --help must expose --http:\n{dial_help}"
+        dial_help.contains("is_host=true"),
+        "dial --help must explain remote is_host=true requirement:\n{dial_help}"
+    );
+    assert!(
+        dial_help.contains("both listener and dialer"),
+        "dial --help --allow-relay must clarify dual-sided opt-in:\n{dial_help}"
     );
 
-    // `inbox --standalone` stays intentionally hidden; `inbox read-result` is visible.
+    // FRIC-017: `msg --content-type` is visible with MIME `<type>/<subtype>` help text.
+    let msg_help = root
+        .find_subcommand_mut("msg")
+        .unwrap()
+        .render_help()
+        .to_string();
+    assert!(
+        msg_help.contains("--content-type"),
+        "msg --help must expose --content-type:\n{msg_help}"
+    );
+    assert!(
+        msg_help.contains("<type>/<subtype>") && msg_help.contains("application/json"),
+        "msg --help --content-type must document MIME <type>/<subtype> and default application/json:\n{msg_help}"
+    );
+
+    // `inbox --standalone` stays intentionally hidden; `inbox read-result` is visible;
+    // FRIC-013: `--since` documents both `--watch` and `--shouts`.
     let inbox_help = root
         .find_subcommand_mut("inbox")
         .unwrap()
@@ -3958,4 +4036,337 @@ fn run001_listen_dial_dev_flags_visible_and_inbox_standalone_hidden_in_help() {
         inbox_help.contains("read-result"),
         "inbox --help must expose read-result subcommand:\n{inbox_help}"
     );
+    assert!(
+        inbox_help.contains("both `--watch` and `--shouts`"),
+        "inbox --help --since must mention both --watch and --shouts:\n{inbox_help}"
+    );
+}
+
+#[test]
+fn status_plain_displays_sanitized_owner_handle_without_leaking_peer_ids() {
+    let owner_peer = "aa".repeat(32);
+    let group_id = "11".repeat(32);
+    let report = StatusReport {
+        client_channel: None,
+        default_pen: Some("dev-lab".to_owned()),
+        state_dir: "/tmp/hogman-test".to_owned(),
+        daemon_socket_ready: true,
+        daemon_socket_error: None,
+        pens: vec![
+            PenStatusView {
+                pen_slug: "dev-lab".to_owned(),
+                pen_apex: "p.hogpen.network".to_owned(),
+                group_id: group_id.clone(),
+                this_peer_id: "bb".repeat(32),
+                status: "active".to_owned(),
+                delete_seq: None,
+                delete_at_unix: None,
+                is_owner: false,
+                owner_handle: Some("al\x1b[31mi\u{202E}ce".to_owned()),
+                owner_peer_id: Some(owner_peer.clone()),
+                head_seq: 3,
+                owner_epoch: 1,
+                gmk_epoch: 1,
+                dir_seq: 2,
+                directory_etag: "1:1:2".to_owned(),
+                members: Vec::new(),
+                stream_service_count: None,
+                pending_notices: Vec::new(),
+                orphaned_share_slugs: Vec::new(),
+                self_revokes_since_gmk_rotation: 0,
+                staged_recovery_keys: Vec::new(),
+                warnings: Vec::new(),
+            },
+            PenStatusView {
+                pen_slug: "unknown-owner".to_owned(),
+                pen_apex: "p.hogpen.network".to_owned(),
+                group_id: "22".repeat(32),
+                this_peer_id: "cc".repeat(32),
+                status: "active".to_owned(),
+                delete_seq: None,
+                delete_at_unix: None,
+                is_owner: false,
+                owner_handle: None,
+                owner_peer_id: None,
+                head_seq: 1,
+                owner_epoch: 2,
+                gmk_epoch: 1,
+                dir_seq: 1,
+                directory_etag: "2:1:1".to_owned(),
+                members: Vec::new(),
+                stream_service_count: None,
+                pending_notices: Vec::new(),
+                orphaned_share_slugs: Vec::new(),
+                self_revokes_since_gmk_rotation: 0,
+                staged_recovery_keys: Vec::new(),
+                warnings: Vec::new(),
+            },
+        ],
+    };
+
+    let plain = render_status_plain(&report);
+    assert!(
+        plain.contains("  Owner: @al\\u{1b}[31mi\\u{202e}ce\n"),
+        "plain status must display sanitized Owner: @<handle>:\n{plain}"
+    );
+    assert!(
+        !plain.contains('\x1b') && !plain.contains('\u{202E}'),
+        "plain status must never emit raw ANSI/BiDi sequences:\n{plain}"
+    );
+    assert!(
+        !plain.contains(&owner_peer) && !plain.contains(&group_id),
+        "plain status must keep fingerprint-only output without full 64-hex IDs:\n{plain}"
+    );
+    assert_eq!(
+        plain.matches("  Owner: @").count(),
+        1,
+        "pens with unknown owner_handle must omit Owner line:\n{plain}"
+    );
+}
+
+#[tokio::test]
+async fn i160_cli_hostd_publish_shares_invocation_and_secret_free_output() {
+    use crate::mock_registry::MockRegistry;
+    use crate::ops::{
+        PublishHostdSharesRequest, load_master_seed_readonly, load_verified_pen_gmk,
+        publish_hostd_shares,
+    };
+    use crate::state::LocalFileKeychain;
+
+    let mut rnd = [0u8; 8];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let work = std::env::temp_dir().join(format!("hm-cli-i160-pub-{}", hex::encode(rnd)));
+    let state_dir = work.join("state");
+    let registry = MockRegistry::start().await;
+    let reg_url = registry.public_url().clone();
+
+    // 1. Initialize pen online via CLI (founding device defaults to is_host=true).
+    run_cli(
+        Cli::try_parse_from([
+            "hogman",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--allow-insecure-http",
+            "init",
+            "--pen",
+            "opspen",
+            "--handle",
+            "alice",
+            "--device-name",
+            "ops-box",
+            "--registry",
+            reg_url.as_str(),
+            "--no-service",
+            "--no-browser-setup",
+        ])
+        .unwrap(),
+    )
+    .await
+    .expect("cli init");
+
+    // 2. Generate 0600 hostd.json and hostd.key via `hogman hostd init-config`.
+    let cfg_path = state_dir.join("hostd.json");
+    let key_path = state_dir.join("hostd.key");
+    run_cli(
+        Cli::try_parse_from([
+            "hogman",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--allow-insecure-http",
+            "hostd",
+            "init-config",
+            "--pen",
+            "opspen",
+            "--out",
+            cfg_path.to_str().unwrap(),
+            "--key-out",
+            key_path.to_str().unwrap(),
+            "--no-acme",
+        ])
+        .unwrap(),
+    )
+    .await
+    .expect("cli hostd init-config");
+
+    // Patch hostd.json with a sealed UnixSocket share.
+    let sock_path = "/run/hogman-in/fleet-secret-sock.sock";
+    let mut hostd_cfg = hogman_hostd::config::HostdConfig::load_from_file(&cfg_path).unwrap();
+    let host_sk_hex = hex::encode(hostd_cfg.secret_key_bytes().unwrap());
+    hostd_cfg.sealed_sidecar = true;
+    hostd_cfg.shares.push(hogman_hostd::config::ShareConfig {
+        fqdn: format!("fleet--opspen.{}", hostd_cfg.pen_apex),
+        scope: hogman_hostd::config::ShareScope::RootPen,
+        target: hogman_hostd::config::UpstreamTarget::UnixSocket {
+            path: std::path::PathBuf::from(sock_path),
+            upstream_host: None,
+            access_mode: hogman_hostd::sidecar::UnixSocketAccessMode::SharedGid { gid: 999 },
+            peer_cred_policy: hogman_hostd::sidecar::UnixPeerCredPolicy::shared_gid(
+                Some(hogman_hostd::sidecar::SIDECAR_UID),
+                999,
+            ),
+        },
+        identity_headers: Default::default(),
+        set_cookie_guard: Default::default(),
+    });
+    hostd_cfg.save_to_file(&cfg_path).unwrap();
+    let cfg_bytes_before = std::fs::read(&cfg_path).unwrap();
+
+    // 3. Run `hogman --state-dir ... --allow-insecure-http --json hostd publish-shares --config ...`!
+    run_cli(
+        Cli::try_parse_from([
+            "hogman",
+            "--state-dir",
+            state_dir.to_str().unwrap(),
+            "--allow-insecure-http",
+            "--json",
+            "hostd",
+            "publish-shares",
+            "--config",
+            cfg_path.to_str().unwrap(),
+        ])
+        .unwrap(),
+    )
+    .await
+    .expect("cli hostd publish-shares --json must succeed");
+
+    // Verify hostd.json was not modified and state advanced to shares_seq = 1.
+    assert_eq!(std::fs::read(&cfg_path).unwrap(), cfg_bytes_before);
+    let mut store = ClientStore::open(state_dir.clone()).unwrap();
+    let kc = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
+    let rec = store.find_by_slug("opspen").unwrap().clone();
+    assert_eq!(rec.local_host_shares_seq, 1);
+    assert_eq!(registry.count_host_shares(rec.group_id), 1);
+
+    // 4. Verify rendered CLI output (--json, plain, --verbose) for both changed and unchanged
+    //    contains ONLY expected metadata and NEVER any secret key, master seed, GMK, or socket path.
+    let state = store.load_pen_authority_log(&rec.group_id).unwrap().unwrap();
+    let gmk = load_verified_pen_gmk(&kc, &state).unwrap();
+    let master_seed = load_master_seed_readonly(&kc).unwrap();
+    let gmk_hex = hex::encode(gmk.as_bytes());
+    let master_seed_hex = hex::encode(master_seed);
+
+    let unchanged_out = publish_hostd_shares(
+        &mut store,
+        &kc,
+        PublishHostdSharesRequest {
+            config_path: cfg_path.clone(),
+            pen: None,
+            key_file_override: None,
+            shares_file_override: None,
+            offline: false,
+            allow_insecure_http: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!unchanged_out.changed);
+    assert_eq!(unchanged_out.shares_seq, 1);
+
+    let mut changed_out = unchanged_out.clone();
+    changed_out.changed = true;
+
+    let expected_fqdn = format!("fleet--opspen.{}", rec.pen_apex);
+    let short_host = style::short_hex_fingerprint(&rec.device_pubkey.to_hex());
+
+    for (label, out_val) in [("changed", &changed_out), ("unchanged", &unchanged_out)] {
+        let json_rendered =
+            share::format_publish_hostd_shares_output(out_val, true, false).unwrap();
+        let plain_rendered =
+            share::format_publish_hostd_shares_output(out_val, false, false).unwrap();
+        let verbose_rendered =
+            share::format_publish_hostd_shares_output(out_val, false, true).unwrap();
+
+        let parsed_json: serde_json::Value = serde_json::from_str(&json_rendered).unwrap();
+        assert_eq!(parsed_json["changed"], out_val.changed);
+        assert_eq!(parsed_json["gmk_epoch"], out_val.gmk_epoch);
+        assert_eq!(parsed_json["shares_seq"], out_val.shares_seq);
+        assert_eq!(parsed_json["host_pubkey"], rec.device_pubkey.to_hex());
+        assert_eq!(parsed_json["shares"][0]["fqdn"], expected_fqdn);
+        assert_eq!(parsed_json["shares"][0]["kind"], "web");
+
+        assert!(
+            plain_rendered.contains(&expected_fqdn)
+                && plain_rendered.contains("[web]")
+                && plain_rendered.contains(&short_host)
+                && plain_rendered.contains("gmk_epoch=1")
+                && plain_rendered.contains("shares_seq=1"),
+            "plain ({label}) missing expected metadata:\n{plain_rendered}"
+        );
+        if out_val.changed {
+            assert!(plain_rendered.contains("Published"));
+        } else {
+            assert!(plain_rendered.contains("unchanged"));
+        }
+
+        for (mode, rendered) in [
+            ("json", &json_rendered),
+            ("plain", &plain_rendered),
+            ("verbose", &verbose_rendered),
+        ] {
+            for (secret_name, secret_val) in [
+                ("host_secret_key_hex", host_sk_hex.as_str()),
+                ("master_seed_hex", master_seed_hex.as_str()),
+                ("gmk_hex", gmk_hex.as_str()),
+                ("unix_socket_path", sock_path),
+            ] {
+                assert!(
+                    !rendered
+                        .to_ascii_lowercase()
+                        .contains(&secret_val.to_ascii_lowercase()),
+                    "{mode} ({label}) output MUST NEVER contain {secret_name}:\n{rendered}"
+                );
+            }
+        }
+    }
+
+    registry.shutdown().await;
+    let _ = std::fs::remove_dir_all(&work);
+}
+
+#[test]
+fn clap_parses_events_subcommand_and_exposes_visible_help() {
+    use clap::CommandFactory;
+
+    let mut root = Cli::command();
+    let root_help = root.render_help().to_string();
+    assert!(
+        root_help.contains("  events"),
+        "events must be a visible top-level subcommand in root --help:\n{root_help}"
+    );
+    let events_help = root
+        .find_subcommand_mut("events")
+        .expect("events subcommand must exist")
+        .render_help()
+        .to_string();
+    assert!(
+        events_help.contains("--pen"),
+        "events --help must expose --pen:\n{events_help}"
+    );
+    assert!(
+        events_help.contains("api.sock"),
+        "events --help must document streaming without enabling api.sock:\n{events_help}"
+    );
+
+    let bare = Cli::try_parse_from(["hogman", "events"]).expect("parse `hogman events`");
+    assert!(!bare.json);
+    match bare.command {
+        Commands::Events { pen } => assert_eq!(pen, None),
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let json_only =
+        Cli::try_parse_from(["hogman", "events", "--json"]).expect("parse `hogman events --json`");
+    assert!(json_only.json);
+    match json_only.command {
+        Commands::Events { pen } => assert_eq!(pen, None),
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let scoped = Cli::try_parse_from(["hogman", "events", "--pen", "demo", "--json"])
+        .expect("parse `hogman events --pen demo --json`");
+    assert!(scoped.json);
+    match scoped.command {
+        Commands::Events { pen } => assert_eq!(pen.as_deref(), Some("demo")),
+        other => panic!("unexpected command: {other:?}"),
+    }
 }

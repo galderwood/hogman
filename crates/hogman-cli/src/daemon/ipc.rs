@@ -10,7 +10,8 @@
 //!   after `connect()` + `verify_unix_socket_ownership()` (client).
 //! - Tagged JSON schema (`#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]`)
 //!   with partitioned concurrency semaphores (`game_connect: 16`, `stream_listen: 16`,
-//!   `stream_dial: 64`) so active listeners or `ProxyCommand` sessions never starve each other.
+//!   `stream_dial: 64`, `events_inbox_watch: 16`, `events_cli: 16`) so active listeners,
+//!   `ProxyCommand` sessions, `hogman inbox --watch`, and `hogman events` never starve each other.
 //! - Reuses each pen's existing [`hogman_net::endpoint::ManagedPenEndpoint`] (ZERO duplicate
 //!   `NodeId`s or relay evictions), re-verifies Genesis-pinned Layer-0 authority state inside
 //!   the daemon, refuses self-dial, registers every bound loopback TCP/UDP port in
@@ -39,7 +40,7 @@ use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
 #[cfg(unix)]
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 #[cfg(unix)]
 use tokio::task::{JoinHandle, JoinSet};
 #[cfg(unix)]
@@ -61,7 +62,7 @@ use hogman_hostd::stream_host::{
     MAX_STREAM_MAX_BODY_BYTES, MAX_STREAM_MAX_CONCURRENT, MAX_STREAM_MAX_PER_PEER,
 };
 #[cfg(unix)]
-use hogman_hostd::stream_host::{StreamServiceSpec, StreamTarget};
+use hogman_hostd::stream_host::{StreamRequestLogEvent, StreamServiceSpec, StreamTarget};
 #[cfg(any(unix, test))]
 use hogman_net::stream::validate_stream_service_slug;
 #[cfg(unix)]
@@ -89,6 +90,9 @@ use crate::stream_forward::{
     splice_quic_and_stream, splice_unix_and_stdio,
 };
 
+use super::dials::DialListEntry;
+#[cfg(unix)]
+use super::dials::{EphemeralDialEntry, EphemeralDialGuard};
 #[cfg(unix)]
 use super::events::DaemonEvent;
 #[cfg(unix)]
@@ -108,8 +112,11 @@ pub const MAX_CONCURRENT_DAEMON_STREAM_LISTENERS: usize = 16;
 /// Hard upper bound on simultaneous daemon-coordinated `ALPN_STREAM` dial sessions.
 pub const MAX_CONCURRENT_DAEMON_STREAM_DIALS: usize = 64;
 
-/// Hard upper bound on simultaneous host-only `ipc.sock` `events` subscribers (`§3.2`, `§4.3`).
-pub const MAX_CONCURRENT_DAEMON_EVENT_SUBSCRIBERS: usize = 16;
+/// Hard upper bound on simultaneous `hogman inbox --watch` `ipc.sock` event subscribers (`RT-1`).
+pub const MAX_CONCURRENT_INBOX_WATCH_STREAMS: usize = 16;
+
+/// Hard upper bound on simultaneous `hogman events` `ipc.sock` event subscribers (`RT-1`).
+pub const MAX_CONCURRENT_EVENTS_CLI_STREAMS: usize = 16;
 
 /// Maximum serialized byte size (including trailing newline) of a single streamed `DaemonEvent`
 /// frame over `ipc.sock`.
@@ -125,8 +132,9 @@ const MAX_IPC_HANDSHAKE_CONNS: usize = 64;
 pub const MAX_IPC_REQUEST_BYTES: usize = 16 * 1024;
 
 /// Maximum serialized byte size (including trailing newline) of a single [`DaemonIpcResponse`]
-/// or close notice frame.
-pub const MAX_IPC_RESPONSE_BYTES: usize = 4096;
+/// or close notice frame (sized to carry up to 64 persistent + 64 ephemeral dials in `list_dials`
+/// and all registered listeners in `stream_list`).
+pub const MAX_IPC_RESPONSE_BYTES: usize = 64 * 1024;
 
 /// Maximum number of explicit `direct_addrs` accepted in a `game_connect` request.
 pub const MAX_GAME_IPC_DIRECT_ADDRS: usize = 16;
@@ -164,6 +172,15 @@ pub enum GameProtocolIpc {
     TcpAndUdp,
 }
 
+/// Consumer pool selector for host-only `ipc.sock` `events` subscriptions so `hogman events`
+/// scripts cannot starve `hogman inbox --watch` sessions (and vice versa, `RT-1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventsConsumer {
+    InboxWatch,
+    EventsCli,
+}
+
 impl From<GameProtocol> for GameProtocolIpc {
     fn from(proto: GameProtocol) -> Self {
         match proto {
@@ -194,6 +211,38 @@ const fn default_stream_max_concurrent_streams() -> usize {
 
 const fn default_stream_max_streams_per_peer() -> usize {
     DEFAULT_STREAM_MAX_PER_PEER
+}
+
+/// Typed error returned by local daemon `ipc.sock` client helpers so callers can clearly
+/// distinguish local IPC/socket failures from operational errors returned by the running daemon.
+#[cfg(unix)]
+#[derive(Debug, thiserror::Error)]
+pub enum DaemonIpcError {
+    /// Failed verifying, connecting to, or framing over the local daemon `ipc.sock`.
+    #[error("{0}")]
+    LocalIpc(String),
+    /// Connected to `hogman daemon` over `ipc.sock`, and the daemon returned an error (`ok: false`).
+    #[error("{0}")]
+    DaemonRejected(String),
+}
+
+/// Read-only metadata entry for one active `ALPN_STREAM` listener returned by `stream_list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StreamServiceListEntry {
+    pub pen_slug: String,
+    pub group_id: String,
+    pub service: String,
+    pub target: String,
+    #[serde(default)]
+    pub persistent: bool,
+    pub http_identity: bool,
+    pub allow_relay: bool,
+    pub log_requests: bool,
+    pub allowed_peers_count: usize,
+    pub active_streams: usize,
+    pub max_concurrent_streams: usize,
+    pub max_streams_per_peer: usize,
 }
 
 /// Single newline-delimited tagged JSON request sent by host CLI commands over `ipc.sock`.
@@ -238,6 +287,8 @@ pub enum DaemonIpcRequest {
         max_concurrent_streams: usize,
         #[serde(default = "default_stream_max_streams_per_peer")]
         max_streams_per_peer: usize,
+        #[serde(default)]
+        log_requests: bool,
     },
     StreamDial {
         group_id_hex: String,
@@ -252,13 +303,29 @@ pub enum DaemonIpcRequest {
         #[serde(default)]
         allow_relay: bool,
     },
+    /// Read-only listing of currently registered `ALPN_STREAM` listeners in `hogman daemon`.
+    StreamList {
+        #[serde(default)]
+        group_id_hex: Option<String>,
+    },
+    /// Read-only listing of persistent and live daemon-proxied ephemeral `ALPN_STREAM` dials.
+    ListDials {
+        #[serde(default)]
+        group_id_hex: Option<String>,
+    },
+    /// Immediate reconciliation nudge after writing `<state_dir>/pens/<gid>/streams.json`.
+    ReloadStreams { group_id_hex: String },
+    /// Immediate reconciliation nudge after writing `<state_dir>/pens/<gid>/dials.json`.
+    ReloadDials { group_id_hex: String },
     /// Host-only read-only subscription to the daemon's in-memory metadata event bus
-    /// (used by `hogman inbox --watch --json` without requiring `api.sock` or `daemon.lock`).
+    /// (used by `hogman inbox --watch` and `hogman events` with partitioned permit pools,
+    /// without requiring `api.sock` or `daemon.lock`).
     Events {
         #[serde(default)]
         group_id_hex: Option<String>,
         #[serde(default)]
         pen_slug: Option<String>,
+        consumer: EventsConsumer,
     },
 }
 
@@ -276,6 +343,10 @@ pub struct DaemonIpcResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relayed: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub services: Option<Vec<StreamServiceListEntry>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dials: Option<Vec<DialListEntry>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
@@ -288,6 +359,8 @@ impl DaemonIpcResponse {
             local_udp_addr,
             local_unix_path: None,
             relayed: None,
+            services: None,
+            dials: None,
             error: None,
         }
     }
@@ -300,6 +373,50 @@ impl DaemonIpcResponse {
             local_udp_addr: None,
             local_unix_path: None,
             relayed: None,
+            services: None,
+            dials: None,
+            error: None,
+        }
+    }
+
+    /// Constructs a successful `stream_list` response.
+    pub fn ok_stream_list(services: Vec<StreamServiceListEntry>) -> Self {
+        Self {
+            ok: true,
+            local_tcp_addr: None,
+            local_udp_addr: None,
+            local_unix_path: None,
+            relayed: None,
+            services: Some(services),
+            dials: None,
+            error: None,
+        }
+    }
+
+    /// Constructs a successful `list_dials` response.
+    pub fn ok_dials_list(dials: Vec<DialListEntry>) -> Self {
+        Self {
+            ok: true,
+            local_tcp_addr: None,
+            local_udp_addr: None,
+            local_unix_path: None,
+            relayed: None,
+            services: None,
+            dials: Some(dials),
+            error: None,
+        }
+    }
+
+    /// Constructs a successful `reload_streams` / `reload_dials` response.
+    pub fn ok_reload() -> Self {
+        Self {
+            ok: true,
+            local_tcp_addr: None,
+            local_udp_addr: None,
+            local_unix_path: None,
+            relayed: None,
+            services: None,
+            dials: None,
             error: None,
         }
     }
@@ -312,6 +429,8 @@ impl DaemonIpcResponse {
             local_udp_addr: None,
             local_unix_path: None,
             relayed: None,
+            services: None,
+            dials: None,
             error: None,
         }
     }
@@ -328,6 +447,8 @@ impl DaemonIpcResponse {
             local_udp_addr: None,
             local_unix_path,
             relayed: Some(relayed),
+            services: None,
+            dials: None,
             error: None,
         }
     }
@@ -340,20 +461,57 @@ impl DaemonIpcResponse {
             local_udp_addr: None,
             local_unix_path: None,
             relayed: None,
+            services: None,
+            dials: None,
             error: Some(message.into()),
         }
     }
 }
 
-/// Best-effort close event written by the daemon before tearing down a non-stdio tethered
-/// tunnel/listener (`game_connect`, `stream_listen`, or `stream_dial --bind`).
+/// Best-effort notice frame written by the daemon on a non-stdio tethered tunnel/listener
+/// (`game_connect`, `stream_listen`, or `stream_dial --bind`) for teardown (`event: "closed"`)
+/// or opt-in `--log-requests` events (`event: "request_log"`).
 ///
 /// Never written on raw stdio `stream_dial` connections.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DaemonIpcNotice {
     pub event: String,
+    #[serde(default)]
     pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_prefix: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+}
+
+impl DaemonIpcNotice {
+    pub fn closed(reason: impl Into<String>) -> Self {
+        Self {
+            event: "closed".to_owned(),
+            reason: reason.into(),
+            peer_prefix: None,
+            service: None,
+            outcome: None,
+            status: None,
+        }
+    }
+
+    #[cfg(unix)]
+    pub fn request_log(ev: StreamRequestLogEvent) -> Self {
+        Self {
+            event: "request_log".to_owned(),
+            reason: String::new(),
+            peer_prefix: Some(ev.peer_prefix),
+            service: Some(ev.service),
+            outcome: Some(ev.outcome),
+            status: ev.status,
+        }
+    }
 }
 
 #[cfg(any(unix, test))]
@@ -385,6 +543,7 @@ pub(crate) struct ValidatedStreamListenRequest {
     pub max_body_bytes: u64,
     pub max_concurrent_streams: usize,
     pub max_streams_per_peer: usize,
+    pub log_requests: bool,
 }
 
 #[cfg(any(unix, test))]
@@ -532,6 +691,7 @@ pub(crate) fn validate_stream_listen_fields(
     max_body_bytes: u64,
     max_concurrent_streams: usize,
     max_streams_per_peer: usize,
+    log_requests: bool,
 ) -> Result<ValidatedStreamListenRequest, String> {
     let group_id =
         GroupId::from_hex(&group_id_hex).map_err(|err| format!("invalid group_id_hex: {err}"))?;
@@ -637,6 +797,7 @@ pub(crate) fn validate_stream_listen_fields(
         max_body_bytes,
         max_concurrent_streams,
         max_streams_per_peer,
+        log_requests,
     })
 }
 
@@ -966,7 +1127,8 @@ struct IpcConcurrencyPools {
     game_connect: Arc<Semaphore>,
     stream_listen: Arc<Semaphore>,
     stream_dial: Arc<Semaphore>,
-    events: Arc<Semaphore>,
+    events_inbox_watch: Arc<Semaphore>,
+    events_cli: Arc<Semaphore>,
 }
 
 #[cfg(unix)]
@@ -977,7 +1139,8 @@ impl IpcConcurrencyPools {
             game_connect: Arc::new(Semaphore::new(MAX_CONCURRENT_DAEMON_GAME_TUNNELS)),
             stream_listen: Arc::new(Semaphore::new(MAX_CONCURRENT_DAEMON_STREAM_LISTENERS)),
             stream_dial: Arc::new(Semaphore::new(MAX_CONCURRENT_DAEMON_STREAM_DIALS)),
-            events: Arc::new(Semaphore::new(MAX_CONCURRENT_DAEMON_EVENT_SUBSCRIBERS)),
+            events_inbox_watch: Arc::new(Semaphore::new(MAX_CONCURRENT_INBOX_WATCH_STREAMS)),
+            events_cli: Arc::new(Semaphore::new(MAX_CONCURRENT_EVENTS_CLI_STREAMS)),
         }
     }
 }
@@ -1289,6 +1452,7 @@ async fn handle_ipc_connection(
             max_body_bytes,
             max_concurrent_streams,
             max_streams_per_peer,
+            log_requests,
         } => {
             let Ok(op_permit) = Arc::clone(&pools.stream_listen).try_acquire_owned() else {
                 drop(handshake_permit);
@@ -1313,6 +1477,7 @@ async fn handle_ipc_connection(
                 max_body_bytes,
                 max_concurrent_streams,
                 max_streams_per_peer,
+                log_requests,
             ) {
                 Ok(v) => v,
                 Err(err) => {
@@ -1329,6 +1494,22 @@ async fn handle_ipc_connection(
                 op_permit,
             )
             .await;
+        }
+        DaemonIpcRequest::StreamList { group_id_hex } => {
+            handle_stream_list(group_id_hex, reader, write_half, inner).await;
+            drop(handshake_permit);
+        }
+        DaemonIpcRequest::ListDials { group_id_hex } => {
+            handle_list_dials(group_id_hex, reader, write_half, inner).await;
+            drop(handshake_permit);
+        }
+        DaemonIpcRequest::ReloadStreams { group_id_hex } => {
+            handle_reload_streams(group_id_hex, reader, write_half, inner).await;
+            drop(handshake_permit);
+        }
+        DaemonIpcRequest::ReloadDials { group_id_hex } => {
+            handle_reload_dials(group_id_hex, reader, write_half, inner).await;
+            drop(handshake_permit);
         }
         DaemonIpcRequest::StreamDial {
             group_id_hex,
@@ -1377,11 +1558,24 @@ async fn handle_ipc_connection(
         DaemonIpcRequest::Events {
             group_id_hex,
             pen_slug,
+            consumer,
         } => {
-            let Ok(op_permit) = Arc::clone(&pools.events).try_acquire_owned() else {
+            let (pool, label, cap) = match consumer {
+                EventsConsumer::InboxWatch => (
+                    &pools.events_inbox_watch,
+                    "inbox --watch",
+                    MAX_CONCURRENT_INBOX_WATCH_STREAMS,
+                ),
+                EventsConsumer::EventsCli => (
+                    &pools.events_cli,
+                    "events CLI",
+                    MAX_CONCURRENT_EVENTS_CLI_STREAMS,
+                ),
+            };
+            let Ok(op_permit) = Arc::clone(pool).try_acquire_owned() else {
                 drop(handshake_permit);
                 let msg = format!(
-                    "maximum concurrent daemon event subscribers reached ({MAX_CONCURRENT_DAEMON_EVENT_SUBSCRIBERS})"
+                    "maximum concurrent daemon {label} event subscribers reached ({cap})"
                 );
                 send_error_and_drain(&mut write_half, &mut reader, &msg).await;
                 return;
@@ -1657,16 +1851,230 @@ async fn handle_game_connect(
     };
 
     if let Some(reason) = close_reason {
-        let notice = DaemonIpcNotice {
-            event: "closed".to_owned(),
-            reason: reason.to_owned(),
-        };
+        let notice = DaemonIpcNotice::closed(reason);
         let _ = write_json_line(&mut write_half, &notice, Duration::from_secs(1)).await;
         let _ = write_half.shutdown().await;
     }
 
     tunnel.shutdown().await;
     drop(ports_guard);
+}
+
+#[cfg(unix)]
+async fn handle_stream_list(
+    group_id_hex: Option<String>,
+    mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+    mut write_half: tokio::net::unix::OwnedWriteHalf,
+    inner: Arc<DaemonInner>,
+) {
+    let filter_gid = match group_id_hex {
+        Some(raw) => match GroupId::from_hex(&raw) {
+            Ok(gid) => Some(gid),
+            Err(err) => {
+                send_error_and_drain(
+                    &mut write_half,
+                    &mut reader,
+                    &format!("invalid group_id_hex: {err}"),
+                )
+                .await;
+                return;
+            }
+        },
+        None => None,
+    };
+
+    let mut entries: Vec<StreamServiceListEntry> = Vec::new();
+    {
+        let pens = inner.active_pens.lock().await;
+        for (gid, running) in pens.iter() {
+            if let Some(want) = filter_gid
+                && *gid != want
+            {
+                continue;
+            }
+            for info in running.stream_registry.list_services() {
+                let target = match info.target {
+                    StreamTarget::LoopbackTcp(addr) => addr.to_string(),
+                    StreamTarget::UnixSocket(path) => path.display().to_string(),
+                };
+                entries.push(StreamServiceListEntry {
+                    pen_slug: running.pen_slug.clone(),
+                    group_id: gid.to_hex(),
+                    service: info.service,
+                    target,
+                    persistent: info.persistent,
+                    http_identity: info.http_identity,
+                    allow_relay: info.allow_relay,
+                    log_requests: info.log_requests,
+                    allowed_peers_count: info.allowed_peers.len(),
+                    active_streams: info.active_streams,
+                    max_concurrent_streams: info.max_concurrent_streams,
+                    max_streams_per_peer: info.max_streams_per_peer,
+                });
+            }
+        }
+    }
+    entries.sort_by(|a, b| {
+        a.pen_slug
+            .cmp(&b.pen_slug)
+            .then_with(|| a.service.cmp(&b.service))
+    });
+
+    let _ = write_json_line(
+        &mut write_half,
+        &DaemonIpcResponse::ok_stream_list(entries),
+        IPC_CONNECT_TIMEOUT,
+    )
+    .await;
+    let _ = write_half.shutdown().await;
+}
+
+#[cfg(unix)]
+async fn handle_list_dials(
+    group_id_hex: Option<String>,
+    mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+    mut write_half: tokio::net::unix::OwnedWriteHalf,
+    inner: Arc<DaemonInner>,
+) {
+    let filter_gid = match group_id_hex {
+        Some(raw) => match GroupId::from_hex(&raw) {
+            Ok(gid) => Some(gid),
+            Err(err) => {
+                send_error_and_drain(
+                    &mut write_half,
+                    &mut reader,
+                    &format!("invalid group_id_hex: {err}"),
+                )
+                .await;
+                return;
+            }
+        },
+        None => None,
+    };
+
+    let mut entries: Vec<DialListEntry> = Vec::new();
+    {
+        let pens = inner.active_pens.lock().await;
+        for (gid, running) in pens.iter() {
+            if let Some(want) = filter_gid
+                && *gid != want
+            {
+                continue;
+            }
+            entries.extend(running.dial_supervisor.list_dials());
+            for item in running.ephemeral_dials.iter() {
+                let e = item.value();
+                entries.push(DialListEntry {
+                    pen_slug: running.pen_slug.clone(),
+                    group_id: gid.to_hex(),
+                    name: e.service.clone(),
+                    service: e.service.clone(),
+                    peer_id: e.peer_id.clone(),
+                    bind: e.bind.clone(),
+                    state: e.state.clone(),
+                    last_error_reason: None,
+                    persistent: false,
+                    http_mode: e.http_mode,
+                    allow_relay: e.allow_relay,
+                });
+            }
+        }
+    }
+    entries.sort_by(|a, b| {
+        a.pen_slug
+            .cmp(&b.pen_slug)
+            .then_with(|| b.persistent.cmp(&a.persistent))
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.bind.cmp(&b.bind))
+    });
+
+    let _ = write_json_line(
+        &mut write_half,
+        &DaemonIpcResponse::ok_dials_list(entries),
+        IPC_CONNECT_TIMEOUT,
+    )
+    .await;
+    let _ = write_half.shutdown().await;
+}
+
+#[cfg(unix)]
+async fn handle_reload_streams(
+    group_id_hex: String,
+    mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+    mut write_half: tokio::net::unix::OwnedWriteHalf,
+    inner: Arc<DaemonInner>,
+) {
+    let gid = match GroupId::from_hex(&group_id_hex) {
+        Ok(g) => g,
+        Err(err) => {
+            send_error_and_drain(
+                &mut write_half,
+                &mut reader,
+                &format!("invalid group_id_hex: {err}"),
+            )
+            .await;
+            return;
+        }
+    };
+    match inner.reload_persistent_streams_for_pen(&gid).await {
+        Ok(()) => {
+            let _ = write_json_line(
+                &mut write_half,
+                &DaemonIpcResponse::ok_reload(),
+                IPC_CONNECT_TIMEOUT,
+            )
+            .await;
+            let _ = write_half.shutdown().await;
+        }
+        Err(err) => {
+            send_error_and_drain(&mut write_half, &mut reader, &err.to_string()).await;
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn handle_reload_dials(
+    group_id_hex: String,
+    mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+    mut write_half: tokio::net::unix::OwnedWriteHalf,
+    inner: Arc<DaemonInner>,
+) {
+    let gid = match GroupId::from_hex(&group_id_hex) {
+        Ok(g) => g,
+        Err(err) => {
+            send_error_and_drain(
+                &mut write_half,
+                &mut reader,
+                &format!("invalid group_id_hex: {err}"),
+            )
+            .await;
+            return;
+        }
+    };
+    let is_active = inner.active_pens.lock().await.contains_key(&gid);
+    if !is_active {
+        send_error_and_drain(
+            &mut write_half,
+            &mut reader,
+            &format!("pen {} is not active in hogman daemon", gid.to_hex()),
+        )
+        .await;
+        return;
+    }
+    match inner.reconcile_dials_for_pen(&gid).await {
+        Ok(()) => {
+            let _ = write_json_line(
+                &mut write_half,
+                &DaemonIpcResponse::ok_reload(),
+                IPC_CONNECT_TIMEOUT,
+            )
+            .await;
+            let _ = write_half.shutdown().await;
+        }
+        Err(err) => {
+            send_error_and_drain(&mut write_half, &mut reader, &err.to_string()).await;
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -1690,7 +2098,7 @@ async fn handle_stream_listen(
             let (rec, state) = verify_active_pen_authority_by_group_id(&mut store, &gid)?;
             if !state.is_host_active(&rec.device_pubkey) {
                 bail!(
-                    "this device is not an active server (is_host=true) in pen '{}'; enable hosting with `hogman server enable` first",
+                    "this device is not an active server (is_host=true) in pen '{}'; `hogman listen` requires `is_host=true` on this device, and only the pen owner can enable hosting with `hogman server enable`",
                     rec.pen_slug
                 );
             }
@@ -1753,6 +2161,7 @@ async fn handle_stream_listen(
             return;
         }
     };
+    let mut log_rx: Option<mpsc::Receiver<StreamRequestLogEvent>> = None;
     let allowed_peers: HashSet<Ed25519PublicKey> = validated.allowed_peers.into_iter().collect();
     let mut spec = StreamServiceSpec::new(validated.service.clone(), target, allowed_peers);
     spec.allow_relay = validated.allow_relay;
@@ -1762,6 +2171,12 @@ async fn handle_stream_listen(
     spec.max_body_bytes = validated.max_body_bytes;
     spec.max_concurrent_streams = validated.max_concurrent_streams;
     spec.max_streams_per_peer = validated.max_streams_per_peer;
+    spec.log_requests = validated.log_requests;
+    if validated.log_requests {
+        let (tx, rx) = mpsc::channel(128);
+        spec.request_log_tx = Some(tx);
+        log_rx = Some(rx);
+    }
 
     // 3. Register atomically in StreamHostRegistry (validates D-92, DialGuard, 0700 UDS parent,
     //    and fails closed on duplicate service name).
@@ -1820,18 +2235,39 @@ async fn handle_stream_listen(
         "registered daemon-coordinated ALPN_STREAM listener"
     );
 
-    // 5. Tether registration directly to the `ipc.sock` stream lifetime.
+    // 5. Tether registration directly to the `ipc.sock` stream lifetime (and forward opt-in
+    //    `--log-requests` events back to the listening CLI process over the same tether).
     let reg_cancel = registration.cancel_token();
-    let close_reason: Option<&'static str> = tokio::select! {
-        biased;
-        _ = daemon_cancel.cancelled() => Some("daemon shutting down"),
-        _ = server_cancel.cancelled() => Some("daemon shutting down"),
-        _ = pen_cancel.cancelled() => Some("pen stopped or revoked"),
-        _ = reg_cancel.cancelled() => Some("stream listener stopped or host demoted"),
-        _ = wait_for_host_inactive_in_routes(&mut routes_rx, &routes, local_device_pubkey) => {
-            Some("local device is no longer an active server")
+    let close_reason: Option<&'static str> = loop {
+        tokio::select! {
+            biased;
+            _ = daemon_cancel.cancelled() => break Some("daemon shutting down"),
+            _ = server_cancel.cancelled() => break Some("daemon shutting down"),
+            _ = pen_cancel.cancelled() => break Some("pen stopped or revoked"),
+            _ = reg_cancel.cancelled() => break Some("stream listener stopped or host demoted"),
+            _ = wait_for_host_inactive_in_routes(&mut routes_rx, &routes, local_device_pubkey) => {
+                break Some("local device is no longer an active server");
+            }
+            _ = wait_for_client_disconnect(&mut reader) => break None,
+            maybe_ev = async {
+                match log_rx.as_mut() {
+                    Some(rx) => rx.recv().await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let Some(ev) = maybe_ev else {
+                    log_rx = None;
+                    continue;
+                };
+                let notice = DaemonIpcNotice::request_log(ev);
+                if write_json_line(&mut write_half, &notice, Duration::from_secs(1))
+                    .await
+                    .is_err()
+                {
+                    break None;
+                }
+            }
         }
-        _ = wait_for_client_disconnect(&mut reader) => None,
     };
 
     // Unregister FIRST so active streams cancel immediately and `stream_registry.is_empty()`
@@ -1839,10 +2275,7 @@ async fn handle_stream_listen(
     drop(registration);
 
     if let Some(reason) = close_reason {
-        let notice = DaemonIpcNotice {
-            event: "closed".to_owned(),
-            reason: reason.to_owned(),
-        };
+        let notice = DaemonIpcNotice::closed(reason);
         let _ = write_json_line(&mut write_half, &notice, Duration::from_secs(1)).await;
         let _ = write_half.shutdown().await;
     }
@@ -1876,6 +2309,8 @@ async fn handle_stream_dial(
         route_direct_addrs,
         route_relays,
         route_gossip,
+        ephemeral_dials,
+        ephemeral_dial_id,
     ) = {
         let pens = inner.active_pens.lock().await;
         let Some(running) = pens.get(&validated.group_id) else {
@@ -1917,6 +2352,9 @@ async fn handle_stream_dial(
                 tbl.recent_gossip_cbor.clone(),
             )
         };
+        let eph_id = running
+            .next_ephemeral_dial_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         (
             Arc::clone(&running.endpoint),
             running.cancel.clone(),
@@ -1926,6 +2364,8 @@ async fn handle_stream_dial(
             route_direct_addrs,
             route_relays,
             route_gossip,
+            Arc::clone(&running.ephemeral_dials),
+            eph_id,
         )
     };
 
@@ -2103,6 +2543,19 @@ async fn handle_stream_dial(
                 return;
             }
 
+            let _ephemeral_guard = EphemeralDialGuard::register(
+                ephemeral_dials,
+                ephemeral_dial_id,
+                EphemeralDialEntry {
+                    service: validated.service.clone(),
+                    peer_id: validated.target_peer.to_hex(),
+                    bind: "stdio".to_owned(),
+                    http_mode: false,
+                    allow_relay: validated.allow_relay,
+                    state: "connected".to_owned(),
+                },
+            );
+
             info!(
                 group_id = %validated.group_id.to_hex(),
                 service = %validated.service,
@@ -2142,6 +2595,26 @@ async fn handle_stream_dial(
 
         // Mode B/C: Hardened loopback TCP forwarder (raw HTTP-prefix guard OR explicit `--http`).
         (Some(bind_addr), None) => {
+            if bind_addr.port() != 0 {
+                let canonical = SocketAddr::new(unmap_ip(bind_addr.ip()), bind_addr.port());
+                let collides = inner
+                    .claimed_dial_tcp_binds
+                    .lock()
+                    .expect("claimed_dial_tcp_binds lock poisoned")
+                    .contains(&canonical);
+                if collides {
+                    stream_conn.close(b"tcp bind target already claimed");
+                    send_error_and_drain(
+                        &mut write_half,
+                        &mut reader,
+                        &format!(
+                            "loopback TCP bind address {canonical} is already claimed by a persistent dial"
+                        ),
+                    )
+                    .await;
+                    return;
+                }
+            }
             let mut ports_guard = ForbiddenPortsGuard::new(Arc::clone(&inner));
             let forwarder = match StreamLocalForwarder::start_tcp(
                 bind_addr,
@@ -2162,6 +2635,18 @@ async fn handle_stream_dial(
                 }
             };
             let local_tcp_addr = forwarder.local_tcp_addr().expect("TCP forwarder addr");
+            let _ephemeral_guard = EphemeralDialGuard::register(
+                ephemeral_dials,
+                ephemeral_dial_id,
+                EphemeralDialEntry {
+                    service: validated.service.clone(),
+                    peer_id: validated.target_peer.to_hex(),
+                    bind: local_tcp_addr.to_string(),
+                    http_mode: validated.http_mode,
+                    allow_relay: validated.allow_relay,
+                    state: "connected".to_owned(),
+                },
+            );
 
             if let Err(err) = write_json_line(
                 &mut write_half,
@@ -2200,10 +2685,7 @@ async fn handle_stream_dial(
             };
 
             if let Some(reason) = close_reason {
-                let notice = DaemonIpcNotice {
-                    event: "closed".to_owned(),
-                    reason: reason.to_owned(),
-                };
+                let notice = DaemonIpcNotice::closed(reason);
                 let _ = write_json_line(&mut write_half, &notice, Duration::from_secs(1)).await;
                 let _ = write_half.shutdown().await;
             }
@@ -2215,7 +2697,23 @@ async fn handle_stream_dial(
 
         // Mode D: Hardened owner-only 0600 Unix domain socket forwarder.
         (None, Some(bind_path)) => {
-            let forwarder = match StreamLocalForwarder::start_unix(
+            if let Err(err) = inner.dial_guard.check_unix_socket_path_static(&bind_path) {
+                stream_conn.close(b"local Unix bind rejected by DialGuard");
+                send_error_and_drain(&mut write_half, &mut reader, &err.to_string()).await;
+                return;
+            }
+            let _uds_guard = match inner
+                .dial_guard
+                .try_register_forbidden_unix_path(bind_path.clone())
+            {
+                Ok(g) => g,
+                Err(err) => {
+                    stream_conn.close(b"local Unix bind target already claimed");
+                    send_error_and_drain(&mut write_half, &mut reader, &err.to_string()).await;
+                    return;
+                }
+            };
+            let forwarder = match StreamLocalForwarder::start_unix_pre_registered(
                 &bind_path,
                 &inner.dial_guard,
                 Arc::clone(&stream_conn),
@@ -2232,6 +2730,18 @@ async fn handle_stream_dial(
                 .local_unix_path()
                 .expect("Unix forwarder path")
                 .to_path_buf();
+            let _ephemeral_guard = EphemeralDialGuard::register(
+                ephemeral_dials,
+                ephemeral_dial_id,
+                EphemeralDialEntry {
+                    service: validated.service.clone(),
+                    peer_id: validated.target_peer.to_hex(),
+                    bind: local_unix_path.display().to_string(),
+                    http_mode: false,
+                    allow_relay: validated.allow_relay,
+                    state: "connected".to_owned(),
+                },
+            );
 
             if let Err(err) = write_json_line(
                 &mut write_half,
@@ -2268,10 +2778,7 @@ async fn handle_stream_dial(
             };
 
             if let Some(reason) = close_reason {
-                let notice = DaemonIpcNotice {
-                    event: "closed".to_owned(),
-                    reason: reason.to_owned(),
-                };
+                let notice = DaemonIpcNotice::closed(reason);
                 let _ = write_json_line(&mut write_half, &notice, Duration::from_secs(1)).await;
                 let _ = write_half.shutdown().await;
             }
@@ -2443,9 +2950,9 @@ async fn handle_events(
 }
 
 #[cfg(unix)]
-async fn read_ipc_close_notice(
+async fn read_ipc_notice(
     reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
-) -> Option<String> {
+) -> Option<DaemonIpcNotice> {
     let mut line = Vec::new();
     let mut total_bytes: usize = 0;
 
@@ -2464,10 +2971,7 @@ async fn read_ipc_close_notice(
             if line.ends_with(b"\r") {
                 line.pop();
             }
-            return serde_json::from_slice::<DaemonIpcNotice>(&line)
-                .ok()
-                .filter(|n| n.event == "closed")
-                .map(|n| n.reason);
+            return serde_json::from_slice::<DaemonIpcNotice>(&line).ok();
         }
         let avail_len = avail.len();
         if total_bytes.saturating_add(avail_len) > MAX_IPC_RESPONSE_BYTES {
@@ -2480,37 +2984,57 @@ async fn read_ipc_close_notice(
 }
 
 #[cfg(unix)]
+async fn read_ipc_close_notice(
+    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+) -> Option<String> {
+    loop {
+        let notice = read_ipc_notice(reader).await?;
+        if notice.event == "closed" {
+            return Some(notice.reason);
+        }
+    }
+}
+
+#[cfg(unix)]
 async fn send_ipc_request_and_read_response(
     socket_path: &Path,
     request: &DaemonIpcRequest,
-) -> anyhow::Result<(
-    DaemonIpcResponse,
-    BufReader<tokio::net::unix::OwnedReadHalf>,
-    tokio::net::unix::OwnedWriteHalf,
-)> {
-    let expected_uid = verify_unix_socket_ownership(socket_path)?;
+) -> Result<
+    (
+        DaemonIpcResponse,
+        BufReader<tokio::net::unix::OwnedReadHalf>,
+        tokio::net::unix::OwnedWriteHalf,
+    ),
+    DaemonIpcError,
+> {
+    let expected_uid = verify_unix_socket_ownership(socket_path)
+        .map_err(|err| DaemonIpcError::LocalIpc(err.to_string()))?;
     let stream = tokio::time::timeout(
         IPC_CONNECT_TIMEOUT,
         tokio::net::UnixStream::connect(socket_path),
     )
     .await
-    .map_err(|_| anyhow::anyhow!("timed out connecting to daemon IPC socket"))??;
+    .map_err(|_| DaemonIpcError::LocalIpc("timed out connecting to daemon IPC socket".to_owned()))?
+    .map_err(|err| DaemonIpcError::LocalIpc(err.to_string()))?;
 
-    let peer = stream.peer_cred()?;
+    let peer = stream
+        .peer_cred()
+        .map_err(|err| DaemonIpcError::LocalIpc(err.to_string()))?;
     if peer.uid() != expected_uid {
-        bail!(
+        return Err(DaemonIpcError::LocalIpc(format!(
             "daemon IPC socket peer uid {} does not match current uid {expected_uid}",
             peer.uid()
-        );
+        )));
     }
 
-    let mut payload = serde_json::to_vec(request)?;
+    let mut payload =
+        serde_json::to_vec(request).map_err(|err| DaemonIpcError::LocalIpc(err.to_string()))?;
     payload.push(b'\n');
     if payload.len() > MAX_IPC_REQUEST_BYTES {
-        bail!(
+        return Err(DaemonIpcError::LocalIpc(format!(
             "daemon IPC request size {} exceeds maximum ({MAX_IPC_REQUEST_BYTES} bytes)",
             payload.len()
-        );
+        )));
     }
 
     let (read_half, mut write_half) = stream.into_split();
@@ -2521,7 +3045,8 @@ async fn send_ipc_request_and_read_response(
         write_half.flush().await
     })
     .await
-    .map_err(|_| anyhow::anyhow!("timed out writing daemon IPC request"))??;
+    .map_err(|_| DaemonIpcError::LocalIpc("timed out writing daemon IPC request".to_owned()))?
+    .map_err(|err| DaemonIpcError::LocalIpc(err.to_string()))?;
 
     let resp_bytes = read_bounded_line(
         &mut reader,
@@ -2529,17 +3054,18 @@ async fn send_ipc_request_and_read_response(
         IPC_RESPONSE_READ_TIMEOUT,
     )
     .await
-    .map_err(|err| anyhow::anyhow!("failed reading daemon IPC response: {err}"))?;
+    .map_err(|err| {
+        DaemonIpcError::LocalIpc(format!("failed reading daemon IPC response: {err}"))
+    })?;
 
     let resp: DaemonIpcResponse = serde_json::from_slice(&resp_bytes)
-        .map_err(|err| anyhow::anyhow!("invalid daemon IPC response JSON: {err}"))?;
+        .map_err(|err| DaemonIpcError::LocalIpc(format!("invalid daemon IPC response JSON: {err}")))?;
 
     if !resp.ok {
-        bail!(
-            "{}",
+        return Err(DaemonIpcError::DaemonRejected(
             resp.error
-                .unwrap_or_else(|| "daemon rejected IPC request".to_owned())
-        );
+                .unwrap_or_else(|| "daemon rejected IPC request".to_owned()),
+        ));
     }
 
     Ok((resp, reader, write_half))
@@ -2584,9 +3110,11 @@ impl DaemonGameIpcSession {
 pub async fn connect_game_via_daemon_ipc(
     socket_path: &Path,
     request: &DaemonIpcRequest,
-) -> anyhow::Result<DaemonGameIpcSession> {
+) -> Result<DaemonGameIpcSession, DaemonIpcError> {
     let DaemonIpcRequest::GameConnect { protocol, .. } = request else {
-        bail!("expected DaemonIpcRequest::GameConnect");
+        return Err(DaemonIpcError::LocalIpc(
+            "expected DaemonIpcRequest::GameConnect".to_owned(),
+        ));
     };
     let (resp, reader, write_half) =
         send_ipc_request_and_read_response(socket_path, request).await?;
@@ -2594,25 +3122,36 @@ pub async fn connect_game_via_daemon_ipc(
     if let Some(tcp) = resp.local_tcp_addr
         && !tcp.ip().is_loopback()
     {
-        bail!("daemon returned non-loopback TCP game address {tcp}");
+        return Err(DaemonIpcError::LocalIpc(format!(
+            "daemon returned non-loopback TCP game address {tcp}"
+        )));
     }
     if let Some(udp) = resp.local_udp_addr
         && !udp.ip().is_loopback()
     {
-        bail!("daemon returned non-loopback UDP game address {udp}");
+        return Err(DaemonIpcError::LocalIpc(format!(
+            "daemon returned non-loopback UDP game address {udp}"
+        )));
     }
 
     match protocol {
         GameProtocolIpc::Tcp if resp.local_tcp_addr.is_none() => {
-            bail!("daemon IPC response missing local_tcp_addr for TCP tunnel");
+            return Err(DaemonIpcError::LocalIpc(
+                "daemon IPC response missing local_tcp_addr for TCP tunnel".to_owned(),
+            ));
         }
         GameProtocolIpc::Udp if resp.local_udp_addr.is_none() => {
-            bail!("daemon IPC response missing local_udp_addr for UDP tunnel");
+            return Err(DaemonIpcError::LocalIpc(
+                "daemon IPC response missing local_udp_addr for UDP tunnel".to_owned(),
+            ));
         }
         GameProtocolIpc::TcpAndUdp
             if resp.local_tcp_addr.is_none() || resp.local_udp_addr.is_none() =>
         {
-            bail!("daemon IPC response missing local TCP/UDP addresses for tcp_and_udp tunnel");
+            return Err(DaemonIpcError::LocalIpc(
+                "daemon IPC response missing local TCP/UDP addresses for tcp_and_udp tunnel"
+                    .to_owned(),
+            ));
         }
         _ => {}
     }
@@ -2645,6 +3184,11 @@ impl fmt::Debug for DaemonStreamListenSession {
 
 #[cfg(unix)]
 impl DaemonStreamListenSession {
+    /// Reads the next daemon notice (`"request_log"` or `"closed"`) on the listener tether.
+    pub async fn next_notice(&mut self) -> Option<DaemonIpcNotice> {
+        read_ipc_notice(&mut self.reader).await
+    }
+
     pub async fn wait_closed(&mut self) -> Option<String> {
         read_ipc_close_notice(&mut self.reader).await
     }
@@ -2655,9 +3199,11 @@ impl DaemonStreamListenSession {
 pub async fn connect_stream_listen_via_daemon_ipc(
     socket_path: &Path,
     request: &DaemonIpcRequest,
-) -> anyhow::Result<DaemonStreamListenSession> {
+) -> Result<DaemonStreamListenSession, DaemonIpcError> {
     if !matches!(request, DaemonIpcRequest::StreamListen { .. }) {
-        bail!("expected DaemonIpcRequest::StreamListen");
+        return Err(DaemonIpcError::LocalIpc(
+            "expected DaemonIpcRequest::StreamListen".to_owned(),
+        ));
     }
     let (_resp, reader, write_half) =
         send_ipc_request_and_read_response(socket_path, request).await?;
@@ -2665,6 +3211,54 @@ pub async fn connect_stream_listen_via_daemon_ipc(
         reader,
         _write_half: write_half,
     })
+}
+
+/// Queries active registered `ALPN_STREAM` services from `hogman daemon` over `ipc.sock`.
+#[cfg(unix)]
+pub async fn list_stream_services_via_daemon_ipc(
+    socket_path: &Path,
+    group_id_hex: Option<String>,
+) -> Result<Vec<StreamServiceListEntry>, DaemonIpcError> {
+    let req = DaemonIpcRequest::StreamList { group_id_hex };
+    let (resp, _reader, _write_half) =
+        send_ipc_request_and_read_response(socket_path, &req).await?;
+    Ok(resp.services.unwrap_or_default())
+}
+
+/// Queries persistent and live daemon-proxied ephemeral `ALPN_STREAM` dials over `ipc.sock`.
+#[cfg(unix)]
+pub async fn list_dials_via_daemon_ipc(
+    socket_path: &Path,
+    group_id_hex: Option<String>,
+) -> Result<Vec<DialListEntry>, DaemonIpcError> {
+    let req = DaemonIpcRequest::ListDials { group_id_hex };
+    let (resp, _reader, _write_half) =
+        send_ipc_request_and_read_response(socket_path, &req).await?;
+    Ok(resp.dials.unwrap_or_default())
+}
+
+/// Requests `hogman daemon` to immediately reconcile `<state_dir>/pens/<gid>/streams.json`.
+#[cfg(unix)]
+pub async fn reload_streams_via_daemon_ipc(
+    socket_path: &Path,
+    group_id_hex: String,
+) -> Result<(), DaemonIpcError> {
+    let req = DaemonIpcRequest::ReloadStreams { group_id_hex };
+    let (_resp, _reader, _write_half) =
+        send_ipc_request_and_read_response(socket_path, &req).await?;
+    Ok(())
+}
+
+/// Requests `hogman daemon` to immediately reconcile `<state_dir>/pens/<gid>/dials.json`.
+#[cfg(unix)]
+pub async fn reload_dials_via_daemon_ipc(
+    socket_path: &Path,
+    group_id_hex: String,
+) -> Result<(), DaemonIpcError> {
+    let req = DaemonIpcRequest::ReloadDials { group_id_hex };
+    let (_resp, _reader, _write_half) =
+        send_ipc_request_and_read_response(socket_path, &req).await?;
+    Ok(())
 }
 
 /// Live raw stdio `ALPN_STREAM` session over `ipc.sock` returned by
@@ -2731,17 +3325,22 @@ impl DaemonStreamStdioSession {
 pub async fn connect_stream_dial_stdio_via_daemon_ipc(
     socket_path: &Path,
     request: &DaemonIpcRequest,
-) -> anyhow::Result<DaemonStreamStdioSession> {
+) -> Result<DaemonStreamStdioSession, DaemonIpcError> {
     let DaemonIpcRequest::StreamDial {
         bind_tcp,
         bind_unix,
         ..
     } = request
     else {
-        bail!("expected DaemonIpcRequest::StreamDial");
+        return Err(DaemonIpcError::LocalIpc(
+            "expected DaemonIpcRequest::StreamDial".to_owned(),
+        ));
     };
     if bind_tcp.is_some() || bind_unix.is_some() {
-        bail!("connect_stream_dial_stdio_via_daemon_ipc requires bind_tcp=None and bind_unix=None");
+        return Err(DaemonIpcError::LocalIpc(
+            "connect_stream_dial_stdio_via_daemon_ipc requires bind_tcp=None and bind_unix=None"
+                .to_owned(),
+        ));
     }
     let (resp, reader, write_half) =
         send_ipc_request_and_read_response(socket_path, request).await?;
@@ -2802,17 +3401,21 @@ impl DaemonStreamBindSession {
 pub async fn connect_stream_dial_bind_via_daemon_ipc(
     socket_path: &Path,
     request: &DaemonIpcRequest,
-) -> anyhow::Result<DaemonStreamBindSession> {
+) -> Result<DaemonStreamBindSession, DaemonIpcError> {
     let DaemonIpcRequest::StreamDial {
         bind_tcp,
         bind_unix,
         ..
     } = request
     else {
-        bail!("expected DaemonIpcRequest::StreamDial");
+        return Err(DaemonIpcError::LocalIpc(
+            "expected DaemonIpcRequest::StreamDial".to_owned(),
+        ));
     };
     if bind_tcp.is_none() && bind_unix.is_none() {
-        bail!("connect_stream_dial_bind_via_daemon_ipc requires bind_tcp or bind_unix");
+        return Err(DaemonIpcError::LocalIpc(
+            "connect_stream_dial_bind_via_daemon_ipc requires bind_tcp or bind_unix".to_owned(),
+        ));
     }
     let (resp, reader, write_half) =
         send_ipc_request_and_read_response(socket_path, request).await?;
@@ -2820,13 +3423,19 @@ pub async fn connect_stream_dial_bind_via_daemon_ipc(
     if let Some(tcp) = resp.local_tcp_addr
         && !tcp.ip().is_loopback()
     {
-        bail!("daemon returned non-loopback TCP stream bind address {tcp}");
+        return Err(DaemonIpcError::LocalIpc(format!(
+            "daemon returned non-loopback TCP stream bind address {tcp}"
+        )));
     }
     if bind_tcp.is_some() && resp.local_tcp_addr.is_none() {
-        bail!("daemon IPC response missing local_tcp_addr for TCP stream forwarder");
+        return Err(DaemonIpcError::LocalIpc(
+            "daemon IPC response missing local_tcp_addr for TCP stream forwarder".to_owned(),
+        ));
     }
     if bind_unix.is_some() && resp.local_unix_path.is_none() {
-        bail!("daemon IPC response missing local_unix_path for Unix stream forwarder");
+        return Err(DaemonIpcError::LocalIpc(
+            "daemon IPC response missing local_unix_path for Unix stream forwarder".to_owned(),
+        ));
     }
 
     Ok(DaemonStreamBindSession {
@@ -2904,16 +3513,18 @@ impl DaemonEventsIpcStream {
 }
 
 /// Connects to `hogman daemon`'s owner-only `ipc.sock` with an `events` subscription request
-/// (used by host-only `hogman inbox --watch --json` without touching `daemon.lock` or
-/// requiring `api.sock`).
+/// partitioned by [`EventsConsumer`] (used by host-only `hogman inbox --watch` and
+/// `hogman events` without touching `daemon.lock` or requiring `api.sock`).
 #[cfg(unix)]
 pub async fn subscribe_events_via_daemon_ipc(
     ipc_socket_path: &Path,
     group_id_hex: Option<String>,
-) -> anyhow::Result<DaemonEventsIpcStream> {
+    consumer: EventsConsumer,
+) -> Result<DaemonEventsIpcStream, DaemonIpcError> {
     let req = DaemonIpcRequest::Events {
         group_id_hex,
         pen_slug: None,
+        consumer,
     };
     let (_resp, reader, write_half) =
         send_ipc_request_and_read_response(ipc_socket_path, &req).await?;
@@ -2965,6 +3576,31 @@ mod tests {
         // StreamDial must reject client-supplied `direct_addrs` (deny_unknown_fields).
         let with_direct = r#"{"op":"stream_dial","group_id_hex":"00","service":"ssh","target_peer_hex":"00","direct_addrs":["127.0.0.1:1234"]}"#;
         assert!(serde_json::from_str::<DaemonIpcRequest>(with_direct).is_err());
+
+        // Events requires explicit `consumer` (`inbox_watch` | `events_cli`) and rejects unknown values.
+        let ev_req = DaemonIpcRequest::Events {
+            group_id_hex: None,
+            pen_slug: None,
+            consumer: EventsConsumer::EventsCli,
+        };
+        let ev_json = serde_json::to_string(&ev_req).unwrap();
+        assert!(ev_json.contains("\"op\":\"events\""));
+        assert!(ev_json.contains("\"consumer\":\"events_cli\""));
+        assert_eq!(
+            serde_json::from_str::<DaemonIpcRequest>(&ev_json).unwrap(),
+            ev_req
+        );
+        assert!(
+            serde_json::from_str::<DaemonIpcRequest>(r#"{"op":"events"}"#).is_err(),
+            "missing consumer must fail closed"
+        );
+        assert!(
+            serde_json::from_str::<DaemonIpcRequest>(
+                r#"{"op":"events","consumer":"unknown_pool"}"#
+            )
+            .is_err(),
+            "unknown consumer must fail closed"
+        );
     }
 
     #[test]
@@ -3019,6 +3655,7 @@ mod tests {
                 DEFAULT_STREAM_MAX_BODY_BYTES,
                 DEFAULT_STREAM_MAX_CONCURRENT,
                 DEFAULT_STREAM_MAX_PER_PEER,
+                false,
             )
             .is_ok()
         );
@@ -3036,6 +3673,7 @@ mod tests {
                 DEFAULT_STREAM_MAX_BODY_BYTES,
                 DEFAULT_STREAM_MAX_CONCURRENT,
                 DEFAULT_STREAM_MAX_PER_PEER,
+                false,
             )
             .is_err()
         );
@@ -3053,6 +3691,7 @@ mod tests {
                 DEFAULT_STREAM_MAX_BODY_BYTES,
                 DEFAULT_STREAM_MAX_CONCURRENT,
                 DEFAULT_STREAM_MAX_PER_PEER,
+                false,
             )
             .is_err()
         );
@@ -3070,6 +3709,7 @@ mod tests {
                 DEFAULT_STREAM_MAX_BODY_BYTES,
                 DEFAULT_STREAM_MAX_CONCURRENT,
                 DEFAULT_STREAM_MAX_PER_PEER,
+                false,
             )
             .is_err()
         );
@@ -3087,6 +3727,7 @@ mod tests {
                 DEFAULT_STREAM_MAX_BODY_BYTES,
                 DEFAULT_STREAM_MAX_CONCURRENT,
                 DEFAULT_STREAM_MAX_PER_PEER,
+                false,
             )
             .is_err()
         );
@@ -3105,6 +3746,7 @@ mod tests {
                 DEFAULT_STREAM_MAX_BODY_BYTES,
                 DEFAULT_STREAM_MAX_CONCURRENT,
                 DEFAULT_STREAM_MAX_PER_PEER,
+                false,
             )
             .is_err()
         );
@@ -3122,6 +3764,7 @@ mod tests {
                 DEFAULT_STREAM_MAX_BODY_BYTES,
                 DEFAULT_STREAM_MAX_CONCURRENT,
                 DEFAULT_STREAM_MAX_PER_PEER,
+                false,
             )
             .is_err()
         );
@@ -3139,6 +3782,7 @@ mod tests {
                 1024,
                 16,
                 8,
+                true,
             )
             .is_ok()
         );
@@ -3157,6 +3801,7 @@ mod tests {
                 0,
                 32,
                 8,
+                false,
             )
             .is_err()
         );
@@ -3174,6 +3819,7 @@ mod tests {
                 MAX_STREAM_MAX_BODY_BYTES + 1,
                 32,
                 8,
+                false,
             )
             .is_err()
         );
@@ -3191,6 +3837,7 @@ mod tests {
                 1024,
                 4,
                 8,
+                false,
             )
             .is_err()
         );
@@ -3208,6 +3855,7 @@ mod tests {
                 1024,
                 MAX_STREAM_MAX_CONCURRENT + 1,
                 8,
+                false,
             )
             .is_err()
         );
@@ -3225,6 +3873,7 @@ mod tests {
                 1024,
                 128,
                 MAX_STREAM_MAX_PER_PEER + 1,
+                false,
             )
             .is_err()
         );
@@ -3395,6 +4044,109 @@ mod tests {
             "RAII ForbiddenPortsGuard::drop must clear forbidden port even across panic unwind"
         );
 
+        daemon.shutdown().await;
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn events_ipc_permit_pools_are_partitioned_between_events_cli_and_inbox_watch() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use super::super::{DaemonConfig, DaemonRuntime};
+
+        let mut rnd = [0u8; 8];
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
+            .unwrap();
+        let state_dir = std::env::temp_dir().join(format!("hm-ipc-ev-part-{}", hex::encode(rnd)));
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let ipc_sock = default_ipc_socket_path(&state_dir);
+        let mut cfg = DaemonConfig::new(state_dir.clone());
+        cfg.ipc_socket_path = Some(ipc_sock.clone());
+        let daemon = DaemonRuntime::start(cfg).await.expect("start daemon");
+
+        // 1. Fill all 16 `EventsCli` permits -> 17th `EventsCli` is rejected.
+        let mut cli_subs = Vec::with_capacity(MAX_CONCURRENT_EVENTS_CLI_STREAMS);
+        for _ in 0..MAX_CONCURRENT_EVENTS_CLI_STREAMS {
+            cli_subs.push(
+                subscribe_events_via_daemon_ipc(&ipc_sock, None, EventsConsumer::EventsCli)
+                    .await
+                    .expect("acquire events_cli permit"),
+            );
+        }
+        let err_17th_cli =
+            subscribe_events_via_daemon_ipc(&ipc_sock, None, EventsConsumer::EventsCli)
+                .await
+                .expect_err("17th EventsCli subscriber must be rejected");
+        assert!(
+            matches!(err_17th_cli, DaemonIpcError::DaemonRejected(ref m) if m.contains("events CLI")),
+            "expected DaemonRejected for events CLI saturation, got: {err_17th_cli:?}"
+        );
+
+        // While all 16 `EventsCli` slots are saturated, `InboxWatch` STILL connects and receives
+        // live events immediately!
+        let mut watch_sub =
+            subscribe_events_via_daemon_ipc(&ipc_sock, None, EventsConsumer::InboxWatch)
+                .await
+                .expect("InboxWatch must not be starved by saturated EventsCli pool");
+        let ev1 = DaemonEvent::ShoutReceived {
+            pen: "demo".to_owned(),
+            group_id: "11".repeat(32),
+            msg_id: "aa".repeat(16),
+            sender_peer_id: "bb".repeat(32),
+            received_at_unix: 1_750_000_000,
+        };
+        daemon.event_bus().publish(ev1.clone());
+        let got1 = tokio::time::timeout(Duration::from_secs(2), watch_sub.next_event())
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("InboxWatch must receive live event");
+        assert_eq!(got1, ev1);
+
+        // 2. Release `EventsCli` permits, fill all 16 `InboxWatch` permits -> 17th `InboxWatch`
+        //    is rejected while `EventsCli` STILL connects and receives events immediately!
+        drop(cli_subs);
+        let mut watch_subs = Vec::with_capacity(MAX_CONCURRENT_INBOX_WATCH_STREAMS);
+        watch_subs.push(watch_sub);
+        for _ in 1..MAX_CONCURRENT_INBOX_WATCH_STREAMS {
+            watch_subs.push(
+                subscribe_events_via_daemon_ipc(&ipc_sock, None, EventsConsumer::InboxWatch)
+                    .await
+                    .expect("acquire inbox_watch permit"),
+            );
+        }
+        let err_17th_watch =
+            subscribe_events_via_daemon_ipc(&ipc_sock, None, EventsConsumer::InboxWatch)
+                .await
+                .expect_err("17th InboxWatch subscriber must be rejected");
+        assert!(
+            matches!(err_17th_watch, DaemonIpcError::DaemonRejected(ref m) if m.contains("inbox --watch")),
+            "expected DaemonRejected for inbox --watch saturation, got: {err_17th_watch:?}"
+        );
+
+        let mut cli_sub =
+            subscribe_events_via_daemon_ipc(&ipc_sock, None, EventsConsumer::EventsCli)
+                .await
+                .expect("EventsCli must not be starved by saturated InboxWatch pool");
+        let ev2 = DaemonEvent::ShareUpdated {
+            pen: "demo".to_owned(),
+            group_id: "11".repeat(32),
+            share_slug: "app".to_owned(),
+            fqdn: "app--demo.p.hogpen.network".to_owned(),
+        };
+        daemon.event_bus().publish(ev2.clone());
+        let got2 = tokio::time::timeout(Duration::from_secs(2), cli_sub.next_event())
+            .await
+            .unwrap()
+            .unwrap()
+            .expect("EventsCli must receive live event");
+        assert_eq!(got2, ev2);
+
+        drop(watch_subs);
+        drop(cli_sub);
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&state_dir);
     }

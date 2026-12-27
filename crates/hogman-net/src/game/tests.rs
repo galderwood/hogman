@@ -181,6 +181,46 @@ fn watch_direct_only_multi_interface_ip_prune_guard() {
     // A-L3 fail-closed allowlist: ONLY direct IP paths are allowed on PathEvent::Selected!
     assert!(!should_close_on_selected_path(true));
     assert!(should_close_on_selected_path(false));
+
+    // Multi-IP handoff classification (iroh `record_abandoned` clears `selected = None`
+    // immediately before `select_path` selects the remaining open direct IP path).
+    // Handoff grace is ONLY allowed when ZERO non-IP/relay paths are open on the connection
+    // (not even `PathStatus::Backup`), so `noq` can never schedule app bytes onto a relay.
+    use super::direct::{IpPathClosedAction, classify_ip_path_closed};
+    // Another direct IP path already selected -> ignore (even if a backup relay path exists).
+    assert_eq!(
+        classify_ip_path_closed(true, true, false, true),
+        IpPathClosedAction::Ignore
+    );
+    assert_eq!(
+        classify_ip_path_closed(true, true, true, true),
+        IpPathClosedAction::Ignore
+    );
+    // Non-IP path closed -> ignore.
+    assert_eq!(
+        classify_ip_path_closed(false, false, false, false),
+        IpPathClosedAction::Ignore
+    );
+    // Selected IP path closed while another direct IP path is open & ZERO non-IP paths exist -> await handoff.
+    assert_eq!(
+        classify_ip_path_closed(true, false, false, true),
+        IpPathClosedAction::AwaitDirectHandoff
+    );
+    // Selected IP path closed with NO other open direct IP path -> close immediately (0 delay).
+    assert_eq!(
+        classify_ip_path_closed(true, false, false, false),
+        IpPathClosedAction::CloseImmediately
+    );
+    // Selected IP path closed while ANY non-IP/relay path is open (including `PathStatus::Backup`,
+    // even when unselected and another IP path is open) -> close immediately (0 delay, zero relay bytes).
+    assert_eq!(
+        classify_ip_path_closed(true, false, true, true),
+        IpPathClosedAction::CloseImmediately
+    );
+    assert_eq!(
+        classify_ip_path_closed(true, false, true, false),
+        IpPathClosedAction::CloseImmediately
+    );
 }
 
 #[tokio::test]

@@ -59,6 +59,15 @@ pub enum DaemonEvent {
         share_slug: String,
         fqdn: String,
     },
+    /// Metadata-only `ALPN_STREAM` service discovery transition (`HostShareKind::Stream = 4`, `RT-4`).
+    StreamShareUpdated {
+        pen: String,
+        group_id: String,
+        slug: String,
+        host_peer_id: String,
+        /// `"added" | "updated" | "removed"`
+        action: String,
+    },
     MessageReceived {
         pen: String,
         group_id: String,
@@ -82,6 +91,24 @@ pub enum DaemonEvent {
         group_id: String,
         reason: String,
     },
+    /// Host-only persistent `ALPN_STREAM` dial lifecycle state transition (`RT-1`).
+    ///
+    /// Strictly excluded from opt-in container `api.sock` `/v1/events` (`is_api_visible() == false`)
+    /// to preserve `#5608` tunnel isolation, and carries ONLY fixed reason tokens (zero local
+    /// bind paths, ports, headers, or raw OS error strings).
+    DialStateChanged {
+        pen: String,
+        group_id: String,
+        name: String,
+        service: String,
+        peer_id: String,
+        /// `"idle" | "connected" | "reconnecting" | "denied" | "bind_error" | "stopped"`
+        state: String,
+        /// Optional fixed reason token: `"remote_closed" | "direct_loss" | "stream_denied" |
+        /// "peer_revoked" | "peer_not_host" | "pen_revoked" | "bind_error" | "removed"`
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
 }
 
 impl DaemonEvent {
@@ -92,9 +119,11 @@ impl DaemonEvent {
             | Self::MemberRevoked { pen, .. }
             | Self::DirectoryUpdated { pen, .. }
             | Self::ShareUpdated { pen, .. }
+            | Self::StreamShareUpdated { pen, .. }
             | Self::MessageReceived { pen, .. }
             | Self::ShoutReceived { pen, .. }
-            | Self::PenRevoked { pen, .. } => pen,
+            | Self::PenRevoked { pen, .. }
+            | Self::DialStateChanged { pen, .. } => pen,
         }
     }
 
@@ -105,9 +134,11 @@ impl DaemonEvent {
             | Self::MemberRevoked { group_id, .. }
             | Self::DirectoryUpdated { group_id, .. }
             | Self::ShareUpdated { group_id, .. }
+            | Self::StreamShareUpdated { group_id, .. }
             | Self::MessageReceived { group_id, .. }
             | Self::ShoutReceived { group_id, .. }
-            | Self::PenRevoked { group_id, .. } => group_id,
+            | Self::PenRevoked { group_id, .. }
+            | Self::DialStateChanged { group_id, .. } => group_id,
         }
     }
 
@@ -118,15 +149,36 @@ impl DaemonEvent {
             Self::MemberRevoked { .. } => "member_revoked",
             Self::DirectoryUpdated { .. } => "directory_updated",
             Self::ShareUpdated { .. } => "share_updated",
+            Self::StreamShareUpdated { .. } => "stream_share_updated",
             Self::MessageReceived { .. } => "message_received",
             Self::ShoutReceived { .. } => "shout_received",
             Self::PenRevoked { .. } => "pen_revoked",
+            Self::DialStateChanged { .. } => "dial_state_changed",
         }
     }
 
     /// Returns `true` iff this event is [`DaemonEvent::PenRevoked`].
     pub const fn is_pen_revoked(&self) -> bool {
         matches!(self, Self::PenRevoked { .. })
+    }
+
+    /// Returns `true` iff this event is safe to emit over opt-in `api.sock` `/v1/events`.
+    ///
+    /// Uses an exhaustive `match` so any future host-only daemon event must make an explicit
+    /// `api.sock` visibility decision. [`DaemonEvent::DialStateChanged`] returns `false` to
+    /// prevent leaking host tunnel topology into container `api.sock` (`#5608`, `RT-1`).
+    pub const fn is_api_visible(&self) -> bool {
+        match self {
+            Self::MemberJoined { .. }
+            | Self::MemberRevoked { .. }
+            | Self::DirectoryUpdated { .. }
+            | Self::ShareUpdated { .. }
+            | Self::StreamShareUpdated { .. }
+            | Self::MessageReceived { .. }
+            | Self::ShoutReceived { .. }
+            | Self::PenRevoked { .. } => true,
+            Self::DialStateChanged { .. } => false,
+        }
     }
 }
 
@@ -174,6 +226,8 @@ pub(super) struct PenEventSnapshot {
     pub members: BTreeMap<Ed25519PublicKey, (String, String)>,
     /// Share slug -> `(fqdn, host_pubkey, kind)`.
     pub shares: BTreeMap<String, (String, Ed25519PublicKey, HostShareKind)>,
+    /// Advertised `ALPN_STREAM` service `(host_pubkey, slug)` -> `(http_identity, allow_relay)`.
+    pub stream_services: BTreeMap<(Ed25519PublicKey, String), (bool, bool)>,
 }
 
 impl PenEventSnapshot {
@@ -207,6 +261,16 @@ impl PenEventSnapshot {
             shares.insert(s.share_slug.clone(), (s.fqdn.clone(), s.host_pubkey, s.kind));
         }
 
+        let mut stream_services = BTreeMap::new();
+        if let Some(st) = authority {
+            for svc in crate::ops::resolve_effective_stream_services(st, rec) {
+                stream_services.insert(
+                    (svc.host_peer_id, svc.slug),
+                    (svc.http_identity, svc.allow_relay),
+                );
+            }
+        }
+
         Self {
             pen_slug: rec.pen_slug.clone(),
             group_id_hex: rec.group_id.to_hex(),
@@ -215,6 +279,7 @@ impl PenEventSnapshot {
             dir_seq,
             members,
             shares,
+            stream_services,
         }
     }
 }
@@ -285,6 +350,41 @@ pub(super) fn diff_pen_event_snapshots(
         }
     }
 
+    for (key, next_hints) in &next.stream_services {
+        match prev.stream_services.get(key) {
+            None => {
+                out.push(DaemonEvent::StreamShareUpdated {
+                    pen: pen.clone(),
+                    group_id: gid.clone(),
+                    slug: key.1.clone(),
+                    host_peer_id: key.0.to_hex(),
+                    action: "added".to_owned(),
+                });
+            }
+            Some(prev_hints) if prev_hints != next_hints => {
+                out.push(DaemonEvent::StreamShareUpdated {
+                    pen: pen.clone(),
+                    group_id: gid.clone(),
+                    slug: key.1.clone(),
+                    host_peer_id: key.0.to_hex(),
+                    action: "updated".to_owned(),
+                });
+            }
+            Some(_) => {}
+        }
+    }
+    for key in prev.stream_services.keys() {
+        if !next.stream_services.contains_key(key) {
+            out.push(DaemonEvent::StreamShareUpdated {
+                pen: pen.clone(),
+                group_id: gid.clone(),
+                slug: key.1.clone(),
+                host_peer_id: key.0.to_hex(),
+                action: "removed".to_owned(),
+            });
+        }
+    }
+
     out
 }
 
@@ -339,6 +439,7 @@ mod tests {
         assert_eq!(val["type"], "directory_updated");
         assert_eq!(val["directory_etag"], "2:3:7");
         assert_eq!(ev.event_type(), "directory_updated");
+        assert!(ev.is_api_visible());
 
         let msg_ev = DaemonEvent::MessageReceived {
             pen: "dev-lab".to_owned(),
@@ -354,6 +455,25 @@ mod tests {
         assert!(msg_val.get("app").is_none());
         assert!(msg_val.get("body").is_none());
         assert!(msg_val.get("body_b64").is_none());
+
+        let dial_ev = DaemonEvent::DialStateChanged {
+            pen: "dev-lab".to_owned(),
+            group_id: "11".repeat(32),
+            name: "tickets".to_owned(),
+            service: "tickets".to_owned(),
+            peer_id: "44".repeat(32),
+            state: "denied".to_owned(),
+            reason: Some("peer_revoked".to_owned()),
+        };
+        let dial_val = serde_json::to_value(&dial_ev).unwrap();
+        assert_eq!(dial_val["type"], "dial_state_changed");
+        assert_eq!(dial_val["state"], "denied");
+        assert_eq!(dial_val["reason"], "peer_revoked");
+        assert_eq!(dial_ev.event_type(), "dial_state_changed");
+        assert!(
+            !dial_ev.is_api_visible(),
+            "DialStateChanged MUST NEVER be visible on api.sock (#5608)"
+        );
     }
 
     #[test]
@@ -377,6 +497,10 @@ mod tests {
                     HostShareKind::Web,
                 ),
             )]),
+            stream_services: BTreeMap::from([
+                ((pk_a, "old-svc".to_owned()), (false, false)),
+                ((pk_a, "chg-svc".to_owned()), (false, false)),
+            ]),
         };
         let next = PenEventSnapshot {
             pen_slug: "dev-lab".to_owned(),
@@ -393,6 +517,10 @@ mod tests {
                     HostShareKind::Web,
                 ),
             )]),
+            stream_services: BTreeMap::from([
+                ((pk_a, "chg-svc".to_owned()), (true, false)),
+                ((pk_b, "new-svc".to_owned()), (false, true)),
+            ]),
         };
 
         let events = diff_pen_event_snapshots(&prev, &next);
@@ -422,6 +550,21 @@ mod tests {
         assert!(events.iter().any(|e| matches!(
             e,
             DaemonEvent::ShareUpdated { share_slug, .. } if share_slug == "old"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            DaemonEvent::StreamShareUpdated { slug, host_peer_id, action, .. }
+                if slug == "new-svc" && host_peer_id == &pk_b.to_hex() && action == "added"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            DaemonEvent::StreamShareUpdated { slug, host_peer_id, action, .. }
+                if slug == "chg-svc" && host_peer_id == &pk_a.to_hex() && action == "updated"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            DaemonEvent::StreamShareUpdated { slug, host_peer_id, action, .. }
+                if slug == "old-svc" && host_peer_id == &pk_a.to_hex() && action == "removed"
         )));
     }
 }

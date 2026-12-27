@@ -61,7 +61,7 @@ pub fn apply_pen_sync_result(
         }
         FetchedPenSync::Revoked { state } => {
             latest_rec.verify_authority_state(&state)?;
-            let (persisted, ()) = store.mutate_pen_with_locked_post_commit(
+            let (persisted, ()) = store.commit_pen_then_run_locked(
                 &group_id,
                 Some(&state),
                 |q_rec| {
@@ -75,14 +75,16 @@ pub fn apply_pen_sync_result(
                     Ok(())
                 },
                 |q_rec, root_dir| {
-                    reconcile_staged_pending_owner_keys(keychain, group_id, &state)
-                        .map_err(|e| crate::CliError::Config(e.to_string()))?;
-                    keychain.delete_secret(&KeychainSlot::pen_gmk(group_id))?;
+                    let delete_res = keychain.delete_secret(&KeychainSlot::pen_gmk(group_id));
+                    let pending_res = reconcile_staged_pending_owner_keys(keychain, group_id, &state)
+                        .map_err(|e| crate::CliError::Config(e.to_string()));
                     crate::config::HogmanConfig::clear_default_pen_if_matches_locked(
                         root_dir,
                         &q_rec.pen_slug,
                         prepared.allow_insecure_http,
                     );
+                    delete_res?;
+                    pending_res?;
                     Ok(())
                 },
             )?;
@@ -113,7 +115,7 @@ pub fn apply_pen_sync_result(
         }
         FetchedPenSync::Frozen { state } => {
             latest_rec.verify_authority_state(&state)?;
-            let (persisted, ()) = store.mutate_pen_with_locked_post_commit(
+            let (persisted, ()) = store.commit_pen_then_run_locked(
                 &group_id,
                 Some(&state),
                 |frozen_rec| {
@@ -125,9 +127,11 @@ pub fn apply_pen_sync_result(
                     Ok(())
                 },
                 |_, _| {
-                    reconcile_staged_pending_owner_keys(keychain, group_id, &state)
-                        .map_err(|e| crate::CliError::Config(e.to_string()))?;
-                    keychain.delete_secret(&KeychainSlot::pen_gmk(group_id))?;
+                    let delete_res = keychain.delete_secret(&KeychainSlot::pen_gmk(group_id));
+                    let pending_res = reconcile_staged_pending_owner_keys(keychain, group_id, &state)
+                        .map_err(|e| crate::CliError::Config(e.to_string()));
+                    delete_res?;
+                    pending_res?;
                     Ok(())
                 },
             )?;
@@ -169,7 +173,7 @@ pub fn apply_pen_sync_result(
                     .and_then(|t| t.checked_add(hogman_dag::PEN_DELETE_GRACE_SECS))
                     .and_then(|t| i64::try_from(t).ok())
             });
-            let (persisted, ()) = store.mutate_pen_with_locked_post_commit(
+            let (persisted, ()) = store.commit_pen_then_run_locked(
                 &group_id,
                 Some(&state),
                 |pd_rec| {
@@ -196,14 +200,16 @@ pub fn apply_pen_sync_result(
                     Ok(())
                 },
                 |pd_rec, root_dir| {
-                    reconcile_staged_pending_owner_keys(keychain, group_id, &state)
-                        .map_err(|e| crate::CliError::Config(e.to_string()))?;
-                    keychain.delete_secret(&KeychainSlot::pen_gmk(group_id))?;
+                    let delete_res = keychain.delete_secret(&KeychainSlot::pen_gmk(group_id));
+                    let pending_res = reconcile_staged_pending_owner_keys(keychain, group_id, &state)
+                        .map_err(|e| crate::CliError::Config(e.to_string()));
                     crate::config::HogmanConfig::clear_default_pen_if_matches_locked(
                         root_dir,
                         &pd_rec.pen_slug,
                         prepared.allow_insecure_http,
                     );
+                    delete_res?;
+                    pending_res?;
                     Ok(())
                 },
             )?;

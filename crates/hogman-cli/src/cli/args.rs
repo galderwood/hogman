@@ -90,6 +90,13 @@ pub enum Commands {
         pen: Option<String>,
     },
 
+    /// Stream live daemon metadata events (directory, membership, shares, PO Box) without enabling api.sock.
+    Events {
+        /// Filter events to a specific pen slug or 64-hex `GroupId` (omit to stream all pens).
+        #[arg(long)]
+        pen: Option<String>,
+    },
+
     /// Print the local loopback HTTP CONNECT proxy URL (`http://127.0.0.1:<port>`) for a running pen.
     ProxyUrl {
         /// Pen slug or 64-hex `GroupID` (defaults to sole active pen or `config.json` `default_pen`).
@@ -326,27 +333,73 @@ pub enum Commands {
         action: GameCommand,
     },
 
-    /// Expose a local loopback TCP port or Unix socket over direct-first `ALPN_STREAM`.
+    /// Expose a local loopback TCP port or Unix socket over direct-first `ALPN_STREAM`
+    /// (requires `is_host=true` on this device; only the pen owner can enable hosting with
+    /// `hogman server enable`).
     Listen {
         /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
         #[arg(long)]
         pen: Option<String>,
 
-        /// Service slug (`3..=32` lowercase ASCII `[a-z0-9-]`, no leading/trailing `-`).
-        service: String,
+        /// List persistent and active ephemeral `ALPN_STREAM` listeners.
+        #[arg(
+            long,
+            conflicts_with_all = [
+                "persist",
+                "remove",
+                "service",
+                "target",
+                "allow_peers",
+                "allow_sensitive_port",
+                "allow_relay",
+                "http_identity",
+                "allow_loopback_identity_headers",
+                "log_requests",
+            ]
+        )]
+        list: bool,
+
+        /// Persist this listener in `<state_dir>/pens/<gid>/streams.json` (idempotent upsert
+        /// managed by `hogman daemon` across restarts).
+        #[arg(long, conflicts_with_all = ["list", "remove"])]
+        persist: bool,
+
+        /// Remove a persistent listener by service slug from `<state_dir>/pens/<gid>/streams.json`.
+        #[arg(
+            long,
+            value_name = "SERVICE",
+            conflicts_with_all = [
+                "list",
+                "persist",
+                "service",
+                "target",
+                "allow_peers",
+                "allow_sensitive_port",
+                "allow_relay",
+                "http_identity",
+                "allow_loopback_identity_headers",
+                "log_requests",
+            ]
+        )]
+        remove: Option<String>,
+
+        /// Service slug (`3..=32` chars for ephemeral, strict `3..=20` share slug for `--persist`).
+        #[arg(required_unless_present_any = ["list", "remove"])]
+        service: Option<String>,
 
         /// Local target to expose (`127.0.0.1:<port>`, `[::1]:<port>`, or `/path/to.sock`).
-        target: String,
+        #[arg(required_unless_present_any = ["list", "remove"])]
+        target: Option<String>,
 
         /// Allowed remote peer(s): 64-hex `peer_id` or `@handle/device` (required, repeatable).
-        #[arg(long = "allow-peer", required = true, value_name = "PEER")]
+        #[arg(long = "allow-peer", required_unless_present_any = ["list", "remove"], value_name = "PEER")]
         allow_peers: Vec<String>,
 
         /// Explicitly allow exposing a privileged or D-92 sensitive port (e.g. 22, 5432, 6379).
         #[arg(long)]
         allow_sensitive_port: bool,
 
-        /// Explicitly permit fallback through `hogman-relay` (default: direct P2P only).
+        /// Explicitly permit relay fallback through `hogman-relay` (default: direct P2P only; dual-sided opt-in: both listener and dialer must pass `--allow-relay`).
         #[arg(long)]
         allow_relay: bool,
 
@@ -388,20 +441,78 @@ pub enum Commands {
             value_parser = parse_stream_max_concurrent_streams
         )]
         max_concurrent_streams: usize,
+
+        /// Log accepted streams, HTTP status codes (in `--http-identity` mode), and allowlist
+        /// denials to stderr/tracing (logs only 12-hex peer prefix, service name, and outcome/status;
+        /// never request headers, query strings, or bodies).
+        #[arg(long)]
+        log_requests: bool,
     },
 
-    /// Dial a remote peer's `ALPN_STREAM` service (stdio pipe or hardened local forwarder).
+    /// Dial a remote peer's `ALPN_STREAM` service (remote listener must have hosting enabled
+    /// with `is_host=true`; stdio pipe, ephemeral local forwarder, or daemon-managed `--persist`).
     Dial {
         /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
         #[arg(long)]
         pen: Option<String>,
 
-        /// Remote service slug (`3..=32` lowercase ASCII `[a-z0-9-]`).
-        service: String,
+        /// List persistent and active daemon-proxied ephemeral `ALPN_STREAM` dials.
+        #[arg(
+            long,
+            conflicts_with_all = [
+                "persist",
+                "remove",
+                "service",
+                "peer",
+                "bind",
+                "name",
+                "http",
+                "allow_relay",
+            ]
+        )]
+        list: bool,
 
-        /// Remote host peer: 64-hex `peer_id` or `@handle/device`.
+        /// Persist this dial in `<state_dir>/pens/<gid>/dials.json` (idempotent upsert managed
+        /// lazily on-demand by `hogman daemon`; requires fixed `--bind`).
+        #[arg(long, requires = "bind", conflicts_with_all = ["list", "remove"])]
+        persist: bool,
+
+        /// Remove a persistent dial by its unique `name` from `<state_dir>/pens/<gid>/dials.json`.
+        #[arg(
+            long,
+            value_name = "NAME",
+            conflicts_with_all = [
+                "list",
+                "persist",
+                "service",
+                "peer",
+                "bind",
+                "name",
+                "http",
+                "allow_relay",
+            ]
+        )]
+        remove: Option<String>,
+
+        /// Unique per-pen alias for a `--persist` dial (defaults to `<SERVICE>` when omitted).
+        #[arg(
+            long,
+            value_name = "ALIAS",
+            requires = "persist",
+            conflicts_with_all = ["list", "remove"]
+        )]
+        name: Option<String>,
+
+        /// Remote service slug (`3..=32` lowercase ASCII `[a-z0-9-]`).
+        #[arg(required_unless_present_any = ["list", "remove"])]
+        service: Option<String>,
+
+        /// Remote host peer (`is_host=true`): 64-hex `peer_id` or `@handle/device`.
+        /// Optional when exactly one active non-self host advertises `<SERVICE>` in
+        /// `SignedHostShares` (fails closed on 0 or >= 2 matches; production/automated dials
+        /// should pass `--peer` explicitly).
         #[arg(long, value_name = "PEER")]
-        peer: String,
+        peer: Option<String>,
 
         /// Bind a hardened local forwarder (`127.0.0.1:0`, `127.0.0.1:<port>`, `[::1]:<port>`, or `/path/to.sock`) instead of bridging stdio.
         #[arg(long, value_name = "ADDR_OR_SOCK")]
@@ -411,8 +522,8 @@ pub enum Commands {
         #[arg(long)]
         http: bool,
 
-        /// Explicitly permit connecting through `hogman-relay` (default: direct P2P only).
-        #[arg(long, hide = true)]
+        /// Explicitly permit relay fallback through `hogman-relay` (default: direct P2P only; dual-sided opt-in: both listener and dialer must pass `--allow-relay`).
+        #[arg(long)]
         allow_relay: bool,
     },
 
@@ -655,8 +766,8 @@ pub struct MsgArgs {
     #[arg(long, requires = "peer", conflicts_with = "secret_file")]
     pub app: Option<String>,
 
-    /// MIME type for `--app` payloads (defaults to `application/json`).
-    #[arg(long, hide = true, requires = "app")]
+    /// MIME `<type>/<subtype>` for `--app` `AgentResult` payloads (default: `application/json`, e.g. `text/plain` or `application/octet-stream`).
+    #[arg(long, requires = "app")]
     pub content_type: Option<String>,
 
     /// Read payload bytes from stdin (mutually exclusive with `--file` and inline payload).
@@ -810,23 +921,23 @@ pub struct InboxArgs {
     #[arg(long)]
     pub pen: Option<String>,
 
-    /// Stream incoming messages as compact single-line NDJSON (with `--json`) via `hogman daemon`.
-    #[arg(long, conflicts_with_all = ["shouts", "reset_clock_guard"])]
+    /// Stream incoming messages (or `#pen` shouts with `--shouts`) as compact single-line NDJSON (with `--json`) via `hogman daemon`.
+    #[arg(long, conflicts_with = "reset_clock_guard")]
     pub watch: bool,
 
-    /// Read non-interactive `#pen` shout history (with `--json`, matches `GET /v1/pens/{pen}/shouts`).
-    #[arg(long, conflicts_with_all = ["watch", "app", "from_start", "standalone", "reset_clock_guard"])]
+    /// Read non-interactive `#pen` shout history, or filter `--watch` strictly to `#pen` shouts (with `--json`, matches `GET /v1/pens/{pen}/shouts`).
+    #[arg(long, conflicts_with_all = ["app", "reset_clock_guard"])]
     pub shouts: bool,
 
     /// Filter `--watch` output strictly to `AgentResult` messages matching this app namespace.
     #[arg(long, requires = "watch")]
     pub app: Option<String>,
 
-    /// Replay existing local messages before streaming new arrivals (`--watch` only).
+    /// Replay existing local messages (or shouts with `--shouts`) before streaming new arrivals (`--watch` only).
     #[arg(long, requires = "watch", conflicts_with = "since")]
     pub from_start: bool,
 
-    /// Resume after a previously seen message cursor (`<msg_id>`, `<sender>:<msg_id>`, `<ts>:<sender>:<msg_id>`, or shout seq).
+    /// Resume after a previously seen cursor (works with both `--watch` and `--shouts`: `<msg_id>`, `<sender>:<msg_id>`, `<ts>:<sender>:<msg_id>`, or shout seq for `--shouts`; pass `--from-start` with `--watch` to replay from the beginning).
     #[arg(long, conflicts_with = "from_start")]
     pub since: Option<String>,
 
@@ -862,8 +973,8 @@ pub enum InboxCommand {
 
     /// Read a stored local `AgentResult` payload by sender and message ID without deleting it.
     ReadResult {
-        /// 64-hex `peer_id` of the sender (sender-scoped to avoid cross-sender `msg_id` collisions).
-        #[arg(long, value_name = "PEER_ID_HEX")]
+        /// Sender device: 64-hex `peer_id` or `@handle/device` (sender-scoped to avoid cross-sender `msg_id` collisions).
+        #[arg(long, value_name = "PEER")]
         sender: String,
 
         /// 32-hex `msg_id` of the local `AgentResult` blob to read.
@@ -876,8 +987,8 @@ pub enum InboxCommand {
 
     /// Zero-wipe and delete a consumed local `AgentResult` blob and tombstone `replay.json`.
     Delete {
-        /// 64-hex `peer_id` of the sender (sender-scoped to avoid cross-sender `msg_id` collisions).
-        #[arg(long, value_name = "PEER_ID_HEX")]
+        /// Sender device: 64-hex `peer_id` or `@handle/device` (sender-scoped to avoid cross-sender `msg_id` collisions).
+        #[arg(long, value_name = "PEER")]
         sender: String,
 
         /// 32-hex `msg_id` of the local `AgentResult` blob to delete.
@@ -1224,41 +1335,65 @@ pub enum ShareCommand {
     },
 }
 
+#[derive(Debug, Args)]
+pub struct HostdInitConfigArgs {
+    /// Pen slug or 64-hex `GroupID` (defaults to sole active pen or `config.json` `default_pen`).
+    #[arg(long)]
+    pub pen: Option<String>,
+    /// Output path for the `0600` `hostd.json` config file (defaults to `<state_dir>/hostd.json`).
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+    /// Output path for the `0600` `hostd.key` Ed25519 seed file (never printed to stdout; defaults to `<state_dir>/hostd.key`).
+    #[arg(long)]
+    pub key_out: Option<PathBuf>,
+    /// Optional `ns1` (`challenge-dns`) HTTPS base URL for ACME DNS-01 issuance (defaults to `https://acme.hogman.network` for HTTPS registries unless `--no-acme` is set).
+    #[arg(long)]
+    pub acme_ns1: Option<Url>,
+    /// Disable automatic ACME DNS-01 configuration when `--acme-ns1` is omitted.
+    #[arg(long, conflicts_with_all = ["acme_ns1", "acme_dir", "acme_contact"])]
+    pub no_acme: bool,
+    /// Optional ACME CA directory URL (e.g. Let's Encrypt staging or Pebble).
+    #[arg(long)]
+    pub acme_dir: Option<Url>,
+    /// Optional persistent directory for ACME single-SAN certificate storage.
+    #[arg(long)]
+    pub acme_storage_dir: Option<PathBuf>,
+    /// Optional ACME contact URI (`mailto:...`).
+    #[arg(long)]
+    pub acme_contact: Option<String>,
+    /// Optional explicit socket bind address(es) (`<ip>:<port>`) for `iroh::Endpoint`.
+    #[arg(long = "bind-addr")]
+    pub bind_addrs: Vec<SocketAddr>,
+    /// Write config even if this device is not yet verified as an active host in the synced Layer-0 log.
+    #[arg(long)]
+    pub force: bool,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum HostdCommand {
     /// Generate a ready-to-run `0600` `hostd.key` and `hostd.json` for this enrolled host device.
     #[command(hide = true)]
-    InitConfig {
-        /// Pen slug or 64-hex `GroupID` (defaults to sole active pen or `config.json` `default_pen`).
+    InitConfig(Box<HostdInitConfigArgs>),
+
+    /// Publish all effective shares from a `hostd.json` (and optional `shares_file`) as a
+    /// host-signed, GMK-encrypted `SignedHostShares` blob without modifying `hostd` config files.
+    #[command(hide = true)]
+    PublishShares {
+        /// Path to local-only JSON hostd configuration file (must be 0600/0400 owned by current user).
+        #[arg(long, env = "HOGMAN_HOSTD_CONFIG")]
+        config: PathBuf,
+        /// Optional pen slug or 64-hex `GroupID` cross-checked against `hostd.json`'s `group_id`.
         #[arg(long)]
         pen: Option<String>,
-        /// Output path for the `0600` `hostd.json` config file (defaults to `<state_dir>/hostd.json`).
+        /// Optional path to a 0400/0600 owner-only host secret key file override.
+        #[arg(long, env = "HOGMAN_HOSTD_KEY_FILE")]
+        key_file: Option<PathBuf>,
+        /// Optional path to a 0600/0400 local shares JSON file override.
+        #[arg(long, env = "HOGMAN_HOSTD_SHARES_FILE")]
+        shares_file: Option<PathBuf>,
+        /// Validate, sign, and update local state pins without uploading `SignedHostShares` to `hogman-registry`.
         #[arg(long)]
-        out: Option<PathBuf>,
-        /// Output path for the `0600` `hostd.key` Ed25519 seed file (never printed to stdout; defaults to `<state_dir>/hostd.key`).
-        #[arg(long)]
-        key_out: Option<PathBuf>,
-        /// Optional `ns1` (`challenge-dns`) HTTPS base URL for ACME DNS-01 issuance (defaults to `https://acme.hogman.network` for HTTPS registries unless `--no-acme` is set).
-        #[arg(long)]
-        acme_ns1: Option<Url>,
-        /// Disable automatic ACME DNS-01 configuration when `--acme-ns1` is omitted.
-        #[arg(long, conflicts_with_all = ["acme_ns1", "acme_dir", "acme_contact"])]
-        no_acme: bool,
-        /// Optional ACME CA directory URL (e.g. Let's Encrypt staging or Pebble).
-        #[arg(long)]
-        acme_dir: Option<Url>,
-        /// Optional persistent directory for ACME single-SAN certificate storage.
-        #[arg(long)]
-        acme_storage_dir: Option<PathBuf>,
-        /// Optional ACME contact URI (`mailto:...`).
-        #[arg(long)]
-        acme_contact: Option<String>,
-        /// Optional explicit socket bind address(es) (`<ip>:<port>`) for `iroh::Endpoint`.
-        #[arg(long = "bind-addr")]
-        bind_addrs: Vec<SocketAddr>,
-        /// Write config even if this device is not yet verified as an active host in the synced Layer-0 log.
-        #[arg(long)]
-        force: bool,
+        offline: bool,
     },
 }
 

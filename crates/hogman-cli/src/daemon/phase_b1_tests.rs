@@ -430,6 +430,8 @@ async fn anti_hijack_host_b_with_valid_cert_never_hijacks_host_a_share_even_afte
         display_name: Some("Host A Plex".to_owned()),
         game_proto: None,
         default_port: None,
+        stream_http_identity: false,
+        stream_allow_relay: false,
     };
     let signed_a1 = encrypt_and_sign_host_shares(
         &gmk,
@@ -737,6 +739,8 @@ async fn unpinned_share_requires_active_cert_grant_and_blocks_unauthorized_squat
         display_name: Some("App".to_owned()),
         game_proto: None,
         default_port: None,
+        stream_http_identity: false,
+        stream_allow_relay: false,
     };
 
     // 1. Unauthorized lower-seq HostA advertises `app` FIRST.

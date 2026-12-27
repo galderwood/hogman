@@ -541,12 +541,16 @@ fn contains_ascii_word(haystack: &str, needle: &str) -> bool {
 }
 
 pub(super) fn share_status_badge(share: &AdminShareView, theme: &Theme) -> (&'static str, Style) {
-    if share.kind == HostShareKind::Game {
-        return match share.game_proto {
-            Some(GameProtocol::Tcp) => ("[TCP]", theme.bright()),
-            Some(GameProtocol::Udp) => ("[UDP]", theme.bright()),
-            Some(GameProtocol::TcpUdp) | None => ("[T+U]", theme.bright()),
-        };
+    match share.kind {
+        HostShareKind::Stream => return ("[STR]", theme.bright()),
+        HostShareKind::Game => {
+            return match share.game_proto {
+                Some(GameProtocol::Tcp) => ("[TCP]", theme.bright()),
+                Some(GameProtocol::Udp) => ("[UDP]", theme.bright()),
+                Some(GameProtocol::TcpUdp) | None => ("[T+U]", theme.bright()),
+            };
+        }
+        HostShareKind::Web | HostShareKind::Folder => {}
     }
     match share.cert_status.as_deref() {
         Some(raw) => {
@@ -576,19 +580,19 @@ pub(super) fn share_status_badge(share: &AdminShareView, theme: &Theme) -> (&'st
                 || contains_ascii_word(&lower, "active")
             {
                 ("[TLS]", theme.ok())
-            } else if share.kind == HostShareKind::Folder {
-                ("[DIR]", theme.base())
             } else {
-                ("[WEB]", theme.base())
+                match share.kind {
+                    HostShareKind::Folder => ("[DIR]", theme.base()),
+                    HostShareKind::Web => ("[WEB]", theme.base()),
+                    HostShareKind::Game | HostShareKind::Stream => unreachable!(),
+                }
             }
         }
-        None => {
-            if share.kind == HostShareKind::Folder {
-                ("[DIR]", theme.dim())
-            } else {
-                ("[---]", theme.dim())
-            }
-        }
+        None => match share.kind {
+            HostShareKind::Folder => ("[DIR]", theme.dim()),
+            HostShareKind::Web => ("[---]", theme.dim()),
+            HostShareKind::Game | HostShareKind::Stream => unreachable!(),
+        },
     }
 }
 
@@ -607,6 +611,8 @@ mod tests {
             kind: HostShareKind::Web,
             game_proto: None,
             default_port: None,
+            stream_http_identity: false,
+            stream_allow_relay: false,
             host_pubkey_hex: String::new(),
             host_device_name: "host".to_owned(),
             hosted_by_this_device: true,

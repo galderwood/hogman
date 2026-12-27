@@ -1737,7 +1737,14 @@ impl TuiState {
             .map(|p| {
                 p.shares
                     .iter()
-                    .map(|s| format!("share:{}", s.fqdn))
+                    .map(|s| match s.kind {
+                        hogman_dag::HostShareKind::Stream => {
+                            format!("stream:{}:{}", s.host_pubkey_hex, s.share_slug)
+                        }
+                        hogman_dag::HostShareKind::Web
+                        | hogman_dag::HostShareKind::Folder
+                        | hogman_dag::HostShareKind::Game => format!("share:{}", s.fqdn),
+                    })
                     .collect()
             })
             .unwrap_or_default()

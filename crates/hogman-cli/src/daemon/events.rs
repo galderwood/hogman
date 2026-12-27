@@ -59,6 +59,15 @@ pub enum DaemonEvent {
         share_slug: String,
         fqdn: String,
     },
+    /// Metadata-only `ALPN_STREAM` service discovery transition (`HostShareKind::Stream = 4`, `RT-4`).
+    StreamShareUpdated {
+        pen: String,
+        group_id: String,
+        slug: String,
+        host_peer_id: String,
+        /// `"added" | "updated" | "removed"`
+        action: String,
+    },
     MessageReceived {
         pen: String,
         group_id: String,
@@ -110,6 +119,7 @@ impl DaemonEvent {
             | Self::MemberRevoked { pen, .. }
             | Self::DirectoryUpdated { pen, .. }
             | Self::ShareUpdated { pen, .. }
+            | Self::StreamShareUpdated { pen, .. }
             | Self::MessageReceived { pen, .. }
             | Self::ShoutReceived { pen, .. }
             | Self::PenRevoked { pen, .. }
@@ -124,6 +134,7 @@ impl DaemonEvent {
             | Self::MemberRevoked { group_id, .. }
             | Self::DirectoryUpdated { group_id, .. }
             | Self::ShareUpdated { group_id, .. }
+            | Self::StreamShareUpdated { group_id, .. }
             | Self::MessageReceived { group_id, .. }
             | Self::ShoutReceived { group_id, .. }
             | Self::PenRevoked { group_id, .. }
@@ -138,6 +149,7 @@ impl DaemonEvent {
             Self::MemberRevoked { .. } => "member_revoked",
             Self::DirectoryUpdated { .. } => "directory_updated",
             Self::ShareUpdated { .. } => "share_updated",
+            Self::StreamShareUpdated { .. } => "stream_share_updated",
             Self::MessageReceived { .. } => "message_received",
             Self::ShoutReceived { .. } => "shout_received",
             Self::PenRevoked { .. } => "pen_revoked",
@@ -161,6 +173,7 @@ impl DaemonEvent {
             | Self::MemberRevoked { .. }
             | Self::DirectoryUpdated { .. }
             | Self::ShareUpdated { .. }
+            | Self::StreamShareUpdated { .. }
             | Self::MessageReceived { .. }
             | Self::ShoutReceived { .. }
             | Self::PenRevoked { .. } => true,
@@ -213,6 +226,8 @@ pub(super) struct PenEventSnapshot {
     pub members: BTreeMap<Ed25519PublicKey, (String, String)>,
     /// Share slug -> `(fqdn, host_pubkey, kind)`.
     pub shares: BTreeMap<String, (String, Ed25519PublicKey, HostShareKind)>,
+    /// Advertised `ALPN_STREAM` service `(host_pubkey, slug)` -> `(http_identity, allow_relay)`.
+    pub stream_services: BTreeMap<(Ed25519PublicKey, String), (bool, bool)>,
 }
 
 impl PenEventSnapshot {
@@ -246,6 +261,16 @@ impl PenEventSnapshot {
             shares.insert(s.share_slug.clone(), (s.fqdn.clone(), s.host_pubkey, s.kind));
         }
 
+        let mut stream_services = BTreeMap::new();
+        if let Some(st) = authority {
+            for svc in crate::ops::resolve_effective_stream_services(st, rec) {
+                stream_services.insert(
+                    (svc.host_peer_id, svc.slug),
+                    (svc.http_identity, svc.allow_relay),
+                );
+            }
+        }
+
         Self {
             pen_slug: rec.pen_slug.clone(),
             group_id_hex: rec.group_id.to_hex(),
@@ -254,6 +279,7 @@ impl PenEventSnapshot {
             dir_seq,
             members,
             shares,
+            stream_services,
         }
     }
 }
@@ -320,6 +346,41 @@ pub(super) fn diff_pen_event_snapshots(
                 group_id: gid.clone(),
                 share_slug: slug.clone(),
                 fqdn: prev_val.0.clone(),
+            });
+        }
+    }
+
+    for (key, next_hints) in &next.stream_services {
+        match prev.stream_services.get(key) {
+            None => {
+                out.push(DaemonEvent::StreamShareUpdated {
+                    pen: pen.clone(),
+                    group_id: gid.clone(),
+                    slug: key.1.clone(),
+                    host_peer_id: key.0.to_hex(),
+                    action: "added".to_owned(),
+                });
+            }
+            Some(prev_hints) if prev_hints != next_hints => {
+                out.push(DaemonEvent::StreamShareUpdated {
+                    pen: pen.clone(),
+                    group_id: gid.clone(),
+                    slug: key.1.clone(),
+                    host_peer_id: key.0.to_hex(),
+                    action: "updated".to_owned(),
+                });
+            }
+            Some(_) => {}
+        }
+    }
+    for key in prev.stream_services.keys() {
+        if !next.stream_services.contains_key(key) {
+            out.push(DaemonEvent::StreamShareUpdated {
+                pen: pen.clone(),
+                group_id: gid.clone(),
+                slug: key.1.clone(),
+                host_peer_id: key.0.to_hex(),
+                action: "removed".to_owned(),
             });
         }
     }
@@ -436,6 +497,10 @@ mod tests {
                     HostShareKind::Web,
                 ),
             )]),
+            stream_services: BTreeMap::from([
+                ((pk_a, "old-svc".to_owned()), (false, false)),
+                ((pk_a, "chg-svc".to_owned()), (false, false)),
+            ]),
         };
         let next = PenEventSnapshot {
             pen_slug: "dev-lab".to_owned(),
@@ -452,6 +517,10 @@ mod tests {
                     HostShareKind::Web,
                 ),
             )]),
+            stream_services: BTreeMap::from([
+                ((pk_a, "chg-svc".to_owned()), (true, false)),
+                ((pk_b, "new-svc".to_owned()), (false, true)),
+            ]),
         };
 
         let events = diff_pen_event_snapshots(&prev, &next);
@@ -481,6 +550,21 @@ mod tests {
         assert!(events.iter().any(|e| matches!(
             e,
             DaemonEvent::ShareUpdated { share_slug, .. } if share_slug == "old"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            DaemonEvent::StreamShareUpdated { slug, host_peer_id, action, .. }
+                if slug == "new-svc" && host_peer_id == &pk_b.to_hex() && action == "added"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            DaemonEvent::StreamShareUpdated { slug, host_peer_id, action, .. }
+                if slug == "chg-svc" && host_peer_id == &pk_a.to_hex() && action == "updated"
+        )));
+        assert!(events.iter().any(|e| matches!(
+            e,
+            DaemonEvent::StreamShareUpdated { slug, host_peer_id, action, .. }
+                if slug == "old-svc" && host_peer_id == &pk_a.to_hex() && action == "removed"
         )));
     }
 }

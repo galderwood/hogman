@@ -886,48 +886,73 @@ fn append_share_inspector_lines(
                 None => format!("Game ({proto}) {badge}"),
             }
         }
+        HostShareKind::Stream => format!("Stream (ALPN_STREAM) {badge}"),
     };
     lines.push(kv_row("Kind:", kind_label, theme.bright(), theme));
 
     let mut osc8_candidate = None;
-    if share.kind == HostShareKind::Game {
-        // NEVER emit an https:// URL or OSC 8 link for HostShareKind::Game.
-        let connect_cmd = format!("hogman game connect --pen {pen_slug} {slug}");
-        lines.push(kv_row("Connect CLI:", connect_cmd, theme.bright(), theme));
-    } else if let Some(url) = build_validated_share_https_url(&share.fqdn) {
-        let link_style = theme.ok().add_modifier(Modifier::UNDERLINED);
-        lines.push((Line::from(""), 0));
-        lines.push((
-            Line::from(Span::styled("HTTPS URL (OSC 8 clickable):", theme.dim())),
-            0,
-        ));
-        let url_line_idx = lines.len();
-        lines.push((Line::from(Span::styled(url.clone(), link_style)), 0));
-        lines.push((Line::from(""), 0));
-        if url.len() <= usize::from(inner_width) {
-            osc8_candidate = Some(PendingOsc8Candidate {
-                line_index: url_line_idx,
-                url,
-                style: link_style,
-            });
+    match share.kind {
+        HostShareKind::Game => {
+            // NEVER emit an https:// URL or OSC 8 link for HostShareKind::Game.
+            let connect_cmd = format!("hogman game connect --pen {pen_slug} {slug}");
+            lines.push(kv_row("Connect CLI:", connect_cmd, theme.bright(), theme));
         }
-    } else {
-        lines.push(kv_row(
-            "FQDN:",
-            sanitize_single_line(&share.fqdn),
-            theme.base(),
-            theme,
-        ));
+        HostShareKind::Stream => {
+            // NEVER emit an https:// URL or OSC 8 link for HostShareKind::Stream (`RT-4`, `RT-9`).
+            let dial_cmd = if share.host_pubkey_hex.is_empty() {
+                format!("hogman dial --pen {pen_slug} {slug}")
+            } else {
+                format!(
+                    "hogman dial --pen {pen_slug} {slug} --peer {}",
+                    sanitize_single_line(&share.host_pubkey_hex)
+                )
+            };
+            lines.push(kv_row("Dial CLI:", dial_cmd, theme.bright(), theme));
+            let mode_str = match (share.stream_http_identity, share.stream_allow_relay) {
+                (true, true) => "http-identity, relay-ok (display hints only)",
+                (true, false) => "http-identity (display hint only)",
+                (false, true) => "relay-ok (display hint only)",
+                (false, false) => "raw, direct-only",
+            };
+            lines.push(kv_row("Stream Mode:", mode_str.to_owned(), theme.base(), theme));
+        }
+        HostShareKind::Web | HostShareKind::Folder => {
+            if let Some(url) = build_validated_share_https_url(&share.fqdn) {
+                let link_style = theme.ok().add_modifier(Modifier::UNDERLINED);
+                lines.push((Line::from(""), 0));
+                lines.push((
+                    Line::from(Span::styled("HTTPS URL (OSC 8 clickable):", theme.dim())),
+                    0,
+                ));
+                let url_line_idx = lines.len();
+                lines.push((Line::from(Span::styled(url.clone(), link_style)), 0));
+                lines.push((Line::from(""), 0));
+                if url.len() <= usize::from(inner_width) {
+                    osc8_candidate = Some(PendingOsc8Candidate {
+                        line_index: url_line_idx,
+                        url,
+                        style: link_style,
+                    });
+                }
+            } else {
+                lines.push(kv_row(
+                    "FQDN:",
+                    sanitize_single_line(&share.fqdn),
+                    theme.base(),
+                    theme,
+                ));
+            }
+        }
     }
 
-    let tls_str = if share.kind == HostShareKind::Game {
-        "n/a (Direct-Only ALPN_GAME QUIC)".to_owned()
-    } else {
-        share
+    let tls_str = match share.kind {
+        HostShareKind::Game => "n/a (Direct-Only ALPN_GAME QUIC)".to_owned(),
+        HostShareKind::Stream => "n/a (ALPN_STREAM mutual Ed25519 QUIC)".to_owned(),
+        HostShareKind::Web | HostShareKind::Folder => share
             .cert_status
             .as_deref()
             .map(sanitize_single_line)
-            .unwrap_or_else(|| "unknown".to_owned())
+            .unwrap_or_else(|| "unknown".to_owned()),
     };
     lines.push(kv_row("TLS Status:", tls_str, theme.base(), theme));
 
@@ -948,11 +973,16 @@ fn append_share_inspector_lines(
     ));
 
     let upstream_str = if share.hosted_by_this_device {
+        let fallback = if share.kind == HostShareKind::Stream {
+            "(configured in local streams.json)"
+        } else {
+            "(configured in local shares.json)"
+        };
         share
             .upstream_target
             .as_deref()
             .map(sanitize_single_line)
-            .unwrap_or_else(|| "(configured in local shares.json)".to_owned())
+            .unwrap_or_else(|| fallback.to_owned())
     } else {
         "(local to remote hostd)".to_owned()
     };
@@ -965,13 +995,13 @@ fn append_share_inspector_lines(
     lines.push(kv_row("Local Proxy:", proxy_str, theme.base(), theme));
 
     lines.push((Line::from(""), 0));
-    let copy_what = if share.kind == HostShareKind::Game {
-        "connect cmd"
-    } else {
-        "URL"
+    let copy_what = match share.kind {
+        HostShareKind::Game => "connect cmd",
+        HostShareKind::Stream => "dial cmd",
+        HostShareKind::Web | HostShareKind::Folder => "URL",
     };
     let mut actions = Vec::new();
-    if share.kind != HostShareKind::Game {
+    if share.kind.has_https_url() {
         actions.push(Span::styled("[O]", theme.bright()));
         actions.push(Span::styled(" open in browser  ", theme.dim()));
     }
@@ -979,7 +1009,9 @@ fn append_share_inspector_lines(
     actions.push(Span::styled(format!(" copy {copy_what}  "), theme.dim()));
     actions.push(Span::styled("[n]", theme.bright()));
     actions.push(Span::styled(" new share  ", theme.dim()));
-    if share.hosted_by_this_device {
+    if share.kind == HostShareKind::Stream {
+        actions.push(Span::styled("manage via hogman listen", theme.dim()));
+    } else if share.hosted_by_this_device {
         actions.push(Span::styled("[x]", theme.bright()));
         actions.push(Span::styled(" remove share", theme.dim()));
     } else {

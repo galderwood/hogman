@@ -61,6 +61,8 @@ pub struct PenStatusView {
     pub dir_seq: u64,
     pub directory_etag: String,
     pub members: Vec<MemberStatusView>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_service_count: Option<usize>,
     pub pending_notices: Vec<PendingNoticeStatusView>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub orphaned_share_slugs: Vec<String>,
@@ -110,6 +112,8 @@ pub struct DeviceStatusView {
     pub is_this_device: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub share_count: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_service_count: Option<usize>,
 }
 
 fn sanitize_render(raw: &str) -> String {
@@ -195,6 +199,9 @@ fn count_server_shares_local(rec: &PenClientRecord, host_pk: &Ed25519PublicKey) 
     let mut keys: BTreeSet<String> = BTreeSet::new();
     if let Some(cached) = rec.cached_host_shares.get(host_pk) {
         for entry in cached {
+            if entry.kind == hogman_dag::HostShareKind::Stream {
+                continue;
+            }
             keys.insert(entry.slug.clone());
         }
     }
@@ -206,6 +213,27 @@ fn count_server_shares_local(rec: &PenClientRecord, host_pk: &Ed25519PublicKey) 
         }
     }
     keys.len()
+}
+
+fn count_server_stream_services_local(
+    auth_state: Option<&AuthorityState>,
+    rec: &PenClientRecord,
+    host_pk: &Ed25519PublicKey,
+) -> usize {
+    if let Some(st) = auth_state {
+        return crate::ops::resolve_effective_stream_services(st, rec)
+            .into_iter()
+            .filter(|s| s.host_peer_id == *host_pk)
+            .count();
+    }
+    rec.cached_host_shares
+        .get(host_pk)
+        .map_or(0, |entries| {
+            entries
+                .iter()
+                .filter(|e| e.kind == hogman_dag::HostShareKind::Stream && e.validate().is_ok())
+                .count()
+        })
 }
 
 fn build_pen_status_view(
@@ -281,6 +309,12 @@ fn build_pen_status_view(
             } else {
                 None
             };
+            let stream_service_count = if is_host {
+                let n = count_server_stream_services_local(Some(st), rec, pk);
+                (n > 0).then_some(n)
+            } else {
+                None
+            };
             grouped.entry(handle).or_default().push(DeviceStatusView {
                 device_name,
                 fingerprint: short_device_fingerprint(pk),
@@ -289,6 +323,7 @@ fn build_pen_status_view(
                 is_host,
                 is_this_device: *pk == rec.device_pubkey,
                 share_count,
+                stream_service_count,
             });
         }
     } else if let Some(ref dir) = rec.directory {
@@ -301,6 +336,12 @@ fn build_pen_status_view(
             } else {
                 None
             };
+            let stream_service_count = if is_host {
+                let n = count_server_stream_services_local(None, rec, pk);
+                (n > 0).then_some(n)
+            } else {
+                None
+            };
             grouped.entry(handle).or_default().push(DeviceStatusView {
                 device_name,
                 fingerprint: short_device_fingerprint(pk),
@@ -309,6 +350,7 @@ fn build_pen_status_view(
                 is_host,
                 is_this_device: *pk == rec.device_pubkey,
                 share_count,
+                stream_service_count,
             });
         }
     }
@@ -422,6 +464,10 @@ fn build_pen_status_view(
 
     let dir_seq = rec.directory_seq;
     let directory_etag = crate::daemon::format_directory_etag(owner_epoch, gmk_epoch, dir_seq);
+    let stream_service_count = auth_state
+        .as_ref()
+        .map(|st| crate::ops::resolve_effective_stream_services(st, rec).len())
+        .filter(|&n| n > 0);
 
     PenStatusView {
         pen_slug: sanitize_render(&rec.pen_slug),
@@ -440,6 +486,7 @@ fn build_pen_status_view(
         dir_seq,
         directory_etag,
         members,
+        stream_service_count,
         pending_notices,
         orphaned_share_slugs,
         self_revokes_since_gmk_rotation,
@@ -662,10 +709,16 @@ pub(crate) fn render_status_with_color(report: &StatusReport, use_color: bool) -
                 for dev in &member.devices {
                     let name_pad = name_width.saturating_sub(dev.device_name.chars().count());
                     let role_padded = format!("{:<8}", dev.role);
-                    let shares_text = match dev.share_count {
-                        Some(1) => "1 share".to_owned(),
-                        Some(n) => format!("{n} shares"),
-                        None => String::new(),
+                    let shares_text = match (dev.share_count, dev.stream_service_count) {
+                        (Some(1), Some(1)) => "1 share, 1 stream".to_owned(),
+                        (Some(1), Some(m)) => format!("1 share, {m} streams"),
+                        (Some(n), Some(1)) => format!("{n} shares, 1 stream"),
+                        (Some(n), Some(m)) => format!("{n} shares, {m} streams"),
+                        (Some(1), None) => "1 share".to_owned(),
+                        (Some(n), None) => format!("{n} shares"),
+                        (None, Some(1)) => "1 stream".to_owned(),
+                        (None, Some(m)) => format!("{m} streams"),
+                        (None, None) => String::new(),
                     };
                     let mut row = format!(
                         "      {}{}  [{}]  {role_padded}",

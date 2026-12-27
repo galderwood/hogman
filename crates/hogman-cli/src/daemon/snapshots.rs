@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -21,7 +22,7 @@ use crate::native_host::{
 use crate::ops;
 use crate::state::{
     ClientStore, InboxKind, KeychainSlot, PenClientRecord, PenLifecycleStatus, PendingNotice,
-    list_agent_results, list_inbox_entries, list_sealed_secrets,
+    ValidatedAuthorityCache, list_agent_results, list_inbox_entries, list_sealed_secrets,
     read_private_file_bounded_readonly,
 };
 
@@ -419,6 +420,49 @@ pub fn build_admin_dashboard_snapshot(
             store,
             rec,
             authority.as_ref(),
+            proxy_ports.get(&rec.group_id).copied(),
+            &mut warnings,
+        ));
+    }
+
+    AdminDashboardSnapshot {
+        pens,
+        applied_mutations: Vec::new(),
+        warnings,
+    }
+}
+
+/// Daemon variant of [`build_admin_dashboard_snapshot`] sharing a [`ValidatedAuthorityCache`]
+/// so steady-state snapshot builds reuse warm validated `AuthorityState` instances.
+pub(crate) fn build_admin_dashboard_snapshot_with_cache(
+    store: &ClientStore,
+    proxy_ports: &HashMap<GroupId, u16>,
+    authority_cache: &ValidatedAuthorityCache,
+) -> AdminDashboardSnapshot {
+    let mut records: Vec<PenClientRecord> = store.list_pens().into_iter().cloned().collect();
+    records.sort_by(|a, b| {
+        a.pen_slug
+            .cmp(&b.pen_slug)
+            .then_with(|| a.group_id.cmp(&b.group_id))
+    });
+
+    let mut pens = Vec::with_capacity(records.len());
+    let mut warnings = Vec::new();
+    for rec in &records {
+        let authority = match authority_cache.get_or_load_readonly(store, rec) {
+            Ok(auth) => auth,
+            Err(err) => {
+                warnings.push(format!(
+                    "pen '{}': failed loading authority log ({err})",
+                    rec.pen_slug
+                ));
+                None
+            }
+        };
+        pens.push(build_admin_pen_view(
+            store,
+            rec,
+            authority.as_deref(),
             proxy_ports.get(&rec.group_id).copied(),
             &mut warnings,
         ));
@@ -963,8 +1007,8 @@ fn build_admin_pen_view(
 fn load_verified_authority_readonly(
     store: &ClientStore,
     rec: &PenClientRecord,
-) -> Option<AuthorityState> {
-    let path = store.authority_log_path(&rec.group_id);
+    authority_cache: Option<&ValidatedAuthorityCache>,
+) -> Option<Arc<AuthorityState>> {
     let _lock = match crate::state::acquire_state_lock_shared(store.root_dir()) {
         Ok(lock) => lock,
         Err(err) => {
@@ -977,6 +1021,21 @@ fn load_verified_authority_readonly(
             return None;
         }
     };
+    if let Some(cache) = authority_cache {
+        return match cache.get_or_load_readonly(store, rec) {
+            Ok(state) => state,
+            Err(err) => {
+                tracing::warn!(
+                    group_id = %rec.group_id.to_hex(),
+                    pen = %rec.pen_slug,
+                    %err,
+                    "failed loading cached verified authority log for daemon snapshot"
+                );
+                None
+            }
+        };
+    }
+    let path = store.authority_log_path(&rec.group_id);
     if !path.exists() {
         return None;
     }
@@ -1006,7 +1065,7 @@ fn load_verified_authority_readonly(
         );
         return None;
     }
-    Some(state)
+    Some(Arc::new(state))
 }
 
 struct NativePenShares {
@@ -1019,8 +1078,9 @@ fn build_native_shares_for_pen(
     store: &ClientStore,
     rec: &PenClientRecord,
     now_unix: i64,
+    authority_cache: Option<&ValidatedAuthorityCache>,
 ) -> NativePenShares {
-    let Some(state) = load_verified_authority_readonly(store, rec) else {
+    let Some(state) = load_verified_authority_readonly(store, rec, authority_cache) else {
         return NativePenShares {
             shares: Vec::new(),
             shares_omitted: false,
@@ -1086,6 +1146,16 @@ pub fn build_native_host_snapshot(
     store: &ClientStore,
     active_ports: &HashMap<GroupId, u16>,
 ) -> NativeHostSnapshot {
+    build_native_host_snapshot_with_cache(store, active_ports, None)
+}
+
+/// Daemon variant of [`build_native_host_snapshot`] sharing an optional
+/// [`ValidatedAuthorityCache`].
+pub(crate) fn build_native_host_snapshot_with_cache(
+    store: &ClientStore,
+    active_ports: &HashMap<GroupId, u16>,
+    authority_cache: Option<&ValidatedAuthorityCache>,
+) -> NativeHostSnapshot {
     let mut records: Vec<&PenClientRecord> = store.list_pens();
     records.sort_by(|a, b| {
         a.pen_slug
@@ -1118,7 +1188,8 @@ pub fn build_native_host_snapshot(
         {
             entry.quarantined = quarantined;
             if up && !quarantined {
-                let pen_shares = build_native_shares_for_pen(store, rec, now_unix);
+                let pen_shares =
+                    build_native_shares_for_pen(store, rec, now_unix, authority_cache);
                 entry.shares = pen_shares.shares;
                 entry.shares_omitted = pen_shares.shares_omitted;
                 entry.share_count = pen_shares.share_count;

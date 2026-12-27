@@ -40,7 +40,7 @@ pub trait CanonicalCbor: Sized {
     /// Encodes `self` into canonical RFC 8949 CBOR bytes with integer map keys.
     fn to_canonical_cbor(&self) -> Result<Vec<u8>> {
         let value = self.to_cbor_value()?;
-        encode_canonical_value_int_keys(&value)
+        encode_canonical_value_int_keys_owned(value)
     }
 
     /// Decodes `Self` from canonical RFC 8949 CBOR bytes with integer map keys,
@@ -93,8 +93,35 @@ pub fn canonicalize_value(value: Value, require_int_keys: bool) -> Result<Value>
     canonicalize_value_inner(value, require_int_keys, 0)
 }
 
-fn canonicalize_value_inner(value: Value, require_int_keys: bool, depth: usize) -> Result<Value> {
+/// Computes the stack-allocated RFC 8949 §4.2.1 bytewise lexicographic sort key for a
+/// validated non-tagged CBOR integer (`-(2^64)..=2^64-1`).
+///
+/// Major type 0 (`v >= 0`, first byte `0x00..=0x1b`) always sorts before major type 1
+/// (`v < 0`, first byte `0x20..=0x3b`). Within each major type, shorter deterministic
+/// encodings carry strictly smaller initial bytes than longer encodings, and equal-length
+/// encodings compare big-endian payload bytes in ascending unsigned argument order.
+#[inline]
+fn cbor_int_sort_key(int: ciborium::value::Integer) -> Result<(bool, u64)> {
+    let v = i128::from(int);
+    if !(CBOR_MIN_NON_TAGGED_INT..=CBOR_MAX_NON_TAGGED_INT).contains(&v) {
+        return Err(DagError::CanonicalCbor(
+            "integer exceeds 64-bit CBOR major type 0/1 range (bignum tags forbidden)".to_owned(),
+        ));
+    }
+    if v >= 0 {
+        Ok((false, v as u64))
+    } else {
+        Ok((true, (-1i128 - v) as u64))
+    }
+}
+
+fn canonicalize_value_inner(
+    mut value: Value,
+    require_int_keys: bool,
+    depth: usize,
+) -> Result<Value> {
     if depth > MAX_CBOR_DEPTH {
+        zeroize_cbor_value(&mut value);
         return Err(DagError::CanonicalCbor(format!(
             "CBOR nesting depth exceeds maximum {MAX_CBOR_DEPTH}"
         )));
@@ -140,29 +167,94 @@ fn canonicalize_value_inner(value: Value, require_int_keys: bool, depth: usize) 
             }
             Ok(Value::Array(out))
         }
-        Value::Map(entries) => {
-            let mut encoded_entries: Vec<(Vec<u8>, Value, Value)> =
+        Value::Map(entries) if require_int_keys => {
+            let mut int_entries: Vec<((bool, u64), Value, Value)> =
                 Vec::with_capacity(entries.len());
             let mut iter = entries.into_iter();
             while let Some((mut k, mut v)) = iter.next() {
-                if require_int_keys && !matches!(k, Value::Integer(_)) {
-                    zeroize_cbor_value(&mut k);
+                let sort_key = match k {
+                    Value::Integer(int) => match cbor_int_sort_key(int) {
+                        Ok(sk) => sk,
+                        Err(e) => {
+                            zeroize_cbor_value(&mut v);
+                            for (_, _, mut vc) in int_entries {
+                                zeroize_cbor_value(&mut vc);
+                            }
+                            for (mut rk, mut rv) in iter {
+                                zeroize_cbor_value(&mut rk);
+                                zeroize_cbor_value(&mut rv);
+                            }
+                            return Err(e);
+                        }
+                    },
+                    _ => {
+                        zeroize_cbor_value(&mut k);
+                        zeroize_cbor_value(&mut v);
+                        for (_, _, mut vc) in int_entries {
+                            zeroize_cbor_value(&mut vc);
+                        }
+                        for (mut rk, mut rv) in iter {
+                            zeroize_cbor_value(&mut rk);
+                            zeroize_cbor_value(&mut rv);
+                        }
+                        return Err(DagError::CanonicalCbor(
+                            "non-integer map key is forbidden in integer-keyed canonical CBOR"
+                                .to_owned(),
+                        ));
+                    }
+                };
+                if depth + 1 > MAX_CBOR_DEPTH {
                     zeroize_cbor_value(&mut v);
-                    for (mut kb, mut kc, mut vc) in encoded_entries {
-                        kb.zeroize();
-                        zeroize_cbor_value(&mut kc);
+                    for (_, _, mut vc) in int_entries {
                         zeroize_cbor_value(&mut vc);
                     }
                     for (mut rk, mut rv) in iter {
                         zeroize_cbor_value(&mut rk);
                         zeroize_cbor_value(&mut rv);
                     }
+                    return Err(DagError::CanonicalCbor(format!(
+                        "CBOR nesting depth exceeds maximum {MAX_CBOR_DEPTH}"
+                    )));
+                }
+                let v_canon = match canonicalize_value_inner(v, true, depth + 1) {
+                    Ok(vc) => vc,
+                    Err(e) => {
+                        for (_, _, mut vc) in int_entries {
+                            zeroize_cbor_value(&mut vc);
+                        }
+                        for (mut rk, mut rv) in iter {
+                            zeroize_cbor_value(&mut rk);
+                            zeroize_cbor_value(&mut rv);
+                        }
+                        return Err(e);
+                    }
+                };
+                int_entries.push((sort_key, k, v_canon));
+            }
+
+            // RFC 8949 §4.2.1 bytewise order for deterministic CBOR integers.
+            int_entries.sort_by_key(|e| e.0);
+
+            for pair in int_entries.windows(2) {
+                if pair[0].0 == pair[1].0 {
+                    for (_, _, mut vc) in int_entries {
+                        zeroize_cbor_value(&mut vc);
+                    }
                     return Err(DagError::CanonicalCbor(
-                        "non-integer map key is forbidden in integer-keyed canonical CBOR"
-                            .to_owned(),
+                        "duplicate map key in canonical CBOR".to_owned(),
                     ));
                 }
-                let k_canon = match canonicalize_value_inner(k, require_int_keys, depth + 1) {
+            }
+
+            let sorted = int_entries.into_iter().map(|(_, k, v)| (k, v)).collect();
+            Ok(Value::Map(sorted))
+        }
+        Value::Map(entries) => {
+            let mut encoded_entries: Vec<(Vec<u8>, Value, Value)> =
+                Vec::with_capacity(entries.len());
+            let mut iter = entries.into_iter();
+            while let Some((k, mut v)) = iter.next() {
+                let k_canon = match canonicalize_value_inner(k, false, depth + 1) {
                     Ok(kc) => kc,
                     Err(e) => {
                         zeroize_cbor_value(&mut v);
@@ -178,7 +270,7 @@ fn canonicalize_value_inner(value: Value, require_int_keys: bool, depth: usize) 
                         return Err(e);
                     }
                 };
-                let v_canon = match canonicalize_value_inner(v, require_int_keys, depth + 1) {
+                let v_canon = match canonicalize_value_inner(v, false, depth + 1) {
                     Ok(vc) => vc,
                     Err(e) => {
                         let mut k_canon = k_canon;
@@ -305,9 +397,25 @@ fn serialize_raw_value(value: &Value) -> Result<Vec<u8>> {
     Ok(std::mem::take(&mut *buf))
 }
 
+/// Encodes an owned [`Value`] into strict RFC 8949 §4.2.1 canonical CBOR bytes,
+/// consuming and zeroizing `value` without cloning.
+pub fn encode_canonical_value_owned(value: Value) -> Result<Vec<u8>> {
+    let mut canon = canonicalize_value(value, false)?;
+    let res = serialize_raw_value(&canon);
+    zeroize_cbor_value(&mut canon);
+    res
+}
+
 /// Encodes a [`Value`] into strict RFC 8949 §4.2.1 canonical CBOR bytes.
 pub fn encode_canonical_value(value: &Value) -> Result<Vec<u8>> {
-    let mut canon = canonicalize_value(value.clone(), false)?;
+    encode_canonical_value_owned(value.clone())
+}
+
+/// Encodes an owned [`Value`] into strict RFC 8949 §4.2.1 canonical CBOR bytes,
+/// requiring every map key at every nesting level to be an integer, consuming and
+/// zeroizing `value` without cloning.
+pub fn encode_canonical_value_int_keys_owned(value: Value) -> Result<Vec<u8>> {
+    let mut canon = canonicalize_value(value, true)?;
     let res = serialize_raw_value(&canon);
     zeroize_cbor_value(&mut canon);
     res
@@ -316,10 +424,7 @@ pub fn encode_canonical_value(value: &Value) -> Result<Vec<u8>> {
 /// Encodes a [`Value`] into strict RFC 8949 §4.2.1 canonical CBOR bytes,
 /// requiring every map key at every nesting level to be an integer.
 pub fn encode_canonical_value_int_keys(value: &Value) -> Result<Vec<u8>> {
-    let mut canon = canonicalize_value(value.clone(), true)?;
-    let res = serialize_raw_value(&canon);
-    zeroize_cbor_value(&mut canon);
-    res
+    encode_canonical_value_int_keys_owned(value.clone())
 }
 
 /// Decodes `input` into a [`Value`], enforcing all canonical CBOR constraints
@@ -375,7 +480,7 @@ fn decode_canonical_value_inner(input: &[u8], require_int_keys: bool) -> Result<
 pub fn encode_canonical<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     let cbor_val = Value::serialized(value)
         .map_err(|e| DagError::CanonicalCbor(format!("failed converting value to CBOR: {e}")))?;
-    encode_canonical_value(&cbor_val)
+    encode_canonical_value_owned(cbor_val)
 }
 
 /// Deserializes any [`DeserializeOwned`] value from canonical RFC 8949 CBOR bytes,
@@ -624,5 +729,107 @@ mod tests {
         let mut raw_f = Vec::new();
         ciborium::ser::into_writer(&float, &mut raw_f).unwrap();
         assert!(estimate_cbor_size(&float) >= raw_f.len());
+    }
+
+    #[test]
+    fn rfc8949_integer_map_key_sort_matches_bytewise_order_across_all_widths() {
+        let int_values: Vec<i128> = vec![
+            // Small (1-byte) unsigned
+            0,
+            1,
+            2,
+            10,
+            23,
+            // 1-byte arg unsigned
+            24,
+            25,
+            127,
+            255,
+            // 2-byte arg unsigned
+            256,
+            257,
+            0x01ff,
+            0xff00,
+            0xffff,
+            // 4-byte arg unsigned
+            0x1_0000,
+            0x0102_0304,
+            u32::MAX as i128,
+            // 8-byte arg unsigned
+            (u32::MAX as i128) + 1,
+            i64::MAX as i128,
+            (i64::MAX as i128) + 1,
+            u64::MAX as i128,
+            // Small (1-byte) negative
+            -1,
+            -2,
+            -10,
+            -24,
+            // 1-byte arg negative
+            -25,
+            -26,
+            -128,
+            -256,
+            // 2-byte arg negative
+            -257,
+            -258,
+            -65536,
+            // 4-byte arg negative
+            -65537,
+            -(u32::MAX as i128) - 1,
+            // 8-byte arg negative (down to -2^64)
+            -(u32::MAX as i128) - 2,
+            i64::MIN as i128,
+            (i64::MIN as i128) - 1,
+            CBOR_MIN_NON_TAGGED_INT,
+        ];
+
+        let mut by_tuple = Vec::with_capacity(int_values.len());
+        let mut by_cbor_bytes = Vec::with_capacity(int_values.len());
+
+        for &v in &int_values {
+            let int = ciborium::value::Integer::try_from(v).expect("valid CBOR integer");
+            let val = Value::Integer(int);
+            let encoded = serialize_raw_value(&val).expect("serialize integer");
+            let sk = cbor_int_sort_key(int).expect("valid sort key");
+            by_tuple.push((sk, v));
+            by_cbor_bytes.push((encoded, v));
+        }
+
+        // Verify pairwise ordering equivalence across every pair (a, b).
+        for i in 0..by_tuple.len() {
+            for j in 0..by_tuple.len() {
+                assert_eq!(
+                    by_tuple[i].0.cmp(&by_tuple[j].0),
+                    by_cbor_bytes[i].0.cmp(&by_cbor_bytes[j].0),
+                    "order mismatch between {} and {}",
+                    by_tuple[i].1,
+                    by_tuple[j].1
+                );
+            }
+        }
+
+        // Verify full-map canonicalization produces identical bytes for int-key fast path vs
+        // general bytewise-key canonicalization across reversed/shuffled key inputs.
+        let map_entries: Vec<(Value, Value)> = int_values
+            .iter()
+            .rev()
+            .enumerate()
+            .map(|(idx, &v)| {
+                (
+                    Value::Integer(ciborium::value::Integer::try_from(v).unwrap()),
+                    cbor_u64(idx as u64),
+                )
+            })
+            .collect();
+        let raw_map = Value::Map(map_entries);
+        let bytes_general = encode_canonical_value(&raw_map).expect("general canonical encode");
+        let bytes_int_fast =
+            encode_canonical_value_int_keys(&raw_map).expect("int-key fast canonical encode");
+        let bytes_int_owned = encode_canonical_value_int_keys_owned(raw_map)
+            .expect("owned int-key fast canonical encode");
+        assert_eq!(bytes_int_fast, bytes_general);
+        assert_eq!(bytes_int_owned, bytes_general);
+        assert!(decode_canonical_value_int_keys(&bytes_int_owned).is_ok());
     }
 }

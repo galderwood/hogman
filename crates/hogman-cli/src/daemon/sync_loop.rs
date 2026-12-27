@@ -26,8 +26,8 @@ use crate::registry_client::{
     RegistrySseEvent, canonical_request_auth_message, normalized_url_authority,
 };
 use crate::state::{
-    ClientStore, LocalFileKeychain, PenLifecycleStatus, sweep_expired_door_keys,
-    validate_control_plane_url,
+    ClientStore, LocalFileKeychain, PenLifecycleStatus, ValidatedAuthorityCache,
+    sweep_expired_door_keys, validate_control_plane_url,
 };
 
 use super::events::{DaemonEvent, DaemonEventBus};
@@ -331,8 +331,16 @@ pub(super) async fn handle_pobox_wake(
     allow_insecure_http: bool,
     wake: PoboxWake,
 ) {
-    handle_pobox_wake_with_bus(state_dir, group_id, registry_url, allow_insecure_http, wake, None)
-        .await;
+    handle_pobox_wake_with_bus(
+        state_dir,
+        group_id,
+        registry_url,
+        allow_insecure_http,
+        wake,
+        None,
+        None,
+    )
+    .await;
 }
 
 pub(super) async fn handle_pobox_wake_with_bus(
@@ -342,10 +350,12 @@ pub(super) async fn handle_pobox_wake_with_bus(
     allow_insecure_http: bool,
     wake: PoboxWake,
     event_bus: Option<&DaemonEventBus>,
+    authority_cache: Option<&Arc<ValidatedAuthorityCache>>,
 ) {
     let sd = state_dir.to_path_buf();
     let gid = *group_id;
     let reg_url = registry_url.clone();
+    let cache_opt = authority_cache.cloned();
     let init_res = tokio::task::spawn_blocking(move || {
         let store = match ClientStore::open(sd.clone()) {
             Ok(s) => s,
@@ -366,17 +376,26 @@ pub(super) async fn handle_pobox_wake_with_bus(
                 return None;
             }
         };
-        match store.load_pen_authority_log_readonly(&gid) {
-            Ok(Some(local_state)) => {
-                if local_state.is_frozen() || local_state.is_pending_delete() {
+        let local_state = match cache_opt {
+            Some(ref cache) => match cache.get_or_load_readonly(&store, rec) {
+                Ok(Some(st)) => (*st).clone(),
+                Ok(None) => return None,
+                Err(err) => {
+                    warn!(group_id = %gid.to_hex(), %err, "PO Box wake failed loading authority log");
                     return None;
                 }
-            }
-            Ok(None) => return None,
-            Err(err) => {
-                warn!(group_id = %gid.to_hex(), %err, "PO Box wake failed loading authority log");
-                return None;
-            }
+            },
+            None => match store.load_pen_authority_log_readonly(&gid) {
+                Ok(Some(st)) => st,
+                Ok(None) => return None,
+                Err(err) => {
+                    warn!(group_id = %gid.to_hex(), %err, "PO Box wake failed loading authority log");
+                    return None;
+                }
+            },
+        };
+        if local_state.is_frozen() || local_state.is_pending_delete() {
+            return None;
         }
         let master_seed = match ops::load_master_seed_readonly(&keychain) {
             Ok(s) => s,
@@ -396,17 +415,24 @@ pub(super) async fn handle_pobox_wake_with_bus(
                 return None;
             }
         };
-        Some((store, keychain, master_seed, client, pen_slug))
+        Some((store, keychain, master_seed, client, pen_slug, local_state))
     })
     .await;
-    let Some((mut store, keychain, master_seed, client, pen_slug)) = init_res.ok().flatten() else {
+    let Some((mut store, keychain, master_seed, client, pen_slug, local_state)) =
+        init_res.ok().flatten()
+    else {
         return;
     };
     let group_id_hex = group_id.to_hex();
     let sk_device = derive_pen_transport_key(&master_seed, group_id);
-    // Sync Layer-0 authority state before reading direct mail or shouts (fail closed on error).
-    let (mut state, _meta) = match ops::sync_authority_state_from_registry(
-        &mut store, &client, &sk_device, group_id,
+    // Sync Layer-0 authority state before reading direct mail or shouts (fail closed on error),
+    // reusing the already-loaded/cached verified local AuthorityState for incremental sync.
+    let (mut state, _meta) = match ops::sync_authority_state_from_registry_with_local(
+        &mut store,
+        &client,
+        &sk_device,
+        group_id,
+        Some(local_state),
     )
     .await
     {
@@ -495,8 +521,12 @@ pub(super) async fn handle_pobox_wake_with_bus(
                 {
                     Ok(out) if out.needs_layer0_resync => {
                         emit_shouts(event_bus, out.committed);
-                        match ops::sync_authority_state_from_registry(
-                            &mut store, &client, &sk_device, group_id,
+                        match ops::sync_authority_state_from_registry_with_local(
+                            &mut store,
+                            &client,
+                            &sk_device,
+                            group_id,
+                            Some(state),
                         )
                         .await
                         {
@@ -561,6 +591,7 @@ pub(super) fn spawn_pobox_wake_worker_for_pen(
     registry_url: Url,
     allow_insecure_http: bool,
     event_bus: Option<DaemonEventBus>,
+    authority_cache: Option<Arc<ValidatedAuthorityCache>>,
     cancel: CancellationToken,
 ) -> (PoboxWakeSignal, JoinHandle<()>) {
     let signal = PoboxWakeSignal::new();
@@ -574,6 +605,7 @@ pub(super) fn spawn_pobox_wake_worker_for_pen(
         Arc::clone(&signal.bits),
         Arc::clone(&signal.notify),
         event_bus,
+        authority_cache,
         cancel,
     );
     (signal, handle)
@@ -588,6 +620,7 @@ fn spawn_pobox_wake_worker(
     pending_bits: Arc<AtomicU8>,
     notify: Arc<Notify>,
     event_bus: Option<DaemonEventBus>,
+    authority_cache: Option<Arc<ValidatedAuthorityCache>>,
     cancel: CancellationToken,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -619,6 +652,7 @@ fn spawn_pobox_wake_worker(
                         allow_insecure_http,
                         wake,
                         event_bus.as_ref(),
+                        authority_cache.as_ref(),
                     ) => {}
                 }
             }
@@ -709,6 +743,7 @@ fn spawn_pen_sse_watcher_inner(
                         params.group_id,
                         params.registry_url.clone(),
                         params.allow_insecure_http,
+                        None,
                         None,
                         params.cancel.clone(),
                     );
@@ -904,6 +939,7 @@ pub(crate) fn start_standalone_pobox_sync(
         registry_url.clone(),
         allow_insecure_http,
         Some(event_bus),
+        Some(Arc::new(ValidatedAuthorityCache::new())),
         cancel.clone(),
     );
 

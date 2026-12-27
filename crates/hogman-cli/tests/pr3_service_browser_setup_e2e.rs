@@ -163,7 +163,9 @@ async fn multicall_hogman_native_host_symlink_enforces_official_origins_and_serv
     write_native_frame(&mut stdin, &serde_json::json!({ "op": "list_pens" }))
         .await
         .expect("write list_pens");
-    let raw_reply = tokio::time::timeout(Duration::from_secs(5), read_native_frame(&mut stdout))
+    // First exec of a freshly staged debug binary on macOS APFS (`clonefile`) can spend >5s
+    // in kernel code-signature page hashing before `main()` runs; allow 15s for the cold start.
+    let raw_reply = tokio::time::timeout(Duration::from_secs(15), read_native_frame(&mut stdout))
         .await
         .expect("timeout waiting for native-host Chrome reply")
         .expect("read frame")

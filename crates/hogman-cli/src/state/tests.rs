@@ -3897,3 +3897,233 @@ fn equivocation_freeze_proof_cannot_be_overwritten_within_same_owner_epoch() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn perf003_validated_authority_cache_hit_invalidation_security_and_freshness_recheck() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::Arc;
+
+    use hogman_dag::{FRESHNESS_MAX_TTL_SECS, SetDeviceHostOp, sign_freshness_attestation};
+
+    let dir = temp_dir("perf003-cache");
+    let mut store = ClientStore::open(dir.clone()).expect("open store");
+    let sk_owner = Ed25519SecretKey::generate().expect("owner");
+    let (gid, bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+        &sk_owner.public_key(),
+        WrapAlg::X25519MlKem768,
+    )
+    .expect("bundle");
+    let dev_sk = derive_pen_transport_key(&[0x31; 32], &gid);
+    let dev_kem = HybridKemKeyPair::generate().expect("dev kem");
+    let gmk = Gmk::generate().expect("gmk");
+
+    let genesis = make_genesis_for_test(gid, &sk_owner, &bundle, &dev_sk, &dev_kem, &gmk);
+    let mut state = AuthorityState::from_genesis(genesis).expect("genesis state");
+
+    let rec = PenClientRecord::new_active(
+        gid,
+        state.genesis_hash(),
+        "cachepen".to_owned(),
+        "pens.example".to_owned(),
+        dev_sk.public_key(),
+        sk_owner.public_key(),
+        bundle.pk_recovery,
+        1,
+        1,
+        1,
+        state.head_seq(),
+        state.head_hash(),
+        Url::parse("https://registry.example").unwrap(),
+        vec![],
+        None,
+    );
+    store.upsert_pen(rec).expect("upsert");
+    store.save_pen_authority_log(&state).expect("save log");
+
+    let rec1 = store.get_pen(&gid).unwrap().clone();
+    let cache = ValidatedAuthorityCache::new();
+
+    // 1. Cache hit returns the exact same Arc<AuthorityState> (`Arc::ptr_eq`).
+    let first = cache
+        .get_or_load_readonly(&store, &rec1)
+        .expect("initial load")
+        .expect("present");
+    let second = cache
+        .get_or_load_readonly(&store, &rec1)
+        .expect("cached load")
+        .expect("present");
+    assert!(
+        Arc::ptr_eq(&first, &second),
+        "second lookup with unchanged file_stamp and pins MUST hit ValidatedAuthorityCache"
+    );
+    assert_eq!(second.head_seq(), 1);
+
+    // 2. Atomic file rewrite invalidates cache (even with new seq AND with identical content).
+    let set_host = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: gid,
+        seq: 2,
+        prev_hash: state.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::SetDeviceHost(SetDeviceHostOp {
+            device_pubkey: dev_sk.public_key(),
+            is_host: true,
+        }),
+    }
+    .sign(&sk_owner)
+    .expect("sign seq 2");
+    state.apply_entry(set_host, None).expect("apply seq 2");
+    store.save_pen_authority_log(&state).expect("save seq 2");
+    let rec2 = store.get_pen(&gid).unwrap().clone();
+
+    let after_append = cache
+        .get_or_load_readonly(&store, &rec2)
+        .expect("load after atomic rewrite")
+        .expect("present");
+    assert!(!Arc::ptr_eq(&first, &after_append));
+    assert_eq!(after_append.head_seq(), 2);
+
+    // Rewriting identical bytes via atomic_write_private replaces the inode -> must invalidate!
+    let log_path = store.authority_log_path(&gid);
+    let raw_log_bytes = std::fs::read(&log_path).expect("read log bytes");
+    atomic_write_private(&log_path, &raw_log_bytes).expect("atomic rewrite same bytes");
+    let after_same_bytes_rewrite = cache
+        .get_or_load_readonly(&store, &rec2)
+        .expect("reload after same-bytes atomic rewrite")
+        .expect("present");
+    assert!(
+        !Arc::ptr_eq(&after_append, &after_same_bytes_rewrite),
+        "atomic file replacement with a new inode MUST invalidate cached Arc"
+    );
+
+    // 3. `chmod 0644` invalidates cache and fails closed with unsafe mode error.
+    std::fs::set_permissions(&log_path, std::fs::Permissions::from_mode(0o644)).expect("chmod 644");
+    let chmod_err = cache
+        .get_or_load_readonly(&store, &rec2)
+        .expect_err("chmod 0644 MUST fail closed");
+    assert!(
+        chmod_err.to_string().contains("unsafe mode"),
+        "expected unsafe mode error on chmod 0644, got: {chmod_err}"
+    );
+    // Restoring 0600 reloads fresh Arc (confirming entry was evicted on chmod 0644).
+    std::fs::set_permissions(&log_path, std::fs::Permissions::from_mode(0o600)).expect("chmod 600");
+    let after_chmod_restore = cache
+        .get_or_load_readonly(&store, &rec2)
+        .expect("reload after restoring 0600")
+        .expect("present");
+    assert!(
+        !Arc::ptr_eq(&after_same_bytes_rewrite, &after_chmod_restore),
+        "chmod 0644 MUST evict the previous cache entry"
+    );
+
+    // 4. Symlink swap invalidates cache and fails closed (`O_NOFOLLOW`, never follows symlinks).
+    let decoy_path = dir.join("decoy-log.json");
+    atomic_write_private(&decoy_path, &raw_log_bytes).expect("write 0600 decoy");
+    std::fs::remove_file(&log_path).expect("unlink real log");
+    std::os::unix::fs::symlink(&decoy_path, &log_path).expect("symlink swap");
+    let symlink_err = cache
+        .get_or_load_readonly(&store, &rec2)
+        .expect_err("symlink swap MUST fail closed");
+    assert!(
+        symlink_err.to_string().contains("O_NOFOLLOW")
+            || symlink_err.to_string().contains("non-regular"),
+        "expected O_NOFOLLOW/non-regular error on symlink swap, got: {symlink_err}"
+    );
+    std::fs::remove_file(&log_path).expect("unlink symlink");
+    atomic_write_private(&log_path, &raw_log_bytes).expect("restore real log");
+    let after_symlink_restore = cache
+        .get_or_load_readonly(&store, &rec2)
+        .expect("reload after restoring real file")
+        .expect("present");
+    assert!(!Arc::ptr_eq(&after_chmod_restore, &after_symlink_restore));
+
+    // 5. Pen status change invalidates cache (even with unchanged file_stamp and head pins).
+    let mut rec_quarantined = rec2.clone();
+    rec_quarantined.status = PenLifecycleStatus::Quarantined {
+        reason: "revoked".to_owned(),
+        revoked_at_seq: Some(2),
+        webview_cache_purged: true,
+    };
+    let after_status_change = cache
+        .get_or_load_readonly(&store, &rec_quarantined)
+        .expect("reload after status change")
+        .expect("present");
+    assert!(
+        !Arc::ptr_eq(&after_symlink_restore, &after_status_change),
+        "pen status change MUST invalidate cached Arc"
+    );
+
+    // 6. Freshness attestation & revocation re-check ALWAYS runs on cache hit (same file_stamp,
+    //    same head_seq/head_hash/owner_epoch/status).
+    let warm_hit_base = cache
+        .get_or_load_readonly(&store, &rec2)
+        .expect("warm cache with rec2")
+        .expect("present");
+    let warm_hit_check = cache
+        .get_or_load_readonly(&store, &rec2)
+        .expect("verify warm cache hit")
+        .expect("present");
+    assert!(Arc::ptr_eq(&warm_hit_base, &warm_hit_check));
+
+    // 6a. Raising max_attestation_owner_epoch without changing file/head/status MUST fail
+    //     `verify_authority_state` on cache hit (never bypass freshness check!).
+    let mut rec_raised_att_hwm = rec2.clone();
+    rec_raised_att_hwm.max_attestation_owner_epoch = 2;
+    assert!(
+        cache.get_or_load_readonly(&store, &rec_raised_att_hwm).is_err(),
+        "cache hit MUST re-verify freshness attestation high-water mark via verify_authority_state"
+    );
+
+    // Re-warm cache and verify newly pinned revocation MUST fail on cache hit.
+    let warm2 = cache
+        .get_or_load_readonly(&store, &rec2)
+        .expect("re-warm cache")
+        .expect("present");
+    assert!(!Arc::ptr_eq(&warm_hit_base, &warm2));
+    let mut rec_new_revocation = rec2.clone();
+    let other_dev = Ed25519SecretKey::generate().unwrap().public_key();
+    rec_new_revocation.revoked_pubkeys.insert(other_dev);
+    assert!(
+        cache.get_or_load_readonly(&store, &rec_new_revocation).is_err(),
+        "cache hit MUST re-verify pinned revoked_pubkeys via verify_authority_state"
+    );
+
+    // 6b. Explicitly verify FreshnessAttestation TTL expiry against a cached AuthorityState.
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let cached_state = cache
+        .get_or_load_readonly(&store, &rec2)
+        .expect("warm cache for TTL check")
+        .expect("present");
+    let att = sign_freshness_attestation(
+        &bundle.sk_recovery,
+        gid,
+        1,
+        1,
+        cached_state.head_seq(),
+        *cached_state.head_hash().as_bytes(),
+        now_unix - 10,
+        now_unix + 60,
+    )
+    .expect("sign freshness attestation");
+    assert!(
+        cached_state.verify_freshness_attestation(&att, now_unix).is_ok(),
+        "valid freshness attestation must pass before expiry"
+    );
+    assert!(
+        cached_state
+            .verify_freshness_attestation(&att, now_unix + FRESHNESS_MAX_TTL_SECS)
+            .is_err(),
+        "expired freshness attestation must fail closed against cached AuthorityState"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

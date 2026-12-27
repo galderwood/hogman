@@ -2,6 +2,7 @@
 //! Layer-0 inline `EncryptedDirectory` decryption helpers for [`super::sync`].
 
 use anyhow::bail;
+use tracing::debug;
 
 use hogman_dag::{
     AuthorityState, CanonicalCbor, CheckpointBlob, DirectorySnapshot, Ed25519PublicKey,
@@ -90,23 +91,177 @@ pub async fn sync_owner_log_or_local(
     }
 }
 
-/// Fetches paginated active Layer-0 entries and reconstructs a verified [`AuthorityState`].
+/// Fetches paginated active Layer-0 entries (using fail-closed incremental `since_seq` when
+/// local verified state matches all pinned invariants, falling back to `since_seq = 0` on any
+/// mismatch, gap, or verification error) and persists `logs/<group_id>.json` only when the
+/// authority log changed (or is missing on disk).
 pub async fn sync_authority_state_from_registry(
     store: &mut ClientStore,
     client: &RegistryClient,
     signer_sk: &Ed25519SecretKey,
     group_id: &GroupId,
 ) -> anyhow::Result<(AuthorityState, EntriesMeta)> {
-    let (stored, meta) = client
-        .fetch_entries_paginated(signer_sk, group_id, 0)
+    let local_state = store
+        .load_pen_authority_log_readonly(group_id)
+        .ok()
+        .flatten();
+    sync_authority_state_from_registry_with_local(store, client, signer_sk, group_id, local_state)
         .await
+}
+
+/// Same as [`sync_authority_state_from_registry`], reusing an already-loaded/cached local
+/// verified [`AuthorityState`] when available so callers avoid reading and replaying
+/// `logs/<group_id>.json` twice.
+pub async fn sync_authority_state_from_registry_with_local(
+    store: &mut ClientStore,
+    client: &RegistryClient,
+    signer_sk: &Ed25519SecretKey,
+    group_id: &GroupId,
+    local_state: Option<AuthorityState>,
+) -> anyhow::Result<(AuthorityState, EntriesMeta)> {
+    let rec = store
+        .get_pen(group_id)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("pen not found in client store"))?;
+    let (state, meta, changed) =
+        fetch_and_apply_incremental_or_full(client, signer_sk, &rec, local_state)
+            .await
+            .map_err(map_canonical_cbor_upgrade_error)?;
+    rec.verify_authority_state(&state)
         .map_err(|e| map_canonical_cbor_upgrade_error(e.into()))?;
-    let pairs = fetch_entry_checkpoint_pairs(client, signer_sk, group_id, stored)
-        .await
-        .map_err(map_canonical_cbor_upgrade_error)?;
-    let state = reconstruct_and_persist_entries(store, group_id, pairs)
-        .map_err(map_canonical_cbor_upgrade_error)?;
+    if changed || !store.authority_log_path(group_id).exists() {
+        store
+            .save_pen_authority_log(&state)
+            .map_err(|e| map_canonical_cbor_upgrade_error(e.into()))?;
+    }
     Ok((state, meta))
+}
+
+/// Strict preconditions required before attempting an incremental `since_seq = local_state.head_seq()`
+/// fetch against `hogman-registry` (`PERF-002`).
+fn can_attempt_incremental_sync(rec: &PenClientRecord, local_state: &AuthorityState) -> bool {
+    matches!(rec.status, PenLifecycleStatus::Active)
+        && rec.head_seq > 0
+        && local_state.head_seq() > 0
+        && local_state.head_seq() == rec.head_seq
+        && local_state.head_hash() == rec.head_hash
+        && local_state.owner_epoch() == rec.owner_epoch
+        && !local_state.is_frozen()
+        && !local_state.is_pending_delete()
+        && rec.verify_authority_state(local_state).is_ok()
+}
+
+/// Fail-closed incremental-or-full Layer-0 fetch and verification helper (`PERF-002`).
+///
+/// When `local_state` satisfies all strict incremental preconditions, requests
+/// `since_seq = local_state.head_seq()` first:
+/// - Empty response: returns `(local_state, meta, false)` ONLY if `meta` matches all 6 head/epoch/frozen
+///   fields (`head_seq`, `head_hash`, `owner_epoch`, `recovery_epoch`, `gmk_epoch`, `frozen`); on ANY
+///   mismatch (rollback, fork, empty-page lie, or freeze state change), falls back cleanly to
+///   `since_seq = 0`.
+/// - Non-empty response: verifies strict contiguity (`stored[0].seq == local_head + 1` and
+///   `stored[0].prev_hash == local_head_hash`), fetches any `CheckpointBlob`s, applies every entry
+///   to `local_state`, and verifies post-apply head/epoch/pin agreement; on ANY gap, mismatch, or
+///   apply error, falls back cleanly to `since_seq = 0`.
+///
+/// Propagates HTTP / transport / canonical-CBOR errors from `fetch_entries_paginated` directly so
+/// callers (e.g. HTTP 403 `sk_owner` fallback and `hogman leave`) preserve exact status handling.
+pub(super) async fn fetch_and_apply_incremental_or_full(
+    client: &RegistryClient,
+    signer_sk: &Ed25519SecretKey,
+    rec: &PenClientRecord,
+    local_state: Option<AuthorityState>,
+) -> anyhow::Result<(AuthorityState, EntriesMeta, bool)> {
+    if let Some(local) = local_state.filter(|st| can_attempt_incremental_sync(rec, st)) {
+        let since_seq = local.head_seq();
+        let (mut stored, meta) = client
+            .fetch_entries_paginated(signer_sk, &rec.group_id, since_seq)
+            .await?;
+
+        if stored.is_empty() {
+            if meta.head_seq == local.head_seq()
+                && meta.head_hash == local.head_hash()
+                && meta.owner_epoch == local.owner_epoch()
+                && meta.recovery_epoch == local.recovery_epoch()
+                && meta.gmk_epoch == local.gmk_epoch()
+                && meta.frozen == local.is_frozen()
+            {
+                return Ok((local, meta, false));
+            }
+            debug!(
+                group_id = %rec.group_id.to_hex(),
+                local_head_seq = local.head_seq(),
+                meta_head_seq = meta.head_seq,
+                meta_frozen = meta.frozen,
+                "incremental empty-delta metadata mismatch; falling back to full since_seq=0 sync"
+            );
+        } else {
+            stored.sort_by_key(|e| e.seq);
+            let contiguous_head = local
+                .head_seq()
+                .checked_add(1)
+                .is_some_and(|next_seq| stored[0].entry.body.seq == next_seq)
+                && stored[0].entry.body.prev_hash == local.head_hash();
+            if contiguous_head {
+                match fetch_entry_checkpoint_pairs(client, signer_sk, &rec.group_id, stored).await {
+                    Ok(pairs) => {
+                        let mut candidate = local;
+                        let mut applied_ok = true;
+                        for (entry, blob) in pairs {
+                            if let Err(err) = candidate.apply_entry(entry, blob) {
+                                debug!(
+                                    group_id = %rec.group_id.to_hex(),
+                                    %err,
+                                    "incremental apply_entry failed; falling back to full since_seq=0 sync"
+                                );
+                                applied_ok = false;
+                                break;
+                            }
+                        }
+                        if applied_ok
+                            && candidate.head_seq() == meta.head_seq
+                            && candidate.head_hash() == meta.head_hash
+                            && candidate.owner_epoch() == meta.owner_epoch
+                            && candidate.recovery_epoch() == meta.recovery_epoch
+                            && candidate.gmk_epoch() == meta.gmk_epoch
+                            && candidate.is_frozen() == meta.frozen
+                            && rec.verify_authority_state(&candidate).is_ok()
+                        {
+                            return Ok((candidate, meta, true));
+                        }
+                        debug!(
+                            group_id = %rec.group_id.to_hex(),
+                            "incremental post-apply verification mismatch; falling back to full since_seq=0 sync"
+                        );
+                    }
+                    Err(err) => {
+                        if is_canonical_cbor_error(&err) {
+                            return Err(err);
+                        }
+                        debug!(
+                            group_id = %rec.group_id.to_hex(),
+                            %err,
+                            "incremental checkpoint fetch failed; falling back to full since_seq=0 sync"
+                        );
+                    }
+                }
+            } else {
+                debug!(
+                    group_id = %rec.group_id.to_hex(),
+                    local_head_seq = local.head_seq(),
+                    first_delta_seq = stored[0].entry.body.seq,
+                    "incremental delta gap or prev_hash mismatch; falling back to full since_seq=0 sync"
+                );
+            }
+        }
+    }
+
+    let (stored, meta) = client
+        .fetch_entries_paginated(signer_sk, &rec.group_id, 0)
+        .await?;
+    let pairs = fetch_entry_checkpoint_pairs(client, signer_sk, &rec.group_id, stored).await?;
+    let state = reconstruct_verified_state_for_record(rec, pairs)?;
+    Ok((state, meta, true))
 }
 
 pub(super) async fn fetch_entry_checkpoint_pairs(
@@ -200,48 +355,6 @@ pub(super) fn reconstruct_verified_state_for_record(
             anyhow::anyhow!("compacted registry log is missing checkpoint entry/blob")
         })?;
         reconstruct_from_cp(cp_idx)
-    }
-}
-
-fn reconstruct_and_persist_entries(
-    store: &mut ClientStore,
-    group_id: &GroupId,
-    pairs: Vec<(SignedLogEntry, Option<CheckpointBlob>)>,
-) -> anyhow::Result<AuthorityState> {
-    let contiguous = pairs
-        .iter()
-        .enumerate()
-        .all(|(idx, (e, _))| e.body.seq == (idx as u64) + 1);
-    let latest_cp_idx = pairs
-        .iter()
-        .enumerate()
-        .skip(1)
-        .rfind(|(_, (e, b))| matches!(e.body.op, LogOp::EmitCheckpoint(_)) && b.is_some())
-        .map(|(i, _)| i);
-    let reconstruct_from_cp = |store: &mut ClientStore,
-                               cp_idx: usize|
-     -> anyhow::Result<AuthorityState> {
-        let genesis = &pairs[0].0;
-        let spine: Vec<_> = pairs[1..cp_idx]
-            .iter()
-            .filter(|(e, _)| e.body.op.is_spine_op())
-            .map(|(e, _)| e.clone())
-            .collect();
-        let (cp_entry, cp_blob_opt) = &pairs[cp_idx];
-        let cp_blob = cp_blob_opt
-            .as_ref()
-            .expect("checkpoint blob checked present");
-        let tail = &pairs[cp_idx + 1..];
-        Ok(store
-            .verify_and_load_cold_start_spine(group_id, genesis, &spine, cp_entry, cp_blob, tail)?)
-    };
-    if contiguous {
-        Ok(store.verify_and_sync_entries(group_id, pairs)?)
-    } else {
-        let cp_idx = latest_cp_idx.ok_or_else(|| {
-            anyhow::anyhow!("compacted registry log is missing checkpoint entry/blob")
-        })?;
-        reconstruct_from_cp(store, cp_idx)
     }
 }
 

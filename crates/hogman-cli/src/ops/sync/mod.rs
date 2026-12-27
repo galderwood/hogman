@@ -21,7 +21,8 @@ use hogman_dag::{
 
 use crate::registry_client::{EntriesMeta, RegistryClientError};
 use crate::state::{
-    ClientStore, KeychainStore, PenClientRecord, PendingNotice, validate_control_plane_url,
+    ClientStore, KeychainStore, PenClientRecord, PenLifecycleStatus, PendingNotice,
+    ValidatedAuthorityCache, validate_control_plane_url,
 };
 
 use owner_ek::maybe_upgrade_legacy_owner_ek;
@@ -29,7 +30,8 @@ use owner_ek::maybe_upgrade_legacy_owner_ek;
 pub use super::sync_reconstruct::{
     NEWER_FORMAT_UPGRADE_MSG, decrypt_latest_directory, is_canonical_cbor_error,
     load_or_unwrap_verified_pen_gmk, map_canonical_cbor_upgrade_error,
-    sync_authority_state_from_registry, sync_owner_log_or_local,
+    sync_authority_state_from_registry, sync_authority_state_from_registry_with_local,
+    sync_owner_log_or_local,
 };
 use super::{
     load_device_hybrid_kem_opt, load_master_seed_readonly, load_owner_secret_key_opt, load_pen_gmk,
@@ -122,6 +124,7 @@ pub struct PreparedPenSync {
     pub sk_transport: Ed25519SecretKey,
     pub kem_kp: Option<HybridKemKeyPair>,
     pub has_local_gmk: bool,
+    pub local_authority_state: Option<AuthorityState>,
 }
 
 impl fmt::Debug for PreparedPenSync {
@@ -135,6 +138,7 @@ impl fmt::Debug for PreparedPenSync {
             .field("allow_insecure_http", &self.allow_insecure_http)
             .field("has_kem_kp", &self.kem_kp.is_some())
             .field("has_local_gmk", &self.has_local_gmk)
+            .field("has_local_authority_state", &self.local_authority_state.is_some())
             .finish_non_exhaustive()
     }
 }
@@ -143,6 +147,7 @@ impl fmt::Debug for PreparedPenSync {
 pub struct FetchedActivePenSync {
     pub state: AuthorityState,
     pub meta: EntriesMeta,
+    pub authority_log_changed: bool,
     pub gmk: Gmk,
     pub wrapped_gmk_bytes: usize,
     pub resolved_dir: Option<DirectorySnapshot>,
@@ -156,6 +161,7 @@ impl fmt::Debug for FetchedActivePenSync {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FetchedActivePenSync")
             .field("head_seq", &self.state.head_seq())
+            .field("authority_log_changed", &self.authority_log_changed)
             .field("wrapped_gmk_bytes", &self.wrapped_gmk_bytes)
             .field("new_dir_seq", &self.new_dir_seq)
             .field("allowed_relays", &self.allowed_relays)
@@ -215,6 +221,44 @@ pub fn prepare_pen_sync(
     registry_override: Option<Url>,
     allow_insecure_http: bool,
 ) -> anyhow::Result<PreparedPenSync> {
+    prepare_pen_sync_inner(
+        store,
+        keychain,
+        None,
+        pen_or_group_id,
+        registry_override,
+        allow_insecure_http,
+    )
+}
+
+/// Daemon variant of [`prepare_pen_sync`] that reuses a shared [`ValidatedAuthorityCache`]
+/// when loading `local_authority_state` for fail-closed incremental Layer-0 sync.
+pub(crate) fn prepare_pen_sync_with_cache(
+    store: &ClientStore,
+    keychain: &dyn KeychainStore,
+    authority_cache: &ValidatedAuthorityCache,
+    pen_or_group_id: &str,
+    registry_override: Option<Url>,
+    allow_insecure_http: bool,
+) -> anyhow::Result<PreparedPenSync> {
+    prepare_pen_sync_inner(
+        store,
+        keychain,
+        Some(authority_cache),
+        pen_or_group_id,
+        registry_override,
+        allow_insecure_http,
+    )
+}
+
+fn prepare_pen_sync_inner(
+    store: &ClientStore,
+    keychain: &dyn KeychainStore,
+    authority_cache: Option<&ValidatedAuthorityCache>,
+    pen_or_group_id: &str,
+    registry_override: Option<Url>,
+    allow_insecure_http: bool,
+) -> anyhow::Result<PreparedPenSync> {
     if let Err(err) = store.sweep_non_active_pen_gmks(keychain) {
         warn!(%err, "sync pre-flight non-Active pen GMK sweep failed");
     }
@@ -239,6 +283,22 @@ pub fn prepare_pen_sync(
     let kem_kp = load_device_hybrid_kem_opt(keychain, rec.group_id)?;
     let has_local_gmk = load_pen_gmk(keychain, rec.group_id)?.is_some();
     let proxy_url = crate::config::load_configured_proxy(store.root_dir(), allow_insecure_http)?;
+    let local_authority_state = if matches!(rec.status, PenLifecycleStatus::Active) && rec.head_seq > 0
+    {
+        match authority_cache {
+            Some(cache) => cache
+                .get_or_load_readonly(store, &rec)
+                .ok()
+                .flatten()
+                .map(|arc| (*arc).clone()),
+            None => store
+                .load_pen_authority_log_readonly(&rec.group_id)
+                .ok()
+                .flatten(),
+        }
+    } else {
+        None
+    };
 
     Ok(PreparedPenSync {
         rec,
@@ -248,6 +308,7 @@ pub fn prepare_pen_sync(
         sk_transport,
         kem_kp,
         has_local_gmk,
+        local_authority_state,
     })
 }
 

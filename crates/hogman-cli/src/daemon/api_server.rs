@@ -67,9 +67,9 @@ use crate::ops::{
     resolve_effective_stream_services, unix_now_secs,
 };
 use crate::state::{
-    AgentResultEnvelope, ClientStore, PenClientRecord, PenLifecycleStatus, delete_agent_result,
-    list_agent_results_filtered, list_inbox_entries_in_dir, list_sealed_secrets_in_dir,
-    validate_agent_result_app, validate_agent_result_content_type,
+    AgentResultEnvelope, ClientStore, PenClientRecord, PenLifecycleStatus, ValidatedAuthorityCache,
+    delete_agent_result, list_agent_results_filtered, list_inbox_entries_in_dir,
+    list_sealed_secrets_in_dir, validate_agent_result_app, validate_agent_result_content_type,
 };
 
 use super::api_pobox::{ApiPoboxSender, ApiProxyPortLookup};
@@ -235,6 +235,7 @@ impl ApiRateLimiter {
 pub(crate) struct ApiServerState {
     pub(crate) state_dir: PathBuf,
     pub(crate) store_lock: Arc<Mutex<()>>,
+    pub(crate) authority_cache: Arc<ValidatedAuthorityCache>,
     pub(crate) config: DeveloperApiConfig,
     pub(crate) event_bus: DaemonEventBus,
     pub(crate) pobox_sender: Arc<dyn ApiPoboxSender>,
@@ -253,6 +254,7 @@ impl ApiServerState {
     pub(crate) fn new(
         state_dir: PathBuf,
         store_lock: Arc<Mutex<()>>,
+        authority_cache: Arc<ValidatedAuthorityCache>,
         config: DeveloperApiConfig,
         event_bus: DaemonEventBus,
         pobox_sender: Arc<dyn ApiPoboxSender>,
@@ -263,6 +265,7 @@ impl ApiServerState {
         Self {
             state_dir,
             store_lock,
+            authority_cache,
             config,
             event_bus,
             pobox_sender,
@@ -511,7 +514,7 @@ fn enforce_post_rate_limit(state: &ApiServerState) -> Result<(), ApiError> {
 /// Verified active pen returned by the single shared authorization extractor.
 struct AuthorizedPen {
     rec: PenClientRecord,
-    authority: AuthorityState,
+    authority: Arc<AuthorityState>,
 }
 
 fn is_authority_active_for_local_device(rec: &PenClientRecord, auth: &AuthorityState) -> bool {
@@ -553,6 +556,7 @@ async fn authorize_active_pen(
     let state_dir = state.state_dir.clone();
     let cfg = state.config.clone();
     let raw_pen_owned = raw_pen.to_owned();
+    let authority_cache = Arc::clone(&state.authority_cache);
 
     let _guard = state.store_lock.lock().await;
     tokio::task::spawn_blocking(move || -> Result<AuthorizedPen, ApiError> {
@@ -635,8 +639,8 @@ async fn authorize_active_pen(
             return Err(ApiError::forbidden("pen is not active"));
         }
 
-        let authority = store
-            .load_pen_authority_log_readonly(&rec.group_id)
+        let authority = authority_cache
+            .get_or_load_readonly(&store, &rec)
             .map_err(|err| {
                 ApiError::internal(format!("failed verifying local authority log: {err}"))
             })?
@@ -663,6 +667,7 @@ async fn load_allowed_active_pens(state: &ApiServerState) -> Result<Vec<Authoriz
     }
     let state_dir = state.state_dir.clone();
     let cfg = state.config.clone();
+    let authority_cache = Arc::clone(&state.authority_cache);
     let _guard = state.store_lock.lock().await;
     tokio::task::spawn_blocking(move || -> Result<Vec<AuthorizedPen>, ApiError> {
         let store = ClientStore::open_readonly(state_dir)
@@ -675,7 +680,7 @@ async fn load_allowed_active_pens(state: &ApiServerState) -> Result<Vec<Authoriz
             if !cfg.is_pen_allowed(&rec.group_id, &rec.pen_slug) {
                 continue;
             }
-            let Ok(Some(authority)) = store.load_pen_authority_log_readonly(&rec.group_id) else {
+            let Ok(Some(authority)) = authority_cache.get_or_load_readonly(&store, rec) else {
                 continue;
             };
             if !is_authority_active_for_local_device(rec, &authority) {
@@ -2012,6 +2017,7 @@ mod tests {
         let state = Arc::new(ApiServerState::new(
             state_dir.clone(),
             Arc::new(Mutex::new(())),
+            Arc::new(ValidatedAuthorityCache::new()),
             DeveloperApiConfig {
                 enabled: true,
                 allowed_pens: vec!["rllab".to_owned()],

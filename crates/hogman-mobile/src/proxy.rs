@@ -349,7 +349,7 @@ async fn handle_connection(
             let _ = upstream.shutdown().await;
             Err(ProxyRejectReason::Cancelled)
         }
-        _ = tokio::io::copy_bidirectional(&mut stream, &mut upstream) => {
+        _ = tokio::io::copy_bidirectional_with_sizes(&mut stream, &mut upstream, 64 * 1024, 64 * 1024) => {
             Ok(())
         }
     }

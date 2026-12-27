@@ -603,7 +603,7 @@ async fn bridge_tcp_streams(
             tokio::select! {
                 biased;
                 _ = stream_cancel.cancelled() => {}
-                _ = tokio::io::copy_bidirectional(&mut quic_stream, &mut tcp) => {}
+                _ = tokio::io::copy_bidirectional_with_sizes(&mut quic_stream, &mut tcp, 64 * 1024, 64 * 1024) => {}
             }
         });
     }

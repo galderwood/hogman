@@ -52,11 +52,12 @@ use hogman_net::transport::PeerEndpointAddr;
 
 use crate::peer_uid::verify_loopback_tcp_peer_uid;
 
-/// Maximum concurrent local TCP or Unix connections forwarded over one `StreamDial` `--bind`.
-pub const MAX_LOCAL_STREAM_FORWARD_CONNS: usize = 32;
+/// Maximum concurrent local TCP or Unix connections forwarded over one `StreamDial` `--bind`
+/// (`2x` headroom over `MAX_STREAM_MAX_PER_PEER = 64` for closing/draining tasks, `PERF-004`).
+pub const MAX_LOCAL_STREAM_FORWARD_CONNS: usize = 128;
 
-/// Copy buffer size per direction during raw bidirectional stream splicing (`32 KiB`).
-const SPLICE_BUF_BYTES: usize = 32 * 1024;
+/// Copy buffer size per direction during raw bidirectional stream splicing (`64 KiB`, `PERF-006`).
+const SPLICE_BUF_BYTES: usize = 64 * 1024;
 
 /// Maximum time to inspect initial bytes in raw `--bind` TCP mode before forwarding (`5 s`).
 pub const RAW_TCP_PREFIX_INSPECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1572,6 +1573,7 @@ impl StreamLocalForwarder {
         let task = tokio::spawn(async move {
             let mut active: JoinSet<()> = JoinSet::new();
             let direct_loss = stream_conn.direct_loss_token();
+            let mut next_permit: Option<tokio::sync::OwnedSemaphorePermit> = None;
 
             loop {
                 tokio::select! {
@@ -1580,7 +1582,13 @@ impl StreamLocalForwarder {
                     _ = direct_loss.cancelled() => break,
                     _ = stream_conn.connection().closed() => break,
                     Some(_) = active.join_next(), if !active.is_empty() => {}
-                    accepted = listener.accept() => {
+                    permit = Arc::clone(&sem).acquire_owned(), if next_permit.is_none() => {
+                        match permit {
+                            Ok(p) => next_permit = Some(p),
+                            Err(_) => break,
+                        }
+                    }
+                    accepted = listener.accept(), if next_permit.is_some() => {
                         let (stream, peer_addr) = match accepted {
                             Ok(pair) => pair,
                             Err(err) => {
@@ -1588,14 +1596,7 @@ impl StreamLocalForwarder {
                                 continue;
                             }
                         };
-                        let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
-                            debug!(
-                                limit = MAX_LOCAL_STREAM_FORWARD_CONNS,
-                                "local ALPN_STREAM TCP forwarder saturated; dropping connection"
-                            );
-                            drop(stream);
-                            continue;
-                        };
+                        let permit = next_permit.take().expect("guarded by is_some()");
                         let conn_ref = Arc::clone(&stream_conn);
                         let preamble_clone = preamble.clone();
                         let conn_cancel = task_cancel.child_token();
@@ -1618,6 +1619,7 @@ impl StreamLocalForwarder {
                 }
             }
 
+            drop(next_permit);
             active.shutdown().await;
         });
 
@@ -1688,6 +1690,7 @@ impl StreamLocalForwarder {
             let _unlink_guard = unlink_guard;
             let mut active: JoinSet<()> = JoinSet::new();
             let direct_loss = stream_conn.direct_loss_token();
+            let mut next_permit: Option<tokio::sync::OwnedSemaphorePermit> = None;
 
             loop {
                 tokio::select! {
@@ -1696,7 +1699,13 @@ impl StreamLocalForwarder {
                     _ = direct_loss.cancelled() => break,
                     _ = stream_conn.connection().closed() => break,
                     Some(_) = active.join_next(), if !active.is_empty() => {}
-                    accepted = listener.accept() => {
+                    permit = Arc::clone(&sem).acquire_owned(), if next_permit.is_none() => {
+                        match permit {
+                            Ok(p) => next_permit = Some(p),
+                            Err(_) => break,
+                        }
+                    }
+                    accepted = listener.accept(), if next_permit.is_some() => {
                         let (stream, _addr) = match accepted {
                             Ok(pair) => pair,
                             Err(err) => {
@@ -1712,14 +1721,7 @@ impl StreamLocalForwarder {
                             drop(stream);
                             continue;
                         }
-                        let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
-                            debug!(
-                                limit = MAX_LOCAL_STREAM_FORWARD_CONNS,
-                                "local ALPN_STREAM Unix forwarder saturated; dropping connection"
-                            );
-                            drop(stream);
-                            continue;
-                        };
+                        let permit = next_permit.take().expect("guarded by is_some()");
                         let conn_ref = Arc::clone(&stream_conn);
                         let preamble_clone = preamble.clone();
                         let conn_cancel = task_cancel.child_token();
@@ -1760,6 +1762,7 @@ impl StreamLocalForwarder {
                 }
             }
 
+            drop(next_permit);
             active.shutdown().await;
         });
 
@@ -1910,6 +1913,16 @@ async fn handle_local_tcp_client(
         res = stream_conn.open_bound_stream(&preamble) => res,
     };
     let Ok((send, recv)) = bound else {
+        if http_mode && !combined_cancel.is_cancelled() {
+            let _ = tokio::time::timeout(Duration::from_secs(1), async {
+                let _ = local_write
+                    .write_all(HTTP_503_SERVICE_UNAVAILABLE_RESPONSE)
+                    .await;
+                let _ = local_write.flush().await;
+                let _ = local_write.shutdown().await;
+            })
+            .await;
+        }
         loss_bridge.abort();
         return;
     };
@@ -2432,5 +2445,174 @@ mod tests {
         assert_eq!(std::fs::read(&reg_file).unwrap(), b"keep-me");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn perf004_tcp_http_forwarder_handles_high_concurrency_and_returns_503_on_denied() {
+        use hogman_net::endpoint::{CaRootMode, ManagedPenEndpoint, PenEndpointConfig};
+        use hogman_net::ensure_crypto_provider;
+        use hogman_net::stream::{StreamBindAck, StreamBindPreamble};
+        use hogman_net::transport::PenTransport;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        const {
+            assert!(
+                MAX_LOCAL_STREAM_FORWARD_CONNS >= 128,
+                "MAX_LOCAL_STREAM_FORWARD_CONNS must stay >= 128 for C=32..64 bursts (PERF-004)"
+            );
+        }
+
+        ensure_crypto_provider();
+        let pen_id = [0x61; 32];
+
+        let mut srv_cfg = PenEndpointConfig::new(pen_id, [11u8; 32], Vec::new());
+        srv_cfg.allow_relay_disabled = true;
+        srv_cfg.ca_mode = CaRootMode::Embedded {
+            extra_roots: Vec::new(),
+        };
+        srv_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+        srv_cfg.alpns = vec![hogman_dag::ALPN_STREAM.to_vec()];
+
+        let mut cli_cfg = PenEndpointConfig::new(pen_id, [12u8; 32], Vec::new());
+        cli_cfg.allow_relay_disabled = true;
+        cli_cfg.ca_mode = CaRootMode::Embedded {
+            extra_roots: Vec::new(),
+        };
+        cli_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+
+        let srv_ep = ManagedPenEndpoint::bind(srv_cfg).await.unwrap();
+        let cli_ep = ManagedPenEndpoint::bind(cli_cfg).await.unwrap();
+        let srv_addr = srv_ep.local_addr();
+
+        let srv_cancel = CancellationToken::new();
+        let srv_cancel_c = srv_cancel.clone();
+        let srv_ep_c = srv_ep.clone();
+        let srv_task = tokio::spawn(async move {
+            loop {
+                let incoming = tokio::select! {
+                    _ = srv_cancel_c.cancelled() => break,
+                    inc = srv_ep_c.endpoint().accept() => match inc {
+                        Some(inc) => inc,
+                        None => break,
+                    }
+                };
+                let conn = match incoming.await {
+                    Ok(c) => c,
+                    Err(_) => continue,
+                };
+                let conn_cancel = srv_cancel_c.clone();
+                tokio::spawn(async move {
+                    loop {
+                        let bi = tokio::select! {
+                            _ = conn_cancel.cancelled() => break,
+                            res = conn.accept_bi() => match res {
+                                Ok(pair) => pair,
+                                Err(_) => break,
+                            }
+                        };
+                        tokio::spawn(async move {
+                            let (mut send, mut recv) = bi;
+                            let Ok(preamble) = StreamBindPreamble::read_from_with_timeout(
+                                &mut recv,
+                                Duration::from_secs(5),
+                            )
+                            .await
+                            else {
+                                return;
+                            };
+                            if preamble.service == "deny-svc" {
+                                let _ = StreamBindAck::denied().write_to(&mut send).await;
+                                let _ = send.finish();
+                                return;
+                            }
+                            let _ = StreamBindAck::ok().write_to(&mut send).await;
+                            let _ = recv.read_to_end(64 * 1024).await;
+                            let _ = send
+                                .write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                                )
+                                .await;
+                            let _ = send.finish();
+                        });
+                    }
+                });
+            }
+        });
+
+        // 1. Burst C=48 concurrent HTTP/1.1 requests through ephemeral `--http` TCP forwarder:
+        //    all 48 must receive `200 OK` with zero premature EOFs.
+        let conn_ok = StreamClientConnection::connect(&cli_ep, &srv_addr, false)
+            .await
+            .expect("connect ok");
+        let fwd_ok = StreamLocalForwarder::start_tcp(
+            "127.0.0.1:0".parse().unwrap(),
+            true,
+            Arc::new(conn_ok),
+            StreamBindPreamble::new("ok-svc").unwrap(),
+            |_| {},
+        )
+        .await
+        .expect("start_tcp ok");
+        let addr_ok = fwd_ok.local_tcp_addr().unwrap();
+
+        let mut tasks = tokio::task::JoinSet::new();
+        for i in 0..48usize {
+            tasks.spawn(async move {
+                let mut tcp = tokio::net::TcpStream::connect(addr_ok).await.unwrap();
+                let req = format!(
+                    "GET /ping/{i} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+                    addr_ok.port()
+                );
+                tcp.write_all(req.as_bytes()).await.unwrap();
+                let mut resp = Vec::new();
+                tcp.read_to_end(&mut resp).await.unwrap();
+                String::from_utf8_lossy(&resp).into_owned()
+            });
+        }
+        let mut ok_count = 0usize;
+        while let Some(res) = tasks.join_next().await {
+            let resp = res.expect("client task");
+            assert!(
+                resp.starts_with("HTTP/1.1 200 OK") && resp.ends_with("\r\n\r\nok"),
+                "expected 200 OK, got: {resp:?}"
+            );
+            ok_count += 1;
+        }
+        assert_eq!(ok_count, 48);
+        fwd_ok.shutdown().await;
+
+        // 2. When remote denies bind in ephemeral `--http` mode, return clean `503` (not raw EOF).
+        let conn_deny = StreamClientConnection::connect(&cli_ep, &srv_addr, false)
+            .await
+            .expect("connect deny");
+        let fwd_deny = StreamLocalForwarder::start_tcp(
+            "127.0.0.1:0".parse().unwrap(),
+            true,
+            Arc::new(conn_deny),
+            StreamBindPreamble::new("deny-svc").unwrap(),
+            |_| {},
+        )
+        .await
+        .expect("start_tcp deny");
+        let addr_deny = fwd_deny.local_tcp_addr().unwrap();
+        let mut tcp = tokio::net::TcpStream::connect(addr_deny).await.unwrap();
+        let req = format!(
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            addr_deny.port()
+        );
+        tcp.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = Vec::new();
+        tcp.read_to_end(&mut resp).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "expected HTTP 503 on Denied bind, got: {resp_str:?}"
+        );
+        fwd_deny.shutdown().await;
+
+        srv_cancel.cancel();
+        let _ = srv_task.await;
+        cli_ep.shutdown().await;
+        srv_ep.shutdown().await;
     }
 }

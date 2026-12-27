@@ -95,8 +95,8 @@ pub const DEFAULT_STREAM_DIRECT_BARRIER_TIMEOUT: Duration = STREAM_DIRECT_BARRIE
 /// so one peer cannot spawn unbounded stalled preamble readers.
 const MAX_INFLIGHT_STREAMS_PER_CONNECTION: usize = 64;
 
-/// Copy buffer size per direction during raw bidirectional stream splicing (`32 KiB`).
-const SPLICE_BUF_BYTES: usize = 32 * 1024;
+/// Copy buffer size per direction during raw bidirectional stream splicing (`64 KiB`, `PERF-006`).
+const SPLICE_BUF_BYTES: usize = 64 * 1024;
 
 pub(crate) struct AbortHandleOnDrop(pub(crate) AbortHandle);
 

@@ -266,7 +266,7 @@ impl HttpProxyServer {
                             // upstream_io immediately closes the upstream TCP/Unix socket!
                             conn_task.abort();
                         }
-                        _ = tokio::io::copy_bidirectional(&mut client_io, &mut upstream_io) => {
+                        _ = tokio::io::copy_bidirectional_with_sizes(&mut client_io, &mut upstream_io, 64 * 1024, 64 * 1024) => {
                             conn_task.abort();
                         }
                     }

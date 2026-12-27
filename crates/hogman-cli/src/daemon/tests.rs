@@ -3429,3 +3429,362 @@ async fn g2_non_host_daemon_pen_endpoint_binds_with_empty_alpns() {
     daemon.shutdown().await;
     let _ = std::fs::remove_dir_all(&state_dir);
 }
+
+#[test]
+fn daemon_evaluate_local_state_transition_wipes_gmk_under_exclusive_state_lock() {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use hogman_dag::{
+        AddDeviceOp, DeletePenOp, DirectorySnapshot, Ed25519SecretKey, GeneratedRecoveryBundle,
+        GenesisOp, Gmk, HybridKemKeyPair, LogOp, MemberProfile, PROTOCOL_VERSION, RevokeDeviceOp,
+        SetDeviceHostOp, SigAlg, UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_directory,
+        sign_device_pop, sign_genesis_freshness_attestation, wrap_gmk,
+    };
+
+    use crate::state::{
+        ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore, LocalFileKeychain,
+        PenClientRecord, PenLifecycleStatus,
+    };
+
+    #[derive(Debug)]
+    struct LockAssertingKeychain {
+        inner: LocalFileKeychain,
+        state_dir: PathBuf,
+        expected_gmk_slot_id: String,
+        saw_gmk_delete: AtomicBool,
+        lock_held_during_gmk_delete: AtomicBool,
+    }
+
+    impl KeychainStore for LockAssertingKeychain {
+        fn store_secret(
+            &self,
+            slot: &KeychainSlot,
+            policy: KeySyncPolicy,
+            secret: &[u8],
+        ) -> crate::Result<()> {
+            self.inner.store_secret(slot, policy, secret)
+        }
+
+        fn load_secret(
+            &self,
+            slot: &KeychainSlot,
+        ) -> crate::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+            self.inner.load_secret(slot)
+        }
+
+        fn delete_secret(&self, slot: &KeychainSlot) -> crate::Result<()> {
+            if slot.slot_id() == self.expected_gmk_slot_id {
+                self.saw_gmk_delete.store(true, Ordering::Release);
+                let lock_path = self.state_dir.join(".state.lock");
+                let probe = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&lock_path)
+                    .expect("open .state.lock during GMK delete");
+                let held = matches!(probe.try_lock(), Err(std::fs::TryLockError::WouldBlock));
+                self.lock_held_during_gmk_delete
+                    .store(held, Ordering::Release);
+            }
+            self.inner.delete_secret(slot)
+        }
+    }
+
+    let make_case = |label: &str| {
+        let mut rnd = [0u8; 6];
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
+            .unwrap();
+        let dir_path =
+            std::env::temp_dir().join(format!("hm-eval-lock-{label}-{}", hex::encode(rnd)));
+        std::fs::create_dir_all(&dir_path).unwrap();
+        let mut store = ClientStore::open(dir_path.clone()).unwrap();
+        let inner_kc = LocalFileKeychain::open(dir_path.join("keys")).unwrap();
+
+        let sk_owner = Ed25519SecretKey::generate().unwrap();
+        let (group_id, rb) = GeneratedRecoveryBundle::generate_for_genesis(
+            &sk_owner.public_key(),
+            WrapAlg::X25519MlKem768,
+        )
+        .unwrap();
+        let owner_dev_sk = Ed25519SecretKey::generate().unwrap();
+        let owner_dev_kem = HybridKemKeyPair::generate().unwrap();
+        let owner_dev_ek = owner_dev_kem.public_key().unwrap();
+        let member_sk = Ed25519SecretKey::generate().unwrap();
+        let member_pk = member_sk.public_key();
+        let member_kem = HybridKemKeyPair::generate().unwrap();
+        let member_ek = member_kem.public_key().unwrap();
+        let gmk1 = Gmk::generate().unwrap();
+        crate::ops::store_pen_gmk(&inner_kc, group_id, &gmk1).unwrap();
+
+        let mut dir_snap = DirectorySnapshot {
+            pen_name: "Lock Test Pen".to_owned(),
+            pen_slug: "lockpen".to_owned(),
+            ..Default::default()
+        };
+        dir_snap.members.insert(
+            owner_dev_sk.public_key(),
+            MemberProfile {
+                handle: "owner".to_owned(),
+                device_name: "host".to_owned(),
+            },
+        );
+        dir_snap.members.insert(
+            member_pk,
+            MemberProfile {
+                handle: "bob".to_owned(),
+                device_name: "laptop".to_owned(),
+            },
+        );
+
+        let now_unix = crate::ops::unix_now_secs();
+        let genesis = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: 1,
+            prev_hash: hogman_dag::EntryHash::ZERO,
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::Genesis(Box::new(GenesisOp {
+                pk_owner: sk_owner.public_key(),
+                owner_key_alg: SigAlg::Ed25519,
+                pk_recovery: rb.pk_recovery,
+                recovery_key_alg: SigAlg::Ed25519,
+                ek_recovery: rb.ek_recovery.clone(),
+                enc_dk_recovery: rb.enc_dk_recovery.clone(),
+                initial_device_pubkey: owner_dev_sk.public_key(),
+                initial_device_key_alg: SigAlg::Ed25519,
+                initial_device_ek: owner_dev_ek.clone(),
+                initial_device_pop: sign_device_pop(&owner_dev_sk, &group_id, &owner_dev_ek)
+                    .unwrap(),
+                initial_device_is_host: false,
+                initial_device_wrap: wrap_gmk(
+                    &gmk1,
+                    &owner_dev_ek,
+                    &group_id,
+                    1,
+                    1,
+                    &owner_dev_sk.public_key(),
+                )
+                .unwrap(),
+                recovery_wrap: wrap_gmk(&gmk1, &rb.ek_recovery, &group_id, 1, 1, &rb.pk_recovery)
+                    .unwrap(),
+                key_commit: compute_key_commit(&group_id, 1, 1, &gmk1),
+                directory: encrypt_directory(
+                    &gmk1,
+                    &group_id,
+                    1,
+                    1,
+                    1,
+                    &sk_owner.public_key(),
+                    &dir_snap,
+                )
+                .unwrap(),
+                min_sig_alg: SigAlg::Ed25519,
+                min_wrap_alg: WrapAlg::X25519MlKem768,
+                freshness_attestation: sign_genesis_freshness_attestation(
+                    &rb.sk_recovery,
+                    group_id,
+                    now_unix - 60,
+                )
+                .unwrap(),
+                owner_ek_hash: None,
+            })),
+        }
+        .sign(&sk_owner)
+        .unwrap();
+        let mut state = hogman_dag::AuthorityState::from_genesis(genesis).unwrap();
+        let add_member = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: 2,
+            prev_hash: state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                device_pubkey: member_pk,
+                device_key_alg: SigAlg::Ed25519,
+                device_ek: member_ek.clone(),
+                device_pop: sign_device_pop(&member_sk, &group_id, &member_ek).unwrap(),
+                is_host: false,
+                device_wrap: wrap_gmk(&gmk1, &member_ek, &group_id, 1, 1, &member_pk).unwrap(),
+            })),
+        }
+        .sign(&sk_owner)
+        .unwrap();
+        state.apply_entry(add_member, None).unwrap();
+
+        let rec = PenClientRecord::new_active(
+            group_id,
+            state.genesis_hash(),
+            "lockpen".to_owned(),
+            "pens.example".to_owned(),
+            member_pk,
+            state.pk_owner(),
+            state.pk_recovery(),
+            state.owner_epoch(),
+            state.recovery_epoch(),
+            state.gmk_epoch(),
+            state.head_seq(),
+            state.head_hash(),
+            Url::parse("https://registry.example.net").unwrap(),
+            Vec::new(),
+            Some(dir_snap.clone()),
+        );
+        store.upsert_pen(rec.clone()).unwrap();
+        let spy = LockAssertingKeychain {
+            inner: inner_kc,
+            state_dir: dir_path.clone(),
+            expected_gmk_slot_id: KeychainSlot::pen_gmk(group_id).slot_id(),
+            saw_gmk_delete: AtomicBool::new(false),
+            lock_held_during_gmk_delete: AtomicBool::new(false),
+        };
+        (dir_path, store, spy, rec, state, sk_owner, rb, dir_snap)
+    };
+
+    // Case 1: Equivocation freeze wipes GMK strictly under exclusive `.state.lock`.
+    {
+        let (dir_path, mut store, spy, rec, mut state, sk_owner, _, _) = make_case("frozen");
+        let conflicting_seq2 = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: rec.group_id,
+            seq: 2,
+            prev_hash: state.genesis_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: LogOp::SetDeviceHost(SetDeviceHostOp {
+                device_pubkey: rec.device_pubkey,
+                is_host: true,
+            }),
+        }
+        .sign(&sk_owner)
+        .unwrap();
+        let _ = state.observe_conflicting_entry(&conflicting_seq2).unwrap();
+        assert!(state.is_frozen());
+
+        let out =
+            super::revocation::evaluate_local_state_transition(&mut store, &spy, &rec, &state, true)
+                .expect("evaluate_local_state_transition frozen");
+        assert!(out.frozen && out.layer0_revocation_confirmed);
+        assert!(spy.saw_gmk_delete.load(Ordering::Acquire));
+        assert!(
+            spy.lock_held_during_gmk_delete.load(Ordering::Acquire),
+            "GMK deletion on Frozen transition MUST execute while exclusive .state.lock is held"
+        );
+        assert_eq!(
+            store.get_pen(&rec.group_id).unwrap().status,
+            PenLifecycleStatus::Frozen { equiv_seq: 2 }
+        );
+        assert!(
+            crate::ops::load_pen_gmk(&spy, rec.group_id)
+                .unwrap()
+                .is_none()
+        );
+        let _ = std::fs::remove_dir_all(&dir_path);
+    }
+
+    // Case 2: Self-revocation wipes GMK strictly under exclusive `.state.lock`.
+    {
+        let (dir_path, mut store, spy, rec, mut state, sk_owner, rb, dir_snap) =
+            make_case("revoked");
+        let gmk2 = Gmk::generate().unwrap();
+        let revoke = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: rec.group_id,
+            seq: 3,
+            prev_hash: state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::RevokeDevice(Box::new(RevokeDeviceOp {
+                device_pubkey: rec.device_pubkey,
+                additional_device_pubkeys: std::collections::BTreeSet::new(),
+                gmk_epoch: 2,
+                key_commit: compute_key_commit(&rec.group_id, 1, 2, &gmk2),
+                recovery_wrap: wrap_gmk(
+                    &gmk2,
+                    &rb.ek_recovery,
+                    &rec.group_id,
+                    1,
+                    2,
+                    &rb.pk_recovery,
+                )
+                .unwrap(),
+                directory: encrypt_directory(
+                    &gmk2,
+                    &rec.group_id,
+                    1,
+                    2,
+                    3,
+                    &sk_owner.public_key(),
+                    &dir_snap,
+                )
+                .unwrap(),
+            })),
+        }
+        .sign(&sk_owner)
+        .unwrap();
+        state.apply_entry(revoke, None).unwrap();
+
+        let out =
+            super::revocation::evaluate_local_state_transition(&mut store, &spy, &rec, &state, true)
+                .expect("evaluate_local_state_transition revoked");
+        assert!(out.revoked && out.layer0_revocation_confirmed);
+        assert!(spy.saw_gmk_delete.load(Ordering::Acquire));
+        assert!(
+            spy.lock_held_during_gmk_delete.load(Ordering::Acquire),
+            "GMK deletion on Quarantined transition MUST execute while exclusive .state.lock is held"
+        );
+        assert!(store.get_pen(&rec.group_id).unwrap().is_quarantined());
+        let _ = std::fs::remove_dir_all(&dir_path);
+    }
+
+    // Case 3: PendingDelete wipes GMK strictly under exclusive `.state.lock`.
+    {
+        let (dir_path, mut store, spy, rec, mut state, sk_owner, _, _) = make_case("pending-delete");
+        let pd = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: rec.group_id,
+            seq: 3,
+            prev_hash: state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: LogOp::DeletePen(DeletePenOp {
+                requested_at_unix: 1_700_000_000,
+            }),
+        }
+        .sign(&sk_owner)
+        .unwrap();
+        state.apply_entry(pd, None).unwrap();
+
+        let out =
+            super::revocation::evaluate_local_state_transition(&mut store, &spy, &rec, &state, true)
+                .expect("evaluate_local_state_transition pending_delete");
+        assert!(out.pending_delete && out.layer0_revocation_confirmed);
+        assert!(spy.saw_gmk_delete.load(Ordering::Acquire));
+        assert!(
+            spy.lock_held_during_gmk_delete.load(Ordering::Acquire),
+            "GMK deletion on PendingDelete transition MUST execute while exclusive .state.lock is held"
+        );
+        assert!(store.get_pen(&rec.group_id).unwrap().is_pending_delete());
+        let _ = std::fs::remove_dir_all(&dir_path);
+    }
+}

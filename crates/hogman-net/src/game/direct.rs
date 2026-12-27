@@ -120,6 +120,16 @@ pub fn is_direct_selected(conn: &Connection) -> bool {
     conn.paths().iter().any(|p| p.is_selected() && p.is_ip())
 }
 
+/// Returns `true` iff `conn` currently has a selected non-IP (e.g. relay) path.
+fn has_selected_non_ip_path(conn: &Connection) -> bool {
+    conn.paths().iter().any(|p| p.is_selected() && !p.is_ip())
+}
+
+/// Returns `true` iff `conn` currently has at least one open direct IP path.
+fn has_open_direct_ip_path(conn: &Connection) -> bool {
+    conn.paths().iter().any(|p| p.is_ip())
+}
+
 /// Reason why [`watch_direct_only`] terminated a game connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DirectLossReason {
@@ -371,41 +381,176 @@ pub fn should_close_on_selected_path(remote_is_ip: bool) -> bool {
     !remote_is_ip
 }
 
+/// Action taken by [`watch_direct_only`] when an IP path closes on a direct-only connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum IpPathClosedAction {
+    /// Another direct IP path is already selected, or the closed path was non-IP.
+    Ignore,
+    /// Another direct IP path is already open and no non-IP/relay path is selected while
+    /// `iroh`'s `RemoteStateActor` synchronously transitions selection between
+    /// `record_abandoned` (`selected = None`) and `select_path()` in the same actor turn.
+    AwaitDirectHandoff,
+    /// No other open direct IP path remains (or a non-IP/relay path is already selected):
+    /// close the connection immediately with zero delay.
+    CloseImmediately,
+}
+
+#[inline]
+pub(crate) fn classify_ip_path_closed(
+    remote_is_ip: bool,
+    direct_still_selected: bool,
+    non_ip_selected: bool,
+    other_open_ip_path_exists: bool,
+) -> IpPathClosedAction {
+    if !remote_is_ip || direct_still_selected {
+        return IpPathClosedAction::Ignore;
+    }
+    if !non_ip_selected && other_open_ip_path_exists {
+        IpPathClosedAction::AwaitDirectHandoff
+    } else {
+        IpPathClosedAction::CloseImmediately
+    }
+}
+
+/// Maximum time [`watch_direct_only`] waits for `iroh`'s synchronous `record_abandoned` ->
+/// `select_path` direct-IP handoff when another direct IP path is already open and no non-IP
+/// path is selected. Fails closed immediately on any non-IP selection, loss of remaining open
+/// IP paths, or deadline expiry.
+const DIRECT_IP_HANDOFF_GRACE: Duration = Duration::from_millis(50);
+
+async fn await_direct_ip_handoff(
+    conn: &Connection,
+    events: &mut iroh::endpoint::PathEventStream,
+) -> std::result::Result<(), DirectLossReason> {
+    let deadline = tokio::time::Instant::now() + DIRECT_IP_HANDOFF_GRACE;
+    loop {
+        if is_direct_selected(conn) {
+            return Ok(());
+        }
+        if has_selected_non_ip_path(conn) {
+            warn!(
+                "ALPN_GAME selected non-IP path during direct IP handoff; terminating connection immediately"
+            );
+            conn.close(
+                VarInt::from_u32(GAME_CLOSE_CODE_RELAY_FALLBACK),
+                b"direct IP path required",
+            );
+            return Err(DirectLossReason::SelectedRelay);
+        }
+        if !has_open_direct_ip_path(conn) {
+            warn!(
+                "ALPN_GAME direct IP path closed with no direct path remaining; terminating connection immediately"
+            );
+            conn.close(
+                VarInt::from_u32(GAME_CLOSE_CODE_RELAY_FALLBACK),
+                b"direct path closed",
+            );
+            return Err(DirectLossReason::DirectPathClosed);
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            warn!(
+                "ALPN_GAME direct IP handoff did not select a direct path within {} ms; terminating connection",
+                DIRECT_IP_HANDOFF_GRACE.as_millis()
+            );
+            conn.close(
+                VarInt::from_u32(GAME_CLOSE_CODE_RELAY_FALLBACK),
+                b"direct path closed",
+            );
+            return Err(DirectLossReason::DirectPathClosed);
+        }
+
+        match tokio::time::timeout(remaining, events.next()).await {
+            Ok(Some(PathEvent::Selected { remote_addr, .. })) => {
+                if should_close_on_selected_path(remote_addr.is_ip()) {
+                    warn!("ALPN_GAME selected non-IP path; terminating connection immediately");
+                    conn.close(
+                        VarInt::from_u32(GAME_CLOSE_CODE_RELAY_FALLBACK),
+                        b"direct IP path required",
+                    );
+                    return Err(DirectLossReason::SelectedRelay);
+                }
+                return Ok(());
+            }
+            Ok(Some(_)) => {
+                // Re-evaluate live `conn.paths()` snapshot on next iteration.
+            }
+            Ok(None) => {
+                return Err(DirectLossReason::ConnectionClosed);
+            }
+            Err(_) => {
+                if is_direct_selected(conn) {
+                    return Ok(());
+                }
+                warn!(
+                    "ALPN_GAME direct IP handoff timed out without a selected direct path; terminating connection"
+                );
+                conn.close(
+                    VarInt::from_u32(GAME_CLOSE_CODE_RELAY_FALLBACK),
+                    b"direct path closed",
+                );
+                return Err(DirectLossReason::DirectPathClosed);
+            }
+        }
+    }
+}
+
 /// Spawns a monitor task watching `conn.path_events()` and immediately closing `conn`
 /// if its selected direct IP path closes (leaving no selected direct IP path) or
 /// transmission falls back to a relay path.
 ///
 /// This bounds any transient relay spillover strictly to the clamped `<= 256 KiB`
-/// `ALPN_GAME` window while tolerating secondary interface path pruning on multi-homed hosts.
+/// `ALPN_GAME` window while tolerating secondary interface path pruning and synchronous
+/// direct-IP-to-direct-IP handoffs on multi-homed hosts.
 pub fn watch_direct_only(conn: Connection) -> DirectPathGuard {
     let (loss_tx, loss_rx) = oneshot::channel();
     let handle = tokio::spawn(async move {
         let mut events = conn.path_events();
         if !is_direct_selected(&conn) {
-            warn!("ALPN_GAME connection has no selected direct path; closing immediately");
-            conn.close(
-                VarInt::from_u32(GAME_CLOSE_CODE_RELAY_FALLBACK),
-                b"direct path required",
-            );
-            let _ = loss_tx.send(DirectLossReason::SelectedRelay);
-            return;
+            if !has_selected_non_ip_path(&conn) && has_open_direct_ip_path(&conn) {
+                if let Err(reason) = await_direct_ip_handoff(&conn, &mut events).await {
+                    let _ = loss_tx.send(reason);
+                    return;
+                }
+            } else {
+                warn!("ALPN_GAME connection has no selected direct path; closing immediately");
+                conn.close(
+                    VarInt::from_u32(GAME_CLOSE_CODE_RELAY_FALLBACK),
+                    b"direct path required",
+                );
+                let _ = loss_tx.send(DirectLossReason::SelectedRelay);
+                return;
+            }
         }
 
         while let Some(ev) = events.next().await {
             match ev {
-                PathEvent::Closed { remote_addr, .. }
-                    if should_close_on_ip_path_closed(
+                PathEvent::Closed { remote_addr, .. } => {
+                    match classify_ip_path_closed(
                         remote_addr.is_ip(),
                         is_direct_selected(&conn),
-                    ) =>
-                {
-                    warn!("ALPN_GAME direct IP path closed with no direct path selected; terminating connection immediately");
-                    conn.close(
-                        VarInt::from_u32(GAME_CLOSE_CODE_RELAY_FALLBACK),
-                        b"direct path closed",
-                    );
-                    let _ = loss_tx.send(DirectLossReason::DirectPathClosed);
-                    return;
+                        has_selected_non_ip_path(&conn),
+                        has_open_direct_ip_path(&conn),
+                    ) {
+                        IpPathClosedAction::Ignore => {}
+                        IpPathClosedAction::CloseImmediately => {
+                            warn!(
+                                "ALPN_GAME direct IP path closed with no direct path selected; terminating connection immediately"
+                            );
+                            conn.close(
+                                VarInt::from_u32(GAME_CLOSE_CODE_RELAY_FALLBACK),
+                                b"direct path closed",
+                            );
+                            let _ = loss_tx.send(DirectLossReason::DirectPathClosed);
+                            return;
+                        }
+                        IpPathClosedAction::AwaitDirectHandoff => {
+                            if let Err(reason) = await_direct_ip_handoff(&conn, &mut events).await {
+                                let _ = loss_tx.send(reason);
+                                return;
+                            }
+                        }
+                    }
                 }
                 PathEvent::Selected { remote_addr, .. }
                     if should_close_on_selected_path(remote_addr.is_ip()) =>
@@ -419,13 +564,20 @@ pub fn watch_direct_only(conn: Connection) -> DirectPathGuard {
                     return;
                 }
                 PathEvent::Lagged { .. } if !is_direct_selected(&conn) => {
-                    warn!("ALPN_GAME path events lagged and direct path lost; closing");
-                    conn.close(
-                        VarInt::from_u32(GAME_CLOSE_CODE_RELAY_FALLBACK),
-                        b"direct path lost",
-                    );
-                    let _ = loss_tx.send(DirectLossReason::SelectedRelay);
-                    return;
+                    if !has_selected_non_ip_path(&conn) && has_open_direct_ip_path(&conn) {
+                        if let Err(reason) = await_direct_ip_handoff(&conn, &mut events).await {
+                            let _ = loss_tx.send(reason);
+                            return;
+                        }
+                    } else {
+                        warn!("ALPN_GAME path events lagged and direct path lost; closing");
+                        conn.close(
+                            VarInt::from_u32(GAME_CLOSE_CODE_RELAY_FALLBACK),
+                            b"direct path lost",
+                        );
+                        let _ = loss_tx.send(DirectLossReason::SelectedRelay);
+                        return;
+                    }
                 }
                 _ => {}
             }

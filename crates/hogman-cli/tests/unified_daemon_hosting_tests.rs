@@ -34,7 +34,6 @@ use rustls_pki_types::{CertificateDer, ServerName};
 use serde_json::Value;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::process::Command;
 use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 
@@ -94,34 +93,449 @@ impl Drop for TempDirGuard {
     }
 }
 
-async fn run_hogman(state_dir: &Path, args: &[&str]) -> (bool, String, String) {
-    let out = Command::new(hogman_bin())
-        .env("HOGMAN_STATE_DIR", state_dir)
+const DEFAULT_SUBPROCESS_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_CAPTURED_SUBPROCESS_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CAPTURED_CHILD_BYTES: usize = 256 * 1024;
+
+struct CommandOutput {
+    status: std::process::ExitStatus,
+    stdout: String,
+    stderr: String,
+}
+
+fn append_bounded_bytes(buf: &std::sync::Mutex<Vec<u8>>, chunk: &[u8], cap: usize) {
+    let mut guard = buf.lock().unwrap_or_else(|e| e.into_inner());
+    let remaining = cap.saturating_sub(guard.len());
+    if remaining > 0 {
+        let take = chunk.len().min(remaining);
+        guard.extend_from_slice(&chunk[..take]);
+    }
+}
+
+fn spawn_pipe_drain_thread<R: std::io::Read + Send + 'static>(
+    mut reader: R,
+    buf: Arc<std::sync::Mutex<Vec<u8>>>,
+    cap: usize,
+) -> std::sync::mpsc::Receiver<()> {
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut chunk = [0u8; 4096];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => append_bounded_bytes(&buf, &chunk[..n], cap),
+            }
+        }
+        let _ = done_tx.send(());
+    });
+    done_rx
+}
+
+/// Runs a `std::process::Command` inside `tokio::task::spawn_blocking` using bounded
+/// `try_wait()` polling and dedicated pipe-draining OS threads — immune to Tokio's
+/// process-wide Unix `SIGCHLD` socketpair races across parallel `#[tokio::test]` runtimes
+/// (`I-158`). Kills + reaps the child and panics with partial stdout/stderr on timeout.
+async fn run_std_command_timeout(
+    phase: &str,
+    mut cmd: std::process::Command,
+    timeout: Duration,
+) -> CommandOutput {
+    let phase_owned = phase.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let started = std::time::Instant::now();
+        let deadline = started + timeout;
+        let cmd_desc = format!("{cmd:?}");
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd
+            .spawn()
+            .unwrap_or_else(|err| panic!("phase '{phase_owned}': failed spawning {cmd_desc}: {err}"));
+        let pid = child.id();
+
+        let stdout_buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let stderr_buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let stdout_done = child.stdout.take().map(|out| {
+            spawn_pipe_drain_thread(out, Arc::clone(&stdout_buf), MAX_CAPTURED_SUBPROCESS_BYTES)
+        });
+        let stderr_done = child.stderr.take().map(|err| {
+            spawn_pipe_drain_thread(err, Arc::clone(&stderr_buf), MAX_CAPTURED_SUBPROCESS_BYTES)
+        });
+
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        break None;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    panic!(
+                        "phase '{phase_owned}': try_wait failed for pid={pid} ({cmd_desc}): {err}"
+                    );
+                }
+            }
+        };
+
+        let Some(status) = status else {
+            let _ = child.kill();
+            let _ = child.wait();
+            if let Some(rx) = stdout_done {
+                let _ = rx.recv_timeout(Duration::from_millis(500));
+            }
+            if let Some(rx) = stderr_done {
+                let _ = rx.recv_timeout(Duration::from_millis(500));
+            }
+            let partial_stdout = String::from_utf8_lossy(
+                &stdout_buf.lock().unwrap_or_else(|e| e.into_inner()),
+            )
+            .into_owned();
+            let partial_stderr = String::from_utf8_lossy(
+                &stderr_buf.lock().unwrap_or_else(|e| e.into_inner()),
+            )
+            .into_owned();
+            panic!(
+                "phase '{phase_owned}': subprocess pid={pid} timed out after {:?} (limit {:?})\ncmd: {cmd_desc}\npartial stdout:\n{partial_stdout}\npartial stderr:\n{partial_stderr}",
+                started.elapsed(),
+                timeout
+            );
+        };
+
+        if let Some(rx) = stdout_done {
+            let _ = rx.recv_timeout(Duration::from_secs(2));
+        }
+        if let Some(rx) = stderr_done {
+            let _ = rx.recv_timeout(Duration::from_secs(2));
+        }
+        let stdout = String::from_utf8_lossy(
+            &stdout_buf.lock().unwrap_or_else(|e| e.into_inner()),
+        )
+        .into_owned();
+        let stderr = String::from_utf8_lossy(
+            &stderr_buf.lock().unwrap_or_else(|e| e.into_inner()),
+        )
+        .into_owned();
+        CommandOutput {
+            status,
+            stdout,
+            stderr,
+        }
+    })
+    .await
+    .unwrap_or_else(|err| panic!("phase '{phase}': subprocess blocking task panicked: {err}"))
+}
+
+#[allow(dead_code)]
+async fn step_timeout<T, F>(phase: &str, timeout: Duration, fut: F) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    tokio::time::timeout(timeout, fut)
+        .await
+        .unwrap_or_else(|_| panic!("phase '{phase}' timed out after {timeout:?}"))
+}
+
+/// RAII child process guard backed strictly by `std::process::Child` (never `tokio::process`).
+/// Continuously drains stdout/stderr on OS threads and unconditionally sends `SIGKILL` + `wait()`
+/// on `Drop` if still running so a panic or timeout never leaks orphaned child processes (`I-158`).
+struct TestChildGuard {
+    label: String,
+    pid: u32,
+    child: Arc<std::sync::Mutex<Option<std::process::Child>>>,
+    stdout_buf: Arc<std::sync::Mutex<Vec<u8>>>,
+    stderr_buf: Arc<std::sync::Mutex<Vec<u8>>>,
+    stdout_lines_rx: tokio::sync::mpsc::UnboundedReceiver<String>,
+}
+
+#[allow(dead_code)]
+impl TestChildGuard {
+    fn spawn(label: impl Into<String>, mut cmd: std::process::Command) -> Self {
+        let label = label.into();
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd
+            .spawn()
+            .unwrap_or_else(|err| panic!("failed spawning child '{label}': {err}"));
+        let pid = child.id();
+
+        let stdout_buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let stderr_buf = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let (line_tx, line_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        if let Some(stdout) = child.stdout.take() {
+            let stdout_buf_clone = Arc::clone(&stdout_buf);
+            std::thread::spawn(move || {
+                use std::io::BufRead;
+                let mut reader = std::io::BufReader::new(stdout);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            append_bounded_bytes(
+                                &stdout_buf_clone,
+                                line.as_bytes(),
+                                MAX_CAPTURED_CHILD_BYTES,
+                            );
+                            let trimmed = line
+                                .trim_end_matches('\n')
+                                .trim_end_matches('\r')
+                                .to_owned();
+                            let _ = line_tx.send(trimmed);
+                        }
+                    }
+                }
+            });
+        }
+        if let Some(stderr) = child.stderr.take() {
+            let _ = spawn_pipe_drain_thread(stderr, Arc::clone(&stderr_buf), MAX_CAPTURED_CHILD_BYTES);
+        }
+
+        Self {
+            label,
+            pid,
+            child: Arc::new(std::sync::Mutex::new(Some(child))),
+            stdout_buf,
+            stderr_buf,
+            stdout_lines_rx: line_rx,
+        }
+    }
+
+    fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    fn try_status(&self) -> Option<std::process::ExitStatus> {
+        let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        let child = guard.as_mut()?;
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                *guard = None;
+                Some(st)
+            }
+            _ => None,
+        }
+    }
+
+    fn captured_stdout(&self) -> String {
+        String::from_utf8_lossy(&self.stdout_buf.lock().unwrap_or_else(|e| e.into_inner()))
+            .into_owned()
+    }
+
+    fn captured_stderr(&self) -> String {
+        String::from_utf8_lossy(&self.stderr_buf.lock().unwrap_or_else(|e| e.into_inner()))
+            .into_owned()
+    }
+
+    async fn read_stdout_until<F>(
+        &mut self,
+        phase: &str,
+        timeout: Duration,
+        mut on_line: F,
+    ) -> Result<bool, String>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        let started = std::time::Instant::now();
+        let res = tokio::time::timeout(timeout, async {
+            while let Some(line) = self.stdout_lines_rx.recv().await {
+                if on_line(&line) {
+                    return true;
+                }
+            }
+            false
+        })
+        .await;
+        match res {
+            Ok(matched) => Ok(matched),
+            Err(_) => Err(format!(
+                "phase '{phase}': timed out after {:?} (limit {:?}) waiting for stdout from '{}' (pid={})\nstdout:\n{}\nstderr:\n{}",
+                started.elapsed(),
+                timeout,
+                self.label,
+                self.pid,
+                self.captured_stdout(),
+                self.captured_stderr()
+            )),
+        }
+    }
+
+    #[cfg(unix)]
+    async fn send_sigint(&self, phase: &str, timeout: Duration) {
+        let mut cmd = std::process::Command::new("kill");
+        cmd.args(["-INT", &self.pid.to_string()]);
+        let out = run_std_command_timeout(phase, cmd, timeout).await;
+        assert!(
+            out.status.success(),
+            "phase '{phase}': kill -INT {} for '{}' failed (status={:?})\nstdout:\n{}\nstderr:\n{}",
+            self.pid,
+            self.label,
+            out.status,
+            out.stdout,
+            out.stderr
+        );
+    }
+
+    async fn wait_for_exit_timeout(
+        &mut self,
+        phase: &str,
+        timeout: Duration,
+    ) -> Result<std::process::ExitStatus, String> {
+        let child_arc = Arc::clone(&self.child);
+        let label = self.label.clone();
+        let pid = self.pid;
+        let phase_owned = phase.to_owned();
+        let stdout_buf = Arc::clone(&self.stdout_buf);
+        let stderr_buf = Arc::clone(&self.stderr_buf);
+
+        tokio::task::spawn_blocking(move || {
+            let started = std::time::Instant::now();
+            let deadline = started + timeout;
+            loop {
+                {
+                    let mut guard = child_arc.lock().unwrap_or_else(|e| e.into_inner());
+                    let Some(child) = guard.as_mut() else {
+                        return Err(format!(
+                            "phase '{phase_owned}': child '{label}' (pid={pid}) was already reaped"
+                        ));
+                    };
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            *guard = None;
+                            return Ok(status);
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            return Err(format!(
+                                "phase '{phase_owned}': try_wait failed for '{label}' (pid={pid}): {err}"
+                            ));
+                        }
+                    }
+                }
+                if std::time::Instant::now() >= deadline {
+                    let stdout = String::from_utf8_lossy(
+                        &stdout_buf.lock().unwrap_or_else(|e| e.into_inner()),
+                    )
+                    .into_owned();
+                    let stderr = String::from_utf8_lossy(
+                        &stderr_buf.lock().unwrap_or_else(|e| e.into_inner()),
+                    )
+                    .into_owned();
+                    return Err(format!(
+                        "phase '{phase_owned}': child '{label}' (pid={pid}) did not exit within {:?} (elapsed {:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                        timeout,
+                        started.elapsed()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        })
+        .await
+        .unwrap_or_else(|err| {
+            Err(format!(
+                "phase '{phase}': wait_for_exit_timeout task panicked for '{}' (pid={}): {err}",
+                self.label, self.pid
+            ))
+        })
+    }
+
+    async fn kill_and_wait(&mut self, phase: &str, timeout: Duration) {
+        let child_arc = Arc::clone(&self.child);
+        let label = self.label.clone();
+        let pid = self.pid;
+        let phase_owned = phase.to_owned();
+        let res = tokio::task::spawn_blocking(move || {
+            let taken = {
+                let mut guard = child_arc.lock().unwrap_or_else(|e| e.into_inner());
+                guard.take()
+            };
+            let Some(mut child) = taken else {
+                return Ok(());
+            };
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                return Ok(());
+            }
+            let _ = child.kill();
+            let deadline = std::time::Instant::now() + timeout;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => return Ok(()),
+                    Ok(None) => {
+                        if std::time::Instant::now() >= deadline {
+                            let _ = child.wait();
+                            return Err(format!(
+                                "phase '{phase_owned}': child '{label}' (pid={pid}) did not reap within {timeout:?} after SIGKILL"
+                            ));
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(err) => {
+                        return Err(format!(
+                            "phase '{phase_owned}': try_wait after kill failed for '{label}' (pid={pid}): {err}"
+                        ));
+                    }
+                }
+            }
+        })
+        .await;
+        if let Ok(Err(msg)) = res {
+            panic!("{msg}");
+        }
+    }
+}
+
+impl Drop for TestChildGuard {
+    fn drop(&mut self) {
+        let mut guard = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(mut child) = guard.take()
+            && !matches!(child.try_wait(), Ok(Some(_)))
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+async fn run_hogman_timeout(
+    state_dir: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> (bool, String, String) {
+    let mut cmd = std::process::Command::new(hogman_bin());
+    cmd.env("HOGMAN_STATE_DIR", state_dir)
         .env("HOGMAN_NO_SERVICE", "1")
         .env("HOGMAN_CERT_WAIT_TIMEOUT_MS", "200")
         .env("NO_COLOR", "1")
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await
-        .expect("spawn hogman");
-    (
-        out.status.success(),
-        String::from_utf8_lossy(&out.stdout).into_owned(),
-        String::from_utf8_lossy(&out.stderr).into_owned(),
-    )
+        .args(args);
+    let phase = format!("hogman {}", args.join(" "));
+    let out = run_std_command_timeout(&phase, cmd, timeout).await;
+    (out.status.success(), out.stdout, out.stderr)
 }
 
-async fn run_hogman_json(state_dir: &Path, args: &[&str]) -> Value {
-    let (ok, stdout, stderr) = run_hogman(state_dir, args).await;
+async fn run_hogman(state_dir: &Path, args: &[&str]) -> (bool, String, String) {
+    run_hogman_timeout(state_dir, args, DEFAULT_SUBPROCESS_TIMEOUT).await
+}
+
+#[allow(dead_code)]
+async fn run_hogman_json_timeout(state_dir: &Path, args: &[&str], timeout: Duration) -> Value {
+    let (ok, stdout, stderr) = run_hogman_timeout(state_dir, args, timeout).await;
     assert!(
         ok,
         "hogman {args:?} failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
     serde_json::from_str(&stdout)
         .unwrap_or_else(|e| panic!("invalid JSON from hogman {args:?}: {e}\nstdout:\n{stdout}"))
+}
+
+async fn run_hogman_json(state_dir: &Path, args: &[&str]) -> Value {
+    run_hogman_json_timeout(state_dir, args, DEFAULT_SUBPROCESS_TIMEOUT).await
 }
 
 fn store_self_signed_cert_in_pen_acme(acme_dir: &Path, fqdn: &str) -> CertificateDer<'static> {
@@ -1496,14 +1910,16 @@ async fn e2e_s1_s2_s3_s7_sealed_hogman_hostd_subprocess_isolation() {
     let tmp = TempDirGuard::new("sealed-bin");
 
     // S7: Top-level `hogman --help` hides `hostd` from casual pen sharing help.
-    let help_out = Command::new(hogman_bin())
-        .arg("--help")
-        .env("NO_COLOR", "1")
-        .output()
-        .await
-        .expect("run hogman --help");
+    let mut help_cmd = std::process::Command::new(hogman_bin());
+    help_cmd.arg("--help").env("NO_COLOR", "1");
+    let help_out = run_std_command_timeout(
+        "s7 hogman --help",
+        help_cmd,
+        DEFAULT_SUBPROCESS_TIMEOUT,
+    )
+    .await;
     assert!(help_out.status.success());
-    let help_text = String::from_utf8_lossy(&help_out.stdout);
+    let help_text = &help_out.stdout;
     assert!(
         !help_text
             .lines()
@@ -1512,26 +1928,30 @@ async fn e2e_s1_s2_s3_s7_sealed_hogman_hostd_subprocess_isolation() {
     );
 
     // S3: `hogman hostd update` exits non-zero without touching client/updater code.
-    let update_out = Command::new(hogman_bin())
-        .args(["hostd", "update"])
-        .env_clear()
-        .output()
-        .await
-        .expect("run hogman hostd update");
+    let mut update_cmd = std::process::Command::new(hogman_bin());
+    update_cmd.args(["hostd", "update"]).env_clear();
+    let update_out = run_std_command_timeout(
+        "s3 hogman hostd update",
+        update_cmd,
+        DEFAULT_SUBPROCESS_TIMEOUT,
+    )
+    .await;
     assert!(
         !update_out.status.success(),
         "S3: `hogman hostd update` must exit non-zero"
     );
 
     // `hogman hostd --version` exits 0 with crate version (with env cleared!).
-    let ver_out = Command::new(hogman_bin())
-        .args(["hostd", "--version"])
-        .env_clear()
-        .output()
-        .await
-        .expect("run hogman hostd --version");
+    let mut ver_cmd = std::process::Command::new(hogman_bin());
+    ver_cmd.args(["hostd", "--version"]).env_clear();
+    let ver_out = run_std_command_timeout(
+        "hogman hostd --version",
+        ver_cmd,
+        DEFAULT_SUBPROCESS_TIMEOUT,
+    )
+    .await;
     assert!(ver_out.status.success());
-    let ver_text = String::from_utf8_lossy(&ver_out.stdout);
+    let ver_text = &ver_out.stdout;
     assert!(
         ver_text.contains(env!("CARGO_PKG_VERSION")),
         "expected crate version in `hogman hostd --version`, got: {ver_text}"
@@ -1645,36 +2065,40 @@ async fn e2e_s1_s2_s3_s7_sealed_hogman_hostd_subprocess_isolation() {
         ),
     ] {
         let _ = std::fs::remove_file(&pid_path);
-        let mut cmd = Command::new(hogman_bin());
-        cmd.env_clear()
-            .args([
-                "hostd",
-                "serve",
-                "--config",
-                hostd_cfg_path.to_str().unwrap(),
-                "--allow-insecure-http",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        let mut cmd = std::process::Command::new(hogman_bin());
+        cmd.env_clear().args([
+            "hostd",
+            "serve",
+            "--config",
+            hostd_cfg_path.to_str().unwrap(),
+            "--allow-insecure-http",
+        ]);
         if let Some(h) = home_val {
             cmd.env("HOME", h);
         }
-        let mut child = cmd.spawn().expect("spawn sealed hogman hostd serve");
+        let mut child = TestChildGuard::spawn(format!("sealed-hostd-{label}"), cmd);
 
-        let started = wait_until(Duration::from_secs(8), || async { pid_path.is_file() }).await;
+        let started = wait_until(Duration::from_secs(12), || async { pid_path.is_file() }).await;
         if !started {
-            let _ = child.kill().await;
-            let out = child.wait_with_output().await.unwrap();
+            child
+                .kill_and_wait(
+                    &format!("kill sealed hostd after startup timeout ({label})"),
+                    Duration::from_secs(10),
+                )
+                .await;
             panic!(
                 "S1/S2 ({label}): sealed `hogman hostd serve` failed to write pid_file:\nstdout:\n{}\nstderr:\n{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr),
+                child.captured_stdout(),
+                child.captured_stderr(),
             );
         }
 
-        let _ = child.kill().await;
-        let _ = child.wait().await;
+        child
+            .kill_and_wait(
+                &format!("stop sealed hostd ({label})"),
+                Duration::from_secs(10),
+            )
+            .await;
 
         // Verify ZERO client state artifacts were created in sealed_dir!
         for forbidden in [
@@ -2607,14 +3031,17 @@ async fn e2e_p2_3_equivocation_push_to_embedded_host_freezes_daemon_and_tears_do
     let (send, recv) = conn.open_bi().await.expect("open push bi-stream");
     let bi = hogman_cli::blind_proxy::JoinedBiStream::new(send, recv);
     let item = LogPushItem::from_entry(&conflicting_seq2, None).unwrap();
+    let push_start = std::time::Instant::now();
     // Host rejects the push with Equivocation after freezing AND forwards the proof to the daemon!
-    let _ = send_direct_log_push(bi, vec![item]).await;
+    let push_res = send_direct_log_push(bi, vec![item]).await;
+    let push_res_diag = format!("{push_res:?}");
+    drop(conn);
 
     // Wait for daemon to tear down the pen's proxy + endpoint AND finish persisting
     // PenLifecycleStatus::Frozen, frozen authority log, and wiped GMK (avoids racing
     // in-memory teardown vs on-disk persistence under parallel load).
     let daemon_ref = &daemon;
-    let torn_down = wait_until(Duration::from_secs(5), || {
+    let torn_down = wait_until(Duration::from_secs(15), || {
         let host_dir = host_dir.clone();
         async move {
             if daemon_ref.pen_proxy_addr(&gid).await.is_some()
@@ -2639,9 +3066,7 @@ async fn e2e_p2_3_equivocation_push_to_embedded_host_freezes_daemon_and_tears_do
             if !log_frozen {
                 return false;
             }
-            let Ok(post_kc) = LocalFileKeychain::open(host_dir.join("keys")) else {
-                return false;
-            };
+            let post_kc = LocalFileKeychain::open_readonly(host_dir.join("keys"));
             post_kc
                 .load_secret(&KeychainSlot::pen_gmk(gid))
                 .ok()
@@ -2649,9 +3074,55 @@ async fn e2e_p2_3_equivocation_push_to_embedded_host_freezes_daemon_and_tears_do
         }
     })
     .await;
+    if !torn_down {
+        let elapsed = push_start.elapsed();
+        let proxy_addr = daemon.pen_proxy_addr(&gid).await;
+        let local_addr = daemon.pen_local_addr(&gid).await;
+        let (is_frozen, store_status_diag, log_frozen, log_diag) =
+            match ClientStore::open_readonly(host_dir.clone()) {
+                Ok(post_store) => {
+                    let status = post_store.get_pen(&gid).map(|r| r.status.clone());
+                    let is_frozen = status
+                        .as_ref()
+                        .is_some_and(|s| *s == PenLifecycleStatus::Frozen { equiv_seq: 2 });
+                    let log_res = post_store.load_pen_authority_log_readonly(&gid);
+                    let log_frozen = log_res
+                        .as_ref()
+                        .ok()
+                        .and_then(|opt| opt.as_ref())
+                        .is_some_and(|st| st.is_frozen() && st.equiv_seq() == Some(2));
+                    let log_diag = match log_res {
+                        Ok(Some(st)) => format!(
+                            "Some(is_frozen={}, equiv_seq={:?}, head_seq={})",
+                            st.is_frozen(),
+                            st.equiv_seq(),
+                            st.head_seq()
+                        ),
+                        Ok(None) => "None".to_owned(),
+                        Err(err) => format!("Err({err})"),
+                    };
+                    (is_frozen, format!("{status:?}"), log_frozen, log_diag)
+                }
+                Err(err) => (
+                    false,
+                    format!("ClientStore::open_readonly Err({err})"),
+                    false,
+                    "unavailable".to_owned(),
+                ),
+            };
+        let post_kc = LocalFileKeychain::open_readonly(host_dir.join("keys"));
+        let gmk_present = match post_kc.load_secret(&KeychainSlot::pen_gmk(gid)) {
+            Ok(Some(_)) => "true".to_owned(),
+            Ok(None) => "false".to_owned(),
+            Err(err) => format!("Err({err})"),
+        };
+        panic!(
+            "P2-3: equivocation push to embedded host MUST tear down pen proxy + endpoint, persist Frozen, and wipe GMK\n  elapsed={elapsed:?}\n  push_res={push_res_diag}\n  proxy_addr={proxy_addr:?}\n  local_addr={local_addr:?}\n  is_frozen={is_frozen} (status={store_status_diag})\n  log_frozen={log_frozen} (log={log_diag})\n  gmk_present={gmk_present}"
+        );
+    }
     assert!(
-        torn_down,
-        "P2-3: equivocation push to embedded host MUST tear down pen proxy + endpoint, persist Frozen, and wipe GMK"
+        push_res.is_err(),
+        "P2-3: embedded host must reject conflicting equivocation push (got {push_res_diag})"
     );
 
     // Verify ClientStore persisted PenLifecycleStatus::Frozen AND frozen authority log + wiped GMK!
@@ -2869,11 +3340,10 @@ async fn e2e_b1_daemon_refuses_to_activate_endpoints_when_legacy_hostd_pid_file_
 
     // Case 0: World/group-readable 0644 hostd.pid -> DaemonRuntime::start MUST fail closed
     // before migrating ACME or activating ANY endpoints!
-    let mut child = std::process::Command::new("/bin/sleep")
-        .arg("30")
-        .spawn()
-        .expect("spawn /bin/sleep");
-    let child_pid = child.id();
+    let mut sleep_cmd = std::process::Command::new("/bin/sleep");
+    sleep_cmd.arg("30");
+    let mut child = TestChildGuard::spawn("b1-legacy-sleep", sleep_cmd);
+    let child_pid = child.pid();
     std::fs::write(&pid_path, format!("{child_pid}\n")).unwrap();
     {
         use std::os::unix::fs::PermissionsExt;
@@ -2927,8 +3397,9 @@ async fn e2e_b1_daemon_refuses_to_activate_endpoints_when_legacy_hostd_pid_file_
     );
 
     // Stop the hand-started child process.
-    let _ = child.kill();
-    let _ = child.wait();
+    child
+        .kill_and_wait("b1 stop legacy sleep child", Duration::from_secs(10))
+        .await;
 
     // Case 2: Active `hogman_hostd::config::write_pid_file` guard holding `<pid>.lock` ->
     // DaemonRuntime::start MUST also refuse!
@@ -3430,10 +3901,8 @@ async fn e2e_d112_pr3_game_connect_daemon_coordination_tcp_udp_and_dial_guard_re
 
     // 7. Phase C: Real `hogman game connect` subprocess + `SIGKILL` crash-proof tether teardown!
     {
-        use tokio::io::{AsyncBufReadExt, BufReader};
-
-        let mut child = Command::new(hogman_bin())
-            .env("HOGMAN_STATE_DIR", &client_dir)
+        let mut cmd = std::process::Command::new(hogman_bin());
+        cmd.env("HOGMAN_STATE_DIR", &client_dir)
             .env("HOGMAN_NO_SERVICE", "1")
             .env("NO_COLOR", "1")
             .args([
@@ -3443,19 +3912,13 @@ async fn e2e_d112_pr3_game_connect_daemon_coordination_tcp_udp_and_dial_guard_re
                 "valheim",
                 "--pen",
                 "gamepen",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("spawn hogman game connect");
-        let stdout = child.stdout.take().expect("piped stdout");
-        let mut lines = BufReader::new(stdout).lines();
+            ]);
+        let mut child = TestChildGuard::spawn("game-connect-valheim", cmd);
 
         let mut cli_tcp: Option<SocketAddr> = None;
         let mut cli_udp: Option<SocketAddr> = None;
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while let Ok(Some(line)) = lines.next_line().await {
+        let matched = child
+            .read_stdout_until("phase-c valheim startup", Duration::from_secs(15), |line| {
                 if let Some(addr_str) = line.strip_prefix("Direct-Only Game TCP listening on ") {
                     cli_tcp = Some(addr_str.trim().parse().expect("parse CLI TCP addr"));
                 } else if let Some(addr_str) =
@@ -3463,12 +3926,18 @@ async fn e2e_d112_pr3_game_connect_daemon_coordination_tcp_udp_and_dial_guard_re
                 {
                     cli_udp = Some(addr_str.trim().parse().expect("parse CLI UDP addr"));
                 } else if line.contains("Press Ctrl-C") {
-                    break;
+                    return true;
                 }
-            }
-        })
-        .await
-        .expect("timed out waiting for hogman game connect output");
+                false
+            })
+            .await
+            .unwrap_or_else(|err| panic!("{err}"));
+        assert!(
+            matched,
+            "valheim `hogman game connect` exited before reporting startup\nstdout:\n{}\nstderr:\n{}",
+            child.captured_stdout(),
+            child.captured_stderr()
+        );
 
         let cli_tcp = cli_tcp.expect("CLI reported bound TCP addr");
         let cli_udp = cli_udp.expect("CLI reported bound UDP addr");
@@ -3502,10 +3971,11 @@ async fn e2e_d112_pr3_game_connect_daemon_coordination_tcp_udp_and_dial_guard_re
         }
 
         // SIGKILL the child process -> daemon must detect EOF on ipc.sock immediately and clean up!
-        child.kill().await.expect("SIGKILL hogman game connect");
-        let _ = child.wait().await;
+        child
+            .kill_and_wait("phase-c SIGKILL hogman game connect", Duration::from_secs(15))
+            .await;
         assert!(
-            wait_until(Duration::from_secs(3), || async {
+            wait_until(Duration::from_secs(5), || async {
                 !client_daemon
                     .dial_guard()
                     .is_forbidden_loopback_port(cli_tcp.port())
@@ -4296,7 +4766,6 @@ async fn e2e_d112_pr3_game_connect_fail_closed_security_invariants() {
 #[tokio::test]
 async fn e2e_d112_pr3_game_connect_daemon_lock_mutual_exclusion_both_orders() {
     use hogman_cli::daemon::default_ipc_socket_path;
-    use tokio::io::{AsyncBufReadExt, BufReader};
 
     let tmp = TempDirGuard::new("g3d");
     let host_dir = tmp.path().join("h");
@@ -4304,10 +4773,15 @@ async fn e2e_d112_pr3_game_connect_daemon_lock_mutual_exclusion_both_orders() {
     std::fs::create_dir_all(&host_dir).unwrap();
     std::fs::create_dir_all(&peer_dir).unwrap();
 
-    let registry = MockRegistry::start_with_relays(Vec::new()).await;
+    let registry = step_timeout(
+        "mutual-exclusion start mock registry",
+        Duration::from_secs(15),
+        MockRegistry::start_with_relays(Vec::new()),
+    )
+    .await;
     let reg_url = registry.url_str();
 
-    let init = run_hogman_json(
+    let init = run_hogman_json_timeout(
         &host_dir,
         &[
             "--allow-insecure-http",
@@ -4326,16 +4800,26 @@ async fn e2e_d112_pr3_game_connect_daemon_lock_mutual_exclusion_both_orders() {
             "--no-service",
             "--no-browser-setup",
         ],
+        Duration::from_secs(20),
     )
     .await;
     let gid = GroupId::from_hex(init["group_id"].as_str().unwrap()).unwrap();
-    let _ = common::enroll_direct_for_e2e(
-        &host_dir, &peer_dir, "lockgame", &reg_url, "bob", "bob-dev", false, false,
+    let _ = step_timeout(
+        "mutual-exclusion enroll peer",
+        Duration::from_secs(15),
+        common::enroll_direct_for_e2e(
+            &host_dir, &peer_dir, "lockgame", &reg_url, "bob", "bob-dev", false, false,
+        ),
     )
     .await;
 
-    let (be_port, cancel_be) = spawn_tcp_udp_game_echo_backend().await;
-    let _ = run_hogman_json(
+    let (be_port, cancel_be) = step_timeout(
+        "mutual-exclusion start game backend",
+        Duration::from_secs(15),
+        spawn_tcp_udp_game_echo_backend(),
+    )
+    .await;
+    let _ = run_hogman_json_timeout(
         &host_dir,
         &[
             "--allow-insecure-http",
@@ -4349,9 +4833,10 @@ async fn e2e_d112_pr3_game_connect_daemon_lock_mutual_exclusion_both_orders() {
             "lockgame",
             "--no-wait",
         ],
+        Duration::from_secs(20),
     )
     .await;
-    let _ = run_hogman_json(
+    let _ = run_hogman_json_timeout(
         &peer_dir,
         &[
             "--allow-insecure-http",
@@ -4360,6 +4845,7 @@ async fn e2e_d112_pr3_game_connect_daemon_lock_mutual_exclusion_both_orders() {
             "--pen",
             "lockgame",
         ],
+        Duration::from_secs(20),
     )
     .await;
 
@@ -4369,9 +4855,13 @@ async fn e2e_d112_pr3_game_connect_daemon_lock_mutual_exclusion_both_orders() {
     host_cfg.allow_insecure_http = true;
     host_cfg.allow_relay_disabled = true;
     host_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
-    let host_daemon = DaemonRuntime::start(host_cfg)
-        .await
-        .expect("start host daemon");
+    let host_daemon = step_timeout(
+        "mutual-exclusion start host_daemon",
+        Duration::from_secs(20),
+        DaemonRuntime::start(host_cfg),
+    )
+    .await
+    .expect("start host daemon");
     let host_ep_addr = host_daemon.pen_local_addr(&gid).await.unwrap();
     let host_direct_arg = host_ep_addr.direct_addrs[0].to_string();
 
@@ -4379,7 +4869,8 @@ async fn e2e_d112_pr3_game_connect_daemon_lock_mutual_exclusion_both_orders() {
     assert!(!is_daemon_lock_held(&peer_dir));
     assert!(!default_ipc_socket_path(&peer_dir).exists());
 
-    let mut standalone_child = Command::new(hogman_bin())
+    let mut standalone_cmd = std::process::Command::new(hogman_bin());
+    standalone_cmd
         .env("HOGMAN_STATE_DIR", &peer_dir)
         .env("HOGMAN_NO_SERVICE", "1")
         .env("NO_COLOR", "1")
@@ -4392,28 +4883,33 @@ async fn e2e_d112_pr3_game_connect_daemon_lock_mutual_exclusion_both_orders() {
             "lockgame",
             "--addr",
             &host_direct_arg,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn standalone hogman game connect");
-    let stdout = standalone_child.stdout.take().expect("piped stdout");
-    let mut lines = BufReader::new(stdout).lines();
+        ]);
+    let mut standalone_child =
+        TestChildGuard::spawn("standalone-game-connect", standalone_cmd);
 
     let mut standalone_tcp: Option<SocketAddr> = None;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while let Ok(Some(line)) = lines.next_line().await {
-            if let Some(addr_str) = line.strip_prefix("Direct-Only Game TCP listening on ") {
-                standalone_tcp = Some(addr_str.trim().parse().expect("parse standalone TCP addr"));
-            } else if line.contains("Press Ctrl-C") {
-                break;
-            }
-        }
-    })
-    .await
-    .expect("timed out waiting for standalone hogman game connect startup");
-    let standalone_tcp = standalone_tcp.expect("standalone TCP addr reported");
+    let standalone_ready = standalone_child
+        .read_stdout_until(
+            "order1 standalone game connect startup",
+            Duration::from_secs(15),
+            |line| {
+                if let Some(addr_str) = line.strip_prefix("Direct-Only Game TCP listening on ") {
+                    standalone_tcp = Some(addr_str.trim().parse().expect("parse standalone TCP addr"));
+                } else if line.contains("Press Ctrl-C") {
+                    return true;
+                }
+                false
+            },
+        )
+        .await
+        .unwrap_or_else(|err| panic!("{err}"));
+    let standalone_tcp = standalone_tcp.unwrap_or_else(|| {
+        panic!(
+            "order1 standalone TCP addr not reported (ready={standalone_ready})\nstdout:\n{}\nstderr:\n{}",
+            standalone_child.captured_stdout(),
+            standalone_child.captured_stderr()
+        )
+    });
 
     assert!(
         is_daemon_lock_held(&peer_dir),
@@ -4427,7 +4923,13 @@ async fn e2e_d112_pr3_game_connect_daemon_lock_mutual_exclusion_both_orders() {
     blocked_peer_cfg.allow_insecure_http = true;
     blocked_peer_cfg.allow_relay_disabled = true;
     blocked_peer_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
-    let daemon_err = match DaemonRuntime::start(blocked_peer_cfg).await {
+    let daemon_err = match step_timeout(
+        "order1 blocked DaemonRuntime::start",
+        Duration::from_secs(15),
+        DaemonRuntime::start(blocked_peer_cfg),
+    )
+    .await
+    {
         Ok(d) => {
             d.shutdown().await;
             panic!("DaemonRuntime::start must fail closed while standalone game connect runs");
@@ -4441,9 +4943,13 @@ async fn e2e_d112_pr3_game_connect_daemon_lock_mutual_exclusion_both_orders() {
     );
 
     // A second standalone `hogman game connect` MUST also fail closed (no second endpoint)!
-    let (ok_second, _stdout2, stderr2) = run_hogman(
-        &peer_dir,
-        &[
+    let mut second_cmd = std::process::Command::new(hogman_bin());
+    second_cmd
+        .env("HOGMAN_STATE_DIR", &peer_dir)
+        .env("HOGMAN_NO_SERVICE", "1")
+        .env("HOGMAN_CERT_WAIT_TIMEOUT_MS", "200")
+        .env("NO_COLOR", "1")
+        .args([
             "--allow-insecure-http",
             "game",
             "connect",
@@ -4452,9 +4958,29 @@ async fn e2e_d112_pr3_game_connect_daemon_lock_mutual_exclusion_both_orders() {
             "lockgame",
             "--addr",
             &host_direct_arg,
-        ],
-    )
-    .await;
+        ]);
+    let mut second_child = TestChildGuard::spawn("second-standalone-game-connect", second_cmd);
+    let second_status = match second_child
+        .wait_for_exit_timeout("order1 second standalone fail-closed", Duration::from_secs(15))
+        .await
+    {
+        Ok(st) => st,
+        Err(err) => {
+            let standalone_exit = standalone_child.try_status();
+            let lock_held = is_daemon_lock_held(&peer_dir);
+            let host_hosting = host_daemon.is_pen_hosting(&gid).await;
+            let host_addr_now = host_daemon.pen_local_addr(&gid).await;
+            let lock_contents = std::fs::read_to_string(peer_dir.join("daemon.lock")).ok();
+            panic!(
+                "order1 second standalone `hogman game connect` failed to exit fail-closed: {err}\n--- DIAGNOSTICS ---\nstandalone_child pid={} exited={standalone_exit:?}\nstandalone_stdout:\n{}\nstandalone_stderr:\n{}\nis_daemon_lock_held={lock_held} daemon.lock={lock_contents:?}\nhost_hosting={host_hosting} host_local_addr={host_addr_now:?}",
+                standalone_child.pid(),
+                standalone_child.captured_stdout(),
+                standalone_child.captured_stderr()
+            );
+        }
+    };
+    let ok_second = second_status.success();
+    let stderr2 = second_child.captured_stderr();
     assert!(
         !ok_second,
         "second standalone hogman game connect must fail closed while first holds daemon.lock"
@@ -4466,34 +4992,45 @@ async fn e2e_d112_pr3_game_connect_daemon_lock_mutual_exclusion_both_orders() {
 
     // Original standalone tunnel still works cleanly over its single endpoint!
     {
-        let mut s = TcpStream::connect(standalone_tcp)
-            .await
-            .expect("connect standalone TCP after blocked daemon start");
-        s.write_all(b"standalone-ok").await.unwrap();
+        let mut s = step_timeout(
+            "order1 standalone tcp connect",
+            Duration::from_secs(15),
+            TcpStream::connect(standalone_tcp),
+        )
+        .await
+        .expect("connect standalone TCP after blocked daemon start");
+        step_timeout(
+            "order1 standalone tcp write",
+            Duration::from_secs(15),
+            s.write_all(b"standalone-ok"),
+        )
+        .await
+        .unwrap();
         let mut reply = [0u8; 13];
-        tokio::time::timeout(Duration::from_secs(3), s.read_exact(&mut reply))
-            .await
-            .expect("standalone tcp echo timeout")
-            .expect("standalone tcp echo read");
+        step_timeout(
+            "order1 standalone tcp echo read",
+            Duration::from_secs(15),
+            s.read_exact(&mut reply),
+        )
+        .await
+        .expect("standalone tcp echo read");
         assert_eq!(&reply, b"standalone-ok");
     }
 
     // Gracefully stop standalone session (SIGINT / Ctrl-C) -> verifies `endpoint.shutdown().await`
     // runs BEFORE releasing `daemon.lock` -> `DaemonRuntime::start` now succeeds cleanly!
-    let standalone_pid = standalone_child.id().expect("standalone child pid");
-    let sig_status = Command::new("kill")
-        .args(["-INT", &standalone_pid.to_string()])
-        .status()
+    standalone_child
+        .send_sigint("order1 standalone SIGINT", Duration::from_secs(15))
+        .await;
+    let exit_status = standalone_child
+        .wait_for_exit_timeout("order1 standalone wait exit", Duration::from_secs(15))
         .await
-        .expect("send SIGINT to standalone game connect");
-    assert!(sig_status.success(), "kill -INT failed: {sig_status:?}");
-    let exit_status = tokio::time::timeout(Duration::from_secs(5), standalone_child.wait())
-        .await
-        .expect("standalone game connect must exit promptly on SIGINT")
-        .expect("wait standalone child");
+        .unwrap_or_else(|err| panic!("standalone game connect must exit promptly on SIGINT: {err}"));
     assert!(
         exit_status.success(),
-        "standalone game connect should exit cleanly on SIGINT (got {exit_status:?})"
+        "standalone game connect should exit cleanly on SIGINT (got {exit_status:?})\nstdout:\n{}\nstderr:\n{}",
+        standalone_child.captured_stdout(),
+        standalone_child.captured_stderr()
     );
     assert!(
         !is_daemon_lock_held(&peer_dir),
@@ -4507,14 +5044,19 @@ async fn e2e_d112_pr3_game_connect_daemon_lock_mutual_exclusion_both_orders() {
     peer_cfg.allow_insecure_http = true;
     peer_cfg.allow_relay_disabled = true;
     peer_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
-    let peer_daemon = DaemonRuntime::start(peer_cfg)
-        .await
-        .expect("start peer daemon after standalone game connect exited");
+    let peer_daemon = step_timeout(
+        "order2 start peer_daemon",
+        Duration::from_secs(20),
+        DaemonRuntime::start(peer_cfg),
+    )
+    .await
+    .expect("start peer daemon after standalone game connect exited");
     assert!(is_daemon_lock_held(&peer_dir));
     let ep_before = peer_daemon.pen_local_addr(&gid).await.unwrap();
     let sockets_before = peer_daemon.pen_bound_sockets(&gid).await.unwrap();
 
-    let mut coord_child = Command::new(hogman_bin())
+    let mut coord_cmd = std::process::Command::new(hogman_bin());
+    coord_cmd
         .env("HOGMAN_STATE_DIR", &peer_dir)
         .env("HOGMAN_NO_SERVICE", "1")
         .env("NO_COLOR", "1")
@@ -4527,38 +5069,35 @@ async fn e2e_d112_pr3_game_connect_daemon_lock_mutual_exclusion_both_orders() {
             "lockgame",
             "--addr",
             &host_direct_arg,
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn daemon-coordinated hogman game connect");
-    let coord_stdout = coord_child.stdout.take().expect("piped coord stdout");
-    let mut coord_lines = BufReader::new(coord_stdout).lines();
+        ]);
+    let mut coord_child = TestChildGuard::spawn("coord-game-connect", coord_cmd);
 
     let mut coord_tcp: Option<SocketAddr> = None;
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while let Ok(Some(line)) = coord_lines.next_line().await {
-            if let Some(addr_str) = line.strip_prefix("Direct-Only Game TCP listening on ") {
-                coord_tcp = Some(addr_str.trim().parse().expect("parse coordinated TCP addr"));
-            } else if line.contains("Press Ctrl-C") {
-                break;
-            }
-        }
-    })
-    .await
-    .expect("timed out waiting for coordinated hogman game connect startup");
+    let coord_ready = coord_child
+        .read_stdout_until(
+            "order2 coord game connect startup",
+            Duration::from_secs(15),
+            |line| {
+                if let Some(addr_str) = line.strip_prefix("Direct-Only Game TCP listening on ") {
+                    coord_tcp = Some(addr_str.trim().parse().expect("parse coordinated TCP addr"));
+                } else if line.contains("Press Ctrl-C") {
+                    return true;
+                }
+                false
+            },
+        )
+        .await
+        .unwrap_or_else(|err| panic!("{err}"));
     let coord_tcp = match coord_tcp {
         Some(addr) => addr,
         None => {
-            let out = coord_child
-                .wait_with_output()
-                .await
-                .expect("wait coord_child");
+            let status = coord_child
+                .wait_for_exit_timeout("order2 coord premature exit wait", Duration::from_secs(5))
+                .await;
             panic!(
-                "coordinated TCP addr not reported (status={:?})\nstderr:\n{}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr)
+                "coordinated TCP addr not reported (ready={coord_ready}, status={status:?})\nstdout:\n{}\nstderr:\n{}",
+                coord_child.captured_stdout(),
+                coord_child.captured_stderr()
             );
         }
     };
@@ -4576,25 +5115,36 @@ async fn e2e_d112_pr3_game_connect_daemon_lock_mutual_exclusion_both_orders() {
         "coordinated game connect must register its TCP port in daemon DialGuard"
     );
     {
-        let mut s = TcpStream::connect(coord_tcp)
-            .await
-            .expect("connect coordinated TCP");
-        s.write_all(b"coord-ok").await.unwrap();
+        let mut s = step_timeout(
+            "order2 coord tcp connect",
+            Duration::from_secs(15),
+            TcpStream::connect(coord_tcp),
+        )
+        .await
+        .expect("connect coordinated TCP");
+        step_timeout(
+            "order2 coord tcp write",
+            Duration::from_secs(15),
+            s.write_all(b"coord-ok"),
+        )
+        .await
+        .unwrap();
         let mut reply = [0u8; 8];
-        tokio::time::timeout(Duration::from_secs(3), s.read_exact(&mut reply))
-            .await
-            .expect("coord tcp echo timeout")
-            .expect("coord tcp echo read");
+        step_timeout(
+            "order2 coord tcp echo read",
+            Duration::from_secs(15),
+            s.read_exact(&mut reply),
+        )
+        .await
+        .expect("coord tcp echo read");
         assert_eq!(&reply, b"coord-ok");
     }
 
     coord_child
-        .kill()
-        .await
-        .expect("stop coordinated game connect");
-    let _ = coord_child.wait().await;
+        .kill_and_wait("order2 stop coord game connect", Duration::from_secs(15))
+        .await;
     assert!(
-        wait_until(Duration::from_secs(3), || async {
+        wait_until(Duration::from_secs(15), || async {
             !peer_daemon
                 .dial_guard()
                 .is_forbidden_loopback_port(coord_tcp.port())
@@ -4603,8 +5153,23 @@ async fn e2e_d112_pr3_game_connect_daemon_lock_mutual_exclusion_both_orders() {
         "stopping coordinated game connect must clean up DialGuard port"
     );
 
-    peer_daemon.shutdown().await;
-    host_daemon.shutdown().await;
+    step_timeout(
+        "mutual-exclusion peer_daemon.shutdown",
+        Duration::from_secs(20),
+        peer_daemon.shutdown(),
+    )
+    .await;
+    step_timeout(
+        "mutual-exclusion host_daemon.shutdown",
+        Duration::from_secs(20),
+        host_daemon.shutdown(),
+    )
+    .await;
     cancel_be.cancel();
-    registry.shutdown().await;
+    step_timeout(
+        "mutual-exclusion registry.shutdown",
+        Duration::from_secs(15),
+        registry.shutdown(),
+    )
+    .await;
 }

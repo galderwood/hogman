@@ -388,25 +388,41 @@ pub(super) fn evaluate_local_state_transition(
     allow_insecure_http: bool,
 ) -> anyhow::Result<SyncPenOutcome> {
     if state.revoked_pubkeys().contains(&rec.device_pubkey) {
-        keychain.delete_secret(&KeychainSlot::pen_gmk(rec.group_id))?;
-        store.quarantine_pen(
+        let (persisted, ()) = store.mutate_pen_with_locked_post_commit(
             &rec.group_id,
-            "RevokeDevice(self) confirmed in verified Layer-0 authority log",
-            Some(state.head_seq()),
+            None,
+            |q_rec| {
+                q_rec.verify_authority_state(state)?;
+                q_rec.zeroize_gmk_and_caches();
+                q_rec.status = PenLifecycleStatus::Quarantined {
+                    reason: "RevokeDevice(self) confirmed in verified Layer-0 authority log"
+                        .to_owned(),
+                    revoked_at_seq: Some(state.head_seq()),
+                    webview_cache_purged: true,
+                };
+                Ok(())
+            },
+            |q_rec, root_dir| {
+                // Wipe GMK and clear stale default_pen strictly while holding exclusive
+                // `.state.lock` so concurrent PO Box / sync tasks cannot observe `Active`
+                // and resurrect the GMK on disk between delete and status commit (`I-158`).
+                keychain.delete_secret(&KeychainSlot::pen_gmk(rec.group_id))?;
+                crate::config::HogmanConfig::clear_default_pen_if_matches_locked(
+                    root_dir,
+                    &q_rec.pen_slug,
+                    allow_insecure_http,
+                );
+                Ok(())
+            },
         )?;
-        crate::config::clear_default_pen_if_matches(
-            store.root_dir(),
-            &rec.pen_slug,
-            allow_insecure_http,
-        );
         return Ok(SyncPenOutcome {
             group_id: rec.group_id,
-            pen_slug: rec.pen_slug.clone(),
+            pen_slug: persisted.pen_slug,
             head_seq: state.head_seq(),
             owner_epoch: state.owner_epoch(),
             gmk_epoch: state.gmk_epoch(),
             directory_seq: 0,
-            device_pubkey: rec.device_pubkey,
+            device_pubkey: persisted.device_pubkey,
             wrapped_gmk_bytes: 0,
             gmk_unwrap_ok: false,
             revoked: true,
@@ -424,22 +440,33 @@ pub(super) fn evaluate_local_state_transition(
         });
     }
     if state.is_frozen() {
-        keychain.delete_secret(&KeychainSlot::pen_gmk(rec.group_id))?;
-        store.mutate_pen_atomic(&rec.group_id, |frozen_rec| {
-            frozen_rec.zeroize_gmk_and_caches();
-            frozen_rec.status = PenLifecycleStatus::Frozen {
-                equiv_seq: state.equiv_seq().unwrap_or(state.head_seq()),
-            };
-            Ok(())
-        })?;
+        let (persisted, ()) = store.mutate_pen_with_locked_post_commit(
+            &rec.group_id,
+            None,
+            |frozen_rec| {
+                frozen_rec.verify_authority_state(state)?;
+                frozen_rec.zeroize_gmk_and_caches();
+                frozen_rec.status = PenLifecycleStatus::Frozen {
+                    equiv_seq: state.equiv_seq().unwrap_or(state.head_seq()),
+                };
+                Ok(())
+            },
+            |_, _| {
+                // Wipe GMK strictly inside the exclusive `.state.lock` transaction that
+                // commits `PenLifecycleStatus::Frozen` so concurrent `load_or_unwrap_verified_pen_gmk`
+                // calls (e.g. startup/SSE PO Box workers) can never resurrect the wiped GMK (`I-158`).
+                keychain.delete_secret(&KeychainSlot::pen_gmk(rec.group_id))?;
+                Ok(())
+            },
+        )?;
         return Ok(SyncPenOutcome {
             group_id: rec.group_id,
-            pen_slug: rec.pen_slug.clone(),
+            pen_slug: persisted.pen_slug,
             head_seq: state.head_seq(),
             owner_epoch: state.owner_epoch(),
             gmk_epoch: state.gmk_epoch(),
             directory_seq: 0,
-            device_pubkey: rec.device_pubkey,
+            device_pubkey: persisted.device_pubkey,
             wrapped_gmk_bytes: 0,
             gmk_unwrap_ok: false,
             revoked: false,
@@ -463,30 +490,38 @@ pub(super) fn evaluate_local_state_transition(
             .then_some(requested_at_unix)
             .and_then(|t| t.checked_add(hogman_dag::PEN_DELETE_GRACE_SECS))
             .and_then(|t| i64::try_from(t).ok());
-        keychain.delete_secret(&KeychainSlot::pen_gmk(rec.group_id))?;
-        store.mutate_pen_atomic(&rec.group_id, |pd_rec| {
-            pd_rec.zeroize_gmk_and_caches();
-            pd_rec.record_verified_authority_head(state);
-            pd_rec.status = PenLifecycleStatus::PendingDelete {
-                delete_seq,
-                requested_at_unix,
-                delete_at_unix,
-            };
-            Ok(())
-        })?;
-        crate::config::clear_default_pen_if_matches(
-            store.root_dir(),
-            &rec.pen_slug,
-            allow_insecure_http,
-        );
+        let (persisted, ()) = store.mutate_pen_with_locked_post_commit(
+            &rec.group_id,
+            None,
+            |pd_rec| {
+                pd_rec.verify_authority_state(state)?;
+                pd_rec.zeroize_gmk_and_caches();
+                pd_rec.record_verified_authority_head(state);
+                pd_rec.status = PenLifecycleStatus::PendingDelete {
+                    delete_seq,
+                    requested_at_unix,
+                    delete_at_unix,
+                };
+                Ok(())
+            },
+            |pd_rec, root_dir| {
+                keychain.delete_secret(&KeychainSlot::pen_gmk(rec.group_id))?;
+                crate::config::HogmanConfig::clear_default_pen_if_matches_locked(
+                    root_dir,
+                    &pd_rec.pen_slug,
+                    allow_insecure_http,
+                );
+                Ok(())
+            },
+        )?;
         return Ok(SyncPenOutcome {
             group_id: rec.group_id,
-            pen_slug: rec.pen_slug.clone(),
+            pen_slug: persisted.pen_slug,
             head_seq: state.head_seq(),
             owner_epoch: state.owner_epoch(),
             gmk_epoch: state.gmk_epoch(),
             directory_seq: 0,
-            device_pubkey: rec.device_pubkey,
+            device_pubkey: persisted.device_pubkey,
             wrapped_gmk_bytes: 0,
             gmk_unwrap_ok: false,
             revoked: false,

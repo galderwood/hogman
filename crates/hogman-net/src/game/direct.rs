@@ -120,9 +120,15 @@ pub fn is_direct_selected(conn: &Connection) -> bool {
     conn.paths().iter().any(|p| p.is_selected() && p.is_ip())
 }
 
-/// Returns `true` iff `conn` currently has a selected non-IP (e.g. relay) path.
-fn has_selected_non_ip_path(conn: &Connection) -> bool {
-    conn.paths().iter().any(|p| p.is_selected() && !p.is_ip())
+/// Returns `true` iff `conn` currently has ANY open non-IP (e.g. relay or custom) path,
+/// regardless of whether it is `Selected`/`Available` or `PathStatus::Backup`.
+///
+/// In `iroh 1.7.0`, `RemoteStateActor::apply_selected_path` deliberately keeps non-selected
+/// relay paths open at `PathStatus::Backup`, and `noq` can schedule application traffic onto
+/// any `Backup` path whenever no `Available` path exists (`selected == None`). Therefore
+/// [`watch_direct_only`] MUST NEVER enter a handoff grace window while any non-IP path is open.
+fn has_open_non_ip_path(conn: &Connection) -> bool {
+    conn.paths().iter().any(|p| !p.is_ip())
 }
 
 /// Returns `true` iff `conn` currently has at least one open direct IP path.
@@ -386,12 +392,13 @@ pub fn should_close_on_selected_path(remote_is_ip: bool) -> bool {
 pub(crate) enum IpPathClosedAction {
     /// Another direct IP path is already selected, or the closed path was non-IP.
     Ignore,
-    /// Another direct IP path is already open and no non-IP/relay path is selected while
-    /// `iroh`'s `RemoteStateActor` synchronously transitions selection between
-    /// `record_abandoned` (`selected = None`) and `select_path()` in the same actor turn.
+    /// Another direct IP path is already open and ZERO non-IP/relay paths exist on the
+    /// connection (not even `PathStatus::Backup`) while `iroh`'s `RemoteStateActor`
+    /// synchronously transitions selection between `record_abandoned` (`selected = None`)
+    /// and `select_path()` in the same actor turn.
     AwaitDirectHandoff,
-    /// No other open direct IP path remains (or a non-IP/relay path is already selected):
-    /// close the connection immediately with zero delay.
+    /// No other open direct IP path remains, or ANY non-IP/relay path is open (including
+    /// `PathStatus::Backup`): close the connection immediately with zero delay.
     CloseImmediately,
 }
 
@@ -399,13 +406,13 @@ pub(crate) enum IpPathClosedAction {
 pub(crate) fn classify_ip_path_closed(
     remote_is_ip: bool,
     direct_still_selected: bool,
-    non_ip_selected: bool,
+    any_non_ip_path_open: bool,
     other_open_ip_path_exists: bool,
 ) -> IpPathClosedAction {
     if !remote_is_ip || direct_still_selected {
         return IpPathClosedAction::Ignore;
     }
-    if !non_ip_selected && other_open_ip_path_exists {
+    if !any_non_ip_path_open && other_open_ip_path_exists {
         IpPathClosedAction::AwaitDirectHandoff
     } else {
         IpPathClosedAction::CloseImmediately
@@ -413,9 +420,9 @@ pub(crate) fn classify_ip_path_closed(
 }
 
 /// Maximum time [`watch_direct_only`] waits for `iroh`'s synchronous `record_abandoned` ->
-/// `select_path` direct-IP handoff when another direct IP path is already open and no non-IP
-/// path is selected. Fails closed immediately on any non-IP selection, loss of remaining open
-/// IP paths, or deadline expiry.
+/// `select_path` direct-IP handoff when another direct IP path is already open and ZERO
+/// non-IP/relay paths exist on the connection. Fails closed immediately if any non-IP path
+/// opens, all open IP paths disappear, or the deadline expires.
 const DIRECT_IP_HANDOFF_GRACE: Duration = Duration::from_millis(50);
 
 async fn await_direct_ip_handoff(
@@ -427,9 +434,9 @@ async fn await_direct_ip_handoff(
         if is_direct_selected(conn) {
             return Ok(());
         }
-        if has_selected_non_ip_path(conn) {
+        if has_open_non_ip_path(conn) {
             warn!(
-                "ALPN_GAME selected non-IP path during direct IP handoff; terminating connection immediately"
+                "ALPN_GAME has an open non-IP path while no direct path is selected; terminating connection immediately"
             );
             conn.close(
                 VarInt::from_u32(GAME_CLOSE_CODE_RELAY_FALLBACK),
@@ -472,6 +479,19 @@ async fn await_direct_ip_handoff(
                 }
                 return Ok(());
             }
+            Ok(Some(PathEvent::Opened { remote_addr, .. })) if !remote_addr.is_ip() => {
+                if is_direct_selected(conn) {
+                    return Ok(());
+                }
+                warn!(
+                    "ALPN_GAME opened non-IP path during direct IP handoff; terminating connection immediately"
+                );
+                conn.close(
+                    VarInt::from_u32(GAME_CLOSE_CODE_RELAY_FALLBACK),
+                    b"direct IP path required",
+                );
+                return Err(DirectLossReason::SelectedRelay);
+            }
             Ok(Some(_)) => {
                 // Re-evaluate live `conn.paths()` snapshot on next iteration.
             }
@@ -501,13 +521,14 @@ async fn await_direct_ip_handoff(
 ///
 /// This bounds any transient relay spillover strictly to the clamped `<= 256 KiB`
 /// `ALPN_GAME` window while tolerating secondary interface path pruning and synchronous
-/// direct-IP-to-direct-IP handoffs on multi-homed hosts.
+/// relay-free direct-IP-to-direct-IP handoffs on multi-homed hosts (failing closed at 0 ms
+/// whenever any non-IP/relay path is open on the connection).
 pub fn watch_direct_only(conn: Connection) -> DirectPathGuard {
     let (loss_tx, loss_rx) = oneshot::channel();
     let handle = tokio::spawn(async move {
         let mut events = conn.path_events();
         if !is_direct_selected(&conn) {
-            if !has_selected_non_ip_path(&conn) && has_open_direct_ip_path(&conn) {
+            if !has_open_non_ip_path(&conn) && has_open_direct_ip_path(&conn) {
                 if let Err(reason) = await_direct_ip_handoff(&conn, &mut events).await {
                     let _ = loss_tx.send(reason);
                     return;
@@ -529,7 +550,7 @@ pub fn watch_direct_only(conn: Connection) -> DirectPathGuard {
                     match classify_ip_path_closed(
                         remote_addr.is_ip(),
                         is_direct_selected(&conn),
-                        has_selected_non_ip_path(&conn),
+                        has_open_non_ip_path(&conn),
                         has_open_direct_ip_path(&conn),
                     ) {
                         IpPathClosedAction::Ignore => {}
@@ -564,7 +585,7 @@ pub fn watch_direct_only(conn: Connection) -> DirectPathGuard {
                     return;
                 }
                 PathEvent::Lagged { .. } if !is_direct_selected(&conn) => {
-                    if !has_selected_non_ip_path(&conn) && has_open_direct_ip_path(&conn) {
+                    if !has_open_non_ip_path(&conn) && has_open_direct_ip_path(&conn) {
                         if let Err(reason) = await_direct_ip_handoff(&conn, &mut events).await {
                             let _ = loss_tx.send(reason);
                             return;

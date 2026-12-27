@@ -24,7 +24,8 @@ Key fields per entry in `pens[]`:
   - `role`: `"SERVER"` or `"personal"`
   - `is_host`: `true` when `role == "SERVER"` and hosting is active in Layer-0 state, `false` otherwise
   - `is_this_device`: `bool`
-  - `share_count`: present on hosts
+  - `share_count`: present on hosts (`Web` / `Folder` / `Game` shares)
+  - `stream_service_count`: present on hosts advertising persistent `ALPN_STREAM` services (`HostShareKind::Stream`)
 
 ```sh
 hogman status --pen dev-lab --json
@@ -49,9 +50,10 @@ hogman server enable <handle> [device] --pen <slug>
 
 Non-owner devices with `is_host=false` cannot run `hogman listen` until the pen owner enables hosting on that device.
 
-### Basic usage and flags
+### Basic usage, persistence, and flags
 
 ```sh
+# Ephemeral foreground listener (stops on Ctrl-C; never touches streams.json or SignedHostShares)
 hogman listen [--pen <slug>] <service> <target> \
   --allow-peer <64-hex|@handle/device> [...] \
   [--http-identity] \
@@ -62,9 +64,19 @@ hogman listen [--pen <slug>] <service> <target> \
   [--allow-sensitive-port] \
   [--allow-relay] \
   [--log-requests]
+
+# Daemon-managed persistent listener (persists to <state_dir>/pens/<gid>/streams.json,
+# survives daemon restarts, and publishes HostShareKind::Stream in SignedHostShares)
+hogman listen --persist [--pen <slug>] <service> <target> \
+  --allow-peer <64-hex|@handle/device> [...] [flags]
+
+# Remove a persistent listener (updates streams.json and republishes SignedHostShares)
+hogman listen --remove <service> [--pen <slug>]
 ```
 
-- `<service>`: `3..=32` lowercase ASCII `[a-z0-9-]`, no leading or trailing `-`.
+- `<service>`: `3..=32` lowercase ASCII `[a-z0-9-]` for ephemeral listeners, or strict share slug (`3..=20` chars, no `--`, not reserved) for `--persist`.
+- `--persist`: idempotent upsert into per-pen `0600` `streams.json` (max 16 per pen). Automatically publishes a discovery-only `HostShareKind::Stream` (`kind=4`) entry in `SignedHostShares` carrying **only** the slug, kind, and display-only `http_identity`/`allow_relay` hints — local targets, Unix socket paths, and `allowed_peers` never leave the host. Re-running `--persist` updates an existing persistent service in place without dropping unrelated listeners.
+- `--remove <service>`: removes a persistent service from `streams.json`, republishes `SignedHostShares`, and tears down active streams for that service.
 - `<target>`: loopback IP literal (`127.0.0.1:<port>` or `[::1]:<port>`) or Unix domain socket path inside an existing `0700` owner-only directory.
 - `--allow-peer`: required, repeatable (default-deny). Accepts 64-hex `peer_id` or unambiguous `@handle/device` (resolved once at startup; ambiguous selectors fail closed listing candidate fingerprints and 64-hex IDs).
 - `--max-body-bytes`: `1..=536870912` (default `67108864` = 64 MiB). Enforced in `--http-identity` mode with `D-56` reject-don't-truncate (`413 Payload Too Large`).
@@ -89,7 +101,7 @@ Inspect active `ALPN_STREAM` services currently registered with the running `hog
 hogman listen --list [--pen <slug>] [--json]
 ```
 
-JSON output includes `daemon_running` and `services[]` entries with `pen_slug`, `group_id`, `service`, `target`, `http_identity`, `allow_relay`, `log_requests`, `allowed_peers_count`, `active_streams`, `max_concurrent_streams`, and `max_streams_per_peer`.
+JSON output includes `daemon_running` and `services[]` entries with `pen_slug`, `group_id`, `service`, `target`, `persistent`, `http_identity`, `allow_relay`, `log_requests`, `allowed_peers_count`, `active_streams`, `max_concurrent_streams`, and `max_streams_per_peer`. When the daemon is stopped, `--list` falls back to listing persisted entries from `streams.json`.
 
 ### Verified HTTP/1.1 identity bridge (`hogman listen --http-identity`)
 
@@ -121,10 +133,31 @@ Protocol rules enforced by `--http-identity`:
 `hogman dial` connects to a remote active server (`is_host=true`) that has allowlisted this device via `--allow-peer`.
 
 ```sh
-hogman dial [--pen <slug>] <service> --peer <64-hex|@handle/device> \
+# Ephemeral foreground dial
+hogman dial [--pen <slug>] <service> [--peer <64-hex|@handle/device>] \
   [--bind <127.0.0.1:0 | 127.0.0.1:<port> | [::1]:<port> | /path/to.sock>] \
   [--http] [--allow-relay] [--json]
+
+# Daemon-managed persistent dial (persists to <state_dir>/pens/<gid>/dials.json;
+# keeps local socket/port permanently bound and reconnects lazily across restarts & sleep/wake)
+hogman dial --persist [--pen <slug>] <service> [--peer <64-hex|@handle/device>] \
+  --bind <127.0.0.1:<port> | [::1]:<port> | /path/to.sock> \
+  [--name <alias>] [--http] [--allow-relay] [--json]
+
+# Inspect or remove persistent (and live daemon-proxied ephemeral) dials
+hogman dial --list [--pen <slug>] [--json]
+hogman dial --remove <name> [--pen <slug>]
 ```
+
+### Automatic host discovery & `--peer` pinning
+
+- When `--peer` is omitted, `hogman dial <service>` looks up active remote hosts advertising `<service>` in `SignedHostShares` (`HostShareKind::Stream`, excluding this device):
+  - **0 matches:** fails closed (use `--peer` for ephemeral or unadvertised listeners).
+  - **1 unique match:** resolves that host's exact 64-hex `peer_id`, prints `Resolved stream '<service>' -> @handle/device [XXXX-XXXX] (pin --peer for sensitive services)` to stderr, and — when `--persist` is set — pins that exact 64-hex `peer_id` into `dials.json`.
+  - **2 or more matches:** fails closed on ambiguity, listing each competing `@handle/device` and fingerprint.
+- **Pin `--peer` for sensitive services:** any active `is_host=true` device in the pen can advertise a stream slug in `SignedHostShares`. For sensitive or automated services, pass `--peer <64-hex|@handle/device>` explicitly so no second host can hijack or cause an ambiguity failure.
+- **Hints are display-only:** `stream_http_identity` and `stream_allow_relay` metadata in `SignedHostShares` never auto-enable `--http` or `--allow-relay`; callers always opt in explicitly.
+- Discovered stream services can also be listed with `hogman share list [--pen <slug>] [--json]` (`stream_services[]`) and `GET /v1/pens/{pen}/shares` on `api.sock`.
 
 Three modes are supported:
 
@@ -142,7 +175,12 @@ Three modes are supported:
 
 - **Dual-sided `--allow-relay`:** relay fallback requires both `hogman listen --allow-relay` on the host and `hogman dial --allow-relay` on the client; otherwise direct P2P is required.
 - **Self-dial refusal & 2-device local dev recipe:** `hogman dial` refuses to dial the local device's own `peer_id` (connect directly to the local service instead). To test `listen` + `dial` on a single machine, enroll two separate devices using distinct state directories: run the host (`is_host=true`) with `HOGMAN_STATE_DIR=/tmp/hogman-host` and the client with `HOGMAN_STATE_DIR=/tmp/hogman-client`, both joined to the same pen.
-- **Forwarder lifecycle on disconnect:** `hogman dial --bind` exits (and unlinks its bound Unix socket, if any) if the remote listener stops or the QUIC session drops. For long-lived integrations, wrap `hogman dial --bind ...` in a simple restart/supervision loop (with backoff) until daemon-managed persistent streams land.
+- **Persistent daemon-managed dials (`--persist` / `--remove` / `--list`):**
+  - Unlike foreground ephemeral `hogman dial --bind` (which exits when the remote listener stops or QUIC drops), `hogman dial --persist` writes a pinned entry to per-pen `0600` `dials.json` (max 32 per pen, 64 total; fixed loopback port `>= 1024` or Unix socket `<= 103` bytes; `--http` allowed only on TCP; unique `--name <alias>` defaults to `<service>`).
+  - `hogman daemon`'s `DialSupervisor` keeps the local TCP port or `0600` Unix socket permanently bound in `"idle"` state, opens and caches a QUIC session lazily on traffic (`15s` keepalive, `5m` idle close), runs transparent 1-shot reconnect on remote/daemon restarts and sleep/wake (`network_change()`), enforces same-UID and HTTP/CSRF guards before dialing or returning `503`, and immediately tears down active streams on Layer-0 revocation or host demotion.
+  - For containers using persistent Unix socket dials, mount the `0700` parent directory (`-v /path/to/egress:/egress:ro`), not the individual `.sock` file, so daemon restarts (atomic socket replace) are transparent.
+  - `hogman dial --list [--pen <slug>] [--json]` lists both persistent (`persistent: true`, with `state`, `last_error_reason`, `bind`) and live daemon-proxied ephemeral dials (`persistent: false`).
+  - `DialGuard` blocks forwarding loops: a `hogman listen` target cannot point at any active or persisted `hogman dial` TCP port or Unix socket path.
 
 ---
 
@@ -204,7 +242,21 @@ hogman inbox --watch --shouts [--pen <slug>] [--from-start | --since <cursor>] -
 
 ---
 
-## 5. Opt-In Local HTTP/JSON Daemon API (`api.sock`)
+## 5. Read-Only Live Event Stream (`hogman events`)
+
+`hogman events` streams live daemon metadata events over host-only `<state_dir>/ipc.sock` without enabling `api.sock` or creating `developer_api.json`:
+
+```sh
+hogman events [--pen <slug>] [--json]
+```
+
+- **Read-only & zero `api.sock` required:** opens local state read-only (`ClientStore::open_readonly`), uses an `ipc.sock` permit pool (`16`) partitioned from `hogman inbox --watch` (`16`), and flushes stdout immediately on every event (compact single-line NDJSON under `--json`, sanitized 1-line text by default).
+- **Event types:** `directory_updated`, `member_joined`, `member_revoked`, `share_updated`, `stream_share_updated`, `message_received`, `shout_received`, `pen_revoked`, and host-only `dial_state_changed` (`state`: `"idle" | "connected" | "reconnecting" | "denied" | "bind_error" | "stopped"`, damped at `>= 1s` per dial).
+- **Exit status:** exits `0` on `SIGINT`/`SIGTERM`, downstream `BrokenPipe` (e.g. `| head -n 1`), or `pen_revoked` matching `--pen <slug>` (after flushing that event). Exits non-zero on unexpected EOF or daemon/lag disconnect with a hint to resync via `hogman status --json`.
+
+---
+
+## 6. Opt-In Local HTTP/JSON Daemon API (`api.sock`)
 
 For programs or containers that prefer HTTP/JSON over shelling out to `hogman`, `hogman daemon` supports an opt-in local Unix domain socket at `<state_dir>/api/api.sock`.
 
@@ -230,9 +282,9 @@ For programs or containers that prefer HTTP/JSON over shelling out to `hogman`, 
 | --- | --- |
 | `GET /v1/status` | Daemon status and allowed active pen summaries |
 | `GET /v1/pens` | Allowed active pens (`role`, `is_host`, epochs, `directory_etag`, `proxy_url`, `unread_count`) |
-| `GET /v1/events[?pen=<slug\|gid>]` | Live metadata event stream (SSE `text/event-stream` by default, or NDJSON with `Accept: application/x-ndjson`) |
+| `GET /v1/events[?pen=<slug\|gid>]` | Live metadata event stream (SSE `text/event-stream` by default, or NDJSON with `Accept: application/x-ndjson`; includes `stream_share_updated`, strictly excludes host-only `dial_state_changed`) |
 | `GET /v1/pens/{pen}/members` | Active verified devices (`handle`, `device_name`, `peer_id`, `fingerprint`, `is_host`, `is_self`) |
-| `GET /v1/pens/{pen}/shares` | Verified pen shares (`share_slug`, `fqdn`, `kind`, `host_peer_id`, `cert_ready`, `local_owned`) |
+| `GET /v1/pens/{pen}/shares` | Verified `Web`/`Folder`/`Game` shares (`shares[]`: `share_slug`, `fqdn`, `kind`, `host_peer_id`, `cert_ready`, `local_owned`) and discovered `ALPN_STREAM` services (`stream_services[]`: `slug`, `host_peer_id`, `host_handle`, `host_device_name`, `http_identity`, `allow_relay`, `local_owned`) |
 | `GET /v1/pens/{pen}/messages[?app=&since=&limit=]` | Local DMs, `AgentResult`s, and metadata-only `SecretDrop` entries |
 | `POST /v1/pens/{pen}/messages` | Send a text DM (`peer_id` or `recipient` + `text`) or typed `AgentResult` (`peer_id` + `app` + `body`/`body_b64`) |
 | `GET /v1/pens/{pen}/shouts[?since=&limit=]` | Local `#pen` shout history |

@@ -221,6 +221,34 @@ pub fn resolve_stream_peer_arg(
 ///
 /// Discovery hints (`http_identity`, `allow_relay`) are strictly display-only and NEVER
 /// auto-enable `--http` or `--allow-relay`.
+/// Formats a sanitized stderr notice identifying the host auto-resolved from
+/// `SignedHostShares` discovery when `hogman dial <service>` is invoked without `--peer`
+/// (`#5890`). Always emitted on stderr (never stdout) so `--json` pipelines stay clean.
+pub(crate) fn format_auto_resolved_stream_peer_notice(
+    service: &str,
+    peer: &ResolvedStreamPeer,
+) -> String {
+    let target = match (&peer.handle, &peer.device_name) {
+        (Some(handle), Some(dev)) => format!(
+            "@{}/{} [{}]",
+            sanitize_cli_display(handle),
+            sanitize_cli_display(dev),
+            sanitize_cli_display(&peer.short_fingerprint),
+        ),
+        (Some(handle), None) => format!(
+            "@{} [{}]",
+            sanitize_cli_display(handle),
+            sanitize_cli_display(&peer.short_fingerprint),
+        ),
+        _ => format!("[{}]", sanitize_cli_display(&peer.short_fingerprint)),
+    };
+    format!(
+        "Resolved stream '{}' -> {} (pin --peer for sensitive services)",
+        sanitize_cli_display(service),
+        target,
+    )
+}
+
 pub fn resolve_stream_dial_peer_from_discovery(
     state: &AuthorityState,
     rec: &crate::state::PenClientRecord,
@@ -1863,7 +1891,11 @@ pub(super) async fn run_dial(ctx: &CliContext, args: StreamDialArgs) -> anyhow::
             }
             p
         }
-        None => resolve_stream_dial_peer_from_discovery(&state, &rec, &service)?,
+        None => {
+            let p = resolve_stream_dial_peer_from_discovery(&state, &rec, &service)?;
+            eprintln!("{}", format_auto_resolved_stream_peer_notice(&service, &p));
+            p
+        }
     };
 
     let peer_hex = resolved_peer.peer_id.to_hex();
@@ -3005,6 +3037,23 @@ mod tests {
         assert_eq!(resolved.peer_id, host_a);
         assert_eq!(resolved.handle.as_deref(), Some("alice"));
         assert!(resolved.is_host);
+        let notice = format_auto_resolved_stream_peer_notice("tickets", &resolved);
+        assert!(
+            notice.contains("@alice/srv-a")
+                && notice.contains(&resolved.short_fingerprint)
+                && notice.contains("pin --peer"),
+            "notice={notice}"
+        );
+        let mut unlabeled = resolved.clone();
+        unlabeled.handle = None;
+        unlabeled.device_name = None;
+        let unlabeled_notice = format_auto_resolved_stream_peer_notice("tick\x1b[31mets", &unlabeled);
+        assert!(
+            !unlabeled_notice.contains('\x1b')
+                && unlabeled_notice.contains(&unlabeled.short_fingerprint)
+                && unlabeled_notice.contains("pin --peer"),
+            "unlabeled_notice={unlabeled_notice}"
+        );
 
         // Self-exclusion: if local device is Host A, Host A's own stream is excluded (0 matches).
         let mut self_rec = rec.clone();

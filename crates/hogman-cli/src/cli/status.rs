@@ -563,6 +563,14 @@ pub(crate) fn render_status_with_color(report: &StatusReport, use_color: bool) -
             pen.head_seq, pen.owner_epoch, pen.gmk_epoch
         );
         out.push_str(&format!("{}\n", super::style::dim(&meta, use_color)));
+        if let Some(ref owner_handle) = pen.owner_handle
+            && !owner_handle.is_empty()
+        {
+            out.push_str(&format!(
+                "  Owner: @{}\n",
+                sanitize_cli_display(owner_handle)
+            ));
+        }
         if let Some(delete_seq) = pen.delete_seq {
             let when = match pen.delete_at_unix {
                 Some(ts) => format!(", scheduled purge {}", super::style::format_unix_brief(ts)),
@@ -1144,6 +1152,10 @@ mod tests {
         let plain = render_status_plain(&report);
         let json = serde_json::to_string_pretty(&report).unwrap();
 
+        assert!(
+            plain.contains("  Owner: @alice\n"),
+            "plain hogman status should display Owner: @<handle> when known:\n{plain}"
+        );
         assert!(
             !plain.contains(&gid.to_hex())
                 && !plain.contains(&owner_dev.public_key().to_hex())

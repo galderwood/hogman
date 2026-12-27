@@ -366,7 +366,7 @@ pub enum Commands {
         #[arg(long)]
         allow_sensitive_port: bool,
 
-        /// Explicitly permit fallback through `hogman-relay` (default: direct P2P only).
+        /// Explicitly permit relay fallback through `hogman-relay` (default: direct P2P only; dual-sided opt-in: both listener and dialer must pass `--allow-relay`).
         #[arg(long)]
         allow_relay: bool,
 
@@ -438,8 +438,8 @@ pub enum Commands {
         #[arg(long)]
         http: bool,
 
-        /// Explicitly permit connecting through `hogman-relay` (default: direct P2P only).
-        #[arg(long, hide = true)]
+        /// Explicitly permit relay fallback through `hogman-relay` (default: direct P2P only; dual-sided opt-in: both listener and dialer must pass `--allow-relay`).
+        #[arg(long)]
         allow_relay: bool,
     },
 
@@ -682,8 +682,8 @@ pub struct MsgArgs {
     #[arg(long, requires = "peer", conflicts_with = "secret_file")]
     pub app: Option<String>,
 
-    /// MIME type for `--app` payloads (defaults to `application/json`).
-    #[arg(long, hide = true, requires = "app")]
+    /// MIME `<type>/<subtype>` for `--app` `AgentResult` payloads (default: `application/json`, e.g. `text/plain` or `application/octet-stream`).
+    #[arg(long, requires = "app")]
     pub content_type: Option<String>,
 
     /// Read payload bytes from stdin (mutually exclusive with `--file` and inline payload).

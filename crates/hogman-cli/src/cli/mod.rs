@@ -48,8 +48,8 @@ pub use admission::{
 };
 pub use args::{
     BrowserSetupArgs, BrowserTarget, Cli, CliGameProto, Commands, DeviceCommand, GameCommand,
-    HostdCommand, InboxArgs, InboxCommand, InitArgs, KnockArgs, MemberCommand, MsgArgs,
-    NativeHostArgs, PenCommand, RecoverArgs, ServerCommand, ServiceCommand, ShareArgs,
+    HostdCommand, HostdInitConfigArgs, InboxArgs, InboxCommand, InitArgs, KnockArgs, MemberCommand,
+    MsgArgs, NativeHostArgs, PenCommand, RecoverArgs, ServerCommand, ServiceCommand, ShareArgs,
     ShareCommand,
 };
 pub use kick::execute_kick_with_io;
@@ -503,7 +503,7 @@ fn dispatch_cli_command(
         } => Box::pin(async move {
             share::run_unshare(&ctx, name, pen, shares_file, pid_file, offline).await
         }),
-        Commands::Hostd { action } => Box::pin(async move { share::run_hostd(&ctx, action) }),
+        Commands::Hostd { action } => Box::pin(async move { share::run_hostd(&ctx, action).await }),
         Commands::Game { action } => Box::pin(async move { runtime::run_game(&ctx, action).await }),
         Commands::Listen {
             pen,

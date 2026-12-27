@@ -1251,41 +1251,65 @@ pub enum ShareCommand {
     },
 }
 
+#[derive(Debug, Args)]
+pub struct HostdInitConfigArgs {
+    /// Pen slug or 64-hex `GroupID` (defaults to sole active pen or `config.json` `default_pen`).
+    #[arg(long)]
+    pub pen: Option<String>,
+    /// Output path for the `0600` `hostd.json` config file (defaults to `<state_dir>/hostd.json`).
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+    /// Output path for the `0600` `hostd.key` Ed25519 seed file (never printed to stdout; defaults to `<state_dir>/hostd.key`).
+    #[arg(long)]
+    pub key_out: Option<PathBuf>,
+    /// Optional `ns1` (`challenge-dns`) HTTPS base URL for ACME DNS-01 issuance (defaults to `https://acme.hogman.network` for HTTPS registries unless `--no-acme` is set).
+    #[arg(long)]
+    pub acme_ns1: Option<Url>,
+    /// Disable automatic ACME DNS-01 configuration when `--acme-ns1` is omitted.
+    #[arg(long, conflicts_with_all = ["acme_ns1", "acme_dir", "acme_contact"])]
+    pub no_acme: bool,
+    /// Optional ACME CA directory URL (e.g. Let's Encrypt staging or Pebble).
+    #[arg(long)]
+    pub acme_dir: Option<Url>,
+    /// Optional persistent directory for ACME single-SAN certificate storage.
+    #[arg(long)]
+    pub acme_storage_dir: Option<PathBuf>,
+    /// Optional ACME contact URI (`mailto:...`).
+    #[arg(long)]
+    pub acme_contact: Option<String>,
+    /// Optional explicit socket bind address(es) (`<ip>:<port>`) for `iroh::Endpoint`.
+    #[arg(long = "bind-addr")]
+    pub bind_addrs: Vec<SocketAddr>,
+    /// Write config even if this device is not yet verified as an active host in the synced Layer-0 log.
+    #[arg(long)]
+    pub force: bool,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum HostdCommand {
     /// Generate a ready-to-run `0600` `hostd.key` and `hostd.json` for this enrolled host device.
     #[command(hide = true)]
-    InitConfig {
-        /// Pen slug or 64-hex `GroupID` (defaults to sole active pen or `config.json` `default_pen`).
+    InitConfig(Box<HostdInitConfigArgs>),
+
+    /// Publish all effective shares from a `hostd.json` (and optional `shares_file`) as a
+    /// host-signed, GMK-encrypted `SignedHostShares` blob without modifying `hostd` config files.
+    #[command(hide = true)]
+    PublishShares {
+        /// Path to local-only JSON hostd configuration file (must be 0600/0400 owned by current user).
+        #[arg(long, env = "HOGMAN_HOSTD_CONFIG")]
+        config: PathBuf,
+        /// Optional pen slug or 64-hex `GroupID` cross-checked against `hostd.json`'s `group_id`.
         #[arg(long)]
         pen: Option<String>,
-        /// Output path for the `0600` `hostd.json` config file (defaults to `<state_dir>/hostd.json`).
+        /// Optional path to a 0400/0600 owner-only host secret key file override.
+        #[arg(long, env = "HOGMAN_HOSTD_KEY_FILE")]
+        key_file: Option<PathBuf>,
+        /// Optional path to a 0600/0400 local shares JSON file override.
+        #[arg(long, env = "HOGMAN_HOSTD_SHARES_FILE")]
+        shares_file: Option<PathBuf>,
+        /// Validate, sign, and update local state pins without uploading `SignedHostShares` to `hogman-registry`.
         #[arg(long)]
-        out: Option<PathBuf>,
-        /// Output path for the `0600` `hostd.key` Ed25519 seed file (never printed to stdout; defaults to `<state_dir>/hostd.key`).
-        #[arg(long)]
-        key_out: Option<PathBuf>,
-        /// Optional `ns1` (`challenge-dns`) HTTPS base URL for ACME DNS-01 issuance (defaults to `https://acme.hogman.network` for HTTPS registries unless `--no-acme` is set).
-        #[arg(long)]
-        acme_ns1: Option<Url>,
-        /// Disable automatic ACME DNS-01 configuration when `--acme-ns1` is omitted.
-        #[arg(long, conflicts_with_all = ["acme_ns1", "acme_dir", "acme_contact"])]
-        no_acme: bool,
-        /// Optional ACME CA directory URL (e.g. Let's Encrypt staging or Pebble).
-        #[arg(long)]
-        acme_dir: Option<Url>,
-        /// Optional persistent directory for ACME single-SAN certificate storage.
-        #[arg(long)]
-        acme_storage_dir: Option<PathBuf>,
-        /// Optional ACME contact URI (`mailto:...`).
-        #[arg(long)]
-        acme_contact: Option<String>,
-        /// Optional explicit socket bind address(es) (`<ip>:<port>`) for `iroh::Endpoint`.
-        #[arg(long = "bind-addr")]
-        bind_addrs: Vec<SocketAddr>,
-        /// Write config even if this device is not yet verified as an active host in the synced Layer-0 log.
-        #[arg(long)]
-        force: bool,
+        offline: bool,
     },
 }
 

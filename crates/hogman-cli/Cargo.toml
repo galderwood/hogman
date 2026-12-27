@@ -36,6 +36,7 @@ crossterm.workspace = true
 dashmap.workspace = true
 data-encoding.workspace = true
 hex.workspace = true
+hogman-acme.workspace = true
 hogman-dag.workspace = true
 hogman-hostd = { path = "../hogman-hostd" }
 hogman-net = { workspace = true, features = ["portmapper"] }
@@ -71,5 +72,4 @@ hogman-darwin-proc.workspace = true
 
 [dev-dependencies]
 futures-util.workspace = true
-hogman-acme.workspace = true
 rcgen.workspace = true

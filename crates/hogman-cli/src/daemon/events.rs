@@ -128,6 +128,22 @@ impl DaemonEvent {
     pub const fn is_pen_revoked(&self) -> bool {
         matches!(self, Self::PenRevoked { .. })
     }
+
+    /// Returns `true` iff this event is safe to emit over opt-in `api.sock` `/v1/events`.
+    ///
+    /// Uses an exhaustive `match` so any future host-only daemon event must make an explicit
+    /// `api.sock` visibility decision.
+    pub const fn is_api_visible(&self) -> bool {
+        match self {
+            Self::MemberJoined { .. }
+            | Self::MemberRevoked { .. }
+            | Self::DirectoryUpdated { .. }
+            | Self::ShareUpdated { .. }
+            | Self::MessageReceived { .. }
+            | Self::ShoutReceived { .. }
+            | Self::PenRevoked { .. } => true,
+        }
+    }
 }
 
 /// Bounded in-memory fan-out event bus (`capacity = 64`) owned by `hogman daemon`.
@@ -339,6 +355,7 @@ mod tests {
         assert_eq!(val["type"], "directory_updated");
         assert_eq!(val["directory_etag"], "2:3:7");
         assert_eq!(ev.event_type(), "directory_updated");
+        assert!(ev.is_api_visible());
 
         let msg_ev = DaemonEvent::MessageReceived {
             pen: "dev-lab".to_owned(),

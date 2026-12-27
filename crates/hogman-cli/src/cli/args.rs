@@ -90,6 +90,13 @@ pub enum Commands {
         pen: Option<String>,
     },
 
+    /// Stream live daemon metadata events (directory, membership, shares, PO Box) without enabling api.sock.
+    Events {
+        /// Filter events to a specific pen slug or 64-hex `GroupId` (omit to stream all pens).
+        #[arg(long)]
+        pen: Option<String>,
+    },
+
     /// Print the local loopback HTTP CONNECT proxy URL (`http://127.0.0.1:<port>`) for a running pen.
     ProxyUrl {
         /// Pen slug or 64-hex `GroupID` (defaults to sole active pen or `config.json` `default_pen`).

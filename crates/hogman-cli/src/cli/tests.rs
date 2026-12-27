@@ -237,6 +237,9 @@ fn clap_parses_all_v2_subcommands() {
             "--pin",
         ],
         vec!["hogman", "inbox", "--pen", "myfarm"],
+        vec!["hogman", "events"],
+        vec!["hogman", "events", "--json"],
+        vec!["hogman", "events", "--pen", "demo", "--json"],
         vec![
             "hogman",
             "inbox",
@@ -4301,4 +4304,52 @@ async fn i160_cli_hostd_publish_shares_invocation_and_secret_free_output() {
 
     registry.shutdown().await;
     let _ = std::fs::remove_dir_all(&work);
+}
+
+#[test]
+fn clap_parses_events_subcommand_and_exposes_visible_help() {
+    use clap::CommandFactory;
+
+    let mut root = Cli::command();
+    let root_help = root.render_help().to_string();
+    assert!(
+        root_help.contains("  events"),
+        "events must be a visible top-level subcommand in root --help:\n{root_help}"
+    );
+    let events_help = root
+        .find_subcommand_mut("events")
+        .expect("events subcommand must exist")
+        .render_help()
+        .to_string();
+    assert!(
+        events_help.contains("--pen"),
+        "events --help must expose --pen:\n{events_help}"
+    );
+    assert!(
+        events_help.contains("api.sock"),
+        "events --help must document streaming without enabling api.sock:\n{events_help}"
+    );
+
+    let bare = Cli::try_parse_from(["hogman", "events"]).expect("parse `hogman events`");
+    assert!(!bare.json);
+    match bare.command {
+        Commands::Events { pen } => assert_eq!(pen, None),
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let json_only =
+        Cli::try_parse_from(["hogman", "events", "--json"]).expect("parse `hogman events --json`");
+    assert!(json_only.json);
+    match json_only.command {
+        Commands::Events { pen } => assert_eq!(pen, None),
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let scoped = Cli::try_parse_from(["hogman", "events", "--pen", "demo", "--json"])
+        .expect("parse `hogman events --pen demo --json`");
+    assert!(scoped.json);
+    match scoped.command {
+        Commands::Events { pen } => assert_eq!(pen.as_deref(), Some("demo")),
+        other => panic!("unexpected command: {other:?}"),
+    }
 }

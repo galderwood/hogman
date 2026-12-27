@@ -1007,6 +1007,9 @@ async fn handle_get_events(
                 recv = bus_rx.recv() => {
                     match recv {
                         Ok(ev) => {
+                            if !ev.is_api_visible() {
+                                continue;
+                            }
                             let Ok(ev_gid) = GroupId::from_hex(ev.group_id()) else {
                                 continue;
                             };

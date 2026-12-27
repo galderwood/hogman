@@ -948,6 +948,125 @@ impl ClientStore {
         Ok((returned, out))
     }
 
+    /// Atomically reloads `client_state.json` under an exclusive advisory lock, validates
+    /// `existing` and optional `authority_log`, applies `mutate`, persists `logs/<group_id>.json`
+    /// and `client_state.json` **FIRST**, and then runs `after_commit(&persisted, &root_dir)`
+    /// while STILL holding the exclusive lock.
+    ///
+    /// Use this for fail-closed teardown transitions (`Quarantined`, `Frozen`, `PendingDelete`)
+    /// where `client_state.json` MUST record the non-`Active` status even if a subsequent
+    /// keychain wipe (`delete_secret`) fails or crashes; holding `.state.lock` across both commit
+    /// and cleanup prevents any concurrent worker from observing `Active` or resurrecting a wiped
+    /// `GMK`, while [`Self::sweep_non_active_pen_gmks`] cleans up any leftover `pen_gmk` slot on
+    /// subsequent startup or sync.
+    ///
+    /// Callers MUST NOT invoke any `ClientStore` method that acquires `.state.lock` (nor perform
+    /// async network I/O or OS service-manager subprocesses) inside `mutate` or `after_commit`.
+    pub(crate) fn commit_pen_then_run_locked<T, FMut, FAfter>(
+        &mut self,
+        group_id: &GroupId,
+        authority_log: Option<&AuthorityState>,
+        mutate: FMut,
+        after_commit: FAfter,
+    ) -> Result<(PenClientRecord, T)>
+    where
+        FMut: FnOnce(&mut PenClientRecord) -> Result<()>,
+        FAfter: FnOnce(&PenClientRecord, &Path) -> Result<T>,
+    {
+        let prebuilt_log = match authority_log {
+            Some(state) => {
+                if state.group_id() != *group_id {
+                    return Err(CliError::Config(
+                        "authority state group_id does not match target pen".to_string(),
+                    ));
+                }
+                let (entries, checkpoints) = serialize_authority_log_entries(state)?;
+                Some((state, entries, checkpoints))
+            }
+            None => None,
+        };
+
+        let _lock = acquire_state_lock_exclusive(&self.root_dir)?;
+        let mut merged = read_persisted_pens(&self.root_dir)?;
+        self.apply_pending_dirty_mutations_to(&mut merged)?;
+
+        let existing = merged.get(group_id).cloned().ok_or_else(|| {
+            CliError::Config(format!(
+                "pen {} not found in client store",
+                group_id.to_hex()
+            ))
+        })?;
+        if let Some((state, _, _)) = &prebuilt_log {
+            existing.verify_authority_state(state)?;
+        }
+        let mut candidate = existing.clone();
+        mutate(&mut candidate)?;
+        if candidate.group_id != *group_id {
+            return Err(CliError::Config(
+                "commit_pen_then_run_locked closure must not alter pen group_id".to_string(),
+            ));
+        }
+        let mut validated = validate_and_merge_pen_transition(Some(&existing), candidate)?;
+        if let Some((state, entries, checkpoints)) = prebuilt_log {
+            write_pen_authority_log_prebuilt_locked(
+                &self.root_dir,
+                &mut validated,
+                state,
+                entries,
+                checkpoints,
+            )?;
+        }
+        merged.insert(*group_id, validated.clone());
+        write_persisted_pens(&self.root_dir, &merged)?;
+
+        restore_live_gmks(&mut self.pens, &mut merged);
+        let returned = merged.get(group_id).cloned().unwrap_or(validated);
+        self.pens = merged;
+        self.dirty_pens.clear();
+        self.removed_pens.clear();
+
+        let out = after_commit(&returned, &self.root_dir)?;
+        Ok((returned, out))
+    }
+
+    /// Acquires an exclusive advisory lock on `<root_dir>/.state.lock`, reloads the latest
+    /// persisted `client_state.json`, and idempotently deletes [`KeychainSlot::pen_gmk`] for
+    /// every pen whose persisted status is not [`PenLifecycleStatus::Active`] (`Frozen`,
+    /// `Quarantined`, or `PendingDelete`).
+    ///
+    /// Holding exclusive `.state.lock` across the status check and keychain deletion guarantees
+    /// that a concurrent recovery transition back to `Active` (e.g., `RotateOwner`) can never
+    /// have its newly stored `GMK` deleted by a stale snapshot. Attempts every non-`Active` pen
+    /// even if one deletion fails, returning the first error encountered. Returns the count of
+    /// non-`Active` pens swept cleanly.
+    pub fn sweep_non_active_pen_gmks(&self, keychain: &dyn KeychainStore) -> Result<usize> {
+        let _lock = acquire_state_lock_exclusive(&self.root_dir)?;
+        let pens = read_persisted_pens(&self.root_dir)?;
+        let mut swept = 0usize;
+        let mut first_err: Option<CliError> = None;
+        for (gid, rec) in &pens {
+            match rec.status {
+                PenLifecycleStatus::Active => continue,
+                PenLifecycleStatus::Frozen { .. }
+                | PenLifecycleStatus::Quarantined { .. }
+                | PenLifecycleStatus::PendingDelete { .. } => {
+                    match keychain.delete_secret(&KeychainSlot::pen_gmk(*gid)) {
+                        Ok(()) => swept += 1,
+                        Err(err) => {
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(swept)
+    }
+
     /// Explicitly removes a pen (including its identity and recovery pin) upon user request.
     pub fn remove_pen(&mut self, group_id: &GroupId) -> Result<bool> {
         let (removed, _, ()) = self.remove_pen_and_run_locked(group_id, |_, _, _| Ok(()))?;

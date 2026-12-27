@@ -3788,3 +3788,519 @@ fn daemon_evaluate_local_state_transition_wipes_gmk_under_exclusive_state_lock()
         let _ = std::fs::remove_dir_all(&dir_path);
     }
 }
+
+#[test]
+fn post_commit_delete_failure_still_commits_non_active_and_startup_sync_sweeps_gmk() {
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use hogman_dag::{
+        AddDeviceOp, DeletePenOp, DirectorySnapshot, Ed25519SecretKey, GeneratedRecoveryBundle,
+        GenesisOp, Gmk, HybridKemKeyPair, LogOp, MemberProfile, PROTOCOL_VERSION, RevokeDeviceOp,
+        SetDeviceHostOp, SigAlg, UnsignedLogEntry, WrapAlg, compute_key_commit,
+        derive_pen_transport_key, encrypt_directory, sign_device_pop,
+        sign_genesis_freshness_attestation, wrap_gmk,
+    };
+
+    use crate::ops::{FetchedPenSync, apply_pen_sync_result, load_or_init_master_seed, prepare_pen_sync};
+    use crate::state::{
+        ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore, LocalFileKeychain,
+        PenClientRecord, PenLifecycleStatus,
+    };
+
+    #[derive(Debug)]
+    struct FaultInjectingKeychain {
+        inner: LocalFileKeychain,
+        state_dir: PathBuf,
+        fail_slot_ids: Mutex<Vec<String>>,
+        delete_calls: AtomicUsize,
+        all_deletes_held_lock: AtomicBool,
+    }
+
+    impl FaultInjectingKeychain {
+        fn new(inner: LocalFileKeychain, state_dir: PathBuf) -> Self {
+            Self {
+                inner,
+                state_dir,
+                fail_slot_ids: Mutex::new(Vec::new()),
+                delete_calls: AtomicUsize::new(0),
+                all_deletes_held_lock: AtomicBool::new(true),
+            }
+        }
+
+        fn set_fail_slots(&self, slots: Vec<String>) {
+            *self.fail_slot_ids.lock().unwrap() = slots;
+        }
+    }
+
+    impl KeychainStore for FaultInjectingKeychain {
+        fn store_secret(
+            &self,
+            slot: &KeychainSlot,
+            policy: KeySyncPolicy,
+            secret: &[u8],
+        ) -> crate::Result<()> {
+            self.inner.store_secret(slot, policy, secret)
+        }
+
+        fn load_secret(
+            &self,
+            slot: &KeychainSlot,
+        ) -> crate::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+            self.inner.load_secret(slot)
+        }
+
+        fn delete_secret(&self, slot: &KeychainSlot) -> crate::Result<()> {
+            self.delete_calls.fetch_add(1, Ordering::AcqRel);
+            let lock_path = self.state_dir.join(".state.lock");
+            let probe = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+                .expect("open .state.lock during delete_secret");
+            if !matches!(probe.try_lock(), Err(std::fs::TryLockError::WouldBlock)) {
+                self.all_deletes_held_lock.store(false, Ordering::Release);
+            }
+            if self
+                .fail_slot_ids
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|s| s == &slot.slot_id())
+            {
+                return Err(crate::CliError::Io(std::io::Error::other(
+                    "injected keychain delete_secret failure",
+                )));
+            }
+            self.inner.delete_secret(slot)
+        }
+    }
+
+    let mut rnd = [0u8; 6];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let dir_path = std::env::temp_dir().join(format!("hm-gmk-sweep-{}", hex::encode(rnd)));
+    std::fs::create_dir_all(&dir_path).unwrap();
+
+    let mut store = ClientStore::open(dir_path.clone()).unwrap();
+    let inner_kc = LocalFileKeychain::open(dir_path.join("keys")).unwrap();
+    let master_seed = load_or_init_master_seed(&inner_kc).unwrap();
+
+    let add_pen = |store: &mut ClientStore, slug: &str| {
+        let sk_owner = Ed25519SecretKey::generate().unwrap();
+        let (group_id, rb) = GeneratedRecoveryBundle::generate_for_genesis(
+            &sk_owner.public_key(),
+            WrapAlg::X25519MlKem768,
+        )
+        .unwrap();
+        let owner_dev_sk = Ed25519SecretKey::generate().unwrap();
+        let owner_dev_kem = HybridKemKeyPair::generate().unwrap();
+        let owner_dev_ek = owner_dev_kem.public_key().unwrap();
+        let member_sk = derive_pen_transport_key(&master_seed, &group_id);
+        let member_pk = member_sk.public_key();
+        let member_kem = HybridKemKeyPair::generate().unwrap();
+        let member_ek = member_kem.public_key().unwrap();
+        let gmk1 = Gmk::generate().unwrap();
+        crate::ops::store_pen_gmk(&inner_kc, group_id, &gmk1).unwrap();
+
+        let mut dir_snap = DirectorySnapshot {
+            pen_name: format!("Pen {slug}"),
+            pen_slug: slug.to_owned(),
+            ..Default::default()
+        };
+        dir_snap.members.insert(
+            owner_dev_sk.public_key(),
+            MemberProfile {
+                handle: "owner".to_owned(),
+                device_name: "host".to_owned(),
+            },
+        );
+        dir_snap.members.insert(
+            member_pk,
+            MemberProfile {
+                handle: "bob".to_owned(),
+                device_name: "laptop".to_owned(),
+            },
+        );
+
+        let now_unix = crate::ops::unix_now_secs();
+        let genesis = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: 1,
+            prev_hash: hogman_dag::EntryHash::ZERO,
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::Genesis(Box::new(GenesisOp {
+                pk_owner: sk_owner.public_key(),
+                owner_key_alg: SigAlg::Ed25519,
+                pk_recovery: rb.pk_recovery,
+                recovery_key_alg: SigAlg::Ed25519,
+                ek_recovery: rb.ek_recovery.clone(),
+                enc_dk_recovery: rb.enc_dk_recovery.clone(),
+                initial_device_pubkey: owner_dev_sk.public_key(),
+                initial_device_key_alg: SigAlg::Ed25519,
+                initial_device_ek: owner_dev_ek.clone(),
+                initial_device_pop: sign_device_pop(&owner_dev_sk, &group_id, &owner_dev_ek)
+                    .unwrap(),
+                initial_device_is_host: false,
+                initial_device_wrap: wrap_gmk(
+                    &gmk1,
+                    &owner_dev_ek,
+                    &group_id,
+                    1,
+                    1,
+                    &owner_dev_sk.public_key(),
+                )
+                .unwrap(),
+                recovery_wrap: wrap_gmk(&gmk1, &rb.ek_recovery, &group_id, 1, 1, &rb.pk_recovery)
+                    .unwrap(),
+                key_commit: compute_key_commit(&group_id, 1, 1, &gmk1),
+                directory: encrypt_directory(
+                    &gmk1,
+                    &group_id,
+                    1,
+                    1,
+                    1,
+                    &sk_owner.public_key(),
+                    &dir_snap,
+                )
+                .unwrap(),
+                min_sig_alg: SigAlg::Ed25519,
+                min_wrap_alg: WrapAlg::X25519MlKem768,
+                freshness_attestation: sign_genesis_freshness_attestation(
+                    &rb.sk_recovery,
+                    group_id,
+                    now_unix - 60,
+                )
+                .unwrap(),
+                owner_ek_hash: None,
+            })),
+        }
+        .sign(&sk_owner)
+        .unwrap();
+        let mut state = hogman_dag::AuthorityState::from_genesis(genesis).unwrap();
+        let add_member = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: 2,
+            prev_hash: state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                device_pubkey: member_pk,
+                device_key_alg: SigAlg::Ed25519,
+                device_ek: member_ek.clone(),
+                device_pop: sign_device_pop(&member_sk, &group_id, &member_ek).unwrap(),
+                is_host: false,
+                device_wrap: wrap_gmk(&gmk1, &member_ek, &group_id, 1, 1, &member_pk).unwrap(),
+            })),
+        }
+        .sign(&sk_owner)
+        .unwrap();
+        state.apply_entry(add_member, None).unwrap();
+
+        let rec = PenClientRecord::new_active(
+            group_id,
+            state.genesis_hash(),
+            slug.to_owned(),
+            "pens.example".to_owned(),
+            member_pk,
+            state.pk_owner(),
+            state.pk_recovery(),
+            state.owner_epoch(),
+            state.recovery_epoch(),
+            state.gmk_epoch(),
+            state.head_seq(),
+            state.head_hash(),
+            Url::parse("https://registry.example.net").unwrap(),
+            Vec::new(),
+            Some(dir_snap.clone()),
+        );
+        store.upsert_pen(rec.clone()).unwrap();
+        store.save_pen_authority_log(&state).unwrap();
+        (rec, state, sk_owner, rb, dir_snap, gmk1)
+    };
+
+    let (active_rec, _active_state, _, _, _, active_gmk) = add_pen(&mut store, "activepen");
+    let (frozen_rec, mut frozen_state, frozen_sk_owner, _, _, frozen_gmk) =
+        add_pen(&mut store, "frozenpen");
+    let (revoked_rec, mut revoked_state, revoked_sk_owner, revoked_rb, revoked_dir, revoked_gmk) =
+        add_pen(&mut store, "revokedpen");
+    let (pd_rec, mut pd_state, pd_sk_owner, _, _, pd_gmk) = add_pen(&mut store, "pdpen");
+
+    // Set default_pen to revokedpen so we also prove default_pen is still cleared even when
+    // `delete_secret` fails inside `after_commit`.
+    crate::config::save_config(
+        &dir_path,
+        &crate::config::HogmanConfig {
+            default_pen: Some("revokedpen".to_owned()),
+            ..Default::default()
+        },
+        true,
+    )
+    .unwrap();
+
+    let fault_kc = FaultInjectingKeychain::new(inner_kc.clone(), dir_path.clone());
+    fault_kc.set_fail_slots(vec![
+        KeychainSlot::pen_gmk(frozen_rec.group_id).slot_id(),
+        KeychainSlot::pen_gmk(revoked_rec.group_id).slot_id(),
+        KeychainSlot::pen_gmk(pd_rec.group_id).slot_id(),
+    ]);
+
+    // 1. Fault-inject `delete_secret` failure during `evaluate_local_state_transition` -> Frozen.
+    let conflicting_seq2 = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: frozen_rec.group_id,
+        seq: 2,
+        prev_hash: frozen_state.genesis_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: frozen_sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::SetDeviceHost(SetDeviceHostOp {
+            device_pubkey: frozen_rec.device_pubkey,
+            is_host: true,
+        }),
+    }
+    .sign(&frozen_sk_owner)
+    .unwrap();
+    let _ = frozen_state
+        .observe_conflicting_entry(&conflicting_seq2)
+        .unwrap();
+    let frozen_err = super::revocation::evaluate_local_state_transition(
+        &mut store,
+        &fault_kc,
+        &frozen_rec,
+        &frozen_state,
+        true,
+    )
+    .expect_err("injected delete_secret failure must bubble up");
+    assert!(
+        frozen_err
+            .to_string()
+            .contains("injected keychain delete_secret failure"),
+        "unexpected frozen error: {frozen_err}"
+    );
+
+    // 2. Fault-inject `delete_secret` failure during `apply_pen_sync_result(Revoked)`.
+    let gmk2 = Gmk::generate().unwrap();
+    let revoke_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: revoked_rec.group_id,
+        seq: 3,
+        prev_hash: revoked_state.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: revoked_sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::RevokeDevice(Box::new(RevokeDeviceOp {
+            device_pubkey: revoked_rec.device_pubkey,
+            additional_device_pubkeys: std::collections::BTreeSet::new(),
+            gmk_epoch: 2,
+            key_commit: compute_key_commit(&revoked_rec.group_id, 1, 2, &gmk2),
+            recovery_wrap: wrap_gmk(
+                &gmk2,
+                &revoked_rb.ek_recovery,
+                &revoked_rec.group_id,
+                1,
+                2,
+                &revoked_rb.pk_recovery,
+            )
+            .unwrap(),
+            directory: encrypt_directory(
+                &gmk2,
+                &revoked_rec.group_id,
+                1,
+                2,
+                3,
+                &revoked_sk_owner.public_key(),
+                &revoked_dir,
+            )
+            .unwrap(),
+        })),
+    }
+    .sign(&revoked_sk_owner)
+    .unwrap();
+    revoked_state.apply_entry(revoke_entry, None).unwrap();
+    let prepared_revoked = prepare_pen_sync(
+        &store,
+        &inner_kc,
+        &revoked_rec.group_id.to_hex(),
+        None,
+        true,
+    )
+    .unwrap();
+    // Re-seed frozen_pen GMK that prepare_pen_sync just swept so we can test startup sweep on all 3!
+    assert!(
+        crate::ops::load_pen_gmk(&inner_kc, frozen_rec.group_id)
+            .unwrap()
+            .is_none(),
+        "prepare_pen_sync MUST have swept already-Frozen pen's leftover GMK"
+    );
+    crate::ops::store_pen_gmk(&inner_kc, frozen_rec.group_id, &frozen_gmk).unwrap();
+
+    let revoked_err = apply_pen_sync_result(
+        &mut store,
+        &fault_kc,
+        &prepared_revoked,
+        FetchedPenSync::Revoked {
+            state: Box::new(revoked_state),
+        },
+        false,
+        false,
+    )
+    .expect_err("injected delete_secret failure on Revoked apply must bubble up");
+    assert!(
+        revoked_err
+            .to_string()
+            .contains("injected keychain delete_secret failure"),
+        "unexpected revoked error: {revoked_err}"
+    );
+    assert_eq!(
+        crate::config::load_config(&dir_path, true)
+            .unwrap()
+            .default_pen,
+        None,
+        "default_pen must still be cleared on self-revocation even when delete_secret fails"
+    );
+
+    // 3. Fault-inject `delete_secret` failure during `evaluate_local_state_transition` -> PendingDelete.
+    let pd_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: pd_rec.group_id,
+        seq: 3,
+        prev_hash: pd_state.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: pd_sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::DeletePen(DeletePenOp {
+            requested_at_unix: 1_700_000_000,
+        }),
+    }
+    .sign(&pd_sk_owner)
+    .unwrap();
+    pd_state.apply_entry(pd_entry, None).unwrap();
+    let pd_err = super::revocation::evaluate_local_state_transition(
+        &mut store, &fault_kc, &pd_rec, &pd_state, true,
+    )
+    .expect_err("injected delete_secret failure on PendingDelete must bubble up");
+    assert!(
+        pd_err
+            .to_string()
+            .contains("injected keychain delete_secret failure"),
+        "unexpected pending-delete error: {pd_err}"
+    );
+
+    // Verify ALL 3 non-Active statuses were STILL committed fail-closed to `client_state.json`
+    // despite `after_commit`'s `delete_secret` failing, while residual GMKs remain on disk.
+    let reopened = ClientStore::open(dir_path.clone()).unwrap();
+    assert_eq!(
+        reopened.get_pen(&active_rec.group_id).unwrap().status,
+        PenLifecycleStatus::Active
+    );
+    assert_eq!(
+        reopened.get_pen(&frozen_rec.group_id).unwrap().status,
+        PenLifecycleStatus::Frozen { equiv_seq: 2 }
+    );
+    assert!(reopened.get_pen(&revoked_rec.group_id).unwrap().is_quarantined());
+    assert!(reopened.get_pen(&pd_rec.group_id).unwrap().is_pending_delete());
+    assert!(crate::ops::load_pen_gmk(&inner_kc, frozen_rec.group_id).unwrap().is_some());
+    assert!(crate::ops::load_pen_gmk(&inner_kc, revoked_rec.group_id).unwrap().is_some());
+    assert!(crate::ops::load_pen_gmk(&inner_kc, pd_rec.group_id).unwrap().is_some());
+
+    // 4. Daemon startup sweep clears all 3 non-Active pens' leftover GMKs and leaves Active intact.
+    super::sync_loop::sweep_non_active_pen_gmks_on_startup(&dir_path);
+    assert!(crate::ops::load_pen_gmk(&inner_kc, frozen_rec.group_id).unwrap().is_none());
+    assert!(crate::ops::load_pen_gmk(&inner_kc, revoked_rec.group_id).unwrap().is_none());
+    assert!(crate::ops::load_pen_gmk(&inner_kc, pd_rec.group_id).unwrap().is_none());
+    assert_eq!(
+        crate::ops::load_pen_gmk(&inner_kc, active_rec.group_id)
+            .unwrap()
+            .expect("Active pen GMK preserved")
+            .as_bytes(),
+        active_gmk.as_bytes()
+    );
+
+    // 5. Idempotency: re-running sweep when slots are already absent succeeds cleanly.
+    assert_eq!(reopened.sweep_non_active_pen_gmks(&inner_kc).unwrap(), 3);
+    assert_eq!(
+        crate::ops::load_pen_gmk(&inner_kc, active_rec.group_id)
+            .unwrap()
+            .expect("Active pen GMK still preserved")
+            .as_bytes(),
+        active_gmk.as_bytes()
+    );
+
+    // 6. Partial failure + exclusive `.state.lock` assertion: failing on 1 non-Active pen
+    //    must still sweep the other 2 non-Active pens, hold `.state.lock`, and return Err.
+    crate::ops::store_pen_gmk(&inner_kc, frozen_rec.group_id, &frozen_gmk).unwrap();
+    crate::ops::store_pen_gmk(&inner_kc, revoked_rec.group_id, &revoked_gmk).unwrap();
+    crate::ops::store_pen_gmk(&inner_kc, pd_rec.group_id, &pd_gmk).unwrap();
+    fault_kc.set_fail_slots(vec![KeychainSlot::pen_gmk(frozen_rec.group_id).slot_id()]);
+    fault_kc.delete_calls.store(0, Ordering::Release);
+    fault_kc.all_deletes_held_lock.store(true, Ordering::Release);
+    let partial_err = reopened
+        .sweep_non_active_pen_gmks(&fault_kc)
+        .expect_err("partial sweep failure must bubble up first error");
+    assert!(
+        partial_err
+            .to_string()
+            .contains("injected keychain delete_secret failure")
+    );
+    assert_eq!(fault_kc.delete_calls.load(Ordering::Acquire), 3);
+    assert!(
+        fault_kc.all_deletes_held_lock.load(Ordering::Acquire),
+        "sweep_non_active_pen_gmks MUST hold exclusive .state.lock across every delete_secret"
+    );
+    assert!(crate::ops::load_pen_gmk(&inner_kc, frozen_rec.group_id).unwrap().is_some());
+    assert!(crate::ops::load_pen_gmk(&inner_kc, revoked_rec.group_id).unwrap().is_none());
+    assert!(crate::ops::load_pen_gmk(&inner_kc, pd_rec.group_id).unwrap().is_none());
+    assert_eq!(
+        crate::ops::load_pen_gmk(&inner_kc, active_rec.group_id)
+            .unwrap()
+            .expect("Active pen GMK untouched on partial sweep")
+            .as_bytes(),
+        active_gmk.as_bytes()
+    );
+
+    // 7. Sync sweep (`prepare_pen_sync` on Active pen) clears the last leftover Frozen GMK.
+    let _prepared_active = prepare_pen_sync(
+        &reopened,
+        &inner_kc,
+        &active_rec.group_id.to_hex(),
+        None,
+        true,
+    )
+    .expect("prepare_pen_sync on Active pen succeeds");
+    assert!(
+        crate::ops::load_pen_gmk(&inner_kc, frozen_rec.group_id)
+            .unwrap()
+            .is_none(),
+        "sync pre-flight sweep must delete leftover GMK for Frozen pen"
+    );
+    assert_eq!(
+        crate::ops::load_pen_gmk(&inner_kc, active_rec.group_id)
+            .unwrap()
+            .expect("Active pen GMK preserved across sync sweep")
+            .as_bytes(),
+        active_gmk.as_bytes()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir_path);
+}

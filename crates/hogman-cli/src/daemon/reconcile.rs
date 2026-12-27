@@ -203,6 +203,13 @@ impl DaemonInner {
                     return Ok(Vec::new());
                 }
                 let keychain = LocalFileKeychain::open(state_dir.join("keys"))?;
+                if records
+                    .iter()
+                    .any(|r| !matches!(r.status, PenLifecycleStatus::Active))
+                    && let Err(err) = store.sweep_non_active_pen_gmks(&keychain)
+                {
+                    warn!(%err, "daemon reconcile non-Active pen GMK sweep failed");
+                }
                 // Never initialize a new master seed here so a running daemon cannot
                 // regenerate a seed wiped by `hogman leave` (#4928 B3).
                 let master_seed =

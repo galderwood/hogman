@@ -253,7 +253,7 @@ pub(super) fn handle_registry_403_local(
 
     if let Some(local_state) = store.load_pen_authority_log(&rec.group_id)? {
         if local_state.revoked_pubkeys().contains(&rec.device_pubkey) {
-            let (persisted, ()) = store.mutate_pen_with_locked_post_commit(
+            let (persisted, ()) = store.commit_pen_then_run_locked(
                 &rec.group_id,
                 None,
                 |q_rec| {
@@ -267,13 +267,13 @@ pub(super) fn handle_registry_403_local(
                     Ok(())
                 },
                 |q_rec, root_dir| {
-                    keychain.delete_secret(&KeychainSlot::pen_gmk(rec.group_id))?;
+                    let delete_res = keychain.delete_secret(&KeychainSlot::pen_gmk(rec.group_id));
                     crate::config::HogmanConfig::clear_default_pen_if_matches_locked(
                         root_dir,
                         &q_rec.pen_slug,
                         allow_insecure_http,
                     );
-                    Ok(())
+                    delete_res
                 },
             )?;
             return Ok(SyncPenOutcome {
@@ -301,7 +301,7 @@ pub(super) fn handle_registry_403_local(
             });
         }
         if local_state.is_frozen() {
-            let (persisted, ()) = store.mutate_pen_with_locked_post_commit(
+            let (persisted, ()) = store.commit_pen_then_run_locked(
                 &rec.group_id,
                 None,
                 |frozen_rec| {
@@ -349,7 +349,7 @@ pub(super) fn handle_registry_403_local(
                 .then_some(requested_at_unix)
                 .and_then(|t| t.checked_add(hogman_dag::PEN_DELETE_GRACE_SECS))
                 .and_then(|t| i64::try_from(t).ok());
-            let (persisted, ()) = store.mutate_pen_with_locked_post_commit(
+            let (persisted, ()) = store.commit_pen_then_run_locked(
                 &rec.group_id,
                 None,
                 |pd_rec| {
@@ -375,13 +375,13 @@ pub(super) fn handle_registry_403_local(
                     Ok(())
                 },
                 |pd_rec, root_dir| {
-                    keychain.delete_secret(&KeychainSlot::pen_gmk(rec.group_id))?;
+                    let delete_res = keychain.delete_secret(&KeychainSlot::pen_gmk(rec.group_id));
                     crate::config::HogmanConfig::clear_default_pen_if_matches_locked(
                         root_dir,
                         &pd_rec.pen_slug,
                         allow_insecure_http,
                     );
-                    Ok(())
+                    delete_res
                 },
             )?;
             return Ok(SyncPenOutcome {

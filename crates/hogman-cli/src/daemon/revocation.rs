@@ -388,7 +388,7 @@ pub(super) fn evaluate_local_state_transition(
     allow_insecure_http: bool,
 ) -> anyhow::Result<SyncPenOutcome> {
     if state.revoked_pubkeys().contains(&rec.device_pubkey) {
-        let (persisted, ()) = store.mutate_pen_with_locked_post_commit(
+        let (persisted, ()) = store.commit_pen_then_run_locked(
             &rec.group_id,
             None,
             |q_rec| {
@@ -403,16 +403,17 @@ pub(super) fn evaluate_local_state_transition(
                 Ok(())
             },
             |q_rec, root_dir| {
-                // Wipe GMK and clear stale default_pen strictly while holding exclusive
-                // `.state.lock` so concurrent PO Box / sync tasks cannot observe `Active`
-                // and resurrect the GMK on disk between delete and status commit (`I-158`).
-                keychain.delete_secret(&KeychainSlot::pen_gmk(rec.group_id))?;
+                // Commit `Quarantined` first and wipe GMK while still holding exclusive
+                // `.state.lock` so concurrent PO Box / sync tasks cannot resurrect GMK on disk
+                // (`I-158`) and any delete failure still leaves the pen safely non-`Active` for
+                // subsequent startup/sync GMK sweeps.
+                let delete_res = keychain.delete_secret(&KeychainSlot::pen_gmk(rec.group_id));
                 crate::config::HogmanConfig::clear_default_pen_if_matches_locked(
                     root_dir,
                     &q_rec.pen_slug,
                     allow_insecure_http,
                 );
-                Ok(())
+                delete_res
             },
         )?;
         return Ok(SyncPenOutcome {
@@ -440,7 +441,7 @@ pub(super) fn evaluate_local_state_transition(
         });
     }
     if state.is_frozen() {
-        let (persisted, ()) = store.mutate_pen_with_locked_post_commit(
+        let (persisted, ()) = store.commit_pen_then_run_locked(
             &rec.group_id,
             None,
             |frozen_rec| {
@@ -452,9 +453,10 @@ pub(super) fn evaluate_local_state_transition(
                 Ok(())
             },
             |_, _| {
-                // Wipe GMK strictly inside the exclusive `.state.lock` transaction that
-                // commits `PenLifecycleStatus::Frozen` so concurrent `load_or_unwrap_verified_pen_gmk`
-                // calls (e.g. startup/SSE PO Box workers) can never resurrect the wiped GMK (`I-158`).
+                // Commit `Frozen` first and wipe GMK while still holding exclusive
+                // `.state.lock` so concurrent `load_or_unwrap_verified_pen_gmk` calls can never
+                // resurrect the wiped GMK (`I-158`), and any delete failure still leaves the pen
+                // safely `Frozen` for subsequent startup/sync GMK sweeps.
                 keychain.delete_secret(&KeychainSlot::pen_gmk(rec.group_id))?;
                 Ok(())
             },
@@ -490,7 +492,7 @@ pub(super) fn evaluate_local_state_transition(
             .then_some(requested_at_unix)
             .and_then(|t| t.checked_add(hogman_dag::PEN_DELETE_GRACE_SECS))
             .and_then(|t| i64::try_from(t).ok());
-        let (persisted, ()) = store.mutate_pen_with_locked_post_commit(
+        let (persisted, ()) = store.commit_pen_then_run_locked(
             &rec.group_id,
             None,
             |pd_rec| {
@@ -505,13 +507,13 @@ pub(super) fn evaluate_local_state_transition(
                 Ok(())
             },
             |pd_rec, root_dir| {
-                keychain.delete_secret(&KeychainSlot::pen_gmk(rec.group_id))?;
+                let delete_res = keychain.delete_secret(&KeychainSlot::pen_gmk(rec.group_id));
                 crate::config::HogmanConfig::clear_default_pen_if_matches_locked(
                     root_dir,
                     &pd_rec.pen_slug,
                     allow_insecure_http,
                 );
-                Ok(())
+                delete_res
             },
         )?;
         return Ok(SyncPenOutcome {

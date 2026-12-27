@@ -281,6 +281,7 @@ impl DaemonRuntime {
                     &state_dir_for_prep,
                     ops::unix_now_secs(),
                 );
+                super::sync_loop::sweep_non_active_pen_gmks_on_startup(&state_dir_for_prep);
 
                 // Phase 1 legacy hostd cutover: move <state_dir>/acme -> pens/<gid>/acme BEFORE starting pens
                 // (leaving hostd.key and hostd.json intact until pen endpoints are confirmed active).

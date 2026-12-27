@@ -2395,10 +2395,11 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
             .map(|a| a.get_id().as_str().to_owned())
             .collect();
         let max_flags = match path {
-            "hogman listen" => 11,
+            "hogman listen" => 13,
+            "hogman dial" => 9,
             "hogman msg" => 7,
             "hogman inbox" => 6,
-            "hogman knock" | "hogman dial" => 5,
+            "hogman knock" => 5,
             "hogman init" | "hogman share" => 4,
             _ => 3,
         };
@@ -3954,6 +3955,8 @@ fn run001_listen_dial_dev_flags_visible_and_inbox_standalone_hidden_in_help() {
         "--allow-relay",
         "--log-requests",
         "--list",
+        "--persist",
+        "--remove",
     ] {
         assert!(
             listen_help.contains(visible_flag),
@@ -3969,17 +3972,24 @@ fn run001_listen_dial_dev_flags_visible_and_inbox_standalone_hidden_in_help() {
         "listen --help --allow-relay must clarify dual-sided opt-in:\n{listen_help}"
     );
 
-    // FRIC-007, FRIC-012 & FRIC-015: `dial --http` and `--allow-relay` are visible;
-    // help mentions remote `is_host=true` and dual-sided `--allow-relay` opt-in.
+    // FRIC-007, FRIC-012, FRIC-015 & RT-10: `dial` exposes `--http`, `--allow-relay`,
+    // `--list`, `--persist`, `--remove`, `--name` and mentions `is_host=true` + dual-sided relay opt-in.
     let dial_help = root
         .find_subcommand_mut("dial")
         .unwrap()
         .render_help()
         .to_string();
-    for visible_dial in ["--http", "--allow-relay"] {
+    for visible_flag in [
+        "--http",
+        "--allow-relay",
+        "--list",
+        "--persist",
+        "--remove",
+        "--name",
+    ] {
         assert!(
-            dial_help.contains(visible_dial),
-            "dial --help must expose {visible_dial}:\n{dial_help}"
+            dial_help.contains(visible_flag),
+            "dial --help must expose {visible_flag}:\n{dial_help}"
         );
     }
     assert!(

@@ -70,6 +70,10 @@ pub use hostd_config::{
     is_default_prod_registry, refresh_hostd_config_pen_slug_binding,
     strip_stale_hostd_config_pen_slug_binding,
 };
+pub use hogman_hostd::config::{
+    LOCAL_STREAMS_FILE_VERSION, LocalStreamSpec, LocalStreamsFile, MAX_LOCAL_STREAMS_FILE_BYTES,
+    MAX_PERSISTENT_STREAMS_PER_PEN, MAX_STREAM_ALLOWED_PEERS, default_streams_file_path,
+};
 pub use local_shares_io::{
     HostdSignalOutcome, load_local_shares_file_optional, pid_lock_path, save_local_shares_file,
     signal_hostd_sighup,

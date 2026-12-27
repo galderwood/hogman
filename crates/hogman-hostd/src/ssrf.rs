@@ -6,7 +6,7 @@
 //! `HostdError`-typed wrappers, async DNS-validated TCP dialing, and ingress HTTP
 //! header sanitization.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Component, Path, PathBuf};
@@ -45,22 +45,53 @@ pub const FORBIDDEN_SYSTEM_UNIX_PREFIXES: &[&str] = &[
     "/run/dbus",
 ];
 
+/// RAII guard that removes a dynamically registered local Unix socket path from
+/// [`DialGuard`]'s `forbidden_unix_paths` set on drop (`RT-5` loop prevention).
+#[derive(Debug)]
+pub struct ForbiddenUnixPathGuard {
+    paths: Arc<RwLock<HashMap<PathBuf, usize>>>,
+    keys: Vec<PathBuf>,
+}
+
+impl Drop for ForbiddenUnixPathGuard {
+    fn drop(&mut self) {
+        let mut guard = match self.paths.write() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        for key in self.keys.drain(..) {
+            if let Some(count) = guard.get_mut(&key) {
+                if *count <= 1 {
+                    guard.remove(&key);
+                } else {
+                    *count -= 1;
+                }
+            }
+        }
+    }
+}
+
 /// Live dial-time SSRF and local-pivot guard shared between embedded/standalone hosting
 /// components and live daemon listeners.
 ///
 /// Enforces:
 /// - Dynamic `forbidden_self_ports`: loopback TCP/UDP ports owned by local daemon listeners
-///   (e.g. `BlindConnectProxy`, daemon/TUI IPC, `hostd` endpoints) are rejected at dial time
-///   even if bound AFTER a share was registered.
+///   (e.g. `BlindConnectProxy`, daemon/TUI IPC, `hostd` endpoints, persistent/ephemeral dials)
+///   are rejected at dial time even if bound AFTER a share or stream listener was registered.
 /// - `forbidden_unix_prefixes`: filesystem directory prefixes (e.g. daemon `<state_dir>`)
-///   that `UpstreamTarget::UnixSocket` targets must never resolve into (lexically,
-///   canonically, or through parent/leaf symlinks).
+///   that `UpstreamTarget::UnixSocket` / `StreamTarget::UnixSocket` targets must never resolve
+///   into (lexically, canonically, or through parent/leaf symlinks).
+/// - Dynamic `forbidden_unix_paths`: exact Unix socket paths owned by active or persisted
+///   local `hogman dial --bind /path.sock` listeners (`RT-5`), checked across lexical,
+///   symlink-expanded, and canonicalized-ancestor + filename variants so forwarding loops
+///   (Peer A -> Host B `listen` -> Host B `dial` UDS -> Peer C) fail closed.
 /// - Loopback target pinning: non-loopback shares can never DNS-rebind to any loopback IP,
 ///   and loopback shares can only dial their exact configured port.
 #[derive(Debug, Clone, Default)]
 pub struct DialGuard {
     forbidden_self_ports: Arc<RwLock<HashSet<u16>>>,
     forbidden_unix_prefixes: Arc<Vec<PathBuf>>,
+    forbidden_unix_paths: Arc<RwLock<HashMap<PathBuf, usize>>>,
 }
 
 impl DialGuard {
@@ -75,6 +106,7 @@ impl DialGuard {
         Self {
             forbidden_self_ports,
             forbidden_unix_prefixes: Arc::new(Vec::new()),
+            forbidden_unix_paths: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -97,6 +129,106 @@ impl DialGuard {
     /// Returns the configured forbidden Unix socket directory prefixes.
     pub fn forbidden_unix_prefixes(&self) -> &[PathBuf] {
         &self.forbidden_unix_prefixes
+    }
+
+    /// Dynamically registers a local Unix socket path (e.g. a persisted or ephemeral
+    /// `hogman dial --bind /path.sock` listener) as forbidden for outbound host dials,
+    /// recording both the lexical path and canonicalized-parent/ancestor + filename variants
+    /// so OS symlinks (`/tmp` vs `/private/tmp`, `/var/run` vs `/private/var/run`) cannot
+    /// bypass the loop check (`RT-5`).
+    ///
+    /// The returned [`ForbiddenUnixPathGuard`] automatically unregisters the path on drop.
+    pub fn register_forbidden_unix_path(&self, path: PathBuf) -> ForbiddenUnixPathGuard {
+        let keys = canonical_unix_path_keys(&path);
+        if !keys.is_empty() {
+            let mut guard = match self.forbidden_unix_paths.write() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            for key in &keys {
+                let entry = guard.entry(key.clone()).or_insert(0);
+                *entry = entry.saturating_add(1);
+            }
+        }
+        ForbiddenUnixPathGuard {
+            paths: Arc::clone(&self.forbidden_unix_paths),
+            keys,
+        }
+    }
+
+    /// Atomically checks that `path` (and its canonicalized parent/ancestor aliases) is NOT
+    /// already claimed in `forbidden_unix_paths` and registers it, returning an RAII
+    /// [`ForbiddenUnixPathGuard`] or failing closed with [`HostdError::Ssrf`] on collision.
+    ///
+    /// Used by `DialSupervisor` and ephemeral `dial --bind /path.sock` to enforce cross-pen
+    /// duplicate Unix bind rejection AND pre-bind `DialGuard` registration atomically (`RT-5`).
+    pub fn try_register_forbidden_unix_path(&self, path: PathBuf) -> Result<ForbiddenUnixPathGuard> {
+        if path.as_os_str().is_empty() {
+            return Err(HostdError::Ssrf(
+                "Unix socket path must not be empty".to_owned(),
+            ));
+        }
+        let keys = canonical_unix_path_keys(&path);
+        if keys.is_empty() {
+            return Err(HostdError::Ssrf(format!(
+                "invalid Unix socket path '{}'",
+                path.display()
+            )));
+        }
+        let mut guard = self.forbidden_unix_paths.write().map_err(|_| {
+            HostdError::Ssrf("DialGuard forbidden_unix_paths lock poisoned".to_owned())
+        })?;
+        if keys.iter().any(|k| guard.contains_key(k)) {
+            return Err(HostdError::Ssrf(format!(
+                "Unix socket path '{}' is already claimed by an active or persisted local dial",
+                path.display()
+            )));
+        }
+        for key in &keys {
+            guard.insert(key.clone(), 1);
+        }
+        Ok(ForbiddenUnixPathGuard {
+            paths: Arc::clone(&self.forbidden_unix_paths),
+            keys,
+        })
+    }
+
+    /// Returns `true` iff `path` (checked across exact lexical path, symlink expansion, and
+    /// canonicalized parent/ancestor + filename variants) is currently registered in
+    /// `forbidden_unix_paths`.
+    ///
+    /// Fails closed (returns `true`) if `path` is empty, symlink expansion errors, or the
+    /// internal lock is poisoned.
+    pub fn is_forbidden_unix_path(&self, path: &Path) -> bool {
+        if path.as_os_str().is_empty() {
+            return true;
+        }
+        let Ok(expanded) = expand_path_candidates(path) else {
+            return true;
+        };
+        let mut candidates = canonical_unix_path_keys(path);
+        for cand in expanded {
+            if !candidates.contains(&cand) {
+                candidates.push(cand);
+            }
+        }
+        let Ok(guard) = self.forbidden_unix_paths.read() else {
+            return true;
+        };
+        if guard.is_empty() {
+            return false;
+        }
+        candidates.iter().any(|c| guard.contains_key(c))
+    }
+
+    /// Returns a sorted snapshot of currently registered forbidden Unix socket path keys.
+    pub fn snapshot_forbidden_unix_paths(&self) -> Vec<PathBuf> {
+        let mut paths: Vec<PathBuf> = match self.forbidden_unix_paths.read() {
+            Ok(guard) => guard.keys().cloned().collect(),
+            Err(poisoned) => poisoned.into_inner().keys().cloned().collect(),
+        };
+        paths.sort();
+        paths
     }
 
     /// Returns a sorted snapshot of currently forbidden loopback self-ports.
@@ -149,22 +281,46 @@ impl DialGuard {
     /// - dynamic per-user system sockets (`/run/user/<digits>/{systemd,bus,gnupg}`)
     /// - `$SSH_AUTH_SOCK` (when set and non-empty in the process environment)
     /// - any caller-configured `forbidden_unix_prefixes` (e.g. daemon `<state_dir>`)
+    /// - any dynamically registered local dial socket in `forbidden_unix_paths` (`RT-5`)
     ///
     /// Every check runs across lexical, canonical, and symlink-expanded candidates so
-    /// symlink tricks cannot bypass any prefix.
+    /// symlink tricks cannot bypass any prefix or path.
     pub fn check_unix_socket_path(&self, path: &Path) -> Result<()> {
         let ssh_auth_sock = std::env::var_os("SSH_AUTH_SOCK")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from);
-        self.check_unix_socket_path_with_ssh_auth_sock(path, ssh_auth_sock.as_deref())
+        self.check_unix_socket_path_inner(path, ssh_auth_sock.as_deref(), true)
+    }
+
+    /// Validates `path` against all static Unix socket rules (built-in system prefixes,
+    /// `/run/user/<uid>/{systemd,bus,gnupg}`, `$SSH_AUTH_SOCK`, and `forbidden_unix_prefixes`),
+    /// WITHOUT checking dynamic `forbidden_unix_paths`.
+    ///
+    /// Intended strictly for local `hogman dial --bind /path.sock` listeners that have already
+    /// exclusively reserved `path` via [`Self::try_register_forbidden_unix_path`] before binding.
+    pub fn check_unix_socket_path_static(&self, path: &Path) -> Result<()> {
+        let ssh_auth_sock = std::env::var_os("SSH_AUTH_SOCK")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        self.check_unix_socket_path_inner(path, ssh_auth_sock.as_deref(), false)
     }
 
     /// Evaluates [`Self::check_unix_socket_path`] with an explicit optional `ssh_auth_sock`
     /// override (enables deterministic unit tests without mutating process environment).
+    #[cfg(test)]
     pub(crate) fn check_unix_socket_path_with_ssh_auth_sock(
         &self,
         path: &Path,
         ssh_auth_sock: Option<&Path>,
+    ) -> Result<()> {
+        self.check_unix_socket_path_inner(path, ssh_auth_sock, true)
+    }
+
+    fn check_unix_socket_path_inner(
+        &self,
+        path: &Path,
+        ssh_auth_sock: Option<&Path>,
+        check_dynamic_paths: bool,
     ) -> Result<()> {
         if path.as_os_str().is_empty() {
             return Err(HostdError::Ssrf(
@@ -235,6 +391,27 @@ impl DialGuard {
                 }
             }
         }
+
+        // 5. Dynamic active/persisted local dial Unix socket paths (`RT-5` loop prevention).
+        if check_dynamic_paths {
+            let dynamic_guard = self.forbidden_unix_paths.read().map_err(|_| {
+                HostdError::Ssrf("DialGuard forbidden_unix_paths lock poisoned".to_owned())
+            })?;
+            if !dynamic_guard.is_empty() {
+                let mut check_keys = canonical_unix_path_keys(path);
+                for cand in &path_candidates {
+                    if !check_keys.contains(cand) {
+                        check_keys.push(cand.clone());
+                    }
+                }
+                if check_keys.iter().any(|k| dynamic_guard.contains_key(k)) {
+                    return Err(HostdError::Ssrf(format!(
+                        "Unix socket upstream path '{}' targets an active or persisted local dial socket (forwarding loop forbidden)",
+                        path.display()
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -299,6 +476,68 @@ pub fn is_configured_loopback_host(host: &str) -> bool {
         .parse::<IpAddr>()
         .map(|ip| unmap_ip(ip).is_loopback())
         .unwrap_or(false)
+}
+
+fn canonicalize_deepest_existing_ancestor(abs_path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(abs_path) {
+        return canon;
+    }
+    let mut cur = abs_path.to_path_buf();
+    let mut tail: Vec<OsString> = Vec::new();
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else {
+            break;
+        };
+        tail.push(name.to_os_string());
+        if !cur.pop() {
+            break;
+        }
+    }
+    let mut base = std::fs::canonicalize(&cur).unwrap_or(cur);
+    for part in tail.into_iter().rev() {
+        base.push(part);
+    }
+    lexical_normalize_path(&base)
+}
+
+/// Computes the deterministic set of canonicalized and lexical path keys for a local Unix
+/// socket path (covering exact path, canonicalized parent + filename, deepest-existing-ancestor
+/// canonicalization for not-yet-created parent dirs, and symlink expansion).
+fn canonical_unix_path_keys(path: &Path) -> Vec<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return Vec::new();
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+
+    let mut out = Vec::new();
+    let mut push_unique = |p: PathBuf| {
+        if !p.as_os_str().is_empty() && !out.contains(&p) {
+            out.push(p);
+        }
+    };
+
+    let norm = lexical_normalize_path(&abs);
+    push_unique(norm.clone());
+    push_unique(canonicalize_deepest_existing_ancestor(&abs));
+    push_unique(canonicalize_deepest_existing_ancestor(&norm));
+
+    if let (Some(parent), Some(fname)) = (norm.parent(), norm.file_name())
+        && let Ok(canon_parent) = std::fs::canonicalize(parent)
+    {
+        push_unique(canon_parent.join(fname));
+    }
+    if let Ok(expanded) = expand_path_candidates(&abs) {
+        for cand in expanded {
+            push_unique(cand);
+        }
+    }
+    out
 }
 
 fn lexical_normalize_path(path: &Path) -> PathBuf {
@@ -1256,6 +1495,103 @@ mod tests {
             std::os::unix::fs::symlink(&ssh_sock, &ssh_link).unwrap();
             assert!(matches!(
                 guard.check_unix_socket_path_with_ssh_auth_sock(&ssh_link, Some(&ssh_sock)),
+                Err(HostdError::Ssrf(_))
+            ));
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dial_guard_dynamic_forbidden_unix_paths_block_loops_aliases_and_drop_cleanly() {
+        let base = std::env::temp_dir().join(format!(
+            "hogman-dialguard-dyn-uds-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let real_dir = base.join("real");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let sock_real = real_dir.join("tickets.sock");
+        let guard = DialGuard::new();
+
+        // Initially allowed.
+        assert!(!guard.is_forbidden_unix_path(&sock_real));
+        assert!(guard.check_unix_socket_path(&sock_real).is_ok());
+
+        #[cfg(unix)]
+        let alias_dir = {
+            let link = base.join("alias");
+            std::os::unix::fs::symlink(&real_dir, &link).unwrap();
+            link
+        };
+
+        // Register via the real path -> both real path AND symlinked alias path are rejected!
+        {
+            let _uds_guard = guard
+                .try_register_forbidden_unix_path(sock_real.clone())
+                .expect("first claim succeeds");
+            assert!(guard.is_forbidden_unix_path(&sock_real));
+            assert!(matches!(
+                guard.check_unix_socket_path(&sock_real),
+                Err(HostdError::Ssrf(_))
+            ));
+            // Static check still allows the owning dial to validate system/state prefixes.
+            assert!(guard.check_unix_socket_path_static(&sock_real).is_ok());
+            // Second exclusive claim for the exact path fails closed.
+            assert!(matches!(
+                guard.try_register_forbidden_unix_path(sock_real.clone()),
+                Err(HostdError::Ssrf(_))
+            ));
+
+            #[cfg(unix)]
+            {
+                let sock_alias = alias_dir.join("tickets.sock");
+                assert!(
+                    guard.is_forbidden_unix_path(&sock_alias),
+                    "canonicalized parent symlink alias MUST match forbidden_unix_paths"
+                );
+                assert!(matches!(
+                    guard.check_unix_socket_path(&sock_alias),
+                    Err(HostdError::Ssrf(_))
+                ));
+                assert!(matches!(
+                    guard.try_register_forbidden_unix_path(sock_alias),
+                    Err(HostdError::Ssrf(_))
+                ));
+
+                // Leaf symlink pointing to sock_real is also caught by check_unix_socket_path.
+                let leaf_link = base.join("sneaky-loop.sock");
+                std::os::unix::fs::symlink(&sock_real, &leaf_link).unwrap();
+                assert!(guard.is_forbidden_unix_path(&leaf_link));
+                assert!(matches!(
+                    guard.check_unix_socket_path(&leaf_link),
+                    Err(HostdError::Ssrf(_))
+                ));
+            }
+
+            // Unrelated sibling socket in the same directory remains allowed.
+            let other = real_dir.join("other.sock");
+            assert!(!guard.is_forbidden_unix_path(&other));
+            assert!(guard.check_unix_socket_path(&other).is_ok());
+        }
+
+        // Dropping ForbiddenUnixPathGuard removes the dynamic entry cleanly.
+        assert!(!guard.is_forbidden_unix_path(&sock_real));
+        assert!(guard.check_unix_socket_path(&sock_real).is_ok());
+
+        // Non-existent parent dir behind an existing symlink (like /tmp -> /private/tmp or
+        // /var/run -> /private/var/run before tmpfs subdir creation) also matches across aliases.
+        #[cfg(unix)]
+        {
+            let future_via_alias = alias_dir.join("future-subdir").join("api.sock");
+            let future_via_real = real_dir.join("future-subdir").join("api.sock");
+            let _g = guard.register_forbidden_unix_path(future_via_alias.clone());
+            assert!(guard.is_forbidden_unix_path(&future_via_alias));
+            assert!(guard.is_forbidden_unix_path(&future_via_real));
+            assert!(matches!(
+                guard.check_unix_socket_path(&future_via_real),
                 Err(HostdError::Ssrf(_))
             ));
         }

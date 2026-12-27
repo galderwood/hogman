@@ -30,27 +30,30 @@ const MAX_DAEMON_GOSSIP_TOTAL_BYTES: usize = MAX_PREAMBLE_TOTAL_BYTES / 2;
 /// from a verified local [`AuthorityState`] (NEVER from registry or directory claims).
 #[derive(Debug, Clone, Default)]
 pub struct VerifiedAuthorityRoutes {
+    pub active_members: HashSet<Ed25519PublicKey>,
     pub active_hosts: HashSet<Ed25519PublicKey>,
     pub recent_gossip_cbor: Vec<Vec<u8>>,
 }
 
 impl VerifiedAuthorityRoutes {
-    /// Extracts active servers (`is_host_active`) and recent Layer-0 gossip frames strictly
-    /// from a verified [`AuthorityState`].
+    /// Extracts active members, active servers (`is_host_active`), and recent Layer-0 gossip
+    /// frames strictly from a verified [`AuthorityState`].
     ///
     /// Returns empty sets when the pen is frozen due to active-epoch equivocation or pending deletion.
     pub fn from_authority_state(state: &AuthorityState) -> Self {
         if state.is_frozen() || state.is_pending_delete() {
             return Self::default();
         }
-        let active_hosts = state
-            .active_devices()
-            .keys()
+        let active_members: HashSet<Ed25519PublicKey> =
+            state.active_devices().keys().copied().collect();
+        let active_hosts = active_members
+            .iter()
             .copied()
             .filter(|pk| state.is_host_active(pk))
             .collect();
         let recent_gossip_cbor = extract_recent_gossip_cbor(state, MAX_DAEMON_GOSSIP_ENTRIES);
         Self {
+            active_members,
             active_hosts,
             recent_gossip_cbor,
         }
@@ -66,6 +69,8 @@ pub struct LivePenRouteTable {
     pub allowed_relay_urls: Vec<Url>,
     pub recent_gossip_cbor: Vec<Vec<u8>>,
     pub direct_addrs: HashMap<Ed25519PublicKey, Vec<SocketAddr>>,
+    /// Verified Layer-0 active member device public keys.
+    pub active_members: HashSet<Ed25519PublicKey>,
     /// Verified Layer-0 active server (`is_host_active`) public keys.
     pub active_hosts: HashSet<Ed25519PublicKey>,
 }
@@ -88,6 +93,7 @@ impl LivePenRouteTable {
             allowed_relay_urls,
             recent_gossip_cbor: authority.recent_gossip_cbor,
             direct_addrs,
+            active_members: authority.active_members,
             active_hosts: authority.active_hosts,
         }
     }
@@ -124,6 +130,7 @@ impl LivePenRouteTable {
             .collect();
         self.allowed_relay_urls = allowed_relay_urls;
         self.recent_gossip_cbor = authority.recent_gossip_cbor;
+        self.active_members = authority.active_members;
         self.active_hosts = authority.active_hosts;
     }
 
@@ -145,6 +152,7 @@ impl LivePenRouteTable {
         self.allowed_relay_urls.clear();
         self.recent_gossip_cbor.clear();
         self.direct_addrs.clear();
+        self.active_members.clear();
         self.active_hosts.clear();
     }
 

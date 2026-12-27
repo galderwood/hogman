@@ -557,6 +557,9 @@ pub async fn server_disable(
 
     let hydrated_dir = hydrated.snapshot;
     let hydrated_dir_seq = hydrated.dir_seq;
+    let state_dir_for_streams = store.root_dir().to_path_buf();
+    let disable_local_device = target_pubkey == rec.device_pubkey;
+    let group_id_for_streams = rec.group_id;
     store.mutate_pen_with_locked_post_commit(
         &rec.group_id,
         Some(&state),
@@ -575,7 +578,43 @@ pub async fn server_disable(
             updated_rec.reconcile_share_pins_with_state(&state);
             Ok(())
         },
-        |_, _| Ok(()),
+        |_, _| {
+            // `RT-7`: when disabling hosting on THIS local device, remove local `streams.json`
+            // cleanly (symlink-safe regular file unlink) so re-enabling hosting later cannot
+            // silently revive forgotten persistent `ALPN_STREAM` listeners.
+            if disable_local_device {
+                let streams_path =
+                    super::default_streams_file_path(&state_dir_for_streams, &group_id_for_streams);
+                match std::fs::symlink_metadata(&streams_path) {
+                    Ok(meta) if meta.file_type().is_file() => {
+                        if let Err(err) = std::fs::remove_file(&streams_path)
+                            && err.kind() != std::io::ErrorKind::NotFound
+                        {
+                            tracing::warn!(
+                                path = %streams_path.display(),
+                                %err,
+                                "failed removing local streams.json during server disable"
+                            );
+                        }
+                    }
+                    Ok(_) => {
+                        tracing::warn!(
+                            path = %streams_path.display(),
+                            "refusing to remove non-regular/symlink streams.json during server disable"
+                        );
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            path = %streams_path.display(),
+                            %err,
+                            "failed inspecting local streams.json during server disable"
+                        );
+                    }
+                }
+            }
+            Ok(())
+        },
     )?;
 
     Ok(ServerDisableOutcome {

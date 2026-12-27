@@ -2441,3 +2441,162 @@ async fn e2e_fric013_inbox_watch_shouts_since_hint_and_handle_sender() {
     alice_daemon.shutdown().await;
     reg.shutdown().await;
 }
+
+/// `#5608` / `RT-1` live isolation test: `DaemonEvent::DialStateChanged` MUST be delivered to
+/// host-only `ipc.sock` (`hogman events`) and MUST NEVER cross onto opt-in container
+/// `api.sock` `GET /v1/events`, while `DirectoryUpdated` reaches both.
+#[tokio::test]
+async fn rt1_5608_dial_state_changed_reaches_ipc_events_and_is_strictly_hidden_from_api_sock() {
+    let reg = MockRegistry::start().await;
+    let work = TempDirGuard::new("rt1-5608");
+    let state_dir = work.path().join("alice");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let reg_url_str = reg.url_str();
+    let init = run_hogman_json(
+        &state_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "init",
+            "--pen",
+            "iso-pen",
+            "--apex",
+            TEST_APEX,
+            "--handle",
+            "alice",
+            "--device-name",
+            "host-box",
+            "--registry",
+            &reg_url_str,
+            "--no-service",
+            "--no-browser-setup",
+        ],
+    )
+    .await;
+    let gid_hex = init["group_id"].as_str().unwrap().to_owned();
+
+    // Explicitly enable opt-in `api.sock` for `iso-pen`.
+    let dev_api_cfg = serde_json::json!({
+        "enabled": true,
+        "allowed_pens": [gid_hex],
+    });
+    write_private_file(
+        &developer_api_config_path(&state_dir),
+        serde_json::to_vec_pretty(&dev_api_cfg).unwrap().as_slice(),
+    );
+
+    let ipc_sock = default_ipc_socket_path(&state_dir);
+    let api_sock = default_api_socket_path(&state_dir);
+    let mut cfg = DaemonConfig::new(state_dir.clone());
+    cfg.ipc_socket_path = Some(ipc_sock.clone());
+    cfg.api_socket_path = Some(api_sock.clone());
+    cfg.allow_insecure_http = true;
+    cfg.allow_relay_disabled = true;
+    cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+    cfg.sync_interval = Duration::from_secs(300);
+    let daemon = DaemonRuntime::start(cfg).await.expect("start daemon");
+    assert!(
+        daemon.is_api_server_running().await,
+        "api.sock must be running for #5608 isolation test"
+    );
+
+    // 1. Subscribe on host-only `ipc.sock` (`hogman events` consumer pool).
+    let mut ipc_events = subscribe_events_via_daemon_ipc(
+        &ipc_sock,
+        Some(gid_hex.clone()),
+        EventsConsumer::EventsCli,
+    )
+    .await
+    .expect("subscribe ipc.sock events");
+
+    // 2. Subscribe on container `api.sock` `GET /v1/events` (NDJSON).
+    let api_stream = UnixStream::connect(&api_sock)
+        .await
+        .expect("connect api.sock");
+    let (mut api_sender, api_conn) = hyper::client::conn::http1::handshake(TokioIo::new(api_stream))
+        .await
+        .expect("api.sock http1 handshake");
+    let api_conn_task = tokio::spawn(async move {
+        let _ = api_conn.await;
+    });
+    let api_req = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/events?pen=iso-pen")
+        .header(header::HOST, "localhost")
+        .header(header::ACCEPT, "application/x-ndjson")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let api_resp = api_sender
+        .send_request(api_req)
+        .await
+        .expect("GET /v1/events");
+    assert_eq!(api_resp.status(), StatusCode::OK);
+    let mut api_body = api_resp.into_body();
+
+    // Allow the background SSE/NDJSON forwarder task to register its bus subscription cleanly.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // 3. Emit `DialStateChanged` (host-only!) followed by `DirectoryUpdated` (API-visible).
+    let dial_ev = DaemonEvent::DialStateChanged {
+        pen: "iso-pen".to_owned(),
+        group_id: gid_hex.clone(),
+        name: "tickets".to_owned(),
+        service: "tickets".to_owned(),
+        peer_id: "ab".repeat(32),
+        state: "connected".to_owned(),
+        reason: None,
+    };
+    assert!(!dial_ev.is_api_visible());
+    let dir_ev = DaemonEvent::DirectoryUpdated {
+        pen: "iso-pen".to_owned(),
+        group_id: gid_hex.clone(),
+        owner_epoch: 1,
+        gmk_epoch: 2,
+        dir_seq: 9,
+        directory_etag: "1:2:9".to_owned(),
+    };
+    assert!(dir_ev.is_api_visible());
+
+    daemon.event_bus().publish(dial_ev.clone());
+    daemon.event_bus().publish(dir_ev.clone());
+
+    // 4. Host-only `ipc.sock` MUST receive BOTH events in order (`DialStateChanged` then `DirectoryUpdated`).
+    let ipc_ev1 = tokio::time::timeout(Duration::from_secs(3), ipc_events.next_event())
+        .await
+        .expect("ipc ev1 timeout")
+        .expect("ipc ev1 ok")
+        .expect("ipc ev1 some");
+    let ipc_ev2 = tokio::time::timeout(Duration::from_secs(3), ipc_events.next_event())
+        .await
+        .expect("ipc ev2 timeout")
+        .expect("ipc ev2 ok")
+        .expect("ipc ev2 some");
+    assert_eq!(ipc_ev1, dial_ev, "ipc.sock must receive DialStateChanged");
+    assert_eq!(ipc_ev2, dir_ev, "ipc.sock must receive DirectoryUpdated");
+
+    // 5. Container `api.sock` `GET /v1/events` MUST receive ONLY `DirectoryUpdated` and NEVER `DialStateChanged`!
+    let first_frame = tokio::time::timeout(Duration::from_secs(3), api_body.frame())
+        .await
+        .expect("api.sock frame timeout")
+        .expect("api.sock stream open")
+        .expect("api.sock frame ok");
+    let frame_bytes = first_frame.into_data().expect("data frame");
+    let frame_str = String::from_utf8(frame_bytes.to_vec()).unwrap();
+    assert!(
+        !frame_str.contains("dial_state_changed") && !frame_str.contains("tickets"),
+        "DialStateChanged leaked onto api.sock (#5608): {frame_str:?}"
+    );
+    let parsed: DaemonEvent = serde_json::from_str(frame_str.trim()).unwrap();
+    assert_eq!(
+        parsed, dir_ev,
+        "api.sock first event must be DirectoryUpdated (DialStateChanged must be dropped)"
+    );
+
+    drop(api_body);
+    api_conn_task.abort();
+    drop(ipc_events);
+    daemon.shutdown().await;
+    reg.shutdown().await;
+}

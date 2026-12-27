@@ -146,6 +146,7 @@ fn route_table_matches_shares_and_exposes_gossip() {
     active_hosts.insert(root_host);
     active_hosts.insert(second_host);
     let authority = VerifiedAuthorityRoutes {
+        active_members: active_hosts.clone(),
         active_hosts,
         recent_gossip_cbor: gossip.clone(),
     };
@@ -217,6 +218,7 @@ fn route_table_matches_shares_and_exposes_gossip() {
     {
         let mut guard = table.write().unwrap();
         let demoted_auth = VerifiedAuthorityRoutes {
+            active_members: HashSet::from([root_host, second_host]),
             active_hosts: HashSet::from([second_host]),
             recent_gossip_cbor: gossip.clone(),
         };

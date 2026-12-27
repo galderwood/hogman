@@ -82,6 +82,24 @@ pub enum DaemonEvent {
         group_id: String,
         reason: String,
     },
+    /// Host-only persistent `ALPN_STREAM` dial lifecycle state transition (`RT-1`).
+    ///
+    /// Strictly excluded from opt-in container `api.sock` `/v1/events` (`is_api_visible() == false`)
+    /// to preserve `#5608` tunnel isolation, and carries ONLY fixed reason tokens (zero local
+    /// bind paths, ports, headers, or raw OS error strings).
+    DialStateChanged {
+        pen: String,
+        group_id: String,
+        name: String,
+        service: String,
+        peer_id: String,
+        /// `"idle" | "connected" | "reconnecting" | "denied" | "bind_error" | "stopped"`
+        state: String,
+        /// Optional fixed reason token: `"remote_closed" | "direct_loss" | "stream_denied" |
+        /// "peer_revoked" | "peer_not_host" | "pen_revoked" | "bind_error" | "removed"`
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+    },
 }
 
 impl DaemonEvent {
@@ -94,7 +112,8 @@ impl DaemonEvent {
             | Self::ShareUpdated { pen, .. }
             | Self::MessageReceived { pen, .. }
             | Self::ShoutReceived { pen, .. }
-            | Self::PenRevoked { pen, .. } => pen,
+            | Self::PenRevoked { pen, .. }
+            | Self::DialStateChanged { pen, .. } => pen,
         }
     }
 
@@ -107,7 +126,8 @@ impl DaemonEvent {
             | Self::ShareUpdated { group_id, .. }
             | Self::MessageReceived { group_id, .. }
             | Self::ShoutReceived { group_id, .. }
-            | Self::PenRevoked { group_id, .. } => group_id,
+            | Self::PenRevoked { group_id, .. }
+            | Self::DialStateChanged { group_id, .. } => group_id,
         }
     }
 
@@ -121,6 +141,7 @@ impl DaemonEvent {
             Self::MessageReceived { .. } => "message_received",
             Self::ShoutReceived { .. } => "shout_received",
             Self::PenRevoked { .. } => "pen_revoked",
+            Self::DialStateChanged { .. } => "dial_state_changed",
         }
     }
 
@@ -132,7 +153,8 @@ impl DaemonEvent {
     /// Returns `true` iff this event is safe to emit over opt-in `api.sock` `/v1/events`.
     ///
     /// Uses an exhaustive `match` so any future host-only daemon event must make an explicit
-    /// `api.sock` visibility decision.
+    /// `api.sock` visibility decision. [`DaemonEvent::DialStateChanged`] returns `false` to
+    /// prevent leaking host tunnel topology into container `api.sock` (`#5608`, `RT-1`).
     pub const fn is_api_visible(&self) -> bool {
         match self {
             Self::MemberJoined { .. }
@@ -142,6 +164,7 @@ impl DaemonEvent {
             | Self::MessageReceived { .. }
             | Self::ShoutReceived { .. }
             | Self::PenRevoked { .. } => true,
+            Self::DialStateChanged { .. } => false,
         }
     }
 }
@@ -371,6 +394,25 @@ mod tests {
         assert!(msg_val.get("app").is_none());
         assert!(msg_val.get("body").is_none());
         assert!(msg_val.get("body_b64").is_none());
+
+        let dial_ev = DaemonEvent::DialStateChanged {
+            pen: "dev-lab".to_owned(),
+            group_id: "11".repeat(32),
+            name: "tickets".to_owned(),
+            service: "tickets".to_owned(),
+            peer_id: "44".repeat(32),
+            state: "denied".to_owned(),
+            reason: Some("peer_revoked".to_owned()),
+        };
+        let dial_val = serde_json::to_value(&dial_ev).unwrap();
+        assert_eq!(dial_val["type"], "dial_state_changed");
+        assert_eq!(dial_val["state"], "denied");
+        assert_eq!(dial_val["reason"], "peer_revoked");
+        assert_eq!(dial_ev.event_type(), "dial_state_changed");
+        assert!(
+            !dial_ev.is_api_visible(),
+            "DialStateChanged MUST NEVER be visible on api.sock (#5608)"
+        );
     }
 
     #[test]

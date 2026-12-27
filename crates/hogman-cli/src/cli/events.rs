@@ -140,6 +140,28 @@ pub fn format_daemon_event_plain(event: &DaemonEvent) -> String {
             sanitize_cli_display(pen),
             sanitize_cli_display(reason),
         ),
+        DaemonEvent::DialStateChanged {
+            pen,
+            group_id: _,
+            name,
+            service,
+            peer_id,
+            state,
+            reason,
+        } => {
+            let reason_part = reason
+                .as_deref()
+                .map(|r| format!(" reason={}", sanitize_cli_display(r)))
+                .unwrap_or_default();
+            format!(
+                "[{}] dial_state_changed name={} service={} peer=[{}] state={}{reason_part}",
+                sanitize_cli_display(pen),
+                sanitize_cli_display(name),
+                sanitize_cli_display(service),
+                short_peer_id(peer_id),
+                sanitize_cli_display(state),
+            )
+        }
     }
 }
 
@@ -397,6 +419,18 @@ mod tests {
                     reason: "kicked\r\nfake".to_owned(),
                 },
             ),
+            (
+                "dial_state_changed",
+                DaemonEvent::DialStateChanged {
+                    pen: "demo".to_owned(),
+                    group_id: gid.to_owned(),
+                    name: "tickets".to_owned(),
+                    service: "tickets".to_owned(),
+                    peer_id: "dd".repeat(32),
+                    state: "denied".to_owned(),
+                    reason: Some("peer_revoked\x1b[31m".to_owned()),
+                },
+            ),
         ]
     }
 
@@ -405,7 +439,14 @@ mod tests {
         let gid = "11".repeat(32);
         for (expected_type, ev) in all_sample_events(&gid) {
             assert_eq!(ev.event_type(), expected_type);
-            assert!(ev.is_api_visible());
+            if expected_type == "dial_state_changed" {
+                assert!(
+                    !ev.is_api_visible(),
+                    "DialStateChanged must be hidden from api.sock (#5608)"
+                );
+            } else {
+                assert!(ev.is_api_visible());
+            }
 
             // Plain text: single line, zero raw ESC/BEL/BiDi/CR/LF, visibly escaped.
             let plain = format_daemon_event_plain(&ev);

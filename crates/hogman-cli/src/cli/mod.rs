@@ -513,6 +513,8 @@ fn dispatch_cli_command(
         Commands::Listen {
             pen,
             list,
+            persist,
+            remove,
             service,
             target,
             allow_peers,
@@ -530,6 +532,8 @@ fn dispatch_cli_command(
                 stream::StreamListenArgs {
                     pen,
                     list,
+                    persist,
+                    remove,
                     service,
                     target,
                     allow_peers,
@@ -547,13 +551,32 @@ fn dispatch_cli_command(
         }),
         Commands::Dial {
             pen,
+            list,
+            persist,
+            remove,
+            name,
             service,
             peer,
             bind,
             http,
             allow_relay,
         } => Box::pin(async move {
-            stream::run_dial(&ctx, pen, service, peer, bind, http, allow_relay).await
+            stream::run_dial(
+                &ctx,
+                stream::StreamDialArgs {
+                    pen,
+                    list,
+                    persist,
+                    remove,
+                    name,
+                    service,
+                    peer,
+                    bind,
+                    http,
+                    allow_relay,
+                },
+            )
+            .await
         }),
         Commands::Recover(args) => Box::pin(async move {
             let a = *args;

@@ -12,6 +12,7 @@ mod hostd;
 mod secret_io;
 mod share;
 pub mod shares_file;
+pub mod streams_file;
 pub mod target_validation;
 
 #[cfg(test)]
@@ -48,6 +49,10 @@ pub use shares_file::{
     MAX_HOSTD_PID_FILE_BYTES, MAX_LOCAL_SHARES_FILE_BYTES, PidFileGuard, pid_lock_path,
     read_pid_file, read_strict_owner_file, read_strict_owner_file_optional, write_pid_file,
     write_strict_owner_file,
+};
+pub use streams_file::{
+    LOCAL_STREAMS_FILE_VERSION, LocalStreamSpec, LocalStreamsFile, MAX_LOCAL_STREAMS_FILE_BYTES,
+    MAX_PERSISTENT_STREAMS_PER_PEN, MAX_STREAM_ALLOWED_PEERS, default_streams_file_path,
 };
 pub use target_validation::{
     TargetValidationPolicy, check_forbidden_self_target, open_validated_folder_dir,

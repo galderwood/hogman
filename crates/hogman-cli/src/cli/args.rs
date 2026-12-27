@@ -341,10 +341,12 @@ pub enum Commands {
         #[arg(long)]
         pen: Option<String>,
 
-        /// List active `ALPN_STREAM` services currently registered with `hogman daemon`.
+        /// List persistent and active ephemeral `ALPN_STREAM` listeners.
         #[arg(
             long,
             conflicts_with_all = [
+                "persist",
+                "remove",
                 "service",
                 "target",
                 "allow_peers",
@@ -357,16 +359,40 @@ pub enum Commands {
         )]
         list: bool,
 
-        /// Service slug (`3..=32` lowercase ASCII `[a-z0-9-]`, no leading/trailing `-`).
-        #[arg(required_unless_present = "list")]
+        /// Persist this listener in `<state_dir>/pens/<gid>/streams.json` (idempotent upsert
+        /// managed by `hogman daemon` across restarts).
+        #[arg(long, conflicts_with_all = ["list", "remove"])]
+        persist: bool,
+
+        /// Remove a persistent listener by service slug from `<state_dir>/pens/<gid>/streams.json`.
+        #[arg(
+            long,
+            value_name = "SERVICE",
+            conflicts_with_all = [
+                "list",
+                "persist",
+                "service",
+                "target",
+                "allow_peers",
+                "allow_sensitive_port",
+                "allow_relay",
+                "http_identity",
+                "allow_loopback_identity_headers",
+                "log_requests",
+            ]
+        )]
+        remove: Option<String>,
+
+        /// Service slug (`3..=32` chars for ephemeral, strict `3..=20` share slug for `--persist`).
+        #[arg(required_unless_present_any = ["list", "remove"])]
         service: Option<String>,
 
         /// Local target to expose (`127.0.0.1:<port>`, `[::1]:<port>`, or `/path/to.sock`).
-        #[arg(required_unless_present = "list")]
+        #[arg(required_unless_present_any = ["list", "remove"])]
         target: Option<String>,
 
         /// Allowed remote peer(s): 64-hex `peer_id` or `@handle/device` (required, repeatable).
-        #[arg(long = "allow-peer", required_unless_present = "list", value_name = "PEER")]
+        #[arg(long = "allow-peer", required_unless_present_any = ["list", "remove"], value_name = "PEER")]
         allow_peers: Vec<String>,
 
         /// Explicitly allow exposing a privileged or D-92 sensitive port (e.g. 22, 5432, 6379).
@@ -424,18 +450,66 @@ pub enum Commands {
     },
 
     /// Dial a remote peer's `ALPN_STREAM` service (remote listener must have hosting enabled
-    /// with `is_host=true`; stdio pipe or hardened local forwarder).
+    /// with `is_host=true`; stdio pipe, ephemeral local forwarder, or daemon-managed `--persist`).
     Dial {
         /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
         #[arg(long)]
         pen: Option<String>,
 
+        /// List persistent and active daemon-proxied ephemeral `ALPN_STREAM` dials.
+        #[arg(
+            long,
+            conflicts_with_all = [
+                "persist",
+                "remove",
+                "service",
+                "peer",
+                "bind",
+                "name",
+                "http",
+                "allow_relay",
+            ]
+        )]
+        list: bool,
+
+        /// Persist this dial in `<state_dir>/pens/<gid>/dials.json` (idempotent upsert managed
+        /// lazily on-demand by `hogman daemon`; requires fixed `--bind`).
+        #[arg(long, requires = "bind", conflicts_with_all = ["list", "remove"])]
+        persist: bool,
+
+        /// Remove a persistent dial by its unique `name` from `<state_dir>/pens/<gid>/dials.json`.
+        #[arg(
+            long,
+            value_name = "NAME",
+            conflicts_with_all = [
+                "list",
+                "persist",
+                "service",
+                "peer",
+                "bind",
+                "name",
+                "http",
+                "allow_relay",
+            ]
+        )]
+        remove: Option<String>,
+
+        /// Unique per-pen alias for a `--persist` dial (defaults to `<SERVICE>` when omitted).
+        #[arg(
+            long,
+            value_name = "ALIAS",
+            requires = "persist",
+            conflicts_with_all = ["list", "remove"]
+        )]
+        name: Option<String>,
+
         /// Remote service slug (`3..=32` lowercase ASCII `[a-z0-9-]`).
-        service: String,
+        #[arg(required_unless_present_any = ["list", "remove"])]
+        service: Option<String>,
 
         /// Remote host peer (`is_host=true`): 64-hex `peer_id` or `@handle/device`.
-        #[arg(long, value_name = "PEER")]
-        peer: String,
+        #[arg(long, value_name = "PEER", required_unless_present_any = ["list", "remove"])]
+        peer: Option<String>,
 
         /// Bind a hardened local forwarder (`127.0.0.1:0`, `127.0.0.1:<port>`, `[::1]:<port>`, or `/path/to.sock`) instead of bridging stdio.
         #[arg(long, value_name = "ADDR_OR_SOCK")]

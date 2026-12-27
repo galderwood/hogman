@@ -90,6 +90,9 @@ use crate::stream_forward::{
     splice_quic_and_stream, splice_unix_and_stdio,
 };
 
+use super::dials::DialListEntry;
+#[cfg(unix)]
+use super::dials::{EphemeralDialEntry, EphemeralDialGuard};
 #[cfg(unix)]
 use super::events::DaemonEvent;
 #[cfg(unix)]
@@ -129,9 +132,9 @@ const MAX_IPC_HANDSHAKE_CONNS: usize = 64;
 pub const MAX_IPC_REQUEST_BYTES: usize = 16 * 1024;
 
 /// Maximum serialized byte size (including trailing newline) of a single [`DaemonIpcResponse`]
-/// or close notice frame (sized to carry up to `MAX_CONCURRENT_DAEMON_STREAM_LISTENERS` entries
-/// in `stream_list` responses).
-pub const MAX_IPC_RESPONSE_BYTES: usize = 32 * 1024;
+/// or close notice frame (sized to carry up to 64 persistent + 64 ephemeral dials in `list_dials`
+/// and all registered listeners in `stream_list`).
+pub const MAX_IPC_RESPONSE_BYTES: usize = 64 * 1024;
 
 /// Maximum number of explicit `direct_addrs` accepted in a `game_connect` request.
 pub const MAX_GAME_IPC_DIRECT_ADDRS: usize = 16;
@@ -231,6 +234,8 @@ pub struct StreamServiceListEntry {
     pub group_id: String,
     pub service: String,
     pub target: String,
+    #[serde(default)]
+    pub persistent: bool,
     pub http_identity: bool,
     pub allow_relay: bool,
     pub log_requests: bool,
@@ -303,6 +308,15 @@ pub enum DaemonIpcRequest {
         #[serde(default)]
         group_id_hex: Option<String>,
     },
+    /// Read-only listing of persistent and live daemon-proxied ephemeral `ALPN_STREAM` dials.
+    ListDials {
+        #[serde(default)]
+        group_id_hex: Option<String>,
+    },
+    /// Immediate reconciliation nudge after writing `<state_dir>/pens/<gid>/streams.json`.
+    ReloadStreams { group_id_hex: String },
+    /// Immediate reconciliation nudge after writing `<state_dir>/pens/<gid>/dials.json`.
+    ReloadDials { group_id_hex: String },
     /// Host-only read-only subscription to the daemon's in-memory metadata event bus
     /// (used by `hogman inbox --watch` and `hogman events` with partitioned permit pools,
     /// without requiring `api.sock` or `daemon.lock`).
@@ -331,6 +345,8 @@ pub struct DaemonIpcResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub services: Option<Vec<StreamServiceListEntry>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dials: Option<Vec<DialListEntry>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
 
@@ -344,6 +360,7 @@ impl DaemonIpcResponse {
             local_unix_path: None,
             relayed: None,
             services: None,
+            dials: None,
             error: None,
         }
     }
@@ -357,6 +374,7 @@ impl DaemonIpcResponse {
             local_unix_path: None,
             relayed: None,
             services: None,
+            dials: None,
             error: None,
         }
     }
@@ -370,6 +388,35 @@ impl DaemonIpcResponse {
             local_unix_path: None,
             relayed: None,
             services: Some(services),
+            dials: None,
+            error: None,
+        }
+    }
+
+    /// Constructs a successful `list_dials` response.
+    pub fn ok_dials_list(dials: Vec<DialListEntry>) -> Self {
+        Self {
+            ok: true,
+            local_tcp_addr: None,
+            local_udp_addr: None,
+            local_unix_path: None,
+            relayed: None,
+            services: None,
+            dials: Some(dials),
+            error: None,
+        }
+    }
+
+    /// Constructs a successful `reload_streams` / `reload_dials` response.
+    pub fn ok_reload() -> Self {
+        Self {
+            ok: true,
+            local_tcp_addr: None,
+            local_udp_addr: None,
+            local_unix_path: None,
+            relayed: None,
+            services: None,
+            dials: None,
             error: None,
         }
     }
@@ -383,6 +430,7 @@ impl DaemonIpcResponse {
             local_unix_path: None,
             relayed: None,
             services: None,
+            dials: None,
             error: None,
         }
     }
@@ -400,6 +448,7 @@ impl DaemonIpcResponse {
             local_unix_path,
             relayed: Some(relayed),
             services: None,
+            dials: None,
             error: None,
         }
     }
@@ -413,6 +462,7 @@ impl DaemonIpcResponse {
             local_unix_path: None,
             relayed: None,
             services: None,
+            dials: None,
             error: Some(message.into()),
         }
     }
@@ -1449,6 +1499,18 @@ async fn handle_ipc_connection(
             handle_stream_list(group_id_hex, reader, write_half, inner).await;
             drop(handshake_permit);
         }
+        DaemonIpcRequest::ListDials { group_id_hex } => {
+            handle_list_dials(group_id_hex, reader, write_half, inner).await;
+            drop(handshake_permit);
+        }
+        DaemonIpcRequest::ReloadStreams { group_id_hex } => {
+            handle_reload_streams(group_id_hex, reader, write_half, inner).await;
+            drop(handshake_permit);
+        }
+        DaemonIpcRequest::ReloadDials { group_id_hex } => {
+            handle_reload_dials(group_id_hex, reader, write_half, inner).await;
+            drop(handshake_permit);
+        }
         DaemonIpcRequest::StreamDial {
             group_id_hex,
             service,
@@ -1840,6 +1902,7 @@ async fn handle_stream_list(
                     group_id: gid.to_hex(),
                     service: info.service,
                     target,
+                    persistent: info.persistent,
                     http_identity: info.http_identity,
                     allow_relay: info.allow_relay,
                     log_requests: info.log_requests,
@@ -1864,6 +1927,154 @@ async fn handle_stream_list(
     )
     .await;
     let _ = write_half.shutdown().await;
+}
+
+#[cfg(unix)]
+async fn handle_list_dials(
+    group_id_hex: Option<String>,
+    mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+    mut write_half: tokio::net::unix::OwnedWriteHalf,
+    inner: Arc<DaemonInner>,
+) {
+    let filter_gid = match group_id_hex {
+        Some(raw) => match GroupId::from_hex(&raw) {
+            Ok(gid) => Some(gid),
+            Err(err) => {
+                send_error_and_drain(
+                    &mut write_half,
+                    &mut reader,
+                    &format!("invalid group_id_hex: {err}"),
+                )
+                .await;
+                return;
+            }
+        },
+        None => None,
+    };
+
+    let mut entries: Vec<DialListEntry> = Vec::new();
+    {
+        let pens = inner.active_pens.lock().await;
+        for (gid, running) in pens.iter() {
+            if let Some(want) = filter_gid
+                && *gid != want
+            {
+                continue;
+            }
+            entries.extend(running.dial_supervisor.list_dials());
+            for item in running.ephemeral_dials.iter() {
+                let e = item.value();
+                entries.push(DialListEntry {
+                    pen_slug: running.pen_slug.clone(),
+                    group_id: gid.to_hex(),
+                    name: e.service.clone(),
+                    service: e.service.clone(),
+                    peer_id: e.peer_id.clone(),
+                    bind: e.bind.clone(),
+                    state: e.state.clone(),
+                    last_error_reason: None,
+                    persistent: false,
+                    http_mode: e.http_mode,
+                    allow_relay: e.allow_relay,
+                });
+            }
+        }
+    }
+    entries.sort_by(|a, b| {
+        a.pen_slug
+            .cmp(&b.pen_slug)
+            .then_with(|| b.persistent.cmp(&a.persistent))
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.bind.cmp(&b.bind))
+    });
+
+    let _ = write_json_line(
+        &mut write_half,
+        &DaemonIpcResponse::ok_dials_list(entries),
+        IPC_CONNECT_TIMEOUT,
+    )
+    .await;
+    let _ = write_half.shutdown().await;
+}
+
+#[cfg(unix)]
+async fn handle_reload_streams(
+    group_id_hex: String,
+    mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+    mut write_half: tokio::net::unix::OwnedWriteHalf,
+    inner: Arc<DaemonInner>,
+) {
+    let gid = match GroupId::from_hex(&group_id_hex) {
+        Ok(g) => g,
+        Err(err) => {
+            send_error_and_drain(
+                &mut write_half,
+                &mut reader,
+                &format!("invalid group_id_hex: {err}"),
+            )
+            .await;
+            return;
+        }
+    };
+    match inner.reload_persistent_streams_for_pen(&gid).await {
+        Ok(()) => {
+            let _ = write_json_line(
+                &mut write_half,
+                &DaemonIpcResponse::ok_reload(),
+                IPC_CONNECT_TIMEOUT,
+            )
+            .await;
+            let _ = write_half.shutdown().await;
+        }
+        Err(err) => {
+            send_error_and_drain(&mut write_half, &mut reader, &err.to_string()).await;
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn handle_reload_dials(
+    group_id_hex: String,
+    mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+    mut write_half: tokio::net::unix::OwnedWriteHalf,
+    inner: Arc<DaemonInner>,
+) {
+    let gid = match GroupId::from_hex(&group_id_hex) {
+        Ok(g) => g,
+        Err(err) => {
+            send_error_and_drain(
+                &mut write_half,
+                &mut reader,
+                &format!("invalid group_id_hex: {err}"),
+            )
+            .await;
+            return;
+        }
+    };
+    let is_active = inner.active_pens.lock().await.contains_key(&gid);
+    if !is_active {
+        send_error_and_drain(
+            &mut write_half,
+            &mut reader,
+            &format!("pen {} is not active in hogman daemon", gid.to_hex()),
+        )
+        .await;
+        return;
+    }
+    match inner.reconcile_dials_for_pen(&gid).await {
+        Ok(()) => {
+            let _ = write_json_line(
+                &mut write_half,
+                &DaemonIpcResponse::ok_reload(),
+                IPC_CONNECT_TIMEOUT,
+            )
+            .await;
+            let _ = write_half.shutdown().await;
+        }
+        Err(err) => {
+            send_error_and_drain(&mut write_half, &mut reader, &err.to_string()).await;
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -2098,6 +2309,8 @@ async fn handle_stream_dial(
         route_direct_addrs,
         route_relays,
         route_gossip,
+        ephemeral_dials,
+        ephemeral_dial_id,
     ) = {
         let pens = inner.active_pens.lock().await;
         let Some(running) = pens.get(&validated.group_id) else {
@@ -2139,6 +2352,9 @@ async fn handle_stream_dial(
                 tbl.recent_gossip_cbor.clone(),
             )
         };
+        let eph_id = running
+            .next_ephemeral_dial_id
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         (
             Arc::clone(&running.endpoint),
             running.cancel.clone(),
@@ -2148,6 +2364,8 @@ async fn handle_stream_dial(
             route_direct_addrs,
             route_relays,
             route_gossip,
+            Arc::clone(&running.ephemeral_dials),
+            eph_id,
         )
     };
 
@@ -2325,6 +2543,19 @@ async fn handle_stream_dial(
                 return;
             }
 
+            let _ephemeral_guard = EphemeralDialGuard::register(
+                ephemeral_dials,
+                ephemeral_dial_id,
+                EphemeralDialEntry {
+                    service: validated.service.clone(),
+                    peer_id: validated.target_peer.to_hex(),
+                    bind: "stdio".to_owned(),
+                    http_mode: false,
+                    allow_relay: validated.allow_relay,
+                    state: "connected".to_owned(),
+                },
+            );
+
             info!(
                 group_id = %validated.group_id.to_hex(),
                 service = %validated.service,
@@ -2364,6 +2595,26 @@ async fn handle_stream_dial(
 
         // Mode B/C: Hardened loopback TCP forwarder (raw HTTP-prefix guard OR explicit `--http`).
         (Some(bind_addr), None) => {
+            if bind_addr.port() != 0 {
+                let canonical = SocketAddr::new(unmap_ip(bind_addr.ip()), bind_addr.port());
+                let collides = inner
+                    .claimed_dial_tcp_binds
+                    .lock()
+                    .expect("claimed_dial_tcp_binds lock poisoned")
+                    .contains(&canonical);
+                if collides {
+                    stream_conn.close(b"tcp bind target already claimed");
+                    send_error_and_drain(
+                        &mut write_half,
+                        &mut reader,
+                        &format!(
+                            "loopback TCP bind address {canonical} is already claimed by a persistent dial"
+                        ),
+                    )
+                    .await;
+                    return;
+                }
+            }
             let mut ports_guard = ForbiddenPortsGuard::new(Arc::clone(&inner));
             let forwarder = match StreamLocalForwarder::start_tcp(
                 bind_addr,
@@ -2384,6 +2635,18 @@ async fn handle_stream_dial(
                 }
             };
             let local_tcp_addr = forwarder.local_tcp_addr().expect("TCP forwarder addr");
+            let _ephemeral_guard = EphemeralDialGuard::register(
+                ephemeral_dials,
+                ephemeral_dial_id,
+                EphemeralDialEntry {
+                    service: validated.service.clone(),
+                    peer_id: validated.target_peer.to_hex(),
+                    bind: local_tcp_addr.to_string(),
+                    http_mode: validated.http_mode,
+                    allow_relay: validated.allow_relay,
+                    state: "connected".to_owned(),
+                },
+            );
 
             if let Err(err) = write_json_line(
                 &mut write_half,
@@ -2434,7 +2697,23 @@ async fn handle_stream_dial(
 
         // Mode D: Hardened owner-only 0600 Unix domain socket forwarder.
         (None, Some(bind_path)) => {
-            let forwarder = match StreamLocalForwarder::start_unix(
+            if let Err(err) = inner.dial_guard.check_unix_socket_path_static(&bind_path) {
+                stream_conn.close(b"local Unix bind rejected by DialGuard");
+                send_error_and_drain(&mut write_half, &mut reader, &err.to_string()).await;
+                return;
+            }
+            let _uds_guard = match inner
+                .dial_guard
+                .try_register_forbidden_unix_path(bind_path.clone())
+            {
+                Ok(g) => g,
+                Err(err) => {
+                    stream_conn.close(b"local Unix bind target already claimed");
+                    send_error_and_drain(&mut write_half, &mut reader, &err.to_string()).await;
+                    return;
+                }
+            };
+            let forwarder = match StreamLocalForwarder::start_unix_pre_registered(
                 &bind_path,
                 &inner.dial_guard,
                 Arc::clone(&stream_conn),
@@ -2451,6 +2730,18 @@ async fn handle_stream_dial(
                 .local_unix_path()
                 .expect("Unix forwarder path")
                 .to_path_buf();
+            let _ephemeral_guard = EphemeralDialGuard::register(
+                ephemeral_dials,
+                ephemeral_dial_id,
+                EphemeralDialEntry {
+                    service: validated.service.clone(),
+                    peer_id: validated.target_peer.to_hex(),
+                    bind: local_unix_path.display().to_string(),
+                    http_mode: false,
+                    allow_relay: validated.allow_relay,
+                    state: "connected".to_owned(),
+                },
+            );
 
             if let Err(err) = write_json_line(
                 &mut write_half,
@@ -2932,6 +3223,42 @@ pub async fn list_stream_services_via_daemon_ipc(
     let (resp, _reader, _write_half) =
         send_ipc_request_and_read_response(socket_path, &req).await?;
     Ok(resp.services.unwrap_or_default())
+}
+
+/// Queries persistent and live daemon-proxied ephemeral `ALPN_STREAM` dials over `ipc.sock`.
+#[cfg(unix)]
+pub async fn list_dials_via_daemon_ipc(
+    socket_path: &Path,
+    group_id_hex: Option<String>,
+) -> Result<Vec<DialListEntry>, DaemonIpcError> {
+    let req = DaemonIpcRequest::ListDials { group_id_hex };
+    let (resp, _reader, _write_half) =
+        send_ipc_request_and_read_response(socket_path, &req).await?;
+    Ok(resp.dials.unwrap_or_default())
+}
+
+/// Requests `hogman daemon` to immediately reconcile `<state_dir>/pens/<gid>/streams.json`.
+#[cfg(unix)]
+pub async fn reload_streams_via_daemon_ipc(
+    socket_path: &Path,
+    group_id_hex: String,
+) -> Result<(), DaemonIpcError> {
+    let req = DaemonIpcRequest::ReloadStreams { group_id_hex };
+    let (_resp, _reader, _write_half) =
+        send_ipc_request_and_read_response(socket_path, &req).await?;
+    Ok(())
+}
+
+/// Requests `hogman daemon` to immediately reconcile `<state_dir>/pens/<gid>/dials.json`.
+#[cfg(unix)]
+pub async fn reload_dials_via_daemon_ipc(
+    socket_path: &Path,
+    group_id_hex: String,
+) -> Result<(), DaemonIpcError> {
+    let req = DaemonIpcRequest::ReloadDials { group_id_hex };
+    let (_resp, _reader, _write_half) =
+        send_ipc_request_and_read_response(socket_path, &req).await?;
+    Ok(())
 }
 
 /// Live raw stdio `ALPN_STREAM` session over `ipc.sock` returned by

@@ -91,11 +91,38 @@ pub const HTTP_FORBIDDEN_PREFIXES: &[&[u8]] = &[
     b"PRI ",
 ];
 
-const HTTP_400_BAD_REQUEST_RESPONSE: &[u8] =
+pub(crate) const HTTP_400_BAD_REQUEST_RESPONSE: &[u8] =
     b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
 
-const HTTP_403_FORBIDDEN_RESPONSE: &[u8] =
+pub(crate) const HTTP_403_FORBIDDEN_RESPONSE: &[u8] =
     b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+
+pub(crate) const HTTP_503_SERVICE_UNAVAILABLE_RESPONSE: &[u8] =
+    b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+
+/// Typed error returned by [`StreamClientConnection::open_bound_stream_typed`] so
+/// persistent `DialSupervisor` can distinguish uniform remote `StreamBindAck::Denied`
+/// (`RT-2`: keep cached QUIC conn, record `"stream_denied"`) from QUIC transport errors
+/// (`RT-6`: drop cached conn & execute 1 transparent reconnect).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamOpenError {
+    /// Remote peer explicitly returned uniform `StreamBindAck::Denied`.
+    Denied(String),
+    /// Direct P2P path was lost on a `direct_only` connection.
+    DirectLoss(String),
+    /// QUIC connection or stream I/O error before receiving a valid bind ack.
+    Transport(String),
+}
+
+impl fmt::Display for StreamOpenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Denied(msg) | Self::DirectLoss(msg) | Self::Transport(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for StreamOpenError {}
 
 struct AbortHandleOnDrop(AbortHandle);
 
@@ -194,36 +221,60 @@ impl StreamClientConnection {
     }
 
     /// Opens one fresh `ALPN_STREAM` bidirectional stream, exchanges `StreamBindPreamble`,
-    /// and verifies `StreamBindAck::is_ok()`.
-    pub async fn open_bound_stream(
+    /// and verifies `StreamBindAck::is_ok()`, distinguishing uniform remote `Denied` from
+    /// QUIC transport / direct-loss errors (`RT-2`, `RT-6`).
+    pub async fn open_bound_stream_typed(
         &self,
         preamble: &StreamBindPreamble,
-    ) -> anyhow::Result<(SendStream, RecvStream)> {
+    ) -> Result<(SendStream, RecvStream), StreamOpenError> {
         if self.direct_loss_cancel.is_cancelled() {
-            bail!("direct P2P path lost");
+            return Err(StreamOpenError::DirectLoss(
+                "direct P2P path lost".to_owned(),
+            ));
         }
-        let (mut send, mut recv) = self
-            .conn
-            .open_bi()
-            .await
-            .map_err(|err| anyhow::anyhow!("failed opening ALPN_STREAM bi-stream: {err}"))?;
+        let (mut send, mut recv) = self.conn.open_bi().await.map_err(|err| {
+            if self.direct_loss_cancel.is_cancelled() {
+                StreamOpenError::DirectLoss(format!("direct P2P path lost: {err}"))
+            } else {
+                StreamOpenError::Transport(format!("failed opening ALPN_STREAM bi-stream: {err}"))
+            }
+        })?;
         let ack = match exchange_stream_bind(&mut send, &mut recv, preamble).await {
             Ok(ack) => ack,
             Err(err) => {
                 let _ = send.reset(VarInt::from_u32(STREAM_ABORT_CODE));
                 let _ = recv.stop(VarInt::from_u32(STREAM_ABORT_CODE));
-                return Err(anyhow::anyhow!("ALPN_STREAM bind exchange failed: {err}"));
+                return if self.direct_loss_cancel.is_cancelled() {
+                    Err(StreamOpenError::DirectLoss(format!(
+                        "direct P2P path lost during bind exchange: {err}"
+                    )))
+                } else {
+                    Err(StreamOpenError::Transport(format!(
+                        "ALPN_STREAM bind exchange failed: {err}"
+                    )))
+                };
             }
         };
         if !ack.is_ok() {
             let _ = send.reset(VarInt::from_u32(STREAM_ABORT_CODE));
             let _ = recv.stop(VarInt::from_u32(STREAM_ABORT_CODE));
-            bail!(
+            return Err(StreamOpenError::Denied(format!(
                 "remote peer denied ALPN_STREAM bind for service '{}' (unknown service, peer not allowlisted, concurrency limit, or upstream unavailable)",
                 preamble.service
-            );
+            )));
         }
         Ok((send, recv))
+    }
+
+    /// Opens one fresh `ALPN_STREAM` bidirectional stream, exchanges `StreamBindPreamble`,
+    /// and verifies `StreamBindAck::is_ok()`.
+    pub async fn open_bound_stream(
+        &self,
+        preamble: &StreamBindPreamble,
+    ) -> anyhow::Result<(SendStream, RecvStream)> {
+        self.open_bound_stream_typed(preamble)
+            .await
+            .map_err(anyhow::Error::new)
     }
 
     /// Closes this dedicated QUIC connection cleanly.
@@ -1281,6 +1332,14 @@ pub struct HardenedUnixSocketGuard {
 }
 
 #[cfg(unix)]
+impl HardenedUnixSocketGuard {
+    /// Returns the bound Unix socket filesystem path owned by this guard.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+#[cfg(unix)]
 impl fmt::Debug for HardenedUnixSocketGuard {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HardenedUnixSocketGuard")
@@ -1367,6 +1426,30 @@ pub fn bind_hardened_stream_unix_listener(
     path: &Path,
     dial_guard: &DialGuard,
 ) -> anyhow::Result<(tokio::net::UnixListener, u32, HardenedUnixSocketGuard)> {
+    bind_hardened_stream_unix_listener_inner(path, dial_guard, false)
+}
+
+/// Like [`bind_hardened_stream_unix_listener`], for callers (`DialSupervisor` and daemon
+/// `handle_stream_dial`) that have ALREADY exclusively registered `path` in
+/// `dial_guard.try_register_forbidden_unix_path` before binding (`RT-5`).
+///
+/// Still enforces `validate_unix_socket_path`, static `DialGuard` rules (system sockets,
+/// `/run/user`, `$SSH_AUTH_SOCK`, `<state_dir>`), `0700` owner-only parent directory without
+/// `chmod`, live-socket refusal, and atomic `0600` staged rename.
+#[cfg(unix)]
+pub fn bind_hardened_stream_unix_listener_pre_registered(
+    path: &Path,
+    dial_guard: &DialGuard,
+) -> anyhow::Result<(tokio::net::UnixListener, u32, HardenedUnixSocketGuard)> {
+    bind_hardened_stream_unix_listener_inner(path, dial_guard, true)
+}
+
+#[cfg(unix)]
+fn bind_hardened_stream_unix_listener_inner(
+    path: &Path,
+    dial_guard: &DialGuard,
+    pre_registered: bool,
+) -> anyhow::Result<(tokio::net::UnixListener, u32, HardenedUnixSocketGuard)> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
     use hogman_hostd::sidecar::{
@@ -1377,7 +1460,11 @@ pub fn bind_hardened_stream_unix_listener(
         .to_str()
         .ok_or_else(|| anyhow::anyhow!("bind Unix socket path must be valid UTF-8"))?;
     let validated = validate_unix_socket_path(raw)?;
-    dial_guard.check_unix_socket_path(&validated)?;
+    if pre_registered {
+        dial_guard.check_unix_socket_path_static(&validated)?;
+    } else {
+        dial_guard.check_unix_socket_path(&validated)?;
+    }
 
     let parent = validated.parent().ok_or_else(|| {
         anyhow::anyhow!(
@@ -1554,6 +1641,43 @@ impl StreamLocalForwarder {
     ) -> anyhow::Result<Self> {
         let (listener, expected_uid, unlink_guard) =
             bind_hardened_stream_unix_listener(bind_path, dial_guard)?;
+        Ok(Self::from_bound_unix(
+            listener,
+            expected_uid,
+            unlink_guard,
+            stream_conn,
+            preamble,
+        ))
+    }
+
+    /// Like [`Self::start_unix`], when `bind_path` has already been exclusively reserved via
+    /// `dial_guard.try_register_forbidden_unix_path` before binding (`RT-5`).
+    #[cfg(unix)]
+    pub fn start_unix_pre_registered(
+        bind_path: &Path,
+        dial_guard: &DialGuard,
+        stream_conn: Arc<StreamClientConnection>,
+        preamble: StreamBindPreamble,
+    ) -> anyhow::Result<Self> {
+        let (listener, expected_uid, unlink_guard) =
+            bind_hardened_stream_unix_listener_pre_registered(bind_path, dial_guard)?;
+        Ok(Self::from_bound_unix(
+            listener,
+            expected_uid,
+            unlink_guard,
+            stream_conn,
+            preamble,
+        ))
+    }
+
+    #[cfg(unix)]
+    fn from_bound_unix(
+        listener: tokio::net::UnixListener,
+        expected_uid: u32,
+        unlink_guard: HardenedUnixSocketGuard,
+        stream_conn: Arc<StreamClientConnection>,
+        preamble: StreamBindPreamble,
+    ) -> Self {
         let bound_path = unlink_guard.path.clone();
 
         let cancel = CancellationToken::new();
@@ -1639,12 +1763,12 @@ impl StreamLocalForwarder {
             active.shutdown().await;
         });
 
-        Ok(Self {
+        Self {
             local_tcp_addr: None,
             local_unix_path: Some(bound_path),
             cancel,
             task: Some(task),
-        })
+        }
     }
 
     pub fn local_tcp_addr(&self) -> Option<SocketAddr> {

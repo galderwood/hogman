@@ -2378,10 +2378,10 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
             .collect();
         let max_flags = match path {
             "hogman listen" => 11,
-            "hogman msg" => 6,
+            "hogman msg" => 7,
             "hogman inbox" => 6,
-            "hogman knock" => 5,
-            "hogman init" | "hogman share" | "hogman dial" => 4,
+            "hogman knock" | "hogman dial" => 5,
+            "hogman init" | "hogman share" => 4,
             _ => 3,
         };
         assert!(
@@ -3401,6 +3401,7 @@ fn status_render_aligns_rows_dims_metadata_formats_delete_time_and_wraps_notices
 
     let plain = render_status_plain(&report);
     assert!(!plain.contains('\x1b'));
+    assert!(plain.contains("  Owner: @alice\n"), "plain=\n{plain}");
     assert!(plain.contains("2025-06-15 15:06 UTC"), "plain=\n{plain}");
     assert!(!plain.contains("unix 1750000000"), "plain=\n{plain}");
     assert!(plain.contains("1 share"), "plain=\n{plain}");
@@ -3945,20 +3946,46 @@ fn run001_listen_dial_dev_flags_visible_and_inbox_standalone_hidden_in_help() {
         listen_help.contains("is_host=true"),
         "listen --help must explain is_host=true hosting requirement:\n{listen_help}"
     );
+    assert!(
+        listen_help.contains("both listener and dialer"),
+        "listen --help --allow-relay must clarify dual-sided opt-in:\n{listen_help}"
+    );
 
-    // FRIC-007 & FRIC-012: `dial --http` is visible and mentions `is_host=true`.
+    // FRIC-007, FRIC-012 & FRIC-015: `dial --http` and `--allow-relay` are visible;
+    // help mentions remote `is_host=true` and dual-sided `--allow-relay` opt-in.
     let dial_help = root
         .find_subcommand_mut("dial")
         .unwrap()
         .render_help()
         .to_string();
-    assert!(
-        dial_help.contains("--http"),
-        "dial --help must expose --http:\n{dial_help}"
-    );
+    for visible_dial in ["--http", "--allow-relay"] {
+        assert!(
+            dial_help.contains(visible_dial),
+            "dial --help must expose {visible_dial}:\n{dial_help}"
+        );
+    }
     assert!(
         dial_help.contains("is_host=true"),
         "dial --help must explain remote is_host=true requirement:\n{dial_help}"
+    );
+    assert!(
+        dial_help.contains("both listener and dialer"),
+        "dial --help --allow-relay must clarify dual-sided opt-in:\n{dial_help}"
+    );
+
+    // FRIC-017: `msg --content-type` is visible with MIME `<type>/<subtype>` help text.
+    let msg_help = root
+        .find_subcommand_mut("msg")
+        .unwrap()
+        .render_help()
+        .to_string();
+    assert!(
+        msg_help.contains("--content-type"),
+        "msg --help must expose --content-type:\n{msg_help}"
+    );
+    assert!(
+        msg_help.contains("<type>/<subtype>") && msg_help.contains("application/json"),
+        "msg --help --content-type must document MIME <type>/<subtype> and default application/json:\n{msg_help}"
     );
 
     // `inbox --standalone` stays intentionally hidden; `inbox read-result` is visible;
@@ -3979,5 +4006,85 @@ fn run001_listen_dial_dev_flags_visible_and_inbox_standalone_hidden_in_help() {
     assert!(
         inbox_help.contains("both `--watch` and `--shouts`"),
         "inbox --help --since must mention both --watch and --shouts:\n{inbox_help}"
+    );
+}
+
+#[test]
+fn status_plain_displays_sanitized_owner_handle_without_leaking_peer_ids() {
+    let owner_peer = "aa".repeat(32);
+    let group_id = "11".repeat(32);
+    let report = StatusReport {
+        client_channel: None,
+        default_pen: Some("dev-lab".to_owned()),
+        state_dir: "/tmp/hogman-test".to_owned(),
+        daemon_socket_ready: true,
+        daemon_socket_error: None,
+        pens: vec![
+            PenStatusView {
+                pen_slug: "dev-lab".to_owned(),
+                pen_apex: "p.hogpen.network".to_owned(),
+                group_id: group_id.clone(),
+                this_peer_id: "bb".repeat(32),
+                status: "active".to_owned(),
+                delete_seq: None,
+                delete_at_unix: None,
+                is_owner: false,
+                owner_handle: Some("al\x1b[31mi\u{202E}ce".to_owned()),
+                owner_peer_id: Some(owner_peer.clone()),
+                head_seq: 3,
+                owner_epoch: 1,
+                gmk_epoch: 1,
+                dir_seq: 2,
+                directory_etag: "1:1:2".to_owned(),
+                members: Vec::new(),
+                pending_notices: Vec::new(),
+                orphaned_share_slugs: Vec::new(),
+                self_revokes_since_gmk_rotation: 0,
+                staged_recovery_keys: Vec::new(),
+                warnings: Vec::new(),
+            },
+            PenStatusView {
+                pen_slug: "unknown-owner".to_owned(),
+                pen_apex: "p.hogpen.network".to_owned(),
+                group_id: "22".repeat(32),
+                this_peer_id: "cc".repeat(32),
+                status: "active".to_owned(),
+                delete_seq: None,
+                delete_at_unix: None,
+                is_owner: false,
+                owner_handle: None,
+                owner_peer_id: None,
+                head_seq: 1,
+                owner_epoch: 2,
+                gmk_epoch: 1,
+                dir_seq: 1,
+                directory_etag: "2:1:1".to_owned(),
+                members: Vec::new(),
+                pending_notices: Vec::new(),
+                orphaned_share_slugs: Vec::new(),
+                self_revokes_since_gmk_rotation: 0,
+                staged_recovery_keys: Vec::new(),
+                warnings: Vec::new(),
+            },
+        ],
+    };
+
+    let plain = render_status_plain(&report);
+    assert!(
+        plain.contains("  Owner: @al\\u{1b}[31mi\\u{202e}ce\n"),
+        "plain status must display sanitized Owner: @<handle>:\n{plain}"
+    );
+    assert!(
+        !plain.contains('\x1b') && !plain.contains('\u{202E}'),
+        "plain status must never emit raw ANSI/BiDi sequences:\n{plain}"
+    );
+    assert!(
+        !plain.contains(&owner_peer) && !plain.contains(&group_id),
+        "plain status must keep fingerprint-only output without full 64-hex IDs:\n{plain}"
+    );
+    assert_eq!(
+        plain.matches("  Owner: @").count(),
+        1,
+        "pens with unknown owner_handle must omit Owner line:\n{plain}"
     );
 }

@@ -47,3 +47,6 @@ zeroize.workspace = true
 
 [dev-dependencies]
 rcgen.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+iroh = { workspace = true, features = ["fast-apple-datapath"] }

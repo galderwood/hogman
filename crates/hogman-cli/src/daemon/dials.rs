@@ -71,8 +71,8 @@ pub const DIAL_IDLE_CONN_CLOSE_AFTER: Duration = Duration::from_secs(5 * 60);
 /// Wall-clock vs monotonic-clock jump threshold triggering `endpoint.network_change()` (`15 s`, `RT-6`).
 pub const DIAL_SLEEP_WAKE_JUMP_THRESHOLD: Duration = Duration::from_secs(15);
 
-/// Initial exponential reconnect backoff after repeated QUIC transport failures (`1 s`).
-pub const DIAL_BACKOFF_INITIAL: Duration = Duration::from_secs(1);
+/// Initial exponential reconnect backoff after repeated QUIC transport failures (`250 ms`, `PERF-005`).
+pub const DIAL_BACKOFF_INITIAL: Duration = Duration::from_millis(250);
 
 /// Maximum exponential reconnect backoff after repeated QUIC transport failures (`30 s`).
 pub const DIAL_BACKOFF_MAX: Duration = Duration::from_secs(30);
@@ -1156,18 +1156,30 @@ impl DialSharedState {
         };
 
         // 2. Fast path: try an already-cached healthy QUIC connection first.
+        //    If a cached conn already closed (clean peer restart), evict it immediately and
+        //    mark `had_cached_conn = true` so we perform 1 transparent reconnect without waiting
+        //    for backoff or the 5 s housekeeping tick (`PERF-005`).
+        let mut had_cached_conn = false;
         let cached = {
-            let pool = self.pool.lock().await;
-            pool.conn
-                .as_ref()
-                .filter(|c| {
-                    !c.direct_loss_token().is_cancelled()
-                        && c.connection().close_reason().is_none()
-                })
-                .map(|c| (Arc::clone(c), pool.conn_gen, pool.streams_cancel.clone()))
+            let mut pool = self.pool.lock().await;
+            match pool.conn.as_ref() {
+                Some(c)
+                    if !c.direct_loss_token().is_cancelled()
+                        && c.connection().close_reason().is_none() =>
+                {
+                    Some((Arc::clone(c), pool.conn_gen, pool.streams_cancel.clone()))
+                }
+                Some(_) => {
+                    let _ = pool.conn.take();
+                    pool.conn_gen = pool.conn_gen.wrapping_add(1);
+                    pool.last_idle_since = None;
+                    had_cached_conn = true;
+                    None
+                }
+                None => None,
+            }
         };
 
-        let mut had_cached_conn = false;
         if let Some((conn, conn_gen, streams_cancel)) = cached {
             had_cached_conn = true;
             let open_res = tokio::select! {
@@ -1576,6 +1588,7 @@ async fn run_managed_dial(mut ctx: ManagedDialContext) {
 
     // Phase 2: Permanent local accept loop + Layer-0 routes watcher + idle conn reaper + damper flusher.
     let conn_sem = Arc::new(Semaphore::new(MAX_LOCAL_STREAM_FORWARD_CONNS));
+    let mut next_permit: Option<OwnedSemaphorePermit> = None;
     let mut active_conns: JoinSet<()> = JoinSet::new();
     let mut housekeeping = tokio::time::interval(ctx.timings.housekeeping_tick);
     housekeeping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -1599,6 +1612,11 @@ async fn run_managed_dial(mut ctx: ManagedDialContext) {
                         shared.enforce_layer0_denied("peer_not_host").await;
                     }
                     PeerAuthorityStatus::ActiveHost { .. } => {
+                        {
+                            let mut pool = shared.pool.lock().await;
+                            pool.consecutive_failures = 0;
+                            pool.next_retry_after = None;
+                        }
                         let was_denied = shared
                             .entries
                             .get(&shared.spec.name)
@@ -1660,17 +1678,16 @@ async fn run_managed_dial(mut ctx: ManagedDialContext) {
                     }
                 }
             }
-            accepted = accept_local_dial_client(&bound_listener) => {
+            permit = Arc::clone(&conn_sem).acquire_owned(), if next_permit.is_none() => {
+                match permit {
+                    Ok(p) => next_permit = Some(p),
+                    Err(_) => break,
+                }
+            }
+            accepted = accept_local_dial_client(&bound_listener), if next_permit.is_some() => {
                 match accepted {
                     Ok(client) => {
-                        let Ok(permit) = Arc::clone(&conn_sem).try_acquire_owned() else {
-                            debug!(
-                                dial = %shared.spec.name,
-                                limit = MAX_LOCAL_STREAM_FORWARD_CONNS,
-                                "persistent dial local concurrency cap reached; dropping client"
-                            );
-                            continue;
-                        };
+                        let permit = next_permit.take().expect("guarded by is_some()");
                         let shared_c = Arc::clone(&shared);
                         let dial_cancel = ctx.cancel.clone();
                         active_conns.spawn(async move {
@@ -1685,6 +1702,8 @@ async fn run_managed_dial(mut ctx: ManagedDialContext) {
             }
         }
     }
+
+    drop(next_permit);
 
     // Teardown: kill all active streams, close cached QUIC connection, drop local listener +
     // unlink guard, emit terminal `DialStateChanged { state: "stopped", reason }`, then release

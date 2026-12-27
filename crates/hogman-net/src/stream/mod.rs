@@ -60,8 +60,9 @@ pub const STREAM_DIRECT_BARRIER_TIMEOUT: Duration = DIRECT_BARRIER_TIMEOUT;
 /// Default retry split for `ALPN_STREAM` direct-only connection attempts (`2.5 s`).
 pub const STREAM_DIRECT_BARRIER_RETRY_AT: Duration = DIRECT_BARRIER_RETRY_AT;
 
-/// Default QUIC keepalive interval for active cached `ALPN_STREAM` connections (`15 s`, `RT-6`).
-pub const STREAM_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
+/// Default QUIC keepalive interval for active cached `ALPN_STREAM` connections (`5 s`, matching
+/// `iroh 1.7.0`'s `HEARTBEAT_INTERVAL` ceiling on `default_path_keep_alive_interval`, `PERF-005`).
+pub const STREAM_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Builds the bounded endpoint-level [`QuicTransportConfig`] used by
 /// [`crate::endpoint::ManagedPenEndpoint`] (`4 MiB` stream rx / `8 MiB` conn rx / `8 MiB` send).
@@ -74,7 +75,7 @@ pub fn endpoint_default_transport_config() -> QuicTransportConfig {
 }
 
 /// Builds the [`QuicTransportConfig`] for direct `ALPN_STREAM` connections
-/// (`4 MiB` stream rx / `8 MiB` conn rx / `8 MiB` send, `15 s` QUIC keepalive).
+/// (`4 MiB` stream rx / `8 MiB` conn rx / `8 MiB` send, `5 s` QUIC keepalive).
 pub fn stream_direct_transport_config() -> QuicTransportConfig {
     QuicTransportConfig::builder()
         .default_path_keep_alive_interval(STREAM_KEEP_ALIVE_INTERVAL)
@@ -86,7 +87,7 @@ pub fn stream_direct_transport_config() -> QuicTransportConfig {
 }
 
 /// Builds the [`QuicTransportConfig`] for explicitly relayed `ALPN_STREAM` connections
-/// (`256 KiB` stream rx / `256 KiB` conn rx / `256 KiB` send, `15 s` QUIC keepalive).
+/// (`256 KiB` stream rx / `256 KiB` conn rx / `256 KiB` send, `5 s` QUIC keepalive).
 pub fn stream_relayed_transport_config() -> QuicTransportConfig {
     QuicTransportConfig::builder()
         .default_path_keep_alive_interval(STREAM_KEEP_ALIVE_INTERVAL)
@@ -372,5 +373,12 @@ mod tests {
         srv_task.await.expect("server task");
         client_ep.shutdown().await;
         server_ep.shutdown().await;
+    }
+
+    #[test]
+    fn stream_keepalive_within_iroh_heartbeat_ceiling() {
+        // iroh 1.7.0 ignores `default_path_keep_alive_interval` > 5s (`HEARTBEAT_INTERVAL`, PERF-005).
+        assert!(STREAM_KEEP_ALIVE_INTERVAL <= Duration::from_secs(5));
+        assert!(!STREAM_KEEP_ALIVE_INTERVAL.is_zero());
     }
 }

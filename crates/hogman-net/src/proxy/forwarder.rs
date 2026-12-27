@@ -374,7 +374,7 @@ async fn handle_proxy_request(
                     _ = conn_cancel.cancelled() => {
                         debug!("CONNECT tunnel cancelled on loopback proxy shutdown");
                     }
-                    res = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {
+                    res = tokio::io::copy_bidirectional_with_sizes(&mut client, &mut upstream, 64 * 1024, 64 * 1024) => {
                         if let Err(err) = res {
                             debug!(%err, "CONNECT tunnel closed");
                         }

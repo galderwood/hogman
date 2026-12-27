@@ -344,7 +344,7 @@ pub async fn run_bridge(
                     tokio::select! {
                         biased;
                         _ = conn_cancel.cancelled() => {}
-                        _ = tokio::io::copy_bidirectional(&mut unix_stream, &mut tcp_stream) => {}
+                        _ = tokio::io::copy_bidirectional_with_sizes(&mut unix_stream, &mut tcp_stream, 64 * 1024, 64 * 1024) => {}
                     }
                 });
             }

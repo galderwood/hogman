@@ -65,6 +65,17 @@ fn stage_verified_hogman_copy(base: &Path) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
+    // Warm up the freshly copied binary once before timed assertions so macOS first-exec
+    // kernel code-signature page assessment does not consume the 5 s native-host reply budget (I-161).
+    let warm = std::process::Command::new(&dst)
+        .arg("--version")
+        .output()
+        .expect("warm up staged hogman binary with --version");
+    assert!(
+        warm.status.success(),
+        "staged hogman --version warm-up failed: {}",
+        String::from_utf8_lossy(&warm.stderr)
+    );
     dst
 }
 
@@ -163,9 +174,7 @@ async fn multicall_hogman_native_host_symlink_enforces_official_origins_and_serv
     write_native_frame(&mut stdin, &serde_json::json!({ "op": "list_pens" }))
         .await
         .expect("write list_pens");
-    // First exec of a freshly staged debug binary on macOS APFS (`clonefile`) can spend >5s
-    // in kernel code-signature page hashing before `main()` runs; allow 15s for the cold start.
-    let raw_reply = tokio::time::timeout(Duration::from_secs(15), read_native_frame(&mut stdout))
+    let raw_reply = tokio::time::timeout(Duration::from_secs(5), read_native_frame(&mut stdout))
         .await
         .expect("timeout waiting for native-host Chrome reply")
         .expect("read frame")

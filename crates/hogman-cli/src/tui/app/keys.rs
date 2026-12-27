@@ -245,20 +245,32 @@ pub(crate) fn resolve_copy_payload(state: &TuiState) -> Result<(String, String),
             Err(_) => Err("Selection changed after refresh — move with j/k first.".to_owned()),
         },
         FocusPanel::Shares => match state.selected_share() {
-            Ok(Some(share)) => {
-                if share.kind == HostShareKind::Game {
+            Ok(Some(share)) => match share.kind {
+                HostShareKind::Game => {
                     let cmd = format!(
                         "hogman game connect --pen {} {}",
                         pen.pen_slug, share.share_slug
                     );
                     Ok((cmd.clone(), format!("'{}'", sanitize_single_line(&cmd))))
-                } else {
+                }
+                HostShareKind::Stream => {
+                    let cmd = if share.host_pubkey_hex.is_empty() {
+                        format!("hogman dial --pen {} {}", pen.pen_slug, share.share_slug)
+                    } else {
+                        format!(
+                            "hogman dial --pen {} {} --peer {}",
+                            pen.pen_slug, share.share_slug, share.host_pubkey_hex
+                        )
+                    };
+                    Ok((cmd.clone(), format!("'{}'", sanitize_single_line(&cmd))))
+                }
+                HostShareKind::Web | HostShareKind::Folder => {
                     let url = build_validated_share_https_url(&share.fqdn).ok_or_else(|| {
                         "Share FQDN failed strict HTTPS validation — copy refused.".to_owned()
                     })?;
                     Ok((url.clone(), url))
                 }
-            }
+            },
             Ok(None) => Err("No share selected.".to_owned()),
             Err(_) => Err("Selection changed after refresh — move with j/k first.".to_owned()),
         },
@@ -312,11 +324,20 @@ pub(crate) fn resolve_open_share_url(state: &TuiState) -> Result<(String, String
             return Err("Selection changed after refresh — move with j/k first.".to_owned());
         }
     };
-    if share.kind == HostShareKind::Game {
-        return Err(
-            "Game shares cannot open in a browser — press y to copy the connect command."
-                .to_owned(),
-        );
+    match share.kind {
+        HostShareKind::Game => {
+            return Err(
+                "Game shares cannot open in a browser — press y to copy the connect command."
+                    .to_owned(),
+            );
+        }
+        HostShareKind::Stream => {
+            return Err(
+                "Stream services use hogman dial, not a browser — press y to copy the dial command."
+                    .to_owned(),
+            );
+        }
+        HostShareKind::Web | HostShareKind::Folder => {}
     }
     match ShareLabel::parse_fqdn(&share.fqdn, &pen.pen_apex) {
         Ok(label) if label.pen() == pen.pen_slug => {}
@@ -1072,6 +1093,24 @@ fn trigger_remove_share(state: &mut TuiState, now: Instant) {
             return;
         }
     };
+    if share.kind == HostShareKind::Stream {
+        let msg = if share.hosted_by_this_device {
+            format!(
+                "Stream service '{}' is managed via `hogman listen --remove {}`.",
+                sanitize_single_line(&share.share_slug),
+                sanitize_single_line(&share.share_slug),
+            )
+        } else {
+            format!(
+                "Stream service '{}' is hosted on {} — remove it on that host via `hogman listen --remove {}`.",
+                sanitize_single_line(&share.share_slug),
+                sanitize_single_line(&share.host_device_name),
+                sanitize_single_line(&share.share_slug),
+            )
+        };
+        state.set_toast(LogLevel::Warn, msg, now);
+        return;
+    }
     if !share.hosted_by_this_device {
         let msg = format!(
             "Share '{}' is hosted on {} — remove it from that host.",

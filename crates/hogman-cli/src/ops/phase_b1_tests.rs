@@ -6284,3 +6284,341 @@ async fn i160_publish_hostd_shares_fail_closed_and_cc10_and_offline_idempotency(
 
     fx.shutdown().await;
 }
+
+#[tokio::test]
+async fn pr3_stream_signed_host_shares_merge_collision_cc10_and_rt4_isolation() {
+    use axum::http::StatusCode;
+    use std::collections::HashMap;
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    use crate::daemon::build_native_host_snapshot;
+    use crate::ops::{
+        LocalStreamSpec, PublishHostShareRequest, PublishHostStreamRequest, PublishShareTarget,
+        default_streams_file_path, list_effective_shares, publish_host_share,
+        publish_host_stream_service, remove_host_share, remove_host_stream_service,
+        resolve_effective_stream_services,
+    };
+
+    let fx = LivePenFixture::setup(true).await;
+
+    let (host_dir, host_pk, _) = fx
+        .enroll_device(
+            "stream-host",
+            "alice",
+            "host-box",
+            true,
+            None,
+            ApproveCommitOptions::default(),
+        )
+        .await;
+    let (member_dir, member_pk, _) = fx
+        .enroll_device(
+            "stream-client",
+            "bob",
+            "bob-box",
+            false,
+            None,
+            ApproveCommitOptions::default(),
+        )
+        .await;
+
+    let mut host_store = ClientStore::open(host_dir.clone()).unwrap();
+    let host_kc = LocalFileKeychain::open(host_dir.join("keys")).unwrap();
+    let mut member_store = ClientStore::open(member_dir.clone()).unwrap();
+    let member_kc = LocalFileKeychain::open(member_dir.join("keys")).unwrap();
+    let pen_target = crate::ops::parse_pen_target("myfarm").unwrap();
+
+    // 1. Publish Web share `webapp` into shares.json + SignedHostShares.
+    let web1 = publish_host_share(
+        &mut host_store,
+        &host_kc,
+        PublishHostShareRequest {
+            pen_target: pen_target.clone(),
+            slug: "webapp".to_owned(),
+            target: PublishShareTarget::Web {
+                url: "http://127.0.0.1:8080".to_owned(),
+                upstream_host: None,
+                upstream_ca_pem: None,
+                upstream_cert_sha256: None,
+                upstream_server_name: None,
+                identity_headers: false,
+                allow_lan_identity_headers: false,
+            },
+            display_name: Some("Web App".to_owned()),
+            shares_file_override: None,
+            pid_file_override: None,
+            forbidden_self_ports: Vec::new(),
+            offline: false,
+            allow_insecure_http: true,
+        },
+    )
+    .await
+    .expect("publish webapp");
+    assert_eq!(web1.shares_seq, 1);
+
+    // 2. Persist stream `tickets` -> publishes HostShareKind::Stream = 4 WITHOUT wiping `webapp`!
+    let mut ticket_spec = LocalStreamSpec::tcp(
+        "tickets",
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 18090)),
+        vec![member_pk.to_hex()],
+    );
+    ticket_spec.http_identity = true;
+    ticket_spec.allow_loopback_identity_headers = true;
+    ticket_spec.allow_relay = true;
+
+    let st1 = publish_host_stream_service(
+        &mut host_store,
+        &host_kc,
+        PublishHostStreamRequest {
+            pen_target: pen_target.clone(),
+            spec: ticket_spec.clone(),
+            offline: false,
+            allow_insecure_http: true,
+        },
+    )
+    .await
+    .expect("publish persistent stream tickets");
+    assert_eq!(st1.shares_seq, 2);
+    assert!(st1.registry_synced);
+    assert!(default_streams_file_path(&host_dir, &fx.group_id).exists());
+
+    // 3. Publish second Web share `docs` -> preserves `tickets` stream in SignedHostShares!
+    let web2 = publish_host_share(
+        &mut host_store,
+        &host_kc,
+        PublishHostShareRequest {
+            pen_target: pen_target.clone(),
+            slug: "docs".to_owned(),
+            target: PublishShareTarget::Web {
+                url: "http://127.0.0.1:8081".to_owned(),
+                upstream_host: None,
+                upstream_ca_pem: None,
+                upstream_cert_sha256: None,
+                upstream_server_name: None,
+                identity_headers: false,
+                allow_lan_identity_headers: false,
+            },
+            display_name: Some("Docs".to_owned()),
+            shares_file_override: None,
+            pid_file_override: None,
+            forbidden_self_ports: Vec::new(),
+            offline: false,
+            allow_insecure_http: true,
+        },
+    )
+    .await
+    .expect("publish docs");
+    assert_eq!(web2.shares_seq, 3);
+
+    // 4. Slug collisions fail closed in BOTH directions (`listen --persist` vs `shares.json`,
+    //    and `hogman share` vs `streams.json`)!
+    let collide_stream = publish_host_stream_service(
+        &mut host_store,
+        &host_kc,
+        PublishHostStreamRequest {
+            pen_target: pen_target.clone(),
+            spec: LocalStreamSpec::tcp(
+                "webapp",
+                SocketAddr::from((Ipv4Addr::LOCALHOST, 18091)),
+                vec![member_pk.to_hex()],
+            ),
+            offline: false,
+            allow_insecure_http: true,
+        },
+    )
+    .await
+    .expect_err("stream slug colliding with shares.json must fail closed");
+    assert!(
+        collide_stream.to_string().contains("collides"),
+        "err={collide_stream:#}"
+    );
+
+    let collide_share = publish_host_share(
+        &mut host_store,
+        &host_kc,
+        PublishHostShareRequest {
+            pen_target: pen_target.clone(),
+            slug: "tickets".to_owned(),
+            target: PublishShareTarget::Web {
+                url: "http://127.0.0.1:8082".to_owned(),
+                upstream_host: None,
+                upstream_ca_pem: None,
+                upstream_cert_sha256: None,
+                upstream_server_name: None,
+                identity_headers: false,
+                allow_lan_identity_headers: false,
+            },
+            display_name: None,
+            shares_file_override: None,
+            pid_file_override: None,
+            forbidden_self_ports: Vec::new(),
+            offline: false,
+            allow_insecure_http: true,
+        },
+    )
+    .await
+    .expect_err("share slug colliding with streams.json must fail closed");
+    assert!(
+        collide_share.to_string().contains("collides"),
+        "err={collide_share:#}"
+    );
+
+    // 5. CC-10 crash safety: failed registry PUT leaves `streams.json`, `local_host_shares_seq`,
+    //    and `cached_host_shares` completely untouched!
+    let streams_bytes_before =
+        std::fs::read(default_streams_file_path(&host_dir, &fx.group_id)).unwrap();
+    fx.registry.set_put_host_shares_status(Some((
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "simulated put_host_shares outage".to_owned(),
+    )));
+    assert!(
+        publish_host_stream_service(
+            &mut host_store,
+            &host_kc,
+            PublishHostStreamRequest {
+                pen_target: pen_target.clone(),
+                spec: LocalStreamSpec::tcp(
+                    "metrics",
+                    SocketAddr::from((Ipv4Addr::LOCALHOST, 18092)),
+                    vec![member_pk.to_hex()],
+                ),
+                offline: false,
+                allow_insecure_http: true,
+            },
+        )
+        .await
+        .is_err(),
+        "failed PUT must fail closed"
+    );
+    fx.registry.set_put_host_shares_status(None);
+    assert_eq!(
+        std::fs::read(default_streams_file_path(&host_dir, &fx.group_id)).unwrap(),
+        streams_bytes_before,
+        "CC-10: failed PUT must NOT mutate streams.json"
+    );
+    host_store.reload().unwrap();
+    assert_eq!(
+        host_store.get_pen(&fx.group_id).unwrap().local_host_shares_seq,
+        3,
+        "CC-10: failed PUT must NOT bump local_host_shares_seq"
+    );
+
+    // 6. Member syncs -> discovers `tickets` ONLY in `resolve_effective_stream_services`,
+    //    and ONLY `docs` + `webapp` in `list_effective_shares`, `pinned_share_hosts`, and
+    //    browser extension `NativeHostSnapshot` (`RT-4`)!
+    sync_pen_once(&mut member_store, &member_kc, "myfarm", None, false, true)
+        .await
+        .expect("member sync");
+    let member_rec = member_store.get_pen(&fx.group_id).unwrap().clone();
+    let member_state = member_store
+        .load_pen_authority_log(&fx.group_id)
+        .unwrap()
+        .unwrap();
+
+    let web_shares = list_effective_shares(&mut member_store, "myfarm").unwrap();
+    let web_slugs: Vec<&str> = web_shares.iter().map(|s| s.share_slug.as_str()).collect();
+    assert_eq!(web_slugs, vec!["docs", "webapp"]);
+    assert!(!member_rec.pinned_share_hosts.contains_key("tickets"));
+
+    let discovered_streams = resolve_effective_stream_services(&member_state, &member_rec);
+    assert_eq!(discovered_streams.len(), 1);
+    assert_eq!(discovered_streams[0].slug, "tickets");
+    assert_eq!(discovered_streams[0].host_peer_id, host_pk);
+    assert!(discovered_streams[0].http_identity);
+    assert!(discovered_streams[0].allow_relay);
+    assert!(!discovered_streams[0].local_owned);
+
+    // Check raw cached HostShareEntry exposes zero backend/allowlist/display fields.
+    let cached_stream = member_rec
+        .cached_host_shares
+        .get(&host_pk)
+        .unwrap()
+        .iter()
+        .find(|e| e.slug == "tickets")
+        .unwrap();
+    assert_eq!(cached_stream.kind, HostShareKind::Stream);
+    assert_eq!(cached_stream.display_name, None);
+    assert_eq!(cached_stream.game_proto, None);
+    assert_eq!(cached_stream.default_port, None);
+    assert!(cached_stream.stream_http_identity);
+    assert!(cached_stream.stream_allow_relay);
+
+    // NativeHostSnapshot (browser extension) strictly excludes Stream!
+    let native_snap =
+        build_native_host_snapshot(&member_store, &HashMap::from([(fx.group_id, 44444u16)]));
+    assert_eq!(native_snap.pens[0].share_count, 2);
+    assert!(native_snap.pens[0].shares.iter().all(|s| s.name != "tickets"));
+
+    // 7. Removing `tickets` unlinks `streams.json` and republishes SignedHostShares preserving
+    //    `docs` and `webapp`; then removing all remaining shares publishes empty `[]` cleanly!
+    let rem_st = remove_host_stream_service(
+        &mut host_store,
+        &host_kc,
+        &pen_target,
+        "tickets",
+        false,
+        true,
+    )
+    .await
+    .expect("remove tickets stream");
+    assert_eq!(rem_st.shares_seq, 4);
+    assert!(!default_streams_file_path(&host_dir, &fx.group_id).exists());
+
+    sync_pen_once(&mut member_store, &member_kc, "myfarm", None, false, true)
+        .await
+        .expect("member sync after stream removal");
+    let member_rec2 = member_store.get_pen(&fx.group_id).unwrap().clone();
+    let member_state2 = member_store
+        .load_pen_authority_log(&fx.group_id)
+        .unwrap()
+        .unwrap();
+    assert!(resolve_effective_stream_services(&member_state2, &member_rec2).is_empty());
+    assert_eq!(
+        list_effective_shares(&mut member_store, "myfarm")
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Remove both Web shares, add & remove stream again so empty `[]` republish path is verified.
+    remove_host_share(&mut host_store, &host_kc, &pen_target, "webapp", None, None, false, true)
+        .await
+        .unwrap();
+    remove_host_share(&mut host_store, &host_kc, &pen_target, "docs", None, None, false, true)
+        .await
+        .unwrap();
+    publish_host_stream_service(
+        &mut host_store,
+        &host_kc,
+        PublishHostStreamRequest {
+            pen_target: pen_target.clone(),
+            spec: ticket_spec,
+            offline: false,
+            allow_insecure_http: true,
+        },
+    )
+    .await
+    .unwrap();
+    let rem_empty = remove_host_stream_service(
+        &mut host_store,
+        &host_kc,
+        &pen_target,
+        "tickets",
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(rem_empty.registry_synced);
+    assert!(
+        host_store
+            .get_pen(&fx.group_id)
+            .unwrap()
+            .cached_host_shares
+            .get(&host_pk)
+            .unwrap()
+            .is_empty()
+    );
+
+    fx.shutdown().await;
+}

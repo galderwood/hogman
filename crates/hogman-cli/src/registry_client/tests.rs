@@ -559,6 +559,8 @@ async fn put_and_get_host_shares_roundtrip_against_mock_registry() {
             display_name: Some("Valheim".to_owned()),
             game_proto: Some(GameProtocol::TcpUdp),
             default_port: Some(2456),
+            stream_http_identity: false,
+            stream_allow_relay: false,
         }],
     };
     let signed = encrypt_and_sign_host_shares(&gmk, &host_sk, &payload).unwrap();

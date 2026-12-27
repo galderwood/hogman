@@ -58,11 +58,13 @@ pub use directory::{
 };
 pub(crate) use host_shares::extract_port_from_backend_addr;
 pub use host_shares::{
-    PublishHostShareOutcome, PublishHostShareRequest, PublishHostdSharesOutcome,
-    PublishHostdSharesRequest, PublishShareTarget, PublishedHostdShareSummary,
-    RemoveHostShareOutcome, default_hostd_pid_path, default_shares_file_path, publish_host_share,
-    publish_hostd_shares, remove_host_share, validate_identity_headers_for_upstream,
-    validate_identity_headers_for_web_url,
+    PublishHostShareOutcome, PublishHostShareRequest, PublishHostStreamOutcome,
+    PublishHostStreamRequest, PublishHostdSharesOutcome, PublishHostdSharesRequest,
+    PublishShareTarget, PublishedHostdShareSummary, RemoveHostShareOutcome,
+    RemoveHostStreamOutcome, default_hostd_pid_path, default_shares_file_path, publish_host_share,
+    publish_host_stream_service, publish_host_stream_service_with_validator, publish_hostd_shares,
+    remove_host_share, remove_host_stream_service, restore_host_streams_file,
+    validate_identity_headers_for_upstream, validate_identity_headers_for_web_url,
 };
 pub use hostd_config::{
     DEFAULT_ACME_NS1_URL, InitHostdConfigOutcome, InitHostdConfigRequest,
@@ -107,9 +109,10 @@ pub use server::{
     server_enable,
 };
 pub use share_resolve::{
-    ResolvedGameShare, ResolvedShareRoute, active_cert_grant_expiry_for_scope,
-    apply_fetched_host_shares_and_pins, host_add_seq, list_effective_shares,
-    resolve_effective_pen_shares, resolve_game_share, update_share_host_pin,
+    ResolvedGameShare, ResolvedShareRoute, ResolvedStreamService,
+    active_cert_grant_expiry_for_scope, apply_fetched_host_shares_and_pins, host_add_seq,
+    list_effective_shares, resolve_effective_pen_shares, resolve_effective_stream_services,
+    resolve_game_share, update_share_host_pin,
 };
 pub use share_target_validation::{
     GAME_PORT_DENYLIST, GAME_PORT_MIN, LOCAL_SHARES_FILE_VERSION, LocalIdentityHeaderConfig,

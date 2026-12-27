@@ -196,6 +196,7 @@ fn sample_populated_state() -> TuiState {
                         ),
                         auto_renew_enabled: true,
                         share_count: 1,
+                        stream_service_count: 0,
                     },
                     AdminMemberView {
                         handle: "alice".to_owned(),
@@ -208,6 +209,7 @@ fn sample_populated_state() -> TuiState {
                         active_cert_grant_expires_at_unix: None,
                         auto_renew_enabled: false,
                         share_count: 0,
+                        stream_service_count: 0,
                     },
                     AdminMemberView {
                         handle: "bob".to_owned(),
@@ -222,6 +224,7 @@ fn sample_populated_state() -> TuiState {
                         ),
                         auto_renew_enabled: true,
                         share_count: 2,
+                        stream_service_count: 0,
                     },
                     AdminMemberView {
                         handle: "carol".to_owned(),
@@ -234,6 +237,7 @@ fn sample_populated_state() -> TuiState {
                         active_cert_grant_expires_at_unix: None,
                         auto_renew_enabled: false,
                         share_count: 0,
+                        stream_service_count: 0,
                     },
                 ],
                 shares: vec![
@@ -244,6 +248,8 @@ fn sample_populated_state() -> TuiState {
                         kind: HostShareKind::Web,
                         game_proto: None,
                         default_port: None,
+                        stream_http_identity: false,
+                        stream_allow_relay: false,
                         host_pubkey_hex: "aa".repeat(32),
                         host_device_name: "laptop".to_owned(),
                         hosted_by_this_device: true,
@@ -257,6 +263,8 @@ fn sample_populated_state() -> TuiState {
                         kind: HostShareKind::Folder,
                         game_proto: None,
                         default_port: None,
+                        stream_http_identity: false,
+                        stream_allow_relay: false,
                         host_pubkey_hex: "bb".repeat(32),
                         host_device_name: "nas-box".to_owned(),
                         hosted_by_this_device: false,
@@ -270,6 +278,8 @@ fn sample_populated_state() -> TuiState {
                         kind: HostShareKind::Game,
                         game_proto: Some(GameProtocol::Tcp),
                         default_port: Some(25565),
+                        stream_http_identity: false,
+                        stream_allow_relay: false,
                         host_pubkey_hex: "bb".repeat(32),
                         host_device_name: "nas-box".to_owned(),
                         hosted_by_this_device: false,
@@ -328,6 +338,7 @@ fn sample_multi_pen_state() -> TuiState {
             active_cert_grant_expires_at_unix: None,
             auto_renew_enabled: false,
             share_count: 0,
+            stream_service_count: 0,
         }],
         shares: Vec::new(),
         inbox_messages: Vec::new(),
@@ -6718,6 +6729,8 @@ fn step3_open_share_in_browser_key_gating_and_ssh_guard() {
             kind: HostShareKind::Folder,
             game_proto: None,
             default_port: None,
+            stream_http_identity: false,
+            stream_allow_relay: false,
             host_pubkey_hex: "aa".repeat(32),
             host_device_name: "mini".to_owned(),
             hosted_by_this_device: true,
@@ -6896,4 +6909,136 @@ fn step3_vt100_cli_refresh_secs_clap_parsing_and_precedence() {
     // Out-of-range values (< 2 or > 300) are rejected by Clap.
     assert!(Cli::try_parse_from(["hogman", "vt100", "--refresh-secs", "1"]).is_err());
     assert!(Cli::try_parse_from(["hogman", "vt100", "--refresh-secs", "301"]).is_err());
+}
+
+#[test]
+fn pr3_vt100_stream_service_str_badge_suppresses_https_osc8_and_browser_open() {
+    let now = Instant::now();
+    let mut state = sample_populated_state();
+    // Append TWO stream services sharing the same slug on two distinct hosts to verify
+    // `share_keys()` never collides and `[STR]` renders cleanly!
+    state.snapshot.dashboard.pens[0].shares.push(AdminShareView {
+        share_slug: "tickets".to_owned(),
+        fqdn: String::new(),
+        display_name: "tickets".to_owned(),
+        kind: HostShareKind::Stream,
+        game_proto: None,
+        default_port: None,
+        stream_http_identity: true,
+        stream_allow_relay: true,
+        host_pubkey_hex: "aa".repeat(32),
+        host_device_name: "laptop".to_owned(),
+        hosted_by_this_device: true,
+        upstream_target: Some("127.0.0.1:8090".to_owned()),
+        cert_status: None,
+    });
+    state.snapshot.dashboard.pens[0].shares.push(AdminShareView {
+        share_slug: "tickets".to_owned(),
+        fqdn: String::new(),
+        display_name: "tickets".to_owned(),
+        kind: HostShareKind::Stream,
+        game_proto: None,
+        default_port: None,
+        stream_http_identity: false,
+        stream_allow_relay: false,
+        host_pubkey_hex: "bb".repeat(32),
+        host_device_name: "nas-box".to_owned(),
+        hosted_by_this_device: false,
+        upstream_target: None,
+        cert_status: None,
+    });
+    state.sync_all_panel_selections();
+
+    // Verify share_keys are unique even when two hosts share the same stream slug!
+    let keys = state.share_keys();
+    let uniq: std::collections::HashSet<&String> = keys.iter().collect();
+    assert_eq!(
+        uniq.len(),
+        keys.len(),
+        "share_keys must remain unique across multi-host stream slugs: {keys:?}"
+    );
+
+    // Select the first `[STR]` item (`tickets` on `aa..`).
+    state.focus = FocusPanel::Shares;
+    state.set_right_tab(RightTab::Details);
+    for _ in 0..3 {
+        let _ = press(&mut state, KeyCode::Char('j'), now);
+    }
+    let selected = state.selected_share().unwrap().expect("selected stream");
+    assert_eq!(selected.kind, HostShareKind::Stream);
+    assert_eq!(selected.share_slug, "tickets");
+
+    // 1. Render panel & inspector: MUST show `[STR]` and Dial CLI, NEVER `https://` or `[O]`!
+    let theme = Theme::amber();
+    let (rendered_buf, out) = render_with_output_to_terminal(120, 36, &state, &theme);
+    let text = buffer_text(&rendered_buf);
+    assert!(text.contains("[STR]"), "expected [STR] badge:\n{text}");
+    assert!(
+        text.contains("Stream (ALPN_STREAM)"),
+        "expected Stream inspector header:\n{text}"
+    );
+    assert!(
+        text.contains("hogman dial --pen homepen tickets"),
+        "expected Dial CLI in inspector:\n{text}"
+    );
+    assert!(
+        text.contains("display hints only"),
+        "expected display-only hint label:\n{text}"
+    );
+    assert!(
+        !text.contains("https://tickets"),
+        "Stream must NEVER render an https:// URL:\n{text}"
+    );
+    assert!(
+        !text.contains("[O] open in browser"),
+        "Stream inspector must NOT show [O] open in browser:\n{text}"
+    );
+    assert!(
+        out.links.is_empty(),
+        "HostShareKind::Stream must NEVER emit OSC 8 links: {:?}",
+        out.links
+    );
+
+    // 2. Pressing `O` on `[STR]` refuses to launch a browser and shows a clean status note!
+    let open_err = resolve_open_share_url(&state)
+        .expect_err("O on HostShareKind::Stream must refuse browser open");
+    assert!(
+        open_err.contains("hogman dial") && open_err.contains("not a browser"),
+        "unexpected O refusal message: {open_err}"
+    );
+    assert_eq!(press(&mut state, KeyCode::Char('O'), now), KeyAction::None);
+    assert!(
+        state
+            .toast
+            .as_ref()
+            .is_some_and(|(_, m, _)| m.contains("hogman dial")),
+        "pressing O on [STR] must set status toast: {:?}",
+        state.toast
+    );
+
+    // 3. Pressing `y` copies the exact `hogman dial` command with pinned `--peer`!
+    match press(&mut state, KeyCode::Char('y'), now) {
+        KeyAction::CopyToClipboard { payload, .. } => {
+            assert_eq!(
+                payload,
+                format!("hogman dial --pen homepen tickets --peer {}", "aa".repeat(32))
+            );
+        }
+        other => panic!("expected KeyAction::CopyToClipboard on y, got {other:?}"),
+    }
+
+    // 4. Pressing `x` on `[STR]` refuses RemoveShare modal (never runs `hogman unshare`)!
+    assert_eq!(press(&mut state, KeyCode::Char('x'), now), KeyAction::None);
+    assert!(
+        state.modal.is_none(),
+        "x on [STR] must NOT open RemoveShare modal"
+    );
+    assert!(
+        state
+            .toast
+            .as_ref()
+            .is_some_and(|(_, m, _)| m.contains("hogman listen --remove tickets")),
+        "x on [STR] must point user to hogman listen --remove: {:?}",
+        state.toast
+    );
 }

@@ -21,8 +21,8 @@ use super::wrap::Gmk;
 use super::{deserialize_fixed_bytes, random_bytes, serialize_fixed_bytes};
 use crate::cbor::{
     CanonicalCbor, CborMapBuilder, CborMapReader, cbor_bytes, cbor_text, cbor_u16, cbor_u64,
-    decode_canonical_value_int_keys, encode_canonical_value_int_keys, expect_array, expect_bytes,
-    expect_fixed_bytes, expect_text, expect_u16, expect_u64,
+    decode_canonical_value_int_keys, encode_canonical_value_int_keys, expect_array, expect_bool,
+    expect_bytes, expect_fixed_bytes, expect_text, expect_u16, expect_u64,
 };
 use crate::names::validate_share_slug;
 use crate::{DagError, ED25519_PK_LEN, ED25519_SIG_LEN, GROUP_ID_LEN, Result, XCHACHA20_NONCE_LEN};
@@ -61,10 +61,11 @@ pub enum HostShareKind {
     Web = 1,
     Folder = 2,
     Game = 3,
+    Stream = 4,
 }
 
 impl HostShareKind {
-    /// Canonical numeric CBOR tag (`1` = Web, `2` = Folder, `3` = Game).
+    /// Canonical numeric CBOR tag (`1` = Web, `2` = Folder, `3` = Game, `4` = Stream).
     #[inline]
     pub const fn as_u8(self) -> u8 {
         self as u8
@@ -76,6 +77,7 @@ impl HostShareKind {
             1 => Ok(Self::Web),
             2 => Ok(Self::Folder),
             3 => Ok(Self::Game),
+            4 => Ok(Self::Stream),
             other => Err(DagError::CanonicalCbor(format!(
                 "unknown HostShareKind tag {other}"
             ))),
@@ -89,18 +91,38 @@ impl HostShareKind {
             Self::Web => "web",
             Self::Folder => "folder",
             Self::Game => "game",
+            Self::Stream => "stream",
         }
     }
 
-    /// Strictly parses lowercase share kind (`"web"`, `"folder"`, or `"game"`).
+    /// Strictly parses lowercase share kind (`"web"`, `"folder"`, `"game"`, or `"stream"`).
     pub fn parse_strict(raw: &str) -> Result<Self> {
         match raw {
             "web" => Ok(Self::Web),
             "folder" => Ok(Self::Folder),
             "game" => Ok(Self::Game),
+            "stream" => Ok(Self::Stream),
             other => Err(DagError::CanonicalCbor(format!(
-                "unknown HostShareKind {other:?} (expected web, folder, or game)"
+                "unknown HostShareKind {other:?} (expected web, folder, game, or stream)"
             ))),
+        }
+    }
+
+    /// Returns `true` iff shares of this kind require a Layer-0 ACME `CertGrant` and WebPKI TLS.
+    #[inline]
+    pub const fn requires_cert_grant(self) -> bool {
+        match self {
+            Self::Web | Self::Folder => true,
+            Self::Game | Self::Stream => false,
+        }
+    }
+
+    /// Returns `true` iff shares of this kind have a browser-accessible `https://<slug>--<pen>.../` URL.
+    #[inline]
+    pub const fn has_https_url(self) -> bool {
+        match self {
+            Self::Web | Self::Folder => true,
+            Self::Game | Self::Stream => false,
         }
     }
 }
@@ -157,10 +179,14 @@ impl GameProtocol {
     }
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Single published share metadata entry inside a host's encrypted [`HostSharesPayload`].
 ///
-/// Intentionally omits all local backend target URLs and filesystem paths so peers receive
-/// only share discovery metadata.
+/// Intentionally omits all local backend target URLs, filesystem paths, peer allowlists, and
+/// rate limits so peers receive only share / stream service discovery metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostShareEntry {
     pub slug: String,
@@ -171,10 +197,18 @@ pub struct HostShareEntry {
     pub game_proto: Option<GameProtocol>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_port: Option<u16>,
+    /// Display-only hint for [`HostShareKind::Stream`]: whether listener uses `--http-identity`.
+    /// Omitted on the wire when `false` (CBOR key `6`; explicit `false` rejected fail-closed).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stream_http_identity: bool,
+    /// Display-only hint for [`HostShareKind::Stream`]: whether listener permits `--allow-relay`.
+    /// Omitted on the wire when `false` (CBOR key `7`; explicit `false` rejected fail-closed).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stream_allow_relay: bool,
 }
 
 impl HostShareEntry {
-    /// Strictly validates slug grammar, display string safety, and `Game` field invariants.
+    /// Strictly validates slug grammar, display string safety, and kind-specific field invariants.
     pub fn validate(&self) -> Result<()> {
         validate_share_slug(&self.slug)?;
         if let Some(ref dn) = self.display_name {
@@ -194,6 +228,16 @@ impl HostShareEntry {
                         "HostShareEntry default_port {port} must be >= {HOST_SHARES_MIN_GAME_PORT}"
                     )));
                 }
+                if self.stream_http_identity {
+                    return Err(DagError::CanonicalCbor(
+                        "HostShareEntry stream_http_identity is forbidden for kind=game".to_owned(),
+                    ));
+                }
+                if self.stream_allow_relay {
+                    return Err(DagError::CanonicalCbor(
+                        "HostShareEntry stream_allow_relay is forbidden for kind=game".to_owned(),
+                    ));
+                }
             }
             HostShareKind::Web | HostShareKind::Folder => {
                 if self.game_proto.is_some() {
@@ -207,6 +251,30 @@ impl HostShareEntry {
                         "HostShareEntry default_port is forbidden for kind={}",
                         self.kind.as_str()
                     )));
+                }
+                if self.stream_http_identity {
+                    return Err(DagError::CanonicalCbor(format!(
+                        "HostShareEntry stream_http_identity is forbidden for kind={}",
+                        self.kind.as_str()
+                    )));
+                }
+                if self.stream_allow_relay {
+                    return Err(DagError::CanonicalCbor(format!(
+                        "HostShareEntry stream_allow_relay is forbidden for kind={}",
+                        self.kind.as_str()
+                    )));
+                }
+            }
+            HostShareKind::Stream => {
+                if self.game_proto.is_some() {
+                    return Err(DagError::CanonicalCbor(
+                        "HostShareEntry game_proto is forbidden for kind=stream".to_owned(),
+                    ));
+                }
+                if self.default_port.is_some() {
+                    return Err(DagError::CanonicalCbor(
+                        "HostShareEntry default_port is forbidden for kind=stream".to_owned(),
+                    ));
                 }
             }
         }
@@ -222,7 +290,17 @@ impl CanonicalCbor for HostShareEntry {
             .insert(2, cbor_u64(u64::from(self.kind.as_u8())))
             .insert_opt(3, self.display_name.as_deref().map(cbor_text))
             .insert_opt(4, self.game_proto.map(|p| cbor_u64(u64::from(p.as_u8()))))
-            .insert_opt(5, self.default_port.map(cbor_u16));
+            .insert_opt(5, self.default_port.map(cbor_u16))
+            .insert_opt(
+                6,
+                (self.kind == HostShareKind::Stream && self.stream_http_identity)
+                    .then_some(Value::Bool(true)),
+            )
+            .insert_opt(
+                7,
+                (self.kind == HostShareKind::Stream && self.stream_allow_relay)
+                    .then_some(Value::Bool(true)),
+            );
         Ok(map.build())
     }
 
@@ -252,6 +330,30 @@ impl CanonicalCbor for HostShareEntry {
             Some(v) => Some(expect_u16(v)?),
             None => None,
         };
+        let stream_http_identity = match r.take_optional(6) {
+            Some(v) => {
+                if !expect_bool(v)? {
+                    return Err(DagError::CanonicalCbor(
+                        "HostShareEntry key 6 (stream_http_identity) must be omitted when false"
+                            .to_owned(),
+                    ));
+                }
+                true
+            }
+            None => false,
+        };
+        let stream_allow_relay = match r.take_optional(7) {
+            Some(v) => {
+                if !expect_bool(v)? {
+                    return Err(DagError::CanonicalCbor(
+                        "HostShareEntry key 7 (stream_allow_relay) must be omitted when false"
+                            .to_owned(),
+                    ));
+                }
+                true
+            }
+            None => false,
+        };
         r.finish()?;
 
         let entry = Self {
@@ -260,6 +362,8 @@ impl CanonicalCbor for HostShareEntry {
             display_name,
             game_proto,
             default_port,
+            stream_http_identity,
+            stream_allow_relay,
         };
         entry.validate()?;
         Ok(entry)

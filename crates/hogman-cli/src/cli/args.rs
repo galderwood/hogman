@@ -508,7 +508,10 @@ pub enum Commands {
         service: Option<String>,
 
         /// Remote host peer (`is_host=true`): 64-hex `peer_id` or `@handle/device`.
-        #[arg(long, value_name = "PEER", required_unless_present_any = ["list", "remove"])]
+        /// Optional when exactly one active non-self host advertises `<SERVICE>` in
+        /// `SignedHostShares` (fails closed on 0 or >= 2 matches; production/automated dials
+        /// should pass `--peer` explicitly).
+        #[arg(long, value_name = "PEER")]
         peer: Option<String>,
 
         /// Bind a hardened local forwarder (`127.0.0.1:0`, `127.0.0.1:<port>`, `[::1]:<port>`, or `/path/to.sock`) instead of bridging stdio.

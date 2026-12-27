@@ -1556,6 +1556,8 @@ fn native_host_snapshot_emits_verified_sorted_http_shares_and_excludes_game_and_
                 display_name: Some("Zebra Host Label".to_owned()),
                 game_proto: None,
                 default_port: None,
+                stream_http_identity: false,
+                stream_allow_relay: false,
             },
             // Invalid game metadata (missing required game_proto) must NOT fall back to Web!
             HostShareEntry {
@@ -1564,6 +1566,8 @@ fn native_host_snapshot_emits_verified_sorted_http_shares_and_excludes_game_and_
                 display_name: Some("Broken Game".to_owned()),
                 game_proto: None,
                 default_port: Some(25565),
+                stream_http_identity: false,
+                stream_allow_relay: false,
             },
             HostShareEntry {
                 slug: "alpha".to_owned(),
@@ -1571,6 +1575,8 @@ fn native_host_snapshot_emits_verified_sorted_http_shares_and_excludes_game_and_
                 display_name: Some("Alpha Files".to_owned()),
                 game_proto: None,
                 default_port: None,
+                stream_http_identity: false,
+                stream_allow_relay: false,
             },
             HostShareEntry {
                 slug: "minecraft".to_owned(),
@@ -1578,6 +1584,8 @@ fn native_host_snapshot_emits_verified_sorted_http_shares_and_excludes_game_and_
                 display_name: Some("Survival".to_owned()),
                 game_proto: Some(GameProtocol::Tcp),
                 default_port: Some(25565),
+                stream_http_identity: false,
+                stream_allow_relay: false,
             },
         ],
     );
@@ -1631,6 +1639,8 @@ fn native_host_snapshot_emits_verified_sorted_http_shares_and_excludes_game_and_
             display_name: Some(format!("App {i:03}")),
             game_proto: None,
             default_port: None,
+            stream_http_identity: false,
+            stream_allow_relay: false,
         })
         .collect();
     overcap_rec
@@ -1841,6 +1851,8 @@ fn native_host_snapshot_excludes_shares_with_missing_or_invalid_host_metadata() 
                 display_name: Some("Broken Game".to_owned()),
                 game_proto: None,
                 default_port: Some(25565),
+                stream_http_identity: false,
+                stream_allow_relay: false,
             },
             // `invalidweb` fails HostShareEntry::validate() (Web with forbidden default_port).
             HostShareEntry {
@@ -1849,6 +1861,8 @@ fn native_host_snapshot_excludes_shares_with_missing_or_invalid_host_metadata() 
                 display_name: Some("Broken Web".to_owned()),
                 game_proto: None,
                 default_port: Some(8080),
+                stream_http_identity: false,
+                stream_allow_relay: false,
             },
             // `validweb` has valid verified host metadata.
             HostShareEntry {
@@ -1857,6 +1871,8 @@ fn native_host_snapshot_excludes_shares_with_missing_or_invalid_host_metadata() 
                 display_name: Some("Host Verified Web".to_owned()),
                 game_proto: None,
                 default_port: None,
+                stream_http_identity: false,
+                stream_allow_relay: false,
             },
         ],
     );
@@ -2907,6 +2923,8 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
                 display_name: Some("Photos".to_owned()),
                 game_proto: None,
                 default_port: None,
+                stream_http_identity: false,
+                stream_allow_relay: false,
             },
             HostShareEntry {
                 slug: "docs".to_owned(),
@@ -2914,6 +2932,8 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
                 display_name: Some("Docs".to_owned()),
                 game_proto: None,
                 default_port: None,
+                stream_http_identity: false,
+                stream_allow_relay: false,
             },
             HostShareEntry {
                 slug: "minecraft".to_owned(),
@@ -2921,6 +2941,8 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
                 display_name: Some("Minecraft".to_owned()),
                 game_proto: Some(GameProtocol::Tcp),
                 default_port: Some(25565),
+                stream_http_identity: false,
+                stream_allow_relay: false,
             },
         ],
     );

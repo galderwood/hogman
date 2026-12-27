@@ -2600,3 +2600,262 @@ async fn rt1_5608_dial_state_changed_reaches_ipc_events_and_is_strictly_hidden_f
     daemon.shutdown().await;
     reg.shutdown().await;
 }
+
+/// Live PR 3 `api.sock` E2E test:
+/// - `GET /v1/pens/{pen}/shares` keeps `shares[]` strictly `Web | Folder | Game` (non-null
+///   `fqdn: String` & `cert_ready: bool`) and returns additive `stream_services[]` from
+///   `resolve_effective_stream_services`.
+/// - `GET /v1/events` emits `DaemonEvent::StreamShareUpdated` (`action: "added"` / `"removed"`)
+///   when a host publishes/removes a persistent stream listener and the daemon syncs!
+#[tokio::test]
+async fn pr3_api_sock_shares_exposes_stream_services_and_events_emits_stream_share_updated() {
+    let reg = MockRegistry::start().await;
+    let reg_url_str = reg.url_str();
+    let work = TempDirGuard::new("pr3-api-streams");
+    let host_dir = work.path().join("host");
+    let client_dir = work.path().join("client");
+    for d in [&host_dir, &client_dir] {
+        std::fs::create_dir_all(d).unwrap();
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let init = run_hogman_json(
+        &host_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "init",
+            "--pen",
+            "apilab",
+            "--apex",
+            TEST_APEX,
+            "--handle",
+            "alice",
+            "--device-name",
+            "srv",
+            "--registry",
+            &reg_url_str,
+            "--no-service",
+            "--no-browser-setup",
+        ],
+    )
+    .await;
+    let gid_hex = init["group_id"].as_str().unwrap().to_owned();
+    let host_pk_hex = init["device_pubkey"].as_str().unwrap().to_owned();
+
+    let (client_pk, _) = common::enroll_direct_for_e2e(
+        &host_dir, &client_dir, "apilab", &reg_url_str, "bob", "agent-box", false, false,
+    )
+    .await;
+    for d in [&host_dir, &client_dir] {
+        let _ = run_hogman_json(
+            d,
+            &["--allow-insecure-http", "--json", "sync", "--pen", "apilab"],
+        )
+        .await;
+    }
+
+    // Host publishes one Web share `docs` (`shares.json`).
+    let _ = run_hogman_json(
+        &host_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "share",
+            "docs",
+            "http://127.0.0.1:18088",
+            "--pen",
+            "apilab",
+            "--no-wait",
+        ],
+    )
+    .await;
+
+    // Enable opt-in `api.sock` on Bob's client daemon for `apilab`.
+    let dev_api_cfg = serde_json::json!({
+        "enabled": true,
+        "allowed_pens": [gid_hex],
+    });
+    write_private_file(
+        &developer_api_config_path(&client_dir),
+        serde_json::to_vec_pretty(&dev_api_cfg).unwrap().as_slice(),
+    );
+
+    let api_sock = default_api_socket_path(&client_dir);
+    let mut cfg = DaemonConfig::new(client_dir.clone());
+    cfg.ipc_socket_path = Some(default_ipc_socket_path(&client_dir));
+    cfg.api_socket_path = Some(api_sock.clone());
+    cfg.allow_insecure_http = true;
+    cfg.allow_relay_disabled = true;
+    cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+    cfg.sync_interval = Duration::from_secs(300);
+    let client_daemon = DaemonRuntime::start(cfg).await.expect("start client daemon");
+    client_daemon.trigger_sync("apilab").await.expect("initial sync");
+
+    // 1. Before any stream listener: `shares[]` has `docs`, `stream_services[]` is empty.
+    let (st0, body0) = unix_http_request(
+        &api_sock,
+        Method::GET,
+        "/v1/pens/apilab/shares",
+        Bytes::new(),
+        &[],
+    )
+    .await;
+    assert_eq!(st0, StatusCode::OK);
+    let v0: serde_json::Value = serde_json::from_slice(&body0).unwrap();
+    assert_eq!(v0["shares"].as_array().unwrap().len(), 1);
+    assert_eq!(v0["shares"][0]["share_slug"], "docs");
+    assert!(v0["shares"][0]["fqdn"].is_string());
+    assert!(v0["shares"][0]["cert_ready"].is_boolean());
+    assert_eq!(v0["stream_services"].as_array().unwrap().len(), 0);
+
+    // 2. Subscribe to `GET /v1/events?pen=apilab` (NDJSON) on `api.sock`.
+    let api_stream = UnixStream::connect(&api_sock).await.expect("connect api.sock");
+    let (mut api_sender, api_conn) = hyper::client::conn::http1::handshake(TokioIo::new(api_stream))
+        .await
+        .expect("api.sock http1 handshake");
+    let api_conn_task = tokio::spawn(async move {
+        let _ = api_conn.await;
+    });
+    let api_req = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/events?pen=apilab")
+        .header(header::HOST, "localhost")
+        .header(header::ACCEPT, "application/x-ndjson")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let api_resp = api_sender.send_request(api_req).await.expect("GET /v1/events");
+    assert_eq!(api_resp.status(), StatusCode::OK);
+    let mut api_body = api_resp.into_body();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // 3. Host persists stream `tickets` -> Bob syncs -> `api.sock` `/v1/events` receives
+    //    `StreamShareUpdated(action="added")` AND `GET /v1/pens/apilab/shares` keeps `shares[]`
+    //    unchanged (`docs` only) while returning `stream_services: [tickets]`!
+    let _ = run_hogman_json(
+        &host_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "listen",
+            "--persist",
+            "--pen",
+            "apilab",
+            "tickets",
+            "127.0.0.1:18099",
+            "--allow-peer",
+            &client_pk.to_hex(),
+            "--http-identity",
+            "--allow-loopback-identity-headers",
+        ],
+    )
+    .await;
+    client_daemon
+        .trigger_sync("apilab")
+        .await
+        .expect("sync after stream add");
+
+    let added_frame = tokio::time::timeout(Duration::from_secs(3), api_body.frame())
+        .await
+        .expect("added frame timeout")
+        .expect("stream open")
+        .expect("added frame ok")
+        .into_data()
+        .expect("data frame");
+    let added_ev: DaemonEvent =
+        serde_json::from_str(std::str::from_utf8(&added_frame).unwrap().trim()).unwrap();
+    assert_eq!(
+        added_ev,
+        DaemonEvent::StreamShareUpdated {
+            pen: "apilab".to_owned(),
+            group_id: gid_hex.clone(),
+            slug: "tickets".to_owned(),
+            host_peer_id: host_pk_hex.clone(),
+            action: "added".to_owned(),
+        }
+    );
+
+    let (st1, body1) = unix_http_request(
+        &api_sock,
+        Method::GET,
+        "/v1/pens/apilab/shares",
+        Bytes::new(),
+        &[],
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK);
+    let v1: serde_json::Value = serde_json::from_slice(&body1).unwrap();
+    assert_eq!(
+        v1["shares"].as_array().unwrap().len(),
+        1,
+        "RT-4: Stream must NEVER enter api.sock shares[]"
+    );
+    assert_eq!(v1["shares"][0]["share_slug"], "docs");
+    let ss1 = v1["stream_services"].as_array().unwrap();
+    assert_eq!(ss1.len(), 1);
+    assert_eq!(ss1[0]["slug"], "tickets");
+    assert_eq!(ss1[0]["host_peer_id"], host_pk_hex);
+    assert_eq!(ss1[0]["host_handle"], "alice");
+    assert_eq!(ss1[0]["host_device_name"], "srv");
+    assert_eq!(ss1[0]["http_identity"], true);
+    assert_eq!(ss1[0]["allow_relay"], false);
+    assert_eq!(ss1[0]["local_owned"], false);
+
+    // 4. Host removes persistent stream `tickets` -> Bob syncs -> `api.sock` `/v1/events`
+    //    receives `StreamShareUpdated(action="removed")` AND `stream_services[]` is empty!
+    let _ = run_hogman_json(
+        &host_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "listen",
+            "--remove",
+            "tickets",
+            "--pen",
+            "apilab",
+        ],
+    )
+    .await;
+    client_daemon
+        .trigger_sync("apilab")
+        .await
+        .expect("sync after stream remove");
+
+    let rem_frame = tokio::time::timeout(Duration::from_secs(3), api_body.frame())
+        .await
+        .expect("removed frame timeout")
+        .expect("stream open")
+        .expect("removed frame ok")
+        .into_data()
+        .expect("data frame");
+    let rem_ev: DaemonEvent =
+        serde_json::from_str(std::str::from_utf8(&rem_frame).unwrap().trim()).unwrap();
+    assert_eq!(
+        rem_ev,
+        DaemonEvent::StreamShareUpdated {
+            pen: "apilab".to_owned(),
+            group_id: gid_hex,
+            slug: "tickets".to_owned(),
+            host_peer_id: host_pk_hex,
+            action: "removed".to_owned(),
+        }
+    );
+
+    let (st2, body2) = unix_http_request(
+        &api_sock,
+        Method::GET,
+        "/v1/pens/apilab/shares",
+        Bytes::new(),
+        &[],
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK);
+    let v2: serde_json::Value = serde_json::from_slice(&body2).unwrap();
+    assert_eq!(v2["shares"].as_array().unwrap().len(), 1);
+    assert_eq!(v2["stream_services"].as_array().unwrap().len(), 0);
+
+    drop(api_body);
+    api_conn_task.abort();
+    client_daemon.shutdown().await;
+    reg.shutdown().await;
+}

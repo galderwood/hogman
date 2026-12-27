@@ -94,6 +94,19 @@ pub fn format_daemon_event_plain(event: &DaemonEvent) -> String {
             sanitize_cli_display(share_slug),
             sanitize_cli_display(fqdn),
         ),
+        DaemonEvent::StreamShareUpdated {
+            pen,
+            group_id: _,
+            slug,
+            host_peer_id,
+            action,
+        } => format!(
+            "[{}] stream_share_updated {} host=[{}] action={}",
+            sanitize_cli_display(pen),
+            sanitize_cli_display(slug),
+            short_peer_id(host_peer_id),
+            sanitize_cli_display(action),
+        ),
         DaemonEvent::MessageReceived {
             pen,
             group_id: _,
@@ -390,6 +403,16 @@ mod tests {
                 },
             ),
             (
+                "stream_share_updated",
+                DaemonEvent::StreamShareUpdated {
+                    pen: "demo".to_owned(),
+                    group_id: gid.to_owned(),
+                    slug: "tickets\x1b[31m".to_owned(),
+                    host_peer_id: "ee".repeat(32),
+                    action: "added".to_owned(),
+                },
+            ),
+            (
                 "message_received",
                 DaemonEvent::MessageReceived {
                     pen: "demo".to_owned(),
@@ -489,7 +512,10 @@ mod tests {
         let share_plain = format_daemon_event_plain(&sample[3].1);
         assert!(share_plain.contains("docs\\u{1b}]52;c;ZXZpbA==\\u{7}"));
 
-        let revoked_plain = format_daemon_event_plain(&sample[6].1);
+        let stream_plain = format_daemon_event_plain(&sample[4].1);
+        assert!(stream_plain.contains("tickets\\u{1b}[31m"));
+
+        let revoked_plain = format_daemon_event_plain(&sample[7].1);
         assert!(revoked_plain.contains("reason=kicked\\u{d}\\u{a}fake"));
     }
 

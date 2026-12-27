@@ -175,6 +175,16 @@ pub struct AdminMemberView {
     pub auto_renew_enabled: bool,
     #[serde(default)]
     pub share_count: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub stream_service_count: usize,
+}
+
+fn is_zero_usize(v: &usize) -> bool {
+    *v == 0
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 fn default_share_kind() -> HostShareKind {
@@ -193,6 +203,12 @@ pub struct AdminShareView {
     pub game_proto: Option<GameProtocol>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_port: Option<u16>,
+    /// Display-only hint for [`HostShareKind::Stream`].
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stream_http_identity: bool,
+    /// Display-only hint for [`HostShareKind::Stream`].
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stream_allow_relay: bool,
     #[serde(default)]
     pub host_pubkey_hex: String,
     #[serde(default)]
@@ -470,6 +486,18 @@ fn build_admin_pen_view(
             None
         }
     };
+    let streams_path = ops::default_streams_file_path(state_dir, &rec.group_id);
+    let local_streams_file = match ops::LocalStreamsFile::load_from_file_optional(&streams_path) {
+        Ok(file) => file,
+        Err(err) => {
+            warnings.push(format!(
+                "pen '{}': failed loading {} ({err})",
+                rec.pen_slug,
+                streams_path.display()
+            ));
+            None
+        }
+    };
     let lookup_cert_status = |fqdn: &str| -> Option<String> {
         let key = fqdn.trim().trim_end_matches('.').to_ascii_lowercase();
         local_cert_status
@@ -483,12 +511,22 @@ fn build_admin_pen_view(
             .and_then(|f| f.shares.iter().find(|s| s.slug == slug))
             .and_then(format_local_share_upstream)
     };
+    let lookup_local_stream_target = |slug: &str| -> Option<String> {
+        local_streams_file
+            .as_ref()
+            .and_then(|f| f.streams.iter().find(|s| s.service == slug))
+            .and_then(|s| {
+                s.target_tcp
+                    .map(|a| a.to_string())
+                    .or_else(|| s.target_unix.clone())
+            })
+    };
 
     let mut shares = Vec::new();
     if let Some(state) = authority {
         for route in ops::resolve_effective_pen_shares(state, rec, now_unix) {
             let hosted_by_this_device = route.host_pubkey == rec.device_pubkey;
-            let cert_status = if route.kind == HostShareKind::Game {
+            let cert_status = if !route.kind.requires_cert_grant() {
                 None
             } else {
                 lookup_cert_status(&route.fqdn)
@@ -505,11 +543,37 @@ fn build_admin_pen_view(
                 kind: route.kind,
                 game_proto: route.game_proto,
                 default_port: route.default_port,
+                stream_http_identity: false,
+                stream_allow_relay: false,
                 host_pubkey_hex: route.host_pubkey.to_hex(),
                 host_device_name: resolve_host_device_name(dir, &route.host_pubkey),
                 hosted_by_this_device,
                 upstream_target,
                 cert_status,
+            });
+        }
+        for svc in ops::resolve_effective_stream_services(state, rec) {
+            let hosted_by_this_device = svc.local_owned;
+            let upstream_target = if hosted_by_this_device {
+                lookup_local_stream_target(&svc.slug)
+            } else {
+                None
+            };
+            shares.push(AdminShareView {
+                share_slug: svc.slug.clone(),
+                // Stream services NEVER have an HTTPS FQDN (`RT-4`, `RT-9`).
+                fqdn: String::new(),
+                display_name: svc.slug,
+                kind: HostShareKind::Stream,
+                game_proto: None,
+                default_port: None,
+                stream_http_identity: svc.http_identity,
+                stream_allow_relay: svc.allow_relay,
+                host_pubkey_hex: svc.host_peer_id.to_hex(),
+                host_device_name: resolve_host_device_name(dir, &svc.host_peer_id),
+                hosted_by_this_device,
+                upstream_target,
+                cert_status: None,
             });
         }
     } else if let Some(d) = dir {
@@ -527,16 +591,18 @@ fn build_admin_pen_view(
                 rec.cached_host_shares
                     .get(&def.host_pubkey)
                     .and_then(|entries| {
-                        entries
-                            .iter()
-                            .find(|e| e.slug == def.share_slug && e.validate().is_ok())
+                        entries.iter().find(|e| {
+                            e.slug == def.share_slug
+                                && e.kind != HostShareKind::Stream
+                                && e.validate().is_ok()
+                        })
                     });
             let (kind, game_proto, default_port) = match matching_host_entry {
                 Some(e) => (e.kind, e.game_proto, e.default_port),
                 None => (HostShareKind::Web, None, None),
             };
             let hosted_by_this_device = def.host_pubkey == rec.device_pubkey;
-            let cert_status = if kind == HostShareKind::Game {
+            let cert_status = if !kind.requires_cert_grant() {
                 None
             } else {
                 lookup_cert_status(&fqdn)
@@ -553,6 +619,8 @@ fn build_admin_pen_view(
                 kind,
                 game_proto,
                 default_port,
+                stream_http_identity: false,
+                stream_allow_relay: false,
                 host_pubkey_hex: def.host_pubkey.to_hex(),
                 host_device_name: resolve_host_device_name(dir, &def.host_pubkey),
                 hosted_by_this_device,
@@ -561,13 +629,26 @@ fn build_admin_pen_view(
             });
         }
     }
-    shares.sort_by(|a, b| a.fqdn.cmp(&b.fqdn));
+    shares.sort_by(|a, b| {
+        (a.kind == HostShareKind::Stream)
+            .cmp(&(b.kind == HostShareKind::Stream))
+            .then_with(|| a.fqdn.cmp(&b.fqdn))
+            .then_with(|| a.share_slug.cmp(&b.share_slug))
+            .then_with(|| a.host_pubkey_hex.cmp(&b.host_pubkey_hex))
+    });
 
     let mut shares_by_host: HashMap<&str, usize> = HashMap::new();
+    let mut streams_by_host: HashMap<&str, usize> = HashMap::new();
     for share in &shares {
-        *shares_by_host
-            .entry(share.host_pubkey_hex.as_str())
-            .or_insert(0) += 1;
+        if share.kind == HostShareKind::Stream {
+            *streams_by_host
+                .entry(share.host_pubkey_hex.as_str())
+                .or_insert(0) += 1;
+        } else {
+            *shares_by_host
+                .entry(share.host_pubkey_hex.as_str())
+                .or_insert(0) += 1;
+        }
     }
 
     // 2. Members: merge AuthorityState::active_devices() with directory.members.
@@ -642,6 +723,7 @@ fn build_admin_pen_view(
                         })
                 });
             let share_count = shares_by_host.get(pk_hex.as_str()).copied().unwrap_or(0);
+            let stream_service_count = streams_by_host.get(pk_hex.as_str()).copied().unwrap_or(0);
             members.push(AdminMemberView {
                 handle,
                 device_name,
@@ -653,6 +735,7 @@ fn build_admin_pen_view(
                 active_cert_grant_expires_at_unix,
                 auto_renew_enabled,
                 share_count,
+                stream_service_count,
             });
         }
     } else if let Some(d) = dir {
@@ -664,6 +747,7 @@ fn build_admin_pen_view(
                 || (local_is_owner && is_this_device)
                 || (owner_norm_handle.is_some() && member_norm_handle == owner_norm_handle);
             let share_count = shares_by_host.get(pk_hex.as_str()).copied().unwrap_or(0);
+            let stream_service_count = streams_by_host.get(pk_hex.as_str()).copied().unwrap_or(0);
             members.push(AdminMemberView {
                 handle: profile.handle.clone(),
                 device_name: profile.device_name.clone(),
@@ -675,6 +759,7 @@ fn build_admin_pen_view(
                 active_cert_grant_expires_at_unix: None,
                 auto_renew_enabled: false,
                 share_count,
+                stream_service_count,
             });
         }
     }
@@ -947,13 +1032,8 @@ fn build_native_shares_for_pen(
     for route in ops::resolve_effective_pen_shares(&state, rec, now_unix) {
         // Only emit shares whose verified SignedHostShares metadata explicitly confirms an
         // HTTP(S) kind (`Web` or `Folder`). Shares with missing/invalid host metadata or
-        // `Game` shares fail closed and are excluded from the browser extension snapshot.
-        if !route.has_verified_host_metadata
-            || !matches!(
-                route.kind,
-                hogman_dag::HostShareKind::Web | hogman_dag::HostShareKind::Folder
-            )
-        {
+        // `Game`/`Stream` kinds fail closed and are excluded from the browser extension snapshot.
+        if !route.has_verified_host_metadata || !route.kind.has_https_url() {
             continue;
         }
         let trimmed_display = route.display_name.trim();

@@ -210,6 +210,74 @@ pub fn resolve_stream_peer_arg(
     }
 }
 
+/// Resolves the target remote host for `hogman dial <service>` when `--peer` is omitted (`RT-9`).
+///
+/// Queries [`crate::ops::resolve_effective_stream_services`] excluding `self`
+/// (`host_peer_id != rec.device_pubkey`):
+/// - **0 matches:** fails closed with guidance to pass `--peer <peer>`.
+/// - **1 unique match:** returns that host's verified [`ResolvedStreamPeer`].
+/// - **>= 2 matches:** fails closed on ambiguity, listing each competing
+///   `@handle/device (<12-hex>)` host and requiring explicit `--peer`.
+///
+/// Discovery hints (`http_identity`, `allow_relay`) are strictly display-only and NEVER
+/// auto-enable `--http` or `--allow-relay`.
+pub fn resolve_stream_dial_peer_from_discovery(
+    state: &AuthorityState,
+    rec: &crate::state::PenClientRecord,
+    service: &str,
+) -> anyhow::Result<ResolvedStreamPeer> {
+    let matches: Vec<crate::ops::ResolvedStreamService> =
+        crate::ops::resolve_effective_stream_services(state, rec)
+            .into_iter()
+            .filter(|s| s.slug == service && s.host_peer_id != rec.device_pubkey)
+            .collect();
+
+    match matches.len() {
+        0 => bail!(
+            "no active host advertises stream '{}' in pen '{}'; pass --peer <peer> for unadvertised or ephemeral listeners",
+            sanitize_cli_display(service),
+            sanitize_cli_display(&rec.pen_slug),
+        ),
+        1 => {
+            let svc = &matches[0];
+            Ok(ResolvedStreamPeer {
+                peer_id: svc.host_peer_id,
+                handle: svc
+                    .host_handle
+                    .as_deref()
+                    .map(sanitize_device_name_for_render),
+                device_name: svc
+                    .host_device_name
+                    .as_deref()
+                    .map(|d| format_device_name_for_render(d, &svc.host_peer_id)),
+                is_host: true,
+                short_fingerprint: short_fingerprint(&svc.host_peer_id),
+            })
+        }
+        n => {
+            let mut lines = String::new();
+            for svc in &matches {
+                let hex = svc.host_peer_id.to_hex();
+                let prefix12 = &hex[..12];
+                let label = match (&svc.host_handle, &svc.host_device_name) {
+                    (Some(h), Some(d)) => format!(
+                        "@{}/{} ({prefix12}) peer_id={hex}",
+                        sanitize_cli_display(&sanitize_device_name_for_render(h)),
+                        sanitize_cli_display(&format_device_name_for_render(d, &svc.host_peer_id)),
+                    ),
+                    _ => format!("({prefix12}) peer_id={hex}"),
+                };
+                lines.push_str(&format!("\n  - {label}"));
+            }
+            bail!(
+                "multiple active hosts ({n}) advertise stream '{}' in pen '{}':{lines}\npass --peer <peer> to disambiguate",
+                sanitize_cli_display(service),
+                sanitize_cli_display(&rec.pen_slug),
+            );
+        }
+    }
+}
+
 /// Parses a `<target>` (for `hogman listen`) or `--bind` (for `hogman dial`) argument into
 /// either a loopback `SocketAddr` or an absolutized Unix domain socket `PathBuf`.
 pub fn parse_stream_endpoint_arg(
@@ -410,6 +478,9 @@ struct StreamListenPersistJson {
     http_identity: bool,
     allow_relay: bool,
     log_requests: bool,
+    shares_seq: u64,
+    gmk_epoch: u64,
+    registry_synced: bool,
     daemon_reloaded: bool,
 }
 
@@ -420,6 +491,9 @@ struct StreamListenRemoveJson {
     group_id: String,
     service: String,
     removed: bool,
+    shares_seq: u64,
+    gmk_epoch: u64,
+    registry_synced: bool,
     daemon_reloaded: bool,
 }
 
@@ -756,43 +830,30 @@ async fn run_listen_remove(
     use crate::daemon::{
         DaemonIpcError, default_ipc_socket_path, reload_streams_via_daemon_ipc,
     };
-    use crate::ops::{LocalStreamsFile, default_streams_file_path, parse_pen_target};
-    use crate::state::{ClientStore, acquire_state_lock_exclusive};
+    use crate::ops::{parse_pen_target, remove_host_stream_service};
+    use crate::state::{ClientStore, LocalFileKeychain};
 
     let service = validate_stream_service_slug(&service)?;
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
+    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
     let resolved_pen = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
     let pen_target = parse_pen_target(&resolved_pen.pen)?;
-    let (rec, _state) = verify_pen_active_and_load_state(&mut store, &pen_target.pen_slug)?;
-    drop(store);
+    let (_rec, _state) = verify_pen_active_and_load_state(&mut store, &pen_target.pen_slug)?;
 
-    let streams_path = default_streams_file_path(&ctx.state_dir, &rec.group_id);
-    {
-        let _lock = acquire_state_lock_exclusive(&ctx.state_dir)?;
-        let Some(mut file) = LocalStreamsFile::load_from_file_optional(&streams_path)? else {
-            bail!(
-                "no persistent ALPN_STREAM listener named '{}' in pen '{}'",
-                sanitize_cli_display(&service),
-                sanitize_cli_display(&rec.pen_slug)
-            );
-        };
-        if !file.remove_stream(&service) {
-            bail!(
-                "no persistent ALPN_STREAM listener named '{}' in pen '{}'",
-                sanitize_cli_display(&service),
-                sanitize_cli_display(&rec.pen_slug)
-            );
-        }
-        if file.streams.is_empty() {
-            remove_regular_file_if_exists(&streams_path)?;
-        } else {
-            file.save_to_file(&streams_path)?;
-        }
-    }
+    let out = remove_host_stream_service(
+        &mut store,
+        &keychain,
+        &pen_target,
+        &service,
+        false,
+        ctx.allow_insecure_http,
+    )
+    .await?;
+    drop(store);
 
     let ipc_sock = default_ipc_socket_path(&ctx.state_dir);
     let daemon_reloaded = if std::fs::symlink_metadata(&ipc_sock).is_ok() {
-        match reload_streams_via_daemon_ipc(&ipc_sock, rec.group_id.to_hex()).await {
+        match reload_streams_via_daemon_ipc(&ipc_sock, out.group_id.to_hex()).await {
             Ok(()) => true,
             Err(DaemonIpcError::LocalIpc(_)) => false,
             Err(DaemonIpcError::DaemonRejected(reason)) => {
@@ -807,18 +868,21 @@ async fn run_listen_remove(
         println!(
             "{}",
             serde_json::to_string_pretty(&StreamListenRemoveJson {
-                pen: rec.pen_slug,
-                group_id: rec.group_id.to_hex(),
-                service,
+                pen: out.pen_slug,
+                group_id: out.group_id.to_hex(),
+                service: out.service,
                 removed: true,
+                shares_seq: out.shares_seq,
+                gmk_epoch: out.gmk_epoch,
+                registry_synced: out.registry_synced,
                 daemon_reloaded,
             })?
         );
     } else {
         println!(
             "Removed persistent ALPN_STREAM listener '{}' from pen '{}'{}.",
-            sanitize_cli_display(&service),
-            sanitize_cli_display(&rec.pen_slug),
+            sanitize_cli_display(&out.service),
+            sanitize_cli_display(&out.pen_slug),
             if daemon_reloaded {
                 " (reloaded in hogman daemon)"
             } else {
@@ -877,11 +941,11 @@ pub(super) async fn run_listen(ctx: &CliContext, args: StreamListenArgs) -> anyh
         list_stream_services_via_daemon_ipc, reload_streams_via_daemon_ipc,
     };
     use crate::ops::{
-        LocalStreamSpec, LocalStreamsFile, default_streams_file_path, parse_pen_target,
+        LocalStreamSpec, PublishHostStreamRequest, parse_pen_target,
+        publish_host_stream_service_with_validator, restore_host_streams_file,
     };
     use crate::state::{
-        ClientStore, LocalFileKeychain, PenLifecycleStatus, acquire_state_lock_exclusive,
-        validate_control_plane_url,
+        ClientStore, LocalFileKeychain, PenLifecycleStatus, validate_control_plane_url,
     };
 
     let StreamListenArgs {
@@ -1032,60 +1096,67 @@ pub(super) async fn run_listen(ctx: &CliContext, args: StreamListenArgs) -> anyh
             .filter(|p| matches!(p.status, PenLifecycleStatus::Active))
             .map(|p| p.group_id)
             .collect();
-        drop(store);
 
-        let streams_path = default_streams_file_path(&ctx.state_dir, &rec.group_id);
-        let prev_file = {
-            let _lock = acquire_state_lock_exclusive(&ctx.state_dir)?;
-            let local_dg = build_cli_local_dial_guard(&ctx.state_dir);
-            let mut dial_uds_guards = Vec::new();
-            for gid in &active_gids {
-                let dp = default_dials_file_path(&ctx.state_dir, gid);
-                if let Ok(Some(df)) = LocalDialsFile::load_from_file_optional(&dp) {
-                    for d in df.dials {
-                        if let Some(addr) = d.bind_tcp {
-                            local_dg.add_forbidden_port(addr.port());
-                        }
-                        if let Some(u) = d.bind_unix {
-                            dial_uds_guards
-                                .push(local_dg.register_forbidden_unix_path(PathBuf::from(u)));
+        let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+        let state_dir_for_dg = ctx.state_dir.clone();
+        let active_gids_for_dg = active_gids.clone();
+        let published = publish_host_stream_service_with_validator(
+            &mut store,
+            &keychain,
+            PublishHostStreamRequest {
+                pen_target: pen_target.clone(),
+                spec,
+                offline: false,
+                allow_insecure_http: ctx.allow_insecure_http,
+            },
+            move |next_file| {
+                let local_dg = build_cli_local_dial_guard(&state_dir_for_dg);
+                let mut dial_uds_guards = Vec::new();
+                for gid in &active_gids_for_dg {
+                    let dp = default_dials_file_path(&state_dir_for_dg, gid);
+                    if let Ok(Some(df)) = LocalDialsFile::load_from_file_optional(&dp) {
+                        for d in df.dials {
+                            if let Some(addr) = d.bind_tcp {
+                                local_dg.add_forbidden_port(addr.port());
+                            }
+                            if let Some(u) = d.bind_unix {
+                                dial_uds_guards
+                                    .push(local_dg.register_forbidden_unix_path(PathBuf::from(u)));
+                            }
                         }
                     }
                 }
-            }
-
-            let existing = LocalStreamsFile::load_from_file_optional(&streams_path)?;
-            let mut next_file = existing.clone().unwrap_or_else(LocalStreamsFile::empty);
-            next_file.upsert_stream(spec);
-            next_file.to_stream_service_specs(&local_dg, false)?;
-            next_file.save_to_file(&streams_path)?;
-            drop(dial_uds_guards);
-            existing
-        };
+                next_file.to_stream_service_specs(&local_dg, false)?;
+                drop(dial_uds_guards);
+                Ok(())
+            },
+        )
+        .await?;
 
         let daemon_reloaded = if std::fs::symlink_metadata(&ipc_sock).is_ok() {
-            match reload_streams_via_daemon_ipc(&ipc_sock, rec.group_id.to_hex()).await {
+            match reload_streams_via_daemon_ipc(&ipc_sock, published.group_id.to_hex()).await {
                 Ok(()) => true,
                 Err(DaemonIpcError::LocalIpc(_)) => false,
                 Err(DaemonIpcError::DaemonRejected(reason)) => {
-                    // Roll back `streams.json` cleanly if the running daemon rejected it (e.g.
-                    // race with a live ephemeral listener or live ephemeral dial in DialGuard).
-                    if let Ok(_lock) = acquire_state_lock_exclusive(&ctx.state_dir) {
-                        match prev_file {
-                            Some(old) => {
-                                let _ = old.save_to_file(&streams_path);
-                            }
-                            None => {
-                                let _ = remove_regular_file_if_exists(&streams_path);
-                            }
-                        }
-                    }
+                    // Roll back `streams.json` and republish reverted `SignedHostShares` cleanly
+                    // if the running daemon rejected it (e.g. race with a live ephemeral listener
+                    // or live ephemeral dial in DialGuard).
+                    let _ = restore_host_streams_file(
+                        &mut store,
+                        &keychain,
+                        &pen_target,
+                        published.prev_streams_file,
+                        false,
+                        ctx.allow_insecure_http,
+                    )
+                    .await;
                     bail!("hogman daemon rejected persistent stream listener: {reason}");
                 }
             }
         } else {
             false
         };
+        drop(store);
 
         let target_display = match &parsed_target {
             StreamEndpointArg::Tcp(a) => a.to_string(),
@@ -1095,8 +1166,8 @@ pub(super) async fn run_listen(ctx: &CliContext, args: StreamListenArgs) -> anyh
             println!(
                 "{}",
                 serde_json::to_string_pretty(&StreamListenPersistJson {
-                    pen: rec.pen_slug,
-                    group_id: rec.group_id.to_hex(),
+                    pen: published.pen_slug,
+                    group_id: published.group_id.to_hex(),
                     service,
                     target: target_display,
                     persistent: true,
@@ -1104,6 +1175,9 @@ pub(super) async fn run_listen(ctx: &CliContext, args: StreamListenArgs) -> anyh
                     http_identity,
                     allow_relay,
                     log_requests,
+                    shares_seq: published.shares_seq,
+                    gmk_epoch: published.gmk_epoch,
+                    registry_synced: published.registry_synced,
                     daemon_reloaded,
                 })?
             );
@@ -1112,7 +1186,7 @@ pub(super) async fn run_listen(ctx: &CliContext, args: StreamListenArgs) -> anyh
                 "Persisted ALPN_STREAM listener '{}' -> {} in pen '{}' ({} allowlisted peer(s){}).",
                 sanitize_cli_display(&service),
                 sanitize_cli_display(&target_display),
-                sanitize_cli_display(&rec.pen_slug),
+                sanitize_cli_display(&published.pen_slug),
                 allowed_peer_ids_hex.len(),
                 if daemon_reloaded {
                     ", live in hogman daemon"
@@ -1731,8 +1805,6 @@ pub(super) async fn run_dial(ctx: &CliContext, args: StreamDialArgs) -> anyhow::
 
     let service = service
         .ok_or_else(|| anyhow::anyhow!("missing required <SERVICE> argument (or pass --list / --remove)"))?;
-    let peer = peer
-        .ok_or_else(|| anyhow::anyhow!("missing required --peer <PEER> argument (or pass --list / --remove)"))?;
 
     let service = validate_stream_service_slug(&service)?;
     let parsed_bind = match bind.as_deref() {
@@ -1783,10 +1855,16 @@ pub(super) async fn run_dial(ctx: &CliContext, args: StreamDialArgs) -> anyhow::
     let pen_target = parse_pen_target(&resolved_pen.pen)?;
     let (rec, state) = verify_pen_active_and_load_state(&mut store, &pen_target.pen_slug)?;
 
-    let resolved_peer = resolve_stream_peer_arg(&state, rec.directory.as_ref(), &peer, true)?;
-    if resolved_peer.peer_id == rec.device_pubkey {
-        bail!("refusing self-dial to local device; connect directly to the local service instead");
-    }
+    let resolved_peer = match peer.as_deref() {
+        Some(raw_peer) => {
+            let p = resolve_stream_peer_arg(&state, rec.directory.as_ref(), raw_peer, true)?;
+            if p.peer_id == rec.device_pubkey {
+                bail!("refusing self-dial to local device; connect directly to the local service instead");
+            }
+            p
+        }
+        None => resolve_stream_dial_peer_from_discovery(&state, &rec, &service)?,
+    };
 
     let peer_hex = resolved_peer.peer_id.to_hex();
 
@@ -2843,6 +2921,123 @@ mod tests {
         assert!(
             owner_msg.contains("run `hogman server enable bob worker-box --pen dev-lab`"),
             "msg={owner_msg}"
+        );
+    }
+
+    #[test]
+    fn pr3_dial_optional_peer_clap_and_fail_closed_discovery_resolution() {
+        use hogman_dag::{HostShareEntry, HostShareKind};
+
+        // Clap allows omitting `--peer` on foreground and `--persist` dial while preserving
+        // `--list`/`--remove` conflicts.
+        assert!(Cli::try_parse_from(["hogman", "dial", "tickets"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "hogman",
+                "dial",
+                "--persist",
+                "tickets",
+                "--bind",
+                "127.0.0.1:18080",
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["hogman", "dial", "--list", "--peer", "@a/b"]).is_err()
+        );
+        assert!(
+            Cli::try_parse_from(["hogman", "dial", "--remove", "foo", "--peer", "@a/b"]).is_err()
+        );
+
+        let (state, dir, keys) = build_test_pen_with_devices(&[
+            ("alice", "srv-a", true),
+            ("bob", "srv-b", true),
+            ("carol", "client-box", false),
+        ]);
+        let host_a = keys[0];
+        let host_b = keys[1];
+        let carol = keys[2];
+
+        let mut rec = crate::state::PenClientRecord::new_active(
+            state.group_id(),
+            state.genesis_hash(),
+            "streampen".to_owned(),
+            "pens.example".to_owned(),
+            carol,
+            state.pk_owner(),
+            state.pk_recovery(),
+            state.owner_epoch(),
+            state.recovery_epoch(),
+            state.gmk_epoch(),
+            state.head_seq(),
+            state.head_hash(),
+            url::Url::parse("https://registry.example").unwrap(),
+            vec![],
+            Some(dir),
+        );
+
+        // 0 matches -> fail closed with guidance to pass `--peer`.
+        let err0 = resolve_stream_dial_peer_from_discovery(&state, &rec, "tickets")
+            .expect_err("0 matches must fail closed");
+        let msg0 = err0.to_string();
+        assert!(
+            msg0.contains("no active host advertises stream 'tickets'")
+                && msg0.contains("pass --peer"),
+            "msg0={msg0}"
+        );
+
+        // Advertise `tickets` on Host A only (with display hints true).
+        rec.host_shares_pins.insert(host_a, (state.gmk_epoch(), 1));
+        rec.cached_host_shares.insert(
+            host_a,
+            vec![HostShareEntry {
+                slug: "tickets".to_owned(),
+                kind: HostShareKind::Stream,
+                display_name: None,
+                game_proto: None,
+                default_port: None,
+                stream_http_identity: true,
+                stream_allow_relay: true,
+            }],
+        );
+        let resolved = resolve_stream_dial_peer_from_discovery(&state, &rec, "tickets")
+            .expect("unique non-self host must resolve");
+        assert_eq!(resolved.peer_id, host_a);
+        assert_eq!(resolved.handle.as_deref(), Some("alice"));
+        assert!(resolved.is_host);
+
+        // Self-exclusion: if local device is Host A, Host A's own stream is excluded (0 matches).
+        let mut self_rec = rec.clone();
+        self_rec.device_pubkey = host_a;
+        assert!(
+            resolve_stream_dial_peer_from_discovery(&state, &self_rec, "tickets").is_err(),
+            "self-hosted stream must be excluded from discovery resolution"
+        );
+
+        // 2 competing hosts advertise `tickets` -> fail closed listing BOTH hosts!
+        rec.host_shares_pins.insert(host_b, (state.gmk_epoch(), 1));
+        rec.cached_host_shares.insert(
+            host_b,
+            vec![HostShareEntry {
+                slug: "tickets".to_owned(),
+                kind: HostShareKind::Stream,
+                display_name: None,
+                game_proto: None,
+                default_port: None,
+                stream_http_identity: false,
+                stream_allow_relay: false,
+            }],
+        );
+        let err2 = resolve_stream_dial_peer_from_discovery(&state, &rec, "tickets")
+            .expect_err("ambiguous >= 2 matches must fail closed");
+        let msg2 = err2.to_string();
+        assert!(
+            msg2.contains("@alice/srv-a")
+                && msg2.contains(&host_a.to_hex()[..12])
+                && msg2.contains("@bob/srv-b")
+                && msg2.contains(&host_b.to_hex()[..12])
+                && msg2.contains("pass --peer"),
+            "ambiguity error must list both hosts and require --peer: {msg2}"
         );
     }
 }

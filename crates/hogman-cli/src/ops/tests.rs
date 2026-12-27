@@ -2466,6 +2466,8 @@ impl ShareAssignE2eFixture {
                     display_name: Some(slug.to_owned()),
                     game_proto: None,
                     default_port: None,
+                    stream_http_identity: false,
+                    stream_allow_relay: false,
                 }],
             },
         )

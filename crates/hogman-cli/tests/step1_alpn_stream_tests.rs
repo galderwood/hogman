@@ -3672,3 +3672,285 @@ async fn pr2_persistent_dial_http_pre_503_csrf_bind_error_isolation_and_cross_pe
     cancel_be.cancel();
     registry.shutdown().await;
 }
+
+/// Live PR 3 E2E test covering:
+/// - Persistent `hogman listen --persist` on a stream-only host (ZERO `CertGrant`, ZERO `shares.json`)
+///   automatically publishing `HostShareKind::Stream = 4` into `SignedHostShares` with display-only
+///   `stream_http_identity` and `stream_allow_relay` hints (`RT-3` v3).
+/// - `hogman share list --json` & plain text exposing `stream_services[]` / `[STR]` (NO `https://`!)
+///   while keeping `shares[]` strictly `Web | Folder | Game` (`RT-4`).
+/// - `hogman status --json` keeping `share_count == 0` while reporting `stream_service_count == 1`.
+/// - Fail-closed optional `--peer` on `hogman dial --persist <service>`:
+///   - 0 matches -> fails closed
+///   - 1 unique remote match -> resolves & pins exact 64-hex `peer_id` into `dials.json`, and
+///     NEVER auto-enables `--http` or `--allow-relay` even when both hints are `true` (`RT-9`)!
+///   - 2 competing remote hosts -> fails closed on ambiguity listing BOTH hosts, and explicit
+///     `--peer` succeeds!
+#[tokio::test]
+async fn pr3_stream_discovery_auto_publish_fail_closed_dial_without_peer_and_display_only_hints_e2e()
+{
+    use hogman_cli::daemon::{LocalDialsFile, default_dials_file_path};
+
+    let registry = MockRegistry::start().await;
+    let reg_url = registry.url_str();
+    let work = TempDirGuard::new("pr3-discovery-e2e");
+    let owner_dir = work.path().join("owner");
+    let host_a_dir = work.path().join("host-a");
+    let host_b_dir = work.path().join("host-b");
+    let bob_dir = work.path().join("bob");
+
+    let init = run_hogman_json(
+        &owner_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "init",
+            "--pen",
+            "disclab",
+            "--apex",
+            TEST_APEX,
+            "--handle",
+            "owner",
+            "--device-name",
+            "ctrl",
+            "--registry",
+            &reg_url,
+            "--no-service",
+            "--no-browser-setup",
+        ],
+    )
+    .await;
+    let gid = GroupId::from_hex(init["group_id"].as_str().unwrap()).unwrap();
+
+    // Enroll Host A and Host B with `is_host = true` and `auto_grant = false` (ZERO CertGrants!),
+    // plus Bob as a normal personal device (`is_host = false`).
+    let (host_a_pk, _) = common::enroll_direct_for_e2e(
+        &owner_dir, &host_a_dir, "disclab", &reg_url, "alice", "srv-a", true, false,
+    )
+    .await;
+    let (host_b_pk, _) = common::enroll_direct_for_e2e(
+        &owner_dir, &host_b_dir, "disclab", &reg_url, "dave", "srv-b", true, false,
+    )
+    .await;
+    let (bob_pk, _) = common::enroll_direct_for_e2e(
+        &owner_dir, &bob_dir, "disclab", &reg_url, "bob", "worker", false, false,
+    )
+    .await;
+
+    for d in [&owner_dir, &host_a_dir, &host_b_dir, &bob_dir] {
+        let _ = run_hogman_json(
+            d,
+            &["--allow-insecure-http", "--json", "sync", "--pen", "disclab"],
+        )
+        .await;
+    }
+
+    let (be_addr, _be_hits, cancel_be) = spawn_banner_echo_tcp_backend(b"").await;
+
+    // 1. 0 matches: Bob omitting `--peer` fails closed cleanly.
+    let dial_port_0 = pick_free_persistent_tcp_port();
+    let (ok0, _, err0) = run_hogman(
+        &bob_dir,
+        &[
+            "--allow-insecure-http",
+            "dial",
+            "--persist",
+            "--pen",
+            "disclab",
+            "tickets",
+            "--bind",
+            &dial_port_0.to_string(),
+        ],
+    )
+    .await;
+    assert!(
+        !ok0 && err0.contains("no active host advertises stream 'tickets'") && err0.contains("--peer"),
+        "0-match dial without --peer must fail closed: {err0}"
+    );
+
+    // 2. Host A persists `tickets` with BOTH `--http-identity` and `--allow-relay` hints true
+    //    (and ZERO CertGrant / ZERO shares.json!).
+    let pub_a = run_hogman_json(
+        &host_a_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "listen",
+            "--persist",
+            "--pen",
+            "disclab",
+            "tickets",
+            &be_addr.to_string(),
+            "--allow-peer",
+            &bob_pk.to_hex(),
+            "--http-identity",
+            "--allow-loopback-identity-headers",
+            "--allow-relay",
+        ],
+    )
+    .await;
+    assert_eq!(pub_a["registry_synced"], true);
+    assert_eq!(pub_a["shares_seq"], 1);
+    assert_eq!(pub_a["http_identity"], true);
+    assert_eq!(pub_a["allow_relay"], true);
+
+    // Sync Bob -> verify `hogman share list --json`, plain `hogman share list`, and `hogman status --json`.
+    let _ = run_hogman_json(
+        &bob_dir,
+        &["--allow-insecure-http", "--json", "sync", "--pen", "disclab"],
+    )
+    .await;
+
+    let share_list_json = run_hogman_json(
+        &bob_dir,
+        &["--json", "share", "list", "--pen", "disclab"],
+    )
+    .await;
+    assert_eq!(
+        share_list_json["shares"].as_array().unwrap().len(),
+        0,
+        "RT-4: shares[] must remain strictly Web|Folder|Game"
+    );
+    let stream_svcs = share_list_json["stream_services"].as_array().unwrap();
+    assert_eq!(stream_svcs.len(), 1);
+    assert_eq!(stream_svcs[0]["slug"], "tickets");
+    assert_eq!(stream_svcs[0]["host_peer_id"], host_a_pk.to_hex());
+    assert_eq!(stream_svcs[0]["host_handle"], "alice");
+    assert_eq!(stream_svcs[0]["host_device_name"], "srv-a");
+    assert_eq!(stream_svcs[0]["http_identity"], true);
+    assert_eq!(stream_svcs[0]["allow_relay"], true);
+    assert_eq!(stream_svcs[0]["local_owned"], false);
+
+    let (plain_ok, plain_out, plain_err) =
+        run_hogman(&bob_dir, &["share", "list", "--pen", "disclab"]).await;
+    assert!(plain_ok, "share list plain failed: {plain_err}");
+    assert!(plain_out.contains("[STR] tickets"), "plain=\n{plain_out}");
+    assert!(
+        !plain_out.contains("https://tickets"),
+        "stream service must NEVER emit https:// URL:\n{plain_out}"
+    );
+
+    let status_json =
+        run_hogman_json(&bob_dir, &["--json", "status", "--pen", "disclab"]).await;
+    assert_eq!(status_json["pens"][0]["stream_service_count"], 1);
+    let alice_dev = status_json["pens"][0]["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["handle"] == "alice")
+        .unwrap()["devices"][0]
+        .clone();
+    assert_eq!(alice_dev["share_count"], 0);
+    assert_eq!(alice_dev["stream_service_count"], 1);
+
+    // 3. 1 unique remote match: Bob omits `--peer` AND omits `--http` / `--allow-relay`!
+    //    MUST resolve & pin Host A's exact 64-hex peer_id into `dials.json`, and MUST keep
+    //    `http_mode: false` and `allow_relay: false` (`RT-9` display-only hints!).
+    let dial_port_1 = pick_free_persistent_tcp_port();
+    let dial_ok = run_hogman_json(
+        &bob_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "dial",
+            "--persist",
+            "--pen",
+            "disclab",
+            "tickets",
+            "--bind",
+            &dial_port_1.to_string(),
+        ],
+    )
+    .await;
+    assert_eq!(dial_ok["peer_id"], host_a_pk.to_hex());
+    assert_eq!(dial_ok["http_mode"], false);
+    assert_eq!(dial_ok["allow_relay"], false);
+
+    let dials_file =
+        LocalDialsFile::load_from_file(&default_dials_file_path(&bob_dir, &gid)).unwrap();
+    assert_eq!(dials_file.dials.len(), 1);
+    assert_eq!(dials_file.dials[0].peer_id, host_a_pk.to_hex());
+    assert!(
+        !dials_file.dials[0].http_mode,
+        "RT-9: MUST NEVER auto-enable --http from stream_http_identity hint"
+    );
+    assert!(
+        !dials_file.dials[0].allow_relay,
+        "RT-9: MUST NEVER auto-enable --allow-relay from stream_allow_relay hint"
+    );
+
+    // 4. Host B ALSO advertises `tickets` -> Bob syncs -> omitting `--peer` fails closed on
+    //    ambiguity listing BOTH hosts, while passing explicit `--peer` succeeds!
+    let _ = run_hogman_json(
+        &host_b_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "listen",
+            "--persist",
+            "--pen",
+            "disclab",
+            "tickets",
+            &be_addr.to_string(),
+            "--allow-peer",
+            &bob_pk.to_hex(),
+        ],
+    )
+    .await;
+    let _ = run_hogman_json(
+        &bob_dir,
+        &["--allow-insecure-http", "--json", "sync", "--pen", "disclab"],
+    )
+    .await;
+
+    let dial_port_2 = pick_free_persistent_tcp_port();
+    let (ambig_ok, _, ambig_err) = run_hogman(
+        &bob_dir,
+        &[
+            "--allow-insecure-http",
+            "dial",
+            "--persist",
+            "--pen",
+            "disclab",
+            "tickets",
+            "--bind",
+            &dial_port_2.to_string(),
+            "--name",
+            "tickets-b",
+        ],
+    )
+    .await;
+    assert!(
+        !ambig_ok
+            && ambig_err.contains("@alice/srv-a")
+            && ambig_err.contains(&host_a_pk.to_hex()[..12])
+            && ambig_err.contains("@dave/srv-b")
+            && ambig_err.contains(&host_b_pk.to_hex()[..12])
+            && ambig_err.contains("--peer"),
+        "2-host ambiguity must fail closed listing both hosts: {ambig_err}"
+    );
+
+    let disambig = run_hogman_json(
+        &bob_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "dial",
+            "--persist",
+            "--pen",
+            "disclab",
+            "tickets",
+            "--peer",
+            "@dave/srv-b",
+            "--bind",
+            &dial_port_2.to_string(),
+            "--name",
+            "tickets-b",
+        ],
+    )
+    .await;
+    assert_eq!(disambig["peer_id"], host_b_pk.to_hex());
+
+    cancel_be.cancel();
+    registry.shutdown().await;
+}

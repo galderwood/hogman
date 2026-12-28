@@ -37,6 +37,8 @@ pub struct StatusReport {
     pub daemon_socket_ready: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_socket_error: Option<String>,
+    pub api_socket_ready: bool,
+    pub dial_socket_ready: bool,
     pub pens: Vec<PenStatusView>,
 }
 
@@ -547,6 +549,19 @@ pub fn build_status_report(
     let (daemon_socket_ready, raw_socket_error) =
         crate::native_host::check_daemon_socket_status(socket_path);
     let daemon_socket_error = raw_socket_error.map(|e| sanitize_cli_display(&e));
+    #[cfg(unix)]
+    let (api_socket_ready, dial_socket_ready) = (
+        crate::native_host::check_daemon_socket_status(&crate::daemon::default_api_socket_path(
+            state_dir,
+        ))
+        .0,
+        crate::native_host::check_daemon_socket_status(
+            &crate::daemon::default_api_dial_socket_path(state_dir),
+        )
+        .0,
+    );
+    #[cfg(not(unix))]
+    let (api_socket_ready, dial_socket_ready) = (false, false);
     #[cfg(feature = "dev-client")]
     let client_channel = Some("dev-client".to_owned());
     #[cfg(not(feature = "dev-client"))]
@@ -558,6 +573,8 @@ pub fn build_status_report(
         state_dir: sanitize_cli_display(&state_dir.display().to_string()),
         daemon_socket_ready,
         daemon_socket_error,
+        api_socket_ready,
+        dial_socket_ready,
         pens,
     })
 }
@@ -878,6 +895,8 @@ mod tests {
         assert!(report.pens.is_empty());
         assert_eq!(report.default_pen, None);
         assert!(!report.daemon_socket_ready);
+        assert!(!report.api_socket_ready);
+        assert!(!report.dial_socket_ready);
         assert!(
             !missing_dir.exists(),
             "hogman status MUST NOT create missing state_dir"
@@ -1485,5 +1504,61 @@ mod tests {
         );
         let plain = render_status_plain(&report);
         assert!(plain.contains("! Warning:"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn status_reports_api_and_dial_socket_readiness_strictly_readonly() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::net::UnixListener;
+
+        let work = TempDirGuard::new("ad");
+        let state_dir = work.path().to_path_buf();
+        let api_dir = crate::daemon::default_api_socket_dir(&state_dir);
+        std::fs::create_dir_all(&api_dir).unwrap();
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&api_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let api_sock = crate::daemon::default_api_socket_path(&state_dir);
+        let dial_sock = crate::daemon::default_api_dial_socket_path(&state_dir);
+
+        let r0 = build_status_report(
+            &state_dir,
+            &HogmanConfig::default(),
+            &state_dir.join("daemon.sock"),
+            None,
+        )
+        .unwrap();
+        assert!(!r0.api_socket_ready);
+        assert!(!r0.dial_socket_ready);
+
+        let _l_api = UnixListener::bind(&api_sock).unwrap();
+        std::fs::set_permissions(&api_sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let _l_dial = UnixListener::bind(&dial_sock).unwrap();
+        std::fs::set_permissions(&dial_sock, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let r1 = build_status_report(
+            &state_dir,
+            &HogmanConfig::default(),
+            &state_dir.join("daemon.sock"),
+            None,
+        )
+        .unwrap();
+        assert!(r1.api_socket_ready);
+        assert!(
+            !r1.dial_socket_ready,
+            "0644 dial.sock MUST fail closed as not ready"
+        );
+
+        std::fs::set_permissions(&dial_sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let r2 = build_status_report(
+            &state_dir,
+            &HogmanConfig::default(),
+            &state_dir.join("daemon.sock"),
+            None,
+        )
+        .unwrap();
+        assert!(r2.api_socket_ready);
+        assert!(r2.dial_socket_ready);
     }
 }

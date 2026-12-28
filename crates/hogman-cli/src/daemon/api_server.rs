@@ -72,8 +72,10 @@ use crate::state::{
     list_sealed_secrets_in_dir, validate_agent_result_app, validate_agent_result_content_type,
 };
 
+#[cfg(unix)]
+use super::api_dial::unlink_owned_socket;
 use super::api_pobox::{ApiPoboxSender, ApiProxyPortLookup};
-use super::developer_api_config::DeveloperApiConfig;
+use super::developer_api_config::{DeveloperApiConfig, PenAllowMatch};
 use super::events::{DAEMON_EVENT_BUS_CAPACITY, DaemonEventBus, format_directory_etag};
 
 /// Subdirectory inside `<state_dir>` isolating `api.sock` for `:ro` container bind-mounts.
@@ -237,6 +239,7 @@ pub(crate) struct ApiServerState {
     pub(crate) store_lock: Arc<Mutex<()>>,
     pub(crate) authority_cache: Arc<ValidatedAuthorityCache>,
     pub(crate) config: DeveloperApiConfig,
+    pub(crate) dial_socket_available: bool,
     pub(crate) event_bus: DaemonEventBus,
     pub(crate) pobox_sender: Arc<dyn ApiPoboxSender>,
     pub(crate) proxy_ports: Arc<dyn ApiProxyPortLookup>,
@@ -256,6 +259,7 @@ impl ApiServerState {
         store_lock: Arc<Mutex<()>>,
         authority_cache: Arc<ValidatedAuthorityCache>,
         config: DeveloperApiConfig,
+        dial_socket_available: bool,
         event_bus: DaemonEventBus,
         pobox_sender: Arc<dyn ApiPoboxSender>,
         proxy_ports: Arc<dyn ApiProxyPortLookup>,
@@ -267,6 +271,7 @@ impl ApiServerState {
             store_lock,
             authority_cache,
             config,
+            dial_socket_available,
             event_bus,
             pobox_sender,
             proxy_ports,
@@ -563,16 +568,38 @@ async fn authorize_active_pen(
         let store = ClientStore::open_readonly(state_dir)
             .map_err(|err| ApiError::internal(format!("failed opening local state: {err}")))?;
 
+        let all_pens = store.list_pens();
+        let mut active_slug_counts: HashMap<&str, usize> = HashMap::new();
+        for p in &all_pens {
+            if matches!(p.status, PenLifecycleStatus::Active) {
+                *active_slug_counts.entry(p.pen_slug.as_str()).or_insert(0) += 1;
+            }
+        }
+
         let rec = if let Some(gid) = parsed_gid {
             match store.get_pen(&gid) {
-                Some(r) => {
-                    if !cfg.is_pen_allowed(&r.group_id, &r.pen_slug) {
+                Some(r) => match cfg.pen_allow_match(&r.group_id, &r.pen_slug) {
+                    PenAllowMatch::Denied => {
                         return Err(ApiError::forbidden(
                             "pen is not permitted by developer_api.json allowed_pens",
                         ));
                     }
-                    r.clone()
-                }
+                    PenAllowMatch::SlugOnly
+                        if active_slug_counts
+                            .get(r.pen_slug.as_str())
+                            .copied()
+                            .unwrap_or(0)
+                            > 1 =>
+                    {
+                        // Sec P1-2: fail closed when >1 active pen shares a slug-only allowlist
+                        // entry, even when addressed by 64-hex group_id.
+                        return Err(ApiError::conflict(format!(
+                            "multiple active pens share slug '{}'; pin the 64-hex group_id in developer_api.json allowed_pens",
+                            r.pen_slug
+                        )));
+                    }
+                    PenAllowMatch::Explicit | PenAllowMatch::SlugOnly => r.clone(),
+                },
                 None => {
                     if !cfg.is_pen_allowed(&gid, "") {
                         return Err(ApiError::forbidden(
@@ -585,8 +612,7 @@ async fn authorize_active_pen(
         } else {
             // NEVER use non-deterministic `find_by_slug`: collect ALL matching pens and
             // fail closed with `409 Conflict` if multiple active pens share a slug.
-            let all_matching: Vec<&PenClientRecord> = store
-                .list_pens()
+            let all_matching: Vec<&PenClientRecord> = all_pens
                 .into_iter()
                 .filter(|r| r.pen_slug == raw_pen_owned)
                 .collect();
@@ -672,13 +698,31 @@ async fn load_allowed_active_pens(state: &ApiServerState) -> Result<Vec<Authoriz
     tokio::task::spawn_blocking(move || -> Result<Vec<AuthorizedPen>, ApiError> {
         let store = ClientStore::open_readonly(state_dir)
             .map_err(|err| ApiError::internal(format!("failed opening local state: {err}")))?;
+        let all_pens = store.list_pens();
+        let mut active_slug_counts: HashMap<&str, usize> = HashMap::new();
+        for rec in &all_pens {
+            if matches!(rec.status, PenLifecycleStatus::Active) {
+                *active_slug_counts.entry(rec.pen_slug.as_str()).or_insert(0) += 1;
+            }
+        }
         let mut out = Vec::new();
-        for rec in store.list_pens() {
+        for rec in all_pens {
             if !matches!(rec.status, PenLifecycleStatus::Active) || rec.head_seq == 0 {
                 continue;
             }
-            if !cfg.is_pen_allowed(&rec.group_id, &rec.pen_slug) {
-                continue;
+            match cfg.pen_allow_match(&rec.group_id, &rec.pen_slug) {
+                PenAllowMatch::Denied => continue,
+                PenAllowMatch::SlugOnly
+                    if active_slug_counts
+                        .get(rec.pen_slug.as_str())
+                        .copied()
+                        .unwrap_or(0)
+                        > 1 =>
+                {
+                    // Sec P1-2: omit colliding slug-only pens from GET /v1/pens and /v1/status.
+                    continue;
+                }
+                PenAllowMatch::Explicit | PenAllowMatch::SlugOnly => {}
             }
             let Ok(Some(authority)) = authority_cache.get_or_load_readonly(&store, rec) else {
                 continue;
@@ -788,6 +832,7 @@ async fn handle_get_status(state: &ApiServerState) -> Result<Response<ApiBody>, 
         &serde_json::json!({
             "version": crate::CRATE_VERSION,
             "healthy": true,
+            "dial_socket_available": state.dial_socket_available,
             "allowed_active_pens": pens.len(),
             "pens": pen_summaries,
         }),
@@ -1021,6 +1066,7 @@ async fn handle_get_events(
     let mut bus_rx = state.event_bus.subscribe();
     let (tx, rx) = mpsc::channel::<Bytes>(DAEMON_EVENT_BUS_CAPACITY);
     let cfg = state.config.clone();
+    let proxy_ports = Arc::clone(&state.proxy_ports);
     let cancel = state.cancel.clone();
 
     tokio::spawn(async move {
@@ -1038,8 +1084,19 @@ async fn handle_get_events(
                             let Ok(ev_gid) = GroupId::from_hex(ev.group_id()) else {
                                 continue;
                             };
-                            if !cfg.is_pen_allowed(&ev_gid, ev.pen()) {
-                                continue;
+                            match cfg.pen_allow_match(&ev_gid, ev.pen()) {
+                                PenAllowMatch::Denied => continue,
+                                PenAllowMatch::SlugOnly => {
+                                    if filter_gid_hex.is_none()
+                                        && proxy_ports
+                                            .colliding_pen_slugs()
+                                            .await
+                                            .contains(ev.pen())
+                                    {
+                                        continue;
+                                    }
+                                }
+                                PenAllowMatch::Explicit => {}
                             }
                             if let Some(ref want_gid) = filter_gid_hex
                                 && ev.group_id() != want_gid.as_str()
@@ -1601,11 +1658,7 @@ async fn handle_api_request(
 
 #[cfg(unix)]
 fn unlink_if_socket(path: &Path) {
-    use std::os::unix::fs::FileTypeExt;
-
-    if std::fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_socket()) {
-        let _ = std::fs::remove_file(path);
-    }
+    unlink_owned_socket(path);
 }
 
 /// Pre-bound `0600` Unix listener for `<state_dir>/api/api.sock` inside a verified `0700`
@@ -2021,7 +2074,10 @@ mod tests {
             DeveloperApiConfig {
                 enabled: true,
                 allowed_pens: vec!["rllab".to_owned()],
+                allowed_dial_services: Vec::new(),
+                allow_dial_relay: false,
             },
+            false,
             DaemonEventBus::new(),
             Arc::clone(&sender) as Arc<dyn ApiPoboxSender>,
             Arc::new(EmptyProxyPorts),
@@ -2118,25 +2174,22 @@ mod tests {
 
     #[test]
     fn compile_time_sk_owner_isolation_5608_source_audit() {
-        // Verify `daemon/api_server.rs` production code NEVER imports or references KeychainStore,
-        // LocalFileKeychain, KeychainSlot, owner_key, or recovery keys (`#5608`).
-        let api_server_src = include_str!("api_server.rs");
-        let prod_end = api_server_src
-            .find("#[cfg(test)]\nmod tests")
-            .expect("api_server.rs must contain #[cfg(test)] mod tests");
-        let prod_server = &api_server_src[..prod_end];
-        let prod_server_code: String = prod_server
-            .lines()
-            .filter(|l| {
-                let t = l.trim();
-                !t.starts_with("//")
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        for forbidden in [
+        let strip_tests_and_comments = |src: &str| -> String {
+            let prod = src
+                .find("#[cfg(test)]\nmod tests")
+                .map_or(src, |idx| &src[..idx]);
+            prod.lines()
+                .filter(|l| !l.trim().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let strict_forbidden = [
             "KeychainStore",
             "LocalFileKeychain",
             "KeychainSlot",
+            "ClientStore::open(",
+            "sync_pen_lock_free",
             "owner_key",
             "load_owner_secret_key",
             "sk_owner",
@@ -2144,20 +2197,19 @@ mod tests {
             "kick_device",
             "approve_",
             "open_pobox_door",
-        ] {
+        ];
+
+        // 1. `daemon/api_server.rs`
+        let prod_server_code = strip_tests_and_comments(include_str!("api_server.rs"));
+        for forbidden in strict_forbidden {
             assert!(
                 !prod_server_code.contains(forbidden),
                 "api_server.rs production code MUST NOT reference `{forbidden}` (`#5608`)"
             );
         }
 
-        // Verify `daemon/api_pobox.rs` narrow adapter NEVER accesses owner or recovery keys.
-        let api_pobox_src = include_str!("api_pobox.rs");
-        let prod_pobox_code: String = api_pobox_src
-            .lines()
-            .filter(|l| !l.trim().starts_with("//"))
-            .collect::<Vec<_>>()
-            .join("\n");
+        // 2. `daemon/api_pobox.rs` narrow adapter (permitted device/GMK access only; zero Owner/recovery ops)
+        let prod_pobox_code = strip_tests_and_comments(include_str!("api_pobox.rs"));
         for forbidden in [
             "owner_key",
             "pending_owner_key",
@@ -2166,10 +2218,39 @@ mod tests {
             "sk_owner",
             "sk_recovery",
             "recovery",
+            "sync_pen_lock_free",
+            "kick_device",
+            "approve_",
+            "open_pobox_door",
         ] {
             assert!(
                 !prod_pobox_code.contains(forbidden),
                 "api_pobox.rs production code MUST NOT reference `{forbidden}` (`#5608`)"
+            );
+        }
+
+        // 3. `daemon/api_dial.rs` (100% free of DaemonInner, ClientStore, store_lock, keychain, Owner ops)
+        let prod_dial_code = strip_tests_and_comments(include_str!("api_dial.rs"));
+        for forbidden in strict_forbidden
+            .into_iter()
+            .chain(["DaemonInner", "ClientStore", "store_lock"])
+        {
+            assert!(
+                !prod_dial_code.contains(forbidden),
+                "api_dial.rs production code MUST NOT reference `{forbidden}` (`#5608`)"
+            );
+        }
+
+        // 4. `daemon/api_dial_adapter.rs` (narrow Weak<DaemonInner> adapter: zero ClientStore, store_lock, keychain, Owner ops)
+        let prod_dial_adapter_code =
+            strip_tests_and_comments(include_str!("api_dial_adapter.rs"));
+        for forbidden in strict_forbidden
+            .into_iter()
+            .chain(["ClientStore", "store_lock"])
+        {
+            assert!(
+                !prod_dial_adapter_code.contains(forbidden),
+                "api_dial_adapter.rs production code MUST NOT reference `{forbidden}` (`#5608`)"
             );
         }
     }

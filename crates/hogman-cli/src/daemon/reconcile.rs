@@ -29,6 +29,7 @@ use crate::state::{
     PenLifecycleStatus, validate_control_plane_url,
 };
 
+use super::api_dial_adapter::ApiDialPool;
 use super::autorenew::run_autorenew_pass_for_pen;
 use super::dials::DialSupervisor;
 use super::events::{PenEventSnapshot, diff_pen_event_snapshots, pen_revoked_event};
@@ -126,6 +127,7 @@ impl Drop for UncommittedPenStartupGuard {
     fn drop(&mut self) {
         if let Some(mut running) = self.running.take() {
             running.cancel.cancel();
+            running.api_dial_pool.shutdown_all();
             if let Some(sse) = running.sse_task.take() {
                 sse.abort();
             }
@@ -815,6 +817,16 @@ impl DaemonInner {
             self.event_bus.clone(),
             self.config.allow_insecure_http,
         );
+        let api_dial_pool = ApiDialPool::new(
+            rec.group_id,
+            rec.pen_slug.clone(),
+            rec.device_pubkey,
+            Arc::clone(&endpoint),
+            Arc::clone(&routes),
+            routes_version.clone(),
+            pen_cancel.clone(),
+            self.config.allow_insecure_http,
+        );
         let registered_endpoint_ports = std::mem::take(&mut startup_guard.endpoint_ports);
         let registered_proxy_port = std::mem::replace(&mut startup_guard.proxy_port, 0);
         startup_guard.running = Some(RunningPen {
@@ -830,6 +842,7 @@ impl DaemonInner {
             self_dial_slot,
             stream_registry: StreamHostRegistry::new(),
             dial_supervisor,
+            api_dial_pool,
             ephemeral_dials: Arc::new(DashMap::new()),
             next_ephemeral_dial_id: AtomicU64::new(1),
             embedded_host: None,
@@ -1325,6 +1338,7 @@ impl DaemonInner {
         from_sync_task: bool,
     ) -> (Arc<ManagedPenEndpoint>, Vec<u16>) {
         running.cancel.cancel();
+        running.api_dial_pool.shutdown_all();
         // Shut down persistent dials BEFORE clearing `running.routes` so every dial emits
         // terminal `DialStateChanged { state: "stopped", reason: Some("pen_revoked") }`
         // cleanly and releases DialGuard UDS paths & TCP ports (`RT-1`, `RT-5`).

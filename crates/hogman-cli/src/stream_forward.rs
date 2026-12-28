@@ -45,8 +45,9 @@ use hogman_hostd::ssrf::unmap_ip;
 use hogman_net::endpoint::ManagedPenEndpoint;
 use hogman_net::game::{DirectLossReason, is_direct_selected};
 use hogman_net::stream::{
-    MAX_STREAM_PREAMBLE_BYTES, STREAM_DIRECT_BARRIER_TIMEOUT, StreamBindPreamble,
-    connect_stream_direct, connect_stream_relayed, exchange_stream_bind,
+    MAX_STREAM_PREAMBLE_BYTES, STREAM_DIRECT_BARRIER_TIMEOUT, STREAM_RELAYED_CONNECT_TIMEOUT,
+    StreamBindPreamble, connect_stream_direct, connect_stream_relayed_with_timeout,
+    exchange_stream_bind,
 };
 use hogman_net::transport::PeerEndpointAddr;
 
@@ -107,6 +108,29 @@ pub(crate) const HTTP_403_FORBIDDEN_RESPONSE: &[u8] =
 pub(crate) const HTTP_503_SERVICE_UNAVAILABLE_RESPONSE: &[u8] =
     b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
 
+/// Typed error returned by [`StreamClientConnection::connect_typed_with_timeout`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamConnectError {
+    /// Direct P2P path was required (`allow_relay == false`) and could not be established.
+    DirectRequired(String),
+    /// Connect or QUIC handshake timed out before completing.
+    Timeout(String),
+    /// Underlying QUIC, address, or transport failure.
+    Transport(String),
+}
+
+impl fmt::Display for StreamConnectError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DirectRequired(msg) | Self::Timeout(msg) | Self::Transport(msg) => {
+                f.write_str(msg)
+            }
+        }
+    }
+}
+
+impl std::error::Error for StreamConnectError {}
+
 /// Typed error returned by [`StreamClientConnection::open_bound_stream_typed`] so
 /// persistent `DialSupervisor` can distinguish uniform remote `StreamBindAck::Denied`
 /// (`RT-2`: keep cached QUIC conn, record `"stream_denied"`) from QUIC transport errors
@@ -164,11 +188,41 @@ impl StreamClientConnection {
         peer_addr: &PeerEndpointAddr,
         allow_relay: bool,
     ) -> anyhow::Result<Self> {
-        let iroh_addr = peer_addr.to_iroh_addr()?;
+        let timeout = if allow_relay {
+            STREAM_RELAYED_CONNECT_TIMEOUT
+        } else {
+            STREAM_DIRECT_BARRIER_TIMEOUT
+        };
+        Self::connect_typed_with_timeout(endpoint, peer_addr, allow_relay, timeout)
+            .await
+            .map_err(anyhow::Error::new)
+    }
+
+    /// Opens a dedicated `ALPN_STREAM` QUIC connection bounded by `timeout`, returning a typed
+    /// [`StreamConnectError`] distinguishing direct-only path failures, timeouts, and transport
+    /// errors.
+    pub async fn connect_typed_with_timeout(
+        endpoint: &ManagedPenEndpoint,
+        peer_addr: &PeerEndpointAddr,
+        allow_relay: bool,
+        timeout: Duration,
+    ) -> Result<Self, StreamConnectError> {
+        let iroh_addr = peer_addr
+            .to_iroh_addr()
+            .map_err(|err| StreamConnectError::Transport(err.to_string()))?;
         let direct_loss_cancel = CancellationToken::new();
 
         if allow_relay {
-            let conn = connect_stream_relayed(endpoint.endpoint(), iroh_addr).await?;
+            let conn = connect_stream_relayed_with_timeout(endpoint.endpoint(), iroh_addr, timeout)
+                .await
+                .map_err(|err| {
+                    let msg = err.to_string();
+                    if msg.contains("timed out") {
+                        StreamConnectError::Timeout(msg)
+                    } else {
+                        StreamConnectError::Transport(msg)
+                    }
+                })?;
             let relayed = !is_direct_selected(&conn);
             return Ok(Self {
                 conn,
@@ -178,18 +232,15 @@ impl StreamClientConnection {
             });
         }
 
-        let (conn, direct_guard) = connect_stream_direct(
-            endpoint.endpoint(),
-            iroh_addr,
-            STREAM_DIRECT_BARRIER_TIMEOUT,
-        )
-        .await
-        .map_err(|err| match err {
-            hogman_net::NetError::DirectPathRequired => anyhow::anyhow!(
-                "direct-only path barrier timed out (zero stream bytes relayed; ensure remote peer is online and listening)"
-            ),
-            other => anyhow::Error::from(other),
-        })?;
+        let (conn, direct_guard) = connect_stream_direct(endpoint.endpoint(), iroh_addr, timeout)
+            .await
+            .map_err(|err| match err {
+                hogman_net::NetError::DirectPathRequired => StreamConnectError::DirectRequired(
+                    "direct-only path barrier timed out (zero stream bytes relayed; ensure remote peer is online and listening)"
+                        .to_owned(),
+                ),
+                other => StreamConnectError::Transport(other.to_string()),
+            })?;
         let (loss_rx, watch_abort) = direct_guard.into_parts();
         let loss_cancel = direct_loss_cancel.clone();
         let watch_task = tokio::spawn(async move {
@@ -201,7 +252,10 @@ impl StreamClientConnection {
         if direct_loss_cancel.is_cancelled() || !is_direct_selected(&conn) {
             watch_task.abort();
             conn.close(VarInt::from_u32(STREAM_ABORT_CODE), b"direct path lost");
-            bail!("direct P2P path required for ALPN_STREAM (pass --allow-relay to permit relay)");
+            return Err(StreamConnectError::DirectRequired(
+                "direct P2P path required for ALPN_STREAM (pass --allow-relay to permit relay)"
+                    .to_owned(),
+            ));
         }
 
         Ok(Self {

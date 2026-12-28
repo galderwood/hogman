@@ -3351,6 +3351,8 @@ fn status_render_aligns_rows_dims_metadata_formats_delete_time_and_wraps_notices
         state_dir: "/tmp/hogman-test".to_owned(),
         daemon_socket_ready: true,
         daemon_socket_error: None,
+        api_socket_ready: false,
+        dial_socket_ready: false,
         pens: vec![PenStatusView {
             pen_slug: "myfarm".to_owned(),
             pen_apex: "p.hogpen.network".to_owned(),
@@ -3570,6 +3572,8 @@ fn status_and_share_list_surface_orphaned_share_slugs_with_assign_hint() {
         state_dir: "/tmp/hogman-test".to_owned(),
         daemon_socket_ready: true,
         daemon_socket_error: None,
+        api_socket_ready: false,
+        dial_socket_ready: false,
         pens: vec![PenStatusView {
             pen_slug: "myfarm".to_owned(),
             pen_apex: "p.hogpen.network".to_owned(),
@@ -4052,6 +4056,8 @@ fn status_plain_displays_sanitized_owner_handle_without_leaking_peer_ids() {
         state_dir: "/tmp/hogman-test".to_owned(),
         daemon_socket_ready: true,
         daemon_socket_error: None,
+        api_socket_ready: false,
+        dial_socket_ready: false,
         pens: vec![
             PenStatusView {
                 pen_slug: "dev-lab".to_owned(),

@@ -11,7 +11,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -62,9 +62,15 @@ pub(crate) trait ApiPoboxSender: Send + Sync {
     ) -> ApiBoxFuture<'a, anyhow::Result<SendShoutOutcome>>;
 }
 
-/// Narrow read-only proxy-port lookup interface given to `ApiServerState`.
+/// Narrow read-only proxy-port and active-slug lookup interface given to `ApiServerState`.
 pub(crate) trait ApiProxyPortLookup: Send + Sync {
     fn active_proxy_ports(&self) -> ApiBoxFuture<'_, HashMap<GroupId, u16>>;
+
+    /// Returns the set of `pen_slug`s currently shared by more than one active pen so
+    /// unfiltered `/v1/events` can fail closed on slug-only allowlist collisions (`Sec P1-2`).
+    fn colliding_pen_slugs(&self) -> ApiBoxFuture<'_, HashSet<String>> {
+        Box::pin(async { HashSet::new() })
+    }
 }
 
 /// Live [`ApiProxyPortLookup`] backed by a weak reference to [`DaemonInner`].
@@ -85,6 +91,15 @@ impl ApiProxyPortLookup for DaemonApiProxyPorts {
                 return HashMap::new();
             };
             inner.active_ports_map().await
+        })
+    }
+
+    fn colliding_pen_slugs(&self) -> ApiBoxFuture<'_, HashSet<String>> {
+        Box::pin(async move {
+            let Some(inner) = self.inner.upgrade() else {
+                return HashSet::new();
+            };
+            inner.colliding_active_pen_slugs().await
         })
     }
 }

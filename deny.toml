@@ -6,6 +6,9 @@ all-features = false
 no-default-features = false
 
 [advisories]
+# Note (#5927): workspace `[patch.crates-io]` for `netwatch 0.20.3` (`crates/patches/netwatch`)
+# removes `netwatch` from `cargo deny` advisory scanning; check RustSec advisories for
+# `netwatch` manually on each release until the local patch is removed.
 version = 2
 yanked = "deny"
 ignore = [

@@ -76,7 +76,7 @@ hogman listen --persist [--pen <slug>] <service> <target> \
 hogman listen --remove <service> [--pen <slug>]
 ```
 
-- `<service>`: `3..=32` lowercase ASCII `[a-z0-9-]` for ephemeral listeners, or strict share slug (`3..=20` chars, no `--`, not reserved) for `--persist`.
+- `<service>`: strict share slug (`3..=20` lowercase ASCII `[a-z0-9-]`, no `--`, not reserved) enforced by `hogman listen` for both ephemeral and `--persist` listeners (the wire `ALPN_STREAM` preamble and `hogman dial` accept `3..=32` lowercase `[a-z0-9-]`). Reserved share slugs blocked by `hogman-dag` (`is_reserved_share_slug`): exact slugs `home`, `admin`, `console`, `_psl`, `_dmarc`, plus any slug starting with `ns` (`ns*`).
 - `--persist`: idempotent upsert into per-pen `0600` `streams.json` (max 16 per pen). Automatically publishes a discovery-only `HostShareKind::Stream` (`kind=4`) entry in `SignedHostShares` carrying **only** the slug, kind, and display-only `http_identity`/`allow_relay` hints — local targets, Unix socket paths, and `allowed_peers` never leave the host. Re-running `--persist` updates an existing persistent service in place without dropping unrelated listeners.
 - `--remove <service>`: removes a persistent service from `streams.json`, republishes `SignedHostShares`, and tears down active streams for that service.
 - `<target>`: loopback IP literal (`127.0.0.1:<port>` or `[::1]:<port>`) or Unix domain socket path inside an existing `0700` owner-only directory.
@@ -137,14 +137,14 @@ Protocol rules enforced by `--http-identity`:
 ```sh
 # Ephemeral foreground dial
 hogman dial [--pen <slug>] <service> [--peer <64-hex|@handle/device>] \
-  [--bind <127.0.0.1:0 | 127.0.0.1:<port> | [::1]:<port> | /path/to.sock>] \
-  [--http] [--allow-relay] [--json]
+  [--bind <127.0.0.1:0 | 127.0.0.1:<port> | [::1]:<port> | /path/to.sock> [--http]] \
+  [--allow-relay] [--json]
 
 # Daemon-managed persistent dial (persists to <state_dir>/pens/<gid>/dials.json;
 # keeps local socket/port permanently bound and reconnects lazily across restarts & sleep/wake)
 hogman dial --persist [--pen <slug>] <service> [--peer <64-hex|@handle/device>] \
-  --bind <127.0.0.1:<port> | [::1]:<port> | /path/to.sock> \
-  [--name <alias>] [--http] [--allow-relay] [--json]
+  --bind <127.0.0.1:<port> | [::1]:<port> | /path/to.sock> [--http] \
+  [--name <alias>] [--allow-relay] [--json]
 
 # Inspect or remove persistent (and live daemon-proxied ephemeral) dials
 hogman dial --list [--pen <slug>] [--json]
@@ -156,7 +156,7 @@ hogman dial --remove <name> [--pen <slug>]
 - When `--peer` is omitted, `hogman dial <service>` looks up active remote hosts advertising `<service>` in `SignedHostShares` (`HostShareKind::Stream`, excluding this device):
   - **0 matches:** fails closed (use `--peer` for ephemeral or unadvertised listeners).
   - **1 unique match:** resolves that host's exact 64-hex `peer_id`, prints `Resolved stream '<service>' -> @handle/device [XXXX-XXXX] (pin --peer for sensitive services)` to stderr, and — when `--persist` is set — pins that exact 64-hex `peer_id` into `dials.json`.
-  - **2 or more matches:** fails closed on ambiguity, listing each competing `@handle/device` and fingerprint.
+  - **2 or more matches:** fails closed on ambiguity, printing each competing host as `@handle/device (<12-hex prefix>) peer_id=<64-hex>` (unlike the single-match `[XXXX-XXXX]` fingerprint notice) and requiring explicit `--peer`.
 - **Pin `--peer` for sensitive services:** any active `is_host=true` device in the pen can advertise a stream slug in `SignedHostShares`. For sensitive or automated services, pass `--peer <64-hex|@handle/device>` explicitly so no second host can hijack or cause an ambiguity failure.
 - **Hints are display-only:** `stream_http_identity` and `stream_allow_relay` metadata in `SignedHostShares` never auto-enable `--http` or `--allow-relay`; callers always opt in explicitly.
 - Discovered stream services can also be listed with `hogman share list [--pen <slug>] [--json]` (`stream_services[]`) and `GET /v1/pens/{pen}/shares` on `api.sock`.
@@ -178,8 +178,8 @@ Three modes are supported:
 - **Dual-sided `--allow-relay`:** relay fallback requires both `hogman listen --allow-relay` on the host and `hogman dial --allow-relay` on the client; otherwise direct P2P is required.
 - **Self-dial refusal & 2-device local dev recipe:** `hogman dial` refuses to dial the local device's own `peer_id` (connect directly to the local service instead). To test `listen` + `dial` on a single machine, enroll two separate devices using distinct state directories: run the host (`is_host=true`) with `HOGMAN_STATE_DIR=/tmp/hogman-host` and the client with `HOGMAN_STATE_DIR=/tmp/hogman-client`, both joined to the same pen.
 - **Persistent daemon-managed dials (`--persist` / `--remove` / `--list`):**
-  - Unlike foreground ephemeral `hogman dial --bind` (which exits when the remote listener stops or QUIC drops), `hogman dial --persist` writes a pinned entry to per-pen `0600` `dials.json` (max 32 per pen, 64 total; fixed loopback port `>= 1024` or Unix socket `<= 103` bytes; `--http` allowed only on TCP; unique `--name <alias>` defaults to `<service>`).
-  - `hogman daemon`'s `DialSupervisor` keeps the local TCP port or `0600` Unix socket permanently bound in `"idle"` state, opens and caches a QUIC session lazily on traffic (`15s` keepalive, `5m` idle close), runs transparent 1-shot reconnect on remote/daemon restarts and sleep/wake (`network_change()`), enforces same-UID and HTTP/CSRF guards before dialing or returning `503`, and immediately tears down active streams on Layer-0 revocation or host demotion.
+  - Unlike foreground ephemeral `hogman dial --bind` (which exits when the remote listener stops or QUIC drops), `hogman dial --persist` writes a pinned entry to per-pen `0600` `dials.json` (max 32 per pen, 64 total; fixed loopback port `>= 1024` or Unix socket `<= 103` bytes; `--http` supported on both loopback TCP and `bind_unix` — enforcing origin-form targets, ASCII-only headers, no `Upgrade`, a 100-header cap, and loopback-only `Host` on `bind_unix`, matching [docs/compute-recipes.md](compute-recipes.md); unique `--name <alias>` defaults to `<service>`).
+  - `hogman daemon`'s `DialSupervisor` keeps the local TCP port or `0600` Unix socket permanently bound in `"idle"` state, opens and caches a QUIC session lazily on traffic (`5s` keepalive, `5m` idle close), runs transparent 1-shot reconnect on remote/daemon restarts and sleep/wake (`network_change()`), enforces same-UID and HTTP/CSRF guards before dialing or returning `503`, and immediately tears down active streams on Layer-0 revocation or host demotion.
   - For containers using persistent Unix socket dials, mount the `0700` parent directory (`-v /path/to/egress:/egress:ro`), not the individual `.sock` file, so daemon restarts (atomic socket replace) are transparent.
   - `hogman dial --list [--pen <slug>] [--json]` lists both persistent (`persistent: true`, with `state`, `last_error_reason`, `bind`) and live daemon-proxied ephemeral dials (`persistent: false`).
   - `DialGuard` blocks forwarding loops: a `hogman listen` target cannot point at any active or persisted `hogman dial` TCP port or Unix socket path.
@@ -287,12 +287,13 @@ Both sockets are **off by default**. Enable them by creating `<state_dir>/develo
 ```
 
 - `enabled` (required `bool`): master enable switch. Omitting it fails closed with both sockets off.
-- `allowed_pens` (`string[]`, max `256`): validated pen slugs, canonical 64-hex `GroupId`s, or `"*"`. Empty list fails closed (exposes zero pens and disables `dial.sock`).
+- `allowed_pens` (`string[]`, max `256`): validated pen slugs, canonical 64-hex `GroupId`s, or `"*"`. Empty list fails closed (exposes zero pens and disables `dial.sock`). **Prefer narrow explicit pen lists** (pen slugs or pinned 64-hex `GroupId`s) over `"*"` so callers can only access the specific pens they require.
   - **Slug-collision fail-closed guard:** if more than one active pen shares a `pen_slug` that is permitted *only* by slug in `allowed_pens` (neither `"*"` nor that pen's exact 64-hex `GroupId`), both colliding pens are omitted from `GET /v1/pens` and fail closed with `409 Conflict` (`api.sock`) or `"code": "conflict"` (`dial.sock`) even when addressed by 64-hex `group_id`. Pin the exact 64-hex `GroupId` in `allowed_pens` to disambiguate.
-- `allowed_dial_services` (optional `string[]`, default `[]`, max `256`): `ALPN_STREAM` service slugs (`3..=32` lowercase `[a-z0-9-]`) or `"*"` allowed on `dial.sock`. Omitting it or leaving it empty keeps `dial.sock` disabled while allowing `api.sock` to run normally.
+- `allowed_dial_services` (optional `string[]`, default `[]`, max `256`): `ALPN_STREAM` service slugs (`3..=32` lowercase `[a-z0-9-]`) or `"*"` allowed on `dial.sock`. Omitting it or leaving it empty keeps `dial.sock` disabled while allowing `api.sock` to run normally. **Prefer narrow explicit service lists** over `"*"` so `dial.sock` callers can only reach intended services.
 - `allow_dial_relay` (optional `bool`, default `false`): fail-closed opt-in allowing `allow_relay: true` requests on `dial.sock`.
 - Bad permissions (anything wider than `0600`/`0400`), symlinks, invalid JSON, unknown fields, or invalid entries fail closed with both sockets disabled (and never break normal daemon sync or `hogman kick`).
-- Both sockets live in the isolated `0700` `<state_dir>/api/` directory and are replaced via `0600` atomic rename on daemon restart, so mounting `<state_dir>/api:/run/hogman-api:ro` into a same-UID Linux container survives daemon restarts without exposing keys or state files.
+- Both sockets live in the isolated `0700` `<state_dir>/api/` directory and are replaced via `0600` atomic rename on daemon restart, so mounting `<state_dir>/api:/run/hogman-api:ro` into a trusted same-UID Linux container survives daemon restarts without exposing keys or state files.
+  - **Security warning (`api.sock` + `dial.sock` co-location):** mounting `<state_dir>/api/` exposes **both** `api.sock` **and** `dial.sock` whenever `allowed_dial_services` is configured, granting the container stream egress to every service in `allowed_dial_services` across every allowed pen. **Never** mount `<state_dir>/api/` into sealed or prompt-injectable containers; instead, bind-mount a dedicated per-agent `:ro` directory containing only that agent's static `bind_unix` socket(s) (see `deploy/sidecar/compose.sealed-agent.yml`).
 - Every connection is verified with Unix `SO_PEERCRED` UID equality (permitting Linux cross-PID-namespace `pid == 0` on matching UID).
 
 ### Endpoints
@@ -365,7 +366,7 @@ Both sockets are **off by default**. Enable them by creating `<state_dir>/develo
 ### Wire protocol
 
 1. Connect to `<api_dir>/dial.sock` (verified with `SO_PEERCRED` UID equality).
-2. Send **one** UTF-8 JSON line terminated by `\n` (`<= 4096` bytes, unknown fields rejected). **Do not send stream payload bytes until you read the response line** — pre-ack pipelining is rejected immediately with `"code": "bad_request"`:
+2. Send **one** UTF-8 JSON line terminated by `\n` (`<= 4096` bytes, unknown fields rejected). **Do not send stream payload bytes until you read the response line** — pre-ack pipelining is rejected if detected (best-effort buffer check) with `"code": "bad_request"`:
 
 ```json
 {"pen":"dev-lab","peer_id":"<64-hex>","service":"ollama","allow_relay":false,"timeout_ms":5000}

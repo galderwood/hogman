@@ -2411,8 +2411,9 @@ async fn e2e_stage1_dx_dial_errors_non_owner_listen_and_observability() {
     carol_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
     let carol_daemon = DaemonRuntime::start(carol_cfg).await.unwrap();
 
-    // --- FRIC-010: remote dial timeout via running daemon NEVER blames state lock or game bytes! ---
-    // Point bob at an unused local UDP port so the direct-only barrier actually times out!
+    // --- FRIC-010 + FRIC-024: remote dial timeout via running daemon NEVER blames state lock or game bytes! ---
+    // Point bob at an unused local UDP port so the pre-QNT QUIC/relay handshake times out cleanly
+    // with `HandshakeTimeout` (distinct from a post-handshake QNT direct-path barrier timeout).
     let unused_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let dead_addr = unused_udp.local_addr().unwrap();
     drop(unused_udp);
@@ -2436,8 +2437,8 @@ async fn e2e_stage1_dx_dial_errors_non_owner_listen_and_observability() {
     assert!(
         timeout_err.contains("stream dial to peer")
             && timeout_err.contains("service 'missing-svc' failed:")
-            && timeout_err.contains("zero stream bytes relayed"),
-        "expected accurate remote stream dial error:\n{timeout_err}"
+            && timeout_err.contains("handshake timed out"),
+        "expected accurate remote stream dial handshake timeout error:\n{timeout_err}"
     );
     assert!(
         !timeout_err.contains("state lock") && !timeout_err.contains("game bytes"),

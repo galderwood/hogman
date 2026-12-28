@@ -104,8 +104,9 @@ pub enum DaemonEvent {
         peer_id: String,
         /// `"idle" | "connected" | "reconnecting" | "denied" | "bind_error" | "stopped"`
         state: String,
-        /// Optional fixed reason token: `"remote_closed" | "direct_loss" | "stream_denied" |
-        /// "peer_revoked" | "peer_not_host" | "pen_revoked" | "bind_error" | "removed"`
+        /// Optional fixed reason token: `"remote_closed" | "direct_loss" |
+        /// "relay_handshake_timeout" | "stream_denied" | "peer_revoked" | "peer_not_host" |
+        /// "pen_revoked" | "bind_error" | "removed"`
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },

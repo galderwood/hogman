@@ -49,4 +49,11 @@ zeroize.workspace = true
 rcgen.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# `fast-apple-datapath` enables macOS `sendmsg_x` / `recvmsg_x` batching via `noq-udp`
+# (paired with workspace `[patch.crates-io]` `crates/patches/netwatch`).
+# - D-13 (Mac App Store): `sendmsg_x` is a private Apple API — fine for GitHub-distributed
+#   macOS builds (strictly `target_os = "macos"`, never iOS), but must be revisited before
+#   any Mac App Store build.
+# - RustSec (#5927): `[patch.crates-io]` removes `netwatch` from `cargo deny` advisory
+#   scanning; check RustSec advisories for `netwatch` manually on each release.
 iroh = { workspace = true, features = ["fast-apple-datapath"] }

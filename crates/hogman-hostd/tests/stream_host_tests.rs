@@ -1167,7 +1167,7 @@ async fn alpn_stream_e2e_tcp_uds_uniform_deny_caps_idle_and_revocation() {
         );
     }
 
-    // --- H. Unreachable direct peer fails closed with DirectPathRequired ---
+    // --- H. Unreachable direct peer fails closed with HandshakeTimeout (not DirectPathRequired) ---
     {
         let unused_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let dead_addr = unused_udp.local_addr().unwrap();
@@ -1181,8 +1181,8 @@ async fn alpn_stream_e2e_tcp_uds_uniform_deny_caps_idle_and_revocation() {
             .await
             .expect_err("unreachable direct peer must fail closed");
         assert!(
-            matches!(err, NetError::DirectPathRequired),
-            "expected DirectPathRequired, got {err:?}"
+            matches!(err, NetError::HandshakeTimeout),
+            "expected HandshakeTimeout, got {err:?}"
         );
     }
 

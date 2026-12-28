@@ -1798,12 +1798,88 @@ async fn run_dial_remove(
     Ok(())
 }
 
+/// Pre-validates a `hogman dial --persist --bind <unix-path>` target BEFORE writing `dials.json`
+/// (`FRIC-020`), failing closed on anything `DialSupervisor` will refuse with `bind_error`:
+/// - invalid Unix socket path (length/relative/traversal)
+/// - symlinked, missing, foreign-owned, or non-`0700` parent directory
+/// - existing symlink at the target path
+/// - existing non-socket file/directory at the target path
+/// - existing foreign-owned socket at the target path
+/// - existing live same-UID socket at the target path (unless `allow_live_same_uid_socket` is
+///   set for an in-place idempotent upsert of the exact same persistent dial)
 #[cfg(unix)]
-pub(super) async fn run_dial(ctx: &CliContext, args: StreamDialArgs) -> anyhow::Result<()> {
-    use hogman_dag::derive_pen_transport_key;
+fn validate_persist_dial_unix_bind_target(
+    path: &Path,
+    allow_live_same_uid_socket: bool,
+) -> anyhow::Result<PathBuf> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
     use hogman_hostd::sidecar::{
         UnixSocketAccessMode, validate_unix_socket_path, verify_unix_socket_parent_nofollow,
     };
+
+    let raw = path
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("--bind Unix socket path must be valid UTF-8"))?;
+    let validated = validate_unix_socket_path(raw)?;
+    let parent = validated.parent().ok_or_else(|| {
+        anyhow::anyhow!(
+            "--bind Unix socket path '{}' has no parent directory",
+            sanitize_cli_display(&validated.display().to_string())
+        )
+    })?;
+    verify_unix_socket_parent_nofollow(parent, UnixSocketAccessMode::PrivateOwnerOnly)?;
+
+    let expected_uid = crate::peer_uid::current_uid()
+        .map_err(|err| anyhow::anyhow!("failed determining current UID: {err}"))?;
+
+    match std::fs::symlink_metadata(&validated) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(validated),
+        Err(err) => bail!(
+            "failed inspecting --bind Unix socket path '{}': {err}",
+            sanitize_cli_display(&validated.display().to_string())
+        ),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "refusing to persist --bind Unix socket at symlink '{}'",
+                    sanitize_cli_display(&validated.display().to_string())
+                );
+            }
+            if !meta.file_type().is_socket() {
+                bail!(
+                    "refusing to persist --bind Unix socket over existing non-socket path '{}'",
+                    sanitize_cli_display(&validated.display().to_string())
+                );
+            }
+            if meta.uid() != expected_uid {
+                bail!(
+                    "refusing to persist --bind Unix socket '{}' owned by uid {} (expected uid {expected_uid})",
+                    sanitize_cli_display(&validated.display().to_string()),
+                    meta.uid()
+                );
+            }
+            if !allow_live_same_uid_socket {
+                match std::os::unix::net::UnixStream::connect(&validated) {
+                    Ok(_) => bail!(
+                        "refusing to persist --bind Unix socket over existing live Unix socket '{}'",
+                        sanitize_cli_display(&validated.display().to_string())
+                    ),
+                    Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => {}
+                    Err(err) => bail!(
+                        "refusing to persist --bind Unix socket '{}': could not confirm existing socket is stale: {err}",
+                        sanitize_cli_display(&validated.display().to_string())
+                    ),
+                }
+            }
+            Ok(validated)
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(super) async fn run_dial(ctx: &CliContext, args: StreamDialArgs) -> anyhow::Result<()> {
+    use hogman_dag::derive_pen_transport_key;
     use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
     use hogman_net::stream::validate_stream_service_slug;
     use hogman_net::transport::PeerEndpointAddr;
@@ -1871,14 +1947,11 @@ pub(super) async fn run_dial(ctx: &CliContext, args: StreamDialArgs) -> anyhow::
                 }
             }
             StreamEndpointArg::Unix(path) => {
-                let raw = path
-                    .to_str()
-                    .ok_or_else(|| anyhow::anyhow!("--bind Unix socket path must be valid UTF-8"))?;
-                let validated = validate_unix_socket_path(raw)?;
-                let parent = validated.parent().ok_or_else(|| {
-                    anyhow::anyhow!("--bind Unix socket path '{}' has no parent directory", validated.display())
-                })?;
-                verify_unix_socket_parent_nofollow(parent, UnixSocketAccessMode::PrivateOwnerOnly)?;
+                // Pre-check parent (`O_NOFOLLOW` + `0700` owner-only) and target `symlink_metadata`
+                // (reject symlinks, regular files, directories, and foreign-owned sockets) before
+                // persisting (`FRIC-020`). Live-socket liveness is enforced inside the state lock
+                // once we know whether this is an in-place upsert of the exact same dial.
+                validate_persist_dial_unix_bind_target(path, true)?;
             }
         }
     }
@@ -2007,6 +2080,15 @@ pub(super) async fn run_dial(ctx: &CliContext, args: StreamDialArgs) -> anyhow::
             }
 
             let existing = LocalDialsFile::load_from_file_optional(&dials_path)?;
+            if let crate::daemon::DialBindTarget::Unix(ref uds_path) = validated_new.bind {
+                let uds_display = uds_path.display().to_string();
+                let is_same_dial_same_uds = existing.as_ref().is_some_and(|f| {
+                    f.dials
+                        .iter()
+                        .any(|d| d.name == dial_name && d.bind_unix.as_deref() == Some(&uds_display))
+                });
+                validate_persist_dial_unix_bind_target(uds_path, is_same_dial_same_uds)?;
+            }
             let mut next_file = existing.clone().unwrap_or_else(LocalDialsFile::empty);
             next_file.upsert_dial(spec);
             if next_file.dials.len() > MAX_PERSISTENT_DIALS_PER_PEN {
@@ -3168,5 +3250,84 @@ mod tests {
         assert!(validate_share_slug("foo--bar").is_err());
         assert!(validate_share_slug("admin").is_err());
         assert!(validate_share_slug("ollama").is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fric020_persist_dial_unix_bind_rejects_symlink_non_socket_and_live_socket() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut rnd = [0u8; 6];
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
+            .unwrap();
+        let base = std::env::temp_dir().join(format!("hm-fric020-{}", hex::encode(rnd)));
+        let good_dir = base.join("egress");
+        std::fs::create_dir_all(&good_dir).unwrap();
+        std::fs::set_permissions(&good_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // 1. Non-existent socket inside a valid 0700 non-symlink directory -> OK.
+        let clean_sock = good_dir.join("ok.sock");
+        validate_persist_dial_unix_bind_target(&clean_sock, false)
+            .expect("non-existent path in 0700 parent must be accepted");
+
+        // 2. Existing regular file at target -> rejected before writing dials.json.
+        let reg_file = good_dir.join("regular.sock");
+        std::fs::write(&reg_file, b"not a socket").unwrap();
+        let err_reg = validate_persist_dial_unix_bind_target(&reg_file, false)
+            .expect_err("regular file target must be rejected");
+        assert!(
+            err_reg.to_string().contains("non-socket"),
+            "err_reg={err_reg}"
+        );
+
+        // 3. Existing directory at target -> rejected.
+        let sub_dir = good_dir.join("dir.sock");
+        std::fs::create_dir(&sub_dir).unwrap();
+        let err_dir = validate_persist_dial_unix_bind_target(&sub_dir, false)
+            .expect_err("directory target must be rejected");
+        assert!(
+            err_dir.to_string().contains("non-socket"),
+            "err_dir={err_dir}"
+        );
+
+        // 4. Existing symlink at target (even dangling or pointing to a socket) -> rejected.
+        let sym_target = good_dir.join("sym.sock");
+        std::os::unix::fs::symlink(&clean_sock, &sym_target).unwrap();
+        let err_sym = validate_persist_dial_unix_bind_target(&sym_target, true)
+            .expect_err("symlink target must always be rejected");
+        assert!(
+            err_sym.to_string().contains("symlink"),
+            "err_sym={err_sym}"
+        );
+
+        // 5. Symlink parent directory -> rejected by O_NOFOLLOW parent check.
+        let sym_parent = base.join("egress-link");
+        std::os::unix::fs::symlink(&good_dir, &sym_parent).unwrap();
+        let err_sym_parent = validate_persist_dial_unix_bind_target(&sym_parent.join("a.sock"), false)
+            .expect_err("symlink parent dir must be rejected");
+        assert!(
+            err_sym_parent.to_string().contains("O_NOFOLLOW")
+                || err_sym_parent.to_string().contains("symlink")
+                || err_sym_parent.to_string().contains("refusing"),
+            "err_sym_parent={err_sym_parent}"
+        );
+
+        // 6. Live Unix socket at target -> rejected for a new dial, allowed for in-place upsert,
+        //    and stale socket (ECONNREFUSED after listener drop) -> allowed.
+        let live_sock = good_dir.join("live.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&live_sock).unwrap();
+        let err_live = validate_persist_dial_unix_bind_target(&live_sock, false)
+            .expect_err("live unrelated socket must be rejected");
+        assert!(
+            err_live.to_string().contains("live Unix socket"),
+            "err_live={err_live}"
+        );
+        validate_persist_dial_unix_bind_target(&live_sock, true)
+            .expect("in-place upsert of same dial over its own live same-UID socket must be allowed");
+        drop(listener);
+        validate_persist_dial_unix_bind_target(&live_sock, false)
+            .expect("stale same-UID socket returning ECONNREFUSED must be allowed");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

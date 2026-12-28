@@ -31,6 +31,10 @@ pub const SHARED_GID_SOCK_MODE: u32 = 0o660;
 /// from [`hogman_acme::storage`].
 #[cfg(unix)]
 pub use hogman_acme::storage::{unix_o_directory, unix_o_nofollow, unix_o_nonblock};
+/// Linux-exact `O_PATH` flag re-exported from [`hogman_acme::storage`] for kernel-atomic
+/// `O_PATH | O_NOFOLLOW` Unix socket leaf verification in 100% safe Rust (`Sec P1-5`).
+#[cfg(target_os = "linux")]
+pub use hogman_acme::storage::unix_o_path;
 
 /// Filesystem permission mode for the sealed sidecar <-> bridge Unix socket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -195,27 +199,33 @@ pub fn validate_unix_socket_path(raw: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// Validates that `addr` is strictly a loopback TCP literal (`127.0.0.1:<port>` or `[::1]:<port>`).
-pub fn validate_loopback_tcp_target(addr: &str) -> Result<SocketAddr> {
+/// Validates that `addr` is strictly a loopback TCP literal (`127.0.0.1:<port>` or `[::1]:<port>`)
+/// with a non-zero port (`1..=65535`).
+pub fn validate_loopback_tcp_addr(flag_name: &str, addr: &str) -> Result<SocketAddr> {
     let sock: SocketAddr = addr.parse().map_err(|err| {
         HostdError::Sidecar(format!(
-            "invalid --forward-tcp address {addr:?} (expected 127.0.0.1:<port> or [::1]:<port>): {err}"
+            "invalid {flag_name} address {addr:?} (expected 127.0.0.1:<port> or [::1]:<port>): {err}"
         ))
     })?;
     if sock.port() == 0 {
         return Err(HostdError::Sidecar(format!(
-            "--forward-tcp port must be 1..=65535, got {addr:?}"
+            "{flag_name} port must be 1..=65535, got {addr:?}"
         )));
     }
     let ip = crate::ssrf::unmap_ip(sock.ip());
     if !ip.is_loopback() {
         return Err(HostdError::Sidecar(format!(
-            "--forward-tcp {addr:?} must be a loopback IP literal (127.0.0.1 or [::1])"
+            "{flag_name} {addr:?} must be a loopback IP literal (127.0.0.1 or [::1])"
         )));
     }
     match ip {
         IpAddr::V4(_) | IpAddr::V6(_) => Ok(SocketAddr::new(ip, sock.port())),
     }
+}
+
+/// Validates that `addr` is strictly a loopback TCP literal (`127.0.0.1:<port>` or `[::1]:<port>`).
+pub fn validate_loopback_tcp_target(addr: &str) -> Result<SocketAddr> {
+    validate_loopback_tcp_addr("--forward-tcp", addr)
 }
 
 #[cfg(unix)]
@@ -524,8 +534,90 @@ fn verify_unix_socket_nofollow_inner(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+fn open_and_verify_unix_socket_o_path(
+    sock_path: &Path,
+    access_mode: UnixSocketAccessMode,
+    cred_policy: &UnixPeerCredPolicy,
+) -> Result<fs::File> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+
+    let parent = sock_path.parent().ok_or_else(|| {
+        HostdError::Sidecar(format!(
+            "Unix socket {} has no parent directory",
+            sock_path.display()
+        ))
+    })?;
+    verify_unix_socket_parent_nofollow_inner(parent, access_mode, Some(cred_policy))?;
+
+    // Kernel-atomic O_PATH | O_NOFOLLOW open on the socket leaf eliminates the lstat -> connect
+    // TOCTOU window in 100% safe Rust (`Sec P1-5`).
+    let leaf_fd = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(unix_o_path() | unix_o_nofollow())
+        .open(sock_path)
+        .map_err(|err| {
+            HostdError::Sidecar(format!(
+                "refusing Unix socket {} (O_PATH|O_NOFOLLOW open failed): {err}",
+                sock_path.display()
+            ))
+        })?;
+    let meta = leaf_fd.metadata().map_err(|err| {
+        HostdError::Sidecar(format!(
+            "failed to fstat Unix socket {}: {err}",
+            sock_path.display()
+        ))
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(HostdError::Sidecar(format!(
+            "refusing Unix socket {}: symlinks are forbidden",
+            sock_path.display()
+        )));
+    }
+    if !meta.file_type().is_socket() {
+        return Err(HostdError::Sidecar(format!(
+            "refusing {}: path is not a Unix domain socket",
+            sock_path.display()
+        )));
+    }
+
+    let sock_mode = meta.permissions().mode() & 0o777;
+    match access_mode {
+        UnixSocketAccessMode::PrivateOwnerOnly => {
+            if (sock_mode & 0o077) != 0 {
+                return Err(HostdError::Sidecar(format!(
+                    "PrivateOwnerOnly Unix socket {} must not grant group or world permissions (mode {:04o})",
+                    sock_path.display(),
+                    sock_mode
+                )));
+            }
+        }
+        UnixSocketAccessMode::SharedGid { .. } => {
+            if (sock_mode & 0o007) != 0 {
+                return Err(HostdError::Sidecar(format!(
+                    "SharedGid Unix socket {} must not grant world permissions (mode {:04o})",
+                    sock_path.display(),
+                    sock_mode
+                )));
+            }
+        }
+    }
+
+    check_owner_against_access_mode(
+        sock_path,
+        "Unix socket",
+        meta.uid(),
+        meta.gid(),
+        access_mode,
+        Some(cred_policy),
+    )?;
+    Ok(leaf_fd)
+}
+
 /// Connects to a sealed Unix domain socket after `O_NOFOLLOW` parent verification
-/// and verifies the peer's kernel credentials (`SO_PEERCRED` / `LOCAL_PEERCRED`).
+/// (and kernel-atomic `O_PATH | O_NOFOLLOW` -> `fstat` -> `/proc/self/fd/<fd>` connect on Linux,
+/// offloaded to `spawn_blocking` in 100% safe Rust) and verifies the peer's kernel credentials
+/// (`SO_PEERCRED` / `LOCAL_PEERCRED`).
 #[cfg(unix)]
 pub async fn connect_verified_unix_socket(
     sock_path: &Path,
@@ -537,16 +629,57 @@ pub async fn connect_verified_unix_socket(
         .to_str()
         .ok_or_else(|| HostdError::Sidecar("Unix socket path must be valid UTF-8".to_owned()))?;
     let validated = validate_unix_socket_path(raw)?;
-    verify_unix_socket_nofollow_for_policy(&validated, access_mode, cred_policy)?;
 
-    let stream = tokio::net::UnixStream::connect(&validated)
+    #[cfg(target_os = "linux")]
+    let stream = {
+        use std::os::fd::AsRawFd;
+
+        let validated_clone = validated.clone();
+        let cred_policy_copy = *cred_policy;
+        let leaf_fd = tokio::task::spawn_blocking(move || {
+            open_and_verify_unix_socket_o_path(&validated_clone, access_mode, &cred_policy_copy)
+        })
         .await
         .map_err(|err| {
-            HostdError::Upstream(format!(
-                "failed to connect to Unix socket {}: {err}",
-                validated.display()
-            ))
-        })?;
+            HostdError::Sidecar(format!("Unix socket verification task panicked: {err}"))
+        })??;
+
+        let proc_fd_path = format!("/proc/self/fd/{}", leaf_fd.as_raw_fd());
+        let stream = tokio::net::UnixStream::connect(&proc_fd_path)
+            .await
+            .map_err(|err| {
+                HostdError::Upstream(format!(
+                    "failed to connect to Unix socket {}: {err}",
+                    validated.display()
+                ))
+            })?;
+        // Keep `leaf_fd` alive across `connect(2)` so `/proc/self/fd/<fd>` stays pinned to the
+        // exact verified socket inode until after the connection completes.
+        drop(leaf_fd);
+        stream
+    };
+
+    #[cfg(not(target_os = "linux"))]
+    let stream = {
+        let validated_clone = validated.clone();
+        let cred_policy_copy = *cred_policy;
+        tokio::task::spawn_blocking(move || {
+            verify_unix_socket_nofollow_for_policy(&validated_clone, access_mode, &cred_policy_copy)
+        })
+        .await
+        .map_err(|err| {
+            HostdError::Sidecar(format!("Unix socket verification task panicked: {err}"))
+        })??;
+
+        tokio::net::UnixStream::connect(&validated)
+            .await
+            .map_err(|err| {
+                HostdError::Upstream(format!(
+                    "failed to connect to Unix socket {}: {err}",
+                    validated.display()
+                ))
+            })?
+    };
 
     let cred = stream.peer_cred().map_err(|err| {
         HostdError::Sidecar(format!(

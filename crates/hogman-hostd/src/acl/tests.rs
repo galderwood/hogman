@@ -1168,6 +1168,7 @@ async fn cold_start_bootstrap_authority_log_from_registry_happy_path_compacted_a
         upstream_policy: UpstreamPolicy::default(),
         shares: Vec::new(),
         shares_file: None,
+        streams_file: None,
         pid_file: None,
         cert_status_file: None,
         max_streams_per_peer: 16,
@@ -1512,6 +1513,7 @@ async fn bootstrap_and_refetch_reject_forged_checkpoint_bad_blob_hash_and_cumula
         upstream_policy: UpstreamPolicy::default(),
         shares: Vec::new(),
         shares_file: None,
+        streams_file: None,
         pid_file: None,
         cert_status_file: None,
         max_streams_per_peer: 16,
@@ -2137,6 +2139,7 @@ async fn companion_pin_file_creation_security_checks_and_rebootstrap_guard() {
         upstream_policy: UpstreamPolicy::default(),
         shares: Vec::new(),
         shares_file: None,
+        streams_file: None,
         pid_file: None,
         cert_status_file: None,
         max_streams_per_peer: 16,
@@ -2306,6 +2309,7 @@ async fn startup_backfills_companion_pin_for_preexisting_authority_log_and_guard
         upstream_policy: UpstreamPolicy::default(),
         shares: Vec::new(),
         shares_file: None,
+        streams_file: None,
         pid_file: None,
         cert_status_file: None,
         max_streams_per_peer: 16,
@@ -4983,4 +4987,388 @@ async fn cc08_registry_watch_enforces_sse_connect_and_idle_read_timeouts() {
     srv_cancel.cancel();
     let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
     let _ = srv_task.await;
+}
+
+#[test]
+fn pin_and_persistence_scale_beyond_2000_revocations_across_epochs_with_d106_intact() {
+    use hogman_dag::{
+        DirectorySnapshot, EmitCheckpointOp, Gmk, GrantId, PROTOCOL_VERSION, RotateOwnerOp,
+        SigAlg, UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_directory,
+        sign_acme_owner_rotate, wrap_gmk,
+    };
+
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let host_sk = Ed25519SecretKey::generate().unwrap();
+    let (group_id, rec, _gmk, genesis) = make_unit_test_genesis(&owner_sk, &host_sk);
+    let genesis_hash = genesis.entry_hash().unwrap();
+    let genesis_pk_owner = owner_sk.public_key();
+
+    let base_state = AuthorityState::from_genesis(genesis.clone()).unwrap();
+
+    // Epoch 1: build a verified checkpoint with 1,200 revoked device keys and 100 revoked grants
+    // (~85 KiB compact JSON — already exceeding the former 64 KiB pin cap).
+    let mut epoch1_revoked_pks = BTreeSet::new();
+    for i in 0u32..1_200 {
+        let mut seed = [0u8; 32];
+        seed[..4].copy_from_slice(&i.to_le_bytes());
+        seed[4] = 0xE1;
+        epoch1_revoked_pks.insert(Ed25519SecretKey::from_bytes(seed).public_key());
+    }
+    let mut epoch1_revoked_grants = BTreeSet::new();
+    for i in 0u32..100 {
+        let mut gid_bytes = [0u8; 16];
+        gid_bytes[..4].copy_from_slice(&i.to_le_bytes());
+        gid_bytes[4] = 0xA1;
+        epoch1_revoked_grants.insert(GrantId(gid_bytes));
+    }
+
+    let mut cp_blob_e1 = base_state.build_checkpoint_blob().unwrap();
+    // Simulate a compacted checkpoint after 1,499 historical add/revoke operations (non-contiguous
+    // from genesis seq=1, matching real compacted Layer-0 logs).
+    cp_blob_e1.seq = 1_500;
+    cp_blob_e1.prev_hash = EntryHash([0x11; 32]);
+    cp_blob_e1.revoked_pubkeys = epoch1_revoked_pks.clone();
+    cp_blob_e1.revoked_grants = epoch1_revoked_grants.clone();
+    let cp_entry_e1 = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: cp_blob_e1.seq,
+        prev_hash: cp_blob_e1.prev_hash,
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::EmitCheckpoint(EmitCheckpointOp {
+            checkpoint_blob_hash: cp_blob_e1.blob_hash().unwrap(),
+        }),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+
+    let state_e1 = AuthorityState::from_spine_and_checkpoint_with_pin(
+        std::slice::from_ref(&genesis),
+        Some(&cp_entry_e1),
+        Some(&cp_blob_e1),
+        &genesis_hash,
+        &genesis_pk_owner,
+        1,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(state_e1.revoked_pubkeys().len(), 1_200);
+    assert_eq!(state_e1.revoked_grants().len(), 100);
+
+    let mut rnd = [0u8; 6];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let tmp_dir = std::env::temp_dir().join(format!("hm-pin-2000-{}", hex::encode(rnd)));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let log_path = tmp_dir.join("authority.json");
+    let pin_path = authority_pin_path_for_log(&log_path);
+
+    // Persist epoch-1 state (already > 64 KiB pin file!) and verify reload.
+    save_authority_state_to_file(&log_path, &state_e1).expect("epoch-1 save with 1,200 revocations");
+    let e1_pin_bytes = std::fs::read(&pin_path).unwrap();
+    assert!(
+        e1_pin_bytes.len() > 64 * 1024,
+        "epoch-1 pin must exceed old 64 KiB cap (got {} bytes)",
+        e1_pin_bytes.len()
+    );
+    assert!(
+        !e1_pin_bytes.contains(&b'\n'),
+        "companion pin file must be serialized as compact JSON"
+    );
+    let (reloaded_e1, _, obs_e1) = load_authority_log_from_file_with_pin(
+        &log_path,
+        &genesis_hash,
+        &genesis_pk_owner,
+        1,
+    )
+    .expect("epoch-1 reload must succeed");
+    assert_eq!(obs_e1, 1);
+    assert_eq!(reloaded_e1.revoked_pubkeys().len(), 1_200);
+
+    // Epoch 2: RotateOwner (owner_epoch 1 -> 2), then emit a checkpoint adding 1,000 more revoked
+    // devices and 50 more revoked grants (total 2,200 revoked devices + 150 revoked grants).
+    let new_owner_sk = Ed25519SecretKey::generate().unwrap();
+    let new_gmk = Gmk::generate().unwrap();
+    let next_gmk_epoch = reloaded_e1.gmk_epoch() + 1;
+    let rot_seq = reloaded_e1.head_seq() + 1;
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let rot_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: rot_seq,
+        prev_hash: reloaded_e1.head_hash(),
+        owner_epoch: 2,
+        recovery_epoch: 1,
+        author: rec.pk_recovery,
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::RotateOwner(Box::new(RotateOwnerOp {
+            new_owner_epoch: 2,
+            pk_owner_new: new_owner_sk.public_key(),
+            pk_owner_new_alg: SigAlg::Ed25519,
+            revoked_device_pubkeys: BTreeSet::new(),
+            gmk_epoch: next_gmk_epoch,
+            key_commit: compute_key_commit(&group_id, 2, next_gmk_epoch, &new_gmk),
+            recovery_wrap: wrap_gmk(
+                &new_gmk,
+                &rec.ek_recovery,
+                &group_id,
+                2,
+                next_gmk_epoch,
+                &rec.pk_recovery,
+            )
+            .unwrap(),
+            directory: encrypt_directory(
+                &new_gmk,
+                &group_id,
+                rot_seq,
+                2,
+                next_gmk_epoch,
+                &new_owner_sk.public_key(),
+                &DirectorySnapshot::default(),
+            )
+            .unwrap(),
+            ns1_rotate_sig: sign_acme_owner_rotate(
+                &rec.sk_recovery,
+                &group_id,
+                2,
+                &new_owner_sk.public_key(),
+            ),
+            freshness_attestation: hogman_dag::sign_epoch_freshness_attestation(
+                &rec.sk_recovery,
+                group_id,
+                2,
+                1,
+                reloaded_e1.head_seq(),
+                *reloaded_e1.head_hash().as_bytes(),
+                now_unix - 60,
+            )
+            .unwrap(),
+            owner_ek_hash: None,
+        })),
+    }
+    .sign(&rec.sk_recovery)
+    .unwrap();
+
+    let mut state_e2 = reloaded_e1.clone();
+    state_e2.apply_entry(rot_entry.clone(), None).unwrap();
+
+    let mut all_revoked_pks = epoch1_revoked_pks.clone();
+    for i in 0u32..1_000 {
+        let mut seed = [0u8; 32];
+        seed[..4].copy_from_slice(&i.to_le_bytes());
+        seed[4] = 0xE2;
+        all_revoked_pks.insert(Ed25519SecretKey::from_bytes(seed).public_key());
+    }
+    let mut all_revoked_grants = epoch1_revoked_grants.clone();
+    for i in 0u32..50 {
+        let mut gid_bytes = [0u8; 16];
+        gid_bytes[..4].copy_from_slice(&i.to_le_bytes());
+        gid_bytes[4] = 0xA2;
+        all_revoked_grants.insert(GrantId(gid_bytes));
+    }
+
+    let mut cp_blob_e2 = state_e2.build_checkpoint_blob().unwrap();
+    cp_blob_e2.seq = 3_000;
+    cp_blob_e2.prev_hash = EntryHash([0x22; 32]);
+    cp_blob_e2.revoked_pubkeys = all_revoked_pks.clone();
+    cp_blob_e2.revoked_grants = all_revoked_grants.clone();
+    let cp_entry_e2 = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: cp_blob_e2.seq,
+        prev_hash: cp_blob_e2.prev_hash,
+        owner_epoch: 2,
+        recovery_epoch: 1,
+        author: new_owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::EmitCheckpoint(EmitCheckpointOp {
+            checkpoint_blob_hash: cp_blob_e2.blob_hash().unwrap(),
+        }),
+    }
+    .sign(&new_owner_sk)
+    .unwrap();
+
+    let final_state = AuthorityState::from_spine_and_checkpoint_with_pin(
+        &[genesis.clone(), rot_entry.clone()],
+        Some(&cp_entry_e2),
+        Some(&cp_blob_e2),
+        &genesis_hash,
+        &genesis_pk_owner,
+        2,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(final_state.revoked_pubkeys().len(), 2_200);
+    assert_eq!(final_state.revoked_grants().len(), 150);
+
+    // Verify D-106 cross-epoch subset check passes against the persisted epoch-1 pin.
+    let loaded_e1_pin = load_authority_pin_file(&log_path)
+        .unwrap()
+        .expect("epoch-1 pin exists");
+    verify_state_against_pin(&final_state, &loaded_e1_pin)
+        .expect("D-106 cross-epoch subset check must pass when all revocations are retained");
+
+    // Persist epoch-2 state with 2,200 revoked keys + 150 revoked grants and reload cleanly.
+    save_authority_state_to_file(&log_path, &final_state)
+        .expect("epoch-2 save with 2,200+ revocations must succeed");
+    let e2_pin_bytes = std::fs::read(&pin_path).unwrap();
+    assert!(
+        e2_pin_bytes.len() > 140 * 1024 && (e2_pin_bytes.len() as u64) <= MAX_AUTHORITY_PIN_FILE_BYTES,
+        "unexpected compact pin size: {} bytes",
+        e2_pin_bytes.len()
+    );
+    assert!(
+        !e2_pin_bytes.contains(&b'\n'),
+        "epoch-2 companion pin file must remain compact JSON"
+    );
+
+    let (reloaded_e2, _, obs_e2) = load_authority_log_from_file_with_pin(
+        &log_path,
+        &genesis_hash,
+        &genesis_pk_owner,
+        1,
+    )
+    .expect("epoch-2 reload must succeed");
+    assert_eq!(obs_e2, 2);
+    assert_eq!(reloaded_e2.revoked_pubkeys(), &all_revoked_pks);
+    assert_eq!(reloaded_e2.revoked_grants(), &all_revoked_grants);
+
+    // D-106 negative check: dropping even ONE epoch-1 revoked device across epochs MUST fail closed!
+    let mut dropped_pks = all_revoked_pks.clone();
+    let victim_e1_pk = *epoch1_revoked_pks.first().unwrap();
+    assert!(dropped_pks.remove(&victim_e1_pk));
+    let mut bad_blob = state_e2.build_checkpoint_blob().unwrap();
+    bad_blob.seq = 3_000;
+    bad_blob.prev_hash = EntryHash([0x33; 32]);
+    bad_blob.revoked_pubkeys = dropped_pks;
+    bad_blob.revoked_grants = all_revoked_grants;
+    let bad_cp_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: bad_blob.seq,
+        prev_hash: bad_blob.prev_hash,
+        owner_epoch: 2,
+        recovery_epoch: 1,
+        author: new_owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::EmitCheckpoint(EmitCheckpointOp {
+            checkpoint_blob_hash: bad_blob.blob_hash().unwrap(),
+        }),
+    }
+    .sign(&new_owner_sk)
+    .unwrap();
+    let bad_state = AuthorityState::from_spine_and_checkpoint_with_pin(
+        &[genesis, rot_entry],
+        Some(&bad_cp_entry),
+        Some(&bad_blob),
+        &genesis_hash,
+        &genesis_pk_owner,
+        2,
+        &[],
+    )
+    .unwrap();
+    assert!(
+        verify_state_against_pin(&bad_state, &loaded_e1_pin).is_err(),
+        "D-106 MUST reject dropping any revoked device across epochs"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn save_authority_log_atomic_validates_pin_size_before_first_write() {
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let host_sk = Ed25519SecretKey::generate().unwrap();
+    let (_group_id, _rec, gmk, genesis) = make_unit_test_genesis(&owner_sk, &host_sk);
+    let genesis_hash = genesis.entry_hash().unwrap();
+    let genesis_pk_owner = owner_sk.public_key();
+
+    let mut state = AuthorityState::from_genesis(genesis).unwrap();
+
+    let mut rnd = [0u8; 6];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let tmp_dir = std::env::temp_dir().join(format!("hm-pin-prerename-{}", hex::encode(rnd)));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let log_path = tmp_dir.join("authority.json");
+    let pin_path = authority_pin_path_for_log(&log_path);
+
+    // Persist initial seq=1 state cleanly.
+    save_authority_state_to_file(&log_path, &state).unwrap();
+    let orig_log = std::fs::read(&log_path).unwrap();
+    let orig_pin = std::fs::read(&pin_path).unwrap();
+
+    // Advance state to seq=2 and fabricate an oversized persisted candidate whose companion pin
+    // exceeds MAX_AUTHORITY_PIN_FILE_BYTES (4 MiB -> > ~62,000 64-hex pubkeys).
+    let peer = Ed25519SecretKey::generate().unwrap();
+    let add = make_unit_test_add_device(&state, &owner_sk, &gmk, &peer);
+    state.apply_entry(add, None).unwrap();
+
+    let mut oversized = super::persistence::build_persisted_authority_log(
+        &state,
+        &std::collections::BTreeMap::new(),
+        1,
+    )
+    .unwrap();
+    for i in 0u32..65_000 {
+        let mut raw = [0u8; 32];
+        raw[..4].copy_from_slice(&i.to_le_bytes());
+        raw[4] = 0x5A;
+        oversized
+            .revoked_pubkeys
+            .insert(hogman_dag::Ed25519PublicKey(raw));
+    }
+
+    let err = save_authority_log_atomic(&log_path, &oversized)
+        .expect_err("oversized pin must fail before writing log");
+    assert!(
+        err.to_string().contains("exceeds maximum allowed size"),
+        "unexpected error: {err}"
+    );
+
+    // Crucial Sec P2-3 invariant: NEITHER log nor pin was modified on disk!
+    assert_eq!(
+        std::fs::read(&log_path).unwrap(),
+        orig_log,
+        "authority log on disk MUST NOT advance when companion pin fails size validation"
+    );
+    assert_eq!(
+        std::fs::read(&pin_path).unwrap(),
+        orig_pin,
+        "companion pin on disk MUST remain unchanged"
+    );
+
+    // Reloading still yields the consistent seq=1 state.
+    let (reloaded, _, _) = load_authority_log_from_file_with_pin(
+        &log_path,
+        &genesis_hash,
+        &genesis_pk_owner,
+        1,
+    )
+    .unwrap();
+    assert_eq!(reloaded.head_seq(), 1);
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

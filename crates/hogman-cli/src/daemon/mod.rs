@@ -7,6 +7,8 @@
 //!   periodic reconciliation loop
 //! - Live `NativeHostSnapshot` (`0600` Unix socket) and `AdminDashboardSnapshot` publishing.
 
+mod api_dial;
+mod api_dial_adapter;
 mod api_pobox;
 mod api_server;
 mod autorenew;
@@ -36,6 +38,21 @@ use std::time::Duration;
 
 use hogman_dag::{Ed25519PublicKey, GroupId};
 
+pub use api_dial::{
+    API_DIAL_DEFAULT_DIRECT_TIMEOUT_MS, API_DIAL_DEFAULT_RELAY_TIMEOUT_MS,
+    API_DIAL_HANDSHAKE_TIMEOUT, API_DIAL_MAX_TIMEOUT_MS, API_DIAL_MIN_TIMEOUT_MS,
+    API_DIAL_PRE_ACK_PIPELINING_MESSAGE, API_DIAL_SOCKET_FILE_NAME, API_DIAL_TOKEN_BUCKET_BURST,
+    API_DIAL_TOKEN_BUCKET_REFILL_PER_SEC, API_DIAL_UNIFORM_DENIED_MESSAGE, ApiDialError,
+    ApiDialErrorCode, ApiDialRequest, ApiDialServerLimits, MAX_API_DIAL_GLOBAL_STREAMS,
+    MAX_API_DIAL_HANDSHAKES, MAX_API_DIAL_PER_PEER_STREAMS, MAX_API_DIAL_REQUEST_BYTES,
+    default_api_dial_socket_path, resolve_api_dial_socket_path,
+};
+pub use api_dial_adapter::{
+    API_DIAL_IDLE_CONN_CLOSE_AFTER, API_DIAL_NEGATIVE_BACKOFF_INITIAL_MS,
+    API_DIAL_NEGATIVE_BACKOFF_MAX_MS, API_DIAL_PEER_CONNECT_BURST,
+    API_DIAL_PEER_CONNECT_REFILL_PER_SEC, MAX_API_DIAL_CACHED_CONNS_PER_PEN,
+    MAX_API_DIAL_CONNECT_WAITERS_PER_PEER,
+};
 pub use api_server::{
     API_HEADER_READ_TIMEOUT, API_POST_RATE_LIMIT_PER_MIN, API_READ_RATE_LIMIT_PER_MIN,
     API_SOCKET_DIR_NAME, API_SOCKET_FILE_NAME, ApiServerLimits, MAX_API_CONCURRENT_CONNS,
@@ -48,8 +65,9 @@ pub use autorenew::{
     run_autorenew_pass_for_pen,
 };
 pub use developer_api_config::{
-    DEVELOPER_API_CONFIG_FILENAME, DeveloperApiConfig, MAX_ALLOWED_PENS,
-    MAX_DEVELOPER_API_CONFIG_BYTES, developer_api_config_path, load_developer_api_config,
+    DEVELOPER_API_CONFIG_FILENAME, DeveloperApiConfig, MAX_ALLOWED_DIAL_SERVICES, MAX_ALLOWED_PENS,
+    MAX_DEVELOPER_API_CONFIG_BYTES, PenAllowMatch, developer_api_config_path,
+    load_developer_api_config,
 };
 pub use dials::{
     DIAL_BACKOFF_INITIAL, DIAL_BACKOFF_MAX, DIAL_BIND_ERROR_RETRY_INTERVAL,

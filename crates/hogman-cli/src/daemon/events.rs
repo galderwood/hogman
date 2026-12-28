@@ -104,8 +104,9 @@ pub enum DaemonEvent {
         peer_id: String,
         /// `"idle" | "connected" | "reconnecting" | "denied" | "bind_error" | "stopped"`
         state: String,
-        /// Optional fixed reason token: `"remote_closed" | "direct_loss" | "stream_denied" |
-        /// "peer_revoked" | "peer_not_host" | "pen_revoked" | "bind_error" | "removed"`
+        /// Optional fixed reason token: `"remote_closed" | "direct_loss" |
+        /// "relay_handshake_timeout" | "stream_denied" | "peer_revoked" | "peer_not_host" |
+        /// "pen_revoked" | "bind_error" | "removed"`
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
@@ -222,8 +223,8 @@ pub(super) struct PenEventSnapshot {
     pub owner_epoch: u64,
     pub gmk_epoch: u64,
     pub dir_seq: u64,
-    /// Active device pubkey -> `(handle, device_name)`.
-    pub members: BTreeMap<Ed25519PublicKey, (String, String)>,
+    /// Active device pubkey -> `(handle, device_name, is_host)`.
+    pub members: BTreeMap<Ed25519PublicKey, (String, String, bool)>,
     /// Share slug -> `(fqdn, host_pubkey, kind)`.
     pub shares: BTreeMap<String, (String, Ed25519PublicKey, HostShareKind)>,
     /// Advertised `ALPN_STREAM` service `(host_pubkey, slug)` -> `(http_identity, allow_relay)`.
@@ -243,16 +244,21 @@ impl PenEventSnapshot {
 
         let mut members = BTreeMap::new();
         if let Some(st) = authority {
-            for pk in st.active_devices().keys() {
+            for (pk, dev_rec) in st.active_devices() {
+                let is_host = dev_rec.is_host && st.is_host_active(pk);
                 let (handle, device_name) = dir
                     .and_then(|d| d.members.get(pk))
                     .map(|p| (p.handle.clone(), p.device_name.clone()))
                     .unwrap_or_else(|| (pk.to_hex()[..12].to_owned(), "device".to_owned()));
-                members.insert(*pk, (handle, device_name));
+                members.insert(*pk, (handle, device_name, is_host));
             }
         } else if let Some(d) = dir {
             for (pk, profile) in &d.members {
-                members.insert(*pk, (profile.handle.clone(), profile.device_name.clone()));
+                let is_host = *pk == rec.device_pubkey && rec.is_host;
+                members.insert(
+                    *pk,
+                    (profile.handle.clone(), profile.device_name.clone(), is_host),
+                );
             }
         }
 
@@ -294,7 +300,7 @@ pub(super) fn diff_pen_event_snapshots(
     let pen = &next.pen_slug;
     let gid = &next.group_id_hex;
 
-    for (pk, (handle, device_name)) in &next.members {
+    for (pk, (handle, device_name, _is_host)) in &next.members {
         if !prev.members.contains_key(pk) {
             out.push(DaemonEvent::MemberJoined {
                 pen: pen.clone(),
@@ -316,8 +322,15 @@ pub(super) fn diff_pen_event_snapshots(
         }
     }
 
+    let host_role_changed = next.members.iter().any(|(pk, (_, _, next_is_host))| {
+        prev.members
+            .get(pk)
+            .is_some_and(|(_, _, prev_is_host)| prev_is_host != next_is_host)
+    });
+
     if (prev.owner_epoch, prev.gmk_epoch, prev.dir_seq)
         != (next.owner_epoch, next.gmk_epoch, next.dir_seq)
+        || host_role_changed
     {
         out.push(DaemonEvent::DirectoryUpdated {
             pen: pen.clone(),
@@ -488,7 +501,7 @@ mod tests {
             owner_epoch: 1,
             gmk_epoch: 1,
             dir_seq: 1,
-            members: BTreeMap::from([(pk_a, ("alice".to_owned(), "laptop".to_owned()))]),
+            members: BTreeMap::from([(pk_a, ("alice".to_owned(), "laptop".to_owned(), false))]),
             shares: BTreeMap::from([(
                 "old".to_owned(),
                 (
@@ -508,7 +521,7 @@ mod tests {
             owner_epoch: 1,
             gmk_epoch: 2,
             dir_seq: 1,
-            members: BTreeMap::from([(pk_b, ("bob".to_owned(), "box".to_owned()))]),
+            members: BTreeMap::from([(pk_b, ("bob".to_owned(), "box".to_owned(), true))]),
             shares: BTreeMap::from([(
                 "new".to_owned(),
                 (
@@ -566,5 +579,58 @@ mod tests {
             DaemonEvent::StreamShareUpdated { slug, host_peer_id, action, .. }
                 if slug == "old-svc" && host_peer_id == &pk_a.to_hex() && action == "removed"
         )));
+    }
+
+    #[test]
+    fn diff_pen_event_snapshots_emits_directory_updated_on_is_host_toggle_for_unpublished_worker() {
+        let pk_worker = Ed25519SecretKey::generate().unwrap().public_key();
+        let gid_hex = GroupId::generate().unwrap().to_hex();
+
+        let prev = PenEventSnapshot {
+            pen_slug: "gpu-lab".to_owned(),
+            group_id_hex: gid_hex.clone(),
+            owner_epoch: 1,
+            gmk_epoch: 1,
+            dir_seq: 3,
+            members: BTreeMap::from([(
+                pk_worker,
+                ("worker".to_owned(), "gpu-1".to_owned(), true),
+            )]),
+            shares: BTreeMap::new(),
+            stream_services: BTreeMap::new(),
+        };
+
+        // Demoting `is_host` (`true -> false`) with identical epochs/dir_seq and zero published
+        // shares MUST still emit `directory_updated` so external pool routers re-query `/members`.
+        let mut demoted = prev.clone();
+        demoted.members.get_mut(&pk_worker).unwrap().2 = false;
+        let demote_events = diff_pen_event_snapshots(&prev, &demoted);
+        assert_eq!(
+            demote_events,
+            vec![DaemonEvent::DirectoryUpdated {
+                pen: "gpu-lab".to_owned(),
+                group_id: gid_hex.clone(),
+                owner_epoch: 1,
+                gmk_epoch: 1,
+                dir_seq: 3,
+                directory_etag: "1:1:3".to_owned(),
+            }]
+        );
+
+        // Promoting `is_host` (`false -> true`) likewise emits `directory_updated`.
+        let promote_events = diff_pen_event_snapshots(&demoted, &prev);
+        assert_eq!(promote_events.len(), 1);
+        assert!(matches!(
+            promote_events[0],
+            DaemonEvent::DirectoryUpdated {
+                owner_epoch: 1,
+                gmk_epoch: 1,
+                dir_seq: 3,
+                ..
+            }
+        ));
+
+        // Unchanged snapshot emits zero events.
+        assert!(diff_pen_event_snapshots(&prev, &prev).is_empty());
     }
 }

@@ -261,6 +261,7 @@ impl EmbeddedTestPen {
             shares,
             config_path: None,
             shares_file: None,
+            streams_file: None,
             pid_file: None,
             cert_status_file: None,
             max_streams_per_peer: 16,
@@ -1636,11 +1637,17 @@ fn s1_crate_boundary_hogman_hostd_never_depends_on_client_store_or_keychain() {
 
     // 2. Strict workspace-crate allowlist: `hogman-hostd` may ONLY depend on these local crates
     //    (blocks `hogman-cli`, `hogman-mobile`, `hogman-darwin-proc`, and any future client
-    //    store or keychain workspace crate).
-    let allowed_workspace_crates: BTreeSet<&str> =
-        ["hogman-hostd", "hogman-dag", "hogman-net", "hogman-acme"]
-            .into_iter()
-            .collect();
+    //    store or keychain workspace crate). `netwatch` is a local path patch of crates.io
+    //    `netwatch 0.20.3` (`crates/patches/netwatch`, `PERF-001`).
+    let allowed_workspace_crates: BTreeSet<&str> = [
+        "hogman-hostd",
+        "hogman-dag",
+        "hogman-net",
+        "hogman-acme",
+        "netwatch",
+    ]
+    .into_iter()
+    .collect();
     for pkg_name in &visited {
         let is_workspace_pkg = packages.get(pkg_name).is_some_and(|p| !p.has_source)
             || pkg_name.starts_with("hogman-");

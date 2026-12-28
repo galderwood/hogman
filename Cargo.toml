@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.11"
+version = "0.2.12"
 edition = "2024"
 rust-version = "1.91"
 license = "AGPL-3.0-only"
@@ -33,7 +33,9 @@ hogman-net = { path = "crates/hogman-net" }
 hogman-acme = { path = "crates/hogman-acme" }
 
 # Direct-first QUIC transport & relay (aligned 1.7.0 family, single noq stack)
-iroh = { version = "1.7.0", default-features = false, features = ["tls-aws-lc-rs", "platform-verifier", "fast-apple-datapath", "metrics"] }
+# Note: `fast-apple-datapath` is enabled strictly on `target_os = "macos"` inside `hogman-net`
+# (never iOS, avoiding private `sendmsg_x`/`recvmsg_x` symbols in `hogman-mobile`).
+iroh = { version = "1.7.0", default-features = false, features = ["tls-aws-lc-rs", "platform-verifier", "metrics"] }
 iroh-relay = { version = "1.7.0", default-features = false, features = ["tls-aws-lc-rs", "platform-verifier", "metrics"] }
 noq = { version = "1.7.0", default-features = false, features = ["aws-lc-rs", "rustls", "runtime-tokio", "platform-verifier"] }
 
@@ -97,3 +99,8 @@ rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs"
 [profile.release]
 strip = "symbols"
 lto = "thin"
+
+# Local path patch for PERF-001 (`netwatch 0.20.3` + macOS `set_apple_fast_path()` + zero-alloc
+# `UdpSender::poll_send` via `poll_send_noq`). See `crates/patches/netwatch/PATCH.md`.
+[patch.crates-io]
+netwatch = { path = "crates/patches/netwatch" }

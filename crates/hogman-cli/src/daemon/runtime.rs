@@ -27,9 +27,18 @@ use crate::native_host::NativeHostSnapshot;
 #[cfg(unix)]
 use crate::native_host::UnixDaemonSnapshotServer;
 use crate::ops::{self, SyncPenOutcome};
-use crate::state::{ClientStore, LocalFileKeychain, PenLifecycleStatus};
+use crate::state::{ClientStore, LocalFileKeychain, PenLifecycleStatus, ValidatedAuthorityCache};
 
 use super::DaemonConfig;
+#[cfg(unix)]
+use super::api_dial::{
+    ApiDialServerLimits, ApiDialServerState, BoundApiDialSocket, UnixApiDialServer,
+    unlink_owned_socket,
+};
+use super::api_dial::{ApiDialError, default_api_dial_socket_path, resolve_api_dial_socket_path};
+use super::api_dial_adapter::ApiDialPool;
+#[cfg(unix)]
+use super::api_dial_adapter::DaemonApiStreamDialer;
 #[cfg(unix)]
 use super::api_pobox::{DaemonApiPoboxSender, DaemonApiProxyPorts};
 #[cfg(unix)]
@@ -37,7 +46,7 @@ use super::api_server::{
     ApiServerLimits, ApiServerState, BoundApiSocket, UnixDeveloperApiServer,
 };
 use super::api_server::{default_api_socket_dir, default_api_socket_path};
-use super::developer_api_config::load_developer_api_config;
+use super::developer_api_config::{DeveloperApiConfig, PenAllowMatch, load_developer_api_config};
 use super::dials::{DialSupervisor, EphemeralDialEntry, MAX_PERSISTENT_DIALS_TOTAL};
 use super::events::{DaemonEventBus, PenEventSnapshot};
 use super::hosting::{
@@ -50,7 +59,8 @@ use super::reconcile::LockFreeSyncOutcome;
 use super::resolver::LivePenRouteTable;
 use super::revocation::evaluate_local_state_transition;
 use super::snapshots::{
-    AdminDashboardSnapshot, build_admin_dashboard_snapshot, build_native_host_snapshot,
+    AdminDashboardSnapshot, build_admin_dashboard_snapshot_with_cache,
+    build_native_host_snapshot_with_cache,
 };
 
 pub(super) struct RunningPen {
@@ -66,6 +76,7 @@ pub(super) struct RunningPen {
     pub(super) self_dial_slot: SelfDialSlot,
     pub(super) stream_registry: Arc<StreamHostRegistry>,
     pub(super) dial_supervisor: Arc<DialSupervisor>,
+    pub(super) api_dial_pool: Arc<ApiDialPool>,
     pub(super) ephemeral_dials: Arc<DashMap<u64, EphemeralDialEntry>>,
     pub(super) next_ephemeral_dial_id: AtomicU64,
     pub(super) embedded_host: Option<EmbeddedHostHandle>,
@@ -80,6 +91,7 @@ pub(super) struct RunningPen {
 impl Drop for RunningPen {
     fn drop(&mut self) {
         self.cancel.cancel();
+        self.api_dial_pool.shutdown_all();
         if let Some(sse_task) = self.sse_task.take() {
             sse_task.abort();
         }
@@ -99,6 +111,7 @@ impl Drop for RunningPen {
 pub(crate) struct DaemonInner {
     pub(crate) config: DaemonConfig,
     pub(crate) store_lock: Arc<Mutex<()>>,
+    pub(super) authority_cache: Arc<ValidatedAuthorityCache>,
     pub(super) reconcile_lock: Mutex<()>,
     pub(super) hosting_lock: Mutex<()>,
     pub(super) reconcile_notify: Arc<Notify>,
@@ -132,6 +145,8 @@ pub(crate) struct DaemonInner {
     ipc_server: Mutex<Option<UnixDaemonIpcServer>>,
     #[cfg(unix)]
     api_server: Mutex<Option<UnixDeveloperApiServer>>,
+    #[cfg(unix)]
+    api_dial_server: Mutex<Option<UnixApiDialServer>>,
     daemon_lock: std::sync::Mutex<Option<DaemonLockGuard>>,
     pub(super) cancel: CancellationToken,
 }
@@ -169,6 +184,44 @@ impl fmt::Debug for DaemonInner {
             .field("state_dir", &self.config.state_dir)
             .field("endpoint_mgr", &self.endpoint_mgr)
             .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+impl DaemonInner {
+    pub(super) fn new_for_test(state_dir: std::path::PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            config: DaemonConfig::new(state_dir),
+            store_lock: Arc::new(Mutex::new(())),
+            authority_cache: Arc::new(ValidatedAuthorityCache::new()),
+            reconcile_lock: Mutex::new(()),
+            hosting_lock: Mutex::new(()),
+            reconcile_notify: Arc::new(Notify::new()),
+            endpoint_mgr: Arc::new(PenEndpointManager::new()),
+            dial_guard: DialGuard::new(),
+            event_bus: DaemonEventBus::new(),
+            pen_event_state: std::sync::Mutex::new(HashMap::new()),
+            port_refcounts: std::sync::Mutex::new(HashMap::new()),
+            claimed_dial_tcp_binds: std::sync::Mutex::new(HashSet::new()),
+            persistent_dial_slots: Arc::new(Semaphore::new(MAX_PERSISTENT_DIALS_TOTAL)),
+            inbound_runtime: std::sync::Mutex::new(None),
+            active_pens: Mutex::new(HashMap::new()),
+            pen_teardown_gen: std::sync::Mutex::new(HashMap::new()),
+            pending_join_tasks: std::sync::Mutex::new(HashMap::new()),
+            store_watcher_task: Mutex::new(None),
+            shares_watcher_task: Mutex::new(None),
+            direct_hints: RwLock::new(HashMap::new()),
+            #[cfg(unix)]
+            snapshot_server: Mutex::new(None),
+            #[cfg(unix)]
+            ipc_server: Mutex::new(None),
+            #[cfg(unix)]
+            api_server: Mutex::new(None),
+            #[cfg(unix)]
+            api_dial_server: Mutex::new(None),
+            daemon_lock: std::sync::Mutex::new(None),
+            cancel: CancellationToken::new(),
+        })
     }
 }
 
@@ -267,11 +320,13 @@ impl DaemonRuntime {
     ) -> anyhow::Result<Self> {
         crate::dev_guard::ensure_not_prod_state_dir(&config.state_dir)?;
         hogman_net::ensure_crypto_provider();
+        let authority_cache = Arc::new(ValidatedAuthorityCache::new());
         let state_dir_for_prep = config.state_dir.clone();
         let (dial_guard, initial_snap, dev_api_cfg) = {
             let sock_path = config.socket_path.clone();
             let ipc_sock_path = config.ipc_socket_path.clone();
             let api_sock_path = config.api_socket_path.clone();
+            let cache_for_prep = Arc::clone(&authority_cache);
             tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
                 // B1 (S6/I-151): fail closed BEFORE migrating ACME storage or activating ANY pen
                 // endpoints if legacy hostd.json's pid_file names a live standalone hogman-hostd process.
@@ -305,8 +360,9 @@ impl DaemonRuntime {
                     }
                 }
 
-                // Condition 3 (`@swinherd` #5425) + Step 2 §3.2: block daemon <state_dir>,
-                // <state_dir>/api, api.sock, daemon.sock, and ipc.sock in live DialGuard.
+                // Condition 3 (`@swinherd` #5425) + Step 2 §3.2 + Compute Substrate v4 §4.1:
+                // block daemon <state_dir>, <state_dir>/api, api.sock, dial.sock, daemon.sock,
+                // and ipc.sock in live DialGuard.
                 let mut unix_prefixes = vec![state_dir_for_prep.clone()];
                 if let Ok(canon) = std::fs::canonicalize(&state_dir_for_prep)
                     && !unix_prefixes.contains(&canon)
@@ -315,7 +371,15 @@ impl DaemonRuntime {
                 }
                 let default_api_dir = default_api_socket_dir(&state_dir_for_prep);
                 let default_api_sock = default_api_socket_path(&state_dir_for_prep);
-                for p in [default_api_dir, default_api_sock] {
+                let default_dial_sock = default_api_dial_socket_path(&state_dir_for_prep);
+                let resolved_dial_sock =
+                    resolve_api_dial_socket_path(&state_dir_for_prep, api_sock_path.as_deref());
+                for p in [
+                    default_api_dir,
+                    default_api_sock,
+                    default_dial_sock,
+                    resolved_dial_sock.clone(),
+                ] {
                     if !unix_prefixes.contains(&p) {
                         unix_prefixes.push(p);
                     }
@@ -348,8 +412,28 @@ impl DaemonRuntime {
                     warn!("{msg}");
                 }
 
+                // Sec P1-1: unconditionally unlink stale api.sock / dial.sock on daemon startup
+                // whenever disabled (strict owner-UID + symlink_metadata().is_socket(), never
+                // following symlinks). `developer_api.json` is startup-loaded (restart required).
+                #[cfg(unix)]
+                {
+                    let resolved_api_sock = api_sock_path
+                        .clone()
+                        .unwrap_or_else(|| default_api_socket_path(&state_dir_for_prep));
+                    if !dev_api_cfg.enabled {
+                        unlink_owned_socket(&resolved_api_sock);
+                    }
+                    if !dev_api_cfg.is_dial_enabled() {
+                        unlink_owned_socket(&resolved_dial_sock);
+                    }
+                }
+
                 let store = ClientStore::open(state_dir_for_prep)?;
-                let initial_snap = build_native_host_snapshot(&store, &HashMap::new());
+                let initial_snap = build_native_host_snapshot_with_cache(
+                    &store,
+                    &HashMap::new(),
+                    Some(&cache_for_prep),
+                );
                 Ok((dial_guard, initial_snap, dev_api_cfg))
             })
             .await
@@ -378,6 +462,7 @@ impl DaemonRuntime {
         let inner = Arc::new(DaemonInner {
             config,
             store_lock: Arc::new(Mutex::new(())),
+            authority_cache,
             reconcile_lock: Mutex::new(()),
             hosting_lock: Mutex::new(()),
             reconcile_notify: Arc::new(Notify::new()),
@@ -401,6 +486,8 @@ impl DaemonRuntime {
             ipc_server: Mutex::new(None),
             #[cfg(unix)]
             api_server: Mutex::new(None),
+            #[cfg(unix)]
+            api_dial_server: Mutex::new(None),
             daemon_lock: std::sync::Mutex::new(Some(daemon_lock)),
             cancel: CancellationToken::new(),
         });
@@ -428,7 +515,9 @@ impl DaemonRuntime {
             .await
             .map_err(|err| anyhow::anyhow!("initial pen listing task panicked: {err}"))??
         };
+        const MAX_CONCURRENT_STARTUP_SYNCS: usize = 8;
         let now_unix = ops::unix_now_secs();
+        let mut to_sync: Vec<(GroupId, bool)> = Vec::with_capacity(initial_pens.len());
         for (group_id, is_pending, expires_at_opt) in initial_pens {
             if is_pending
                 && let Some(exp) = expires_at_opt
@@ -437,45 +526,62 @@ impl DaemonRuntime {
                 inner.cleanup_expired_pending_pen(&group_id).await;
                 continue;
             }
-            match inner.sync_pen_lock_free(group_id, is_pending).await {
-                Ok(LockFreeSyncOutcome::PenRemovedLocally) => {
-                    debug!(
-                        group_id = %group_id.to_hex(),
-                        "daemon initial sync: pen removed locally"
-                    );
+            to_sync.push((group_id, is_pending));
+        }
+        let mut startup_syncs = tokio::task::JoinSet::new();
+        for (group_id, is_pending) in to_sync {
+            while startup_syncs.len() >= MAX_CONCURRENT_STARTUP_SYNCS {
+                if let Some(Err(err)) = startup_syncs.join_next().await {
+                    warn!(%err, "daemon initial pen sync task panicked");
                 }
-                Ok(LockFreeSyncOutcome::Applied(res)) => {
-                    let (out, _, _, _, _, _) = *res;
-                    if is_pending && out.registry_access_denied && !out.revoked {
+            }
+            let inner_sync = Arc::clone(&inner);
+            startup_syncs.spawn(async move {
+                match inner_sync.sync_pen_lock_free(group_id, is_pending).await {
+                    Ok(LockFreeSyncOutcome::PenRemovedLocally) => {
                         debug!(
                             group_id = %group_id.to_hex(),
-                            "daemon initial sync: pending join awaiting owner approval"
-                        );
-                    } else {
-                        debug!(
-                            pen = %out.pen_slug,
-                            head_seq = out.head_seq,
-                            revoked = out.revoked,
-                            frozen = out.frozen,
-                            "daemon initial pen sync finished"
+                            "daemon initial sync: pen removed locally"
                         );
                     }
-                }
-                Err(err) => {
-                    if is_pending {
-                        debug!(
-                            group_id = %group_id.to_hex(),
-                            %err,
-                            "daemon initial pending-join sync deferred; background poller will retry"
-                        );
-                    } else {
-                        warn!(
-                            group_id = %group_id.to_hex(),
-                            %err,
-                            "daemon initial pen sync unreachable/failed; serving offline from persisted state"
-                        );
+                    Ok(LockFreeSyncOutcome::Applied(res)) => {
+                        let (out, _, _, _, _, _) = *res;
+                        if is_pending && out.registry_access_denied && !out.revoked {
+                            debug!(
+                                group_id = %group_id.to_hex(),
+                                "daemon initial sync: pending join awaiting owner approval"
+                            );
+                        } else {
+                            debug!(
+                                pen = %out.pen_slug,
+                                head_seq = out.head_seq,
+                                revoked = out.revoked,
+                                frozen = out.frozen,
+                                "daemon initial pen sync finished"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        if is_pending {
+                            debug!(
+                                group_id = %group_id.to_hex(),
+                                %err,
+                                "daemon initial pending-join sync deferred; background poller will retry"
+                            );
+                        } else {
+                            warn!(
+                                group_id = %group_id.to_hex(),
+                                %err,
+                                "daemon initial pen sync unreachable/failed; serving offline from persisted state"
+                            );
+                        }
                     }
                 }
+            });
+        }
+        while let Some(res) = startup_syncs.join_next().await {
+            if let Err(err) = res {
+                warn!(%err, "daemon initial pen sync task panicked");
             }
         }
 
@@ -501,6 +607,46 @@ impl DaemonRuntime {
             *runtime.inner.ipc_server.lock().await = Some(srv);
         }
 
+        // Opt-in `<state_dir>/api/dial.sock` programmatic stream dial server (v4 §4, `#5608`):
+        // Fails closed to OFF unless `enabled && !allowed_pens.is_empty() && !allowed_dial_services.is_empty()`,
+        // and never takes down daemon sync if binding fails.
+        #[cfg(unix)]
+        let mut dial_socket_available = false;
+        #[cfg(unix)]
+        if dev_api_cfg.is_dial_enabled() {
+            let dial_sock_path = resolve_api_dial_socket_path(
+                &runtime.inner.config.state_dir,
+                runtime.inner.config.api_socket_path.as_deref(),
+            );
+            match BoundApiDialSocket::bind(dial_sock_path.clone()) {
+                Ok(bound) => {
+                    let dial_state = Arc::new(ApiDialServerState::new(
+                        dev_api_cfg.clone(),
+                        Arc::new(DaemonApiStreamDialer::new(
+                            Arc::downgrade(&runtime.inner),
+                            dev_api_cfg.clone(),
+                        )),
+                        ApiDialServerLimits::default(),
+                        runtime.inner.cancel.child_token(),
+                    ));
+                    let srv = UnixApiDialServer::start(bound, dial_state);
+                    *runtime.inner.api_dial_server.lock().await = Some(srv);
+                    dial_socket_available = true;
+                    info!(
+                        socket = %dial_sock_path.display(),
+                        "started opt-in programmatic stream dial Unix socket server"
+                    );
+                }
+                Err(err) => {
+                    warn!(
+                        socket = %dial_sock_path.display(),
+                        %err,
+                        "failed binding opt-in developer dial.sock; continuing with dial.sock disabled"
+                    );
+                }
+            }
+        }
+
         // Opt-in `<state_dir>/api/api.sock` HTTP/JSON server (`§3.2`, `#5608`):
         // Fails closed to OFF if `developer_api.json` is absent, disabled, or invalid,
         // and never takes down daemon sync if binding fails.
@@ -517,11 +663,14 @@ impl DaemonRuntime {
                     let api_state = Arc::new(ApiServerState::new(
                         runtime.inner.config.state_dir.clone(),
                         Arc::clone(&runtime.inner.store_lock),
+                        Arc::clone(&runtime.inner.authority_cache),
                         dev_api_cfg,
+                        dial_socket_available,
                         runtime.inner.event_bus.clone(),
                         Arc::new(DaemonApiPoboxSender::new(
                             runtime.inner.config.state_dir.clone(),
                             Arc::clone(&runtime.inner.store_lock),
+                            Arc::clone(&runtime.inner.authority_cache),
                             runtime.inner.config.allow_insecure_http,
                         )),
                         Arc::new(DaemonApiProxyPorts::new(Arc::downgrade(
@@ -684,6 +833,12 @@ impl DaemonRuntime {
         self.inner.api_server.lock().await.is_some()
     }
 
+    /// Returns `true` iff the opt-in `<state_dir>/api/dial.sock` server is running.
+    #[cfg(unix)]
+    pub async fn is_api_dial_server_running(&self) -> bool {
+        self.inner.api_dial_server.lock().await.is_some()
+    }
+
     /// Returns a map of currently active running pen `GroupId -> proxy_port`.
     pub async fn active_pen_ports(&self) -> HashMap<GroupId, u16> {
         self.inner.active_ports_map().await
@@ -800,16 +955,17 @@ impl DaemonInner {
 
         let _guard = self.store_lock.lock().await;
         let state_dir = self.config.state_dir.clone();
+        let authority_cache = Arc::clone(&self.authority_cache);
         let disk_confirmed = tokio::task::spawn_blocking(move || {
             let mut extra = HashSet::new();
-            let Ok(mut store) = ClientStore::open(state_dir.clone()) else {
+            let Ok(store) = ClientStore::open(state_dir.clone()) else {
                 return extra;
             };
             for gid in needs_disk_check {
                 let Some(rec) = store.get_pen(&gid).cloned() else {
                     continue;
                 };
-                let host_active = match store.load_pen_authority_log(&gid) {
+                let host_active = match authority_cache.get_or_load_readonly(&store, &rec) {
                     Ok(Some(st)) => {
                         st.is_host_active(&rec.device_pubkey)
                             && !st.is_frozen()
@@ -917,12 +1073,157 @@ impl DaemonInner {
             .collect()
     }
 
+    /// Returns the set of `pen_slug`s currently shared by more than one non-cancelled active pen
+    /// strictly from in-memory `active_pens` (`Sec P1-2`, zero `store_lock`, zero disk I/O).
+    pub(super) async fn colliding_active_pen_slugs(&self) -> HashSet<String> {
+        let pens = self.active_pens.lock().await;
+        let mut counts: HashMap<&str, usize> = HashMap::new();
+        for running in pens.values() {
+            if !running.cancel.is_cancelled() {
+                *counts.entry(running.pen_slug.as_str()).or_insert(0) += 1;
+            }
+        }
+        counts
+            .into_iter()
+            .filter(|&(_, count)| count > 1)
+            .map(|(slug, _)| slug.to_owned())
+            .collect()
+    }
+
+    /// Narrow lock-free-of-store helper invoked by [`DaemonApiStreamDialer`] (`#5608`):
+    /// resolves `raw_pen` (slug or 64-hex `GroupId`) strictly from in-memory `active_pens` and
+    /// `direct_hints`, enforcing `DeveloperApiConfig::pen_allow_match` and `Sec P1-2`
+    /// slug-collision fail-closed `conflict` even when addressed by 64-hex `GroupId`.
+    pub(super) async fn resolve_api_dial_target(
+        &self,
+        raw_pen: &str,
+        peer_id: Ed25519PublicKey,
+        cfg: &DeveloperApiConfig,
+    ) -> Result<(Arc<ApiDialPool>, Vec<SocketAddr>), ApiDialError> {
+        if !cfg.is_dial_enabled() {
+            return Err(ApiDialError::forbidden(
+                "dial.sock is disabled in developer_api.json",
+            ));
+        }
+
+        let is_gid = raw_pen.len() == 64
+            && raw_pen
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        let parsed_gid = if is_gid {
+            Some(
+                GroupId::from_hex(raw_pen)
+                    .map_err(|_| ApiDialError::bad_request("invalid 64-hex group_id"))?,
+            )
+        } else {
+            None
+        };
+
+        let (gid, pool) = {
+            let pens = self.active_pens.lock().await;
+            let mut active_slug_counts: HashMap<&str, usize> = HashMap::new();
+            for running in pens.values() {
+                if !running.cancel.is_cancelled() {
+                    *active_slug_counts
+                        .entry(running.pen_slug.as_str())
+                        .or_insert(0) += 1;
+                }
+            }
+
+            if let Some(gid) = parsed_gid {
+                match pens.get(&gid).filter(|r| !r.cancel.is_cancelled()) {
+                    Some(running) => match cfg.pen_allow_match(&gid, &running.pen_slug) {
+                        PenAllowMatch::Denied => {
+                            return Err(ApiDialError::forbidden(
+                                "pen is not permitted by developer_api.json allowed_pens",
+                            ));
+                        }
+                        PenAllowMatch::SlugOnly
+                            if active_slug_counts
+                                .get(running.pen_slug.as_str())
+                                .copied()
+                                .unwrap_or(0)
+                                > 1 =>
+                        {
+                            return Err(ApiDialError::conflict(format!(
+                                "multiple active pens share slug '{}'; pin the 64-hex group_id in developer_api.json allowed_pens",
+                                running.pen_slug
+                            )));
+                        }
+                        PenAllowMatch::Explicit | PenAllowMatch::SlugOnly => {
+                            (gid, Arc::clone(&running.api_dial_pool))
+                        }
+                    },
+                    None => {
+                        if !cfg.is_pen_allowed(&gid, "") {
+                            return Err(ApiDialError::forbidden(
+                                "pen is not permitted by developer_api.json allowed_pens",
+                            ));
+                        }
+                        return Err(ApiDialError::not_found("pen is not active"));
+                    }
+                }
+            } else {
+                let matching: Vec<(GroupId, &RunningPen)> = pens
+                    .iter()
+                    .filter(|(_, r)| !r.cancel.is_cancelled() && r.pen_slug == raw_pen)
+                    .map(|(g, r)| (*g, r))
+                    .collect();
+
+                if matching.len() > 1 {
+                    let any_allowed = matching
+                        .iter()
+                        .any(|(g, r)| cfg.is_pen_allowed(g, &r.pen_slug));
+                    if !any_allowed {
+                        return Err(ApiDialError::forbidden(
+                            "pen is not permitted by developer_api.json allowed_pens",
+                        ));
+                    }
+                    return Err(ApiDialError::conflict(format!(
+                        "multiple active pens share slug '{raw_pen}'; specify the 64-hex group_id"
+                    )));
+                }
+
+                if let Some(&(gid, running)) = matching.first() {
+                    if !cfg.is_pen_allowed(&gid, &running.pen_slug) {
+                        return Err(ApiDialError::forbidden(
+                            "pen is not permitted by developer_api.json allowed_pens",
+                        ));
+                    }
+                    (gid, Arc::clone(&running.api_dial_pool))
+                } else {
+                    let dummy_gid = GroupId([0u8; 32]);
+                    if !cfg.is_pen_allowed(&dummy_gid, raw_pen) {
+                        return Err(ApiDialError::forbidden(
+                            "pen is not permitted by developer_api.json allowed_pens",
+                        ));
+                    }
+                    return Err(ApiDialError::not_found("pen is not active"));
+                }
+            }
+        };
+
+        let extra_direct_hints = self
+            .direct_hints
+            .read()
+            .expect("direct_hints lock poisoned")
+            .get(&gid)
+            .and_then(|m| m.get(&peer_id))
+            .cloned()
+            .unwrap_or_default();
+
+        Ok((pool, extra_direct_hints))
+    }
+
     async fn build_current_admin_snapshot(&self) -> AdminDashboardSnapshot {
         let ports = self.active_ports_map().await;
         let _guard = self.store_lock.lock().await;
         let state_dir = self.config.state_dir.clone();
+        let authority_cache = Arc::clone(&self.authority_cache);
         match tokio::task::spawn_blocking(move || match ClientStore::open(state_dir) {
-            Ok(mut store) => build_admin_dashboard_snapshot(&mut store, &ports),
+            Ok(store) => {
+                build_admin_dashboard_snapshot_with_cache(&store, &ports, &authority_cache)
+            }
             Err(err) => {
                 tracing::warn!(%err, "daemon failed opening client store for admin snapshot");
                 AdminDashboardSnapshot {
@@ -948,8 +1249,11 @@ impl DaemonInner {
         let ports = self.active_ports_map().await;
         let _guard = self.store_lock.lock().await;
         let state_dir = self.config.state_dir.clone();
+        let authority_cache = Arc::clone(&self.authority_cache);
         tokio::task::spawn_blocking(move || match ClientStore::open(state_dir) {
-            Ok(store) => build_native_host_snapshot(&store, &ports),
+            Ok(store) => {
+                build_native_host_snapshot_with_cache(&store, &ports, Some(&authority_cache))
+            }
             Err(err) => {
                 tracing::warn!(%err, "daemon failed opening client store for native snapshot");
                 NativeHostSnapshot::v2(Vec::new())
@@ -967,8 +1271,13 @@ impl DaemonInner {
         let native_snap = {
             let _guard = self.store_lock.lock().await;
             let state_dir = self.config.state_dir.clone();
+            let authority_cache = Arc::clone(&self.authority_cache);
             tokio::task::spawn_blocking(move || match ClientStore::open(state_dir) {
-                Ok(store) => Some(build_native_host_snapshot(&store, &ports)),
+                Ok(store) => Some(build_native_host_snapshot_with_cache(
+                    &store,
+                    &ports,
+                    Some(&authority_cache),
+                )),
                 Err(err) => {
                     warn!(%err, "failed opening ClientStore while publishing daemon snapshots");
                     None
@@ -1012,6 +1321,10 @@ impl DaemonInner {
 
         #[cfg(unix)]
         {
+            let api_dial = self.api_dial_server.lock().await.take();
+            if let Some(srv) = api_dial {
+                srv.shutdown().await;
+            }
             let api = self.api_server.lock().await.take();
             if let Some(srv) = api {
                 srv.shutdown().await;
@@ -1035,6 +1348,7 @@ impl DaemonInner {
         let mut endpoint_ports_to_remove = Vec::new();
         for mut running in drained {
             running.cancel.cancel();
+            running.api_dial_pool.shutdown_all();
             running.dial_supervisor.shutdown(None).await;
             running.ephemeral_dials.clear();
             running

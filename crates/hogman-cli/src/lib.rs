@@ -179,14 +179,32 @@ fn print_cli_error(err: &anyhow::Error) {
     eprintln!("{}", cli::format_cli_error(err, use_color, wrap_width));
 }
 
-async fn async_entrypoint(raw_args: Vec<OsString>) -> ExitCode {
-    hogman_net::ensure_crypto_provider();
+/// Default `tracing_subscriber::EnvFilter` directive for `hogman daemon` when `RUST_LOG`
+/// is unset (`FRIC-022`): keeps general daemon logs at `warn` while enabling opt-in
+/// `hogman::stream_request` logs (`hogman listen --persist --log-requests`) at `info`.
+pub const DEFAULT_DAEMON_TRACING_FILTER: &str = "warn,hogman::stream_request=info";
+
+/// Builds the default [`EnvFilter`] for `hogman daemon` when `RUST_LOG` is unset.
+pub fn default_daemon_env_filter() -> EnvFilter {
+    EnvFilter::new(DEFAULT_DAEMON_TRACING_FILTER)
+}
+
+fn init_cli_tracing(is_daemon: bool) {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        if is_daemon {
+            default_daemon_env_filter()
+        } else {
+            EnvFilter::new("warn")
+        }
+    });
     let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("warn")),
-        )
+        .with_env_filter(filter)
         .with_writer(tui::tracing_sink::TuiAwareMakeWriter)
         .try_init();
+}
+
+async fn async_entrypoint(raw_args: Vec<OsString>) -> ExitCode {
+    hogman_net::ensure_crypto_provider();
 
     // Multi-call Native Messaging dispatch: when invoked as `hogman-native-host`
     // (or `hogman-native-host.exe`) by Chrome/Brave/Edge/Arc/Vivaldi/Firefox/LibreWolf,
@@ -195,6 +213,7 @@ async fn async_entrypoint(raw_args: Vec<OsString>) -> ExitCode {
     if let Some((argv0, rest)) = raw_args.split_first()
         && native_host::is_native_host_argv0(argv0)
     {
+        init_cli_tracing(false);
         if let Err(err) = Box::pin(cli::run_native_host_multicall(rest)).await {
             print_cli_error(&err);
             return ExitCode::FAILURE;
@@ -215,6 +234,7 @@ async fn async_entrypoint(raw_args: Vec<OsString>) -> ExitCode {
             return ExitCode::from(u8::try_from(code).unwrap_or(1));
         }
     };
+    init_cli_tracing(matches!(parsed.command, cli::Commands::Daemon { .. }));
     if let Err(err) = Box::pin(cli::run_cli(parsed)).await {
         print_cli_error(&err);
         return ExitCode::FAILURE;
@@ -388,5 +408,85 @@ mod entrypoint_tests {
         assert!(!rendered.contains("hoginv_secret123"));
         assert!(!rendered.contains("PIG-AB12-CD34"));
         assert!(!rendered.contains('\x1b'));
+    }
+
+    #[test]
+    fn fric022_default_daemon_env_filter_enables_stream_request_info_and_keeps_general_warn() {
+        use std::io;
+        use std::sync::{Arc, Mutex};
+
+        use tracing_subscriber::fmt::MakeWriter;
+
+        #[derive(Clone)]
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+        struct BufWriter(Arc<Mutex<Vec<u8>>>);
+
+        impl io::Write for BufWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> MakeWriter<'a> for SharedBuf {
+            type Writer = BufWriter;
+            fn make_writer(&'a self) -> Self::Writer {
+                BufWriter(Arc::clone(&self.0))
+            }
+        }
+
+        let filter = default_daemon_env_filter();
+        let rendered_filter = filter.to_string();
+        assert!(
+            rendered_filter.contains("hogman::stream_request=info"),
+            "default daemon EnvFilter must include hogman::stream_request=info: {rendered_filter}"
+        );
+        assert!(
+            rendered_filter.contains("warn"),
+            "default daemon EnvFilter must keep general logs at warn: {rendered_filter}"
+        );
+
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_env_filter(default_daemon_env_filter())
+            .with_ansi(false)
+            .with_writer(SharedBuf(Arc::clone(&buf)))
+            .finish();
+
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::info!(
+                target: "hogman::stream_request",
+                service = "demo-svc",
+                peer = "0123456789ab",
+                outcome = "accepted",
+                "ALPN_STREAM request"
+            );
+            tracing::info!(
+                target: "hogman_cli::daemon",
+                "suppressed general daemon info"
+            );
+            tracing::warn!(
+                target: "hogman_cli::daemon",
+                "visible general daemon warn"
+            );
+        });
+
+        let out = String::from_utf8(buf.lock().unwrap().clone()).unwrap();
+        assert!(
+            out.contains("ALPN_STREAM request") && out.contains("demo-svc"),
+            "hogman::stream_request=info event must be emitted by default daemon filter: {out:?}"
+        );
+        assert!(
+            !out.contains("suppressed general daemon info"),
+            "general daemon INFO must remain suppressed under default daemon filter: {out:?}"
+        );
+        assert!(
+            out.contains("visible general daemon warn"),
+            "general daemon WARN must be emitted under default daemon filter: {out:?}"
+        );
     }
 }

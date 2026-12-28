@@ -288,3 +288,155 @@ async fn real_loopback_alpn_game_direct_barrier_and_udp_framer() {
     client_ep.shutdown().await;
     server_ep.shutdown().await;
 }
+
+#[tokio::test]
+async fn fric024_unreachable_peer_returns_handshake_timeout_not_direct_path_required() {
+    use crate::endpoint::{CaRootMode, ManagedPenEndpoint, PenEndpointConfig};
+    use crate::{NetError, ensure_crypto_provider};
+
+    ensure_crypto_provider();
+    let pen_id = [0x44; 32];
+
+    let mut client_cfg = PenEndpointConfig::new(pen_id, [11u8; 32], Vec::new());
+    client_cfg.allow_relay_disabled = true;
+    client_cfg.ca_mode = CaRootMode::Embedded {
+        extra_roots: Vec::new(),
+    };
+    client_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+    let client_ep = ManagedPenEndpoint::bind(client_cfg).await.unwrap();
+
+    // Bind and immediately shut down a ghost peer so QUIC handshake never completes.
+    let mut ghost_cfg = PenEndpointConfig::new(pen_id, [12u8; 32], Vec::new());
+    ghost_cfg.allow_relay_disabled = true;
+    ghost_cfg.ca_mode = CaRootMode::Embedded {
+        extra_roots: Vec::new(),
+    };
+    ghost_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+    let ghost_ep = ManagedPenEndpoint::bind(ghost_cfg).await.unwrap();
+    let ghost_addr = ghost_ep.endpoint().addr();
+    ghost_ep.shutdown().await;
+
+    let err = connect_game_direct_only_with_budget(
+        client_ep.endpoint(),
+        ghost_addr,
+        Duration::from_millis(250),
+    )
+    .await
+    .expect_err("unreachable peer must fail closed");
+    assert!(
+        matches!(err, NetError::HandshakeTimeout),
+        "relay/QUIC handshake timeout must return NetError::HandshakeTimeout, got {err:?}"
+    );
+
+    client_ep.shutdown().await;
+}
+
+#[tokio::test]
+async fn fric024_pre_qnt_handshake_error_retries_once_and_single_qnt_window_is_not_split() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::endpoint::{CaRootMode, ManagedPenEndpoint, PenEndpointConfig};
+    use crate::{NetError, ensure_crypto_provider};
+
+    ensure_crypto_provider();
+    // Production barrier budget must accommodate noq-proto 1.7.0's ~4.1 s 9-probe QNT round.
+    assert!(DIRECT_BARRIER_TIMEOUT >= Duration::from_secs(5));
+
+    let pen_id = [0x45; 32];
+    let mut server_cfg = PenEndpointConfig::new(pen_id, [21u8; 32], Vec::new());
+    server_cfg.allow_relay_disabled = true;
+    server_cfg.ca_mode = CaRootMode::Embedded {
+        extra_roots: Vec::new(),
+    };
+    server_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+    let server_ep = ManagedPenEndpoint::bind(server_cfg).await.unwrap();
+
+    let mut client_cfg = PenEndpointConfig::new(pen_id, [22u8; 32], Vec::new());
+    client_cfg.allow_relay_disabled = true;
+    client_cfg.ca_mode = CaRootMode::Embedded {
+        extra_roots: Vec::new(),
+    };
+    client_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+    let client_ep = ManagedPenEndpoint::bind(client_cfg).await.unwrap();
+
+    let server_addr = server_ep.endpoint().addr();
+
+    // Case 1: Server refuses Attempt 1 pre-QNT (`incoming.refuse()`), then accepts Attempt 2.
+    // Client MUST retry once with remaining budget and succeed on Attempt 2.
+    let incoming_count = Arc::new(AtomicUsize::new(0));
+    let incoming_count_srv = Arc::clone(&incoming_count);
+    let srv_ep1 = server_ep.clone();
+    let srv_task1 = tokio::spawn(async move {
+        let first = srv_ep1.endpoint().accept().await.unwrap();
+        incoming_count_srv.fetch_add(1, Ordering::SeqCst);
+        first.refuse();
+
+        let second = srv_ep1.endpoint().accept().await.unwrap();
+        incoming_count_srv.fetch_add(1, Ordering::SeqCst);
+        let conn = second.await.unwrap();
+        enforce_server_direct_only(&conn).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+    });
+
+    let conn = connect_game_direct_only_with_budget(
+        client_ep.endpoint(),
+        server_addr.clone(),
+        Duration::from_secs(3),
+    )
+    .await
+    .expect("pre-QNT refused handshake must retry once and succeed on attempt 2");
+    assert!(is_direct_selected(&conn));
+    assert_eq!(
+        incoming_count.load(Ordering::SeqCst),
+        2,
+        "expected exactly 1 pre-QNT retry (2 total handshakes)"
+    );
+    conn.close(0u32.into(), b"done");
+    srv_task1.await.unwrap();
+
+    // Case 2: Server delays accepting Attempt 1 past half of `total_timeout` (450 ms of 900 ms).
+    // Without the old 50%/2.5 s split, Attempt 1 must NOT be killed mid-flight and server must
+    // see ONLY 1 incoming connection!
+    let delayed_count = Arc::new(AtomicUsize::new(0));
+    let delayed_count_srv = Arc::clone(&delayed_count);
+    let srv_ep2 = server_ep.clone();
+    let srv_task2 = tokio::spawn(async move {
+        let first = srv_ep2.endpoint().accept().await.unwrap();
+        delayed_count_srv.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        let conn = first.await.unwrap();
+        enforce_server_direct_only(&conn).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+    });
+
+    let conn2 = connect_game_direct_only_with_budget(
+        client_ep.endpoint(),
+        server_addr,
+        Duration::from_millis(1200),
+    )
+    .await
+    .expect("single connection must receive full budget without mid-budget abort");
+    assert!(is_direct_selected(&conn2));
+    assert_eq!(
+        delayed_count.load(Ordering::SeqCst),
+        1,
+        "single-budget connect must not split and open a second connection"
+    );
+
+    // Case 3: Closing a connection before direct path selection causes `wait_for_direct_path`
+    // to fail closed with `NetError::DirectPathRequired` (distinct from `HandshakeTimeout`).
+    conn2.close(0u32.into(), b"closed-before-barrier");
+    let _ = conn2.closed().await;
+    let barrier_err = wait_for_direct_path(&conn2, Duration::from_millis(50))
+        .await
+        .expect_err("closed connection without direct path must return DirectPathRequired");
+    assert!(
+        matches!(barrier_err, NetError::DirectPathRequired),
+        "expected DirectPathRequired from wait_for_direct_path, got {barrier_err:?}"
+    );
+
+    srv_task2.await.unwrap();
+    client_ep.shutdown().await;
+    server_ep.shutdown().await;
+}

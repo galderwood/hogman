@@ -32,10 +32,10 @@ pub const GAME_DATAGRAM_SEND_BUFFER_BYTES: usize = 32 * 1024;
 pub const GAME_DATAGRAM_RECEIVE_BUFFER_BYTES: usize = 256 * 1024;
 
 /// Authoritative Direct-Path Barrier total budget (5 s).
+///
+/// Sized `>= 5 s` so `noq-proto 1.7.0`'s ~4.1 s 9-probe QNT holepunch round always runs to
+/// completion on a single connection without truncation (`FRIC-024`).
 pub const DIRECT_BARRIER_TIMEOUT: Duration = Duration::from_secs(5);
-
-/// Elapsed threshold at which the client opens 1 fresh retry connection (2.5 s).
-pub const DIRECT_BARRIER_RETRY_AT: Duration = Duration::from_millis(2500);
 
 /// Application QUIC close code sent when a game connection loses its direct path.
 pub const GAME_CLOSE_CODE_RELAY_FALLBACK: u32 = 0x4741_4D01;
@@ -197,15 +197,41 @@ impl DirectPathGuard {
     }
 }
 
-/// Authoritative Direct-Path Barrier helper for an established `ALPN_GAME` connection.
+fn format_direct_barrier_paths(conn: &Connection) -> (Vec<String>, bool) {
+    let mut paths = Vec::new();
+    let mut has_relay = false;
+    for p in conn.paths().iter() {
+        if p.is_relay() {
+            has_relay = true;
+        }
+        let kind = if p.is_ip() {
+            "ip"
+        } else if p.is_relay() {
+            "relay"
+        } else {
+            "other"
+        };
+        let state = if p.is_selected() { "selected" } else { "backup" };
+        paths.push(format!(
+            "id={} kind={kind} state={state} remote={:?} rtt_ms={}",
+            p.id(),
+            p.remote_addr(),
+            p.rtt().as_millis()
+        ));
+    }
+    (paths, has_relay)
+}
+
+/// Authoritative Direct-Path Barrier helper for an established `ALPN_GAME` or direct-only
+/// `ALPN_STREAM` connection.
 ///
 /// Waits up to `timeout` for a direct IP path to become selected. On timeout or closure
-/// without a direct IP path, immediately closes `conn` and returns
-/// [`NetError::DirectPathRequired`] so zero game bytes are ever relayed.
+/// without a direct IP path, logs `conn.paths()` and relay state, immediately closes `conn`,
+/// and returns [`NetError::DirectPathRequired`] so zero application bytes are ever relayed.
 pub async fn wait_for_direct_path(conn: &Connection, timeout: Duration) -> Result<()> {
     // Subscribe BEFORE checking snapshot so no transition is missed.
     let mut events = conn.path_events();
-    if is_direct_selected(conn) {
+    if conn.close_reason().is_none() && is_direct_selected(conn) {
         return Ok(());
     }
 
@@ -215,7 +241,9 @@ pub async fn wait_for_direct_path(conn: &Connection, timeout: Duration) -> Resul
                 PathEvent::Selected { remote_addr, .. } if remote_addr.is_ip() => {
                     return Ok(());
                 }
-                PathEvent::Lagged { .. } if is_direct_selected(conn) => {
+                PathEvent::Lagged { .. }
+                    if conn.close_reason().is_none() && is_direct_selected(conn) =>
+                {
                     return Ok(());
                 }
                 _ => {}
@@ -227,7 +255,23 @@ pub async fn wait_for_direct_path(conn: &Connection, timeout: Duration) -> Resul
 
     match waited {
         Ok(Ok(())) => Ok(()),
-        _ => {
+        outcome => {
+            let (paths, has_relay_path) = format_direct_barrier_paths(conn);
+            let reason = match outcome {
+                Err(_) => "timeout",
+                Ok(Err(_)) => "connection_closed",
+                Ok(Ok(())) => unreachable!(),
+            };
+            warn!(
+                alpn = %String::from_utf8_lossy(conn.alpn()),
+                reason,
+                timeout_ms = timeout.as_millis() as u64,
+                has_relay_path,
+                open_paths = paths.len(),
+                ?paths,
+                close_reason = ?conn.close_reason(),
+                "direct-only path barrier failed without a selected direct IP path; closing connection"
+            );
             conn.close(
                 VarInt::from_u32(GAME_CLOSE_CODE_BARRIER_TIMEOUT),
                 b"direct-only barrier timeout",
@@ -238,28 +282,26 @@ pub async fn wait_for_direct_path(conn: &Connection, timeout: Duration) -> Resul
 }
 
 /// Opens a dedicated `ALPN_GAME` connection on the **same** per-pen `Endpoint` and
-/// enforces the authoritative 5 s Direct-Path Barrier with 1 retry at 2.5 s.
+/// enforces the authoritative `>= 5 s` Direct-Path Barrier on a single connection
+/// (retrying once only if the pre-QNT QUIC handshake fails before QNT starts).
 ///
 /// Never spawns a second `Endpoint` (which would self-evict on the relay).
 pub async fn connect_game_direct_only(
     endpoint: &Endpoint,
     addr: EndpointAddr,
 ) -> Result<Connection> {
-    connect_game_direct_only_with_budget(
-        endpoint,
-        addr,
-        DIRECT_BARRIER_TIMEOUT,
-        DIRECT_BARRIER_RETRY_AT,
-    )
-    .await
+    connect_game_direct_only_with_budget(endpoint, addr, DIRECT_BARRIER_TIMEOUT).await
 }
 
 /// Configurable variant of [`connect_game_direct_only`] (useful for deterministic tests).
+///
+/// Gives a single connection the full `total_timeout` QNT direct-path barrier window
+/// without splitting at 2.5 s (`FRIC-024`), and retries once only if `connect_with_opts`
+/// or `connecting.await` fails with a non-timeout error before QNT starts.
 pub async fn connect_game_direct_only_with_budget(
     endpoint: &Endpoint,
     addr: EndpointAddr,
     total_timeout: Duration,
-    retry_at: Duration,
 ) -> Result<Connection> {
     connect_direct_only_with_alpn(
         endpoint,
@@ -267,84 +309,68 @@ pub async fn connect_game_direct_only_with_budget(
         ALPN_GAME,
         game_connect_options,
         total_timeout,
-        retry_at,
     )
     .await
 }
 
-/// Shared direct-only connection + Direct-Path Barrier helper with 1 retry used by both
+/// Shared direct-only connection + Direct-Path Barrier helper used by both
 /// `ALPN_GAME` and direct-only `ALPN_STREAM`.
+///
+/// Design (`FRIC-024`):
+/// - Phase 1 (pre-QNT bootstrap/handshake): establishes one QUIC connection via
+///   `connect_with_opts` + `connecting.await`, retrying once **only** if that handshake
+///   itself fails with a non-timeout error before QNT begins and budget remains. Timeouts
+///   in Phase 1 return [`NetError::HandshakeTimeout`] (never collapsed into
+///   [`NetError::DirectPathRequired`]).
+/// - Phase 2 (QNT direct-path barrier): gives that single established connection the
+///   entire remaining `total_timeout` window so `noq-proto 1.7.0`'s ~4.1 s 9-probe QNT
+///   round is never killed mid-flight or re-attempted inside `iroh 1.7.0`'s 5 s
+///   `HOLEPUNCH_ATTEMPTS_INTERVAL` throttle.
 pub(crate) async fn connect_direct_only_with_alpn<F>(
     endpoint: &Endpoint,
     addr: EndpointAddr,
     alpn: &[u8],
     build_opts: F,
     total_timeout: Duration,
-    retry_at: Duration,
 ) -> Result<Connection>
 where
     F: Fn() -> ConnectOptions,
 {
     let deadline = tokio::time::Instant::now() + total_timeout;
-    let first_budget = retry_at.min(total_timeout);
 
-    // Attempt 1
-    match try_single_direct_attempt(endpoint, addr.clone(), alpn, build_opts(), first_budget).await
-    {
-        Ok(conn) => return Ok(conn),
-        Err(err) => {
-            debug!(
-                %err,
-                alpn = %String::from_utf8_lossy(alpn),
-                "direct-only attempt 1 did not achieve direct path; retrying once"
-            );
-        }
-    }
+    // Phase 1: Establish QUIC connection (pre-QNT). Retry once ONLY if connect/handshake
+    // itself fails with a non-timeout error while budget remains.
+    let conn =
+        match try_handshake_before_qnt(endpoint, addr.clone(), alpn, build_opts(), deadline).await {
+            Ok(conn) => conn,
+            Err(NetError::HandshakeTimeout) => return Err(NetError::HandshakeTimeout),
+            Err(err) => {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(err);
+                }
+                debug!(
+                    %err,
+                    alpn = %String::from_utf8_lossy(alpn),
+                    remaining_ms = remaining.as_millis() as u64,
+                    "direct-only pre-QNT handshake attempt 1 failed; retrying once with remaining budget"
+                );
+                try_handshake_before_qnt(endpoint, addr, alpn, build_opts(), deadline).await?
+            }
+        };
 
-    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-    if remaining.is_zero() {
-        return Err(NetError::DirectPathRequired);
-    }
-
-    // Attempt 2 (fresh Connection on the same Endpoint triggers fresh holepunching)
-    try_single_direct_attempt(endpoint, addr, alpn, build_opts(), remaining).await
-}
-
-async fn try_single_direct_attempt(
-    endpoint: &Endpoint,
-    addr: EndpointAddr,
-    alpn: &[u8],
-    opts: ConnectOptions,
-    budget: Duration,
-) -> Result<Connection> {
-    let start = tokio::time::Instant::now();
-    let connecting = tokio::time::timeout(budget, endpoint.connect_with_opts(addr, alpn, opts))
-        .await
-        .map_err(|_| NetError::DirectPathRequired)?
-        .map_err(|err| {
-            NetError::Connection(format!(
-                "{} connect failed: {err}",
-                String::from_utf8_lossy(alpn)
-            ))
-        })?;
-
-    let remaining = budget.saturating_sub(start.elapsed());
-    if remaining.is_zero() {
-        return Err(NetError::DirectPathRequired);
-    }
-
-    let conn = tokio::time::timeout(remaining, connecting)
-        .await
-        .map_err(|_| NetError::DirectPathRequired)?
-        .map_err(|err| {
-            NetError::Connection(format!(
-                "{} handshake failed: {err}",
-                String::from_utf8_lossy(alpn)
-            ))
-        })?;
-
-    let barrier_budget = budget.saturating_sub(start.elapsed());
+    // Phase 2: Give this single established connection the full remaining QNT barrier budget.
+    let barrier_budget = deadline.saturating_duration_since(tokio::time::Instant::now());
     if barrier_budget.is_zero() && !is_direct_selected(&conn) {
+        let (paths, has_relay_path) = format_direct_barrier_paths(&conn);
+        warn!(
+            alpn = %String::from_utf8_lossy(conn.alpn()),
+            reason = "budget_exhausted_after_handshake",
+            has_relay_path,
+            open_paths = paths.len(),
+            ?paths,
+            "direct-only path barrier had zero remaining budget after handshake without a direct IP path; closing connection"
+        );
         conn.close(
             VarInt::from_u32(GAME_CLOSE_CODE_BARRIER_TIMEOUT),
             b"direct-only barrier timeout",
@@ -354,6 +380,79 @@ async fn try_single_direct_attempt(
 
     wait_for_direct_path(&conn, barrier_budget).await?;
     Ok(conn)
+}
+
+async fn try_handshake_before_qnt(
+    endpoint: &Endpoint,
+    addr: EndpointAddr,
+    alpn: &[u8],
+    opts: ConnectOptions,
+    deadline: tokio::time::Instant,
+) -> Result<Connection> {
+    let relay_count = addr.relay_urls().count();
+    let direct_addr_count = addr.ip_addrs().count();
+
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        debug!(
+            alpn = %String::from_utf8_lossy(alpn),
+            relay_count,
+            direct_addr_count,
+            stage = "connect_budget_zero",
+            "direct-only pre-QNT handshake timed out before connect_with_opts"
+        );
+        return Err(NetError::HandshakeTimeout);
+    }
+
+    let connecting = tokio::time::timeout(remaining, endpoint.connect_with_opts(addr, alpn, opts))
+        .await
+        .map_err(|_| {
+            debug!(
+                alpn = %String::from_utf8_lossy(alpn),
+                relay_count,
+                direct_addr_count,
+                stage = "connect_with_opts",
+                "direct-only pre-QNT connect_with_opts timed out"
+            );
+            NetError::HandshakeTimeout
+        })?
+        .map_err(|err| {
+            NetError::Connection(format!(
+                "{} connect failed: {err}",
+                String::from_utf8_lossy(alpn)
+            ))
+        })?;
+
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        debug!(
+            alpn = %String::from_utf8_lossy(alpn),
+            relay_count,
+            direct_addr_count,
+            stage = "handshake_budget_zero",
+            "direct-only pre-QNT handshake timed out before connecting.await"
+        );
+        return Err(NetError::HandshakeTimeout);
+    }
+
+    tokio::time::timeout(remaining, connecting)
+        .await
+        .map_err(|_| {
+            debug!(
+                alpn = %String::from_utf8_lossy(alpn),
+                relay_count,
+                direct_addr_count,
+                stage = "connecting_await",
+                "direct-only pre-QNT QUIC/relay handshake timed out"
+            );
+            NetError::HandshakeTimeout
+        })?
+        .map_err(|err| {
+            NetError::Connection(format!(
+                "{} handshake failed: {err}",
+                String::from_utf8_lossy(alpn)
+            ))
+        })
 }
 
 /// Server-side Direct-Path Barrier helper invoked by `hostd` immediately after

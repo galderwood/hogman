@@ -29,6 +29,7 @@ use crate::state::{
     PenLifecycleStatus, validate_control_plane_url,
 };
 
+use super::api_dial_adapter::ApiDialPool;
 use super::autorenew::run_autorenew_pass_for_pen;
 use super::dials::DialSupervisor;
 use super::events::{PenEventSnapshot, diff_pen_event_snapshots, pen_revoked_event};
@@ -126,6 +127,7 @@ impl Drop for UncommittedPenStartupGuard {
     fn drop(&mut self) {
         if let Some(mut running) = self.running.take() {
             running.cancel.cancel();
+            running.api_dial_pool.shutdown_all();
             if let Some(sse) = running.sse_task.take() {
                 sse.abort();
             }
@@ -196,6 +198,7 @@ impl DaemonInner {
         let disk_pens: Vec<PenSnapshotFromDisk> = {
             let _guard = self.store_lock.lock().await;
             let state_dir = self.config.state_dir.clone();
+            let authority_cache = Arc::clone(&self.authority_cache);
             tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<PenSnapshotFromDisk>> {
                 let mut store = ClientStore::open(state_dir.clone())?;
                 let records: Vec<PenClientRecord> = store.list_pens().into_iter().cloned().collect();
@@ -226,11 +229,21 @@ impl DaemonInner {
                     };
                 let mut out = Vec::with_capacity(records.len());
                 let now_unix = ops::unix_now_secs();
-                for rec in records {
+                for mut rec in records {
                     let has_gmk = ops::load_pen_gmk(&keychain, rec.group_id)?.is_some();
                     let (authority_state, authority_routes, resolved_shares, authority_log_error) =
-                        match store.load_pen_authority_log(&rec.group_id) {
+                        match authority_cache.get_or_load_readonly(&store, &rec) {
                             Ok(Some(st)) => {
+                                // If logs/<gid>.json is somehow ahead of client_state.json
+                                // (e.g. crash between log write and pin update), run the
+                                // read-write loader once to persist monotonic pin progress.
+                                if (st.head_seq() > rec.head_seq
+                                    || st.owner_epoch() > rec.owner_epoch)
+                                    && let Ok(Some(_)) = store.load_pen_authority_log(&rec.group_id)
+                                    && let Some(refreshed) = store.get_pen(&rec.group_id)
+                                {
+                                    rec = refreshed.clone();
+                                }
                                 let routes = VerifiedAuthorityRoutes::from_authority_state(&st);
                                 let mut shares =
                                     ops::resolve_effective_pen_shares(&st, &rec, now_unix);
@@ -241,7 +254,7 @@ impl DaemonInner {
                                     now_unix,
                                     &mut shares,
                                 );
-                                (Some(st), routes, shares, false)
+                                (Some((*st).clone()), routes, shares, false)
                             }
                             Ok(None) => {
                                 (None, VerifiedAuthorityRoutes::default(), Vec::new(), false)
@@ -743,6 +756,7 @@ impl DaemonInner {
             rec.registry_url.clone(),
             self.config.allow_insecure_http,
             Some(self.event_bus.clone()),
+            Some(Arc::clone(&self.authority_cache)),
             pen_cancel.clone(),
         );
 
@@ -798,8 +812,19 @@ impl DaemonInner {
             Arc::clone(&endpoint),
             Arc::clone(&routes),
             routes_version.clone(),
+            pen_cancel.clone(),
             self.dial_guard.clone(),
             self.event_bus.clone(),
+            self.config.allow_insecure_http,
+        );
+        let api_dial_pool = ApiDialPool::new(
+            rec.group_id,
+            rec.pen_slug.clone(),
+            rec.device_pubkey,
+            Arc::clone(&endpoint),
+            Arc::clone(&routes),
+            routes_version.clone(),
+            pen_cancel.clone(),
             self.config.allow_insecure_http,
         );
         let registered_endpoint_ports = std::mem::take(&mut startup_guard.endpoint_ports);
@@ -817,6 +842,7 @@ impl DaemonInner {
             self_dial_slot,
             stream_registry: StreamHostRegistry::new(),
             dial_supervisor,
+            api_dial_pool,
             ephemeral_dials: Arc::new(DashMap::new()),
             next_ephemeral_dial_id: AtomicU64::new(1),
             embedded_host: None,
@@ -974,15 +1000,17 @@ impl DaemonInner {
             let _guard = self.store_lock.lock().await;
             let state_dir = self.config.state_dir.clone();
             let allow_insecure_http = self.config.allow_insecure_http;
+            let authority_cache = Arc::clone(&self.authority_cache);
             let opt = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
                 let store = ClientStore::open(state_dir.clone())?;
                 if store.get_pen(&group_id).is_none() {
                     return Ok(None);
                 }
                 let keychain = LocalFileKeychain::open(state_dir.join("keys"))?;
-                let p = ops::prepare_pen_sync(
+                let p = ops::prepare_pen_sync_with_cache(
                     &store,
                     &keychain,
+                    &authority_cache,
                     &group_id.to_hex(),
                     None,
                     allow_insecure_http,
@@ -1310,6 +1338,7 @@ impl DaemonInner {
         from_sync_task: bool,
     ) -> (Arc<ManagedPenEndpoint>, Vec<u16>) {
         running.cancel.cancel();
+        running.api_dial_pool.shutdown_all();
         // Shut down persistent dials BEFORE clearing `running.routes` so every dial emits
         // terminal `DialStateChanged { state: "stopped", reason: Some("pen_revoked") }`
         // cleanly and releases DialGuard UDS paths & TCP ports (`RT-1`, `RT-5`).

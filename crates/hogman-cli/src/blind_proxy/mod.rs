@@ -523,7 +523,7 @@ async fn handle_blind_connect(
         tokio::select! {
             biased;
             _ = cancel.cancelled() => {}
-            res = tokio::io::copy_bidirectional(&mut client, &mut upstream) => {
+            res = tokio::io::copy_bidirectional_with_sizes(&mut client, &mut upstream, 64 * 1024, 64 * 1024) => {
                 if let Err(err) = res {
                     debug!(%err, "blind CONNECT tunnel closed");
                 }

@@ -287,6 +287,7 @@ impl TestPen {
             shares: Vec::new(),
             config_path: None,
             shares_file: None,
+            streams_file: None,
             pid_file: None,
             cert_status_file: None,
             max_streams_per_peer: 16,
@@ -1166,7 +1167,7 @@ async fn alpn_stream_e2e_tcp_uds_uniform_deny_caps_idle_and_revocation() {
         );
     }
 
-    // --- H. Unreachable direct peer fails closed with DirectPathRequired ---
+    // --- H. Unreachable direct peer fails closed with HandshakeTimeout (not DirectPathRequired) ---
     {
         let unused_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         let dead_addr = unused_udp.local_addr().unwrap();
@@ -1180,8 +1181,8 @@ async fn alpn_stream_e2e_tcp_uds_uniform_deny_caps_idle_and_revocation() {
             .await
             .expect_err("unreachable direct peer must fail closed");
         assert!(
-            matches!(err, NetError::DirectPathRequired),
-            "expected DirectPathRequired, got {err:?}"
+            matches!(err, NetError::HandshakeTimeout),
+            "expected HandshakeTimeout, got {err:?}"
         );
     }
 
@@ -2767,4 +2768,340 @@ async fn stream_host_log_requests_and_active_streams_observability() {
     peer1_ep.shutdown().await;
     peer2_ep.shutdown().await;
     host_ep.shutdown().await;
+}
+
+#[tokio::test]
+async fn pr1_response_header_timeout_and_symmetric_stop_sending_preserve_413() {
+    let pen = TestPen::new();
+    let host_ep = pen.bind_endpoint(&pen.host_sk).await;
+    let peer1_ep = pen.bind_endpoint(&pen.peer1_sk).await;
+
+    // 1. Slow HTTP/1.1 upstream sleeping 1.4 s before sending headers.
+    let slow_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let slow_addr = slow_ln.local_addr().unwrap();
+    let slow_task = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = slow_ln.accept().await {
+            tokio::spawn(async move {
+                let mut req = [0u8; 2048];
+                let _ = sock.read(&mut req).await;
+                tokio::time::sleep(Duration::from_millis(1400)).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nwarm",
+                    )
+                    .await;
+                let _ = sock.shutdown().await;
+            });
+        }
+    });
+
+    // 2. Raw TCP backend that immediately sends a full 413 response and closes its read half
+    //    (causing BrokenPipe/ConnectionReset on server's local_write while client keeps uploading).
+    let body_413 = "oversized body rejected by raw backend\n".repeat(100);
+    let expected_413 = format!(
+        "HTTP/1.1 413 Payload Too Large\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body_413.len(),
+        body_413
+    );
+    let resp_413_bg = expected_413.clone();
+    let early_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let early_addr = early_ln.local_addr().unwrap();
+    let early_task = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = early_ln.accept().await {
+            let resp = resp_413_bg.clone();
+            tokio::spawn(async move {
+                let mut first = [0u8; 128];
+                let _ = sock.read(&mut first).await;
+                let _ = sock.write_all(resp.as_bytes()).await;
+                let _ = sock.flush().await;
+                // Drop socket immediately without draining the remaining 512 KiB request body!
+                drop(sock);
+            });
+        }
+    });
+
+    let registry = StreamHostRegistry::new();
+    let dial_guard = DialGuard::new();
+
+    // Service A: 1 s response-header timeout -> must 504 against 1.4 s slow backend.
+    let mut spec_short = StreamServiceSpec::new(
+        "slow-short",
+        StreamTarget::LoopbackTcp(slow_addr),
+        HashSet::from([pen.peer1_pk]),
+    );
+    spec_short.http_identity = true;
+    spec_short.allow_loopback_identity_headers = true;
+    spec_short.upstream_response_header_timeout_secs = 1;
+    let _reg_short = registry.register(spec_short, &dial_guard).unwrap();
+
+    // Service B: 3 s response-header timeout -> must 200 OK against 1.4 s slow backend.
+    let mut spec_long = StreamServiceSpec::new(
+        "slow-long",
+        StreamTarget::LoopbackTcp(slow_addr),
+        HashSet::from([pen.peer1_pk]),
+    );
+    spec_long.http_identity = true;
+    spec_long.allow_loopback_identity_headers = true;
+    spec_long.upstream_response_header_timeout_secs = 3;
+    let _reg_long = registry.register(spec_long, &dial_guard).unwrap();
+
+    // Service C: raw TCP forward to early-413 backend.
+    let spec_raw = StreamServiceSpec::new(
+        "raw-413",
+        StreamTarget::LoopbackTcp(early_addr),
+        HashSet::from([pen.peer1_pk]),
+    );
+    let _reg_raw = registry.register(spec_raw, &dial_guard).unwrap();
+
+    // Validation check: response_header_timeout > idle_timeout fails closed!
+    let mut spec_bad = StreamServiceSpec::new(
+        "bad-to",
+        StreamTarget::LoopbackTcp(slow_addr),
+        HashSet::from([pen.peer1_pk]),
+    );
+    spec_bad.idle_timeout = Duration::from_secs(10);
+    spec_bad.upstream_response_header_timeout_secs = 11;
+    assert!(registry.register(spec_bad, &dial_guard).is_err());
+
+    let mut opts = EmbeddedHostdOptions::new(Arc::clone(&host_ep));
+    opts.host_secret_key = Some(Ed25519SecretKey::from_bytes(*pen.host_sk.as_bytes()));
+    opts.dial_guard = dial_guard;
+    opts.stream_registry = Some(Arc::clone(&registry));
+
+    let server = HostdServer::start_embedded(
+        pen.embedded_hostd_config(),
+        pen.state.clone(),
+        ShareCertResolver::new(),
+        opts,
+    )
+    .await
+    .unwrap();
+    let cancel = CancellationToken::new();
+    let run_srv = Arc::clone(&server);
+    let run_cancel = cancel.clone();
+    let run_handle = tokio::spawn(async move { run_srv.run(run_cancel).await });
+    wait_until_alpns(&host_ep, &[ALPN_STREAM, ALPN_REVOCATION_PUSH]).await;
+
+    let (p1_conn, _guard) = connect_stream_direct(
+        peer1_ep.endpoint(),
+        host_ep.local_addr().to_iroh_addr().unwrap(),
+        Duration::from_secs(3),
+    )
+    .await
+    .unwrap();
+
+    // Check 1: 1 s timeout triggers 504 Gateway Timeout.
+    {
+        let (mut send, mut recv) = p1_conn.open_bi().await.unwrap();
+        let ack = exchange_stream_bind(
+            &mut send,
+            &mut recv,
+            &StreamBindPreamble::new("slow-short").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ack, StreamBindAck::ok());
+        send.write_all(b"GET /load HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        send.finish().unwrap();
+        let resp = recv.read_to_end(8192).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 504 Gateway Timeout"),
+            "1s response-header timeout must return 504, got: {:?}",
+            String::from_utf8_lossy(&resp)
+        );
+    }
+
+    // Check 2: 3 s timeout succeeds with 200 OK ("warm").
+    {
+        let (mut send, mut recv) = p1_conn.open_bi().await.unwrap();
+        let ack = exchange_stream_bind(
+            &mut send,
+            &mut recv,
+            &StreamBindPreamble::new("slow-long").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ack, StreamBindAck::ok());
+        send.write_all(b"GET /load HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        send.finish().unwrap();
+        let resp = recv.read_to_end(8192).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp);
+        assert!(
+            resp_str.starts_with("HTTP/1.1 200 OK") && resp_str.ends_with("\r\n\r\nwarm"),
+            "3s response-header timeout must return 200 warm, got: {resp_str:?}"
+        );
+    }
+
+    // Check 3: Raw TCP symmetric BrokenPipe/ConnectionReset STOP_SENDING fix preserves full 413!
+    {
+        let (mut send, mut recv) = p1_conn.open_bi().await.unwrap();
+        let ack = exchange_stream_bind(
+            &mut send,
+            &mut recv,
+            &StreamBindPreamble::new("raw-413").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ack, StreamBindAck::ok());
+        // Push header + a 512 KiB upload concurrently while reading response.
+        let mut req = b"POST /big HTTP/1.1\r\nHost: localhost\r\nContent-Length: 524288\r\n\r\n"
+            .to_vec();
+        req.resize(req.len() + 512 * 1024, b'Z');
+        let writer = tokio::spawn(async move {
+            let _ = send.write_all(&req).await;
+            let _ = send.finish();
+        });
+        let resp = tokio::time::timeout(Duration::from_secs(4), recv.read_to_end(64 * 1024))
+            .await
+            .expect("must read complete 413 promptly")
+            .expect("recv must finish cleanly without RESET");
+        assert_eq!(
+            String::from_utf8(resp).unwrap(),
+            expected_413,
+            "symmetric stream_host STOP_SENDING fix must preserve complete early 413 response"
+        );
+        let _ = writer.await;
+    }
+
+    cancel.cancel();
+    run_handle.await.unwrap().unwrap();
+    slow_task.abort();
+    early_task.abort();
+    p1_conn.close(0u32.into(), b"done");
+    peer1_ep.shutdown().await;
+    host_ep.shutdown().await;
+}
+
+#[tokio::test]
+async fn pr1_standalone_hostd_loads_streams_file_reconciles_live_and_toggles_relay_window() {
+    use hogman_hostd::config::{LocalStreamSpec, LocalStreamsFile};
+
+    let pen = TestPen::new();
+    let peer1_ep = pen.bind_endpoint(&pen.peer1_sk).await;
+
+    let echo_ln = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let echo_addr = echo_ln.local_addr().unwrap();
+    let echo_task = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = echo_ln.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 64];
+                if let Ok(n) = sock.read(&mut buf).await
+                    && n > 0
+                {
+                    let _ = sock.write_all(&buf[..n]).await;
+                    let _ = sock.shutdown().await;
+                }
+            });
+        }
+    });
+
+    let mut rnd = [0u8; 6];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let dir = std::env::temp_dir().join(format!("hm-standalone-streams-{}", hex::encode(rnd)));
+    std::fs::create_dir_all(&dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let streams_path = dir.join("streams.json");
+
+    // 1. Initial streams.json with one direct-only service.
+    let mut initial = LocalStreamsFile::empty();
+    initial.upsert_stream(LocalStreamSpec::tcp(
+        "worker-a",
+        echo_addr,
+        vec![pen.peer1_pk.to_hex()],
+    ));
+    initial.save_to_file(&streams_path).unwrap();
+
+    let mut cfg = pen.embedded_hostd_config();
+    cfg.host_secret_key_hex = hex::encode(pen.host_sk.as_bytes());
+    cfg.streams_file = Some(streams_path.clone());
+
+    let server = HostdServer::start(cfg, pen.state.clone(), ShareCertResolver::new())
+        .await
+        .expect("standalone HostdServer with streams_file must start cleanly");
+    assert_eq!(server.stream_registry().len(), 1);
+    assert!(!server.stream_registry().any_allow_relay());
+    assert_eq!(
+        server.endpoint().alpns(),
+        vec![ALPN_STREAM.to_vec(), ALPN_REVOCATION_PUSH.to_vec()]
+    );
+
+    let cancel = CancellationToken::new();
+    let run_srv = Arc::clone(&server);
+    let run_cancel = cancel.clone();
+    let run_handle = tokio::spawn(async move { run_srv.run(run_cancel).await });
+
+    // Direct client connects and echoes through worker-a.
+    let host_addr = server.local_addr().to_iroh_addr().unwrap();
+    let (conn_a, _g) = connect_stream_direct(peer1_ep.endpoint(), host_addr.clone(), Duration::from_secs(3))
+        .await
+        .unwrap();
+    {
+        let (mut send, mut recv) = conn_a.open_bi().await.unwrap();
+        let ack = exchange_stream_bind(
+            &mut send,
+            &mut recv,
+            &StreamBindPreamble::new("worker-a").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ack, StreamBindAck::ok());
+        send.write_all(b"hello-a").await.unwrap();
+        send.finish().unwrap();
+        let got = recv.read_to_end(64).await.unwrap();
+        assert_eq!(&got, b"hello-a");
+    }
+
+    // 2. Live reconcile adding a second allow_relay=true service toggles any_allow_relay()
+    //    dynamically without restarting HostdServer!
+    let mut updated = initial.clone();
+    let mut relay_spec =
+        LocalStreamSpec::tcp("worker-r", echo_addr, vec![pen.peer1_pk.to_hex()]);
+    relay_spec.allow_relay = true;
+    updated.upsert_stream(relay_spec);
+    updated.save_to_file(&streams_path).unwrap();
+
+    let outcome = server
+        .reload_streams_from_file()
+        .await
+        .unwrap()
+        .expect("streams_file configured");
+    assert_eq!(outcome.added, 1);
+    assert_eq!(outcome.unchanged, 1);
+    assert!(server.stream_registry().any_allow_relay());
+
+    // A new connection accepted while any_allow_relay() == true succeeds cleanly with clamped fallback!
+    let conn_r = hogman_net::stream::connect_stream_relayed(peer1_ep.endpoint(), host_addr)
+        .await
+        .expect("connect_stream_relayed after dynamic reload");
+    {
+        let (mut send, mut recv) = conn_r.open_bi().await.unwrap();
+        let ack = exchange_stream_bind(
+            &mut send,
+            &mut recv,
+            &StreamBindPreamble::new("worker-r").unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ack, StreamBindAck::ok());
+        send.write_all(b"hello-r").await.unwrap();
+        send.finish().unwrap();
+        let got = recv.read_to_end(64).await.unwrap();
+        assert_eq!(&got, b"hello-r");
+    }
+
+    conn_a.close(0u32.into(), b"done");
+    conn_r.close(0u32.into(), b"done");
+    cancel.cancel();
+    run_handle.await.unwrap().unwrap();
+    echo_task.abort();
+    peer1_ep.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
 }

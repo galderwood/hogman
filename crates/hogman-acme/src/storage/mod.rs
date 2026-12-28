@@ -51,6 +51,8 @@ pub use fs_helpers::{
 };
 #[cfg(unix)]
 pub use fs_helpers::{current_effective_uid, unix_o_directory, unix_o_nofollow, unix_o_nonblock};
+#[cfg(target_os = "linux")]
+pub use fs_helpers::unix_o_path;
 pub use lock::{LockMode, STALE_LOCK_TIMEOUT, StorageLockGuard, is_lock_unsupported};
 pub use types::{
     CertMetadata, DEFAULT_RETRY_BACKOFF_SECS, RetryEntry, RetryStateFile, StoragePersistenceStatus,

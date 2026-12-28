@@ -525,6 +525,7 @@ fn dispatch_cli_command(
             max_body_bytes,
             max_streams_per_peer,
             max_concurrent_streams,
+            response_header_timeout,
             log_requests,
         } => Box::pin(async move {
             stream::run_listen(
@@ -544,6 +545,7 @@ fn dispatch_cli_command(
                     max_body_bytes,
                     max_streams_per_peer,
                     max_concurrent_streams,
+                    response_header_timeout_secs: response_header_timeout,
                     log_requests,
                 },
             )

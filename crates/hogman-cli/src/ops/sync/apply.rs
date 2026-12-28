@@ -242,6 +242,7 @@ pub fn apply_pen_sync_result(
             let FetchedActivePenSync {
                 state,
                 meta,
+                authority_log_changed,
                 gmk,
                 wrapped_gmk_bytes,
                 resolved_dir,
@@ -252,6 +253,12 @@ pub fn apply_pen_sync_result(
             } = *active;
             // Re-verify against latest on-disk record (guards against concurrent updates / rollback).
             latest_rec.verify_authority_state(&state)?;
+            let authority_log_to_write =
+                if authority_log_changed || !store.authority_log_path(&group_id).exists() {
+                    Some(&state)
+                } else {
+                    None
+                };
 
             let now_unix = unix_now_secs();
             let target_registry = prepared.target_registry.clone();
@@ -265,7 +272,7 @@ pub fn apply_pen_sync_result(
             let (persisted, ()) =
                 store.mutate_pen_with_locked_post_commit(
                     &group_id,
-                    Some(&state),
+                    authority_log_to_write,
                     |updated_rec| {
                         updated_rec.verify_authority_state(&state)?;
                         let prev_owner_epoch = updated_rec.owner_epoch;

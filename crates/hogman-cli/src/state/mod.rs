@@ -21,8 +21,10 @@ mod types;
 #[cfg(test)]
 mod tests;
 
-pub use authority::load_authority_state_from_file_with_pin;
+pub use authority::{ValidatedAuthorityCache, load_authority_state_from_file_with_pin};
 pub(crate) use authority::load_authority_state_from_user_file_with_pin;
+#[cfg(unix)]
+pub use fs_security::PrivateFileStamp;
 pub(crate) use fs_security::{
     acquire_state_lock_exclusive, acquire_state_lock_shared, atomic_write_private,
     ensure_private_dir, read_private_file_bounded_readonly,

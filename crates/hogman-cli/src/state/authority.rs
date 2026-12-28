@@ -2,7 +2,12 @@
 //! cold-start spine + checkpoint reconstruction, and disk log persistence.
 
 use std::collections::BTreeMap;
+#[cfg(unix)]
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+#[cfg(unix)]
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -14,9 +19,13 @@ use hogman_dag::{
 
 use crate::{CliError, Result};
 
+#[cfg(unix)]
+use super::fs_security::{PrivateFileStamp, read_private_file_bounded_readonly_with_stamp};
 use super::fs_security::{acquire_state_lock_shared, atomic_write_private};
 use super::storage::{ClientStore, read_persisted_pens};
 use super::types::PenClientRecord;
+#[cfg(unix)]
+use super::types::PenLifecycleStatus;
 
 fn current_unix_secs() -> i64 {
     SystemTime::now()
@@ -839,28 +848,79 @@ impl ClientStore {
     }
 
     /// Loads and cryptographically verifies a persisted pen authority log strictly read-only
-    /// (zero lock file creation, zero disk writes, zero mutations to `client_state.json`).
-    pub fn load_pen_authority_log_readonly(
+    /// (zero lock file creation, zero disk writes, zero mutations to `client_state.json`),
+    /// returning both the verified [`AuthorityState`] and the exact `fstat` [`PrivateFileStamp`]
+    /// captured from the `O_NOFOLLOW | O_NONBLOCK` file descriptor that was read.
+    #[cfg(unix)]
+    pub fn load_pen_authority_log_readonly_with_stamp(
         &self,
         group_id: &GroupId,
-    ) -> Result<Option<AuthorityState>> {
+    ) -> Result<Option<(AuthorityState, PrivateFileStamp)>> {
+        const MAX_AUTHORITY_LOG_FILE_BYTES: usize = 32 * 1024 * 1024;
         let Some(rec) = self.pens.get(group_id) else {
             return Err(CliError::Config(
                 "cannot load authority log for unpinned pen; init or join pen first".to_string(),
             ));
         };
         let path = self.authority_log_path(group_id);
-        if !path.exists() {
+        let Some((raw_bytes, stamp)) =
+            read_private_file_bounded_readonly_with_stamp(&path, MAX_AUTHORITY_LOG_FILE_BYTES)?
+        else {
             return Ok(None);
-        }
-        let state = load_authority_state_from_file_with_pin(
+        };
+        let min_owner_epoch = rec.min_owner_epoch.max(1);
+        validate_authority_pin_args(&rec.genesis_hash, &rec.genesis_pk_owner, min_owner_epoch)?;
+        let state = parse_and_verify_authority_log_bytes(
             &path,
+            &raw_bytes,
             &rec.genesis_hash,
             &rec.genesis_pk_owner,
-            rec.min_owner_epoch.max(1),
+            min_owner_epoch,
         )?;
         rec.verify_authority_state(&state)?;
-        Ok(Some(state))
+        Ok(Some((state, stamp)))
+    }
+
+    /// Loads and cryptographically verifies a persisted pen authority log strictly read-only
+    /// (zero lock file creation, zero disk writes, zero mutations to `client_state.json`).
+    pub fn load_pen_authority_log_readonly(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<Option<AuthorityState>> {
+        #[cfg(unix)]
+        {
+            Ok(self
+                .load_pen_authority_log_readonly_with_stamp(group_id)?
+                .map(|(state, _)| state))
+        }
+        #[cfg(not(unix))]
+        {
+            const MAX_AUTHORITY_LOG_FILE_BYTES: usize = 32 * 1024 * 1024;
+            let Some(rec) = self.pens.get(group_id) else {
+                return Err(CliError::Config(
+                    "cannot load authority log for unpinned pen; init or join pen first".to_string(),
+                ));
+            };
+            let path = self.authority_log_path(group_id);
+            let Some(raw_bytes) = super::fs_security::read_private_file_bounded_readonly(
+                &path,
+                MAX_AUTHORITY_LOG_FILE_BYTES,
+            )?
+            else {
+                return Ok(None);
+            };
+            let min_owner_epoch = rec.min_owner_epoch.max(1);
+            validate_authority_pin_args(&rec.genesis_hash, &rec.genesis_pk_owner, min_owner_epoch)?;
+            let state = parse_and_verify_authority_log_bytes(
+                &path,
+                &raw_bytes,
+                &rec.genesis_hash,
+                &rec.genesis_pk_owner,
+                min_owner_epoch,
+            )?;
+            rec.verify_authority_state(&state)?;
+            Ok(Some(state))
+        }
     }
 
     /// Returns the filesystem path where this pen's persisted Layer-0 authority log JSON lives.
@@ -868,6 +928,213 @@ impl ClientStore {
         self.root_dir
             .join("logs")
             .join(format!("{}.json", group_id.to_hex()))
+    }
+}
+
+/// Hard upper bound on entries retained in [`ValidatedAuthorityCache`].
+#[cfg(unix)]
+const MAX_VALIDATED_AUTHORITY_CACHE_ENTRIES: usize = 256;
+
+#[cfg(unix)]
+#[derive(Debug, Clone)]
+struct CachedAuthority {
+    file_stamp: PrivateFileStamp,
+    genesis_hash: EntryHash,
+    genesis_pk_owner: Ed25519PublicKey,
+    min_owner_epoch: u64,
+    head_seq: u64,
+    head_hash: EntryHash,
+    owner_epoch: u64,
+    status: PenLifecycleStatus,
+    state: Arc<AuthorityState>,
+}
+
+/// Fail-closed in-memory cache of cryptographically verified Layer-0 [`AuthorityState`]s
+/// keyed by `GroupId` and validated on every lookup via `lstat` (`symlink_metadata`) against
+/// the `fstat` [`PrivateFileStamp`] captured when the log was read plus pinned [`PenClientRecord`]
+/// security fields (`PERF-003`).
+///
+/// Compile-time `#5608` isolation invariant: holds ZERO keychain handles and imports ZERO
+/// keychain, `DaemonInner`, or Owner-op symbols so it can be shared directly with `api.sock`.
+#[derive(Debug, Default)]
+pub struct ValidatedAuthorityCache {
+    #[cfg(unix)]
+    entries: Mutex<HashMap<GroupId, CachedAuthority>>,
+}
+
+impl ValidatedAuthorityCache {
+    /// Creates an empty [`ValidatedAuthorityCache`].
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Removes any cached authority state for `group_id`.
+    pub fn evict(&self, group_id: &GroupId) {
+        #[cfg(unix)]
+        {
+            let mut guard = self
+                .entries
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.remove(group_id);
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = group_id;
+        }
+    }
+
+    /// Returns a verified read-only `Arc<AuthorityState>` for `rec`, serving a cached `Arc`
+    /// ONLY when `lstat` confirms the underlying regular file (`0600`/`0400`, owner UID,
+    /// non-symlink) has the exact same [`PrivateFileStamp`] AND record pins match, while
+    /// ALWAYS re-running `rec.verify_authority_state(&cached_state)?` on every hit.
+    ///
+    /// On any non-`NotFound` metadata error, symlink/non-regular file, wrong UID, or unsafe
+    /// mode `(mode & 0o7177) != 0`, evicts the cache entry and falls through fail-closed to
+    /// `ClientStore::load_pen_authority_log_readonly` so exact errors are preserved.
+    pub fn get_or_load_readonly(
+        &self,
+        store: &ClientStore,
+        rec: &PenClientRecord,
+    ) -> Result<Option<Arc<AuthorityState>>> {
+        #[cfg(not(unix))]
+        {
+            let Some(state) = store.load_pen_authority_log_readonly(&rec.group_id)? else {
+                return Ok(None);
+            };
+            rec.verify_authority_state(&state)?;
+            Ok(Some(Arc::new(state)))
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+            if store.get_pen(&rec.group_id).is_none() {
+                self.evict(&rec.group_id);
+                return Err(CliError::Config(
+                    "cannot load authority log for unpinned pen; init or join pen first".to_string(),
+                ));
+            }
+
+            let log_path = store.authority_log_path(&rec.group_id);
+            let lstat_meta = match std::fs::symlink_metadata(&log_path) {
+                Ok(meta) => meta,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    self.evict(&rec.group_id);
+                    return Ok(None);
+                }
+                Err(_) => {
+                    self.evict(&rec.group_id);
+                    return match store.load_pen_authority_log_readonly(&rec.group_id)? {
+                        Some(state) => {
+                            rec.verify_authority_state(&state)?;
+                            Ok(Some(Arc::new(state)))
+                        }
+                        None => Ok(None),
+                    };
+                }
+            };
+
+            let expected_uid = match crate::peer_uid::current_uid() {
+                Ok(uid) => uid,
+                Err(_) => {
+                    self.evict(&rec.group_id);
+                    return match store.load_pen_authority_log_readonly(&rec.group_id)? {
+                        Some(state) => {
+                            rec.verify_authority_state(&state)?;
+                            Ok(Some(Arc::new(state)))
+                        }
+                        None => Ok(None),
+                    };
+                }
+            };
+            let mode = lstat_meta.permissions().mode() & 0o7777;
+            if !lstat_meta.file_type().is_file()
+                || lstat_meta.uid() != expected_uid
+                || (mode & 0o7177) != 0
+            {
+                self.evict(&rec.group_id);
+                return match store.load_pen_authority_log_readonly(&rec.group_id)? {
+                    Some(state) => {
+                        rec.verify_authority_state(&state)?;
+                        Ok(Some(Arc::new(state)))
+                    }
+                    None => Ok(None),
+                };
+            }
+
+            let lstat_stamp = PrivateFileStamp::from_unix_metadata(&lstat_meta);
+            let hit = {
+                let mut guard = self
+                    .entries
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                let matched = guard.get(&rec.group_id).and_then(|entry| {
+                    if entry.file_stamp == lstat_stamp
+                        && entry.genesis_hash == rec.genesis_hash
+                        && entry.genesis_pk_owner == rec.genesis_pk_owner
+                        && entry.min_owner_epoch == rec.min_owner_epoch
+                        && entry.head_seq == rec.head_seq
+                        && entry.head_hash == rec.head_hash
+                        && entry.owner_epoch == rec.owner_epoch
+                        && entry.status == rec.status
+                    {
+                        Some(Arc::clone(&entry.state))
+                    } else {
+                        None
+                    }
+                });
+                if matched.is_none() {
+                    guard.remove(&rec.group_id);
+                }
+                matched
+            };
+
+            if let Some(cached_state) = hit {
+                if let Err(err) = rec.verify_authority_state(&cached_state) {
+                    self.evict(&rec.group_id);
+                    return Err(err);
+                }
+                return Ok(Some(cached_state));
+            }
+
+            let Some((state, fstat_stamp)) =
+                store.load_pen_authority_log_readonly_with_stamp(&rec.group_id)?
+            else {
+                self.evict(&rec.group_id);
+                return Ok(None);
+            };
+            rec.verify_authority_state(&state)?;
+            let arc = Arc::new(state);
+            {
+                let mut guard = self
+                    .entries
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if guard.len() >= MAX_VALIDATED_AUTHORITY_CACHE_ENTRIES
+                    && !guard.contains_key(&rec.group_id)
+                    && let Some(evict_key) = guard.keys().next().copied()
+                {
+                    guard.remove(&evict_key);
+                }
+                guard.insert(
+                    rec.group_id,
+                    CachedAuthority {
+                        file_stamp: fstat_stamp,
+                        genesis_hash: rec.genesis_hash,
+                        genesis_pk_owner: rec.genesis_pk_owner,
+                        min_owner_epoch: rec.min_owner_epoch,
+                        head_seq: rec.head_seq,
+                        head_hash: rec.head_hash,
+                        owner_epoch: rec.owner_epoch,
+                        status: rec.status.clone(),
+                        state: Arc::clone(&arc),
+                    },
+                );
+            }
+            Ok(Some(arc))
+        }
     }
 }
 

@@ -56,10 +56,13 @@ use hogman_dag::{AuthorityState, Ed25519PublicKey, GroupId};
 use hogman_hostd::ssrf::unmap_ip;
 use hogman_hostd::stream_host::{
     DEFAULT_STREAM_MAX_BODY_BYTES, DEFAULT_STREAM_MAX_CONCURRENT, DEFAULT_STREAM_MAX_PER_PEER,
+    DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
 };
 #[cfg(any(unix, test))]
 use hogman_hostd::stream_host::{
-    MAX_STREAM_MAX_BODY_BYTES, MAX_STREAM_MAX_CONCURRENT, MAX_STREAM_MAX_PER_PEER,
+    DEFAULT_STREAM_IDLE_TIMEOUT, MAX_STREAM_MAX_BODY_BYTES, MAX_STREAM_MAX_CONCURRENT,
+    MAX_STREAM_MAX_PER_PEER, MAX_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
+    MIN_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
 };
 #[cfg(unix)]
 use hogman_hostd::stream_host::{StreamRequestLogEvent, StreamServiceSpec, StreamTarget};
@@ -213,6 +216,10 @@ const fn default_stream_max_streams_per_peer() -> usize {
     DEFAULT_STREAM_MAX_PER_PEER
 }
 
+const fn default_stream_upstream_response_header_timeout_secs() -> u64 {
+    DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS
+}
+
 /// Typed error returned by local daemon `ipc.sock` client helpers so callers can clearly
 /// distinguish local IPC/socket failures from operational errors returned by the running daemon.
 #[cfg(unix)]
@@ -287,6 +294,8 @@ pub enum DaemonIpcRequest {
         max_concurrent_streams: usize,
         #[serde(default = "default_stream_max_streams_per_peer")]
         max_streams_per_peer: usize,
+        #[serde(default = "default_stream_upstream_response_header_timeout_secs")]
+        upstream_response_header_timeout_secs: u64,
         #[serde(default)]
         log_requests: bool,
     },
@@ -543,6 +552,7 @@ pub(crate) struct ValidatedStreamListenRequest {
     pub max_body_bytes: u64,
     pub max_concurrent_streams: usize,
     pub max_streams_per_peer: usize,
+    pub upstream_response_header_timeout_secs: u64,
     pub log_requests: bool,
 }
 
@@ -691,6 +701,7 @@ pub(crate) fn validate_stream_listen_fields(
     max_body_bytes: u64,
     max_concurrent_streams: usize,
     max_streams_per_peer: usize,
+    upstream_response_header_timeout_secs: u64,
     log_requests: bool,
 ) -> Result<ValidatedStreamListenRequest, String> {
     let group_id =
@@ -721,6 +732,22 @@ pub(crate) fn validate_stream_listen_fields(
     if max_streams_per_peer > max_concurrent_streams {
         return Err(format!(
             "max_streams_per_peer ({max_streams_per_peer}) must not exceed max_concurrent_streams ({max_concurrent_streams})"
+        ));
+    }
+    if !(MIN_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS
+        ..=MAX_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS)
+        .contains(&upstream_response_header_timeout_secs)
+    {
+        return Err(format!(
+            "upstream_response_header_timeout_secs must be in {MIN_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS}..={MAX_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS}, got {upstream_response_header_timeout_secs}"
+        ));
+    }
+    if std::time::Duration::from_secs(upstream_response_header_timeout_secs)
+        > DEFAULT_STREAM_IDLE_TIMEOUT
+    {
+        return Err(format!(
+            "upstream_response_header_timeout_secs ({upstream_response_header_timeout_secs}) must not exceed idle_timeout ({}s)",
+            DEFAULT_STREAM_IDLE_TIMEOUT.as_secs()
         ));
     }
 
@@ -797,6 +824,7 @@ pub(crate) fn validate_stream_listen_fields(
         max_body_bytes,
         max_concurrent_streams,
         max_streams_per_peer,
+        upstream_response_header_timeout_secs,
         log_requests,
     })
 }
@@ -825,8 +853,8 @@ pub(crate) fn validate_stream_dial_fields(
     if bind_tcp.is_some() && bind_unix.is_some() {
         return Err("stream_dial cannot set both bind_tcp and bind_unix".to_owned());
     }
-    if http_mode && bind_tcp.is_none() {
-        return Err("http_mode is only permitted when bind_tcp is set".to_owned());
+    if http_mode && bind_tcp.is_none() && bind_unix.is_none() {
+        return Err("http_mode requires bind_tcp or bind_unix".to_owned());
     }
     if let Some(addr) = bind_tcp
         && !unmap_ip(addr.ip()).is_loopback()
@@ -1452,6 +1480,7 @@ async fn handle_ipc_connection(
             max_body_bytes,
             max_concurrent_streams,
             max_streams_per_peer,
+            upstream_response_header_timeout_secs,
             log_requests,
         } => {
             let Ok(op_permit) = Arc::clone(&pools.stream_listen).try_acquire_owned() else {
@@ -1477,6 +1506,7 @@ async fn handle_ipc_connection(
                 max_body_bytes,
                 max_concurrent_streams,
                 max_streams_per_peer,
+                upstream_response_header_timeout_secs,
                 log_requests,
             ) {
                 Ok(v) => v,
@@ -2171,6 +2201,7 @@ async fn handle_stream_listen(
     spec.max_body_bytes = validated.max_body_bytes;
     spec.max_concurrent_streams = validated.max_concurrent_streams;
     spec.max_streams_per_peer = validated.max_streams_per_peer;
+    spec.upstream_response_header_timeout_secs = validated.upstream_response_header_timeout_secs;
     spec.log_requests = validated.log_requests;
     if validated.log_requests {
         let (tx, rx) = mpsc::channel(128);
@@ -2716,6 +2747,7 @@ async fn handle_stream_dial(
             let forwarder = match StreamLocalForwarder::start_unix_pre_registered(
                 &bind_path,
                 &inner.dial_guard,
+                validated.http_mode,
                 Arc::clone(&stream_conn),
                 preamble,
             ) {
@@ -2737,7 +2769,7 @@ async fn handle_stream_dial(
                     service: validated.service.clone(),
                     peer_id: validated.target_peer.to_hex(),
                     bind: local_unix_path.display().to_string(),
-                    http_mode: false,
+                    http_mode: validated.http_mode,
                     allow_relay: validated.allow_relay,
                     state: "connected".to_owned(),
                 },
@@ -2760,6 +2792,7 @@ async fn handle_stream_dial(
                 group_id = %validated.group_id.to_hex(),
                 service = %validated.service,
                 unix = %local_unix_path.display(),
+                http_mode = validated.http_mode,
                 relayed,
                 "started daemon-coordinated ALPN_STREAM Unix socket forwarder"
             );
@@ -3655,6 +3688,7 @@ mod tests {
                 DEFAULT_STREAM_MAX_BODY_BYTES,
                 DEFAULT_STREAM_MAX_CONCURRENT,
                 DEFAULT_STREAM_MAX_PER_PEER,
+                DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
                 false,
             )
             .is_ok()
@@ -3673,6 +3707,7 @@ mod tests {
                 DEFAULT_STREAM_MAX_BODY_BYTES,
                 DEFAULT_STREAM_MAX_CONCURRENT,
                 DEFAULT_STREAM_MAX_PER_PEER,
+                DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
                 false,
             )
             .is_err()
@@ -3691,6 +3726,7 @@ mod tests {
                 DEFAULT_STREAM_MAX_BODY_BYTES,
                 DEFAULT_STREAM_MAX_CONCURRENT,
                 DEFAULT_STREAM_MAX_PER_PEER,
+                DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
                 false,
             )
             .is_err()
@@ -3709,6 +3745,7 @@ mod tests {
                 DEFAULT_STREAM_MAX_BODY_BYTES,
                 DEFAULT_STREAM_MAX_CONCURRENT,
                 DEFAULT_STREAM_MAX_PER_PEER,
+                DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
                 false,
             )
             .is_err()
@@ -3727,6 +3764,7 @@ mod tests {
                 DEFAULT_STREAM_MAX_BODY_BYTES,
                 DEFAULT_STREAM_MAX_CONCURRENT,
                 DEFAULT_STREAM_MAX_PER_PEER,
+                DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
                 false,
             )
             .is_err()
@@ -3746,6 +3784,7 @@ mod tests {
                 DEFAULT_STREAM_MAX_BODY_BYTES,
                 DEFAULT_STREAM_MAX_CONCURRENT,
                 DEFAULT_STREAM_MAX_PER_PEER,
+                DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
                 false,
             )
             .is_err()
@@ -3764,6 +3803,7 @@ mod tests {
                 DEFAULT_STREAM_MAX_BODY_BYTES,
                 DEFAULT_STREAM_MAX_CONCURRENT,
                 DEFAULT_STREAM_MAX_PER_PEER,
+                DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
                 false,
             )
             .is_err()
@@ -3782,6 +3822,7 @@ mod tests {
                 1024,
                 16,
                 8,
+                DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
                 true,
             )
             .is_ok()
@@ -3801,6 +3842,7 @@ mod tests {
                 0,
                 32,
                 8,
+                DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
                 false,
             )
             .is_err()
@@ -3819,6 +3861,7 @@ mod tests {
                 MAX_STREAM_MAX_BODY_BYTES + 1,
                 32,
                 8,
+                DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
                 false,
             )
             .is_err()
@@ -3837,6 +3880,7 @@ mod tests {
                 1024,
                 4,
                 8,
+                DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
                 false,
             )
             .is_err()
@@ -3855,6 +3899,7 @@ mod tests {
                 1024,
                 MAX_STREAM_MAX_CONCURRENT + 1,
                 8,
+                DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
                 false,
             )
             .is_err()
@@ -3873,12 +3918,72 @@ mod tests {
                 1024,
                 128,
                 MAX_STREAM_MAX_PER_PEER + 1,
+                DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
                 false,
             )
             .is_err()
         );
+        // upstream_response_header_timeout_secs bounds: 0 and > 600 rejected, 1 and 600 accepted.
+        assert!(
+            validate_stream_listen_fields(
+                gid.clone(),
+                "id-api".to_owned(),
+                None,
+                Some(PathBuf::from("/run/app.sock")),
+                vec![pk.to_hex()],
+                false,
+                false,
+                true,
+                false,
+                1024,
+                32,
+                8,
+                0,
+                false,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_stream_listen_fields(
+                gid.clone(),
+                "id-api".to_owned(),
+                None,
+                Some(PathBuf::from("/run/app.sock")),
+                vec![pk.to_hex()],
+                false,
+                false,
+                true,
+                false,
+                1024,
+                32,
+                8,
+                MAX_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS + 1,
+                false,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_stream_listen_fields(
+                gid.clone(),
+                "id-api".to_owned(),
+                None,
+                Some(PathBuf::from("/run/app.sock")),
+                vec![pk.to_hex()],
+                false,
+                false,
+                true,
+                false,
+                1024,
+                32,
+                8,
+                MAX_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
+                false,
+            )
+            .is_ok()
+        );
 
-        // StreamDial: http_mode requires bind_tcp, non-loopback bind rejected, bind_tcp XOR bind_unix
+        // StreamDial: http_mode requires bind_tcp or bind_unix (rejected in stdio mode),
+        // non-loopback bind rejected, bind_tcp XOR bind_unix.
         assert!(
             validate_stream_dial_fields(
                 gid.clone(),
@@ -3913,7 +4018,7 @@ mod tests {
                 true,
                 false,
             )
-            .is_err()
+            .is_ok()
         );
         assert!(
             validate_stream_dial_fields(

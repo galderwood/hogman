@@ -409,3 +409,155 @@ async fn bridge_forbids_symlinks_and_forwards_loopback_with_peercred() {
     let _ = app_task.await;
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn reverse_bridge_config_rejects_forbidden_peer_uids_and_non_loopback_tcp() {
+    for bad_uid in [0u32, 65534, u32::MAX] {
+        assert!(
+            validate_reverse_bridge_peer_uid(bad_uid).is_err(),
+            "peer_uid {bad_uid} must be rejected fail-closed"
+        );
+        assert!(
+            ReverseBridgeConfig::new("127.0.0.1:11434", "/run/hogman-out/a/s.sock", bad_uid, 64)
+                .is_err()
+        );
+    }
+
+    // Non-loopback or port 0 listen_tcp rejected; relative/abstract forward_unix rejected.
+    assert!(
+        ReverseBridgeConfig::new("0.0.0.0:11434", "/run/hogman-out/a/s.sock", 1000, 64).is_err()
+    );
+    assert!(
+        ReverseBridgeConfig::new("127.0.0.1:0", "/run/hogman-out/a/s.sock", 1000, 64).is_err()
+    );
+    assert!(ReverseBridgeConfig::new("127.0.0.1:11434", "@abstract", 1000, 64).is_err());
+    assert!(ReverseBridgeConfig::new("127.0.0.1:11434", "relative.sock", 1000, 64).is_err());
+
+    let ok =
+        ReverseBridgeConfig::new("127.0.0.1:11434", "/run/hogman-out/a/s.sock", 1000, 0).unwrap();
+    assert_eq!(ok.peer_uid, 1000);
+    assert_eq!(ok.max_conns, DEFAULT_BRIDGE_MAX_CONNS);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reverse_bridge_forwards_loopback_tcp_to_verified_unix_socket_and_rejects_symlink() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpStream, UnixListener};
+
+    let base = PathBuf::from("/tmp").join(format!(
+        "hgb-rev-{}",
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .subsec_nanos()
+    ));
+    let sock_dir = base.join("out");
+    fs::create_dir_all(&sock_dir).unwrap();
+    fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let sock_path = sock_dir.join("ollama.sock");
+    let unix_listener = UnixListener::bind(&sock_path).unwrap();
+    fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
+    let current_uid = fs::metadata(&sock_dir).unwrap().uid();
+
+    // Skip forbidden sentinel UIDs only if the test runner itself runs as UID 0/65534.
+    if validate_reverse_bridge_peer_uid(current_uid).is_err() {
+        let _ = fs::remove_dir_all(&base);
+        return;
+    }
+
+    let backend_cancel = CancellationToken::new();
+    let backend_cancel_c = backend_cancel.clone();
+    let backend_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = backend_cancel_c.cancelled() => break,
+                accepted = unix_listener.accept() => {
+                    let Ok((mut stream, _)) = accepted else { break; };
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 64];
+                        if let Ok(n) = stream.read(&mut buf).await
+                            && n > 0
+                        {
+                            let _ = stream.write_all(&buf[..n]).await;
+                            let _ = stream.shutdown().await;
+                        }
+                    });
+                }
+            }
+        }
+    });
+
+    // Pick a free loopback TCP port for ReverseBridgeConfig (which rejects port 0 fail-closed).
+    let probe_ln = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let free_addr = probe_ln.local_addr().unwrap();
+    drop(probe_ln);
+
+    let cfg = ReverseBridgeConfig::new(
+        &free_addr.to_string(),
+        sock_path.to_str().unwrap(),
+        current_uid,
+        16,
+    )
+    .unwrap();
+    let cancel = CancellationToken::new();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let bridge_task = tokio::spawn(run_reverse_bridge(cfg, cancel.clone(), Some(ready_tx)));
+    let bound_addr = ready_rx.await.unwrap();
+    assert_eq!(bound_addr, free_addr);
+
+    // Valid loopback TCP client is bridged to the verified 0600 UDS!
+    let mut tcp = TcpStream::connect(bound_addr).await.unwrap();
+    tcp.write_all(b"reverse-echo").await.unwrap();
+    tcp.shutdown().await.unwrap();
+    let mut reply = Vec::new();
+    tcp.read_to_end(&mut reply).await.unwrap();
+    assert_eq!(&reply, b"reverse-echo");
+
+    // A second reverse bridge pointing at a symlink to `sock_path` MUST refuse forwarding!
+    let symlink_path = sock_dir.join("evil-link.sock");
+    std::os::unix::fs::symlink(&sock_path, &symlink_path).unwrap();
+    let probe_ln2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let free_addr2 = probe_ln2.local_addr().unwrap();
+    drop(probe_ln2);
+    let bad_cfg = ReverseBridgeConfig::new(
+        &free_addr2.to_string(),
+        symlink_path.to_str().unwrap(),
+        current_uid,
+        16,
+    )
+    .unwrap();
+    let bad_cancel = CancellationToken::new();
+    let (bad_ready_tx, bad_ready_rx) = tokio::sync::oneshot::channel();
+    let bad_bridge = tokio::spawn(run_reverse_bridge(
+        bad_cfg,
+        bad_cancel.clone(),
+        Some(bad_ready_tx),
+    ));
+    let bad_addr = bad_ready_rx.await.unwrap();
+
+    let mut bad_tcp = TcpStream::connect(bad_addr).await.unwrap();
+    let _ = bad_tcp.write_all(b"should-not-echo").await;
+    let mut bad_reply = Vec::new();
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        bad_tcp.read_to_end(&mut bad_reply),
+    )
+    .await
+    .expect("symlinked UDS target must close TCP connection immediately");
+    assert!(
+        bad_reply.is_empty(),
+        "reverse bridge MUST NEVER forward through a symlinked UDS"
+    );
+
+    bad_cancel.cancel();
+    cancel.cancel();
+    backend_cancel.cancel();
+    let _ = bad_bridge.await;
+    let _ = bridge_task.await;
+    let _ = backend_task.await;
+    let _ = fs::remove_dir_all(&base);
+}

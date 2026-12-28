@@ -1606,6 +1606,7 @@ async fn e2e_swinherd_5425_condition2_and_condition3_dial_guard_blocks_new_ports
         }],
         config_path: None,
         shares_file: None,
+        streams_file: None,
         pid_file: None,
         cert_status_file: None,
         max_streams_per_peer: 16,
@@ -1718,6 +1719,7 @@ async fn e2e_swinherd_5425_nit2_disabled_alpn_rejected_on_embedded_endpoint() {
         shares: Vec::new(),
         config_path: None,
         shares_file: None,
+        streams_file: None,
         pid_file: None,
         cert_status_file: None,
         max_streams_per_peer: 16,
@@ -2233,6 +2235,7 @@ async fn e2e_p1_1_empty_bind_addrs_bound_sockets_immediately_forbidden_ipv4_and_
         shares: Vec::new(),
         config_path: None,
         shares_file: None,
+        streams_file: None,
         pid_file: None,
         cert_status_file: None,
         max_streams_per_peer: 16,
@@ -2394,6 +2397,7 @@ async fn e2e_p1_2_self_dial_drop_guard_cancels_hung_backend_and_releases_permits
         shares: Vec::new(),
         config_path: None,
         shares_file: None,
+        streams_file: None,
         pid_file: None,
         cert_status_file: None,
         max_streams_per_peer: 1,
@@ -4586,6 +4590,8 @@ async fn e2e_d112_pr3_game_connect_fail_closed_security_invariants() {
                 max_body_bytes: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_BODY_BYTES,
                 max_concurrent_streams: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_CONCURRENT,
                 max_streams_per_peer: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_PER_PEER,
+                upstream_response_header_timeout_secs:
+                    hogman_hostd::stream_host::DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
                 log_requests: false,
             };
             let sess = connect_stream_listen_via_daemon_ipc(&custom_ipc_sock, &req)
@@ -4608,6 +4614,8 @@ async fn e2e_d112_pr3_game_connect_fail_closed_security_invariants() {
             max_body_bytes: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_BODY_BYTES,
             max_concurrent_streams: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_CONCURRENT,
             max_streams_per_peer: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_PER_PEER,
+            upstream_response_header_timeout_secs:
+                hogman_hostd::stream_host::DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
             log_requests: false,
         };
         let overflow_err = connect_stream_listen_via_daemon_ipc(&custom_ipc_sock, &overflow_req)

@@ -46,6 +46,7 @@ pub(crate) use hybrid_seal::{open_hybrid_raw, seal_hybrid_raw};
 pub use keys::{
     DeviceKeyPop, Ed25519SecretKey, derive_pen_transport_key, sign_device_pop, verify_device_pop,
 };
+pub(crate) use keys::verify_device_pop_with_validated_ek;
 pub use padding::{PAD_LEN_PREFIX_BYTES, pad_to_buckets, unpad_from_buckets};
 pub use signed_directory::{DirectorySnapshotBody, SignedDirectorySnapshot};
 pub use types::{

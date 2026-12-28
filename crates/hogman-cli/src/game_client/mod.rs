@@ -737,7 +737,7 @@ async fn run_tcp_game_forwarder(
                         _ = task_cancel.cancelled() => return,
                         res = conn.open_bi() => res,
                     };
-                    let (mut send, mut recv) = match open_res {
+                    let (mut send, recv) = match open_res {
                         Ok(streams) => streams,
                         Err(err) => {
                             debug!(%err, "ALPN_GAME open_bi failed");
@@ -745,10 +745,12 @@ async fn run_tcp_game_forwarder(
                         }
                     };
                     task_stats.tcp_streams_opened.fetch_add(1, Ordering::Relaxed);
-                    let (mut tcp_read, mut tcp_write) = local_tcp.split();
+                    let (tcp_read, mut tcp_write) = local_tcp.split();
+                    let mut tcp_buf_read = tokio::io::BufReader::with_capacity(64 * 1024, tcp_read);
+                    let mut quic_buf_read = tokio::io::BufReader::with_capacity(64 * 1024, recv);
 
-                    let c2s = tokio::io::copy(&mut tcp_read, &mut send);
-                    let s2c = tokio::io::copy(&mut recv, &mut tcp_write);
+                    let c2s = tokio::io::copy_buf(&mut tcp_buf_read, &mut send);
+                    let s2c = tokio::io::copy_buf(&mut quic_buf_read, &mut tcp_write);
                     tokio::select! {
                         _ = task_cancel.cancelled() => {}
                         _ = async {

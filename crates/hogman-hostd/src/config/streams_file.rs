@@ -19,8 +19,12 @@ use super::shares_file::{
 };
 use crate::ssrf::{DialGuard, unmap_ip};
 use crate::stream_host::{
-    DEFAULT_STREAM_MAX_BODY_BYTES, DEFAULT_STREAM_MAX_CONCURRENT, DEFAULT_STREAM_MAX_PER_PEER,
-    StreamServiceSpec, StreamTarget, validate_stream_service_spec,
+    DEFAULT_STREAM_IDLE_TIMEOUT, DEFAULT_STREAM_MAX_BODY_BYTES, DEFAULT_STREAM_MAX_CONCURRENT,
+    DEFAULT_STREAM_MAX_PER_PEER, DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
+    MAX_STREAM_MAX_BODY_BYTES, MAX_STREAM_MAX_CONCURRENT, MAX_STREAM_MAX_PER_PEER,
+    MAX_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
+    MIN_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS, StreamServiceSpec, StreamTarget,
+    validate_stream_service_spec,
 };
 use crate::{HostdError, Result};
 
@@ -46,6 +50,10 @@ const fn default_max_streams_per_peer() -> usize {
 
 const fn default_max_body_bytes() -> u64 {
     DEFAULT_STREAM_MAX_BODY_BYTES
+}
+
+const fn default_upstream_response_header_timeout_secs() -> u64 {
+    DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS
 }
 
 /// Returns the default per-pen `0600` `streams.json` path (`<state_dir>/pens/<gid_hex>/streams.json`).
@@ -112,6 +120,9 @@ pub struct LocalStreamSpec {
     /// Maximum HTTP/1.1 request body size in bytes (`1..=512 MiB`, default `64 MiB`).
     #[serde(default = "default_max_body_bytes")]
     pub max_body_bytes: u64,
+    /// Bounded HTTP/1.1 upstream response-header timeout in seconds (`1..=600`, default `30 s`).
+    #[serde(default = "default_upstream_response_header_timeout_secs")]
+    pub upstream_response_header_timeout_secs: u64,
     /// Opt-in privacy-safe request/stream observability logging (default `false`).
     #[serde(default)]
     pub log_requests: bool,
@@ -136,6 +147,8 @@ impl LocalStreamSpec {
             max_concurrent_streams: DEFAULT_STREAM_MAX_CONCURRENT,
             max_streams_per_peer: DEFAULT_STREAM_MAX_PER_PEER,
             max_body_bytes: DEFAULT_STREAM_MAX_BODY_BYTES,
+            upstream_response_header_timeout_secs:
+                DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
             log_requests: false,
         }
     }
@@ -159,6 +172,8 @@ impl LocalStreamSpec {
             max_concurrent_streams: DEFAULT_STREAM_MAX_CONCURRENT,
             max_streams_per_peer: DEFAULT_STREAM_MAX_PER_PEER,
             max_body_bytes: DEFAULT_STREAM_MAX_BODY_BYTES,
+            upstream_response_header_timeout_secs:
+                DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
             log_requests: false,
         }
     }
@@ -269,6 +284,7 @@ impl LocalStreamSpec {
         spec.http_identity = self.http_identity;
         spec.allow_loopback_identity_headers = self.allow_loopback_identity_headers;
         spec.max_body_bytes = self.max_body_bytes;
+        spec.upstream_response_header_timeout_secs = self.upstream_response_header_timeout_secs;
         spec.log_requests = self.log_requests;
 
         let (validated_service, canonical_target) =
@@ -276,6 +292,136 @@ impl LocalStreamSpec {
         spec.service = validated_service;
         spec.target = canonical_target;
         Ok(spec)
+    }
+
+    /// Validates this stream spec lexically for operator-side `publish-shares` when targeting a
+    /// sealed sidecar (`cfg.sealed_sidecar == true`), where the container's Unix socket parent
+    /// directory (e.g. `/run/hogman-in/`) does not exist on the operator's workstation.
+    pub fn validate_lexical_for_sidecar_publish(&self) -> Result<()> {
+        validate_share_slug(&self.service).map_err(|err| {
+            HostdError::Config(format!(
+                "invalid persistent stream service slug {:?}: {err}",
+                self.service
+            ))
+        })?;
+        match (&self.target_tcp, &self.target_unix) {
+            (Some(addr), None) => {
+                return Err(HostdError::Config(format!(
+                    "sealed sidecar mode permits ONLY target_unix stream targets; stream {:?} target_tcp {addr} is forbidden",
+                    self.service
+                )));
+            }
+            (None, Some(raw_unix)) => {
+                if raw_unix.starts_with("unix://") {
+                    return Err(HostdError::Config(format!(
+                        "persistent stream {:?} target_unix must be a raw absolute filesystem path, not a unix:// URL",
+                        self.service
+                    )));
+                }
+                let _ = crate::sidecar::validate_unix_socket_path(raw_unix)?;
+            }
+            (Some(_), Some(_)) => {
+                return Err(HostdError::Config(format!(
+                    "persistent stream {:?} must set exactly one of target_tcp or target_unix, not both",
+                    self.service
+                )));
+            }
+            (None, None) => {
+                return Err(HostdError::Config(format!(
+                    "persistent stream {:?} must set either target_tcp or target_unix",
+                    self.service
+                )));
+            }
+        }
+        if self.allowed_peers.is_empty() {
+            return Err(HostdError::Config(format!(
+                "persistent stream {:?} requires at least one allowed peer (default-deny)",
+                self.service
+            )));
+        }
+        if self.allowed_peers.len() > MAX_STREAM_ALLOWED_PEERS {
+            return Err(HostdError::Config(format!(
+                "persistent stream {:?} allowed_peers count {} exceeds maximum ({MAX_STREAM_ALLOWED_PEERS})",
+                self.service,
+                self.allowed_peers.len()
+            )));
+        }
+        for raw_peer in &self.allowed_peers {
+            if raw_peer.trim() == "*" {
+                return Err(HostdError::Config(format!(
+                    "persistent stream {:?} wildcard '*' in allowed_peers is forbidden (explicit 64-hex Ed25519 pubkeys only)",
+                    self.service
+                )));
+            }
+            if raw_peer.len() != 64 || !raw_peer.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(HostdError::Config(format!(
+                    "persistent stream {:?} allowed_peers entry {:?} must be an exact 64-hex Ed25519 public key",
+                    self.service, raw_peer
+                )));
+            }
+            let pk = Ed25519PublicKey::from_hex(&raw_peer.to_ascii_lowercase()).map_err(|err| {
+                HostdError::Config(format!(
+                    "persistent stream {:?} invalid allowed_peers entry {:?}: {err}",
+                    self.service, raw_peer
+                ))
+            })?;
+            pk.validate().map_err(|err| {
+                HostdError::Config(format!(
+                    "persistent stream {:?} invalid Ed25519 public key {:?}: {err}",
+                    self.service, raw_peer
+                ))
+            })?;
+        }
+        if self.max_concurrent_streams == 0
+            || self.max_concurrent_streams > MAX_STREAM_MAX_CONCURRENT
+        {
+            return Err(HostdError::Config(format!(
+                "stream service max_concurrent_streams must be in 1..={MAX_STREAM_MAX_CONCURRENT}, got {}",
+                self.max_concurrent_streams
+            )));
+        }
+        if self.max_streams_per_peer == 0 || self.max_streams_per_peer > MAX_STREAM_MAX_PER_PEER {
+            return Err(HostdError::Config(format!(
+                "stream service max_streams_per_peer must be in 1..={MAX_STREAM_MAX_PER_PEER}, got {}",
+                self.max_streams_per_peer
+            )));
+        }
+        if self.max_streams_per_peer > self.max_concurrent_streams {
+            return Err(HostdError::Config(format!(
+                "stream service max_streams_per_peer ({}) must not exceed max_concurrent_streams ({})",
+                self.max_streams_per_peer, self.max_concurrent_streams
+            )));
+        }
+        if self.allow_loopback_identity_headers && !self.http_identity {
+            return Err(HostdError::Config(
+                "allow_loopback_identity_headers requires http_identity = true".to_owned(),
+            ));
+        }
+        if self.max_body_bytes == 0 || self.max_body_bytes > MAX_STREAM_MAX_BODY_BYTES {
+            return Err(HostdError::Config(format!(
+                "stream service max_body_bytes must be in 1..={MAX_STREAM_MAX_BODY_BYTES}, got {}",
+                self.max_body_bytes
+            )));
+        }
+        if !(MIN_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS
+            ..=MAX_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS)
+            .contains(&self.upstream_response_header_timeout_secs)
+        {
+            return Err(HostdError::Config(format!(
+                "stream service upstream_response_header_timeout_secs must be in {MIN_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS}..={MAX_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS}, got {}",
+                self.upstream_response_header_timeout_secs
+            )));
+        }
+        if std::time::Duration::from_secs(self.upstream_response_header_timeout_secs)
+            > DEFAULT_STREAM_IDLE_TIMEOUT
+        {
+            return Err(HostdError::Config(format!(
+                "stream service upstream_response_header_timeout_secs ({}) must not exceed idle_timeout ({}s)",
+                self.upstream_response_header_timeout_secs,
+                DEFAULT_STREAM_IDLE_TIMEOUT.as_secs()
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -395,6 +541,35 @@ impl LocalStreamsFile {
             out.push(runtime);
         }
         Ok(out)
+    }
+
+    /// Validates every entry in this file lexically for operator-side `publish-shares` against
+    /// a sealed sidecar (`cfg.sealed_sidecar == true`) without requiring the container's Unix
+    /// socket directory to exist on the operator's host filesystem.
+    pub fn validate_lexical_for_sidecar_publish(&self) -> Result<()> {
+        if self.version != LOCAL_STREAMS_FILE_VERSION {
+            return Err(HostdError::Config(format!(
+                "unsupported LocalStreamsFile version {} (expected {LOCAL_STREAMS_FILE_VERSION})",
+                self.version
+            )));
+        }
+        if self.streams.len() > MAX_PERSISTENT_STREAMS_PER_PEN {
+            return Err(HostdError::Config(format!(
+                "persistent stream count {} exceeds maximum ({MAX_PERSISTENT_STREAMS_PER_PEN}) per pen",
+                self.streams.len()
+            )));
+        }
+        let mut seen_services = HashSet::with_capacity(self.streams.len());
+        for spec in &self.streams {
+            spec.validate_lexical_for_sidecar_publish()?;
+            if !seen_services.insert(spec.service.clone()) {
+                return Err(HostdError::Config(format!(
+                    "duplicate persistent stream service {:?} in streams.json",
+                    spec.service
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -591,5 +766,65 @@ mod tests {
             .collect();
         let over = LocalStreamsFile::new(too_many);
         assert!(over.to_stream_service_specs(&dg, false).is_err());
+
+        // upstream_response_header_timeout_secs bounds: 0 and 601 rejected, 1 and 600 accepted,
+        // and omitted field defaults to 30.
+        let omitted_timeout = format!(
+            r#"{{"version":1,"streams":[{{"service":"ollama","target_tcp":"127.0.0.1:11434","allowed_peers":["{peer}"]}}]}}"#
+        );
+        let parsed_default: LocalStreamsFile = serde_json::from_str(&omitted_timeout).unwrap();
+        assert_eq!(
+            parsed_default.streams[0].upstream_response_header_timeout_secs,
+            30
+        );
+        assert!(parsed_default.to_stream_service_specs(&dg, false).is_ok());
+
+        for bad_timeout in [0u64, 601, u64::MAX] {
+            let mut bad = LocalStreamSpec::tcp(
+                "ollama",
+                "127.0.0.1:11434".parse().unwrap(),
+                vec![peer.clone()],
+            );
+            bad.upstream_response_header_timeout_secs = bad_timeout;
+            assert!(
+                bad.to_stream_service_spec(&dg, false).is_err(),
+                "timeout {bad_timeout} must fail validation"
+            );
+        }
+        for ok_timeout in [1u64, 30, 300, 600] {
+            let mut ok = LocalStreamSpec::tcp(
+                "ollama",
+                "127.0.0.1:11434".parse().unwrap(),
+                vec![peer.clone()],
+            );
+            ok.upstream_response_header_timeout_secs = ok_timeout;
+            let runtime = ok.to_stream_service_spec(&dg, false).unwrap();
+            assert_eq!(runtime.upstream_response_header_timeout_secs, ok_timeout);
+        }
+
+        // Lexical-only sidecar validation allows container UDS paths that don't exist on host
+        // while rejecting target_tcp, relative/abstract paths, and invalid timeouts.
+        let sidecar_ok = LocalStreamsFile::new(vec![LocalStreamSpec::unix(
+            "ollama",
+            "/run/hogman-in/nonexistent-container-worker.sock",
+            vec![peer.clone()],
+        )]);
+        sidecar_ok
+            .validate_lexical_for_sidecar_publish()
+            .expect("lexical sealed-sidecar validation must not require container dir on host");
+
+        let sidecar_tcp = LocalStreamsFile::new(vec![LocalStreamSpec::tcp(
+            "ollama",
+            "127.0.0.1:11434".parse().unwrap(),
+            vec![peer.clone()],
+        )]);
+        assert!(sidecar_tcp.validate_lexical_for_sidecar_publish().is_err());
+
+        let sidecar_rel = LocalStreamsFile::new(vec![LocalStreamSpec::unix(
+            "ollama",
+            "relative/worker.sock",
+            vec![peer],
+        )]);
+        assert!(sidecar_rel.validate_lexical_for_sidecar_publish().is_err());
     }
 }

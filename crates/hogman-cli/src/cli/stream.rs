@@ -569,7 +569,8 @@ fn build_cli_local_dial_guard(state_dir: &Path) -> hogman_hostd::ssrf::DialGuard
     }
     let api_dir = crate::daemon::default_api_socket_dir(state_dir);
     let api_sock = crate::daemon::default_api_socket_path(state_dir);
-    for p in [api_dir, api_sock] {
+    let api_dial_sock = crate::daemon::default_api_dial_socket_path(state_dir);
+    for p in [api_dir, api_sock, api_dial_sock] {
         if !prefixes.contains(&p) {
             prefixes.push(p);
         }
@@ -936,6 +937,7 @@ pub(super) struct StreamListenArgs {
     pub(super) max_body_bytes: u64,
     pub(super) max_streams_per_peer: usize,
     pub(super) max_concurrent_streams: usize,
+    pub(super) response_header_timeout_secs: u64,
     pub(super) log_requests: bool,
 }
 
@@ -954,12 +956,13 @@ pub(super) async fn run_listen(ctx: &CliContext, args: StreamListenArgs) -> anyh
     use hogman_hostd::sidecar::CaBundleConfig;
     use hogman_hostd::ssrf::UpstreamPolicy;
     use hogman_hostd::stream_host::{
-        MAX_STREAM_MAX_BODY_BYTES, MAX_STREAM_MAX_CONCURRENT, MAX_STREAM_MAX_PER_PEER,
-        StreamHostRegistry, StreamServiceSpec, StreamTarget,
+        DEFAULT_STREAM_IDLE_TIMEOUT, MAX_STREAM_MAX_BODY_BYTES, MAX_STREAM_MAX_CONCURRENT,
+        MAX_STREAM_MAX_PER_PEER, MAX_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
+        MIN_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS, StreamHostRegistry, StreamServiceSpec,
+        StreamTarget,
     };
     use hogman_hostd::{EmbeddedHostdOptions, HostdServer};
     use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
-    use hogman_net::stream::validate_stream_service_slug;
     use tokio_util::sync::CancellationToken;
 
     use crate::config::resolve_effective_pen_arg;
@@ -991,6 +994,7 @@ pub(super) async fn run_listen(ctx: &CliContext, args: StreamListenArgs) -> anyh
         max_body_bytes,
         max_streams_per_peer,
         max_concurrent_streams,
+        response_header_timeout_secs,
         log_requests,
     } = args;
 
@@ -1006,17 +1010,12 @@ pub(super) async fn run_listen(ctx: &CliContext, args: StreamListenArgs) -> anyh
     let target = target
         .ok_or_else(|| anyhow::anyhow!("missing required <TARGET> argument (or pass --list / --remove)"))?;
 
-    let service = if persist {
-        validate_share_slug(&service).map_err(|err| {
-            anyhow::anyhow!(
-                "invalid persistent stream service slug '{}': {err} (persistent listeners require strict 3..=20 char share slugs with no '--')",
-                sanitize_cli_display(&service)
-            )
-        })?;
-        service
-    } else {
-        validate_stream_service_slug(&service)?
-    };
+    validate_share_slug(&service).map_err(|err| {
+        anyhow::anyhow!(
+            "invalid stream service slug '{}': {err} (service slugs must be 3..=20 lowercase ASCII [a-z0-9-] with no '--' and not reserved)",
+            sanitize_cli_display(&service)
+        )
+    })?;
     let parsed_target = parse_stream_endpoint_arg(&target, false)?;
     if allow_peers.is_empty() {
         bail!("at least one --allow-peer <64-hex | @handle/device> is required (default-deny)");
@@ -1042,6 +1041,20 @@ pub(super) async fn run_listen(ctx: &CliContext, args: StreamListenArgs) -> anyh
     if max_streams_per_peer > max_concurrent_streams {
         bail!(
             "--max-streams-per-peer ({max_streams_per_peer}) must not exceed --max-concurrent-streams ({max_concurrent_streams})"
+        );
+    }
+    if !(MIN_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS
+        ..=MAX_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS)
+        .contains(&response_header_timeout_secs)
+    {
+        bail!(
+            "--response-header-timeout must be in {MIN_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS}..={MAX_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS}, got {response_header_timeout_secs}"
+        );
+    }
+    if std::time::Duration::from_secs(response_header_timeout_secs) > DEFAULT_STREAM_IDLE_TIMEOUT {
+        bail!(
+            "--response-header-timeout ({response_header_timeout_secs}s) must not exceed idle_timeout ({}s)",
+            DEFAULT_STREAM_IDLE_TIMEOUT.as_secs()
         );
     }
     if http_identity
@@ -1116,6 +1129,7 @@ pub(super) async fn run_listen(ctx: &CliContext, args: StreamListenArgs) -> anyh
         spec.max_concurrent_streams = max_concurrent_streams;
         spec.max_streams_per_peer = max_streams_per_peer;
         spec.max_body_bytes = max_body_bytes;
+        spec.upstream_response_header_timeout_secs = response_header_timeout_secs;
         spec.log_requests = log_requests;
 
         let active_gids: Vec<hogman_dag::GroupId> = store
@@ -1268,6 +1282,7 @@ pub(super) async fn run_listen(ctx: &CliContext, args: StreamListenArgs) -> anyh
             max_body_bytes,
             max_concurrent_streams,
             max_streams_per_peer,
+            upstream_response_header_timeout_secs: response_header_timeout_secs,
             log_requests,
         };
         let mut session = connect_stream_listen_via_daemon_ipc(&ipc_sock, &req)
@@ -1362,6 +1377,7 @@ pub(super) async fn run_listen(ctx: &CliContext, args: StreamListenArgs) -> anyh
     spec.max_body_bytes = max_body_bytes;
     spec.max_concurrent_streams = max_concurrent_streams;
     spec.max_streams_per_peer = max_streams_per_peer;
+    spec.upstream_response_header_timeout_secs = response_header_timeout_secs;
     spec.log_requests = log_requests;
     if log_requests {
         let (tx, rx) = tokio::sync::mpsc::channel(128);
@@ -1401,6 +1417,7 @@ pub(super) async fn run_listen(ctx: &CliContext, args: StreamListenArgs) -> anyh
         shares: Vec::new(),
         config_path: None,
         shares_file: None,
+        streams_file: None,
         pid_file: None,
         cert_status_file: None,
         max_streams_per_peer: DEFAULT_MAX_STREAMS_PER_PEER,
@@ -1781,12 +1798,88 @@ async fn run_dial_remove(
     Ok(())
 }
 
+/// Pre-validates a `hogman dial --persist --bind <unix-path>` target BEFORE writing `dials.json`
+/// (`FRIC-020`), failing closed on anything `DialSupervisor` will refuse with `bind_error`:
+/// - invalid Unix socket path (length/relative/traversal)
+/// - symlinked, missing, foreign-owned, or non-`0700` parent directory
+/// - existing symlink at the target path
+/// - existing non-socket file/directory at the target path
+/// - existing foreign-owned socket at the target path
+/// - existing live same-UID socket at the target path (unless `allow_live_same_uid_socket` is
+///   set for an in-place idempotent upsert of the exact same persistent dial)
 #[cfg(unix)]
-pub(super) async fn run_dial(ctx: &CliContext, args: StreamDialArgs) -> anyhow::Result<()> {
-    use hogman_dag::derive_pen_transport_key;
+fn validate_persist_dial_unix_bind_target(
+    path: &Path,
+    allow_live_same_uid_socket: bool,
+) -> anyhow::Result<PathBuf> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
     use hogman_hostd::sidecar::{
         UnixSocketAccessMode, validate_unix_socket_path, verify_unix_socket_parent_nofollow,
     };
+
+    let raw = path
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("--bind Unix socket path must be valid UTF-8"))?;
+    let validated = validate_unix_socket_path(raw)?;
+    let parent = validated.parent().ok_or_else(|| {
+        anyhow::anyhow!(
+            "--bind Unix socket path '{}' has no parent directory",
+            sanitize_cli_display(&validated.display().to_string())
+        )
+    })?;
+    verify_unix_socket_parent_nofollow(parent, UnixSocketAccessMode::PrivateOwnerOnly)?;
+
+    let expected_uid = crate::peer_uid::current_uid()
+        .map_err(|err| anyhow::anyhow!("failed determining current UID: {err}"))?;
+
+    match std::fs::symlink_metadata(&validated) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(validated),
+        Err(err) => bail!(
+            "failed inspecting --bind Unix socket path '{}': {err}",
+            sanitize_cli_display(&validated.display().to_string())
+        ),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "refusing to persist --bind Unix socket at symlink '{}'",
+                    sanitize_cli_display(&validated.display().to_string())
+                );
+            }
+            if !meta.file_type().is_socket() {
+                bail!(
+                    "refusing to persist --bind Unix socket over existing non-socket path '{}'",
+                    sanitize_cli_display(&validated.display().to_string())
+                );
+            }
+            if meta.uid() != expected_uid {
+                bail!(
+                    "refusing to persist --bind Unix socket '{}' owned by uid {} (expected uid {expected_uid})",
+                    sanitize_cli_display(&validated.display().to_string()),
+                    meta.uid()
+                );
+            }
+            if !allow_live_same_uid_socket {
+                match std::os::unix::net::UnixStream::connect(&validated) {
+                    Ok(_) => bail!(
+                        "refusing to persist --bind Unix socket over existing live Unix socket '{}'",
+                        sanitize_cli_display(&validated.display().to_string())
+                    ),
+                    Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => {}
+                    Err(err) => bail!(
+                        "refusing to persist --bind Unix socket '{}': could not confirm existing socket is stale: {err}",
+                        sanitize_cli_display(&validated.display().to_string())
+                    ),
+                }
+            }
+            Ok(validated)
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(super) async fn run_dial(ctx: &CliContext, args: StreamDialArgs) -> anyhow::Result<()> {
+    use hogman_dag::derive_pen_transport_key;
     use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
     use hogman_net::stream::validate_stream_service_slug;
     use hogman_net::transport::PeerEndpointAddr;
@@ -1854,23 +1947,19 @@ pub(super) async fn run_dial(ctx: &CliContext, args: StreamDialArgs) -> anyhow::
                 }
             }
             StreamEndpointArg::Unix(path) => {
-                if http {
-                    bail!("--http is not allowed with a Unix socket --bind");
-                }
-                let raw = path
-                    .to_str()
-                    .ok_or_else(|| anyhow::anyhow!("--bind Unix socket path must be valid UTF-8"))?;
-                let validated = validate_unix_socket_path(raw)?;
-                let parent = validated.parent().ok_or_else(|| {
-                    anyhow::anyhow!("--bind Unix socket path '{}' has no parent directory", validated.display())
-                })?;
-                verify_unix_socket_parent_nofollow(parent, UnixSocketAccessMode::PrivateOwnerOnly)?;
+                // Pre-check parent (`O_NOFOLLOW` + `0700` owner-only) and target `symlink_metadata`
+                // (reject symlinks, regular files, directories, and foreign-owned sockets) before
+                // persisting (`FRIC-020`). Live-socket liveness is enforced inside the state lock
+                // once we know whether this is an in-place upsert of the exact same dial.
+                validate_persist_dial_unix_bind_target(path, true)?;
             }
         }
     }
 
-    if http && !matches!(parsed_bind, Some(StreamEndpointArg::Tcp(_))) {
-        bail!("--http requires a loopback TCP --bind address (e.g. --bind 127.0.0.1:0)");
+    if http && parsed_bind.is_none() {
+        bail!(
+            "--http requires --bind <127.0.0.1:PORT | /path/to.sock> (not supported in stdio mode)"
+        );
     }
     if ctx.json && parsed_bind.is_none() {
         bail!(
@@ -1991,6 +2080,15 @@ pub(super) async fn run_dial(ctx: &CliContext, args: StreamDialArgs) -> anyhow::
             }
 
             let existing = LocalDialsFile::load_from_file_optional(&dials_path)?;
+            if let crate::daemon::DialBindTarget::Unix(ref uds_path) = validated_new.bind {
+                let uds_display = uds_path.display().to_string();
+                let is_same_dial_same_uds = existing.as_ref().is_some_and(|f| {
+                    f.dials
+                        .iter()
+                        .any(|d| d.name == dial_name && d.bind_unix.as_deref() == Some(&uds_display))
+                });
+                validate_persist_dial_unix_bind_target(uds_path, is_same_dial_same_uds)?;
+            }
             let mut next_file = existing.clone().unwrap_or_else(LocalDialsFile::empty);
             next_file.upsert_dial(spec);
             if next_file.dials.len() > MAX_PERSISTENT_DIALS_PER_PEN {
@@ -2305,6 +2403,7 @@ pub(super) async fn run_dial(ctx: &CliContext, args: StreamDialArgs) -> anyhow::
             match StreamLocalForwarder::start_unix(
                 &path,
                 &dial_guard,
+                http,
                 Arc::clone(&stream_conn),
                 preamble,
             ) {
@@ -2585,6 +2684,7 @@ mod tests {
                 max_body_bytes,
                 max_streams_per_peer,
                 max_concurrent_streams,
+                response_header_timeout,
                 log_requests,
             } => {
                 assert_eq!(pen.as_deref(), Some("dev-lab"));
@@ -2599,6 +2699,10 @@ mod tests {
                 assert!(!http_identity);
                 assert!(!allow_loopback_identity_headers);
                 assert!(!log_requests);
+                assert_eq!(
+                    response_header_timeout,
+                    hogman_hostd::stream_host::DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS
+                );
                 assert_eq!(
                     max_body_bytes,
                     hogman_hostd::stream_host::DEFAULT_STREAM_MAX_BODY_BYTES
@@ -3088,5 +3192,142 @@ mod tests {
                 && msg2.contains("pass --peer"),
             "ambiguity error must list both hosts and require --peer: {msg2}"
         );
+    }
+
+    #[test]
+    fn pr1_listen_cli_parses_response_header_timeout_and_enforces_share_slug_bounds() {
+        use clap::Parser;
+        use hogman_dag::names::validate_share_slug;
+        use hogman_net::stream::validate_stream_service_slug;
+
+        use crate::cli::{Cli, Commands};
+
+        // Valid --response-header-timeout parsed cleanly.
+        let parsed = Cli::try_parse_from([
+            "hogman",
+            "listen",
+            "ollama",
+            "127.0.0.1:11434",
+            "--allow-peer",
+            "@alice/laptop",
+            "--http-identity",
+            "--allow-loopback-identity-headers",
+            "--response-header-timeout",
+            "300",
+        ])
+        .expect("valid listen args with --response-header-timeout");
+        match parsed.command {
+            Commands::Listen {
+                response_header_timeout,
+                ..
+            } => assert_eq!(response_header_timeout, 300),
+            other => panic!("expected Listen, got {other:?}"),
+        }
+
+        // Out-of-range --response-header-timeout (0 and 601) rejected at parse time!
+        for bad in ["0", "601"] {
+            assert!(
+                Cli::try_parse_from([
+                    "hogman",
+                    "listen",
+                    "ollama",
+                    "127.0.0.1:11434",
+                    "--allow-peer",
+                    "@alice/laptop",
+                    "--response-header-timeout",
+                    bad,
+                ])
+                .is_err(),
+                "response-header-timeout {bad} must fail CLI parsing"
+            );
+        }
+
+        // New `hogman listen` CLI invocations enforce `validate_share_slug` (`3..=20`, no `--`,
+        // not reserved), while wire `StreamBindPreamble` / `LocalDialSpec` retain `3..=32`.
+        let long_32 = "a-very-long-service-slug-28c";
+        assert!(validate_share_slug(long_32).is_err());
+        assert!(validate_stream_service_slug(long_32).is_ok());
+        assert!(validate_share_slug("foo--bar").is_err());
+        assert!(validate_share_slug("admin").is_err());
+        assert!(validate_share_slug("ollama").is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fric020_persist_dial_unix_bind_rejects_symlink_non_socket_and_live_socket() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mut rnd = [0u8; 6];
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
+            .unwrap();
+        let base = std::env::temp_dir().join(format!("hm-fric020-{}", hex::encode(rnd)));
+        let good_dir = base.join("egress");
+        std::fs::create_dir_all(&good_dir).unwrap();
+        std::fs::set_permissions(&good_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // 1. Non-existent socket inside a valid 0700 non-symlink directory -> OK.
+        let clean_sock = good_dir.join("ok.sock");
+        validate_persist_dial_unix_bind_target(&clean_sock, false)
+            .expect("non-existent path in 0700 parent must be accepted");
+
+        // 2. Existing regular file at target -> rejected before writing dials.json.
+        let reg_file = good_dir.join("regular.sock");
+        std::fs::write(&reg_file, b"not a socket").unwrap();
+        let err_reg = validate_persist_dial_unix_bind_target(&reg_file, false)
+            .expect_err("regular file target must be rejected");
+        assert!(
+            err_reg.to_string().contains("non-socket"),
+            "err_reg={err_reg}"
+        );
+
+        // 3. Existing directory at target -> rejected.
+        let sub_dir = good_dir.join("dir.sock");
+        std::fs::create_dir(&sub_dir).unwrap();
+        let err_dir = validate_persist_dial_unix_bind_target(&sub_dir, false)
+            .expect_err("directory target must be rejected");
+        assert!(
+            err_dir.to_string().contains("non-socket"),
+            "err_dir={err_dir}"
+        );
+
+        // 4. Existing symlink at target (even dangling or pointing to a socket) -> rejected.
+        let sym_target = good_dir.join("sym.sock");
+        std::os::unix::fs::symlink(&clean_sock, &sym_target).unwrap();
+        let err_sym = validate_persist_dial_unix_bind_target(&sym_target, true)
+            .expect_err("symlink target must always be rejected");
+        assert!(
+            err_sym.to_string().contains("symlink"),
+            "err_sym={err_sym}"
+        );
+
+        // 5. Symlink parent directory -> rejected by O_NOFOLLOW parent check.
+        let sym_parent = base.join("egress-link");
+        std::os::unix::fs::symlink(&good_dir, &sym_parent).unwrap();
+        let err_sym_parent = validate_persist_dial_unix_bind_target(&sym_parent.join("a.sock"), false)
+            .expect_err("symlink parent dir must be rejected");
+        assert!(
+            err_sym_parent.to_string().contains("O_NOFOLLOW")
+                || err_sym_parent.to_string().contains("symlink")
+                || err_sym_parent.to_string().contains("refusing"),
+            "err_sym_parent={err_sym_parent}"
+        );
+
+        // 6. Live Unix socket at target -> rejected for a new dial, allowed for in-place upsert,
+        //    and stale socket (ECONNREFUSED after listener drop) -> allowed.
+        let live_sock = good_dir.join("live.sock");
+        let listener = std::os::unix::net::UnixListener::bind(&live_sock).unwrap();
+        let err_live = validate_persist_dial_unix_bind_target(&live_sock, false)
+            .expect_err("live unrelated socket must be rejected");
+        assert!(
+            err_live.to_string().contains("live Unix socket"),
+            "err_live={err_live}"
+        );
+        validate_persist_dial_unix_bind_target(&live_sock, true)
+            .expect("in-place upsert of same dial over its own live same-UID socket must be allowed");
+        drop(listener);
+        validate_persist_dial_unix_bind_target(&live_sock, false)
+            .expect("stale same-UID socket returning ECONNREFUSED must be allowed");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -512,6 +512,7 @@ impl DaemonInner {
             shares: Vec::new(),
             config_path: None,
             shares_file: Some(shares_path),
+            streams_file: None,
             pid_file: None,
             cert_status_file: Some(cert_status_path),
             max_streams_per_peer: DEFAULT_MAX_STREAMS_PER_PEER,
@@ -689,14 +690,15 @@ impl DaemonInner {
             let _store_guard = self.store_lock.lock().await;
             let state_dir = self.config.state_dir.clone();
             let gid = *group_id;
+            let authority_cache = Arc::clone(&self.authority_cache);
             tokio::task::spawn_blocking(move || -> Option<(PenClientRecord, Option<AuthorityState>, bool)> {
-                let mut store = ClientStore::open(state_dir).ok()?;
+                let store = ClientStore::open(state_dir).ok()?;
                 let rec = store.get_pen(&gid)?.clone();
                 if !matches!(rec.status, PenLifecycleStatus::Active) {
                     return None;
                 }
-                match store.load_pen_authority_log(&gid) {
-                    Ok(state) => Some((rec, state, false)),
+                match authority_cache.get_or_load_readonly(&store, &rec) {
+                    Ok(state) => Some((rec, state.map(|arc| (*arc).clone()), false)),
                     Err(_) => Some((rec, None, true)),
                 }
             })

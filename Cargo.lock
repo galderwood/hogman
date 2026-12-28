@@ -1447,7 +1447,7 @@ dependencies = [
 
 [[package]]
 name = "hogman-acme"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "blake3",
  "bytes",
@@ -1475,7 +1475,7 @@ dependencies = [
 
 [[package]]
 name = "hogman-cli"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1524,7 +1524,7 @@ dependencies = [
 
 [[package]]
 name = "hogman-dag"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "aws-lc-rs",
  "bip39",
@@ -1544,14 +1544,14 @@ dependencies = [
 
 [[package]]
 name = "hogman-darwin-proc"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "hogman-hostd"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1594,7 +1594,7 @@ dependencies = [
 
 [[package]]
 name = "hogman-mobile"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "bytes",
  "hex",
@@ -1617,7 +1617,7 @@ dependencies = [
 
 [[package]]
 name = "hogman-net"
-version = "0.2.11"
+version = "0.2.12"
 dependencies = [
  "arc-swap",
  "bytes",
@@ -2717,8 +2717,6 @@ dependencies = [
 [[package]]
 name = "netwatch"
 version = "0.20.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e3e277344dc7e07c1e91ed254bf5cbc944feb2ab523caa9a7067de21ac6a0c18"
 dependencies = [
  "atomic-waker",
  "bytes",

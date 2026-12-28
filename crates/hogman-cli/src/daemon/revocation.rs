@@ -415,17 +415,19 @@ pub(super) fn evaluate_local_state_transition(
                 Ok(())
             },
             |q_rec, root_dir| {
-                // Commit `Quarantined` first and wipe GMK while still holding exclusive
+                // Commit `Quarantined` first and wipe GMK + wakes.json while still holding exclusive
                 // `.state.lock` so concurrent PO Box / sync tasks cannot resurrect GMK on disk
                 // (`I-158`) and any delete failure still leaves the pen safely non-`Active` for
-                // subsequent startup/sync GMK sweeps.
+                // subsequent startup/sync GMK/wakes sweeps.
                 let delete_res = keychain.delete_hot_secret(&HotKeySlot::PenGmk(rec.group_id));
+                let wakes_res = crate::state::wipe_pen_wakes_file_locked(root_dir, &rec.group_id);
                 crate::config::HogmanConfig::clear_default_pen_if_matches_locked(
                     root_dir,
                     &q_rec.pen_slug,
                     allow_insecure_http,
                 );
-                delete_res
+                delete_res?;
+                wakes_res
             },
         )?;
         return Ok(SyncPenOutcome {
@@ -520,12 +522,14 @@ pub(super) fn evaluate_local_state_transition(
             },
             |pd_rec, root_dir| {
                 let delete_res = keychain.delete_hot_secret(&HotKeySlot::PenGmk(rec.group_id));
+                let wakes_res = crate::state::wipe_pen_wakes_file_locked(root_dir, &rec.group_id);
                 crate::config::HogmanConfig::clear_default_pen_if_matches_locked(
                     root_dir,
                     &pd_rec.pen_slug,
                     allow_insecure_http,
                 );
-                delete_res
+                delete_res?;
+                wakes_res
             },
         )?;
         return Ok(SyncPenOutcome {

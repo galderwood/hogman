@@ -472,7 +472,7 @@ pub struct PoboxReplayCache {
     max_now_seen_unix: i64,
 }
 
-fn replay_path(root_dir: &Path, group_id: &GroupId) -> PathBuf {
+pub(super) fn replay_path(root_dir: &Path, group_id: &GroupId) -> PathBuf {
     pen_pobox_dir(root_dir, group_id).join("replay.json")
 }
 

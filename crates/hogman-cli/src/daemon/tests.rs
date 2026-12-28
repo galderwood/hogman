@@ -4420,3 +4420,279 @@ fn post_commit_delete_failure_still_commits_non_active_and_startup_sync_sweeps_g
 
     let _ = std::fs::remove_dir_all(&dir_path);
 }
+
+#[test]
+fn daemon_revocation_hooks_6_7_wipe_wakes_on_revoked_and_pending_delete_and_preserve_frozen() {
+    use crate::state::{ClientStore, InMemoryKeychain, PenClientRecord};
+    use hogman_dag::{
+        AddDeviceOp, DeletePenOp, RevokeDeviceOp, SetDeviceHostOp,
+        sign_genesis_freshness_attestation,
+    };
+
+    let now = 1_760_000_000i64;
+    let dir_path = std::env::temp_dir().join(format!(
+        "hogman-daemon-revocation-wakes-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir_path);
+    std::fs::create_dir_all(&dir_path).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir_path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let mut store = ClientStore::open(dir_path.clone()).unwrap();
+    let kc = InMemoryKeychain::new();
+    let bot_pk = Ed25519SecretKey::generate().unwrap().public_key();
+
+    let seed_pen_with_wakes = |store: &mut ClientStore,
+                               kc: &InMemoryKeychain,
+                               slug: &str,
+                               gmk_byte: u8| {
+        let sk_owner = Ed25519SecretKey::generate().unwrap();
+        let (gid, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+            &sk_owner.public_key(),
+            WrapAlg::X25519MlKem768,
+        )
+        .unwrap();
+        let dev_sk = Ed25519SecretKey::generate().unwrap();
+        let dev_ek = HybridKemKeyPair::generate().unwrap().public_key().unwrap();
+        let gmk = Gmk::from_bytes([gmk_byte; 32]);
+        let dir = DirectorySnapshot {
+            pen_name: slug.to_owned(),
+            pen_slug: slug.to_owned(),
+            ..Default::default()
+        };
+        let genesis = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: gid,
+            seq: 1,
+            prev_hash: EntryHash::ZERO,
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::Genesis(Box::new(GenesisOp {
+                pk_owner: sk_owner.public_key(),
+                owner_key_alg: SigAlg::Ed25519,
+                pk_recovery: rec_bundle.pk_recovery,
+                recovery_key_alg: SigAlg::Ed25519,
+                ek_recovery: rec_bundle.ek_recovery.clone(),
+                enc_dk_recovery: rec_bundle.enc_dk_recovery.clone(),
+                initial_device_pubkey: dev_sk.public_key(),
+                initial_device_key_alg: SigAlg::Ed25519,
+                initial_device_ek: dev_ek.clone(),
+                initial_device_pop: sign_device_pop(&dev_sk, &gid, &dev_ek).unwrap(),
+                initial_device_is_host: false,
+                initial_device_wrap: wrap_gmk(&gmk, &dev_ek, &gid, 1, 1, &dev_sk.public_key())
+                    .unwrap(),
+                recovery_wrap: wrap_gmk(
+                    &gmk,
+                    &rec_bundle.ek_recovery,
+                    &gid,
+                    1,
+                    1,
+                    &rec_bundle.pk_recovery,
+                )
+                .unwrap(),
+                key_commit: compute_key_commit(&gid, 1, 1, &gmk),
+                directory: encrypt_directory(&gmk, &gid, 1, 1, 1, &sk_owner.public_key(), &dir)
+                    .unwrap(),
+                min_sig_alg: SigAlg::Ed25519,
+                min_wrap_alg: WrapAlg::X25519MlKem768,
+                freshness_attestation: sign_genesis_freshness_attestation(
+                    &rec_bundle.sk_recovery,
+                    gid,
+                    now - 60,
+                )
+                .unwrap(),
+                owner_ek_hash: None,
+            })),
+        }
+        .sign(&sk_owner)
+        .unwrap();
+        let mut state = AuthorityState::from_genesis(genesis).unwrap();
+        let peer_sk = Ed25519SecretKey::generate().unwrap();
+        let peer_ek = HybridKemKeyPair::generate().unwrap().public_key().unwrap();
+        let add_peer = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: gid,
+            seq: 2,
+            prev_hash: state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                device_pubkey: peer_sk.public_key(),
+                device_key_alg: SigAlg::Ed25519,
+                device_ek: peer_ek.clone(),
+                device_pop: sign_device_pop(&peer_sk, &gid, &peer_ek).unwrap(),
+                is_host: false,
+                device_wrap: wrap_gmk(&gmk, &peer_ek, &gid, 1, 1, &peer_sk.public_key()).unwrap(),
+            })),
+        }
+        .sign(&sk_owner)
+        .unwrap();
+        state.apply_entry(add_peer, None).unwrap();
+        let mut rec = PenClientRecord::new_active(
+            gid,
+            state.genesis_hash(),
+            slug.to_owned(),
+            "hogman.example".to_owned(),
+            dev_sk.public_key(),
+            sk_owner.public_key(),
+            rec_bundle.pk_recovery,
+            state.owner_epoch(),
+            state.recovery_epoch(),
+            state.gmk_epoch(),
+            state.head_seq(),
+            state.head_hash(),
+            Url::parse("http://127.0.0.1:9").unwrap(),
+            vec![Url::parse("https://relay.example").unwrap()],
+            Some(dir.clone()),
+        );
+        rec.record_verified_authority_head(&state);
+        store.upsert_pen(rec.clone()).unwrap();
+        crate::ops::store_pen_gmk(kc, gid, &gmk).unwrap();
+        crate::state::set_local_manual_wake_atomic(
+            store.root_dir(),
+            &gid,
+            &bot_pk,
+            crate::state::LocalManualWakeInput {
+                secrets: crate::state::WakeHookSecrets {
+                    target_url: format!("https://hooks.{slug}.example/v1/hook"),
+                    authorization: Some("Bearer wake-test-canary-token-01".to_owned()),
+                    accept: None,
+                    static_body: br#"{}"#.to_vec(),
+                },
+                min_interval_secs: 60,
+                max_per_day: 100,
+                expires_at_unix: None,
+            },
+            now,
+        )
+        .unwrap();
+        let wakes_path = crate::state::pen_wakes_file_path(store.root_dir(), &gid);
+        assert!(wakes_path.exists());
+        (rec, state, sk_owner, dev_sk, rec_bundle, dir, wakes_path)
+    };
+
+    // Hook 6: daemon/revocation.rs RevokeDevice(self) -> Quarantined -> wipes wakes.json.
+    let (rev_rec, mut rev_state, rev_owner, rev_dev, rev_bundle, rev_dir, rev_wakes) =
+        seed_pen_with_wakes(&mut store, &kc, "daemon-revoked", 0xB1);
+    let gmk2 = Gmk::from_bytes([0xBB; 32]);
+    let rev_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: rev_rec.group_id,
+        seq: rev_state.head_seq() + 1,
+        prev_hash: rev_state.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: rev_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::RevokeDevice(Box::new(RevokeDeviceOp {
+            device_pubkey: rev_dev.public_key(),
+            gmk_epoch: 2,
+            key_commit: compute_key_commit(&rev_rec.group_id, 1, 2, &gmk2),
+            recovery_wrap: wrap_gmk(
+                &gmk2,
+                &rev_bundle.ek_recovery,
+                &rev_rec.group_id,
+                1,
+                2,
+                &rev_bundle.pk_recovery,
+            )
+            .unwrap(),
+            directory: encrypt_directory(
+                &gmk2,
+                &rev_rec.group_id,
+                1,
+                2,
+                2,
+                &rev_owner.public_key(),
+                &rev_dir,
+            )
+            .unwrap(),
+            additional_device_pubkeys: std::collections::BTreeSet::new(),
+        })),
+    }
+    .sign(&rev_owner)
+    .unwrap();
+    rev_state.apply_entry(rev_entry, None).unwrap();
+    super::revocation::evaluate_local_state_transition(&mut store, &kc, &rev_rec, &rev_state, true)
+        .unwrap();
+    assert!(
+        !rev_wakes.exists(),
+        "Hook 6: daemon revocation Quarantined must wipe wakes.json"
+    );
+
+    // Hook 7: daemon/revocation.rs DeletePen -> PendingDelete -> wipes wakes.json.
+    let (pd_rec, mut pd_state, pd_owner, _pd_dev, _pd_bundle, _pd_dir, pd_wakes) =
+        seed_pen_with_wakes(&mut store, &kc, "daemon-pd", 0xB2);
+    let pd_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: pd_rec.group_id,
+        seq: pd_state.head_seq() + 1,
+        prev_hash: pd_state.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: pd_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::DeletePen(DeletePenOp {
+            requested_at_unix: now as u64,
+        }),
+    }
+    .sign(&pd_owner)
+    .unwrap();
+    pd_state.apply_entry(pd_entry, None).unwrap();
+    super::revocation::evaluate_local_state_transition(&mut store, &kc, &pd_rec, &pd_state, true)
+        .unwrap();
+    assert!(
+        !pd_wakes.exists(),
+        "Hook 7: daemon revocation PendingDelete must wipe wakes.json"
+    );
+
+    // Frozen preservation: daemon/revocation.rs Frozen preserves wakes.json.
+    let (frz_rec, mut frz_state, frz_owner, frz_dev, _frz_bundle, _frz_dir, frz_wakes) =
+        seed_pen_with_wakes(&mut store, &kc, "daemon-frozen", 0xB3);
+    let seq2_b = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: frz_rec.group_id,
+        seq: 2,
+        prev_hash: frz_state.genesis_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: frz_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: None,
+        op: LogOp::SetDeviceHost(SetDeviceHostOp {
+            device_pubkey: frz_dev.public_key(),
+            is_host: true,
+        }),
+    }
+    .sign(&frz_owner)
+    .unwrap();
+    let _ = frz_state.observe_conflicting_entry(&seq2_b).unwrap();
+    assert!(frz_state.is_frozen());
+    super::revocation::evaluate_local_state_transition(
+        &mut store, &kc, &frz_rec, &frz_state, true,
+    )
+    .unwrap();
+    assert!(
+        frz_wakes.exists(),
+        "daemon revocation Frozen must preserve wakes.json"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir_path);
+}

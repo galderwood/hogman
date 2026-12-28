@@ -744,6 +744,7 @@ impl ClientStore {
             webview_cache_purged: true,
         };
         write_persisted_pens(&self.root_dir, &merged)?;
+        let wakes_res = super::wakes::wipe_pen_wakes_file_locked(&self.root_dir, group_id);
 
         if let Some(prev) = self.pens.get_mut(group_id) {
             prev.zeroize_gmk_and_caches();
@@ -752,6 +753,7 @@ impl ClientStore {
         self.pens = merged;
         self.dirty_pens.clear();
         self.removed_pens.clear();
+        wakes_res?;
         Ok(())
     }
 
@@ -1143,12 +1145,25 @@ impl ClientStore {
         for (gid, rec) in &pens {
             match rec.status {
                 PenLifecycleStatus::Active => continue,
-                PenLifecycleStatus::Frozen { .. }
-                | PenLifecycleStatus::Quarantined { .. }
-                | PenLifecycleStatus::PendingDelete { .. } => {
+                PenLifecycleStatus::Frozen { .. } => {
+                    // Frozen pens intentionally preserve `wakes.json` across `RotateOwner`
+                    // recovery while `reserve_wake_slot_atomic` blocks dispatch unless `Active`.
                     match keychain.delete_hot_secret(&HotKeySlot::PenGmk(*gid)) {
                         Ok(()) => swept += 1,
                         Err(err) => {
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                        }
+                    }
+                }
+                PenLifecycleStatus::Quarantined { .. }
+                | PenLifecycleStatus::PendingDelete { .. } => {
+                    let gmk_res = keychain.delete_hot_secret(&HotKeySlot::PenGmk(*gid));
+                    let wakes_res = super::wakes::wipe_pen_wakes_file_locked(&self.root_dir, gid);
+                    match (gmk_res, wakes_res) {
+                        (Ok(()), Ok(())) => swept += 1,
+                        (Err(err), _) | (Ok(()), Err(err)) => {
                             if first_err.is_none() {
                                 first_err = Some(err);
                             }

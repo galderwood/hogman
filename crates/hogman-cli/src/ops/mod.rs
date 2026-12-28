@@ -19,11 +19,14 @@ mod share_resolve;
 mod share_target_validation;
 mod sync;
 mod sync_reconstruct;
+pub mod wake_http;
 
 #[cfg(test)]
 mod phase_b1_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wakes_wipe_tests;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -131,6 +134,11 @@ pub use sync::{
     load_or_unwrap_verified_pen_gmk, log_sync_pending_notices_warn,
     map_canonical_cbor_upgrade_error, prepare_pen_sync, sync_authority_state_from_registry,
     sync_authority_state_from_registry_with_local, sync_owner_log_or_local, sync_pen_once,
+};
+pub use wake_http::{
+    WAKE_CONNECT_TIMEOUT, WAKE_RETRY_AFTER_DEFAULT_SECS, WAKE_RETRY_AFTER_MAX_SECS,
+    WAKE_RETRY_AFTER_MIN_SECS, WAKE_TOTAL_TIMEOUT, WAKE_USER_AGENT, WakeErrorClass,
+    WakeHttpOutcome, execute_wake_post,
 };
 
 pub(crate) fn unix_now_secs() -> i64 {

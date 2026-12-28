@@ -19,6 +19,7 @@ mod keychain;
 mod pobox;
 mod storage;
 mod types;
+mod wakes;
 
 #[cfg(test)]
 mod tests;
@@ -88,3 +89,14 @@ pub use types::{
     canonical_share_scope_key, decode_hybrid_kem_keypair, encode_hybrid_kem_keypair,
     is_loopback_control_plane_host, validate_control_plane_url,
 };
+pub use wakes::{
+    LocalManualWakeInput, MAX_PUBLISHED_WAKERS_PER_PEN, MAX_WAKE_BINDINGS_PER_PEN,
+    MAX_WAKES_FILE_BYTES, PenWakesFile, PublishedWakerRecord, WAKE_CIRCUIT_BREAKER_4XX_THRESHOLD,
+    WAKE_CIRCUIT_BREAKER_TRANSIENT_THRESHOLD, WAKES_FILE_VERSION, WakeBindingRecord,
+    WakeBindingSource, WakeBindingState, WakeHookSecrets, WakeIngestApplied, WakeIngestResult,
+    WakeReservation, WakeResultRecorded, WakeSlotRejection, WakeSlotReservation,
+    ingest_signed_wake_config_atomic, load_pen_wakes_readonly, pen_wakes_file_path,
+    record_wake_result_atomic, remove_wake_binding_atomic, reserve_wake_slot_atomic,
+    set_local_manual_wake_atomic, trust_wake_binding_atomic,
+};
+pub(crate) use wakes::{purge_revoked_bot_wakes_locked, wipe_pen_wakes_file_locked};

@@ -123,7 +123,8 @@ pub struct LocalDialSpec {
     /// Exactly one of `bind_tcp` or `bind_unix` must be `Some`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bind_unix: Option<String>,
-    /// Enable validated single-request HTTP/1.1 mode (allowed ONLY with `bind_tcp`).
+    /// Enable validated single-request HTTP/1.1 mode (supported on both `bind_tcp` and
+    /// `bind_unix` with loopback-only `Host`, origin-form target, no `Upgrade`, and 100-header cap).
     #[serde(default)]
     pub http_mode: bool,
     /// Explicitly permit connecting via `hogman-relay` (default `false` = direct-only).
@@ -642,6 +643,7 @@ pub(super) struct DialSupervisorTimings {
     pub backoff_max: Duration,
     pub housekeeping_tick: Duration,
     pub event_min_interval: Duration,
+    pub connect_timeout: Option<Duration>,
 }
 
 impl Default for DialSupervisorTimings {
@@ -653,6 +655,7 @@ impl Default for DialSupervisorTimings {
             backoff_max: DIAL_BACKOFF_MAX,
             housekeeping_tick: DIAL_HOUSEKEEPING_TICK,
             event_min_interval: DIAL_STATE_MIN_EMIT_INTERVAL,
+            connect_timeout: None,
         }
     }
 }
@@ -1295,6 +1298,27 @@ impl DialSharedState {
             Err(()) => return Err(()),
             Ok(Some(fresh)) => fresh,
             Ok(None) => {
+                let connect_fut = async {
+                    match self.timings.connect_timeout {
+                        Some(timeout) => {
+                            StreamClientConnection::connect_typed_with_timeout(
+                                &self.endpoint,
+                                &peer_addr,
+                                self.spec.allow_relay,
+                                timeout,
+                            )
+                            .await
+                        }
+                        None => {
+                            StreamClientConnection::connect_typed(
+                                &self.endpoint,
+                                &peer_addr,
+                                self.spec.allow_relay,
+                            )
+                            .await
+                        }
+                    }
+                };
                 let connect_res = tokio::select! {
                     biased;
                     _ = dial_cancel.cancelled() => return Err(()),
@@ -1303,11 +1327,7 @@ impl DialSharedState {
                         self.enforce_layer0_denied(reason).await;
                         return Err(());
                     }
-                    res = StreamClientConnection::connect(
-                        &self.endpoint,
-                        &peer_addr,
-                        self.spec.allow_relay,
-                    ) => res,
+                    res = connect_fut => res,
                 };
                 match connect_res {
                     Ok(new_conn) => {
@@ -1344,13 +1364,7 @@ impl DialSharedState {
                         (new_conn, conn_gen, pool.streams_cancel.clone())
                     }
                     Err(err) => {
-                        let is_direct_loss = err.to_string().contains("direct-only")
-                            || err.to_string().contains("direct P2P");
-                        let reason = if is_direct_loss {
-                            "direct_loss"
-                        } else {
-                            "remote_closed"
-                        };
+                        let reason = err.dial_error_reason();
                         let mut pool = self.pool.lock().await;
                         pool.consecutive_failures = pool.consecutive_failures.saturating_add(1);
                         let backoff = self.compute_backoff(pool.consecutive_failures);
@@ -1359,6 +1373,7 @@ impl DialSharedState {
                         debug!(
                             pen = %self.pen_slug,
                             dial = %self.spec.name,
+                            reason,
                             ?backoff,
                             %err,
                             "lazy ALPN_STREAM connect failed; entering exponential backoff"
@@ -2507,6 +2522,120 @@ mod tests {
         assert!(
             shared.pool.lock().await.conn.is_none(),
             "revoked peer connection must never be cached in pool"
+        );
+
+        endpoint.shutdown().await;
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[tokio::test]
+    async fn fric024_dial_supervisor_sets_relay_handshake_timeout_not_direct_loss_on_handshake_timeout() {
+        use hogman_net::endpoint::{CaRootMode, ManagedPenEndpoint, PenEndpointConfig};
+
+        hogman_net::ensure_crypto_provider();
+        let gid = GroupId::generate().unwrap();
+        let local_sk = Ed25519SecretKey::generate().unwrap();
+        let remote_sk = Ed25519SecretKey::generate().unwrap();
+        let remote_pk = remote_sk.public_key();
+
+        let mut ep_cfg =
+            PenEndpointConfig::new(*gid.as_bytes(), *local_sk.as_bytes(), Vec::new());
+        ep_cfg.allow_relay_disabled = true;
+        ep_cfg.ca_mode = CaRootMode::Embedded {
+            extra_roots: Vec::new(),
+        };
+        ep_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+        let endpoint = ManagedPenEndpoint::bind(ep_cfg).await.unwrap();
+
+        // Bind and immediately shut down a ghost peer so QUIC/relay handshake times out before QNT.
+        let mut ghost_cfg =
+            PenEndpointConfig::new(*gid.as_bytes(), *remote_sk.as_bytes(), Vec::new());
+        ghost_cfg.allow_relay_disabled = true;
+        ghost_cfg.ca_mode = CaRootMode::Embedded {
+            extra_roots: Vec::new(),
+        };
+        ghost_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+        let ghost_ep = ManagedPenEndpoint::bind(ghost_cfg).await.unwrap();
+        let ghost_addrs = ghost_ep.bound_sockets();
+        ghost_ep.shutdown().await;
+
+        let mut table = LivePenRouteTable::default();
+        table.active_members.insert(local_sk.public_key());
+        table.active_members.insert(remote_pk);
+        table.active_hosts.insert(remote_pk);
+        table.direct_addrs.insert(remote_pk, ghost_addrs);
+        let routes = Arc::new(RwLock::new(table));
+        let (routes_version, _rx) = watch::channel(0u64);
+        let pen_cancel = CancellationToken::new();
+
+        let mut rnd = [0u8; 6];
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
+            .unwrap();
+        let state_dir = std::env::temp_dir().join(format!("hm-dial-fric024-{}", hex::encode(rnd)));
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let inner = DaemonInner::new_for_test(state_dir.clone());
+
+        let entries = Arc::new(DashMap::new());
+        entries.insert(
+            "ollama".to_owned(),
+            DialListEntry {
+                pen_slug: "lab".to_owned(),
+                group_id: gid.to_hex(),
+                name: "ollama".to_owned(),
+                service: "ollama".to_owned(),
+                peer_id: remote_pk.to_hex(),
+                bind: "127.0.0.1:19435".to_owned(),
+                state: "idle".to_owned(),
+                last_error_reason: None,
+                persistent: true,
+                http_mode: false,
+                allow_relay: false,
+            },
+        );
+
+        let timings = DialSupervisorTimings {
+            connect_timeout: Some(Duration::from_millis(200)),
+            ..Default::default()
+        };
+
+        let shared = Arc::new(DialSharedState {
+            spec: ValidatedDialSpec {
+                name: "ollama".to_owned(),
+                service: "ollama".to_owned(),
+                peer_id: remote_pk,
+                peer_id_hex: remote_pk.to_hex(),
+                bind: DialBindTarget::Tcp("127.0.0.1:19435".parse().unwrap()),
+                http_mode: false,
+                allow_relay: false,
+            },
+            pen_slug: "lab".to_owned(),
+            group_id: gid,
+            endpoint: Arc::clone(&endpoint),
+            routes: Arc::clone(&routes),
+            routes_version,
+            pen_cancel: pen_cancel.clone(),
+            inner,
+            event_bus: DaemonEventBus::new(),
+            allow_insecure_http: true,
+            timings,
+            entries: Arc::clone(&entries),
+            pool: Mutex::new(DialConnPool::new()),
+            connect_lock: Mutex::new(()),
+            damper: std::sync::Mutex::new(DialEventDamper::new(Duration::from_millis(10))),
+            sleep_detector: std::sync::Mutex::new(SleepWakeDetector::default()),
+            state_notify: tokio::sync::Notify::new(),
+        });
+
+        let dial_cancel = pen_cancel.child_token();
+        let res = shared.open_lazy_stream(&dial_cancel).await;
+        assert!(res.is_err(), "unreachable ghost peer must fail");
+
+        let entry = entries.get("ollama").unwrap();
+        assert_eq!(entry.state, "reconnecting");
+        assert_eq!(
+            entry.last_error_reason.as_deref(),
+            Some("relay_handshake_timeout"),
+            "handshake timeout must record relay_handshake_timeout (not direct_loss)"
         );
 
         endpoint.shutdown().await;

@@ -90,6 +90,9 @@ pub enum NetError {
     #[error("direct-only path barrier timed out (zero game bytes relayed)")]
     DirectPathRequired,
 
+    #[error("QUIC relay/bootstrap handshake timed out before connection established")]
+    HandshakeTimeout,
+
     #[error("relay policy rejected configuration: {0}")]
     RelayPolicy(String),
 

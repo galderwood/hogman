@@ -32,7 +32,7 @@ use tokio::task::AbortHandle;
 use tracing::debug;
 
 use crate::game::{
-    DIRECT_BARRIER_RETRY_AT, DIRECT_BARRIER_TIMEOUT, DirectPathGuard, GAME_RECEIVE_WINDOW_BYTES,
+    DIRECT_BARRIER_TIMEOUT, DirectPathGuard, GAME_RECEIVE_WINDOW_BYTES,
     connect_direct_only_with_alpn, is_direct_selected, wait_for_direct_path, watch_direct_only,
 };
 use crate::{ALPN_STREAM, NetError, Result};
@@ -79,9 +79,6 @@ pub const STREAM_RELAYED_SEND_WINDOW_BYTES: u64 = 256 * 1024;
 /// Default Direct-Path Barrier timeout for `ALPN_STREAM` direct-only connections (`5 s`).
 pub const STREAM_DIRECT_BARRIER_TIMEOUT: Duration = DIRECT_BARRIER_TIMEOUT;
 
-/// Default retry split for `ALPN_STREAM` direct-only connection attempts (`2.5 s`).
-pub const STREAM_DIRECT_BARRIER_RETRY_AT: Duration = DIRECT_BARRIER_RETRY_AT;
-
 /// Default QUIC keepalive interval for active cached `ALPN_STREAM` connections (`5 s`, matching
 /// `iroh 1.7.0`'s `HEARTBEAT_INTERVAL` ceiling on `default_path_keep_alive_interval`, `PERF-005`).
 pub const STREAM_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
@@ -99,12 +96,17 @@ fn stream_direct_idle_timeout() -> IdleTimeout {
 
 /// Builds the fail-closed endpoint-level [`QuicTransportConfig`] used by
 /// [`crate::endpoint::ManagedPenEndpoint`] (`8 MiB` stream rx / `256 KiB` initial conn rx /
-/// `8 MiB` send).
+/// `8 MiB` send, `5 s` QUIC keepalive, `90 s` max idle).
 ///
 /// QUIC enforces `min(conn_max_data, stream_max_data)`, so every peer is capped to `256 KiB`
 /// until `HostdServer` promotes the connection after ACL (and `DirectIp` for `ALPN_STREAM`).
+/// Includes the `5 s` keepalive / `90 s` idle timeout so PQ 2-packet ClientHellos hitting the
+/// non-relayed endpoint fallback config also maintain active NAT mappings (`#5962`).
 pub fn endpoint_default_transport_config() -> QuicTransportConfig {
     QuicTransportConfig::builder()
+        .default_path_keep_alive_interval(STREAM_KEEP_ALIVE_INTERVAL)
+        .keep_alive_interval(STREAM_KEEP_ALIVE_INTERVAL)
+        .max_idle_timeout(Some(stream_direct_idle_timeout()))
         .stream_receive_window(VarInt::from_u32(STREAM_DIRECT_STREAM_RECEIVE_WINDOW_BYTES))
         .receive_window(VarInt::from_u32(ENDPOINT_INITIAL_RECEIVE_WINDOW_BYTES))
         .send_window(WEB_SEND_WINDOW_BYTES)
@@ -287,28 +289,21 @@ pub async fn enforce_stream_direct_only(conn: &Connection, timeout: Duration) ->
     wait_for_direct_path(conn, timeout).await
 }
 
-/// Opens a direct-only `ALPN_STREAM` connection on `endpoint` with `4 MiB` / `8 MiB` /
-/// `8 MiB` windows, enforces the Direct-Path Barrier (with 1 retry at `min(timeout/2, 2.5s)`),
-/// and immediately arms [`watch_direct_only`] before returning `(conn, direct_guard)`.
+/// Opens a direct-only `ALPN_STREAM` connection on `endpoint` with `8 MiB` / `16 MiB` /
+/// `16 MiB` windows, enforces the full-window Direct-Path Barrier (no 2.5 s split, retrying
+/// once only on pre-QNT handshake error), and immediately arms [`watch_direct_only`] before
+/// returning `(conn, direct_guard)`.
 pub async fn connect_stream_direct(
     endpoint: &Endpoint,
     peer_addr: EndpointAddr,
     timeout: Duration,
 ) -> Result<(Connection, DirectPathGuard)> {
-    let retry_at = (timeout / 2).min(STREAM_DIRECT_BARRIER_RETRY_AT);
-    let retry_at = if retry_at.is_zero() {
-        timeout
-    } else {
-        retry_at
-    };
-
     let conn = connect_direct_only_with_alpn(
         endpoint,
         peer_addr,
         ALPN_STREAM,
         stream_direct_connect_options,
         timeout,
-        retry_at,
     )
     .await?;
 
@@ -503,6 +498,7 @@ mod tests {
         // iroh 1.7.0 ignores `default_path_keep_alive_interval` > 5s (`HEARTBEAT_INTERVAL`, PERF-005).
         assert!(STREAM_KEEP_ALIVE_INTERVAL <= Duration::from_secs(5));
         assert!(!STREAM_KEEP_ALIVE_INTERVAL.is_zero());
+        assert!(STREAM_DIRECT_BARRIER_TIMEOUT >= Duration::from_secs(5));
         assert_eq!(ENDPOINT_INITIAL_RECEIVE_WINDOW_BYTES, 256 * 1024);
         assert_eq!(WEB_RECEIVE_WINDOW_BYTES, 8 * 1024 * 1024);
         assert_eq!(STREAM_DIRECT_STREAM_RECEIVE_WINDOW_BYTES, 8 * 1024 * 1024);
@@ -510,6 +506,39 @@ mod tests {
         assert_eq!(STREAM_DIRECT_SEND_WINDOW_BYTES, 16 * 1024 * 1024);
         assert_eq!(STREAM_DIRECT_MAX_IDLE_TIMEOUT, Duration::from_secs(90));
         assert_eq!(STREAM_RELAYED_CONNECT_TIMEOUT, Duration::from_secs(10));
+    }
+
+    #[test]
+    fn endpoint_default_transport_config_sets_pq_fallback_keepalive_and_idle_bounds() {
+        // `#5962`: PQ 2-packet ClientHellos that fall back to `endpoint_default_transport_config()`
+        // MUST receive the same 5 s keepalive and 90 s max idle timeout as the relay-clamped
+        // fallback config and dedicated `ALPN_STREAM` configs.
+        let default_dbg = format!("{:?}", endpoint_default_transport_config());
+        assert!(
+            default_dbg.contains("keep_alive_interval: Some(5s)"),
+            "endpoint_default_transport_config missing 5s keep_alive_interval: {default_dbg}"
+        );
+        assert!(
+            default_dbg.contains("default_path_keep_alive_interval: Some(5s)"),
+            "endpoint_default_transport_config missing 5s default_path_keep_alive_interval: {default_dbg}"
+        );
+        assert!(
+            default_dbg.contains("max_idle_timeout: Some(90000)"),
+            "endpoint_default_transport_config missing 90s max_idle_timeout: {default_dbg}"
+        );
+        assert!(
+            default_dbg.contains("receive_window: 262144"),
+            "endpoint_default_transport_config must keep 256 KiB fail-closed initial receive_window: {default_dbg}"
+        );
+
+        let relay_dbg = format!("{:?}", endpoint_relay_clamped_fallback_transport_config());
+        assert!(
+            relay_dbg.contains("keep_alive_interval: Some(5s)")
+                && relay_dbg.contains("default_path_keep_alive_interval: Some(5s)")
+                && relay_dbg.contains("max_idle_timeout: Some(90000)")
+                && relay_dbg.contains("receive_window: 262144"),
+            "endpoint_relay_clamped_fallback_transport_config mismatch: {relay_dbg}"
+        );
     }
 
     #[tokio::test]

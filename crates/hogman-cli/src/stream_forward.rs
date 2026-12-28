@@ -111,12 +111,25 @@ pub(crate) const HTTP_503_SERVICE_UNAVAILABLE_RESPONSE: &[u8] =
 /// Typed error returned by [`StreamClientConnection::connect_typed_with_timeout`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StreamConnectError {
-    /// Direct P2P path was required (`allow_relay == false`) and could not be established.
+    /// Direct P2P path was required (`allow_relay == false`) and the post-handshake QNT
+    /// direct-path barrier timed out or the direct path dropped before use.
     DirectRequired(String),
-    /// Connect or QUIC handshake timed out before completing.
+    /// Connect or QUIC/relay handshake timed out before completing (before QNT started).
     Timeout(String),
     /// Underlying QUIC, address, or transport failure.
     Transport(String),
+}
+
+impl StreamConnectError {
+    /// Returns the canonical fixed `last_error_reason` token for `DialSupervisor` state
+    /// reporting (`"direct_loss"`, `"relay_handshake_timeout"`, or `"remote_closed"`).
+    pub const fn dial_error_reason(&self) -> &'static str {
+        match self {
+            Self::DirectRequired(_) => "direct_loss",
+            Self::Timeout(_) => "relay_handshake_timeout",
+            Self::Transport(_) => "remote_closed",
+        }
+    }
 }
 
 impl fmt::Display for StreamConnectError {
@@ -188,19 +201,29 @@ impl StreamClientConnection {
         peer_addr: &PeerEndpointAddr,
         allow_relay: bool,
     ) -> anyhow::Result<Self> {
+        Self::connect_typed(endpoint, peer_addr, allow_relay)
+            .await
+            .map_err(anyhow::Error::new)
+    }
+
+    /// Opens a dedicated `ALPN_STREAM` QUIC connection using default timeouts, returning a
+    /// typed [`StreamConnectError`].
+    pub async fn connect_typed(
+        endpoint: &ManagedPenEndpoint,
+        peer_addr: &PeerEndpointAddr,
+        allow_relay: bool,
+    ) -> Result<Self, StreamConnectError> {
         let timeout = if allow_relay {
             STREAM_RELAYED_CONNECT_TIMEOUT
         } else {
             STREAM_DIRECT_BARRIER_TIMEOUT
         };
-        Self::connect_typed_with_timeout(endpoint, peer_addr, allow_relay, timeout)
-            .await
-            .map_err(anyhow::Error::new)
+        Self::connect_typed_with_timeout(endpoint, peer_addr, allow_relay, timeout).await
     }
 
     /// Opens a dedicated `ALPN_STREAM` QUIC connection bounded by `timeout`, returning a typed
-    /// [`StreamConnectError`] distinguishing direct-only path failures, timeouts, and transport
-    /// errors.
+    /// [`StreamConnectError`] distinguishing direct-only path failures, relay/QUIC handshake
+    /// timeouts, and transport errors.
     pub async fn connect_typed_with_timeout(
         endpoint: &ManagedPenEndpoint,
         peer_addr: &PeerEndpointAddr,
@@ -215,12 +238,18 @@ impl StreamClientConnection {
         if allow_relay {
             let conn = connect_stream_relayed_with_timeout(endpoint.endpoint(), iroh_addr, timeout)
                 .await
-                .map_err(|err| {
-                    let msg = err.to_string();
-                    if msg.contains("timed out") {
-                        StreamConnectError::Timeout(msg)
-                    } else {
-                        StreamConnectError::Transport(msg)
+                .map_err(|err| match err {
+                    hogman_net::NetError::HandshakeTimeout => StreamConnectError::Timeout(format!(
+                        "ALPN_STREAM relay/QUIC handshake timed out after {} ms",
+                        timeout.as_millis()
+                    )),
+                    other => {
+                        let msg = other.to_string();
+                        if msg.contains("timed out") {
+                            StreamConnectError::Timeout(msg)
+                        } else {
+                            StreamConnectError::Transport(msg)
+                        }
                     }
                 })?;
             let relayed = !is_direct_selected(&conn);
@@ -239,6 +268,10 @@ impl StreamClientConnection {
                     "direct-only path barrier timed out (zero stream bytes relayed; ensure remote peer is online and listening)"
                         .to_owned(),
                 ),
+                hogman_net::NetError::HandshakeTimeout => StreamConnectError::Timeout(format!(
+                    "ALPN_STREAM relay/QUIC handshake timed out before direct-path barrier started (after {} ms; check relay reachability and whether remote peer is online)",
+                    timeout.as_millis()
+                )),
                 other => StreamConnectError::Transport(other.to_string()),
             })?;
         let (loss_rx, watch_abort) = direct_guard.into_parts();
@@ -3400,5 +3433,69 @@ mod tests {
         cli_ep.shutdown().await;
         srv_ep.shutdown().await;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fric024_stream_connect_error_classifies_handshake_timeout_distinctly_from_direct_loss() {
+        assert_eq!(
+            StreamConnectError::DirectRequired("barrier".to_owned()).dial_error_reason(),
+            "direct_loss"
+        );
+        assert_eq!(
+            StreamConnectError::Timeout("handshake".to_owned()).dial_error_reason(),
+            "relay_handshake_timeout"
+        );
+        assert_eq!(
+            StreamConnectError::Transport("reset".to_owned()).dial_error_reason(),
+            "remote_closed"
+        );
+    }
+
+    #[tokio::test]
+    async fn fric024_direct_connect_to_unreachable_peer_classifies_as_relay_handshake_timeout() {
+        use hogman_net::endpoint::{CaRootMode, ManagedPenEndpoint, PenEndpointConfig};
+
+        hogman_net::ensure_crypto_provider();
+        let pen_id = [0x91; 32];
+        let mut cli_cfg = PenEndpointConfig::new(pen_id, [0x91; 32], Vec::new());
+        cli_cfg.allow_relay_disabled = true;
+        cli_cfg.ca_mode = CaRootMode::Embedded {
+            extra_roots: Vec::new(),
+        };
+        cli_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+        let cli_ep = ManagedPenEndpoint::bind(cli_cfg).await.unwrap();
+
+        let mut ghost_cfg = PenEndpointConfig::new(pen_id, [0x92; 32], Vec::new());
+        ghost_cfg.allow_relay_disabled = true;
+        ghost_cfg.ca_mode = CaRootMode::Embedded {
+            extra_roots: Vec::new(),
+        };
+        ghost_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+        let ghost_ep = ManagedPenEndpoint::bind(ghost_cfg).await.unwrap();
+        let ghost_addrs = ghost_ep.bound_sockets();
+        let ghost_id = *ghost_ep.endpoint().id().as_bytes();
+        ghost_ep.shutdown().await;
+
+        let mut peer_addr = PeerEndpointAddr::new(ghost_id);
+        for a in ghost_addrs {
+            peer_addr = peer_addr.with_direct_addr(a);
+        }
+
+        let err = StreamClientConnection::connect_typed_with_timeout(
+            &cli_ep,
+            &peer_addr,
+            false,
+            Duration::from_millis(200),
+        )
+        .await
+        .expect_err("unreachable direct peer must fail");
+
+        assert!(
+            matches!(err, StreamConnectError::Timeout(_)),
+            "expected StreamConnectError::Timeout for pre-QNT handshake timeout, got {err:?}"
+        );
+        assert_eq!(err.dial_error_reason(), "relay_handshake_timeout");
+
+        cli_ep.shutdown().await;
     }
 }

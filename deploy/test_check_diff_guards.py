@@ -7,11 +7,14 @@ Python 3.9+ compatible, stdlib-only.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib.util
 import io
 import os
+import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -384,6 +387,147 @@ class GitIntegrationTests(unittest.TestCase):
             0,
             f"diff-guards failed on current repo:\nstdout={proc.stdout}\nstderr={proc.stderr}",
         )
+
+
+class NetwatchPatchIntegrityTests(unittest.TestCase):
+    def _build_synthetic_crate(self, crate_path: Path, files: dict[str, bytes]) -> str:
+        crate_path.parent.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(crate_path, "w:gz") as tf:
+            for rel, data in sorted(files.items()):
+                info = tarfile.TarInfo(name=f"{guard.NETWATCH_CRATE_PREFIX}{rel}")
+                info.size = len(data)
+                tf.addfile(info, io.BytesIO(data))
+        return hashlib.sha256(crate_path.read_bytes()).hexdigest()
+
+    def test_real_repo_netwatch_patch_passes_offline_and_with_cached_crate(self):
+        with tempfile.TemporaryDirectory() as empty_cargo:
+            errs, notes = guard.check_netwatch_patch_integrity(
+                REPO_ROOT, cargo_home=Path(empty_cargo)
+            )
+            self.assertEqual(errs, [], f"offline netwatch check failed: {errs}")
+            self.assertTrue(
+                any("verified" in n and "offline" in n for n in notes),
+                f"expected offline verification note, got {notes}",
+            )
+
+        # Also check with default environment cargo_home (exercises cached .crate if present).
+        errs, notes = guard.check_netwatch_patch_integrity(REPO_ROOT)
+        self.assertEqual(errs, [], f"default cargo_home netwatch check failed: {errs}")
+        self.assertTrue(notes)
+
+    def test_unreviewed_edit_extra_file_and_symlink_fail_offline_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp)
+            dst = repo / guard.NETWATCH_PATCH_RELPATH
+            shutil.copytree(REPO_ROOT / guard.NETWATCH_PATCH_RELPATH, dst)
+            empty_cargo = repo / "empty-cargo"
+            empty_cargo.mkdir()
+
+            # Unmodified copy passes offline.
+            errs, _ = guard.check_netwatch_patch_integrity(repo, cargo_home=empty_cargo)
+            self.assertEqual(errs, [])
+
+            # 1. Accidental edit to a patched or unpatched file fails immediately.
+            lib_rs = dst / "src" / "lib.rs"
+            orig_lib = lib_rs.read_bytes()
+            lib_rs.write_bytes(orig_lib + b"\n// unreviewed hunk\n")
+            errs, _ = guard.check_netwatch_patch_integrity(repo, cargo_home=empty_cargo)
+            self.assertTrue(
+                any("[netwatch-patch]" in e and "src/lib.rs" in e and "SHA-256 mismatch" in e for e in errs),
+                f"expected SHA-256 mismatch for src/lib.rs, got {errs}",
+            )
+            lib_rs.write_bytes(orig_lib)
+
+            # 2. Unexpected extra file fails immediately.
+            extra = dst / "src" / "extra.rs"
+            extra.write_text("// extra\n", encoding="utf-8")
+            errs, _ = guard.check_netwatch_patch_integrity(repo, cargo_home=empty_cargo)
+            self.assertTrue(
+                any("unpinned extra file" in e and "src/extra.rs" in e for e in errs),
+                f"expected extra file failure, got {errs}",
+            )
+            extra.unlink()
+
+            # 3. Symlink inside patch tree fails closed.
+            sym = dst / "src" / "sneaky.rs"
+            os.symlink(lib_rs, sym)
+            errs, _ = guard.check_netwatch_patch_integrity(repo, cargo_home=empty_cargo)
+            self.assertTrue(
+                any("symlink file forbidden" in e and "src/sneaky.rs" in e for e in errs),
+                f"expected symlink failure, got {errs}",
+            )
+            sym.unlink()
+
+    def test_cached_crate_delta_verification_catches_tampered_crate_and_undocumented_diff(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "repo"
+            patch_dir = repo / guard.NETWATCH_PATCH_RELPATH
+            (patch_dir / "src").mkdir(parents=True)
+
+            upstream_files = {
+                "Cargo.toml": b"[package]\nname = \"netwatch\"\n",
+                "src/lib.rs": b"pub fn untouched() {}\n",
+                "src/udp.rs": b"pub fn poll_send() { /* upstream */ }\n",
+                ".cargo_vcs_info.json": b"{}\n",
+            }
+            local_files = {
+                "Cargo.toml": b"[package]\nname = \"netwatch\"\n# macos fast-apple-datapath\n",
+                "PATCH.md": b"# Patch notes\n",
+                "src/lib.rs": b"pub fn untouched() {}\n",
+                "src/udp.rs": b"pub fn poll_send() { /* patched */ }\n",
+            }
+            manifest = {}
+            for rel, data in local_files.items():
+                p = patch_dir / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(data)
+                manifest[rel] = hashlib.sha256(data).hexdigest()
+
+            cargo_home = root / "cargo_home"
+            crate_path = (
+                cargo_home
+                / "registry"
+                / "cache"
+                / "index.crates.io-test"
+                / guard.NETWATCH_CRATE_FILENAME
+            )
+            crate_sha = self._build_synthetic_crate(crate_path, upstream_files)
+
+            # Matching cached crate with only Cargo.toml + src/udp.rs modified passes!
+            errs, notes = guard.check_netwatch_patch_integrity(
+                repo,
+                cargo_home=cargo_home,
+                manifest=manifest,
+                expected_crate_sha256=crate_sha,
+            )
+            self.assertEqual(errs, [], f"expected pass, got {errs}")
+            self.assertTrue(any("delta strictly matches" in n for n in notes))
+
+            # Tampered cached crate checksum fails closed!
+            errs, _ = guard.check_netwatch_patch_integrity(
+                repo,
+                cargo_home=cargo_home,
+                manifest=manifest,
+                expected_crate_sha256="0" * 64,
+            )
+            self.assertTrue(any("SHA-256 mismatch" in e for e in errs), f"got {errs}")
+
+            # Undocumented third modified file (src/lib.rs) fails upstream delta check even if
+            # the offline manifest were updated without updating PATCH.md allowlist!
+            modified_lib = b"pub fn touched_without_doc() {}\n"
+            (patch_dir / "src" / "lib.rs").write_bytes(modified_lib)
+            manifest["src/lib.rs"] = hashlib.sha256(modified_lib).hexdigest()
+            errs, _ = guard.check_netwatch_patch_integrity(
+                repo,
+                cargo_home=cargo_home,
+                manifest=manifest,
+                expected_crate_sha256=crate_sha,
+            )
+            self.assertTrue(
+                any("do not match PATCH.md allowlist" in e and "src/lib.rs" in e for e in errs),
+                f"expected PATCH.md allowlist mismatch, got {errs}",
+            )
 
 
 if __name__ == "__main__":

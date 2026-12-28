@@ -5456,6 +5456,7 @@ async fn i160_publish_hostd_shares_inline_unix_socket_idempotent_and_member_sync
             pen: None,
             key_file_override: None,
             shares_file_override: None,
+            streams_file_override: None,
             offline: false,
             allow_insecure_http: true,
         },
@@ -5521,6 +5522,7 @@ async fn i160_publish_hostd_shares_inline_unix_socket_idempotent_and_member_sync
             pen: Some("myfarm".to_owned()),
             key_file_override: None,
             shares_file_override: None,
+            streams_file_override: None,
             offline: false,
             allow_insecure_http: true,
         },
@@ -5560,6 +5562,7 @@ async fn i160_publish_hostd_shares_inline_unix_socket_idempotent_and_member_sync
             pen: None,
             key_file_override: None,
             shares_file_override: None,
+            streams_file_override: None,
             offline: false,
             allow_insecure_http: true,
         },
@@ -5585,6 +5588,7 @@ async fn i160_publish_hostd_shares_inline_unix_socket_idempotent_and_member_sync
             pen: None,
             key_file_override: None,
             shares_file_override: None,
+            streams_file_override: None,
             offline: false,
             allow_insecure_http: true,
         },
@@ -5618,6 +5622,7 @@ async fn i160_publish_hostd_shares_inline_unix_socket_idempotent_and_member_sync
             pen: None,
             key_file_override: None,
             shares_file_override: None,
+            streams_file_override: None,
             offline: false,
             allow_insecure_http: true,
         },
@@ -5750,6 +5755,7 @@ async fn i160_publish_hostd_shares_merges_inline_and_shares_file_and_rejects_dup
             pen: None,
             key_file_override: None,
             shares_file_override: Some(custom_shares_path.clone()),
+            streams_file_override: None,
             offline: false,
             allow_insecure_http: true,
         },
@@ -5820,6 +5826,7 @@ async fn i160_publish_hostd_shares_merges_inline_and_shares_file_and_rejects_dup
             pen: None,
             key_file_override: None,
             shares_file_override: Some(custom_shares_path),
+            streams_file_override: None,
             offline: false,
             allow_insecure_http: true,
         },
@@ -5861,6 +5868,7 @@ async fn i160_publish_hostd_shares_merges_inline_and_shares_file_and_rejects_dup
                     pen: None,
                     key_file_override: None,
                     shares_file_override: None,
+                    streams_file_override: None,
                     offline: true,
                     allow_insecure_http: true,
                 },
@@ -5937,7 +5945,7 @@ async fn i160_publish_hostd_shares_fail_closed_and_cc10_and_offline_idempotency(
     ));
     write_private_0600_bytes(&cfg_path, &serde_json::to_vec_pretty(&base_cfg).unwrap());
 
-    // 1. Mismatched hostd.key (via --key-file override) MUST fail closed.
+    // 1. Mismatched hostd.key (via --key-file override for an unregistered key) MUST fail closed.
     let wrong_sk = Ed25519SecretKey::generate().unwrap();
     let wrong_key_path = host_dir.join("wrong.key");
     write_private_0600_bytes(
@@ -5950,17 +5958,46 @@ async fn i160_publish_hostd_shares_fail_closed_and_cc10_and_offline_idempotency(
         PublishHostdSharesRequest {
             config_path: cfg_path.clone(),
             pen: None,
-            key_file_override: Some(wrong_key_path),
+            key_file_override: Some(wrong_key_path.clone()),
             shares_file_override: None,
+            streams_file_override: None,
             offline: true,
             allow_insecure_http: true,
         },
     )
     .await
-    .expect_err("mismatched hostd.key must fail closed");
+    .expect_err("unregistered --key-file must fail closed");
     assert!(
-        err_key.to_string().contains("does not match local pen"),
+        err_key.to_string().contains("not an active server"),
         "unexpected error: {err_key:#}"
+    );
+
+    // 1b. Mismatched hostd.key in hostd.json WITHOUT --key-file MUST also fail closed.
+    let mut wrong_cfg = base_cfg.clone();
+    wrong_cfg.host_secret_key_file = Some(wrong_key_path);
+    let wrong_cfg_path = host_dir.join("wrong-key-hostd.json");
+    write_private_0600_bytes(
+        &wrong_cfg_path,
+        &serde_json::to_vec_pretty(&wrong_cfg).unwrap(),
+    );
+    let err_cfg_key = publish_hostd_shares(
+        &mut host_store,
+        &host_kc,
+        PublishHostdSharesRequest {
+            config_path: wrong_cfg_path,
+            pen: None,
+            key_file_override: None,
+            shares_file_override: None,
+            streams_file_override: None,
+            offline: true,
+            allow_insecure_http: true,
+        },
+    )
+    .await
+    .expect_err("mismatched hostd.key in config without --key-file must fail closed");
+    assert!(
+        err_cfg_key.to_string().contains("does not match local pen"),
+        "unexpected error: {err_cfg_key:#}"
     );
 
     // 2. Mismatched --pen (different pen in ClientStore) vs cfg.group_id MUST fail closed.
@@ -5985,6 +6022,7 @@ async fn i160_publish_hostd_shares_fail_closed_and_cc10_and_offline_idempotency(
             pen: Some("otherpen".to_owned()),
             key_file_override: None,
             shares_file_override: None,
+            streams_file_override: None,
             offline: true,
             allow_insecure_http: true,
         },
@@ -6012,6 +6050,7 @@ async fn i160_publish_hostd_shares_fail_closed_and_cc10_and_offline_idempotency(
             pen: None,
             key_file_override: None,
             shares_file_override: None,
+            streams_file_override: None,
             offline: true,
             allow_insecure_http: true,
         },
@@ -6039,6 +6078,7 @@ async fn i160_publish_hostd_shares_fail_closed_and_cc10_and_offline_idempotency(
             pen: None,
             key_file_override: None,
             shares_file_override: None,
+            streams_file_override: None,
             offline: true,
             allow_insecure_http: true,
         },
@@ -6070,6 +6110,7 @@ async fn i160_publish_hostd_shares_fail_closed_and_cc10_and_offline_idempotency(
             pen: None,
             key_file_override: None,
             shares_file_override: None,
+            streams_file_override: None,
             offline: true,
             allow_insecure_http: true,
         },
@@ -6103,6 +6144,7 @@ async fn i160_publish_hostd_shares_fail_closed_and_cc10_and_offline_idempotency(
                     pen: None,
                     key_file_override: None,
                     shares_file_override: None,
+                    streams_file_override: None,
                     offline: true,
                     allow_insecure_http: true,
                 },
@@ -6123,6 +6165,7 @@ async fn i160_publish_hostd_shares_fail_closed_and_cc10_and_offline_idempotency(
                     pen: None,
                     key_file_override: None,
                     shares_file_override: None,
+                    streams_file_override: None,
                     offline: true,
                     allow_insecure_http: true,
                 },
@@ -6163,6 +6206,7 @@ async fn i160_publish_hostd_shares_fail_closed_and_cc10_and_offline_idempotency(
             pen: None,
             key_file_override: None,
             shares_file_override: None,
+            streams_file_override: None,
             offline: false,
             allow_insecure_http: true,
         },
@@ -6189,6 +6233,7 @@ async fn i160_publish_hostd_shares_fail_closed_and_cc10_and_offline_idempotency(
                 pen: None,
                 key_file_override: None,
                 shares_file_override: None,
+                streams_file_override: None,
                 offline: false,
                 allow_insecure_http: true,
             },
@@ -6222,6 +6267,7 @@ async fn i160_publish_hostd_shares_fail_closed_and_cc10_and_offline_idempotency(
             pen: None,
             key_file_override: None,
             shares_file_override: None,
+            streams_file_override: None,
             offline: true,
             allow_insecure_http: true,
         },
@@ -6240,6 +6286,7 @@ async fn i160_publish_hostd_shares_fail_closed_and_cc10_and_offline_idempotency(
             pen: None,
             key_file_override: None,
             shares_file_override: None,
+            streams_file_override: None,
             offline: true,
             allow_insecure_http: true,
         },
@@ -6271,6 +6318,7 @@ async fn i160_publish_hostd_shares_fail_closed_and_cc10_and_offline_idempotency(
             pen: None,
             key_file_override: None,
             shares_file_override: None,
+            streams_file_override: None,
             offline: true,
             allow_insecure_http: true,
         },
@@ -6619,6 +6667,181 @@ async fn pr3_stream_signed_host_shares_merge_collision_cc10_and_rt4_isolation() 
             .unwrap()
             .is_empty()
     );
+
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn pr1_publish_hostd_shares_supports_streams_file_lexical_sidecar_and_key_file_signing() {
+    use crate::ops::{
+        InitHostdConfigRequest, LocalStreamSpec, LocalStreamsFile, PublishHostdSharesRequest,
+        init_hostd_config, publish_hostd_shares,
+    };
+
+    let fx = LivePenFixture::setup(true).await;
+
+    // 1. Enroll a GMK-free sealed worker (`is_host = true`) AND a separate operator workstation
+    //    (`is_host = false`, holding the pen GMK) plus a third member who will discover streams.
+    let (worker_dir, worker_pk, _) = fx
+        .enroll_device(
+            "gpu-worker",
+            "ops",
+            "gpu-box",
+            true,
+            None,
+            ApproveCommitOptions::default(),
+        )
+        .await;
+    let (op_dir, _op_pk, _) = fx
+        .enroll_device(
+            "operator-ws",
+            "alice",
+            "alice-laptop",
+            false,
+            None,
+            ApproveCommitOptions::default(),
+        )
+        .await;
+    let (member_dir, member_pk, _) = fx
+        .enroll_device(
+            "member-client",
+            "bob",
+            "bob-laptop",
+            false,
+            None,
+            ApproveCommitOptions::default(),
+        )
+        .await;
+
+    // Generate worker's 0600 hostd.json and hostd.key, mark sealed_sidecar = true.
+    let mut worker_store = ClientStore::open(worker_dir.clone()).unwrap();
+    let worker_kc = LocalFileKeychain::open(worker_dir.join("keys")).unwrap();
+    let cfg_path = worker_dir.join("hostd.json");
+    let key_path = worker_dir.join("hostd.key");
+    init_hostd_config(
+        &mut worker_store,
+        &worker_kc,
+        InitHostdConfigRequest {
+            pen: "myfarm".to_owned(),
+            out_path: cfg_path.clone(),
+            key_out_path: key_path.clone(),
+            acme_ns1: None,
+            acme_dir: None,
+            acme_storage_dir: None,
+            acme_contact: None,
+            bind_addrs: Vec::new(),
+            allow_insecure_http: true,
+            force: false,
+        },
+    )
+    .expect("init_hostd_config for gpu worker");
+
+    let mut worker_cfg = hogman_hostd::config::HostdConfig::load_from_file(&cfg_path).unwrap();
+    worker_cfg.sealed_sidecar = true;
+    worker_cfg.shares_file = None;
+    write_private_0600_bytes(&cfg_path, &serde_json::to_vec_pretty(&worker_cfg).unwrap());
+
+    // Create a sealed sidecar streams.json pointing to a container-only UDS path that does NOT
+    // exist on the operator's workstation!
+    let streams_path = worker_dir.join("streams.json");
+    let mut streams_file = LocalStreamsFile::empty();
+    let mut ollama_spec = LocalStreamSpec::unix(
+        "ollama",
+        "/run/hogman-in/nonexistent-container-worker.sock",
+        vec![member_pk.to_hex()],
+    );
+    ollama_spec.http_identity = true;
+    ollama_spec.upstream_response_header_timeout_secs = 300;
+    streams_file.upsert_stream(ollama_spec);
+    streams_file.save_to_file(&streams_path).unwrap();
+
+    // 2. Operator workstation (`is_host=false`, distinct device_pubkey!) WITHOUT `--key-file`
+    //    MUST fail closed (hostd key != local device_pubkey).
+    let mut op_store = ClientStore::open(op_dir.clone()).unwrap();
+    let op_kc = LocalFileKeychain::open(op_dir.join("keys")).unwrap();
+    let err_no_keyfile = publish_hostd_shares(
+        &mut op_store,
+        &op_kc,
+        PublishHostdSharesRequest {
+            config_path: cfg_path.clone(),
+            pen: None,
+            key_file_override: None,
+            shares_file_override: None,
+            streams_file_override: Some(streams_path.clone()),
+            offline: false,
+            allow_insecure_http: true,
+        },
+    )
+    .await
+    .expect_err("publishing another host's config without --key-file must fail closed");
+    assert!(
+        err_no_keyfile.to_string().contains("--key-file"),
+        "unexpected error: {err_no_keyfile:#}"
+    );
+
+    // 3. Operator workstation WITH `--key-file` + `--streams-file` publishes the GMK-free
+    //    sidecar's stream catalog cleanly using lexical-only UDS validation!
+    let out = publish_hostd_shares(
+        &mut op_store,
+        &op_kc,
+        PublishHostdSharesRequest {
+            config_path: cfg_path.clone(),
+            pen: None,
+            key_file_override: Some(key_path.clone()),
+            shares_file_override: None,
+            streams_file_override: Some(streams_path.clone()),
+            offline: false,
+            allow_insecure_http: true,
+        },
+    )
+    .await
+    .expect("operator publish-shares --key-file --streams-file for sealed sidecar must succeed");
+    assert!(out.changed);
+    assert!(out.registry_synced);
+    assert_eq!(out.host_pubkey, worker_pk);
+    assert_eq!(out.shares.len(), 1);
+    assert_eq!(out.shares[0].slug, "ollama");
+    assert_eq!(out.shares[0].kind, hogman_dag::HostShareKind::Stream);
+
+    // Operator's own local_host_shares_seq must NOT be bumped when signing with delegated key!
+    let op_rec = op_store.get_pen(&fx.group_id).unwrap();
+    assert_eq!(op_rec.local_host_shares_seq, 0);
+
+    // 4. Third member syncs and discovers the sidecar's `ollama` stream service!
+    let mut member_store = ClientStore::open(member_dir.clone()).unwrap();
+    let member_kc = LocalFileKeychain::open(member_dir.join("keys")).unwrap();
+    sync_pen_once(&mut member_store, &member_kc, "myfarm", None, false, true)
+        .await
+        .expect("member sync must decrypt sidecar SignedHostShares");
+    let member_rec = member_store.get_pen(&fx.group_id).unwrap();
+    let worker_shares = member_rec
+        .cached_host_shares
+        .get(&worker_pk)
+        .expect("worker host shares cached");
+    assert_eq!(worker_shares.len(), 1);
+    assert_eq!(worker_shares[0].slug, "ollama");
+    assert_eq!(worker_shares[0].kind, hogman_dag::HostShareKind::Stream);
+    assert!(worker_shares[0].stream_http_identity);
+    assert!(!worker_shares[0].stream_allow_relay);
+
+    // 5. Idempotency check: re-running with unchanged streams_file returns changed=false.
+    let out2 = publish_hostd_shares(
+        &mut op_store,
+        &op_kc,
+        PublishHostdSharesRequest {
+            config_path: cfg_path,
+            pen: None,
+            key_file_override: Some(key_path),
+            shares_file_override: None,
+            streams_file_override: Some(streams_path),
+            offline: false,
+            allow_insecure_http: true,
+        },
+    )
+    .await
+    .expect("idempotent re-publish must succeed");
+    assert!(!out2.changed);
+    assert_eq!(out2.shares_seq, out.shares_seq);
 
     fx.shutdown().await;
 }

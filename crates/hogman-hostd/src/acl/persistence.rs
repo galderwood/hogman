@@ -10,8 +10,9 @@ use hogman_dag::{
 use serde::{Deserialize, Serialize};
 
 use super::pin::{
-    AUTHORITY_PIN_VERSION, AuthorityPinRecord, atomic_write_private_file, load_authority_pin_file,
-    merge_pin_record, save_authority_pin_atomic, verify_state_against_pin,
+    AUTHORITY_PIN_VERSION, AuthorityPinRecord, atomic_write_private_file,
+    authority_pin_path_for_log, load_authority_pin_file, merge_pin_record, serialize_authority_pin,
+    verify_state_against_pin,
 };
 use crate::{HostdError, Result};
 
@@ -461,17 +462,28 @@ pub fn save_authority_log_atomic(path: &Path, persisted: &PersistedAuthorityLog)
     let mut persisted_to_write = persisted.clone();
     persisted_to_write.min_owner_epoch = merged_pin.min_owner_epoch;
 
-    let bytes = serde_json::to_vec_pretty(&persisted_to_write).map_err(|err| {
+    let log_bytes = serde_json::to_vec_pretty(&persisted_to_write).map_err(|err| {
         HostdError::Protocol(format!(
             "failed to serialize persisted authority log: {err}"
         ))
     })?;
+    if (log_bytes.len() as u64) > MAX_AUTHORITY_LOG_FILE_BYTES {
+        return Err(HostdError::Config(format!(
+            "serialized authority log ({} bytes) exceeds maximum allowed size of {MAX_AUTHORITY_LOG_FILE_BYTES} bytes",
+            log_bytes.len()
+        )));
+    }
+    // Validate and serialize BOTH the authority log and the companion pin BEFORE performing
+    // the first atomic rename so disk state can never advance the log while failing to write
+    // the companion pin (`Sec P2-3`).
+    let pin_bytes = serialize_authority_pin(&merged_pin)?;
+    let pin_path = authority_pin_path_for_log(path);
 
     // Crash-consistency order: persist the log first, then advance the companion pin.
     // If the process crashes between the two renames, the new log still extends the
     // previous pin cleanly (same-epoch higher seq or higher owner_epoch).
-    atomic_write_private_file(path, &bytes)?;
-    save_authority_pin_atomic(path, &merged_pin)?;
+    atomic_write_private_file(path, &log_bytes)?;
+    atomic_write_private_file(&pin_path, &pin_bytes)?;
     Ok(())
 }
 

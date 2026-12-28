@@ -220,6 +220,7 @@ fn make_hostd_config(
         upstream_policy: UpstreamPolicy::default(),
         shares: Vec::new(),
         shares_file,
+        streams_file: None,
         pid_file,
         cert_status_file: None,
         max_streams_per_peer: 16,

@@ -19,15 +19,14 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
 use super::peercred::{
-    UnixPeerCredPolicy, UnixSocketAccessMode, validate_loopback_tcp_target,
-    validate_unix_socket_path,
+    UnixPeerCredPolicy, UnixSocketAccessMode, validate_loopback_tcp_addr,
+    validate_loopback_tcp_target, validate_unix_socket_path,
 };
 #[cfg(unix)]
 use super::peercred::{
-    unix_o_directory, unix_o_nofollow, verify_safe_ancestor_dirs,
+    connect_verified_unix_socket, unix_o_directory, unix_o_nofollow, verify_safe_ancestor_dirs,
     verify_unix_socket_parent_nofollow,
 };
-#[cfg(unix)]
 use crate::HostdError;
 use crate::Result;
 
@@ -358,5 +357,165 @@ pub async fn run_bridge(
     {
         let _ = fs::remove_file(&config.listen_unix);
     }
+    Ok(())
+}
+
+/// Validates `--peer-uid` for reverse `hogman-bridge` mode, failing closed on root (`0`),
+/// unmapped/nobody (`65534`), and invalid sentinel (`u32::MAX`) UIDs (`Sec P1-5`).
+pub fn validate_reverse_bridge_peer_uid(peer_uid: u32) -> Result<u32> {
+    if matches!(peer_uid, 0 | 65534 | u32::MAX) {
+        return Err(HostdError::Forbidden(format!(
+            "reverse bridge --peer-uid {peer_uid} is forbidden (root=0, nobody=65534, and u32::MAX are rejected fail-closed)"
+        )));
+    }
+    Ok(peer_uid)
+}
+
+/// Configuration for running `hogman-hostd bridge` in reverse (sealed-agent egress) mode:
+/// listens on a loopback TCP address inside the agent's `network_mode: none` namespace and
+/// forwards each accepted connection to a verified owner-only Unix domain socket (mounted `:ro`
+/// on Linux) with `O_PATH | O_NOFOLLOW` + `fstat` + `SO_PEERCRED` verification on EVERY connect.
+#[derive(Debug, Clone)]
+pub struct ReverseBridgeConfig {
+    /// Loopback TCP bind address (`127.0.0.1:<port>` or `[::1]:<port>`).
+    pub listen_tcp: SocketAddr,
+    /// Absolute filesystem Unix socket path to forward connections to.
+    pub forward_unix: PathBuf,
+    /// Required exact `SO_PEERCRED` UID of the host Unix socket listener (never `0`/`65534`/`u32::MAX`).
+    pub peer_uid: u32,
+    /// Hard ceiling on simultaneous bridged connections.
+    pub max_conns: usize,
+}
+
+impl ReverseBridgeConfig {
+    /// Constructs and validates a [`ReverseBridgeConfig`] fail-closed.
+    pub fn new(
+        listen_tcp: &str,
+        forward_unix: &str,
+        peer_uid: u32,
+        max_conns: usize,
+    ) -> Result<Self> {
+        let listen_tcp = validate_loopback_tcp_addr("--listen-tcp", listen_tcp)?;
+        let forward_unix = validate_unix_socket_path(forward_unix)?;
+        let peer_uid = validate_reverse_bridge_peer_uid(peer_uid)?;
+        let max_conns = if max_conns == 0 {
+            DEFAULT_BRIDGE_MAX_CONNS
+        } else {
+            max_conns
+        };
+        Ok(Self {
+            listen_tcp,
+            forward_unix,
+            peer_uid,
+            max_conns,
+        })
+    }
+}
+
+/// Runs the zero-internet loopback-TCP -> verified-Unix-socket reverse bridge until `cancel` fires.
+///
+/// On every accepted loopback TCP connection, dials `config.forward_unix` via
+/// [`connect_verified_unix_socket`] (Linux `O_PATH | O_NOFOLLOW` -> `fstat` -> `/proc/self/fd/<fd>`
+/// and exact `SO_PEERCRED` UID verification on every `connect()`) and splices full-duplex with
+/// `64 KiB` buffers.
+#[cfg(unix)]
+pub async fn run_reverse_bridge(
+    config: ReverseBridgeConfig,
+    cancel: CancellationToken,
+    ready_tx: Option<tokio::sync::oneshot::Sender<SocketAddr>>,
+) -> Result<()> {
+    let listener = tokio::net::TcpListener::bind(config.listen_tcp)
+        .await
+        .map_err(|err| {
+            HostdError::Sidecar(format!(
+                "cannot bind reverse bridge loopback TCP {}: {err}",
+                config.listen_tcp
+            ))
+        })?;
+    let bound_addr = listener.local_addr().map_err(|err| {
+        HostdError::Sidecar(format!(
+            "cannot query reverse bridge bound TCP address: {err}"
+        ))
+    })?;
+
+    info!(
+        listen_tcp = %bound_addr,
+        forward_unix = %config.forward_unix.display(),
+        peer_uid = config.peer_uid,
+        max_conns = config.max_conns,
+        "hogman-bridge reverse mode listening"
+    );
+
+    if let Some(tx) = ready_tx {
+        let _ = tx.send(bound_addr);
+    }
+
+    let sem = Arc::new(Semaphore::new(config.max_conns));
+    let forward_unix = config.forward_unix;
+    let cred_policy = UnixPeerCredPolicy::exact_uid(config.peer_uid);
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                break;
+            }
+            accepted = listener.accept() => {
+                let (mut tcp_stream, _) = match accepted {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        warn!(%err, "reverse bridge accept error");
+                        continue;
+                    }
+                };
+                let _ = tcp_stream.set_nodelay(true);
+
+                let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                    warn!("reverse bridge max_conns reached; dropping excess connection");
+                    continue;
+                };
+
+                let conn_cancel = cancel.child_token();
+                let target_unix = forward_unix.clone();
+                tokio::spawn(async move {
+                    let _permit = permit;
+                    let dial = tokio::time::timeout(
+                        Duration::from_secs(10),
+                        connect_verified_unix_socket(
+                            &target_unix,
+                            UnixSocketAccessMode::PrivateOwnerOnly,
+                            &cred_policy,
+                        ),
+                    )
+                    .await;
+                    let mut unix_stream = match dial {
+                        Ok(Ok(s)) => s,
+                        Ok(Err(err)) => {
+                            debug!(
+                                %err,
+                                target = %target_unix.display(),
+                                "reverse bridge verified Unix socket dial failed"
+                            );
+                            return;
+                        }
+                        Err(_) => {
+                            debug!(
+                                target = %target_unix.display(),
+                                "reverse bridge verified Unix socket dial timed out"
+                            );
+                            return;
+                        }
+                    };
+
+                    tokio::select! {
+                        biased;
+                        _ = conn_cancel.cancelled() => {}
+                        _ = tokio::io::copy_bidirectional_with_sizes(&mut tcp_stream, &mut unix_stream, 64 * 1024, 64 * 1024) => {}
+                    }
+                });
+            }
+        }
+    }
+
     Ok(())
 }

@@ -509,6 +509,12 @@ pub const fn unix_o_directory() -> i32 {
     libc::O_DIRECTORY
 }
 
+#[cfg(target_os = "linux")]
+#[inline]
+pub const fn unix_o_path() -> i32 {
+    libc::O_PATH
+}
+
 #[cfg(unix)]
 pub fn current_effective_uid() -> std::result::Result<u32, String> {
     use std::sync::OnceLock;

@@ -2395,7 +2395,7 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
             .map(|a| a.get_id().as_str().to_owned())
             .collect();
         let max_flags = match path {
-            "hogman listen" => 13,
+            "hogman listen" => 14,
             "hogman dial" => 9,
             "hogman msg" => 7,
             "hogman inbox" => 6,
@@ -4253,6 +4253,7 @@ async fn i160_cli_hostd_publish_shares_invocation_and_secret_free_output() {
             pen: None,
             key_file_override: None,
             shares_file_override: None,
+            streams_file_override: None,
             offline: false,
             allow_insecure_http: true,
         },

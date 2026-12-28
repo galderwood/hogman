@@ -810,6 +810,7 @@ impl DaemonInner {
             Arc::clone(&endpoint),
             Arc::clone(&routes),
             routes_version.clone(),
+            pen_cancel.clone(),
             self.dial_guard.clone(),
             self.event_bus.clone(),
             self.config.allow_insecure_http,

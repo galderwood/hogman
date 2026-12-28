@@ -64,8 +64,8 @@ use crate::acme_worker::{
     spawn_cached_cert_watcher,
 };
 use crate::config::{
-    HostdConfig, PidFileGuard, ShareConfig, TargetValidationPolicy, UpstreamTarget,
-    enforce_inline_share_policy, write_pid_file,
+    HostdConfig, LocalStreamsFile, PidFileGuard, ShareConfig, TargetValidationPolicy,
+    UpstreamTarget, enforce_inline_share_policy, write_pid_file,
 };
 use crate::game_host::GameHostServer;
 use crate::http_proxy::{
@@ -225,6 +225,103 @@ impl fmt::Debug for EmbeddedHostdOptions {
     }
 }
 
+/// Pre-built per-ALPN `iroh::endpoint::ServerConfig`s and dynamic relay-clamped multi-ALPN
+/// fallback config for PQ-safe flow-control enforcement (`Sec P0-1`).
+struct PerAlpnServerConfigs {
+    web: Arc<iroh::endpoint::ServerConfig>,
+    game: Arc<iroh::endpoint::ServerConfig>,
+    stream_direct: Arc<iroh::endpoint::ServerConfig>,
+    stream_relayed: Arc<iroh::endpoint::ServerConfig>,
+    revocation_push: Arc<iroh::endpoint::ServerConfig>,
+    fallback_relay_clamped: std::sync::RwLock<(Vec<Vec<u8>>, Arc<iroh::endpoint::ServerConfig>)>,
+}
+
+impl PerAlpnServerConfigs {
+    fn build(endpoint: &ManagedPenEndpoint, initial_alpns: &[Vec<u8>]) -> Self {
+        let ep = endpoint.endpoint();
+        let build_single = |alpn: &[u8], transport: iroh::endpoint::QuicTransportConfig| {
+            Arc::new(
+                ep.create_server_config_builder(vec![alpn.to_vec()])
+                    .set_transport_config(transport)
+                    .build(),
+            )
+        };
+        let web = build_single(ALPN_WEB, hogman_net::stream::server_web_transport_config());
+        let game = build_single(
+            ALPN_GAME,
+            hogman_net::stream::server_clamped_control_transport_config(),
+        );
+        let stream_direct = build_single(
+            ALPN_STREAM,
+            hogman_net::stream::server_stream_direct_transport_config(),
+        );
+        let stream_relayed = build_single(
+            ALPN_STREAM,
+            hogman_net::stream::server_stream_relayed_transport_config(),
+        );
+        let revocation_push = build_single(
+            ALPN_REVOCATION_PUSH,
+            hogman_net::stream::server_clamped_control_transport_config(),
+        );
+        let fallback_cfg = Self::build_relay_clamped_fallback(endpoint, initial_alpns);
+        Self {
+            web,
+            game,
+            stream_direct,
+            stream_relayed,
+            revocation_push,
+            fallback_relay_clamped: std::sync::RwLock::new((
+                initial_alpns.to_vec(),
+                fallback_cfg,
+            )),
+        }
+    }
+
+    fn build_relay_clamped_fallback(
+        endpoint: &ManagedPenEndpoint,
+        alpns: &[Vec<u8>],
+    ) -> Arc<iroh::endpoint::ServerConfig> {
+        Arc::new(
+            endpoint
+                .endpoint()
+                .create_server_config_builder(alpns.to_vec())
+                .set_transport_config(
+                    hogman_net::stream::endpoint_relay_clamped_fallback_transport_config(),
+                )
+                .build(),
+        )
+    }
+
+    fn refresh_relay_clamped_fallback(&self, endpoint: &ManagedPenEndpoint, alpns: &[Vec<u8>]) {
+        if let Ok(guard) = self.fallback_relay_clamped.read()
+            && guard.0 == alpns
+        {
+            return;
+        }
+        let next = Self::build_relay_clamped_fallback(endpoint, alpns);
+        if let Ok(mut guard) = self.fallback_relay_clamped.write() {
+            *guard = (alpns.to_vec(), next);
+        }
+    }
+
+    fn relay_clamped_fallback_for(
+        &self,
+        endpoint: &ManagedPenEndpoint,
+        alpns: &[Vec<u8>],
+    ) -> Arc<iroh::endpoint::ServerConfig> {
+        if let Ok(guard) = self.fallback_relay_clamped.read()
+            && guard.0 == alpns
+        {
+            return Arc::clone(&guard.1);
+        }
+        let next = Self::build_relay_clamped_fallback(endpoint, alpns);
+        if let Ok(mut guard) = self.fallback_relay_clamped.write() {
+            *guard = (alpns.to_vec(), Arc::clone(&next));
+        }
+        next
+    }
+}
+
 /// Top-level Hogman V2 host daemon wiring `hogman-dag`, `hogman-net`, `hogman-acme`,
 /// Triple-Lock HTTPS/folder proxy, Direct-Only `ALPN_GAME` host, local-first revocation,
 /// and live `SIGHUP` share reloading (or embedded daemon hosting via [`HostdServer::start_embedded`]).
@@ -233,6 +330,7 @@ pub struct HostdServer {
     embedded: bool,
     host_secret_key_for_acme: Ed25519SecretKey,
     endpoint: Arc<ManagedPenEndpoint>,
+    server_configs: PerAlpnServerConfigs,
     acl: Arc<AclController>,
     http_proxy: Arc<HttpProxyServer>,
     game_host: Arc<GameHostServer>,
@@ -422,7 +520,17 @@ impl HostdServer {
         let has_initial_shares = !initial_share_configs.is_empty();
         let (shares_tx, _) = watch::channel(initial_share_configs);
 
-        recompute_endpoint_alpns(&endpoint, has_initial_shares, !stream_registry.is_empty())?;
+        if let Some(ref streams_path) = config.streams_file
+            && let Some(local_streams) = LocalStreamsFile::load_from_file_optional(streams_path)?
+        {
+            let stream_specs =
+                local_streams.to_stream_service_specs(&dial_guard, config.sealed_sidecar)?;
+            let _ = stream_registry.reconcile_persistent(stream_specs, &dial_guard)?;
+        }
+
+        let initial_alpns =
+            recompute_endpoint_alpns(&endpoint, has_initial_shares, !stream_registry.is_empty())?;
+        let server_configs = PerAlpnServerConfigs::build(&endpoint, &initial_alpns);
 
         #[cfg(unix)]
         let sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
@@ -432,6 +540,7 @@ impl HostdServer {
             embedded: false,
             host_secret_key_for_acme,
             endpoint,
+            server_configs,
             acl,
             http_proxy,
             game_host,
@@ -618,17 +727,19 @@ impl HostdServer {
 
         // Enable exact deterministic inbound hosting ALPNs on the shared endpoint only after
         // all validation and share preparation have succeeded cleanly.
-        recompute_endpoint_alpns(
+        let initial_alpns = recompute_endpoint_alpns(
             &opts.endpoint,
             has_initial_shares,
             !stream_registry.is_empty(),
         )?;
+        let server_configs = PerAlpnServerConfigs::build(&opts.endpoint, &initial_alpns);
 
         Ok(Arc::new(Self {
             config,
             embedded: true,
             host_secret_key_for_acme,
             endpoint: opts.endpoint,
+            server_configs,
             acl,
             http_proxy,
             game_host,
@@ -748,11 +859,16 @@ impl HostdServer {
             || self.acl.is_unverified_fail_closed()
         {
             self.endpoint.set_alpns(Vec::new())?;
+            self.server_configs
+                .refresh_relay_clamped_fallback(&self.endpoint, &[]);
             return Ok(Vec::new());
         }
         let has_shares = !self.shares_tx.borrow().is_empty();
         let has_stream_listeners = !self.stream_registry.is_empty();
-        recompute_endpoint_alpns(&self.endpoint, has_shares, has_stream_listeners)
+        let alpns = recompute_endpoint_alpns(&self.endpoint, has_shares, has_stream_listeners)?;
+        self.server_configs
+            .refresh_relay_clamped_fallback(&self.endpoint, &alpns);
+        Ok(alpns)
     }
 
     /// Returns the startup CA bundle resolution report.
@@ -1048,6 +1164,32 @@ impl HostdServer {
         Ok(outcome)
     }
 
+    /// Atomically reloads persistent `ALPN_STREAM` listeners from `config.streams_file`
+    /// (enforcing `0600`/`0400` + `O_NOFOLLOW`, `sealed_sidecar` UDS-only policy, and this
+    /// server's live [`DialGuard`]) and immediately recomputes endpoint ALPNs.
+    ///
+    /// Returns `Ok(None)` if `config.streams_file` is not configured. If the configured file
+    /// was deleted (`ENOENT`), reconciles to zero persistent streams. Fails closed WITHOUT
+    /// modifying existing live listeners if reading, parsing, or validating fails.
+    pub async fn reload_streams_from_file(&self) -> Result<Option<StreamReconcileOutcome>> {
+        let _guard = self.reload_lock.lock().await;
+        let Some(streams_path) = self.config.streams_file.clone() else {
+            return Ok(None);
+        };
+        let dial_guard = self.dial_guard.clone();
+        let sealed_sidecar = self.config.sealed_sidecar;
+        let specs = tokio::task::spawn_blocking(move || -> Result<Vec<StreamServiceSpec>> {
+            match LocalStreamsFile::load_from_file_optional(&streams_path)? {
+                Some(file) => file.to_stream_service_specs(&dial_guard, sealed_sidecar),
+                None => Ok(Vec::new()),
+            }
+        })
+        .await
+        .map_err(|err| HostdError::Config(format!("streams reload task panicked: {err}")))??;
+        let outcome = self.reload_streams(specs)?;
+        Ok(Some(outcome))
+    }
+
     fn clear_share_routes(&self) {
         let default_policy = TargetValidationPolicy::default();
         let empty_http = self
@@ -1266,7 +1408,7 @@ impl HostdServer {
                     continue;
                 }
                 _ = sighup_watcher.recv() => {
-                    info!("SIGHUP received; reloading hogman-hostd local shares, pen_slug_binding, and admission_voucher");
+                    info!("SIGHUP received; reloading hogman-hostd local shares, streams, pen_slug_binding, and admission_voucher");
                     match self.reload_shares().await {
                         Ok(count) => {
                             info!(shares = count, "SIGHUP live share reload succeeded");
@@ -1275,6 +1417,25 @@ impl HostdServer {
                             warn!(
                                 %err,
                                 "SIGHUP share reload failed validation; keeping existing verified share table"
+                            );
+                        }
+                    }
+                    match self.reload_streams_from_file().await {
+                        Ok(Some(outcome)) => {
+                            info!(
+                                added = outcome.added,
+                                updated = outcome.updated,
+                                removed = outcome.removed,
+                                unchanged = outcome.unchanged,
+                                total_persistent = outcome.total_persistent,
+                                "SIGHUP live streams reload succeeded"
+                            );
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            warn!(
+                                %err,
+                                "SIGHUP streams reload failed validation; keeping existing verified stream listeners"
                             );
                         }
                     }
@@ -1327,12 +1488,20 @@ impl HostdServer {
                     incoming.refuse();
                     return;
                 }
+                let accepting = match server.accept_incoming_with_per_alpn_config(incoming) {
+                    Ok(Some(acc)) => acc,
+                    Ok(None) => return,
+                    Err(err) => {
+                        debug!(%err, "incoming QUIC accept setup failed");
+                        return;
+                    }
+                };
                 let conn = tokio::select! {
                     biased;
                     _ = conn_cancel.cancelled() => {
                         return;
                     }
-                    res = incoming => match res {
+                    res = accepting => match res {
                         Ok(c) => IrohPeerConnection::new(c),
                         Err(err) => {
                             debug!(%err, "incoming QUIC handshake failed");
@@ -1413,6 +1582,78 @@ impl HostdServer {
         Ok(())
     }
 
+    /// Selects a pre-built per-ALPN [`iroh::endpoint::ServerConfig`] (or dynamic relay-clamped
+    /// multi-ALPN fallback on multi-packet PQ ClientHello `None`) strictly after acquiring the
+    /// inbound connection semaphore (`Sec P0-1`).
+    fn accept_incoming_with_per_alpn_config(
+        &self,
+        incoming: iroh::endpoint::Incoming,
+    ) -> std::result::Result<Option<iroh::endpoint::Accepting>, iroh::endpoint::ConnectionError>
+    {
+        let active_alpns = self.endpoint.alpns();
+        if active_alpns.is_empty() {
+            incoming.refuse();
+            return Ok(None);
+        }
+
+        // Best-effort packet-1 ClientHello ALPN peek. Under `rustls/prefer-post-quantum`
+        // (`X25519MLKEM768`), packet 1 typically holds only part of the ~1.5 KiB ClientHello,
+        // so `decrypt().and_then(|d| d.alpns())` returns `None` and we fall through cleanly.
+        let matched_alpn = incoming.decrypt().and_then(|decrypted| {
+            let mut offered = Vec::new();
+            for item in decrypted.alpns()? {
+                match item {
+                    Ok(proto) => offered.push(proto),
+                    Err(_) => return None,
+                }
+            }
+            if offered.is_empty() {
+                return None;
+            }
+            // Match in server-preference order (`active_alpns`).
+            active_alpns
+                .iter()
+                .find(|srv| offered.iter().any(|cli| cli.as_ref() == srv.as_slice()))
+                .cloned()
+        });
+
+        let any_allow_relay = self.stream_registry.any_allow_relay();
+        match matched_alpn.as_deref() {
+            Some(ALPN_WEB) => incoming
+                .accept_with(Arc::clone(&self.server_configs.web))
+                .map(Some),
+            Some(ALPN_GAME) => incoming
+                .accept_with(Arc::clone(&self.server_configs.game))
+                .map(Some),
+            Some(ALPN_STREAM) => {
+                let cfg = if any_allow_relay {
+                    Arc::clone(&self.server_configs.stream_relayed)
+                } else {
+                    Arc::clone(&self.server_configs.stream_direct)
+                };
+                incoming.accept_with(cfg).map(Some)
+            }
+            Some(ALPN_REVOCATION_PUSH) => incoming
+                .accept_with(Arc::clone(&self.server_configs.revocation_push))
+                .map(Some),
+            _ => {
+                // Multi-packet PQ ClientHello (`None`) or unmatched ALPN:
+                // - When any stream service allows relay, clamp the multi-ALPN fallback
+                //   `send_window` to `256 KiB` dynamically via `accept_with`.
+                // - Otherwise fall back cleanly to `incoming.accept()` (which uses the endpoint's
+                //   default `256 KiB` initial rx / `8 MiB` stream rx / `8 MiB` send config).
+                if any_allow_relay {
+                    let fallback = self
+                        .server_configs
+                        .relay_clamped_fallback_for(&self.endpoint, &active_alpns);
+                    incoming.accept_with(fallback).map(Some)
+                } else {
+                    incoming.accept().map(Some)
+                }
+            }
+        }
+    }
+
     async fn dispatch_connection(
         self: &Arc<Self>,
         conn: IrohPeerConnection,
@@ -1443,6 +1684,9 @@ impl HostdServer {
                 else {
                     return;
                 };
+                // Promote receive window from fail-closed `256 KiB` to `8 MiB` strictly AFTER
+                // ACL authorization succeeds (`Sec P0-1`).
+                hogman_net::stream::promote_web_connection_receive_window(conn.inner());
 
                 loop {
                     let accepted = tokio::select! {
@@ -2072,6 +2316,7 @@ mod nit2_tests {
             }],
             config_path: None,
             shares_file: None,
+            streams_file: None,
             pid_file: None,
             cert_status_file: None,
             max_streams_per_peer: 16,
@@ -2299,6 +2544,7 @@ mod nit2_tests {
             ],
             config_path: None,
             shares_file: None,
+            streams_file: None,
             pid_file: None,
             cert_status_file: None,
             max_streams_per_peer: 16,
@@ -2432,6 +2678,7 @@ mod nit2_tests {
             shares: Vec::new(),
             config_path: None,
             shares_file: None,
+            streams_file: None,
             pid_file: None,
             cert_status_file: None,
             max_streams_per_peer: 16,

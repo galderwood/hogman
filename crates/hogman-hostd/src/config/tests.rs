@@ -206,6 +206,7 @@ fn base_test_config(key_hex: &str) -> HostdConfig {
         upstream_policy: UpstreamPolicy::default(),
         shares: Vec::new(),
         shares_file: None,
+        streams_file: None,
         pid_file: None,
         cert_status_file: None,
         max_streams_per_peer: DEFAULT_MAX_STREAMS_PER_PEER,

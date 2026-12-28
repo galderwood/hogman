@@ -1039,6 +1039,7 @@ pub struct PublishHostdSharesRequest {
     pub pen: Option<String>,
     pub key_file_override: Option<PathBuf>,
     pub shares_file_override: Option<PathBuf>,
+    pub streams_file_override: Option<PathBuf>,
     pub offline: bool,
     pub allow_insecure_http: bool,
 }
@@ -1077,25 +1078,33 @@ enum OnlineHostdPublishPlan {
     Unchanged {
         expected_gmk_epoch: u64,
         expected_local_seq: u64,
+        expected_host_pin: Option<(u64, u64)>,
         existing_seq: u64,
     },
     Upload {
         expected_gmk_epoch: u64,
         expected_local_seq: u64,
+        expected_host_pin: Option<(u64, u64)>,
         next_seq: u64,
         signed: hogman_dag::SignedHostShares,
     },
 }
 
-/// Reads an existing `hostd.json` (plus optional `shares_file`) strictly read-only, validates all
-/// pins, host identity, and share targets identically to `hogman-hostd serve`, and publishes a
-/// host-signed, GMK-encrypted [`hogman_dag::SignedHostShares`] blob to `hogman-registry` without
-/// giving `hogman-hostd` runtime access to `GMK` and without mutating `hostd.json`, `hostd.key`,
-/// `shares.json`, `acme/`, or `hostd.pid` (and never sending `SIGHUP`).
+/// Reads an existing `hostd.json` (plus optional `shares_file` and `streams_file`) strictly
+/// read-only, validates all pins, host identity, and share/stream targets identically to
+/// `hogman-hostd serve` (with lexical-only UDS validation when `cfg.sealed_sidecar == true`),
+/// and publishes a host-signed, GMK-encrypted [`hogman_dag::SignedHostShares`] blob to
+/// `hogman-registry` without giving `hogman-hostd` runtime access to `GMK` and without mutating
+/// `hostd.json`, `hostd.key`, `shares.json`, `streams.json`, `acme/`, or `hostd.pid` (and never
+/// sending `SIGHUP`).
+///
+/// When `--key-file` (`req.key_file_override`) is passed, allows an enrolled operator workstation
+/// holding the pen `GMK` to sign `SignedHostShares` for a GMK-free sidecar using
+/// `cfg.load_host_secret_key()` after verifying `state.is_host_active(&cfg_host_pk)` (`DX P1-3`).
 ///
 /// Idempotent: when the already-published share catalog at `current_gmk_epoch` matches the
-/// resolved effective shares (and is not a rollback), no `PUT` is sent and `shares_seq` is not
-/// bumped (`changed: false`).
+/// resolved effective shares + streams (and is not a rollback), no `PUT` is sent and
+/// `shares_seq` is not bumped (`changed: false`).
 pub async fn publish_hostd_shares(
     store: &mut ClientStore,
     keychain: &dyn KeychainStore,
@@ -1107,6 +1116,7 @@ pub async fn publish_hostd_shares(
 
     // 2. Apply optional CLI overrides matching `hogman-hostd/src/cli.rs` without downgrading
     //    `cfg.allow_insecure_http`.
+    let has_key_file_override = req.key_file_override.is_some();
     if let Some(kf) = req.key_file_override {
         cfg.host_secret_key_hex.clear();
         cfg.host_secret_key_file = Some(kf);
@@ -1114,19 +1124,21 @@ pub async fn publish_hostd_shares(
     if let Some(sf) = req.shares_file_override {
         cfg.shares_file = Some(sf);
     }
+    if let Some(stf) = req.streams_file_override {
+        cfg.streams_file = Some(stf);
+    }
 
-    // 3. Validate config, extract Genesis pin and host public key, then drop/scrub secret key immediately.
+    // 3. Validate config, extract Genesis pin and host secret key (`ZeroizeOnDrop`), then scrub
+    //    any inline hex copy on `cfg` immediately.
     cfg.validate()
         .with_context(|| format!("invalid hostd config {}", req.config_path.display()))?;
     let (cfg_genesis_hash, cfg_pk_owner) = cfg
         .pinned_genesis()
         .context("hostd config missing mandatory Genesis pin")?;
-    let cfg_host_pk = {
-        let cfg_host_sk = cfg
-            .load_host_secret_key()
-            .context("failed to load host secret key from hostd config")?;
-        cfg_host_sk.public_key()
-    };
+    let cfg_host_sk = cfg
+        .load_host_secret_key()
+        .context("failed to load host secret key from hostd config")?;
+    let cfg_host_pk = cfg_host_sk.public_key();
     cfg.scrub_secret_key();
 
     // 4. Reload ClientStore and resolve pen strictly against `cfg.group_id`.
@@ -1178,9 +1190,10 @@ pub async fn publish_hostd_shares(
             initial_rec.genesis_pk_owner.to_hex()
         );
     }
-    if cfg_host_pk != initial_rec.device_pubkey {
+    let is_delegated_sidecar_key = has_key_file_override && cfg_host_pk != initial_rec.device_pubkey;
+    if !is_delegated_sidecar_key && cfg_host_pk != initial_rec.device_pubkey {
         bail!(
-            "hostd config host public key {} does not match local pen '{}' device_pubkey {}",
+            "hostd config host public key {} does not match local pen '{}' device_pubkey {} (pass --key-file <hostd.key> to publish shares for a separate active host from this workstation)",
             cfg_host_pk.to_hex(),
             initial_rec.pen_slug,
             initial_rec.device_pubkey.to_hex()
@@ -1189,21 +1202,83 @@ pub async fn publish_hostd_shares(
     crate::dev_guard::reject_prod_domain_in_dev_client("pen_apex", &cfg.pen_apex)?;
 
     // 6. Verify active host context and Layer-0 authority state.
-    let (rec, sk_host, state, client_opt) = load_verified_host_context(
-        store,
-        keychain,
-        &initial_rec.group_id.to_hex(),
-        req.offline,
-        req.allow_insecure_http,
-    )
-    .await?;
-    if sk_host.public_key() != cfg_host_pk {
-        bail!(
-            "derived local host signing key {} does not match hostd config host public key {}",
-            sk_host.public_key().to_hex(),
-            cfg_host_pk.to_hex()
-        );
-    }
+    let (rec, sk_host, state, client_opt) = if is_delegated_sidecar_key {
+        if initial_rec.is_quarantined() {
+            bail!(
+                "pen '{}' is Quarantined; recover ownership first",
+                initial_rec.pen_slug
+            );
+        }
+        let master_seed = load_or_init_master_seed(keychain)?;
+        let sk_local = derive_pen_transport_key(&master_seed, &initial_rec.group_id);
+        if sk_local.public_key() != initial_rec.device_pubkey {
+            bail!(
+                "derived local device_pubkey {} does not match pinned pen record {}",
+                sk_local.public_key().to_hex(),
+                initial_rec.device_pubkey.to_hex()
+            );
+        }
+        let (st, client_opt) = if req.offline {
+            let st = store
+                .load_pen_authority_log(&initial_rec.group_id)?
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "no verified local authority log found for pen '{}' in --offline mode",
+                        initial_rec.pen_slug
+                    )
+                })?;
+            (st, None)
+        } else {
+            let client = RegistryClient::for_state_dir(
+                store.root_dir(),
+                initial_rec.registry_url.clone(),
+                req.allow_insecure_http,
+            )?;
+            let (st, _) = sync_authority_state_from_registry(
+                store,
+                &client,
+                &sk_local,
+                &initial_rec.group_id,
+            )
+            .await?;
+            (st, Some(client))
+        };
+        if st.is_frozen() {
+            bail!(
+                "pen '{}' is frozen pending RotateOwner",
+                initial_rec.pen_slug
+            );
+        }
+        if !st.is_host_active(&cfg_host_pk) {
+            bail!(
+                "host public key {} from --key-file is not an active server (`is_host=true`) in pen '{}'",
+                cfg_host_pk.to_hex(),
+                initial_rec.pen_slug
+            );
+        }
+        let refreshed_rec = store
+            .get_pen(&initial_rec.group_id)
+            .cloned()
+            .unwrap_or(initial_rec);
+        (refreshed_rec, cfg_host_sk, st, client_opt)
+    } else {
+        let (rec, sk_host, state, client_opt) = load_verified_host_context(
+            store,
+            keychain,
+            &initial_rec.group_id.to_hex(),
+            req.offline,
+            req.allow_insecure_http,
+        )
+        .await?;
+        if sk_host.public_key() != cfg_host_pk {
+            bail!(
+                "derived local host signing key {} does not match hostd config host public key {}",
+                sk_host.public_key().to_hex(),
+                cfg_host_pk.to_hex()
+            );
+        }
+        (rec, sk_host, state, client_opt)
+    };
     if state.is_pending_delete() {
         bail!(
             "pen '{}' is pending deletion; cancel deletion before publishing host shares",
@@ -1228,7 +1303,8 @@ pub async fn publish_hostd_shares(
             store.root_dir().join("keys"),
         ]);
 
-    // 9. Resolve effective shares identically to `hogman-hostd serve`.
+    // 9. Resolve effective shares identically to `hogman-hostd serve`, plus optional `streams_file`
+    //    (using lexical-only UDS validation when `cfg.sealed_sidecar == true`).
     let effective_shares = cfg.resolve_effective_shares(&target_policy).with_context(|| {
         format!(
             "failed to resolve effective shares from {}",
@@ -1236,11 +1312,59 @@ pub async fn publish_hostd_shares(
         )
     })?;
 
-    // 10. Convert each resolved ShareConfig into HostShareEntry + secret-free summary.
+    let effective_streams: Option<LocalStreamsFile> = if let Some(ref streams_path) =
+        cfg.streams_file
+    {
+        match LocalStreamsFile::load_from_file_optional(streams_path).with_context(|| {
+            format!(
+                "failed to load local streams file {}",
+                streams_path.display()
+            )
+        })? {
+            Some(file) => {
+                if cfg.sealed_sidecar {
+                    file.validate_lexical_for_sidecar_publish().with_context(|| {
+                        format!(
+                            "failed lexical sealed-sidecar validation for streams file {}",
+                            streams_path.display()
+                        )
+                    })?;
+                } else {
+                    let mut prefixes = vec![
+                        store.root_dir().to_path_buf(),
+                        store.root_dir().join("keys"),
+                    ];
+                    if let Ok(canon) = std::fs::canonicalize(store.root_dir())
+                        && !prefixes.contains(&canon)
+                    {
+                        prefixes.push(canon);
+                    }
+                    let dg =
+                        hogman_hostd::ssrf::DialGuard::new().with_forbidden_unix_prefixes(prefixes);
+                    for addr in &cfg.bind_addrs {
+                        dg.add_forbidden_port(addr.port());
+                    }
+                    file.to_stream_service_specs(&dg, false).with_context(|| {
+                        format!(
+                            "failed validating streams file {}",
+                            streams_path.display()
+                        )
+                    })?;
+                }
+                Some(file)
+            }
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    // 10. Convert each resolved ShareConfig and LocalStreamSpec into HostShareEntry + secret-free summary.
     let (display_overrides, _port_overrides) = collect_existing_host_overrides(&rec);
     let mut seen_slugs = BTreeSet::new();
-    let mut entries = Vec::with_capacity(effective_shares.len());
-    let mut summaries = Vec::with_capacity(effective_shares.len());
+    let streams_len = effective_streams.as_ref().map_or(0, |f| f.streams.len());
+    let mut entries = Vec::with_capacity(effective_shares.len() + streams_len);
+    let mut summaries = Vec::with_capacity(effective_shares.len() + streams_len);
 
     for (share, _policy) in &effective_shares {
         let parsed = hogman_acme::ShareFqdn::parse(&share.fqdn, &cfg.pen_apex)
@@ -1307,15 +1431,51 @@ pub async fn publish_hostd_shares(
             default_port,
         });
     }
+
+    if let Some(ref streams_file) = effective_streams {
+        for spec in &streams_file.streams {
+            if !seen_slugs.insert(spec.service.clone()) {
+                bail!(
+                    "slug '{}' collides between shares and streams_file in {}",
+                    spec.service,
+                    req.config_path.display()
+                );
+            }
+            // Strictly publish discovery metadata only — NEVER target_tcp, target_unix,
+            // allowed_peers, log_requests, or rate limits.
+            let entry = HostShareEntry {
+                slug: spec.service.clone(),
+                kind: HostShareKind::Stream,
+                display_name: None,
+                game_proto: None,
+                default_port: None,
+                stream_http_identity: spec.http_identity,
+                stream_allow_relay: spec.allow_relay,
+            };
+            entry.validate()?;
+            entries.push(entry);
+            summaries.push(PublishedHostdShareSummary {
+                slug: spec.service.clone(),
+                fqdn: spec.service.clone(),
+                url: format!("hogman-stream://{}", spec.service),
+                kind: HostShareKind::Stream,
+                display_name: None,
+                game_proto: None,
+                default_port: None,
+            });
+        }
+    }
+
     entries.sort_by(|a, b| a.slug.cmp(&b.slug));
     summaries.sort_by(|a, b| a.slug.cmp(&b.slug));
 
     // 11. Idempotent CC-10 3-phase crash-safe upload (or single-lock offline commit).
-    //     NEVER writes hostd.json, hostd.key, shares.json, acme/, or hostd.pid, and NEVER
-    //     sends SIGHUP.
+    //     NEVER writes hostd.json, hostd.key, shares.json, streams.json, acme/, or hostd.pid,
+    //     and NEVER sends SIGHUP.
     let current_gmk_epoch = state.gmk_epoch();
     let group_id = rec.group_id;
-    let device_pubkey = rec.device_pubkey;
+    let target_host_pk = cfg_host_pk;
+    let local_device_pk = rec.device_pubkey;
 
     let (shares_seq, registry_synced, changed) = if let Some(client) = client_opt.as_ref() {
         // Fetch current host shares outside `.state.lock` to enforce idempotency and avoid
@@ -1324,11 +1484,11 @@ pub async fn publish_hostd_shares(
         let remote_same_epoch = if let Some(item) = remote_list
             .hosts
             .iter()
-            .filter(|h| h.host_pubkey == device_pubkey && h.gmk_epoch == current_gmk_epoch)
+            .filter(|h| h.host_pubkey == target_host_pk && h.gmk_epoch == current_gmk_epoch)
             .max_by_key(|h| h.shares_seq)
         {
             let payload =
-                verify_and_decrypt_host_shares(&gmk, &group_id, &device_pubkey, &item.signed)
+                verify_and_decrypt_host_shares(&gmk, &group_id, &target_host_pk, &item.signed)
                     .context(
                         "failed to verify and decrypt existing remote SignedHostShares for this host",
                     )?;
@@ -1356,6 +1516,7 @@ pub async fn publish_hostd_shares(
             }
             let expected_gmk_epoch = current_rec.gmk_epoch;
             let expected_local_seq = current_rec.local_host_shares_seq;
+            let expected_host_pin = current_rec.host_shares_pins.get(&target_host_pk).copied();
 
             let mut preview_rec = current_rec.clone();
             if preview_rec.gmk_epoch != current_gmk_epoch {
@@ -1364,10 +1525,14 @@ pub async fn publish_hostd_shares(
             let prev_local_seq = {
                 let pinned_seq = preview_rec
                     .host_shares_pins
-                    .get(&device_pubkey)
+                    .get(&target_host_pk)
                     .filter(|(ep, _)| *ep == current_gmk_epoch)
                     .map_or(0, |(_, s)| *s);
-                preview_rec.local_host_shares_seq.max(pinned_seq)
+                if is_delegated_sidecar_key {
+                    pinned_seq
+                } else {
+                    preview_rec.local_host_shares_seq.max(pinned_seq)
+                }
             };
 
             if let Some((remote_seq, ref remote_payload)) = remote_same_epoch
@@ -1378,6 +1543,7 @@ pub async fn publish_hostd_shares(
                 return Ok(OnlineHostdPublishPlan::Unchanged {
                     expected_gmk_epoch,
                     expected_local_seq,
+                    expected_host_pin,
                     existing_seq: remote_seq,
                 });
             }
@@ -1390,7 +1556,7 @@ pub async fn publish_hostd_shares(
 
             let payload = HostSharesPayload {
                 group_id,
-                host_pubkey: device_pubkey,
+                host_pubkey: target_host_pk,
                 gmk_epoch: current_gmk_epoch,
                 shares_seq: next_seq,
                 shares: entries.clone(),
@@ -1401,28 +1567,44 @@ pub async fn publish_hostd_shares(
             Ok(OnlineHostdPublishPlan::Upload {
                 expected_gmk_epoch,
                 expected_local_seq,
+                expected_host_pin,
                 next_seq,
                 signed,
             })
         })?;
 
-        let (expected_gmk_epoch, expected_local_seq, committed_seq, changed) = match plan {
-            OnlineHostdPublishPlan::Unchanged {
-                expected_gmk_epoch,
-                expected_local_seq,
-                existing_seq,
-            } => (expected_gmk_epoch, expected_local_seq, existing_seq, false),
-            OnlineHostdPublishPlan::Upload {
-                expected_gmk_epoch,
-                expected_local_seq,
-                next_seq,
-                signed,
-            } => {
-                // Phase 2 (strictly outside `.state.lock`): upload SignedHostShares to registry.
-                client.put_host_shares(&sk_host, &group_id, &signed).await?;
-                (expected_gmk_epoch, expected_local_seq, next_seq, true)
-            }
-        };
+        let (expected_gmk_epoch, expected_local_seq, expected_host_pin, committed_seq, changed) =
+            match plan {
+                OnlineHostdPublishPlan::Unchanged {
+                    expected_gmk_epoch,
+                    expected_local_seq,
+                    expected_host_pin,
+                    existing_seq,
+                } => (
+                    expected_gmk_epoch,
+                    expected_local_seq,
+                    expected_host_pin,
+                    existing_seq,
+                    false,
+                ),
+                OnlineHostdPublishPlan::Upload {
+                    expected_gmk_epoch,
+                    expected_local_seq,
+                    expected_host_pin,
+                    next_seq,
+                    signed,
+                } => {
+                    // Phase 2 (strictly outside `.state.lock`): upload SignedHostShares to registry.
+                    client.put_host_shares(&sk_host, &group_id, &signed).await?;
+                    (
+                        expected_gmk_epoch,
+                        expected_local_seq,
+                        expected_host_pin,
+                        next_seq,
+                        true,
+                    )
+                }
+            };
 
         // Phase 3 (under `.state.lock`): CAS-verified commit of local host-shares pins/cache
         // and reconciled share host pins without touching hostd files.
@@ -1445,11 +1627,19 @@ pub async fn publish_hostd_shares(
                         current_gmk_epoch, updated_rec.gmk_epoch
                     )));
                 }
-                let seq_matches = (updated_rec.gmk_epoch == expected_gmk_epoch
-                    && updated_rec.local_host_shares_seq == expected_local_seq)
-                    || (expected_gmk_epoch < current_gmk_epoch
-                        && updated_rec.gmk_epoch == current_gmk_epoch
-                        && updated_rec.local_host_shares_seq == 0);
+                let seq_matches = if is_delegated_sidecar_key {
+                    let cur_pin = updated_rec.host_shares_pins.get(&target_host_pk).copied();
+                    (updated_rec.gmk_epoch == expected_gmk_epoch && cur_pin == expected_host_pin)
+                        || (expected_gmk_epoch < current_gmk_epoch
+                            && updated_rec.gmk_epoch == current_gmk_epoch
+                            && cur_pin.is_none())
+                } else {
+                    (updated_rec.gmk_epoch == expected_gmk_epoch
+                        && updated_rec.local_host_shares_seq == expected_local_seq)
+                        || (expected_gmk_epoch < current_gmk_epoch
+                            && updated_rec.gmk_epoch == current_gmk_epoch
+                            && updated_rec.local_host_shares_seq == 0)
+                };
                 if !seq_matches {
                     return Err(crate::CliError::Config(format!(
                         "concurrent host shares update detected while publishing to registry (expected epoch={expected_gmk_epoch} seq={expected_local_seq}, found epoch={} seq={}); retry the command",
@@ -1465,23 +1655,25 @@ pub async fn publish_hostd_shares(
                 {
                     updated_rec.record_verified_authority_head(&state);
                     updated_rec.owner_epoch = state.owner_epoch();
-                    updated_rec.is_host = state.is_host_active(&device_pubkey);
+                    updated_rec.is_host = state.is_host_active(&local_device_pk);
                 }
                 updated_rec.gmk_epoch = current_gmk_epoch;
                 Ok(())
             },
             |updated_rec, _root_dir| {
-                updated_rec.local_host_shares_seq =
-                    updated_rec.local_host_shares_seq.max(committed_seq);
-                let prev_pin = updated_rec.host_shares_pins.get(&device_pubkey).copied();
+                if !is_delegated_sidecar_key {
+                    updated_rec.local_host_shares_seq =
+                        updated_rec.local_host_shares_seq.max(committed_seq);
+                }
+                let prev_pin = updated_rec.host_shares_pins.get(&target_host_pk).copied();
                 let committed_entries = entries_opt.take().unwrap_or_default();
                 if prev_pin.is_none_or(|p| (current_gmk_epoch, committed_seq) >= p) {
                     updated_rec
                         .host_shares_pins
-                        .insert(device_pubkey, (current_gmk_epoch, committed_seq));
+                        .insert(target_host_pk, (current_gmk_epoch, committed_seq));
                     updated_rec
                         .cached_host_shares
-                        .insert(device_pubkey, committed_entries.clone());
+                        .insert(target_host_pk, committed_entries.clone());
                 }
                 updated_rec.reconcile_share_pins_with_state(&state);
                 for entry in &committed_entries {
@@ -1493,7 +1685,7 @@ pub async fn publish_hostd_shares(
                         updated_rec
                             .pinned_share_hosts
                             .entry(scope_key)
-                            .or_insert(device_pubkey);
+                            .or_insert(target_host_pk);
                     }
                 }
                 Ok(())
@@ -1532,7 +1724,7 @@ pub async fn publish_hostd_shares(
                     {
                         updated_rec.record_verified_authority_head(&state);
                         updated_rec.owner_epoch = state.owner_epoch();
-                        updated_rec.is_host = state.is_host_active(&device_pubkey);
+                        updated_rec.is_host = state.is_host_active(&local_device_pk);
                     }
                     updated_rec.gmk_epoch = current_gmk_epoch;
                     Ok(())
@@ -1540,14 +1732,16 @@ pub async fn publish_hostd_shares(
                 |updated_rec, _root_dir| {
                     let candidate_entries = entries_opt.take().unwrap_or_default();
                     if let Some(&(pin_epoch, existing_seq)) =
-                        updated_rec.host_shares_pins.get(&device_pubkey)
+                        updated_rec.host_shares_pins.get(&target_host_pk)
                         && pin_epoch == current_gmk_epoch
                         && existing_seq > 0
-                        && updated_rec.cached_host_shares.get(&device_pubkey)
+                        && updated_rec.cached_host_shares.get(&target_host_pk)
                             == Some(&candidate_entries)
                     {
-                        updated_rec.local_host_shares_seq =
-                            updated_rec.local_host_shares_seq.max(existing_seq);
+                        if !is_delegated_sidecar_key {
+                            updated_rec.local_host_shares_seq =
+                                updated_rec.local_host_shares_seq.max(existing_seq);
+                        }
                         updated_rec.reconcile_share_pins_with_state(&state);
                         for entry in &candidate_entries {
                             if entry.kind == HostShareKind::Stream {
@@ -1558,7 +1752,7 @@ pub async fn publish_hostd_shares(
                                 updated_rec
                                     .pinned_share_hosts
                                     .entry(scope_key)
-                                    .or_insert(device_pubkey);
+                                    .or_insert(target_host_pk);
                             }
                         }
                         return Ok((existing_seq, false));
@@ -1567,10 +1761,14 @@ pub async fn publish_hostd_shares(
                     let prev_seq = {
                         let pinned_seq = updated_rec
                             .host_shares_pins
-                            .get(&device_pubkey)
+                            .get(&target_host_pk)
                             .filter(|(ep, _)| *ep == current_gmk_epoch)
                             .map_or(0, |(_, s)| *s);
-                        updated_rec.local_host_shares_seq.max(pinned_seq)
+                        if is_delegated_sidecar_key {
+                            pinned_seq
+                        } else {
+                            updated_rec.local_host_shares_seq.max(pinned_seq)
+                        }
                     };
                     let next_seq = prev_seq
                         .checked_add(1)
@@ -1578,7 +1776,7 @@ pub async fn publish_hostd_shares(
 
                     let payload = HostSharesPayload {
                         group_id,
-                        host_pubkey: device_pubkey,
+                        host_pubkey: target_host_pk,
                         gmk_epoch: current_gmk_epoch,
                         shares_seq: next_seq,
                         shares: candidate_entries.clone(),
@@ -1586,16 +1784,18 @@ pub async fn publish_hostd_shares(
                     let _signed = encrypt_and_sign_host_shares(&gmk, &sk_host, &payload)
                         .map_err(|e| crate::CliError::Config(e.to_string()))?;
 
-                    updated_rec.local_host_shares_seq =
-                        updated_rec.local_host_shares_seq.max(next_seq);
-                    let prev_pin = updated_rec.host_shares_pins.get(&device_pubkey).copied();
+                    if !is_delegated_sidecar_key {
+                        updated_rec.local_host_shares_seq =
+                            updated_rec.local_host_shares_seq.max(next_seq);
+                    }
+                    let prev_pin = updated_rec.host_shares_pins.get(&target_host_pk).copied();
                     if prev_pin.is_none_or(|p| (current_gmk_epoch, next_seq) >= p) {
                         updated_rec
                             .host_shares_pins
-                            .insert(device_pubkey, (current_gmk_epoch, next_seq));
+                            .insert(target_host_pk, (current_gmk_epoch, next_seq));
                         updated_rec
                             .cached_host_shares
-                            .insert(device_pubkey, candidate_entries.clone());
+                            .insert(target_host_pk, candidate_entries.clone());
                     }
                     updated_rec.reconcile_share_pins_with_state(&state);
                     for entry in &candidate_entries {
@@ -1607,7 +1807,7 @@ pub async fn publish_hostd_shares(
                             updated_rec
                                 .pinned_share_hosts
                                 .entry(scope_key)
-                                .or_insert(device_pubkey);
+                                .or_insert(target_host_pk);
                         }
                     }
                     Ok((next_seq, true))
@@ -1620,7 +1820,7 @@ pub async fn publish_hostd_shares(
         group_id,
         pen_slug: rec.pen_slug,
         pen_apex: rec.pen_apex,
-        host_pubkey: device_pubkey,
+        host_pubkey: target_host_pk,
         config_path: req.config_path,
         shares: summaries,
         shares_seq,

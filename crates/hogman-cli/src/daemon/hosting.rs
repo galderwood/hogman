@@ -512,6 +512,7 @@ impl DaemonInner {
             shares: Vec::new(),
             config_path: None,
             shares_file: Some(shares_path),
+            streams_file: None,
             pid_file: None,
             cert_status_file: Some(cert_status_path),
             max_streams_per_peer: DEFAULT_MAX_STREAMS_PER_PEER,

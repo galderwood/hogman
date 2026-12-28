@@ -266,6 +266,11 @@ pub struct HostdConfig {
     /// If the file does not exist yet on startup, `hogman-hostd` starts cleanly with 0 file shares.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shares_file: Option<PathBuf>,
+    /// Optional path to a `0600`/`0400` `O_NOFOLLOW` JSON local streams file (`LocalStreamsFile`)
+    /// dynamically reconciled on startup and on `SIGHUP` without restarting `hogman-hostd`.
+    /// If the file does not exist yet on startup, `hogman-hostd` starts cleanly with 0 file streams.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub streams_file: Option<PathBuf>,
     /// Optional path to a `0600` `O_NOFOLLOW` PID file written while `hogman-hostd` is running
     /// and removed cleanly on shutdown so `hogman share` can safely locate and `SIGHUP` the
     /// local same-UID daemon without a control socket. Defaults to `<shares_file_dir>/hostd.pid`
@@ -332,6 +337,7 @@ impl fmt::Debug for HostdConfig {
             .field("upstream_policy", &self.upstream_policy)
             .field("shares_count", &self.shares.len())
             .field("shares_file", &self.shares_file)
+            .field("streams_file", &self.streams_file)
             .field("pid_file", &self.pid_file)
             .field("cert_status_file", &self.cert_status_file)
             .field("max_streams_per_peer", &self.max_streams_per_peer)
@@ -575,6 +581,7 @@ impl HostdConfig {
             push_dir(&mut roots, acme_dir.clone());
         }
         push_parent(&mut roots, self.shares_file.as_ref());
+        push_parent(&mut roots, self.streams_file.as_ref());
         let eff_cert_status = self.effective_cert_status_file();
         push_parent(&mut roots, self.cert_status_file.as_ref());
         push_parent(&mut roots, eff_cert_status.as_ref());
@@ -767,6 +774,13 @@ impl HostdConfig {
                 "shares_file must not be empty when configured".to_owned(),
             ));
         }
+        if let Some(ref streams_path) = self.streams_file
+            && streams_path.as_os_str().is_empty()
+        {
+            return Err(HostdError::Config(
+                "streams_file must not be empty when configured".to_owned(),
+            ));
+        }
         if let Some(ref pid_path) = self.pid_file
             && pid_path.as_os_str().is_empty()
         {
@@ -921,6 +935,7 @@ mod wave4_tests {
             shares: vec![],
             config_path: None,
             shares_file: None,
+            streams_file: None,
             pid_file: None,
             cert_status_file: None,
             max_streams_per_peer: DEFAULT_MAX_STREAMS_PER_PEER,

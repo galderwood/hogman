@@ -44,6 +44,21 @@ use super::types::{
 /// Magic prefix identifying an `HGO1` password-sealed owner vault bundle (Phase 1).
 pub const HGO1_VAULT_MAGIC: &[u8; 4] = b"HGO1";
 
+/// Magic prefix identifying a Windows DPAPI-protected hot key envelope (`I-137` Phase 2A).
+pub const HGDP1_HOT_KEY_MAGIC: &[u8; 5] = b"HGDP1";
+
+/// Canonical backend label for [`HotKeychain`] surfaced in `hogman status` and `hogman doctor`.
+pub const fn hot_key_backend_name() -> &'static str {
+    #[cfg(windows)]
+    {
+        "windows-dpapi"
+    }
+    #[cfg(not(windows))]
+    {
+        "local-file"
+    }
+}
+
 /// Custody mode of a pen's active local owner signing key material.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum OwnerCustodyKind {
@@ -371,6 +386,12 @@ impl HotKeychain {
             inner: LocalFileKeychain::open_readonly(state_dir.join("keys")),
         }
     }
+
+    /// Returns the active storage backend identifier (`"windows-dpapi"` on Windows,
+    /// `"local-file"` elsewhere).
+    pub const fn backend_name(&self) -> &'static str {
+        hot_key_backend_name()
+    }
 }
 
 impl HotKeychainStore for HotKeychain {
@@ -380,12 +401,84 @@ impl HotKeychainStore for HotKeychain {
         policy: KeySyncPolicy,
         secret: &[u8],
     ) -> Result<()> {
-        self.inner
-            .store_secret(&slot.to_keychain_slot(), policy, secret)
+        #[cfg(not(windows))]
+        {
+            self.inner
+                .store_secret(&slot.to_keychain_slot(), policy, secret)
+        }
+        #[cfg(windows)]
+        {
+            if policy != KeySyncPolicy::ThisDeviceOnlyNonSynchronizable {
+                return Err(CliError::Config(
+                    "refusing syncable keychain policy".to_owned(),
+                ));
+            }
+            let slot_id = slot.slot_id();
+            let entropy = hogman_win_proc::build_dpapi_entropy(
+                super::hgo1::current_hgo1_env_tag(),
+                &slot_id,
+            )
+            .map_err(|err| {
+                CliError::Config(format!(
+                    "failed building Windows DPAPI entropy for hot key slot '{slot_id}': {err}"
+                ))
+            })?;
+            let ct = hogman_win_proc::dpapi_protect(secret, &entropy).map_err(|err| {
+                CliError::Config(format!(
+                    "failed protecting hot key slot '{slot_id}' with Windows DPAPI: {err}"
+                ))
+            })?;
+            let total_len = HGDP1_HOT_KEY_MAGIC.len().saturating_add(ct.len());
+            if total_len > MAX_KEYCHAIN_SECRET_FILE_BYTES {
+                return Err(CliError::Config(format!(
+                    "Windows DPAPI envelope for hot key slot '{slot_id}' ({total_len} bytes) exceeds {MAX_KEYCHAIN_SECRET_FILE_BYTES}-byte limit"
+                )));
+            }
+            let mut framed = Vec::with_capacity(total_len);
+            framed.extend_from_slice(HGDP1_HOT_KEY_MAGIC);
+            framed.extend_from_slice(&ct);
+            self.inner
+                .store_secret(&slot.to_keychain_slot(), policy, &framed)
+        }
     }
 
     fn load_hot_secret(&self, slot: &HotKeySlot) -> Result<Option<Zeroizing<Vec<u8>>>> {
-        self.inner.load_secret(&slot.to_keychain_slot())
+        #[cfg(not(windows))]
+        {
+            self.inner.load_secret(&slot.to_keychain_slot())
+        }
+        #[cfg(windows)]
+        {
+            let Some(raw) = self.inner.load_secret(&slot.to_keychain_slot())? else {
+                return Ok(None);
+            };
+            let slot_id = slot.slot_id();
+            let Some(ct) = raw.strip_prefix(HGDP1_HOT_KEY_MAGIC) else {
+                return Err(CliError::Config(format!(
+                    "refusing hot key slot '{slot_id}' missing required Windows DPAPI HGDP1 header (unencrypted or corrupt hot key files are rejected fail-closed)"
+                )));
+            };
+            if ct.is_empty() {
+                return Err(CliError::Config(format!(
+                    "corrupt Windows DPAPI hot key slot '{slot_id}': empty ciphertext payload"
+                )));
+            }
+            let entropy = hogman_win_proc::build_dpapi_entropy(
+                super::hgo1::current_hgo1_env_tag(),
+                &slot_id,
+            )
+            .map_err(|err| {
+                CliError::Config(format!(
+                    "failed building Windows DPAPI entropy for hot key slot '{slot_id}': {err}"
+                ))
+            })?;
+            let plaintext = hogman_win_proc::dpapi_unprotect(ct, &entropy).map_err(|err| {
+                CliError::Config(format!(
+                    "failed decrypting hot key slot '{slot_id}' with Windows DPAPI: {err}"
+                ))
+            })?;
+            Ok(Some(plaintext))
+        }
     }
 
     fn delete_hot_secret(&self, slot: &HotKeySlot) -> Result<()> {

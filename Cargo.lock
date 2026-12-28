@@ -1681,6 +1681,7 @@ name = "hogman-win-proc"
 version = "0.2.12"
 dependencies = [
  "windows-sys 0.61.2",
+ "zeroize",
 ]
 
 [[package]]

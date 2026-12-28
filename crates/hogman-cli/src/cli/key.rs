@@ -240,6 +240,9 @@ fn run_key_lock(ctx: &CliContext, pen: Option<String>, all: bool) -> anyhow::Res
             "Note: This local owner password protects your owner key on this device. Your 24-word recovery phrase still recovers pen ownership if you ever forget this password."
         );
         println!(
+            "Warning: `hogman key lock` seals your existing owner key in place — any backups, filesystem snapshots, or disk copies taken before locking may still contain the old plaintext owner key. Full rotation to a new owner key requires `hogman recover --lock --pen <pen>`."
+        );
+        println!(
             "Note: On copy-on-write filesystems (APFS/Btrfs/ZFS) and SSDs, previously written plaintext blocks may persist in snapshots/wear-leveling; for future high-sensitivity pens, use `hogman init --lock`."
         );
     }

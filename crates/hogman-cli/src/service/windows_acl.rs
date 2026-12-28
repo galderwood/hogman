@@ -398,12 +398,13 @@ pub(crate) fn windows_owner_only_icacls_hint(path_display: &str, current_user_si
     )
 }
 
-/// Verifies a Windows SDDL string for owner-only confidentiality/integrity matching OpenSSH
+/// Verifies a Windows SDDL string for private confidentiality/integrity matching OpenSSH
 /// for Windows' key permission check (`#4651` #1, `N6`):
-/// - Owner (`O:`) MUST be `current_user_sid`, `SY` (`S-1-5-18`, LocalSystem), or `BA`
-///   (`S-1-5-32-544`, BUILTIN\Administrators, e.g. elevated admin sessions).
+/// - Owner (`O:`) MUST be `current_user_sid`, `NT AUTHORITY\SYSTEM` (`SY` / `S-1-5-18`), or
+///   `BUILTIN\Administrators` (`BA` / `S-1-5-32-544`, e.g. elevated admin sessions).
 /// - DACL (`D:`) MUST be present, MUST NOT contain `NO_DACL`, and MUST contain at least one ACE.
-/// - Every Allow ACE (`A`, `OA`, `XA`, `ZA`) MUST have trustee in `{current_user_sid, SY, BA}`
+/// - Every Allow ACE (`A`, `OA`, `XA`, `ZA`) MUST have trustee strictly in
+///   `{current_user_sid, NT AUTHORITY\SYSTEM (S-1-5-18), BUILTIN\Administrators (S-1-5-32-544)}`
 ///   (or `OW`/`S-1-3-4` Owner Rights, or inherit-only `CO`/`S-1-3-0` with `IO`).
 ///   ANY other Allow ACE (`WD` Everyone, `AU` Authenticated Users, `BU` Users, `TI`, or any
 ///   foreign SID — whether read, write, or full control) fails closed with an `icacls` hint!
@@ -473,10 +474,11 @@ pub fn verify_windows_owner_only_sddl(sddl: &str, current_user_sid: &str) -> any
     Ok(())
 }
 
-/// On Windows, applies a protected owner-only DACL on `path` granting FullControl strictly to
-/// current user, `SYSTEM` (`SY`), and `BUILTIN\Administrators` (`BA`) (with `(OI)(CI)`
-/// inheritance flags on directories) via handle-based Win32 Security APIs in `hogman-win-proc`,
-/// preserving `#![forbid(unsafe_code)]` in `hogman-cli` (`#4651` #1, `N6`, `PERF-WIN-001`).
+/// On Windows, applies a protected private DACL on `path` granting Full Control strictly to
+/// `{current user SID, NT AUTHORITY\SYSTEM (S-1-5-18), BUILTIN\Administrators (S-1-5-32-544)}`
+/// (with `(OI)(CI)` inheritance flags on directories and none on files) via handle-based Win32
+/// Security APIs in `hogman-win-proc`, preserving `#![forbid(unsafe_code)]` in `hogman-cli`
+/// (`#4651` #1, `N6`, `PERF-WIN-001`).
 #[cfg(windows)]
 pub(crate) fn apply_windows_owner_only_dacl(path: &Path) -> anyhow::Result<()> {
     use anyhow::Context;

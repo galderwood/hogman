@@ -35,7 +35,7 @@ use crate::ops::{
 use crate::registry_client::RegistryClient;
 use crate::state::{
     AutoRenewGrantRecord, AutoRenewScope, ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore,
-    LocalFileKeychain, PenClientRecord, canonical_share_scope_key,
+    open_device_keychains, PenClientRecord, canonical_share_scope_key,
 };
 
 use super::autorenew::{
@@ -72,7 +72,7 @@ impl DaemonFixture {
         let reg_url = registry.public_url().clone();
 
         let mut store = ClientStore::open(owner_dir.clone()).unwrap();
-        let keychain = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
+        let keychain = open_device_keychains(&owner_dir).unwrap();
         let owner_sk = Ed25519SecretKey::generate().unwrap();
         let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
             &owner_sk.public_key(),
@@ -213,7 +213,7 @@ impl DaemonFixture {
         let dev_dir = self.root.join(name);
         std::fs::create_dir_all(&dev_dir).unwrap();
         let mut owner_store = ClientStore::open(self.owner_dir.clone()).unwrap();
-        let owner_kc = LocalFileKeychain::open(self.owner_dir.join("keys")).unwrap();
+        let owner_kc = open_device_keychains(&self.owner_dir).unwrap();
         let owner_rec = owner_store.get_pen(&self.group_id).unwrap().clone();
         let mut state = owner_store
             .load_pen_authority_log(&self.group_id)
@@ -221,7 +221,7 @@ impl DaemonFixture {
             .unwrap();
         let gmk = load_verified_pen_gmk(&owner_kc, &state).unwrap();
 
-        let dev_kc = LocalFileKeychain::open(dev_dir.join("keys")).unwrap();
+        let dev_kc = open_device_keychains(&dev_dir).unwrap();
         let seed = load_or_init_master_seed(&dev_kc).unwrap();
         let dev_sk = derive_pen_transport_key(&seed, &self.group_id);
         let dev_kem = HybridKemKeyPair::generate().unwrap();
@@ -419,7 +419,7 @@ async fn anti_hijack_host_b_with_valid_cert_never_hijacks_host_a_share_even_afte
     let host_b_pk = host_b_sk.public_key();
 
     let mut owner_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-    let owner_kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
+    let owner_kc = open_device_keychains(&fx.owner_dir).unwrap();
     let gmk = ops::load_pen_gmk(&owner_kc, fx.group_id).unwrap().unwrap();
     let client = RegistryClient::new(fx.reg_url.clone(), true).unwrap();
 
@@ -604,7 +604,7 @@ async fn autorenew_renews_due_grants_and_refuses_revoked_or_unauthorized() {
     // 3. Revoke the renewed grant, then re-inject stale record locally -> auto-renew MUST refuse & prune!
     {
         let mut s = ClientStore::open(fx.owner_dir.clone()).unwrap();
-        let kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
+        let kc = open_device_keychains(&fx.owner_dir).unwrap();
         revoke_cert_grant(
             &mut s,
             &kc,
@@ -638,7 +638,7 @@ async fn autorenew_renews_due_grants_and_refuses_revoked_or_unauthorized() {
     // 4. Non-owner device (without sk_owner) MUST prune & refuse tampered auto-renew entry!
     {
         let mut member_store = ClientStore::open(member_dir.clone()).unwrap();
-        let member_kc = LocalFileKeychain::open(member_dir.join("keys")).unwrap();
+        let member_kc = open_device_keychains(&member_dir).unwrap();
         sync_pen_once(&mut member_store, &member_kc, "myfarm", None, false, true)
             .await
             .unwrap();
@@ -671,7 +671,7 @@ async fn expiring_cert_grants_and_snapshot_warn_within_14_days() {
     let (_srv_dir, srv_sk, _) = fx.enroll("srv-snap", "srv1", "nas-snap", true).await;
     let srv_pk = srv_sk.public_key();
     let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-    let kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
+    let kc = open_device_keychains(&fx.owner_dir).unwrap();
 
     // Verify collect_expiring_cert_grants warns when only <= 14d remains.
     let rec = store.get_pen(&fx.group_id).unwrap().clone();
@@ -716,7 +716,7 @@ async fn unpinned_share_requires_active_cert_grant_and_blocks_unauthorized_squat
     let host_b_pk = host_b_sk.public_key();
 
     let mut owner_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-    let owner_kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
+    let owner_kc = open_device_keychains(&fx.owner_dir).unwrap();
     let gmk = ops::load_pen_gmk(&owner_kc, fx.group_id).unwrap().unwrap();
     let client = RegistryClient::new(fx.reg_url.clone(), true).unwrap();
 
@@ -896,7 +896,7 @@ async fn autorenew_post_commit_handles_concurrent_sync_without_duplicate_grant()
     // 1. Prepare a due renewal candidate under lock (exactly as run_autorenew_pass_for_pen does).
     let prep = {
         let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-        let kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
+        let kc = open_device_keychains(&fx.owner_dir).unwrap();
         let rec = store.get_pen(&fx.group_id).unwrap().clone();
         let st = store.load_pen_authority_log(&fx.group_id).unwrap().unwrap();
         let cand = rec.auto_renew_grants[0].clone();
@@ -928,7 +928,7 @@ async fn autorenew_post_commit_handles_concurrent_sync_without_duplicate_grant()
     //    BEFORE post-commit runs!
     {
         let mut sync_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-        let kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
+        let kc = open_device_keychains(&fx.owner_dir).unwrap();
         sync_pen_once(&mut sync_store, &kc, "myfarm", None, false, true)
             .await
             .unwrap();
@@ -1008,7 +1008,7 @@ async fn issue_grant_short_ttl_is_opt_in_and_autorenew_preserves_ttl_without_wid
     // Clear the automatic 90d auto-renew so we test explicit `issue_cert_grant` in isolation.
     {
         let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-        let kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
+        let kc = open_device_keychains(&fx.owner_dir).unwrap();
         let _ = revoke_cert_grant(
             &mut store,
             &kc,
@@ -1037,7 +1037,7 @@ async fn issue_grant_short_ttl_is_opt_in_and_autorenew_preserves_ttl_without_wid
     //    records ZERO `auto_renew_grants` and NEVER gets renewed or widened to 90 days!
     let g_default = {
         let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-        let kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
+        let kc = open_device_keychains(&fx.owner_dir).unwrap();
         let out = issue_cert_grant(
             &mut store,
             &kc,
@@ -1079,7 +1079,7 @@ async fn issue_grant_short_ttl_is_opt_in_and_autorenew_preserves_ttl_without_wid
     //    once `<= 1/3` TTL remains (~2 days left)!
     let g_optin = {
         let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-        let kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
+        let kc = open_device_keychains(&fx.owner_dir).unwrap();
         let out = issue_cert_grant(
             &mut store,
             &kc,

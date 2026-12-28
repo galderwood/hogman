@@ -2606,7 +2606,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
-    use crate::state::{InMemoryKeychain, LocalFileKeychain};
+    use crate::state::{InMemoryKeychain, open_device_keychains};
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -2631,7 +2631,7 @@ mod tests {
     fn door_secret_save_load_delete_and_startup_sweep() {
         let dir = temp_store_dir("door-sweep");
         let store = ClientStore::open(dir.clone()).unwrap();
-        let kc = LocalFileKeychain::open(dir.join("keys")).unwrap();
+        let kc = open_device_keychains(&dir).unwrap();
         let gid = GroupId::generate().unwrap();
 
         let expired = StoredDoorSecret {
@@ -3373,7 +3373,7 @@ mod tests {
     fn cc10_save_door_secret_rejects_removed_pen_under_state_lock() {
         let dir = temp_store_dir("cc10-door-lock");
         let mut store = ClientStore::open(dir.clone()).unwrap();
-        let kc = LocalFileKeychain::open(dir.join("keys")).unwrap();
+        let kc = open_device_keychains(&dir).unwrap();
         let sk_owner = hogman_dag::Ed25519SecretKey::generate().unwrap();
         let sk_dev = hogman_dag::Ed25519SecretKey::generate().unwrap();
         let sk_rec = hogman_dag::Ed25519SecretKey::generate().unwrap();

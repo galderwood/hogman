@@ -1592,7 +1592,7 @@ mod tests {
     };
 
     use super::*;
-    use crate::state::LocalFileKeychain;
+    use crate::state::open_device_keychains;
 
     struct ScriptedIo {
         prompts: String,
@@ -1795,7 +1795,7 @@ mod tests {
 
         let owner_dir = LocalTestDir::new("owner");
         let mut store = ClientStore::open(owner_dir.path().to_path_buf()).unwrap();
-        let kc = LocalFileKeychain::open(owner_dir.path().join("keys")).unwrap();
+        let kc = open_device_keychains(owner_dir.path()).unwrap();
 
         let sk_owner = Ed25519SecretKey::generate().unwrap();
         let (group_id, rb) = GeneratedRecoveryBundle::generate_for_genesis(
@@ -1950,7 +1950,7 @@ mod tests {
 
         let j1_dir = LocalTestDir::new("j1");
         let mut j1_store = ClientStore::open(j1_dir.path().to_path_buf()).unwrap();
-        let j1_kc = LocalFileKeychain::open(j1_dir.path().join("keys")).unwrap();
+        let j1_kc = open_device_keychains(j1_dir.path()).unwrap();
         let k1 = submit_pobox_knock(
             &mut j1_store,
             &j1_kc,
@@ -1966,7 +1966,7 @@ mod tests {
 
         let j2_dir = LocalTestDir::new("j2");
         let mut j2_store = ClientStore::open(j2_dir.path().to_path_buf()).unwrap();
-        let j2_kc = LocalFileKeychain::open(j2_dir.path().join("keys")).unwrap();
+        let j2_kc = open_device_keychains(j2_dir.path()).unwrap();
         let _k2 = submit_pobox_knock(
             &mut j2_store,
             &j2_kc,
@@ -2002,7 +2002,7 @@ mod tests {
         );
         assert!(app_io1.output.contains("Approved 'bob'"));
         assert!(app_io1.prompts.contains("Skipped join request"));
-        let kc = LocalFileKeychain::open(fx.owner_dir.path().join("keys")).unwrap();
+        let kc = open_device_keychains(fx.owner_dir.path()).unwrap();
         assert!(load_door_secret(&kc, &opened.door_id).unwrap().is_some());
         assert_eq!(
             fx.mock
@@ -2019,7 +2019,7 @@ mod tests {
         // Submit 3rd drop (carol) into the freed slot (2/2 pending).
         let j3_dir = LocalTestDir::new("j3");
         let mut j3_store = ClientStore::open(j3_dir.path().to_path_buf()).unwrap();
-        let j3_kc = LocalFileKeychain::open(j3_dir.path().join("keys")).unwrap();
+        let j3_kc = open_device_keychains(j3_dir.path()).unwrap();
         let k3 = submit_pobox_knock(
             &mut j3_store,
             &j3_kc,
@@ -2064,7 +2064,7 @@ mod tests {
         // Submit 4th drop (dave) proving > max_drops (2) can stream through the same door!
         let j4_dir = LocalTestDir::new("j4");
         let mut j4_store = ClientStore::open(j4_dir.path().to_path_buf()).unwrap();
-        let j4_kc = LocalFileKeychain::open(j4_dir.path().join("keys")).unwrap();
+        let j4_kc = open_device_keychains(j4_dir.path()).unwrap();
         let _k4 = submit_pobox_knock(
             &mut j4_store,
             &j4_kc,
@@ -2162,7 +2162,7 @@ mod tests {
 
         let j_dir = LocalTestDir::new("single-use-j");
         let mut j_store = ClientStore::open(j_dir.path().to_path_buf()).unwrap();
-        let j_kc = LocalFileKeychain::open(j_dir.path().join("keys")).unwrap();
+        let j_kc = open_device_keychains(j_dir.path()).unwrap();
         let _k = submit_pobox_knock(
             &mut j_store,
             &j_kc,
@@ -2191,7 +2191,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(count, 1);
-        let kc = LocalFileKeychain::open(fx.owner_dir.path().join("keys")).unwrap();
+        let kc = open_device_keychains(fx.owner_dir.path()).unwrap();
         assert!(load_door_secret(&kc, &opened.door_id).unwrap().is_none());
         let st = fx.mock.lock().unwrap();
         assert_eq!(st.close_calls, vec![hex::encode(opened.door_id)]);
@@ -2225,7 +2225,7 @@ mod tests {
 
         let j_dir = LocalTestDir::new("owner-collision");
         let mut j_store = ClientStore::open(j_dir.path().to_path_buf()).unwrap();
-        let j_kc = LocalFileKeychain::open(j_dir.path().join("keys")).unwrap();
+        let j_kc = open_device_keychains(j_dir.path()).unwrap();
         let k = submit_pobox_knock(
             &mut j_store,
             &j_kc,
@@ -2295,7 +2295,7 @@ mod tests {
         .await
         .unwrap();
         let door_hex = hex::encode(opened.door_id);
-        let kc = LocalFileKeychain::open(fx.owner_dir.path().join("keys")).unwrap();
+        let kc = open_device_keychains(fx.owner_dir.path()).unwrap();
         assert!(load_door_secret(&kc, &opened.door_id).unwrap().is_some());
 
         let mut close_io = ScriptedIo::new(&[]);
@@ -2393,7 +2393,7 @@ mod tests {
         // handle already owned by another active device) so backfill fails closed.
         let j1_dir = LocalTestDir::new("bf-j1");
         let mut j1_store = ClientStore::open(j1_dir.path().to_path_buf()).unwrap();
-        let j1_kc = LocalFileKeychain::open(j1_dir.path().join("keys")).unwrap();
+        let j1_kc = open_device_keychains(j1_dir.path()).unwrap();
         let k1 = submit_pobox_knock(
             &mut j1_store,
             &j1_kc,
@@ -2410,7 +2410,7 @@ mod tests {
         // Add k1's device to Layer-0 without adding it to directory snapshot, and add a
         // separate active member claiming "alice" so backfill hits handle collision refusal.
         let mut owner_store = ClientStore::open(fx.owner_dir.path().to_path_buf()).unwrap();
-        let owner_kc = LocalFileKeychain::open(fx.owner_dir.path().join("keys")).unwrap();
+        let owner_kc = open_device_keychains(fx.owner_dir.path()).unwrap();
         let gid = owner_store.list_pens()[0].group_id;
         let gmk = crate::ops::load_pen_gmk(&owner_kc, gid).unwrap().unwrap();
         let mut state = owner_store.load_pen_authority_log(&gid).unwrap().unwrap();
@@ -2507,7 +2507,7 @@ mod tests {
         // Second joiner ("carol") knocks behind the broken drop.
         let j2_dir = LocalTestDir::new("bf-j2");
         let mut j2_store = ClientStore::open(j2_dir.path().to_path_buf()).unwrap();
-        let j2_kc = LocalFileKeychain::open(j2_dir.path().join("keys")).unwrap();
+        let j2_kc = open_device_keychains(j2_dir.path()).unwrap();
         let k2 = submit_pobox_knock(
             &mut j2_store,
             &j2_kc,
@@ -2559,7 +2559,7 @@ mod tests {
         // Owner's new laptop knocks under handle "owner" (wants_host=false).
         let j_dir = LocalTestDir::new("owner-crash-bf");
         let mut j_store = ClientStore::open(j_dir.path().to_path_buf()).unwrap();
-        let j_kc = LocalFileKeychain::open(j_dir.path().join("keys")).unwrap();
+        let j_kc = open_device_keychains(j_dir.path()).unwrap();
         let k = submit_pobox_knock(
             &mut j_store,
             &j_kc,
@@ -2575,7 +2575,7 @@ mod tests {
 
         // Simulate crash between AddDevice and PUT /directory.
         let mut owner_store = ClientStore::open(fx.owner_dir.path().to_path_buf()).unwrap();
-        let owner_kc = LocalFileKeychain::open(fx.owner_dir.path().join("keys")).unwrap();
+        let owner_kc = open_device_keychains(fx.owner_dir.path()).unwrap();
         let gid = owner_store.list_pens()[0].group_id;
         let gmk = crate::ops::load_pen_gmk(&owner_kc, gid).unwrap().unwrap();
         let mut state = owner_store.load_pen_authority_log(&gid).unwrap().unwrap();
@@ -2685,7 +2685,7 @@ mod tests {
         use std::sync::{Arc, Mutex};
 
         let mut store = ClientStore::open(state_dir.to_path_buf()).unwrap();
-        let kc = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
+        let kc = open_device_keychains(state_dir).unwrap();
         let sk_owner = Ed25519SecretKey::generate().unwrap();
         let (group_id, rb) = GeneratedRecoveryBundle::generate_for_genesis(
             &sk_owner.public_key(),
@@ -3019,9 +3019,9 @@ mod tests {
         // Provision an active non-owner member (`alice`) on the same pen.
         let member_dir = LocalTestDir::new("member-dev-add");
         let mut member_store = ClientStore::open(member_dir.path().to_path_buf()).unwrap();
-        let member_kc = LocalFileKeychain::open(member_dir.path().join("keys")).unwrap();
+        let member_kc = open_device_keychains(member_dir.path()).unwrap();
         let mut owner_store = ClientStore::open(fx.owner_dir.path().to_path_buf()).unwrap();
-        let owner_kc = LocalFileKeychain::open(fx.owner_dir.path().join("keys")).unwrap();
+        let owner_kc = open_device_keychains(fx.owner_dir.path()).unwrap();
         let owner_rec = owner_store.list_pens()[0].clone();
         let gid = owner_rec.group_id;
         let gmk = crate::ops::load_pen_gmk(&owner_kc, gid).unwrap().unwrap();
@@ -3241,7 +3241,7 @@ mod tests {
         // 5. Real device now knocks cleanly on the un-wedged 1/1 slot and forwards to owner!
         let phone_dir = LocalTestDir::new("alice-phone");
         let mut phone_store = ClientStore::open(phone_dir.path().to_path_buf()).unwrap();
-        let phone_kc = LocalFileKeychain::open(phone_dir.path().join("keys")).unwrap();
+        let phone_kc = open_device_keychains(phone_dir.path()).unwrap();
         let phone = submit_pobox_knock(
             &mut phone_store,
             &phone_kc,
@@ -3457,7 +3457,7 @@ mod tests {
         );
 
         // Verify the submitted drop actually carries device_name == "ci-worker-01".
-        let owner_kc = LocalFileKeychain::open(fx.owner_dir.path().join("keys")).unwrap();
+        let owner_kc = open_device_keychains(fx.owner_dir.path()).unwrap();
         let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
         let batch = fetch_and_verify_door_drops(&owner_kc, &client, &fx.sk_owner, &opened.door_id)
             .await
@@ -3505,7 +3505,7 @@ mod tests {
 
         let alice_dir = LocalTestDir::new("eof-alice");
         let mut alice_store = ClientStore::open(alice_dir.path().to_path_buf()).unwrap();
-        let alice_kc = LocalFileKeychain::open(alice_dir.path().join("keys")).unwrap();
+        let alice_kc = open_device_keychains(alice_dir.path()).unwrap();
         let _k1 = submit_pobox_knock(
             &mut alice_store,
             &alice_kc,
@@ -3556,7 +3556,7 @@ mod tests {
 
         // Sync alice's state so she can open an AddOwnDevice door.
         let mut alice_store = ClientStore::open(alice_dir.path().to_path_buf()).unwrap();
-        let alice_kc = LocalFileKeychain::open(alice_dir.path().join("keys")).unwrap();
+        let alice_kc = open_device_keychains(alice_dir.path()).unwrap();
         crate::ops::sync_pen_once(&mut alice_store, &alice_kc, "farm", None, false, true)
             .await
             .unwrap();
@@ -3575,7 +3575,7 @@ mod tests {
 
         let phone_dir = LocalTestDir::new("eof-alice-phone");
         let mut phone_store = ClientStore::open(phone_dir.path().to_path_buf()).unwrap();
-        let phone_kc = LocalFileKeychain::open(phone_dir.path().join("keys")).unwrap();
+        let phone_kc = open_device_keychains(phone_dir.path()).unwrap();
         let _phone_knock = submit_pobox_knock(
             &mut phone_store,
             &phone_kc,

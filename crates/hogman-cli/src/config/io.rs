@@ -128,7 +128,8 @@ fn verify_existing_state_dir_other(state_dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Applies an owner-only protected Windows DACL (current user + `SYSTEM` + `Administrators`)
+/// Applies a protected private Windows DACL granting Full Control strictly to
+/// `{current user SID, NT AUTHORITY\SYSTEM (S-1-5-18), BUILTIN\Administrators (S-1-5-32-544)}`
 /// on `path` without `unsafe` code (`#4651` #1, `N6`).
 #[cfg(windows)]
 fn apply_windows_owner_only_dacl(path: &Path) -> Result<()> {
@@ -202,7 +203,8 @@ pub fn load_config(state_dir: &Path, allow_insecure_http: bool) -> Result<Hogman
             }
             Err(err) => return Err(CliError::Io(err)),
         }
-        // Verify strict owner-only DACL on BOTH state_dir and config.json before reading.
+        // Verify protected Windows DACL ({current user SID, NT AUTHORITY\SYSTEM (S-1-5-18),
+        // BUILTIN\Administrators (S-1-5-32-544)}) on BOTH state_dir and config.json before reading.
         verify_windows_owner_only_path(state_dir, true)?;
         verify_windows_owner_only_path(&path, false)?;
     }
@@ -327,9 +329,10 @@ pub fn load_configured_proxy(state_dir: &Path, allow_insecure_http: bool) -> Res
 }
 
 /// Atomically persists `config` to `<state_dir>/config.json` (`0600` temp file + `sync_all()` +
-/// `rename()` + dir sync on Unix; owner-only DACL on Windows), serialized behind
-/// `<state_dir>/.state.lock`, refusing to silently `chmod` overly permissive existing directories
-/// or files and refusing symlinks (`#4651` #1–#3, `CC-10`).
+/// `rename()` + dir sync on Unix; protected Windows DACL granting Full Control strictly to
+/// `{current user SID, NT AUTHORITY\SYSTEM (S-1-5-18), BUILTIN\Administrators (S-1-5-32-544)}`),
+/// serialized behind `<state_dir>/.state.lock`, refusing to silently `chmod` overly permissive
+/// existing directories or files and refusing symlinks (`#4651` #1–#3, `CC-10`).
 pub fn save_config(
     state_dir: &Path,
     config: &HogmanConfig,
@@ -512,8 +515,9 @@ fn save_config_bytes_locked(
     let write_res: Result<()> = (|| {
         #[cfg(windows)]
         {
-            // Create empty temp file and enforce protected owner-only DACL BEFORE writing
-            // any config bytes so credentials never hit disk under inherited ACLs (`#4651` #1).
+            // Create empty temp file and enforce protected Windows DACL ({current user SID,
+            // NT AUTHORITY\SYSTEM (S-1-5-18), BUILTIN\Administrators (S-1-5-32-544)}) BEFORE
+            // writing any config bytes so credentials never hit disk under inherited ACLs (`#4651` #1).
             let created = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)

@@ -462,7 +462,7 @@ async fn concurrent_refresh_from_store_serializes_without_duplicate_proxies() {
     use hogman_dag::derive_pen_transport_key;
 
     use crate::ops::{load_or_init_master_seed, store_pen_gmk};
-    use crate::state::{ClientStore, LocalFileKeychain, PenClientRecord};
+    use crate::state::{ClientStore, open_device_keychains, PenClientRecord};
 
     hogman_net::ensure_crypto_provider();
     let mut rnd = [0u8; 6];
@@ -471,7 +471,7 @@ async fn concurrent_refresh_from_store_serializes_without_duplicate_proxies() {
     std::fs::create_dir_all(&state_dir).unwrap();
 
     let mut store = ClientStore::open(state_dir.clone()).unwrap();
-    let keychain = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
+    let keychain = open_device_keychains(&state_dir).unwrap();
     let master_seed = load_or_init_master_seed(&keychain).unwrap();
     let state = sample_genesis_state();
     let gid = state.group_id();
@@ -549,7 +549,8 @@ async fn snapshot_omits_shares_without_active_cert_grant_and_mismatched_key() {
     use crate::ops::{store_device_hybrid_kem, store_pen_gmk};
     use crate::registry_client::RegistryClient;
     use crate::state::{
-        ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore, LocalFileKeychain, PenClientRecord,
+        ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore, PenClientRecord,
+        open_device_keychains,
     };
 
     hogman_net::ensure_crypto_provider();
@@ -566,7 +567,7 @@ async fn snapshot_omits_shares_without_active_cert_grant_and_mismatched_key() {
     // Provision pen with Owner (host) + Member alice ("work-laptop", PERSONAL DEVICE).
     let state_dir = work_dir.join("owner-state");
     let mut store = ClientStore::open(state_dir.clone()).unwrap();
-    let keychain = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
+    let keychain = open_device_keychains(&state_dir).unwrap();
 
     let sk_owner = Ed25519SecretKey::generate().unwrap();
     let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
@@ -734,7 +735,7 @@ async fn snapshot_omits_shares_without_active_cert_grant_and_mismatched_key() {
     // Snapshot builder: shares without an active CertGrant are hidden fail-closed, and once
     // a RootPen CertGrant is issued, mismatched share_key in directory.shares is still skipped.
     let mut check_store = ClientStore::open(state_dir.clone()).unwrap();
-    let check_kc = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
+    let check_kc = open_device_keychains(&state_dir).unwrap();
     {
         let mut r = check_store.get_pen(&group_id).unwrap().clone();
         let mut d = r.directory.clone().unwrap();
@@ -819,7 +820,8 @@ async fn c5_lock_free_sync_never_holds_store_lock_and_revocation_verifier_enforc
 
     use crate::ops::{load_or_init_master_seed, store_device_hybrid_kem, store_pen_gmk};
     use crate::state::{
-        ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore, LocalFileKeychain, PenClientRecord,
+        ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore, PenClientRecord,
+        open_device_keychains,
     };
 
     let mut r = [0u8; 8];
@@ -864,7 +866,7 @@ async fn c5_lock_free_sync_never_holds_store_lock_and_revocation_verifier_enforc
 
     // Provision a valid active pen in ClientStore pointing at the slow mock registry.
     let mut store = ClientStore::open(state_dir.clone()).unwrap();
-    let keychain = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
+    let keychain = open_device_keychains(&state_dir).unwrap();
     let master_seed = load_or_init_master_seed(&keychain).unwrap();
     let sk_owner = Ed25519SecretKey::generate().unwrap();
     let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
@@ -1059,7 +1061,7 @@ async fn h1_pending_join_poller_activates_pen_without_self_abort_or_store_watche
     use crate::mock_registry::MockRegistry;
     use crate::ops::{load_or_init_master_seed, store_device_hybrid_kem};
     use crate::registry_client::RegistryClient;
-    use crate::state::{ClientStore, LocalFileKeychain, PenClientRecord};
+    use crate::state::{ClientStore, open_device_keychains, PenClientRecord};
 
     let mut r = [0u8; 8];
     aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut r).unwrap();
@@ -1076,7 +1078,7 @@ async fn h1_pending_join_poller_activates_pen_without_self_abort_or_store_watche
 
     // 2. Owner initializes pen on registry and creates a 1-key invite.
     let mut owner_store = ClientStore::open(owner_dir.clone()).unwrap();
-    let owner_kc = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
+    let owner_kc = open_device_keychains(&owner_dir).unwrap();
     let owner_master = load_or_init_master_seed(&owner_kc).unwrap();
     let sk_owner = Ed25519SecretKey::generate().unwrap();
     let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
@@ -1199,7 +1201,7 @@ async fn h1_pending_join_poller_activates_pen_without_self_abort_or_store_watche
 
     // 3. Bob persists pending head_seq == 0 record + KEM key (awaiting owner approval).
     let mut bob_store = ClientStore::open(bob_dir.clone()).unwrap();
-    let bob_kc = LocalFileKeychain::open(bob_dir.join("keys")).unwrap();
+    let bob_kc = open_device_keychains(&bob_dir).unwrap();
     let bob_master = load_or_init_master_seed(&bob_kc).unwrap();
     let bob_sk = hogman_dag::derive_pen_transport_key(&bob_master, &group_id);
     let bob_kem = HybridKemKeyPair::generate().unwrap();
@@ -1907,13 +1909,13 @@ fn daemon_evaluate_local_state_transition_clears_matching_default_pen_on_self_re
     };
 
     use crate::ops::store_pen_gmk;
-    use crate::state::{ClientStore, LocalFileKeychain, PenClientRecord};
+    use crate::state::{ClientStore, open_device_keychains, PenClientRecord};
 
     let mut rnd = [0u8; 8];
     aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
     let dir_path = std::env::temp_dir().join(format!("hm-daemon-eval-rev-{}", hex::encode(rnd)));
     let mut store = ClientStore::open(dir_path.clone()).unwrap();
-    let keychain = LocalFileKeychain::open(dir_path.join("keys")).unwrap();
+    let keychain = open_device_keychains(&dir_path).unwrap();
 
     let sk_owner = Ed25519SecretKey::generate().unwrap();
     let (group_id, rb) = GeneratedRecoveryBundle::generate_for_genesis(
@@ -2141,7 +2143,7 @@ async fn daemon_refuses_sse_watch_when_config_json_is_corrupt() {
     use hogman_dag::derive_pen_transport_key;
 
     use crate::ops::{load_or_init_master_seed, store_pen_gmk};
-    use crate::state::{ClientStore, LocalFileKeychain, PenClientRecord};
+    use crate::state::{ClientStore, open_device_keychains, PenClientRecord};
 
     hogman_net::ensure_crypto_provider();
     let mut rnd = [0u8; 8];
@@ -2160,7 +2162,7 @@ async fn daemon_refuses_sse_watch_when_config_json_is_corrupt() {
     });
 
     let mut store = ClientStore::open(state_dir.clone()).unwrap();
-    let kc = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
+    let kc = open_device_keychains(&state_dir).unwrap();
     let seed = load_or_init_master_seed(&kc).unwrap();
     let group_id = hogman_dag::GroupId::generate().unwrap();
     let sk_transport = derive_pen_transport_key(&seed, &group_id);
@@ -2230,7 +2232,7 @@ async fn reconcile_tears_down_locally_wiped_pen_while_keeping_sibling_pen_live()
     use hogman_dag::derive_pen_transport_key;
 
     use crate::ops::{load_or_init_master_seed, store_pen_gmk, wipe_pen_local_state};
-    use crate::state::{ClientStore, LocalFileKeychain, PenClientRecord};
+    use crate::state::{ClientStore, open_device_keychains, PenClientRecord};
 
     hogman_net::ensure_crypto_provider();
     let mut rnd = [0u8; 8];
@@ -2239,7 +2241,7 @@ async fn reconcile_tears_down_locally_wiped_pen_while_keeping_sibling_pen_live()
     std::fs::create_dir_all(&state_dir).unwrap();
 
     let mut store = ClientStore::open(state_dir.clone()).unwrap();
-    let keychain = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
+    let keychain = open_device_keychains(&state_dir).unwrap();
     let master_seed = load_or_init_master_seed(&keychain).unwrap();
 
     let make_active_pen =
@@ -2304,7 +2306,7 @@ async fn reconcile_tears_down_locally_wiped_pen_while_keeping_sibling_pen_live()
         let store_lock = daemon.store_lock();
         let _guard = store_lock.lock().await;
         let mut s = ClientStore::open(state_dir.clone()).unwrap();
-        let kc = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
+        let kc = open_device_keychains(&state_dir).unwrap();
         wipe_pen_local_state(&mut s, &kc, &pen_a_rec, false, true).expect("wipe pen_a")
     };
     assert_eq!(report.remaining_pens, 1);
@@ -2342,7 +2344,7 @@ async fn reconcile_tears_down_locally_wiped_pen_while_keeping_sibling_pen_live()
 #[tokio::test]
 async fn cli1_refresh_from_store_preserves_live_routes_on_authority_log_read_error() {
     use crate::ops::{load_or_init_master_seed, store_pen_gmk};
-    use crate::state::{ClientStore, LocalFileKeychain, PenClientRecord};
+    use crate::state::{ClientStore, open_device_keychains, PenClientRecord};
     use hogman_dag::derive_pen_transport_key;
 
     hogman_net::ensure_crypto_provider();
@@ -2352,7 +2354,7 @@ async fn cli1_refresh_from_store_preserves_live_routes_on_authority_log_read_err
     std::fs::create_dir_all(&state_dir).unwrap();
 
     let mut store = ClientStore::open(state_dir.clone()).unwrap();
-    let keychain = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
+    let keychain = open_device_keychains(&state_dir).unwrap();
     let master_seed = load_or_init_master_seed(&keychain).unwrap();
 
     let state = sample_genesis_state();
@@ -2448,7 +2450,7 @@ async fn cli1_refresh_from_store_preserves_live_routes_on_authority_log_read_err
 async fn cli3_concurrent_teardown_and_revocation_never_leave_live_pen_or_deadlock() {
     use crate::ops::{load_or_init_master_seed, store_pen_gmk};
     use crate::state::{
-        ClientStore, KeychainSlot, KeychainStore, LocalFileKeychain, PenClientRecord,
+        ClientStore, KeychainSlot, KeychainStore, open_device_keychains, PenClientRecord,
     };
     use hogman_dag::derive_pen_transport_key;
 
@@ -2459,7 +2461,7 @@ async fn cli3_concurrent_teardown_and_revocation_never_leave_live_pen_or_deadloc
     std::fs::create_dir_all(&state_dir).unwrap();
 
     let mut store = ClientStore::open(state_dir.clone()).unwrap();
-    let keychain = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
+    let keychain = open_device_keychains(&state_dir).unwrap();
     let master_seed = load_or_init_master_seed(&keychain).unwrap();
 
     let state = sample_genesis_state();
@@ -2553,7 +2555,7 @@ async fn cli3_concurrent_teardown_and_revocation_never_leave_live_pen_or_deadloc
         {
             let _guard = d_revoke.inner.store_lock.lock().await;
             let mut s = ClientStore::open(state_dir_rev.clone()).unwrap();
-            let kc = LocalFileKeychain::open(state_dir_rev.join("keys")).unwrap();
+            let kc = open_device_keychains(&state_dir_rev).unwrap();
             kc.delete_secret(&KeychainSlot::pen_gmk(gid)).unwrap();
             s.quarantine_pen(&gid, "revoked during startup race", Some(2))
                 .unwrap();
@@ -2597,7 +2599,7 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
     };
     use crate::state::{
         AutoRenewGrantRecord, AutoRenewScope, ClientStore, InboxEntry, InboxKind, KeySyncPolicy,
-        KeychainSlot, KeychainStore, LocalFileKeychain, PenClientRecord, PendingNotice,
+        KeychainSlot, KeychainStore, open_device_keychains, PenClientRecord, PendingNotice,
         append_inbox_entries, store_agent_result, store_sealed_secret,
     };
 
@@ -2610,7 +2612,7 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
     std::fs::create_dir_all(&shared_docs_dir).unwrap();
 
     let mut store = ClientStore::open(state_dir.clone()).unwrap();
-    let keychain = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
+    let keychain = open_device_keychains(&state_dir).unwrap();
 
     let sk_owner = Ed25519SecretKey::generate().unwrap();
     let (group_id, rb) = GeneratedRecoveryBundle::generate_for_genesis(
@@ -3367,7 +3369,7 @@ async fn g2_non_host_daemon_pen_endpoint_binds_with_empty_alpns() {
     use hogman_dag::derive_pen_transport_key;
 
     use crate::ops::{load_or_init_master_seed, store_pen_gmk};
-    use crate::state::{ClientStore, LocalFileKeychain, PenClientRecord};
+    use crate::state::{ClientStore, open_device_keychains, PenClientRecord};
 
     hogman_net::ensure_crypto_provider();
     let mut rnd = [0u8; 6];
@@ -3376,7 +3378,7 @@ async fn g2_non_host_daemon_pen_endpoint_binds_with_empty_alpns() {
     std::fs::create_dir_all(&state_dir).unwrap();
 
     let mut store = ClientStore::open(state_dir.clone()).unwrap();
-    let keychain = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
+    let keychain = open_device_keychains(&state_dir).unwrap();
     let master_seed = load_or_init_master_seed(&keychain).unwrap();
     let state = sample_genesis_state();
     let gid = state.group_id();
@@ -3443,13 +3445,13 @@ fn daemon_evaluate_local_state_transition_wipes_gmk_under_exclusive_state_lock()
     };
 
     use crate::state::{
-        ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore, LocalFileKeychain,
+        ClientStore, DeviceKeychains, KeySyncPolicy, KeychainSlot, KeychainStore, open_device_keychains,
         PenClientRecord, PenLifecycleStatus,
     };
 
     #[derive(Debug)]
     struct LockAssertingKeychain {
-        inner: LocalFileKeychain,
+        inner: DeviceKeychains,
         state_dir: PathBuf,
         expected_gmk_slot_id: String,
         saw_gmk_delete: AtomicBool,
@@ -3556,7 +3558,7 @@ fn daemon_evaluate_local_state_transition_wipes_gmk_under_exclusive_state_lock()
             std::env::temp_dir().join(format!("hm-eval-lock-{label}-{}", hex::encode(rnd)));
         std::fs::create_dir_all(&dir_path).unwrap();
         let mut store = ClientStore::open(dir_path.clone()).unwrap();
-        let inner_kc = LocalFileKeychain::open(dir_path.join("keys")).unwrap();
+        let inner_kc = open_device_keychains(&dir_path).unwrap();
 
         let sk_owner = Ed25519SecretKey::generate().unwrap();
         let (group_id, rb) = GeneratedRecoveryBundle::generate_for_genesis(
@@ -3863,13 +3865,13 @@ fn post_commit_delete_failure_still_commits_non_active_and_startup_sync_sweeps_g
 
     use crate::ops::{FetchedPenSync, apply_pen_sync_result, load_or_init_master_seed, prepare_pen_sync};
     use crate::state::{
-        ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore, LocalFileKeychain,
+        ClientStore, DeviceKeychains, KeySyncPolicy, KeychainSlot, KeychainStore, open_device_keychains,
         PenClientRecord, PenLifecycleStatus,
     };
 
     #[derive(Debug)]
     struct FaultInjectingKeychain {
-        inner: LocalFileKeychain,
+        inner: DeviceKeychains,
         state_dir: PathBuf,
         fail_slot_ids: Mutex<Vec<String>>,
         delete_calls: AtomicUsize,
@@ -3877,7 +3879,7 @@ fn post_commit_delete_failure_still_commits_non_active_and_startup_sync_sweeps_g
     }
 
     impl FaultInjectingKeychain {
-        fn new(inner: LocalFileKeychain, state_dir: PathBuf) -> Self {
+        fn new(inner: DeviceKeychains, state_dir: PathBuf) -> Self {
             Self {
                 inner,
                 state_dir,
@@ -3999,7 +4001,7 @@ fn post_commit_delete_failure_still_commits_non_active_and_startup_sync_sweeps_g
     std::fs::create_dir_all(&dir_path).unwrap();
 
     let mut store = ClientStore::open(dir_path.clone()).unwrap();
-    let inner_kc = LocalFileKeychain::open(dir_path.join("keys")).unwrap();
+    let inner_kc = open_device_keychains(&dir_path).unwrap();
     let master_seed = load_or_init_master_seed(&inner_kc).unwrap();
 
     let add_pen = |store: &mut ClientStore, slug: &str| {

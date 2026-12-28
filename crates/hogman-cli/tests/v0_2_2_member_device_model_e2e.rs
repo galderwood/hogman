@@ -19,7 +19,7 @@ use hogman_cli::cli::{ApprovePromptIo, ServerCommand, execute_server_with_io};
 use hogman_cli::ops::{format_short_device_fingerprint, load_owner_kem_keypair_opt, sync_pen_once};
 use hogman_cli::registry_client::RegistryClient;
 use hogman_cli::state::{
-    ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore, LocalFileKeychain, PenClientRecord,
+    ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore, open_device_keychains, PenClientRecord,
 };
 use hogman_dag::{
     AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey,
@@ -192,7 +192,7 @@ async fn e2e_owner_kem_init_recover_rotation_and_legacy_commit_owner_ek() {
     let gid = GroupId::from_hex(init["group_id"].as_str().unwrap()).unwrap();
     let phrase = init["recovery_phrase"].as_str().unwrap().to_owned();
 
-    let owner_kc = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
+    let owner_kc = open_device_keychains(&owner_dir).unwrap();
     let init_owner_kem = load_owner_kem_keypair_opt(&owner_kc, gid)
         .unwrap()
         .expect("init must persist owner_kem_key in keychain");
@@ -280,7 +280,7 @@ async fn e2e_owner_kem_init_recover_rotation_and_legacy_commit_owner_ek() {
     std::fs::create_dir_all(&leg_member_dir).unwrap();
 
     let mut leg_owner_store = ClientStore::open(leg_owner_dir.clone()).unwrap();
-    let leg_owner_kc = LocalFileKeychain::open(leg_owner_dir.join("keys")).unwrap();
+    let leg_owner_kc = open_device_keychains(&leg_owner_dir).unwrap();
     let leg_sk_owner = Ed25519SecretKey::generate().unwrap();
     let (leg_gid, leg_rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
         &leg_sk_owner.public_key(),
@@ -871,7 +871,7 @@ async fn e2e_server_enable_disable_share_gate_sync_notices_and_atomic_kick() {
     );
 
     let mut bob_store = ClientStore::open(bob_dir.clone()).unwrap();
-    let bob_kc = LocalFileKeychain::open(bob_dir.join("keys")).unwrap();
+    let bob_kc = open_device_keychains(&bob_dir).unwrap();
     let bob_sync = sync_pen_once(&mut bob_store, &bob_kc, "v22pen", None, false, true)
         .await
         .expect("surviving member bob must unwrap post-kick GMK cleanly");
@@ -951,7 +951,7 @@ async fn e2e_server_disambiguation_edge_cases() {
 
     // Simulate pre-v0.2.2 directory where both of alice's devices share device_name "workstation".
     let owner_store = ClientStore::open(owner_dir.clone()).unwrap();
-    let owner_kc = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
+    let owner_kc = open_device_keychains(&owner_dir).unwrap();
     let sk_owner = hogman_cli::ops::load_owner_secret_key(&owner_kc, gid).unwrap();
     let gmk = hogman_cli::ops::load_pen_gmk(&owner_kc, gid)
         .unwrap()

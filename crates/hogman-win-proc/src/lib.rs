@@ -1,18 +1,25 @@
 //! Minimal, audited Windows Win32 FFI wrapper for:
 //! 1. Fail-closed same-SID loopback TCP and UDP peer verification (`GetExtendedTcpTable`,
-//!    `GetExtendedUdpTable`, `OpenProcess`, `OpenProcessToken`, `GetTokenInformation`,
-//!    `EqualSid`).
+//!    `GetExtendedUdpTable`, `OpenProcess`, `OpenProcessToken`, `GetTokenInformation` for
+//!    `TokenUser`, `TokenIsAppContainer`, and `TokenIntegrityLevel`, `EqualSid`), rejecting
+//!    AppContainer sandboxes (`TokenIsAppContainer != 0`) and below-Medium integrity peers
+//!    (`RID < 0x2000`).
 //! 2. Handle-based, reparse-point-safe Windows Security Descriptor (`SDDL`) inspection and
-//!    protected owner-only DACL enforcement (`CreateFileW`, `GetFileInformationByHandle`,
+//!    protected DACL enforcement (`CreateFileW`, `GetFileInformationByHandle`,
 //!    `GetSecurityInfo`, `SetSecurityInfo`), eliminating slow per-call `powershell.exe`
-//!    subprocesses.
+//!    subprocesses. Protected private DACLs grant Full Control strictly to the current user
+//!    SID, `NT AUTHORITY\SYSTEM` (`S-1-5-18`), and `BUILTIN\Administrators` (`S-1-5-32-544`).
+//! 3. Non-roaming local user DPAPI hot-key protection (`CryptProtectData` /
+//!    `CryptUnprotectData` with `CRYPTPROTECT_UI_FORBIDDEN`, never `CRYPTPROTECT_LOCAL_MACHINE`),
+//!    with explicit `ZeroizingLocalAllocGuard` memory scrubbing before `LocalFree`.
 //!
 //! Why this crate exists:
 //! - Isolating the small, audited Win32 FFI surface here preserves `#![forbid(unsafe_code)]`
 //!   across `hogman-cli`, `hogman-hostd`, `hogman-acme`, `hogman-net`, and `hogman-dag`.
 //! - On non-Windows targets, this crate compiles with zero `unsafe` code and zero platform
 //!   dependencies while keeping pure decoding, bounds-validation, matching, SID-validation,
-//!   and SDDL-construction logic unit-tested across every OS.
+//!   DPAPI entropy framing, token-isolation checks, and SDDL-construction logic unit-tested
+//!   across every OS.
 //!
 //! Security note on Windows UDP peer verification:
 //! - Unlike `MIB_TCPROW_OWNER_PID` / `MIB_TCP6ROW_OWNER_PID`, Windows's `MIB_UDPROW_OWNER_PID`
@@ -20,8 +27,9 @@
 //!   with no remote endpoint. Per-datagram loopback UDP verification on Windows is therefore
 //!   weaker than TCP's exact 4-tuple check: it proves that at least one local UDP socket is
 //!   bound to `(peer_ip | wildcard, peer_port)` and that **every** matching socket belongs to
-//!   the current process's user SID (failing closed on `ERROR_ACCESS_DENIED`, dead PID,
-//!   invalid SID, or any SID mismatch to defeat multi-user `SO_REUSEADDR` / wildcard hijacks).
+//!   the current process's user SID at Medium+ integrity outside an AppContainer (failing closed
+//!   on `ERROR_ACCESS_DENIED`, dead PID, invalid SID, AppContainer/Low-IL token, or any SID
+//!   mismatch to defeat multi-user `SO_REUSEADDR` / wildcard hijacks).
 
 #![deny(unsafe_code)]
 
@@ -39,8 +47,27 @@ pub const MAX_TABLE_BYTES: usize = 16 * 1024 * 1024;
 /// Extra headroom (`4 KiB`) added when sizing IP Helper table buffers to absorb churn.
 pub const HEADROOM_BYTES: usize = 4096;
 
-/// Hard upper bound (`64 KiB`) on `GetTokenInformation(TokenUser)` buffers.
+/// Hard upper bound (`64 KiB`) on `GetTokenInformation(TokenUser / TokenIntegrityLevel)` buffers.
 pub const MAX_TOKEN_USER_BYTES: usize = 64 * 1024;
+
+/// Hard upper bound (`64 KiB`) on DPAPI plaintext input/output buffers.
+pub const MAX_DPAPI_PLAINTEXT_BYTES: usize = 64 * 1024;
+
+/// Hard upper bound (`64 KiB`) on DPAPI ciphertext input/output buffers.
+pub const MAX_DPAPI_CIPHERTEXT_BYTES: usize = 64 * 1024;
+
+/// Hard upper bound (`1 KiB`) on DPAPI optional entropy buffers.
+pub const MAX_DPAPI_ENTROPY_BYTES: usize = 1024;
+
+/// Minimum required Windows Mandatory Integrity Level RID (`SECURITY_MANDATORY_MEDIUM_RID`,
+/// `0x2000` / `8192`) for loopback TCP/UDP peers.
+pub const MIN_PEER_INTEGRITY_RID: u32 = 0x2000;
+
+/// Maximum permitted byte length of a DPAPI hot-key slot identifier.
+const MAX_DPAPI_SLOT_NAME_BYTES: usize = 128;
+
+/// Domain separation prefix for Hogman Windows DPAPI additional entropy (`v1`).
+const DPAPI_ENTROPY_DOMAIN_PREFIX: &[u8] = b"hogman-dpapi-v1\0";
 
 /// Numeric value of `MIB_TCP_STATE_ESTAB` (`5`) shared by pure-Rust matching logic and tests.
 const MIB_TCP_STATE_ESTAB_VALUE: u32 = 5;
@@ -51,7 +78,7 @@ const SYSTEM_SID: &str = "S-1-5-18";
 /// Well-known numeric SID for `BUILTIN\Administrators` (`BA`).
 const BUILTIN_ADMINS_SID: &str = "S-1-5-32-544";
 
-/// Fail-closed error returned by Windows peer-SID verification and Win32 ACL helpers.
+/// Fail-closed error returned by Windows peer-SID verification, DPAPI helpers, and Win32 ACL helpers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WinProcError {
     /// No matching socket row was present in the Windows IP Helper table.
@@ -60,6 +87,10 @@ pub enum WinProcError {
     Ambiguous { count: usize },
     /// Owning process PID was `0` or its token user SID did not match the current process SID.
     PidMismatch { pid: u32 },
+    /// Owning process runs inside a Windows AppContainer sandbox (`TokenIsAppContainer != 0`).
+    AppContainerPeer { pid: u32 },
+    /// Owning process Mandatory Integrity Level is below Medium (`0x2000`).
+    LowIntegrityPeer { pid: u32, rid: u32 },
     /// Win32 denied access (`ERROR_ACCESS_DENIED`), e.g. inspecting another user's or elevated PID.
     AccessDenied {
         call: &'static str,
@@ -79,6 +110,13 @@ pub enum WinProcError {
     InvalidSid(String),
     /// Parsed SDDL produced a missing or NULL DACL (which would grant Everyone full control).
     NullDacl,
+    /// Invalid input supplied to a DPAPI entropy or protect/unprotect helper.
+    InvalidDpapiInput(String),
+    /// DPAPI returned a blob larger than the configured safety cap.
+    DpapiOutputTooLarge { bytes: usize, max_bytes: usize },
+    /// Windows DPAPI master key state is unavailable (`NTE_BAD_KEY_STATE`), e.g. unloaded user
+    /// profile or OpenSSH pubkey S4U logon without cached user DPAPI credentials.
+    DpapiKeyStateUnavailable,
     /// A Win32 API call failed with an OS error code.
     Win32Error { call: &'static str, code: u32 },
 }
@@ -93,6 +131,14 @@ impl fmt::Display for WinProcError {
             Self::PidMismatch { pid } => {
                 write!(f, "Windows peer PID {pid} does not match current user SID")
             }
+            Self::AppContainerPeer { pid } => write!(
+                f,
+                "Windows peer PID {pid} runs inside an AppContainer sandbox and is rejected"
+            ),
+            Self::LowIntegrityPeer { pid, rid } => write!(
+                f,
+                "Windows peer PID {pid} integrity level 0x{rid:x} is below Medium (0x{MIN_PEER_INTEGRITY_RID:x})"
+            ),
             Self::AccessDenied {
                 call,
                 pid: Some(pid),
@@ -119,6 +165,14 @@ impl fmt::Display for WinProcError {
             }
             Self::InvalidSid(msg) => write!(f, "invalid Windows SID: {msg}"),
             Self::NullDacl => f.write_str("refusing missing or NULL Windows DACL"),
+            Self::InvalidDpapiInput(msg) => write!(f, "invalid Windows DPAPI input: {msg}"),
+            Self::DpapiOutputTooLarge { bytes, max_bytes } => write!(
+                f,
+                "Windows DPAPI output size {bytes} exceeds limit {max_bytes}"
+            ),
+            Self::DpapiKeyStateUnavailable => f.write_str(
+                "Windows DPAPI key state is unavailable (NTE_BAD_KEY_STATE): the Windows user profile DPAPI master key is not loaded (for example, an OpenSSH pubkey S4U session without cached logon credentials). Run Hogman from an interactive Windows user session or a logged-in scheduled task.",
+            ),
             Self::Win32Error { call, code } => {
                 write!(f, "Win32 {call} failed with error code {code}")
             }
@@ -315,9 +369,75 @@ pub(crate) fn validate_sid_string(sid: &str) -> Result<(), WinProcError> {
     Ok(())
 }
 
-/// Builds a protected owner-only DACL SDDL string granting `FA` (Full Control) strictly to
-/// `current_sid`, `SYSTEM` (`S-1-5-18`), and `BUILTIN\Administrators` (`S-1-5-32-544`),
-/// deduplicating when `current_sid` is already `S-1-5-18` or `S-1-5-32-544`.
+/// Pure-Rust token isolation validator enforcing that a same-SID loopback peer is NOT running
+/// inside an AppContainer (`is_app_container == 0`) and holds at least Medium Mandatory Integrity
+/// Level (`integrity_rid >= 0x2000`).
+pub fn validate_peer_token_isolation(
+    pid: u32,
+    is_app_container: u32,
+    integrity_rid: u32,
+) -> Result<(), WinProcError> {
+    if is_app_container != 0 {
+        return Err(WinProcError::AppContainerPeer { pid });
+    }
+    if integrity_rid < MIN_PEER_INTEGRITY_RID {
+        return Err(WinProcError::LowIntegrityPeer {
+            pid,
+            rid: integrity_rid,
+        });
+    }
+    Ok(())
+}
+
+/// Builds domain-separated Windows DPAPI additional entropy binding strictly the build channel
+/// (`"prod"` or `"dev"`) and the canonical slot identifier (`slot_name`), deliberately excluding
+/// `state_dir` so relocating a state directory does not break decryption while preventing
+/// cross-channel and cross-slot ciphertext transplantation.
+///
+/// Wire layout:
+/// `b"hogman-dpapi-v1\0" || (env_tag.len() as u32).to_be_bytes() || env_tag ||
+///  (slot_name.len() as u32).to_be_bytes() || slot_name`
+pub fn build_dpapi_entropy(env_tag: &str, slot_name: &str) -> Result<Vec<u8>, WinProcError> {
+    if env_tag != "prod" && env_tag != "dev" {
+        return Err(WinProcError::InvalidDpapiInput(format!(
+            "unsupported DPAPI env_tag '{env_tag}' (expected 'prod' or 'dev')"
+        )));
+    }
+    if slot_name.is_empty() || slot_name.len() > MAX_DPAPI_SLOT_NAME_BYTES {
+        return Err(WinProcError::InvalidDpapiInput(format!(
+            "invalid DPAPI slot_name length {} (expected 1..={MAX_DPAPI_SLOT_NAME_BYTES})",
+            slot_name.len()
+        )));
+    }
+    if !slot_name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(WinProcError::InvalidDpapiInput(
+            "DPAPI slot_name contains disallowed characters (expected ASCII [A-Za-z0-9._-])"
+                .to_owned(),
+        ));
+    }
+
+    let total_len = DPAPI_ENTROPY_DOMAIN_PREFIX.len() + 4 + env_tag.len() + 4 + slot_name.len();
+    if total_len > MAX_DPAPI_ENTROPY_BYTES {
+        return Err(WinProcError::InvalidDpapiInput(format!(
+            "DPAPI entropy length {total_len} exceeds limit {MAX_DPAPI_ENTROPY_BYTES}"
+        )));
+    }
+
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(DPAPI_ENTROPY_DOMAIN_PREFIX);
+    out.extend_from_slice(&(env_tag.len() as u32).to_be_bytes());
+    out.extend_from_slice(env_tag.as_bytes());
+    out.extend_from_slice(&(slot_name.len() as u32).to_be_bytes());
+    out.extend_from_slice(slot_name.as_bytes());
+    Ok(out)
+}
+
+/// Builds a protected private DACL SDDL string granting `FA` (Full Control) strictly to
+/// `current_sid`, `NT AUTHORITY\SYSTEM` (`S-1-5-18`), and `BUILTIN\Administrators`
+/// (`S-1-5-32-544`), deduplicating when `current_sid` is already `S-1-5-18` or `S-1-5-32-544`.
 ///
 /// Directories receive `OICI` inheritance flags (`D:P(A;OICI;FA;;;...)`); files receive no
 /// inheritance flags (`D:P(A;;FA;;;...)`).
@@ -361,7 +481,7 @@ mod windows_impl {
     use windows_sys::Win32::Foundation::{
         CloseHandle, ERROR_ACCESS_DENIED, ERROR_INSUFFICIENT_BUFFER, ERROR_NO_DATA,
         ERROR_NOT_SUPPORTED, ERROR_SUCCESS, FALSE, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
-        LocalFree, NO_ERROR,
+        LocalFree, NO_ERROR, NTE_BAD_KEY_STATE,
     };
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCP_STATE_ESTAB, MIB_TCP6ROW_OWNER_PID,
@@ -375,11 +495,16 @@ mod windows_impl {
         ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
         SE_FILE_OBJECT, SetSecurityInfo,
     };
+    use windows_sys::Win32::Security::Cryptography::{
+        CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptProtectData, CryptUnprotectData,
+    };
     use windows_sys::Win32::Security::{
         ACL, CopySid, DACL_SECURITY_INFORMATION, EqualSid, GROUP_SECURITY_INFORMATION,
-        GetLengthSid, GetSecurityDescriptorDacl, GetTokenInformation, IsValidSid,
-        OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
-        PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        GetLengthSid, GetSecurityDescriptorDacl, GetSidIdentifierAuthority, GetSidSubAuthority,
+        GetSidSubAuthorityCount, GetTokenInformation, IsValidSid, OWNER_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID,
+        SECURITY_MANDATORY_LABEL_AUTHORITY, TOKEN_MANDATORY_LABEL, TOKEN_QUERY, TOKEN_USER,
+        TokenIntegrityLevel, TokenIsAppContainer, TokenUser,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
@@ -387,16 +512,20 @@ mod windows_impl {
         FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
         GetFileInformationByHandle, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
     };
+    use windows_sys::Win32::System::SystemServices::SECURITY_MANDATORY_MEDIUM_RID;
     use windows_sys::Win32::System::Threading::{
         GetCurrentProcess, GetCurrentProcessId, OpenProcess, OpenProcessToken,
         PROCESS_QUERY_LIMITED_INFORMATION,
     };
+    use zeroize::{Zeroize, Zeroizing};
 
     use super::{
-        HEADROOM_BYTES, MAX_TABLE_BYTES, MAX_TABLE_RETRIES, MAX_TOKEN_USER_BYTES,
-        MIB_TCP_STATE_ESTAB_VALUE, TcpRow, UdpRow, WinProcError, build_owner_only_dacl_sddl,
-        decode_win32_ipv4, decode_win32_ipv6, decode_win32_port, match_tcp_peer_pid,
-        normalize_peer_tuple, validate_sid_string, validate_table_len, verify_udp_peer_rows,
+        HEADROOM_BYTES, MAX_DPAPI_CIPHERTEXT_BYTES, MAX_DPAPI_ENTROPY_BYTES,
+        MAX_DPAPI_PLAINTEXT_BYTES, MAX_TABLE_BYTES, MAX_TABLE_RETRIES, MAX_TOKEN_USER_BYTES,
+        MIB_TCP_STATE_ESTAB_VALUE, MIN_PEER_INTEGRITY_RID, TcpRow, UdpRow, WinProcError,
+        build_owner_only_dacl_sddl, decode_win32_ipv4, decode_win32_ipv6, decode_win32_port,
+        match_tcp_peer_pid, normalize_peer_tuple, validate_peer_token_isolation,
+        validate_sid_string, validate_table_len, verify_udp_peer_rows,
     };
 
     // Compile-time invariants guaranteeing our 8-byte-aligned `Vec<u64>` backing buffer is
@@ -419,6 +548,8 @@ mod windows_impl {
         offset_of!(MIB_UDP6TABLE_OWNER_PID, table) % align_of::<MIB_UDP6ROW_OWNER_PID>() == 0
     );
     const _: () = assert!(align_of::<TOKEN_USER>() <= align_of::<u64>());
+    const _: () = assert!(align_of::<TOKEN_MANDATORY_LABEL>() <= align_of::<u64>());
+    const _: () = assert!(SECURITY_MANDATORY_MEDIUM_RID as u32 == MIN_PEER_INTEGRITY_RID);
 
     /// RAII wrapper around an owned Win32 `HANDLE` that closes it on drop.
     struct OwnedHandle(HANDLE);
@@ -473,6 +604,41 @@ mod windows_impl {
                 // `ConvertStringSecurityDescriptorToSecurityDescriptorW`) and is freed once.
                 unsafe {
                     let _ = LocalFree(self.0);
+                }
+            }
+        }
+    }
+
+    /// RAII wrapper around a Win32 `LocalAlloc` byte buffer returned by `CryptProtectData` /
+    /// `CryptUnprotectData` that scrubs the entire buffer with [`Zeroize::zeroize`] BEFORE
+    /// releasing it via `LocalFree`.
+    struct ZeroizingLocalAllocGuard {
+        ptr: *mut u8,
+        len: usize,
+    }
+
+    impl ZeroizingLocalAllocGuard {
+        fn new(ptr: *mut u8, len: usize) -> Option<Self> {
+            if ptr.is_null() {
+                None
+            } else {
+                Some(Self { ptr, len })
+            }
+        }
+    }
+
+    impl Drop for ZeroizingLocalAllocGuard {
+        #[allow(unsafe_code)]
+        fn drop(&mut self) {
+            if !self.ptr.is_null() {
+                // SAFETY: `self.ptr` was allocated by `CryptProtectData` / `CryptUnprotectData`
+                // with `self.len` writable bytes via `LocalAlloc`; we scrub all `self.len` bytes
+                // before releasing the allocation exactly once via `LocalFree`.
+                unsafe {
+                    if self.len > 0 {
+                        std::slice::from_raw_parts_mut(self.ptr, self.len).zeroize();
+                    }
+                    let _ = LocalFree(self.ptr.cast::<c_void>());
                 }
             }
         }
@@ -706,8 +872,172 @@ mod windows_impl {
         Ok(current_user_identity()?.sid_string.as_str())
     }
 
+    #[allow(unsafe_code)]
+    fn query_token_is_app_container(token: &OwnedHandle) -> Result<u32, WinProcError> {
+        let mut is_app_container: u32 = 0;
+        let mut returned: u32 = 0;
+        // SAFETY: `token.as_raw()` is a valid `TOKEN_QUERY` handle and `&mut is_app_container`
+        // provides a writable 4-byte `u32` buffer matching `TokenIsAppContainer`.
+        let ok = unsafe {
+            GetTokenInformation(
+                token.as_raw(),
+                TokenIsAppContainer,
+                (&mut is_app_container as *mut u32).cast::<c_void>(),
+                size_of::<u32>() as u32,
+                &mut returned,
+            )
+        };
+        if ok == 0 {
+            // SAFETY: `GetLastError` reads thread-local Win32 error state.
+            let code = unsafe { GetLastError() };
+            return Err(map_win32_error(
+                "GetTokenInformation(TokenIsAppContainer)",
+                code,
+                None,
+            ));
+        }
+        if returned as usize != size_of::<u32>() {
+            return Err(WinProcError::InvalidSid(format!(
+                "GetTokenInformation(TokenIsAppContainer) returned unexpected byte count {returned}"
+            )));
+        }
+        Ok(is_app_container)
+    }
+
+    #[allow(unsafe_code)]
+    fn query_token_integrity_rid(token: &OwnedHandle) -> Result<u32, WinProcError> {
+        let mut needed: u32 = 0;
+        // SAFETY: Sizing query with null buffer and length `0` is documented for
+        // `GetTokenInformation(TokenIntegrityLevel)`; Windows writes the required size to `needed`.
+        let probe_ok = unsafe {
+            GetTokenInformation(
+                token.as_raw(),
+                TokenIntegrityLevel,
+                ptr::null_mut(),
+                0,
+                &mut needed,
+            )
+        };
+        if probe_ok != 0 {
+            return Err(WinProcError::Win32Error {
+                call: "GetTokenInformation(TokenIntegrityLevel,probe)",
+                code: 0,
+            });
+        }
+        // SAFETY: `GetLastError` reads thread-local Win32 error state immediately after failure.
+        let probe_err = unsafe { GetLastError() };
+        if probe_err != ERROR_INSUFFICIENT_BUFFER {
+            return Err(map_win32_error(
+                "GetTokenInformation(TokenIntegrityLevel)",
+                probe_err,
+                None,
+            ));
+        }
+
+        let needed_usize = needed as usize;
+        if needed_usize < size_of::<TOKEN_MANDATORY_LABEL>() || needed_usize > MAX_TOKEN_USER_BYTES
+        {
+            return Err(WinProcError::InvalidSid(format!(
+                "TokenIntegrityLevel buffer size {needed_usize} out of bounds"
+            )));
+        }
+
+        let words = needed_usize.div_ceil(size_of::<u64>());
+        let buf_bytes = words * size_of::<u64>();
+        let mut buf = vec![0u64; words];
+        let mut returned: u32 = 0;
+        // SAFETY: `buf.as_mut_ptr()` points to `buf_bytes` writable 8-byte-aligned bytes
+        // (`align_of::<TOKEN_MANDATORY_LABEL>() <= 8`), and `buf_bytes >= needed_usize`.
+        let ok = unsafe {
+            GetTokenInformation(
+                token.as_raw(),
+                TokenIntegrityLevel,
+                buf.as_mut_ptr().cast::<c_void>(),
+                buf_bytes as u32,
+                &mut returned,
+            )
+        };
+        if ok == 0 {
+            // SAFETY: `GetLastError` reads thread-local Win32 error state.
+            let code = unsafe { GetLastError() };
+            return Err(map_win32_error(
+                "GetTokenInformation(TokenIntegrityLevel)",
+                code,
+                None,
+            ));
+        }
+        let ret_usize = returned as usize;
+        if ret_usize < size_of::<TOKEN_MANDATORY_LABEL>() || ret_usize > buf_bytes {
+            return Err(WinProcError::InvalidSid(format!(
+                "GetTokenInformation(TokenIntegrityLevel) returned invalid byte count {ret_usize}"
+            )));
+        }
+
+        // SAFETY: `buf` is 8-byte aligned (`align_of::<TOKEN_MANDATORY_LABEL>() <= 8`), at least
+        // `size_of::<TOKEN_MANDATORY_LABEL>()` bytes long, and initialized by `GetTokenInformation`.
+        let label = unsafe { &*buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>() };
+        let psid = label.Label.Sid;
+        if psid.is_null() {
+            return Err(WinProcError::InvalidSid(
+                "TokenIntegrityLevel contained null SID".to_owned(),
+            ));
+        }
+        // SAFETY: `psid` is a non-null pointer owned inside live `buf`.
+        if unsafe { IsValidSid(psid) } == 0 {
+            return Err(WinProcError::InvalidSid(
+                "TokenIntegrityLevel SID failed IsValidSid".to_owned(),
+            ));
+        }
+        // SAFETY: `psid` was just validated by `IsValidSid` and remains live inside `buf`.
+        let auth_ptr = unsafe { GetSidIdentifierAuthority(psid) };
+        if auth_ptr.is_null() {
+            return Err(WinProcError::InvalidSid(
+                "GetSidIdentifierAuthority returned null".to_owned(),
+            ));
+        }
+        // SAFETY: `auth_ptr` is non-null and points into the validated SID inside `buf`.
+        let auth = unsafe { *auth_ptr };
+        if auth.Value != SECURITY_MANDATORY_LABEL_AUTHORITY.Value {
+            return Err(WinProcError::InvalidSid(
+                "TokenIntegrityLevel SID does not carry SECURITY_MANDATORY_LABEL_AUTHORITY"
+                    .to_owned(),
+            ));
+        }
+        // SAFETY: `psid` was validated by `IsValidSid`.
+        let count_ptr = unsafe { GetSidSubAuthorityCount(psid) };
+        if count_ptr.is_null() {
+            return Err(WinProcError::InvalidSid(
+                "GetSidSubAuthorityCount returned null".to_owned(),
+            ));
+        }
+        // SAFETY: `count_ptr` is non-null and points into the validated SID inside `buf`.
+        let count = unsafe { *count_ptr };
+        if count < 1 {
+            return Err(WinProcError::InvalidSid(
+                "TokenIntegrityLevel SID has zero sub-authorities".to_owned(),
+            ));
+        }
+        // SAFETY: `count >= 1`, so `u32::from(count - 1)` is strictly in bounds for `psid`.
+        let rid_ptr = unsafe { GetSidSubAuthority(psid, u32::from(count - 1)) };
+        if rid_ptr.is_null() {
+            return Err(WinProcError::InvalidSid(
+                "GetSidSubAuthority returned null".to_owned(),
+            ));
+        }
+        // SAFETY: `rid_ptr` is non-null and points to the final sub-authority `u32` inside `buf`.
+        Ok(unsafe { *rid_ptr })
+    }
+
+    fn verify_token_isolation(token: &OwnedHandle, pid: u32) -> Result<(), WinProcError> {
+        let is_app_container = query_token_is_app_container(token)?;
+        let integrity_rid = query_token_integrity_rid(token)?;
+        validate_peer_token_isolation(pid, is_app_container, integrity_rid)
+    }
+
     /// Verifies that `pid` belongs to the exact same Windows user SID as the current process,
-    /// failing closed on `pid == 0`, `ERROR_ACCESS_DENIED`, dead PIDs, invalid SIDs, or SID
+    /// is NOT running inside an AppContainer sandbox (`TokenIsAppContainer == 0`), and holds at
+    /// least Medium Mandatory Integrity Level (`RID >= 0x2000`), failing closed on `pid == 0`,
+    /// `ERROR_ACCESS_DENIED`, dead PIDs, invalid SIDs, AppContainer/low-IL tokens, or SID
     /// mismatch.
     #[allow(unsafe_code)]
     pub fn verify_pid_matches_current_user(pid: u32) -> Result<(), WinProcError> {
@@ -755,6 +1085,7 @@ mod windows_impl {
         if equal == 0 {
             return Err(WinProcError::PidMismatch { pid });
         }
+        verify_token_isolation(&tok_handle, pid)?;
         Ok(())
     }
 
@@ -1213,10 +1544,10 @@ mod windows_impl {
         })
     }
 
-    /// Applies a protected owner-only DACL directly on an open non-reparse handle to `path`,
-    /// granting Full Control strictly to the current user SID, `SYSTEM` (`S-1-5-18`), and
-    /// `BUILTIN\Administrators` (`S-1-5-32-544`), with `(OI)(CI)` on directories and no
-    /// inheritance flags on files.
+    /// Applies a protected private DACL directly on an open non-reparse handle to `path`,
+    /// granting Full Control strictly to the current user SID, `NT AUTHORITY\SYSTEM`
+    /// (`S-1-5-18`), and `BUILTIN\Administrators` (`S-1-5-32-544`), with `(OI)(CI)` on
+    /// directories and no inheritance flags on files.
     #[allow(unsafe_code)]
     pub fn apply_owner_only_dacl(path: &Path) -> Result<(), WinProcError> {
         let (handle, is_dir) =
@@ -1294,6 +1625,187 @@ mod windows_impl {
             return Err(map_win32_error("SetSecurityInfo", rc, None));
         }
         Ok(())
+    }
+
+    fn map_dpapi_win32_error(call: &'static str, code: u32) -> WinProcError {
+        if code == NTE_BAD_KEY_STATE as u32 {
+            WinProcError::DpapiKeyStateUnavailable
+        } else {
+            WinProcError::Win32Error { call, code }
+        }
+    }
+
+    /// Protects `plaintext` with current-user Windows DPAPI (`CryptProtectData` using strictly
+    /// `CRYPTPROTECT_UI_FORBIDDEN` — NEVER `CRYPTPROTECT_LOCAL_MACHINE`), binding `entropy`
+    /// (built via [`super::build_dpapi_entropy`]) and omitting any cleartext description.
+    ///
+    /// The Win32 `LocalAlloc` output buffer is scrubbed via [`ZeroizingLocalAllocGuard`] before
+    /// `LocalFree` on every return path.
+    #[allow(unsafe_code)]
+    pub fn dpapi_protect(plaintext: &[u8], entropy: &[u8]) -> Result<Vec<u8>, WinProcError> {
+        if plaintext.is_empty() || plaintext.len() > MAX_DPAPI_PLAINTEXT_BYTES {
+            return Err(WinProcError::InvalidDpapiInput(format!(
+                "DPAPI plaintext length {} out of bounds (expected 1..={MAX_DPAPI_PLAINTEXT_BYTES})",
+                plaintext.len()
+            )));
+        }
+        if entropy.is_empty() || entropy.len() > MAX_DPAPI_ENTROPY_BYTES {
+            return Err(WinProcError::InvalidDpapiInput(format!(
+                "DPAPI entropy length {} out of bounds (expected 1..={MAX_DPAPI_ENTROPY_BYTES})",
+                entropy.len()
+            )));
+        }
+
+        let data_in = CRYPT_INTEGER_BLOB {
+            cbData: plaintext.len() as u32,
+            pbData: plaintext.as_ptr().cast_mut(),
+        };
+        let entropy_blob = CRYPT_INTEGER_BLOB {
+            cbData: entropy.len() as u32,
+            pbData: entropy.as_ptr().cast_mut(),
+        };
+        let mut data_out = CRYPT_INTEGER_BLOB {
+            cbData: 0,
+            pbData: ptr::null_mut(),
+        };
+
+        // SAFETY: `data_in` and `entropy_blob` point to valid read-only slices bounded by
+        // `<= 64 KiB` / `<= 1 KiB`; `szDataDescr`, `pvReserved`, and `pPromptStruct` are null;
+        // `dwFlags` is strictly `CRYPTPROTECT_UI_FORBIDDEN` (current-user scope, never
+        // `CRYPTPROTECT_LOCAL_MACHINE`). On non-zero return, Windows populates `data_out` with a
+        // `LocalAlloc` buffer freed via `ZeroizingLocalAllocGuard`.
+        let ok = unsafe {
+            CryptProtectData(
+                &data_in,
+                ptr::null(),
+                &entropy_blob,
+                ptr::null(),
+                ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut data_out,
+            )
+        };
+        if ok == 0 {
+            // SAFETY: `GetLastError` reads thread-local Win32 error state immediately after failure.
+            let code = unsafe { GetLastError() };
+            return Err(map_dpapi_win32_error("CryptProtectData", code));
+        }
+
+        let out_len = data_out.cbData as usize;
+        let out_ptr = data_out.pbData;
+        if out_len > 0 && out_ptr.is_null() {
+            return Err(WinProcError::Win32Error {
+                call: "CryptProtectData(null_output)",
+                code: 0,
+            });
+        }
+        // Construct RAII scrub+free guard immediately BEFORE any bounds checks.
+        let guard = ZeroizingLocalAllocGuard::new(out_ptr, out_len);
+        if out_len == 0 {
+            return Err(WinProcError::Win32Error {
+                call: "CryptProtectData(empty_output)",
+                code: 0,
+            });
+        }
+        if out_len > MAX_DPAPI_CIPHERTEXT_BYTES {
+            return Err(WinProcError::DpapiOutputTooLarge {
+                bytes: out_len,
+                max_bytes: MAX_DPAPI_CIPHERTEXT_BYTES,
+            });
+        }
+
+        // SAFETY: `out_ptr` is non-null (`out_len > 0`) and backed by live `guard` holding
+        // `out_len` initialized bytes written by `CryptProtectData`.
+        let out = unsafe { std::slice::from_raw_parts(out_ptr, out_len).to_vec() };
+        drop(guard);
+        Ok(out)
+    }
+
+    /// Decrypts a current-user Windows DPAPI blob (`CryptUnprotectData` using strictly
+    /// `CRYPTPROTECT_UI_FORBIDDEN`) with matching `entropy`, returning plaintext wrapped in
+    /// [`Zeroizing`].
+    ///
+    /// The Win32 `LocalAlloc` plaintext buffer is scrubbed via [`ZeroizingLocalAllocGuard`]
+    /// BEFORE `LocalFree` on every return path (including oversized output rejections).
+    #[allow(unsafe_code)]
+    pub fn dpapi_unprotect(
+        ciphertext: &[u8],
+        entropy: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, WinProcError> {
+        if ciphertext.is_empty() || ciphertext.len() > MAX_DPAPI_CIPHERTEXT_BYTES {
+            return Err(WinProcError::InvalidDpapiInput(format!(
+                "DPAPI ciphertext length {} out of bounds (expected 1..={MAX_DPAPI_CIPHERTEXT_BYTES})",
+                ciphertext.len()
+            )));
+        }
+        if entropy.is_empty() || entropy.len() > MAX_DPAPI_ENTROPY_BYTES {
+            return Err(WinProcError::InvalidDpapiInput(format!(
+                "DPAPI entropy length {} out of bounds (expected 1..={MAX_DPAPI_ENTROPY_BYTES})",
+                entropy.len()
+            )));
+        }
+
+        let data_in = CRYPT_INTEGER_BLOB {
+            cbData: ciphertext.len() as u32,
+            pbData: ciphertext.as_ptr().cast_mut(),
+        };
+        let entropy_blob = CRYPT_INTEGER_BLOB {
+            cbData: entropy.len() as u32,
+            pbData: entropy.as_ptr().cast_mut(),
+        };
+        let mut data_out = CRYPT_INTEGER_BLOB {
+            cbData: 0,
+            pbData: ptr::null_mut(),
+        };
+
+        // SAFETY: `data_in` and `entropy_blob` point to valid read-only slices; `ppszDataDescr`,
+        // `pvReserved`, and `pPromptStruct` are null; `dwFlags` is strictly
+        // `CRYPTPROTECT_UI_FORBIDDEN`. On non-zero return, Windows populates `data_out` with a
+        // `LocalAlloc` plaintext buffer scrubbed and freed via `ZeroizingLocalAllocGuard`.
+        let ok = unsafe {
+            CryptUnprotectData(
+                &data_in,
+                ptr::null_mut(),
+                &entropy_blob,
+                ptr::null(),
+                ptr::null(),
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut data_out,
+            )
+        };
+        if ok == 0 {
+            // SAFETY: `GetLastError` reads thread-local Win32 error state immediately after failure.
+            let code = unsafe { GetLastError() };
+            return Err(map_dpapi_win32_error("CryptUnprotectData", code));
+        }
+
+        let out_len = data_out.cbData as usize;
+        let out_ptr = data_out.pbData;
+        if out_len > 0 && out_ptr.is_null() {
+            return Err(WinProcError::Win32Error {
+                call: "CryptUnprotectData(null_output)",
+                code: 0,
+            });
+        }
+        // Construct RAII scrub+free guard immediately BEFORE any bounds checks so even oversized
+        // plaintext allocations are zeroized before `LocalFree`.
+        let guard = ZeroizingLocalAllocGuard::new(out_ptr, out_len);
+        if out_len > MAX_DPAPI_PLAINTEXT_BYTES {
+            return Err(WinProcError::DpapiOutputTooLarge {
+                bytes: out_len,
+                max_bytes: MAX_DPAPI_PLAINTEXT_BYTES,
+            });
+        }
+
+        let plaintext = if out_len == 0 {
+            Zeroizing::new(Vec::new())
+        } else {
+            // SAFETY: `out_ptr` is non-null (`out_len > 0`) and backed by live `guard` holding
+            // `out_len` initialized plaintext bytes written by `CryptUnprotectData`.
+            Zeroizing::new(unsafe { std::slice::from_raw_parts(out_ptr, out_len).to_vec() })
+        };
+        drop(guard);
+        Ok(plaintext)
     }
 
     #[cfg(test)]
@@ -1516,13 +2028,113 @@ mod windows_impl {
                 );
             }
         }
+
+        #[test]
+        fn live_current_process_token_isolation() {
+            let mut token_raw: HANDLE = ptr::null_mut();
+            // SAFETY: `GetCurrentProcess()` returns the current-process pseudo-handle;
+            // `OpenProcessToken` writes an owned token handle into `token_raw`.
+            #[allow(unsafe_code)]
+            let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token_raw) };
+            assert_ne!(ok, 0, "OpenProcessToken on current process must succeed");
+            let token = OwnedHandle::new(token_raw).expect("non-null process token");
+
+            let is_ac =
+                query_token_is_app_container(&token).expect("query_token_is_app_container");
+            assert_eq!(
+                is_ac, 0,
+                "current test process must not be running inside an AppContainer"
+            );
+            let rid = query_token_integrity_rid(&token).expect("query_token_integrity_rid");
+            assert!(
+                rid >= MIN_PEER_INTEGRITY_RID,
+                "current test process integrity RID 0x{rid:x} must be >= Medium (0x{MIN_PEER_INTEGRITY_RID:x})"
+            );
+            verify_token_isolation(&token, std::process::id())
+                .expect("current process token must pass isolation check");
+        }
+
+        #[test]
+        fn live_dpapi_roundtrip_large_kem_wrong_entropy_env_and_tamper() {
+            use crate::build_dpapi_entropy;
+
+            let prod_ent = build_dpapi_entropy("prod", "transport-master-seed").unwrap();
+            let dev_ent = build_dpapi_entropy("dev", "transport-master-seed").unwrap();
+            let other_slot_ent = build_dpapi_entropy("prod", "pen-gmk-00112233").unwrap();
+
+            // 1. 32-byte key round-trip + distinct fresh ciphertext across repeated seals.
+            let secret32 = [0x42u8; 32];
+            let ct1 = dpapi_protect(&secret32, &prod_ent).expect("dpapi_protect 32B");
+            let ct2 = dpapi_protect(&secret32, &prod_ent).expect("dpapi_protect 32B #2");
+            assert_ne!(
+                ct1, ct2,
+                "repeated DPAPI calls must produce fresh randomized ciphertexts"
+            );
+            assert!(
+                !ct1.windows(secret32.len()).any(|w| w == secret32),
+                "DPAPI ciphertext must not contain raw plaintext"
+            );
+            let pt1 = dpapi_unprotect(&ct1, &prod_ent).expect("dpapi_unprotect 32B");
+            assert_eq!(pt1.as_slice(), &secret32);
+
+            // 2. Large 4,600-byte payload (> 3,650-byte HybridKemKeyPair) round-trip.
+            let large_secret: Vec<u8> = (0..4600usize).map(|i| (i.wrapping_mul(31) & 0xFF) as u8).collect();
+            let large_ct = dpapi_protect(&large_secret, &prod_ent).expect("dpapi_protect 4600B");
+            assert!(
+                large_ct.len() <= MAX_DPAPI_CIPHERTEXT_BYTES,
+                "4600B DPAPI blob must fit well inside MAX_DPAPI_CIPHERTEXT_BYTES"
+            );
+            let large_pt = dpapi_unprotect(&large_ct, &prod_ent).expect("dpapi_unprotect 4600B");
+            assert_eq!(large_pt.as_slice(), large_secret.as_slice());
+
+            // 3. Cross-slot, cross-env, bit-flip tamper, and truncation MUST fail closed.
+            assert!(
+                dpapi_unprotect(&ct1, &other_slot_ent).is_err(),
+                "wrong slot entropy must fail DPAPI unprotect"
+            );
+            assert!(
+                dpapi_unprotect(&ct1, &dev_ent).is_err(),
+                "wrong env_tag (dev vs prod) must fail DPAPI unprotect"
+            );
+            let mut flipped = ct1.clone();
+            let mid = flipped.len() / 2;
+            flipped[mid] ^= 0x01;
+            assert!(
+                dpapi_unprotect(&flipped, &prod_ent).is_err(),
+                "bit-flipped ciphertext must fail DPAPI unprotect"
+            );
+            assert!(
+                dpapi_unprotect(&ct1[..ct1.len() / 2], &prod_ent).is_err(),
+                "truncated ciphertext must fail DPAPI unprotect"
+            );
+
+            // 4. Empty / oversized inputs fail closed as InvalidDpapiInput before Win32 call.
+            assert!(matches!(
+                dpapi_protect(&[], &prod_ent),
+                Err(WinProcError::InvalidDpapiInput(_))
+            ));
+            assert!(matches!(
+                dpapi_protect(&secret32, &[]),
+                Err(WinProcError::InvalidDpapiInput(_))
+            ));
+            assert!(matches!(
+                dpapi_unprotect(&[], &prod_ent),
+                Err(WinProcError::InvalidDpapiInput(_))
+            ));
+            let oversized = vec![0xAAu8; MAX_DPAPI_PLAINTEXT_BYTES + 1];
+            assert!(matches!(
+                dpapi_protect(&oversized, &prod_ent),
+                Err(WinProcError::InvalidDpapiInput(_))
+            ));
+        }
     }
 }
 
 #[cfg(windows)]
 pub use windows_impl::{
-    apply_owner_only_dacl, current_user_sid_string, read_path_sddl,
-    verify_pid_matches_current_user, verify_same_user_tcp_peer, verify_same_user_udp_peer,
+    apply_owner_only_dacl, current_user_sid_string, dpapi_protect, dpapi_unprotect,
+    read_path_sddl, verify_pid_matches_current_user, verify_same_user_tcp_peer,
+    verify_same_user_udp_peer,
 };
 
 #[cfg(test)]
@@ -1755,5 +2367,90 @@ mod tests {
             normalize_peer_tuple(v4, 1080, v4, 1080),
             Err(WinProcError::NotFound)
         );
+    }
+
+    #[test]
+    fn build_dpapi_entropy_validates_env_and_slot_and_separates_domains() {
+        let prod_seed = build_dpapi_entropy("prod", "transport-master-seed").unwrap();
+        let dev_seed = build_dpapi_entropy("dev", "transport-master-seed").unwrap();
+        let prod_gmk = build_dpapi_entropy("prod", "pen-gmk-0123456789abcdef").unwrap();
+
+        // Exact wire layout: b"hogman-dpapi-v1\0" || len(env) || env || len(slot) || slot.
+        let mut expected = Vec::new();
+        expected.extend_from_slice(b"hogman-dpapi-v1\0");
+        expected.extend_from_slice(&4u32.to_be_bytes());
+        expected.extend_from_slice(b"prod");
+        expected.extend_from_slice(&21u32.to_be_bytes());
+        expected.extend_from_slice(b"transport-master-seed");
+        assert_eq!(prod_seed, expected);
+
+        assert_ne!(prod_seed, dev_seed);
+        assert_ne!(prod_seed, prod_gmk);
+        assert!(prod_seed.len() <= MAX_DPAPI_ENTROPY_BYTES);
+
+        // Max valid slot length (128 bytes) and allowed characters [A-Za-z0-9._-].
+        let max_slot = "A0._-".repeat(25) + "xyz";
+        assert_eq!(max_slot.len(), 128);
+        assert!(build_dpapi_entropy("prod", &max_slot).is_ok());
+
+        // Reject unsupported env tags.
+        for bad_env in ["", "PROD", "staging", "prod ", "dev\0"] {
+            assert!(
+                matches!(
+                    build_dpapi_entropy(bad_env, "transport-master-seed"),
+                    Err(WinProcError::InvalidDpapiInput(_))
+                ),
+                "must reject env_tag {bad_env:?}"
+            );
+        }
+
+        // Reject empty, oversized, or non-ASCII / path-separator slot names.
+        let too_long = "a".repeat(129);
+        for bad_slot in [
+            "",
+            too_long.as_str(),
+            "slot/slash",
+            "slot\\backslash",
+            "slot:colon",
+            "slot space",
+            "slot\0nul",
+            "slot-é",
+        ] {
+            assert!(
+                matches!(
+                    build_dpapi_entropy("prod", bad_slot),
+                    Err(WinProcError::InvalidDpapiInput(_))
+                ),
+                "must reject slot_name {bad_slot:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_peer_token_isolation_rejects_appcontainer_and_below_medium_integrity() {
+        // Medium (0x2000), MediumPlus (0x2100), High (0x3000), System (0x4000) pass when not AppContainer.
+        for rid in [0x2000u32, 0x2100, 0x3000, 0x4000] {
+            assert_eq!(validate_peer_token_isolation(4242, 0, rid), Ok(()));
+        }
+
+        // AppContainer is rejected even with Medium or High integrity RID.
+        for ac in [1u32, 2, u32::MAX] {
+            assert_eq!(
+                validate_peer_token_isolation(4242, ac, 0x2000),
+                Err(WinProcError::AppContainerPeer { pid: 4242 })
+            );
+            assert_eq!(
+                validate_peer_token_isolation(4242, ac, 0x3000),
+                Err(WinProcError::AppContainerPeer { pid: 4242 })
+            );
+        }
+
+        // Untrusted (0x0000), Low (0x1000), and 0x1FFF are rejected when not AppContainer.
+        for rid in [0x0000u32, 0x1000, 0x1FFF] {
+            assert_eq!(
+                validate_peer_token_isolation(4242, 0, rid),
+                Err(WinProcError::LowIntegrityPeer { pid: 4242, rid })
+            );
+        }
     }
 }

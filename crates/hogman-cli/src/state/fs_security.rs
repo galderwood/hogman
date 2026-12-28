@@ -1,5 +1,7 @@
 //! Hardened filesystem helpers for private `0700`/`0600` directories, atomic writes,
-//! and TOCTOU-free `O_NOFOLLOW | O_NONBLOCK` zero-wipe deletions.
+//! protected Windows DACLs (`{current user SID, NT AUTHORITY\SYSTEM (S-1-5-18),
+//! BUILTIN\Administrators (S-1-5-32-544)}`), and TOCTOU-free `O_NOFOLLOW | O_NONBLOCK`
+//! zero-wipe deletions.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -578,7 +580,8 @@ pub(crate) fn atomic_write_private(target: &Path, bytes: &[u8]) -> Result<()> {
 
 /// Opens `<root_dir>/.state.lock` safely (`0700` parent dir, `0600` + `O_NOFOLLOW | O_NONBLOCK`
 /// on Unix, verified regular file owned by current UID with no group/other permission bits, and
-/// non-reparse-point owner-only DACL on Windows).
+/// non-reparse-point protected Windows DACL granting Full Control strictly to
+/// `{current user SID, NT AUTHORITY\SYSTEM (S-1-5-18), BUILTIN\Administrators (S-1-5-32-544)}`).
 fn open_state_lock_file(root_dir: &Path) -> Result<std::fs::File> {
     ensure_private_dir(root_dir)?;
     let lock_path = root_dir.join(".state.lock");

@@ -4310,3 +4310,224 @@ fn phase0_owner_vault_inspect_unattended_locked_discovery_and_wipe() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn phase2a_hot_key_backend_name_matches_platform_and_magic_header() {
+    use super::{HGDP1_HOT_KEY_MAGIC, hot_key_backend_name, open_hot_keychain_readonly};
+
+    assert_eq!(HGDP1_HOT_KEY_MAGIC, b"HGDP1");
+    #[cfg(windows)]
+    assert_eq!(hot_key_backend_name(), "windows-dpapi");
+    #[cfg(not(windows))]
+    assert_eq!(hot_key_backend_name(), "local-file");
+
+    let dir = temp_dir("hot-backend-label");
+    let ro = open_hot_keychain_readonly(&dir);
+    assert_eq!(ro.backend_name(), hot_key_backend_name());
+    assert!(!dir.exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn live_windows_dpapi_hot_keychain_roundtrip_rename_cross_slot_and_tamper() {
+    use super::{
+        HGDP1_HOT_KEY_MAGIC, HotKeySlot, HotKeychainStore, KeySyncPolicy,
+        encode_hybrid_kem_keypair, open_hot_keychain, open_hot_keychain_readonly,
+    };
+
+    let dir = temp_dir("win-dpapi-hot");
+    let hot = open_hot_keychain(&dir).expect("open hot keychain");
+    assert_eq!(hot.backend_name(), "windows-dpapi");
+
+    let gid1 = GroupId::generate().unwrap();
+    let gid2 = GroupId::generate().unwrap();
+    let door_id = [0xABu8; 16];
+
+    let seed = [0x33u8; 32];
+    let gmk = [0x44u8; 32];
+    let dev_kem = HybridKemKeyPair::generate().unwrap();
+    let dev_kem_bytes = encode_hybrid_kem_keypair(&dev_kem).unwrap();
+    let mut door_bytes = Vec::with_capacity(dev_kem_bytes.len() + 32);
+    door_bytes.extend_from_slice(&dev_kem_bytes);
+    door_bytes.extend_from_slice(&[0x55u8; 32]);
+
+    let entries: Vec<(HotKeySlot, Vec<u8>)> = vec![
+        (HotKeySlot::DeviceTransportMasterSeed, seed.to_vec()),
+        (HotKeySlot::DeviceHybridKem(gid1), dev_kem_bytes.to_vec()),
+        (HotKeySlot::PenGmk(gid1), gmk.to_vec()),
+        (HotKeySlot::DoorHybridKem(door_id), door_bytes),
+    ];
+
+    // 1. Store all 4 hot key classes, verify raw files carry HGDP1 magic and hide plaintext,
+    //    and round-trip cleanly.
+    for (slot, plain) in &entries {
+        hot.store_hot_secret(slot, KeySyncPolicy::ThisDeviceOnlyNonSynchronizable, plain)
+            .expect("store hot secret via Windows DPAPI");
+        let file_path = dir.join("keys").join(format!("{}.key", slot.slot_id()));
+        let raw = std::fs::read(&file_path).expect("read raw DPAPI file");
+        assert!(
+            raw.starts_with(HGDP1_HOT_KEY_MAGIC),
+            "hot slot '{}' must start with HGDP1 magic",
+            slot.slot_id()
+        );
+        assert!(raw.len() > HGDP1_HOT_KEY_MAGIC.len());
+        assert!(
+            !raw.windows(plain.len().min(32))
+                .any(|w| w == &plain[..plain.len().min(32)]),
+            "raw DPAPI file for '{}' must not expose plaintext secret bytes",
+            slot.slot_id()
+        );
+
+        let loaded = hot
+            .load_hot_secret(slot)
+            .expect("load hot secret")
+            .expect("hot secret present");
+        assert_eq!(loaded.as_slice(), plain.as_slice());
+    }
+
+    // 2. Relocating state_dir (rename) MUST still decrypt all 4 hot slots cleanly because
+    //    state_dir is deliberately excluded from DPAPI entropy!
+    let moved_dir = temp_dir("win-dpapi-hot-moved");
+    let _ = std::fs::remove_dir_all(&moved_dir);
+    std::fs::rename(&dir, &moved_dir).expect("rename state_dir");
+    let moved_hot = open_hot_keychain_readonly(&moved_dir);
+    for (slot, plain) in &entries {
+        let loaded = moved_hot
+            .load_hot_secret(slot)
+            .expect("load hot secret after state_dir rename")
+            .expect("hot secret present after rename");
+        assert_eq!(loaded.as_slice(), plain.as_slice());
+    }
+
+    // 3. Cross-slot transplant (copying gid1's GMK DPAPI blob into gid2's GMK slot) MUST fail closed!
+    let gmk1_path = moved_dir
+        .join("keys")
+        .join(format!("{}.key", HotKeySlot::PenGmk(gid1).slot_id()));
+    let gmk2_path = moved_dir
+        .join("keys")
+        .join(format!("{}.key", HotKeySlot::PenGmk(gid2).slot_id()));
+    let gmk1_raw = std::fs::read(&gmk1_path).unwrap();
+    super::fs_security::atomic_write_private(&gmk2_path, &gmk1_raw).unwrap();
+    assert!(
+        moved_hot.load_hot_secret(&HotKeySlot::PenGmk(gid2)).is_err(),
+        "cross-slot DPAPI ciphertext transplant must fail closed"
+    );
+
+    // 4. Bit-flip tamper inside DPAPI ciphertext MUST fail closed!
+    let mut tampered = gmk1_raw.clone();
+    let flip_idx = HGDP1_HOT_KEY_MAGIC.len() + (tampered.len() - HGDP1_HOT_KEY_MAGIC.len()) / 2;
+    tampered[flip_idx] ^= 0x01;
+    super::fs_security::atomic_write_private(&gmk2_path, &tampered).unwrap();
+    assert!(
+        moved_hot.load_hot_secret(&HotKeySlot::PenGmk(gid2)).is_err(),
+        "tampered DPAPI ciphertext must fail closed"
+    );
+
+    // 5. Missing HGDP1 header (unencrypted legacy plaintext downgrade attempt) MUST fail closed!
+    super::fs_security::atomic_write_private(&gmk2_path, &gmk).unwrap();
+    let downgrade_err = moved_hot
+        .load_hot_secret(&HotKeySlot::PenGmk(gid2))
+        .expect_err("unencrypted plaintext hot key without HGDP1 must fail closed");
+    assert!(
+        downgrade_err.to_string().contains("HGDP1"),
+        "expected HGDP1 error message, got: {downgrade_err}"
+    );
+
+    // 6. Empty payload after HGDP1 magic MUST fail closed!
+    super::fs_security::atomic_write_private(&gmk2_path, HGDP1_HOT_KEY_MAGIC).unwrap();
+    assert!(moved_hot.load_hot_secret(&HotKeySlot::PenGmk(gid2)).is_err());
+
+    // 7. Delete wipes and removes the slot cleanly.
+    moved_hot
+        .delete_hot_secret(&HotKeySlot::PenGmk(gid1))
+        .expect("delete hot secret");
+    assert!(
+        moved_hot
+            .load_hot_secret(&HotKeySlot::PenGmk(gid1))
+            .unwrap()
+            .is_none()
+    );
+
+    let _ = std::fs::remove_dir_all(&moved_dir);
+}
+
+#[cfg(windows)]
+#[test]
+fn live_windows_owner_vault_hgo1_and_plaintext_not_dpapi_wrapped() {
+    use super::{
+        HGDP1_HOT_KEY_MAGIC, HGO1_VAULT_MAGIC, HotKeySlot, HotKeychainStore, KeySyncPolicy,
+        OwnerCustodyKind, OwnerKeySlot, OwnerKeyVaultStore, open_device_keychains,
+    };
+
+    let dir = temp_dir("win-owner-not-dpapi");
+    let keychains = open_device_keychains(&dir).expect("open device keychains");
+
+    let gid_plain = GroupId::generate().unwrap();
+    let gid_sealed = GroupId::generate().unwrap();
+    let sk_plain = Ed25519SecretKey::generate().unwrap();
+    let sk_sealed = Ed25519SecretKey::generate().unwrap();
+    let gmk = [0x77u8; 32];
+
+    // Hot slot via DeviceKeychains uses Windows DPAPI (HGDP1).
+    keychains
+        .store_hot_secret(
+            &HotKeySlot::PenGmk(gid_plain),
+            KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+            &gmk,
+        )
+        .unwrap();
+    let gmk_raw = std::fs::read(
+        dir.join("keys")
+            .join(format!("{}.key", HotKeySlot::PenGmk(gid_plain).slot_id())),
+    )
+    .unwrap();
+    assert!(gmk_raw.starts_with(HGDP1_HOT_KEY_MAGIC));
+    assert_eq!(
+        keychains
+            .load_hot_secret(&HotKeySlot::PenGmk(gid_plain))
+            .unwrap()
+            .unwrap()
+            .as_slice(),
+        &gmk
+    );
+
+    // Default unsealed owner file stays raw 32-byte file under Windows protected DACL (NOT DPAPI).
+    keychains
+        .store_owner_secret(
+            &OwnerKeySlot::OwnerSigningKey(gid_plain),
+            KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+            sk_plain.as_bytes(),
+        )
+        .unwrap();
+    let owner_plain_raw = std::fs::read(
+        dir.join("keys")
+            .join(format!("owner-sk-{}.key", gid_plain.to_hex())),
+    )
+    .unwrap();
+    assert_eq!(owner_plain_raw.as_slice(), sk_plain.as_bytes());
+    assert!(!owner_plain_raw.starts_with(HGDP1_HOT_KEY_MAGIC));
+    assert_eq!(
+        keychains.inspect_owner_state(gid_plain).unwrap().custody,
+        OwnerCustodyKind::PlaintextFile
+    );
+
+    // Sealed HGO1 owner vault starts strictly with HGO1 (NEVER outer-wrapped in HGDP1 DPAPI).
+    let sealed_bytes =
+        super::hgo1::seal_active_hgo1_bundle(gid_sealed, &sk_sealed, None, "win-test-owner-pw-123")
+            .unwrap();
+    keychains
+        .write_sealed_active_owner_vault(gid_sealed, &sealed_bytes)
+        .unwrap();
+    let vault_raw = std::fs::read(
+        dir.join("keys")
+            .join(format!("owner-vault-{}.key", gid_sealed.to_hex())),
+    )
+    .unwrap();
+    assert!(vault_raw.starts_with(HGO1_VAULT_MAGIC));
+    assert!(!vault_raw.starts_with(HGDP1_HOT_KEY_MAGIC));
+    let info = keychains.inspect_owner_state(gid_sealed).unwrap();
+    assert_eq!(info.custody, OwnerCustodyKind::PasswordSealed);
+    assert_eq!(info.active_pk_owner, Some(sk_sealed.public_key()));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

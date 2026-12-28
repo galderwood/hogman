@@ -947,7 +947,7 @@ async fn r3_ops2_and_m1_init_signs_pen_slug_binding_freshness_and_writes_and_ref
     use hogman_dag::{RotateOwnerOp, sign_acme_owner_rotate};
 
     use crate::cli::{Cli, run_cli};
-    use crate::state::LocalFileKeychain;
+    use crate::state::open_device_keychains;
 
     use super::{
         refresh_hostd_config_pen_slug_binding, sign_rotate_owner_cutover_artifacts,
@@ -983,7 +983,7 @@ async fn r3_ops2_and_m1_init_signs_pen_slug_binding_freshness_and_writes_and_ref
     run_cli(cli).await.expect("hogman init --offline succeeds");
 
     let mut store = ClientStore::open(state_dir.clone()).unwrap();
-    let keychain = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
+    let keychain = open_device_keychains(&state_dir).unwrap();
     let rec = store.find_by_slug("myfarm").unwrap().clone();
     let state = store
         .load_pen_authority_log(&rec.group_id)
@@ -1258,7 +1258,7 @@ async fn r3_ops2_and_m1_init_signs_pen_slug_binding_freshness_and_writes_and_ref
 async fn b3_b4_no_relay_laundering_strict_validation_and_set_relays_lifecycle() {
     use super::{collect_directory_relay_urls, set_pen_relays, sync_pen_once};
     use crate::cli::{Cli, run_cli};
-    use crate::state::LocalFileKeychain;
+    use crate::state::open_device_keychains;
     use clap::Parser;
 
     // 1. B4 (D-56): collect_directory_relay_urls strictly rejects >8, invalid URLs, and duplicates.
@@ -1336,7 +1336,7 @@ async fn b3_b4_no_relay_laundering_strict_validation_and_set_relays_lifecycle() 
         .expect("default init without --relay succeeds");
 
     let mut store = ClientStore::open(state_dir.clone()).unwrap();
-    let keychain = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
+    let keychain = open_device_keychains(&state_dir).unwrap();
     let rec = store.find_by_slug("cleanfarm").unwrap().clone();
     assert!(
         rec.owner_signed_relay_urls.is_empty(),
@@ -1519,7 +1519,7 @@ async fn cutover_4487_clear_relays_after_owner_epoch_change_clears_retired_pins_
         sync_pen_once, unix_now_secs,
     };
     use crate::registry_client::WrapUpload;
-    use crate::state::{KeySyncPolicy, KeychainSlot, KeychainStore, LocalFileKeychain};
+    use crate::state::{KeySyncPolicy, KeychainSlot, KeychainStore, open_device_keychains};
 
     let work = TempDirGuard::new("cutover-4487-epoch-clear");
     let owner_dir = work.path().join("owner");
@@ -1541,7 +1541,7 @@ async fn cutover_4487_clear_relays_after_owner_epoch_change_clears_retired_pins_
     let now = unix_now_secs();
 
     // Provision founding client device A (will sync across epoch 1 -> 2 when epoch-2 owner runs --clear).
-    let kc_a = LocalFileKeychain::open(client_a_dir.join("keys")).unwrap();
+    let kc_a = open_device_keychains(&client_a_dir).unwrap();
     let seed_a = load_or_init_master_seed(&kc_a).unwrap();
     let sk_a = derive_pen_transport_key(&seed_a, &gid);
     let kem_a = HybridKemKeyPair::generate().unwrap();
@@ -1724,7 +1724,7 @@ async fn cutover_4487_clear_relays_after_owner_epoch_change_clears_retired_pins_
 
     // Epoch-2 owner runs `set_pen_relays(..., &[], ...)` (`--clear`), publishing `[]` at epoch 2 dir_seq=1.
     let mut owner_store = ClientStore::open(owner_dir.clone()).unwrap();
-    let owner_kc = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
+    let owner_kc = open_device_keychains(&owner_dir).unwrap();
     owner_kc
         .store_secret(
             &KeychainSlot::owner_key(gid),
@@ -1882,7 +1882,7 @@ async fn server_approval_sync_auto_initializes_hostd_config_once_for_hosts_only(
         store_device_hybrid_kem, sync_pen_once,
     };
     use crate::registry_client::RegistryClient;
-    use crate::state::LocalFileKeychain;
+    use crate::state::open_device_keychains;
     use clap::Parser;
     use hogman_dag::{
         AddDeviceOp, CanonicalCbor, GrantId, HybridKemKeyPair, IssueCertGrantOp, LogOp,
@@ -1925,7 +1925,7 @@ async fn server_approval_sync_auto_initializes_hostd_config_once_for_hosts_only(
     .expect("owner init succeeds");
 
     let mut owner_store = ClientStore::open(owner_dir.clone()).unwrap();
-    let owner_kc = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
+    let owner_kc = open_device_keychains(&owner_dir).unwrap();
 
     // 2. Enroll a SERVER (`is_host=true`) and a PERSONAL client device directly via Layer-0 `AddDevice`.
     let mut enroll_direct =
@@ -1938,7 +1938,7 @@ async fn server_approval_sync_auto_initializes_hostd_config_once_for_hosts_only(
                 .unwrap()
                 .unwrap();
             let gmk = load_verified_pen_gmk(&owner_kc, &state).unwrap();
-            let kc = LocalFileKeychain::open(dir.join("keys")).unwrap();
+            let kc = open_device_keychains(dir).unwrap();
             let seed = load_or_init_master_seed(&kc).unwrap();
             let sk_dev = derive_pen_transport_key(&seed, &owner_rec.group_id);
             let kem = HybridKemKeyPair::generate().unwrap();
@@ -2074,7 +2074,7 @@ async fn server_approval_sync_auto_initializes_hostd_config_once_for_hosts_only(
 
     // 3. Personal client sync MUST NOT auto-create hostd.json or hostd.key.
     let mut cli_store = ClientStore::open(client_dir.clone()).unwrap();
-    let cli_kc = LocalFileKeychain::open(client_dir.join("keys")).unwrap();
+    let cli_kc = open_device_keychains(&client_dir).unwrap();
     let cli_out = sync_pen_once(&mut cli_store, &cli_kc, "autohost", None, false, true)
         .await
         .expect("client sync succeeds");
@@ -2085,7 +2085,7 @@ async fn server_approval_sync_auto_initializes_hostd_config_once_for_hosts_only(
     // 4. Server sync after approval MUST NOT auto-create plaintext workstation hostd.json or
     //    hostd.key (unified daemon embeds hosting per-pen from memory without writing hostd.key).
     let mut srv_store = ClientStore::open(server_dir.clone()).unwrap();
-    let srv_kc = LocalFileKeychain::open(server_dir.join("keys")).unwrap();
+    let srv_kc = open_device_keychains(&server_dir).unwrap();
     let srv_out = sync_pen_once(&mut srv_store, &srv_kc, "autohost", None, false, true)
         .await
         .expect("server sync succeeds");

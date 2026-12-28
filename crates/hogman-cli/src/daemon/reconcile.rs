@@ -25,8 +25,9 @@ use hogman_net::transport::PenTransport;
 use crate::blind_proxy::{BlindConnectProxy, BlindProxyConfig, IrohPenTunnelDialer};
 use crate::ops::{self, ResolvedShareRoute, SyncPenOutcome};
 use crate::state::{
-    ClientStore, KeychainSlot, KeychainStore, LocalFileKeychain, PenClientRecord,
-    PenLifecycleStatus, validate_control_plane_url,
+    ClientStore, HotKeySlot, HotKeychainStore, OwnerKeyAccess, OwnerKeyVaultStore, PenClientRecord,
+    PenLifecycleStatus, open_hot_keychain, open_owner_vault, open_owner_vault_readonly,
+    validate_control_plane_url,
 };
 
 use super::api_dial_adapter::ApiDialPool;
@@ -205,7 +206,7 @@ impl DaemonInner {
                 if records.is_empty() {
                     return Ok(Vec::new());
                 }
-                let keychain = LocalFileKeychain::open(state_dir.join("keys"))?;
+                let keychain = open_hot_keychain(&state_dir)?;
                 if records
                     .iter()
                     .any(|r| !matches!(r.status, PenLifecycleStatus::Active))
@@ -216,7 +217,7 @@ impl DaemonInner {
                 // Never initialize a new master seed here so a running daemon cannot
                 // regenerate a seed wiped by `hogman leave` (#4928 B3).
                 let master_seed =
-                    match keychain.load_secret(&KeychainSlot::device_transport_master_seed())? {
+                    match keychain.load_hot_secret(&HotKeySlot::DeviceTransportMasterSeed)? {
                         Some(existing) => {
                             if existing.len() != 32 {
                                 anyhow::bail!("corrupt device transport master seed length");
@@ -556,13 +557,13 @@ impl DaemonInner {
             if !matches!(rec.status, PenLifecycleStatus::Active) || rec.head_seq == 0 {
                 return false;
             }
-            let keychain = match LocalFileKeychain::open(state_dir.join("keys")) {
+            let keychain = match open_hot_keychain(&state_dir) {
                 Ok(kc) => kc,
                 Err(err) => {
                     warn!(
                         group_id = %gid.to_hex(),
                         %err,
-                        "failed opening LocalFileKeychain while checking pen eligibility"
+                        "failed opening hot keychain while checking pen eligibility"
                     );
                     return false;
                 }
@@ -1006,7 +1007,7 @@ impl DaemonInner {
                 if store.get_pen(&group_id).is_none() {
                     return Ok(None);
                 }
-                let keychain = LocalFileKeychain::open(state_dir.join("keys"))?;
+                let keychain = open_hot_keychain(&state_dir)?;
                 let p = ops::prepare_pen_sync_with_cache(
                     &store,
                     &keychain,
@@ -1028,9 +1029,10 @@ impl DaemonInner {
         // Stage 2 (ZERO locks): async registry fetch + cryptographic verification.
         let state_dir = self.config.state_dir.clone();
         let fetched = match ops::fetch_pen_sync_network_with_owner_fallback(&prepared, || {
-            let kc = LocalFileKeychain::open_readonly(state_dir.join("keys"));
-            match ops::load_owner_secret_key_opt(&kc, group_id) {
-                Ok(sk) => sk,
+            let owner_vault = open_owner_vault_readonly(&state_dir);
+            match owner_vault.try_load_unattended(group_id) {
+                Ok(OwnerKeyAccess::Unlocked(keys)) => Some(keys.sk_owner),
+                Ok(OwnerKeyAccess::Absent | OwnerKeyAccess::Locked(_)) => None,
                 Err(err) => {
                     warn!(
                         group_id = %group_id.to_hex(),
@@ -1072,11 +1074,13 @@ impl DaemonInner {
                 if store.get_pen(&group_id).is_none() {
                     return Ok(None);
                 }
-                let keychain = LocalFileKeychain::open(sd.join("keys"))?;
+                let hot = open_hot_keychain(&sd)?;
+                let owner = open_owner_vault(&sd)?;
                 let device_pubkey = prepared.rec.device_pubkey;
-                let (outcome, state_opt) = match ops::apply_pen_sync_result(
+                let (outcome, state_opt) = match ops::apply_pen_sync_result_split(
                     &mut store,
-                    &keychain,
+                    &hot,
+                    &owner,
                     &prepared,
                     fetched,
                     false,

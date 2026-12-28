@@ -12,7 +12,7 @@ use crate::ops::sync_reconstruct::{
 };
 use crate::ops::{load_pen_gmk, parse_and_validate_relays};
 use crate::registry_client::{RegistryClient, RegistryClientError};
-use crate::state::{ClientStore, KeychainSlot, KeychainStore, PenClientRecord, PenLifecycleStatus};
+use crate::state::{ClientStore, HotKeySlot, HotKeychainStore, PenClientRecord, PenLifecycleStatus};
 
 use super::{FetchedActivePenSync, FetchedPenSync, PreparedPenSync, SyncPenOutcome};
 
@@ -229,7 +229,7 @@ where
 
 pub(super) fn handle_registry_403_local(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    keychain: &dyn HotKeychainStore,
     rec: &PenClientRecord,
     err: RegistryClientError,
     treat_pending_403_as_pending: bool,
@@ -291,7 +291,7 @@ pub(super) fn handle_registry_403_local(
                     Ok(())
                 },
                 |q_rec, root_dir| {
-                    let delete_res = keychain.delete_secret(&KeychainSlot::pen_gmk(rec.group_id));
+                    let delete_res = keychain.delete_hot_secret(&HotKeySlot::PenGmk(rec.group_id));
                     crate::config::HogmanConfig::clear_default_pen_if_matches_locked(
                         root_dir,
                         &q_rec.pen_slug,
@@ -336,7 +336,7 @@ pub(super) fn handle_registry_403_local(
                     Ok(())
                 },
                 |_, _| {
-                    keychain.delete_secret(&KeychainSlot::pen_gmk(rec.group_id))?;
+                    keychain.delete_hot_secret(&HotKeySlot::PenGmk(rec.group_id))?;
                     Ok(())
                 },
             )?;
@@ -399,7 +399,7 @@ pub(super) fn handle_registry_403_local(
                     Ok(())
                 },
                 |pd_rec, root_dir| {
-                    let delete_res = keychain.delete_secret(&KeychainSlot::pen_gmk(rec.group_id));
+                    let delete_res = keychain.delete_hot_secret(&HotKeySlot::PenGmk(rec.group_id));
                     crate::config::HogmanConfig::clear_default_pen_if_matches_locked(
                         root_dir,
                         &pd_rec.pen_slug,

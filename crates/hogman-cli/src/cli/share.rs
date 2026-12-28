@@ -24,7 +24,9 @@ use crate::ops::{
     validate_identity_headers_for_web_url,
 };
 use crate::pac::{PacPenEntry, generate_static_pac};
-use crate::state::{ClientStore, LocalFileKeychain, canonical_share_scope_key};
+use crate::state::{
+    ClientStore, canonical_share_scope_key, open_device_keychains, open_hot_keychain,
+};
 
 use super::args::{CliGameProto, ShareArgs};
 use super::terminal::sanitize_cli_display;
@@ -263,7 +265,7 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
     }
 
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+    let keychain = open_hot_keychain(&ctx.state_dir)?;
     let pen_target = resolve_host_pen_target(ctx, &store, args.pen.as_deref())?;
 
     let out = publish_host_share(
@@ -446,7 +448,7 @@ pub(super) async fn run_unshare(
     offline: bool,
 ) -> anyhow::Result<()> {
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+    let keychain = open_hot_keychain(&ctx.state_dir)?;
     let pen_target = resolve_host_pen_target(ctx, &store, pen.as_deref())?;
 
     let out = remove_host_share(
@@ -531,7 +533,7 @@ async fn run_share_subcommand(ctx: &CliContext, action: ShareCommand) -> anyhow:
             offline,
         } => {
             let mut store = ClientStore::open(ctx.state_dir.clone())?;
-            let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+            let keychain = open_device_keychains(&ctx.state_dir)?;
             let out = add_share(
                 &mut store,
                 &keychain,
@@ -577,7 +579,7 @@ async fn run_share_subcommand(ctx: &CliContext, action: ShareCommand) -> anyhow:
             offline,
         } => {
             let mut store = ClientStore::open(ctx.state_dir.clone())?;
-            let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+            let keychain = open_device_keychains(&ctx.state_dir)?;
             let out = remove_share(
                 &mut store,
                 &keychain,
@@ -622,7 +624,7 @@ async fn run_share_subcommand(ctx: &CliContext, action: ShareCommand) -> anyhow:
             offline,
         } => {
             let mut store = ClientStore::open(ctx.state_dir.clone())?;
-            let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+            let keychain = open_device_keychains(&ctx.state_dir)?;
             let resolved = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
             note_implicit_pen(ctx, &resolved);
             let out = assign_share(
@@ -1068,7 +1070,7 @@ pub(super) async fn run_hostd(ctx: &CliContext, action: HostdCommand) -> anyhow:
                 force,
             } = *args;
             let mut store = ClientStore::open(ctx.state_dir.clone())?;
-            let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+            let keychain = open_device_keychains(&ctx.state_dir)?;
             let resolved = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
             note_implicit_pen(ctx, &resolved);
             let resolved_pen = resolved.pen;
@@ -1129,7 +1131,7 @@ pub(super) async fn run_hostd(ctx: &CliContext, action: HostdCommand) -> anyhow:
             offline,
         } => {
             let mut store = ClientStore::open(ctx.state_dir.clone())?;
-            let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+            let keychain = open_hot_keychain(&ctx.state_dir)?;
             let out = publish_hostd_shares(
                 &mut store,
                 &keychain,

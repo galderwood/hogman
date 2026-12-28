@@ -28,7 +28,8 @@ use crate::ops::{
 use crate::registry_client::RegistryClient;
 use crate::service::ServiceEnv;
 use crate::state::{
-    ClientStore, LocalFileKeychain, PenClientRecord, PenLifecycleStatus, SentDmEntry,
+    ClientStore, DeviceKeychains, PenClientRecord, PenLifecycleStatus, SentDmEntry,
+    open_device_keychains,
     append_sent_dm_entry, sweep_expired_sealed_secrets,
 };
 
@@ -82,18 +83,18 @@ impl ActionReport {
     }
 }
 
-/// Opens both [`ClientStore`] and [`LocalFileKeychain`] for `ctx`, mapping I/O failures to a
+/// Opens both [`ClientStore`] and [`DeviceKeychains`] for `ctx`, mapping I/O failures to a
 /// sanitized [`ActionReport`] error.
 fn open_store_and_keychain(
     ctx: &CommandContext,
-) -> Result<(ClientStore, LocalFileKeychain), Box<ActionReport>> {
+) -> Result<(ClientStore, DeviceKeychains), Box<ActionReport>> {
     let store = ClientStore::open(ctx.state_dir.clone()).map_err(|err| {
         Box::new(ActionReport::error(
             "Failed opening local store",
             format_safe_error("Failed opening store", err),
         ))
     })?;
-    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys")).map_err(|err| {
+    let keychain = open_device_keychains(&ctx.state_dir).map_err(|err| {
         Box::new(ActionReport::error(
             "Failed opening keychain",
             format_safe_error("Failed opening keychain", err),

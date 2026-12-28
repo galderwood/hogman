@@ -1178,6 +1178,64 @@ async fn g5_autorenew_evaluate_candidate_never_loads_owner_key_when_not_due() {
         }
     }
 
+    impl crate::state::HotKeychainStore for SpyKeychain {
+        fn store_hot_secret(
+            &self,
+            slot: &crate::state::HotKeySlot,
+            policy: KeySyncPolicy,
+            secret: &[u8],
+        ) -> crate::Result<()> {
+            self.store_secret(&slot.to_keychain_slot(), policy, secret)
+        }
+
+        fn load_hot_secret(
+            &self,
+            slot: &crate::state::HotKeySlot,
+        ) -> crate::Result<Option<Zeroizing<Vec<u8>>>> {
+            self.load_secret(&slot.to_keychain_slot())
+        }
+
+        fn delete_hot_secret(&self, slot: &crate::state::HotKeySlot) -> crate::Result<()> {
+            self.delete_secret(&slot.to_keychain_slot())
+        }
+    }
+
+    impl crate::state::OwnerKeyVaultStore for SpyKeychain {
+        fn inspect_owner_state(
+            &self,
+            group_id: hogman_dag::GroupId,
+        ) -> crate::Result<crate::state::OwnerVaultInspection> {
+            crate::state::inspect_owner_state_from_owner_slots(self, group_id)
+        }
+
+        fn try_load_unattended(
+            &self,
+            group_id: hogman_dag::GroupId,
+        ) -> crate::Result<crate::state::OwnerKeyAccess> {
+            crate::state::try_load_unattended_from_owner_slots(self, group_id)
+        }
+
+        fn store_owner_secret(
+            &self,
+            slot: &crate::state::OwnerKeySlot,
+            policy: KeySyncPolicy,
+            secret: &[u8],
+        ) -> crate::Result<()> {
+            self.store_secret(&slot.to_keychain_slot(), policy, secret)
+        }
+
+        fn load_owner_secret(
+            &self,
+            slot: &crate::state::OwnerKeySlot,
+        ) -> crate::Result<Option<Zeroizing<Vec<u8>>>> {
+            self.load_secret(&slot.to_keychain_slot())
+        }
+
+        fn delete_owner_secret(&self, slot: &crate::state::OwnerKeySlot) -> crate::Result<()> {
+            self.delete_secret(&slot.to_keychain_slot())
+        }
+    }
+
     impl KeychainStore for SpyKeychain {
         fn store_secret(
             &self,
@@ -1237,6 +1295,212 @@ async fn g5_autorenew_evaluate_candidate_never_loads_owner_key_when_not_due() {
         1,
         "evaluate_candidate_under_lock must load sk_owner once when renewal is due"
     );
+
+    fx.shutdown().await;
+}
+
+/// Regression test (`I-137` Phase 0): a locked sealed `OwnerKeyVault` MUST return
+/// `CandidateDecision::NeedsOwnerUnlock` (NEVER `Prune`) when a grant is due, MUST leave
+/// `auto_renew_grants` intact during `run_autorenew_pass_for_pen`, MUST still return `NotDue`
+/// without touching `try_load_unattended` before the window, and MUST still prune if
+/// `public_meta.active_pk_owner` proves this machine is a retired former owner.
+#[tokio::test]
+async fn phase0_autorenew_locked_vault_returns_needs_owner_unlock_and_never_prunes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use zeroize::Zeroizing;
+
+    use crate::state::{
+        HGO1_VAULT_MAGIC, OwnerCustodyKind, OwnerKeyAccess, OwnerKeySlot, OwnerKeyVaultStore,
+        OwnerVaultInspection,
+    };
+
+    #[derive(Debug)]
+    struct MockLockedVault {
+        active_pk_owner: Option<hogman_dag::Ed25519PublicKey>,
+        unattended_calls: AtomicUsize,
+    }
+
+    impl OwnerKeyVaultStore for MockLockedVault {
+        fn inspect_owner_state(
+            &self,
+            _group_id: hogman_dag::GroupId,
+        ) -> crate::Result<OwnerVaultInspection> {
+            Ok(OwnerVaultInspection {
+                custody: OwnerCustodyKind::PasswordSealed,
+                active_pk_owner: self.active_pk_owner,
+                ..OwnerVaultInspection::default()
+            })
+        }
+
+        fn try_load_unattended(
+            &self,
+            group_id: hogman_dag::GroupId,
+        ) -> crate::Result<OwnerKeyAccess> {
+            self.unattended_calls.fetch_add(1, Ordering::AcqRel);
+            Ok(OwnerKeyAccess::Locked(Box::new(
+                self.inspect_owner_state(group_id)?,
+            )))
+        }
+
+        fn store_owner_secret(
+            &self,
+            _slot: &OwnerKeySlot,
+            _policy: KeySyncPolicy,
+            _secret: &[u8],
+        ) -> crate::Result<()> {
+            unreachable!()
+        }
+
+        fn load_owner_secret(
+            &self,
+            _slot: &OwnerKeySlot,
+        ) -> crate::Result<Option<Zeroizing<Vec<u8>>>> {
+            Ok(None)
+        }
+
+        fn delete_owner_secret(&self, _slot: &OwnerKeySlot) -> crate::Result<()> {
+            Ok(())
+        }
+    }
+
+    let fx = DaemonFixture::setup().await;
+    let (_host_dir, _host_sk, approve_host) = fx.enroll("host-lock", "nas", "nas-lock", true).await;
+    let initial_exp = approve_host.auto_cert_expires_at_unix.unwrap();
+
+    let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
+    let rec = store.get_pen(&fx.group_id).unwrap().clone();
+    let st = store.load_pen_authority_log(&fx.group_id).unwrap().unwrap();
+    let cand = rec.auto_renew_grants[0].clone();
+
+    let locked_active = MockLockedVault {
+        active_pk_owner: Some(fx.owner_sk.public_key()),
+        unattended_calls: AtomicUsize::new(0),
+    };
+
+    // 1. NotDue short-circuits before calling try_load_unattended.
+    let now_early = initial_exp - (AUTO_RENEW_THRESHOLD_SECS + 10_000);
+    assert!(matches!(
+        evaluate_candidate_under_lock(&rec, &st, &locked_active, &cand, now_early).unwrap(),
+        CandidateDecision::NotDue
+    ));
+    assert_eq!(locked_active.unattended_calls.load(Ordering::Acquire), 0);
+
+    // 2. Due grant against locked active owner vault -> NeedsOwnerUnlock (NEVER Prune!).
+    let now_due = initial_exp - (AUTO_RENEW_THRESHOLD_SECS - 3_600);
+    assert!(matches!(
+        evaluate_candidate_under_lock(&rec, &st, &locked_active, &cand, now_due).unwrap(),
+        CandidateDecision::NeedsOwnerUnlock
+    ));
+    assert_eq!(locked_active.unattended_calls.load(Ordering::Acquire), 1);
+
+    // 3. Due grant against locked RETIRED owner vault -> Prune cleanly.
+    let retired_pk = hogman_dag::Ed25519SecretKey::generate()
+        .unwrap()
+        .public_key();
+    let locked_retired = MockLockedVault {
+        active_pk_owner: Some(retired_pk),
+        unattended_calls: AtomicUsize::new(0),
+    };
+    assert!(matches!(
+        evaluate_candidate_under_lock(&rec, &st, &locked_retired, &cand, now_due).unwrap(),
+        CandidateDecision::Prune { .. }
+    ));
+
+    // 4. End-to-end run_autorenew_pass_for_pen with an HGO1 sealed vault file on disk MUST
+    //    report `needs_owner_unlock == 1`, `pruned == 0`, and preserve `auto_renew_grants`.
+    let vault_path = fx
+        .owner_dir
+        .join("keys")
+        .join(format!("owner-vault-{}.key", fx.group_id.to_hex()));
+    let mut fake_hgo1 = Vec::from(HGO1_VAULT_MAGIC.as_slice());
+    fake_hgo1.extend_from_slice(&[0xa0]);
+    crate::state::atomic_write_private(&vault_path, &fake_hgo1).unwrap();
+
+    let lock = tokio::sync::Mutex::new(());
+    let report = run_autorenew_pass_for_pen(&fx.owner_dir, fx.group_id, &lock, true, now_due)
+        .await
+        .expect("run_autorenew_pass_for_pen with locked vault");
+    assert_eq!(report.needs_owner_unlock, 1);
+    assert_eq!(report.pruned, 0);
+    assert!(report.renewed.is_empty());
+
+    let after_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
+    let after_rec = after_store.get_pen(&fx.group_id).unwrap();
+    assert_eq!(
+        after_rec.auto_renew_grants.len(),
+        1,
+        "locked owner vault MUST NOT prune auto_renew_grants"
+    );
+    assert_eq!(after_rec.auto_renew_grants[0].grant_id, cand.grant_id);
+
+    fx.shutdown().await;
+}
+
+/// Verifies `ops::renew_due_cert_grants` (`hogman grant renew`) renews both due tracked
+/// `auto_renew_grants` (preserving TTL & updating audit/tracking) and untracked active hosts
+/// expiring within `<= 30 d`, and is idempotent when run again immediately.
+#[tokio::test]
+async fn phase0_grant_renew_renews_due_tracked_and_untracked_expiring_grants() {
+    let fx = DaemonFixture::setup().await;
+    let (_h1_dir, _h1_sk, approve_h1) = fx.enroll("host-r1", "nas1", "nas-r1", true).await;
+    let (_h2_dir, h2_sk, approve_h2) = fx.enroll("host-r2", "nas2", "nas-r2", true).await;
+    let h1_exp = approve_h1.auto_cert_expires_at_unix.unwrap();
+    let h2_exp = approve_h2.auto_cert_expires_at_unix.unwrap();
+    let h2_pk = h2_sk.public_key();
+    let h1_orig_gid = approve_h1.auto_cert_grant_id.unwrap();
+
+    // Remove host 2 from `auto_renew_grants` to prove Pass 2 also renews untracked expiring hosts.
+    let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
+    store
+        .mutate_pen_atomic(&fx.group_id, |r| {
+            r.auto_renew_grants.retain(|g| g.host_pubkey != h2_pk);
+            Ok(())
+        })
+        .unwrap();
+
+    let keychain = crate::state::open_device_keychains(&fx.owner_dir).unwrap();
+    let now_due = h1_exp.max(h2_exp) - (20 * 86_400);
+
+    let out = crate::ops::renew_due_cert_grants(
+        &mut store,
+        &keychain,
+        &fx.group_id.to_hex(),
+        false,
+        true,
+        now_due,
+    )
+    .await
+    .expect("renew_due_cert_grants");
+    assert_eq!(out.renewed.len(), 2, "must renew both tracked and untracked due hosts");
+    assert_eq!(out.pruned, 0);
+    assert!(out.registry_synced);
+    let tracked_item = out
+        .renewed
+        .iter()
+        .find(|i| i.from_auto_renew)
+        .expect("tracked renewal item");
+    assert_eq!(tracked_item.old_grant_id, Some(h1_orig_gid));
+    assert_ne!(tracked_item.new_grant_id, h1_orig_gid);
+    let untracked_item = out
+        .renewed
+        .iter()
+        .find(|i| !i.from_auto_renew)
+        .expect("untracked renewal item");
+    assert_eq!(untracked_item.host_pubkey, h2_pk);
+
+    // Re-running immediately should report 0 due renewals.
+    let out2 = crate::ops::renew_due_cert_grants(
+        &mut store,
+        &keychain,
+        &fx.group_id.to_hex(),
+        false,
+        true,
+        now_due,
+    )
+    .await
+    .expect("idempotent second renew_due_cert_grants");
+    assert!(out2.renewed.is_empty());
+    assert!(out2.earliest_remaining_secs.unwrap_or(0) > 80 * 86_400);
 
     fx.shutdown().await;
 }

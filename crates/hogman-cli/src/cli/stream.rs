@@ -860,11 +860,11 @@ async fn run_listen_remove(
         DaemonIpcError, default_ipc_socket_path, reload_streams_via_daemon_ipc,
     };
     use crate::ops::{parse_pen_target, remove_host_stream_service};
-    use crate::state::{ClientStore, LocalFileKeychain};
+    use crate::state::{ClientStore, open_hot_keychain};
 
     let service = validate_stream_service_slug(&service)?;
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+    let keychain = open_hot_keychain(&ctx.state_dir)?;
     let resolved_pen = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
     let pen_target = parse_pen_target(&resolved_pen.pen)?;
     let (_rec, _state) = verify_pen_active_and_load_state(&mut store, &pen_target.pen_slug)?;
@@ -976,7 +976,7 @@ pub(super) async fn run_listen(ctx: &CliContext, args: StreamListenArgs) -> anyh
         publish_host_stream_service_with_validator, restore_host_streams_file,
     };
     use crate::state::{
-        ClientStore, LocalFileKeychain, PenLifecycleStatus, validate_control_plane_url,
+        ClientStore, PenLifecycleStatus, open_hot_keychain, validate_control_plane_url,
     };
 
     let StreamListenArgs {
@@ -1139,7 +1139,7 @@ pub(super) async fn run_listen(ctx: &CliContext, args: StreamListenArgs) -> anyh
             .map(|p| p.group_id)
             .collect();
 
-        let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+        let keychain = open_hot_keychain(&ctx.state_dir)?;
         let state_dir_for_dg = ctx.state_dir.clone();
         let active_gids_for_dg = active_gids.clone();
         let published = publish_host_stream_service_with_validator(
@@ -1340,7 +1340,7 @@ pub(super) async fn run_listen(ctx: &CliContext, args: StreamListenArgs) -> anyh
     }
     validate_control_plane_url("registry", &rec.registry_url, ctx.allow_insecure_http)?;
 
-    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+    let keychain = open_hot_keychain(&ctx.state_dir)?;
     let master_seed = super::load_or_init_master_seed(&keychain)?;
     let sk_transport = derive_pen_transport_key(&master_seed, &rec.group_id);
     if sk_transport.public_key() != rec.device_pubkey {
@@ -1896,7 +1896,7 @@ pub(super) async fn run_dial(ctx: &CliContext, args: StreamDialArgs) -> anyhow::
     use crate::game_client::DEFAULT_HOST_ACTIVITY_CHECK_INTERVAL;
     use crate::ops::{LocalStreamsFile, default_streams_file_path, parse_pen_target};
     use crate::state::{
-        ClientStore, LocalFileKeychain, PenLifecycleStatus, acquire_state_lock_exclusive,
+        ClientStore, PenLifecycleStatus, acquire_state_lock_exclusive, open_hot_keychain,
         validate_control_plane_url,
     };
     use crate::stream_forward::{
@@ -2263,7 +2263,7 @@ pub(super) async fn run_dial(ctx: &CliContext, args: StreamDialArgs) -> anyhow::
         validate_control_plane_url("relay", relay, ctx.allow_insecure_http)?;
     }
 
-    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+    let keychain = open_hot_keychain(&ctx.state_dir)?;
     let master_seed = super::load_or_init_master_seed(&keychain)?;
     let sk_transport = derive_pen_transport_key(&master_seed, &rec.group_id);
     if sk_transport.public_key() != rec.device_pubkey {

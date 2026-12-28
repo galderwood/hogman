@@ -44,7 +44,7 @@ pub const OFFICIAL_CHROME_WEB_STORE_URL: &str =
 
 /// Hardcoded official Firefox Add-ons listing URL (never read from invites or registry).
 pub const OFFICIAL_FIREFOX_ADDONS_URL: &str =
-    "https://addons.mozilla.org/firefox/addon/hogman-browser/";
+    "https://addons.mozilla.org/firefox/addon/hogman/";
 
 /// Verified caller origin parsed from browser-supplied Native Messaging `argv[1..]`.
 #[derive(Debug, Clone, PartialEq, Eq)]

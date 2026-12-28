@@ -2,7 +2,10 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, bail};
 
-use crate::state::{ClientStore, KeychainSlot, PenLifecycleStatus, ensure_private_dir};
+use crate::state::{
+    ClientStore, OwnerKeyVault, OwnerKeyVaultStore, PenLifecycleStatus, ensure_private_dir,
+    open_owner_vault_readonly,
+};
 
 use super::types::{CheckStatus, DoctorCheck};
 
@@ -51,28 +54,7 @@ pub fn discover_local_owned_pens(state_dir: &Path) -> Vec<OwnedPenKeyInfo> {
         }
     }
 
-    let mut owned_gids = std::collections::BTreeSet::new();
-    let keys_dir = state_dir.join("keys");
-    if let Ok(meta) = std::fs::symlink_metadata(&keys_dir)
-        && !meta.file_type().is_symlink()
-        && meta.file_type().is_dir()
-        && let Ok(entries) = std::fs::read_dir(&keys_dir)
-    {
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(name_str) = name.to_str() else {
-                continue;
-            };
-            if let Some(hex_gid) = name_str
-                .strip_prefix("owner-sk-")
-                .and_then(|rest| rest.strip_suffix(".key"))
-                && hex_gid.len() == 64
-                && hex_gid.bytes().all(|b| b.is_ascii_hexdigit())
-            {
-                owned_gids.insert(hex_gid.to_ascii_lowercase());
-            }
-        }
-    }
+    let owned_gids = OwnerKeyVault::discover_owned_group_ids(state_dir);
 
     let mut out: Vec<OwnedPenKeyInfo> = owned_gids
         .into_iter()
@@ -412,7 +394,7 @@ pub(super) fn check_client_state(state_dir: &Path, checks: &mut Vec<DoctorCheck>
                         expiring_warnings.join("; ")
                     ),
                     remediation: Some(
-                        "Ensure `hogman daemon` is running on the owner device for auto-renewal, or run `hogman issue-grant`."
+                        "Ensure `hogman daemon` is running on the owner device for auto-renewal, or run `hogman grant renew`."
                             .to_string(),
                     ),
                 });
@@ -515,47 +497,22 @@ fn check_staged_recovery_keys(
     pens: &[crate::state::PenClientRecord],
     checks: &mut Vec<DoctorCheck>,
 ) {
+    let vault = open_owner_vault_readonly(state_dir);
     let mut staged_notes = Vec::new();
     for pen in pens {
-        let sk_slot = KeychainSlot::pending_owner_key(pen.group_id);
-        let kem_slot = KeychainSlot::pending_owner_kem_key(pen.group_id);
-        let sk_path = state_dir
-            .join("keys")
-            .join(format!("{}.key", sk_slot.slot_id()));
-        let kem_path = state_dir
-            .join("keys")
-            .join(format!("{}.key", kem_slot.slot_id()));
-        let inspect_staged = |p: &Path, label: &str| -> Option<String> {
-            match crate::state::read_private_file_bounded_readonly(p, 8192) {
-                Ok(None) => None,
-                Ok(Some(bytes)) => {
-                    match bytes.get(0..8).and_then(|s| <[u8; 8]>::try_from(s).ok()) {
-                        Some(arr) => {
-                            let target_epoch = u64::from_be_bytes(arr);
-                            Some(format!(
-                                "{}: staged {label} for owner_epoch={target_epoch} (current={})",
-                                pen.pen_slug, pen.owner_epoch
-                            ))
-                        }
-                        None => Some(format!(
-                            "{}: {label} file is corrupt or truncated (expected >= 8 bytes, got {})",
-                            pen.pen_slug,
-                            bytes.len()
-                        )),
-                    }
-                }
-                Err(err) => Some(format!(
-                    "{}: {label} file could not be read safely ({})",
+        match vault.inspect_owner_state(pen.group_id) {
+            Ok(info) => {
+                staged_notes.extend(
+                    info.format_staged_recovery_notes(pen.owner_epoch, Some(&pen.pen_slug)),
+                );
+            }
+            Err(err) => {
+                staged_notes.push(format!(
+                    "{}: owner vault could not be inspected ({})",
                     pen.pen_slug,
                     crate::cli::sanitize_cli_display(&err.to_string())
-                )),
+                ));
             }
-        };
-        if let Some(note) = inspect_staged(&sk_path, "pending_owner_key") {
-            staged_notes.push(note);
-        }
-        if let Some(note) = inspect_staged(&kem_path, "pending_owner_kem_key") {
-            staged_notes.push(note);
         }
     }
     if !staged_notes.is_empty() {

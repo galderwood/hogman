@@ -16,8 +16,8 @@ use hogman_net::transport::{BoxFuture, PenId};
 
 use crate::ops::{self, SyncPenOutcome};
 use crate::state::{
-    ClientStore, KeychainSlot, KeychainStore, LocalFileKeychain, PenClientRecord,
-    PenLifecycleStatus,
+    ClientStore, HotKeySlot, HotKeychainStore, OwnerKeyAccess, OwnerKeyVaultStore, PenClientRecord,
+    PenLifecycleStatus, open_hot_keychain, open_owner_vault, open_owner_vault_readonly,
 };
 
 use super::runtime::DaemonInner;
@@ -132,13 +132,13 @@ impl Layer0RevocationVerifier {
                         return None;
                     }
                 };
-                let keychain = match LocalFileKeychain::open(state_dir.join("keys")) {
+                let keychain = match open_hot_keychain(&state_dir) {
                     Ok(kc) => kc,
                     Err(err) => {
                         warn!(
                             group_id = %gid_hex,
                             %err,
-                            "Layer0RevocationVerifier failed opening LocalFileKeychain in stage 1"
+                            "Layer0RevocationVerifier failed opening hot keychain in stage 1"
                         );
                         return None;
                     }
@@ -173,9 +173,10 @@ impl Layer0RevocationVerifier {
 
         // Stage 2 (NO lock): async HTTP fetch & cryptographic verification against hogman-registry.
         let fetched = match ops::fetch_pen_sync_network_with_owner_fallback(&prepared, || {
-            let kc = LocalFileKeychain::open_readonly(self.state_dir.join("keys"));
-            match ops::load_owner_secret_key_opt(&kc, self.group_id) {
-                Ok(sk) => sk,
+            let owner_vault = open_owner_vault_readonly(&self.state_dir);
+            match owner_vault.try_load_unattended(self.group_id) {
+                Ok(OwnerKeyAccess::Unlocked(keys)) => Some(keys.sk_owner),
+                Ok(OwnerKeyAccess::Absent | OwnerKeyAccess::Locked(_)) => None,
                 Err(err) => {
                     warn!(
                         group_id = %self.group_id.to_hex(),
@@ -216,20 +217,31 @@ impl Layer0RevocationVerifier {
                         return (false, false);
                     }
                 };
-                let keychain = match LocalFileKeychain::open(state_dir.join("keys")) {
+                let hot = match open_hot_keychain(&state_dir) {
                     Ok(kc) => kc,
                     Err(err) => {
                         warn!(
                             group_id = %group_id.to_hex(),
                             %err,
-                            "Layer0RevocationVerifier failed opening LocalFileKeychain in stage 3"
+                            "Layer0RevocationVerifier failed opening hot keychain in stage 3"
+                        );
+                        return (false, false);
+                    }
+                };
+                let owner = match open_owner_vault(&state_dir) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        warn!(
+                            group_id = %group_id.to_hex(),
+                            %err,
+                            "Layer0RevocationVerifier failed opening owner vault in stage 3"
                         );
                         return (false, false);
                     }
                 };
                 let device_pubkey = prepared.rec.device_pubkey;
-                match ops::apply_pen_sync_result(
-                    &mut store, &keychain, &prepared, fetched, false, false,
+                match ops::apply_pen_sync_result_split(
+                    &mut store, &hot, &owner, &prepared, fetched, false, false,
                 ) {
                     Ok((outcome, _)) => {
                         ops::log_sync_pending_notices_warn(&outcome);
@@ -382,7 +394,7 @@ fn confirm_self_revoked_in_store(
 /// and entering `Quarantined` / `Frozen` if confirmed.
 pub(super) fn evaluate_local_state_transition(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    keychain: &dyn HotKeychainStore,
     rec: &PenClientRecord,
     state: &AuthorityState,
     allow_insecure_http: bool,
@@ -407,7 +419,7 @@ pub(super) fn evaluate_local_state_transition(
                 // `.state.lock` so concurrent PO Box / sync tasks cannot resurrect GMK on disk
                 // (`I-158`) and any delete failure still leaves the pen safely non-`Active` for
                 // subsequent startup/sync GMK sweeps.
-                let delete_res = keychain.delete_secret(&KeychainSlot::pen_gmk(rec.group_id));
+                let delete_res = keychain.delete_hot_secret(&HotKeySlot::PenGmk(rec.group_id));
                 crate::config::HogmanConfig::clear_default_pen_if_matches_locked(
                     root_dir,
                     &q_rec.pen_slug,
@@ -457,7 +469,7 @@ pub(super) fn evaluate_local_state_transition(
                 // `.state.lock` so concurrent `load_or_unwrap_verified_pen_gmk` calls can never
                 // resurrect the wiped GMK (`I-158`), and any delete failure still leaves the pen
                 // safely `Frozen` for subsequent startup/sync GMK sweeps.
-                keychain.delete_secret(&KeychainSlot::pen_gmk(rec.group_id))?;
+                keychain.delete_hot_secret(&HotKeySlot::PenGmk(rec.group_id))?;
                 Ok(())
             },
         )?;
@@ -507,7 +519,7 @@ pub(super) fn evaluate_local_state_transition(
                 Ok(())
             },
             |pd_rec, root_dir| {
-                let delete_res = keychain.delete_secret(&KeychainSlot::pen_gmk(rec.group_id));
+                let delete_res = keychain.delete_hot_secret(&HotKeySlot::PenGmk(rec.group_id));
                 crate::config::HogmanConfig::clear_default_pen_if_matches_locked(
                     root_dir,
                     &pd_rec.pen_slug,

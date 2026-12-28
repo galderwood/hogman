@@ -21,7 +21,7 @@ use crate::ops::{
     RecoverRotateOwnerOutcome, RecoverRotateOwnerPlan, RecoveryDeviceSummary,
     RecoveryRevocationPolicy, execute_recover_rotate_owner, plan_recover_rotate_owner,
 };
-use crate::state::{ClientStore, LocalFileKeychain};
+use crate::state::{ClientStore, open_device_keychains};
 
 const MAX_RECOVERY_PHRASE_FILE_BYTES: u64 = 1024;
 
@@ -566,7 +566,7 @@ pub(crate) async fn run_recover_with_io<IO: ApprovePromptIo>(
         }
     }
 
-    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+    let keychain = open_device_keychains(&ctx.state_dir)?;
     let out = execute_recover_rotate_owner(&mut store, &keychain, phrase, plan).await?;
 
     if ctx.json {

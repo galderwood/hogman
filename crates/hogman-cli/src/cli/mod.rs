@@ -477,6 +477,7 @@ fn dispatch_cli_command(
             registry,
             save_registry,
         } => Box::pin(async move { sync::run_sync(&ctx, group_id, pen, registry, save_registry).await }),
+        Commands::Grant { action } => Box::pin(async move { grant::run_grant(&ctx, action).await }),
         Commands::IssueGrant {
             pen,
             server,

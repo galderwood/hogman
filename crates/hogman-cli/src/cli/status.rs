@@ -10,17 +10,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use serde::Serialize;
-use zeroize::Zeroizing;
 
 use hogman_dag::{
-    AuthorityState, Ed25519PublicKey, Ed25519SecretKey, GroupId, LogOp,
-    format_device_name_for_render, sanitize_device_name_for_render,
+    AuthorityState, Ed25519PublicKey, GroupId, LogOp, format_device_name_for_render,
+    sanitize_device_name_for_render,
 };
 
 use crate::config::HogmanConfig;
 use crate::state::{
-    ClientStore, KeychainSlot, PenClientRecord, PenLifecycleStatus, PendingNotice,
-    read_private_file_bounded_readonly,
+    ClientStore, OwnerKeyVaultStore, PenClientRecord, PenLifecycleStatus, PendingNotice,
+    open_hot_keychain, open_owner_vault_readonly,
 };
 
 use super::CliContext;
@@ -136,30 +135,11 @@ pub(crate) fn check_local_owner_readonly(
     group_id: GroupId,
     active_pk_owner: &Ed25519PublicKey,
 ) -> Result<bool, String> {
-    let slot = KeychainSlot::owner_key(group_id);
-    let key_path = state_dir
-        .join("keys")
-        .join(format!("{}.key", slot.slot_id()));
-    let bytes = match read_private_file_bounded_readonly(&key_path, 64) {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => return Ok(false),
-        Err(err) => {
-            return Err(format!(
-                "owner key file '{}' could not be read safely ({})",
-                sanitize_cli_display(&key_path.display().to_string()),
-                sanitize_cli_display(&err.to_string())
-            ));
-        }
-    };
-    let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice()).map(Zeroizing::new) else {
-        return Err(format!(
-            "owner key file '{}' is corrupt or truncated (expected 32 bytes, got {})",
-            sanitize_cli_display(&key_path.display().to_string()),
-            bytes.len()
-        ));
-    };
-    let sk = Ed25519SecretKey::from_bytes(*arr);
-    Ok(sk.public_key() == *active_pk_owner)
+    let vault = open_owner_vault_readonly(state_dir);
+    let info = vault
+        .inspect_owner_state(group_id)
+        .map_err(|err| sanitize_cli_display(&err.to_string()))?;
+    info.matches_active_owner(active_pk_owner)
 }
 
 /// Derives `(owner_handle, owner_peer_id)` strictly from local read-only verified
@@ -412,43 +392,15 @@ fn build_pen_status_view(
         })
         .collect();
 
-    let mut staged_recovery_keys = Vec::new();
-    let inspect_staged = |slot: KeychainSlot, label: &str| -> Option<String> {
-        let p = state_dir
-            .join("keys")
-            .join(format!("{}.key", slot.slot_id()));
-        match read_private_file_bounded_readonly(&p, 8192) {
-            Ok(None) => None,
-            Ok(Some(bytes)) => match bytes.get(0..8).and_then(|s| <[u8; 8]>::try_from(s).ok()) {
-                Some(arr) => {
-                    let target_epoch = u64::from_be_bytes(arr);
-                    Some(format!(
-                        "{label} staged for owner_epoch={target_epoch} (current={owner_epoch})"
-                    ))
-                }
-                None => Some(format!(
-                    "{label} file is corrupt or truncated (expected >= 8 bytes, got {})",
-                    bytes.len()
-                )),
-            },
-            Err(err) => Some(format!(
-                "{label} file could not be read safely ({})",
-                sanitize_cli_display(&err.to_string())
-            )),
-        }
+    let staged_recovery_keys = match open_owner_vault_readonly(state_dir)
+        .inspect_owner_state(rec.group_id)
+    {
+        Ok(info) => info.format_staged_recovery_notes(owner_epoch, None),
+        Err(err) => vec![format!(
+            "owner vault could not be inspected ({})",
+            sanitize_cli_display(&err.to_string())
+        )],
     };
-    if let Some(note) = inspect_staged(
-        KeychainSlot::pending_owner_key(rec.group_id),
-        "pending_owner_key",
-    ) {
-        staged_recovery_keys.push(note);
-    }
-    if let Some(note) = inspect_staged(
-        KeychainSlot::pending_owner_kem_key(rec.group_id),
-        "pending_owner_kem_key",
-    ) {
-        staged_recovery_keys.push(note);
-    }
 
     let self_revokes_since_gmk_rotation = if is_owner {
         auth_state
@@ -820,7 +772,7 @@ pub(super) fn run_status(
     if ctx.state_dir.join("pobox_doors.json").is_file() {
         match (
             ClientStore::open(ctx.state_dir.clone()),
-            crate::state::LocalFileKeychain::open(ctx.state_dir.join("keys")),
+            open_hot_keychain(&ctx.state_dir),
         ) {
             (Ok(store), Ok(keychain)) => {
                 if let Err(err) = crate::ops::pobox_door::sweep_expired_doors(&store, &keychain) {
@@ -831,7 +783,7 @@ pub(super) fn run_status(
                 tracing::warn!(%err, "failed opening ClientStore to sweep expired PO Box doors during status");
             }
             (_, Err(err)) => {
-                tracing::warn!(%err, "failed opening LocalFileKeychain to sweep expired PO Box doors during status");
+                tracing::warn!(%err, "failed opening hot keychain to sweep expired PO Box doors during status");
             }
         }
     }
@@ -853,15 +805,15 @@ mod tests {
     use std::path::PathBuf;
 
     use hogman_dag::{
-        AddDeviceOp, AuthorityState, DirectorySnapshot, EntryHash, GeneratedRecoveryBundle,
-        GenesisOp, Gmk, GrantId, HybridKemKeyPair, LogOp, MemberProfile, PROTOCOL_VERSION,
-        ShareDefinition, SigAlg, SignupAdmissionVoucher, UnsignedLogEntry, WrapAlg,
-        compute_key_commit, encrypt_directory, sign_device_pop, sign_genesis_freshness_attestation,
-        wrap_gmk,
+        AddDeviceOp, AuthorityState, DirectorySnapshot, Ed25519SecretKey, EntryHash,
+        GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId, HybridKemKeyPair, LogOp, MemberProfile,
+        PROTOCOL_VERSION, ShareDefinition, SigAlg, SignupAdmissionVoucher, UnsignedLogEntry,
+        WrapAlg, compute_key_commit, encrypt_directory, sign_device_pop,
+        sign_genesis_freshness_attestation, wrap_gmk,
     };
     use url::Url;
 
-    use crate::state::{KeySyncPolicy, KeychainStore, LocalFileKeychain};
+    use crate::state::{KeySyncPolicy, KeychainSlot, KeychainStore, LocalFileKeychain};
 
     struct TempDirGuard(PathBuf);
 

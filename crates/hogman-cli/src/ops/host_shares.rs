@@ -19,7 +19,8 @@ use hogman_dag::{
 
 use crate::registry_client::RegistryClient;
 use crate::state::{
-    ClientStore, KeychainStore, PenClientRecord, PenLifecycleStatus, canonical_share_scope_key,
+    ClientStore, HotKeychainStore, OwnerKeyVaultStore, PenClientRecord, PenLifecycleStatus,
+    canonical_share_scope_key, open_owner_vault_readonly,
 };
 
 use super::cert_status::default_cert_status_path;
@@ -37,7 +38,7 @@ use super::share_target_validation::{
 use super::sync_reconstruct::sync_authority_state_from_registry;
 use super::{
     LocalStreamSpec, LocalStreamsFile, default_streams_file_path, load_or_init_master_seed,
-    load_owner_secret_key_opt, load_verified_pen_gmk, resolve_pen,
+    load_verified_pen_gmk, resolve_pen,
 };
 
 /// Default local `0600` `shares.json` path for a pen on this host.
@@ -307,7 +308,7 @@ fn build_merged_host_share_entries(
 
 async fn load_verified_host_context(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    keychain: &dyn HotKeychainStore,
     pen_slug: &str,
     offline: bool,
     allow_insecure_http: bool,
@@ -374,14 +375,25 @@ async fn load_verified_host_context(
         let handle_display = profile
             .map(|p| sanitize_device_name_for_render(&p.handle))
             .unwrap_or_else(|| "<handle>".to_owned());
-        let is_owner = match load_owner_secret_key_opt(keychain, initial_rec.group_id) {
-            Ok(Some(sk)) => sk.public_key() == state.pk_owner(),
-            Ok(None) => false,
+        let is_owner = match open_owner_vault_readonly(store.root_dir())
+            .inspect_owner_state(initial_rec.group_id)
+        {
+            Ok(info) => match info.matches_active_owner(&state.pk_owner()) {
+                Ok(matched) => matched,
+                Err(err) => {
+                    tracing::warn!(
+                        group_id = %initial_rec.group_id.to_hex(),
+                        %err,
+                        "failed inspecting owner signing key while formatting host enable hint"
+                    );
+                    false
+                }
+            },
             Err(err) => {
                 tracing::warn!(
                     group_id = %initial_rec.group_id.to_hex(),
                     %err,
-                    "failed loading owner signing key while formatting host enable hint"
+                    "failed inspecting owner vault while formatting host enable hint"
                 );
                 false
             }
@@ -479,7 +491,7 @@ fn apply_local_shares_mutation(
 #[allow(clippy::too_many_arguments)]
 async fn sign_save_upload_and_signal(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    keychain: &dyn HotKeychainStore,
     rec: &PenClientRecord,
     sk_host: &Ed25519SecretKey,
     state: &AuthorityState,
@@ -776,7 +788,7 @@ async fn sign_save_upload_and_signal(
 /// uploads to `hogman-registry` when `!offline`, and sends `SIGHUP` to local `hogman-hostd`.
 pub async fn publish_host_share(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    keychain: &dyn HotKeychainStore,
     req: PublishHostShareRequest,
 ) -> anyhow::Result<PublishHostShareOutcome> {
     validate_share_slug(&req.slug)?;
@@ -977,7 +989,7 @@ pub async fn publish_host_share(
 #[allow(clippy::too_many_arguments)]
 pub async fn remove_host_share(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    keychain: &dyn HotKeychainStore,
     pen_target: &PenTarget,
     slug: &str,
     shares_file_override: Option<PathBuf>,
@@ -1107,7 +1119,7 @@ enum OnlineHostdPublishPlan {
 /// `shares_seq` is not bumped (`changed: false`).
 pub async fn publish_hostd_shares(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    keychain: &dyn HotKeychainStore,
     req: PublishHostdSharesRequest,
 ) -> anyhow::Result<PublishHostdSharesOutcome> {
     // 1. Load HostdConfig strictly read-only (enforces O_NOFOLLOW, regular file, 0600/0400, UID, 1 MiB).
@@ -1936,7 +1948,7 @@ struct PersistHostStreamsResult {
 #[allow(clippy::too_many_arguments)]
 async fn sign_save_upload_streams(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    keychain: &dyn HotKeychainStore,
     rec: &PenClientRecord,
     sk_host: &Ed25519SecretKey,
     state: &AuthorityState,
@@ -2245,7 +2257,7 @@ async fn sign_save_upload_streams(
 /// blob using the crash-safe `CC-10` 3-phase upload sequence (`RT-3` v3).
 pub async fn publish_host_stream_service_with_validator(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    keychain: &dyn HotKeychainStore,
     req: PublishHostStreamRequest,
     validate_streams: impl FnMut(&LocalStreamsFile) -> anyhow::Result<()>,
 ) -> anyhow::Result<PublishHostStreamOutcome> {
@@ -2295,7 +2307,7 @@ pub async fn publish_host_stream_service_with_validator(
 /// a default `DialGuard` protecting `store.root_dir()`.
 pub async fn publish_host_stream_service(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    keychain: &dyn HotKeychainStore,
     req: PublishHostStreamRequest,
 ) -> anyhow::Result<PublishHostStreamOutcome> {
     let state_dir = store.root_dir().to_path_buf();
@@ -2317,7 +2329,7 @@ pub async fn publish_host_stream_service(
 /// republishes the host's merged [`hogman_dag::SignedHostShares`] blob (`CC-10` 3-phase upload).
 pub async fn remove_host_stream_service(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    keychain: &dyn HotKeychainStore,
     pen_target: &PenTarget,
     service: &str,
     offline: bool,
@@ -2366,7 +2378,7 @@ pub async fn remove_host_stream_service(
 /// running daemon rejects a just-persisted `streams.json` due to a live ephemeral race).
 pub async fn restore_host_streams_file(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    keychain: &dyn HotKeychainStore,
     pen_target: &PenTarget,
     previous: Option<LocalStreamsFile>,
     offline: bool,

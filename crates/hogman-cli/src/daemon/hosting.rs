@@ -37,8 +37,8 @@ use hogman_net::endpoint::ManagedPenEndpoint;
 use crate::blind_proxy::{BlindProxyError, SelfDialOpener};
 use crate::ops::{self, ResolvedShareRoute};
 use crate::state::{
-    ClientStore, KeychainSlot, KeychainStore, LocalFileKeychain, PenClientRecord,
-    PenLifecycleStatus, canonical_share_scope_key,
+    ClientStore, HotKeySlot, HotKeychainStore, PenClientRecord, PenLifecycleStatus,
+    canonical_share_scope_key, open_hot_keychain,
 };
 
 use super::runtime::DaemonInner;
@@ -524,23 +524,22 @@ impl DaemonInner {
 
     async fn load_pen_transport_key(&self, rec: &PenClientRecord) -> Option<Ed25519SecretKey> {
         let _guard = self.store_lock.lock().await;
-        let keys_dir = self.config.state_dir.join("keys");
+        let state_dir = self.config.state_dir.clone();
         let group_id = rec.group_id;
         let expected_pubkey = rec.device_pubkey;
         tokio::task::spawn_blocking(move || {
-            let keychain = match LocalFileKeychain::open(keys_dir) {
+            let keychain = match open_hot_keychain(&state_dir) {
                 Ok(kc) => kc,
                 Err(err) => {
                     warn!(
                         group_id = %group_id.to_hex(),
                         %err,
-                        "failed opening LocalFileKeychain while loading pen transport key for embedded hosting"
+                        "failed opening hot keychain while loading pen transport key for embedded hosting"
                     );
                     return None;
                 }
             };
-            let existing = match keychain.load_secret(&KeychainSlot::device_transport_master_seed())
-            {
+            let existing = match keychain.load_hot_secret(&HotKeySlot::DeviceTransportMasterSeed) {
                 Ok(Some(secret)) => secret,
                 Ok(None) => {
                     warn!(

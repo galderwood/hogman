@@ -12,7 +12,7 @@ use hogman_dag::{
 
 use crate::ops::{load_device_hybrid_kem, load_verified_pen_gmk, store_pen_gmk};
 use crate::registry_client::{EntriesMeta, RegistryClient, StoredEntry};
-use crate::state::{ClientStore, KeychainStore, PenClientRecord, PenLifecycleStatus};
+use crate::state::{ClientStore, HotKeychainStore, PenClientRecord, PenLifecycleStatus};
 
 /// User-facing upgrade message returned whenever syncing or decoding a pen fails with
 /// `DagError::CanonicalCbor` (for example, an unknown newer Layer-0 op or field, `#4680` §1).
@@ -410,7 +410,7 @@ pub(crate) async fn fetch_and_unwrap_device_gmk(
 /// Fails closed if this device is revoked, inactive, or the pen is frozen / pending deletion.
 pub async fn load_or_unwrap_verified_pen_gmk(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    keychain: &dyn HotKeychainStore,
     client: &RegistryClient,
     sk_transport: &Ed25519SecretKey,
     state: &AuthorityState,

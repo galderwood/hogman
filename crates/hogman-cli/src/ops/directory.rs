@@ -13,7 +13,7 @@ use hogman_dag::{
 };
 
 use crate::registry_client::RegistryClient;
-use crate::state::{ClientStore, KeychainStore, canonical_share_scope_key};
+use crate::state::{ClientStore, HotKeychainStore, KeychainStore, canonical_share_scope_key};
 
 use super::hostd_config::refresh_hostd_config_pen_slug_binding_locked;
 use super::resolve::resolve_host_device_selector;
@@ -405,7 +405,7 @@ fn state_has_inline_directory(state: &AuthorityState) -> bool {
 
 pub(crate) async fn load_or_hydrate_directory(
     store: &ClientStore,
-    keychain: &dyn KeychainStore,
+    keychain: &dyn HotKeychainStore,
     state: &AuthorityState,
     client_opt: Option<&RegistryClient>,
     sk_owner: &Ed25519SecretKey,

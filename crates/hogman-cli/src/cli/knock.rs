@@ -40,7 +40,9 @@ use crate::ops::{
 use crate::registry_client::RegistryClient;
 #[cfg(test)]
 use crate::state::load_door_secret;
-use crate::state::{ClientStore, LocalFileKeychain, delete_door_secret, list_door_index};
+use crate::state::{
+    ClientStore, DeviceKeychains, delete_door_secret, list_door_index, open_device_keychains,
+};
 
 use super::DEFAULT_REGISTRY_URL;
 use super::style;
@@ -292,7 +294,7 @@ pub async fn run_pobox_open<IO: ApprovePromptIo>(
     io: &mut IO,
 ) -> anyhow::Result<OpenedPoboxDoor> {
     let mut store = ClientStore::open(state_dir.to_path_buf())?;
-    let keychain = LocalFileKeychain::open(state_dir.join("keys"))?;
+    let keychain = open_device_keychains(state_dir)?;
     let _ = sweep_expired_doors(&store, &keychain)?;
     let config = load_config(state_dir, allow_insecure_http)?;
     let resolved = resolve_effective_pen_arg(&store, &config, pen, true)?;
@@ -346,7 +348,7 @@ pub async fn run_pobox_open_show<IO: ApprovePromptIo>(
     io: &mut IO,
 ) -> anyhow::Result<OpenedPoboxDoor> {
     let store = ClientStore::open(state_dir.to_path_buf())?;
-    let keychain = LocalFileKeychain::open(state_dir.join("keys"))?;
+    let keychain = open_device_keychains(state_dir)?;
     let _ = sweep_expired_doors(&store, &keychain)?;
     let config = load_config(state_dir, allow_insecure_http)?;
     let resolved = resolve_effective_pen_arg(&store, &config, pen, true)?;
@@ -464,7 +466,7 @@ async fn close_single_door_for_pen(
     state_dir: &Path,
     allow_insecure_http: bool,
     store: &mut ClientStore,
-    keychain: &LocalFileKeychain,
+    keychain: &DeviceKeychains,
     group_id: hogman_dag::GroupId,
     door_id: &[u8; POBOX_ID_LEN],
 ) -> anyhow::Result<(String, bool)> {
@@ -498,7 +500,7 @@ pub async fn run_pobox_close<IO: ApprovePromptIo>(
     io: &mut IO,
 ) -> anyhow::Result<bool> {
     let mut store = ClientStore::open(state_dir.to_path_buf())?;
-    let keychain = LocalFileKeychain::open(state_dir.join("keys"))?;
+    let keychain = open_device_keychains(state_dir)?;
     let _ = sweep_expired_doors(&store, &keychain)?;
     let now_unix = unix_now_secs();
 
@@ -805,7 +807,7 @@ pub async fn run_pobox_knock<IO: ApprovePromptIo>(
     }
 
     let mut store = ClientStore::open(state_dir.to_path_buf())?;
-    let keychain = LocalFileKeychain::open(state_dir.join("keys"))?;
+    let keychain = open_device_keychains(state_dir)?;
     let _ = sweep_expired_doors(&store, &keychain)?;
     let config = load_config(state_dir, allow_insecure_http)?;
 
@@ -959,7 +961,7 @@ pub async fn run_pobox_device_add<IO: ApprovePromptIo>(
     io: &mut IO,
 ) -> anyhow::Result<usize> {
     let mut store = ClientStore::open(state_dir.to_path_buf())?;
-    let keychain = LocalFileKeychain::open(state_dir.join("keys"))?;
+    let keychain = open_device_keychains(state_dir)?;
     let _ = sweep_expired_doors(&store, &keychain)?;
     let config = load_config(state_dir, allow_insecure_http)?;
     let resolved = resolve_effective_pen_arg(&store, &config, pen, true)?;
@@ -1092,7 +1094,7 @@ pub async fn run_pobox_approve<IO: ApprovePromptIo>(
     io: &mut IO,
 ) -> anyhow::Result<usize> {
     let mut store = ClientStore::open(state_dir.to_path_buf())?;
-    let keychain = LocalFileKeychain::open(state_dir.join("keys"))?;
+    let keychain = open_device_keychains(state_dir)?;
     let _ = sweep_expired_doors(&store, &keychain)?;
     let config = load_config(state_dir, allow_insecure_http)?;
     let resolved = resolve_effective_pen_arg(&store, &config, pen, true)?;
@@ -1446,6 +1448,7 @@ mod tests {
     };
 
     use super::*;
+    use crate::state::LocalFileKeychain;
 
     struct ScriptedIo {
         prompts: String,

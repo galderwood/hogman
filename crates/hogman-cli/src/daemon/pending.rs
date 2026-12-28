@@ -13,7 +13,7 @@ use hogman_dag::GroupId;
 
 use crate::ops;
 use crate::state::{
-    ClientStore, KeychainSlot, KeychainStore, LocalFileKeychain, PenLifecycleStatus,
+    ClientStore, HotKeySlot, HotKeychainStore, PenLifecycleStatus, open_hot_keychain,
 };
 
 use super::reconcile::LockFreeSyncOutcome;
@@ -55,10 +55,10 @@ impl DaemonInner {
                 if !removed_pending {
                     return false;
                 }
-                match LocalFileKeychain::open(state_dir.join("keys")) {
+                match open_hot_keychain(&state_dir) {
                     Ok(keychain) => {
                         if let Err(err) =
-                            keychain.delete_secret(&KeychainSlot::device_hybrid_kem(gid))
+                            keychain.delete_hot_secret(&HotKeySlot::DeviceHybridKem(gid))
                         {
                             warn!(
                                 group_id = %gid.to_hex(),
@@ -66,7 +66,7 @@ impl DaemonInner {
                                 "failed deleting device hybrid KEM key for expired pending-join pen"
                             );
                         }
-                        if let Err(err) = keychain.delete_secret(&KeychainSlot::pen_gmk(gid)) {
+                        if let Err(err) = keychain.delete_hot_secret(&HotKeySlot::PenGmk(gid)) {
                             warn!(
                                 group_id = %gid.to_hex(),
                                 %err,
@@ -78,7 +78,7 @@ impl DaemonInner {
                         warn!(
                             group_id = %gid.to_hex(),
                             %err,
-                            "failed opening LocalFileKeychain to wipe expired pending-join pen secrets"
+                            "failed opening hot keychain to wipe expired pending-join pen secrets"
                         );
                     }
                 }

@@ -24,9 +24,13 @@ use super::fs_security::{
     acquire_state_lock_exclusive, acquire_state_lock_shared, atomic_write_private,
     ensure_private_dir, read_private_file_bounded_readonly, wipe_and_remove_private_file,
 };
+use super::keychain::{
+    OwnerKeyAccess, OwnerKeyVaultStore, OwnerVaultInspection,
+    inspect_owner_state_from_owner_slots, try_load_unattended_from_owner_slots,
+};
 use super::types::{
-    KeySyncPolicy, KeychainSlot, KeychainStore, PenClientRecord, PenLifecycleStatus,
-    PendingSignedOp,
+    HotKeySlot, HotKeychainStore, KeySyncPolicy, KeychainSlot, KeychainStore, OwnerKeySlot,
+    PenClientRecord, PenLifecycleStatus, PendingSignedOp,
 };
 
 /// In-memory zeroizing [`KeychainStore`] for deterministic unit and integration tests.
@@ -49,6 +53,52 @@ impl InMemoryKeychain {
     /// Creates an empty in-memory keychain.
     pub fn new() -> Self {
         Self::default()
+    }
+}
+
+impl HotKeychainStore for InMemoryKeychain {
+    fn store_hot_secret(
+        &self,
+        slot: &HotKeySlot,
+        policy: KeySyncPolicy,
+        secret: &[u8],
+    ) -> Result<()> {
+        self.store_secret(&slot.to_keychain_slot(), policy, secret)
+    }
+
+    fn load_hot_secret(&self, slot: &HotKeySlot) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        self.load_secret(&slot.to_keychain_slot())
+    }
+
+    fn delete_hot_secret(&self, slot: &HotKeySlot) -> Result<()> {
+        self.delete_secret(&slot.to_keychain_slot())
+    }
+}
+
+impl OwnerKeyVaultStore for InMemoryKeychain {
+    fn inspect_owner_state(&self, group_id: GroupId) -> Result<OwnerVaultInspection> {
+        inspect_owner_state_from_owner_slots(self, group_id)
+    }
+
+    fn try_load_unattended(&self, group_id: GroupId) -> Result<OwnerKeyAccess> {
+        try_load_unattended_from_owner_slots(self, group_id)
+    }
+
+    fn store_owner_secret(
+        &self,
+        slot: &OwnerKeySlot,
+        policy: KeySyncPolicy,
+        secret: &[u8],
+    ) -> Result<()> {
+        self.store_secret(&slot.to_keychain_slot(), policy, secret)
+    }
+
+    fn load_owner_secret(&self, slot: &OwnerKeySlot) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        self.load_secret(&slot.to_keychain_slot())
+    }
+
+    fn delete_owner_secret(&self, slot: &OwnerKeySlot) -> Result<()> {
+        self.delete_secret(&slot.to_keychain_slot())
     }
 }
 
@@ -117,10 +167,56 @@ impl LocalFileKeychain {
 }
 
 /// Maximum permitted byte size of a single local keychain secret file (`64 KiB`).
-const MAX_KEYCHAIN_SECRET_FILE_BYTES: usize = 64 * 1024;
+pub(super) const MAX_KEYCHAIN_SECRET_FILE_BYTES: usize = 64 * 1024;
 
 /// Maximum permitted byte size of a persisted pending signed op file (`2 MiB`).
 const MAX_PENDING_OP_FILE_BYTES: usize = 2 * 1024 * 1024;
+
+impl HotKeychainStore for LocalFileKeychain {
+    fn store_hot_secret(
+        &self,
+        slot: &HotKeySlot,
+        policy: KeySyncPolicy,
+        secret: &[u8],
+    ) -> Result<()> {
+        self.store_secret(&slot.to_keychain_slot(), policy, secret)
+    }
+
+    fn load_hot_secret(&self, slot: &HotKeySlot) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        self.load_secret(&slot.to_keychain_slot())
+    }
+
+    fn delete_hot_secret(&self, slot: &HotKeySlot) -> Result<()> {
+        self.delete_secret(&slot.to_keychain_slot())
+    }
+}
+
+impl OwnerKeyVaultStore for LocalFileKeychain {
+    fn inspect_owner_state(&self, group_id: GroupId) -> Result<OwnerVaultInspection> {
+        inspect_owner_state_from_owner_slots(self, group_id)
+    }
+
+    fn try_load_unattended(&self, group_id: GroupId) -> Result<OwnerKeyAccess> {
+        try_load_unattended_from_owner_slots(self, group_id)
+    }
+
+    fn store_owner_secret(
+        &self,
+        slot: &OwnerKeySlot,
+        policy: KeySyncPolicy,
+        secret: &[u8],
+    ) -> Result<()> {
+        self.store_secret(&slot.to_keychain_slot(), policy, secret)
+    }
+
+    fn load_owner_secret(&self, slot: &OwnerKeySlot) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        self.load_secret(&slot.to_keychain_slot())
+    }
+
+    fn delete_owner_secret(&self, slot: &OwnerKeySlot) -> Result<()> {
+        self.delete_secret(&slot.to_keychain_slot())
+    }
+}
 
 impl KeychainStore for LocalFileKeychain {
     fn store_secret(
@@ -1039,7 +1135,7 @@ impl ClientStore {
     /// have its newly stored `GMK` deleted by a stale snapshot. Attempts every non-`Active` pen
     /// even if one deletion fails, returning the first error encountered. Returns the count of
     /// non-`Active` pens swept cleanly.
-    pub fn sweep_non_active_pen_gmks(&self, keychain: &dyn KeychainStore) -> Result<usize> {
+    pub fn sweep_non_active_pen_gmks(&self, keychain: &dyn HotKeychainStore) -> Result<usize> {
         let _lock = acquire_state_lock_exclusive(&self.root_dir)?;
         let pens = read_persisted_pens(&self.root_dir)?;
         let mut swept = 0usize;
@@ -1050,7 +1146,7 @@ impl ClientStore {
                 PenLifecycleStatus::Frozen { .. }
                 | PenLifecycleStatus::Quarantined { .. }
                 | PenLifecycleStatus::PendingDelete { .. } => {
-                    match keychain.delete_secret(&KeychainSlot::pen_gmk(*gid)) {
+                    match keychain.delete_hot_secret(&HotKeySlot::PenGmk(*gid)) {
                         Ok(()) => swept += 1,
                         Err(err) => {
                             if first_err.is_none() {

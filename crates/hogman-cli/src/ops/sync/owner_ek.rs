@@ -10,11 +10,11 @@ use hogman_dag::{
 use crate::ops::directory::{load_or_hydrate_directory, publish_directory_with_state};
 use crate::ops::sync_reconstruct::sync_authority_state_from_registry;
 use crate::ops::{
-    delete_pending_owner_kem_keypair, load_owner_kem_keypair_opt, load_owner_secret_key_opt,
+    delete_pending_owner_kem_keypair, load_owner_kem_keypair_opt,
     load_pending_owner_kem_keypair_opt, store_owner_kem_keypair, store_pending_owner_kem_keypair,
 };
 use crate::registry_client::RegistryClient;
-use crate::state::{ClientStore, KeychainStore, PenLifecycleStatus};
+use crate::state::{ClientStore, KeychainStore, OwnerKeyAccess, PenLifecycleStatus};
 
 use super::{PreparedPenSync, SyncPenOutcome};
 
@@ -122,8 +122,9 @@ async fn maybe_upgrade_legacy_owner_ek_inner(
         }
 
         // Load `sk_owner` strictly when promotion or directory publication is actually required.
-        let Some(sk_owner) = load_owner_secret_key_opt(keychain, group_id)? else {
-            return Ok(());
+        let sk_owner = match keychain.try_load_unattended(group_id)? {
+            OwnerKeyAccess::Unlocked(keys) => keys.sk_owner,
+            OwnerKeyAccess::Absent | OwnerKeyAccess::Locked(_) => return Ok(()),
         };
         if sk_owner.public_key() != state.pk_owner() {
             return Ok(());
@@ -180,8 +181,9 @@ async fn maybe_upgrade_legacy_owner_ek_inner(
 
     // Legacy pre-v0.2.2 pen (`state.owner_ek_hash().is_none()`): load `sk_owner` to check active
     // ownership and auto-commit `CommitOwnerEk` + publish `DirectorySnapshot.owner_ek`.
-    let Some(sk_owner) = load_owner_secret_key_opt(keychain, group_id)? else {
-        return Ok(());
+    let sk_owner = match keychain.try_load_unattended(group_id)? {
+        OwnerKeyAccess::Unlocked(keys) => keys.sk_owner,
+        OwnerKeyAccess::Absent | OwnerKeyAccess::Locked(_) => return Ok(()),
     };
     if sk_owner.public_key() != state.pk_owner() {
         return Ok(());

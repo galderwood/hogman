@@ -26,12 +26,13 @@ use crate::ops::{
     ActiveSubscriptionBlocked, PenDeleteSummary, apply_pinned_relay_hint, canonical_relay_url_str,
     collect_directory_relay_urls, ensure_not_pen_owner_for_leave, ensure_owner_ek_on_directory,
     execute_leave_pen, execute_pen_cancel_delete, execute_pen_delete, inspect_pen_for_delete,
-    load_owner_secret_key, load_owner_secret_key_opt, load_verified_pen_gmk, resolve_pen,
+    load_owner_secret_key, load_verified_pen_gmk, resolve_pen,
     unix_now_secs,
 };
 use crate::registry_client::{RegistryClient, RegistryClientError};
 use crate::state::{
-    ClientStore, LocalFileKeychain, PenLifecycleStatus, validate_control_plane_url,
+    ClientStore, OwnerKeyVaultStore, PenLifecycleStatus, open_device_keychains,
+    validate_control_plane_url,
 };
 
 use super::init::{AdmissionInput, load_admission_input};
@@ -191,7 +192,7 @@ pub(super) async fn run_pen_delete_with_io<IO: ApprovePromptIo>(
     }
 
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+    let keychain = open_device_keychains(&ctx.state_dir)?;
     let summary = inspect_pen_for_delete(
         &store,
         &keychain,
@@ -428,19 +429,19 @@ pub(super) async fn run_pen_cancel_delete_with_io<IO: ApprovePromptIo>(
     }
 
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+    let keychain = open_device_keychains(&ctx.state_dir)?;
     let rec = resolve_pen(&store, &pen)?.clone();
     let effective_pk_owner = store
         .load_pen_authority_log_readonly(&rec.group_id)
         .ok()
         .flatten()
         .map_or(rec.pk_owner, |st| st.pk_owner());
-    let has_local_owner_key = load_owner_secret_key_opt(&keychain, rec.group_id)?
-        .is_some_and(|sk| sk.public_key() == effective_pk_owner);
 
+    // Check `--phrase-file` / `--recovery` BEFORE inspecting or touching `owner_vault` so
+    // recovery-based cancel-delete never prompts for or depends on a locked/corrupt vault (`I-137`).
     let recovery_phrase = if let Some(ref path) = phrase_file {
         Some(read_recovery_phrase_from_file(path)?)
-    } else if recovery || !has_local_owner_key {
+    } else if recovery {
         if !interactive {
             bail!("non-interactive recovery cancel-delete requires --phrase-file <path|->");
         }
@@ -462,7 +463,35 @@ pub(super) async fn run_pen_cancel_delete_with_io<IO: ApprovePromptIo>(
         };
         Some(parsed?)
     } else {
-        None
+        let has_local_owner_key = keychain
+            .owner()
+            .inspect_owner_state(rec.group_id)?
+            .matches_active_owner(&effective_pk_owner)
+            .unwrap_or(false);
+        if !has_local_owner_key {
+            if !interactive {
+                bail!("non-interactive recovery cancel-delete requires --phrase-file <path|->");
+            }
+            let parsed = if use_no_echo_stdin {
+                let line = read_secret_line_no_echo_with_fallback(
+                    "Enter 24-word BIP-39 recovery phrase: ",
+                    "pass the recovery phrase via --phrase-file instead",
+                )
+                .await?;
+                RecoveryPhrase::parse(line.trim())
+            } else {
+                io.write_prompt("Enter 24-word BIP-39 recovery phrase: ")?;
+                let Some(mut line) = io.read_line()? else {
+                    bail!("canceled (EOF)");
+                };
+                let res = RecoveryPhrase::parse(line.trim());
+                line.zeroize();
+                res
+            };
+            Some(parsed?)
+        } else {
+            None
+        }
     };
 
     let out = execute_pen_cancel_delete(
@@ -557,7 +586,7 @@ async fn run_leave_pen_with_io<IO: ApprovePromptIo>(
     io: &mut IO,
 ) -> anyhow::Result<()> {
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+    let keychain = open_device_keychains(&ctx.state_dir)?;
     let rec = resolve_pen(&store, &pen)?.clone();
     let slug = sanitize_cli_display(&rec.pen_slug);
 
@@ -665,7 +694,7 @@ pub(super) async fn run_pen_register(
         signup_url,
     } = args;
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+    let keychain = open_device_keychains(&ctx.state_dir)?;
     let rec = resolve_pen(&store, &pen)?.clone();
     if !matches!(rec.status, PenLifecycleStatus::Active) {
         bail!(

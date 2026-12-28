@@ -20,7 +20,7 @@ use crate::ops::{
 };
 use crate::registry_client::RegistryClient;
 use crate::state::{
-    ClientStore, KeychainStore, PenClientRecord, PenLifecycleStatus, decode_hybrid_kem_keypair,
+    ClientStore, HotKeychainStore, PenClientRecord, PenLifecycleStatus, decode_hybrid_kem_keypair,
     load_door_secret,
 };
 
@@ -89,7 +89,7 @@ fn ensure_joinable_pen(store: &ClientStore, gid: &GroupId, pen_slug: &str) -> an
 #[allow(clippy::too_many_arguments)]
 pub async fn submit_pobox_knock(
     store: &mut ClientStore,
-    keychain: &dyn KeychainStore,
+    keychain: &dyn HotKeychainStore,
     client: &RegistryClient,
     raw_key: &str,
     raw_handle: &str,
@@ -342,7 +342,7 @@ pub struct DoorDropsBatch {
 /// with `open_door_drop` (recording invalid/tampered drop IDs safely), and computes full-transcript
 /// 6-digit SAS codes.
 pub async fn fetch_and_verify_door_drops(
-    keychain: &dyn KeychainStore,
+    keychain: &dyn HotKeychainStore,
     client: &RegistryClient,
     sk_opener: &Ed25519SecretKey,
     door_id: &[u8; POBOX_ID_LEN],

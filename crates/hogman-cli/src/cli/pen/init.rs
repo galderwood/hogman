@@ -47,8 +47,8 @@ use crate::ops::{
 use crate::registry_client::RegistryClient;
 use crate::state::{
     AutoRenewGrantRecord, AutoRenewScope, ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore,
-    LocalFileKeychain, PenClientRecord, assert_owner_transport_key_separation,
-    is_loopback_control_plane_host, validate_control_plane_url,
+    PenClientRecord, assert_owner_transport_key_separation, is_loopback_control_plane_host,
+    open_device_keychains, validate_control_plane_url,
 };
 
 use super::recovery::{emit_recovery_phrase_callout, run_with_recovery_phrase_guard};
@@ -533,7 +533,7 @@ pub(in crate::cli) async fn run_init_with_verbosity(
         parse_and_validate_relays(&all_relay_strs, ctx.allow_insecure_http)?;
 
         let store = ClientStore::open(ctx.state_dir.clone())?;
-        let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+        let keychain = open_device_keychains(&ctx.state_dir)?;
 
         let sk_owner = Ed25519SecretKey::generate()?;
         let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(

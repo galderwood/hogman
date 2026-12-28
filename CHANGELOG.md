@@ -6,6 +6,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed
+- `hogman-cli`: replaced hardcoded bright-white (`\x1b[1;97m`) and bright-accent (`\x1b[1;91m`–`\x1b[1;96m`) ANSI sequences in `format_recovery_phrase_callout` and `cli/style.rs` with light- and dark-terminal-safe bold default foreground (`\x1b[1;39m`) and standard non-bold ANSI colors (`\x1b[31m`–`\x1b[36m`), so the one-time 24-word recovery phrase and CLI status/error labels stay legible on light-background terminals such as default macOS `Terminal.app` while preserving `NO_COLOR` and non-TTY plain output.
+- `hogman-cli`: validated `hogman share <name> <target>` share names upfront with plain-English URL-label, reserved-name, and argument-order guidance (explaining `hogman share <name> /path/to/folder` and `--pen <pen>` when `<name>` contains `/` or starts with `.`/`~`) instead of surfacing the raw `hogman-dag` regex error.
+
 ## [0.2.12] - 2026-12-28
 
 ### Added

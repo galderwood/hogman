@@ -234,6 +234,33 @@ fn is_bare_host_port(s: &str) -> bool {
     false
 }
 
+/// Validates a CLI share `<name>` argument against `hogman-dag`'s canonical share slug rules
+/// and returns plain-English guidance (including argument-order hints when the user passes a
+/// path or `<pen>/<name>` as the first argument, `#6030`).
+pub(super) fn validate_cli_share_name(name: &str) -> anyhow::Result<()> {
+    if hogman_dag::names::validate_share_slug(name).is_ok() {
+        return Ok(());
+    }
+    let safe = sanitize_cli_display(name);
+    if hogman_dag::names::is_reserved_share_slug(name) {
+        bail!(
+            "invalid share name '{safe}': '{safe}' is reserved (reserved names: home, admin, console, _psl, _dmarc, and names starting with 'ns'). Pick another 3-20 character name such as 'docs' or 'photos'."
+        );
+    }
+    if name.contains('/')
+        || name.contains('\\')
+        || name.starts_with('.')
+        || name.starts_with('~')
+    {
+        bail!(
+            "invalid share name '{safe}': <name> is the short URL label (https://<name>--<pen>.p.hogpen.network), 3-20 lowercase letters, digits, or single hyphens (no '/').\nTo share a local folder, put the path second: hogman share <name> /path/to/folder\nTo target a specific pen, use: --pen <pen>"
+        );
+    }
+    bail!(
+        "invalid share name '{safe}': <name> is the short URL label (https://<name>--<pen>.p.hogpen.network), 3-20 lowercase letters, digits, or single hyphens, starting and ending with a letter or digit (no '--')."
+    );
+}
+
 pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Result<()> {
     if let Some(action) = args.action {
         return run_share_subcommand(ctx, action).await;
@@ -244,8 +271,14 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
             "usage: `hogman share <name> <target> [--pen <pen>]` or `hogman share <list|assign>`"
         );
     };
+    validate_cli_share_name(&name)?;
     let Some(raw_target) = args.target else {
-        bail!("missing <target> for `hogman share {name} <target>`");
+        bail!(
+            "missing <target> for `hogman share {} <target>` (e.g., `hogman share {} /path/to/folder` or `hogman share {} http://127.0.0.1:8080`)",
+            sanitize_cli_display(&name),
+            sanitize_cli_display(&name),
+            sanitize_cli_display(&name),
+        );
     };
 
     let target = infer_publish_target_with_identity_headers(

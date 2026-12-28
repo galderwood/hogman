@@ -1340,9 +1340,13 @@ fn recovery_phrase_callout_formats_ansi_box_for_tty_and_plain_text_for_no_color_
     assert!(!super::pen::should_use_color(false, None));
 
     let colored = super::pen::format_recovery_phrase_callout(&phrase, true);
-    assert!(colored.contains("\x1b[1;93m"));
-    assert!(colored.contains("\x1b[1;97m"));
+    assert!(colored.contains("\x1b[33m"));
+    assert!(colored.contains("\x1b[1;39m"));
     assert!(colored.contains("\x1b[0m"));
+    assert!(
+        !colored.contains("\x1b[1;93m") && !colored.contains("\x1b[1;97m"),
+        "recovery phrase callout must not hardcode bright-yellow or bright-white foregrounds (#6029)"
+    );
     assert!(colored.contains("╔") && colored.contains("║") && colored.contains("╚"));
     assert!(
         colored
@@ -3215,7 +3219,7 @@ fn format_cli_error_renders_causes_redacts_tokens_and_colors_on_tty() {
     assert!(!rendered_plain.contains("secret_token"));
 
     let rendered_color = format_cli_error(&nested, true, Some(WRAP_WIDTH));
-    assert!(rendered_color.contains("\x1b[1;91mError:\x1b[0m"));
+    assert!(rendered_color.contains("\x1b[31mError:\x1b[0m"));
     assert!(rendered_color.contains("\x1b[2mCaused by:\x1b[0m"));
 }
 
@@ -3263,9 +3267,53 @@ fn doctor_report_render_summary_alignment_bullets_and_wrapping() {
     );
 
     let colored = report.render_with_color(true);
-    assert!(colored.contains("\x1b[1;92m[OK]\x1b[0m  "));
-    assert!(colored.contains("\x1b[1;93m[WARN]\x1b[0m"));
-    assert!(colored.contains("\x1b[1;91m[FAIL]\x1b[0m"));
+    assert!(colored.contains("\x1b[32m[OK]\x1b[0m  "));
+    assert!(colored.contains("\x1b[33m[WARN]\x1b[0m"));
+    assert!(colored.contains("\x1b[31m[FAIL]\x1b[0m"));
+}
+
+#[test]
+fn cli_share_name_validation_emits_plain_english_hints_for_paths_and_reserved_names() {
+    super::share::validate_cli_share_name("photos").unwrap();
+    super::share::validate_cli_share_name("my-app-1").unwrap();
+
+    // Slash / path-like first arg explains `<name> <target>` order and `--pen`.
+    for bad_path in ["uqz9cy4k/shared", "/tmp/site", "./docs", "~/photos"] {
+        let err = super::share::validate_cli_share_name(bad_path)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("hogman share <name> /path/to/folder") && err.contains("--pen <pen>"),
+            "expected folder order + --pen hint for {bad_path:?}, got: {err}"
+        );
+        assert!(
+            !err.contains("^[a-z0-9]"),
+            "error for {bad_path:?} must not expose raw regex: {err}"
+        );
+    }
+
+    // Reserved names explain the reserved list cleanly.
+    for reserved in ["admin", "home", "nsfiles"] {
+        let err = super::share::validate_cli_share_name(reserved)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("reserved") && err.contains("starting with 'ns'"),
+            "expected reserved-name hint for {reserved:?}, got: {err}"
+        );
+    }
+
+    // Generic invalid slugs explain length/charset rules without raw regex.
+    for bad_slug in ["ab", "My_App", "foo--bar", "-bad"] {
+        let err = super::share::validate_cli_share_name(bad_slug)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("3-20 lowercase letters, digits, or single hyphens")
+                && !err.contains("^[a-z0-9]"),
+            "expected plain-English rule hint for {bad_slug:?}, got: {err}"
+        );
+    }
 }
 
 #[test]

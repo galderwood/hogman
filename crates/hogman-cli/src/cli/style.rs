@@ -8,11 +8,17 @@ use std::io::IsTerminal;
 
 pub const ANSI_RESET: &str = "\x1b[0m";
 pub const ANSI_DIM: &str = "\x1b[2m";
-pub const ANSI_RED: &str = "\x1b[1;91m";
-pub const ANSI_GREEN: &str = "\x1b[1;92m";
-pub const ANSI_GOLD: &str = "\x1b[1;93m";
-pub const ANSI_CYAN: &str = "\x1b[1;96m";
-pub const ANSI_WHITE: &str = "\x1b[1;97m";
+/// Bold using the terminal's own default foreground (`39`), staying high-contrast on both
+/// light-background (e.g. macOS Terminal.app "Basic") and dark-background terminals without
+/// leaking prior colors (`#6029`).
+pub const ANSI_BOLD: &str = "\x1b[1;39m";
+/// Standard theme-aware ANSI colors (31-36 without `1;` bold, so macOS Terminal.app's default
+/// "Use bright colors for bold text" setting does not wash them out to pastel/pale yellow on
+/// light backgrounds).
+pub const ANSI_RED: &str = "\x1b[31m";
+pub const ANSI_GREEN: &str = "\x1b[32m";
+pub const ANSI_GOLD: &str = "\x1b[33m";
+pub const ANSI_CYAN: &str = "\x1b[36m";
 
 /// Standard human-mode prose wrap width for CLI output.
 pub const WRAP_WIDTH: usize = 78;
@@ -55,7 +61,7 @@ pub(crate) fn dim(text: &str, use_color: bool) -> String {
 }
 
 pub(crate) fn heading(text: &str, use_color: bool) -> String {
-    wrap(ANSI_WHITE, text, use_color)
+    wrap(ANSI_BOLD, text, use_color)
 }
 
 pub(crate) fn pen_name(text: &str, use_color: bool) -> String {
@@ -240,8 +246,28 @@ mod tests {
 
         assert!(dim("seq=1", true).contains("\x1b[2m"));
         assert!(dim("seq=1", true).ends_with("\x1b[0m"));
-        assert!(code("482-917", true).contains("\x1b[1;93m"));
+        assert!(heading("Pen status", true).contains("\x1b[1;39m"));
+        assert!(heading("Pen status", true).ends_with("\x1b[0m"));
+        assert!(code("482-917", true).contains("\x1b[33m"));
         assert!(code("482-917", true).ends_with("\x1b[0m"));
+
+        // Never emit hardcoded bright/white 90-97 foreground codes that vanish on light terminals (#6029).
+        for styled in [
+            heading("Heading", true),
+            pen_name("k7m2x9q4", true),
+            url("https://home.p.hogpen.network/", true),
+            code("482-917", true),
+            ok("[OK]", true),
+            warn("[WARN]", true),
+            error("[FAIL]", true),
+        ] {
+            for bright in ["91m", "92m", "93m", "96m", "97m"] {
+                assert!(
+                    !styled.contains(bright),
+                    "styled CLI output must not hardcode bright code {bright}: {styled:?}"
+                );
+            }
+        }
     }
 
     #[test]

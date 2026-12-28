@@ -87,7 +87,8 @@ where
 /// Formats the 24-word offline recovery phrase callout shown once during `hogman init`.
 ///
 /// When `use_color` is `true` (interactive TTY with `NO_COLOR` unset/empty), renders a
-/// high-contrast ANSI box with bold bright-yellow border/header and bold bright-white wrapped words.
+/// light- and dark-theme-safe ANSI box using standard theme-aware yellow border (`\x1b[33m`) and
+/// bold default foreground (`\x1b[1;39m`) for both the header and all 24 recovery words (`#6029`).
 /// When `use_color` is `false` (piped output or `NO_COLOR` set), emits clean plain text with
 /// zero ANSI escape sequences.
 pub(crate) fn format_recovery_phrase_callout(phrase: &str, use_color: bool) -> Zeroizing<String> {
@@ -104,9 +105,7 @@ pub(crate) fn format_recovery_phrase_callout(phrase: &str, use_color: bool) -> Z
 
     const HEADER: &str =
         "IMPORTANT — WRITE DOWN YOUR 24-WORD OFFLINE RECOVERY PHRASE (SHOWN ONCE):";
-    const ANSI_GOLD: &str = "\x1b[1;93m";
-    const ANSI_WHITE: &str = "\x1b[1;97m";
-    const ANSI_RESET: &str = "\x1b[0m";
+    use crate::cli::style::{ANSI_BOLD, ANSI_GOLD, ANSI_RESET};
 
     let mut wrapped_lines: Vec<Zeroizing<String>> = Vec::new();
     for chunk in words.chunks(6) {
@@ -128,7 +127,7 @@ pub(crate) fn format_recovery_phrase_callout(phrase: &str, use_color: bool) -> Z
     out.push_str(&format!("{ANSI_GOLD}╔{horiz}╗{ANSI_RESET}\n"));
     let header_pad = " ".repeat(inner_width.saturating_sub(HEADER.chars().count()));
     out.push_str(&format!(
-        "{ANSI_GOLD}║ {HEADER}{header_pad} ║{ANSI_RESET}\n"
+        "{ANSI_GOLD}║ {ANSI_BOLD}{HEADER}{header_pad}{ANSI_GOLD} ║{ANSI_RESET}\n"
     ));
     out.push_str(&format!(
         "{ANSI_GOLD}║ {} ║{ANSI_RESET}\n",
@@ -138,7 +137,7 @@ pub(crate) fn format_recovery_phrase_callout(phrase: &str, use_color: bool) -> Z
         let pad = " ".repeat(inner_width.saturating_sub(line.chars().count()));
         out.push_str(ANSI_GOLD);
         out.push_str("║ ");
-        out.push_str(ANSI_WHITE);
+        out.push_str(ANSI_BOLD);
         out.push_str(line);
         out.push_str(&pad);
         out.push_str(ANSI_GOLD);

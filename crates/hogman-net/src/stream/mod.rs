@@ -96,13 +96,29 @@ fn stream_direct_idle_timeout() -> IdleTimeout {
 
 /// Builds the fail-closed endpoint-level [`QuicTransportConfig`] used by
 /// [`crate::endpoint::ManagedPenEndpoint`] (`8 MiB` stream rx / `256 KiB` initial conn rx /
-/// `8 MiB` send, `5 s` QUIC keepalive, `90 s` max idle).
+/// `8 MiB` send, keeping `iroh 1.7.0`'s default `30 s` `max_idle_timeout` rather than `90 s`
+/// for non-stream `hogman-mobile` / `ALPN_WEB` endpoints, `#5974`).
+///
+/// Note: `iroh 1.7.0`'s `QuicTransportConfig::builder()` itself defaults to `5 s`
+/// `keep_alive_interval` / `default_path_keep_alive_interval` (`QuicTransportConfigBuilder` does
+/// not expose `None`), and `hogman-mobile` explicitly tears down proxies/endpoints on `stop_scope`,
+/// `on_background`, and `shutdown_all`.
 ///
 /// QUIC enforces `min(conn_max_data, stream_max_data)`, so every peer is capped to `256 KiB`
 /// until `HostdServer` promotes the connection after ACL (and `DirectIp` for `ALPN_STREAM`).
-/// Includes the `5 s` keepalive / `90 s` idle timeout so PQ 2-packet ClientHellos hitting the
-/// non-relayed endpoint fallback config also maintain active NAT mappings (`#5962`).
 pub fn endpoint_default_transport_config() -> QuicTransportConfig {
+    QuicTransportConfig::builder()
+        .stream_receive_window(VarInt::from_u32(STREAM_DIRECT_STREAM_RECEIVE_WINDOW_BYTES))
+        .receive_window(VarInt::from_u32(ENDPOINT_INITIAL_RECEIVE_WINDOW_BYTES))
+        .send_window(WEB_SEND_WINDOW_BYTES)
+        .build()
+}
+
+/// Builds the server-side direct-stream multi-ALPN fallback [`QuicTransportConfig`] used by
+/// `HostdServer` for 2-packet PQ ClientHellos when at least one `ALPN_STREAM` listener is
+/// active and all stream services are `direct_only` (`8 MiB` stream rx / `256 KiB` initial
+/// conn rx / `8 MiB` send, `5 s` QUIC keepalive, `90 s` max idle, `#5962`/`#5974`).
+pub fn endpoint_stream_direct_fallback_transport_config() -> QuicTransportConfig {
     QuicTransportConfig::builder()
         .default_path_keep_alive_interval(STREAM_KEEP_ALIVE_INTERVAL)
         .keep_alive_interval(STREAM_KEEP_ALIVE_INTERVAL)
@@ -509,36 +525,40 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_default_transport_config_sets_pq_fallback_keepalive_and_idle_bounds() {
-        // `#5962`: PQ 2-packet ClientHellos that fall back to `endpoint_default_transport_config()`
-        // MUST receive the same 5 s keepalive and 90 s max idle timeout as the relay-clamped
-        // fallback config and dedicated `ALPN_STREAM` configs.
+    fn endpoint_default_keeps_30s_idle_while_stream_pq_fallbacks_enforce_5s_and_90s() {
+        // `#5974`: `endpoint_default_transport_config()` is inherited by `hogman-mobile` and
+        // `ALPN_WEB` endpoints; keep `iroh 1.7.0`'s default 30 s `max_idle_timeout` (note `iroh`
+        // itself defaults `keep_alive_interval` to `Some(5s)` inside `QuicTransportConfig::builder()`).
         let default_dbg = format!("{:?}", endpoint_default_transport_config());
         assert!(
-            default_dbg.contains("keep_alive_interval: Some(5s)"),
-            "endpoint_default_transport_config missing 5s keep_alive_interval: {default_dbg}"
-        );
-        assert!(
-            default_dbg.contains("default_path_keep_alive_interval: Some(5s)"),
-            "endpoint_default_transport_config missing 5s default_path_keep_alive_interval: {default_dbg}"
-        );
-        assert!(
-            default_dbg.contains("max_idle_timeout: Some(90000)"),
-            "endpoint_default_transport_config missing 90s max_idle_timeout: {default_dbg}"
+            default_dbg.contains("max_idle_timeout: Some(30000)"),
+            "endpoint_default_transport_config should keep iroh's 30s default max_idle_timeout: {default_dbg}"
         );
         assert!(
             default_dbg.contains("receive_window: 262144"),
             "endpoint_default_transport_config must keep 256 KiB fail-closed initial receive_window: {default_dbg}"
         );
 
-        let relay_dbg = format!("{:?}", endpoint_relay_clamped_fallback_transport_config());
-        assert!(
-            relay_dbg.contains("keep_alive_interval: Some(5s)")
-                && relay_dbg.contains("default_path_keep_alive_interval: Some(5s)")
-                && relay_dbg.contains("max_idle_timeout: Some(90000)")
-                && relay_dbg.contains("receive_window: 262144"),
-            "endpoint_relay_clamped_fallback_transport_config mismatch: {relay_dbg}"
-        );
+        // `#5962`/`#5974`: Server-side `HostdServer` PQ 2-packet fallback configs (used only when
+        // `ALPN_STREAM` listeners are registered) MUST enforce 5 s keepalive and 90 s max idle.
+        for (name, cfg_dbg) in [
+            (
+                "endpoint_stream_direct_fallback_transport_config",
+                format!("{:?}", endpoint_stream_direct_fallback_transport_config()),
+            ),
+            (
+                "endpoint_relay_clamped_fallback_transport_config",
+                format!("{:?}", endpoint_relay_clamped_fallback_transport_config()),
+            ),
+        ] {
+            assert!(
+                cfg_dbg.contains("keep_alive_interval: Some(5s)")
+                    && cfg_dbg.contains("default_path_keep_alive_interval: Some(5s)")
+                    && cfg_dbg.contains("max_idle_timeout: Some(90000)")
+                    && cfg_dbg.contains("receive_window: 262144"),
+                "{name} mismatch: {cfg_dbg}"
+            );
+        }
     }
 
     #[tokio::test]

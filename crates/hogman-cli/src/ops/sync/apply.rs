@@ -99,6 +99,7 @@ pub fn apply_pen_sync_result_split(
                 },
                 |q_rec, root_dir| {
                     let delete_res = hot.delete_hot_secret(&HotKeySlot::PenGmk(group_id));
+                    let wakes_res = crate::state::wipe_pen_wakes_file_locked(root_dir, &group_id);
                     let pending_res = reconcile_staged_pending_owner_keys(owner, group_id, &state)
                         .map_err(|e| crate::CliError::Config(e.to_string()));
                     crate::config::HogmanConfig::clear_default_pen_if_matches_locked(
@@ -107,6 +108,7 @@ pub fn apply_pen_sync_result_split(
                         prepared.allow_insecure_http,
                     );
                     delete_res?;
+                    wakes_res?;
                     pending_res?;
                     Ok(())
                 },
@@ -224,6 +226,7 @@ pub fn apply_pen_sync_result_split(
                 },
                 |pd_rec, root_dir| {
                     let delete_res = hot.delete_hot_secret(&HotKeySlot::PenGmk(group_id));
+                    let wakes_res = crate::state::wipe_pen_wakes_file_locked(root_dir, &group_id);
                     let pending_res = reconcile_staged_pending_owner_keys(owner, group_id, &state)
                         .map_err(|e| crate::CliError::Config(e.to_string()));
                     crate::config::HogmanConfig::clear_default_pen_if_matches_locked(
@@ -232,6 +235,7 @@ pub fn apply_pen_sync_result_split(
                         prepared.allow_insecure_http,
                     );
                     delete_res?;
+                    wakes_res?;
                     pending_res?;
                     Ok(())
                 },
@@ -510,8 +514,13 @@ pub fn apply_pen_sync_result_split(
                         // owner keys or GMK re-created).
                         reconcile_staged_pending_owner_keys(owner, group_id, &state)
                             .map_err(|e| crate::CliError::Config(e.to_string()))?;
-                        store_pen_gmk(hot, group_id, &gmk)
-                            .map_err(|e| crate::CliError::Config(e.to_string()))?;
+                        let gmk_res = store_pen_gmk(hot, group_id, &gmk)
+                            .map_err(|e| crate::CliError::Config(e.to_string()));
+                        let wakes_res = crate::state::purge_revoked_bot_wakes_locked(
+                            root_dir, &group_id, &state,
+                        );
+                        gmk_res?;
+                        wakes_res?;
 
                         // Unified single-daemon hosting never auto-creates workstation hostd.json /
                         // hostd.key during sync. Keep pen_slug_binding refresh/strip strictly for

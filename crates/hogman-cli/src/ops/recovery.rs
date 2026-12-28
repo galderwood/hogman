@@ -772,7 +772,7 @@ pub async fn execute_recover_rotate_owner_with_vault_password(
             updated_rec.prune_auto_renew_against_state(&state);
             Ok(())
         },
-        |_updated_rec, _root_dir| {
+        |updated_rec, root_dir| {
             if let Some((_, ref active_sealed)) = pre_sealed_bundles {
                 keychain.write_sealed_active_owner_vault(rec.group_id, active_sealed)?;
                 keychain.delete_sealed_pending_owner_vault(rec.group_id)?;
@@ -794,8 +794,17 @@ pub async fn execute_recover_rotate_owner_with_vault_password(
                 delete_pending_owner_kem_keypair(keychain, rec.group_id)
                     .map_err(|e| crate::CliError::Config(e.to_string()))?;
             }
-            store_pen_gmk(keychain, rec.group_id, &new_gmk)
-                .map_err(|e| crate::CliError::Config(e.to_string()))?;
+            let gmk_res = store_pen_gmk(keychain, rec.group_id, &new_gmk)
+                .map_err(|e| crate::CliError::Config(e.to_string()));
+            let wakes_res =
+                if matches!(updated_rec.status, PenLifecycleStatus::Quarantined { .. }) {
+                    crate::state::wipe_pen_wakes_file_locked(root_dir, &rec.group_id)
+                } else {
+                    crate::state::purge_revoked_bot_wakes_locked(root_dir, &rec.group_id, &state)
+                        .map(|_| ())
+                };
+            gmk_res?;
+            wakes_res?;
             Ok(())
         },
     )?;

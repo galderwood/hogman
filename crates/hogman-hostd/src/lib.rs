@@ -225,14 +225,15 @@ impl fmt::Debug for EmbeddedHostdOptions {
     }
 }
 
-/// Pre-built per-ALPN `iroh::endpoint::ServerConfig`s and dynamic relay-clamped multi-ALPN
-/// fallback config for PQ-safe flow-control enforcement (`Sec P0-1`).
+/// Pre-built per-ALPN `iroh::endpoint::ServerConfig`s and dynamic stream multi-ALPN
+/// fallback configs for PQ-safe flow-control enforcement (`Sec P0-1`, `#5962`, `#5974`).
 struct PerAlpnServerConfigs {
     web: Arc<iroh::endpoint::ServerConfig>,
     game: Arc<iroh::endpoint::ServerConfig>,
     stream_direct: Arc<iroh::endpoint::ServerConfig>,
     stream_relayed: Arc<iroh::endpoint::ServerConfig>,
     revocation_push: Arc<iroh::endpoint::ServerConfig>,
+    fallback_stream_direct: std::sync::RwLock<(Vec<Vec<u8>>, Arc<iroh::endpoint::ServerConfig>)>,
     fallback_relay_clamped: std::sync::RwLock<(Vec<Vec<u8>>, Arc<iroh::endpoint::ServerConfig>)>,
 }
 
@@ -263,18 +264,38 @@ impl PerAlpnServerConfigs {
             ALPN_REVOCATION_PUSH,
             hogman_net::stream::server_clamped_control_transport_config(),
         );
-        let fallback_cfg = Self::build_relay_clamped_fallback(endpoint, initial_alpns);
+        let fallback_direct_cfg = Self::build_stream_direct_fallback(endpoint, initial_alpns);
+        let fallback_relay_cfg = Self::build_relay_clamped_fallback(endpoint, initial_alpns);
         Self {
             web,
             game,
             stream_direct,
             stream_relayed,
             revocation_push,
+            fallback_stream_direct: std::sync::RwLock::new((
+                initial_alpns.to_vec(),
+                fallback_direct_cfg,
+            )),
             fallback_relay_clamped: std::sync::RwLock::new((
                 initial_alpns.to_vec(),
-                fallback_cfg,
+                fallback_relay_cfg,
             )),
         }
+    }
+
+    fn build_stream_direct_fallback(
+        endpoint: &ManagedPenEndpoint,
+        alpns: &[Vec<u8>],
+    ) -> Arc<iroh::endpoint::ServerConfig> {
+        Arc::new(
+            endpoint
+                .endpoint()
+                .create_server_config_builder(alpns.to_vec())
+                .set_transport_config(
+                    hogman_net::stream::endpoint_stream_direct_fallback_transport_config(),
+                )
+                .build(),
+        )
     }
 
     fn build_relay_clamped_fallback(
@@ -292,16 +313,46 @@ impl PerAlpnServerConfigs {
         )
     }
 
-    fn refresh_relay_clamped_fallback(&self, endpoint: &ManagedPenEndpoint, alpns: &[Vec<u8>]) {
-        if let Ok(guard) = self.fallback_relay_clamped.read()
+    fn refresh_fallbacks(&self, endpoint: &ManagedPenEndpoint, alpns: &[Vec<u8>]) {
+        let needs_direct = self
+            .fallback_stream_direct
+            .read()
+            .map(|g| g.0 != alpns)
+            .unwrap_or(true);
+        if needs_direct {
+            let next = Self::build_stream_direct_fallback(endpoint, alpns);
+            if let Ok(mut guard) = self.fallback_stream_direct.write() {
+                *guard = (alpns.to_vec(), next);
+            }
+        }
+        let needs_relay = self
+            .fallback_relay_clamped
+            .read()
+            .map(|g| g.0 != alpns)
+            .unwrap_or(true);
+        if needs_relay {
+            let next = Self::build_relay_clamped_fallback(endpoint, alpns);
+            if let Ok(mut guard) = self.fallback_relay_clamped.write() {
+                *guard = (alpns.to_vec(), next);
+            }
+        }
+    }
+
+    fn stream_direct_fallback_for(
+        &self,
+        endpoint: &ManagedPenEndpoint,
+        alpns: &[Vec<u8>],
+    ) -> Arc<iroh::endpoint::ServerConfig> {
+        if let Ok(guard) = self.fallback_stream_direct.read()
             && guard.0 == alpns
         {
-            return;
+            return Arc::clone(&guard.1);
         }
-        let next = Self::build_relay_clamped_fallback(endpoint, alpns);
-        if let Ok(mut guard) = self.fallback_relay_clamped.write() {
-            *guard = (alpns.to_vec(), next);
+        let next = Self::build_stream_direct_fallback(endpoint, alpns);
+        if let Ok(mut guard) = self.fallback_stream_direct.write() {
+            *guard = (alpns.to_vec(), Arc::clone(&next));
         }
+        next
     }
 
     fn relay_clamped_fallback_for(
@@ -859,15 +910,13 @@ impl HostdServer {
             || self.acl.is_unverified_fail_closed()
         {
             self.endpoint.set_alpns(Vec::new())?;
-            self.server_configs
-                .refresh_relay_clamped_fallback(&self.endpoint, &[]);
+            self.server_configs.refresh_fallbacks(&self.endpoint, &[]);
             return Ok(Vec::new());
         }
         let has_shares = !self.shares_tx.borrow().is_empty();
         let has_stream_listeners = !self.stream_registry.is_empty();
         let alpns = recompute_endpoint_alpns(&self.endpoint, has_shares, has_stream_listeners)?;
-        self.server_configs
-            .refresh_relay_clamped_fallback(&self.endpoint, &alpns);
+        self.server_configs.refresh_fallbacks(&self.endpoint, &alpns);
         Ok(alpns)
     }
 
@@ -1617,6 +1666,7 @@ impl HostdServer {
                 .cloned()
         });
 
+        let has_stream_listeners = !self.stream_registry.is_empty();
         let any_allow_relay = self.stream_registry.any_allow_relay();
         match matched_alpn.as_deref() {
             Some(ALPN_WEB) => incoming
@@ -1639,13 +1689,20 @@ impl HostdServer {
             _ => {
                 // Multi-packet PQ ClientHello (`None`) or unmatched ALPN:
                 // - When any stream service allows relay, clamp the multi-ALPN fallback
-                //   `send_window` to `256 KiB` dynamically via `accept_with`.
-                // - Otherwise fall back cleanly to `incoming.accept()` (which uses the endpoint's
-                //   default `256 KiB` initial rx / `8 MiB` stream rx / `8 MiB` send config).
+                //   `send_window` to `256 KiB` (+ 5 s keepalive / 90 s idle) via `accept_with`.
+                // - When direct-only stream listeners are registered, use the server-side
+                //   direct-stream fallback (`8 MiB` send + 5 s keepalive / 90 s idle) so
+                //   endpoint-wide defaults (`hogman-mobile` / `ALPN_WEB`) keep zero keepalive.
+                // - Otherwise (web/game-only host) fall back cleanly to `incoming.accept()`.
                 if any_allow_relay {
                     let fallback = self
                         .server_configs
                         .relay_clamped_fallback_for(&self.endpoint, &active_alpns);
+                    incoming.accept_with(fallback).map(Some)
+                } else if has_stream_listeners {
+                    let fallback = self
+                        .server_configs
+                        .stream_direct_fallback_for(&self.endpoint, &active_alpns);
                     incoming.accept_with(fallback).map(Some)
                 } else {
                     incoming.accept().map(Some)

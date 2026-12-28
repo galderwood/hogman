@@ -678,7 +678,7 @@ def _verify_cached_netwatch_crate_delta(
     if not errors:
         notes.append(
             f"netwatch-patch: verified upstream {NETWATCH_CRATE_FILENAME} "
-            f"(sha256={expected_crate_sha256[:12]}...) delta strictly matches "
+            f"(sha256={expected_crate_sha256}) delta strictly matches "
             f"{', '.join(sorted(NETWATCH_ALLOWED_MODIFIED_FILES))}"
         )
     return errors, notes

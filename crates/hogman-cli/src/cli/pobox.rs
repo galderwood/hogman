@@ -19,10 +19,12 @@ use tokio_util::sync::CancellationToken;
 
 use crate::config::{load_configured_proxy, resolve_effective_pen_arg};
 #[cfg(unix)]
-use crate::daemon::{EventsConsumer, subscribe_events_via_daemon_ipc};
+use crate::daemon::{
+    EventsConsumer, default_ipc_socket_path, subscribe_events_via_daemon_ipc,
+};
 use crate::daemon::{
     DEFAULT_DAEMON_SYNC_INTERVAL, DaemonEvent, DaemonEventBus, DaemonLockGuard,
-    default_ipc_socket_path, start_standalone_pobox_sync,
+    start_standalone_pobox_sync,
 };
 use crate::ops::pobox::{
     RecipientTarget, SendDirectOutcome, SendShoutOutcome, UnifiedMessageView,

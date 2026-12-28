@@ -9,24 +9,32 @@
 
 #![forbid(unsafe_code)]
 
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
+#[cfg(unix)]
 use std::process::Stdio;
 use std::sync::Mutex;
+#[cfg(unix)]
 use std::time::Duration;
 
+#[cfg(unix)]
 use serde_json::Value;
+#[cfg(unix)]
 use tokio::process::Command;
 
-use hogman_cli::browser_setup::{
-    BrowserPlatform, BrowserSetupEnv, BrowserSetupInstallRequest, install_browser_setup,
-};
+#[cfg(unix)]
+use hogman_cli::browser_setup::{BrowserSetupInstallRequest, install_browser_setup};
+use hogman_cli::browser_setup::{BrowserPlatform, BrowserSetupEnv};
 use hogman_cli::cli::run_post_enrollment_setup;
+#[cfg(unix)]
 use hogman_cli::native_host::{
     AllowedOrigins, NativeHostSnapshot, NativePenEntry, OFFICIAL_CHROME_EXTENSION_IDS,
     OFFICIAL_FIREFOX_EXTENSION_IDS, read_native_frame, write_native_frame,
 };
 use hogman_cli::service::{CmdOutput, CommandRunner, ServiceEnv, ServicePlatform};
 
+#[cfg(unix)]
 fn hogman_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_hogman"))
 }
@@ -46,6 +54,7 @@ fn make_temp_dir(label: &str) -> PathBuf {
 
 /// Copies `CARGO_BIN_EXE_hogman` to an owner-only `0755` path inside a `0700` temp subdir
 /// so binary permission verification passes deterministically regardless of runner umask.
+#[cfg(unix)]
 fn stage_verified_hogman_copy(base: &Path) -> PathBuf {
     let bin_dir = base.join("verified-bin");
     std::fs::create_dir_all(&bin_dir).unwrap();

@@ -1112,6 +1112,7 @@ mod perf002_tests {
     #[tokio::test]
     async fn perf002_empty_delta_fast_path_uses_since_seq_and_skips_log_rewrite() {
         let mut h = ScriptedRegistryHarness::setup().await;
+        #[cfg(unix)]
         let log_path = h.store.authority_log_path(&h.group_id);
         #[cfg(unix)]
         let stamp_before = file_ino_and_mtime(&log_path);
@@ -1170,6 +1171,7 @@ mod perf002_tests {
     #[tokio::test]
     async fn perf002_contiguous_incremental_append_applies_delta_cleanly() {
         let mut h = ScriptedRegistryHarness::setup().await;
+        #[cfg(unix)]
         let log_path = h.store.authority_log_path(&h.group_id);
         #[cfg(unix)]
         let stamp_before = file_ino_and_mtime(&log_path);

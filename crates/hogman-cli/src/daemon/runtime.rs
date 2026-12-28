@@ -66,6 +66,7 @@ use super::snapshots::{
 pub(super) struct RunningPen {
     pub(super) pen_slug: String,
     pub(super) pen_apex: String,
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(super) local_device_pubkey: Ed25519PublicKey,
     pub(super) endpoint: Arc<ManagedPenEndpoint>,
     pub(super) proxy: Option<BlindConnectProxy>,
@@ -78,6 +79,7 @@ pub(super) struct RunningPen {
     pub(super) dial_supervisor: Arc<DialSupervisor>,
     pub(super) api_dial_pool: Arc<ApiDialPool>,
     pub(super) ephemeral_dials: Arc<DashMap<u64, EphemeralDialEntry>>,
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(super) next_ephemeral_dial_id: AtomicU64,
     pub(super) embedded_host: Option<EmbeddedHostHandle>,
     pub(super) registered_endpoint_ports: Vec<u16>,
@@ -1075,6 +1077,7 @@ impl DaemonInner {
 
     /// Returns the set of `pen_slug`s currently shared by more than one non-cancelled active pen
     /// strictly from in-memory `active_pens` (`Sec P1-2`, zero `store_lock`, zero disk I/O).
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(super) async fn colliding_active_pen_slugs(&self) -> HashSet<String> {
         let pens = self.active_pens.lock().await;
         let mut counts: HashMap<&str, usize> = HashMap::new();
@@ -1094,6 +1097,7 @@ impl DaemonInner {
     /// resolves `raw_pen` (slug or 64-hex `GroupId`) strictly from in-memory `active_pens` and
     /// `direct_hints`, enforcing `DeveloperApiConfig::pen_allow_match` and `Sec P1-2`
     /// slug-collision fail-closed `conflict` even when addressed by 64-hex `GroupId`.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(super) async fn resolve_api_dial_target(
         &self,
         raw_pen: &str,
@@ -1505,9 +1509,9 @@ mod tests {
         use std::sync::Arc;
         use std::time::Duration;
 
-        use super::super::{
-            DaemonConfig, DaemonRuntime, default_ipc_socket_path, is_daemon_lock_held,
-        };
+        #[cfg(unix)]
+        use super::super::default_ipc_socket_path;
+        use super::super::{DaemonConfig, DaemonRuntime, is_daemon_lock_held};
 
         let mut rnd = [0u8; 8];
         aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)

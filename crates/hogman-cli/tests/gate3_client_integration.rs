@@ -17,6 +17,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::Mutex;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
+#[cfg(unix)]
 use tokio_util::sync::CancellationToken;
 
 use hogman_cli::blind_proxy::{
@@ -26,6 +27,7 @@ use hogman_cli::blind_proxy::{
 use hogman_cli::game_client::{
     DEFAULT_UDP_CLIENT_IDLE_TIMEOUT, GameClientTunnel, GameProtocol, GameTunnelConfig,
 };
+#[cfg(unix)]
 use hogman_cli::native_host::{
     NativeErrorResponse, NativeHostSnapshot, NativePenEntry, read_native_frame,
     run_native_host_loop, write_native_frame,

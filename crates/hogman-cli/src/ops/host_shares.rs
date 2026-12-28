@@ -791,6 +791,12 @@ pub async fn publish_host_share(
     keychain: &dyn HotKeychainStore,
     req: PublishHostShareRequest,
 ) -> anyhow::Result<PublishHostShareOutcome> {
+    #[cfg(not(unix))]
+    if matches!(req.target, PublishShareTarget::Folder { .. }) {
+        bail!(
+            "folder shares are not yet supported on non-Unix platforms (pending native reparse-point confinement)"
+        );
+    }
     validate_share_slug(&req.slug)?;
     if let Some(ref dn) = req.display_name {
         validate_directory_display_str("host_share.display_name", dn)?;

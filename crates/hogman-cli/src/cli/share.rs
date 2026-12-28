@@ -200,6 +200,8 @@ pub(crate) fn infer_publish_target_with_identity_headers(
         || path.is_absolute()
         || trimmed.starts_with("./")
         || trimmed.starts_with("../")
+        || trimmed.starts_with(r".\")
+        || trimmed.starts_with(r"..\")
     {
         if identity_headers {
             bail!(
@@ -291,6 +293,13 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
         args.identity_headers,
         args.allow_lan_identity_headers,
     )?;
+
+    #[cfg(not(unix))]
+    if matches!(target, PublishShareTarget::Folder { .. }) {
+        bail!(
+            "folder shares are not yet supported on non-Unix platforms (pending native reparse-point confinement)"
+        );
+    }
 
     if args.trusted_site {
         eprintln!(

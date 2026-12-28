@@ -212,9 +212,9 @@ pub struct UpdateOutcome {
     pub target_path: Option<PathBuf>,
 }
 
-/// Returns the canonical V2 release binary asset filename for the current OS and CPU arch.
-pub fn platform_asset_name() -> anyhow::Result<&'static str> {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
+/// Returns the canonical V2 release binary asset filename for an explicit `(os, arch)` pair.
+pub fn platform_asset_name_for(os: &str, arch: &str) -> anyhow::Result<&'static str> {
+    match (os, arch) {
         ("macos", "aarch64") => Ok("hogman-darwin-arm64"),
         ("macos", "x86_64") => Ok("hogman-darwin-amd64"),
         ("linux", "x86_64") => Ok("hogman-linux-amd64"),
@@ -222,6 +222,11 @@ pub fn platform_asset_name() -> anyhow::Result<&'static str> {
         ("windows", "x86_64") => Ok("hogman-windows-amd64.exe"),
         (os, arch) => bail!("unsupported platform for hogman update: {os}/{arch}"),
     }
+}
+
+/// Returns the canonical V2 release binary asset filename for the current OS and CPU arch.
+pub fn platform_asset_name() -> anyhow::Result<&'static str> {
+    platform_asset_name_for(std::env::consts::OS, std::env::consts::ARCH)
 }
 
 /// Validates a `--releases-base-url` value:
@@ -763,6 +768,41 @@ pub async fn check_for_update(
     .await
 }
 
+fn finish_check_for_update(
+    state_dir: &Path,
+    verified: VerifiedReleaseManifest,
+    current_version: &str,
+    asset_name: &str,
+) -> anyhow::Result<UpdateOutcome> {
+    let last_seen_serial = read_update_serial(state_dir)?;
+    let expected_sha = verified.checksums.get(asset_name).ok_or_else(|| {
+        anyhow::anyhow!(
+            "verified release manifest for '{}' does not contain asset '{asset_name}'",
+            verified.version
+        )
+    })?;
+
+    let up_to_date = evaluate_update_eligibility(
+        &verified.version,
+        verified.serial,
+        current_version,
+        last_seen_serial,
+    )?;
+
+    Ok(UpdateOutcome {
+        current_version: current_version.to_owned(),
+        available_version: verified.version,
+        release_serial: verified.serial,
+        last_seen_serial,
+        asset_name: asset_name.to_owned(),
+        sha256: hex::encode(expected_sha),
+        check_only: true,
+        up_to_date,
+        updated: false,
+        target_path: None,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn check_for_update_with_policy(
     state_dir: &Path,
@@ -792,34 +832,42 @@ pub(super) async fn check_for_update_with_policy(
     )
     .await?;
 
-    let last_seen_serial = read_update_serial(state_dir)?;
     let asset_name = platform_asset_name()?;
-    let expected_sha = verified.checksums.get(asset_name).ok_or_else(|| {
-        anyhow::anyhow!(
-            "verified release manifest for '{}' does not contain asset '{asset_name}'",
-            verified.version
-        )
-    })?;
+    finish_check_for_update(state_dir, verified, current_version, asset_name)
+}
 
-    let up_to_date = evaluate_update_eligibility(
-        &verified.version,
-        verified.serial,
-        current_version,
-        last_seen_serial,
-    )?;
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn check_for_update_with_policy_for_asset(
+    state_dir: &Path,
+    releases_base_url: Option<&Url>,
+    requested_version: Option<&str>,
+    current_version: &str,
+    proxy: Option<&Url>,
+    keyring: &ReleaseKeyring,
+    promotion_keyring: &PromotionKeyring,
+    policy: DownloadRetryPolicy,
+    mut progress: Option<UpdateProgressCallback<'_>>,
+    asset_name: &str,
+) -> anyhow::Result<UpdateOutcome> {
+    let base_url = match releases_base_url {
+        Some(u) => u.clone(),
+        None => Url::parse(DEFAULT_RELEASES_BASE_URL).expect("default releases URL is valid"),
+    };
+    let client = build_update_http_client_with_proxy(&base_url, proxy)?;
+    let (_tag, verified) = fetch_and_verify_manifest(
+        &client,
+        &base_url,
+        proxy,
+        requested_version,
+        keyring,
+        promotion_keyring,
+        policy,
+        &mut progress,
+    )
+    .await?;
 
-    Ok(UpdateOutcome {
-        current_version: current_version.to_owned(),
-        available_version: verified.version,
-        release_serial: verified.serial,
-        last_seen_serial,
-        asset_name: asset_name.to_owned(),
-        sha256: hex::encode(expected_sha),
-        check_only: true,
-        up_to_date,
-        updated: false,
-        target_path: None,
-    })
+    finish_check_for_update(state_dir, verified, current_version, asset_name)
 }
 
 fn pin_fresh_install_serial_if_zero(
@@ -924,6 +972,87 @@ pub async fn apply_update_with_progress(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn finish_apply_update(
+    client: &reqwest::Client,
+    base_url: &Url,
+    proxy: Option<&Url>,
+    verified_target: PathBuf,
+    tag: &str,
+    verified: VerifiedReleaseManifest,
+    state_dir: &Path,
+    current_version: &str,
+    asset_name: &str,
+    policy: DownloadRetryPolicy,
+    progress: &mut Option<UpdateProgressCallback<'_>>,
+) -> anyhow::Result<UpdateOutcome> {
+    let last_seen_serial = read_update_serial(state_dir)?;
+    let expected_sha = *verified.checksums.get(asset_name).ok_or_else(|| {
+        anyhow::anyhow!(
+            "verified release manifest for '{}' does not contain asset '{asset_name}'",
+            verified.version
+        )
+    })?;
+
+    if evaluate_update_eligibility(
+        &verified.version,
+        verified.serial,
+        current_version,
+        last_seen_serial,
+    )? {
+        let reported_prev_serial =
+            pin_fresh_install_serial_if_zero(state_dir, last_seen_serial, verified.serial)?;
+        return Ok(UpdateOutcome {
+            current_version: current_version.to_owned(),
+            available_version: verified.version,
+            release_serial: verified.serial,
+            last_seen_serial: reported_prev_serial,
+            asset_name: asset_name.to_owned(),
+            sha256: hex::encode(expected_sha),
+            check_only: false,
+            up_to_date: true,
+            updated: false,
+            target_path: Some(verified_target),
+        });
+    }
+
+    let asset_url = join_release_url(base_url, &format!("download/{tag}/{asset_name}"))?;
+    let committed_prev_serial = download_verify_and_commit_binary(
+        client,
+        base_url,
+        proxy,
+        &asset_url,
+        &expected_sha,
+        &verified_target,
+        state_dir,
+        &verified.version,
+        verified.serial,
+        policy,
+        progress,
+    )
+    .await?;
+
+    tracing::info!(
+        hogman = %verified_target.display(),
+        version = %verified.version,
+        serial = verified.serial,
+        "updated hogman"
+    );
+
+    Ok(UpdateOutcome {
+        current_version: current_version.to_owned(),
+        available_version: verified.version,
+        release_serial: verified.serial,
+        last_seen_serial: committed_prev_serial,
+        asset_name: asset_name.to_owned(),
+        sha256: hex::encode(expected_sha),
+        check_only: false,
+        up_to_date: false,
+        updated: true,
+        target_path: Some(verified_target),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn apply_update_with_policy(
     state_dir: &Path,
     target_binary_path: &Path,
@@ -954,72 +1083,70 @@ pub(super) async fn apply_update_with_policy(
     )
     .await?;
 
-    let last_seen_serial = read_update_serial(state_dir)?;
     let asset_name = platform_asset_name()?;
-    let expected_sha = *verified.checksums.get(asset_name).ok_or_else(|| {
-        anyhow::anyhow!(
-            "verified release manifest for '{}' does not contain asset '{asset_name}'",
-            verified.version
-        )
-    })?;
-
-    if evaluate_update_eligibility(
-        &verified.version,
-        verified.serial,
-        current_version,
-        last_seen_serial,
-    )? {
-        let reported_prev_serial =
-            pin_fresh_install_serial_if_zero(state_dir, last_seen_serial, verified.serial)?;
-        return Ok(UpdateOutcome {
-            current_version: current_version.to_owned(),
-            available_version: verified.version,
-            release_serial: verified.serial,
-            last_seen_serial: reported_prev_serial,
-            asset_name: asset_name.to_owned(),
-            sha256: hex::encode(expected_sha),
-            check_only: false,
-            up_to_date: true,
-            updated: false,
-            target_path: Some(verified_target),
-        });
-    }
-
-    let asset_url = join_release_url(&base_url, &format!("download/{tag}/{asset_name}"))?;
-    let committed_prev_serial = download_verify_and_commit_binary(
+    finish_apply_update(
         &client,
         &base_url,
         proxy,
-        &asset_url,
-        &expected_sha,
-        &verified_target,
+        verified_target,
+        &tag,
+        verified,
         state_dir,
-        &verified.version,
-        verified.serial,
+        current_version,
+        asset_name,
+        policy,
+        &mut progress,
+    )
+    .await
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn apply_update_with_policy_for_asset(
+    state_dir: &Path,
+    target_binary_path: &Path,
+    releases_base_url: Option<&Url>,
+    requested_version: Option<&str>,
+    current_version: &str,
+    proxy: Option<&Url>,
+    keyring: &ReleaseKeyring,
+    promotion_keyring: &PromotionKeyring,
+    policy: DownloadRetryPolicy,
+    mut progress: Option<UpdateProgressCallback<'_>>,
+    asset_name: &str,
+) -> anyhow::Result<UpdateOutcome> {
+    let verified_target = verify_executable_binary(target_binary_path)?;
+    let base_url = match releases_base_url {
+        Some(u) => u.clone(),
+        None => Url::parse(DEFAULT_RELEASES_BASE_URL).expect("default releases URL is valid"),
+    };
+    let client = build_update_http_client_with_proxy(&base_url, proxy)?;
+    let (tag, verified) = fetch_and_verify_manifest(
+        &client,
+        &base_url,
+        proxy,
+        requested_version,
+        keyring,
+        promotion_keyring,
         policy,
         &mut progress,
     )
     .await?;
 
-    tracing::info!(
-        hogman = %verified_target.display(),
-        version = %verified.version,
-        serial = verified.serial,
-        "updated hogman"
-    );
-
-    Ok(UpdateOutcome {
-        current_version: current_version.to_owned(),
-        available_version: verified.version,
-        release_serial: verified.serial,
-        last_seen_serial: committed_prev_serial,
-        asset_name: asset_name.to_owned(),
-        sha256: hex::encode(expected_sha),
-        check_only: false,
-        up_to_date: false,
-        updated: true,
-        target_path: Some(verified_target),
-    })
+    finish_apply_update(
+        &client,
+        &base_url,
+        proxy,
+        verified_target,
+        &tag,
+        verified,
+        state_dir,
+        current_version,
+        asset_name,
+        policy,
+        &mut progress,
+    )
+    .await
 }
 
 pub(super) struct StagedBinary {

@@ -717,9 +717,15 @@ mod tests {
         let daemon_err = DaemonLockGuard::acquire(&dir)
             .expect_err("daemon start must fail closed while standalone game connect holds lock");
         let err_msg = daemon_err.to_string();
+        #[cfg(unix)]
         assert!(
             err_msg.contains("standalone `hogman game connect` session"),
             "daemon error must name standalone game session, got: {err_msg}"
+        );
+        #[cfg(not(unix))]
+        assert!(
+            err_msg.contains("standalone tunnel session holds the lock"),
+            "non-Unix daemon lock error must mention standalone tunnel session (mandatory LockFileEx blocks holder read), got: {err_msg}"
         );
 
         assert!(

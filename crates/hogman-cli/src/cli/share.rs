@@ -5,10 +5,10 @@
 
 use std::io::Write as _;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::bail;
+use anyhow::{Context, bail};
 
 use hogman_dag::HostShareKind;
 use hogman_dag::names::ShareLabel;
@@ -90,6 +90,59 @@ pub(crate) fn infer_publish_target(
     )
 }
 
+/// Lexically resolves a CLI folder share target against `base_dir` without calling
+/// `std::fs::canonicalize` (preserving symlink checks in `validate_folder_target`) and without
+/// creating any directories. Rejects interior NUL bytes and any `..` parent directory components
+/// fail-closed before joining.
+fn resolve_cli_folder_target(raw: &str, base_dir: &Path) -> anyhow::Result<PathBuf> {
+    if raw.contains('\0') {
+        bail!(
+            "folder target '{}' must not contain NUL bytes",
+            sanitize_cli_display(raw)
+        );
+    }
+    if raw.split(['/', '\\']).any(|seg| seg == "..")
+        || Path::new(raw)
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        bail!(
+            "folder target '{}' must not contain '..' parent directory components",
+            sanitize_cli_display(raw)
+        );
+    }
+
+    let raw_path = Path::new(raw);
+    let joined = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        base_dir.join(raw_path)
+    };
+
+    let mut normalized = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                bail!(
+                    "folder target '{}' must not contain '..' parent directory components",
+                    sanitize_cli_display(raw)
+                );
+            }
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                normalized.push(comp.as_os_str());
+            }
+        }
+    }
+    if !normalized.is_absolute() {
+        bail!(
+            "folder target '{}' could not be resolved to an absolute path",
+            sanitize_cli_display(raw)
+        );
+    }
+    Ok(normalized)
+}
+
 /// Infers [`PublishShareTarget`] from positional `<target>` plus optional `--game`,
 /// `--default-port`, `--download-only`, `--trusted-site`, `--identity-headers`, and
 /// `--allow-lan-identity-headers`, enforcing fail-closed identity header target rules.
@@ -101,6 +154,53 @@ pub(crate) fn infer_publish_target_with_identity_headers(
     trusted_site: bool,
     identity_headers: bool,
     allow_lan_identity_headers: bool,
+) -> anyhow::Result<PublishShareTarget> {
+    infer_publish_target_inner(
+        raw_target,
+        game,
+        default_port,
+        download_only,
+        trusted_site,
+        identity_headers,
+        allow_lan_identity_headers,
+        None,
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn infer_publish_target_with_base_dir(
+    raw_target: &str,
+    game: Option<CliGameProto>,
+    default_port: Option<u16>,
+    download_only: bool,
+    trusted_site: bool,
+    identity_headers: bool,
+    allow_lan_identity_headers: bool,
+    base_dir: &Path,
+) -> anyhow::Result<PublishShareTarget> {
+    infer_publish_target_inner(
+        raw_target,
+        game,
+        default_port,
+        download_only,
+        trusted_site,
+        identity_headers,
+        allow_lan_identity_headers,
+        Some(base_dir),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn infer_publish_target_inner(
+    raw_target: &str,
+    game: Option<CliGameProto>,
+    default_port: Option<u16>,
+    download_only: bool,
+    trusted_site: bool,
+    identity_headers: bool,
+    allow_lan_identity_headers: bool,
+    base_dir_override: Option<&Path>,
 ) -> anyhow::Result<PublishShareTarget> {
     let trimmed = raw_target.trim();
     if trimmed.is_empty() {
@@ -191,29 +291,69 @@ pub(crate) fn infer_publish_target_with_identity_headers(
         });
     }
 
-    // Existing directory path (or explicit filesystem path -> validated strictly by
-    // `validate_folder_target` inside `publish_host_share`).
+    // Folder share detection (excluding other URL schemes such as `ftp://` or `ws://`):
+    // - Explicit filesystem paths (absolute, containing `/` or `\`, or `.`/`..`) resolve lexically
+    //   against `base_dir` without canonicalizing symlinks; on Unix missing targets report a clear
+    //   "does not exist" error without creating directories, while non-Unix flows directly to the
+    //   fail-fast unsupported-folder-share error in `run_share` (`FRIC-028`).
+    // - Bare tokens (e.g. `myfolder`) infer a folder share only if an entry exists at
+    //   `base_dir.join(trimmed)` via `symlink_metadata` (preserving symlink rejection downstream).
     // Folder shares default to `allow_directory_listing: true`, `download_only: false`,
     // and `trusted_site: false` (sandboxed static site).
-    let path = Path::new(trimmed);
-    if path.exists()
-        || path.is_absolute()
-        || trimmed.starts_with("./")
-        || trimmed.starts_with("../")
-        || trimmed.starts_with(r".\")
-        || trimmed.starts_with(r"..\")
-    {
-        if identity_headers {
-            bail!(
-                "--identity-headers is only valid for web (HTTP/HTTPS) shares, not folder shares"
-            );
+    let is_url_like = trimmed.contains("://");
+    let has_path_sep = trimmed.contains('/') || trimmed.contains('\\');
+    let is_dot_ref = trimmed == "." || trimmed == "..";
+    if !is_url_like {
+        let resolve_base_dir = || -> anyhow::Result<PathBuf> {
+            match base_dir_override {
+                Some(dir) => Ok(dir.to_path_buf()),
+                None => std::env::current_dir().context(
+                    "failed determining current working directory to resolve relative folder target",
+                ),
+            }
+        };
+        if Path::new(trimmed).is_absolute() || has_path_sep || is_dot_ref {
+            if identity_headers {
+                bail!(
+                    "--identity-headers is only valid for web (HTTP/HTTPS) shares, not folder shares"
+                );
+            }
+            let base_dir = if Path::new(trimmed).is_absolute() {
+                PathBuf::new()
+            } else {
+                resolve_base_dir()?
+            };
+            let resolved = resolve_cli_folder_target(trimmed, &base_dir)?;
+            #[cfg(unix)]
+            if let Err(err) = std::fs::symlink_metadata(&resolved)
+                && err.kind() == std::io::ErrorKind::NotFound
+            {
+                bail!("folder '{}' does not exist", sanitize_cli_display(trimmed));
+            }
+            return Ok(PublishShareTarget::Folder {
+                root_dir: resolved,
+                allow_directory_listing: true,
+                download_only,
+                trusted_site,
+            });
         }
-        return Ok(PublishShareTarget::Folder {
-            root_dir: PathBuf::from(trimmed),
-            allow_directory_listing: true,
-            download_only,
-            trusted_site,
-        });
+
+        let base_dir = resolve_base_dir()?;
+        let candidate = base_dir.join(trimmed);
+        if std::fs::symlink_metadata(&candidate).is_ok() {
+            if identity_headers {
+                bail!(
+                    "--identity-headers is only valid for web (HTTP/HTTPS) shares, not folder shares"
+                );
+            }
+            let resolved = resolve_cli_folder_target(trimmed, &base_dir)?;
+            return Ok(PublishShareTarget::Folder {
+                root_dir: resolved,
+                allow_directory_listing: true,
+                download_only,
+                trusted_site,
+            });
+        }
     }
 
     bail!(
@@ -250,11 +390,12 @@ pub(super) fn validate_cli_share_name(name: &str) -> anyhow::Result<()> {
             "invalid share name '{safe}': '{safe}' is reserved (reserved names: home, admin, console, _psl, _dmarc, and names starting with 'ns'). Pick another 3-20 character name such as 'docs' or 'photos'."
         );
     }
-    if name.contains('/')
-        || name.contains('\\')
-        || name.starts_with('.')
-        || name.starts_with('~')
-    {
+    if name.contains('/') {
+        bail!(
+            "invalid share name '{safe}': <name> is the short URL label (https://<name>--<pen>.p.hogpen.network), 3-20 lowercase letters, digits, or single hyphens (no '/').\nhint: use --pen <pen> instead of <pen>/<name>\nTo share a local folder, put the path second: hogman share <name> /path/to/folder"
+        );
+    }
+    if name.contains('\\') || name.starts_with('.') || name.starts_with('~') {
         bail!(
             "invalid share name '{safe}': <name> is the short URL label (https://<name>--<pen>.p.hogpen.network), 3-20 lowercase letters, digits, or single hyphens (no '/').\nTo share a local folder, put the path second: hogman share <name> /path/to/folder\nTo target a specific pen, use: --pen <pen>"
         );

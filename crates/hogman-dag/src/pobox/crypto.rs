@@ -39,7 +39,7 @@ fn door_drop_aad(
     aad
 }
 
-fn direct_mail_aad(
+pub(super) fn direct_mail_aad(
     group_id: &GroupId,
     wrap_alg: WrapAlg,
     msg_id: &[u8; POBOX_ID_LEN],

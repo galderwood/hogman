@@ -510,6 +510,12 @@ pub fn cbor_u16(v: u16) -> Value {
     Value::Integer(v.into())
 }
 
+/// Constructs an integer CBOR [`Value`] from a `u32`.
+#[inline]
+pub fn cbor_u32(v: u32) -> Value {
+    Value::Integer(v.into())
+}
+
 /// Constructs a byte-string CBOR [`Value`].
 #[inline]
 pub fn cbor_bytes(bytes: impl Into<Vec<u8>>) -> Value {
@@ -625,6 +631,13 @@ pub fn expect_u16(value: &Value) -> Result<u16> {
     let v = expect_u64(value)?;
     u16::try_from(v)
         .map_err(|_| DagError::CanonicalCbor("CBOR integer out of u16 range".to_owned()))
+}
+
+/// Extracts a `u32` from a CBOR [`Value`].
+pub fn expect_u32(value: &Value) -> Result<u32> {
+    let v = expect_u64(value)?;
+    u32::try_from(v)
+        .map_err(|_| DagError::CanonicalCbor("CBOR integer out of u32 range".to_owned()))
 }
 
 /// Extracts a `bool` from a CBOR [`Value`].

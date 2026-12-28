@@ -8,6 +8,7 @@ use data_encoding::BASE64URL_NOPAD;
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
+use super::wake::MAX_WAKE_CONFIG_BYTES;
 use crate::cbor::{
     CanonicalCbor, CborMapBuilder, CborMapReader, cbor_bytes, cbor_i64, cbor_text, cbor_u16,
     cbor_u64, decode_canonical_value_int_keys, encode_canonical_value_int_keys, expect_array,
@@ -115,7 +116,7 @@ pub const POBOX_SHOUT_KDF_CONTEXT: &str = "hogman-pobox-shout-v1";
 /// AEAD AAD domain for `#pen` shout envelopes (including owner-pinned shouts).
 pub const POBOX_SHOUT_AAD_DOMAIN: &[u8] = b"hogman-pobox-shout-aad-v1";
 
-fn ensure_bounded_cbor(bytes: &[u8], max_bytes: usize, label: &str) -> Result<()> {
+pub(super) fn ensure_bounded_cbor(bytes: &[u8], max_bytes: usize, label: &str) -> Result<()> {
     if bytes.len() > max_bytes {
         return Err(DagError::CanonicalCbor(format!(
             "{label} ({} bytes) exceeds maximum {max_bytes}",
@@ -1044,7 +1045,8 @@ impl CanonicalCbor for MailScope {
     }
 }
 
-/// Content variant inside `SignedMailPayload`. Zeroizes text, secret, and agent buffers on drop.
+/// Content variant inside `SignedMailPayload`. Zeroizes text, secret, agent, and wake buffers
+/// on drop.
 ///
 /// `Debug` is manually redacted to emit only the variant name and byte length (or `pk_device`
 /// for `DeviceAddRequest`).
@@ -1054,6 +1056,7 @@ pub enum MailBody {
     SecretDrop(Vec<u8>),
     AgentResult(Vec<u8>),
     DeviceAddRequest(Box<DeviceAddBody>),
+    WakeConfig(Vec<u8>),
 }
 
 impl std::fmt::Debug for MailBody {
@@ -1066,6 +1069,7 @@ impl std::fmt::Debug for MailBody {
                 .debug_struct("DeviceAddRequest")
                 .field("pk_device", &body.knock_payload.pk_device)
                 .finish_non_exhaustive(),
+            Self::WakeConfig(b) => write!(f, "WakeConfig(len={})", b.len()),
         }
     }
 }
@@ -1074,7 +1078,7 @@ impl Zeroize for MailBody {
     fn zeroize(&mut self) {
         match self {
             Self::TextMessage(s) => s.zeroize(),
-            Self::SecretDrop(b) | Self::AgentResult(b) => b.zeroize(),
+            Self::SecretDrop(b) | Self::AgentResult(b) | Self::WakeConfig(b) => b.zeroize(),
             Self::DeviceAddRequest(_) => {}
         }
     }
@@ -1119,6 +1123,15 @@ impl MailBody {
                 Ok(())
             }
             Self::DeviceAddRequest(body) => body.validate(),
+            Self::WakeConfig(b) => {
+                if b.is_empty() || b.len() > MAX_WAKE_CONFIG_BYTES {
+                    return Err(DagError::Crypto(format!(
+                        "WakeConfig length {} must be in 1..={MAX_WAKE_CONFIG_BYTES}",
+                        b.len()
+                    )));
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -1142,6 +1155,10 @@ impl CanonicalCbor for MailBody {
             Self::DeviceAddRequest(body) => {
                 map.insert(0, cbor_u16(4)).insert(1, body.to_cbor_value()?);
             }
+            Self::WakeConfig(b) => {
+                map.insert(0, cbor_u16(5))
+                    .insert(1, cbor_bytes(b.as_slice()));
+            }
         }
         Ok(map.build())
     }
@@ -1156,6 +1173,7 @@ impl CanonicalCbor for MailBody {
             4 => Self::DeviceAddRequest(Box::new(DeviceAddBody::from_cbor_value(
                 r.take_required(1)?,
             )?)),
+            5 => Self::WakeConfig(expect_bytes(r.take_required(1)?)?.to_vec()),
             other => {
                 return Err(DagError::CanonicalCbor(format!(
                     "invalid PO Box MailBody tag {other}"
@@ -1276,6 +1294,12 @@ impl SignedMailPayload {
                     recipient_device_pubkey,
                 },
                 MailBody::AgentResult(_),
+            )
+            | (
+                MailScope::Direct {
+                    recipient_device_pubkey,
+                },
+                MailBody::WakeConfig(_),
             ) => {
                 recipient_device_pubkey.validate()?;
             }
@@ -1285,6 +1309,11 @@ impl SignedMailPayload {
                         "Owner scope owner_epoch must be >= 1".to_owned(),
                     ));
                 }
+            }
+            (MailScope::Owner { .. }, MailBody::WakeConfig(_)) => {
+                return Err(DagError::Unauthorized(
+                    "WakeConfig is forbidden on the owner lane (Direct only)".to_owned(),
+                ));
             }
             (MailScope::Shout { gmk_epoch, .. }, MailBody::TextMessage(_)) => {
                 if *gmk_epoch == 0 {
@@ -1301,6 +1330,11 @@ impl SignedMailPayload {
             (MailScope::Shout { .. }, MailBody::AgentResult(_)) => {
                 return Err(DagError::Unauthorized(
                     "AgentResult is forbidden in #pen shouts (Direct only)".to_owned(),
+                ));
+            }
+            (MailScope::Shout { .. }, MailBody::WakeConfig(_)) => {
+                return Err(DagError::Unauthorized(
+                    "WakeConfig is forbidden in #pen shouts (Direct only)".to_owned(),
                 ));
             }
             (scope, body) => {
@@ -1648,6 +1682,11 @@ mod tests {
         body.zeroize();
         assert!(matches!(&body, MailBody::SecretDrop(b) if b.is_empty()));
 
+        let mut wake_body = MailBody::WakeConfig(b"wake-config-cbor-bytes".to_vec());
+        assert_eq!(format!("{wake_body:?}"), "WakeConfig(len=22)");
+        wake_body.zeroize();
+        assert!(matches!(&wake_body, MailBody::WakeConfig(b) if b.is_empty()));
+
         let sk = Ed25519SecretKey::generate().unwrap();
         let payload = SignedMailPayload {
             version: POBOX_VERSION,
@@ -1665,5 +1704,22 @@ mod tests {
         assert_eq!(cloned.msg_id, [0x55; POBOX_ID_LEN]);
         drop(payload);
         drop(cloned);
+
+        let wake_payload = SignedMailPayload {
+            version: POBOX_VERSION,
+            group_id: GroupId::generate().unwrap(),
+            msg_id: [0x66; POBOX_ID_LEN],
+            sent_at_unix: 1_750_000_000,
+            sender_pubkey: sk.public_key(),
+            scope: MailScope::Direct {
+                recipient_device_pubkey: sk.public_key(),
+            },
+            body: MailBody::WakeConfig(b"wake-payload-zeroize-canary".to_vec()),
+            sig: Ed25519Signature([0xBB; 64]),
+        };
+        let wake_dbg = format!("{wake_payload:?}");
+        assert!(wake_dbg.contains("WakeConfig(len=27)"));
+        assert!(!wake_dbg.contains("wake-payload-zeroize-canary"));
+        drop(wake_payload);
     }
 }

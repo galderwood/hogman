@@ -92,6 +92,10 @@ pub struct Cli {
     #[arg(long, global = true, hide = true)]
     pub allow_insecure_http: bool,
 
+    /// Read the local owner vault password from a `0600`/`0400` file (`-` for stdin; never passed on argv).
+    #[arg(long, global = true, hide = true, value_name = "PATH")]
+    pub password_file: Option<PathBuf>,
+
     #[command(subcommand)]
     pub command: Commands,
 }
@@ -245,6 +249,12 @@ pub enum Commands {
     Grant {
         #[command(subcommand)]
         action: GrantCommand,
+    },
+
+    /// Manage local owner-key password vault custody (`status`, `lock`, `passwd`, `unlock-to-file`).
+    Key {
+        #[command(subcommand)]
+        action: KeyCommand,
     },
 
     /// Issue a Layer-0 ACME `CertGrant` with zero-CBOR `ns1` attestation.
@@ -740,6 +750,10 @@ pub struct InitArgs {
     /// Signup admission service base URL (strictly `https://` in release builds).
     #[arg(long, hide = true)]
     pub signup_url: Option<Url>,
+
+    /// Seal the new pen's local owner key with a local owner password from creation (zero plaintext written to disk).
+    #[arg(long, hide = true)]
+    pub lock: bool,
 }
 
 /// Arguments for `hogman knock`.
@@ -865,6 +879,14 @@ pub struct RecoverArgs {
     /// Build and persist `RotateOwner` locally without POSTing to `hogman-registry`.
     #[arg(long, hide = true)]
     pub offline: bool,
+
+    /// Seal the rotated owner key with a new local owner password (zero plaintext written to disk).
+    #[arg(long, hide = true, conflicts_with = "no_lock")]
+    pub lock: bool,
+
+    /// Store the rotated owner key as an unencrypted local `0600` file even if this pen was previously password-sealed.
+    #[arg(long, hide = true, conflicts_with = "lock")]
+    pub no_lock: bool,
 }
 
 /// Arguments for `hogman native-host`.
@@ -1071,7 +1093,8 @@ pub enum ServerCommand {
 /// Subcommands for `hogman grant`.
 #[derive(Debug, Subcommand)]
 pub enum GrantCommand {
-    /// Renew expiring host ACME `CertGrant`s (Owner operation).
+    /// Renew expiring host ACME `CertGrant`s (Owner operation; renews tracked auto-renew grants
+    /// within 14 days of expiry and untracked active hosts expiring within 30 days).
     Renew {
         /// Pen slug or 64-hex `GroupId` (omit to renew due grants across all locally owned active pens).
         #[arg(long)]
@@ -1080,6 +1103,50 @@ pub enum GrantCommand {
         /// Append renewed grants locally without POSTing to `hogman-registry`.
         #[arg(long, hide = true)]
         offline: bool,
+    },
+}
+
+/// Subcommands for `hogman key`.
+#[derive(Debug, Subcommand)]
+pub enum KeyCommand {
+    /// Show local owner-key custody status (`plaintext-file`, `password-sealed`, or `absent`).
+    Status {
+        /// Pen slug or 64-hex `GroupId` (omit to inspect all local pens).
+        #[arg(long)]
+        pen: Option<String>,
+    },
+
+    /// Seal local plaintext owner key(s) into a password-protected `HGO1` vault and wipe legacy files.
+    Lock {
+        /// Pen slug or 64-hex `GroupId` (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long, conflicts_with = "all")]
+        pen: Option<String>,
+
+        /// Seal all local pens with unencrypted owner keys (and clean any leftover plaintext files).
+        #[arg(long, conflicts_with = "pen")]
+        all: bool,
+    },
+
+    /// Change the local owner password on password-sealed pen vault(s).
+    Passwd {
+        /// Pen slug or 64-hex `GroupId` (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long, conflicts_with = "all")]
+        pen: Option<String>,
+
+        /// Change the owner password across all password-sealed pens (verifies old password on all before writing).
+        #[arg(long, conflicts_with = "pen")]
+        all: bool,
+    },
+
+    /// Permanently decrypt a password-sealed owner vault back to an unencrypted `0600` file on disk.
+    UnlockToFile {
+        /// Pen slug or 64-hex `GroupId` (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
+        pen: Option<String>,
+
+        /// Required explicit acknowledgement that any same-UID local process can read an unencrypted `0600` owner key file.
+        #[arg(long)]
+        i_understand_same_uid_risk: bool,
     },
 }
 

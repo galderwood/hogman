@@ -31,8 +31,8 @@ use crate::ops::{
 };
 use crate::registry_client::{RegistryClient, RegistryClientError};
 use crate::state::{
-    ClientStore, OwnerKeyVaultStore, PenLifecycleStatus, open_device_keychains,
-    validate_control_plane_url,
+    ClientStore, OwnerKeyVaultStore, PenLifecycleStatus, SessionDeviceKeychains,
+    open_device_keychains, validate_control_plane_url,
 };
 
 use super::init::{AdmissionInput, load_admission_input};
@@ -165,6 +165,7 @@ pub async fn execute_pen_delete_with_io<IO: ApprovePromptIo>(
         json,
         verbose: false,
         allow_insecure_http,
+        password_file: None,
         config: load_config(state_dir, allow_insecure_http)?,
     };
     run_pen_delete_with_io(&ctx, opts, interactive, io).await
@@ -192,7 +193,21 @@ pub(super) async fn run_pen_delete_with_io<IO: ApprovePromptIo>(
     }
 
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let keychain = open_device_keychains(&ctx.state_dir)?;
+    let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
+    if let Ok(rec) = resolve_pen(&store, &opts.pen) {
+        let gid = rec.group_id;
+        let pw_source = crate::cli::owner_unlock::PasswordSource::InteractiveOrFile {
+            password_file: ctx.password_file.as_deref(),
+            interactive: interactive && !ctx.json,
+        };
+        crate::cli::owner_unlock::reconcile_and_unlock_pen_record(
+            &mut store,
+            &keychain,
+            gid,
+            true,
+            &pw_source,
+        )?;
+    }
     let summary = inspect_pen_for_delete(
         &store,
         &keychain,
@@ -398,6 +413,7 @@ pub async fn execute_pen_cancel_delete_with_io<IO: ApprovePromptIo>(
         json,
         verbose: false,
         allow_insecure_http,
+        password_file: None,
         config: load_config(state_dir, allow_insecure_http)?,
     };
     run_pen_cancel_delete_with_io(
@@ -429,7 +445,7 @@ pub(super) async fn run_pen_cancel_delete_with_io<IO: ApprovePromptIo>(
     }
 
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let keychain = open_device_keychains(&ctx.state_dir)?;
+    let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
     let rec = resolve_pen(&store, &pen)?.clone();
     let effective_pk_owner = store
         .load_pen_authority_log_readonly(&rec.group_id)
@@ -490,6 +506,19 @@ pub(super) async fn run_pen_cancel_delete_with_io<IO: ApprovePromptIo>(
             };
             Some(parsed?)
         } else {
+            // Using local owner key for cancel-delete (NOT --recovery / --phrase-file):
+            // unlock password-sealed vault cleanly now.
+            let pw_source = crate::cli::owner_unlock::PasswordSource::InteractiveOrFile {
+                password_file: ctx.password_file.as_deref(),
+                interactive: interactive && !ctx.json,
+            };
+            crate::cli::owner_unlock::reconcile_and_unlock_pen_record(
+                &mut store,
+                &keychain,
+                rec.group_id,
+                true,
+                &pw_source,
+            )?;
             None
         }
     };
@@ -572,6 +601,7 @@ pub async fn execute_leave_pen_with_io<IO: ApprovePromptIo>(
         json,
         verbose: false,
         allow_insecure_http,
+        password_file: None,
         config: load_config(state_dir, allow_insecure_http)?,
     };
     run_leave_pen_with_io(&ctx, pen, yes, offline, interactive, io).await
@@ -694,7 +724,7 @@ pub(super) async fn run_pen_register(
         signup_url,
     } = args;
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let keychain = open_device_keychains(&ctx.state_dir)?;
+    let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
     let rec = resolve_pen(&store, &pen)?.clone();
     if !matches!(rec.status, PenLifecycleStatus::Active) {
         bail!(
@@ -707,6 +737,17 @@ pub(super) async fn run_pen_register(
     let target_registry = registry.unwrap_or_else(|| rec.registry_url.clone());
     validate_control_plane_url("registry", &target_registry, ctx.allow_insecure_http)?;
 
+    let pw_source = crate::cli::owner_unlock::PasswordSource::from_cli(
+        ctx.password_file.as_deref(),
+        ctx.json,
+    );
+    crate::cli::owner_unlock::reconcile_and_unlock_pen_record(
+        &mut store,
+        &keychain,
+        rec.group_id,
+        true,
+        &pw_source,
+    )?;
     let sk_owner = load_owner_secret_key(&keychain, rec.group_id)?;
     let pending_genesis = store.load_pending_op(&rec.group_id, 1)?;
     let has_pending_genesis = pending_genesis.is_some();

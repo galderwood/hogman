@@ -14,6 +14,7 @@
 
 mod authority;
 mod fs_security;
+mod hgo1;
 mod keychain;
 mod pobox;
 mod storage;
@@ -56,15 +57,27 @@ pub(crate) use pobox::{
     record_and_store_agent_result_atomic, record_and_store_sealed_secret_atomic,
     save_door_secret_for_pen,
 };
+pub use hgo1::{
+    DEFAULT_ARGON2_LANES, DEFAULT_ARGON2_MEM_KIB, DEFAULT_ARGON2_TIME_COST, HGO1_VERSION,
+    Hgo1BundleKind, Hgo1Header, Hgo1KdfParams, Hgo1Provider, Hgo1PublicMeta,
+    MAX_ARGON2_LANES, MAX_ARGON2_MEM_KIB, MAX_ARGON2_TIME_COST, MAX_HGO1_CIPHERTEXT_BYTES,
+    MAX_OWNER_PASSWORD_BYTES, MIN_ARGON2_LANES, MIN_ARGON2_MEM_KIB, MIN_ARGON2_TIME_COST,
+    MIN_HGO1_CIPHERTEXT_BYTES, MIN_OWNER_PASSWORD_CHARS, UnlockedPendingOwnerKeys,
+    parse_hgo1_header, seal_active_hgo1_bundle, seal_pending_hgo1_bundle,
+    strip_single_trailing_newline, unseal_active_hgo1_bundle, unseal_pending_hgo1_bundle,
+    validate_new_owner_password, validate_unlock_owner_password,
+};
 #[cfg(test)]
 pub(crate) use keychain::{
     inspect_owner_state_from_owner_slots, try_load_unattended_from_owner_slots,
 };
 pub use keychain::{
-    DeviceKeychains, HGO1_VAULT_MAGIC, HotKeychain, OwnerCustodyKind, OwnerKeyAccess,
-    OwnerKeyVault, OwnerKeyVaultStore, OwnerVaultInspection, StagedOwnerKemSlotInfo,
-    StagedOwnerKeySlotInfo, UnlockedOwnerKeys, open_device_keychains, open_hot_keychain,
-    open_hot_keychain_readonly, open_owner_vault, open_owner_vault_readonly,
+    DeviceKeychains, HGO1_VAULT_MAGIC, HotKeychain, OWNER_UNLOCK_ABSOLUTE_CAP,
+    OWNER_UNLOCK_IDLE_TIMEOUT, OwnerCustodyKind, OwnerKeyAccess, OwnerKeyVault,
+    OwnerKeyVaultStore, OwnerUnlockCache, OwnerVaultInspection, SessionDeviceKeychains,
+    StagedOwnerKemSlotInfo, StagedOwnerKeySlotInfo, UnlockedOwnerKeys, open_device_keychains,
+    open_hot_keychain, open_hot_keychain_readonly, open_owner_vault, open_owner_vault_readonly,
+    open_session_keychains,
 };
 pub use storage::{ClientStore, InMemoryKeychain, LocalFileKeychain};
 pub use types::{

@@ -7,11 +7,12 @@ use crate::ops::{
     resolve_pen, unix_now_secs,
 };
 use crate::state::{
-    ClientStore, OwnerKeyVaultStore, PenLifecycleStatus, open_device_keychains,
+    ClientStore, OwnerKeyVaultStore, PenLifecycleStatus, SessionDeviceKeychains,
 };
 
-use super::args::GrantCommand;
 use super::CliContext;
+use super::args::GrantCommand;
+use super::owner_unlock::{PasswordSource, reconcile_and_unlock_pen_record};
 use super::style;
 use super::terminal::sanitize_cli_display;
 
@@ -29,8 +30,9 @@ async fn run_grant_renew(
     offline: bool,
 ) -> anyhow::Result<()> {
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let keychain = open_device_keychains(&ctx.state_dir)?;
+    let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
     let now_unix = unix_now_secs();
+    let pw_source = PasswordSource::from_cli(ctx.password_file.as_deref(), ctx.json);
 
     let target_selectors: Vec<String> = if let Some(explicit) = pen {
         let rec = resolve_pen(&store, &explicit)?;
@@ -65,6 +67,10 @@ async fn run_grant_renew(
 
     let mut outcomes = Vec::with_capacity(target_selectors.len());
     for selector in target_selectors {
+        if let Ok(rec) = resolve_pen(&store, &selector) {
+            let gid = rec.group_id;
+            reconcile_and_unlock_pen_record(&mut store, &keychain, gid, true, &pw_source)?;
+        }
         let out = renew_due_cert_grants(
             &mut store,
             &keychain,
@@ -130,7 +136,12 @@ pub(super) async fn run_issue_grant(
 ) -> anyhow::Result<()> {
     let pen_target = parse_pen_target(&pen)?;
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let keychain = open_device_keychains(&ctx.state_dir)?;
+    let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
+    let pw_source = PasswordSource::from_cli(ctx.password_file.as_deref(), ctx.json);
+    if let Ok(rec) = resolve_pen(&store, &pen_target.pen_slug) {
+        let gid = rec.group_id;
+        reconcile_and_unlock_pen_record(&mut store, &keychain, gid, true, &pw_source)?;
+    }
 
     if !ctx.json {
         let preview = prepare_issue_grant_target(

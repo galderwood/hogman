@@ -14,7 +14,9 @@ use crate::ops::{
     load_pending_owner_kem_keypair_opt, store_owner_kem_keypair, store_pending_owner_kem_keypair,
 };
 use crate::registry_client::RegistryClient;
-use crate::state::{ClientStore, KeychainStore, OwnerKeyAccess, PenLifecycleStatus};
+use crate::state::{
+    ClientStore, KeychainStore, OwnerCustodyKind, OwnerKeyAccess, PenLifecycleStatus,
+};
 
 use super::{PreparedPenSync, SyncPenOutcome};
 
@@ -83,16 +85,24 @@ async fn maybe_upgrade_legacy_owner_ek_inner(
             .as_ref()
             == Some(expected_hash);
 
-        let pending_to_promote = match load_pending_owner_kem_keypair_opt(keychain, group_id)? {
-            Some((_staged_epoch, pending_kem)) => {
-                let pending_ek = pending_kem.public_key()?;
-                if compute_owner_ek_hash(&pending_ek)? == *expected_hash {
-                    Some((pending_kem, pending_ek))
-                } else {
-                    None
+        let has_sealed_pending = keychain
+            .has_sealed_pending_owner_vault(group_id)
+            .unwrap_or(false);
+        let pending_to_promote = if has_sealed_pending {
+            // Sealed pending vaults are promoted interactively via `reconcile_and_unlock_owner_vault`.
+            None
+        } else {
+            match load_pending_owner_kem_keypair_opt(keychain, group_id)? {
+                Some((_staged_epoch, pending_kem)) => {
+                    let pending_ek = pending_kem.public_key()?;
+                    if compute_owner_ek_hash(&pending_ek)? == *expected_hash {
+                        Some((pending_kem, pending_ek))
+                    } else {
+                        None
+                    }
                 }
+                None => None,
             }
-            None => None,
         };
 
         // Fast-path G5 short-circuit: when Layer-0 already commits `owner_ek_hash`, the synced
@@ -106,15 +116,26 @@ async fn maybe_upgrade_legacy_owner_ek_inner(
             None
         } else if let Some((_, ref pending_ek)) = pending_to_promote {
             Some(pending_ek.clone())
-        } else if let Some(owner_kem) = load_owner_kem_keypair_opt(keychain, group_id)? {
-            let owner_ek = owner_kem.public_key()?;
-            if compute_owner_ek_hash(&owner_ek)? == *expected_hash {
-                Some(owner_ek)
-            } else {
-                None
-            }
         } else {
-            None
+            match load_owner_kem_keypair_opt(keychain, group_id) {
+                Ok(Some(owner_kem)) => {
+                    let owner_ek = owner_kem.public_key()?;
+                    if compute_owner_ek_hash(&owner_ek)? == *expected_hash {
+                        Some(owner_ek)
+                    } else {
+                        None
+                    }
+                }
+                Ok(None) => None,
+                Err(err)
+                    if err
+                        .downcast_ref::<crate::CliError>()
+                        .is_some_and(|e| matches!(e, crate::CliError::OwnerVaultLocked { .. })) =>
+                {
+                    return Ok(());
+                }
+                Err(err) => return Err(err),
+            }
         };
 
         if pending_to_promote.is_none() && ek_to_publish.is_none() {
@@ -176,6 +197,13 @@ async fn maybe_upgrade_legacy_owner_ek_inner(
             outcome.directory_seq = pub_out.dir_seq;
             outcome.directory = store.get_pen(&group_id).and_then(|r| r.directory.clone());
         }
+        return Ok(());
+    }
+
+    // Legacy pre-v0.2.2 pen (`state.owner_ek_hash().is_none()`): never downgrade a sealed
+    // `HGO1` vault by staging plaintext `pending_owner_kem_key` slots; interactive sealed
+    // legacy upgrade handles sealing `owner_kem` into `HGO1` directly.
+    if keychain.inspect_owner_state(group_id)?.custody == OwnerCustodyKind::PasswordSealed {
         return Ok(());
     }
 

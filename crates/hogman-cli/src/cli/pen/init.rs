@@ -47,8 +47,9 @@ use crate::ops::{
 use crate::registry_client::RegistryClient;
 use crate::state::{
     AutoRenewGrantRecord, AutoRenewScope, ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore,
-    PenClientRecord, assert_owner_transport_key_separation, is_loopback_control_plane_host,
-    open_device_keychains, validate_control_plane_url,
+    OwnerCustodyKind, PenClientRecord, assert_owner_transport_key_separation,
+    is_loopback_control_plane_host, open_device_keychains, seal_active_hgo1_bundle,
+    validate_control_plane_url,
 };
 
 use super::recovery::{emit_recovery_phrase_callout, run_with_recovery_phrase_guard};
@@ -87,6 +88,7 @@ pub(in crate::cli) struct InitCommandArgs {
     pub claim_code_stdin: bool,
     pub email: Option<String>,
     pub signup_url: Option<Url>,
+    pub lock: bool,
 }
 
 pub(super) enum AdmissionInput {
@@ -346,10 +348,18 @@ pub(in crate::cli) async fn run_init_with_verbosity(
         claim_code_stdin,
         email,
         signup_url,
+        lock,
     } = args;
 
     if server && client_only {
         bail!("--server and --client-only cannot be combined");
+    }
+    if ctx.password_file.as_deref() == Some(Path::new("-"))
+        && (claim_code_stdin || admission_voucher_file.as_deref() == Some(Path::new("-")))
+    {
+        bail!(
+            "--password-file - cannot be combined with --claim-code-stdin or --admission-voucher-file -; pass a 0600 file path instead"
+        );
     }
     // D-98: hosting is enabled by default on `hogman init` unless `--client-only` is passed.
     let enable_hosting = !client_only;
@@ -483,6 +493,21 @@ pub(in crate::cli) async fn run_init_with_verbosity(
             None => resolve_default_device_name_non_interactive(&proposal)?,
         };
 
+        // Opt-in owner password (`hogman init --lock` or `--password-file <path|->`): resolve
+        // BEFORE `/cli` hand-off and signup admission so Ctrl-C or validation errors never burn
+        // a single-use `PIG-XXXX-XXXX` claim code (`I-137` Phase 1). Default `hogman init`
+        // remains frictionless with zero extra password prompt.
+        let owner_vault_password: Option<Zeroizing<String>> =
+            if lock || ctx.password_file.is_some() {
+                Some(crate::cli::key::resolve_new_password_for_cli(
+                    ctx.password_file.as_deref(),
+                    ctx.json,
+                    "Set local owner password for this pen (min 12 chars)",
+                )?)
+            } else {
+                None
+            };
+
         let admission_input = if prompt_interactive_code {
             validate_signup_url(&signup_url)?;
             let _ = std_io.write_prompt("\n");
@@ -585,6 +610,7 @@ pub(in crate::cli) async fn run_init_with_verbosity(
             key_commit,
             dev_wrap,
             rec_wrap,
+            owner_vault_password,
         ))
     }
     .await;
@@ -615,6 +641,7 @@ pub(in crate::cli) async fn run_init_with_verbosity(
         key_commit,
         dev_wrap,
         rec_wrap,
+        owner_vault_password,
     ) = pre;
 
     let (effective_pen, admission_voucher) = match admission_input {
@@ -681,6 +708,23 @@ pub(in crate::cli) async fn run_init_with_verbosity(
     let owner_kem = HybridKemKeyPair::generate()?;
     let owner_ek = owner_kem.public_key()?;
     let owner_ek_hash = compute_owner_ek_hash(&owner_ek)?;
+
+    // Pre-seal HGO1 owner vault bundle BEFORE entering `.state.lock` so Argon2id never holds
+    // the exclusive state lock and zero plaintext owner keys are ever written on `--lock`.
+    let pre_sealed_owner_vault: Option<Zeroizing<Vec<u8>>> = match owner_vault_password.as_deref() {
+        Some(pw) => Some(seal_active_hgo1_bundle(
+            group_id,
+            &sk_owner,
+            Some(&owner_kem),
+            pw,
+        )?),
+        None => None,
+    };
+    let owner_key_custody = if pre_sealed_owner_vault.is_some() {
+        OwnerCustodyKind::PasswordSealed
+    } else {
+        OwnerCustodyKind::PlaintextFile
+    };
 
     let pen_slug_binding = sign_pen_slug_binding(&sk_owner, group_id, 1, &effective_pen)?;
     let mut dir_snap = DirectorySnapshot {
@@ -795,6 +839,7 @@ pub(in crate::cli) async fn run_init_with_verbosity(
             rec.admission_voucher = admission_voucher.clone();
             rec.freshness_attestation = Some(freshness_att);
             rec.is_host = enable_hosting;
+            rec.owner_vault_sealed = pre_sealed_owner_vault.is_some();
             let gmk_for_keychain = gmk.clone();
             rec.set_gmk(gmk)?;
             store.insert_pen_with_authority_log_and_post_commit(
@@ -802,13 +847,17 @@ pub(in crate::cli) async fn run_init_with_verbosity(
                 &state_check,
                 |_rec, root_dir| {
                     ClientStore::write_pending_op_locked(root_dir, &genesis)?;
-                    keychain.store_secret(
-                        &KeychainSlot::owner_key(group_id),
-                        KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
-                        sk_owner.as_bytes(),
-                    )?;
-                    store_owner_kem_keypair(&keychain, group_id, &owner_kem)
-                        .map_err(|e| crate::CliError::Config(e.to_string()))?;
+                    if let Some(ref sealed) = pre_sealed_owner_vault {
+                        keychain.owner().write_sealed_active_vault(group_id, sealed)?;
+                    } else {
+                        keychain.store_secret(
+                            &KeychainSlot::owner_key(group_id),
+                            KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+                            sk_owner.as_bytes(),
+                        )?;
+                        store_owner_kem_keypair(&keychain, group_id, &owner_kem)
+                            .map_err(|e| crate::CliError::Config(e.to_string()))?;
+                    }
                     store_device_hybrid_kem(&keychain, group_id, &dev_kem)
                         .map_err(|e| crate::CliError::Config(e.to_string()))?;
                     store_pen_gmk(&keychain, group_id, &gmk_for_keychain)
@@ -1017,6 +1066,7 @@ pub(in crate::cli) async fn run_init_with_verbosity(
             relay_url: Option<String>,
             registry_synced: bool,
             has_admission_voucher: bool,
+            owner_key_custody: &'a str,
         }
         let payload = InitJsonOutput {
             group_id: group_id.to_hex(),
@@ -1036,6 +1086,7 @@ pub(in crate::cli) async fn run_init_with_verbosity(
             relay_url: relay_url_out,
             registry_synced,
             has_admission_voucher,
+            owner_key_custody: owner_key_custody.as_str(),
         };
         let mut json_buf = Zeroizing::new(Vec::with_capacity(2048));
         serde_json::to_writer_pretty(&mut *json_buf, &payload)?;
@@ -1071,7 +1122,15 @@ pub(in crate::cli) async fn run_init_with_verbosity(
         verbose,
     );
     if !ctx.json {
+        if owner_key_custody == OwnerCustodyKind::PasswordSealed {
+            println!("✓ Owner key sealed with local owner password");
+        }
         println!("{}", format_init_ready_footer(enable_hosting));
+        if owner_key_custody != OwnerCustodyKind::PasswordSealed {
+            println!(
+                "\nTip: run 'hogman key lock' to protect your owner key with a local password."
+            );
+        }
     }
     Ok(())
 }

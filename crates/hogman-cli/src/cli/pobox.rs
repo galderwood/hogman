@@ -40,7 +40,6 @@ use crate::ops::{
 use crate::registry_client::RegistryClient;
 use crate::state::{
     AgentResultEnvelope, AgentResultMeta, ClientStore, InboxEntry, InboxKind, open_hot_keychain,
-    open_owner_vault_readonly,
     PenLifecycleStatus, SealedSecretIndexEntry, delete_agent_result, list_agent_results,
     list_agent_results_filtered, list_inbox_entries, list_sealed_secrets, reset_clock_watermark,
     sweep_expired_agent_results, sweep_expired_sealed_secrets, validate_agent_result_app,
@@ -625,8 +624,17 @@ pub(super) async fn run_shout(
         );
     }
     let sk_sender = if pinned {
-        let owner_vault = open_owner_vault_readonly(&ctx.state_dir);
-        load_owner_secret_key(&owner_vault, rec.group_id)?
+        let session = crate::state::SessionDeviceKeychains::open(&ctx.state_dir)?;
+        let pw_source =
+            super::owner_unlock::PasswordSource::from_cli(ctx.password_file.as_deref(), ctx.json);
+        super::owner_unlock::reconcile_and_unlock_pen_record(
+            &mut store,
+            &session,
+            rec.group_id,
+            true,
+            &pw_source,
+        )?;
+        load_owner_secret_key(&session, rec.group_id)?
     } else {
         let master_seed = load_master_seed_readonly(&keychain)?;
         derive_pen_transport_key(&master_seed, &rec.group_id)
@@ -2103,6 +2111,7 @@ mod tests {
             json: true,
             verbose: false,
             allow_insecure_http: false,
+            password_file: None,
             config: HogmanConfig::default(),
         };
         let mut out = Vec::new();
@@ -2228,6 +2237,7 @@ mod tests {
             json: true,
             verbose: false,
             allow_insecure_http: false,
+            password_file: None,
             config: HogmanConfig::default(),
         };
 

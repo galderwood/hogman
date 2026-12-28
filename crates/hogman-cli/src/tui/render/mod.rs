@@ -190,6 +190,17 @@ fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &T
         right_spans.push((format!("[DOOR OPEN · {rem_short}]"), theme.banner()));
     }
 
+    if let Some(p) = pen_view
+        && p.local_is_owner
+        && p.owner_vault_sealed
+    {
+        if state.is_pen_vault_unlocked(&p.group_id_hex) {
+            right_spans.push(("[UNLOCKED]".to_owned(), theme.ok()));
+        } else {
+            right_spans.push(("[VAULT LOCKED]".to_owned(), theme.warn()));
+        }
+    }
+
     let pending_count = state
         .active_pen
         .as_deref()

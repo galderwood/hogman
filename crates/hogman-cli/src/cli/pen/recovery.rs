@@ -19,9 +19,13 @@ use crate::cli::terminal::{
 };
 use crate::ops::{
     RecoverRotateOwnerOutcome, RecoverRotateOwnerPlan, RecoveryDeviceSummary,
-    RecoveryRevocationPolicy, execute_recover_rotate_owner, plan_recover_rotate_owner,
+    RecoveryRevocationPolicy, execute_recover_rotate_owner_with_vault_password,
+    plan_recover_rotate_owner,
 };
-use crate::state::{ClientStore, open_device_keychains};
+use crate::state::{
+    ClientStore, OwnerCustodyKind, OwnerKeyVaultStore, open_device_keychains,
+    validate_new_owner_password,
+};
 
 const MAX_RECOVERY_PHRASE_FILE_BYTES: u64 = 1024;
 
@@ -179,6 +183,8 @@ pub struct RecoverCliOptions {
     pub yes: bool,
     pub authority_log: Option<PathBuf>,
     pub offline: bool,
+    pub lock: bool,
+    pub no_lock: bool,
 }
 
 fn append_local_device_revoked_warning(
@@ -496,8 +502,16 @@ pub(crate) async fn run_recover_with_io<IO: ApprovePromptIo>(
             "non-interactive recovery requires --yes (or pass --dry-run to preview without signing)"
         );
     }
+    if opts.lock && opts.no_lock {
+        bail!("--lock and --no-lock cannot be combined");
+    }
+    if ctx.password_file.as_deref() == Some(Path::new("-")) {
+        bail!(
+            "cannot use --password-file - with 'hogman recover' because stdin is used for the 24-word recovery phrase; pass a 0600 file path instead"
+        );
+    }
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let Some(_rec) = store.find_by_slug(&opts.pen) else {
+    let Some(existing_rec) = store.find_by_slug(&opts.pen).cloned() else {
         bail!("pen '{}' not found", opts.pen);
     };
     let policy = parse_recovery_policy(&opts)?;
@@ -566,7 +580,39 @@ pub(crate) async fn run_recover_with_io<IO: ApprovePromptIo>(
     }
 
     let keychain = open_device_keychains(&ctx.state_dir)?;
-    let out = execute_recover_rotate_owner(&mut store, &keychain, phrase, plan).await?;
+    let was_sealed = existing_rec.owner_vault_sealed
+        || keychain
+            .owner()
+            .inspect_owner_state(existing_rec.group_id)
+            .is_ok_and(|info| info.custody == OwnerCustodyKind::PasswordSealed);
+    let should_seal = !opts.no_lock && (opts.lock || ctx.password_file.is_some() || was_sealed);
+    let new_vault_password: Option<Zeroizing<String>> = if should_seal {
+        if let Some(path) = ctx.password_file.as_deref() {
+            let pw = crate::cli::terminal::read_password_from_file_or_stdin(path)?;
+            validate_new_owner_password(&pw)?;
+            Some(pw)
+        } else if interactive {
+            Some(crate::cli::terminal::read_new_owner_password_interactive(
+                "New local owner password for recovered pen (min 12 chars)",
+            )?)
+        } else {
+            bail!(
+                "pen '{}' uses a password-sealed owner vault; pass --password-file <path> to set a new owner password for the recovered key, or pass --no-lock to store it unencrypted",
+                sanitize_cli_display(&existing_rec.pen_slug)
+            );
+        }
+    } else {
+        None
+    };
+
+    let out = execute_recover_rotate_owner_with_vault_password(
+        &mut store,
+        &keychain,
+        phrase,
+        plan,
+        new_vault_password.as_deref().map(String::as_str),
+    )
+    .await?;
 
     if ctx.json {
         let json_out = serde_json::to_string_pretty(&serde_json::json!({
@@ -591,6 +637,7 @@ pub(crate) async fn run_recover_with_io<IO: ApprovePromptIo>(
             "local_device_already_revoked": out.local_device_already_revoked,
             "local_device_survives": out.local_device_survives,
             "registry_synced": out.registry_synced,
+            "owner_key_custody": out.owner_key_custody,
         }))?;
         io.write_output(&format!("{json_out}\n"))?;
     } else {

@@ -4,19 +4,14 @@
 //!   interactive secret/invite/door-key prompts
 //! - Defensive display sanitization for terminal output.
 
-use std::io::{self, BufRead, Write};
-#[cfg(unix)]
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
-#[cfg(any(not(unix), test))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::bail;
-#[cfg(any(not(unix), test))]
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
-#[cfg(any(not(unix), test))]
-use zeroize::Zeroize;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use hogman_dag::names::validate_pen_slug;
 use hogman_dag::{
@@ -460,7 +455,6 @@ pub(crate) fn read_bounded_secret_line<R: BufRead>(
 }
 
 /// Step outcome returned by [`apply_secret_key_event`] when processing one terminal event.
-#[cfg(any(not(unix), test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SecretKeyStep {
     Continue,
@@ -475,7 +469,6 @@ pub(crate) enum SecretKeyStep {
 /// - Supports `Enter` (and Ctrl+M / Ctrl+J) to submit, `Backspace` (and Ctrl+H) to delete,
 ///   `Ctrl+C` to zeroize and abort cleanly, printable characters (including Windows AltGr where
 ///   both `CONTROL` and `ALT` modifiers are set), and single-line `Event::Paste` payloads.
-#[cfg(any(not(unix), test))]
 pub(crate) fn apply_secret_key_event(
     buf: &mut Zeroizing<String>,
     event: Event,
@@ -559,13 +552,11 @@ pub(crate) fn apply_secret_key_event(
 /// Drives a cancellable terminal-event loop reading one no-echo secret line into a
 /// [`Zeroizing<String>`], bounded strictly to `max_bytes` without truncation.
 ///
-/// Checks `cancel` both BEFORE `poll_fn` and IMMEDIATELY AFTER `poll_fn` returns `Ok(true)`
-/// (before calling `read_fn`) so cancelled callers never consume a keystroke meant for a
-/// subsequent prompt. Returns `Ok(None)` when cancelled via `cancel`, `Err(Interrupted)` on
-/// Ctrl-C, or `Ok(Some(trimmed_secret))` on Enter.
-#[cfg(any(not(unix), test))]
-pub(crate) fn read_secret_line_from_event_source<P, R>(
+/// When `trim_whitespace` is `false` (used for owner passwords), leading and trailing spaces
+/// are preserved verbatim so interactive prompts match `--password-file` byte-for-byte.
+pub(crate) fn read_line_from_event_source<P, R>(
     max_bytes: u64,
+    trim_whitespace: bool,
     cancel: &AtomicBool,
     mut poll_fn: P,
     mut read_fn: R,
@@ -592,9 +583,12 @@ where
         match apply_secret_key_event(&mut buf, event, cap)? {
             SecretKeyStep::Continue => {}
             SecretKeyStep::Submit => {
-                let trimmed = Zeroizing::new(buf.trim().to_owned());
-                buf.zeroize();
-                return Ok(Some(trimmed));
+                if trim_whitespace {
+                    let trimmed = Zeroizing::new(buf.trim().to_owned());
+                    buf.zeroize();
+                    return Ok(Some(trimmed));
+                }
+                return Ok(Some(buf));
             }
             SecretKeyStep::Cancel => {
                 buf.zeroize();
@@ -605,6 +599,127 @@ where
             }
         }
     }
+}
+
+/// Drives a cancellable terminal-event loop reading one trimmed no-echo secret line
+/// (for invite tokens, claim codes, and door keys).
+#[cfg(any(not(unix), test))]
+pub(crate) fn read_secret_line_from_event_source<P, R>(
+    max_bytes: u64,
+    cancel: &AtomicBool,
+    poll_fn: P,
+    read_fn: R,
+) -> io::Result<Option<Zeroizing<String>>>
+where
+    P: FnMut() -> io::Result<bool>,
+    R: FnMut() -> io::Result<Event>,
+{
+    read_line_from_event_source(max_bytes, true, cancel, poll_fn, read_fn)
+}
+
+struct CrosstermRawModeGuard;
+
+impl CrosstermRawModeGuard {
+    fn enter() -> anyhow::Result<Self> {
+        crossterm::terminal::enable_raw_mode().map_err(|err| {
+            anyhow::anyhow!(
+                "failed to disable terminal echo ({err}); pass --password-file <path|-> instead"
+            )
+        })?;
+        Ok(Self)
+    }
+}
+
+impl Drop for CrosstermRawModeGuard {
+    fn drop(&mut self) {
+        let _ = crossterm::terminal::disable_raw_mode();
+    }
+}
+
+/// Cross-platform pure-Rust no-echo owner-password prompt using `crossterm` raw mode
+/// (zero `/bin/stty` fork, zero `.trim()` — preserves leading and trailing spaces verbatim).
+///
+/// Fails closed if `hogman vt100` is active (must use the in-TUI unlock modal instead) or if
+/// stdin is not an interactive terminal.
+pub fn read_password_no_echo(prompt: &str) -> anyhow::Result<Zeroizing<String>> {
+    if crate::tui::is_tui_active() {
+        bail!("cannot prompt for owner password on stdin while hogman vt100 is active; press U in the console to unlock");
+    }
+    if !io::stdin().is_terminal() {
+        bail!(
+            "owner password prompt requires an interactive terminal; pass --password-file <path|-> instead"
+        );
+    }
+    let guard = CrosstermRawModeGuard::enter()?;
+    let mut stderr = io::stderr().lock();
+    write!(stderr, "{prompt}")?;
+    stderr.flush()?;
+    drop(stderr);
+
+    let never_cancel = AtomicBool::new(false);
+    let res = read_line_from_event_source(
+        crate::state::MAX_OWNER_PASSWORD_BYTES as u64,
+        false,
+        &never_cancel,
+        || Ok(true),
+        crossterm::event::read,
+    );
+    drop(guard);
+    let _ = writeln!(io::stderr());
+    match res {
+        Ok(Some(pw)) => Ok(pw),
+        Ok(None) => bail!("canceled by interrupt"),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Interactively prompts for and confirms a new owner password (`>= 12` chars, `<= 1024 B`,
+/// no ASCII control characters, leading/trailing spaces preserved verbatim).
+pub fn read_new_owner_password_interactive(label: &str) -> anyhow::Result<Zeroizing<String>> {
+    let pw = read_password_no_echo(&format!("{label}: "))?;
+    crate::state::validate_new_owner_password(&pw)?;
+    let confirm = read_password_no_echo("Confirm owner password: ")?;
+    if pw.as_str() != confirm.as_str() {
+        bail!("owner passwords did not match");
+    }
+    Ok(pw)
+}
+
+/// Reads an owner password from a hardened `0600`/`0400` file (`O_NOFOLLOW | O_NONBLOCK`,
+/// owner UID on Unix, non-reparse-point on Windows) or `-` for stdin, stripping strictly ONE
+/// trailing `\r?\n` line ending without trimming spaces.
+pub fn read_password_from_file_or_stdin(path: &Path) -> anyhow::Result<Zeroizing<String>> {
+    // Permit +2 bytes for a single trailing CRLF before stripping; post-strip limit is strictly
+    // `MAX_OWNER_PASSWORD_BYTES`.
+    let raw_cap = crate::state::MAX_OWNER_PASSWORD_BYTES + 2;
+    let raw: Zeroizing<Vec<u8>> = if path == Path::new("-") {
+        let mut buf = Zeroizing::new(Vec::new());
+        io::stdin()
+            .lock()
+            .take((raw_cap + 1) as u64)
+            .read_to_end(&mut buf)?;
+        if buf.len() > raw_cap {
+            bail!(
+                "owner password on stdin exceeds maximum length of {} bytes",
+                crate::state::MAX_OWNER_PASSWORD_BYTES
+            );
+        }
+        buf
+    } else {
+        match crate::state::read_private_file_bounded_readonly(path, raw_cap)? {
+            Some(buf) => buf,
+            None => bail!(
+                "owner password file '{}' does not exist",
+                sanitize_cli_display(&path.display().to_string())
+            ),
+        }
+    };
+    let text = std::str::from_utf8(&raw)
+        .map_err(|_| anyhow::anyhow!("owner password input is not valid UTF-8"))?;
+    let stripped = crate::state::strip_single_trailing_newline(text);
+    let pw = Zeroizing::new(stripped.to_owned());
+    crate::state::validate_unlock_owner_password(&pw)?;
+    Ok(pw)
 }
 
 /// Synchronously reads a single bounded secret line while `guard` is active:

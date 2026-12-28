@@ -13,9 +13,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use anyhow::bail;
-#[cfg(test)]
 use hogman_dag::CanonicalCbor;
-use hogman_dag::pobox::{DoorKind, POBOX_ID_LEN};
+use hogman_dag::pobox::{DoorKind, DoorOpenPayload, POBOX_ID_LEN};
 use hogman_dag::{
     derive_pen_transport_key, normalize_and_validate_device_name, normalize_member_handle,
 };
@@ -38,10 +37,9 @@ use crate::ops::{
     sync_authority_state_from_registry, unix_now_secs,
 };
 use crate::registry_client::RegistryClient;
-#[cfg(test)]
-use crate::state::load_door_secret;
 use crate::state::{
-    ClientStore, DeviceKeychains, delete_door_secret, list_door_index, open_device_keychains,
+    ClientStore, SessionDeviceKeychains, delete_door_secret, list_door_index, load_door_secret,
+    open_device_keychains,
 };
 
 use super::DEFAULT_REGISTRY_URL;
@@ -293,12 +291,54 @@ pub async fn run_pobox_open<IO: ApprovePromptIo>(
     max_drops: Option<u8>,
     io: &mut IO,
 ) -> anyhow::Result<OpenedPoboxDoor> {
+    run_pobox_open_with_password_file(
+        state_dir,
+        allow_insecure_http,
+        json,
+        pen,
+        duration,
+        max_drops,
+        None,
+        io,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_pobox_open_with_password_file<IO: ApprovePromptIo>(
+    state_dir: &Path,
+    allow_insecure_http: bool,
+    json: bool,
+    pen: Option<&str>,
+    duration: Option<&str>,
+    max_drops: Option<u8>,
+    password_file: Option<&Path>,
+    io: &mut IO,
+) -> anyhow::Result<OpenedPoboxDoor> {
     let mut store = ClientStore::open(state_dir.to_path_buf())?;
-    let keychain = open_device_keychains(state_dir)?;
+    let keychain = SessionDeviceKeychains::open(state_dir)?;
     let _ = sweep_expired_doors(&store, &keychain)?;
     let config = load_config(state_dir, allow_insecure_http)?;
     let resolved = resolve_effective_pen_arg(&store, &config, pen, true)?;
     let ttl_secs = parse_pobox_door_ttl(duration)?;
+
+    // Pre-unlock password-sealed owner vault BEFORE starting the stderr spinner so the
+    // 100 ms spinner never corrupts an interactive password prompt (`I-137` §4.2 #4).
+    // Regular members and retired former owners are never prompted (`require_active_owner = false`).
+    if let Ok(rec) = resolve_pen(&store, &resolved.pen) {
+        let gid = rec.group_id;
+        let pw_source = super::owner_unlock::PasswordSource::InteractiveOrFile {
+            password_file,
+            interactive: io.is_interactive() && !json,
+        };
+        super::owner_unlock::reconcile_and_unlock_pen_record(
+            &mut store,
+            &keychain,
+            gid,
+            false,
+            &pw_source,
+        )?;
+    }
 
     let spin_label = format!("Opening door for '{}'...", resolved.pen);
     let opened = run_with_stderr_spinner(
@@ -462,11 +502,30 @@ pub async fn run_pobox_open_show<IO: ApprovePromptIo>(
     Ok(opened)
 }
 
+/// Returns `true` iff closing `door_id` may need the local pen owner's signing key
+/// (`false` when the stored `DoorOpenPayload.opener_pubkey` already matches `sk_member`).
+fn door_close_may_need_owner_key(
+    keychain: &SessionDeviceKeychains,
+    group_id: hogman_dag::GroupId,
+    door_id: &[u8; POBOX_ID_LEN],
+) -> bool {
+    let Ok(master_seed) = load_or_init_master_seed(keychain) else {
+        return true;
+    };
+    let sk_member = derive_pen_transport_key(&master_seed, &group_id);
+    let stored_opener = load_door_secret(keychain, door_id)
+        .ok()
+        .flatten()
+        .and_then(|s| DoorOpenPayload::from_canonical_cbor(&s.door_open_payload_cbor).ok())
+        .map(|p| p.opener_pubkey);
+    stored_opener != Some(sk_member.public_key())
+}
+
 async fn close_single_door_for_pen(
     state_dir: &Path,
     allow_insecure_http: bool,
     store: &mut ClientStore,
-    keychain: &DeviceKeychains,
+    keychain: &SessionDeviceKeychains,
     group_id: hogman_dag::GroupId,
     door_id: &[u8; POBOX_ID_LEN],
 ) -> anyhow::Result<(String, bool)> {
@@ -499,10 +558,38 @@ pub async fn run_pobox_close<IO: ApprovePromptIo>(
     door_id_hex: Option<&str>,
     io: &mut IO,
 ) -> anyhow::Result<bool> {
+    run_pobox_close_with_password_file(
+        state_dir,
+        allow_insecure_http,
+        json,
+        pen,
+        all,
+        door_id_hex,
+        None,
+        io,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_pobox_close_with_password_file<IO: ApprovePromptIo>(
+    state_dir: &Path,
+    allow_insecure_http: bool,
+    json: bool,
+    pen: Option<&str>,
+    all: bool,
+    door_id_hex: Option<&str>,
+    password_file: Option<&Path>,
+    io: &mut IO,
+) -> anyhow::Result<bool> {
     let mut store = ClientStore::open(state_dir.to_path_buf())?;
-    let keychain = open_device_keychains(state_dir)?;
+    let keychain = SessionDeviceKeychains::open(state_dir)?;
     let _ = sweep_expired_doors(&store, &keychain)?;
     let now_unix = unix_now_secs();
+    let pw_source = super::owner_unlock::PasswordSource::InteractiveOrFile {
+        password_file,
+        interactive: io.is_interactive() && !json,
+    };
 
     // Explicit `door_id` form (kept for scripts/bots targeting a specific door ID).
     if let Some(raw_id) = door_id_hex {
@@ -520,6 +607,15 @@ pub async fn run_pobox_close<IO: ApprovePromptIo>(
             let resolved = resolve_effective_pen_arg(&store, &config, None, true)?;
             resolve_pen(&store, &resolved.pen)?.group_id
         };
+        if door_close_may_need_owner_key(&keychain, group_id, &door_id) {
+            super::owner_unlock::reconcile_and_unlock_pen_record(
+                &mut store,
+                &keychain,
+                group_id,
+                false,
+                &pw_source,
+            )?;
+        }
         let spin_enabled = !json && io.is_stderr_tty();
         let (pen_slug, closed) = run_with_stderr_spinner(
             spin_enabled,
@@ -724,6 +820,19 @@ pub async fn run_pobox_close<IO: ApprovePromptIo>(
             }
         }
     };
+
+    // Pre-unlock any password-sealed owner vaults needed BEFORE starting the stderr spinner.
+    for (gid, door_id) in &targets {
+        if door_close_may_need_owner_key(&keychain, *gid, door_id) {
+            super::owner_unlock::reconcile_and_unlock_pen_record(
+                &mut store,
+                &keychain,
+                *gid,
+                false,
+                &pw_source,
+            )?;
+        }
+    }
 
     let spin_enabled = !json && io.is_stderr_tty();
     let mut results: Vec<serde_json::Value> = Vec::with_capacity(targets.len());
@@ -1093,12 +1202,47 @@ pub async fn run_pobox_approve<IO: ApprovePromptIo>(
     no_auto_renew: bool,
     io: &mut IO,
 ) -> anyhow::Result<usize> {
+    run_pobox_approve_with_password_file(
+        state_dir,
+        allow_insecure_http,
+        json,
+        pen,
+        door_id_hex,
+        no_auto_renew,
+        None,
+        io,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
+    state_dir: &Path,
+    allow_insecure_http: bool,
+    json: bool,
+    pen: Option<&str>,
+    door_id_hex: Option<&str>,
+    no_auto_renew: bool,
+    password_file: Option<&Path>,
+    io: &mut IO,
+) -> anyhow::Result<usize> {
     let mut store = ClientStore::open(state_dir.to_path_buf())?;
-    let keychain = open_device_keychains(state_dir)?;
+    let keychain = SessionDeviceKeychains::open(state_dir)?;
     let _ = sweep_expired_doors(&store, &keychain)?;
     let config = load_config(state_dir, allow_insecure_http)?;
     let resolved = resolve_effective_pen_arg(&store, &config, pen, true)?;
     let rec = resolve_pen(&store, &resolved.pen)?.clone();
+    let pw_source = super::owner_unlock::PasswordSource::InteractiveOrFile {
+        password_file,
+        interactive: io.is_interactive() && !json,
+    };
+    super::owner_unlock::reconcile_and_unlock_pen_record(
+        &mut store,
+        &keychain,
+        rec.group_id,
+        true,
+        &pw_source,
+    )?;
     let sk_owner = load_owner_secret_key_opt(&keychain, rec.group_id)?.ok_or_else(|| {
         anyhow::anyhow!(
             "owner signing key not found for pen '{}'",

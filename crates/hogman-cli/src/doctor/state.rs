@@ -402,6 +402,7 @@ pub(super) fn check_client_state(state_dir: &Path, checks: &mut Vec<DoctorCheck>
 
             check_share_certs(state_dir, &pens, now_unix, checks);
             check_staged_recovery_keys(state_dir, &pens, checks);
+            check_owner_key_custody(state_dir, &pens, checks);
         }
         Err(err) => {
             let state_file = state_dir.join("client_state.json");
@@ -533,6 +534,112 @@ fn check_staged_recovery_keys(
             name: "staged_recovery_keys".to_string(),
             status: CheckStatus::Pass,
             detail: "no stale staged owner recovery or encryption keys".to_string(),
+            remediation: None,
+        });
+    }
+}
+
+/// Checks local owner-key custody posture across all pens (`I-137` Phase 1):
+/// - Fails loudly on anti-downgrade tamper (`owner_vault_sealed == true` with plaintext-only
+///   key material) or corrupt/unreadable sealed vaults.
+/// - Warns loudly when leftover legacy plaintext owner files coexist with a sealed `HGO1` vault.
+/// - Surfaces a clean non-alarming pass + optional `hogman key lock` tip for plaintext owners.
+fn check_owner_key_custody(
+    state_dir: &Path,
+    pens: &[crate::state::PenClientRecord],
+    checks: &mut Vec<DoctorCheck>,
+) {
+    let vault = open_owner_vault_readonly(state_dir);
+    let mut tamper_or_corrupt = Vec::new();
+    let mut leftover_plaintext = Vec::new();
+    let mut sealed_count = 0usize;
+    let mut plaintext_count = 0usize;
+
+    for pen in pens {
+        let safe_slug = crate::cli::sanitize_cli_display(&pen.pen_slug);
+        match vault.inspect_owner_state(pen.group_id) {
+            Ok(info) => {
+                if let Err(err) =
+                    info.verify_custody_consistency(&pen.pen_slug, pen.owner_vault_sealed)
+                {
+                    tamper_or_corrupt.push(format!(
+                        "{safe_slug}: {}",
+                        crate::cli::sanitize_cli_display(&err.to_string())
+                    ));
+                    continue;
+                }
+                if info.leftover_plaintext_with_sealed_vault {
+                    leftover_plaintext.push(safe_slug.clone());
+                }
+                match info.custody {
+                    crate::state::OwnerCustodyKind::PasswordSealed => sealed_count += 1,
+                    crate::state::OwnerCustodyKind::PlaintextFile => plaintext_count += 1,
+                    crate::state::OwnerCustodyKind::Absent => {}
+                }
+            }
+            Err(err) => {
+                tamper_or_corrupt.push(format!(
+                    "{safe_slug}: {}",
+                    crate::cli::sanitize_cli_display(&err.to_string())
+                ));
+            }
+        }
+    }
+
+    if !tamper_or_corrupt.is_empty() {
+        checks.push(DoctorCheck {
+            name: "owner_key_custody".to_string(),
+            status: CheckStatus::Fail,
+            detail: format!(
+                "owner vault custody integrity failure: {}",
+                tamper_or_corrupt.join("; ")
+            ),
+            remediation: Some(
+                "Investigate local tampering/corruption in `<state_dir>/keys/`. Restore your sealed `owner-vault-*.key` or run `hogman recover --pen <slug>` with your 24-word recovery phrase."
+                    .to_string(),
+            ),
+        });
+    } else if !leftover_plaintext.is_empty() {
+        checks.push(DoctorCheck {
+            name: "owner_key_custody".to_string(),
+            status: CheckStatus::Warn,
+            detail: format!(
+                "leftover unencrypted plaintext owner key file(s) exist alongside sealed vault(s) for pen(s): {}",
+                leftover_plaintext.join(", ")
+            ),
+            remediation: Some(
+                "Run `hogman key lock --all` (or `hogman key lock --pen <slug>`) to zero-wipe the leftover plaintext owner key files."
+                    .to_string(),
+            ),
+        });
+    } else if sealed_count > 0 && plaintext_count == 0 {
+        checks.push(DoctorCheck {
+            name: "owner_key_custody".to_string(),
+            status: CheckStatus::Pass,
+            detail: format!(
+                "{sealed_count} owned pen(s) protected by password-sealed HGO1 owner vault"
+            ),
+            remediation: None,
+        });
+    } else if plaintext_count > 0 {
+        let sealed_part = if sealed_count > 0 {
+            format!("{sealed_count} password-sealed, ")
+        } else {
+            String::new()
+        };
+        checks.push(DoctorCheck {
+            name: "owner_key_custody".to_string(),
+            status: CheckStatus::Pass,
+            detail: format!(
+                "{sealed_part}{plaintext_count} owned pen(s) using local 0600 plaintext owner key file(s) (optional: run `hogman key lock` to protect with a local owner password)"
+            ),
+            remediation: None,
+        });
+    } else {
+        checks.push(DoctorCheck {
+            name: "owner_key_custody".to_string(),
+            status: CheckStatus::Pass,
+            detail: "no local owner keys stored on this device".to_string(),
             remediation: None,
         });
     }

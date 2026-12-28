@@ -37,7 +37,8 @@ use crate::ops::{
 };
 use crate::registry_client::{RegistryClient, RegistryClientError};
 use crate::state::{
-    ClientStore, delete_door_secret, list_door_index, load_door_secret, open_device_keychains,
+    ClientStore, OwnerUnlockCache, delete_door_secret, list_door_index, load_door_secret,
+    open_session_keychains,
 };
 
 use super::app::{
@@ -105,6 +106,11 @@ struct ActivePoboxSession {
     closed: Arc<AtomicBool>,
 }
 
+fn is_owner_vault_locked_error(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| matches!(cause.downcast_ref::<crate::CliError>(), Some(crate::CliError::OwnerVaultLocked { .. })))
+}
+
 /// Live Unified PO Box [`DoorController`] backing `o`, `c`, and live knock arrival in
 /// `hogman vt100`.
 #[derive(Debug)]
@@ -112,6 +118,7 @@ pub struct PoboxDoorController {
     state_dir: PathBuf,
     allow_insecure_http: bool,
     poll_interval: Duration,
+    owner_unlock_cache: Arc<OwnerUnlockCache>,
     active: Option<ActivePoboxSession>,
     pending_events: VecDeque<DoorEvent>,
 }
@@ -119,10 +126,25 @@ pub struct PoboxDoorController {
 impl PoboxDoorController {
     /// Creates a new [`PoboxDoorController`] bound to `state_dir`.
     pub fn new(state_dir: PathBuf, allow_insecure_http: bool) -> Self {
+        Self::with_unlock_cache(
+            state_dir,
+            allow_insecure_http,
+            Arc::new(OwnerUnlockCache::new()),
+        )
+    }
+
+    /// Creates a new [`PoboxDoorController`] sharing `owner_unlock_cache` with the `vt100`
+    /// session (`Crypto P0-4` — never clones `sk_owner` into background poller tasks).
+    pub fn with_unlock_cache(
+        state_dir: PathBuf,
+        allow_insecure_http: bool,
+        owner_unlock_cache: Arc<OwnerUnlockCache>,
+    ) -> Self {
         Self {
             state_dir,
             allow_insecure_http,
             poll_interval: DOOR_POLL_INTERVAL,
+            owner_unlock_cache,
             active: None,
             pending_events: VecDeque::new(),
         }
@@ -161,7 +183,8 @@ impl DoorController for PoboxDoorController {
         let pen = pen_slug.to_owned();
         Box::pin(async move {
             let mut store = ClientStore::open(self.state_dir.clone())?;
-            let keychain = open_device_keychains(&self.state_dir)?;
+            let keychain =
+                open_session_keychains(&self.state_dir, Arc::clone(&self.owner_unlock_cache))?;
             let _ = sweep_expired_doors(&store, &keychain)?;
 
             // Fail closed on out-of-range `max_drops` (`0` or `> POBOX_MAX_DROPS_LIMIT`) and
@@ -221,6 +244,7 @@ impl DoorController for PoboxDoorController {
                 state_dir: self.state_dir.clone(),
                 allow_insecure_http: self.allow_insecure_http,
                 poll_interval: self.poll_interval,
+                owner_unlock_cache: Arc::clone(&self.owner_unlock_cache),
                 group_id: opened.group_id,
                 pen_slug: opened.pen_slug.clone(),
                 door_id: opened.door_id,
@@ -264,7 +288,8 @@ impl DoorController for PoboxDoorController {
         let raw_door_id = door_id_hex.to_owned();
         Box::pin(async move {
             let store = ClientStore::open(self.state_dir.clone())?;
-            let keychain = open_device_keychains(&self.state_dir)?;
+            let keychain =
+                open_session_keychains(&self.state_dir, Arc::clone(&self.owner_unlock_cache))?;
             let _ = sweep_expired_doors(&store, &keychain)?;
             let rec = resolve_pen(&store, &pen)?.clone();
             let door_id = parse_door_id_hex(&raw_door_id)?;
@@ -349,6 +374,7 @@ impl DoorController for PoboxDoorController {
                 state_dir: self.state_dir.clone(),
                 allow_insecure_http: self.allow_insecure_http,
                 poll_interval: self.poll_interval,
+                owner_unlock_cache: Arc::clone(&self.owner_unlock_cache),
                 group_id: reconstructed.group_id,
                 pen_slug: reconstructed.pen_slug.clone(),
                 door_id: reconstructed.door_id,
@@ -392,7 +418,8 @@ impl DoorController for PoboxDoorController {
         let explicit_owned = explicit_door_id.map(str::to_owned);
         Box::pin(async move {
             let mut store = ClientStore::open(self.state_dir.clone())?;
-            let keychain = open_device_keychains(&self.state_dir)?;
+            let keychain =
+                open_session_keychains(&self.state_dir, Arc::clone(&self.owner_unlock_cache))?;
             let _ = sweep_expired_doors(&store, &keychain)?;
 
             let (target_group_id, target_pen_slug, target_door_ids): (
@@ -537,7 +564,10 @@ impl DoorController for PoboxDoorController {
                     };
                     let _resolve_guard = poll_resolve_lock.lock().await;
                     let store = ClientStore::open(self.state_dir.clone())?;
-                    let keychain = open_device_keychains(&self.state_dir)?;
+                    let keychain = open_session_keychains(
+                        &self.state_dir,
+                        Arc::clone(&self.owner_unlock_cache),
+                    )?;
                     let rec = store
                         .get_pen(&group_id)
                         .cloned()
@@ -603,7 +633,10 @@ impl DoorController for PoboxDoorController {
                     let _resolve_guard = poll_resolve_lock.lock().await;
 
                     let mut store = ClientStore::open(self.state_dir.clone())?;
-                    let keychain = open_device_keychains(&self.state_dir)?;
+                    let keychain = open_session_keychains(
+                        &self.state_dir,
+                        Arc::clone(&self.owner_unlock_cache),
+                    )?;
                     let rec = store
                         .get_pen(&group_id)
                         .cloned()
@@ -725,6 +758,7 @@ struct DoorPollerArgs {
     state_dir: PathBuf,
     allow_insecure_http: bool,
     poll_interval: Duration,
+    owner_unlock_cache: Arc<OwnerUnlockCache>,
     group_id: GroupId,
     pen_slug: String,
     door_id: [u8; POBOX_ID_LEN],
@@ -748,6 +782,7 @@ fn spawn_door_poller(args: DoorPollerArgs) -> JoinHandle<()> {
 
         let mut last_view: Option<ActiveDoorView> = None;
         let mut last_error: Option<String> = None;
+        let mut paused_vault_locked = false;
 
         loop {
             ticker.tick().await;
@@ -777,6 +812,12 @@ fn spawn_door_poller(args: DoorPollerArgs) -> JoinHandle<()> {
             match poll_res {
                 Ok(Some(view)) => {
                     last_error = None;
+                    if paused_vault_locked {
+                        paused_vault_locked = false;
+                        let _ = args
+                            .event_tx
+                            .try_send(DoorEvent::VaultLocked { paused: false });
+                    }
                     if last_view.as_ref() != Some(&view) {
                         last_view = Some(view.clone());
                         if args.event_tx.send(DoorEvent::Updated(view)).await.is_err() {
@@ -792,6 +833,16 @@ fn spawn_door_poller(args: DoorPollerArgs) -> JoinHandle<()> {
                         ))
                         .await;
                     break;
+                }
+                Err(err) if is_owner_vault_locked_error(&err) => {
+                    // Vault locked (via `L` or idle/sleep timeout): pause polling cleanly without
+                    // closing the remote door or spamming error logs; resumes once unlocked (`U`).
+                    if !paused_vault_locked {
+                        paused_vault_locked = true;
+                        let _ = args
+                            .event_tx
+                            .try_send(DoorEvent::VaultLocked { paused: true });
+                    }
                 }
                 Err(err) => {
                     let msg = format_safe_error("Door poll failed (retrying)", err);
@@ -810,7 +861,8 @@ async fn poll_door_once(
     now_unix: i64,
 ) -> anyhow::Result<Option<ActiveDoorView>> {
     let mut store = ClientStore::open(args.state_dir.clone())?;
-    let keychain = open_device_keychains(&args.state_dir)?;
+    let keychain =
+        open_session_keychains(&args.state_dir, Arc::clone(&args.owner_unlock_cache))?;
     let Some(rec) = store.get_pen(&args.group_id).cloned() else {
         return Ok(None);
     };
@@ -1012,6 +1064,7 @@ pub(crate) struct PendingApprovalsSnapshot {
     pub owner_requests: Vec<VerifiedOwnerDeviceAdd>,
     pub auto_handled_notes: Vec<String>,
     pub invalid_owner_requests: usize,
+    pub vault_locked: bool,
 }
 
 impl PendingApprovalsSnapshot {
@@ -1068,6 +1121,7 @@ impl PendingApprovalsSnapshot {
             items,
             invalid_owner_requests: self.invalid_owner_requests,
             last_checked_unix: now_unix,
+            vault_locked: self.vault_locked,
         }
     }
 }
@@ -1082,9 +1136,10 @@ pub(crate) async fn inspect_pen_pending_approvals(
     allow_insecure_http: bool,
     pen_slug: &str,
     auto_handle_recovery: bool,
+    owner_unlock_cache: &Arc<OwnerUnlockCache>,
 ) -> anyhow::Result<PendingApprovalsSnapshot> {
     let mut store = ClientStore::open(state_dir.to_path_buf())?;
-    let keychain = open_device_keychains(state_dir)?;
+    let keychain = open_session_keychains(state_dir, Arc::clone(owner_unlock_cache))?;
     let _ = sweep_expired_doors(&store, &keychain)?;
     let rec = resolve_pen(&store, pen_slug)?.clone();
     let client =
@@ -1092,7 +1147,15 @@ pub(crate) async fn inspect_pen_pending_approvals(
 
     let master_seed = load_or_init_master_seed(&keychain)?;
     let sk_member = derive_pen_transport_key(&master_seed, &rec.group_id);
-    let owner_sk_opt = load_owner_secret_key_opt(&keychain, rec.group_id)?;
+    let mut vault_locked = false;
+    let owner_sk_opt = match load_owner_secret_key_opt(&keychain, rec.group_id) {
+        Ok(opt) => opt,
+        Err(err) if is_owner_vault_locked_error(&err) => {
+            vault_locked = true;
+            None
+        }
+        Err(err) => return Err(err),
+    };
     let sync_sk = owner_sk_opt.as_ref().unwrap_or(&sk_member);
     let (state, _) =
         sync_authority_state_from_registry(&mut store, &client, sync_sk, &rec.group_id).await?;
@@ -1126,7 +1189,14 @@ pub(crate) async fn inspect_pen_pending_approvals(
             continue;
         }
         let door_id_hex = hex::encode(door_id);
-        let sk_opener = resolve_door_opener_key(&keychain, rec.group_id, &door_id)?;
+        let sk_opener = match resolve_door_opener_key(&keychain, rec.group_id, &door_id) {
+            Ok(sk) => sk,
+            Err(err) if is_owner_vault_locked_error(&err) => {
+                vault_locked = true;
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
         let batch =
             match fetch_and_verify_door_drops(&keychain, &client, &sk_opener, &door_id).await {
                 Ok(b) => b,
@@ -1294,6 +1364,7 @@ pub(crate) async fn inspect_pen_pending_approvals(
         owner_requests,
         auto_handled_notes,
         invalid_owner_requests,
+        vault_locked,
     })
 }
 
@@ -1306,10 +1377,11 @@ pub(crate) async fn commit_pobox_join_approval(
     knock_id: &str,
     confirm_server: Option<&str>,
     confirm_owner_handle: bool,
+    owner_unlock_cache: &Arc<OwnerUnlockCache>,
 ) -> anyhow::Result<(PoboxApprovedDevice, bool)> {
     let door_id = parse_door_id_hex(door_id_hex)?;
     let mut store = ClientStore::open(state_dir.to_path_buf())?;
-    let keychain = open_device_keychains(state_dir)?;
+    let keychain = open_session_keychains(state_dir, Arc::clone(owner_unlock_cache))?;
     let rec = resolve_pen(&store, pen_slug)?.clone();
     let sk_owner = load_owner_secret_key_opt(&keychain, rec.group_id)?
         .ok_or_else(|| anyhow::anyhow!("owner signing key not found for pen '{pen_slug}'"))?;
@@ -1352,10 +1424,11 @@ pub(crate) async fn decline_pobox_door_drop(
     pen_slug: &str,
     door_id_hex: &str,
     knock_id: &str,
+    owner_unlock_cache: &Arc<OwnerUnlockCache>,
 ) -> anyhow::Result<bool> {
     let door_id = parse_door_id_hex(door_id_hex)?;
     let store = ClientStore::open(state_dir.to_path_buf())?;
-    let keychain = open_device_keychains(state_dir)?;
+    let keychain = open_session_keychains(state_dir, Arc::clone(owner_unlock_cache))?;
     let rec = resolve_pen(&store, pen_slug)?.clone();
     let client =
         RegistryClient::for_state_dir(state_dir, rec.registry_url.clone(), allow_insecure_http)?;
@@ -1393,10 +1466,11 @@ pub(crate) async fn commit_pobox_join_backfill(
     door_id_hex: &str,
     knock_id: &str,
     confirm_owner_handle: bool,
+    owner_unlock_cache: &Arc<OwnerUnlockCache>,
 ) -> anyhow::Result<Option<(String, String, u64)>> {
     let door_id = parse_door_id_hex(door_id_hex)?;
     let mut store = ClientStore::open(state_dir.to_path_buf())?;
-    let keychain = open_device_keychains(state_dir)?;
+    let keychain = open_session_keychains(state_dir, Arc::clone(owner_unlock_cache))?;
     let rec = resolve_pen(&store, pen_slug)?.clone();
     let sk_owner = load_owner_secret_key_opt(&keychain, rec.group_id)?
         .ok_or_else(|| anyhow::anyhow!("owner signing key not found for pen '{pen_slug}'"))?;
@@ -1447,10 +1521,11 @@ pub(crate) async fn commit_pobox_add_own_forward(
     pen_slug: &str,
     door_id_hex: &str,
     knock_id: &str,
+    owner_unlock_cache: &Arc<OwnerUnlockCache>,
 ) -> anyhow::Result<ForwardedDeviceAdd> {
     let door_id = parse_door_id_hex(door_id_hex)?;
     let mut store = ClientStore::open(state_dir.to_path_buf())?;
-    let keychain = open_device_keychains(state_dir)?;
+    let keychain = open_session_keychains(state_dir, Arc::clone(owner_unlock_cache))?;
     let rec = resolve_pen(&store, pen_slug)?.clone();
     let master_seed = load_or_init_master_seed(&keychain)?;
     let sk_member = derive_pen_transport_key(&master_seed, &rec.group_id);
@@ -1472,6 +1547,7 @@ pub(crate) async fn commit_pobox_owner_device_add(
     allow_insecure_http: bool,
     pen_slug: &str,
     msg_id_hex: &str,
+    owner_unlock_cache: &Arc<OwnerUnlockCache>,
 ) -> anyhow::Result<OwnerRequestAction> {
     let msg_id_bytes =
         hex::decode(msg_id_hex.trim()).with_context(|| format!("invalid msg_id '{msg_id_hex}'"))?;
@@ -1479,7 +1555,7 @@ pub(crate) async fn commit_pobox_owner_device_add(
         .try_into()
         .map_err(|_| anyhow::anyhow!("msg_id must be 16 bytes (32 hex chars)"))?;
     let mut store = ClientStore::open(state_dir.to_path_buf())?;
-    let keychain = open_device_keychains(state_dir)?;
+    let keychain = open_session_keychains(state_dir, Arc::clone(owner_unlock_cache))?;
     let rec = resolve_pen(&store, pen_slug)?.clone();
     let sk_owner = load_owner_secret_key_opt(&keychain, rec.group_id)?
         .ok_or_else(|| anyhow::anyhow!("owner signing key not found for pen '{pen_slug}'"))?;

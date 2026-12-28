@@ -184,6 +184,18 @@ pub(crate) fn handle_paste_event(state: &mut TuiState, raw: &str) {
         state.push_log(LogLevel::Warn, msg);
         return;
     }
+    if let Some(secret_input) = modal.active_secret_input_mut() {
+        match secret_input.paste(raw) {
+            Ok(()) => {
+                modal.set_error(None);
+            }
+            Err(err) => {
+                modal.set_error(Some(err.clone()));
+                state.push_log(LogLevel::Warn, err);
+            }
+        }
+        return;
+    }
     let Some(input) = modal.active_input_mut() else {
         return;
     };
@@ -592,6 +604,51 @@ pub(crate) fn handle_key_event_at(
             }
             state.set_right_tab(RightTab::Activity);
             KeyAction::RunDoctor
+        }
+        KeyCode::Char('U') if !modifiers.contains(KeyModifiers::CONTROL) => {
+            if reject_if_busy(state, now) {
+                return KeyAction::None;
+            }
+            let Some(pen) = state.active_pen_view().cloned() else {
+                state.set_toast(LogLevel::Warn, "No active pen selected.", now);
+                return KeyAction::None;
+            };
+            if !pen.owner_vault_sealed {
+                state.set_toast(
+                    LogLevel::Info,
+                    "Active pen's owner key is not password-sealed (use `hogman key lock` to enable).",
+                    now,
+                );
+                return KeyAction::None;
+            }
+            if state.is_pen_vault_unlocked(&pen.group_id_hex) {
+                state.set_toast(
+                    LogLevel::Info,
+                    format!(
+                        "Owner vault for '{}' is already unlocked (press L to lock).",
+                        sanitize_single_line(&pen.pen_slug)
+                    ),
+                    now,
+                );
+                return KeyAction::None;
+            }
+            state.open_modal_at(
+                ModalState::UnlockOwnerVault {
+                    pen_slug: pen.pen_slug,
+                    group_id_hex: pen.group_id_hex,
+                    input: super::super::state::SecretModalInput::default(),
+                    error: None,
+                    has_pending_action: false,
+                },
+                now,
+            );
+            KeyAction::None
+        }
+        KeyCode::Char('L') if !modifiers.contains(KeyModifiers::CONTROL) => {
+            if reject_if_busy(state, now) {
+                return KeyAction::None;
+            }
+            KeyAction::LockOwnerVaults
         }
         KeyCode::Char(' ') if !modifiers.contains(KeyModifiers::CONTROL) => {
             if state.focus == FocusPanel::Members {

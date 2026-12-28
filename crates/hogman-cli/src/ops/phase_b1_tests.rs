@@ -4378,6 +4378,7 @@ fn make_test_recover_cli_ctx(state_dir: PathBuf, json: bool) -> crate::cli::CliC
         json,
         verbose: false,
         allow_insecure_http: true,
+        password_file: None,
         config: crate::config::HogmanConfig::default(),
     }
 }
@@ -4392,6 +4393,8 @@ fn make_test_recover_opts(pen: &str, dry_run: bool, yes: bool) -> crate::cli::Re
         yes,
         authority_log: None,
         offline: false,
+        lock: false,
+        no_lock: false,
     }
 }
 
@@ -6842,6 +6845,170 @@ async fn pr1_publish_hostd_shares_supports_streams_file_lexical_sidecar_and_key_
     .expect("idempotent re-publish must succeed");
     assert!(!out2.changed);
     assert_eq!(out2.shares_seq, out.shares_seq);
+
+    fx.shutdown().await;
+}
+
+/// Phase 1 (`I-137`) live integration test:
+/// - Sealing an owned pen wipes legacy plaintext owner keys and marks `owner_vault_sealed = true`.
+/// - `hogman recover` with a forgotten old owner password succeeds cleanly using ONLY the
+///   24-word recovery phrase + a NEW owner password (never decrypting the old vault).
+/// - `hogman sync` preserves a matching sealed `pending-owner-vault` and cleans a stale
+///   past-epoch sealed `pending-owner-vault`.
+/// - `hogman recover --no-lock` explicitly wipes stale `owner-vault-<gid>.key` and sets
+///   `owner_vault_sealed = false` so the old vault never shadows the rotated plaintext key.
+#[tokio::test]
+async fn hgo1_recover_sealed_forgotten_password_and_no_lock_wipes_stale_vault_and_sync_reconciles()
+{
+    use crate::ops::{
+        RecoveryRevocationPolicy, execute_recover_rotate_owner_with_vault_password,
+        plan_recover_rotate_owner, sync_pen_once,
+    };
+    use crate::state::{
+        OwnerCustodyKind, OwnerKeyAccess, OwnerKeyVaultStore, open_device_keychains,
+        open_owner_vault, seal_pending_hgo1_bundle,
+    };
+
+    let fx = LivePenFixture::setup(true).await;
+    let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
+    let vault = open_owner_vault(&fx.owner_dir).unwrap();
+    let keychain = open_device_keychains(&fx.owner_dir).unwrap();
+
+    // 1. Seal pen with an old password (simulating a forgotten password later).
+    let forgotten_pw = "forgotten-owner-password-1";
+    let lock_out = crate::cli::key::lock_pens_with_password(
+        &mut store,
+        &vault,
+        &[fx.group_id],
+        Some(forgotten_pw),
+    )
+    .expect("seal live pen");
+    assert_eq!(lock_out.sealed_pens, vec!["myfarm"]);
+    assert!(store.get_pen(&fx.group_id).unwrap().owner_vault_sealed);
+    assert!(matches!(
+        vault.try_load_unattended(fx.group_id).unwrap(),
+        OwnerKeyAccess::Locked(_)
+    ));
+
+    // 2. Recover with 24-word recovery phrase + NEW owner password (never touches forgotten_pw!).
+    let new_pw = "brand-new-owner-password-2";
+    let plan1 = plan_recover_rotate_owner(
+        &store,
+        "myfarm",
+        &fx.recovery_phrase,
+        RecoveryRevocationPolicy::RevokeAllOthers {
+            keep_devices: std::collections::BTreeSet::new(),
+            extra_revokes: std::collections::BTreeSet::new(),
+        },
+        None,
+        false,
+        true,
+    )
+    .await
+    .expect("plan recovery 1");
+    let rec1 = execute_recover_rotate_owner_with_vault_password(
+        &mut store,
+        &keychain,
+        &fx.recovery_phrase,
+        plan1,
+        Some(new_pw),
+    )
+    .await
+    .expect("sealed recovery must succeed without old forgotten password");
+    assert_eq!(rec1.new_owner_epoch, 2);
+    assert_eq!(
+        rec1.owner_key_custody,
+        OwnerCustodyKind::PasswordSealed.as_str()
+    );
+    assert!(store.get_pen(&fx.group_id).unwrap().owner_vault_sealed);
+    let info1 = vault.inspect_owner_state(fx.group_id).unwrap();
+    assert_eq!(info1.custody, OwnerCustodyKind::PasswordSealed);
+    assert_eq!(info1.active_pk_owner, Some(rec1.pk_owner_new));
+    assert!(!info1.leftover_plaintext_with_sealed_vault);
+    assert!(!vault.has_sealed_pending_owner_vault(fx.group_id).unwrap());
+    let unlocked1 = vault
+        .unlock_active_vault(fx.group_id, new_pw)
+        .unwrap()
+        .unwrap();
+    assert_eq!(unlocked1.sk_owner.public_key(), rec1.pk_owner_new);
+
+    // 3. Plant a stale past-epoch (epoch=1) sealed `pending-owner-vault` -> `sync_pen_once`
+    //    MUST delete it cleanly without touching active `owner-vault`.
+    let stale_sk = Ed25519SecretKey::generate().unwrap();
+    let stale_pending =
+        seal_pending_hgo1_bundle(fx.group_id, 1, Some(&stale_sk), None, new_pw).unwrap();
+    vault
+        .write_sealed_pending_vault(fx.group_id, &stale_pending)
+        .unwrap();
+    assert!(vault.has_sealed_pending_owner_vault(fx.group_id).unwrap());
+    let _ = sync_pen_once(&mut store, &keychain, "myfarm", None, false, true)
+        .await
+        .expect("sync cleans stale pending vault");
+    assert!(
+        !vault.has_sealed_pending_owner_vault(fx.group_id).unwrap(),
+        "stale past-epoch sealed pending-owner-vault must be deleted on sync"
+    );
+
+    // 4. Plant a matching active-epoch (epoch=2) sealed `pending-owner-vault` -> `sync_pen_once`
+    //    MUST preserve it for interactive promotion!
+    let matching_pending = seal_pending_hgo1_bundle(
+        fx.group_id,
+        2,
+        Some(&unlocked1.sk_owner),
+        unlocked1.owner_kem.as_ref(),
+        new_pw,
+    )
+    .unwrap();
+    vault
+        .write_sealed_pending_vault(fx.group_id, &matching_pending)
+        .unwrap();
+    let _ = sync_pen_once(&mut store, &keychain, "myfarm", None, false, true)
+        .await
+        .expect("sync preserves matching pending vault");
+    assert!(
+        vault.has_sealed_pending_owner_vault(fx.group_id).unwrap(),
+        "matching sealed pending-owner-vault must NOT be deleted on sync"
+    );
+
+    // 5. Recover again with `--no-lock` (`None`): MUST explicitly wipe stale `owner-vault` &
+    //    `pending-owner-vault`, clear `owner_vault_sealed = false`, and write fresh plaintext!
+    let plan2 = plan_recover_rotate_owner(
+        &store,
+        "myfarm",
+        &fx.recovery_phrase,
+        RecoveryRevocationPolicy::RevokeAllOthers {
+            keep_devices: std::collections::BTreeSet::new(),
+            extra_revokes: std::collections::BTreeSet::new(),
+        },
+        None,
+        false,
+        true,
+    )
+    .await
+    .expect("plan recovery 2");
+    let rec2 = execute_recover_rotate_owner_with_vault_password(
+        &mut store,
+        &keychain,
+        &fx.recovery_phrase,
+        plan2,
+        None,
+    )
+    .await
+    .expect("unsealed --no-lock recovery must succeed and wipe stale vault");
+    assert_eq!(rec2.new_owner_epoch, 3);
+    assert_eq!(
+        rec2.owner_key_custody,
+        OwnerCustodyKind::PlaintextFile.as_str()
+    );
+    assert!(!store.get_pen(&fx.group_id).unwrap().owner_vault_sealed);
+    assert!(!vault.has_sealed_pending_owner_vault(fx.group_id).unwrap());
+    let info2 = vault.inspect_owner_state(fx.group_id).unwrap();
+    assert_eq!(info2.custody, OwnerCustodyKind::PlaintextFile);
+    assert_eq!(info2.active_pk_owner, Some(rec2.pk_owner_new));
+    match vault.try_load_unattended(fx.group_id).unwrap() {
+        OwnerKeyAccess::Unlocked(keys) => assert_eq!(keys.sk_owner.public_key(), rec2.pk_owner_new),
+        other => panic!("expected Unlocked plaintext key after --no-lock recover, got {other:?}"),
+    }
 
     fx.shutdown().await;
 }

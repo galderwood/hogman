@@ -13,9 +13,11 @@
 //! - No production code outside `crate::state` constructs [`LocalFileKeychain`] directly or
 //!   reads `<state_dir>/keys/` paths directly.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use zeroize::Zeroizing;
 
@@ -26,12 +28,17 @@ use hogman_dag::{
 use crate::{CliError, Result};
 
 use super::fs_security::{
-    ensure_private_dir, read_private_file_bounded_readonly, wipe_and_remove_private_file,
+    atomic_write_private, ensure_private_dir, read_private_file_bounded_readonly,
+    wipe_and_remove_private_file,
+};
+use super::hgo1::{
+    Hgo1BundleKind, Hgo1Header, UnlockedPendingOwnerKeys, parse_hgo1_header,
+    unseal_active_hgo1_bundle, unseal_pending_hgo1_bundle,
 };
 use super::storage::{LocalFileKeychain, MAX_KEYCHAIN_SECRET_FILE_BYTES};
 use super::types::{
     HotKeySlot, HotKeychainStore, KeyKind, KeySyncPolicy, KeychainSlot, KeychainStore,
-    OwnerKeySlot, decode_hybrid_kem_keypair,
+    OwnerKeySlot, decode_hybrid_kem_keypair, encode_hybrid_kem_keypair,
 };
 
 /// Magic prefix identifying an `HGO1` password-sealed owner vault bundle (Phase 1).
@@ -92,6 +99,10 @@ pub struct OwnerVaultInspection {
     pub staged_kem: Option<StagedOwnerKemSlotInfo>,
     pub staged_kem_error: Option<String>,
     pub sealed_pending_vault: bool,
+    /// `true` when an active or pending sealed `HGO1` vault coexists on disk with leftover
+    /// legacy plaintext owner key files (`owner-sk-*`, `owner-hybrid-kem-*`,
+    /// `pending-owner-sk-*`, or `pending-owner-hybrid-kem-*`).
+    pub leftover_plaintext_with_sealed_vault: bool,
 }
 
 impl OwnerVaultInspection {
@@ -106,6 +117,32 @@ impl OwnerVaultInspection {
             return Err(err.clone());
         }
         Ok(self.active_pk_owner.as_ref() == Some(active_pk_owner))
+    }
+
+    /// Enforces the persisted `PenClientRecord::owner_vault_sealed` anti-downgrade guard
+    /// (`Crypto P1-1`). Fails closed whenever local state expects a password-sealed owner
+    /// vault yet only unencrypted plaintext owner key material is present on disk.
+    pub fn verify_custody_consistency(
+        &self,
+        pen_slug: &str,
+        rec_owner_vault_sealed: bool,
+    ) -> Result<()> {
+        if let Some(ref err) = self.active_error {
+            return Err(CliError::Config(err.clone()));
+        }
+        let has_plaintext_without_sealed = self.custody == OwnerCustodyKind::PlaintextFile
+            || (self.custody == OwnerCustodyKind::Absent
+                && (self.active_owner_ek_hash.is_some()
+                    || self.staged_sk.as_ref().is_some_and(|s| !s.sealed)
+                    || self.staged_kem.as_ref().is_some_and(|s| !s.sealed)));
+        if rec_owner_vault_sealed && has_plaintext_without_sealed {
+            return Err(CliError::Config(format!(
+                "owner vault anti-downgrade check failed for pen '{}': pen is marked password-sealed in local state, but only unencrypted plaintext owner key files exist on disk. Investigate local tampering, restore your sealed vault, or run 'hogman recover --pen {}' with your 24-word recovery phrase.",
+                sanitize_err_display(pen_slug),
+                sanitize_err_display(pen_slug),
+            )));
+        }
+        Ok(())
     }
 
     /// Returns `true` when any staged `pending_owner_key` or sealed `pending-owner-vault` exists.
@@ -159,10 +196,12 @@ impl OwnerVaultInspection {
     }
 }
 
-/// Unlocked active pen-owner key material returned by [`OwnerKeyVaultStore::try_load_unattended`].
+/// Unlocked active pen-owner key material returned by [`OwnerKeyVaultStore::try_load_unattended`]
+/// or [`OwnerKeyVault::unlock_active_vault`].
 ///
 /// Always redacts key material in `Debug` output and relies on `Ed25519SecretKey` /
 /// `HybridKemKeyPair` zeroization on drop.
+#[derive(Clone)]
 pub struct UnlockedOwnerKeys {
     pub sk_owner: Ed25519SecretKey,
     pub owner_kem: Option<HybridKemKeyPair>,
@@ -218,6 +257,51 @@ pub trait OwnerKeyVaultStore: fmt::Debug + Send + Sync {
     /// Fast-path check for whether a sealed `pending-owner-vault-<gid>.key` bundle exists
     /// without touching active owner key slots (`G5`).
     fn has_sealed_pending_owner_vault(&self, _group_id: GroupId) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Reads and validates ONLY the cleartext `HGO1` header of `pending-owner-vault-<gid>.key`
+    /// without touching active owner key slots (`G5`) and without running Argon2id.
+    fn inspect_sealed_pending_owner_vault(&self, _group_id: GroupId) -> Result<Option<Hgo1Header>> {
+        Ok(None)
+    }
+
+    /// Wipes and deletes ONLY `pending-owner-vault-<gid>.key` (used by sync reconciliation
+    /// when a staged sealed pending bundle is definitively stale/mismatched).
+    fn delete_sealed_pending_owner_vault(&self, _group_id: GroupId) -> Result<()> {
+        Ok(())
+    }
+
+    /// Atomically writes a validated active `HGO1` bundle to `owner-vault-<gid>.key`.
+    fn write_sealed_active_owner_vault(
+        &self,
+        _group_id: GroupId,
+        _sealed_bytes: &[u8],
+    ) -> Result<()> {
+        Err(CliError::Config(
+            "owner vault backend does not support sealed HGO1 active bundles".to_owned(),
+        ))
+    }
+
+    /// Atomically writes a validated pending `HGO1` bundle to `pending-owner-vault-<gid>.key`.
+    fn write_sealed_pending_owner_vault(
+        &self,
+        _group_id: GroupId,
+        _sealed_bytes: &[u8],
+    ) -> Result<()> {
+        Err(CliError::Config(
+            "owner vault backend does not support sealed HGO1 pending bundles".to_owned(),
+        ))
+    }
+
+    /// Wipes and deletes ONLY `owner-vault-<gid>.key`.
+    fn delete_sealed_active_owner_vault(&self, _group_id: GroupId) -> Result<()> {
+        Ok(())
+    }
+
+    /// Wipes legacy plaintext active + pending owner files for `group_id`, returning `true`
+    /// if any leftover file existed.
+    fn wipe_legacy_plaintext_owner_files(&self, _group_id: GroupId) -> Result<bool> {
         Ok(false)
     }
 
@@ -353,6 +437,201 @@ impl OwnerKeyVault {
         self.dir.join(format!("{}.key", slot.slot_id()))
     }
 
+    fn entry_exists_no_follow(path: &Path) -> bool {
+        std::fs::symlink_metadata(path).is_ok()
+    }
+
+    /// Returns the underlying `<state_dir>/keys` directory path.
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Reads raw bytes of the active sealed `HGO1` vault bundle (`owner-vault-<gid>.key`).
+    pub fn read_sealed_active_vault_bytes(
+        &self,
+        group_id: GroupId,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        read_private_file_bounded_readonly(
+            &self.active_vault_path(group_id),
+            MAX_KEYCHAIN_SECRET_FILE_BYTES,
+        )
+    }
+
+    /// Reads raw bytes of the staged sealed pending `HGO1` vault bundle
+    /// (`pending-owner-vault-<gid>.key`).
+    pub fn read_sealed_pending_vault_bytes(
+        &self,
+        group_id: GroupId,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        read_private_file_bounded_readonly(
+            &self.pending_vault_path(group_id),
+            MAX_KEYCHAIN_SECRET_FILE_BYTES,
+        )
+    }
+
+    /// Atomically writes a validated active `HGO1` bundle to `owner-vault-<gid>.key`.
+    pub fn write_sealed_active_vault(&self, group_id: GroupId, sealed_bytes: &[u8]) -> Result<()> {
+        let hdr = parse_hgo1_header(sealed_bytes)?;
+        if hdr.bundle_kind != Hgo1BundleKind::Active {
+            return Err(CliError::Config(
+                "refusing to write non-Active HGO1 bundle into owner-vault".to_owned(),
+            ));
+        }
+        ensure_private_dir(&self.dir)?;
+        atomic_write_private(&self.active_vault_path(group_id), sealed_bytes)
+    }
+
+    /// Atomically writes a validated pending `HGO1` bundle to `pending-owner-vault-<gid>.key`.
+    pub fn write_sealed_pending_vault(&self, group_id: GroupId, sealed_bytes: &[u8]) -> Result<()> {
+        let hdr = parse_hgo1_header(sealed_bytes)?;
+        if hdr.bundle_kind != Hgo1BundleKind::Pending {
+            return Err(CliError::Config(
+                "refusing to write non-Pending HGO1 bundle into pending-owner-vault".to_owned(),
+            ));
+        }
+        ensure_private_dir(&self.dir)?;
+        atomic_write_private(&self.pending_vault_path(group_id), sealed_bytes)
+    }
+
+    /// Unlocks the active `HGO1` vault bundle for `group_id` with `password`.
+    pub fn unlock_active_vault(
+        &self,
+        group_id: GroupId,
+        password: &str,
+    ) -> Result<Option<UnlockedOwnerKeys>> {
+        let Some(bytes) = self.read_sealed_active_vault_bytes(group_id)? else {
+            return Ok(None);
+        };
+        Ok(Some(unseal_active_hgo1_bundle(group_id, &bytes, password)?))
+    }
+
+    /// Unlocks the staged pending `HGO1` vault bundle for `group_id` with `password`.
+    pub fn unlock_pending_vault(
+        &self,
+        group_id: GroupId,
+        password: &str,
+    ) -> Result<Option<UnlockedPendingOwnerKeys>> {
+        let Some(bytes) = self.read_sealed_pending_vault_bytes(group_id)? else {
+            return Ok(None);
+        };
+        Ok(Some(unseal_pending_hgo1_bundle(
+            group_id, &bytes, password,
+        )?))
+    }
+
+    /// Wipes and deletes `owner-vault-<gid>.key`.
+    pub fn delete_sealed_active_vault(&self, group_id: GroupId) -> Result<()> {
+        wipe_and_remove_private_file(&self.active_vault_path(group_id))
+    }
+
+    /// Wipes and deletes `pending-owner-vault-<gid>.key`.
+    pub fn delete_sealed_pending_vault(&self, group_id: GroupId) -> Result<()> {
+        wipe_and_remove_private_file(&self.pending_vault_path(group_id))
+    }
+
+    /// Wipes and removes legacy plaintext active owner key files (`owner-sk-<gid>.key` and
+    /// `owner-hybrid-kem-<gid>.key`), returning `true` if any leftover file existed.
+    pub fn wipe_legacy_plaintext_active_owner_files(&self, group_id: GroupId) -> Result<bool> {
+        let sk_path = self.legacy_slot_path(&OwnerKeySlot::OwnerSigningKey(group_id));
+        let kem_path = self.legacy_slot_path(&OwnerKeySlot::OwnerHybridKem(group_id));
+        let had_any =
+            Self::entry_exists_no_follow(&sk_path) || Self::entry_exists_no_follow(&kem_path);
+        let mut first_err: Option<CliError> = None;
+        for path in [sk_path, kem_path] {
+            if let Err(err) = wipe_and_remove_private_file(&path)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(had_any)
+    }
+
+    /// Wipes and removes legacy plaintext pending owner key files (`pending-owner-sk-<gid>.key`
+    /// and `pending-owner-hybrid-kem-<gid>.key`), returning `true` if any leftover file existed.
+    pub fn wipe_legacy_plaintext_pending_owner_files(&self, group_id: GroupId) -> Result<bool> {
+        let sk_path = self.legacy_slot_path(&OwnerKeySlot::PendingOwnerSigningKey(group_id));
+        let kem_path = self.legacy_slot_path(&OwnerKeySlot::PendingOwnerHybridKem(group_id));
+        let had_any =
+            Self::entry_exists_no_follow(&sk_path) || Self::entry_exists_no_follow(&kem_path);
+        let mut first_err: Option<CliError> = None;
+        for path in [sk_path, kem_path] {
+            if let Err(err) = wipe_and_remove_private_file(&path)
+                && first_err.is_none()
+            {
+                first_err = Some(err);
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(had_any)
+    }
+
+    /// Loads strictly legacy plaintext active owner keys (`owner-sk` + optional
+    /// `owner-hybrid-kem`) directly without touching sealed `HGO1` vaults.
+    pub fn load_plaintext_active_owner_keys(
+        &self,
+        group_id: GroupId,
+    ) -> Result<Option<UnlockedOwnerKeys>> {
+        let Some(raw_sk) = self
+            .inner
+            .load_secret(&OwnerKeySlot::OwnerSigningKey(group_id).to_keychain_slot())?
+        else {
+            return Ok(None);
+        };
+        let arr: [u8; 32] = raw_sk
+            .as_slice()
+            .try_into()
+            .map_err(|_| CliError::Config("corrupt sk_owner length in local keychain".to_owned()))?;
+        let sk_owner = Ed25519SecretKey::from_bytes(arr);
+        let owner_kem = match self
+            .inner
+            .load_secret(&OwnerKeySlot::OwnerHybridKem(group_id).to_keychain_slot())?
+        {
+            Some(raw_kem) => Some(decode_hybrid_kem_keypair(&raw_kem)?),
+            None => None,
+        };
+        Ok(Some(UnlockedOwnerKeys {
+            sk_owner,
+            owner_kem,
+        }))
+    }
+
+    /// Explicitly writes active owner keys into legacy plaintext files (used ONLY by
+    /// `hogman key unlock-to-file --i-understand-same-uid-risk` before wiping the sealed vault).
+    pub fn write_plaintext_active_owner_keys(
+        &self,
+        group_id: GroupId,
+        keys: &UnlockedOwnerKeys,
+    ) -> Result<()> {
+        ensure_private_dir(&self.dir)?;
+        self.inner.store_secret(
+            &OwnerKeySlot::OwnerSigningKey(group_id).to_keychain_slot(),
+            KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+            keys.sk_owner.as_bytes(),
+        )?;
+        match keys.owner_kem {
+            Some(ref kem) => {
+                let encoded = encode_hybrid_kem_keypair(kem)?;
+                self.inner.store_secret(
+                    &OwnerKeySlot::OwnerHybridKem(group_id).to_keychain_slot(),
+                    KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+                    &encoded,
+                )?;
+            }
+            None => {
+                let _ = self
+                    .inner
+                    .delete_secret(&OwnerKeySlot::OwnerHybridKem(group_id).to_keychain_slot());
+            }
+        }
+        Ok(())
+    }
+
     /// Discovers 64-hex `GroupId`s owned by this machine by scanning `<state_dir>/keys/`
     /// filenames (`owner-sk-<64-hex>.key` and `owner-vault-<64-hex>.key`) without reading any
     /// secret bytes or following symlinks.
@@ -396,20 +675,38 @@ impl OwnerKeyVaultStore for OwnerKeyVault {
     fn inspect_owner_state(&self, group_id: GroupId) -> Result<OwnerVaultInspection> {
         let mut info = OwnerVaultInspection::default();
 
-        // 1. Check active sealed HGO1 vault bundle first (Phase 1 forward-compatibility).
+        // 1. Check active sealed HGO1 vault bundle first (zero secret decryption).
         let active_vault_path = self.active_vault_path(group_id);
         match read_private_file_bounded_readonly(&active_vault_path, MAX_KEYCHAIN_SECRET_FILE_BYTES)
         {
             Ok(Some(bytes)) => {
-                if bytes.starts_with(HGO1_VAULT_MAGIC) {
-                    info.custody = OwnerCustodyKind::PasswordSealed;
-                } else {
-                    info.custody = OwnerCustodyKind::PasswordSealed;
-                    info.active_error = Some(format!(
-                        "owner key file '{}' is corrupt or truncated (missing HGO1 header, got {} bytes)",
-                        sanitize_err_display(&active_vault_path.display().to_string()),
-                        bytes.len()
-                    ));
+                info.custody = OwnerCustodyKind::PasswordSealed;
+                match parse_hgo1_header(&bytes) {
+                    Ok(hdr) if hdr.bundle_kind == Hgo1BundleKind::Active => {
+                        info.active_pk_owner = hdr.public_meta.pk_owner;
+                        info.active_owner_ek_hash = hdr.public_meta.owner_ek_hash;
+                    }
+                    Ok(hdr) => {
+                        info.active_error = Some(format!(
+                            "owner key file '{}' has wrong HGO1 bundle_kind ({:?}; expected Active)",
+                            sanitize_err_display(&active_vault_path.display().to_string()),
+                            hdr.bundle_kind
+                        ));
+                    }
+                    Err(err) => {
+                        info.active_error = Some(format!(
+                            "owner key file '{}' is corrupt or invalid HGO1 vault ({})",
+                            sanitize_err_display(&active_vault_path.display().to_string()),
+                            sanitize_err_display(&err.to_string())
+                        ));
+                    }
+                }
+                if Self::entry_exists_no_follow(
+                    &self.legacy_slot_path(&OwnerKeySlot::OwnerSigningKey(group_id)),
+                ) || Self::entry_exists_no_follow(
+                    &self.legacy_slot_path(&OwnerKeySlot::OwnerHybridKem(group_id)),
+                ) {
+                    info.leftover_plaintext_with_sealed_vault = true;
                 }
             }
             Ok(None) => {
@@ -454,6 +751,7 @@ impl OwnerKeyVaultStore for OwnerKeyVault {
                 }
             }
             Err(err) => {
+                info.custody = OwnerCustodyKind::PasswordSealed;
                 info.active_error = Some(format!(
                     "owner key file '{}' could not be read safely ({})",
                     sanitize_err_display(&active_vault_path.display().to_string()),
@@ -462,7 +760,7 @@ impl OwnerKeyVaultStore for OwnerKeyVault {
             }
         }
 
-        // 2. Check staged sealed pending-owner-vault bundle first.
+        // 2. Check staged sealed pending-owner-vault bundle first (zero secret decryption).
         let pending_vault_path = self.pending_vault_path(group_id);
         match read_private_file_bounded_readonly(
             &pending_vault_path,
@@ -470,87 +768,126 @@ impl OwnerKeyVaultStore for OwnerKeyVault {
         ) {
             Ok(Some(bytes)) => {
                 info.sealed_pending_vault = true;
-                if !bytes.starts_with(HGO1_VAULT_MAGIC) {
-                    info.staged_sk_error = Some(format!(
-                        "pending_owner_vault file is corrupt or truncated (missing HGO1 header, got {} bytes)",
-                        bytes.len()
-                    ));
+                match parse_hgo1_header(&bytes) {
+                    Ok(hdr) if hdr.bundle_kind == Hgo1BundleKind::Pending => {
+                        let target_epoch = hdr.public_meta.staged_epoch.unwrap_or(0);
+                        if hdr.public_meta.pk_owner.is_some() {
+                            info.staged_sk = Some(StagedOwnerKeySlotInfo {
+                                target_epoch,
+                                pending_pk_owner: hdr.public_meta.pk_owner,
+                                sealed: true,
+                            });
+                        }
+                        if hdr.public_meta.owner_ek_hash.is_some() {
+                            info.staged_kem = Some(StagedOwnerKemSlotInfo {
+                                target_epoch,
+                                pending_owner_ek_hash: hdr.public_meta.owner_ek_hash,
+                                sealed: true,
+                            });
+                        }
+                    }
+                    Ok(hdr) => {
+                        info.staged_sk_error = Some(format!(
+                            "pending_owner_vault file has wrong HGO1 bundle_kind ({:?}; expected Pending)",
+                            hdr.bundle_kind
+                        ));
+                    }
+                    Err(err) => {
+                        info.staged_sk_error = Some(format!(
+                            "pending_owner_vault file is corrupt or invalid HGO1 vault ({})",
+                            sanitize_err_display(&err.to_string())
+                        ));
+                    }
+                }
+                if Self::entry_exists_no_follow(
+                    &self.legacy_slot_path(&OwnerKeySlot::PendingOwnerSigningKey(group_id)),
+                ) || Self::entry_exists_no_follow(
+                    &self.legacy_slot_path(&OwnerKeySlot::PendingOwnerHybridKem(group_id)),
+                ) {
+                    info.leftover_plaintext_with_sealed_vault = true;
                 }
             }
-            Ok(None) => {}
+            Ok(None) => {
+                // 3. Inspect legacy plaintext staged pending_owner_key.
+                let pending_sk_path =
+                    self.legacy_slot_path(&OwnerKeySlot::PendingOwnerSigningKey(group_id));
+                match read_private_file_bounded_readonly(
+                    &pending_sk_path,
+                    MAX_KEYCHAIN_SECRET_FILE_BYTES,
+                ) {
+                    Ok(None) => {}
+                    Ok(Some(bytes)) => match bytes.get(0..8).and_then(|s| <[u8; 8]>::try_from(s).ok())
+                    {
+                        Some(epoch_arr) => {
+                            let target_epoch = u64::from_be_bytes(epoch_arr);
+                            let pending_pk_owner = bytes
+                                .get(8..40)
+                                .and_then(|s| <[u8; 32]>::try_from(s).ok())
+                                .map(Zeroizing::new)
+                                .filter(|_| bytes.len() == 40)
+                                .map(|arr| Ed25519SecretKey::from_bytes(*arr).public_key());
+                            info.staged_sk = Some(StagedOwnerKeySlotInfo {
+                                target_epoch,
+                                pending_pk_owner,
+                                sealed: false,
+                            });
+                        }
+                        None => {
+                            info.staged_sk_error = Some(format!(
+                                "pending_owner_key file is corrupt or truncated (expected >= 8 bytes, got {})",
+                                bytes.len()
+                            ));
+                        }
+                    },
+                    Err(err) => {
+                        info.staged_sk_error = Some(format!(
+                            "pending_owner_key file could not be read safely ({})",
+                            sanitize_err_display(&err.to_string())
+                        ));
+                    }
+                }
+
+                // 4. Inspect legacy plaintext staged pending_owner_kem_key.
+                let pending_kem_path =
+                    self.legacy_slot_path(&OwnerKeySlot::PendingOwnerHybridKem(group_id));
+                match read_private_file_bounded_readonly(
+                    &pending_kem_path,
+                    MAX_KEYCHAIN_SECRET_FILE_BYTES,
+                ) {
+                    Ok(None) => {}
+                    Ok(Some(bytes)) => match bytes.get(0..8).and_then(|s| <[u8; 8]>::try_from(s).ok())
+                    {
+                        Some(epoch_arr) => {
+                            let target_epoch = u64::from_be_bytes(epoch_arr);
+                            let pending_owner_ek_hash = decode_hybrid_kem_keypair(&bytes[8..])
+                                .ok()
+                                .and_then(|kem| kem.public_key().ok())
+                                .and_then(|ek| compute_owner_ek_hash(&ek).ok());
+                            info.staged_kem = Some(StagedOwnerKemSlotInfo {
+                                target_epoch,
+                                pending_owner_ek_hash,
+                                sealed: false,
+                            });
+                        }
+                        None => {
+                            info.staged_kem_error = Some(format!(
+                                "pending_owner_kem_key file is corrupt or truncated (expected >= 8 bytes, got {})",
+                                bytes.len()
+                            ));
+                        }
+                    },
+                    Err(err) => {
+                        info.staged_kem_error = Some(format!(
+                            "pending_owner_kem_key file could not be read safely ({})",
+                            sanitize_err_display(&err.to_string())
+                        ));
+                    }
+                }
+            }
             Err(err) => {
                 info.sealed_pending_vault = true;
                 info.staged_sk_error = Some(format!(
                     "pending_owner_vault file could not be read safely ({})",
-                    sanitize_err_display(&err.to_string())
-                ));
-            }
-        }
-
-        // 3. Inspect legacy plaintext staged pending_owner_key.
-        let pending_sk_path =
-            self.legacy_slot_path(&OwnerKeySlot::PendingOwnerSigningKey(group_id));
-        match read_private_file_bounded_readonly(&pending_sk_path, MAX_KEYCHAIN_SECRET_FILE_BYTES) {
-            Ok(None) => {}
-            Ok(Some(bytes)) => match bytes.get(0..8).and_then(|s| <[u8; 8]>::try_from(s).ok()) {
-                Some(epoch_arr) => {
-                    let target_epoch = u64::from_be_bytes(epoch_arr);
-                    let pending_pk_owner = bytes
-                        .get(8..40)
-                        .and_then(|s| <[u8; 32]>::try_from(s).ok())
-                        .map(Zeroizing::new)
-                        .filter(|_| bytes.len() == 40)
-                        .map(|arr| Ed25519SecretKey::from_bytes(*arr).public_key());
-                    info.staged_sk = Some(StagedOwnerKeySlotInfo {
-                        target_epoch,
-                        pending_pk_owner,
-                        sealed: false,
-                    });
-                }
-                None => {
-                    info.staged_sk_error = Some(format!(
-                        "pending_owner_key file is corrupt or truncated (expected >= 8 bytes, got {})",
-                        bytes.len()
-                    ));
-                }
-            },
-            Err(err) => {
-                info.staged_sk_error = Some(format!(
-                    "pending_owner_key file could not be read safely ({})",
-                    sanitize_err_display(&err.to_string())
-                ));
-            }
-        }
-
-        // 4. Inspect legacy plaintext staged pending_owner_kem_key.
-        let pending_kem_path =
-            self.legacy_slot_path(&OwnerKeySlot::PendingOwnerHybridKem(group_id));
-        match read_private_file_bounded_readonly(&pending_kem_path, MAX_KEYCHAIN_SECRET_FILE_BYTES)
-        {
-            Ok(None) => {}
-            Ok(Some(bytes)) => match bytes.get(0..8).and_then(|s| <[u8; 8]>::try_from(s).ok()) {
-                Some(epoch_arr) => {
-                    let target_epoch = u64::from_be_bytes(epoch_arr);
-                    let pending_owner_ek_hash = decode_hybrid_kem_keypair(&bytes[8..])
-                        .ok()
-                        .and_then(|kem| kem.public_key().ok())
-                        .and_then(|ek| compute_owner_ek_hash(&ek).ok());
-                    info.staged_kem = Some(StagedOwnerKemSlotInfo {
-                        target_epoch,
-                        pending_owner_ek_hash,
-                        sealed: false,
-                    });
-                }
-                None => {
-                    info.staged_kem_error = Some(format!(
-                        "pending_owner_kem_key file is corrupt or truncated (expected >= 8 bytes, got {})",
-                        bytes.len()
-                    ));
-                }
-            },
-            Err(err) => {
-                info.staged_kem_error = Some(format!(
-                    "pending_owner_kem_key file could not be read safely ({})",
                     sanitize_err_display(&err.to_string())
                 ));
             }
@@ -569,6 +906,50 @@ impl OwnerKeyVaultStore for OwnerKeyVault {
             Ok(None) => Ok(false),
             Err(err) => Err(err),
         }
+    }
+
+    fn inspect_sealed_pending_owner_vault(&self, group_id: GroupId) -> Result<Option<Hgo1Header>> {
+        let Some(bytes) = self.read_sealed_pending_vault_bytes(group_id)? else {
+            return Ok(None);
+        };
+        let hdr = parse_hgo1_header(&bytes)?;
+        if hdr.bundle_kind != Hgo1BundleKind::Pending {
+            return Err(CliError::Config(format!(
+                "pending-owner-vault has unexpected HGO1 bundle_kind {:?}",
+                hdr.bundle_kind
+            )));
+        }
+        Ok(Some(hdr))
+    }
+
+    fn delete_sealed_pending_owner_vault(&self, group_id: GroupId) -> Result<()> {
+        self.delete_sealed_pending_vault(group_id)
+    }
+
+    fn write_sealed_active_owner_vault(
+        &self,
+        group_id: GroupId,
+        sealed_bytes: &[u8],
+    ) -> Result<()> {
+        self.write_sealed_active_vault(group_id, sealed_bytes)
+    }
+
+    fn write_sealed_pending_owner_vault(
+        &self,
+        group_id: GroupId,
+        sealed_bytes: &[u8],
+    ) -> Result<()> {
+        self.write_sealed_pending_vault(group_id, sealed_bytes)
+    }
+
+    fn delete_sealed_active_owner_vault(&self, group_id: GroupId) -> Result<()> {
+        self.delete_sealed_active_vault(group_id)
+    }
+
+    fn wipe_legacy_plaintext_owner_files(&self, group_id: GroupId) -> Result<bool> {
+        let active = self.wipe_legacy_plaintext_active_owner_files(group_id)?;
+        let pending = self.wipe_legacy_plaintext_pending_owner_files(group_id)?;
+        Ok(active || pending)
     }
 
     fn try_load_unattended(&self, group_id: GroupId) -> Result<OwnerKeyAccess> {
@@ -591,11 +972,43 @@ impl OwnerKeyVaultStore for OwnerKeyVault {
         policy: KeySyncPolicy,
         secret: &[u8],
     ) -> Result<()> {
+        match slot {
+            OwnerKeySlot::OwnerSigningKey(gid) | OwnerKeySlot::OwnerHybridKem(gid) => {
+                if Self::entry_exists_no_follow(&self.active_vault_path(*gid)) {
+                    return Err(CliError::Config(
+                        "refusing to write plaintext active owner slot while a sealed HGO1 owner vault exists for this pen"
+                            .to_owned(),
+                    ));
+                }
+            }
+            OwnerKeySlot::PendingOwnerSigningKey(gid)
+            | OwnerKeySlot::PendingOwnerHybridKem(gid) => {
+                if Self::entry_exists_no_follow(&self.pending_vault_path(*gid)) {
+                    return Err(CliError::Config(
+                        "refusing to write plaintext pending owner slot while a sealed HGO1 pending owner vault exists for this pen"
+                            .to_owned(),
+                    ));
+                }
+            }
+        }
         self.inner
             .store_secret(&slot.to_keychain_slot(), policy, secret)
     }
 
     fn load_owner_secret(&self, slot: &OwnerKeySlot) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        match slot {
+            OwnerKeySlot::OwnerSigningKey(gid) | OwnerKeySlot::OwnerHybridKem(gid) => {
+                if Self::entry_exists_no_follow(&self.active_vault_path(*gid)) {
+                    return Err(CliError::OwnerVaultLocked { group_id: *gid });
+                }
+            }
+            OwnerKeySlot::PendingOwnerSigningKey(gid)
+            | OwnerKeySlot::PendingOwnerHybridKem(gid) => {
+                if Self::entry_exists_no_follow(&self.pending_vault_path(*gid)) {
+                    return Err(CliError::OwnerVaultLocked { group_id: *gid });
+                }
+            }
+        }
         self.inner.load_secret(&slot.to_keychain_slot())
     }
 
@@ -822,6 +1235,40 @@ impl OwnerKeyVaultStore for DeviceKeychains {
         self.owner.has_sealed_pending_owner_vault(group_id)
     }
 
+    fn inspect_sealed_pending_owner_vault(&self, group_id: GroupId) -> Result<Option<Hgo1Header>> {
+        self.owner.inspect_sealed_pending_owner_vault(group_id)
+    }
+
+    fn delete_sealed_pending_owner_vault(&self, group_id: GroupId) -> Result<()> {
+        self.owner.delete_sealed_pending_owner_vault(group_id)
+    }
+
+    fn write_sealed_active_owner_vault(
+        &self,
+        group_id: GroupId,
+        sealed_bytes: &[u8],
+    ) -> Result<()> {
+        self.owner
+            .write_sealed_active_owner_vault(group_id, sealed_bytes)
+    }
+
+    fn write_sealed_pending_owner_vault(
+        &self,
+        group_id: GroupId,
+        sealed_bytes: &[u8],
+    ) -> Result<()> {
+        self.owner
+            .write_sealed_pending_owner_vault(group_id, sealed_bytes)
+    }
+
+    fn delete_sealed_active_owner_vault(&self, group_id: GroupId) -> Result<()> {
+        self.owner.delete_sealed_active_owner_vault(group_id)
+    }
+
+    fn wipe_legacy_plaintext_owner_files(&self, group_id: GroupId) -> Result<bool> {
+        self.owner.wipe_legacy_plaintext_owner_files(group_id)
+    }
+
     fn try_load_unattended(&self, group_id: GroupId) -> Result<OwnerKeyAccess> {
         self.owner.try_load_unattended(group_id)
     }
@@ -949,8 +1396,425 @@ pub fn open_owner_vault_readonly(state_dir: &Path) -> OwnerKeyVault {
     OwnerKeyVault::open_readonly(state_dir)
 }
 
+/// Default idle auto-lock timeout for unlocked owner vaults in `hogman vt100` (`5 minutes`).
+pub const OWNER_UNLOCK_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+/// Hard absolute cap for unlocked owner vaults in `hogman vt100` regardless of activity
+/// (`30 minutes`).
+pub const OWNER_UNLOCK_ABSOLUTE_CAP: Duration = Duration::from_secs(30 * 60);
+
+struct CachedOwnerBundle {
+    keys: UnlockedOwnerKeys,
+    unlocked_at_wall: SystemTime,
+    last_activity_mono: Instant,
+    last_activity_wall: SystemTime,
+}
+
+impl fmt::Debug for CachedOwnerBundle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CachedOwnerBundle")
+            .field("keys", &"[REDACTED]")
+            .field("unlocked_at_wall", &self.unlocked_at_wall)
+            .finish()
+    }
+}
+
+/// Process-local, sleep-safe in-memory cache of unlocked [`UnlockedOwnerKeys`] (`Crypto P0-4`).
+///
+/// Tracks both monotonic (`Instant`) and wall-clock (`SystemTime`) timestamps so laptop lid
+/// suspend (where monotonic clocks pause on macOS/Linux) and backward wall-clock jumps always
+/// fail closed and zeroize cached keys immediately.
+pub struct OwnerUnlockCache {
+    entries: RwLock<HashMap<GroupId, CachedOwnerBundle>>,
+    idle_timeout: Duration,
+    absolute_cap: Duration,
+}
+
+impl Default for OwnerUnlockCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for OwnerUnlockCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let count = self.entries.read().map(|g| g.len()).unwrap_or(0);
+        f.debug_struct("OwnerUnlockCache")
+            .field("unlocked_pens", &count)
+            .field("keys", &"[REDACTED]")
+            .field("idle_timeout_secs", &self.idle_timeout.as_secs())
+            .field("absolute_cap_secs", &self.absolute_cap.as_secs())
+            .finish()
+    }
+}
+
+impl Drop for OwnerUnlockCache {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.entries.write() {
+            guard.clear();
+        }
+    }
+}
+
+impl OwnerUnlockCache {
+    /// Creates an empty cache with the standard 5-minute idle timeout and 30-minute absolute cap.
+    pub fn new() -> Self {
+        Self::with_timeouts(OWNER_UNLOCK_IDLE_TIMEOUT, OWNER_UNLOCK_ABSOLUTE_CAP)
+    }
+
+    /// Creates an empty cache with explicit idle and absolute caps (used by unit tests).
+    pub fn with_timeouts(idle_timeout: Duration, absolute_cap: Duration) -> Self {
+        Self {
+            entries: RwLock::new(HashMap::new()),
+            idle_timeout,
+            absolute_cap,
+        }
+    }
+
+    fn is_expired(&self, entry: &CachedOwnerBundle, now_mono: Instant, now_wall: SystemTime) -> bool {
+        if now_mono.saturating_duration_since(entry.last_activity_mono) >= self.idle_timeout {
+            return true;
+        }
+        match now_wall.duration_since(entry.last_activity_wall) {
+            Ok(elapsed) if elapsed < self.idle_timeout => {}
+            _ => return true,
+        }
+        match now_wall.duration_since(entry.unlocked_at_wall) {
+            Ok(elapsed) if elapsed < self.absolute_cap => {}
+            _ => return true,
+        }
+        false
+    }
+
+    /// Caches freshly unlocked owner keys for `group_id`.
+    pub fn insert_unlocked(&self, group_id: GroupId, keys: UnlockedOwnerKeys) {
+        self.insert_unlocked_at(group_id, keys, Instant::now(), SystemTime::now());
+    }
+
+    pub(crate) fn insert_unlocked_at(
+        &self,
+        group_id: GroupId,
+        keys: UnlockedOwnerKeys,
+        now_mono: Instant,
+        now_wall: SystemTime,
+    ) {
+        if let Ok(mut guard) = self.entries.write() {
+            guard.insert(
+                group_id,
+                CachedOwnerBundle {
+                    keys,
+                    unlocked_at_wall: now_wall,
+                    last_activity_mono: now_mono,
+                    last_activity_wall: now_wall,
+                },
+            );
+        }
+    }
+
+    /// Returns a cloned copy of unlocked owner keys for `group_id` if present and unexpired,
+    /// refreshing idle activity timestamps (never extending the 30-minute absolute cap).
+    pub fn get_unlocked(&self, group_id: GroupId) -> Option<UnlockedOwnerKeys> {
+        self.get_unlocked_at(group_id, Instant::now(), SystemTime::now())
+    }
+
+    pub(crate) fn get_unlocked_at(
+        &self,
+        group_id: GroupId,
+        now_mono: Instant,
+        now_wall: SystemTime,
+    ) -> Option<UnlockedOwnerKeys> {
+        let mut guard = self.entries.write().ok()?;
+        let expired = match guard.get(&group_id) {
+            Some(entry) => self.is_expired(entry, now_mono, now_wall),
+            None => return None,
+        };
+        if expired {
+            guard.remove(&group_id);
+            return None;
+        }
+        if let Some(entry) = guard.get_mut(&group_id) {
+            entry.last_activity_mono = now_mono;
+            entry.last_activity_wall = now_wall;
+            return Some(entry.keys.clone());
+        }
+        None
+    }
+
+    /// Checks whether `group_id` is currently unlocked without extending its idle timer.
+    pub fn is_unlocked(&self, group_id: GroupId) -> bool {
+        let now_mono = Instant::now();
+        let now_wall = SystemTime::now();
+        let Ok(mut guard) = self.entries.write() else {
+            return false;
+        };
+        match guard.get(&group_id) {
+            Some(entry) if !self.is_expired(entry, now_mono, now_wall) => true,
+            Some(_) => {
+                guard.remove(&group_id);
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Returns `true` if at least one pen is currently unlocked (after purging expired entries).
+    pub fn has_any_unlocked(&self) -> bool {
+        let _ = self.purge_if_expired();
+        self.entries.read().map(|g| !g.is_empty()).unwrap_or(false)
+    }
+
+    /// Records interactive user input activity for all currently unexpired unlocked entries
+    /// (extending only the idle timer, never the 30-minute absolute cap).
+    pub fn touch_activity(&self) {
+        self.touch_activity_at(Instant::now(), SystemTime::now());
+    }
+
+    pub(crate) fn touch_activity_at(&self, now_mono: Instant, now_wall: SystemTime) {
+        if let Ok(mut guard) = self.entries.write() {
+            guard.retain(|_, entry| !self.is_expired(entry, now_mono, now_wall));
+            for entry in guard.values_mut() {
+                entry.last_activity_mono = now_mono;
+                entry.last_activity_wall = now_wall;
+            }
+        }
+    }
+
+    /// Evicts and zeroizes all expired entries, returning the number of pens locked.
+    pub fn purge_if_expired(&self) -> usize {
+        self.purge_if_expired_at(Instant::now(), SystemTime::now())
+    }
+
+    pub(crate) fn purge_if_expired_at(&self, now_mono: Instant, now_wall: SystemTime) -> usize {
+        let Ok(mut guard) = self.entries.write() else {
+            return 0;
+        };
+        let before = guard.len();
+        guard.retain(|_, entry| !self.is_expired(entry, now_mono, now_wall));
+        before.saturating_sub(guard.len())
+    }
+
+    /// Immediately locks and zeroizes cached keys for `group_id`.
+    pub fn lock_pen(&self, group_id: GroupId) -> bool {
+        self.entries
+            .write()
+            .map(|mut g| g.remove(&group_id).is_some())
+            .unwrap_or(false)
+    }
+
+    /// Immediately locks and zeroizes all cached owner keys across all pens.
+    pub fn lock_all(&self) -> usize {
+        self.entries
+            .write()
+            .map(|mut g| {
+                let n = g.len();
+                g.clear();
+                n
+            })
+            .unwrap_or(0)
+    }
+}
+
+/// Interactive CLI / TUI keychain wrapper combining [`DeviceKeychains`] with a shared
+/// [`OwnerUnlockCache`] so sealed `HGO1` vaults unlock once per command or TUI session.
+#[derive(Debug, Clone)]
+pub struct SessionDeviceKeychains {
+    inner: DeviceKeychains,
+    cache: Arc<OwnerUnlockCache>,
+}
+
+impl SessionDeviceKeychains {
+    /// Wraps an existing [`DeviceKeychains`] and [`OwnerUnlockCache`].
+    pub fn new(inner: DeviceKeychains, cache: Arc<OwnerUnlockCache>) -> Self {
+        Self { inner, cache }
+    }
+
+    /// Opens [`DeviceKeychains`] for `state_dir` paired with a fresh [`OwnerUnlockCache`].
+    pub fn open(state_dir: &Path) -> Result<Self> {
+        Ok(Self {
+            inner: DeviceKeychains::open(state_dir)?,
+            cache: Arc::new(OwnerUnlockCache::new()),
+        })
+    }
+
+    /// Opens [`DeviceKeychains`] for `state_dir` paired with an existing shared [`OwnerUnlockCache`].
+    pub fn open_with_cache(state_dir: &Path, cache: Arc<OwnerUnlockCache>) -> Result<Self> {
+        Ok(Self {
+            inner: DeviceKeychains::open(state_dir)?,
+            cache,
+        })
+    }
+
+    /// Returns the strictly hot keychain handle.
+    pub fn hot(&self) -> &HotKeychain {
+        self.inner.hot()
+    }
+
+    /// Returns the underlying cold owner vault handle.
+    pub fn owner(&self) -> &OwnerKeyVault {
+        self.inner.owner()
+    }
+
+    /// Returns the shared process-local [`OwnerUnlockCache`].
+    pub fn cache(&self) -> &Arc<OwnerUnlockCache> {
+        &self.cache
+    }
+}
+
+impl HotKeychainStore for SessionDeviceKeychains {
+    fn store_hot_secret(
+        &self,
+        slot: &HotKeySlot,
+        policy: KeySyncPolicy,
+        secret: &[u8],
+    ) -> Result<()> {
+        self.inner.store_hot_secret(slot, policy, secret)
+    }
+
+    fn load_hot_secret(&self, slot: &HotKeySlot) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        self.inner.load_hot_secret(slot)
+    }
+
+    fn delete_hot_secret(&self, slot: &HotKeySlot) -> Result<()> {
+        self.inner.delete_hot_secret(slot)
+    }
+}
+
+impl OwnerKeyVaultStore for SessionDeviceKeychains {
+    fn inspect_owner_state(&self, group_id: GroupId) -> Result<OwnerVaultInspection> {
+        self.inner.inspect_owner_state(group_id)
+    }
+
+    fn has_sealed_pending_owner_vault(&self, group_id: GroupId) -> Result<bool> {
+        self.inner.has_sealed_pending_owner_vault(group_id)
+    }
+
+    fn inspect_sealed_pending_owner_vault(&self, group_id: GroupId) -> Result<Option<Hgo1Header>> {
+        self.inner.inspect_sealed_pending_owner_vault(group_id)
+    }
+
+    fn delete_sealed_pending_owner_vault(&self, group_id: GroupId) -> Result<()> {
+        self.inner.delete_sealed_pending_owner_vault(group_id)
+    }
+
+    fn write_sealed_active_owner_vault(
+        &self,
+        group_id: GroupId,
+        sealed_bytes: &[u8],
+    ) -> Result<()> {
+        let _ = self.cache.lock_pen(group_id);
+        self.inner
+            .write_sealed_active_owner_vault(group_id, sealed_bytes)
+    }
+
+    fn write_sealed_pending_owner_vault(
+        &self,
+        group_id: GroupId,
+        sealed_bytes: &[u8],
+    ) -> Result<()> {
+        self.inner
+            .write_sealed_pending_owner_vault(group_id, sealed_bytes)
+    }
+
+    fn delete_sealed_active_owner_vault(&self, group_id: GroupId) -> Result<()> {
+        let _ = self.cache.lock_pen(group_id);
+        self.inner.delete_sealed_active_owner_vault(group_id)
+    }
+
+    fn wipe_legacy_plaintext_owner_files(&self, group_id: GroupId) -> Result<bool> {
+        self.inner.wipe_legacy_plaintext_owner_files(group_id)
+    }
+
+    fn try_load_unattended(&self, group_id: GroupId) -> Result<OwnerKeyAccess> {
+        if let Some(keys) = self.cache.get_unlocked(group_id) {
+            return Ok(OwnerKeyAccess::Unlocked(Box::new(keys)));
+        }
+        self.inner.try_load_unattended(group_id)
+    }
+
+    fn store_owner_secret(
+        &self,
+        slot: &OwnerKeySlot,
+        policy: KeySyncPolicy,
+        secret: &[u8],
+    ) -> Result<()> {
+        self.inner.store_owner_secret(slot, policy, secret)
+    }
+
+    fn load_owner_secret(&self, slot: &OwnerKeySlot) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        match slot {
+            OwnerKeySlot::OwnerSigningKey(gid) => {
+                if let Some(keys) = self.cache.get_unlocked(*gid) {
+                    return Ok(Some(Zeroizing::new(keys.sk_owner.as_bytes().to_vec())));
+                }
+            }
+            OwnerKeySlot::OwnerHybridKem(gid) => {
+                if let Some(keys) = self.cache.get_unlocked(*gid) {
+                    return match keys.owner_kem {
+                        Some(ref kem) => Ok(Some(encode_hybrid_kem_keypair(kem)?)),
+                        None => Ok(None),
+                    };
+                }
+            }
+            OwnerKeySlot::PendingOwnerSigningKey(_) | OwnerKeySlot::PendingOwnerHybridKem(_) => {}
+        }
+        self.inner.load_owner_secret(slot)
+    }
+
+    fn delete_owner_secret(&self, slot: &OwnerKeySlot) -> Result<()> {
+        match slot {
+            OwnerKeySlot::OwnerSigningKey(gid) | OwnerKeySlot::OwnerHybridKem(gid) => {
+                let _ = self.cache.lock_pen(*gid);
+            }
+            OwnerKeySlot::PendingOwnerSigningKey(_) | OwnerKeySlot::PendingOwnerHybridKem(_) => {}
+        }
+        self.inner.delete_owner_secret(slot)
+    }
+
+    fn delete_all_owner_keys_for_pen(&self, group_id: GroupId) -> Result<()> {
+        let _ = self.cache.lock_pen(group_id);
+        self.inner.delete_all_owner_keys_for_pen(group_id)
+    }
+}
+
+impl KeychainStore for SessionDeviceKeychains {
+    fn store_secret(
+        &self,
+        slot: &KeychainSlot,
+        policy: KeySyncPolicy,
+        secret: &[u8],
+    ) -> Result<()> {
+        match split_slot(slot)? {
+            Ok(hot) => self.store_hot_secret(&hot, policy, secret),
+            Err(owner) => self.store_owner_secret(&owner, policy, secret),
+        }
+    }
+
+    fn load_secret(&self, slot: &KeychainSlot) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        match split_slot(slot)? {
+            Ok(hot) => self.load_hot_secret(&hot),
+            Err(owner) => self.load_owner_secret(&owner),
+        }
+    }
+
+    fn delete_secret(&self, slot: &KeychainSlot) -> Result<()> {
+        match split_slot(slot)? {
+            Ok(hot) => self.delete_hot_secret(&hot),
+            Err(owner) => self.delete_owner_secret(&owner),
+        }
+    }
+}
+
 /// Centralized factory opening both hot and owner custody stores for interactive CLI / TUI
 /// commands that genuinely need both.
 pub fn open_device_keychains(state_dir: &Path) -> Result<DeviceKeychains> {
     DeviceKeychains::open(state_dir)
+}
+
+/// Centralized factory opening interactive session keychains paired with a shared
+/// [`OwnerUnlockCache`].
+pub fn open_session_keychains(
+    state_dir: &Path,
+    cache: Arc<OwnerUnlockCache>,
+) -> Result<SessionDeviceKeychains> {
+    SessionDeviceKeychains::open_with_cache(state_dir, cache)
 }

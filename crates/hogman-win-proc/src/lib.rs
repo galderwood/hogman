@@ -439,13 +439,34 @@ pub fn build_dpapi_entropy(env_tag: &str, slot_name: &str) -> Result<Vec<u8>, Wi
 /// instead of bypassing Win32 path normalization with `\\?\`.
 pub const WIN32_EXTENDED_PATH_THRESHOLD: usize = 248;
 
+/// Returns `true` iff `unit` is a Win32 path-segment character that is disallowed for file/DACL
+/// operations: NTFS Alternate Data Stream separator `:`, reserved Win32 filename punctuation
+/// `<`, `>`, `"`, `|`, `?`, `*`, or ASCII control characters (`< 0x20` or `0x7F`).
+fn is_disallowed_win32_segment_unit(unit: u16) -> bool {
+    const COLON: u16 = b':' as u16;
+    const LT: u16 = b'<' as u16;
+    const GT: u16 = b'>' as u16;
+    const QUOTE: u16 = b'"' as u16;
+    const PIPE: u16 = b'|' as u16;
+    const QUESTION: u16 = b'?' as u16;
+    const STAR: u16 = b'*' as u16;
+    unit < 0x20
+        || unit == 0x7F
+        || matches!(unit, COLON | LT | GT | QUOTE | PIPE | QUESTION | STAR)
+}
+
 /// Returns `true` iff a single Win32 path segment (UTF-16 units between `\`) is strictly
-/// canonical: non-empty, contains no `/`, is not `.` or `..`, and does not end with `.` or `' '`.
+/// canonical: non-empty, contains no `/`, contains no disallowed Win32 segment characters
+/// (`:`, `<`, `>`, `"`, `|`, `?`, `*`, ASCII control chars `< 0x20` / `0x7F`), is not `.` or
+/// `..`, and does not end with `.` or `' '`.
 fn is_valid_canonical_segment_u16(seg: &[u16]) -> bool {
     if seg.is_empty() {
         return false;
     }
     if seg.contains(&(b'/' as u16)) {
+        return false;
+    }
+    if seg.iter().any(|&u| is_disallowed_win32_segment_unit(u)) {
         return false;
     }
     if seg == [b'.' as u16] || seg == [b'.' as u16, b'.' as u16] {
@@ -478,12 +499,15 @@ fn validate_canonical_segments_u16(rest: &[u16], min_segments: usize) -> bool {
 
 /// Pure-Rust UTF-16 Win32 extended-length (`\\?\` / `\\?\UNC\`) path validator and prefixer.
 ///
-/// Security contract (`#6093`): `\\?\` disables Win32 path normalization, so this function
-/// NEVER normalizes paths itself and ONLY prefixes paths that are ALREADY strictly absolute
-/// and canonical (backslashes only, zero `/`, zero empty `\\` segments, zero `.` or `..`
-/// segments, zero segments ending with `.` or `' '`). Non-canonical paths approaching
-/// `MAX_PATH` (`>= 248` UTF-16 units) and malformed already-prefixed `\\?\` / `\\.\` paths
-/// fail closed with [`WinProcError::InvalidPath`].
+/// Security contract (`#6093`, `#6098`): `\\?\` disables Win32 path normalization, so this
+/// function NEVER normalizes paths itself and ONLY prefixes paths that are ALREADY strictly
+/// absolute and canonical (backslashes only, zero `/`, zero empty `\\` segments, zero `.` or
+/// `..` segments, zero segments ending with `.` or `' '`, and zero disallowed segment
+/// characters `:`, `<`, `>`, `"`, `|`, `?`, `*`, or ASCII control chars `< 0x20` / `0x7F`).
+/// Win32 device namespace paths (`\\.\...` and slash variants), paths containing disallowed
+/// segment characters (including NTFS Alternate Data Streams), non-canonical paths approaching
+/// `MAX_PATH` (`>= 248` UTF-16 units), and malformed already-prefixed `\\?\` paths fail closed
+/// with [`WinProcError::InvalidPath`].
 pub(crate) fn prepare_win32_extended_path_units(units: &[u16]) -> Result<Vec<u16>, WinProcError> {
     if units.is_empty() {
         return Err(WinProcError::InvalidPath("empty path".to_owned()));
@@ -495,11 +519,11 @@ pub(crate) fn prepare_win32_extended_path_units(units: &[u16]) -> Result<Vec<u16
     }
 
     const BACKSLASH: u16 = b'\\' as u16;
+    const SLASH: u16 = b'/' as u16;
     const COLON: u16 = b':' as u16;
     const QUESTION: u16 = b'?' as u16;
     const DOT: u16 = b'.' as u16;
     const VERBATIM_PREFIX: [u16; 4] = [BACKSLASH, BACKSLASH, QUESTION, BACKSLASH];
-    const DEVICE_PREFIX: [u16; 4] = [BACKSLASH, BACKSLASH, DOT, BACKSLASH];
     const VERBATIM_UNC_PREFIX: [u16; 8] = [
         BACKSLASH,
         BACKSLASH,
@@ -510,29 +534,51 @@ pub(crate) fn prepare_win32_extended_path_units(units: &[u16]) -> Result<Vec<u16
         b'C' as u16,
         BACKSLASH,
     ];
+    let is_sep = |u: u16| u == BACKSLASH || u == SLASH;
 
-    // 1. Already prefixed with `\\?\` or `\\.\`: validate strictly (Win32 normalization is off).
-    if units.starts_with(&VERBATIM_PREFIX) || units.starts_with(&DEVICE_PREFIX) {
+    // 1. Refuse Win32 device namespace paths (`\\.\...` and slash variants) for file/DACL ops.
+    if units.len() >= 4 && is_sep(units[0]) && is_sep(units[1]) && units[2] == DOT && is_sep(units[3]) {
+        return Err(WinProcError::InvalidPath(
+            "refusing Win32 device path (`\\\\.\\`) for file/DACL operations".to_owned(),
+        ));
+    }
+
+    // 2. Already prefixed with `\\?\`: validate strictly (Win32 normalization is off).
+    if units.starts_with(&VERBATIM_PREFIX) {
         let valid = if units.starts_with(&VERBATIM_UNC_PREFIX) {
             validate_canonical_segments_u16(&units[8..], 2)
-        } else if units.starts_with(&VERBATIM_PREFIX) {
+        } else {
             units.len() >= 7
                 && is_ascii_alpha_u16(units[4])
                 && units[5] == COLON
                 && units[6] == BACKSLASH
                 && validate_canonical_segments_u16(&units[7..], 0)
-        } else {
-            validate_canonical_segments_u16(&units[4..], 1)
         };
         if !valid {
             return Err(WinProcError::InvalidPath(
-                "refusing non-canonical Win32 extended/device path".to_owned(),
+                "refusing non-canonical Win32 extended path".to_owned(),
             ));
         }
         return Ok(units.to_vec());
     }
 
-    // 2. Canonical drive-absolute path `X:\...` (or drive root `X:\`) -> prefix `\\?\`.
+    // 3. Reject disallowed Win32 segment characters (NTFS ADS `:`, `<`, `>`, `"`, `|`, `?`, `*`,
+    //    ASCII control chars `< 0x20` / `0x7F`) everywhere outside a leading `X:` drive specifier.
+    let segment_tail = if units.len() >= 2 && is_ascii_alpha_u16(units[0]) && units[1] == COLON {
+        &units[2..]
+    } else {
+        units
+    };
+    if segment_tail
+        .iter()
+        .any(|&u| is_disallowed_win32_segment_unit(u))
+    {
+        return Err(WinProcError::InvalidPath(
+            "path contains disallowed Win32 filename or alternate data stream character".to_owned(),
+        ));
+    }
+
+    // 4. Canonical drive-absolute path `X:\...` (or drive root `X:\`) -> prefix `\\?\`.
     if units.len() >= 3
         && is_ascii_alpha_u16(units[0])
         && units[1] == COLON
@@ -545,7 +591,7 @@ pub(crate) fn prepare_win32_extended_path_units(units: &[u16]) -> Result<Vec<u16
         return Ok(out);
     }
 
-    // 3. Canonical UNC absolute path `\\server\share...` -> prefix `\\?\UNC\`.
+    // 5. Canonical UNC absolute path `\\server\share...` -> prefix `\\?\UNC\`.
     if units.len() >= 5
         && units[0] == BACKSLASH
         && units[1] == BACKSLASH
@@ -558,7 +604,7 @@ pub(crate) fn prepare_win32_extended_path_units(units: &[u16]) -> Result<Vec<u16
         return Ok(out);
     }
 
-    // 4. Non-canonical or relative path: fail closed if approaching `MAX_PATH`; otherwise pass
+    // 6. Non-canonical or relative path: fail closed if approaching `MAX_PATH`; otherwise pass
     //    unprefixed so Win32's own short-path normalization remains active.
     if units.len() >= WIN32_EXTENDED_PATH_THRESHOLD {
         return Err(WinProcError::InvalidPath(format!(
@@ -2741,12 +2787,11 @@ mod tests {
             format!(r"\\?\UNC\{}", &long_unc[2..])
         );
 
-        // 4. Valid already-prefixed extended/device paths pass through unchanged.
+        // 4. Valid already-prefixed `\\?\` extended paths pass through unchanged.
         for already_valid in [
             r"\\?\C:\",
             r"\\?\C:\ProgramData\hogman\file.key",
             r"\\?\UNC\fileserver\share\dir\file.bin",
-            r"\\.\pipe\hogman-daemon",
         ] {
             assert_eq!(
                 prepare_win32_extended_path(already_valid).unwrap(),
@@ -2754,7 +2799,8 @@ mod tests {
             );
         }
 
-        // 5. Malformed already-prefixed `\\?\` / `\\.\` paths ALWAYS fail closed.
+        // 5. Win32 device namespace paths (`\\.\...` and slash variants) and malformed `\\?\`
+        //    paths ALWAYS fail closed (`#6098`).
         for bad_prefixed in [
             r"\\?\",
             r"\\?\C:relative",
@@ -2769,6 +2815,10 @@ mod tests {
             r"\\?\C:\foo ",
             r"\\?\C:\dir\trailing\",
             r"\\.\",
+            r"\\.\pipe\hogman-daemon",
+            r"\\.\PhysicalDrive0",
+            r"\\.\C:\ProgramData\hogman\file.key",
+            r"//./pipe/hogman-daemon",
             r"\\.\pipe\..\evil",
             r"\\.\pipe/slash",
         ] {
@@ -2777,7 +2827,42 @@ mod tests {
                     prepare_win32_extended_path(bad_prefixed),
                     Err(WinProcError::InvalidPath(_))
                 ),
-                "must reject malformed extended/device path: {bad_prefixed:?}"
+                "must reject malformed extended or device path: {bad_prefixed:?}"
+            );
+        }
+
+        // 5b. NTFS Alternate Data Streams (`:`), disallowed Win32 filename characters (`<>"|?*`),
+        //     and ASCII control characters (`< 0x20` or `0x7F`) fail closed on ALL path forms
+        //     (short, long, `\\?\`, UNC, and relative) (`#6098`).
+        for bad_segment_chars in [
+            r"C:\a\file.txt:stream",
+            r"C:\a\file.txt:$DATA",
+            r"\\?\C:\a\file.txt:stream",
+            r"\\fileserver\share\file.txt:stream",
+            r"relative\file.txt:stream",
+            r"C:\a\bad<name",
+            r"C:\a\bad>name",
+            "C:\\a\\bad\"name",
+            r"C:\a\bad|name",
+            r"C:\a\bad?name",
+            r"C:\a\bad*name",
+            r"\\?\C:\a\bad*name",
+            r"\\fileserver\share\bad?name",
+            "C:\\a\\ctrl\x01name",
+            "C:\\a\\ctrl\tname",
+            "C:\\a\\ctrl\nname",
+            "C:\\a\\ctrl\x1fname",
+            "C:\\a\\del\x7fname",
+            "\\\\?\\C:\\a\\ctrl\x07name",
+            "\\\\?\\C:\\a\\del\x7fname",
+            "relative\\ctrl\x01name",
+        ] {
+            assert!(
+                matches!(
+                    prepare_win32_extended_path(bad_segment_chars),
+                    Err(WinProcError::InvalidPath(_))
+                ),
+                "must reject ADS / disallowed Win32 char / control char: {bad_segment_chars:?}"
             );
         }
 

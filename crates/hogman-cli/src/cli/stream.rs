@@ -569,7 +569,8 @@ fn build_cli_local_dial_guard(state_dir: &Path) -> hogman_hostd::ssrf::DialGuard
     }
     let api_dir = crate::daemon::default_api_socket_dir(state_dir);
     let api_sock = crate::daemon::default_api_socket_path(state_dir);
-    for p in [api_dir, api_sock] {
+    let api_dial_sock = crate::daemon::default_api_dial_socket_path(state_dir);
+    for p in [api_dir, api_sock, api_dial_sock] {
         if !prefixes.contains(&p) {
             prefixes.push(p);
         }

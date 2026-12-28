@@ -10,6 +10,8 @@ All interfaces are local-only, fail-closed by default, and enforce Layer-0 pen m
 
 `hogman status [--pen <slug>] --json` reads local state only (zero network calls, zero file writes) and never prints keys, secrets, invite IDs, tokens, or grant material.
 
+Top-level fields include `state_dir`, `default_pen`, `daemon_socket_ready`, `api_socket_ready` (`<state_dir>/api/api.sock` present and `0600` owner-verified on Unix), and `dial_socket_ready` (`<state_dir>/api/dial.sock` present and `0600` owner-verified on Unix).
+
 Key fields per entry in `pens[]`:
 
 - `pen_slug`, `pen_apex`, `status` (`"active"`, `"pending approval"`, `"pending delete"`, `"quarantined"`, `"frozen"`)
@@ -258,31 +260,48 @@ hogman events [--pen <slug>] [--json]
 
 ## 6. Opt-In Local HTTP/JSON Daemon API (`api.sock`)
 
-For programs or containers that prefer HTTP/JSON over shelling out to `hogman`, `hogman daemon` supports an opt-in local Unix domain socket at `<state_dir>/api/api.sock`.
+For programs or containers that prefer HTTP/JSON over shelling out to `hogman`, `hogman daemon` supports an opt-in local Unix domain socket at `<state_dir>/api/api.sock` (and optional sibling `<state_dir>/api/dial.sock`, see §7).
 
-### Enabling `api.sock`
+### Canonical API directory discovery
 
-`api.sock` is **off by default**. Enable it by creating `<state_dir>/developer_api.json` with mode `0600` (owned by your user) and restarting `hogman daemon`:
+Tools and SDKs should locate the daemon API directory using this lookup order:
+
+1. `$HOGMAN_API_DIR` (when explicitly set, e.g. `/run/hogman-api` inside a container)
+2. `$HOGMAN_STATE_DIR/api`
+3. `$XDG_STATE_HOME/hogman/api` (when `XDG_STATE_HOME` is set)
+4. `~/.hogman/api`
+
+Inside that directory, `api.sock` serves the HTTP/JSON/SSE control plane and `dial.sock` serves programmatic `ALPN_STREAM` dialing.
+
+### Enabling `api.sock` and `dial.sock`
+
+Both sockets are **off by default**. Enable them by creating `<state_dir>/developer_api.json` with mode `0600` (owned by your user) and **restarting `hogman daemon`** (`developer_api.json` is loaded strictly at daemon startup — there is no hot-reload; on startup, any stale `api.sock` or `dial.sock` whose feature is disabled is automatically unlinked):
 
 ```json
 {
   "enabled": true,
-  "allowed_pens": ["dev-lab"]
+  "allowed_pens": ["dev-lab"],
+  "allowed_dial_services": ["ollama", "whisper"],
+  "allow_dial_relay": false
 }
 ```
 
-- `allowed_pens` accepts validated pen slugs, canonical 64-hex `GroupId`s, or `"*"`.
-- An empty `allowed_pens` list, bad permissions (anything wider than `0600`/`0400`), symlink, invalid JSON, or unknown field fails closed with `api.sock` disabled (and never breaks normal daemon sync or `hogman kick`).
-- `api.sock` lives in an isolated `0700` subdirectory (`<state_dir>/api/`) and is replaced via atomic rename on daemon restart, so mounting `<state_dir>/api:/run/hogman-api:ro` into a same-UID Linux container survives daemon restarts without exposing keys or state files.
-- Every connection is verified with Unix `SO_PEERCRED` UID equality.
+- `enabled` (required `bool`): master enable switch. Omitting it fails closed with both sockets off.
+- `allowed_pens` (`string[]`, max `256`): validated pen slugs, canonical 64-hex `GroupId`s, or `"*"`. Empty list fails closed (exposes zero pens and disables `dial.sock`).
+  - **Slug-collision fail-closed guard:** if more than one active pen shares a `pen_slug` that is permitted *only* by slug in `allowed_pens` (neither `"*"` nor that pen's exact 64-hex `GroupId`), both colliding pens are omitted from `GET /v1/pens` and fail closed with `409 Conflict` (`api.sock`) or `"code": "conflict"` (`dial.sock`) even when addressed by 64-hex `group_id`. Pin the exact 64-hex `GroupId` in `allowed_pens` to disambiguate.
+- `allowed_dial_services` (optional `string[]`, default `[]`, max `256`): `ALPN_STREAM` service slugs (`3..=32` lowercase `[a-z0-9-]`) or `"*"` allowed on `dial.sock`. Omitting it or leaving it empty keeps `dial.sock` disabled while allowing `api.sock` to run normally.
+- `allow_dial_relay` (optional `bool`, default `false`): fail-closed opt-in allowing `allow_relay: true` requests on `dial.sock`.
+- Bad permissions (anything wider than `0600`/`0400`), symlinks, invalid JSON, unknown fields, or invalid entries fail closed with both sockets disabled (and never break normal daemon sync or `hogman kick`).
+- Both sockets live in the isolated `0700` `<state_dir>/api/` directory and are replaced via `0600` atomic rename on daemon restart, so mounting `<state_dir>/api:/run/hogman-api:ro` into a same-UID Linux container survives daemon restarts without exposing keys or state files.
+- Every connection is verified with Unix `SO_PEERCRED` UID equality (permitting Linux cross-PID-namespace `pid == 0` on matching UID).
 
 ### Endpoints
 
 | Method & Path | Description |
 | --- | --- |
-| `GET /v1/status` | Daemon status and allowed active pen summaries |
+| `GET /v1/status` | Daemon status (`version`, `healthy`, `dial_socket_available`, `allowed_active_pens`, and allowed active pen summaries) |
 | `GET /v1/pens` | Allowed active pens (`role`, `is_host`, epochs, `directory_etag`, `proxy_url`, `unread_count`) |
-| `GET /v1/events[?pen=<slug\|gid>]` | Live metadata event stream (SSE `text/event-stream` by default, or NDJSON with `Accept: application/x-ndjson`; includes `stream_share_updated`, strictly excludes host-only `dial_state_changed`) |
+| `GET /v1/events[?pen=<slug\|gid>]` | Live metadata event stream (SSE `text/event-stream` by default, or NDJSON with `Accept: application/x-ndjson`; includes `stream_share_updated` and `directory_updated` on `is_host` role transitions even for unpublished workers; strictly excludes host-only `dial_state_changed`) |
 | `GET /v1/pens/{pen}/members` | Active verified devices (`handle`, `device_name`, `peer_id`, `fingerprint`, `is_host`, `is_self`) |
 | `GET /v1/pens/{pen}/shares` | Verified `Web`/`Folder`/`Game` shares (`shares[]`: `share_slug`, `fqdn`, `kind`, `host_peer_id`, `cert_ready`, `local_owned`) and discovered `ALPN_STREAM` services (`stream_services[]`: `slug`, `host_peer_id`, `host_handle`, `host_device_name`, `http_identity`, `allow_relay`, `local_owned`) |
 | `GET /v1/pens/{pen}/messages[?app=&since=&limit=]` | Local DMs, `AgentResult`s, and metadata-only `SecretDrop` entries |
@@ -334,3 +353,166 @@ For programs or containers that prefer HTTP/JSON over shelling out to `hogman`, 
 
 - **Compile-time `sk_owner` exclusion:** `api.sock` never opens or touches `sk_owner`. Owner-only operations (approving knocks, kicking devices, rotating keys, enabling/disabling servers, pinning shouts) and `SecretDrop` decryption do not exist on `api.sock`.
 - **Lethal Trifecta note (reads + sends on one socket):** `api.sock` exposes both read endpoints (`GET`) and outbound send endpoints (`POST /v1/pens/{pen}/messages`, `POST /v1/pens/{pen}/shouts`) on a single socket. If an agent or worker processes untrusted external input alongside private pen data and should only have read access, do **not** mount `api.sock` directly into that worker — place a small external `GET`-only Unix socket proxy in front of `api.sock` (blocking `POST` and `DELETE`) so prompt injection cannot exfiltrate data through outbound messages.
+
+---
+
+## 7. Programmatic Stream Dial Primitive (`dial.sock`)
+
+`<state_dir>/api/dial.sock` is an opt-in local Unix domain socket (Linux and macOS; Windows hosts run inside WSL2) that lets pool routers, reverse proxies, MCP aggregators, and language SDKs open pooled `ALPN_STREAM` connections to `(pen, peer_id, service)` without spawning a subprocess or managing static ports in `dials.json`.
+
+`dial.sock` is enabled only when `developer_api.json` sets `"enabled": true` with non-empty `allowed_pens` and non-empty `allowed_dial_services` (and `hogman daemon` is restarted). Check readiness via `hogman status --json` (`dial_socket_ready`) or `GET /v1/status` on `api.sock` (`dial_socket_available`).
+
+### Wire protocol
+
+1. Connect to `<api_dir>/dial.sock` (verified with `SO_PEERCRED` UID equality).
+2. Send **one** UTF-8 JSON line terminated by `\n` (`<= 4096` bytes, unknown fields rejected). **Do not send stream payload bytes until you read the response line** — pre-ack pipelining is rejected immediately with `"code": "bad_request"`:
+
+```json
+{"pen":"dev-lab","peer_id":"<64-hex>","service":"ollama","allow_relay":false,"timeout_ms":5000}
+```
+
+   - `pen` (required): validated pen slug or 64-char lowercase hex `GroupId`.
+   - `peer_id` (required): 64-char lowercase hex Ed25519 `peer_id` of an active remote server (`is_host=true`; self-dial is rejected).
+   - `service` (required): `3..=32` char stream service slug permitted by `allowed_dial_services`.
+   - `allow_relay` (optional `bool`, default `false`): rejected with `"forbidden"` unless `developer_api.json` sets `"allow_dial_relay": true`.
+   - `timeout_ms` (optional `u64`): clamped to `500..=15000` (default `5000` direct, `10000` relay), bounding QUIC connect + `open_bi` + `StreamBindAck`.
+
+3. Read **one** `\n`-terminated JSON response line:
+
+   - **Success:**
+     ```json
+     {"ok":true,"pen":"dev-lab","group_id":"<64-hex>","peer_id":"<64-hex>","service":"ollama","relayed":false}
+     ```
+     Immediately after the `\n`, the Unix socket switches to raw full-duplex `64 KiB` byte splicing to the bound `ALPN_STREAM` bi-stream (`STOP_SENDING`-safe).
+
+   - **Error** (flushed, half-closed, and closed):
+     ```json
+     {"ok":false,"code":"rate_limited","error":"dial rate limit exceeded","retry_after_ms":250}
+     ```
+     Canonical `code` values: `bad_request`, `forbidden`, `not_found`, `conflict`, `rate_limited`, `direct_required`, `denied`, `timeout`, `unavailable`. `retry_after_ms` is populated on `rate_limited` and negative-connect backoff rejections (backoff capped at `2000 ms`). Remote `StreamBindAck::Denied` always returns `"denied"` with a fixed uniform message.
+
+### Pooling, limits, and revocation
+
+- **Lock-free in-memory authorization:** `dial.sock` authorizes strictly against live in-memory pen route tables (zero disk I/O, zero `store_lock`, zero keychain access — audited under `#5608`).
+- **Connection pool isolation:** QUIC connections are pooled per pen by `(peer_id, service, allow_relay)` (cap `64` per pen, LRU-idle eviction only among idle slots, `5 min` idle close; if all 64 slots are busy, an uncached one-shot connection is opened). Two services with different `allow_relay` policies on the same host never share or poison a pooled QUIC connection.
+- **Bounds:** `32` concurrent handshakes (`5 s` request read timeout), `256` global active streams, `32` active streams per `peer_id`, `128`-burst / `100/sec` global token bucket, single-flight per-key connects (`16` waiters/peer; one caller's short `timeout_ms` never aborts another caller's holepunch).
+- **Immediate revocation teardown:** `hogman kick`, `hogman server disable`, pen revocation, or direct-path loss aborts both in-flight connects and active spliced streams immediately.
+- **Sealed agent boundary:** never mount `<state_dir>/api/` (`api.sock` or `dial.sock`) into untrusted or prompt-injectable containers; use per-agent static `bind_unix` sockets instead (see `deploy/sidecar/compose.sealed-agent.yml`).
+
+### Coalescing-safe stdlib client helpers
+
+Server-first protocols (SSH, MySQL, PostgreSQL) may send their banner immediately after `StreamBindAck::Ok`, so the kernel can deliver `{"ok":true,...}\n<banner>` in a single `read()`. Never discard bytes read past the `\n`!
+
+#### Python (stdlib `socket`, byte-by-byte header read)
+
+```python
+import json, os, socket
+
+def dial_hogman(pen: str, peer_id: str, service: str, timeout_ms: int = 5000) -> tuple[socket.socket, dict]:
+    api_dir = os.environ.get("HOGMAN_API_DIR") or os.path.join(
+        os.environ.get("HOGMAN_STATE_DIR") or os.path.expanduser("~/.hogman"), "api"
+    )
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.connect(os.path.join(api_dir, "dial.sock"))
+    req = json.dumps({"pen": pen, "peer_id": peer_id, "service": service, "timeout_ms": timeout_ms}) + "\n"
+    sock.sendall(req.encode("utf-8"))
+    line = bytearray()
+    while not line.endswith(b"\n"):
+        ch = sock.recv(1)
+        if not ch:
+            sock.close()
+            raise EOFError("dial.sock closed before response")
+        line.extend(ch)
+    resp = json.loads(line.decode("utf-8"))
+    if not resp.get("ok"):
+        sock.close()
+        raise RuntimeError(f"dial failed ({resp.get('code')}): {resp.get('error')}")
+    return sock, resp
+```
+
+#### Go (`net.Dial` + `prefixedConn` + `http.Transport` note)
+
+```go
+type prefixedConn struct {
+    net.Conn
+    r *bufio.Reader
+}
+func (c *prefixedConn) Read(p []byte) (int, error) { return c.r.Read(p) }
+
+func DialHogman(ctx context.Context, dialSock, pen, peerID, service string, timeoutMS int) (net.Conn, error) {
+    conn, err := (&net.Dialer{}).DialContext(ctx, "unix", dialSock)
+    if err != nil {
+        return nil, err
+    }
+    req, _ := json.Marshal(map[string]any{
+        "pen": pen, "peer_id": peerID, "service": service, "timeout_ms": timeoutMS,
+    })
+    if _, err := conn.Write(append(req, '\n')); err != nil {
+        conn.Close()
+        return nil, err
+    }
+    br := bufio.NewReader(conn)
+    line, err := br.ReadBytes('\n')
+    if err != nil {
+        conn.Close()
+        return nil, err
+    }
+    var resp struct {
+        OK    bool   `json:"ok"`
+        Code  string `json:"code"`
+        Error string `json:"error"`
+    }
+    if err := json.Unmarshal(line, &resp); err != nil || !resp.OK {
+        conn.Close()
+        return nil, fmt.Errorf("dial.sock %s: %s", resp.Code, resp.Error)
+    }
+    return &prefixedConn{Conn: conn, r: br}, nil
+}
+```
+
+> **Go `http.Transport` raw-listen host-key warning:** When dialing a `hogman listen --http-identity` service, `hogman-hostd` sends `Connection: close` so `http.Transport` never reuses a closed socket across requests. When dialing a *raw* (non-`--http-identity`) HTTP service across multiple peers via a single `http.Transport`, route each peer under a distinct synthetic host (e.g. `http://<peer_id>.hogman/...`) or set `DisableKeepAlives: true`; otherwise `http.Transport` keys its keep-alive pool by URL host and will reuse Peer A's socket for a request intended for Peer B.
+
+#### Rust (`tokio::net::UnixStream` + `BufReader` remainder)
+
+```rust
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+
+pub async fn dial_hogman(
+    dial_sock: &std::path::Path,
+    pen: &str,
+    peer_id: &str,
+    service: &str,
+) -> anyhow::Result<(serde_json::Value, impl AsyncRead + Unpin, tokio::net::unix::OwnedWriteHalf)> {
+    let stream = UnixStream::connect(dial_sock).await?;
+    let (read_half, mut write_half) = stream.into_split();
+    let req = serde_json::json!({ "pen": pen, "peer_id": peer_id, "service": service });
+    write_half.write_all(format!("{req}\n").as_bytes()).await?;
+    write_half.flush().await?;
+    let mut reader = BufReader::new(read_half);
+    let mut line = String::new();
+    reader.read_line(&mut line).await?;
+    let resp: serde_json::Value = serde_json::from_str(line.trim_end())?;
+    anyhow::ensure!(resp["ok"] == true, "dial.sock {}: {}", resp["code"], resp["error"]);
+    // Preserve any server-first bytes coalesced behind the JSON ack line.
+    let prefix = std::io::Cursor::new(reader.buffer().to_vec());
+    let combined_read = prefix.chain(reader.into_inner());
+    Ok((resp, combined_read, write_half))
+}
+```
+
+### Building a pool router (`hogpool`) on top of `api.sock` + `dial.sock`
+
+External routers (`hogpool`, Olla/LiteLLM connectors, MCP aggregators) compose cleanly outside Hogman core with zero custom QUIC ALPNs:
+
+1. **Discover workers via `api.sock`:** call `GET /v1/pens/{pen}/shares` (`stream_services[]` matching e.g. `"ollama"`), cross-check `GET /v1/pens/{pen}/members` (`is_host: true`), and subscribe to `GET /v1/events` (`stream_share_updated`, `member_revoked`, `directory_updated` — emitted even when `hogman server disable` demotes an unpublished worker — and `pen_revoked`). Support optional static worker `peer_id` overrides for GMK-free `hogman hostd sidecar` nodes so routing keeps working across `gmk_epoch` rotations before an operator re-runs `publish-shares`.
+2. **Probe real application health over `dial.sock`:** open short streams (`timeout_ms: 1500`) to each worker and query real endpoints (`GET /api/tags`, `GET /api/ps`, `GET /health`) to route by loaded model, VRAM, and latency.
+3. **Size worker concurrency flags:** start pool workers with elevated concurrency and cold-load header timeouts (the default `8` streams/peer returns uniform `"denied"` on the 9th concurrent router request):
+   ```sh
+   hogman listen --persist ollama 127.0.0.1:11434 \
+     --allow-peer @router/box \
+     --http-identity --allow-loopback-identity-headers \
+     --max-streams-per-peer 64 --max-concurrent-streams 64 \
+     --response-header-timeout 300
+   ```
+4. **Pause/drain a host without `--remove`:** stop the local backend (returns `502` under `--http-identity`) or drain via a local proxy returning `503` so `streams.json` and `allowed_peers` stay intact while the router shifts traffic to healthy peers.

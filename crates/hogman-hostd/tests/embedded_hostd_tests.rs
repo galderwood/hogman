@@ -1636,9 +1636,9 @@ fn s1_crate_boundary_hogman_hostd_never_depends_on_client_store_or_keychain() {
     );
 
     // 2. Strict workspace-crate allowlist: `hogman-hostd` may ONLY depend on these local crates
-    //    (blocks `hogman-cli`, `hogman-mobile`, `hogman-darwin-proc`, and any future client
-    //    store or keychain workspace crate). `netwatch` is a local path patch of crates.io
-    //    `netwatch 0.20.3` (`crates/patches/netwatch`, `PERF-001`).
+    //    (blocks `hogman-cli`, `hogman-mobile`, `hogman-darwin-proc`, `hogman-win-proc`, and any
+    //    future client store or keychain workspace crate). `netwatch` is a local path patch of
+    //    crates.io `netwatch 0.20.3` (`crates/patches/netwatch`, `PERF-001`).
     let allowed_workspace_crates: BTreeSet<&str> = [
         "hogman-hostd",
         "hogman-dag",
@@ -1664,6 +1664,7 @@ fn s1_crate_boundary_hogman_hostd_never_depends_on_client_store_or_keychain() {
         "hogman-cli",
         "hogman-mobile",
         "hogman-darwin-proc",
+        "hogman-win-proc",
         "hogman-win-keychain",
         "hogman-darwin-keychain",
         "argon2",

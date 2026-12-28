@@ -459,6 +459,8 @@ fn save_config_bytes_locked(
     bytes: &[u8],
     dir_guard: &VerifiedStateDir,
 ) -> Result<()> {
+    #[cfg(not(unix))]
+    let _ = dir_guard;
     let target = config_path(state_dir);
     match std::fs::symlink_metadata(&target) {
         Ok(meta) => {

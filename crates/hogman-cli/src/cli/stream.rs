@@ -224,6 +224,7 @@ pub fn resolve_stream_peer_arg(
 /// Formats a sanitized stderr notice identifying the host auto-resolved from
 /// `SignedHostShares` discovery when `hogman dial <service>` is invoked without `--peer`
 /// (`#5890`). Always emitted on stderr (never stdout) so `--json` pipelines stay clean.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn format_auto_resolved_stream_peer_notice(
     service: &str,
     peer: &ResolvedStreamPeer,
@@ -249,6 +250,7 @@ pub(crate) fn format_auto_resolved_stream_peer_notice(
     )
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 pub fn resolve_stream_dial_peer_from_discovery(
     state: &AuthorityState,
     rec: &crate::state::PenClientRecord,
@@ -654,6 +656,7 @@ fn format_stream_listen_ipc_error(
     }
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn format_listen_not_host_error(
     rec: &crate::state::PenClientRecord,
     state: &AuthorityState,
@@ -922,6 +925,7 @@ async fn run_listen_remove(
     Ok(())
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(super) struct StreamListenArgs {
     pub(super) pen: Option<String>,
     pub(super) list: bool,
@@ -1549,6 +1553,7 @@ pub(super) async fn run_listen(
     )
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(super) struct StreamDialArgs {
     pub(super) pen: Option<String>,
     pub(super) list: bool,

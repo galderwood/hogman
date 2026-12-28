@@ -10,6 +10,7 @@
 //! - ZERO code paths here can reach `sk_owner`, `sk_recovery`, or any Owner custody type.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(not(unix), allow(dead_code))]
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;

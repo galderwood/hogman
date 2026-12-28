@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
 
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 use anyhow::bail;
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
@@ -48,10 +48,12 @@ use tokio_util::sync::CancellationToken;
 #[cfg(unix)]
 use tracing::{debug, info, warn};
 
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 use hogman_dag::names::validate_pen_slug;
+#[cfg(unix)]
+use hogman_dag::AuthorityState;
 #[cfg(any(unix, test))]
-use hogman_dag::{AuthorityState, Ed25519PublicKey, GroupId};
+use hogman_dag::{Ed25519PublicKey, GroupId};
 #[cfg(any(unix, test))]
 use hogman_hostd::ssrf::unmap_ip;
 use hogman_hostd::stream_host::{
@@ -72,7 +74,7 @@ use hogman_net::stream::validate_stream_service_slug;
 use hogman_net::transport::{PeerEndpointAddr, PenTransport};
 
 use crate::game_client::GameProtocol;
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 use crate::game_client::verify_game_host_active;
 #[cfg(unix)]
 use crate::game_client::{
@@ -85,7 +87,7 @@ use crate::native_host::{
 };
 #[cfg(unix)]
 use crate::state::validate_control_plane_url;
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 use crate::state::{ClientStore, PenClientRecord, PenLifecycleStatus};
 #[cfg(unix)]
 use crate::stream_forward::{
@@ -137,6 +139,7 @@ pub const MAX_IPC_REQUEST_BYTES: usize = 16 * 1024;
 /// Maximum serialized byte size (including trailing newline) of a single [`DaemonIpcResponse`]
 /// or close notice frame (sized to carry up to 64 persistent + 64 ephemeral dials in `list_dials`
 /// and all registered listeners in `stream_list`).
+#[cfg_attr(not(unix), allow(dead_code))]
 pub const MAX_IPC_RESPONSE_BYTES: usize = 64 * 1024;
 
 /// Maximum number of explicit `direct_addrs` accepted in a `game_connect` request.
@@ -146,6 +149,7 @@ pub const MAX_GAME_IPC_DIRECT_ADDRS: usize = 16;
 pub const MAX_STREAM_LISTEN_ALLOWED_PEERS: usize = 128;
 
 /// Server-side timeout for reading a single newline-delimited [`DaemonIpcRequest`].
+#[cfg_attr(not(unix), allow(dead_code))]
 pub const IPC_REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Client-side timeout for connecting to `ipc.sock` and writing the request frame.
@@ -568,7 +572,7 @@ pub(crate) struct ValidatedStreamDialRequest {
     pub allow_relay: bool,
 }
 
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ValidatedEventsFilter {
     All,
@@ -576,7 +580,7 @@ pub(crate) enum ValidatedEventsFilter {
     PenSlug(String),
 }
 
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 pub(crate) fn validate_events_fields(
     group_id_hex: Option<String>,
     pen_slug: Option<String>,
@@ -885,7 +889,7 @@ pub(crate) fn validate_stream_dial_fields(
 
 /// Loads and cryptographically verifies the pen's Genesis-pinned Layer-0 [`AuthorityState`]
 /// by `group_id`, rejecting Quarantined, PendingDelete, Frozen, or unknown pens.
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 pub(crate) fn verify_active_pen_authority_by_group_id(
     store: &mut ClientStore,
     group_id: &GroupId,
@@ -942,7 +946,7 @@ pub(crate) fn verify_active_pen_authority_by_group_id(
 
 /// Loads and cryptographically verifies the pen's Genesis-pinned Layer-0 [`AuthorityState`]
 /// by `group_id`, enforcing `state.is_host_active(host_pubkey)` fail-closed.
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 pub(crate) fn verify_pen_active_host_by_group_id(
     store: &mut ClientStore,
     group_id: &GroupId,

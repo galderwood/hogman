@@ -27,9 +27,10 @@ use hogman_cli::game_client::{
     DEFAULT_UDP_CLIENT_IDLE_TIMEOUT, GameClientTunnel, GameProtocol, GameTunnelConfig,
     LiveHostActivityMonitor, bind_loopback_tcp_with_advisory, bind_loopback_udp_with_advisory,
 };
+#[cfg(unix)]
+use hogman_cli::ops::load_cert_status_file_optional;
 use hogman_cli::ops::{
-    default_cert_status_path, default_shares_file_path, load_cert_status_file_optional,
-    parse_pen_target, resolve_game_share,
+    default_cert_status_path, default_shares_file_path, parse_pen_target, resolve_game_share,
 };
 use hogman_cli::state::{ClientStore, LocalFileKeychain};
 use hogman_dag::{Ed25519PublicKey, GroupId, derive_pen_transport_key};

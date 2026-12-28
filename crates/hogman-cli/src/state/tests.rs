@@ -11,6 +11,7 @@ use hogman_dag::{
     sign_device_pop, wrap_gmk,
 };
 
+#[cfg(unix)]
 use super::fs_security::atomic_write_private;
 use super::*;
 

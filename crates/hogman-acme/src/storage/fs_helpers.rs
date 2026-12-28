@@ -228,27 +228,39 @@ pub(super) fn zero_wipe_and_remove_file(path: &Path) {
 }
 
 fn sync_dir_no_follow(dir: &Path) -> io::Result<()> {
-    let mut opts = OpenOptions::new();
-    opts.read(true);
-    #[cfg(unix)]
+    #[cfg(windows)]
     {
-        opts.custom_flags(unix_o_nofollow() | unix_o_nonblock());
+        // Windows `OpenOptions::open(dir)` without `FILE_FLAG_BACKUP_SEMANTICS` fails with
+        // `ERROR_ACCESS_DENIED` (`os error 5`), and NTFS/ReFS do not support `FlushFileBuffers`
+        // on unprivileged directory handles. File durability is already enforced via
+        // `file.sync_all()` before `fs::rename` in `atomic_write_file`.
+        let _ = dir;
+        Ok(())
     }
-    let dir_file = opts.open(dir)?;
-    match dir_file.sync_all() {
-        Ok(()) => Ok(()),
+    #[cfg(not(windows))]
+    {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
         #[cfg(unix)]
-        Err(err)
-            if matches!(
-                err.raw_os_error(),
-                Some(libc::EINVAL) | Some(libc::EOPNOTSUPP) | Some(libc::EROFS)
-            ) || err.kind() == io::ErrorKind::Unsupported =>
         {
-            Ok(())
+            opts.custom_flags(unix_o_nofollow() | unix_o_nonblock());
         }
-        #[cfg(not(unix))]
-        Err(err) if err.kind() == io::ErrorKind::Unsupported => Ok(()),
-        Err(err) => Err(err),
+        let dir_file = opts.open(dir)?;
+        match dir_file.sync_all() {
+            Ok(()) => Ok(()),
+            #[cfg(unix)]
+            Err(err)
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::EINVAL) | Some(libc::EOPNOTSUPP) | Some(libc::EROFS)
+                ) || err.kind() == io::ErrorKind::Unsupported =>
+            {
+                Ok(())
+            }
+            #[cfg(not(unix))]
+            Err(err) if err.kind() == io::ErrorKind::Unsupported => Ok(()),
+            Err(err) => Err(err),
+        }
     }
 }
 

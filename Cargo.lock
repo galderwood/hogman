@@ -1495,6 +1495,7 @@ dependencies = [
  "hogman-darwin-proc",
  "hogman-hostd",
  "hogman-net",
+ "hogman-win-proc",
  "http",
  "http-body-util",
  "hyper",
@@ -1648,6 +1649,13 @@ dependencies = [
  "url",
  "webpki-roots",
  "zeroize",
+]
+
+[[package]]
+name = "hogman-win-proc"
+version = "0.2.12"
+dependencies = [
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

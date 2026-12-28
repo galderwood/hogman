@@ -716,3 +716,28 @@ fn secret_hygiene_zeroize_on_drop_redacted_debug_and_redacted_json_errors() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn atomic_write_file_create_and_overwrite_succeeds_cross_platform() {
+    let dir = temp_dir("atomic-create-overwrite");
+    let target = dir.join("account-le.json");
+
+    // Initial create via temp file + sync_all + rename + dir sync (must not fail with
+    // Windows `ERROR_ACCESS_DENIED` / `os error 5`, WIN-BUG-002).
+    atomic_write_file(&target, b"{\"version\":1}").expect("initial atomic_write_file must succeed");
+    assert_eq!(fs::read(&target).unwrap(), b"{\"version\":1}");
+
+    // Atomic overwrite of existing target file.
+    atomic_write_file(&target, b"{\"version\":2,\"updated\":true}")
+        .expect("overwrite atomic_write_file must succeed");
+    assert_eq!(fs::read(&target).unwrap(), b"{\"version\":2,\"updated\":true}");
+
+    // Ensure no leftover `.tmp-*` files remain in parent directory.
+    let entries: Vec<String> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec!["account-le.json".to_owned()]);
+
+    let _ = fs::remove_dir_all(&dir);
+}

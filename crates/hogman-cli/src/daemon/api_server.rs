@@ -23,6 +23,7 @@
 //!   `32 KiB` POST `/shouts`) returning `413 Payload Too Large` on overshoot.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(not(unix), allow(dead_code))]
 
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
@@ -34,7 +35,9 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http::{HeaderValue, Method, Request, Response, StatusCode, header};
+#[cfg(unix)]
+use http::{Method, Request};
+use http::{HeaderValue, Response, StatusCode, header};
 use http_body_util::{BodyExt, Limited};
 use hyper::body::{Body as HttpBody, Frame, Incoming};
 #[cfg(unix)]

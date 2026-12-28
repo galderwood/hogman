@@ -1446,6 +1446,17 @@ fn share_list_line_and_folder_target_defaults_behave_cleanly() {
         other => panic!("expected Folder target, got {other:?}"),
     }
 
+    // Windows-style relative folder paths (`.\...` and `..\...`) infer Folder targets too
+    // (`FRIC-028`), so Windows fails fast with a clear unsupported-folder-share message.
+    for win_rel in [r".\some-folder", r"..\other-folder"] {
+        let inferred = super::share::infer_publish_target(win_rel, None, None, false, false)
+            .unwrap_or_else(|err| panic!("expected Folder target for {win_rel:?}, got {err}"));
+        assert!(
+            matches!(inferred, PublishShareTarget::Folder { .. }),
+            "expected Folder target for {win_rel:?}, got {inferred:?}"
+        );
+    }
+
     // `--download-only` sets `download_only: true` on folder shares and fails on web/game shares.
     let drop_folder = super::share::infer_publish_target("/srv/drop", None, None, true, false)
         .expect("download-only folder target inferred");

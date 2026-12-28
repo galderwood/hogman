@@ -20,6 +20,7 @@
 //!   so one caller's short `timeout_ms` never aborts another caller's healthy holepunch (`Sec P1-3`).
 
 #![forbid(unsafe_code)]
+#![cfg_attr(not(unix), allow(dead_code))]
 
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;

@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/hogman-dag",
     "crates/hogman-darwin-proc",
+    "crates/hogman-win-proc",
     "crates/hogman-net",
     "crates/hogman-acme",
     "crates/hogman-cli",
@@ -29,6 +30,7 @@ all = { level = "warn", priority = -1 }
 # Internal workspace crates
 hogman-dag = { path = "crates/hogman-dag" }
 hogman-darwin-proc = { path = "crates/hogman-darwin-proc" }
+hogman-win-proc = { path = "crates/hogman-win-proc" }
 hogman-net = { path = "crates/hogman-net" }
 hogman-acme = { path = "crates/hogman-acme" }
 
@@ -88,6 +90,7 @@ crossterm = "0.29.0"
 jiff = "1.1.1"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 libc = "0.2"
+windows-sys = "0.61.2"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt", "json"] }
 thiserror = "2.0.21"

@@ -1,4 +1,5 @@
 use std::fmt;
+use std::sync::OnceLock;
 
 use aws_lc_rs::agreement::{self, PrivateKey, UnparsedPublicKey, X25519};
 use aws_lc_rs::encoding::{AsBigEndian, Curve25519SeedBin};
@@ -77,11 +78,15 @@ pub fn validate_x25519_public_key(pk: &X25519PublicKey) -> Result<()> {
     // Defense-in-depth: run an X25519 scalar multiplication with a fixed non-zero
     // probe scalar. Every clamped X25519 scalar is a multiple of 8, so any point of
     // order dividing 8 yields an all-zero shared secret which aws-lc-rs rejects.
-    let probe = PrivateKey::from_private_key(&X25519, &[0x42u8; X25519_KEY_LEN]).map_err(|_| {
-        DagError::Crypto("internal X25519 probe key construction failed".to_owned())
-    })?;
+    static X25519_PROBE_KEY: OnceLock<Option<PrivateKey>> = OnceLock::new();
+    let probe = X25519_PROBE_KEY
+        .get_or_init(|| PrivateKey::from_private_key(&X25519, &[0x42u8; X25519_KEY_LEN]).ok())
+        .as_ref()
+        .ok_or_else(|| {
+            DagError::Crypto("internal X25519 probe key construction failed".to_owned())
+        })?;
     agreement::agree(
-        &probe,
+        probe,
         UnparsedPublicKey::new(&X25519, pk.as_bytes()),
         DagError::InvalidKey("small-order X25519 public key rejected by ECDH probe".to_owned()),
         |shared| {

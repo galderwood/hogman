@@ -555,3 +555,833 @@ async fn g5_fetch_pen_sync_network_invokes_owner_fallback_only_on_http_403() {
 
     fx.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------
+// PERF-002: Fail-closed incremental `since_seq` Layer-0 sync & skip no-op fsync
+// ---------------------------------------------------------------------------
+
+mod perf002_tests {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::{Arc, Mutex};
+
+    use axum::Router;
+    use axum::extract::{Path as AxumPath, Query, State};
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+    use axum::routing::get;
+    use serde::Deserialize;
+    use tokio::net::TcpListener;
+    use url::Url;
+
+    use hogman_dag::{
+        AddDeviceOp, AuthorityState, CanonicalCbor, CheckpointBlob, DirectorySnapshot,
+        Ed25519SecretKey, EmitCheckpointOp, EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk,
+        GroupId, HybridKemKeyPair, LogOp, MemberProfile, PROTOCOL_VERSION, RotateOwnerOp,
+        SetDeviceHostOp, SigAlg, SignedDirectorySnapshot, SignedLogEntry, UnsignedLogEntry,
+        WrapAlg, compute_key_commit, compute_owner_ek_hash, derive_pen_transport_key,
+        encrypt_directory, sign_acme_owner_rotate, sign_device_pop,
+        sign_epoch_freshness_attestation, sign_genesis_freshness_attestation, wrap_gmk,
+    };
+
+    use super::unique_tmp_dir;
+    use crate::ops::sync::{
+        FetchedPenSync, apply_pen_sync_result, fetch_pen_sync_network_with_owner_fallback,
+        prepare_pen_sync, sync_authority_state_from_registry, sync_pen_once,
+    };
+    use crate::ops::{
+        load_or_init_master_seed, store_device_hybrid_kem, store_owner_kem_keypair,
+        store_owner_secret_key, store_pen_gmk, unix_now_secs,
+    };
+    use crate::registry_client::RegistryClient;
+    use crate::state::{ClientStore, InMemoryKeychain, PenClientRecord};
+
+    #[derive(Debug, Deserialize)]
+    struct EntriesQuery {
+        since_seq: Option<u64>,
+    }
+
+    #[derive(Clone)]
+    struct ScriptedEntriesState {
+        inner: Arc<Mutex<ScriptedEntriesInner>>,
+    }
+
+    struct ScriptedEntriesInner {
+        group_id: GroupId,
+        /// Active entries returned for `since_seq` filtering.
+        active_entries: BTreeMap<u64, SignedLogEntry>,
+        /// Checkpoint blobs keyed by lowercase 64-hex `blob_hash`.
+        checkpoints: BTreeMap<String, Vec<u8>>,
+        /// Optional signed directory CBOR.
+        directory_cbor: Option<Vec<u8>>,
+        /// Reported metadata (defaults to matching latest state).
+        head_seq: u64,
+        head_hash: EntryHash,
+        owner_epoch: u64,
+        recovery_epoch: u64,
+        gmk_epoch: u64,
+        frozen: bool,
+        /// Optional one-shot override applied to the next `GET /entries` with `since_seq > 0`.
+        incremental_override: Option<serde_json::Value>,
+        /// Every `since_seq` query value received by `GET /v2/pens/{gid}/entries`.
+        recorded_since_seqs: Vec<u64>,
+    }
+
+    impl ScriptedEntriesState {
+        fn new(group_id: GroupId, genesis: SignedLogEntry, state: &AuthorityState) -> Self {
+            let mut active_entries = BTreeMap::new();
+            active_entries.insert(1, genesis);
+            Self {
+                inner: Arc::new(Mutex::new(ScriptedEntriesInner {
+                    group_id,
+                    active_entries,
+                    checkpoints: BTreeMap::new(),
+                    directory_cbor: None,
+                    head_seq: state.head_seq(),
+                    head_hash: state.head_hash(),
+                    owner_epoch: state.owner_epoch(),
+                    recovery_epoch: state.recovery_epoch(),
+                    gmk_epoch: state.gmk_epoch(),
+                    frozen: state.is_frozen(),
+                    incremental_override: None,
+                    recorded_since_seqs: Vec::new(),
+                })),
+            }
+        }
+
+        fn push_entry(
+            &self,
+            entry: SignedLogEntry,
+            checkpoint_blob: Option<CheckpointBlob>,
+            state: &AuthorityState,
+        ) {
+            let mut g = self.inner.lock().unwrap();
+            let seq = entry.body.seq;
+            if let Some(blob) = checkpoint_blob {
+                let hash_hex = blob.blob_hash().unwrap().to_hex();
+                let cbor = blob.to_canonical_cbor().unwrap();
+                g.checkpoints.insert(hash_hex, cbor);
+                // Compact non-spine entries < seq just like `hogman-registry`.
+                g.active_entries
+                    .retain(|&k, e| k >= seq || e.body.op.is_spine_op());
+            }
+            g.active_entries.insert(seq, entry);
+            g.head_seq = state.head_seq();
+            g.head_hash = state.head_hash();
+            g.owner_epoch = state.owner_epoch();
+            g.recovery_epoch = state.recovery_epoch();
+            g.gmk_epoch = state.gmk_epoch();
+            g.frozen = state.is_frozen();
+        }
+
+        fn set_directory_cbor(&self, cbor: Vec<u8>) {
+            self.inner.lock().unwrap().directory_cbor = Some(cbor);
+        }
+
+        fn set_incremental_override(&self, json: serde_json::Value) {
+            self.inner.lock().unwrap().incremental_override = Some(json);
+        }
+
+        fn take_recorded_since_seqs(&self) -> Vec<u64> {
+            std::mem::take(&mut self.inner.lock().unwrap().recorded_since_seqs)
+        }
+    }
+
+    async fn handle_get_entries(
+        State(st): State<ScriptedEntriesState>,
+        Query(q): Query<EntriesQuery>,
+    ) -> impl IntoResponse {
+        let since_seq = q.since_seq.unwrap_or(0);
+        let mut g = st.inner.lock().unwrap();
+        g.recorded_since_seqs.push(since_seq);
+        if since_seq > 0
+            && let Some(override_json) = g.incremental_override.take()
+        {
+            return (StatusCode::OK, axum::Json(override_json));
+        }
+
+        let entries: Vec<serde_json::Value> = g
+            .active_entries
+            .range((since_seq.saturating_add(1))..)
+            .map(|(&seq, entry)| {
+                let cbor = entry.to_canonical_cbor().unwrap();
+                let entry_hash = entry.entry_hash().unwrap();
+                serde_json::json!({
+                    "seq": seq,
+                    "owner_epoch": entry.body.owner_epoch,
+                    "entry_hash": entry_hash.to_hex(),
+                    "is_spine": entry.body.op.is_spine_op(),
+                    "entry_cbor_hex": hex::encode(cbor),
+                })
+            })
+            .collect();
+        let next_since_seq = g
+            .active_entries
+            .range((since_seq.saturating_add(1))..)
+            .next_back()
+            .map_or(since_seq, |(&seq, _)| seq);
+        let body = serde_json::json!({
+            "group_id": g.group_id.to_hex(),
+            "head_seq": g.head_seq,
+            "head_hash": g.head_hash.to_hex(),
+            "owner_epoch": g.owner_epoch,
+            "recovery_epoch": g.recovery_epoch,
+            "gmk_epoch": g.gmk_epoch,
+            "frozen": g.frozen,
+            "delete_at_unix": null,
+            "plan_tier": "free",
+            "pinned_relay_url": "https://relay.example.net",
+            "allowed_relay_urls": ["https://relay.example.net"],
+            "entries": entries,
+            "has_more": false,
+            "next_since_seq": next_since_seq,
+        });
+        (StatusCode::OK, axum::Json(body))
+    }
+
+    async fn handle_get_checkpoint(
+        State(st): State<ScriptedEntriesState>,
+        AxumPath((_gid, blob_hash)): AxumPath<(String, String)>,
+    ) -> impl IntoResponse {
+        let g = st.inner.lock().unwrap();
+        match g.checkpoints.get(&blob_hash) {
+            Some(cbor) => (StatusCode::OK, cbor.clone()).into_response(),
+            None => StatusCode::NOT_FOUND.into_response(),
+        }
+    }
+
+    async fn handle_get_wrap() -> impl IntoResponse {
+        // Returning 404 lets sync fall back to the verified inline wrap in Genesis/AddDevice.
+        StatusCode::NOT_FOUND
+    }
+
+    async fn handle_get_directory(State(st): State<ScriptedEntriesState>) -> impl IntoResponse {
+        let g = st.inner.lock().unwrap();
+        match &g.directory_cbor {
+            Some(cbor) => (StatusCode::OK, cbor.clone()).into_response(),
+            None => StatusCode::NOT_FOUND.into_response(),
+        }
+    }
+
+    async fn handle_get_host_shares() -> impl IntoResponse {
+        StatusCode::NOT_FOUND
+    }
+
+    struct ScriptedRegistryHarness {
+        root: std::path::PathBuf,
+        url: Url,
+        server_task: tokio::task::JoinHandle<()>,
+        server_state: ScriptedEntriesState,
+        store: ClientStore,
+        kc: InMemoryKeychain,
+        group_id: GroupId,
+        sk_owner: Ed25519SecretKey,
+        rec_bundle: GeneratedRecoveryBundle,
+        sk_dev: Ed25519SecretKey,
+        state: AuthorityState,
+        gmk: Gmk,
+        dir: DirectorySnapshot,
+    }
+
+    impl ScriptedRegistryHarness {
+        async fn setup() -> Self {
+            hogman_net::ensure_crypto_provider();
+            let root = unique_tmp_dir("hm-perf002");
+            let mut store = ClientStore::open(root.join("client")).unwrap();
+            let kc = InMemoryKeychain::new();
+
+            let sk_owner = Ed25519SecretKey::generate().unwrap();
+            let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+                &sk_owner.public_key(),
+                WrapAlg::X25519MlKem768,
+            )
+            .unwrap();
+            store_owner_secret_key(&kc, group_id, &sk_owner).unwrap();
+
+            let owner_kem = HybridKemKeyPair::generate().unwrap();
+            store_owner_kem_keypair(&kc, group_id, &owner_kem).unwrap();
+            let owner_ek = owner_kem.public_key().unwrap();
+            let owner_ek_hash = compute_owner_ek_hash(&owner_ek).unwrap();
+
+            let master_seed = load_or_init_master_seed(&kc).unwrap();
+            let sk_dev = derive_pen_transport_key(&master_seed, &group_id);
+            let dev_pk = sk_dev.public_key();
+            let dev_kem = HybridKemKeyPair::generate().unwrap();
+            store_device_hybrid_kem(&kc, group_id, &dev_kem).unwrap();
+            let dev_ek = dev_kem.public_key().unwrap();
+            let dev_pop = sign_device_pop(&sk_dev, &group_id, &dev_ek).unwrap();
+
+            let gmk = Gmk::generate().unwrap();
+            store_pen_gmk(&kc, group_id, &gmk).unwrap();
+            let key_commit = compute_key_commit(&group_id, 1, 1, &gmk);
+            let dev_wrap = wrap_gmk(&gmk, &dev_ek, &group_id, 1, 1, &dev_pk).unwrap();
+            let rec_wrap = wrap_gmk(
+                &gmk,
+                &rec_bundle.ek_recovery,
+                &group_id,
+                1,
+                1,
+                &rec_bundle.pk_recovery,
+            )
+            .unwrap();
+
+            let mut dir = DirectorySnapshot {
+                pen_name: "Perf002 Pen".to_owned(),
+                pen_slug: "perfpen".to_owned(),
+                owner_ek: Some(owner_ek),
+                ..Default::default()
+            };
+            dir.members.insert(
+                dev_pk,
+                MemberProfile {
+                    handle: "owner".to_owned(),
+                    device_name: "owner-box".to_owned(),
+                },
+            );
+            let enc_dir =
+                encrypt_directory(&gmk, &group_id, 1, 1, 1, &sk_owner.public_key(), &dir).unwrap();
+            let genesis = UnsignedLogEntry {
+                protocol_version: PROTOCOL_VERSION,
+                group_id,
+                seq: 1,
+                prev_hash: EntryHash::ZERO,
+                owner_epoch: 1,
+                recovery_epoch: 1,
+                author: sk_owner.public_key(),
+                co_signer: None,
+                sig_alg: SigAlg::Ed25519,
+                wrap_alg: Some(WrapAlg::X25519MlKem768),
+                op: LogOp::Genesis(Box::new(GenesisOp {
+                    pk_owner: sk_owner.public_key(),
+                    owner_key_alg: SigAlg::Ed25519,
+                    pk_recovery: rec_bundle.pk_recovery,
+                    recovery_key_alg: SigAlg::Ed25519,
+                    ek_recovery: rec_bundle.ek_recovery.clone(),
+                    enc_dk_recovery: rec_bundle.enc_dk_recovery.clone(),
+                    initial_device_pubkey: dev_pk,
+                    initial_device_key_alg: SigAlg::Ed25519,
+                    initial_device_ek: dev_ek,
+                    initial_device_pop: dev_pop,
+                    initial_device_is_host: false,
+                    initial_device_wrap: dev_wrap,
+                    recovery_wrap: rec_wrap,
+                    key_commit,
+                    directory: enc_dir,
+                    min_sig_alg: SigAlg::Ed25519,
+                    min_wrap_alg: WrapAlg::X25519MlKem768,
+                    freshness_attestation: sign_genesis_freshness_attestation(
+                        &rec_bundle.sk_recovery,
+                        group_id,
+                        unix_now_secs() - 60,
+                    )
+                    .unwrap(),
+                    owner_ek_hash: Some(owner_ek_hash),
+                })),
+            }
+            .sign(&sk_owner)
+            .unwrap();
+
+            let state = AuthorityState::from_genesis(genesis.clone()).unwrap();
+            let server_state = ScriptedEntriesState::new(group_id, genesis, &state);
+            let signed_dir =
+                SignedDirectorySnapshot::sign(&sk_owner, group_id, 1, 1, 1, &gmk, &dir).unwrap();
+            server_state.set_directory_cbor(signed_dir.to_canonical_cbor().unwrap());
+
+            let router = Router::new()
+                .route("/v2/pens/{group_id}/entries", get(handle_get_entries))
+                .route(
+                    "/v2/pens/{group_id}/checkpoints/{blob_hash}",
+                    get(handle_get_checkpoint),
+                )
+                .route(
+                    "/v2/pens/{group_id}/wraps/{owner_epoch}/{gmk_epoch}/{device_pk}",
+                    get(handle_get_wrap),
+                )
+                .route("/v2/pens/{group_id}/directory", get(handle_get_directory))
+                .route(
+                    "/v2/pens/{group_id}/hosts/shares",
+                    get(handle_get_host_shares),
+                )
+                .with_state(server_state.clone());
+
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let url = Url::parse(&format!("http://{addr}")).unwrap();
+            let server_task = tokio::spawn(async move {
+                let _ = axum::serve(listener, router).await;
+            });
+
+            let mut rec = PenClientRecord::new_active(
+                group_id,
+                state.genesis_hash(),
+                "perfpen".to_owned(),
+                "pens.example".to_owned(),
+                dev_pk,
+                sk_owner.public_key(),
+                rec_bundle.pk_recovery,
+                1,
+                1,
+                1,
+                1,
+                state.head_hash(),
+                url.clone(),
+                vec![Url::parse("https://relay.example.net").unwrap()],
+                Some(dir.clone()),
+            );
+            rec.directory_seq = 1;
+            store.upsert_pen(rec).unwrap();
+            store.save_pen_authority_log(&state).unwrap();
+
+            Self {
+                root,
+                url,
+                server_task,
+                server_state,
+                store,
+                kc,
+                group_id,
+                sk_owner,
+                rec_bundle,
+                sk_dev,
+                state,
+                gmk,
+                dir,
+            }
+        }
+
+        fn append_add_device(&mut self) -> Ed25519SecretKey {
+            let member_sk = Ed25519SecretKey::generate().unwrap();
+            let member_kem = HybridKemKeyPair::generate().unwrap();
+            let member_ek = member_kem.public_key().unwrap();
+            let member_pop = sign_device_pop(&member_sk, &self.group_id, &member_ek).unwrap();
+            let member_wrap = wrap_gmk(
+                &self.gmk,
+                &member_ek,
+                &self.group_id,
+                self.state.owner_epoch(),
+                self.state.gmk_epoch(),
+                &member_sk.public_key(),
+            )
+            .unwrap();
+            let entry = UnsignedLogEntry {
+                protocol_version: PROTOCOL_VERSION,
+                group_id: self.group_id,
+                seq: self.state.head_seq() + 1,
+                prev_hash: self.state.head_hash(),
+                owner_epoch: self.state.owner_epoch(),
+                recovery_epoch: self.state.recovery_epoch(),
+                author: self.sk_owner.public_key(),
+                co_signer: None,
+                sig_alg: SigAlg::Ed25519,
+                wrap_alg: Some(WrapAlg::X25519MlKem768),
+                op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                    device_pubkey: member_sk.public_key(),
+                    device_key_alg: SigAlg::Ed25519,
+                    device_ek: member_ek,
+                    device_pop: member_pop,
+                    is_host: false,
+                    device_wrap: member_wrap,
+                })),
+            }
+            .sign(&self.sk_owner)
+            .unwrap();
+            self.state.apply_entry(entry.clone(), None).unwrap();
+            self.server_state.push_entry(entry, None, &self.state);
+            member_sk
+        }
+
+        fn append_set_device_host(&mut self, target_pk: hogman_dag::Ed25519PublicKey, is_host: bool) {
+            let entry = UnsignedLogEntry {
+                protocol_version: PROTOCOL_VERSION,
+                group_id: self.group_id,
+                seq: self.state.head_seq() + 1,
+                prev_hash: self.state.head_hash(),
+                owner_epoch: self.state.owner_epoch(),
+                recovery_epoch: self.state.recovery_epoch(),
+                author: self.sk_owner.public_key(),
+                co_signer: None,
+                sig_alg: SigAlg::Ed25519,
+                wrap_alg: None,
+                op: LogOp::SetDeviceHost(SetDeviceHostOp {
+                    device_pubkey: target_pk,
+                    is_host,
+                }),
+            }
+            .sign(&self.sk_owner)
+            .unwrap();
+            self.state.apply_entry(entry.clone(), None).unwrap();
+            self.server_state.push_entry(entry, None, &self.state);
+        }
+
+        fn append_emit_checkpoint(&mut self) {
+            let blob = self.state.build_checkpoint_blob().unwrap();
+            let blob_hash = blob.blob_hash().unwrap();
+            let entry = UnsignedLogEntry {
+                protocol_version: PROTOCOL_VERSION,
+                group_id: self.group_id,
+                seq: self.state.head_seq() + 1,
+                prev_hash: self.state.head_hash(),
+                owner_epoch: self.state.owner_epoch(),
+                recovery_epoch: self.state.recovery_epoch(),
+                author: self.sk_owner.public_key(),
+                co_signer: None,
+                sig_alg: SigAlg::Ed25519,
+                wrap_alg: None,
+                op: LogOp::EmitCheckpoint(EmitCheckpointOp {
+                    checkpoint_blob_hash: blob_hash,
+                }),
+            }
+            .sign(&self.sk_owner)
+            .unwrap();
+            self.state
+                .apply_entry(entry.clone(), Some(blob.clone()))
+                .unwrap();
+            self.server_state.push_entry(entry, Some(blob), &self.state);
+        }
+
+        fn shutdown(self) {
+            self.server_task.abort();
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[cfg(unix)]
+    fn file_ino_and_mtime(path: &std::path::Path) -> (u64, i64, i64) {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(path).expect("log file metadata");
+        (meta.ino(), meta.mtime(), meta.mtime_nsec())
+    }
+
+    #[tokio::test]
+    async fn perf002_empty_delta_fast_path_uses_since_seq_and_skips_log_rewrite() {
+        let mut h = ScriptedRegistryHarness::setup().await;
+        let log_path = h.store.authority_log_path(&h.group_id);
+        #[cfg(unix)]
+        let stamp_before = file_ino_and_mtime(&log_path);
+
+        // 1. sync_authority_state_from_registry takes empty-delta fast path with 0 log rewrites.
+        let client = RegistryClient::new(h.url.clone(), true).unwrap();
+        let (st, meta) =
+            sync_authority_state_from_registry(&mut h.store, &client, &h.sk_dev, &h.group_id)
+                .await
+                .expect("empty-delta sync_authority_state_from_registry");
+        assert_eq!(st.head_seq(), 1);
+        assert_eq!(meta.head_seq, 1);
+        assert_eq!(
+            h.server_state.take_recorded_since_seqs(),
+            vec![1],
+            "registry must receive since_seq == head_seq (no since_seq=0 fallback)"
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            file_ino_and_mtime(&log_path),
+            stamp_before,
+            "logs/<gid>.json inode and mtime must remain untouched on empty-delta sync"
+        );
+
+        // 2. Full 3-stage sync pipeline (prepare -> fetch -> apply) also sends since_seq == 1
+        //    and skips logs/<gid>.json rewrite & fsync.
+        let prepared =
+            prepare_pen_sync(&h.store, &h.kc, &h.group_id.to_hex(), None, true).unwrap();
+        assert!(prepared.local_authority_state.is_some());
+        let fetched = fetch_pen_sync_network_with_owner_fallback(&prepared, || None)
+            .await
+            .unwrap();
+        match &fetched {
+            FetchedPenSync::Active(active) => {
+                assert!(
+                    !active.authority_log_changed,
+                    "empty-delta active sync must set authority_log_changed == false"
+                );
+            }
+            other => panic!("expected Active sync, got {other:?}"),
+        }
+        let (outcome, _) =
+            apply_pen_sync_result(&mut h.store, &h.kc, &prepared, fetched, false, false).unwrap();
+        assert_eq!(outcome.head_seq, 1);
+        assert_eq!(h.server_state.take_recorded_since_seqs(), vec![1]);
+        #[cfg(unix)]
+        assert_eq!(
+            file_ino_and_mtime(&log_path),
+            stamp_before,
+            "apply_pen_sync_result must skip logs/<gid>.json rewrite when authority_log_changed == false"
+        );
+
+        h.shutdown();
+    }
+
+    #[tokio::test]
+    async fn perf002_contiguous_incremental_append_applies_delta_cleanly() {
+        let mut h = ScriptedRegistryHarness::setup().await;
+        let log_path = h.store.authority_log_path(&h.group_id);
+        #[cfg(unix)]
+        let stamp_before = file_ino_and_mtime(&log_path);
+
+        let dev2 = h.append_add_device();
+        h.append_set_device_host(dev2.public_key(), true);
+        assert_eq!(h.state.head_seq(), 3);
+
+        let client = RegistryClient::new(h.url.clone(), true).unwrap();
+        let (synced, meta) =
+            sync_authority_state_from_registry(&mut h.store, &client, &h.sk_dev, &h.group_id)
+                .await
+                .expect("incremental append 1 -> 3");
+        assert_eq!(synced.head_seq(), 3);
+        assert_eq!(meta.head_seq, 3);
+        assert!(synced.is_host_active(&dev2.public_key()));
+        assert_eq!(
+            h.server_state.take_recorded_since_seqs(),
+            vec![1],
+            "contiguous incremental append must fetch strictly since_seq == 1"
+        );
+        #[cfg(unix)]
+        assert_ne!(
+            file_ino_and_mtime(&log_path),
+            stamp_before,
+            "logs/<gid>.json must be atomically rewritten when entries advance"
+        );
+
+        // Advance one more entry and verify sync_pen_once also uses incremental since_seq == 3.
+        h.append_set_device_host(dev2.public_key(), false);
+        let outcome = sync_pen_once(&mut h.store, &h.kc, &h.group_id.to_hex(), None, false, true)
+            .await
+            .expect("sync_pen_once 3 -> 4");
+        assert_eq!(outcome.head_seq, 4);
+        assert_eq!(h.server_state.take_recorded_since_seqs(), vec![3]);
+        let reloaded = h
+            .store
+            .load_pen_authority_log_readonly(&h.group_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(reloaded.head_seq(), 4);
+        assert!(!reloaded.is_host_active(&dev2.public_key()));
+
+        h.shutdown();
+    }
+
+    #[tokio::test]
+    async fn perf002_meta_head_hash_mismatch_on_empty_delta_falls_back_to_since_seq_zero() {
+        let mut h = ScriptedRegistryHarness::setup().await;
+        h.append_add_device();
+        assert_eq!(h.state.head_seq(), 2);
+
+        // Inject a deceptive empty delta with mismatched meta.head_hash on since_seq == 1.
+        h.server_state.set_incremental_override(serde_json::json!({
+            "group_id": h.group_id.to_hex(),
+            "head_seq": 1,
+            "head_hash": EntryHash([0xee; 32]).to_hex(),
+            "owner_epoch": 1,
+            "recovery_epoch": 1,
+            "gmk_epoch": 1,
+            "frozen": false,
+            "delete_at_unix": null,
+            "plan_tier": "free",
+            "pinned_relay_url": "https://relay.example.net",
+            "allowed_relay_urls": ["https://relay.example.net"],
+            "entries": [],
+            "has_more": false,
+            "next_since_seq": 1,
+        }));
+
+        let client = RegistryClient::new(h.url.clone(), true).unwrap();
+        let (synced, _meta) =
+            sync_authority_state_from_registry(&mut h.store, &client, &h.sk_dev, &h.group_id)
+                .await
+                .expect("fallback to since_seq=0 succeeds on valid full log");
+        assert_eq!(synced.head_seq(), 2);
+        assert_eq!(
+            h.server_state.take_recorded_since_seqs(),
+            vec![1, 0],
+            "mismatched empty-delta meta.head_hash MUST fall back to since_seq=0"
+        );
+
+        h.shutdown();
+    }
+
+    #[tokio::test]
+    async fn perf002_rollback_meta_head_seq_below_local_falls_back_to_since_seq_zero() {
+        let mut h = ScriptedRegistryHarness::setup().await;
+        h.append_add_device();
+        let client = RegistryClient::new(h.url.clone(), true).unwrap();
+        sync_authority_state_from_registry(&mut h.store, &client, &h.sk_dev, &h.group_id)
+            .await
+            .expect("advance local client to head_seq = 2");
+        assert_eq!(h.server_state.take_recorded_since_seqs(), vec![1]);
+
+        // Inject a rollback lie: empty delta reporting meta.head_seq == 1 (< local head_seq == 2).
+        let genesis_hash = h.state.genesis_hash();
+        h.server_state.set_incremental_override(serde_json::json!({
+            "group_id": h.group_id.to_hex(),
+            "head_seq": 1,
+            "head_hash": genesis_hash.to_hex(),
+            "owner_epoch": 1,
+            "recovery_epoch": 1,
+            "gmk_epoch": 1,
+            "frozen": false,
+            "delete_at_unix": null,
+            "plan_tier": "free",
+            "pinned_relay_url": "https://relay.example.net",
+            "allowed_relay_urls": ["https://relay.example.net"],
+            "entries": [],
+            "has_more": false,
+            "next_since_seq": 1,
+        }));
+
+        // Also truncate server active_entries to seq 1 so full fallback sees an actual rollback
+        // and MUST fail closed!
+        {
+            let mut g = h.server_state.inner.lock().unwrap();
+            g.active_entries.retain(|&seq, _| seq == 1);
+            g.head_seq = 1;
+            g.head_hash = genesis_hash;
+        }
+
+        let err = sync_authority_state_from_registry(&mut h.store, &client, &h.sk_dev, &h.group_id)
+            .await
+            .expect_err("rolled-back registry MUST fail closed after since_seq=0 fallback");
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("rollback"),
+            "expected rollback error, got: {err:#}"
+        );
+        assert_eq!(
+            h.server_state.take_recorded_since_seqs(),
+            vec![2, 0],
+            "meta.head_seq < local_head MUST fall back to since_seq=0 and fail closed"
+        );
+
+        h.shutdown();
+    }
+
+    #[tokio::test]
+    async fn perf002_post_compaction_sequence_gap_falls_back_to_since_seq_zero() {
+        let mut h = ScriptedRegistryHarness::setup().await;
+        // Client stays at head_seq = 1 while registry appends:
+        //   seq 2: AddDevice
+        //   seq 3: EmitCheckpoint (compacts seq 2 out of active_entries!)
+        //   seq 4: SetDeviceHost
+        let dev2 = h.append_add_device();
+        h.append_emit_checkpoint();
+        h.append_set_device_host(dev2.public_key(), true);
+        assert_eq!(h.state.head_seq(), 4);
+
+        // With seq 2 compacted away, `since_seq = 1` returns `[seq 3, seq 4]` (`entries[0].seq == 3 > 2`).
+        let client = RegistryClient::new(h.url.clone(), true).unwrap();
+        let (synced, meta) =
+            sync_authority_state_from_registry(&mut h.store, &client, &h.sk_dev, &h.group_id)
+                .await
+                .expect("post-compaction gap must fall back cleanly to since_seq=0");
+        assert_eq!(synced.head_seq(), 4);
+        assert_eq!(meta.head_seq, 4);
+        assert!(synced.is_host_active(&dev2.public_key()));
+        assert_eq!(
+            h.server_state.take_recorded_since_seqs(),
+            vec![1, 0],
+            "sequence gap entries[0].seq > local_head + 1 MUST fall back to since_seq=0"
+        );
+
+        // Subsequent sync at seq 4 takes the fast empty-delta path cleanly.
+        let (synced2, _) =
+            sync_authority_state_from_registry(&mut h.store, &client, &h.sk_dev, &h.group_id)
+                .await
+                .expect("post-compaction steady-state incremental sync");
+        assert_eq!(synced2.head_seq(), 4);
+        assert_eq!(h.server_state.take_recorded_since_seqs(), vec![4]);
+
+        h.shutdown();
+    }
+
+    #[tokio::test]
+    async fn perf002_rotate_owner_incremental_advance_applies_cleanly() {
+        let mut h = ScriptedRegistryHarness::setup().await;
+
+        let new_owner_sk = Ed25519SecretKey::generate().unwrap();
+        let new_gmk = Gmk::generate().unwrap();
+        let new_commit = compute_key_commit(&h.group_id, 2, 2, &new_gmk);
+        let new_rec_wrap = wrap_gmk(
+            &new_gmk,
+            &h.rec_bundle.ek_recovery,
+            &h.group_id,
+            2,
+            2,
+            &h.rec_bundle.pk_recovery,
+        )
+        .unwrap();
+        let new_enc_dir = encrypt_directory(
+            &new_gmk,
+            &h.group_id,
+            2,
+            2,
+            2,
+            &new_owner_sk.public_key(),
+            &h.dir,
+        )
+        .unwrap();
+        let ns1_rotate_sig = sign_acme_owner_rotate(
+            &h.rec_bundle.sk_recovery,
+            &h.group_id,
+            2,
+            &new_owner_sk.public_key(),
+        );
+        let freshness_attestation = sign_epoch_freshness_attestation(
+            &h.rec_bundle.sk_recovery,
+            h.group_id,
+            2,
+            1,
+            h.state.head_seq(),
+            *h.state.head_hash().as_bytes(),
+            unix_now_secs() - 30,
+        )
+        .unwrap();
+        let rotate_entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: h.group_id,
+            seq: 2,
+            prev_hash: h.state.head_hash(),
+            owner_epoch: 2,
+            recovery_epoch: 1,
+            author: h.rec_bundle.pk_recovery,
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::RotateOwner(Box::new(RotateOwnerOp {
+                new_owner_epoch: 2,
+                pk_owner_new: new_owner_sk.public_key(),
+                pk_owner_new_alg: SigAlg::Ed25519,
+                gmk_epoch: 2,
+                key_commit: new_commit,
+                recovery_wrap: new_rec_wrap,
+                directory: new_enc_dir,
+                revoked_device_pubkeys: BTreeSet::new(),
+                ns1_rotate_sig,
+                freshness_attestation,
+                owner_ek_hash: None,
+            })),
+        }
+        .sign(&h.rec_bundle.sk_recovery)
+        .unwrap();
+        h.state.apply_entry(rotate_entry.clone(), None).unwrap();
+        h.server_state.push_entry(rotate_entry, None, &h.state);
+
+        let client = RegistryClient::new(h.url.clone(), true).unwrap();
+        let (synced, meta) =
+            sync_authority_state_from_registry(&mut h.store, &client, &h.sk_dev, &h.group_id)
+                .await
+                .expect("incremental RotateOwner advance must succeed");
+        assert_eq!(synced.head_seq(), 2);
+        assert_eq!(synced.owner_epoch(), 2);
+        assert_eq!(synced.gmk_epoch(), 2);
+        assert_eq!(synced.pk_owner(), new_owner_sk.public_key());
+        assert_eq!(meta.owner_epoch, 2);
+        assert_eq!(
+            h.server_state.take_recorded_since_seqs(),
+            vec![1],
+            "forward-only RotateOwner must apply cleanly via incremental since_seq=1"
+        );
+
+        let updated_rec = h.store.get_pen(&h.group_id).unwrap();
+        assert_eq!(updated_rec.owner_epoch, 2);
+        assert_eq!(updated_rec.min_owner_epoch, 2);
+        assert_eq!(updated_rec.pk_owner, new_owner_sk.public_key());
+
+        h.shutdown();
+    }
+}

@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use super::{AuthorityState, EntryVerifier, StrictV2Verifier};
 use crate::acme_proof::verify_embedded_freshness_attestation;
-use crate::crypto::{EntryHash, verify_device_pop};
+use crate::crypto::{EntryHash, verify_device_pop_with_validated_ek};
 use crate::log::{DeviceRecord, LogOp, SignedLogEntry, genesis_prefix_chain_hash};
 use crate::recovery::RECOVERY_DK_CIPHERTEXT_LEN;
 use crate::{DagError, PROTOCOL_VERSION, Result};
@@ -133,7 +133,7 @@ impl AuthorityState {
             ));
         }
 
-        verify_device_pop(
+        verify_device_pop_with_validated_ek(
             &g.initial_device_pubkey,
             &genesis.body.group_id,
             &g.initial_device_ek,

@@ -8,7 +8,7 @@ use crate::acme_proof::{
     KeyRotationProof, verify_acme_recovery_rotate, verify_acme_root_grant,
     verify_embedded_freshness_attestation,
 };
-use crate::crypto::{EntryHash, SigAlg, WrapAlg, verify_device_pop};
+use crate::crypto::{EntryHash, SigAlg, WrapAlg, verify_device_pop_with_validated_ek};
 use crate::log::{
     CertGrant, CheckpointBlob, DeviceRecord, LogOp, MAX_ADDITIONAL_REVOKE_DEVICES, SignedLogEntry,
     next_prefix_chain_hash,
@@ -194,7 +194,7 @@ impl AuthorityState {
         op.device_ek.validate()?;
         op.device_wrap.eph_x25519_pk.validate()?;
         self.ensure_unique_device_ek(&op.device_ek, None)?;
-        verify_device_pop(
+        verify_device_pop_with_validated_ek(
             &op.device_pubkey,
             &self.group_id,
             &op.device_ek,
@@ -326,7 +326,7 @@ impl AuthorityState {
         op.recovery_wrap.eph_x25519_pk.validate()?;
         op.directory.validate()?;
         self.ensure_unique_device_ek(&op.new_device_ek, None)?;
-        verify_device_pop(
+        verify_device_pop_with_validated_ek(
             &op.new_device_pubkey,
             &self.group_id,
             &op.new_device_ek,

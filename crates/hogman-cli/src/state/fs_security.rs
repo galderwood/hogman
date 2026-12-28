@@ -13,41 +13,53 @@ use crate::{CliError, Result};
 #[cfg(unix)]
 pub(crate) use hogman_hostd::sidecar::{unix_o_directory, unix_o_nofollow, unix_o_nonblock};
 
-/// Strictly read-only hardened private-file reader (`O_NOFOLLOW | O_NONBLOCK`, regular file,
-/// owner UID + `0600`/`0400` on Unix, non-reparse-point on Windows, bounded to `max_bytes`).
-/// Returns `Ok(None)` when the file does not exist and fails closed on symlinks, FIFOs,
-/// oversized files, or unsafe ownership/permissions without mutating disk state.
-pub(crate) fn read_private_file_bounded_readonly(
-    path: &Path,
-    max_bytes: usize,
-) -> Result<Option<Zeroizing<Vec<u8>>>> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        match std::fs::symlink_metadata(path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink()
-                    || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-                {
-                    return Err(CliError::Config(format!(
-                        "refusing symlink or reparse point '{}'",
-                        path.display()
-                    )));
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(CliError::Io(err)),
+/// TOCTOU-free file metadata stamp captured via `fstat` (`File::metadata`) on the exact
+/// `O_NOFOLLOW | O_NONBLOCK` descriptor read by [`read_private_file_bounded_readonly_with_stamp`].
+#[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrivateFileStamp {
+    pub dev: u64,
+    pub ino: u64,
+    pub len: u64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: i64,
+    pub ctime_sec: i64,
+    pub ctime_nsec: i64,
+    pub uid: u32,
+    pub mode: u32,
+}
+
+#[cfg(unix)]
+impl PrivateFileStamp {
+    pub(crate) fn from_unix_metadata(meta: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            ctime_sec: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+            uid: meta.uid(),
+            mode: meta.permissions().mode() & 0o7777,
         }
     }
+}
+
+/// Strictly read-only hardened private-file reader returning BOTH the file contents and the
+/// exact `fstat` [`PrivateFileStamp`] captured from the opened `O_NOFOLLOW | O_NONBLOCK`
+/// descriptor (Unix only).
+#[cfg(unix)]
+pub(crate) fn read_private_file_bounded_readonly_with_stamp(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Option<(Zeroizing<Vec<u8>>, PrivateFileStamp)>> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(unix_o_nofollow() | unix_o_nonblock());
-    }
+    opts.custom_flags(unix_o_nofollow() | unix_o_nonblock());
     let file = match opts.open(path) {
         Ok(f) => f,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -65,36 +77,21 @@ pub(crate) fn read_private_file_bounded_readonly(
             path.display()
         )));
     }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return Err(CliError::Config(format!(
-                "refusing reparse point private file '{}'",
-                path.display()
-            )));
-        }
+    let expected_uid = crate::peer_uid::current_uid().map_err(CliError::Config)?;
+    if meta.uid() != expected_uid {
+        return Err(CliError::Config(format!(
+            "refusing private file '{}' owned by UID {} (expected UID {expected_uid})",
+            path.display(),
+            meta.uid()
+        )));
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let expected_uid = crate::peer_uid::current_uid().map_err(CliError::Config)?;
-        if meta.uid() != expected_uid {
-            return Err(CliError::Config(format!(
-                "refusing private file '{}' owned by UID {} (expected UID {expected_uid})",
-                path.display(),
-                meta.uid()
-            )));
-        }
-        let mode = meta.permissions().mode() & 0o7777;
-        if (mode & 0o7177) != 0 {
-            return Err(CliError::Config(format!(
-                "refusing private file '{}' with unsafe mode {:04o} (require 0600 or 0400)",
-                path.display(),
-                mode
-            )));
-        }
+    let mode = meta.permissions().mode() & 0o7777;
+    if (mode & 0o7177) != 0 {
+        return Err(CliError::Config(format!(
+            "refusing private file '{}' with unsafe mode {:04o} (require 0600 or 0400)",
+            path.display(),
+            mode
+        )));
     }
     if meta.len() > max_bytes as u64 {
         return Err(CliError::Config(format!(
@@ -102,6 +99,7 @@ pub(crate) fn read_private_file_bounded_readonly(
             path.display()
         )));
     }
+    let stamp = PrivateFileStamp::from_unix_metadata(&meta);
     let mut buf = Zeroizing::new(Vec::new());
     file.take((max_bytes + 1) as u64).read_to_end(&mut buf)?;
     if buf.len() > max_bytes {
@@ -110,7 +108,90 @@ pub(crate) fn read_private_file_bounded_readonly(
             path.display()
         )));
     }
-    Ok(Some(buf))
+    Ok(Some((buf, stamp)))
+}
+
+/// Strictly read-only hardened private-file reader (`O_NOFOLLOW | O_NONBLOCK`, regular file,
+/// owner UID + `0600`/`0400` on Unix, non-reparse-point on Windows, bounded to `max_bytes`).
+/// Returns `Ok(None)` when the file does not exist and fails closed on symlinks, FIFOs,
+/// oversized files, or unsafe ownership/permissions without mutating disk state.
+pub(crate) fn read_private_file_bounded_readonly(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    #[cfg(unix)]
+    {
+        Ok(read_private_file_bounded_readonly_with_stamp(path, max_bytes)?.map(|(buf, _)| buf))
+    }
+
+    #[cfg(not(unix))]
+    {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            match std::fs::symlink_metadata(path) {
+                Ok(meta) => {
+                    if meta.file_type().is_symlink()
+                        || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                    {
+                        return Err(CliError::Config(format!(
+                            "refusing symlink or reparse point '{}'",
+                            path.display()
+                        )));
+                    }
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(CliError::Io(err)),
+            }
+        }
+
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        let file = match opts.open(path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(CliError::Config(format!(
+                    "refusing private file '{}' (O_NOFOLLOW open failed): {err}",
+                    path.display()
+                )));
+            }
+        };
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(CliError::Config(format!(
+                "refusing non-regular private file '{}'",
+                path.display()
+            )));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return Err(CliError::Config(format!(
+                    "refusing reparse point private file '{}'",
+                    path.display()
+                )));
+            }
+        }
+        if meta.len() > max_bytes as u64 {
+            return Err(CliError::Config(format!(
+                "private file '{}' exceeds maximum {max_bytes}-byte limit",
+                path.display()
+            )));
+        }
+        let mut buf = Zeroizing::new(Vec::new());
+        file.take((max_bytes + 1) as u64).read_to_end(&mut buf)?;
+        if buf.len() > max_bytes {
+            return Err(CliError::Config(format!(
+                "private file '{}' exceeds maximum {max_bytes}-byte limit",
+                path.display()
+            )));
+        }
+        Ok(Some(buf))
+    }
 }
 
 /// Opens and reads a regular file with `O_NOFOLLOW | O_NONBLOCK`, owner UID check on Unix,

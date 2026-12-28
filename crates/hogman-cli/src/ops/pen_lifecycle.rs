@@ -34,8 +34,7 @@ use super::sync::{
     apply_pen_sync_result, fetch_pen_sync_network_with_owner_fallback, prepare_pen_sync,
 };
 use super::sync_reconstruct::{
-    fetch_entry_checkpoint_pairs, map_canonical_cbor_upgrade_error,
-    reconstruct_verified_state_for_record,
+    fetch_and_apply_incremental_or_full, map_canonical_cbor_upgrade_error,
 };
 use super::{
     load_device_hybrid_kem_opt, load_owner_secret_key, load_owner_secret_key_opt, resolve_pen,
@@ -168,15 +167,14 @@ async fn fetch_state_readonly(
         rec.registry_url.clone(),
         allow_insecure_http,
     )?;
-    let (stored, meta) = client
-        .fetch_entries_paginated(signer_sk, &rec.group_id, 0)
-        .await
-        .map_err(|e| map_canonical_cbor_upgrade_error(e.into()))?;
-    let pairs = fetch_entry_checkpoint_pairs(&client, signer_sk, &rec.group_id, stored)
-        .await
-        .map_err(map_canonical_cbor_upgrade_error)?;
-    let state = reconstruct_verified_state_for_record(rec, pairs)
-        .map_err(map_canonical_cbor_upgrade_error)?;
+    let local_state = store
+        .load_pen_authority_log_readonly(&rec.group_id)
+        .ok()
+        .flatten();
+    let (state, meta, _changed) =
+        fetch_and_apply_incremental_or_full(&client, signer_sk, rec, local_state)
+            .await
+            .map_err(map_canonical_cbor_upgrade_error)?;
     let plan_tier = if meta.plan_tier.trim().is_empty() {
         None
     } else {
@@ -210,15 +208,14 @@ async fn load_latest_state_for_mutation(
         rec.registry_url.clone(),
         allow_insecure_http,
     )?;
-    let (stored, _meta) = client
-        .fetch_entries_paginated(signer_sk, &rec.group_id, 0)
-        .await
-        .map_err(|e| map_canonical_cbor_upgrade_error(e.into()))?;
-    let pairs = fetch_entry_checkpoint_pairs(&client, signer_sk, &rec.group_id, stored)
-        .await
-        .map_err(map_canonical_cbor_upgrade_error)?;
-    let state = reconstruct_verified_state_for_record(rec, pairs)
-        .map_err(map_canonical_cbor_upgrade_error)?;
+    let local_state = store
+        .load_pen_authority_log_readonly(&rec.group_id)
+        .ok()
+        .flatten();
+    let (state, _meta, _changed) =
+        fetch_and_apply_incremental_or_full(&client, signer_sk, rec, local_state)
+            .await
+            .map_err(map_canonical_cbor_upgrade_error)?;
     Ok((state, Some(client)))
 }
 
@@ -707,147 +704,115 @@ pub async fn execute_leave_pen(
                         allow_insecure_http,
                     ) {
                         Ok(client) => {
-                            match client
-                                .fetch_entries_paginated(&sk_transport, &rec.group_id, 0)
-                                .await
+                            let local_state = store
+                                .load_pen_authority_log_readonly(&rec.group_id)
+                                .ok()
+                                .flatten();
+                            match fetch_and_apply_incremental_or_full(
+                                &client,
+                                &sk_transport,
+                                &rec,
+                                local_state,
+                            )
+                            .await
                             {
-                                Ok((stored, _meta)) => {
-                                    match fetch_entry_checkpoint_pairs(
-                                        &client,
-                                        &sk_transport,
-                                        &rec.group_id,
-                                        stored,
-                                    )
-                                    .await
+                                Ok((state, _meta, _changed)) => {
+                                    // Re-check owner guard against freshly verified registry pk_owner.
+                                    ensure_not_pen_owner_for_leave(
+                                        store,
+                                        keychain,
+                                        &rec,
+                                        Some(state.pk_owner()),
+                                    )?;
+                                    if state.revoked_pubkeys().contains(&rec.device_pubkey)
+                                        || state.is_pending_delete()
+                                        || state.is_frozen()
                                     {
-                                        Ok(pairs) => {
-                                            match reconstruct_verified_state_for_record(&rec, pairs)
-                                            {
-                                                Ok(state) => {
-                                                    // Re-check owner guard against freshly verified registry pk_owner.
-                                                    ensure_not_pen_owner_for_leave(
-                                                        store,
-                                                        keychain,
-                                                        &rec,
-                                                        Some(state.pk_owner()),
-                                                    )?;
-                                                    if state
-                                                        .revoked_pubkeys()
-                                                        .contains(&rec.device_pubkey)
-                                                        || state.is_pending_delete()
-                                                        || state.is_frozen()
-                                                    {
-                                                        already_revoked_or_pending_delete = true;
-                                                    } else if state
-                                                        .active_devices()
-                                                        .contains_key(&rec.device_pubkey)
-                                                    {
-                                                        let entry = UnsignedLogEntry {
-                                                            protocol_version: PROTOCOL_VERSION,
-                                                            group_id: rec.group_id,
-                                                            seq: state.head_seq() + 1,
-                                                            prev_hash: state.head_hash(),
-                                                            owner_epoch: state.owner_epoch(),
-                                                            recovery_epoch: state.recovery_epoch(),
-                                                            author: sk_transport.public_key(),
-                                                            co_signer: None,
-                                                            sig_alg: SigAlg::Ed25519,
-                                                            wrap_alg: None,
-                                                            op: LogOp::SelfRevokeDevice(
-                                                                SelfRevokeDeviceOp {
-                                                                    device_pubkey: rec
-                                                                        .device_pubkey,
-                                                                },
-                                                            ),
-                                                        }
-                                                        .sign(&sk_transport)?;
+                                        already_revoked_or_pending_delete = true;
+                                    } else if state
+                                        .active_devices()
+                                        .contains_key(&rec.device_pubkey)
+                                    {
+                                        let entry = UnsignedLogEntry {
+                                            protocol_version: PROTOCOL_VERSION,
+                                            group_id: rec.group_id,
+                                            seq: state.head_seq() + 1,
+                                            prev_hash: state.head_hash(),
+                                            owner_epoch: state.owner_epoch(),
+                                            recovery_epoch: state.recovery_epoch(),
+                                            author: sk_transport.public_key(),
+                                            co_signer: None,
+                                            sig_alg: SigAlg::Ed25519,
+                                            wrap_alg: None,
+                                            op: LogOp::SelfRevokeDevice(SelfRevokeDeviceOp {
+                                                device_pubkey: rec.device_pubkey,
+                                            }),
+                                        }
+                                        .sign(&sk_transport)?;
 
-                                                        if let Err(err) = store
-                                                            .persist_pending_op_if_pen_exists(
-                                                                &entry,
-                                                            )
-                                                        {
-                                                            warn!(
-                                                                pen = %rec.pen_slug,
-                                                                seq = entry.body.seq,
-                                                                %err,
-                                                                "failed recording pending SelfRevokeDevice op in journal"
-                                                            );
-                                                        }
-                                                        match client
-                                                            .append_entry(
-                                                                &sk_transport,
-                                                                &rec.group_id,
-                                                                &entry,
-                                                                None,
-                                                                &[],
-                                                            )
-                                                            .await
-                                                        {
-                                                            Ok(_) => {
-                                                                let _ = store.clear_pending_op(
-                                                                    &rec.group_id,
-                                                                    entry.body.seq,
-                                                                );
-                                                                revoked_on_registry = true;
-                                                                self_revoke_seq =
-                                                                    Some(entry.body.seq);
-                                                            }
-                                                            Err(err) => {
-                                                                let _ = store.clear_pending_op(
-                                                                    &rec.group_id,
-                                                                    entry.body.seq,
-                                                                );
-                                                                if err.http_status() == Some(403) {
-                                                                    if local_log_confirms_revoked_or_halted(store, &rec) {
-                                                                        already_revoked_or_pending_delete =
-                                                                            true;
-                                                                    } else {
-                                                                        warn!(
-                                                                            pen = %rec.pen_slug,
-                                                                            %err,
-                                                                            "SelfRevokeDevice returned unverified HTTP 403; proceeding with local wipe"
-                                                                        );
-                                                                        offline_kick_hint = Some(format!(
-                                                                            "registry returned HTTP 403 (unverified); {kick_hint}"
-                                                                        ));
-                                                                    }
-                                                                } else {
-                                                                    warn!(
-                                                                        pen = %rec.pen_slug,
-                                                                        %err,
-                                                                        "SelfRevokeDevice submission failed; proceeding with local wipe"
-                                                                    );
-                                                                    offline_kick_hint =
-                                                                        Some(kick_hint);
-                                                                }
-                                                            }
-                                                        }
-                                                    } else {
+                                        if let Err(err) =
+                                            store.persist_pending_op_if_pen_exists(&entry)
+                                        {
+                                            warn!(
+                                                pen = %rec.pen_slug,
+                                                seq = entry.body.seq,
+                                                %err,
+                                                "failed recording pending SelfRevokeDevice op in journal"
+                                            );
+                                        }
+                                        match client
+                                            .append_entry(
+                                                &sk_transport,
+                                                &rec.group_id,
+                                                &entry,
+                                                None,
+                                                &[],
+                                            )
+                                            .await
+                                        {
+                                            Ok(_) => {
+                                                let _ = store
+                                                    .clear_pending_op(&rec.group_id, entry.body.seq);
+                                                revoked_on_registry = true;
+                                                self_revoke_seq = Some(entry.body.seq);
+                                            }
+                                            Err(err) => {
+                                                let _ = store
+                                                    .clear_pending_op(&rec.group_id, entry.body.seq);
+                                                if err.http_status() == Some(403) {
+                                                    if local_log_confirms_revoked_or_halted(
+                                                        store, &rec,
+                                                    ) {
                                                         already_revoked_or_pending_delete = true;
+                                                    } else {
+                                                        warn!(
+                                                            pen = %rec.pen_slug,
+                                                            %err,
+                                                            "SelfRevokeDevice returned unverified HTTP 403; proceeding with local wipe"
+                                                        );
+                                                        offline_kick_hint = Some(format!(
+                                                            "registry returned HTTP 403 (unverified); {kick_hint}"
+                                                        ));
                                                     }
-                                                }
-                                                Err(err) => {
+                                                } else {
                                                     warn!(
                                                         pen = %rec.pen_slug,
                                                         %err,
-                                                        "failed verifying registry authority state during leave; proceeding with local wipe"
+                                                        "SelfRevokeDevice submission failed; proceeding with local wipe"
                                                     );
                                                     offline_kick_hint = Some(kick_hint);
                                                 }
                                             }
                                         }
-                                        Err(err) => {
-                                            warn!(
-                                                pen = %rec.pen_slug,
-                                                %err,
-                                                "failed fetching checkpoint blobs during leave; proceeding with local wipe"
-                                            );
-                                            offline_kick_hint = Some(kick_hint);
-                                        }
+                                    } else {
+                                        already_revoked_or_pending_delete = true;
                                     }
                                 }
-                                Err(err @ RegistryClientError::HttpStatus { status: 403, .. }) => {
+                                Err(err)
+                                    if err
+                                        .downcast_ref::<RegistryClientError>()
+                                        .is_some_and(|e| e.http_status() == Some(403)) =>
+                                {
                                     if local_log_confirms_revoked_or_halted(store, &rec) {
                                         already_revoked_or_pending_delete = true;
                                     } else {
@@ -865,7 +830,7 @@ pub async fn execute_leave_pen(
                                     warn!(
                                         pen = %rec.pen_slug,
                                         %err,
-                                        "registry unreachable during leave; proceeding with local wipe"
+                                        "registry unreachable or state verification failed during leave; proceeding with local wipe"
                                     );
                                     offline_kick_hint = Some(kick_hint);
                                 }

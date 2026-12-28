@@ -130,6 +130,18 @@ pub fn sign_device_pop(
     })
 }
 
+/// Verifies a [`DeviceKeyPop`] with strict Ed25519 verification assuming `ek` was already
+/// validated by the caller via [`HybridKemPublicKey::validate`].
+pub(crate) fn verify_device_pop_with_validated_ek(
+    device_pubkey: &Ed25519PublicKey,
+    group_id: &GroupId,
+    ek: &HybridKemPublicKey,
+    pop: &DeviceKeyPop,
+) -> Result<()> {
+    let digest = device_pop_digest(group_id, device_pubkey, ek);
+    device_pubkey.verify_strict(&digest, &pop.signature)
+}
+
 /// Verifies a [`DeviceKeyPop`] with strict Ed25519 verification and validates `ek`.
 pub fn verify_device_pop(
     device_pubkey: &Ed25519PublicKey,
@@ -138,6 +150,5 @@ pub fn verify_device_pop(
     pop: &DeviceKeyPop,
 ) -> Result<()> {
     ek.validate()?;
-    let digest = device_pop_digest(group_id, device_pubkey, ek);
-    device_pubkey.verify_strict(&digest, &pop.signature)
+    verify_device_pop_with_validated_ek(device_pubkey, group_id, ek, pop)
 }

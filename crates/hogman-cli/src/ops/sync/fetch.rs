@@ -7,8 +7,8 @@ use url::Url;
 use hogman_dag::{CanonicalCbor, Ed25519SecretKey, SignedDirectorySnapshot};
 
 use crate::ops::sync_reconstruct::{
-    decrypt_latest_directory, fetch_and_unwrap_device_gmk, fetch_entry_checkpoint_pairs,
-    map_canonical_cbor_upgrade_error, reconstruct_verified_state_for_record,
+    decrypt_latest_directory, fetch_and_apply_incremental_or_full, fetch_and_unwrap_device_gmk,
+    map_canonical_cbor_upgrade_error,
 };
 use crate::ops::{load_pen_gmk, parse_and_validate_relays};
 use crate::registry_client::{RegistryClient, RegistryClientError};
@@ -47,32 +47,55 @@ where
         prepared.proxy_url.as_ref(),
     )?;
 
-    let fetch_res = client
-        .fetch_entries_paginated(&prepared.sk_transport, &rec.group_id, 0)
-        .await;
+    let fetch_res = fetch_and_apply_incremental_or_full(
+        &client,
+        &prepared.sk_transport,
+        rec,
+        prepared.local_authority_state.clone(),
+    )
+    .await;
 
     let mut fallback_owner_sk: Option<Ed25519SecretKey> = None;
-    let (stored_entries, meta) = match fetch_res {
+    let (state, meta, authority_log_changed) = match fetch_res {
         Ok(ok) => ok,
-        Err(err) if err.http_status() == Some(403) => {
-            if let Some(sk_owner) = load_owner_sk()
-                && let Ok(ok) = client
-                    .fetch_entries_paginated(&sk_owner, &rec.group_id, 0)
+        Err(err) => match err.downcast::<RegistryClientError>() {
+            Ok(reg_err) if reg_err.http_status() == Some(403) => {
+                if let Some(sk_owner) = load_owner_sk() {
+                    match fetch_and_apply_incremental_or_full(
+                        &client,
+                        &sk_owner,
+                        rec,
+                        prepared.local_authority_state.clone(),
+                    )
                     .await
-            {
-                fallback_owner_sk = Some(sk_owner);
-                ok
-            } else {
-                return Ok(FetchedPenSync::RegistryAccessDenied(err));
+                    {
+                        Ok(ok) => {
+                            fallback_owner_sk = Some(sk_owner);
+                            ok
+                        }
+                        Err(owner_err) => {
+                            if matches!(
+                                owner_err.downcast_ref::<RegistryClientError>(),
+                                Some(
+                                    RegistryClientError::HttpStatus { .. }
+                                        | RegistryClientError::Transport(_)
+                                        | RegistryClientError::Config(_)
+                                )
+                            ) {
+                                return Ok(FetchedPenSync::RegistryAccessDenied(reg_err));
+                            }
+                            return Err(owner_err);
+                        }
+                    }
+                } else {
+                    return Ok(FetchedPenSync::RegistryAccessDenied(reg_err));
+                }
             }
-        }
-        Err(err) => return Err(err.into()),
+            Ok(reg_err) => return Err(reg_err.into()),
+            Err(other) => return Err(other),
+        },
     };
     let auth_sk = fallback_owner_sk.as_ref().unwrap_or(&prepared.sk_transport);
-
-    let pairs =
-        fetch_entry_checkpoint_pairs(&client, auth_sk, &rec.group_id, stored_entries).await?;
-    let state = reconstruct_verified_state_for_record(rec, pairs)?;
 
     if state.revoked_pubkeys().contains(&rec.device_pubkey) {
         return Ok(FetchedPenSync::Revoked {
@@ -193,6 +216,7 @@ where
     Ok(FetchedPenSync::Active(Box::new(FetchedActivePenSync {
         state,
         meta,
+        authority_log_changed,
         gmk,
         wrapped_gmk_bytes,
         resolved_dir,

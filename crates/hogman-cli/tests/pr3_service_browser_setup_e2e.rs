@@ -65,6 +65,17 @@ fn stage_verified_hogman_copy(base: &Path) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
+    // Warm up the freshly copied binary once before timed assertions so macOS first-exec
+    // kernel code-signature page assessment does not consume the 5 s native-host reply budget (I-161).
+    let warm = std::process::Command::new(&dst)
+        .arg("--version")
+        .output()
+        .expect("warm up staged hogman binary with --version");
+    assert!(
+        warm.status.success(),
+        "staged hogman --version warm-up failed: {}",
+        String::from_utf8_lossy(&warm.stderr)
+    );
     dst
 }
 

@@ -27,7 +27,7 @@ use crate::native_host::NativeHostSnapshot;
 #[cfg(unix)]
 use crate::native_host::UnixDaemonSnapshotServer;
 use crate::ops::{self, SyncPenOutcome};
-use crate::state::{ClientStore, LocalFileKeychain, PenLifecycleStatus};
+use crate::state::{ClientStore, LocalFileKeychain, PenLifecycleStatus, ValidatedAuthorityCache};
 
 use super::DaemonConfig;
 #[cfg(unix)]
@@ -50,7 +50,8 @@ use super::reconcile::LockFreeSyncOutcome;
 use super::resolver::LivePenRouteTable;
 use super::revocation::evaluate_local_state_transition;
 use super::snapshots::{
-    AdminDashboardSnapshot, build_admin_dashboard_snapshot, build_native_host_snapshot,
+    AdminDashboardSnapshot, build_admin_dashboard_snapshot_with_cache,
+    build_native_host_snapshot_with_cache,
 };
 
 pub(super) struct RunningPen {
@@ -99,6 +100,7 @@ impl Drop for RunningPen {
 pub(crate) struct DaemonInner {
     pub(crate) config: DaemonConfig,
     pub(crate) store_lock: Arc<Mutex<()>>,
+    pub(super) authority_cache: Arc<ValidatedAuthorityCache>,
     pub(super) reconcile_lock: Mutex<()>,
     pub(super) hosting_lock: Mutex<()>,
     pub(super) reconcile_notify: Arc<Notify>,
@@ -267,11 +269,13 @@ impl DaemonRuntime {
     ) -> anyhow::Result<Self> {
         crate::dev_guard::ensure_not_prod_state_dir(&config.state_dir)?;
         hogman_net::ensure_crypto_provider();
+        let authority_cache = Arc::new(ValidatedAuthorityCache::new());
         let state_dir_for_prep = config.state_dir.clone();
         let (dial_guard, initial_snap, dev_api_cfg) = {
             let sock_path = config.socket_path.clone();
             let ipc_sock_path = config.ipc_socket_path.clone();
             let api_sock_path = config.api_socket_path.clone();
+            let cache_for_prep = Arc::clone(&authority_cache);
             tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
                 // B1 (S6/I-151): fail closed BEFORE migrating ACME storage or activating ANY pen
                 // endpoints if legacy hostd.json's pid_file names a live standalone hogman-hostd process.
@@ -349,7 +353,11 @@ impl DaemonRuntime {
                 }
 
                 let store = ClientStore::open(state_dir_for_prep)?;
-                let initial_snap = build_native_host_snapshot(&store, &HashMap::new());
+                let initial_snap = build_native_host_snapshot_with_cache(
+                    &store,
+                    &HashMap::new(),
+                    Some(&cache_for_prep),
+                );
                 Ok((dial_guard, initial_snap, dev_api_cfg))
             })
             .await
@@ -378,6 +386,7 @@ impl DaemonRuntime {
         let inner = Arc::new(DaemonInner {
             config,
             store_lock: Arc::new(Mutex::new(())),
+            authority_cache,
             reconcile_lock: Mutex::new(()),
             hosting_lock: Mutex::new(()),
             reconcile_notify: Arc::new(Notify::new()),
@@ -428,7 +437,9 @@ impl DaemonRuntime {
             .await
             .map_err(|err| anyhow::anyhow!("initial pen listing task panicked: {err}"))??
         };
+        const MAX_CONCURRENT_STARTUP_SYNCS: usize = 8;
         let now_unix = ops::unix_now_secs();
+        let mut to_sync: Vec<(GroupId, bool)> = Vec::with_capacity(initial_pens.len());
         for (group_id, is_pending, expires_at_opt) in initial_pens {
             if is_pending
                 && let Some(exp) = expires_at_opt
@@ -437,45 +448,62 @@ impl DaemonRuntime {
                 inner.cleanup_expired_pending_pen(&group_id).await;
                 continue;
             }
-            match inner.sync_pen_lock_free(group_id, is_pending).await {
-                Ok(LockFreeSyncOutcome::PenRemovedLocally) => {
-                    debug!(
-                        group_id = %group_id.to_hex(),
-                        "daemon initial sync: pen removed locally"
-                    );
+            to_sync.push((group_id, is_pending));
+        }
+        let mut startup_syncs = tokio::task::JoinSet::new();
+        for (group_id, is_pending) in to_sync {
+            while startup_syncs.len() >= MAX_CONCURRENT_STARTUP_SYNCS {
+                if let Some(Err(err)) = startup_syncs.join_next().await {
+                    warn!(%err, "daemon initial pen sync task panicked");
                 }
-                Ok(LockFreeSyncOutcome::Applied(res)) => {
-                    let (out, _, _, _, _, _) = *res;
-                    if is_pending && out.registry_access_denied && !out.revoked {
+            }
+            let inner_sync = Arc::clone(&inner);
+            startup_syncs.spawn(async move {
+                match inner_sync.sync_pen_lock_free(group_id, is_pending).await {
+                    Ok(LockFreeSyncOutcome::PenRemovedLocally) => {
                         debug!(
                             group_id = %group_id.to_hex(),
-                            "daemon initial sync: pending join awaiting owner approval"
-                        );
-                    } else {
-                        debug!(
-                            pen = %out.pen_slug,
-                            head_seq = out.head_seq,
-                            revoked = out.revoked,
-                            frozen = out.frozen,
-                            "daemon initial pen sync finished"
+                            "daemon initial sync: pen removed locally"
                         );
                     }
-                }
-                Err(err) => {
-                    if is_pending {
-                        debug!(
-                            group_id = %group_id.to_hex(),
-                            %err,
-                            "daemon initial pending-join sync deferred; background poller will retry"
-                        );
-                    } else {
-                        warn!(
-                            group_id = %group_id.to_hex(),
-                            %err,
-                            "daemon initial pen sync unreachable/failed; serving offline from persisted state"
-                        );
+                    Ok(LockFreeSyncOutcome::Applied(res)) => {
+                        let (out, _, _, _, _, _) = *res;
+                        if is_pending && out.registry_access_denied && !out.revoked {
+                            debug!(
+                                group_id = %group_id.to_hex(),
+                                "daemon initial sync: pending join awaiting owner approval"
+                            );
+                        } else {
+                            debug!(
+                                pen = %out.pen_slug,
+                                head_seq = out.head_seq,
+                                revoked = out.revoked,
+                                frozen = out.frozen,
+                                "daemon initial pen sync finished"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        if is_pending {
+                            debug!(
+                                group_id = %group_id.to_hex(),
+                                %err,
+                                "daemon initial pending-join sync deferred; background poller will retry"
+                            );
+                        } else {
+                            warn!(
+                                group_id = %group_id.to_hex(),
+                                %err,
+                                "daemon initial pen sync unreachable/failed; serving offline from persisted state"
+                            );
+                        }
                     }
                 }
+            });
+        }
+        while let Some(res) = startup_syncs.join_next().await {
+            if let Err(err) = res {
+                warn!(%err, "daemon initial pen sync task panicked");
             }
         }
 
@@ -517,11 +545,13 @@ impl DaemonRuntime {
                     let api_state = Arc::new(ApiServerState::new(
                         runtime.inner.config.state_dir.clone(),
                         Arc::clone(&runtime.inner.store_lock),
+                        Arc::clone(&runtime.inner.authority_cache),
                         dev_api_cfg,
                         runtime.inner.event_bus.clone(),
                         Arc::new(DaemonApiPoboxSender::new(
                             runtime.inner.config.state_dir.clone(),
                             Arc::clone(&runtime.inner.store_lock),
+                            Arc::clone(&runtime.inner.authority_cache),
                             runtime.inner.config.allow_insecure_http,
                         )),
                         Arc::new(DaemonApiProxyPorts::new(Arc::downgrade(
@@ -800,16 +830,17 @@ impl DaemonInner {
 
         let _guard = self.store_lock.lock().await;
         let state_dir = self.config.state_dir.clone();
+        let authority_cache = Arc::clone(&self.authority_cache);
         let disk_confirmed = tokio::task::spawn_blocking(move || {
             let mut extra = HashSet::new();
-            let Ok(mut store) = ClientStore::open(state_dir.clone()) else {
+            let Ok(store) = ClientStore::open(state_dir.clone()) else {
                 return extra;
             };
             for gid in needs_disk_check {
                 let Some(rec) = store.get_pen(&gid).cloned() else {
                     continue;
                 };
-                let host_active = match store.load_pen_authority_log(&gid) {
+                let host_active = match authority_cache.get_or_load_readonly(&store, &rec) {
                     Ok(Some(st)) => {
                         st.is_host_active(&rec.device_pubkey)
                             && !st.is_frozen()
@@ -921,8 +952,11 @@ impl DaemonInner {
         let ports = self.active_ports_map().await;
         let _guard = self.store_lock.lock().await;
         let state_dir = self.config.state_dir.clone();
+        let authority_cache = Arc::clone(&self.authority_cache);
         match tokio::task::spawn_blocking(move || match ClientStore::open(state_dir) {
-            Ok(mut store) => build_admin_dashboard_snapshot(&mut store, &ports),
+            Ok(store) => {
+                build_admin_dashboard_snapshot_with_cache(&store, &ports, &authority_cache)
+            }
             Err(err) => {
                 tracing::warn!(%err, "daemon failed opening client store for admin snapshot");
                 AdminDashboardSnapshot {
@@ -948,8 +982,11 @@ impl DaemonInner {
         let ports = self.active_ports_map().await;
         let _guard = self.store_lock.lock().await;
         let state_dir = self.config.state_dir.clone();
+        let authority_cache = Arc::clone(&self.authority_cache);
         tokio::task::spawn_blocking(move || match ClientStore::open(state_dir) {
-            Ok(store) => build_native_host_snapshot(&store, &ports),
+            Ok(store) => {
+                build_native_host_snapshot_with_cache(&store, &ports, Some(&authority_cache))
+            }
             Err(err) => {
                 tracing::warn!(%err, "daemon failed opening client store for native snapshot");
                 NativeHostSnapshot::v2(Vec::new())
@@ -967,8 +1004,13 @@ impl DaemonInner {
         let native_snap = {
             let _guard = self.store_lock.lock().await;
             let state_dir = self.config.state_dir.clone();
+            let authority_cache = Arc::clone(&self.authority_cache);
             tokio::task::spawn_blocking(move || match ClientStore::open(state_dir) {
-                Ok(store) => Some(build_native_host_snapshot(&store, &ports)),
+                Ok(store) => Some(build_native_host_snapshot_with_cache(
+                    &store,
+                    &ports,
+                    Some(&authority_cache),
+                )),
                 Err(err) => {
                     warn!(%err, "failed opening ClientStore while publishing daemon snapshots");
                     None

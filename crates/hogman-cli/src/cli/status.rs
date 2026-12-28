@@ -54,6 +54,8 @@ pub struct PenStatusView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delete_at_unix: Option<i64>,
     pub is_owner: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_key_custody: Option<String>,
     pub owner_handle: Option<String>,
     pub owner_peer_id: Option<String>,
     pub head_seq: u64,
@@ -264,11 +266,42 @@ fn build_pen_status_view(
     let gmk_epoch = auth_state
         .as_ref()
         .map_or(rec.gmk_epoch, |st| st.gmk_epoch());
-    let is_owner = match check_local_owner_readonly(state_dir, rec.group_id, &effective_pk_owner) {
-        Ok(v) => v,
+    let owner_inspection = open_owner_vault_readonly(state_dir).inspect_owner_state(rec.group_id);
+    let (is_owner, owner_key_custody, staged_recovery_keys) = match owner_inspection {
+        Ok(ref info) => {
+            if let Err(err) = info.verify_custody_consistency(&rec.pen_slug, rec.owner_vault_sealed)
+            {
+                warnings.push(sanitize_cli_display(&err.to_string()));
+            }
+            if info.leftover_plaintext_with_sealed_vault {
+                warnings.push(format!(
+                    "leftover unencrypted plaintext owner key file(s) exist alongside sealed vault; run `hogman key lock --pen {}` to wipe them",
+                    sanitize_render(&rec.pen_slug)
+                ));
+            }
+            let owner_ok = match info.matches_active_owner(&effective_pk_owner) {
+                Ok(v) => v,
+                Err(err) => {
+                    if !warnings.iter().any(|w| w.contains(&err)) {
+                        warnings.push(err);
+                    }
+                    false
+                }
+            };
+            (
+                owner_ok,
+                Some(info.custody.as_str().to_owned()),
+                info.format_staged_recovery_notes(owner_epoch, None),
+            )
+        }
         Err(err) => {
-            warnings.push(err);
-            false
+            let safe = sanitize_cli_display(&err.to_string());
+            warnings.push(format!("owner vault could not be inspected ({safe})"));
+            (
+                false,
+                None,
+                vec![format!("owner vault could not be inspected ({safe})")],
+            )
         }
     };
     let (owner_handle, owner_peer_id) =
@@ -392,16 +425,6 @@ fn build_pen_status_view(
         })
         .collect();
 
-    let staged_recovery_keys = match open_owner_vault_readonly(state_dir)
-        .inspect_owner_state(rec.group_id)
-    {
-        Ok(info) => info.format_staged_recovery_notes(owner_epoch, None),
-        Err(err) => vec![format!(
-            "owner vault could not be inspected ({})",
-            sanitize_cli_display(&err.to_string())
-        )],
-    };
-
     let self_revokes_since_gmk_rotation = if is_owner {
         auth_state
             .as_ref()
@@ -432,6 +455,7 @@ fn build_pen_status_view(
         delete_seq,
         delete_at_unix,
         is_owner,
+        owner_key_custody,
         owner_handle,
         owner_peer_id,
         head_seq,
@@ -567,7 +591,17 @@ pub(crate) fn render_status_with_color(report: &StatusReport, use_color: bool) -
     }
 
     for pen in &report.pens {
-        let owner_badge = if pen.is_owner { " [Owner]" } else { "" };
+        let owner_badge = if pen.is_owner {
+            if pen.owner_key_custody.as_deref()
+                == Some(crate::state::OwnerCustodyKind::PasswordSealed.as_str())
+            {
+                " [Owner · locked]"
+            } else {
+                " [Owner]"
+            }
+        } else {
+            ""
+        };
         out.push_str(&format!(
             "\nPen: {} ({}) — {}{owner_badge}\n",
             super::style::pen_name(&pen.pen_slug, use_color),

@@ -227,8 +227,54 @@ pub(super) fn handle_modal_key_event(
         return submit_active_modal(state, now);
     }
 
-    // Standard UTF-8 line editing inside any modal with an active `ModalInput`.
+    // Standard UTF-8 line editing inside the masked owner-vault unlock modal.
     let mut cap_warn = false;
+    let mut cap_limit = MAX_INPUT_BYTES;
+    if let Some(ref mut modal) = state.modal
+        && let Some(secret_input) = modal.active_secret_input_mut()
+    {
+        match code {
+            KeyCode::Left => secret_input.move_left(),
+            KeyCode::Right => secret_input.move_right(),
+            KeyCode::Home => secret_input.move_home(),
+            KeyCode::End => secret_input.move_end(),
+            KeyCode::Backspace => {
+                secret_input.backspace();
+                modal.set_error(None);
+            }
+            KeyCode::Delete => {
+                secret_input.delete_char();
+                modal.set_error(None);
+            }
+            KeyCode::Char(ch)
+                if !modifiers.contains(KeyModifiers::CONTROL)
+                    && !modifiers.contains(KeyModifiers::ALT) =>
+            {
+                match secret_input.insert_char(ch) {
+                    ModalInputInsert::Inserted => modal.set_error(None),
+                    ModalInputInsert::SaturatedFirst => {
+                        cap_warn = true;
+                        cap_limit = crate::state::MAX_OWNER_PASSWORD_BYTES;
+                        modal.set_error(Some(format!(
+                            "Password limit reached ({} bytes).",
+                            crate::state::MAX_OWNER_PASSWORD_BYTES
+                        )));
+                    }
+                    ModalInputInsert::SaturatedRepeat => {}
+                }
+            }
+            _ => {}
+        }
+        if cap_warn {
+            state.push_log(
+                LogLevel::Warn,
+                format!("Password limit reached ({cap_limit} bytes)."),
+            );
+        }
+        return KeyAction::None;
+    }
+
+    // Standard UTF-8 line editing inside any modal with an active `ModalInput`.
     if let Some(ref mut modal) = state.modal
         && let Some(input) = modal.active_input_mut()
     {
@@ -299,6 +345,7 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
         ModalState::OpenDoorConfig { .. }
         | ModalState::OpenDoorAlreadyExists { .. }
         | ModalState::OpenDoorLive { .. }
+        | ModalState::UnlockOwnerVault { .. }
         | ModalState::Help => None,
     };
     if let Some(pen_slug) = target_pen_slug
@@ -675,6 +722,26 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
                         pinned: pinned && is_owner,
                     }
                 }
+            }
+        }
+        ModalState::UnlockOwnerVault {
+            pen_slug,
+            group_id_hex,
+            input,
+            ..
+        } => {
+            if input.as_str().is_empty() {
+                if let Some(ref mut m) = state.modal {
+                    m.set_error(Some("Owner password cannot be empty.".to_owned()));
+                }
+                return KeyAction::None;
+            }
+            let pw = input.to_zeroizing();
+            state.close_modal();
+            KeyAction::UnlockOwnerVault {
+                pen_slug,
+                group_id_hex,
+                password: super::RedactedPassword(pw),
             }
         }
         ModalState::OpenDoorConfig { .. }

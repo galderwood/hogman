@@ -14,7 +14,7 @@ use super::super::pobox_door::format_remaining_ttl;
 use super::super::sanitize::{escape_live_input_preserving_spaces, sanitize_single_line};
 use super::super::state::{
     ActiveDoorView, ComposeField, ComposeMode, DoorTtlPreset, ModalInput, ModalState,
-    NewShareField, TuiState,
+    NewShareField, SecretModalInput, TuiState,
 };
 use super::super::theme::Theme;
 use super::{
@@ -111,6 +111,23 @@ impl ModalBody {
         if pos.is_some() {
             self.cursor_pos = pos;
         }
+    }
+
+    /// Renders a masked (`•`) single-line [`SecretModalInput`] without ever echoing cleartext.
+    fn push_secret_input(
+        &mut self,
+        prompt: &str,
+        input: &SecretModalInput,
+        prompt_style: Style,
+        theme: &Theme,
+    ) {
+        let masked_len = input.char_len();
+        let masked_cursor_chars = input.cursor_char_index().min(masked_len);
+        let masked_text: String = std::iter::repeat_n('•', masked_len).collect();
+        let cursor_byte = masked_cursor_chars * '•'.len_utf8();
+        let mut masked_proxy = ModalInput::new(masked_text);
+        masked_proxy.cursor = cursor_byte;
+        self.push_input(prompt, &masked_proxy, prompt_style, theme, true);
     }
 }
 
@@ -216,11 +233,17 @@ pub(super) fn render_modal(
             74,
             15,
         ),
+        ModalState::UnlockOwnerVault { pen_slug, .. } => (
+            format!(" Unlock Owner Vault · {} ", sanitize_single_line(pen_slug)),
+            theme.warn(),
+            70,
+            13,
+        ),
         ModalState::Help => (
             " hogman vt100 · Keybindings (lazygit layout) ".to_owned(),
             theme.border_focus(),
             76,
-            21,
+            22,
         ),
     };
 
@@ -852,6 +875,39 @@ pub(super) fn render_modal(
                 Span::styled(" Cancel", theme.dim()),
             ]));
         }
+        ModalState::UnlockOwnerVault {
+            pen_slug,
+            input,
+            error,
+            has_pending_action,
+            ..
+        } => {
+            let safe_pen = sanitize_single_line(pen_slug);
+            body.push_wrapped(Line::from(Span::styled(
+                format!("Enter local owner password for pen '{safe_pen}'."),
+                theme.base(),
+            )));
+            body.push_wrapped(Line::from(Span::styled(
+                "Auto-locks after 5m idle, system sleep, 30m max, L, or exit.",
+                theme.dim(),
+            )));
+            if *has_pending_action {
+                body.push_wrapped(Line::from(Span::styled(
+                    "Your pending owner action will resume automatically after unlock.",
+                    theme.dim(),
+                )));
+            }
+            body.push_blank();
+            body.push_secret_input("Owner password: ", input, theme.bright(), theme);
+            body.push_error(error.as_deref(), theme);
+            body.push_blank();
+            body.push_wrapped(Line::from(vec![
+                Span::styled("[Enter]", theme.bar()),
+                Span::styled(" Unlock   ", theme.base()),
+                Span::styled("[Esc]", theme.dim()),
+                Span::styled(" Cancel", theme.dim()),
+            ]));
+        }
         ModalState::Help => {
             let rows = [
                 ("1-4 / Tab / S-Tab", "Focus left panels ([1]..[4])"),
@@ -874,6 +930,7 @@ pub(super) fn render_modal(
                 ("n", "Publish new local share ([3], local hosts)"),
                 ("O", "Open selected web/folder share in browser ([3])"),
                 ("m / s", "Compose Direct Message / #pen Shout"),
+                ("U / L", "Unlock / Lock local owner vault (5m idle / sleep)"),
                 ("y", "Copy allowlisted item via OSC 52 / local pbcopy"),
                 ("r / D", "Sync pen + inbox + approvals / Run doctor"),
                 (

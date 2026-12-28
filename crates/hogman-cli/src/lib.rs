@@ -51,6 +51,12 @@ pub enum CliError {
     #[error("corrupt client_state.json: {0}")]
     CorruptState(String),
 
+    #[error("owner key vault is locked for pen {}", group_id.to_hex())]
+    OwnerVaultLocked { group_id: hogman_dag::GroupId },
+
+    #[error("incorrect owner password")]
+    WrongOwnerPassword,
+
     #[error("{0}")]
     Net(#[from] hogman_net::NetError),
 

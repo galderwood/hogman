@@ -25,7 +25,8 @@ use crate::ops::{
 };
 use crate::pac::{PacPenEntry, generate_static_pac};
 use crate::state::{
-    ClientStore, canonical_share_scope_key, open_device_keychains, open_hot_keychain,
+    ClientStore, SessionDeviceKeychains, canonical_share_scope_key, open_device_keychains,
+    open_hot_keychain,
 };
 
 use super::args::{CliGameProto, ShareArgs};
@@ -566,7 +567,21 @@ async fn run_share_subcommand(ctx: &CliContext, action: ShareCommand) -> anyhow:
             offline,
         } => {
             let mut store = ClientStore::open(ctx.state_dir.clone())?;
-            let keychain = open_device_keychains(&ctx.state_dir)?;
+            let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
+            if let Ok(rec) = resolve_pen(&store, &pen) {
+                let gid = rec.group_id;
+                let pw_source = super::owner_unlock::PasswordSource::from_cli(
+                    ctx.password_file.as_deref(),
+                    ctx.json,
+                );
+                super::owner_unlock::reconcile_and_unlock_pen_record(
+                    &mut store,
+                    &keychain,
+                    gid,
+                    true,
+                    &pw_source,
+                )?;
+            }
             let out = add_share(
                 &mut store,
                 &keychain,
@@ -612,7 +627,21 @@ async fn run_share_subcommand(ctx: &CliContext, action: ShareCommand) -> anyhow:
             offline,
         } => {
             let mut store = ClientStore::open(ctx.state_dir.clone())?;
-            let keychain = open_device_keychains(&ctx.state_dir)?;
+            let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
+            if let Ok(rec) = resolve_pen(&store, &pen) {
+                let gid = rec.group_id;
+                let pw_source = super::owner_unlock::PasswordSource::from_cli(
+                    ctx.password_file.as_deref(),
+                    ctx.json,
+                );
+                super::owner_unlock::reconcile_and_unlock_pen_record(
+                    &mut store,
+                    &keychain,
+                    gid,
+                    true,
+                    &pw_source,
+                )?;
+            }
             let out = remove_share(
                 &mut store,
                 &keychain,
@@ -657,9 +686,23 @@ async fn run_share_subcommand(ctx: &CliContext, action: ShareCommand) -> anyhow:
             offline,
         } => {
             let mut store = ClientStore::open(ctx.state_dir.clone())?;
-            let keychain = open_device_keychains(&ctx.state_dir)?;
+            let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
             let resolved = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
             note_implicit_pen(ctx, &resolved);
+            if let Ok(rec) = resolve_pen(&store, &resolved.pen) {
+                let gid = rec.group_id;
+                let pw_source = super::owner_unlock::PasswordSource::from_cli(
+                    ctx.password_file.as_deref(),
+                    ctx.json,
+                );
+                super::owner_unlock::reconcile_and_unlock_pen_record(
+                    &mut store,
+                    &keychain,
+                    gid,
+                    true,
+                    &pw_source,
+                )?;
+            }
             let out = assign_share(
                 &mut store,
                 &keychain,

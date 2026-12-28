@@ -2301,7 +2301,7 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
         );
     }
     // Hidden global flags MUST NOT appear in root `--help`.
-    for hidden_global in ["--allow-insecure-http", "--state-dir"] {
+    for hidden_global in ["--allow-insecure-http", "--state-dir", "--password-file"] {
         assert!(
             !root_help.contains(hidden_global),
             "hidden global flag {hidden_global} leaked into root --help:\n{root_help}"
@@ -3410,6 +3410,7 @@ fn status_render_aligns_rows_dims_metadata_formats_delete_time_and_wraps_notices
             delete_seq: Some(7),
             delete_at_unix: Some(1_750_000_000),
             is_owner: true,
+            owner_key_custody: None,
             owner_handle: Some("alice".to_owned()),
             owner_peer_id: Some("aa".repeat(32)),
             head_seq: 7,
@@ -3631,6 +3632,7 @@ fn status_and_share_list_surface_orphaned_share_slugs_with_assign_hint() {
             delete_seq: None,
             delete_at_unix: None,
             is_owner: true,
+            owner_key_custody: None,
             owner_handle: Some("alice".to_owned()),
             owner_peer_id: Some("bb".repeat(32)),
             head_seq: 4,
@@ -4116,6 +4118,7 @@ fn status_plain_displays_sanitized_owner_handle_without_leaking_peer_ids() {
                 delete_seq: None,
                 delete_at_unix: None,
                 is_owner: false,
+                owner_key_custody: None,
                 owner_handle: Some("al\x1b[31mi\u{202E}ce".to_owned()),
                 owner_peer_id: Some(owner_peer.clone()),
                 head_seq: 3,
@@ -4140,6 +4143,7 @@ fn status_plain_displays_sanitized_owner_handle_without_leaking_peer_ids() {
                 delete_seq: None,
                 delete_at_unix: None,
                 is_owner: false,
+                owner_key_custody: None,
                 owner_handle: None,
                 owner_peer_id: None,
                 head_seq: 1,

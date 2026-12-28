@@ -370,14 +370,22 @@ pub(super) fn render_single_left_panel(
                         DoorPanelRow::LiveDoor(d) => {
                             let rem = sanitize_single_line(&d.expires_label);
                             let rem_short = rem.strip_suffix(" left").unwrap_or(&rem);
-                            let left = format!("{marker}● DOOR OPEN · {rem_short}");
+                            let left = if state.door_paused_vault_locked {
+                                format!("{marker}◐ DOOR PAUSED (vault locked) — U:resume")
+                            } else {
+                                format!("{marker}● DOOR OPEN · {rem_short}")
+                            };
                             let right = format!("{}/{}", d.knocks_count, d.max_knocks);
                             lines.push(format_two_col_row(
                                 &left,
                                 &right,
                                 inner_w,
                                 cell_style_on_row(
-                                    theme.bright(),
+                                    if state.door_paused_vault_locked {
+                                        theme.warn()
+                                    } else {
+                                        theme.bright()
+                                    },
                                     is_sel,
                                     focused,
                                     row_style,
@@ -485,6 +493,13 @@ pub(super) fn render_single_left_panel(
                             lines.push(Line::from(spans).style(row_style));
                         }
                     }
+                }
+                if state.active_pen_approvals_vault_locked() && lines.len() < visible_h {
+                    let banner = truncate_to_width(
+                        "  Vault locked — press U to check owner requests / door knocks",
+                        inner_w,
+                    );
+                    lines.push(Line::from(Span::styled(banner, theme.warn())));
                 }
             }
         }

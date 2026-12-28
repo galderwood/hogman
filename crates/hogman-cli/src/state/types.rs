@@ -629,6 +629,11 @@ pub struct PenClientRecord {
     /// directory + authority baseline (`N4`).
     #[serde(default)]
     pub notified_member_devices_seeded: bool,
+    /// Persisted anti-downgrade marker (`I-137` Phase 1): set `true` once this pen's local
+    /// owner keys are sealed into `owner-vault-<gid>.key`, and only cleared by explicit
+    /// `hogman key unlock-to-file --i-understand-same-uid-risk` or `hogman recover --no-lock`.
+    #[serde(default)]
+    pub owner_vault_sealed: bool,
     /// Live in-memory `GMK` (never serialized to cleartext disk JSON; zeroized on drop or quarantine).
     #[serde(skip)]
     pub(super) gmk: Option<Gmk>,
@@ -687,6 +692,7 @@ impl fmt::Debug for PenClientRecord {
                 "notified_member_devices_seeded",
                 &self.notified_member_devices_seeded,
             )
+            .field("owner_vault_sealed", &self.owner_vault_sealed)
             .field("status", &self.status)
             .field("has_gmk", &self.gmk.is_some())
             .finish()
@@ -759,6 +765,7 @@ impl PenClientRecord {
             pending_notices: Vec::new(),
             notified_member_devices: BTreeSet::new(),
             notified_member_devices_seeded: false,
+            owner_vault_sealed: false,
             gmk: None,
         }
     }
@@ -819,6 +826,7 @@ impl PenClientRecord {
             pending_notices: Vec::new(),
             notified_member_devices: BTreeSet::new(),
             notified_member_devices_seeded: false,
+            owner_vault_sealed: false,
             gmk: None,
         }
     }

@@ -653,6 +653,7 @@ mod tests {
             json: true,
             verbose: false,
             allow_insecure_http: false,
+            password_file: None,
             config: HogmanConfig::default(),
         };
         let mut out = Vec::new();
@@ -757,6 +758,7 @@ mod tests {
             json,
             verbose: false,
             allow_insecure_http: false,
+            password_file: None,
             config: HogmanConfig::default(),
         };
 

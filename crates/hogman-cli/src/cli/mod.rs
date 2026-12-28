@@ -7,8 +7,10 @@ pub(crate) mod cli_handoff;
 mod device;
 mod events;
 mod grant;
+pub(crate) mod key;
 mod kick;
 pub mod knock;
+mod owner_unlock;
 mod pen;
 #[cfg(test)]
 pub(crate) use self::pen::{RecoverCliOptions, format_recovery_audit_summary, run_recover_with_io};
@@ -49,9 +51,9 @@ pub use admission::{
 };
 pub use args::{
     BrowserSetupArgs, BrowserTarget, Cli, CliGameProto, Commands, DeviceCommand, GameCommand,
-    HostdCommand, HostdInitConfigArgs, InboxArgs, InboxCommand, InitArgs, KnockArgs, MemberCommand,
-    MsgArgs, NativeHostArgs, PenCommand, RecoverArgs, ServerCommand, ServiceCommand, ShareArgs,
-    ShareCommand,
+    HostdCommand, HostdInitConfigArgs, InboxArgs, InboxCommand, InitArgs, KeyCommand, KnockArgs,
+    MemberCommand, MsgArgs, NativeHostArgs, PenCommand, RecoverArgs, ServerCommand, ServiceCommand,
+    ShareArgs, ShareCommand,
 };
 pub use events::format_daemon_event_plain;
 pub use kick::execute_kick_with_io;
@@ -101,6 +103,7 @@ pub(crate) struct CliContext {
     pub(crate) json: bool,
     pub(crate) verbose: bool,
     pub(crate) allow_insecure_http: bool,
+    pub(crate) password_file: Option<PathBuf>,
     pub(crate) config: HogmanConfig,
 }
 
@@ -263,6 +266,7 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
         json: cli.json,
         verbose: cli.verbose,
         allow_insecure_http: cli.allow_insecure_http,
+        password_file: cli.password_file,
         config,
     };
 
@@ -301,6 +305,7 @@ fn dispatch_cli_command(
                     claim_code_stdin: a.claim_code_stdin,
                     email: a.email,
                     signup_url: a.signup_url,
+                    lock: a.lock,
                 },
                 ctx.verbose,
             )
@@ -324,13 +329,14 @@ fn dispatch_cli_command(
                 .await
                 .map(|_| ())
             } else {
-                knock::run_pobox_open(
+                knock::run_pobox_open_with_password_file(
                     &ctx.state_dir,
                     ctx.allow_insecure_http,
                     ctx.json,
                     pen.as_deref(),
                     ttl.as_deref(),
                     max_drops,
+                    ctx.password_file.as_deref(),
                     &mut io,
                 )
                 .await
@@ -376,13 +382,14 @@ fn dispatch_cli_command(
             door_id_pos,
         } => Box::pin(async move {
             let mut io = knock::StdApproveIo;
-            knock::run_pobox_close(
+            knock::run_pobox_close_with_password_file(
                 &ctx.state_dir,
                 ctx.allow_insecure_http,
                 ctx.json,
                 pen.as_deref(),
                 all,
                 door_id_flag.as_deref().or(door_id_pos.as_deref()),
+                ctx.password_file.as_deref(),
                 &mut io,
             )
             .await
@@ -403,13 +410,14 @@ fn dispatch_cli_command(
             no_auto_renew,
         } => Box::pin(async move {
             let mut io = knock::StdApproveIo;
-            knock::run_pobox_approve(
+            knock::run_pobox_approve_with_password_file(
                 &ctx.state_dir,
                 ctx.allow_insecure_http,
                 ctx.json,
                 pen.as_deref(),
                 door_id.as_deref(),
                 no_auto_renew,
+                ctx.password_file.as_deref(),
                 &mut io,
             )
             .await
@@ -478,6 +486,7 @@ fn dispatch_cli_command(
             save_registry,
         } => Box::pin(async move { sync::run_sync(&ctx, group_id, pen, registry, save_registry).await }),
         Commands::Grant { action } => Box::pin(async move { grant::run_grant(&ctx, action).await }),
+        Commands::Key { action } => Box::pin(async move { key::run_key(&ctx, action).await }),
         Commands::IssueGrant {
             pen,
             server,
@@ -595,6 +604,8 @@ fn dispatch_cli_command(
                     yes: a.yes,
                     authority_log: a.authority_log,
                     offline: a.offline,
+                    lock: a.lock,
+                    no_lock: a.no_lock,
                 },
             )
             .await
@@ -658,11 +669,20 @@ fn dispatch_cli_command(
                     "hogman vt100 is interactive and does not support --json; use hogman status --json"
                 );
             }
-            let door = Box::new(crate::tui::PoboxDoorController::new(
+            let owner_unlock_cache = std::sync::Arc::new(crate::state::OwnerUnlockCache::new());
+            let door = Box::new(crate::tui::PoboxDoorController::with_unlock_cache(
                 ctx.state_dir.clone(),
                 ctx.allow_insecure_http,
+                std::sync::Arc::clone(&owner_unlock_cache),
             ));
-            crate::tui::app::run_terminal_with_door(&ctx, pen, refresh_secs, door).await
+            crate::tui::app::run_terminal_with_door_and_cache(
+                &ctx,
+                pen,
+                refresh_secs,
+                door,
+                owner_unlock_cache,
+            )
+            .await
         }),
     }
 }

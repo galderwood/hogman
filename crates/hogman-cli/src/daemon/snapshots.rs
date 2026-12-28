@@ -53,6 +53,8 @@ pub struct AdminPenView {
     #[serde(default)]
     pub local_is_owner: bool,
     #[serde(default)]
+    pub owner_vault_sealed: bool,
+    #[serde(default)]
     pub local_is_host: bool,
     #[serde(default)]
     pub self_revokes_since_gmk_rotation: usize,
@@ -920,6 +922,11 @@ fn build_admin_pen_view(
         _ => None,
     };
 
+    let owner_vault_sealed = rec.owner_vault_sealed
+        || open_owner_vault_readonly(state_dir)
+            .inspect_owner_state(rec.group_id)
+            .is_ok_and(|info| info.custody == crate::state::OwnerCustodyKind::PasswordSealed);
+
     AdminPenView {
         group_id_hex: rec.group_id.to_hex(),
         pen_slug: rec.pen_slug.clone(),
@@ -939,6 +946,7 @@ fn build_admin_pen_view(
         head_seq: effective_head_seq,
         proxy_port: effective_port,
         local_is_owner,
+        owner_vault_sealed,
         local_is_host,
         self_revokes_since_gmk_rotation,
         staged_recovery_keys,

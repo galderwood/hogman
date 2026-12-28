@@ -176,6 +176,7 @@ fn sample_populated_state() -> TuiState {
                 head_seq: 12,
                 proxy_port: Some(43210),
                 local_is_owner: true,
+                owner_vault_sealed: false,
                 local_is_host: true,
                 self_revokes_since_gmk_rotation: 0,
                 staged_recovery_keys: Vec::new(),
@@ -321,6 +322,7 @@ fn sample_multi_pen_state() -> TuiState {
         head_seq: 5,
         proxy_port: Some(41000),
         local_is_owner: is_owner,
+        owner_vault_sealed: false,
         local_is_host: false,
         self_revokes_since_gmk_rotation: 0,
         staged_recovery_keys: Vec::new(),
@@ -2442,6 +2444,7 @@ async fn vt100_pobox_owner_open_approve_escalations_and_close_e2e() {
         using_default_state_dir: false,
         allow_insecure_http: true,
         config: crate::config::HogmanConfig::default(),
+        owner_unlock_cache: std::sync::Arc::new(crate::state::OwnerUnlockCache::new()),
     };
     let snap = load_tui_snapshot(&fx.state_dir, false, &ctx.config).await;
     let mut state = TuiState::new(Some("farm".to_owned()), snap);
@@ -2608,12 +2611,14 @@ async fn vt100_pobox_non_owner_add_own_device_and_owner_device_add_e2e() {
         using_default_state_dir: false,
         allow_insecure_http: true,
         config: crate::config::HogmanConfig::default(),
+        owner_unlock_cache: std::sync::Arc::new(crate::state::OwnerUnlockCache::new()),
     };
     let owner_ctx = CommandContext {
         state_dir: fx.state_dir.clone(),
         using_default_state_dir: false,
         allow_insecure_http: true,
         config: crate::config::HogmanConfig::default(),
+        owner_unlock_cache: std::sync::Arc::new(crate::state::OwnerUnlockCache::new()),
     };
 
     // 1. Non-owner (`alice`) fails closed on max_drops > 1 and opens `AddOwnDevice` with max_drops = 1.
@@ -3133,12 +3138,14 @@ async fn vt100_pobox_dm_and_shout_executors_surface_results_and_sync_inbox() {
         using_default_state_dir: false,
         allow_insecure_http: true,
         config: crate::config::HogmanConfig::default(),
+        owner_unlock_cache: std::sync::Arc::new(crate::state::OwnerUnlockCache::new()),
     };
     let member_ctx = CommandContext {
         state_dir: fx.member_state_dir.clone(),
         using_default_state_dir: false,
         allow_insecure_http: true,
         config: crate::config::HogmanConfig::default(),
+        owner_unlock_cache: std::sync::Arc::new(crate::state::OwnerUnlockCache::new()),
     };
 
     // 1. Owner posts pinned shout -> succeeds and syncs straight into local `inbox.json`.
@@ -3280,6 +3287,7 @@ fn p1_1_approvals_remove_resolved_on_ok_keep_on_err_and_discard_stale_epoch() {
             ],
             invalid_owner_requests: 0,
             last_checked_unix: 100,
+            vault_locked: false,
         },
     );
     assert_eq!(state.pending_requests_for_pen("homepen").len(), 3);
@@ -3369,6 +3377,7 @@ fn p1_1_approvals_remove_resolved_on_ok_keep_on_err_and_discard_stale_epoch() {
                 }],
                 invalid_owner_requests: 0,
                 last_checked_unix: 100,
+                vault_locked: false,
             }),
             logs: Vec::new(),
         },
@@ -3748,6 +3757,7 @@ async fn p1_5_dm_and_shout_executors_reject_quarantined_pending_delete_and_froze
         using_default_state_dir: false,
         allow_insecure_http: true,
         config: crate::config::HogmanConfig::default(),
+        owner_unlock_cache: std::sync::Arc::new(crate::state::OwnerUnlockCache::new()),
     };
 
     for bad_status in [
@@ -4270,6 +4280,7 @@ async fn vt100_pobox_streaming_door_never_auto_closes_and_decline_acks_server_dr
         using_default_state_dir: false,
         allow_insecure_http: true,
         config: crate::config::HogmanConfig::default(),
+        owner_unlock_cache: std::sync::Arc::new(crate::state::OwnerUnlockCache::new()),
     };
     let mut door = PoboxDoorController::new(fx.state_dir.clone(), true)
         .with_poll_interval(Duration::from_millis(25));
@@ -4904,6 +4915,7 @@ async fn vt100_pobox_add_own_device_acks_invalid_and_wants_host_drops_unwedging_
         using_default_state_dir: false,
         allow_insecure_http: true,
         config: crate::config::HogmanConfig::default(),
+        owner_unlock_cache: std::sync::Arc::new(crate::state::OwnerUnlockCache::new()),
     };
     let mut mem_door = PoboxDoorController::new(fx.member_state_dir.clone(), true)
         .with_poll_interval(Duration::from_millis(25));
@@ -6668,6 +6680,7 @@ fn step3_default_panel_and_tab_and_agent_result_hiding_and_bell_rules() {
             }],
             invalid_owner_requests: 0,
             last_checked_unix: 1_700_000_500,
+            vault_locked: false,
         },
     );
     assert!(
@@ -6695,6 +6708,7 @@ fn step3_default_panel_and_tab_and_agent_result_hiding_and_bell_rules() {
             ],
             invalid_owner_requests: 0,
             last_checked_unix: 1_700_000_600,
+            vault_locked: false,
         },
     );
     assert!(
@@ -7041,4 +7055,82 @@ fn pr3_vt100_stream_service_str_badge_suppresses_https_osc8_and_browser_open() {
         "x on [STR] must point user to hogman listen --remove: {:?}",
         state.toast
     );
+}
+
+#[test]
+fn vt100_owner_vault_unlock_modal_masks_cleartext_preserves_spaces_and_handles_u_l() {
+    let mut state = sample_populated_state();
+    state.snapshot.dashboard.pens[0].owner_vault_sealed = true;
+    let now = Instant::now();
+
+    // 1. Sealed locked pen renders [VAULT LOCKED] top-bar badge and locked banner in [4].
+    let locked_frame = buffer_text(&render_to_terminal(110, 32, &state, &Theme::amber()));
+    assert!(
+        locked_frame.contains("[VAULT LOCKED]"),
+        "expected [VAULT LOCKED] badge in top bar:\n{locked_frame}"
+    );
+    assert!(
+        locked_frame.contains("Vault locked"),
+        "expected locked banner in [4] Doors & Requests:\n{locked_frame}"
+    );
+
+    // 2. Pressing `U` opens UnlockOwnerVault modal; typing password with spaces renders ONLY
+    //    bullets (`•`) with ZERO cleartext leaked in frame OR Debug output!
+    assert_eq!(press(&mut state, KeyCode::Char('U'), now), KeyAction::None);
+    assert!(matches!(
+        state.modal,
+        Some(ModalState::UnlockOwnerVault { .. })
+    ));
+
+    let secret_pw = "  secret-pw-99!  ";
+    for ch in secret_pw.chars() {
+        assert_eq!(press(&mut state, KeyCode::Char(ch), now), KeyAction::None);
+    }
+
+    let modal_dbg = format!("{:?}", state.modal);
+    assert!(modal_dbg.contains("[REDACTED]"), "modal debug={modal_dbg}");
+    assert!(
+        !modal_dbg.contains("secret-pw-99!"),
+        "Debug must never leak secret password: {modal_dbg}"
+    );
+
+    let modal_frame = buffer_text(&render_to_terminal(110, 32, &state, &Theme::amber()));
+    assert!(
+        !modal_frame.contains("secret-pw-99!"),
+        "Ratatui frame must NEVER render cleartext password:\n{modal_frame}"
+    );
+    assert!(
+        modal_frame.contains("•••••"),
+        "Ratatui unlock modal must render masked bullets:\n{modal_frame}"
+    );
+
+    // 3. Pressing Enter submits exact untrimmed password in RedactedPassword and closes modal.
+    let submitted = press(&mut state, KeyCode::Enter, now);
+    let action_dbg = format!("{submitted:?}");
+    assert!(action_dbg.contains("[REDACTED]"), "action debug={action_dbg}");
+    assert!(!action_dbg.contains("secret-pw-99!"));
+    match submitted {
+        KeyAction::UnlockOwnerVault {
+            pen_slug,
+            password,
+            ..
+        } => {
+            assert_eq!(pen_slug, "homepen");
+            assert_eq!(password.0.as_str(), secret_pw);
+        }
+        other => panic!("expected UnlockOwnerVault, got {other:?}"),
+    }
+    assert!(state.modal.is_none());
+
+    // 4. Pressing `L` triggers KeyAction::LockOwnerVaults.
+    assert_eq!(
+        press(&mut state, KeyCode::Char('L'), now),
+        KeyAction::LockOwnerVaults
+    );
+
+    // 5. SecretModalInput rejects multi-line / control-char paste and oversized paste.
+    let mut secret_in = crate::tui::state::SecretModalInput::default();
+    assert!(secret_in.paste("line1\nline2").is_err());
+    assert!(secret_in.paste("  keep-spaces  \r\n").is_ok());
+    assert_eq!(secret_in.as_str(), "  keep-spaces  ");
 }

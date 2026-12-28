@@ -655,11 +655,47 @@ fn reconcile_staged_pending_owner_keys(
     group_id: GroupId,
     state: &AuthorityState,
 ) -> anyhow::Result<()> {
-    // Sealed pending-owner-vault bundles are never silently deleted when they may match
-    // active Layer-0 state; interactive owner promotion handles re-sealing into active AAD.
-    // Uses `has_sealed_pending_owner_vault` so happy-path sync never reads active `sk_owner` (`G5`).
-    if owner.has_sealed_pending_owner_vault(group_id).unwrap_or(false) {
-        return Ok(());
+    // Inspect ONLY `pending-owner-vault-<gid>.key` (never touching active `sk_owner` slots,
+    // preserving `G5`). Sealed pending bundles that match active Layer-0 state or target a
+    // future epoch are preserved for interactive promotion; definitively stale/mismatched
+    // pending bundles are cleaned up cleanly (`Crypto P0-3` / `SF1`).
+    match owner.inspect_sealed_pending_owner_vault(group_id) {
+        Ok(Some(hdr)) => {
+            let staged_epoch = hdr.public_meta.staged_epoch.unwrap_or(0);
+            let pk_matches_active = hdr.public_meta.pk_owner == Some(state.pk_owner());
+            let ek_matches_active = hdr.public_meta.owner_ek_hash.is_some()
+                && hdr.public_meta.owner_ek_hash == state.owner_ek_hash().copied();
+            if pk_matches_active || ek_matches_active {
+                return Ok(());
+            }
+            let pk_retired = hdr
+                .public_meta
+                .pk_owner
+                .is_some_and(|pk| state.retired_owner_pks().contains(&pk));
+            let in_flight_rotate = state.owner_epoch() < staged_epoch;
+            let in_flight_legacy_ek = state.owner_epoch() == staged_epoch
+                && hdr.public_meta.pk_owner.is_none()
+                && state.owner_ek_hash().is_none();
+            if !in_flight_rotate && !in_flight_legacy_ek
+                && (pk_retired || state.owner_epoch() >= staged_epoch)
+            {
+                owner.delete_sealed_pending_owner_vault(group_id)?;
+            }
+            return Ok(());
+        }
+        Ok(None) => {
+            if owner.has_sealed_pending_owner_vault(group_id).unwrap_or(false) {
+                return Ok(());
+            }
+        }
+        Err(err) => {
+            tracing::warn!(
+                group_id = %group_id.to_hex(),
+                %err,
+                "ignoring unreadable sealed pending_owner_vault without deleting key material"
+            );
+            return Ok(());
+        }
     }
 
     match load_pending_owner_secret_key_opt(owner, group_id) {

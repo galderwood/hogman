@@ -13,6 +13,7 @@ use super::super::commands::{
     execute_commit_join_backfill, execute_commit_owner_device_add, execute_decline_door_drop,
     execute_doctor, execute_kick_device, execute_refresh_approvals, execute_send_dm,
     execute_send_shout, execute_share_publish, execute_share_remove, execute_sync_pen,
+    execute_unlock_owner_vault,
 };
 use super::super::sanitize::{format_safe_error, sanitize_single_line};
 use super::super::state::{
@@ -47,6 +48,11 @@ pub(crate) enum BgTaskResult {
         door_id_hex: String,
         knock_id: String,
         result: anyhow::Result<DoorKnockResolution>,
+    },
+    OwnerVaultUnlocked {
+        pen_slug: String,
+        group_id_hex: String,
+        result: Result<String, String>,
     },
 }
 
@@ -106,6 +112,7 @@ pub(super) fn spawn_foreground_action(
     match action {
         KeyAction::None
         | KeyAction::Quit
+        | KeyAction::LockOwnerVaults
         | KeyAction::CopyToClipboard { .. }
         | KeyAction::OpenShareInBrowser { .. }
         | KeyAction::RefreshApprovals { .. } => None,
@@ -254,9 +261,28 @@ pub(super) fn spawn_foreground_action(
                 KeyAction::SyncPen { pen_slug } => {
                     BgTaskResult::Action(execute_sync_pen(ctx, pen_slug).await)
                 }
+                KeyAction::UnlockOwnerVault {
+                    pen_slug,
+                    group_id_hex,
+                    password,
+                } => {
+                    let result = execute_unlock_owner_vault(
+                        ctx,
+                        pen_slug.clone(),
+                        group_id_hex.clone(),
+                        password.0,
+                    )
+                    .await;
+                    BgTaskResult::OwnerVaultUnlocked {
+                        pen_slug,
+                        group_id_hex,
+                        result,
+                    }
+                }
                 KeyAction::RunDoctor => BgTaskResult::Action(execute_doctor(ctx).await),
                 KeyAction::None
                 | KeyAction::Quit
+                | KeyAction::LockOwnerVaults
                 | KeyAction::CopyToClipboard { .. }
                 | KeyAction::OpenShareInBrowser { .. }
                 | KeyAction::RefreshApprovals { .. } => unreachable!(),
@@ -338,6 +364,7 @@ pub(crate) fn apply_bg_task_result(
 ) -> BgApplyOutcome {
     match res {
         BgTaskResult::Action(report) => apply_action_report(state, report, now),
+        BgTaskResult::OwnerVaultUnlocked { .. } => BgApplyOutcome::default(),
         BgTaskResult::DoorOpened { result } => match result {
             Ok(view) => {
                 let pen_slug = view.pen_slug.clone();
@@ -782,6 +809,7 @@ pub(crate) fn drain_door_events_at(
                 state.push_log(level, sanitize_single_line(&msg));
             }
             DoorEvent::Closed(reason) => {
+                state.door_paused_vault_locked = false;
                 clear_closed_door_state(state, None, None);
                 state.sync_all_panel_selections();
                 state.push_log(
@@ -789,6 +817,17 @@ pub(crate) fn drain_door_events_at(
                     format!("Door closed: {}", sanitize_single_line(&reason)),
                 );
                 door_lifecycle_changed = true;
+            }
+            DoorEvent::VaultLocked { paused } => {
+                state.door_paused_vault_locked = paused;
+                if paused {
+                    state.push_log(
+                        LogLevel::Warn,
+                        "Door paused (vault locked) — press U to resume.",
+                    );
+                } else {
+                    state.push_log(LogLevel::Ok, "Door polling resumed after vault unlock.");
+                }
             }
         }
     }

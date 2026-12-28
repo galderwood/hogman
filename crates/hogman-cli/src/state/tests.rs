@@ -84,6 +84,7 @@ fn quarantine_zeroes_gmk_and_preserves_identity_and_recovery_pin() {
         pending_notices: Vec::new(),
         notified_member_devices: std::collections::BTreeSet::new(),
         notified_member_devices_seeded: false,
+        owner_vault_sealed: false,
         gmk: None,
     };
     rec.set_gmk(gmk).expect("set gmk");
@@ -4244,18 +4245,36 @@ fn phase0_owner_vault_inspect_unattended_locked_discovery_and_wipe() {
     }
 
     // 3. Sealed HGO1 owner-vault-<gid>.key returns PasswordSealed + OwnerKeyAccess::Locked
-    //    without decrypting and is discovered by OwnerKeyVault::discover_owned_group_ids.
+    //    with authenticated pk_owner/owner_ek_hash metadata (zero decryption) and is discovered
+    //    by OwnerKeyVault::discover_owned_group_ids.
     let gid_sealed = GroupId::generate().unwrap();
-    let mut fake_hgo1 = Vec::from(HGO1_VAULT_MAGIC.as_slice());
-    fake_hgo1.extend_from_slice(&[0xa0]);
-    super::fs_security::atomic_write_private(&vault.active_vault_path(gid_sealed), &fake_hgo1)
+    let sealed_sk = Ed25519SecretKey::generate().unwrap();
+    let sealed_kem = HybridKemKeyPair::generate().unwrap();
+    let sealed_ek_hash =
+        hogman_dag::compute_owner_ek_hash(&sealed_kem.public_key().unwrap()).unwrap();
+    let sealed_active =
+        super::hgo1::seal_active_hgo1_bundle(gid_sealed, &sealed_sk, Some(&sealed_kem), "test-owner-password-1")
+            .unwrap();
+    let sealed_pending = super::hgo1::seal_pending_hgo1_bundle(
+        gid_sealed,
+        2,
+        Some(&sealed_sk),
+        Some(&sealed_kem),
+        "test-owner-password-1",
+    )
+    .unwrap();
+    vault
+        .write_sealed_active_vault(gid_sealed, &sealed_active)
         .unwrap();
-    super::fs_security::atomic_write_private(&vault.pending_vault_path(gid_sealed), &fake_hgo1)
+    vault
+        .write_sealed_pending_vault(gid_sealed, &sealed_pending)
         .unwrap();
 
     let sealed_info = vault.inspect_owner_state(gid_sealed).unwrap();
     assert_eq!(sealed_info.custody, OwnerCustodyKind::PasswordSealed);
     assert!(sealed_info.active_error.is_none());
+    assert!(sealed_info.matches_active_owner(&sealed_sk.public_key()).unwrap());
+    assert_eq!(sealed_info.active_owner_ek_hash, Some(sealed_ek_hash));
     assert!(sealed_info.sealed_pending_vault);
     assert!(sealed_info.has_staged_owner_signing_key());
     assert!(matches!(
@@ -4264,7 +4283,18 @@ fn phase0_owner_vault_inspect_unattended_locked_discovery_and_wipe() {
     ));
     assert!(OwnerKeyVault::discover_owned_group_ids(&dir).contains(&gid_sealed.to_hex()));
 
-    // 4. Corrupt non-HGO1 owner-vault-<gid>.key fails closed in matches_active_owner.
+    // 4. Truncated/empty-map HGO1 and non-HGO1 owner-vault-<gid>.key both fail closed.
+    let mut empty_hgo1 = Vec::from(HGO1_VAULT_MAGIC.as_slice());
+    empty_hgo1.extend_from_slice(&[0xa0]);
+    super::fs_security::atomic_write_private(&vault.active_vault_path(gid_sealed), &empty_hgo1)
+        .unwrap();
+    assert!(
+        vault
+            .inspect_owner_state(gid_sealed)
+            .unwrap()
+            .matches_active_owner(&pk_owner)
+            .is_err()
+    );
     super::fs_security::atomic_write_private(&vault.active_vault_path(gid_sealed), b"BAD!data")
         .unwrap();
     let corrupt_info = vault.inspect_owner_state(gid_sealed).unwrap();

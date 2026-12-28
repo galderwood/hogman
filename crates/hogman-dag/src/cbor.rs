@@ -64,7 +64,7 @@ pub fn entry_hash(canonical_unsigned_body_bytes: &[u8]) -> [u8; 32] {
 ///
 /// Note: `ciborium`'s internal streaming decoder scratch buffers are outside Rust
 /// ownership and cannot be zeroized here.
-pub(crate) fn zeroize_cbor_value(v: &mut Value) {
+pub fn zeroize_cbor_value(v: &mut Value) {
     match v {
         Value::Bytes(b) => b.zeroize(),
         Value::Text(s) => s.zeroize(),

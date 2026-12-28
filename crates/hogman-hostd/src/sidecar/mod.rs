@@ -22,8 +22,10 @@ mod peercred;
 mod tests;
 
 #[cfg(unix)]
-pub use bridge::run_bridge;
-pub use bridge::{BridgeConfig, DEFAULT_BRIDGE_MAX_CONNS};
+pub use bridge::{run_bridge, run_reverse_bridge};
+pub use bridge::{
+    BridgeConfig, DEFAULT_BRIDGE_MAX_CONNS, ReverseBridgeConfig, validate_reverse_bridge_peer_uid,
+};
 #[cfg(test)]
 use ca_bundle::load_ca_bundle_with_env;
 pub use ca_bundle::{
@@ -32,8 +34,8 @@ pub use ca_bundle::{
 };
 pub use peercred::{
     PRIVATE_DIR_MODE, PRIVATE_SOCK_MODE, SHARED_GID_DIR_MODE, SHARED_GID_SOCK_MODE, SIDECAR_GID,
-    SIDECAR_UID, UnixPeerCredPolicy, UnixSocketAccessMode, validate_loopback_tcp_target,
-    validate_unix_socket_path,
+    SIDECAR_UID, UnixPeerCredPolicy, UnixSocketAccessMode, validate_loopback_tcp_addr,
+    validate_loopback_tcp_target, validate_unix_socket_path,
 };
 #[cfg(unix)]
 pub use peercred::{
@@ -42,3 +44,5 @@ pub use peercred::{
     verify_unix_socket_nofollow_for_policy, verify_unix_socket_parent_nofollow,
     verify_unix_socket_parent_nofollow_for_policy,
 };
+#[cfg(target_os = "linux")]
+pub use peercred::unix_o_path;

@@ -68,6 +68,12 @@ pub const MAX_HTTP_MODE_HEAD_BYTES: usize = 16 * 1024;
 /// Maximum time to read the complete HTTP/1.1 request head in `--http` mode (`5 s`).
 pub const HTTP_MODE_HEAD_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Maximum number of HTTP/1.1 request headers accepted in `--http` mode (`100`).
+pub const MAX_HTTP_MODE_HEADERS: usize = 100;
+
+/// Bounded per-read idle timeout while forwarding an HTTP/1.1 request body in `--http` mode (`30 s`).
+pub const HTTP_MODE_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// Maximum HTTP/1.1 chunk-size line length (including `\r\n`) accepted in `--http` mode (`4 KiB`).
 pub const MAX_HTTP_CHUNK_LINE_BYTES: usize = 4 * 1024;
 
@@ -331,6 +337,12 @@ impl Drop for StopRecvOnAbort {
     }
 }
 
+fn is_write_stopped_io_err(err: &io::Error) -> bool {
+    err.get_ref()
+        .and_then(|inner| inner.downcast_ref::<iroh::endpoint::WriteError>())
+        .is_some_and(|w| matches!(w, iroh::endpoint::WriteError::Stopped(_)))
+}
+
 /// Splices a bound `ALPN_STREAM` QUIC bi-stream `(send, recv)` with an arbitrary local
 /// `(local_read, local_write)` pair, optionally flushing `initial_client_bytes` to `send`
 /// first, propagating half-closes cleanly, and aborting immediately on `cancel`.
@@ -345,17 +357,35 @@ pub async fn splice_quic_and_stream<R, W>(
     R: AsyncRead + Unpin + Send,
     W: AsyncWrite + Unpin + Send,
 {
+    let mut send_already_stopped = false;
     if !initial_client_bytes.is_empty() {
-        let write_initial = tokio::select! {
+        enum InitialWriteOutcome {
+            Ok,
+            Stopped,
+            Fatal,
+        }
+        let outcome = tokio::select! {
             biased;
-            _ = cancel.cancelled() => Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled")),
-            res = send.write_all(&initial_client_bytes) => res.map_err(|e| io::Error::other(e.to_string())),
+            _ = cancel.cancelled() => InitialWriteOutcome::Fatal,
+            res = send.write_all(&initial_client_bytes) => match res {
+                Ok(()) => InitialWriteOutcome::Ok,
+                Err(iroh::endpoint::WriteError::Stopped(_)) => InitialWriteOutcome::Stopped,
+                Err(_) => InitialWriteOutcome::Fatal,
+            },
         };
-        if write_initial.is_err() {
-            let _ = send.reset(VarInt::from_u32(STREAM_ABORT_CODE));
-            let mut recv = recv;
-            let _ = recv.stop(VarInt::from_u32(STREAM_ABORT_CODE));
-            return;
+        match outcome {
+            InitialWriteOutcome::Ok => {}
+            InitialWriteOutcome::Stopped => {
+                // Peer sent STOP_SENDING early (e.g. HTTP 413/400/401/502): keep `recv` alive so
+                // `quic_to_local` drains the full error response to EOF + shutdown.
+                send_already_stopped = true;
+            }
+            InitialWriteOutcome::Fatal => {
+                let _ = send.reset(VarInt::from_u32(STREAM_ABORT_CODE));
+                let mut recv = recv;
+                let _ = recv.stop(VarInt::from_u32(STREAM_ABORT_CODE));
+                return;
+            }
         }
     }
 
@@ -403,11 +433,30 @@ pub async fn splice_quic_and_stream<R, W>(
 
     let io_err_b = io_err_cancel.clone();
     let local_to_quic = async move {
+        if send_already_stopped {
+            return;
+        }
+        let stopped = send_guard.send.stopped();
+        tokio::pin!(stopped);
         let mut buf = vec![0u8; SPLICE_BUF_BYTES];
         loop {
             let read_res = tokio::select! {
                 biased;
                 _ = io_err_b.cancelled() => return,
+                stop_res = &mut stopped => {
+                    match stop_res {
+                        Ok(_) => {
+                            // Peer sent STOP_SENDING (e.g. early HTTP 413/400/401/502) or stream
+                            // finished cleanly: exit local_to_quic WITHOUT cancelling io_err_b so
+                            // quic_to_local drains the complete response to EOF and releases permits.
+                            return;
+                        }
+                        Err(_) => {
+                            io_err_b.cancel();
+                            return;
+                        }
+                    }
+                }
                 res = local_read.read(&mut buf) => res,
             };
             match read_res {
@@ -416,9 +465,16 @@ pub async fn splice_quic_and_stream<R, W>(
                     return;
                 }
                 Ok(n) => {
-                    if send_guard.send.write_all(&buf[..n]).await.is_err() {
-                        io_err_b.cancel();
-                        return;
+                    match send_guard.send.write_all(&buf[..n]).await {
+                        Ok(()) => {}
+                        Err(iroh::endpoint::WriteError::Stopped(_)) => {
+                            // Peer sent STOP_SENDING: exit cleanly without cancelling quic_to_local!
+                            return;
+                        }
+                        Err(_) => {
+                            io_err_b.cancel();
+                            return;
+                        }
                     }
                 }
                 Err(_) => {
@@ -676,30 +732,81 @@ fn is_http_tchar(b: u8) -> bool {
         )
 }
 
-fn is_allowed_loopback_host_header(val: &str, bound_port: u16) -> bool {
-    let lower = val.to_ascii_lowercase();
-    let expected_v4 = format!("127.0.0.1:{bound_port}");
-    let expected_v6 = format!("[::1]:{bound_port}");
-    let expected_lh = format!("localhost:{bound_port}");
-    lower == expected_v4 || lower == expected_v6 || lower == expected_lh
+/// `Host` header authority policy enforced in explicit `--http` mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpHostPolicy {
+    /// Loopback TCP forwarder bound to a specific port (`127.0.0.1:<port>`, `[::1]:<port>`,
+    /// `localhost:<port>`).
+    LoopbackPort(u16),
+    /// Local Unix socket forwarder restricting `Host` strictly to loopback/localhost authority
+    /// (`localhost`, `127.0.0.1`, `[::1]`, with optional `:1..=65535`).
+    UnixSocket,
+}
+
+impl HttpHostPolicy {
+    /// Returns `true` iff `val` satisfies this `Host` authority policy.
+    pub fn is_allowed_host(self, val: &str) -> bool {
+        if !val.is_ascii() {
+            return false;
+        }
+        let lower = val.to_ascii_lowercase();
+        match self {
+            Self::LoopbackPort(bound_port) => {
+                let expected_v4 = format!("127.0.0.1:{bound_port}");
+                let expected_v6 = format!("[::1]:{bound_port}");
+                let expected_lh = format!("localhost:{bound_port}");
+                lower == expected_v4 || lower == expected_v6 || lower == expected_lh
+            }
+            Self::UnixSocket => is_allowed_unix_socket_host_header(&lower),
+        }
+    }
+}
+
+fn is_valid_strict_port(raw_port: &str) -> bool {
+    !raw_port.is_empty()
+        && raw_port.len() <= 5
+        && !raw_port.starts_with('0')
+        && raw_port.bytes().all(|b| b.is_ascii_digit())
+        && raw_port.parse::<u16>().is_ok_and(|p| p >= 1)
+}
+
+fn is_allowed_unix_socket_host_header(lower_ascii: &str) -> bool {
+    for base in ["localhost", "127.0.0.1", "[::1]"] {
+        if lower_ascii == base {
+            return true;
+        }
+        if let Some(rest) = lower_ascii.strip_prefix(base)
+            && let Some(port) = rest.strip_prefix(':')
+        {
+            return is_valid_strict_port(port);
+        }
+    }
+    false
 }
 
 /// Strictly validates a raw HTTP/1.1 request head (`head_without_terminator`, without trailing
 /// `\r\n\r\n`) against explicit `--http` browser CSRF, DNS-rebinding, and request-smuggling
 /// rules, returning `(hardened_head, body_framing)`.
 ///
-/// Rejects ambiguous `Transfer-Encoding` + `Content-Length` dual headers, duplicate conflicting
+/// Aligned with `stream_host_http.rs`: requires origin-form `target.starts_with('/')`, strictly
+/// ASCII bytes (`< 0x7F`), rejects `Upgrade` / `Connection: upgrade`, caps headers at `100`,
+/// rejects ambiguous `Transfer-Encoding` + `Content-Length` dual headers, duplicate conflicting
 /// `Content-Length` headers, and any `Transfer-Encoding` other than a single `chunked` coding
-/// fail-closed before dialing the remote peer (`#5644`).
+/// fail-closed before dialing the remote peer (`#5644`, `Sec P1-4`).
 pub fn validate_http1_request_head(
     head_without_terminator: &[u8],
-    bound_port: u16,
+    host_policy: HttpHostPolicy,
 ) -> Result<(Vec<u8>, Http1BodyFraming), HttpHeadReject> {
     if head_without_terminator.is_empty() {
         return Err(HttpHeadReject::Forbidden("empty HTTP request head"));
     }
     if head_without_terminator.contains(&0) {
         return Err(HttpHeadReject::Forbidden("NUL byte in HTTP request head"));
+    }
+    if head_without_terminator.iter().any(|&b| b >= 0x7F) {
+        return Err(HttpHeadReject::Forbidden(
+            "non-ASCII or DEL byte in HTTP request head",
+        ));
     }
     let head_str = std::str::from_utf8(head_without_terminator)
         .map_err(|_| HttpHeadReject::Forbidden("non-UTF-8 HTTP request head"))?;
@@ -736,13 +843,16 @@ pub fn validate_http1_request_head(
             "forbidden or invalid HTTP method",
         ));
     }
-    if target.is_empty() || target.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+    // Require strict origin-form request target starting with '/' (blocks absolute-form
+    // `http://...`, authority-form, and asterisk-form `*` Host bypasses).
+    if !target.starts_with('/') || target.bytes().any(|b| b <= 0x20 || b >= 0x7F) {
         return Err(HttpHeadReject::Forbidden("invalid HTTP request target"));
     }
     if version != "HTTP/1.1" && version != "HTTP/1.0" {
         return Err(HttpHeadReject::Forbidden("unsupported HTTP version"));
     }
 
+    let mut header_count: usize = 0;
     let mut host_count: usize = 0;
     let mut sec_fetch_site_count: usize = 0;
     let mut content_length: Option<u64> = None;
@@ -750,6 +860,10 @@ pub fn validate_http1_request_head(
     let mut kept_headers: Vec<&str> = Vec::new();
 
     for line in lines {
+        header_count = header_count.saturating_add(1);
+        if header_count > MAX_HTTP_MODE_HEADERS {
+            return Err(HttpHeadReject::BadRequest("too many HTTP headers"));
+        }
         if line.is_empty() {
             return Err(HttpHeadReject::Forbidden("empty line inside HTTP headers"));
         }
@@ -770,9 +884,9 @@ pub fn validate_http1_request_head(
             return Err(HttpHeadReject::Forbidden("invalid HTTP header name"));
         }
         let val = raw_val.trim_matches([' ', '\t']);
-        if val.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7F) {
+        if val.bytes().any(|b| (b < 0x20 && b != b'\t') || b >= 0x7F) {
             return Err(HttpHeadReject::Forbidden(
-                "control character in HTTP header value",
+                "control or non-ASCII character in HTTP header value",
             ));
         }
 
@@ -781,11 +895,13 @@ pub fn validate_http1_request_head(
             if host_count > 1 {
                 return Err(HttpHeadReject::Forbidden("duplicate Host header"));
             }
-            if !is_allowed_loopback_host_header(val, bound_port) {
+            if !host_policy.is_allowed_host(val) {
                 return Err(HttpHeadReject::Forbidden(
-                    "Host header does not match bound loopback address",
+                    "Host header does not match allowed loopback authority",
                 ));
             }
+        } else if name.eq_ignore_ascii_case("upgrade") {
+            return Err(HttpHeadReject::Forbidden("Upgrade header is forbidden"));
         } else if name.eq_ignore_ascii_case("origin") {
             return Err(HttpHeadReject::Forbidden("Origin header is forbidden"));
         } else if name.eq_ignore_ascii_case("sec-fetch-site") {
@@ -840,8 +956,19 @@ pub fn validate_http1_request_head(
             }
             // Re-emitted below as a single canonical `Transfer-Encoding: chunked` header.
             continue;
-        } else if name.eq_ignore_ascii_case("connection")
-            || name.eq_ignore_ascii_case("keep-alive")
+        } else if name.eq_ignore_ascii_case("connection") {
+            if val
+                .split(',')
+                .any(|tok| tok.trim_matches([' ', '\t']).eq_ignore_ascii_case("upgrade"))
+            {
+                return Err(HttpHeadReject::Forbidden(
+                    "Connection: upgrade is forbidden",
+                ));
+            }
+            // Replaced with unconditional `Connection: close` below to reinforce single-request
+            // framing alongside the unconditional client→remote QUIC FIN half-close.
+            continue;
+        } else if name.eq_ignore_ascii_case("keep-alive")
             || name.eq_ignore_ascii_case("proxy-connection")
         {
             // Replaced with unconditional `Connection: close` below to reinforce single-request
@@ -895,7 +1022,7 @@ fn find_crlf_crlf(buf: &[u8]) -> Option<usize> {
 /// the HTTP/1.1 request head and declared body framing for explicit `--http` mode.
 pub async fn read_and_validate_http1_head<R: AsyncRead + Unpin>(
     reader: &mut R,
-    bound_port: u16,
+    host_policy: HttpHostPolicy,
     timeout: Duration,
 ) -> HttpHeadInspectOutcome {
     let deadline = tokio::time::Instant::now() + timeout;
@@ -910,7 +1037,7 @@ pub async fn read_and_validate_http1_head<R: AsyncRead + Unpin>(
             }
             let head = &buf[..pos];
             let trailing = &buf[head_end..];
-            return match validate_http1_request_head(head, bound_port) {
+            return match validate_http1_request_head(head, host_policy) {
                 Ok((hardened, framing)) => {
                     let buffered_body = match framing {
                         Http1BodyFraming::Empty | Http1BodyFraming::ContentLength(0) => Vec::new(),
@@ -958,15 +1085,28 @@ struct PrefixedReader<'a, R> {
     buf: Vec<u8>,
     pos: usize,
     inner: &'a mut R,
+    read_timeout: Duration,
 }
 
 impl<'a, R: AsyncRead + Unpin> PrefixedReader<'a, R> {
-    fn new(buffered: Vec<u8>, inner: &'a mut R) -> Self {
+    fn new(buffered: Vec<u8>, inner: &'a mut R, read_timeout: Duration) -> Self {
         Self {
             buf: buffered,
             pos: 0,
             inner,
+            read_timeout,
         }
+    }
+
+    async fn read_inner_bounded(&mut self, dst: &mut [u8]) -> io::Result<usize> {
+        tokio::time::timeout(self.read_timeout, self.inner.read(dst))
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "HTTP/1.1 request body read timed out",
+                )
+            })?
     }
 
     fn compact_if_needed(&mut self) {
@@ -1025,7 +1165,7 @@ impl<'a, R: AsyncRead + Unpin> PrefixedReader<'a, R> {
             }
 
             let to_read = (max_wire_bytes - unconsumed).min(tmp.len());
-            let n = self.inner.read(&mut tmp[..to_read]).await?;
+            let n = self.read_inner_bounded(&mut tmp[..to_read]).await?;
             if n == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
@@ -1047,7 +1187,7 @@ impl<'a, R: AsyncRead + Unpin> PrefixedReader<'a, R> {
             self.compact_if_needed();
         }
         while filled < 2 {
-            let n = self.inner.read(&mut out[filled..]).await?;
+            let n = self.read_inner_bounded(&mut out[filled..]).await?;
             if n == 0 {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
@@ -1078,7 +1218,7 @@ impl<'a, R: AsyncRead + Unpin> PrefixedReader<'a, R> {
             let mut scratch = vec![0u8; SPLICE_BUF_BYTES];
             while remaining > 0 {
                 let to_read = remaining.min(scratch.len() as u64) as usize;
-                let n = self.inner.read(&mut scratch[..to_read]).await?;
+                let n = self.read_inner_bounded(&mut scratch[..to_read]).await?;
                 if n == 0 {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
@@ -1170,11 +1310,27 @@ fn validate_chunk_trailer_line(line: &[u8]) -> io::Result<()> {
 }
 
 /// Forwards a single validated HTTP/1.1 request (head + exact declared body framing) to `writer`,
-/// stopping strictly at the end of the declared body so any pipelined trailing bytes are ignored.
+/// stopping strictly at the end of the declared body so any pipelined trailing bytes are ignored,
+/// enforcing [`HTTP_MODE_BODY_READ_TIMEOUT`] per body read to prevent body slowloris (`Sec P1-4`).
 pub async fn forward_http1_request<R, W>(
     writer: &mut W,
     local_read: &mut R,
     validated: ValidatedHttp1Request,
+) -> io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    forward_http1_request_with_timeout(writer, local_read, validated, HTTP_MODE_BODY_READ_TIMEOUT)
+        .await
+}
+
+/// Like [`forward_http1_request`], with an explicit per-read body idle timeout (useful in tests).
+pub async fn forward_http1_request_with_timeout<R, W>(
+    writer: &mut W,
+    local_read: &mut R,
+    validated: ValidatedHttp1Request,
+    body_read_timeout: Duration,
 ) -> io::Result<()>
 where
     R: AsyncRead + Unpin,
@@ -1185,11 +1341,13 @@ where
     match validated.framing {
         Http1BodyFraming::Empty | Http1BodyFraming::ContentLength(0) => Ok(()),
         Http1BodyFraming::ContentLength(len) => {
-            let mut reader = PrefixedReader::new(validated.buffered_body, local_read);
+            let mut reader =
+                PrefixedReader::new(validated.buffered_body, local_read, body_read_timeout);
             reader.copy_exact(len, writer).await
         }
         Http1BodyFraming::Chunked => {
-            let mut reader = PrefixedReader::new(validated.buffered_body, local_read);
+            let mut reader =
+                PrefixedReader::new(validated.buffered_body, local_read, body_read_timeout);
             loop {
                 let (size_line, _) = reader.read_crlf_line(MAX_HTTP_CHUNK_LINE_BYTES).await?;
                 let chunk_size = parse_chunk_size_line(&size_line)?;
@@ -1285,9 +1443,24 @@ pub async fn splice_quic_and_http1_stream<R, W>(
 
     let io_err_b = io_err_cancel.clone();
     let local_to_quic = async move {
+        let stopped = send_guard.send.stopped();
+        tokio::pin!(stopped);
         let fwd_res = tokio::select! {
             biased;
             _ = io_err_b.cancelled() => return,
+            stop_res = &mut stopped => {
+                match stop_res {
+                    Ok(_) => {
+                        // Peer sent STOP_SENDING (e.g. early HTTP 413/400/401/502): exit cleanly
+                        // without cancelling io_err_b so quic_to_local drains the error response!
+                        return;
+                    }
+                    Err(_) => {
+                        io_err_b.cancel();
+                        return;
+                    }
+                }
+            }
             res = forward_http1_request(&mut send_guard.send, &mut local_read, validated) => res,
         };
         match fwd_res {
@@ -1296,6 +1469,10 @@ pub async fn splice_quic_and_http1_stream<R, W>(
                 // HTTP/1.1 request body so keep-alive / pipelined 2nd requests can never reach
                 // the upstream server even if it ignores `Connection: close`.
                 let _ = send_guard.send.finish();
+            }
+            Err(err) if is_write_stopped_io_err(&err) => {
+                // Peer sent STOP_SENDING while writing request body; exit cleanly without
+                // cancelling io_err_b so quic_to_local drains the early HTTP error response.
             }
             Err(_) => {
                 io_err_b.cancel();
@@ -1638,6 +1815,7 @@ impl StreamLocalForwarder {
     pub fn start_unix(
         bind_path: &Path,
         dial_guard: &DialGuard,
+        http_mode: bool,
         stream_conn: Arc<StreamClientConnection>,
         preamble: StreamBindPreamble,
     ) -> anyhow::Result<Self> {
@@ -1647,6 +1825,7 @@ impl StreamLocalForwarder {
             listener,
             expected_uid,
             unlink_guard,
+            http_mode,
             stream_conn,
             preamble,
         ))
@@ -1658,6 +1837,7 @@ impl StreamLocalForwarder {
     pub fn start_unix_pre_registered(
         bind_path: &Path,
         dial_guard: &DialGuard,
+        http_mode: bool,
         stream_conn: Arc<StreamClientConnection>,
         preamble: StreamBindPreamble,
     ) -> anyhow::Result<Self> {
@@ -1667,6 +1847,7 @@ impl StreamLocalForwarder {
             listener,
             expected_uid,
             unlink_guard,
+            http_mode,
             stream_conn,
             preamble,
         ))
@@ -1677,6 +1858,7 @@ impl StreamLocalForwarder {
         listener: tokio::net::UnixListener,
         expected_uid: u32,
         unlink_guard: HardenedUnixSocketGuard,
+        http_mode: bool,
         stream_conn: Arc<StreamClientConnection>,
         preamble: StreamBindPreamble,
     ) -> Self {
@@ -1728,6 +1910,47 @@ impl StreamLocalForwarder {
                         let conn_direct_loss = direct_loss.clone();
                         active.spawn(async move {
                             let _permit = permit;
+                            let (mut local_read, mut local_write) = stream.into_split();
+
+                            let validated_http = if http_mode {
+                                let outcome = tokio::select! {
+                                    biased;
+                                    _ = conn_cancel.cancelled() => return,
+                                    _ = conn_direct_loss.cancelled() => return,
+                                    res = read_and_validate_http1_head(
+                                        &mut local_read,
+                                        HttpHostPolicy::UnixSocket,
+                                        HTTP_MODE_HEAD_READ_TIMEOUT,
+                                    ) => res,
+                                };
+                                match outcome {
+                                    HttpHeadInspectOutcome::Allowed(v) => Some(v),
+                                    HttpHeadInspectOutcome::EmptyEof => return,
+                                    HttpHeadInspectOutcome::BadRequest(reason) => {
+                                        debug!(reason, "rejected malformed/ambiguous --http UDS request before remote dial");
+                                        let _ = tokio::time::timeout(Duration::from_secs(1), async {
+                                            let _ = local_write.write_all(HTTP_400_BAD_REQUEST_RESPONSE).await;
+                                            let _ = local_write.flush().await;
+                                            let _ = local_write.shutdown().await;
+                                        })
+                                        .await;
+                                        return;
+                                    }
+                                    HttpHeadInspectOutcome::Forbidden(reason) => {
+                                        debug!(reason, "blocked local --http UDS request before remote dial");
+                                        let _ = tokio::time::timeout(Duration::from_secs(1), async {
+                                            let _ = local_write.write_all(HTTP_403_FORBIDDEN_RESPONSE).await;
+                                            let _ = local_write.flush().await;
+                                            let _ = local_write.shutdown().await;
+                                        })
+                                        .await;
+                                        return;
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+
                             let combined_cancel = conn_cancel.child_token();
                             let watch_loss = combined_cancel.clone();
                             let loss_bridge = tokio::spawn(async move {
@@ -1743,19 +1966,40 @@ impl StreamLocalForwarder {
                                 res = conn_ref.open_bound_stream(&preamble_clone) => res,
                             };
                             let Ok((send, recv)) = bound else {
+                                if http_mode && !combined_cancel.is_cancelled() {
+                                    let _ = tokio::time::timeout(Duration::from_secs(1), async {
+                                        let _ = local_write
+                                            .write_all(HTTP_503_SERVICE_UNAVAILABLE_RESPONSE)
+                                            .await;
+                                        let _ = local_write.flush().await;
+                                        let _ = local_write.shutdown().await;
+                                    })
+                                    .await;
+                                }
                                 loss_bridge.abort();
                                 return;
                             };
-                            let (local_read, local_write) = stream.into_split();
-                            splice_quic_and_stream(
-                                send,
-                                recv,
-                                local_read,
-                                local_write,
-                                Vec::new(),
-                                combined_cancel,
-                            )
-                            .await;
+                            if let Some(validated) = validated_http {
+                                splice_quic_and_http1_stream(
+                                    send,
+                                    recv,
+                                    local_read,
+                                    local_write,
+                                    validated,
+                                    combined_cancel,
+                                )
+                                .await;
+                            } else {
+                                splice_quic_and_stream(
+                                    send,
+                                    recv,
+                                    local_read,
+                                    local_write,
+                                    Vec::new(),
+                                    combined_cancel,
+                                )
+                                .await;
+                            }
                             loss_bridge.abort();
                         });
                     }
@@ -1846,7 +2090,7 @@ async fn handle_local_tcp_client(
             _ = conn_direct_loss.cancelled() => return,
             res = read_and_validate_http1_head(
                 &mut local_read,
-                bound_addr.port(),
+                HttpHostPolicy::LoopbackPort(bound_addr.port()),
                 HTTP_MODE_HEAD_READ_TIMEOUT,
             ) => res,
         };
@@ -2050,8 +2294,12 @@ mod tests {
             ),
         ] {
             let mut slice = valid.as_bytes();
-            let outcome =
-                read_and_validate_http1_head(&mut slice, port, Duration::from_secs(1)).await;
+            let outcome = read_and_validate_http1_head(
+                &mut slice,
+                HttpHostPolicy::LoopbackPort(port),
+                Duration::from_secs(1),
+            )
+            .await;
             match outcome {
                 HttpHeadInspectOutcome::Allowed(validated) => {
                     let s = String::from_utf8_lossy(&validated.head);
@@ -2108,8 +2356,12 @@ mod tests {
         ];
         for bad in &rejected {
             let mut slice = bad.as_bytes();
-            let outcome =
-                read_and_validate_http1_head(&mut slice, port, Duration::from_secs(1)).await;
+            let outcome = read_and_validate_http1_head(
+                &mut slice,
+                HttpHostPolicy::LoopbackPort(port),
+                Duration::from_secs(1),
+            )
+            .await;
             assert!(
                 matches!(outcome, HttpHeadInspectOutcome::Forbidden(_)),
                 "expected Forbidden for {bad:?}, got {outcome:?}"
@@ -2122,7 +2374,12 @@ mod tests {
         oversized.push_str("\r\n\r\n");
         let mut slice = oversized.as_bytes();
         assert!(matches!(
-            read_and_validate_http1_head(&mut slice, port, Duration::from_secs(1)).await,
+            read_and_validate_http1_head(
+                &mut slice,
+                HttpHostPolicy::LoopbackPort(port),
+                Duration::from_secs(1),
+            )
+            .await,
             HttpHeadInspectOutcome::Forbidden(_)
         ));
     }
@@ -2171,8 +2428,12 @@ mod tests {
 
         for bad in &bad_framing {
             let mut slice = bad.as_bytes();
-            let outcome =
-                read_and_validate_http1_head(&mut slice, port, Duration::from_secs(1)).await;
+            let outcome = read_and_validate_http1_head(
+                &mut slice,
+                HttpHostPolicy::LoopbackPort(port),
+                Duration::from_secs(1),
+            )
+            .await;
             assert!(
                 matches!(outcome, HttpHeadInspectOutcome::BadRequest(_)),
                 "expected BadRequest for {bad:?}, got {outcome:?}"
@@ -2200,7 +2461,7 @@ mod tests {
 
             let validated = match read_and_validate_http1_head(
                 &mut client_rx,
-                port,
+                HttpHostPolicy::LoopbackPort(port),
                 Duration::from_secs(1),
             )
             .await
@@ -2243,7 +2504,7 @@ mod tests {
 
             let validated = match read_and_validate_http1_head(
                 &mut client_rx,
-                port,
+                HttpHostPolicy::LoopbackPort(port),
                 Duration::from_secs(1),
             )
             .await
@@ -2300,7 +2561,7 @@ mod tests {
 
             let validated = match read_and_validate_http1_head(
                 &mut client_rx,
-                port,
+                HttpHostPolicy::LoopbackPort(port),
                 Duration::from_secs(1),
             )
             .await
@@ -2453,7 +2714,7 @@ mod tests {
         use hogman_net::ensure_crypto_provider;
         use hogman_net::stream::{StreamBindAck, StreamBindPreamble};
         use hogman_net::transport::PenTransport;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::io::AsyncReadExt;
 
         const {
             assert!(
@@ -2614,5 +2875,476 @@ mod tests {
         let _ = srv_task.await;
         cli_ep.shutdown().await;
         srv_ep.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn dx_p0_1_stop_sending_early_413_response_is_not_truncated_and_releases_permit() {
+        use hogman_net::endpoint::{CaRootMode, ManagedPenEndpoint, PenEndpointConfig};
+        use hogman_net::ensure_crypto_provider;
+        use hogman_net::stream::{StreamBindAck, StreamBindPreamble};
+        use hogman_net::transport::PenTransport;
+        use tokio::io::AsyncReadExt;
+
+        ensure_crypto_provider();
+        let pen_id = [0x62; 32];
+
+        let mut srv_cfg = PenEndpointConfig::new(pen_id, [21u8; 32], Vec::new());
+        srv_cfg.allow_relay_disabled = true;
+        srv_cfg.ca_mode = CaRootMode::Embedded {
+            extra_roots: Vec::new(),
+        };
+        srv_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+        srv_cfg.alpns = vec![hogman_dag::ALPN_STREAM.to_vec()];
+
+        let mut cli_cfg = PenEndpointConfig::new(pen_id, [22u8; 32], Vec::new());
+        cli_cfg.allow_relay_disabled = true;
+        cli_cfg.ca_mode = CaRootMode::Embedded {
+            extra_roots: Vec::new(),
+        };
+        cli_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+
+        let srv_ep = ManagedPenEndpoint::bind(srv_cfg).await.unwrap();
+        let cli_ep = ManagedPenEndpoint::bind(cli_cfg).await.unwrap();
+        let srv_addr = srv_ep.local_addr();
+
+        let body_413 = "payload exceeds 64 KiB limit — full early error body must arrive intact!\n"
+            .repeat(64);
+        let full_413_response = format!(
+            "HTTP/1.1 413 Payload Too Large\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body_413.len(),
+            body_413
+        );
+        let expected_413 = full_413_response.clone();
+
+        let srv_cancel = CancellationToken::new();
+        let srv_cancel_c = srv_cancel.clone();
+        let srv_ep_c = srv_ep.clone();
+        let srv_task = tokio::spawn(async move {
+            let incoming = srv_ep_c.endpoint().accept().await.expect("incoming");
+            let conn = incoming.await.expect("accept");
+            for _ in 0..2 {
+                let (mut send, mut recv) = conn.accept_bi().await.expect("accept_bi");
+                let resp = full_413_response.clone();
+                tokio::spawn(async move {
+                    let _preamble = StreamBindPreamble::read_from_with_timeout(
+                        &mut recv,
+                        Duration::from_secs(5),
+                    )
+                    .await
+                    .expect("preamble");
+                    StreamBindAck::ok().write_to(&mut send).await.expect("ack");
+
+                    // Read only a small prefix, then immediately send STOP_SENDING(0) and write
+                    // the full early 413 response + FIN (simulating stream_host_http or backend
+                    // rejecting an oversized body before reading it all).
+                    let mut prefix = [0u8; 64];
+                    let _ = recv.read(&mut prefix).await;
+                    let _ = recv.stop(VarInt::from_u32(0));
+                    send.write_all(resp.as_bytes()).await.expect("write 413");
+                    send.finish().expect("finish 413");
+                });
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(3), srv_cancel_c.cancelled()).await;
+        });
+
+        let cli_conn = Arc::new(
+            StreamClientConnection::connect(&cli_ep, &srv_addr, false)
+                .await
+                .expect("connect"),
+        );
+        let preamble = StreamBindPreamble::new("upload-svc").unwrap();
+
+        // 1. Direct `splice_quic_and_stream` test (client does NOT close local_read while server
+        //    sends STOP_SENDING + 413 response — splice must finish cleanly without hanging and
+        //    return the COMPLETE untruncated 413 response!).
+        {
+            let (send, recv) = cli_conn.open_bound_stream(&preamble).await.unwrap();
+            let (client_side, splice_side) = tokio::io::duplex(256 * 1024);
+            let (splice_read, splice_write) = tokio::io::split(splice_side);
+            let splice_cancel = CancellationToken::new();
+            let splice_task = tokio::spawn(splice_quic_and_stream(
+                send,
+                recv,
+                splice_read,
+                splice_write,
+                b"POST /upload HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Length: 1048576\r\n\r\n"
+                    .to_vec(),
+                splice_cancel,
+            ));
+
+            // Keep client write half OPEN (stalled uploader) while reading the early 413 response!
+            let (mut client_read, _client_write_held_open) = tokio::io::split(client_side);
+            let mut got = Vec::new();
+            tokio::time::timeout(Duration::from_secs(3), client_read.read_to_end(&mut got))
+                .await
+                .expect("client must read complete 413 to EOF even while holding write side open")
+                .expect("read_to_end ok");
+            assert_eq!(
+                String::from_utf8(got).unwrap(),
+                expected_413,
+                "early 413 response MUST NOT be truncated on STOP_SENDING"
+            );
+            // Splice task MUST exit promptly (releasing any caller semaphore permit)!
+            tokio::time::timeout(Duration::from_secs(3), splice_task)
+                .await
+                .expect("splice_quic_and_stream must exit promptly after STOP_SENDING + response EOF (no permit leak)")
+                .expect("splice task ok");
+        }
+
+        // 2. `--http` `splice_quic_and_http1_stream` test (client trickles a huge Content-Length
+        //    body while server sends STOP_SENDING + 413 -> full 413 arrives untruncated and task exits).
+        {
+            let (send, recv) = cli_conn.open_bound_stream(&preamble).await.unwrap();
+            let (client_side, splice_side) = tokio::io::duplex(256 * 1024);
+            let (splice_read, splice_write) = tokio::io::split(splice_side);
+            let validated = ValidatedHttp1Request {
+                head: b"POST /upload HTTP/1.1\r\nHost: 127.0.0.1:8080\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n"
+                    .to_vec(),
+                framing: Http1BodyFraming::ContentLength(1_048_576),
+                buffered_body: vec![b'X'; 256],
+            };
+            let splice_task = tokio::spawn(splice_quic_and_http1_stream(
+                send,
+                recv,
+                splice_read,
+                splice_write,
+                validated,
+                CancellationToken::new(),
+            ));
+
+            let (mut client_read, _client_write_held_open) = tokio::io::split(client_side);
+            let mut got = Vec::new();
+            tokio::time::timeout(Duration::from_secs(3), client_read.read_to_end(&mut got))
+                .await
+                .expect("HTTP client must read complete 413 to EOF")
+                .expect("read_to_end ok");
+            assert_eq!(
+                String::from_utf8(got).unwrap(),
+                expected_413,
+                "early 413 response in --http mode MUST NOT be truncated on STOP_SENDING"
+            );
+            tokio::time::timeout(Duration::from_secs(3), splice_task)
+                .await
+                .expect("splice_quic_and_http1_stream must exit promptly after STOP_SENDING + response EOF")
+                .expect("splice task ok");
+        }
+
+        srv_cancel.cancel();
+        cli_conn.close(b"done");
+        let _ = srv_task.await;
+        cli_ep.shutdown().await;
+        srv_ep.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn sec_p1_4_http_host_policy_unix_socket_alignment_and_body_timeout() {
+        // 1. HttpHostPolicy::UnixSocket accepts strictly loopback/localhost authorities.
+        for valid_host in [
+            "localhost",
+            "LOCALHOST",
+            "localhost:11434",
+            "127.0.0.1",
+            "127.0.0.1:8080",
+            "[::1]",
+            "[::1]:65535",
+            "localhost:1",
+        ] {
+            let req = format!("GET /api/tags HTTP/1.1\r\nHost: {valid_host}\r\n\r\n");
+            let mut slice = req.as_bytes();
+            let outcome = read_and_validate_http1_head(
+                &mut slice,
+                HttpHostPolicy::UnixSocket,
+                Duration::from_secs(1),
+            )
+            .await;
+            assert!(
+                matches!(outcome, HttpHeadInspectOutcome::Allowed(_)),
+                "expected Allowed for UDS Host {valid_host:?}, got {outcome:?}"
+            );
+        }
+
+        for bad_host in [
+            "evil.example",
+            "evil.example:8080",
+            "127.0.0.2",
+            "127.0.0.1:0",
+            "127.0.0.1:65536",
+            "127.0.0.1:080",
+            "localhost:",
+            "localhost.",
+            "::1",
+            "[::ffff:127.0.0.1]",
+            "user@localhost",
+            "localhost/foo",
+        ] {
+            let req = format!("GET / HTTP/1.1\r\nHost: {bad_host}\r\n\r\n");
+            let mut slice = req.as_bytes();
+            let outcome = read_and_validate_http1_head(
+                &mut slice,
+                HttpHostPolicy::UnixSocket,
+                Duration::from_secs(1),
+            )
+            .await;
+            assert!(
+                matches!(outcome, HttpHeadInspectOutcome::Forbidden(_)),
+                "expected Forbidden for UDS Host {bad_host:?}, got {outcome:?}"
+            );
+        }
+
+        // 2. Origin-form target, ASCII-only, Upgrade / Connection: upgrade, and 100-header cap.
+        for bad_req in [
+            b"GET http://localhost/api/tags HTTP/1.1\r\nHost: localhost\r\n\r\n".to_vec(),
+            b"OPTIONS * HTTP/1.1\r\nHost: localhost\r\n\r\n".to_vec(),
+            b"GET /caf\xc3\xa9 HTTP/1.1\r\nHost: localhost\r\n\r\n".to_vec(),
+            b"GET / HTTP/1.1\r\nHost: localhost\r\nX-Note: caf\xc3\xa9\r\n\r\n".to_vec(),
+            b"GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\n\r\n".to_vec(),
+            b"GET /ws HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive, Upgrade\r\n\r\n"
+                .to_vec(),
+        ] {
+            let mut slice = bad_req.as_slice();
+            let outcome = read_and_validate_http1_head(
+                &mut slice,
+                HttpHostPolicy::UnixSocket,
+                Duration::from_secs(1),
+            )
+            .await;
+            assert!(
+                matches!(outcome, HttpHeadInspectOutcome::Forbidden(_)),
+                "expected Forbidden for {:?}, got {outcome:?}",
+                String::from_utf8_lossy(&bad_req)
+            );
+        }
+
+        // 100 headers allowed (1 Host + 99 custom), 101 headers rejected!
+        let mut ok_100 = String::from("GET / HTTP/1.1\r\nHost: localhost\r\n");
+        for i in 0..99 {
+            ok_100.push_str(&format!("X-H{i}: v\r\n"));
+        }
+        ok_100.push_str("\r\n");
+        let mut slice = ok_100.as_bytes();
+        assert!(matches!(
+            read_and_validate_http1_head(
+                &mut slice,
+                HttpHostPolicy::UnixSocket,
+                Duration::from_secs(1),
+            )
+            .await,
+            HttpHeadInspectOutcome::Allowed(_)
+        ));
+
+        let mut bad_101 = String::from("GET / HTTP/1.1\r\nHost: localhost\r\n");
+        for i in 0..100 {
+            bad_101.push_str(&format!("X-H{i}: v\r\n"));
+        }
+        bad_101.push_str("\r\n");
+        let mut slice = bad_101.as_bytes();
+        assert!(matches!(
+            read_and_validate_http1_head(
+                &mut slice,
+                HttpHostPolicy::UnixSocket,
+                Duration::from_secs(1),
+            )
+            .await,
+            HttpHeadInspectOutcome::BadRequest(_)
+        ));
+
+        // 3. Body slowloris timeout in `forward_http1_request_with_timeout`.
+        let (_client_tx_stalled, mut client_rx) = tokio::io::duplex(4096);
+        let validated = ValidatedHttp1Request {
+            head: b"POST /slow HTTP/1.1\r\nHost: localhost\r\nContent-Length: 100\r\nConnection: close\r\n\r\n"
+                .to_vec(),
+            framing: Http1BodyFraming::ContentLength(100),
+            buffered_body: Vec::new(),
+        };
+        let mut sink = Vec::new();
+        let err = forward_http1_request_with_timeout(
+            &mut sink,
+            &mut client_rx,
+            validated,
+            Duration::from_millis(80),
+        )
+        .await
+        .expect_err("stalled body read must time out");
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sec_p1_4_unix_socket_http_mode_forwarder_enforces_host_and_returns_503_on_denied() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use hogman_net::endpoint::{CaRootMode, ManagedPenEndpoint, PenEndpointConfig};
+        use hogman_net::ensure_crypto_provider;
+        use hogman_net::stream::{StreamBindAck, StreamBindPreamble};
+        use hogman_net::transport::PenTransport;
+
+        ensure_crypto_provider();
+        let pen_id = [0x63; 32];
+        let mut srv_cfg = PenEndpointConfig::new(pen_id, [31u8; 32], Vec::new());
+        srv_cfg.allow_relay_disabled = true;
+        srv_cfg.ca_mode = CaRootMode::Embedded {
+            extra_roots: Vec::new(),
+        };
+        srv_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+        srv_cfg.alpns = vec![hogman_dag::ALPN_STREAM.to_vec()];
+
+        let mut cli_cfg = PenEndpointConfig::new(pen_id, [32u8; 32], Vec::new());
+        cli_cfg.allow_relay_disabled = true;
+        cli_cfg.ca_mode = CaRootMode::Embedded {
+            extra_roots: Vec::new(),
+        };
+        cli_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+
+        let srv_ep = ManagedPenEndpoint::bind(srv_cfg).await.unwrap();
+        let cli_ep = ManagedPenEndpoint::bind(cli_cfg).await.unwrap();
+        let srv_addr = srv_ep.local_addr();
+
+        let remote_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let remote_hits_c = Arc::clone(&remote_hits);
+        let srv_cancel = CancellationToken::new();
+        let srv_cancel_c = srv_cancel.clone();
+        let srv_ep_c = srv_ep.clone();
+        let srv_task = tokio::spawn(async move {
+            loop {
+                let incoming = tokio::select! {
+                    _ = srv_cancel_c.cancelled() => break,
+                    inc = srv_ep_c.endpoint().accept() => match inc {
+                        Some(inc) => inc,
+                        None => break,
+                    }
+                };
+                let conn = match incoming.await {
+                    Ok(c) => c,
+                    Err(_) => continue,
+                };
+                let hits = Arc::clone(&remote_hits_c);
+                let conn_cancel = srv_cancel_c.clone();
+                tokio::spawn(async move {
+                    loop {
+                        let bi = tokio::select! {
+                            _ = conn_cancel.cancelled() => break,
+                            res = conn.accept_bi() => match res {
+                                Ok(pair) => pair,
+                                Err(_) => break,
+                            }
+                        };
+                        let hits_i = Arc::clone(&hits);
+                        tokio::spawn(async move {
+                            let (mut send, mut recv) = bi;
+                            let Ok(preamble) = StreamBindPreamble::read_from_with_timeout(
+                                &mut recv,
+                                Duration::from_secs(5),
+                            )
+                            .await
+                            else {
+                                return;
+                            };
+                            hits_i.fetch_add(1, Ordering::SeqCst);
+                            if preamble.service == "deny-uds" {
+                                let _ = StreamBindAck::denied().write_to(&mut send).await;
+                                let _ = send.finish();
+                                return;
+                            }
+                            let _ = StreamBindAck::ok().write_to(&mut send).await;
+                            let _ = recv.read_to_end(64 * 1024).await;
+                            let _ = send
+                                .write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nuds-ok",
+                                )
+                                .await;
+                            let _ = send.finish();
+                        });
+                    }
+                });
+            }
+        });
+
+        let mut rnd = [0u8; 6];
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("hm-uds-http-{}", hex::encode(rnd)));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let dg = DialGuard::new();
+
+        let conn_ok = Arc::new(
+            StreamClientConnection::connect(&cli_ep, &srv_addr, false)
+                .await
+                .unwrap(),
+        );
+        let sock_ok = dir.join("ok.sock");
+        let fwd_ok = StreamLocalForwarder::start_unix(
+            &sock_ok,
+            &dg,
+            true,
+            Arc::clone(&conn_ok),
+            StreamBindPreamble::new("ok-uds").unwrap(),
+        )
+        .unwrap();
+
+        // 1. Evil Host MUST return 403 WITHOUT hitting remote!
+        {
+            let mut u = tokio::net::UnixStream::connect(&sock_ok).await.unwrap();
+            u.write_all(b"GET / HTTP/1.1\r\nHost: evil.example\r\n\r\n")
+                .await
+                .unwrap();
+            let mut resp = Vec::new();
+            u.read_to_end(&mut resp).await.unwrap();
+            assert!(
+                String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 403 Forbidden"),
+                "got: {:?}",
+                String::from_utf8_lossy(&resp)
+            );
+            assert_eq!(remote_hits.load(Ordering::SeqCst), 0);
+        }
+
+        // 2. Valid localhost Host succeeds and reaches remote!
+        {
+            let mut u = tokio::net::UnixStream::connect(&sock_ok).await.unwrap();
+            u.write_all(b"GET /api/tags HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                .await
+                .unwrap();
+            let mut resp = Vec::new();
+            u.read_to_end(&mut resp).await.unwrap();
+            let s = String::from_utf8_lossy(&resp);
+            assert!(
+                s.starts_with("HTTP/1.1 200 OK") && s.ends_with("\r\n\r\nuds-ok"),
+                "got: {s:?}"
+            );
+            assert_eq!(remote_hits.load(Ordering::SeqCst), 1);
+        }
+        fwd_ok.shutdown().await;
+
+        // 3. Denied remote bind in UDS `--http` mode returns clean 503!
+        let sock_deny = dir.join("deny.sock");
+        let fwd_deny = StreamLocalForwarder::start_unix(
+            &sock_deny,
+            &dg,
+            true,
+            Arc::clone(&conn_ok),
+            StreamBindPreamble::new("deny-uds").unwrap(),
+        )
+        .unwrap();
+        {
+            let mut u = tokio::net::UnixStream::connect(&sock_deny).await.unwrap();
+            u.write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1:11434\r\n\r\n")
+                .await
+                .unwrap();
+            let mut resp = Vec::new();
+            u.read_to_end(&mut resp).await.unwrap();
+            assert!(
+                String::from_utf8_lossy(&resp).starts_with("HTTP/1.1 503 Service Unavailable"),
+                "got: {:?}",
+                String::from_utf8_lossy(&resp)
+            );
+        }
+        fwd_deny.shutdown().await;
+
+        srv_cancel.cancel();
+        conn_ok.close(b"done");
+        let _ = srv_task.await;
+        cli_ep.shutdown().await;
+        srv_ep.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

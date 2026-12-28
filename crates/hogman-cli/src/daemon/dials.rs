@@ -35,10 +35,10 @@ use crate::state::validate_control_plane_url;
 use crate::stream_forward::{
     HTTP_400_BAD_REQUEST_RESPONSE, HTTP_403_FORBIDDEN_RESPONSE,
     HTTP_503_SERVICE_UNAVAILABLE_RESPONSE, HTTP_MODE_HEAD_READ_TIMEOUT, HttpHeadInspectOutcome,
-    MAX_LOCAL_STREAM_FORWARD_CONNS, RAW_TCP_PREFIX_INSPECT_TIMEOUT, RawTcpInspectOutcome,
-    StreamClientConnection, StreamOpenError, ValidatedHttp1Request, build_stream_bind_preamble,
-    inspect_raw_tcp_initial_bytes, read_and_validate_http1_head, splice_quic_and_http1_stream,
-    splice_quic_and_stream,
+    HttpHostPolicy, MAX_LOCAL_STREAM_FORWARD_CONNS, RAW_TCP_PREFIX_INSPECT_TIMEOUT,
+    RawTcpInspectOutcome, StreamClientConnection, StreamOpenError, ValidatedHttp1Request,
+    build_stream_bind_preamble, inspect_raw_tcp_initial_bytes, read_and_validate_http1_head,
+    splice_quic_and_http1_stream, splice_quic_and_stream,
 };
 #[cfg(unix)]
 use crate::stream_forward::{HardenedUnixSocketGuard, bind_hardened_stream_unix_listener_pre_registered};
@@ -254,12 +254,6 @@ impl LocalDialSpec {
                 DialBindTarget::Tcp(SocketAddr::new(canonical_ip, addr.port()))
             }
             (None, Some(raw_unix)) => {
-                if self.http_mode {
-                    bail!(
-                        "dial {:?} http_mode is forbidden when bind_unix is set (only valid with bind_tcp)",
-                        name
-                    );
-                }
                 if raw_unix.starts_with("unix://") {
                     bail!(
                         "dial {:?} bind_unix must be a raw absolute filesystem path, not a unix:// URL",
@@ -679,6 +673,7 @@ pub(super) struct DialSupervisor {
     endpoint: Arc<ManagedPenEndpoint>,
     routes: Arc<RwLock<LivePenRouteTable>>,
     routes_version: watch::Sender<u64>,
+    pen_cancel: CancellationToken,
     dial_guard: DialGuard,
     event_bus: DaemonEventBus,
     allow_insecure_http: bool,
@@ -696,6 +691,7 @@ impl DialSupervisor {
         endpoint: Arc<ManagedPenEndpoint>,
         routes: Arc<RwLock<LivePenRouteTable>>,
         routes_version: watch::Sender<u64>,
+        pen_cancel: CancellationToken,
         dial_guard: DialGuard,
         event_bus: DaemonEventBus,
         allow_insecure_http: bool,
@@ -707,6 +703,7 @@ impl DialSupervisor {
             endpoint,
             routes,
             routes_version,
+            pen_cancel,
             dial_guard,
             event_bus,
             allow_insecure_http,
@@ -813,7 +810,7 @@ impl DialSupervisor {
                 continue;
             };
 
-            let dial_cancel = CancellationToken::new();
+            let dial_cancel = self.pen_cancel.child_token();
             let stop_reason = Arc::new(std::sync::Mutex::new(None));
             let (ready_tx, ready_rx) = oneshot::channel();
 
@@ -838,7 +835,9 @@ impl DialSupervisor {
                 group_id: self.group_id,
                 endpoint: Arc::clone(&self.endpoint),
                 routes: Arc::clone(&self.routes),
+                routes_version: self.routes_version.clone(),
                 routes_rx: self.routes_version.subscribe(),
+                pen_cancel: self.pen_cancel.clone(),
                 inner: Arc::clone(inner),
                 dial_guard: self.dial_guard.clone(),
                 event_bus: self.event_bus.clone(),
@@ -903,7 +902,9 @@ struct ManagedDialContext {
     group_id: GroupId,
     endpoint: Arc<ManagedPenEndpoint>,
     routes: Arc<RwLock<LivePenRouteTable>>,
+    routes_version: watch::Sender<u64>,
     routes_rx: watch::Receiver<u64>,
+    pen_cancel: CancellationToken,
     inner: Arc<DaemonInner>,
     dial_guard: DialGuard,
     event_bus: DaemonEventBus,
@@ -957,6 +958,8 @@ struct DialSharedState {
     group_id: GroupId,
     endpoint: Arc<ManagedPenEndpoint>,
     routes: Arc<RwLock<LivePenRouteTable>>,
+    routes_version: watch::Sender<u64>,
+    pen_cancel: CancellationToken,
     inner: Arc<DaemonInner>,
     event_bus: DaemonEventBus,
     allow_insecure_http: bool,
@@ -1116,10 +1119,29 @@ impl DialSharedState {
             .min(self.timings.backoff_max)
     }
 
+    /// Resolves as soon as the target peer is revoked or demoted (`is_host=false`) in the live
+    /// Layer-0 route table, used to abort in-flight `connect()` / `open_bi()` calls immediately
+    /// (`Sec P0-3`).
+    async fn wait_for_peer_authority_revoked(
+        &self,
+        routes_rx: &mut watch::Receiver<u64>,
+    ) -> &'static str {
+        loop {
+            match self.evaluate_peer_authority() {
+                PeerAuthorityStatus::PeerRevoked => return "peer_revoked",
+                PeerAuthorityStatus::PeerNotHost => return "peer_not_host",
+                PeerAuthorityStatus::ActiveHost { .. } => {}
+            }
+            if routes_rx.changed().await.is_err() {
+                return "peer_revoked";
+            }
+        }
+    }
+
     /// Acquires or lazily connects the cached `StreamClientConnection` and opens one bound
     /// `ALPN_STREAM` bi-stream, implementing `RT-2` (uniform `Denied` does NOT kill cached conn
-    /// or wedge dial) and `RT-6` (1 transparent reconnect on transport error + exponential
-    /// backoff on repeated failures).
+    /// or wedge dial), `RT-6` (1 transparent reconnect on transport error + exponential backoff
+    /// on repeated failures), and `Sec P0-3` (in-flight `connect()` revocation TOCTOU protection).
     async fn open_lazy_stream(
         self: &Arc<Self>,
         dial_cancel: &CancellationToken,
@@ -1133,6 +1155,8 @@ impl DialSharedState {
         ),
         (),
     > {
+        let mut routes_rx = self.routes_version.subscribe();
+
         // 1. Always verify Layer-0 authority BEFORE touching the network (`RT-2`).
         let (_peer_addr, gossip_cbor) = match self.evaluate_peer_authority() {
             PeerAuthorityStatus::ActiveHost {
@@ -1185,12 +1209,24 @@ impl DialSharedState {
             let open_res = tokio::select! {
                 biased;
                 _ = dial_cancel.cancelled() => return Err(()),
+                _ = self.pen_cancel.cancelled() => return Err(()),
                 _ = streams_cancel.cancelled() => return Err(()),
+                reason = self.wait_for_peer_authority_revoked(&mut routes_rx) => {
+                    self.enforce_layer0_denied(reason).await;
+                    return Err(());
+                }
                 res = conn.open_bound_stream_typed(&preamble) => res,
             };
             match open_res {
-                Ok((send, recv)) => {
-                    let guard = self.enter_active_stream().await;
+                Ok((mut send, mut recv)) => {
+                    let Some(guard) = self
+                        .enter_active_stream_if_authorized(dial_cancel, &streams_cancel)
+                        .await
+                    else {
+                        let _ = send.reset(iroh::endpoint::VarInt::from_u32(1));
+                        let _ = recv.stop(iroh::endpoint::VarInt::from_u32(1));
+                        return Err(());
+                    };
                     self.set_state("connected", None);
                     return Ok((send, recv, guard, conn.direct_loss_token(), streams_cancel));
                 }
@@ -1262,6 +1298,11 @@ impl DialSharedState {
                 let connect_res = tokio::select! {
                     biased;
                     _ = dial_cancel.cancelled() => return Err(()),
+                    _ = self.pen_cancel.cancelled() => return Err(()),
+                    reason = self.wait_for_peer_authority_revoked(&mut routes_rx) => {
+                        self.enforce_layer0_denied(reason).await;
+                        return Err(());
+                    }
                     res = StreamClientConnection::connect(
                         &self.endpoint,
                         &peer_addr,
@@ -1272,6 +1313,28 @@ impl DialSharedState {
                     Ok(new_conn) => {
                         let new_conn = Arc::new(new_conn);
                         let mut pool = self.pool.lock().await;
+                        // Sec P0-3: re-verify pen cancel and Layer-0 peer authority strictly under
+                        // `pool.lock().await` BEFORE caching `new_conn` or returning it!
+                        if dial_cancel.is_cancelled() || self.pen_cancel.is_cancelled() {
+                            drop(pool);
+                            new_conn.close(b"dial_cancelled");
+                            return Err(());
+                        }
+                        match self.evaluate_peer_authority() {
+                            PeerAuthorityStatus::ActiveHost { .. } => {}
+                            PeerAuthorityStatus::PeerRevoked => {
+                                drop(pool);
+                                new_conn.close(b"peer_revoked");
+                                self.enforce_layer0_denied("peer_revoked").await;
+                                return Err(());
+                            }
+                            PeerAuthorityStatus::PeerNotHost => {
+                                drop(pool);
+                                new_conn.close(b"peer_not_host");
+                                self.enforce_layer0_denied("peer_not_host").await;
+                                return Err(());
+                            }
+                        }
                         pool.conn_gen = pool.conn_gen.wrapping_add(1);
                         let conn_gen = pool.conn_gen;
                         pool.conn = Some(Arc::clone(&new_conn));
@@ -1311,12 +1374,24 @@ impl DialSharedState {
         let open_res = tokio::select! {
             biased;
             _ = dial_cancel.cancelled() => return Err(()),
+            _ = self.pen_cancel.cancelled() => return Err(()),
             _ = streams_cancel.cancelled() => return Err(()),
+            reason = self.wait_for_peer_authority_revoked(&mut routes_rx) => {
+                self.enforce_layer0_denied(reason).await;
+                return Err(());
+            }
             res = conn.open_bound_stream_typed(&preamble) => res,
         };
         match open_res {
-            Ok((send, recv)) => {
-                let guard = self.enter_active_stream().await;
+            Ok((mut send, mut recv)) => {
+                let Some(guard) = self
+                    .enter_active_stream_if_authorized(dial_cancel, &streams_cancel)
+                    .await
+                else {
+                    let _ = send.reset(iroh::endpoint::VarInt::from_u32(1));
+                    let _ = recv.stop(iroh::endpoint::VarInt::from_u32(1));
+                    return Err(());
+                };
                 self.set_state("connected", None);
                 Ok((send, recv, guard, conn.direct_loss_token(), streams_cancel))
             }
@@ -1363,13 +1438,35 @@ impl DialSharedState {
         self.set_state("reconnecting", Some(reason));
     }
 
-    async fn enter_active_stream(self: &Arc<Self>) -> ActiveDialStreamGuard {
-        let mut pool = self.pool.lock().await;
-        pool.active_streams = pool.active_streams.saturating_add(1);
-        pool.last_idle_since = None;
-        ActiveDialStreamGuard {
-            shared: Arc::clone(self),
-        }
+    /// Verifies Layer-0 authority and cancellation tokens under `pool.lock().await` before
+    /// incrementing `active_streams` and returning an [`ActiveDialStreamGuard`] (`Sec P0-3`).
+    async fn enter_active_stream_if_authorized(
+        self: &Arc<Self>,
+        dial_cancel: &CancellationToken,
+        streams_cancel: &CancellationToken,
+    ) -> Option<ActiveDialStreamGuard> {
+        let denied_reason = {
+            let mut pool = self.pool.lock().await;
+            if dial_cancel.is_cancelled()
+                || self.pen_cancel.is_cancelled()
+                || streams_cancel.is_cancelled()
+            {
+                return None;
+            }
+            match self.evaluate_peer_authority() {
+                PeerAuthorityStatus::ActiveHost { .. } => {
+                    pool.active_streams = pool.active_streams.saturating_add(1);
+                    pool.last_idle_since = None;
+                    return Some(ActiveDialStreamGuard {
+                        shared: Arc::clone(self),
+                    });
+                }
+                PeerAuthorityStatus::PeerRevoked => "peer_revoked",
+                PeerAuthorityStatus::PeerNotHost => "peer_not_host",
+            }
+        };
+        self.enforce_layer0_denied(denied_reason).await;
+        None
     }
 }
 
@@ -1412,6 +1509,8 @@ async fn run_managed_dial(mut ctx: ManagedDialContext) {
         group_id: ctx.group_id,
         endpoint: Arc::clone(&ctx.endpoint),
         routes: Arc::clone(&ctx.routes),
+        routes_version: ctx.routes_version.clone(),
+        pen_cancel: ctx.pen_cancel.clone(),
         inner: Arc::clone(&ctx.inner),
         event_bus: ctx.event_bus.clone(),
         allow_insecure_http: ctx.allow_insecure_http,
@@ -1828,7 +1927,7 @@ async fn handle_persistent_dial_client(
                     _ = dial_cancel.cancelled() => return,
                     res = read_and_validate_http1_head(
                         &mut local_read,
-                        bound_addr.port(),
+                        HttpHostPolicy::LoopbackPort(bound_addr.port()),
                         HTTP_MODE_HEAD_READ_TIMEOUT,
                     ) => res,
                 };
@@ -1938,11 +2037,58 @@ async fn handle_persistent_dial_client(
                 return;
             }
 
-            // 2. Lazy-connect / open bound remote stream (raw UDS closes cleanly on failure,
-            //    NEVER writing HTTP bytes).
+            let (mut local_read, mut local_write) = stream.into_split();
+
+            // 2. When `http_mode` is enabled on a Unix socket dial (`Sec P1-4`), enforce strict
+            //    HTTP/1.1 head & loopback-only Host validation BEFORE touching remote or 503.
+            let validated_http = if shared.spec.http_mode {
+                let outcome = tokio::select! {
+                    biased;
+                    _ = dial_cancel.cancelled() => return,
+                    res = read_and_validate_http1_head(
+                        &mut local_read,
+                        HttpHostPolicy::UnixSocket,
+                        HTTP_MODE_HEAD_READ_TIMEOUT,
+                    ) => res,
+                };
+                match outcome {
+                    HttpHeadInspectOutcome::Allowed(v) => Some(v),
+                    HttpHeadInspectOutcome::EmptyEof => return,
+                    HttpHeadInspectOutcome::BadRequest(reason) => {
+                        debug!(reason, "blocked malformed --http UDS request before remote dial");
+                        write_http_response_and_close(
+                            &mut local_write,
+                            HTTP_400_BAD_REQUEST_RESPONSE,
+                        )
+                        .await;
+                        return;
+                    }
+                    HttpHeadInspectOutcome::Forbidden(reason) => {
+                        debug!(reason, "blocked CSRF/Host --http UDS request before remote dial");
+                        write_http_response_and_close(
+                            &mut local_write,
+                            HTTP_403_FORBIDDEN_RESPONSE,
+                        )
+                        .await;
+                        return;
+                    }
+                }
+            } else {
+                None
+            };
+
+            // 3. Lazy-connect / open bound remote stream (returns 503 ONLY in http_mode after
+            //    local UID + HTTP head validation passed; raw UDS closes cleanly on failure).
             let Ok((send, recv, _active_guard, direct_loss, streams_cancel)) =
                 shared.open_lazy_stream(&dial_cancel).await
             else {
+                if shared.spec.http_mode {
+                    write_http_response_and_close(
+                        &mut local_write,
+                        HTTP_503_SERVICE_UNAVAILABLE_RESPONSE,
+                    )
+                    .await;
+                }
                 return;
             };
 
@@ -1956,9 +2102,27 @@ async fn handle_persistent_dial_client(
                 }
             });
 
-            let (local_read, local_write) = stream.into_split();
-            splice_quic_and_stream(send, recv, local_read, local_write, Vec::new(), combined_cancel)
+            if let Some(validated) = validated_http {
+                splice_quic_and_http1_stream(
+                    send,
+                    recv,
+                    local_read,
+                    local_write,
+                    validated,
+                    combined_cancel,
+                )
                 .await;
+            } else {
+                splice_quic_and_stream(
+                    send,
+                    recv,
+                    local_read,
+                    local_write,
+                    Vec::new(),
+                    combined_cancel,
+                )
+                .await;
+            }
             bridge_task.abort();
         }
     }
@@ -2047,15 +2211,18 @@ mod tests {
         );
         assert!(self_dial.validate(&own_pk, &dg).is_err());
 
-        // http_mode on bind_unix rejected.
+        // http_mode on bind_unix is permitted with hardened loopback-only Host validation (`Sec P1-4`).
         let mut http_uds = LocalDialSpec::unix(
-            "bad-http",
+            "http-uds",
             "api",
             remote_pk.to_hex(),
             uds_path.display().to_string(),
         );
         http_uds.http_mode = true;
-        assert!(http_uds.validate(&own_pk, &dg).is_err());
+        let validated_http_uds = http_uds
+            .validate(&own_pk, &dg)
+            .expect("http_mode on bind_unix must be allowed");
+        assert!(validated_http_uds.http_mode);
 
         // unix:// URL rejected, both bind_tcp and bind_unix rejected, neither rejected.
         assert!(
@@ -2210,5 +2377,139 @@ mod tests {
             t0_mono + Duration::from_secs(11),
             t0_wall + Duration::from_secs(70),
         ));
+    }
+
+    #[tokio::test]
+    async fn sec_p0_3_open_lazy_stream_aborts_immediately_on_mid_connect_revocation() {
+        use hogman_net::endpoint::{CaRootMode, ManagedPenEndpoint, PenEndpointConfig};
+
+        hogman_net::ensure_crypto_provider();
+        let gid = GroupId::generate().unwrap();
+        let local_sk = Ed25519SecretKey::generate().unwrap();
+        let remote_sk = Ed25519SecretKey::generate().unwrap();
+        let remote_pk = remote_sk.public_key();
+
+        let mut ep_cfg =
+            PenEndpointConfig::new(*gid.as_bytes(), *local_sk.as_bytes(), Vec::new());
+        ep_cfg.allow_relay_disabled = true;
+        ep_cfg.ca_mode = CaRootMode::Embedded {
+            extra_roots: Vec::new(),
+        };
+        ep_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+        let endpoint = ManagedPenEndpoint::bind(ep_cfg).await.unwrap();
+
+        // Bind and immediately shut down a ghost peer so `StreamClientConnection::connect()`
+        // blocks inside the 5 s Direct-Path Barrier until aborted by mid-connect revocation.
+        let mut ghost_cfg =
+            PenEndpointConfig::new(*gid.as_bytes(), *remote_sk.as_bytes(), Vec::new());
+        ghost_cfg.allow_relay_disabled = true;
+        ghost_cfg.ca_mode = CaRootMode::Embedded {
+            extra_roots: Vec::new(),
+        };
+        ghost_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+        let ghost_ep = ManagedPenEndpoint::bind(ghost_cfg).await.unwrap();
+        let ghost_addrs = ghost_ep.bound_sockets();
+        ghost_ep.shutdown().await;
+
+        let mut table = LivePenRouteTable::default();
+        table.active_members.insert(local_sk.public_key());
+        table.active_members.insert(remote_pk);
+        table.active_hosts.insert(remote_pk);
+        table.direct_addrs.insert(remote_pk, ghost_addrs);
+        let routes = Arc::new(RwLock::new(table));
+        let (routes_version, _rx) = watch::channel(0u64);
+        let pen_cancel = CancellationToken::new();
+
+        let mut rnd = [0u8; 6];
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
+            .unwrap();
+        let state_dir = std::env::temp_dir().join(format!("hm-dial-p03-{}", hex::encode(rnd)));
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let inner = DaemonInner::new_for_test(state_dir.clone());
+
+        let entries = Arc::new(DashMap::new());
+        entries.insert(
+            "ollama".to_owned(),
+            DialListEntry {
+                pen_slug: "lab".to_owned(),
+                group_id: gid.to_hex(),
+                name: "ollama".to_owned(),
+                service: "ollama".to_owned(),
+                peer_id: remote_pk.to_hex(),
+                bind: "127.0.0.1:19434".to_owned(),
+                state: "idle".to_owned(),
+                last_error_reason: None,
+                persistent: true,
+                http_mode: false,
+                allow_relay: false,
+            },
+        );
+
+        let shared = Arc::new(DialSharedState {
+            spec: ValidatedDialSpec {
+                name: "ollama".to_owned(),
+                service: "ollama".to_owned(),
+                peer_id: remote_pk,
+                peer_id_hex: remote_pk.to_hex(),
+                bind: DialBindTarget::Tcp("127.0.0.1:19434".parse().unwrap()),
+                http_mode: false,
+                allow_relay: false,
+            },
+            pen_slug: "lab".to_owned(),
+            group_id: gid,
+            endpoint: Arc::clone(&endpoint),
+            routes: Arc::clone(&routes),
+            routes_version: routes_version.clone(),
+            pen_cancel: pen_cancel.clone(),
+            inner,
+            event_bus: DaemonEventBus::new(),
+            allow_insecure_http: true,
+            timings: DialSupervisorTimings::default(),
+            entries: Arc::clone(&entries),
+            pool: Mutex::new(DialConnPool::new()),
+            connect_lock: Mutex::new(()),
+            damper: std::sync::Mutex::new(DialEventDamper::new(Duration::from_millis(10))),
+            sleep_detector: std::sync::Mutex::new(SleepWakeDetector::default()),
+            state_notify: tokio::sync::Notify::new(),
+        });
+
+        let dial_cancel = pen_cancel.child_token();
+        let started = Instant::now();
+
+        // Spawn revocation 150 ms after `open_lazy_stream` enters `connect()`.
+        let routes_bg = Arc::clone(&routes);
+        let version_bg = routes_version.clone();
+        let revoker = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            {
+                let mut tbl = routes_bg.write().unwrap();
+                tbl.active_members.remove(&remote_pk);
+                tbl.active_hosts.remove(&remote_pk);
+            }
+            let _ = version_bg.send(1);
+        });
+
+        let res = shared.open_lazy_stream(&dial_cancel).await;
+        revoker.await.unwrap();
+        let elapsed = started.elapsed();
+
+        assert!(
+            res.is_err(),
+            "mid-connect peer revocation MUST abort open_lazy_stream fail-closed"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "mid-connect revocation must abort promptly (not wait 5s barrier), took {elapsed:?}"
+        );
+        let entry = entries.get("ollama").unwrap();
+        assert_eq!(entry.state, "denied");
+        assert_eq!(entry.last_error_reason.as_deref(), Some("peer_revoked"));
+        assert!(
+            shared.pool.lock().await.conn.is_none(),
+            "revoked peer connection must never be cached in pool"
+        );
+
+        endpoint.shutdown().await;
+        let _ = std::fs::remove_dir_all(&state_dir);
     }
 }

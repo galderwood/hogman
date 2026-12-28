@@ -6,7 +6,10 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use hogman_hostd::stream_host::{
     DEFAULT_STREAM_MAX_BODY_BYTES, DEFAULT_STREAM_MAX_CONCURRENT, DEFAULT_STREAM_MAX_PER_PEER,
-    MAX_STREAM_MAX_BODY_BYTES, MAX_STREAM_MAX_CONCURRENT, MAX_STREAM_MAX_PER_PEER,
+    DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS, MAX_STREAM_MAX_BODY_BYTES,
+    MAX_STREAM_MAX_CONCURRENT, MAX_STREAM_MAX_PER_PEER,
+    MAX_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
+    MIN_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
 };
 use url::Url;
 
@@ -41,6 +44,21 @@ fn parse_stream_max_concurrent_streams(raw: &str) -> Result<usize, String> {
     if val == 0 || val > MAX_STREAM_MAX_CONCURRENT {
         return Err(format!(
             "max-concurrent-streams must be in 1..={MAX_STREAM_MAX_CONCURRENT}"
+        ));
+    }
+    Ok(val)
+}
+
+fn parse_stream_response_header_timeout_secs(raw: &str) -> Result<u64, String> {
+    let val: u64 = raw
+        .parse()
+        .map_err(|_| format!("invalid timeout seconds '{raw}'"))?;
+    if !(MIN_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS
+        ..=MAX_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS)
+        .contains(&val)
+    {
+        return Err(format!(
+            "response-header-timeout must be in {MIN_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS}..={MAX_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS} seconds"
         ));
     }
     Ok(val)
@@ -383,7 +401,7 @@ pub enum Commands {
         )]
         remove: Option<String>,
 
-        /// Service slug (`3..=32` chars for ephemeral, strict `3..=20` share slug for `--persist`).
+        /// Service slug (`3..=20` lowercase ASCII `[a-z0-9-]`, no `--`, not reserved).
         #[arg(required_unless_present_any = ["list", "remove"])]
         service: Option<String>,
 
@@ -441,6 +459,16 @@ pub enum Commands {
             value_parser = parse_stream_max_concurrent_streams
         )]
         max_concurrent_streams: usize,
+
+        /// Bounded timeout in seconds waiting for local HTTP/1.1 upstream response headers in
+        /// `--http-identity` mode (`1..=600`, default `30`). Raise for cold LLM loads or slow RPC/MCP calls.
+        #[arg(
+            long = "response-header-timeout",
+            value_name = "SECS",
+            default_value_t = DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
+            value_parser = parse_stream_response_header_timeout_secs
+        )]
+        response_header_timeout: u64,
 
         /// Log accepted streams, HTTP status codes (in `--http-identity` mode), and allowlist
         /// denials to stderr/tracing (logs only 12-hex peer prefix, service name, and outcome/status;
@@ -518,7 +546,8 @@ pub enum Commands {
         #[arg(long, value_name = "ADDR_OR_SOCK")]
         bind: Option<String>,
 
-        /// Allow validated HTTP/1.1 requests on a loopback TCP `--bind` (requires Host match, no Origin, Sec-Fetch-Site absent or `none`).
+        /// Allow validated HTTP/1.1 requests on a loopback TCP or Unix socket `--bind`
+        /// (origin-form target, loopback/localhost `Host`, no `Origin`/`Upgrade`, `Sec-Fetch-Site` absent or `none`).
         #[arg(long)]
         http: bool,
 
@@ -1391,6 +1420,9 @@ pub enum HostdCommand {
         /// Optional path to a 0600/0400 local shares JSON file override.
         #[arg(long, env = "HOGMAN_HOSTD_SHARES_FILE")]
         shares_file: Option<PathBuf>,
+        /// Optional path to a 0600/0400 local streams JSON file override.
+        #[arg(long, env = "HOGMAN_HOSTD_STREAMS_FILE")]
+        streams_file: Option<PathBuf>,
         /// Validate, sign, and update local state pins without uploading `SignedHostShares` to `hogman-registry`.
         #[arg(long)]
         offline: bool,

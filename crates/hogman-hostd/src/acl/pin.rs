@@ -34,8 +34,8 @@ use crate::{HostdError, Result};
 /// Current schema version for the companion authority pin file (`<log>.pin.json`).
 pub const AUTHORITY_PIN_VERSION: u8 = 1;
 
-/// Maximum allowed size of a companion authority pin file (`64 KiB`).
-pub const MAX_AUTHORITY_PIN_FILE_BYTES: u64 = 64 * 1024;
+/// Maximum allowed size of a companion authority pin file (`4 MiB`).
+pub const MAX_AUTHORITY_PIN_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Durable companion pin record written atomically alongside `authority_log_path` (`#4388`).
 ///
@@ -152,7 +152,7 @@ pub fn authority_pin_path_for_log(log_path: &Path) -> PathBuf {
 ///
 /// Opens with `O_NOFOLLOW | O_NONBLOCK` on Unix, verifies via `fstat` on the open handle
 /// that the file is a regular file owned by the current effective UID with strict owner-only
-/// permissions (`0600` or `0400`), enforces a strict `<= 64 KiB` read bound, and validates
+/// permissions (`0600` or `0400`), enforces a strict `<= 4 MiB` read bound, and validates
 /// all pin fields fail-closed.
 pub fn load_authority_pin_file(log_path: &Path) -> Result<Option<AuthorityPinRecord>> {
     let pin_path = authority_pin_path_for_log(log_path);
@@ -761,15 +761,28 @@ pub(super) fn atomic_write_private_file(target: &Path, bytes: &[u8]) -> Result<(
     Ok(())
 }
 
+/// Validates and serializes an [`AuthorityPinRecord`] to compact JSON while enforcing
+/// [`MAX_AUTHORITY_PIN_FILE_BYTES`] (`4 MiB`) fail-closed BEFORE any filesystem write.
+pub(super) fn serialize_authority_pin(record: &AuthorityPinRecord) -> Result<Vec<u8>> {
+    record.validate()?;
+    let bytes = serde_json::to_vec(record).map_err(|err| {
+        HostdError::Protocol(format!("failed to serialize authority pin record: {err}"))
+    })?;
+    if (bytes.len() as u64) > MAX_AUTHORITY_PIN_FILE_BYTES {
+        return Err(HostdError::Config(format!(
+            "serialized authority pin record ({} bytes) exceeds maximum allowed size of {MAX_AUTHORITY_PIN_FILE_BYTES} bytes",
+            bytes.len()
+        )));
+    }
+    Ok(bytes)
+}
+
 /// Atomically persists the companion [`AuthorityPinRecord`] sibling to `log_path`.
 pub(super) fn save_authority_pin_atomic(
     log_path: &Path,
     record: &AuthorityPinRecord,
 ) -> Result<()> {
-    record.validate()?;
+    let bytes = serialize_authority_pin(record)?;
     let pin_path = authority_pin_path_for_log(log_path);
-    let bytes = serde_json::to_vec_pretty(record).map_err(|err| {
-        HostdError::Protocol(format!("failed to serialize authority pin record: {err}"))
-    })?;
     atomic_write_private_file(&pin_path, &bytes)
 }

@@ -494,6 +494,8 @@ async fn e2e_step1b_zero_share_listen_stdio_banner_duplicate_self_dial_and_demot
         max_body_bytes: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_BODY_BYTES,
         max_concurrent_streams: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_CONCURRENT,
         max_streams_per_peer: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_PER_PEER,
+        upstream_response_header_timeout_secs:
+            hogman_hostd::stream_host::DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
         log_requests: false,
     };
     let listen_sess = connect_stream_listen_via_daemon_ipc(&host_ipc, &listen_req)
@@ -780,7 +782,10 @@ async fn e2e_step1b_zero_share_listen_stdio_banner_duplicate_self_dial_and_demot
         ],
     )
     .await;
-    assert!(!ok_http && stderr_http.contains("--http requires a loopback TCP --bind"));
+    assert!(
+        !ok_http && stderr_http.contains("--http requires --bind"),
+        "unexpected stderr_http: {stderr_http}"
+    );
 
     let (ok_json, _, stderr_json) = run_hogman(
         &cli_dir,
@@ -896,6 +901,8 @@ async fn e2e_step1b_bind_raw_tcp_http_guard_and_explicit_http_mode_and_uds_harde
             max_body_bytes: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_BODY_BYTES,
             max_concurrent_streams: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_CONCURRENT,
             max_streams_per_peer: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_PER_PEER,
+            upstream_response_header_timeout_secs:
+                hogman_hostd::stream_host::DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
             log_requests: false,
         },
     )
@@ -989,6 +996,8 @@ async fn e2e_step1b_bind_raw_tcp_http_guard_and_explicit_http_mode_and_uds_harde
             max_body_bytes: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_BODY_BYTES,
             max_concurrent_streams: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_CONCURRENT,
             max_streams_per_peer: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_PER_PEER,
+            upstream_response_header_timeout_secs:
+                hogman_hostd::stream_host::DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
             log_requests: false,
         },
     )
@@ -1087,6 +1096,8 @@ async fn e2e_step1b_bind_raw_tcp_http_guard_and_explicit_http_mode_and_uds_harde
             max_body_bytes: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_BODY_BYTES,
             max_concurrent_streams: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_CONCURRENT,
             max_streams_per_peer: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_PER_PEER,
+            upstream_response_header_timeout_secs:
+                hogman_hostd::stream_host::DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
             log_requests: false,
         },
     )
@@ -1310,6 +1321,8 @@ async fn e2e_step1b_bind_raw_tcp_http_guard_and_explicit_http_mode_and_uds_harde
             max_body_bytes: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_BODY_BYTES,
             max_concurrent_streams: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_CONCURRENT,
             max_streams_per_peer: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_PER_PEER,
+            upstream_response_header_timeout_secs:
+                hogman_hostd::stream_host::DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
             log_requests: false,
         },
     )
@@ -1591,6 +1604,8 @@ async fn e2e_step1b_relative_uds_bind_ambiguity_and_standalone_listen_lock_exclu
             max_body_bytes: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_BODY_BYTES,
             max_concurrent_streams: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_CONCURRENT,
             max_streams_per_peer: hogman_hostd::stream_host::DEFAULT_STREAM_MAX_PER_PEER,
+            upstream_response_header_timeout_secs:
+                hogman_hostd::stream_host::DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
             log_requests: false,
         },
     )
@@ -2796,6 +2811,7 @@ async fn pr2_persistent_listen_dial_lazy_reconnect_allowlist_revocation_and_list
             max_body_bytes: 64 * 1024 * 1024,
             max_concurrent_streams: 32,
             max_streams_per_peer: 8,
+            upstream_response_header_timeout_secs: 30,
             log_requests: false,
         },
     )
@@ -2820,6 +2836,7 @@ async fn pr2_persistent_listen_dial_lazy_reconnect_allowlist_revocation_and_list
             max_body_bytes: 64 * 1024 * 1024,
             max_concurrent_streams: 32,
             max_streams_per_peer: 8,
+            upstream_response_header_timeout_secs: 30,
             log_requests: false,
         },
     )

@@ -1,23 +1,32 @@
 //! Generic direct-first bidirectional stream transport (`ALPN_STREAM = b"hogman-stream/1"`).
 //!
-//! Enforces `iroh 1.7.0` flow-control window invariants:
-//! - Endpoint-level default [`QuicTransportConfig`] bounded to `4 MiB` stream receive,
-//!   `8 MiB` connection receive, and `8 MiB` send.
-//! - Direct-only `ALPN_STREAM` clients use `4 MiB` / `8 MiB` / `8 MiB` windows, enforce
-//!   the Direct-Path Barrier before sending application bytes, and arm [`watch_direct_only`].
+//! Enforces `iroh 1.7.0` PQ-safe flow-control window invariants (`Sec P0-1`):
+//! - Endpoint-level default [`QuicTransportConfig`] starts fail-closed with `256 KiB`
+//!   connection `receive_window` (`8 MiB` `stream_receive_window`, `8 MiB` `send_window`) so
+//!   every unauthenticated, revoked, 2-packet PQ (`rustls/prefer-post-quantum`), or relayed
+//!   peer can push at most `256 KiB` before ACL authorization and path verification.
+//! - Post-ACL server promotion:
+//!   - `ALPN_WEB`: promoted to `8 MiB` via [`promote_web_connection_receive_window`] strictly
+//!     after `AclController` authorizes the connection.
+//!   - `ALPN_STREAM`: promoted to `16 MiB` via [`spawn_stream_path_window_adjuster`] strictly
+//!     after `AclController` authorizes AND `PathEvent::Selected { DirectIp }` is active
+//!     (shrinking back to `256 KiB` on relay fallback).
+//!   - `ALPN_GAME`: remains at `256 KiB` (with defense-in-depth
+//!     [`clamp_game_connection_receive_window`]).
+//! - Direct-only `ALPN_STREAM` clients use `8 MiB` stream rx / `16 MiB` conn rx / `16 MiB`
+//!   send (`5 s` keepalive, `90 s` max idle timeout), enforce the Direct-Path Barrier before
+//!   sending application bytes, and arm [`watch_direct_only`].
 //! - Explicitly relayed `ALPN_STREAM` clients (`--allow-relay`) clamp `stream_receive_window`,
-//!   `receive_window`, and `send_window` to `256 KiB`.
-//! - Server-side post-handshake handlers clamp `ALPN_GAME` connections to `256 KiB` via
-//!   [`clamp_game_connection_receive_window`] and dynamically adjust `ALPN_STREAM` connection
-//!   receive windows (`256 KiB` on Relay, `8 MiB` on DirectIp) via
-//!   [`spawn_stream_path_window_adjuster`].
+//!   `receive_window`, and `send_window` to `256 KiB` and enforce a `10 s` connect timeout.
 
 pub mod preamble;
 
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use iroh::endpoint::{ConnectOptions, Connection, PathEvent, QuicTransportConfig, VarInt};
+use iroh::endpoint::{
+    ConnectOptions, Connection, IdleTimeout, PathEvent, QuicTransportConfig, VarInt,
+};
 use iroh::{Endpoint, EndpointAddr};
 use tokio::task::AbortHandle;
 use tracing::debug;
@@ -36,22 +45,35 @@ pub use preamble::{
     exchange_stream_bind_with_timeout, validate_stream_service_slug,
 };
 
-/// Direct `ALPN_STREAM` and endpoint default per-stream receive window (`4 MiB`).
-pub const STREAM_DIRECT_STREAM_RECEIVE_WINDOW_BYTES: u32 = 4 * 1024 * 1024;
+/// Fail-closed initial connection-level receive window on [`ManagedPenEndpoint`] (`256 KiB`).
+///
+/// Caps every unauthenticated, revoked, 2-packet PQ (`X25519MLKEM768`), or relayed peer to
+/// `<= 256 KiB` prior to ACL authorization and path verification (`Sec P0-1`).
+pub const ENDPOINT_INITIAL_RECEIVE_WINDOW_BYTES: u32 = 256 * 1024;
 
-/// Direct `ALPN_STREAM` and endpoint default connection-level receive window (`8 MiB`).
-pub const STREAM_DIRECT_RECEIVE_WINDOW_BYTES: u32 = 8 * 1024 * 1024;
+/// Post-ACL promoted connection-level receive window for `ALPN_WEB` (`8 MiB`).
+pub const WEB_RECEIVE_WINDOW_BYTES: u32 = 8 * 1024 * 1024;
 
-/// Direct `ALPN_STREAM` and endpoint default send window (`8 MiB`).
-pub const STREAM_DIRECT_SEND_WINDOW_BYTES: u64 = 8 * 1024 * 1024;
+/// Bounded send window for `ALPN_WEB` and default non-relayed fallback configs (`8 MiB`).
+pub const WEB_SEND_WINDOW_BYTES: u64 = 8 * 1024 * 1024;
 
-/// Clamped per-stream receive window for relayed `ALPN_STREAM` (`256 KiB`).
+/// Direct `ALPN_STREAM` and endpoint default per-stream receive window (`8 MiB`).
+pub const STREAM_DIRECT_STREAM_RECEIVE_WINDOW_BYTES: u32 = 8 * 1024 * 1024;
+
+/// Direct `ALPN_STREAM` connection-level receive window (`16 MiB`).
+pub const STREAM_DIRECT_RECEIVE_WINDOW_BYTES: u32 = 16 * 1024 * 1024;
+
+/// Direct `ALPN_STREAM` send window (`16 MiB`).
+pub const STREAM_DIRECT_SEND_WINDOW_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Clamped per-stream receive window for relayed `ALPN_STREAM`, `ALPN_GAME`, and
+/// `ALPN_REVOCATION_PUSH` (`256 KiB`).
 pub const STREAM_RELAYED_STREAM_RECEIVE_WINDOW_BYTES: u32 = 256 * 1024;
 
 /// Clamped connection-level receive window for relayed `ALPN_STREAM` and `ALPN_GAME` (`256 KiB`).
 pub const STREAM_RELAYED_RECEIVE_WINDOW_BYTES: u32 = 256 * 1024;
 
-/// Clamped send window for relayed `ALPN_STREAM` (`256 KiB`).
+/// Clamped send window for relayed `ALPN_STREAM`, `ALPN_GAME`, and `ALPN_REVOCATION_PUSH` (`256 KiB`).
 pub const STREAM_RELAYED_SEND_WINDOW_BYTES: u64 = 256 * 1024;
 
 /// Default Direct-Path Barrier timeout for `ALPN_STREAM` direct-only connections (`5 s`).
@@ -64,29 +86,105 @@ pub const STREAM_DIRECT_BARRIER_RETRY_AT: Duration = DIRECT_BARRIER_RETRY_AT;
 /// `iroh 1.7.0`'s `HEARTBEAT_INTERVAL` ceiling on `default_path_keep_alive_interval`, `PERF-005`).
 pub const STREAM_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
 
-/// Builds the bounded endpoint-level [`QuicTransportConfig`] used by
-/// [`crate::endpoint::ManagedPenEndpoint`] (`4 MiB` stream rx / `8 MiB` conn rx / `8 MiB` send).
+/// Maximum QUIC idle timeout for direct `ALPN_STREAM` connections (`90 s`).
+pub const STREAM_DIRECT_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// Explicit connect/handshake timeout for relayed `ALPN_STREAM` connections (`10 s`, `Sec P1-3`).
+pub const STREAM_RELAYED_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn stream_direct_idle_timeout() -> IdleTimeout {
+    IdleTimeout::try_from(STREAM_DIRECT_MAX_IDLE_TIMEOUT)
+        .expect("90s fits in QUIC VarInt IdleTimeout")
+}
+
+/// Builds the fail-closed endpoint-level [`QuicTransportConfig`] used by
+/// [`crate::endpoint::ManagedPenEndpoint`] (`8 MiB` stream rx / `256 KiB` initial conn rx /
+/// `8 MiB` send).
+///
+/// QUIC enforces `min(conn_max_data, stream_max_data)`, so every peer is capped to `256 KiB`
+/// until `HostdServer` promotes the connection after ACL (and `DirectIp` for `ALPN_STREAM`).
 pub fn endpoint_default_transport_config() -> QuicTransportConfig {
     QuicTransportConfig::builder()
         .stream_receive_window(VarInt::from_u32(STREAM_DIRECT_STREAM_RECEIVE_WINDOW_BYTES))
-        .receive_window(VarInt::from_u32(STREAM_DIRECT_RECEIVE_WINDOW_BYTES))
+        .receive_window(VarInt::from_u32(ENDPOINT_INITIAL_RECEIVE_WINDOW_BYTES))
+        .send_window(WEB_SEND_WINDOW_BYTES)
+        .build()
+}
+
+/// Builds the relay-clamped multi-ALPN fallback [`QuicTransportConfig`] used for 2-packet PQ
+/// ClientHellos whenever any registered `ALPN_STREAM` service permits relay fallback
+/// (`8 MiB` stream rx / `256 KiB` initial conn rx / `256 KiB` send).
+pub fn endpoint_relay_clamped_fallback_transport_config() -> QuicTransportConfig {
+    QuicTransportConfig::builder()
+        .default_path_keep_alive_interval(STREAM_KEEP_ALIVE_INTERVAL)
+        .keep_alive_interval(STREAM_KEEP_ALIVE_INTERVAL)
+        .max_idle_timeout(Some(stream_direct_idle_timeout()))
+        .stream_receive_window(VarInt::from_u32(STREAM_DIRECT_STREAM_RECEIVE_WINDOW_BYTES))
+        .receive_window(VarInt::from_u32(ENDPOINT_INITIAL_RECEIVE_WINDOW_BYTES))
+        .send_window(STREAM_RELAYED_SEND_WINDOW_BYTES)
+        .build()
+}
+
+/// Builds the single-ALPN server [`QuicTransportConfig`] for `ALPN_WEB`
+/// (`8 MiB` stream rx / `256 KiB` initial conn rx / `8 MiB` send).
+pub fn server_web_transport_config() -> QuicTransportConfig {
+    QuicTransportConfig::builder()
+        .stream_receive_window(VarInt::from_u32(STREAM_DIRECT_STREAM_RECEIVE_WINDOW_BYTES))
+        .receive_window(VarInt::from_u32(ENDPOINT_INITIAL_RECEIVE_WINDOW_BYTES))
+        .send_window(WEB_SEND_WINDOW_BYTES)
+        .build()
+}
+
+/// Builds the single-ALPN server [`QuicTransportConfig`] for `ALPN_GAME` and
+/// `ALPN_REVOCATION_PUSH` (`256 KiB` stream rx / `256 KiB` conn rx / `256 KiB` send).
+pub fn server_clamped_control_transport_config() -> QuicTransportConfig {
+    QuicTransportConfig::builder()
+        .stream_receive_window(VarInt::from_u32(STREAM_RELAYED_STREAM_RECEIVE_WINDOW_BYTES))
+        .receive_window(VarInt::from_u32(ENDPOINT_INITIAL_RECEIVE_WINDOW_BYTES))
+        .send_window(STREAM_RELAYED_SEND_WINDOW_BYTES)
+        .build()
+}
+
+/// Builds the single-ALPN server [`QuicTransportConfig`] for `ALPN_STREAM` when all registered
+/// services are `direct_only` (`8 MiB` stream rx / `256 KiB` initial conn rx / `16 MiB` send).
+pub fn server_stream_direct_transport_config() -> QuicTransportConfig {
+    QuicTransportConfig::builder()
+        .default_path_keep_alive_interval(STREAM_KEEP_ALIVE_INTERVAL)
+        .keep_alive_interval(STREAM_KEEP_ALIVE_INTERVAL)
+        .max_idle_timeout(Some(stream_direct_idle_timeout()))
+        .stream_receive_window(VarInt::from_u32(STREAM_DIRECT_STREAM_RECEIVE_WINDOW_BYTES))
+        .receive_window(VarInt::from_u32(ENDPOINT_INITIAL_RECEIVE_WINDOW_BYTES))
         .send_window(STREAM_DIRECT_SEND_WINDOW_BYTES)
         .build()
 }
 
-/// Builds the [`QuicTransportConfig`] for direct `ALPN_STREAM` connections
-/// (`4 MiB` stream rx / `8 MiB` conn rx / `8 MiB` send, `5 s` QUIC keepalive).
+/// Builds the single-ALPN server [`QuicTransportConfig`] for `ALPN_STREAM` when any registered
+/// service permits relay fallback (`8 MiB` stream rx / `256 KiB` initial conn rx / `256 KiB` send).
+pub fn server_stream_relayed_transport_config() -> QuicTransportConfig {
+    QuicTransportConfig::builder()
+        .default_path_keep_alive_interval(STREAM_KEEP_ALIVE_INTERVAL)
+        .keep_alive_interval(STREAM_KEEP_ALIVE_INTERVAL)
+        .max_idle_timeout(Some(stream_direct_idle_timeout()))
+        .stream_receive_window(VarInt::from_u32(STREAM_DIRECT_STREAM_RECEIVE_WINDOW_BYTES))
+        .receive_window(VarInt::from_u32(ENDPOINT_INITIAL_RECEIVE_WINDOW_BYTES))
+        .send_window(STREAM_RELAYED_SEND_WINDOW_BYTES)
+        .build()
+}
+
+/// Builds the client [`QuicTransportConfig`] for direct `ALPN_STREAM` connections
+/// (`8 MiB` stream rx / `16 MiB` conn rx / `16 MiB` send, `5 s` QUIC keepalive, `90 s` max idle).
 pub fn stream_direct_transport_config() -> QuicTransportConfig {
     QuicTransportConfig::builder()
         .default_path_keep_alive_interval(STREAM_KEEP_ALIVE_INTERVAL)
         .keep_alive_interval(STREAM_KEEP_ALIVE_INTERVAL)
+        .max_idle_timeout(Some(stream_direct_idle_timeout()))
         .stream_receive_window(VarInt::from_u32(STREAM_DIRECT_STREAM_RECEIVE_WINDOW_BYTES))
         .receive_window(VarInt::from_u32(STREAM_DIRECT_RECEIVE_WINDOW_BYTES))
         .send_window(STREAM_DIRECT_SEND_WINDOW_BYTES)
         .build()
 }
 
-/// Builds the [`QuicTransportConfig`] for explicitly relayed `ALPN_STREAM` connections
+/// Builds the client [`QuicTransportConfig`] for explicitly relayed `ALPN_STREAM` connections
 /// (`256 KiB` stream rx / `256 KiB` conn rx / `256 KiB` send, `5 s` QUIC keepalive).
 pub fn stream_relayed_transport_config() -> QuicTransportConfig {
     QuicTransportConfig::builder()
@@ -99,7 +197,7 @@ pub fn stream_relayed_transport_config() -> QuicTransportConfig {
 }
 
 /// Builds [`ConnectOptions`] configured for direct `ALPN_STREAM` connections
-/// (`4 MiB` stream rx / `8 MiB` conn rx / `8 MiB` send).
+/// (`8 MiB` stream rx / `16 MiB` conn rx / `16 MiB` send).
 pub fn stream_direct_connect_options() -> ConnectOptions {
     ConnectOptions::new().with_transport_config(stream_direct_transport_config())
 }
@@ -108,6 +206,12 @@ pub fn stream_direct_connect_options() -> ConnectOptions {
 /// (`256 KiB` stream rx / `256 KiB` conn rx / `256 KiB` send).
 pub fn stream_relayed_connect_options() -> ConnectOptions {
     ConnectOptions::new().with_transport_config(stream_relayed_transport_config())
+}
+
+/// Promotes an ACL-authorized `ALPN_WEB` connection's receive window from the fail-closed
+/// `256 KiB` endpoint default to `8 MiB`.
+pub fn promote_web_connection_receive_window(conn: &Connection) {
+    conn.set_receive_window(VarInt::from_u32(WEB_RECEIVE_WINDOW_BYTES));
 }
 
 /// Clamps an accepted `ALPN_GAME` connection's receive window to `256 KiB` post-handshake.
@@ -127,7 +231,7 @@ fn apply_stream_window_for_path(conn: &Connection, is_direct: bool) {
 
 /// Spawns a background task watching `conn.path_events()` that adjusts the connection-level
 /// receive window to `256 KiB` whenever the selected path is relayed (or non-IP) and
-/// `8 MiB` whenever the selected path is `DirectIp`.
+/// `16 MiB` whenever the selected path is `DirectIp`.
 ///
 /// Aborting the returned [`AbortHandle`] stops the watcher cleanly.
 pub fn spawn_stream_path_window_adjuster(conn: Connection) -> AbortHandle {
@@ -216,18 +320,37 @@ pub async fn connect_stream_direct(
 }
 
 /// Opens an explicitly relay-permitted `ALPN_STREAM` connection on `endpoint` with
-/// client flow-control windows clamped to `256 KiB` (`--allow-relay`).
+/// client flow-control windows clamped to `256 KiB` (`--allow-relay`) and bounded by
+/// [`STREAM_RELAYED_CONNECT_TIMEOUT`] (`10 s`, `Sec P1-3`).
 pub async fn connect_stream_relayed(
     endpoint: &Endpoint,
     peer_addr: EndpointAddr,
 ) -> Result<Connection> {
-    let connecting = endpoint
-        .connect_with_opts(peer_addr, ALPN_STREAM, stream_relayed_connect_options())
-        .await
-        .map_err(|err| NetError::Connection(format!("ALPN_STREAM connect failed: {err}")))?;
-    connecting
-        .await
-        .map_err(|err| NetError::Connection(format!("ALPN_STREAM handshake failed: {err}")))
+    connect_stream_relayed_with_timeout(endpoint, peer_addr, STREAM_RELAYED_CONNECT_TIMEOUT).await
+}
+
+/// Opens an explicitly relay-permitted `ALPN_STREAM` connection on `endpoint` bounded by
+/// an explicit `timeout` covering both connect initiation and QUIC handshake completion.
+pub async fn connect_stream_relayed_with_timeout(
+    endpoint: &Endpoint,
+    peer_addr: EndpointAddr,
+    timeout: Duration,
+) -> Result<Connection> {
+    let fut = async {
+        let connecting = endpoint
+            .connect_with_opts(peer_addr, ALPN_STREAM, stream_relayed_connect_options())
+            .await
+            .map_err(|err| NetError::Connection(format!("ALPN_STREAM connect failed: {err}")))?;
+        connecting
+            .await
+            .map_err(|err| NetError::Connection(format!("ALPN_STREAM handshake failed: {err}")))
+    };
+    tokio::time::timeout(timeout, fut).await.map_err(|_| {
+        NetError::Connection(format!(
+            "ALPN_STREAM relayed connect timed out after {} ms",
+            timeout.as_millis()
+        ))
+    })?
 }
 
 #[cfg(test)]
@@ -380,5 +503,120 @@ mod tests {
         // iroh 1.7.0 ignores `default_path_keep_alive_interval` > 5s (`HEARTBEAT_INTERVAL`, PERF-005).
         assert!(STREAM_KEEP_ALIVE_INTERVAL <= Duration::from_secs(5));
         assert!(!STREAM_KEEP_ALIVE_INTERVAL.is_zero());
+        assert_eq!(ENDPOINT_INITIAL_RECEIVE_WINDOW_BYTES, 256 * 1024);
+        assert_eq!(WEB_RECEIVE_WINDOW_BYTES, 8 * 1024 * 1024);
+        assert_eq!(STREAM_DIRECT_STREAM_RECEIVE_WINDOW_BYTES, 8 * 1024 * 1024);
+        assert_eq!(STREAM_DIRECT_RECEIVE_WINDOW_BYTES, 16 * 1024 * 1024);
+        assert_eq!(STREAM_DIRECT_SEND_WINDOW_BYTES, 16 * 1024 * 1024);
+        assert_eq!(STREAM_DIRECT_MAX_IDLE_TIMEOUT, Duration::from_secs(90));
+        assert_eq!(STREAM_RELAYED_CONNECT_TIMEOUT, Duration::from_secs(10));
+    }
+
+    #[tokio::test]
+    async fn pq_fail_closed_256kib_initial_window_blocks_until_promoted_to_16mib() {
+        let pen_id = [0x44u8; 32];
+        let server_ep = bind_loopback_endpoint(pen_id, 0x41, vec![ALPN_STREAM.to_vec()]).await;
+        let client_ep = bind_loopback_endpoint(pen_id, 0x42, Vec::new()).await;
+
+        let (promote_tx, promote_rx) = tokio::sync::oneshot::channel::<()>();
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel::<bool>();
+        let (drained_tx, drained_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server_bg = server_ep.clone();
+        let srv_task = tokio::spawn(async move {
+            let incoming = server_bg.endpoint().accept().await.expect("incoming");
+            // Under workspace `rustls/prefer-post-quantum` (`X25519MLKEM768`), packet 1 typically
+            // cannot carry the full ~1.5 KiB ClientHello so `decrypt().alpns()` returns None.
+            // Either way, endpoint_default_transport_config() MUST enforce <= 256 KiB pre-promotion!
+            let decrypted_had_alpns = incoming
+                .decrypt()
+                .and_then(|d| d.alpns())
+                .is_some();
+            let _ = accepted_tx.send(decrypted_had_alpns);
+
+            let conn = incoming.await.expect("accept conn");
+            let (_send, mut recv) = conn.accept_bi().await.expect("accept_bi");
+
+            // Wait until the client confirms its >256 KiB burst is blocked by flow control
+            // before promoting via spawn_stream_path_window_adjuster (DirectIp -> 16 MiB).
+            promote_rx.await.expect("promote signal");
+            let adjuster = spawn_stream_path_window_adjuster(conn.clone());
+
+            let mut drained = vec![0u8; 512 * 1024];
+            recv.read_exact(&mut drained)
+                .await
+                .expect("drain 512 KiB after DirectIp promotion");
+            let _ = drained_tx.send(());
+            let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+            adjuster.abort();
+        });
+
+        let server_addr = server_ep.local_addr().to_iroh_addr().unwrap();
+        let (cli_conn, _guard) =
+            connect_stream_direct(client_ep.endpoint(), server_addr, Duration::from_secs(3))
+                .await
+                .expect("connect_stream_direct");
+        let _decrypted_had_alpns = accepted_rx.await.expect("accepted signal");
+
+        let (mut send, _recv) = cli_conn.open_bi().await.expect("open_bi");
+        let payload = vec![0xABu8; 512 * 1024];
+
+        // While server stays at the fail-closed 256 KiB initial receive_window (and is not reading),
+        // writing 512 KiB MUST stall at <= 256 KiB and time out!
+        {
+            let write_fut = send.write_all(&payload);
+            tokio::pin!(write_fut);
+            let pre_promote = tokio::time::timeout(Duration::from_millis(250), &mut write_fut).await;
+            assert!(
+                pre_promote.is_err(),
+                "512 KiB write MUST block under fail-closed 256 KiB initial receive_window before ACL/DirectIp promotion"
+            );
+
+            // Promote connection to DirectIp 16 MiB receive_window; the stalled 512 KiB write must
+            // unblock and finish promptly.
+            promote_tx.send(()).unwrap();
+            tokio::time::timeout(Duration::from_secs(3), &mut write_fut)
+                .await
+                .expect("512 KiB write must complete after 16 MiB DirectIp promotion")
+                .expect("write_all ok");
+        }
+        send.finish().expect("finish send");
+        tokio::time::timeout(Duration::from_secs(3), drained_rx)
+            .await
+            .expect("server must finish draining 512 KiB")
+            .expect("drained signal");
+
+        cli_conn.close(VarInt::from_u32(0), b"done");
+        srv_task.await.expect("server task");
+        client_ep.shutdown().await;
+        server_ep.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn connect_stream_relayed_with_timeout_fails_promptly_on_unreachable_peer() {
+        let pen_id = [0x45u8; 32];
+        let client_ep = bind_loopback_endpoint(pen_id, 0x51, Vec::new()).await;
+        let ghost_ep = bind_loopback_endpoint(pen_id, 0x52, Vec::new()).await;
+        let ghost_addr = ghost_ep.local_addr().to_iroh_addr().unwrap();
+        ghost_ep.shutdown().await;
+
+        let started = tokio::time::Instant::now();
+        let err = connect_stream_relayed_with_timeout(
+            client_ep.endpoint(),
+            ghost_addr,
+            Duration::from_millis(200),
+        )
+        .await
+        .expect_err("connect_stream_relayed to unreachable peer must fail");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "relayed connect must fail promptly, took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            err.to_string().contains("timed out"),
+            "expected timeout error, got: {err}"
+        );
+        client_ep.shutdown().await;
     }
 }

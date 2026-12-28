@@ -1125,6 +1125,7 @@ pub(super) async fn run_hostd(ctx: &CliContext, action: HostdCommand) -> anyhow:
             pen,
             key_file,
             shares_file,
+            streams_file,
             offline,
         } => {
             let mut store = ClientStore::open(ctx.state_dir.clone())?;
@@ -1137,6 +1138,7 @@ pub(super) async fn run_hostd(ctx: &CliContext, action: HostdCommand) -> anyhow:
                     pen,
                     key_file_override: key_file,
                     shares_file_override: shares_file,
+                    streams_file_override: streams_file,
                     offline,
                     allow_insecure_http: ctx.allow_insecure_http,
                 },

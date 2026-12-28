@@ -174,6 +174,41 @@ impl fmt::Debug for DaemonInner {
     }
 }
 
+#[cfg(test)]
+impl DaemonInner {
+    pub(super) fn new_for_test(state_dir: std::path::PathBuf) -> Arc<Self> {
+        Arc::new(Self {
+            config: DaemonConfig::new(state_dir),
+            store_lock: Arc::new(Mutex::new(())),
+            reconcile_lock: Mutex::new(()),
+            hosting_lock: Mutex::new(()),
+            reconcile_notify: Arc::new(Notify::new()),
+            endpoint_mgr: Arc::new(PenEndpointManager::new()),
+            dial_guard: DialGuard::new(),
+            event_bus: DaemonEventBus::new(),
+            pen_event_state: std::sync::Mutex::new(HashMap::new()),
+            port_refcounts: std::sync::Mutex::new(HashMap::new()),
+            claimed_dial_tcp_binds: std::sync::Mutex::new(HashSet::new()),
+            persistent_dial_slots: Arc::new(Semaphore::new(MAX_PERSISTENT_DIALS_TOTAL)),
+            inbound_runtime: std::sync::Mutex::new(None),
+            active_pens: Mutex::new(HashMap::new()),
+            pen_teardown_gen: std::sync::Mutex::new(HashMap::new()),
+            pending_join_tasks: std::sync::Mutex::new(HashMap::new()),
+            store_watcher_task: Mutex::new(None),
+            shares_watcher_task: Mutex::new(None),
+            direct_hints: RwLock::new(HashMap::new()),
+            #[cfg(unix)]
+            snapshot_server: Mutex::new(None),
+            #[cfg(unix)]
+            ipc_server: Mutex::new(None),
+            #[cfg(unix)]
+            api_server: Mutex::new(None),
+            daemon_lock: std::sync::Mutex::new(None),
+            cancel: CancellationToken::new(),
+        })
+    }
+}
+
 /// Live Hogman V2 desktop client daemon coordinating per-pen `iroh` endpoints,
 /// blind `CONNECT` proxies, signed registry SSE watch + periodic sync, and `0600` Unix
 /// snapshot IPC.

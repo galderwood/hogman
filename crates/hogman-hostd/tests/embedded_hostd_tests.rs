@@ -261,6 +261,7 @@ impl EmbeddedTestPen {
             shares,
             config_path: None,
             shares_file: None,
+            streams_file: None,
             pid_file: None,
             cert_status_file: None,
             max_streams_per_peer: 16,

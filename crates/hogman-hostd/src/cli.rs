@@ -43,6 +43,9 @@ enum Command {
         /// Optional path to a 0600/0400 local shares JSON file reloaded dynamically on SIGHUP.
         #[arg(long, env = "HOGMAN_HOSTD_SHARES_FILE")]
         shares_file: Option<PathBuf>,
+        /// Optional path to a 0600/0400 local streams JSON file reconciled on startup and SIGHUP.
+        #[arg(long, env = "HOGMAN_HOSTD_STREAMS_FILE")]
+        streams_file: Option<PathBuf>,
         /// Optional path to a 0600 PID file written while hostd is running and removed on shutdown.
         #[arg(long, env = "HOGMAN_HOSTD_PID_FILE")]
         pid_file: Option<PathBuf>,
@@ -64,6 +67,9 @@ enum Command {
         /// Optional path to a 0600/0400 local shares JSON file reloaded dynamically on SIGHUP.
         #[arg(long, env = "HOGMAN_HOSTD_SHARES_FILE")]
         shares_file: Option<PathBuf>,
+        /// Optional path to a 0600/0400 local streams JSON file reconciled on startup and SIGHUP.
+        #[arg(long, env = "HOGMAN_HOSTD_STREAMS_FILE")]
+        streams_file: Option<PathBuf>,
         /// Optional path to a 0600 PID file written while hostd is running and removed on shutdown.
         #[arg(long, env = "HOGMAN_HOSTD_PID_FILE")]
         pid_file: Option<PathBuf>,
@@ -74,24 +80,30 @@ enum Command {
         #[arg(long)]
         rebootstrap: bool,
     },
-    /// Run zero-internet Unix-socket <-> loopback-TCP bridge (or `--check-unix` healthcheck).
+    /// Run zero-internet Unix-socket <-> loopback-TCP bridge (inbound, reverse egress, or `--check-unix` healthcheck).
     Bridge {
-        /// Filesystem Unix socket path to bind (e.g. /run/hogman-in/app.sock).
+        /// Inbound mode: filesystem Unix socket path to bind (e.g. /run/hogman-in/app.sock).
         #[arg(long, env = "HOGMAN_BRIDGE_LISTEN_UNIX")]
         listen_unix: Option<String>,
-        /// Loopback TCP target (`127.0.0.1:<port>` or `[::1]:<port>`).
+        /// Inbound mode: loopback TCP target (`127.0.0.1:<port>` or `[::1]:<port>`).
         #[arg(long, env = "HOGMAN_BRIDGE_FORWARD_TCP")]
         forward_tcp: Option<String>,
+        /// Reverse mode: loopback TCP address to bind (`127.0.0.1:<port>` or `[::1]:<port>`).
+        #[arg(long, env = "HOGMAN_BRIDGE_LISTEN_TCP")]
+        listen_tcp: Option<String>,
+        /// Reverse mode: verified owner-only Unix socket path to forward connections to.
+        #[arg(long, env = "HOGMAN_BRIDGE_FORWARD_UNIX")]
+        forward_unix: Option<String>,
         /// Healthcheck mode: verify socket non-symlink + connect + SO_PEERCRED and exit 0.
         #[arg(long)]
         check_unix: Option<String>,
-        /// Expected peer UID verified via SO_PEERCRED (default: 65532).
+        /// Expected peer UID verified via SO_PEERCRED (default: 65532; reverse mode rejects 0, 65534, and u32::MAX).
         #[arg(long, default_value_t = SIDECAR_UID)]
         peer_uid: u32,
-        /// Optional shared GID enabling 0750/0660 mode for direct Unix-socket apps.
+        /// Optional shared GID enabling 0750/0660 mode for direct Unix-socket apps (inbound/check modes only).
         #[arg(long)]
         shared_gid: Option<u32>,
-        /// Maximum simultaneous bridged TCP connections.
+        /// Maximum simultaneous bridged connections.
         #[arg(long, default_value_t = DEFAULT_BRIDGE_MAX_CONNS)]
         max_conns: usize,
     },
@@ -128,6 +140,7 @@ where
             config,
             key_file,
             shares_file,
+            streams_file,
             pid_file,
             allow_insecure_http,
             rebootstrap,
@@ -137,6 +150,7 @@ where
                 false,
                 key_file,
                 shares_file,
+                streams_file,
                 pid_file,
                 allow_insecure_http,
                 rebootstrap,
@@ -147,6 +161,7 @@ where
             config,
             key_file,
             shares_file,
+            streams_file,
             pid_file,
             allow_insecure_http,
             rebootstrap,
@@ -156,6 +171,7 @@ where
                 true,
                 key_file,
                 shares_file,
+                streams_file,
                 pid_file,
                 allow_insecure_http,
                 rebootstrap,
@@ -165,6 +181,8 @@ where
         Command::Bridge {
             listen_unix,
             forward_tcp,
+            listen_tcp,
+            forward_unix,
             check_unix,
             peer_uid,
             shared_gid,
@@ -173,6 +191,8 @@ where
             run_bridge_cmd(
                 listen_unix,
                 forward_tcp,
+                listen_tcp,
+                forward_unix,
                 check_unix,
                 peer_uid,
                 shared_gid,
@@ -189,11 +209,13 @@ fn init_tracing() {
     let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_hostd(
     config_path: &Path,
     force_sealed_sidecar: bool,
     key_file: Option<PathBuf>,
     shares_file: Option<PathBuf>,
+    streams_file: Option<PathBuf>,
     pid_file: Option<PathBuf>,
     allow_insecure_http: bool,
     rebootstrap: bool,
@@ -209,6 +231,9 @@ async fn run_hostd(
     }
     if let Some(sf) = shares_file {
         cfg.shares_file = Some(sf);
+    }
+    if let Some(stf) = streams_file {
+        cfg.streams_file = Some(stf);
     }
     if let Some(pf) = pid_file {
         cfg.pid_file = Some(pf);
@@ -277,14 +302,27 @@ async fn run_hostd(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_bridge_cmd(
     listen_unix: Option<String>,
     forward_tcp: Option<String>,
+    listen_tcp: Option<String>,
+    forward_unix: Option<String>,
     check_unix: Option<String>,
     peer_uid: u32,
     shared_gid: Option<u32>,
     max_conns: usize,
 ) -> anyhow::Result<()> {
+    let has_inbound = listen_unix.is_some() || forward_tcp.is_some();
+    let has_reverse = listen_tcp.is_some() || forward_unix.is_some();
+    let has_check = check_unix.is_some();
+    let active_modes = usize::from(has_inbound) + usize::from(has_reverse) + usize::from(has_check);
+    if active_modes > 1 {
+        bail!(
+            "bridge modes are mutually exclusive: choose exactly one of (--listen-unix + --forward-tcp), (--listen-tcp + --forward-unix), or --check-unix"
+        );
+    }
+
     let access_mode = match shared_gid {
         Some(gid) => UnixSocketAccessMode::SharedGid { gid },
         None => UnixSocketAccessMode::PrivateOwnerOnly,
@@ -308,9 +346,38 @@ async fn run_bridge_cmd(
             return Ok(());
         }
 
-        let listen = listen_unix.context("--listen-unix is required unless --check-unix is set")?;
+        if has_reverse {
+            if shared_gid.is_some() {
+                bail!("--shared-gid is not supported in reverse bridge mode (PrivateOwnerOnly 0600 Unix sockets only)");
+            }
+            let listen = listen_tcp
+                .context("--listen-tcp is required with --forward-unix in reverse bridge mode")?;
+            let forward = forward_unix
+                .context("--forward-unix is required with --listen-tcp in reverse bridge mode")?;
+            let rev_cfg = crate::sidecar::ReverseBridgeConfig::new(
+                &listen,
+                &forward,
+                peer_uid,
+                max_conns,
+            )?;
+
+            let cancel = CancellationToken::new();
+            let shutdown_cancel = cancel.clone();
+            tokio::spawn(async move {
+                wait_for_shutdown_signal().await;
+                info!("shutdown signal received; stopping reverse hogman-bridge");
+                shutdown_cancel.cancel();
+            });
+
+            crate::sidecar::run_reverse_bridge(rev_cfg, cancel, None).await?;
+            return Ok(());
+        }
+
+        let listen = listen_unix.context(
+            "--listen-unix and --forward-tcp (or --listen-tcp and --forward-unix, or --check-unix) are required",
+        )?;
         let forward =
-            forward_tcp.context("--forward-tcp is required unless --check-unix is set")?;
+            forward_tcp.context("--forward-tcp is required with --listen-unix in inbound mode")?;
         let bridge_cfg = crate::sidecar::BridgeConfig::new(
             &listen,
             &forward,
@@ -336,6 +403,8 @@ async fn run_bridge_cmd(
         let _ = (
             listen_unix,
             forward_tcp,
+            listen_tcp,
+            forward_unix,
             check_unix,
             access_mode,
             cred_policy,
@@ -611,6 +680,8 @@ mod tests {
             "/tmp/hostd.json",
             "--shares-file",
             "/tmp/shares.json",
+            "--streams-file",
+            "/tmp/streams.json",
             "--pid-file",
             "/tmp/hostd.pid",
         ])
@@ -618,13 +689,67 @@ mod tests {
         match serve_shares.command {
             Command::Serve {
                 shares_file,
+                streams_file,
                 pid_file,
                 ..
             } => {
                 assert_eq!(shares_file, Some(PathBuf::from("/tmp/shares.json")));
+                assert_eq!(streams_file, Some(PathBuf::from("/tmp/streams.json")));
                 assert_eq!(pid_file, Some(PathBuf::from("/tmp/hostd.pid")));
             }
             other => panic!("expected Serve, got {other:?}"),
+        }
+
+        let sidecar_streams = Cli::try_parse_from([
+            "hogman-hostd",
+            "sidecar",
+            "--config",
+            "/tmp/hostd.json",
+            "--streams-file",
+            "/etc/hogman/streams.json",
+        ])
+        .unwrap();
+        match sidecar_streams.command {
+            Command::Sidecar { streams_file, .. } => {
+                assert_eq!(streams_file, Some(PathBuf::from("/etc/hogman/streams.json")));
+            }
+            other => panic!("expected Sidecar, got {other:?}"),
+        }
+
+        let rev_bridge = Cli::try_parse_from([
+            "hogman-hostd",
+            "bridge",
+            "--listen-tcp",
+            "127.0.0.1:11434",
+            "--forward-unix",
+            "/run/hogman-out/agent/ollama.sock",
+            "--peer-uid",
+            "1000",
+            "--max-conns",
+            "64",
+        ])
+        .unwrap();
+        match rev_bridge.command {
+            Command::Bridge {
+                listen_unix,
+                forward_tcp,
+                listen_tcp,
+                forward_unix,
+                peer_uid,
+                max_conns,
+                ..
+            } => {
+                assert!(listen_unix.is_none());
+                assert!(forward_tcp.is_none());
+                assert_eq!(listen_tcp.as_deref(), Some("127.0.0.1:11434"));
+                assert_eq!(
+                    forward_unix.as_deref(),
+                    Some("/run/hogman-out/agent/ollama.sock")
+                );
+                assert_eq!(peer_uid, 1000);
+                assert_eq!(max_conns, 64);
+            }
+            other => panic!("expected Bridge, got {other:?}"),
         }
     }
 

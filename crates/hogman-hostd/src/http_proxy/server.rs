@@ -703,6 +703,13 @@ impl HttpProxyServer {
             let conn = server_http2::Builder::new(TokioExecutor::new())
                 .timer(TokioTimer::new())
                 .max_concurrent_streams(self.config.max_h2_concurrent_streams)
+                .max_header_list_size(64 * 1024)
+                .max_pending_accept_reset_streams(Some(64))
+                .max_local_error_reset_streams(Some(64))
+                .initial_stream_window_size(Some(1024 * 1024))
+                .initial_connection_window_size(Some(4 * 1024 * 1024))
+                .keep_alive_interval(Some(Duration::from_secs(30)))
+                .keep_alive_timeout(Duration::from_secs(10))
                 .serve_connection(io, service);
             tokio::select! {
                 biased;
@@ -720,6 +727,8 @@ impl HttpProxyServer {
             let conn = server_http1::Builder::new()
                 .timer(TokioTimer::new())
                 .header_read_timeout(self.config.http_header_timeout)
+                .max_buf_size(64 * 1024)
+                .max_headers(100)
                 .serve_connection(io, service)
                 .with_upgrades();
             tokio::select! {

@@ -85,8 +85,18 @@ pub const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// Default timeout for dialing the local TCP or Unix socket upstream target (`5 seconds`).
 pub const DEFAULT_STREAM_UPSTREAM_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Default timeout waiting for local HTTP/1.1 upstream response headers in seconds (`30 s`).
+pub const DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS: u64 = 30;
+
+/// Minimum allowed HTTP/1.1 upstream response-header timeout in seconds (`1 s`).
+pub const MIN_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS: u64 = 1;
+
+/// Maximum allowed HTTP/1.1 upstream response-header timeout in seconds (`600 s`).
+pub const MAX_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS: u64 = 600;
+
 /// Default timeout waiting for local HTTP/1.1 upstream response headers (`30 seconds`).
-pub const DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
+pub const DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT: Duration =
+    Duration::from_secs(DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS);
 
 /// Default Direct-Path Barrier timeout for `allow_relay == false` services (`5 seconds`).
 pub const DEFAULT_STREAM_DIRECT_BARRIER_TIMEOUT: Duration = STREAM_DIRECT_BARRIER_TIMEOUT;
@@ -159,6 +169,9 @@ pub struct StreamServiceSpec {
     /// D-56 per-request body byte cap enforced in `http_identity = true` mode
     /// (`1..=512 MiB`, default `64 MiB`).
     pub max_body_bytes: u64,
+    /// Bounded HTTP/1.1 upstream response-header timeout in seconds (`1..=600`, validated
+    /// `<= idle_timeout`, default `30 s`) enforced in `http_identity = true` mode (`DX P0-2`).
+    pub upstream_response_header_timeout_secs: u64,
     /// Opt-in concise request/stream observability logging (default `false`). When `true`,
     /// emits ONLY 12-hex `peer_id` prefix, service name, and outcome/HTTP status.
     pub log_requests: bool,
@@ -190,6 +203,8 @@ impl StreamServiceSpec {
             http_identity: false,
             allow_loopback_identity_headers: false,
             max_body_bytes: DEFAULT_STREAM_MAX_BODY_BYTES,
+            upstream_response_header_timeout_secs:
+                DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
             log_requests: false,
             request_log_tx: None,
         }
@@ -230,6 +245,7 @@ pub struct StreamServiceInfo {
     pub http_identity: bool,
     pub allow_loopback_identity_headers: bool,
     pub max_body_bytes: u64,
+    pub upstream_response_header_timeout_secs: u64,
     pub log_requests: bool,
     pub persistent: bool,
 }
@@ -284,6 +300,24 @@ pub fn validate_stream_service_spec(
         return Err(HostdError::Config(format!(
             "stream service max_body_bytes must be in 1..={MAX_STREAM_MAX_BODY_BYTES}, got {}",
             spec.max_body_bytes
+        )));
+    }
+    if !(MIN_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS
+        ..=MAX_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS)
+        .contains(&spec.upstream_response_header_timeout_secs)
+    {
+        return Err(HostdError::Config(format!(
+            "stream service upstream_response_header_timeout_secs must be in {MIN_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS}..={MAX_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS}, got {}",
+            spec.upstream_response_header_timeout_secs
+        )));
+    }
+    if spec.idle_timeout >= Duration::from_secs(MIN_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS)
+        && Duration::from_secs(spec.upstream_response_header_timeout_secs) > spec.idle_timeout
+    {
+        return Err(HostdError::Config(format!(
+            "stream service upstream_response_header_timeout_secs ({}) must not exceed idle_timeout ({}s)",
+            spec.upstream_response_header_timeout_secs,
+            spec.idle_timeout.as_secs()
         )));
     }
 
@@ -426,6 +460,7 @@ pub struct LiveStreamService {
     http_identity: bool,
     allow_loopback_identity_headers: bool,
     max_body_bytes: u64,
+    upstream_response_header_timeout_secs: u64,
     log_requests: bool,
     request_log_tx: Option<mpsc::Sender<StreamRequestLogEvent>>,
     cancel: CancellationToken,
@@ -452,6 +487,10 @@ impl fmt::Debug for LiveStreamService {
                 &self.allow_loopback_identity_headers,
             )
             .field("max_body_bytes", &self.max_body_bytes)
+            .field(
+                "upstream_response_header_timeout_secs",
+                &self.upstream_response_header_timeout_secs,
+            )
             .field("log_requests", &self.log_requests)
             .field("cancelled", &self.cancel.is_cancelled())
             .finish()
@@ -482,6 +521,8 @@ impl LiveStreamService {
             && self.http_identity == spec.http_identity
             && self.allow_loopback_identity_headers == spec.allow_loopback_identity_headers
             && self.max_body_bytes == spec.max_body_bytes
+            && self.upstream_response_header_timeout_secs
+                == spec.upstream_response_header_timeout_secs
             && self.log_requests == spec.log_requests
     }
 
@@ -528,6 +569,14 @@ impl LiveStreamService {
 
     pub const fn max_body_bytes(&self) -> u64 {
         self.max_body_bytes
+    }
+
+    pub const fn upstream_response_header_timeout_secs(&self) -> u64 {
+        self.upstream_response_header_timeout_secs
+    }
+
+    pub fn upstream_response_header_timeout(&self) -> Duration {
+        Duration::from_secs(self.upstream_response_header_timeout_secs).min(self.idle_timeout)
     }
 
     pub const fn log_requests(&self) -> bool {
@@ -595,6 +644,7 @@ impl LiveStreamService {
             http_identity: self.http_identity,
             allow_loopback_identity_headers: self.allow_loopback_identity_headers,
             max_body_bytes: self.max_body_bytes,
+            upstream_response_header_timeout_secs: self.upstream_response_header_timeout_secs,
             log_requests: self.log_requests,
             persistent: self.is_persistent(),
         }
@@ -739,6 +789,7 @@ impl StreamHostRegistry {
             http_identity: spec.http_identity,
             allow_loopback_identity_headers: spec.allow_loopback_identity_headers,
             max_body_bytes: spec.max_body_bytes,
+            upstream_response_header_timeout_secs: spec.upstream_response_header_timeout_secs,
             log_requests: spec.log_requests,
             request_log_tx: spec.request_log_tx,
             cancel: cancel.clone(),
@@ -868,6 +919,8 @@ impl StreamHostRegistry {
                     http_identity: spec.http_identity,
                     allow_loopback_identity_headers: spec.allow_loopback_identity_headers,
                     max_body_bytes: spec.max_body_bytes,
+                    upstream_response_header_timeout_secs: spec
+                        .upstream_response_header_timeout_secs,
                     log_requests: spec.log_requests,
                     request_log_tx: spec.request_log_tx,
                     cancel: CancellationToken::new(),
@@ -981,6 +1034,16 @@ impl StreamHostRegistry {
     /// Returns the number of currently registered stream services.
     pub fn len(&self) -> usize {
         self.services.read().expect("poisoned").len()
+    }
+
+    /// Returns `true` iff at least one currently registered `ALPN_STREAM` service permits
+    /// relay fallback (`allow_relay == true`).
+    pub fn any_allow_relay(&self) -> bool {
+        self.services
+            .read()
+            .expect("poisoned")
+            .values()
+            .any(|live| live.allow_relay)
     }
 
     /// Subscribes to monotonic change notifications emitted on every register/unregister.
@@ -1346,7 +1409,7 @@ impl StreamHostServer {
                 Arc::clone(&service),
                 self.dial_guard.clone(),
                 self.upstream_dial_timeout,
-                self.upstream_response_header_timeout,
+                service.upstream_response_header_timeout(),
                 host_cancel,
                 service_cancel,
                 acl_cancel,
@@ -1688,7 +1751,17 @@ async fn splice_bidirectional_with_idle_timeout<S>(
                 }
                 Ok(n) => {
                     record_activity(started, &activity_a);
-                    if local_write.write_all(&buf[..n]).await.is_err() {
+                    if let Err(err) = local_write.write_all(&buf[..n]).await {
+                        if matches!(
+                            err.kind(),
+                            std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+                        ) {
+                            // Local backend closed its read side early (e.g. wrote an early HTTP
+                            // 413/400/401 error response and closed). Tell the QUIC peer to stop
+                            // sending WITHOUT cancelling `local_to_quic` so the response flushes!
+                            let _ = recv_guard.recv.stop(0);
+                            return;
+                        }
                         io_err_a.cancel();
                         return;
                     }

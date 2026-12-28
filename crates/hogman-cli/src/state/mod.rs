@@ -71,6 +71,11 @@ pub use hgo1::{
 pub(crate) use keychain::{
     inspect_owner_state_from_owner_slots, try_load_unattended_from_owner_slots,
 };
+#[cfg(any(windows, test))]
+#[allow(unused_imports)]
+pub(crate) use keychain::{
+    cleanup_stray_slot_temp_files, parse_hot_key_slot_filename, validate_legacy_hot_key_format,
+};
 pub use keychain::{
     DeviceKeychains, HGDP1_HOT_KEY_MAGIC, HGO1_VAULT_MAGIC, HotKeychain,
     OWNER_UNLOCK_ABSOLUTE_CAP, OWNER_UNLOCK_IDLE_TIMEOUT, OwnerCustodyKind, OwnerKeyAccess,

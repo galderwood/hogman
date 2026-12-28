@@ -690,14 +690,20 @@ fn check_owner_key_custody(
 /// Reports the active hot-keychain storage backend (`I-137` Phase 2A).
 ///
 /// On Windows, also inspects existing hot-key slot files under `<state_dir>/keys/` (strictly
-/// read-only, non-reparse, without decrypting) to confirm every hot-key file carries the
-/// mandatory `HGDP1` DPAPI envelope header.
+/// read-only, non-reparse, without decrypting):
+/// - Files carrying a non-empty `HGDP1` DPAPI envelope pass.
+/// - Files matching an exact valid legacy plaintext format for that [`HotKeySlot`] emit
+///   [`CheckStatus::Warn`] (pending automatic one-time migration on next writable command /
+///   daemon start, with the backups / File History / VSS / freed NTFS clusters rotation caveat).
+/// - Any unreadable, malformed-header, or invalid/corrupt hot-key file fails closed with
+///   [`CheckStatus::Fail`].
 fn check_hot_key_backend(state_dir: &Path, checks: &mut Vec<DoctorCheck>) {
     let backend = crate::state::hot_key_backend_name();
     #[cfg(windows)]
     {
         let keys_dir = state_dir.join("keys");
         let mut bad_files = Vec::new();
+        let mut pending_migration = Vec::new();
         if let Ok(meta) = std::fs::symlink_metadata(&keys_dir)
             && !meta.file_type().is_symlink()
             && meta.file_type().is_dir()
@@ -708,21 +714,39 @@ fn check_hot_key_backend(state_dir: &Path, checks: &mut Vec<DoctorCheck>) {
                 let Some(name_str) = name.to_str() else {
                     continue;
                 };
-                let is_hot_slot_file = name_str == "transport-master-seed.key"
+                let is_hot_slot_candidate = name_str == "transport-master-seed.key"
                     || ((name_str.starts_with("device-hybrid-kem-")
                         || name_str.starts_with("pen-gmk-")
                         || name_str.starts_with("door-hybrid-kem-"))
                         && name_str.ends_with(".key"));
-                if !is_hot_slot_file {
+                if !is_hot_slot_candidate {
                     continue;
                 }
+                let Some(slot) = crate::state::parse_hot_key_slot_filename(name_str) else {
+                    bad_files.push(format!(
+                        "{} (malformed hot key slot filename)",
+                        crate::cli::sanitize_cli_display(name_str)
+                    ));
+                    continue;
+                };
                 match crate::state::read_private_file_bounded_readonly(&entry.path(), 64 * 1024) {
-                    Ok(Some(raw)) if raw.starts_with(crate::state::HGDP1_HOT_KEY_MAGIC) => {}
-                    Ok(Some(_)) => {
-                        bad_files.push(format!(
-                            "{} (missing HGDP1 DPAPI header)",
-                            crate::cli::sanitize_cli_display(name_str)
-                        ));
+                    Ok(Some(raw)) if raw.starts_with(crate::state::HGDP1_HOT_KEY_MAGIC) => {
+                        if raw.len() == crate::state::HGDP1_HOT_KEY_MAGIC.len() {
+                            bad_files.push(format!(
+                                "{} (corrupt empty HGDP1 DPAPI envelope)",
+                                crate::cli::sanitize_cli_display(name_str)
+                            ));
+                        }
+                    }
+                    Ok(Some(raw)) => {
+                        if crate::state::validate_legacy_hot_key_format(&slot, &raw).is_ok() {
+                            pending_migration.push(crate::cli::sanitize_cli_display(&slot.slot_id()));
+                        } else {
+                            bad_files.push(format!(
+                                "{} (corrupt or invalid hot key payload; neither HGDP1 nor valid legacy format)",
+                                crate::cli::sanitize_cli_display(name_str)
+                            ));
+                        }
                     }
                     Ok(None) => {}
                     Err(err) => {
@@ -741,11 +765,28 @@ fn check_hot_key_backend(state_dir: &Path, checks: &mut Vec<DoctorCheck>) {
                 name: "hot_key_backend".to_string(),
                 status: CheckStatus::Fail,
                 detail: format!(
-                    "{backend}: hot key file(s) failed HGDP1 DPAPI envelope check: {}",
+                    "{backend}: hot key file(s) failed HGDP1 DPAPI / legacy format validation: {}",
                     bad_files.join("; ")
                 ),
                 remediation: Some(
-                    "Legacy unencrypted or corrupt Windows hot key files are rejected fail-closed. Run `hogman doctor --reset-state` or re-enroll this device so hot keys are sealed under Windows DPAPI (`HGDP1`)."
+                    "Corrupt or unrecognized Windows hot key files are rejected fail-closed. Run `hogman doctor --reset-state` or re-enroll this device so hot keys are sealed cleanly under Windows DPAPI (`HGDP1`)."
+                        .to_string(),
+                ),
+            });
+            return;
+        }
+        if !pending_migration.is_empty() {
+            pending_migration.sort();
+            checks.push(DoctorCheck {
+                name: "hot_key_backend".to_string(),
+                status: CheckStatus::Warn,
+                detail: format!(
+                    "{backend}: {} legacy plaintext hot key slot(s) pending automatic one-time DPAPI (HGDP1) migration ({})",
+                    pending_migration.len(),
+                    pending_migration.join(", ")
+                ),
+                remediation: Some(
+                    "Start `hogman daemon` or run a writable `hogman` command (such as `hogman sync`) to migrate these hot keys automatically to Windows DPAPI (`HGDP1`). Note: in-place conversion does not remove older plaintext copies from backups, File History, VSS shadow copies, or freed NTFS clusters; for full cryptographic rotation, run `hogman leave` and re-enroll this device (fresh device keys) and `hogman kick` from the pen owner (rotates GMK)."
                         .to_string(),
                 ),
             });

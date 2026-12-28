@@ -1821,22 +1821,119 @@ async fn doctor_escalates_cert_grant_under_7_days_on_sealed_pen_to_fail_while_ke
 
 #[cfg(windows)]
 #[tokio::test]
-async fn live_windows_doctor_hot_key_backend_fails_closed_on_missing_hgdp1() {
-    use crate::state::{HotKeySlot, HotKeychainStore, KeySyncPolicy, open_hot_keychain};
+async fn live_windows_doctor_hot_key_backend_warns_legacy_migrates_to_pass_and_fails_corrupt() {
+    use crate::state::{
+        HGDP1_HOT_KEY_MAGIC, HotKeySlot, HotKeychainStore, StoredDoorSecret,
+        encode_hybrid_kem_keypair, open_hot_keychain, open_hot_keychain_readonly,
+    };
+    use hogman_dag::pobox::{DoorKind, DoorOpenPayload, DoorSecret, POBOX_VERSION};
+    use hogman_dag::{
+        CanonicalCbor, Ed25519SecretKey, Ed25519Signature, EntryHash, GroupId, HybridKemKeyPair,
+    };
 
     let mut rnd = [0u8; 8];
     aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
     let state_dir = std::env::temp_dir().join(format!("hm-doc-win-dpapi-{}", hex::encode(rnd)));
     let _store = ClientStore::open(state_dir.clone()).unwrap();
-    let hot = open_hot_keychain(&state_dir).unwrap();
-    hot.store_hot_secret(
-        &HotKeySlot::DeviceTransportMasterSeed,
-        KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
-        &[0x55u8; 32],
-    )
-    .unwrap();
+    let keys_dir = state_dir.join("keys");
+    crate::state::ensure_private_dir(&keys_dir).unwrap();
 
-    // Valid HGDP1 DPAPI envelope -> Pass.
+    let gid = GroupId::generate().unwrap();
+    let door_id = [0x6Bu8; 16];
+    let sk_owner = Ed25519SecretKey::generate().unwrap();
+    let dev_kem = HybridKemKeyPair::generate().unwrap();
+    let door_kp = HybridKemKeyPair::generate().unwrap();
+    let mut payload = DoorOpenPayload {
+        version: POBOX_VERSION,
+        door_id,
+        group_id: gid,
+        genesis_hash: EntryHash::from_bytes([0x33; 32]),
+        owner_epoch: 1,
+        pk_owner: sk_owner.public_key(),
+        genesis_pk_owner: None,
+        owner_ek_hash: None,
+        pen_slug: "docmigpen".to_owned(),
+        pen_apex: hogman_dag::DEFAULT_PEN_APEX.to_owned(),
+        relay_urls: vec!["https://relay.example.net".to_owned()],
+        door_kind: DoorKind::JoinPen,
+        opener_pubkey: sk_owner.public_key(),
+        door_ek: door_kp.public_key().unwrap(),
+        opened_at_unix: 1_750_000_000,
+        expires_at_unix: 1_750_003_600,
+        max_drops: 100,
+        sig: Ed25519Signature([0u8; 64]),
+    };
+    payload.sign(&sk_owner).unwrap();
+    let stored_door = StoredDoorSecret {
+        door_id,
+        group_id: gid,
+        door_dk: encode_hybrid_kem_keypair(&door_kp).unwrap().to_vec(),
+        door_secret: DoorSecret::from_bytes([0x88u8; 16]),
+        expires_at_unix: 1_750_003_600,
+        door_open_payload_cbor: payload.to_canonical_cbor().unwrap(),
+    };
+
+    let entries: Vec<(HotKeySlot, Vec<u8>)> = vec![
+        (HotKeySlot::DeviceTransportMasterSeed, vec![0x55u8; 32]),
+        (
+            HotKeySlot::DeviceHybridKem(gid),
+            encode_hybrid_kem_keypair(&dev_kem).unwrap().to_vec(),
+        ),
+        (HotKeySlot::PenGmk(gid), vec![0x66u8; 32]),
+        (
+            HotKeySlot::DoorHybridKem(door_id),
+            stored_door.to_canonical_cbor().unwrap().to_vec(),
+        ),
+    ];
+
+    for (slot, raw) in &entries {
+        let p = keys_dir.join(format!("{}.key", slot.slot_id()));
+        crate::state::atomic_write_private(&p, raw).unwrap();
+    }
+    let stray = keys_dir.join(".transport-master-seed.key.tmp-0123456789abcdef");
+    crate::state::atomic_write_private(&stray, b"stray").unwrap();
+
+    // 1. Readonly HotKeychain works without mutating disk, and doctor emits Warn with the
+    //    backups / File History / VSS / NTFS + leave/re-enroll/kick rotation guidance!
+    let ro = open_hot_keychain_readonly(&state_dir);
+    for (slot, expected) in &entries {
+        assert_eq!(ro.load_hot_secret(slot).unwrap().unwrap().as_slice(), expected.as_slice());
+    }
+    let warn_report = run_doctor(&DoctorConfig {
+        state_dir: Some(state_dir.clone()),
+        private_relay_probe: Arc::new(MockPrivateRelayProbe(
+            PrivateRelayObservation::NotApplicable,
+        )),
+        ..Default::default()
+    })
+    .await;
+    let warn_check = warn_report
+        .checks
+        .iter()
+        .find(|c| c.name == "hot_key_backend")
+        .expect("hot_key_backend check present");
+    assert_eq!(warn_check.status, CheckStatus::Warn);
+    assert!(warn_check.detail.contains("4 legacy plaintext hot key slot(s)"));
+    let rem = warn_check.remediation.as_deref().unwrap_or("");
+    assert!(
+        rem.contains("File History")
+            && rem.contains("VSS")
+            && rem.contains("NTFS")
+            && rem.contains("hogman leave")
+            && rem.contains("hogman kick"),
+        "expected rotation caveat in remediation, got: {rem}"
+    );
+
+    // 2. Writable HotKeychain migrates all 4 slots to HGDP1 -> doctor transitions to Pass!
+    let rw = open_hot_keychain(&state_dir).unwrap();
+    for (slot, expected) in &entries {
+        assert_eq!(rw.load_hot_secret(slot).unwrap().unwrap().as_slice(), expected.as_slice());
+        let p = keys_dir.join(format!("{}.key", slot.slot_id()));
+        assert!(std::fs::read(&p).unwrap().starts_with(HGDP1_HOT_KEY_MAGIC));
+        crate::service::windows_acl::verify_windows_owner_only_dacl(&p).unwrap();
+    }
+    assert!(!stray.exists());
+
     let ok_report = run_doctor(&DoctorConfig {
         state_dir: Some(state_dir.clone()),
         private_relay_probe: Arc::new(MockPrivateRelayProbe(
@@ -1853,10 +1950,46 @@ async fn live_windows_doctor_hot_key_backend_fails_closed_on_missing_hgdp1() {
     assert_eq!(ok_check.status, CheckStatus::Pass);
     assert!(ok_check.detail.contains("windows-dpapi"));
 
-    // Overwrite transport-master-seed.key with raw unencrypted bytes (missing HGDP1) -> Fail!
-    let raw_seed_path = state_dir.join("keys").join("transport-master-seed.key");
-    std::fs::write(&raw_seed_path, [0x11u8; 32]).unwrap();
-    let fail_report = run_doctor(&DoctorConfig {
+    // 3. Corrupt / invalid payloads (31B, 32 zero bytes, truncated HGDP1, corrupt KEM, corrupt door)
+    //    MUST fail closed in doctor (CheckStatus::Fail)!
+    let seed_path = keys_dir.join("transport-master-seed.key");
+    for bad in [
+        vec![0x11u8; 31],
+        vec![0u8; 32],
+        HGDP1_HOT_KEY_MAGIC.to_vec(),
+    ] {
+        crate::state::atomic_write_private(&seed_path, &bad).unwrap();
+        let fail_report = run_doctor(&DoctorConfig {
+            state_dir: Some(state_dir.clone()),
+            private_relay_probe: Arc::new(MockPrivateRelayProbe(
+                PrivateRelayObservation::NotApplicable,
+            )),
+            ..Default::default()
+        })
+        .await;
+        let fail_check = fail_report
+            .checks
+            .iter()
+            .find(|c| c.name == "hot_key_backend")
+            .expect("hot_key_backend check present");
+        assert_eq!(
+            fail_check.status,
+            CheckStatus::Fail,
+            "bad payload len={} must fail doctor, got: {:?}",
+            bad.len(),
+            fail_check
+        );
+    }
+    // Restore valid DPAPI seed, then corrupt KEM and door CBOR individually -> both Fail!
+    rw.store_hot_secret(
+        &HotKeySlot::DeviceTransportMasterSeed,
+        crate::state::KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+        &[0x55u8; 32],
+    )
+    .unwrap();
+    let kem_path = keys_dir.join(format!("{}.key", HotKeySlot::DeviceHybridKem(gid).slot_id()));
+    crate::state::atomic_write_private(&kem_path, &[0xABu8; 64]).unwrap();
+    let kem_fail = run_doctor(&DoctorConfig {
         state_dir: Some(state_dir.clone()),
         private_relay_probe: Arc::new(MockPrivateRelayProbe(
             PrivateRelayObservation::NotApplicable,
@@ -1864,13 +1997,34 @@ async fn live_windows_doctor_hot_key_backend_fails_closed_on_missing_hgdp1() {
         ..Default::default()
     })
     .await;
-    let fail_check = fail_report
-        .checks
-        .iter()
-        .find(|c| c.name == "hot_key_backend")
-        .expect("hot_key_backend check present");
-    assert_eq!(fail_check.status, CheckStatus::Fail);
-    assert!(fail_check.detail.contains("HGDP1"));
+    assert_eq!(
+        kem_fail
+            .checks
+            .iter()
+            .find(|c| c.name == "hot_key_backend")
+            .unwrap()
+            .status,
+        CheckStatus::Fail
+    );
+    let door_path = keys_dir.join(format!("{}.key", HotKeySlot::DoorHybridKem(door_id).slot_id()));
+    crate::state::atomic_write_private(&door_path, b"not-canonical-cbor").unwrap();
+    let door_fail = run_doctor(&DoctorConfig {
+        state_dir: Some(state_dir.clone()),
+        private_relay_probe: Arc::new(MockPrivateRelayProbe(
+            PrivateRelayObservation::NotApplicable,
+        )),
+        ..Default::default()
+    })
+    .await;
+    assert_eq!(
+        door_fail
+            .checks
+            .iter()
+            .find(|c| c.name == "hot_key_backend")
+            .unwrap()
+            .status,
+        CheckStatus::Fail
+    );
 
     let _ = std::fs::remove_dir_all(&state_dir);
 }

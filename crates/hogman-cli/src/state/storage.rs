@@ -144,13 +144,17 @@ impl KeychainStore for InMemoryKeychain {
 #[derive(Debug, Clone)]
 pub struct LocalFileKeychain {
     dir: PathBuf,
+    readonly: bool,
 }
 
 impl LocalFileKeychain {
     /// Initializes a `0700` local key directory.
     pub fn open(dir: PathBuf) -> Result<Self> {
         ensure_private_dir(&dir)?;
-        Ok(Self { dir })
+        Ok(Self {
+            dir,
+            readonly: false,
+        })
     }
 
     /// Opens a read-only view of `dir` without creating or chmod-ing directories on disk.
@@ -158,7 +162,20 @@ impl LocalFileKeychain {
     /// [`KeychainStore::load_secret`] returns `Ok(None)` when `dir` or a slot file does not
     /// exist, avoiding recreating a concurrently wiped `<state_dir>/keys` directory.
     pub fn open_readonly(dir: PathBuf) -> Self {
-        Self { dir }
+        Self {
+            dir,
+            readonly: true,
+        }
+    }
+
+    /// Returns `true` when this keychain handle was opened read-only and must not mutate disk.
+    pub fn is_readonly(&self) -> bool {
+        self.readonly
+    }
+
+    #[cfg(windows)]
+    pub(super) fn dir(&self) -> &Path {
+        &self.dir
     }
 
     pub(super) fn slot_path(&self, slot: &KeychainSlot) -> PathBuf {

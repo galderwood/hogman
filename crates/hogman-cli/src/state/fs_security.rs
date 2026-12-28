@@ -558,6 +558,11 @@ pub(crate) fn atomic_write_private(target: &Path, bytes: &[u8]) -> Result<()> {
 
     {
         let mut file = open_private_new_file(&tmp_path)?;
+        #[cfg(windows)]
+        {
+            crate::service::windows_acl::apply_windows_owner_only_dacl(&tmp_path)
+                .map_err(|err| CliError::Config(err.to_string()))?;
+        }
         file.write_all(bytes)?;
         file.sync_all()?;
     }

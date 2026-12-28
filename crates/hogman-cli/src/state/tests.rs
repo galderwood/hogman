@@ -4423,19 +4423,27 @@ fn live_windows_dpapi_hot_keychain_roundtrip_rename_cross_slot_and_tamper() {
         "tampered DPAPI ciphertext must fail closed"
     );
 
-    // 5. Missing HGDP1 header (unencrypted legacy plaintext downgrade attempt) MUST fail closed!
-    super::fs_security::atomic_write_private(&gmk2_path, &gmk).unwrap();
-    let downgrade_err = moved_hot
-        .load_hot_secret(&HotKeySlot::PenGmk(gid2))
-        .expect_err("unencrypted plaintext hot key without HGDP1 must fail closed");
-    assert!(
-        downgrade_err.to_string().contains("HGDP1"),
-        "expected HGDP1 error message, got: {downgrade_err}"
-    );
+    // 5. Invalid non-HGDP1 payloads (wrong length, all-zero 32B, corrupt KEM, corrupt door CBOR)
+    //    MUST fail closed on both readonly and writable HotKeychain!
+    let writable_moved = open_hot_keychain(&moved_dir).expect("open writable moved");
+    super::fs_security::atomic_write_private(&gmk2_path, &[0x11u8; 31]).unwrap();
+    assert!(moved_hot.load_hot_secret(&HotKeySlot::PenGmk(gid2)).is_err());
+    assert!(writable_moved.load_hot_secret(&HotKeySlot::PenGmk(gid2)).is_err());
 
-    // 6. Empty payload after HGDP1 magic MUST fail closed!
+    super::fs_security::atomic_write_private(&gmk2_path, &[0u8; 32]).unwrap();
+    assert!(moved_hot.load_hot_secret(&HotKeySlot::PenGmk(gid2)).is_err());
+    assert!(writable_moved.load_hot_secret(&HotKeySlot::PenGmk(gid2)).is_err());
+
+    // 6. Empty or corrupt HGDP1 envelope MUST ALWAYS fail closed (never fall through to legacy)!
     super::fs_security::atomic_write_private(&gmk2_path, HGDP1_HOT_KEY_MAGIC).unwrap();
     assert!(moved_hot.load_hot_secret(&HotKeySlot::PenGmk(gid2)).is_err());
+    assert!(writable_moved.load_hot_secret(&HotKeySlot::PenGmk(gid2)).is_err());
+
+    let mut bad_hgdp1 = HGDP1_HOT_KEY_MAGIC.to_vec();
+    bad_hgdp1.extend_from_slice(&[0xAAu8; 27]); // 32 bytes total starting with HGDP1!
+    super::fs_security::atomic_write_private(&gmk2_path, &bad_hgdp1).unwrap();
+    assert!(moved_hot.load_hot_secret(&HotKeySlot::PenGmk(gid2)).is_err());
+    assert!(writable_moved.load_hot_secret(&HotKeySlot::PenGmk(gid2)).is_err());
 
     // 7. Delete wipes and removes the slot cleanly.
     moved_hot
@@ -4449,6 +4457,290 @@ fn live_windows_dpapi_hot_keychain_roundtrip_rename_cross_slot_and_tamper() {
     );
 
     let _ = std::fs::remove_dir_all(&moved_dir);
+}
+
+fn make_valid_legacy_door_secret_cbor(door_id: [u8; 16], group_id: GroupId) -> Vec<u8> {
+    use hogman_dag::pobox::{DoorKind, DoorOpenPayload, DoorSecret, POBOX_VERSION};
+    use hogman_dag::{CanonicalCbor, Ed25519Signature};
+
+    let sk_owner = Ed25519SecretKey::generate().unwrap();
+    let door_kp = HybridKemKeyPair::generate().unwrap();
+    let mut payload = DoorOpenPayload {
+        version: POBOX_VERSION,
+        door_id,
+        group_id,
+        genesis_hash: hogman_dag::EntryHash::from_bytes([0x22; 32]),
+        owner_epoch: 1,
+        pk_owner: sk_owner.public_key(),
+        genesis_pk_owner: None,
+        owner_ek_hash: None,
+        pen_slug: "legacypen".to_owned(),
+        pen_apex: hogman_dag::DEFAULT_PEN_APEX.to_owned(),
+        relay_urls: vec!["https://relay.example.net".to_owned()],
+        door_kind: DoorKind::JoinPen,
+        opener_pubkey: sk_owner.public_key(),
+        door_ek: door_kp.public_key().unwrap(),
+        opened_at_unix: 1_750_000_000,
+        expires_at_unix: 1_750_003_600,
+        max_drops: 100,
+        sig: Ed25519Signature([0u8; 64]),
+    };
+    payload.sign(&sk_owner).unwrap();
+    let stored = super::StoredDoorSecret {
+        door_id,
+        group_id,
+        door_dk: encode_hybrid_kem_keypair(&door_kp).unwrap().to_vec(),
+        door_secret: DoorSecret::from_bytes([0x99u8; 16]),
+        expires_at_unix: 1_750_003_600,
+        door_open_payload_cbor: payload.to_canonical_cbor().unwrap(),
+    };
+    stored.to_canonical_cbor().unwrap().to_vec()
+}
+
+#[test]
+fn validate_legacy_hot_key_format_enforces_exact_per_slot_formats() {
+    use super::{
+        HGDP1_HOT_KEY_MAGIC, HotKeySlot, parse_hot_key_slot_filename,
+        validate_legacy_hot_key_format,
+    };
+
+    let gid = GroupId::generate().unwrap();
+    let door_id = [0x42u8; 16];
+    let other_door_id = [0x43u8; 16];
+
+    // Filename parser covers all 4 hot slots and rejects non-hot / malformed names.
+    assert_eq!(
+        parse_hot_key_slot_filename("transport-master-seed.key"),
+        Some(HotKeySlot::DeviceTransportMasterSeed)
+    );
+    assert_eq!(
+        parse_hot_key_slot_filename(&format!("device-hybrid-kem-{}.key", gid.to_hex())),
+        Some(HotKeySlot::DeviceHybridKem(gid))
+    );
+    assert_eq!(
+        parse_hot_key_slot_filename(&format!("pen-gmk-{}.key", gid.to_hex())),
+        Some(HotKeySlot::PenGmk(gid))
+    );
+    assert_eq!(
+        parse_hot_key_slot_filename(&format!("door-hybrid-kem-{}.key", hex::encode(door_id))),
+        Some(HotKeySlot::DoorHybridKem(door_id))
+    );
+    assert_eq!(
+        parse_hot_key_slot_filename(&format!("owner-sk-{}.key", gid.to_hex())),
+        None
+    );
+    assert_eq!(
+        parse_hot_key_slot_filename("pen-gmk-nothex.key"),
+        None
+    );
+
+    // 1. DeviceTransportMasterSeed & PenGmk: exact 32 non-zero bytes, never HGDP1-prefixed.
+    let valid_seed = [0x11u8; 32];
+    validate_legacy_hot_key_format(&HotKeySlot::DeviceTransportMasterSeed, &valid_seed)
+        .expect("32 non-zero bytes valid for seed");
+    validate_legacy_hot_key_format(&HotKeySlot::PenGmk(gid), &valid_seed)
+        .expect("32 non-zero bytes valid for GMK");
+
+    let mut hgdp1_32 = HGDP1_HOT_KEY_MAGIC.to_vec();
+    hgdp1_32.extend_from_slice(&[0xAAu8; 27]);
+    for slot in [HotKeySlot::DeviceTransportMasterSeed, HotKeySlot::PenGmk(gid)] {
+        assert!(validate_legacy_hot_key_format(&slot, &[]).is_err());
+        assert!(validate_legacy_hot_key_format(&slot, &[0x11u8; 31]).is_err());
+        assert!(validate_legacy_hot_key_format(&slot, &[0x11u8; 33]).is_err());
+        assert!(validate_legacy_hot_key_format(&slot, &[0u8; 32]).is_err());
+        assert!(
+            validate_legacy_hot_key_format(&slot, &hgdp1_32).is_err(),
+            "32-byte payload starting with HGDP1 MUST never pass legacy validator"
+        );
+    }
+
+    // 2. DeviceHybridKem: exact 3650-byte validated X25519 + ML-KEM-768 keypair.
+    let dev_kem = HybridKemKeyPair::generate().unwrap();
+    let dev_kem_bytes = encode_hybrid_kem_keypair(&dev_kem).unwrap();
+    validate_legacy_hot_key_format(&HotKeySlot::DeviceHybridKem(gid), &dev_kem_bytes)
+        .expect("valid hybrid KEM passes");
+    let mut bad_kem = dev_kem_bytes.to_vec();
+    bad_kem[100] ^= 0x01; // corrupt ML-KEM dk -> consistency check fails
+    assert!(validate_legacy_hot_key_format(&HotKeySlot::DeviceHybridKem(gid), &bad_kem).is_err());
+    assert!(
+        validate_legacy_hot_key_format(&HotKeySlot::DeviceHybridKem(gid), &dev_kem_bytes[..100])
+            .is_err()
+    );
+
+    // 3. DoorHybridKem: canonical StoredDoorSecret CBOR + matching door_id + valid KEM + DoorOpenPayload.
+    let valid_door = make_valid_legacy_door_secret_cbor(door_id, gid);
+    validate_legacy_hot_key_format(&HotKeySlot::DoorHybridKem(door_id), &valid_door)
+        .expect("valid canonical StoredDoorSecret passes");
+    assert!(
+        validate_legacy_hot_key_format(&HotKeySlot::DoorHybridKem(other_door_id), &valid_door)
+            .is_err(),
+        "door_id mismatch must fail"
+    );
+    assert!(
+        validate_legacy_hot_key_format(&HotKeySlot::DoorHybridKem(door_id), b"not-cbor").is_err()
+    );
+    let mut corrupt_door = valid_door.clone();
+    corrupt_door.push(0x00); // trailing byte -> non-canonical CBOR
+    assert!(
+        validate_legacy_hot_key_format(&HotKeySlot::DoorHybridKem(door_id), &corrupt_door).is_err()
+    );
+    // StoredDoorSecret with invalid dummy door_dk must fail closed!
+    let mut decoded = super::StoredDoorSecret::from_canonical_cbor(&valid_door).unwrap();
+    decoded.door_dk = vec![0xAAu8; 64];
+    let bad_dk_cbor = decoded.to_canonical_cbor().unwrap();
+    assert!(
+        validate_legacy_hot_key_format(&HotKeySlot::DoorHybridKem(door_id), &bad_dk_cbor).is_err()
+    );
+}
+
+#[test]
+fn cleanup_stray_slot_temp_files_removes_only_matching_slot_temps() {
+    use super::{HotKeySlot, cleanup_stray_slot_temp_files};
+
+    let dir = temp_dir("stray-temp-cleanup");
+    let keys_dir = dir.join("keys");
+    super::fs_security::ensure_private_dir(&keys_dir).unwrap();
+
+    let gid = GroupId::generate().unwrap();
+    let seed_slot = HotKeySlot::DeviceTransportMasterSeed;
+    let gmk_slot = HotKeySlot::PenGmk(gid);
+
+    let stray_seed_1 = keys_dir.join(".transport-master-seed.key.tmp-0123456789abcdef");
+    let stray_seed_2 = keys_dir.join(".transport-master-seed.key.tmp-deadbeefcafebabe");
+    let stray_gmk = keys_dir.join(format!(".{}.key.tmp-1122334455667788", gmk_slot.slot_id()));
+    let real_seed = keys_dir.join("transport-master-seed.key");
+    let non_hex_unrelated = keys_dir.join(".transport-master-seed.key.tmp-nothex!");
+
+    for p in [
+        &stray_seed_1,
+        &stray_seed_2,
+        &stray_gmk,
+        &real_seed,
+        &non_hex_unrelated,
+    ] {
+        super::fs_security::atomic_write_private(p, b"test-bytes").unwrap();
+    }
+
+    let removed = cleanup_stray_slot_temp_files(&keys_dir, &seed_slot).unwrap();
+    assert_eq!(removed, 2);
+    assert!(!stray_seed_1.exists());
+    assert!(!stray_seed_2.exists());
+    assert!(stray_gmk.exists(), "other slot's temp file must remain untouched");
+    assert!(real_seed.exists(), "live slot file must remain untouched");
+    assert!(
+        non_hex_unrelated.exists(),
+        "non-hex unrelated file must remain untouched"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(windows)]
+#[test]
+fn live_windows_legacy_plaintext_one_time_migration_stray_temp_dacl_and_readonly() {
+    use super::{
+        HGDP1_HOT_KEY_MAGIC, HotKeySlot, HotKeychainStore, encode_hybrid_kem_keypair,
+        open_hot_keychain, open_hot_keychain_readonly,
+    };
+
+    let dir = temp_dir("win-legacy-migrate");
+    let keys_dir = dir.join("keys");
+    super::fs_security::ensure_private_dir(&keys_dir).unwrap();
+
+    let gid = GroupId::generate().unwrap();
+    let door_id = [0x5Au8; 16];
+
+    let seed = [0x71u8; 32];
+    let gmk = [0x82u8; 32];
+    let dev_kem = HybridKemKeyPair::generate().unwrap();
+    let dev_kem_bytes = encode_hybrid_kem_keypair(&dev_kem).unwrap().to_vec();
+    let door_cbor = make_valid_legacy_door_secret_cbor(door_id, gid);
+
+    let entries: Vec<(HotKeySlot, Vec<u8>)> = vec![
+        (HotKeySlot::DeviceTransportMasterSeed, seed.to_vec()),
+        (HotKeySlot::DeviceHybridKem(gid), dev_kem_bytes),
+        (HotKeySlot::PenGmk(gid), gmk.to_vec()),
+        (HotKeySlot::DoorHybridKem(door_id), door_cbor),
+    ];
+
+    // Seed all 4 legacy raw plaintext hot-key files + a stray temp file from an interrupted run.
+    for (slot, raw) in &entries {
+        let path = keys_dir.join(format!("{}.key", slot.slot_id()));
+        super::fs_security::atomic_write_private(&path, raw).unwrap();
+    }
+    let stray_tmp = keys_dir.join(".transport-master-seed.key.tmp-deadbeef01234567");
+    super::fs_security::atomic_write_private(&stray_tmp, b"interrupted-partial-write").unwrap();
+
+    // 1. Readonly HotKeychain loads all 4 legacy files WITHOUT mutating disk or deleting stray temp!
+    let ro = open_hot_keychain_readonly(&dir);
+    for (slot, expected) in &entries {
+        let loaded = ro
+            .load_hot_secret(slot)
+            .expect("readonly legacy load must succeed")
+            .expect("legacy slot present");
+        assert_eq!(loaded.as_slice(), expected.as_slice());
+
+        let disk_raw = std::fs::read(keys_dir.join(format!("{}.key", slot.slot_id()))).unwrap();
+        assert_eq!(
+            disk_raw.as_slice(),
+            expected.as_slice(),
+            "readonly load MUST NOT rewrite disk file for {}",
+            slot.slot_id()
+        );
+        assert!(!disk_raw.starts_with(HGDP1_HOT_KEY_MAGIC));
+    }
+    assert!(
+        stray_tmp.exists(),
+        "readonly load MUST NOT touch stray temp files"
+    );
+
+    // 2. Writable HotKeychain performs strict one-time migration on load:
+    //    cleans stray temp, wraps in HGDP1 DPAPI with protected DACL, re-reads + ct_eq verifies!
+    let rw = open_hot_keychain(&dir).expect("open writable HotKeychain");
+    for (slot, expected) in &entries {
+        let loaded = rw
+            .load_hot_secret(slot)
+            .expect("writable legacy migration must succeed")
+            .expect("migrated slot present");
+        assert_eq!(loaded.as_slice(), expected.as_slice());
+
+        let path = keys_dir.join(format!("{}.key", slot.slot_id()));
+        let disk_raw = std::fs::read(&path).unwrap();
+        assert!(
+            disk_raw.starts_with(HGDP1_HOT_KEY_MAGIC),
+            "migrated slot '{}' must start with HGDP1 magic",
+            slot.slot_id()
+        );
+        assert!(
+            !disk_raw
+                .windows(expected.len().min(32))
+                .any(|w| w == &expected[..expected.len().min(32)]),
+            "migrated DPAPI file '{}' must not leak plaintext",
+            slot.slot_id()
+        );
+        crate::service::windows_acl::verify_windows_owner_only_dacl(&path)
+            .expect("migrated HGDP1 file must pass Windows protected DACL verification");
+    }
+    assert!(
+        !stray_tmp.exists(),
+        "writable migration must wipe and remove stray temp files for migrated slot"
+    );
+
+    // 3. Subsequent loads via BOTH readonly and writable HotKeychain decrypt the HGDP1 files identically!
+    for (slot, expected) in &entries {
+        let ro_after = ro
+            .load_hot_secret(slot)
+            .expect("readonly HGDP1 load")
+            .expect("slot present");
+        let rw_after = rw
+            .load_hot_secret(slot)
+            .expect("writable HGDP1 load")
+            .expect("slot present");
+        assert_eq!(ro_after.as_slice(), expected.as_slice());
+        assert_eq!(rw_after.as_slice(), expected.as_slice());
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(windows)]

@@ -1,5 +1,7 @@
 //! Hardened filesystem helpers for private `0700`/`0600` directories, atomic writes,
-//! and TOCTOU-free `O_NOFOLLOW | O_NONBLOCK` zero-wipe deletions.
+//! protected Windows DACLs (`{current user SID, NT AUTHORITY\SYSTEM (S-1-5-18),
+//! BUILTIN\Administrators (S-1-5-32-544)}`), and TOCTOU-free `O_NOFOLLOW | O_NONBLOCK`
+//! zero-wipe deletions.
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -556,6 +558,11 @@ pub(crate) fn atomic_write_private(target: &Path, bytes: &[u8]) -> Result<()> {
 
     {
         let mut file = open_private_new_file(&tmp_path)?;
+        #[cfg(windows)]
+        {
+            crate::service::windows_acl::apply_windows_owner_only_dacl_file(&file)
+                .map_err(|err| CliError::Config(err.to_string()))?;
+        }
         file.write_all(bytes)?;
         file.sync_all()?;
     }
@@ -578,7 +585,8 @@ pub(crate) fn atomic_write_private(target: &Path, bytes: &[u8]) -> Result<()> {
 
 /// Opens `<root_dir>/.state.lock` safely (`0700` parent dir, `0600` + `O_NOFOLLOW | O_NONBLOCK`
 /// on Unix, verified regular file owned by current UID with no group/other permission bits, and
-/// non-reparse-point owner-only DACL on Windows).
+/// non-reparse-point protected Windows DACL granting Full Control strictly to
+/// `{current user SID, NT AUTHORITY\SYSTEM (S-1-5-18), BUILTIN\Administrators (S-1-5-32-544)}`).
 fn open_state_lock_file(root_dir: &Path) -> Result<std::fs::File> {
     ensure_private_dir(root_dir)?;
     let lock_path = root_dir.join(".state.lock");
@@ -694,6 +702,11 @@ fn open_private_new_file(path: &Path) -> std::io::Result<std::fs::File> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
         opts.custom_flags(unix_o_nofollow());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.access_mode(hogman_win_proc::PRIVATE_NEW_FILE_ACCESS_MODE);
     }
     opts.open(path)
 }

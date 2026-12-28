@@ -61,8 +61,8 @@ pub use api_server::{
 };
 pub use autorenew::{
     AUTO_RENEW_THRESHOLD_SECS, AUTO_RENEW_TTL_DAYS, AutoRenewPassReport,
-    EXPIRING_GRANT_WARN_THRESHOLD_SECS, ExpiringCertGrantInfo, collect_expiring_cert_grants,
-    run_autorenew_pass_for_pen,
+    EXPIRING_GRANT_SEALED_FAIL_THRESHOLD_SECS, EXPIRING_GRANT_WARN_THRESHOLD_SECS,
+    ExpiringCertGrantInfo, collect_expiring_cert_grants, run_autorenew_pass_for_pen,
 };
 pub use developer_api_config::{
     DEVELOPER_API_CONFIG_FILENAME, DeveloperApiConfig, MAX_ALLOWED_DIAL_SERVICES, MAX_ALLOWED_PENS,

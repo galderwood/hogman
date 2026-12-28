@@ -38,8 +38,14 @@ pub const AUTO_RENEW_THRESHOLD_SECS: i64 = 30 * 86_400;
 /// Default renewal TTL for automatic server `CertGrant`s (`90 days`).
 pub const AUTO_RENEW_TTL_DAYS: i64 = 90;
 
-/// Surface expiry warnings in Admin UI snapshots and `hogman doctor` when `<= 14 days` remain.
+/// Surface expiry warnings in Admin UI snapshots, `hogman status`, and `hogman doctor` when
+/// `<= 14 days` remain.
 pub const EXPIRING_GRANT_WARN_THRESHOLD_SECS: i64 = 14 * 86_400;
+
+/// Escalate expiring `CertGrant`s on password-sealed active-owner pens to a failure in
+/// `hogman doctor` and `hogman status` when `< 7 days` remain, because background auto-renewal
+/// cannot unlock a sealed `HGO1` owner vault unattended (`#6063`).
+pub const EXPIRING_GRANT_SEALED_FAIL_THRESHOLD_SECS: i64 = 7 * 86_400;
 
 /// Summary of an active host `CertGrant` whose best covering grant for `(host, scope)` expires
 /// within [`EXPIRING_GRANT_WARN_THRESHOLD_SECS`] (`<= 14d`).

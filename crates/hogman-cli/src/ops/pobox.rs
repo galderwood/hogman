@@ -412,8 +412,10 @@ pub fn read_secret_drop_file(path: &Path) -> anyhow::Result<Zeroizing<Vec<u8>>> 
 }
 
 /// Atomically writes `secret` to `out_path` with `0600` permissions on Unix (`create_new` sibling
-/// temp file + `fsync` + `rename`) and owner-only protected DACL applied before writing decrypted
-/// bytes on Windows, rejecting symlink/reparse-point targets without mutating parent permissions.
+/// temp file + `fsync` + `rename`) and a protected Windows DACL granting Full Control strictly to
+/// `{current user SID, NT AUTHORITY\SYSTEM (S-1-5-18), BUILTIN\Administrators (S-1-5-32-544)}`
+/// applied before writing decrypted bytes on Windows, rejecting symlink/reparse-point targets
+/// without mutating parent permissions.
 fn write_secret_file_atomic_private(out_path: &Path, secret: &[u8]) -> anyhow::Result<()> {
     reject_symlink_or_non_regular_if_exists(out_path)?;
     let parent = out_path
@@ -438,8 +440,9 @@ fn write_secret_file_atomic_private(out_path: &Path, secret: &[u8]) -> anyhow::R
     let write_res = (|| -> anyhow::Result<()> {
         #[cfg(windows)]
         {
-            // Create empty temp file and enforce protected owner-only DACL BEFORE writing
-            // any decrypted secret bytes so plaintext never hits disk under inherited ACLs.
+            // Create empty temp file and enforce protected Windows DACL ({current user SID,
+            // NT AUTHORITY\SYSTEM (S-1-5-18), BUILTIN\Administrators (S-1-5-32-544)}) BEFORE
+            // writing any decrypted secret bytes so plaintext never hits disk under inherited ACLs.
             let created = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -518,8 +521,10 @@ fn write_secret_file_atomic_private(out_path: &Path, secret: &[u8]) -> anyhow::R
 }
 
 /// Atomically writes `secret` to a brand-new `out_path` with `0600` permissions on Unix and a
-/// protected owner-only DACL applied before writing bytes on Windows, failing closed if `out_path`
-/// already exists (including symlinks or reparse points; no race or silent overwrite).
+/// protected Windows DACL granting Full Control strictly to
+/// `{current user SID, NT AUTHORITY\SYSTEM (S-1-5-18), BUILTIN\Administrators (S-1-5-32-544)}`
+/// applied before writing bytes on Windows, failing closed if `out_path` already exists
+/// (including symlinks or reparse points; no race or silent overwrite).
 fn write_secret_file_exclusive_private(out_path: &Path, secret: &[u8]) -> anyhow::Result<()> {
     match out_path.symlink_metadata() {
         Ok(_) => bail!(
@@ -583,8 +588,10 @@ fn write_secret_file_exclusive_private(out_path: &Path, secret: &[u8]) -> anyhow
     }
     #[cfg(windows)]
     {
-        // Create brand-new empty file exclusively, apply and verify protected owner-only DACL,
-        // confirm not a symlink/reparse point, and only then write decrypted secret bytes.
+        // Create brand-new empty file exclusively, apply and verify protected Windows DACL
+        // ({current user SID, NT AUTHORITY\SYSTEM (S-1-5-18), BUILTIN\Administrators
+        // (S-1-5-32-544)}), confirm not a symlink/reparse point, and only then write decrypted
+        // secret bytes.
         let created = std::fs::OpenOptions::new()
             .write(true)
             .create_new(true)

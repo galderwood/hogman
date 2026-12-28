@@ -1027,7 +1027,7 @@ fn build_signed_sse_request(
 mod pobox_tests {
     use super::*;
     use crate::state::{
-        LocalFileKeychain, StoredDoorSecret, list_door_index, load_door_secret, save_door_secret,
+        open_device_keychains, StoredDoorSecret, list_door_index, load_door_secret, save_door_secret,
     };
 
     #[test]
@@ -1082,7 +1082,7 @@ mod pobox_tests {
         let dir = std::env::temp_dir().join(format!("hm-daemon-sweep-{}", hex::encode(rnd)));
         std::fs::create_dir_all(&dir).unwrap();
         let store = ClientStore::open(dir.clone()).unwrap();
-        let kc = LocalFileKeychain::open(dir.join("keys")).unwrap();
+        let kc = open_device_keychains(&dir).unwrap();
         let gid = GroupId::generate().unwrap();
 
         let expired = StoredDoorSecret {
@@ -1159,7 +1159,7 @@ mod pobox_tests {
         let owner_dev_ek = owner_dev_kem.public_key().unwrap();
 
         // Bob's local keys persisted in bob_dir/keys.
-        let bob_kc = LocalFileKeychain::open(bob_dir.join("keys")).unwrap();
+        let bob_kc = open_device_keychains(&bob_dir).unwrap();
         let bob_seed = ops::load_or_init_master_seed(&bob_kc).unwrap();
         let bob_sk = derive_pen_transport_key(&bob_seed, &group_id);
         let bob_pk = bob_sk.public_key();

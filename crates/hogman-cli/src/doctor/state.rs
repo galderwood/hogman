@@ -258,12 +258,25 @@ pub(super) fn check_client_state(state_dir: &Path, checks: &mut Vec<DoctorCheck>
             let mut authority_log_failures = Vec::new();
             let mut authority_log_warnings = Vec::new();
             let mut expiring_warnings = Vec::new();
+            let mut sealed_expiring_failures = Vec::new();
+            let owner_vault = open_owner_vault_readonly(state_dir);
             let now_unix = crate::ops::unix_now_secs();
             for pen in &pens {
                 match &pen.status {
                     PenLifecycleStatus::Active => {
                         match store.load_pen_authority_log_readonly(&pen.group_id) {
                             Ok(Some(state)) => {
+                                let is_sealed_active_owner = owner_vault
+                                    .inspect_owner_state(pen.group_id)
+                                    .ok()
+                                    .is_some_and(|info| {
+                                        info.custody
+                                            == crate::state::OwnerCustodyKind::PasswordSealed
+                                            && info
+                                                .matches_active_owner(&state.pk_owner())
+                                                .unwrap_or(false)
+                                    });
+                                let safe_slug = crate::cli::sanitize_cli_display(&pen.pen_slug);
                                 for exp in crate::daemon::collect_expiring_cert_grants(
                                     &state, pen, now_unix,
                                 ) {
@@ -275,10 +288,18 @@ pub(super) fn check_client_state(state_dir: &Path, checks: &mut Vec<DoctorCheck>
                                         let days = (exp.remaining_secs + 86_399) / 86_400;
                                         format!("expires in <= {days}d")
                                     };
-                                    expiring_warnings.push(format!(
-                                        "{} host {host_fp} ({}) {status_desc}",
-                                        pen.pen_slug, exp.scope_label
-                                    ));
+                                    let item = format!(
+                                        "{safe_slug} host {host_fp} ({}) {status_desc}",
+                                        exp.scope_label
+                                    );
+                                    if is_sealed_active_owner
+                                        && exp.remaining_secs
+                                            < crate::daemon::EXPIRING_GRANT_SEALED_FAIL_THRESHOLD_SECS
+                                    {
+                                        sealed_expiring_failures.push(item);
+                                    } else {
+                                        expiring_warnings.push(item);
+                                    }
                                 }
                             }
                             Ok(None) => {
@@ -365,7 +386,27 @@ pub(super) fn check_client_state(state_dir: &Path, checks: &mut Vec<DoctorCheck>
                 });
             }
 
-            if expiring_warnings.is_empty() {
+            if !sealed_expiring_failures.is_empty() {
+                let mut detail = format!(
+                    "CertGrant urgent renewal required (< 7d on password-sealed owner vault; unattended renewal disabled): {}",
+                    sealed_expiring_failures.join("; ")
+                );
+                if !expiring_warnings.is_empty() {
+                    detail.push_str(&format!(
+                        "; additional <= 14d warnings: {}",
+                        expiring_warnings.join("; ")
+                    ));
+                }
+                checks.push(DoctorCheck {
+                    name: "cert_grants".to_string(),
+                    status: CheckStatus::Fail,
+                    detail,
+                    remediation: Some(
+                        "Password-sealed owner vaults cannot auto-renew CertGrants unattended. Run `hogman grant renew --pen <slug>` interactively to renew before expiry."
+                            .to_string(),
+                    ),
+                });
+            } else if expiring_warnings.is_empty() {
                 if !has_authority_log_failures {
                     checks.push(DoctorCheck {
                         name: "cert_grants".to_string(),
@@ -403,6 +444,7 @@ pub(super) fn check_client_state(state_dir: &Path, checks: &mut Vec<DoctorCheck>
             check_share_certs(state_dir, &pens, now_unix, checks);
             check_staged_recovery_keys(state_dir, &pens, checks);
             check_owner_key_custody(state_dir, &pens, checks);
+            check_hot_key_backend(state_dir, checks);
         }
         Err(err) => {
             let state_file = state_dir.join("client_state.json");
@@ -640,6 +682,134 @@ fn check_owner_key_custody(
             name: "owner_key_custody".to_string(),
             status: CheckStatus::Pass,
             detail: "no local owner keys stored on this device".to_string(),
+            remediation: None,
+        });
+    }
+}
+
+/// Reports the active hot-keychain storage backend (`I-137` Phase 2A).
+///
+/// On Windows, also inspects existing hot-key slot files under `<state_dir>/keys/` (strictly
+/// read-only, non-reparse, without decrypting):
+/// - Files carrying a non-empty `HGDP1` DPAPI envelope pass.
+/// - Files matching an exact valid legacy plaintext format for that [`HotKeySlot`] emit
+///   [`CheckStatus::Warn`] (pending automatic one-time migration on next writable command /
+///   daemon start, with the backups / File History / VSS / freed NTFS clusters rotation caveat).
+/// - Any unreadable, malformed-header, or invalid/corrupt hot-key file fails closed with
+///   [`CheckStatus::Fail`].
+fn check_hot_key_backend(state_dir: &Path, checks: &mut Vec<DoctorCheck>) {
+    let backend = crate::state::hot_key_backend_name();
+    #[cfg(windows)]
+    {
+        let keys_dir = state_dir.join("keys");
+        let mut bad_files = Vec::new();
+        let mut pending_migration = Vec::new();
+        if let Ok(meta) = std::fs::symlink_metadata(&keys_dir)
+            && !meta.file_type().is_symlink()
+            && meta.file_type().is_dir()
+            && let Ok(entries) = std::fs::read_dir(&keys_dir)
+        {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name_str) = name.to_str() else {
+                    continue;
+                };
+                let is_hot_slot_candidate = name_str == "transport-master-seed.key"
+                    || ((name_str.starts_with("device-hybrid-kem-")
+                        || name_str.starts_with("pen-gmk-")
+                        || name_str.starts_with("door-hybrid-kem-"))
+                        && name_str.ends_with(".key"));
+                if !is_hot_slot_candidate {
+                    continue;
+                }
+                let Some(slot) = crate::state::parse_hot_key_slot_filename(name_str) else {
+                    bad_files.push(format!(
+                        "{} (malformed hot key slot filename)",
+                        crate::cli::sanitize_cli_display(name_str)
+                    ));
+                    continue;
+                };
+                match crate::state::read_private_file_bounded_readonly(&entry.path(), 64 * 1024) {
+                    Ok(Some(raw)) if raw.starts_with(crate::state::HGDP1_HOT_KEY_MAGIC) => {
+                        if raw.len() == crate::state::HGDP1_HOT_KEY_MAGIC.len() {
+                            bad_files.push(format!(
+                                "{} (corrupt empty HGDP1 DPAPI envelope)",
+                                crate::cli::sanitize_cli_display(name_str)
+                            ));
+                        }
+                    }
+                    Ok(Some(raw)) => {
+                        if crate::state::validate_legacy_hot_key_format(&slot, &raw).is_ok() {
+                            pending_migration.push(crate::cli::sanitize_cli_display(&slot.slot_id()));
+                        } else {
+                            bad_files.push(format!(
+                                "{} (corrupt or invalid hot key payload; neither HGDP1 nor valid legacy format)",
+                                crate::cli::sanitize_cli_display(name_str)
+                            ));
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        bad_files.push(format!(
+                            "{} ({})",
+                            crate::cli::sanitize_cli_display(name_str),
+                            crate::cli::sanitize_cli_display(&err.to_string())
+                        ));
+                    }
+                }
+            }
+        }
+        if !bad_files.is_empty() {
+            bad_files.sort();
+            checks.push(DoctorCheck {
+                name: "hot_key_backend".to_string(),
+                status: CheckStatus::Fail,
+                detail: format!(
+                    "{backend}: hot key file(s) failed HGDP1 DPAPI / legacy format validation: {}",
+                    bad_files.join("; ")
+                ),
+                remediation: Some(
+                    "Corrupt or unrecognized Windows hot key files are rejected fail-closed. Run `hogman doctor --reset-state` or re-enroll this device so hot keys are sealed cleanly under Windows DPAPI (`HGDP1`)."
+                        .to_string(),
+                ),
+            });
+            return;
+        }
+        if !pending_migration.is_empty() {
+            pending_migration.sort();
+            checks.push(DoctorCheck {
+                name: "hot_key_backend".to_string(),
+                status: CheckStatus::Warn,
+                detail: format!(
+                    "{backend}: {} legacy plaintext hot key slot(s) pending automatic one-time DPAPI (HGDP1) migration ({})",
+                    pending_migration.len(),
+                    pending_migration.join(", ")
+                ),
+                remediation: Some(
+                    "Start `hogman daemon` or run a writable `hogman` command (such as `hogman sync`) to migrate these hot keys automatically to Windows DPAPI (`HGDP1`). Note: in-place conversion does not remove older plaintext copies from backups, File History, VSS shadow copies, or freed NTFS clusters; for full cryptographic rotation, run `hogman leave` and re-enroll this device (fresh device keys) and `hogman kick` from the pen owner (rotates GMK)."
+                        .to_string(),
+                ),
+            });
+            return;
+        }
+        checks.push(DoctorCheck {
+            name: "hot_key_backend".to_string(),
+            status: CheckStatus::Pass,
+            detail: format!(
+                "{backend} (non-roaming per-user CryptProtectData HGDP1 envelopes under protected current-user/SYSTEM/Administrators DACL)"
+            ),
+            remediation: None,
+        });
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = state_dir;
+        checks.push(DoctorCheck {
+            name: "hot_key_backend".to_string(),
+            status: CheckStatus::Pass,
+            detail: format!(
+                "{backend} (0600 device-local key files inside 0700 keys directory)"
+            ),
             remediation: None,
         });
     }

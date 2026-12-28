@@ -22,11 +22,11 @@ async fn enroll_direct_for_cli_test(
         store_device_hybrid_kem,
     };
     use crate::registry_client::RegistryClient;
-    use crate::state::LocalFileKeychain;
+    use crate::state::open_device_keychains;
 
     std::fs::create_dir_all(member_dir).unwrap();
     let mut owner_store = ClientStore::open(owner_dir.to_path_buf()).unwrap();
-    let owner_kc = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
+    let owner_kc = open_device_keychains(owner_dir).unwrap();
     let owner_rec = owner_store.find_by_slug(slug).unwrap().clone();
     let sk_owner = load_owner_secret_key(&owner_kc, owner_rec.group_id).unwrap();
     let mut state = owner_store
@@ -35,7 +35,7 @@ async fn enroll_direct_for_cli_test(
         .unwrap();
     let gmk = load_verified_pen_gmk(&owner_kc, &state).unwrap();
 
-    let mem_kc = LocalFileKeychain::open(member_dir.join("keys")).unwrap();
+    let mem_kc = open_device_keychains(member_dir).unwrap();
     let mem_seed = load_or_init_master_seed(&mem_kc).unwrap();
     let mem_sk = derive_pen_transport_key(&mem_seed, &owner_rec.group_id);
     let mem_kem = HybridKemKeyPair::generate().unwrap();
@@ -1824,7 +1824,7 @@ async fn phase2b_pen_use_lifecycle_local_relays_and_hostd_config_isolation() {
 async fn phase2b_member_rename_updates_all_active_devices_and_enforces_guards() {
     use crate::mock_registry::MockRegistry;
     use crate::ops::{rename_member, sync_pen_once};
-    use crate::state::LocalFileKeychain;
+    use crate::state::open_device_keychains;
 
     let mut rnd = [0u8; 8];
     aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
@@ -1861,7 +1861,7 @@ async fn phase2b_member_rename_updates_all_active_devices_and_enforces_guards() 
     .expect("owner init");
 
     let mut owner_store = ClientStore::open(owner_dir.clone()).unwrap();
-    let owner_kc = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
+    let owner_kc = open_device_keychains(&owner_dir).unwrap();
 
     // 2. Enroll bob's FIRST device and SECOND device directly via Layer-0 `AddDevice`.
     enroll_direct_for_cli_test(
@@ -1874,7 +1874,7 @@ async fn phase2b_member_rename_updates_all_active_devices_and_enforces_guards() 
     )
     .await;
     let mut bob1_store = ClientStore::open(bob1_dir.clone()).unwrap();
-    let bob1_kc = LocalFileKeychain::open(bob1_dir.join("keys")).unwrap();
+    let bob1_kc = open_device_keychains(&bob1_dir).unwrap();
     sync_pen_once(&mut bob1_store, &bob1_kc, "renamepen", None, false, true)
         .await
         .unwrap();
@@ -2555,7 +2555,7 @@ async fn phase2b_canonical_cbor_maps_to_upgrade_message_at_sync_and_join_boundar
     };
 
     use crate::ops::{NEWER_FORMAT_UPGRADE_MSG, is_canonical_cbor_error, sync_pen_once};
-    use crate::state::LocalFileKeychain;
+    use crate::state::open_device_keychains;
 
     // A future-version canonical CBOR 1-entry map `{99: 1}` (`0xa1 0x18 0x63 0x01`)
     // that triggers `DagError::CanonicalCbor` during strict canonical CBOR decoding.
@@ -2647,7 +2647,7 @@ async fn phase2b_canonical_cbor_maps_to_upgrade_message_at_sync_and_join_boundar
     .unwrap();
 
     let mut owner_store = ClientStore::open(owner_dir.clone()).unwrap();
-    let owner_kc = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
+    let owner_kc = open_device_keychains(&owner_dir).unwrap();
     let sync_err = sync_pen_once(&mut owner_store, &owner_kc, "futurepen", None, false, true)
         .await
         .expect_err("future CBOR entry on sync MUST fail with upgrade message");
@@ -2844,7 +2844,7 @@ async fn s12_hidden_flags_fail_closed_on_invalid_join_and_authority_log() {
     let rec_dir = work.join("recover-owner");
     std::fs::create_dir_all(&rec_dir).unwrap();
     let mut rec_store = ClientStore::open(rec_dir.clone()).unwrap();
-    let rec_kc = crate::state::LocalFileKeychain::open(rec_dir.join("keys")).unwrap();
+    let rec_kc = crate::state::open_device_keychains(&rec_dir).unwrap();
     let rec_owner_sk = hogman_dag::Ed25519SecretKey::generate().unwrap();
     let (rec_gid, rec_bundle) = hogman_dag::GeneratedRecoveryBundle::generate_for_genesis(
         &rec_owner_sk.public_key(),
@@ -3408,6 +3408,7 @@ fn status_render_aligns_rows_dims_metadata_formats_delete_time_and_wraps_notices
         client_channel: None,
         default_pen: Some("myfarm".to_owned()),
         state_dir: "/tmp/hogman-test".to_owned(),
+        hot_key_backend: crate::state::hot_key_backend_name().to_owned(),
         daemon_socket_ready: true,
         daemon_socket_error: None,
         api_socket_ready: false,
@@ -3480,6 +3481,8 @@ fn status_render_aligns_rows_dims_metadata_formats_delete_time_and_wraps_notices
             orphaned_share_slugs: Vec::new(),
             self_revokes_since_gmk_rotation: 2,
             staged_recovery_keys: Vec::new(),
+            cert_grant_status: None,
+            errors: Vec::new(),
             warnings: Vec::new(),
         }],
     };
@@ -3630,6 +3633,7 @@ fn status_and_share_list_surface_orphaned_share_slugs_with_assign_hint() {
         client_channel: None,
         default_pen: Some("myfarm".to_owned()),
         state_dir: "/tmp/hogman-test".to_owned(),
+        hot_key_backend: crate::state::hot_key_backend_name().to_owned(),
         daemon_socket_ready: true,
         daemon_socket_error: None,
         api_socket_ready: false,
@@ -3657,6 +3661,8 @@ fn status_and_share_list_surface_orphaned_share_slugs_with_assign_hint() {
             orphaned_share_slugs: vec!["plex".to_owned(), "wiki".to_owned()],
             self_revokes_since_gmk_rotation: 0,
             staged_recovery_keys: Vec::new(),
+            cert_grant_status: None,
+            errors: Vec::new(),
             warnings: Vec::new(),
         }],
     };
@@ -3873,7 +3879,7 @@ async fn step2a_publish_host_share_persists_identity_headers_and_rejects_lan_wit
         PublishHostShareRequest, PublishShareTarget, load_local_shares_file_optional,
         parse_pen_target, publish_host_share,
     };
-    use crate::state::{ClientStore, LocalFileKeychain};
+    use crate::state::{ClientStore, open_device_keychains};
 
     let mut rnd = [0u8; 8];
     aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
@@ -3902,7 +3908,7 @@ async fn step2a_publish_host_share_persists_identity_headers_and_rejects_lan_wit
     .unwrap();
 
     let mut store = ClientStore::open(state_dir.clone()).unwrap();
-    let keychain = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
+    let keychain = open_device_keychains(&state_dir).unwrap();
 
     // 1. LAN target with identity_headers=true and allow_lan_identity_headers=false MUST fail closed!
     let lan_err = publish_host_share(
@@ -4115,6 +4121,7 @@ fn status_plain_displays_sanitized_owner_handle_without_leaking_peer_ids() {
         client_channel: None,
         default_pen: Some("dev-lab".to_owned()),
         state_dir: "/tmp/hogman-test".to_owned(),
+        hot_key_backend: crate::state::hot_key_backend_name().to_owned(),
         daemon_socket_ready: true,
         daemon_socket_error: None,
         api_socket_ready: false,
@@ -4143,6 +4150,8 @@ fn status_plain_displays_sanitized_owner_handle_without_leaking_peer_ids() {
                 orphaned_share_slugs: Vec::new(),
                 self_revokes_since_gmk_rotation: 0,
                 staged_recovery_keys: Vec::new(),
+                cert_grant_status: None,
+                errors: Vec::new(),
                 warnings: Vec::new(),
             },
             PenStatusView {
@@ -4168,6 +4177,8 @@ fn status_plain_displays_sanitized_owner_handle_without_leaking_peer_ids() {
                 orphaned_share_slugs: Vec::new(),
                 self_revokes_since_gmk_rotation: 0,
                 staged_recovery_keys: Vec::new(),
+                cert_grant_status: None,
+                errors: Vec::new(),
                 warnings: Vec::new(),
             },
         ],
@@ -4200,7 +4211,7 @@ async fn i160_cli_hostd_publish_shares_invocation_and_secret_free_output() {
         PublishHostdSharesRequest, load_master_seed_readonly, load_verified_pen_gmk,
         publish_hostd_shares,
     };
-    use crate::state::LocalFileKeychain;
+    use crate::state::open_device_keychains;
 
     let mut rnd = [0u8; 8];
     aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
@@ -4301,7 +4312,7 @@ async fn i160_cli_hostd_publish_shares_invocation_and_secret_free_output() {
     // Verify hostd.json was not modified and state advanced to shares_seq = 1.
     assert_eq!(std::fs::read(&cfg_path).unwrap(), cfg_bytes_before);
     let mut store = ClientStore::open(state_dir.clone()).unwrap();
-    let kc = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
+    let kc = open_device_keychains(&state_dir).unwrap();
     let rec = store.find_by_slug("opspen").unwrap().clone();
     assert_eq!(rec.local_host_shares_seq, 1);
     assert_eq!(registry.count_host_shares(rec.group_id), 1);

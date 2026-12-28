@@ -71,13 +71,20 @@ pub use hgo1::{
 pub(crate) use keychain::{
     inspect_owner_state_from_owner_slots, try_load_unattended_from_owner_slots,
 };
+#[cfg(any(windows, test))]
+#[allow(unused_imports)]
+pub(crate) use keychain::{
+    STRAY_SLOT_TEMP_MIN_AGE, cleanup_stray_slot_temp_files,
+    cleanup_stray_slot_temp_files_older_than, parse_hot_key_slot_filename,
+    validate_legacy_hot_key_format,
+};
 pub use keychain::{
-    DeviceKeychains, HGO1_VAULT_MAGIC, HotKeychain, OWNER_UNLOCK_ABSOLUTE_CAP,
-    OWNER_UNLOCK_IDLE_TIMEOUT, OwnerCustodyKind, OwnerKeyAccess, OwnerKeyVault,
-    OwnerKeyVaultStore, OwnerUnlockCache, OwnerVaultInspection, SessionDeviceKeychains,
-    StagedOwnerKemSlotInfo, StagedOwnerKeySlotInfo, UnlockedOwnerKeys, open_device_keychains,
-    open_hot_keychain, open_hot_keychain_readonly, open_owner_vault, open_owner_vault_readonly,
-    open_session_keychains,
+    DeviceKeychains, HGDP1_HOT_KEY_MAGIC, HGO1_VAULT_MAGIC, HotKeychain,
+    OWNER_UNLOCK_ABSOLUTE_CAP, OWNER_UNLOCK_IDLE_TIMEOUT, OwnerCustodyKind, OwnerKeyAccess,
+    OwnerKeyVault, OwnerKeyVaultStore, OwnerUnlockCache, OwnerVaultInspection,
+    SessionDeviceKeychains, StagedOwnerKemSlotInfo, StagedOwnerKeySlotInfo, UnlockedOwnerKeys,
+    hot_key_backend_name, open_device_keychains, open_hot_keychain, open_hot_keychain_readonly,
+    open_owner_vault, open_owner_vault_readonly, open_session_keychains,
 };
 pub use storage::{ClientStore, InMemoryKeychain, LocalFileKeychain};
 pub use types::{

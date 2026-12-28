@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use hogman_dag::cbor::{
     CborMapBuilder, CborMapReader, cbor_bytes, cbor_i64, cbor_text, cbor_u16,
     decode_canonical_value_int_keys, encode_canonical_value_int_keys, expect_bytes,
-    expect_fixed_bytes, expect_i64, expect_text, expect_u16,
+    expect_fixed_bytes, expect_i64, expect_text, expect_u16, zeroize_cbor_value,
 };
 use hogman_dag::pobox::{
     DoorSecret, MAX_AGENT_RESULT_BYTES, MAX_POBOX_ENVELOPE_BYTES, POBOX_CLOCK_SKEW_SECS,
@@ -164,31 +164,36 @@ impl StoredDoorSecret {
         Ok(Zeroizing::new(encoded))
     }
 
-    /// Decodes a [`StoredDoorSecret`] from canonical integer-keyed CBOR bytes.
+    /// Decodes a [`StoredDoorSecret`] from canonical integer-keyed CBOR bytes, scrubbing the
+    /// temporary decoded CBOR `Value` tree before returning.
     pub fn from_canonical_cbor(bytes: &[u8]) -> Result<Self> {
-        let val = decode_canonical_value_int_keys(bytes)?;
-        let mut r = CborMapReader::new(&val)?;
-        let door_id = expect_fixed_bytes::<POBOX_ID_LEN>(r.take_required(1)?)?;
-        let group_id = GroupId(expect_fixed_bytes::<GROUP_ID_LEN>(r.take_required(2)?)?);
-        let door_dk = expect_bytes(r.take_required(3)?)?.to_vec();
-        let door_secret =
-            DoorSecret::from_bytes(expect_fixed_bytes::<POBOX_ID_LEN>(r.take_required(4)?)?);
-        let expires_at_unix = expect_i64(r.take_required(5)?)?;
-        let door_open_payload_cbor = expect_bytes(r.take_required(6)?)?.to_vec();
-        r.finish()?;
-        if expires_at_unix <= 0 {
-            return Err(CliError::Config(
-                "StoredDoorSecret expires_at_unix must be > 0".to_owned(),
-            ));
-        }
-        Ok(Self {
-            door_id,
-            group_id,
-            door_dk,
-            door_secret,
-            expires_at_unix,
-            door_open_payload_cbor,
-        })
+        let mut val = decode_canonical_value_int_keys(bytes)?;
+        let res = (|| -> Result<Self> {
+            let mut r = CborMapReader::new(&val)?;
+            let door_id = expect_fixed_bytes::<POBOX_ID_LEN>(r.take_required(1)?)?;
+            let group_id = GroupId(expect_fixed_bytes::<GROUP_ID_LEN>(r.take_required(2)?)?);
+            let door_dk = expect_bytes(r.take_required(3)?)?.to_vec();
+            let door_secret =
+                DoorSecret::from_bytes(expect_fixed_bytes::<POBOX_ID_LEN>(r.take_required(4)?)?);
+            let expires_at_unix = expect_i64(r.take_required(5)?)?;
+            let door_open_payload_cbor = expect_bytes(r.take_required(6)?)?.to_vec();
+            r.finish()?;
+            if expires_at_unix <= 0 {
+                return Err(CliError::Config(
+                    "StoredDoorSecret expires_at_unix must be > 0".to_owned(),
+                ));
+            }
+            Ok(Self {
+                door_id,
+                group_id,
+                door_dk,
+                door_secret,
+                expires_at_unix,
+                door_open_payload_cbor,
+            })
+        })();
+        zeroize_cbor_value(&mut val);
+        res
     }
 }
 
@@ -2606,7 +2611,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
-    use crate::state::{InMemoryKeychain, LocalFileKeychain};
+    use crate::state::{InMemoryKeychain, open_device_keychains};
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -2631,7 +2636,7 @@ mod tests {
     fn door_secret_save_load_delete_and_startup_sweep() {
         let dir = temp_store_dir("door-sweep");
         let store = ClientStore::open(dir.clone()).unwrap();
-        let kc = LocalFileKeychain::open(dir.join("keys")).unwrap();
+        let kc = open_device_keychains(&dir).unwrap();
         let gid = GroupId::generate().unwrap();
 
         let expired = StoredDoorSecret {
@@ -3373,7 +3378,7 @@ mod tests {
     fn cc10_save_door_secret_rejects_removed_pen_under_state_lock() {
         let dir = temp_store_dir("cc10-door-lock");
         let mut store = ClientStore::open(dir.clone()).unwrap();
-        let kc = LocalFileKeychain::open(dir.join("keys")).unwrap();
+        let kc = open_device_keychains(&dir).unwrap();
         let sk_owner = hogman_dag::Ed25519SecretKey::generate().unwrap();
         let sk_dev = hogman_dag::Ed25519SecretKey::generate().unwrap();
         let sk_rec = hogman_dag::Ed25519SecretKey::generate().unwrap();

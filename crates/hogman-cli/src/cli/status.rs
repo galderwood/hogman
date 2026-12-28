@@ -12,7 +12,7 @@ use std::path::Path;
 use serde::Serialize;
 
 use hogman_dag::{
-    AuthorityState, Ed25519PublicKey, GroupId, LogOp, format_device_name_for_render,
+    AuthorityState, Ed25519PublicKey, LogOp, format_device_name_for_render,
     sanitize_device_name_for_render,
 };
 
@@ -33,6 +33,7 @@ pub struct StatusReport {
     pub client_channel: Option<String>,
     pub default_pen: Option<String>,
     pub state_dir: String,
+    pub hot_key_backend: String,
     pub daemon_socket_ready: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_socket_error: Option<String>,
@@ -73,6 +74,10 @@ pub struct PenStatusView {
     pub self_revokes_since_gmk_rotation: usize,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub staged_recovery_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_grant_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub errors: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
@@ -132,9 +137,10 @@ fn short_device_fingerprint(pk: &Ed25519PublicKey) -> String {
     format!("{}-{}", &hex_str[0..4], &hex_str[4..8])
 }
 
+#[cfg(unix)]
 pub(crate) fn check_local_owner_readonly(
     state_dir: &Path,
-    group_id: GroupId,
+    group_id: hogman_dag::GroupId,
     active_pk_owner: &Ed25519PublicKey,
 ) -> Result<bool, String> {
     let vault = open_owner_vault_readonly(state_dir);
@@ -225,6 +231,7 @@ fn build_pen_status_view(
     store: &ClientStore,
     rec: &PenClientRecord,
 ) -> PenStatusView {
+    let mut errors = Vec::new();
     let mut warnings = Vec::new();
     let auth_state = match store.load_pen_authority_log_readonly(&rec.group_id) {
         Ok(st) => st,
@@ -446,8 +453,59 @@ fn build_pen_status_view(
         .map(|st| crate::ops::resolve_effective_stream_services(st, rec).len())
         .filter(|&n| n > 0);
 
+    let safe_slug = sanitize_render(&rec.pen_slug);
+    let is_sealed_active_owner = is_owner
+        && owner_key_custody.as_deref()
+            == Some(crate::state::OwnerCustodyKind::PasswordSealed.as_str());
+    let mut cert_grant_fail = false;
+    let mut cert_grant_warn = false;
+    if matches!(rec.status, PenLifecycleStatus::Active)
+        && let Some(ref st) = auth_state
+    {
+        let now_unix = crate::ops::unix_now_secs();
+        for exp in crate::daemon::collect_expiring_cert_grants(st, rec, now_unix) {
+            let host_fp = crate::ops::format_device_fingerprint(&exp.host_pubkey);
+            let scope = sanitize_cli_display(&exp.scope_label);
+            let status_desc = if exp.remaining_secs <= 0 {
+                "expired".to_owned()
+            } else {
+                let days = (exp.remaining_secs + 86_399) / 86_400;
+                format!("expires in <= {days}d")
+            };
+            if is_sealed_active_owner
+                && exp.remaining_secs < crate::daemon::EXPIRING_GRANT_SEALED_FAIL_THRESHOLD_SECS
+            {
+                cert_grant_fail = true;
+                errors.push(format!(
+                    "CertGrant urgent renewal required (< 7d on password-sealed owner vault): host {host_fp} ({scope}) {status_desc} — run `hogman grant renew --pen {safe_slug}`"
+                ));
+            } else {
+                cert_grant_warn = true;
+                let action = if is_sealed_active_owner {
+                    format!(
+                        "owner vault is password-sealed (unattended renewal disabled); run `hogman grant renew --pen {safe_slug}`"
+                    )
+                } else {
+                    format!(
+                        "ensure `hogman daemon` is running on the owner device or run `hogman grant renew --pen {safe_slug}`"
+                    )
+                };
+                warnings.push(format!(
+                    "CertGrant renewal needed (<= 14d): host {host_fp} ({scope}) {status_desc} — {action}"
+                ));
+            }
+        }
+    }
+    let cert_grant_status = if cert_grant_fail {
+        Some("fail".to_owned())
+    } else if cert_grant_warn {
+        Some("warn".to_owned())
+    } else {
+        None
+    };
+
     PenStatusView {
-        pen_slug: sanitize_render(&rec.pen_slug),
+        pen_slug: safe_slug,
         pen_apex: sanitize_render(&rec.pen_apex),
         group_id: rec.group_id.to_hex(),
         this_peer_id: rec.device_pubkey.to_hex(),
@@ -469,6 +527,8 @@ fn build_pen_status_view(
         orphaned_share_slugs,
         self_revokes_since_gmk_rotation,
         staged_recovery_keys,
+        cert_grant_status,
+        errors,
         warnings,
     }
 }
@@ -547,6 +607,7 @@ pub fn build_status_report(
         client_channel,
         default_pen,
         state_dir: sanitize_cli_display(&state_dir.display().to_string()),
+        hot_key_backend: crate::state::hot_key_backend_name().to_owned(),
         daemon_socket_ready,
         daemon_socket_error,
         api_socket_ready,
@@ -583,6 +644,7 @@ pub(crate) fn render_status_with_color(report: &StatusReport, use_color: bool) -
         super::style::pen_name(default_label, use_color)
     ));
     out.push_str(&format!("State dir:   {}\n", report.state_dir));
+    out.push_str(&format!("Hot keys:    {}\n", report.hot_key_backend));
     out.push_str(&format!("Daemon:      {daemon_label}\n"));
 
     if report.pens.is_empty() {
@@ -638,6 +700,15 @@ pub(crate) fn render_status_with_color(report: &StatusReport, use_color: bool) -
                 "{}\n",
                 super::style::wrap_indented(&body, super::style::WRAP_WIDTH, &prefix, "    ")
             ));
+        }
+        if !pen.errors.is_empty() {
+            for err in &pen.errors {
+                let prefix = format!("  {} ", super::style::error("! Error:", use_color));
+                out.push_str(&format!(
+                    "{}\n",
+                    super::style::wrap_indented(err, super::style::WRAP_WIDTH, &prefix, "    ")
+                ));
+            }
         }
         if !pen.warnings.is_empty() {
             for warn in &pen.warnings {
@@ -840,14 +911,14 @@ mod tests {
 
     use hogman_dag::{
         AddDeviceOp, AuthorityState, DirectorySnapshot, Ed25519SecretKey, EntryHash,
-        GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId, HybridKemKeyPair, LogOp, MemberProfile,
-        PROTOCOL_VERSION, ShareDefinition, SigAlg, SignupAdmissionVoucher, UnsignedLogEntry,
-        WrapAlg, compute_key_commit, encrypt_directory, sign_device_pop,
+        GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId, GroupId, HybridKemKeyPair, LogOp,
+        MemberProfile, PROTOCOL_VERSION, ShareDefinition, SigAlg, SignupAdmissionVoucher,
+        UnsignedLogEntry, WrapAlg, compute_key_commit, encrypt_directory, sign_device_pop,
         sign_genesis_freshness_attestation, wrap_gmk,
     };
     use url::Url;
 
-    use crate::state::{KeySyncPolicy, KeychainSlot, KeychainStore, LocalFileKeychain};
+    use crate::state::{KeySyncPolicy, KeychainSlot, KeychainStore, open_device_keychains};
 
     struct TempDirGuard(PathBuf);
 
@@ -918,7 +989,7 @@ mod tests {
         let work = TempDirGuard::new("secrets");
         let state_dir = work.path().join("state");
         let mut store = ClientStore::open(state_dir.clone()).unwrap();
-        let keychain = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
+        let keychain = open_device_keychains(&state_dir).unwrap();
 
         let sk_owner = Ed25519SecretKey::generate().unwrap();
         let (gid, rb) = GeneratedRecoveryBundle::generate_for_genesis(
@@ -1270,7 +1341,7 @@ mod tests {
         let work = TempDirGuard::new("staged");
         let state_dir = work.path().join("state");
         let mut store = ClientStore::open(state_dir.clone()).unwrap();
-        let kc = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
+        let kc = open_device_keychains(&state_dir).unwrap();
 
         let gid = GroupId::generate().unwrap();
         let pk = hogman_dag::Ed25519SecretKey::generate()
@@ -1546,5 +1617,212 @@ mod tests {
         .unwrap();
         assert!(r2.api_socket_ready);
         assert!(r2.dial_socket_ready);
+    }
+
+    #[test]
+    fn status_escalates_sealed_pen_cert_grant_under_7_days_and_reports_hot_key_backend() {
+        use crate::state::{
+            OwnerKeySlot, hot_key_backend_name, open_owner_vault, seal_active_hgo1_bundle,
+        };
+        use hogman_dag::{IssueCertGrantOp, sign_acme_root_grant};
+
+        fn build_case(sealed: bool, remaining_days: i64) -> (StatusReport, GrantId, Ed25519PublicKey) {
+            let work = TempDirGuard::new("sealed-grant");
+            let state_dir = work.path().join("state");
+            let mut store = ClientStore::open(state_dir.clone()).unwrap();
+
+            let sk_owner = Ed25519SecretKey::generate().unwrap();
+            let (gid, rb) = GeneratedRecoveryBundle::generate_for_genesis(
+                &sk_owner.public_key(),
+                WrapAlg::X25519MlKem768,
+            )
+            .unwrap();
+            let host_sk = Ed25519SecretKey::generate().unwrap();
+            let host_kem = HybridKemKeyPair::generate().unwrap();
+            let host_ek = host_kem.public_key().unwrap();
+            let gmk = Gmk::generate().unwrap();
+            let now = crate::ops::unix_now_secs();
+            let dir = DirectorySnapshot {
+                pen_name: "Seal Pen".to_owned(),
+                pen_slug: "sealpen".to_owned(),
+                ..Default::default()
+            };
+            let genesis = UnsignedLogEntry {
+                protocol_version: PROTOCOL_VERSION,
+                group_id: gid,
+                seq: 1,
+                prev_hash: EntryHash::ZERO,
+                owner_epoch: 1,
+                recovery_epoch: 1,
+                author: sk_owner.public_key(),
+                co_signer: None,
+                sig_alg: SigAlg::Ed25519,
+                wrap_alg: Some(WrapAlg::X25519MlKem768),
+                op: LogOp::Genesis(Box::new(GenesisOp {
+                    pk_owner: sk_owner.public_key(),
+                    owner_key_alg: SigAlg::Ed25519,
+                    pk_recovery: rb.pk_recovery,
+                    recovery_key_alg: SigAlg::Ed25519,
+                    ek_recovery: rb.ek_recovery.clone(),
+                    enc_dk_recovery: rb.enc_dk_recovery,
+                    initial_device_pubkey: host_sk.public_key(),
+                    initial_device_key_alg: SigAlg::Ed25519,
+                    initial_device_ek: host_ek.clone(),
+                    initial_device_pop: sign_device_pop(&host_sk, &gid, &host_ek).unwrap(),
+                    initial_device_is_host: true,
+                    initial_device_wrap: wrap_gmk(
+                        &gmk,
+                        &host_ek,
+                        &gid,
+                        1,
+                        1,
+                        &host_sk.public_key(),
+                    )
+                    .unwrap(),
+                    recovery_wrap: wrap_gmk(&gmk, &rb.ek_recovery, &gid, 1, 1, &rb.pk_recovery)
+                        .unwrap(),
+                    key_commit: compute_key_commit(&gid, 1, 1, &gmk),
+                    directory: encrypt_directory(&gmk, &gid, 1, 1, 1, &sk_owner.public_key(), &dir)
+                        .unwrap(),
+                    min_sig_alg: SigAlg::Ed25519,
+                    min_wrap_alg: WrapAlg::X25519MlKem768,
+                    freshness_attestation: sign_genesis_freshness_attestation(
+                        &rb.sk_recovery,
+                        gid,
+                        now - 10,
+                    )
+                    .unwrap(),
+                    owner_ek_hash: None,
+                })),
+            }
+            .sign(&sk_owner)
+            .unwrap();
+            let mut state = AuthorityState::from_genesis(genesis).unwrap();
+
+            let grant_id = GrantId::generate().unwrap();
+            let exp = now + remaining_days * 86_400;
+            let grant_entry = UnsignedLogEntry {
+                protocol_version: PROTOCOL_VERSION,
+                group_id: gid,
+                seq: 2,
+                prev_hash: state.head_hash(),
+                owner_epoch: 1,
+                recovery_epoch: 1,
+                author: sk_owner.public_key(),
+                co_signer: None,
+                sig_alg: SigAlg::Ed25519,
+                wrap_alg: None,
+                op: LogOp::IssueCertGrant(IssueCertGrantOp {
+                    grant_id,
+                    host_pubkey: host_sk.public_key(),
+                    expires_at_unix: exp,
+                    ns1_grant_sig: sign_acme_root_grant(
+                        &sk_owner,
+                        &gid,
+                        1,
+                        &grant_id,
+                        &host_sk.public_key(),
+                        exp,
+                    ),
+                }),
+            }
+            .sign(&sk_owner)
+            .unwrap();
+            state.apply_entry(grant_entry, None).unwrap();
+
+            let mut rec = PenClientRecord::new_active(
+                gid,
+                state.genesis_hash(),
+                "sealpen".to_owned(),
+                hogman_dag::DEFAULT_PEN_APEX.to_owned(),
+                host_sk.public_key(),
+                sk_owner.public_key(),
+                rb.pk_recovery,
+                1,
+                1,
+                1,
+                state.head_seq(),
+                state.head_hash(),
+                Url::parse("https://registry.hogman.example").unwrap(),
+                Vec::new(),
+                Some(dir),
+            );
+            rec.owner_vault_sealed = sealed;
+            store.upsert_pen(rec).unwrap();
+            store.save_pen_authority_log(&state).unwrap();
+
+            let vault = open_owner_vault(&state_dir).unwrap();
+            if sealed {
+                let sealed_bytes =
+                    seal_active_hgo1_bundle(gid, &sk_owner, None, "status-sealed-grant-pw-123")
+                        .unwrap();
+                vault
+                    .write_sealed_active_owner_vault(gid, &sealed_bytes)
+                    .unwrap();
+            } else {
+                vault
+                    .store_owner_secret(
+                        &OwnerKeySlot::OwnerSigningKey(gid),
+                        KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+                        sk_owner.as_bytes(),
+                    )
+                    .unwrap();
+            }
+
+            let report = build_status_report(
+                &state_dir,
+                &HogmanConfig::default(),
+                &state_dir.join("daemon.sock"),
+                None,
+            )
+            .unwrap();
+            (report, grant_id, host_sk.public_key())
+        }
+
+        // 1. Unsealed owner pen < 7d -> cert_grant_status = "warn", errors empty.
+        let (unsealed_3d, _, _) = build_case(false, 3);
+        assert_eq!(unsealed_3d.hot_key_backend, hot_key_backend_name());
+        assert_eq!(
+            unsealed_3d.pens[0].cert_grant_status.as_deref(),
+            Some("warn")
+        );
+        assert!(unsealed_3d.pens[0].errors.is_empty());
+        assert!(!unsealed_3d.pens[0].warnings.is_empty());
+
+        // 2. Sealed active-owner pen 10d (7d..=14d) -> cert_grant_status = "warn", errors empty.
+        let (sealed_10d, _, _) = build_case(true, 10);
+        assert_eq!(
+            sealed_10d.pens[0].cert_grant_status.as_deref(),
+            Some("warn")
+        );
+        assert!(sealed_10d.pens[0].errors.is_empty());
+        assert!(!sealed_10d.pens[0].warnings.is_empty());
+
+        // 3. Sealed active-owner pen 3d (< 7d) -> cert_grant_status = "fail", urgent error
+        //    surfaced in both plain and JSON with ZERO grant IDs or 64-hex keys in error text.
+        let (sealed_3d, grant_id, host_pk) = build_case(true, 3);
+        assert_eq!(sealed_3d.pens[0].cert_grant_status.as_deref(), Some("fail"));
+        assert_eq!(sealed_3d.pens[0].errors.len(), 1);
+        assert!(
+            sealed_3d.pens[0].errors[0].contains("hogman grant renew --pen sealpen"),
+            "errors={:?}",
+            sealed_3d.pens[0].errors
+        );
+        assert!(!sealed_3d.pens[0].errors[0].contains(&grant_id.to_hex()));
+        assert!(!sealed_3d.pens[0].errors[0].contains(&host_pk.to_hex()));
+
+        let plain = render_status_plain(&sealed_3d);
+        let json = serde_json::to_string_pretty(&sealed_3d).unwrap();
+        assert!(
+            plain.contains(&format!("Hot keys:    {}\n", hot_key_backend_name())),
+            "plain=\n{plain}"
+        );
+        assert!(plain.contains("! Error:"), "plain=\n{plain}");
+        assert!(
+            !plain.contains(&grant_id.to_hex()) && !json.contains(&grant_id.to_hex()),
+            "grant_id must never appear in status output"
+        );
+        assert!(!plain.contains(&host_pk.to_hex()));
+        assert!(json.contains("\"cert_grant_status\": \"fail\""));
     }
 }

@@ -16,11 +16,17 @@
 //!   same-UID `libproc` inspection remains authoritative.
 //! - Windows: verifies peer socket ownership directly via the audited `hogman-win-proc`
 //!   crate (`GetExtendedTcpTable` / `GetExtendedUdpTable` + `OpenProcess` +
-//!   `OpenProcessToken` + `GetTokenInformation(TokenUser)` + `EqualSid`). Note that
+//!   `OpenProcessToken` + `GetTokenInformation` for `TokenUser`, `TokenIsAppContainer`, and
+//!   `TokenIntegrityLevel` + `EqualSid`), rejecting AppContainer sandboxes
+//!   (`TokenIsAppContainer != 0`) and below-Medium integrity peers (`RID < 0x2000`). Note that
 //!   `MIB_UDPROW_OWNER_PID` and `MIB_UDP6ROW_OWNER_PID` have no remote endpoint, so
 //!   per-datagram Windows UDP verification is weaker than TCP's exact 4-tuple check: it
 //!   proves all local sockets bound to `(peer_ip | wildcard, peer_port)` belong to the
-//!   current user SID (failing closed on `ERROR_ACCESS_DENIED`, dead PID, or SID mismatch).
+//!   current user SID at Medium+ integrity outside an AppContainer (failing closed on
+//!   `ERROR_ACCESS_DENIED`, dead PID, AppContainer/Low-IL token, or SID mismatch). Note also
+//!   that on Windows, protected local state DACLs grant Full Control strictly to
+//!   `{current user SID, NT AUTHORITY\SYSTEM (S-1-5-18), BUILTIN\Administrators (S-1-5-32-544)}`
+//!   (equivalent to Unix root/admin trust on the local host).
 //! - Fails closed if the peer socket is missing, non-loopback, ambiguous across
 //!   UIDs/SIDs (e.g. multi-user `SO_REUSEPORT`/`SO_REUSEADDR`), or owned by a different user.
 

@@ -29,7 +29,7 @@ use crate::ops::{
 use crate::registry_client::RegistryClient;
 use crate::state::{
     AutoRenewGrantRecord, AutoRenewScope, ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore,
-    LocalFileKeychain, PenClientRecord,
+    open_device_keychains, PenClientRecord,
 };
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -72,7 +72,7 @@ impl LivePenFixture {
         let reg_url = registry.public_url().clone();
 
         let mut store = ClientStore::open(owner_dir.clone()).unwrap();
-        let keychain = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
+        let keychain = open_device_keychains(&owner_dir).unwrap();
         let owner_sk = Ed25519SecretKey::generate().unwrap();
         let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
             &owner_sk.public_key(),
@@ -225,7 +225,7 @@ impl LivePenFixture {
         let dev_dir = self._root.join(name);
         std::fs::create_dir_all(&dev_dir).unwrap();
         let mut owner_store = ClientStore::open(self.owner_dir.clone()).unwrap();
-        let owner_kc = LocalFileKeychain::open(self.owner_dir.join("keys")).unwrap();
+        let owner_kc = open_device_keychains(&self.owner_dir).unwrap();
         let owner_rec = owner_store.get_pen(&self.group_id).unwrap().clone();
         let mut state = owner_store
             .load_pen_authority_log(&self.group_id)
@@ -233,7 +233,7 @@ impl LivePenFixture {
             .unwrap();
         let gmk = load_verified_pen_gmk(&owner_kc, &state).unwrap();
 
-        let dev_kc = LocalFileKeychain::open(dev_dir.join("keys")).unwrap();
+        let dev_kc = open_device_keychains(&dev_dir).unwrap();
         let dev_seed = load_or_init_master_seed(&dev_kc).unwrap();
         let dev_sk = hogman_dag::derive_pen_transport_key(&dev_seed, &self.group_id);
         let dev_pk = dev_sk.public_key();
@@ -788,7 +788,7 @@ async fn publish_remove_host_share_sync_and_resolve_game_share_end_to_end() {
 
     // 1. Personal device (owner_dir has is_host=false) MUST be rejected from publish_host_share!
     let mut owner_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-    let owner_kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
+    let owner_kc = open_device_keychains(&fx.owner_dir).unwrap();
     let personal_err = publish_host_share(
         &mut owner_store,
         &owner_kc,
@@ -824,7 +824,7 @@ async fn publish_remove_host_share_sync_and_resolve_game_share_end_to_end() {
 
     // 2. Server publishes a Web share and a Game share -> writes 0600 shares.json & uploads SignedHostShares.
     let mut srv_store = ClientStore::open(server_dir.clone()).unwrap();
-    let srv_kc = LocalFileKeychain::open(server_dir.join("keys")).unwrap();
+    let srv_kc = open_device_keychains(&server_dir).unwrap();
     let web_out = publish_host_share(
         &mut srv_store,
         &srv_kc,
@@ -1270,7 +1270,7 @@ async fn folder_share_validation_refuses_dotfiles_home_system_sensitive_and_cli_
         )
         .await;
     let mut srv_store = ClientStore::open(srv_dir.clone()).unwrap();
-    let srv_kc = LocalFileKeychain::open(srv_dir.join("keys")).unwrap();
+    let srv_kc = open_device_keychains(&srv_dir).unwrap();
 
     for bad_root in [
         srv_dir.clone(),
@@ -1479,7 +1479,7 @@ async fn b2_daemon_sync_queues_pending_notices_status_displays_readonly_and_cli_
     // Initial sync for alice1 so its local directory records `alice-laptop` baseline.
     {
         let mut s1 = ClientStore::open(alice1_dir.clone()).unwrap();
-        let kc1 = LocalFileKeychain::open(alice1_dir.join("keys")).unwrap();
+        let kc1 = open_device_keychains(&alice1_dir).unwrap();
         let _ = sync_pen_once(&mut s1, &kc1, "myfarm", None, false, true)
             .await
             .unwrap();
@@ -1499,7 +1499,7 @@ async fn b2_daemon_sync_queues_pending_notices_status_displays_readonly_and_cli_
     //    `PendingNotice::NewMemberDevice` on disk without clearing it!
     {
         let mut s1 = ClientStore::open(alice1_dir.clone()).unwrap();
-        let kc1 = LocalFileKeychain::open(alice1_dir.join("keys")).unwrap();
+        let kc1 = open_device_keychains(&alice1_dir).unwrap();
         let daemon_out = sync_pen_once(&mut s1, &kc1, "myfarm", None, false, true)
             .await
             .unwrap();
@@ -1633,7 +1633,7 @@ async fn s1_kick_devices_refuses_owner_self_device_even_by_64_hex_and_cli_refuse
     // 1. Direct `kick_devices` with owner's 64-hex `rec.device_pubkey` MUST fail closed!
     {
         let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-        let kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
+        let kc = open_device_keychains(&fx.owner_dir).unwrap();
         let err = crate::ops::kick_devices(&mut store, &kc, "myfarm", &[fx.owner_dev_pk], true)
             .await
             .expect_err("kick_devices must refuse active owner device even by 64-hex");
@@ -1737,7 +1737,7 @@ async fn s7_server_enable_half_failure_retry_skips_set_device_host_and_issues_mi
         .await;
 
     let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-    let kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
+    let kc = open_device_keychains(&fx.owner_dir).unwrap();
 
     // Manually commit ONLY `SetDeviceHost(true)` without `IssueCertGrant` (half-failure!).
     let mut state = store.load_pen_authority_log(&fx.group_id).unwrap().unwrap();
@@ -1906,7 +1906,7 @@ async fn setup_legacy_pen_without_owner_ek() -> (
     let reg_url = registry.public_url().clone();
 
     let mut store = ClientStore::open(owner_dir.clone()).unwrap();
-    let keychain = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
+    let keychain = open_device_keychains(&owner_dir).unwrap();
     let owner_sk = Ed25519SecretKey::generate().unwrap();
     let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
         &owner_sk.public_key(),
@@ -2055,7 +2055,7 @@ async fn s8_legacy_commit_owner_ek_stages_pending_slot_recovers_conflict_and_is_
     .await;
 
     let mut store = ClientStore::open(owner_dir.clone()).unwrap();
-    let kc = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
+    let kc = open_device_keychains(&owner_dir).unwrap();
     store
         .mutate_pen_atomic(&group_id, |r| {
             r.registry_url = proxy_url;
@@ -2112,7 +2112,7 @@ async fn s8_legacy_commit_owner_ek_stages_pending_slot_recovers_conflict_and_is_
     let (owner_dir2, registry2, reg_url2, group_id2, owner_sk2, st2) =
         setup_legacy_pen_without_owner_ek().await;
     let mut store2 = ClientStore::open(owner_dir2.clone()).unwrap();
-    let kc2 = LocalFileKeychain::open(owner_dir2.join("keys")).unwrap();
+    let kc2 = open_device_keychains(&owner_dir2).unwrap();
 
     // Stage a pending KEM key locally, AND commit that same CommitOwnerEk directly on the registry!
     let pre_staged = HybridKemKeyPair::generate().unwrap();
@@ -2176,7 +2176,7 @@ async fn low_recover_rotate_owner_stages_pending_keys_before_commit_and_promotes
     let reg_url = registry.public_url().clone();
 
     let mut store = ClientStore::open(owner_dir.clone()).unwrap();
-    let kc = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
+    let kc = open_device_keychains(&owner_dir).unwrap();
     let owner_sk = Ed25519SecretKey::generate().unwrap();
     let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
         &owner_sk.public_key(),
@@ -2419,7 +2419,7 @@ async fn low_daemon_revocation_clears_matching_default_pen_only() {
     // Sync alice initially.
     {
         let mut s = ClientStore::open(alice_dir.clone()).unwrap();
-        let kc = LocalFileKeychain::open(alice_dir.join("keys")).unwrap();
+        let kc = open_device_keychains(&alice_dir).unwrap();
         let _ = sync_pen_once(&mut s, &kc, "myfarm", None, false, true)
             .await
             .unwrap();
@@ -2439,7 +2439,7 @@ async fn low_daemon_revocation_clears_matching_default_pen_only() {
     // Owner kicks alice.
     {
         let mut os = ClientStore::open(fx.owner_dir.clone()).unwrap();
-        let okc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
+        let okc = open_device_keychains(&fx.owner_dir).unwrap();
         let _ = crate::ops::kick_devices(&mut os, &okc, "myfarm", &[alice_pk], true)
             .await
             .unwrap();
@@ -2456,7 +2456,7 @@ async fn low_daemon_revocation_clears_matching_default_pen_only() {
         let mut s = ClientStore::open(alice_dir.clone()).unwrap();
         let verified_st = s.verify_and_sync_entries(&fx.group_id, entries).unwrap();
         s.save_pen_authority_log(&verified_st).unwrap();
-        let kc = LocalFileKeychain::open(alice_dir.join("keys")).unwrap();
+        let kc = open_device_keychains(&alice_dir).unwrap();
         let out = sync_pen_once(&mut s, &kc, "myfarm", None, false, true)
             .await
             .unwrap();
@@ -2514,7 +2514,7 @@ async fn n3_sync_http_403_preserves_unprinted_pending_notices_until_clean_displa
     // Initial healthy sync so alice is active (`head_seq > 0`).
     {
         let mut s = ClientStore::open(alice_dir.clone()).unwrap();
-        let kc = LocalFileKeychain::open(alice_dir.join("keys")).unwrap();
+        let kc = open_device_keychains(&alice_dir).unwrap();
         let _ = sync_pen_once(&mut s, &kc, "myfarm", None, false, true)
             .await
             .unwrap();
@@ -2670,7 +2670,7 @@ async fn n4_notified_member_devices_detects_dir_ahead_of_log_and_survives_frozen
 
     // Bootstrap pen with known RecoveryBundle so we can test RotateOwner after Frozen too!
     let mut owner_store = ClientStore::open(owner_dir.clone()).unwrap();
-    let owner_kc = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
+    let owner_kc = open_device_keychains(&owner_dir).unwrap();
     let owner_sk = Ed25519SecretKey::generate().unwrap();
     let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
         &owner_sk.public_key(),
@@ -2763,7 +2763,7 @@ async fn n4_notified_member_devices_detects_dir_ahead_of_log_and_survives_frozen
 
     // Add alice1 (seq=2) and publish dir_seq=1 containing {owner, alice1}.
     let mut alice1_store = ClientStore::open(alice1_dir.clone()).unwrap();
-    let alice1_kc = LocalFileKeychain::open(alice1_dir.join("keys")).unwrap();
+    let alice1_kc = open_device_keychains(&alice1_dir).unwrap();
     let alice1_seed = load_or_init_master_seed(&alice1_kc).unwrap();
     let alice1_sk = hogman_dag::derive_pen_transport_key(&alice1_seed, &group_id);
     let alice1_pk = alice1_sk.public_key();
@@ -3129,7 +3129,7 @@ async fn n5_sync_promotes_staged_pending_owner_keys_after_dropped_rotate_owner_r
     let reg_url = registry.public_url().clone();
 
     let mut store = ClientStore::open(owner_dir.clone()).unwrap();
-    let kc = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
+    let kc = open_device_keychains(&owner_dir).unwrap();
     let owner_sk = Ed25519SecretKey::generate().unwrap();
     let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
         &owner_sk.public_key(),
@@ -3518,7 +3518,7 @@ async fn sf1_pending_owner_keys_survive_pre_rotate_sync_promote_on_match_and_del
     let reg_url = registry.public_url().clone();
 
     let mut store = ClientStore::open(owner_dir.clone()).unwrap();
-    let kc = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
+    let kc = open_device_keychains(&owner_dir).unwrap();
     let owner_sk = Ed25519SecretKey::generate().unwrap();
     let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
         &owner_sk.public_key(),
@@ -3885,7 +3885,7 @@ async fn low1_v021_upgrade_seeds_from_prev_dir_and_prunes_revoked_notified_devic
         .await;
 
     let mut alice1_store = ClientStore::open(alice1_dir.clone()).unwrap();
-    let alice1_kc = LocalFileKeychain::open(alice1_dir.join("keys")).unwrap();
+    let alice1_kc = open_device_keychains(&alice1_dir).unwrap();
     let _ = sync_pen_once(&mut alice1_store, &alice1_kc, "myfarm", None, false, true)
         .await
         .unwrap();
@@ -3937,7 +3937,7 @@ async fn low1_v021_upgrade_seeds_from_prev_dir_and_prunes_revoked_notified_devic
 
     // Now revoke `alice2_pk` and sync `alice1` -> `alice2_pk` MUST be pruned from `notified_member_devices`!
     let mut owner_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-    let owner_kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
+    let owner_kc = open_device_keychains(&fx.owner_dir).unwrap();
     let _ = crate::ops::kick_device(
         &mut owner_store,
         &owner_kc,
@@ -3993,7 +3993,7 @@ async fn d106_recover_default_wipes_thief_device_grants_poisoned_directory_and_s
 
     let reg_client = RegistryClient::new(fx.reg_url.clone(), true).unwrap();
     let mut owner_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-    let owner_kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
+    let owner_kc = open_device_keychains(&fx.owner_dir).unwrap();
 
     // Thief (holding sk_owner) enrolls dev_evil as a host, issues CertGrants for dev_evil & owner,
     // and poisons the directory with dev_evil, a share pointing at dev_evil, and a thief relay URL.
@@ -4284,7 +4284,7 @@ async fn d106_recover_default_wipes_thief_device_grants_poisoned_directory_and_s
         .await;
 
     let mut store2 = ClientStore::open(fx2.owner_dir.clone()).unwrap();
-    let kc2 = LocalFileKeychain::open(fx2.owner_dir.join("keys")).unwrap();
+    let kc2 = open_device_keychains(&fx2.owner_dir).unwrap();
     // Kick bob first so bob is already revoked before recovery.
     crate::ops::kick_device(&mut store2, &kc2, "myfarm", &b2_pk.to_hex(), true)
         .await
@@ -4430,7 +4430,7 @@ async fn d106_r2_recover_dry_run_previews_full_impact_with_zero_mutations() {
 
     let reg_client = RegistryClient::new(fx.reg_url.clone(), true).unwrap();
     let mut owner_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-    let owner_kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
+    let owner_kc = open_device_keychains(&fx.owner_dir).unwrap();
 
     // Kick bob beforehand so bob appears in all-time already-revoked devices.
     crate::ops::kick_device(
@@ -4759,7 +4759,7 @@ async fn d106_r2_recover_interactive_declined_or_eof_makes_zero_mutations() {
         )
         .await;
 
-    let owner_kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
+    let owner_kc = open_device_keychains(&fx.owner_dir).unwrap();
     let reg_before = fx.registry.authority_state(fx.group_id).unwrap();
     let owner_pk_before = crate::ops::load_owner_secret_key(&owner_kc, fx.group_id)
         .unwrap()
@@ -4852,7 +4852,7 @@ async fn d106_r2_recover_interactive_declined_or_eof_makes_zero_mutations() {
 #[tokio::test]
 async fn d106_r2_recover_non_tty_without_yes_fails_closed_with_zero_mutations() {
     let fx = LivePenFixture::setup(true).await;
-    let owner_kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
+    let owner_kc = open_device_keychains(&fx.owner_dir).unwrap();
     let reg_before = fx.registry.authority_state(fx.group_id).unwrap();
     let owner_pk_before = crate::ops::load_owner_secret_key(&owner_kc, fx.group_id)
         .unwrap()
@@ -4923,7 +4923,7 @@ async fn d106_r2_recover_after_thief_revoked_local_device_stays_quarantined_and_
     let fx = LivePenFixture::setup(true).await;
     let reg_client = RegistryClient::new(fx.reg_url.clone(), true).unwrap();
     let mut owner_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
-    let owner_kc = LocalFileKeychain::open(fx.owner_dir.join("keys")).unwrap();
+    let owner_kc = open_device_keychains(&fx.owner_dir).unwrap();
 
     // 1. Thief adds `dev_evil` (host), issues a CertGrant, and publishes poisoned directory under GMK1.
     let mut st = fx.registry.authority_state(fx.group_id).unwrap();
@@ -5268,7 +5268,7 @@ async fn d106_r2_recover_after_thief_revoked_local_device_stays_quarantined_and_
     let fresh_dir = fx._root.join("fresh-owner-device");
     std::fs::create_dir_all(&fresh_dir).unwrap();
     let mut fresh_store = ClientStore::open(fresh_dir.clone()).unwrap();
-    let fresh_kc = LocalFileKeychain::open(fresh_dir.join("keys")).unwrap();
+    let fresh_kc = open_device_keychains(&fresh_dir).unwrap();
     let submitted = crate::ops::pobox_door::submit_pobox_knock(
         &mut fresh_store,
         &fresh_kc,
@@ -5409,7 +5409,7 @@ async fn i160_publish_hostd_shares_inline_unix_socket_idempotent_and_member_sync
         .await;
 
     let mut host_store = ClientStore::open(host_dir.clone()).unwrap();
-    let host_kc = LocalFileKeychain::open(host_dir.join("keys")).unwrap();
+    let host_kc = open_device_keychains(&host_dir).unwrap();
 
     // Generate 0600 hostd.json and hostd.key, then patch hostd.json with an inline sealed
     // UnixSocket share (shared_gid + peer_cred_policy) and sealed_sidecar = true.
@@ -5500,7 +5500,7 @@ async fn i160_publish_hostd_shares_inline_unix_socket_idempotent_and_member_sync
 
     // 2. Second member client syncs the pen and sees `fleet` (HostShareKind::Web) in list_effective_shares!
     let mut member_store = ClientStore::open(member_dir.clone()).unwrap();
-    let member_kc = LocalFileKeychain::open(member_dir.join("keys")).unwrap();
+    let member_kc = open_device_keychains(&member_dir).unwrap();
     sync_pen_once(&mut member_store, &member_kc, "myfarm", None, false, true)
         .await
         .expect("member sync must succeed");
@@ -5658,7 +5658,7 @@ async fn i160_publish_hostd_shares_merges_inline_and_shares_file_and_rejects_dup
         .await;
 
     let mut host_store = ClientStore::open(host_dir.clone()).unwrap();
-    let host_kc = LocalFileKeychain::open(host_dir.join("keys")).unwrap();
+    let host_kc = open_device_keychains(&host_dir).unwrap();
 
     let cfg_path = host_dir.join("hostd.json");
     let key_path = host_dir.join("hostd.key");
@@ -5918,7 +5918,7 @@ async fn i160_publish_hostd_shares_fail_closed_and_cc10_and_offline_idempotency(
         .await;
 
     let mut host_store = ClientStore::open(host_dir.clone()).unwrap();
-    let host_kc = LocalFileKeychain::open(host_dir.join("keys")).unwrap();
+    let host_kc = open_device_keychains(&host_dir).unwrap();
 
     let cfg_path = host_dir.join("hostd.json");
     let key_path = host_dir.join("hostd.key");
@@ -6181,7 +6181,7 @@ async fn i160_publish_hostd_shares_fail_closed_and_cc10_and_offline_idempotency(
 
     // 7. Non-host device (is_host = false) MUST fail closed even with --force generated hostd.json.
     let mut non_host_store = ClientStore::open(client_only_dir.clone()).unwrap();
-    let non_host_kc = LocalFileKeychain::open(client_only_dir.join("keys")).unwrap();
+    let non_host_kc = open_device_keychains(&client_only_dir).unwrap();
     let non_host_cfg_path = client_only_dir.join("hostd.json");
     let non_host_key_path = client_only_dir.join("hostd.key");
     init_hostd_config(
@@ -6374,9 +6374,9 @@ async fn pr3_stream_signed_host_shares_merge_collision_cc10_and_rt4_isolation() 
         .await;
 
     let mut host_store = ClientStore::open(host_dir.clone()).unwrap();
-    let host_kc = LocalFileKeychain::open(host_dir.join("keys")).unwrap();
+    let host_kc = open_device_keychains(&host_dir).unwrap();
     let mut member_store = ClientStore::open(member_dir.clone()).unwrap();
-    let member_kc = LocalFileKeychain::open(member_dir.join("keys")).unwrap();
+    let member_kc = open_device_keychains(&member_dir).unwrap();
     let pen_target = crate::ops::parse_pen_target("myfarm").unwrap();
 
     // 1. Publish Web share `webapp` into shares.json + SignedHostShares.
@@ -6718,7 +6718,7 @@ async fn pr1_publish_hostd_shares_supports_streams_file_lexical_sidecar_and_key_
 
     // Generate worker's 0600 hostd.json and hostd.key, mark sealed_sidecar = true.
     let mut worker_store = ClientStore::open(worker_dir.clone()).unwrap();
-    let worker_kc = LocalFileKeychain::open(worker_dir.join("keys")).unwrap();
+    let worker_kc = open_device_keychains(&worker_dir).unwrap();
     let cfg_path = worker_dir.join("hostd.json");
     let key_path = worker_dir.join("hostd.key");
     init_hostd_config(
@@ -6761,7 +6761,7 @@ async fn pr1_publish_hostd_shares_supports_streams_file_lexical_sidecar_and_key_
     // 2. Operator workstation (`is_host=false`, distinct device_pubkey!) WITHOUT `--key-file`
     //    MUST fail closed (hostd key != local device_pubkey).
     let mut op_store = ClientStore::open(op_dir.clone()).unwrap();
-    let op_kc = LocalFileKeychain::open(op_dir.join("keys")).unwrap();
+    let op_kc = open_device_keychains(&op_dir).unwrap();
     let err_no_keyfile = publish_hostd_shares(
         &mut op_store,
         &op_kc,
@@ -6812,7 +6812,7 @@ async fn pr1_publish_hostd_shares_supports_streams_file_lexical_sidecar_and_key_
 
     // 4. Third member syncs and discovers the sidecar's `ollama` stream service!
     let mut member_store = ClientStore::open(member_dir.clone()).unwrap();
-    let member_kc = LocalFileKeychain::open(member_dir.join("keys")).unwrap();
+    let member_kc = open_device_keychains(&member_dir).unwrap();
     sync_pen_once(&mut member_store, &member_kc, "myfarm", None, false, true)
         .await
         .expect("member sync must decrypt sidecar SignedHostShares");

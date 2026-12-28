@@ -2185,7 +2185,7 @@ async fn setup_pobox_tui_fixture(tag: &str) -> PoboxTuiFixture {
         load_or_init_master_seed, store_device_hybrid_kem, store_owner_kem_keypair,
         store_owner_secret_key, store_pen_gmk, unix_now_secs,
     };
-    use crate::state::{ClientStore, LocalFileKeychain, PenClientRecord};
+    use crate::state::{ClientStore, open_device_keychains, PenClientRecord};
 
     let rnd: [u8; 8] = hogman_dag::crypto::random_bytes().expect("rng");
     let owner_dir = std::env::temp_dir().join(format!("hm-vt100-owner-{tag}-{}", hex::encode(rnd)));
@@ -2201,9 +2201,9 @@ async fn setup_pobox_tui_fixture(tag: &str) -> PoboxTuiFixture {
     }
 
     let mut owner_store = ClientStore::open(owner_dir.clone()).unwrap();
-    let owner_kc = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
+    let owner_kc = open_device_keychains(&owner_dir).unwrap();
     let mut member_store = ClientStore::open(member_dir.clone()).unwrap();
-    let member_kc = LocalFileKeychain::open(member_dir.join("keys")).unwrap();
+    let member_kc = open_device_keychains(&member_dir).unwrap();
 
     let sk_owner = Ed25519SecretKey::generate().unwrap();
     let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
@@ -2593,7 +2593,7 @@ async fn vt100_pobox_owner_open_approve_escalations_and_close_e2e() {
     // 8. Close door wipes local door secret and closes remotely.
     let msg = door.close(Some("farm"), None).await.unwrap();
     assert!(msg.contains("Closed door"));
-    let kc = crate::state::LocalFileKeychain::open(fx.state_dir.join("keys")).unwrap();
+    let kc = crate::state::open_device_keychains(&fx.state_dir).unwrap();
     assert!(
         crate::state::load_door_secret(&kc, &door_id)
             .unwrap()
@@ -2664,7 +2664,7 @@ async fn vt100_pobox_non_owner_add_own_device_and_owner_device_add_e2e() {
     )
     .await;
     assert!(fwd_rep.close_live_door_id.is_some());
-    let mem_kc = crate::state::LocalFileKeychain::open(fx.member_state_dir.join("keys")).unwrap();
+    let mem_kc = crate::state::open_device_keychains(&fx.member_state_dir).unwrap();
     assert!(
         crate::state::load_door_secret(&mem_kc, &door_id)
             .unwrap()
@@ -2773,7 +2773,7 @@ async fn vt100_pobox_live_controller_resolve_knock_auto_closes_single_drop_door(
             st.event_log
         );
     }
-    let kc = crate::state::LocalFileKeychain::open(fx.state_dir.join("keys")).unwrap();
+    let kc = crate::state::open_device_keychains(&fx.state_dir).unwrap();
     assert!(
         crate::state::load_door_secret(&kc, &door_id)
             .unwrap()
@@ -3936,7 +3936,7 @@ async fn p1_6_pobox_controller_poll_event_clears_active_on_remote_close() {
 
     // Simulate external/remote close by deleting local door secret so poller emits `DoorEvent::Closed`.
     let store = crate::state::ClientStore::open(fx.state_dir.clone()).unwrap();
-    let kc = crate::state::LocalFileKeychain::open(fx.state_dir.join("keys")).unwrap();
+    let kc = crate::state::open_device_keychains(&fx.state_dir).unwrap();
     crate::state::delete_door_secret(&store, &kc, &door_id).unwrap();
 
     let mut saw_closed = false;
@@ -4412,7 +4412,7 @@ async fn vt100_pobox_streaming_door_never_auto_closes_and_decline_acks_server_dr
         carol_rep.close_live_door_id.is_none(),
         "multi-device door (max_drops=2) must NOT auto-close after streaming 3 drops"
     );
-    let kc = crate::state::LocalFileKeychain::open(fx.state_dir.join("keys")).unwrap();
+    let kc = crate::state::open_device_keychains(&fx.state_dir).unwrap();
     assert!(
         crate::state::load_door_secret(&kc, &door_id)
             .unwrap()
@@ -5189,7 +5189,7 @@ async fn vt100_pobox_attach_reconstructs_key_polls_knocks_and_handles_edge_cases
     use super::pobox_door::PoboxDoorController;
     use crate::ops::pobox_door::open_pobox_door;
     use crate::state::{
-        ClientStore, KeychainSlot, KeychainStore, LocalFileKeychain, list_door_index,
+        ClientStore, KeychainSlot, KeychainStore, open_device_keychains, list_door_index,
         load_door_secret,
     };
 
@@ -5199,7 +5199,7 @@ async fn vt100_pobox_attach_reconstructs_key_polls_knocks_and_handles_edge_cases
     // 1. Open a PO Box door outside `vt100` (simulating shell `hogman open`).
     let opened = {
         let mut store = ClientStore::open(fx.state_dir.clone()).unwrap();
-        let kc = LocalFileKeychain::open(fx.state_dir.join("keys")).unwrap();
+        let kc = open_device_keychains(&fx.state_dir).unwrap();
         open_pobox_door(&mut store, &kc, "farm", 600, Some(10), true)
             .await
             .unwrap()
@@ -5267,7 +5267,7 @@ async fn vt100_pobox_attach_reconstructs_key_polls_knocks_and_handles_edge_cases
     // 3. Remotely closed door -> `attach` returns `RemoteClosedOrExpired` and wipes stale local index.
     let opened2 = {
         let mut store = ClientStore::open(fx.state_dir.clone()).unwrap();
-        let kc = LocalFileKeychain::open(fx.state_dir.join("keys")).unwrap();
+        let kc = open_device_keychains(&fx.state_dir).unwrap();
         open_pobox_door(&mut store, &kc, "farm", 600, Some(10), true)
             .await
             .unwrap()
@@ -5278,7 +5278,7 @@ async fn vt100_pobox_attach_reconstructs_key_polls_knocks_and_handles_edge_cases
     assert_eq!(outcome2, AttachDoorOutcome::RemoteClosedOrExpired);
     {
         let store = ClientStore::open(fx.state_dir.clone()).unwrap();
-        let kc = LocalFileKeychain::open(fx.state_dir.join("keys")).unwrap();
+        let kc = open_device_keychains(&fx.state_dir).unwrap();
         assert!(list_door_index(&store).unwrap().is_empty());
         assert!(load_door_secret(&kc, &opened2.door_id).unwrap().is_none());
     }
@@ -5286,14 +5286,14 @@ async fn vt100_pobox_attach_reconstructs_key_polls_knocks_and_handles_edge_cases
     // 4. Missing keychain secret -> `attach` returns `MissingLocalSecret`.
     let opened3 = {
         let mut store = ClientStore::open(fx.state_dir.clone()).unwrap();
-        let kc = LocalFileKeychain::open(fx.state_dir.join("keys")).unwrap();
+        let kc = open_device_keychains(&fx.state_dir).unwrap();
         open_pobox_door(&mut store, &kc, "farm", 600, Some(10), true)
             .await
             .unwrap()
     };
     let door3_hex = hex::encode(opened3.door_id);
     {
-        let kc = LocalFileKeychain::open(fx.state_dir.join("keys")).unwrap();
+        let kc = open_device_keychains(&fx.state_dir).unwrap();
         kc.delete_secret(&KeychainSlot::door_hybrid_kem(opened3.door_id))
             .unwrap();
     }
@@ -5305,7 +5305,7 @@ async fn vt100_pobox_attach_reconstructs_key_polls_knocks_and_handles_edge_cases
     //    queues a non-secret warning log.
     let opened4 = {
         let mut store = ClientStore::open(fx.state_dir.clone()).unwrap();
-        let kc = LocalFileKeychain::open(fx.state_dir.join("keys")).unwrap();
+        let kc = open_device_keychains(&fx.state_dir).unwrap();
         open_pobox_door(&mut store, &kc, "farm", 600, Some(10), true)
             .await
             .unwrap()

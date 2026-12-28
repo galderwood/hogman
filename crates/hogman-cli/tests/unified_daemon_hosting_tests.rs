@@ -45,7 +45,7 @@ use hogman_cli::ops::{
     LocalShareSpec, LocalSharesFile, default_shares_file_path, init_hostd_config,
     save_local_shares_file,
 };
-use hogman_cli::state::{ClientStore, LocalFileKeychain};
+use hogman_cli::state::{ClientStore, HotKeySlot, HotKeychainStore, open_device_keychains, open_hot_keychain_readonly};
 use hogman_dag::{ALPN_GAME, ALPN_WEB, GroupId};
 use hogman_hostd::acl::ALPN_REVOCATION_PUSH;
 use hogman_hostd::config::{
@@ -1561,7 +1561,7 @@ async fn e2e_swinherd_5425_condition2_and_condition3_dial_guard_blocks_new_ports
     let mut store = ClientStore::open(state_dir.clone()).unwrap();
     let rec_b = store.get_pen(&gid_b).unwrap().clone();
     let state_b = store.load_pen_authority_log(&gid_b).unwrap().unwrap();
-    let kc = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
+    let kc = open_device_keychains(&state_dir).unwrap();
     let master_seed = hogman_cli::ops::load_or_init_master_seed(&kc).unwrap();
     let sk_b = hogman_dag::derive_pen_transport_key(&master_seed, &gid_b);
     let mut ep_cfg = PenEndpointConfig::new(*gid_b.as_bytes(), *sk_b.as_bytes(), Vec::new());
@@ -1684,7 +1684,7 @@ async fn e2e_swinherd_5425_nit2_disabled_alpn_rejected_on_embedded_endpoint() {
     let mut host_store = ClientStore::open(host_dir.clone()).unwrap();
     let rec = host_store.get_pen(&gid).unwrap().clone();
     let state = host_store.load_pen_authority_log(&gid).unwrap().unwrap();
-    let host_kc = LocalFileKeychain::open(host_dir.join("keys")).unwrap();
+    let host_kc = open_device_keychains(&host_dir).unwrap();
     let host_seed = hogman_cli::ops::load_or_init_master_seed(&host_kc).unwrap();
     let host_sk = hogman_dag::derive_pen_transport_key(&host_seed, &gid);
 
@@ -1742,7 +1742,7 @@ async fn e2e_swinherd_5425_nit2_disabled_alpn_rejected_on_embedded_endpoint() {
         .set_alpns(vec![ALPN_REVOCATION_PUSH.to_vec()])
         .expect("disable ALPN_WEB");
 
-    let peer_kc = LocalFileKeychain::open(peer_dir.join("keys")).unwrap();
+    let peer_kc = open_device_keychains(&peer_dir).unwrap();
     let peer_seed = hogman_cli::ops::load_or_init_master_seed(&peer_kc).unwrap();
     let peer_sk = hogman_dag::derive_pen_transport_key(&peer_seed, &gid);
     let mut cli_ep_cfg = PenEndpointConfig::new(*gid.as_bytes(), *peer_sk.as_bytes(), Vec::new());
@@ -2020,7 +2020,7 @@ async fn e2e_s1_s2_s3_s7_sealed_hogman_hostd_subprocess_isolation() {
     .unwrap();
 
     let mut store = ClientStore::open(setup_dir.clone()).unwrap();
-    let kc = LocalFileKeychain::open(setup_dir.join("keys")).unwrap();
+    let kc = open_device_keychains(&setup_dir).unwrap();
     init_hostd_config(
         &mut store,
         &kc,
@@ -2207,7 +2207,7 @@ async fn e2e_p1_1_empty_bind_addrs_bound_sockets_immediately_forbidden_ipv4_and_
     let mut store = ClientStore::open(state_dir.clone()).unwrap();
     let rec = store.get_pen(&gid).unwrap().clone();
     let state = store.load_pen_authority_log(&gid).unwrap().unwrap();
-    let kc = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
+    let kc = open_device_keychains(&state_dir).unwrap();
     let seed = hogman_cli::ops::load_or_init_master_seed(&kc).unwrap();
     let sk = hogman_dag::derive_pen_transport_key(&seed, &gid);
 
@@ -2349,7 +2349,7 @@ async fn e2e_p1_2_self_dial_drop_guard_cancels_hung_backend_and_releases_permits
     let mut store = ClientStore::open(state_dir.clone()).unwrap();
     let rec = store.get_pen(&gid).unwrap().clone();
     let state = store.load_pen_authority_log(&gid).unwrap().unwrap();
-    let kc = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
+    let kc = open_device_keychains(&state_dir).unwrap();
     let seed = hogman_cli::ops::load_or_init_master_seed(&kc).unwrap();
     let sk = hogman_dag::derive_pen_transport_key(&seed, &gid);
 
@@ -2997,7 +2997,7 @@ async fn e2e_p2_3_equivocation_push_to_embedded_host_freezes_daemon_and_tears_do
         let state = store.load_pen_authority_log(&gid).unwrap().unwrap();
         assert!(state.head_seq() >= 2);
         let genesis_hash = state.genesis_hash();
-        let host_kc = LocalFileKeychain::open(host_dir.join("keys")).unwrap();
+        let host_kc = open_device_keychains(&host_dir).unwrap();
         let owner_sk = hogman_cli::ops::load_owner_secret_key(&host_kc, gid).unwrap();
         UnsignedLogEntry {
             protocol_version: PROTOCOL_VERSION,
@@ -3020,7 +3020,7 @@ async fn e2e_p2_3_equivocation_push_to_embedded_host_freezes_daemon_and_tears_do
     };
 
     // Connect as the authorized peer over live ALPN_REVOCATION_PUSH and push the conflicting entry!
-    let peer_kc = LocalFileKeychain::open(peer_dir.join("keys")).unwrap();
+    let peer_kc = open_device_keychains(&peer_dir).unwrap();
     let peer_seed = hogman_cli::ops::load_or_init_master_seed(&peer_kc).unwrap();
     let peer_sk = hogman_dag::derive_pen_transport_key(&peer_seed, &gid);
     let mut cli_ep_cfg = PenEndpointConfig::new(*gid.as_bytes(), *peer_sk.as_bytes(), Vec::new());
@@ -3070,9 +3070,9 @@ async fn e2e_p2_3_equivocation_push_to_embedded_host_freezes_daemon_and_tears_do
             if !log_frozen {
                 return false;
             }
-            let post_kc = LocalFileKeychain::open_readonly(host_dir.join("keys"));
+            let post_kc = open_hot_keychain_readonly(&host_dir);
             post_kc
-                .load_secret(&KeychainSlot::pen_gmk(gid))
+                .load_hot_secret(&HotKeySlot::PenGmk(gid))
                 .ok()
                 .is_some_and(|s| s.is_none())
         }
@@ -3114,8 +3114,8 @@ async fn e2e_p2_3_equivocation_push_to_embedded_host_freezes_daemon_and_tears_do
                     "unavailable".to_owned(),
                 ),
             };
-        let post_kc = LocalFileKeychain::open_readonly(host_dir.join("keys"));
-        let gmk_present = match post_kc.load_secret(&KeychainSlot::pen_gmk(gid)) {
+        let post_kc = open_hot_keychain_readonly(&host_dir);
+        let gmk_present = match post_kc.load_hot_secret(&HotKeySlot::PenGmk(gid)) {
             Ok(Some(_)) => "true".to_owned(),
             Ok(None) => "false".to_owned(),
             Err(err) => format!("Err({err})"),
@@ -3145,7 +3145,7 @@ async fn e2e_p2_3_equivocation_push_to_embedded_host_freezes_daemon_and_tears_do
         reloaded_state.is_frozen() && reloaded_state.equiv_seq() == Some(2),
         "reloaded logs/<gid>.json must retain cryptographic equivocation freeze proof"
     );
-    let post_kc = LocalFileKeychain::open(host_dir.join("keys")).unwrap();
+    let post_kc = open_device_keychains(&host_dir).unwrap();
     assert!(
         post_kc
             .load_secret(&KeychainSlot::pen_gmk(gid))

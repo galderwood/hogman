@@ -8,7 +8,7 @@ use hogman_cli::ops::{
 };
 use hogman_cli::registry_client::RegistryClient;
 use hogman_cli::state::{
-    AutoRenewGrantRecord, AutoRenewScope, ClientStore, LocalFileKeychain, PenClientRecord,
+    AutoRenewGrantRecord, AutoRenewScope, ClientStore, open_device_keychains, PenClientRecord,
 };
 use hogman_dag::{
     AddDeviceOp, CanonicalCbor, Ed25519PublicKey, GrantId, HybridKemKeyPair, IssueCertGrantOp,
@@ -33,7 +33,7 @@ pub async fn enroll_direct_for_e2e(
 ) -> (Ed25519PublicKey, Option<GrantId>) {
     std::fs::create_dir_all(member_dir).expect("create member_dir");
     let mut owner_store = ClientStore::open(owner_dir.to_path_buf()).expect("open owner store");
-    let owner_kc = LocalFileKeychain::open(owner_dir.join("keys")).expect("open owner keychain");
+    let owner_kc = open_device_keychains(owner_dir).expect("open owner keychain");
     let owner_rec = owner_store
         .find_by_slug(pen)
         .expect("find owner pen")
@@ -45,7 +45,7 @@ pub async fn enroll_direct_for_e2e(
         .expect("owner log present");
     let gmk = load_verified_pen_gmk(&owner_kc, &state).expect("load gmk");
 
-    let mem_kc = LocalFileKeychain::open(member_dir.join("keys")).expect("open member keychain");
+    let mem_kc = open_device_keychains(member_dir).expect("open member keychain");
     let mem_seed = load_or_init_master_seed(&mem_kc).expect("load member seed");
     let mem_sk = derive_pen_transport_key(&mem_seed, &owner_rec.group_id);
     let mem_pk = mem_sk.public_key();

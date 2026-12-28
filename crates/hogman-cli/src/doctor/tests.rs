@@ -1891,7 +1891,15 @@ async fn live_windows_doctor_hot_key_backend_warns_legacy_migrates_to_pass_and_f
         crate::state::atomic_write_private(&p, raw).unwrap();
     }
     let stray = keys_dir.join(".transport-master-seed.key.tmp-0123456789abcdef");
+    let fresh_stray = keys_dir.join(".transport-master-seed.key.tmp-feedface12345678");
     crate::state::atomic_write_private(&stray, b"stray").unwrap();
+    crate::state::atomic_write_private(&fresh_stray, b"fresh-stray").unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&stray)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(120))
+        .unwrap();
 
     // 1. Readonly HotKeychain works without mutating disk, and doctor emits Warn with the
     //    backups / File History / VSS / NTFS + leave/re-enroll/kick rotation guidance!
@@ -1933,6 +1941,7 @@ async fn live_windows_doctor_hot_key_backend_warns_legacy_migrates_to_pass_and_f
         crate::service::windows_acl::verify_windows_owner_only_dacl(&p).unwrap();
     }
     assert!(!stray.exists());
+    assert!(fresh_stray.exists());
 
     let ok_report = run_doctor(&DoctorConfig {
         state_dir: Some(state_dir.clone()),

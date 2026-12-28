@@ -435,6 +435,150 @@ pub fn build_dpapi_entropy(env_tag: &str, slot_name: &str) -> Result<Vec<u8>, Wi
     Ok(out)
 }
 
+/// Minimum UTF-16 code-unit length at which non-canonical paths are rejected fail-closed
+/// instead of bypassing Win32 path normalization with `\\?\`.
+pub const WIN32_EXTENDED_PATH_THRESHOLD: usize = 248;
+
+/// Returns `true` iff a single Win32 path segment (UTF-16 units between `\`) is strictly
+/// canonical: non-empty, contains no `/`, is not `.` or `..`, and does not end with `.` or `' '`.
+fn is_valid_canonical_segment_u16(seg: &[u16]) -> bool {
+    if seg.is_empty() {
+        return false;
+    }
+    if seg.contains(&(b'/' as u16)) {
+        return false;
+    }
+    if seg == [b'.' as u16] || seg == [b'.' as u16, b'.' as u16] {
+        return false;
+    }
+    let last = seg[seg.len() - 1];
+    if last == b'.' as u16 || last == b' ' as u16 {
+        return false;
+    }
+    true
+}
+
+fn is_ascii_alpha_u16(unit: u16) -> bool {
+    (b'A' as u16..=b'Z' as u16).contains(&unit) || (b'a' as u16..=b'z' as u16).contains(&unit)
+}
+
+fn validate_canonical_segments_u16(rest: &[u16], min_segments: usize) -> bool {
+    if rest.is_empty() {
+        return min_segments == 0;
+    }
+    let mut count = 0usize;
+    for seg in rest.split(|&u| u == b'\\' as u16) {
+        if !is_valid_canonical_segment_u16(seg) {
+            return false;
+        }
+        count += 1;
+    }
+    count >= min_segments
+}
+
+/// Pure-Rust UTF-16 Win32 extended-length (`\\?\` / `\\?\UNC\`) path validator and prefixer.
+///
+/// Security contract (`#6093`): `\\?\` disables Win32 path normalization, so this function
+/// NEVER normalizes paths itself and ONLY prefixes paths that are ALREADY strictly absolute
+/// and canonical (backslashes only, zero `/`, zero empty `\\` segments, zero `.` or `..`
+/// segments, zero segments ending with `.` or `' '`). Non-canonical paths approaching
+/// `MAX_PATH` (`>= 248` UTF-16 units) and malformed already-prefixed `\\?\` / `\\.\` paths
+/// fail closed with [`WinProcError::InvalidPath`].
+pub(crate) fn prepare_win32_extended_path_units(units: &[u16]) -> Result<Vec<u16>, WinProcError> {
+    if units.is_empty() {
+        return Err(WinProcError::InvalidPath("empty path".to_owned()));
+    }
+    if units.contains(&0) {
+        return Err(WinProcError::InvalidPath(
+            "path contains interior NUL".to_owned(),
+        ));
+    }
+
+    const BACKSLASH: u16 = b'\\' as u16;
+    const COLON: u16 = b':' as u16;
+    const QUESTION: u16 = b'?' as u16;
+    const DOT: u16 = b'.' as u16;
+    const VERBATIM_PREFIX: [u16; 4] = [BACKSLASH, BACKSLASH, QUESTION, BACKSLASH];
+    const DEVICE_PREFIX: [u16; 4] = [BACKSLASH, BACKSLASH, DOT, BACKSLASH];
+    const VERBATIM_UNC_PREFIX: [u16; 8] = [
+        BACKSLASH,
+        BACKSLASH,
+        QUESTION,
+        BACKSLASH,
+        b'U' as u16,
+        b'N' as u16,
+        b'C' as u16,
+        BACKSLASH,
+    ];
+
+    // 1. Already prefixed with `\\?\` or `\\.\`: validate strictly (Win32 normalization is off).
+    if units.starts_with(&VERBATIM_PREFIX) || units.starts_with(&DEVICE_PREFIX) {
+        let valid = if units.starts_with(&VERBATIM_UNC_PREFIX) {
+            validate_canonical_segments_u16(&units[8..], 2)
+        } else if units.starts_with(&VERBATIM_PREFIX) {
+            units.len() >= 7
+                && is_ascii_alpha_u16(units[4])
+                && units[5] == COLON
+                && units[6] == BACKSLASH
+                && validate_canonical_segments_u16(&units[7..], 0)
+        } else {
+            validate_canonical_segments_u16(&units[4..], 1)
+        };
+        if !valid {
+            return Err(WinProcError::InvalidPath(
+                "refusing non-canonical Win32 extended/device path".to_owned(),
+            ));
+        }
+        return Ok(units.to_vec());
+    }
+
+    // 2. Canonical drive-absolute path `X:\...` (or drive root `X:\`) -> prefix `\\?\`.
+    if units.len() >= 3
+        && is_ascii_alpha_u16(units[0])
+        && units[1] == COLON
+        && units[2] == BACKSLASH
+        && validate_canonical_segments_u16(&units[3..], 0)
+    {
+        let mut out = Vec::with_capacity(VERBATIM_PREFIX.len() + units.len());
+        out.extend_from_slice(&VERBATIM_PREFIX);
+        out.extend_from_slice(units);
+        return Ok(out);
+    }
+
+    // 3. Canonical UNC absolute path `\\server\share...` -> prefix `\\?\UNC\`.
+    if units.len() >= 5
+        && units[0] == BACKSLASH
+        && units[1] == BACKSLASH
+        && units[2] != BACKSLASH
+        && validate_canonical_segments_u16(&units[2..], 2)
+    {
+        let mut out = Vec::with_capacity(VERBATIM_UNC_PREFIX.len() + (units.len() - 2));
+        out.extend_from_slice(&VERBATIM_UNC_PREFIX);
+        out.extend_from_slice(&units[2..]);
+        return Ok(out);
+    }
+
+    // 4. Non-canonical or relative path: fail closed if approaching `MAX_PATH`; otherwise pass
+    //    unprefixed so Win32's own short-path normalization remains active.
+    if units.len() >= WIN32_EXTENDED_PATH_THRESHOLD {
+        return Err(WinProcError::InvalidPath(format!(
+            "refusing non-canonical Windows path of length {} (>= {WIN32_EXTENDED_PATH_THRESHOLD}) without Win32 normalization",
+            units.len()
+        )));
+    }
+    Ok(units.to_vec())
+}
+
+/// Validates and prefixes strictly canonical absolute Windows paths (`X:\...` -> `\\?\X:\...`,
+/// `\\server\share...` -> `\\?\UNC\server\share...`) for `> MAX_PATH` Win32 calls without
+/// normalizing non-canonical paths (`#6093`).
+pub fn prepare_win32_extended_path(path_str: &str) -> Result<String, WinProcError> {
+    let units: Vec<u16> = path_str.encode_utf16().collect();
+    let prepared = prepare_win32_extended_path_units(&units)?;
+    String::from_utf16(&prepared)
+        .map_err(|_| WinProcError::InvalidPath("invalid UTF-16 path".to_owned()))
+}
+
 /// Builds a protected private DACL SDDL string granting `FA` (Full Control) strictly to
 /// `current_sid`, `NT AUTHORITY\SYSTEM` (`S-1-5-18`), and `BUILTIN\Administrators`
 /// (`S-1-5-32-544`), deduplicating when `current_sid` is already `S-1-5-18` or `S-1-5-32-544`.
@@ -474,6 +618,7 @@ mod windows_impl {
     use std::mem::{align_of, offset_of, size_of, zeroed};
     use std::net::IpAddr;
     use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::AsRawHandle;
     use std::path::Path;
     use std::ptr;
     use std::sync::OnceLock;
@@ -509,8 +654,8 @@ mod windows_impl {
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
         FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        GetFileInformationByHandle, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
+        FILE_GENERIC_WRITE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, GetFileInformationByHandle, OPEN_EXISTING, READ_CONTROL, WRITE_DAC,
     };
     use windows_sys::Win32::System::SystemServices::SECURITY_MANDATORY_MEDIUM_RID;
     use windows_sys::Win32::System::Threading::{
@@ -524,9 +669,15 @@ mod windows_impl {
         MAX_DPAPI_PLAINTEXT_BYTES, MAX_TABLE_BYTES, MAX_TABLE_RETRIES, MAX_TOKEN_USER_BYTES,
         MIB_TCP_STATE_ESTAB_VALUE, MIN_PEER_INTEGRITY_RID, TcpRow, UdpRow, WinProcError,
         build_owner_only_dacl_sddl, decode_win32_ipv4, decode_win32_ipv6, decode_win32_port,
-        match_tcp_peer_pid, normalize_peer_tuple, validate_peer_token_isolation,
-        validate_sid_string, validate_table_len, verify_udp_peer_rows,
+        match_tcp_peer_pid, normalize_peer_tuple, prepare_win32_extended_path_units,
+        validate_peer_token_isolation, validate_sid_string, validate_table_len,
+        verify_udp_peer_rows,
     };
+
+    /// Win32 desired access mask for creating a brand-new private file and applying its
+    /// protected DACL directly on the open handle without re-opening by path (`#6088`).
+    pub const PRIVATE_NEW_FILE_ACCESS_MODE: u32 =
+        FILE_GENERIC_WRITE | WRITE_DAC | READ_CONTROL | FILE_READ_ATTRIBUTES;
 
     // Compile-time invariants guaranteeing our 8-byte-aligned `Vec<u64>` backing buffer is
     // strictly valid and properly aligned for all 4 IP Helper table/row layouts on x86_64 & ARM64.
@@ -1402,17 +1553,37 @@ mod windows_impl {
         if os.is_empty() {
             return Err(WinProcError::InvalidPath("empty path".to_owned()));
         }
-        let mut wide: Vec<u16> = Vec::with_capacity(os.len() + 1);
-        for unit in os.encode_wide() {
-            if unit == 0 {
-                return Err(WinProcError::InvalidPath(
-                    "path contains interior NUL".to_owned(),
-                ));
-            }
-            wide.push(unit);
-        }
+        let raw_units: Vec<u16> = os.encode_wide().collect();
+        let mut wide = prepare_win32_extended_path_units(&raw_units)?;
         wide.push(0);
         Ok(wide)
+    }
+
+    /// Queries `GetFileInformationByHandle` on an open handle, rejecting reparse points when
+    /// `reject_reparse_point` is true and returning `is_dir`.
+    #[allow(unsafe_code)]
+    fn inspect_handle_no_reparse(
+        handle: HANDLE,
+        reject_reparse_point: bool,
+        path_hint: Option<&Path>,
+    ) -> Result<bool, WinProcError> {
+        // SAFETY: `BY_HANDLE_FILE_INFORMATION` is a POD struct of integers and `FILETIME`s.
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
+        // SAFETY: `handle` is a live handle opened with `FILE_READ_ATTRIBUTES`, and
+        // `&mut info` points to a valid writable `BY_HANDLE_FILE_INFORMATION`.
+        let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+        if ok == 0 {
+            // SAFETY: `GetLastError` reads thread-local Win32 error state.
+            let code = unsafe { GetLastError() };
+            return Err(map_win32_error("GetFileInformationByHandle", code, None));
+        }
+        if reject_reparse_point && (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            let label = path_hint
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "<open file handle>".to_owned());
+            return Err(WinProcError::ReparsePoint(label));
+        }
+        Ok((info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
     }
 
     /// Opens an existing file or directory handle without traversing reparse points, sharing
@@ -1451,21 +1622,7 @@ mod windows_impl {
             }
         };
 
-        // SAFETY: `BY_HANDLE_FILE_INFORMATION` is a POD struct of integers and `FILETIME`s.
-        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { zeroed() };
-        // SAFETY: `handle.as_raw()` is a live handle opened with `FILE_READ_ATTRIBUTES`, and
-        // `&mut info` points to a valid writable `BY_HANDLE_FILE_INFORMATION`.
-        let ok = unsafe { GetFileInformationByHandle(handle.as_raw(), &mut info) };
-        if ok == 0 {
-            // SAFETY: `GetLastError` reads thread-local Win32 error state.
-            let code = unsafe { GetLastError() };
-            return Err(map_win32_error("GetFileInformationByHandle", code, None));
-        }
-
-        if reject_reparse_point && (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return Err(WinProcError::ReparsePoint(path.display().to_string()));
-        }
-        let is_dir = (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        let is_dir = inspect_handle_no_reparse(handle.as_raw(), reject_reparse_point, Some(path))?;
         Ok((handle, is_dir))
     }
 
@@ -1544,14 +1701,8 @@ mod windows_impl {
         })
     }
 
-    /// Applies a protected private DACL directly on an open non-reparse handle to `path`,
-    /// granting Full Control strictly to the current user SID, `NT AUTHORITY\SYSTEM`
-    /// (`S-1-5-18`), and `BUILTIN\Administrators` (`S-1-5-32-544`), with `(OI)(CI)` on
-    /// directories and no inheritance flags on files.
     #[allow(unsafe_code)]
-    pub fn apply_owner_only_dacl(path: &Path) -> Result<(), WinProcError> {
-        let (handle, is_dir) =
-            open_handle_no_follow(path, READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES, true)?;
+    fn apply_owner_only_dacl_with_is_dir(handle: HANDLE, is_dir: bool) -> Result<(), WinProcError> {
         let current_sid = current_user_sid_string()?;
         let sddl = build_owner_only_dacl_sddl(current_sid, is_dir)?;
         let mut wide_sddl: Vec<u16> = sddl.encode_utf16().collect();
@@ -1607,11 +1758,11 @@ mod windows_impl {
             return Err(WinProcError::NullDacl);
         }
 
-        // SAFETY: `handle.as_raw()` is a live handle opened with `WRITE_DAC`, and `dacl_ptr`
+        // SAFETY: `handle` is a live handle opened with `WRITE_DAC`, and `dacl_ptr`
         // points to a valid non-null ACL owned by `sd_guard`, which stays alive across the call.
         let rc = unsafe {
             SetSecurityInfo(
-                handle.as_raw(),
+                handle,
                 SE_FILE_OBJECT,
                 DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
                 ptr::null_mut(),
@@ -1625,6 +1776,32 @@ mod windows_impl {
             return Err(map_win32_error("SetSecurityInfo", rc, None));
         }
         Ok(())
+    }
+
+    /// Applies a protected private DACL directly on an open non-reparse handle to `path`,
+    /// granting Full Control strictly to the current user SID, `NT AUTHORITY\SYSTEM`
+    /// (`S-1-5-18`), and `BUILTIN\Administrators` (`S-1-5-32-544`), with `(OI)(CI)` on
+    /// directories and no inheritance flags on files.
+    pub fn apply_owner_only_dacl(path: &Path) -> Result<(), WinProcError> {
+        let (handle, is_dir) =
+            open_handle_no_follow(path, READ_CONTROL | WRITE_DAC | FILE_READ_ATTRIBUTES, true)?;
+        apply_owner_only_dacl_with_is_dir(handle.as_raw(), is_dir)
+    }
+
+    /// Applies a protected private DACL directly onto an already-open [`std::fs::File`] handle
+    /// (opened with [`PRIVATE_NEW_FILE_ACCESS_MODE`]), verifying via `GetFileInformationByHandle`
+    /// that it is not a reparse point with zero path re-open, zero TOCTOU, and zero `MAX_PATH`
+    /// sensitivity (`#6088`).
+    pub fn apply_owner_only_dacl_on_file(file: &std::fs::File) -> Result<(), WinProcError> {
+        let raw = file.as_raw_handle() as HANDLE;
+        if raw.is_null() || raw == INVALID_HANDLE_VALUE {
+            return Err(WinProcError::Win32Error {
+                call: "apply_owner_only_dacl_on_file(invalid_handle)",
+                code: 0,
+            });
+        }
+        let is_dir = inspect_handle_no_reparse(raw, true, None)?;
+        apply_owner_only_dacl_with_is_dir(raw, is_dir)
     }
 
     fn map_dpapi_win32_error(call: &'static str, code: u32) -> WinProcError {
@@ -2127,14 +2304,79 @@ mod windows_impl {
                 Err(WinProcError::InvalidDpapiInput(_))
             ));
         }
+
+        #[test]
+        fn live_long_path_over_260_dacl_on_file_and_path() {
+            use std::fs::OpenOptions;
+            use std::os::windows::fs::OpenOptionsExt;
+
+            let unique = format!(
+                "hm-wp-long-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            );
+            let root = std::env::temp_dir().join(unique);
+            let mut deep_dir = root.clone();
+            for i in 0..5 {
+                deep_dir = deep_dir.join(format!(
+                    "segment-{i}-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                ));
+            }
+            std::fs::create_dir_all(&deep_dir).expect("create >260-char dir tree");
+            let long_file = deep_dir.join("sealed-secret-payload-0123456789abcdef.bin");
+            let path_len = long_file.as_os_str().encode_wide().count();
+            assert!(
+                path_len > 260,
+                "expected >260-char canonical path, got {path_len}: {}",
+                long_file.display()
+            );
+
+            // 1. Apply protected DACL directly on the already-open file handle (>260 chars).
+            {
+                let mut f = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .access_mode(PRIVATE_NEW_FILE_ACCESS_MODE)
+                    .open(&long_file)
+                    .expect("create >260-char private file");
+                apply_owner_only_dacl_on_file(&f)
+                    .expect("apply_owner_only_dacl_on_file must succeed on >260-char file");
+                f.write_all(b"long-path-dacl-test").expect("write");
+                f.sync_all().expect("sync");
+            }
+
+            // 2. Read SDDL and re-apply path-based DACL via canonical `\\?\` on >260 chars.
+            let file_sddl = read_path_sddl(&long_file, true)
+                .expect("read_path_sddl must succeed on >260-char canonical file");
+            assert!(
+                file_sddl.contains("D:P") && !file_sddl.contains("OICI"),
+                "expected protected file DACL without OICI, got: {file_sddl}"
+            );
+            apply_owner_only_dacl(&long_file)
+                .expect("apply_owner_only_dacl must succeed on >260-char canonical file");
+
+            apply_owner_only_dacl(&deep_dir)
+                .expect("apply_owner_only_dacl must succeed on >260-char canonical dir");
+            let dir_sddl = read_path_sddl(&deep_dir, true)
+                .expect("read_path_sddl must succeed on >260-char canonical dir");
+            assert!(
+                dir_sddl.contains("D:P") && dir_sddl.contains("OICI"),
+                "expected protected dir DACL with OICI, got: {dir_sddl}"
+            );
+
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 }
 
 #[cfg(windows)]
 pub use windows_impl::{
-    apply_owner_only_dacl, current_user_sid_string, dpapi_protect, dpapi_unprotect,
-    read_path_sddl, verify_pid_matches_current_user, verify_same_user_tcp_peer,
-    verify_same_user_udp_peer,
+    PRIVATE_NEW_FILE_ACCESS_MODE, apply_owner_only_dacl, apply_owner_only_dacl_on_file,
+    current_user_sid_string, dpapi_protect, dpapi_unprotect, read_path_sddl,
+    verify_pid_matches_current_user, verify_same_user_tcp_peer, verify_same_user_udp_peer,
 };
 
 #[cfg(test)]
@@ -2452,5 +2694,143 @@ mod tests {
                 Err(WinProcError::LowIntegrityPeer { pid: 4242, rid })
             );
         }
+    }
+
+    #[test]
+    fn prepare_win32_extended_path_prefixes_only_strictly_canonical_and_fails_closed_on_long_noncanonical() {
+        // 1. Strictly canonical drive-absolute paths get `\\?\` prefix.
+        assert_eq!(
+            prepare_win32_extended_path(r"C:\").unwrap(),
+            r"\\?\C:\"
+        );
+        assert_eq!(
+            prepare_win32_extended_path(r"C:\ProgramData\hogman\state\keys\seed.key").unwrap(),
+            r"\\?\C:\ProgramData\hogman\state\keys\seed.key"
+        );
+        assert_eq!(
+            prepare_win32_extended_path(r"d:\state\.dotfile.tmp-0123abcd").unwrap(),
+            r"\\?\d:\state\.dotfile.tmp-0123abcd"
+        );
+
+        // 2. >260-char canonical drive path gets `\\?\` prefix cleanly.
+        let deep_seg = "a".repeat(55);
+        let long_canonical = format!(
+            r"C:\ProgramData\hogman\state\{deep_seg}\{deep_seg}\{deep_seg}\{deep_seg}\{deep_seg}\file.key"
+        );
+        assert!(long_canonical.len() > 260);
+        assert_eq!(
+            prepare_win32_extended_path(&long_canonical).unwrap(),
+            format!(r"\\?\{long_canonical}")
+        );
+
+        // 3. Strictly canonical UNC absolute paths get `\\?\UNC\` prefix.
+        assert_eq!(
+            prepare_win32_extended_path(r"\\fileserver\share").unwrap(),
+            r"\\?\UNC\fileserver\share"
+        );
+        assert_eq!(
+            prepare_win32_extended_path(r"\\fileserver\share\dir\file.bin").unwrap(),
+            r"\\?\UNC\fileserver\share\dir\file.bin"
+        );
+        let long_unc = format!(
+            r"\\fileserver\share\{deep_seg}\{deep_seg}\{deep_seg}\{deep_seg}\{deep_seg}\file.bin"
+        );
+        assert!(long_unc.len() > 260);
+        assert_eq!(
+            prepare_win32_extended_path(&long_unc).unwrap(),
+            format!(r"\\?\UNC\{}", &long_unc[2..])
+        );
+
+        // 4. Valid already-prefixed extended/device paths pass through unchanged.
+        for already_valid in [
+            r"\\?\C:\",
+            r"\\?\C:\ProgramData\hogman\file.key",
+            r"\\?\UNC\fileserver\share\dir\file.bin",
+            r"\\.\pipe\hogman-daemon",
+        ] {
+            assert_eq!(
+                prepare_win32_extended_path(already_valid).unwrap(),
+                already_valid
+            );
+        }
+
+        // 5. Malformed already-prefixed `\\?\` / `\\.\` paths ALWAYS fail closed.
+        for bad_prefixed in [
+            r"\\?\",
+            r"\\?\C:relative",
+            r"\\?\relative\path",
+            r"\\?\UNC\",
+            r"\\?\UNC\onlyserver",
+            r"\\?\C:\foo\..\bar",
+            r"\\?\C:\foo\.\bar",
+            r"\\?\C:\foo/bar",
+            r"\\?\C:\foo\\bar",
+            r"\\?\C:\foo.",
+            r"\\?\C:\foo ",
+            r"\\?\C:\dir\trailing\",
+            r"\\.\",
+            r"\\.\pipe\..\evil",
+            r"\\.\pipe/slash",
+        ] {
+            assert!(
+                matches!(
+                    prepare_win32_extended_path(bad_prefixed),
+                    Err(WinProcError::InvalidPath(_))
+                ),
+                "must reject malformed extended/device path: {bad_prefixed:?}"
+            );
+        }
+
+        // 6. Long (>=248-char) non-canonical paths MUST FAIL CLOSED (never normalized, never `\\?\`).
+        let long_base = format!(r"C:\{deep_seg}\{deep_seg}\{deep_seg}\{deep_seg}\{deep_seg}");
+        for bad_long in [
+            format!(r"{long_base}/forward.key"),
+            format!(r"{long_base}\.\dot.key"),
+            format!(r"{long_base}\..\parent.key"),
+            format!(r"{long_base}\\empty.key"),
+            format!(r"{long_base}\trailing-dot."),
+            format!(r"{long_base}\trailing-space "),
+            format!(r"{long_base}\dir.\file.key"),
+            format!(r"{long_base}\dir \file.key"),
+            format!(r"{long_base}\trailing-slash\"),
+            format!(r"relative\{deep_seg}\{deep_seg}\{deep_seg}\{deep_seg}\{deep_seg}\file.key"),
+        ] {
+            assert!(
+                bad_long.len() >= WIN32_EXTENDED_PATH_THRESHOLD,
+                "test path must be >= {WIN32_EXTENDED_PATH_THRESHOLD}: len={}",
+                bad_long.len()
+            );
+            assert!(
+                matches!(
+                    prepare_win32_extended_path(&bad_long),
+                    Err(WinProcError::InvalidPath(_))
+                ),
+                "must fail closed on long non-canonical path: {bad_long:?}"
+            );
+        }
+
+        // 7. Short (<248-char) non-canonical/relative paths stay unprefixed so Win32 keeps
+        //    normalizing them (never bypassing Win32 normalization with `\\?\`).
+        for short_noncanonical in [
+            r"C:\foo/bar",
+            r"C:\foo\.\bar",
+            r"C:\foo\..\bar",
+            r"C:\foo\\bar",
+            r"relative\path\file.key",
+        ] {
+            let out = prepare_win32_extended_path(short_noncanonical).unwrap();
+            assert_eq!(out, short_noncanonical);
+            assert!(!out.starts_with(r"\\?\"));
+        }
+
+        // 8. Empty path and interior NUL fail closed.
+        assert!(matches!(
+            prepare_win32_extended_path(""),
+            Err(WinProcError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            prepare_win32_extended_path("C:\\foo\0bar"),
+            Err(WinProcError::InvalidPath(_))
+        ));
     }
 }

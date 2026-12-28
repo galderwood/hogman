@@ -560,7 +560,7 @@ pub(crate) fn atomic_write_private(target: &Path, bytes: &[u8]) -> Result<()> {
         let mut file = open_private_new_file(&tmp_path)?;
         #[cfg(windows)]
         {
-            crate::service::windows_acl::apply_windows_owner_only_dacl(&tmp_path)
+            crate::service::windows_acl::apply_windows_owner_only_dacl_file(&file)
                 .map_err(|err| CliError::Config(err.to_string()))?;
         }
         file.write_all(bytes)?;
@@ -702,6 +702,11 @@ fn open_private_new_file(path: &Path) -> std::io::Result<std::fs::File> {
         use std::os::unix::fs::OpenOptionsExt;
         opts.mode(0o600);
         opts.custom_flags(unix_o_nofollow());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.access_mode(hogman_win_proc::PRIVATE_NEW_FILE_ACCESS_MODE);
     }
     opts.open(path)
 }

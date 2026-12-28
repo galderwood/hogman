@@ -480,11 +480,32 @@ pub(crate) fn validate_legacy_hot_key_format(slot: &HotKeySlot, raw: &[u8]) -> R
     }
 }
 
-/// Removes any stray `atomic_write_private` temp files (`".<slot_id>.key.tmp-<hex>"`) left in
-/// `keys_dir` by an interrupted earlier write/migration for `slot` (`#6078`), zero-wiping each
-/// file via [`wipe_and_remove_private_file`] without touching any other slot.
+/// Minimum age before an interrupted stray `atomic_write_private` temp file for a legacy
+/// hot-key slot is eligible for cleanup during Windows migration (`60 s`), preventing any
+/// concurrent writer's in-flight temp file from being deleted (`#6088`).
+#[cfg(any(windows, test))]
+pub(crate) const STRAY_SLOT_TEMP_MIN_AGE: Duration = Duration::from_secs(60);
+
+/// Removes stray `atomic_write_private` temp files (`".<slot_id>.key.tmp-<hex>"`) left in
+/// `keys_dir` by an interrupted earlier write/migration for `slot` (`#6078`, `#6088`) that are
+/// at least [`STRAY_SLOT_TEMP_MIN_AGE`] (`60 s`) old, zero-wiping each regular file via
+/// [`wipe_and_remove_private_file`] without touching any fresh temp file or other slot.
 #[cfg(any(windows, test))]
 pub(crate) fn cleanup_stray_slot_temp_files(keys_dir: &Path, slot: &HotKeySlot) -> Result<usize> {
+    cleanup_stray_slot_temp_files_older_than(keys_dir, slot, STRAY_SLOT_TEMP_MIN_AGE)
+}
+
+/// Removes stray `atomic_write_private` temp files (`".<slot_id>.key.tmp-<hex>"`) for `slot`
+/// whose `modified()` timestamp is at least `min_age` older than [`SystemTime::now()`].
+///
+/// Fails safe by skipping non-regular files, symlinks/reparse points, missing/unreadable
+/// timestamps, future timestamps (clock skew), and files younger than `min_age`.
+#[cfg(any(windows, test))]
+pub(crate) fn cleanup_stray_slot_temp_files_older_than(
+    keys_dir: &Path,
+    slot: &HotKeySlot,
+    min_age: Duration,
+) -> Result<usize> {
     let meta = match std::fs::symlink_metadata(keys_dir) {
         Ok(m) => m,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
@@ -497,6 +518,7 @@ pub(crate) fn cleanup_stray_slot_temp_files(keys_dir: &Path, slot: &HotKeySlot) 
         )));
     }
     let prefix = format!(".{}.key.tmp-", slot.slot_id());
+    let now = SystemTime::now();
     let mut removed = 0usize;
     for entry in std::fs::read_dir(keys_dir)? {
         let entry = entry?;
@@ -513,7 +535,33 @@ pub(crate) fn cleanup_stray_slot_temp_files(keys_dir: &Path, slot: &HotKeySlot) 
         {
             continue;
         }
-        wipe_and_remove_private_file(&entry.path())?;
+        let path = entry.path();
+        let entry_meta = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(CliError::Io(err)),
+        };
+        if entry_meta.file_type().is_symlink() || !entry_meta.file_type().is_file() {
+            continue;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if (entry_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                continue;
+            }
+        }
+        let Ok(modified) = entry_meta.modified() else {
+            continue;
+        };
+        let Ok(age) = now.duration_since(modified) else {
+            continue;
+        };
+        if age < min_age {
+            continue;
+        }
+        wipe_and_remove_private_file(&path)?;
         removed += 1;
     }
     Ok(removed)

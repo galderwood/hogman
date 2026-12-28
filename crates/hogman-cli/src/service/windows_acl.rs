@@ -492,6 +492,19 @@ pub(crate) fn apply_windows_owner_only_dacl(path: &Path) -> anyhow::Result<()> {
     })
 }
 
+/// On Windows, applies a protected private DACL directly onto an already-open [`std::fs::File`]
+/// handle (opened with [`hogman_win_proc::PRIVATE_NEW_FILE_ACCESS_MODE`]), granting Full Control
+/// strictly to `{current user SID, NT AUTHORITY\SYSTEM (S-1-5-18), BUILTIN\Administrators
+/// (S-1-5-32-544)}` with zero path re-open, zero TOCTOU, and zero `MAX_PATH` sensitivity
+/// (`#6088`).
+#[cfg(windows)]
+pub(crate) fn apply_windows_owner_only_dacl_file(file: &std::fs::File) -> anyhow::Result<()> {
+    use anyhow::Context;
+
+    hogman_win_proc::apply_owner_only_dacl_on_file(file)
+        .context("failed applying owner-only Windows DACL on open file handle")
+}
+
 /// On Windows, reads the cached current user SID and handle-based SDDL for `target` via
 /// `hogman-win-proc` (rejecting reparse points) and enforces [`verify_windows_owner_only_sddl`].
 #[cfg(windows)]

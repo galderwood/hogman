@@ -4595,7 +4595,11 @@ fn validate_legacy_hot_key_format_enforces_exact_per_slot_formats() {
 
 #[test]
 fn cleanup_stray_slot_temp_files_removes_only_matching_slot_temps() {
-    use super::{HotKeySlot, cleanup_stray_slot_temp_files};
+    use std::time::{Duration, SystemTime};
+
+    use super::{
+        HotKeySlot, cleanup_stray_slot_temp_files, cleanup_stray_slot_temp_files_older_than,
+    };
 
     let dir = temp_dir("stray-temp-cleanup");
     let keys_dir = dir.join("keys");
@@ -4605,32 +4609,86 @@ fn cleanup_stray_slot_temp_files_removes_only_matching_slot_temps() {
     let seed_slot = HotKeySlot::DeviceTransportMasterSeed;
     let gmk_slot = HotKeySlot::PenGmk(gid);
 
-    let stray_seed_1 = keys_dir.join(".transport-master-seed.key.tmp-0123456789abcdef");
-    let stray_seed_2 = keys_dir.join(".transport-master-seed.key.tmp-deadbeefcafebabe");
-    let stray_gmk = keys_dir.join(format!(".{}.key.tmp-1122334455667788", gmk_slot.slot_id()));
+    let stale_seed_1 = keys_dir.join(".transport-master-seed.key.tmp-0123456789abcdef");
+    let stale_seed_2 = keys_dir.join(".transport-master-seed.key.tmp-deadbeefcafebabe");
+    let fresh_seed = keys_dir.join(".transport-master-seed.key.tmp-feedface12345678");
+    let stale_gmk = keys_dir.join(format!(".{}.key.tmp-1122334455667788", gmk_slot.slot_id()));
     let real_seed = keys_dir.join("transport-master-seed.key");
     let non_hex_unrelated = keys_dir.join(".transport-master-seed.key.tmp-nothex!");
+    let matching_dir = keys_dir.join(".transport-master-seed.key.tmp-aaaa1111bbbb2222");
 
     for p in [
-        &stray_seed_1,
-        &stray_seed_2,
-        &stray_gmk,
+        &stale_seed_1,
+        &stale_seed_2,
+        &fresh_seed,
+        &stale_gmk,
         &real_seed,
         &non_hex_unrelated,
     ] {
         super::fs_security::atomic_write_private(p, b"test-bytes").unwrap();
     }
+    std::fs::create_dir(&matching_dir).unwrap();
 
+    // Backdate stale files by 120s (> STRAY_SLOT_TEMP_MIN_AGE = 60s), leaving fresh_seed recent.
+    let stale_time = SystemTime::now() - Duration::from_secs(120);
+    for p in [&stale_seed_1, &stale_seed_2, &stale_gmk] {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(stale_time)
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    let (symlink_target, matching_symlink) = {
+        let target = dir.join("do-not-delete.dat");
+        std::fs::write(&target, b"keep-me").unwrap();
+        let link = keys_dir.join(".transport-master-seed.key.tmp-cccc3333dddd4444");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        (target, link)
+    };
+
+    // Default 60s age guard removes ONLY stale matching regular files, preserving fresh temp!
     let removed = cleanup_stray_slot_temp_files(&keys_dir, &seed_slot).unwrap();
     assert_eq!(removed, 2);
-    assert!(!stray_seed_1.exists());
-    assert!(!stray_seed_2.exists());
-    assert!(stray_gmk.exists(), "other slot's temp file must remain untouched");
+    assert!(!stale_seed_1.exists());
+    assert!(!stale_seed_2.exists());
+    assert!(
+        fresh_seed.exists(),
+        "fresh (<60s) in-flight temp file MUST NOT be deleted by default age guard"
+    );
+    assert!(stale_gmk.exists(), "other slot's temp file must remain untouched");
     assert!(real_seed.exists(), "live slot file must remain untouched");
     assert!(
         non_hex_unrelated.exists(),
         "non-hex unrelated file must remain untouched"
     );
+    assert!(
+        matching_dir.is_dir(),
+        "directory matching temp naming pattern must never be removed"
+    );
+    #[cfg(unix)]
+    {
+        assert!(matching_symlink.symlink_metadata().is_ok());
+        assert_eq!(std::fs::read(&symlink_target).unwrap(), b"keep-me");
+    }
+
+    // With min_age = Duration::ZERO, the fresh regular temp IS removed while non-regular/other
+    // entries remain untouched.
+    let removed_zero =
+        cleanup_stray_slot_temp_files_older_than(&keys_dir, &seed_slot, Duration::ZERO).unwrap();
+    assert_eq!(removed_zero, 1);
+    assert!(!fresh_seed.exists());
+    assert!(stale_gmk.exists());
+    assert!(real_seed.exists());
+    assert!(non_hex_unrelated.exists());
+    assert!(matching_dir.is_dir());
+    #[cfg(unix)]
+    {
+        assert!(matching_symlink.symlink_metadata().is_ok());
+        assert_eq!(std::fs::read(&symlink_target).unwrap(), b"keep-me");
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -4638,6 +4696,8 @@ fn cleanup_stray_slot_temp_files_removes_only_matching_slot_temps() {
 #[cfg(windows)]
 #[test]
 fn live_windows_legacy_plaintext_one_time_migration_stray_temp_dacl_and_readonly() {
+    use std::time::{Duration, SystemTime};
+
     use super::{
         HGDP1_HOT_KEY_MAGIC, HotKeySlot, HotKeychainStore, encode_hybrid_kem_keypair,
         open_hot_keychain, open_hot_keychain_readonly,
@@ -4663,15 +4723,25 @@ fn live_windows_legacy_plaintext_one_time_migration_stray_temp_dacl_and_readonly
         (HotKeySlot::DoorHybridKem(door_id), door_cbor),
     ];
 
-    // Seed all 4 legacy raw plaintext hot-key files + a stray temp file from an interrupted run.
+    // Seed all 4 legacy raw plaintext hot-key files + both a stale (>60s) and fresh (<60s) stray temp.
     for (slot, raw) in &entries {
         let path = keys_dir.join(format!("{}.key", slot.slot_id()));
         super::fs_security::atomic_write_private(&path, raw).unwrap();
     }
-    let stray_tmp = keys_dir.join(".transport-master-seed.key.tmp-deadbeef01234567");
-    super::fs_security::atomic_write_private(&stray_tmp, b"interrupted-partial-write").unwrap();
+    let stale_stray_tmp = keys_dir.join(".transport-master-seed.key.tmp-deadbeef01234567");
+    let fresh_stray_tmp = keys_dir.join(".transport-master-seed.key.tmp-feedface89abcdef");
+    super::fs_security::atomic_write_private(&stale_stray_tmp, b"interrupted-partial-write")
+        .unwrap();
+    super::fs_security::atomic_write_private(&fresh_stray_tmp, b"concurrent-inflight-write")
+        .unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&stale_stray_tmp)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(120))
+        .unwrap();
 
-    // 1. Readonly HotKeychain loads all 4 legacy files WITHOUT mutating disk or deleting stray temp!
+    // 1. Readonly HotKeychain loads all 4 legacy files WITHOUT mutating disk or deleting stray temps!
     let ro = open_hot_keychain_readonly(&dir);
     for (slot, expected) in &entries {
         let loaded = ro
@@ -4690,12 +4760,13 @@ fn live_windows_legacy_plaintext_one_time_migration_stray_temp_dacl_and_readonly
         assert!(!disk_raw.starts_with(HGDP1_HOT_KEY_MAGIC));
     }
     assert!(
-        stray_tmp.exists(),
+        stale_stray_tmp.exists() && fresh_stray_tmp.exists(),
         "readonly load MUST NOT touch stray temp files"
     );
 
     // 2. Writable HotKeychain performs strict one-time migration on load:
-    //    cleans stray temp, wraps in HGDP1 DPAPI with protected DACL, re-reads + ct_eq verifies!
+    //    cleans stale (>60s) stray temp, preserves fresh (<60s) temp, wraps in HGDP1 DPAPI with
+    //    protected DACL, and re-reads + ct_eq verifies!
     let rw = open_hot_keychain(&dir).expect("open writable HotKeychain");
     for (slot, expected) in &entries {
         let loaded = rw
@@ -4722,8 +4793,12 @@ fn live_windows_legacy_plaintext_one_time_migration_stray_temp_dacl_and_readonly
             .expect("migrated HGDP1 file must pass Windows protected DACL verification");
     }
     assert!(
-        !stray_tmp.exists(),
-        "writable migration must wipe and remove stray temp files for migrated slot"
+        !stale_stray_tmp.exists(),
+        "writable migration must wipe and remove stale (>60s) stray temp files"
+    );
+    assert!(
+        fresh_stray_tmp.exists(),
+        "writable migration must NOT delete fresh (<60s) stray temp files"
     );
 
     // 3. Subsequent loads via BOTH readonly and writable HotKeychain decrypt the HGDP1 files identically!
@@ -4741,6 +4816,46 @@ fn live_windows_legacy_plaintext_one_time_migration_stray_temp_dacl_and_readonly
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(windows)]
+#[test]
+fn live_windows_long_path_over_260_atomic_write_and_dacl_verify() {
+    use std::os::windows::ffi::OsStrExt;
+
+    let root = temp_dir("win-long-path-atomic");
+    let mut deep_dir = root.clone();
+    for i in 0..5 {
+        deep_dir = deep_dir.join(format!(
+            "sealed-secrets-segment-{i}-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ));
+    }
+    let long_file = deep_dir.join("sealed-secret-0123456789abcdef0123456789abcdef.cbor");
+    let wide_len = long_file.as_os_str().encode_wide().count();
+    assert!(
+        wide_len > 260,
+        "expected >260-char canonical path, got {wide_len}: {}",
+        long_file.display()
+    );
+
+    let payload = b"long-path-atomic-write-private-secret-payload";
+    super::fs_security::atomic_write_private(&long_file, payload)
+        .expect("atomic_write_private must succeed on >260-char Windows path");
+    assert_eq!(std::fs::read(&long_file).unwrap(), payload);
+    crate::service::windows_acl::verify_windows_owner_only_dacl(&long_file)
+        .expect("verify_windows_owner_only_dacl must succeed on >260-char Windows file");
+    crate::service::windows_acl::verify_windows_owner_only_dacl(&deep_dir)
+        .expect("verify_windows_owner_only_dacl must succeed on >260-char Windows dir");
+
+    // Overwriting an existing >260-char private file also succeeds cleanly.
+    let payload2 = b"long-path-atomic-write-private-updated-payload";
+    super::fs_security::atomic_write_private(&long_file, payload2)
+        .expect("atomic_write_private overwrite must succeed on >260-char Windows path");
+    assert_eq!(std::fs::read(&long_file).unwrap(), payload2);
+    crate::service::windows_acl::verify_windows_owner_only_dacl(&long_file)
+        .expect("verify_windows_owner_only_dacl must pass after overwrite");
+
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[cfg(windows)]

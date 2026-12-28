@@ -74,7 +74,9 @@ pub(crate) use keychain::{
 #[cfg(any(windows, test))]
 #[allow(unused_imports)]
 pub(crate) use keychain::{
-    cleanup_stray_slot_temp_files, parse_hot_key_slot_filename, validate_legacy_hot_key_format,
+    STRAY_SLOT_TEMP_MIN_AGE, cleanup_stray_slot_temp_files,
+    cleanup_stray_slot_temp_files_older_than, parse_hot_key_slot_filename,
+    validate_legacy_hot_key_format,
 };
 pub use keychain::{
     DeviceKeychains, HGDP1_HOT_KEY_MAGIC, HGO1_VAULT_MAGIC, HotKeychain,

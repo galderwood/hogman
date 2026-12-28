@@ -15,7 +15,7 @@ use crate::ops::{
     canonical_relay_url_str, collect_directory_relay_urls, rename_member, resolve_pen,
     set_pen_relays,
 };
-use crate::state::{ClientStore, LocalFileKeychain, PenLifecycleStatus};
+use crate::state::{ClientStore, PenLifecycleStatus, open_device_keychains};
 
 use super::knock::StdApproveIo;
 use super::terminal::sanitize_cli_display;
@@ -56,7 +56,7 @@ pub(super) async fn run_member(ctx: &CliContext, action: MemberCommand) -> anyho
             offline,
         } => {
             let mut store = ClientStore::open(ctx.state_dir.clone())?;
-            let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+            let keychain = open_device_keychains(&ctx.state_dir)?;
             let resolved = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
             note_implicit_pen(ctx, &resolved);
             let out = rename_member(
@@ -258,7 +258,7 @@ pub(super) async fn run_pen(ctx: &CliContext, action: PenCommand) -> anyhow::Res
                 collect_directory_relay_urls(&relays)?
             };
             let mut store = ClientStore::open(ctx.state_dir.clone())?;
-            let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+            let keychain = open_device_keychains(&ctx.state_dir)?;
             let explicit = pen.or(pen_flag);
             let resolved =
                 resolve_effective_pen_arg(&store, &ctx.config, explicit.as_deref(), true)?;

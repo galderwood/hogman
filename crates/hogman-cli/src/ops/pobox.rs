@@ -31,7 +31,7 @@ use hogman_dag::{
 
 use crate::registry_client::{PoboxDirectRejection, RegistryClient};
 use crate::state::{
-    AgentResultEnvelope, AgentResultMeta, ClientStore, InboxEntry, InboxKind, KeychainStore,
+    AgentResultEnvelope, AgentResultMeta, ClientStore, HotKeychainStore, InboxEntry, InboxKind,
     PendingInboxMessage, SealedSecretIndexEntry, delete_sealed_secret, get_shout_cursor,
     list_agent_results_filtered, list_inbox_entries_in_dir, list_sealed_secrets_in_dir,
     load_agent_result_bytes_in_dir, project_agent_result, read_sealed_secret,
@@ -43,7 +43,7 @@ use crate::state::{
 /// Hydrates and verifies the latest encrypted directory snapshot for PO Box commands.
 pub(crate) async fn load_or_hydrate_directory(
     store: &ClientStore,
-    keychain: &dyn KeychainStore,
+    keychain: &dyn HotKeychainStore,
     state: &AuthorityState,
     client_opt: Option<&RegistryClient>,
     signer_sk: &Ed25519SecretKey,

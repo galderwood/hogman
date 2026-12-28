@@ -1,11 +1,123 @@
-//! ACME `CertGrant` (`issue-grant`) CLI handler.
+//! ACME `CertGrant` (`grant renew` and hidden `issue-grant`) CLI handlers.
 
-use crate::ops::{issue_cert_grant, parse_pen_target, prepare_issue_grant_target};
-use crate::state::{ClientStore, LocalFileKeychain};
+use anyhow::bail;
 
+use crate::ops::{
+    issue_cert_grant, parse_pen_target, prepare_issue_grant_target, renew_due_cert_grants,
+    resolve_pen, unix_now_secs,
+};
+use crate::state::{
+    ClientStore, OwnerKeyVaultStore, PenLifecycleStatus, open_device_keychains,
+};
+
+use super::args::GrantCommand;
 use super::CliContext;
 use super::style;
 use super::terminal::sanitize_cli_display;
+
+/// Executes `hogman grant <subcommand>`.
+pub(super) async fn run_grant(ctx: &CliContext, action: GrantCommand) -> anyhow::Result<()> {
+    match action {
+        GrantCommand::Renew { pen, offline } => run_grant_renew(ctx, pen, offline).await,
+    }
+}
+
+/// Executes `hogman grant renew [--pen <pen>]`.
+async fn run_grant_renew(
+    ctx: &CliContext,
+    pen: Option<String>,
+    offline: bool,
+) -> anyhow::Result<()> {
+    let mut store = ClientStore::open(ctx.state_dir.clone())?;
+    let keychain = open_device_keychains(&ctx.state_dir)?;
+    let now_unix = unix_now_secs();
+
+    let target_selectors: Vec<String> = if let Some(explicit) = pen {
+        let rec = resolve_pen(&store, &explicit)?;
+        vec![rec.group_id.to_hex()]
+    } else {
+        let mut owned: Vec<(String, String)> = Vec::new();
+        for rec in store.list_pens() {
+            if !matches!(rec.status, PenLifecycleStatus::Active) {
+                continue;
+            }
+            let effective_pk_owner = store
+                .load_pen_authority_log_readonly(&rec.group_id)
+                .ok()
+                .flatten()
+                .map_or(rec.pk_owner, |st| st.pk_owner());
+            let is_owner = keychain
+                .owner()
+                .inspect_owner_state(rec.group_id)
+                .ok()
+                .and_then(|info| info.matches_active_owner(&effective_pk_owner).ok())
+                .unwrap_or(false);
+            if is_owner {
+                owned.push((rec.pen_slug.clone(), rec.group_id.to_hex()));
+            }
+        }
+        owned.sort();
+        if owned.is_empty() {
+            bail!("no active pens owned by this device found; pass --pen <slug> to target a specific pen");
+        }
+        owned.into_iter().map(|(_, gid)| gid).collect()
+    };
+
+    let mut outcomes = Vec::with_capacity(target_selectors.len());
+    for selector in target_selectors {
+        let out = renew_due_cert_grants(
+            &mut store,
+            &keychain,
+            &selector,
+            offline,
+            ctx.allow_insecure_http,
+            now_unix,
+        )
+        .await?;
+        outcomes.push(out);
+    }
+
+    if ctx.json {
+        if outcomes.len() == 1 {
+            println!("{}", serde_json::to_string_pretty(&outcomes[0])?);
+        } else {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({ "pens": outcomes }))?
+            );
+        }
+        return Ok(());
+    }
+
+    for out in &outcomes {
+        let safe_slug = sanitize_cli_display(&out.pen_slug);
+        if out.renewed.is_empty() {
+            if let Some(rem) = out.earliest_remaining_secs {
+                let days = (rem.max(0)) / 86_400;
+                println!(
+                    "All host CertGrants in pen '{safe_slug}' are up to date (earliest expiry in {days}d)."
+                );
+            } else {
+                println!("No expiring host CertGrants found in pen '{safe_slug}'.");
+            }
+        } else {
+            println!(
+                "Renewed {} host CertGrant(s) in pen '{safe_slug}':",
+                out.renewed.len()
+            );
+            for item in &out.renewed {
+                let grant_short = style::short_hex_fingerprint(&item.new_grant_id.to_hex());
+                let host_fp = style::short_hex_fingerprint(&item.host_pubkey.to_hex());
+                let expires_str = style::format_unix_brief(item.expires_at_unix);
+                println!(
+                    "  - [{grant_short}] host [{host_fp}] ttl={}d expires {expires_str} (seq {})",
+                    item.ttl_days, item.entry_seq
+                );
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Executes `hogman issue-grant --pen <pen> --server <handle|machine|64hex>`.
 pub(super) async fn run_issue_grant(
@@ -18,7 +130,7 @@ pub(super) async fn run_issue_grant(
 ) -> anyhow::Result<()> {
     let pen_target = parse_pen_target(&pen)?;
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+    let keychain = open_device_keychains(&ctx.state_dir)?;
 
     if !ctx.json {
         let preview = prepare_issue_grant_target(

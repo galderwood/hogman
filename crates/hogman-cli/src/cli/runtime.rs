@@ -43,7 +43,8 @@ use crate::native_host::{
 use crate::ops::{parse_pen_target, resolve_game_share, resolve_pen, unix_now_secs};
 use crate::service::{ServiceEnv, ServiceKind, SystemCommandRunner, service_status};
 use crate::state::{
-    ClientStore, LocalFileKeychain, PenClientRecord, PenLifecycleStatus, validate_control_plane_url,
+    ClientStore, PenClientRecord, PenLifecycleStatus, open_device_keychains,
+    validate_control_plane_url,
 };
 
 use super::knock::{ApprovePromptIo, PromptOutcome, StdApproveIo, prompt_exact_token};
@@ -249,7 +250,7 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
             // Enforce legacy hostd exclusion BEFORE binding a standalone `sk_transport` endpoint.
             crate::service::ensure_no_live_legacy_hostd(&ctx.state_dir)?;
 
-            let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+            let keychain = open_device_keychains(&ctx.state_dir)?;
             let master_seed = load_or_init_master_seed(&keychain)?;
             let sk_transport = derive_pen_transport_key(&master_seed, &rec.group_id);
 

@@ -27,7 +27,7 @@ use crate::native_host::NativeHostSnapshot;
 #[cfg(unix)]
 use crate::native_host::UnixDaemonSnapshotServer;
 use crate::ops::{self, SyncPenOutcome};
-use crate::state::{ClientStore, LocalFileKeychain, PenLifecycleStatus, ValidatedAuthorityCache};
+use crate::state::{ClientStore, PenLifecycleStatus, ValidatedAuthorityCache, open_hot_keychain};
 
 use super::DaemonConfig;
 #[cfg(unix)]
@@ -1021,7 +1021,7 @@ impl DaemonInner {
             let allow_insecure_http = self.config.allow_insecure_http;
             tokio::task::spawn_blocking(move || -> anyhow::Result<SyncPenOutcome> {
                 let mut store = ClientStore::open(state_dir.clone())?;
-                let keychain = LocalFileKeychain::open(state_dir.join("keys"))?;
+                let keychain = open_hot_keychain(&state_dir)?;
                 let rec = store
                     .get_pen(&gid)
                     .cloned()

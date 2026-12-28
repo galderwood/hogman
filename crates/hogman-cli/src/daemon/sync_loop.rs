@@ -26,7 +26,7 @@ use crate::registry_client::{
     RegistrySseEvent, canonical_request_auth_message, normalized_url_authority,
 };
 use crate::state::{
-    ClientStore, LocalFileKeychain, PenLifecycleStatus, ValidatedAuthorityCache,
+    ClientStore, PenLifecycleStatus, ValidatedAuthorityCache, open_hot_keychain,
     sweep_expired_door_keys, validate_control_plane_url,
 };
 
@@ -258,10 +258,10 @@ pub(super) fn sweep_expired_door_keys_on_startup(state_dir: &std::path::Path, no
             return;
         }
     };
-    let keychain = match LocalFileKeychain::open(state_dir.join("keys")) {
+    let keychain = match open_hot_keychain(state_dir) {
         Ok(kc) => kc,
         Err(err) => {
-            warn!(%err, "daemon startup door-key sweep: failed opening LocalFileKeychain");
+            warn!(%err, "daemon startup door-key sweep: failed opening hot keychain");
             return;
         }
     };
@@ -283,10 +283,10 @@ pub(super) fn sweep_non_active_pen_gmks_on_startup(state_dir: &std::path::Path) 
             return;
         }
     };
-    let keychain = match LocalFileKeychain::open(state_dir.join("keys")) {
+    let keychain = match open_hot_keychain(state_dir) {
         Ok(kc) => kc,
         Err(err) => {
-            warn!(%err, "daemon startup non-Active GMK sweep: failed opening LocalFileKeychain");
+            warn!(%err, "daemon startup non-Active GMK sweep: failed opening hot keychain");
             return;
         }
     };
@@ -369,10 +369,10 @@ pub(super) async fn handle_pobox_wake_with_bus(
             return None;
         }
         let pen_slug = rec.pen_slug.clone();
-        let keychain = match LocalFileKeychain::open(sd.join("keys")) {
+        let keychain = match open_hot_keychain(&sd) {
             Ok(kc) => kc,
             Err(err) => {
-                warn!(group_id = %gid.to_hex(), %err, "PO Box wake failed opening LocalFileKeychain");
+                warn!(group_id = %gid.to_hex(), %err, "PO Box wake failed opening hot keychain");
                 return None;
             }
         };
@@ -452,10 +452,10 @@ pub(super) async fn handle_pobox_wake_with_bus(
     let bits = wake.bits();
 
     if (bits & POBOX_WAKE_DIRECT) != 0 {
-        let keys_dir = state_dir.join("keys");
+        let sd = state_dir.to_path_buf();
         let gid = *group_id;
         let kem_res = tokio::task::spawn_blocking(move || {
-            let kc = LocalFileKeychain::open(keys_dir)?;
+            let kc = open_hot_keychain(&sd)?;
             ops::load_device_hybrid_kem(&kc, gid)
         })
         .await;
@@ -1026,7 +1026,9 @@ fn build_signed_sse_request(
 #[cfg(test)]
 mod pobox_tests {
     use super::*;
-    use crate::state::{StoredDoorSecret, list_door_index, load_door_secret, save_door_secret};
+    use crate::state::{
+        LocalFileKeychain, StoredDoorSecret, list_door_index, load_door_secret, save_door_secret,
+    };
 
     #[test]
     fn classify_pobox_wake_routes_messaging_events_and_checks_group_id() {

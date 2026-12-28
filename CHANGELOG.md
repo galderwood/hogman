@@ -6,6 +6,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added
+- `hogman-cli`: introduced compile-time disjoint key custody stores (`HotKeychain` / `HotKeychainStore` for the 4 hot daemon/device slots vs `OwnerKeyVault` / `OwnerKeyVaultStore` for cold pen-owner custody, plus explicit `DeviceKeychains` for interactive CLI/TUI flows) and centralized factories (`open_hot_keychain`, `open_owner_vault`, `open_device_keychains`), replacing all scattered `LocalFileKeychain::open` calls and direct `<state_dir>/keys/` bypasses across CLI, daemon, status, and doctor paths (`I-137`).
+- `hogman-cli`: added public `hogman grant renew [--pen <pen>]` (renewing due tracked `auto_renew_grants` and any active host grant expiring within `<= 30 d`) and `CandidateDecision::NeedsOwnerUnlock` in `daemon/autorenew.rs` so a locked owner vault never prunes `auto_renew_grants` or prompts from `hogman daemon`, plus updated `hogman doctor` grant-expiry remediation to point to `hogman grant renew`.
+
+### Changed
+- `hogman-cli` / `hogman-hostd`: hardened `#5608` compile-time `sk_owner` isolation (`daemon/api_pobox.rs` now opens strictly `HotKeychain` with zero type-level path to owner slots; expanded 4-file source audits and added a workspace-wide source audit blocking production `LocalFileKeychain::open` outside `state/`), expanded `hogman-hostd` crate-boundary denylist for upcoming key-custody crates, hardened `pen cancel-delete --recovery`/`--phrase-file`, `leave`, `open`/`close`, `hostd init-config`, and `sync` pending-key reconciliation against locked/sealed owner vaults, and updated `OFFICIAL_FIREFOX_ADDONS_URL`, `hogman-hostd` stream fallback comments, and `docs/developer-api.md` Unix socket `0600` permission documentation.
+
 ## [0.2.12] - 2026-12-28
 
 ### Added

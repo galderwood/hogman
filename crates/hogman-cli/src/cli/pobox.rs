@@ -39,7 +39,8 @@ use crate::ops::{
 };
 use crate::registry_client::RegistryClient;
 use crate::state::{
-    AgentResultEnvelope, AgentResultMeta, ClientStore, InboxEntry, InboxKind, LocalFileKeychain,
+    AgentResultEnvelope, AgentResultMeta, ClientStore, InboxEntry, InboxKind, open_hot_keychain,
+    open_owner_vault_readonly,
     PenLifecycleStatus, SealedSecretIndexEntry, delete_agent_result, list_agent_results,
     list_agent_results_filtered, list_inbox_entries, list_sealed_secrets, reset_clock_watermark,
     sweep_expired_agent_results, sweep_expired_sealed_secrets, validate_agent_result_app,
@@ -486,7 +487,7 @@ pub(super) async fn run_msg(ctx: &CliContext, cmd: MsgCommandArgs) -> anyhow::Re
     };
 
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+    let keychain = open_hot_keychain(&ctx.state_dir)?;
     let resolved_pen = resolve_effective_pen_arg(&store, &ctx.config, cmd.pen.as_deref(), true)?;
     note_implicit_pen(ctx, &resolved_pen);
     let rec = resolve_pen(&store, &resolved_pen.pen)?.clone();
@@ -608,7 +609,7 @@ pub(super) async fn run_shout(
     text: String,
 ) -> anyhow::Result<()> {
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+    let keychain = open_hot_keychain(&ctx.state_dir)?;
     let resolved_pen = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
     note_implicit_pen(ctx, &resolved_pen);
     let rec = resolve_pen(&store, &resolved_pen.pen)?.clone();
@@ -624,7 +625,8 @@ pub(super) async fn run_shout(
         );
     }
     let sk_sender = if pinned {
-        load_owner_secret_key(&keychain, rec.group_id)?
+        let owner_vault = open_owner_vault_readonly(&ctx.state_dir);
+        load_owner_secret_key(&owner_vault, rec.group_id)?
     } else {
         let master_seed = load_master_seed_readonly(&keychain)?;
         derive_pen_transport_key(&master_seed, &rec.group_id)
@@ -670,7 +672,7 @@ pub(super) async fn run_inbox(
     reset_clock_guard: bool,
 ) -> anyhow::Result<()> {
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+    let keychain = open_hot_keychain(&ctx.state_dir)?;
     let resolved_pen = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
     note_implicit_pen(ctx, &resolved_pen);
     let rec = resolve_pen(&store, &resolved_pen.pen)?.clone();
@@ -876,7 +878,7 @@ pub(super) async fn run_inbox_read_secret(
 ) -> anyhow::Result<()> {
     let msg_id = parse_msg_id_hex(&msg_id_hex)?;
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+    let keychain = open_hot_keychain(&ctx.state_dir)?;
     let resolved_pen = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
     note_implicit_pen(ctx, &resolved_pen);
     let rec = resolve_pen(&store, &resolved_pen.pen)?.clone();
@@ -1340,7 +1342,7 @@ pub(crate) async fn run_inbox_watch_to_writer<W: std::io::Write>(
         writer,
     )?;
 
-    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+    let keychain = open_hot_keychain(&ctx.state_dir)?;
     let master_seed = load_master_seed_readonly(&keychain)?;
     let sk_transport = derive_pen_transport_key(&master_seed, &rec.group_id);
     let proxy = load_configured_proxy(&ctx.state_dir, ctx.allow_insecure_http)?;

@@ -8,7 +8,7 @@ use url::Url;
 use hogman_dag::{Ed25519PublicKey, GroupId, format_device_name_for_render};
 
 use crate::ops::{SyncPenOutcome, sync_pen_once};
-use crate::state::{ClientStore, LocalFileKeychain, PendingNotice};
+use crate::state::{ClientStore, PendingNotice, open_device_keychains};
 
 use super::CliContext;
 use super::knock::{ApprovePromptIo, StdApproveIo};
@@ -59,7 +59,7 @@ async fn run_sync_with_io<IO: ApprovePromptIo>(
     io: &mut IO,
 ) -> anyhow::Result<()> {
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+    let keychain = open_device_keychains(&ctx.state_dir)?;
 
     if group_id.is_some() || pen.is_some() {
         let selector = resolve_sync_selector(&store, group_id.as_deref(), pen.as_deref())?;

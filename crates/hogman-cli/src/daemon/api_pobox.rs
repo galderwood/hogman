@@ -2,12 +2,12 @@
 //! (`ApiProxyPortLookup`) injected into the opt-in `<state_dir>/api/api.sock` server.
 //!
 //! Security boundary (`#5608` — compile-time `sk_owner` isolation):
-//! - `daemon/api_server.rs` NEVER holds a `KeychainStore`, `LocalFileKeychain`, `KeychainSlot`,
-//!   or `DaemonInner` handle.
-//! - This tiny isolated adapter ONLY reads the device transport master seed (`sk_device`) and
-//!   per-pen `GMK` (`KeychainSlot::pen_gmk` via `load_or_unwrap_verified_pen_gmk`) to send
-//!   ordinary device-signed DMs, `AgentResult`s, and non-pinned (`pinned = false`) shouts.
-//! - ZERO code paths here ever read `sk_owner`, `sk_recovery`, or any Owner key/operation.
+//! - `daemon/api_server.rs` NEVER holds any keychain, vault, `ClientStore`, or `DaemonInner` handle.
+//! - This tiny isolated adapter opens strictly [`HotKeychain`] (`open_hot_keychain`), which only
+//!   has type-level access to the 4 hot device/daemon slots (master seed, device hybrid KEM,
+//!   pen GMK, door hybrid KEM) to send ordinary device-signed DMs, `AgentResult`s, and
+//!   non-pinned (`pinned = false`) shouts.
+//! - ZERO code paths here can reach `sk_owner`, `sk_recovery`, or any Owner custody type.
 
 #![forbid(unsafe_code)]
 
@@ -31,7 +31,7 @@ use crate::ops::{
     sync_authority_state_from_registry_with_local, unix_now_secs,
 };
 use crate::registry_client::RegistryClient;
-use crate::state::{ClientStore, LocalFileKeychain, ValidatedAuthorityCache};
+use crate::state::{ClientStore, HotKeychain, ValidatedAuthorityCache, open_hot_keychain};
 
 use super::runtime::DaemonInner;
 
@@ -134,7 +134,7 @@ impl DaemonApiPoboxSender {
         group_id: GroupId,
     ) -> anyhow::Result<(
         ClientStore,
-        LocalFileKeychain,
+        HotKeychain,
         RegistryClient,
         hogman_dag::Ed25519SecretKey,
         Option<hogman_dag::AuthorityState>,
@@ -154,7 +154,7 @@ impl DaemonApiPoboxSender {
                 .ok()
                 .flatten()
                 .map(|arc| (*arc).clone());
-            let keychain = LocalFileKeychain::open(state_dir.join("keys"))?;
+            let keychain = open_hot_keychain(&state_dir)?;
             let master_seed = load_master_seed_readonly(&keychain)?;
             let sk_device = derive_pen_transport_key(&master_seed, &group_id);
             let client = RegistryClient::for_state_dir(

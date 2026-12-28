@@ -2188,6 +2188,18 @@ mod tests {
             "KeychainStore",
             "LocalFileKeychain",
             "KeychainSlot",
+            "HotKeychain",
+            "HotKeychainStore",
+            "open_hot_keychain",
+            "OwnerKeyVault",
+            "OwnerKeyVaultStore",
+            "open_owner_vault",
+            "DeviceKeychains",
+            "open_device_keychains",
+            "OwnerUnlockContext",
+            "Hgo1",
+            "HGO1",
+            "argon2",
             "ClientStore::open(",
             "sync_pen_lock_free",
             "owner_key",
@@ -2208,9 +2220,22 @@ mod tests {
             );
         }
 
-        // 2. `daemon/api_pobox.rs` narrow adapter (permitted device/GMK access only; zero Owner/recovery ops)
+        // 2. `daemon/api_pobox.rs` narrow adapter (permitted strictly `HotKeychain` device/GMK access;
+        //    zero KeychainStore/LocalFileKeychain/OwnerKeyVault/DeviceKeychains/Owner/recovery ops)
         let prod_pobox_code = strip_tests_and_comments(include_str!("api_pobox.rs"));
         for forbidden in [
+            "KeychainStore",
+            "LocalFileKeychain",
+            "KeychainSlot",
+            "OwnerKeyVault",
+            "OwnerKeyVaultStore",
+            "open_owner_vault",
+            "DeviceKeychains",
+            "open_device_keychains",
+            "OwnerUnlockContext",
+            "Hgo1",
+            "HGO1",
+            "argon2",
             "owner_key",
             "pending_owner_key",
             "owner_kem_key",

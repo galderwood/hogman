@@ -228,22 +228,20 @@ async fn load_latest_state_for_mutation(
 /// and after confirmation prompts.
 pub(crate) fn ensure_not_pen_owner_for_leave(
     store: &ClientStore,
-    keychain: &dyn KeychainStore,
+    owner_vault: &dyn crate::state::OwnerKeyVaultStore,
     rec: &PenClientRecord,
     fetched_pk_owner: Option<Ed25519PublicKey>,
 ) -> anyhow::Result<()> {
     let slug = crate::cli::sanitize_cli_display(&rec.pen_slug);
-    let has_pending_owner_key = keychain
-        .load_secret(&KeychainSlot::pending_owner_key(rec.group_id))?
-        .is_some();
-    if has_pending_owner_key {
+    let info = owner_vault.inspect_owner_state(rec.group_id)?;
+    if let Some(ref err) = info.staged_sk_error {
+        bail!("cannot verify local pending owner key for pen '{slug}': {err}");
+    }
+    if info.has_staged_owner_signing_key() {
         bail!(
             "cannot leave pen '{slug}' because you are the pen owner; use `hogman pen delete {slug}` (or rotate ownership first)"
         );
     }
-    let Some(sk_owner) = load_owner_secret_key_opt(keychain, rec.group_id)? else {
-        return Ok(());
-    };
     let effective_pk_owner = match fetched_pk_owner {
         Some(pk) => pk,
         None => store
@@ -251,7 +249,10 @@ pub(crate) fn ensure_not_pen_owner_for_leave(
             .map_err(|e| map_canonical_cbor_upgrade_error(e.into()))?
             .map_or(rec.pk_owner, |st| st.pk_owner()),
     };
-    if sk_owner.public_key() == effective_pk_owner {
+    let is_active_owner = info
+        .matches_active_owner(&effective_pk_owner)
+        .map_err(|err| anyhow::anyhow!("cannot verify local owner key for pen '{slug}': {err}"))?;
+    if is_active_owner {
         bail!(
             "cannot leave pen '{slug}' because you are the pen owner; use `hogman pen delete {slug}` (or rotate ownership first)"
         );

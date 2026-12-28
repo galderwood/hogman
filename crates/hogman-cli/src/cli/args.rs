@@ -241,6 +241,12 @@ pub enum Commands {
         save_registry: bool,
     },
 
+    /// Manage Layer-0 ACME host `CertGrant`s (Owner operation).
+    Grant {
+        #[command(subcommand)]
+        action: GrantCommand,
+    },
+
     /// Issue a Layer-0 ACME `CertGrant` with zero-CBOR `ns1` attestation.
     #[command(hide = true)]
     IssueGrant {
@@ -1059,6 +1065,21 @@ pub enum ServerCommand {
         /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
         #[arg(long)]
         pen: Option<String>,
+    },
+}
+
+/// Subcommands for `hogman grant`.
+#[derive(Debug, Subcommand)]
+pub enum GrantCommand {
+    /// Renew expiring host ACME `CertGrant`s (Owner operation).
+    Renew {
+        /// Pen slug or 64-hex `GroupId` (omit to renew due grants across all locally owned active pens).
+        #[arg(long)]
+        pen: Option<String>,
+
+        /// Append renewed grants locally without POSTing to `hogman-registry`.
+        #[arg(long, hide = true)]
+        offline: bool,
     },
 }
 

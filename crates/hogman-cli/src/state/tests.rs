@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use url::Url;
 
@@ -4124,6 +4124,158 @@ fn perf003_validated_authority_cache_hit_invalidation_security_and_freshness_rec
             .is_err(),
         "expired freshness attestation must fail closed against cached AuthorityState"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn phase0_centralized_keychain_factory_source_audit() {
+    fn visit_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                visit_rs_files(&path, out);
+            } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let state_dir = src_root.join("state");
+    let mut files = Vec::new();
+    visit_rs_files(&src_root, &mut files);
+    files.sort();
+
+    for path in files {
+        if path.starts_with(&state_dir) {
+            continue;
+        }
+        let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if file_name.contains("tests") {
+            continue;
+        }
+        let raw = std::fs::read_to_string(&path).expect("read source file");
+        let prod = raw
+            .find("\n#[cfg(test)]\nmod ")
+            .map_or(raw.as_str(), |idx| &raw[..idx]);
+        let non_comment: String = prod
+            .lines()
+            .filter(|l| !l.trim().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for forbidden in ["LocalFileKeychain::open(", "LocalFileKeychain::open_readonly("] {
+            assert!(
+                !non_comment.contains(forbidden),
+                "production file '{}' MUST use centralized keychain factories (open_hot_keychain / open_owner_vault / open_device_keychains) instead of `{forbidden}` (`I-137`)",
+                path.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn phase0_owner_vault_inspect_unattended_locked_discovery_and_wipe() {
+    use super::{
+        HGO1_VAULT_MAGIC, OwnerCustodyKind, OwnerKeyAccess, OwnerKeySlot, OwnerKeyVault,
+        OwnerKeyVaultStore, open_owner_vault, open_owner_vault_readonly,
+    };
+
+    let dir = temp_dir("owner-vault-phase0");
+    let gid = GroupId::generate().unwrap();
+    let sk_owner = Ed25519SecretKey::generate().unwrap();
+    let pk_owner = sk_owner.public_key();
+    let other_pk = Ed25519SecretKey::generate().unwrap().public_key();
+    let owner_kem = HybridKemKeyPair::generate().unwrap();
+    let expected_ek_hash = hogman_dag::compute_owner_ek_hash(&owner_kem.public_key().unwrap()).unwrap();
+
+    // 1. Absent vault returns Absent without creating directories on readonly open.
+    let ro_empty = open_owner_vault_readonly(&dir);
+    let empty_info = ro_empty.inspect_owner_state(gid).unwrap();
+    assert_eq!(empty_info.custody, OwnerCustodyKind::Absent);
+    assert!(!empty_info.matches_active_owner(&pk_owner).unwrap());
+    assert!(matches!(
+        ro_empty.try_load_unattended(gid).unwrap(),
+        OwnerKeyAccess::Absent
+    ));
+    assert!(!dir.join("keys").exists());
+
+    // 2. Plaintext owner key + hybrid KEM: inspect returns public metadata; unattended unlocks
+    //    with redacted Debug output.
+    let vault = open_owner_vault(&dir).unwrap();
+    vault
+        .store_owner_secret(
+            &OwnerKeySlot::OwnerSigningKey(gid),
+            KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+            sk_owner.as_bytes(),
+        )
+        .unwrap();
+    let encoded_kem = encode_hybrid_kem_keypair(&owner_kem).unwrap();
+    vault
+        .store_owner_secret(
+            &OwnerKeySlot::OwnerHybridKem(gid),
+            KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+            &encoded_kem,
+        )
+        .unwrap();
+
+    let plain_info = vault.inspect_owner_state(gid).unwrap();
+    assert_eq!(plain_info.custody, OwnerCustodyKind::PlaintextFile);
+    assert!(plain_info.matches_active_owner(&pk_owner).unwrap());
+    assert!(!plain_info.matches_active_owner(&other_pk).unwrap());
+    assert_eq!(plain_info.active_owner_ek_hash, Some(expected_ek_hash));
+    assert!(OwnerKeyVault::discover_owned_group_ids(&dir).contains(&gid.to_hex()));
+
+    let access = vault.try_load_unattended(gid).unwrap();
+    let dbg_str = format!("{access:?}");
+    assert!(
+        dbg_str.contains("[REDACTED]"),
+        "UnlockedOwnerKeys Debug must redact sk_owner: {dbg_str}"
+    );
+    match access {
+        OwnerKeyAccess::Unlocked(keys) => {
+            assert_eq!(keys.sk_owner.public_key(), pk_owner);
+            assert!(keys.owner_kem.is_some());
+        }
+        other => panic!("expected Unlocked, got {other:?}"),
+    }
+
+    // 3. Sealed HGO1 owner-vault-<gid>.key returns PasswordSealed + OwnerKeyAccess::Locked
+    //    without decrypting and is discovered by OwnerKeyVault::discover_owned_group_ids.
+    let gid_sealed = GroupId::generate().unwrap();
+    let mut fake_hgo1 = Vec::from(HGO1_VAULT_MAGIC.as_slice());
+    fake_hgo1.extend_from_slice(&[0xa0]);
+    super::fs_security::atomic_write_private(&vault.active_vault_path(gid_sealed), &fake_hgo1)
+        .unwrap();
+    super::fs_security::atomic_write_private(&vault.pending_vault_path(gid_sealed), &fake_hgo1)
+        .unwrap();
+
+    let sealed_info = vault.inspect_owner_state(gid_sealed).unwrap();
+    assert_eq!(sealed_info.custody, OwnerCustodyKind::PasswordSealed);
+    assert!(sealed_info.active_error.is_none());
+    assert!(sealed_info.sealed_pending_vault);
+    assert!(sealed_info.has_staged_owner_signing_key());
+    assert!(matches!(
+        vault.try_load_unattended(gid_sealed).unwrap(),
+        OwnerKeyAccess::Locked(_)
+    ));
+    assert!(OwnerKeyVault::discover_owned_group_ids(&dir).contains(&gid_sealed.to_hex()));
+
+    // 4. Corrupt non-HGO1 owner-vault-<gid>.key fails closed in matches_active_owner.
+    super::fs_security::atomic_write_private(&vault.active_vault_path(gid_sealed), b"BAD!data")
+        .unwrap();
+    let corrupt_info = vault.inspect_owner_state(gid_sealed).unwrap();
+    assert!(corrupt_info.matches_active_owner(&pk_owner).is_err());
+
+    // 5. delete_all_owner_keys_for_pen wipes both legacy and sealed vault files.
+    vault.delete_all_owner_keys_for_pen(gid).unwrap();
+    vault.delete_all_owner_keys_for_pen(gid_sealed).unwrap();
+    assert!(OwnerKeyVault::discover_owned_group_ids(&dir).is_empty());
+    assert!(!vault.active_vault_path(gid_sealed).exists());
+    assert!(!vault.pending_vault_path(gid_sealed).exists());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

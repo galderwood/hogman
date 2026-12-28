@@ -14,7 +14,7 @@ use crate::ops::{
     ResolvedDeviceCandidate, ResolvedDeviceMatch, kick_devices,
     prepare_kick_targets_with_owner_info,
 };
-use crate::state::{ClientStore, LocalFileKeychain};
+use crate::state::{ClientStore, open_device_keychains};
 
 use super::knock::{ApprovePromptIo, StdApproveIo};
 use super::style;
@@ -97,7 +97,7 @@ async fn run_kick_with_io<IO: ApprovePromptIo>(
     };
 
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+    let keychain = open_device_keychains(&ctx.state_dir)?;
     let (resolved, owner_device_pubkey, owner_handle) = prepare_kick_targets_with_owner_info(
         &mut store,
         &keychain,

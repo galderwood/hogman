@@ -37,7 +37,7 @@ use crate::ops::{
 };
 use crate::registry_client::{RegistryClient, RegistryClientError};
 use crate::state::{
-    ClientStore, LocalFileKeychain, delete_door_secret, list_door_index, load_door_secret,
+    ClientStore, delete_door_secret, list_door_index, load_door_secret, open_device_keychains,
 };
 
 use super::app::{
@@ -161,7 +161,7 @@ impl DoorController for PoboxDoorController {
         let pen = pen_slug.to_owned();
         Box::pin(async move {
             let mut store = ClientStore::open(self.state_dir.clone())?;
-            let keychain = LocalFileKeychain::open(self.state_dir.join("keys"))?;
+            let keychain = open_device_keychains(&self.state_dir)?;
             let _ = sweep_expired_doors(&store, &keychain)?;
 
             // Fail closed on out-of-range `max_drops` (`0` or `> POBOX_MAX_DROPS_LIMIT`) and
@@ -264,7 +264,7 @@ impl DoorController for PoboxDoorController {
         let raw_door_id = door_id_hex.to_owned();
         Box::pin(async move {
             let store = ClientStore::open(self.state_dir.clone())?;
-            let keychain = LocalFileKeychain::open(self.state_dir.join("keys"))?;
+            let keychain = open_device_keychains(&self.state_dir)?;
             let _ = sweep_expired_doors(&store, &keychain)?;
             let rec = resolve_pen(&store, &pen)?.clone();
             let door_id = parse_door_id_hex(&raw_door_id)?;
@@ -392,7 +392,7 @@ impl DoorController for PoboxDoorController {
         let explicit_owned = explicit_door_id.map(str::to_owned);
         Box::pin(async move {
             let mut store = ClientStore::open(self.state_dir.clone())?;
-            let keychain = LocalFileKeychain::open(self.state_dir.join("keys"))?;
+            let keychain = open_device_keychains(&self.state_dir)?;
             let _ = sweep_expired_doors(&store, &keychain)?;
 
             let (target_group_id, target_pen_slug, target_door_ids): (
@@ -537,7 +537,7 @@ impl DoorController for PoboxDoorController {
                     };
                     let _resolve_guard = poll_resolve_lock.lock().await;
                     let store = ClientStore::open(self.state_dir.clone())?;
-                    let keychain = LocalFileKeychain::open(self.state_dir.join("keys"))?;
+                    let keychain = open_device_keychains(&self.state_dir)?;
                     let rec = store
                         .get_pen(&group_id)
                         .cloned()
@@ -603,7 +603,7 @@ impl DoorController for PoboxDoorController {
                     let _resolve_guard = poll_resolve_lock.lock().await;
 
                     let mut store = ClientStore::open(self.state_dir.clone())?;
-                    let keychain = LocalFileKeychain::open(self.state_dir.join("keys"))?;
+                    let keychain = open_device_keychains(&self.state_dir)?;
                     let rec = store
                         .get_pen(&group_id)
                         .cloned()
@@ -810,7 +810,7 @@ async fn poll_door_once(
     now_unix: i64,
 ) -> anyhow::Result<Option<ActiveDoorView>> {
     let mut store = ClientStore::open(args.state_dir.clone())?;
-    let keychain = LocalFileKeychain::open(args.state_dir.join("keys"))?;
+    let keychain = open_device_keychains(&args.state_dir)?;
     let Some(rec) = store.get_pen(&args.group_id).cloned() else {
         return Ok(None);
     };
@@ -1084,7 +1084,7 @@ pub(crate) async fn inspect_pen_pending_approvals(
     auto_handle_recovery: bool,
 ) -> anyhow::Result<PendingApprovalsSnapshot> {
     let mut store = ClientStore::open(state_dir.to_path_buf())?;
-    let keychain = LocalFileKeychain::open(state_dir.join("keys"))?;
+    let keychain = open_device_keychains(state_dir)?;
     let _ = sweep_expired_doors(&store, &keychain)?;
     let rec = resolve_pen(&store, pen_slug)?.clone();
     let client =
@@ -1309,7 +1309,7 @@ pub(crate) async fn commit_pobox_join_approval(
 ) -> anyhow::Result<(PoboxApprovedDevice, bool)> {
     let door_id = parse_door_id_hex(door_id_hex)?;
     let mut store = ClientStore::open(state_dir.to_path_buf())?;
-    let keychain = LocalFileKeychain::open(state_dir.join("keys"))?;
+    let keychain = open_device_keychains(state_dir)?;
     let rec = resolve_pen(&store, pen_slug)?.clone();
     let sk_owner = load_owner_secret_key_opt(&keychain, rec.group_id)?
         .ok_or_else(|| anyhow::anyhow!("owner signing key not found for pen '{pen_slug}'"))?;
@@ -1355,7 +1355,7 @@ pub(crate) async fn decline_pobox_door_drop(
 ) -> anyhow::Result<bool> {
     let door_id = parse_door_id_hex(door_id_hex)?;
     let store = ClientStore::open(state_dir.to_path_buf())?;
-    let keychain = LocalFileKeychain::open(state_dir.join("keys"))?;
+    let keychain = open_device_keychains(state_dir)?;
     let rec = resolve_pen(&store, pen_slug)?.clone();
     let client =
         RegistryClient::for_state_dir(state_dir, rec.registry_url.clone(), allow_insecure_http)?;
@@ -1396,7 +1396,7 @@ pub(crate) async fn commit_pobox_join_backfill(
 ) -> anyhow::Result<Option<(String, String, u64)>> {
     let door_id = parse_door_id_hex(door_id_hex)?;
     let mut store = ClientStore::open(state_dir.to_path_buf())?;
-    let keychain = LocalFileKeychain::open(state_dir.join("keys"))?;
+    let keychain = open_device_keychains(state_dir)?;
     let rec = resolve_pen(&store, pen_slug)?.clone();
     let sk_owner = load_owner_secret_key_opt(&keychain, rec.group_id)?
         .ok_or_else(|| anyhow::anyhow!("owner signing key not found for pen '{pen_slug}'"))?;
@@ -1450,7 +1450,7 @@ pub(crate) async fn commit_pobox_add_own_forward(
 ) -> anyhow::Result<ForwardedDeviceAdd> {
     let door_id = parse_door_id_hex(door_id_hex)?;
     let mut store = ClientStore::open(state_dir.to_path_buf())?;
-    let keychain = LocalFileKeychain::open(state_dir.join("keys"))?;
+    let keychain = open_device_keychains(state_dir)?;
     let rec = resolve_pen(&store, pen_slug)?.clone();
     let master_seed = load_or_init_master_seed(&keychain)?;
     let sk_member = derive_pen_transport_key(&master_seed, &rec.group_id);
@@ -1479,7 +1479,7 @@ pub(crate) async fn commit_pobox_owner_device_add(
         .try_into()
         .map_err(|_| anyhow::anyhow!("msg_id must be 16 bytes (32 hex chars)"))?;
     let mut store = ClientStore::open(state_dir.to_path_buf())?;
-    let keychain = LocalFileKeychain::open(state_dir.join("keys"))?;
+    let keychain = open_device_keychains(state_dir)?;
     let rec = resolve_pen(&store, pen_slug)?.clone();
     let sk_owner = load_owner_secret_key_opt(&keychain, rec.group_id)?
         .ok_or_else(|| anyhow::anyhow!("owner signing key not found for pen '{pen_slug}'"))?;

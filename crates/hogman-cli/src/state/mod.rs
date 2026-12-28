@@ -14,6 +14,7 @@
 
 mod authority;
 mod fs_security;
+mod keychain;
 mod pobox;
 mod storage;
 mod types;
@@ -55,11 +56,22 @@ pub(crate) use pobox::{
     record_and_store_agent_result_atomic, record_and_store_sealed_secret_atomic,
     save_door_secret_for_pen,
 };
+#[cfg(test)]
+pub(crate) use keychain::{
+    inspect_owner_state_from_owner_slots, try_load_unattended_from_owner_slots,
+};
+pub use keychain::{
+    DeviceKeychains, HGO1_VAULT_MAGIC, HotKeychain, OwnerCustodyKind, OwnerKeyAccess,
+    OwnerKeyVault, OwnerKeyVaultStore, OwnerVaultInspection, StagedOwnerKemSlotInfo,
+    StagedOwnerKeySlotInfo, UnlockedOwnerKeys, open_device_keychains, open_hot_keychain,
+    open_hot_keychain_readonly, open_owner_vault, open_owner_vault_readonly,
+};
 pub use storage::{ClientStore, InMemoryKeychain, LocalFileKeychain};
 pub use types::{
     AutoRenewAuditEntry, AutoRenewGrantRecord, AutoRenewScope, ENCODED_HYBRID_KEM_KEYPAIR_LEN,
-    KeyKind, KeySyncPolicy, KeychainSlot, KeychainStore, MAX_AUTO_RENEW_AUDIT_ENTRIES,
-    MAX_PENDING_NOTICES, PenClientRecord, PenLifecycleStatus, PendingNotice, PendingSignedOp,
-    assert_owner_transport_key_separation, canonical_share_scope_key, decode_hybrid_kem_keypair,
-    encode_hybrid_kem_keypair, is_loopback_control_plane_host, validate_control_plane_url,
+    HotKeySlot, HotKeychainStore, KeyKind, KeySyncPolicy, KeychainSlot, KeychainStore,
+    MAX_AUTO_RENEW_AUDIT_ENTRIES, MAX_PENDING_NOTICES, OwnerKeySlot, PenClientRecord,
+    PenLifecycleStatus, PendingNotice, PendingSignedOp, assert_owner_transport_key_separation,
+    canonical_share_scope_key, decode_hybrid_kem_keypair, encode_hybrid_kem_keypair,
+    is_loopback_control_plane_host, validate_control_plane_url,
 };

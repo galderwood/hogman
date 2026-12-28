@@ -1692,7 +1692,8 @@ impl HostdServer {
                 //   `send_window` to `256 KiB` (+ 5 s keepalive / 90 s idle) via `accept_with`.
                 // - When direct-only stream listeners are registered, use the server-side
                 //   direct-stream fallback (`8 MiB` send + 5 s keepalive / 90 s idle) so
-                //   endpoint-wide defaults (`hogman-mobile` / `ALPN_WEB`) keep zero keepalive.
+                //   endpoint-wide defaults (`hogman-mobile` / `ALPN_WEB`) keep iroh's 30 s
+                //   default idle timeout.
                 // - Otherwise (web/game-only host) fall back cleanly to `incoming.accept()`.
                 if any_allow_relay {
                     let fallback = self

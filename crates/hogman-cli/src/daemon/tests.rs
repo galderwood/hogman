@@ -3456,6 +3456,64 @@ fn daemon_evaluate_local_state_transition_wipes_gmk_under_exclusive_state_lock()
         lock_held_during_gmk_delete: AtomicBool,
     }
 
+    impl crate::state::HotKeychainStore for LockAssertingKeychain {
+        fn store_hot_secret(
+            &self,
+            slot: &crate::state::HotKeySlot,
+            policy: KeySyncPolicy,
+            secret: &[u8],
+        ) -> crate::Result<()> {
+            self.store_secret(&slot.to_keychain_slot(), policy, secret)
+        }
+
+        fn load_hot_secret(
+            &self,
+            slot: &crate::state::HotKeySlot,
+        ) -> crate::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+            self.load_secret(&slot.to_keychain_slot())
+        }
+
+        fn delete_hot_secret(&self, slot: &crate::state::HotKeySlot) -> crate::Result<()> {
+            self.delete_secret(&slot.to_keychain_slot())
+        }
+    }
+
+    impl crate::state::OwnerKeyVaultStore for LockAssertingKeychain {
+        fn inspect_owner_state(
+            &self,
+            group_id: hogman_dag::GroupId,
+        ) -> crate::Result<crate::state::OwnerVaultInspection> {
+            crate::state::inspect_owner_state_from_owner_slots(self, group_id)
+        }
+
+        fn try_load_unattended(
+            &self,
+            group_id: hogman_dag::GroupId,
+        ) -> crate::Result<crate::state::OwnerKeyAccess> {
+            crate::state::try_load_unattended_from_owner_slots(self, group_id)
+        }
+
+        fn store_owner_secret(
+            &self,
+            slot: &crate::state::OwnerKeySlot,
+            policy: KeySyncPolicy,
+            secret: &[u8],
+        ) -> crate::Result<()> {
+            self.store_secret(&slot.to_keychain_slot(), policy, secret)
+        }
+
+        fn load_owner_secret(
+            &self,
+            slot: &crate::state::OwnerKeySlot,
+        ) -> crate::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+            self.load_secret(&slot.to_keychain_slot())
+        }
+
+        fn delete_owner_secret(&self, slot: &crate::state::OwnerKeySlot) -> crate::Result<()> {
+            self.delete_secret(&slot.to_keychain_slot())
+        }
+    }
+
     impl KeychainStore for LockAssertingKeychain {
         fn store_secret(
             &self,
@@ -3831,6 +3889,64 @@ fn post_commit_delete_failure_still_commits_non_active_and_startup_sync_sweeps_g
 
         fn set_fail_slots(&self, slots: Vec<String>) {
             *self.fail_slot_ids.lock().unwrap() = slots;
+        }
+    }
+
+    impl crate::state::HotKeychainStore for FaultInjectingKeychain {
+        fn store_hot_secret(
+            &self,
+            slot: &crate::state::HotKeySlot,
+            policy: KeySyncPolicy,
+            secret: &[u8],
+        ) -> crate::Result<()> {
+            self.store_secret(&slot.to_keychain_slot(), policy, secret)
+        }
+
+        fn load_hot_secret(
+            &self,
+            slot: &crate::state::HotKeySlot,
+        ) -> crate::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+            self.load_secret(&slot.to_keychain_slot())
+        }
+
+        fn delete_hot_secret(&self, slot: &crate::state::HotKeySlot) -> crate::Result<()> {
+            self.delete_secret(&slot.to_keychain_slot())
+        }
+    }
+
+    impl crate::state::OwnerKeyVaultStore for FaultInjectingKeychain {
+        fn inspect_owner_state(
+            &self,
+            group_id: hogman_dag::GroupId,
+        ) -> crate::Result<crate::state::OwnerVaultInspection> {
+            crate::state::inspect_owner_state_from_owner_slots(self, group_id)
+        }
+
+        fn try_load_unattended(
+            &self,
+            group_id: hogman_dag::GroupId,
+        ) -> crate::Result<crate::state::OwnerKeyAccess> {
+            crate::state::try_load_unattended_from_owner_slots(self, group_id)
+        }
+
+        fn store_owner_secret(
+            &self,
+            slot: &crate::state::OwnerKeySlot,
+            policy: KeySyncPolicy,
+            secret: &[u8],
+        ) -> crate::Result<()> {
+            self.store_secret(&slot.to_keychain_slot(), policy, secret)
+        }
+
+        fn load_owner_secret(
+            &self,
+            slot: &crate::state::OwnerKeySlot,
+        ) -> crate::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+            self.load_secret(&slot.to_keychain_slot())
+        }
+
+        fn delete_owner_secret(&self, slot: &crate::state::OwnerKeySlot) -> crate::Result<()> {
+            self.delete_secret(&slot.to_keychain_slot())
         }
     }
 

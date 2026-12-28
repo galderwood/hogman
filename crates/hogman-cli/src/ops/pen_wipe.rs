@@ -967,18 +967,18 @@ pub fn wipe_pen_local_state(
         // Delete all pending invites for gid (without re-acquiring `.state.lock`).
         wipe_pending_invites_for_pen(root_dir, &gid, &gid_hex);
 
-        // Delete ALL 6 per-pen keychain slots (attempt every slot even if one fails).
-        let per_pen_slots = [
-            KeychainSlot::owner_key(gid),
-            KeychainSlot::pending_owner_key(gid),
-            KeychainSlot::owner_kem_key(gid),
-            KeychainSlot::pending_owner_kem_key(gid),
-            KeychainSlot::device_hybrid_kem(gid),
-            KeychainSlot::pen_gmk(gid),
-        ];
+        // Delete ALL active, pending, and sealed owner key artifacts plus hot per-pen slots
+        // (attempt every artifact even if one fails).
         let mut first_keychain_err: Option<anyhow::Error> = None;
-        for slot in &per_pen_slots {
-            if let Err(err) = keychain.delete_secret(slot)
+        if let Err(err) = keychain.delete_all_owner_keys_for_pen(gid) {
+            first_keychain_err = Some(err.into());
+        }
+        let per_pen_hot_slots = [
+            crate::state::HotKeySlot::DeviceHybridKem(gid),
+            crate::state::HotKeySlot::PenGmk(gid),
+        ];
+        for slot in &per_pen_hot_slots {
+            if let Err(err) = keychain.delete_hot_secret(slot)
                 && first_keychain_err.is_none()
             {
                 first_keychain_err = Some(err.into());

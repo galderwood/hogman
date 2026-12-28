@@ -11,7 +11,7 @@ use crate::ops::{
     ServerDeviceCandidate, ServerTargetResolution, prepare_server_target_candidates,
     server_disable, server_enable,
 };
-use crate::state::{ClientStore, LocalFileKeychain};
+use crate::state::{ClientStore, open_device_keychains};
 
 use super::knock::{ApprovePromptIo, StdApproveIo};
 use super::style;
@@ -59,7 +59,7 @@ async fn run_server_with_io<IO: ApprovePromptIo>(
             no_auto_renew,
         } => {
             let mut store = ClientStore::open(ctx.state_dir.clone())?;
-            let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+            let keychain = open_device_keychains(&ctx.state_dir)?;
             let resolved = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
             note_implicit_pen(ctx, &resolved);
 
@@ -129,7 +129,7 @@ async fn run_server_with_io<IO: ApprovePromptIo>(
             pen,
         } => {
             let mut store = ClientStore::open(ctx.state_dir.clone())?;
-            let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+            let keychain = open_device_keychains(&ctx.state_dir)?;
             let resolved = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
             note_implicit_pen(ctx, &resolved);
 

@@ -1,4 +1,4 @@
-# Hogman V2 — Zero-Exfiltration Sealed Coding Agent Topology (Reverse Bridge)
+# Hogman V2 — Sealed No-Internet Coding Agent Topology (Reverse Bridge)
 #
 # SUPPORTED HOSTS: LINUX HOSTS ONLY.
 #   macOS Docker Desktop / OrbStack / Colima run containers inside a Linux VM, so
@@ -8,7 +8,9 @@
 #   - `hogman-bridge` connects to the host `hogman daemon`'s `0600` Unix socket inside
 #     the per-agent `0700` host directory `/run/hogman-out/<agent>`, verifying both the
 #     directory/socket owner UID and kernel `SO_PEERCRED` UID on every `connect(2)`.
-#   - Run with `UID=$(id -u) GID=$(id -g)` so container UID matches the host daemon UID.
+#   - Set `HOGMAN_UID=$(id -u) HOGMAN_GID=$(id -g)` (in `.env` or environment; avoid
+#     `UID=...`, which is read-only in bash/zsh) so the container UID matches the host
+#     daemon UID.
 #   - Under rootless Docker or `--userns-remap`, the container UID is remapped in the
 #     host user namespace; either run standard Docker on Linux with matching UID/GID or
 #     map the host daemon UID explicitly into the container user namespace.
@@ -16,9 +18,11 @@
 #     `4294967295` (`u32::MAX`) fail-closed.
 #
 # Security isolation:
-#   1. `agent` runs with `network_mode: none` (zero internet or LAN access — all direct
-#      egress fails with `ENETUNREACH`). It NEVER mounts `<state_dir>/api/` or any host
-#      Unix sockets; it talks only to `http://127.0.0.1:11434` inside its own namespace.
+#   1. `agent` runs with `network_mode: none` (zero direct internet or LAN access — all
+#      direct egress fails with `ENETUNREACH`; note that the agent can still send data
+#      to the explicitly allowed worker service). It NEVER mounts `<state_dir>/api/` or
+#      any host Unix sockets; it talks only to `http://127.0.0.1:11434` inside its own
+#      namespace.
 #   2. `hogman-bridge` shares `agent`'s `network_mode: none` namespace, mounts ONLY the
 #      per-agent `0700` host directory `/run/hogman-out/agent` strictly read-only (`:ro`;
 #      Linux exempts `S_IFSOCK` from `IS_RDONLY` on `connect(2)`), verifies the leaf
@@ -54,7 +58,7 @@ services:
   hogman-bridge:
     image: hogman-sidecar:v2
     network_mode: "service:agent"
-    user: "${UID}:${GID}"
+    user: "${HOGMAN_UID:?set HOGMAN_UID=$(id -u)}:${HOGMAN_GID:?set HOGMAN_GID=$(id -g)}"
     read_only: true
     cap_drop:
       - ALL
@@ -67,7 +71,7 @@ services:
       - --forward-unix
       - /run/hogman-out/agent/ollama.sock
       - --peer-uid
-      - "${UID}"
+      - "${HOGMAN_UID:?set HOGMAN_UID=$(id -u)}"
     volumes:
       # Strictly read-only (`:ro`) mount of a dedicated per-agent 0700 host directory.
       # NEVER mount `~/.hogman` or `<state_dir>/api/` into a prompt-injectable agent stack!

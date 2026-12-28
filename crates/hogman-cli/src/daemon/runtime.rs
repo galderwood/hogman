@@ -180,6 +180,7 @@ impl DaemonInner {
         Arc::new(Self {
             config: DaemonConfig::new(state_dir),
             store_lock: Arc::new(Mutex::new(())),
+            authority_cache: Arc::new(ValidatedAuthorityCache::new()),
             reconcile_lock: Mutex::new(()),
             hosting_lock: Mutex::new(()),
             reconcile_notify: Arc::new(Notify::new()),

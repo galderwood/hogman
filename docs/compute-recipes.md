@@ -259,11 +259,12 @@ to run an inference worker with `network_mode: none` and a `GMK`-free `hogman-ho
 
 ---
 
-## 7. Zero-Exfiltration Coding Agent (Linux Only)
+## 7. Sealed No-Internet Coding Agent (Linux Only)
 
 Use [`deploy/sidecar/compose.sealed-agent.yml`](../deploy/sidecar/compose.sealed-agent.yml)
 to confine a prompt-injectable coding agent inside `network_mode: none` while giving it access
-ONLY to explicitly bound `--http` Unix sockets:
+ONLY to explicitly bound `--http` Unix sockets (direct internet/LAN egress fails with
+`ENETUNREACH`; the agent can still send data to the explicitly allowed worker service):
 
 ```bash
 # 1. Create a per-agent 0700 host directory and bind a persistent --http Unix dial:
@@ -273,8 +274,9 @@ hogman dial --persist --pen lab ollama \
   --bind /run/hogman-out/agent/ollama.sock \
   --http
 
-# 2. Launch the sealed agent + reverse hogman-bridge (matching host UID/GID):
-UID=$(id -u) GID=$(id -g) \
+# 2. Launch the sealed agent + reverse hogman-bridge (put HOGMAN_UID/HOGMAN_GID in .env
+#    or pass in the environment; avoid UID=..., which is read-only in bash/zsh):
+HOGMAN_UID=$(id -u) HOGMAN_GID=$(id -g) \
   docker compose -f deploy/sidecar/compose.sealed-agent.yml up -d
 ```
 

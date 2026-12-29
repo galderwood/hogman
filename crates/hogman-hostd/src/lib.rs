@@ -186,6 +186,15 @@ pub struct EmbeddedHostdOptions {
     /// `ipc.sock` tunnel manager so `ALPN_STREAM` listeners can be registered before or
     /// after `HostdServer::start_embedded`. When `None`, a fresh empty registry is created.
     pub stream_registry: Option<Arc<StreamHostRegistry>>,
+    /// When `true`, an external daemon-owned inbound router (`PenInboundRouter`) owns
+    /// `endpoint.endpoint().accept()` and `endpoint.set_alpns(...)`. `HostdServer` publishes
+    /// its desired hosting ALPNs via [`HostdServer::subscribe_hosting_alpns`] and runs only
+    /// its control/ACME/revocation loop without racing `accept()` or wiping non-hosting ALPNs
+    /// such as `ALPN_SEND`.
+    ///
+    /// Defaults to `false` so standalone `HostdServer` and existing embedded callers keep
+    /// their self-contained accept loop unchanged.
+    pub external_inbound_router: bool,
 }
 
 impl EmbeddedHostdOptions {
@@ -202,6 +211,7 @@ impl EmbeddedHostdOptions {
             on_external_authority_entries: None,
             host_secret_key: None,
             stream_registry: None,
+            external_inbound_router: false,
         }
     }
 }
@@ -221,6 +231,7 @@ impl fmt::Debug for EmbeddedHostdOptions {
             )
             .field("has_host_secret_key", &self.host_secret_key.is_some())
             .field("has_stream_registry", &self.stream_registry.is_some())
+            .field("external_inbound_router", &self.external_inbound_router)
             .finish()
     }
 }
@@ -379,9 +390,11 @@ impl PerAlpnServerConfigs {
 pub struct HostdServer {
     config: HostdConfig,
     embedded: bool,
+    external_inbound_router: bool,
     host_secret_key_for_acme: Ed25519SecretKey,
     endpoint: Arc<ManagedPenEndpoint>,
     server_configs: PerAlpnServerConfigs,
+    hosting_alpns_tx: watch::Sender<Vec<Vec<u8>>>,
     acl: Arc<AclController>,
     http_proxy: Arc<HttpProxyServer>,
     game_host: Arc<GameHostServer>,
@@ -585,6 +598,7 @@ impl HostdServer {
         let initial_alpns =
             recompute_endpoint_alpns(&endpoint, has_initial_shares, !stream_registry.is_empty())?;
         let server_configs = PerAlpnServerConfigs::build(&endpoint, &initial_alpns);
+        let (hosting_alpns_tx, _) = watch::channel(initial_alpns);
 
         #[cfg(unix)]
         let sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
@@ -592,9 +606,11 @@ impl HostdServer {
         Ok(Arc::new(Self {
             config,
             embedded: false,
+            external_inbound_router: false,
             host_secret_key_for_acme,
             endpoint,
             server_configs,
+            hosting_alpns_tx,
             acl,
             http_proxy,
             game_host,
@@ -780,20 +796,24 @@ impl HostdServer {
         let (shares_tx, _) = watch::channel(initial_share_configs);
 
         // Enable exact deterministic inbound hosting ALPNs on the shared endpoint only after
-        // all validation and share preparation have succeeded cleanly.
-        let initial_alpns = recompute_endpoint_alpns(
-            &opts.endpoint,
-            has_initial_shares,
-            !stream_registry.is_empty(),
-        )?;
+        // all validation and share preparation have succeeded cleanly (or publish them to the
+        // external daemon-owned `PenInboundRouter` without overwriting non-hosting ALPNs).
+        let initial_alpns =
+            compute_endpoint_alpns(has_initial_shares, !stream_registry.is_empty());
+        if !opts.external_inbound_router {
+            opts.endpoint.set_alpns(initial_alpns.clone())?;
+        }
         let server_configs = PerAlpnServerConfigs::build(&opts.endpoint, &initial_alpns);
+        let (hosting_alpns_tx, _) = watch::channel(initial_alpns);
 
         Ok(Arc::new(Self {
             config,
             embedded: true,
+            external_inbound_router: opts.external_inbound_router,
             host_secret_key_for_acme,
             endpoint: opts.endpoint,
             server_configs,
+            hosting_alpns_tx,
             acl,
             http_proxy,
             game_host,
@@ -905,22 +925,85 @@ impl HostdServer {
     /// Recomputes and applies the exact deterministic ALPN union onto this server's
     /// endpoint based on current local shares and live `ALPN_STREAM` listeners.
     ///
+    /// When running under an external daemon-owned inbound router
+    /// (`external_inbound_router = true`), publishes the updated hosting ALPNs via
+    /// [`Self::subscribe_hosting_alpns`] without mutating `endpoint.set_alpns(...)` directly
+    /// so non-hosting ALPNs (such as `ALPN_SEND`) are preserved atomically.
+    ///
     /// Fails closed to an empty ALPN list if this server has been stopped, quarantined,
     /// or failed closed due to an unverified authority state.
     pub fn recompute_alpns(&self) -> Result<Vec<Vec<u8>>> {
+        let alpns = if self.acl.is_stopped()
+            || self.acl.is_self_revoked()
+            || self.acl.is_unverified_fail_closed()
+        {
+            Vec::new()
+        } else {
+            let has_shares = !self.shares_tx.borrow().is_empty();
+            let has_stream_listeners = !self.stream_registry.is_empty();
+            compute_endpoint_alpns(has_shares, has_stream_listeners)
+        };
+        self.hosting_alpns_tx.send_replace(alpns.clone());
+        if !self.external_inbound_router {
+            self.endpoint.set_alpns(alpns.clone())?;
+        }
+        self.server_configs.refresh_fallbacks(&self.endpoint, &alpns);
+        Ok(alpns)
+    }
+
+    /// Returns the hosting ALPNs currently desired by this [`HostdServer`] (`[]` when stopped,
+    /// quarantined, or failed closed).
+    pub fn desired_hosting_alpns(&self) -> Vec<Vec<u8>> {
         if self.acl.is_stopped()
             || self.acl.is_self_revoked()
             || self.acl.is_unverified_fail_closed()
         {
-            self.endpoint.set_alpns(Vec::new())?;
-            self.server_configs.refresh_fallbacks(&self.endpoint, &[]);
-            return Ok(Vec::new());
+            return Vec::new();
         }
-        let has_shares = !self.shares_tx.borrow().is_empty();
-        let has_stream_listeners = !self.stream_registry.is_empty();
-        let alpns = recompute_endpoint_alpns(&self.endpoint, has_shares, has_stream_listeners)?;
-        self.server_configs.refresh_fallbacks(&self.endpoint, &alpns);
-        Ok(alpns)
+        self.hosting_alpns_tx.borrow().clone()
+    }
+
+    /// Subscribes to live changes in this server's desired hosting ALPNs.
+    pub fn subscribe_hosting_alpns(&self) -> watch::Receiver<Vec<Vec<u8>>> {
+        self.hosting_alpns_tx.subscribe()
+    }
+
+    /// Returns `true` iff any registered `ALPN_STREAM` service permits relay fallback.
+    pub fn any_stream_allows_relay(&self) -> bool {
+        self.stream_registry.any_allow_relay()
+    }
+
+    /// Returns `true` iff at least one `ALPN_STREAM` listener is registered.
+    pub fn has_stream_listeners(&self) -> bool {
+        !self.stream_registry.is_empty()
+    }
+
+    /// Returns the pre-built per-ALPN [`iroh::endpoint::ServerConfig`] for a hosting ALPN
+    /// (`ALPN_WEB`, `ALPN_GAME`, `ALPN_STREAM`, `ALPN_REVOCATION_PUSH`), or `None` for any
+    /// non-hosting ALPN.
+    pub fn server_config_for_alpn(&self, alpn: &[u8]) -> Option<Arc<iroh::endpoint::ServerConfig>> {
+        match alpn {
+            ALPN_WEB => Some(Arc::clone(&self.server_configs.web)),
+            ALPN_GAME => Some(Arc::clone(&self.server_configs.game)),
+            ALPN_STREAM => Some(if self.stream_registry.any_allow_relay() {
+                Arc::clone(&self.server_configs.stream_relayed)
+            } else {
+                Arc::clone(&self.server_configs.stream_direct)
+            }),
+            ALPN_REVOCATION_PUSH => Some(Arc::clone(&self.server_configs.revocation_push)),
+            _ => None,
+        }
+    }
+
+    /// Dispatches an accepted hosting QUIC connection routed by an external daemon-owned
+    /// inbound router, enforcing identical pre-dispatch ACL, per-peer limits, window
+    /// promotion/clamping, and `ALPN_REVOCATION_PUSH` handling as [`Self::run`].
+    pub async fn dispatch_routed_connection(
+        self: &Arc<Self>,
+        conn: IrohPeerConnection,
+        cancel: CancellationToken,
+    ) {
+        self.dispatch_connection(conn, cancel).await;
     }
 
     /// Returns the startup CA bundle resolution report.
@@ -1336,7 +1419,10 @@ impl HostdServer {
                         HOSTD_CLOSE_CODE_REVOKED,
                         b"embedded hostd stopped",
                     );
-                    let _ = self.server.endpoint.set_alpns(Vec::new());
+                    self.server.hosting_alpns_tx.send_replace(Vec::new());
+                    if !self.server.external_inbound_router {
+                        let _ = self.server.endpoint.set_alpns(Vec::new());
+                    }
                 }
             }
         }
@@ -1431,138 +1517,173 @@ impl HostdServer {
         );
 
         let mut quarantined = false;
-        loop {
-            let incoming_opt = tokio::select! {
-                biased;
-                _ = self_revoked.cancelled() => {
-                    quarantined = true;
-                    self.http_proxy.cert_resolver().clear();
-                    if self.acl.is_self_revoked() {
-                        warn!(
-                            embedded = self.embedded,
-                            "hogman-hostd quarantined (no longer an active server in Layer-0 state); cleared TLS certificates and stopping hosting"
-                        );
-                    } else {
-                        warn!(
-                            embedded = self.embedded,
-                            "hogman-hostd failed closed due to unverified authority state; cleared in-memory TLS certificates and stopping hosting"
-                        );
-                    }
-                    break;
-                }
-                _ = cancel.cancelled() => break,
-                res = stream_reg_rx.changed() => {
-                    if res.is_ok()
-                        && let Err(err) = self.recompute_alpns()
-                    {
-                        debug!(%err, "failed recomputing endpoint ALPNs after stream registry update");
-                    }
-                    continue;
-                }
-                _ = sighup_watcher.recv() => {
-                    info!("SIGHUP received; reloading hogman-hostd local shares, streams, pen_slug_binding, and admission_voucher");
-                    match self.reload_shares().await {
-                        Ok(count) => {
-                            info!(shares = count, "SIGHUP live share reload succeeded");
-                        }
-                        Err(err) => {
+        if self.external_inbound_router {
+            // Daemon-owned `PenInboundRouter` exclusively owns `endpoint.endpoint().accept()`
+            // and `endpoint.set_alpns(...)`. This control loop handles quarantine, cancellation,
+            // and live stream-registry ALPN updates without racing `accept()`.
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = self_revoked.cancelled() => {
+                        quarantined = true;
+                        self.http_proxy.cert_resolver().clear();
+                        if self.acl.is_self_revoked() {
                             warn!(
-                                %err,
-                                "SIGHUP share reload failed validation; keeping existing verified share table"
+                                embedded = self.embedded,
+                                "hogman-hostd quarantined (no longer an active server in Layer-0 state); cleared TLS certificates and stopping hosting"
                             );
-                        }
-                    }
-                    match self.reload_streams_from_file().await {
-                        Ok(Some(outcome)) => {
-                            info!(
-                                added = outcome.added,
-                                updated = outcome.updated,
-                                removed = outcome.removed,
-                                unchanged = outcome.unchanged,
-                                total_persistent = outcome.total_persistent,
-                                "SIGHUP live streams reload succeeded"
-                            );
-                        }
-                        Ok(None) => {}
-                        Err(err) => {
+                        } else {
                             warn!(
-                                %err,
-                                "SIGHUP streams reload failed validation; keeping existing verified stream listeners"
+                                embedded = self.embedded,
+                                "hogman-hostd failed closed due to unverified authority state; cleared in-memory TLS certificates and stopping hosting"
                             );
                         }
+                        break;
                     }
-                    match self.reload_pen_admission().await {
-                        Ok(state) => {
-                            if let Some(ref binding) = state.pen_slug_binding {
-                                info!(
-                                    owner_epoch = binding.owner_epoch,
-                                    pen_slug = %binding.pen_slug,
-                                    has_admission_voucher = state.admission_voucher.is_some(),
-                                    "SIGHUP live pen_slug_binding and admission_voucher reload succeeded"
-                                );
-                            } else {
-                                info!(
-                                    has_admission_voucher = state.admission_voucher.is_some(),
-                                    "SIGHUP pen admission reload completed with no active pen_slug_binding"
+                    _ = cancel.cancelled() => break,
+                    res = stream_reg_rx.changed() => {
+                        if res.is_ok()
+                            && let Err(err) = self.recompute_alpns()
+                        {
+                            debug!(%err, "failed recomputing hosting ALPNs after stream registry update");
+                        }
+                    }
+                }
+            }
+        } else {
+            loop {
+                let incoming_opt = tokio::select! {
+                    biased;
+                    _ = self_revoked.cancelled() => {
+                        quarantined = true;
+                        self.http_proxy.cert_resolver().clear();
+                        if self.acl.is_self_revoked() {
+                            warn!(
+                                embedded = self.embedded,
+                                "hogman-hostd quarantined (no longer an active server in Layer-0 state); cleared TLS certificates and stopping hosting"
+                            );
+                        } else {
+                            warn!(
+                                embedded = self.embedded,
+                                "hogman-hostd failed closed due to unverified authority state; cleared in-memory TLS certificates and stopping hosting"
+                            );
+                        }
+                        break;
+                    }
+                    _ = cancel.cancelled() => break,
+                    res = stream_reg_rx.changed() => {
+                        if res.is_ok()
+                            && let Err(err) = self.recompute_alpns()
+                        {
+                            debug!(%err, "failed recomputing endpoint ALPNs after stream registry update");
+                        }
+                        continue;
+                    }
+                    _ = sighup_watcher.recv() => {
+                        info!("SIGHUP received; reloading hogman-hostd local shares, streams, pen_slug_binding, and admission_voucher");
+                        match self.reload_shares().await {
+                            Ok(count) => {
+                                info!(shares = count, "SIGHUP live share reload succeeded");
+                            }
+                            Err(err) => {
+                                warn!(
+                                    %err,
+                                    "SIGHUP share reload failed validation; keeping existing verified share table"
                                 );
                             }
                         }
-                        Err(err) => {
-                            warn!(
-                                %err,
-                                "SIGHUP pen_slug_binding/admission_voucher reload failed validation; keeping existing verified admission state"
-                            );
+                        match self.reload_streams_from_file().await {
+                            Ok(Some(outcome)) => {
+                                info!(
+                                    added = outcome.added,
+                                    updated = outcome.updated,
+                                    removed = outcome.removed,
+                                    unchanged = outcome.unchanged,
+                                    total_persistent = outcome.total_persistent,
+                                    "SIGHUP live streams reload succeeded"
+                                );
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                warn!(
+                                    %err,
+                                    "SIGHUP streams reload failed validation; keeping existing verified stream listeners"
+                                );
+                            }
                         }
+                        match self.reload_pen_admission().await {
+                            Ok(state) => {
+                                if let Some(ref binding) = state.pen_slug_binding {
+                                    info!(
+                                        owner_epoch = binding.owner_epoch,
+                                        pen_slug = %binding.pen_slug,
+                                        has_admission_voucher = state.admission_voucher.is_some(),
+                                        "SIGHUP live pen_slug_binding and admission_voucher reload succeeded"
+                                    );
+                                } else {
+                                    info!(
+                                        has_admission_voucher = state.admission_voucher.is_some(),
+                                        "SIGHUP pen admission reload completed with no active pen_slug_binding"
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                warn!(
+                                    %err,
+                                    "SIGHUP pen_slug_binding/admission_voucher reload failed validation; keeping existing verified admission state"
+                                );
+                            }
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                inc = self.endpoint.endpoint().accept() => inc,
-            };
-
-            let Some(incoming) = incoming_opt else {
-                break;
-            };
-
-            let Ok(conn_permit) = Arc::clone(&self.inbound_conn_sem).try_acquire_owned() else {
-                warn!(
-                    limit = self.max_inbound_connections,
-                    "global inbound QUIC connection limit reached; refusing incoming connection"
-                );
-                incoming.refuse();
-                continue;
-            };
-
-            let server = Arc::clone(self);
-            let conn_cancel = worker_cancel.child_token();
-            inbound_rt.spawn(async move {
-                let _conn_permit = conn_permit;
-                if conn_cancel.is_cancelled() || server.acl.is_stopped() {
-                    incoming.refuse();
-                    return;
-                }
-                let accepting = match server.accept_incoming_with_per_alpn_config(incoming) {
-                    Ok(Some(acc)) => acc,
-                    Ok(None) => return,
-                    Err(err) => {
-                        debug!(%err, "incoming QUIC accept setup failed");
-                        return;
-                    }
+                    inc = self.endpoint.endpoint().accept() => inc,
                 };
-                let conn = tokio::select! {
-                    biased;
-                    _ = conn_cancel.cancelled() => {
+
+                let Some(incoming) = incoming_opt else {
+                    break;
+                };
+
+                let Ok(conn_permit) = Arc::clone(&self.inbound_conn_sem).try_acquire_owned() else {
+                    warn!(
+                        limit = self.max_inbound_connections,
+                        "global inbound QUIC connection limit reached; refusing incoming connection"
+                    );
+                    incoming.refuse();
+                    continue;
+                };
+
+                let server = Arc::clone(self);
+                let conn_cancel = worker_cancel.child_token();
+                inbound_rt.spawn(async move {
+                    let _conn_permit = conn_permit;
+                    if conn_cancel.is_cancelled() || server.acl.is_stopped() {
+                        incoming.refuse();
                         return;
                     }
-                    res = accepting => match res {
-                        Ok(c) => IrohPeerConnection::new(c),
+                    let accepting = match server.accept_incoming_with_per_alpn_config(incoming) {
+                        Ok(Some(acc)) => acc,
+                        Ok(None) => return,
                         Err(err) => {
-                            debug!(%err, "incoming QUIC handshake failed");
+                            debug!(%err, "incoming QUIC accept setup failed");
                             return;
                         }
-                    },
-                };
-                server.dispatch_connection(conn, conn_cancel).await;
-            });
+                    };
+                    let conn = tokio::select! {
+                        biased;
+                        _ = conn_cancel.cancelled() => {
+                            return;
+                        }
+                        res = accepting => match res {
+                            Ok(c) => IrohPeerConnection::new(c),
+                            Err(err) => {
+                                debug!(%err, "incoming QUIC handshake failed");
+                                return;
+                            }
+                        },
+                    };
+                    server.dispatch_connection(conn, conn_cancel).await;
+                });
+            }
         }
 
         let was_true_self_revoked = self.acl.is_self_revoked();
@@ -1625,7 +1746,10 @@ impl HostdServer {
             self.clear_share_routes();
             self.acl
                 .cancel_all_sessions_and_connections(HOSTD_CLOSE_CODE_REVOKED, close_reason);
-            let _ = self.endpoint.set_alpns(Vec::new());
+            self.hosting_alpns_tx.send_replace(Vec::new());
+            if !self.external_inbound_router {
+                let _ = self.endpoint.set_alpns(Vec::new());
+            }
             embedded_teardown_guard.armed = false;
         } else {
             self.endpoint.shutdown().await;
@@ -1726,8 +1850,17 @@ impl HostdServer {
         }
         let alpn = conn.alpn().to_vec();
         // Defense in depth: drop any connection whose negotiated ALPN is no longer in the
-        // endpoint's active ALPN list (covers handshakes racing `set_alpns([])`).
-        if !self.endpoint.alpns().iter().any(|allowed| allowed == &alpn) {
+        // endpoint's active ALPN list (or desired hosting ALPNs when running under an external
+        // inbound router, covering handshakes racing host teardown while `ALPN_SEND` stays on).
+        let alpn_allowed = if self.external_inbound_router {
+            self.desired_hosting_alpns()
+                .iter()
+                .any(|allowed| allowed == &alpn)
+                && self.endpoint.alpns().iter().any(|allowed| allowed == &alpn)
+        } else {
+            self.endpoint.alpns().iter().any(|allowed| allowed == &alpn)
+        };
+        if !alpn_allowed {
             debug!(
                 alpn = %String::from_utf8_lossy(&alpn),
                 "rejecting inbound connection whose negotiated ALPN is disabled on endpoint"

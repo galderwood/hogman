@@ -32,6 +32,9 @@ pub const ALPN_GAME: &[u8] = b"hogman-game/2";
 /// ALPN for generic direct-first raw bidirectional stream tunnels (`hogman listen` / `hogman dial`).
 pub const ALPN_STREAM: &[u8] = b"hogman-stream/1";
 
+/// ALPN for direct-only peer-to-peer file and folder transfers (`hogman send` / `hogman receive`).
+pub const ALPN_SEND: &[u8] = b"hogman-send/1";
+
 /// Domain separator for unsigned Layer-0 authority log entry hashes.
 pub const ENTRY_HASH_DOMAIN: &[u8] = b"hogman-v2-entry-hash";
 

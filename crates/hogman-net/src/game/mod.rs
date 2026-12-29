@@ -16,7 +16,7 @@
 //!   `1 <= total <= 16`, `chunk_cap = min(mds.saturating_sub(6), 1140)`, and an O(1)
 //!   bounded 64-slot / 256 KiB ring reassembler with 250 ms expiry.
 
-mod direct;
+pub(crate) mod direct;
 mod direct_monitor;
 mod framing;
 

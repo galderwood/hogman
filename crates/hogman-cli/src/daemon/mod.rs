@@ -16,6 +16,7 @@ mod developer_api_config;
 mod dials;
 mod events;
 mod hosting;
+mod inbound_router;
 mod ipc;
 mod lock_log;
 mod pending;
@@ -99,6 +100,11 @@ pub use ipc::{
     default_ipc_socket_path,
 };
 pub use hosting::DEFAULT_SHARES_WATCH_INTERVAL;
+pub use inbound_router::{
+    DEFAULT_PEN_MAX_INBOUND_CONNECTIONS, DecliningSendHandler, EphemeralReceiveGuard,
+    InboundSendContext, MAX_CONCURRENT_SEND_CONNS_PER_PEER, PenInboundRouter,
+    SendConnectionHandler, is_send_peer_authorized_in_state,
+};
 pub use lock_log::{
     DAEMON_LOCK_FILE_NAME, DAEMON_LOG_FILE_NAME, DEFAULT_DAEMON_LOG_MAX_BYTES, DaemonLockGuard,
     RotatingDaemonLog, is_daemon_lock_held, is_daemon_running,

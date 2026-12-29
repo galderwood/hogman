@@ -52,6 +52,9 @@ use super::events::{DaemonEventBus, PenEventSnapshot};
 use super::hosting::{
     EmbeddedHostHandle, SelfDialSlot, clear_pen_acme_certs_on_disk, stop_embedded_host,
 };
+use super::inbound_router::{
+    EphemeralReceiveGuard, PenInboundRouter, SendConnectionHandler,
+};
 #[cfg(unix)]
 use super::ipc::{BoundIpcSocket, UnixDaemonIpcServer};
 use super::lock_log::DaemonLockGuard;
@@ -76,6 +79,7 @@ pub(super) struct RunningPen {
     pub(super) head_seq: Arc<AtomicU64>,
     pub(super) allowed_relays: Vec<Url>,
     pub(super) self_dial_slot: SelfDialSlot,
+    pub(super) inbound_router: Arc<PenInboundRouter>,
     pub(super) stream_registry: Arc<StreamHostRegistry>,
     pub(super) dial_supervisor: Arc<DialSupervisor>,
     pub(super) api_dial_pool: Arc<ApiDialPool>,
@@ -105,6 +109,7 @@ impl Drop for RunningPen {
             sync_task.abort();
         }
         self.self_dial_slot.store(Arc::new(None));
+        self.inbound_router.shutdown_sync();
         self.stream_registry.cancel_all();
         drop(self.embedded_host.take());
         drop(self.proxy.take());
@@ -910,6 +915,58 @@ impl DaemonRuntime {
             .is_some_and(|p| p.embedded_host.as_ref().is_some_and(|h| h.is_running()))
     }
 
+    /// Sets persistent `ALPN_SEND` opt-in for `group_id` on its [`PenInboundRouter`].
+    pub async fn set_pen_send_enabled(&self, group_id: &GroupId, enabled: bool) -> anyhow::Result<()> {
+        let router = {
+            let pens = self.inner.active_pens.lock().await;
+            pens.get(group_id)
+                .map(|p| Arc::clone(&p.inbound_router))
+                .ok_or_else(|| anyhow::anyhow!("pen {} is not active", group_id.to_hex()))?
+        };
+        router.set_send_persistent_enabled(enabled)?;
+        Ok(())
+    }
+
+    /// Acquires an ephemeral foreground `ALPN_SEND` receive guard for `group_id`.
+    pub async fn acquire_pen_ephemeral_receive(
+        &self,
+        group_id: &GroupId,
+    ) -> anyhow::Result<EphemeralReceiveGuard> {
+        let router = {
+            let pens = self.inner.active_pens.lock().await;
+            pens.get(group_id)
+                .map(|p| Arc::clone(&p.inbound_router))
+                .ok_or_else(|| anyhow::anyhow!("pen {} is not active", group_id.to_hex()))?
+        };
+        Ok(router.acquire_ephemeral_receive())
+    }
+
+    /// Replaces the pluggable [`SendConnectionHandler`] on `group_id`'s [`PenInboundRouter`].
+    pub async fn set_pen_send_handler(
+        &self,
+        group_id: &GroupId,
+        handler: Arc<dyn SendConnectionHandler>,
+    ) -> anyhow::Result<()> {
+        let router = {
+            let pens = self.inner.active_pens.lock().await;
+            pens.get(group_id)
+                .map(|p| Arc::clone(&p.inbound_router))
+                .ok_or_else(|| anyhow::anyhow!("pen {} is not active", group_id.to_hex()))?
+        };
+        router.set_send_handler(handler);
+        Ok(())
+    }
+
+    /// Returns the number of currently active inbound `ALPN_SEND` connections for `group_id`.
+    pub async fn pen_active_send_connection_count(&self, group_id: &GroupId) -> Option<usize> {
+        self.inner
+            .active_pens
+            .lock()
+            .await
+            .get(group_id)
+            .map(|p| p.inbound_router.active_send_connection_count())
+    }
+
     /// Returns the daemon's live SSRF [`DialGuard`] (forbidden self-ports and Unix prefixes).
     pub fn dial_guard(&self) -> &DialGuard {
         &self.inner.dial_guard
@@ -1472,8 +1529,14 @@ impl DaemonInner {
             running.self_dial_slot.store(Arc::new(None));
             running.stream_registry.cancel_all();
             if let Some(embedded_host) = running.embedded_host.take() {
-                stop_embedded_host(embedded_host, &running.self_dial_slot, &running.endpoint).await;
+                stop_embedded_host(
+                    embedded_host,
+                    &running.self_dial_slot,
+                    &running.inbound_router,
+                )
+                .await;
             }
+            running.inbound_router.shutdown().await;
             if let Some(proxy) = running.proxy.take() {
                 proxy.shutdown().await;
             }

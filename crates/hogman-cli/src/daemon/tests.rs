@@ -150,6 +150,7 @@ fn route_table_matches_shares_and_exposes_gossip() {
         active_members: active_hosts.clone(),
         active_hosts,
         recent_gossip_cbor: gossip.clone(),
+        owner_epoch: 1,
     };
 
     let mut direct_addrs = HashMap::new();
@@ -222,6 +223,7 @@ fn route_table_matches_shares_and_exposes_gossip() {
             active_members: HashSet::from([root_host, second_host]),
             active_hosts: HashSet::from([second_host]),
             recent_gossip_cbor: gossip.clone(),
+            owner_epoch: 1,
         };
         guard.update(resolved_shares, vec![relay_url], demoted_auth);
         assert!(

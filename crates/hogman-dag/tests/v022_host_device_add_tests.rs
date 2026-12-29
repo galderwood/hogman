@@ -1277,6 +1277,7 @@ fn device_name_validation_hostname_sanitizer_and_render_defense() {
         owner_ek: None,
         retired_handles: BTreeMap::new(),
         handles_exhausted_at_unix: None,
+        members_can_host: true,
     };
     legacy_snap.validate_display_fields().unwrap();
 

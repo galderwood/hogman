@@ -43,6 +43,13 @@ pub const MAX_SECRET_DROP_BYTES: usize = 44 * 1024;
 /// Maximum raw byte length for `MailBody::AgentResult`.
 pub const MAX_AGENT_RESULT_BYTES: usize = 44 * 1024;
 
+/// Maximum opaque CBOR byte length for `MailBody::SendOffer` (tag `6`, v0.2.16 async send).
+/// Matches `hogman-net`'s 16 KiB `TransferOffer` wire cap and fits cleanly inside `POBOX_PAD_BUCKETS`.
+pub const MAX_SEND_OFFER_BYTES: usize = 16 * 1024;
+
+/// Maximum opaque CBOR byte length for `MailBody::SendDecision` (tag `7`, v0.2.16 async send).
+pub const MAX_SEND_DECISION_BYTES: usize = 4 * 1024;
+
 /// Maximum canonical CBOR byte length for a single `DirectEnvelope` / `OwnerEnvelope` / `ShoutEnvelope` / `SignedMailPayload`.
 pub const MAX_POBOX_ENVELOPE_BYTES: usize = 56 * 1024;
 
@@ -1045,8 +1052,8 @@ impl CanonicalCbor for MailScope {
     }
 }
 
-/// Content variant inside `SignedMailPayload`. Zeroizes text, secret, agent, and wake buffers
-/// on drop.
+/// Content variant inside `SignedMailPayload`. Zeroizes text, secret, agent, wake, and async
+/// send buffers on drop.
 ///
 /// `Debug` is manually redacted to emit only the variant name and byte length (or `pk_device`
 /// for `DeviceAddRequest`).
@@ -1057,6 +1064,8 @@ pub enum MailBody {
     AgentResult(Vec<u8>),
     DeviceAddRequest(Box<DeviceAddBody>),
     WakeConfig(Vec<u8>),
+    SendOffer(Vec<u8>),
+    SendDecision(Vec<u8>),
 }
 
 impl std::fmt::Debug for MailBody {
@@ -1070,6 +1079,8 @@ impl std::fmt::Debug for MailBody {
                 .field("pk_device", &body.knock_payload.pk_device)
                 .finish_non_exhaustive(),
             Self::WakeConfig(b) => write!(f, "WakeConfig(len={})", b.len()),
+            Self::SendOffer(b) => write!(f, "SendOffer(len={})", b.len()),
+            Self::SendDecision(b) => write!(f, "SendDecision(len={})", b.len()),
         }
     }
 }
@@ -1078,7 +1089,11 @@ impl Zeroize for MailBody {
     fn zeroize(&mut self) {
         match self {
             Self::TextMessage(s) => s.zeroize(),
-            Self::SecretDrop(b) | Self::AgentResult(b) | Self::WakeConfig(b) => b.zeroize(),
+            Self::SecretDrop(b)
+            | Self::AgentResult(b)
+            | Self::WakeConfig(b)
+            | Self::SendOffer(b)
+            | Self::SendDecision(b) => b.zeroize(),
             Self::DeviceAddRequest(_) => {}
         }
     }
@@ -1132,6 +1147,24 @@ impl MailBody {
                 }
                 Ok(())
             }
+            Self::SendOffer(b) => {
+                if b.is_empty() || b.len() > MAX_SEND_OFFER_BYTES {
+                    return Err(DagError::Crypto(format!(
+                        "SendOffer length {} must be in 1..={MAX_SEND_OFFER_BYTES}",
+                        b.len()
+                    )));
+                }
+                Ok(())
+            }
+            Self::SendDecision(b) => {
+                if b.is_empty() || b.len() > MAX_SEND_DECISION_BYTES {
+                    return Err(DagError::Crypto(format!(
+                        "SendDecision length {} must be in 1..={MAX_SEND_DECISION_BYTES}",
+                        b.len()
+                    )));
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -1159,6 +1192,14 @@ impl CanonicalCbor for MailBody {
                 map.insert(0, cbor_u16(5))
                     .insert(1, cbor_bytes(b.as_slice()));
             }
+            Self::SendOffer(b) => {
+                map.insert(0, cbor_u16(6))
+                    .insert(1, cbor_bytes(b.as_slice()));
+            }
+            Self::SendDecision(b) => {
+                map.insert(0, cbor_u16(7))
+                    .insert(1, cbor_bytes(b.as_slice()));
+            }
         }
         Ok(map.build())
     }
@@ -1174,6 +1215,8 @@ impl CanonicalCbor for MailBody {
                 r.take_required(1)?,
             )?)),
             5 => Self::WakeConfig(expect_bytes(r.take_required(1)?)?.to_vec()),
+            6 => Self::SendOffer(expect_bytes(r.take_required(1)?)?.to_vec()),
+            7 => Self::SendDecision(expect_bytes(r.take_required(1)?)?.to_vec()),
             other => {
                 return Err(DagError::CanonicalCbor(format!(
                     "invalid PO Box MailBody tag {other}"
@@ -1300,6 +1343,18 @@ impl SignedMailPayload {
                     recipient_device_pubkey,
                 },
                 MailBody::WakeConfig(_),
+            )
+            | (
+                MailScope::Direct {
+                    recipient_device_pubkey,
+                },
+                MailBody::SendOffer(_),
+            )
+            | (
+                MailScope::Direct {
+                    recipient_device_pubkey,
+                },
+                MailBody::SendDecision(_),
             ) => {
                 recipient_device_pubkey.validate()?;
             }
@@ -1313,6 +1368,12 @@ impl SignedMailPayload {
             (MailScope::Owner { .. }, MailBody::WakeConfig(_)) => {
                 return Err(DagError::Unauthorized(
                     "WakeConfig is forbidden on the owner lane (Direct only)".to_owned(),
+                ));
+            }
+            (MailScope::Owner { .. }, MailBody::SendOffer(_) | MailBody::SendDecision(_)) => {
+                return Err(DagError::Unauthorized(
+                    "SendOffer/SendDecision is forbidden on the owner lane (Direct only)"
+                        .to_owned(),
                 ));
             }
             (MailScope::Shout { gmk_epoch, .. }, MailBody::TextMessage(_)) => {
@@ -1335,6 +1396,11 @@ impl SignedMailPayload {
             (MailScope::Shout { .. }, MailBody::WakeConfig(_)) => {
                 return Err(DagError::Unauthorized(
                     "WakeConfig is forbidden in #pen shouts (Direct only)".to_owned(),
+                ));
+            }
+            (MailScope::Shout { .. }, MailBody::SendOffer(_) | MailBody::SendDecision(_)) => {
+                return Err(DagError::Unauthorized(
+                    "SendOffer/SendDecision is forbidden in #pen shouts (Direct only)".to_owned(),
                 ));
             }
             (scope, body) => {
@@ -1686,6 +1752,18 @@ mod tests {
         assert_eq!(format!("{wake_body:?}"), "WakeConfig(len=22)");
         wake_body.zeroize();
         assert!(matches!(&wake_body, MailBody::WakeConfig(b) if b.is_empty()));
+
+        let mut offer_body = MailBody::SendOffer(b"send-offer-secret-cbor".to_vec());
+        assert_eq!(format!("{offer_body:?}"), "SendOffer(len=22)");
+        assert!(!format!("{offer_body:?}").contains("send-offer-secret-cbor"));
+        offer_body.zeroize();
+        assert!(matches!(&offer_body, MailBody::SendOffer(b) if b.is_empty()));
+
+        let mut decision_body = MailBody::SendDecision(b"send-decision-cbor".to_vec());
+        assert_eq!(format!("{decision_body:?}"), "SendDecision(len=18)");
+        assert!(!format!("{decision_body:?}").contains("send-decision-cbor"));
+        decision_body.zeroize();
+        assert!(matches!(&decision_body, MailBody::SendDecision(b) if b.is_empty()));
 
         let sk = Ed25519SecretKey::generate().unwrap();
         let payload = SignedMailPayload {

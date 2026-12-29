@@ -683,7 +683,8 @@ fn host_share_kind_stream_canonical_cbor_bijection_and_fail_closed_validation() 
         }
     }
 
-    // 5. `game_proto` and `default_port` are rejected fail-closed on `HostShareKind::Stream`.
+    // 5. `game_proto` is still rejected fail-closed on `HostShareKind::Stream`, while
+    //    `default_port` is accepted for unprivileged ports (>= 1024) and rejected for < 1024.
     let stream_with_proto = HostShareEntry {
         slug: "tickets".to_owned(),
         kind: HostShareKind::Stream,
@@ -706,25 +707,139 @@ fn host_share_kind_stream_canonical_cbor_bijection_and_fail_closed_validation() 
         .is_err()
     );
 
-    let stream_with_port = HostShareEntry {
+    let stream_with_privileged_port = HostShareEntry {
         slug: "tickets".to_owned(),
         kind: HostShareKind::Stream,
         display_name: None,
         game_proto: None,
-        default_port: Some(8080),
+        default_port: Some(80),
         stream_http_identity: false,
         stream_allow_relay: false,
     };
-    assert!(stream_with_port.validate().is_err());
-    let mut raw_stream_port = CborMapBuilder::new();
-    raw_stream_port
+    assert!(stream_with_privileged_port.validate().is_err());
+    let mut raw_stream_priv_port = CborMapBuilder::new();
+    raw_stream_priv_port
         .insert(0, cbor_text("tickets"))
         .insert(2, cbor_u64(4))
-        .insert(5, cbor_u16(8080));
+        .insert(5, cbor_u16(80));
     assert!(
         HostShareEntry::from_canonical_cbor(
-            &encode_canonical_value_int_keys(&raw_stream_port.build()).unwrap()
+            &encode_canonical_value_int_keys(&raw_stream_priv_port.build()).unwrap()
         )
         .is_err()
     );
+}
+
+#[test]
+fn host_share_kind_stream_optional_default_port_reader_compat() {
+    let gmk = Gmk::generate().unwrap();
+    let group_id = GroupId::generate().unwrap();
+    let host_sk = Ed25519SecretKey::generate().unwrap();
+    let host_pk = host_sk.public_key();
+
+    // 1. Stream with default_port: None matches exact v0.2.14 CBOR bytes (no key 5).
+    let stream_no_port = HostShareEntry {
+        slug: "minecraft".to_owned(),
+        kind: HostShareKind::Stream,
+        display_name: None,
+        game_proto: None,
+        default_port: None,
+        stream_http_identity: false,
+        stream_allow_relay: false,
+    };
+    let encoded_no_port = stream_no_port.to_canonical_cbor().unwrap();
+    let mut v0214_map = CborMapBuilder::new();
+    v0214_map
+        .insert(0, cbor_text("minecraft"))
+        .insert(2, cbor_u64(4));
+    let expected_v0214_bytes = encode_canonical_value_int_keys(&v0214_map.build()).unwrap();
+    assert_eq!(
+        encoded_no_port, expected_v0214_bytes,
+        "HostShareKind::Stream with default_port: None must stay byte-identical to v0.2.14"
+    );
+    assert_eq!(
+        HostShareEntry::from_canonical_cbor(&expected_v0214_bytes).unwrap(),
+        stream_no_port
+    );
+
+    // 2. Stream with default_port: Some(25565) (and boundary ports 1024, 65535) validates,
+    //    canonical-round-trips, and survives SignedHostShares encrypt/decrypt.
+    for port in [HOST_SHARES_MIN_GAME_PORT, 25565, u16::MAX] {
+        let entry = HostShareEntry {
+            slug: "minecraft".to_owned(),
+            kind: HostShareKind::Stream,
+            display_name: Some("Survival".to_owned()),
+            game_proto: None,
+            default_port: Some(port),
+            stream_http_identity: true,
+            stream_allow_relay: true,
+        };
+        entry.validate().unwrap();
+        let bytes = entry.to_canonical_cbor().unwrap();
+        let decoded = HostShareEntry::from_canonical_cbor(&bytes).unwrap();
+        assert_eq!(decoded, entry);
+        assert_eq!(decoded.to_canonical_cbor().unwrap(), bytes);
+
+        let val = decode_canonical_value_int_keys(&bytes).unwrap();
+        let map = val.as_map().expect("CBOR map");
+        let port_val = map
+            .iter()
+            .find(|(k, _)| k.as_integer().and_then(|i| u64::try_from(i).ok()) == Some(5))
+            .map(|(_, v)| v.clone());
+        assert_eq!(port_val, Some(cbor_u16(port)));
+
+        let payload = HostSharesPayload {
+            group_id,
+            host_pubkey: host_pk,
+            gmk_epoch: 1,
+            shares_seq: 1,
+            shares: vec![entry],
+        };
+        let signed = encrypt_and_sign_host_shares(&gmk, &host_sk, &payload).unwrap();
+        let decrypted =
+            verify_and_decrypt_host_shares(&gmk, &group_id, &host_pk, &signed).unwrap();
+        assert_eq!(decrypted, payload);
+    }
+
+    // 3. Stream with default_port < 1024 fails validation and CBOR decode.
+    for bad_port in [0u16, 22, 80, 443, 1023] {
+        let entry = HostShareEntry {
+            slug: "minecraft".to_owned(),
+            kind: HostShareKind::Stream,
+            display_name: None,
+            game_proto: None,
+            default_port: Some(bad_port),
+            stream_http_identity: false,
+            stream_allow_relay: false,
+        };
+        assert!(
+            entry.validate().is_err(),
+            "Stream default_port {bad_port} must fail validation"
+        );
+        assert!(entry.to_canonical_cbor().is_err());
+
+        let mut raw_map = CborMapBuilder::new();
+        raw_map
+            .insert(0, cbor_text("minecraft"))
+            .insert(2, cbor_u64(4))
+            .insert(5, cbor_u16(bad_port));
+        let raw_cbor = encode_canonical_value_int_keys(&raw_map.build()).unwrap();
+        assert!(
+            HostShareEntry::from_canonical_cbor(&raw_cbor).is_err(),
+            "Stream CBOR decode must reject default_port {bad_port}"
+        );
+    }
+
+    // 4. Stream with game_proto: Some(...) still fails validation even with valid default_port.
+    let stream_proto_and_port = HostShareEntry {
+        slug: "minecraft".to_owned(),
+        kind: HostShareKind::Stream,
+        display_name: None,
+        game_proto: Some(GameProtocol::Tcp),
+        default_port: Some(25565),
+        stream_http_identity: false,
+        stream_allow_relay: false,
+    };
+    assert!(stream_proto_and_port.validate().is_err());
+    assert!(stream_proto_and_port.to_canonical_cbor().is_err());
 }

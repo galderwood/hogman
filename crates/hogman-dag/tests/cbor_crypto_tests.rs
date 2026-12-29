@@ -515,6 +515,7 @@ fn directory_encryption_device_pop_and_revocation_ack() {
         owner_ek: None,
         retired_handles: BTreeMap::new(),
         handles_exhausted_at_unix: None,
+        members_can_host: true,
     };
 
     let enc = encrypt_directory(&gmk, &group_id, 1, 2, 7, &author_pk, &snapshot).unwrap();
@@ -603,6 +604,7 @@ fn signed_directory_snapshot_roundtrip_and_rejections() {
         owner_ek: None,
         retired_handles: BTreeMap::new(),
         handles_exhausted_at_unix: None,
+        members_can_host: true,
     };
 
     // dir_seq == 0 rejected at sign time

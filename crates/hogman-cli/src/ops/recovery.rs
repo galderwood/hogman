@@ -393,6 +393,7 @@ fn build_clean_recovery_directory(
             owner_ek: Some(owner_ek_new),
             retired_handles: prev.retired_handles.clone(),
             handles_exhausted_at_unix: prev.handles_exhausted_at_unix,
+            members_can_host: prev.members_can_host,
         };
         let stripped_pks: Vec<Ed25519PublicKey> = prev
             .members
@@ -433,6 +434,7 @@ fn build_clean_recovery_directory(
             owner_ek: Some(owner_ek_new),
             retired_handles: BTreeMap::new(),
             handles_exhausted_at_unix: None,
+            members_can_host: prev_dir.is_none_or(|d| d.members_can_host),
         }
     };
 
@@ -549,6 +551,7 @@ pub async fn plan_recover_rotate_owner(
             owner_ek: None,
             retired_handles: prev.retired_handles.clone(),
             handles_exhausted_at_unix: prev.handles_exhausted_at_unix,
+            members_can_host: prev.members_can_host,
         };
         let stripped_pks: Vec<Ed25519PublicKey> = prev
             .members

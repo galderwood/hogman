@@ -16,8 +16,8 @@ use super::{
 };
 use crate::acme_proof::PenSlugBinding;
 use crate::cbor::{
-    CanonicalCbor, CborMapBuilder, CborMapReader, cbor_bytes, cbor_i64, cbor_text, expect_bytes,
-    expect_fixed_bytes, expect_i64, expect_text,
+    CanonicalCbor, CborMapBuilder, CborMapReader, cbor_bytes, cbor_i64, cbor_text, expect_bool,
+    expect_bytes, expect_fixed_bytes, expect_i64, expect_text,
 };
 use crate::names::{
     MAX_DNS_LABEL_LEN, MAX_FQDN_LEN, is_rfc1123_lower_label, normalize_member_handle,
@@ -589,13 +589,21 @@ impl CanonicalCbor for ShareDefinition {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
 /// Complete Layer-1 pen directory snapshot encrypted under `GMK`.
 ///
 /// Contains ALL human-readable names (pen name, member handles, device display
 /// names, and share definitions) plus optional owner-signed `pen_slug_binding`
 /// (`R3-ops-2`) and `allowed_relay_urls` (`L4`) so `hogman-registry` remains
 /// provably payload-blind.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectorySnapshot {
     pub pen_name: String,
     pub pen_slug: String,
@@ -624,6 +632,28 @@ pub struct DirectorySnapshot {
     /// While `Some(_)`, new-handle creation fails closed until explicitly resolved by the owner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub handles_exhausted_at_unix: Option<i64>,
+    /// Pen-level default hosting policy for non-owner desktop devices (CBOR key `10`).
+    /// Defaults to `true` and MUST be omitted on the wire when `true`; explicit `10: true` is
+    /// rejected fail-closed by canonical CBOR decoding. Encoded as `10: false` only when disabled.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub members_can_host: bool,
+}
+
+impl Default for DirectorySnapshot {
+    fn default() -> Self {
+        Self {
+            pen_name: String::new(),
+            pen_slug: String::new(),
+            members: BTreeMap::new(),
+            shares: BTreeMap::new(),
+            pen_slug_binding: None,
+            allowed_relay_urls: Vec::new(),
+            owner_ek: None,
+            retired_handles: BTreeMap::new(),
+            handles_exhausted_at_unix: None,
+            members_can_host: true,
+        }
+    }
 }
 
 impl DirectorySnapshot {
@@ -956,7 +986,8 @@ impl CanonicalCbor for DirectorySnapshot {
             .insert_opt(6, relays_val)
             .insert_opt(7, owner_ek_val)
             .insert_opt(8, retired_val)
-            .insert_opt(9, exhausted_val);
+            .insert_opt(9, exhausted_val)
+            .insert_opt(10, (!self.members_can_host).then_some(Value::Bool(false)));
         Ok(map.build())
     }
 
@@ -1069,6 +1100,19 @@ impl CanonicalCbor for DirectorySnapshot {
             None => None,
         };
 
+        let members_can_host = match r.take_optional(10) {
+            Some(v) => {
+                if expect_bool(v)? {
+                    return Err(DagError::CanonicalCbor(
+                        "DirectorySnapshot key 10 (members_can_host) must be omitted when true"
+                            .to_owned(),
+                    ));
+                }
+                false
+            }
+            None => true,
+        };
+
         r.finish()?;
         let snapshot = Self {
             pen_name,
@@ -1080,6 +1124,7 @@ impl CanonicalCbor for DirectorySnapshot {
             owner_ek,
             retired_handles,
             handles_exhausted_at_unix,
+            members_can_host,
         };
         snapshot.validate_identity_invariants()?;
         Ok(snapshot)

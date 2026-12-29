@@ -240,16 +240,19 @@ fn legacy_v0212_decoder_tag5_zero_leak_zeroize_and_current_tag6_zero_leak() {
     );
     assert_no_canaries(&err_str, &canaries, "legacy tag-5 error");
 
-    // 2. Current SignedMailPayload::from_canonical_cbor on unknown MailBody tag 6 containing canaries.
-    let tag6_canary = "https://hooks.tag6-canary.example/secret-tag6-99 Bearer wake-test-canary-token-01";
+    // 2. Current SignedMailPayload::from_canonical_cbor on next unknown MailBody tag (tag 8,
+    //    since tags 6 = SendOffer and 7 = SendDecision are allocated in v0.2.15) containing
+    //    canaries must fail closed without leaking payload bytes.
+    let unknown_tag_canary =
+        "https://hooks.tag8-canary.example/secret-tag8-99 Bearer wake-test-canary-token-01";
     let mut scope_map = CborMapBuilder::new();
     scope_map
         .insert(0, cbor_u16(1))
         .insert(1, cbor_bytes(waker_sk.public_key().as_bytes().as_slice()));
     let mut body_map = CborMapBuilder::new();
     body_map
-        .insert(0, cbor_u16(6))
-        .insert(1, cbor_bytes(tag6_canary.as_bytes()));
+        .insert(0, cbor_u16(8))
+        .insert(1, cbor_bytes(unknown_tag_canary.as_bytes()));
     let mut payload_map = CborMapBuilder::new();
     payload_map
         .insert(1, cbor_u16(POBOX_VERSION))
@@ -260,19 +263,24 @@ fn legacy_v0212_decoder_tag5_zero_leak_zeroize_and_current_tag6_zero_leak() {
         .insert(6, scope_map.build())
         .insert(7, body_map.build())
         .insert(8, cbor_bytes([0xAAu8; 64].as_slice()));
-    let tag6_cbor = encode_canonical_value_int_keys(&payload_map.build()).unwrap();
+    let unknown_tag_cbor = encode_canonical_value_int_keys(&payload_map.build()).unwrap();
 
-    let tag6_err = SignedMailPayload::from_canonical_cbor(&tag6_cbor)
+    let unknown_tag_err = SignedMailPayload::from_canonical_cbor(&unknown_tag_cbor)
         .unwrap_err()
         .to_string();
     assert!(
-        tag6_err.contains("invalid PO Box MailBody tag 6"),
-        "expected tag-6 error, got: {tag6_err}"
+        unknown_tag_err.contains("invalid PO Box MailBody tag 8"),
+        "expected tag-8 error, got: {unknown_tag_err}"
     );
     assert_no_canaries(
-        &tag6_err,
-        &[tag6_canary, "tag6-canary.example", "secret-tag6-99", "wake-test-canary-token-01"],
-        "unknown tag-6 error",
+        &unknown_tag_err,
+        &[
+            unknown_tag_canary,
+            "tag8-canary.example",
+            "secret-tag8-99",
+            "wake-test-canary-token-01",
+        ],
+        "unknown tag-8 error",
     );
 }
 

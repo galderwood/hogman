@@ -1283,6 +1283,7 @@ fn redteam_a_m2_canonical_uniqueness_checkpoint_and_directory() {
         owner_ek: None,
         retired_handles: BTreeMap::new(),
         handles_exhausted_at_unix: None,
+        members_can_host: true,
     };
     let canon_bytes = snap.to_canonical_cbor().unwrap();
     assert_eq!(

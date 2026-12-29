@@ -69,6 +69,7 @@ fn phase_a_cbor_is_byte_identical_to_v0213_when_new_fields_unset() {
         owner_ek: None,
         retired_handles: BTreeMap::new(),
         handles_exhausted_at_unix: None,
+        members_can_host: true,
     };
 
     assert!(!snapshot.is_phase_b_identity_active());
@@ -170,6 +171,7 @@ fn phase_b_reader_decodes_keys_2_8_and_9_including_renamed_shared_member_id() {
         owner_ek: None,
         retired_handles,
         handles_exhausted_at_unix: Some(1_775_000_123),
+        members_can_host: true,
     };
 
     assert!(snap.is_phase_b_identity_active());
@@ -258,6 +260,7 @@ fn phase_b_reader_rejects_all_malformed_and_invariant_violating_payloads() {
             owner_ek: None,
             retired_handles: BTreeMap::new(),
             handles_exhausted_at_unix: None,
+            members_can_host: true,
         }
     };
 
@@ -697,4 +700,121 @@ fn uses_phase_b_identity_and_remove_devices_and_retire_phase_b_handles() {
     clamp_snap.remove_devices_and_retire_phase_b_handles(&[pk_carol], 0);
     assert_eq!(clamp_snap.handles_exhausted_at_unix, Some(1));
     clamp_snap.validate_display_fields().unwrap();
+}
+
+#[test]
+fn directory_snapshot_key_10_members_can_host_canonical_encoding_and_rejections() {
+    let default_snap = DirectorySnapshot::default();
+    assert!(
+        default_snap.members_can_host,
+        "DirectorySnapshot::default() must set members_can_host = true"
+    );
+
+    let pk_owner = pk_from_byte(0x10);
+    let mut members = BTreeMap::new();
+    members.insert(
+        pk_owner,
+        MemberProfile {
+            handle: "alice".to_owned(),
+            device_name: "laptop".to_owned(),
+            member_id: None,
+        },
+    );
+
+    // 1. Default members_can_host == true MUST omit CBOR key 10 (exact pre-key-10 bytes).
+    let snap_default = DirectorySnapshot {
+        pen_name: "Home Lab".to_owned(),
+        pen_slug: "homelab".to_owned(),
+        members: members.clone(),
+        ..Default::default()
+    };
+    assert!(snap_default.members_can_host);
+    let default_cbor = snap_default.to_canonical_cbor().unwrap();
+
+    let mut prof = CborMapBuilder::new();
+    prof.insert(0, cbor_text("alice"))
+        .insert(1, cbor_text("laptop"));
+    let mut mem_item = CborMapBuilder::new();
+    mem_item
+        .insert(0, cbor_bytes(pk_owner.as_bytes().as_slice()))
+        .insert(1, prof.build());
+    let mut pre_key10_root = CborMapBuilder::new();
+    pre_key10_root
+        .insert(0, cbor_text("Home Lab"))
+        .insert(1, cbor_text("homelab"))
+        .insert(2, Value::Array(vec![mem_item.build()]))
+        .insert(4, Value::Array(vec![]));
+    let expected_pre_key10 = encode_canonical_value_int_keys_owned(pre_key10_root.build()).unwrap();
+    assert_eq!(
+        default_cbor, expected_pre_key10,
+        "members_can_host: true MUST omit CBOR key 10 for byte compatibility with v0.2.14"
+    );
+
+    let decoded_default = DirectorySnapshot::from_canonical_cbor(&expected_pre_key10).unwrap();
+    assert!(decoded_default.members_can_host);
+    assert_eq!(decoded_default, snap_default);
+
+    // JSON serde also omits members_can_host when true and defaults missing field to true.
+    let default_json = serde_json::to_string(&snap_default).unwrap();
+    assert!(!default_json.contains("members_can_host"));
+    let json_roundtrip: DirectorySnapshot = serde_json::from_str(&default_json).unwrap();
+    assert!(json_roundtrip.members_can_host);
+    assert_eq!(json_roundtrip, snap_default);
+
+    // 2. members_can_host == false encodes CBOR key 10: false and round-trips cleanly
+    //    (including encrypted inline and SignedDirectorySnapshot).
+    let mut snap_disabled = snap_default.clone();
+    snap_disabled.members_can_host = false;
+    let disabled_cbor = snap_disabled.to_canonical_cbor().unwrap();
+    assert_ne!(disabled_cbor, default_cbor);
+    let decoded_disabled = DirectorySnapshot::from_canonical_cbor(&disabled_cbor).unwrap();
+    assert!(!decoded_disabled.members_can_host);
+    assert_eq!(decoded_disabled, snap_disabled);
+
+    let sk_owner = Ed25519SecretKey::generate().unwrap();
+    let group_id = GroupId::generate().unwrap();
+    let gmk = Gmk::generate().unwrap();
+    let signed =
+        SignedDirectorySnapshot::sign(&sk_owner, group_id, 1, 1, 1, &gmk, &snap_disabled).unwrap();
+    let verified = signed
+        .verify_and_decrypt(&group_id, &sk_owner.public_key(), 1, 1, &gmk)
+        .unwrap();
+    assert!(!verified.members_can_host);
+    assert_eq!(verified, snap_disabled);
+
+    let disabled_json = serde_json::to_string(&snap_disabled).unwrap();
+    assert!(disabled_json.contains("\"members_can_host\":false"));
+    let disabled_json_rt: DirectorySnapshot = serde_json::from_str(&disabled_json).unwrap();
+    assert!(!disabled_json_rt.members_can_host);
+    assert_eq!(disabled_json_rt, snap_disabled);
+
+    // 3. Explicit key 10: true (or non-bool) on the wire MUST fail closed with CanonicalCbor.
+    let mut explicit_true_root = CborMapBuilder::new();
+    explicit_true_root
+        .insert(0, cbor_text("Home Lab"))
+        .insert(1, cbor_text("homelab"))
+        .insert(2, Value::Array(vec![]))
+        .insert(4, Value::Array(vec![]))
+        .insert(10, Value::Bool(true));
+    let explicit_true_cbor =
+        encode_canonical_value_int_keys_owned(explicit_true_root.build()).unwrap();
+    let err = DirectorySnapshot::from_canonical_cbor(&explicit_true_cbor)
+        .expect_err("explicit key 10: true MUST be rejected fail-closed");
+    assert!(
+        matches!(err, DagError::CanonicalCbor(ref msg) if msg.contains("omitted when true")),
+        "expected CanonicalCbor error for key 10: true, got: {err:?}"
+    );
+
+    let mut non_bool_root = CborMapBuilder::new();
+    non_bool_root
+        .insert(0, cbor_text("Home Lab"))
+        .insert(1, cbor_text("homelab"))
+        .insert(2, Value::Array(vec![]))
+        .insert(4, Value::Array(vec![]))
+        .insert(10, cbor_i64(0));
+    let non_bool_cbor = encode_canonical_value_int_keys_owned(non_bool_root.build()).unwrap();
+    assert!(matches!(
+        DirectorySnapshot::from_canonical_cbor(&non_bool_cbor),
+        Err(DagError::CanonicalCbor(_))
+    ));
 }

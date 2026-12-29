@@ -145,6 +145,10 @@ pub struct ShareConfig {
     /// Optional per-share override of `Set-Cookie` wider-domain handling.
     #[serde(default)]
     pub set_cookie_guard: SetCookieGuardMode,
+    /// Host-local direct-P2P-only enforcement for Web and Folder shares.
+    /// Never published in `SignedHostShares`. Forbidden on `UpstreamTarget::Game`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub direct_only: bool,
 }
 
 impl ShareConfig {
@@ -153,6 +157,12 @@ impl ShareConfig {
         let parsed = ShareFqdn::parse(&self.fqdn, pen_apex).map_err(|err| {
             HostdError::Config(format!("invalid share FQDN {:?}: {err}", self.fqdn))
         })?;
+
+        if self.direct_only && matches!(self.target, UpstreamTarget::Game { .. }) {
+            return Err(HostdError::Config(
+                "game shares are already direct-only".to_owned(),
+            ));
+        }
 
         validate_upstream_target(&self.target, policy)?;
         Ok(parsed)

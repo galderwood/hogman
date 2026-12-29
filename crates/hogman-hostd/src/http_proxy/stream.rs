@@ -1,8 +1,8 @@
 use std::fmt;
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use bytes::Bytes;
@@ -13,6 +13,35 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio_util::sync::CancellationToken;
 
 use crate::HostdError;
+
+/// Non-closing handle allowing HTTP/1.1 `direct_only` `503` responses to stop the incoming
+/// QUIC receive direction (`STOP_SENDING`) immediately without draining the request body
+/// and without interrupting flushing of the outbound `503` response + `FIN`.
+#[derive(Clone)]
+pub(crate) struct RecvStopHandle {
+    stop_fn: Arc<dyn Fn(u32) + Send + Sync>,
+}
+
+impl fmt::Debug for RecvStopHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RecvStopHandle").finish_non_exhaustive()
+    }
+}
+
+impl RecvStopHandle {
+    pub(crate) fn new<F>(f: F) -> Self
+    where
+        F: Fn(u32) + Send + Sync + 'static,
+    {
+        Self {
+            stop_fn: Arc::new(f),
+        }
+    }
+
+    pub(crate) fn stop_recv(&self, error_code: u32) {
+        (self.stop_fn)(error_code);
+    }
+}
 
 /// Trait allowing [`CancellableStream`] to signal transport-level stream reset/stop
 /// immediately upon revocation.
@@ -25,18 +54,20 @@ pub trait StreamResetHook: Send + Sync + 'static {
 /// `send.reset(code)` and `recv.stop(code)`.
 pub struct CancellableIrohBiStream {
     send: NetSendStream,
-    recv: NetRecvStream,
+    recv: Arc<Mutex<NetRecvStream>>,
     cancel: CancellationToken,
-    reset_code: u32,
+    reset_code: Arc<AtomicU32>,
     reset_fired: Arc<AtomicBool>,
+    recv_stopped: Arc<AtomicBool>,
     hook: Option<Arc<dyn StreamResetHook>>,
 }
 
 impl fmt::Debug for CancellableIrohBiStream {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CancellableIrohBiStream")
-            .field("reset_code", &self.reset_code)
+            .field("reset_code", &self.reset_code.load(Ordering::Acquire))
             .field("reset_fired", &self.reset_fired.load(Ordering::Acquire))
+            .field("recv_stopped", &self.recv_stopped.load(Ordering::Acquire))
             .finish()
     }
 }
@@ -51,10 +82,11 @@ impl CancellableIrohBiStream {
     ) -> Self {
         Self {
             send,
-            recv,
+            recv: Arc::new(Mutex::new(recv)),
             cancel,
-            reset_code,
+            reset_code: Arc::new(AtomicU32::new(reset_code)),
             reset_fired: Arc::new(AtomicBool::new(false)),
+            recv_stopped: Arc::new(AtomicBool::new(false)),
             hook: None,
         }
     }
@@ -70,12 +102,34 @@ impl CancellableIrohBiStream {
         Arc::clone(&self.reset_fired)
     }
 
+    /// Returns the shared atomic reset/stop error code slot used when `trigger_reset` fires.
+    pub(crate) fn reset_code_slot(&self) -> Arc<AtomicU32> {
+        Arc::clone(&self.reset_code)
+    }
+
+    /// Returns a non-closing handle that sends `STOP_SENDING(code)` on the incoming QUIC
+    /// receive stream immediately while keeping `send` open to flush an HTTP/1.1 `503` + `FIN`.
+    pub(crate) fn recv_stop_handle(&self) -> RecvStopHandle {
+        let recv = Arc::clone(&self.recv);
+        let recv_stopped = Arc::clone(&self.recv_stopped);
+        RecvStopHandle::new(move |code| {
+            if !recv_stopped.swap(true, Ordering::AcqRel) {
+                let mut guard = recv.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = guard.stop(code);
+            }
+        })
+    }
+
     fn trigger_reset(&mut self) {
         if !self.reset_fired.swap(true, Ordering::AcqRel) {
-            let _ = self.send.reset(self.reset_code);
-            let _ = self.recv.stop(self.reset_code);
+            let code = self.reset_code.load(Ordering::Acquire);
+            let _ = self.send.reset(code);
+            if !self.recv_stopped.swap(true, Ordering::AcqRel) {
+                let mut guard = self.recv.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = guard.stop(code);
+            }
             if let Some(ref h) = self.hook {
-                h.on_reset(self.reset_code);
+                h.on_reset(code);
             }
         }
     }
@@ -102,7 +156,14 @@ impl AsyncRead for CancellableIrohBiStream {
                 "stream revoked",
             )));
         }
-        Pin::new(&mut self.recv).poll_read(cx, buf)
+        if self.recv_stopped.load(Ordering::Acquire) {
+            // Incoming QUIC recv was explicitly stopped with STOP_SENDING while flushing
+            // an HTTP/1.1 `503` response + `Connection: close`; surface clean read EOF so
+            // TLS/hyper finishes writing the 503 response cleanly without reading body bytes.
+            return Poll::Ready(Ok(()));
+        }
+        let mut guard = self.recv.lock().unwrap_or_else(|e| e.into_inner());
+        Pin::new(&mut *guard).poll_read(cx, buf)
     }
 }
 
@@ -149,15 +210,20 @@ impl AsyncWrite for CancellableIrohBiStream {
 pub struct CancellableStream<S> {
     inner: S,
     cancel: CancellationToken,
-    reset_code: u32,
+    reset_code: Arc<AtomicU32>,
     reset_fired: Arc<AtomicBool>,
+    recv_stopped: Arc<AtomicBool>,
+    #[cfg(test)]
+    recv_stop_code: Arc<AtomicU32>,
     hook: Option<Arc<dyn StreamResetHook>>,
 }
 
 impl<S: fmt::Debug> fmt::Debug for CancellableStream<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CancellableStream")
+            .field("reset_code", &self.reset_code.load(Ordering::Acquire))
             .field("reset_fired", &self.reset_fired.load(Ordering::Acquire))
+            .field("recv_stopped", &self.recv_stopped.load(Ordering::Acquire))
             .finish_non_exhaustive()
     }
 }
@@ -168,8 +234,11 @@ impl<S> CancellableStream<S> {
         Self {
             inner,
             cancel,
-            reset_code,
+            reset_code: Arc::new(AtomicU32::new(reset_code)),
             reset_fired: Arc::new(AtomicBool::new(false)),
+            recv_stopped: Arc::new(AtomicBool::new(false)),
+            #[cfg(test)]
+            recv_stop_code: Arc::new(AtomicU32::new(0)),
             hook: None,
         }
     }
@@ -180,11 +249,30 @@ impl<S> CancellableStream<S> {
         self
     }
 
+    pub(crate) fn reset_code_slot(&self) -> Arc<AtomicU32> {
+        Arc::clone(&self.reset_code)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recv_stop_handle(&self) -> RecvStopHandle {
+        let stopped = Arc::clone(&self.recv_stopped);
+        let code_slot = Arc::clone(&self.recv_stop_code);
+        RecvStopHandle::new(move |code| {
+            code_slot.store(code, Ordering::Release);
+            stopped.store(true, Ordering::Release);
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recv_stop_code_slot(&self) -> Arc<AtomicU32> {
+        Arc::clone(&self.recv_stop_code)
+    }
+
     fn fire_hook(&self) {
         if !self.reset_fired.swap(true, Ordering::AcqRel)
             && let Some(ref h) = self.hook
         {
-            h.on_reset(self.reset_code);
+            h.on_reset(self.reset_code.load(Ordering::Acquire));
         }
     }
 }
@@ -209,6 +297,9 @@ impl<S: AsyncRead + Unpin> AsyncRead for CancellableStream<S> {
                 io::ErrorKind::ConnectionAborted,
                 "stream revoked",
             )));
+        }
+        if self.recv_stopped.load(Ordering::Acquire) {
+            return Poll::Ready(Ok(()));
         }
         Pin::new(&mut self.inner).poll_read(cx, buf)
     }

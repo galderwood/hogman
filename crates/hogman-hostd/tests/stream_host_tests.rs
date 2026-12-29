@@ -317,6 +317,7 @@ fn dummy_web_share(port: u16) -> ShareConfig {
         },
         identity_headers: IdentityHeaderConfig::default(),
         set_cookie_guard: SetCookieGuardMode::Strip,
+        direct_only: false,
     }
 }
 

@@ -54,6 +54,7 @@ pub use streams_file::{
     LOCAL_STREAMS_FILE_VERSION, LocalStreamSpec, LocalStreamsFile, MAX_LOCAL_STREAMS_FILE_BYTES,
     MAX_PERSISTENT_STREAMS_PER_PEN, MAX_STREAM_ALLOWED_PEERS, default_streams_file_path,
 };
+pub(crate) use target_validation::{FolderRootIdentity, open_validated_folder_dir_with_identity};
 pub use target_validation::{
     TargetValidationPolicy, check_forbidden_self_target, open_validated_folder_dir,
     parse_game_protocol, validate_folder_target, validate_game_backend_addr, validate_game_target,

@@ -807,6 +807,7 @@ mod tests {
             },
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
         }
     }
 

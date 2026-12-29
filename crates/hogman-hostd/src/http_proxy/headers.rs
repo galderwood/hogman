@@ -348,6 +348,14 @@ pub(crate) fn strip_hop_by_hop_headers(headers: &mut http::HeaderMap, preserve_u
     }
 }
 
+/// Viewer-friendly static `503 Service Unavailable` body returned when a `direct_only`
+/// share cannot establish a direct peer-to-peer UDP connection.
+pub const DIRECT_ONLY_503_BODY: &str = "\
+Direct peer-to-peer connection required.\n\n\
+This share is configured by its host as direct-only and cannot be served over a relay.\n\
+A direct UDP connection could not be established within 5 seconds (common behind symmetric NAT or strict firewalls).\n\
+Try reloading, connecting on the same local network, or asking the host to allow relay fallback for this share.\n";
+
 pub(super) fn hardened_text_response(status: StatusCode, msg: &str) -> Response<HostdBody> {
     Response::builder()
         .status(status)
@@ -356,6 +364,33 @@ pub(super) fn hardened_text_response(status: StatusCode, msg: &str) -> Response<
         .header("origin-agent-cluster", "?1")
         .body(full_body(msg.to_owned()))
         .expect("hardened text response")
+}
+
+/// Builds the hardened static `503 Service Unavailable` response for denied `direct_only`
+/// `ALPN_WEB` requests.
+///
+/// Sets `Connection: close` strictly for HTTP/1.x (`!is_h2`); omits `Connection` on HTTP/2
+/// per RFC 9113 Section 8.2.2.
+pub(super) fn direct_only_503_response(is_h2: bool) -> Response<HostdBody> {
+    let mut builder = Response::builder()
+        .status(StatusCode::SERVICE_UNAVAILABLE)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(header::CONTENT_LENGTH, DIRECT_ONLY_503_BODY.len().to_string())
+        .header(header::RETRY_AFTER, "5")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header("origin-agent-cluster", "?1")
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::X_FRAME_OPTIONS, "DENY")
+        .header(
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; sandbox",
+        );
+    if !is_h2 {
+        builder = builder.header(header::CONNECTION, "close");
+    }
+    builder
+        .body(full_body(DIRECT_ONLY_503_BODY))
+        .expect("direct_only 503 response")
 }
 
 pub(super) fn extract_url_host_port(url: &Url, default_port: u16) -> Result<(String, u16, String)> {

@@ -149,6 +149,7 @@ pub struct PublishHostShareRequest {
     pub slug: String,
     pub target: PublishShareTarget,
     pub display_name: Option<String>,
+    pub direct_only: bool,
     pub shares_file_override: Option<PathBuf>,
     pub pid_file_override: Option<PathBuf>,
     pub forbidden_self_ports: Vec<u16>,
@@ -165,6 +166,7 @@ pub struct PublishHostShareOutcome {
     pub fqdn: String,
     pub url: String,
     pub kind: HostShareKind,
+    pub direct_only: bool,
     pub shares_file: PathBuf,
     pub shares_seq: u64,
     pub gmk_epoch: u64,
@@ -877,6 +879,7 @@ pub async fn publish_host_share(
                         enabled: identity_headers,
                     },
                     set_cookie_guard: LocalSetCookieGuardMode::Strip,
+                    direct_only: req.direct_only,
                 },
                 HostShareKind::Web,
                 None,
@@ -910,6 +913,7 @@ pub async fn publish_host_share(
                     backend_addr: None,
                     identity_headers: LocalIdentityHeaderConfig::default(),
                     set_cookie_guard: LocalSetCookieGuardMode::Strip,
+                    direct_only: req.direct_only,
                 },
                 HostShareKind::Folder,
                 None,
@@ -920,6 +924,9 @@ pub async fn publish_host_share(
             backend_addr,
             default_port,
         } => {
+            if req.direct_only {
+                bail!("game shares are already direct-only");
+            }
             let (validated_proto, validated_addr) =
                 validate_game_target(proto, &backend_addr, &policy)?;
             let advertised_port = match default_port {
@@ -947,6 +954,7 @@ pub async fn publish_host_share(
                     backend_addr: Some(validated_addr.to_string()),
                     identity_headers: LocalIdentityHeaderConfig::default(),
                     set_cookie_guard: LocalSetCookieGuardMode::Strip,
+                    direct_only: false,
                 },
                 HostShareKind::Game,
                 Some(advertised_port),
@@ -981,6 +989,7 @@ pub async fn publish_host_share(
         url: format!("https://{fqdn}/"),
         fqdn,
         kind: share_kind,
+        direct_only: req.direct_only,
         shares_file: shares_path,
         shares_seq: persisted.shares_seq,
         gmk_epoch: persisted.gmk_epoch,

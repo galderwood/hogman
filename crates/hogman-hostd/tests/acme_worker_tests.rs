@@ -841,6 +841,7 @@ async fn acme_worker_waits_for_grant_without_backoff_then_wakes_and_hot_reloads_
             },
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
         },
         ShareConfig {
             fqdn: game_fqdn.to_owned(),
@@ -851,6 +852,7 @@ async fn acme_worker_waits_for_grant_without_backoff_then_wakes_and_hot_reloads_
             },
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
         },
     ];
 
@@ -1080,6 +1082,7 @@ async fn acme_worker_ca_failure_records_retry_backoff_without_crashing() {
                 },
                 identity_headers: IdentityHeaderConfig::default(),
                 set_cookie_guard: SetCookieGuardMode::Strip,
+                direct_only: false,
             }],
             shares_watch: None,
             host_secret_key_bytes: *host_sk.as_bytes(),
@@ -1185,6 +1188,7 @@ async fn hostd_server_run_wires_acme_worker_and_reuses_cached_cert_across_restar
             },
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
         }],
         max_streams_per_peer: 16,
         max_requests_per_share: 16,
@@ -1327,6 +1331,7 @@ async fn acme_worker_never_reopens_custom_root_pem_path_after_startup_validation
         },
         identity_headers: IdentityHeaderConfig::default(),
         set_cookie_guard: SetCookieGuardMode::Strip,
+        direct_only: false,
     }];
 
     let acme_cfg = AcmeHostdConfig {
@@ -1483,6 +1488,7 @@ async fn acme_worker_unloads_cached_cert_on_revoke_grant_and_grant_expiry_withou
             },
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
         },
         ShareConfig {
             fqdn: short_fqdn.to_owned(),
@@ -1493,6 +1499,7 @@ async fn acme_worker_unloads_cached_cert_on_revoke_grant_and_grant_expiry_withou
             },
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
         },
     ];
 
@@ -1716,6 +1723,7 @@ async fn hostd_run_with_active_acme_worker_clears_disk_certs_on_live_revocation(
             },
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
         }],
         max_streams_per_peer: 16,
         max_requests_per_share: 16,
@@ -2127,6 +2135,7 @@ async fn acme_worker_writes_rate_limited_with_real_retry_after_and_sanitized_err
         },
         identity_headers: IdentityHeaderConfig::default(),
         set_cookie_guard: SetCookieGuardMode::Strip,
+        direct_only: false,
     };
 
     let ns1 =
@@ -2324,6 +2333,7 @@ async fn acme_worker_forwards_owner_signed_pen_slug_binding_to_ns1_and_hostd_rej
         },
         identity_headers: IdentityHeaderConfig::default(),
         set_cookie_guard: SetCookieGuardMode::Strip,
+        direct_only: false,
     };
 
     let ns1 =
@@ -2704,6 +2714,7 @@ async fn acme_worker_preserves_disk_certs_during_delete_pen_and_reloads_on_cance
             },
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
         }],
         max_streams_per_peer: 16,
         max_requests_per_share: 16,
@@ -2901,6 +2912,7 @@ async fn cached_cert_watcher_reloads_on_cancel_delete_live_and_after_restart() {
             },
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
         }],
         max_streams_per_peer: 16,
         max_requests_per_share: 16,
@@ -3160,6 +3172,7 @@ async fn live_equivocation_freeze_clears_cert_resolver_wakes_watcher_and_preserv
             },
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
         }],
         max_streams_per_peer: 16,
         max_requests_per_share: 16,

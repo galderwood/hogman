@@ -539,6 +539,7 @@ pub async fn execute_share_publish(
             slug,
             target,
             display_name: clean_display,
+            direct_only: false,
             shares_file_override: None,
             pid_file_override: None,
             forbidden_self_ports: Vec::new(),

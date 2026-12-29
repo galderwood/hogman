@@ -1725,3 +1725,333 @@ fn owner_custody_check_uses_inspect_owner_state_backend_agnostically() {
     assert!(!pen_has_local_owner_custody(&root, &gid));
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn transfer_done_close_ordering_stress_200_iterations_under_load() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    const PEER_COUNT: usize = 4;
+    const ITERS_PER_PEER: usize = 50;
+    const TOTAL_TRANSFERS: usize = PEER_COUNT * ITERS_PER_PEER;
+
+    let h = PairHarness::start("close-race-200").await;
+    h.router.set_send_persistent_enabled(true).unwrap();
+
+    // Build 4 distinct authorized sender endpoints (all hitting the same receiver concurrently,
+    // staying strictly within MAX_PENDING_OFFERS_PER_PEN=4 and MAX_CONCURRENT_SEND_RECEIVE=4).
+    let mut sender_peers: Vec<(usize, Ed25519PublicKey, Arc<ManagedPenEndpoint>)> =
+        Vec::with_capacity(PEER_COUNT);
+    sender_peers.push((0, h.sender_pk, Arc::clone(&h.sender_ep)));
+    let mut extra_eps = Vec::new();
+    for peer_idx in 1..PEER_COUNT {
+        let sk = Ed25519SecretKey::generate().unwrap();
+        let pk = sk.public_key();
+        h.authority
+            .authorized_peers
+            .lock()
+            .unwrap()
+            .insert(pk);
+        h.routes.write().unwrap().active_members.insert(pk);
+        let _ = h.routes_version.send(100 + peer_idx as u64);
+        let ep = bind_loopback_pen_endpoint(*h.group_id.as_bytes(), *sk.as_bytes()).await;
+        extra_eps.push(Arc::clone(&ep));
+        sender_peers.push((peer_idx, pk, ep));
+    }
+
+    // Background scheduler load so QUIC driver, receiver, and sender tasks genuinely contend
+    // across worker threads during the TransferDone -> close window.
+    let load_cancel = CancellationToken::new();
+    let mut load_tasks = Vec::new();
+    for worker in 0..2usize {
+        let c = load_cancel.clone();
+        load_tasks.push(tokio::spawn(async move {
+            let mut buf = [worker as u8; 4096];
+            while !c.is_cancelled() {
+                let hash = blake3::hash(&buf);
+                buf[0] ^= hash.as_bytes()[0];
+                tokio::task::yield_now().await;
+            }
+        }));
+    }
+
+    let target_addr = h.receiver_ep.local_addr().to_iroh_addr().unwrap();
+    let completed = Arc::new(AtomicUsize::new(0));
+    let started = Instant::now();
+
+    let mut handles = Vec::with_capacity(PEER_COUNT);
+    for (peer_idx, peer_pk, sender_ep) in sender_peers {
+        let gid = h.group_id;
+        let peer_pk_hex = peer_pk.to_hex();
+        let root = h.root.clone();
+        let dest_dir = h.dest_dir.clone();
+        let manager = Arc::clone(&h.manager);
+        let addr = target_addr.clone();
+        let completed_c = Arc::clone(&completed);
+
+        handles.push(tokio::spawn(async move {
+            let sizes: [usize; 5] = [17, 1024, 4096, 32 * 1024, SEND_CHUNK_BYTES + 4096];
+            for iter_idx in 0..ITERS_PER_PEER {
+                let size = if iter_idx % 25 == 24 {
+                    sizes[4]
+                } else {
+                    sizes[iter_idx % 4]
+                };
+                let file_name = format!("stress-p{peer_idx}-i{iter_idx:03}.bin");
+                let src_path = root.join(&file_name);
+                let payload: Vec<u8> = (0..size)
+                    .map(|b| {
+                        ((b.wrapping_mul(31))
+                            .wrapping_add(peer_idx * 73)
+                            .wrapping_add(iter_idx * 19)) as u8
+                    })
+                    .collect();
+                std::fs::write(&src_path, &payload).unwrap();
+
+                let send_ep = Arc::clone(&sender_ep);
+                let send_addr = addr.clone();
+                let send_path = src_path.clone();
+                let send_task = tokio::spawn(async move {
+                    run_outbound_send(
+                        &send_ep,
+                        OutboundSendParams::new(
+                            "family".to_owned(),
+                            gid,
+                            "@bob/desktop".to_owned(),
+                            send_addr,
+                            send_path,
+                            30,
+                        ),
+                        None,
+                        None,
+                        CancellationToken::new(),
+                    )
+                    .await
+                });
+
+                // Wait for this peer's specific pending offer.
+                let mut found_tid = None;
+                let offer_wait_deadline = Instant::now() + Duration::from_secs(10);
+                while Instant::now() < offer_wait_deadline {
+                    let (offers, _) = manager.list_offers_and_partials(Some(&gid), None);
+                    if let Some(offer) = offers
+                        .into_iter()
+                        .find(|o| o.sender_peer_id == peer_pk_hex && o.root_name == file_name)
+                    {
+                        found_tid = Some(offer.transfer_id);
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                let tid = found_tid.unwrap_or_else(|| {
+                    panic!(
+                        "peer {peer_idx} iter {iter_idx}: timed out waiting for pending offer '{file_name}'"
+                    )
+                });
+
+                // Retry ONLY if the previous iteration's receive_slots permit is still dropping on
+                // another worker thread; never retry any QUIC/transfer error.
+                let mut recv_res = None;
+                for attempt in 0..40 {
+                    let (ptx, _prx) = mpsc::unbounded_channel();
+                    match manager
+                        .accept_offer(gid, &tid, dest_dir.clone(), ptx)
+                        .await
+                    {
+                        Ok(outcome) => {
+                            recv_res = Some(Ok(outcome));
+                            break;
+                        }
+                        Err(err)
+                            if attempt + 1 < 40
+                                && err
+                                    .to_string()
+                                    .contains("maximum concurrent incoming transfers reached") =>
+                        {
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        Err(err) => {
+                            recv_res = Some(Err(err));
+                            break;
+                        }
+                    }
+                }
+                let recv_outcome = recv_res.unwrap().unwrap_or_else(|err| {
+                    panic!("peer {peer_idx} iter {iter_idx} receiver failed: {err}")
+                });
+                let send_outcome = send_task
+                    .await
+                    .unwrap()
+                    .unwrap_or_else(|err| {
+                        panic!("peer {peer_idx} iter {iter_idx} sender failed (I-165): {err}")
+                    });
+
+                assert_eq!(send_outcome.files_verified, 1);
+                assert_eq!(send_outcome.bytes_verified, payload.len() as u64);
+                assert_eq!(recv_outcome.saved_name, file_name);
+                assert!(!recv_outcome.collided);
+                assert_eq!(recv_outcome.files_verified, 1);
+                assert_eq!(recv_outcome.bytes_verified, payload.len() as u64);
+
+                let on_disk = std::fs::read(&recv_outcome.saved_path).unwrap();
+                assert_eq!(
+                    on_disk, payload,
+                    "peer {peer_idx} iter {iter_idx}: committed file bytes mismatch"
+                );
+
+                let _ = std::fs::remove_file(&recv_outcome.saved_path);
+                let _ = std::fs::remove_file(&src_path);
+                completed_c.fetch_add(1, Ordering::Relaxed);
+            }
+        }));
+    }
+
+    for handle in handles {
+        handle.await.unwrap();
+    }
+    load_cancel.cancel();
+    for lt in load_tasks {
+        let _ = lt.await;
+    }
+
+    let elapsed = started.elapsed();
+    assert_eq!(completed.load(Ordering::Relaxed), TOTAL_TRANSFERS);
+    assert_eq!(h.manager.current_in_flight_reserved_bytes(), 0);
+    eprintln!(
+        "transfer_done_close_ordering_stress_200_iterations_under_load: {TOTAL_TRANSFERS}/{TOTAL_TRANSFERS} OK in {:.2}s",
+        elapsed.as_secs_f64()
+    );
+
+    for ep in extra_eps {
+        ep.shutdown().await;
+    }
+    h.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn receiver_bounds_stalled_sender_after_transfer_done_and_releases_reservation_immediately() {
+    use std::time::Instant;
+
+    let h = PairHarness::start("stalled-sender-done").await;
+    h.router.set_send_persistent_enabled(true).unwrap();
+
+    let payload: Vec<u8> = (0..(64 * 1024)).map(|i| ((i * 13) % 251) as u8).collect();
+    let src_file = h.root.join("stalled.bin");
+    std::fs::write(&src_file, &payload).unwrap();
+    let prep = prepare_send_source(&src_file).unwrap();
+
+    let target_addr = h.receiver_ep.local_addr().to_iroh_addr().unwrap();
+    let sender_ep = Arc::clone(&h.sender_ep);
+    let offer = prep.offer.clone();
+    let manifest_raw = prep.manifest_raw.clone();
+    let payload_clone = payload.clone();
+
+    // Raw sender that delays 200ms before reading TransferDone, verifies DoneStatus::Verified,
+    // and then STALLS without closing the QUIC connection so we prove the receiver's close wait
+    // is strictly bounded and never hangs indefinitely.
+    let send_task = tokio::spawn(async move {
+        let (conn, _guard) =
+            connect_send_direct_with_budget(sender_ep.endpoint(), target_addr, Duration::from_secs(3))
+                .await
+                .unwrap();
+        let (mut ctrl_send, mut ctrl_recv) = conn.inner().open_bi().await.unwrap();
+        offer.write_to(&mut ctrl_send).await.unwrap();
+        assert_eq!(
+            OfferDecision::read_from(&mut ctrl_recv).await.unwrap(),
+            OfferDecision::Accept
+        );
+        write_cbor_frame(&mut ctrl_send, &manifest_raw, hogman_net::send::MAX_MANIFEST_BYTES)
+            .await
+            .unwrap();
+        let _plan = ResumePlan::read_from(&mut ctrl_recv).await.unwrap();
+
+        let mut data_send = conn.inner().open_uni().await.unwrap();
+        let hdr = ChunkHeader {
+            file_index: 0,
+            chunk_index: 0,
+            chunk_len: payload_clone.len() as u32,
+            flags: 0,
+            chunk_blake3: *blake3::hash(&payload_clone).as_bytes(),
+        };
+        hdr.write_to(&mut data_send).await.unwrap();
+        data_send.write_all(&payload_clone).await.unwrap();
+        data_send.finish().unwrap();
+
+        // Simulate a slow/loaded sender reading TransferDone 200ms after finishing data_send.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let done = hogman_net::send::TransferDone::read_from(&mut ctrl_recv)
+            .await
+            .expect("slow sender must still read TransferDone::Verified without connection lost");
+        assert_eq!(done.status, hogman_net::send::DoneStatus::Verified);
+        assert_eq!(done.verified_files, 1);
+        assert_eq!(done.verified_bytes, payload_clone.len() as u64);
+
+        // Intentionally refuse to close `conn` and wait for the receiver's bounded timeout to close us.
+        tokio::time::timeout(Duration::from_secs(10), conn.inner().closed())
+            .await
+            .expect("receiver must close stalled sender connection after bounded grace timeout");
+    });
+
+    let pending = h.wait_for_pending_offer().await;
+    let (ptx, mut prx) = mpsc::unbounded_channel();
+    let mgr = Arc::clone(&h.manager);
+    let gid = h.group_id;
+    let dest = h.dest_dir.clone();
+    let tid = pending.transfer_id.clone();
+    let accept_task = tokio::spawn(async move { mgr.accept_offer(gid, &tid, dest, ptx).await });
+
+    // 1. Receiver emits TransferIpcStreamEvent::Completed immediately upon commit (BEFORE the 5s wait!).
+    let completed_ev = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(ev) = prx.recv().await {
+            if matches!(ev, super::TransferIpcStreamEvent::Completed { .. }) {
+                return ev;
+            }
+        }
+        panic!("progress channel closed before Completed event");
+    })
+    .await
+    .expect("receiver must emit Completed immediately after commit");
+    let completed_at = Instant::now();
+    assert!(matches!(
+        completed_ev,
+        super::TransferIpcStreamEvent::Completed { .. }
+    ));
+
+    // 2. While the stalled sender is STILL holding the connection open, in_flight_reserved_bytes
+    //    must already be released to 0!
+    assert_eq!(
+        h.manager.current_in_flight_reserved_bytes(),
+        0,
+        "in_flight_reserved_bytes must be released immediately after commit before waiting for peer close"
+    );
+    assert_eq!(
+        std::fs::read(h.dest_dir.join("stalled.bin")).unwrap(),
+        payload
+    );
+
+    // 3. Receiver's accept_offer must return Ok(outcome) bounded by the 5s close grace (never hang).
+    let recv_outcome = tokio::time::timeout(Duration::from_secs(8), accept_task)
+        .await
+        .expect("receiver must not hang on stalled sender")
+        .unwrap()
+        .expect("receiver must still return Ok after bounded close grace");
+    let wait_elapsed = completed_at.elapsed();
+    assert!(
+        wait_elapsed >= Duration::from_millis(4_500) && wait_elapsed < Duration::from_secs(8),
+        "expected ~5s bounded close grace for stalled sender, got {wait_elapsed:?}"
+    );
+    assert_eq!(recv_outcome.saved_name, "stalled.bin");
+    assert_eq!(recv_outcome.bytes_verified, payload.len() as u64);
+
+    // 4. Stalled sender observed receiver's clean close after timeout, and active send count returns to 0.
+    send_task.await.unwrap();
+    for _ in 0..50 {
+        if h.router.active_send_connection_count() == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(h.router.active_send_connection_count(), 0);
+
+    h.shutdown().await;
+}

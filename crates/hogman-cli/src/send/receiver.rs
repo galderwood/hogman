@@ -44,6 +44,8 @@ use super::{
 
 const MANIFEST_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const DATA_STREAM_ACCEPT_TIMEOUT: Duration = Duration::from_secs(15);
+const TRANSFER_DONE_CLOSE_GRACE: Duration = Duration::from_secs(5);
+const TRANSFER_ABORT_FLUSH_GRACE: Duration = Duration::from_secs(2);
 
 /// Final verified outcome returned on successful receiver commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -247,7 +249,15 @@ pub async fn receive_transfer_body(
             match res {
                 Ok(Ok(m)) => m,
                 Ok(Err(err)) => {
-                    let _ = send_done_aborted(params.ctrl_send, params.offer.transfer_id, AbortReason::ManifestMismatch).await;
+                    let _ = send_done_aborted(
+                        params.conn,
+                        params.ctrl_send,
+                        params.cancel,
+                        params.disk_reservation,
+                        params.offer.transfer_id,
+                        AbortReason::ManifestMismatch,
+                    )
+                    .await;
                     params.conn.close(SEND_CLOSE_CODE_PROTOCOL_ERROR, b"manifest invalid");
                     return Err(ReceiveAbortError {
                         reason_token: "manifest_invalid",
@@ -287,7 +297,15 @@ pub async fn receive_transfer_body(
     let staging_dir = match open_or_create_staging_dir(params.dest_dir, &staging_dir_name) {
         Ok(d) => d,
         Err(err) => {
-            let _ = send_done_aborted(params.ctrl_send, params.offer.transfer_id, AbortReason::IoError).await;
+            let _ = send_done_aborted(
+                params.conn,
+                params.ctrl_send,
+                params.cancel,
+                params.disk_reservation,
+                params.offer.transfer_id,
+                AbortReason::IoError,
+            )
+            .await;
             params.conn.close(SEND_CLOSE_CODE_PROTOCOL_ERROR, b"staging dir error");
             return Err(ReceiveAbortError {
                 reason_token: "io_error",
@@ -329,7 +347,15 @@ pub async fn receive_transfer_body(
             Err(err) => {
                 let _ = params.dest_dir.remove_dir_all(&staging_dir_name);
                 (params.on_staging_remove)(&resume_key_hex);
-                let _ = send_done_aborted(params.ctrl_send, params.offer.transfer_id, AbortReason::IoError).await;
+                let _ = send_done_aborted(
+                    params.conn,
+                    params.ctrl_send,
+                    params.cancel,
+                    params.disk_reservation,
+                    params.offer.transfer_id,
+                    AbortReason::IoError,
+                )
+                .await;
                 params.conn.close(SEND_CLOSE_CODE_PROTOCOL_ERROR, b"staging corrupt");
                 return Err(ReceiveAbortError {
                     reason_token: "io_error",
@@ -359,7 +385,15 @@ pub async fn receive_transfer_body(
     if avail_bytes < required_free {
         let _ = params.dest_dir.remove_dir_all(&staging_dir_name);
         (params.on_staging_remove)(&resume_key_hex);
-        let _ = send_done_aborted(params.ctrl_send, params.offer.transfer_id, AbortReason::DiskFull).await;
+        let _ = send_done_aborted(
+            params.conn,
+            params.ctrl_send,
+            params.cancel,
+            params.disk_reservation,
+            params.offer.transfer_id,
+            AbortReason::DiskFull,
+        )
+        .await;
         params.conn.close(SEND_CLOSE_CODE_CANCELLED, b"disk full");
         return Err(ReceiveAbortError {
             reason_token: "disk_full",
@@ -567,7 +601,10 @@ pub async fn receive_transfer_body(
                 || entry.file_blake3 != empty_hash
             {
                 let _ = send_done_aborted(
+                    params.conn,
                     params.ctrl_send,
+                    params.cancel,
+                    params.disk_reservation,
                     params.offer.transfer_id,
                     AbortReason::HashMismatch,
                 )
@@ -721,7 +758,10 @@ pub async fn receive_transfer_body(
             {
                 drop(file);
                 let _ = send_done_aborted(
+                    params.conn,
                     params.ctrl_send,
+                    params.cancel,
+                    params.disk_reservation,
                     params.offer.transfer_id,
                     AbortReason::ManifestMismatch,
                 )
@@ -781,7 +821,10 @@ pub async fn receive_transfer_body(
             if computed_chunk_hash != hdr.chunk_blake3 {
                 drop(file);
                 let _ = send_done_aborted(
+                    params.conn,
                     params.ctrl_send,
+                    params.cancel,
+                    params.disk_reservation,
                     params.offer.transfer_id,
                     AbortReason::HashMismatch,
                 )
@@ -836,7 +879,10 @@ pub async fn receive_transfer_body(
         if file_hasher.finalize().as_bytes() != &entry.file_blake3 {
             drop(file);
             let _ = send_done_aborted(
+                params.conn,
                 params.ctrl_send,
+                params.cancel,
+                params.disk_reservation,
                 params.offer.transfer_id,
                 AbortReason::HashMismatch,
             )
@@ -857,7 +903,10 @@ pub async fn receive_transfer_body(
         if let Err(err) = stamp_quarantine_fd(file.as_fd(), unix_now_secs().max(0) as u64) {
             drop(file);
             let _ = send_done_aborted(
+                params.conn,
                 params.ctrl_send,
+                params.cancel,
+                params.disk_reservation,
                 params.offer.transfer_id,
                 AbortReason::IoError,
             )
@@ -914,7 +963,10 @@ pub async fn receive_transfer_body(
     };
     if trailing_byte {
         let _ = send_done_aborted(
+            params.conn,
             params.ctrl_send,
+            params.cancel,
+            params.disk_reservation,
             params.offer.transfer_id,
             AbortReason::ManifestMismatch,
         )
@@ -980,10 +1032,12 @@ pub async fn receive_transfer_body(
         }
     })?;
 
-    // Remove staging index entry now that commit succeeded.
+    // Remove staging index entry and release in-flight disk reservation immediately after commit
+    // BEFORE waiting for the sender to acknowledge TransferDone and close the QUIC connection.
     (params.on_staging_remove)(&resume_key_hex);
+    params.disk_reservation.update_reserved(0);
 
-    // 11. Send TransferDone::Verified on control bi-stream.
+    // 11. Send TransferDone::Verified on control bi-stream and finish the send half.
     let done = TransferDone {
         version: SEND_WIRE_VERSION,
         transfer_id: params.offer.transfer_id,
@@ -992,7 +1046,7 @@ pub async fn receive_transfer_body(
         verified_bytes: params.offer.total_bytes,
         abort_reason: None,
     };
-    let _ = done.write_to(params.ctrl_send).await;
+    let done_sent = done.write_to(params.ctrl_send).await.is_ok();
     let _ = params.ctrl_send.finish();
 
     let saved_path = params.dest_dir_path.join(&saved_name);
@@ -1015,6 +1069,13 @@ pub async fn receive_transfer_body(
             saved_path: Some(saved_path.clone()),
             collided,
         });
+    }
+
+    // Wait (strictly bounded) for the sender to read TransferDone and close the QUIC connection
+    // cleanly so dropping `conn` on return never races a premature QUIC CONNECTION_CLOSE ahead
+    // of the final control STREAM frame (`I-165` / `#6327`).
+    if done_sent {
+        wait_for_peer_close_after_done(params.conn, params.cancel, TRANSFER_DONE_CLOSE_GRACE).await;
     }
 
     Ok(ReceiveCompletedOutcome {
@@ -1264,11 +1325,34 @@ where
     }
 }
 
+async fn wait_for_peer_close_after_done(
+    conn: &IrohPeerConnection,
+    cancel: &CancellationToken,
+    grace: Duration,
+) {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            conn.close(SEND_CLOSE_CODE_REVOKED, b"receive cancelled");
+        }
+        _ = conn.inner().closed() => {}
+        _ = tokio::time::sleep(grace) => {
+            // Bounded cap: a stalled/malicious sender that never closes after reading
+            // TransferDone cannot pin the receiver handler or connection permits indefinitely.
+            conn.close(0, b"complete");
+        }
+    }
+}
+
 async fn send_done_aborted(
+    conn: &IrohPeerConnection,
     ctrl_send: &mut iroh::endpoint::SendStream,
+    cancel: &CancellationToken,
+    disk_reservation: &mut DiskReservationGuard,
     transfer_id: [u8; 16],
     reason: AbortReason,
 ) -> hogman_net::Result<()> {
+    disk_reservation.update_reserved(0);
     let done = TransferDone {
         version: SEND_WIRE_VERSION,
         transfer_id,
@@ -1279,6 +1363,15 @@ async fn send_done_aborted(
     };
     done.write_to(ctrl_send).await?;
     let _ = ctrl_send.finish();
+    // Wait briefly for the peer's QUIC stack to acknowledge the FIN (or close the connection)
+    // so the caller's immediate `conn.close(...)` never overtakes `TransferDone::Aborted`.
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {}
+        _ = conn.inner().closed() => {}
+        _ = ctrl_send.stopped() => {}
+        _ = tokio::time::sleep(TRANSFER_ABORT_FLUSH_GRACE) => {}
+    }
     Ok(())
 }
 

@@ -56,6 +56,7 @@ use super::{
 const MAX_PREFLIGHT_OFFENDING_DISPLAY: usize = 50;
 const RESUME_PLAN_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const DONE_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const ABORT_CONTROL_FLUSH_GRACE: Duration = Duration::from_secs(2);
 
 /// Holds the already-opened, `O_NOFOLLOW`-confined source handle prepared during preflight.
 pub enum PreparedSourceHandle {
@@ -646,31 +647,50 @@ pub async fn run_outbound_send(
     }
 
     // 3. Wait up to `offer_timeout` for explicit OfferDecision.
-    let decision = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => {
-            conn.close(SEND_CLOSE_CODE_CANCELLED, b"sender cancelled");
-            emit_failed(event_bus, &params.pen_slug, &group_id_hex, &transfer_id_hex, "cancelled");
-            bail!("transfer cancelled while waiting for recipient");
-        }
-        loss = &mut direct_loss_rx => {
-            handle_direct_loss_err(loss, event_bus, &params.pen_slug, &group_id_hex, &transfer_id_hex)?;
-            unreachable!()
-        }
-        res = tokio::time::timeout(offer_timeout, OfferDecision::read_from(&mut ctrl_recv)) => {
-            match res {
-                Ok(Ok(d)) => d,
-                Ok(Err(err)) => {
-                    return Err(classify_send_net_error(
-                        &conn,
-                        err,
-                        event_bus,
-                        &params.pen_slug,
-                        &group_id_hex,
-                        &transfer_id_hex,
-                    ));
+    let decision = {
+        let read_fut = OfferDecision::read_from(&mut ctrl_recv);
+        tokio::pin!(read_fut);
+        let deadline = tokio::time::sleep(offer_timeout);
+        tokio::pin!(deadline);
+        let mut direct_loss_active = true;
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    conn.close(SEND_CLOSE_CODE_CANCELLED, b"sender cancelled");
+                    emit_failed(event_bus, &params.pen_slug, &group_id_hex, &transfer_id_hex, "cancelled");
+                    bail!("transfer cancelled while waiting for recipient");
                 }
-                Err(_) => {
+                loss = &mut direct_loss_rx, if direct_loss_active => {
+                    direct_loss_active = false;
+                    match loss {
+                        Ok(DirectLossReason::ConnectionClosed) if !is_direct_loss_close(&conn) => {
+                            // Peer closed cleanly (e.g. immediately after sending OfferDecision::Decline):
+                            // keep polling the pinned read future to drain any buffered decision frame.
+                            continue;
+                        }
+                        other => {
+                            handle_direct_loss_err(other, event_bus, &params.pen_slug, &group_id_hex, &transfer_id_hex)?;
+                            unreachable!()
+                        }
+                    }
+                }
+                res = &mut read_fut => {
+                    match res {
+                        Ok(d) => break d,
+                        Err(err) => {
+                            return Err(classify_send_net_error(
+                                &conn,
+                                err,
+                                event_bus,
+                                &params.pen_slug,
+                                &group_id_hex,
+                                &transfer_id_hex,
+                            ));
+                        }
+                    }
+                }
+                _ = &mut deadline => {
                     conn.close(SEND_CLOSE_CODE_CANCELLED, b"offer wait timeout");
                     emit_failed(event_bus, &params.pen_slug, &group_id_hex, &transfer_id_hex, "expired");
                     bail!(
@@ -701,6 +721,7 @@ pub async fn run_outbound_send(
                     reason: reason_token.to_owned(),
                 });
             }
+            let _ = ctrl_send.finish();
             conn.close(SEND_CLOSE_CODE_CANCELLED, b"declined");
             bail!(
                 "{} declined the transfer ({})",
@@ -1023,31 +1044,51 @@ pub async fn run_outbound_send(
         .map_err(|err| anyhow::anyhow!("failed finishing data stream: {err}"))?;
 
     // 7. Read TransferDone::Verified on control bi-stream.
-    let done = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => {
-            conn.close(SEND_CLOSE_CODE_CANCELLED, b"sender cancelled");
-            emit_failed(event_bus, &params.pen_slug, &group_id_hex, &transfer_id_hex, "cancelled");
-            bail!("transfer cancelled");
-        }
-        loss = &mut direct_loss_rx => {
-            handle_direct_loss_err(loss, event_bus, &params.pen_slug, &group_id_hex, &transfer_id_hex)?;
-            unreachable!()
-        }
-        res = tokio::time::timeout(DONE_READ_TIMEOUT, TransferDone::read_from(&mut ctrl_recv)) => {
-            match res {
-                Ok(Ok(d)) => d,
-                Ok(Err(err)) => {
-                    return Err(classify_send_net_error(
-                        &conn,
-                        err,
-                        event_bus,
-                        &params.pen_slug,
-                        &group_id_hex,
-                        &transfer_id_hex,
-                    ));
+    let done = {
+        let read_fut = TransferDone::read_from(&mut ctrl_recv);
+        tokio::pin!(read_fut);
+        let deadline = tokio::time::sleep(DONE_READ_TIMEOUT);
+        tokio::pin!(deadline);
+        let mut direct_loss_active = true;
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    conn.close(SEND_CLOSE_CODE_CANCELLED, b"sender cancelled");
+                    emit_failed(event_bus, &params.pen_slug, &group_id_hex, &transfer_id_hex, "cancelled");
+                    bail!("transfer cancelled");
                 }
-                Err(_) => {
+                loss = &mut direct_loss_rx, if direct_loss_active => {
+                    direct_loss_active = false;
+                    match loss {
+                        Ok(DirectLossReason::ConnectionClosed) if !is_direct_loss_close(&conn) => {
+                            // Peer closed cleanly without losing the direct IP path: keep polling
+                            // the pinned read future so any already-buffered TransferDone + FIN is
+                            // drained cleanly instead of racing `direct_loss_rx`.
+                            continue;
+                        }
+                        other => {
+                            handle_direct_loss_err(other, event_bus, &params.pen_slug, &group_id_hex, &transfer_id_hex)?;
+                            unreachable!()
+                        }
+                    }
+                }
+                res = &mut read_fut => {
+                    match res {
+                        Ok(d) => break d,
+                        Err(err) => {
+                            return Err(classify_send_net_error(
+                                &conn,
+                                err,
+                                event_bus,
+                                &params.pen_slug,
+                                &group_id_hex,
+                                &transfer_id_hex,
+                            ));
+                        }
+                    }
+                }
+                _ = &mut deadline => {
                     conn.close(SEND_CLOSE_CODE_PROTOCOL_ERROR, b"done timeout");
                     emit_failed(event_bus, &params.pen_slug, &group_id_hex, &transfer_id_hex, "io_error");
                     bail!("timed out waiting for receiver verification confirmation");
@@ -1074,6 +1115,10 @@ pub async fn run_outbound_send(
                     done.verified_bytes
                 );
             }
+            let _ = ctrl_send.finish();
+            // Explicitly close the QUIC connection cleanly after reading and verifying
+            // TransferDone so the receiver's bounded `conn.closed()` wait wakes in < 1 RTT.
+            conn.close(0, b"complete");
             if let Some(bus) = event_bus {
                 bus.publish(DaemonEvent::TransferCompleted {
                     pen: params.pen_slug.clone(),
@@ -1093,7 +1138,6 @@ pub async fn run_outbound_send(
                     collided: false,
                 });
             }
-            let _ = ctrl_send.finish();
             Ok(OutboundSendOutcome {
                 transfer_id_hex,
                 files_verified: done.verified_files,
@@ -1106,6 +1150,8 @@ pub async fn run_outbound_send(
                 .abort_reason
                 .map(abort_reason_str)
                 .unwrap_or("io_error");
+            let _ = ctrl_send.finish();
+            conn.close(SEND_CLOSE_CODE_CANCELLED, b"receiver aborted");
             emit_failed(
                 event_bus,
                 &params.pen_slug,
@@ -1237,6 +1283,13 @@ async fn send_abort_and_close(
     };
     let _ = abort.write_to(ctrl_send).await;
     let _ = ctrl_send.finish();
+    let _ = tokio::time::timeout(ABORT_CONTROL_FLUSH_GRACE, async {
+        tokio::select! {
+            _ = conn.inner().closed() => {}
+            _ = ctrl_send.stopped() => {}
+        }
+    })
+    .await;
     conn.close(close_code, b"sender aborted");
 }
 

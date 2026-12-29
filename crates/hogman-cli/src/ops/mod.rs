@@ -57,13 +57,14 @@ pub use cert_status::{
 };
 pub(crate) use directory::load_or_hydrate_directory;
 pub use directory::{
-    AddShareOutcome, AssignShareOutcome, ExistingMemberHostSummary, ListedShare,
-    PublishDirectoryOutcome, RemoveShareOutcome, RenameMemberOutcome, RestoreMemberOutcome,
-    RestoreMemberPlan, SetPenPolicyOutcome, SetPenRelaysOutcome, UpgradeFormatMemberGroup,
-    UpgradePenFormatOutcome, UpgradePenFormatPlan, add_share, assign_share,
-    generate_nonzero_member_id, generate_unique_member_id, list_shares, plan_restore_member,
-    plan_upgrade_pen_format, publish_directory, reconcile_retired_handles_with_state, remove_share,
-    rename_member, restore_member, set_pen_members_can_host, set_pen_relays, upgrade_pen_format,
+    AddShareOutcome, AssignShareOutcome, CancelRestoreMemberOutcome, ExistingMemberHostSummary,
+    ListedShare, PublishDirectoryOutcome, RemoveShareOutcome, RenameMemberOutcome,
+    RestoreMemberOutcome, RestoreMemberPlan, SetPenPolicyOutcome, SetPenRelaysOutcome,
+    UpgradeFormatMemberGroup, UpgradePenFormatOutcome, UpgradePenFormatPlan, add_share,
+    assign_share, cancel_restore_member, generate_nonzero_member_id, generate_unique_member_id,
+    list_shares, plan_restore_member, plan_upgrade_pen_format, publish_directory,
+    reconcile_retired_handles_with_state, remove_share, rename_member, restore_member,
+    set_pen_members_can_host, set_pen_relays, upgrade_pen_format,
 };
 pub(crate) use host_shares::{
     build_merged_host_share_entries, collect_existing_host_overrides,

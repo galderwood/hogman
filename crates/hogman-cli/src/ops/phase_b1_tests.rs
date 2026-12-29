@@ -5409,6 +5409,7 @@ async fn d106_r2_recover_after_thief_revoked_local_device_stays_quarantined_and_
         false,
         None,
         false,
+        None,
         true,
         false,
     )
@@ -8265,6 +8266,7 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
         false,
         None,
         false,
+        None,
         false,
         false,
     )
@@ -8290,6 +8292,7 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
         true,
         None,
         false,
+        None,
         false,
         false,
     )
@@ -8314,6 +8317,7 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
         false,
         None,
         false,
+        None,
         false,
         false,
     )
@@ -8380,6 +8384,7 @@ async fn v0215_default_on_desktop_hosting_client_only_opt_out_and_members_can_ho
         false,
         None,
         false,
+        None,
         true,
         false,
     )
@@ -8663,6 +8668,7 @@ async fn v0215_layer1_phase_b_upgrade_format_rename_restore_self_revoke_and_reco
         false,
         None,
         false,
+        None,
         false,
         false,
     )
@@ -8691,6 +8697,7 @@ async fn v0215_layer1_phase_b_upgrade_format_rename_restore_self_revoke_and_reco
         false,
         None,
         false,
+        None,
         false,
         false,
     )
@@ -8734,7 +8741,9 @@ async fn v0215_layer1_phase_b_upgrade_format_rename_restore_self_revoke_and_reco
         "self-revoked member's last device must be retired on next owner directory publish"
     );
 
-    // 7. Restore `carol` via `restore_member`, and verify re-approval restores exact `carol_mid`!
+    // 7. Restore `carol` via `restore_member`: keeps `"carol"` inside `dir.retired_handles` while
+    //    pending, requires explicit handle confirmation at approve, and atomically removes `"carol"`
+    //    from `dir.retired_handles` + binds exact `carol_mid` + deletes pending entry!
     let rest_plan = plan_restore_member(&mut o_store, &o_kc, "myfarm", "carol", false, true)
         .await
         .unwrap();
@@ -8743,15 +8752,21 @@ async fn v0215_layer1_phase_b_upgrade_format_rename_restore_self_revoke_and_reco
         .await
         .unwrap();
     assert_eq!(rest_out.original_member_id, hex::encode(carol_mid));
-    assert!(
-        !o_store
+    assert_eq!(
+        rest_out.expires_at_unix - rest_out.created_at_unix,
+        crate::state::PENDING_MEMBER_RESTORE_TTL_SECS
+    );
+    assert_eq!(
+        o_store
             .get_pen(&fx.group_id)
             .unwrap()
             .directory
             .as_ref()
             .unwrap()
             .retired_handles
-            .contains_key("carol")
+            .get("carol"),
+        Some(&carol_mid),
+        "pending restore MUST keep handle safely inside dir.retired_handles until approval commits"
     );
 
     let carol2_dir = fx._root.join("pb-carol-returned");
@@ -8778,6 +8793,29 @@ async fn v0215_layer1_phase_b_upgrade_format_rename_restore_self_revoke_and_reco
         .iter()
         .find(|d| d.knock.pk_device == carol2_sub.device_pubkey)
         .unwrap();
+    // Approving without explicit handle confirmation fails closed!
+    let unconfirmed_err = approve_pobox_join_drop(
+        &mut o_store,
+        &o_kc,
+        &client,
+        &fx.owner_sk,
+        carol2_drop,
+        true,
+        false,
+        None,
+        false,
+        None,
+        false,
+        false,
+    )
+    .await
+    .expect_err("restoring without explicit handle confirmation must fail closed");
+    assert!(
+        unconfirmed_err
+            .to_string()
+            .contains("explicit handle confirmation"),
+        "unexpected error: {unconfirmed_err}"
+    );
     approve_pobox_join_drop(
         &mut o_store,
         &o_kc,
@@ -8788,6 +8826,7 @@ async fn v0215_layer1_phase_b_upgrade_format_rename_restore_self_revoke_and_reco
         false,
         None,
         false,
+        Some("carol"),
         true,
         false,
     )
@@ -8798,6 +8837,10 @@ async fn v0215_layer1_phase_b_upgrade_format_rename_restore_self_revoke_and_reco
         dir_restored.members[&carol2_sub.device_pubkey].member_id,
         Some(carol_mid),
         "returning restored member must receive exact original member_id"
+    );
+    assert!(
+        !dir_restored.retired_handles.contains_key("carol"),
+        "approval must atomically remove restored handle from dir.retired_handles"
     );
     assert!(
         !o_store

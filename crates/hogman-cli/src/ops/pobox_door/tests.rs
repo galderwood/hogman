@@ -821,6 +821,7 @@ async fn approve_pobox_join_drop_enforces_sas_and_server_confirmation() {
             false,
             None,
             false,
+            None,
             false,
             false,
         )
@@ -840,6 +841,7 @@ async fn approve_pobox_join_drop_enforces_sas_and_server_confirmation() {
         false,
         None,
         false,
+        None,
         true,
         false,
     )
@@ -1428,6 +1430,7 @@ async fn backfill_join_drop_directory_refuses_collisions_and_allows_distinct_han
         "owner".to_owned(),
         "spoof-owner".to_owned(),
         false,
+        None,
     )
     .await
     .unwrap_err();
@@ -1449,6 +1452,7 @@ async fn backfill_join_drop_directory_refuses_collisions_and_allows_distinct_han
         "alice".to_owned(),
         "spoof-alice".to_owned(),
         false,
+        None,
     )
     .await
     .unwrap_err();
@@ -1476,6 +1480,7 @@ async fn backfill_join_drop_directory_refuses_collisions_and_allows_distinct_han
         "charlie".to_owned(),
         "charlie-phone".to_owned(),
         false,
+        None,
     )
     .await
     .unwrap();
@@ -1594,6 +1599,7 @@ async fn streaming_door_enrolls_more_than_max_drops_and_acks_invalid_drops() {
         false,
         None,
         false,
+        None,
         false,
         false,
     )
@@ -1660,6 +1666,7 @@ async fn streaming_door_enrolls_more_than_max_drops_and_acks_invalid_drops() {
             false,
             None,
             false,
+            None,
             false,
             false,
         )
@@ -2074,6 +2081,7 @@ async fn cc09b_close_door_error_preserves_local_secret_and_owner_ack_chunks_by_2
         false,
         None,
         false,
+        None,
         true,
         false,
     )

@@ -16,9 +16,9 @@ use serde::Serialize;
 
 use crate::config::{HogmanConfig, mutate_config_atomic};
 use crate::ops::{
-    canonical_relay_url_str, collect_directory_relay_urls, plan_restore_member,
-    plan_upgrade_pen_format, rename_member, resolve_pen, restore_member, set_pen_members_can_host,
-    set_pen_relays, unix_now_secs, upgrade_pen_format,
+    cancel_restore_member, canonical_relay_url_str, collect_directory_relay_urls,
+    plan_restore_member, plan_upgrade_pen_format, rename_member, resolve_pen, restore_member,
+    set_pen_members_can_host, set_pen_relays, unix_now_secs, upgrade_pen_format,
 };
 use crate::state::{
     ClientStore, OwnerKeyVaultStore, PenLifecycleStatus, SessionDeviceKeychains,
@@ -296,6 +296,7 @@ pub(super) async fn run_member(ctx: &CliContext, action: MemberCommand) -> anyho
         MemberCommand::Restore {
             handle,
             pen,
+            cancel,
             yes,
             offline,
         } => {
@@ -303,6 +304,22 @@ pub(super) async fn run_member(ctx: &CliContext, action: MemberCommand) -> anyho
             let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
             let resolved = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
             note_implicit_pen(ctx, &resolved);
+
+            if cancel {
+                let out = cancel_restore_member(&mut store, &keychain, &resolved.pen, &handle)?;
+                if ctx.json {
+                    println!("{}", serde_json::to_string_pretty(&out)?);
+                } else {
+                    let safe_handle = sanitize_cli_display(&out.handle);
+                    let safe_pen = sanitize_cli_display(&out.pen_slug);
+                    println!(
+                        "Cancelled pending restore for '@{safe_handle}' (member_id={}) in pen '{safe_pen}'; '@{safe_handle}' remains retired.",
+                        out.original_member_id
+                    );
+                }
+                return Ok(());
+            }
+
             if let Ok(rec) = resolve_pen(&store, &resolved.pen) {
                 let gid = rec.group_id;
                 let pw_source = PasswordSource::from_cli(ctx.password_file.as_deref(), ctx.json);
@@ -330,16 +347,24 @@ pub(super) async fn run_member(ctx: &CliContext, action: MemberCommand) -> anyho
                 let mut io = StdApproveIo;
                 let safe_handle = sanitize_cli_display(&plan.handle);
                 let safe_pen = sanitize_cli_display(&plan.pen_slug);
+                let existing_note = plan
+                    .existing_pending_expires_at_unix
+                    .map(|ts| {
+                        format!(
+                            "\n  Existing pending restore expires: {} (will refresh 7-day window)",
+                            super::style::format_unix_brief(ts)
+                        )
+                    })
+                    .unwrap_or_default();
                 io.write_prompt(&format!(
-                    "Restore retired member handle '@{safe_handle}' in pen '{safe_pen}':\n  Original member_id: {}\n\nWARNING: Restoring '@{safe_handle}' removes it from retired_handles so the returning member's next approved device inherits all app accounts keyed to '@{safe_handle}' and member_id {}.\n\nType RESTORE (or '{safe_handle}') to confirm [anything else cancels]: ",
+                    "Authorize restore of retired member handle '@{safe_handle}' in pen '{safe_pen}':\n  Original member_id: {}\n  Restore window: 7 days{existing_note}\n\nWARNING: Approving a knock as '@{safe_handle}' within 7 days will restore their original identity (member_id {}) and inherit all app accounts keyed to '@{safe_handle}'.\n'@{safe_handle}' remains in retired_handles until you explicitly confirm '{safe_handle}' during `hogman approve`.\n\nType RESTORE to confirm [anything else cancels]: ",
                     plan.original_member_id, plan.original_member_id
                 ))?;
                 let Some(line) = io.read_line()? else {
                     io.write_output("Canceled.\n")?;
                     return Ok(());
                 };
-                let typed = line.trim();
-                if typed != "RESTORE" && typed != plan.handle {
+                if line.trim() != "RESTORE" {
                     io.write_output("Canceled.\n")?;
                     return Ok(());
                 }
@@ -358,19 +383,15 @@ pub(super) async fn run_member(ctx: &CliContext, action: MemberCommand) -> anyho
             if ctx.json {
                 println!("{}", serde_json::to_string_pretty(&out)?);
             } else {
-                let offline_note = if out.registry_synced {
-                    ""
-                } else {
-                    " (offline)"
-                };
                 let safe_handle = sanitize_cli_display(&out.handle);
                 let safe_pen = sanitize_cli_display(&out.pen_slug);
+                let expires_str = super::style::format_unix_brief(out.expires_at_unix);
                 println!(
-                    "Restored '@{safe_handle}' (member_id={}) in pen '{safe_pen}'{offline_note}.",
+                    "Authorized 7-day pending restore for '@{safe_handle}' (member_id={}) in pen '{safe_pen}' (expires {expires_str}).",
                     out.original_member_id
                 );
                 println!(
-                    "Next: have the returning member knock with '--handle {safe_handle}' and run `hogman approve --pen {safe_pen}` to re-enroll under their original member_id."
+                    "'@{safe_handle}' remains in retired_handles until explicitly confirmed during `hogman approve --pen {safe_pen}` (cancel any time with `hogman member restore {safe_handle} --cancel --pen {safe_pen}`)."
                 );
             }
             Ok(())

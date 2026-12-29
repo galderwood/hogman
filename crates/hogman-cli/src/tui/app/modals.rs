@@ -444,6 +444,7 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
             fingerprint,
             client_only,
             is_owner_handle_collision,
+            pending_restore_member_id,
             from_live_door,
             ..
         } => match confirm_decision.expect("confirmation modal") {
@@ -457,7 +458,34 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
                             handle,
                             device_name,
                             fingerprint,
-                            required_token: "OWNER-HANDLE",
+                            client_only: false,
+                            required_token: "OWNER-HANDLE".to_owned(),
+                            restore_member_id: None,
+                            from_live_door,
+                            input: ModalInput::default(),
+                            error: None,
+                        },
+                        now,
+                    );
+                    return KeyAction::None;
+                }
+                if door_kind == DoorKind::JoinPen
+                    && let Some(restore_mid) = pending_restore_member_id
+                {
+                    let required_handle =
+                        hogman_dag::normalize_member_handle_for_write(&handle)
+                            .unwrap_or_else(|_| handle.clone());
+                    state.open_modal_at(
+                        ModalState::ApproveEscalation {
+                            pen_slug,
+                            door_id_hex,
+                            knock_id,
+                            handle,
+                            device_name,
+                            fingerprint,
+                            client_only,
+                            required_token: required_handle,
+                            restore_member_id: Some(restore_mid),
                             from_live_door,
                             input: ModalInput::default(),
                             error: None,
@@ -476,6 +504,7 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
                             knock_id,
                             client_only,
                             confirm_owner_handle: false,
+                            confirm_restore_handle: None,
                         },
                     }
                 } else if door_kind == DoorKind::JoinPen {
@@ -485,6 +514,7 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
                         knock_id,
                         client_only,
                         confirm_owner_handle: false,
+                        confirm_restore_handle: None,
                     }
                 } else {
                     KeyAction::CommitAddOwnForward {
@@ -525,13 +555,20 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
             pen_slug,
             door_id_hex,
             knock_id,
+            client_only,
             required_token,
+            restore_member_id,
             from_live_door,
             ..
         } => match confirm_decision.expect("confirmation modal") {
             ModalConfirmDecision::Confirmed => {
                 state.close_modal();
-                let confirm_owner_handle = required_token == "OWNER-HANDLE";
+                let (effective_client_only, confirm_owner_handle, confirm_restore_handle) =
+                    if restore_member_id.is_some() {
+                        (client_only, false, Some(required_token))
+                    } else {
+                        (false, required_token == "OWNER-HANDLE", None)
+                    };
                 if from_live_door {
                     KeyAction::ResolveLiveKnock {
                         pen_slug,
@@ -539,8 +576,9 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
                         decision: DoorKnockDecision::Approve {
                             door_id_hex,
                             knock_id,
-                            client_only: false,
+                            client_only: effective_client_only,
                             confirm_owner_handle,
+                            confirm_restore_handle,
                         },
                     }
                 } else {
@@ -548,8 +586,9 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
                         pen_slug,
                         door_id_hex,
                         knock_id,
-                        client_only: false,
+                        client_only: effective_client_only,
                         confirm_owner_handle,
+                        confirm_restore_handle,
                     }
                 }
             }
@@ -617,10 +656,15 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
             handle,
             device_name,
             is_owner_handle_collision,
+            pending_restore_member_id,
             ..
         } => match confirm_decision.expect("confirmation modal") {
             ModalConfirmDecision::Confirmed => {
                 state.close_modal();
+                let confirm_restore_handle = pending_restore_member_id.map(|_| {
+                    hogman_dag::normalize_member_handle_for_write(&handle)
+                        .unwrap_or_else(|_| handle.clone())
+                });
                 KeyAction::CommitJoinBackfill {
                     pen_slug,
                     door_id_hex,
@@ -628,6 +672,7 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
                     handle,
                     device_name,
                     confirm_owner_handle: is_owner_handle_collision,
+                    confirm_restore_handle,
                 }
             }
             ModalConfirmDecision::Declined => {

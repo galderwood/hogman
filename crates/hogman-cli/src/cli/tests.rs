@@ -2732,6 +2732,45 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
     }
     check_visible_flag_budget(&root, "hogman");
 
+    // Verify `hogman member restore` has 3/3 visible flags (`--pen`, `--cancel`, `--yes`)
+    // and parses `--cancel` cleanly while conflicting with `--yes`.
+    let restore_help = root
+        .find_subcommand_mut("member")
+        .unwrap()
+        .find_subcommand_mut("restore")
+        .unwrap()
+        .render_help()
+        .to_string();
+    for flag in ["--pen", "--cancel", "--yes"] {
+        assert!(
+            restore_help.contains(flag),
+            "member restore help must show {flag}:\n{restore_help}"
+        );
+    }
+    match Cli::try_parse_from(["hogman", "member", "restore", "carol", "--cancel"])
+        .unwrap()
+        .command
+    {
+        Commands::Member {
+            action:
+                MemberCommand::Restore {
+                    handle,
+                    cancel,
+                    yes,
+                    ..
+                },
+        } => {
+            assert_eq!(handle, "carol");
+            assert!(cancel);
+            assert!(!yes);
+        }
+        other => panic!("unexpected member restore --cancel parse: {other:?}"),
+    }
+    assert!(
+        Cli::try_parse_from(["hogman", "member", "restore", "carol", "--cancel", "--yes"]).is_err(),
+        "--cancel and --yes must conflict on `hogman member restore`"
+    );
+
     // Verify `kick --help` shows `--yes` (not `--confirm`), while `--confirm` still parses as alias!
     let kick_help = root
         .find_subcommand_mut("kick")

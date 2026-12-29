@@ -2019,12 +2019,27 @@ async fn server_approval_sync_auto_initializes_hostd_config_once_for_hosts_only(
                     .unwrap();
             }
             let mut dir_snap = owner_rec.directory.clone().unwrap();
+            let member_id = if dir_snap.uses_phase_b_identity() {
+                let norm = hogman_dag::normalize_member_handle(handle).ok();
+                dir_snap
+                    .members
+                    .values()
+                    .find_map(|p| {
+                        (norm.is_some()
+                            && hogman_dag::normalize_member_handle(&p.handle).ok() == norm)
+                            .then_some(p.member_id)
+                            .flatten()
+                    })
+                    .or_else(|| Some(crate::ops::generate_unique_member_id(&dir_snap).unwrap()))
+            } else {
+                None
+            };
             dir_snap.members.insert(
                 sk_dev.public_key(),
                 MemberProfile {
                     handle: handle.to_owned(),
                     device_name: device_name.to_owned(),
-                    member_id: None,
+                    member_id,
                 },
             );
             let dir_seq = owner_rec.directory_seq + 1;

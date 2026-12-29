@@ -17,7 +17,10 @@ use hogman_dag::{
 };
 
 use crate::registry_client::RegistryClient;
-use crate::state::{ClientStore, HotKeychainStore, KeychainStore, canonical_share_scope_key};
+use crate::state::{
+    ClientStore, HotKeychainStore, KeychainStore, PENDING_MEMBER_RESTORE_TTL_SECS,
+    PendingMemberRestore, canonical_share_scope_key,
+};
 
 use super::hostd_config::refresh_hostd_config_pen_slug_binding_locked;
 use super::resolve::resolve_host_device_selector;
@@ -944,7 +947,11 @@ pub async fn rename_member(
                 rec.pen_slug
             );
         }
-        if rec.pending_restored_member_ids.contains_key(&new_norm) {
+        if rec
+            .pending_restored_member_ids
+            .get(&new_norm)
+            .is_some_and(|p| p.is_active_at(unix_now_secs()))
+        {
             bail!(
                 "Handle '@{new_norm}' is reserved for a pending `hogman member restore` in pen '{}'; choose a different handle.",
                 rec.pen_slug
@@ -1369,6 +1376,9 @@ pub struct RestoreMemberPlan {
     pub handle: String,
     pub original_member_id: String,
     pub handles_exhausted: bool,
+    pub ttl_secs: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub existing_pending_expires_at_unix: Option<i64>,
 }
 
 /// Result returned by [`restore_member`] for `hogman member restore <handle>`.
@@ -1378,10 +1388,17 @@ pub struct RestoreMemberOutcome {
     pub pen_slug: String,
     pub handle: String,
     pub original_member_id: String,
-    pub owner_epoch: u64,
-    pub gmk_epoch: u64,
-    pub dir_seq: u64,
-    pub registry_synced: bool,
+    pub created_at_unix: i64,
+    pub expires_at_unix: i64,
+}
+
+/// Result returned by [`cancel_restore_member`] for `hogman member restore <handle> --cancel`.
+#[derive(Debug, Clone, Serialize)]
+pub struct CancelRestoreMemberOutcome {
+    pub group_id: GroupId,
+    pub pen_slug: String,
+    pub handle: String,
+    pub original_member_id: String,
 }
 
 /// Validates and previews `hogman member restore <handle>` without mutating state:
@@ -1417,7 +1434,8 @@ pub async fn plan_restore_member(
     let hydrated =
         load_or_hydrate_directory(store, keychain, &state, client_opt.as_ref(), &sk_owner).await?;
     let mut dir = hydrated.snapshot;
-    reconcile_retired_handles_with_state(&state, &mut dir, unix_now_secs());
+    let now_unix = unix_now_secs();
+    reconcile_retired_handles_with_state(&state, &mut dir, now_unix);
 
     if !dir.uses_phase_b_identity() {
         bail!(
@@ -1442,19 +1460,29 @@ pub async fn plan_restore_member(
         }
     }
 
+    let existing_pending_expires_at_unix = store
+        .get_pen(&rec.group_id)
+        .and_then(|r| r.pending_restored_member_ids.get(&norm_handle))
+        .filter(|p| p.is_active_at(now_unix) && p.member_id == original_mid)
+        .map(|p| p.expires_at_unix);
+
     Ok(RestoreMemberPlan {
         group_id: rec.group_id,
         pen_slug: rec.pen_slug,
         handle: norm_handle,
         original_member_id: hex::encode(original_mid),
         handles_exhausted: dir.handles_exhausted(),
+        ttl_secs: PENDING_MEMBER_RESTORE_TTL_SECS,
+        existing_pending_expires_at_unix,
     })
 }
 
-/// Owner-only: deliberately removes `handle` from `dir.retired_handles` (preserving
-/// `handles_exhausted_at_unix` if already latched), publishes the owner-signed directory, and
-/// records `(handle -> original_member_id)` in owner-local `pending_restored_member_ids` so the
-/// returning member's approved device inherits both their original handle AND original `member_id`.
+/// Owner-only: records a bounded 7-day owner-local [`PendingMemberRestore`] in `PenClientRecord`
+/// while keeping `handle` safely inside `dir.retired_handles` (`#6460`).
+///
+/// The handle is ONLY removed from `dir.retired_handles` atomically inside `hogman approve` after
+/// explicit handle confirmation before expiry; if the restore expires or is cancelled via
+/// [`cancel_restore_member`], `handle` remains safely retired with zero directory mutations.
 pub async fn restore_member(
     store: &mut ClientStore,
     keychain: &dyn KeychainStore,
@@ -1484,7 +1512,8 @@ pub async fn restore_member(
     let hydrated =
         load_or_hydrate_directory(store, keychain, &state, client_opt.as_ref(), &sk_owner).await?;
     let mut dir = hydrated.snapshot;
-    reconcile_retired_handles_with_state(&state, &mut dir, unix_now_secs());
+    let now_unix = unix_now_secs();
+    reconcile_retired_handles_with_state(&state, &mut dir, now_unix);
 
     if !dir.uses_phase_b_identity() {
         bail!(
@@ -1509,40 +1538,104 @@ pub async fn restore_member(
         }
     }
 
-    dir.retired_handles.remove(&norm_handle);
-    dir.validate_identity_invariants()?;
-
-    let published = publish_directory_with_state(
-        store,
-        keychain,
-        &state,
-        client_opt.as_ref(),
-        &sk_owner,
-        dir,
-        hydrated.dir_seq,
-    )
-    .await?;
-
-    let original_mid_hex = hex::encode(original_mid);
+    let expires_at_unix = now_unix
+        .checked_add(PENDING_MEMBER_RESTORE_TTL_SECS)
+        .ok_or_else(|| anyhow::anyhow!("pending member restore expiry timestamp overflow"))?;
+    let pending = PendingMemberRestore {
+        member_id: original_mid,
+        created_at_unix: now_unix,
+        expires_at_unix,
+    };
     let handle_key = norm_handle.clone();
-    let mid_val = original_mid_hex.clone();
     store.mutate_pen_atomic(&rec.group_id, |updated_rec| {
+        updated_rec.prune_expired_pending_restores(now_unix);
         updated_rec
             .pending_restored_member_ids
-            .insert(handle_key, mid_val);
+            .insert(handle_key, pending);
         Ok(())
     })?;
 
     Ok(RestoreMemberOutcome {
-        group_id: published.group_id,
-        pen_slug: published.pen_slug,
+        group_id: rec.group_id,
+        pen_slug: rec.pen_slug,
         handle: norm_handle,
-        original_member_id: original_mid_hex,
-        owner_epoch: published.owner_epoch,
-        gmk_epoch: published.gmk_epoch,
-        dir_seq: published.dir_seq,
-        registry_synced: published.registry_synced,
+        original_member_id: hex::encode(original_mid),
+        created_at_unix: now_unix,
+        expires_at_unix,
     })
+}
+
+/// Owner-only: cancels an active pending `hogman member restore <handle>` authorization, leaving
+/// `<handle>` safely retired in `dir.retired_handles` (`#6460`).
+///
+/// Prunes expired pending restores fail-closed and returns a clear error if no active pending
+/// restore exists for `<handle>`. Uses metadata-only owner custody inspection so cancelling does
+/// not require unlocking a sealed owner vault.
+pub fn cancel_restore_member(
+    store: &mut ClientStore,
+    keychain: &dyn KeychainStore,
+    pen_slug: &str,
+    handle: &str,
+) -> anyhow::Result<CancelRestoreMemberOutcome> {
+    let norm_handle = normalize_member_handle_for_write(handle)?;
+    let rec = resolve_pen(store, pen_slug)?.clone();
+    let expected_pk_owner = store
+        .load_pen_authority_log_readonly(&rec.group_id)?
+        .map_or(rec.pk_owner, |st| st.pk_owner());
+    let owner_info = keychain.inspect_owner_state(rec.group_id)?;
+    if owner_info.active_pk_owner != Some(expected_pk_owner) {
+        bail!(
+            "member restore is an owner-only action for pen '{}'",
+            rec.pen_slug
+        );
+    }
+
+    let now_unix = unix_now_secs();
+    let existing = rec.pending_restored_member_ids.get(&norm_handle).copied();
+    let has_any_expired = rec
+        .pending_restored_member_ids
+        .values()
+        .any(|p| !p.is_active_at(now_unix));
+
+    match existing {
+        Some(entry) if entry.is_active_at(now_unix) => {
+            let key = norm_handle.clone();
+            store.mutate_pen_atomic(&rec.group_id, |updated_rec| {
+                updated_rec.prune_expired_pending_restores(now_unix);
+                updated_rec.pending_restored_member_ids.remove(&key);
+                Ok(())
+            })?;
+            Ok(CancelRestoreMemberOutcome {
+                group_id: rec.group_id,
+                pen_slug: rec.pen_slug,
+                handle: norm_handle,
+                original_member_id: hex::encode(entry.member_id),
+            })
+        }
+        Some(_) => {
+            // Entry existed but already expired: prune fail-closed and report clearly.
+            store.mutate_pen_atomic(&rec.group_id, |updated_rec| {
+                updated_rec.prune_expired_pending_restores(now_unix);
+                Ok(())
+            })?;
+            bail!(
+                "no active pending restore exists for '@{norm_handle}' in pen '{}' (previous restore window already expired and was removed; '@{norm_handle}' remains retired)",
+                rec.pen_slug
+            );
+        }
+        None => {
+            if has_any_expired {
+                store.mutate_pen_atomic(&rec.group_id, |updated_rec| {
+                    updated_rec.prune_expired_pending_restores(now_unix);
+                    Ok(())
+                })?;
+            }
+            bail!(
+                "no pending restore exists for '@{norm_handle}' in pen '{}'",
+                rec.pen_slug
+            );
+        }
+    }
 }
 
 /// Lists all shares currently present in `pen_or_group_id`'s locally decrypted directory.

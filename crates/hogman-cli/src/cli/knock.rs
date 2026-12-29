@@ -27,18 +27,19 @@ use crate::ops::load_or_hydrate_directory;
 use crate::ops::pobox_door::{
     DEFAULT_KNOCK_POLL_INTERVAL, DEFAULT_KNOCK_WAIT_DURATION, KNOCK_WAIT_TIMEOUT_MANUAL_SYNC_MSG,
     KNOCK_WAIT_TIMEOUT_MSG, KnockWaitOutcome, OWN_DEVICE_HANDLE_FLAG_ERR,
-    OWN_DEVICE_SERVER_FLAG_ERR, OpenedPoboxDoor, OwnerRequestAction, SubmittedKnock,
-    VerifiedPoboxDrop, ack_pobox_door_drops, approve_pobox_join_drop,
+    OWN_DEVICE_SERVER_FLAG_ERR, OpenedPoboxDoor, OwnerRequestAction, PendingRestoreStatus,
+    SubmittedKnock, VerifiedPoboxDrop, ack_pobox_door_drops, approve_pobox_join_drop,
     approve_pobox_owner_own_device_drop, backfill_join_drop_directory_if_missing,
     backfill_owner_own_device_directory_if_missing, close_pobox_door, fetch_and_verify_door_drops,
     fetch_and_verify_door_for_knock, format_duration_brief, forward_device_add_to_owner,
-    list_pobox_owner_requests, open_pobox_door, parse_door_id_hex, parse_pobox_door_ttl,
-    poll_knock_pickup, process_pobox_owner_request, reconstruct_persisted_door,
-    resolve_door_opener_key, submit_verified_pobox_knock, sweep_expired_doors, verify_typed_sas,
+    inspect_pending_restore_for_handle, list_pobox_owner_requests, open_pobox_door,
+    parse_door_id_hex, parse_pobox_door_ttl, poll_knock_pickup, process_pobox_owner_request,
+    reconstruct_persisted_door, resolve_door_opener_key, submit_verified_pobox_knock,
+    sweep_expired_doors, verify_typed_sas,
 };
 use crate::ops::{
-    load_or_init_master_seed, load_owner_secret_key_opt, resolve_pen,
-    sync_authority_state_from_registry, unix_now_secs,
+    load_or_init_master_seed, load_owner_secret_key_opt, reconcile_retired_handles_with_state,
+    resolve_pen, sync_authority_state_from_registry, unix_now_secs,
 };
 use crate::registry_client::RegistryClient;
 use crate::state::{
@@ -1672,6 +1673,9 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
                 .await?;
         let mut hydrated =
             load_or_hydrate_directory(&store, &keychain, &state, Some(&client), &sk_opener).await?;
+        if batch.door_kind == DoorKind::JoinPen {
+            reconcile_retired_handles_with_state(&state, &mut hydrated.snapshot, unix_now_secs());
+        }
         let owner_handle = hydrated
             .snapshot
             .members
@@ -1970,6 +1974,59 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
                         } else {
                             false
                         };
+                        let confirmed_restore_handle = if hydrated.snapshot.uses_phase_b_identity()
+                            && hydrated
+                                .snapshot
+                                .retired_handles
+                                .contains_key(&normalized_handle)
+                        {
+                            let now_unix = unix_now_secs();
+                            match store.get_pen(&rec.group_id).map_or(
+                                PendingRestoreStatus::None,
+                                |r| {
+                                    inspect_pending_restore_for_handle(
+                                        r,
+                                        &hydrated.snapshot,
+                                        &state,
+                                        &normalized_handle,
+                                        now_unix,
+                                    )
+                                },
+                            ) {
+                                PendingRestoreStatus::Active(pending) => {
+                                    if shown_any_prompt {
+                                        io.write_prompt("\n")?;
+                                    }
+                                    shown_any_prompt = true;
+                                    let safe_handle = sanitize_cli_display(&normalized_handle);
+                                    let mid_hex = hex::encode(pending.member_id);
+                                    io.write_prompt(&format!(
+                                        "WARNING: This approval RESTORES @{safe_handle}'s original identity (member_id {mid_hex}): they will inherit all app accounts keyed to @{safe_handle}.\n\n"
+                                    ))?;
+                                    let prompt = format!(
+                                        "Type '{safe_handle}' to confirm restoring @{safe_handle}'s original identity [anything else skips]: "
+                                    );
+                                    match prompt_exact_token(io, &prompt, &normalized_handle)? {
+                                        PromptOutcome::Matched(_) => {
+                                            Some(normalized_handle.clone())
+                                        }
+                                        PromptOutcome::Mismatch => {
+                                            io.write_prompt(
+                                                "Restore handle confirmation mismatch; skipping backfill.\n",
+                                            )?;
+                                            continue;
+                                        }
+                                        PromptOutcome::Eof => {
+                                            hit_eof = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
                         let sk_owner = cached_sk_owner.as_ref().expect("JoinPen unlocked sk_owner");
                         match backfill_join_drop_directory_if_missing(
                             &mut store,
@@ -1983,6 +2040,7 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
                             normalized_handle.clone(),
                             drop.knock.device_name.clone(),
                             confirm_owner_handle,
+                            confirmed_restore_handle.as_deref(),
                         )
                         .await
                         {
@@ -2009,6 +2067,63 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
                         continue;
                     }
 
+                    let now_unix = unix_now_secs();
+                    let active_pending_restore = if hydrated.snapshot.uses_phase_b_identity()
+                        && hydrated
+                            .snapshot
+                            .retired_handles
+                            .contains_key(&normalized_handle)
+                    {
+                        let status = store.get_pen(&rec.group_id).map_or(
+                            PendingRestoreStatus::None,
+                            |r| {
+                                inspect_pending_restore_for_handle(
+                                    r,
+                                    &hydrated.snapshot,
+                                    &state,
+                                    &normalized_handle,
+                                    now_unix,
+                                )
+                            },
+                        );
+                        match status {
+                            PendingRestoreStatus::Active(pending) => Some(pending),
+                            PendingRestoreStatus::Expired => {
+                                store.mutate_pen_atomic(&rec.group_id, |updated_rec| {
+                                    updated_rec.prune_expired_pending_restores(now_unix);
+                                    Ok(())
+                                })?;
+                                bail!(
+                                    "Handle '@{normalized_handle}' was previously retired in pen '{}' and its 7-day `hogman member restore` window expired; refusing to approve. Run `hogman member restore {normalized_handle} --pen {}` again if you still intend to restore the returning member, or have them choose a different handle.",
+                                    rec.pen_slug,
+                                    rec.pen_slug
+                                );
+                            }
+                            PendingRestoreStatus::Stale => {
+                                let key = normalized_handle.clone();
+                                store.mutate_pen_atomic(&rec.group_id, |updated_rec| {
+                                    updated_rec.prune_expired_pending_restores(now_unix);
+                                    updated_rec.pending_restored_member_ids.remove(&key);
+                                    Ok(())
+                                })?;
+                                bail!(
+                                    "Handle '@{normalized_handle}' was previously retired in pen '{}' and cannot be reused (prevents account-takeover collisions in apps using X-Hogman-Handle). Choose a different handle, or run `hogman member restore {normalized_handle} --pen {}` to deliberately restore the returning member.",
+                                    rec.pen_slug,
+                                    rec.pen_slug
+                                );
+                            }
+                            PendingRestoreStatus::None => {
+                                bail!(
+                                    "Handle '@{normalized_handle}' was previously retired in pen '{}' and cannot be reused (prevents account-takeover collisions in apps using X-Hogman-Handle). Choose a different handle, or run `hogman member restore {normalized_handle} --pen {}` to deliberately restore the returning member.",
+                                    rec.pen_slug,
+                                    rec.pen_slug
+                                );
+                            }
+                        }
+                    } else {
+                        None
+                    };
+
                     if shown_any_prompt {
                         io.write_prompt("\n")?;
                     }
@@ -2032,6 +2147,13 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
                         Some(join_role),
                         io.use_stderr_color(),
                     ))?;
+                    if let Some(pending) = active_pending_restore {
+                        let safe_handle = sanitize_cli_display(&normalized_handle);
+                        let mid_hex = hex::encode(pending.member_id);
+                        io.write_prompt(&format!(
+                            "\nWARNING: This approval RESTORES @{safe_handle}'s original identity (member_id {mid_hex}): they will inherit all app accounts keyed to @{safe_handle}.\n\n"
+                        ))?;
+                    }
                     match prompt_sas_confirm_outcome(io)? {
                         PromptOutcome::Matched(_) => {}
                         PromptOutcome::Mismatch => {
@@ -2043,6 +2165,29 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
                             break;
                         }
                     }
+
+                    let confirmed_restore_handle = if let Some(pending) = active_pending_restore {
+                        let safe_handle = sanitize_cli_display(&normalized_handle);
+                        let mid_hex = hex::encode(pending.member_id);
+                        let prompt = format!(
+                            "Type '{safe_handle}' to confirm restoring @{safe_handle}'s original identity (member_id {mid_hex}) [anything else skips]: "
+                        );
+                        match prompt_exact_token(io, &prompt, &normalized_handle)? {
+                            PromptOutcome::Matched(_) => Some(normalized_handle.clone()),
+                            PromptOutcome::Mismatch => {
+                                io.write_prompt(
+                                    "Restore handle confirmation mismatch; skipping drop.\n",
+                                )?;
+                                continue;
+                            }
+                            PromptOutcome::Eof => {
+                                hit_eof = true;
+                                break;
+                            }
+                        }
+                    } else {
+                        None
+                    };
 
                     let confirm_owner_handle = if is_owner_collision {
                         io.write_prompt(&format!(
@@ -2078,6 +2223,7 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
                         client_only,
                         None,
                         confirm_owner_handle,
+                        confirmed_restore_handle.as_deref(),
                         close_door_after,
                         no_auto_renew,
                     )
@@ -5541,6 +5687,7 @@ mod tests {
                 false,
                 None,
                 false,
+                None,
                 false,
                 false,
             )
@@ -5764,6 +5911,7 @@ mod tests {
                 false,
                 None,
                 false,
+                None,
                 false,
                 false,
             ))
@@ -6997,6 +7145,367 @@ mod tests {
                 a2_dir.members[&a2_sub.device_pubkey].device_name,
                 "alice-phone"
             );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn v0215_cli_approve_member_restore_warning_confirmation_cancel_expiry_and_exhausted() {
+        Box::pin(async {
+            use crate::ops::{
+                cancel_restore_member, kick_devices, restore_member, upgrade_pen_format,
+            };
+            use crate::state::PendingMemberRestore;
+            use hogman_dag::MAX_RETIRED_HANDLES;
+
+            let fx = setup_local_pen_fixture().await;
+            let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
+
+            // Upgrade fixture pen to Phase-B.
+            {
+                let mut o_store = ClientStore::open(fx.owner_dir.path().to_path_buf()).unwrap();
+                let o_kc = open_device_keychains(fx.owner_dir.path()).unwrap();
+                upgrade_pen_format(&mut o_store, &o_kc, "farm", false, true)
+                    .await
+                    .unwrap();
+            }
+
+            // Open multi-drop JoinPen door.
+            let mut open_io = ScriptedIo::new(&[]);
+            let opened = Box::pin(run_pobox_open(
+                fx.owner_dir.path(),
+                true,
+                false,
+                Some("farm"),
+                Some("1h"),
+                Some(20),
+                false,
+                &mut open_io,
+            ))
+            .await
+            .unwrap();
+
+            // 1. Enroll `carol`, record `carol_mid`, then kick her -> retires `("carol", carol_mid)`.
+            let c1_dir = LocalTestDir::new("rest-c1");
+            let mut c1_store = ClientStore::open(c1_dir.path().to_path_buf()).unwrap();
+            let c1_kc = open_device_keychains(c1_dir.path()).unwrap();
+            let c1_sub = Box::pin(crate::ops::pobox_door::submit_pobox_knock(
+                &mut c1_store,
+                &c1_kc,
+                &client,
+                &opened.door_key,
+                "carol",
+                "carol-old",
+                true,
+                true,
+            ))
+            .await
+            .unwrap();
+            let mut io_c1 = ScriptedIo::new(&["y\n"]);
+            assert_eq!(
+                Box::pin(run_pobox_approve(
+                    fx.owner_dir.path(),
+                    true,
+                    false,
+                    Some("farm"),
+                    None,
+                    false,
+                    &mut io_c1,
+                ))
+                .await
+                .unwrap(),
+                1
+            );
+
+            let carol_mid = {
+                let mut o_store = ClientStore::open(fx.owner_dir.path().to_path_buf()).unwrap();
+                let o_kc = open_device_keychains(fx.owner_dir.path()).unwrap();
+                let gid = o_store.find_by_slug("farm").unwrap().group_id;
+                let mid = o_store
+                    .get_pen(&gid)
+                    .unwrap()
+                    .directory
+                    .as_ref()
+                    .unwrap()
+                    .members[&c1_sub.device_pubkey]
+                    .member_id
+                    .expect("carol Phase-B member_id");
+                kick_devices(&mut o_store, &o_kc, "farm", &[c1_sub.device_pubkey], true)
+                    .await
+                    .unwrap();
+                fx.mock.lock().unwrap().directory_cbor = None;
+                restore_member(&mut o_store, &o_kc, "farm", "carol", false, true)
+                    .await
+                    .unwrap();
+                // Handle MUST remain inside `dir.retired_handles` while restore is pending!
+                assert_eq!(
+                    o_store
+                        .get_pen(&gid)
+                        .unwrap()
+                        .directory
+                        .as_ref()
+                        .unwrap()
+                        .retired_handles
+                        .get("carol"),
+                    Some(&mid)
+                );
+                mid
+            };
+            let carol_mid_hex = hex::encode(carol_mid);
+
+            // 2. Returning `carol` knocks!
+            let c2_dir = LocalTestDir::new("rest-c2");
+            let mut c2_store = ClientStore::open(c2_dir.path().to_path_buf()).unwrap();
+            let c2_kc = open_device_keychains(c2_dir.path()).unwrap();
+            let c2_sub = Box::pin(crate::ops::pobox_door::submit_pobox_knock(
+                &mut c2_store,
+                &c2_kc,
+                &client,
+                &opened.door_key,
+                "carol",
+                "carol-new",
+                true,
+                true,
+            ))
+            .await
+            .unwrap();
+
+            // 2a. Wrong handle confirmation after SAS (`y`, then `"wrong"`) MUST fail closed (skip)!
+            let mut io_wrong = ScriptedIo::new(&["y\n", "wrong\n"]);
+            assert_eq!(
+                Box::pin(run_pobox_approve(
+                    fx.owner_dir.path(),
+                    true,
+                    false,
+                    Some("farm"),
+                    None,
+                    false,
+                    &mut io_wrong,
+                ))
+                .await
+                .unwrap(),
+                0
+            );
+            let expected_warn = format!(
+                "WARNING: This approval RESTORES @carol's original identity (member_id {carol_mid_hex}): they will inherit all app accounts keyed to @carol."
+            );
+            let warn_pos = io_wrong
+                .prompts
+                .find(&expected_warn)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "expected restore warning in prompts:\n{}",
+                        io_wrong.prompts
+                    )
+                });
+            let sas_pos = io_wrong
+                .prompts
+                .find("[y/N]")
+                .expect("SAS prompt must appear");
+            assert!(
+                warn_pos < sas_pos,
+                "restore warning MUST appear BEFORE SAS confirmation prompt:\n{}",
+                io_wrong.prompts
+            );
+            assert!(
+                io_wrong
+                    .prompts
+                    .contains("Restore handle confirmation mismatch"),
+                "expected mismatch message:\n{}",
+                io_wrong.prompts
+            );
+
+            // 2b. EOF at handle confirmation prompt MUST fail closed with an error!
+            let mut io_eof = ScriptedIo::new(&["y\n"]);
+            let eof_err = Box::pin(run_pobox_approve(
+                fx.owner_dir.path(),
+                true,
+                false,
+                Some("farm"),
+                None,
+                false,
+                &mut io_eof,
+            ))
+            .await
+            .expect_err("EOF at restore handle confirmation must fail closed");
+            assert!(
+                eof_err.to_string().contains("EOF"),
+                "expected EOF error, got: {eof_err}"
+            );
+
+            // 2c. Valid confirmation (`y` + exact `"carol"`) succeeds -> atomically removes `"carol"`
+            //     from `dir.retired_handles`, binds `carol_mid`, and deletes pending entry!
+            let mut io_ok = ScriptedIo::new(&["y\n", "carol\n"]);
+            assert_eq!(
+                Box::pin(run_pobox_approve(
+                    fx.owner_dir.path(),
+                    true,
+                    false,
+                    Some("farm"),
+                    None,
+                    false,
+                    &mut io_ok,
+                ))
+                .await
+                .unwrap(),
+                1
+            );
+            {
+                let o_store = ClientStore::open(fx.owner_dir.path().to_path_buf()).unwrap();
+                let rec = o_store.find_by_slug("farm").unwrap();
+                let dir = rec.directory.as_ref().unwrap();
+                assert_eq!(dir.members[&c2_sub.device_pubkey].member_id, Some(carol_mid));
+                assert!(!dir.retired_handles.contains_key("carol"));
+                assert!(!rec.pending_restored_member_ids.contains_key("carol"));
+            }
+
+            // 3. Kick `carol` again -> authorize restore -> `--cancel` (`cancel_restore_member`)!
+            //    Second `--cancel` errors cleanly; subsequent knock is refused as a retired handle!
+            {
+                let mut o_store = ClientStore::open(fx.owner_dir.path().to_path_buf()).unwrap();
+                let o_kc = open_device_keychains(fx.owner_dir.path()).unwrap();
+                kick_devices(&mut o_store, &o_kc, "farm", &[c2_sub.device_pubkey], true)
+                    .await
+                    .unwrap();
+                fx.mock.lock().unwrap().directory_cbor = None;
+                restore_member(&mut o_store, &o_kc, "farm", "carol", false, true)
+                    .await
+                    .unwrap();
+                let cancelled = cancel_restore_member(&mut o_store, &o_kc, "farm", "carol")
+                    .expect("cancel active restore must succeed");
+                assert_eq!(cancelled.original_member_id, carol_mid_hex);
+                let second_cancel = cancel_restore_member(&mut o_store, &o_kc, "farm", "carol")
+                    .expect_err("second cancel with no pending restore must fail cleanly");
+                assert!(second_cancel.to_string().contains("no pending restore"));
+            }
+
+            let c3_dir = LocalTestDir::new("rest-c3");
+            let mut c3_store = ClientStore::open(c3_dir.path().to_path_buf()).unwrap();
+            let c3_kc = open_device_keychains(c3_dir.path()).unwrap();
+            let _c3_sub = Box::pin(crate::ops::pobox_door::submit_pobox_knock(
+                &mut c3_store,
+                &c3_kc,
+                &client,
+                &opened.door_key,
+                "carol",
+                "carol-after-cancel",
+                true,
+                true,
+            ))
+            .await
+            .unwrap();
+            let mut io_cancelled = ScriptedIo::new(&["y\n", "carol\n"]);
+            let cancelled_err = Box::pin(run_pobox_approve(
+                fx.owner_dir.path(),
+                true,
+                false,
+                Some("farm"),
+                None,
+                false,
+                &mut io_cancelled,
+            ))
+            .await
+            .expect_err("knock after --cancel must be refused as retired handle");
+            assert!(
+                cancelled_err.to_string().contains("previously retired"),
+                "unexpected cancelled knock error: {cancelled_err}"
+            );
+
+            // 4. Expired pending restore (`now_unix >= expires_at_unix`) -> pruned & fails closed!
+            {
+                let mut o_store = ClientStore::open(fx.owner_dir.path().to_path_buf()).unwrap();
+                let gid = o_store.find_by_slug("farm").unwrap().group_id;
+                let now = unix_now_secs();
+                o_store
+                    .mutate_pen_atomic(&gid, |r| {
+                        r.pending_restored_member_ids.insert(
+                            "carol".to_owned(),
+                            PendingMemberRestore {
+                                member_id: carol_mid,
+                                created_at_unix: now - 9 * 86_400,
+                                expires_at_unix: now - 2 * 86_400,
+                            },
+                        );
+                        Ok(())
+                    })
+                    .unwrap();
+            }
+            let mut io_expired = ScriptedIo::new(&["y\n", "carol\n"]);
+            let expired_err = Box::pin(run_pobox_approve(
+                fx.owner_dir.path(),
+                true,
+                false,
+                Some("farm"),
+                None,
+                false,
+                &mut io_expired,
+            ))
+            .await
+            .expect_err("expired pending restore must fail closed");
+            assert!(
+                expired_err.to_string().contains("expired")
+                    && expired_err.to_string().contains("previously retired"),
+                "unexpected expired restore error: {expired_err}"
+            );
+            {
+                let o_store = ClientStore::open(fx.owner_dir.path().to_path_buf()).unwrap();
+                assert!(
+                    !o_store
+                        .find_by_slug("farm")
+                        .unwrap()
+                        .pending_restored_member_ids
+                        .contains_key("carol"),
+                    "expired pending restore must be pruned"
+                );
+            }
+
+            // 5. Active restore works even when `dir.handles_exhausted() == true` (512 retired handles + latch)!
+            {
+                let mut o_store = ClientStore::open(fx.owner_dir.path().to_path_buf()).unwrap();
+                let o_kc = open_device_keychains(fx.owner_dir.path()).unwrap();
+                let rec = o_store.find_by_slug("farm").unwrap().clone();
+                let mut dir = rec.directory.clone().unwrap();
+                let mut idx = 0u16;
+                while dir.retired_handles.len() < MAX_RETIRED_HANDLES {
+                    idx += 1;
+                    let mut mid = [0u8; 16];
+                    mid[0..2].copy_from_slice(&idx.to_be_bytes());
+                    mid[15] = 0x55;
+                    dir.retired_handles.insert(format!("fill{idx:04}"), mid);
+                }
+                dir.handles_exhausted_at_unix = Some(1_780_000_000);
+                crate::ops::publish_directory(&mut o_store, &o_kc, "farm", dir, false, true)
+                    .await
+                    .unwrap();
+                restore_member(&mut o_store, &o_kc, "farm", "carol", false, true)
+                    .await
+                    .unwrap();
+            }
+            let mut io_exhausted = ScriptedIo::new(&["y\n", "carol\n"]);
+            assert_eq!(
+                Box::pin(run_pobox_approve(
+                    fx.owner_dir.path(),
+                    true,
+                    false,
+                    Some("farm"),
+                    None,
+                    false,
+                    &mut io_exhausted,
+                ))
+                .await
+                .unwrap(),
+                1
+            );
+            let o_store_final = ClientStore::open(fx.owner_dir.path().to_path_buf()).unwrap();
+            let dir_final = o_store_final
+                .find_by_slug("farm")
+                .unwrap()
+                .directory
+                .as_ref()
+                .unwrap();
+            assert_eq!(dir_final.retired_handles.len(), MAX_RETIRED_HANDLES - 1);
+            assert_eq!(dir_final.handles_exhausted_at_unix, Some(1_780_000_000));
+            assert!(!dir_final.retired_handles.contains_key("carol"));
         })
         .await;
     }

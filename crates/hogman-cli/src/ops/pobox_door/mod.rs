@@ -59,10 +59,10 @@ pub(crate) use approve::{
     backfill_join_drop_directory_if_missing, backfill_owner_own_device_directory_if_missing,
 };
 pub use approve::{
-    ForwardedDeviceAdd, OwnerRequestAction, OwnerRequestsBatch, PoboxApprovedDevice,
-    VerifiedOwnerDeviceAdd, ack_pobox_door_drops, approve_pobox_join_drop,
+    ForwardedDeviceAdd, OwnerRequestAction, OwnerRequestsBatch, PendingRestoreStatus,
+    PoboxApprovedDevice, VerifiedOwnerDeviceAdd, ack_pobox_door_drops, approve_pobox_join_drop,
     approve_pobox_owner_own_device_drop, approve_pobox_owner_requests, forward_device_add_to_owner,
-    list_pobox_owner_requests, process_pobox_owner_request,
+    inspect_pending_restore_for_handle, list_pobox_owner_requests, process_pobox_owner_request,
 };
 pub use knock::{
     DoorDropsBatch, KnockWaitOutcome, OWN_DEVICE_HANDLE_FLAG_ERR, OWN_DEVICE_SERVER_FLAG_ERR,

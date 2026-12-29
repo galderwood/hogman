@@ -1071,20 +1071,24 @@ pub enum MemberCommand {
         offline: bool,
     },
 
-    /// Owner-only: restore a previously retired member handle (and its original `member_id`) for deliberate re-enrollment.
+    /// Owner-only: authorize (or `--cancel`) restoring a previously retired member handle and its original `member_id` for 7 days.
     Restore {
-        /// Retired member handle to restore.
+        /// Retired member handle to restore (or cancel pending restore for).
         handle: String,
 
         /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
         #[arg(long)]
         pen: Option<String>,
 
+        /// Cancel an active pending restore for `<handle>` (leaves `<handle>` safely retired).
+        #[arg(long, conflicts_with = "yes")]
+        cancel: bool,
+
         /// Confirm restoration non-interactively.
         #[arg(short = 'y', long)]
         yes: bool,
 
-        /// Persist updated directory locally without PUTting to `hogman-registry`.
+        /// Validate against local state without syncing from `hogman-registry`.
         #[arg(long, hide = true)]
         offline: bool,
     },

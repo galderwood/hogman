@@ -26,17 +26,18 @@ use zeroize::Zeroizing;
 
 pub(crate) use crate::ops::pobox_door::parse_door_id_hex;
 use crate::ops::pobox_door::{
-    ForwardedDeviceAdd, OwnerRequestAction, PoboxApprovedDevice, VerifiedOwnerDeviceAdd,
-    VerifiedPoboxDrop, ack_pobox_door_drops, approve_pobox_join_drop,
+    ForwardedDeviceAdd, OwnerRequestAction, PendingRestoreStatus, PoboxApprovedDevice,
+    VerifiedOwnerDeviceAdd, VerifiedPoboxDrop, ack_pobox_door_drops, approve_pobox_join_drop,
     approve_pobox_owner_own_device_drop, backfill_join_drop_directory_if_missing,
     backfill_owner_own_device_directory_if_missing, close_pobox_door, fetch_and_verify_door_drops,
-    forward_device_add_to_owner, list_pobox_owner_requests, open_pobox_door,
-    process_pobox_owner_request, reconstruct_persisted_door, resolve_door_opener_key,
-    sweep_expired_doors, validate_max_drops, verify_typed_sas,
+    forward_device_add_to_owner, inspect_pending_restore_for_handle, list_pobox_owner_requests,
+    open_pobox_door, process_pobox_owner_request, reconstruct_persisted_door,
+    resolve_door_opener_key, sweep_expired_doors, validate_max_drops, verify_typed_sas,
 };
 use crate::ops::{
-    load_or_hydrate_directory, load_or_init_master_seed, load_owner_secret_key_opt, resolve_pen,
-    sync_authority_state_from_registry, unix_now_secs,
+    load_or_hydrate_directory, load_or_init_master_seed, load_owner_secret_key_opt,
+    reconcile_retired_handles_with_state, resolve_pen, sync_authority_state_from_registry,
+    unix_now_secs,
 };
 use crate::registry_client::{RegistryClient, RegistryClientError};
 use crate::state::{
@@ -601,6 +602,7 @@ impl DoorController for PoboxDoorController {
                     knock_id,
                     client_only,
                     confirm_owner_handle,
+                    confirm_restore_handle,
                 } => {
                     let (drop, group_id, door_kind, max_drops, pen_slug, poll_resolve_lock) = {
                         let Some(ref sess) = self.active else {
@@ -668,6 +670,7 @@ impl DoorController for PoboxDoorController {
                                 client_only,
                                 None,
                                 confirm_owner_handle,
+                                confirm_restore_handle.as_deref(),
                                 close_door_after,
                                 false,
                             )
@@ -968,8 +971,11 @@ async fn poll_door_once(
 
     let (state, _) =
         sync_authority_state_from_registry(&mut store, &client, &sk_opener, &args.group_id).await?;
-    let hydrated =
+    let mut hydrated =
         load_or_hydrate_directory(&store, &keychain, &state, Some(&client), &sk_opener).await?;
+    if args.door_kind == DoorKind::JoinPen {
+        reconcile_retired_handles_with_state(&state, &mut hydrated.snapshot, now_unix);
+    }
     let owner_handle = hydrated
         .snapshot
         .members
@@ -1022,23 +1028,67 @@ async fn poll_door_once(
         if dismissed.contains(&knock_id) || next_pending.contains_key(&knock_id) {
             continue;
         }
-        let (display_handle, is_owner_handle_collision) = match args.door_kind {
-            DoorKind::JoinPen => {
-                let Ok(norm_handle) = normalize_member_handle_for_write(&drop.knock.handle) else {
-                    stale_or_invalid_ids.push(drop.drop_id);
-                    continue;
-                };
-                let collision = owner_handle.as_deref() == Some(norm_handle.as_str());
-                (drop.knock.handle.clone(), collision)
-            }
-            DoorKind::AddOwnDevice => (
-                own_member_handle
-                    .clone()
-                    .unwrap_or_else(|| drop.knock.handle.clone()),
-                false,
-            ),
-        };
-        let warning = if is_owner_handle_collision {
+        let (display_handle, is_owner_handle_collision, pending_restore_member_id, retired_warning) =
+            match args.door_kind {
+                DoorKind::JoinPen => {
+                    let Ok(norm_handle) = normalize_member_handle_for_write(&drop.knock.handle)
+                    else {
+                        stale_or_invalid_ids.push(drop.drop_id);
+                        continue;
+                    };
+                    let collision = owner_handle.as_deref() == Some(norm_handle.as_str());
+                    let (restore_mid, retired_warn) = if hydrated.snapshot.uses_phase_b_identity()
+                        && hydrated.snapshot.retired_handles.contains_key(&norm_handle)
+                    {
+                        match inspect_pending_restore_for_handle(
+                            &rec,
+                            &hydrated.snapshot,
+                            &state,
+                            &norm_handle,
+                            now_unix,
+                        ) {
+                            PendingRestoreStatus::Active(pending) => {
+                                let mid_hex = hex::encode(pending.member_id);
+                                let warn = format!(
+                                    "WARNING: RESTORES @{norm_handle}'s original identity (member_id {mid_hex}) — they will inherit all app accounts keyed to @{norm_handle}."
+                                );
+                                (Some(mid_hex), Some(warn))
+                            }
+                            PendingRestoreStatus::Expired => (
+                                None,
+                                Some(format!(
+                                    "Retired handle '@{norm_handle}': 7-day restore window expired (approval will fail closed)."
+                                )),
+                            ),
+                            PendingRestoreStatus::None | PendingRestoreStatus::Stale => (
+                                None,
+                                Some(format!(
+                                    "Retired handle '@{norm_handle}': cannot reuse without `hogman member restore {norm_handle}` (approval will fail closed)."
+                                )),
+                            ),
+                        }
+                    } else {
+                        (None, None)
+                    };
+                    (
+                        drop.knock.handle.clone(),
+                        collision,
+                        restore_mid,
+                        retired_warn,
+                    )
+                }
+                DoorKind::AddOwnDevice => (
+                    own_member_handle
+                        .clone()
+                        .unwrap_or_else(|| drop.knock.handle.clone()),
+                    false,
+                    None,
+                    None,
+                ),
+            };
+        let warning = if let Some(rw) = retired_warning {
+            Some(rw)
+        } else if is_owner_handle_collision {
             Some(
                 "WARNING: knock uses the owner's handle; host/server role forced OFF (requires OWNER-HANDLE after SAS)."
                     .to_owned(),
@@ -1059,6 +1109,7 @@ async fn poll_door_once(
             sas_code: drop.sas.clone(),
             warning,
             is_owner_own_device: is_owner_handle_collision,
+            pending_restore_member_id,
         });
         next_pending.insert(knock_id, drop);
     }
@@ -1102,6 +1153,7 @@ pub(crate) struct InspectedJoinDrop {
     pub knock_id: String,
     pub drop: VerifiedPoboxDrop,
     pub is_owner_handle_collision: bool,
+    pub pending_restore_member_id: Option<String>,
     pub needs_backfill_only: bool,
 }
 
@@ -1140,6 +1192,7 @@ impl PendingApprovalsSnapshot {
                     device_name: d.drop.knock.device_name,
                     fingerprint: d.drop.fingerprint,
                     is_owner_handle_collision: d.is_owner_handle_collision,
+                    pending_restore_member_id: d.pending_restore_member_id,
                 });
             } else {
                 items.push(PendingRequestItem::JoinDrop {
@@ -1151,6 +1204,7 @@ impl PendingApprovalsSnapshot {
                     wants_host: d.drop.knock.wants_host && !d.is_owner_handle_collision,
                     sas_code: d.drop.sas,
                     is_owner_handle_collision: d.is_owner_handle_collision,
+                    pending_restore_member_id: d.pending_restore_member_id,
                     from_live_door: false,
                 });
             }
@@ -1236,6 +1290,10 @@ pub(crate) async fn inspect_pen_pending_approvals(
 
     let mut hydrated =
         load_or_hydrate_directory(&store, &keychain, &state, Some(&client), sync_sk).await?;
+    let inspect_now_unix = unix_now_secs();
+    if is_owner {
+        reconcile_retired_handles_with_state(&state, &mut hydrated.snapshot, inspect_now_unix);
+    }
     let own_handle = hydrated
         .snapshot
         .members
@@ -1305,6 +1363,26 @@ pub(crate) async fn inspect_pen_pending_approvals(
                     };
                     let is_owner_handle_collision =
                         owner_handle.as_deref() == Some(norm_handle.as_str());
+                    let pending_restore_member_id = if hydrated.snapshot.uses_phase_b_identity()
+                        && hydrated.snapshot.retired_handles.contains_key(&norm_handle)
+                    {
+                        match inspect_pending_restore_for_handle(
+                            &rec,
+                            &hydrated.snapshot,
+                            &state,
+                            &norm_handle,
+                            inspect_now_unix,
+                        ) {
+                            PendingRestoreStatus::Active(pending) => {
+                                Some(hex::encode(pending.member_id))
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    };
+                    let handle_is_retired = hydrated.snapshot.uses_phase_b_identity()
+                        && hydrated.snapshot.retired_handles.contains_key(&norm_handle);
                     if state.active_devices().contains_key(&drop.knock.pk_device) {
                         if hydrated
                             .snapshot
@@ -1316,7 +1394,8 @@ pub(crate) async fn inspect_pen_pending_approvals(
                             }
                             continue;
                         }
-                        if auto_handle_recovery && !is_owner_handle_collision {
+                        if auto_handle_recovery && !is_owner_handle_collision && !handle_is_retired
+                        {
                             let sk_owner = owner_sk_opt.as_ref().expect("is_owner");
                             if let Ok(Some(_)) = backfill_join_drop_directory_if_missing(
                                 &mut store,
@@ -1330,6 +1409,7 @@ pub(crate) async fn inspect_pen_pending_approvals(
                                 norm_handle.clone(),
                                 drop.knock.device_name.clone(),
                                 false,
+                                None,
                             )
                             .await
                             {
@@ -1347,6 +1427,7 @@ pub(crate) async fn inspect_pen_pending_approvals(
                             knock_id,
                             drop,
                             is_owner_handle_collision,
+                            pending_restore_member_id,
                             needs_backfill_only: true,
                         });
                     } else {
@@ -1355,6 +1436,7 @@ pub(crate) async fn inspect_pen_pending_approvals(
                             knock_id,
                             drop,
                             is_owner_handle_collision,
+                            pending_restore_member_id,
                             needs_backfill_only: false,
                         });
                     }
@@ -1473,6 +1555,7 @@ pub(crate) async fn commit_pobox_join_approval(
     knock_id: &str,
     client_only: bool,
     confirm_owner_handle: bool,
+    confirmed_restore_handle: Option<&str>,
     owner_unlock_cache: &Arc<OwnerUnlockCache>,
 ) -> anyhow::Result<(PoboxApprovedDevice, bool)> {
     let door_id = parse_door_id_hex(door_id_hex)?;
@@ -1503,6 +1586,7 @@ pub(crate) async fn commit_pobox_join_approval(
         client_only,
         None,
         confirm_owner_handle,
+        confirmed_restore_handle,
         close_door_after,
         false,
     )
@@ -1555,6 +1639,7 @@ pub(crate) async fn decline_pobox_door_drop(
     Ok(deleted > 0)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn commit_pobox_join_backfill(
     state_dir: &Path,
     allow_insecure_http: bool,
@@ -1562,6 +1647,7 @@ pub(crate) async fn commit_pobox_join_backfill(
     door_id_hex: &str,
     knock_id: &str,
     confirm_owner_handle: bool,
+    confirmed_restore_handle: Option<&str>,
     owner_unlock_cache: &Arc<OwnerUnlockCache>,
 ) -> anyhow::Result<Option<(String, String, u64)>> {
     let door_id = parse_door_id_hex(door_id_hex)?;
@@ -1597,6 +1683,7 @@ pub(crate) async fn commit_pobox_join_backfill(
         norm_handle.clone(),
         drop.knock.device_name.clone(),
         confirm_owner_handle,
+        confirmed_restore_handle,
     )
     .await?;
     if res.is_some()

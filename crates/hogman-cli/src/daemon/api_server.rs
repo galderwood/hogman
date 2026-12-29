@@ -2324,6 +2324,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn v0215_api_members_exposes_phase_b_member_id_retired_handles_and_members_can_host() {
         use super::super::api_pobox::ApiBoxFuture;

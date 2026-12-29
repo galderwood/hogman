@@ -197,6 +197,7 @@ pub(super) fn spawn_foreground_action(
                     knock_id,
                     client_only,
                     confirm_owner_handle,
+                    confirm_restore_handle,
                 } => BgTaskResult::Action(
                     execute_commit_join_approval(
                         ctx,
@@ -205,6 +206,7 @@ pub(super) fn spawn_foreground_action(
                         knock_id,
                         client_only,
                         confirm_owner_handle,
+                        confirm_restore_handle,
                     )
                     .await,
                 ),
@@ -244,6 +246,7 @@ pub(super) fn spawn_foreground_action(
                     handle,
                     device_name,
                     confirm_owner_handle,
+                    confirm_restore_handle,
                 } => BgTaskResult::Action(
                     execute_commit_join_backfill(
                         ctx,
@@ -253,6 +256,7 @@ pub(super) fn spawn_foreground_action(
                         handle,
                         device_name,
                         confirm_owner_handle,
+                        confirm_restore_handle,
                     )
                     .await,
                 ),

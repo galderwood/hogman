@@ -135,6 +135,8 @@ pub struct ShareStatusView {
 pub struct RetiredHandleStatusView {
     pub handle: String,
     pub member_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_restore_expires_at_unix: Option<i64>,
 }
 
 /// Member-grouped device summary in [`PenStatusView`].
@@ -644,9 +646,20 @@ fn build_pen_status_view(
         .map(|d| {
             d.retired_handles
                 .iter()
-                .map(|(h, mid)| RetiredHandleStatusView {
-                    handle: sanitize_render(h),
-                    member_id: hex::encode(mid),
+                .map(|(h, mid)| {
+                    let pending_restore_expires_at_unix = if is_owner {
+                        rec.pending_restored_member_ids
+                            .get(h)
+                            .filter(|p| p.is_active_at(now_unix) && p.member_id == *mid)
+                            .map(|p| p.expires_at_unix)
+                    } else {
+                        None
+                    };
+                    RetiredHandleStatusView {
+                        handle: sanitize_render(h),
+                        member_id: hex::encode(mid),
+                        pending_restore_expires_at_unix,
+                    }
                 })
                 .collect()
         })
@@ -925,6 +938,24 @@ pub(crate) fn render_status_with_color(report: &StatusReport, use_color: bool) -
         }
         if !pen.members_can_host {
             out.push_str("  Policy: members_can_host=off (new non-owner joins default to client-only)\n");
+        }
+        for rh in &pen.retired_handles {
+            if let Some(exp) = rh.pending_restore_expires_at_unix {
+                let prefix = format!("  {} ", super::style::warn("! Pending restore:", use_color));
+                let body = format!(
+                    "@{} (member_id {}, expires {}) — approve with `hogman approve --pen {}` or cancel with `hogman member restore {} --cancel --pen {}`",
+                    rh.handle,
+                    rh.member_id,
+                    super::style::format_unix_brief(exp),
+                    pen.pen_slug,
+                    rh.handle,
+                    pen.pen_slug,
+                );
+                out.push_str(&format!(
+                    "{}\n",
+                    super::style::wrap_indented(&body, super::style::WRAP_WIDTH, &prefix, "    ")
+                ));
+            }
         }
         if let Some(delete_seq) = pen.delete_seq {
             let when = match pen.delete_at_unix {

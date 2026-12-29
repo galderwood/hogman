@@ -30,7 +30,8 @@ use crate::ops::sync::{
 use crate::ops::{load_owner_kem_keypair, load_verified_pen_gmk, unix_now_secs};
 use crate::registry_client::RegistryClient;
 use crate::state::{
-    AutoRenewGrantRecord, AutoRenewScope, ClientStore, KeychainStore, delete_door_secret,
+    AutoRenewGrantRecord, AutoRenewScope, ClientStore, KeychainStore, PenClientRecord,
+    PendingMemberRestore, delete_door_secret,
 };
 
 use super::POBOX_MAX_ACK_BATCH;
@@ -148,6 +149,7 @@ async fn commit_pobox_add_device(
     device_pop: hogman_dag::DeviceKeyPop,
     handle: String,
     member_id: Option<[u8; MEMBER_ID_LEN]>,
+    remove_retired_handle: Option<&str>,
     device_name: String,
     is_host: bool,
     no_auto_renew: bool,
@@ -270,6 +272,9 @@ async fn commit_pobox_add_device(
     )?;
 
     let mut dir = hydrated.snapshot;
+    if let Some(retired_h) = remove_retired_handle {
+        dir.retired_handles.remove(retired_h);
+    }
     dir.members.insert(
         device_pubkey,
         MemberProfile {
@@ -278,6 +283,7 @@ async fn commit_pobox_add_device(
             member_id,
         },
     );
+    dir.validate_identity_invariants()?;
     let pub_out = publish_directory_with_state(
         store,
         keychain,
@@ -479,30 +485,46 @@ pub async fn forward_device_add_to_owner(
 // Owner approve: JoinPen door drop
 // ---------------------------------------------------------------------------
 
-/// Resolves an optional owner-local pending restored `member_id` for `norm_handle` (set by
-/// `hogman member restore <handle>`), verifying it is a valid non-zero 16-byte ID not already
-/// in use in `dir.members` or `dir.retired_handles`.
-fn lookup_valid_pending_restored_member_id(
-    store: &ClientStore,
-    group_id: &GroupId,
+/// Inspection status of a retired handle against owner-local `pending_restored_member_ids` (`#6460`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PendingRestoreStatus {
+    /// No pending restore entry exists for this handle.
+    None,
+    /// An active, unexpired pending restore matches `dir.retired_handles[handle]` and its
+    /// `member_id` is not currently active under any other handle.
+    Active(PendingMemberRestore),
+    /// A pending restore entry existed for this handle but expired (`now_unix >= expires_at_unix`).
+    Expired,
+    /// A pending restore entry existed for this handle, but either `dir.retired_handles[handle]`
+    /// no longer matches its `member_id` or `member_id` is active under another handle.
+    Stale,
+}
+
+/// Checks owner-local `pending_restored_member_ids` for `norm_handle` against `dir` and `state`
+/// at `now_unix` (`#6460`).
+pub fn inspect_pending_restore_for_handle(
+    rec: &PenClientRecord,
     dir: &DirectorySnapshot,
+    state: &AuthorityState,
     norm_handle: &str,
-) -> Option<[u8; MEMBER_ID_LEN]> {
-    let raw_hex = store
-        .get_pen(group_id)?
-        .pending_restored_member_ids
-        .get(norm_handle)?;
-    let bytes = hex::decode(raw_hex).ok()?;
-    let mid: [u8; MEMBER_ID_LEN] = bytes.try_into().ok()?;
-    if mid == [0u8; MEMBER_ID_LEN] {
-        return None;
+    now_unix: i64,
+) -> PendingRestoreStatus {
+    let Some(&pending) = rec.pending_restored_member_ids.get(norm_handle) else {
+        return PendingRestoreStatus::None;
+    };
+    if !pending.is_active_at(now_unix) {
+        return PendingRestoreStatus::Expired;
     }
-    if dir.members.values().any(|p| p.member_id == Some(mid))
-        || dir.retired_handles.values().any(|m| *m == mid)
-    {
-        return None;
+    if dir.retired_handles.get(norm_handle) != Some(&pending.member_id) {
+        return PendingRestoreStatus::Stale;
     }
-    Some(mid)
+    let active_conflict = dir.members.iter().any(|(pk, p)| {
+        state.active_devices().contains_key(pk) && p.member_id == Some(pending.member_id)
+    });
+    if active_conflict {
+        return PendingRestoreStatus::Stale;
+    }
+    PendingRestoreStatus::Active(pending)
 }
 
 /// Crash-recovery helper for `JoinPen` approvals: if `device_pubkey` is already active in
@@ -521,13 +543,15 @@ pub(crate) async fn backfill_join_drop_directory_if_missing(
     normalized_handle: String,
     device_name: String,
     confirm_owner_handle: bool,
+    confirmed_restore_handle: Option<&str>,
 ) -> anyhow::Result<Option<u64>> {
     if !state.active_devices().contains_key(device_pubkey)
         || hydrated.snapshot.members.contains_key(device_pubkey)
     {
         return Ok(None);
     }
-    reconcile_retired_handles_with_state(state, &mut hydrated.snapshot, unix_now_secs());
+    let now_unix = unix_now_secs();
+    reconcile_retired_handles_with_state(state, &mut hydrated.snapshot, now_unix);
     let norm_handle = normalize_member_handle_for_write(&normalized_handle)?;
     let norm_device_name = normalize_and_validate_device_name(&device_name)?;
     let pen_slug = hydrated.snapshot.pen_slug.clone();
@@ -562,28 +586,62 @@ pub(crate) async fn backfill_join_drop_directory_if_missing(
         );
     }
 
+    let restore_status = store.get_pen(&state.group_id()).map_or(
+        PendingRestoreStatus::None,
+        |rec| inspect_pending_restore_for_handle(rec, &hydrated.snapshot, state, &norm_handle, now_unix),
+    );
+    let has_any_expired = store.get_pen(&state.group_id()).is_some_and(|r| {
+        r.pending_restored_member_ids
+            .values()
+            .any(|p| !p.is_active_at(now_unix))
+    });
+    if has_any_expired || matches!(restore_status, PendingRestoreStatus::Stale) {
+        let fh = norm_handle.clone();
+        store.mutate_pen_atomic(&state.group_id(), |updated_rec| {
+            updated_rec.prune_expired_pending_restores(now_unix);
+            if matches!(restore_status, PendingRestoreStatus::Stale) {
+                updated_rec.pending_restored_member_ids.remove(&fh);
+            }
+            Ok(())
+        })?;
+    }
+
     let mut consumed_restore = false;
     let member_id = if hydrated.snapshot.uses_phase_b_identity() {
         if hydrated.snapshot.retired_handles.contains_key(&norm_handle) {
-            bail!(
-                "Handle '@{norm_handle}' was previously retired in pen '{pen_slug}' and cannot be reused (prevents account-takeover collisions in apps using X-Hogman-Handle). Choose a different handle, or run `hogman member restore {norm_handle} --pen {pen_slug}` to deliberately restore the returning member."
-            );
-        }
-        if is_owner_handle_collision {
+            match restore_status {
+                PendingRestoreStatus::Active(pending) => {
+                    let confirmed_ok = confirmed_restore_handle
+                        .and_then(|h| normalize_member_handle_for_write(h).ok())
+                        .as_deref()
+                        == Some(norm_handle.as_str());
+                    if !confirmed_ok {
+                        bail!(
+                            "refusing directory backfill restoring retired handle '@{norm_handle}' (member_id {}) in pen '{pen_slug}' without explicit handle confirmation",
+                            hex::encode(pending.member_id)
+                        );
+                    }
+                    consumed_restore = true;
+                    Some(pending.member_id)
+                }
+                PendingRestoreStatus::Expired => {
+                    bail!(
+                        "Handle '@{norm_handle}' was previously retired in pen '{pen_slug}' and its 7-day `hogman member restore` window expired; refusing to approve. Run `hogman member restore {norm_handle} --pen {pen_slug}` again if you still intend to restore the returning member, or have them choose a different handle."
+                    );
+                }
+                PendingRestoreStatus::None | PendingRestoreStatus::Stale => {
+                    bail!(
+                        "Handle '@{norm_handle}' was previously retired in pen '{pen_slug}' and cannot be reused (prevents account-takeover collisions in apps using X-Hogman-Handle). Choose a different handle, or run `hogman member restore {norm_handle} --pen {pen_slug}` to deliberately restore the returning member."
+                    );
+                }
+            }
+        } else if is_owner_handle_collision {
             let Some(mid) = owner_profile.and_then(|p| p.member_id) else {
                 bail!(
                     "refusing directory backfill: owner device is missing member_id on Phase-B pen '{pen_slug}'"
                 );
             };
             Some(mid)
-        } else if let Some(restored_mid) = lookup_valid_pending_restored_member_id(
-            store,
-            &state.group_id(),
-            &hydrated.snapshot,
-            &norm_handle,
-        ) {
-            consumed_restore = true;
-            Some(restored_mid)
         } else {
             if hydrated.snapshot.handles_exhausted() {
                 bail!(
@@ -597,6 +655,9 @@ pub(crate) async fn backfill_join_drop_directory_if_missing(
     };
 
     let mut dir = hydrated.snapshot.clone();
+    if consumed_restore {
+        dir.retired_handles.remove(&norm_handle);
+    }
     dir.members.insert(
         *device_pubkey,
         MemberProfile {
@@ -605,6 +666,7 @@ pub(crate) async fn backfill_join_drop_directory_if_missing(
             member_id,
         },
     );
+    dir.validate_identity_invariants()?;
     let pub_out = publish_directory_with_state(
         store,
         keychain,
@@ -628,8 +690,9 @@ pub(crate) async fn backfill_join_drop_directory_if_missing(
 }
 
 /// Approves a `JoinPen` door drop after operator SAS confirmation, owner-handle collision
-/// protection (forcing `is_host=false` and requiring `confirm_owner_handle`), and default-on
-/// desktop hosting policy (`effective_is_host = drop.knock.wants_host && !client_only && dir.members_can_host`).
+/// protection (forcing `is_host=false` and requiring `confirm_owner_handle`), explicit handle
+/// confirmation when consuming a pending `hogman member restore` (`confirmed_restore_handle`),
+/// and default-on desktop hosting policy (`effective_is_host = drop.knock.wants_host && !client_only && dir.members_can_host`).
 #[allow(clippy::too_many_arguments)]
 pub async fn approve_pobox_join_drop(
     store: &mut ClientStore,
@@ -641,6 +704,7 @@ pub async fn approve_pobox_join_drop(
     client_only: bool,
     handle_override: Option<&str>,
     confirm_owner_handle: bool,
+    confirmed_restore_handle: Option<&str>,
     close_door_after: bool,
     no_auto_renew: bool,
 ) -> anyhow::Result<PoboxApprovedDevice> {
@@ -686,7 +750,8 @@ pub async fn approve_pobox_join_drop(
 
     let mut hydrated =
         load_or_hydrate_directory(store, keychain, &state, Some(client), sk_owner).await?;
-    reconcile_retired_handles_with_state(&state, &mut hydrated.snapshot, unix_now_secs());
+    let now_unix = unix_now_secs();
+    reconcile_retired_handles_with_state(&state, &mut hydrated.snapshot, now_unix);
 
     let final_handle = match handle_override {
         Some(raw) => normalize_member_handle_for_write(raw)?,
@@ -742,16 +807,61 @@ pub async fn approve_pobox_join_drop(
         );
     }
 
+    let restore_status = store.get_pen(&drop.group_id).map_or(
+        PendingRestoreStatus::None,
+        |rec| inspect_pending_restore_for_handle(rec, &hydrated.snapshot, &state, &final_handle, now_unix),
+    );
+    let has_any_expired = store.get_pen(&drop.group_id).is_some_and(|r| {
+        r.pending_restored_member_ids
+            .values()
+            .any(|p| !p.is_active_at(now_unix))
+    });
+    if has_any_expired || matches!(restore_status, PendingRestoreStatus::Stale) {
+        let fh = final_handle.clone();
+        store.mutate_pen_atomic(&drop.group_id, |updated_rec| {
+            updated_rec.prune_expired_pending_restores(now_unix);
+            if matches!(restore_status, PendingRestoreStatus::Stale) {
+                updated_rec.pending_restored_member_ids.remove(&fh);
+            }
+            Ok(())
+        })?;
+    }
+
     let mut consumed_restore = false;
     let member_id = if hydrated.snapshot.uses_phase_b_identity() {
         if hydrated.snapshot.retired_handles.contains_key(&final_handle) {
-            bail!(
-                "Handle '@{final_handle}' was previously retired in pen '{}' and cannot be reused (prevents account-takeover collisions in apps using X-Hogman-Handle). Choose a different handle, or run `hogman member restore {final_handle} --pen {}` to deliberately restore the returning member.",
-                drop.pen_slug,
-                drop.pen_slug
-            );
-        }
-        if is_owner_handle_collision {
+            match restore_status {
+                PendingRestoreStatus::Active(pending) => {
+                    let confirmed_ok = confirmed_restore_handle
+                        .and_then(|h| normalize_member_handle_for_write(h).ok())
+                        .as_deref()
+                        == Some(final_handle.as_str());
+                    if !confirmed_ok {
+                        bail!(
+                            "refusing to restore retired handle '@{final_handle}' (member_id {}) in pen '{}' without explicit handle confirmation",
+                            hex::encode(pending.member_id),
+                            drop.pen_slug
+                        );
+                    }
+                    consumed_restore = true;
+                    Some(pending.member_id)
+                }
+                PendingRestoreStatus::Expired => {
+                    bail!(
+                        "Handle '@{final_handle}' was previously retired in pen '{}' and its 7-day `hogman member restore` window expired; refusing to approve. Run `hogman member restore {final_handle} --pen {}` again if you still intend to restore the returning member, or have them choose a different handle.",
+                        drop.pen_slug,
+                        drop.pen_slug
+                    );
+                }
+                PendingRestoreStatus::None | PendingRestoreStatus::Stale => {
+                    bail!(
+                        "Handle '@{final_handle}' was previously retired in pen '{}' and cannot be reused (prevents account-takeover collisions in apps using X-Hogman-Handle). Choose a different handle, or run `hogman member restore {final_handle} --pen {}` to deliberately restore the returning member.",
+                        drop.pen_slug,
+                        drop.pen_slug
+                    );
+                }
+            }
+        } else if is_owner_handle_collision {
             let Some(mid) = owner_profile.and_then(|p| p.member_id) else {
                 bail!(
                     "refusing join approval: owner device is missing member_id on Phase-B pen '{}'",
@@ -759,14 +869,6 @@ pub async fn approve_pobox_join_drop(
                 );
             };
             Some(mid)
-        } else if let Some(restored_mid) = lookup_valid_pending_restored_member_id(
-            store,
-            &drop.group_id,
-            &hydrated.snapshot,
-            &final_handle,
-        ) {
-            consumed_restore = true;
-            Some(restored_mid)
         } else {
             if hydrated.snapshot.handles_exhausted() {
                 bail!(
@@ -794,6 +896,7 @@ pub async fn approve_pobox_join_drop(
         drop.knock.device_pop,
         final_handle.clone(),
         member_id,
+        consumed_restore.then_some(final_handle.as_str()),
         drop.knock.device_name.clone(),
         effective_is_host,
         no_auto_renew,
@@ -1096,6 +1199,7 @@ pub async fn approve_pobox_owner_own_device_drop(
         drop.knock.device_pop,
         authoritative_handle,
         inherited_member_id,
+        None,
         drop.knock.device_name.clone(),
         effective_is_host,
         no_auto_renew,
@@ -1493,6 +1597,7 @@ pub async fn process_pobox_owner_request(
         req.knock.device_pop,
         authoritative_handle,
         inherited_member_id,
+        None,
         req.knock.device_name.clone(),
         effective_is_host,
         no_auto_renew,

@@ -347,11 +347,19 @@ pub fn evaluate_modal_confirmation(modal: &ModalState, raw_input: &str) -> Modal
                 )
             }
         }
-        ModalState::ApproveEscalation { required_token, .. } => {
+        ModalState::ApproveEscalation {
+            required_token,
+            restore_member_id,
+            ..
+        } => {
             if trimmed == *required_token {
                 ModalConfirmDecision::Confirmed
             } else if trimmed.eq_ignore_ascii_case("n") || trimmed.eq_ignore_ascii_case("no") {
                 ModalConfirmDecision::Declined
+            } else if restore_member_id.is_some() {
+                ModalConfirmDecision::Invalid(format!(
+                    "Must type exact handle '{required_token}' to confirm identity restore (or type n to decline)."
+                ))
             } else {
                 ModalConfirmDecision::Invalid(format!(
                     "Must match exact case-sensitive token: {required_token} (or type n to decline)."
@@ -368,10 +376,24 @@ pub fn evaluate_modal_confirmation(modal: &ModalState, raw_input: &str) -> Modal
             }
         }
         ModalState::ApproveBackfill {
+            handle,
             is_owner_handle_collision,
+            pending_restore_member_id,
             ..
         } => {
-            if trimmed.eq_ignore_ascii_case("n") || trimmed.eq_ignore_ascii_case("no") {
+            if pending_restore_member_id.is_some() {
+                let required_handle = hogman_dag::normalize_member_handle_for_write(handle)
+                    .unwrap_or_else(|_| handle.clone());
+                if trimmed == required_handle {
+                    ModalConfirmDecision::Confirmed
+                } else if trimmed.eq_ignore_ascii_case("n") || trimmed.eq_ignore_ascii_case("no") {
+                    ModalConfirmDecision::Declined
+                } else {
+                    ModalConfirmDecision::Invalid(format!(
+                        "Identity restore backfill requires typing exact handle '{required_handle}' (or n to skip)."
+                    ))
+                }
+            } else if trimmed.eq_ignore_ascii_case("n") || trimmed.eq_ignore_ascii_case("no") {
                 ModalConfirmDecision::Declined
             } else if *is_owner_handle_collision {
                 if trimmed == "OWNER-HANDLE" {
@@ -1499,7 +1521,8 @@ pub async fn execute_refresh_approvals(
 }
 
 /// Commits a standalone `JoinPen` door drop approval (after D-109 SAS + optional
-/// `OWNER-HANDLE` escalation).
+/// `OWNER-HANDLE` or identity-restore handle escalation).
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_commit_join_approval(
     ctx: CommandContext,
     pen_slug: String,
@@ -1507,6 +1530,7 @@ pub async fn execute_commit_join_approval(
     knock_id: String,
     client_only: bool,
     confirm_owner_handle: bool,
+    confirm_restore_handle: Option<String>,
 ) -> ActionReport {
     match commit_pobox_join_approval(
         &ctx.state_dir,
@@ -1516,6 +1540,7 @@ pub async fn execute_commit_join_approval(
         &knock_id,
         client_only,
         confirm_owner_handle,
+        confirm_restore_handle.as_deref(),
         &ctx.owner_unlock_cache,
     )
     .await
@@ -1828,6 +1853,7 @@ pub async fn execute_commit_owner_device_add(
 }
 
 /// Backfills a missing encrypted directory entry for an already-active `JoinPen` device.
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_commit_join_backfill(
     ctx: CommandContext,
     pen_slug: String,
@@ -1836,6 +1862,7 @@ pub async fn execute_commit_join_backfill(
     handle: String,
     device_name: String,
     confirm_owner_handle: bool,
+    confirm_restore_handle: Option<String>,
 ) -> ActionReport {
     match commit_pobox_join_backfill(
         &ctx.state_dir,
@@ -1844,6 +1871,7 @@ pub async fn execute_commit_join_backfill(
         &door_id_hex,
         &knock_id,
         confirm_owner_handle,
+        confirm_restore_handle.as_deref(),
         &ctx.owner_unlock_cache,
     )
     .await

@@ -131,6 +131,7 @@ pub struct RecoverRotateOwnerOutcome {
     pub local_device_already_revoked: bool,
     pub local_device_survives: bool,
     pub registry_synced: bool,
+    pub owner_key_custody: String,
 }
 
 fn build_device_summary(
@@ -171,13 +172,13 @@ fn resolve_recovery_devices(
                 }
                 if state.revoked_pubkeys().contains(pk) {
                     bail!(
-                        "cannot --keep-device {}: device is already permanently revoked in Layer-0 and must re-enroll with a fresh keypair via `hogman open` -> `hogman knock` -> `hogman approve`",
+                        "cannot --keep-device {}: device is already permanently revoked and must re-enroll with a fresh keypair via `hogman open` -> `hogman knock` -> `hogman approve`",
                         pk.to_hex()
                     );
                 }
                 if !state.active_devices().contains_key(pk) {
                     bail!(
-                        "cannot --keep-device {}: device is not an active Layer-0 device",
+                        "cannot --keep-device {}: device is not an active device in this pen",
                         pk.to_hex()
                     );
                 }
@@ -337,7 +338,7 @@ pub async fn plan_recover_rotate_owner(
     let derived = phrase.derive_secrets();
     if derived.pk_recovery() != rec.pk_recovery {
         bail!(
-            "derived recovery public key does not match pinned pk_recovery for pen '{}'",
+            "this 24-word recovery phrase does not match pen '{}'; check word order and spelling (each pen has its own recovery phrase)",
             rec.pen_slug
         );
     }
@@ -390,7 +391,7 @@ pub async fn plan_recover_rotate_owner(
 
     if derived.pk_recovery() != state.pk_recovery() {
         bail!(
-            "derived recovery public key does not match active Layer-0 pk_recovery for pen '{}'",
+            "this 24-word recovery phrase does not match pen '{}'; check word order and spelling (each pen has its own recovery phrase)",
             rec.pen_slug
         );
     }
@@ -476,6 +477,20 @@ pub async fn execute_recover_rotate_owner(
     phrase: &RecoveryPhrase,
     plan: RecoverRotateOwnerPlan,
 ) -> anyhow::Result<RecoverRotateOwnerOutcome> {
+    execute_recover_rotate_owner_with_vault_password(store, keychain, phrase, plan, None).await
+}
+
+/// Same as [`execute_recover_rotate_owner`], optionally sealing the staged and promoted
+/// replacement owner keys into `HGO1` bundles with `seal_password` (never decrypting or
+/// touching any old forgotten active vault) or explicitly clearing any stale sealed vault
+/// when `seal_password` is `None`.
+pub async fn execute_recover_rotate_owner_with_vault_password(
+    store: &mut ClientStore,
+    keychain: &dyn KeychainStore,
+    phrase: &RecoveryPhrase,
+    plan: RecoverRotateOwnerPlan,
+    seal_password: Option<&str>,
+) -> anyhow::Result<RecoverRotateOwnerOutcome> {
     let RecoverRotateOwnerPlan {
         group_id: _,
         pen_slug: _,
@@ -509,7 +524,7 @@ pub async fn execute_recover_rotate_owner(
     let derived = phrase.derive_secrets();
     if derived.pk_recovery() != state.pk_recovery() {
         bail!(
-            "derived recovery public key does not match active Layer-0 pk_recovery for pen '{}'",
+            "this 24-word recovery phrase does not match pen '{}'; check word order and spelling (each pen has its own recovery phrase)",
             rec.pen_slug
         );
     }
@@ -632,8 +647,31 @@ pub async fn execute_recover_rotate_owner(
         )?);
     }
 
-    // Stage replacement owner keys in pending slots and persist pending RotateOwner under ONE
-    // exclusive `.state.lock` BEFORE network I/O; promote both pending keys to active slots ONLY
+    // Pre-seal replacement pending & active HGO1 bundles OUTSIDE `.state.lock` when sealing so
+    // Argon2id never holds the state lock and old forgotten vaults are never touched (`I-137`).
+    let pre_sealed_bundles = match seal_password {
+        Some(pw) => {
+            crate::state::validate_new_owner_password(pw)?;
+            let pending_sealed = crate::state::seal_pending_hgo1_bundle(
+                rec.group_id,
+                new_owner_epoch,
+                Some(&sk_owner_new),
+                Some(&owner_kem_new),
+                pw,
+            )?;
+            let active_sealed = crate::state::seal_active_hgo1_bundle(
+                rec.group_id,
+                &sk_owner_new,
+                Some(&owner_kem_new),
+                pw,
+            )?;
+            Some((pending_sealed, active_sealed))
+        }
+        None => None,
+    };
+
+    // Stage replacement owner keys in pending slots (or pending-owner-vault) and persist pending
+    // RotateOwner under ONE exclusive `.state.lock` BEFORE network I/O; promote to active ONLY
     // once accepted by registry (or immediately in --offline mode) so a transient network failure
     // never clobbers the active epoch's owner key material and a concurrent `hogman leave` cannot
     // race with staged files.
@@ -642,15 +680,29 @@ pub async fn execute_recover_rotate_owner(
         None,
         |_| Ok(()),
         |_rec, root_dir| {
-            store_pending_owner_secret_key(keychain, rec.group_id, new_owner_epoch, &sk_owner_new)
+            if let Some((ref pending_sealed, _)) = pre_sealed_bundles {
+                keychain.write_sealed_pending_owner_vault(rec.group_id, pending_sealed)?;
+                delete_pending_owner_secret_key(keychain, rec.group_id)
+                    .map_err(|e| crate::CliError::Config(e.to_string()))?;
+                delete_pending_owner_kem_keypair(keychain, rec.group_id)
+                    .map_err(|e| crate::CliError::Config(e.to_string()))?;
+            } else {
+                keychain.delete_sealed_pending_owner_vault(rec.group_id)?;
+                store_pending_owner_secret_key(
+                    keychain,
+                    rec.group_id,
+                    new_owner_epoch,
+                    &sk_owner_new,
+                )
                 .map_err(|e| crate::CliError::Config(e.to_string()))?;
-            store_pending_owner_kem_keypair(
-                keychain,
-                rec.group_id,
-                new_owner_epoch,
-                &owner_kem_new,
-            )
-            .map_err(|e| crate::CliError::Config(e.to_string()))?;
+                store_pending_owner_kem_keypair(
+                    keychain,
+                    rec.group_id,
+                    new_owner_epoch,
+                    &owner_kem_new,
+                )
+                .map_err(|e| crate::CliError::Config(e.to_string()))?;
+            }
             ClientStore::write_pending_op_locked(root_dir, &rotate_entry)?;
             Ok(())
         },
@@ -672,6 +724,7 @@ pub async fn execute_recover_rotate_owner(
     }
 
     let dir_for_store = dir_snap.clone();
+    let sealed_post_recovery = pre_sealed_bundles.is_some();
     store.mutate_pen_with_locked_post_commit(
         &rec.group_id,
         Some(&state),
@@ -685,6 +738,7 @@ pub async fn execute_recover_rotate_owner(
             updated_rec.pk_recovery = state.pk_recovery();
             updated_rec.pen_slug_binding = Some(pen_slug_binding);
             updated_rec.freshness_attestation = Some(post_freshness);
+            updated_rec.owner_vault_sealed = sealed_post_recovery;
             if state
                 .active_devices()
                 .contains_key(&updated_rec.device_pubkey)
@@ -697,9 +751,9 @@ pub async fn execute_recover_rotate_owner(
                     _ => None,
                 };
                 let reason = if local_device_already_revoked {
-                    "local device was permanently revoked in Layer-0 prior to RotateOwner; re-enroll a fresh device under the rotated owner key".to_owned()
+                    "local device was permanently revoked prior to ownership recovery; re-enroll a fresh device under the new owner key".to_owned()
                 } else {
-                    "local device was revoked during RotateOwner; re-enroll a fresh device under the rotated owner key".to_owned()
+                    "local device was revoked during ownership recovery; re-enroll a fresh device under the new owner key".to_owned()
                 };
                 updated_rec.status = PenLifecycleStatus::Quarantined {
                     reason,
@@ -718,23 +772,52 @@ pub async fn execute_recover_rotate_owner(
             updated_rec.prune_auto_renew_against_state(&state);
             Ok(())
         },
-        |_updated_rec, _root_dir| {
-            keychain.store_secret(
-                &KeychainSlot::owner_key(rec.group_id),
-                KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
-                sk_owner_new.as_bytes(),
-            )?;
-            store_owner_kem_keypair(keychain, rec.group_id, &owner_kem_new)
-                .map_err(|e| crate::CliError::Config(e.to_string()))?;
-            delete_pending_owner_secret_key(keychain, rec.group_id)
-                .map_err(|e| crate::CliError::Config(e.to_string()))?;
-            delete_pending_owner_kem_keypair(keychain, rec.group_id)
-                .map_err(|e| crate::CliError::Config(e.to_string()))?;
-            store_pen_gmk(keychain, rec.group_id, &new_gmk)
-                .map_err(|e| crate::CliError::Config(e.to_string()))?;
+        |updated_rec, root_dir| {
+            if let Some((_, ref active_sealed)) = pre_sealed_bundles {
+                keychain.write_sealed_active_owner_vault(rec.group_id, active_sealed)?;
+                keychain.delete_sealed_pending_owner_vault(rec.group_id)?;
+                let _ = keychain.wipe_legacy_plaintext_owner_files(rec.group_id)?;
+            } else {
+                // Explicitly wipe any stale sealed active/pending vaults BEFORE writing new
+                // plaintext owner slots so an old vault never shadows the rotated key (`I-137`).
+                keychain.delete_sealed_active_owner_vault(rec.group_id)?;
+                keychain.delete_sealed_pending_owner_vault(rec.group_id)?;
+                keychain.store_secret(
+                    &KeychainSlot::owner_key(rec.group_id),
+                    KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+                    sk_owner_new.as_bytes(),
+                )?;
+                store_owner_kem_keypair(keychain, rec.group_id, &owner_kem_new)
+                    .map_err(|e| crate::CliError::Config(e.to_string()))?;
+                delete_pending_owner_secret_key(keychain, rec.group_id)
+                    .map_err(|e| crate::CliError::Config(e.to_string()))?;
+                delete_pending_owner_kem_keypair(keychain, rec.group_id)
+                    .map_err(|e| crate::CliError::Config(e.to_string()))?;
+            }
+            let gmk_res = store_pen_gmk(keychain, rec.group_id, &new_gmk)
+                .map_err(|e| crate::CliError::Config(e.to_string()));
+            let wakes_res =
+                if matches!(updated_rec.status, PenLifecycleStatus::Quarantined { .. }) {
+                    crate::state::wipe_pen_wakes_file_locked(root_dir, &rec.group_id)
+                } else {
+                    crate::state::purge_revoked_bot_wakes_locked(root_dir, &rec.group_id, &state)
+                        .map(|_| ())
+                };
+            gmk_res?;
+            wakes_res?;
             Ok(())
         },
     )?;
+
+    let owner_key_custody = if sealed_post_recovery {
+        crate::state::OwnerCustodyKind::PasswordSealed
+            .as_str()
+            .to_owned()
+    } else {
+        crate::state::OwnerCustodyKind::PlaintextFile
+            .as_str()
+            .to_owned()
+    };
 
     let pub_out = publish_directory_with_state(
         store,
@@ -774,6 +857,7 @@ pub async fn execute_recover_rotate_owner(
         local_device_already_revoked,
         local_device_survives,
         registry_synced,
+        owner_key_custody,
     })
 }
 
@@ -811,7 +895,7 @@ pub fn mint_freshness_attestation_for_state(
     now_unix: i64,
 ) -> anyhow::Result<FreshnessAttestation> {
     if sk_recovery.public_key() != state.pk_recovery() {
-        bail!("sk_recovery does not match active Layer-0 pk_recovery");
+        bail!("this 24-word recovery phrase does not match the pen's active recovery key");
     }
     let expires_at_unix = now_unix
         .checked_add(FRESHNESS_MAX_TTL_SECS)
@@ -843,7 +927,7 @@ pub fn sign_rotate_owner_cutover_artifacts(
     now_unix: i64,
 ) -> anyhow::Result<(FreshnessAttestation, PenSlugBinding)> {
     if sk_owner_new.public_key() != post_rotate_state.pk_owner() {
-        bail!("sk_owner_new does not match post-RotateOwner active pk_owner");
+        bail!("new owner key does not match the pen's active owner key after recovery");
     }
     let att = mint_freshness_attestation_for_state(sk_recovery, post_rotate_state, now_unix)?;
     let binding = sign_pen_slug_binding(

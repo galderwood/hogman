@@ -60,7 +60,10 @@ pub use state::{
     PendingDoorKnockView, PendingRequestItem, PersistedDoorBanner, RightTab, ServiceHealthSummary,
     TuiSnapshot, TuiState, load_tui_snapshot,
 };
-pub use theme::Theme;
+pub use theme::{
+    ColorCapability, Theme, detect_color_capability, detect_color_capability_from,
+    downgrade_color, rgb_to_xterm256,
+};
 pub use tracing_sink::{
     TuiAwareMakeWriter, activate_tui_tracing_sink, deactivate_tui_tracing_sink, is_tui_active,
 };

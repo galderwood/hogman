@@ -24,9 +24,13 @@ use super::fs_security::{
     acquire_state_lock_exclusive, acquire_state_lock_shared, atomic_write_private,
     ensure_private_dir, read_private_file_bounded_readonly, wipe_and_remove_private_file,
 };
+use super::keychain::{
+    OwnerKeyAccess, OwnerKeyVaultStore, OwnerVaultInspection,
+    inspect_owner_state_from_owner_slots, try_load_unattended_from_owner_slots,
+};
 use super::types::{
-    KeySyncPolicy, KeychainSlot, KeychainStore, PenClientRecord, PenLifecycleStatus,
-    PendingSignedOp,
+    HotKeySlot, HotKeychainStore, KeySyncPolicy, KeychainSlot, KeychainStore, OwnerKeySlot,
+    PenClientRecord, PenLifecycleStatus, PendingSignedOp,
 };
 
 /// In-memory zeroizing [`KeychainStore`] for deterministic unit and integration tests.
@@ -49,6 +53,52 @@ impl InMemoryKeychain {
     /// Creates an empty in-memory keychain.
     pub fn new() -> Self {
         Self::default()
+    }
+}
+
+impl HotKeychainStore for InMemoryKeychain {
+    fn store_hot_secret(
+        &self,
+        slot: &HotKeySlot,
+        policy: KeySyncPolicy,
+        secret: &[u8],
+    ) -> Result<()> {
+        self.store_secret(&slot.to_keychain_slot(), policy, secret)
+    }
+
+    fn load_hot_secret(&self, slot: &HotKeySlot) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        self.load_secret(&slot.to_keychain_slot())
+    }
+
+    fn delete_hot_secret(&self, slot: &HotKeySlot) -> Result<()> {
+        self.delete_secret(&slot.to_keychain_slot())
+    }
+}
+
+impl OwnerKeyVaultStore for InMemoryKeychain {
+    fn inspect_owner_state(&self, group_id: GroupId) -> Result<OwnerVaultInspection> {
+        inspect_owner_state_from_owner_slots(self, group_id)
+    }
+
+    fn try_load_unattended(&self, group_id: GroupId) -> Result<OwnerKeyAccess> {
+        try_load_unattended_from_owner_slots(self, group_id)
+    }
+
+    fn store_owner_secret(
+        &self,
+        slot: &OwnerKeySlot,
+        policy: KeySyncPolicy,
+        secret: &[u8],
+    ) -> Result<()> {
+        self.store_secret(&slot.to_keychain_slot(), policy, secret)
+    }
+
+    fn load_owner_secret(&self, slot: &OwnerKeySlot) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        self.load_secret(&slot.to_keychain_slot())
+    }
+
+    fn delete_owner_secret(&self, slot: &OwnerKeySlot) -> Result<()> {
+        self.delete_secret(&slot.to_keychain_slot())
     }
 }
 
@@ -94,13 +144,17 @@ impl KeychainStore for InMemoryKeychain {
 #[derive(Debug, Clone)]
 pub struct LocalFileKeychain {
     dir: PathBuf,
+    readonly: bool,
 }
 
 impl LocalFileKeychain {
     /// Initializes a `0700` local key directory.
     pub fn open(dir: PathBuf) -> Result<Self> {
         ensure_private_dir(&dir)?;
-        Ok(Self { dir })
+        Ok(Self {
+            dir,
+            readonly: false,
+        })
     }
 
     /// Opens a read-only view of `dir` without creating or chmod-ing directories on disk.
@@ -108,7 +162,20 @@ impl LocalFileKeychain {
     /// [`KeychainStore::load_secret`] returns `Ok(None)` when `dir` or a slot file does not
     /// exist, avoiding recreating a concurrently wiped `<state_dir>/keys` directory.
     pub fn open_readonly(dir: PathBuf) -> Self {
-        Self { dir }
+        Self {
+            dir,
+            readonly: true,
+        }
+    }
+
+    /// Returns `true` when this keychain handle was opened read-only and must not mutate disk.
+    pub fn is_readonly(&self) -> bool {
+        self.readonly
+    }
+
+    #[cfg(windows)]
+    pub(super) fn dir(&self) -> &Path {
+        &self.dir
     }
 
     pub(super) fn slot_path(&self, slot: &KeychainSlot) -> PathBuf {
@@ -117,10 +184,56 @@ impl LocalFileKeychain {
 }
 
 /// Maximum permitted byte size of a single local keychain secret file (`64 KiB`).
-const MAX_KEYCHAIN_SECRET_FILE_BYTES: usize = 64 * 1024;
+pub(super) const MAX_KEYCHAIN_SECRET_FILE_BYTES: usize = 64 * 1024;
 
 /// Maximum permitted byte size of a persisted pending signed op file (`2 MiB`).
 const MAX_PENDING_OP_FILE_BYTES: usize = 2 * 1024 * 1024;
+
+impl HotKeychainStore for LocalFileKeychain {
+    fn store_hot_secret(
+        &self,
+        slot: &HotKeySlot,
+        policy: KeySyncPolicy,
+        secret: &[u8],
+    ) -> Result<()> {
+        self.store_secret(&slot.to_keychain_slot(), policy, secret)
+    }
+
+    fn load_hot_secret(&self, slot: &HotKeySlot) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        self.load_secret(&slot.to_keychain_slot())
+    }
+
+    fn delete_hot_secret(&self, slot: &HotKeySlot) -> Result<()> {
+        self.delete_secret(&slot.to_keychain_slot())
+    }
+}
+
+impl OwnerKeyVaultStore for LocalFileKeychain {
+    fn inspect_owner_state(&self, group_id: GroupId) -> Result<OwnerVaultInspection> {
+        inspect_owner_state_from_owner_slots(self, group_id)
+    }
+
+    fn try_load_unattended(&self, group_id: GroupId) -> Result<OwnerKeyAccess> {
+        try_load_unattended_from_owner_slots(self, group_id)
+    }
+
+    fn store_owner_secret(
+        &self,
+        slot: &OwnerKeySlot,
+        policy: KeySyncPolicy,
+        secret: &[u8],
+    ) -> Result<()> {
+        self.store_secret(&slot.to_keychain_slot(), policy, secret)
+    }
+
+    fn load_owner_secret(&self, slot: &OwnerKeySlot) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        self.load_secret(&slot.to_keychain_slot())
+    }
+
+    fn delete_owner_secret(&self, slot: &OwnerKeySlot) -> Result<()> {
+        self.delete_secret(&slot.to_keychain_slot())
+    }
+}
 
 impl KeychainStore for LocalFileKeychain {
     fn store_secret(
@@ -648,6 +761,7 @@ impl ClientStore {
             webview_cache_purged: true,
         };
         write_persisted_pens(&self.root_dir, &merged)?;
+        let wakes_res = super::wakes::wipe_pen_wakes_file_locked(&self.root_dir, group_id);
 
         if let Some(prev) = self.pens.get_mut(group_id) {
             prev.zeroize_gmk_and_caches();
@@ -656,6 +770,7 @@ impl ClientStore {
         self.pens = merged;
         self.dirty_pens.clear();
         self.removed_pens.clear();
+        wakes_res?;
         Ok(())
     }
 
@@ -1039,7 +1154,7 @@ impl ClientStore {
     /// have its newly stored `GMK` deleted by a stale snapshot. Attempts every non-`Active` pen
     /// even if one deletion fails, returning the first error encountered. Returns the count of
     /// non-`Active` pens swept cleanly.
-    pub fn sweep_non_active_pen_gmks(&self, keychain: &dyn KeychainStore) -> Result<usize> {
+    pub fn sweep_non_active_pen_gmks(&self, keychain: &dyn HotKeychainStore) -> Result<usize> {
         let _lock = acquire_state_lock_exclusive(&self.root_dir)?;
         let pens = read_persisted_pens(&self.root_dir)?;
         let mut swept = 0usize;
@@ -1047,12 +1162,25 @@ impl ClientStore {
         for (gid, rec) in &pens {
             match rec.status {
                 PenLifecycleStatus::Active => continue,
-                PenLifecycleStatus::Frozen { .. }
-                | PenLifecycleStatus::Quarantined { .. }
-                | PenLifecycleStatus::PendingDelete { .. } => {
-                    match keychain.delete_secret(&KeychainSlot::pen_gmk(*gid)) {
+                PenLifecycleStatus::Frozen { .. } => {
+                    // Frozen pens intentionally preserve `wakes.json` across `RotateOwner`
+                    // recovery while `reserve_wake_slot_atomic` blocks dispatch unless `Active`.
+                    match keychain.delete_hot_secret(&HotKeySlot::PenGmk(*gid)) {
                         Ok(()) => swept += 1,
                         Err(err) => {
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                        }
+                    }
+                }
+                PenLifecycleStatus::Quarantined { .. }
+                | PenLifecycleStatus::PendingDelete { .. } => {
+                    let gmk_res = keychain.delete_hot_secret(&HotKeySlot::PenGmk(*gid));
+                    let wakes_res = super::wakes::wipe_pen_wakes_file_locked(&self.root_dir, gid);
+                    match (gmk_res, wakes_res) {
+                        (Ok(()), Ok(())) => swept += 1,
+                        (Err(err), _) | (Ok(()), Err(err)) => {
                             if first_err.is_none() {
                                 first_err = Some(err);
                             }

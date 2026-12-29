@@ -7,7 +7,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
@@ -26,7 +26,7 @@ use crate::registry_client::{
     RegistrySseEvent, canonical_request_auth_message, normalized_url_authority,
 };
 use crate::state::{
-    ClientStore, LocalFileKeychain, PenLifecycleStatus, ValidatedAuthorityCache,
+    ClientStore, PenLifecycleStatus, ValidatedAuthorityCache, WakeBindingState, open_hot_keychain,
     sweep_expired_door_keys, validate_control_plane_url,
 };
 
@@ -258,10 +258,10 @@ pub(super) fn sweep_expired_door_keys_on_startup(state_dir: &std::path::Path, no
             return;
         }
     };
-    let keychain = match LocalFileKeychain::open(state_dir.join("keys")) {
+    let keychain = match open_hot_keychain(state_dir) {
         Ok(kc) => kc,
         Err(err) => {
-            warn!(%err, "daemon startup door-key sweep: failed opening LocalFileKeychain");
+            warn!(%err, "daemon startup door-key sweep: failed opening hot keychain");
             return;
         }
     };
@@ -283,10 +283,10 @@ pub(super) fn sweep_non_active_pen_gmks_on_startup(state_dir: &std::path::Path) 
             return;
         }
     };
-    let keychain = match LocalFileKeychain::open(state_dir.join("keys")) {
+    let keychain = match open_hot_keychain(state_dir) {
         Ok(kc) => kc,
         Err(err) => {
-            warn!(%err, "daemon startup non-Active GMK sweep: failed opening LocalFileKeychain");
+            warn!(%err, "daemon startup non-Active GMK sweep: failed opening hot keychain");
             return;
         }
     };
@@ -343,6 +343,107 @@ pub(super) async fn handle_pobox_wake(
     .await;
 }
 
+/// Shared coordination state for standalone (`hogman inbox --watch --standalone`) Layer-1
+/// `PenDirectory` hydration and SSE `head_seq` tracking (`#6145`).
+#[derive(Clone)]
+struct StandaloneDirectorySync {
+    head_seq: Arc<AtomicU64>,
+    dir_refresh: Arc<AtomicBool>,
+}
+
+/// Best-effort Layer-1 `PenDirectory` hydration for `hogman inbox --watch --standalone` (`#6145`).
+///
+/// Uses strictly the pen's `HotKeychain` `PenGmk` (zero `OwnerKeyVault` required). Fetches and
+/// cryptographically verifies the latest Owner-signed `SignedDirectorySnapshot` from the registry
+/// (falling back to the latest inline Layer-0 directory when the registry returns 404) and
+/// atomically persists `rec.directory` + `rec.directory_seq` into `ClientStore` when the pen
+/// remains `Active` at the same `(owner_epoch, gmk_epoch)` without regressing `directory_seq`.
+///
+/// Non-fatal on error: logs a warning and returns so direct/shout PO Box sync still completes.
+async fn hydrate_standalone_pen_directory_best_effort(
+    store: &mut ClientStore,
+    keychain: &dyn crate::state::HotKeychainStore,
+    client: &RegistryClient,
+    sk_device: &Ed25519SecretKey,
+    state: &hogman_dag::AuthorityState,
+) {
+    let group_id = state.group_id();
+    let group_id_hex = group_id.to_hex();
+    if let Err(err) =
+        ops::load_or_unwrap_verified_pen_gmk(store, keychain, client, sk_device, state).await
+    {
+        warn!(
+            group_id = %group_id_hex,
+            %err,
+            "standalone PO Box sync skipped PenDirectory hydration (verified GMK unavailable)"
+        );
+        return;
+    }
+    let hydrated = match ops::load_or_hydrate_directory(
+        store,
+        keychain,
+        state,
+        Some(client),
+        sk_device,
+    )
+    .await
+    {
+        Ok(h) => h,
+        Err(err) => {
+            warn!(
+                group_id = %group_id_hex,
+                %err,
+                "standalone PO Box sync failed hydrating PenDirectory from registry"
+            );
+            return;
+        }
+    };
+
+    let target_owner_epoch = state.owner_epoch();
+    let target_gmk_epoch = state.gmk_epoch();
+    let needs_persist = store.get_pen(&group_id).is_some_and(|rec| {
+        matches!(rec.status, PenLifecycleStatus::Active)
+            && rec.owner_epoch == target_owner_epoch
+            && rec.gmk_epoch == target_gmk_epoch
+            && (rec.directory.as_ref() != Some(&hydrated.snapshot)
+                || hydrated.dir_seq > rec.directory_seq)
+    });
+    if !needs_persist {
+        return;
+    }
+
+    let snapshot = hydrated.snapshot;
+    let dir_seq = hydrated.dir_seq;
+    if let Err(err) = store.mutate_pen_atomic(&group_id, |updated_rec| {
+        if !matches!(updated_rec.status, PenLifecycleStatus::Active) {
+            return Ok(());
+        }
+        updated_rec.verify_authority_state(state)?;
+        if updated_rec.owner_epoch != target_owner_epoch
+            || updated_rec.gmk_epoch != target_gmk_epoch
+        {
+            return Ok(());
+        }
+        if dir_seq < updated_rec.directory_seq {
+            return Ok(());
+        }
+        if dir_seq > updated_rec.directory_seq
+            || updated_rec.directory.as_ref() != Some(&snapshot)
+        {
+            updated_rec.directory = Some(snapshot);
+            updated_rec.directory_seq = dir_seq;
+        }
+        Ok(())
+    }) {
+        warn!(
+            group_id = %group_id_hex,
+            %err,
+            "standalone PO Box sync failed persisting hydrated PenDirectory"
+        );
+    }
+}
+
+#[cfg(test)]
 pub(super) async fn handle_pobox_wake_with_bus(
     state_dir: &std::path::Path,
     group_id: &GroupId,
@@ -351,6 +452,30 @@ pub(super) async fn handle_pobox_wake_with_bus(
     wake: PoboxWake,
     event_bus: Option<&DaemonEventBus>,
     authority_cache: Option<&Arc<ValidatedAuthorityCache>>,
+) {
+    handle_pobox_wake_with_bus_inner(
+        state_dir,
+        group_id,
+        registry_url,
+        allow_insecure_http,
+        wake,
+        event_bus,
+        authority_cache,
+        None,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_pobox_wake_with_bus_inner(
+    state_dir: &std::path::Path,
+    group_id: &GroupId,
+    registry_url: &Url,
+    allow_insecure_http: bool,
+    wake: PoboxWake,
+    event_bus: Option<&DaemonEventBus>,
+    authority_cache: Option<&Arc<ValidatedAuthorityCache>>,
+    standalone_dir_sync: Option<&StandaloneDirectorySync>,
 ) {
     let sd = state_dir.to_path_buf();
     let gid = *group_id;
@@ -369,10 +494,10 @@ pub(super) async fn handle_pobox_wake_with_bus(
             return None;
         }
         let pen_slug = rec.pen_slug.clone();
-        let keychain = match LocalFileKeychain::open(sd.join("keys")) {
+        let keychain = match open_hot_keychain(&sd) {
             Ok(kc) => kc,
             Err(err) => {
-                warn!(group_id = %gid.to_hex(), %err, "PO Box wake failed opening LocalFileKeychain");
+                warn!(group_id = %gid.to_hex(), %err, "PO Box wake failed opening hot keychain");
                 return None;
             }
         };
@@ -425,6 +550,9 @@ pub(super) async fn handle_pobox_wake_with_bus(
     };
     let group_id_hex = group_id.to_hex();
     let sk_device = derive_pen_transport_key(&master_seed, group_id);
+    let prev_head_seq = local_state.head_seq();
+    let prev_owner_epoch = local_state.owner_epoch();
+    let prev_gmk_epoch = local_state.gmk_epoch();
     // Sync Layer-0 authority state before reading direct mail or shouts (fail closed on error),
     // reusing the already-loaded/cached verified local AuthorityState for incremental sync.
     let (mut state, _meta) = match ops::sync_authority_state_from_registry_with_local(
@@ -448,14 +576,40 @@ pub(super) async fn handle_pobox_wake_with_bus(
     {
         return;
     }
+
+    // Standalone watch mode (`#6145`): hydrate and persist Layer-1 `PenDirectory` BEFORE
+    // decoding/emitting DMs and shouts whenever Layer-0 progressed, an active device is missing
+    // from the cached directory, or an SSE/periodic directory refresh was requested.
+    if let Some(dir_sync) = standalone_dir_sync {
+        dir_sync.head_seq.store(state.head_seq(), Ordering::Release);
+        let dir_requested = dir_sync.dir_refresh.swap(false, Ordering::AcqRel);
+        let head_or_epoch_changed = state.head_seq() != prev_head_seq
+            || state.owner_epoch() != prev_owner_epoch
+            || state.gmk_epoch() != prev_gmk_epoch;
+        let missing_active_device = store.get_pen(group_id).is_some_and(|rec| {
+            rec.directory.as_ref().is_none_or(|dir| {
+                state
+                    .active_devices()
+                    .keys()
+                    .any(|pk| !dir.members.contains_key(pk))
+            })
+        });
+        if dir_requested || head_or_epoch_changed || missing_active_device {
+            hydrate_standalone_pen_directory_best_effort(
+                &mut store, &keychain, &client, &sk_device, &state,
+            )
+            .await;
+        }
+    }
+
     let now_unix = ops::unix_now_secs();
     let bits = wake.bits();
 
     if (bits & POBOX_WAKE_DIRECT) != 0 {
-        let keys_dir = state_dir.join("keys");
+        let sd = state_dir.to_path_buf();
         let gid = *group_id;
         let kem_res = tokio::task::spawn_blocking(move || {
-            let kc = LocalFileKeychain::open(keys_dir)?;
+            let kc = open_hot_keychain(&sd)?;
             ops::load_device_hybrid_kem(&kc, gid)
         })
         .await;
@@ -478,6 +632,45 @@ pub(super) async fn handle_pobox_wake_with_bus(
                                     app: item.app,
                                     received_at_unix: item.received_at_unix,
                                 });
+                            }
+                            for upd in out.wake_updates {
+                                // CRITICAL (#5608): WakeConfig updates emit ONLY host-only
+                                // `WakeConfigRotated` / `WakeConfigReceived` events
+                                // (`is_api_visible() == false`) — NEVER `MessageReceived`.
+                                if !upd.is_clear
+                                    && matches!(
+                                        upd.new_state,
+                                        WakeBindingState::Trusted | WakeBindingState::HalfOpenProbe
+                                    )
+                                {
+                                    bus.publish(DaemonEvent::WakeConfigRotated {
+                                        pen: pen_slug.clone(),
+                                        group_id: group_id_hex.clone(),
+                                        bot_peer_id: upd.bot_peer_id,
+                                        config_seq: upd.config_seq,
+                                        path_changed: upd.path_changed,
+                                    });
+                                } else {
+                                    let state_str = match upd.new_state {
+                                        WakeBindingState::PendingConsent => "pending_consent",
+                                        WakeBindingState::ReconsentRequired => "reconsent_required",
+                                        WakeBindingState::Cleared => "cleared",
+                                        WakeBindingState::Trusted => "trusted",
+                                        WakeBindingState::HalfOpenProbe => "half_open_probe",
+                                        WakeBindingState::PausedCircuitBreaker => {
+                                            "paused_circuit_breaker"
+                                        }
+                                    };
+                                    bus.publish(DaemonEvent::WakeConfigReceived {
+                                        pen: pen_slug.clone(),
+                                        group_id: group_id_hex.clone(),
+                                        bot_peer_id: upd.bot_peer_id,
+                                        config_seq: upd.config_seq,
+                                        state: state_str.to_owned(),
+                                        url_host: upd.url_host,
+                                        path_fp: upd.path_fp,
+                                    });
+                                }
                             }
                         }
                     }
@@ -532,6 +725,13 @@ pub(super) async fn handle_pobox_wake_with_bus(
                         {
                             Ok((resynced_state, _meta)) => {
                                 state = resynced_state;
+                                if let Some(dir_sync) = standalone_dir_sync {
+                                    dir_sync.head_seq.store(state.head_seq(), Ordering::Release);
+                                    hydrate_standalone_pen_directory_best_effort(
+                                        &mut store, &keychain, &client, &sk_device, &state,
+                                    )
+                                    .await;
+                                }
                                 match ops::load_or_unwrap_verified_pen_gmk(
                                     &mut store, &keychain, &client, &sk_device, &state,
                                 )
@@ -594,6 +794,29 @@ pub(super) fn spawn_pobox_wake_worker_for_pen(
     authority_cache: Option<Arc<ValidatedAuthorityCache>>,
     cancel: CancellationToken,
 ) -> (PoboxWakeSignal, JoinHandle<()>) {
+    spawn_pobox_wake_worker_for_pen_inner(
+        state_dir,
+        group_id,
+        registry_url,
+        allow_insecure_http,
+        event_bus,
+        authority_cache,
+        None,
+        cancel,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_pobox_wake_worker_for_pen_inner(
+    state_dir: PathBuf,
+    group_id: GroupId,
+    registry_url: Url,
+    allow_insecure_http: bool,
+    event_bus: Option<DaemonEventBus>,
+    authority_cache: Option<Arc<ValidatedAuthorityCache>>,
+    standalone_dir_sync: Option<StandaloneDirectorySync>,
+    cancel: CancellationToken,
+) -> (PoboxWakeSignal, JoinHandle<()>) {
     let signal = PoboxWakeSignal::new();
     // Trigger #1 (`DX-07`/`RT-04`): drain queued direct + shout mail on pen startup.
     signal.wake(PoboxWake::Both);
@@ -606,6 +829,7 @@ pub(super) fn spawn_pobox_wake_worker_for_pen(
         Arc::clone(&signal.notify),
         event_bus,
         authority_cache,
+        standalone_dir_sync,
         cancel,
     );
     (signal, handle)
@@ -621,6 +845,7 @@ fn spawn_pobox_wake_worker(
     notify: Arc<Notify>,
     event_bus: Option<DaemonEventBus>,
     authority_cache: Option<Arc<ValidatedAuthorityCache>>,
+    standalone_dir_sync: Option<StandaloneDirectorySync>,
     cancel: CancellationToken,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -645,7 +870,7 @@ fn spawn_pobox_wake_worker(
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return,
-                    _ = handle_pobox_wake_with_bus(
+                    _ = handle_pobox_wake_with_bus_inner(
                         &state_dir,
                         &group_id,
                         &registry_url,
@@ -653,6 +878,7 @@ fn spawn_pobox_wake_worker(
                         wake,
                         event_bus.as_ref(),
                         authority_cache.as_ref(),
+                        standalone_dir_sync.as_ref(),
                     ) => {}
                 }
             }
@@ -933,13 +1159,20 @@ pub(crate) fn start_standalone_pobox_sync(
     parent_cancel: CancellationToken,
 ) -> StandalonePoboxSyncHandle {
     let cancel = parent_cancel.child_token();
-    let (pobox_signal, pobox_worker) = spawn_pobox_wake_worker_for_pen(
+    let shared_head_seq = Arc::new(AtomicU64::new(head_seq));
+    let dir_refresh = Arc::new(AtomicBool::new(true));
+    let standalone_dir_sync = StandaloneDirectorySync {
+        head_seq: Arc::clone(&shared_head_seq),
+        dir_refresh: Arc::clone(&dir_refresh),
+    };
+    let (pobox_signal, pobox_worker) = spawn_pobox_wake_worker_for_pen_inner(
         state_dir.clone(),
         group_id,
         registry_url.clone(),
         allow_insecure_http,
         Some(event_bus),
         Some(Arc::new(ValidatedAuthorityCache::new())),
+        Some(standalone_dir_sync),
         cancel.clone(),
     );
 
@@ -950,7 +1183,7 @@ pub(crate) fn start_standalone_pobox_sync(
             registry_url,
             proxy,
             sk_transport,
-            head_seq: Arc::new(AtomicU64::new(head_seq)),
+            head_seq: shared_head_seq,
             sync_notify: Arc::clone(&sync_notify),
             allow_insecure_http,
             initial_backoff: super::DEFAULT_SSE_INITIAL_BACKOFF,
@@ -973,9 +1206,11 @@ pub(crate) fn start_standalone_pobox_sync(
                 biased;
                 _ = tick_cancel.cancelled() => break,
                 _ = sync_notify.notified() => {
+                    dir_refresh.store(true, Ordering::Release);
                     tick_signal.wake(PoboxWake::Both);
                 }
                 _ = ticker.tick() => {
+                    dir_refresh.store(true, Ordering::Release);
                     tick_signal.wake(PoboxWake::Both);
                 }
             }
@@ -1026,7 +1261,9 @@ fn build_signed_sse_request(
 #[cfg(test)]
 mod pobox_tests {
     use super::*;
-    use crate::state::{StoredDoorSecret, list_door_index, load_door_secret, save_door_secret};
+    use crate::state::{
+        open_device_keychains, StoredDoorSecret, list_door_index, load_door_secret, save_door_secret,
+    };
 
     #[test]
     fn classify_pobox_wake_routes_messaging_events_and_checks_group_id() {
@@ -1080,7 +1317,7 @@ mod pobox_tests {
         let dir = std::env::temp_dir().join(format!("hm-daemon-sweep-{}", hex::encode(rnd)));
         std::fs::create_dir_all(&dir).unwrap();
         let store = ClientStore::open(dir.clone()).unwrap();
-        let kc = LocalFileKeychain::open(dir.join("keys")).unwrap();
+        let kc = open_device_keychains(&dir).unwrap();
         let gid = GroupId::generate().unwrap();
 
         let expired = StoredDoorSecret {
@@ -1157,7 +1394,7 @@ mod pobox_tests {
         let owner_dev_ek = owner_dev_kem.public_key().unwrap();
 
         // Bob's local keys persisted in bob_dir/keys.
-        let bob_kc = LocalFileKeychain::open(bob_dir.join("keys")).unwrap();
+        let bob_kc = open_device_keychains(&bob_dir).unwrap();
         let bob_seed = ops::load_or_init_master_seed(&bob_kc).unwrap();
         let bob_sk = derive_pen_transport_key(&bob_seed, &group_id);
         let bob_pk = bob_sk.public_key();

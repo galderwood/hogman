@@ -14,8 +14,21 @@
 //!   reads current effective UID via `hogman_darwin_proc::effective_uid()`. On macOS 27+,
 //!   `net.inet.{tcp,udp}.pcblist64` filters non-Apple callers to zero peer records, while
 //!   same-UID `libproc` inspection remains authoritative.
+//! - Windows: verifies peer socket ownership directly via the audited `hogman-win-proc`
+//!   crate (`GetExtendedTcpTable` / `GetExtendedUdpTable` + `OpenProcess` +
+//!   `OpenProcessToken` + `GetTokenInformation` for `TokenUser`, `TokenIsAppContainer`, and
+//!   `TokenIntegrityLevel` + `EqualSid`), rejecting AppContainer sandboxes
+//!   (`TokenIsAppContainer != 0`) and below-Medium integrity peers (`RID < 0x2000`). Note that
+//!   `MIB_UDPROW_OWNER_PID` and `MIB_UDP6ROW_OWNER_PID` have no remote endpoint, so
+//!   per-datagram Windows UDP verification is weaker than TCP's exact 4-tuple check: it
+//!   proves all local sockets bound to `(peer_ip | wildcard, peer_port)` belong to the
+//!   current user SID at Medium+ integrity outside an AppContainer (failing closed on
+//!   `ERROR_ACCESS_DENIED`, dead PID, AppContainer/Low-IL token, or SID mismatch). Note also
+//!   that on Windows, protected local state DACLs grant Full Control strictly to
+//!   `{current user SID, NT AUTHORITY\SYSTEM (S-1-5-18), BUILTIN\Administrators (S-1-5-32-544)}`
+//!   (equivalent to Unix root/admin trust on the local host).
 //! - Fails closed if the peer socket is missing, non-loopback, ambiguous across
-//!   UIDs (e.g. multi-UID `SO_REUSEPORT`), or owned by a different UID.
+//!   UIDs/SIDs (e.g. multi-user `SO_REUSEPORT`/`SO_REUSEADDR`), or owned by a different user.
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -71,7 +84,7 @@ pub fn current_uid() -> Result<u32, String> {
 
     #[cfg(not(unix))]
     {
-        return Err("loopback peer UID verification is unsupported on this OS".to_owned());
+        Err("loopback peer UID verification is unsupported on this OS".to_owned())
     }
 
     #[cfg(unix)]
@@ -760,9 +773,12 @@ where
 }
 
 /// Verifies that the remote loopback TCP client (`peer`) connected to our listener (`local`)
-/// belongs strictly to the current OS user (`current_uid()`), failing closed otherwise.
+/// belongs strictly to the current OS user (Unix UID or Windows user SID), failing closed
+/// otherwise.
 pub fn verify_loopback_tcp_peer_uid(peer: SocketAddr, local: SocketAddr) -> Result<(), String> {
     let (peer_ip, peer_port, server_ip, server_port) = parse_loopback_tcp_tuple(peer, local)?;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let my_uid = current_uid()?;
 
     #[cfg(target_os = "linux")]
@@ -814,17 +830,30 @@ pub fn verify_loopback_tcp_peer_uid(peer: SocketAddr, local: SocketAddr) -> Resu
         .map_err(|err| map_darwin_lookup_error("TCP", err))
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
     {
-        let _ = (peer_ip, peer_port, server_ip, server_port, my_uid);
+        hogman_win_proc::verify_same_user_tcp_peer(peer_ip, peer_port, server_ip, server_port)
+            .map_err(|err| format!("loopback TCP peer SID verification failed: {err}"))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = (peer_ip, peer_port, server_ip, server_port);
         Err("loopback TCP peer UID verification is unsupported on this OS".to_owned())
     }
 }
 
 /// Verifies that every local UDP socket capable of sending from `peer` to `local` belongs
-/// strictly to the current OS user (`current_uid()`), failing closed otherwise.
+/// strictly to the current OS user (Unix UID or Windows user SID), failing closed otherwise.
+///
+/// On Windows, `MIB_UDPROW_OWNER_PID` / `MIB_UDP6ROW_OWNER_PID` expose no remote endpoint, so
+/// per-datagram verification is weaker than TCP's exact 4-tuple check: it proves that at least
+/// one local socket is bound to `(peer_ip | wildcard, peer_port)` and every matching socket
+/// belongs to the current user SID.
 pub fn verify_loopback_udp_peer_uid(local: SocketAddr, peer: SocketAddr) -> Result<(), String> {
     let (server_ip, server_port, peer_ip, peer_port) = parse_loopback_udp_tuple(local, peer)?;
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     let my_uid = current_uid()?;
 
     #[cfg(target_os = "linux")]
@@ -907,9 +936,15 @@ pub fn verify_loopback_udp_peer_uid(local: SocketAddr, peer: SocketAddr) -> Resu
         )
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
     {
-        let _ = (server_ip, server_port, peer_ip, peer_port, my_uid);
+        hogman_win_proc::verify_same_user_udp_peer(server_ip, server_port, peer_ip, peer_port)
+            .map_err(|err| format!("loopback UDP peer SID verification failed: {err}"))
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    {
+        let _ = (server_ip, server_port, peer_ip, peer_port);
         Err("loopback UDP peer UID verification is unsupported on this OS".to_owned())
     }
 }
@@ -1498,7 +1533,7 @@ mod tests {
         );
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     #[tokio::test]
     async fn live_os_loopback_tcp_and_udp_same_uid_verification_succeeds() {
         // Live TCP loopback verification on the running OS kernel.

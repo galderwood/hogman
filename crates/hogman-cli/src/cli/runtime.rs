@@ -20,7 +20,6 @@ use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
 use hogman_net::transport::PeerEndpointAddr;
 
 use crate::browser_setup::BrowserSetupEnv;
-use crate::config::resolve_effective_pen_arg;
 use crate::daemon::{
     DaemonConfig, DaemonLockGuard, DaemonRuntime, RotatingDaemonLog, default_ipc_socket_path,
     is_daemon_lock_held,
@@ -43,7 +42,8 @@ use crate::native_host::{
 use crate::ops::{parse_pen_target, resolve_game_share, resolve_pen, unix_now_secs};
 use crate::service::{ServiceEnv, ServiceKind, SystemCommandRunner, service_status};
 use crate::state::{
-    ClientStore, LocalFileKeychain, PenClientRecord, PenLifecycleStatus, validate_control_plane_url,
+    ClientStore, PenClientRecord, PenLifecycleStatus, open_device_keychains,
+    validate_control_plane_url,
 };
 
 use super::knock::{ApprovePromptIo, PromptOutcome, StdApproveIo, prompt_exact_token};
@@ -64,7 +64,9 @@ pub(crate) fn verify_pen_game_host(
         bail!("pen '{pen}' not found");
     };
     if rec.is_quarantined() {
-        bail!("pen '{pen}' is Quarantined; run `hogman recover` before connecting");
+        bail!(
+            "pen '{pen}' is quarantined; run `hogman recover --pen {pen}` to recover ownership before connecting"
+        );
     }
     if rec.is_pending_delete() {
         bail!(
@@ -72,13 +74,15 @@ pub(crate) fn verify_pen_game_host(
         );
     }
     if matches!(rec.status, PenLifecycleStatus::Frozen { .. }) {
-        bail!("pen '{pen}' is frozen due to active-epoch equivocation");
+        bail!(
+            "pen '{pen}' is frozen due to a security conflict; run `hogman recover --pen {pen}` with your 24-word recovery phrase"
+        );
     }
     let state = store
         .load_pen_authority_log(&rec.group_id)?
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "no verified local Layer-0 authority log found for pen '{pen}'; run `hogman sync --pen {pen}` first"
+                "no local pen state found for '{pen}'; run `hogman sync --pen {pen}` first"
             )
         })?;
     verify_game_host_active(&state, peer_pk)?;
@@ -106,8 +110,7 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
                 );
             }
             let mut store = ClientStore::open(ctx.state_dir.clone())?;
-            let resolved_pen =
-                resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
+            let resolved_pen = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
             let pen_target = parse_pen_target(&resolved_pen.pen)?;
 
             let (resolved_fqdn, peer_pk, effective_proto, advisory_default_port) = if let Some(
@@ -117,7 +120,8 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
                 let rec = resolve_pen(&store, &pen_target.pen_slug)?.clone();
                 if rec.is_quarantined() {
                     bail!(
-                        "pen '{}' is Quarantined; run `hogman recover` before connecting",
+                        "pen '{}' is quarantined; run `hogman recover --pen {}` to recover ownership before connecting",
+                        rec.pen_slug,
                         rec.pen_slug
                     );
                 }
@@ -128,13 +132,20 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
                         rec.pen_slug
                     );
                 }
+                if matches!(rec.status, PenLifecycleStatus::Frozen { .. }) {
+                    bail!(
+                        "pen '{}' is frozen due to a security conflict; run `hogman recover --pen {}` with your 24-word recovery phrase",
+                        rec.pen_slug,
+                        rec.pen_slug
+                    );
+                }
                 let state = store.load_pen_authority_log(&rec.group_id)?.ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "no verified local Layer-0 authority log found for pen '{}'; run `hogman sync --pen {}` first",
-                            rec.pen_slug,
-                            rec.pen_slug
-                        )
-                    })?;
+                    anyhow::anyhow!(
+                        "no local pen state found for '{}'; run `hogman sync --pen {}` first",
+                        rec.pen_slug,
+                        rec.pen_slug
+                    )
+                })?;
                 let resolved =
                     resolve_game_share(&store, &state, &pen_target, name, unix_now_secs())?;
                 let fqdn = share_fqdn.unwrap_or(resolved.fqdn);
@@ -249,7 +260,7 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
             // Enforce legacy hostd exclusion BEFORE binding a standalone `sk_transport` endpoint.
             crate::service::ensure_no_live_legacy_hostd(&ctx.state_dir)?;
 
-            let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+            let keychain = open_device_keychains(&ctx.state_dir)?;
             let master_seed = load_or_init_master_seed(&keychain)?;
             let sk_transport = derive_pen_transport_key(&master_seed, &rec.group_id);
 
@@ -816,7 +827,7 @@ pub(super) async fn run_daemon(
     }
 
     println!(
-        "Hogman V2 daemon running (socket: {}). Press Ctrl-C to stop.",
+        "Hogman daemon running (socket: {}). Press Ctrl-C to stop.",
         sock_path.display()
     );
     wait_for_shutdown_signal().await;

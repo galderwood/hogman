@@ -45,7 +45,7 @@ use hogman_cli::ops::{
 };
 use hogman_cli::registry_client::RegistryClient;
 use hogman_cli::state::{
-    AgentResultEnvelope, ClientStore, InboxEntry, InboxKind, LocalFileKeychain, PenClientRecord,
+    AgentResultEnvelope, ClientStore, InboxEntry, InboxKind, open_device_keychains, PenClientRecord,
     PoboxReplayCache, append_inbox_entries, list_agent_results, list_inbox_entries,
     store_agent_result, store_sealed_secret,
 };
@@ -207,7 +207,7 @@ async fn enroll_member_device(
     std::fs::set_permissions(member_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
 
     let mut owner_store = ClientStore::open(owner_dir.to_path_buf()).unwrap();
-    let owner_kc = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
+    let owner_kc = open_device_keychains(owner_dir).unwrap();
     let owner_rec = owner_store.find_by_slug(pen_slug).unwrap().clone();
     let gid = owner_rec.group_id;
     let sk_owner = load_owner_secret_key(&owner_kc, gid).unwrap();
@@ -217,7 +217,7 @@ async fn enroll_member_device(
         .expect("owner authority log");
     let gmk = load_verified_pen_gmk(&owner_kc, &state).unwrap();
 
-    let mem_kc = LocalFileKeychain::open(member_dir.join("keys")).unwrap();
+    let mem_kc = open_device_keychains(member_dir).unwrap();
     let mem_seed = hogman_cli::ops::load_or_init_master_seed(&mem_kc).unwrap();
     let mem_sk = derive_pen_transport_key(&mem_seed, &gid);
     let mem_pk = mem_sk.public_key();
@@ -536,9 +536,9 @@ async fn api_sock_all_v1_endpoints_bounds_security_and_owner_isolation() {
     .unwrap();
 
     // Seal a real SecretDrop envelope with a recognizable canary string.
-    let alice_kc = LocalFileKeychain::open(alice_dir.join("keys")).unwrap();
+    let alice_kc = open_device_keychains(&alice_dir).unwrap();
     let alice_kem = hogman_cli::ops::load_device_hybrid_kem(&alice_kc, gid).unwrap();
-    let bob_kc = LocalFileKeychain::open(bob_dir.join("keys")).unwrap();
+    let bob_kc = open_device_keychains(&bob_dir).unwrap();
     let bob_seed = load_master_seed_readonly(&bob_kc).unwrap();
     let bob_sk = derive_pen_transport_key(&bob_seed, &gid);
     let secret_msg_id = [0x44u8; 16];
@@ -1771,9 +1771,9 @@ async fn inbox_read_result_cli_json_isolation_sender_scope_expiry_and_sanitizati
     .unwrap();
 
     // 7. Sealed SecretDrop from Bob — MUST NEVER be decrypted or returned by `inbox read-result`!
-    let alice_kc = LocalFileKeychain::open(alice_dir.join("keys")).unwrap();
+    let alice_kc = open_device_keychains(&alice_dir).unwrap();
     let alice_kem = hogman_cli::ops::load_device_hybrid_kem(&alice_kc, gid).unwrap();
-    let bob_kc = LocalFileKeychain::open(bob_dir.join("keys")).unwrap();
+    let bob_kc = open_device_keychains(&bob_dir).unwrap();
     let bob_seed = load_master_seed_readonly(&bob_kc).unwrap();
     let bob_sk = derive_pen_transport_key(&bob_seed, &gid);
     let secret_id = [0x66u8; 16];

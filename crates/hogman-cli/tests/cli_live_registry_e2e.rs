@@ -25,7 +25,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use common::mock_registry::MockRegistry;
 use hogman_cli::state::{
-    ClientStore, KeychainSlot, KeychainStore, LocalFileKeychain, PenLifecycleStatus,
+    ClientStore, KeychainSlot, KeychainStore, open_device_keychains, PenLifecycleStatus,
 };
 use hogman_dag::{
     AcmeGrantCheck, CanonicalCbor, Ed25519PublicKey, Ed25519SecretKey, EntryHash, GenesisOp,
@@ -208,7 +208,7 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_grant_ki
 
     // Verify Bob's 0600 GMK file exists in keychain AND Bob learned `pen_slug == "myfarm"`.
     let gid = GroupId::from_hex(&group_id_hex).unwrap();
-    let bob_kc = LocalFileKeychain::open(bob_dir.join("keys")).unwrap();
+    let bob_kc = open_device_keychains(&bob_dir).unwrap();
     assert!(
         bob_kc
             .load_secret(&KeychainSlot::pen_gmk(gid))
@@ -533,8 +533,8 @@ async fn cli_live_registry_full_lifecycle_init_invite_join_approve_sync_grant_ki
     assert_eq!(sync_owner_2["registry_access_denied"], false);
 
     // Verify Charlie and Owner unwrapped the exact same rotated GMK!
-    let owner_kc = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
-    let charlie_kc = LocalFileKeychain::open(charlie_dir.join("keys")).unwrap();
+    let owner_kc = open_device_keychains(&owner_dir).unwrap();
+    let charlie_kc = open_device_keychains(&charlie_dir).unwrap();
     assert_eq!(
         owner_kc
             .load_secret(&KeychainSlot::pen_gmk(gid))
@@ -610,7 +610,7 @@ async fn registry_client_enforces_pagination_no_redirect_and_response_size_cap()
         .await;
     }
 
-    let owner_kc = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
+    let owner_kc = open_device_keychains(&owner_dir).unwrap();
     let owner_sk_bytes: [u8; 32] = owner_kc
         .load_secret(&KeychainSlot::owner_key(gid))
         .unwrap()

@@ -176,6 +176,7 @@ fn sample_populated_state() -> TuiState {
                 head_seq: 12,
                 proxy_port: Some(43210),
                 local_is_owner: true,
+                owner_vault_sealed: false,
                 local_is_host: true,
                 self_revokes_since_gmk_rotation: 0,
                 staged_recovery_keys: Vec::new(),
@@ -321,6 +322,7 @@ fn sample_multi_pen_state() -> TuiState {
         head_seq: 5,
         proxy_port: Some(41000),
         local_is_owner: is_owner,
+        owner_vault_sealed: false,
         local_is_host: false,
         self_revokes_since_gmk_rotation: 0,
         staged_recovery_keys: Vec::new(),
@@ -822,6 +824,86 @@ fn osc8_web_folder_emitted_game_never_emitted_and_modals_clear_all_links() {
     assert!(
         out_modal.links.is_empty(),
         "open modal must unconditionally clear all OSC 8 links"
+    );
+    assert!(!buffer_text(&term_modal).contains('\x1b'));
+}
+
+#[test]
+fn pen_overview_emits_osc8_links_for_web_folder_not_game_stream_and_clears_on_modal() {
+    let theme = Theme::amber();
+    let now = Instant::now();
+    let mut state = sample_populated_state();
+    // Append a Stream share alongside Web (`photos`), Folder (`wiki`), and Game (`mc`).
+    state.snapshot.dashboard.pens[0].shares.push(AdminShareView {
+        share_slug: "rpc".to_owned(),
+        fqdn: "rpc--homepen.p.example.net".to_owned(),
+        display_name: "RPC Stream".to_owned(),
+        kind: HostShareKind::Stream,
+        game_proto: None,
+        default_port: None,
+        stream_http_identity: true,
+        stream_allow_relay: false,
+        host_pubkey_hex: "aa".repeat(32),
+        host_device_name: "nas-box".to_owned(),
+        hosted_by_this_device: false,
+        upstream_target: None,
+        cert_status: None,
+    });
+    // Default landing focus is `[1] Pens` (`Pen Overview`).
+    state.focus = FocusPanel::Pens;
+
+    let (term, out) = render_with_output_to_terminal(140, 40, &state, &theme);
+    let text = buffer_text(&term);
+    assert!(!text.contains('\x1b'));
+    assert!(text.contains("Shares (4):"), "overview:\n{text}");
+    assert!(
+        text.contains("hogman game connect --pen homepen mc"),
+        "Game share must render CLI command:\n{text}"
+    );
+    assert!(
+        text.contains("hogman dial --pen homepen rpc"),
+        "Stream share must render dial command:\n{text}"
+    );
+    assert!(
+        !text.contains("https://mc--homepen"),
+        "Game share must NEVER emit https:// URL:\n{text}"
+    );
+    assert!(
+        !text.contains("https://rpc--homepen"),
+        "Stream share must NEVER emit https:// URL:\n{text}"
+    );
+
+    // Exactly 2 OSC 8 links (Web `photos` + Folder `wiki`), NEVER Game or Stream!
+    let link_urls: Vec<&str> = out.links.iter().map(|l| l.url.as_str()).collect();
+    assert_eq!(
+        link_urls,
+        vec![
+            "https://photos--homepen.p.example.net",
+            "https://wiki--homepen.p.example.net",
+        ]
+    );
+    // Every OSC 8 link must align 1:1 with the exact rendered cells in the buffer.
+    let rows = buffer_rows(&term);
+    for link in &out.links {
+        let target_row = &rows[usize::from(link.y)];
+        let col_slice: String = target_row.chars().skip(usize::from(link.x)).collect();
+        assert!(
+            col_slice.starts_with(&link.url),
+            "Pen Overview OSC 8 link at ({}, {}) must align with {:?}, got row {:?}",
+            link.x,
+            link.y,
+            link.url,
+            target_row
+        );
+    }
+
+    // Opening ANY modal must clear all Pen Overview OSC 8 links unconditionally.
+    state.open_modal_at(ModalState::Help, now);
+    let (term_modal, out_modal) = render_with_output_to_terminal(140, 40, &state, &theme);
+    assert!(
+        out_modal.links.is_empty(),
+        "open modal must clear Pen Overview OSC 8 links: {:?}",
+        out_modal.links
     );
     assert!(!buffer_text(&term_modal).contains('\x1b'));
 }
@@ -2183,7 +2265,7 @@ async fn setup_pobox_tui_fixture(tag: &str) -> PoboxTuiFixture {
         load_or_init_master_seed, store_device_hybrid_kem, store_owner_kem_keypair,
         store_owner_secret_key, store_pen_gmk, unix_now_secs,
     };
-    use crate::state::{ClientStore, LocalFileKeychain, PenClientRecord};
+    use crate::state::{ClientStore, open_device_keychains, PenClientRecord};
 
     let rnd: [u8; 8] = hogman_dag::crypto::random_bytes().expect("rng");
     let owner_dir = std::env::temp_dir().join(format!("hm-vt100-owner-{tag}-{}", hex::encode(rnd)));
@@ -2199,9 +2281,9 @@ async fn setup_pobox_tui_fixture(tag: &str) -> PoboxTuiFixture {
     }
 
     let mut owner_store = ClientStore::open(owner_dir.clone()).unwrap();
-    let owner_kc = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
+    let owner_kc = open_device_keychains(&owner_dir).unwrap();
     let mut member_store = ClientStore::open(member_dir.clone()).unwrap();
-    let member_kc = LocalFileKeychain::open(member_dir.join("keys")).unwrap();
+    let member_kc = open_device_keychains(&member_dir).unwrap();
 
     let sk_owner = Ed25519SecretKey::generate().unwrap();
     let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
@@ -2442,6 +2524,7 @@ async fn vt100_pobox_owner_open_approve_escalations_and_close_e2e() {
         using_default_state_dir: false,
         allow_insecure_http: true,
         config: crate::config::HogmanConfig::default(),
+        owner_unlock_cache: std::sync::Arc::new(crate::state::OwnerUnlockCache::new()),
     };
     let snap = load_tui_snapshot(&fx.state_dir, false, &ctx.config).await;
     let mut state = TuiState::new(Some("farm".to_owned()), snap);
@@ -2590,7 +2673,7 @@ async fn vt100_pobox_owner_open_approve_escalations_and_close_e2e() {
     // 8. Close door wipes local door secret and closes remotely.
     let msg = door.close(Some("farm"), None).await.unwrap();
     assert!(msg.contains("Closed door"));
-    let kc = crate::state::LocalFileKeychain::open(fx.state_dir.join("keys")).unwrap();
+    let kc = crate::state::open_device_keychains(&fx.state_dir).unwrap();
     assert!(
         crate::state::load_door_secret(&kc, &door_id)
             .unwrap()
@@ -2608,12 +2691,14 @@ async fn vt100_pobox_non_owner_add_own_device_and_owner_device_add_e2e() {
         using_default_state_dir: false,
         allow_insecure_http: true,
         config: crate::config::HogmanConfig::default(),
+        owner_unlock_cache: std::sync::Arc::new(crate::state::OwnerUnlockCache::new()),
     };
     let owner_ctx = CommandContext {
         state_dir: fx.state_dir.clone(),
         using_default_state_dir: false,
         allow_insecure_http: true,
         config: crate::config::HogmanConfig::default(),
+        owner_unlock_cache: std::sync::Arc::new(crate::state::OwnerUnlockCache::new()),
     };
 
     // 1. Non-owner (`alice`) fails closed on max_drops > 1 and opens `AddOwnDevice` with max_drops = 1.
@@ -2659,7 +2744,7 @@ async fn vt100_pobox_non_owner_add_own_device_and_owner_device_add_e2e() {
     )
     .await;
     assert!(fwd_rep.close_live_door_id.is_some());
-    let mem_kc = crate::state::LocalFileKeychain::open(fx.member_state_dir.join("keys")).unwrap();
+    let mem_kc = crate::state::open_device_keychains(&fx.member_state_dir).unwrap();
     assert!(
         crate::state::load_door_secret(&mem_kc, &door_id)
             .unwrap()
@@ -2768,7 +2853,7 @@ async fn vt100_pobox_live_controller_resolve_knock_auto_closes_single_drop_door(
             st.event_log
         );
     }
-    let kc = crate::state::LocalFileKeychain::open(fx.state_dir.join("keys")).unwrap();
+    let kc = crate::state::open_device_keychains(&fx.state_dir).unwrap();
     assert!(
         crate::state::load_door_secret(&kc, &door_id)
             .unwrap()
@@ -3133,12 +3218,14 @@ async fn vt100_pobox_dm_and_shout_executors_surface_results_and_sync_inbox() {
         using_default_state_dir: false,
         allow_insecure_http: true,
         config: crate::config::HogmanConfig::default(),
+        owner_unlock_cache: std::sync::Arc::new(crate::state::OwnerUnlockCache::new()),
     };
     let member_ctx = CommandContext {
         state_dir: fx.member_state_dir.clone(),
         using_default_state_dir: false,
         allow_insecure_http: true,
         config: crate::config::HogmanConfig::default(),
+        owner_unlock_cache: std::sync::Arc::new(crate::state::OwnerUnlockCache::new()),
     };
 
     // 1. Owner posts pinned shout -> succeeds and syncs straight into local `inbox.json`.
@@ -3280,6 +3367,7 @@ fn p1_1_approvals_remove_resolved_on_ok_keep_on_err_and_discard_stale_epoch() {
             ],
             invalid_owner_requests: 0,
             last_checked_unix: 100,
+            vault_locked: false,
         },
     );
     assert_eq!(state.pending_requests_for_pen("homepen").len(), 3);
@@ -3369,6 +3457,7 @@ fn p1_1_approvals_remove_resolved_on_ok_keep_on_err_and_discard_stale_epoch() {
                 }],
                 invalid_owner_requests: 0,
                 last_checked_unix: 100,
+                vault_locked: false,
             }),
             logs: Vec::new(),
         },
@@ -3748,6 +3837,7 @@ async fn p1_5_dm_and_shout_executors_reject_quarantined_pending_delete_and_froze
         using_default_state_dir: false,
         allow_insecure_http: true,
         config: crate::config::HogmanConfig::default(),
+        owner_unlock_cache: std::sync::Arc::new(crate::state::OwnerUnlockCache::new()),
     };
 
     for bad_status in [
@@ -3926,7 +4016,7 @@ async fn p1_6_pobox_controller_poll_event_clears_active_on_remote_close() {
 
     // Simulate external/remote close by deleting local door secret so poller emits `DoorEvent::Closed`.
     let store = crate::state::ClientStore::open(fx.state_dir.clone()).unwrap();
-    let kc = crate::state::LocalFileKeychain::open(fx.state_dir.join("keys")).unwrap();
+    let kc = crate::state::open_device_keychains(&fx.state_dir).unwrap();
     crate::state::delete_door_secret(&store, &kc, &door_id).unwrap();
 
     let mut saw_closed = false;
@@ -4270,6 +4360,7 @@ async fn vt100_pobox_streaming_door_never_auto_closes_and_decline_acks_server_dr
         using_default_state_dir: false,
         allow_insecure_http: true,
         config: crate::config::HogmanConfig::default(),
+        owner_unlock_cache: std::sync::Arc::new(crate::state::OwnerUnlockCache::new()),
     };
     let mut door = PoboxDoorController::new(fx.state_dir.clone(), true)
         .with_poll_interval(Duration::from_millis(25));
@@ -4401,7 +4492,7 @@ async fn vt100_pobox_streaming_door_never_auto_closes_and_decline_acks_server_dr
         carol_rep.close_live_door_id.is_none(),
         "multi-device door (max_drops=2) must NOT auto-close after streaming 3 drops"
     );
-    let kc = crate::state::LocalFileKeychain::open(fx.state_dir.join("keys")).unwrap();
+    let kc = crate::state::open_device_keychains(&fx.state_dir).unwrap();
     assert!(
         crate::state::load_door_secret(&kc, &door_id)
             .unwrap()
@@ -4904,6 +4995,7 @@ async fn vt100_pobox_add_own_device_acks_invalid_and_wants_host_drops_unwedging_
         using_default_state_dir: false,
         allow_insecure_http: true,
         config: crate::config::HogmanConfig::default(),
+        owner_unlock_cache: std::sync::Arc::new(crate::state::OwnerUnlockCache::new()),
     };
     let mut mem_door = PoboxDoorController::new(fx.member_state_dir.clone(), true)
         .with_poll_interval(Duration::from_millis(25));
@@ -5177,7 +5269,7 @@ async fn vt100_pobox_attach_reconstructs_key_polls_knocks_and_handles_edge_cases
     use super::pobox_door::PoboxDoorController;
     use crate::ops::pobox_door::open_pobox_door;
     use crate::state::{
-        ClientStore, KeychainSlot, KeychainStore, LocalFileKeychain, list_door_index,
+        ClientStore, KeychainSlot, KeychainStore, open_device_keychains, list_door_index,
         load_door_secret,
     };
 
@@ -5187,7 +5279,7 @@ async fn vt100_pobox_attach_reconstructs_key_polls_knocks_and_handles_edge_cases
     // 1. Open a PO Box door outside `vt100` (simulating shell `hogman open`).
     let opened = {
         let mut store = ClientStore::open(fx.state_dir.clone()).unwrap();
-        let kc = LocalFileKeychain::open(fx.state_dir.join("keys")).unwrap();
+        let kc = open_device_keychains(&fx.state_dir).unwrap();
         open_pobox_door(&mut store, &kc, "farm", 600, Some(10), true)
             .await
             .unwrap()
@@ -5255,7 +5347,7 @@ async fn vt100_pobox_attach_reconstructs_key_polls_knocks_and_handles_edge_cases
     // 3. Remotely closed door -> `attach` returns `RemoteClosedOrExpired` and wipes stale local index.
     let opened2 = {
         let mut store = ClientStore::open(fx.state_dir.clone()).unwrap();
-        let kc = LocalFileKeychain::open(fx.state_dir.join("keys")).unwrap();
+        let kc = open_device_keychains(&fx.state_dir).unwrap();
         open_pobox_door(&mut store, &kc, "farm", 600, Some(10), true)
             .await
             .unwrap()
@@ -5266,7 +5358,7 @@ async fn vt100_pobox_attach_reconstructs_key_polls_knocks_and_handles_edge_cases
     assert_eq!(outcome2, AttachDoorOutcome::RemoteClosedOrExpired);
     {
         let store = ClientStore::open(fx.state_dir.clone()).unwrap();
-        let kc = LocalFileKeychain::open(fx.state_dir.join("keys")).unwrap();
+        let kc = open_device_keychains(&fx.state_dir).unwrap();
         assert!(list_door_index(&store).unwrap().is_empty());
         assert!(load_door_secret(&kc, &opened2.door_id).unwrap().is_none());
     }
@@ -5274,14 +5366,14 @@ async fn vt100_pobox_attach_reconstructs_key_polls_knocks_and_handles_edge_cases
     // 4. Missing keychain secret -> `attach` returns `MissingLocalSecret`.
     let opened3 = {
         let mut store = ClientStore::open(fx.state_dir.clone()).unwrap();
-        let kc = LocalFileKeychain::open(fx.state_dir.join("keys")).unwrap();
+        let kc = open_device_keychains(&fx.state_dir).unwrap();
         open_pobox_door(&mut store, &kc, "farm", 600, Some(10), true)
             .await
             .unwrap()
     };
     let door3_hex = hex::encode(opened3.door_id);
     {
-        let kc = LocalFileKeychain::open(fx.state_dir.join("keys")).unwrap();
+        let kc = open_device_keychains(&fx.state_dir).unwrap();
         kc.delete_secret(&KeychainSlot::door_hybrid_kem(opened3.door_id))
             .unwrap();
     }
@@ -5293,7 +5385,7 @@ async fn vt100_pobox_attach_reconstructs_key_polls_knocks_and_handles_edge_cases
     //    queues a non-secret warning log.
     let opened4 = {
         let mut store = ClientStore::open(fx.state_dir.clone()).unwrap();
-        let kc = LocalFileKeychain::open(fx.state_dir.join("keys")).unwrap();
+        let kc = open_device_keychains(&fx.state_dir).unwrap();
         open_pobox_door(&mut store, &kc, "farm", 600, Some(10), true)
             .await
             .unwrap()
@@ -6411,6 +6503,89 @@ fn step3_terminal_theme_emits_no_rgb_and_preserves_visible_selections_across_wor
 }
 
 #[test]
+fn vt100_color_capability_downgrade_emits_zero_rgb_in_color256_and_zero_indexed_in_basic16() {
+    use crate::tui::theme::{ColorCapability, detect_color_capability_from};
+
+    let mut state = sample_populated_state();
+    state.active_door = Some(sample_door_view(Vec::new()));
+    let now = Instant::now();
+
+    // Pre-macOS 26 Apple Terminal.app -> Color256: zero Color::Rgb in every rendered cell and OSC 8 link.
+    let pre_macos26_cap = detect_color_capability_from(
+        None,
+        Some("Apple_Terminal"),
+        None,
+        Some("xterm-256color"),
+    );
+    assert_eq!(pre_macos26_cap, ColorCapability::Color256);
+
+    for preset in [
+        Vt100ThemePreset::Amber,
+        Vt100ThemePreset::Green,
+        Vt100ThemePreset::White,
+        Vt100ThemePreset::Terminal,
+    ] {
+        let th = Theme::for_capability(preset, pre_macos26_cap);
+        for modal in [
+            None,
+            Some(ModalState::Help),
+            Some(ModalState::OpenDoorLive {
+                pen_slug: "homepen".to_owned(),
+            }),
+        ] {
+            state.modal = modal;
+            let (term, out) = render_with_output_to_terminal_at(120, 36, &state, &th, now);
+            let buf = term.backend().buffer();
+            for y in 0..buf.area.height {
+                for x in 0..buf.area.width {
+                    let cell = &buf[(x, y)];
+                    assert!(
+                        !matches!(cell.fg, Color::Rgb(..)),
+                        "preset {preset:?} Color256 emitted Rgb fg {:?} at ({x},{y})",
+                        cell.fg
+                    );
+                    assert!(
+                        !matches!(cell.bg, Color::Rgb(..)),
+                        "preset {preset:?} Color256 emitted Rgb bg {:?} at ({x},{y})",
+                        cell.bg
+                    );
+                }
+            }
+            for link in &out.links {
+                assert!(!matches!(link.style.fg, Some(Color::Rgb(..))));
+                assert!(!matches!(link.style.bg, Some(Color::Rgb(..))));
+            }
+        }
+    }
+
+    // Basic16 (e.g. TERM=vt100) -> Theme::terminal(): zero Color::Rgb AND zero Color::Indexed.
+    let basic_cap = detect_color_capability_from(None, None, None, Some("vt100"));
+    assert_eq!(basic_cap, ColorCapability::Basic16);
+    let basic_theme = Theme::for_capability(Vt100ThemePreset::Amber, basic_cap);
+    state.modal = None;
+    let (basic_term, basic_out) =
+        render_with_output_to_terminal_at(120, 36, &state, &basic_theme, now);
+    let basic_buf = basic_term.backend().buffer();
+    for y in 0..basic_buf.area.height {
+        for x in 0..basic_buf.area.width {
+            let cell = &basic_buf[(x, y)];
+            assert!(!matches!(cell.fg, Color::Rgb(..) | Color::Indexed(..)));
+            assert!(!matches!(cell.bg, Color::Rgb(..) | Color::Indexed(..)));
+        }
+    }
+    for link in &basic_out.links {
+        assert!(!matches!(
+            link.style.fg,
+            Some(Color::Rgb(..) | Color::Indexed(..))
+        ));
+        assert!(!matches!(
+            link.style.bg,
+            Some(Color::Rgb(..) | Color::Indexed(..))
+        ));
+    }
+}
+
+#[test]
 fn step3_timezone_and_time_format_formatting_and_rendering() {
     // 2023-11-14T22:13:20Z -> UTC 22:13 (10:13 PM)
     let ts_evening = 1_700_000_000i64;
@@ -6668,6 +6843,7 @@ fn step3_default_panel_and_tab_and_agent_result_hiding_and_bell_rules() {
             }],
             invalid_owner_requests: 0,
             last_checked_unix: 1_700_000_500,
+            vault_locked: false,
         },
     );
     assert!(
@@ -6695,6 +6871,7 @@ fn step3_default_panel_and_tab_and_agent_result_hiding_and_bell_rules() {
             ],
             invalid_owner_requests: 0,
             last_checked_unix: 1_700_000_600,
+            vault_locked: false,
         },
     );
     assert!(
@@ -7041,4 +7218,241 @@ fn pr3_vt100_stream_service_str_badge_suppresses_https_osc8_and_browser_open() {
         "x on [STR] must point user to hogman listen --remove: {:?}",
         state.toast
     );
+}
+
+#[test]
+fn vt100_owner_vault_unlock_modal_masks_cleartext_preserves_spaces_and_handles_u_l() {
+    let mut state = sample_populated_state();
+    state.snapshot.dashboard.pens[0].owner_vault_sealed = true;
+    let now = Instant::now();
+
+    // 1. Sealed locked pen renders [VAULT LOCKED] top-bar badge and locked banner in [4].
+    let locked_frame = buffer_text(&render_to_terminal(110, 32, &state, &Theme::amber()));
+    assert!(
+        locked_frame.contains("[VAULT LOCKED]"),
+        "expected [VAULT LOCKED] badge in top bar:\n{locked_frame}"
+    );
+    assert!(
+        locked_frame.contains("Vault locked"),
+        "expected locked banner in [4] Doors & Requests:\n{locked_frame}"
+    );
+
+    // 2. Pressing `U` opens UnlockOwnerVault modal; typing password with spaces renders ONLY
+    //    the fixed-width pulsing indicator (never cleartext and never length-leaking bullets!)
+    //    and redacts both content and length from Debug output.
+    assert_eq!(press(&mut state, KeyCode::Char('U'), now), KeyAction::None);
+    assert!(matches!(
+        state.modal,
+        Some(ModalState::UnlockOwnerVault { .. })
+    ));
+
+    let secret_pw = "  secret-pw-99!  ";
+    for ch in secret_pw.chars() {
+        assert_eq!(press(&mut state, KeyCode::Char(ch), now), KeyAction::None);
+    }
+
+    let modal_dbg = format!("{:?}", state.modal);
+    assert!(modal_dbg.contains("[REDACTED]"), "modal debug={modal_dbg}");
+    assert!(
+        modal_dbg.contains("non_empty: true"),
+        "modal debug should report non_empty only: {modal_dbg}"
+    );
+    assert!(
+        !modal_dbg.contains("char_len"),
+        "Debug must never leak secret password length: {modal_dbg}"
+    );
+    assert!(
+        !modal_dbg.contains("secret-pw-99!"),
+        "Debug must never leak secret password: {modal_dbg}"
+    );
+
+    let (modal_term, modal_out) = render_with_output_to_terminal(110, 32, &state, &Theme::amber());
+    let modal_frame = buffer_text(&modal_term);
+    assert!(
+        !modal_frame.contains("secret-pw-99!"),
+        "Ratatui frame must NEVER render cleartext password:\n{modal_frame}"
+    );
+    assert!(
+        !modal_frame.contains("••"),
+        "Ratatui unlock modal must NEVER render length-leaking repeated bullets:\n{modal_frame}"
+    );
+    assert!(
+        ["[•  ]", "[ • ]", "[  •]"]
+            .iter()
+            .any(|frame| modal_frame.contains(frame)),
+        "Ratatui unlock modal must render fixed-width pulse indicator:\n{modal_frame}"
+    );
+    assert_eq!(
+        modal_out.cursor_pos, None,
+        "cursor_pos must be None while password is non-empty so column never leaks length"
+    );
+
+    // 3. Pressing Enter submits exact untrimmed password in RedactedPassword and closes modal.
+    let submitted = press(&mut state, KeyCode::Enter, now);
+    let action_dbg = format!("{submitted:?}");
+    assert!(action_dbg.contains("[REDACTED]"), "action debug={action_dbg}");
+    assert!(!action_dbg.contains("secret-pw-99!"));
+    match submitted {
+        KeyAction::UnlockOwnerVault {
+            pen_slug,
+            password,
+            ..
+        } => {
+            assert_eq!(pen_slug, "homepen");
+            assert_eq!(password.0.as_str(), secret_pw);
+        }
+        other => panic!("expected UnlockOwnerVault, got {other:?}"),
+    }
+    assert!(state.modal.is_none());
+
+    // 4. Pressing `L` triggers KeyAction::LockOwnerVaults.
+    assert_eq!(
+        press(&mut state, KeyCode::Char('L'), now),
+        KeyAction::LockOwnerVaults
+    );
+
+    // 5. SecretModalInput rejects multi-line / control-char paste and oversized paste,
+    //    advances activity_tick on paste, and resets on clear.
+    let mut secret_in = crate::tui::state::SecretModalInput::default();
+    assert!(secret_in.is_empty());
+    assert_eq!(secret_in.activity_tick(), 0);
+    assert!(secret_in.paste("line1\nline2").is_err());
+    assert!(secret_in.paste("line1\r\nline2\r\n").is_err());
+    assert!(secret_in.paste("line1\rline2").is_err());
+    assert_eq!(secret_in.activity_tick(), 0);
+    assert!(secret_in.is_empty());
+    assert!(secret_in.paste("  keep-spaces  \r\n").is_ok());
+    assert_eq!(secret_in.as_str(), "  keep-spaces  ");
+    assert!(!secret_in.is_empty());
+    assert_eq!(secret_in.activity_tick(), 1);
+    secret_in.clear();
+    assert!(secret_in.is_empty());
+    assert_eq!(secret_in.activity_tick(), 0);
+}
+
+#[test]
+fn vt100_owner_vault_unlock_modal_never_leaks_length_and_supports_pulse_clear_and_backspace() {
+    let mut state = sample_populated_state();
+    state.snapshot.dashboard.pens[0].owner_vault_sealed = true;
+    let now = Instant::now();
+    let theme = Theme::amber();
+
+    assert_eq!(press(&mut state, KeyCode::Char('U'), now), KeyAction::None);
+
+    let extract_password_row = |term: &Terminal<TestBackend>| -> String {
+        buffer_rows(term)
+            .into_iter()
+            .find(|r| r.contains("Owner password: "))
+            .expect("Owner password row must render")
+    };
+    let extract_indicator = |row: &str| -> String {
+        let after = row
+            .split_once("Owner password: ")
+            .expect("prompt prefix")
+            .1;
+        // Strip right modal border (`│`/`┃`/`║`) and surrounding padding spaces.
+        let inner = after.split(['│', '┃', '║']).next().unwrap_or(after);
+        inner.trim().to_owned()
+    };
+
+    // 1. Empty modal renders no pulse indicator and places cursor at fixed prompt end.
+    let (empty_term, empty_out) = render_with_output_to_terminal(110, 32, &state, &theme);
+    let empty_row = extract_password_row(&empty_term);
+    assert_eq!(extract_indicator(&empty_row), "");
+    let empty_cursor = empty_out
+        .cursor_pos
+        .expect("empty password field should show cursor at fixed prompt start");
+
+    // 2. Typing advances pulse frame through all 3 fixed-width frames without changing column
+    //    width or advancing cursor_pos.
+    let mut observed_indicators = Vec::new();
+    for ch in ['a', 'b', 'c', 'd'] {
+        assert_eq!(press(&mut state, KeyCode::Char(ch), now), KeyAction::None);
+        let (term, out) = render_with_output_to_terminal(110, 32, &state, &theme);
+        assert_eq!(
+            out.cursor_pos, None,
+            "cursor_pos must stay None for non-empty password"
+        );
+        let ind = extract_indicator(&extract_password_row(&term));
+        assert_eq!(ind.chars().count(), 5, "indicator width must stay 5: {ind:?}");
+        observed_indicators.push(ind);
+    }
+    assert_eq!(
+        observed_indicators,
+        vec!["[ • ]", "[  •]", "[•  ]", "[ • ]"]
+    );
+
+    // 3. Invisible cursor navigation (Left/Right/Home/End/Delete) is ignored so typing stays
+    //    predictably at end-of-buffer.
+    for nav in [
+        KeyCode::Left,
+        KeyCode::Home,
+        KeyCode::Right,
+        KeyCode::End,
+        KeyCode::Delete,
+    ] {
+        assert_eq!(press(&mut state, nav, now), KeyAction::None);
+    }
+    assert_eq!(press(&mut state, KeyCode::Char('e'), now), KeyAction::None);
+    if let Some(ModalState::UnlockOwnerVault { ref input, .. }) = state.modal {
+        assert_eq!(input.as_str(), "abcde");
+    } else {
+        panic!("expected UnlockOwnerVault modal");
+    }
+
+    // 4. Backspacing all 5 chars clears the indicator back to empty and restores fixed cursor.
+    for _ in 0..5 {
+        assert_eq!(
+            press(&mut state, KeyCode::Backspace, now),
+            KeyAction::None
+        );
+    }
+    let (backspaced_term, backspaced_out) =
+        render_with_output_to_terminal(110, 32, &state, &theme);
+    assert_eq!(extract_indicator(&extract_password_row(&backspaced_term)), "");
+    assert_eq!(backspaced_out.cursor_pos, Some(empty_cursor));
+
+    // 5. 1-char, 12-char, and 40-char passwords render identical 5-column footprint and
+    //    `cursor_pos == None`, and Ctrl+U clears back to empty.
+    for len in [1usize, 12, 40] {
+        assert_eq!(
+            handle_key_event_at(
+                &mut state,
+                KeyCode::Char('u'),
+                KeyModifiers::CONTROL,
+                KeyEventKind::Press,
+                now,
+            ),
+            KeyAction::None
+        );
+        let (cleared_term, cleared_out) =
+            render_with_output_to_terminal(110, 32, &state, &theme);
+        assert_eq!(extract_indicator(&extract_password_row(&cleared_term)), "");
+        assert_eq!(cleared_out.cursor_pos, Some(empty_cursor));
+
+        for _ in 0..len {
+            assert_eq!(press(&mut state, KeyCode::Char('z'), now), KeyAction::None);
+        }
+        let (term, out) = render_with_output_to_terminal(110, 32, &state, &theme);
+        let row = extract_password_row(&term);
+        let ind = extract_indicator(&row);
+        assert_eq!(
+            ind.chars().count(),
+            5,
+            "password of len {len} must have fixed 5-col indicator, got {ind:?}"
+        );
+        assert!(
+            ["[•  ]", "[ • ]", "[  •]"].contains(&ind.as_str()),
+            "unexpected pulse frame for len {len}: {ind:?}"
+        );
+        assert_eq!(
+            out.cursor_pos, None,
+            "password of len {len} must never expose cursor_pos"
+        );
+        assert_eq!(
+            row.chars().count(),
+            empty_row.chars().count(),
+            "rendered row width must be invariant for len {len}"
+        );
+    }
 }

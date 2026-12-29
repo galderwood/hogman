@@ -157,29 +157,11 @@ pub(super) fn is_auto_service_enabled(ctx: &CliContext, no_service: bool) -> boo
         && ctx.config.auto_service_enabled()
 }
 
-/// Guarded production entry point called after `hogman init` or `hogman knock`.
+/// Verbosity-aware post-enrollment setup called after `hogman init` or `hogman knock`.
 ///
 /// Strictly skips touching host user directories whenever `--state-dir` / `HOGMAN_STATE_DIR`
 /// is overridden, `--offline` or `--no-service` is passed, or `HOGMAN_NO_SERVICE=1` is set.
-pub(super) fn maybe_auto_setup_after_enrollment(
-    ctx: &CliContext,
-    offline: bool,
-    no_service: bool,
-    no_browser_setup: bool,
-    install_daemon: bool,
-) {
-    maybe_auto_setup_after_enrollment_with_verbosity(
-        ctx,
-        offline,
-        no_service,
-        no_browser_setup,
-        install_daemon,
-        false,
-    );
-}
-
-/// Verbosity-aware variant of [`maybe_auto_setup_after_enrollment`]:
-/// when `verbose == false`, prints concise `✓` lines; when `verbose == true`, prints the full
+/// When `verbose == false`, prints concise `✓` lines; when `verbose == true`, prints the full
 /// `report.info_lines` verbatim (including unit labels, plist paths, and manage commands).
 pub(crate) fn maybe_auto_setup_after_enrollment_with_verbosity(
     ctx: &CliContext,

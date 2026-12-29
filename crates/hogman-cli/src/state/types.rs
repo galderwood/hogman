@@ -254,8 +254,109 @@ impl KeychainSlot {
     }
 }
 
+/// Keychain slot strictly restricted to the 4 hot daemon/device key classes.
+///
+/// Cannot represent or address any cold `sk_owner` / `owner_dk` / `pending_owner_*` key at
+/// compile time (`I-137`, `#5608`).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum HotKeySlot {
+    /// Hot 32-byte device transport master seed (HKDF input for per-pen `sk_transport`).
+    DeviceTransportMasterSeed,
+    /// Device hybrid `X25519 + ML-KEM-768` decapsulation keypair for unwrapping `GMK`.
+    DeviceHybridKem(GroupId),
+    /// Per-pen 32-byte Group Metadata Key (`GMK`).
+    PenGmk(GroupId),
+    /// Ephemeral per-door hybrid `X25519 + ML-KEM-768` keypair and `door_secret`.
+    DoorHybridKem([u8; 16]),
+}
+
+impl HotKeySlot {
+    /// Converts this hot slot into its underlying storage [`KeychainSlot`].
+    pub(crate) const fn to_keychain_slot(&self) -> KeychainSlot {
+        match *self {
+            Self::DeviceTransportMasterSeed => KeychainSlot::device_transport_master_seed(),
+            Self::DeviceHybridKem(gid) => KeychainSlot::device_hybrid_kem(gid),
+            Self::PenGmk(gid) => KeychainSlot::pen_gmk(gid),
+            Self::DoorHybridKem(door_id) => KeychainSlot::door_hybrid_kem(door_id),
+        }
+    }
+
+    /// Canonical filename-safe identifier for this hot slot.
+    pub fn slot_id(&self) -> String {
+        self.to_keychain_slot().slot_id()
+    }
+}
+
+/// Keychain slot strictly restricted to the 4 cold pen-owner key classes.
+///
+/// Disjoint from [`HotKeySlot`] so background daemon hot paths cannot reference owner slots.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum OwnerKeySlot {
+    /// Cold primary Owner Ed25519 signing key (`sk_owner`).
+    OwnerSigningKey(GroupId),
+    /// Staged replacement Owner Ed25519 signing key prior to `RotateOwner` commit.
+    PendingOwnerSigningKey(GroupId),
+    /// Strictly owner-local hybrid `X25519 + ML-KEM-768` KEM keypair (`owner_dk` / `owner_ek`).
+    OwnerHybridKem(GroupId),
+    /// Staged Owner hybrid KEM keypair prior to `CommitOwnerEk` / `RotateOwner` commit.
+    PendingOwnerHybridKem(GroupId),
+}
+
+impl OwnerKeySlot {
+    /// Converts this owner slot into its underlying storage [`KeychainSlot`].
+    pub(crate) const fn to_keychain_slot(&self) -> KeychainSlot {
+        match *self {
+            Self::OwnerSigningKey(gid) => KeychainSlot::owner_key(gid),
+            Self::PendingOwnerSigningKey(gid) => KeychainSlot::pending_owner_key(gid),
+            Self::OwnerHybridKem(gid) => KeychainSlot::owner_kem_key(gid),
+            Self::PendingOwnerHybridKem(gid) => KeychainSlot::pending_owner_kem_key(gid),
+        }
+    }
+
+    /// Canonical filename-safe identifier for this owner slot.
+    pub fn slot_id(&self) -> String {
+        self.to_keychain_slot().slot_id()
+    }
+}
+
+/// Narrow keychain interface restricted strictly to the 4 hot daemon/device slots
+/// ([`HotKeySlot`]).
+///
+/// [`crate::state::HotKeychain`] implements ONLY this trait (never [`KeychainStore`] or
+/// [`crate::state::OwnerKeyVaultStore`]), enforcing compile-time `sk_owner` exclusion on
+/// daemon hot paths (`api_pobox.rs`, `hosting.rs`, `runtime.rs`, `ops/pobox.rs`,
+/// `ops/sync/prepare.rs`, etc.).
+pub trait HotKeychainStore: fmt::Debug + Send + Sync {
+    /// Reports the non-syncable device-local policy enforced by this backend.
+    fn hot_sync_policy(&self) -> KeySyncPolicy {
+        KeySyncPolicy::ThisDeviceOnlyNonSynchronizable
+    }
+
+    /// Stores hot secret bytes in `slot`, failing closed unless `policy` is
+    /// [`KeySyncPolicy::ThisDeviceOnlyNonSynchronizable`].
+    fn store_hot_secret(
+        &self,
+        slot: &HotKeySlot,
+        policy: KeySyncPolicy,
+        secret: &[u8],
+    ) -> Result<()>;
+
+    /// Loads hot secret bytes from `slot` wrapped in [`Zeroizing`].
+    fn load_hot_secret(&self, slot: &HotKeySlot) -> Result<Option<Zeroizing<Vec<u8>>>>;
+
+    /// Deletes hot secret bytes from `slot`.
+    fn delete_hot_secret(&self, slot: &HotKeySlot) -> Result<()>;
+}
+
 /// Abstract OS Keychain interface enforcing [`KeySyncPolicy::ThisDeviceOnlyNonSynchronizable`].
-pub trait KeychainStore: fmt::Debug + Send + Sync {
+///
+/// Supertraits [`HotKeychainStore`] and [`crate::state::OwnerKeyVaultStore`] allow unified
+/// device keychains and test stores (`InMemoryKeychain`, `DeviceKeychains`) to upcast cleanly
+/// into either narrow view while [`crate::state::HotKeychain`] and
+/// [`crate::state::OwnerKeyVault`] remain strictly disjoint at compile time.
+pub trait KeychainStore:
+    HotKeychainStore + super::keychain::OwnerKeyVaultStore + fmt::Debug + Send + Sync
+{
     /// Reports the non-syncable device-local policy enforced by this backend.
     fn sync_policy(&self) -> KeySyncPolicy {
         KeySyncPolicy::ThisDeviceOnlyNonSynchronizable
@@ -528,6 +629,11 @@ pub struct PenClientRecord {
     /// directory + authority baseline (`N4`).
     #[serde(default)]
     pub notified_member_devices_seeded: bool,
+    /// Persisted anti-downgrade marker (`I-137` Phase 1): set `true` once this pen's local
+    /// owner keys are sealed into `owner-vault-<gid>.key`, and only cleared by explicit
+    /// `hogman key unlock-to-file --i-understand-same-uid-risk` or `hogman recover --no-lock`.
+    #[serde(default)]
+    pub owner_vault_sealed: bool,
     /// Live in-memory `GMK` (never serialized to cleartext disk JSON; zeroized on drop or quarantine).
     #[serde(skip)]
     pub(super) gmk: Option<Gmk>,
@@ -586,6 +692,7 @@ impl fmt::Debug for PenClientRecord {
                 "notified_member_devices_seeded",
                 &self.notified_member_devices_seeded,
             )
+            .field("owner_vault_sealed", &self.owner_vault_sealed)
             .field("status", &self.status)
             .field("has_gmk", &self.gmk.is_some())
             .finish()
@@ -658,6 +765,7 @@ impl PenClientRecord {
             pending_notices: Vec::new(),
             notified_member_devices: BTreeSet::new(),
             notified_member_devices_seeded: false,
+            owner_vault_sealed: false,
             gmk: None,
         }
     }
@@ -718,6 +826,7 @@ impl PenClientRecord {
             pending_notices: Vec::new(),
             notified_member_devices: BTreeSet::new(),
             notified_member_devices_seeded: false,
+            owner_vault_sealed: false,
             gmk: None,
         }
     }

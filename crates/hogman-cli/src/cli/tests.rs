@@ -22,11 +22,11 @@ async fn enroll_direct_for_cli_test(
         store_device_hybrid_kem,
     };
     use crate::registry_client::RegistryClient;
-    use crate::state::LocalFileKeychain;
+    use crate::state::open_device_keychains;
 
     std::fs::create_dir_all(member_dir).unwrap();
     let mut owner_store = ClientStore::open(owner_dir.to_path_buf()).unwrap();
-    let owner_kc = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
+    let owner_kc = open_device_keychains(owner_dir).unwrap();
     let owner_rec = owner_store.find_by_slug(slug).unwrap().clone();
     let sk_owner = load_owner_secret_key(&owner_kc, owner_rec.group_id).unwrap();
     let mut state = owner_store
@@ -35,7 +35,7 @@ async fn enroll_direct_for_cli_test(
         .unwrap();
     let gmk = load_verified_pen_gmk(&owner_kc, &state).unwrap();
 
-    let mem_kc = LocalFileKeychain::open(member_dir.join("keys")).unwrap();
+    let mem_kc = open_device_keychains(member_dir).unwrap();
     let mem_seed = load_or_init_master_seed(&mem_kc).unwrap();
     let mem_sk = derive_pen_transport_key(&mem_seed, &owner_rec.group_id);
     let mem_kem = HybridKemKeyPair::generate().unwrap();
@@ -839,51 +839,72 @@ fn share_list_cli_display_sanitizer_escapes_ansi_c1_and_bidi_controls() {
 }
 
 #[tokio::test]
-async fn terminal_no_echo_fails_closed_without_path_fallback_and_restores_guard_on_cancel() {
+async fn terminal_raw_mode_guard_fails_closed_non_tty_and_restores_guard_on_cancel() {
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    #[cfg(unix)]
-    {
-        // Bare "stty" (relative PATH lookup) MUST NEVER be accepted.
-        assert_eq!(
-            super::terminal::resolve_trusted_stty_path_in(&["stty", "/nonexistent/stty"]),
-            None
-        );
-        for bad_bin in ["stty", "/nonexistent/hogman-missing-stty"] {
-            let err = super::terminal::NoEchoGuard::disable_echo_with_bin(bad_bin)
-                .err()
-                .expect("missing/relative stty path must fail closed");
-            assert!(
-                err.to_string().contains("--stdin"),
-                "expected actionable --stdin error, got: {err}"
-            );
-        }
+    // Non-TTY stdin MUST fail closed with caller's fallback hint before touching raw mode.
+    let err = super::terminal::ensure_tty_for_secret_prompt(
+        false,
+        "pass the door key via --stdin instead",
+    )
+    .expect_err("non-TTY stdin must fail closed");
+    assert!(
+        err.to_string().contains("--stdin"),
+        "expected actionable --stdin error, got: {err}"
+    );
+    super::terminal::ensure_tty_for_secret_prompt(true, "unused")
+        .expect("TTY stdin gate must allow entering raw mode");
 
-        // A failing absolute binary (/usr/bin/false or /bin/false) MUST fail closed instead of
-        // silently reading the invite key with echo ON.
-        let false_bin = ["/usr/bin/false", "/bin/false"]
-            .into_iter()
-            .find(|p| std::path::Path::new(p).is_file())
-            .expect("Unix system must have /usr/bin/false or /bin/false");
-        let err = super::terminal::NoEchoGuard::disable_echo_with_bin(false_bin)
-            .err()
-            .expect("non-zero stty exit must fail closed");
-        assert_eq!(err.to_string(), super::terminal::UNIX_NO_ECHO_FAIL_MSG);
+    // Verify Ctrl-C / cancellation drops the guard AND signals event-loop cancel BEFORE
+    // returning so terminal raw mode and bracketed paste are unconditionally restored.
+    struct TrackingCancelGuard {
+        cancel: Arc<AtomicBool>,
+        restored: Arc<AtomicBool>,
     }
-
-    // Verify Ctrl-C / cancellation drops the no-echo guard BEFORE returning so terminal echo is restored!
-    struct TrackingGuard(Arc<AtomicBool>);
-    impl Drop for TrackingGuard {
+    impl Drop for TrackingCancelGuard {
         fn drop(&mut self) {
-            self.0.store(true, Ordering::SeqCst);
+            self.cancel.store(true, Ordering::Release);
+            self.restored.store(true, Ordering::SeqCst);
         }
     }
 
+    let cancel = Arc::new(AtomicBool::new(false));
     let restored = Arc::new(AtomicBool::new(false));
-    let (_tx, rx) = tokio::sync::oneshot::channel();
+    let cancel_worker = Arc::clone(&cancel);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let worker = std::thread::spawn(move || {
+        let mut sink = Vec::new();
+        let res = super::terminal::read_line_from_event_source(
+            super::terminal::MAX_SECRET_LINE_BYTES,
+            true,
+            super::terminal::SecretFeedbackMode::MaskStars,
+            &mut sink,
+            &cancel_worker,
+            || {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                Ok(false)
+            },
+            || {
+                Ok(Event::Key(KeyEvent::new_with_kind(
+                    KeyCode::Char('x'),
+                    KeyModifiers::NONE,
+                    KeyEventKind::Press,
+                )))
+            },
+        )
+        .and_then(|opt| {
+            opt.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::Interrupted, "canceled"))
+        });
+        let _ = tx.send(res);
+    });
+
     let err = super::terminal::read_secret_with_guard_and_cancel(
-        TrackingGuard(Arc::clone(&restored)),
+        TrackingCancelGuard {
+            cancel: Arc::clone(&cancel),
+            restored: Arc::clone(&restored),
+        },
         rx,
         std::future::ready(()),
     )
@@ -892,8 +913,13 @@ async fn terminal_no_echo_fails_closed_without_path_fallback_and_restores_guard_
     assert!(err.to_string().contains("canceled"));
     assert!(
         restored.load(Ordering::SeqCst),
-        "L1: NoEchoGuard Drop MUST run on Ctrl-C interrupt before returning"
+        "raw-mode guard Drop MUST run on Ctrl-C interrupt before returning"
     );
+    assert!(
+        cancel.load(Ordering::Acquire),
+        "cancel flag MUST be set so background event source stops without reading stdin"
+    );
+    worker.join().expect("event-source worker exits cleanly");
 }
 
 #[test]
@@ -1340,9 +1366,13 @@ fn recovery_phrase_callout_formats_ansi_box_for_tty_and_plain_text_for_no_color_
     assert!(!super::pen::should_use_color(false, None));
 
     let colored = super::pen::format_recovery_phrase_callout(&phrase, true);
-    assert!(colored.contains("\x1b[1;93m"));
-    assert!(colored.contains("\x1b[1;97m"));
+    assert!(colored.contains("\x1b[33m"));
+    assert!(colored.contains("\x1b[1;39m"));
     assert!(colored.contains("\x1b[0m"));
+    assert!(
+        !colored.contains("\x1b[1;93m") && !colored.contains("\x1b[1;97m"),
+        "recovery phrase callout must not hardcode bright-yellow or bright-white foregrounds (#6029)"
+    );
     assert!(colored.contains("╔") && colored.contains("║") && colored.contains("╚"));
     assert!(
         colored
@@ -1425,16 +1455,34 @@ fn share_list_line_and_folder_target_defaults_behave_cleanly() {
     );
     assert!(game_line.contains("[game (direct-only)]"));
 
+    let mut rnd = [0u8; 6];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let tmp = std::env::temp_dir().join(format!("hm-share-defaults-{}", hex::encode(rnd)));
+    let videos_dir = tmp.join("videos");
+    let drop_dir = tmp.join("drop");
+    let app_dir = tmp.join("app");
+    let some_folder_dir = tmp.join("some-folder");
+    for d in [&videos_dir, &drop_dir, &app_dir, &some_folder_dir] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+
     // Folder share defaults to `allow_directory_listing: true`, `download_only: false`, `trusted_site: false`.
-    let folder = super::share::infer_publish_target("/srv/videos", None, None, false, false)
-        .expect("folder target inferred");
+    let folder = super::share::infer_publish_target(
+        videos_dir.to_str().unwrap(),
+        None,
+        None,
+        false,
+        false,
+    )
+    .expect("folder target inferred");
     match folder {
         PublishShareTarget::Folder {
+            root_dir,
             allow_directory_listing,
             download_only,
             trusted_site,
-            ..
         } => {
+            assert_eq!(root_dir, videos_dir);
             assert!(allow_directory_listing);
             assert!(!download_only);
             assert!(!trusted_site);
@@ -1442,17 +1490,102 @@ fn share_list_line_and_folder_target_defaults_behave_cleanly() {
         other => panic!("expected Folder target, got {other:?}"),
     }
 
+    // Relative `./some-folder` resolves cleanly against base_dir on all platforms, and `.\some-folder`
+    // resolves cleanly on Windows (preserving `FRIC-028` fail-fast even when nonexistent) while
+    // `..` parent traversal fails closed on every platform (`#6082`).
+    let rel_posix = super::share::infer_publish_target_with_base_dir(
+        "./some-folder",
+        None,
+        None,
+        false,
+        false,
+        false,
+        false,
+        &tmp,
+    )
+    .expect("./some-folder resolves cleanly against base_dir");
+    assert!(
+        matches!(rel_posix, PublishShareTarget::Folder { ref root_dir, .. } if *root_dir == some_folder_dir),
+        "expected resolved Folder target for ./some-folder, got {rel_posix:?}"
+    );
+
+    #[cfg(not(unix))]
+    {
+        let win_rel = super::share::infer_publish_target_with_base_dir(
+            r".\some-folder",
+            None,
+            None,
+            false,
+            false,
+            false,
+            false,
+            &tmp,
+        )
+        .expect(r".\some-folder must resolve to Folder target on Windows");
+        assert!(
+            matches!(win_rel, PublishShareTarget::Folder { ref root_dir, .. } if *root_dir == some_folder_dir),
+            "expected resolved Folder target for .\\some-folder, got {win_rel:?}"
+        );
+        let win_missing = super::share::infer_publish_target_with_base_dir(
+            r".\does-not-exist",
+            None,
+            None,
+            false,
+            false,
+            false,
+            false,
+            &tmp,
+        )
+        .expect(r".\does-not-exist must still infer Folder on Windows for FRIC-028 fail-fast");
+        assert!(matches!(win_missing, PublishShareTarget::Folder { .. }));
+    }
+    #[cfg(unix)]
+    {
+        let win_rel_err = super::share::infer_publish_target_with_base_dir(
+            r".\some-folder",
+            None,
+            None,
+            false,
+            false,
+            false,
+            false,
+            &tmp,
+        )
+        .expect_err(r"on Unix '\' is literal, so missing .\some-folder reports does not exist");
+        assert!(
+            win_rel_err.to_string().contains("does not exist"),
+            "unexpected error for .\\some-folder on Unix: {win_rel_err}"
+        );
+    }
+
+    for traversal in ["../other-folder", r"..\other-folder"] {
+        let err = super::share::infer_publish_target_with_base_dir(
+            traversal, None, None, false, false, false, false, &tmp,
+        )
+        .expect_err(".. traversal must fail closed");
+        assert!(
+            err.to_string().contains("must not contain '..'"),
+            "expected '..' rejection for {traversal:?}, got: {err}"
+        );
+    }
+
     // `--download-only` sets `download_only: true` on folder shares and fails on web/game shares.
-    let drop_folder = super::share::infer_publish_target("/srv/drop", None, None, true, false)
-        .expect("download-only folder target inferred");
+    let drop_folder = super::share::infer_publish_target(
+        drop_dir.to_str().unwrap(),
+        None,
+        None,
+        true,
+        false,
+    )
+    .expect("download-only folder target inferred");
     assert!(matches!(
         drop_folder,
         PublishShareTarget::Folder {
+            ref root_dir,
             allow_directory_listing: true,
             download_only: true,
             trusted_site: false,
-            ..
-        }
+        } if *root_dir == drop_dir
     ));
     assert!(
         super::share::infer_publish_target("http://127.0.0.1:8080", None, None, true, false)
@@ -1471,16 +1604,22 @@ fn share_list_line_and_folder_target_defaults_behave_cleanly() {
 
     // `--trusted-site` sets `trusted_site: true` (with `download_only: false`), fails on web/game
     // shares, and conflicts with `--download-only` at both CLI arg parsing and inference layers.
-    let trusted_folder = super::share::infer_publish_target("/srv/app", None, None, false, true)
-        .expect("trusted-site folder target inferred");
+    let trusted_folder = super::share::infer_publish_target(
+        app_dir.to_str().unwrap(),
+        None,
+        None,
+        false,
+        true,
+    )
+    .expect("trusted-site folder target inferred");
     assert!(matches!(
         trusted_folder,
         PublishShareTarget::Folder {
+            ref root_dir,
             allow_directory_listing: true,
             download_only: false,
             trusted_site: true,
-            ..
-        }
+        } if *root_dir == app_dir
     ));
     assert!(
         super::share::infer_publish_target("http://127.0.0.1:8080", None, None, false, true)
@@ -1497,7 +1636,8 @@ fn share_list_line_and_folder_target_defaults_behave_cleanly() {
         .is_err()
     );
     assert!(
-        super::share::infer_publish_target("/srv/app", None, None, true, true).is_err(),
+        super::share::infer_publish_target(app_dir.to_str().unwrap(), None, None, true, true)
+            .is_err(),
         "--download-only and --trusted-site must conflict"
     );
     assert!(
@@ -1505,13 +1645,15 @@ fn share_list_line_and_folder_target_defaults_behave_cleanly() {
             "hogman",
             "share",
             "site",
-            "/srv/site",
+            app_dir.to_str().unwrap(),
             "--download-only",
             "--trusted-site",
         ])
         .is_err(),
         "clap must reject --download-only combined with --trusted-site"
     );
+
+    let _ = std::fs::remove_dir_all(&tmp);
 
     // Legacy pre-v0.2.1 LocalShareSpec JSON omitting `download_only` MUST default `download_only`
     // to `true` and `trusted_site` to `false` so existing shares keep strict drop posture.
@@ -1809,7 +1951,7 @@ async fn phase2b_pen_use_lifecycle_local_relays_and_hostd_config_isolation() {
 async fn phase2b_member_rename_updates_all_active_devices_and_enforces_guards() {
     use crate::mock_registry::MockRegistry;
     use crate::ops::{rename_member, sync_pen_once};
-    use crate::state::LocalFileKeychain;
+    use crate::state::open_device_keychains;
 
     let mut rnd = [0u8; 8];
     aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
@@ -1846,7 +1988,7 @@ async fn phase2b_member_rename_updates_all_active_devices_and_enforces_guards() 
     .expect("owner init");
 
     let mut owner_store = ClientStore::open(owner_dir.clone()).unwrap();
-    let owner_kc = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
+    let owner_kc = open_device_keychains(&owner_dir).unwrap();
 
     // 2. Enroll bob's FIRST device and SECOND device directly via Layer-0 `AddDevice`.
     enroll_direct_for_cli_test(
@@ -1859,7 +2001,7 @@ async fn phase2b_member_rename_updates_all_active_devices_and_enforces_guards() 
     )
     .await;
     let mut bob1_store = ClientStore::open(bob1_dir.clone()).unwrap();
-    let bob1_kc = LocalFileKeychain::open(bob1_dir.join("keys")).unwrap();
+    let bob1_kc = open_device_keychains(&bob1_dir).unwrap();
     sync_pen_once(&mut bob1_store, &bob1_kc, "renamepen", None, false, true)
         .await
         .unwrap();
@@ -2290,14 +2432,14 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
     let root_help = root.render_help().to_string();
 
     // Hidden internal/plumbing commands MUST NOT appear in top-level `--help`.
-    for hidden_cmd in ["native-host", "daemon", "issue-grant", "hostd"] {
+    for hidden_cmd in ["native-host", "daemon", "issue-grant", "hostd", "pens"] {
         assert!(
             !root_help.contains(&format!("  {hidden_cmd}")),
             "hidden plumbing command {hidden_cmd:?} leaked into root --help:\n{root_help}"
         );
     }
     // Hidden global flags MUST NOT appear in root `--help`.
-    for hidden_global in ["--allow-insecure-http", "--state-dir"] {
+    for hidden_global in ["--allow-insecure-http", "--state-dir", "--password-file"] {
         assert!(
             !root_help.contains(hidden_global),
             "hidden global flag {hidden_global} leaked into root --help:\n{root_help}"
@@ -2315,9 +2457,25 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
         "pen register must be hidden:\n{pen_help}"
     );
     assert!(
+        pen_help.contains("list"),
+        "pen list must be visible:\n{pen_help}"
+    );
+    assert!(
         pen_help.contains("use"),
         "pen use must be visible:\n{pen_help}"
     );
+    assert!(matches!(
+        Cli::try_parse_from(["hogman", "pen", "list"]).unwrap().command,
+        Commands::Pen { action: PenCommand::List }
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["hogman", "pen", "ls"]).unwrap().command,
+        Commands::Pen { action: PenCommand::List }
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["hogman", "pens"]).unwrap().command,
+        Commands::Pens
+    ));
     assert!(
         pen_help.contains("delete"),
         "pen delete must be visible:\n{pen_help}"
@@ -2540,7 +2698,7 @@ async fn phase2b_canonical_cbor_maps_to_upgrade_message_at_sync_and_join_boundar
     };
 
     use crate::ops::{NEWER_FORMAT_UPGRADE_MSG, is_canonical_cbor_error, sync_pen_once};
-    use crate::state::LocalFileKeychain;
+    use crate::state::open_device_keychains;
 
     // A future-version canonical CBOR 1-entry map `{99: 1}` (`0xa1 0x18 0x63 0x01`)
     // that triggers `DagError::CanonicalCbor` during strict canonical CBOR decoding.
@@ -2632,7 +2790,7 @@ async fn phase2b_canonical_cbor_maps_to_upgrade_message_at_sync_and_join_boundar
     .unwrap();
 
     let mut owner_store = ClientStore::open(owner_dir.clone()).unwrap();
-    let owner_kc = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
+    let owner_kc = open_device_keychains(&owner_dir).unwrap();
     let sync_err = sync_pen_once(&mut owner_store, &owner_kc, "futurepen", None, false, true)
         .await
         .expect_err("future CBOR entry on sync MUST fail with upgrade message");
@@ -2829,7 +2987,7 @@ async fn s12_hidden_flags_fail_closed_on_invalid_join_and_authority_log() {
     let rec_dir = work.join("recover-owner");
     std::fs::create_dir_all(&rec_dir).unwrap();
     let mut rec_store = ClientStore::open(rec_dir.clone()).unwrap();
-    let rec_kc = crate::state::LocalFileKeychain::open(rec_dir.join("keys")).unwrap();
+    let rec_kc = crate::state::open_device_keychains(&rec_dir).unwrap();
     let rec_owner_sk = hogman_dag::Ed25519SecretKey::generate().unwrap();
     let (rec_gid, rec_bundle) = hogman_dag::GeneratedRecoveryBundle::generate_for_genesis(
         &rec_owner_sk.public_key(),
@@ -2999,8 +3157,8 @@ async fn s12_hidden_flags_fail_closed_on_invalid_join_and_authority_log() {
         .await
         .expect_err("S12: symlinked --authority-log on recover must fail closed via O_NOFOLLOW");
         assert!(
-            sym_err.to_string().contains("O_NOFOLLOW") || sym_err.to_string().contains("refusing"),
-            "expected O_NOFOLLOW symlink rejection, got: {sym_err}"
+            sym_err.to_string().contains("symlink") || sym_err.to_string().contains("refusing"),
+            "expected symlink rejection, got: {sym_err}"
         );
     }
 
@@ -3215,8 +3373,456 @@ fn format_cli_error_renders_causes_redacts_tokens_and_colors_on_tty() {
     assert!(!rendered_plain.contains("secret_token"));
 
     let rendered_color = format_cli_error(&nested, true, Some(WRAP_WIDTH));
-    assert!(rendered_color.contains("\x1b[1;91mError:\x1b[0m"));
+    assert!(rendered_color.contains("\x1b[31mError:\x1b[0m"));
     assert!(rendered_color.contains("\x1b[2mCaused by:\x1b[0m"));
+}
+
+#[tokio::test]
+async fn cli_rendered_user_facing_errors_reject_internal_jargon_and_include_hints() {
+    use crate::registry_client::RegistryClientError;
+    use crate::state::{InMemoryKeychain, PenClientRecord, PenLifecycleStatus};
+    use hogman_dag::{
+        DefaultDeviceNameProposal, Ed25519SecretKey, GeneratedRecoveryBundle, Gmk, GroupId,
+        RecoveryPhrase, normalize_and_validate_device_name, normalize_member_handle,
+        validate_pen_slug, validate_share_slug,
+    };
+
+    const BANNED_JARGON: &[&str] = &[
+        "V2 ",
+        "Layer-0",
+        "ALPN_",
+        "sk_owner",
+        "pk_owner",
+        "pk_recovery",
+        "^[a-z0-9",
+        "RotateOwner",
+        "IssueCertGrant",
+        "CertGrant",
+        "O_NOFOLLOW",
+        " GMK",
+        "GMK ",
+    ];
+
+    let assert_clean = |label: &str, err: &anyhow::Error| -> String {
+        let rendered_unwrapped = format_cli_error(err, false, None);
+        let rendered_wrapped = format_cli_error(err, false, Some(WRAP_WIDTH));
+        for (mode, rendered) in [("unwrapped", &rendered_unwrapped), ("wrapped", &rendered_wrapped)]
+        {
+            for banned in BANNED_JARGON {
+                assert!(
+                    !rendered.contains(banned),
+                    "[{label}] ({mode}) leaked internal jargon {banned:?}:\n{rendered}"
+                );
+            }
+        }
+        rendered_unwrapped
+    };
+
+    // 1. Slugs, handles, and device names (real validators & non-interactive hostname resolver).
+    let slug_len = assert_clean("slug_len", &anyhow::Error::new(validate_pen_slug("ab").unwrap_err()));
+    assert!(slug_len.contains("3-20 characters"), "got: {slug_len}");
+
+    let slug_dbl = assert_clean(
+        "slug_double_hyphen",
+        &anyhow::Error::new(validate_pen_slug("bad--pen").unwrap_err()),
+    );
+    assert!(slug_dbl.contains("double hyphens"), "got: {slug_dbl}");
+
+    let slug_chars = assert_clean(
+        "slug_chars",
+        &anyhow::Error::new(validate_pen_slug("-bad").unwrap_err()),
+    );
+    assert!(
+        slug_chars.contains("lowercase letters, digits, or single hyphens"),
+        "got: {slug_chars}"
+    );
+
+    let share_chars = assert_clean(
+        "share_chars",
+        &anyhow::Error::new(validate_share_slug("Bad!").unwrap_err()),
+    );
+    assert!(share_chars.contains("invalid name:"), "got: {share_chars}");
+
+    let handle_start = assert_clean(
+        "handle_start",
+        &anyhow::Error::new(normalize_member_handle("-alice").unwrap_err()),
+    );
+    assert!(
+        handle_start.contains("must start with a lowercase letter or digit"),
+        "got: {handle_start}"
+    );
+
+    let handle_chars = assert_clean(
+        "handle_chars",
+        &anyhow::Error::new(normalize_member_handle("alice!bob").unwrap_err()),
+    );
+    assert!(
+        handle_chars.contains("lowercase letters, digits, underscores"),
+        "got: {handle_chars}"
+    );
+
+    let dev_start = assert_clean(
+        "device_start",
+        &anyhow::Error::new(normalize_and_validate_device_name("-laptop").unwrap_err()),
+    );
+    assert!(
+        dev_start.contains("must start with a lowercase letter or digit"),
+        "got: {dev_start}"
+    );
+
+    let dev_empty = assert_clean(
+        "device_empty_hostname",
+        &resolve_default_device_name_non_interactive(&DefaultDeviceNameProposal::Empty)
+            .unwrap_err(),
+    );
+    assert!(
+        dev_empty.contains("lowercase letters, digits, or hyphens"),
+        "got: {dev_empty}"
+    );
+
+    let dev_too_long = assert_clean(
+        "device_long_hostname",
+        &resolve_default_device_name_non_interactive(&DefaultDeviceNameProposal::TooLong(
+            "a".repeat(40),
+        ))
+        .unwrap_err(),
+    );
+    assert!(
+        dev_too_long.contains("lowercase letters, digits, or hyphens"),
+        "got: {dev_too_long}"
+    );
+
+    // 2. Pending-delete DagError.
+    let pending_del = assert_clean(
+        "pending_delete",
+        &anyhow::Error::new(hogman_dag::DagError::PenPendingDelete { delete_seq: 7 }),
+    );
+    assert!(
+        pending_del.contains("hogman pen cancel-delete") && pending_del.contains("hogman recover"),
+        "got: {pending_del}"
+    );
+
+    // 3. Missing owner key, missing owner encryption key, and missing pen encryption key.
+    let empty_kc = InMemoryKeychain::new();
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let dev_sk = Ed25519SecretKey::generate().unwrap();
+    let (gid, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+        &owner_sk.public_key(),
+        WrapAlg::X25519MlKem768,
+    )
+    .unwrap();
+
+    let missing_owner = assert_clean(
+        "missing_owner_key",
+        &crate::ops::load_owner_secret_key(&empty_kc, gid).unwrap_err(),
+    );
+    assert!(
+        missing_owner.contains("owner key") && missing_owner.contains("hogman recover"),
+        "got: {missing_owner}"
+    );
+
+    let missing_owner_kem = assert_clean(
+        "missing_owner_kem",
+        &crate::ops::load_owner_kem_keypair(&empty_kc, gid).unwrap_err(),
+    );
+    assert!(
+        missing_owner_kem.contains("owner encryption key")
+            && missing_owner_kem.contains("hogman recover"),
+        "got: {missing_owner_kem}"
+    );
+
+    // 4. Wrong recovery phrase, frozen pen, quarantined pen, and missing local pen state.
+    let work = std::env::temp_dir().join(format!(
+        "hogman-plain-errors-{}",
+        hex::encode(hogman_dag::crypto::random_bytes::<8>().unwrap())
+    ));
+    let state_dir = work.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let mut store = ClientStore::open(state_dir.clone()).unwrap();
+
+    let reg_url = url::Url::parse("https://registry.example/").unwrap();
+    let relay_urls = vec![url::Url::parse("https://relay.example/").unwrap()];
+
+    let make_record = |slug: &str, status: PenLifecycleStatus| {
+        let mut r = PenClientRecord::new_active(
+            GroupId::generate().unwrap(),
+            EntryHash([1u8; 32]),
+            slug.to_owned(),
+            "pens.example".to_owned(),
+            dev_sk.public_key(),
+            owner_sk.public_key(),
+            rec_bundle.pk_recovery,
+            1,
+            1,
+            1,
+            1,
+            EntryHash([1u8; 32]),
+            reg_url.clone(),
+            relay_urls.clone(),
+            None,
+        );
+        r.status = status;
+        r
+    };
+
+    let active_rec = make_record("alpha", PenLifecycleStatus::Active);
+    let frozen_rec = make_record("bravo", PenLifecycleStatus::Frozen { equiv_seq: 2 });
+    let quarantined_rec = make_record(
+        "charlie",
+        PenLifecycleStatus::Quarantined {
+            reason: "revoked".to_owned(),
+            revoked_at_seq: Some(3),
+            webview_cache_purged: true,
+        },
+    );
+    store.upsert_pen(active_rec).unwrap();
+    store.upsert_pen(frozen_rec).unwrap();
+    store.upsert_pen(quarantined_rec).unwrap();
+
+    let wrong_phrase = RecoveryPhrase::generate().unwrap();
+    let wrong_recovery = assert_clean(
+        "wrong_recovery_phrase",
+        &crate::ops::plan_recover_rotate_owner(
+            &store,
+            "alpha",
+            &wrong_phrase,
+            crate::ops::RecoveryRevocationPolicy::default(),
+            None,
+            true,
+            false,
+        )
+        .await
+        .unwrap_err(),
+    );
+    assert!(
+        wrong_recovery.contains("24-word recovery phrase does not match pen 'alpha'"),
+        "got: {wrong_recovery}"
+    );
+
+    let missing_log = assert_clean(
+        "missing_local_pen_state",
+        &runtime::verify_pen_game_host(&mut store, "alpha", &dev_sk.public_key()).unwrap_err(),
+    );
+    assert!(
+        missing_log.contains("no local pen state found")
+            && missing_log.contains("hogman sync --pen alpha"),
+        "got: {missing_log}"
+    );
+
+    let frozen_err = assert_clean(
+        "frozen_pen",
+        &runtime::verify_pen_game_host(&mut store, "bravo", &dev_sk.public_key()).unwrap_err(),
+    );
+    assert!(
+        frozen_err.contains("hogman recover --pen bravo"),
+        "got: {frozen_err}"
+    );
+
+    let quarantined_err = assert_clean(
+        "quarantined_pen",
+        &runtime::verify_pen_game_host(&mut store, "charlie", &dev_sk.public_key()).unwrap_err(),
+    );
+    assert!(
+        quarantined_err.contains("hogman recover --pen charlie"),
+        "got: {quarantined_err}"
+    );
+
+    // 5. Missing GMK check against a real Genesis AuthorityState.
+    let dev_kem = HybridKemKeyPair::generate().unwrap();
+    let dev_ek = dev_kem.public_key().unwrap();
+    let dev_pop = sign_device_pop(&dev_sk, &gid, &dev_ek).unwrap();
+    let gmk = Gmk::generate().unwrap();
+    let dev_wrap = wrap_gmk(&gmk, &dev_ek, &gid, 1, 1, &dev_sk.public_key()).unwrap();
+    let rec_wrap = wrap_gmk(
+        &gmk,
+        &rec_bundle.ek_recovery,
+        &gid,
+        1,
+        1,
+        &rec_bundle.pk_recovery,
+    )
+    .unwrap();
+    let enc_dir = hogman_dag::encrypt_directory(
+        &gmk,
+        &gid,
+        1,
+        1,
+        1,
+        &owner_sk.public_key(),
+        &hogman_dag::DirectorySnapshot {
+            pen_name: "Alpha".to_owned(),
+            pen_slug: "alpha".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let genesis = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: gid,
+        seq: 1,
+        prev_hash: EntryHash::ZERO,
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::Genesis(Box::new(GenesisOp {
+            pk_owner: owner_sk.public_key(),
+            owner_key_alg: SigAlg::Ed25519,
+            pk_recovery: rec_bundle.pk_recovery,
+            recovery_key_alg: SigAlg::Ed25519,
+            ek_recovery: rec_bundle.ek_recovery,
+            enc_dk_recovery: rec_bundle.enc_dk_recovery,
+            initial_device_pubkey: dev_sk.public_key(),
+            initial_device_key_alg: SigAlg::Ed25519,
+            initial_device_ek: dev_ek,
+            initial_device_pop: dev_pop,
+            initial_device_is_host: false,
+            initial_device_wrap: dev_wrap,
+            recovery_wrap: rec_wrap,
+            key_commit: hogman_dag::compute_key_commit(&gid, 1, 1, &gmk),
+            directory: enc_dir,
+            min_sig_alg: SigAlg::Ed25519,
+            min_wrap_alg: WrapAlg::X25519MlKem768,
+            freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                &rec_bundle.sk_recovery,
+                gid,
+                crate::ops::unix_now_secs() - 60,
+            )
+            .unwrap(),
+            owner_ek_hash: None,
+        })),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    let genesis_state = hogman_dag::AuthorityState::from_genesis(genesis).unwrap();
+    let missing_gmk = assert_clean(
+        "missing_gmk",
+        &crate::ops::load_verified_pen_gmk(&empty_kc, &genesis_state).unwrap_err(),
+    );
+    assert!(
+        missing_gmk.contains("pen encryption key") && missing_gmk.contains("hogman sync"),
+        "got: {missing_gmk}"
+    );
+
+    // 6. Symlink refusal (Unix).
+    #[cfg(unix)]
+    {
+        let real_claim = work.join("claim.txt");
+        std::fs::write(&real_claim, "PIG-AAAA-BBBB\n").unwrap();
+        let sym_claim = work.join("claim-link.txt");
+        std::os::unix::fs::symlink(&real_claim, &sym_claim).unwrap();
+        let sym_err = assert_clean("symlink_claim_file", &read_claim_code_file(&sym_claim).unwrap_err());
+        assert!(
+            sym_err.contains("symlinks are not allowed"),
+            "got: {sym_err}"
+        );
+    }
+
+    // 7. RegistryClientError centralized actionable Hint: lines.
+    let reg_cases: &[(&str, RegistryClientError, &[&str])] = &[
+        (
+            "reg_transport_offline",
+            RegistryClientError::Transport("registry.example: connection refused".to_owned()),
+            &["\nHint:", "hogman doctor"],
+        ),
+        (
+            "reg_transport_tls",
+            RegistryClientError::Transport("registry.example: TLS certificate error".to_owned()),
+            &["\nHint:", "clock", "TLS", "hogman doctor"],
+        ),
+        (
+            "reg_http_401",
+            RegistryClientError::HttpStatus {
+                status: 401,
+                code: None,
+                message: "unauthorized".to_owned(),
+            },
+            &["\nHint:", "hogman sync"],
+        ),
+        (
+            "reg_http_403",
+            RegistryClientError::HttpStatus {
+                status: 403,
+                code: None,
+                message: "forbidden".to_owned(),
+            },
+            &["\nHint:", "hogman sync"],
+        ),
+        (
+            "reg_http_404",
+            RegistryClientError::HttpStatus {
+                status: 404,
+                code: None,
+                message: "pen not found".to_owned(),
+            },
+            &["\nHint:", "hogman pen list", "hogman sync"],
+        ),
+        (
+            "reg_http_429",
+            RegistryClientError::HttpStatus {
+                status: 429,
+                code: None,
+                message: "rate limit exceeded".to_owned(),
+            },
+            &["\nHint:", "try again"],
+        ),
+        (
+            "reg_http_503",
+            RegistryClientError::HttpStatus {
+                status: 503,
+                code: None,
+                message: "service unavailable".to_owned(),
+            },
+            &["\nHint:", "temporarily unavailable", "hogman doctor"],
+        ),
+    ];
+
+    for (label, reg_err, required_fragments) in reg_cases {
+        let wrapped = anyhow::Error::new(match reg_err {
+            RegistryClientError::Transport(m) => RegistryClientError::Transport(m.clone()),
+            RegistryClientError::HttpStatus {
+                status,
+                code,
+                message,
+            } => RegistryClientError::HttpStatus {
+                status: *status,
+                code: code.clone(),
+                message: message.clone(),
+            },
+            _ => unreachable!(),
+        })
+        .context("failed talking to registry");
+        let rendered = assert_clean(label, &wrapped);
+        for frag in *required_fragments {
+            assert!(
+                rendered.contains(frag),
+                "[{label}] expected {frag:?} in:\n{rendered}"
+            );
+        }
+        assert_eq!(
+            rendered.matches("Hint:").count(),
+            1,
+            "[{label}] expected exactly one Hint: line in:\n{rendered}"
+        );
+    }
+
+    // Do not duplicate Hint: when the error already carries one.
+    let pre_hinted = anyhow::Error::new(RegistryClientError::HttpStatus {
+        status: 503,
+        code: None,
+        message: "service unavailable".to_owned(),
+    })
+    .context("sync failed\nHint: already provided");
+    let rendered_pre = assert_clean("pre_hinted_registry_err", &pre_hinted);
+    assert_eq!(
+        rendered_pre.matches("Hint:").count(),
+        1,
+        "must not append duplicate Hint: line:\n{rendered_pre}"
+    );
+
+    let _ = std::fs::remove_dir_all(&work);
 }
 
 #[test]
@@ -3263,9 +3869,54 @@ fn doctor_report_render_summary_alignment_bullets_and_wrapping() {
     );
 
     let colored = report.render_with_color(true);
-    assert!(colored.contains("\x1b[1;92m[OK]\x1b[0m  "));
-    assert!(colored.contains("\x1b[1;93m[WARN]\x1b[0m"));
-    assert!(colored.contains("\x1b[1;91m[FAIL]\x1b[0m"));
+    assert!(colored.contains("\x1b[32m[OK]\x1b[0m  "));
+    assert!(colored.contains("\x1b[33m[WARN]\x1b[0m"));
+    assert!(colored.contains("\x1b[31m[FAIL]\x1b[0m"));
+}
+
+#[test]
+fn cli_share_name_validation_emits_plain_english_hints_for_paths_and_reserved_names() {
+    super::share::validate_cli_share_name("photos").unwrap();
+    super::share::validate_cli_share_name("my-app-1").unwrap();
+
+    // Slash / path-like first arg explains `<name> <target>` order and `--pen`.
+    for bad_path in ["mypen/docs", "uqz9cy4k/shared", "/tmp/site", "./docs", "~/photos"] {
+        let err = super::share::validate_cli_share_name(bad_path)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("hogman share <name> /path/to/folder")
+                && err.contains("hint: use --pen <pen> instead of <pen>/<name>"),
+            "expected folder order + exact --pen hint for {bad_path:?}, got: {err}"
+        );
+        assert!(
+            !err.contains("^[a-z0-9]"),
+            "error for {bad_path:?} must not expose raw regex: {err}"
+        );
+    }
+
+    // Reserved names explain the reserved list cleanly.
+    for reserved in ["admin", "home", "nsfiles"] {
+        let err = super::share::validate_cli_share_name(reserved)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("reserved") && err.contains("starting with 'ns'"),
+            "expected reserved-name hint for {reserved:?}, got: {err}"
+        );
+    }
+
+    // Generic invalid slugs explain length/charset rules without raw regex.
+    for bad_slug in ["ab", "My_App", "foo--bar", "-bad"] {
+        let err = super::share::validate_cli_share_name(bad_slug)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("3-20 lowercase letters, digits, or single hyphens")
+                && !err.contains("^[a-z0-9]"),
+            "expected plain-English rule hint for {bad_slug:?}, got: {err}"
+        );
+    }
 }
 
 #[test]
@@ -3349,6 +4000,7 @@ fn status_render_aligns_rows_dims_metadata_formats_delete_time_and_wraps_notices
         client_channel: None,
         default_pen: Some("myfarm".to_owned()),
         state_dir: "/tmp/hogman-test".to_owned(),
+        hot_key_backend: crate::state::hot_key_backend_name().to_owned(),
         daemon_socket_ready: true,
         daemon_socket_error: None,
         api_socket_ready: false,
@@ -3362,6 +4014,7 @@ fn status_render_aligns_rows_dims_metadata_formats_delete_time_and_wraps_notices
             delete_seq: Some(7),
             delete_at_unix: Some(1_750_000_000),
             is_owner: true,
+            owner_key_custody: None,
             owner_handle: Some("alice".to_owned()),
             owner_peer_id: Some("aa".repeat(32)),
             head_seq: 7,
@@ -3409,6 +4062,7 @@ fn status_render_aligns_rows_dims_metadata_formats_delete_time_and_wraps_notices
                     ],
                 },
             ],
+            shares: Vec::new(),
             stream_service_count: None,
             pending_notices: vec![PendingNoticeStatusView {
                 kind: "new_member_device",
@@ -3420,6 +4074,8 @@ fn status_render_aligns_rows_dims_metadata_formats_delete_time_and_wraps_notices
             orphaned_share_slugs: Vec::new(),
             self_revokes_since_gmk_rotation: 2,
             staged_recovery_keys: Vec::new(),
+            cert_grant_status: None,
+            errors: Vec::new(),
             warnings: Vec::new(),
         }],
     };
@@ -3570,6 +4226,7 @@ fn status_and_share_list_surface_orphaned_share_slugs_with_assign_hint() {
         client_channel: None,
         default_pen: Some("myfarm".to_owned()),
         state_dir: "/tmp/hogman-test".to_owned(),
+        hot_key_backend: crate::state::hot_key_backend_name().to_owned(),
         daemon_socket_ready: true,
         daemon_socket_error: None,
         api_socket_ready: false,
@@ -3583,6 +4240,7 @@ fn status_and_share_list_surface_orphaned_share_slugs_with_assign_hint() {
             delete_seq: None,
             delete_at_unix: None,
             is_owner: true,
+            owner_key_custody: None,
             owner_handle: Some("alice".to_owned()),
             owner_peer_id: Some("bb".repeat(32)),
             head_seq: 4,
@@ -3591,11 +4249,14 @@ fn status_and_share_list_surface_orphaned_share_slugs_with_assign_hint() {
             dir_seq: 1,
             directory_etag: "1:2:1".to_owned(),
             members: Vec::new(),
+            shares: Vec::new(),
             stream_service_count: None,
             pending_notices: Vec::new(),
             orphaned_share_slugs: vec!["plex".to_owned(), "wiki".to_owned()],
             self_revokes_since_gmk_rotation: 0,
             staged_recovery_keys: Vec::new(),
+            cert_grant_status: None,
+            errors: Vec::new(),
             warnings: Vec::new(),
         }],
     };
@@ -3812,7 +4473,7 @@ async fn step2a_publish_host_share_persists_identity_headers_and_rejects_lan_wit
         PublishHostShareRequest, PublishShareTarget, load_local_shares_file_optional,
         parse_pen_target, publish_host_share,
     };
-    use crate::state::{ClientStore, LocalFileKeychain};
+    use crate::state::{ClientStore, open_device_keychains};
 
     let mut rnd = [0u8; 8];
     aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
@@ -3841,7 +4502,7 @@ async fn step2a_publish_host_share_persists_identity_headers_and_rejects_lan_wit
     .unwrap();
 
     let mut store = ClientStore::open(state_dir.clone()).unwrap();
-    let keychain = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
+    let keychain = open_device_keychains(&state_dir).unwrap();
 
     // 1. LAN target with identity_headers=true and allow_lan_identity_headers=false MUST fail closed!
     let lan_err = publish_host_share(
@@ -4054,6 +4715,7 @@ fn status_plain_displays_sanitized_owner_handle_without_leaking_peer_ids() {
         client_channel: None,
         default_pen: Some("dev-lab".to_owned()),
         state_dir: "/tmp/hogman-test".to_owned(),
+        hot_key_backend: crate::state::hot_key_backend_name().to_owned(),
         daemon_socket_ready: true,
         daemon_socket_error: None,
         api_socket_ready: false,
@@ -4068,6 +4730,7 @@ fn status_plain_displays_sanitized_owner_handle_without_leaking_peer_ids() {
                 delete_seq: None,
                 delete_at_unix: None,
                 is_owner: false,
+                owner_key_custody: None,
                 owner_handle: Some("al\x1b[31mi\u{202E}ce".to_owned()),
                 owner_peer_id: Some(owner_peer.clone()),
                 head_seq: 3,
@@ -4076,11 +4739,14 @@ fn status_plain_displays_sanitized_owner_handle_without_leaking_peer_ids() {
                 dir_seq: 2,
                 directory_etag: "1:1:2".to_owned(),
                 members: Vec::new(),
+                shares: Vec::new(),
                 stream_service_count: None,
                 pending_notices: Vec::new(),
                 orphaned_share_slugs: Vec::new(),
                 self_revokes_since_gmk_rotation: 0,
                 staged_recovery_keys: Vec::new(),
+                cert_grant_status: None,
+                errors: Vec::new(),
                 warnings: Vec::new(),
             },
             PenStatusView {
@@ -4092,6 +4758,7 @@ fn status_plain_displays_sanitized_owner_handle_without_leaking_peer_ids() {
                 delete_seq: None,
                 delete_at_unix: None,
                 is_owner: false,
+                owner_key_custody: None,
                 owner_handle: None,
                 owner_peer_id: None,
                 head_seq: 1,
@@ -4100,11 +4767,14 @@ fn status_plain_displays_sanitized_owner_handle_without_leaking_peer_ids() {
                 dir_seq: 1,
                 directory_etag: "2:1:1".to_owned(),
                 members: Vec::new(),
+                shares: Vec::new(),
                 stream_service_count: None,
                 pending_notices: Vec::new(),
                 orphaned_share_slugs: Vec::new(),
                 self_revokes_since_gmk_rotation: 0,
                 staged_recovery_keys: Vec::new(),
+                cert_grant_status: None,
+                errors: Vec::new(),
                 warnings: Vec::new(),
             },
         ],
@@ -4137,7 +4807,7 @@ async fn i160_cli_hostd_publish_shares_invocation_and_secret_free_output() {
         PublishHostdSharesRequest, load_master_seed_readonly, load_verified_pen_gmk,
         publish_hostd_shares,
     };
-    use crate::state::LocalFileKeychain;
+    use crate::state::open_device_keychains;
 
     let mut rnd = [0u8; 8];
     aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
@@ -4238,7 +4908,7 @@ async fn i160_cli_hostd_publish_shares_invocation_and_secret_free_output() {
     // Verify hostd.json was not modified and state advanced to shares_seq = 1.
     assert_eq!(std::fs::read(&cfg_path).unwrap(), cfg_bytes_before);
     let mut store = ClientStore::open(state_dir.clone()).unwrap();
-    let kc = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
+    let kc = open_device_keychains(&state_dir).unwrap();
     let rec = store.find_by_slug("opspen").unwrap().clone();
     assert_eq!(rec.local_host_shares_seq, 1);
     assert_eq!(registry.count_host_shares(rec.group_id), 1);
@@ -4376,4 +5046,318 @@ fn clap_parses_events_subcommand_and_exposes_visible_help() {
         Commands::Events { pen } => assert_eq!(pen.as_deref(), Some("demo")),
         other => panic!("unexpected command: {other:?}"),
     }
+}
+
+#[test]
+fn share_relative_folder_resolution_symlinks_traversal_and_missing_hints() {
+    use crate::ops::PublishShareTarget;
+
+    let mut rnd = [0u8; 6];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let tmp = std::env::temp_dir().join(format!("hm-share-rel-{}", hex::encode(rnd)));
+    let myfolder = tmp.join("myfolder");
+    let nested = tmp.join("sub").join("nested");
+    std::fs::create_dir_all(&myfolder).unwrap();
+    std::fs::create_dir_all(&nested).unwrap();
+
+    // 1. Relative folder paths (`./myfolder`, `myfolder`, `.`, `./sub/./nested`) resolve lexically
+    //    to clean absolute PathBufs without calling canonicalize and pass `validate_folder_target` on Unix.
+    let cases = [
+        ("./myfolder", myfolder.clone()),
+        ("myfolder", myfolder.clone()),
+        (".", tmp.clone()),
+        ("./sub/./nested", nested.clone()),
+    ];
+    for (raw, expected) in cases {
+        let target = super::share::infer_publish_target_with_base_dir(
+            raw, None, None, false, false, false, false, &tmp,
+        )
+        .unwrap_or_else(|err| panic!("expected Folder target for {raw:?}, got: {err}"));
+        match target {
+            PublishShareTarget::Folder { root_dir, .. } => {
+                assert!(root_dir.is_absolute(), "resolved path must be absolute: {root_dir:?}");
+                assert_eq!(root_dir, expected, "unexpected resolved path for {raw:?}");
+                #[cfg(unix)]
+                {
+                    let policy = crate::ops::TargetValidationPolicy::default();
+                    crate::ops::validate_folder_target(&root_dir, &policy)
+                        .unwrap_or_else(|err| panic!("validate_folder_target failed for {raw:?} ({root_dir:?}): {err}"));
+                }
+            }
+            other => panic!("expected Folder target for {raw:?}, got {other:?}"),
+        }
+    }
+
+    // Bare existing folder still rejects `--identity-headers`.
+    assert!(
+        super::share::infer_publish_target_with_base_dir(
+            "myfolder", None, None, false, false, true, false, &tmp,
+        )
+        .is_err(),
+        "bare existing folder with --identity-headers must fail closed"
+    );
+
+    // Interior NUL fails closed.
+    assert!(
+        super::share::infer_publish_target_with_base_dir(
+            "./bad\0dir", None, None, false, false, false, false, &tmp,
+        )
+        .is_err(),
+        "interior NUL must fail closed"
+    );
+
+    // 2. Parent directory `..` traversal fails closed before joining on all platforms.
+    for traversal in ["..", "../sibling", "./a/../b", "/tmp/a/../b", r"..\sibling"] {
+        let err = super::share::infer_publish_target_with_base_dir(
+            traversal, None, None, false, false, false, false, &tmp,
+        )
+        .expect_err(".. traversal must fail closed");
+        assert!(
+            err.to_string().contains("must not contain '..'"),
+            "expected '..' rejection for {traversal:?}, got: {err}"
+        );
+    }
+
+    // 3. Relative symlinks are NOT canonicalized and still fail closed in `validate_folder_target`!
+    #[cfg(unix)]
+    {
+        let link = tmp.join("link-to-dir");
+        std::os::unix::fs::symlink(&myfolder, &link).unwrap();
+        let policy = crate::ops::TargetValidationPolicy::default();
+        for raw_link in ["./link-to-dir", "link-to-dir"] {
+            let target = super::share::infer_publish_target_with_base_dir(
+                raw_link, None, None, false, false, false, false, &tmp,
+            )
+            .unwrap_or_else(|err| panic!("symlink {raw_link:?} must reach validate_folder_target, got: {err}"));
+            match target {
+                PublishShareTarget::Folder { root_dir, .. } => {
+                    assert_eq!(
+                        root_dir, link,
+                        "symlink {raw_link:?} MUST NOT be canonicalized to target directory"
+                    );
+                    assert!(
+                        crate::ops::validate_folder_target(&root_dir, &policy).is_err(),
+                        "relative symlink {raw_link:?} MUST fail closed in validate_folder_target"
+                    );
+                }
+                other => panic!("expected Folder target for symlink {raw_link:?}, got {other:?}"),
+            }
+        }
+    }
+
+    // 4. Nonexistent explicit paths report `folder '...' does not exist` on Unix without creating
+    //    any directories; on non-Unix they still infer Folder so `run_share` fails fast (`FRIC-028`).
+    for missing in ["missing/dir", "./missing", r"a\b"] {
+        let res = super::share::infer_publish_target_with_base_dir(
+            missing, None, None, false, false, false, false, &tmp,
+        );
+        #[cfg(unix)]
+        {
+            let err = res.expect_err("nonexistent explicit path must fail on Unix");
+            let expected_msg = format!("folder '{missing}' does not exist");
+            assert!(
+                err.to_string().contains(&expected_msg),
+                "expected {expected_msg:?}, got: {err}"
+            );
+        }
+        #[cfg(not(unix))]
+        {
+            assert!(
+                matches!(res, Ok(PublishShareTarget::Folder { .. })),
+                "expected Folder target on non-Unix for FRIC-028 fail-fast ({missing:?}), got: {res:?}"
+            );
+        }
+    }
+    assert!(!tmp.join("missing").exists(), "must never auto-create missing/");
+    assert!(!tmp.join("a").exists(), "must never auto-create a/");
+
+    // 5. Unsupported URL schemes and nonexistent bare tokens still fail with `could not infer share type`.
+    for non_folder in ["ftp://host/path", "ws://127.0.0.1:8080/ws", "unknown-token"] {
+        let err = super::share::infer_publish_target_with_base_dir(
+            non_folder, None, None, false, false, false, false, &tmp,
+        )
+        .expect_err("non-HTTP URL / unknown token must fail closed");
+        assert!(
+            err.to_string().contains("could not infer share type"),
+            "expected 'could not infer share type' for {non_folder:?}, got: {err}"
+        );
+    }
+
+    // 6. `<pen>/<name>` share-name hint emits exact `hint: use --pen <pen> instead of <pen>/<name>`.
+    let name_err = super::share::validate_cli_share_name("mypen/docs")
+        .expect_err("<pen>/<name> must be rejected")
+        .to_string();
+    assert!(
+        name_err.contains("hint: use --pen <pen> instead of <pen>/<name>"),
+        "expected exact --pen hint for mypen/docs, got: {name_err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn wake_cli_help_disclosure_subcommands_and_forbids_argv_secrets() {
+    use clap::CommandFactory;
+
+    let mut root = Cli::command();
+    let wake_cmd = root
+        .find_subcommand_mut("wake")
+        .expect("`hogman wake` subcommand must exist");
+    let wake_long_help = wake_cmd.render_long_help().to_string();
+
+    // Verbatim Design v2.1 §5 metadata disclosure in `hogman wake --help`.
+    assert!(
+        wake_long_help.contains(
+            "Waking a bot sends direct HTTPS POST requests from THIS machine to the bot's webhook host. The external webhook provider will see this machine's public egress IP address and wake timestamps (never message content)."
+        ),
+        "wake --help missing verbatim egress-IP disclosure:\n{wake_long_help}"
+    );
+
+    // All 8 leaf subcommands listed in `hogman wake --help`.
+    for sub in [
+        "publish", "revoke", "set", "list", "trust", "test", "remove", "status",
+    ] {
+        assert!(
+            wake_long_help.contains(&format!("  {sub}")),
+            "wake --help missing subcommand {sub:?}:\n{wake_long_help}"
+        );
+    }
+
+    // Hidden override flags on `wake trust` stay hidden from `--help`.
+    let trust_help = wake_cmd
+        .find_subcommand_mut("trust")
+        .expect("wake trust")
+        .render_help()
+        .to_string();
+    assert!(
+        !trust_help.contains("--min-interval") && !trust_help.contains("--max-per-day"),
+        "hidden rate-limit flags must not appear in wake trust --help:\n{trust_help}"
+    );
+
+    // Strict zero-argv-secret invariant across EVERY wake subcommand.
+    let forbidden_flags = [
+        "--url",
+        "--token",
+        "--auth",
+        "--authorization",
+        "--body",
+        "--header",
+        "--secret",
+        "--accept",
+    ];
+    for flag in forbidden_flags {
+        assert!(
+            Cli::try_parse_from([
+                "hogman",
+                "wake",
+                "publish",
+                "--to",
+                "@waker/box",
+                flag,
+                "secret-value",
+            ])
+            .is_err(),
+            "wake publish MUST NOT accept argv secret flag {flag}"
+        );
+        assert!(
+            Cli::try_parse_from(["hogman", "wake", "set", "@bot/w1", flag, "secret-value"])
+                .is_err(),
+            "wake set MUST NOT accept argv secret flag {flag}"
+        );
+        assert!(
+            Cli::try_parse_from(["hogman", "wake", "trust", "@bot/w1", flag, "secret-value"])
+                .is_err(),
+            "wake trust MUST NOT accept argv secret flag {flag}"
+        );
+    }
+
+    // Valid parsing & bounds checks.
+    assert!(
+        Cli::try_parse_from(["hogman", "wake", "publish", "--config-file", "-"]).is_err(),
+        "wake publish must require at least one --to"
+    );
+    assert!(
+        Cli::try_parse_from([
+            "hogman",
+            "wake",
+            "publish",
+            "--pen",
+            "demo",
+            "--to",
+            "@w1/box",
+            "--to",
+            "@w2/box",
+            "--config-file",
+            "-",
+        ])
+        .is_ok()
+    );
+    assert!(Cli::try_parse_from(["hogman", "wake", "revoke"]).is_ok());
+    assert!(
+        Cli::try_parse_from(["hogman", "wake", "revoke", "--to", "@w1/box"]).is_ok()
+    );
+    assert!(
+        Cli::try_parse_from([
+            "hogman",
+            "wake",
+            "set",
+            "@bot/w1",
+            "--config-file",
+            "hook.json",
+            "--yes",
+        ])
+        .is_ok()
+    );
+    assert!(
+        Cli::try_parse_from([
+            "hogman",
+            "wake",
+            "trust",
+            "@bot/w1",
+            "--host",
+            "hooks.example.com",
+            "--yes",
+            "--min-interval",
+            "120",
+            "--max-per-day",
+            "50",
+        ])
+        .is_ok()
+    );
+    assert!(
+        Cli::try_parse_from([
+            "hogman",
+            "wake",
+            "trust",
+            "@bot/w1",
+            "--min-interval",
+            "29",
+        ])
+        .is_err(),
+        "--min-interval < 30 must be rejected"
+    );
+    assert!(
+        Cli::try_parse_from([
+            "hogman",
+            "wake",
+            "trust",
+            "@bot/w1",
+            "--max-per-day",
+            "501",
+        ])
+        .is_err(),
+        "--max-per-day > 500 must be rejected"
+    );
+    assert!(
+        Cli::try_parse_from(["hogman", "wake", "remove"]).is_err(),
+        "wake remove must require <peer> or --all"
+    );
+    assert!(
+        Cli::try_parse_from(["hogman", "wake", "remove", "@bot/w1", "--all"]).is_err(),
+        "wake remove <peer> and --all must conflict"
+    );
+    assert!(Cli::try_parse_from(["hogman", "wake", "remove", "--all"]).is_ok());
+    assert!(Cli::try_parse_from(["hogman", "wake", "list", "--pen", "demo"]).is_ok());
+    assert!(Cli::try_parse_from(["hogman", "wake", "status", "--pen", "demo"]).is_ok());
+    assert!(Cli::try_parse_from(["hogman", "wake", "test", "@bot/w1"]).is_ok());
 }

@@ -261,7 +261,7 @@ pub(crate) fn ensure_secure_socket_parent(
         .open(parent)
         .map_err(|err| {
             NativeHostError::InsecureDaemonSocket(format!(
-                "refusing parent directory '{}' (O_NOFOLLOW open failed): {err}",
+                "refusing parent directory '{}' (symlinks are not allowed): {err}",
                 parent.display()
             ))
         })?;

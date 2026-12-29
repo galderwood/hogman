@@ -14,9 +14,12 @@
 
 mod authority;
 mod fs_security;
+mod hgo1;
+mod keychain;
 mod pobox;
 mod storage;
 mod types;
+mod wakes;
 
 #[cfg(test)]
 mod tests;
@@ -55,11 +58,60 @@ pub(crate) use pobox::{
     record_and_store_agent_result_atomic, record_and_store_sealed_secret_atomic,
     save_door_secret_for_pen,
 };
+pub use hgo1::{
+    DEFAULT_ARGON2_LANES, DEFAULT_ARGON2_MEM_KIB, DEFAULT_ARGON2_TIME_COST, HGO1_VERSION,
+    Hgo1BundleKind, Hgo1Header, Hgo1KdfParams, Hgo1Provider, Hgo1PublicMeta,
+    MAX_ARGON2_LANES, MAX_ARGON2_MEM_KIB, MAX_ARGON2_TIME_COST, MAX_HGO1_CIPHERTEXT_BYTES,
+    MAX_OWNER_PASSWORD_BYTES, MIN_ARGON2_LANES, MIN_ARGON2_MEM_KIB, MIN_ARGON2_TIME_COST,
+    MIN_HGO1_CIPHERTEXT_BYTES, MIN_OWNER_PASSWORD_CHARS, UnlockedPendingOwnerKeys,
+    parse_hgo1_header, seal_active_hgo1_bundle, seal_pending_hgo1_bundle,
+    strip_single_trailing_newline, unseal_active_hgo1_bundle, unseal_pending_hgo1_bundle,
+    validate_new_owner_password, validate_unlock_owner_password,
+};
+#[cfg(test)]
+pub(crate) use keychain::{
+    inspect_owner_state_from_owner_slots, try_load_unattended_from_owner_slots,
+};
+#[cfg(any(windows, test))]
+#[allow(unused_imports)]
+pub(crate) use keychain::{
+    STRAY_SLOT_TEMP_MIN_AGE, cleanup_stray_slot_temp_files,
+    cleanup_stray_slot_temp_files_older_than, parse_hot_key_slot_filename,
+    validate_legacy_hot_key_format,
+};
+pub use keychain::{
+    DeviceKeychains, HGDP1_HOT_KEY_MAGIC, HGO1_VAULT_MAGIC, HotKeychain,
+    OWNER_UNLOCK_ABSOLUTE_CAP, OWNER_UNLOCK_IDLE_TIMEOUT, OwnerCustodyKind, OwnerKeyAccess,
+    OwnerKeyVault, OwnerKeyVaultStore, OwnerUnlockCache, OwnerVaultInspection,
+    SessionDeviceKeychains, StagedOwnerKemSlotInfo, StagedOwnerKeySlotInfo, UnlockedOwnerKeys,
+    hot_key_backend_name, open_device_keychains, open_hot_keychain, open_hot_keychain_readonly,
+    open_owner_vault, open_owner_vault_readonly, open_session_keychains,
+};
 pub use storage::{ClientStore, InMemoryKeychain, LocalFileKeychain};
 pub use types::{
     AutoRenewAuditEntry, AutoRenewGrantRecord, AutoRenewScope, ENCODED_HYBRID_KEM_KEYPAIR_LEN,
-    KeyKind, KeySyncPolicy, KeychainSlot, KeychainStore, MAX_AUTO_RENEW_AUDIT_ENTRIES,
-    MAX_PENDING_NOTICES, PenClientRecord, PenLifecycleStatus, PendingNotice, PendingSignedOp,
-    assert_owner_transport_key_separation, canonical_share_scope_key, decode_hybrid_kem_keypair,
-    encode_hybrid_kem_keypair, is_loopback_control_plane_host, validate_control_plane_url,
+    HotKeySlot, HotKeychainStore, KeyKind, KeySyncPolicy, KeychainSlot, KeychainStore,
+    MAX_AUTO_RENEW_AUDIT_ENTRIES, MAX_PENDING_NOTICES, OwnerKeySlot, PenClientRecord,
+    PenLifecycleStatus, PendingNotice, PendingSignedOp, assert_owner_transport_key_separation,
+    canonical_share_scope_key, decode_hybrid_kem_keypair, encode_hybrid_kem_keypair,
+    is_loopback_control_plane_host, validate_control_plane_url,
 };
+pub use wakes::{
+    LocalManualWakeInput, MAX_PUBLISHED_WAKERS_PER_PEN, MAX_WAKE_BINDINGS_PER_PEN,
+    MAX_WAKES_FILE_BYTES, PenWakesFile, PenWakesSummary, PublishedWakerRecord,
+    RevokedPublishedWaker, WAKE_CIRCUIT_BREAKER_4XX_THRESHOLD,
+    WAKE_CIRCUIT_BREAKER_TRANSIENT_THRESHOLD, WAKES_FILE_VERSION, WakeAuthorityReconcileReport,
+    WakeBindingRecord, WakeBindingSource, WakeBindingState, WakeBindingSummary, WakeHookSecrets,
+    WakeIngestApplied, WakeIngestResult, WakeReservation, WakeResultRecorded, WakeSlotMode,
+    WakeSlotRejection, WakeSlotReservation, allocate_next_publish_config_seq_atomic,
+    detect_revoked_published_wakers_readonly, ingest_signed_wake_config_atomic,
+    load_pen_wakes_readonly, load_pen_wakes_summary_readonly, pen_wakes_file_path,
+    prune_revoked_published_wakers_atomic, reconcile_wakes_with_authority_atomic,
+    record_published_waker_atomic, record_wake_result_atomic, remove_all_wake_bindings_atomic,
+    remove_published_wakers_atomic, remove_wake_binding_atomic, reserve_wake_slot_atomic,
+    reserve_wake_slot_with_authority_atomic, set_local_manual_wake_atomic,
+    trust_wake_binding_atomic,
+};
+#[cfg_attr(not(test), allow(unused_imports))]
+pub(crate) use wakes::purge_revoked_bot_wakes_locked;
+pub(crate) use wakes::{reconcile_wakes_with_authority_locked, wipe_pen_wakes_file_locked};

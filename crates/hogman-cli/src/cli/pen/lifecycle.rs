@@ -19,23 +19,26 @@ use crate::cli::admission::{
 use crate::cli::args::PenRegisterArgs;
 use crate::cli::knock::{ApprovePromptIo, StdApproveIo};
 use crate::cli::style;
-use crate::cli::terminal::{read_secret_line_no_echo_with_fallback, sanitize_cli_display};
+use crate::cli::terminal::sanitize_cli_display;
 use crate::cli::{CliContext, parse_and_validate_relays};
 use crate::config::load_config;
 use crate::ops::{
     ActiveSubscriptionBlocked, PenDeleteSummary, apply_pinned_relay_hint, canonical_relay_url_str,
     collect_directory_relay_urls, ensure_not_pen_owner_for_leave, ensure_owner_ek_on_directory,
     execute_leave_pen, execute_pen_cancel_delete, execute_pen_delete, inspect_pen_for_delete,
-    load_owner_secret_key, load_owner_secret_key_opt, load_verified_pen_gmk, resolve_pen,
+    load_owner_secret_key, load_verified_pen_gmk, resolve_pen,
     unix_now_secs,
 };
 use crate::registry_client::{RegistryClient, RegistryClientError};
 use crate::state::{
-    ClientStore, LocalFileKeychain, PenLifecycleStatus, validate_control_plane_url,
+    ClientStore, OwnerKeyVaultStore, PenLifecycleStatus, SessionDeviceKeychains,
+    open_device_keychains, validate_control_plane_url,
 };
 
 use super::init::{AdmissionInput, load_admission_input};
-use super::recovery::read_recovery_phrase_from_file;
+use super::recovery::{
+    read_recovery_phrase_from_file, read_recovery_phrase_interactive_masked,
+};
 
 /// Mandatory Backblaze B2 Object Lock backup retention disclosure shown on pen deletion (`D-100`).
 pub const B2_BACKUP_RETENTION_DISCLOSURE: &str = "Backups: Backblaze B2 Object Lock retains encrypted pen backup data for up to 28 days after deletion.";
@@ -164,6 +167,7 @@ pub async fn execute_pen_delete_with_io<IO: ApprovePromptIo>(
         json,
         verbose: false,
         allow_insecure_http,
+        password_file: None,
         config: load_config(state_dir, allow_insecure_http)?,
     };
     run_pen_delete_with_io(&ctx, opts, interactive, io).await
@@ -191,7 +195,21 @@ pub(super) async fn run_pen_delete_with_io<IO: ApprovePromptIo>(
     }
 
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+    let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
+    if let Ok(rec) = resolve_pen(&store, &opts.pen) {
+        let gid = rec.group_id;
+        let pw_source = crate::cli::owner_unlock::PasswordSource::InteractiveOrFile {
+            password_file: ctx.password_file.as_deref(),
+            interactive: interactive && !ctx.json,
+        };
+        crate::cli::owner_unlock::reconcile_and_unlock_pen_record(
+            &mut store,
+            &keychain,
+            gid,
+            true,
+            &pw_source,
+        )?;
+    }
     let summary = inspect_pen_for_delete(
         &store,
         &keychain,
@@ -397,6 +415,7 @@ pub async fn execute_pen_cancel_delete_with_io<IO: ApprovePromptIo>(
         json,
         verbose: false,
         allow_insecure_http,
+        password_file: None,
         config: load_config(state_dir, allow_insecure_http)?,
     };
     run_pen_cancel_delete_with_io(
@@ -428,41 +447,78 @@ pub(super) async fn run_pen_cancel_delete_with_io<IO: ApprovePromptIo>(
     }
 
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+    let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
     let rec = resolve_pen(&store, &pen)?.clone();
     let effective_pk_owner = store
         .load_pen_authority_log_readonly(&rec.group_id)
         .ok()
         .flatten()
         .map_or(rec.pk_owner, |st| st.pk_owner());
-    let has_local_owner_key = load_owner_secret_key_opt(&keychain, rec.group_id)?
-        .is_some_and(|sk| sk.public_key() == effective_pk_owner);
 
+    // Check `--phrase-file` / `--recovery` BEFORE inspecting or touching `owner_vault` so
+    // recovery-based cancel-delete never prompts for or depends on a locked/corrupt vault (`I-137`).
     let recovery_phrase = if let Some(ref path) = phrase_file {
         Some(read_recovery_phrase_from_file(path)?)
-    } else if recovery || !has_local_owner_key {
+    } else if recovery {
         if !interactive {
             bail!("non-interactive recovery cancel-delete requires --phrase-file <path|->");
         }
         let parsed = if use_no_echo_stdin {
-            let line = read_secret_line_no_echo_with_fallback(
-                "Enter 24-word BIP-39 recovery phrase: ",
+            read_recovery_phrase_interactive_masked(
                 "pass the recovery phrase via --phrase-file instead",
             )
-            .await?;
-            RecoveryPhrase::parse(line.trim())
+            .await?
         } else {
-            io.write_prompt("Enter 24-word BIP-39 recovery phrase: ")?;
+            io.write_prompt("Enter 24-word recovery phrase: ")?;
             let Some(mut line) = io.read_line()? else {
                 bail!("canceled (EOF)");
             };
             let res = RecoveryPhrase::parse(line.trim());
             line.zeroize();
-            res
+            res?
         };
-        Some(parsed?)
+        Some(parsed)
     } else {
-        None
+        let has_local_owner_key = keychain
+            .owner()
+            .inspect_owner_state(rec.group_id)?
+            .matches_active_owner(&effective_pk_owner)
+            .unwrap_or(false);
+        if !has_local_owner_key {
+            if !interactive {
+                bail!("non-interactive recovery cancel-delete requires --phrase-file <path|->");
+            }
+            let parsed = if use_no_echo_stdin {
+                read_recovery_phrase_interactive_masked(
+                    "pass the recovery phrase via --phrase-file instead",
+                )
+                .await?
+            } else {
+                io.write_prompt("Enter 24-word recovery phrase: ")?;
+                let Some(mut line) = io.read_line()? else {
+                    bail!("canceled (EOF)");
+                };
+                let res = RecoveryPhrase::parse(line.trim());
+                line.zeroize();
+                res?
+            };
+            Some(parsed)
+        } else {
+            // Using local owner key for cancel-delete (NOT --recovery / --phrase-file):
+            // unlock password-sealed vault cleanly now.
+            let pw_source = crate::cli::owner_unlock::PasswordSource::InteractiveOrFile {
+                password_file: ctx.password_file.as_deref(),
+                interactive: interactive && !ctx.json,
+            };
+            crate::cli::owner_unlock::reconcile_and_unlock_pen_record(
+                &mut store,
+                &keychain,
+                rec.group_id,
+                true,
+                &pw_source,
+            )?;
+            None
+        }
     };
 
     let out = execute_pen_cancel_delete(
@@ -543,6 +599,7 @@ pub async fn execute_leave_pen_with_io<IO: ApprovePromptIo>(
         json,
         verbose: false,
         allow_insecure_http,
+        password_file: None,
         config: load_config(state_dir, allow_insecure_http)?,
     };
     run_leave_pen_with_io(&ctx, pen, yes, offline, interactive, io).await
@@ -557,7 +614,7 @@ async fn run_leave_pen_with_io<IO: ApprovePromptIo>(
     io: &mut IO,
 ) -> anyhow::Result<()> {
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+    let keychain = open_device_keychains(&ctx.state_dir)?;
     let rec = resolve_pen(&store, &pen)?.clone();
     let slug = sanitize_cli_display(&rec.pen_slug);
 
@@ -665,7 +722,7 @@ pub(super) async fn run_pen_register(
         signup_url,
     } = args;
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+    let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
     let rec = resolve_pen(&store, &pen)?.clone();
     if !matches!(rec.status, PenLifecycleStatus::Active) {
         bail!(
@@ -678,6 +735,17 @@ pub(super) async fn run_pen_register(
     let target_registry = registry.unwrap_or_else(|| rec.registry_url.clone());
     validate_control_plane_url("registry", &target_registry, ctx.allow_insecure_http)?;
 
+    let pw_source = crate::cli::owner_unlock::PasswordSource::from_cli(
+        ctx.password_file.as_deref(),
+        ctx.json,
+    );
+    crate::cli::owner_unlock::reconcile_and_unlock_pen_record(
+        &mut store,
+        &keychain,
+        rec.group_id,
+        true,
+        &pw_source,
+    )?;
     let sk_owner = load_owner_secret_key(&keychain, rec.group_id)?;
     let pending_genesis = store.load_pending_op(&rec.group_id, 1)?;
     let has_pending_genesis = pending_genesis.is_some();
@@ -709,7 +777,7 @@ pub(super) async fn run_pen_register(
         || sk_owner.public_key() != rec.genesis_pk_owner
     {
         bail!(
-            "local owner signing key does not match Genesis pk_owner for pen '{}'",
+            "local owner key does not match the original owner key for pen '{}'",
             rec.pen_slug
         );
     }

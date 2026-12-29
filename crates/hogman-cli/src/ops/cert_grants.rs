@@ -9,7 +9,10 @@ use hogman_dag::{
     PROTOCOL_VERSION, RevokeGrantOp, SigAlg, UnsignedLogEntry, sign_acme_root_grant,
 };
 
-use crate::state::{AutoRenewGrantRecord, AutoRenewScope, ClientStore, KeychainStore};
+use crate::state::{
+    AutoRenewAuditEntry, AutoRenewGrantRecord, AutoRenewScope, ClientStore, KeychainStore,
+    PenLifecycleStatus,
+};
 
 use super::directory::load_or_hydrate_directory;
 use super::resolve::{PenTarget, ResolveDeviceOpts, resolve_single_device};
@@ -147,10 +150,18 @@ pub async fn issue_cert_grant(
     let (mut state, client_opt) =
         sync_owner_log_or_local(store, &rec, &sk_owner, allow_insecure_http, offline).await?;
     if state.is_frozen() {
-        bail!("pen '{}' is frozen pending RotateOwner", rec.pen_slug);
+        bail!(
+            "pen '{}' is frozen due to a security conflict; run `hogman recover --pen {}` with your 24-word recovery phrase",
+            rec.pen_slug,
+            rec.pen_slug
+        );
     }
     if sk_owner.public_key() != state.pk_owner() {
-        bail!("IssueCertGrant requires pen owner signing key sk_owner");
+        bail!(
+            "issuing a host certificate grant is an owner-only action for pen '{}'; run this command on your owner device (or recover ownership with `hogman recover --pen {}`)",
+            rec.pen_slug,
+            rec.pen_slug
+        );
     }
 
     let hydrated_opt = match load_or_hydrate_directory(
@@ -301,10 +312,18 @@ pub async fn revoke_cert_grant(
     let (mut state, client_opt) =
         sync_owner_log_or_local(store, &rec, &sk_owner, allow_insecure_http, offline).await?;
     if state.is_frozen() {
-        bail!("pen '{}' is frozen pending RotateOwner", rec.pen_slug);
+        bail!(
+            "pen '{}' is frozen due to a security conflict; run `hogman recover --pen {}` with your 24-word recovery phrase",
+            rec.pen_slug,
+            rec.pen_slug
+        );
     }
     if sk_owner.public_key() != state.pk_owner() {
-        bail!("revoking a CertGrant requires pen owner signing key sk_owner");
+        bail!(
+            "revoking a host certificate grant is an owner-only action for pen '{}'; run this command on your owner device (or recover ownership with `hogman recover --pen {}`)",
+            rec.pen_slug,
+            rec.pen_slug
+        );
     }
 
     let existing = state
@@ -313,7 +332,7 @@ pub async fn revoke_cert_grant(
         .cloned()
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "grant_id {} is not an active CertGrant in pen '{}'",
+                "grant {} is not an active host certificate grant in pen '{}'",
                 grant_id.to_hex(),
                 rec.pen_slug
             )
@@ -365,5 +384,316 @@ pub async fn revoke_cert_grant(
         signer_pubkey: sk_owner.public_key(),
         entry_seq: entry.body.seq,
         registry_synced,
+    })
+}
+
+/// Single renewed host `CertGrant` recorded by [`renew_due_cert_grants`].
+#[derive(Debug, Clone, Serialize)]
+pub struct RenewedCertGrantItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub old_grant_id: Option<GrantId>,
+    pub new_grant_id: GrantId,
+    pub host_pubkey: Ed25519PublicKey,
+    pub ttl_days: u64,
+    pub expires_at_unix: i64,
+    pub entry_seq: u64,
+    pub from_auto_renew: bool,
+}
+
+/// Result of interactive owner `CertGrant` renewal (`hogman grant renew`).
+#[derive(Debug, Clone, Serialize)]
+pub struct RenewCertGrantsOutcome {
+    pub group_id: GroupId,
+    pub pen_slug: String,
+    pub renewed: Vec<RenewedCertGrantItem>,
+    pub pruned: usize,
+    pub skipped_not_due: usize,
+    pub registry_synced: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub earliest_remaining_secs: Option<i64>,
+}
+
+/// Interactively renews all due host `CertGrant`s in `pen_or_slug` (both tracked local
+/// `auto_renew_grants` entries within their `max(ttl / 3, 1h)` window and any active host whose
+/// best covering grant expires within `<= 30 days`), pruning ineligible tracked entries.
+pub async fn renew_due_cert_grants(
+    store: &mut ClientStore,
+    keychain: &dyn KeychainStore,
+    pen_or_slug: &str,
+    offline: bool,
+    allow_insecure_http: bool,
+    now_unix: i64,
+) -> anyhow::Result<RenewCertGrantsOutcome> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    const UNTRACKED_RENEW_THRESHOLD_SECS: i64 = 30 * 86_400;
+
+    let rec = resolve_pen(store, pen_or_slug)?.clone();
+    if !matches!(rec.status, PenLifecycleStatus::Active) {
+        bail!(
+            "pen '{}' is not active; cannot renew host certificate grants",
+            rec.pen_slug
+        );
+    }
+    let sk_owner = load_owner_secret_key(keychain, rec.group_id)?;
+    let (mut state, client_opt) =
+        sync_owner_log_or_local(store, &rec, &sk_owner, allow_insecure_http, offline).await?;
+    if state.is_frozen() {
+        bail!(
+            "pen '{}' is frozen due to a security conflict; run `hogman recover --pen {}` with your 24-word recovery phrase",
+            rec.pen_slug,
+            rec.pen_slug
+        );
+    }
+    if state.is_pending_delete() {
+        bail!("pen '{}' is pending deletion", rec.pen_slug);
+    }
+    if sk_owner.public_key() != state.pk_owner() {
+        bail!(
+            "renewing host certificate grants is an owner-only action for pen '{}'; run this command on your owner device (or recover ownership with `hogman recover --pen {}`)",
+            rec.pen_slug,
+            rec.pen_slug
+        );
+    }
+
+    let tracked_list = store
+        .get_pen(&rec.group_id)
+        .map(|r| r.auto_renew_grants.clone())
+        .unwrap_or_default();
+
+    let mut renewed = Vec::new();
+    let mut renewed_hosts = BTreeSet::new();
+    let mut pruned = 0usize;
+    let mut skipped_not_due = 0usize;
+    let mut any_registry_synced = false;
+
+    // Pass 1: evaluate tracked `auto_renew_grants` using the same fail-closed window & TTL rules
+    // as `daemon/autorenew.rs`.
+    for cand in tracked_list {
+        let live_grant = state.active_grants().get(&cand.grant_id).cloned();
+        let eligible = state.is_host_active(&cand.host_pubkey)
+            && !state.revoked_grants().contains(&cand.grant_id)
+            && live_grant
+                .as_ref()
+                .is_some_and(|g| state.is_grant_valid(g) && g.host_pubkey == cand.host_pubkey);
+        if !eligible {
+            let prune_gid = cand.grant_id;
+            store.mutate_pen_atomic(&rec.group_id, |latest| {
+                latest.remove_auto_renew_for_grant(&prune_gid);
+                Ok(())
+            })?;
+            pruned += 1;
+            continue;
+        }
+        let live_grant = live_grant.expect("checked eligible above");
+        let ttl_days = cand.ttl_days.clamp(1, AUTO_SERVER_CERT_GRANT_TTL_DAYS as u64);
+        let ttl_secs = (ttl_days as i64).saturating_mul(86_400);
+        let renew_window_secs = (ttl_secs / 3).max(3_600);
+        let remaining = live_grant.expires_at_unix.saturating_sub(now_unix);
+        if remaining > renew_window_secs {
+            skipped_not_due += 1;
+            continue;
+        }
+
+        let new_grant_id = GrantId::generate()?;
+        let new_expires_at = now_unix
+            .checked_add(ttl_secs)
+            .ok_or_else(|| anyhow::anyhow!("host certificate grant expiry timestamp overflow"))?;
+        let ns1_grant_sig = sign_acme_root_grant(
+            &sk_owner,
+            &rec.group_id,
+            state.owner_epoch(),
+            &new_grant_id,
+            &cand.host_pubkey,
+            new_expires_at,
+        );
+        let entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: rec.group_id,
+            seq: state.head_seq() + 1,
+            prev_hash: state.head_hash(),
+            owner_epoch: state.owner_epoch(),
+            recovery_epoch: state.recovery_epoch(),
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: LogOp::IssueCertGrant(IssueCertGrantOp {
+                grant_id: new_grant_id,
+                host_pubkey: cand.host_pubkey,
+                expires_at_unix: new_expires_at,
+                ns1_grant_sig,
+            }),
+        }
+        .sign(&sk_owner)?;
+
+        let mut next_state = state.clone();
+        next_state.apply_entry(entry.clone(), None)?;
+        store.persist_pending_op_if_pen_active(&entry)?;
+        if let Some(ref client) = client_opt {
+            client
+                .append_entry(&sk_owner, &rec.group_id, &entry, None, &[])
+                .await?;
+            store.clear_pending_op(&rec.group_id, entry.body.seq)?;
+            any_registry_synced = true;
+        }
+        state = next_state;
+
+        let audit_entry = AutoRenewAuditEntry {
+            timestamp_unix: now_unix,
+            old_grant_id: cand.grant_id,
+            new_grant_id,
+            host_pubkey: cand.host_pubkey,
+            scope_label: "root".to_owned(),
+            expires_at_unix: new_expires_at,
+        };
+        let old_grant_id = cand.grant_id;
+        let host_pubkey = cand.host_pubkey;
+        let scope = cand.scope.clone();
+        store.mutate_pen_with_locked_post_commit(
+            &rec.group_id,
+            Some(&state),
+            |updated_rec| {
+                updated_rec.record_verified_authority_head(&state);
+                updated_rec.owner_epoch = state.owner_epoch();
+                updated_rec.remove_auto_renew_for_grant(&old_grant_id);
+                updated_rec.record_auto_renew_grant(AutoRenewGrantRecord {
+                    grant_id: new_grant_id,
+                    host_pubkey,
+                    scope: scope.clone(),
+                    ttl_days,
+                    last_renewed_at_unix: now_unix,
+                    expires_at_unix: new_expires_at,
+                });
+                updated_rec.push_auto_renew_audit(audit_entry.clone());
+                Ok(())
+            },
+            |_, _| Ok(()),
+        )?;
+
+        renewed_hosts.insert(host_pubkey);
+        renewed.push(RenewedCertGrantItem {
+            old_grant_id: Some(old_grant_id),
+            new_grant_id,
+            host_pubkey,
+            ttl_days,
+            expires_at_unix: new_expires_at,
+            entry_seq: entry.body.seq,
+            from_auto_renew: true,
+        });
+    }
+
+    // Pass 2: renew any remaining active host whose best covering grant expires within <= 30d
+    // (for example, hosts whose grant was issued manually or recovered on a new machine).
+    let mut best_by_host: BTreeMap<Ed25519PublicKey, (GrantId, i64)> = BTreeMap::new();
+    for (_, grant) in state.effective_active_grants() {
+        match best_by_host.get(&grant.host_pubkey) {
+            Some(&(_, prev_exp)) if prev_exp >= grant.expires_at_unix => {}
+            _ => {
+                best_by_host.insert(grant.host_pubkey, (grant.grant_id, grant.expires_at_unix));
+            }
+        }
+    }
+    for (host_pubkey, (best_gid, best_exp)) in best_by_host {
+        if renewed_hosts.contains(&host_pubkey) {
+            continue;
+        }
+        if best_exp.saturating_sub(now_unix) > UNTRACKED_RENEW_THRESHOLD_SECS {
+            continue;
+        }
+        let ttl_days = AUTO_SERVER_CERT_GRANT_TTL_DAYS as u64;
+        let ttl_secs = (ttl_days as i64).saturating_mul(86_400);
+        let new_grant_id = GrantId::generate()?;
+        let new_expires_at = now_unix
+            .checked_add(ttl_secs)
+            .ok_or_else(|| anyhow::anyhow!("host certificate grant expiry timestamp overflow"))?;
+        let ns1_grant_sig = sign_acme_root_grant(
+            &sk_owner,
+            &rec.group_id,
+            state.owner_epoch(),
+            &new_grant_id,
+            &host_pubkey,
+            new_expires_at,
+        );
+        let entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: rec.group_id,
+            seq: state.head_seq() + 1,
+            prev_hash: state.head_hash(),
+            owner_epoch: state.owner_epoch(),
+            recovery_epoch: state.recovery_epoch(),
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: LogOp::IssueCertGrant(IssueCertGrantOp {
+                grant_id: new_grant_id,
+                host_pubkey,
+                expires_at_unix: new_expires_at,
+                ns1_grant_sig,
+            }),
+        }
+        .sign(&sk_owner)?;
+
+        let mut next_state = state.clone();
+        next_state.apply_entry(entry.clone(), None)?;
+        store.persist_pending_op_if_pen_active(&entry)?;
+        if let Some(ref client) = client_opt {
+            client
+                .append_entry(&sk_owner, &rec.group_id, &entry, None, &[])
+                .await?;
+            store.clear_pending_op(&rec.group_id, entry.body.seq)?;
+            any_registry_synced = true;
+        }
+        state = next_state;
+
+        store.mutate_pen_with_locked_post_commit(
+            &rec.group_id,
+            Some(&state),
+            |updated_rec| {
+                updated_rec.record_verified_authority_head(&state);
+                updated_rec.owner_epoch = state.owner_epoch();
+                Ok(())
+            },
+            |_, _| Ok(()),
+        )?;
+
+        renewed_hosts.insert(host_pubkey);
+        renewed.push(RenewedCertGrantItem {
+            old_grant_id: Some(best_gid),
+            new_grant_id,
+            host_pubkey,
+            ttl_days,
+            expires_at_unix: new_expires_at,
+            entry_seq: entry.body.seq,
+            from_auto_renew: false,
+        });
+    }
+
+    // Recompute earliest remaining lifetime across all active hosts after renewals.
+    let mut final_best: BTreeMap<Ed25519PublicKey, i64> = BTreeMap::new();
+    for (_, grant) in state.effective_active_grants() {
+        final_best
+            .entry(grant.host_pubkey)
+            .and_modify(|exp| {
+                if grant.expires_at_unix > *exp {
+                    *exp = grant.expires_at_unix;
+                }
+            })
+            .or_insert(grant.expires_at_unix);
+    }
+    let earliest_remaining_secs = final_best
+        .values()
+        .map(|exp| exp.saturating_sub(now_unix))
+        .min();
+
+    Ok(RenewCertGrantsOutcome {
+        group_id: rec.group_id,
+        pen_slug: rec.pen_slug,
+        renewed,
+        pruned,
+        skipped_not_due,
+        registry_synced: any_registry_synced || (client_opt.is_some() && renewed_hosts.is_empty()),
+        earliest_remaining_secs,
     })
 }

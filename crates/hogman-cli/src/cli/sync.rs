@@ -8,12 +8,13 @@ use url::Url;
 use hogman_dag::{Ed25519PublicKey, GroupId, format_device_name_for_render};
 
 use crate::ops::{SyncPenOutcome, sync_pen_once};
-use crate::state::{ClientStore, LocalFileKeychain, PendingNotice};
+use crate::state::{ClientStore, OwnerKeyVaultStore, PendingNotice, SessionDeviceKeychains};
 
-use super::CliContext;
 use super::knock::{ApprovePromptIo, StdApproveIo};
+use super::owner_unlock::{PasswordSource, reconcile_and_unlock_pen_record};
 use super::style;
 use super::terminal::sanitize_cli_display;
+use super::{CliContext, format_revoked_published_waker_warning_with_dir};
 
 pub(super) async fn run_sync(
     ctx: &CliContext,
@@ -45,6 +46,7 @@ pub async fn execute_sync_with_io<IO: ApprovePromptIo>(
         json,
         verbose: false,
         allow_insecure_http,
+        password_file: None,
         config: crate::config::load_config(state_dir, allow_insecure_http)?,
     };
     run_sync_with_io(&ctx, group_id, pen, registry, save_registry, io).await
@@ -59,7 +61,8 @@ async fn run_sync_with_io<IO: ApprovePromptIo>(
     io: &mut IO,
 ) -> anyhow::Result<()> {
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+    let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
+    let pw_source = PasswordSource::from_cli(ctx.password_file.as_deref(), ctx.json);
 
     if group_id.is_some() || pen.is_some() {
         let selector = resolve_sync_selector(&store, group_id.as_deref(), pen.as_deref())?;
@@ -72,6 +75,8 @@ async fn run_sync_with_io<IO: ApprovePromptIo>(
             ctx.allow_insecure_http,
         )
         .await?;
+        maybe_promote_matching_sealed_pending_vault(&mut store, &keychain, out.group_id, &pw_source)?;
+        emit_revoked_published_waker_warnings(&out, io)?;
         let notices_rendered = emit_single_sync_output(ctx.json, ctx.verbose, &out, io)?;
         if notices_rendered {
             clear_printed_pending_notices(&mut store, &out)?;
@@ -105,6 +110,18 @@ async fn run_sync_with_io<IO: ApprovePromptIo>(
         .await
         {
             Ok(out) => {
+                if let Err(err) = maybe_promote_matching_sealed_pending_vault(
+                    &mut store,
+                    &keychain,
+                    out.group_id,
+                    &pw_source,
+                ) {
+                    let safe_slug = sanitize_cli_display(&slug);
+                    eprintln!(
+                        "Warning: pending owner vault promotion deferred for pen '{safe_slug}': {err}"
+                    );
+                }
+                emit_revoked_published_waker_warnings(&out, io)?;
                 if !ctx.json {
                     let (rendered, notices_rendered) =
                         format_sync_outcome(&out, ctx.verbose, io.use_stdout_color());
@@ -154,6 +171,45 @@ async fn run_sync_with_io<IO: ApprovePromptIo>(
             failures.len(),
             failures.join("; ")
         );
+    }
+    Ok(())
+}
+
+/// Promotes a staged `pending-owner-vault-<gid>.key` interactively after `hogman sync` ONLY
+/// when its authenticated cleartext `public_meta` matches the pen's verified Layer-0 active
+/// `pk_owner` or `owner_ek_hash`. Never prompts on ordinary locked pens without a matching
+/// staged recovery bundle.
+fn maybe_promote_matching_sealed_pending_vault(
+    store: &mut ClientStore,
+    keychain: &SessionDeviceKeychains,
+    group_id: GroupId,
+    pw_source: &PasswordSource<'_>,
+) -> anyhow::Result<()> {
+    let Some(hdr) = keychain.inspect_sealed_pending_owner_vault(group_id)? else {
+        return Ok(());
+    };
+    let Some(state) = store.load_pen_authority_log_readonly(&group_id)? else {
+        return Ok(());
+    };
+    let pk_matches = hdr.public_meta.pk_owner == Some(state.pk_owner());
+    let ek_matches = state.owner_ek_hash().is_some()
+        && hdr.public_meta.owner_ek_hash == state.owner_ek_hash().copied();
+    if pk_matches || ek_matches {
+        reconcile_and_unlock_pen_record(store, keychain, group_id, false, pw_source)?;
+    }
+    Ok(())
+}
+
+fn emit_revoked_published_waker_warnings<IO: ApprovePromptIo>(
+    out: &SyncPenOutcome,
+    io: &mut IO,
+) -> anyhow::Result<()> {
+    if out.revoked || out.frozen || out.pending_delete || out.registry_access_denied {
+        return Ok(());
+    }
+    for rw in &out.revoked_published_wakers {
+        let warning = format_revoked_published_waker_warning_with_dir(rw, out.directory.as_ref());
+        io.write_prompt(&format!("{warning}\n"))?;
     }
     Ok(())
 }

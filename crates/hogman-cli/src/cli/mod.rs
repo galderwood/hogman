@@ -7,8 +7,10 @@ pub(crate) mod cli_handoff;
 mod device;
 mod events;
 mod grant;
+pub(crate) mod key;
 mod kick;
 pub mod knock;
+mod owner_unlock;
 mod pen;
 #[cfg(test)]
 pub(crate) use self::pen::{RecoverCliOptions, format_recovery_audit_summary, run_recover_with_io};
@@ -24,6 +26,7 @@ pub(crate) mod style;
 mod sync;
 mod terminal;
 mod update;
+pub(crate) mod wake;
 
 #[cfg(test)]
 mod tests;
@@ -49,9 +52,9 @@ pub use admission::{
 };
 pub use args::{
     BrowserSetupArgs, BrowserTarget, Cli, CliGameProto, Commands, DeviceCommand, GameCommand,
-    HostdCommand, HostdInitConfigArgs, InboxArgs, InboxCommand, InitArgs, KnockArgs, MemberCommand,
-    MsgArgs, NativeHostArgs, PenCommand, RecoverArgs, ServerCommand, ServiceCommand, ShareArgs,
-    ShareCommand,
+    HostdCommand, HostdInitConfigArgs, InboxArgs, InboxCommand, InitArgs, KeyCommand, KnockArgs,
+    MemberCommand, MsgArgs, NativeHostArgs, PenCommand, RecoverArgs, ServerCommand, ServiceCommand,
+    ShareArgs, ShareCommand, WakeCommand,
 };
 pub use events::format_daemon_event_plain;
 pub use kick::execute_kick_with_io;
@@ -68,8 +71,8 @@ pub(crate) use runtime::spawn_native_snapshot_watcher;
 pub use server::execute_server_with_io;
 pub use service::{AutoSetupReport, run_post_enrollment_setup};
 pub use status::{
-    DeviceStatusView, MemberStatusView, PenStatusView, PendingNoticeStatusView, StatusReport,
-    build_status_report, render_status_plain,
+    DeviceStatusView, MemberStatusView, PenStatusView, PendingNoticeStatusView, ShareStatusView,
+    StatusReport, build_status_report, render_status_plain,
 };
 pub use stream::{ResolvedStreamPeer, StreamEndpointArg, parse_stream_endpoint_arg, resolve_stream_peer_arg};
 pub use style::{WRAP_WIDTH, stderr_color};
@@ -95,13 +98,70 @@ pub const DEFAULT_REGISTRY_URL: &str = "https://registry.hogman.network";
 #[cfg(feature = "dev-client")]
 pub const DEFAULT_REGISTRY_URL: &str = crate::dev_guard::DEV_DEFAULT_REGISTRY_URL;
 
+/// Formats the canonical Design v2.1 §4.2 operator warning for a revoked previously authorized
+/// wake publisher (`stderr` only; every string sanitized through [`sanitize_cli_display`]).
+pub(crate) fn format_revoked_published_waker_warning(
+    waker: &crate::state::RevokedPublishedWaker,
+    handle_device: Option<(&str, &str)>,
+) -> String {
+    let short_hex: String = waker.waker_device_pubkey_hex.chars().take(12).collect();
+    let safe_short = sanitize_cli_display(&short_hex);
+    let safe_host = sanitize_cli_display(&waker.url_host);
+    let label = match handle_device {
+        Some((handle, device_name)) => format!(
+            "@{}/{} ({safe_short})",
+            sanitize_cli_display(handle),
+            sanitize_cli_display(device_name),
+        ),
+        None => safe_short,
+    };
+    format!(
+        "WARNING: Previously authorized waker {label} was revoked. Because it already decrypted your wake hook, rotate the trigger URL / bearer token at {safe_host} and re-run 'hogman wake publish' for remaining wakers."
+    )
+}
+
+/// Resolves an optional `@handle/device` from `dir` and delegates to
+/// [`format_revoked_published_waker_warning`].
+pub(crate) fn format_revoked_published_waker_warning_with_dir(
+    waker: &crate::state::RevokedPublishedWaker,
+    dir: Option<&hogman_dag::DirectorySnapshot>,
+) -> String {
+    let handle_device = dir.and_then(|d| {
+        let pk = hogman_dag::Ed25519PublicKey::from_hex(&waker.waker_device_pubkey_hex).ok()?;
+        let profile = d.members.get(&pk)?;
+        Some((profile.handle.as_str(), profile.device_name.as_str()))
+    });
+    format_revoked_published_waker_warning(waker, handle_device)
+}
+
 pub(crate) struct CliContext {
     pub(crate) state_dir: PathBuf,
     pub(crate) using_default_state_dir: bool,
     pub(crate) json: bool,
     pub(crate) verbose: bool,
     pub(crate) allow_insecure_http: bool,
+    pub(crate) password_file: Option<PathBuf>,
     pub(crate) config: HogmanConfig,
+}
+
+impl CliContext {
+    pub(crate) fn resolve_effective_pen_or_pick(
+        &self,
+        store: &crate::state::ClientStore,
+        explicit_pen: Option<&str>,
+        allow_multi_default: bool,
+    ) -> anyhow::Result<ResolvedPenArg> {
+        let mut io = knock::StdApproveIo;
+        terminal::resolve_effective_pen_or_pick_with_io(
+            store,
+            &self.config,
+            explicit_pen,
+            allow_multi_default,
+            self.json,
+            self.password_file.as_deref(),
+            &mut io,
+        )
+    }
 }
 
 fn note_implicit_pen(ctx: &CliContext, resolved: &ResolvedPenArg) {
@@ -113,7 +173,8 @@ fn note_implicit_pen(ctx: &CliContext, resolved: &ResolvedPenArg) {
 
 /// Formats a top-level CLI error for stderr, redacting invite tokens on every line, coloring
 /// `Error:` red on stderr TTYs, optionally wrapping prose while preserving embedded newlines,
-/// and displaying nested `anyhow` causes as indented `  Caused by:` lines.
+/// displaying nested `anyhow` causes as indented `  Caused by:` lines, and appending a single
+/// actionable `Hint:` line for registry HTTP or connectivity errors when one is not already present.
 pub fn format_cli_error(err: &anyhow::Error, use_color: bool, wrap_width: Option<usize>) -> String {
     let label = style::error("Error:", use_color);
     let primary_raw = crate::registry_client::redact_invite_tokens(&err.to_string());
@@ -141,7 +202,64 @@ pub fn format_cli_error(err: &anyhow::Error, use_color: bool, wrap_width: Option
             ));
         }
     }
+
+    if !out.contains("Hint:")
+        && let Some(hint) = registry_error_hint(err)
+    {
+        let hint_label = style::dim("Hint:", use_color);
+        let hint_first = format!("{hint_label} ");
+        let hint_cont = "      ";
+        out.push('\n');
+        out.push_str(&format_error_block(hint, &hint_first, hint_cont, wrap_width));
+    }
+
     out
+}
+
+fn registry_error_hint(err: &anyhow::Error) -> Option<&'static str> {
+    for cause in err.chain() {
+        let Some(reg_err) = cause.downcast_ref::<crate::registry_client::RegistryClientError>()
+        else {
+            continue;
+        };
+        match reg_err {
+            crate::registry_client::RegistryClientError::Transport(detail) => {
+                let lower = detail.to_ascii_lowercase();
+                if lower.contains("tls") || lower.contains("certificate") {
+                    return Some(
+                        "Check your system clock and proxy or firewall TLS settings, then run `hogman doctor` to diagnose connectivity.",
+                    );
+                }
+                return Some(
+                    "Check your internet connection, DNS, or proxy settings, then run `hogman doctor` to diagnose connectivity.",
+                );
+            }
+            crate::registry_client::RegistryClientError::HttpStatus {
+                status: 401 | 403, ..
+            } => {
+                return Some(
+                    "Check that your system clock is accurate and run `hogman sync` (this device may have been revoked or lack permission for this action).",
+                );
+            }
+            crate::registry_client::RegistryClientError::HttpStatus { status: 404, .. } => {
+                return Some(
+                    "Run `hogman pen list` to verify the pen name, or run `hogman sync` if the pen or resource changed recently.",
+                );
+            }
+            crate::registry_client::RegistryClientError::HttpStatus { status: 429, .. } => {
+                return Some("Too many requests; wait a moment and try again.");
+            }
+            crate::registry_client::RegistryClientError::HttpStatus {
+                status: 500..=599, ..
+            } => {
+                return Some(
+                    "The Hogman registry is temporarily unavailable; try again in a moment or run `hogman doctor`.",
+                );
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn format_error_block(
@@ -263,6 +381,7 @@ pub async fn run_cli(cli: Cli) -> anyhow::Result<()> {
         json: cli.json,
         verbose: cli.verbose,
         allow_insecure_http: cli.allow_insecure_http,
+        password_file: cli.password_file,
         config,
     };
 
@@ -301,6 +420,7 @@ fn dispatch_cli_command(
                     claim_code_stdin: a.claim_code_stdin,
                     email: a.email,
                     signup_url: a.signup_url,
+                    lock: a.lock,
                 },
                 ctx.verbose,
             )
@@ -324,13 +444,14 @@ fn dispatch_cli_command(
                 .await
                 .map(|_| ())
             } else {
-                knock::run_pobox_open(
+                knock::run_pobox_open_with_password_file(
                     &ctx.state_dir,
                     ctx.allow_insecure_http,
                     ctx.json,
                     pen.as_deref(),
                     ttl.as_deref(),
                     max_drops,
+                    ctx.password_file.as_deref(),
                     &mut io,
                 )
                 .await
@@ -341,7 +462,7 @@ fn dispatch_cli_command(
             let a = *args;
             let mut io = knock::StdApproveIo;
             let auto_service_enabled = service::is_auto_service_enabled(&ctx, a.no_service);
-            let (_submitted, outcome) = knock::run_pobox_knock(
+            let (submitted, outcome) = knock::run_pobox_knock(
                 &ctx.state_dir,
                 ctx.allow_insecure_http,
                 ctx.json,
@@ -359,12 +480,37 @@ fn dispatch_cli_command(
             )
             .await?;
             if outcome != crate::ops::pobox_door::KnockWaitOutcome::DoorClosedOrExpired {
-                service::maybe_auto_setup_after_enrollment(
+                service::maybe_auto_setup_after_enrollment_with_verbosity(
                     &ctx,
                     false,
                     a.no_service,
                     a.no_browser_setup,
                     true,
+                    ctx.verbose,
+                );
+            }
+            if !ctx.json && outcome == crate::ops::pobox_door::KnockWaitOutcome::Approved {
+                let active_pen_count =
+                    crate::state::ClientStore::open_readonly(ctx.state_dir.clone())
+                        .map(|store| {
+                            store
+                                .list_pens()
+                                .into_iter()
+                                .filter(|r| {
+                                    matches!(r.status, crate::state::PenLifecycleStatus::Active)
+                                        && (r.head_seq > 0 || r.group_id == submitted.group_id)
+                                })
+                                .count()
+                        })
+                        .unwrap_or(1)
+                        .max(1);
+                print!(
+                    "{}",
+                    knock::format_knock_approved_next_steps(
+                        &submitted.pen_slug,
+                        active_pen_count,
+                        style::stdout_color(ctx.json),
+                    )
                 );
             }
             Ok(())
@@ -376,13 +522,14 @@ fn dispatch_cli_command(
             door_id_pos,
         } => Box::pin(async move {
             let mut io = knock::StdApproveIo;
-            knock::run_pobox_close(
+            knock::run_pobox_close_with_password_file(
                 &ctx.state_dir,
                 ctx.allow_insecure_http,
                 ctx.json,
                 pen.as_deref(),
                 all,
                 door_id_flag.as_deref().or(door_id_pos.as_deref()),
+                ctx.password_file.as_deref(),
                 &mut io,
             )
             .await
@@ -403,13 +550,14 @@ fn dispatch_cli_command(
             no_auto_renew,
         } => Box::pin(async move {
             let mut io = knock::StdApproveIo;
-            knock::run_pobox_approve(
+            knock::run_pobox_approve_with_password_file(
                 &ctx.state_dir,
                 ctx.allow_insecure_http,
                 ctx.json,
                 pen.as_deref(),
                 door_id.as_deref(),
                 no_auto_renew,
+                ctx.password_file.as_deref(),
                 &mut io,
             )
             .await
@@ -471,12 +619,15 @@ fn dispatch_cli_command(
                 }) => pobox::run_inbox_delete(&ctx, pen, sender, msg_id).await,
             }
         }),
+        Commands::Wake { action } => Box::pin(async move { wake::run_wake(&ctx, action).await }),
         Commands::Sync {
             group_id,
             pen,
             registry,
             save_registry,
         } => Box::pin(async move { sync::run_sync(&ctx, group_id, pen, registry, save_registry).await }),
+        Commands::Grant { action } => Box::pin(async move { grant::run_grant(&ctx, action).await }),
+        Commands::Key { action } => Box::pin(async move { key::run_key(&ctx, action).await }),
         Commands::IssueGrant {
             pen,
             server,
@@ -495,6 +646,7 @@ fn dispatch_cli_command(
         } => Box::pin(async move { kick::run_kick(&ctx, pen, target, device, all, yes).await }),
         Commands::Member { action } => Box::pin(async move { pen::run_member(&ctx, action).await }),
         Commands::Pen { action } => Box::pin(async move { pen::run_pen(&ctx, action).await }),
+        Commands::Pens => Box::pin(async move { pen::run_pen_list(&ctx) }),
         Commands::Leave { pen, yes, offline } => {
             Box::pin(async move { pen::run_leave(&ctx, pen, yes, offline).await })
         }
@@ -594,6 +746,8 @@ fn dispatch_cli_command(
                     yes: a.yes,
                     authority_log: a.authority_log,
                     offline: a.offline,
+                    lock: a.lock,
+                    no_lock: a.no_lock,
                 },
             )
             .await
@@ -657,11 +811,20 @@ fn dispatch_cli_command(
                     "hogman vt100 is interactive and does not support --json; use hogman status --json"
                 );
             }
-            let door = Box::new(crate::tui::PoboxDoorController::new(
+            let owner_unlock_cache = std::sync::Arc::new(crate::state::OwnerUnlockCache::new());
+            let door = Box::new(crate::tui::PoboxDoorController::with_unlock_cache(
                 ctx.state_dir.clone(),
                 ctx.allow_insecure_http,
+                std::sync::Arc::clone(&owner_unlock_cache),
             ));
-            crate::tui::app::run_terminal_with_door(&ctx, pen, refresh_secs, door).await
+            crate::tui::app::run_terminal_with_door_and_cache(
+                &ctx,
+                pen,
+                refresh_secs,
+                door,
+                owner_unlock_cache,
+            )
+            .await
         }),
     }
 }

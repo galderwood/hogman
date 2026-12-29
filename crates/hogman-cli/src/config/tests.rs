@@ -820,3 +820,50 @@ fn cc10_mutate_config_atomic_preserves_other_fields_and_skips_absent_noop() {
     let reloaded = load_config(&state_dir, false).unwrap();
     assert_eq!(reloaded, updated);
 }
+
+#[test]
+fn config_default_handle_validates_roundtrips_and_excludes_endpoint_overrides() {
+    let work = TempDirGuard::new("default-handle");
+    let state_dir = work.path().join("state");
+
+    let cfg = HogmanConfig {
+        default_handle: Some("  Alice_42 ".to_owned()),
+        device_name: Some("studio-box".to_owned()),
+        ..Default::default()
+    };
+    cfg.validate(false).expect("valid default_handle");
+    assert_eq!(
+        cfg.normalized_default_handle().unwrap().as_deref(),
+        Some("alice_42")
+    );
+    assert!(
+        cfg.non_default_endpoint_overrides().is_empty(),
+        "default_handle and device_name must NOT be treated as endpoint overrides"
+    );
+    let debug_str = format!("{cfg:?}");
+    assert!(
+        debug_str.contains("default_handle"),
+        "Debug impl must include default_handle: {debug_str}"
+    );
+
+    save_config(&state_dir, &cfg, false).expect("save config with default_handle");
+    let reloaded = load_config(&state_dir, false).expect("reload config");
+    assert_eq!(reloaded.default_handle.as_deref(), Some("  Alice_42 "));
+    assert_eq!(
+        reloaded.normalized_default_handle().unwrap().as_deref(),
+        Some("alice_42")
+    );
+    assert_eq!(reloaded.device_name.as_deref(), Some("studio-box"));
+
+    let bad_cfg = HogmanConfig {
+        default_handle: Some("bad handle!".to_owned()),
+        ..Default::default()
+    };
+    let err = bad_cfg
+        .validate(false)
+        .expect_err("invalid default_handle must fail validation");
+    assert!(
+        err.to_string().contains("config.default_handle"),
+        "unexpected error: {err}"
+    );
+}

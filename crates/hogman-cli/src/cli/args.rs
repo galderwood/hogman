@@ -73,7 +73,7 @@ use super::DEFAULT_PEN_APEX;
 #[command(
     name = crate::dev_guard::CLI_BINARY_NAME,
     version = crate::CLI_VERSION_DISPLAY,
-    about = "Hogman V2 private HTTPS and direct-only game sharing client"
+    about = "Hogman private HTTPS and direct-only game sharing client"
 )]
 pub struct Cli {
     /// Local state directory storing pen metadata, pending ops, and local 0600 keys.
@@ -91,6 +91,10 @@ pub struct Cli {
     /// Explicitly allow plaintext `http://` control-plane URLs (registry/relay/ns1) for local tests.
     #[arg(long, global = true, hide = true)]
     pub allow_insecure_http: bool,
+
+    /// Read the local owner vault password from a `0600`/`0400` file (`-` for stdin; never passed on argv).
+    #[arg(long, global = true, hide = true, value_name = "PATH")]
+    pub password_file: Option<PathBuf>,
 
     #[command(subcommand)]
     pub command: Commands,
@@ -222,6 +226,15 @@ pub enum Commands {
     /// Inspect synced direct messages, shouts, sealed-secret metadata, and agent-result metadata.
     Inbox(InboxArgs),
 
+    #[command(
+        about = "Manage content-blind PO Box HTTPS wake hooks for sleeping bots.",
+        long_about = "Manage content-blind PO Box HTTPS wake hooks for sleeping bots.\n\nWaking a bot sends direct HTTPS POST requests from THIS machine to the bot's webhook host. The external webhook provider will see this machine's public egress IP address and wake timestamps (never message content)."
+    )]
+    Wake {
+        #[command(subcommand)]
+        action: WakeCommand,
+    },
+
     /// Catch up the Layer-0 authority log from `hogman-registry` and unwrap hybrid PQ `GMK`.
     Sync {
         /// Hex-encoded `GroupID` (64 hex chars).
@@ -239,6 +252,18 @@ pub enum Commands {
         /// Permanently save the `--registry` override into this pen's stored `registry_url`.
         #[arg(long, requires = "registry", hide = true)]
         save_registry: bool,
+    },
+
+    /// Manage Layer-0 ACME host `CertGrant`s (Owner operation).
+    Grant {
+        #[command(subcommand)]
+        action: GrantCommand,
+    },
+
+    /// Manage local owner-key password vault custody (`status`, `lock`, `passwd`, `unlock-to-file`).
+    Key {
+        #[command(subcommand)]
+        action: KeyCommand,
     },
 
     /// Issue a Layer-0 ACME `CertGrant` with zero-CBOR `ns1` attestation.
@@ -293,11 +318,15 @@ pub enum Commands {
         action: MemberCommand,
     },
 
-    /// Manage pen-level settings (default pen, relays, deletion, and delete cancellation).
+    /// Manage pens and pen-level settings (list, default pen, relays, deletion, and delete cancellation).
     Pen {
         #[command(subcommand)]
         action: PenCommand,
     },
+
+    /// List locally configured pens (alias for `hogman pen list`, read-only).
+    #[command(hide = true)]
+    Pens,
 
     /// Leave a pen and securely wipe local keys, shares, and state on this device.
     Leave {
@@ -734,6 +763,10 @@ pub struct InitArgs {
     /// Signup admission service base URL (strictly `https://` in release builds).
     #[arg(long, hide = true)]
     pub signup_url: Option<Url>,
+
+    /// Seal the new pen's local owner key with a local owner password from creation (zero plaintext written to disk).
+    #[arg(long, hide = true)]
+    pub lock: bool,
 }
 
 /// Arguments for `hogman knock`.
@@ -859,6 +892,14 @@ pub struct RecoverArgs {
     /// Build and persist `RotateOwner` locally without POSTing to `hogman-registry`.
     #[arg(long, hide = true)]
     pub offline: bool,
+
+    /// Seal the rotated owner key with a new local owner password (zero plaintext written to disk).
+    #[arg(long, hide = true, conflicts_with = "no_lock")]
+    pub lock: bool,
+
+    /// Store the rotated owner key as an unencrypted local `0600` file even if this pen was previously password-sealed.
+    #[arg(long, hide = true, conflicts_with = "lock")]
+    pub no_lock: bool,
 }
 
 /// Arguments for `hogman native-host`.
@@ -1062,6 +1103,66 @@ pub enum ServerCommand {
     },
 }
 
+/// Subcommands for `hogman grant`.
+#[derive(Debug, Subcommand)]
+pub enum GrantCommand {
+    /// Renew expiring host ACME `CertGrant`s (Owner operation; renews tracked auto-renew grants
+    /// within 14 days of expiry and untracked active hosts expiring within 30 days).
+    Renew {
+        /// Pen slug or 64-hex `GroupId` (omit to renew due grants across all locally owned active pens).
+        #[arg(long)]
+        pen: Option<String>,
+
+        /// Append renewed grants locally without POSTing to `hogman-registry`.
+        #[arg(long, hide = true)]
+        offline: bool,
+    },
+}
+
+/// Subcommands for `hogman key`.
+#[derive(Debug, Subcommand)]
+pub enum KeyCommand {
+    /// Show local owner-key custody status (`plaintext-file`, `password-sealed`, or `absent`).
+    Status {
+        /// Pen slug or 64-hex `GroupId` (omit to inspect all local pens).
+        #[arg(long)]
+        pen: Option<String>,
+    },
+
+    /// Seal local plaintext owner key(s) into a password-protected `HGO1` vault and wipe legacy files.
+    Lock {
+        /// Pen slug or 64-hex `GroupId` (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long, conflicts_with = "all")]
+        pen: Option<String>,
+
+        /// Seal all local pens with unencrypted owner keys (and clean any leftover plaintext files).
+        #[arg(long, conflicts_with = "pen")]
+        all: bool,
+    },
+
+    /// Change the local owner password on password-sealed pen vault(s).
+    Passwd {
+        /// Pen slug or 64-hex `GroupId` (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long, conflicts_with = "all")]
+        pen: Option<String>,
+
+        /// Change the owner password across all password-sealed pens (verifies old password on all before writing).
+        #[arg(long, conflicts_with = "pen")]
+        all: bool,
+    },
+
+    /// Permanently decrypt a password-sealed owner vault back to an unencrypted `0600` file on disk.
+    UnlockToFile {
+        /// Pen slug or 64-hex `GroupId` (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
+        pen: Option<String>,
+
+        /// Required explicit acknowledgement that any same-UID local process can read an unencrypted `0600` owner key file.
+        #[arg(long)]
+        i_understand_same_uid_risk: bool,
+    },
+}
+
 #[derive(Debug, Subcommand)]
 pub enum MemberCommand {
     /// Owner-only: rename a member handle across all of their active devices in the encrypted directory.
@@ -1147,6 +1248,10 @@ pub struct ShareArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum PenCommand {
+    /// List locally configured pens, active status, default marker, and member/share counts (read-only).
+    #[command(visible_alias = "ls")]
+    List,
+
     /// Set, inspect, or clear the default pen in `~/.hogman/config.json`.
     Use {
         /// Active pen slug to set as the default pen.
@@ -1564,5 +1669,126 @@ pub enum ServiceCommand {
         /// Uninstall both `hogman-daemon` and any legacy `hogman-hostd` service cleanly.
         #[arg(long, conflicts_with = "hostd")]
         all: bool,
+    },
+}
+
+/// Subcommands for `hogman wake` (content-blind PO Box HTTPS wake hooks).
+#[derive(Debug, Subcommand)]
+pub enum WakeCommand {
+    /// Publish a bot-signed wake hook to explicit authorized waker device(s) over PO Box direct mail.
+    Publish {
+        /// Pen slug or 64-hex `GroupID` (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
+        pen: Option<String>,
+
+        /// Authorized waker device(s): `@handle/device` or 64-hex `peer_id` (repeatable, required; bare `@handle` forbidden).
+        #[arg(long = "to", required = true, value_name = "PEER")]
+        to: Vec<String>,
+
+        /// Path to a `0600`/`0400` JSON wake config file (`-` for stdin; omit to prompt interactively without echo).
+        #[arg(long, value_name = "PATH")]
+        config_file: Option<PathBuf>,
+    },
+
+    /// Send a signed wake `Clear` to listed `--to` wakers (or all `published_wakers`) and prune local records.
+    Revoke {
+        /// Pen slug or 64-hex `GroupID` (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
+        pen: Option<String>,
+
+        /// Specific waker device(s) to revoke: `@handle/device` or 64-hex `peer_id` (omit to revoke all published wakers).
+        #[arg(long = "to", value_name = "PEER")]
+        to: Vec<String>,
+    },
+
+    /// Bind a local manual wake hook (`source=local_manual`) on this waker for a target bot device.
+    Set {
+        /// Target bot device: `@handle/device` or 64-hex `peer_id`.
+        peer: String,
+
+        /// Pen slug or 64-hex `GroupID` (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
+        pen: Option<String>,
+
+        /// Path to a `0600`/`0400` JSON wake config file (`-` for stdin; omit to prompt interactively without echo).
+        #[arg(long, value_name = "PATH")]
+        config_file: Option<PathBuf>,
+
+        /// Confirm host pinning and egress-IP disclosure non-interactively (required with `--config-file -` or non-TTY).
+        #[arg(long)]
+        yes: bool,
+    },
+
+    /// List local wake bindings for a pen without revealing webhook URLs, paths, headers, or bodies.
+    List {
+        /// Pen slug or 64-hex `GroupID` (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
+        pen: Option<String>,
+    },
+
+    /// Explicitly trust a bot's wake binding, pinning its ASCII webhook host and clearing any circuit breaker.
+    Trust {
+        /// Target bot device: `@handle/device` or 64-hex `peer_id`.
+        peer: String,
+
+        /// Pen slug or 64-hex `GroupID` (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
+        pen: Option<String>,
+
+        /// Expected lowercase ASCII/punycode webhook host to pin (required when passing `--yes`).
+        #[arg(long, value_name = "HOST")]
+        host: Option<String>,
+
+        /// Confirm trusting this wake host non-interactively (strictly requires `--host <HOST>`).
+        #[arg(long)]
+        yes: bool,
+
+        /// Optional local minimum cooldown override in seconds (`30..=86400`; cannot relax bot floor).
+        #[arg(
+            long,
+            hide = true,
+            value_parser = clap::value_parser!(u32).range(30..=86_400)
+        )]
+        min_interval: Option<u32>,
+
+        /// Optional local daily wake cap override (`1..=500`; cannot exceed bot ceiling).
+        #[arg(
+            long,
+            hide = true,
+            value_parser = clap::value_parser!(u32).range(1..=500)
+        )]
+        max_per_day: Option<u32>,
+    },
+
+    /// Send one rate-limited test wake POST to a trusted, half-open, or circuit-broken bot binding.
+    Test {
+        /// Target bot device: `@handle/device` or 64-hex `peer_id`.
+        peer: String,
+
+        /// Pen slug or 64-hex `GroupID` (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
+        pen: Option<String>,
+    },
+
+    /// Zero-wipe and remove local wake binding(s) while preserving anti-replay sequence floors.
+    Remove {
+        /// Target bot device: `@handle/device` or 64-hex `peer_id`.
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        peer: Option<String>,
+
+        /// Pen slug or 64-hex `GroupID` (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
+        pen: Option<String>,
+
+        /// Remove all local wake bindings in this pen (preserves `published_wakers` and anti-replay floors).
+        #[arg(long, conflicts_with = "peer")]
+        all: bool,
+    },
+
+    /// Show secret-free wake binding counts, daily totals, path changes, and revoked-waker rotation warnings.
+    Status {
+        /// Pen slug or 64-hex `GroupID` (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
+        pen: Option<String>,
     },
 }

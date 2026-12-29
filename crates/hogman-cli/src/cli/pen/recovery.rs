@@ -14,14 +14,18 @@ use crate::cli::admission::{read_regular_file_bounded, read_stdin_bounded};
 use crate::cli::knock::{ApprovePromptIo, StdApproveIo};
 use crate::cli::style;
 use crate::cli::terminal::{
-    MAX_SECRET_LINE_BYTES, read_bounded_secret_line, read_secret_line_no_echo_with_fallback,
-    sanitize_cli_display,
+    MAX_SECRET_LINE_BYTES, emit_secret_received_ok, read_bounded_secret_line,
+    read_structured_secret_line_masked, sanitize_cli_display,
 };
 use crate::ops::{
     RecoverRotateOwnerOutcome, RecoverRotateOwnerPlan, RecoveryDeviceSummary,
-    RecoveryRevocationPolicy, execute_recover_rotate_owner, plan_recover_rotate_owner,
+    RecoveryRevocationPolicy, execute_recover_rotate_owner_with_vault_password,
+    plan_recover_rotate_owner,
 };
-use crate::state::{ClientStore, LocalFileKeychain};
+use crate::state::{
+    ClientStore, OwnerCustodyKind, OwnerKeyVaultStore, open_device_keychains,
+    validate_new_owner_password,
+};
 
 const MAX_RECOVERY_PHRASE_FILE_BYTES: u64 = 1024;
 
@@ -87,7 +91,8 @@ where
 /// Formats the 24-word offline recovery phrase callout shown once during `hogman init`.
 ///
 /// When `use_color` is `true` (interactive TTY with `NO_COLOR` unset/empty), renders a
-/// high-contrast ANSI box with bold bright-yellow border/header and bold bright-white wrapped words.
+/// light- and dark-theme-safe ANSI box using standard theme-aware yellow border (`\x1b[33m`) and
+/// bold default foreground (`\x1b[1;39m`) for both the header and all 24 recovery words (`#6029`).
 /// When `use_color` is `false` (piped output or `NO_COLOR` set), emits clean plain text with
 /// zero ANSI escape sequences.
 pub(crate) fn format_recovery_phrase_callout(phrase: &str, use_color: bool) -> Zeroizing<String> {
@@ -104,9 +109,7 @@ pub(crate) fn format_recovery_phrase_callout(phrase: &str, use_color: bool) -> Z
 
     const HEADER: &str =
         "IMPORTANT — WRITE DOWN YOUR 24-WORD OFFLINE RECOVERY PHRASE (SHOWN ONCE):";
-    const ANSI_GOLD: &str = "\x1b[1;93m";
-    const ANSI_WHITE: &str = "\x1b[1;97m";
-    const ANSI_RESET: &str = "\x1b[0m";
+    use crate::cli::style::{ANSI_BOLD, ANSI_GOLD, ANSI_RESET};
 
     let mut wrapped_lines: Vec<Zeroizing<String>> = Vec::new();
     for chunk in words.chunks(6) {
@@ -128,7 +131,7 @@ pub(crate) fn format_recovery_phrase_callout(phrase: &str, use_color: bool) -> Z
     out.push_str(&format!("{ANSI_GOLD}╔{horiz}╗{ANSI_RESET}\n"));
     let header_pad = " ".repeat(inner_width.saturating_sub(HEADER.chars().count()));
     out.push_str(&format!(
-        "{ANSI_GOLD}║ {HEADER}{header_pad} ║{ANSI_RESET}\n"
+        "{ANSI_GOLD}║ {ANSI_BOLD}{HEADER}{header_pad}{ANSI_GOLD} ║{ANSI_RESET}\n"
     ));
     out.push_str(&format!(
         "{ANSI_GOLD}║ {} ║{ANSI_RESET}\n",
@@ -138,7 +141,7 @@ pub(crate) fn format_recovery_phrase_callout(phrase: &str, use_color: bool) -> Z
         let pad = " ".repeat(inner_width.saturating_sub(line.chars().count()));
         out.push_str(ANSI_GOLD);
         out.push_str("║ ");
-        out.push_str(ANSI_WHITE);
+        out.push_str(ANSI_BOLD);
         out.push_str(line);
         out.push_str(&pad);
         out.push_str(ANSI_GOLD);
@@ -180,6 +183,8 @@ pub struct RecoverCliOptions {
     pub yes: bool,
     pub authority_log: Option<PathBuf>,
     pub offline: bool,
+    pub lock: bool,
+    pub no_lock: bool,
 }
 
 fn append_local_device_revoked_warning(
@@ -497,8 +502,16 @@ pub(crate) async fn run_recover_with_io<IO: ApprovePromptIo>(
             "non-interactive recovery requires --yes (or pass --dry-run to preview without signing)"
         );
     }
+    if opts.lock && opts.no_lock {
+        bail!("--lock and --no-lock cannot be combined");
+    }
+    if ctx.password_file.as_deref() == Some(Path::new("-")) {
+        bail!(
+            "cannot use --password-file - with 'hogman recover' because stdin is used for the 24-word recovery phrase; pass a 0600 file path instead"
+        );
+    }
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let Some(_rec) = store.find_by_slug(&opts.pen) else {
+    let Some(existing_rec) = store.find_by_slug(&opts.pen).cloned() else {
         bail!("pen '{}' not found", opts.pen);
     };
     let policy = parse_recovery_policy(&opts)?;
@@ -566,8 +579,40 @@ pub(crate) async fn run_recover_with_io<IO: ApprovePromptIo>(
         }
     }
 
-    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
-    let out = execute_recover_rotate_owner(&mut store, &keychain, phrase, plan).await?;
+    let keychain = open_device_keychains(&ctx.state_dir)?;
+    let was_sealed = existing_rec.owner_vault_sealed
+        || keychain
+            .owner()
+            .inspect_owner_state(existing_rec.group_id)
+            .is_ok_and(|info| info.custody == OwnerCustodyKind::PasswordSealed);
+    let should_seal = !opts.no_lock && (opts.lock || ctx.password_file.is_some() || was_sealed);
+    let new_vault_password: Option<Zeroizing<String>> = if should_seal {
+        if let Some(path) = ctx.password_file.as_deref() {
+            let pw = crate::cli::terminal::read_password_from_file_or_stdin(path)?;
+            validate_new_owner_password(&pw)?;
+            Some(pw)
+        } else if interactive {
+            Some(crate::cli::terminal::read_new_owner_password_interactive(
+                "New local owner password for recovered pen (min 12 chars)",
+            )?)
+        } else {
+            bail!(
+                "pen '{}' uses a password-sealed owner vault; pass --password-file <path> to set a new owner password for the recovered key, or pass --no-lock to store it unencrypted",
+                sanitize_cli_display(&existing_rec.pen_slug)
+            );
+        }
+    } else {
+        None
+    };
+
+    let out = execute_recover_rotate_owner_with_vault_password(
+        &mut store,
+        &keychain,
+        phrase,
+        plan,
+        new_vault_password.as_deref().map(String::as_str),
+    )
+    .await?;
 
     if ctx.json {
         let json_out = serde_json::to_string_pretty(&serde_json::json!({
@@ -592,6 +637,7 @@ pub(crate) async fn run_recover_with_io<IO: ApprovePromptIo>(
             "local_device_already_revoked": out.local_device_already_revoked,
             "local_device_survives": out.local_device_survives,
             "registry_synced": out.registry_synced,
+            "owner_key_custody": out.owner_key_custody,
         }))?;
         io.write_output(&format!("{json_out}\n"))?;
     } else {
@@ -630,14 +676,22 @@ pub(crate) fn read_recovery_phrase_from_reader<R: BufRead>(
     parse_recovery_phrase_zeroizing(&mut line)
 }
 
+/// Interactively prompts for a 24-word recovery phrase with masked (`*`) feedback, parses and
+/// zeroizes the raw buffer on both `Ok` and `Err`, and emits a secret-free confirmation line on
+/// success.
+pub(super) async fn read_recovery_phrase_interactive_masked(
+    fallback_hint: &str,
+) -> anyhow::Result<RecoveryPhrase> {
+    let mut line =
+        read_structured_secret_line_masked("Enter 24-word recovery phrase: ", fallback_hint).await?;
+    let phrase = parse_recovery_phrase_zeroizing(&mut line)?;
+    emit_secret_received_ok("24 words received");
+    Ok(phrase)
+}
+
 async fn read_recovery_phrase_from_stdin() -> anyhow::Result<RecoveryPhrase> {
     if std::io::stdin().is_terminal() {
-        let mut line = read_secret_line_no_echo_with_fallback(
-            "Enter 24-word BIP-39 recovery phrase: ",
-            "pipe the recovery phrase via stdin instead",
-        )
-        .await?;
-        parse_recovery_phrase_zeroizing(&mut line)
+        read_recovery_phrase_interactive_masked("pipe the recovery phrase via stdin instead").await
     } else {
         read_recovery_phrase_from_reader(std::io::stdin().lock())
     }

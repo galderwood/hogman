@@ -20,15 +20,20 @@
 //!     `splice_quic_and_stream` (`STOP_SENDING`-safe).
 
 #![forbid(unsafe_code)]
+#![cfg_attr(not(unix), allow(dead_code))]
 
 use std::collections::HashMap;
+#[cfg(unix)]
 use std::fmt;
+#[cfg(unix)]
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
-use iroh::endpoint::{RecvStream, SendStream, VarInt};
+#[cfg(unix)]
+use iroh::endpoint::VarInt;
+use iroh::endpoint::{RecvStream, SendStream};
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};

@@ -929,6 +929,20 @@ pub fn wipe_pen_local_state(
             }
         }
 
+        let mut first_keychain_err: Option<anyhow::Error> = None;
+
+        // Explicitly zero-wipe wakes.json BEFORE `wipe_dir_regular_files_and_remove`'s
+        // 4096-entry directory traversal budget so a crowded `pens/<gid>/` directory can
+        // never starve webhook credential erasure.
+        if let Err(err) = crate::state::wipe_pen_wakes_file_locked(root_dir, &gid) {
+            warn!(
+                group_id = %gid_hex,
+                %err,
+                "failed wiping pen wakes.json during local pen wipe"
+            );
+            first_keychain_err = Some(err.into());
+        }
+
         // Securely wipe <state_dir>/pens/<gid_hex>/ and remove the directory.
         let pen_dir = root_dir.join("pens").join(&gid_hex);
         let mut budget = MAX_WIPE_ENTRIES;
@@ -967,18 +981,19 @@ pub fn wipe_pen_local_state(
         // Delete all pending invites for gid (without re-acquiring `.state.lock`).
         wipe_pending_invites_for_pen(root_dir, &gid, &gid_hex);
 
-        // Delete ALL 6 per-pen keychain slots (attempt every slot even if one fails).
-        let per_pen_slots = [
-            KeychainSlot::owner_key(gid),
-            KeychainSlot::pending_owner_key(gid),
-            KeychainSlot::owner_kem_key(gid),
-            KeychainSlot::pending_owner_kem_key(gid),
-            KeychainSlot::device_hybrid_kem(gid),
-            KeychainSlot::pen_gmk(gid),
+        // Delete ALL active, pending, and sealed owner key artifacts plus hot per-pen slots
+        // (attempt every artifact even if one fails).
+        if let Err(err) = keychain.delete_all_owner_keys_for_pen(gid)
+            && first_keychain_err.is_none()
+        {
+            first_keychain_err = Some(err.into());
+        }
+        let per_pen_hot_slots = [
+            crate::state::HotKeySlot::DeviceHybridKem(gid),
+            crate::state::HotKeySlot::PenGmk(gid),
         ];
-        let mut first_keychain_err: Option<anyhow::Error> = None;
-        for slot in &per_pen_slots {
-            if let Err(err) = keychain.delete_secret(slot)
+        for slot in &per_pen_hot_slots {
+            if let Err(err) = keychain.delete_hot_secret(slot)
                 && first_keychain_err.is_none()
             {
                 first_keychain_err = Some(err.into());

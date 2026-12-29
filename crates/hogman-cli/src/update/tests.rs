@@ -18,10 +18,12 @@ use tokio::net::TcpListener;
 use url::Url;
 
 use super::download::{
-    DEFAULT_LOW_SPEED_WINDOW, DEFAULT_MIN_DOWNLOAD_SPEED_BPS, DownloadRetryPolicy,
-    UpdateProgressEvent, apply_update, apply_update_with_policy, apply_update_with_progress,
-    check_for_update, check_for_update_with_progress, cleanup_stale_windows_backups,
-    platform_asset_name, refresh_windows_native_host_copy_if_present, validate_redirect_target,
+    DEFAULT_LOW_SPEED_WINDOW, DEFAULT_MIN_DOWNLOAD_SPEED_BPS, DownloadRetryPolicy, UpdateOutcome,
+    UpdateProgressCallback, UpdateProgressEvent, apply_update, apply_update_with_policy,
+    apply_update_with_policy_for_asset, apply_update_with_progress, check_for_update,
+    check_for_update_with_policy_for_asset, check_for_update_with_progress,
+    cleanup_stale_windows_backups, platform_asset_name, platform_asset_name_for,
+    refresh_windows_native_host_copy_if_present, validate_redirect_target,
     validate_releases_base_url, verify_open_staged_file_sha256,
 };
 use super::verifier::{
@@ -150,11 +152,261 @@ fn build_manifest(version: &str, serial: u64, files: &[(&str, &[u8])]) -> Vec<u8
     out.into_bytes()
 }
 
+fn test_asset_name() -> &'static str {
+    platform_asset_name()
+        .unwrap_or_else(|_| platform_asset_name_for("windows", "x86_64").unwrap())
+}
+
+async fn test_check_for_update(
+    state_dir: &Path,
+    releases_base_url: Option<&Url>,
+    requested_version: Option<&str>,
+    current_version: &str,
+    keyring: &ReleaseKeyring,
+    promotion_keyring: &PromotionKeyring,
+) -> anyhow::Result<UpdateOutcome> {
+    if platform_asset_name().is_ok() {
+        check_for_update(
+            state_dir,
+            releases_base_url,
+            requested_version,
+            current_version,
+            keyring,
+            promotion_keyring,
+        )
+        .await
+    } else {
+        check_for_update_with_policy_for_asset(
+            state_dir,
+            releases_base_url,
+            requested_version,
+            current_version,
+            None,
+            keyring,
+            promotion_keyring,
+            DownloadRetryPolicy::default(),
+            None,
+            test_asset_name(),
+        )
+        .await
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn test_check_for_update_with_progress(
+    state_dir: &Path,
+    releases_base_url: Option<&Url>,
+    requested_version: Option<&str>,
+    current_version: &str,
+    proxy: Option<&Url>,
+    keyring: &ReleaseKeyring,
+    promotion_keyring: &PromotionKeyring,
+    progress: Option<UpdateProgressCallback<'_>>,
+) -> anyhow::Result<UpdateOutcome> {
+    if platform_asset_name().is_ok() {
+        check_for_update_with_progress(
+            state_dir,
+            releases_base_url,
+            requested_version,
+            current_version,
+            proxy,
+            keyring,
+            promotion_keyring,
+            progress,
+        )
+        .await
+    } else {
+        check_for_update_with_policy_for_asset(
+            state_dir,
+            releases_base_url,
+            requested_version,
+            current_version,
+            proxy,
+            keyring,
+            promotion_keyring,
+            DownloadRetryPolicy::default(),
+            progress,
+            test_asset_name(),
+        )
+        .await
+    }
+}
+
+async fn test_apply_update(
+    state_dir: &Path,
+    target_binary_path: &Path,
+    releases_base_url: Option<&Url>,
+    requested_version: Option<&str>,
+    current_version: &str,
+    keyring: &ReleaseKeyring,
+    promotion_keyring: &PromotionKeyring,
+) -> anyhow::Result<UpdateOutcome> {
+    if platform_asset_name().is_ok() {
+        apply_update(
+            state_dir,
+            target_binary_path,
+            releases_base_url,
+            requested_version,
+            current_version,
+            keyring,
+            promotion_keyring,
+        )
+        .await
+    } else {
+        apply_update_with_policy_for_asset(
+            state_dir,
+            target_binary_path,
+            releases_base_url,
+            requested_version,
+            current_version,
+            None,
+            keyring,
+            promotion_keyring,
+            DownloadRetryPolicy::default(),
+            None,
+            test_asset_name(),
+        )
+        .await
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn test_apply_update_with_progress(
+    state_dir: &Path,
+    target_binary_path: &Path,
+    releases_base_url: Option<&Url>,
+    requested_version: Option<&str>,
+    current_version: &str,
+    proxy: Option<&Url>,
+    keyring: &ReleaseKeyring,
+    promotion_keyring: &PromotionKeyring,
+    progress: Option<UpdateProgressCallback<'_>>,
+) -> anyhow::Result<UpdateOutcome> {
+    if platform_asset_name().is_ok() {
+        apply_update_with_progress(
+            state_dir,
+            target_binary_path,
+            releases_base_url,
+            requested_version,
+            current_version,
+            proxy,
+            keyring,
+            promotion_keyring,
+            progress,
+        )
+        .await
+    } else {
+        apply_update_with_policy_for_asset(
+            state_dir,
+            target_binary_path,
+            releases_base_url,
+            requested_version,
+            current_version,
+            proxy,
+            keyring,
+            promotion_keyring,
+            DownloadRetryPolicy::default(),
+            progress,
+            test_asset_name(),
+        )
+        .await
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn test_apply_update_with_policy(
+    state_dir: &Path,
+    target_binary_path: &Path,
+    releases_base_url: Option<&Url>,
+    requested_version: Option<&str>,
+    current_version: &str,
+    proxy: Option<&Url>,
+    keyring: &ReleaseKeyring,
+    promotion_keyring: &PromotionKeyring,
+    policy: DownloadRetryPolicy,
+    progress: Option<UpdateProgressCallback<'_>>,
+) -> anyhow::Result<UpdateOutcome> {
+    if platform_asset_name().is_ok() {
+        apply_update_with_policy(
+            state_dir,
+            target_binary_path,
+            releases_base_url,
+            requested_version,
+            current_version,
+            proxy,
+            keyring,
+            promotion_keyring,
+            policy,
+            progress,
+        )
+        .await
+    } else {
+        apply_update_with_policy_for_asset(
+            state_dir,
+            target_binary_path,
+            releases_base_url,
+            requested_version,
+            current_version,
+            proxy,
+            keyring,
+            promotion_keyring,
+            policy,
+            progress,
+            test_asset_name(),
+        )
+        .await
+    }
+}
+
+#[test]
+fn platform_asset_name_supports_release_targets_and_rejects_unsupported() {
+    assert_eq!(
+        platform_asset_name_for("macos", "aarch64").unwrap(),
+        "hogman-darwin-arm64"
+    );
+    assert_eq!(
+        platform_asset_name_for("macos", "x86_64").unwrap(),
+        "hogman-darwin-amd64"
+    );
+    assert_eq!(
+        platform_asset_name_for("linux", "x86_64").unwrap(),
+        "hogman-linux-amd64"
+    );
+    assert_eq!(
+        platform_asset_name_for("linux", "aarch64").unwrap(),
+        "hogman-linux-arm64"
+    );
+    assert_eq!(
+        platform_asset_name_for("windows", "x86_64").unwrap(),
+        "hogman-windows-amd64.exe"
+    );
+
+    let err = platform_asset_name_for("windows", "aarch64")
+        .expect_err("windows/aarch64 must fail closed until native release asset ships");
+    assert!(
+        err.to_string()
+            .contains("unsupported platform for hogman update: windows/aarch64"),
+        "unexpected error: {err}"
+    );
+
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    {
+        let prod_err = platform_asset_name()
+            .expect_err("production platform_asset_name() must stay fail-closed on windows/aarch64");
+        assert!(
+            prod_err
+                .to_string()
+                .contains("unsupported platform for hogman update: windows/aarch64"),
+            "unexpected error: {prod_err}"
+        );
+    }
+}
+
 #[test]
 fn valid_dual_signed_v2_manifest_passes_and_verifies_binary_sha256() {
     let signer = EphemeralSigner::generate();
     let bin_bytes = b"#!/bin/sh\necho hogman 2.0.1\n";
-    let asset = platform_asset_name().unwrap();
+    let asset = test_asset_name();
     let manifest = build_manifest("2.0.1", 1_780_000_001, &[(asset, bin_bytes)]);
     let ed_sig = signer.sign_ed25519_v2(&manifest);
     let pq_env = signer.sign_mldsa87_env(&manifest, RELEASE_SIG_CONTEXT);
@@ -439,11 +691,14 @@ fn pinned_production_keys_parse_cleanly_and_match_release_workflow_verbatim() {
     }
 
     // Verify exact byte-for-byte parity with .github/workflows/release.yml and promote.yml!
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap();
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    if !manifest_dir.is_dir() {
+        eprintln!(
+            "skipping release/promote workflow PEM parity: relocated test binary without checkout"
+        );
+        return;
+    }
+    let repo_root = manifest_dir.parent().unwrap().parent().unwrap();
 
     let rel_wf = std::fs::read_to_string(repo_root.join(".github/workflows/release.yml"))
         .expect("failed reading .github/workflows/release.yml");
@@ -615,7 +870,7 @@ async fn spawn_mock_release_server(state: MockReleaseServerState) -> Url {
 #[tokio::test]
 async fn end_to_end_check_apply_rollback_and_redirect_ssrf_protection() {
     let signer = EphemeralSigner::generate();
-    let asset = platform_asset_name().unwrap();
+    let asset = test_asset_name();
     let dir = temp_dir("e2e-apply");
     let state_dir = dir.join("state");
     let bin_dir = dir.join("bin");
@@ -706,7 +961,7 @@ async fn end_to_end_check_apply_rollback_and_redirect_ssrf_protection() {
     let base_url = spawn_mock_release_server(MockReleaseServerState { files, redirects }).await;
 
     // 1. `--check-only` verifies dual sig + serial without modifying binary or serial file.
-    let chk = check_for_update(
+    let chk = test_check_for_update(
         &state_dir,
         Some(&base_url),
         None,
@@ -727,7 +982,7 @@ async fn end_to_end_check_apply_rollback_and_redirect_ssrf_protection() {
     );
 
     // 2. Full `apply_update` verifies dual sig + binary SHA-256, replaces binary atomically, bumps serial!
-    let applied = apply_update(
+    let applied = test_apply_update(
         &state_dir,
         &target_bin,
         Some(&base_url),
@@ -745,7 +1000,7 @@ async fn end_to_end_check_apply_rollback_and_redirect_ssrf_protection() {
     assert_eq!(read_update_serial(&state_dir).unwrap(), 500);
 
     // 3. Rollback to serial=400 MUST fail closed and leave binary & serial untouched!
-    let rb_err = apply_update(
+    let rb_err = test_apply_update(
         &state_dir,
         &target_bin,
         Some(&base_url),
@@ -762,7 +1017,7 @@ async fn end_to_end_check_apply_rollback_and_redirect_ssrf_protection() {
 
     // 4. Re-applying serial=500 with mismatched version MUST fail closed!
     assert!(
-        apply_update(
+        test_apply_update(
             &state_dir,
             &target_bin,
             Some(&base_url),
@@ -776,7 +1031,7 @@ async fn end_to_end_check_apply_rollback_and_redirect_ssrf_protection() {
     );
 
     // 5. Binary SHA-256 mismatch (v2.0.2) MUST fail closed without modifying binary or serial!
-    let sha_err = apply_update(
+    let sha_err = test_apply_update(
         &state_dir,
         &target_bin,
         Some(&base_url),
@@ -792,7 +1047,7 @@ async fn end_to_end_check_apply_rollback_and_redirect_ssrf_protection() {
     assert_eq!(read_update_serial(&state_dir).unwrap(), 500);
 
     // 6. Redirect to untrusted third-party host (v2.0.3) MUST be blocked by host allowlist!
-    let ssrf_err = apply_update(
+    let ssrf_err = test_apply_update(
         &state_dir,
         &target_bin,
         Some(&base_url),
@@ -852,7 +1107,7 @@ async fn cold_start_semver_anti_downgrade_same_version_up_to_date_and_locked_ser
 
     // 2. Cold-start (no update_serial file!) SemVer downgrade & same-version tests.
     let signer = EphemeralSigner::generate();
-    let asset = platform_asset_name().unwrap();
+    let asset = test_asset_name();
 
     let dir = temp_dir("cold-start-semver");
     let state_dir = dir.join("state");
@@ -911,7 +1166,7 @@ async fn cold_start_semver_anti_downgrade_same_version_up_to_date_and_locked_ser
 
     // 2a. Cold-start (update_serial absent => 0): v2.1.0 MUST refuse signed v2.0.0!
     assert_eq!(read_update_serial(&state_dir).unwrap(), 0);
-    let chk_dg = check_for_update(
+    let chk_dg = test_check_for_update(
         &state_dir,
         Some(&base_url),
         Some("v2.0.0"),
@@ -925,7 +1180,7 @@ async fn cold_start_semver_anti_downgrade_same_version_up_to_date_and_locked_ser
         chk_dg.to_string().contains("downgrade") || chk_dg.to_string().contains("rollback"),
         "unexpected error: {chk_dg}"
     );
-    let app_dg = apply_update(
+    let app_dg = test_apply_update(
         &state_dir,
         &target_bin,
         Some(&base_url),
@@ -945,7 +1200,7 @@ async fn cold_start_semver_anti_downgrade_same_version_up_to_date_and_locked_ser
 
     // 2b. Cold-start (update_serial absent => 0): v2.0.0 with signed v2.0.0 reports up_to_date
     //     without overwriting binary, AND `apply_update` pins the serial watermark (400)!
-    let chk_eq = check_for_update(
+    let chk_eq = test_check_for_update(
         &state_dir,
         Some(&base_url),
         Some("v2.0.0"),
@@ -965,7 +1220,7 @@ async fn cold_start_semver_anti_downgrade_same_version_up_to_date_and_locked_ser
 
     // Malformed installed version MUST return an error (never silently skip downgrade check!).
     assert!(
-        check_for_update(
+        test_check_for_update(
             &state_dir,
             Some(&base_url),
             Some("v2.0.0"),
@@ -978,7 +1233,7 @@ async fn cold_start_semver_anti_downgrade_same_version_up_to_date_and_locked_ser
         "malformed current_version must fail closed"
     );
 
-    let app_eq = apply_update(
+    let app_eq = test_apply_update(
         &state_dir,
         &target_bin,
         Some(&base_url),
@@ -999,7 +1254,7 @@ async fn cold_start_semver_anti_downgrade_same_version_up_to_date_and_locked_ser
     );
 
     // 2c. Legitimate upgrade v2.1.0 -> v2.2.0 succeeds under single exclusive state lock!
-    let up = apply_update(
+    let up = test_apply_update(
         &state_dir,
         &target_bin,
         Some(&base_url),
@@ -1106,7 +1361,7 @@ async fn cold_start_semver_anti_downgrade_same_version_up_to_date_and_locked_ser
 
     // Start slower lower-serial update (serial=700); wait until it passes pre-check and starts binary download.
     let slow_task = tokio::spawn(async move {
-        apply_update(
+        test_apply_update(
             &state_dir_slow,
             &target_bin_slow,
             Some(&race_url_slow),
@@ -1120,7 +1375,7 @@ async fn cold_start_semver_anti_downgrade_same_version_up_to_date_and_locked_ser
     started_v230_dl.notified().await;
 
     // Meanwhile, higher-serial update (serial=800) completes and writes binary + serial 800.
-    let fast_res = apply_update(
+    let fast_res = test_apply_update(
         &state_dir,
         &target_bin,
         Some(&race_url),
@@ -1158,7 +1413,7 @@ async fn cold_start_semver_anti_downgrade_same_version_up_to_date_and_locked_ser
 #[tokio::test]
 async fn c1_signed_promotion_statement_verification_and_domain_separation() {
     let signer = EphemeralSigner::generate();
-    let asset = platform_asset_name().unwrap();
+    let asset = test_asset_name();
     let bin = b"#!/bin/sh\necho promoted-v2.0.5\n".to_vec();
     let manifest = build_manifest("2.0.5", 900, &[(asset, &bin)]);
 
@@ -1338,7 +1593,7 @@ async fn c1_signed_promotion_statement_verification_and_domain_separation() {
     })
     .await;
 
-    let chk_err = check_for_update(
+    let chk_err = test_check_for_update(
         &state_dir,
         Some(&base_url),
         None,
@@ -1353,7 +1608,7 @@ async fn c1_signed_promotion_statement_verification_and_domain_separation() {
         "{chk_err}"
     );
 
-    let app_err = apply_update(
+    let app_err = test_apply_update(
         &state_dir,
         &target_bin,
         Some(&base_url),
@@ -1420,7 +1675,6 @@ async fn redirect_policy_lookalike_downgrade_hop_cap_oversized_body_and_windows_
 
     // 2. Live mock server tests: lookalike redirect, >5 hop redirect chain, oversized manifest body!
     let signer = EphemeralSigner::generate();
-    let asset = platform_asset_name().unwrap();
     let dir = temp_dir("redirect-and-body");
     let state_dir = dir.join("state");
 
@@ -1540,7 +1794,6 @@ async fn redirect_policy_lookalike_downgrade_hop_cap_oversized_body_and_windows_
             .expect("refresh native-host copy succeeds");
     assert!(refreshed);
     assert_eq!(std::fs::read(&nh_copy).unwrap(), updated_bytes);
-    let _ = asset;
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1595,7 +1848,7 @@ fn open_staged_fd_rehash_rewinds_and_rejects_unix_inode_swap() {
 #[tokio::test]
 async fn apply_update_replaces_single_hogman_binary_without_requiring_legacy_hostd_asset() {
     let signer = EphemeralSigner::generate();
-    let cli_asset = platform_asset_name().unwrap();
+    let cli_asset = test_asset_name();
 
     let old_cli = b"#!/bin/sh\necho hogman-0.2.0\n".to_vec();
     let new_cli_v21 = b"#!/bin/sh\necho hogman-0.2.1\n".to_vec();
@@ -1657,7 +1910,7 @@ async fn apply_update_replaces_single_hogman_binary_without_requiring_legacy_hos
         std::fs::set_permissions(&legacy_sibling, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
-    let chk = check_for_update(
+    let chk = test_check_for_update(
         &state_dir,
         Some(&base_url),
         None,
@@ -1671,7 +1924,7 @@ async fn apply_update_replaces_single_hogman_binary_without_requiring_legacy_hos
     assert!(!chk.up_to_date);
     assert!(!chk.updated);
 
-    let res = apply_update(
+    let res = test_apply_update(
         &state_dir,
         &cli_path,
         Some(&base_url),
@@ -1692,7 +1945,7 @@ async fn apply_update_replaces_single_hogman_binary_without_requiring_legacy_hos
     assert_eq!(read_update_serial(&state_dir).unwrap(), 510);
 
     // Tampered v0.2.2 MUST fail closed without replacing hogman or advancing serial.
-    let sha_err = apply_update(
+    let sha_err = test_apply_update(
         &state_dir,
         &cli_path,
         Some(&base_url),
@@ -1720,7 +1973,7 @@ async fn apply_update_replaces_single_hogman_binary_without_requiring_legacy_hos
     );
 
     // Re-running at v0.2.1 reports up_to_date=true without touching serial.
-    let up_to_date = apply_update(
+    let up_to_date = test_apply_update(
         &state_dir,
         &cli_path,
         Some(&base_url),
@@ -1741,7 +1994,7 @@ async fn apply_update_replaces_single_hogman_binary_without_requiring_legacy_hos
 #[tokio::test]
 async fn update_progress_callbacks_emit_ordered_events_for_check_and_upgrade() {
     let signer = EphemeralSigner::generate();
-    let asset = platform_asset_name().unwrap();
+    let asset = test_asset_name();
 
     let dir = temp_dir("progress-events");
     let state_dir = dir.join("state");
@@ -1812,7 +2065,7 @@ async fn update_progress_callbacks_emit_ordered_events_for_check_and_upgrade() {
     // 1. `--check-only` emits CheckingForUpdates -> VerifyingSignatures and nothing else.
     let mut check_events = Vec::new();
     let mut check_cb = |ev: UpdateProgressEvent<'_>| record_event(&mut check_events, ev);
-    let check_out = check_for_update_with_progress(
+    let check_out = test_check_for_update_with_progress(
         &state_dir,
         Some(&base_url),
         None,
@@ -1830,7 +2083,7 @@ async fn update_progress_callbacks_emit_ordered_events_for_check_and_upgrade() {
     // 2. Single-binary upgrade emits check -> verify -> hogman dl/done -> install.
     let mut apply_events = Vec::new();
     let mut apply_cb = |ev: UpdateProgressEvent<'_>| record_event(&mut apply_events, ev);
-    let apply_out = apply_update_with_progress(
+    let apply_out = test_apply_update_with_progress(
         &state_dir,
         &cli_path,
         Some(&base_url),
@@ -2065,7 +2318,7 @@ async fn transient_http_503_and_midstream_drop_retry_and_verify_end_to_end() {
     use std::time::Duration;
 
     let signer = EphemeralSigner::generate();
-    let asset = platform_asset_name().unwrap();
+    let asset = test_asset_name();
 
     // Release 1 (v0.3.0): manifest returns 503 once, binary returns 503 twice then succeeds on 3rd.
     let bin_v30 = b"#!/bin/sh\necho hogman-v0.3.0-retried-503\n".to_vec();
@@ -2152,7 +2405,7 @@ async fn transient_http_503_and_midstream_drop_retry_and_verify_end_to_end() {
             retry_events.push(format!("{label}:{attempt}/{max_attempts}"));
         }
     };
-    let out_v30 = apply_update_with_policy(
+    let out_v30 = test_apply_update_with_policy(
         &state_dir,
         &target_bin,
         Some(&base_url),
@@ -2181,7 +2434,7 @@ async fn transient_http_503_and_midstream_drop_retry_and_verify_end_to_end() {
     );
 
     // 2. Mid-stream connection drop retries cleanly from byte 0 into fresh temp files and verifies.
-    let out_v31 = apply_update_with_policy(
+    let out_v31 = test_apply_update_with_policy(
         &state_dir,
         &target_bin,
         Some(&base_url),
@@ -2219,7 +2472,7 @@ async fn non_retryable_404_ssrf_redirect_tampered_sha_and_exhausted_retries() {
     use std::time::Duration;
 
     let signer = EphemeralSigner::generate();
-    let asset = platform_asset_name().unwrap();
+    let asset = test_asset_name();
 
     let mut files = BTreeMap::new();
     let mut faults = BTreeMap::new();
@@ -2290,7 +2543,7 @@ async fn non_retryable_404_ssrf_redirect_tampered_sha_and_exhausted_retries() {
     let policy = fast_test_retry_policy(Duration::from_secs(5));
 
     // 1. 404 -> 1 request only.
-    let err_404 = apply_update_with_policy(
+    let err_404 = test_apply_update_with_policy(
         &state_dir,
         &target_bin,
         Some(&base_url),
@@ -2312,7 +2565,7 @@ async fn non_retryable_404_ssrf_redirect_tampered_sha_and_exhausted_retries() {
     );
 
     // 2. SSRF redirect -> 1 request only.
-    let err_ssrf = apply_update_with_policy(
+    let err_ssrf = test_apply_update_with_policy(
         &state_dir,
         &target_bin,
         Some(&base_url),
@@ -2339,7 +2592,7 @@ async fn non_retryable_404_ssrf_redirect_tampered_sha_and_exhausted_retries() {
     );
 
     // 3. Persistent 503 -> exactly 3 attempts then clear failure.
-    let err_503 = apply_update_with_policy(
+    let err_503 = test_apply_update_with_policy(
         &state_dir,
         &target_bin,
         Some(&base_url),
@@ -2364,7 +2617,7 @@ async fn non_retryable_404_ssrf_redirect_tampered_sha_and_exhausted_retries() {
     );
 
     // 4. Tampered SHA-256 -> 1 request only.
-    let err_tamper = apply_update_with_policy(
+    let err_tamper = test_apply_update_with_policy(
         &state_dir,
         &target_bin,
         Some(&base_url),
@@ -2398,7 +2651,7 @@ async fn trickling_download_aborts_when_overall_asset_budget_expires() {
     use std::time::{Duration, Instant};
 
     let signer = EphemeralSigner::generate();
-    let asset = platform_asset_name().unwrap();
+    let asset = test_asset_name();
 
     // Server sends 1 byte every 30ms for 2000 bytes (60s total), never triggering the 30s idle
     // read timeout. The overall per-asset budget (200ms) must abort it promptly.
@@ -2445,7 +2698,7 @@ async fn trickling_download_aborts_when_overall_asset_budget_expires() {
     }
 
     let started = Instant::now();
-    let err = apply_update_with_policy(
+    let err = test_apply_update_with_policy(
         &state_dir,
         &target_bin,
         Some(&base_url),
@@ -2492,7 +2745,7 @@ async fn stalled_low_speed_download_aborts_and_retries_on_fresh_connection() {
     use std::time::{Duration, Instant};
 
     let signer = EphemeralSigner::generate();
-    let asset = platform_asset_name().unwrap();
+    let asset = test_asset_name();
 
     // Realistic payload (> 16 KiB) so attempt 1 trickles far longer than the 250ms stall window,
     // while attempt 2 transfers immediately and verifies SHA-256 cleanly.
@@ -2563,7 +2816,7 @@ async fn stalled_low_speed_download_aborts_and_retries_on_fresh_connection() {
     };
 
     let started = Instant::now();
-    let out = apply_update_with_policy(
+    let out = test_apply_update_with_policy(
         &state_dir,
         &target_bin,
         Some(&base_url),

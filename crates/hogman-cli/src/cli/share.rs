@@ -5,10 +5,10 @@
 
 use std::io::Write as _;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-use anyhow::bail;
+use anyhow::{Context, bail};
 
 use hogman_dag::HostShareKind;
 use hogman_dag::names::ShareLabel;
@@ -24,7 +24,10 @@ use crate::ops::{
     validate_identity_headers_for_web_url,
 };
 use crate::pac::{PacPenEntry, generate_static_pac};
-use crate::state::{ClientStore, LocalFileKeychain, canonical_share_scope_key};
+use crate::state::{
+    ClientStore, SessionDeviceKeychains, canonical_share_scope_key, open_device_keychains,
+    open_hot_keychain,
+};
 
 use super::args::{CliGameProto, ShareArgs};
 use super::terminal::sanitize_cli_display;
@@ -52,7 +55,7 @@ fn resolve_host_pen_target(
     store: &ClientStore,
     pen_arg: Option<&str>,
 ) -> anyhow::Result<PenTarget> {
-    let resolved = resolve_effective_pen_arg(store, &ctx.config, pen_arg, true)?;
+    let resolved = ctx.resolve_effective_pen_or_pick(store, pen_arg, true)?;
     note_implicit_pen(ctx, &resolved);
     parse_pen_target(&resolved.pen)
 }
@@ -63,7 +66,7 @@ fn resolve_list_pen_target(
     store: &ClientStore,
     pen_arg: Option<&str>,
 ) -> anyhow::Result<String> {
-    let resolved = resolve_effective_pen_arg(store, &ctx.config, pen_arg, true)?;
+    let resolved = ctx.resolve_effective_pen_or_pick(store, pen_arg, true)?;
     Ok(resolved.pen)
 }
 
@@ -87,6 +90,59 @@ pub(crate) fn infer_publish_target(
     )
 }
 
+/// Lexically resolves a CLI folder share target against `base_dir` without calling
+/// `std::fs::canonicalize` (preserving symlink checks in `validate_folder_target`) and without
+/// creating any directories. Rejects interior NUL bytes and any `..` parent directory components
+/// fail-closed before joining.
+fn resolve_cli_folder_target(raw: &str, base_dir: &Path) -> anyhow::Result<PathBuf> {
+    if raw.contains('\0') {
+        bail!(
+            "folder target '{}' must not contain NUL bytes",
+            sanitize_cli_display(raw)
+        );
+    }
+    if raw.split(['/', '\\']).any(|seg| seg == "..")
+        || Path::new(raw)
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+    {
+        bail!(
+            "folder target '{}' must not contain '..' parent directory components",
+            sanitize_cli_display(raw)
+        );
+    }
+
+    let raw_path = Path::new(raw);
+    let joined = if raw_path.is_absolute() {
+        raw_path.to_path_buf()
+    } else {
+        base_dir.join(raw_path)
+    };
+
+    let mut normalized = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                bail!(
+                    "folder target '{}' must not contain '..' parent directory components",
+                    sanitize_cli_display(raw)
+                );
+            }
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                normalized.push(comp.as_os_str());
+            }
+        }
+    }
+    if !normalized.is_absolute() {
+        bail!(
+            "folder target '{}' could not be resolved to an absolute path",
+            sanitize_cli_display(raw)
+        );
+    }
+    Ok(normalized)
+}
+
 /// Infers [`PublishShareTarget`] from positional `<target>` plus optional `--game`,
 /// `--default-port`, `--download-only`, `--trusted-site`, `--identity-headers`, and
 /// `--allow-lan-identity-headers`, enforcing fail-closed identity header target rules.
@@ -98,6 +154,53 @@ pub(crate) fn infer_publish_target_with_identity_headers(
     trusted_site: bool,
     identity_headers: bool,
     allow_lan_identity_headers: bool,
+) -> anyhow::Result<PublishShareTarget> {
+    infer_publish_target_inner(
+        raw_target,
+        game,
+        default_port,
+        download_only,
+        trusted_site,
+        identity_headers,
+        allow_lan_identity_headers,
+        None,
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn infer_publish_target_with_base_dir(
+    raw_target: &str,
+    game: Option<CliGameProto>,
+    default_port: Option<u16>,
+    download_only: bool,
+    trusted_site: bool,
+    identity_headers: bool,
+    allow_lan_identity_headers: bool,
+    base_dir: &Path,
+) -> anyhow::Result<PublishShareTarget> {
+    infer_publish_target_inner(
+        raw_target,
+        game,
+        default_port,
+        download_only,
+        trusted_site,
+        identity_headers,
+        allow_lan_identity_headers,
+        Some(base_dir),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn infer_publish_target_inner(
+    raw_target: &str,
+    game: Option<CliGameProto>,
+    default_port: Option<u16>,
+    download_only: bool,
+    trusted_site: bool,
+    identity_headers: bool,
+    allow_lan_identity_headers: bool,
+    base_dir_override: Option<&Path>,
 ) -> anyhow::Result<PublishShareTarget> {
     let trimmed = raw_target.trim();
     if trimmed.is_empty() {
@@ -188,27 +291,69 @@ pub(crate) fn infer_publish_target_with_identity_headers(
         });
     }
 
-    // Existing directory path (or explicit filesystem path -> validated strictly by
-    // `validate_folder_target` inside `publish_host_share`).
+    // Folder share detection (excluding other URL schemes such as `ftp://` or `ws://`):
+    // - Explicit filesystem paths (absolute, containing `/` or `\`, or `.`/`..`) resolve lexically
+    //   against `base_dir` without canonicalizing symlinks; on Unix missing targets report a clear
+    //   "does not exist" error without creating directories, while non-Unix flows directly to the
+    //   fail-fast unsupported-folder-share error in `run_share` (`FRIC-028`).
+    // - Bare tokens (e.g. `myfolder`) infer a folder share only if an entry exists at
+    //   `base_dir.join(trimmed)` via `symlink_metadata` (preserving symlink rejection downstream).
     // Folder shares default to `allow_directory_listing: true`, `download_only: false`,
     // and `trusted_site: false` (sandboxed static site).
-    let path = Path::new(trimmed);
-    if path.exists()
-        || path.is_absolute()
-        || trimmed.starts_with("./")
-        || trimmed.starts_with("../")
-    {
-        if identity_headers {
-            bail!(
-                "--identity-headers is only valid for web (HTTP/HTTPS) shares, not folder shares"
-            );
+    let is_url_like = trimmed.contains("://");
+    let has_path_sep = trimmed.contains('/') || trimmed.contains('\\');
+    let is_dot_ref = trimmed == "." || trimmed == "..";
+    if !is_url_like {
+        let resolve_base_dir = || -> anyhow::Result<PathBuf> {
+            match base_dir_override {
+                Some(dir) => Ok(dir.to_path_buf()),
+                None => std::env::current_dir().context(
+                    "failed determining current working directory to resolve relative folder target",
+                ),
+            }
+        };
+        if Path::new(trimmed).is_absolute() || has_path_sep || is_dot_ref {
+            if identity_headers {
+                bail!(
+                    "--identity-headers is only valid for web (HTTP/HTTPS) shares, not folder shares"
+                );
+            }
+            let base_dir = if Path::new(trimmed).is_absolute() {
+                PathBuf::new()
+            } else {
+                resolve_base_dir()?
+            };
+            let resolved = resolve_cli_folder_target(trimmed, &base_dir)?;
+            #[cfg(unix)]
+            if let Err(err) = std::fs::symlink_metadata(&resolved)
+                && err.kind() == std::io::ErrorKind::NotFound
+            {
+                bail!("folder '{}' does not exist", sanitize_cli_display(trimmed));
+            }
+            return Ok(PublishShareTarget::Folder {
+                root_dir: resolved,
+                allow_directory_listing: true,
+                download_only,
+                trusted_site,
+            });
         }
-        return Ok(PublishShareTarget::Folder {
-            root_dir: PathBuf::from(trimmed),
-            allow_directory_listing: true,
-            download_only,
-            trusted_site,
-        });
+
+        let base_dir = resolve_base_dir()?;
+        let candidate = base_dir.join(trimmed);
+        if std::fs::symlink_metadata(&candidate).is_ok() {
+            if identity_headers {
+                bail!(
+                    "--identity-headers is only valid for web (HTTP/HTTPS) shares, not folder shares"
+                );
+            }
+            let resolved = resolve_cli_folder_target(trimmed, &base_dir)?;
+            return Ok(PublishShareTarget::Folder {
+                root_dir: resolved,
+                allow_directory_listing: true,
+                download_only,
+                trusted_site,
+            });
+        }
     }
 
     bail!(
@@ -232,6 +377,34 @@ fn is_bare_host_port(s: &str) -> bool {
     false
 }
 
+/// Validates a CLI share `<name>` argument against `hogman-dag`'s canonical share slug rules
+/// and returns plain-English guidance (including argument-order hints when the user passes a
+/// path or `<pen>/<name>` as the first argument, `#6030`).
+pub(super) fn validate_cli_share_name(name: &str) -> anyhow::Result<()> {
+    if hogman_dag::names::validate_share_slug(name).is_ok() {
+        return Ok(());
+    }
+    let safe = sanitize_cli_display(name);
+    if hogman_dag::names::is_reserved_share_slug(name) {
+        bail!(
+            "invalid share name '{safe}': '{safe}' is reserved (reserved names: home, admin, console, _psl, _dmarc, and names starting with 'ns'). Pick another 3-20 character name such as 'docs' or 'photos'."
+        );
+    }
+    if name.contains('/') {
+        bail!(
+            "invalid share name '{safe}': <name> is the short URL label (https://<name>--<pen>.p.hogpen.network), 3-20 lowercase letters, digits, or single hyphens (no '/').\nhint: use --pen <pen> instead of <pen>/<name>\nTo share a local folder, put the path second: hogman share <name> /path/to/folder"
+        );
+    }
+    if name.contains('\\') || name.starts_with('.') || name.starts_with('~') {
+        bail!(
+            "invalid share name '{safe}': <name> is the short URL label (https://<name>--<pen>.p.hogpen.network), 3-20 lowercase letters, digits, or single hyphens (no '/').\nTo share a local folder, put the path second: hogman share <name> /path/to/folder\nTo target a specific pen, use: --pen <pen>"
+        );
+    }
+    bail!(
+        "invalid share name '{safe}': <name> is the short URL label (https://<name>--<pen>.p.hogpen.network), 3-20 lowercase letters, digits, or single hyphens, starting and ending with a letter or digit (no '--')."
+    );
+}
+
 pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Result<()> {
     if let Some(action) = args.action {
         return run_share_subcommand(ctx, action).await;
@@ -242,8 +415,14 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
             "usage: `hogman share <name> <target> [--pen <pen>]` or `hogman share <list|assign>`"
         );
     };
+    validate_cli_share_name(&name)?;
     let Some(raw_target) = args.target else {
-        bail!("missing <target> for `hogman share {name} <target>`");
+        bail!(
+            "missing <target> for `hogman share {} <target>` (e.g., `hogman share {} /path/to/folder` or `hogman share {} http://127.0.0.1:8080`)",
+            sanitize_cli_display(&name),
+            sanitize_cli_display(&name),
+            sanitize_cli_display(&name),
+        );
     };
 
     let target = infer_publish_target_with_identity_headers(
@@ -256,6 +435,13 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
         args.allow_lan_identity_headers,
     )?;
 
+    #[cfg(not(unix))]
+    if matches!(target, PublishShareTarget::Folder { .. }) {
+        bail!(
+            "folder shares are not yet supported on non-Unix platforms (pending native reparse-point confinement)"
+        );
+    }
+
     if args.trusted_site {
         eprintln!(
             "warning: --trusted-site disables the folder sandbox CSP; only use for folders whose HTML/JS you fully trust."
@@ -263,7 +449,7 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
     }
 
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+    let keychain = open_hot_keychain(&ctx.state_dir)?;
     let pen_target = resolve_host_pen_target(ctx, &store, args.pen.as_deref())?;
 
     let out = publish_host_share(
@@ -446,7 +632,7 @@ pub(super) async fn run_unshare(
     offline: bool,
 ) -> anyhow::Result<()> {
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+    let keychain = open_hot_keychain(&ctx.state_dir)?;
     let pen_target = resolve_host_pen_target(ctx, &store, pen.as_deref())?;
 
     let out = remove_host_share(
@@ -531,7 +717,21 @@ async fn run_share_subcommand(ctx: &CliContext, action: ShareCommand) -> anyhow:
             offline,
         } => {
             let mut store = ClientStore::open(ctx.state_dir.clone())?;
-            let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+            let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
+            if let Ok(rec) = resolve_pen(&store, &pen) {
+                let gid = rec.group_id;
+                let pw_source = super::owner_unlock::PasswordSource::from_cli(
+                    ctx.password_file.as_deref(),
+                    ctx.json,
+                );
+                super::owner_unlock::reconcile_and_unlock_pen_record(
+                    &mut store,
+                    &keychain,
+                    gid,
+                    true,
+                    &pw_source,
+                )?;
+            }
             let out = add_share(
                 &mut store,
                 &keychain,
@@ -577,7 +777,21 @@ async fn run_share_subcommand(ctx: &CliContext, action: ShareCommand) -> anyhow:
             offline,
         } => {
             let mut store = ClientStore::open(ctx.state_dir.clone())?;
-            let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+            let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
+            if let Ok(rec) = resolve_pen(&store, &pen) {
+                let gid = rec.group_id;
+                let pw_source = super::owner_unlock::PasswordSource::from_cli(
+                    ctx.password_file.as_deref(),
+                    ctx.json,
+                );
+                super::owner_unlock::reconcile_and_unlock_pen_record(
+                    &mut store,
+                    &keychain,
+                    gid,
+                    true,
+                    &pw_source,
+                )?;
+            }
             let out = remove_share(
                 &mut store,
                 &keychain,
@@ -622,9 +836,23 @@ async fn run_share_subcommand(ctx: &CliContext, action: ShareCommand) -> anyhow:
             offline,
         } => {
             let mut store = ClientStore::open(ctx.state_dir.clone())?;
-            let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
-            let resolved = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
+            let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
+            let resolved = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
             note_implicit_pen(ctx, &resolved);
+            if let Ok(rec) = resolve_pen(&store, &resolved.pen) {
+                let gid = rec.group_id;
+                let pw_source = super::owner_unlock::PasswordSource::from_cli(
+                    ctx.password_file.as_deref(),
+                    ctx.json,
+                );
+                super::owner_unlock::reconcile_and_unlock_pen_record(
+                    &mut store,
+                    &keychain,
+                    gid,
+                    true,
+                    &pw_source,
+                )?;
+            }
             let out = assign_share(
                 &mut store,
                 &keychain,
@@ -1068,7 +1296,7 @@ pub(super) async fn run_hostd(ctx: &CliContext, action: HostdCommand) -> anyhow:
                 force,
             } = *args;
             let mut store = ClientStore::open(ctx.state_dir.clone())?;
-            let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+            let keychain = open_device_keychains(&ctx.state_dir)?;
             let resolved = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
             note_implicit_pen(ctx, &resolved);
             let resolved_pen = resolved.pen;
@@ -1129,7 +1357,7 @@ pub(super) async fn run_hostd(ctx: &CliContext, action: HostdCommand) -> anyhow:
             offline,
         } => {
             let mut store = ClientStore::open(ctx.state_dir.clone())?;
-            let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+            let keychain = open_hot_keychain(&ctx.state_dir)?;
             let out = publish_hostd_shares(
                 &mut store,
                 &keychain,

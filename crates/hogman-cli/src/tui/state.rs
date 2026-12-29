@@ -9,10 +9,13 @@
 //! - Loads [`ServiceHealthSummary`] once when `using_default_state_dir` is `true`.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::fmt;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use hogman_dag::GroupId;
 use hogman_dag::pobox::DoorKind;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::config::HogmanConfig;
 use crate::daemon::{
@@ -25,7 +28,8 @@ use crate::service::{
     launchd, service_status, systemd,
 };
 use crate::state::{
-    ClientStore, PenLifecycleStatus, SentDmEntry, list_door_index, list_sent_dm_entries,
+    ClientStore, MAX_OWNER_PASSWORD_BYTES, OwnerUnlockCache, PenLifecycleStatus, SentDmEntry,
+    list_door_index, list_sent_dm_entries, strip_single_trailing_newline,
 };
 
 use super::config::Vt100Config;
@@ -550,12 +554,176 @@ impl PendingRequestItem {
     }
 }
 
+/// Zeroizing single-line secret input used exclusively by [`ModalState::UnlockOwnerVault`].
+///
+/// Always redacts its contents and length in `Debug` output, preserves leading and trailing spaces
+/// verbatim (never `.trim()`), bounds input strictly to [`MAX_OWNER_PASSWORD_BYTES`] without
+/// silent truncation, tracks a wrapping `activity_tick` for fixed-width non-length-leaking UI
+/// feedback, and zeroizes on clear/drop (`Crypto P2-2`).
+#[derive(Clone, Default)]
+pub struct SecretModalInput {
+    text: Zeroizing<String>,
+    pub cursor: usize,
+    cap_warned: bool,
+    activity_tick: u8,
+}
+
+impl fmt::Debug for SecretModalInput {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SecretModalInput")
+            .field("text", &"[REDACTED]")
+            .field("non_empty", &!self.text.is_empty())
+            .finish()
+    }
+}
+
+impl PartialEq for SecretModalInput {
+    fn eq(&self, other: &Self) -> bool {
+        self.text.as_str() == other.text.as_str() && self.cursor == other.cursor
+    }
+}
+
+impl Eq for SecretModalInput {}
+
+impl SecretModalInput {
+    pub fn as_str(&self) -> &str {
+        self.text.as_str()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    pub fn activity_tick(&self) -> u8 {
+        self.activity_tick
+    }
+
+    pub fn to_zeroizing(&self) -> Zeroizing<String> {
+        Zeroizing::new((*self.text).clone())
+    }
+
+    pub fn char_len(&self) -> usize {
+        self.text.chars().count()
+    }
+
+    pub fn cursor_char_index(&self) -> usize {
+        let byte_idx = self.cursor.min(self.text.len());
+        self.text[..byte_idx].chars().count()
+    }
+
+    pub fn insert_char(&mut self, ch: char) -> ModalInputInsert {
+        if self.text.len().saturating_add(ch.len_utf8()) > MAX_OWNER_PASSWORD_BYTES {
+            if !self.cap_warned {
+                self.cap_warned = true;
+                return ModalInputInsert::SaturatedFirst;
+            }
+            return ModalInputInsert::SaturatedRepeat;
+        }
+        let idx = self.cursor.min(self.text.len());
+        self.text.insert(idx, ch);
+        self.cursor = idx + ch.len_utf8();
+        self.cap_warned = false;
+        self.activity_tick = self.activity_tick.wrapping_add(1);
+        ModalInputInsert::Inserted
+    }
+
+    pub fn backspace(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        let prev = self.text[..self.cursor]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(i, _)| i);
+        self.text.replace_range(prev..self.cursor, "");
+        self.cursor = prev;
+        self.cap_warned = false;
+        self.activity_tick = self.activity_tick.wrapping_add(1);
+    }
+
+    pub fn delete_char(&mut self) {
+        if self.cursor >= self.text.len() {
+            return;
+        }
+        let next = self.text[self.cursor..]
+            .chars()
+            .next()
+            .map_or(self.text.len(), |c| self.cursor + c.len_utf8());
+        self.text.replace_range(self.cursor..next, "");
+        self.cap_warned = false;
+        self.activity_tick = self.activity_tick.wrapping_add(1);
+    }
+
+    pub fn move_left(&mut self) {
+        if self.cursor == 0 {
+            return;
+        }
+        self.cursor = self.text[..self.cursor]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(i, _)| i);
+    }
+
+    pub fn move_right(&mut self) {
+        if self.cursor >= self.text.len() {
+            return;
+        }
+        self.cursor = self.text[self.cursor..]
+            .chars()
+            .next()
+            .map_or(self.text.len(), |c| self.cursor + c.len_utf8());
+    }
+
+    pub fn move_home(&mut self) {
+        self.cursor = 0;
+    }
+
+    pub fn move_end(&mut self) {
+        self.cursor = self.text.len();
+    }
+
+    pub fn clear(&mut self) {
+        self.text.zeroize();
+        self.cursor = 0;
+        self.cap_warned = false;
+        self.activity_tick = 0;
+    }
+
+    /// Pastes a single password line (stripping at most ONE trailing `\r?\n` without trimming
+    /// spaces), rejecting control characters or oversized payloads fail-closed.
+    pub fn paste(&mut self, raw: &str) -> Result<(), String> {
+        let stripped = strip_single_trailing_newline(raw);
+        if stripped.bytes().any(|b| b < 0x20 || b == 0x7F) {
+            return Err(
+                "Password paste rejected: control characters or multiple lines are not allowed."
+                    .to_owned(),
+            );
+        }
+        if self.text.len().saturating_add(stripped.len()) > MAX_OWNER_PASSWORD_BYTES {
+            return Err(format!(
+                "Password paste rejected: exceeds {MAX_OWNER_PASSWORD_BYTES}-byte limit."
+            ));
+        }
+        let idx = self.cursor.min(self.text.len());
+        self.text.insert_str(idx, stripped);
+        self.cursor = idx + stripped.len();
+        self.cap_warned = false;
+        if !stripped.is_empty() {
+            self.activity_tick = self.activity_tick.wrapping_add(1);
+        }
+        Ok(())
+    }
+}
+
 /// Cached PO Box pending approvals for a single pen (all 4 request types).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PenPendingApprovals {
     pub items: Vec<PendingRequestItem>,
     pub invalid_owner_requests: usize,
     pub last_checked_unix: i64,
+    /// `true` when this pen's local owner vault is password-sealed and currently locked, so
+    /// `[4] Doors & Requests` displays a clear unlock prompt instead of claiming "0 pending".
+    pub vault_locked: bool,
 }
 
 /// Member group in `[2] Members` (one handle owning 1+ active devices).
@@ -792,6 +960,13 @@ pub enum ModalState {
         pinned: bool,
         error: Option<String>,
     },
+    UnlockOwnerVault {
+        pen_slug: String,
+        group_id_hex: String,
+        input: SecretModalInput,
+        error: Option<String>,
+        has_pending_action: bool,
+    },
     Help,
 }
 
@@ -844,7 +1019,16 @@ impl ModalState {
             Self::OpenDoorConfig { .. }
             | Self::OpenDoorAlreadyExists { .. }
             | Self::OpenDoorLive { .. }
+            | Self::UnlockOwnerVault { .. }
             | Self::Help => None,
+        }
+    }
+
+    /// Returns a mutable reference to the masked [`SecretModalInput`] when the unlock modal is active.
+    pub fn active_secret_input_mut(&mut self) -> Option<&mut SecretModalInput> {
+        match self {
+            Self::UnlockOwnerVault { input, .. } => Some(input),
+            _ => None,
         }
     }
 
@@ -859,7 +1043,8 @@ impl ModalState {
             | Self::KickDevice { error, .. }
             | Self::NewShare { error, .. }
             | Self::RemoveShare { error, .. }
-            | Self::ComposeMessage { error, .. } => *error = err,
+            | Self::ComposeMessage { error, .. }
+            | Self::UnlockOwnerVault { error, .. } => *error = err,
             Self::OpenDoorAlreadyExists { .. } | Self::OpenDoorLive { .. } | Self::Help => {}
         }
     }
@@ -931,6 +1116,10 @@ pub struct TuiState {
     pub queued_door_knocks: VecDeque<PendingDoorKnockView>,
     pub in_flight_commit: Option<&'static str>,
     pub busy_status: Option<(String, usize)>,
+    /// Lowercase 64-hex `GroupId`s whose sealed `HGO1` owner vault is currently unlocked in memory.
+    pub unlocked_owner_pens: HashSet<String>,
+    /// `true` while an active `JoinPen` door poller is paused because its owner vault auto-locked.
+    pub door_paused_vault_locked: bool,
     pub should_quit: bool,
 }
 
@@ -992,6 +1181,8 @@ impl TuiState {
             queued_door_knocks: VecDeque::new(),
             in_flight_commit: None,
             busy_status: None,
+            unlocked_owner_pens: HashSet::new(),
+            door_paused_vault_locked: false,
             should_quit: false,
         };
         if let Some(slug) = state.active_pen.clone() {
@@ -1000,6 +1191,45 @@ impl TuiState {
         }
         state.sync_all_panel_selections();
         state
+    }
+
+    /// Returns `true` if `group_id_hex` is currently unlocked in the session owner vault cache.
+    pub fn is_pen_vault_unlocked(&self, group_id_hex: &str) -> bool {
+        self.unlocked_owner_pens.contains(group_id_hex)
+    }
+
+    /// Returns `true` when the active pen is locally owned, password-sealed, and currently locked.
+    pub fn is_active_pen_vault_locked(&self) -> bool {
+        self.active_pen_view().is_some_and(|p| {
+            p.local_is_owner
+                && p.owner_vault_sealed
+                && !self.unlocked_owner_pens.contains(&p.group_id_hex)
+        })
+    }
+
+    /// Returns `true` when the active pen's cached approvals refresh reported a locked owner vault.
+    pub fn active_pen_approvals_vault_locked(&self) -> bool {
+        if self.is_active_pen_vault_locked() {
+            return true;
+        }
+        self.active_pen
+            .as_deref()
+            .and_then(|slug| self.pending_approvals.get(slug))
+            .is_some_and(|a| a.vault_locked)
+    }
+
+    /// Synchronizes [`Self::unlocked_owner_pens`] from the live [`OwnerUnlockCache`] without
+    /// extending idle timers.
+    pub fn sync_unlocked_pens_from_cache(&mut self, cache: &OwnerUnlockCache) {
+        let mut next = HashSet::new();
+        for pen in &self.snapshot.dashboard.pens {
+            if let Ok(gid) = GroupId::from_hex(&pen.group_id_hex)
+                && cache.is_unlocked(gid)
+            {
+                next.insert(pen.group_id_hex.clone());
+            }
+        }
+        self.unlocked_owner_pens = next;
     }
 
     /// Arms a post-flush terminal bell (`\x07`) when `bell_on_message` is enabled and `pen_slug`

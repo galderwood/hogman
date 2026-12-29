@@ -228,22 +228,20 @@ async fn load_latest_state_for_mutation(
 /// and after confirmation prompts.
 pub(crate) fn ensure_not_pen_owner_for_leave(
     store: &ClientStore,
-    keychain: &dyn KeychainStore,
+    owner_vault: &dyn crate::state::OwnerKeyVaultStore,
     rec: &PenClientRecord,
     fetched_pk_owner: Option<Ed25519PublicKey>,
 ) -> anyhow::Result<()> {
     let slug = crate::cli::sanitize_cli_display(&rec.pen_slug);
-    let has_pending_owner_key = keychain
-        .load_secret(&KeychainSlot::pending_owner_key(rec.group_id))?
-        .is_some();
-    if has_pending_owner_key {
+    let info = owner_vault.inspect_owner_state(rec.group_id)?;
+    if let Some(ref err) = info.staged_sk_error {
+        bail!("cannot verify local pending owner key for pen '{slug}': {err}");
+    }
+    if info.has_staged_owner_signing_key() {
         bail!(
             "cannot leave pen '{slug}' because you are the pen owner; use `hogman pen delete {slug}` (or rotate ownership first)"
         );
     }
-    let Some(sk_owner) = load_owner_secret_key_opt(keychain, rec.group_id)? else {
-        return Ok(());
-    };
     let effective_pk_owner = match fetched_pk_owner {
         Some(pk) => pk,
         None => store
@@ -251,7 +249,10 @@ pub(crate) fn ensure_not_pen_owner_for_leave(
             .map_err(|e| map_canonical_cbor_upgrade_error(e.into()))?
             .map_or(rec.pk_owner, |st| st.pk_owner()),
     };
-    if sk_owner.public_key() == effective_pk_owner {
+    let is_active_owner = info
+        .matches_active_owner(&effective_pk_owner)
+        .map_err(|err| anyhow::anyhow!("cannot verify local owner key for pen '{slug}': {err}"))?;
+    if is_active_owner {
         bail!(
             "cannot leave pen '{slug}' because you are the pen owner; use `hogman pen delete {slug}` (or rotate ownership first)"
         );
@@ -298,7 +299,8 @@ pub async fn inspect_pen_for_delete(
         fetch_state_readonly(store, &rec, &sk_owner, offline, allow_insecure_http).await?;
     if sk_owner.public_key() != state.pk_owner() {
         bail!(
-            "local owner signing key does not match active pk_owner for pen '{}'",
+            "this is an owner-only action for pen '{}'; run this command on your owner device (or recover ownership with `hogman recover --pen {}`)",
+            rec.pen_slug,
             rec.pen_slug
         );
     }
@@ -350,7 +352,8 @@ pub async fn execute_pen_delete(
 
     if sk_owner.public_key() != state.pk_owner() {
         bail!(
-            "local owner signing key does not match active pk_owner for pen '{}'",
+            "this is an owner-only action for pen '{}'; run this command on your owner device (or recover ownership with `hogman recover --pen {}`)",
+            rec.pen_slug,
             rec.pen_slug
         );
     }
@@ -440,13 +443,15 @@ pub async fn execute_pen_delete(
             Ok(())
         },
         |_updated_rec, root_dir| {
-            keychain.delete_secret(&KeychainSlot::pen_gmk(rec.group_id))?;
+            let delete_res = keychain.delete_secret(&KeychainSlot::pen_gmk(rec.group_id));
+            let wakes_res = crate::state::wipe_pen_wakes_file_locked(root_dir, &rec.group_id);
             crate::config::HogmanConfig::clear_default_pen_if_matches_locked(
                 root_dir,
                 &pen_slug_for_clear,
                 allow_insecure_http,
             );
-            Ok(())
+            delete_res?;
+            wakes_res
         },
     )?;
 
@@ -476,7 +481,7 @@ pub async fn execute_pen_cancel_delete(
         let derived = phrase.derive_secrets();
         if derived.pk_recovery() != rec.pk_recovery {
             bail!(
-                "derived recovery public key does not match pinned pk_recovery for pen '{}'",
+                "this 24-word recovery phrase does not match pen '{}'; check word order and spelling (each pen has its own recovery phrase)",
                 rec.pen_slug
             );
         }
@@ -484,7 +489,7 @@ pub async fn execute_pen_cancel_delete(
     } else {
         let sk_owner = load_owner_secret_key(keychain, rec.group_id).map_err(|_| {
             anyhow::anyhow!(
-                "owner signing key sk_owner not found in local keychain for pen '{}'; pass --recovery to cancel with your 24-word recovery phrase",
+                "owner key not found on this device for pen '{}'; run on your owner device or pass --recovery to cancel with your 24-word recovery phrase",
                 rec.pen_slug
             )
         })?;
@@ -509,13 +514,13 @@ pub async fn execute_pen_cancel_delete(
     if cancelled_by_recovery {
         if signer_sk.public_key() != state.pk_recovery() {
             bail!(
-                "derived recovery public key does not match active pk_recovery for pen '{}'",
+                "this 24-word recovery phrase does not match pen '{}'; check word order and spelling (each pen has its own recovery phrase)",
                 rec.pen_slug
             );
         }
     } else if signer_sk.public_key() != state.pk_owner() {
         bail!(
-            "local owner signing key does not match active pk_owner for pen '{}'; pass --recovery to cancel with your 24-word recovery phrase",
+            "this is an owner-only action for pen '{}'; run on your owner device or pass --recovery to cancel with your 24-word recovery phrase",
             rec.pen_slug
         );
     }

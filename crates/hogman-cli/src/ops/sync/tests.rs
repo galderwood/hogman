@@ -62,6 +62,64 @@ impl SpyKeychain {
     }
 }
 
+impl crate::state::HotKeychainStore for SpyKeychain {
+    fn store_hot_secret(
+        &self,
+        slot: &crate::state::HotKeySlot,
+        policy: KeySyncPolicy,
+        secret: &[u8],
+    ) -> crate::Result<()> {
+        self.store_secret(&slot.to_keychain_slot(), policy, secret)
+    }
+
+    fn load_hot_secret(
+        &self,
+        slot: &crate::state::HotKeySlot,
+    ) -> crate::Result<Option<Zeroizing<Vec<u8>>>> {
+        self.load_secret(&slot.to_keychain_slot())
+    }
+
+    fn delete_hot_secret(&self, slot: &crate::state::HotKeySlot) -> crate::Result<()> {
+        self.delete_secret(&slot.to_keychain_slot())
+    }
+}
+
+impl crate::state::OwnerKeyVaultStore for SpyKeychain {
+    fn inspect_owner_state(
+        &self,
+        group_id: GroupId,
+    ) -> crate::Result<crate::state::OwnerVaultInspection> {
+        crate::state::inspect_owner_state_from_owner_slots(self, group_id)
+    }
+
+    fn try_load_unattended(
+        &self,
+        group_id: GroupId,
+    ) -> crate::Result<crate::state::OwnerKeyAccess> {
+        crate::state::try_load_unattended_from_owner_slots(self, group_id)
+    }
+
+    fn store_owner_secret(
+        &self,
+        slot: &crate::state::OwnerKeySlot,
+        policy: KeySyncPolicy,
+        secret: &[u8],
+    ) -> crate::Result<()> {
+        self.store_secret(&slot.to_keychain_slot(), policy, secret)
+    }
+
+    fn load_owner_secret(
+        &self,
+        slot: &crate::state::OwnerKeySlot,
+    ) -> crate::Result<Option<Zeroizing<Vec<u8>>>> {
+        self.load_secret(&slot.to_keychain_slot())
+    }
+
+    fn delete_owner_secret(&self, slot: &crate::state::OwnerKeySlot) -> crate::Result<()> {
+        self.delete_secret(&slot.to_keychain_slot())
+    }
+}
+
 impl KeychainStore for SpyKeychain {
     fn store_secret(
         &self,
@@ -1054,6 +1112,7 @@ mod perf002_tests {
     #[tokio::test]
     async fn perf002_empty_delta_fast_path_uses_since_seq_and_skips_log_rewrite() {
         let mut h = ScriptedRegistryHarness::setup().await;
+        #[cfg(unix)]
         let log_path = h.store.authority_log_path(&h.group_id);
         #[cfg(unix)]
         let stamp_before = file_ino_and_mtime(&log_path);
@@ -1112,6 +1171,7 @@ mod perf002_tests {
     #[tokio::test]
     async fn perf002_contiguous_incremental_append_applies_delta_cleanly() {
         let mut h = ScriptedRegistryHarness::setup().await;
+        #[cfg(unix)]
         let log_path = h.store.authority_log_path(&h.group_id);
         #[cfg(unix)]
         let stamp_before = file_ino_and_mtime(&log_path);

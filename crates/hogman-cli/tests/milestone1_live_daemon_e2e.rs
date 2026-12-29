@@ -59,7 +59,7 @@ use hogman_acme::ns1::{IssuedCertRequest, TxtRecordRequest};
 use hogman_acme::{HostPoP, Ns1Action, compute_chain_pem_digest, verify_host_pop};
 use hogman_cli::daemon::{DaemonConfig, DaemonRuntime, Layer0RevocationVerifier};
 use hogman_cli::ops::{self, InitHostdConfigRequest};
-use hogman_cli::state::{ClientStore, KeychainSlot, KeychainStore, LocalFileKeychain};
+use hogman_cli::state::{ClientStore, KeychainSlot, KeychainStore, open_device_keychains};
 use hogman_dag::GroupId;
 use hogman_hostd::HostdServer;
 use hogman_hostd::acl::{AclScope, bootstrap_authority_log_from_registry};
@@ -941,7 +941,7 @@ async fn milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_and_revocation(
     let hostd_acme_dir = hostd_run_dir.join("acme");
     let init_hostd_out = {
         let mut host_store = ClientStore::open(host_dir.clone()).unwrap();
-        let host_kc = LocalFileKeychain::open(host_dir.join("keys")).unwrap();
+        let host_kc = open_device_keychains(&host_dir).unwrap();
         ops::init_hostd_config(
             &mut host_store,
             &host_kc,
@@ -1185,7 +1185,7 @@ async fn milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_and_revocation(
     assert!(revoke_outcome.layer0_revocation_confirmed);
 
     // Verify Member 0600 GMK was wiped and proxy was torn down!
-    let member_kc = LocalFileKeychain::open(member_dir.join("keys")).unwrap();
+    let member_kc = open_device_keychains(&member_dir).unwrap();
     assert!(
         member_kc
             .load_secret(&KeychainSlot::pen_gmk(group_id))
@@ -1309,7 +1309,7 @@ async fn milestone1_unsigned_403_preserves_proxy_and_gmk() {
         Some(initial_proxy),
         "unsigned 403 MUST NOT tear down BlindConnectProxy"
     );
-    let kc = LocalFileKeychain::open(owner_dir.join("keys")).unwrap();
+    let kc = open_device_keychains(&owner_dir).unwrap();
     assert!(
         kc.load_secret(&KeychainSlot::pen_gmk(group_id))
             .unwrap()

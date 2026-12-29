@@ -110,6 +110,57 @@ pub enum DaemonEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
     },
+    /// Host-only notification when a peer-published `SignedWakeConfig` enters
+    /// `PendingConsent`, `ReconsentRequired`, or `Cleared` (Design v2.1 §6).
+    ///
+    /// Strictly excluded from opt-in container `api.sock` `/v1/events` (`is_api_visible() == false`)
+    /// to preserve `#5608` isolation; NEVER carries raw webhook URLs, paths, queries, headers,
+    /// bearer tokens, or static JSON bodies.
+    WakeConfigReceived {
+        pen: String,
+        group_id: String,
+        bot_peer_id: String,
+        config_seq: u64,
+        /// `"pending_consent" | "reconsent_required" | "cleared"`
+        state: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url_host: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path_fp: Option<String>,
+    },
+    /// Host-only notification when a validly signed same-host `SignedWakeConfig` rotation
+    /// updates an already-`Trusted` or `HalfOpenProbe` binding (Design v2.1 §6.2).
+    ///
+    /// Strictly excluded from `api.sock` `/v1/events` (`is_api_visible() == false`, `#5608`).
+    WakeConfigRotated {
+        pen: String,
+        group_id: String,
+        bot_peer_id: String,
+        config_seq: u64,
+        path_changed: bool,
+    },
+    /// Host-only notification when outbound wake failures trip a binding's circuit breaker
+    /// into `PausedCircuitBreaker` (Design v2.1 §7.3).
+    ///
+    /// Strictly excluded from `api.sock` `/v1/events` (`is_api_visible() == false`, `#5608`).
+    WakeCircuitBreakerTripped {
+        pen: String,
+        group_id: String,
+        bot_peer_id: String,
+        /// `"consecutive_4xx" | "consecutive_transient" | "half_open_probe_failed"`
+        reason: String,
+    },
+    /// Host-only notification emitted on a publishing bot when a previously authorized waker
+    /// recorded in `published_wakers` is revoked in Layer-0 (Design v2.1 §4.2).
+    ///
+    /// Strictly excluded from `api.sock` `/v1/events` (`is_api_visible() == false`, `#5608`).
+    WakeRotationRequired {
+        pen: String,
+        group_id: String,
+        waker_peer_id: String,
+        url_host: String,
+        config_seq: u64,
+    },
 }
 
 impl DaemonEvent {
@@ -124,7 +175,11 @@ impl DaemonEvent {
             | Self::MessageReceived { pen, .. }
             | Self::ShoutReceived { pen, .. }
             | Self::PenRevoked { pen, .. }
-            | Self::DialStateChanged { pen, .. } => pen,
+            | Self::DialStateChanged { pen, .. }
+            | Self::WakeConfigReceived { pen, .. }
+            | Self::WakeConfigRotated { pen, .. }
+            | Self::WakeCircuitBreakerTripped { pen, .. }
+            | Self::WakeRotationRequired { pen, .. } => pen,
         }
     }
 
@@ -139,7 +194,11 @@ impl DaemonEvent {
             | Self::MessageReceived { group_id, .. }
             | Self::ShoutReceived { group_id, .. }
             | Self::PenRevoked { group_id, .. }
-            | Self::DialStateChanged { group_id, .. } => group_id,
+            | Self::DialStateChanged { group_id, .. }
+            | Self::WakeConfigReceived { group_id, .. }
+            | Self::WakeConfigRotated { group_id, .. }
+            | Self::WakeCircuitBreakerTripped { group_id, .. }
+            | Self::WakeRotationRequired { group_id, .. } => group_id,
         }
     }
 
@@ -155,6 +214,10 @@ impl DaemonEvent {
             Self::ShoutReceived { .. } => "shout_received",
             Self::PenRevoked { .. } => "pen_revoked",
             Self::DialStateChanged { .. } => "dial_state_changed",
+            Self::WakeConfigReceived { .. } => "wake_config_received",
+            Self::WakeConfigRotated { .. } => "wake_config_rotated",
+            Self::WakeCircuitBreakerTripped { .. } => "wake_circuit_breaker_tripped",
+            Self::WakeRotationRequired { .. } => "wake_rotation_required",
         }
     }
 
@@ -166,8 +229,8 @@ impl DaemonEvent {
     /// Returns `true` iff this event is safe to emit over opt-in `api.sock` `/v1/events`.
     ///
     /// Uses an exhaustive `match` so any future host-only daemon event must make an explicit
-    /// `api.sock` visibility decision. [`DaemonEvent::DialStateChanged`] returns `false` to
-    /// prevent leaking host tunnel topology into container `api.sock` (`#5608`, `RT-1`).
+    /// `api.sock` visibility decision. [`DaemonEvent::DialStateChanged`] and all wake
+    /// lifecycle events return `false` to preserve `#5608` host isolation.
     pub const fn is_api_visible(&self) -> bool {
         match self {
             Self::MemberJoined { .. }
@@ -178,7 +241,11 @@ impl DaemonEvent {
             | Self::MessageReceived { .. }
             | Self::ShoutReceived { .. }
             | Self::PenRevoked { .. } => true,
-            Self::DialStateChanged { .. } => false,
+            Self::DialStateChanged { .. }
+            | Self::WakeConfigReceived { .. }
+            | Self::WakeConfigRotated { .. }
+            | Self::WakeCircuitBreakerTripped { .. }
+            | Self::WakeRotationRequired { .. } => false,
         }
     }
 }

@@ -23,6 +23,7 @@
 //!   `32 KiB` POST `/shouts`) returning `413 Payload Too Large` on overshoot.
 
 #![forbid(unsafe_code)]
+#![cfg_attr(not(unix), allow(dead_code))]
 
 use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
@@ -34,7 +35,9 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http::{HeaderValue, Method, Request, Response, StatusCode, header};
+#[cfg(unix)]
+use http::{Method, Request};
+use http::{HeaderValue, Response, StatusCode, header};
 use http_body_util::{BodyExt, Limited};
 use hyper::body::{Body as HttpBody, Frame, Incoming};
 #[cfg(unix)]
@@ -1908,6 +1911,7 @@ mod tests {
                     Ok(SendDirectOutcome {
                         target_devices: vec![],
                         accepted_msg_ids: vec![[0x11; 16]],
+                        accepted_devices: vec![],
                         rejected: vec![],
                     })
                 })
@@ -1926,6 +1930,7 @@ mod tests {
                     Ok(SendDirectOutcome {
                         target_devices: vec![recipient_device],
                         accepted_msg_ids: vec![[0x22; 16]],
+                        accepted_devices: vec![recipient_device],
                         rejected: vec![],
                     })
                 })
@@ -2188,6 +2193,18 @@ mod tests {
             "KeychainStore",
             "LocalFileKeychain",
             "KeychainSlot",
+            "HotKeychain",
+            "HotKeychainStore",
+            "open_hot_keychain",
+            "OwnerKeyVault",
+            "OwnerKeyVaultStore",
+            "open_owner_vault",
+            "DeviceKeychains",
+            "open_device_keychains",
+            "OwnerUnlockContext",
+            "Hgo1",
+            "HGO1",
+            "argon2",
             "ClientStore::open(",
             "sync_pen_lock_free",
             "owner_key",
@@ -2208,9 +2225,22 @@ mod tests {
             );
         }
 
-        // 2. `daemon/api_pobox.rs` narrow adapter (permitted device/GMK access only; zero Owner/recovery ops)
+        // 2. `daemon/api_pobox.rs` narrow adapter (permitted strictly `HotKeychain` device/GMK access;
+        //    zero KeychainStore/LocalFileKeychain/OwnerKeyVault/DeviceKeychains/Owner/recovery ops)
         let prod_pobox_code = strip_tests_and_comments(include_str!("api_pobox.rs"));
         for forbidden in [
+            "KeychainStore",
+            "LocalFileKeychain",
+            "KeychainSlot",
+            "OwnerKeyVault",
+            "OwnerKeyVaultStore",
+            "open_owner_vault",
+            "DeviceKeychains",
+            "open_device_keychains",
+            "OwnerUnlockContext",
+            "Hgo1",
+            "HGO1",
+            "argon2",
             "owner_key",
             "pending_owner_key",
             "owner_kem_key",
@@ -2251,6 +2281,19 @@ mod tests {
             assert!(
                 !prod_dial_adapter_code.contains(forbidden),
                 "api_dial_adapter.rs production code MUST NOT reference `{forbidden}` (`#5608`)"
+            );
+        }
+
+        // 5. `daemon/wake_dispatch.rs` (zero keychain handles, zero DaemonInner, zero ClientStore::open, zero store_lock, zero Owner ops)
+        let prod_wake_dispatch_code =
+            strip_tests_and_comments(include_str!("wake_dispatch.rs"));
+        for forbidden in strict_forbidden
+            .into_iter()
+            .chain(["DaemonInner", "store_lock"])
+        {
+            assert!(
+                !prod_wake_dispatch_code.contains(forbidden),
+                "wake_dispatch.rs production code MUST NOT reference `{forbidden}` (`#5608`)"
             );
         }
     }

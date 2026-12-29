@@ -398,12 +398,13 @@ pub(crate) fn windows_owner_only_icacls_hint(path_display: &str, current_user_si
     )
 }
 
-/// Verifies a Windows SDDL string for owner-only confidentiality/integrity matching OpenSSH
+/// Verifies a Windows SDDL string for private confidentiality/integrity matching OpenSSH
 /// for Windows' key permission check (`#4651` #1, `N6`):
-/// - Owner (`O:`) MUST be `current_user_sid`, `SY` (`S-1-5-18`, LocalSystem), or `BA`
-///   (`S-1-5-32-544`, BUILTIN\Administrators, e.g. elevated admin sessions).
+/// - Owner (`O:`) MUST be `current_user_sid`, `NT AUTHORITY\SYSTEM` (`SY` / `S-1-5-18`), or
+///   `BUILTIN\Administrators` (`BA` / `S-1-5-32-544`, e.g. elevated admin sessions).
 /// - DACL (`D:`) MUST be present, MUST NOT contain `NO_DACL`, and MUST contain at least one ACE.
-/// - Every Allow ACE (`A`, `OA`, `XA`, `ZA`) MUST have trustee in `{current_user_sid, SY, BA}`
+/// - Every Allow ACE (`A`, `OA`, `XA`, `ZA`) MUST have trustee strictly in
+///   `{current_user_sid, NT AUTHORITY\SYSTEM (S-1-5-18), BUILTIN\Administrators (S-1-5-32-544)}`
 ///   (or `OW`/`S-1-3-4` Owner Rights, or inherit-only `CO`/`S-1-3-0` with `IO`).
 ///   ANY other Allow ACE (`WD` Everyone, `AU` Authenticated Users, `BU` Users, `TI`, or any
 ///   foreign SID — whether read, write, or full control) fails closed with an `icacls` hint!
@@ -473,123 +474,57 @@ pub fn verify_windows_owner_only_sddl(sddl: &str, current_user_sid: &str) -> any
     Ok(())
 }
 
-/// On Windows, applies a protected owner-only DACL on `path` granting FullControl strictly to
-/// current user, `SYSTEM` (`SY`), and `BUILTIN\Administrators` (`BA`) (with `(OI)(CI)`
-/// inheritance flags on directories), without `unsafe` code (`#4651` #1, `N6`).
+/// On Windows, applies a protected private DACL on `path` granting Full Control strictly to
+/// `{current user SID, NT AUTHORITY\SYSTEM (S-1-5-18), BUILTIN\Administrators (S-1-5-32-544)}`
+/// (with `(OI)(CI)` inheritance flags on directories and none on files) via handle-based Win32
+/// Security APIs in `hogman-win-proc`, preserving `#![forbid(unsafe_code)]` in `hogman-cli`
+/// (`#4651` #1, `N6`, `PERF-WIN-001`).
 #[cfg(windows)]
 pub(crate) fn apply_windows_owner_only_dacl(path: &Path) -> anyhow::Result<()> {
     use anyhow::Context;
 
     let clean = strip_windows_verbatim_prefix(path);
-    let path_str = clean.to_str().ok_or_else(|| {
-        anyhow::anyhow!(
-            "refusing non-UTF-8 Windows private path '{}'",
+    hogman_win_proc::apply_owner_only_dacl(&clean).with_context(|| {
+        format!(
+            "failed applying owner-only Windows DACL to '{}'",
             clean.display()
         )
-    })?;
-    let script = r#"
-$ErrorActionPreference = 'Stop'
-$target = $env:HOGMAN_ACL_PATH
-$isDir = Test-Path -LiteralPath $target -PathType Container
-$user = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
-$system = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::LocalSystemSid, $null)
-$admins = New-Object System.Security.Principal.SecurityIdentifier([System.Security.Principal.WellKnownSidType]::BuiltinAdministratorsSid, $null)
-$acl = Get-Acl -LiteralPath $target
-$acl.SetAccessRuleProtection($true, $false)
-foreach ($rule in @($acl.GetAccessRules($true, $false, [System.Security.Principal.SecurityIdentifier]))) {
-    [void]$acl.PurgeAccessRules($rule.IdentityReference)
-}
-$inherit = if ($isDir) {
-    [System.Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [System.Security.AccessControl.InheritanceFlags]::ObjectInherit
-} else {
-    [System.Security.AccessControl.InheritanceFlags]::None
-}
-$prop = [System.Security.AccessControl.PropagationFlags]::None
-$rights = [System.Security.AccessControl.FileSystemRights]::FullControl
-$allow = [System.Security.AccessControl.AccessControlType]::Allow
-foreach ($sid in @($user, $system, $admins)) {
-    $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($sid, $rights, $inherit, $prop, $allow)
-    $acl.SetAccessRule($rule)
-}
-Set-Acl -LiteralPath $target -AclObject $acl
-"#;
-    let mut cmd = windows_powershell_command(script);
-    cmd.env("HOGMAN_ACL_PATH", path_str);
-    let output =
-        crate::service::run_std_command_bounded(&mut cmd, crate::service::DEFAULT_COMMAND_TIMEOUT)
-            .with_context(|| {
-                format!(
-                    "failed invoking {} to apply owner-only Windows DACL to '{}'",
-                    Path::new(cmd.get_program()).display(),
-                    clean.display()
-                )
-            })?;
-    if !output.success {
-        bail!(
-            "failed applying owner-only Windows DACL to '{}': {}",
-            clean.display(),
-            output.stderr.trim()
-        );
-    }
-    Ok(())
+    })
 }
 
-/// On Windows, queries the current user SID and SDDL for `target` via PowerShell (strictly via
-/// environment variable, zero shell interpolation) and enforces [`verify_windows_owner_only_sddl`].
+/// On Windows, applies a protected private DACL directly onto an already-open [`std::fs::File`]
+/// handle (opened with [`hogman_win_proc::PRIVATE_NEW_FILE_ACCESS_MODE`]), granting Full Control
+/// strictly to `{current user SID, NT AUTHORITY\SYSTEM (S-1-5-18), BUILTIN\Administrators
+/// (S-1-5-32-544)}` with zero path re-open, zero TOCTOU, and zero `MAX_PATH` sensitivity
+/// (`#6088`).
+#[cfg(windows)]
+pub(crate) fn apply_windows_owner_only_dacl_file(file: &std::fs::File) -> anyhow::Result<()> {
+    use anyhow::Context;
+
+    hogman_win_proc::apply_owner_only_dacl_on_file(file)
+        .context("failed applying owner-only Windows DACL on open file handle")
+}
+
+/// On Windows, reads the cached current user SID and handle-based SDDL for `target` via
+/// `hogman-win-proc` (rejecting reparse points) and enforces [`verify_windows_owner_only_sddl`].
 #[cfg(windows)]
 pub(crate) fn verify_windows_owner_only_dacl(target: &Path) -> anyhow::Result<()> {
     use anyhow::Context;
 
     let clean_target = strip_windows_verbatim_prefix(target);
-    let path_str = clean_target.to_str().ok_or_else(|| {
-        anyhow::anyhow!(
-            "refusing Windows path '{}': must be valid UTF-8",
+    let current_sid = hogman_win_proc::current_user_sid_string().with_context(|| {
+        format!(
+            "failed resolving current Windows user SID while verifying '{}'",
             clean_target.display()
         )
     })?;
-    let script = r#"
-$ErrorActionPreference = 'Stop'
-$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-$sddl = (Get-Acl -LiteralPath $env:HOGMAN_ACL_PATH).Sddl
-[Console]::Out.WriteLine($sid)
-[Console]::Out.WriteLine($sddl)
-"#;
-    let mut cmd = windows_powershell_command(script);
-    cmd.env("HOGMAN_ACL_PATH", path_str);
-    let output =
-        crate::service::run_std_command_bounded(&mut cmd, crate::service::DEFAULT_COMMAND_TIMEOUT)
-            .with_context(|| {
-                format!(
-                    "failed invoking {} to verify owner-only Windows DACL on '{}'",
-                    Path::new(cmd.get_program()).display(),
-                    clean_target.display()
-                )
-            })?;
-    if !output.success {
-        bail!(
-            "Windows owner-only DACL verification failed for '{}': {}",
-            clean_target.display(),
-            output.stderr.trim()
-        );
-    }
-    let mut lines = output
-        .stdout
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty());
-    let current_sid = lines.next().ok_or_else(|| {
-        anyhow::anyhow!(
-            "missing current user SID in Windows ACL output for '{}'",
+    let sddl = hogman_win_proc::read_path_sddl(&clean_target, true).with_context(|| {
+        format!(
+            "Windows owner-only DACL verification failed for '{}'",
             clean_target.display()
         )
     })?;
-    let sddl = lines.next().ok_or_else(|| {
-        anyhow::anyhow!(
-            "missing SDDL in Windows ACL output for '{}'",
-            clean_target.display()
-        )
-    })?;
-    verify_windows_owner_only_sddl(sddl, current_sid).with_context(|| {
+    verify_windows_owner_only_sddl(&sddl, current_sid).with_context(|| {
         format!(
             "Windows owner-only DACL check failed for '{}'. Fix permissions with: {}",
             clean_target.display(),
@@ -598,9 +533,8 @@ $sddl = (Get-Acl -LiteralPath $env:HOGMAN_ACL_PATH).Sddl
     })
 }
 
-/// On Windows, queries the current user SID and SDDL for `target` and every non-root ancestor
-/// directory via `powershell.exe -NoProfile -NonInteractive -Command ...` passing the literal
-/// path strictly via environment variable (zero shell interpolation, zero `cmd /c`), and enforces
+/// On Windows, resolves the current user SID once and reads handle-based SDDL for `target`
+/// and every non-root ancestor directory via `hogman-win-proc`, enforcing
 /// [`verify_windows_sddl_security`] on every one.
 #[cfg(windows)]
 pub(crate) fn verify_windows_path_and_ancestors_acl(
@@ -630,59 +564,25 @@ pub(crate) fn verify_windows_path_and_ancestors_acl(
         cur = dir.parent();
     }
 
-    let script = r#"
-$ErrorActionPreference = 'Stop'
-$sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-$sddl = (Get-Acl -LiteralPath $env:HOGMAN_ACL_PATH).Sddl
-[Console]::Out.WriteLine($sid)
-[Console]::Out.WriteLine($sddl)
-"#;
-
-    for check_path in &paths_to_check {
-        let path_str = check_path.to_str().ok_or_else(|| {
-            anyhow::anyhow!(
-                "refusing Windows path '{}': must be valid UTF-8",
-                check_path.display()
-            )
-        })?;
-        let mut cmd = windows_powershell_command(script);
-        cmd.env("HOGMAN_ACL_PATH", path_str);
-        let output = crate::service::run_std_command_bounded(
-            &mut cmd,
-            crate::service::DEFAULT_COMMAND_TIMEOUT,
+    let current_sid = hogman_win_proc::current_user_sid_string().with_context(|| {
+        format!(
+            "failed resolving current Windows user SID while verifying '{}'",
+            clean_target.display()
         )
-        .with_context(|| {
-            format!(
-                "failed invoking {} to verify Windows ACL on '{}'",
-                Path::new(cmd.get_program()).display(),
-                check_path.display()
-            )
-        })?;
-        if !output.success {
-            bail!(
-                "Windows ACL verification failed for '{}': {}",
-                check_path.display(),
-                output.stderr.trim()
-            );
-        }
-        let mut lines = output
-            .stdout
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty());
-        let current_sid = lines.next().ok_or_else(|| {
-            anyhow::anyhow!(
-                "missing current user SID in Windows ACL output for '{}'",
-                check_path.display()
-            )
-        })?;
-        let sddl = lines.next().ok_or_else(|| {
-            anyhow::anyhow!(
-                "missing SDDL in Windows ACL output for '{}'",
-                check_path.display()
-            )
-        })?;
-        verify_windows_sddl_security(sddl, current_sid, false).with_context(|| {
+    })?;
+
+    for (idx, check_path) in paths_to_check.iter().enumerate() {
+        let reject_reparse_point = idx == 0;
+        let sddl =
+            hogman_win_proc::read_path_sddl(check_path, reject_reparse_point).with_context(
+                || {
+                    format!(
+                        "Windows ACL verification failed for '{}'",
+                        check_path.display()
+                    )
+                },
+            )?;
+        verify_windows_sddl_security(&sddl, current_sid, false).with_context(|| {
             format!(
                 "Windows owner/DACL security check failed for '{}'",
                 check_path.display()
@@ -691,31 +591,6 @@ $sddl = (Get-Acl -LiteralPath $env:HOGMAN_ACL_PATH).Sddl
     }
 
     Ok(())
-}
-
-#[cfg(windows)]
-fn windows_powershell_command(script: &str) -> std::process::Command {
-    let mut cmd = std::process::Command::new(resolve_windows_powershell_exe());
-    // Clear inherited `PSModulePath` so Windows PowerShell 5.1 does not pick up incompatible
-    // PowerShell 7 (`pwsh`) modules that break `Microsoft.PowerShell.Security` (`Get-Acl`/`Set-Acl`).
-    cmd.env_remove("PSModulePath")
-        .args(["-NoProfile", "-NonInteractive", "-Command", script]);
-    cmd
-}
-
-#[cfg(windows)]
-fn resolve_windows_powershell_exe() -> PathBuf {
-    if let Some(sys_root) = std::env::var_os("SystemRoot").filter(|v| !v.is_empty()) {
-        let candidate = PathBuf::from(sys_root)
-            .join("System32")
-            .join("WindowsPowerShell")
-            .join("v1.0")
-            .join("powershell.exe");
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
-    PathBuf::from("powershell.exe")
 }
 
 /// Verifies staging directory owner SID and DACL on Windows before creating temporary update files
@@ -846,5 +721,142 @@ mod tests {
             verify_windows_owner_only_sddl("", OWNER_SID).is_err(),
             "malformed empty SDDL must fail closed"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn live_windows_owner_only_dacl_roundtrip_icacls_and_open_handle_coexistence() {
+        use std::fs::{self, OpenOptions};
+        use std::io::Write;
+        use std::process::Command;
+
+        use super::{
+            apply_windows_owner_only_dacl, verify_windows_owner_only_dacl,
+            verify_windows_path_and_ancestors_acl,
+        };
+
+        let mut nonce = [0u8; 8];
+        rand::fill(&mut nonce);
+        let root = std::env::temp_dir().join(format!(
+            "hogman-win-acl-test-{}-{}",
+            std::process::id(),
+            hex::encode(nonce)
+        ));
+        fs::create_dir_all(&root).expect("create temp test dir");
+
+        let file_path = root.join("secret.lock");
+        {
+            let mut f = fs::File::create(&file_path).expect("create test file");
+            f.write_all(b"lock-contents").expect("write test file");
+        }
+
+        // 1. Directory round-trip: apply -> read back SDDL -> verify -> check `icacls`.
+        apply_windows_owner_only_dacl(&root).expect("apply owner-only DACL on dir");
+        let dir_sddl =
+            hogman_win_proc::read_path_sddl(&root, true).expect("read dir SDDL via Win32");
+        assert!(
+            dir_sddl.contains("D:P"),
+            "dir SDDL must contain protected D:P flag, got: {dir_sddl}"
+        );
+        assert!(
+            dir_sddl.contains(";OICI;FA;;;"),
+            "dir SDDL must set OICI inheritance flags, got: {dir_sddl}"
+        );
+        verify_windows_owner_only_dacl(&root).expect("verify owner-only DACL on dir");
+
+        let icacls_dir = Command::new("icacls")
+            .arg(&root)
+            .output()
+            .expect("run icacls on dir");
+        assert!(
+            icacls_dir.status.success(),
+            "icacls dir failed: {}",
+            String::from_utf8_lossy(&icacls_dir.stderr)
+        );
+        let dir_out = String::from_utf8_lossy(&icacls_dir.stdout);
+        assert!(
+            dir_out.contains("(OI)(CI)(F)"),
+            "expected (OI)(CI)(F) in icacls dir output, got:\n{dir_out}"
+        );
+        assert!(
+            !dir_out.contains("(I)"),
+            "protected dir DACL must not contain inherited (I) ACEs, got:\n{dir_out}"
+        );
+        assert!(
+            !dir_out.contains("Everyone"),
+            "owner-only dir DACL must not grant Everyone, got:\n{dir_out}"
+        );
+
+        // 2. File round-trip: apply -> read back SDDL -> verify -> check `icacls` (no OI/CI).
+        apply_windows_owner_only_dacl(&file_path).expect("apply owner-only DACL on file");
+        let file_sddl =
+            hogman_win_proc::read_path_sddl(&file_path, true).expect("read file SDDL via Win32");
+        assert!(
+            file_sddl.contains("D:P"),
+            "file SDDL must contain protected D:P flag, got: {file_sddl}"
+        );
+        assert!(
+            !file_sddl.contains("OICI"),
+            "file SDDL must NOT carry OICI inheritance flags, got: {file_sddl}"
+        );
+        verify_windows_owner_only_dacl(&file_path).expect("verify owner-only DACL on file");
+
+        let icacls_file = Command::new("icacls")
+            .arg(&file_path)
+            .output()
+            .expect("run icacls on file");
+        assert!(icacls_file.status.success());
+        let file_out = String::from_utf8_lossy(&icacls_file.stdout);
+        assert!(
+            !file_out.contains("(OI)") && !file_out.contains("(CI)") && !file_out.contains("(I)"),
+            "file DACL must have no (OI), (CI), or inherited (I) ACEs, got:\n{file_out}"
+        );
+
+        // 3. Ancestor walk check succeeds on locked-down file & parent dir.
+        verify_windows_path_and_ancestors_acl(&file_path, true)
+            .expect("ancestor ACL check must succeed");
+
+        // 4. Open-handle coexistence: while a read/write File handle is open (as with
+        //    `.state.lock` / `daemon.lock`), apply + verify must succeed without sharing violations.
+        let open_handle = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&file_path)
+            .expect("open concurrent handle on file");
+        apply_windows_owner_only_dacl(&file_path)
+            .expect("apply_windows_owner_only_dacl must coexist with open File handle");
+        verify_windows_owner_only_dacl(&file_path)
+            .expect("verify_windows_owner_only_dacl must coexist with open File handle");
+        drop(open_handle);
+
+        // 5. Negative test: grant Everyone:(R) via numeric SID *S-1-1-0 -> verify fails closed
+        //    -> re-apply strips Everyone -> verify passes again.
+        let grant_everyone = Command::new("icacls")
+            .arg(&file_path)
+            .args(["/grant", "*S-1-1-0:(R)"])
+            .output()
+            .expect("run icacls /grant *S-1-1-0:(R)");
+        assert!(
+            grant_everyone.status.success(),
+            "icacls /grant failed: {}",
+            String::from_utf8_lossy(&grant_everyone.stderr)
+        );
+        assert!(
+            verify_windows_owner_only_dacl(&file_path).is_err(),
+            "owner-only DACL verification MUST fail closed when Everyone:(R) is present"
+        );
+
+        apply_windows_owner_only_dacl(&file_path)
+            .expect("re-applying owner-only DACL must strip Everyone");
+        let after_sddl = hogman_win_proc::read_path_sddl(&file_path, true)
+            .expect("read SDDL after re-apply");
+        assert!(
+            !after_sddl.contains(";;;WD)") && !after_sddl.contains(";;;S-1-1-0)"),
+            "Everyone ACE must be stripped after re-apply, got: {after_sddl}"
+        );
+        verify_windows_owner_only_dacl(&file_path)
+            .expect("verification must pass again after stripping Everyone");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

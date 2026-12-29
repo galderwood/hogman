@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use url::Url;
 
@@ -11,6 +11,7 @@ use hogman_dag::{
     sign_device_pop, wrap_gmk,
 };
 
+#[cfg(unix)]
 use super::fs_security::atomic_write_private;
 use super::*;
 
@@ -84,6 +85,7 @@ fn quarantine_zeroes_gmk_and_preserves_identity_and_recovery_pin() {
         pending_notices: Vec::new(),
         notified_member_devices: std::collections::BTreeSet::new(),
         notified_member_devices_seeded: false,
+        owner_vault_sealed: false,
         gmk: None,
     };
     rec.set_gmk(gmk).expect("set gmk");
@@ -4031,9 +4033,9 @@ fn perf003_validated_authority_cache_hit_invalidation_security_and_freshness_rec
         .get_or_load_readonly(&store, &rec2)
         .expect_err("symlink swap MUST fail closed");
     assert!(
-        symlink_err.to_string().contains("O_NOFOLLOW")
+        symlink_err.to_string().contains("symlink")
             || symlink_err.to_string().contains("non-regular"),
-        "expected O_NOFOLLOW/non-regular error on symlink swap, got: {symlink_err}"
+        "expected symlink/non-regular error on symlink swap, got: {symlink_err}"
     );
     std::fs::remove_file(&log_path).expect("unlink symlink");
     atomic_write_private(&log_path, &raw_log_bytes).expect("restore real log");
@@ -4124,6 +4126,825 @@ fn perf003_validated_authority_cache_hit_invalidation_security_and_freshness_rec
             .is_err(),
         "expired freshness attestation must fail closed against cached AuthorityState"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn phase0_centralized_keychain_factory_source_audit() {
+    fn visit_rs_files(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                visit_rs_files(&path, out);
+            } else if path.extension().and_then(|s| s.to_str()) == Some("rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    if !manifest_dir.is_dir() {
+        eprintln!("skipping source audit: relocated test binary without checkout");
+        return;
+    }
+    let src_root = manifest_dir.join("src");
+    let state_dir = src_root.join("state");
+    let mut files = Vec::new();
+    visit_rs_files(&src_root, &mut files);
+    assert!(
+        !files.is_empty(),
+        "source audit must inspect at least one .rs file under {}",
+        src_root.display()
+    );
+    files.sort();
+
+    for path in files {
+        if path.starts_with(&state_dir) {
+            continue;
+        }
+        let file_name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if file_name.contains("tests") {
+            continue;
+        }
+        let raw = std::fs::read_to_string(&path).expect("read source file");
+        let prod = raw
+            .find("\n#[cfg(test)]\nmod ")
+            .map_or(raw.as_str(), |idx| &raw[..idx]);
+        let non_comment: String = prod
+            .lines()
+            .filter(|l| !l.trim().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for forbidden in ["LocalFileKeychain::open(", "LocalFileKeychain::open_readonly("] {
+            assert!(
+                !non_comment.contains(forbidden),
+                "production file '{}' MUST use centralized keychain factories (open_hot_keychain / open_owner_vault / open_device_keychains) instead of `{forbidden}` (`I-137`)",
+                path.display()
+            );
+        }
+    }
+}
+
+#[test]
+fn phase0_owner_vault_inspect_unattended_locked_discovery_and_wipe() {
+    use super::{
+        HGO1_VAULT_MAGIC, OwnerCustodyKind, OwnerKeyAccess, OwnerKeySlot, OwnerKeyVault,
+        OwnerKeyVaultStore, open_owner_vault, open_owner_vault_readonly,
+    };
+
+    let dir = temp_dir("owner-vault-phase0");
+    let gid = GroupId::generate().unwrap();
+    let sk_owner = Ed25519SecretKey::generate().unwrap();
+    let pk_owner = sk_owner.public_key();
+    let other_pk = Ed25519SecretKey::generate().unwrap().public_key();
+    let owner_kem = HybridKemKeyPair::generate().unwrap();
+    let expected_ek_hash = hogman_dag::compute_owner_ek_hash(&owner_kem.public_key().unwrap()).unwrap();
+
+    // 1. Absent vault returns Absent without creating directories on readonly open.
+    let ro_empty = open_owner_vault_readonly(&dir);
+    let empty_info = ro_empty.inspect_owner_state(gid).unwrap();
+    assert_eq!(empty_info.custody, OwnerCustodyKind::Absent);
+    assert!(!empty_info.matches_active_owner(&pk_owner).unwrap());
+    assert!(matches!(
+        ro_empty.try_load_unattended(gid).unwrap(),
+        OwnerKeyAccess::Absent
+    ));
+    assert!(!dir.join("keys").exists());
+
+    // 2. Plaintext owner key + hybrid KEM: inspect returns public metadata; unattended unlocks
+    //    with redacted Debug output.
+    let vault = open_owner_vault(&dir).unwrap();
+    vault
+        .store_owner_secret(
+            &OwnerKeySlot::OwnerSigningKey(gid),
+            KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+            sk_owner.as_bytes(),
+        )
+        .unwrap();
+    let encoded_kem = encode_hybrid_kem_keypair(&owner_kem).unwrap();
+    vault
+        .store_owner_secret(
+            &OwnerKeySlot::OwnerHybridKem(gid),
+            KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+            &encoded_kem,
+        )
+        .unwrap();
+
+    let plain_info = vault.inspect_owner_state(gid).unwrap();
+    assert_eq!(plain_info.custody, OwnerCustodyKind::PlaintextFile);
+    assert!(plain_info.matches_active_owner(&pk_owner).unwrap());
+    assert!(!plain_info.matches_active_owner(&other_pk).unwrap());
+    assert_eq!(plain_info.active_owner_ek_hash, Some(expected_ek_hash));
+    assert!(OwnerKeyVault::discover_owned_group_ids(&dir).contains(&gid.to_hex()));
+
+    let access = vault.try_load_unattended(gid).unwrap();
+    let dbg_str = format!("{access:?}");
+    assert!(
+        dbg_str.contains("[REDACTED]"),
+        "UnlockedOwnerKeys Debug must redact sk_owner: {dbg_str}"
+    );
+    match access {
+        OwnerKeyAccess::Unlocked(keys) => {
+            assert_eq!(keys.sk_owner.public_key(), pk_owner);
+            assert!(keys.owner_kem.is_some());
+        }
+        other => panic!("expected Unlocked, got {other:?}"),
+    }
+
+    // 3. Sealed HGO1 owner-vault-<gid>.key returns PasswordSealed + OwnerKeyAccess::Locked
+    //    with authenticated pk_owner/owner_ek_hash metadata (zero decryption) and is discovered
+    //    by OwnerKeyVault::discover_owned_group_ids.
+    let gid_sealed = GroupId::generate().unwrap();
+    let sealed_sk = Ed25519SecretKey::generate().unwrap();
+    let sealed_kem = HybridKemKeyPair::generate().unwrap();
+    let sealed_ek_hash =
+        hogman_dag::compute_owner_ek_hash(&sealed_kem.public_key().unwrap()).unwrap();
+    let sealed_active =
+        super::hgo1::seal_active_hgo1_bundle(gid_sealed, &sealed_sk, Some(&sealed_kem), "test-owner-password-1")
+            .unwrap();
+    let sealed_pending = super::hgo1::seal_pending_hgo1_bundle(
+        gid_sealed,
+        2,
+        Some(&sealed_sk),
+        Some(&sealed_kem),
+        "test-owner-password-1",
+    )
+    .unwrap();
+    vault
+        .write_sealed_active_vault(gid_sealed, &sealed_active)
+        .unwrap();
+    vault
+        .write_sealed_pending_vault(gid_sealed, &sealed_pending)
+        .unwrap();
+
+    let sealed_info = vault.inspect_owner_state(gid_sealed).unwrap();
+    assert_eq!(sealed_info.custody, OwnerCustodyKind::PasswordSealed);
+    assert!(sealed_info.active_error.is_none());
+    assert!(sealed_info.matches_active_owner(&sealed_sk.public_key()).unwrap());
+    assert_eq!(sealed_info.active_owner_ek_hash, Some(sealed_ek_hash));
+    assert!(sealed_info.sealed_pending_vault);
+    assert!(sealed_info.has_staged_owner_signing_key());
+    assert!(matches!(
+        vault.try_load_unattended(gid_sealed).unwrap(),
+        OwnerKeyAccess::Locked(_)
+    ));
+    assert!(OwnerKeyVault::discover_owned_group_ids(&dir).contains(&gid_sealed.to_hex()));
+
+    // 4. Truncated/empty-map HGO1 and non-HGO1 owner-vault-<gid>.key both fail closed.
+    let mut empty_hgo1 = Vec::from(HGO1_VAULT_MAGIC.as_slice());
+    empty_hgo1.extend_from_slice(&[0xa0]);
+    super::fs_security::atomic_write_private(&vault.active_vault_path(gid_sealed), &empty_hgo1)
+        .unwrap();
+    assert!(
+        vault
+            .inspect_owner_state(gid_sealed)
+            .unwrap()
+            .matches_active_owner(&pk_owner)
+            .is_err()
+    );
+    super::fs_security::atomic_write_private(&vault.active_vault_path(gid_sealed), b"BAD!data")
+        .unwrap();
+    let corrupt_info = vault.inspect_owner_state(gid_sealed).unwrap();
+    assert!(corrupt_info.matches_active_owner(&pk_owner).is_err());
+
+    // 5. delete_all_owner_keys_for_pen wipes both legacy and sealed vault files.
+    vault.delete_all_owner_keys_for_pen(gid).unwrap();
+    vault.delete_all_owner_keys_for_pen(gid_sealed).unwrap();
+    assert!(OwnerKeyVault::discover_owned_group_ids(&dir).is_empty());
+    assert!(!vault.active_vault_path(gid_sealed).exists());
+    assert!(!vault.pending_vault_path(gid_sealed).exists());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn phase2a_hot_key_backend_name_matches_platform_and_magic_header() {
+    use super::{HGDP1_HOT_KEY_MAGIC, hot_key_backend_name, open_hot_keychain_readonly};
+
+    assert_eq!(HGDP1_HOT_KEY_MAGIC, b"HGDP1");
+    #[cfg(windows)]
+    assert_eq!(hot_key_backend_name(), "windows-dpapi");
+    #[cfg(not(windows))]
+    assert_eq!(hot_key_backend_name(), "local-file");
+
+    let dir = temp_dir("hot-backend-label");
+    let ro = open_hot_keychain_readonly(&dir);
+    assert_eq!(ro.backend_name(), hot_key_backend_name());
+    assert!(!dir.exists());
+}
+
+#[cfg(windows)]
+#[test]
+fn live_windows_dpapi_hot_keychain_roundtrip_rename_cross_slot_and_tamper() {
+    use super::{
+        HGDP1_HOT_KEY_MAGIC, HotKeySlot, HotKeychainStore, KeySyncPolicy,
+        encode_hybrid_kem_keypair, open_hot_keychain, open_hot_keychain_readonly,
+    };
+
+    let dir = temp_dir("win-dpapi-hot");
+    let hot = open_hot_keychain(&dir).expect("open hot keychain");
+    assert_eq!(hot.backend_name(), "windows-dpapi");
+
+    let gid1 = GroupId::generate().unwrap();
+    let gid2 = GroupId::generate().unwrap();
+    let door_id = [0xABu8; 16];
+
+    let seed = [0x33u8; 32];
+    let gmk = [0x44u8; 32];
+    let dev_kem = HybridKemKeyPair::generate().unwrap();
+    let dev_kem_bytes = encode_hybrid_kem_keypair(&dev_kem).unwrap();
+    let mut door_bytes = Vec::with_capacity(dev_kem_bytes.len() + 32);
+    door_bytes.extend_from_slice(&dev_kem_bytes);
+    door_bytes.extend_from_slice(&[0x55u8; 32]);
+
+    let entries: Vec<(HotKeySlot, Vec<u8>)> = vec![
+        (HotKeySlot::DeviceTransportMasterSeed, seed.to_vec()),
+        (HotKeySlot::DeviceHybridKem(gid1), dev_kem_bytes.to_vec()),
+        (HotKeySlot::PenGmk(gid1), gmk.to_vec()),
+        (HotKeySlot::DoorHybridKem(door_id), door_bytes),
+    ];
+
+    // 1. Store all 4 hot key classes, verify raw files carry HGDP1 magic and hide plaintext,
+    //    and round-trip cleanly.
+    for (slot, plain) in &entries {
+        hot.store_hot_secret(slot, KeySyncPolicy::ThisDeviceOnlyNonSynchronizable, plain)
+            .expect("store hot secret via Windows DPAPI");
+        let file_path = dir.join("keys").join(format!("{}.key", slot.slot_id()));
+        let raw = std::fs::read(&file_path).expect("read raw DPAPI file");
+        assert!(
+            raw.starts_with(HGDP1_HOT_KEY_MAGIC),
+            "hot slot '{}' must start with HGDP1 magic",
+            slot.slot_id()
+        );
+        assert!(raw.len() > HGDP1_HOT_KEY_MAGIC.len());
+        assert!(
+            !raw.windows(plain.len().min(32))
+                .any(|w| w == &plain[..plain.len().min(32)]),
+            "raw DPAPI file for '{}' must not expose plaintext secret bytes",
+            slot.slot_id()
+        );
+
+        let loaded = hot
+            .load_hot_secret(slot)
+            .expect("load hot secret")
+            .expect("hot secret present");
+        assert_eq!(loaded.as_slice(), plain.as_slice());
+    }
+
+    // 2. Relocating state_dir (rename) MUST still decrypt all 4 hot slots cleanly because
+    //    state_dir is deliberately excluded from DPAPI entropy!
+    let moved_dir = temp_dir("win-dpapi-hot-moved");
+    let _ = std::fs::remove_dir_all(&moved_dir);
+    std::fs::rename(&dir, &moved_dir).expect("rename state_dir");
+    let moved_hot = open_hot_keychain_readonly(&moved_dir);
+    for (slot, plain) in &entries {
+        let loaded = moved_hot
+            .load_hot_secret(slot)
+            .expect("load hot secret after state_dir rename")
+            .expect("hot secret present after rename");
+        assert_eq!(loaded.as_slice(), plain.as_slice());
+    }
+
+    // 3. Cross-slot transplant (copying gid1's GMK DPAPI blob into gid2's GMK slot) MUST fail closed!
+    let gmk1_path = moved_dir
+        .join("keys")
+        .join(format!("{}.key", HotKeySlot::PenGmk(gid1).slot_id()));
+    let gmk2_path = moved_dir
+        .join("keys")
+        .join(format!("{}.key", HotKeySlot::PenGmk(gid2).slot_id()));
+    let gmk1_raw = std::fs::read(&gmk1_path).unwrap();
+    super::fs_security::atomic_write_private(&gmk2_path, &gmk1_raw).unwrap();
+    assert!(
+        moved_hot.load_hot_secret(&HotKeySlot::PenGmk(gid2)).is_err(),
+        "cross-slot DPAPI ciphertext transplant must fail closed"
+    );
+
+    // 4. Bit-flip tamper inside DPAPI ciphertext MUST fail closed!
+    let mut tampered = gmk1_raw.clone();
+    let flip_idx = HGDP1_HOT_KEY_MAGIC.len() + (tampered.len() - HGDP1_HOT_KEY_MAGIC.len()) / 2;
+    tampered[flip_idx] ^= 0x01;
+    super::fs_security::atomic_write_private(&gmk2_path, &tampered).unwrap();
+    assert!(
+        moved_hot.load_hot_secret(&HotKeySlot::PenGmk(gid2)).is_err(),
+        "tampered DPAPI ciphertext must fail closed"
+    );
+
+    // 5. Invalid non-HGDP1 payloads (wrong length, all-zero 32B, corrupt KEM, corrupt door CBOR)
+    //    MUST fail closed on both readonly and writable HotKeychain!
+    let writable_moved = open_hot_keychain(&moved_dir).expect("open writable moved");
+    super::fs_security::atomic_write_private(&gmk2_path, &[0x11u8; 31]).unwrap();
+    assert!(moved_hot.load_hot_secret(&HotKeySlot::PenGmk(gid2)).is_err());
+    assert!(writable_moved.load_hot_secret(&HotKeySlot::PenGmk(gid2)).is_err());
+
+    super::fs_security::atomic_write_private(&gmk2_path, &[0u8; 32]).unwrap();
+    assert!(moved_hot.load_hot_secret(&HotKeySlot::PenGmk(gid2)).is_err());
+    assert!(writable_moved.load_hot_secret(&HotKeySlot::PenGmk(gid2)).is_err());
+
+    // 6. Empty or corrupt HGDP1 envelope MUST ALWAYS fail closed (never fall through to legacy)!
+    super::fs_security::atomic_write_private(&gmk2_path, HGDP1_HOT_KEY_MAGIC).unwrap();
+    assert!(moved_hot.load_hot_secret(&HotKeySlot::PenGmk(gid2)).is_err());
+    assert!(writable_moved.load_hot_secret(&HotKeySlot::PenGmk(gid2)).is_err());
+
+    let mut bad_hgdp1 = HGDP1_HOT_KEY_MAGIC.to_vec();
+    bad_hgdp1.extend_from_slice(&[0xAAu8; 27]); // 32 bytes total starting with HGDP1!
+    super::fs_security::atomic_write_private(&gmk2_path, &bad_hgdp1).unwrap();
+    assert!(moved_hot.load_hot_secret(&HotKeySlot::PenGmk(gid2)).is_err());
+    assert!(writable_moved.load_hot_secret(&HotKeySlot::PenGmk(gid2)).is_err());
+
+    // 7. Delete wipes and removes the slot cleanly.
+    moved_hot
+        .delete_hot_secret(&HotKeySlot::PenGmk(gid1))
+        .expect("delete hot secret");
+    assert!(
+        moved_hot
+            .load_hot_secret(&HotKeySlot::PenGmk(gid1))
+            .unwrap()
+            .is_none()
+    );
+
+    let _ = std::fs::remove_dir_all(&moved_dir);
+}
+
+fn make_valid_legacy_door_secret_cbor(door_id: [u8; 16], group_id: GroupId) -> Vec<u8> {
+    use hogman_dag::pobox::{DoorKind, DoorOpenPayload, DoorSecret, POBOX_VERSION};
+    use hogman_dag::{CanonicalCbor, Ed25519Signature};
+
+    let sk_owner = Ed25519SecretKey::generate().unwrap();
+    let door_kp = HybridKemKeyPair::generate().unwrap();
+    let mut payload = DoorOpenPayload {
+        version: POBOX_VERSION,
+        door_id,
+        group_id,
+        genesis_hash: hogman_dag::EntryHash::from_bytes([0x22; 32]),
+        owner_epoch: 1,
+        pk_owner: sk_owner.public_key(),
+        genesis_pk_owner: None,
+        owner_ek_hash: None,
+        pen_slug: "legacypen".to_owned(),
+        pen_apex: hogman_dag::DEFAULT_PEN_APEX.to_owned(),
+        relay_urls: vec!["https://relay.example.net".to_owned()],
+        door_kind: DoorKind::JoinPen,
+        opener_pubkey: sk_owner.public_key(),
+        door_ek: door_kp.public_key().unwrap(),
+        opened_at_unix: 1_750_000_000,
+        expires_at_unix: 1_750_003_600,
+        max_drops: 100,
+        sig: Ed25519Signature([0u8; 64]),
+    };
+    payload.sign(&sk_owner).unwrap();
+    let stored = super::StoredDoorSecret {
+        door_id,
+        group_id,
+        door_dk: encode_hybrid_kem_keypair(&door_kp).unwrap().to_vec(),
+        door_secret: DoorSecret::from_bytes([0x99u8; 16]),
+        expires_at_unix: 1_750_003_600,
+        door_open_payload_cbor: payload.to_canonical_cbor().unwrap(),
+    };
+    stored.to_canonical_cbor().unwrap().to_vec()
+}
+
+#[test]
+fn validate_legacy_hot_key_format_enforces_exact_per_slot_formats() {
+    use super::{
+        HGDP1_HOT_KEY_MAGIC, HotKeySlot, parse_hot_key_slot_filename,
+        validate_legacy_hot_key_format,
+    };
+
+    let gid = GroupId::generate().unwrap();
+    let door_id = [0x42u8; 16];
+    let other_door_id = [0x43u8; 16];
+
+    // Filename parser covers all 4 hot slots and rejects non-hot / malformed names.
+    assert_eq!(
+        parse_hot_key_slot_filename("transport-master-seed.key"),
+        Some(HotKeySlot::DeviceTransportMasterSeed)
+    );
+    assert_eq!(
+        parse_hot_key_slot_filename(&format!("device-hybrid-kem-{}.key", gid.to_hex())),
+        Some(HotKeySlot::DeviceHybridKem(gid))
+    );
+    assert_eq!(
+        parse_hot_key_slot_filename(&format!("pen-gmk-{}.key", gid.to_hex())),
+        Some(HotKeySlot::PenGmk(gid))
+    );
+    assert_eq!(
+        parse_hot_key_slot_filename(&format!("door-hybrid-kem-{}.key", hex::encode(door_id))),
+        Some(HotKeySlot::DoorHybridKem(door_id))
+    );
+    assert_eq!(
+        parse_hot_key_slot_filename(&format!("owner-sk-{}.key", gid.to_hex())),
+        None
+    );
+    assert_eq!(
+        parse_hot_key_slot_filename("pen-gmk-nothex.key"),
+        None
+    );
+
+    // 1. DeviceTransportMasterSeed & PenGmk: exact 32 non-zero bytes, never HGDP1-prefixed.
+    let valid_seed = [0x11u8; 32];
+    validate_legacy_hot_key_format(&HotKeySlot::DeviceTransportMasterSeed, &valid_seed)
+        .expect("32 non-zero bytes valid for seed");
+    validate_legacy_hot_key_format(&HotKeySlot::PenGmk(gid), &valid_seed)
+        .expect("32 non-zero bytes valid for GMK");
+
+    let mut hgdp1_32 = HGDP1_HOT_KEY_MAGIC.to_vec();
+    hgdp1_32.extend_from_slice(&[0xAAu8; 27]);
+    for slot in [HotKeySlot::DeviceTransportMasterSeed, HotKeySlot::PenGmk(gid)] {
+        assert!(validate_legacy_hot_key_format(&slot, &[]).is_err());
+        assert!(validate_legacy_hot_key_format(&slot, &[0x11u8; 31]).is_err());
+        assert!(validate_legacy_hot_key_format(&slot, &[0x11u8; 33]).is_err());
+        assert!(validate_legacy_hot_key_format(&slot, &[0u8; 32]).is_err());
+        assert!(
+            validate_legacy_hot_key_format(&slot, &hgdp1_32).is_err(),
+            "32-byte payload starting with HGDP1 MUST never pass legacy validator"
+        );
+    }
+
+    // 2. DeviceHybridKem: exact 3650-byte validated X25519 + ML-KEM-768 keypair.
+    let dev_kem = HybridKemKeyPair::generate().unwrap();
+    let dev_kem_bytes = encode_hybrid_kem_keypair(&dev_kem).unwrap();
+    validate_legacy_hot_key_format(&HotKeySlot::DeviceHybridKem(gid), &dev_kem_bytes)
+        .expect("valid hybrid KEM passes");
+    let mut bad_kem = dev_kem_bytes.to_vec();
+    bad_kem[100] ^= 0x01; // corrupt ML-KEM dk -> consistency check fails
+    assert!(validate_legacy_hot_key_format(&HotKeySlot::DeviceHybridKem(gid), &bad_kem).is_err());
+    assert!(
+        validate_legacy_hot_key_format(&HotKeySlot::DeviceHybridKem(gid), &dev_kem_bytes[..100])
+            .is_err()
+    );
+
+    // 3. DoorHybridKem: canonical StoredDoorSecret CBOR + matching door_id + valid KEM + DoorOpenPayload.
+    let valid_door = make_valid_legacy_door_secret_cbor(door_id, gid);
+    validate_legacy_hot_key_format(&HotKeySlot::DoorHybridKem(door_id), &valid_door)
+        .expect("valid canonical StoredDoorSecret passes");
+    assert!(
+        validate_legacy_hot_key_format(&HotKeySlot::DoorHybridKem(other_door_id), &valid_door)
+            .is_err(),
+        "door_id mismatch must fail"
+    );
+    assert!(
+        validate_legacy_hot_key_format(&HotKeySlot::DoorHybridKem(door_id), b"not-cbor").is_err()
+    );
+    let mut corrupt_door = valid_door.clone();
+    corrupt_door.push(0x00); // trailing byte -> non-canonical CBOR
+    assert!(
+        validate_legacy_hot_key_format(&HotKeySlot::DoorHybridKem(door_id), &corrupt_door).is_err()
+    );
+    // StoredDoorSecret with invalid dummy door_dk must fail closed!
+    let mut decoded = super::StoredDoorSecret::from_canonical_cbor(&valid_door).unwrap();
+    decoded.door_dk = vec![0xAAu8; 64];
+    let bad_dk_cbor = decoded.to_canonical_cbor().unwrap();
+    assert!(
+        validate_legacy_hot_key_format(&HotKeySlot::DoorHybridKem(door_id), &bad_dk_cbor).is_err()
+    );
+}
+
+#[test]
+fn cleanup_stray_slot_temp_files_removes_only_matching_slot_temps() {
+    use std::time::{Duration, SystemTime};
+
+    use super::{
+        HotKeySlot, cleanup_stray_slot_temp_files, cleanup_stray_slot_temp_files_older_than,
+    };
+
+    let dir = temp_dir("stray-temp-cleanup");
+    let keys_dir = dir.join("keys");
+    super::fs_security::ensure_private_dir(&keys_dir).unwrap();
+
+    let gid = GroupId::generate().unwrap();
+    let seed_slot = HotKeySlot::DeviceTransportMasterSeed;
+    let gmk_slot = HotKeySlot::PenGmk(gid);
+
+    let stale_seed_1 = keys_dir.join(".transport-master-seed.key.tmp-0123456789abcdef");
+    let stale_seed_2 = keys_dir.join(".transport-master-seed.key.tmp-deadbeefcafebabe");
+    let fresh_seed = keys_dir.join(".transport-master-seed.key.tmp-feedface12345678");
+    let stale_gmk = keys_dir.join(format!(".{}.key.tmp-1122334455667788", gmk_slot.slot_id()));
+    let real_seed = keys_dir.join("transport-master-seed.key");
+    let non_hex_unrelated = keys_dir.join(".transport-master-seed.key.tmp-nothex!");
+    let matching_dir = keys_dir.join(".transport-master-seed.key.tmp-aaaa1111bbbb2222");
+
+    for p in [
+        &stale_seed_1,
+        &stale_seed_2,
+        &fresh_seed,
+        &stale_gmk,
+        &real_seed,
+        &non_hex_unrelated,
+    ] {
+        super::fs_security::atomic_write_private(p, b"test-bytes").unwrap();
+    }
+    std::fs::create_dir(&matching_dir).unwrap();
+
+    // Backdate stale files by 120s (> STRAY_SLOT_TEMP_MIN_AGE = 60s), leaving fresh_seed recent.
+    let stale_time = SystemTime::now() - Duration::from_secs(120);
+    for p in [&stale_seed_1, &stale_seed_2, &stale_gmk] {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(p)
+            .unwrap()
+            .set_modified(stale_time)
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    let (symlink_target, matching_symlink) = {
+        let target = dir.join("do-not-delete.dat");
+        std::fs::write(&target, b"keep-me").unwrap();
+        let link = keys_dir.join(".transport-master-seed.key.tmp-cccc3333dddd4444");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        (target, link)
+    };
+
+    // Default 60s age guard removes ONLY stale matching regular files, preserving fresh temp!
+    let removed = cleanup_stray_slot_temp_files(&keys_dir, &seed_slot).unwrap();
+    assert_eq!(removed, 2);
+    assert!(!stale_seed_1.exists());
+    assert!(!stale_seed_2.exists());
+    assert!(
+        fresh_seed.exists(),
+        "fresh (<60s) in-flight temp file MUST NOT be deleted by default age guard"
+    );
+    assert!(stale_gmk.exists(), "other slot's temp file must remain untouched");
+    assert!(real_seed.exists(), "live slot file must remain untouched");
+    assert!(
+        non_hex_unrelated.exists(),
+        "non-hex unrelated file must remain untouched"
+    );
+    assert!(
+        matching_dir.is_dir(),
+        "directory matching temp naming pattern must never be removed"
+    );
+    #[cfg(unix)]
+    {
+        assert!(matching_symlink.symlink_metadata().is_ok());
+        assert_eq!(std::fs::read(&symlink_target).unwrap(), b"keep-me");
+    }
+
+    // With min_age = Duration::ZERO, the fresh regular temp IS removed while non-regular/other
+    // entries remain untouched.
+    let removed_zero =
+        cleanup_stray_slot_temp_files_older_than(&keys_dir, &seed_slot, Duration::ZERO).unwrap();
+    assert_eq!(removed_zero, 1);
+    assert!(!fresh_seed.exists());
+    assert!(stale_gmk.exists());
+    assert!(real_seed.exists());
+    assert!(non_hex_unrelated.exists());
+    assert!(matching_dir.is_dir());
+    #[cfg(unix)]
+    {
+        assert!(matching_symlink.symlink_metadata().is_ok());
+        assert_eq!(std::fs::read(&symlink_target).unwrap(), b"keep-me");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(windows)]
+#[test]
+fn live_windows_legacy_plaintext_one_time_migration_stray_temp_dacl_and_readonly() {
+    use std::time::{Duration, SystemTime};
+
+    use super::{
+        HGDP1_HOT_KEY_MAGIC, HotKeySlot, HotKeychainStore, encode_hybrid_kem_keypair,
+        open_hot_keychain, open_hot_keychain_readonly,
+    };
+
+    let dir = temp_dir("win-legacy-migrate");
+    let keys_dir = dir.join("keys");
+    super::fs_security::ensure_private_dir(&keys_dir).unwrap();
+
+    let gid = GroupId::generate().unwrap();
+    let door_id = [0x5Au8; 16];
+
+    let seed = [0x71u8; 32];
+    let gmk = [0x82u8; 32];
+    let dev_kem = HybridKemKeyPair::generate().unwrap();
+    let dev_kem_bytes = encode_hybrid_kem_keypair(&dev_kem).unwrap().to_vec();
+    let door_cbor = make_valid_legacy_door_secret_cbor(door_id, gid);
+
+    let entries: Vec<(HotKeySlot, Vec<u8>)> = vec![
+        (HotKeySlot::DeviceTransportMasterSeed, seed.to_vec()),
+        (HotKeySlot::DeviceHybridKem(gid), dev_kem_bytes),
+        (HotKeySlot::PenGmk(gid), gmk.to_vec()),
+        (HotKeySlot::DoorHybridKem(door_id), door_cbor),
+    ];
+
+    // Seed all 4 legacy raw plaintext hot-key files + both a stale (>60s) and fresh (<60s) stray temp.
+    for (slot, raw) in &entries {
+        let path = keys_dir.join(format!("{}.key", slot.slot_id()));
+        super::fs_security::atomic_write_private(&path, raw).unwrap();
+    }
+    let stale_stray_tmp = keys_dir.join(".transport-master-seed.key.tmp-deadbeef01234567");
+    let fresh_stray_tmp = keys_dir.join(".transport-master-seed.key.tmp-feedface89abcdef");
+    super::fs_security::atomic_write_private(&stale_stray_tmp, b"interrupted-partial-write")
+        .unwrap();
+    super::fs_security::atomic_write_private(&fresh_stray_tmp, b"concurrent-inflight-write")
+        .unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&stale_stray_tmp)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(120))
+        .unwrap();
+
+    // 1. Readonly HotKeychain loads all 4 legacy files WITHOUT mutating disk or deleting stray temps!
+    let ro = open_hot_keychain_readonly(&dir);
+    for (slot, expected) in &entries {
+        let loaded = ro
+            .load_hot_secret(slot)
+            .expect("readonly legacy load must succeed")
+            .expect("legacy slot present");
+        assert_eq!(loaded.as_slice(), expected.as_slice());
+
+        let disk_raw = std::fs::read(keys_dir.join(format!("{}.key", slot.slot_id()))).unwrap();
+        assert_eq!(
+            disk_raw.as_slice(),
+            expected.as_slice(),
+            "readonly load MUST NOT rewrite disk file for {}",
+            slot.slot_id()
+        );
+        assert!(!disk_raw.starts_with(HGDP1_HOT_KEY_MAGIC));
+    }
+    assert!(
+        stale_stray_tmp.exists() && fresh_stray_tmp.exists(),
+        "readonly load MUST NOT touch stray temp files"
+    );
+
+    // 2. Writable HotKeychain performs strict one-time migration on load:
+    //    cleans stale (>60s) stray temp, preserves fresh (<60s) temp, wraps in HGDP1 DPAPI with
+    //    protected DACL, and re-reads + ct_eq verifies!
+    let rw = open_hot_keychain(&dir).expect("open writable HotKeychain");
+    for (slot, expected) in &entries {
+        let loaded = rw
+            .load_hot_secret(slot)
+            .expect("writable legacy migration must succeed")
+            .expect("migrated slot present");
+        assert_eq!(loaded.as_slice(), expected.as_slice());
+
+        let path = keys_dir.join(format!("{}.key", slot.slot_id()));
+        let disk_raw = std::fs::read(&path).unwrap();
+        assert!(
+            disk_raw.starts_with(HGDP1_HOT_KEY_MAGIC),
+            "migrated slot '{}' must start with HGDP1 magic",
+            slot.slot_id()
+        );
+        assert!(
+            !disk_raw
+                .windows(expected.len().min(32))
+                .any(|w| w == &expected[..expected.len().min(32)]),
+            "migrated DPAPI file '{}' must not leak plaintext",
+            slot.slot_id()
+        );
+        crate::service::windows_acl::verify_windows_owner_only_dacl(&path)
+            .expect("migrated HGDP1 file must pass Windows protected DACL verification");
+    }
+    assert!(
+        !stale_stray_tmp.exists(),
+        "writable migration must wipe and remove stale (>60s) stray temp files"
+    );
+    assert!(
+        fresh_stray_tmp.exists(),
+        "writable migration must NOT delete fresh (<60s) stray temp files"
+    );
+
+    // 3. Subsequent loads via BOTH readonly and writable HotKeychain decrypt the HGDP1 files identically!
+    for (slot, expected) in &entries {
+        let ro_after = ro
+            .load_hot_secret(slot)
+            .expect("readonly HGDP1 load")
+            .expect("slot present");
+        let rw_after = rw
+            .load_hot_secret(slot)
+            .expect("writable HGDP1 load")
+            .expect("slot present");
+        assert_eq!(ro_after.as_slice(), expected.as_slice());
+        assert_eq!(rw_after.as_slice(), expected.as_slice());
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(windows)]
+#[test]
+fn live_windows_long_path_over_260_atomic_write_and_dacl_verify() {
+    use std::os::windows::ffi::OsStrExt;
+
+    let root = temp_dir("win-long-path-atomic");
+    let mut deep_dir = root.clone();
+    for i in 0..5 {
+        deep_dir = deep_dir.join(format!(
+            "sealed-secrets-segment-{i}-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ));
+    }
+    let long_file = deep_dir.join("sealed-secret-0123456789abcdef0123456789abcdef.cbor");
+    let wide_len = long_file.as_os_str().encode_wide().count();
+    assert!(
+        wide_len > 260,
+        "expected >260-char canonical path, got {wide_len}: {}",
+        long_file.display()
+    );
+
+    let payload = b"long-path-atomic-write-private-secret-payload";
+    super::fs_security::atomic_write_private(&long_file, payload)
+        .expect("atomic_write_private must succeed on >260-char Windows path");
+    assert_eq!(std::fs::read(&long_file).unwrap(), payload);
+    crate::service::windows_acl::verify_windows_owner_only_dacl(&long_file)
+        .expect("verify_windows_owner_only_dacl must succeed on >260-char Windows file");
+    crate::service::windows_acl::verify_windows_owner_only_dacl(&deep_dir)
+        .expect("verify_windows_owner_only_dacl must succeed on >260-char Windows dir");
+
+    // Overwriting an existing >260-char private file also succeeds cleanly.
+    let payload2 = b"long-path-atomic-write-private-updated-payload";
+    super::fs_security::atomic_write_private(&long_file, payload2)
+        .expect("atomic_write_private overwrite must succeed on >260-char Windows path");
+    assert_eq!(std::fs::read(&long_file).unwrap(), payload2);
+    crate::service::windows_acl::verify_windows_owner_only_dacl(&long_file)
+        .expect("verify_windows_owner_only_dacl must pass after overwrite");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[cfg(windows)]
+#[test]
+fn live_windows_owner_vault_hgo1_and_plaintext_not_dpapi_wrapped() {
+    use super::{
+        HGDP1_HOT_KEY_MAGIC, HGO1_VAULT_MAGIC, HotKeySlot, HotKeychainStore, KeySyncPolicy,
+        OwnerCustodyKind, OwnerKeySlot, OwnerKeyVaultStore, open_device_keychains,
+    };
+
+    let dir = temp_dir("win-owner-not-dpapi");
+    let keychains = open_device_keychains(&dir).expect("open device keychains");
+
+    let gid_plain = GroupId::generate().unwrap();
+    let gid_sealed = GroupId::generate().unwrap();
+    let sk_plain = Ed25519SecretKey::generate().unwrap();
+    let sk_sealed = Ed25519SecretKey::generate().unwrap();
+    let gmk = [0x77u8; 32];
+
+    // Hot slot via DeviceKeychains uses Windows DPAPI (HGDP1).
+    keychains
+        .store_hot_secret(
+            &HotKeySlot::PenGmk(gid_plain),
+            KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+            &gmk,
+        )
+        .unwrap();
+    let gmk_raw = std::fs::read(
+        dir.join("keys")
+            .join(format!("{}.key", HotKeySlot::PenGmk(gid_plain).slot_id())),
+    )
+    .unwrap();
+    assert!(gmk_raw.starts_with(HGDP1_HOT_KEY_MAGIC));
+    assert_eq!(
+        keychains
+            .load_hot_secret(&HotKeySlot::PenGmk(gid_plain))
+            .unwrap()
+            .unwrap()
+            .as_slice(),
+        &gmk
+    );
+
+    // Default unsealed owner file stays raw 32-byte file under Windows protected DACL (NOT DPAPI).
+    keychains
+        .store_owner_secret(
+            &OwnerKeySlot::OwnerSigningKey(gid_plain),
+            KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+            sk_plain.as_bytes(),
+        )
+        .unwrap();
+    let owner_plain_raw = std::fs::read(
+        dir.join("keys")
+            .join(format!("owner-sk-{}.key", gid_plain.to_hex())),
+    )
+    .unwrap();
+    assert_eq!(owner_plain_raw.as_slice(), sk_plain.as_bytes());
+    assert!(!owner_plain_raw.starts_with(HGDP1_HOT_KEY_MAGIC));
+    assert_eq!(
+        keychains.inspect_owner_state(gid_plain).unwrap().custody,
+        OwnerCustodyKind::PlaintextFile
+    );
+
+    // Sealed HGO1 owner vault starts strictly with HGO1 (NEVER outer-wrapped in HGDP1 DPAPI).
+    let sealed_bytes =
+        super::hgo1::seal_active_hgo1_bundle(gid_sealed, &sk_sealed, None, "win-test-owner-pw-123")
+            .unwrap();
+    keychains
+        .write_sealed_active_owner_vault(gid_sealed, &sealed_bytes)
+        .unwrap();
+    let vault_raw = std::fs::read(
+        dir.join("keys")
+            .join(format!("owner-vault-{}.key", gid_sealed.to_hex())),
+    )
+    .unwrap();
+    assert!(vault_raw.starts_with(HGO1_VAULT_MAGIC));
+    assert!(!vault_raw.starts_with(HGDP1_HOT_KEY_MAGIC));
+    let info = keychains.inspect_owner_state(gid_sealed).unwrap();
+    assert_eq!(info.custody, OwnerCustodyKind::PasswordSealed);
+    assert_eq!(info.active_pk_owner, Some(sk_sealed.public_key()));
 
     let _ = std::fs::remove_dir_all(&dir);
 }

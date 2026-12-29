@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock, Weak};
 use std::time::Duration;
 
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 use anyhow::bail;
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
@@ -48,10 +48,12 @@ use tokio_util::sync::CancellationToken;
 #[cfg(unix)]
 use tracing::{debug, info, warn};
 
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 use hogman_dag::names::validate_pen_slug;
+#[cfg(unix)]
+use hogman_dag::AuthorityState;
 #[cfg(any(unix, test))]
-use hogman_dag::{AuthorityState, Ed25519PublicKey, GroupId};
+use hogman_dag::{Ed25519PublicKey, GroupId};
 #[cfg(any(unix, test))]
 use hogman_hostd::ssrf::unmap_ip;
 use hogman_hostd::stream_host::{
@@ -72,7 +74,7 @@ use hogman_net::stream::validate_stream_service_slug;
 use hogman_net::transport::{PeerEndpointAddr, PenTransport};
 
 use crate::game_client::GameProtocol;
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 use crate::game_client::verify_game_host_active;
 #[cfg(unix)]
 use crate::game_client::{
@@ -85,7 +87,7 @@ use crate::native_host::{
 };
 #[cfg(unix)]
 use crate::state::validate_control_plane_url;
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 use crate::state::{ClientStore, PenClientRecord, PenLifecycleStatus};
 #[cfg(unix)]
 use crate::stream_forward::{
@@ -137,6 +139,7 @@ pub const MAX_IPC_REQUEST_BYTES: usize = 16 * 1024;
 /// Maximum serialized byte size (including trailing newline) of a single [`DaemonIpcResponse`]
 /// or close notice frame (sized to carry up to 64 persistent + 64 ephemeral dials in `list_dials`
 /// and all registered listeners in `stream_list`).
+#[cfg_attr(not(unix), allow(dead_code))]
 pub const MAX_IPC_RESPONSE_BYTES: usize = 64 * 1024;
 
 /// Maximum number of explicit `direct_addrs` accepted in a `game_connect` request.
@@ -145,7 +148,11 @@ pub const MAX_GAME_IPC_DIRECT_ADDRS: usize = 16;
 /// Maximum number of explicit `allowed_peer_ids_hex` accepted in a `stream_listen` request.
 pub const MAX_STREAM_LISTEN_ALLOWED_PEERS: usize = 128;
 
+/// Maximum number of `recipient_device_pubkeys_hex` accepted in a single `wake_notify` request.
+pub const MAX_WAKE_NOTIFY_DEVICES: usize = 64;
+
 /// Server-side timeout for reading a single newline-delimited [`DaemonIpcRequest`].
+#[cfg_attr(not(unix), allow(dead_code))]
 pub const IPC_REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Client-side timeout for connecting to `ipc.sock` and writing the request frame.
@@ -326,6 +333,13 @@ pub enum DaemonIpcRequest {
     ReloadStreams { group_id_hex: String },
     /// Immediate reconciliation nudge after writing `<state_dir>/pens/<gid>/dials.json`.
     ReloadDials { group_id_hex: String },
+    /// Post-upload wake handoff from `hogman msg` CLI to the running daemon's `WakeDispatcher`
+    /// (Design v2.1 §7.1). Carries ONLY `group_id_hex` and accepted recipient device pubkeys —
+    /// zero webhook URLs, headers, tokens, or message payloads.
+    WakeNotify {
+        group_id_hex: String,
+        recipient_device_pubkeys_hex: Vec<String>,
+    },
     /// Host-only read-only subscription to the daemon's in-memory metadata event bus
     /// (used by `hogman inbox --watch` and `hogman events` with partitioned permit pools,
     /// without requiring `api.sock` or `daemon.lock`).
@@ -418,6 +432,20 @@ impl DaemonIpcResponse {
 
     /// Constructs a successful `reload_streams` / `reload_dials` response.
     pub fn ok_reload() -> Self {
+        Self {
+            ok: true,
+            local_tcp_addr: None,
+            local_udp_addr: None,
+            local_unix_path: None,
+            relayed: None,
+            services: None,
+            dials: None,
+            error: None,
+        }
+    }
+
+    /// Constructs a successful `wake_notify` ack (`{"ok":true}`).
+    pub fn ok_wake_notify() -> Self {
         Self {
             ok: true,
             local_tcp_addr: None,
@@ -570,13 +598,55 @@ pub(crate) struct ValidatedStreamDialRequest {
 
 #[cfg(any(unix, test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ValidatedWakeNotifyRequest {
+    pub group_id: GroupId,
+    pub recipient_devices: Vec<Ed25519PublicKey>,
+}
+
+#[cfg(any(unix, test))]
+pub(crate) fn validate_wake_notify_fields(
+    group_id_hex: String,
+    recipient_device_pubkeys_hex: Vec<String>,
+) -> Result<ValidatedWakeNotifyRequest, String> {
+    let group_id =
+        GroupId::from_hex(&group_id_hex).map_err(|err| format!("invalid group_id_hex: {err}"))?;
+    if recipient_device_pubkeys_hex.is_empty() {
+        return Err(
+            "wake_notify requires at least one device in recipient_device_pubkeys_hex".to_owned(),
+        );
+    }
+    if recipient_device_pubkeys_hex.len() > MAX_WAKE_NOTIFY_DEVICES {
+        return Err(format!(
+            "recipient_device_pubkeys_hex count {} exceeds maximum ({MAX_WAKE_NOTIFY_DEVICES})",
+            recipient_device_pubkeys_hex.len()
+        ));
+    }
+    let mut recipient_devices = Vec::with_capacity(recipient_device_pubkeys_hex.len());
+    let mut seen = std::collections::BTreeSet::new();
+    for raw_hex in recipient_device_pubkeys_hex {
+        let pk = Ed25519PublicKey::from_hex(&raw_hex)
+            .map_err(|err| format!("invalid recipient_device_pubkeys_hex entry: {err}"))?;
+        pk.validate()
+            .map_err(|err| format!("invalid recipient device pubkey: {err}"))?;
+        if seen.insert(pk) {
+            recipient_devices.push(pk);
+        }
+    }
+    Ok(ValidatedWakeNotifyRequest {
+        group_id,
+        recipient_devices,
+    })
+}
+
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ValidatedEventsFilter {
     All,
     GroupId(GroupId),
     PenSlug(String),
 }
 
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 pub(crate) fn validate_events_fields(
     group_id_hex: Option<String>,
     pen_slug: Option<String>,
@@ -885,7 +955,7 @@ pub(crate) fn validate_stream_dial_fields(
 
 /// Loads and cryptographically verifies the pen's Genesis-pinned Layer-0 [`AuthorityState`]
 /// by `group_id`, rejecting Quarantined, PendingDelete, Frozen, or unknown pens.
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 pub(crate) fn verify_active_pen_authority_by_group_id(
     store: &mut ClientStore,
     group_id: &GroupId,
@@ -897,7 +967,8 @@ pub(crate) fn verify_active_pen_authority_by_group_id(
         PenLifecycleStatus::Active => {}
         PenLifecycleStatus::Quarantined { .. } => {
             bail!(
-                "pen '{}' is Quarantined; run `hogman recover` before connecting",
+                "pen '{}' is quarantined; run `hogman recover --pen {}` before connecting",
+                rec.pen_slug,
                 rec.pen_slug
             );
         }
@@ -910,7 +981,8 @@ pub(crate) fn verify_active_pen_authority_by_group_id(
         }
         PenLifecycleStatus::Frozen { .. } => {
             bail!(
-                "pen '{}' is frozen due to active-epoch equivocation",
+                "pen '{}' is frozen due to a security conflict; run `hogman recover --pen {}` with your 24-word recovery phrase",
+                rec.pen_slug,
                 rec.pen_slug
             );
         }
@@ -919,14 +991,15 @@ pub(crate) fn verify_active_pen_authority_by_group_id(
         .load_pen_authority_log(&rec.group_id)?
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "no verified local Layer-0 authority log found for pen '{}'; run `hogman sync --pen {}` first",
+                "no local pen state found for '{}'; run `hogman sync --pen {}` first",
                 rec.pen_slug,
                 rec.pen_slug
             )
         })?;
     if state.is_frozen() {
         bail!(
-            "pen '{}' is frozen due to active-epoch equivocation",
+            "pen '{}' is frozen due to a security conflict; run `hogman recover --pen {}` with your 24-word recovery phrase",
+            rec.pen_slug,
             rec.pen_slug
         );
     }
@@ -942,7 +1015,7 @@ pub(crate) fn verify_active_pen_authority_by_group_id(
 
 /// Loads and cryptographically verifies the pen's Genesis-pinned Layer-0 [`AuthorityState`]
 /// by `group_id`, enforcing `state.is_host_active(host_pubkey)` fail-closed.
-#[cfg(any(unix, test))]
+#[cfg(unix)]
 pub(crate) fn verify_pen_active_host_by_group_id(
     store: &mut ClientStore,
     group_id: &GroupId,
@@ -1541,6 +1614,20 @@ async fn handle_ipc_connection(
             handle_reload_dials(group_id_hex, reader, write_half, inner).await;
             drop(handshake_permit);
         }
+        DaemonIpcRequest::WakeNotify {
+            group_id_hex,
+            recipient_device_pubkeys_hex,
+        } => {
+            handle_wake_notify(
+                group_id_hex,
+                recipient_device_pubkeys_hex,
+                reader,
+                write_half,
+                inner,
+            )
+            .await;
+            drop(handshake_permit);
+        }
         DaemonIpcRequest::StreamDial {
             group_id_hex,
             service,
@@ -2105,6 +2192,50 @@ async fn handle_reload_dials(
             send_error_and_drain(&mut write_half, &mut reader, &err.to_string()).await;
         }
     }
+}
+
+#[cfg(unix)]
+async fn handle_wake_notify(
+    group_id_hex: String,
+    recipient_device_pubkeys_hex: Vec<String>,
+    mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+    mut write_half: tokio::net::unix::OwnedWriteHalf,
+    inner: Arc<DaemonInner>,
+) {
+    let validated = match validate_wake_notify_fields(group_id_hex, recipient_device_pubkeys_hex) {
+        Ok(v) => v,
+        Err(err) => {
+            send_error_and_drain(&mut write_half, &mut reader, &err).await;
+            return;
+        }
+    };
+    let is_active = inner
+        .active_pens
+        .lock()
+        .await
+        .contains_key(&validated.group_id);
+    if !is_active {
+        send_error_and_drain(
+            &mut write_half,
+            &mut reader,
+            &format!(
+                "pen {} is not active in hogman daemon",
+                validated.group_id.to_hex()
+            ),
+        )
+        .await;
+        return;
+    }
+    inner
+        .wake_dispatcher
+        .notify(validated.group_id, &validated.recipient_devices);
+    let _ = write_json_line(
+        &mut write_half,
+        &DaemonIpcResponse::ok_wake_notify(),
+        IPC_CONNECT_TIMEOUT,
+    )
+    .await;
+    let _ = write_half.shutdown().await;
 }
 
 #[cfg(unix)]
@@ -2708,7 +2839,7 @@ async fn handle_stream_dial(
                 _ = server_cancel.cancelled() => Some("daemon shutting down"),
                 _ = pen_cancel.cancelled() => Some("pen stopped or revoked"),
                 _ = direct_loss.cancelled() => Some("direct P2P path lost"),
-                _ = stream_conn.connection().closed() => Some("ALPN_STREAM connection closed"),
+                _ = stream_conn.connection().closed() => Some("stream connection closed"),
                 _ = wait_for_host_inactive_in_routes(&mut routes_rx, &routes, validated.target_peer) => {
                     Some("remote stream host is no longer an active server")
                 }
@@ -2803,7 +2934,7 @@ async fn handle_stream_dial(
                 _ = server_cancel.cancelled() => Some("daemon shutting down"),
                 _ = pen_cancel.cancelled() => Some("pen stopped or revoked"),
                 _ = direct_loss.cancelled() => Some("direct P2P path lost"),
-                _ = stream_conn.connection().closed() => Some("ALPN_STREAM connection closed"),
+                _ = stream_conn.connection().closed() => Some("stream connection closed"),
                 _ = wait_for_host_inactive_in_routes(&mut routes_rx, &routes, validated.target_peer) => {
                     Some("remote stream host is no longer an active server")
                 }
@@ -3294,6 +3425,41 @@ pub async fn reload_dials_via_daemon_ipc(
     Ok(())
 }
 
+/// Hands off post-upload wake notifications for `recipient_devices` to the running
+/// `hogman daemon`'s bounded [`super::wake_dispatch::WakeDispatcher`] over host-only `ipc.sock`.
+#[cfg(unix)]
+pub async fn notify_wake_via_daemon_ipc(
+    socket_path: &Path,
+    group_id: &GroupId,
+    recipient_devices: &[Ed25519PublicKey],
+) -> Result<(), DaemonIpcError> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut hex_devices = Vec::with_capacity(recipient_devices.len());
+    for &pk in recipient_devices {
+        if seen.insert(pk) {
+            hex_devices.push(pk.to_hex());
+        }
+    }
+    if hex_devices.is_empty() {
+        return Err(DaemonIpcError::LocalIpc(
+            "wake_notify requires at least one recipient device".to_owned(),
+        ));
+    }
+    if hex_devices.len() > MAX_WAKE_NOTIFY_DEVICES {
+        return Err(DaemonIpcError::LocalIpc(format!(
+            "wake_notify device count {} exceeds maximum ({MAX_WAKE_NOTIFY_DEVICES})",
+            hex_devices.len()
+        )));
+    }
+    let req = DaemonIpcRequest::WakeNotify {
+        group_id_hex: group_id.to_hex(),
+        recipient_device_pubkeys_hex: hex_devices,
+    };
+    let (_resp, _reader, _write_half) =
+        send_ipc_request_and_read_response(socket_path, &req).await?;
+    Ok(())
+}
+
 /// Live raw stdio `ALPN_STREAM` session over `ipc.sock` returned by
 /// [`connect_stream_dial_stdio_via_daemon_ipc`].
 ///
@@ -3640,6 +3806,10 @@ mod tests {
     fn validate_game_stream_listen_and_dial_requests_fail_closed() {
         let pk = Ed25519SecretKey::generate().unwrap().public_key();
         let gid = GroupId([0x42u8; 32]).to_hex();
+        #[cfg(unix)]
+        let abs_sock = PathBuf::from("/run/app.sock");
+        #[cfg(not(unix))]
+        let abs_sock = PathBuf::from(r"C:\run\app.sock");
 
         // GameConnect valid + normalization
         let v = validate_game_connect_fields(
@@ -3736,7 +3906,7 @@ mod tests {
                 gid.clone(),
                 "box-ssh".to_owned(),
                 Some("127.0.0.1:22".parse().unwrap()),
-                Some(PathBuf::from("/tmp/x.sock")),
+                Some(abs_sock.clone()),
                 vec![pk.to_hex()],
                 true,
                 false,
@@ -3833,7 +4003,7 @@ mod tests {
                 gid.clone(),
                 "id-api".to_owned(),
                 None,
-                Some(PathBuf::from("/run/app.sock")),
+                Some(abs_sock.clone()),
                 vec![pk.to_hex()],
                 false,
                 false,
@@ -3852,7 +4022,7 @@ mod tests {
                 gid.clone(),
                 "id-api".to_owned(),
                 None,
-                Some(PathBuf::from("/run/app.sock")),
+                Some(abs_sock.clone()),
                 vec![pk.to_hex()],
                 false,
                 false,
@@ -3871,7 +4041,7 @@ mod tests {
                 gid.clone(),
                 "id-api".to_owned(),
                 None,
-                Some(PathBuf::from("/run/app.sock")),
+                Some(abs_sock.clone()),
                 vec![pk.to_hex()],
                 false,
                 false,
@@ -3890,7 +4060,7 @@ mod tests {
                 gid.clone(),
                 "id-api".to_owned(),
                 None,
-                Some(PathBuf::from("/run/app.sock")),
+                Some(abs_sock.clone()),
                 vec![pk.to_hex()],
                 false,
                 false,
@@ -3909,7 +4079,7 @@ mod tests {
                 gid.clone(),
                 "id-api".to_owned(),
                 None,
-                Some(PathBuf::from("/run/app.sock")),
+                Some(abs_sock.clone()),
                 vec![pk.to_hex()],
                 false,
                 false,
@@ -3929,7 +4099,7 @@ mod tests {
                 gid.clone(),
                 "id-api".to_owned(),
                 None,
-                Some(PathBuf::from("/run/app.sock")),
+                Some(abs_sock.clone()),
                 vec![pk.to_hex()],
                 false,
                 false,
@@ -3948,7 +4118,7 @@ mod tests {
                 gid.clone(),
                 "id-api".to_owned(),
                 None,
-                Some(PathBuf::from("/run/app.sock")),
+                Some(abs_sock.clone()),
                 vec![pk.to_hex()],
                 false,
                 false,
@@ -3967,7 +4137,7 @@ mod tests {
                 gid.clone(),
                 "id-api".to_owned(),
                 None,
-                Some(PathBuf::from("/run/app.sock")),
+                Some(abs_sock.clone()),
                 vec![pk.to_hex()],
                 false,
                 false,
@@ -4014,7 +4184,7 @@ mod tests {
                 "box-ssh".to_owned(),
                 pk.to_hex(),
                 None,
-                Some(PathBuf::from("/run/app.sock")),
+                Some(abs_sock.clone()),
                 true,
                 false,
             )
@@ -4038,7 +4208,7 @@ mod tests {
                 "box-ssh".to_owned(),
                 pk.to_hex(),
                 Some("127.0.0.1:0".parse().unwrap()),
-                Some(PathBuf::from("/run/app.sock")),
+                Some(abs_sock),
                 false,
                 false,
             )

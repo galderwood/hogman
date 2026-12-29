@@ -1160,7 +1160,7 @@ pub fn load_authority_state_from_file_with_pin(
         super::fs_security::read_private_file_bounded_readonly(path, MAX_AUTHORITY_LOG_FILE_BYTES)?
             .ok_or_else(|| {
                 CliError::Config(format!(
-                    "refusing file '{}' (O_NOFOLLOW open failed): No such file or directory",
+                    "refusing file '{}' (symlinks are not allowed): No such file or directory",
                     path.display()
                 ))
             })?;
@@ -1195,7 +1195,7 @@ pub(crate) fn load_authority_state_from_user_file_with_pin(
     )?
     .ok_or_else(|| {
         CliError::Config(format!(
-            "refusing file '{}' (O_NOFOLLOW open failed): No such file or directory",
+            "refusing file '{}' (symlinks are not allowed): No such file or directory",
             path.display()
         ))
     })?;

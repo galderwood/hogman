@@ -124,7 +124,7 @@ Protocol rules enforced by `--http-identity`:
 
 #### Daemon-UID trust boundary and dual-socket rule
 
-- **Unix socket targets:** the trust domain for `--http-identity` is the **daemon's effective UID**. The parent directory must be `0700` owned by that UID, and `hostd` verifies `O_NOFOLLOW` + `SO_PEERCRED` on every upstream connect. Any local process running under that same UID can still connect directly to the socket and set arbitrary headers.
+- **Unix socket targets:** the trust domain for `--http-identity` is the **daemon's effective UID**. The parent directory must be `0700` and the socket file itself `0600`, both owned by that UID, and `hostd` verifies `O_NOFOLLOW` + `SO_PEERCRED` on every upstream connect. Any local process running under that same UID can still connect directly to the socket and set arbitrary headers.
 - **Mandatory dual-socket rule for co-located containers:** never bind-mount the identity-trusted backend socket into an untrusted or co-located container. If a backend serves both remote pen peers and local containers, expose two separate sockets: one private `0700`/`0600` daemon-UID socket exclusively for `hogman listen --http-identity` (never mounted into containers), and a separate socket for container-local callers that does not trust `X-Hogman-*` headers.
 - **Loopback TCP targets:** `--http-identity` over `127.0.0.1:<port>` or `[::1]:<port>` fails closed unless `--allow-loopback-identity-headers` is passed, because any local process on the host can connect directly to loopback and spoof `X-Hogman-*` headers. Prefer a `0700` owner-only Unix socket target.
 

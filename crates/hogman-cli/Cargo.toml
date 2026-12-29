@@ -26,10 +26,12 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 arc-swap.workspace = true
+argon2.workspace = true
 aws-lc-rs = { workspace = true, features = ["unstable"] }
 axum.workspace = true
 blake3.workspace = true
 bytes.workspace = true
+chacha20poly1305.workspace = true
 ciborium.workspace = true
 clap.workspace = true
 crossterm.workspace = true
@@ -69,6 +71,9 @@ libc.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 hogman-darwin-proc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+hogman-win-proc.workspace = true
 
 [dev-dependencies]
 futures-util.workspace = true

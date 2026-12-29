@@ -13,7 +13,7 @@ use hogman_dag::{
 };
 
 use crate::registry_client::RegistryClient;
-use crate::state::{ClientStore, KeychainStore, canonical_share_scope_key};
+use crate::state::{ClientStore, HotKeychainStore, KeychainStore, canonical_share_scope_key};
 
 use super::hostd_config::refresh_hostd_config_pen_slug_binding_locked;
 use super::resolve::resolve_host_device_selector;
@@ -217,14 +217,35 @@ async fn publish_directory_with_state_inner(
     min_base_dir_seq: u64,
     explicit_relay_update: bool,
 ) -> anyhow::Result<PublishDirectoryOutcome> {
+    let pen_slug_hint = if !snapshot.pen_slug.is_empty() {
+        Some(snapshot.pen_slug.as_str())
+    } else {
+        store
+            .get_pen(&state.group_id())
+            .map(|r| r.pen_slug.as_str())
+    };
     if state.is_frozen() {
-        bail!("cannot publish directory while pen is frozen pending RotateOwner");
+        match pen_slug_hint {
+            Some(slug) => bail!(
+                "cannot publish directory while pen '{slug}' is frozen due to a security conflict; run `hogman recover --pen {slug}` with your 24-word recovery phrase"
+            ),
+            None => bail!(
+                "cannot publish directory while pen is frozen due to a security conflict; run `hogman recover` with your 24-word recovery phrase"
+            ),
+        }
     }
     if state.is_pending_delete() {
         bail!("cannot publish directory while pen is pending deletion");
     }
     if sk_owner.public_key() != state.pk_owner() {
-        bail!("local sk_owner does not match active Layer-0 pk_owner");
+        match pen_slug_hint {
+            Some(slug) => bail!(
+                "this is an owner-only action for pen '{slug}'; run this command on your owner device (or recover ownership with `hogman recover --pen {slug}`)"
+            ),
+            None => bail!(
+                "this is an owner-only action; run this command on your owner device (or recover ownership with `hogman recover`)"
+            ),
+        }
     }
 
     let gmk = load_verified_pen_gmk(keychain, state)?;
@@ -405,7 +426,7 @@ fn state_has_inline_directory(state: &AuthorityState) -> bool {
 
 pub(crate) async fn load_or_hydrate_directory(
     store: &ClientStore,
-    keychain: &dyn KeychainStore,
+    keychain: &dyn HotKeychainStore,
     state: &AuthorityState,
     client_opt: Option<&RegistryClient>,
     sk_owner: &Ed25519SecretKey,
@@ -531,7 +552,8 @@ pub async fn assign_share(
         sync_owner_log_or_local(store, &rec, &sk_owner, allow_insecure_http, offline).await?;
     if state.is_frozen() {
         bail!(
-            "cannot assign share while pen '{}' is frozen pending RotateOwner",
+            "cannot assign share while pen '{}' is frozen due to a security conflict; run `hogman recover --pen {}` with your 24-word recovery phrase",
+            rec.pen_slug,
             rec.pen_slug
         );
     }
@@ -543,7 +565,8 @@ pub async fn assign_share(
     }
     if sk_owner.public_key() != state.pk_owner() {
         bail!(
-            "share assign is an Owner-only operation (local sk_owner does not match active pk_owner for pen '{}')",
+            "share assign is an owner-only action for pen '{}'; run this command on your owner device (or recover ownership with `hogman recover --pen {}`)",
+            rec.pen_slug,
             rec.pen_slug
         );
     }
@@ -820,13 +843,15 @@ pub async fn rename_member(
 
     if state.is_frozen() {
         bail!(
-            "cannot rename member while pen '{}' is frozen pending RotateOwner",
+            "cannot rename member while pen '{}' is frozen due to a security conflict; run `hogman recover --pen {}` with your 24-word recovery phrase",
+            rec.pen_slug,
             rec.pen_slug
         );
     }
     if sk_owner.public_key() != state.pk_owner() {
         bail!(
-            "member rename is an Owner-only operation (local sk_owner does not match active pk_owner for pen '{}')",
+            "member rename is an owner-only action for pen '{}'; run this command on your owner device (or recover ownership with `hogman recover --pen {}`)",
+            rec.pen_slug,
             rec.pen_slug
         );
     }

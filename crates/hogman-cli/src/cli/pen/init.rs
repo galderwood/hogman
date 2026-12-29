@@ -31,8 +31,10 @@ use crate::cli::cli_handoff::{
 use crate::cli::knock::{ApprovePromptIo, StdApproveIo};
 use crate::cli::style;
 use crate::cli::terminal::{
-    prompt_device_name_proposal_with_io, prompt_handle_with_default_io, prompt_pen_name_with_io,
-    propose_default_device_name_with_config, propose_default_handle_from_os_user,
+    persist_identity_defaults_best_effort, prompt_device_name_proposal_with_io,
+    prompt_handle_with_default_io, prompt_pen_name_with_io,
+    propose_default_device_name_with_config, propose_default_device_name_with_store_and_config,
+    propose_default_handle_with_store_and_config, read_os_user_env,
     resolve_default_device_name_non_interactive, sanitize_cli_display,
 };
 use crate::cli::{
@@ -47,8 +49,9 @@ use crate::ops::{
 use crate::registry_client::RegistryClient;
 use crate::state::{
     AutoRenewGrantRecord, AutoRenewScope, ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore,
-    LocalFileKeychain, PenClientRecord, assert_owner_transport_key_separation,
-    is_loopback_control_plane_host, validate_control_plane_url,
+    OwnerCustodyKind, PenClientRecord, assert_owner_transport_key_separation,
+    is_loopback_control_plane_host, open_device_keychains, seal_active_hgo1_bundle,
+    validate_control_plane_url,
 };
 
 use super::recovery::{emit_recovery_phrase_callout, run_with_recovery_phrase_guard};
@@ -87,6 +90,7 @@ pub(in crate::cli) struct InitCommandArgs {
     pub claim_code_stdin: bool,
     pub email: Option<String>,
     pub signup_url: Option<Url>,
+    pub lock: bool,
 }
 
 pub(super) enum AdmissionInput {
@@ -109,6 +113,26 @@ pub fn resolve_init_prompts_with_proposal_io<IO: ApprovePromptIo>(
     interactive: bool,
     io: &mut IO,
 ) -> anyhow::Result<(String, String, String)> {
+    resolve_init_prompts_with_defaults_io(
+        pen,
+        handle,
+        device_name,
+        None,
+        default_proposal,
+        interactive,
+        io,
+    )
+}
+
+fn resolve_init_prompts_with_defaults_io<IO: ApprovePromptIo>(
+    pen: Option<&str>,
+    handle: Option<&str>,
+    device_name: Option<&str>,
+    default_handle: Option<&str>,
+    default_proposal: &DefaultDeviceNameProposal,
+    interactive: bool,
+    io: &mut IO,
+) -> anyhow::Result<(String, String, String)> {
     let resolved_pen = match pen {
         Some(raw) => {
             validate_pen_slug(raw)?;
@@ -119,7 +143,7 @@ pub fn resolve_init_prompts_with_proposal_io<IO: ApprovePromptIo>(
     };
     let resolved_handle = match handle {
         Some(raw) => normalize_member_handle(raw)?,
-        None if interactive => prompt_handle_with_default_io(None, io)?,
+        None if interactive => prompt_handle_with_default_io(default_handle, io)?,
         None => bail!("--handle <handle> is required in non-interactive mode"),
     };
     let resolved_device_name = match device_name {
@@ -141,8 +165,21 @@ pub fn resolve_init_prompts_with_io<IO: ApprovePromptIo>(
     interactive: bool,
     io: &mut IO,
 ) -> anyhow::Result<(String, String, String)> {
+    let default_handle = config
+        .normalized_default_handle()
+        .ok()
+        .flatten()
+        .filter(|h| h != "owner");
     let proposal = propose_default_device_name_with_config(config);
-    resolve_init_prompts_with_proposal_io(pen, handle, device_name, &proposal, interactive, io)
+    resolve_init_prompts_with_defaults_io(
+        pen,
+        handle,
+        device_name,
+        default_handle.as_deref(),
+        &proposal,
+        interactive,
+        io,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -217,57 +254,41 @@ fn attach_unused_code_notice(claim_code_supplied: bool, err: anyhow::Error) -> a
     }
 }
 
-fn read_os_user_env() -> Option<String> {
-    for key in ["USER", "LOGNAME", "USERNAME"] {
-        if let Ok(val) = std::env::var(key)
-            && !val.trim().is_empty()
-        {
-            return Some(val);
-        }
-    }
-    None
-}
-
 /// Returns sorted existing pen slugs in `state_dir` and a suggested default handle for
-/// interactive `hogman init` (`#4889`).
-///
-/// Prefers this device's handle in `default_pen` (if present and valid), else the first existing
-/// pen (by sorted slug) with a valid local device handle, else
-/// [`propose_default_handle_from_os_user`]. Gracefully returns `(vec![], fallback)` when state
-/// is missing or unreadable.
+/// interactive `hogman init` (`#4889`, `#6101`).
+#[cfg(test)]
 pub(crate) fn existing_pens_summary_and_default_handle(
     state_dir: &Path,
     default_pen: Option<&str>,
     os_user_raw: Option<&str>,
 ) -> (Vec<String>, Option<String>) {
-    let store = match ClientStore::open_readonly(state_dir.to_path_buf()) {
-        Ok(s) => s,
-        Err(_) => return (Vec::new(), propose_default_handle_from_os_user(os_user_raw)),
+    let cfg = HogmanConfig {
+        default_pen: default_pen.map(str::to_owned),
+        ..Default::default()
     };
-    let mut pens = store.list_pens();
-    if pens.is_empty() {
-        return (Vec::new(), propose_default_handle_from_os_user(os_user_raw));
-    }
-    pens.sort_by(|a, b| a.pen_slug.cmp(&b.pen_slug));
+    existing_pens_summary_and_default_handle_with_config(state_dir, &cfg, os_user_raw)
+}
 
-    let slugs: Vec<String> = pens.iter().map(|r| r.pen_slug.clone()).collect();
-    let local_handle = |rec: &PenClientRecord| -> Option<String> {
-        let raw = rec
-            .directory
-            .as_ref()?
-            .members
-            .get(&rec.device_pubkey)?
-            .handle
-            .as_str();
-        let norm = normalize_member_handle(raw).ok()?;
-        (norm != "owner").then_some(norm)
-    };
-    let preferred = default_pen
-        .and_then(|slug| pens.iter().copied().find(|rec| rec.pen_slug == slug))
-        .and_then(local_handle)
-        .or_else(|| pens.iter().copied().find_map(local_handle))
-        .or_else(|| propose_default_handle_from_os_user(os_user_raw));
-
+pub(crate) fn existing_pens_summary_and_default_handle_with_config(
+    state_dir: &Path,
+    config: &HogmanConfig,
+    os_user_raw: Option<&str>,
+) -> (Vec<String>, Option<String>) {
+    let store = ClientStore::open_readonly(state_dir.to_path_buf()).ok();
+    let slugs = store
+        .as_ref()
+        .map(|s| {
+            let mut slugs: Vec<String> = s
+                .list_pens()
+                .into_iter()
+                .map(|r| r.pen_slug.clone())
+                .collect();
+            slugs.sort();
+            slugs
+        })
+        .unwrap_or_default();
+    let preferred =
+        propose_default_handle_with_store_and_config(store.as_ref(), config, os_user_raw);
     (slugs, preferred)
 }
 
@@ -346,10 +367,18 @@ pub(in crate::cli) async fn run_init_with_verbosity(
         claim_code_stdin,
         email,
         signup_url,
+        lock,
     } = args;
 
     if server && client_only {
         bail!("--server and --client-only cannot be combined");
+    }
+    if ctx.password_file.as_deref() == Some(Path::new("-"))
+        && (claim_code_stdin || admission_voucher_file.as_deref() == Some(Path::new("-")))
+    {
+        bail!(
+            "--password-file - cannot be combined with --claim-code-stdin or --admission-voucher-file -; pass a 0600 file path instead"
+        );
     }
     // D-98: hosting is enabled by default on `hogman init` unless `--client-only` is passed.
     let enable_hosting = !client_only;
@@ -446,13 +475,15 @@ pub(in crate::cli) async fn run_init_with_verbosity(
         // signup assigns an 8-char CSPRNG slug automatically (D-98, #4785).
         let needs_pen_now = offline || ctx.allow_insecure_http || admission_voucher_file.is_some();
         let mut std_io = StdApproveIo;
+        let ro_store = ClientStore::open_readonly(ctx.state_dir.clone()).ok();
         let default_handle = if interactive {
             let os_user = read_os_user_env();
-            let (existing_pens, suggested_handle) = existing_pens_summary_and_default_handle(
-                &ctx.state_dir,
-                ctx.config.default_pen.as_deref(),
-                os_user.as_deref(),
-            );
+            let (existing_pens, suggested_handle) =
+                existing_pens_summary_and_default_handle_with_config(
+                    &ctx.state_dir,
+                    &ctx.config,
+                    os_user.as_deref(),
+                );
             if !existing_pens.is_empty() {
                 std_io.write_prompt(&format_existing_pens_headsup(&existing_pens))?;
             }
@@ -476,12 +507,28 @@ pub(in crate::cli) async fn run_init_with_verbosity(
             }
             None => bail!("--handle <handle> is required in non-interactive mode"),
         };
-        let proposal = propose_default_device_name_with_config(&ctx.config);
+        let proposal =
+            propose_default_device_name_with_store_and_config(ro_store.as_ref(), &ctx.config);
         let device_name = match device_name.as_deref() {
             Some(raw) => normalize_and_validate_device_name(raw)?,
             None if interactive => prompt_device_name_proposal_with_io(&proposal, &mut std_io)?,
             None => resolve_default_device_name_non_interactive(&proposal)?,
         };
+
+        // Opt-in owner password (`hogman init --lock` or `--password-file <path|->`): resolve
+        // BEFORE `/cli` hand-off and signup admission so Ctrl-C or validation errors never burn
+        // a single-use `PIG-XXXX-XXXX` claim code (`I-137` Phase 1). Default `hogman init`
+        // remains frictionless with zero extra password prompt.
+        let owner_vault_password: Option<Zeroizing<String>> =
+            if lock || ctx.password_file.is_some() {
+                Some(crate::cli::key::resolve_new_password_for_cli(
+                    ctx.password_file.as_deref(),
+                    ctx.json,
+                    "Set local owner password for this pen (min 12 chars)",
+                )?)
+            } else {
+                None
+            };
 
         let admission_input = if prompt_interactive_code {
             validate_signup_url(&signup_url)?;
@@ -533,7 +580,7 @@ pub(in crate::cli) async fn run_init_with_verbosity(
         parse_and_validate_relays(&all_relay_strs, ctx.allow_insecure_http)?;
 
         let store = ClientStore::open(ctx.state_dir.clone())?;
-        let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+        let keychain = open_device_keychains(&ctx.state_dir)?;
 
         let sk_owner = Ed25519SecretKey::generate()?;
         let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
@@ -585,6 +632,8 @@ pub(in crate::cli) async fn run_init_with_verbosity(
             key_commit,
             dev_wrap,
             rec_wrap,
+            owner_vault_password,
+            interactive,
         ))
     }
     .await;
@@ -615,6 +664,8 @@ pub(in crate::cli) async fn run_init_with_verbosity(
         key_commit,
         dev_wrap,
         rec_wrap,
+        owner_vault_password,
+        interactive,
     ) = pre;
 
     let (effective_pen, admission_voucher) = match admission_input {
@@ -681,6 +732,23 @@ pub(in crate::cli) async fn run_init_with_verbosity(
     let owner_kem = HybridKemKeyPair::generate()?;
     let owner_ek = owner_kem.public_key()?;
     let owner_ek_hash = compute_owner_ek_hash(&owner_ek)?;
+
+    // Pre-seal HGO1 owner vault bundle BEFORE entering `.state.lock` so Argon2id never holds
+    // the exclusive state lock and zero plaintext owner keys are ever written on `--lock`.
+    let pre_sealed_owner_vault: Option<Zeroizing<Vec<u8>>> = match owner_vault_password.as_deref() {
+        Some(pw) => Some(seal_active_hgo1_bundle(
+            group_id,
+            &sk_owner,
+            Some(&owner_kem),
+            pw,
+        )?),
+        None => None,
+    };
+    let owner_key_custody = if pre_sealed_owner_vault.is_some() {
+        OwnerCustodyKind::PasswordSealed
+    } else {
+        OwnerCustodyKind::PlaintextFile
+    };
 
     let pen_slug_binding = sign_pen_slug_binding(&sk_owner, group_id, 1, &effective_pen)?;
     let mut dir_snap = DirectorySnapshot {
@@ -795,6 +863,7 @@ pub(in crate::cli) async fn run_init_with_verbosity(
             rec.admission_voucher = admission_voucher.clone();
             rec.freshness_attestation = Some(freshness_att);
             rec.is_host = enable_hosting;
+            rec.owner_vault_sealed = pre_sealed_owner_vault.is_some();
             let gmk_for_keychain = gmk.clone();
             rec.set_gmk(gmk)?;
             store.insert_pen_with_authority_log_and_post_commit(
@@ -802,13 +871,17 @@ pub(in crate::cli) async fn run_init_with_verbosity(
                 &state_check,
                 |_rec, root_dir| {
                     ClientStore::write_pending_op_locked(root_dir, &genesis)?;
-                    keychain.store_secret(
-                        &KeychainSlot::owner_key(group_id),
-                        KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
-                        sk_owner.as_bytes(),
-                    )?;
-                    store_owner_kem_keypair(&keychain, group_id, &owner_kem)
-                        .map_err(|e| crate::CliError::Config(e.to_string()))?;
+                    if let Some(ref sealed) = pre_sealed_owner_vault {
+                        keychain.owner().write_sealed_active_vault(group_id, sealed)?;
+                    } else {
+                        keychain.store_secret(
+                            &KeychainSlot::owner_key(group_id),
+                            KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+                            sk_owner.as_bytes(),
+                        )?;
+                        store_owner_kem_keypair(&keychain, group_id, &owner_kem)
+                            .map_err(|e| crate::CliError::Config(e.to_string()))?;
+                    }
                     store_device_hybrid_kem(&keychain, group_id, &dev_kem)
                         .map_err(|e| crate::CliError::Config(e.to_string()))?;
                     store_pen_gmk(&keychain, group_id, &gmk_for_keychain)
@@ -819,6 +892,14 @@ pub(in crate::cli) async fn run_init_with_verbosity(
             Ok((effective_relays, has_admission_voucher))
         },
     )?;
+
+    persist_identity_defaults_best_effort(
+        &ctx.state_dir,
+        ctx.allow_insecure_http,
+        &handle,
+        &device_name,
+        interactive,
+    );
 
     if !ctx.json {
         if verbose {
@@ -1017,6 +1098,7 @@ pub(in crate::cli) async fn run_init_with_verbosity(
             relay_url: Option<String>,
             registry_synced: bool,
             has_admission_voucher: bool,
+            owner_key_custody: &'a str,
         }
         let payload = InitJsonOutput {
             group_id: group_id.to_hex(),
@@ -1036,6 +1118,7 @@ pub(in crate::cli) async fn run_init_with_verbosity(
             relay_url: relay_url_out,
             registry_synced,
             has_admission_voucher,
+            owner_key_custody: owner_key_custody.as_str(),
         };
         let mut json_buf = Zeroizing::new(Vec::with_capacity(2048));
         serde_json::to_writer_pretty(&mut *json_buf, &payload)?;
@@ -1071,7 +1154,15 @@ pub(in crate::cli) async fn run_init_with_verbosity(
         verbose,
     );
     if !ctx.json {
+        if owner_key_custody == OwnerCustodyKind::PasswordSealed {
+            println!("✓ Owner key sealed with local owner password");
+        }
         println!("{}", format_init_ready_footer(enable_hosting));
+        if owner_key_custody != OwnerCustodyKind::PasswordSealed {
+            println!(
+                "\nTip: run 'hogman key lock' to protect your owner key with a local password."
+            );
+        }
     }
     Ok(())
 }

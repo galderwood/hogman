@@ -17,12 +17,12 @@ use hogman_dag::{
 
 use crate::CliError;
 use crate::state::{
-    ClientStore, KeychainStore, PenClientRecord, PenLifecycleStatus,
+    ClientStore, KeychainStore, OwnerKeyAccess, PenClientRecord, PenLifecycleStatus,
     load_authority_state_from_file_with_pin, validate_control_plane_url,
 };
 
 use super::host_shares::{default_hostd_pid_path, default_shares_file_path};
-use super::{load_master_seed_readonly, load_owner_secret_key, resolve_pen};
+use super::{load_master_seed_readonly, resolve_pen};
 
 /// Default ACME DNS-01 `ns1` (`challenge-dns`) HTTPS endpoint (`https://acme.hogman.network`
 /// in prod; `https://acme.dev.hogman-test.jp.net` under `--features dev-client`).
@@ -171,7 +171,8 @@ pub(crate) fn init_hostd_config_locked(
 ) -> anyhow::Result<InitHostdConfigOutcome> {
     if rec.is_quarantined() {
         bail!(
-            "pen '{}' is Quarantined; recover ownership before generating hostd config",
+            "pen '{}' is quarantined; run `hogman recover --pen {}` to recover ownership before generating hostd config",
+            rec.pen_slug,
             rec.pen_slug
         );
     }
@@ -183,7 +184,8 @@ pub(crate) fn init_hostd_config_locked(
     }
     if matches!(rec.status, PenLifecycleStatus::Frozen { .. }) {
         bail!(
-            "pen '{}' is frozen pending RotateOwner; recover ownership before generating hostd config",
+            "pen '{}' is frozen due to a security conflict; run `hogman recover --pen {}` with your 24-word recovery phrase before generating hostd config",
+            rec.pen_slug,
             rec.pen_slug
         );
     }
@@ -253,7 +255,7 @@ pub(crate) fn init_hostd_config_locked(
     if !host_active_verified {
         if !req.force {
             bail!(
-                "device {} is not yet verified as an active host (is_host=true) in synced Layer-0 authority log for pen '{}'; run `hogman sync --pen {}` after joining with `--server` and owner approval, or pass --force",
+                "device {} is not yet verified as an active host (is_host=true) in local pen state for '{}'; run `hogman sync --pen {}` after joining with `--server` and owner approval, or pass --force",
                 rec.device_pubkey.to_hex(),
                 rec.pen_slug,
                 rec.pen_slug
@@ -316,12 +318,35 @@ pub(crate) fn init_hostd_config_locked(
             .is_some_and(|b| st.verify_pen_slug_binding(b).is_ok());
         if !valid_for_state {
             pen_slug_binding = None;
-            if let Ok(sk_owner) = load_owner_secret_key(keychain, rec.group_id)
-                && sk_owner.public_key() == st.pk_owner()
-                && let Ok(fresh) =
-                    sign_pen_slug_binding(&sk_owner, rec.group_id, st.owner_epoch(), &rec.pen_slug)
-            {
-                pen_slug_binding = Some(fresh);
+            match keychain.try_load_unattended(rec.group_id) {
+                Ok(OwnerKeyAccess::Unlocked(keys))
+                    if keys.sk_owner.public_key() == st.pk_owner() =>
+                {
+                    if let Ok(fresh) = sign_pen_slug_binding(
+                        &keys.sk_owner,
+                        rec.group_id,
+                        st.owner_epoch(),
+                        &rec.pen_slug,
+                    ) {
+                        pen_slug_binding = Some(fresh);
+                    }
+                }
+                Ok(OwnerKeyAccess::Locked(_)) => {
+                    warn!(
+                        group_id = %rec.group_id.to_hex(),
+                        pen = %rec.pen_slug,
+                        "owner key vault is locked; skipping unattended PenSlugBinding re-sign during hostd init-config"
+                    );
+                }
+                Ok(OwnerKeyAccess::Absent | OwnerKeyAccess::Unlocked(_)) => {}
+                Err(err) => {
+                    warn!(
+                        group_id = %rec.group_id.to_hex(),
+                        pen = %rec.pen_slug,
+                        %err,
+                        "failed loading owner key for PenSlugBinding re-sign during hostd init-config"
+                    );
+                }
             }
         }
     }

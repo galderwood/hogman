@@ -27,8 +27,9 @@ use hogman_dag::{
 use crate::ops;
 use crate::registry_client::RegistryClient;
 use crate::state::{
-    AutoRenewAuditEntry, AutoRenewGrantRecord, AutoRenewScope, ClientStore, KeychainStore,
-    LocalFileKeychain, PenClientRecord, PenLifecycleStatus,
+    AutoRenewAuditEntry, AutoRenewGrantRecord, AutoRenewScope, ClientStore, OwnerKeyAccess,
+    OwnerKeyVaultStore, PenClientRecord, PenLifecycleStatus, open_hot_keychain, open_owner_vault,
+    open_owner_vault_readonly,
 };
 
 /// Default renewal trigger window for a 90-day tracked grant (`<= 30 days`, i.e. `1/3` of TTL).
@@ -37,8 +38,14 @@ pub const AUTO_RENEW_THRESHOLD_SECS: i64 = 30 * 86_400;
 /// Default renewal TTL for automatic server `CertGrant`s (`90 days`).
 pub const AUTO_RENEW_TTL_DAYS: i64 = 90;
 
-/// Surface expiry warnings in Admin UI snapshots and `hogman doctor` when `<= 14 days` remain.
+/// Surface expiry warnings in Admin UI snapshots, `hogman status`, and `hogman doctor` when
+/// `<= 14 days` remain.
 pub const EXPIRING_GRANT_WARN_THRESHOLD_SECS: i64 = 14 * 86_400;
+
+/// Escalate expiring `CertGrant`s on password-sealed active-owner pens to a failure in
+/// `hogman doctor` and `hogman status` when `< 7 days` remain, because background auto-renewal
+/// cannot unlock a sealed `HGO1` owner vault unattended (`#6063`).
+pub const EXPIRING_GRANT_SEALED_FAIL_THRESHOLD_SECS: i64 = 7 * 86_400;
 
 /// Summary of an active host `CertGrant` whose best covering grant for `(host, scope)` expires
 /// within [`EXPIRING_GRANT_WARN_THRESHOLD_SECS`] (`<= 14d`).
@@ -57,6 +64,7 @@ pub struct AutoRenewPassReport {
     pub renewed: Vec<AutoRenewAuditEntry>,
     pub pruned: usize,
     pub skipped_not_due: usize,
+    pub needs_owner_unlock: usize,
 }
 
 /// Inspects `state.active_grants()` for active hosts (`state.is_host_active`) and returns one
@@ -125,6 +133,9 @@ pub(super) struct PreparedRenewalOp {
 
 pub(super) enum CandidateDecision {
     NotDue,
+    /// Active owner vault is locked (`HGO1` password-sealed); do NOT prune `auto_renew_grants`
+    /// and do NOT prompt from background daemon (`I-137`).
+    NeedsOwnerUnlock,
     Prune { reason: &'static str },
     Ready(Box<PreparedRenewalOp>),
 }
@@ -132,7 +143,7 @@ pub(super) enum CandidateDecision {
 pub(super) fn evaluate_candidate_under_lock(
     rec: &PenClientRecord,
     state: &AuthorityState,
-    keychain: &dyn KeychainStore,
+    owner_vault: &dyn OwnerKeyVaultStore,
     cand: &AutoRenewGrantRecord,
     now_unix: i64,
 ) -> anyhow::Result<CandidateDecision> {
@@ -177,12 +188,28 @@ pub(super) fn evaluate_candidate_under_lock(
         return Ok(CandidateDecision::NotDue);
     }
 
-    let owner_sk_opt = ops::load_owner_secret_key_opt(keychain, rec.group_id)?
-        .filter(|sk| sk.public_key() == state.pk_owner());
-    let Some(signer_sk) = owner_sk_opt else {
-        return Ok(CandidateDecision::Prune {
-            reason: "local key is no longer active pk_owner for CertGrant renewal",
-        });
+    let signer_sk = match owner_vault.try_load_unattended(rec.group_id)? {
+        OwnerKeyAccess::Unlocked(keys) if keys.sk_owner.public_key() == state.pk_owner() => {
+            keys.sk_owner
+        }
+        OwnerKeyAccess::Locked(info) => {
+            // If authenticated public_meta proves this machine's sealed vault belongs to a
+            // retired owner epoch, prune; otherwise keep `auto_renew_grants` intact so the
+            // owner can renew interactively via `hogman grant renew --pen <pen>`.
+            if let Some(pk) = info.active_pk_owner
+                && pk != state.pk_owner()
+            {
+                return Ok(CandidateDecision::Prune {
+                    reason: "sealed local owner key is no longer active pk_owner for CertGrant renewal",
+                });
+            }
+            return Ok(CandidateDecision::NeedsOwnerUnlock);
+        }
+        OwnerKeyAccess::Absent | OwnerKeyAccess::Unlocked(_) => {
+            return Ok(CandidateDecision::Prune {
+                reason: "local key is no longer active pk_owner for CertGrant renewal",
+            });
+        }
     };
     let scope_label = "root".to_owned();
 
@@ -376,7 +403,7 @@ pub async fn run_autorenew_pass_for_pen(
         let sd = state_dir.to_path_buf();
         tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
             let store = ClientStore::open(sd.clone())?;
-            let keychain = LocalFileKeychain::open(sd.join("keys"))?;
+            let keychain = open_hot_keychain(&sd)?;
             ops::prepare_pen_sync(
                 &store,
                 &keychain,
@@ -389,9 +416,10 @@ pub async fn run_autorenew_pass_for_pen(
         .map_err(|err| anyhow::anyhow!("autorenew pre-sync prepare task panicked: {err}"))??
     };
     let fetched = ops::fetch_pen_sync_network_with_owner_fallback(&prepared_sync, || {
-        let kc = LocalFileKeychain::open_readonly(state_dir.join("keys"));
-        match ops::load_owner_secret_key_opt(&kc, group_id) {
-            Ok(sk) => sk,
+        let owner_vault = open_owner_vault_readonly(state_dir);
+        match owner_vault.try_load_unattended(group_id) {
+            Ok(OwnerKeyAccess::Unlocked(keys)) => Some(keys.sk_owner),
+            Ok(OwnerKeyAccess::Absent | OwnerKeyAccess::Locked(_)) => None,
             Err(err) => {
                 warn!(
                     group_id = %group_id.to_hex(),
@@ -408,10 +436,12 @@ pub async fn run_autorenew_pass_for_pen(
         let sd = state_dir.to_path_buf();
         let should_stop = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
             let mut store = ClientStore::open(sd.clone())?;
-            let keychain = LocalFileKeychain::open(sd.join("keys"))?;
-            let (sync_out, _) = ops::apply_pen_sync_result(
+            let hot = open_hot_keychain(&sd)?;
+            let owner = open_owner_vault(&sd)?;
+            let (sync_out, _) = ops::apply_pen_sync_result_split(
                 &mut store,
-                &keychain,
+                &hot,
+                &owner,
                 &prepared_sync,
                 fetched,
                 false,
@@ -434,6 +464,7 @@ pub async fn run_autorenew_pass_for_pen(
         Stop,
         Pruned,
         NotDue,
+        NeedsOwnerUnlock,
         Skip,
         Ready(Box<PreparedRenewalOp>),
     }
@@ -446,7 +477,7 @@ pub async fn run_autorenew_pass_for_pen(
             let orig_grant_id = orig_cand.grant_id;
             tokio::task::spawn_blocking(move || -> anyhow::Result<EvalStep> {
                 let mut store = ClientStore::open(sd.clone())?;
-                let keychain = LocalFileKeychain::open(sd.join("keys"))?;
+                let owner_vault = open_owner_vault_readonly(&sd);
                 let Some(rec) = store.get_pen(&group_id).cloned() else {
                     return Ok(EvalStep::Stop);
                 };
@@ -462,7 +493,8 @@ pub async fn run_autorenew_pass_for_pen(
                 let Some(state) = store.load_pen_authority_log(&group_id)? else {
                     return Ok(EvalStep::Skip);
                 };
-                let dec = evaluate_candidate_under_lock(&rec, &state, &keychain, &cand, now_unix)?;
+                let dec =
+                    evaluate_candidate_under_lock(&rec, &state, &owner_vault, &cand, now_unix)?;
                 match dec {
                     CandidateDecision::Prune { reason } => {
                         warn!(
@@ -480,6 +512,16 @@ pub async fn run_autorenew_pass_for_pen(
                         Ok(EvalStep::Pruned)
                     }
                     CandidateDecision::NotDue => Ok(EvalStep::NotDue),
+                    CandidateDecision::NeedsOwnerUnlock => {
+                        info!(
+                            group_id = %group_id.to_hex(),
+                            pen = %rec.pen_slug,
+                            grant_id = %cand.grant_id.to_hex(),
+                            "CertGrant renewal deferred because owner key vault is locked; run `hogman grant renew --pen {}` to renew",
+                            rec.pen_slug
+                        );
+                        Ok(EvalStep::NeedsOwnerUnlock)
+                    }
                     CandidateDecision::Ready(prep) => {
                         store.persist_pending_op_if_pen_active(&prep.entry)?;
                         Ok(EvalStep::Ready(prep))
@@ -497,6 +539,10 @@ pub async fn run_autorenew_pass_for_pen(
             }
             EvalStep::NotDue => {
                 report.skipped_not_due += 1;
+                continue;
+            }
+            EvalStep::NeedsOwnerUnlock => {
+                report.needs_owner_unlock += 1;
                 continue;
             }
             EvalStep::Skip => continue,

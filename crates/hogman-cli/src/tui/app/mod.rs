@@ -31,6 +31,7 @@ use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
 use crate::cli::CliContext;
+use crate::state::OwnerUnlockCache;
 
 use super::commands::{CommandContext, format_in_flight_interrupt_warning};
 use super::config::load_vt100_config;
@@ -39,7 +40,8 @@ use super::osc52::{ClipboardError, ClipboardStrategy, copy_to_clipboard_with_mod
 use super::render::{RenderOutput, render_with_output};
 use super::sanitize::{format_safe_error, sanitize_single_line};
 use super::state::{
-    ActiveDoorView, LogLevel, TuiSnapshot, TuiState, load_tui_snapshot_with_legacy_probe,
+    ActiveDoorView, LogLevel, ModalState, SecretModalInput, TuiSnapshot, TuiState,
+    load_tui_snapshot_with_legacy_probe,
 };
 use super::theme::Theme;
 use super::tracing_sink::{
@@ -83,6 +85,21 @@ pub enum DoorEvent {
     Updated(ActiveDoorView),
     Log(LogLevel, String),
     Closed(String),
+    /// Emitted when an active `JoinPen` door poller pauses because the owner vault locked
+    /// (`paused == true`) or resumes after unlock (`paused == false`).
+    VaultLocked {
+        paused: bool,
+    },
+}
+
+/// Zeroizing password wrapper that ALWAYS formats as `[REDACTED]` in `Debug` output.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct RedactedPassword(pub zeroize::Zeroizing<String>);
+
+impl fmt::Debug for RedactedPassword {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
 }
 
 /// Boxed `Send` future alias used by [`DoorController`].
@@ -261,10 +278,39 @@ pub(crate) enum KeyAction {
     SyncPen {
         pen_slug: String,
     },
+    UnlockOwnerVault {
+        pen_slug: String,
+        group_id_hex: String,
+        password: RedactedPassword,
+    },
+    LockOwnerVaults,
     RunDoctor,
 }
 
 impl KeyAction {
+    /// Returns the target `pen_slug` if executing this action requires an unlocked local owner
+    /// vault when the pen is locally owned and password-sealed.
+    fn requires_owner_vault_pen(&self) -> Option<&str> {
+        match self {
+            Self::OpenDoor { pen_slug, .. }
+            | Self::ResolveLiveKnock { pen_slug, .. }
+            | Self::CommitJoinApproval { pen_slug, .. }
+            | Self::CommitOwnerDeviceAdd { pen_slug, .. }
+            | Self::CommitJoinBackfill { pen_slug, .. }
+            | Self::KickDevice { pen_slug, .. } => Some(pen_slug.as_str()),
+            Self::SendShout {
+                pen_slug,
+                pinned: true,
+                ..
+            } => Some(pen_slug.as_str()),
+            Self::CloseDoor {
+                pen_slug: Some(pen_slug),
+                ..
+            } => Some(pen_slug.as_str()),
+            _ => None,
+        }
+    }
+
     /// Returns the human-readable spinner label and optional `in_flight_commit` tag (`N4`) for
     /// foreground async actions.
     fn busy_meta(&self) -> Option<(String, Option<&'static str>)> {
@@ -331,9 +377,17 @@ impl KeyAction {
                 format!("Syncing '{}'...", sanitize_single_line(pen_slug)),
                 None,
             )),
+            Self::UnlockOwnerVault { pen_slug, .. } => Some((
+                format!(
+                    "Unlocking owner vault for '{}'...",
+                    sanitize_single_line(pen_slug)
+                ),
+                None,
+            )),
             Self::RunDoctor => Some(("Running hogman doctor...".to_owned(), None)),
             Self::None
             | Self::Quit
+            | Self::LockOwnerVaults
             | Self::RefreshApprovals { .. }
             | Self::CopyToClipboard { .. }
             | Self::OpenShareInBrowser { .. } => None,
@@ -528,11 +582,31 @@ pub(crate) fn execute_open_share_in_browser_with<F>(
 }
 
 /// Starts `hogman vt100` with an injected [`DoorController`].
+#[allow(dead_code)]
 pub(crate) async fn run_terminal_with_door(
     ctx: &CliContext,
     pen: Option<String>,
     refresh_secs: Option<u64>,
     door: Box<dyn DoorController>,
+) -> anyhow::Result<()> {
+    run_terminal_with_door_and_cache(
+        ctx,
+        pen,
+        refresh_secs,
+        door,
+        Arc::new(OwnerUnlockCache::new()),
+    )
+    .await
+}
+
+/// Starts `hogman vt100` with an injected [`DoorController`] sharing `owner_unlock_cache`
+/// across the event loop, `CommandContext`, and background door poller (`Crypto P0-4`).
+pub(crate) async fn run_terminal_with_door_and_cache(
+    ctx: &CliContext,
+    pen: Option<String>,
+    refresh_secs: Option<u64>,
+    door: Box<dyn DoorController>,
+    owner_unlock_cache: Arc<OwnerUnlockCache>,
 ) -> anyhow::Result<()> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         bail!(
@@ -548,6 +622,7 @@ pub(crate) async fn run_terminal_with_door(
         using_default_state_dir: ctx.using_default_state_dir,
         allow_insecure_http: ctx.allow_insecure_http,
         config: ctx.config.clone(),
+        owner_unlock_cache: Arc::clone(&owner_unlock_cache),
     };
 
     let initial_snapshot = load_tui_snapshot_with_legacy_probe(
@@ -597,6 +672,7 @@ pub(crate) async fn run_terminal_with_door(
     let mut burst_guard = RapidBurstPasteGuard::default();
 
     let mut active_task: Option<JoinHandle<BgTaskResult>> = None;
+    let mut pending_unlock_action: Option<KeyAction> = None;
     let mut approvals_task: Option<JoinHandle<PassiveApprovalsResult>> = None;
     let mut approvals_epoch: u64 = 0;
     let mut queued_approvals_pen: Option<String> = None;
@@ -627,6 +703,12 @@ pub(crate) async fn run_terminal_with_door(
 
     let mut spin_ticker = tokio::time::interval(Duration::from_millis(100));
     spin_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+    // 1 s sleep-safe proactive owner-vault auto-lock ticker (`Crypto P0-4`): checks monotonic
+    // idle (>= 5m), wall-clock idle (>= 5m across laptop suspend), backward wall-clock jump,
+    // and 30m absolute cap on every tick.
+    let mut vault_ttl_ticker = tokio::time::interval(Duration::from_secs(1));
+    vault_ttl_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     let mut prev_links: Vec<Osc8Link> = Vec::new();
 
@@ -690,6 +772,9 @@ pub(crate) async fn run_terminal_with_door(
                 match ev {
                     Event::Key(key) => {
                         let now = ev_at;
+                        cmd_ctx.owner_unlock_cache.touch_activity();
+                        let was_unlock_modal =
+                            matches!(state.modal, Some(ModalState::UnlockOwnerVault { .. }));
                         #[cfg(windows)]
                         let action = handle_key_event_with_burst_guard_at(
                             &mut state,
@@ -707,10 +792,43 @@ pub(crate) async fn run_terminal_with_door(
                             key.kind,
                             now,
                         );
+                        if was_unlock_modal
+                            && state.modal.is_none()
+                            && !matches!(action, KeyAction::UnlockOwnerVault { .. })
+                        {
+                            // Operator pressed Esc in UnlockOwnerVault: clear queued action.
+                            pending_unlock_action = None;
+                        }
                         match action {
                             KeyAction::None => {}
                             KeyAction::Quit => {
                                 state.should_quit = true;
+                            }
+                            KeyAction::LockOwnerVaults => {
+                                pending_unlock_action = None;
+                                let locked = cmd_ctx.owner_unlock_cache.lock_all();
+                                state.sync_unlocked_pens_from_cache(&cmd_ctx.owner_unlock_cache);
+                                let msg = if locked > 0 {
+                                    format!("Locked {locked} owner vault(s) in memory.")
+                                } else {
+                                    "Owner vaults are already locked.".to_owned()
+                                };
+                                state.push_log(LogLevel::Info, &msg);
+                                state.set_toast(LogLevel::Info, msg, now);
+                                if locked > 0
+                                    && let Some(slug) = state.active_pen.clone()
+                                    && state.snapshot.state_error.is_none()
+                                {
+                                    approvals_epoch = approvals_epoch.wrapping_add(1);
+                                    if let Some(old_approvals) = approvals_task.take() {
+                                        old_approvals.abort();
+                                    }
+                                    approvals_task = Some(spawn_passive_approvals_refresh(
+                                        cmd_ctx.clone(),
+                                        slug,
+                                        approvals_epoch,
+                                    ));
+                                }
                             }
                             KeyAction::RefreshApprovals { pen_slug, .. } => {
                                 if state.snapshot.state_error.is_none() {
@@ -780,7 +898,40 @@ pub(crate) async fn run_terminal_with_door(
                                 );
                             }
                             other => {
-                                if active_task.is_some() || state.in_flight_commit.is_some() {
+                                // Intercept owner-only foreground actions when the target pen's
+                                // sealed owner vault is currently locked: open the in-TUI unlock
+                                // modal and auto-resume the pending action on unlock (`§4.4`).
+                                let locked_target_pen = other
+                                    .requires_owner_vault_pen()
+                                    .and_then(|target_slug| {
+                                        state
+                                            .snapshot
+                                            .dashboard
+                                            .pens
+                                            .iter()
+                                            .find(|p| p.pen_slug == target_slug)
+                                    })
+                                    .filter(|p| {
+                                        p.local_is_owner
+                                            && p.owner_vault_sealed
+                                            && !state.is_pen_vault_unlocked(&p.group_id_hex)
+                                    })
+                                    .map(|p| (p.pen_slug.clone(), p.group_id_hex.clone()));
+                                if let Some((lock_slug, lock_gid)) = locked_target_pen {
+                                    pending_unlock_action = Some(other);
+                                    state.open_modal_at(
+                                        ModalState::UnlockOwnerVault {
+                                            pen_slug: lock_slug,
+                                            group_id_hex: lock_gid,
+                                            input: SecretModalInput::default(),
+                                            error: None,
+                                            has_pending_action: true,
+                                        },
+                                        now,
+                                    );
+                                } else if active_task.is_some()
+                                    || state.in_flight_commit.is_some()
+                                {
                                     state.set_toast(
                                         LogLevel::Warn,
                                         "Operation in progress — wait for it to finish.",
@@ -801,6 +952,7 @@ pub(crate) async fn run_terminal_with_door(
                         }
                     }
                     Event::Paste(raw) => {
+                        let raw = zeroize::Zeroizing::new(raw);
                         handle_paste_event(&mut state, &raw);
                     }
                     _ => {}
@@ -814,6 +966,57 @@ pub(crate) async fn run_terminal_with_door(
                 state.in_flight_commit = None;
                 let now = Instant::now();
                 match res {
+                    Ok(BgTaskResult::OwnerVaultUnlocked {
+                        pen_slug,
+                        group_id_hex,
+                        result,
+                    }) => match result {
+                        Ok(unlocked_slug) => {
+                            state.sync_unlocked_pens_from_cache(&cmd_ctx.owner_unlock_cache);
+                            state.door_paused_vault_locked = false;
+                            let safe = sanitize_single_line(&unlocked_slug);
+                            let msg = format!(
+                                "Unlocked owner vault for '{safe}' (auto-locks after 5m idle, sleep, or 30m max)."
+                            );
+                            state.push_log(LogLevel::Ok, &msg);
+                            state.set_toast(LogLevel::Ok, msg, now);
+                            approvals_epoch = approvals_epoch.wrapping_add(1);
+                            if let Some(old_approvals) = approvals_task.take() {
+                                old_approvals.abort();
+                            }
+                            if state.snapshot.state_error.is_none() {
+                                approvals_task = Some(spawn_passive_approvals_refresh(
+                                    cmd_ctx.clone(),
+                                    unlocked_slug,
+                                    approvals_epoch,
+                                ));
+                            }
+                            if let Some(resume_action) = pending_unlock_action.take()
+                                && let Some((busy_label, commit_tag)) = resume_action.busy_meta()
+                                && let Some(handle) = spawn_foreground_action(
+                                    resume_action,
+                                    cmd_ctx.clone(),
+                                    Arc::clone(&door),
+                                )
+                            {
+                                state.busy_status = Some((busy_label, 0));
+                                state.in_flight_commit = commit_tag;
+                                active_task = Some(handle);
+                            }
+                        }
+                        Err(err_msg) => {
+                            state.open_modal_at(
+                                ModalState::UnlockOwnerVault {
+                                    pen_slug,
+                                    group_id_hex,
+                                    input: SecretModalInput::default(),
+                                    error: Some(err_msg),
+                                    has_pending_action: pending_unlock_action.is_some(),
+                                },
+                                now,
+                            );
+                        }
+                    },
                     Ok(bg_res) => {
                         let outcome = apply_bg_task_result(&mut state, bg_res, now);
                         if outcome.trigger_snapshot {
@@ -993,12 +1196,37 @@ pub(crate) async fn run_terminal_with_door(
                 }
                 state.expire_toast(Instant::now());
             }
+            _ = vault_ttl_ticker.tick() => {
+                let expired = cmd_ctx.owner_unlock_cache.purge_if_expired();
+                if expired > 0 {
+                    state.sync_unlocked_pens_from_cache(&cmd_ctx.owner_unlock_cache);
+                    let msg = "Owner vault auto-locked (idle/sleep timeout) — press U to unlock.";
+                    state.push_log(LogLevel::Warn, msg);
+                    state.set_toast(LogLevel::Warn, msg, Instant::now());
+                    if let Some(slug) = state.active_pen.clone()
+                        && state.snapshot.state_error.is_none()
+                    {
+                        approvals_epoch = approvals_epoch.wrapping_add(1);
+                        if let Some(old_approvals) = approvals_task.take() {
+                            old_approvals.abort();
+                        }
+                        approvals_task = Some(spawn_passive_approvals_refresh(
+                            cmd_ctx.clone(),
+                            slug,
+                            approvals_epoch,
+                        ));
+                    }
+                }
+            }
         }
 
         if let Err(err) = check_tui_panicked(TUI_PANICKED.load(Ordering::SeqCst)) {
             break Err(err);
         }
     };
+
+    // Zeroize all cached in-memory owner keys unconditionally on TUI exit (`Crypto P0-4`).
+    let _ = owner_unlock_cache.lock_all();
 
     // N2: Abort background work, stop/join input reader, and restore terminal FIRST before
     // running potentially slow shutdown for an open PO Box door.

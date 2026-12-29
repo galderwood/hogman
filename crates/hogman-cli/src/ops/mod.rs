@@ -19,11 +19,14 @@ mod share_resolve;
 mod share_target_validation;
 mod sync;
 mod sync_reconstruct;
+pub mod wake_http;
 
 #[cfg(test)]
 mod phase_b1_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wakes_wipe_tests;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -36,13 +39,15 @@ use hogman_dag::{
 };
 
 use crate::state::{
-    ClientStore, KeySyncPolicy, KeychainSlot, KeychainStore, PenClientRecord,
-    decode_hybrid_kem_keypair, encode_hybrid_kem_keypair, validate_control_plane_url,
+    ClientStore, HotKeySlot, HotKeychainStore, KeySyncPolicy, OwnerKeySlot, OwnerKeyVaultStore,
+    PenClientRecord, decode_hybrid_kem_keypair, encode_hybrid_kem_keypair,
+    validate_control_plane_url,
 };
 
 pub use cert_grants::{
     AUTO_SERVER_CERT_GRANT_TTL_DAYS, IssueCertGrantOutcome, IssueGrantTargetPreview,
-    RevokeCertGrantOutcome, issue_cert_grant, prepare_issue_grant_target, revoke_cert_grant,
+    RenewCertGrantsOutcome, RenewedCertGrantItem, RevokeCertGrantOutcome, issue_cert_grant,
+    prepare_issue_grant_target, renew_due_cert_grants, revoke_cert_grant,
 };
 pub use cert_status::{
     CERT_STATUS_FALLBACK_ERROR_MESSAGE, CERT_STATUS_FILE_VERSION, CertStatusFile,
@@ -94,7 +99,8 @@ pub use pen_lifecycle::{
 pub use pen_wipe::{LocalPenWipeReport, wipe_pen_local_state};
 pub use recovery::{
     RecoverRotateOwnerOutcome, RecoverRotateOwnerPlan, RecoveryDeviceSummary,
-    RecoveryRevocationPolicy, execute_recover_rotate_owner, mint_freshness_attestation_for_state,
+    RecoveryRevocationPolicy, execute_recover_rotate_owner,
+    execute_recover_rotate_owner_with_vault_password, mint_freshness_attestation_for_state,
     plan_recover_rotate_owner, recover_rotate_owner, sign_rotate_owner_cutover_artifacts,
     sign_rotate_recovery_freshness,
 };
@@ -123,11 +129,18 @@ pub use share_target_validation::{
 pub(crate) use sync::prepare_pen_sync_with_cache;
 pub use sync::{
     FetchedActivePenSync, FetchedPenSync, NEWER_FORMAT_UPGRADE_MSG, NewMemberDeviceNotice,
-    PreparedPenSync, SyncPenOutcome, apply_pen_sync_result, decrypt_latest_directory,
-    fetch_pen_sync_network_with_owner_fallback, is_canonical_cbor_error,
+    PreparedPenSync, SyncPenOutcome, apply_pen_sync_result, apply_pen_sync_result_split,
+    decrypt_latest_directory, fetch_pen_sync_network_with_owner_fallback, is_canonical_cbor_error,
     load_or_unwrap_verified_pen_gmk, log_sync_pending_notices_warn,
     map_canonical_cbor_upgrade_error, prepare_pen_sync, sync_authority_state_from_registry,
     sync_authority_state_from_registry_with_local, sync_owner_log_or_local, sync_pen_once,
+};
+pub use wake_http::{
+    InlineWakeNotice, LiveWakeHttpExecutor, WAKE_CONNECT_TIMEOUT, WAKE_RETRY_AFTER_DEFAULT_SECS,
+    WAKE_RETRY_AFTER_MAX_SECS, WAKE_RETRY_AFTER_MIN_SECS, WAKE_TOTAL_TIMEOUT, WAKE_USER_AGENT,
+    WakeErrorClass, WakeHttpBoxFuture, WakeHttpExecutor, WakeHttpOutcome,
+    dispatch_inline_wakes_best_effort, dispatch_inline_wakes_best_effort_with_executor,
+    execute_wake_post,
 };
 
 pub(crate) fn unix_now_secs() -> i64 {
@@ -154,12 +167,12 @@ pub fn resolve_pen<'a>(
 
 /// Persists this pen's active cold non-syncable `sk_owner` signing key into `keychain`.
 pub fn store_owner_secret_key(
-    keychain: &dyn KeychainStore,
+    keychain: &dyn OwnerKeyVaultStore,
     group_id: GroupId,
     sk: &Ed25519SecretKey,
 ) -> anyhow::Result<()> {
-    keychain.store_secret(
-        &KeychainSlot::owner_key(group_id),
+    keychain.store_owner_secret(
+        &OwnerKeySlot::OwnerSigningKey(group_id),
         KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
         sk.as_bytes(),
     )?;
@@ -168,48 +181,48 @@ pub fn store_owner_secret_key(
 
 /// Loads this pen's cold non-syncable `sk_owner` signing key from `keychain`.
 pub fn load_owner_secret_key_opt(
-    keychain: &dyn KeychainStore,
+    keychain: &dyn OwnerKeyVaultStore,
     group_id: GroupId,
 ) -> anyhow::Result<Option<Ed25519SecretKey>> {
-    let Some(raw) = keychain.load_secret(&KeychainSlot::owner_key(group_id))? else {
+    let Some(raw) = keychain.load_owner_secret(&OwnerKeySlot::OwnerSigningKey(group_id))? else {
         return Ok(None);
     };
     let arr: [u8; 32] = raw
         .as_slice()
         .try_into()
-        .map_err(|_| anyhow::anyhow!("corrupt sk_owner length in local keychain"))?;
+        .map_err(|_| anyhow::anyhow!("corrupt owner key length in local keychain"))?;
     Ok(Some(Ed25519SecretKey::from_bytes(arr)))
 }
 
 pub fn load_owner_secret_key(
-    keychain: &dyn KeychainStore,
+    keychain: &dyn OwnerKeyVaultStore,
     group_id: GroupId,
 ) -> anyhow::Result<Ed25519SecretKey> {
     let raw = keychain
-        .load_secret(&KeychainSlot::owner_key(group_id))?
+        .load_owner_secret(&OwnerKeySlot::OwnerSigningKey(group_id))?
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "owner signing key sk_owner not found in local keychain for pen {}",
+                "owner key not found on this device for pen {}; run this command on your owner device (or recover ownership with `hogman recover`)",
                 group_id.to_hex()
             )
         })?;
     let arr: [u8; 32] = raw
         .as_slice()
         .try_into()
-        .map_err(|_| anyhow::anyhow!("corrupt sk_owner length in local keychain"))?;
+        .map_err(|_| anyhow::anyhow!("corrupt owner key length in local keychain"))?;
     Ok(Ed25519SecretKey::from_bytes(arr))
 }
 
 /// Persists this pen Owner's strictly device-local hybrid `X25519 + ML-KEM-768` KEM keypair
 /// (`owner_dk` / `owner_ek`) into `keychain` (`0600`, non-syncable, zeroized on drop).
 pub fn store_owner_kem_keypair(
-    keychain: &dyn KeychainStore,
+    keychain: &dyn OwnerKeyVaultStore,
     group_id: GroupId,
     kem: &HybridKemKeyPair,
 ) -> anyhow::Result<()> {
     let encoded = encode_hybrid_kem_keypair(kem)?;
-    keychain.store_secret(
-        &KeychainSlot::owner_kem_key(group_id),
+    keychain.store_owner_secret(
+        &OwnerKeySlot::OwnerHybridKem(group_id),
         KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
         &encoded,
     )?;
@@ -219,10 +232,10 @@ pub fn store_owner_kem_keypair(
 /// Loads this pen Owner's device-local hybrid `X25519 + ML-KEM-768` KEM keypair from `keychain`,
 /// returning `Ok(None)` when absent (e.g. non-owner device or legacy pre-v0.2.2 pen).
 pub fn load_owner_kem_keypair_opt(
-    keychain: &dyn KeychainStore,
+    keychain: &dyn OwnerKeyVaultStore,
     group_id: GroupId,
 ) -> anyhow::Result<Option<HybridKemKeyPair>> {
-    let Some(raw) = keychain.load_secret(&KeychainSlot::owner_kem_key(group_id))? else {
+    let Some(raw) = keychain.load_owner_secret(&OwnerKeySlot::OwnerHybridKem(group_id))? else {
         return Ok(None);
     };
     Ok(Some(decode_hybrid_kem_keypair(&raw)?))
@@ -231,12 +244,12 @@ pub fn load_owner_kem_keypair_opt(
 /// Loads this pen Owner's device-local hybrid `X25519 + ML-KEM-768` KEM keypair from `keychain`,
 /// failing closed if missing.
 pub fn load_owner_kem_keypair(
-    keychain: &dyn KeychainStore,
+    keychain: &dyn OwnerKeyVaultStore,
     group_id: GroupId,
 ) -> anyhow::Result<HybridKemKeyPair> {
     load_owner_kem_keypair_opt(keychain, group_id)?.ok_or_else(|| {
         anyhow::anyhow!(
-            "owner hybrid PQ KEM keypair (owner_dk) not found in local keychain for pen {}",
+            "owner encryption key not found on this device for pen {}; run this command on your owner device (or recover ownership with `hogman recover`)",
             group_id.to_hex()
         )
     })
@@ -245,7 +258,7 @@ pub fn load_owner_kem_keypair(
 /// Persists a staged pending Owner hybrid KEM keypair (`pending_owner_kem_key`) together with its
 /// 8-byte big-endian target `owner_epoch` prior to committing `CommitOwnerEk` or `RotateOwner`.
 pub fn store_pending_owner_kem_keypair(
-    keychain: &dyn KeychainStore,
+    keychain: &dyn OwnerKeyVaultStore,
     group_id: GroupId,
     target_epoch: u64,
     kem: &HybridKemKeyPair,
@@ -254,8 +267,8 @@ pub fn store_pending_owner_kem_keypair(
     let mut payload = zeroize::Zeroizing::new(Vec::with_capacity(8 + encoded.len()));
     payload.extend_from_slice(&target_epoch.to_be_bytes());
     payload.extend_from_slice(&encoded);
-    keychain.store_secret(
-        &KeychainSlot::pending_owner_kem_key(group_id),
+    keychain.store_owner_secret(
+        &OwnerKeySlot::PendingOwnerHybridKem(group_id),
         KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
         &payload,
     )?;
@@ -265,10 +278,11 @@ pub fn store_pending_owner_kem_keypair(
 /// Loads any staged pending Owner hybrid KEM keypair (`pending_owner_kem_key`) and its target
 /// `owner_epoch`, if present.
 pub fn load_pending_owner_kem_keypair_opt(
-    keychain: &dyn KeychainStore,
+    keychain: &dyn OwnerKeyVaultStore,
     group_id: GroupId,
 ) -> anyhow::Result<Option<(u64, HybridKemKeyPair)>> {
-    let Some(raw) = keychain.load_secret(&KeychainSlot::pending_owner_kem_key(group_id))? else {
+    let Some(raw) = keychain.load_owner_secret(&OwnerKeySlot::PendingOwnerHybridKem(group_id))?
+    else {
         return Ok(None);
     };
     if raw.len() < 8 {
@@ -281,17 +295,17 @@ pub fn load_pending_owner_kem_keypair_opt(
 
 /// Deletes any staged pending Owner hybrid KEM keypair slot.
 pub fn delete_pending_owner_kem_keypair(
-    keychain: &dyn KeychainStore,
+    keychain: &dyn OwnerKeyVaultStore,
     group_id: GroupId,
 ) -> anyhow::Result<()> {
-    keychain.delete_secret(&KeychainSlot::pending_owner_kem_key(group_id))?;
+    keychain.delete_owner_secret(&OwnerKeySlot::PendingOwnerHybridKem(group_id))?;
     Ok(())
 }
 
 /// Persists a staged pending Owner Ed25519 signing key together with its 8-byte big-endian
 /// target `owner_epoch` prior to `RotateOwner` commit.
 pub fn store_pending_owner_secret_key(
-    keychain: &dyn KeychainStore,
+    keychain: &dyn OwnerKeyVaultStore,
     group_id: GroupId,
     target_epoch: u64,
     sk: &Ed25519SecretKey,
@@ -299,8 +313,8 @@ pub fn store_pending_owner_secret_key(
     let mut payload = zeroize::Zeroizing::new([0u8; 40]);
     payload[..8].copy_from_slice(&target_epoch.to_be_bytes());
     payload[8..].copy_from_slice(sk.as_bytes());
-    keychain.store_secret(
-        &KeychainSlot::pending_owner_key(group_id),
+    keychain.store_owner_secret(
+        &OwnerKeySlot::PendingOwnerSigningKey(group_id),
         KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
         payload.as_slice(),
     )?;
@@ -310,10 +324,11 @@ pub fn store_pending_owner_secret_key(
 /// Loads any staged pending Owner Ed25519 signing key (`pending_owner_key`) and its target
 /// `owner_epoch`, if present.
 pub fn load_pending_owner_secret_key_opt(
-    keychain: &dyn KeychainStore,
+    keychain: &dyn OwnerKeyVaultStore,
     group_id: GroupId,
 ) -> anyhow::Result<Option<(u64, Ed25519SecretKey)>> {
-    let Some(raw) = keychain.load_secret(&KeychainSlot::pending_owner_key(group_id))? else {
+    let Some(raw) = keychain.load_owner_secret(&OwnerKeySlot::PendingOwnerSigningKey(group_id))?
+    else {
         return Ok(None);
     };
     if raw.len() != 40 {
@@ -329,17 +344,17 @@ pub fn load_pending_owner_secret_key_opt(
 
 /// Deletes any staged pending Owner Ed25519 signing key slot.
 pub fn delete_pending_owner_secret_key(
-    keychain: &dyn KeychainStore,
+    keychain: &dyn OwnerKeyVaultStore,
     group_id: GroupId,
 ) -> anyhow::Result<()> {
-    keychain.delete_secret(&KeychainSlot::pending_owner_key(group_id))?;
+    keychain.delete_owner_secret(&OwnerKeySlot::PendingOwnerSigningKey(group_id))?;
     Ok(())
 }
 
 /// Ensures an Owner-published [`DirectorySnapshot`] preserves or populates `owner_ek` matching
 /// Layer-0 `state.owner_ek_hash()` whenever available on an Owner device.
 pub(crate) fn ensure_owner_ek_on_directory(
-    keychain: &dyn KeychainStore,
+    keychain: &dyn OwnerKeyVaultStore,
     state: &AuthorityState,
     snapshot: &mut DirectorySnapshot,
     fallback_dir: Option<&DirectorySnapshot>,
@@ -385,13 +400,13 @@ pub(crate) fn ensure_owner_ek_on_directory(
 
 /// Persists this device's hybrid `X25519 + ML-KEM-768` keypair for `group_id` into `keychain`.
 pub fn store_device_hybrid_kem(
-    keychain: &dyn KeychainStore,
+    keychain: &dyn HotKeychainStore,
     group_id: GroupId,
     kem: &HybridKemKeyPair,
 ) -> anyhow::Result<()> {
     let encoded = encode_hybrid_kem_keypair(kem)?;
-    keychain.store_secret(
-        &KeychainSlot::device_hybrid_kem(group_id),
+    keychain.store_hot_secret(
+        &HotKeySlot::DeviceHybridKem(group_id),
         KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
         &encoded,
     )?;
@@ -402,10 +417,10 @@ pub fn store_device_hybrid_kem(
 /// returning `Ok(None)` strictly when the slot is absent (`NotFound`) and propagating keychain
 /// I/O, permission, or decode errors (`SE-06`).
 pub fn load_device_hybrid_kem_opt(
-    keychain: &dyn KeychainStore,
+    keychain: &dyn HotKeychainStore,
     group_id: GroupId,
 ) -> anyhow::Result<Option<HybridKemKeyPair>> {
-    let Some(raw) = keychain.load_secret(&KeychainSlot::device_hybrid_kem(group_id))? else {
+    let Some(raw) = keychain.load_hot_secret(&HotKeySlot::DeviceHybridKem(group_id))? else {
         return Ok(None);
     };
     Ok(Some(decode_hybrid_kem_keypair(&raw)?))
@@ -413,7 +428,7 @@ pub fn load_device_hybrid_kem_opt(
 
 /// Loads this device's hybrid `X25519 + ML-KEM-768` keypair for `group_id` from `keychain`.
 pub fn load_device_hybrid_kem(
-    keychain: &dyn KeychainStore,
+    keychain: &dyn HotKeychainStore,
     group_id: GroupId,
 ) -> anyhow::Result<HybridKemKeyPair> {
     load_device_hybrid_kem_opt(keychain, group_id)?.ok_or_else(|| {
@@ -426,12 +441,12 @@ pub fn load_device_hybrid_kem(
 
 /// Persists a pen's 32-byte Group Metadata Key (`GMK`) into `keychain`.
 pub fn store_pen_gmk(
-    keychain: &dyn KeychainStore,
+    keychain: &dyn HotKeychainStore,
     group_id: GroupId,
     gmk: &Gmk,
 ) -> anyhow::Result<()> {
-    keychain.store_secret(
-        &KeychainSlot::pen_gmk(group_id),
+    keychain.store_hot_secret(
+        &HotKeySlot::PenGmk(group_id),
         KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
         gmk.as_bytes(),
     )?;
@@ -440,27 +455,27 @@ pub fn store_pen_gmk(
 
 /// Loads a pen's persisted `GMK` from `keychain`, if present.
 pub fn load_pen_gmk(
-    keychain: &dyn KeychainStore,
+    keychain: &dyn HotKeychainStore,
     group_id: GroupId,
 ) -> anyhow::Result<Option<Gmk>> {
-    let Some(raw) = keychain.load_secret(&KeychainSlot::pen_gmk(group_id))? else {
+    let Some(raw) = keychain.load_hot_secret(&HotKeySlot::PenGmk(group_id))? else {
         return Ok(None);
     };
     let arr: [u8; 32] = raw
         .as_slice()
         .try_into()
-        .map_err(|_| anyhow::anyhow!("corrupt persisted GMK length in local keychain"))?;
+        .map_err(|_| anyhow::anyhow!("corrupt pen encryption key length in local keychain"))?;
     Ok(Some(Gmk::from_bytes(arr)))
 }
 
 /// Loads a pen's persisted `GMK` from `keychain` and verifies it matches `state.key_commit()`.
 pub fn load_verified_pen_gmk(
-    keychain: &dyn KeychainStore,
+    keychain: &dyn HotKeychainStore,
     state: &AuthorityState,
 ) -> anyhow::Result<Gmk> {
     let gmk = load_pen_gmk(keychain, state.group_id())?.ok_or_else(|| {
         anyhow::anyhow!(
-            "current GMK not found in local keychain for pen {} (run `hogman sync` first)",
+            "pen encryption key not found locally for pen {}; run `hogman sync` first",
             state.group_id().to_hex()
         )
     })?;
@@ -472,7 +487,7 @@ pub fn load_verified_pen_gmk(
     );
     if !commit.ct_eq(&state.key_commit()) {
         bail!(
-            "local persisted GMK does not match Layer-0 key_commit at owner_epoch={}, gmk_epoch={} (run `hogman sync`)",
+            "local pen encryption key is out of date (owner epoch {}, key epoch {}); run `hogman sync`",
             state.owner_epoch(),
             state.gmk_epoch()
         );
@@ -557,9 +572,9 @@ pub fn parse_and_validate_relays(
 }
 
 /// Loads the device's 32-byte transport master seed from `keychain` without creating one.
-pub fn load_master_seed_opt(keychain: &dyn KeychainStore) -> anyhow::Result<Option<[u8; 32]>> {
-    let slot = KeychainSlot::device_transport_master_seed();
-    let Some(existing) = keychain.load_secret(&slot)? else {
+pub fn load_master_seed_opt(keychain: &dyn HotKeychainStore) -> anyhow::Result<Option<[u8; 32]>> {
+    let slot = HotKeySlot::DeviceTransportMasterSeed;
+    let Some(existing) = keychain.load_hot_secret(&slot)? else {
         return Ok(None);
     };
     let arr: [u8; 32] = existing
@@ -571,22 +586,22 @@ pub fn load_master_seed_opt(keychain: &dyn KeychainStore) -> anyhow::Result<Opti
 
 /// Loads the device's 32-byte transport master seed from `keychain`, failing closed if absent
 /// (never generates or persists a new seed).
-pub fn load_master_seed_readonly(keychain: &dyn KeychainStore) -> anyhow::Result<[u8; 32]> {
+pub fn load_master_seed_readonly(keychain: &dyn HotKeychainStore) -> anyhow::Result<[u8; 32]> {
     load_master_seed_opt(keychain)?
         .ok_or_else(|| anyhow::anyhow!("device transport master seed not found in local keychain"))
 }
 
 /// Loads the device's 32-byte transport master seed from `keychain`, generating and persisting
 /// one if absent.
-pub fn load_or_init_master_seed(keychain: &dyn KeychainStore) -> anyhow::Result<[u8; 32]> {
+pub fn load_or_init_master_seed(keychain: &dyn HotKeychainStore) -> anyhow::Result<[u8; 32]> {
     if let Some(seed) = load_master_seed_opt(keychain)? {
         return Ok(seed);
     }
-    let slot = KeychainSlot::device_transport_master_seed();
+    let slot = HotKeySlot::DeviceTransportMasterSeed;
     let mut seed = [0u8; 32];
     aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut seed)
         .map_err(|_| anyhow::anyhow!("OS CSPRNG failed generating master seed"))?;
-    keychain.store_secret(&slot, KeySyncPolicy::ThisDeviceOnlyNonSynchronizable, &seed)?;
+    keychain.store_hot_secret(&slot, KeySyncPolicy::ThisDeviceOnlyNonSynchronizable, &seed)?;
     Ok(seed)
 }
 

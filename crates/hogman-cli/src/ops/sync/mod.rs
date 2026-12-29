@@ -21,8 +21,9 @@ use hogman_dag::{
 
 use crate::registry_client::{EntriesMeta, RegistryClientError};
 use crate::state::{
-    ClientStore, KeychainStore, PenClientRecord, PenLifecycleStatus, PendingNotice,
-    ValidatedAuthorityCache, validate_control_plane_url,
+    ClientStore, HotKeychainStore, KeychainStore, OwnerKeyAccess, PenClientRecord,
+    PenLifecycleStatus, PendingNotice, RevokedPublishedWaker, ValidatedAuthorityCache,
+    validate_control_plane_url,
 };
 
 use owner_ek::maybe_upgrade_legacy_owner_ek;
@@ -33,11 +34,8 @@ pub use super::sync_reconstruct::{
     sync_authority_state_from_registry, sync_authority_state_from_registry_with_local,
     sync_owner_log_or_local,
 };
-use super::{
-    load_device_hybrid_kem_opt, load_master_seed_readonly, load_owner_secret_key_opt, load_pen_gmk,
-    resolve_pen,
-};
-pub use apply::apply_pen_sync_result;
+use super::{load_device_hybrid_kem_opt, load_master_seed_readonly, load_pen_gmk, resolve_pen};
+pub use apply::{apply_pen_sync_result, apply_pen_sync_result_split};
 pub use fetch::fetch_pen_sync_network_with_owner_fallback;
 
 /// Newly enrolled active device discovered under this device's own member handle during sync
@@ -88,6 +86,10 @@ pub struct SyncPenOutcome {
     /// (populated for the active pen owner only).
     #[serde(default)]
     pub self_revokes_since_gmk_rotation: usize,
+    /// Previously authorized wakers recorded in `published_wakers` that are no longer active
+    /// in verified Layer-0 state and require wake-hook credential rotation (Design v2.1 §4.2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revoked_published_wakers: Vec<RevokedPublishedWaker>,
     #[serde(skip_serializing)]
     pub directory: Option<DirectorySnapshot>,
 }
@@ -216,7 +218,7 @@ impl fmt::Debug for FetchedPenSync {
 /// for non-`Active` pens and loads pen pins and local keys with zero network I/O.
 pub fn prepare_pen_sync(
     store: &ClientStore,
-    keychain: &dyn KeychainStore,
+    keychain: &dyn HotKeychainStore,
     pen_or_group_id: &str,
     registry_override: Option<Url>,
     allow_insecure_http: bool,
@@ -235,7 +237,7 @@ pub fn prepare_pen_sync(
 /// when loading `local_authority_state` for fail-closed incremental Layer-0 sync.
 pub(crate) fn prepare_pen_sync_with_cache(
     store: &ClientStore,
-    keychain: &dyn KeychainStore,
+    keychain: &dyn HotKeychainStore,
     authority_cache: &ValidatedAuthorityCache,
     pen_or_group_id: &str,
     registry_override: Option<Url>,
@@ -253,7 +255,7 @@ pub(crate) fn prepare_pen_sync_with_cache(
 
 fn prepare_pen_sync_inner(
     store: &ClientStore,
-    keychain: &dyn KeychainStore,
+    keychain: &dyn HotKeychainStore,
     authority_cache: Option<&ValidatedAuthorityCache>,
     pen_or_group_id: &str,
     registry_override: Option<Url>,
@@ -335,8 +337,9 @@ pub async fn sync_pen_once(
     let group_id = prepared.rec.group_id;
     let fetched = Box::pin(fetch_pen_sync_network_with_owner_fallback(
         &prepared,
-        || match load_owner_secret_key_opt(keychain, group_id) {
-            Ok(sk) => sk,
+        || match keychain.try_load_unattended(group_id) {
+            Ok(OwnerKeyAccess::Unlocked(keys)) => Some(keys.sk_owner),
+            Ok(OwnerKeyAccess::Absent | OwnerKeyAccess::Locked(_)) => None,
             Err(err) => {
                 warn!(
                     group_id = %group_id.to_hex(),

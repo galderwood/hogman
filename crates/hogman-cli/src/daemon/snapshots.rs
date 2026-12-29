@@ -7,12 +7,11 @@ use std::path::Path;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
 
 use hogman_dag::names::ShareLabel;
 use hogman_dag::{
-    AuthorityState, DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey, GameProtocol, GroupId,
-    HostShareKind, LogOp, normalize_member_handle,
+    AuthorityState, DirectorySnapshot, Ed25519PublicKey, GameProtocol, GroupId, HostShareKind,
+    LogOp, normalize_member_handle,
 };
 
 use crate::native_host::{
@@ -21,9 +20,9 @@ use crate::native_host::{
 };
 use crate::ops;
 use crate::state::{
-    ClientStore, InboxKind, KeychainSlot, PenClientRecord, PenLifecycleStatus, PendingNotice,
+    ClientStore, InboxKind, OwnerKeyVaultStore, PenClientRecord, PenLifecycleStatus, PendingNotice,
     ValidatedAuthorityCache, list_agent_results, list_inbox_entries, list_sealed_secrets,
-    read_private_file_bounded_readonly,
+    open_owner_vault_readonly,
 };
 
 use super::autorenew::collect_expiring_cert_grants;
@@ -53,6 +52,8 @@ pub struct AdminPenView {
     pub proxy_port: Option<u16>,
     #[serde(default)]
     pub local_is_owner: bool,
+    #[serde(default)]
+    pub owner_vault_sealed: bool,
     #[serde(default)]
     pub local_is_host: bool,
     #[serde(default)]
@@ -230,29 +231,11 @@ fn check_local_owner_readonly(
     group_id: GroupId,
     active_pk_owner: &Ed25519PublicKey,
 ) -> Result<bool, String> {
-    let slot = KeychainSlot::owner_key(group_id);
-    let key_path = state_dir
-        .join("keys")
-        .join(format!("{}.key", slot.slot_id()));
-    let bytes = match read_private_file_bounded_readonly(&key_path, 64) {
-        Ok(Some(bytes)) => bytes,
-        Ok(None) => return Ok(false),
-        Err(err) => {
-            return Err(format!(
-                "owner key file '{}' could not be read safely ({err})",
-                key_path.display()
-            ));
-        }
-    };
-    let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice()).map(Zeroizing::new) else {
-        return Err(format!(
-            "owner key file '{}' is corrupt or truncated (expected 32 bytes, got {})",
-            key_path.display(),
-            bytes.len()
-        ));
-    };
-    let sk = Ed25519SecretKey::from_bytes(*arr);
-    Ok(sk.public_key() == *active_pk_owner)
+    let vault = open_owner_vault_readonly(state_dir);
+    let info = vault
+        .inspect_owner_state(group_id)
+        .map_err(|err| err.to_string())?;
+    info.matches_active_owner(active_pk_owner)
 }
 
 fn collect_staged_recovery_keys(
@@ -260,41 +243,11 @@ fn collect_staged_recovery_keys(
     group_id: GroupId,
     current_owner_epoch: u64,
 ) -> Vec<String> {
-    let mut staged = Vec::new();
-    let inspect_staged = |slot: KeychainSlot, label: &str| -> Option<String> {
-        let p = state_dir
-            .join("keys")
-            .join(format!("{}.key", slot.slot_id()));
-        match read_private_file_bounded_readonly(&p, 8192) {
-            Ok(None) => None,
-            Ok(Some(bytes)) => match bytes.get(0..8).and_then(|s| <[u8; 8]>::try_from(s).ok()) {
-                Some(arr) => {
-                    let target_epoch = u64::from_be_bytes(arr);
-                    Some(format!(
-                        "{label} staged for owner_epoch={target_epoch} (current={current_owner_epoch})"
-                    ))
-                }
-                None => Some(format!(
-                    "{label} file is corrupt or truncated (expected >= 8 bytes, got {})",
-                    bytes.len()
-                )),
-            },
-            Err(err) => Some(format!("{label} file could not be read safely ({err})")),
-        }
-    };
-    if let Some(note) = inspect_staged(
-        KeychainSlot::pending_owner_key(group_id),
-        "pending_owner_key",
-    ) {
-        staged.push(note);
+    let vault = open_owner_vault_readonly(state_dir);
+    match vault.inspect_owner_state(group_id) {
+        Ok(info) => info.format_staged_recovery_notes(current_owner_epoch, None),
+        Err(err) => vec![format!("owner vault could not be inspected ({err})")],
     }
-    if let Some(note) = inspect_staged(
-        KeychainSlot::pending_owner_kem_key(group_id),
-        "pending_owner_kem_key",
-    ) {
-        staged.push(note);
-    }
-    staged
 }
 
 fn build_pending_notice_views(notices: &[PendingNotice]) -> Vec<AdminPendingNoticeView> {
@@ -969,6 +922,11 @@ fn build_admin_pen_view(
         _ => None,
     };
 
+    let owner_vault_sealed = rec.owner_vault_sealed
+        || open_owner_vault_readonly(state_dir)
+            .inspect_owner_state(rec.group_id)
+            .is_ok_and(|info| info.custody == crate::state::OwnerCustodyKind::PasswordSealed);
+
     AdminPenView {
         group_id_hex: rec.group_id.to_hex(),
         pen_slug: rec.pen_slug.clone(),
@@ -988,6 +946,7 @@ fn build_admin_pen_view(
         head_seq: effective_head_seq,
         proxy_port: effective_port,
         local_is_owner,
+        owner_vault_sealed,
         local_is_host,
         self_revokes_since_gmk_rotation,
         staged_recovery_keys,

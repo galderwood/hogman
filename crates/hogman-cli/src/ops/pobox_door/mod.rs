@@ -43,9 +43,9 @@ use crate::registry_client::RegistryClient;
 #[cfg(test)]
 use crate::state::save_door_secret;
 use crate::state::{
-    ClientStore, KeychainStore, PenClientRecord, StoredDoorSecret, delete_door_secret,
-    encode_hybrid_kem_keypair, list_door_index, load_door_secret, save_door_secret_for_pen,
-    sweep_expired_door_keys,
+    ClientStore, HotKeychainStore, KeychainStore, PenClientRecord, StoredDoorSecret,
+    delete_door_secret, encode_hybrid_kem_keypair, list_door_index, load_door_secret,
+    save_door_secret_for_pen, sweep_expired_door_keys,
 };
 
 use super::directory::load_or_hydrate_directory;
@@ -112,12 +112,17 @@ pub fn resolve_door_opener_key(
 ) -> anyhow::Result<Ed25519SecretKey> {
     let master_seed = load_or_init_master_seed(keychain)?;
     let sk_member = derive_pen_transport_key(&master_seed, &group_id);
-    let owner_sk_opt = load_owner_secret_key_opt(keychain, group_id)?;
     let stored_opener = load_door_secret(keychain, door_id)
         .ok()
         .flatten()
         .and_then(|s| DoorOpenPayload::from_canonical_cbor(&s.door_open_payload_cbor).ok())
         .map(|p| p.opener_pubkey);
+    // Check member key match BEFORE touching owner custody so member AddOwnDevice doors never
+    // prompt for or load sk_owner (`I-137`).
+    if stored_opener == Some(sk_member.public_key()) {
+        return Ok(sk_member);
+    }
+    let owner_sk_opt = load_owner_secret_key_opt(keychain, group_id)?;
     Ok(match (stored_opener, owner_sk_opt) {
         (Some(op), Some(sk_o)) if sk_o.public_key() == op => sk_o,
         (Some(op), _) if sk_member.public_key() == op => sk_member,
@@ -130,7 +135,7 @@ pub fn resolve_door_opener_key(
 /// using the current wall-clock timestamp.
 pub fn sweep_expired_doors(
     store: &ClientStore,
-    keychain: &dyn KeychainStore,
+    keychain: &dyn HotKeychainStore,
 ) -> anyhow::Result<usize> {
     Ok(sweep_expired_door_keys(store, keychain, unix_now_secs())?)
 }
@@ -378,13 +383,28 @@ pub async fn open_pobox_door_with_client(
 
     let master_seed = load_or_init_master_seed(keychain)?;
     let sk_transport = derive_pen_transport_key(&master_seed, &rec.group_id);
-    let owner_sk_opt = load_owner_secret_key_opt(keychain, rec.group_id)?;
+    let owner_info = keychain.inspect_owner_state(rec.group_id)?;
+    let local_pk_owner_hint = store
+        .load_pen_authority_log_readonly(&rec.group_id)
+        .ok()
+        .flatten()
+        .map_or(rec.pk_owner, |st| st.pk_owner());
+    let maybe_active_owner = owner_info.active_pk_owner == Some(local_pk_owner_hint);
+    let owner_sk_opt = if maybe_active_owner {
+        load_owner_secret_key_opt(keychain, rec.group_id)?
+    } else {
+        None
+    };
     let sync_sk = owner_sk_opt.as_ref().unwrap_or(&sk_transport);
 
     let (state, _) =
         sync_authority_state_from_registry(store, client, sync_sk, &rec.group_id).await?;
     if state.is_frozen() {
-        bail!("pen '{}' is frozen pending RotateOwner", rec.pen_slug);
+        bail!(
+            "pen '{}' is frozen due to a security conflict; run `hogman recover --pen {}` with your 24-word recovery phrase",
+            rec.pen_slug,
+            rec.pen_slug
+        );
     }
     if state.is_pending_delete() {
         bail!(
@@ -398,7 +418,16 @@ pub async fn open_pobox_door_with_client(
             load_or_unwrap_verified_pen_gmk(store, keychain, client, &sk_transport, &state).await;
     }
 
-    let had_local_owner_key = owner_sk_opt.is_some();
+    // Re-check owner match against freshly synced `state.pk_owner()` in case ownership just
+    // rotated to this device since the cached local log.
+    let owner_sk_opt = match owner_sk_opt {
+        Some(sk) => Some(sk),
+        None if owner_info.active_pk_owner == Some(state.pk_owner()) => {
+            load_owner_secret_key_opt(keychain, rec.group_id)?
+        }
+        None => None,
+    };
+    let had_local_owner_key = owner_sk_opt.is_some() || owner_info.active_pk_owner.is_some();
     let (door_kind, opener_sk) = match owner_sk_opt {
         Some(sk_o) if sk_o.public_key() == state.pk_owner() => (DoorKind::JoinPen, sk_o),
         _ => {
@@ -597,7 +626,9 @@ pub(super) fn verify_directory_owner_ek<'a>(
     };
     let actual = compute_owner_ek_hash(dir_ek)?;
     if !bool::from(actual.ct_eq(expected_ek_hash)) {
-        bail!("directory owner_ek does not match Layer-0 owner_ek_hash commitment");
+        bail!(
+            "pen '{pen_slug}' directory owner encryption key does not match the pen's committed key; run `hogman sync --pen {pen_slug}`"
+        );
     }
     Ok((dir_ek, expected_ek_hash))
 }

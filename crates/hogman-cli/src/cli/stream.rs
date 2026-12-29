@@ -224,6 +224,7 @@ pub fn resolve_stream_peer_arg(
 /// Formats a sanitized stderr notice identifying the host auto-resolved from
 /// `SignedHostShares` discovery when `hogman dial <service>` is invoked without `--peer`
 /// (`#5890`). Always emitted on stderr (never stdout) so `--json` pipelines stay clean.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn format_auto_resolved_stream_peer_notice(
     service: &str,
     peer: &ResolvedStreamPeer,
@@ -249,6 +250,7 @@ pub(crate) fn format_auto_resolved_stream_peer_notice(
     )
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 pub fn resolve_stream_dial_peer_from_discovery(
     state: &AuthorityState,
     rec: &crate::state::PenClientRecord,
@@ -442,7 +444,8 @@ fn verify_pen_active_and_load_state(
         crate::state::PenLifecycleStatus::Active => {}
         crate::state::PenLifecycleStatus::Quarantined { .. } => {
             bail!(
-                "pen '{}' is Quarantined; run `hogman recover` first",
+                "pen '{}' is quarantined; run `hogman recover --pen {}` first",
+                rec.pen_slug,
                 rec.pen_slug
             );
         }
@@ -455,7 +458,8 @@ fn verify_pen_active_and_load_state(
         }
         crate::state::PenLifecycleStatus::Frozen { .. } => {
             bail!(
-                "pen '{}' is frozen due to active-epoch equivocation",
+                "pen '{}' is frozen due to a security conflict; run `hogman recover --pen {}` with your 24-word recovery phrase",
+                rec.pen_slug,
                 rec.pen_slug
             );
         }
@@ -464,14 +468,15 @@ fn verify_pen_active_and_load_state(
         .load_pen_authority_log(&rec.group_id)?
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "no verified local Layer-0 authority log found for pen '{}'; run `hogman sync --pen {}` first",
+                "no local pen state found for '{}'; run `hogman sync --pen {}` first",
                 rec.pen_slug,
                 rec.pen_slug
             )
         })?;
     if state.is_frozen() {
         bail!(
-            "pen '{}' is frozen due to active-epoch equivocation",
+            "pen '{}' is frozen due to a security conflict; run `hogman recover --pen {}` with your 24-word recovery phrase",
+            rec.pen_slug,
             rec.pen_slug
         );
     }
@@ -654,6 +659,7 @@ fn format_stream_listen_ipc_error(
     }
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn format_listen_not_host_error(
     rec: &crate::state::PenClientRecord,
     state: &AuthorityState,
@@ -802,23 +808,23 @@ async fn run_listen_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Resul
 
     if services.is_empty() {
         if !daemon_running {
-            println!("No ALPN_STREAM listeners configured (hogman daemon is not running).");
+            println!("No stream listeners configured (hogman daemon is not running).");
         } else {
             match pen_filter_slug {
                 Some(slug) => println!(
-                    "No active ALPN_STREAM listeners in pen '{}'.",
+                    "No active stream listeners in pen '{}'.",
                     sanitize_cli_display(&slug)
                 ),
-                None => println!("No active ALPN_STREAM listeners."),
+                None => println!("No active stream listeners."),
             }
         }
         return Ok(());
     }
 
     if daemon_running {
-        println!("ALPN_STREAM listeners:");
+        println!("Stream listeners:");
     } else {
-        println!("Persistent ALPN_STREAM listeners (hogman daemon is not running):");
+        println!("Persistent stream listeners (hogman daemon is not running):");
     }
     for entry in &services {
         let kind = if entry.persistent {
@@ -855,17 +861,16 @@ async fn run_listen_remove(
 ) -> anyhow::Result<()> {
     use hogman_net::stream::validate_stream_service_slug;
 
-    use crate::config::resolve_effective_pen_arg;
     use crate::daemon::{
         DaemonIpcError, default_ipc_socket_path, reload_streams_via_daemon_ipc,
     };
     use crate::ops::{parse_pen_target, remove_host_stream_service};
-    use crate::state::{ClientStore, LocalFileKeychain};
+    use crate::state::{ClientStore, open_hot_keychain};
 
     let service = validate_stream_service_slug(&service)?;
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
-    let resolved_pen = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
+    let keychain = open_hot_keychain(&ctx.state_dir)?;
+    let resolved_pen = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
     let pen_target = parse_pen_target(&resolved_pen.pen)?;
     let (_rec, _state) = verify_pen_active_and_load_state(&mut store, &pen_target.pen_slug)?;
 
@@ -909,7 +914,7 @@ async fn run_listen_remove(
         );
     } else {
         println!(
-            "Removed persistent ALPN_STREAM listener '{}' from pen '{}'{}.",
+            "Removed persistent stream listener '{}' from pen '{}'{}.",
             sanitize_cli_display(&out.service),
             sanitize_cli_display(&out.pen_slug),
             if daemon_reloaded {
@@ -922,6 +927,7 @@ async fn run_listen_remove(
     Ok(())
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(super) struct StreamListenArgs {
     pub(super) pen: Option<String>,
     pub(super) list: bool,
@@ -965,7 +971,6 @@ pub(super) async fn run_listen(ctx: &CliContext, args: StreamListenArgs) -> anyh
     use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
     use tokio_util::sync::CancellationToken;
 
-    use crate::config::resolve_effective_pen_arg;
     use crate::daemon::{
         DaemonIpcError, DaemonIpcRequest, DaemonLockGuard, LocalDialsFile,
         connect_stream_listen_via_daemon_ipc, default_dials_file_path, default_ipc_socket_path,
@@ -976,7 +981,7 @@ pub(super) async fn run_listen(ctx: &CliContext, args: StreamListenArgs) -> anyh
         publish_host_stream_service_with_validator, restore_host_streams_file,
     };
     use crate::state::{
-        ClientStore, LocalFileKeychain, PenLifecycleStatus, validate_control_plane_url,
+        ClientStore, PenLifecycleStatus, open_hot_keychain, validate_control_plane_url,
     };
 
     let StreamListenArgs {
@@ -1012,7 +1017,7 @@ pub(super) async fn run_listen(ctx: &CliContext, args: StreamListenArgs) -> anyh
 
     validate_share_slug(&service).map_err(|err| {
         anyhow::anyhow!(
-            "invalid stream service slug '{}': {err} (service slugs must be 3..=20 lowercase ASCII [a-z0-9-] with no '--' and not reserved)",
+            "invalid stream service name '{}': {err} (must be 3-20 lowercase letters, digits, or single hyphens, starting and ending with a letter or digit, and not reserved)",
             sanitize_cli_display(&service)
         )
     })?;
@@ -1068,7 +1073,7 @@ pub(super) async fn run_listen(ctx: &CliContext, args: StreamListenArgs) -> anyh
     }
 
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let resolved_pen = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
+    let resolved_pen = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
     let pen_target = parse_pen_target(&resolved_pen.pen)?;
     let (rec, state) = verify_pen_active_and_load_state(&mut store, &pen_target.pen_slug)?;
 
@@ -1139,7 +1144,7 @@ pub(super) async fn run_listen(ctx: &CliContext, args: StreamListenArgs) -> anyh
             .map(|p| p.group_id)
             .collect();
 
-        let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+        let keychain = open_hot_keychain(&ctx.state_dir)?;
         let state_dir_for_dg = ctx.state_dir.clone();
         let active_gids_for_dg = active_gids.clone();
         let published = publish_host_stream_service_with_validator(
@@ -1225,7 +1230,7 @@ pub(super) async fn run_listen(ctx: &CliContext, args: StreamListenArgs) -> anyh
             );
         } else {
             println!(
-                "Persisted ALPN_STREAM listener '{}' -> {} in pen '{}' ({} allowlisted peer(s){}).",
+                "Persisted stream listener '{}' -> {} in pen '{}' ({} allowlisted peer(s){}).",
                 sanitize_cli_display(&service),
                 sanitize_cli_display(&target_display),
                 sanitize_cli_display(&published.pen_slug),
@@ -1241,7 +1246,7 @@ pub(super) async fn run_listen(ctx: &CliContext, args: StreamListenArgs) -> anyh
     }
 
     eprintln!(
-        "Allowlisted peer_id(s) for ALPN_STREAM service '{}' (pen '{}'):",
+        "Allowlisted peer_id(s) for stream service '{}' (pen '{}'):",
         sanitize_cli_display(&service),
         sanitize_cli_display(&rec.pen_slug)
     );
@@ -1289,7 +1294,7 @@ pub(super) async fn run_listen(ctx: &CliContext, args: StreamListenArgs) -> anyh
             .await
             .map_err(|err| format_stream_listen_ipc_error(&ipc_sock, &service, err))?;
         eprintln!(
-            "Listening for ALPN_STREAM service '{}' -> {} (via hogman daemon). Press Ctrl-C to stop.",
+            "Listening for stream service '{}' -> {} (via hogman daemon). Press Ctrl-C to stop.",
             sanitize_cli_display(&service),
             sanitize_cli_display(&target)
         );
@@ -1311,7 +1316,7 @@ pub(super) async fn run_listen(ctx: &CliContext, args: StreamListenArgs) -> anyh
                         }
                         Some(n) if n.event == "closed" => {
                             eprintln!(
-                                "ALPN_STREAM listener '{}' closed ({}).",
+                                "Stream listener '{}' closed ({}).",
                                 sanitize_cli_display(&service),
                                 sanitize_cli_display(&n.reason)
                             );
@@ -1320,7 +1325,7 @@ pub(super) async fn run_listen(ctx: &CliContext, args: StreamListenArgs) -> anyh
                         Some(_) => {}
                         None => {
                             eprintln!(
-                                "ALPN_STREAM listener '{}' closed (daemon disconnected).",
+                                "Stream listener '{}' closed (daemon disconnected).",
                                 sanitize_cli_display(&service)
                             );
                             break;
@@ -1340,7 +1345,7 @@ pub(super) async fn run_listen(ctx: &CliContext, args: StreamListenArgs) -> anyh
     }
     validate_control_plane_url("registry", &rec.registry_url, ctx.allow_insecure_http)?;
 
-    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+    let keychain = open_hot_keychain(&ctx.state_dir)?;
     let master_seed = super::load_or_init_master_seed(&keychain)?;
     let sk_transport = derive_pen_transport_key(&master_seed, &rec.group_id);
     if sk_transport.public_key() != rec.device_pubkey {
@@ -1474,7 +1479,7 @@ pub(super) async fn run_listen(ctx: &CliContext, args: StreamListenArgs) -> anyh
     let reg_cancel = registration.cancel_token();
 
     eprintln!(
-        "Listening for ALPN_STREAM service '{}' -> {} (standalone mode). Press Ctrl-C to stop.",
+        "Listening for stream service '{}' -> {} (standalone mode). Press Ctrl-C to stop.",
         sanitize_cli_display(&service),
         sanitize_cli_display(&target)
     );
@@ -1486,7 +1491,7 @@ pub(super) async fn run_listen(ctx: &CliContext, args: StreamListenArgs) -> anyh
             _ = &mut shutdown => break,
             _ = reg_cancel.cancelled() => {
                 eprintln!(
-                    "ALPN_STREAM listener '{}' stopped (host demoted or revoked).",
+                    "Stream listener '{}' stopped (host demoted or revoked).",
                     sanitize_cli_display(&service)
                 );
                 break;
@@ -1494,7 +1499,7 @@ pub(super) async fn run_listen(ctx: &CliContext, args: StreamListenArgs) -> anyh
             res = &mut server_task => {
                 if let Ok(Err(err)) = res {
                     eprintln!(
-                        "ALPN_STREAM standalone host exited with error: {}",
+                        "Stream standalone host exited with error: {}",
                         sanitize_cli_display(&err.to_string())
                     );
                 }
@@ -1549,6 +1554,7 @@ pub(super) async fn run_listen(
     )
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(super) struct StreamDialArgs {
     pub(super) pen: Option<String>,
     pub(super) list: bool,
@@ -1663,23 +1669,23 @@ async fn run_dial_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Result<
 
     if dials.is_empty() {
         if !daemon_running {
-            println!("No ALPN_STREAM dials configured (hogman daemon is not running).");
+            println!("No stream dials configured (hogman daemon is not running).");
         } else {
             match pen_filter_slug {
                 Some(slug) => println!(
-                    "No active or persistent ALPN_STREAM dials in pen '{}'.",
+                    "No active or persistent stream dials in pen '{}'.",
                     sanitize_cli_display(&slug)
                 ),
-                None => println!("No active or persistent ALPN_STREAM dials."),
+                None => println!("No active or persistent stream dials."),
             }
         }
         return Ok(());
     }
 
     if daemon_running {
-        println!("ALPN_STREAM dials:");
+        println!("Stream dials:");
     } else {
-        println!("Persistent ALPN_STREAM dials (hogman daemon is not running):");
+        println!("Persistent stream dials (hogman daemon is not running):");
     }
     for entry in &dials {
         let kind = if entry.persistent {
@@ -1720,7 +1726,6 @@ async fn run_dial_remove(
 ) -> anyhow::Result<()> {
     use hogman_net::stream::validate_stream_service_slug;
 
-    use crate::config::resolve_effective_pen_arg;
     use crate::daemon::{
         DaemonIpcError, LocalDialsFile, default_dials_file_path, default_ipc_socket_path,
         reload_dials_via_daemon_ipc,
@@ -1730,7 +1735,7 @@ async fn run_dial_remove(
 
     let name = validate_stream_service_slug(&name)?;
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let resolved_pen = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
+    let resolved_pen = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
     let pen_target = parse_pen_target(&resolved_pen.pen)?;
     let (rec, _state) = verify_pen_active_and_load_state(&mut store, &pen_target.pen_slug)?;
     drop(store);
@@ -1740,14 +1745,14 @@ async fn run_dial_remove(
         let _lock = acquire_state_lock_exclusive(&ctx.state_dir)?;
         let Some(mut file) = LocalDialsFile::load_from_file_optional(&dials_path)? else {
             bail!(
-                "no persistent ALPN_STREAM dial named '{}' in pen '{}'",
+                "no persistent stream dial named '{}' in pen '{}'",
                 sanitize_cli_display(&name),
                 sanitize_cli_display(&rec.pen_slug)
             );
         };
         if !file.remove_dial(&name) {
             bail!(
-                "no persistent ALPN_STREAM dial named '{}' in pen '{}'",
+                "no persistent stream dial named '{}' in pen '{}'",
                 sanitize_cli_display(&name),
                 sanitize_cli_display(&rec.pen_slug)
             );
@@ -1785,7 +1790,7 @@ async fn run_dial_remove(
         );
     } else {
         println!(
-            "Removed persistent ALPN_STREAM dial '{}' from pen '{}'{}.",
+            "Removed persistent stream dial '{}' from pen '{}'{}.",
             sanitize_cli_display(&name),
             sanitize_cli_display(&rec.pen_slug),
             if daemon_reloaded {
@@ -1896,7 +1901,7 @@ pub(super) async fn run_dial(ctx: &CliContext, args: StreamDialArgs) -> anyhow::
     use crate::game_client::DEFAULT_HOST_ACTIVITY_CHECK_INTERVAL;
     use crate::ops::{LocalStreamsFile, default_streams_file_path, parse_pen_target};
     use crate::state::{
-        ClientStore, LocalFileKeychain, PenLifecycleStatus, acquire_state_lock_exclusive,
+        ClientStore, PenLifecycleStatus, acquire_state_lock_exclusive, open_hot_keychain,
         validate_control_plane_url,
     };
     use crate::stream_forward::{
@@ -1968,7 +1973,11 @@ pub(super) async fn run_dial(ctx: &CliContext, args: StreamDialArgs) -> anyhow::
     }
 
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let resolved_pen = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
+    let resolved_pen = if parsed_bind.is_some() {
+        ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?
+    } else {
+        resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?
+    };
     let pen_target = parse_pen_target(&resolved_pen.pen)?;
     let (rec, state) = verify_pen_active_and_load_state(&mut store, &pen_target.pen_slug)?;
 
@@ -2145,7 +2154,7 @@ pub(super) async fn run_dial(ctx: &CliContext, args: StreamDialArgs) -> anyhow::
             );
         } else {
             println!(
-                "Persisted ALPN_STREAM dial '{}' (service '{}' -> peer {}) bound at {} in pen '{}'{}.",
+                "Persisted stream dial '{}' (service '{}' -> peer {}) bound at {} in pen '{}'{}.",
                 sanitize_cli_display(&dial_name),
                 sanitize_cli_display(&service),
                 &peer_hex[..12],
@@ -2246,10 +2255,10 @@ pub(super) async fn run_dial(ctx: &CliContext, args: StreamDialArgs) -> anyhow::
             closed_reason = session.wait_closed() => {
                 match closed_reason {
                     Some(reason) => eprintln!(
-                        "ALPN_STREAM forwarder closed ({}).",
+                        "Stream forwarder closed ({}).",
                         sanitize_cli_display(&reason)
                     ),
-                    None => eprintln!("ALPN_STREAM forwarder closed."),
+                    None => eprintln!("Stream forwarder closed."),
                 }
             }
         }
@@ -2263,7 +2272,7 @@ pub(super) async fn run_dial(ctx: &CliContext, args: StreamDialArgs) -> anyhow::
         validate_control_plane_url("relay", relay, ctx.allow_insecure_http)?;
     }
 
-    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+    let keychain = open_hot_keychain(&ctx.state_dir)?;
     let master_seed = super::load_or_init_master_seed(&keychain)?;
     let sk_transport = derive_pen_transport_key(&master_seed, &rec.group_id);
     if sk_transport.public_key() != rec.device_pubkey {

@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use hogman_dag::cbor::{
     CborMapBuilder, CborMapReader, cbor_bytes, cbor_i64, cbor_text, cbor_u16,
     decode_canonical_value_int_keys, encode_canonical_value_int_keys, expect_bytes,
-    expect_fixed_bytes, expect_i64, expect_text, expect_u16,
+    expect_fixed_bytes, expect_i64, expect_text, expect_u16, zeroize_cbor_value,
 };
 use hogman_dag::pobox::{
     DoorSecret, MAX_AGENT_RESULT_BYTES, MAX_POBOX_ENVELOPE_BYTES, POBOX_CLOCK_SKEW_SECS,
@@ -32,7 +32,7 @@ use super::fs_security::{
     ensure_private_dir, read_private_file_bounded_readonly, wipe_and_remove_private_file,
 };
 use super::storage::{ClientStore, read_persisted_pens};
-use super::types::{KeySyncPolicy, KeychainSlot, KeychainStore};
+use super::types::{HotKeySlot, HotKeychainStore, KeySyncPolicy};
 
 /// Retention window for persisted anti-replay records (8 days).
 pub const POBOX_REPLAY_RETENTION_SECS: i64 = 8 * 86_400;
@@ -164,31 +164,36 @@ impl StoredDoorSecret {
         Ok(Zeroizing::new(encoded))
     }
 
-    /// Decodes a [`StoredDoorSecret`] from canonical integer-keyed CBOR bytes.
+    /// Decodes a [`StoredDoorSecret`] from canonical integer-keyed CBOR bytes, scrubbing the
+    /// temporary decoded CBOR `Value` tree before returning.
     pub fn from_canonical_cbor(bytes: &[u8]) -> Result<Self> {
-        let val = decode_canonical_value_int_keys(bytes)?;
-        let mut r = CborMapReader::new(&val)?;
-        let door_id = expect_fixed_bytes::<POBOX_ID_LEN>(r.take_required(1)?)?;
-        let group_id = GroupId(expect_fixed_bytes::<GROUP_ID_LEN>(r.take_required(2)?)?);
-        let door_dk = expect_bytes(r.take_required(3)?)?.to_vec();
-        let door_secret =
-            DoorSecret::from_bytes(expect_fixed_bytes::<POBOX_ID_LEN>(r.take_required(4)?)?);
-        let expires_at_unix = expect_i64(r.take_required(5)?)?;
-        let door_open_payload_cbor = expect_bytes(r.take_required(6)?)?.to_vec();
-        r.finish()?;
-        if expires_at_unix <= 0 {
-            return Err(CliError::Config(
-                "StoredDoorSecret expires_at_unix must be > 0".to_owned(),
-            ));
-        }
-        Ok(Self {
-            door_id,
-            group_id,
-            door_dk,
-            door_secret,
-            expires_at_unix,
-            door_open_payload_cbor,
-        })
+        let mut val = decode_canonical_value_int_keys(bytes)?;
+        let res = (|| -> Result<Self> {
+            let mut r = CborMapReader::new(&val)?;
+            let door_id = expect_fixed_bytes::<POBOX_ID_LEN>(r.take_required(1)?)?;
+            let group_id = GroupId(expect_fixed_bytes::<GROUP_ID_LEN>(r.take_required(2)?)?);
+            let door_dk = expect_bytes(r.take_required(3)?)?.to_vec();
+            let door_secret =
+                DoorSecret::from_bytes(expect_fixed_bytes::<POBOX_ID_LEN>(r.take_required(4)?)?);
+            let expires_at_unix = expect_i64(r.take_required(5)?)?;
+            let door_open_payload_cbor = expect_bytes(r.take_required(6)?)?.to_vec();
+            r.finish()?;
+            if expires_at_unix <= 0 {
+                return Err(CliError::Config(
+                    "StoredDoorSecret expires_at_unix must be > 0".to_owned(),
+                ));
+            }
+            Ok(Self {
+                door_id,
+                group_id,
+                door_dk,
+                door_secret,
+                expires_at_unix,
+                door_open_payload_cbor,
+            })
+        })();
+        zeroize_cbor_value(&mut val);
+        res
     }
 }
 
@@ -242,7 +247,7 @@ fn write_doors_index_locked(root_dir: &Path, doors: &[PoboxDoorIndexEntry]) -> R
 /// `client_state.json` when initialized so a concurrent `hogman leave` cannot race it.
 pub fn save_door_secret(
     store: &ClientStore,
-    keychain: &dyn KeychainStore,
+    keychain: &dyn HotKeychainStore,
     secret: &StoredDoorSecret,
 ) -> Result<()> {
     save_door_secret_inner(store, keychain, secret, false)
@@ -252,7 +257,7 @@ pub fn save_door_secret(
 /// `client_state.json` under `.state.lock` (used by `open_pobox_door`).
 pub(crate) fn save_door_secret_for_pen(
     store: &ClientStore,
-    keychain: &dyn KeychainStore,
+    keychain: &dyn HotKeychainStore,
     secret: &StoredDoorSecret,
 ) -> Result<()> {
     save_door_secret_inner(store, keychain, secret, true)
@@ -260,12 +265,12 @@ pub(crate) fn save_door_secret_for_pen(
 
 fn save_door_secret_inner(
     store: &ClientStore,
-    keychain: &dyn KeychainStore,
+    keychain: &dyn HotKeychainStore,
     secret: &StoredDoorSecret,
     require_state_file: bool,
 ) -> Result<()> {
     let encoded = secret.to_canonical_cbor()?;
-    let slot = KeychainSlot::door_hybrid_kem(secret.door_id);
+    let slot = HotKeySlot::DoorHybridKem(secret.door_id);
 
     let _lock = acquire_state_lock_exclusive(store.root_dir())?;
     let state_path = store.root_dir().join("client_state.json");
@@ -284,7 +289,7 @@ fn save_door_secret_inner(
         }
     }
 
-    keychain.store_secret(
+    keychain.store_hot_secret(
         &slot,
         KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
         &encoded,
@@ -307,18 +312,18 @@ fn save_door_secret_inner(
         write_doors_index_locked(store.root_dir(), &doors)
     })();
     if let Err(err) = res {
-        let _ = keychain.delete_secret(&slot);
+        let _ = keychain.delete_hot_secret(&slot);
         return Err(err);
     }
     Ok(())
 }
 
-/// Loads a [`StoredDoorSecret`] from [`KeychainSlot::door_hybrid_kem`].
+/// Loads a [`StoredDoorSecret`] from [`HotKeySlot::DoorHybridKem`].
 pub fn load_door_secret(
-    keychain: &dyn KeychainStore,
+    keychain: &dyn HotKeychainStore,
     door_id: &[u8; POBOX_ID_LEN],
 ) -> Result<Option<StoredDoorSecret>> {
-    let Some(bytes) = keychain.load_secret(&KeychainSlot::door_hybrid_kem(*door_id))? else {
+    let Some(bytes) = keychain.load_hot_secret(&HotKeySlot::DoorHybridKem(*door_id))? else {
         return Ok(None);
     };
     let secret = StoredDoorSecret::from_canonical_cbor(&bytes)?;
@@ -330,15 +335,15 @@ pub fn load_door_secret(
     Ok(Some(secret))
 }
 
-/// Deletes a door's secret from [`KeychainSlot::door_hybrid_kem`] and removes it from
+/// Deletes a door's secret from [`HotKeySlot::DoorHybridKem`] and removes it from
 /// `pobox_doors.json` atomically under ONE exclusive `.state.lock`.
 pub fn delete_door_secret(
     store: &ClientStore,
-    keychain: &dyn KeychainStore,
+    keychain: &dyn HotKeychainStore,
     door_id: &[u8; POBOX_ID_LEN],
 ) -> Result<()> {
     let _lock = acquire_state_lock_exclusive(store.root_dir())?;
-    keychain.delete_secret(&KeychainSlot::door_hybrid_kem(*door_id))?;
+    keychain.delete_hot_secret(&HotKeySlot::DoorHybridKem(*door_id))?;
     let mut doors = read_doors_index_locked(store.root_dir())?;
     let door_id_hex = hex::encode(door_id);
     let before = doors.len();
@@ -359,7 +364,7 @@ pub fn list_door_index(store: &ClientStore) -> Result<Vec<PoboxDoorIndexEntry>> 
 /// `pobox_doors.json` (`expires_at_unix <= now_unix`) and returns the number swept.
 pub fn sweep_expired_door_keys(
     store: &ClientStore,
-    keychain: &dyn KeychainStore,
+    keychain: &dyn HotKeychainStore,
     now_unix: i64,
 ) -> Result<usize> {
     let _lock = acquire_state_lock_exclusive(store.root_dir())?;
@@ -374,7 +379,7 @@ pub fn sweep_expired_door_keys(
             if let Ok(door_id) =
                 decode_lower_hex_fixed::<POBOX_ID_LEN>(&entry.door_id_hex, "door_id")
             {
-                keychain.delete_secret(&KeychainSlot::door_hybrid_kem(door_id))?;
+                keychain.delete_hot_secret(&HotKeySlot::DoorHybridKem(door_id))?;
                 swept += 1;
             }
         } else {
@@ -387,13 +392,13 @@ pub fn sweep_expired_door_keys(
     Ok(swept)
 }
 
-/// Deletes every `KeychainSlot::door_hybrid_kem(door_id)` matching `group_id_hex` without
+/// Deletes every `HotKeySlot::DoorHybridKem(door_id)` matching `group_id_hex` without
 /// re-acquiring `.state.lock` (caller MUST hold exclusive `.state.lock`, e.g. inside
 /// `remove_pen_and_run_locked`). Attempts every matching slot even if one fails and rewrites
 /// (or removes if empty) `pobox_doors.json`.
 pub fn wipe_pen_pobox_doors_locked(
     root_dir: &Path,
-    keychain: &dyn KeychainStore,
+    keychain: &dyn HotKeychainStore,
     group_id_hex: &str,
 ) -> Option<anyhow::Error> {
     let doors = match read_doors_index_locked(root_dir) {
@@ -410,7 +415,7 @@ pub fn wipe_pen_pobox_doors_locked(
         if entry.group_id_hex.eq_ignore_ascii_case(group_id_hex) {
             match decode_lower_hex_fixed::<POBOX_ID_LEN>(&entry.door_id_hex, "door_id") {
                 Ok(door_id) => {
-                    match keychain.delete_secret(&KeychainSlot::door_hybrid_kem(door_id)) {
+                    match keychain.delete_hot_secret(&HotKeySlot::DoorHybridKem(door_id)) {
                         Ok(()) => removed_any = true,
                         Err(err) => {
                             if first_err.is_none() {
@@ -472,7 +477,7 @@ pub struct PoboxReplayCache {
     max_now_seen_unix: i64,
 }
 
-fn replay_path(root_dir: &Path, group_id: &GroupId) -> PathBuf {
+pub(super) fn replay_path(root_dir: &Path, group_id: &GroupId) -> PathBuf {
     pen_pobox_dir(root_dir, group_id).join("replay.json")
 }
 
@@ -2606,7 +2611,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     use super::*;
-    use crate::state::{InMemoryKeychain, LocalFileKeychain};
+    use crate::state::{InMemoryKeychain, open_device_keychains};
 
     static TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -2631,7 +2636,7 @@ mod tests {
     fn door_secret_save_load_delete_and_startup_sweep() {
         let dir = temp_store_dir("door-sweep");
         let store = ClientStore::open(dir.clone()).unwrap();
-        let kc = LocalFileKeychain::open(dir.join("keys")).unwrap();
+        let kc = open_device_keychains(&dir).unwrap();
         let gid = GroupId::generate().unwrap();
 
         let expired = StoredDoorSecret {
@@ -3373,7 +3378,7 @@ mod tests {
     fn cc10_save_door_secret_rejects_removed_pen_under_state_lock() {
         let dir = temp_store_dir("cc10-door-lock");
         let mut store = ClientStore::open(dir.clone()).unwrap();
-        let kc = LocalFileKeychain::open(dir.join("keys")).unwrap();
+        let kc = open_device_keychains(&dir).unwrap();
         let sk_owner = hogman_dag::Ed25519SecretKey::generate().unwrap();
         let sk_dev = hogman_dag::Ed25519SecretKey::generate().unwrap();
         let sk_rec = hogman_dag::Ed25519SecretKey::generate().unwrap();

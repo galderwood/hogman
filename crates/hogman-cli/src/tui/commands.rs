@@ -6,9 +6,11 @@
 //! with owned inputs so the event loop stays non-blocking while mutations are in flight.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use hogman_dag::pobox::MailBody;
-use hogman_dag::{AuthorityState, Ed25519PublicKey, derive_pen_transport_key};
+use hogman_dag::{AuthorityState, Ed25519PublicKey, GroupId, derive_pen_transport_key};
+use zeroize::Zeroizing;
 
 use crate::browser_setup::BrowserSetupEnv;
 use crate::config::HogmanConfig;
@@ -28,8 +30,10 @@ use crate::ops::{
 use crate::registry_client::RegistryClient;
 use crate::service::ServiceEnv;
 use crate::state::{
-    ClientStore, LocalFileKeychain, PenClientRecord, PenLifecycleStatus, SentDmEntry,
-    append_sent_dm_entry, sweep_expired_sealed_secrets,
+    ClientStore, OwnerCustodyKind, OwnerKeyVaultStore, OwnerUnlockCache, PenClientRecord,
+    PenLifecycleStatus, SentDmEntry, SessionDeviceKeychains, UnlockedOwnerKeys,
+    append_sent_dm_entry, open_session_keychains, seal_active_hgo1_bundle,
+    sweep_expired_sealed_secrets, unseal_active_hgo1_bundle,
 };
 
 use super::pobox_door::{
@@ -46,6 +50,7 @@ pub struct CommandContext {
     pub using_default_state_dir: bool,
     pub allow_insecure_http: bool,
     pub config: HogmanConfig,
+    pub owner_unlock_cache: Arc<OwnerUnlockCache>,
 }
 
 /// Evaluated operator decision for an active confirmation modal.
@@ -82,24 +87,137 @@ impl ActionReport {
     }
 }
 
-/// Opens both [`ClientStore`] and [`LocalFileKeychain`] for `ctx`, mapping I/O failures to a
-/// sanitized [`ActionReport`] error.
+/// Opens both [`ClientStore`] and [`SessionDeviceKeychains`] (sharing `ctx.owner_unlock_cache`)
+/// for `ctx`, mapping I/O failures to a sanitized [`ActionReport`] error.
 fn open_store_and_keychain(
     ctx: &CommandContext,
-) -> Result<(ClientStore, LocalFileKeychain), Box<ActionReport>> {
+) -> Result<(ClientStore, SessionDeviceKeychains), Box<ActionReport>> {
     let store = ClientStore::open(ctx.state_dir.clone()).map_err(|err| {
         Box::new(ActionReport::error(
             "Failed opening local store",
             format_safe_error("Failed opening store", err),
         ))
     })?;
-    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys")).map_err(|err| {
-        Box::new(ActionReport::error(
-            "Failed opening keychain",
-            format_safe_error("Failed opening keychain", err),
-        ))
-    })?;
+    let keychain =
+        open_session_keychains(&ctx.state_dir, Arc::clone(&ctx.owner_unlock_cache)).map_err(
+            |err| {
+                Box::new(ActionReport::error(
+                    "Failed opening keychain",
+                    format_safe_error("Failed opening keychain", err),
+                ))
+            },
+        )?;
     Ok((store, keychain))
+}
+
+/// Unlocks a password-sealed `HGO1` owner vault (or promotes a matching sealed
+/// `pending-owner-vault`) off the async TUI event loop via `tokio::task::spawn_blocking`,
+/// caching the unlocked bundle in `ctx.owner_unlock_cache`.
+pub async fn execute_unlock_owner_vault(
+    ctx: CommandContext,
+    pen_slug: String,
+    group_id_hex: String,
+    password: Zeroizing<String>,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let gid = GroupId::from_hex(&group_id_hex)
+            .map_err(|err| format_safe_error("Invalid group_id", err))?;
+        let mut store = ClientStore::open(ctx.state_dir.clone())
+            .map_err(|err| format_safe_error("Failed opening store", err))?;
+        let session = open_session_keychains(&ctx.state_dir, Arc::clone(&ctx.owner_unlock_cache))
+            .map_err(|err| format_safe_error("Failed opening owner vault", err))?;
+        let rec = store
+            .get_pen(&gid)
+            .cloned()
+            .ok_or_else(|| format!("Pen '{}' not found in local store.", sanitize_single_line(&pen_slug)))?;
+        let auth_state = store
+            .load_pen_authority_log_readonly(&gid)
+            .ok()
+            .flatten();
+        let effective_pk_owner = auth_state
+            .as_ref()
+            .map_or(rec.pk_owner, |st| st.pk_owner());
+
+        let vault = session.owner();
+        let info = vault
+            .inspect_owner_state(gid)
+            .map_err(|err| format_safe_error("Failed inspecting owner vault", err))?;
+        info.verify_custody_consistency(&rec.pen_slug, rec.owner_vault_sealed)
+            .map_err(|err| sanitize_single_line(&err.to_string()))?;
+
+        // Handle crash-recovery promotion of matching sealed `pending-owner-vault` directly.
+        let pending_matches_pk = info
+            .staged_sk
+            .as_ref()
+            .is_some_and(|s| s.sealed && s.pending_pk_owner == Some(effective_pk_owner));
+        if pending_matches_pk {
+            let pending = vault
+                .unlock_pending_vault(gid, &password)
+                .map_err(|err| match err {
+                    crate::CliError::WrongOwnerPassword => {
+                        "Wrong owner password — try again.".to_owned()
+                    }
+                    other => sanitize_single_line(&other.to_string()),
+                })?
+                .ok_or_else(|| "Pending owner vault vanished while unlocking.".to_owned())?;
+            let sk_owner = pending
+                .pending_sk_owner
+                .ok_or_else(|| "Pending owner vault missing signing key.".to_owned())?;
+            if sk_owner.public_key() != effective_pk_owner {
+                return Err(
+                    "Pending owner vault key does not match verified Layer-0 owner key.".to_owned(),
+                );
+            }
+            let owner_kem = pending.pending_owner_kem;
+            let active_sealed =
+                seal_active_hgo1_bundle(gid, &sk_owner, owner_kem.as_ref(), &password)
+                    .map_err(|err| format_safe_error("Failed sealing active vault", err))?;
+            let _ = unseal_active_hgo1_bundle(gid, &active_sealed, &password)
+                .map_err(|err| format_safe_error("Failed verifying active vault", err))?;
+            store
+                .mutate_pen_with_locked_post_commit(
+                    &gid,
+                    None,
+                    |r| {
+                        r.owner_vault_sealed = true;
+                        Ok(())
+                    },
+                    |_, _| {
+                        vault.write_sealed_active_vault(gid, &active_sealed)?;
+                        vault.delete_sealed_pending_vault(gid)?;
+                        let _ = vault.wipe_legacy_plaintext_active_owner_files(gid)?;
+                        let _ = vault.wipe_legacy_plaintext_pending_owner_files(gid)?;
+                        Ok(())
+                    },
+                )
+                .map_err(|err| format_safe_error("Failed promoting pending owner vault", err))?;
+            ctx.owner_unlock_cache.insert_unlocked(
+                gid,
+                UnlockedOwnerKeys {
+                    sk_owner,
+                    owner_kem,
+                },
+            );
+            return Ok(rec.pen_slug);
+        }
+
+        if info.custody != OwnerCustodyKind::PasswordSealed {
+            return Ok(rec.pen_slug);
+        }
+        let unlocked = vault
+            .unlock_active_vault(gid, &password)
+            .map_err(|err| match err {
+                crate::CliError::WrongOwnerPassword => {
+                    "Wrong owner password — try again.".to_owned()
+                }
+                other => sanitize_single_line(&other.to_string()),
+            })?
+            .ok_or_else(|| "Sealed owner vault not found on disk.".to_owned())?;
+        ctx.owner_unlock_cache.insert_unlocked(gid, unlocked);
+        Ok(rec.pen_slug)
+    })
+    .await
+    .map_err(|err| format_safe_error("Vault unlock task failed", err))?
 }
 
 /// Fail-closed lifecycle guard against local [`PenClientRecord`] state before sending messages.
@@ -1187,6 +1305,7 @@ pub async fn execute_refresh_approvals(
         ctx.allow_insecure_http,
         &pen_slug,
         auto_handle_recovery,
+        &ctx.owner_unlock_cache,
     )
     .await
     {
@@ -1249,6 +1368,7 @@ pub async fn execute_commit_join_approval(
         &knock_id,
         confirm_server.as_deref(),
         confirm_owner_handle,
+        &ctx.owner_unlock_cache,
     )
     .await
     {
@@ -1307,6 +1427,7 @@ pub async fn execute_decline_door_drop(
         &pen_slug,
         &door_id_hex,
         &knock_id,
+        &ctx.owner_unlock_cache,
     )
     .await
     {
@@ -1342,6 +1463,7 @@ pub async fn execute_commit_add_own_forward(
         &pen_slug,
         &door_id_hex,
         &knock_id,
+        &ctx.owner_unlock_cache,
     )
     .await
     {
@@ -1422,6 +1544,7 @@ pub async fn execute_commit_owner_device_add(
         ctx.allow_insecure_http,
         &pen_slug,
         &msg_id_hex,
+        &ctx.owner_unlock_cache,
     )
     .await
     {
@@ -1517,6 +1640,7 @@ pub async fn execute_commit_join_backfill(
         &door_id_hex,
         &knock_id,
         confirm_owner_handle,
+        &ctx.owner_unlock_cache,
     )
     .await
     {

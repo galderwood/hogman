@@ -12,14 +12,15 @@ use hogman_dag::{Ed25519PublicKey, format_device_name_for_render};
 use crate::config::{load_config, resolve_effective_pen_arg};
 use crate::ops::{
     ResolvedDeviceCandidate, ResolvedDeviceMatch, kick_devices,
-    prepare_kick_targets_with_owner_info,
+    prepare_kick_targets_with_owner_info, resolve_pen,
 };
-use crate::state::{ClientStore, LocalFileKeychain};
+use crate::state::{ClientStore, SessionDeviceKeychains};
 
 use super::knock::{ApprovePromptIo, StdApproveIo};
+use super::owner_unlock::{PasswordSource, reconcile_and_unlock_pen_record};
 use super::style;
 use super::terminal::sanitize_cli_display;
-use super::{CliContext, note_implicit_pen};
+use super::{CliContext, format_revoked_published_waker_warning, note_implicit_pen};
 
 pub(super) async fn run_kick(
     ctx: &CliContext,
@@ -70,6 +71,7 @@ pub async fn execute_kick_with_io<IO: ApprovePromptIo>(
         json,
         verbose: false,
         allow_insecure_http,
+        password_file: None,
         config: load_config(state_dir, allow_insecure_http)?,
     };
     run_kick_with_io(&ctx, pen, target, device, all, yes, interactive, io).await
@@ -97,7 +99,15 @@ async fn run_kick_with_io<IO: ApprovePromptIo>(
     };
 
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let keychain = LocalFileKeychain::open(ctx.state_dir.join("keys"))?;
+    let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
+    if let Ok(rec) = resolve_pen(&store, &pen) {
+        let gid = rec.group_id;
+        let pw_source = PasswordSource::InteractiveOrFile {
+            password_file: ctx.password_file.as_deref(),
+            interactive: interactive && !ctx.json,
+        };
+        reconcile_and_unlock_pen_record(&mut store, &keychain, gid, true, &pw_source)?;
+    }
     let (resolved, owner_device_pubkey, owner_handle) = prepare_kick_targets_with_owner_info(
         &mut store,
         &keychain,
@@ -257,6 +267,15 @@ async fn run_kick_with_io<IO: ApprovePromptIo>(
         ctx.allow_insecure_http,
     )
     .await?;
+
+    for rw in &out.revoked_published_wakers {
+        let handle_device = selected
+            .iter()
+            .find(|c| c.device_pubkey.to_hex() == rw.waker_device_pubkey_hex)
+            .and_then(|c| Some((c.handle.as_deref()?, c.device_name.as_deref()?)));
+        let warning = format_revoked_published_waker_warning(rw, handle_device);
+        io.write_prompt(&format!("{warning}\n"))?;
+    }
 
     if ctx.json {
         if out.revoked_devices.len() == 1 {

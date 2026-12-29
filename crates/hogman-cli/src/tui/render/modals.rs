@@ -14,7 +14,7 @@ use super::super::pobox_door::format_remaining_ttl;
 use super::super::sanitize::{escape_live_input_preserving_spaces, sanitize_single_line};
 use super::super::state::{
     ActiveDoorView, ComposeField, ComposeMode, DoorTtlPreset, ModalInput, ModalState,
-    NewShareField, TuiState,
+    NewShareField, SecretModalInput, TuiState,
 };
 use super::super::theme::Theme;
 use super::{
@@ -111,6 +111,72 @@ impl ModalBody {
         if pos.is_some() {
             self.cursor_pos = pos;
         }
+    }
+
+    /// Renders a fixed-width, non-length-leaking [`SecretModalInput`] row without ever echoing
+    /// cleartext or setting cursor column from password length.
+    fn push_secret_input(
+        &mut self,
+        prompt: &str,
+        input: &SecretModalInput,
+        prompt_style: Style,
+        theme: &Theme,
+    ) {
+        const PULSE_FRAMES: [&str; 3] = ["[•  ]", "[ • ]", "[  •]"];
+
+        let max_cols = usize::from(self.inner.width);
+        if max_cols == 0 {
+            self.lines.push(Line::from(""));
+            self.cursor_pos = None;
+            return;
+        }
+
+        let line_y = self
+            .inner
+            .y
+            .saturating_add(u16::try_from(self.lines.len()).unwrap_or(u16::MAX));
+        let prompt_fit = if display_width(prompt) >= max_cols {
+            truncate_to_width(prompt, max_cols.saturating_sub(1))
+        } else {
+            prompt.to_owned()
+        };
+        let prompt_w = display_width(&prompt_fit);
+        let avail = max_cols.saturating_sub(prompt_w);
+
+        let indicator = if input.is_empty() {
+            ""
+        } else {
+            PULSE_FRAMES[usize::from(input.activity_tick()) % PULSE_FRAMES.len()]
+        };
+        let visible = truncate_to_width(indicator, avail);
+        let vis_w = display_width(&visible);
+        let pad_w = avail.saturating_sub(vis_w);
+        let input_style = theme.input_active();
+
+        let mut spans = vec![
+            Span::styled(prompt_fit, prompt_style),
+            Span::styled(visible, input_style),
+        ];
+        if pad_w > 0 && theme.has_surface_bg() {
+            spans.push(Span::styled(" ".repeat(pad_w), input_style));
+        }
+        self.lines.push(Line::from(spans));
+        // When empty, place cursor at fixed `prompt_w`; once non-empty, hide cursor (`None`)
+        // so terminal cursor column can NEVER reveal password length.
+        self.cursor_pos = if input.is_empty() && line_y < self.inner.bottom() {
+            let max_x = self
+                .inner
+                .x
+                .saturating_add(self.inner.width.saturating_sub(1));
+            let cx = self
+                .inner
+                .x
+                .saturating_add(u16::try_from(prompt_w).unwrap_or(u16::MAX))
+                .min(max_x);
+            Some(Position::new(cx, line_y))
+        } else {
+            None
+        };
     }
 }
 
@@ -216,11 +282,17 @@ pub(super) fn render_modal(
             74,
             15,
         ),
+        ModalState::UnlockOwnerVault { pen_slug, .. } => (
+            format!(" Unlock Owner Vault · {} ", sanitize_single_line(pen_slug)),
+            theme.warn(),
+            70,
+            13,
+        ),
         ModalState::Help => (
             " hogman vt100 · Keybindings (lazygit layout) ".to_owned(),
             theme.border_focus(),
             76,
-            21,
+            22,
         ),
     };
 
@@ -852,6 +924,39 @@ pub(super) fn render_modal(
                 Span::styled(" Cancel", theme.dim()),
             ]));
         }
+        ModalState::UnlockOwnerVault {
+            pen_slug,
+            input,
+            error,
+            has_pending_action,
+            ..
+        } => {
+            let safe_pen = sanitize_single_line(pen_slug);
+            body.push_wrapped(Line::from(Span::styled(
+                format!("Enter local owner password for pen '{safe_pen}'."),
+                theme.base(),
+            )));
+            body.push_wrapped(Line::from(Span::styled(
+                "Auto-locks after 5m idle, system sleep, 30m max, L, or exit.",
+                theme.dim(),
+            )));
+            if *has_pending_action {
+                body.push_wrapped(Line::from(Span::styled(
+                    "Your pending owner action will resume automatically after unlock.",
+                    theme.dim(),
+                )));
+            }
+            body.push_blank();
+            body.push_secret_input("Owner password: ", input, theme.bright(), theme);
+            body.push_error(error.as_deref(), theme);
+            body.push_blank();
+            body.push_wrapped(Line::from(vec![
+                Span::styled("[Enter]", theme.bar()),
+                Span::styled(" Unlock   ", theme.base()),
+                Span::styled("[Esc]", theme.dim()),
+                Span::styled(" Cancel", theme.dim()),
+            ]));
+        }
         ModalState::Help => {
             let rows = [
                 ("1-4 / Tab / S-Tab", "Focus left panels ([1]..[4])"),
@@ -874,6 +979,7 @@ pub(super) fn render_modal(
                 ("n", "Publish new local share ([3], local hosts)"),
                 ("O", "Open selected web/folder share in browser ([3])"),
                 ("m / s", "Compose Direct Message / #pen Shout"),
+                ("U / L", "Unlock / Lock local owner vault (5m idle / sleep)"),
                 ("y", "Copy allowlisted item via OSC 52 / local pbcopy"),
                 ("r / D", "Sync pen + inbox + approvals / Run doctor"),
                 (

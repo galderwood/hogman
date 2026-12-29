@@ -25,7 +25,9 @@ use hogman_hostd::config::{
     read_strict_owner_file, read_strict_owner_file_optional, write_strict_owner_file,
 };
 use hogman_hostd::sidecar::validate_unix_socket_path;
-use hogman_hostd::ssrf::{DialGuard, ForbiddenUnixPathGuard, unmap_ip};
+#[cfg(unix)]
+use hogman_hostd::ssrf::ForbiddenUnixPathGuard;
+use hogman_hostd::ssrf::{DialGuard, unmap_ip};
 use hogman_net::endpoint::ManagedPenEndpoint;
 use hogman_net::stream::validate_stream_service_slug;
 use hogman_net::transport::PeerEndpointAddr;
@@ -717,6 +719,7 @@ impl DialSupervisor {
     }
 
     /// Returns a deterministic snapshot of all persistent dials managed for this pen.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(super) fn list_dials(&self) -> Vec<DialListEntry> {
         let mut out: Vec<DialListEntry> = self.entries.iter().map(|e| e.value().clone()).collect();
         out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -909,6 +912,7 @@ struct ManagedDialContext {
     routes_rx: watch::Receiver<u64>,
     pen_cancel: CancellationToken,
     inner: Arc<DaemonInner>,
+    #[cfg_attr(not(unix), allow(dead_code))]
     dial_guard: DialGuard,
     event_bus: DaemonEventBus,
     allow_insecure_http: bool,
@@ -1541,6 +1545,7 @@ async fn run_managed_dial(mut ctx: ManagedDialContext) {
     // Reserve DialGuard entries BEFORE attempting local bind and BEFORE signalling ready_tx
     // so HostdServer cannot start or reload targeting this dial's TCP port or UDS path (`RT-5`)!
     let mut tcp_guard: Option<ClaimedDialTcpGuard> = None;
+    #[cfg(unix)]
     let mut unix_guard: Option<ForbiddenUnixPathGuard> = None;
 
     // Phase 1: Permanent local bind with isolated per-dial `bind_error` + 30s retry (`RT-7`).
@@ -1682,6 +1687,7 @@ async fn run_managed_dial(mut ctx: ManagedDialContext) {
                         _ = ctx.cancel.cancelled() => {
                             finalize_stopped_dial(&shared, &ctx.stop_reason).await;
                             drop(tcp_guard);
+                            #[cfg(unix)]
                             drop(unix_guard);
                             return;
                         }
@@ -1833,6 +1839,7 @@ async fn run_managed_dial(mut ctx: ManagedDialContext) {
     drop(bound_listener);
     finalize_stopped_dial(&shared, &ctx.stop_reason).await;
     drop(tcp_guard);
+    #[cfg(unix)]
     drop(unix_guard);
 }
 
@@ -2171,7 +2178,7 @@ mod tests {
         let remote_pk = sample_pk();
         let dg = DialGuard::new().with_forbidden_unix_prefixes(vec![dir.join("state")]);
 
-        // Roundtrip valid TCP + UDS specs.
+        // Roundtrip valid TCP (+ UDS on Unix) specs.
         let mut file = LocalDialsFile::empty();
         let mut tcp_spec = LocalDialSpec::tcp(
             "api-tcp",
@@ -2182,6 +2189,7 @@ mod tests {
         tcp_spec.http_mode = true;
         file.upsert_dial(tcp_spec);
         let uds_path = dir.join("egress").join("tickets.sock");
+        #[cfg(unix)]
         file.upsert_dial(LocalDialSpec::unix(
             "tickets",
             "tickets",
@@ -2194,7 +2202,23 @@ mod tests {
             .unwrap()
             .expect("dials.json exists");
         let validated = loaded.validate_entries(&own_pk, &dg).unwrap();
+        #[cfg(unix)]
         assert_eq!(validated.len(), 2);
+        #[cfg(not(unix))]
+        {
+            assert_eq!(validated.len(), 1);
+            assert!(
+                LocalDialSpec::unix(
+                    "tickets",
+                    "tickets",
+                    remote_pk.to_hex(),
+                    uds_path.display().to_string(),
+                )
+                .validate(&own_pk, &dg)
+                .is_err(),
+                "bind_unix persistent dial must fail closed on non-Unix platforms"
+            );
+        }
 
         // Unknown fields rejected (deny_unknown_fields).
         let with_unknown = format!(
@@ -2227,17 +2251,20 @@ mod tests {
         assert!(self_dial.validate(&own_pk, &dg).is_err());
 
         // http_mode on bind_unix is permitted with hardened loopback-only Host validation (`Sec P1-4`).
-        let mut http_uds = LocalDialSpec::unix(
-            "http-uds",
-            "api",
-            remote_pk.to_hex(),
-            uds_path.display().to_string(),
-        );
-        http_uds.http_mode = true;
-        let validated_http_uds = http_uds
-            .validate(&own_pk, &dg)
-            .expect("http_mode on bind_unix must be allowed");
-        assert!(validated_http_uds.http_mode);
+        #[cfg(unix)]
+        {
+            let mut http_uds = LocalDialSpec::unix(
+                "http-uds",
+                "api",
+                remote_pk.to_hex(),
+                uds_path.display().to_string(),
+            );
+            http_uds.http_mode = true;
+            let validated_http_uds = http_uds
+                .validate(&own_pk, &dg)
+                .expect("http_mode on bind_unix must be allowed");
+            assert!(validated_http_uds.http_mode);
+        }
 
         // unix:// URL rejected, both bind_tcp and bind_unix rejected, neither rejected.
         assert!(
@@ -2259,13 +2286,16 @@ mod tests {
         assert!(neither.validate(&own_pk, &dg).is_err());
 
         // DialGuard forbidden prefix (`<state_dir>`) rejected.
-        let in_state = LocalDialSpec::unix(
-            "sneaky",
-            "api",
-            remote_pk.to_hex(),
-            dir.join("state").join("x.sock").display().to_string(),
-        );
-        assert!(in_state.validate(&own_pk, &dg).is_err());
+        #[cfg(unix)]
+        {
+            let in_state = LocalDialSpec::unix(
+                "sneaky",
+                "api",
+                remote_pk.to_hex(),
+                dir.join("state").join("x.sock").display().to_string(),
+            );
+            assert!(in_state.validate(&own_pk, &dg).is_err());
+        }
 
         // Exceeding MAX_PERSISTENT_DIALS_PER_PEN (32) rejected.
         let too_many: Vec<LocalDialSpec> = (0..=MAX_PERSISTENT_DIALS_PER_PEN)

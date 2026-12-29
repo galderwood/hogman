@@ -752,7 +752,7 @@ async fn staged_recovery_keys_passes_when_clean_and_warns_when_present() {
     use hogman_dag::{Ed25519SecretKey, EntryHash, GroupId, HybridKemKeyPair};
     use url::Url;
 
-    use crate::state::{ClientStore, LocalFileKeychain, PenClientRecord};
+    use crate::state::{ClientStore, open_device_keychains, PenClientRecord};
 
     let state_dir = std::env::temp_dir().join(format!(
         "hm-doctor-staged-{}",
@@ -798,7 +798,7 @@ async fn staged_recovery_keys_passes_when_clean_and_warns_when_present() {
         .expect("expected staged_recovery_keys check");
     assert_eq!(check_clean.status, CheckStatus::Pass);
 
-    let kc = LocalFileKeychain::open(state_dir.join("keys")).unwrap();
+    let kc = open_device_keychains(&state_dir).unwrap();
     let staged_sk = Ed25519SecretKey::generate().unwrap();
     let staged_kem = HybridKemKeyPair::generate().unwrap();
     crate::ops::store_pending_owner_secret_key(&kc, gid, 2, &staged_sk).unwrap();
@@ -1570,4 +1570,470 @@ async fn i156_doctor_daemon_socket_check_warns_on_windows_and_verifies_unix_sock
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+}
+
+#[tokio::test]
+async fn doctor_escalates_cert_grant_under_7_days_on_sealed_pen_to_fail_while_keeping_7_to_14d_and_unsealed_warn() {
+        use crate::state::{
+            OwnerKeySlot, OwnerKeyVaultStore, PenClientRecord, hot_key_backend_name,
+            open_owner_vault, seal_active_hgo1_bundle,
+        };
+        use hogman_dag::{
+            AuthorityState, DirectorySnapshot, Ed25519SecretKey, EntryHash,
+            GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId, HybridKemKeyPair, IssueCertGrantOp,
+            LogOp, PROTOCOL_VERSION, SigAlg, UnsignedLogEntry, WrapAlg, compute_key_commit,
+            encrypt_directory, sign_acme_root_grant, sign_device_pop, wrap_gmk,
+        };
+
+        async fn run_case(sealed: bool, remaining_days: i64) -> (super::DoctorReport, GrantId) {
+            let mut rnd = [0u8; 8];
+            aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
+                .unwrap();
+            let state_dir =
+                std::env::temp_dir().join(format!("hm-doc-sealed-grant-{}", hex::encode(rnd)));
+            std::fs::create_dir_all(&state_dir).unwrap();
+
+            let sk_owner = Ed25519SecretKey::generate().unwrap();
+            let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+                &sk_owner.public_key(),
+                WrapAlg::X25519MlKem768,
+            )
+            .unwrap();
+            let host_sk = Ed25519SecretKey::generate().unwrap();
+            let host_kem = HybridKemKeyPair::generate().unwrap();
+            let host_ek = host_kem.public_key().unwrap();
+            let gmk = Gmk::generate().unwrap();
+            let dir = DirectorySnapshot {
+                pen_name: "Seal Pen".to_owned(),
+                pen_slug: "sealpen".to_owned(),
+                ..Default::default()
+            };
+            let now = crate::ops::unix_now_secs();
+            let genesis = UnsignedLogEntry {
+                protocol_version: PROTOCOL_VERSION,
+                group_id,
+                seq: 1,
+                prev_hash: EntryHash::ZERO,
+                owner_epoch: 1,
+                recovery_epoch: 1,
+                author: sk_owner.public_key(),
+                co_signer: None,
+                sig_alg: SigAlg::Ed25519,
+                wrap_alg: Some(WrapAlg::X25519MlKem768),
+                op: LogOp::Genesis(Box::new(GenesisOp {
+                    pk_owner: sk_owner.public_key(),
+                    owner_key_alg: SigAlg::Ed25519,
+                    pk_recovery: rec_bundle.pk_recovery,
+                    recovery_key_alg: SigAlg::Ed25519,
+                    ek_recovery: rec_bundle.ek_recovery.clone(),
+                    enc_dk_recovery: rec_bundle.enc_dk_recovery,
+                    initial_device_pubkey: host_sk.public_key(),
+                    initial_device_key_alg: SigAlg::Ed25519,
+                    initial_device_ek: host_ek.clone(),
+                    initial_device_pop: sign_device_pop(&host_sk, &group_id, &host_ek).unwrap(),
+                    initial_device_is_host: true,
+                    initial_device_wrap: wrap_gmk(
+                        &gmk,
+                        &host_ek,
+                        &group_id,
+                        1,
+                        1,
+                        &host_sk.public_key(),
+                    )
+                    .unwrap(),
+                    recovery_wrap: wrap_gmk(
+                        &gmk,
+                        &rec_bundle.ek_recovery,
+                        &group_id,
+                        1,
+                        1,
+                        &rec_bundle.pk_recovery,
+                    )
+                    .unwrap(),
+                    key_commit: compute_key_commit(&group_id, 1, 1, &gmk),
+                    directory: encrypt_directory(
+                        &gmk,
+                        &group_id,
+                        1,
+                        1,
+                        1,
+                        &sk_owner.public_key(),
+                        &dir,
+                    )
+                    .unwrap(),
+                    min_sig_alg: SigAlg::Ed25519,
+                    min_wrap_alg: WrapAlg::X25519MlKem768,
+                    freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                        &rec_bundle.sk_recovery,
+                        group_id,
+                        now - 60,
+                    )
+                    .unwrap(),
+                    owner_ek_hash: None,
+                })),
+            }
+            .sign(&sk_owner)
+            .unwrap();
+            let mut state = AuthorityState::from_genesis(genesis).unwrap();
+
+            let grant_id = GrantId::generate().unwrap();
+            let expires_at = now + remaining_days * 86_400;
+            let grant_entry = UnsignedLogEntry {
+                protocol_version: PROTOCOL_VERSION,
+                group_id,
+                seq: 2,
+                prev_hash: state.head_hash(),
+                owner_epoch: 1,
+                recovery_epoch: 1,
+                author: sk_owner.public_key(),
+                co_signer: None,
+                sig_alg: SigAlg::Ed25519,
+                wrap_alg: None,
+                op: LogOp::IssueCertGrant(IssueCertGrantOp {
+                    grant_id,
+                    host_pubkey: host_sk.public_key(),
+                    expires_at_unix: expires_at,
+                    ns1_grant_sig: sign_acme_root_grant(
+                        &sk_owner,
+                        &group_id,
+                        1,
+                        &grant_id,
+                        &host_sk.public_key(),
+                        expires_at,
+                    ),
+                }),
+            }
+            .sign(&sk_owner)
+            .unwrap();
+            state.apply_entry(grant_entry, None).unwrap();
+
+            let mut store = ClientStore::open(state_dir.clone()).unwrap();
+            let mut rec = PenClientRecord::new_active(
+                group_id,
+                state.genesis_hash(),
+                "sealpen".to_owned(),
+                "pens.example".to_owned(),
+                host_sk.public_key(),
+                sk_owner.public_key(),
+                rec_bundle.pk_recovery,
+                1,
+                1,
+                1,
+                state.head_seq(),
+                state.head_hash(),
+                Url::parse("https://registry.example.net").unwrap(),
+                Vec::new(),
+                Some(dir),
+            );
+            rec.owner_vault_sealed = sealed;
+            store.upsert_pen(rec).unwrap();
+            store.save_pen_authority_log(&state).unwrap();
+
+            let vault = open_owner_vault(&state_dir).unwrap();
+            if sealed {
+                let sealed_bytes = seal_active_hgo1_bundle(
+                    group_id,
+                    &sk_owner,
+                    None,
+                    "doctor-sealed-grant-pw-123",
+                )
+                .unwrap();
+                vault
+                    .write_sealed_active_owner_vault(group_id, &sealed_bytes)
+                    .unwrap();
+            } else {
+                vault
+                    .store_owner_secret(
+                        &OwnerKeySlot::OwnerSigningKey(group_id),
+                        crate::state::KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+                        sk_owner.as_bytes(),
+                    )
+                    .unwrap();
+            }
+
+            let report = run_doctor(&DoctorConfig {
+                state_dir: Some(state_dir.clone()),
+                private_relay_probe: Arc::new(MockPrivateRelayProbe(
+                    PrivateRelayObservation::NotApplicable,
+                )),
+                ..Default::default()
+            })
+            .await;
+            let _ = std::fs::remove_dir_all(&state_dir);
+            (report, grant_id)
+        }
+
+        // 1. Unsealed owner pen < 7d stays Warn.
+        let (unsealed_3d, _) = run_case(false, 3).await;
+        let c1 = unsealed_3d
+            .checks
+            .iter()
+            .find(|c| c.name == "cert_grants")
+            .unwrap();
+        assert_eq!(c1.status, CheckStatus::Warn);
+
+        // 2. Sealed active-owner pen 7d..=14d stays Warn.
+        let (sealed_10d, _) = run_case(true, 10).await;
+        let c2 = sealed_10d
+            .checks
+            .iter()
+            .find(|c| c.name == "cert_grants")
+            .unwrap();
+        assert_eq!(c2.status, CheckStatus::Warn);
+
+        // 3. Sealed active-owner pen < 7d escalates to Fail with actionable `hogman grant renew`
+        //    remediation and zero leaked grant_id.
+        let (sealed_3d, grant_id_3d) = run_case(true, 3).await;
+        let c3 = sealed_3d
+            .checks
+            .iter()
+            .find(|c| c.name == "cert_grants")
+            .unwrap();
+        assert_eq!(c3.status, CheckStatus::Fail);
+        assert!(c3.detail.contains("sealpen"));
+        assert!(!c3.detail.contains(&grant_id_3d.to_hex()));
+        assert!(
+            c3.remediation
+                .as_deref()
+                .unwrap_or("")
+                .contains("hogman grant renew")
+        );
+
+        // 4. Sealed active-owner pen already expired (-1d) also fails.
+        let (sealed_expired, _) = run_case(true, -1).await;
+        let c4 = sealed_expired
+            .checks
+            .iter()
+            .find(|c| c.name == "cert_grants")
+            .unwrap();
+        assert_eq!(c4.status, CheckStatus::Fail);
+        assert!(c4.detail.contains("expired"));
+
+        // 5. hot_key_backend check passes and reports the active platform backend.
+        let backend_check = sealed_3d
+            .checks
+            .iter()
+            .find(|c| c.name == "hot_key_backend")
+            .expect("hot_key_backend check present");
+        assert_eq!(backend_check.status, CheckStatus::Pass);
+        assert!(backend_check.detail.contains(hot_key_backend_name()));
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn live_windows_doctor_hot_key_backend_warns_legacy_migrates_to_pass_and_fails_corrupt() {
+    use crate::state::{
+        HGDP1_HOT_KEY_MAGIC, HotKeySlot, HotKeychainStore, StoredDoorSecret,
+        encode_hybrid_kem_keypair, open_hot_keychain, open_hot_keychain_readonly,
+    };
+    use hogman_dag::pobox::{DoorKind, DoorOpenPayload, DoorSecret, POBOX_VERSION};
+    use hogman_dag::{
+        CanonicalCbor, Ed25519SecretKey, Ed25519Signature, EntryHash, GroupId, HybridKemKeyPair,
+    };
+
+    let mut rnd = [0u8; 8];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let state_dir = std::env::temp_dir().join(format!("hm-doc-win-dpapi-{}", hex::encode(rnd)));
+    let _store = ClientStore::open(state_dir.clone()).unwrap();
+    let keys_dir = state_dir.join("keys");
+    crate::state::ensure_private_dir(&keys_dir).unwrap();
+
+    let gid = GroupId::generate().unwrap();
+    let door_id = [0x6Bu8; 16];
+    let sk_owner = Ed25519SecretKey::generate().unwrap();
+    let dev_kem = HybridKemKeyPair::generate().unwrap();
+    let door_kp = HybridKemKeyPair::generate().unwrap();
+    let mut payload = DoorOpenPayload {
+        version: POBOX_VERSION,
+        door_id,
+        group_id: gid,
+        genesis_hash: EntryHash::from_bytes([0x33; 32]),
+        owner_epoch: 1,
+        pk_owner: sk_owner.public_key(),
+        genesis_pk_owner: None,
+        owner_ek_hash: None,
+        pen_slug: "docmigpen".to_owned(),
+        pen_apex: hogman_dag::DEFAULT_PEN_APEX.to_owned(),
+        relay_urls: vec!["https://relay.example.net".to_owned()],
+        door_kind: DoorKind::JoinPen,
+        opener_pubkey: sk_owner.public_key(),
+        door_ek: door_kp.public_key().unwrap(),
+        opened_at_unix: 1_750_000_000,
+        expires_at_unix: 1_750_003_600,
+        max_drops: 100,
+        sig: Ed25519Signature([0u8; 64]),
+    };
+    payload.sign(&sk_owner).unwrap();
+    let stored_door = StoredDoorSecret {
+        door_id,
+        group_id: gid,
+        door_dk: encode_hybrid_kem_keypair(&door_kp).unwrap().to_vec(),
+        door_secret: DoorSecret::from_bytes([0x88u8; 16]),
+        expires_at_unix: 1_750_003_600,
+        door_open_payload_cbor: payload.to_canonical_cbor().unwrap(),
+    };
+
+    let entries: Vec<(HotKeySlot, Vec<u8>)> = vec![
+        (HotKeySlot::DeviceTransportMasterSeed, vec![0x55u8; 32]),
+        (
+            HotKeySlot::DeviceHybridKem(gid),
+            encode_hybrid_kem_keypair(&dev_kem).unwrap().to_vec(),
+        ),
+        (HotKeySlot::PenGmk(gid), vec![0x66u8; 32]),
+        (
+            HotKeySlot::DoorHybridKem(door_id),
+            stored_door.to_canonical_cbor().unwrap().to_vec(),
+        ),
+    ];
+
+    for (slot, raw) in &entries {
+        let p = keys_dir.join(format!("{}.key", slot.slot_id()));
+        crate::state::atomic_write_private(&p, raw).unwrap();
+    }
+    let stray = keys_dir.join(".transport-master-seed.key.tmp-0123456789abcdef");
+    let fresh_stray = keys_dir.join(".transport-master-seed.key.tmp-feedface12345678");
+    crate::state::atomic_write_private(&stray, b"stray").unwrap();
+    crate::state::atomic_write_private(&fresh_stray, b"fresh-stray").unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&stray)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(120))
+        .unwrap();
+
+    // 1. Readonly HotKeychain works without mutating disk, and doctor emits Warn with the
+    //    backups / File History / VSS / NTFS + leave/re-enroll/kick rotation guidance!
+    let ro = open_hot_keychain_readonly(&state_dir);
+    for (slot, expected) in &entries {
+        assert_eq!(ro.load_hot_secret(slot).unwrap().unwrap().as_slice(), expected.as_slice());
+    }
+    let warn_report = run_doctor(&DoctorConfig {
+        state_dir: Some(state_dir.clone()),
+        private_relay_probe: Arc::new(MockPrivateRelayProbe(
+            PrivateRelayObservation::NotApplicable,
+        )),
+        ..Default::default()
+    })
+    .await;
+    let warn_check = warn_report
+        .checks
+        .iter()
+        .find(|c| c.name == "hot_key_backend")
+        .expect("hot_key_backend check present");
+    assert_eq!(warn_check.status, CheckStatus::Warn);
+    assert!(warn_check.detail.contains("4 legacy plaintext hot key slot(s)"));
+    let rem = warn_check.remediation.as_deref().unwrap_or("");
+    assert!(
+        rem.contains("File History")
+            && rem.contains("VSS")
+            && rem.contains("NTFS")
+            && rem.contains("hogman leave")
+            && rem.contains("hogman kick"),
+        "expected rotation caveat in remediation, got: {rem}"
+    );
+
+    // 2. Writable HotKeychain migrates all 4 slots to HGDP1 -> doctor transitions to Pass!
+    let rw = open_hot_keychain(&state_dir).unwrap();
+    for (slot, expected) in &entries {
+        assert_eq!(rw.load_hot_secret(slot).unwrap().unwrap().as_slice(), expected.as_slice());
+        let p = keys_dir.join(format!("{}.key", slot.slot_id()));
+        assert!(std::fs::read(&p).unwrap().starts_with(HGDP1_HOT_KEY_MAGIC));
+        crate::service::windows_acl::verify_windows_owner_only_dacl(&p).unwrap();
+    }
+    assert!(!stray.exists());
+    assert!(fresh_stray.exists());
+
+    let ok_report = run_doctor(&DoctorConfig {
+        state_dir: Some(state_dir.clone()),
+        private_relay_probe: Arc::new(MockPrivateRelayProbe(
+            PrivateRelayObservation::NotApplicable,
+        )),
+        ..Default::default()
+    })
+    .await;
+    let ok_check = ok_report
+        .checks
+        .iter()
+        .find(|c| c.name == "hot_key_backend")
+        .expect("hot_key_backend check present");
+    assert_eq!(ok_check.status, CheckStatus::Pass);
+    assert!(ok_check.detail.contains("windows-dpapi"));
+
+    // 3. Corrupt / invalid payloads (31B, 32 zero bytes, truncated HGDP1, corrupt KEM, corrupt door)
+    //    MUST fail closed in doctor (CheckStatus::Fail)!
+    let seed_path = keys_dir.join("transport-master-seed.key");
+    for bad in [
+        vec![0x11u8; 31],
+        vec![0u8; 32],
+        HGDP1_HOT_KEY_MAGIC.to_vec(),
+    ] {
+        crate::state::atomic_write_private(&seed_path, &bad).unwrap();
+        let fail_report = run_doctor(&DoctorConfig {
+            state_dir: Some(state_dir.clone()),
+            private_relay_probe: Arc::new(MockPrivateRelayProbe(
+                PrivateRelayObservation::NotApplicable,
+            )),
+            ..Default::default()
+        })
+        .await;
+        let fail_check = fail_report
+            .checks
+            .iter()
+            .find(|c| c.name == "hot_key_backend")
+            .expect("hot_key_backend check present");
+        assert_eq!(
+            fail_check.status,
+            CheckStatus::Fail,
+            "bad payload len={} must fail doctor, got: {:?}",
+            bad.len(),
+            fail_check
+        );
+    }
+    // Restore valid DPAPI seed, then corrupt KEM and door CBOR individually -> both Fail!
+    rw.store_hot_secret(
+        &HotKeySlot::DeviceTransportMasterSeed,
+        crate::state::KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+        &[0x55u8; 32],
+    )
+    .unwrap();
+    let kem_path = keys_dir.join(format!("{}.key", HotKeySlot::DeviceHybridKem(gid).slot_id()));
+    crate::state::atomic_write_private(&kem_path, &[0xABu8; 64]).unwrap();
+    let kem_fail = run_doctor(&DoctorConfig {
+        state_dir: Some(state_dir.clone()),
+        private_relay_probe: Arc::new(MockPrivateRelayProbe(
+            PrivateRelayObservation::NotApplicable,
+        )),
+        ..Default::default()
+    })
+    .await;
+    assert_eq!(
+        kem_fail
+            .checks
+            .iter()
+            .find(|c| c.name == "hot_key_backend")
+            .unwrap()
+            .status,
+        CheckStatus::Fail
+    );
+    let door_path = keys_dir.join(format!("{}.key", HotKeySlot::DoorHybridKem(door_id).slot_id()));
+    crate::state::atomic_write_private(&door_path, b"not-canonical-cbor").unwrap();
+    let door_fail = run_doctor(&DoctorConfig {
+        state_dir: Some(state_dir.clone()),
+        private_relay_probe: Arc::new(MockPrivateRelayProbe(
+            PrivateRelayObservation::NotApplicable,
+        )),
+        ..Default::default()
+    })
+    .await;
+    assert_eq!(
+        door_fail
+            .checks
+            .iter()
+            .find(|c| c.name == "hot_key_backend")
+            .unwrap()
+            .status,
+        CheckStatus::Fail
+    );
+
+    let _ = std::fs::remove_dir_all(&state_dir);
 }

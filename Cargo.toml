@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/hogman-dag",
     "crates/hogman-darwin-proc",
+    "crates/hogman-win-proc",
     "crates/hogman-net",
     "crates/hogman-acme",
     "crates/hogman-cli",
@@ -11,7 +12,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.12"
+version = "0.2.13"
 edition = "2024"
 rust-version = "1.91"
 license = "AGPL-3.0-only"
@@ -29,6 +30,7 @@ all = { level = "warn", priority = -1 }
 # Internal workspace crates
 hogman-dag = { path = "crates/hogman-dag" }
 hogman-darwin-proc = { path = "crates/hogman-darwin-proc" }
+hogman-win-proc = { path = "crates/hogman-win-proc" }
 hogman-net = { path = "crates/hogman-net" }
 hogman-acme = { path = "crates/hogman-acme" }
 
@@ -40,6 +42,7 @@ iroh-relay = { version = "1.7.0", default-features = false, features = ["tls-aws
 noq = { version = "1.7.0", default-features = false, features = ["aws-lc-rs", "rustls", "runtime-tokio", "platform-verifier"] }
 
 # Cryptography (post-quantum hybrid ML-KEM-768 + X25519 via aws-lc-rs)
+argon2 = { version = "0.6.0", default-features = false, features = ["alloc", "zeroize"] }
 aws-lc-rs = { version = "1.20.0", default-features = false, features = ["aws-lc-sys", "alloc", "ring-io", "ring-sig-verify"] }
 ed25519-dalek = { version = "3.0.0", default-features = false, features = ["fast", "rand_core", "zeroize"] }
 blake3 = "1.8.9"
@@ -88,6 +91,7 @@ crossterm = "0.29.0"
 jiff = "1.1.1"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 libc = "0.2"
+windows-sys = "0.61.2"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt", "json"] }
 thiserror = "2.0.21"

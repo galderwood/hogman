@@ -1745,6 +1745,10 @@ impl HostdServer {
                 // Promote receive window from fail-closed `256 KiB` to `8 MiB` strictly AFTER
                 // ACL authorization succeeds (`Sec P0-1`).
                 hogman_net::stream::promote_web_connection_receive_window(conn.inner());
+                // Instantiate ONE shared lazy direct-path monitor for all multiplexed streams
+                // on this `ALPN_WEB` QUIC connection (`#6167` / `#6170`).
+                let web_path_ctx =
+                    Arc::new(http_proxy::WebConnectionPathContext::new(conn.inner().clone()));
 
                 loop {
                     let accepted = tokio::select! {
@@ -1763,8 +1767,17 @@ impl HostdServer {
                         }
                     };
                     let proxy = Arc::clone(&self.http_proxy);
+                    let stream_path_ctx = Arc::clone(&web_path_ctx);
                     self.inbound_runtime_handle().spawn(async move {
-                        if let Err(err) = proxy.handle_iroh_web_stream(peer, send, recv).await {
+                        if let Err(err) = proxy
+                            .handle_iroh_web_stream_with_path_context(
+                                peer,
+                                stream_path_ctx,
+                                send,
+                                recv,
+                            )
+                            .await
+                        {
                             debug!(%err, "ALPN_WEB stream finished with error");
                         }
                     });
@@ -2371,6 +2384,7 @@ mod nit2_tests {
                 },
                 identity_headers: crate::ssrf::IdentityHeaderConfig::default(),
                 set_cookie_guard: crate::config::SetCookieGuardMode::Strip,
+                direct_only: false,
             }],
             config_path: None,
             shares_file: None,
@@ -2572,6 +2586,7 @@ mod nit2_tests {
             },
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
         };
 
         let cfg = HostdConfig {

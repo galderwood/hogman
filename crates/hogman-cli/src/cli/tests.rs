@@ -2558,7 +2558,11 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
             "hogman msg" => 7,
             "hogman inbox" => 6,
             "hogman knock" => 5,
-            "hogman init" | "hogman share" => 4,
+            // Temporary PR 1 budget carve-out while `--direct-only` coexists with existing
+            // share flags; PR 3 removes the legacy share flags and deletes this carve-out
+            // (dropping `hogman share` to 3 visible flags: --pen, --game, --direct-only).
+            "hogman share" => 5,
+            "hogman init" => 4,
             _ => 3,
         };
         assert!(
@@ -4526,6 +4530,7 @@ async fn step2a_publish_host_share_persists_identity_headers_and_rejects_lan_wit
             forbidden_self_ports: Vec::new(),
             offline: true,
             allow_insecure_http: true,
+            direct_only: false,
         },
     )
     .await
@@ -4554,6 +4559,7 @@ async fn step2a_publish_host_share_persists_identity_headers_and_rejects_lan_wit
             forbidden_self_ports: Vec::new(),
             offline: true,
             allow_insecure_http: true,
+            direct_only: false,
         },
     )
     .await
@@ -4581,6 +4587,7 @@ async fn step2a_publish_host_share_persists_identity_headers_and_rejects_lan_wit
             forbidden_self_ports: Vec::new(),
             offline: true,
             allow_insecure_http: true,
+            direct_only: false,
         },
     )
     .await
@@ -4883,6 +4890,7 @@ async fn i160_cli_hostd_publish_shares_invocation_and_secret_free_output() {
         },
         identity_headers: Default::default(),
         set_cookie_guard: Default::default(),
+        direct_only: false,
     });
     hostd_cfg.save_to_file(&cfg_path).unwrap();
     let cfg_bytes_before = std::fs::read(&cfg_path).unwrap();
@@ -5360,4 +5368,472 @@ fn wake_cli_help_disclosure_subcommands_and_forbids_argv_secrets() {
     assert!(Cli::try_parse_from(["hogman", "wake", "list", "--pen", "demo"]).is_ok());
     assert!(Cli::try_parse_from(["hogman", "wake", "status", "--pen", "demo"]).is_ok());
     assert!(Cli::try_parse_from(["hogman", "wake", "test", "@bot/w1"]).is_ok());
+}
+
+#[test]
+fn share_direct_only_cli_parsing_help_and_human_list_badge() {
+    use clap::CommandFactory;
+    use hogman_dag::HostShareKind;
+
+    // 1. `--direct-only` parses cleanly on `hogman share` and defaults to false.
+    let parsed_direct = Cli::try_parse_from([
+        "hogman",
+        "share",
+        "movies",
+        "http://127.0.0.1:8096",
+        "--direct-only",
+        "--pen",
+        "homelab",
+    ])
+    .expect("share --direct-only must parse");
+    match parsed_direct.command {
+        Commands::Share(args) => {
+            assert_eq!(args.name.as_deref(), Some("movies"));
+            assert_eq!(args.target.as_deref(), Some("http://127.0.0.1:8096"));
+            assert!(args.direct_only);
+        }
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    let parsed_default = Cli::try_parse_from([
+        "hogman",
+        "share",
+        "movies",
+        "http://127.0.0.1:8096",
+        "--pen",
+        "homelab",
+    ])
+    .expect("share without --direct-only must parse");
+    match parsed_default.command {
+        Commands::Share(args) => assert!(!args.direct_only),
+        other => panic!("unexpected command: {other:?}"),
+    }
+
+    // 2. `hogman share --help` exposes `--direct-only` with the accurate IP-visibility privacy note.
+    let mut root = Cli::command();
+    let share_help = root
+        .find_subcommand_mut("share")
+        .unwrap()
+        .render_long_help()
+        .to_string();
+    assert!(
+        share_help.contains("--direct-only"),
+        "share --help must show --direct-only:\n{share_help}"
+    );
+    assert!(
+        share_help.contains("Direct paths reveal each side's public IP and UDP port"),
+        "share --help must include accurate direct-path IP-visibility privacy note:\n{share_help}"
+    );
+
+    // 3. Human share list formatting appends `[direct-only]` ONLY for local Web/Folder shares
+    //    with `local_direct_only == true`, never duplicating it on Game shares.
+    let host_hex = "abcd123400000000000000000000000000000000000000000000000000000000";
+    let ready = crate::ops::ShareCertStatus::Ready {
+        issued_at_unix: 1_700_000_000,
+    };
+    let line_direct = super::share::format_share_list_line_with_direct_only(
+        "movies--homelab",
+        "https://movies--homelab.p.hogpen.network/",
+        host_hex,
+        HostShareKind::Web,
+        true,
+        Some(&ready),
+        1_700_000_000,
+        "Media Server",
+        true,
+    );
+    assert!(
+        line_direct.contains("[cert=ready]  [direct-only]"),
+        "direct-only local web share must show [direct-only] badge: {line_direct}"
+    );
+
+    let line_normal = super::share::format_share_list_line_with_direct_only(
+        "movies--homelab",
+        "https://movies--homelab.p.hogpen.network/",
+        host_hex,
+        HostShareKind::Web,
+        true,
+        Some(&ready),
+        1_700_000_000,
+        "Media Server",
+        false,
+    );
+    assert!(
+        !line_normal.contains("[direct-only]"),
+        "non-direct-only web share must not show [direct-only] badge: {line_normal}"
+    );
+
+    let line_game = super::share::format_share_list_line_with_direct_only(
+        "mc--homelab",
+        "https://mc--homelab.p.hogpen.network/",
+        host_hex,
+        HostShareKind::Game,
+        true,
+        None,
+        1_700_000_000,
+        "Minecraft",
+        true,
+    );
+    assert!(line_game.contains("[game (direct-only)]"));
+    assert!(
+        !line_game.contains("[direct-only]"),
+        "game share must not duplicate [direct-only] badge: {line_game}"
+    );
+}
+
+#[tokio::test]
+async fn share_direct_only_persists_locally_rejects_game_and_gates_share_list_json_on_local_owned() {
+    use hogman_dag::{
+        AddDeviceOp, HostShareEntry, HostShareKind, IssueCertGrantOp, MemberProfile,
+        sign_acme_root_grant,
+    };
+
+    use crate::ops::{
+        CertStatusFile, PenTarget, PublishHostShareRequest, PublishShareTarget, ShareCertStatus,
+        default_cert_status_path, default_shares_file_path, load_local_shares_file_optional,
+        publish_host_share,
+    };
+    use crate::state::open_device_keychains;
+
+    let tmp = std::env::temp_dir().join(format!(
+        "hm-cli-direct-only-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // 1. `hogman share --game --direct-only` fails closed in `run_share` with exact message.
+    let cli_game_direct = Cli::try_parse_from([
+        "hogman",
+        "--state-dir",
+        tmp.to_str().unwrap(),
+        "share",
+        "mcsrv",
+        "127.0.0.1:25565",
+        "--game",
+        "tcp",
+        "--direct-only",
+        "--offline",
+    ])
+    .unwrap();
+    let game_err = run_cli(cli_game_direct)
+        .await
+        .expect_err("share --game --direct-only must fail closed");
+    assert!(
+        game_err
+            .to_string()
+            .contains("game shares are already direct-only"),
+        "unexpected --game --direct-only error: {game_err}"
+    );
+
+    // 2. Initialize an offline hosting pen.
+    let init_cli = Cli::try_parse_from([
+        "hogman",
+        "--state-dir",
+        tmp.to_str().unwrap(),
+        "init",
+        "--pen",
+        "lab",
+        "--handle",
+        "alice",
+        "--device-name",
+        "box1",
+        "--server",
+        "--offline",
+        "--no-service",
+        "--no-browser-setup",
+    ])
+    .unwrap();
+    run_cli(init_cli).await.unwrap();
+
+    let mut store = ClientStore::open(tmp.clone()).unwrap();
+    let kc = open_device_keychains(&tmp).unwrap();
+    let rec = store.find_by_slug("lab").unwrap().clone();
+    let gid = rec.group_id;
+
+    // Issue a CertGrant to local host + enroll a remote host peer with a CertGrant so
+    // `hogman share list --json` has both `local_owned: true` and `local_owned: false` shares!
+    let sk_owner = crate::ops::load_owner_secret_key(&kc, gid).unwrap();
+    let mut state = store.load_pen_authority_log(&gid).unwrap().unwrap();
+    let gmk = crate::ops::load_verified_pen_gmk(&kc, &state).unwrap();
+
+    let remote_sk = hogman_dag::Ed25519SecretKey::generate().unwrap();
+    let remote_pk = remote_sk.public_key();
+    let remote_kem = HybridKemKeyPair::generate().unwrap();
+    let remote_ek = remote_kem.public_key().unwrap();
+    let add_remote = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: gid,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: state.owner_epoch(),
+        recovery_epoch: state.recovery_epoch(),
+        author: sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::AddDevice(Box::new(AddDeviceOp {
+            device_pubkey: remote_pk,
+            device_key_alg: SigAlg::Ed25519,
+            device_ek: remote_ek.clone(),
+            device_pop: sign_device_pop(&remote_sk, &gid, &remote_ek).unwrap(),
+            is_host: true,
+            device_wrap: wrap_gmk(
+                &gmk,
+                &remote_ek,
+                &gid,
+                state.owner_epoch(),
+                state.gmk_epoch(),
+                &remote_pk,
+            )
+            .unwrap(),
+        })),
+    }
+    .sign(&sk_owner)
+    .unwrap();
+    state.apply_entry(add_remote, None).unwrap();
+
+    let now_unix = crate::ops::unix_now_secs();
+    let expires_at_unix = now_unix + 3600 * 24;
+    for host_pk in [rec.device_pubkey, remote_pk] {
+        let mut grant_bytes = [0u8; 16];
+        grant_bytes[..8].copy_from_slice(&host_pk.as_bytes()[..8]);
+        let grant_id = hogman_dag::GrantId(grant_bytes);
+        let issue = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: gid,
+            seq: state.head_seq() + 1,
+            prev_hash: state.head_hash(),
+            owner_epoch: state.owner_epoch(),
+            recovery_epoch: state.recovery_epoch(),
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: LogOp::IssueCertGrant(IssueCertGrantOp {
+                grant_id,
+                host_pubkey: host_pk,
+                expires_at_unix,
+                ns1_grant_sig: sign_acme_root_grant(
+                    &sk_owner,
+                    &gid,
+                    state.owner_epoch(),
+                    &grant_id,
+                    &host_pk,
+                    expires_at_unix,
+                ),
+            }),
+        }
+        .sign(&sk_owner)
+        .unwrap();
+        state.apply_entry(issue, None).unwrap();
+    }
+    store.save_pen_authority_log(&state).unwrap();
+
+    // Publish two local web shares (one direct_only=true, one direct_only=false) and one local game share.
+    let out_direct = publish_host_share(
+        &mut store,
+        &kc,
+        PublishHostShareRequest {
+            pen_target: PenTarget {
+                pen_slug: "lab".to_owned(),
+            },
+            slug: "movies".to_owned(),
+            target: PublishShareTarget::Web {
+                url: "http://127.0.0.1:8096".to_owned(),
+                upstream_host: None,
+                upstream_ca_pem: None,
+                upstream_cert_sha256: None,
+                upstream_server_name: None,
+                identity_headers: false,
+                allow_lan_identity_headers: false,
+            },
+            display_name: Some("Movies".to_owned()),
+            direct_only: true,
+            shares_file_override: None,
+            pid_file_override: None,
+            forbidden_self_ports: Vec::new(),
+            offline: true,
+            allow_insecure_http: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(out_direct.direct_only);
+
+    let out_normal = publish_host_share(
+        &mut store,
+        &kc,
+        PublishHostShareRequest {
+            pen_target: PenTarget {
+                pen_slug: "lab".to_owned(),
+            },
+            slug: "notes".to_owned(),
+            target: PublishShareTarget::Web {
+                url: "http://127.0.0.1:8097".to_owned(),
+                upstream_host: None,
+                upstream_ca_pem: None,
+                upstream_cert_sha256: None,
+                upstream_server_name: None,
+                identity_headers: false,
+                allow_lan_identity_headers: false,
+            },
+            display_name: None,
+            direct_only: false,
+            shares_file_override: None,
+            pid_file_override: None,
+            forbidden_self_ports: Vec::new(),
+            offline: true,
+            allow_insecure_http: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(!out_normal.direct_only);
+
+    let _out_game = publish_host_share(
+        &mut store,
+        &kc,
+        PublishHostShareRequest {
+            pen_target: PenTarget {
+                pen_slug: "lab".to_owned(),
+            },
+            slug: "mcsrv".to_owned(),
+            target: PublishShareTarget::Game {
+                proto: hogman_dag::GameProtocol::Tcp,
+                backend_addr: "127.0.0.1:25565".to_owned(),
+                default_port: Some(25565),
+            },
+            display_name: None,
+            direct_only: false,
+            shares_file_override: None,
+            pid_file_override: None,
+            forbidden_self_ports: Vec::new(),
+            offline: true,
+            allow_insecure_http: true,
+        },
+    )
+    .await
+    .unwrap();
+
+    // Verify `shares.json` persisted `direct_only: true` for `movies` and `false` for `notes`.
+    let shares_path = default_shares_file_path(&tmp, &gid);
+    let local_file = load_local_shares_file_optional(&shares_path)
+        .unwrap()
+        .expect("shares.json must exist");
+    assert!(
+        local_file
+            .shares
+            .iter()
+            .find(|s| s.slug == "movies")
+            .unwrap()
+            .direct_only
+    );
+    assert!(
+        !local_file
+            .shares
+            .iter()
+            .find(|s| s.slug == "notes")
+            .unwrap()
+            .direct_only
+    );
+
+    // Also inject a remote host share AND write a stale local `cert_status.json` entry matching
+    // BOTH the local share FQDN and the remote share FQDN to verify `local_owned` gating!
+    let remote_fqdn = format!("remapp--lab.{}", rec.pen_apex);
+    store
+        .mutate_pen_atomic(&gid, |r| {
+            r.record_verified_authority_head(&state);
+            if let Some(ref mut dir) = r.directory {
+                dir.members.insert(
+                    remote_pk,
+                    MemberProfile {
+                        handle: "bob".to_owned(),
+                        device_name: "remotebox".to_owned(),
+                    },
+                );
+            }
+            r.host_shares_pins
+                .insert(remote_pk, (state.gmk_epoch(), 1));
+            r.cached_host_shares.insert(
+                remote_pk,
+                vec![HostShareEntry {
+                    slug: "remapp".to_owned(),
+                    kind: HostShareKind::Web,
+                    display_name: Some("Remote App".to_owned()),
+                    game_proto: None,
+                    default_port: None,
+                    stream_http_identity: false,
+                    stream_allow_relay: false,
+                }],
+            );
+            Ok(())
+        })
+        .unwrap();
+
+    let cert_status_path = default_cert_status_path(&shares_path);
+    let mut cert_file = CertStatusFile::new();
+    cert_file.shares.insert(
+        out_direct.fqdn.clone(),
+        ShareCertStatus::Ready {
+            issued_at_unix: now_unix,
+        },
+    );
+    cert_file.shares.insert(
+        remote_fqdn.clone(),
+        ShareCertStatus::Ready {
+            issued_at_unix: now_unix,
+        },
+    );
+    hogman_hostd::config::save_cert_status_file(&cert_file, &cert_status_path).unwrap();
+
+    // Run `hogman share list --json` in a subprocess (or check via helper) — wait: let's run
+    // the exact binary or verify `run_share_list` output directly! Since `run_share_list` prints
+    // to stdout, let's check via `run_share_list_json_value` or test using `build_share_list_rows`?
+    // Even better: call `run_share_list` via `hogman` binary? No, unit test is faster if we
+    // check `format_share_list_json` or invoke `run_share_list` — let's check the JSON rows directly!
+    let mut store2 = ClientStore::open(tmp.clone()).unwrap();
+    let rec2 = store2.find_by_slug("lab").unwrap().clone();
+    let rows = super::share::build_share_list_json_for_test(&mut store2, &tmp, &rec2, now_unix)
+        .unwrap();
+    let shares_arr = rows["shares"].as_array().unwrap();
+
+    let find_row = |slug: &str| {
+        shares_arr
+            .iter()
+            .find(|v| v["share_slug"].as_str() == Some(slug))
+            .unwrap_or_else(|| panic!("missing share {slug} in {shares_arr:?}"))
+    };
+
+    let movies_row = find_row("movies");
+    assert_eq!(movies_row["local_owned"], true);
+    assert_eq!(movies_row["direct_only"], true);
+    assert_eq!(movies_row["cert_ready"], true);
+
+    let notes_row = find_row("notes");
+    assert_eq!(notes_row["local_owned"], true);
+    assert_eq!(notes_row["direct_only"], false);
+
+    let game_row = find_row("mcsrv");
+    assert_eq!(game_row["local_owned"], true);
+    assert_eq!(game_row["direct_only"], true);
+
+    let remote_row = find_row("remapp");
+    assert_eq!(remote_row["local_owned"], false);
+    assert!(
+        remote_row.get("direct_only").is_none(),
+        "remote shares MUST omit direct_only completely in share list --json, got: {remote_row}"
+    );
+    assert_eq!(
+        remote_row["cert_ready"], false,
+        "stale local cert_status.json MUST NOT attach to remote shares, got: {remote_row}"
+    );
+    assert!(
+        remote_row["cert_status"].is_null(),
+        "stale local cert_status.json MUST NOT attach to remote shares, got: {remote_row}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

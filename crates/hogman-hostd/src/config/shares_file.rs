@@ -133,6 +133,10 @@ pub struct LocalShareSpec {
     /// Optional per-share override of `Set-Cookie` wider-domain handling.
     #[serde(default)]
     pub set_cookie_guard: SetCookieGuardMode,
+    /// Host-local direct-P2P-only enforcement for Web and Folder shares.
+    /// Never published in `SignedHostShares`. Forbidden on `LocalShareKind::Game`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub direct_only: bool,
 }
 
 impl LocalShareSpec {
@@ -155,6 +159,7 @@ impl LocalShareSpec {
             backend_addr: None,
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
         }
     }
 
@@ -181,6 +186,7 @@ impl LocalShareSpec {
             backend_addr: None,
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
         }
     }
 
@@ -207,6 +213,7 @@ impl LocalShareSpec {
             backend_addr: Some(backend_addr.into()),
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
         }
     }
 
@@ -219,6 +226,12 @@ impl LocalShareSpec {
     /// Enables or disables trusted-site mode (omits `STATIC_SITE_SANDBOX_CSP`) on a folder share spec.
     pub fn with_trusted_site(mut self, trusted_site: bool) -> Self {
         self.trusted_site = trusted_site;
+        self
+    }
+
+    /// Enables or disables host-local `direct_only` enforcement on a Web or Folder share spec.
+    pub fn with_direct_only(mut self, direct_only: bool) -> Self {
+        self.direct_only = direct_only;
         self
     }
 
@@ -345,6 +358,12 @@ impl LocalShareSpec {
                 }
             }
             LocalShareKind::Game => {
+                if self.direct_only {
+                    return Err(HostdError::Config(format!(
+                        "game share {:?}: game shares are already direct-only",
+                        self.slug
+                    )));
+                }
                 if self.upstream_url.is_some()
                     || self.upstream_host.is_some()
                     || self.upstream_ca_pem.is_some()
@@ -374,6 +393,7 @@ impl LocalShareSpec {
             target,
             identity_headers: self.identity_headers,
             set_cookie_guard: self.set_cookie_guard,
+            direct_only: self.direct_only,
         })
     }
 }

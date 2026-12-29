@@ -1544,6 +1544,7 @@ async fn e2e_swinherd_5425_condition2_and_condition3_dial_guard_blocks_new_ports
         backend_addr: None,
         identity_headers: LocalIdentityHeaderConfig::default(),
         set_cookie_guard: LocalSetCookieGuardMode::default(),
+        direct_only: false,
     });
     save_local_shares_file(&bad_shares_path, &bad_folder_file).unwrap();
     daemon
@@ -1603,6 +1604,7 @@ async fn e2e_swinherd_5425_condition2_and_condition3_dial_guard_blocks_new_ports
             },
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
         }],
         config_path: None,
         shares_file: None,
@@ -2418,6 +2420,7 @@ async fn e2e_p1_2_self_dial_drop_guard_cancels_hung_backend_and_releases_permits
             },
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
         }])
         .unwrap();
 
@@ -3240,6 +3243,7 @@ async fn e2e_p2_4_shares_watcher_reloads_after_chmod_0600_fixes_0644_file() {
             backend_addr: None,
             identity_headers: LocalIdentityHeaderConfig::default(),
             set_cookie_guard: LocalSetCookieGuardMode::Strip,
+            direct_only: false,
         }],
     };
     let pen_dir = shares_path.parent().unwrap();

@@ -607,6 +607,7 @@ async fn gate3_triple_lock_set_cookie_guard_hsts_ssrf_and_identity_headers() {
             },
             identity_headers: IdentityHeaderConfig { enabled: true },
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
         })
         .unwrap();
 
@@ -620,6 +621,7 @@ async fn gate3_triple_lock_set_cookie_guard_hsts_ssrf_and_identity_headers() {
             },
             identity_headers: IdentityHeaderConfig { enabled: false },
             set_cookie_guard: SetCookieGuardMode::Reject,
+            direct_only: false,
         })
         .unwrap();
 
@@ -635,6 +637,7 @@ async fn gate3_triple_lock_set_cookie_guard_hsts_ssrf_and_identity_headers() {
             },
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
         })
         .unwrap();
     proxy
@@ -647,6 +650,7 @@ async fn gate3_triple_lock_set_cookie_guard_hsts_ssrf_and_identity_headers() {
             },
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
         })
         .unwrap();
 
@@ -878,6 +882,7 @@ async fn gate3_pre_acl_live_wss_teardown_rootpen_and_direct_push_and_gossip() {
                 },
                 identity_headers: IdentityHeaderConfig::default(),
                 set_cookie_guard: SetCookieGuardMode::Strip,
+                direct_only: false,
             },
             ShareConfig {
                 fqdn: app_fqdn.clone(),
@@ -888,6 +893,7 @@ async fn gate3_pre_acl_live_wss_teardown_rootpen_and_direct_push_and_gossip() {
                 },
                 identity_headers: IdentityHeaderConfig::default(),
                 set_cookie_guard: SetCookieGuardMode::Strip,
+                direct_only: false,
             },
         ],
         max_streams_per_peer: 16,
@@ -1462,6 +1468,7 @@ async fn gate3_direct_only_game_host_tcp_and_6b_udp_bridge_and_acl_enforcement()
         },
         identity_headers: IdentityHeaderConfig::default(),
         set_cookie_guard: SetCookieGuardMode::Strip,
+        direct_only: false,
     }];
     shares.push(ShareConfig {
         fqdn: game_udp_fqdn.clone(),
@@ -1472,6 +1479,7 @@ async fn gate3_direct_only_game_host_tcp_and_6b_udp_bridge_and_acl_enforcement()
         },
         identity_headers: IdentityHeaderConfig::default(),
         set_cookie_guard: SetCookieGuardMode::Strip,
+        direct_only: false,
     });
 
     let host_cfg = HostdConfig {
@@ -1828,6 +1836,7 @@ async fn gate3_sealed_sidecar_unix_bridge_end_to_end() {
             },
             identity_headers: IdentityHeaderConfig { enabled: true },
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
         })
         .unwrap();
 
@@ -1963,6 +1972,7 @@ async fn gate3_https_upstream_spki_pin_and_wss_upgrade_permit_transfer() {
             },
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
         })
         .unwrap();
 
@@ -1979,6 +1989,7 @@ async fn gate3_https_upstream_spki_pin_and_wss_upgrade_permit_transfer() {
             },
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
         })
         .unwrap();
 
@@ -1992,6 +2003,7 @@ async fn gate3_https_upstream_spki_pin_and_wss_upgrade_permit_transfer() {
             },
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
         })
         .unwrap();
 
@@ -2274,6 +2286,7 @@ async fn regression_bh1_blocks_h2c_upgrade_smuggling_invalid_101_and_connection_
             },
             identity_headers: IdentityHeaderConfig { enabled: true },
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
         })
         .unwrap();
     proxy
@@ -2286,6 +2299,7 @@ async fn regression_bh1_blocks_h2c_upgrade_smuggling_invalid_101_and_connection_
             },
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
         })
         .unwrap();
     proxy
@@ -2298,6 +2312,7 @@ async fn regression_bh1_blocks_h2c_upgrade_smuggling_invalid_101_and_connection_
             },
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
         })
         .unwrap();
 
@@ -2508,6 +2523,7 @@ async fn regression_bh3_apply_log_entry_equivocation_kills_active_wss_and_batch_
             },
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
         })
         .unwrap();
 
@@ -2761,6 +2777,7 @@ async fn regression_bh4_revocation_push_timeout_bounded_incremental_read_and_sem
             },
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
         }],
         max_streams_per_peer: 32,
         max_requests_per_share: 32,
@@ -3016,6 +3033,7 @@ async fn regression_bh6_streaming_permit_lifetime_ws_bridge_cleanup_and_abort_pr
             },
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
         })
         .unwrap();
     proxy
@@ -3028,6 +3046,7 @@ async fn regression_bh6_streaming_permit_lifetime_ws_bridge_cleanup_and_abort_pr
             },
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
         })
         .unwrap();
 
@@ -3819,6 +3838,7 @@ async fn swinherd_4322_proxy_strips_trusted_proxy_auth_headers_end_to_end() {
             },
             identity_headers: IdentityHeaderConfig { enabled: false },
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
         })
         .unwrap();
 
@@ -3899,6 +3919,7 @@ async fn swinherd_4322_unknown_peers_rejected_before_revocation_push_semaphore()
             },
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
         }],
         max_streams_per_peer: 32,
         max_requests_per_share: 32,

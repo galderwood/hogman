@@ -3001,6 +3001,7 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
                 backend_addr: None,
                 identity_headers: LocalIdentityHeaderConfig::default(),
                 set_cookie_guard: LocalSetCookieGuardMode::Strip,
+                direct_only: false,
             },
             LocalShareSpec {
                 slug: "docs".to_owned(),
@@ -3019,6 +3020,7 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
                 backend_addr: None,
                 identity_headers: LocalIdentityHeaderConfig::default(),
                 set_cookie_guard: LocalSetCookieGuardMode::Strip,
+                direct_only: false,
             },
             LocalShareSpec {
                 slug: "minecraft".to_owned(),
@@ -3037,6 +3039,7 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
                 backend_addr: Some("127.0.0.1:25565".to_owned()),
                 identity_headers: LocalIdentityHeaderConfig::default(),
                 set_cookie_guard: LocalSetCookieGuardMode::Strip,
+                direct_only: false,
             },
             LocalShareSpec {
                 slug: "remote-app".to_owned(),
@@ -3055,6 +3058,7 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
                 backend_addr: None,
                 identity_headers: LocalIdentityHeaderConfig::default(),
                 set_cookie_guard: LocalSetCookieGuardMode::Strip,
+                direct_only: false,
             },
         ],
     };

@@ -88,6 +88,7 @@ pub fn empty_body() -> HostdBody {
 /// Confined static folder handler backed by `cap_std::fs::Dir`.
 pub struct ConfinedFolderServer {
     root: Arc<Dir>,
+    root_identity: crate::config::FolderRootIdentity,
     allow_directory_listing: bool,
     download_only: bool,
     trusted_site: bool,
@@ -145,14 +146,22 @@ impl ConfinedFolderServer {
                 "ConfinedFolderServer cannot enable both download_only and trusted_site".to_owned(),
             ));
         }
-        let dir = crate::config::open_validated_folder_dir(root_dir, policy)?;
+        let (dir, root_identity) =
+            crate::config::open_validated_folder_dir_with_identity(root_dir, policy)?;
         Ok(Self {
             root: Arc::new(dir),
+            root_identity,
             allow_directory_listing,
             download_only,
             trusted_site,
             blocking_io_sem: Arc::new(Semaphore::new(DEFAULT_MAX_FOLDER_BLOCKING_IO)),
         })
+    }
+
+    /// Returns the opened directory's root identity (`(dev, ino)` on Unix) for `ShareRouteKey`
+    /// change detection across live reloads.
+    pub(crate) fn root_identity(&self) -> crate::config::FolderRootIdentity {
+        self.root_identity
     }
 
     /// Overrides the maximum concurrent blocking filesystem I/O operations for this folder

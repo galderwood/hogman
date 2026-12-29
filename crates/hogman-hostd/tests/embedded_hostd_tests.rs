@@ -453,6 +453,7 @@ async fn g4_dynamic_cross_pen_loopback_pivot_refused_for_http_and_unix_shares() 
             },
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
         })
         .unwrap();
 
@@ -522,6 +523,7 @@ async fn g4_dynamic_cross_pen_loopback_pivot_refused_for_http_and_unix_shares() 
             },
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
         }),
         Err(HostdError::Ssrf(_))
     ));
@@ -541,6 +543,7 @@ async fn g4_dynamic_cross_pen_loopback_pivot_refused_for_http_and_unix_shares() 
                 },
                 identity_headers: IdentityHeaderConfig::default(),
                 set_cookie_guard: SetCookieGuardMode::Strip,
+                direct_only: false,
             })
             .expect("non-state Unix path registers cleanly before symlink swap");
 
@@ -629,6 +632,7 @@ async fn g4_dynamic_cross_pen_loopback_pivot_refused_for_game_host_tcp() {
             },
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
         })
         .unwrap();
 
@@ -823,6 +827,7 @@ async fn g1_g2_g6_g7_embedded_hostd_end_to_end_self_dial_fail_closed_and_keep_en
             },
             identity_headers: IdentityHeaderConfig { enabled: true },
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
         }])
         .unwrap();
     assert_eq!(share_count, 1);
@@ -1097,6 +1102,7 @@ async fn g1_g2_g6_g7_embedded_hostd_end_to_end_self_dial_fail_closed_and_keep_en
             },
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
         }])
         .unwrap();
     assert_eq!(
@@ -1272,6 +1278,7 @@ async fn embedded_stop_marks_acl_stopped_clears_routes_rejects_racing_auth_and_p
                 },
                 identity_headers: IdentityHeaderConfig::default(),
                 set_cookie_guard: SetCookieGuardMode::Strip,
+                direct_only: false,
             },
             ShareConfig {
                 fqdn: game_fqdn.to_owned(),
@@ -1282,6 +1289,7 @@ async fn embedded_stop_marks_acl_stopped_clears_routes_rejects_racing_auth_and_p
                 },
                 identity_headers: IdentityHeaderConfig::default(),
                 set_cookie_guard: SetCookieGuardMode::Strip,
+                direct_only: false,
             },
         ])
         .unwrap();
@@ -1410,6 +1418,7 @@ async fn duplex_stream_cancel_aborts_stalled_tls_and_idle_http1_promptly_with_ze
             },
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
         })
         .unwrap();
 
@@ -1726,4 +1735,60 @@ fn s1_crate_boundary_hogman_hostd_never_depends_on_client_store_or_keychain() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn direct_only_true_over_hostd_self_dial_web_stream_returns_200_ok() {
+    hogman_net::ensure_crypto_provider();
+    let pen = EmbeddedTestPen::new();
+    let fqdn = "directself--testpen.pens.example";
+    let hits = Arc::new(AtomicUsize::new(0));
+    let (backend_addr, backend_cancel) =
+        spawn_counting_http_backend(Arc::clone(&hits), None).await;
+
+    let mut ep_cfg = PenEndpointConfig::new(
+        *pen.group_id.as_bytes(),
+        *pen.host_sk.as_bytes(),
+        Vec::new(),
+    );
+    ep_cfg.allow_relay_disabled = true;
+    ep_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+    let endpoint = ManagedPenEndpoint::bind(ep_cfg).await.unwrap();
+
+    let cert_resolver = ShareCertResolver::new();
+    let (certified, cert_der) = generate_single_san_cert(fqdn);
+    cert_resolver.insert_cert(fqdn, certified);
+
+    let opts = EmbeddedHostdOptions::new(Arc::clone(&endpoint));
+    let config = pen.hostd_config(Vec::new());
+    let server = HostdServer::start_embedded(config, pen.state.clone(), cert_resolver, opts)
+        .await
+        .expect("HostdServer::start_embedded must succeed");
+
+    server
+        .set_shares_from_configs(vec![ShareConfig {
+            fqdn: fqdn.to_owned(),
+            scope: ShareScope::RootPen,
+            target: UpstreamTarget::Http {
+                url: loopback_http_url(backend_addr),
+                upstream_host: None,
+            },
+            identity_headers: IdentityHeaderConfig::default(),
+            set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: true,
+        }])
+        .unwrap();
+
+    let (client_s, server_s) = tokio::io::duplex(64 * 1024);
+    let srv_task = server.handle_self_dial_web_stream(server_s, CancellationToken::new());
+    let (status, _headers, body) =
+        send_duplex_http1_request(client_s, fqdn, cert_der, Vec::new(), false)
+            .await
+            .expect("self-dial AlwaysDirect on direct_only=true share must return 200 OK");
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, "backend-ok");
+    let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
+
+    backend_cancel.cancel();
+    endpoint.shutdown().await;
 }

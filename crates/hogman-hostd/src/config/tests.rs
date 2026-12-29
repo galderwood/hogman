@@ -26,6 +26,7 @@ fn validates_share_fqdn_and_scope_consistency() {
         },
         identity_headers: IdentityHeaderConfig::default(),
         set_cookie_guard: SetCookieGuardMode::Strip,
+        direct_only: false,
     };
     assert!(root_ok.validate("pens.example", &policy).is_ok());
 
@@ -36,6 +37,7 @@ fn validates_share_fqdn_and_scope_consistency() {
         target: root_ok.target.clone(),
         identity_headers: IdentityHeaderConfig::default(),
         set_cookie_guard: SetCookieGuardMode::Strip,
+        direct_only: false,
     };
     assert!(mismatch.validate("pens.example", &policy).is_err());
 
@@ -49,6 +51,7 @@ fn validates_share_fqdn_and_scope_consistency() {
         },
         identity_headers: IdentityHeaderConfig::default(),
         set_cookie_guard: SetCookieGuardMode::Strip,
+        direct_only: false,
     };
     assert!(imds_target.validate("pens.example", &policy).is_err());
 
@@ -60,6 +63,7 @@ fn validates_share_fqdn_and_scope_consistency() {
         target: root_ok.target.clone(),
         identity_headers: IdentityHeaderConfig::default(),
         set_cookie_guard: SetCookieGuardMode::Strip,
+        direct_only: false,
     };
     assert!(prod_root.validate(crate::DEFAULT_PEN_APEX, &policy).is_ok());
 
@@ -69,6 +73,7 @@ fn validates_share_fqdn_and_scope_consistency() {
         target: root_ok.target,
         identity_headers: IdentityHeaderConfig::default(),
         set_cookie_guard: SetCookieGuardMode::Strip,
+        direct_only: false,
     };
     assert!(
         prod_multilabel
@@ -328,6 +333,7 @@ fn sealed_sidecar_enforces_unix_socket_targets_only() {
         },
         identity_headers: IdentityHeaderConfig::default(),
         set_cookie_guard: SetCookieGuardMode::Strip,
+        direct_only: false,
     }];
     assert!(cfg.validate().is_ok());
 
@@ -361,6 +367,7 @@ fn sealed_sidecar_enforces_unix_socket_targets_only() {
             target: bad_target,
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
         }];
         assert!(
             cfg.validate().is_err(),
@@ -1325,6 +1332,7 @@ fn hostd_config_validates_admission_voucher_and_round_trips_json() {
         },
         identity_headers: IdentityHeaderConfig::default(),
         set_cookie_guard: SetCookieGuardMode::Strip,
+        direct_only: false,
     });
     assert!(wrong_share_slug.validate().is_err());
 
@@ -1484,6 +1492,108 @@ fn static_folder_serde_defaults_preserve_legacy_download_only_and_support_truste
                 &TargetValidationPolicy::default()
             )
             .is_err()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn local_share_spec_and_share_config_direct_only_roundtrip_and_game_rejection() {
+    let dir = std::env::temp_dir().join(format!(
+        "hm-direct-only-cfg-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Default direct_only is false and omitted during serialization; legacy JSON without
+    //    direct_only deserializes as false.
+    let legacy_json = r#"{
+        "version": 1,
+        "pen_slug": "mypen",
+        "shares": [
+            {
+                "slug": "app",
+                "kind": "web",
+                "upstream_url": "http://127.0.0.1:8080"
+            },
+            {
+                "slug": "movies",
+                "kind": "web",
+                "upstream_url": "http://127.0.0.1:8096",
+                "direct_only": true
+            }
+        ]
+    }"#;
+    let parsed: LocalSharesFile = serde_json::from_str(legacy_json).unwrap();
+    assert!(!parsed.shares[0].direct_only);
+    assert!(parsed.shares[1].direct_only);
+
+    let default_ser = serde_json::to_string(&parsed.shares[0]).unwrap();
+    assert!(
+        !default_ser.contains("direct_only"),
+        "default direct_only=false should skip serialization: {default_ser}"
+    );
+    let direct_ser = serde_json::to_string(&parsed.shares[1]).unwrap();
+    assert!(
+        direct_ser.contains("\"direct_only\":true"),
+        "direct_only=true must serialize explicitly: {direct_ser}"
+    );
+
+    let cfgs = parsed
+        .to_share_configs("pens.example", &TargetValidationPolicy::default())
+        .unwrap();
+    assert!(!cfgs[0].direct_only);
+    assert!(cfgs[1].direct_only);
+
+    // 2. Folder share with direct_only=true succeeds on Unix.
+    #[cfg(unix)]
+    {
+        let folder_spec = LocalShareSpec::folder("drops", &dir, true).with_direct_only(true);
+        let folder_cfg = folder_spec
+            .to_share_config(
+                Some("mypen"),
+                "pens.example",
+                &TargetValidationPolicy::default(),
+            )
+            .unwrap();
+        assert!(folder_cfg.direct_only);
+    }
+
+    // 3. Game share with direct_only=true fails closed in BOTH LocalShareSpec and ShareConfig!
+    let bad_game_spec =
+        LocalShareSpec::game("mcsrv", "tcp", "127.0.0.1:25565").with_direct_only(true);
+    let err = bad_game_spec
+        .to_share_config(
+            Some("mypen"),
+            "pens.example",
+            &TargetValidationPolicy::default(),
+        )
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("game shares are already direct-only"),
+        "unexpected LocalShareSpec game+direct_only error: {err}"
+    );
+
+    let bad_game_cfg = ShareConfig {
+        fqdn: "mcsrv--mypen.pens.example".to_owned(),
+        scope: ShareScope::RootPen,
+        target: UpstreamTarget::Game {
+            protocol: GameProtocol::Tcp,
+            target: "127.0.0.1:25565".parse().unwrap(),
+        },
+        identity_headers: IdentityHeaderConfig::default(),
+        set_cookie_guard: SetCookieGuardMode::Strip,
+        direct_only: true,
+    };
+    let err2 = bad_game_cfg
+        .validate("pens.example", &UpstreamPolicy::default())
+        .unwrap_err();
+    assert!(
+        err2.to_string().contains("game shares are already direct-only"),
+        "unexpected ShareConfig game+direct_only error: {err2}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

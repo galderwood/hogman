@@ -127,12 +127,12 @@ pub fn is_direct_selected(conn: &Connection) -> bool {
 /// relay paths open at `PathStatus::Backup`, and `noq` can schedule application traffic onto
 /// any `Backup` path whenever no `Available` path exists (`selected == None`). Therefore
 /// [`watch_direct_only`] MUST NEVER enter a handoff grace window while any non-IP path is open.
-fn has_open_non_ip_path(conn: &Connection) -> bool {
+pub(super) fn has_open_non_ip_path(conn: &Connection) -> bool {
     conn.paths().iter().any(|p| !p.is_ip())
 }
 
 /// Returns `true` iff `conn` currently has at least one open direct IP path.
-fn has_open_direct_ip_path(conn: &Connection) -> bool {
+pub(super) fn has_open_direct_ip_path(conn: &Connection) -> bool {
     conn.paths().iter().any(|p| p.is_ip())
 }
 
@@ -522,7 +522,7 @@ pub(crate) fn classify_ip_path_closed(
 /// `select_path` direct-IP handoff when another direct IP path is already open and ZERO
 /// non-IP/relay paths exist on the connection. Fails closed immediately if any non-IP path
 /// opens, all open IP paths disappear, or the deadline expires.
-const DIRECT_IP_HANDOFF_GRACE: Duration = Duration::from_millis(50);
+pub(super) const DIRECT_IP_HANDOFF_GRACE: Duration = Duration::from_millis(50);
 
 async fn await_direct_ip_handoff(
     conn: &Connection,

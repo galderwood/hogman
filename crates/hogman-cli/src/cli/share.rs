@@ -425,6 +425,10 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
         );
     };
 
+    if args.direct_only && args.game.is_some() {
+        bail!("game shares are already direct-only");
+    }
+
     let target = infer_publish_target_with_identity_headers(
         &raw_target,
         args.game,
@@ -460,6 +464,7 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
             slug: name.clone(),
             target,
             display_name: args.display_name,
+            direct_only: args.direct_only,
             shares_file_override: args.shares_file,
             pid_file_override: args.pid_file,
             forbidden_self_ports: Vec::new(),
@@ -545,6 +550,7 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
                 "fqdn": out.fqdn,
                 "url": out.url,
                 "kind": out.kind,
+                "direct_only": out.direct_only,
                 "shares_file": out.shares_file,
                 "shares_seq": out.shares_seq,
                 "gmk_epoch": out.gmk_epoch,
@@ -926,33 +932,49 @@ async fn run_share_subcommand(ctx: &CliContext, action: ShareCommand) -> anyhow:
     }
 }
 
-fn run_share_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Result<()> {
-    let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let pen_sel = resolve_list_pen_target(ctx, &store, pen.as_deref())?;
-    let rec = resolve_pen(&store, &pen_sel)?.clone();
-    let now_unix = unix_now_secs();
+struct ShareListItem {
+    share_key: String,
+    share_slug: String,
+    fqdn: String,
+    url: String,
+    display_name: String,
+    kind: HostShareKind,
+    game_proto: Option<hogman_dag::GameProtocol>,
+    default_port: Option<u16>,
+    host_pubkey: hogman_dag::Ed25519PublicKey,
+    grant_active: bool,
+}
 
-    let cert_status_path =
-        default_cert_status_path(&default_shares_file_path(&ctx.state_dir, &rec.group_id));
+struct ShareListState {
+    items: Vec<ShareListItem>,
+    orphaned_list: Vec<String>,
+    stream_services: Vec<crate::ops::ResolvedStreamService>,
+    cert_file: Option<crate::ops::CertStatusFile>,
+    local_shares_direct_only: std::collections::HashMap<String, bool>,
+}
+
+fn collect_share_list_state(
+    store: &mut ClientStore,
+    state_dir: &Path,
+    rec: &crate::state::PenClientRecord,
+) -> anyhow::Result<ShareListState> {
+    let shares_path = default_shares_file_path(state_dir, &rec.group_id);
+    let cert_status_path = default_cert_status_path(&shares_path);
     let cert_file = load_cert_status_file_optional(&cert_status_path)?;
-
-    struct ShareListItem {
-        share_key: String,
-        share_slug: String,
-        fqdn: String,
-        url: String,
-        display_name: String,
-        kind: HostShareKind,
-        game_proto: Option<hogman_dag::GameProtocol>,
-        default_port: Option<u16>,
-        host_pubkey: hogman_dag::Ed25519PublicKey,
-        grant_active: bool,
-    }
+    let local_shares_direct_only: std::collections::HashMap<String, bool> =
+        crate::ops::load_local_shares_file_optional(&shares_path)?
+            .map(|file| {
+                file.shares
+                    .into_iter()
+                    .map(|s| (s.slug, s.direct_only))
+                    .collect()
+            })
+            .unwrap_or_default();
 
     let mut by_fqdn: std::collections::BTreeMap<String, ShareListItem> =
         std::collections::BTreeMap::new();
 
-    for r in list_effective_shares(&mut store, &rec.pen_slug)? {
+    for r in list_effective_shares(store, &rec.pen_slug)? {
         let share_key = ShareLabel::new(&r.share_slug, &rec.pen_slug)
             .map(|l| l.as_label().to_owned())
             .unwrap_or_else(|_| r.scope_key.clone());
@@ -982,7 +1004,7 @@ fn run_share_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Result<()> {
     // Also include Owner-signed directory catalog entries whose CertGrant is not yet active
     // so `hogman share list` never hides configured catalog shares. Exclude entries whose
     // host is no longer active or whose slug is orphaned so they appear clearly as orphaned.
-    for s in list_shares(&store, &rec.pen_slug)? {
+    for s in list_shares(store, &rec.pen_slug)? {
         let scope_key = canonical_share_scope_key(&s.share_slug);
         let host_inactive = auth_state
             .as_ref()
@@ -1009,83 +1031,163 @@ fn run_share_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Result<()> {
     let orphaned_list: Vec<String> = orphaned_slugs.into_iter().collect();
     let stream_services = auth_state
         .as_ref()
-        .map(|st| crate::ops::resolve_effective_stream_services(st, &rec))
+        .map(|st| crate::ops::resolve_effective_stream_services(st, rec))
         .unwrap_or_default();
 
-    if ctx.json {
-        let rows: Vec<serde_json::Value> = items
-            .iter()
-            .map(|r| {
-                let cs = if !r.kind.requires_cert_grant() {
-                    None
-                } else {
-                    cert_file
-                        .as_ref()
-                        .and_then(|f| f.shares.get(&r.fqdn))
-                        .cloned()
-                };
-                let cs_summary = cs.as_ref().map(|s| s.display_summary(now_unix));
-                let cert_ready = matches!(cs, Some(ShareCertStatus::Ready { .. }));
-                let local_owned = r.host_pubkey == rec.device_pubkey;
-                serde_json::json!({
-                    "share_key": r.share_key,
-                    "share_slug": r.share_slug,
-                    "fqdn": r.fqdn,
-                    "url": r.url,
-                    "display_name": r.display_name,
-                    "kind": r.kind,
-                    "game_proto": r.game_proto,
-                    "default_port": r.default_port,
-                    "host_pubkey": r.host_pubkey.to_hex(),
-                    "grant_active": r.grant_active,
-                    "cert_ready": cert_ready,
-                    "local_owned": local_owned,
-                    "cert_status": cs,
-                    "cert_status_summary": cs_summary,
-                })
-            })
-            .collect();
-        let orphaned_rows: Vec<serde_json::Value> = orphaned_list
-            .iter()
-            .map(|slug| {
-                let share_key = ShareLabel::new(slug, &rec.pen_slug)
-                    .map(|l| l.as_label().to_owned())
-                    .unwrap_or_else(|_| slug.clone());
-                let fqdn = ShareLabel::new(slug, &rec.pen_slug)
-                    .and_then(|l| l.to_fqdn(&rec.pen_apex))
-                    .ok();
-                serde_json::json!({
-                    "share_key": share_key,
-                    "share_slug": slug,
-                    "fqdn": fqdn,
-                    "status": "orphaned",
-                    "remediation": format!(
-                        "hogman share assign {} --device <host> --pen {}",
-                        slug, rec.pen_slug
+    Ok(ShareListState {
+        items,
+        orphaned_list,
+        stream_services,
+        cert_file,
+        local_shares_direct_only,
+    })
+}
+
+fn build_share_list_json_value(
+    rec: &crate::state::PenClientRecord,
+    state: &ShareListState,
+    now_unix: i64,
+) -> serde_json::Value {
+    let rows: Vec<serde_json::Value> = state
+        .items
+        .iter()
+        .map(|r| {
+            let local_owned = r.host_pubkey == rec.device_pubkey;
+            // Gate local `cert_status.json` lookup strictly on `local_owned` so stale
+            // local cert status entries can never attach to remote shares.
+            let cs = if !local_owned || !r.kind.requires_cert_grant() {
+                None
+            } else {
+                state
+                    .cert_file
+                    .as_ref()
+                    .and_then(|f| f.shares.get(&r.fqdn))
+                    .cloned()
+            };
+            let cs_summary = cs.as_ref().map(|s| s.display_summary(now_unix));
+            let cert_ready = matches!(cs, Some(ShareCertStatus::Ready { .. }));
+            // `direct_only` is host-local policy: emit ONLY for `local_owned == true`
+            // shares and omit completely on remote shares.
+            let direct_only: Option<bool> = if local_owned {
+                match r.kind {
+                    HostShareKind::Game => Some(true),
+                    HostShareKind::Web | HostShareKind::Folder => Some(
+                        state
+                            .local_shares_direct_only
+                            .get(&r.share_slug)
+                            .copied()
+                            .unwrap_or(false),
                     ),
-                })
+                    HostShareKind::Stream => None,
+                }
+            } else {
+                None
+            };
+            let mut row = serde_json::json!({
+                "share_key": r.share_key,
+                "share_slug": r.share_slug,
+                "fqdn": r.fqdn,
+                "url": r.url,
+                "display_name": r.display_name,
+                "kind": r.kind,
+                "game_proto": r.game_proto,
+                "default_port": r.default_port,
+                "host_pubkey": r.host_pubkey.to_hex(),
+                "grant_active": r.grant_active,
+                "cert_ready": cert_ready,
+                "local_owned": local_owned,
+                "cert_status": cs,
+                "cert_status_summary": cs_summary,
+            });
+            if let Some(direct_only_val) = direct_only
+                && let Some(obj) = row.as_object_mut()
+            {
+                obj.insert(
+                    "direct_only".to_owned(),
+                    serde_json::Value::Bool(direct_only_val),
+                );
+            }
+            row
+        })
+        .collect();
+    let orphaned_rows: Vec<serde_json::Value> = state
+        .orphaned_list
+        .iter()
+        .map(|slug| {
+            let share_key = ShareLabel::new(slug, &rec.pen_slug)
+                .map(|l| l.as_label().to_owned())
+                .unwrap_or_else(|_| slug.clone());
+            let fqdn = ShareLabel::new(slug, &rec.pen_slug)
+                .and_then(|l| l.to_fqdn(&rec.pen_apex))
+                .ok();
+            serde_json::json!({
+                "share_key": share_key,
+                "share_slug": slug,
+                "fqdn": fqdn,
+                "status": "orphaned",
+                "remediation": format!(
+                    "hogman share assign {} --device <host> --pen {}",
+                    slug, rec.pen_slug
+                ),
             })
-            .collect();
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "pen": rec.pen_slug,
-                "shares": rows,
-                "orphaned_shares": orphaned_rows,
-                "stream_services": stream_services,
-            }))?
-        );
-    } else if items.is_empty() && orphaned_list.is_empty() && stream_services.is_empty() {
+        })
+        .collect();
+    serde_json::json!({
+        "pen": rec.pen_slug,
+        "shares": rows,
+        "orphaned_shares": orphaned_rows,
+        "stream_services": &state.stream_services,
+    })
+}
+
+#[cfg(test)]
+pub(super) fn build_share_list_json_for_test(
+    store: &mut ClientStore,
+    state_dir: &Path,
+    rec: &crate::state::PenClientRecord,
+    now_unix: i64,
+) -> anyhow::Result<serde_json::Value> {
+    let state = collect_share_list_state(store, state_dir, rec)?;
+    Ok(build_share_list_json_value(rec, &state, now_unix))
+}
+
+fn run_share_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Result<()> {
+    let mut store = ClientStore::open(ctx.state_dir.clone())?;
+    let pen_sel = resolve_list_pen_target(ctx, &store, pen.as_deref())?;
+    let rec = resolve_pen(&store, &pen_sel)?.clone();
+    let now_unix = unix_now_secs();
+
+    let state = collect_share_list_state(&mut store, &ctx.state_dir, &rec)?;
+
+    if ctx.json {
+        let json_val = build_share_list_json_value(&rec, &state, now_unix);
+        println!("{}", serde_json::to_string_pretty(&json_val)?);
+    } else if state.items.is_empty()
+        && state.orphaned_list.is_empty()
+        && state.stream_services.is_empty()
+    {
         println!(
             "No shares configured in pen '{}'.",
             sanitize_cli_display(&rec.pen_slug)
         );
     } else {
-        for r in &items {
-            let cert_status = cert_file.as_ref().and_then(|f| f.shares.get(&r.fqdn));
+        for r in &state.items {
+            let local_owned = r.host_pubkey == rec.device_pubkey;
+            let cert_status = if local_owned && r.kind.requires_cert_grant() {
+                state.cert_file.as_ref().and_then(|f| f.shares.get(&r.fqdn))
+            } else {
+                None
+            };
+            let local_direct_only = local_owned
+                && matches!(r.kind, HostShareKind::Web | HostShareKind::Folder)
+                && state
+                    .local_shares_direct_only
+                    .get(&r.share_slug)
+                    .copied()
+                    .unwrap_or(false);
             println!(
                 "{}",
-                format_share_list_line(
+                format_share_list_line_with_direct_only(
                     &r.share_key,
                     &r.url,
                     &r.host_pubkey.to_hex(),
@@ -1094,21 +1196,22 @@ fn run_share_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Result<()> {
                     cert_status,
                     now_unix,
                     &r.display_name,
+                    local_direct_only,
                 )
             );
         }
-        for slug in &orphaned_list {
+        for slug in &state.orphaned_list {
             println!(
                 "{}",
                 format_orphaned_share_line(slug, &rec.pen_slug, &rec.pen_apex)
             );
         }
-        if !stream_services.is_empty() {
-            if !items.is_empty() || !orphaned_list.is_empty() {
+        if !state.stream_services.is_empty() {
+            if !state.items.is_empty() || !state.orphaned_list.is_empty() {
                 println!();
             }
             println!("Stream services (ALPN_STREAM):");
-            for svc in &stream_services {
+            for svc in &state.stream_services {
                 let host_fp = super::style::short_hex_fingerprint(&svc.host_peer_id.to_hex());
                 let host_label = match (&svc.host_handle, &svc.host_device_name) {
                     (Some(h), Some(d)) => format!(
@@ -1161,6 +1264,7 @@ pub(crate) fn format_orphaned_share_line(slug: &str, pen_slug: &str, pen_apex: &
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn format_share_list_line(
     share_key: &str,
@@ -1171,6 +1275,31 @@ pub(crate) fn format_share_list_line(
     cert_status: Option<&ShareCertStatus>,
     now_unix: i64,
     display_name: &str,
+) -> String {
+    format_share_list_line_with_direct_only(
+        share_key,
+        url,
+        host_pubkey_hex,
+        kind,
+        grant_active,
+        cert_status,
+        now_unix,
+        display_name,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn format_share_list_line_with_direct_only(
+    share_key: &str,
+    url: &str,
+    host_pubkey_hex: &str,
+    kind: HostShareKind,
+    grant_active: bool,
+    cert_status: Option<&ShareCertStatus>,
+    now_unix: i64,
+    display_name: &str,
+    local_direct_only: bool,
 ) -> String {
     let status_tag = match kind {
         HostShareKind::Game => Some("game (direct-only)".to_owned()),
@@ -1186,22 +1315,22 @@ pub(crate) fn format_share_list_line(
         }
     };
 
+    let direct_badge =
+        local_direct_only && matches!(kind, HostShareKind::Web | HostShareKind::Folder);
     let host_fp = super::style::short_hex_fingerprint(host_pubkey_hex);
-    match status_tag {
-        Some(tag) => format!(
-            "{}  {}  host={host_fp}  [{}]  ({})",
-            sanitize_cli_display(share_key),
-            sanitize_cli_display(url),
-            sanitize_cli_display(&tag),
-            sanitize_cli_display(display_name),
-        ),
-        None => format!(
-            "{}  {}  host={host_fp}  ({})",
-            sanitize_cli_display(share_key),
-            sanitize_cli_display(url),
-            sanitize_cli_display(display_name),
-        ),
+    let mut badges = String::new();
+    if let Some(tag) = status_tag {
+        badges.push_str(&format!("  [{}]", sanitize_cli_display(&tag)));
     }
+    if direct_badge {
+        badges.push_str("  [direct-only]");
+    }
+    format!(
+        "{}  {}  host={host_fp}{badges}  ({})",
+        sanitize_cli_display(share_key),
+        sanitize_cli_display(url),
+        sanitize_cli_display(display_name),
+    )
 }
 
 pub(crate) fn format_publish_hostd_shares_output(

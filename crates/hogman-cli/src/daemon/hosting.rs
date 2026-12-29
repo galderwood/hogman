@@ -1927,6 +1927,7 @@ pub fn prod_after_inline_mod() {
                     backend_addr: Some("localhost:25565".to_owned()),
                     identity_headers: Default::default(),
                     set_cookie_guard: Default::default(),
+                    direct_only: false,
                 },
                 LocalShareSpec {
                     slug: "v6game".to_owned(),
@@ -1945,6 +1946,7 @@ pub fn prod_after_inline_mod() {
                     backend_addr: Some("[::1]:2456".to_owned()),
                     identity_headers: Default::default(),
                     set_cookie_guard: Default::default(),
+                    direct_only: false,
                 },
             ],
         };

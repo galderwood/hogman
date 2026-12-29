@@ -440,3 +440,65 @@ async fn fric024_pre_qnt_handshake_error_retries_once_and_single_qnt_window_is_n
     client_ep.shutdown().await;
     server_ep.shutdown().await;
 }
+
+#[tokio::test]
+async fn real_loopback_direct_path_monitor_acquires_guard_and_cleans_up_on_drop() {
+    use crate::endpoint::{CaRootMode, ManagedPenEndpoint, PenEndpointConfig};
+    use crate::{ALPN_WEB, ensure_crypto_provider};
+
+    ensure_crypto_provider();
+    let pen_id = [0x61; 32];
+
+    let mut server_cfg = PenEndpointConfig::new(pen_id, [31u8; 32], Vec::new());
+    server_cfg.allow_relay_disabled = true;
+    server_cfg.ca_mode = CaRootMode::Embedded {
+        extra_roots: Vec::new(),
+    };
+    server_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+    let server_ep = ManagedPenEndpoint::bind(server_cfg).await.unwrap();
+    server_ep.set_alpns(vec![ALPN_WEB.to_vec()]).unwrap();
+
+    let mut client_cfg = PenEndpointConfig::new(pen_id, [32u8; 32], Vec::new());
+    client_cfg.allow_relay_disabled = true;
+    client_cfg.ca_mode = CaRootMode::Embedded {
+        extra_roots: Vec::new(),
+    };
+    client_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+    let client_ep = ManagedPenEndpoint::bind(client_cfg).await.unwrap();
+
+    let server_addr = server_ep.endpoint().addr();
+    let srv_ep = server_ep.clone();
+    let srv_task = tokio::spawn(async move {
+        let inc = srv_ep.endpoint().accept().await.unwrap();
+        let conn = inc.await.unwrap();
+        let monitor = DirectPathMonitor::new(conn.clone());
+        assert!(!monitor.is_started(), "monitor must start lazily");
+        let guard = monitor
+            .acquire_direct_only_guard(Duration::from_secs(5))
+            .await
+            .expect("loopback ALPN_WEB connection must be direct");
+        assert!(monitor.is_started());
+        assert!(!guard.is_lost());
+        assert!(conn.close_reason().is_none());
+        drop(monitor);
+        assert!(guard.is_lost(), "dropping monitor cancels active guard");
+        // Underlying connection was NOT closed by DirectPathMonitor::drop!
+        assert!(
+            conn.close_reason().is_none(),
+            "DirectPathMonitor must NEVER close the underlying QUIC connection"
+        );
+        let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
+    });
+
+    let client_conn = client_ep
+        .endpoint()
+        .connect(server_addr, ALPN_WEB)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    client_conn.close(0u32.into(), b"done");
+
+    srv_task.await.unwrap();
+    client_ep.shutdown().await;
+    server_ep.shutdown().await;
+}

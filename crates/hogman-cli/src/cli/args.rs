@@ -1205,6 +1205,12 @@ pub struct ShareArgs {
     #[arg(long, value_enum)]
     pub game: Option<CliGameProto>,
 
+    /// Require a direct peer-to-peer UDP path for this web or folder share (refuse relay fallback with HTTP 503; host-local only; rejected with `--game`).
+    ///
+    /// Privacy note: Direct paths reveal each side's public IP and UDP port. Hogman already tries a direct path on every share; `direct_only` only refuses to fall back to a relay when that fails.
+    #[arg(long)]
+    pub direct_only: bool,
+
     /// Advisory local loopback port hint for `hogman game connect` (`>= 1024`, non-denylisted).
     #[arg(long, hide = true)]
     pub default_port: Option<u16>,

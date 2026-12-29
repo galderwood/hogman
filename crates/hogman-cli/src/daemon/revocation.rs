@@ -451,6 +451,7 @@ pub(super) fn evaluate_local_state_transition(
             pending_notices: Vec::new(),
             committed_owner_ek: false,
             self_revokes_since_gmk_rotation: 0,
+            revoked_published_wakers: Vec::new(),
             directory: None,
         });
     }
@@ -496,6 +497,7 @@ pub(super) fn evaluate_local_state_transition(
             pending_notices: Vec::new(),
             committed_owner_ek: false,
             self_revokes_since_gmk_rotation: 0,
+            revoked_published_wakers: Vec::new(),
             directory: None,
         });
     }
@@ -553,9 +555,12 @@ pub(super) fn evaluate_local_state_transition(
             pending_notices: Vec::new(),
             committed_owner_ek: false,
             self_revokes_since_gmk_rotation: 0,
+            revoked_published_wakers: Vec::new(),
             directory: None,
         });
     }
+    let wakes_report =
+        crate::state::reconcile_wakes_with_authority_atomic(store.root_dir(), &rec.group_id, state)?;
     Ok(SyncPenOutcome {
         group_id: rec.group_id,
         pen_slug: rec.pen_slug.clone(),
@@ -577,6 +582,7 @@ pub(super) fn evaluate_local_state_transition(
         pending_notices: rec.pending_notices.clone(),
         committed_owner_ek: false,
         self_revokes_since_gmk_rotation: 0,
+        revoked_published_wakers: wakes_report.revoked_published_wakers,
         directory: rec.directory.clone(),
     })
 }

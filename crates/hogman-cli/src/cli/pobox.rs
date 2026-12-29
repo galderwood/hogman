@@ -20,7 +20,8 @@ use tokio_util::sync::CancellationToken;
 use crate::config::{load_configured_proxy, resolve_effective_pen_arg};
 #[cfg(unix)]
 use crate::daemon::{
-    EventsConsumer, default_ipc_socket_path, subscribe_events_via_daemon_ipc,
+    EventsConsumer, default_ipc_socket_path, notify_wake_via_daemon_ipc,
+    subscribe_events_via_daemon_ipc,
 };
 use crate::daemon::{
     DEFAULT_DAEMON_SYNC_INTERVAL, DaemonEvent, DaemonEventBus, DaemonLockGuard,
@@ -35,17 +36,18 @@ use crate::ops::pobox::{
 };
 use crate::ops::pobox_door::sweep_expired_doors;
 use crate::ops::{
-    load_device_hybrid_kem, load_master_seed_readonly, load_or_unwrap_verified_pen_gmk,
-    load_owner_secret_key, load_verified_pen_gmk, resolve_pen, sync_authority_state_from_registry,
-    unix_now_secs,
+    InlineWakeNotice, LiveWakeHttpExecutor, WakeHttpExecutor,
+    dispatch_inline_wakes_best_effort_with_executor, load_device_hybrid_kem,
+    load_master_seed_readonly, load_or_unwrap_verified_pen_gmk, load_owner_secret_key,
+    load_verified_pen_gmk, resolve_pen, sync_authority_state_from_registry, unix_now_secs,
 };
 use crate::registry_client::RegistryClient;
 use crate::state::{
-    AgentResultEnvelope, AgentResultMeta, ClientStore, InboxEntry, InboxKind, open_hot_keychain,
-    PenLifecycleStatus, SealedSecretIndexEntry, delete_agent_result, list_agent_results,
-    list_agent_results_filtered, list_inbox_entries, list_sealed_secrets, reset_clock_watermark,
-    sweep_expired_agent_results, sweep_expired_sealed_secrets, validate_agent_result_app,
-    validate_agent_result_content_type,
+    AgentResultEnvelope, AgentResultMeta, ClientStore, InboxEntry, InboxKind, PenLifecycleStatus,
+    SealedSecretIndexEntry, delete_agent_result, list_agent_results, list_agent_results_filtered,
+    list_inbox_entries, list_sealed_secrets, open_hot_keychain,
+    reconcile_wakes_with_authority_atomic, reset_clock_watermark, sweep_expired_agent_results,
+    sweep_expired_sealed_secrets, validate_agent_result_app, validate_agent_result_content_type,
 };
 
 use super::knock::{PromptOutcome, StdApproveIo, prompt_exact_token};
@@ -53,7 +55,9 @@ use super::runtime::wait_for_shutdown_signal;
 use super::stream::resolve_stream_peer_arg;
 use super::style;
 use super::terminal::sanitize_cli_display;
-use super::{CliContext, note_implicit_pen};
+use super::{
+    CliContext, format_revoked_published_waker_warning_with_dir, note_implicit_pen,
+};
 
 fn resolve_sender_label(sender_pk_hex: &str, dir: Option<&DirectorySnapshot>) -> String {
     if let Some(d) = dir
@@ -399,6 +403,94 @@ fn load_payload_bytes(source: &MsgPayloadSource, max_bytes: usize) -> anyhow::Re
     }
 }
 
+/// Post-upload wake handoff for `hogman msg`:
+/// - On Unix, if `<state_dir>/ipc.sock` exists, hands off accepted devices to the running
+///   daemon's bounded `WakeDispatcher` via `wake_notify`.
+/// - On IPC absence/error (and always on Windows), falls back to inline best-effort wake
+///   execution (`0` retries, zero background tasks) inside the CLI process.
+pub(crate) async fn dispatch_cli_post_send_wakes_with_executor(
+    state_dir: &Path,
+    group_id: &GroupId,
+    authority: &hogman_dag::AuthorityState,
+    accepted_devices: &[Ed25519PublicKey],
+    executor: &dyn WakeHttpExecutor,
+    now_unix: i64,
+) -> Vec<InlineWakeNotice> {
+    if accepted_devices.is_empty() {
+        return Vec::new();
+    }
+    #[cfg(unix)]
+    {
+        let ipc_sock = default_ipc_socket_path(state_dir);
+        if std::fs::symlink_metadata(&ipc_sock).is_ok() {
+            match notify_wake_via_daemon_ipc(&ipc_sock, group_id, accepted_devices).await {
+                Ok(()) => return Vec::new(),
+                Err(err) => {
+                    tracing::debug!(
+                        group_id = %group_id.to_hex(),
+                        %err,
+                        "daemon ipc wake_notify unavailable; falling back to inline best-effort wake"
+                    );
+                }
+            }
+        }
+    }
+    dispatch_inline_wakes_best_effort_with_executor(
+        state_dir,
+        group_id,
+        authority,
+        accepted_devices,
+        executor,
+        now_unix,
+    )
+    .await
+}
+
+async fn dispatch_cli_post_send_wakes(
+    state_dir: &Path,
+    group_id: &GroupId,
+    authority: &hogman_dag::AuthorityState,
+    accepted_devices: &[Ed25519PublicKey],
+) {
+    let notices = dispatch_cli_post_send_wakes_with_executor(
+        state_dir,
+        group_id,
+        authority,
+        accepted_devices,
+        &LiveWakeHttpExecutor,
+        unix_now_secs(),
+    )
+    .await;
+    for notice in notices {
+        eprintln!("{}", notice.format_warning());
+    }
+}
+
+/// Reconciles `wakes.json` against `state` during `hogman inbox` and returns sanitized Design
+/// v2.1 §4.2 warning strings for any revoked `published_wakers` (for `stderr` only).
+pub(crate) fn collect_inbox_revoked_waker_warnings(
+    root_dir: &Path,
+    group_id: &GroupId,
+    state: &hogman_dag::AuthorityState,
+    dir: Option<&DirectorySnapshot>,
+) -> Vec<String> {
+    match reconcile_wakes_with_authority_atomic(root_dir, group_id, state) {
+        Ok(report) => report
+            .revoked_published_wakers
+            .iter()
+            .map(|rw| format_revoked_published_waker_warning_with_dir(rw, dir))
+            .collect(),
+        Err(err) => {
+            tracing::warn!(
+                group_id = %group_id.to_hex(),
+                %err,
+                "failed reconciling wakes store against Layer-0 authority state during inbox sync"
+            );
+            Vec::new()
+        }
+    }
+}
+
 /// CLI entrypoint for `hogman msg` (handle DM / SecretDrop OR `--peer` / `--app` single-device).
 pub(super) async fn run_msg(ctx: &CliContext, cmd: MsgCommandArgs) -> anyhow::Result<()> {
     let parsed = parse_msg_invocation(
@@ -574,6 +666,16 @@ pub(super) async fn run_msg(ctx: &CliContext, cmd: MsgCommandArgs) -> anyhow::Re
             )
         }
     };
+
+    if !outcome.accepted_devices.is_empty() {
+        dispatch_cli_post_send_wakes(
+            store.root_dir(),
+            &rec.group_id,
+            &state,
+            &outcome.accepted_devices,
+        )
+        .await;
+    }
 
     if ctx.json {
         let mut json = serde_json::json!({
@@ -846,6 +948,15 @@ pub(super) async fn run_inbox(
                 .and_then(|r| r.directory.clone())
         }
     };
+
+    for warning in collect_inbox_revoked_waker_warnings(
+        store.root_dir(),
+        &rec.group_id,
+        &state,
+        display_dir.as_ref(),
+    ) {
+        eprintln!("{warning}");
+    }
 
     if ctx.json {
         let mut json = serde_json::json!({

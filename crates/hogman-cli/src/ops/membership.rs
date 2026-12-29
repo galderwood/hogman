@@ -14,7 +14,7 @@ use hogman_dag::{
 };
 
 use crate::registry_client::{RegistryClient, WrapUpload};
-use crate::state::{ClientStore, KeychainStore};
+use crate::state::{ClientStore, KeychainStore, RevokedPublishedWaker};
 
 use super::directory::load_or_hydrate_directory;
 use super::resolve::{ResolveDeviceOpts, ResolvedDeviceMatch, resolve_target_devices};
@@ -45,6 +45,10 @@ pub struct KickDeviceOutcome {
     pub gmk_rotated: bool,
     pub entry_seq: u64,
     pub registry_synced: bool,
+    /// Previously authorized wakers recorded in `published_wakers` that are no longer active
+    /// after this revocation and require wake-hook credential rotation (Design v2.1 §4.2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revoked_published_wakers: Vec<RevokedPublishedWaker>,
 }
 
 /// Resolves `<handle|machine-name|64-hex>` against live Layer-0 verified state + directory
@@ -243,6 +247,8 @@ pub async fn kick_devices(
     let revoked_for_clear = unique_pks.clone();
     let self_revoked = unique_pks.contains(&rec.device_pubkey);
     let pen_slug_for_clear = rec.pen_slug.clone();
+    let revoked_published_wakers: std::cell::RefCell<Vec<RevokedPublishedWaker>> =
+        std::cell::RefCell::new(Vec::new());
     store.mutate_pen_with_locked_post_commit(
         &rec.group_id,
         Some(&state),
@@ -261,6 +267,12 @@ pub async fn kick_devices(
         |_updated_rec, root_dir| {
             store_pen_gmk(keychain, rec.group_id, &new_gmk)
                 .map_err(|e| crate::CliError::Config(e.to_string()))?;
+            let wakes_report = crate::state::reconcile_wakes_with_authority_locked(
+                root_dir,
+                &rec.group_id,
+                &state,
+            )?;
+            *revoked_published_wakers.borrow_mut() = wakes_report.revoked_published_wakers;
             if self_revoked {
                 crate::config::HogmanConfig::clear_default_pen_if_matches_locked(
                     root_dir,
@@ -281,6 +293,7 @@ pub async fn kick_devices(
         gmk_rotated: true,
         entry_seq: revoke_entry.body.seq,
         registry_synced: true,
+        revoked_published_wakers: revoked_published_wakers.into_inner(),
     })
 }
 

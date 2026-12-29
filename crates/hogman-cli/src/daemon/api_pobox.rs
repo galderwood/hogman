@@ -35,6 +35,7 @@ use crate::registry_client::RegistryClient;
 use crate::state::{ClientStore, HotKeychain, ValidatedAuthorityCache, open_hot_keychain};
 
 use super::runtime::DaemonInner;
+use super::wake_dispatch::WakeDispatcher;
 
 pub(crate) type ApiBoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -112,6 +113,7 @@ pub(crate) struct DaemonApiPoboxSender {
     state_dir: PathBuf,
     store_lock: Arc<Mutex<()>>,
     authority_cache: Arc<ValidatedAuthorityCache>,
+    wake_dispatcher: Arc<WakeDispatcher>,
     allow_insecure_http: bool,
 }
 
@@ -120,12 +122,14 @@ impl DaemonApiPoboxSender {
         state_dir: PathBuf,
         store_lock: Arc<Mutex<()>>,
         authority_cache: Arc<ValidatedAuthorityCache>,
+        wake_dispatcher: Arc<WakeDispatcher>,
         allow_insecure_http: bool,
     ) -> Self {
         Self {
             state_dir,
             store_lock,
             authority_cache,
+            wake_dispatcher,
             allow_insecure_http,
         }
     }
@@ -194,7 +198,7 @@ impl ApiPoboxSender for DaemonApiPoboxSender {
             let dir =
                 load_or_hydrate_directory(&store, &keychain, &state, Some(&client), &sk_device)
                     .await?;
-            send_direct_message(
+            let outcome = send_direct_message(
                 &client,
                 &sk_device,
                 &state,
@@ -203,7 +207,12 @@ impl ApiPoboxSender for DaemonApiPoboxSender {
                 MailBody::TextMessage(text),
                 unix_now_secs(),
             )
-            .await
+            .await?;
+            if !outcome.accepted_devices.is_empty() {
+                self.wake_dispatcher
+                    .notify(group_id, &outcome.accepted_devices);
+            }
+            Ok(outcome)
         })
     }
 
@@ -226,7 +235,7 @@ impl ApiPoboxSender for DaemonApiPoboxSender {
                 local_state,
             )
             .await?;
-            send_agent_result(
+            let outcome = send_agent_result(
                 &client,
                 &sk_device,
                 &state,
@@ -236,7 +245,12 @@ impl ApiPoboxSender for DaemonApiPoboxSender {
                 &body,
                 unix_now_secs(),
             )
-            .await
+            .await?;
+            if !outcome.accepted_devices.is_empty() {
+                self.wake_dispatcher
+                    .notify(group_id, &outcome.accepted_devices);
+            }
+            Ok(outcome)
         })
     }
 

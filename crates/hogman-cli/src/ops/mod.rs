@@ -136,9 +136,11 @@ pub use sync::{
     sync_authority_state_from_registry_with_local, sync_owner_log_or_local, sync_pen_once,
 };
 pub use wake_http::{
-    WAKE_CONNECT_TIMEOUT, WAKE_RETRY_AFTER_DEFAULT_SECS, WAKE_RETRY_AFTER_MAX_SECS,
-    WAKE_RETRY_AFTER_MIN_SECS, WAKE_TOTAL_TIMEOUT, WAKE_USER_AGENT, WakeErrorClass,
-    WakeHttpOutcome, execute_wake_post,
+    InlineWakeNotice, LiveWakeHttpExecutor, WAKE_CONNECT_TIMEOUT, WAKE_RETRY_AFTER_DEFAULT_SECS,
+    WAKE_RETRY_AFTER_MAX_SECS, WAKE_RETRY_AFTER_MIN_SECS, WAKE_TOTAL_TIMEOUT, WAKE_USER_AGENT,
+    WakeErrorClass, WakeHttpBoxFuture, WakeHttpExecutor, WakeHttpOutcome,
+    dispatch_inline_wakes_best_effort, dispatch_inline_wakes_best_effort_with_executor,
+    execute_wake_post,
 };
 
 pub(crate) fn unix_now_secs() -> i64 {

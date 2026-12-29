@@ -155,6 +155,10 @@ fn is_forbidden_webhook_v6(v6: Ipv6Addr) -> bool {
     if v6.to_ipv4_mapped().is_some() {
         return true;
     }
+    // ::ffff:0:0:0/96 (IPv4-translated SIIT RFC 2765)
+    if segs[0..4] == [0; 4] && segs[4] == 0xffff && segs[5] == 0 {
+        return true;
+    }
     // ::/96 (deprecated IPv4-compatible IPv6)
     if segs[0..6] == [0; 6] {
         return true;
@@ -171,8 +175,16 @@ fn is_forbidden_webhook_v6(v6: Ipv6Addr) -> bool {
     if segs[0] == 0x0100 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 {
         return true;
     }
+    // 2001::/32 (Teredo tunneling RFC 4380)
+    if segs[0] == 0x2001 && segs[1] == 0x0000 {
+        return true;
+    }
     // 2001:db8::/32 (documentation RFC 3849)
     if segs[0] == 0x2001 && segs[1] == 0x0db8 {
+        return true;
+    }
+    // 2002::/16 (6to4 tunneling RFC 3056 — embeds arbitrary IPv4 incl. loopback/IMDS)
+    if segs[0] == 0x2002 {
         return true;
     }
     // fc00::/7 (unique local addresses RFC 4193, incl. cloud IMDS & mesh ULAs)
@@ -181,6 +193,10 @@ fn is_forbidden_webhook_v6(v6: Ipv6Addr) -> bool {
     }
     // fe80::/10 (link-local unicast)
     if (segs[0] & 0xffc0) == 0xfe80 {
+        return true;
+    }
+    // fec0::/10 (deprecated site-local unicast RFC 3879)
+    if (segs[0] & 0xffc0) == 0xfec0 {
         return true;
     }
     // ff00::/8 (multicast)
@@ -390,6 +406,14 @@ mod tests {
                 "::ffff:169.254.169.254 (IMDS IPv4-mapped)",
             ),
             (
+                Ipv6Addr::new(0, 0, 0, 0, 0xffff, 0, 0, 1),
+                "::ffff:0:0:1 (IPv4-translated SIIT ::ffff:0:0:0/96)",
+            ),
+            (
+                Ipv6Addr::new(0, 0, 0, 0, 0xffff, 0, 0x7f00, 0x0001),
+                "::ffff:0:0:7f00:1 (IPv4-translated SIIT loopback)",
+            ),
+            (
                 Ipv6Addr::new(0, 0, 0, 0, 0, 0, 0x0808, 0x0808),
                 "::/96 deprecated IPv4-compatible",
             ),
@@ -406,8 +430,28 @@ mod tests {
                 "100::/64 discard-only",
             ),
             (
+                Ipv6Addr::new(0x2001, 0x0000, 0x4136, 0xe378, 0x8000, 0x63bf, 0x3fff, 0xfdd2),
+                "2001::/32 Teredo tunneling",
+            ),
+            (
+                Ipv6Addr::new(0x2001, 0x0000, 0, 0, 0, 0, 0, 1),
+                "2001::/32 Teredo start",
+            ),
+            (
                 Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1),
                 "2001:db8::/32 documentation",
+            ),
+            (
+                Ipv6Addr::new(0x2002, 0x7f00, 0x0001, 0, 0, 0, 0, 1),
+                "2002::/16 6to4 loopback",
+            ),
+            (
+                Ipv6Addr::new(0x2002, 0xa9fe, 0xa9fe, 0, 0, 0, 0, 1),
+                "2002::/16 6to4 IMDS",
+            ),
+            (
+                Ipv6Addr::new(0x2002, 0, 0, 0, 0, 0, 0, 1),
+                "2002::/16 6to4 base",
             ),
             (Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 1), "fc00::/7 ULA"),
             (
@@ -427,6 +471,14 @@ mod tests {
                 "fe80::/10 end",
             ),
             (
+                Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 1),
+                "fec0::/10 deprecated site-local start",
+            ),
+            (
+                Ipv6Addr::new(0xfeff, 0xffff, 0, 0, 0, 0, 0, 1),
+                "fec0::/10 deprecated site-local end",
+            ),
+            (
                 Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1),
                 "ff00::/8 multicast",
             ),
@@ -438,11 +490,17 @@ mod tests {
                 matches!(err, TargetValidationError::Ssrf(_)),
                 "{label} must fail with Ssrf"
             );
+            assert!(
+                !err.to_string().contains(&ip.to_string()),
+                "error string must not leak IP literal for {label}"
+            );
         }
 
         let allowed_v6 = [
-            Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111),
+            Ipv6Addr::new(0x2001, 0x0001, 0, 0, 0, 0, 0, 1), // adjacent outside 2001::/32 Teredo
             Ipv6Addr::new(0x2001, 0x4860, 0x4860, 0, 0, 0, 0, 0x8888),
+            Ipv6Addr::new(0x2003, 0, 0, 0, 0, 0, 0, 1), // adjacent outside 2002::/16 6to4
+            Ipv6Addr::new(0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111),
             Ipv6Addr::new(0x0100, 0, 0, 1, 0, 0, 0, 1), // outside 100::/64
         ];
         for ip in allowed_v6 {

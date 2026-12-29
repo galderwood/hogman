@@ -269,6 +269,7 @@ pub(super) fn handle_registry_403_local(
                 pending_notices: Vec::new(),
                 committed_owner_ek: false,
                 self_revokes_since_gmk_rotation: 0,
+                revoked_published_wakers: Vec::new(),
                 directory: None,
             });
         }
@@ -324,6 +325,7 @@ pub(super) fn handle_registry_403_local(
                 pending_notices: Vec::new(),
                 committed_owner_ek: false,
                 self_revokes_since_gmk_rotation: 0,
+                revoked_published_wakers: Vec::new(),
                 directory: None,
             });
         }
@@ -364,6 +366,7 @@ pub(super) fn handle_registry_403_local(
                 pending_notices: Vec::new(),
                 committed_owner_ek: false,
                 self_revokes_since_gmk_rotation: 0,
+                revoked_published_wakers: Vec::new(),
                 directory: None,
             });
         }
@@ -435,6 +438,7 @@ pub(super) fn handle_registry_403_local(
                 pending_notices: Vec::new(),
                 committed_owner_ek: false,
                 self_revokes_since_gmk_rotation: 0,
+                revoked_published_wakers: Vec::new(),
                 directory: None,
             });
         }
@@ -467,6 +471,7 @@ pub(super) fn handle_registry_403_local(
         pending_notices: rec.pending_notices.clone(),
         committed_owner_ek: false,
         self_revokes_since_gmk_rotation: 0,
+        revoked_published_wakers: Vec::new(),
         directory: rec.directory.clone(),
     })
 }

@@ -469,21 +469,47 @@ impl Drop for WakeReservation {
 
 impl ZeroizeOnDrop for WakeReservation {}
 
-/// Fail-closed reason why [`reserve_wake_slot_atomic`] did not reserve an outbound wake slot.
+/// Dispatch mode controlling cooldown coalescing, trailing wakes, transient retries,
+/// and manual probe overrides in [`reserve_wake_slot_with_authority_atomic`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeSlotMode {
+    /// Standalone CLI inline best-effort wake: never mutates disk on cooldown, refuses
+    /// `PausedCircuitBreaker`, zero retries.
+    Standalone,
+    /// Daemon immediate wake after accepted PO Box upload: atomically sets
+    /// `pending_trailing_wake = true` on cooldown before returning `Cooldown`.
+    Daemon,
+    /// Daemon trailing coalesced wake after cooldown elapsed: requires
+    /// `pending_trailing_wake == true` (else returns `NoTrailingPending`).
+    DaemonTrailing,
+    /// Daemon single transient retry: strictly requires `Trusted` ONLY (refuses
+    /// `HalfOpenProbe` and `PausedCircuitBreaker`), bypasses cooldown once while
+    /// enforcing daily cap, increments `daily_count`, and advances
+    /// `next_allowed_at_unix = next_allowed_at_unix.max(now_unix + effective_min_interval)`.
+    DaemonRetry,
+    /// Explicit operator `hogman wake test` probe: permitted on `Trusted`, `HalfOpenProbe`,
+    /// or `PausedCircuitBreaker`; never mutates disk on cooldown.
+    ManualTest,
+}
+
+/// Fail-closed reason why [`reserve_wake_slot_atomic`] or
+/// [`reserve_wake_slot_with_authority_atomic`] did not reserve an outbound wake slot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WakeSlotRejection {
     PenNotActive,
+    BotNotActive,
     NotFound,
     NotTrusted(WakeBindingState),
     Expired,
     HalfOpenBusy,
     HalfOpenConsumed,
+    NoTrailingPending,
     DailyCapReached { daily_count: u32, max_per_day: u32 },
     Cooldown { retry_after_unix: i64 },
     MissingSecrets,
 }
 
-/// Outcome of [`reserve_wake_slot_atomic`].
+/// Outcome of [`reserve_wake_slot_atomic`] / [`reserve_wake_slot_with_authority_atomic`].
 #[derive(Debug)]
 pub enum WakeSlotReservation {
     Reserved(Box<WakeReservation>),
@@ -496,7 +522,28 @@ pub struct WakeResultRecorded {
     pub previous_state: WakeBindingState,
     pub new_state: WakeBindingState,
     pub circuit_breaker_tripped: bool,
+    /// Populated iff `circuit_breaker_tripped` is `true`:
+    /// `"consecutive_4xx" | "consecutive_transient" | "half_open_probe_failed"`.
+    pub trip_reason: Option<&'static str>,
     pub next_allowed_at_unix: i64,
+}
+
+/// Secret-free record of a previously authorized waker in `published_wakers` that is no longer
+/// active in verified Layer-0 [`AuthorityState`] and therefore requires credential rotation
+/// (Design v2.1 §4.2).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RevokedPublishedWaker {
+    pub waker_device_pubkey_hex: String,
+    pub url_host: String,
+    pub config_seq: u64,
+}
+
+/// Result of reconciling `<state_dir>/pens/<gid>/wakes.json` against verified Layer-0
+/// [`AuthorityState`] under `.state.lock`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WakeAuthorityReconcileReport {
+    pub purged_bot_bindings: usize,
+    pub revoked_published_wakers: Vec<RevokedPublishedWaker>,
 }
 
 fn is_lower_hex_64(s: &str) -> bool {
@@ -1112,6 +1159,10 @@ pub fn remove_wake_binding_atomic(
 /// Atomically verifies pen `Active` status, binding trust/expiry/half-open/cooldown/daily-cap
 /// invariants under `.state.lock`, reserves one outbound wake slot, writes `wakes.json`, and
 /// releases `.state.lock` strictly BEFORE any outbound network I/O.
+///
+/// Production dispatchers MUST call [`reserve_wake_slot_with_authority_atomic`] so Layer-0
+/// `AuthorityState` membership and revocation status are verified fail-closed before reading
+/// any secrets.
 pub fn reserve_wake_slot_atomic(
     root_dir: &Path,
     group_id: &GroupId,
@@ -1119,6 +1170,62 @@ pub fn reserve_wake_slot_atomic(
     now_unix: i64,
     is_manual_test: bool,
 ) -> Result<WakeSlotReservation> {
+    let mode = if is_manual_test {
+        WakeSlotMode::ManualTest
+    } else {
+        WakeSlotMode::Standalone
+    };
+    reserve_wake_slot_inner(root_dir, group_id, None, bot_device_pubkey, now_unix, mode)
+}
+
+/// Atomically verifies Layer-0 [`AuthorityState`] (pen active & not frozen/pending-delete,
+/// `bot_device_pubkey` active & not revoked) BEFORE acquiring `.state.lock` or reading secrets,
+/// then validates persisted pen `Active` status, binding state, expiry, URL/pinned-host match,
+/// half-open/trailing/retry/daily-cap/cooldown invariants under `.state.lock`, reserves one
+/// outbound wake slot, persists `wakes.json`, and releases `.state.lock` before any network I/O.
+pub fn reserve_wake_slot_with_authority_atomic(
+    root_dir: &Path,
+    group_id: &GroupId,
+    authority: &AuthorityState,
+    bot_device_pubkey: &Ed25519PublicKey,
+    now_unix: i64,
+    mode: WakeSlotMode,
+) -> Result<WakeSlotReservation> {
+    reserve_wake_slot_inner(
+        root_dir,
+        group_id,
+        Some(authority),
+        bot_device_pubkey,
+        now_unix,
+        mode,
+    )
+}
+
+fn reserve_wake_slot_inner(
+    root_dir: &Path,
+    group_id: &GroupId,
+    authority: Option<&AuthorityState>,
+    bot_device_pubkey: &Ed25519PublicKey,
+    now_unix: i64,
+    mode: WakeSlotMode,
+) -> Result<WakeSlotReservation> {
+    // Fail closed BEFORE locking or reading any secrets if Layer-0 AuthorityState says the pen
+    // or target bot device is not active.
+    if let Some(auth) = authority {
+        if auth.group_id() != *group_id || auth.is_frozen() || auth.is_pending_delete() {
+            return Ok(WakeSlotReservation::Rejected(
+                WakeSlotRejection::PenNotActive,
+            ));
+        }
+        if !auth.active_devices().contains_key(bot_device_pubkey)
+            || auth.revoked_pubkeys().contains(bot_device_pubkey)
+        {
+            return Ok(WakeSlotReservation::Rejected(
+                WakeSlotRejection::BotNotActive,
+            ));
+        }
+    }
+
     let _lock = acquire_state_lock_exclusive(root_dir)?;
 
     let pens = read_persisted_pens(root_dir)?;
@@ -1140,12 +1247,21 @@ pub fn reserve_wake_slot_atomic(
         return Ok(WakeSlotReservation::Rejected(WakeSlotRejection::NotFound));
     };
 
-    let state_allowed = match rec.state {
-        WakeBindingState::Trusted | WakeBindingState::HalfOpenProbe => true,
-        WakeBindingState::PausedCircuitBreaker => is_manual_test,
-        WakeBindingState::PendingConsent
-        | WakeBindingState::ReconsentRequired
-        | WakeBindingState::Cleared => false,
+    let is_manual_test = mode == WakeSlotMode::ManualTest;
+    let state_allowed = match mode {
+        WakeSlotMode::DaemonRetry => rec.state == WakeBindingState::Trusted,
+        WakeSlotMode::ManualTest => matches!(
+            rec.state,
+            WakeBindingState::Trusted
+                | WakeBindingState::HalfOpenProbe
+                | WakeBindingState::PausedCircuitBreaker
+        ),
+        WakeSlotMode::Standalone | WakeSlotMode::Daemon | WakeSlotMode::DaemonTrailing => {
+            matches!(
+                rec.state,
+                WakeBindingState::Trusted | WakeBindingState::HalfOpenProbe
+            )
+        }
     };
     if !state_allowed {
         return Ok(WakeSlotReservation::Rejected(
@@ -1177,28 +1293,8 @@ pub fn reserve_wake_slot_atomic(
         }
     }
 
-    let utc_day = now_unix.div_euclid(86_400);
-    if rec.daily_utc_day != utc_day {
-        rec.daily_utc_day = utc_day;
-        rec.daily_count = 0;
-    }
-    let effective_max_per_day = rec.effective_max_per_day();
-    if rec.daily_count >= effective_max_per_day {
-        return Ok(WakeSlotReservation::Rejected(
-            WakeSlotRejection::DailyCapReached {
-                daily_count: rec.daily_count,
-                max_per_day: effective_max_per_day,
-            },
-        ));
-    }
-
-    if now_unix < rec.next_allowed_at_unix {
-        return Ok(WakeSlotReservation::Rejected(WakeSlotRejection::Cooldown {
-            retry_after_unix: rec.next_allowed_at_unix,
-        }));
-    }
-
-    // Defense-in-depth against on-disk tampering: confirm URL still validates and matches pinned host.
+    // Defense-in-depth against on-disk tampering: confirm URL still validates and matches
+    // `pinned_url_host` strictly BEFORE checking cooldown or setting `pending_trailing_wake`.
     let parsed = validate_webhook_url(&secrets.target_url)
         .map_err(|err| CliError::CorruptState(err.to_string()))?;
     if rec.pinned_url_host.as_deref() != Some(parsed.url_host.as_str()) {
@@ -1207,8 +1303,52 @@ pub fn reserve_wake_slot_atomic(
         ));
     }
 
+    if mode == WakeSlotMode::DaemonTrailing && !rec.pending_trailing_wake {
+        return Ok(WakeSlotReservation::Rejected(
+            WakeSlotRejection::NoTrailingPending,
+        ));
+    }
+
+    let utc_day = now_unix.div_euclid(86_400);
+    let (current_daily_count, day_rolled_over) = if rec.daily_utc_day != utc_day {
+        (0, true)
+    } else {
+        (rec.daily_count, false)
+    };
+    let effective_max_per_day = rec.effective_max_per_day();
+    if current_daily_count >= effective_max_per_day {
+        return Ok(WakeSlotReservation::Rejected(
+            WakeSlotRejection::DailyCapReached {
+                daily_count: current_daily_count,
+                max_per_day: effective_max_per_day,
+            },
+        ));
+    }
+
+    if mode != WakeSlotMode::DaemonRetry && now_unix < rec.next_allowed_at_unix {
+        let retry_after_unix = rec.next_allowed_at_unix;
+        if mode == WakeSlotMode::Daemon && !rec.pending_trailing_wake {
+            rec.pending_trailing_wake = true;
+            rec.updated_at_unix = now_unix;
+            write_pen_wakes_locked(root_dir, group_id, &file)?;
+        }
+        return Ok(WakeSlotReservation::Rejected(WakeSlotRejection::Cooldown {
+            retry_after_unix,
+        }));
+    }
+
+    if day_rolled_over {
+        rec.daily_utc_day = utc_day;
+        rec.daily_count = 0;
+    }
+
     let effective_min_interval = rec.effective_min_interval_secs();
-    rec.next_allowed_at_unix = now_unix.saturating_add(i64::from(effective_min_interval));
+    let candidate_next = now_unix.saturating_add(i64::from(effective_min_interval));
+    if mode == WakeSlotMode::DaemonRetry {
+        rec.next_allowed_at_unix = rec.next_allowed_at_unix.max(candidate_next);
+    } else {
+        rec.next_allowed_at_unix = candidate_next;
+    }
     rec.daily_count = rec.daily_count.saturating_add(1);
     rec.pending_trailing_wake = false;
     if is_half_open_probe {
@@ -1264,6 +1404,7 @@ pub fn record_wake_result_atomic(
             previous_state: state,
             new_state: state,
             circuit_breaker_tripped: false,
+            trip_reason: None,
             next_allowed_at_unix: next_allowed,
         }));
     }
@@ -1271,6 +1412,7 @@ pub fn record_wake_result_atomic(
     let previous_state = rec.state;
     rec.last_wake_at_unix = Some(now_unix);
     rec.updated_at_unix = now_unix;
+    let mut candidate_trip_reason: Option<&'static str> = None;
 
     match *outcome {
         WakeHttpOutcome::HttpStatus { status, .. } if (200..=299).contains(&status) => {
@@ -1301,6 +1443,7 @@ pub fn record_wake_result_atomic(
                 rec.half_open_in_flight = false;
                 rec.half_open_consumed = true;
                 rec.pending_trailing_wake = false;
+                candidate_trip_reason = Some("half_open_probe_failed");
             }
         }
         WakeHttpOutcome::HttpStatus { status, .. } if (400..=499).contains(&status) => {
@@ -1312,9 +1455,11 @@ pub fn record_wake_result_atomic(
                 rec.half_open_in_flight = false;
                 rec.half_open_consumed = true;
                 rec.pending_trailing_wake = false;
+                candidate_trip_reason = Some("half_open_probe_failed");
             } else if rec.consecutive_4xx >= WAKE_CIRCUIT_BREAKER_4XX_THRESHOLD {
                 rec.state = WakeBindingState::PausedCircuitBreaker;
                 rec.pending_trailing_wake = false;
+                candidate_trip_reason = Some("consecutive_4xx");
             }
         }
         WakeHttpOutcome::HttpStatus { status, .. } => {
@@ -1326,9 +1471,11 @@ pub fn record_wake_result_atomic(
                 rec.half_open_in_flight = false;
                 rec.half_open_consumed = true;
                 rec.pending_trailing_wake = false;
+                candidate_trip_reason = Some("half_open_probe_failed");
             } else if rec.consecutive_transient >= WAKE_CIRCUIT_BREAKER_TRANSIENT_THRESHOLD {
                 rec.state = WakeBindingState::PausedCircuitBreaker;
                 rec.pending_trailing_wake = false;
+                candidate_trip_reason = Some("consecutive_transient");
             }
         }
         WakeHttpOutcome::Error { class, .. } => {
@@ -1340,9 +1487,11 @@ pub fn record_wake_result_atomic(
                 rec.half_open_in_flight = false;
                 rec.half_open_consumed = true;
                 rec.pending_trailing_wake = false;
+                candidate_trip_reason = Some("half_open_probe_failed");
             } else if rec.consecutive_transient >= WAKE_CIRCUIT_BREAKER_TRANSIENT_THRESHOLD {
                 rec.state = WakeBindingState::PausedCircuitBreaker;
                 rec.pending_trailing_wake = false;
+                candidate_trip_reason = Some("consecutive_transient");
             }
         }
     }
@@ -1351,6 +1500,11 @@ pub fn record_wake_result_atomic(
     let next_allowed_at_unix = rec.next_allowed_at_unix;
     let circuit_breaker_tripped = previous_state != WakeBindingState::PausedCircuitBreaker
         && new_state == WakeBindingState::PausedCircuitBreaker;
+    let trip_reason = if circuit_breaker_tripped {
+        candidate_trip_reason
+    } else {
+        None
+    };
 
     write_pen_wakes_locked(root_dir, group_id, &file)?;
 
@@ -1358,23 +1512,56 @@ pub fn record_wake_result_atomic(
         previous_state,
         new_state,
         circuit_breaker_tripped,
+        trip_reason,
         next_allowed_at_unix,
     }))
 }
 
-/// Wipes secrets and transitions to `Cleared` (preserving `last_seen_config_seq`) for every
-/// stored binding whose `bot_device_pubkey` is not in `state.active_devices()` or appears in
-/// `state.revoked_pubkeys()`.
+fn collect_revoked_published_wakers(
+    file: &PenWakesFile,
+    state: &AuthorityState,
+) -> Vec<RevokedPublishedWaker> {
+    let mut dedup: BTreeMap<(String, String), u64> = BTreeMap::new();
+    for pw in &file.published_wakers {
+        let active = Ed25519PublicKey::from_hex(&pw.waker_device_pubkey_hex).is_ok_and(|pk| {
+            state.active_devices().contains_key(&pk) && !state.revoked_pubkeys().contains(&pk)
+        });
+        if !active {
+            let key = (pw.waker_device_pubkey_hex.clone(), pw.url_host.clone());
+            dedup
+                .entry(key)
+                .and_modify(|seq| *seq = (*seq).max(pw.config_seq))
+                .or_insert(pw.config_seq);
+        }
+    }
+    dedup
+        .into_iter()
+        .map(
+            |((waker_device_pubkey_hex, url_host), config_seq)| RevokedPublishedWaker {
+                waker_device_pubkey_hex,
+                url_host,
+                config_seq,
+            },
+        )
+        .collect()
+}
+
+/// Reconciles `<root_dir>/pens/<gid>/wakes.json` against verified Layer-0 [`AuthorityState`]
+/// in a single locked read:
+/// 1. Wipes secrets and transitions to `Cleared` (preserving `last_seen_config_seq`) for every
+///    stored bot binding whose `bot_device_pubkey` is inactive or revoked.
+/// 2. Collects deduplicated revoked `published_wakers` entries requiring credential rotation
+///    (Design v2.1 §4.2).
 ///
 /// Caller MUST already hold an exclusive advisory lock on `<root_dir>/.state.lock`.
-pub(crate) fn purge_revoked_bot_wakes_locked(
+pub(crate) fn reconcile_wakes_with_authority_locked(
     root_dir: &Path,
     group_id: &GroupId,
     state: &AuthorityState,
-) -> Result<usize> {
+) -> Result<WakeAuthorityReconcileReport> {
     let path = pen_wakes_file_path(root_dir, group_id);
     let Some(bytes) = read_private_file_bounded_readonly(&path, MAX_WAKES_FILE_BYTES)? else {
-        return Ok(0);
+        return Ok(WakeAuthorityReconcileReport::default());
     };
     let mut file: PenWakesFile = serde_json::from_slice(&bytes).map_err(|_| {
         CliError::CorruptState("corrupt pen wakes store (invalid JSON or schema)".to_owned())
@@ -1382,20 +1569,112 @@ pub(crate) fn purge_revoked_bot_wakes_locked(
     validate_pen_wakes_file(&file)?;
 
     let now_unix = crate::ops::unix_now_secs();
-    let mut purged = 0usize;
+    let mut purged_bot_bindings = 0usize;
     for (bot_hex, rec) in &mut file.bindings {
         let active = Ed25519PublicKey::from_hex(bot_hex).is_ok_and(|pk| {
             state.active_devices().contains_key(&pk) && !state.revoked_pubkeys().contains(&pk)
         });
         if !active && (rec.state != WakeBindingState::Cleared || rec.secrets.is_some()) {
             rec.clear_secrets_and_mark_cleared(now_unix);
-            purged += 1;
+            purged_bot_bindings += 1;
         }
     }
-    if purged > 0 {
+    if purged_bot_bindings > 0 {
         write_pen_wakes_locked(root_dir, group_id, &file)?;
     }
-    Ok(purged)
+
+    let revoked_published_wakers = collect_revoked_published_wakers(&file, state);
+    Ok(WakeAuthorityReconcileReport {
+        purged_bot_bindings,
+        revoked_published_wakers,
+    })
+}
+
+/// Acquires exclusive `.state.lock` and runs [`reconcile_wakes_with_authority_locked`].
+pub fn reconcile_wakes_with_authority_atomic(
+    root_dir: &Path,
+    group_id: &GroupId,
+    state: &AuthorityState,
+) -> Result<WakeAuthorityReconcileReport> {
+    let _lock = acquire_state_lock_exclusive(root_dir)?;
+    reconcile_wakes_with_authority_locked(root_dir, group_id, state)
+}
+
+/// Read-only check returning deduplicated revoked `published_wakers` entries for `group_id`
+/// against verified Layer-0 [`AuthorityState`] (zero writes; acquires shared `.state.lock`).
+pub fn detect_revoked_published_wakers_readonly(
+    root_dir: &Path,
+    group_id: &GroupId,
+    state: &AuthorityState,
+) -> Result<Vec<RevokedPublishedWaker>> {
+    let file = load_pen_wakes_readonly(root_dir, group_id)?;
+    Ok(collect_revoked_published_wakers(&file, state))
+}
+
+/// Records or updates a secret-free [`PublishedWakerRecord`] on a publishing bot device under
+/// exclusive `.state.lock` (Design v2.1 §4.2; reusable by tests and PR 4 `hogman wake publish`).
+pub fn record_published_waker_atomic(
+    root_dir: &Path,
+    group_id: &GroupId,
+    waker_device_pubkey: &Ed25519PublicKey,
+    config_seq: u64,
+    url_host: &str,
+    published_at_unix: i64,
+) -> Result<PublishedWakerRecord> {
+    if config_seq == 0 {
+        return Err(CliError::Config(
+            "published waker config_seq must be >= 1".to_owned(),
+        ));
+    }
+    let probe = Zeroizing::new(format!("https://{}/", url_host.trim()));
+    let parsed = validate_webhook_url(&probe).map_err(|err| CliError::Config(err.to_string()))?;
+    let normalized_host = parsed.url_host.clone();
+    let waker_hex = waker_device_pubkey.to_hex();
+
+    let _lock = acquire_state_lock_exclusive(root_dir)?;
+    let mut file = read_pen_wakes_locked(root_dir, group_id)?;
+
+    if let Some(existing) = file
+        .published_wakers
+        .iter_mut()
+        .find(|pw| pw.waker_device_pubkey_hex == waker_hex && pw.url_host == normalized_host)
+    {
+        existing.config_seq = existing.config_seq.max(config_seq);
+        existing.published_at_unix = published_at_unix;
+        let out = existing.clone();
+        write_pen_wakes_locked(root_dir, group_id, &file)?;
+        return Ok(out);
+    }
+
+    if file.published_wakers.len() >= MAX_PUBLISHED_WAKERS_PER_PEN {
+        return Err(CliError::Config(format!(
+            "pen published_wakers limit ({MAX_PUBLISHED_WAKERS_PER_PEN}) reached"
+        )));
+    }
+
+    let entry = PublishedWakerRecord {
+        waker_device_pubkey_hex: waker_hex,
+        config_seq,
+        url_host: normalized_host,
+        published_at_unix,
+    };
+    file.published_wakers.push(entry.clone());
+    write_pen_wakes_locked(root_dir, group_id, &file)?;
+    Ok(entry)
+}
+
+/// Wipes secrets and transitions to `Cleared` (preserving `last_seen_config_seq`) for every
+/// stored binding whose `bot_device_pubkey` is not in `state.active_devices()` or appears in
+/// `state.revoked_pubkeys()`.
+///
+/// Caller MUST already hold an exclusive advisory lock on `<root_dir>/.state.lock`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn purge_revoked_bot_wakes_locked(
+    root_dir: &Path,
+    group_id: &GroupId,
+    state: &AuthorityState,
+) -> Result<usize> {
+    Ok(reconcile_wakes_with_authority_locked(root_dir, group_id, state)?.purged_bot_bindings)
 }
 
 #[cfg(test)]
@@ -1574,6 +1853,7 @@ mod tests {
         assert!(matches!(res, WakeIngestResult::Applied(_)));
 
         let path = pen_wakes_file_path(&root, &gid);
+        assert!(path.exists(), "wakes.json must exist after ingest");
         #[cfg(unix)]
         {
             use std::os::unix::fs::{PermissionsExt, symlink};
@@ -2529,6 +2809,737 @@ mod tests {
         let raw = fs::read_to_string(pen_wakes_file_path(&root, &gid)).unwrap();
         assert!(!raw.contains("secret-revoked-path"));
         assert!(!raw.contains("wake-test-canary-token-99"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn build_authority_fixture(
+        now: i64,
+    ) -> (
+        GroupId,
+        Ed25519SecretKey,
+        hogman_dag::GeneratedRecoveryBundle,
+        Ed25519SecretKey,
+        Ed25519SecretKey,
+        Ed25519SecretKey,
+        AuthorityState,
+    ) {
+        use hogman_dag::{
+            AddDeviceOp, DirectorySnapshot, GeneratedRecoveryBundle, GenesisOp, LogOp,
+            MemberProfile, PROTOCOL_VERSION, SigAlg, UnsignedLogEntry, WrapAlg, compute_key_commit,
+            encrypt_directory, sign_device_pop, sign_genesis_freshness_attestation, wrap_gmk,
+        };
+
+        let owner_sk = Ed25519SecretKey::generate().unwrap();
+        let (gid, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+            &owner_sk.public_key(),
+            WrapAlg::X25519MlKem768,
+        )
+        .unwrap();
+        let waker_sk = Ed25519SecretKey::generate().unwrap();
+        let bot_sk = Ed25519SecretKey::generate().unwrap();
+        let other_sk = Ed25519SecretKey::generate().unwrap();
+        let waker_ek = HybridKemKeyPair::generate().unwrap().public_key().unwrap();
+        let bot_ek = HybridKemKeyPair::generate().unwrap().public_key().unwrap();
+        let other_ek = HybridKemKeyPair::generate().unwrap().public_key().unwrap();
+        let gmk = hogman_dag::Gmk::from_bytes([0x44; 32]);
+        let mut dir = DirectorySnapshot {
+            pen_name: "Wake Modes Pen".to_owned(),
+            pen_slug: "wake-modes-pen".to_owned(),
+            ..Default::default()
+        };
+        dir.members.insert(
+            waker_sk.public_key(),
+            MemberProfile {
+                handle: "waker".to_owned(),
+                device_name: "waker-box".to_owned(),
+            },
+        );
+        let genesis = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: gid,
+            seq: 1,
+            prev_hash: EntryHash::ZERO,
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: owner_sk.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::Genesis(Box::new(GenesisOp {
+                pk_owner: owner_sk.public_key(),
+                owner_key_alg: SigAlg::Ed25519,
+                pk_recovery: rec_bundle.pk_recovery,
+                recovery_key_alg: SigAlg::Ed25519,
+                ek_recovery: rec_bundle.ek_recovery.clone(),
+                enc_dk_recovery: rec_bundle.enc_dk_recovery.clone(),
+                initial_device_pubkey: waker_sk.public_key(),
+                initial_device_key_alg: SigAlg::Ed25519,
+                initial_device_ek: waker_ek.clone(),
+                initial_device_pop: sign_device_pop(&waker_sk, &gid, &waker_ek).unwrap(),
+                initial_device_is_host: false,
+                initial_device_wrap: wrap_gmk(
+                    &gmk,
+                    &waker_ek,
+                    &gid,
+                    1,
+                    1,
+                    &waker_sk.public_key(),
+                )
+                .unwrap(),
+                recovery_wrap: wrap_gmk(
+                    &gmk,
+                    &rec_bundle.ek_recovery,
+                    &gid,
+                    1,
+                    1,
+                    &rec_bundle.pk_recovery,
+                )
+                .unwrap(),
+                key_commit: compute_key_commit(&gid, 1, 1, &gmk),
+                directory: encrypt_directory(&gmk, &gid, 1, 1, 1, &owner_sk.public_key(), &dir)
+                    .unwrap(),
+                min_sig_alg: SigAlg::Ed25519,
+                min_wrap_alg: WrapAlg::X25519MlKem768,
+                freshness_attestation: sign_genesis_freshness_attestation(
+                    &rec_bundle.sk_recovery,
+                    gid,
+                    now - 60,
+                )
+                .unwrap(),
+                owner_ek_hash: None,
+            })),
+        }
+        .sign(&owner_sk)
+        .unwrap();
+        let mut state = AuthorityState::from_genesis(genesis).unwrap();
+        for (sk, ek) in [(&bot_sk, &bot_ek), (&other_sk, &other_ek)] {
+            let add = UnsignedLogEntry {
+                protocol_version: PROTOCOL_VERSION,
+                group_id: gid,
+                seq: state.head_seq() + 1,
+                prev_hash: state.head_hash(),
+                owner_epoch: 1,
+                recovery_epoch: 1,
+                author: owner_sk.public_key(),
+                co_signer: None,
+                sig_alg: SigAlg::Ed25519,
+                wrap_alg: Some(WrapAlg::X25519MlKem768),
+                op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                    device_pubkey: sk.public_key(),
+                    device_key_alg: SigAlg::Ed25519,
+                    device_ek: ek.clone(),
+                    device_pop: sign_device_pop(sk, &gid, ek).unwrap(),
+                    is_host: false,
+                    device_wrap: wrap_gmk(&gmk, ek, &gid, 1, 1, &sk.public_key()).unwrap(),
+                })),
+            }
+            .sign(&owner_sk)
+            .unwrap();
+            state.apply_entry(add, None).unwrap();
+        }
+        (gid, owner_sk, rec_bundle, waker_sk, bot_sk, other_sk, state)
+    }
+
+    #[test]
+    fn reserve_with_authority_enforces_modes_coalescing_retry_and_tamper_guards() {
+        let root = temp_state_dir("modes");
+        let now = 1_760_000_000i64;
+        let (gid, _owner_sk, _rec, waker_sk, bot_sk, _other_sk, state) =
+            build_authority_fixture(now);
+        let _store = seed_pen(&root, gid, PenLifecycleStatus::Active);
+
+        let cfg = make_signed_upsert(
+            gid,
+            &bot_sk,
+            waker_sk.public_key(),
+            1,
+            "https://hooks.modes.example/v1/trigger",
+            Some("Bearer wake-test-canary-token-01"),
+            60,
+            3,
+            Some(now + 86_400),
+        );
+        ingest_signed_wake_config_atomic(
+            &root,
+            &gid,
+            *bot_sk.public_key().as_bytes(),
+            [1u8; POBOX_ID_LEN],
+            now,
+            now,
+            &cfg,
+        )
+        .unwrap();
+        trust_wake_binding_atomic(
+            &root,
+            &gid,
+            &bot_sk.public_key(),
+            "hooks.modes.example",
+            Some(60),
+            Some(3),
+            now,
+        )
+        .unwrap();
+
+        // 1. Mismatched group_id fails closed BEFORE touching wakes.json.
+        let wrong_gid = GroupId([0xee; 32]);
+        assert!(matches!(
+            reserve_wake_slot_with_authority_atomic(
+                &root,
+                &wrong_gid,
+                &state,
+                &bot_sk.public_key(),
+                now,
+                WakeSlotMode::Daemon,
+            )
+            .unwrap(),
+            WakeSlotReservation::Rejected(WakeSlotRejection::PenNotActive)
+        ));
+
+        // 2. Unknown/inactive bot rejected with BotNotActive.
+        let unknown_bot = Ed25519SecretKey::generate().unwrap().public_key();
+        assert!(matches!(
+            reserve_wake_slot_with_authority_atomic(
+                &root,
+                &gid,
+                &state,
+                &unknown_bot,
+                now,
+                WakeSlotMode::Daemon,
+            )
+            .unwrap(),
+            WakeSlotReservation::Rejected(WakeSlotRejection::BotNotActive)
+        ));
+
+        // 3. DaemonTrailing refuses when pending_trailing_wake == false.
+        assert!(matches!(
+            reserve_wake_slot_with_authority_atomic(
+                &root,
+                &gid,
+                &state,
+                &bot_sk.public_key(),
+                now,
+                WakeSlotMode::DaemonTrailing,
+            )
+            .unwrap(),
+            WakeSlotReservation::Rejected(WakeSlotRejection::NoTrailingPending)
+        ));
+
+        // 4. First Daemon reserve succeeds (daily_count=1, next_allowed = now + 60).
+        assert!(matches!(
+            reserve_wake_slot_with_authority_atomic(
+                &root,
+                &gid,
+                &state,
+                &bot_sk.public_key(),
+                now,
+                WakeSlotMode::Daemon,
+            )
+            .unwrap(),
+            WakeSlotReservation::Reserved(_)
+        ));
+
+        // 5. Standalone and ManualTest on cooldown NEVER set pending_trailing_wake.
+        assert!(matches!(
+            reserve_wake_slot_with_authority_atomic(
+                &root,
+                &gid,
+                &state,
+                &bot_sk.public_key(),
+                now + 5,
+                WakeSlotMode::Standalone,
+            )
+            .unwrap(),
+            WakeSlotReservation::Rejected(WakeSlotRejection::Cooldown { retry_after_unix })
+                if retry_after_unix == now + 60
+        ));
+        assert!(matches!(
+            reserve_wake_slot_with_authority_atomic(
+                &root,
+                &gid,
+                &state,
+                &bot_sk.public_key(),
+                now + 5,
+                WakeSlotMode::ManualTest,
+            )
+            .unwrap(),
+            WakeSlotReservation::Rejected(WakeSlotRejection::Cooldown { .. })
+        ));
+        let loaded = load_pen_wakes_readonly(&root, &gid).unwrap();
+        assert!(!loaded.bindings[&bot_sk.public_key().to_hex()].pending_trailing_wake);
+
+        // 6. Daemon on cooldown atomically sets pending_trailing_wake = true.
+        assert!(matches!(
+            reserve_wake_slot_with_authority_atomic(
+                &root,
+                &gid,
+                &state,
+                &bot_sk.public_key(),
+                now + 10,
+                WakeSlotMode::Daemon,
+            )
+            .unwrap(),
+            WakeSlotReservation::Rejected(WakeSlotRejection::Cooldown { retry_after_unix })
+                if retry_after_unix == now + 60
+        ));
+        let loaded = load_pen_wakes_readonly(&root, &gid).unwrap();
+        assert!(loaded.bindings[&bot_sk.public_key().to_hex()].pending_trailing_wake);
+
+        // 7. DaemonRetry bypasses cooldown once on Trusted, increments daily_count (=2),
+        //    and advances next_allowed_at_unix = max(existing, now + min_interval).
+        assert!(matches!(
+            reserve_wake_slot_with_authority_atomic(
+                &root,
+                &gid,
+                &state,
+                &bot_sk.public_key(),
+                now + 30,
+                WakeSlotMode::DaemonRetry,
+            )
+            .unwrap(),
+            WakeSlotReservation::Reserved(_)
+        ));
+        let loaded = load_pen_wakes_readonly(&root, &gid).unwrap();
+        let rec = &loaded.bindings[&bot_sk.public_key().to_hex()];
+        assert_eq!(rec.daily_count, 2);
+        assert_eq!(rec.next_allowed_at_unix, now + 90);
+        assert!(!rec.pending_trailing_wake);
+
+        // 8. Re-arm trailing wake during cooldown, then verify DaemonTrailing consumes it once
+        //    cooldown elapses (daily_count=3, hitting daily cap).
+        assert!(matches!(
+            reserve_wake_slot_with_authority_atomic(
+                &root,
+                &gid,
+                &state,
+                &bot_sk.public_key(),
+                now + 40,
+                WakeSlotMode::Daemon,
+            )
+            .unwrap(),
+            WakeSlotReservation::Rejected(WakeSlotRejection::Cooldown { retry_after_unix })
+                if retry_after_unix == now + 90
+        ));
+        assert!(matches!(
+            reserve_wake_slot_with_authority_atomic(
+                &root,
+                &gid,
+                &state,
+                &bot_sk.public_key(),
+                now + 90,
+                WakeSlotMode::DaemonTrailing,
+            )
+            .unwrap(),
+            WakeSlotReservation::Reserved(_)
+        ));
+        // Daily cap (3/3) now blocks even DaemonRetry!
+        assert!(matches!(
+            reserve_wake_slot_with_authority_atomic(
+                &root,
+                &gid,
+                &state,
+                &bot_sk.public_key(),
+                now + 91,
+                WakeSlotMode::DaemonRetry,
+            )
+            .unwrap(),
+            WakeSlotReservation::Rejected(WakeSlotRejection::DailyCapReached {
+                daily_count: 3,
+                max_per_day: 3,
+            })
+        ));
+
+        // 9. Pinned host mismatch is checked BEFORE cooldown / setting pending_trailing_wake.
+        let mut tampered = load_pen_wakes_readonly(&root, &gid).unwrap();
+        let entry = tampered
+            .bindings
+            .get_mut(&bot_sk.public_key().to_hex())
+            .unwrap();
+        entry.daily_count = 0;
+        entry.pending_trailing_wake = false;
+        entry.next_allowed_at_unix = now + 500;
+        entry.secrets.as_mut().unwrap().target_url =
+            "https://hooks.evil-tampered.example/v1/trigger".to_owned();
+        {
+            let _lock = acquire_state_lock_exclusive(&root).unwrap();
+            write_pen_wakes_locked(&root, &gid, &tampered).unwrap();
+        }
+        assert!(matches!(
+            reserve_wake_slot_with_authority_atomic(
+                &root,
+                &gid,
+                &state,
+                &bot_sk.public_key(),
+                now + 100,
+                WakeSlotMode::Daemon,
+            )
+            .unwrap(),
+            WakeSlotReservation::Rejected(WakeSlotRejection::NotTrusted(
+                WakeBindingState::ReconsentRequired
+            ))
+        ));
+        let after_tamper = load_pen_wakes_readonly(&root, &gid).unwrap();
+        assert!(
+            !after_tamper.bindings[&bot_sk.public_key().to_hex()].pending_trailing_wake,
+            "tampered host must fail closed BEFORE mutating pending_trailing_wake"
+        );
+
+        // 10. DaemonRetry refuses HalfOpenProbe and PausedCircuitBreaker strictly.
+        let mut state_check = after_tamper;
+        state_check
+            .bindings
+            .get_mut(&bot_sk.public_key().to_hex())
+            .unwrap()
+            .secrets
+            .as_mut()
+            .unwrap()
+            .target_url = "https://hooks.modes.example/v1/trigger".to_owned();
+        for non_trusted in [
+            WakeBindingState::HalfOpenProbe,
+            WakeBindingState::PausedCircuitBreaker,
+        ] {
+            state_check
+                .bindings
+                .get_mut(&bot_sk.public_key().to_hex())
+                .unwrap()
+                .state = non_trusted;
+            {
+                let _lock = acquire_state_lock_exclusive(&root).unwrap();
+                write_pen_wakes_locked(&root, &gid, &state_check).unwrap();
+            }
+            assert!(matches!(
+                reserve_wake_slot_with_authority_atomic(
+                    &root,
+                    &gid,
+                    &state,
+                    &bot_sk.public_key(),
+                    now + 600,
+                    WakeSlotMode::DaemonRetry,
+                )
+                .unwrap(),
+                WakeSlotReservation::Rejected(WakeSlotRejection::NotTrusted(st)) if st == non_trusted
+            ));
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn record_wake_result_populates_trip_reason_strictly_on_trip() {
+        let root = temp_state_dir("trip-reason");
+        let now = 1_760_000_000i64;
+        let (gid, _owner_sk, _rec, waker_sk, bot_sk, _other_sk, _state) =
+            build_authority_fixture(now);
+        let _store = seed_pen(&root, gid, PenLifecycleStatus::Active);
+
+        let cfg = make_signed_upsert(
+            gid,
+            &bot_sk,
+            waker_sk.public_key(),
+            1,
+            "https://hooks.trip.example/v1/trigger",
+            None,
+            60,
+            100,
+            None,
+        );
+        ingest_signed_wake_config_atomic(
+            &root,
+            &gid,
+            *bot_sk.public_key().as_bytes(),
+            [1u8; POBOX_ID_LEN],
+            now,
+            now,
+            &cfg,
+        )
+        .unwrap();
+        trust_wake_binding_atomic(
+            &root,
+            &gid,
+            &bot_sk.public_key(),
+            "hooks.trip.example",
+            None,
+            None,
+            now,
+        )
+        .unwrap();
+
+        // 1st and 2nd 403 do not trip -> trip_reason == None.
+        for i in 1..=2 {
+            let r = record_wake_result_atomic(
+                &root,
+                &gid,
+                &bot_sk.public_key(),
+                &WakeHttpOutcome::HttpStatus {
+                    status: 403,
+                    retry_after_secs: None,
+                    latency_ms: 5,
+                },
+                now + i,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(!r.circuit_breaker_tripped);
+            assert_eq!(r.trip_reason, None);
+        }
+        // 3rd 403 trips -> trip_reason == Some("consecutive_4xx").
+        let r3 = record_wake_result_atomic(
+            &root,
+            &gid,
+            &bot_sk.public_key(),
+            &WakeHttpOutcome::HttpStatus {
+                status: 403,
+                retry_after_secs: None,
+                latency_ms: 5,
+            },
+            now + 3,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(r3.circuit_breaker_tripped);
+        assert_eq!(r3.trip_reason, Some("consecutive_4xx"));
+
+        // Additional failure while already PausedCircuitBreaker -> NOT a new trip -> trip_reason == None.
+        let r4 = record_wake_result_atomic(
+            &root,
+            &gid,
+            &bot_sk.public_key(),
+            &WakeHttpOutcome::HttpStatus {
+                status: 403,
+                retry_after_secs: None,
+                latency_ms: 5,
+            },
+            now + 4,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!r4.circuit_breaker_tripped);
+        assert_eq!(r4.trip_reason, None);
+
+        // Same-host rotation moves PausedCircuitBreaker -> HalfOpenProbe; single failure -> "half_open_probe_failed".
+        let cfg2 = make_signed_upsert(
+            gid,
+            &bot_sk,
+            waker_sk.public_key(),
+            2,
+            "https://hooks.trip.example/v2/trigger",
+            None,
+            60,
+            100,
+            None,
+        );
+        ingest_signed_wake_config_atomic(
+            &root,
+            &gid,
+            *bot_sk.public_key().as_bytes(),
+            [2u8; POBOX_ID_LEN],
+            now + 10,
+            now + 10,
+            &cfg2,
+        )
+        .unwrap();
+        let probe_fail = record_wake_result_atomic(
+            &root,
+            &gid,
+            &bot_sk.public_key(),
+            &WakeHttpOutcome::Error {
+                class: WakeErrorClass::ConnectTimeout,
+                latency_ms: 5000,
+            },
+            now + 11,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(probe_fail.circuit_breaker_tripped);
+        assert_eq!(probe_fail.trip_reason, Some("half_open_probe_failed"));
+
+        // Re-trust and hit 10 consecutive transient errors -> "consecutive_transient".
+        trust_wake_binding_atomic(
+            &root,
+            &gid,
+            &bot_sk.public_key(),
+            "hooks.trip.example",
+            None,
+            None,
+            now + 20,
+        )
+        .unwrap();
+        for i in 1..=9 {
+            let r = record_wake_result_atomic(
+                &root,
+                &gid,
+                &bot_sk.public_key(),
+                &WakeHttpOutcome::HttpStatus {
+                    status: 503,
+                    retry_after_secs: None,
+                    latency_ms: 5,
+                },
+                now + 20 + i,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(!r.circuit_breaker_tripped);
+            assert_eq!(r.trip_reason, None);
+        }
+        let r10 = record_wake_result_atomic(
+            &root,
+            &gid,
+            &bot_sk.public_key(),
+            &WakeHttpOutcome::HttpStatus {
+                status: 503,
+                retry_after_secs: None,
+                latency_ms: 5,
+            },
+            now + 30,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(r10.circuit_breaker_tripped);
+        assert_eq!(r10.trip_reason, Some("consecutive_transient"));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn record_published_waker_and_reconcile_deduplicates_revoked_wakers() {
+        use hogman_dag::{
+            DirectorySnapshot, LogOp, PROTOCOL_VERSION, RevokeDeviceOp, SigAlg, UnsignedLogEntry,
+            WrapAlg, compute_key_commit, encrypt_directory, wrap_gmk,
+        };
+
+        let root = temp_state_dir("pub-wakers");
+        let now = 1_760_000_000i64;
+        let (gid, owner_sk, rec_bundle, waker_sk, bot_sk, other_sk, mut state) =
+            build_authority_fixture(now);
+        let _store = seed_pen(&root, gid, PenLifecycleStatus::Active);
+
+        // Invalid host rejected fail-closed.
+        assert!(
+            record_published_waker_atomic(&root, &gid, &other_sk.public_key(), 1, "127.0.0.1", now)
+                .is_err()
+        );
+        // Valid records normalize host and deduplicate same (waker, url_host) advancing config_seq.
+        let r1 = record_published_waker_atomic(
+            &root,
+            &gid,
+            &other_sk.public_key(),
+            1,
+            "Hooks.Bot.Example.",
+            now,
+        )
+        .unwrap();
+        assert_eq!(r1.url_host, "hooks.bot.example");
+        assert_eq!(r1.config_seq, 1);
+
+        let r2 = record_published_waker_atomic(
+            &root,
+            &gid,
+            &other_sk.public_key(),
+            3,
+            "hooks.bot.example",
+            now + 10,
+        )
+        .unwrap();
+        assert_eq!(r2.config_seq, 3);
+
+        // Active waker also recorded -> should NOT appear in revoked list.
+        record_published_waker_atomic(
+            &root,
+            &gid,
+            &waker_sk.public_key(),
+            3,
+            "hooks.bot.example",
+            now + 10,
+        )
+        .unwrap();
+
+        // While both are active -> 0 revoked wakers.
+        assert!(
+            detect_revoked_published_wakers_readonly(&root, &gid, &state)
+                .unwrap()
+                .is_empty()
+        );
+
+        // Also store a binding for `other_sk` as a bot so single-lock reconcile proves BOTH purge + detect.
+        let other_cfg = make_signed_upsert(
+            gid,
+            &other_sk,
+            waker_sk.public_key(),
+            2,
+            "https://hooks.other.example/v1/trigger",
+            Some("Bearer wake-test-canary-token-08"),
+            60,
+            100,
+            None,
+        );
+        ingest_signed_wake_config_atomic(
+            &root,
+            &gid,
+            *other_sk.public_key().as_bytes(),
+            [7u8; POBOX_ID_LEN],
+            now,
+            now,
+            &other_cfg,
+        )
+        .unwrap();
+
+        // Revoke `other_sk` in Layer-0.
+        let gmk2 = hogman_dag::Gmk::from_bytes([0x99; 32]);
+        let dir = DirectorySnapshot {
+            pen_name: "Wake Modes Pen".to_owned(),
+            pen_slug: "wake-modes-pen".to_owned(),
+            ..Default::default()
+        };
+        let revoke = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: gid,
+            seq: state.head_seq() + 1,
+            prev_hash: state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: owner_sk.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::RevokeDevice(Box::new(RevokeDeviceOp {
+                device_pubkey: other_sk.public_key(),
+                gmk_epoch: 2,
+                key_commit: compute_key_commit(&gid, 1, 2, &gmk2),
+                recovery_wrap: wrap_gmk(
+                    &gmk2,
+                    &rec_bundle.ek_recovery,
+                    &gid,
+                    1,
+                    2,
+                    &rec_bundle.pk_recovery,
+                )
+                .unwrap(),
+                directory: encrypt_directory(&gmk2, &gid, 1, 2, 2, &owner_sk.public_key(), &dir)
+                    .unwrap(),
+                additional_device_pubkeys: std::collections::BTreeSet::new(),
+            })),
+        }
+        .sign(&owner_sk)
+        .unwrap();
+        state.apply_entry(revoke, None).unwrap();
+
+        let report = reconcile_wakes_with_authority_atomic(&root, &gid, &state).unwrap();
+        assert_eq!(report.purged_bot_bindings, 1);
+        assert_eq!(
+            report.revoked_published_wakers,
+            vec![RevokedPublishedWaker {
+                waker_device_pubkey_hex: other_sk.public_key().to_hex(),
+                url_host: "hooks.bot.example".to_owned(),
+                config_seq: 3,
+            }]
+        );
+        // Read-only detector returns the exact same deduplicated entry without mutating disk.
+        assert_eq!(
+            detect_revoked_published_wakers_readonly(&root, &gid, &state).unwrap(),
+            report.revoked_published_wakers
+        );
+        // Active bot_sk remains untouched.
+        assert!(state.active_devices().contains_key(&bot_sk.public_key()));
 
         let _ = fs::remove_dir_all(&root);
     }

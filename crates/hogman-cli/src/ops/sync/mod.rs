@@ -22,7 +22,8 @@ use hogman_dag::{
 use crate::registry_client::{EntriesMeta, RegistryClientError};
 use crate::state::{
     ClientStore, HotKeychainStore, KeychainStore, OwnerKeyAccess, PenClientRecord,
-    PenLifecycleStatus, PendingNotice, ValidatedAuthorityCache, validate_control_plane_url,
+    PenLifecycleStatus, PendingNotice, RevokedPublishedWaker, ValidatedAuthorityCache,
+    validate_control_plane_url,
 };
 
 use owner_ek::maybe_upgrade_legacy_owner_ek;
@@ -85,6 +86,10 @@ pub struct SyncPenOutcome {
     /// (populated for the active pen owner only).
     #[serde(default)]
     pub self_revokes_since_gmk_rotation: usize,
+    /// Previously authorized wakers recorded in `published_wakers` that are no longer active
+    /// in verified Layer-0 state and require wake-hook credential rotation (Design v2.1 §4.2).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub revoked_published_wakers: Vec<RevokedPublishedWaker>,
     #[serde(skip_serializing)]
     pub directory: Option<DirectorySnapshot>,
 }

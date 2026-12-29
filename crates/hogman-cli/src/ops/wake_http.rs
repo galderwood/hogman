@@ -18,10 +18,14 @@
 //! - NEVER formats or logs raw URLs, hosts, paths, queries, headers, bodies, or `reqwest::Error`
 //!   strings (`D-56`).
 
+use std::collections::BTreeSet;
 use std::error::Error as StdError;
 use std::fmt;
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
+use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -29,13 +33,16 @@ use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderValu
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use hogman_dag::Ed25519PublicKey;
 use hogman_dag::pobox::{
     validate_wake_accept, validate_wake_authorization, validate_wake_static_body,
 };
+use hogman_dag::{AuthorityState, Ed25519PublicKey, GroupId};
 use hogman_net::{validate_resolved_public_webhook_addrs, validate_webhook_url};
 
-use crate::state::WakeHookSecrets;
+use crate::state::{
+    WakeHookSecrets, WakeSlotMode, WakeSlotReservation, record_wake_result_atomic,
+    reserve_wake_slot_with_authority_atomic,
+};
 
 /// Fixed non-configurable `User-Agent` sent on all wake webhook POSTs.
 pub const WAKE_USER_AGENT: &str = "hogman-wake/1";
@@ -265,6 +272,176 @@ fn log_wake_outcome(pen_slug: &str, bot_prefix: &str, outcome: &WakeHttpOutcome)
 
 fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+/// Boxed future returned by [`WakeHttpExecutor::execute_wake`].
+pub type WakeHttpBoxFuture<'a> = Pin<Box<dyn Future<Output = WakeHttpOutcome> + Send + 'a>>;
+
+/// Injectable outbound wake HTTP execution seam shared by `WakeDispatcher` and standalone
+/// inline wake dispatch (enabling deterministic mock-executor tests with zero network I/O).
+pub trait WakeHttpExecutor: Send + Sync {
+    fn execute_wake<'a>(
+        &'a self,
+        pen_slug: &'a str,
+        bot_device_pubkey: &'a Ed25519PublicKey,
+        secrets: &'a WakeHookSecrets,
+    ) -> WakeHttpBoxFuture<'a>;
+}
+
+/// Production [`WakeHttpExecutor`] delegating directly to [`execute_wake_post`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LiveWakeHttpExecutor;
+
+impl WakeHttpExecutor for LiveWakeHttpExecutor {
+    fn execute_wake<'a>(
+        &'a self,
+        pen_slug: &'a str,
+        bot_device_pubkey: &'a Ed25519PublicKey,
+        secrets: &'a WakeHookSecrets,
+    ) -> WakeHttpBoxFuture<'a> {
+        Box::pin(execute_wake_post(pen_slug, bot_device_pubkey, secrets))
+    }
+}
+
+/// Secret-free diagnostic notice returned for failed standalone inline wakes (intended strictly
+/// for `stderr` warnings; never carries URLs, hosts, paths, headers, tokens, or bodies).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineWakeNotice {
+    pub bot_prefix: String,
+    pub http_status: Option<u16>,
+    pub error_class: Option<WakeErrorClass>,
+    pub circuit_breaker_tripped: bool,
+}
+
+impl InlineWakeNotice {
+    /// Formats a secret-free single-line warning for CLI `stderr`.
+    pub fn format_warning(&self) -> String {
+        let detail = match (self.http_status, self.error_class) {
+            (Some(status), _) => format!("HTTP {status}"),
+            (None, Some(class)) => class.as_str().to_owned(),
+            (None, None) => "unknown_error".to_owned(),
+        };
+        if self.circuit_breaker_tripped {
+            format!(
+                "Warning: wake ping for bot [{}] failed ({detail}); wake circuit breaker paused (run `hogman wake status` / `hogman wake test`).",
+                self.bot_prefix
+            )
+        } else {
+            format!(
+                "Warning: wake ping for bot [{}] failed ({detail}).",
+                self.bot_prefix
+            )
+        }
+    }
+}
+
+/// Executes inline best-effort wake POSTs inside a standalone CLI process (`hogman msg` when
+/// daemon IPC is unavailable, Design v2.1 §7.1 / `#6060` Q4):
+/// - Deduplicates `accepted_devices` preserving order.
+/// - Verifies Layer-0 `authority`, pen `Active` status, trust/pin/expiry/cooldown/daily-cap
+///   via [`reserve_wake_slot_with_authority_atomic`] (`WakeSlotMode::Standalone`).
+/// - Executes `0` retries and spawns ZERO background tasks (`tokio::spawn`).
+/// - Drops each [`crate::state::WakeReservation`] immediately after the HTTP POST to zeroize
+///   secrets before recording the result.
+/// - Never fails the already-succeeded PO Box message send; returns secret-free notices for
+///   non-2xx or transport errors.
+pub async fn dispatch_inline_wakes_best_effort(
+    root_dir: &Path,
+    group_id: &GroupId,
+    authority: &AuthorityState,
+    accepted_devices: &[Ed25519PublicKey],
+) -> Vec<InlineWakeNotice> {
+    dispatch_inline_wakes_best_effort_with_executor(
+        root_dir,
+        group_id,
+        authority,
+        accepted_devices,
+        &LiveWakeHttpExecutor,
+        crate::ops::unix_now_secs(),
+    )
+    .await
+}
+
+/// Testable core of [`dispatch_inline_wakes_best_effort`] accepting an explicit
+/// [`WakeHttpExecutor`] and `now_unix` timestamp.
+pub async fn dispatch_inline_wakes_best_effort_with_executor(
+    root_dir: &Path,
+    group_id: &GroupId,
+    authority: &AuthorityState,
+    accepted_devices: &[Ed25519PublicKey],
+    executor: &dyn WakeHttpExecutor,
+    now_unix: i64,
+) -> Vec<InlineWakeNotice> {
+    let mut notices = Vec::new();
+    let mut seen = BTreeSet::new();
+
+    for &bot_pk in accepted_devices {
+        if !seen.insert(bot_pk) {
+            continue;
+        }
+        let bot_hex = bot_pk.to_hex();
+        let bot_prefix = bot_hex[..12].to_owned();
+
+        let reservation = match reserve_wake_slot_with_authority_atomic(
+            root_dir,
+            group_id,
+            authority,
+            &bot_pk,
+            now_unix,
+            WakeSlotMode::Standalone,
+        ) {
+            Ok(WakeSlotReservation::Reserved(res)) => res,
+            Ok(WakeSlotReservation::Rejected(_)) => continue,
+            Err(_) => {
+                tracing::warn!(
+                    group_id = %group_id.to_hex(),
+                    bot_prefix = %bot_prefix,
+                    "standalone inline wake slot reservation failed; skipping wake"
+                );
+                continue;
+            }
+        };
+
+        let outcome = executor
+            .execute_wake(
+                &reservation.pen_slug,
+                &reservation.bot_device_pubkey,
+                &reservation.secrets,
+            )
+            .await;
+        // Drop reservation immediately to zeroize webhook secrets before touching disk.
+        drop(reservation);
+
+        let recorded = match record_wake_result_atomic(root_dir, group_id, &bot_pk, &outcome, now_unix)
+        {
+            Ok(rec) => rec,
+            Err(_) => {
+                tracing::warn!(
+                    group_id = %group_id.to_hex(),
+                    bot_prefix = %bot_prefix,
+                    "standalone inline wake result persistence failed"
+                );
+                None
+            }
+        };
+
+        if !outcome.is_success() {
+            let (http_status, error_class) = match outcome {
+                WakeHttpOutcome::HttpStatus { status, .. } => (Some(status), None),
+                WakeHttpOutcome::Error { class, .. } => (None, Some(class)),
+            };
+            notices.push(InlineWakeNotice {
+                bot_prefix,
+                http_status,
+                error_class,
+                circuit_breaker_tripped: recorded
+                    .as_ref()
+                    .is_some_and(|r| r.circuit_breaker_tripped),
+            });
+        }
+    }
+
+    notices
 }
 
 /// Executes a single SSRF-hardened, pinned-IP, content-blind HTTPS POST wake ping.
@@ -1166,5 +1343,553 @@ mod tests {
             outcome.latency_ms()
         );
         srv.abort();
+    }
+
+    #[tokio::test]
+    async fn inline_best_effort_zero_network_calls_across_every_non_dispatchable_state_6105() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use hogman_dag::pobox::{
+            POBOX_ID_LEN, SignedWakeConfig, WAKE_CONFIG_VERSION, WakeAction, WakeUpsertConfig,
+        };
+        use hogman_dag::{
+            AddDeviceOp, AuthorityState, DirectorySnapshot, Ed25519Signature, EntryHash,
+            GeneratedRecoveryBundle, GenesisOp, Gmk, HybridKemKeyPair, LogOp, MemberProfile,
+            PROTOCOL_VERSION, RevokeDeviceOp, SigAlg, UnsignedLogEntry, WrapAlg,
+            compute_key_commit, encrypt_directory, sign_device_pop,
+            sign_genesis_freshness_attestation, wrap_gmk,
+        };
+
+        use crate::state::{
+            ClientStore, LocalManualWakeInput, PenClientRecord, PenLifecycleStatus,
+            WakeBindingState, ingest_signed_wake_config_atomic, load_pen_wakes_readonly,
+            pen_wakes_file_path, set_local_manual_wake_atomic, trust_wake_binding_atomic,
+        };
+
+        struct CountingMockExecutor {
+            calls: AtomicUsize,
+            next_outcome: Mutex<WakeHttpOutcome>,
+        }
+
+        impl CountingMockExecutor {
+            fn new(outcome: WakeHttpOutcome) -> Self {
+                Self {
+                    calls: AtomicUsize::new(0),
+                    next_outcome: Mutex::new(outcome),
+                }
+            }
+
+            fn count(&self) -> usize {
+                self.calls.load(Ordering::SeqCst)
+            }
+
+            fn set_outcome(&self, outcome: WakeHttpOutcome) {
+                *self.next_outcome.lock().unwrap() = outcome;
+            }
+        }
+
+        impl WakeHttpExecutor for CountingMockExecutor {
+            fn execute_wake<'a>(
+                &'a self,
+                _pen_slug: &'a str,
+                _bot_device_pubkey: &'a Ed25519PublicKey,
+                _secrets: &'a WakeHookSecrets,
+            ) -> WakeHttpBoxFuture<'a> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                let out = *self.next_outcome.lock().unwrap();
+                Box::pin(async move { out })
+            }
+        }
+
+        let mut rnd = [0u8; 6];
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
+            .unwrap();
+        let root = std::env::temp_dir().join(format!("hm-inline-6105-{}", hex::encode(rnd)));
+        std::fs::create_dir_all(&root).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
+
+        let now = 1_760_000_000i64;
+        let owner_sk = Ed25519SecretKey::generate().unwrap();
+        let (gid, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+            &owner_sk.public_key(),
+            WrapAlg::X25519MlKem768,
+        )
+        .unwrap();
+        let waker_sk = Ed25519SecretKey::generate().unwrap();
+        let bot_sk = Ed25519SecretKey::generate().unwrap();
+        let revoked_bot_sk = Ed25519SecretKey::generate().unwrap();
+        let waker_ek = HybridKemKeyPair::generate().unwrap().public_key().unwrap();
+        let bot_ek = HybridKemKeyPair::generate().unwrap().public_key().unwrap();
+        let revoked_ek = HybridKemKeyPair::generate().unwrap().public_key().unwrap();
+        let gmk1 = Gmk::from_bytes([0x31; 32]);
+        let mut dir = DirectorySnapshot {
+            pen_name: "Inline Proof".to_owned(),
+            pen_slug: "inline-proof".to_owned(),
+            ..Default::default()
+        };
+        dir.members.insert(
+            waker_sk.public_key(),
+            MemberProfile {
+                handle: "waker".to_owned(),
+                device_name: "cli".to_owned(),
+            },
+        );
+
+        let genesis = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: gid,
+            seq: 1,
+            prev_hash: EntryHash::ZERO,
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: owner_sk.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::Genesis(Box::new(GenesisOp {
+                pk_owner: owner_sk.public_key(),
+                owner_key_alg: SigAlg::Ed25519,
+                pk_recovery: rec_bundle.pk_recovery,
+                recovery_key_alg: SigAlg::Ed25519,
+                ek_recovery: rec_bundle.ek_recovery.clone(),
+                enc_dk_recovery: rec_bundle.enc_dk_recovery.clone(),
+                initial_device_pubkey: waker_sk.public_key(),
+                initial_device_key_alg: SigAlg::Ed25519,
+                initial_device_ek: waker_ek.clone(),
+                initial_device_pop: sign_device_pop(&waker_sk, &gid, &waker_ek).unwrap(),
+                initial_device_is_host: false,
+                initial_device_wrap: wrap_gmk(
+                    &gmk1,
+                    &waker_ek,
+                    &gid,
+                    1,
+                    1,
+                    &waker_sk.public_key(),
+                )
+                .unwrap(),
+                recovery_wrap: wrap_gmk(
+                    &gmk1,
+                    &rec_bundle.ek_recovery,
+                    &gid,
+                    1,
+                    1,
+                    &rec_bundle.pk_recovery,
+                )
+                .unwrap(),
+                key_commit: compute_key_commit(&gid, 1, 1, &gmk1),
+                directory: encrypt_directory(&gmk1, &gid, 1, 1, 1, &owner_sk.public_key(), &dir)
+                    .unwrap(),
+                min_sig_alg: SigAlg::Ed25519,
+                min_wrap_alg: WrapAlg::X25519MlKem768,
+                freshness_attestation: sign_genesis_freshness_attestation(
+                    &rec_bundle.sk_recovery,
+                    gid,
+                    now - 60,
+                )
+                .unwrap(),
+                owner_ek_hash: None,
+            })),
+        }
+        .sign(&owner_sk)
+        .unwrap();
+        let mut state = AuthorityState::from_genesis(genesis).unwrap();
+        for (sk, ek) in [(&bot_sk, &bot_ek), (&revoked_bot_sk, &revoked_ek)] {
+            let add = UnsignedLogEntry {
+                protocol_version: PROTOCOL_VERSION,
+                group_id: gid,
+                seq: state.head_seq() + 1,
+                prev_hash: state.head_hash(),
+                owner_epoch: 1,
+                recovery_epoch: 1,
+                author: owner_sk.public_key(),
+                co_signer: None,
+                sig_alg: SigAlg::Ed25519,
+                wrap_alg: Some(WrapAlg::X25519MlKem768),
+                op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                    device_pubkey: sk.public_key(),
+                    device_key_alg: SigAlg::Ed25519,
+                    device_ek: ek.clone(),
+                    device_pop: sign_device_pop(sk, &gid, ek).unwrap(),
+                    is_host: false,
+                    device_wrap: wrap_gmk(&gmk1, ek, &gid, 1, 1, &sk.public_key()).unwrap(),
+                })),
+            }
+            .sign(&owner_sk)
+            .unwrap();
+            state.apply_entry(add, None).unwrap();
+        }
+        let gmk2 = Gmk::from_bytes([0x32; 32]);
+        let revoke = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: gid,
+            seq: state.head_seq() + 1,
+            prev_hash: state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: owner_sk.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::RevokeDevice(Box::new(RevokeDeviceOp {
+                device_pubkey: revoked_bot_sk.public_key(),
+                gmk_epoch: 2,
+                key_commit: compute_key_commit(&gid, 1, 2, &gmk2),
+                recovery_wrap: wrap_gmk(
+                    &gmk2,
+                    &rec_bundle.ek_recovery,
+                    &gid,
+                    1,
+                    2,
+                    &rec_bundle.pk_recovery,
+                )
+                .unwrap(),
+                directory: encrypt_directory(&gmk2, &gid, 1, 2, 2, &owner_sk.public_key(), &dir)
+                    .unwrap(),
+                additional_device_pubkeys: BTreeSet::new(),
+            })),
+        }
+        .sign(&owner_sk)
+        .unwrap();
+        state.apply_entry(revoke, None).unwrap();
+
+        let mut store = ClientStore::open(root.clone()).unwrap();
+        let mut pen_rec = PenClientRecord::new_active(
+            gid,
+            state.genesis_hash(),
+            "inline-proof".to_owned(),
+            "hogman.example".to_owned(),
+            waker_sk.public_key(),
+            owner_sk.public_key(),
+            rec_bundle.pk_recovery,
+            1,
+            1,
+            2,
+            2,
+            state.head_hash(),
+            url::Url::parse("https://registry.example").unwrap(),
+            vec![],
+            None,
+        );
+        pen_rec.record_verified_authority_head(&state);
+        let base_pen_rec = pen_rec.clone();
+        store.upsert_pen(pen_rec).unwrap();
+
+        let mock = CountingMockExecutor::new(WakeHttpOutcome::HttpStatus {
+            status: 200,
+            retry_after_secs: None,
+            latency_ms: 4,
+        });
+        let bot_pk = bot_sk.public_key();
+        let revoked_pk = revoked_bot_sk.public_key();
+
+        let set_pen_status = |st: PenLifecycleStatus| {
+            let mut s = ClientStore::open(root.clone()).unwrap();
+            let _ = s.remove_pen(&gid).unwrap();
+            let mut r = base_pen_rec.clone();
+            r.status = st;
+            s.upsert_pen(r).unwrap();
+        };
+        let mutate_binding = |f: &dyn Fn(&mut crate::state::WakeBindingRecord)| {
+            let mut file = load_pen_wakes_readonly(&root, &gid).unwrap();
+            f(file.bindings.get_mut(&bot_pk.to_hex()).unwrap());
+            let bytes = serde_json::to_vec_pretty(&file).unwrap();
+            let path = pen_wakes_file_path(&root, &gid);
+            std::fs::write(&path, bytes).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+            }
+        };
+
+        // 1. Rejected upload (empty accepted_devices) -> 0 calls.
+        let n = dispatch_inline_wakes_best_effort_with_executor(&root, &gid, &state, &[], &mock, now)
+            .await;
+        assert!(n.is_empty());
+        assert_eq!(mock.count(), 0);
+
+        // 2. NotFound (no binding stored) -> 0 calls.
+        dispatch_inline_wakes_best_effort_with_executor(&root, &gid, &state, &[bot_pk], &mock, now)
+            .await;
+        assert_eq!(mock.count(), 0);
+
+        // 3. PendingConsent -> 0 calls.
+        let mut cfg = SignedWakeConfig {
+            version: WAKE_CONFIG_VERSION,
+            group_id: gid,
+            bot_device_pubkey: bot_pk,
+            waker_device_pubkey: waker_sk.public_key(),
+            config_seq: 1,
+            action: WakeAction::Upsert(WakeUpsertConfig {
+                target_url: "https://hooks.inline-proof.example/v1/secret-path-99".to_owned(),
+                authorization: Some("Bearer wake-test-canary-token-77".to_owned()),
+                accept: None,
+                static_body: br#"{"wake":true}"#.to_vec(),
+                min_interval_secs: 60,
+                max_per_day: 2,
+                expires_at_unix: Some(now + 3600),
+            }),
+            sig: Ed25519Signature([0u8; 64]),
+        };
+        cfg.sign(&bot_sk).unwrap();
+        ingest_signed_wake_config_atomic(
+            &root,
+            &gid,
+            *bot_pk.as_bytes(),
+            [1u8; POBOX_ID_LEN],
+            now,
+            now,
+            &cfg,
+        )
+        .unwrap();
+        dispatch_inline_wakes_best_effort_with_executor(&root, &gid, &state, &[bot_pk], &mock, now)
+            .await;
+        assert_eq!(mock.count(), 0, "PendingConsent must make 0 HTTP calls");
+
+        // Trust binding so we can test every remaining non-dispatchable state.
+        trust_wake_binding_atomic(
+            &root,
+            &gid,
+            &bot_pk,
+            "hooks.inline-proof.example",
+            Some(60),
+            Some(2),
+            now,
+        )
+        .unwrap();
+
+        // 4. ReconsentRequired, PausedCircuitBreaker, Cleared -> 0 calls each.
+        for blocked_state in [
+            WakeBindingState::ReconsentRequired,
+            WakeBindingState::PausedCircuitBreaker,
+            WakeBindingState::Cleared,
+        ] {
+            mutate_binding(&|r| {
+                r.state = blocked_state;
+                if blocked_state == WakeBindingState::Cleared {
+                    r.secrets = None;
+                }
+            });
+            dispatch_inline_wakes_best_effort_with_executor(
+                &root,
+                &gid,
+                &state,
+                &[bot_pk],
+                &mock,
+                now,
+            )
+            .await;
+            assert_eq!(mock.count(), 0, "{blocked_state:?} must make 0 HTTP calls");
+            // Restore secrets + Trusted for next test case.
+            mutate_binding(&|r| {
+                r.state = WakeBindingState::Trusted;
+                r.pinned_url_host = Some("hooks.inline-proof.example".to_owned());
+                r.current_url_host = Some("hooks.inline-proof.example".to_owned());
+                r.secrets = Some(WakeHookSecrets {
+                    target_url: "https://hooks.inline-proof.example/v1/secret-path-99".to_owned(),
+                    authorization: Some("Bearer wake-test-canary-token-77".to_owned()),
+                    accept: None,
+                    static_body: br#"{"wake":true}"#.to_vec(),
+                });
+                r.expires_at_unix = Some(now + 3600);
+            });
+        }
+
+        // 5. Expired -> 0 calls.
+        dispatch_inline_wakes_best_effort_with_executor(
+            &root,
+            &gid,
+            &state,
+            &[bot_pk],
+            &mock,
+            now + 3600,
+        )
+        .await;
+        assert_eq!(mock.count(), 0, "Expired must make 0 HTTP calls");
+
+        // 6. HalfOpenProbe in-flight & consumed -> 0 calls.
+        mutate_binding(&|r| {
+            r.state = WakeBindingState::HalfOpenProbe;
+            r.half_open_in_flight = true;
+            r.half_open_consumed = false;
+        });
+        dispatch_inline_wakes_best_effort_with_executor(&root, &gid, &state, &[bot_pk], &mock, now)
+            .await;
+        assert_eq!(mock.count(), 0, "HalfOpenBusy must make 0 HTTP calls");
+
+        mutate_binding(&|r| {
+            r.state = WakeBindingState::HalfOpenProbe;
+            r.half_open_in_flight = false;
+            r.half_open_consumed = true;
+        });
+        dispatch_inline_wakes_best_effort_with_executor(&root, &gid, &state, &[bot_pk], &mock, now)
+            .await;
+        assert_eq!(mock.count(), 0, "HalfOpenConsumed must make 0 HTTP calls");
+
+        // Restore Trusted.
+        mutate_binding(&|r| {
+            r.state = WakeBindingState::Trusted;
+            r.half_open_in_flight = false;
+            r.half_open_consumed = false;
+        });
+
+        // 7. Pen Frozen / Quarantined / PendingDelete -> 0 calls.
+        for inactive_status in [
+            PenLifecycleStatus::Frozen { equiv_seq: 5 },
+            PenLifecycleStatus::Quarantined {
+                reason: "revoked".to_owned(),
+                revoked_at_seq: Some(5),
+                webview_cache_purged: true,
+            },
+            PenLifecycleStatus::PendingDelete {
+                delete_seq: 5,
+                requested_at_unix: now as u64,
+                delete_at_unix: Some(now + 86_400),
+            },
+        ] {
+            set_pen_status(inactive_status);
+            dispatch_inline_wakes_best_effort_with_executor(
+                &root,
+                &gid,
+                &state,
+                &[bot_pk],
+                &mock,
+                now,
+            )
+            .await;
+            assert_eq!(mock.count(), 0, "inactive pen must make 0 HTTP calls");
+        }
+        set_pen_status(PenLifecycleStatus::Active);
+
+        // 8. BotNotActive (revoked bot even if binding existed) -> 0 calls.
+        set_local_manual_wake_atomic(
+            &root,
+            &gid,
+            &revoked_pk,
+            LocalManualWakeInput {
+                secrets: WakeHookSecrets {
+                    target_url: "https://hooks.revoked.example/v1/hook".to_owned(),
+                    authorization: None,
+                    accept: None,
+                    static_body: br#"{}"#.to_vec(),
+                },
+                min_interval_secs: 60,
+                max_per_day: 10,
+                expires_at_unix: Some(now + 3600),
+            },
+            now,
+        )
+        .unwrap();
+        dispatch_inline_wakes_best_effort_with_executor(
+            &root,
+            &gid,
+            &state,
+            &[revoked_pk],
+            &mock,
+            now,
+        )
+        .await;
+        assert_eq!(mock.count(), 0, "BotNotActive must make 0 HTTP calls");
+
+        // 9. DailyCapReached -> 0 calls.
+        mutate_binding(&|r| {
+            r.daily_utc_day = now.div_euclid(86_400);
+            r.daily_count = 2;
+        });
+        dispatch_inline_wakes_best_effort_with_executor(&root, &gid, &state, &[bot_pk], &mock, now)
+            .await;
+        assert_eq!(mock.count(), 0, "DailyCapReached must make 0 HTTP calls");
+
+        // 10. PinnedHostMismatch -> 0 calls.
+        mutate_binding(&|r| {
+            r.daily_count = 0;
+            r.secrets.as_mut().unwrap().target_url =
+                "https://hooks.mismatched.example/v1/hook".to_owned();
+        });
+        dispatch_inline_wakes_best_effort_with_executor(&root, &gid, &state, &[bot_pk], &mock, now)
+            .await;
+        assert_eq!(mock.count(), 0, "PinnedHostMismatch must make 0 HTTP calls");
+
+        // Restore valid target_url.
+        mutate_binding(&|r| {
+            r.secrets.as_mut().unwrap().target_url =
+                "https://hooks.inline-proof.example/v1/secret-path-99".to_owned();
+        });
+
+        // 11. Positive proof: Trusted executes exactly 1 call (even with duplicate pubkey in slice).
+        let notices_ok = dispatch_inline_wakes_best_effort_with_executor(
+            &root,
+            &gid,
+            &state,
+            &[bot_pk, bot_pk],
+            &mock,
+            now,
+        )
+        .await;
+        assert!(notices_ok.is_empty());
+        assert_eq!(mock.count(), 1, "Trusted must make exactly 1 HTTP call");
+
+        // 12. Positive proof: single-shot HalfOpenProbe failing with 503 -> 0 retries (calls == 2 total),
+        //     returns secret-free InlineWakeNotice, trips PausedCircuitBreaker, and subsequent send makes 0 calls!
+        mutate_binding(&|r| {
+            r.state = WakeBindingState::HalfOpenProbe;
+            r.half_open_in_flight = false;
+            r.half_open_consumed = false;
+            r.next_allowed_at_unix = 0;
+        });
+        mock.set_outcome(WakeHttpOutcome::HttpStatus {
+            status: 503,
+            retry_after_secs: None,
+            latency_ms: 12,
+        });
+        let notices_fail = dispatch_inline_wakes_best_effort_with_executor(
+            &root,
+            &gid,
+            &state,
+            &[bot_pk],
+            &mock,
+            now + 100,
+        )
+        .await;
+        assert_eq!(mock.count(), 2, "HalfOpenProbe must fire once with 0 retries");
+        assert_eq!(notices_fail.len(), 1);
+        assert_eq!(notices_fail[0].http_status, Some(503));
+        assert_eq!(notices_fail[0].error_class, None);
+        assert!(notices_fail[0].circuit_breaker_tripped);
+        let warn_line = notices_fail[0].format_warning();
+        assert!(warn_line.contains("HTTP 503"));
+        assert!(warn_line.contains(&bot_pk.to_hex()[..12]));
+        for secret in [
+            "hooks.inline-proof.example",
+            "secret-path-99",
+            "wake-test-canary-token-77",
+        ] {
+            assert!(
+                !warn_line.contains(secret),
+                "InlineWakeNotice leaked {secret:?}: {warn_line}"
+            );
+        }
+
+        // Subsequent send after HalfOpenProbe failure -> 0 calls!
+        dispatch_inline_wakes_best_effort_with_executor(
+            &root,
+            &gid,
+            &state,
+            &[bot_pk],
+            &mock,
+            now + 200,
+        )
+        .await;
+        assert_eq!(
+            mock.count(),
+            2,
+            "consumed/paused HalfOpenProbe must make 0 further HTTP calls"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

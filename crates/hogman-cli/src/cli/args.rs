@@ -226,6 +226,15 @@ pub enum Commands {
     /// Inspect synced direct messages, shouts, sealed-secret metadata, and agent-result metadata.
     Inbox(InboxArgs),
 
+    #[command(
+        about = "Manage content-blind PO Box HTTPS wake hooks for sleeping bots.",
+        long_about = "Manage content-blind PO Box HTTPS wake hooks for sleeping bots.\n\nWaking a bot sends direct HTTPS POST requests from THIS machine to the bot's webhook host. The external webhook provider will see this machine's public egress IP address and wake timestamps (never message content)."
+    )]
+    Wake {
+        #[command(subcommand)]
+        action: WakeCommand,
+    },
+
     /// Catch up the Layer-0 authority log from `hogman-registry` and unwrap hybrid PQ `GMK`.
     Sync {
         /// Hex-encoded `GroupID` (64 hex chars).
@@ -1660,5 +1669,126 @@ pub enum ServiceCommand {
         /// Uninstall both `hogman-daemon` and any legacy `hogman-hostd` service cleanly.
         #[arg(long, conflicts_with = "hostd")]
         all: bool,
+    },
+}
+
+/// Subcommands for `hogman wake` (content-blind PO Box HTTPS wake hooks).
+#[derive(Debug, Subcommand)]
+pub enum WakeCommand {
+    /// Publish a bot-signed wake hook to explicit authorized waker device(s) over PO Box direct mail.
+    Publish {
+        /// Pen slug or 64-hex `GroupID` (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
+        pen: Option<String>,
+
+        /// Authorized waker device(s): `@handle/device` or 64-hex `peer_id` (repeatable, required; bare `@handle` forbidden).
+        #[arg(long = "to", required = true, value_name = "PEER")]
+        to: Vec<String>,
+
+        /// Path to a `0600`/`0400` JSON wake config file (`-` for stdin; omit to prompt interactively without echo).
+        #[arg(long, value_name = "PATH")]
+        config_file: Option<PathBuf>,
+    },
+
+    /// Send a signed wake `Clear` to listed `--to` wakers (or all `published_wakers`) and prune local records.
+    Revoke {
+        /// Pen slug or 64-hex `GroupID` (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
+        pen: Option<String>,
+
+        /// Specific waker device(s) to revoke: `@handle/device` or 64-hex `peer_id` (omit to revoke all published wakers).
+        #[arg(long = "to", value_name = "PEER")]
+        to: Vec<String>,
+    },
+
+    /// Bind a local manual wake hook (`source=local_manual`) on this waker for a target bot device.
+    Set {
+        /// Target bot device: `@handle/device` or 64-hex `peer_id`.
+        peer: String,
+
+        /// Pen slug or 64-hex `GroupID` (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
+        pen: Option<String>,
+
+        /// Path to a `0600`/`0400` JSON wake config file (`-` for stdin; omit to prompt interactively without echo).
+        #[arg(long, value_name = "PATH")]
+        config_file: Option<PathBuf>,
+
+        /// Confirm host pinning and egress-IP disclosure non-interactively (required with `--config-file -` or non-TTY).
+        #[arg(long)]
+        yes: bool,
+    },
+
+    /// List local wake bindings for a pen without revealing webhook URLs, paths, headers, or bodies.
+    List {
+        /// Pen slug or 64-hex `GroupID` (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
+        pen: Option<String>,
+    },
+
+    /// Explicitly trust a bot's wake binding, pinning its ASCII webhook host and clearing any circuit breaker.
+    Trust {
+        /// Target bot device: `@handle/device` or 64-hex `peer_id`.
+        peer: String,
+
+        /// Pen slug or 64-hex `GroupID` (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
+        pen: Option<String>,
+
+        /// Expected lowercase ASCII/punycode webhook host to pin (required when passing `--yes`).
+        #[arg(long, value_name = "HOST")]
+        host: Option<String>,
+
+        /// Confirm trusting this wake host non-interactively (strictly requires `--host <HOST>`).
+        #[arg(long)]
+        yes: bool,
+
+        /// Optional local minimum cooldown override in seconds (`30..=86400`; cannot relax bot floor).
+        #[arg(
+            long,
+            hide = true,
+            value_parser = clap::value_parser!(u32).range(30..=86_400)
+        )]
+        min_interval: Option<u32>,
+
+        /// Optional local daily wake cap override (`1..=500`; cannot exceed bot ceiling).
+        #[arg(
+            long,
+            hide = true,
+            value_parser = clap::value_parser!(u32).range(1..=500)
+        )]
+        max_per_day: Option<u32>,
+    },
+
+    /// Send one rate-limited test wake POST to a trusted, half-open, or circuit-broken bot binding.
+    Test {
+        /// Target bot device: `@handle/device` or 64-hex `peer_id`.
+        peer: String,
+
+        /// Pen slug or 64-hex `GroupID` (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
+        pen: Option<String>,
+    },
+
+    /// Zero-wipe and remove local wake binding(s) while preserving anti-replay sequence floors.
+    Remove {
+        /// Target bot device: `@handle/device` or 64-hex `peer_id`.
+        #[arg(required_unless_present = "all", conflicts_with = "all")]
+        peer: Option<String>,
+
+        /// Pen slug or 64-hex `GroupID` (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
+        pen: Option<String>,
+
+        /// Remove all local wake bindings in this pen (preserves `published_wakers` and anti-replay floors).
+        #[arg(long, conflicts_with = "peer")]
+        all: bool,
+    },
+
+    /// Show secret-free wake binding counts, daily totals, path changes, and revoked-waker rotation warnings.
+    Status {
+        /// Pen slug or 64-hex `GroupID` (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
+        pen: Option<String>,
     },
 }

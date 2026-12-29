@@ -19,7 +19,7 @@
 //!   unless `rec.status == PenLifecycleStatus::Active`, reserves the cooldown/daily/half-open
 //!   slot, persists `wakes.json`, and releases `.state.lock` before any network I/O.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -331,6 +331,8 @@ pub struct PublishedWakerRecord {
 pub struct PenWakesFile {
     pub version: u16,
     #[serde(default)]
+    pub last_published_config_seq: u64,
+    #[serde(default)]
     pub bindings: BTreeMap<String, WakeBindingRecord>,
     #[serde(default)]
     pub published_wakers: Vec<PublishedWakerRecord>,
@@ -340,6 +342,7 @@ impl Default for PenWakesFile {
     fn default() -> Self {
         Self {
             version: WAKES_FILE_VERSION,
+            last_published_config_seq: 0,
             bindings: BTreeMap::new(),
             published_wakers: Vec::new(),
         }
@@ -350,10 +353,117 @@ impl fmt::Debug for PenWakesFile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PenWakesFile")
             .field("version", &self.version)
+            .field("last_published_config_seq", &self.last_published_config_seq)
             .field("bindings", &self.bindings)
             .field("published_wakers", &self.published_wakers)
             .finish()
     }
+}
+
+/// Secret-free read-only projection of a single [`WakeBindingRecord`].
+///
+/// Structurally excludes [`WakeHookSecrets`] (`target_url`, `authorization`, `accept`,
+/// `static_body`) so `hogman wake list`, `status`, and `trust` cannot leak secrets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WakeBindingSummary {
+    pub bot_device_pubkey_hex: String,
+    pub source: WakeBindingSource,
+    pub state: WakeBindingState,
+    pub last_seen_config_seq: u64,
+    pub pinned_url_host: Option<String>,
+    pub current_url_host: Option<String>,
+    pub trusted_path_fp: Option<String>,
+    pub current_path_fp: Option<String>,
+    pub path_changed_at_unix: Option<i64>,
+    pub bot_min_interval_secs: u32,
+    pub bot_max_per_day: u32,
+    pub local_min_interval_secs: Option<u32>,
+    pub local_max_per_day: Option<u32>,
+    pub effective_min_interval_secs: u32,
+    pub effective_max_per_day: u32,
+    pub expires_at_unix: Option<i64>,
+    pub updated_at_unix: i64,
+    pub trusted_at_unix: Option<i64>,
+    pub next_allowed_at_unix: i64,
+    pub daily_utc_day: i64,
+    pub daily_count: u32,
+    pub pending_trailing_wake: bool,
+    pub consecutive_4xx: u32,
+    pub consecutive_transient: u32,
+    pub half_open_in_flight: bool,
+    pub half_open_consumed: bool,
+    pub last_wake_at_unix: Option<i64>,
+    pub last_wake_status: Option<String>,
+    pub last_http_status: Option<u16>,
+}
+
+impl WakeBindingSummary {
+    fn from_record(rec: &WakeBindingRecord) -> Self {
+        Self {
+            bot_device_pubkey_hex: rec.bot_device_pubkey_hex.clone(),
+            source: rec.source,
+            state: rec.state,
+            last_seen_config_seq: rec.last_seen_config_seq,
+            pinned_url_host: rec.pinned_url_host.clone(),
+            current_url_host: rec.current_url_host.clone(),
+            trusted_path_fp: rec.trusted_path_fp.clone(),
+            current_path_fp: rec.current_path_fp.clone(),
+            path_changed_at_unix: rec.path_changed_at_unix,
+            bot_min_interval_secs: rec.bot_min_interval_secs,
+            bot_max_per_day: rec.bot_max_per_day,
+            local_min_interval_secs: rec.local_min_interval_secs,
+            local_max_per_day: rec.local_max_per_day,
+            effective_min_interval_secs: rec.effective_min_interval_secs(),
+            effective_max_per_day: rec.effective_max_per_day(),
+            expires_at_unix: rec.expires_at_unix,
+            updated_at_unix: rec.updated_at_unix,
+            trusted_at_unix: rec.trusted_at_unix,
+            next_allowed_at_unix: rec.next_allowed_at_unix,
+            daily_utc_day: rec.daily_utc_day,
+            daily_count: rec.daily_count,
+            pending_trailing_wake: rec.pending_trailing_wake,
+            consecutive_4xx: rec.consecutive_4xx,
+            consecutive_transient: rec.consecutive_transient,
+            half_open_in_flight: rec.half_open_in_flight,
+            half_open_consumed: rec.half_open_consumed,
+            last_wake_at_unix: rec.last_wake_at_unix,
+            last_wake_status: rec.last_wake_status.clone(),
+            last_http_status: rec.last_http_status,
+        }
+    }
+
+    /// Returns the effective daily wake count for the UTC day containing `now_unix` (`0` if rolled over).
+    pub fn effective_daily_count(&self, now_unix: i64) -> u32 {
+        let utc_day = now_unix.div_euclid(86_400);
+        if self.daily_utc_day == utc_day {
+            self.daily_count
+        } else {
+            0
+        }
+    }
+
+    /// Returns `true` when this non-`Cleared` binding has reached or passed `expires_at_unix`
+    /// (or lacks a bounded expiry, failing closed).
+    pub fn is_expired(&self, now_unix: i64) -> bool {
+        self.state != WakeBindingState::Cleared
+            && self.expires_at_unix.is_none_or(|exp| now_unix >= exp)
+    }
+
+    /// Returns `true` when a same-host rotation changed `current_path_fp` relative to `trusted_path_fp`.
+    pub fn is_path_changed(&self) -> bool {
+        self.path_changed_at_unix.is_some()
+            && self.current_path_fp.is_some()
+            && self.current_path_fp != self.trusted_path_fp
+    }
+}
+
+/// Secret-free read-only projection of `<state_dir>/pens/<group_id_hex>/wakes.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct PenWakesSummary {
+    pub version: u16,
+    pub last_published_config_seq: u64,
+    pub bindings: BTreeMap<String, WakeBindingSummary>,
+    pub published_wakers: Vec<PublishedWakerRecord>,
 }
 
 impl Zeroize for PenWakesFile {
@@ -1140,7 +1250,10 @@ pub fn remove_wake_binding_atomic(
         if let Some(mut removed) = file.bindings.remove(&bot_hex) {
             removed.zeroize();
         }
-        if file.bindings.is_empty() && file.published_wakers.is_empty() {
+        if file.bindings.is_empty()
+            && file.published_wakers.is_empty()
+            && file.last_published_config_seq == 0
+        {
             wipe_pen_wakes_file_locked(root_dir, group_id)?;
         } else {
             write_pen_wakes_locked(root_dir, group_id, &file)?;
@@ -1611,6 +1724,51 @@ pub fn detect_revoked_published_wakers_readonly(
     Ok(collect_revoked_published_wakers(&file, state))
 }
 
+/// Loads a secret-free [`PenWakesSummary`] under shared `.state.lock` and immediately
+/// drops/zeroizes the underlying [`PenWakesFile`] so [`WakeHookSecrets`] never escape.
+pub fn load_pen_wakes_summary_readonly(
+    root_dir: &Path,
+    group_id: &GroupId,
+) -> Result<PenWakesSummary> {
+    let file = load_pen_wakes_readonly(root_dir, group_id)?;
+    let summary = PenWakesSummary {
+        version: file.version,
+        last_published_config_seq: file.last_published_config_seq,
+        bindings: file
+            .bindings
+            .iter()
+            .map(|(k, rec)| (k.clone(), WakeBindingSummary::from_record(rec)))
+            .collect(),
+        published_wakers: file.published_wakers.clone(),
+    };
+    drop(file);
+    Ok(summary)
+}
+
+/// Allocates and persists the next strictly monotonic publish `config_seq` for this bot in
+/// `group_id` under exclusive `.state.lock`.
+pub fn allocate_next_publish_config_seq_atomic(
+    root_dir: &Path,
+    group_id: &GroupId,
+) -> Result<u64> {
+    let _lock = acquire_state_lock_exclusive(root_dir)?;
+    let mut file = read_pen_wakes_locked(root_dir, group_id)?;
+    let max_published_waker_seq = file
+        .published_wakers
+        .iter()
+        .map(|pw| pw.config_seq)
+        .max()
+        .unwrap_or(0);
+    let next = file
+        .last_published_config_seq
+        .max(max_published_waker_seq)
+        .checked_add(1)
+        .ok_or_else(|| CliError::Config("wake publish config_seq overflow".to_owned()))?;
+    file.last_published_config_seq = next;
+    write_pen_wakes_locked(root_dir, group_id, &file)?;
+    Ok(next)
+}
+
 /// Records or updates a secret-free [`PublishedWakerRecord`] on a publishing bot device under
 /// exclusive `.state.lock` (Design v2.1 §4.2; reusable by tests and PR 4 `hogman wake publish`).
 pub fn record_published_waker_atomic(
@@ -1633,6 +1791,7 @@ pub fn record_published_waker_atomic(
 
     let _lock = acquire_state_lock_exclusive(root_dir)?;
     let mut file = read_pen_wakes_locked(root_dir, group_id)?;
+    file.last_published_config_seq = file.last_published_config_seq.max(config_seq);
 
     if let Some(existing) = file
         .published_wakers
@@ -1661,6 +1820,143 @@ pub fn record_published_waker_atomic(
     file.published_wakers.push(entry.clone());
     write_pen_wakes_locked(root_dir, group_id, &file)?;
     Ok(entry)
+}
+
+/// Removes `published_wakers` entries matching `waker_pubkeys` under exclusive `.state.lock`,
+/// preserving `last_published_config_seq` and local `bindings`.
+pub fn remove_published_wakers_atomic(
+    root_dir: &Path,
+    group_id: &GroupId,
+    waker_pubkeys: &[Ed25519PublicKey],
+) -> Result<usize> {
+    if waker_pubkeys.is_empty() {
+        return Ok(0);
+    }
+    let remove_hex: BTreeSet<String> = waker_pubkeys.iter().map(Ed25519PublicKey::to_hex).collect();
+
+    let _lock = acquire_state_lock_exclusive(root_dir)?;
+    let mut file = read_pen_wakes_locked(root_dir, group_id)?;
+    let max_published_seq = file
+        .published_wakers
+        .iter()
+        .map(|pw| pw.config_seq)
+        .max()
+        .unwrap_or(0);
+    let before = file.published_wakers.len();
+    file.published_wakers
+        .retain(|pw| !remove_hex.contains(&pw.waker_device_pubkey_hex));
+    let removed = before.saturating_sub(file.published_wakers.len());
+    if removed > 0 {
+        file.last_published_config_seq = file.last_published_config_seq.max(max_published_seq);
+        if file.bindings.is_empty()
+            && file.published_wakers.is_empty()
+            && file.last_published_config_seq == 0
+        {
+            wipe_pen_wakes_file_locked(root_dir, group_id)?;
+        } else {
+            write_pen_wakes_locked(root_dir, group_id, &file)?;
+        }
+    }
+    Ok(removed)
+}
+
+/// Collects deduplicated revoked `published_wakers` against verified Layer-0 [`AuthorityState`]
+/// and removes them from `file.published_wakers` under exclusive `.state.lock`, preserving
+/// `last_published_config_seq` and local `bindings`.
+pub fn prune_revoked_published_wakers_atomic(
+    root_dir: &Path,
+    group_id: &GroupId,
+    state: &AuthorityState,
+) -> Result<Vec<RevokedPublishedWaker>> {
+    let _lock = acquire_state_lock_exclusive(root_dir)?;
+    let mut file = read_pen_wakes_locked(root_dir, group_id)?;
+    let revoked = collect_revoked_published_wakers(&file, state);
+    if revoked.is_empty() {
+        return Ok(Vec::new());
+    }
+    let max_published_seq = file
+        .published_wakers
+        .iter()
+        .map(|pw| pw.config_seq)
+        .max()
+        .unwrap_or(0);
+    let revoked_hex: BTreeSet<&str> = revoked
+        .iter()
+        .map(|rw| rw.waker_device_pubkey_hex.as_str())
+        .collect();
+    file.published_wakers
+        .retain(|pw| !revoked_hex.contains(pw.waker_device_pubkey_hex.as_str()));
+    file.last_published_config_seq = file.last_published_config_seq.max(max_published_seq);
+    if file.bindings.is_empty()
+        && file.published_wakers.is_empty()
+        && file.last_published_config_seq == 0
+    {
+        wipe_pen_wakes_file_locked(root_dir, group_id)?;
+    } else {
+        write_pen_wakes_locked(root_dir, group_id, &file)?;
+    }
+    Ok(revoked)
+}
+
+/// Removes all local wake bindings in `group_id` under exclusive `.state.lock`:
+/// - Deletes `LocalManual` bindings with `last_seen_config_seq == 0` outright.
+/// - Zero-wipes secrets and marks `Cleared` (preserving `last_seen_config_seq`) for
+///   `PeerPublished` / nonzero-seq bindings.
+/// - Preserves `published_wakers` and `last_published_config_seq`, wiping `wakes.json` iff
+///   `bindings`, `published_wakers`, and `last_published_config_seq` are all empty/zero.
+pub fn remove_all_wake_bindings_atomic(
+    root_dir: &Path,
+    group_id: &GroupId,
+    now_unix: i64,
+) -> Result<usize> {
+    let _lock = acquire_state_lock_exclusive(root_dir)?;
+    let mut file = read_pen_wakes_locked(root_dir, group_id)?;
+    if file.bindings.is_empty() {
+        return Ok(0);
+    }
+
+    let delete_keys: Vec<String> = file
+        .bindings
+        .iter()
+        .filter(|(_, rec)| {
+            rec.source == WakeBindingSource::LocalManual && rec.last_seen_config_seq == 0
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+
+    let mut removed_count = 0usize;
+    let mut mutated = false;
+
+    for key in delete_keys {
+        if let Some(mut removed) = file.bindings.remove(&key) {
+            removed.zeroize();
+            removed_count += 1;
+            mutated = true;
+        }
+    }
+
+    for rec in file.bindings.values_mut() {
+        let was_active = rec.state != WakeBindingState::Cleared || rec.secrets.is_some();
+        if was_active {
+            rec.source = WakeBindingSource::PeerPublished;
+            rec.clear_secrets_and_mark_cleared(now_unix);
+            removed_count += 1;
+            mutated = true;
+        }
+    }
+
+    if mutated {
+        if file.bindings.is_empty()
+            && file.published_wakers.is_empty()
+            && file.last_published_config_seq == 0
+        {
+            wipe_pen_wakes_file_locked(root_dir, group_id)?;
+        } else {
+            write_pen_wakes_locked(root_dir, group_id, &file)?;
+        }
+    }
+
+    Ok(removed_count)
 }
 
 /// Wipes secrets and transitions to `Cleared` (preserving `last_seen_config_seq`) for every
@@ -3540,6 +3836,356 @@ mod tests {
         );
         // Active bot_sk remains untouched.
         assert!(state.active_devices().contains_key(&bot_sk.public_key()));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn pr4_store_helpers_monotonic_seq_prune_remove_all_and_secret_free_summary() {
+        use hogman_dag::{
+            AddDeviceOp, DirectorySnapshot, GeneratedRecoveryBundle, GenesisOp, LogOp,
+            PROTOCOL_VERSION, RevokeDeviceOp, SigAlg, UnsignedLogEntry, WrapAlg,
+            compute_key_commit, encrypt_directory, sign_device_pop,
+            sign_genesis_freshness_attestation, wrap_gmk,
+        };
+
+        let root = temp_state_dir("pr4-helpers");
+        let owner_sk = Ed25519SecretKey::generate().unwrap();
+        let (gid, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+            &owner_sk.public_key(),
+            WrapAlg::X25519MlKem768,
+        )
+        .unwrap();
+        let _store = seed_pen(&root, gid, PenLifecycleStatus::Active);
+        let now = 1_760_000_000i64;
+
+        let owner_dev = Ed25519SecretKey::generate().unwrap();
+        let owner_ek = HybridKemKeyPair::generate().unwrap().public_key().unwrap();
+        let waker_active = Ed25519SecretKey::generate().unwrap();
+        let waker_active_ek = HybridKemKeyPair::generate().unwrap().public_key().unwrap();
+        let waker_revoked = Ed25519SecretKey::generate().unwrap();
+        let waker_revoked_ek = HybridKemKeyPair::generate().unwrap().public_key().unwrap();
+        let gmk1 = hogman_dag::Gmk::from_bytes([0x41; 32]);
+        let dir = DirectorySnapshot {
+            pen_name: "PR4 Helpers Pen".to_owned(),
+            pen_slug: "pr4-helpers".to_owned(),
+            ..Default::default()
+        };
+
+        let genesis = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: gid,
+            seq: 1,
+            prev_hash: EntryHash::ZERO,
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: owner_sk.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::Genesis(Box::new(GenesisOp {
+                pk_owner: owner_sk.public_key(),
+                owner_key_alg: SigAlg::Ed25519,
+                pk_recovery: rec_bundle.pk_recovery,
+                recovery_key_alg: SigAlg::Ed25519,
+                ek_recovery: rec_bundle.ek_recovery.clone(),
+                enc_dk_recovery: rec_bundle.enc_dk_recovery,
+                initial_device_pubkey: owner_dev.public_key(),
+                initial_device_key_alg: SigAlg::Ed25519,
+                initial_device_ek: owner_ek.clone(),
+                initial_device_pop: sign_device_pop(&owner_dev, &gid, &owner_ek).unwrap(),
+                initial_device_is_host: false,
+                initial_device_wrap: wrap_gmk(
+                    &gmk1,
+                    &owner_ek,
+                    &gid,
+                    1,
+                    1,
+                    &owner_dev.public_key(),
+                )
+                .unwrap(),
+                recovery_wrap: wrap_gmk(
+                    &gmk1,
+                    &rec_bundle.ek_recovery,
+                    &gid,
+                    1,
+                    1,
+                    &rec_bundle.pk_recovery,
+                )
+                .unwrap(),
+                key_commit: compute_key_commit(&gid, 1, 1, &gmk1),
+                directory: encrypt_directory(&gmk1, &gid, 1, 1, 1, &owner_sk.public_key(), &dir)
+                    .unwrap(),
+                min_sig_alg: SigAlg::Ed25519,
+                min_wrap_alg: WrapAlg::X25519MlKem768,
+                freshness_attestation: sign_genesis_freshness_attestation(
+                    &rec_bundle.sk_recovery,
+                    gid,
+                    now - 60,
+                )
+                .unwrap(),
+                owner_ek_hash: None,
+            })),
+        }
+        .sign(&owner_sk)
+        .unwrap();
+        let mut state = AuthorityState::from_genesis(genesis).unwrap();
+
+        for (sk, ek) in [
+            (&waker_active, &waker_active_ek),
+            (&waker_revoked, &waker_revoked_ek),
+        ] {
+            let add = UnsignedLogEntry {
+                protocol_version: PROTOCOL_VERSION,
+                group_id: gid,
+                seq: state.head_seq() + 1,
+                prev_hash: state.head_hash(),
+                owner_epoch: 1,
+                recovery_epoch: 1,
+                author: owner_sk.public_key(),
+                co_signer: None,
+                sig_alg: SigAlg::Ed25519,
+                wrap_alg: Some(WrapAlg::X25519MlKem768),
+                op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                    device_pubkey: sk.public_key(),
+                    device_key_alg: SigAlg::Ed25519,
+                    device_ek: ek.clone(),
+                    device_pop: sign_device_pop(sk, &gid, ek).unwrap(),
+                    is_host: false,
+                    device_wrap: wrap_gmk(&gmk1, ek, &gid, 1, 1, &sk.public_key()).unwrap(),
+                })),
+            }
+            .sign(&owner_sk)
+            .unwrap();
+            state.apply_entry(add, None).unwrap();
+        }
+
+        // 1. Backwards compatibility: PR 2/PR 3 JSON without `last_published_config_seq` parses cleanly.
+        let legacy_json = serde_json::json!({
+            "version": WAKES_FILE_VERSION,
+            "bindings": {},
+            "published_wakers": [{
+                "waker_device_pubkey_hex": waker_revoked.public_key().to_hex(),
+                "config_seq": 4,
+                "url_host": "hooks.legacy.example",
+                "published_at_unix": now - 10
+            }]
+        });
+        atomic_write_private(
+            &pen_wakes_file_path(&root, &gid),
+            serde_json::to_string_pretty(&legacy_json).unwrap().as_bytes(),
+        )
+        .unwrap();
+        let loaded_legacy = load_pen_wakes_readonly(&root, &gid).unwrap();
+        assert_eq!(loaded_legacy.last_published_config_seq, 0);
+
+        // `allocate_next_publish_config_seq_atomic` picks max(last_published_config_seq, max_waker_seq) + 1 = 5.
+        assert_eq!(allocate_next_publish_config_seq_atomic(&root, &gid).unwrap(), 5);
+        assert_eq!(allocate_next_publish_config_seq_atomic(&root, &gid).unwrap(), 6);
+
+        // `record_published_waker_atomic` advances `last_published_config_seq` when recording higher seq.
+        record_published_waker_atomic(
+            &root,
+            &gid,
+            &waker_active.public_key(),
+            8,
+            "hooks.bot.example",
+            now,
+        )
+        .unwrap();
+        assert_eq!(
+            load_pen_wakes_summary_readonly(&root, &gid)
+                .unwrap()
+                .last_published_config_seq,
+            8
+        );
+
+        // 2. Revoke `waker_revoked` and prune it; active waker & last_published_config_seq stay intact.
+        let gmk2 = hogman_dag::Gmk::from_bytes([0x42; 32]);
+        let revoke = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: gid,
+            seq: state.head_seq() + 1,
+            prev_hash: state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: owner_sk.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::RevokeDevice(Box::new(RevokeDeviceOp {
+                device_pubkey: waker_revoked.public_key(),
+                gmk_epoch: 2,
+                key_commit: compute_key_commit(&gid, 1, 2, &gmk2),
+                recovery_wrap: wrap_gmk(
+                    &gmk2,
+                    &rec_bundle.ek_recovery,
+                    &gid,
+                    1,
+                    2,
+                    &rec_bundle.pk_recovery,
+                )
+                .unwrap(),
+                directory: encrypt_directory(&gmk2, &gid, 1, 2, 2, &owner_sk.public_key(), &dir)
+                    .unwrap(),
+                additional_device_pubkeys: BTreeSet::new(),
+            })),
+        }
+        .sign(&owner_sk)
+        .unwrap();
+        state.apply_entry(revoke, None).unwrap();
+
+        let pruned = prune_revoked_published_wakers_atomic(&root, &gid, &state).unwrap();
+        assert_eq!(pruned.len(), 1);
+        assert_eq!(
+            pruned[0].waker_device_pubkey_hex,
+            waker_revoked.public_key().to_hex()
+        );
+        let after_prune = load_pen_wakes_summary_readonly(&root, &gid).unwrap();
+        assert_eq!(after_prune.published_wakers.len(), 1);
+        assert_eq!(after_prune.last_published_config_seq, 8);
+
+        // 3. Remove active waker from `published_wakers`, then add & remove a `LocalManual` binding:
+        //    dual-role device MUST NOT wipe `wakes.json` because `last_published_config_seq == 8`!
+        assert_eq!(
+            remove_published_wakers_atomic(&root, &gid, &[waker_active.public_key()]).unwrap(),
+            1
+        );
+        let manual_bot = Ed25519SecretKey::generate().unwrap().public_key();
+        set_local_manual_wake_atomic(
+            &root,
+            &gid,
+            &manual_bot,
+            LocalManualWakeInput {
+                secrets: WakeHookSecrets {
+                    target_url:
+                        "https://hooks.summary.example/v1/canary-path-77?k=canary-q-78".to_owned(),
+                    authorization: Some("Bearer wake-test-canary-token-79".to_owned()),
+                    accept: Some("application/vnd.canary-accept+json".to_owned()),
+                    static_body: br#"{"canary":"body-80"}"#.to_vec(),
+                },
+                min_interval_secs: 60,
+                max_per_day: 50,
+                expires_at_unix: Some(now + 3_600),
+            },
+            now,
+        )
+        .unwrap();
+
+        // Secret-free summary projection MUST NOT contain any secret canary in Debug or JSON!
+        let summary = load_pen_wakes_summary_readonly(&root, &gid).unwrap();
+        let summary_dbg = format!("{summary:?}");
+        let summary_json = serde_json::to_string(&summary).unwrap();
+        for canary in [
+            "canary-path-77",
+            "canary-q-78",
+            "wake-test-canary-token-79",
+            "canary-accept",
+            "body-80",
+        ] {
+            assert!(!summary_dbg.contains(canary), "Debug leaked {canary}");
+            assert!(!summary_json.contains(canary), "JSON leaked {canary}");
+        }
+        let manual_sum = summary.bindings.get(&manual_bot.to_hex()).unwrap();
+        assert!(!manual_sum.is_expired(now));
+        assert!(manual_sum.is_expired(now + 3_600));
+        assert_eq!(manual_sum.effective_daily_count(now), 0);
+
+        assert!(remove_wake_binding_atomic(&root, &gid, &manual_bot, now).unwrap());
+        assert!(
+            pen_wakes_file_path(&root, &gid).exists(),
+            "dual-role wakes.json must persist last_published_config_seq floor"
+        );
+        assert_eq!(
+            allocate_next_publish_config_seq_atomic(&root, &gid).unwrap(),
+            9
+        );
+
+        // 4. `remove_all_wake_bindings_atomic`: deletes LocalManual(seq==0), tombstones PeerPublished,
+        //    preserves `last_published_config_seq` and `published_wakers`.
+        let peer_bot = Ed25519SecretKey::generate().unwrap();
+        let peer_cfg = make_signed_upsert(
+            gid,
+            &peer_bot,
+            owner_dev.public_key(),
+            3,
+            "https://hooks.peer.example/v1/trigger",
+            None,
+            60,
+            100,
+            Some(now + 86_400),
+        );
+        ingest_signed_wake_config_atomic(
+            &root,
+            &gid,
+            *peer_bot.public_key().as_bytes(),
+            [9u8; POBOX_ID_LEN],
+            now,
+            now,
+            &peer_cfg,
+        )
+        .unwrap();
+        set_local_manual_wake_atomic(
+            &root,
+            &gid,
+            &manual_bot,
+            LocalManualWakeInput {
+                secrets: WakeHookSecrets {
+                    target_url: "https://hooks.manual.example/v1/trigger".to_owned(),
+                    authorization: None,
+                    accept: None,
+                    static_body: br#"{}"#.to_vec(),
+                },
+                min_interval_secs: 60,
+                max_per_day: 50,
+                expires_at_unix: Some(now + 86_400),
+            },
+            now,
+        )
+        .unwrap();
+        record_published_waker_atomic(
+            &root,
+            &gid,
+            &waker_active.public_key(),
+            9,
+            "hooks.bot.example",
+            now,
+        )
+        .unwrap();
+
+        assert_eq!(remove_all_wake_bindings_atomic(&root, &gid, now).unwrap(), 2);
+        let after_all = load_pen_wakes_readonly(&root, &gid).unwrap();
+        assert!(!after_all.bindings.contains_key(&manual_bot.to_hex()));
+        let tombstone = after_all.bindings.get(&peer_bot.public_key().to_hex()).unwrap();
+        assert_eq!(tombstone.state, WakeBindingState::Cleared);
+        assert!(tombstone.secrets.is_none());
+        assert_eq!(tombstone.last_seen_config_seq, 3);
+        assert_eq!(after_all.last_published_config_seq, 9);
+        assert_eq!(after_all.published_wakers.len(), 1);
+
+        // Fresh pen with only LocalManual(seq==0) wipes wakes.json cleanly on `remove_all`.
+        let gid2 = GroupId([0x77; 32]);
+        let _store2 = seed_pen(&root, gid2, PenLifecycleStatus::Active);
+        set_local_manual_wake_atomic(
+            &root,
+            &gid2,
+            &manual_bot,
+            LocalManualWakeInput {
+                secrets: WakeHookSecrets {
+                    target_url: "https://hooks.wipe.example/v1/trigger".to_owned(),
+                    authorization: None,
+                    accept: None,
+                    static_body: br#"{}"#.to_vec(),
+                },
+                min_interval_secs: 60,
+                max_per_day: 50,
+                expires_at_unix: Some(now + 86_400),
+            },
+            now,
+        )
+        .unwrap();
+        assert_eq!(remove_all_wake_bindings_atomic(&root, &gid2, now).unwrap(), 1);
+        assert!(!pen_wakes_file_path(&root, &gid2).exists());
 
         let _ = fs::remove_dir_all(&root);
     }

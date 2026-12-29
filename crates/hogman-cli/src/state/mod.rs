@@ -98,16 +98,19 @@ pub use types::{
 };
 pub use wakes::{
     LocalManualWakeInput, MAX_PUBLISHED_WAKERS_PER_PEN, MAX_WAKE_BINDINGS_PER_PEN,
-    MAX_WAKES_FILE_BYTES, PenWakesFile, PublishedWakerRecord, RevokedPublishedWaker,
-    WAKE_CIRCUIT_BREAKER_4XX_THRESHOLD, WAKE_CIRCUIT_BREAKER_TRANSIENT_THRESHOLD,
-    WAKES_FILE_VERSION, WakeAuthorityReconcileReport, WakeBindingRecord, WakeBindingSource,
-    WakeBindingState, WakeHookSecrets, WakeIngestApplied, WakeIngestResult, WakeReservation,
-    WakeResultRecorded, WakeSlotMode, WakeSlotRejection, WakeSlotReservation,
+    MAX_WAKES_FILE_BYTES, PenWakesFile, PenWakesSummary, PublishedWakerRecord,
+    RevokedPublishedWaker, WAKE_CIRCUIT_BREAKER_4XX_THRESHOLD,
+    WAKE_CIRCUIT_BREAKER_TRANSIENT_THRESHOLD, WAKES_FILE_VERSION, WakeAuthorityReconcileReport,
+    WakeBindingRecord, WakeBindingSource, WakeBindingState, WakeBindingSummary, WakeHookSecrets,
+    WakeIngestApplied, WakeIngestResult, WakeReservation, WakeResultRecorded, WakeSlotMode,
+    WakeSlotRejection, WakeSlotReservation, allocate_next_publish_config_seq_atomic,
     detect_revoked_published_wakers_readonly, ingest_signed_wake_config_atomic,
-    load_pen_wakes_readonly, pen_wakes_file_path, reconcile_wakes_with_authority_atomic,
-    record_published_waker_atomic, record_wake_result_atomic, remove_wake_binding_atomic,
-    reserve_wake_slot_atomic, reserve_wake_slot_with_authority_atomic,
-    set_local_manual_wake_atomic, trust_wake_binding_atomic,
+    load_pen_wakes_readonly, load_pen_wakes_summary_readonly, pen_wakes_file_path,
+    prune_revoked_published_wakers_atomic, reconcile_wakes_with_authority_atomic,
+    record_published_waker_atomic, record_wake_result_atomic, remove_all_wake_bindings_atomic,
+    remove_published_wakers_atomic, remove_wake_binding_atomic, reserve_wake_slot_atomic,
+    reserve_wake_slot_with_authority_atomic, set_local_manual_wake_atomic,
+    trust_wake_binding_atomic,
 };
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use wakes::purge_revoked_bot_wakes_locked;

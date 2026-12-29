@@ -26,6 +26,7 @@ pub(crate) mod style;
 mod sync;
 mod terminal;
 mod update;
+pub(crate) mod wake;
 
 #[cfg(test)]
 mod tests;
@@ -53,7 +54,7 @@ pub use args::{
     BrowserSetupArgs, BrowserTarget, Cli, CliGameProto, Commands, DeviceCommand, GameCommand,
     HostdCommand, HostdInitConfigArgs, InboxArgs, InboxCommand, InitArgs, KeyCommand, KnockArgs,
     MemberCommand, MsgArgs, NativeHostArgs, PenCommand, RecoverArgs, ServerCommand, ServiceCommand,
-    ShareArgs, ShareCommand,
+    ShareArgs, ShareCommand, WakeCommand,
 };
 pub use events::format_daemon_event_plain;
 pub use kick::execute_kick_with_io;
@@ -560,6 +561,7 @@ fn dispatch_cli_command(
                 }) => pobox::run_inbox_delete(&ctx, pen, sender, msg_id).await,
             }
         }),
+        Commands::Wake { action } => Box::pin(async move { wake::run_wake(&ctx, action).await }),
         Commands::Sync {
             group_id,
             pen,

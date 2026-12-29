@@ -85,6 +85,7 @@ socket2 = "0.6.7"
 # ACME, concurrency, sandboxing, CLI & observability
 instant-acme = { version = "0.8.6", default-features = false, features = ["aws-lc-rs", "hyper-rustls", "rcgen"] }
 cap-std = "4.0.3"
+rustix = { version = "1.1.6", default-features = false, features = ["fs"] }
 dashmap = "6.2.1"
 arc-swap = "1.9.5"
 clap = { version = "4.6.10", features = ["derive", "env"] }

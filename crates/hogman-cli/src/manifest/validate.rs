@@ -35,7 +35,7 @@ use crate::ops::{
     default_hostd_pid_path, default_shares_file_path, default_streams_file_path,
     load_local_shares_file_optional, validate_game_port, validate_identity_headers_for_web_url,
 };
-use crate::state::PenClientRecord;
+use crate::state::{PenClientRecord, pen_has_local_owner_custody_files};
 
 use super::schema::{
     DialManifestEntry, HogmanManifest, ListenerManifestEntry, PenManifest, ShareKindManifest,
@@ -189,6 +189,11 @@ pub(crate) fn validate_platform_constraints(
         let Some(pen) = manifest.pens.get(pen_slug) else {
             continue;
         };
+        if pen.accept_incoming_sends == Some(true) {
+            bail!(
+                "pen '{pen_slug}': accept_incoming_sends is not yet supported on Windows (pending I-156 named-pipe IPC, native reparse-point confinement, and Mark-of-the-Web)"
+            );
+        }
         if !pen.listeners.is_empty() {
             let names: Vec<&str> = pen.listeners.keys().map(String::as_str).collect();
             bail!(
@@ -249,6 +254,7 @@ pub enum ElevationFlag {
     AllowLanIdentityHeaders,
     AllowSensitivePort,
     AllowLoopbackIdentityHeaders,
+    AcceptIncomingSendsOnOwnerVault,
 }
 
 impl ElevationFlag {
@@ -258,6 +264,7 @@ impl ElevationFlag {
             Self::AllowLanIdentityHeaders => "allow_lan_identity_headers",
             Self::AllowSensitivePort => "allow_sensitive_port",
             Self::AllowLoopbackIdentityHeaders => "allow_loopback_identity_headers",
+            Self::AcceptIncomingSendsOnOwnerVault => "accept_incoming_sends",
         }
     }
 }
@@ -285,6 +292,8 @@ pub struct PenPlan {
     pub desired_display_overrides: BTreeMap<String, String>,
     pub desired_port_overrides: BTreeMap<String, u16>,
     pub desired_host_entries: Vec<HostShareEntry>,
+    pub desired_accept_incoming_sends: Option<bool>,
+    pub accept_incoming_sends_changed: bool,
     pub shares_changed: bool,
     pub streams_changed: bool,
     pub dials_changed: bool,
@@ -298,7 +307,8 @@ pub struct PenPlan {
 
 impl PenPlan {
     pub fn has_any_change(&self) -> bool {
-        self.shares_changed
+        self.accept_incoming_sends_changed
+            || self.shares_changed
             || self.streams_changed
             || self.dials_changed
             || self.published_metadata_changed
@@ -902,6 +912,49 @@ pub(crate) fn build_and_validate_pen_plan(
         }
     }
 
+    // Persistent `accept_incoming_sends` diff & owner-vault elevation gate (`@swinherd` `#6272` Must-Fix #1).
+    let desired_accept_incoming_sends = match pen_manifest.accept_incoming_sends {
+        Some(v) => Some(v),
+        None if prune => Some(false),
+        None => None,
+    };
+    let accept_incoming_sends_changed = desired_accept_incoming_sends
+        .is_some_and(|desired| desired != rec.accept_incoming_sends);
+    if let Some(desired) = desired_accept_incoming_sends {
+        if accept_incoming_sends_changed {
+            diff_items.push(PlanDiffItem {
+                op: PlanDiffOp::Update,
+                category: "send",
+                name: "accept_incoming_sends".to_owned(),
+                detail: format!("{} -> {desired}", rec.accept_incoming_sends),
+                target_badge: None,
+                newly_added_folder_or_lan: None,
+            });
+            if !rec.accept_incoming_sends
+                && desired
+                && (rec.owner_vault_sealed
+                    || pen_has_local_owner_custody_files(state_dir, &group_id))
+            {
+                elevations.push(ElevationItem {
+                    pen_slug: pen_slug.clone(),
+                    resource: "pen:accept_incoming_sends".to_owned(),
+                    flag: ElevationFlag::AcceptIncomingSendsOnOwnerVault,
+                    reason: "enabling persistent ALPN_SEND (false -> true) on a device holding an HGO1 owner vault exposes an always-on inbound QUIC listener".to_owned(),
+                    effective_target: "accept_incoming_sends = true".to_owned(),
+                });
+            }
+        } else if pen_manifest.accept_incoming_sends.is_some() {
+            diff_items.push(PlanDiffItem {
+                op: PlanDiffOp::Unchanged,
+                category: "send",
+                name: "accept_incoming_sends".to_owned(),
+                detail: format!("{desired}"),
+                target_badge: None,
+                newly_added_folder_or_lan: None,
+            });
+        }
+    }
+
     // 8. Check whether published SignedHostShares metadata differs from cached published state.
     let current_gmk_epoch = authority_state.gmk_epoch();
     let cached_entries = rec.cached_host_shares.get(&device_pubkey);
@@ -984,6 +1037,8 @@ pub(crate) fn build_and_validate_pen_plan(
         desired_display_overrides: next_display_overrides,
         desired_port_overrides: next_port_overrides,
         desired_host_entries,
+        desired_accept_incoming_sends,
+        accept_incoming_sends_changed,
         shares_changed,
         streams_changed,
         dials_changed,

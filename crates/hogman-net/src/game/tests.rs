@@ -364,17 +364,42 @@ async fn fric024_pre_qnt_handshake_error_retries_once_and_single_qnt_window_is_n
 
     // Case 1: Server refuses Attempt 1 pre-QNT (`incoming.refuse()`), then accepts Attempt 2.
     // Client MUST retry once with remaining budget and succeed on Attempt 2.
-    let incoming_count = Arc::new(AtomicUsize::new(0));
-    let incoming_count_srv = Arc::clone(&incoming_count);
+    //
+    // Note (I-164): Under `rustls/prefer-post-quantum` (`X25519MLKEM768`), a QUIC ClientHello
+    // spans 2 Initial UDP datagrams. Calling `first.refuse()` removes Attempt 1's DCID from
+    // `noq`'s incoming table immediately; on stacks that deliver loopback datagrams one packet
+    // at a time (such as Windows IOCP), Packet 2 of Attempt 1 can arrive *after* `first.refuse()`
+    // and surface as a second, incomplete `Incoming` that will never complete a handshake.
+    // Like production `PenInboundRouter`/`HostdServer`, drive post-refuse accepts concurrently
+    // so an orphaned trailing fragment from Attempt 1 never blocks accepting Attempt 2.
+    let refused_count = Arc::new(AtomicUsize::new(0));
+    let completed_count = Arc::new(AtomicUsize::new(0));
+    let refused_count_srv = Arc::clone(&refused_count);
+    let completed_count_srv = Arc::clone(&completed_count);
     let srv_ep1 = server_ep.clone();
     let srv_task1 = tokio::spawn(async move {
         let first = srv_ep1.endpoint().accept().await.unwrap();
-        incoming_count_srv.fetch_add(1, Ordering::SeqCst);
+        refused_count_srv.fetch_add(1, Ordering::SeqCst);
         first.refuse();
 
-        let second = srv_ep1.endpoint().accept().await.unwrap();
-        incoming_count_srv.fetch_add(1, Ordering::SeqCst);
-        let conn = second.await.unwrap();
+        let mut handshakes = tokio::task::JoinSet::new();
+        let conn = loop {
+            tokio::select! {
+                inc = srv_ep1.endpoint().accept() => {
+                    let Some(inc) = inc else {
+                        panic!("server endpoint closed before Attempt 2 completed");
+                    };
+                    handshakes.spawn(async move { inc.await });
+                }
+                Some(res) = handshakes.join_next(), if !handshakes.is_empty() => {
+                    if let Ok(Ok(conn)) = res {
+                        break conn;
+                    }
+                }
+            }
+        };
+        handshakes.abort_all();
+        completed_count_srv.fetch_add(1, Ordering::SeqCst);
         enforce_server_direct_only(&conn).await.unwrap();
         let _ = tokio::time::timeout(Duration::from_secs(2), conn.closed()).await;
     });
@@ -388,12 +413,17 @@ async fn fric024_pre_qnt_handshake_error_retries_once_and_single_qnt_window_is_n
     .expect("pre-QNT refused handshake must retry once and succeed on attempt 2");
     assert!(is_direct_selected(&conn));
     assert_eq!(
-        incoming_count.load(Ordering::SeqCst),
-        2,
-        "expected exactly 1 pre-QNT retry (2 total handshakes)"
+        refused_count.load(Ordering::SeqCst),
+        1,
+        "expected exactly 1 refused pre-QNT handshake"
     );
     conn.close(0u32.into(), b"done");
     srv_task1.await.unwrap();
+    assert_eq!(
+        completed_count.load(Ordering::SeqCst),
+        1,
+        "expected exactly 1 completed handshake on retry (2 total handshakes)"
+    );
 
     // Case 2: Server delays accepting Attempt 1 past half of `total_timeout` (450 ms of 900 ms).
     // Without the old 50%/2.5 s split, Attempt 1 must NOT be killed mid-flight and server must

@@ -161,6 +161,69 @@ pub enum DaemonEvent {
         url_host: String,
         config_seq: u64,
     },
+    /// Host-only notification when a direct P2P file/folder transfer offer arrives (`#6178`).
+    ///
+    /// Strictly excluded from `api.sock` `/v1/events` (`is_api_visible() == false`, `#5608`).
+    TransferOfferReceived {
+        pen: String,
+        group_id: String,
+        transfer_id: String,
+        sender_peer_id: String,
+        /// `"file" | "folder"`
+        kind: String,
+        root_name: String,
+        file_count: u32,
+        total_bytes: u64,
+        expires_at_unix: i64,
+    },
+    /// Host-only throttled progress update (`>= 250 ms` or file boundaries) for an active transfer.
+    ///
+    /// Strictly excluded from `api.sock` `/v1/events` (`is_api_visible() == false`, `#5608`).
+    TransferProgress {
+        pen: String,
+        group_id: String,
+        transfer_id: String,
+        /// `"inbound" | "outbound"`
+        direction: String,
+        files_done: u32,
+        file_count: u32,
+        bytes_done: u64,
+        total_bytes: u64,
+    },
+    /// Host-only completion notice for a verified direct P2P transfer (never carries host paths).
+    ///
+    /// Strictly excluded from `api.sock` `/v1/events` (`is_api_visible() == false`, `#5608`).
+    TransferCompleted {
+        pen: String,
+        group_id: String,
+        transfer_id: String,
+        /// `"inbound" | "outbound"`
+        direction: String,
+        files_verified: u32,
+        bytes_verified: u64,
+    },
+    /// Host-only failure notice for a direct P2P transfer carrying strictly fixed reason tokens.
+    ///
+    /// Strictly excluded from `api.sock` `/v1/events` (`is_api_visible() == false`, `#5608`).
+    TransferFailed {
+        pen: String,
+        group_id: String,
+        transfer_id: String,
+        /// `"inbound" | "outbound"`
+        direction: String,
+        reason: String,
+    },
+    /// Host-only decline notice for a direct P2P transfer offer carrying strictly fixed reason tokens.
+    ///
+    /// Strictly excluded from `api.sock` `/v1/events` (`is_api_visible() == false`, `#5608`).
+    TransferDeclined {
+        pen: String,
+        group_id: String,
+        transfer_id: String,
+        /// `"inbound" | "outbound"`
+        direction: String,
+        reason: String,
+    },
 }
 
 impl DaemonEvent {
@@ -179,7 +242,12 @@ impl DaemonEvent {
             | Self::WakeConfigReceived { pen, .. }
             | Self::WakeConfigRotated { pen, .. }
             | Self::WakeCircuitBreakerTripped { pen, .. }
-            | Self::WakeRotationRequired { pen, .. } => pen,
+            | Self::WakeRotationRequired { pen, .. }
+            | Self::TransferOfferReceived { pen, .. }
+            | Self::TransferProgress { pen, .. }
+            | Self::TransferCompleted { pen, .. }
+            | Self::TransferFailed { pen, .. }
+            | Self::TransferDeclined { pen, .. } => pen,
         }
     }
 
@@ -198,7 +266,12 @@ impl DaemonEvent {
             | Self::WakeConfigReceived { group_id, .. }
             | Self::WakeConfigRotated { group_id, .. }
             | Self::WakeCircuitBreakerTripped { group_id, .. }
-            | Self::WakeRotationRequired { group_id, .. } => group_id,
+            | Self::WakeRotationRequired { group_id, .. }
+            | Self::TransferOfferReceived { group_id, .. }
+            | Self::TransferProgress { group_id, .. }
+            | Self::TransferCompleted { group_id, .. }
+            | Self::TransferFailed { group_id, .. }
+            | Self::TransferDeclined { group_id, .. } => group_id,
         }
     }
 
@@ -218,6 +291,11 @@ impl DaemonEvent {
             Self::WakeConfigRotated { .. } => "wake_config_rotated",
             Self::WakeCircuitBreakerTripped { .. } => "wake_circuit_breaker_tripped",
             Self::WakeRotationRequired { .. } => "wake_rotation_required",
+            Self::TransferOfferReceived { .. } => "transfer_offer_received",
+            Self::TransferProgress { .. } => "transfer_progress",
+            Self::TransferCompleted { .. } => "transfer_completed",
+            Self::TransferFailed { .. } => "transfer_failed",
+            Self::TransferDeclined { .. } => "transfer_declined",
         }
     }
 
@@ -245,7 +323,12 @@ impl DaemonEvent {
             | Self::WakeConfigReceived { .. }
             | Self::WakeConfigRotated { .. }
             | Self::WakeCircuitBreakerTripped { .. }
-            | Self::WakeRotationRequired { .. } => false,
+            | Self::WakeRotationRequired { .. }
+            | Self::TransferOfferReceived { .. }
+            | Self::TransferProgress { .. }
+            | Self::TransferCompleted { .. }
+            | Self::TransferFailed { .. }
+            | Self::TransferDeclined { .. } => false,
         }
     }
 }

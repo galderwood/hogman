@@ -740,6 +740,42 @@ mod darwin {
         })
     }
 
+    /// Stamps macOS Gatekeeper `com.apple.quarantine` (`"0081;<8-hex-unix-ts>;Hogman;"`)
+    /// directly onto an already-open regular file or directory file descriptor via
+    /// `libc::fsetxattr` (zero path TOCTOU).
+    ///
+    /// Fails closed returning `Err(io::Error::last_os_error())` if `fsetxattr` fails.
+    #[allow(unsafe_code)]
+    pub fn stamp_quarantine_fd(
+        fd: std::os::fd::BorrowedFd<'_>,
+        timestamp_secs: u64,
+    ) -> std::io::Result<()> {
+        use std::os::fd::AsRawFd;
+
+        let val = format!("0081;{timestamp_secs:08x};Hogman;");
+        let bytes = val.as_bytes();
+        // SAFETY:
+        // - `fd` is a valid borrowed file descriptor for the duration of this call.
+        // - `c"com.apple.quarantine".as_ptr()` is a static NUL-terminated C string.
+        // - `bytes.as_ptr()` is valid for reads of `bytes.len()` bytes.
+        // - `position = 0` and `options = 0` are valid for `com.apple.quarantine` on regular
+        //   files and directories.
+        let rc = unsafe {
+            libc::fsetxattr(
+                fd.as_raw_fd(),
+                c"com.apple.quarantine".as_ptr(),
+                bytes.as_ptr().cast::<libc::c_void>(),
+                bytes.len(),
+                0,
+                0,
+            )
+        };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
     #[cfg(test)]
     mod tests {
         use std::io::Write;
@@ -1247,11 +1283,81 @@ mod darwin {
             );
             drop(reuseaddr_wild);
         }
+
+        #[allow(unsafe_code)]
+        fn read_quarantine_xattr_fd(fd: std::os::fd::BorrowedFd<'_>) -> std::io::Result<String> {
+            let mut buf = [0u8; 256];
+            // SAFETY: `fd` is a live borrowed FD, `c"com.apple.quarantine"` is NUL-terminated,
+            // and `buf` is writable for `buf.len()` bytes.
+            let n = unsafe {
+                libc::fgetxattr(
+                    fd.as_raw_fd(),
+                    c"com.apple.quarantine".as_ptr(),
+                    buf.as_mut_ptr().cast::<libc::c_void>(),
+                    buf.len(),
+                    0,
+                    0,
+                )
+            };
+            if n < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let raw = &buf[..n as usize];
+            Ok(String::from_utf8(raw.to_vec()).expect("quarantine xattr must be UTF-8"))
+        }
+
+        #[test]
+        fn stamp_quarantine_fd_sets_exact_xattr_on_regular_file_and_directory_fd() {
+            use std::os::fd::AsFd;
+            use std::os::unix::fs::OpenOptionsExt;
+
+            let unique = format!(
+                "hogman-darwin-proc-quarantine-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            );
+            let tmp_dir = std::env::temp_dir().join(unique);
+            std::fs::create_dir(&tmp_dir).expect("create temp dir");
+
+            let ts: u64 = 0x6789_abcd;
+            let expected = format!("0081;{ts:08x};Hogman;");
+
+            // 1. Regular file FD
+            let file_path = tmp_dir.join("payload.bin");
+            let file = std::fs::OpenOptions::new()
+                .create_new(true)
+                .read(true)
+                .write(true)
+                .open(&file_path)
+                .expect("create temp file");
+            stamp_quarantine_fd(file.as_fd(), ts).expect("stamp_quarantine_fd on file");
+            let got_file = read_quarantine_xattr_fd(file.as_fd()).expect("fgetxattr on file");
+            assert_eq!(got_file, expected);
+
+            // 2. Directory FD (`O_RDONLY | O_DIRECTORY | O_NOFOLLOW`)
+            let folder_path = tmp_dir.join("received-folder");
+            std::fs::create_dir(&folder_path).expect("create received folder");
+            let dir_fd = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(&folder_path)
+                .expect("open directory fd");
+            stamp_quarantine_fd(dir_fd.as_fd(), ts).expect("stamp_quarantine_fd on dir");
+            let got_dir = read_quarantine_xattr_fd(dir_fd.as_fd()).expect("fgetxattr on dir");
+            assert_eq!(got_dir, expected);
+
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
     }
 }
 
 #[cfg(target_os = "macos")]
-pub use darwin::{effective_uid, verify_same_uid_tcp_peer, verify_same_uid_udp_peer};
+pub use darwin::{
+    effective_uid, stamp_quarantine_fd, verify_same_uid_tcp_peer, verify_same_uid_udp_peer,
+};
 
 #[cfg(test)]
 mod tests {

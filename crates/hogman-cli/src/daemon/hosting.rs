@@ -1005,8 +1005,8 @@ impl DaemonInner {
 
         let state_dir = self.config.state_dir.clone();
         let gid = *group_id;
-        let (shares_file, streams_file, dials_file) = tokio::task::spawn_blocking(
-            move || -> anyhow::Result<(LocalSharesFile, LocalStreamsFile, LocalDialsFile)> {
+        let (shares_file, streams_file, dials_file, accept_incoming_sends) = tokio::task::spawn_blocking(
+            move || -> anyhow::Result<(LocalSharesFile, LocalStreamsFile, LocalDialsFile, bool)> {
                 let shares_path = ops::default_shares_file_path(&state_dir, &gid);
                 let streams_path = ops::default_streams_file_path(&state_dir, &gid);
                 let dials_path = default_dials_file_path(&state_dir, &gid);
@@ -1016,7 +1016,11 @@ impl DaemonInner {
                     .unwrap_or_default();
                 let dials = LocalDialsFile::load_from_file_optional(&dials_path)?
                     .unwrap_or_default();
-                Ok((shares, streams, dials))
+                let accept_sends = ClientStore::open_readonly(state_dir)
+                    .ok()
+                    .and_then(|s| s.get_pen(&gid).map(|r| r.accept_incoming_sends))
+                    .unwrap_or(false);
+                Ok((shares, streams, dials, accept_sends))
             },
         )
         .await
@@ -1048,7 +1052,7 @@ impl DaemonInner {
         };
         if let Some(hostd) = hostd_opt {
             hostd.reload_shares().await?;
-            if let Some(router) = inbound_router_opt {
+            if let Some(ref router) = inbound_router_opt {
                 router.sync_hosting_alpns_now();
             }
             self.reload_persistent_streams_for_pen(group_id).await?;
@@ -1056,6 +1060,13 @@ impl DaemonInner {
             self.reload_persistent_streams_for_pen(group_id).await?;
             if !shares_file.shares.is_empty() {
                 self.reconcile_stream_host_for_pen(group_id).await;
+            }
+        }
+        if let Some(router) = inbound_router_opt {
+            let _ = router.set_send_persistent_enabled(accept_incoming_sends);
+            #[cfg(unix)]
+            if !accept_incoming_sends {
+                self.transfer_manager.clear_pending_offers_for_pen(group_id);
             }
         }
 

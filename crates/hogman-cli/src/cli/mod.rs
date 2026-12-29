@@ -18,6 +18,7 @@ pub(crate) use self::pen::{RecoverCliOptions, format_recovery_audit_summary, run
 pub mod pobox;
 mod proxy_url;
 pub(crate) mod runtime;
+pub mod send;
 mod server;
 mod service;
 pub(crate) mod share;
@@ -55,8 +56,8 @@ pub use args::{
     ApplyArgs, BrowserSetupArgs, BrowserTarget, Cli, CliGameProto, Commands, DeviceCommand,
     DialArgs, DialCommand, ExportArgs, GameCommand, HostdCommand, HostdInitConfigArgs, InboxArgs,
     InboxCommand, InitArgs, KeyCommand, KnockArgs, ListenArgs, ListenCommand, MemberCommand,
-    MsgArgs, NativeHostArgs, PenCommand, RecoverArgs, ServerCommand, ServiceCommand, ShareArgs,
-    ShareCommand, WakeCommand,
+    MsgArgs, NativeHostArgs, PenCommand, ReceiveArgs, ReceiveCommand, RecoverArgs, SendArgs,
+    ServerCommand, ServiceCommand, ShareArgs, ShareCommand, WakeCommand,
 };
 pub use events::format_daemon_event_plain;
 pub use kick::execute_kick_with_io;
@@ -737,6 +738,8 @@ fn dispatch_cli_command(
         }
         Commands::Apply(args) => Box::pin(async move { manifest::run_apply(&ctx, args).await }),
         Commands::Export(args) => Box::pin(async move { manifest::run_export(&ctx, args) }),
+        Commands::Send(args) => Box::pin(async move { send::run_send(&ctx, args).await }),
+        Commands::Receive(args) => Box::pin(async move { send::run_receive(&ctx, args).await }),
         Commands::Vt100 { pen, refresh_secs } => Box::pin(async move {
             if ctx.json {
                 bail!(

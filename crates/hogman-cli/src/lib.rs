@@ -19,6 +19,7 @@ pub mod ops;
 pub mod pac;
 pub mod peer_uid;
 pub mod registry_client;
+pub mod send;
 pub mod service;
 pub mod state;
 pub mod stream_forward;

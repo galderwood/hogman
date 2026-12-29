@@ -895,6 +895,11 @@ async fn apply_single_pen(
                 updated_rec.is_host = ctx.state.is_host_active(&device_pubkey);
             }
             updated_rec.gmk_epoch = current_gmk_epoch;
+            if let Some(desired_send) = ctx.plan.desired_accept_incoming_sends
+                && ctx.plan.accept_incoming_sends_changed
+            {
+                updated_rec.accept_incoming_sends = desired_send;
+            }
             Ok(())
         },
         |updated_rec, _root_dir| {
@@ -1098,6 +1103,18 @@ async fn run_phase3_rollback(
     let _ = restore_file_bytes(dials_path, prev_dials_bytes);
     let _ = restore_file_bytes(shares_path, prev_shares_bytes);
     let _ = restore_file_bytes(streams_path, prev_streams_bytes);
+    if ctx.plan.accept_incoming_sends_changed {
+        let prev_send = ctx.rec.accept_incoming_sends;
+        let _ = store.mutate_pen_with_log_if_current_and_locked_post_commit(
+            &gid,
+            &ctx.state,
+            |rec| {
+                rec.accept_incoming_sends = prev_send;
+                Ok(())
+            },
+            |_, _| Ok(()),
+        );
+    }
 
     #[cfg(unix)]
     if let Some(sock) = daemon_ipc_sock {

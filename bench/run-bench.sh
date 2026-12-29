@@ -14,8 +14,13 @@
 #     <-> bench-client (10.200.3.2/24)
 #
 # Safety guarantees:
+#   - No-uplink 4-namespace RFC 1918 topology is the primary isolation boundary.
 #   - Fails closed BEFORE touching namespaces if any registry/relay/apex targets
-#     production (`hogman.network`, `hogpen.network`, `hogman-1`, `derp1`).
+#     production (`hogman.network`, `hogpen.network`, `hogman-1`, `derp1`) or
+#     uses a public / RFC 6598 CGNAT IP literal.
+#   - Fails closed if any `bench-*` namespace already exists unless `--force-clean`
+#     is explicitly passed; `trap cleanup EXIT` only deletes namespaces created
+#     by the current run.
 #   - Generates all WireGuard keys, CA/leaf certs, and throwaway HOGMAN_STATE_DIRs
 #     strictly at runtime in a private temp dir wiped by `trap cleanup EXIT`.
 #
@@ -48,11 +53,12 @@ MTU=1500
 UDP_BYTES=""
 OUT_DIR=""
 DRY_RUN=0
+FORCE_CLEAN=0
 
 # Runtime state cleaned up unconditionally by trap cleanup EXIT.
 TMP_DIR=""
-NETNS_CREATED=0
-NETNS_HOSTS_CREATED=0
+CREATED_NETNS=()
+CREATED_NETNS_HOSTS=()
 CHILD_PIDS=()
 
 # Network namespace names (isolated prefix).
@@ -111,6 +117,7 @@ Options:
   --mtu <bytes>                    WAN transit MTU: 1500 or 1280 (default: 1500)
   --udp-bytes <bytes>              UDP datagram payload bytes (default: 1300 for MTU 1500, 1200 for MTU 1280)
   --out-dir <dir>                  Output directory for results.jsonl, summary.md, summary.json
+  --force-clean                    Remove pre-existing bench-* namespaces before setup (default: fail closed)
   --dry-run                        Verify safety guards, parse options, print plan without root/netns
   -h, --help                       Show this help message
 EOF
@@ -164,16 +171,16 @@ cleanup() {
     done
   fi
 
-  if [ "$NETNS_CREATED" -eq 1 ]; then
-    local ns
-    for ns in "$NS_CLIENT" "$NS_NAT" "$NS_WAN" "$NS_HOST"; do
-      ip netns del "$ns" 2>/dev/null || true
+  if [ "${#CREATED_NETNS[@]}" -gt 0 ]; then
+    local i
+    for ((i = ${#CREATED_NETNS[@]} - 1; i >= 0; i--)); do
+      ip netns del "${CREATED_NETNS[$i]}" 2>/dev/null || true
     done
   fi
 
-  if [ "$NETNS_HOSTS_CREATED" -eq 1 ]; then
+  if [ "${#CREATED_NETNS_HOSTS[@]}" -gt 0 ]; then
     local ns
-    for ns in "$NS_CLIENT" "$NS_NAT" "$NS_WAN" "$NS_HOST"; do
+    for ns in "${CREATED_NETNS_HOSTS[@]}"; do
       rm -rf "/etc/netns/$ns" 2>/dev/null || true
     done
   fi
@@ -281,6 +288,10 @@ while [ "$#" -gt 0 ]; do
       [ "$#" -ge 2 ] || die "--out-dir requires a value"
       OUT_DIR="$2"
       shift 2
+      ;;
+    --force-clean)
+      FORCE_CLEAN=1
+      shift
       ;;
     --dry-run)
       DRY_RUN=1
@@ -401,7 +412,63 @@ profile_params() {
   esac
 }
 
+# Helper: return 0 if namespace exists in `ip netns list`, 1 if absent, 2 on error.
+netns_exists() {
+  local target="$1"
+  local out existing line
+  out="$(ip netns list 2>/dev/null)" || return 2
+  existing="$(printf '%s\n' "$out" | awk 'NF {print $1}')"
+  [ -n "$existing" ] || return 1
+  while IFS= read -r line; do
+    if [ "$line" = "$target" ]; then
+      return 0
+    fi
+  done <<EOF_NETNS
+$existing
+EOF_NETNS
+  return 1
+}
+
+# Fail closed if any bench-* namespace already exists unless --force-clean is set.
+check_preexisting_netns() {
+  if ! command -v ip >/dev/null 2>&1; then
+    if [ "$DRY_RUN" -eq 1 ]; then
+      return 0
+    fi
+    die "missing required tool: ip"
+  fi
+
+  local out existing ns line
+  if ! out="$(ip netns list 2>/dev/null)"; then
+    if [ "$DRY_RUN" -eq 1 ]; then
+      return 0
+    fi
+    die "failed to list existing network namespaces via 'ip netns list'"
+  fi
+  existing="$(printf '%s\n' "$out" | awk 'NF {print $1}')"
+  [ -n "$existing" ] || return 0
+
+  for ns in "$NS_HOST" "$NS_WAN" "$NS_NAT" "$NS_CLIENT"; do
+    while IFS= read -r line; do
+      if [ "$line" = "$ns" ]; then
+        if [ "$FORCE_CLEAN" -ne 1 ]; then
+          die "refusing to destroy pre-existing netns '$ns'; pass --force-clean to remove stale bench namespaces"
+        fi
+      fi
+    done <<EOF_NETNS
+$existing
+EOF_NETNS
+  done
+}
+
 if [ "$DRY_RUN" -eq 1 ]; then
+  if [ "$(uname -s)" = "Linux" ]; then
+    check_preexisting_netns
+  fi
+  FORCE_CLEAN_LABEL="false"
+  if [ "$FORCE_CLEAN" -eq 1 ]; then
+    FORCE_CLEAN_LABEL="true"
+  fi
   cat <<EOF
 Hogman Netns Benchmark Suite — DRY RUN (safety-check: PASSED)
 
@@ -419,6 +486,7 @@ Configuration:
   mtu:          $MTU
   udp_bytes:    $UDP_BYTES
   out_dir:      $OUT_DIR
+  force_clean:  $FORCE_CLEAN_LABEL
   hogman_bin:   ${HOGMAN_BIN:-<unused>}
   registry_url: ${REGISTRY_URL:-<unused>}
   relay_url:    ${RELAY_URL:-<unused>}
@@ -462,6 +530,9 @@ if csv_contains "$SYSTEMS" "hogman"; then
   require_cmd openssl
   [ -x "$HOGMAN_BIN" ] || die "hogman binary is not executable: $HOGMAN_BIN"
 fi
+
+# Fail closed before creating temp dirs or touching namespaces if stale bench-* namespaces exist.
+check_preexisting_netns
 
 TMP_DIR="$(mktemp -d /tmp/hogman-bench-XXXXXX)"
 chmod 0700 "$TMP_DIR"
@@ -508,31 +579,46 @@ setup_netns_hosts() {
   fi
 
   local ns
-  for ns in "$NS_HOST" "$NS_WAN" "$NS_NAT" "$NS_CLIENT"; do
-    mkdir -p "/etc/netns/$ns"
-    {
-      echo "127.0.0.1 localhost"
-      echo "::1 localhost"
-      if [ -n "$reg_host" ] && [ -n "$REGISTRY_IP" ]; then
-        echo "$REGISTRY_IP $reg_host"
-      fi
-      if [ -n "$rel_host" ] && [ -n "$RELAY_IP" ] && [ "$rel_host" != "$reg_host" ]; then
-        echo "$RELAY_IP $rel_host"
-      fi
-    } > "/etc/netns/$ns/hosts"
-  done
-  NETNS_HOSTS_CREATED=1
+  if [ "${#CREATED_NETNS[@]}" -gt 0 ]; then
+    for ns in "${CREATED_NETNS[@]}"; do
+      mkdir -p "/etc/netns/$ns"
+      CREATED_NETNS_HOSTS+=("$ns")
+      {
+        echo "127.0.0.1 localhost"
+        echo "::1 localhost"
+        if [ -n "$reg_host" ] && [ -n "$REGISTRY_IP" ]; then
+          echo "$REGISTRY_IP $reg_host"
+        fi
+        if [ -n "$rel_host" ] && [ -n "$RELAY_IP" ] && [ "$rel_host" != "$reg_host" ]; then
+          echo "$RELAY_IP $rel_host"
+        fi
+      } > "/etc/netns/$ns/hosts"
+    done
+  fi
 }
 
 setup_topology() {
+  check_preexisting_netns
+
   log "Creating 4-namespace RFC 1918 (10.200.0.0/16) topology"
-  local ns
+  local ns rc
   for ns in "$NS_CLIENT" "$NS_NAT" "$NS_WAN" "$NS_HOST"; do
-    ip netns del "$ns" 2>/dev/null || true
+    rc=0
+    netns_exists "$ns" || rc=$?
+    if [ "$rc" -eq 2 ]; then
+      die "failed to list existing network namespaces via 'ip netns list'"
+    elif [ "$rc" -eq 0 ]; then
+      if [ "$FORCE_CLEAN" -ne 1 ]; then
+        die "refusing to destroy pre-existing netns '$ns'; pass --force-clean to remove stale bench namespaces"
+      fi
+      log "Removing pre-existing namespace '$ns' (--force-clean)"
+      ip netns del "$ns"
+      rm -rf "/etc/netns/$ns" 2>/dev/null || true
+    fi
     ip netns add "$ns"
+    CREATED_NETNS+=("$ns")
     ip netns exec "$ns" ip link set lo up
   done
-  NETNS_CREATED=1
   setup_netns_hosts
 
   # Link 1: bench-host <-> bench-wan

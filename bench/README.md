@@ -62,9 +62,10 @@ You also need:
 
 ## Safety Boundaries
 
-- **Fail-closed production guard:** `bench/run-bench.sh` runs `bench/workload.py safety-check` before touching root or namespaces. Any URL or `--apex` matching `hogman.network`, `hogpen.network`, `hogman-1`, or `derp1` (any case or subdomain) is rejected with a non-zero exit code.
+- **No-uplink namespace topology (primary isolation safety property):** the four benchmark namespaces (`bench-host`, `bench-wan`, `bench-nat`, `bench-client`) are wired strictly to each other over private RFC 1918 (`10.200.0.0/16`) veth links with no external uplink or route into the host's root namespace. **The no-uplink namespace topology is the primary isolation safety property** — operators must never add a root-namespace route or NAT uplink to reach staging or production.
+- **Fail-closed production & public-IP guard:** `bench/run-bench.sh` runs `bench/workload.py safety-check` before touching root or namespaces. Any URL or `--apex` matching `hogman.network`, `hogpen.network`, `hogman-1`, or `derp1` (any case or subdomain), or any IP literal outside loopback (`127.0.0.0/8`, `::1`), RFC 1918 private (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), and RFC 5737 test-net (`192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`) — including public IPv4/IPv6 literals and RFC 6598 CGNAT addresses — is rejected with a non-zero exit code.
 - **No committed secrets or overlay IPs:** all WireGuard keypairs, bench CA/leaf certs, and throwaway `HOGMAN_STATE_DIR` pens are generated strictly at runtime under `/tmp/hogman-bench-XXXXXX` (mode `0700`) and removed unconditionally by `trap cleanup EXIT`.
-- **Namespace cleanup:** `trap cleanup EXIT` always kills child processes, deletes `bench-host`, `bench-wan`, `bench-nat`, and `bench-client`, and removes `/etc/netns/bench-*`.
+- **Pre-existing namespace guard & scoped cleanup:** `bench/run-bench.sh` checks `ip netns list` before setup (and during Linux `--dry-run`) and fails closed if any `bench-host`, `bench-wan`, `bench-nat`, or `bench-client` namespace already exists unless `--force-clean` is explicitly passed. `trap cleanup EXIT` kills child processes and only deletes namespaces and `/etc/netns/bench-*` directories created by the current run, so a fail-closed abort never destroys pre-existing namespaces.
 
 ## Running the Benchmark
 

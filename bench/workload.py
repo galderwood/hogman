@@ -24,6 +24,7 @@ import datetime
 import hashlib
 import http.client
 import http.server
+import ipaddress
 import json
 import math
 import os
@@ -66,6 +67,22 @@ FORBIDDEN_PROD_LABELS: Tuple[str, ...] = (
     "derp1",
 )
 ALLOWED_URL_SCHEMES = frozenset({"http", "https"})
+
+# Fail-closed IP literal allowlist: loopback, RFC 1918 private, and RFC 5737 test-net only.
+ALLOWED_IPV4_NETWORKS: Tuple[ipaddress.IPv4Network, ...] = (
+    ipaddress.IPv4Network("127.0.0.0/8"),
+    ipaddress.IPv4Network("10.0.0.0/8"),
+    ipaddress.IPv4Network("172.16.0.0/12"),
+    ipaddress.IPv4Network("192.168.0.0/16"),
+    ipaddress.IPv4Network("192.0.2.0/24"),
+    ipaddress.IPv4Network("198.51.100.0/24"),
+    ipaddress.IPv4Network("203.0.113.0/24"),
+)
+ALLOWED_IPV6_NETWORKS: Tuple[ipaddress.IPv6Network, ...] = (
+    ipaddress.IPv6Network("::1/128"),
+)
+# RFC 6598 shared address space (CGNAT), constructed numerically.
+CGNAT_IPV4_NETWORK = ipaddress.IPv4Network(((100 << 24) | (64 << 16), 10))
 
 
 def utc_now_iso() -> str:
@@ -157,12 +174,52 @@ def summarize_latencies(
 
 
 def check_hostname_safety(raw_host: str, label: str = "host") -> Optional[str]:
-    """Return an error reason if `raw_host` targets a forbidden production host."""
+    """Return an error reason if `raw_host` targets production or a disallowed IP literal."""
     host = raw_host.strip().lower().rstrip(".")
     if not host:
         return f"{label}: empty hostname rejected (fail closed)"
     if any(ch.isspace() for ch in host):
         return f"{label}: whitespace in hostname {raw_host!r} rejected (fail closed)"
+
+    # Parse IP literals (stripping IPv6 brackets when passed directly, e.g. "[::1]").
+    bracketed = host.startswith("[") and host.endswith("]")
+    ip_candidate = host[1:-1] if bracketed else host
+    try:
+        ip_obj = ipaddress.ip_address(ip_candidate)
+    except ValueError:
+        if bracketed or "[" in host or "]" in host:
+            return f"{label}: malformed bracketed IP literal {raw_host!r} rejected (fail closed)"
+        ip_obj = None
+
+    if ip_obj is not None:
+        if bracketed and not isinstance(ip_obj, ipaddress.IPv6Address):
+            return f"{label}: non-IPv6 bracketed literal {raw_host!r} rejected (fail closed)"
+        mapped = (
+            ip_obj.ipv4_mapped
+            if isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj.ipv4_mapped is not None
+            else None
+        )
+        v4_for_cgnat = (
+            mapped
+            if mapped is not None
+            else (ip_obj if isinstance(ip_obj, ipaddress.IPv4Address) else None)
+        )
+        if v4_for_cgnat is not None and v4_for_cgnat in CGNAT_IPV4_NETWORK:
+            return (
+                f"{label}: RFC 6598 CGNAT IP literal {raw_host!r} rejected "
+                "(only loopback, RFC 1918 private, or RFC 5737 test-net IP literals are allowed)"
+            )
+        allowed_nets = (
+            ALLOWED_IPV4_NETWORKS
+            if isinstance(ip_obj, ipaddress.IPv4Address)
+            else ALLOWED_IPV6_NETWORKS
+        )
+        if not any(ip_obj in net for net in allowed_nets):
+            return (
+                f"{label}: public or disallowed IP literal {raw_host!r} rejected "
+                "(only loopback, RFC 1918 private, or RFC 5737 test-net IP literals are allowed)"
+            )
+        return None
 
     for domain in FORBIDDEN_PROD_DOMAINS:
         if host == domain or host.endswith("." + domain):
@@ -183,17 +240,21 @@ def check_hostname_safety(raw_host: str, label: str = "host") -> Optional[str]:
 
 
 def check_url_safety(raw_url: str, label: str = "url") -> Optional[str]:
-    """Validate URL syntax, scheme, and fail-closed production host denylist."""
+    """Validate URL syntax, scheme, and fail-closed production/public-IP denylist."""
     trimmed = raw_url.strip()
     if not trimmed:
         return f"{label}: empty URL rejected (fail closed)"
-    parsed = urllib.parse.urlparse(trimmed)
+    try:
+        parsed = urllib.parse.urlparse(trimmed)
+        hostname = parsed.hostname
+    except ValueError as exc:
+        return f"{label}: malformed URL {raw_url!r} rejected ({exc})"
     scheme = (parsed.scheme or "").lower()
     if scheme not in ALLOWED_URL_SCHEMES:
         return f"{label}: unsupported URL scheme {scheme!r} in {raw_url!r} (expected http/https)"
-    if not parsed.hostname:
+    if not hostname:
         return f"{label}: missing hostname in URL {raw_url!r} (fail closed)"
-    return check_hostname_safety(parsed.hostname, label=label)
+    return check_hostname_safety(hostname, label=label)
 
 
 # ---------------------------------------------------------------------------

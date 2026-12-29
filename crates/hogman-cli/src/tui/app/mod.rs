@@ -952,6 +952,7 @@ pub(crate) async fn run_terminal_with_door_and_cache(
                         }
                     }
                     Event::Paste(raw) => {
+                        let raw = zeroize::Zeroizing::new(raw);
                         handle_paste_event(&mut state, &raw);
                     }
                     _ => {}

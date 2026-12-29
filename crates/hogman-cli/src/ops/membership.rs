@@ -17,7 +17,9 @@ use crate::registry_client::{RegistryClient, WrapUpload};
 use crate::state::{ClientStore, KeychainStore, RevokedPublishedWaker};
 
 use super::directory::load_or_hydrate_directory;
-use super::resolve::{ResolveDeviceOpts, ResolvedDeviceMatch, resolve_target_devices};
+use super::resolve::{
+    ResolvedDeviceCandidate, active_devices_for_handle, list_active_device_candidates,
+};
 use super::sync::sync_authority_state_from_registry;
 use super::{
     ensure_owner_ek_on_directory, load_owner_secret_key, resolve_pen, store_pen_gmk, unix_now_secs,
@@ -53,17 +55,25 @@ pub struct KickDeviceOutcome {
     pub revoked_published_wakers: Vec<RevokedPublishedWaker>,
 }
 
-/// Resolves `<handle|machine-name|64-hex>` against live Layer-0 verified state + directory
-/// for `hogman kick`, excluding the owner's own device on handle/name matches, and also returns
-/// `(local_owner_device_pubkey, normalized_owner_handle_opt)` from the verified directory so the
-/// CLI can refuse `--all` against the owner's own handle (`#4680` §4).
-pub async fn prepare_kick_targets_with_owner_info(
+/// Hydrated Layer-0 + Layer-1 directory snapshot prepared for `hogman kick` target resolution,
+/// interactive `--device` picking, and hoisted owner-handle protection (`#6371`, `#6372`, `#6374`).
+#[derive(Debug, Clone)]
+pub struct PreparedKickState {
+    pub pen_slug: String,
+    pub owner_device_pubkey: Ed25519PublicKey,
+    pub owner_handle: Option<String>,
+    pub active_devices: Vec<ResolvedDeviceCandidate>,
+}
+
+/// Syncs Layer-0 verified state + hydrates the directory for `hogman kick`, returning the local
+/// active owner device pubkey, verified normalized owner handle (if present in the directory),
+/// and all Layer-0-active devices.
+pub async fn prepare_kick_state_with_owner_info(
     store: &mut ClientStore,
     keychain: &dyn KeychainStore,
     pen_slug: &str,
-    query: &str,
     allow_insecure_http: bool,
-) -> anyhow::Result<(ResolvedDeviceMatch, Ed25519PublicKey, Option<String>)> {
+) -> anyhow::Result<PreparedKickState> {
     let rec = resolve_pen(store, pen_slug)?.clone();
     let sk_owner = load_owner_secret_key(keychain, rec.group_id)?;
     let client = RegistryClient::for_state_dir(
@@ -80,27 +90,31 @@ pub async fn prepare_kick_targets_with_owner_info(
         .members
         .get(&rec.device_pubkey)
         .and_then(|p| normalize_member_handle(&p.handle).ok());
-    let matched = resolve_target_devices(
-        &state,
-        &hydrated.snapshot,
-        query,
-        ResolveDeviceOpts {
-            require_host: false,
-            exclude_device: Some(rec.device_pubkey),
-        },
-    )?;
-    Ok((matched, rec.device_pubkey, owner_handle))
+    let active_devices = list_active_device_candidates(&state, &hydrated.snapshot);
+    Ok(PreparedKickState {
+        pen_slug: rec.pen_slug,
+        owner_device_pubkey: rec.device_pubkey,
+        owner_handle,
+        active_devices,
+    })
 }
 
 /// Atomically revokes one or more devices (`1..=65`) from `pen_slug` in ONE single
 /// `LogOp::RevokeDevice` with ONE `GMK` rotation, ONE `recovery_wrap`, ONE wrap upload strictly
 /// to surviving active devices, and ONE `DirectorySnapshot` update preserving `owner_ek`
-/// (`#4664`, `#4665` §5, `#4680` §4).
-pub async fn kick_devices(
+/// (`#4664`, `#4665` §5, `#4680` §4, `#6372`, `#6374`).
+///
+/// When `expected_handle` is `Some(handle)` (whole-member kick), re-syncs Layer-0 and
+/// re-hydrates the directory right before signing to enforce:
+/// 1. Hoisted owner-handle fail-closed guard (refuses if owner handle is missing or matches).
+/// 2. Commit-time TOCTOU device-set equality (`live_pks == expected_pks`) so any concurrent
+///    device join or revocation during confirmation aborts fail-closed without signing.
+pub async fn kick_devices_checked(
     store: &mut ClientStore,
     keychain: &dyn KeychainStore,
     pen_slug: &str,
     device_pubkeys: &[Ed25519PublicKey],
+    expected_handle: Option<&str>,
     allow_insecure_http: bool,
 ) -> anyhow::Result<KickDeviceOutcome> {
     if device_pubkeys.is_empty() {
@@ -123,6 +137,15 @@ pub async fn kick_devices(
         );
     }
 
+    let expected_norm_handle = match expected_handle {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            let stripped = trimmed.strip_prefix('@').unwrap_or(trimmed);
+            Some(normalize_member_handle(stripped)?)
+        }
+        None => None,
+    };
+
     let rec = resolve_pen(store, pen_slug)?.clone();
     // S1 (`#4680` §4): Refuse revoking the active local owner device even by explicit 64-hex pubkey.
     if unique_pks.contains(&rec.device_pubkey) {
@@ -138,6 +161,42 @@ pub async fn kick_devices(
     let (mut state, _meta) =
         sync_authority_state_from_registry(store, &client, &sk_owner, &rec.group_id).await?;
 
+    // Hydrate the latest verified directory using the pre-kick AuthorityState, current GMK,
+    // and registry client BEFORE rotating GMK so kicking never wipes shares or owner_ek, and
+    // so whole-member commit-time TOCTOU verification checks the latest active device set.
+    let mut dir_snap = load_or_hydrate_directory(store, keychain, &state, Some(&client), &sk_owner)
+        .await?
+        .snapshot;
+
+    if let Some(ref norm_handle) = expected_norm_handle {
+        let live_owner_handle = dir_snap
+            .members
+            .get(&rec.device_pubkey)
+            .and_then(|p| normalize_member_handle(&p.handle).ok());
+        let Some(ref resolved_owner_handle) = live_owner_handle else {
+            bail!(
+                "refusing whole-member kick: unable to verify the owner's own handle from the pen directory; revoke devices individually via 'hogman kick @<handle>/<device>' or 'hogman kick <64-hex>'"
+            );
+        };
+        if resolved_owner_handle == norm_handle {
+            bail!(
+                "refusing to kick the owner's own handle '@{norm_handle}'; revoke individual secondary owner devices explicitly via 'hogman kick @{norm_handle}/<device>' or 'hogman kick {norm_handle} --device' (or run 'hogman recover' to rotate owner keys)"
+            );
+        }
+        let live_pks: BTreeSet<Ed25519PublicKey> =
+            active_devices_for_handle(&state, &dir_snap, norm_handle)
+                .into_iter()
+                .map(|(pk, _)| pk)
+                .collect();
+        if live_pks != seen {
+            bail!(
+                "active devices for '@{norm_handle}' changed while awaiting confirmation (expected {}, now {}); re-run 'hogman kick {norm_handle}' to review the updated device list",
+                seen.len(),
+                live_pks.len(),
+            );
+        }
+    }
+
     for pk in &unique_pks {
         if !state.active_devices().contains_key(pk) {
             bail!(
@@ -147,12 +206,6 @@ pub async fn kick_devices(
             );
         }
     }
-
-    // Hydrate the latest verified directory using the pre-kick AuthorityState, current GMK,
-    // and registry client BEFORE rotating GMK so kicking never wipes shares or owner_ek.
-    let mut dir_snap = load_or_hydrate_directory(store, keychain, &state, Some(&client), &sk_owner)
-        .await?
-        .snapshot;
     let mut pks_to_remove = unique_pks.clone();
     for &pk in dir_snap.members.keys() {
         if state.revoked_pubkeys().contains(&pk) && !seen.contains(&pk) {
@@ -301,6 +354,26 @@ pub async fn kick_devices(
         registry_synced: true,
         revoked_published_wakers: revoked_published_wakers.into_inner(),
     })
+}
+
+/// Atomically revokes one or more devices (`1..=65`) from `pen_slug` without whole-member handle
+/// set checking, delegating to [`kick_devices_checked`].
+pub async fn kick_devices(
+    store: &mut ClientStore,
+    keychain: &dyn KeychainStore,
+    pen_slug: &str,
+    device_pubkeys: &[Ed25519PublicKey],
+    allow_insecure_http: bool,
+) -> anyhow::Result<KickDeviceOutcome> {
+    kick_devices_checked(
+        store,
+        keychain,
+        pen_slug,
+        device_pubkeys,
+        None,
+        allow_insecure_http,
+    )
+    .await
 }
 
 /// Revokes a single `device_pubkey_hex` from `pen_slug`, delegating to [`kick_devices`].

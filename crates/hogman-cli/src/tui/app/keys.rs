@@ -1,12 +1,15 @@
 //! Normal-mode keymap handler, bracketed paste guard, allowlisted clipboard resolver, and
 //! panel action triggers for `hogman vt100`.
 
+use std::collections::BTreeSet;
 #[cfg(any(windows, test))]
 use std::time::Duration;
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEventKind, KeyModifiers};
-use hogman_dag::HostShareKind;
+use hogman_dag::{
+    Ed25519PublicKey, HostShareKind, MAX_ADDITIONAL_REVOKE_DEVICES, normalize_member_handle,
+};
 use hogman_dag::names::ShareLabel;
 use hogman_dag::pobox::DoorKind;
 
@@ -14,8 +17,9 @@ use super::super::commands::check_pen_mutable;
 use super::super::osc8::build_validated_share_https_url;
 use super::super::sanitize::sanitize_single_line;
 use super::super::state::{
-    ComposeField, ComposeMode, DoorPanelRow, DoorTtlPreset, FocusPanel, LogLevel, MemberPanelRow,
-    ModalInput, ModalState, NewShareField, PendingRequestItem, RightTab, TuiState,
+    ComposeField, ComposeMode, DoorPanelRow, DoorTtlPreset, FocusPanel, KickMemberDeviceSummary,
+    LogLevel, MemberPanelRow, ModalInput, ModalState, NewShareField, PendingRequestItem, RightTab,
+    TuiState,
 };
 use super::KeyAction;
 use super::modals::handle_modal_key_event;
@@ -1125,14 +1129,68 @@ fn trigger_kick_device(state: &mut TuiState, now: Instant) {
     let dev = match state.selected_member_row() {
         Ok(Some(MemberPanelRow::Device(d))) => d,
         Ok(Some(MemberPanelRow::Member(group))) => {
-            let expanded_now = state.expand_member(&group.handle);
-            let handle = sanitize_single_line(&group.handle);
-            let msg = if expanded_now {
-                format!("Expanded @{handle} — select a device and press x to kick.")
-            } else {
-                format!("Select a device under @{handle} and press x to kick.")
+            if group.is_owner_handle || group.has_this_device {
+                let msg =
+                    "Cannot kick owner handle as a whole — expand and select a specific secondary device";
+                state.push_log(LogLevel::Warn, msg);
+                state.set_toast(LogLevel::Warn, msg, now);
+                return;
+            }
+            if group.devices.is_empty() {
+                state.set_toast(LogLevel::Info, "Selected member has no active devices.", now);
+                return;
+            }
+            let Ok(norm_handle) = normalize_member_handle(&group.handle) else {
+                let msg = "Cannot whole-kick member without a verified directory handle — expand and select a specific device.";
+                state.push_log(LogLevel::Warn, msg);
+                state.set_toast(LogLevel::Warn, msg, now);
+                return;
             };
-            state.set_toast(LogLevel::Info, msg, now);
+            const MAX_ATOMIC_KICK_DEVICES: usize = MAX_ADDITIONAL_REVOKE_DEVICES + 1;
+            if group.devices.len() > MAX_ATOMIC_KICK_DEVICES {
+                let msg = format!(
+                    "@{} has {} active devices (max {MAX_ATOMIC_KICK_DEVICES} per atomic kick) — expand and kick devices in batches.",
+                    sanitize_single_line(&norm_handle),
+                    group.devices.len(),
+                );
+                state.push_log(LogLevel::Warn, &msg);
+                state.set_toast(LogLevel::Warn, msg, now);
+                return;
+            }
+            let mut devices = Vec::with_capacity(group.devices.len());
+            let mut expected_pks = BTreeSet::new();
+            for d in &group.devices {
+                let Ok(pk) = Ed25519PublicKey::from_hex(d.device_pubkey_hex.trim()) else {
+                    let msg = format!(
+                        "Cannot kick @{}: invalid cached device key for '{}'; refresh and retry.",
+                        sanitize_single_line(&norm_handle),
+                        sanitize_single_line(&d.device_name),
+                    );
+                    state.push_log(LogLevel::Error, &msg);
+                    state.set_toast(LogLevel::Error, msg, now);
+                    return;
+                };
+                expected_pks.insert(pk);
+                devices.push(KickMemberDeviceSummary {
+                    device_name: d.device_name.clone(),
+                    device_pubkey_hex: d.device_pubkey_hex.clone(),
+                    fingerprint: d.fingerprint.clone(),
+                    is_host: d.is_host,
+                });
+            }
+            let require_exact_kick = group.host_count > 0 || devices.iter().any(|d| d.is_host);
+            state.open_modal_at(
+                ModalState::KickMember {
+                    pen_slug: pen.pen_slug,
+                    handle: norm_handle,
+                    devices,
+                    expected_pks,
+                    require_exact_kick,
+                    input: ModalInput::default(),
+                    error: None,
+                },
+                now,
+            );
             return;
         }
         Ok(None) => {

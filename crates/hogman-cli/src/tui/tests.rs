@@ -1167,9 +1167,18 @@ fn confirmation_debounce_repeat_rejection_and_exact_tokens() {
     let mut state = sample_populated_state();
     state.focus = FocusPanel::Members;
 
-    // 0. Pressing `x` on a collapsed member row expands it safely without opening KickDevice!
+    // 0. Pressing `x` on the owner's own member row (`@alice`) refuses whole-member kick cleanly
+    //    and instructs expanding to select a specific secondary device!
     let _ = press(&mut state, KeyCode::Char('x'), t0);
     assert!(state.modal.is_none());
+    assert!(
+        state
+            .log_lines
+            .iter()
+            .any(|l| l.text.contains("Cannot kick owner handle as a whole")),
+        "pressing x on owner member row must refuse whole-member kick"
+    );
+    let _ = press(&mut state, KeyCode::Enter, t0);
     assert!(state.is_member_expanded("alice"));
 
     // 1. Self-kick of active owner device (`alice / laptop`, index 1) is strictly blocked!
@@ -8693,5 +8702,278 @@ fn vt100_transfer_progress_completion_failure_and_cancel_update_ui_cleanly() {
             .log_lines
             .last()
             .is_some_and(|l| l.level == LogLevel::Error && l.text.contains("direct_loss"))
+    );
+}
+
+#[test]
+fn v0215_vt100_whole_member_kick_modal_host_escalation_render_and_lifecycle_toctou() {
+    let t0 = Instant::now();
+    let t_ready = t0 + CONFIRM_ENTER_DEBOUNCE;
+    let theme = Theme::amber();
+
+    // Build populated state where `@bob` has 1 non-host + 1 `[HOST]` device and `@carol` has 2 non-host devices.
+    let mut state = sample_populated_state();
+    state.snapshot.dashboard.pens[0].members.push(AdminMemberView {
+        handle: "bob".to_owned(),
+        device_name: "bob-laptop".to_owned(),
+        device_pubkey_hex: "b2".repeat(32),
+        is_host: false,
+        fingerprint: "B2B2-B2B2-B2B2-B2B2".to_owned(),
+        is_this_device: false,
+        is_owner_handle: false,
+        active_cert_grant_expires_at_unix: None,
+        auto_renew_enabled: false,
+        share_count: 0,
+        stream_service_count: 0,
+    });
+    state.snapshot.dashboard.pens[0].members.push(AdminMemberView {
+        handle: "carol".to_owned(),
+        device_name: "carol-tablet".to_owned(),
+        device_pubkey_hex: "d2".repeat(32),
+        is_host: false,
+        fingerprint: "D2D2-D2D2-D2D2-D2D2".to_owned(),
+        is_this_device: false,
+        is_owner_handle: false,
+        active_cert_grant_expires_at_unix: None,
+        auto_renew_enabled: false,
+        share_count: 0,
+        stream_service_count: 0,
+    });
+    state.sync_all_panel_selections();
+    state.focus = FocusPanel::Members;
+
+    // 1. Pressing `x` on owner-handle member row `@alice` refuses whole-member kick!
+    let _ = press(&mut state, KeyCode::Char('x'), t0);
+    assert!(state.modal.is_none());
+    assert!(
+        state
+            .log_lines
+            .iter()
+            .any(|l| l.text.contains("Cannot kick owner handle as a whole"))
+    );
+
+    // 2. Pressing `x` on `@bob` (has `[HOST]` device `nas-box` + non-host `bob-laptop`) opens
+    //    `ModalState::KickMember` with `require_exact_kick = true` and both pubkeys!
+    let _ = press(&mut state, KeyCode::Char('j'), t0); // @bob
+    let _ = press(&mut state, KeyCode::Char('x'), t0);
+    assert!(matches!(
+        state.modal,
+        Some(ModalState::KickMember {
+            ref handle,
+            ref devices,
+            ref expected_pks,
+            require_exact_kick: true,
+            ..
+        }) if handle == "bob" && devices.len() == 2 && expected_pks.len() == 2
+    ));
+
+    // Render check at 120x36: modal displays handle, count, both devices, [HOST], and prompt with cursor!
+    let (term, out) = render_with_output_to_terminal_at(120, 36, &state, &theme, t_ready);
+    let text = buffer_text(&term);
+    assert!(text.contains("Kick (Revoke) Member"), "rendered:\n{text}");
+    assert!(text.contains("@bob (2 active devices)"), "rendered:\n{text}");
+    assert!(text.contains("bob-laptop"), "rendered:\n{text}");
+    assert!(text.contains("nas-box"), "rendered:\n{text}");
+    assert!(text.contains("[HOST]"), "rendered:\n{text}");
+    let pos = out.cursor_pos.expect("visible cursor on KickMember input");
+    let rows = buffer_rows(&term);
+    assert!(
+        rows[usize::from(pos.y)].contains("Type exact KICK + Enter:"),
+        "cursor row mismatch: {:?}",
+        rows[usize::from(pos.y)]
+    );
+
+    // Confirmation hardening: bracketed paste, Repeat, `y`, lowercase `kick`, and <500ms debounce ALL rejected!
+    handle_paste_event(&mut state, "KICK");
+    if let Some(ModalState::KickMember { ref input, .. }) = state.modal {
+        assert!(input.text.is_empty(), "paste must be blocked in KickMember");
+    }
+    let _ = handle_key_event_at(
+        &mut state,
+        KeyCode::Char('K'),
+        KeyModifiers::NONE,
+        KeyEventKind::Repeat,
+        t_ready,
+    );
+    if let Some(ModalState::KickMember { ref input, .. }) = state.modal {
+        assert!(input.text.is_empty(), "Repeat must be blocked in KickMember");
+    }
+    assert!(matches!(
+        evaluate_modal_confirmation(state.modal.as_ref().unwrap(), "y"),
+        ModalConfirmDecision::Invalid(_)
+    ));
+    assert!(matches!(
+        evaluate_modal_confirmation(state.modal.as_ref().unwrap(), "kick"),
+        ModalConfirmDecision::Invalid(_)
+    ));
+    type_str(&mut state, "KICK", t0 + Duration::from_millis(100));
+    assert_eq!(
+        press(&mut state, KeyCode::Enter, t0 + Duration::from_millis(200)),
+        KeyAction::None,
+        "Enter < 500ms must be debounced on KickMember"
+    );
+
+    // Real Enter >= 500ms with exact `KICK` emits `KeyAction::KickMember` with both pubkeys!
+    let bob_act = press(&mut state, KeyCode::Enter, t_ready);
+    match bob_act {
+        KeyAction::KickMember {
+            pen_slug,
+            handle,
+            expected_pks,
+        } => {
+            assert_eq!(pen_slug, "homepen");
+            assert_eq!(handle, "bob");
+            let pk_set: std::collections::BTreeSet<String> =
+                expected_pks.iter().map(|pk| pk.to_hex()).collect();
+            assert_eq!(
+                pk_set,
+                std::collections::BTreeSet::from(["bb".repeat(32), "b2".repeat(32)])
+            );
+        }
+        other => panic!("expected KeyAction::KickMember, got {other:?}"),
+    }
+
+    // 3. Pressing `x` on `@carol` (2 non-host devices) opens `KickMember` with `require_exact_kick = false`!
+    let _ = press(&mut state, KeyCode::Char('j'), t_ready); // @carol
+    let _ = press(&mut state, KeyCode::Char('x'), t_ready);
+    assert!(matches!(
+        state.modal,
+        Some(ModalState::KickMember {
+            ref handle,
+            ref devices,
+            require_exact_kick: false,
+            ..
+        }) if handle == "carol" && devices.len() == 2
+    ));
+    type_str(&mut state, "y", t_ready + CONFIRM_ENTER_DEBOUNCE);
+    assert!(matches!(
+        press(&mut state, KeyCode::Enter, t_ready + CONFIRM_ENTER_DEBOUNCE),
+        KeyAction::KickMember { ref handle, ref expected_pks, .. }
+            if handle == "carol" && expected_pks.len() == 2
+    ));
+
+    // 4. Lifecycle TOCTOU: pen turning `pending_delete` while `KickMember` modal is open fails closed!
+    let _ = press(&mut state, KeyCode::Char('x'), t_ready);
+    assert!(matches!(state.modal, Some(ModalState::KickMember { .. })));
+    state.snapshot.dashboard.pens[0].status = "pending_delete".to_owned();
+    type_str(&mut state, "y", t_ready + CONFIRM_ENTER_DEBOUNCE);
+    assert_eq!(
+        press(&mut state, KeyCode::Enter, t_ready + CONFIRM_ENTER_DEBOUNCE),
+        KeyAction::None,
+        "KickMember MUST fail closed when pen transitions to pending_delete"
+    );
+    assert!(state.modal.is_none());
+}
+
+#[tokio::test]
+async fn v0215_vt100_execute_kick_member_atomic_and_toctou_drift_abort() {
+    use super::commands::execute_kick_member;
+    use super::pobox_door::PoboxDoorController;
+
+    let fx = setup_pobox_tui_fixture("kick-member-e2e").await;
+    let member_ctx = CommandContext {
+        state_dir: fx.member_state_dir.clone(),
+        using_default_state_dir: false,
+        allow_insecure_http: true,
+        config: crate::config::HogmanConfig::default(),
+        owner_unlock_cache: std::sync::Arc::new(crate::state::OwnerUnlockCache::new()),
+    };
+    let owner_ctx = CommandContext {
+        state_dir: fx.state_dir.clone(),
+        using_default_state_dir: false,
+        allow_insecure_http: true,
+        config: crate::config::HogmanConfig::default(),
+        owner_unlock_cache: std::sync::Arc::new(crate::state::OwnerUnlockCache::new()),
+    };
+
+    // Snapshot alice's initial single device pubkey (`alice_pk1`).
+    let snap_initial = load_tui_snapshot(&fx.state_dir, false, &owner_ctx.config).await;
+    let alice_pk1_hex = snap_initial.dashboard.pens[0]
+        .members
+        .iter()
+        .find(|m| m.handle == "alice")
+        .expect("alice initial device")
+        .device_pubkey_hex
+        .clone();
+    let alice_pk1 = hogman_dag::Ed25519PublicKey::from_hex(&alice_pk1_hex).unwrap();
+
+    // Enroll a 2nd device (`alice-phone`) under `alice` via AddOwnDevice + owner approval.
+    let mut mem_door = PoboxDoorController::new(fx.member_state_dir.clone(), true)
+        .with_poll_interval(Duration::from_millis(25));
+    let opened = mem_door.open("farm", 3600, 1, true).await.unwrap();
+    let phone = submit_test_join_knock(
+        &fx.registry_url,
+        &opened.door_code,
+        "ignored",
+        "alice-phone",
+        false,
+    )
+    .await;
+    let mem_inspect = execute_refresh_approvals(member_ctx.clone(), "farm".to_owned(), false).await;
+    let (_, mem_approvals) = mem_inspect.updated_approvals.expect("member approvals");
+    let phone_knock_id = match mem_approvals.items.as_slice() {
+        [PendingRequestItem::AddOwnDrop { knock_id, .. }] => knock_id.clone(),
+        other => panic!("expected AddOwnDrop, got {other:?}"),
+    };
+    let _ = execute_commit_add_own_forward(
+        member_ctx,
+        "farm".to_owned(),
+        opened.window_id_hex,
+        phone_knock_id,
+    )
+    .await;
+    let owner_inspect =
+        execute_refresh_approvals(owner_ctx.clone(), "farm".to_owned(), false).await;
+    let (_, owner_approvals) = owner_inspect.updated_approvals.expect("owner approvals");
+    let msg_id_hex = match owner_approvals.items.as_slice() {
+        [PendingRequestItem::OwnerDeviceAdd { msg_id_hex, .. }] => msg_id_hex.clone(),
+        other => panic!("expected OwnerDeviceAdd, got {other:?}"),
+    };
+    let _ = execute_commit_owner_device_add(owner_ctx.clone(), "farm".to_owned(), msg_id_hex).await;
+    let alice_pk2 = phone.device_pubkey;
+
+    // 1. Stale `execute_kick_member` (1 expected pk when alice now has 2 active devices) MUST abort TOCTOU!
+    let entries_before = fx.mock.lock().unwrap().entries.len();
+    let drift_rep = execute_kick_member(
+        owner_ctx.clone(),
+        "farm".to_owned(),
+        "alice".to_owned(),
+        vec![alice_pk1],
+    )
+    .await;
+    assert!(
+        drift_rep
+            .logs
+            .iter()
+            .any(|(lvl, msg)| *lvl == LogLevel::Error && msg.contains("changed while awaiting confirmation")),
+        "expected TOCTOU drift error in execute_kick_member, got: {:?}",
+        drift_rep.logs
+    );
+    assert_eq!(
+        fx.mock.lock().unwrap().entries.len(),
+        entries_before,
+        "TOCTOU abort must not append RevokeDevice"
+    );
+
+    // 2. Exact 2-device `execute_kick_member` atomically revokes BOTH of alice's devices in ONE op!
+    let ok_rep = execute_kick_member(
+        owner_ctx.clone(),
+        "farm".to_owned(),
+        "alice".to_owned(),
+        vec![alice_pk1, alice_pk2],
+    )
+    .await;
+    assert!(
+        ok_rep
+            .logs
+            .iter()
+            .any(|(lvl, msg)| *lvl == LogLevel::Ok && msg.contains("Revoked @alice (2 devices)")),
+        "expected atomic 2-device revoke log, got: {:?}",
+        ok_rep.logs
+    );
+    assert_eq!(
+        fx.mock.lock().unwrap().entries.len(),
+        entries_before + 1,
+        "whole-member kick must append exactly ONE RevokeDevice entry"
     );
 }

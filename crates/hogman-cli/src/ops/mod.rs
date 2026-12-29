@@ -92,8 +92,8 @@ pub use local_shares_io::{
     signal_hostd_sighup, signal_hostd_sighup_with_state_dir,
 };
 pub use membership::{
-    KickDeviceOutcome, format_device_fingerprint, kick_device, kick_devices,
-    prepare_kick_targets_with_owner_info,
+    KickDeviceOutcome, PreparedKickState, format_device_fingerprint, kick_device, kick_devices,
+    kick_devices_checked, prepare_kick_state_with_owner_info,
 };
 pub(crate) use pen_lifecycle::ensure_not_pen_owner_for_leave;
 pub(crate) use server::device_name_matches_query;

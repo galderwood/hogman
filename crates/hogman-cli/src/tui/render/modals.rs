@@ -270,6 +270,21 @@ pub(super) fn render_modal(
             72,
             15,
         ),
+        ModalState::KickMember {
+            pen_slug, devices, ..
+        } => {
+            let visible_rows = u16::try_from(devices.len().min(6)).unwrap_or(6);
+            let extra_overflow = if devices.len() > 6 { 1 } else { 0 };
+            (
+                format!(
+                    " Kick (Revoke) Member · {} ",
+                    sanitize_single_line(pen_slug)
+                ),
+                theme.err(),
+                74,
+                (14 + visible_rows + extra_overflow).min(23),
+            )
+        }
         ModalState::NewShare { pen_slug, .. } => (
             format!(" New Local Share · {} ", sanitize_single_line(pen_slug)),
             theme.border_focus(),
@@ -846,6 +861,86 @@ pub(super) fn render_modal(
             body.push_error(error.as_deref(), theme);
             body.push_esc_cancel_footer(theme);
         }
+        ModalState::KickMember {
+            handle,
+            devices,
+            require_exact_kick,
+            input,
+            error,
+            ..
+        } => {
+            let count = devices.len();
+            let noun = if count == 1 { "device" } else { "devices" };
+            let host_tag = if *require_exact_kick { " [HOST]" } else { "" };
+            body.push_kv(
+                "Target:",
+                format!(
+                    "@{} ({count} active {noun}){host_tag}",
+                    sanitize_single_line(handle)
+                ),
+                theme.bright(),
+                theme,
+            );
+            const MAX_DISPLAYED_DEVICES: usize = 6;
+            for dev in devices.iter().take(MAX_DISPLAYED_DEVICES) {
+                let tag = if dev.is_host { " [HOST]" } else { "" };
+                let fp = sanitize_single_line(&dev.fingerprint);
+                body.push_wrapped(Line::from(vec![
+                    Span::styled("  - ", theme.dim()),
+                    Span::styled(sanitize_single_line(&dev.device_name), theme.bright()),
+                    Span::styled(format!(" [{fp}]"), theme.dim()),
+                    Span::styled(
+                        tag,
+                        if dev.is_host {
+                            theme.err_text()
+                        } else {
+                            theme.base()
+                        },
+                    ),
+                ]));
+            }
+            if devices.len() > MAX_DISPLAYED_DEVICES {
+                body.push_wrapped(Line::from(Span::styled(
+                    format!(
+                        "  ... and {} more device(s)",
+                        devices.len() - MAX_DISPLAYED_DEVICES
+                    ),
+                    theme.dim(),
+                )));
+            }
+            body.push_blank();
+            let extra = if *require_exact_kick {
+                " Hosted shares on [HOST] devices will stop serving."
+            } else {
+                ""
+            };
+            body.push_wrapped(Line::from(vec![
+                Span::styled("WARNING: ", theme.err()),
+                Span::styled(
+                    format!(
+                        "Atomically revokes all {count} {noun} in one Layer-0 op & rotates GMK immediately.{extra}"
+                    ),
+                    theme.err_text(),
+                ),
+            ]));
+            body.push_blank();
+            let prompt = if debouncing {
+                "Wait 500ms... "
+            } else if *require_exact_kick {
+                "Type exact KICK + Enter: "
+            } else {
+                "Type y or KICK + Enter: "
+            };
+            body.push_input(
+                prompt,
+                input,
+                if debouncing { theme.dim() } else { theme.err() },
+                theme,
+                true,
+            );
+            body.push_error(error.as_deref(), theme);
+            body.push_esc_cancel_footer(theme);
+        }
         ModalState::NewShare {
             pen_slug,
             pen_apex,
@@ -1173,7 +1268,7 @@ pub(super) fn render_modal(
                     "Review knock / incoming send [SND] / device-add",
                 ),
                 ("Enter / Space", "Expand/collapse member in [2] / inspect"),
-                ("x / d", "Kick selected device ([2]) / Remove share ([3])"),
+                ("x / d", "Kick member/device ([2]) / Remove share ([3])"),
                 ("n", "Publish new local share ([3], local hosts)"),
                 ("O", "Open selected web/folder share in browser ([3])"),
                 ("m / s", "Compose Direct Message / #pen Shout"),

@@ -383,6 +383,7 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
         | ModalState::ApproveBackfill { pen_slug, .. }
         | ModalState::ApproveOwnDeviceBackfill { pen_slug, .. }
         | ModalState::KickDevice { pen_slug, .. }
+        | ModalState::KickMember { pen_slug, .. }
         | ModalState::NewShare { pen_slug, .. }
         | ModalState::RemoveShare { pen_slug, .. }
         | ModalState::ComposeMessage { pen_slug, .. }
@@ -406,6 +407,7 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
         | ModalState::ApproveBackfill { input, .. }
         | ModalState::ApproveOwnDeviceBackfill { input, .. }
         | ModalState::KickDevice { input, .. }
+        | ModalState::KickMember { input, .. }
         | ModalState::RemoveShare { input, .. } => {
             Some(evaluate_modal_confirmation(&modal_snapshot, &input.text))
         }
@@ -694,6 +696,32 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
                     pen_slug,
                     device_pubkey_hex,
                     target_summary,
+                }
+            }
+            ModalConfirmDecision::Declined => {
+                state.close_modal();
+                state.push_log(LogLevel::Warn, "Kick canceled.");
+                KeyAction::None
+            }
+            ModalConfirmDecision::Invalid(err) => {
+                if let Some(ref mut m) = state.modal {
+                    m.set_error(Some(err));
+                }
+                KeyAction::None
+            }
+        },
+        ModalState::KickMember {
+            pen_slug,
+            handle,
+            expected_pks,
+            ..
+        } => match confirm_decision.expect("confirmation modal") {
+            ModalConfirmDecision::Confirmed => {
+                state.close_modal();
+                KeyAction::KickMember {
+                    pen_slug,
+                    handle,
+                    expected_pks: expected_pks.into_iter().collect(),
                 }
             }
             ModalConfirmDecision::Declined => {

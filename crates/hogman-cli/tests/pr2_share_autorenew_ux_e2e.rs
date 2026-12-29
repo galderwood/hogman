@@ -987,7 +987,8 @@ async fn e2e_kick_handle_and_issue_grant() {
             .contains_key(&owner_dev_pk)
     );
 
-    // Non-interactive `hogman kick --pen opsfarm bob --confirm` (2 devices, no `--device`/`--all`) MUST fail closed!
+    // Non-interactive `hogman kick --pen opsfarm bob --device --confirm` (bare `--device` without
+    // value) MUST fail closed listing bob's active devices!
     let (ambig_ok, _, ambig_err) = run_hogman(
         &owner_dir,
         &[
@@ -996,6 +997,7 @@ async fn e2e_kick_handle_and_issue_grant() {
             "--pen",
             "opsfarm",
             "bob",
+            "--device",
             "--confirm",
         ],
         &[],
@@ -1003,9 +1005,14 @@ async fn e2e_kick_handle_and_issue_grant() {
     .await;
     assert!(
         !ambig_ok,
-        "multi-device handle kick without --device or --all must fail closed in non-interactive mode"
+        "non-interactive bare --device picker must fail closed listing bob's devices"
     );
-    assert!(ambig_err.contains("--device") || ambig_err.contains("--all"));
+    assert!(
+        ambig_err.contains("@bob/bob-laptop")
+            && ambig_err.contains("@bob/bob-phone")
+            && ambig_err.contains("--device"),
+        "expected active device listing and --device hint, got: {ambig_err}"
+    );
 
     // Narrowing with `--device bob-phone --confirm` revokes ONLY bob-phone!
     let kick_one = run_hogman_json(
@@ -1028,7 +1035,8 @@ async fn e2e_kick_handle_and_issue_grant() {
     assert!(!st_mid.active_devices().contains_key(&bob2_pk));
     assert!(st_mid.active_devices().contains_key(&bob1_pk));
 
-    // Interactive single-device kick on `bob` prints fingerprint + role and confirms `[y/N]`.
+    // Interactive whole-member kick on `bob` (1 remaining non-host device) prints handle, device
+    // name, short fingerprint, and confirms `[y/N]`.
     let mut kick_io = ScriptedPromptIo::new(&["y"]);
     execute_kick_with_io(
         &owner_dir,
@@ -1038,14 +1046,14 @@ async fn e2e_kick_handle_and_issue_grant() {
         Some("bob".to_owned()),
         None,
         false,
-        false,
         true,
         &mut kick_io,
     )
     .await
     .expect("interactive kick for bob-laptop must succeed");
+    assert!(kick_io.prompts.contains("@bob"));
     assert!(kick_io.prompts.contains("bob-laptop"));
-    assert!(kick_io.prompts.contains("DEVICE"));
+    assert!(kick_io.prompts.contains("[y/N]"));
     assert!(
         !registry
             .authority_state(gid)

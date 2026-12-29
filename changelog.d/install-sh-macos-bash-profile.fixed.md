@@ -1,0 +1,2 @@
+- `deploy/install.sh`: on macOS (`darwin`) with a `bash` login shell (`SHELL` matching `*/bash`), add the install directory to `~/.bash_profile` (plus existing regular `~/.bashrc` when present, refusing symlinks and non-regular files) and print `source ~/.bash_profile` in the reload hint while keeping Linux `bash` (`~/.bashrc`) behavior unchanged.
+- `deploy/install.sh`: updated the `Next steps:` create-a-pen command from `hogman init --pen <name> --handle <you>` to `hogman init`.

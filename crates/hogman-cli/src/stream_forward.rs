@@ -240,7 +240,7 @@ impl StreamClientConnection {
                 .await
                 .map_err(|err| match err {
                     hogman_net::NetError::HandshakeTimeout => StreamConnectError::Timeout(format!(
-                        "ALPN_STREAM relay/QUIC handshake timed out after {} ms",
+                        "stream relay/QUIC handshake timed out after {} ms",
                         timeout.as_millis()
                     )),
                     other => {
@@ -269,7 +269,7 @@ impl StreamClientConnection {
                         .to_owned(),
                 ),
                 hogman_net::NetError::HandshakeTimeout => StreamConnectError::Timeout(format!(
-                    "ALPN_STREAM relay/QUIC handshake timed out before direct-path barrier started (after {} ms; check relay reachability and whether remote peer is online)",
+                    "stream relay/QUIC handshake timed out before direct-path barrier started (after {} ms; check relay reachability and whether remote peer is online)",
                     timeout.as_millis()
                 )),
                 other => StreamConnectError::Transport(other.to_string()),
@@ -286,7 +286,7 @@ impl StreamClientConnection {
             watch_task.abort();
             conn.close(VarInt::from_u32(STREAM_ABORT_CODE), b"direct path lost");
             return Err(StreamConnectError::DirectRequired(
-                "direct P2P path required for ALPN_STREAM (pass --allow-relay to permit relay)"
+                "direct peer-to-peer path required for stream tunnel (pass --allow-relay to permit relay)"
                     .to_owned(),
             ));
         }
@@ -330,7 +330,7 @@ impl StreamClientConnection {
             if self.direct_loss_cancel.is_cancelled() {
                 StreamOpenError::DirectLoss(format!("direct P2P path lost: {err}"))
             } else {
-                StreamOpenError::Transport(format!("failed opening ALPN_STREAM bi-stream: {err}"))
+                StreamOpenError::Transport(format!("failed opening stream channel: {err}"))
             }
         })?;
         let ack = match exchange_stream_bind(&mut send, &mut recv, preamble).await {
@@ -344,7 +344,7 @@ impl StreamClientConnection {
                     )))
                 } else {
                     Err(StreamOpenError::Transport(format!(
-                        "ALPN_STREAM bind exchange failed: {err}"
+                        "stream handshake failed: {err}"
                     )))
                 };
             }
@@ -353,7 +353,7 @@ impl StreamClientConnection {
             let _ = send.reset(VarInt::from_u32(STREAM_ABORT_CODE));
             let _ = recv.stop(VarInt::from_u32(STREAM_ABORT_CODE));
             return Err(StreamOpenError::Denied(format!(
-                "remote peer denied ALPN_STREAM bind for service '{}' (unknown service, peer not allowlisted, concurrency limit, or upstream unavailable)",
+                "remote peer denied stream connection for service '{}' (unknown service, peer not allowlisted, concurrency limit, or upstream unavailable)",
                 preamble.service
             )));
         }

@@ -626,7 +626,10 @@ async fn d100_pen_cancel_delete_owner_key_and_recovery_phrase() {
         )
         .await
         .expect_err("symlink phrase file must be refused via O_NOFOLLOW");
-        assert!(err.to_string().contains("O_NOFOLLOW"));
+        assert!(
+            err.to_string().contains("symlink"),
+            "expected symlink refusal, got: {err}"
+        );
     }
 
     let mut io = MockIo::new([]);

@@ -967,7 +967,8 @@ pub(crate) fn verify_active_pen_authority_by_group_id(
         PenLifecycleStatus::Active => {}
         PenLifecycleStatus::Quarantined { .. } => {
             bail!(
-                "pen '{}' is Quarantined; run `hogman recover` before connecting",
+                "pen '{}' is quarantined; run `hogman recover --pen {}` before connecting",
+                rec.pen_slug,
                 rec.pen_slug
             );
         }
@@ -980,7 +981,8 @@ pub(crate) fn verify_active_pen_authority_by_group_id(
         }
         PenLifecycleStatus::Frozen { .. } => {
             bail!(
-                "pen '{}' is frozen due to active-epoch equivocation",
+                "pen '{}' is frozen due to a security conflict; run `hogman recover --pen {}` with your 24-word recovery phrase",
+                rec.pen_slug,
                 rec.pen_slug
             );
         }
@@ -989,14 +991,15 @@ pub(crate) fn verify_active_pen_authority_by_group_id(
         .load_pen_authority_log(&rec.group_id)?
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "no verified local Layer-0 authority log found for pen '{}'; run `hogman sync --pen {}` first",
+                "no local pen state found for '{}'; run `hogman sync --pen {}` first",
                 rec.pen_slug,
                 rec.pen_slug
             )
         })?;
     if state.is_frozen() {
         bail!(
-            "pen '{}' is frozen due to active-epoch equivocation",
+            "pen '{}' is frozen due to a security conflict; run `hogman recover --pen {}` with your 24-word recovery phrase",
+            rec.pen_slug,
             rec.pen_slug
         );
     }
@@ -2836,7 +2839,7 @@ async fn handle_stream_dial(
                 _ = server_cancel.cancelled() => Some("daemon shutting down"),
                 _ = pen_cancel.cancelled() => Some("pen stopped or revoked"),
                 _ = direct_loss.cancelled() => Some("direct P2P path lost"),
-                _ = stream_conn.connection().closed() => Some("ALPN_STREAM connection closed"),
+                _ = stream_conn.connection().closed() => Some("stream connection closed"),
                 _ = wait_for_host_inactive_in_routes(&mut routes_rx, &routes, validated.target_peer) => {
                     Some("remote stream host is no longer an active server")
                 }
@@ -2931,7 +2934,7 @@ async fn handle_stream_dial(
                 _ = server_cancel.cancelled() => Some("daemon shutting down"),
                 _ = pen_cancel.cancelled() => Some("pen stopped or revoked"),
                 _ = direct_loss.cancelled() => Some("direct P2P path lost"),
-                _ = stream_conn.connection().closed() => Some("ALPN_STREAM connection closed"),
+                _ = stream_conn.connection().closed() => Some("stream connection closed"),
                 _ = wait_for_host_inactive_in_routes(&mut routes_rx, &routes, validated.target_peer) => {
                     Some("remote stream host is no longer an active server")
                 }

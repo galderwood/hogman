@@ -230,7 +230,7 @@ pub(super) fn read_regular_file_bounded(
     }
     let file = opts.open(path).with_context(|| {
         format!(
-            "failed opening {label} '{}' (symlinks refused via O_NOFOLLOW)",
+            "failed opening {label} '{}' (symlinks are not allowed)",
             path.display()
         )
     })?;

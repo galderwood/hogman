@@ -901,7 +901,7 @@ pub async fn send_shout(
     let sender_pubkey = sk_sender.public_key();
     if pinned {
         if sender_pubkey != state.pk_owner() {
-            bail!("pinned shouts require the pen owner signing key matching pk_owner");
+            bail!("pinned shouts are an owner-only action; run this command on your owner device");
         }
     } else if !is_active_non_revoked_device(state, &sender_pubkey) {
         bail!("sender device is not active or has been revoked in this pen");

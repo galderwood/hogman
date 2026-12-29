@@ -171,7 +171,8 @@ pub(crate) fn init_hostd_config_locked(
 ) -> anyhow::Result<InitHostdConfigOutcome> {
     if rec.is_quarantined() {
         bail!(
-            "pen '{}' is Quarantined; recover ownership before generating hostd config",
+            "pen '{}' is quarantined; run `hogman recover --pen {}` to recover ownership before generating hostd config",
+            rec.pen_slug,
             rec.pen_slug
         );
     }
@@ -183,7 +184,8 @@ pub(crate) fn init_hostd_config_locked(
     }
     if matches!(rec.status, PenLifecycleStatus::Frozen { .. }) {
         bail!(
-            "pen '{}' is frozen pending RotateOwner; recover ownership before generating hostd config",
+            "pen '{}' is frozen due to a security conflict; run `hogman recover --pen {}` with your 24-word recovery phrase before generating hostd config",
+            rec.pen_slug,
             rec.pen_slug
         );
     }
@@ -253,7 +255,7 @@ pub(crate) fn init_hostd_config_locked(
     if !host_active_verified {
         if !req.force {
             bail!(
-                "device {} is not yet verified as an active host (is_host=true) in synced Layer-0 authority log for pen '{}'; run `hogman sync --pen {}` after joining with `--server` and owner approval, or pass --force",
+                "device {} is not yet verified as an active host (is_host=true) in local pen state for '{}'; run `hogman sync --pen {}` after joining with `--server` and owner approval, or pass --force",
                 rec.device_pubkey.to_hex(),
                 rec.pen_slug,
                 rec.pen_slug

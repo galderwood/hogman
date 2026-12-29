@@ -190,7 +190,7 @@ pub fn load_owner_secret_key_opt(
     let arr: [u8; 32] = raw
         .as_slice()
         .try_into()
-        .map_err(|_| anyhow::anyhow!("corrupt sk_owner length in local keychain"))?;
+        .map_err(|_| anyhow::anyhow!("corrupt owner key length in local keychain"))?;
     Ok(Some(Ed25519SecretKey::from_bytes(arr)))
 }
 
@@ -202,14 +202,14 @@ pub fn load_owner_secret_key(
         .load_owner_secret(&OwnerKeySlot::OwnerSigningKey(group_id))?
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "owner signing key sk_owner not found in local keychain for pen {}",
+                "owner key not found on this device for pen {}; run this command on your owner device (or recover ownership with `hogman recover`)",
                 group_id.to_hex()
             )
         })?;
     let arr: [u8; 32] = raw
         .as_slice()
         .try_into()
-        .map_err(|_| anyhow::anyhow!("corrupt sk_owner length in local keychain"))?;
+        .map_err(|_| anyhow::anyhow!("corrupt owner key length in local keychain"))?;
     Ok(Ed25519SecretKey::from_bytes(arr))
 }
 
@@ -249,7 +249,7 @@ pub fn load_owner_kem_keypair(
 ) -> anyhow::Result<HybridKemKeyPair> {
     load_owner_kem_keypair_opt(keychain, group_id)?.ok_or_else(|| {
         anyhow::anyhow!(
-            "owner hybrid PQ KEM keypair (owner_dk) not found in local keychain for pen {}",
+            "owner encryption key not found on this device for pen {}; run this command on your owner device (or recover ownership with `hogman recover`)",
             group_id.to_hex()
         )
     })
@@ -464,7 +464,7 @@ pub fn load_pen_gmk(
     let arr: [u8; 32] = raw
         .as_slice()
         .try_into()
-        .map_err(|_| anyhow::anyhow!("corrupt persisted GMK length in local keychain"))?;
+        .map_err(|_| anyhow::anyhow!("corrupt pen encryption key length in local keychain"))?;
     Ok(Some(Gmk::from_bytes(arr)))
 }
 
@@ -475,7 +475,7 @@ pub fn load_verified_pen_gmk(
 ) -> anyhow::Result<Gmk> {
     let gmk = load_pen_gmk(keychain, state.group_id())?.ok_or_else(|| {
         anyhow::anyhow!(
-            "current GMK not found in local keychain for pen {} (run `hogman sync` first)",
+            "pen encryption key not found locally for pen {}; run `hogman sync` first",
             state.group_id().to_hex()
         )
     })?;
@@ -487,7 +487,7 @@ pub fn load_verified_pen_gmk(
     );
     if !commit.ct_eq(&state.key_commit()) {
         bail!(
-            "local persisted GMK does not match Layer-0 key_commit at owner_epoch={}, gmk_epoch={} (run `hogman sync`)",
+            "local pen encryption key is out of date (owner epoch {}, key epoch {}); run `hogman sync`",
             state.owner_epoch(),
             state.gmk_epoch()
         );

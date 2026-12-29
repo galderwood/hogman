@@ -4033,9 +4033,9 @@ fn perf003_validated_authority_cache_hit_invalidation_security_and_freshness_rec
         .get_or_load_readonly(&store, &rec2)
         .expect_err("symlink swap MUST fail closed");
     assert!(
-        symlink_err.to_string().contains("O_NOFOLLOW")
+        symlink_err.to_string().contains("symlink")
             || symlink_err.to_string().contains("non-regular"),
-        "expected O_NOFOLLOW/non-regular error on symlink swap, got: {symlink_err}"
+        "expected symlink/non-regular error on symlink swap, got: {symlink_err}"
     );
     std::fs::remove_file(&log_path).expect("unlink symlink");
     atomic_write_private(&log_path, &raw_log_bytes).expect("restore real log");

@@ -699,7 +699,7 @@ async fn e2e_step1b_zero_share_listen_stdio_banner_duplicate_self_dial_and_demot
                 if line.contains(&bob_pk.to_hex()) {
                     saw_peer_hex = true;
                 }
-                if line.contains("Listening for ALPN_STREAM") {
+                if line.contains("Listening for stream") {
                     break;
                 }
             }
@@ -1912,7 +1912,7 @@ async fn e2e_stream_http_identity_uds_and_dial_http_end_to_end() {
             if line.contains("WARNING:") && line.contains("spoof") {
                 saw_loopback_warn = true;
             }
-            if line.contains("Listening for ALPN_STREAM") {
+            if line.contains("Listening for stream") {
                 break;
             }
         }
@@ -1960,7 +1960,7 @@ async fn e2e_stream_http_identity_uds_and_dial_http_end_to_end() {
     let mut listen_stderr = BufReader::new(listen_child.stderr.take().unwrap()).lines();
     tokio::time::timeout(Duration::from_secs(5), async {
         while let Ok(Some(line)) = listen_stderr.next_line().await {
-            if line.contains("Listening for ALPN_STREAM") {
+            if line.contains("Listening for stream") {
                 break;
             }
         }
@@ -2166,7 +2166,7 @@ async fn e2e_stream_http_identity_uds_and_dial_http_end_to_end() {
         let mut stop_stderr = BufReader::new(stop_listen.stderr.take().unwrap()).lines();
         tokio::time::timeout(Duration::from_secs(5), async {
             while let Ok(Some(line)) = stop_stderr.next_line().await {
-                if line.contains("Listening for ALPN_STREAM") {
+                if line.contains("Listening for stream") {
                     break;
                 }
             }
@@ -2487,7 +2487,7 @@ async fn e2e_stage1_dx_dial_errors_non_owner_listen_and_observability() {
     let mut listen_stderr = BufReader::new(listen_child.stderr.take().unwrap()).lines();
     tokio::time::timeout(Duration::from_secs(10), async {
         while let Ok(Some(line)) = listen_stderr.next_line().await {
-            if line.contains("Listening for ALPN_STREAM service 'obs-api'") {
+            if line.contains("Listening for stream service 'obs-api'") {
                 break;
             }
         }

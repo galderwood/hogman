@@ -2674,7 +2674,7 @@ async fn i155_non_owner_and_stale_epoch_assignments_rejected_without_changing_pi
     .await
     .expect_err("non-Owner without sk_owner must be rejected");
     assert!(
-        err_no_owner.to_string().contains("sk_owner"),
+        err_no_owner.to_string().contains("owner key"),
         "unexpected error: {err_no_owner}"
     );
 
@@ -2694,8 +2694,7 @@ async fn i155_non_owner_and_stale_epoch_assignments_rejected_without_changing_pi
     .await
     .expect_err("non-Owner forged sk_owner must be rejected");
     assert!(
-        err_wrong_owner.to_string().contains("Owner-only")
-            || err_wrong_owner.to_string().contains("pk_owner"),
+        err_wrong_owner.to_string().contains("owner-only"),
         "unexpected error: {err_wrong_owner}"
     );
 

@@ -400,7 +400,11 @@ pub async fn open_pobox_door_with_client(
     let (state, _) =
         sync_authority_state_from_registry(store, client, sync_sk, &rec.group_id).await?;
     if state.is_frozen() {
-        bail!("pen '{}' is frozen pending RotateOwner", rec.pen_slug);
+        bail!(
+            "pen '{}' is frozen due to a security conflict; run `hogman recover --pen {}` with your 24-word recovery phrase",
+            rec.pen_slug,
+            rec.pen_slug
+        );
     }
     if state.is_pending_delete() {
         bail!(
@@ -622,7 +626,9 @@ pub(super) fn verify_directory_owner_ek<'a>(
     };
     let actual = compute_owner_ek_hash(dir_ek)?;
     if !bool::from(actual.ct_eq(expected_ek_hash)) {
-        bail!("directory owner_ek does not match Layer-0 owner_ek_hash commitment");
+        bail!(
+            "pen '{pen_slug}' directory owner encryption key does not match the pen's committed key; run `hogman sync --pen {pen_slug}`"
+        );
     }
     Ok((dir_ek, expected_ek_hash))
 }

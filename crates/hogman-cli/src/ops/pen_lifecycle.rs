@@ -299,7 +299,8 @@ pub async fn inspect_pen_for_delete(
         fetch_state_readonly(store, &rec, &sk_owner, offline, allow_insecure_http).await?;
     if sk_owner.public_key() != state.pk_owner() {
         bail!(
-            "local owner signing key does not match active pk_owner for pen '{}'",
+            "this is an owner-only action for pen '{}'; run this command on your owner device (or recover ownership with `hogman recover --pen {}`)",
+            rec.pen_slug,
             rec.pen_slug
         );
     }
@@ -351,7 +352,8 @@ pub async fn execute_pen_delete(
 
     if sk_owner.public_key() != state.pk_owner() {
         bail!(
-            "local owner signing key does not match active pk_owner for pen '{}'",
+            "this is an owner-only action for pen '{}'; run this command on your owner device (or recover ownership with `hogman recover --pen {}`)",
+            rec.pen_slug,
             rec.pen_slug
         );
     }
@@ -479,7 +481,7 @@ pub async fn execute_pen_cancel_delete(
         let derived = phrase.derive_secrets();
         if derived.pk_recovery() != rec.pk_recovery {
             bail!(
-                "derived recovery public key does not match pinned pk_recovery for pen '{}'",
+                "this 24-word recovery phrase does not match pen '{}'; check word order and spelling (each pen has its own recovery phrase)",
                 rec.pen_slug
             );
         }
@@ -487,7 +489,7 @@ pub async fn execute_pen_cancel_delete(
     } else {
         let sk_owner = load_owner_secret_key(keychain, rec.group_id).map_err(|_| {
             anyhow::anyhow!(
-                "owner signing key sk_owner not found in local keychain for pen '{}'; pass --recovery to cancel with your 24-word recovery phrase",
+                "owner key not found on this device for pen '{}'; run on your owner device or pass --recovery to cancel with your 24-word recovery phrase",
                 rec.pen_slug
             )
         })?;
@@ -512,13 +514,13 @@ pub async fn execute_pen_cancel_delete(
     if cancelled_by_recovery {
         if signer_sk.public_key() != state.pk_recovery() {
             bail!(
-                "derived recovery public key does not match active pk_recovery for pen '{}'",
+                "this 24-word recovery phrase does not match pen '{}'; check word order and spelling (each pen has its own recovery phrase)",
                 rec.pen_slug
             );
         }
     } else if signer_sk.public_key() != state.pk_owner() {
         bail!(
-            "local owner signing key does not match active pk_owner for pen '{}'; pass --recovery to cancel with your 24-word recovery phrase",
+            "this is an owner-only action for pen '{}'; run on your owner device or pass --recovery to cancel with your 24-word recovery phrase",
             rec.pen_slug
         );
     }

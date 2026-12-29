@@ -963,7 +963,7 @@ impl OwnerKeyVault {
         let arr: [u8; 32] = raw_sk
             .as_slice()
             .try_into()
-            .map_err(|_| CliError::Config("corrupt sk_owner length in local keychain".to_owned()))?;
+            .map_err(|_| CliError::Config("corrupt owner key length in local keychain".to_owned()))?;
         let sk_owner = Ed25519SecretKey::from_bytes(arr);
         let owner_kem = match self
             .inner
@@ -1542,7 +1542,7 @@ pub(crate) fn try_load_unattended_from_owner_slots<S: OwnerKeyVaultStore + ?Size
     let arr: [u8; 32] = raw_sk
         .as_slice()
         .try_into()
-        .map_err(|_| CliError::Config("corrupt sk_owner length in local keychain".to_owned()))?;
+        .map_err(|_| CliError::Config("corrupt owner key length in local keychain".to_owned()))?;
     let sk_owner = Ed25519SecretKey::from_bytes(arr);
     let owner_kem = match store.load_owner_secret(&OwnerKeySlot::OwnerHybridKem(group_id))? {
         Some(raw_kem) => Some(decode_hybrid_kem_keypair(&raw_kem)?),

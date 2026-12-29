@@ -150,10 +150,18 @@ pub async fn issue_cert_grant(
     let (mut state, client_opt) =
         sync_owner_log_or_local(store, &rec, &sk_owner, allow_insecure_http, offline).await?;
     if state.is_frozen() {
-        bail!("pen '{}' is frozen pending RotateOwner", rec.pen_slug);
+        bail!(
+            "pen '{}' is frozen due to a security conflict; run `hogman recover --pen {}` with your 24-word recovery phrase",
+            rec.pen_slug,
+            rec.pen_slug
+        );
     }
     if sk_owner.public_key() != state.pk_owner() {
-        bail!("IssueCertGrant requires pen owner signing key sk_owner");
+        bail!(
+            "issuing a host certificate grant is an owner-only action for pen '{}'; run this command on your owner device (or recover ownership with `hogman recover --pen {}`)",
+            rec.pen_slug,
+            rec.pen_slug
+        );
     }
 
     let hydrated_opt = match load_or_hydrate_directory(
@@ -304,10 +312,18 @@ pub async fn revoke_cert_grant(
     let (mut state, client_opt) =
         sync_owner_log_or_local(store, &rec, &sk_owner, allow_insecure_http, offline).await?;
     if state.is_frozen() {
-        bail!("pen '{}' is frozen pending RotateOwner", rec.pen_slug);
+        bail!(
+            "pen '{}' is frozen due to a security conflict; run `hogman recover --pen {}` with your 24-word recovery phrase",
+            rec.pen_slug,
+            rec.pen_slug
+        );
     }
     if sk_owner.public_key() != state.pk_owner() {
-        bail!("revoking a CertGrant requires pen owner signing key sk_owner");
+        bail!(
+            "revoking a host certificate grant is an owner-only action for pen '{}'; run this command on your owner device (or recover ownership with `hogman recover --pen {}`)",
+            rec.pen_slug,
+            rec.pen_slug
+        );
     }
 
     let existing = state
@@ -316,7 +332,7 @@ pub async fn revoke_cert_grant(
         .cloned()
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "grant_id {} is not an active CertGrant in pen '{}'",
+                "grant {} is not an active host certificate grant in pen '{}'",
                 grant_id.to_hex(),
                 rec.pen_slug
             )
@@ -415,7 +431,7 @@ pub async fn renew_due_cert_grants(
     let rec = resolve_pen(store, pen_or_slug)?.clone();
     if !matches!(rec.status, PenLifecycleStatus::Active) {
         bail!(
-            "pen '{}' is not active; cannot renew CertGrants",
+            "pen '{}' is not active; cannot renew host certificate grants",
             rec.pen_slug
         );
     }
@@ -423,13 +439,21 @@ pub async fn renew_due_cert_grants(
     let (mut state, client_opt) =
         sync_owner_log_or_local(store, &rec, &sk_owner, allow_insecure_http, offline).await?;
     if state.is_frozen() {
-        bail!("pen '{}' is frozen pending RotateOwner", rec.pen_slug);
+        bail!(
+            "pen '{}' is frozen due to a security conflict; run `hogman recover --pen {}` with your 24-word recovery phrase",
+            rec.pen_slug,
+            rec.pen_slug
+        );
     }
     if state.is_pending_delete() {
         bail!("pen '{}' is pending deletion", rec.pen_slug);
     }
     if sk_owner.public_key() != state.pk_owner() {
-        bail!("renewing CertGrants requires pen owner signing key sk_owner");
+        bail!(
+            "renewing host certificate grants is an owner-only action for pen '{}'; run this command on your owner device (or recover ownership with `hogman recover --pen {}`)",
+            rec.pen_slug,
+            rec.pen_slug
+        );
     }
 
     let tracked_list = store
@@ -474,7 +498,7 @@ pub async fn renew_due_cert_grants(
         let new_grant_id = GrantId::generate()?;
         let new_expires_at = now_unix
             .checked_add(ttl_secs)
-            .ok_or_else(|| anyhow::anyhow!("CertGrant expires_at_unix overflow"))?;
+            .ok_or_else(|| anyhow::anyhow!("host certificate grant expiry timestamp overflow"))?;
         let ns1_grant_sig = sign_acme_root_grant(
             &sk_owner,
             &rec.group_id,
@@ -582,7 +606,7 @@ pub async fn renew_due_cert_grants(
         let new_grant_id = GrantId::generate()?;
         let new_expires_at = now_unix
             .checked_add(ttl_secs)
-            .ok_or_else(|| anyhow::anyhow!("CertGrant expires_at_unix overflow"))?;
+            .ok_or_else(|| anyhow::anyhow!("host certificate grant expiry timestamp overflow"))?;
         let ns1_grant_sig = sign_acme_root_grant(
             &sk_owner,
             &rec.group_id,

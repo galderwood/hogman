@@ -777,7 +777,7 @@ pub(super) async fn run_pen_register(
         || sk_owner.public_key() != rec.genesis_pk_owner
     {
         bail!(
-            "local owner signing key does not match Genesis pk_owner for pen '{}'",
+            "local owner key does not match the original owner key for pen '{}'",
             rec.pen_slug
         );
     }

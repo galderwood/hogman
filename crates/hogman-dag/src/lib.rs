@@ -149,7 +149,7 @@ pub enum DagError {
     #[error("rollback rejected: {0}")]
     RollbackRejected(String),
 
-    #[error("invalid V2 share/pen name: {0}")]
+    #[error("invalid name: {0}")]
     InvalidName(String),
 
     #[error("invalid invite payload: {0}")]
@@ -158,7 +158,7 @@ pub enum DagError {
     #[error("recovery operation failed: {0}")]
     InvalidRecovery(String),
 
-    #[error("pen is pending deletion since seq {delete_seq}; only CancelDelete or RotateOwner is allowed")]
+    #[error("pen is pending deletion (seq {delete_seq}); run `hogman pen cancel-delete` to restore it or `hogman recover` to recover ownership")]
     PenPendingDelete { delete_seq: u64 },
 }
 

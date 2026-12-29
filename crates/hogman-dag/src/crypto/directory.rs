@@ -305,7 +305,7 @@ pub fn normalize_and_validate_device_name(raw: &str) -> Result<String> {
     let first = normalized.as_bytes()[0];
     if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
         return Err(DagError::InvalidName(format!(
-            "device name {normalized:?} must start with [a-z0-9]"
+            "device name {normalized:?} must start with a lowercase letter or digit"
         )));
     }
     Ok(normalized)

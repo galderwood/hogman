@@ -76,13 +76,11 @@ pub fn export_manifest(state_dir: &Path, opts: &ExportOptions) -> anyhow::Result
     };
     target_records.sort_by(|a, b| a.pen_slug.cmp(&b.pen_slug));
 
-    // Probe whether `hogman daemon` ipc.sock is currently present so standalone hostd mode file
+    // Probe whether `hogman daemon` local IPC is currently active so standalone hostd mode file
     // inspection runs strictly when standalone hostd (not unified daemon) is active.
-    #[cfg(unix)]
-    let ipc_active = crate::daemon::default_ipc_socket_path(state_dir).exists()
-        && crate::daemon::is_daemon_lock_held(state_dir);
-    #[cfg(not(unix))]
-    let ipc_active = false;
+    let ipc_sock_path = crate::daemon::default_ipc_socket_path(state_dir);
+    let ipc_active = crate::daemon::is_daemon_lock_held(state_dir)
+        && crate::daemon::is_ipc_endpoint_present(&ipc_sock_path);
 
     let mut manifest = HogmanManifest::empty();
     let mut warnings = Vec::new();

@@ -176,7 +176,11 @@ pub(crate) fn inspect_pen_hostd_constraints(
 /// Validates platform-specific Phase 0 restrictions (`#[cfg(not(unix))]` / Windows).
 ///
 /// Exposed with an explicit `is_windows` parameter so both Unix unit tests and native
-/// Windows tests exercise the exact same fail-closed logic.
+/// Windows tests exercise the exact same fail-closed logic:
+/// - Loopback TCP listeners, loopback TCP dials, folder shares, and `accept_incoming_sends`
+///   are supported on Windows (`I-156`).
+/// - Unix-socket targets/binds (`target_unix`, `bind_unix`, `unix://` / `.sock` share targets)
+///   remain strictly rejected on Windows.
 pub(crate) fn validate_platform_constraints(
     manifest: &HogmanManifest,
     selected_pens: &[String],
@@ -189,37 +193,27 @@ pub(crate) fn validate_platform_constraints(
         let Some(pen) = manifest.pens.get(pen_slug) else {
             continue;
         };
-        if pen.accept_incoming_sends == Some(true) {
-            bail!(
-                "pen '{pen_slug}': accept_incoming_sends is not yet supported on Windows (pending I-156 named-pipe IPC, native reparse-point confinement, and Mark-of-the-Web)"
-            );
-        }
-        if !pen.listeners.is_empty() {
-            let names: Vec<&str> = pen.listeners.keys().map(String::as_str).collect();
-            bail!(
-                "pen '{pen_slug}': declarative listeners ({}) are not yet supported on Windows",
-                names.join(", ")
-            );
-        }
-        if !pen.dials.is_empty() {
-            let names: Vec<&str> = pen.dials.keys().map(String::as_str).collect();
-            bail!(
-                "pen '{pen_slug}': declarative dials ({}) are not yet supported on Windows",
-                names.join(", ")
-            );
-        }
-        for (share_slug, entry) in &pen.shares {
-            if entry.kind == ShareKindManifest::Folder {
+        for (service_slug, entry) in &pen.listeners {
+            if entry.target_unix.is_some() {
                 bail!(
-                    "pen '{pen_slug}' share '{share_slug}': folder shares are not yet supported on Windows"
+                    "pen '{pen_slug}' listener '{service_slug}': target_unix is not supported on Windows (use loopback TCP `target` instead)"
                 );
             }
+        }
+        for (dial_name, entry) in &pen.dials {
+            if entry.bind_unix.is_some() {
+                bail!(
+                    "pen '{pen_slug}' dial '{dial_name}': bind_unix is not supported on Windows (use loopback TCP `bind` instead)"
+                );
+            }
+        }
+        for (share_slug, entry) in &pen.shares {
             if let Some(ref target) = entry.target
                 && (target.trim().starts_with("unix://")
                     || target.trim().ends_with(".sock"))
             {
                 bail!(
-                    "pen '{pen_slug}' share '{share_slug}': Unix-socket share targets are not yet supported on Windows"
+                    "pen '{pen_slug}' share '{share_slug}': Unix-socket share targets are not supported on Windows"
                 );
             }
         }

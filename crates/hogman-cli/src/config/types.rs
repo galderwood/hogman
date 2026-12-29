@@ -99,6 +99,35 @@ pub fn config_path(state_dir: &Path) -> PathBuf {
     state_dir.join(CONFIG_FILENAME)
 }
 
+/// Returns the platform default local daemon snapshot socket / named-pipe path for `state_dir`
+/// without creating `state_dir`:
+/// - Unix: `<state_dir>/daemon.sock`
+/// - Windows: deterministic per-`(current_user_sid, normalized_state_dir)` local named pipe
+///   `\\.\pipe\hogman-daemon-<32-hex>`.
+pub fn default_daemon_socket_path(state_dir: &Path) -> PathBuf {
+    #[cfg(unix)]
+    {
+        state_dir.join("daemon.sock")
+    }
+    #[cfg(windows)]
+    {
+        hogman_win_proc::default_windows_pipe_name(
+            hogman_win_proc::WindowsPipeRole::DaemonSnapshot,
+            state_dir,
+        )
+        .map(PathBuf::from)
+        .unwrap_or_else(|err| {
+            // Never fall back to a static shared pipe name; return an invalid sentinel that
+            // validate_windows_pipe_name rejects fail-closed if current user SID lookup failed.
+            PathBuf::from(format!("invalid-windows-daemon-pipe:{err}"))
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        state_dir.join("daemon.sock")
+    }
+}
+
 fn validate_endpoint_url_str(label: &str, raw: &str, allow_insecure_http: bool) -> Result<Url> {
     if raw.is_empty()
         || raw != raw.trim()
@@ -156,13 +185,13 @@ impl HogmanConfig {
         }
     }
 
-    /// Resolves the local daemon socket path, honoring `config.socket` when set and
-    /// otherwise defaulting to `<state_dir>/daemon.sock`.
+    /// Resolves the local daemon socket/pipe path, honoring `config.socket` when set and
+    /// otherwise returning [`default_daemon_socket_path`].
     pub fn resolved_daemon_socket_path(&self, state_dir: &Path) -> PathBuf {
         self.socket
             .as_deref()
             .map(PathBuf::from)
-            .unwrap_or_else(|| state_dir.join("daemon.sock"))
+            .unwrap_or_else(|| default_daemon_socket_path(state_dir))
     }
 
     /// Validates every configured field strictly against `#4651` invariants.
@@ -195,6 +224,9 @@ impl HogmanConfig {
         }
         if let Some(ref sock) = self.socket {
             validate_plain_path_str("config.socket", sock)?;
+            #[cfg(windows)]
+            hogman_win_proc::validate_windows_pipe_name(sock)
+                .map_err(|err| CliError::Config(format!("invalid config.socket: {err}")))?;
         }
         if let Some(ref relays) = self.relays {
             if relays.len() > MAX_DIRECTORY_RELAY_URLS {

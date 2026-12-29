@@ -1115,7 +1115,7 @@ fn doctor_reset_state_requires_tty_and_exact_confirmation_and_preserves_backup()
         b"fake-owner-secret-b",
     )
     .unwrap();
-    let sock_path = state_dir.join("daemon.sock");
+    let sock_path = crate::config::default_daemon_socket_path(&state_dir);
 
     // 1. Non-interactive refuses fail-closed and leaves state untouched.
     let mut non_tty_io = MockIo {
@@ -1174,6 +1174,39 @@ fn doctor_reset_state_requires_tty_and_exact_confirmation_and_preserves_backup()
         assert!(state_dir.join("client_state.json").exists());
         drop(listener);
         // Dead/stale socket left on disk after drop returns ConnectionRefused and does not block.
+    }
+
+    #[cfg(windows)]
+    {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .build()
+            .unwrap();
+        let _enter = rt.enter();
+        let pipe_name = sock_path.to_string_lossy().into_owned();
+        let listener =
+            hogman_win_proc::WindowsNamedPipeListener::bind_server_write_only(&pipe_name).unwrap();
+        let mut sock_live_io = MockIo {
+            response: Some("RESET\n".to_owned()),
+            prompts: String::new(),
+            outputs: String::new(),
+        };
+        let sock_err =
+            run_doctor_reset_state_with_io(&state_dir, &sock_path, false, true, &mut sock_live_io)
+                .expect_err("live Windows daemon named pipe must refuse --reset-state");
+        assert!(
+            sock_err
+                .to_string()
+                .contains("while `hogman daemon` is running"),
+            "err={sock_err}"
+        );
+        assert!(
+            sock_live_io.prompts.is_empty(),
+            "must refuse before prompting when daemon named pipe is live"
+        );
+        assert!(state_dir.join("client_state.json").exists());
+        drop(listener);
+        // Closed named pipe disappears immediately on drop and does not block RESET below.
     }
 
     // 3. Wrong confirmation token leaves state untouched.
@@ -1498,24 +1531,84 @@ async fn doctor_orphaned_share_pins_passes_when_clean_and_warns_with_assign_reme
 
 #[tokio::test]
 async fn i156_doctor_daemon_socket_check_warns_on_windows_and_verifies_unix_socket() {
-    let win_check = super::checks::non_unix_daemon_socket_check(std::path::Path::new(
-        r"\\.\pipe\hogman-daemon",
-    ));
-    assert_eq!(win_check.name, "daemon_socket");
-    assert_eq!(
-        win_check.status,
-        CheckStatus::Warn,
-        "Windows daemon_socket check must emit Warn instead of false-green Pass (I-156)"
+    let win_pipe = r"\\.\pipe\hogman-daemon-0123456789abcdef0123456789abcdef";
+
+    // Absent Windows pipe -> Warn (not false-green Pass).
+    let win_absent = super::checks::format_windows_daemon_socket_check(win_pipe, Ok(false));
+    assert_eq!(win_absent.name, "daemon_socket");
+    assert_eq!(win_absent.status, CheckStatus::Warn);
+    assert!(win_absent.detail.contains("not found"), "detail={}", win_absent.detail);
+    assert!(win_absent.remediation.is_some());
+
+    // Insecure Windows pipe -> Warn fail-closed.
+    let win_insecure = super::checks::format_windows_daemon_socket_check(
+        win_pipe,
+        Err("insecure Windows named pipe: untrusted SID".to_owned()),
     );
+    assert_eq!(win_insecure.status, CheckStatus::Warn);
+    assert!(win_insecure.detail.contains("insecure"), "detail={}", win_insecure.detail);
+    assert!(win_insecure.remediation.is_some());
+
+    // Owner-verified live Windows pipe -> Pass.
+    let win_live = super::checks::format_windows_daemon_socket_check(win_pipe, Ok(true));
+    assert_eq!(win_live.status, CheckStatus::Pass);
     assert!(
-        win_check
-            .detail
-            .to_ascii_lowercase()
-            .contains("not yet implemented"),
+        win_live.detail.contains("owner-verified Windows named pipe"),
         "detail={}",
-        win_check.detail
+        win_live.detail
     );
-    assert!(win_check.remediation.is_some());
+    assert!(win_live.remediation.is_none());
+
+    #[cfg(windows)]
+    {
+        let state_dir = std::env::temp_dir().join(format!(
+            "hm-doc-win-pipe-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pipe_path = crate::config::default_daemon_socket_path(&state_dir);
+
+        // Missing live pipe -> Warn
+        let missing_report = run_doctor(&DoctorConfig {
+            daemon_socket_path: Some(pipe_path.clone()),
+            private_relay_probe: Arc::new(MockPrivateRelayProbe(
+                PrivateRelayObservation::NotApplicable,
+            )),
+            ..Default::default()
+        })
+        .await;
+        let missing_check = missing_report
+            .checks
+            .iter()
+            .find(|c| c.name == "daemon_socket")
+            .expect("daemon_socket check present");
+        assert_eq!(missing_check.status, CheckStatus::Warn);
+
+        // Live authenticated DaemonSnapshotServer pipe -> Pass
+        let srv = crate::native_host::DaemonSnapshotServer::bind(
+            pipe_path.clone(),
+            crate::native_host::NativeHostSnapshot::v2(vec![]),
+        )
+        .expect("bind live Windows daemon snapshot pipe");
+        let ok_report = run_doctor(&DoctorConfig {
+            daemon_socket_path: Some(pipe_path.clone()),
+            private_relay_probe: Arc::new(MockPrivateRelayProbe(
+                PrivateRelayObservation::NotApplicable,
+            )),
+            ..Default::default()
+        })
+        .await;
+        let ok_check = ok_report
+            .checks
+            .iter()
+            .find(|c| c.name == "daemon_socket")
+            .expect("daemon_socket check present");
+        assert_eq!(ok_check.status, CheckStatus::Pass, "detail={}", ok_check.detail);
+        srv.shutdown().await;
+    }
 
     #[cfg(unix)]
     {

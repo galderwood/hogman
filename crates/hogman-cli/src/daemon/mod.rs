@@ -18,6 +18,7 @@ mod events;
 mod hosting;
 mod inbound_router;
 mod ipc;
+pub(crate) mod ipc_win_frame;
 mod lock_log;
 mod pending;
 mod reconcile;
@@ -81,26 +82,23 @@ pub use dials::{
     MAX_PERSISTENT_DIALS_TOTAL, SleepWakeDetector, ValidatedDialSpec, default_dials_file_path,
 };
 pub use events::{DAEMON_EVENT_BUS_CAPACITY, DaemonEvent, DaemonEventBus, format_directory_etag};
-#[cfg(unix)]
 pub use ipc::{
-    DaemonEventsIpcStream, DaemonGameIpcSession, DaemonIpcError, DaemonStreamBindSession,
-    DaemonStreamListenSession, DaemonStreamStdioSession, DaemonTransferIpcStream,
-    connect_game_via_daemon_ipc, connect_stream_dial_bind_via_daemon_ipc,
-    connect_stream_dial_stdio_via_daemon_ipc, connect_stream_listen_via_daemon_ipc,
-    list_dials_via_daemon_ipc, list_stream_services_via_daemon_ipc, notify_wake_via_daemon_ipc,
-    receive_accept_via_daemon_ipc, receive_clean_via_daemon_ipc, receive_decline_via_daemon_ipc,
-    receive_list_via_daemon_ipc, receive_listen_via_daemon_ipc, receive_set_enabled_via_daemon_ipc,
-    reload_dials_via_daemon_ipc, reload_pen_config_via_daemon_ipc, reload_streams_via_daemon_ipc,
-    start_send_via_daemon_ipc, subscribe_events_via_daemon_ipc, validate_pen_config_via_daemon_ipc,
-};
-pub use ipc::{
-    DaemonIpcNotice, DaemonIpcRequest, DaemonIpcResponse, EventsConsumer, GameProtocolIpc,
+    DaemonEventsIpcStream, DaemonGameIpcSession, DaemonIpcError, DaemonIpcNotice, DaemonIpcRequest,
+    DaemonIpcResponse, DaemonStreamBindSession, DaemonStreamListenSession,
+    DaemonStreamStdioSession, DaemonTransferIpcStream, EventsConsumer, GameProtocolIpc,
     IPC_SOCKET_FILE_NAME, MAX_CONCURRENT_DAEMON_GAME_TUNNELS, MAX_CONCURRENT_DAEMON_SEND_OUTBOUND,
     MAX_CONCURRENT_DAEMON_SEND_RECEIVE, MAX_CONCURRENT_DAEMON_STREAM_DIALS,
     MAX_CONCURRENT_DAEMON_STREAM_LISTENERS, MAX_CONCURRENT_EVENTS_CLI_STREAMS,
     MAX_CONCURRENT_INBOX_WATCH_STREAMS, MAX_CONCURRENT_TUI_EVENT_STREAMS,
     MAX_GAME_IPC_DIRECT_ADDRS, MAX_IPC_REQUEST_BYTES, MAX_STREAM_LISTEN_ALLOWED_PEERS,
-    MAX_WAKE_NOTIFY_DEVICES, StreamServiceListEntry, default_ipc_socket_path,
+    MAX_WAKE_NOTIFY_DEVICES, StreamServiceListEntry, connect_game_via_daemon_ipc,
+    connect_stream_dial_bind_via_daemon_ipc, connect_stream_dial_stdio_via_daemon_ipc,
+    connect_stream_listen_via_daemon_ipc, default_ipc_socket_path, is_ipc_endpoint_present,
+    list_dials_via_daemon_ipc, list_stream_services_via_daemon_ipc, notify_wake_via_daemon_ipc,
+    receive_accept_via_daemon_ipc, receive_clean_via_daemon_ipc, receive_decline_via_daemon_ipc,
+    receive_list_via_daemon_ipc, receive_listen_via_daemon_ipc, receive_set_enabled_via_daemon_ipc,
+    reload_dials_via_daemon_ipc, reload_pen_config_via_daemon_ipc, reload_streams_via_daemon_ipc,
+    start_send_via_daemon_ipc, subscribe_events_via_daemon_ipc, validate_pen_config_via_daemon_ipc,
 };
 pub use hosting::DEFAULT_SHARES_WATCH_INTERVAL;
 pub use inbound_router::{
@@ -145,9 +143,9 @@ pub const DEFAULT_SSE_MAX_BACKOFF: Duration = Duration::from_secs(30);
 pub struct DaemonConfig {
     /// Local client state directory (`client_state.json`, `keys/`, `logs/`, etc.).
     pub state_dir: PathBuf,
-    /// Optional local `0600` Unix socket path for `UnixDaemonSnapshotServer`.
+    /// Optional local `0600` Unix socket or Windows named-pipe path for `DaemonSnapshotServer`.
     pub socket_path: Option<PathBuf>,
-    /// Optional local `0600` Unix socket path for host-only CLI ↔ daemon IPC (`ipc.sock`).
+    /// Optional local `0600` Unix socket or Windows named-pipe path for host-only CLI ↔ daemon IPC.
     pub ipc_socket_path: Option<PathBuf>,
     /// Optional override path for the opt-in `<state_dir>/api/api.sock` developer API socket
     /// (defaults to `<state_dir>/api/api.sock` when `<state_dir>/developer_api.json` has `enabled: true`).

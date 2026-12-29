@@ -1,120 +1,98 @@
-//! Dedicated host-only (`0600`, same-UID) local Unix IPC server and client (`<state_dir>/ipc.sock`)
-//! coordinating process-tethered `ALPN_GAME` and `ALPN_STREAM` sessions with `hogman daemon`.
+//! Dedicated host-only local IPC server and client (`<state_dir>/ipc.sock` on Unix;
+//! deterministic owner-only `\\.\pipe\hogman-ipc-<32-hex>` on Windows) coordinating
+//! process-tethered `ALPN_GAME`, `ALPN_STREAM`, events, and `ALPN_SEND` sessions with
+//! `hogman daemon`.
 //!
 //! Security & transport contracts:
-//! - Keeps `daemon.sock` (`UnixDaemonSnapshotServer`) 100% read-only (`G8`); all tunnel and
-//!   listener coordination happens exclusively on `<state_dir>/ipc.sock`.
-//! - Binds `ipc.sock` using the hardened `0700` staging-dir -> `bind` -> `chmod 0o600` ->
-//!   atomic `rename` primitive (`bind_hardened_unix_listener`).
-//! - Strictly verifies `peer_cred().uid() == expected_uid` on EVERY `accept()` (server) and
-//!   after `connect()` + `verify_unix_socket_ownership()` (client).
+//! - Keeps `daemon.sock` / `hogman-daemon-*` (`DaemonSnapshotServer`) 100% read-only (`G8`);
+//!   all tunnel, listener, reload, and transfer coordination happens exclusively on the control
+//!   IPC endpoint.
+//! - Unix: binds `ipc.sock` using the hardened `0700` staging-dir -> `bind` -> `chmod 0o600` ->
+//!   atomic `rename` primitive (`bind_hardened_unix_listener`) and verifies `peer_cred().uid()`.
+//! - Windows: binds `WindowsNamedPipeListener` with `FILE_FLAG_FIRST_PIPE_INSTANCE`,
+//!   `PIPE_REJECT_REMOTE_CLIENTS`, protected owner-only DACL, and verifies peer SID + non-AppContainer
+//!   + Medium+ IL on EVERY accept (server) and `GetSecurityInfo` + `GetNamedPipeServerProcessId`
+//!     before I/O (client).
 //! - Tagged JSON schema (`#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]`)
 //!   with partitioned concurrency semaphores (`game_connect: 16`, `stream_listen: 16`,
-//!   `stream_dial: 64`, `events_inbox_watch: 16`, `events_cli: 16`) so active listeners,
-//!   `ProxyCommand` sessions, `hogman inbox --watch`, and `hogman events` never starve each other.
+//!   `stream_dial: 64`, `events_inbox_watch: 16`, `events_cli: 16`, `events_tui: 4`,
+//!   `send_outbound: 8`, `send_receive: 4`) so active listeners, `ProxyCommand` sessions,
+//!   `hogman inbox --watch`, `hogman events`, `hogman vt100`, and transfers never starve each other.
 //! - Reuses each pen's existing [`hogman_net::endpoint::ManagedPenEndpoint`] (ZERO duplicate
 //!   `NodeId`s or relay evictions), re-verifies Genesis-pinned Layer-0 authority state inside
 //!   the daemon, refuses self-dial, registers every bound loopback TCP/UDP port in
 //!   `DaemonInner`'s refcounted `forbidden_self_ports` (`DialGuard`) BEFORE replying `ok: true`,
-//!   and tethers tunnel/listener lifetimes directly to the `ipc.sock` connection.
+//!   and tethers tunnel/listener lifetimes directly to the local IPC connection.
 
 #![forbid(unsafe_code)]
 
-#[cfg(unix)]
 use std::collections::HashSet;
-#[cfg(unix)]
 use std::fmt;
-#[cfg(unix)]
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
+#[cfg(windows)]
+use std::pin::Pin;
 use std::sync::{Arc, RwLock, Weak};
+#[cfg(windows)]
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-#[cfg(unix)]
 use anyhow::bail;
 use serde::{Deserialize, Serialize};
-#[cfg(unix)]
+#[cfg(windows)]
+use tokio::io::ReadBuf;
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
 };
-#[cfg(unix)]
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
-#[cfg(unix)]
 use tokio::task::{JoinHandle, JoinSet};
-#[cfg(unix)]
 use tokio_util::sync::CancellationToken;
-#[cfg(unix)]
 use tracing::{debug, info, warn};
 
-#[cfg(unix)]
 use hogman_dag::names::validate_pen_slug;
-#[cfg(unix)]
-use hogman_dag::AuthorityState;
-#[cfg(any(unix, test))]
-use hogman_dag::{Ed25519PublicKey, GroupId};
-#[cfg(any(unix, test))]
-use hogman_hostd::ssrf::unmap_ip;
+use hogman_dag::{AuthorityState, Ed25519PublicKey, GroupId};
 use hogman_hostd::config::{LocalShareSpec, LocalStreamSpec};
+use hogman_hostd::ssrf::unmap_ip;
 use hogman_hostd::stream_host::{
-    DEFAULT_STREAM_MAX_BODY_BYTES, DEFAULT_STREAM_MAX_CONCURRENT, DEFAULT_STREAM_MAX_PER_PEER,
-    DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
+    DEFAULT_STREAM_IDLE_TIMEOUT, DEFAULT_STREAM_MAX_BODY_BYTES, DEFAULT_STREAM_MAX_CONCURRENT,
+    DEFAULT_STREAM_MAX_PER_PEER, DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
+    MAX_STREAM_MAX_BODY_BYTES, MAX_STREAM_MAX_CONCURRENT, MAX_STREAM_MAX_PER_PEER,
+    MAX_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
+    MIN_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS, StreamRequestLogEvent, StreamServiceSpec,
+    StreamTarget,
 };
-#[cfg(any(unix, test))]
-use hogman_hostd::stream_host::{
-    DEFAULT_STREAM_IDLE_TIMEOUT, MAX_STREAM_MAX_BODY_BYTES, MAX_STREAM_MAX_CONCURRENT,
-    MAX_STREAM_MAX_PER_PEER, MAX_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
-    MIN_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
-};
-#[cfg(unix)]
-use hogman_hostd::stream_host::{StreamRequestLogEvent, StreamServiceSpec, StreamTarget};
-#[cfg(any(unix, test))]
 use hogman_net::stream::validate_stream_service_slug;
-#[cfg(unix)]
 use hogman_net::transport::{PeerEndpointAddr, PenTransport};
 
-use crate::game_client::GameProtocol;
-#[cfg(unix)]
-use crate::game_client::verify_game_host_active;
-#[cfg(unix)]
 use crate::game_client::{
     DEFAULT_HOST_ACTIVITY_CHECK_INTERVAL, DEFAULT_UDP_CLIENT_IDLE_TIMEOUT, GameClientTunnel,
-    GameTunnelConfig, LiveHostActivityMonitor,
+    GameProtocol, GameTunnelConfig, LiveHostActivityMonitor, verify_game_host_active,
 };
+use crate::native_host::NativeHostError;
 #[cfg(unix)]
-use crate::native_host::{
-    NativeHostError, bind_hardened_unix_listener, verify_unix_socket_ownership,
+use crate::native_host::{bind_hardened_unix_listener, verify_unix_socket_ownership};
+#[cfg(windows)]
+use crate::native_host::map_win_proc_pipe_bind_error;
+use crate::send::sender::{OutboundSendParams, run_outbound_send};
+use crate::send::{
+    DEFAULT_OFFER_TIMEOUT_SECS, MAX_CONCURRENT_SEND_OUTBOUND, MAX_CONCURRENT_SEND_RECEIVE,
+    PendingOfferSummary, ResumablePartialSummary, TransferIpcStreamEvent,
 };
+use crate::state::{ClientStore, PenClientRecord, PenLifecycleStatus, validate_control_plane_url};
 #[cfg(unix)]
-use crate::state::validate_control_plane_url;
-#[cfg(unix)]
-use crate::state::{ClientStore, PenClientRecord, PenLifecycleStatus};
-#[cfg(unix)]
+use crate::stream_forward::{splice_quic_and_stream, splice_unix_and_stdio};
 use crate::stream_forward::{
     StreamClientConnection, StreamLocalForwarder, build_stream_bind_preamble,
-    splice_quic_and_stream, splice_unix_and_stdio,
 };
 
-use super::dials::{DialListEntry, LocalDialSpec};
-#[cfg(unix)]
-use super::dials::{EphemeralDialEntry, EphemeralDialGuard};
-#[cfg(unix)]
+use super::dials::{DialListEntry, EphemeralDialEntry, EphemeralDialGuard, LocalDialSpec};
 use super::events::DaemonEvent;
-#[cfg(unix)]
 use super::inbound_router::{EphemeralReceiveGuard, is_send_peer_authorized_in_state};
-#[cfg(unix)]
+#[cfg(windows)]
+use super::ipc_win_frame::{splice_framed_pipe_and_stdio, splice_quic_and_framed_pipe};
 use super::resolver::{LivePenRouteTable, MAX_DAEMON_GOSSIP_ENTRIES, extract_recent_gossip_cbor};
-#[cfg(unix)]
 use super::runtime::DaemonInner;
-#[cfg(unix)]
-use crate::send::sender::{OutboundSendParams, run_outbound_send};
-#[cfg(unix)]
-use crate::send::{DEFAULT_OFFER_TIMEOUT_SECS, TransferIpcStreamEvent};
-use crate::send::{
-    MAX_CONCURRENT_SEND_OUTBOUND, MAX_CONCURRENT_SEND_RECEIVE, PendingOfferSummary,
-    ResumablePartialSummary,
-};
 
 /// Default filename for the dedicated host-only CLI ↔ daemon IPC socket (`<state_dir>/ipc.sock`).
 pub const IPC_SOCKET_FILE_NAME: &str = "ipc.sock";
@@ -144,24 +122,21 @@ pub const MAX_CONCURRENT_DAEMON_SEND_OUTBOUND: usize = MAX_CONCURRENT_SEND_OUTBO
 pub const MAX_CONCURRENT_DAEMON_SEND_RECEIVE: usize = MAX_CONCURRENT_SEND_RECEIVE;
 
 /// Maximum serialized byte size (including trailing newline) of a single streamed `DaemonEvent`
-/// frame over `ipc.sock`.
-#[cfg(unix)]
+/// frame over the local daemon IPC channel.
 pub const MAX_IPC_EVENT_BYTES: usize = 16 * 1024;
 
 /// Bounded pre-dispatch handshake concurrency cap (released immediately after parsing `op`
 /// and acquiring the op-specific permit).
-#[cfg(unix)]
 const MAX_IPC_HANDSHAKE_CONNS: usize = 64;
 
 /// Maximum serialized byte size (including trailing newline) of a single [`DaemonIpcRequest`]
-/// on the `0600` owner-only `ipc.sock` (`512 KiB`, sized to carry `ValidatePenConfig` payloads
-/// up to `256 KiB` shares + `streams` + `dials` without accepting arbitrary filesystem paths).
+/// on the owner-only local daemon IPC channel (`512 KiB`, sized to carry `ValidatePenConfig`
+/// payloads up to `256 KiB` shares + `streams` + `dials` without accepting arbitrary filesystem paths).
 pub const MAX_IPC_REQUEST_BYTES: usize = 512 * 1024;
 
 /// Maximum serialized byte size (including trailing newline) of a single [`DaemonIpcResponse`]
 /// or close notice frame (sized to carry up to 64 persistent + 64 ephemeral dials in `list_dials`
 /// and all registered listeners in `stream_list`).
-#[cfg_attr(not(unix), allow(dead_code))]
 pub const MAX_IPC_RESPONSE_BYTES: usize = 64 * 1024;
 
 /// Maximum number of explicit `direct_addrs` accepted in a `game_connect` request.
@@ -174,25 +149,71 @@ pub const MAX_STREAM_LISTEN_ALLOWED_PEERS: usize = 128;
 pub const MAX_WAKE_NOTIFY_DEVICES: usize = 64;
 
 /// Server-side timeout for reading a single newline-delimited [`DaemonIpcRequest`].
-#[cfg_attr(not(unix), allow(dead_code))]
 pub const IPC_REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Client-side timeout for connecting to `ipc.sock` and writing the request frame.
-#[cfg(unix)]
+/// Client-side timeout for connecting to the local IPC endpoint and writing the request frame.
 pub const IPC_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Client-side timeout waiting for the daemon's initial [`DaemonIpcResponse`]
 /// (covers the 5 s Direct-Only barrier, bind preamble/ack, and local socket bind).
-#[cfg(unix)]
 pub const IPC_RESPONSE_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Maximum concurrent rejection writers when a concurrency pool is saturated.
-#[cfg(unix)]
 const MAX_CONCURRENT_SATURATION_REJECTIONS: usize = 32;
 
-/// Returns the default `ipc.sock` path inside `state_dir` (`<state_dir>/ipc.sock`).
+/// Returns the default local daemon control IPC path for `state_dir` without creating `state_dir`:
+/// - Unix: `<state_dir>/ipc.sock`
+/// - Windows: deterministic per-`(current_user_sid, normalized_state_dir)` local named pipe
+///   `\\.\pipe\hogman-ipc-<32-hex>`.
 pub fn default_ipc_socket_path(state_dir: &Path) -> PathBuf {
-    state_dir.join(IPC_SOCKET_FILE_NAME)
+    #[cfg(unix)]
+    {
+        state_dir.join(IPC_SOCKET_FILE_NAME)
+    }
+    #[cfg(windows)]
+    {
+        hogman_win_proc::default_windows_pipe_name(
+            hogman_win_proc::WindowsPipeRole::LocalIpc,
+            state_dir,
+        )
+        .map(PathBuf::from)
+        .unwrap_or_else(|err| {
+            // Never fall back to a static shared pipe name; return an invalid sentinel that
+            // validate_windows_pipe_name rejects fail-closed if current user SID lookup failed.
+            PathBuf::from(format!("invalid-windows-ipc-pipe:{err}"))
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        state_dir.join(IPC_SOCKET_FILE_NAME)
+    }
+}
+
+/// Returns `true` when the local daemon control IPC endpoint exists (or fails closed as present
+/// on Windows if a pipe exists with an error/busy status so callers surface the error instead of
+/// silently treating the daemon as stopped).
+pub fn is_ipc_endpoint_present(ipc_path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        !matches!(
+            std::fs::symlink_metadata(ipc_path),
+            Err(err) if err.kind() == io::ErrorKind::NotFound
+        )
+    }
+    #[cfg(windows)]
+    {
+        match ipc_path.to_str() {
+            Some(pipe_name) => match hogman_win_proc::probe_windows_pipe_security(pipe_name) {
+                Ok(false) => false,
+                Ok(true) | Err(_) => true,
+            },
+            None => true,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        ipc_path.exists()
+    }
 }
 
 /// Wire protocol enum for `game_connect` requests.
@@ -252,7 +273,6 @@ const fn default_stream_upstream_response_header_timeout_secs() -> u64 {
 
 /// Typed error returned by local daemon `ipc.sock` client helpers so callers can clearly
 /// distinguish local IPC/socket failures from operational errors returned by the running daemon.
-#[cfg(unix)]
 #[derive(Debug, thiserror::Error)]
 pub enum DaemonIpcError {
     /// Failed verifying, connecting to, or framing over the local daemon `ipc.sock`.
@@ -630,7 +650,6 @@ impl DaemonIpcNotice {
         }
     }
 
-    #[cfg(unix)]
     pub fn request_log(ev: StreamRequestLogEvent) -> Self {
         Self {
             event: "request_log".to_owned(),
@@ -643,7 +662,6 @@ impl DaemonIpcNotice {
     }
 }
 
-#[cfg(any(unix, test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ValidatedGameConnectRequest {
     pub group_id: GroupId,
@@ -657,7 +675,6 @@ pub(crate) struct ValidatedGameConnectRequest {
     pub client_addr: Option<SocketAddr>,
 }
 
-#[cfg(any(unix, test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ValidatedStreamListenRequest {
     pub group_id: GroupId,
@@ -676,7 +693,6 @@ pub(crate) struct ValidatedStreamListenRequest {
     pub log_requests: bool,
 }
 
-#[cfg(any(unix, test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ValidatedStreamDialRequest {
     pub group_id: GroupId,
@@ -688,14 +704,12 @@ pub(crate) struct ValidatedStreamDialRequest {
     pub allow_relay: bool,
 }
 
-#[cfg(any(unix, test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ValidatedWakeNotifyRequest {
     pub group_id: GroupId,
     pub recipient_devices: Vec<Ed25519PublicKey>,
 }
 
-#[cfg(any(unix, test))]
 pub(crate) fn validate_wake_notify_fields(
     group_id_hex: String,
     recipient_device_pubkeys_hex: Vec<String>,
@@ -730,7 +744,6 @@ pub(crate) fn validate_wake_notify_fields(
     })
 }
 
-#[cfg(unix)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ValidatedEventsFilter {
     All,
@@ -738,7 +751,6 @@ pub(crate) enum ValidatedEventsFilter {
     PenSlug(String),
 }
 
-#[cfg(unix)]
 pub(crate) fn validate_events_fields(
     group_id_hex: Option<String>,
     pen_slug: Option<String>,
@@ -762,7 +774,6 @@ pub(crate) fn validate_events_fields(
 
 /// Validates a game share FQDN as a strict ASCII hostname (`1..=253` bytes, RFC 1035 labels)
 /// and returns its canonical lowercase form.
-#[cfg(any(unix, test))]
 pub(crate) fn validate_share_fqdn(raw: &str) -> Result<String, String> {
     if raw.is_empty() {
         return Err("share_fqdn must not be empty".to_owned());
@@ -794,7 +805,6 @@ pub(crate) fn validate_share_fqdn(raw: &str) -> Result<String, String> {
     Ok(raw.to_ascii_lowercase())
 }
 
-#[cfg(any(unix, test))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn validate_game_connect_fields(
     group_id_hex: String,
@@ -848,7 +858,6 @@ pub(crate) fn validate_game_connect_fields(
     })
 }
 
-#[cfg(any(unix, test))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn validate_stream_listen_fields(
     group_id_hex: String,
@@ -991,7 +1000,6 @@ pub(crate) fn validate_stream_listen_fields(
     })
 }
 
-#[cfg(any(unix, test))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn validate_stream_dial_fields(
     group_id_hex: String,
@@ -1047,7 +1055,6 @@ pub(crate) fn validate_stream_dial_fields(
 
 /// Loads and cryptographically verifies the pen's Genesis-pinned Layer-0 [`AuthorityState`]
 /// by `group_id`, rejecting Quarantined, PendingDelete, Frozen, or unknown pens.
-#[cfg(unix)]
 pub(crate) fn verify_active_pen_authority_by_group_id(
     store: &mut ClientStore,
     group_id: &GroupId,
@@ -1107,7 +1114,6 @@ pub(crate) fn verify_active_pen_authority_by_group_id(
 
 /// Loads and cryptographically verifies the pen's Genesis-pinned Layer-0 [`AuthorityState`]
 /// by `group_id`, enforcing `state.is_host_active(host_pubkey)` fail-closed.
-#[cfg(unix)]
 pub(crate) fn verify_pen_active_host_by_group_id(
     store: &mut ClientStore,
     group_id: &GroupId,
@@ -1121,13 +1127,11 @@ pub(crate) fn verify_pen_active_host_by_group_id(
 /// RAII guard that registers bound loopback ports in [`DaemonInner`]'s refcounted
 /// `forbidden_self_ports` (`DialGuard`) and unconditionally decrements/unregisters every
 /// registered port on [`Drop`] (handles shared TCP+UDP port refcounts + panic safety).
-#[cfg(unix)]
 struct ForbiddenPortsGuard {
     inner: Arc<DaemonInner>,
     ports: Vec<u16>,
 }
 
-#[cfg(unix)]
 impl ForbiddenPortsGuard {
     fn new(inner: Arc<DaemonInner>) -> Self {
         Self {
@@ -1144,7 +1148,6 @@ impl ForbiddenPortsGuard {
     }
 }
 
-#[cfg(unix)]
 impl Drop for ForbiddenPortsGuard {
     fn drop(&mut self) {
         for port in self.ports.drain(..) {
@@ -1153,7 +1156,6 @@ impl Drop for ForbiddenPortsGuard {
     }
 }
 
-#[cfg(unix)]
 #[derive(Debug)]
 enum ReadLineError {
     Eof,
@@ -1163,7 +1165,6 @@ enum ReadLineError {
     Io(io::Error),
 }
 
-#[cfg(unix)]
 impl fmt::Display for ReadLineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -1176,7 +1177,6 @@ impl fmt::Display for ReadLineError {
     }
 }
 
-#[cfg(unix)]
 async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     reader: &mut R,
     max_bytes: usize,
@@ -1225,7 +1225,6 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     }
 }
 
-#[cfg(unix)]
 async fn write_json_line<W: AsyncWrite + Unpin, T: Serialize>(
     writer: &mut W,
     value: &T,
@@ -1247,7 +1246,6 @@ async fn write_json_line<W: AsyncWrite + Unpin, T: Serialize>(
     })?
 }
 
-#[cfg(unix)]
 async fn send_error_and_drain<R: AsyncReadExt + Unpin, W: AsyncWrite + Unpin>(
     writer: &mut W,
     reader: &mut R,
@@ -1274,30 +1272,129 @@ async fn send_error_and_drain<R: AsyncReadExt + Unpin, W: AsyncWrite + Unpin>(
     .await;
 }
 
-/// Pre-bound owner-only `0600` Unix listener for `ipc.sock`, automatically unlinking the
-/// socket file if dropped before being promoted to [`UnixDaemonIpcServer`].
-#[cfg(unix)]
-pub(super) struct BoundIpcSocket {
-    socket_path: PathBuf,
-    listener: Option<tokio::net::UnixListener>,
-    expected_uid: u32,
+/// Cross-platform local daemon control IPC stream (`UnixStream` on Unix; authenticated
+/// `WindowsNamedPipe` server or client stream on Windows).
+pub(crate) enum IpcStream {
+    #[cfg(unix)]
+    Unix(tokio::net::UnixStream),
+    #[cfg(windows)]
+    WindowsServer(hogman_win_proc::AuthenticatedNamedPipeServer),
+    #[cfg(windows)]
+    WindowsClient(hogman_win_proc::AuthenticatedNamedPipeClient),
 }
 
-#[cfg(unix)]
-impl BoundIpcSocket {
-    pub(super) fn bind(socket_path: PathBuf) -> Result<Self, NativeHostError> {
-        let (listener, expected_uid) = bind_hardened_unix_listener(&socket_path)?;
-        Ok(Self {
-            socket_path,
-            listener: Some(listener),
-            expected_uid,
-        })
+#[cfg(windows)]
+impl AsyncRead for IpcStream {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::WindowsServer(s) => Pin::new(s).poll_read(cx, buf),
+            Self::WindowsClient(c) => Pin::new(c).poll_read(cx, buf),
+        }
+    }
+}
+
+#[cfg(windows)]
+impl AsyncWrite for IpcStream {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        match self.get_mut() {
+            Self::WindowsServer(s) => Pin::new(s).poll_write(cx, buf),
+            Self::WindowsClient(c) => Pin::new(c).poll_write(cx, buf),
+        }
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::WindowsServer(s) => Pin::new(s).poll_flush(cx),
+            Self::WindowsClient(c) => Pin::new(c).poll_flush(cx),
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        match self.get_mut() {
+            Self::WindowsServer(s) => Pin::new(s).poll_shutdown(cx),
+            Self::WindowsClient(c) => Pin::new(c).poll_shutdown(cx),
+        }
     }
 }
 
 #[cfg(unix)]
-impl Drop for BoundIpcSocket {
+type IpcReadHalf = tokio::net::unix::OwnedReadHalf;
+#[cfg(unix)]
+type IpcWriteHalf = tokio::net::unix::OwnedWriteHalf;
+
+#[cfg(windows)]
+type IpcReadHalf = tokio::io::ReadHalf<IpcStream>;
+#[cfg(windows)]
+type IpcWriteHalf = tokio::io::WriteHalf<IpcStream>;
+
+impl IpcStream {
+    fn into_split(self) -> (IpcReadHalf, IpcWriteHalf) {
+        #[cfg(unix)]
+        {
+            match self {
+                Self::Unix(s) => s.into_split(),
+            }
+        }
+        #[cfg(windows)]
+        {
+            tokio::io::split(self)
+        }
+    }
+}
+
+/// Pre-bound owner-only local IPC listener (`0600` Unix domain socket on Unix; owner-only
+/// `FILE_FLAG_FIRST_PIPE_INSTANCE` local Windows named pipe on Windows), cleaning up on drop
+/// if not promoted to [`DaemonIpcServer`].
+pub(super) struct BoundIpcListener {
+    socket_path: PathBuf,
+    #[cfg(unix)]
+    listener: Option<tokio::net::UnixListener>,
+    #[cfg(unix)]
+    expected_uid: u32,
+    #[cfg(windows)]
+    listener: Option<hogman_win_proc::WindowsNamedPipeListener>,
+}
+
+impl BoundIpcListener {
+    pub(super) fn bind(socket_path: PathBuf) -> Result<Self, NativeHostError> {
+        #[cfg(unix)]
+        {
+            let (listener, expected_uid) = bind_hardened_unix_listener(&socket_path)?;
+            Ok(Self {
+                socket_path,
+                listener: Some(listener),
+                expected_uid,
+            })
+        }
+        #[cfg(windows)]
+        {
+            let pipe_name = socket_path.to_str().ok_or_else(|| {
+                NativeHostError::InsecureDaemonSocket(
+                    "Windows daemon IPC pipe path must be valid UTF-8".to_owned(),
+                )
+            })?;
+            crate::native_host::validate_windows_pipe_name(pipe_name)?;
+            let listener = hogman_win_proc::WindowsNamedPipeListener::bind(pipe_name)
+                .map_err(map_win_proc_pipe_bind_error)?;
+            Ok(Self {
+                socket_path,
+                listener: Some(listener),
+            })
+        }
+    }
+}
+
+impl Drop for BoundIpcListener {
     fn drop(&mut self) {
+        #[cfg(unix)]
         if self.listener.is_some() {
             unlink_if_socket(&self.socket_path);
         }
@@ -1313,8 +1410,7 @@ fn unlink_if_socket(path: &Path) {
     }
 }
 
-/// Partitioned per-operation concurrency semaphores for `ipc.sock`.
-#[cfg(unix)]
+/// Partitioned per-operation concurrency semaphores for local daemon IPC.
 struct IpcConcurrencyPools {
     handshake: Arc<Semaphore>,
     game_connect: Arc<Semaphore>,
@@ -1327,7 +1423,6 @@ struct IpcConcurrencyPools {
     send_receive: Arc<Semaphore>,
 }
 
-#[cfg(unix)]
 impl IpcConcurrencyPools {
     fn new() -> Self {
         Self {
@@ -1344,34 +1439,39 @@ impl IpcConcurrencyPools {
     }
 }
 
-/// Daemon-side dedicated `0600` same-UID Unix IPC server (`<state_dir>/ipc.sock`)
-/// handling `game_connect`, `stream_listen`, and `stream_dial`.
-#[cfg(unix)]
-pub(super) struct UnixDaemonIpcServer {
+/// Daemon-side owner-verified local IPC server (`ipc.sock` on Unix; `\\.\pipe\hogman-ipc-*` on
+/// Windows) handling all 18 local daemon control operations.
+pub(super) struct DaemonIpcServer {
     socket_path: PathBuf,
     cancel: CancellationToken,
     accept_task: Option<JoinHandle<()>>,
 }
 
-#[cfg(unix)]
-impl fmt::Debug for UnixDaemonIpcServer {
+impl fmt::Debug for DaemonIpcServer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("UnixDaemonIpcServer")
+        f.debug_struct("DaemonIpcServer")
             .field("socket_path", &self.socket_path)
             .finish()
     }
 }
 
-#[cfg(unix)]
-impl UnixDaemonIpcServer {
-    /// Starts serving [`DaemonIpcRequest`]s on a pre-bound [`BoundIpcSocket`].
-    pub(super) fn start(mut bound: BoundIpcSocket, inner: Weak<DaemonInner>) -> Self {
+impl DaemonIpcServer {
+    /// Starts serving [`DaemonIpcRequest`]s on a pre-bound [`BoundIpcListener`].
+    pub(super) fn start(mut bound: BoundIpcListener, inner: Weak<DaemonInner>) -> Self {
         let socket_path = bound.socket_path.clone();
+        #[cfg(unix)]
         let listener = bound
             .listener
             .take()
-            .expect("BoundIpcSocket listener taken once");
+            .expect("BoundIpcListener listener taken once");
+        #[cfg(unix)]
         let expected_uid = bound.expected_uid;
+        #[cfg(windows)]
+        let mut listener = bound
+            .listener
+            .take()
+            .expect("BoundIpcListener listener taken once");
+
         let cancel = CancellationToken::new();
         let server_cancel = cancel.clone();
         let pools = Arc::new(IpcConcurrencyPools::new());
@@ -1385,24 +1485,44 @@ impl UnixDaemonIpcServer {
                     biased;
                     _ = server_cancel.cancelled() => break,
                     Some(_) = active_tasks.join_next(), if !active_tasks.is_empty() => {}
-                    accepted = listener.accept() => {
-                        let (stream, _addr) = match accepted {
-                            Ok(pair) => pair,
+                    accepted = async {
+                        #[cfg(unix)]
+                        {
+                            listener.accept().await.map(|(s, _)| s)
+                        }
+                        #[cfg(windows)]
+                        {
+                            listener.accept().await
+                        }
+                    } => {
+                        #[cfg(unix)]
+                        let stream = {
+                            let raw = match accepted {
+                                Ok(s) => s,
+                                Err(err) => {
+                                    debug!(%err, "daemon IPC socket accept error");
+                                    continue;
+                                }
+                            };
+                            // Strict same-UID peer verification on EVERY accept().
+                            let peer_ok = raw
+                                .peer_cred()
+                                .is_ok_and(|cred| cred.uid() == expected_uid);
+                            if !peer_ok {
+                                debug!("rejected daemon IPC peer with mismatched UID");
+                                drop(raw);
+                                continue;
+                            }
+                            IpcStream::Unix(raw)
+                        };
+                        #[cfg(windows)]
+                        let stream = match accepted {
+                            Ok(s) => IpcStream::WindowsServer(s),
                             Err(err) => {
-                                debug!(%err, "daemon IPC socket accept error");
+                                debug!(%err, "daemon IPC named-pipe accept error");
                                 continue;
                             }
                         };
-
-                        // Strict same-UID peer verification on EVERY accept().
-                        let peer_ok = stream
-                            .peer_cred()
-                            .is_ok_and(|cred| cred.uid() == expected_uid);
-                        if !peer_ok {
-                            debug!("rejected daemon IPC peer with mismatched UID");
-                            drop(stream);
-                            continue;
-                        }
 
                         let handshake_permit = match Arc::clone(&pools.handshake).try_acquire_owned() {
                             Ok(permit) => permit,
@@ -1471,31 +1591,30 @@ impl UnixDaemonIpcServer {
     }
 
     /// Gracefully stops the IPC server, cancels and awaits all active tunnel/listener tasks,
-    /// and unlinks `ipc.sock`.
+    /// and unlinks `ipc.sock` (on Unix) or closes the named-pipe listener (on Windows).
     pub(super) async fn shutdown(mut self) {
         self.cancel.cancel();
         if let Some(task) = self.accept_task.take() {
             let _ = task.await;
         }
+        #[cfg(unix)]
         unlink_if_socket(&self.socket_path);
     }
 }
 
-#[cfg(unix)]
-impl Drop for UnixDaemonIpcServer {
+impl Drop for DaemonIpcServer {
     fn drop(&mut self) {
         self.cancel.cancel();
+        #[cfg(unix)]
         unlink_if_socket(&self.socket_path);
     }
 }
 
-#[cfg(unix)]
 async fn wait_for_client_disconnect<R: AsyncReadExt + Unpin>(reader: &mut R) {
     let mut buf = [0u8; 64];
     let _ = reader.read(&mut buf).await;
 }
 
-#[cfg(unix)]
 async fn wait_for_host_inactive_in_routes(
     routes_rx: &mut watch::Receiver<u64>,
     routes: &Arc<RwLock<LivePenRouteTable>>,
@@ -1515,9 +1634,8 @@ async fn wait_for_host_inactive_in_routes(
     }
 }
 
-#[cfg(unix)]
 async fn handle_ipc_connection(
-    stream: tokio::net::UnixStream,
+    stream: IpcStream,
     inner: Arc<DaemonInner>,
     server_cancel: CancellationToken,
     pools: Arc<IpcConcurrencyPools>,
@@ -1924,11 +2042,10 @@ async fn handle_ipc_connection(
     }
 }
 
-#[cfg(unix)]
 async fn handle_game_connect(
     validated: ValidatedGameConnectRequest,
-    mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
-    mut write_half: tokio::net::unix::OwnedWriteHalf,
+    mut reader: BufReader<IpcReadHalf>,
+    mut write_half: IpcWriteHalf,
     inner: Arc<DaemonInner>,
     server_cancel: CancellationToken,
     _permit: OwnedSemaphorePermit,
@@ -2190,11 +2307,10 @@ async fn handle_game_connect(
     drop(ports_guard);
 }
 
-#[cfg(unix)]
 async fn handle_stream_list(
     group_id_hex: Option<String>,
-    mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
-    mut write_half: tokio::net::unix::OwnedWriteHalf,
+    mut reader: BufReader<IpcReadHalf>,
+    mut write_half: IpcWriteHalf,
     inner: Arc<DaemonInner>,
 ) {
     let filter_gid = match group_id_hex {
@@ -2259,11 +2375,10 @@ async fn handle_stream_list(
     let _ = write_half.shutdown().await;
 }
 
-#[cfg(unix)]
 async fn handle_list_dials(
     group_id_hex: Option<String>,
-    mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
-    mut write_half: tokio::net::unix::OwnedWriteHalf,
+    mut reader: BufReader<IpcReadHalf>,
+    mut write_half: IpcWriteHalf,
     inner: Arc<DaemonInner>,
 ) {
     let filter_gid = match group_id_hex {
@@ -2327,11 +2442,10 @@ async fn handle_list_dials(
     let _ = write_half.shutdown().await;
 }
 
-#[cfg(unix)]
 async fn handle_reload_streams(
     group_id_hex: String,
-    mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
-    mut write_half: tokio::net::unix::OwnedWriteHalf,
+    mut reader: BufReader<IpcReadHalf>,
+    mut write_half: IpcWriteHalf,
     inner: Arc<DaemonInner>,
 ) {
     let gid = match GroupId::from_hex(&group_id_hex) {
@@ -2362,11 +2476,10 @@ async fn handle_reload_streams(
     }
 }
 
-#[cfg(unix)]
 async fn handle_reload_dials(
     group_id_hex: String,
-    mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
-    mut write_half: tokio::net::unix::OwnedWriteHalf,
+    mut reader: BufReader<IpcReadHalf>,
+    mut write_half: IpcWriteHalf,
     inner: Arc<DaemonInner>,
 ) {
     let gid = match GroupId::from_hex(&group_id_hex) {
@@ -2407,14 +2520,13 @@ async fn handle_reload_dials(
     }
 }
 
-#[cfg(unix)]
 async fn handle_validate_pen_config(
     group_id_hex: String,
     shares: Vec<LocalShareSpec>,
     streams: Vec<LocalStreamSpec>,
     dials: Vec<LocalDialSpec>,
-    mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
-    mut write_half: tokio::net::unix::OwnedWriteHalf,
+    mut reader: BufReader<IpcReadHalf>,
+    mut write_half: IpcWriteHalf,
     inner: Arc<DaemonInner>,
 ) {
     let gid = match GroupId::from_hex(&group_id_hex) {
@@ -2448,11 +2560,10 @@ async fn handle_validate_pen_config(
     }
 }
 
-#[cfg(unix)]
 async fn handle_reload_pen_config(
     group_id_hex: String,
-    mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
-    mut write_half: tokio::net::unix::OwnedWriteHalf,
+    mut reader: BufReader<IpcReadHalf>,
+    mut write_half: IpcWriteHalf,
     inner: Arc<DaemonInner>,
 ) {
     let gid = match GroupId::from_hex(&group_id_hex) {
@@ -2483,12 +2594,11 @@ async fn handle_reload_pen_config(
     }
 }
 
-#[cfg(unix)]
 async fn handle_wake_notify(
     group_id_hex: String,
     recipient_device_pubkeys_hex: Vec<String>,
-    mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
-    mut write_half: tokio::net::unix::OwnedWriteHalf,
+    mut reader: BufReader<IpcReadHalf>,
+    mut write_half: IpcWriteHalf,
     inner: Arc<DaemonInner>,
 ) {
     let validated = match validate_wake_notify_fields(group_id_hex, recipient_device_pubkeys_hex) {
@@ -2527,11 +2637,10 @@ async fn handle_wake_notify(
     let _ = write_half.shutdown().await;
 }
 
-#[cfg(unix)]
 async fn handle_stream_listen(
     validated: ValidatedStreamListenRequest,
-    mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
-    mut write_half: tokio::net::unix::OwnedWriteHalf,
+    mut reader: BufReader<IpcReadHalf>,
+    mut write_half: IpcWriteHalf,
     inner: Arc<DaemonInner>,
     server_cancel: CancellationToken,
     _permit: OwnedSemaphorePermit,
@@ -2600,7 +2709,18 @@ async fn handle_stream_listen(
 
     let target = match (validated.target_tcp, validated.target_unix) {
         (Some(addr), None) => StreamTarget::LoopbackTcp(addr),
+        #[cfg(unix)]
         (None, Some(path)) => StreamTarget::UnixSocket(path),
+        #[cfg(not(unix))]
+        (None, Some(_)) => {
+            send_error_and_drain(
+                &mut write_half,
+                &mut reader,
+                "Unix domain socket stream targets are not supported on this platform (use loopback TCP target_tcp instead)",
+            )
+            .await;
+            return;
+        }
         _ => {
             send_error_and_drain(
                 &mut write_half,
@@ -2738,11 +2858,10 @@ async fn handle_stream_listen(
     }
 }
 
-#[cfg(unix)]
 async fn handle_stream_dial(
     validated: ValidatedStreamDialRequest,
-    mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
-    mut write_half: tokio::net::unix::OwnedWriteHalf,
+    mut reader: BufReader<IpcReadHalf>,
+    mut write_half: IpcWriteHalf,
     inner: Arc<DaemonInner>,
     server_cancel: CancellationToken,
     _permit: OwnedSemaphorePermit,
@@ -3036,10 +3155,15 @@ async fn handle_stream_dial(
                 }
             });
 
-            // Switch directly to raw bidirectional splicing (ZERO post-ack JSON notice frames).
+            // Switch directly to bidirectional splicing (ZERO post-ack JSON notice frames):
+            // - Unix: raw byte splice over UnixStream (kernel half-close).
+            // - Windows: strict 5-byte DATA/WRITE_EOF framing over Named Pipe (emulates half-close).
             let raw_read = reader.into_inner();
+            #[cfg(unix)]
             splice_quic_and_stream(send, recv, raw_read, write_half, Vec::new(), splice_cancel)
                 .await;
+            #[cfg(windows)]
+            splice_quic_and_framed_pipe(send, recv, raw_read, write_half, splice_cancel).await;
             monitor_task.abort();
             stream_conn.close(b"stdio stream ended");
         }
@@ -3146,7 +3270,8 @@ async fn handle_stream_dial(
             drop(ports_guard);
         }
 
-        // Mode D: Hardened owner-only 0600 Unix domain socket forwarder.
+        // Mode D: Hardened owner-only 0600 Unix domain socket forwarder (Unix-only).
+        #[cfg(unix)]
         (None, Some(bind_path)) => {
             if let Err(err) = inner.dial_guard.check_unix_socket_path_static(&bind_path) {
                 stream_conn.close(b"local Unix bind rejected by DialGuard");
@@ -3239,6 +3364,16 @@ async fn handle_stream_dial(
             forwarder.shutdown().await;
             stream_conn.close(b"unix forwarder ended");
         }
+        #[cfg(not(unix))]
+        (None, Some(_)) => {
+            stream_conn.close(b"local Unix bind unsupported");
+            send_error_and_drain(
+                &mut write_half,
+                &mut reader,
+                "Unix domain socket stream binds are not supported on this platform (use loopback TCP bind_tcp instead)",
+            )
+            .await;
+        }
 
         (Some(_), Some(_)) => {
             stream_conn.close(b"invalid bind");
@@ -3252,11 +3387,10 @@ async fn handle_stream_dial(
     }
 }
 
-#[cfg(unix)]
 async fn handle_events(
     filter: ValidatedEventsFilter,
-    mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
-    mut write_half: tokio::net::unix::OwnedWriteHalf,
+    mut reader: BufReader<IpcReadHalf>,
+    mut write_half: IpcWriteHalf,
     inner: Arc<DaemonInner>,
     server_cancel: CancellationToken,
     _permit: OwnedSemaphorePermit,
@@ -3402,7 +3536,6 @@ async fn handle_events(
     let _ = write_half.shutdown().await;
 }
 
-#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 async fn handle_send_start(
     group_id_hex: String,
@@ -3410,8 +3543,8 @@ async fn handle_send_start(
     direct_addrs: Vec<SocketAddr>,
     path: PathBuf,
     timeout_secs: u64,
-    mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
-    mut write_half: tokio::net::unix::OwnedWriteHalf,
+    mut reader: BufReader<IpcReadHalf>,
+    mut write_half: IpcWriteHalf,
     inner: Arc<DaemonInner>,
     server_cancel: CancellationToken,
     permit: OwnedSemaphorePermit,
@@ -3707,11 +3840,10 @@ async fn handle_send_start(
     let _ = write_half.shutdown().await;
 }
 
-#[cfg(unix)]
 async fn handle_receive_listen(
     group_id_hex: Option<String>,
-    mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
-    mut write_half: tokio::net::unix::OwnedWriteHalf,
+    mut reader: BufReader<IpcReadHalf>,
+    mut write_half: IpcWriteHalf,
     inner: Arc<DaemonInner>,
     server_cancel: CancellationToken,
 ) {
@@ -3840,12 +3972,11 @@ async fn handle_receive_listen(
     let _ = write_half.shutdown().await;
 }
 
-#[cfg(unix)]
 async fn handle_receive_list(
     group_id_hex: Option<String>,
     dest_dir: Option<PathBuf>,
-    mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
-    mut write_half: tokio::net::unix::OwnedWriteHalf,
+    mut reader: BufReader<IpcReadHalf>,
+    mut write_half: IpcWriteHalf,
     inner: Arc<DaemonInner>,
 ) {
     let filter_gid = match group_id_hex {
@@ -3875,14 +4006,13 @@ async fn handle_receive_list(
     let _ = write_half.shutdown().await;
 }
 
-#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 async fn handle_receive_accept(
     group_id_hex: String,
     transfer_id_hex: String,
     dest_dir: PathBuf,
-    mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
-    mut write_half: tokio::net::unix::OwnedWriteHalf,
+    mut reader: BufReader<IpcReadHalf>,
+    mut write_half: IpcWriteHalf,
     inner: Arc<DaemonInner>,
     server_cancel: CancellationToken,
     permit: OwnedSemaphorePermit,
@@ -4024,12 +4154,11 @@ async fn handle_receive_accept(
     let _ = write_half.shutdown().await;
 }
 
-#[cfg(unix)]
 async fn handle_receive_decline(
     group_id_hex: String,
     transfer_id_hex: String,
-    mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
-    mut write_half: tokio::net::unix::OwnedWriteHalf,
+    mut reader: BufReader<IpcReadHalf>,
+    mut write_half: IpcWriteHalf,
     inner: Arc<DaemonInner>,
 ) {
     let gid = match GroupId::from_hex(&group_id_hex) {
@@ -4063,12 +4192,11 @@ async fn handle_receive_decline(
     }
 }
 
-#[cfg(unix)]
 async fn handle_receive_set_enabled(
     group_id_hex: String,
     enabled: bool,
-    mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
-    mut write_half: tokio::net::unix::OwnedWriteHalf,
+    mut reader: BufReader<IpcReadHalf>,
+    mut write_half: IpcWriteHalf,
     inner: Arc<DaemonInner>,
 ) {
     let gid = match GroupId::from_hex(&group_id_hex) {
@@ -4149,12 +4277,11 @@ async fn handle_receive_set_enabled(
     let _ = write_half.shutdown().await;
 }
 
-#[cfg(unix)]
 async fn handle_receive_clean(
     group_id_hex: Option<String>,
     dest_dir: Option<PathBuf>,
-    mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
-    mut write_half: tokio::net::unix::OwnedWriteHalf,
+    mut reader: BufReader<IpcReadHalf>,
+    mut write_half: IpcWriteHalf,
     inner: Arc<DaemonInner>,
 ) {
     let filter_gid = match group_id_hex {
@@ -4191,9 +4318,8 @@ async fn handle_receive_clean(
     }
 }
 
-#[cfg(unix)]
 async fn read_ipc_notice(
-    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+    reader: &mut BufReader<IpcReadHalf>,
 ) -> Option<DaemonIpcNotice> {
     let mut line = Vec::new();
     let mut total_bytes: usize = 0;
@@ -4225,9 +4351,8 @@ async fn read_ipc_notice(
     }
 }
 
-#[cfg(unix)]
 async fn read_ipc_close_notice(
-    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+    reader: &mut BufReader<IpcReadHalf>,
 ) -> Option<String> {
     loop {
         let notice = read_ipc_notice(reader).await?;
@@ -4237,37 +4362,44 @@ async fn read_ipc_close_notice(
     }
 }
 
-#[cfg(unix)]
 async fn send_ipc_request_and_read_response(
     socket_path: &Path,
     request: &DaemonIpcRequest,
-) -> Result<
-    (
-        DaemonIpcResponse,
-        BufReader<tokio::net::unix::OwnedReadHalf>,
-        tokio::net::unix::OwnedWriteHalf,
-    ),
-    DaemonIpcError,
-> {
-    let expected_uid = verify_unix_socket_ownership(socket_path)
+) -> Result<(DaemonIpcResponse, BufReader<IpcReadHalf>, IpcWriteHalf), DaemonIpcError> {
+    #[cfg(unix)]
+    let stream = {
+        let expected_uid = verify_unix_socket_ownership(socket_path)
+            .map_err(|err| DaemonIpcError::LocalIpc(err.to_string()))?;
+        let raw = tokio::time::timeout(
+            IPC_CONNECT_TIMEOUT,
+            tokio::net::UnixStream::connect(socket_path),
+        )
+        .await
+        .map_err(|_| DaemonIpcError::LocalIpc("timed out connecting to daemon IPC socket".to_owned()))?
         .map_err(|err| DaemonIpcError::LocalIpc(err.to_string()))?;
-    let stream = tokio::time::timeout(
-        IPC_CONNECT_TIMEOUT,
-        tokio::net::UnixStream::connect(socket_path),
-    )
-    .await
-    .map_err(|_| DaemonIpcError::LocalIpc("timed out connecting to daemon IPC socket".to_owned()))?
-    .map_err(|err| DaemonIpcError::LocalIpc(err.to_string()))?;
 
-    let peer = stream
-        .peer_cred()
-        .map_err(|err| DaemonIpcError::LocalIpc(err.to_string()))?;
-    if peer.uid() != expected_uid {
-        return Err(DaemonIpcError::LocalIpc(format!(
-            "daemon IPC socket peer uid {} does not match current uid {expected_uid}",
-            peer.uid()
-        )));
-    }
+        let peer = raw
+            .peer_cred()
+            .map_err(|err| DaemonIpcError::LocalIpc(err.to_string()))?;
+        if peer.uid() != expected_uid {
+            return Err(DaemonIpcError::LocalIpc(format!(
+                "daemon IPC socket peer uid {} does not match current uid {expected_uid}",
+                peer.uid()
+            )));
+        }
+        IpcStream::Unix(raw)
+    };
+    #[cfg(windows)]
+    let stream = {
+        let pipe_name = socket_path.to_str().ok_or_else(|| {
+            DaemonIpcError::LocalIpc("Windows daemon IPC pipe path is not valid UTF-8".to_owned())
+        })?;
+        let client =
+            hogman_win_proc::AuthenticatedNamedPipeClient::connect(pipe_name, IPC_CONNECT_TIMEOUT)
+                .await
+                .map_err(|err| DaemonIpcError::LocalIpc(err.to_string()))?;
+        IpcStream::WindowsClient(client)
+    };
 
     let mut payload =
         serde_json::to_vec(request).map_err(|err| DaemonIpcError::LocalIpc(err.to_string()))?;
@@ -4314,15 +4446,13 @@ async fn send_ipc_request_and_read_response(
 }
 
 /// Live client-side tether returned by [`connect_game_via_daemon_ipc`].
-#[cfg(unix)]
 pub struct DaemonGameIpcSession {
     local_tcp_addr: Option<SocketAddr>,
     local_udp_addr: Option<SocketAddr>,
-    reader: BufReader<tokio::net::unix::OwnedReadHalf>,
-    _write_half: tokio::net::unix::OwnedWriteHalf,
+    reader: BufReader<IpcReadHalf>,
+    _write_half: IpcWriteHalf,
 }
 
-#[cfg(unix)]
 impl fmt::Debug for DaemonGameIpcSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DaemonGameIpcSession")
@@ -4332,7 +4462,6 @@ impl fmt::Debug for DaemonGameIpcSession {
     }
 }
 
-#[cfg(unix)]
 impl DaemonGameIpcSession {
     pub fn local_tcp_addr(&self) -> Option<SocketAddr> {
         self.local_tcp_addr
@@ -4348,7 +4477,6 @@ impl DaemonGameIpcSession {
 }
 
 /// Connects to `hogman daemon`'s owner-only `ipc.sock` with a `game_connect` request.
-#[cfg(unix)]
 pub async fn connect_game_via_daemon_ipc(
     socket_path: &Path,
     request: &DaemonIpcRequest,
@@ -4410,13 +4538,11 @@ pub async fn connect_game_via_daemon_ipc(
 ///
 /// Dropping this handle closes `ipc.sock`, causing `hogman daemon` to immediately unregister
 /// the `ALPN_STREAM` service, cancel active streams, and reconcile embedded hosting.
-#[cfg(unix)]
 pub struct DaemonStreamListenSession {
-    reader: BufReader<tokio::net::unix::OwnedReadHalf>,
-    _write_half: tokio::net::unix::OwnedWriteHalf,
+    reader: BufReader<IpcReadHalf>,
+    _write_half: IpcWriteHalf,
 }
 
-#[cfg(unix)]
 impl fmt::Debug for DaemonStreamListenSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DaemonStreamListenSession")
@@ -4424,7 +4550,6 @@ impl fmt::Debug for DaemonStreamListenSession {
     }
 }
 
-#[cfg(unix)]
 impl DaemonStreamListenSession {
     /// Reads the next daemon notice (`"request_log"` or `"closed"`) on the listener tether.
     pub async fn next_notice(&mut self) -> Option<DaemonIpcNotice> {
@@ -4437,7 +4562,6 @@ impl DaemonStreamListenSession {
 }
 
 /// Connects to `hogman daemon`'s owner-only `ipc.sock` with a `stream_listen` request.
-#[cfg(unix)]
 pub async fn connect_stream_listen_via_daemon_ipc(
     socket_path: &Path,
     request: &DaemonIpcRequest,
@@ -4456,7 +4580,6 @@ pub async fn connect_stream_listen_via_daemon_ipc(
 }
 
 /// Queries active registered `ALPN_STREAM` services from `hogman daemon` over `ipc.sock`.
-#[cfg(unix)]
 pub async fn list_stream_services_via_daemon_ipc(
     socket_path: &Path,
     group_id_hex: Option<String>,
@@ -4468,7 +4591,6 @@ pub async fn list_stream_services_via_daemon_ipc(
 }
 
 /// Queries persistent and live daemon-proxied ephemeral `ALPN_STREAM` dials over `ipc.sock`.
-#[cfg(unix)]
 pub async fn list_dials_via_daemon_ipc(
     socket_path: &Path,
     group_id_hex: Option<String>,
@@ -4480,7 +4602,6 @@ pub async fn list_dials_via_daemon_ipc(
 }
 
 /// Requests `hogman daemon` to immediately reconcile `<state_dir>/pens/<gid>/streams.json`.
-#[cfg(unix)]
 pub async fn reload_streams_via_daemon_ipc(
     socket_path: &Path,
     group_id_hex: String,
@@ -4492,7 +4613,6 @@ pub async fn reload_streams_via_daemon_ipc(
 }
 
 /// Requests `hogman daemon` to immediately reconcile `<state_dir>/pens/<gid>/dials.json`.
-#[cfg(unix)]
 pub async fn reload_dials_via_daemon_ipc(
     socket_path: &Path,
     group_id_hex: String,
@@ -4506,7 +4626,6 @@ pub async fn reload_dials_via_daemon_ipc(
 /// Validates a candidate pen configuration (`shares`, `streams`, `dials`) read-only against the
 /// running `hogman daemon`'s live `DialGuard`, ephemeral listeners/dials, and
 /// `TargetValidationPolicy` BEFORE publishing `SignedHostShares` (`@swinherd` `#6204` #2).
-#[cfg(unix)]
 pub async fn validate_pen_config_via_daemon_ipc(
     socket_path: &Path,
     group_id_hex: String,
@@ -4527,7 +4646,6 @@ pub async fn validate_pen_config_via_daemon_ipc(
 
 /// Requests `hogman daemon` to validate and atomically reconcile `<state_dir>/pens/<gid>/`
 /// (`dials -> shares -> streams`) and refresh `LivePenRouteTable` + `NativeHostSnapshot`.
-#[cfg(unix)]
 pub async fn reload_pen_config_via_daemon_ipc(
     socket_path: &Path,
     group_id_hex: String,
@@ -4540,7 +4658,6 @@ pub async fn reload_pen_config_via_daemon_ipc(
 
 /// Hands off post-upload wake notifications for `recipient_devices` to the running
 /// `hogman daemon`'s bounded [`super::wake_dispatch::WakeDispatcher`] over host-only `ipc.sock`.
-#[cfg(unix)]
 pub async fn notify_wake_via_daemon_ipc(
     socket_path: &Path,
     group_id: &GroupId,
@@ -4578,15 +4695,13 @@ pub async fn notify_wake_via_daemon_ipc(
 ///
 /// Captures any remote bytes already buffered inside `BufReader` behind `{"ok":true,...}\n`
 /// so immediate remote banners (such as `SSH-2.0-...`) are NEVER lost!
-#[cfg(unix)]
 pub struct DaemonStreamStdioSession {
     relayed: bool,
     buffered_prefix: Vec<u8>,
-    read_half: tokio::net::unix::OwnedReadHalf,
-    write_half: tokio::net::unix::OwnedWriteHalf,
+    read_half: IpcReadHalf,
+    write_half: IpcWriteHalf,
 }
 
-#[cfg(unix)]
 impl fmt::Debug for DaemonStreamStdioSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DaemonStreamStdioSession")
@@ -4596,7 +4711,6 @@ impl fmt::Debug for DaemonStreamStdioSession {
     }
 }
 
-#[cfg(unix)]
 impl DaemonStreamStdioSession {
     pub const fn relayed(&self) -> bool {
         self.relayed
@@ -4607,7 +4721,7 @@ impl DaemonStreamStdioSession {
     }
 
     /// Drains any buffered remote banner prefix to `stdout` first, then splices `stdin`/`stdout`
-    /// with the upgraded raw `ipc.sock` stream until EOF or `cancel`.
+    /// with the upgraded local IPC stream until EOF or `cancel`.
     pub async fn splice<R, W>(
         self,
         stdin: R,
@@ -4618,22 +4732,36 @@ impl DaemonStreamStdioSession {
         R: AsyncRead + Unpin + Send,
         W: AsyncWrite + Unpin + Send,
     {
-        splice_unix_and_stdio(
-            self.read_half,
-            self.write_half,
-            self.buffered_prefix,
-            stdin,
-            stdout,
-            cancel,
-        )
-        .await
+        #[cfg(unix)]
+        {
+            splice_unix_and_stdio(
+                self.read_half,
+                self.write_half,
+                self.buffered_prefix,
+                stdin,
+                stdout,
+                cancel,
+            )
+            .await
+        }
+        #[cfg(windows)]
+        {
+            splice_framed_pipe_and_stdio(
+                self.read_half,
+                self.write_half,
+                self.buffered_prefix,
+                stdin,
+                stdout,
+                cancel,
+            )
+            .await
+        }
     }
 }
 
 /// Connects to `hogman daemon`'s owner-only `ipc.sock` with a stdio `stream_dial` request
 /// (`bind_tcp == None && bind_unix == None`), returning a [`DaemonStreamStdioSession`] with
 /// any immediate post-ack remote bytes preserved in `buffered_prefix`.
-#[cfg(unix)]
 pub async fn connect_stream_dial_stdio_via_daemon_ipc(
     socket_path: &Path,
     request: &DaemonIpcRequest,
@@ -4669,16 +4797,14 @@ pub async fn connect_stream_dial_stdio_via_daemon_ipc(
 }
 
 /// Live `--bind` (loopback TCP or Unix socket) `ALPN_STREAM` session tether over `ipc.sock`.
-#[cfg(unix)]
 pub struct DaemonStreamBindSession {
     local_tcp_addr: Option<SocketAddr>,
     local_unix_path: Option<PathBuf>,
     relayed: bool,
-    reader: BufReader<tokio::net::unix::OwnedReadHalf>,
-    _write_half: tokio::net::unix::OwnedWriteHalf,
+    reader: BufReader<IpcReadHalf>,
+    _write_half: IpcWriteHalf,
 }
 
-#[cfg(unix)]
 impl fmt::Debug for DaemonStreamBindSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DaemonStreamBindSession")
@@ -4689,7 +4815,6 @@ impl fmt::Debug for DaemonStreamBindSession {
     }
 }
 
-#[cfg(unix)]
 impl DaemonStreamBindSession {
     pub fn local_tcp_addr(&self) -> Option<SocketAddr> {
         self.local_tcp_addr
@@ -4709,7 +4834,6 @@ impl DaemonStreamBindSession {
 }
 
 /// Connects to `hogman daemon`'s owner-only `ipc.sock` with a `--bind` `stream_dial` request.
-#[cfg(unix)]
 pub async fn connect_stream_dial_bind_via_daemon_ipc(
     socket_path: &Path,
     request: &DaemonIpcRequest,
@@ -4761,13 +4885,11 @@ pub async fn connect_stream_dial_bind_via_daemon_ipc(
 
 /// Live client-side NDJSON stream subscribed to `hogman daemon`'s in-memory event bus over
 /// `<state_dir>/ipc.sock` (`op = "events"`).
-#[cfg(unix)]
 pub struct DaemonEventsIpcStream {
-    reader: BufReader<tokio::net::unix::OwnedReadHalf>,
-    _write_half: tokio::net::unix::OwnedWriteHalf,
+    reader: BufReader<IpcReadHalf>,
+    _write_half: IpcWriteHalf,
 }
 
-#[cfg(unix)]
 impl fmt::Debug for DaemonEventsIpcStream {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DaemonEventsIpcStream")
@@ -4775,7 +4897,6 @@ impl fmt::Debug for DaemonEventsIpcStream {
     }
 }
 
-#[cfg(unix)]
 impl DaemonEventsIpcStream {
     /// Reads the next compact NDJSON [`DaemonEvent`] frame from `ipc.sock`.
     ///
@@ -4827,7 +4948,6 @@ impl DaemonEventsIpcStream {
 /// Connects to `hogman daemon`'s owner-only `ipc.sock` with an `events` subscription request
 /// partitioned by [`EventsConsumer`] (used by host-only `hogman inbox --watch` and
 /// `hogman events` without touching `daemon.lock` or requiring `api.sock`).
-#[cfg(unix)]
 pub async fn subscribe_events_via_daemon_ipc(
     ipc_socket_path: &Path,
     group_id_hex: Option<String>,
@@ -4847,13 +4967,11 @@ pub async fn subscribe_events_via_daemon_ipc(
 }
 
 /// Live streaming handle for `send_start`, `receive_listen`, and `receive_accept` over `ipc.sock`.
-#[cfg(unix)]
 pub struct DaemonTransferIpcStream {
-    reader: BufReader<tokio::net::unix::OwnedReadHalf>,
-    _write_half: tokio::net::unix::OwnedWriteHalf,
+    reader: BufReader<IpcReadHalf>,
+    _write_half: IpcWriteHalf,
 }
 
-#[cfg(unix)]
 impl fmt::Debug for DaemonTransferIpcStream {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DaemonTransferIpcStream")
@@ -4861,7 +4979,6 @@ impl fmt::Debug for DaemonTransferIpcStream {
     }
 }
 
-#[cfg(unix)]
 impl DaemonTransferIpcStream {
     /// Reads the next streamed [`TransferIpcStreamEvent`], returning `Ok(None)` on clean EOF.
     pub async fn next_event(&mut self) -> anyhow::Result<Option<TransferIpcStreamEvent>> {
@@ -4905,7 +5022,6 @@ impl DaemonTransferIpcStream {
 }
 
 /// Starts an outbound direct-only P2P file/folder transfer over host-only `ipc.sock`.
-#[cfg(unix)]
 pub async fn start_send_via_daemon_ipc(
     socket_path: &Path,
     group_id_hex: String,
@@ -4931,7 +5047,6 @@ pub async fn start_send_via_daemon_ipc(
 
 /// Opens a foreground ephemeral `ALPN_SEND` listener over host-only `ipc.sock`
 /// (dropping the returned stream immediately drops the ephemeral `ALPN_SEND` registration).
-#[cfg(unix)]
 pub async fn receive_listen_via_daemon_ipc(
     socket_path: &Path,
     group_id_hex: Option<String>,
@@ -4946,7 +5061,6 @@ pub async fn receive_listen_via_daemon_ipc(
 }
 
 /// Lists pending incoming transfer offers and resumable `.hogman-part-*` partials.
-#[cfg(unix)]
 pub async fn receive_list_via_daemon_ipc(
     socket_path: &Path,
     group_id_hex: Option<String>,
@@ -4965,7 +5079,6 @@ pub async fn receive_list_via_daemon_ipc(
 }
 
 /// Accepts a pending incoming transfer offer and streams progress & final saved path back.
-#[cfg(unix)]
 pub async fn receive_accept_via_daemon_ipc(
     socket_path: &Path,
     group_id_hex: String,
@@ -4986,7 +5099,6 @@ pub async fn receive_accept_via_daemon_ipc(
 }
 
 /// Declines a pending incoming transfer offer.
-#[cfg(unix)]
 pub async fn receive_decline_via_daemon_ipc(
     socket_path: &Path,
     group_id_hex: String,
@@ -5002,7 +5114,6 @@ pub async fn receive_decline_via_daemon_ipc(
 }
 
 /// Enables or disables persistent background `ALPN_SEND` receiving for a pen.
-#[cfg(unix)]
 pub async fn receive_set_enabled_via_daemon_ipc(
     socket_path: &Path,
     group_id_hex: String,
@@ -5018,7 +5129,6 @@ pub async fn receive_set_enabled_via_daemon_ipc(
 }
 
 /// Cleans `.hogman-part-*` partial directories via `hogman daemon`.
-#[cfg(unix)]
 pub async fn receive_clean_via_daemon_ipc(
     socket_path: &Path,
     group_id_hex: Option<String>,
@@ -5516,7 +5626,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn read_bounded_line_enforces_size_limit_and_preserves_immediate_banner_bytes() {
         let data = b"{\"ok\":true,\"relayed\":false}\nSSH-2.0-TestBanner\r\n";
@@ -5560,7 +5669,7 @@ mod tests {
         let sock_link = root.join("ipc.sock");
         std::os::unix::fs::symlink(&target, &sock_link).unwrap();
 
-        let err = BoundIpcSocket::bind(sock_link.clone())
+        let err = BoundIpcListener::bind(sock_link.clone())
             .err()
             .expect("symlink ipc.sock bind must fail closed");
         assert!(err.to_string().contains("symlink"));
@@ -5574,7 +5683,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn forbidden_ports_guard_refcounts_shared_tcp_udp_port_and_unregisters_on_panic() {
         use super::super::{DaemonConfig, DaemonRuntime};
@@ -5583,9 +5691,10 @@ mod tests {
         aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
             .unwrap();
         let state_dir = std::env::temp_dir().join(format!("hm-fpg-{}", hex::encode(rnd)));
-        std::fs::create_dir_all(&state_dir).unwrap();
+        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            std::fs::create_dir_all(&state_dir).unwrap();
             std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
         }
 
@@ -5623,19 +5732,20 @@ mod tests {
         let _ = std::fs::remove_dir_all(&state_dir);
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn events_ipc_permit_pools_are_partitioned_between_events_cli_and_inbox_watch() {
-        use std::os::unix::fs::PermissionsExt;
-
         use super::super::{DaemonConfig, DaemonRuntime};
 
         let mut rnd = [0u8; 8];
         aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
             .unwrap();
         let state_dir = std::env::temp_dir().join(format!("hm-ipc-ev-part-{}", hex::encode(rnd)));
-        std::fs::create_dir_all(&state_dir).unwrap();
-        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::create_dir_all(&state_dir).unwrap();
+            std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
 
         let ipc_sock = default_ipc_socket_path(&state_dir);
         let mut cfg = DaemonConfig::new(state_dir.clone());
@@ -5726,7 +5836,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&state_dir);
     }
 
-    #[cfg(unix)]
     struct SendIpcPairHarness {
         root: PathBuf,
         bob_state_dir: PathBuf,
@@ -5740,11 +5849,9 @@ mod tests {
         bob_daemon: super::super::DaemonRuntime,
     }
 
-    #[cfg(unix)]
     impl SendIpcPairHarness {
         async fn start(label: &str) -> Self {
             use std::net::Ipv4Addr;
-            use std::os::unix::fs::PermissionsExt;
 
             use hogman_dag::{
                 AddDeviceOp, AuthorityState, DirectorySnapshot, EntryHash, GeneratedRecoveryBundle,
@@ -5766,13 +5873,20 @@ mod tests {
             let alice_state_dir = root.join("a");
             let bob_state_dir = root.join("b");
             let bob_dest_dir = root.join("dl");
-            std::fs::create_dir_all(&alice_state_dir).unwrap();
-            std::fs::create_dir_all(&bob_state_dir).unwrap();
             std::fs::create_dir_all(&bob_dest_dir).unwrap();
-            std::fs::set_permissions(&alice_state_dir, std::fs::Permissions::from_mode(0o700))
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::create_dir_all(&alice_state_dir).unwrap();
+                std::fs::create_dir_all(&bob_state_dir).unwrap();
+                std::fs::set_permissions(
+                    &alice_state_dir,
+                    std::fs::Permissions::from_mode(0o700),
+                )
                 .unwrap();
-            std::fs::set_permissions(&bob_state_dir, std::fs::Permissions::from_mode(0o700))
-                .unwrap();
+                std::fs::set_permissions(&bob_state_dir, std::fs::Permissions::from_mode(0o700))
+                    .unwrap();
+            }
 
             let mut alice_store = ClientStore::open(alice_state_dir.clone()).unwrap();
             let alice_kc = open_device_keychains(&alice_state_dir).unwrap();
@@ -6001,7 +6115,6 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     async fn drain_transfer_ipc_stream(
         stream: &mut DaemonTransferIpcStream,
     ) -> Vec<TransferIpcStreamEvent> {
@@ -6012,7 +6125,6 @@ mod tests {
         events
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn ipc_send_start_fast_error_emits_terminal_failure_and_releases_permit() {
         let h = SendIpcPairHarness::start("sfast").await;
@@ -6086,7 +6198,6 @@ mod tests {
         h.shutdown().await;
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn ipc_send_start_normal_completion_streams_progress_completed_and_eof() {
         let h = SendIpcPairHarness::start("snorm").await;
@@ -6170,7 +6281,6 @@ mod tests {
         h.shutdown().await;
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn ipc_receive_accept_fast_error_emits_terminal_failure_and_releases_permit() {
         let h = SendIpcPairHarness::start("rfast").await;
@@ -6263,7 +6373,6 @@ mod tests {
         h.shutdown().await;
     }
 
-    #[cfg(unix)]
     #[tokio::test]
     async fn ipc_receive_accept_normal_completion_streams_progress_completed_and_eof() {
         let h = SendIpcPairHarness::start("rnorm").await;
@@ -6342,8 +6451,113 @@ mod tests {
                 panic!("expected terminal Completed with saved_path on ReceiveAccept stream, got: {accept_events:?}")
             });
         assert_eq!(std::fs::read(&saved_path).unwrap(), payload);
+        #[cfg(windows)]
+        {
+            let ads_path = format!("{}:Zone.Identifier", saved_path.display());
+            assert_eq!(
+                std::fs::read(&ads_path).expect("Zone.Identifier MOTW must exist on received file"),
+                hogman_win_proc::MOTW_ZONE_IDENTIFIER_PAYLOAD
+            );
+            let leftover_partials: Vec<_> = std::fs::read_dir(&h.bob_dest_dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .filter(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with(crate::send::STAGING_DIR_PREFIX)
+                })
+                .collect();
+            assert!(
+                leftover_partials.is_empty(),
+                "zero .hogman-part-* dirs may remain on NTFS after commit: {leftover_partials:?}"
+            );
+        }
 
         drop(listen_stream);
         h.shutdown().await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_bound_ipc_listener_reports_clear_pipe_already_held_diagnostic_and_live_frame_half_close()
+    {
+        use super::super::ipc_win_frame::{
+            WinStdioFrame, WinStdioFrameDecoder, splice_framed_pipe_and_stdio, write_data_frame,
+            write_eof_frame,
+        };
+
+        let mut rnd = [0u8; 8];
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
+            .unwrap();
+        let state_dir = std::env::temp_dir().join(format!("hm-win-ipc-sq-{}", hex::encode(rnd)));
+        let pipe_path = default_ipc_socket_path(&state_dir);
+
+        // 1. First bind succeeds; second bind fails closed with explicit squatting message.
+        let _first = BoundIpcListener::bind(pipe_path.clone()).expect("first IPC pipe bind");
+        let squat_err = BoundIpcListener::bind(pipe_path.clone())
+            .err()
+            .expect("second bind on held pipe must fail closed");
+        assert!(
+            squat_err
+                .to_string()
+                .contains("pipe name already held by another user or process"),
+            "unexpected squatting diagnostic: {squat_err}"
+        );
+        drop(_first);
+
+        // 2. Live Windows named-pipe bidirectional half-close via `ipc_win_frame`:
+        //    client sends stdin + WRITE_EOF -> server waits for WRITE_EOF -> echoes remaining
+        //    stdout + WRITE_EOF -> drops pipe -> client drains cleanly without hanging!
+        let live_pipe = default_ipc_socket_path(&state_dir.join("frame"));
+        let live_pipe_str = live_pipe.to_string_lossy().into_owned();
+        let mut listener = hogman_win_proc::WindowsNamedPipeListener::bind(&live_pipe_str)
+            .expect("bind live Windows named pipe");
+
+        let srv_task = tokio::spawn(async move {
+            let srv = listener.accept().await.expect("accept Windows pipe client");
+            let (mut srv_r, mut srv_w) = IpcStream::WindowsServer(srv).into_split();
+            let mut dec = WinStdioFrameDecoder::new();
+            let mut got = Vec::new();
+            loop {
+                match dec.read_next(&mut srv_r).await.expect("decode client frame") {
+                    Some(WinStdioFrame::Data(chunk)) => got.extend_from_slice(&chunk),
+                    Some(WinStdioFrame::WriteEof) => break,
+                    None => panic!("expected WRITE_EOF before pipe close"),
+                }
+            }
+            assert_eq!(got, b"win-pipe-half-close\n");
+            write_data_frame(&mut srv_w, b"REPLY:").await.unwrap();
+            write_data_frame(&mut srv_w, &got).await.unwrap();
+            write_eof_frame(&mut srv_w).await.unwrap();
+            drop(srv_w);
+            drop(srv_r);
+        });
+
+        let client = hogman_win_proc::AuthenticatedNamedPipeClient::connect(
+            &live_pipe_str,
+            Duration::from_secs(2),
+        )
+        .await
+        .expect("connect authenticated Windows pipe client");
+        let (cli_r, cli_w) = IpcStream::WindowsClient(client).into_split();
+        let stdin = io::Cursor::new(b"win-pipe-half-close\n".to_vec());
+        let mut stdout = Vec::new();
+
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            splice_framed_pipe_and_stdio(
+                cli_r,
+                cli_w,
+                Vec::new(),
+                stdin,
+                &mut stdout,
+                CancellationToken::new(),
+            ),
+        )
+        .await
+        .expect("live Windows named-pipe half-close must not hang")
+        .expect("live Windows named-pipe half-close succeeds");
+        srv_task.await.unwrap();
+        assert_eq!(stdout, b"REPLY:win-pipe-half-close\n");
     }
 }

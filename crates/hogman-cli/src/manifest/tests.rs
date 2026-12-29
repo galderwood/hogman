@@ -544,8 +544,13 @@ bogus_key = 1
 
 #[test]
 fn windows_phase0_platform_constraints_fail_closed_for_listeners_dials_folders_and_unix_shares() {
-    let web_and_game = parse_manifest_bytes(
+    // Web, game, folder shares, accept_incoming_sends, loopback TCP listeners, and loopback TCP
+    // dials are all permitted on Windows (`I-156`).
+    let supported_windows = parse_manifest_bytes(
         br#"version = 1
+[pens.homelab]
+accept_incoming_sends = true
+
 [pens.homelab.shares.app]
 kind = "web"
 target = "http://127.0.0.1:8080"
@@ -555,26 +560,15 @@ direct_only = true
 kind = "game"
 proto = "tcp"
 target = "127.0.0.1:25565"
-"#,
-    )
-    .unwrap();
-    validate_platform_constraints(&web_and_game, &["homelab".to_owned()], true)
-        .expect("web and game shares must be permitted on Windows");
 
-    let with_listener = parse_manifest_bytes(
-        br#"version = 1
+[pens.homelab.shares.drops]
+kind = "folder"
+path = "C:/Media/Drops"
+
 [pens.homelab.listeners.ssh]
 target = "127.0.0.1:22"
 allow_peers = ["@alice/laptop"]
-"#,
-    )
-    .unwrap();
-    let err = validate_platform_constraints(&with_listener, &["homelab".to_owned()], true)
-        .unwrap_err();
-    assert!(err.to_string().contains("not yet supported on Windows"));
 
-    let with_dial = parse_manifest_bytes(
-        br#"version = 1
 [pens.homelab.dials.db]
 service = "postgres"
 peer = "@alice/laptop"
@@ -582,22 +576,38 @@ bind = "127.0.0.1:15432"
 "#,
     )
     .unwrap();
-    let err =
-        validate_platform_constraints(&with_dial, &["homelab".to_owned()], true).unwrap_err();
-    assert!(err.to_string().contains("not yet supported on Windows"));
+    validate_platform_constraints(&supported_windows, &["homelab".to_owned()], true).expect(
+        "web, game, folder, accept_incoming_sends, TCP listener, and TCP dial must be permitted on Windows",
+    );
 
-    let with_folder = parse_manifest_bytes(
+    // Unix-socket listener targets (`target_unix`) MUST remain rejected on Windows.
+    let with_unix_listener = parse_manifest_bytes(
         br#"version = 1
-[pens.homelab.shares.drops]
-kind = "folder"
-path = "/srv/media/drops"
+[pens.homelab.listeners.api]
+target_unix = "/tmp/api.sock"
+allow_peers = ["@alice/laptop"]
+"#,
+    )
+    .unwrap();
+    let err = validate_platform_constraints(&with_unix_listener, &["homelab".to_owned()], true)
+        .unwrap_err();
+    assert!(err.to_string().contains("not supported on Windows"), "{err}");
+
+    // Unix-socket dial binds (`bind_unix`) MUST remain rejected on Windows.
+    let with_unix_dial = parse_manifest_bytes(
+        br#"version = 1
+[pens.homelab.dials.api]
+service = "api"
+peer = "@alice/laptop"
+bind_unix = "/tmp/api-client.sock"
 "#,
     )
     .unwrap();
     let err =
-        validate_platform_constraints(&with_folder, &["homelab".to_owned()], true).unwrap_err();
-    assert!(err.to_string().contains("not yet supported on Windows"));
+        validate_platform_constraints(&with_unix_dial, &["homelab".to_owned()], true).unwrap_err();
+    assert!(err.to_string().contains("not supported on Windows"), "{err}");
 
+    // Unix-socket share targets (`unix://` / `.sock`) MUST remain rejected on Windows.
     let with_unix_target = parse_manifest_bytes(
         br#"version = 1
 [pens.homelab.shares.sock]
@@ -606,10 +616,9 @@ target = "unix:///tmp/app.sock"
 "#,
     )
     .unwrap();
-    let err =
-        validate_platform_constraints(&with_unix_target, &["homelab".to_owned()], true)
-            .unwrap_err();
-    assert!(err.to_string().contains("not yet supported on Windows"));
+    let err = validate_platform_constraints(&with_unix_target, &["homelab".to_owned()], true)
+        .unwrap_err();
+    assert!(err.to_string().contains("not supported on Windows"), "{err}");
 }
 
 #[tokio::test]
@@ -731,14 +740,21 @@ async fn apply_idempotent_single_publish_additive_prune_and_export_round_trip() 
     let local_pk = pen.local_dev_pk;
     let keychain = open_hot_keychain(&fx.state_dir).unwrap();
 
-    #[cfg(unix)]
     let folder_dir = {
         let d = fx.root.join("drops");
         std::fs::create_dir_all(&d).unwrap();
-        std::fs::canonicalize(&d).unwrap()
+        let canon = std::fs::canonicalize(&d).unwrap();
+        #[cfg(windows)]
+        {
+            let s = canon.to_string_lossy();
+            PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s))
+        }
+        #[cfg(not(windows))]
+        {
+            canon
+        }
     };
 
-    #[cfg(unix)]
     let manifest_body = format!(
         r#"version = 1
 
@@ -775,24 +791,6 @@ bind = "127.0.0.1:15432"
 "#,
         folder_path = folder_dir.display().to_string()
     );
-    #[cfg(not(unix))]
-    let manifest_body = r#"version = 1
-
-[pens.homelab.shares.jellyfin]
-kind = "web"
-target = "http://127.0.0.1:8096"
-display_name = "Media Server"
-identity_headers = true
-direct_only = true
-
-[pens.homelab.shares.minecraft]
-kind = "game"
-proto = "tcp"
-target = "127.0.0.1:25565"
-default_port = 26665
-display_name = "Survival"
-"#
-    .to_owned();
 
     let manifest_path = fx.write_manifest("hogman.toml", &manifest_body);
 
@@ -809,7 +807,6 @@ display_name = "Survival"
         .expect("dry-run must succeed without --yes");
     assert!(dry_rep.dry_run);
     assert!(dry_rep.plan_text.contains("[loopback]"));
-    #[cfg(unix)]
     assert!(
         dry_rep.plan_text.contains("newly added folder share"),
         "plan should highlight newly added folder shares:\n{}",
@@ -835,12 +832,11 @@ display_name = "Survival"
     assert!(!rep1.has_failure());
     assert_eq!(rep1.outcomes[0].status, ApplyPenStatus::Applied);
     assert_eq!(rep1.outcomes[0].published_seq, Some(1));
-    #[cfg(not(unix))]
     assert!(
         rep1.outcomes[0]
             .message
-            .contains("saved; daemon watcher will reload"),
-        "Windows apply must report watcher reload message, got: {}",
+            .contains("no running hogman daemon"),
+        "offline apply must report no running daemon reload message, got: {}",
         rep1.outcomes[0].message
     );
 
@@ -859,10 +855,10 @@ display_name = "Survival"
     assert!(exp.toml.contains("direct_only = true"));
     assert!(exp.toml.contains("display_name = \"Media Server\""));
     assert!(exp.toml.contains("default_port = 26665"));
+    assert!(exp.toml.contains("@alice/laptop"));
+    assert!(exp.toml.contains("@bob/workstation"));
     #[cfg(unix)]
     {
-        assert!(exp.toml.contains("@alice/laptop"));
-        assert!(exp.toml.contains("@bob/workstation"));
         // Normal user permissions matching the active process umask (NOT forced 0600)!
         use std::os::unix::fs::PermissionsExt;
         let ref_file = fx.root.join("umask-ref.txt");
@@ -2290,7 +2286,7 @@ async fn manifest_accept_incoming_sends_round_trip_and_owner_vault_elevation_gat
     .unwrap();
 
     // 2. Enabling `accept_incoming_sends = true` non-interactively without `--allow-unsafe`
-    //    MUST fail closed (elevation gate on Unix; I-156 platform gate on Windows)!
+    //    MUST fail closed on all platforms (elevation gate)!
     let enable_toml = fx.write_manifest(
         "send_enable.toml",
         "version = 1\n[pens.homelab]\naccept_incoming_sends = true\n",
@@ -2316,76 +2312,47 @@ async fn manifest_accept_incoming_sends_round_trip_and_owner_vault_elevation_gat
         "expected accept_incoming_sends error, got: {err}"
     );
 
-    #[cfg(not(unix))]
-    {
-        // On Windows, even with `--yes --allow-unsafe`, `accept_incoming_sends = true` MUST
-        // fail closed citing I-156 (named-pipe IPC + reparse-point confinement + MOTW).
-        let win_apply_err = apply_manifest_with_io(
-            &fx.state_dir,
-            &keychain,
-            &ApplyOptions {
-                file: Some(enable_toml),
-                yes: true,
-                allow_unsafe: true,
-                offline: true,
-                allow_insecure_http: true,
-                ..Default::default()
-            },
-            &mut io,
-        )
-        .await
-        .expect_err("Windows apply must fail closed on accept_incoming_sends = true");
-        assert!(
-            win_apply_err.to_string().contains("I-156"),
-            "expected I-156 Windows gate error, got: {win_apply_err}"
-        );
-    }
+    // 3. With `--yes --allow-unsafe`, apply succeeds on BOTH Unix and Windows even on a non-host
+    //    device (`is_host = false`) and round-trips cleanly through `hogman export`!
+    let report = apply_manifest_with_io(
+        &fx.state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(enable_toml),
+            yes: true,
+            allow_unsafe: true,
+            offline: true,
+            allow_insecure_http: true,
+            ..Default::default()
+        },
+        &mut io,
+    )
+    .await
+    .expect("apply accept_incoming_sends with --allow-unsafe");
+    assert!(!report.has_failure());
 
-    #[cfg(unix)]
-    {
-        // 3. With `--yes --allow-unsafe`, apply succeeds even on a non-host device (`is_host = false`)
-        //    and round-trips cleanly through `hogman export`!
-        let report = apply_manifest_with_io(
-            &fx.state_dir,
-            &keychain,
-            &ApplyOptions {
-                file: Some(enable_toml),
-                yes: true,
-                allow_unsafe: true,
-                offline: true,
-                allow_insecure_http: true,
-                ..Default::default()
-            },
-            &mut io,
-        )
-        .await
-        .expect("apply accept_incoming_sends with --allow-unsafe");
-        assert!(!report.has_failure());
+    let store = ClientStore::open_readonly(fx.state_dir.clone()).unwrap();
+    assert!(store.get_pen(&gid).unwrap().accept_incoming_sends);
 
-        let store = ClientStore::open_readonly(fx.state_dir.clone()).unwrap();
-        assert!(store.get_pen(&gid).unwrap().accept_incoming_sends);
+    let exported = export_manifest(
+        &fx.state_dir,
+        &ExportOptions {
+            pen: Some("homelab".to_owned()),
+            out_file: None,
+        },
+    )
+    .expect("export accept_incoming_sends");
+    assert!(
+        exported.toml.contains("accept_incoming_sends = true"),
+        "exported TOML must include accept_incoming_sends = true:\n{}",
+        exported.toml
+    );
 
-        let exported = export_manifest(
-            &fx.state_dir,
-            &ExportOptions {
-                pen: Some("homelab".to_owned()),
-                out_file: None,
-            },
-        )
-        .expect("export accept_incoming_sends");
-        assert!(
-            exported.toml.contains("accept_incoming_sends = true"),
-            "exported TOML must include accept_incoming_sends = true:\n{}",
-            exported.toml
-        );
-
-        // 4. Windows platform constraint gate rejects `accept_incoming_sends = true` citing I-156.
-        let win_err = crate::manifest::validate::validate_platform_constraints(
-            &exported.manifest,
-            &["homelab".to_owned()],
-            true,
-        )
-        .expect_err("Windows manifest validation must reject accept_incoming_sends = true");
-        assert!(win_err.to_string().contains("I-156"));
-    }
+    // 4. Windows platform constraint gate permits `accept_incoming_sends = true` (`I-156`).
+    crate::manifest::validate::validate_platform_constraints(
+        &exported.manifest,
+        &["homelab".to_owned()],
+        true,
+    )
+    .expect("Windows manifest validation must permit accept_incoming_sends = true");
 }

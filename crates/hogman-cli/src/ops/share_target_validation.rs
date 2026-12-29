@@ -53,13 +53,19 @@ fn open_folder_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
         .open(path)
 }
 
-/// Strictly validates a static folder share target path with `O_NOFOLLOW | O_NONBLOCK` on Unix;
-/// fails closed on non-Unix platforms.
+#[cfg(windows)]
+fn open_folder_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    hogman_net::target_validation::open_windows_folder_nofollow(path)
+}
+
+/// Strictly validates a static folder share target path with `O_NOFOLLOW | O_NONBLOCK` on Unix,
+/// pure-safe ancestor/leaf reparse-point confinement on Windows, and failing closed on other
+/// platforms.
 pub fn validate_folder_target(
     path: &Path,
     policy: &TargetValidationPolicy,
 ) -> anyhow::Result<PathBuf> {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         Ok(hogman_net::target_validation::validate_folder_target(
             path,
@@ -67,12 +73,10 @@ pub fn validate_folder_target(
             open_folder_nofollow,
         )?)
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (path, policy);
-        anyhow::bail!(
-            "folder shares are not yet supported on non-Unix platforms (pending native reparse-point confinement)"
-        );
+        anyhow::bail!("folder shares are not supported on this platform");
     }
 }
 

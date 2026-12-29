@@ -1701,8 +1701,8 @@ fn share_list_line_and_folder_target_defaults_behave_cleanly() {
     }
 
     // Relative `./some-folder` resolves cleanly against base_dir on all platforms, and `.\some-folder`
-    // resolves cleanly on Windows (preserving `FRIC-028` fail-fast even when nonexistent) while
-    // `..` parent traversal fails closed on every platform (`#6082`).
+    // resolves cleanly on Windows, while missing explicit paths report `does not exist` and `..`
+    // parent traversal fails closed on every platform (`#6082`).
     let rel_posix = super::share::infer_publish_target_with_base_dir("./some-folder", None, &tmp)
         .expect("./some-folder resolves cleanly against base_dir");
     assert!(
@@ -1721,8 +1721,11 @@ fn share_list_line_and_folder_target_defaults_behave_cleanly() {
         );
         let win_missing =
             super::share::infer_publish_target_with_base_dir(r".\does-not-exist", None, &tmp)
-                .expect(r".\does-not-exist must still infer Folder on Windows for FRIC-028 fail-fast");
-        assert!(matches!(win_missing, PublishShareTarget::Folder { .. }));
+                .expect_err(r".\does-not-exist must report does not exist on Windows now that folder shares are supported");
+        assert!(
+            win_missing.to_string().contains("does not exist"),
+            "unexpected error for .\\does-not-exist on Windows: {win_missing}"
+        );
     }
     #[cfg(unix)]
     {
@@ -5410,26 +5413,16 @@ fn share_relative_folder_resolution_symlinks_traversal_and_missing_hints() {
         }
     }
 
-    // 4. Nonexistent explicit paths report `folder '...' does not exist` on Unix without creating
-    //    any directories; on non-Unix they still infer Folder so `run_share` fails fast (`FRIC-028`).
+    // 4. Nonexistent explicit paths report `folder '...' does not exist` on both Unix and Windows
+    //    without creating any directories.
     for missing in ["missing/dir", "./missing", r"a\b"] {
-        let res = super::share::infer_publish_target_with_base_dir(missing, None, &tmp);
-        #[cfg(unix)]
-        {
-            let err = res.expect_err("nonexistent explicit path must fail on Unix");
-            let expected_msg = format!("folder '{missing}' does not exist");
-            assert!(
-                err.to_string().contains(&expected_msg),
-                "expected {expected_msg:?}, got: {err}"
-            );
-        }
-        #[cfg(not(unix))]
-        {
-            assert!(
-                matches!(res, Ok(PublishShareTarget::Folder { .. })),
-                "expected Folder target on non-Unix for FRIC-028 fail-fast ({missing:?}), got: {res:?}"
-            );
-        }
+        let err = super::share::infer_publish_target_with_base_dir(missing, None, &tmp)
+            .expect_err("nonexistent explicit path must fail");
+        let expected_msg = format!("folder '{missing}' does not exist");
+        assert!(
+            err.to_string().contains(&expected_msg),
+            "expected {expected_msg:?}, got: {err}"
+        );
     }
     assert!(!tmp.join("missing").exists(), "must never auto-create missing/");
     assert!(!tmp.join("a").exists(), "must never auto-create a/");

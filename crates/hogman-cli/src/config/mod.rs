@@ -36,4 +36,6 @@ pub use io::{
 };
 pub use proxy::{apply_proxy_for_upstream, redact_proxy_str, redact_proxy_url, validate_proxy_url};
 pub use resolve::{ResolvedPenArg, resolve_effective_pen_arg};
-pub use types::{CONFIG_FILENAME, HogmanConfig, MAX_CONFIG_BYTES, config_path};
+pub use types::{
+    CONFIG_FILENAME, HogmanConfig, MAX_CONFIG_BYTES, config_path, default_daemon_socket_path,
+};

@@ -2,26 +2,24 @@
 //!
 //! Security & confinement invariants:
 //! - `#![forbid(unsafe_code)]`: macOS `com.apple.quarantine` `fsetxattr` FFI is strictly
-//!   isolated in `hogman-darwin-proc`, and POSIX `fstatvfs` runs via safe `rustix::fs::fstatvfs`.
+//!   isolated in `hogman-darwin-proc`, Windows Mark-of-the-Web (`:Zone.Identifier` `ZoneId=3`)
+//!   and `GetDiskFreeSpaceExW` FFI live strictly in `hogman-win-proc`, and POSIX `fstatvfs`
+//!   runs via safe `rustix::fs::fstatvfs`.
 //! - Zero owner key custody (`#5608`): uses only `HotKeychain` / Layer-0 `AuthorityState` caches
 //!   and NEVER touches owner vaults or owner signing keys.
-//! - Receiver writes are strictly jailed inside an `O_NOFOLLOW | O_NONBLOCK`-validated
-//!   `cap_std::fs::Dir` handle after upfront POSIX `hard_link` probing, aggregate
-//!   `in_flight_reserved_bytes` + `64 MiB` `fstatvfs` headroom verification, Accept-time
-//!   TOCTOU re-verification, per-chunk + full-file BLAKE3 verification, macOS Gatekeeper
-//!   quarantine stamping on every received regular file FD AND top-level directory FD, and
-//!   atomic non-clobbering finalization (`hard_link` for files; `O_EXCL` `create_dir` for folders).
+//! - Receiver writes are strictly jailed inside a no-follow validated `cap_std::fs::Dir` handle
+//!   after upfront `hard_link` probing, aggregate `in_flight_reserved_bytes` + `64 MiB` disk
+//!   headroom verification, Accept-time TOCTOU re-verification, per-chunk + full-file BLAKE3
+//!   verification, platform quarantine/MOTW stamping on every received file BEFORE atomic
+//!   non-clobbering finalization (`hard_link` for files; `O_EXCL` `create_dir` for folders).
 
 #![forbid(unsafe_code)]
 
-#[cfg(unix)]
 pub mod manager;
-#[cfg(unix)]
 pub mod receiver;
-#[cfg(unix)]
 pub mod sender;
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests;
 
 use std::path::{Path, PathBuf};
@@ -79,9 +77,6 @@ pub const SEND_STAGING_INDEX_FILENAME: &str = "send_staging.json";
 
 /// Maximum collision disambiguation suffix index (`name (1)` .. `name (999)`).
 pub const MAX_COLLISION_SUFFIX: u32 = 999;
-
-/// Exact fail-closed Windows message referencing `I-156`.
-pub const WINDOWS_UNSUPPORTED_SEND_MSG: &str = "hogman send and hogman receive are not yet supported on Windows (pending I-156: named-pipe daemon IPC, native Windows reparse-point confinement, and Mark-of-the-Web Zone.Identifier stamping)";
 
 /// Direct-IP privacy disclosure displayed in `--help` and interactive prompts (`#6170` / `#6204`).
 pub const SEND_DIRECT_IP_PRIVACY_NOTE: &str = "Privacy note: Direct paths reveal each side's public IP and UDP port. `hogman send` requires a direct peer-to-peer UDP path and never falls back to a relay.";
@@ -157,23 +152,137 @@ pub fn unix_now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-/// Stamps macOS `com.apple.quarantine` directly on an open regular file or directory FD via
-/// `hogman_darwin_proc::stamp_quarantine_fd` (zero `unsafe` in `hogman-cli`, zero path TOCTOU).
-#[cfg(target_os = "macos")]
-pub fn stamp_quarantine_fd(
-    fd: std::os::fd::BorrowedFd<'_>,
+/// Stamps platform untrusted-origin metadata directly on an open received regular file handle
+/// BEFORE atomic `hard_link` / `rename` commit (fail-closed):
+/// - macOS: `com.apple.quarantine` extended attribute via `hogman-darwin-proc`
+/// - Windows: TOCTOU-proof NTFS `:Zone.Identifier` (`ZoneId=3`) ADS via `hogman-win-proc`
+/// - Linux: no-op
+pub fn stamp_received_file_quarantine(
+    file: &cap_std::fs::File,
     timestamp_secs: u64,
 ) -> std::io::Result<()> {
-    hogman_darwin_proc::stamp_quarantine_fd(fd, timestamp_secs)
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsFd;
+        hogman_darwin_proc::stamp_quarantine_fd(file.as_fd(), timestamp_secs)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsHandle;
+        let _ = timestamp_secs;
+        hogman_win_proc::stamp_motw_zone_identifier_handle(file.as_handle())
+            .map_err(std::io::Error::other)
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = (file, timestamp_secs);
+        Ok(())
+    }
 }
 
-/// No-op on Linux (`com.apple.quarantine` is macOS-specific).
-#[cfg(all(unix, not(target_os = "macos")))]
-pub fn stamp_quarantine_fd(
-    _fd: std::os::fd::BorrowedFd<'_>,
-    _timestamp_secs: u64,
+/// Stamps platform untrusted-origin metadata directly on an open received top-level directory
+/// handle (macOS `com.apple.quarantine`; no-op on Linux and Windows where SmartScreen evaluates
+/// `:Zone.Identifier` per regular file).
+pub fn stamp_received_dir_quarantine(
+    dir: &cap_std::fs::Dir,
+    timestamp_secs: u64,
 ) -> std::io::Result<()> {
-    Ok(())
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsFd;
+        hogman_darwin_proc::stamp_quarantine_fd(dir.as_fd(), timestamp_secs)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (dir, timestamp_secs);
+        Ok(())
+    }
+}
+
+/// Win32 `FILE_ATTRIBUTE_REPARSE_POINT` (`0x0400`) used in pure-safe Windows confinement checks.
+#[cfg(windows)]
+pub(crate) const WIN_FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+/// Win32 `FILE_FLAG_BACKUP_SEMANTICS` (`0x0200_0000`) for opening directory handles safely.
+#[cfg(windows)]
+pub(crate) const WIN_FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+/// Win32 `FILE_FLAG_OPEN_REPARSE_POINT` (`0x0020_0000`) preventing reparse-point traversal.
+#[cfg(windows)]
+pub(crate) const WIN_FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+/// Returns `true` iff `meta` carries `FILE_ATTRIBUTE_REPARSE_POINT` on Windows (always `false` on Unix).
+pub(crate) fn is_cap_reparse_point(meta: &cap_std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use cap_std::fs::MetadataExt;
+        (meta.file_attributes() & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+/// Returns `true` iff `meta` carries `FILE_ATTRIBUTE_REPARSE_POINT` on Windows (always `false` on Unix).
+pub(crate) fn is_std_reparse_point(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        (meta.file_attributes() & WIN_FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+/// Configures `cap_std::fs::OpenOptions` with `mode` on Unix and `FILE_FLAG_OPEN_REPARSE_POINT`
+/// on Windows.
+pub(crate) fn set_unix_open_mode(opts: &mut cap_std::fs::OpenOptions, mode: u32) {
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        opts.mode(mode);
+    }
+    #[cfg(windows)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        let _ = mode;
+        opts.custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (opts, mode);
+    }
+}
+
+/// Prevents following NTFS reparse points when opening an existing file via `cap_std`.
+pub(crate) fn set_windows_open_no_reparse(opts: &mut cap_std::fs::OpenOptions) {
+    #[cfg(windows)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        opts.custom_flags(WIN_FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = opts;
+    }
+}
+
+/// Configures `cap_std::fs::DirBuilder` with `mode` on Unix (no-op on Windows).
+pub(crate) fn set_unix_dir_mode(db: &mut cap_std::fs::DirBuilder, mode: u32) {
+    #[cfg(unix)]
+    {
+        use cap_std::fs::DirBuilderExt;
+        db.mode(mode);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (db, mode);
+    }
 }
 
 /// Summary of a live pending incoming transfer offer (returned over host-only `ipc.sock`).
@@ -341,7 +450,6 @@ pub fn save_send_staging_index(
 
 /// Builds the `TargetValidationPolicy` forbidding `<state_dir>` (raw + canonical) and
 /// sensitive subdirectories for receive destination directory validation.
-#[cfg(unix)]
 pub fn build_receive_dir_policy(state_dir: &Path) -> hogman_hostd::config::TargetValidationPolicy {
     let mut forbidden = vec![
         state_dir.to_path_buf(),
@@ -368,13 +476,12 @@ pub fn build_receive_dir_policy(state_dir: &Path) -> hogman_hostd::config::Targe
 }
 
 /// Probes that the confined destination directory resides on a writable filesystem supporting
-/// atomic POSIX `hard_link` (`@shepherd` `#6271` #2 & `@swinherd` `#6272`).
+/// atomic `hard_link` (`@shepherd` `#6271` #2 & `@swinherd` `#6272`).
 ///
 /// Fails closed on exFAT/FAT USB drives or read-only mounts BEFORE transferring a single byte,
 /// ensuring single-file commits never degrade to clobbering `rename`.
-#[cfg(unix)]
 pub fn probe_hard_link_support(dir: &cap_std::fs::Dir) -> anyhow::Result<()> {
-    use cap_std::fs::{OpenOptions, OpenOptionsExt};
+    use cap_std::fs::OpenOptions;
     use rand::Rng;
 
     let mut suffix = [0u8; 8];
@@ -384,7 +491,8 @@ pub fn probe_hard_link_support(dir: &cap_std::fs::Dir) -> anyhow::Result<()> {
     let probe_b = format!(".hogman-hlprobe-b-{tag}");
 
     let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true).mode(0o600);
+    opts.write(true).create_new(true);
+    set_unix_open_mode(&mut opts, 0o600);
     let file = dir.open_with(&probe_a, &opts).map_err(|err| {
         anyhow::anyhow!("destination directory is not writable: {err}")
     })?;
@@ -396,16 +504,15 @@ pub fn probe_hard_link_support(dir: &cap_std::fs::Dir) -> anyhow::Result<()> {
 
     if let Err(err) = link_res {
         anyhow::bail!(
-            "destination filesystem does not support atomic non-clobbering hard links (e.g. exFAT/FAT); choose a local POSIX filesystem ({err})"
+            "destination filesystem does not support atomic non-clobbering hard links (e.g. exFAT/FAT); choose a local NTFS/POSIX filesystem ({err})"
         );
     }
     Ok(())
 }
 
-/// Validates `dest_path` against full `cap-std` `O_NOFOLLOW | O_NONBLOCK` confinement rules
-/// (rejecting `/`, `$HOME`, `SENSITIVE_SYSTEM_DIRS`, dot-prefixed paths, `<state_dir>`, and
-/// untrusted symlinks) AND probes POSIX `hard_link` support on the opened directory FD.
-#[cfg(unix)]
+/// Validates `dest_path` against full `cap-std` no-follow confinement rules (rejecting root,
+/// home dir, system dirs, dot-prefixed paths, `<state_dir>`, symlinks, and NTFS junctions/reparse
+/// points) AND probes atomic `hard_link` support on the opened directory handle.
 pub fn open_validated_receive_dir(
     dest_path: &Path,
     state_dir: &Path,
@@ -423,22 +530,39 @@ pub fn open_validated_receive_dir(
 }
 
 /// Queries available free bytes on the filesystem of an already-opened confined `cap_std::fs::Dir`
-/// via `rustix::fs::fstatvfs` (zero path TOCTOU, zero `unsafe`).
-#[cfg(unix)]
+/// via `rustix::fs::fstatvfs` on Unix or `hogman_win_proc::available_disk_bytes_on_handle` on
+/// Windows (zero path TOCTOU, zero `unsafe` in `hogman-cli`).
 pub fn available_disk_bytes_fd(dir: &cap_std::fs::Dir) -> anyhow::Result<u64> {
-    let vfs = rustix::fs::fstatvfs(dir)
-        .map_err(|err| anyhow::anyhow!("fstatvfs failed on destination directory: {err}"))?;
-    let block_size = if vfs.f_frsize > 0 {
-        vfs.f_frsize
-    } else {
-        vfs.f_bsize
-    };
-    Ok(vfs.f_bavail.saturating_mul(block_size))
+    #[cfg(unix)]
+    {
+        let vfs = rustix::fs::fstatvfs(dir)
+            .map_err(|err| anyhow::anyhow!("fstatvfs failed on destination directory: {err}"))?;
+        let block_size = if vfs.f_frsize > 0 {
+            vfs.f_frsize
+        } else {
+            vfs.f_bsize
+        };
+        Ok(vfs.f_bavail.saturating_mul(block_size))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsHandle;
+        hogman_win_proc::available_disk_bytes_on_handle(dir.as_handle()).map_err(|err| {
+            anyhow::anyhow!(
+                "available_disk_bytes_on_handle failed on destination directory: {err}"
+            )
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = dir;
+        anyhow::bail!("disk free space query is not supported on this platform")
+    }
 }
 
 /// Resolves the default receive directory (`XDG_DOWNLOAD_DIR` on Linux if absolute, else
-/// `$HOME/Downloads`) without ever falling back to `$HOME` or `$PWD`.
-#[cfg(unix)]
+/// `$HOME/Downloads` or `%USERPROFILE%\Downloads` on Windows) without ever falling back to
+/// `$HOME` / `%USERPROFILE%` itself or `$PWD`.
 pub fn resolve_default_receive_dir(state_dir: &Path) -> anyhow::Result<PathBuf> {
     let candidate = resolve_default_receive_dir_path()?;
     if std::fs::symlink_metadata(&candidate).is_err() {
@@ -452,8 +576,8 @@ pub fn resolve_default_receive_dir(state_dir: &Path) -> anyhow::Result<PathBuf> 
 }
 
 /// Computes the default download directory path (`XDG_DOWNLOAD_DIR` on Linux if absolute,
-/// otherwise `$HOME/Downloads`).
-#[cfg(unix)]
+/// otherwise `$HOME/Downloads`, falling back to `%USERPROFILE%\Downloads` on Windows when `HOME`
+/// is unset).
 pub fn resolve_default_receive_dir_path() -> anyhow::Result<PathBuf> {
     #[cfg(target_os = "linux")]
     if let Some(xdg) = std::env::var_os("XDG_DOWNLOAD_DIR") {
@@ -462,22 +586,28 @@ pub fn resolve_default_receive_dir_path() -> anyhow::Result<PathBuf> {
             return Ok(p);
         }
     }
-    let home = std::env::var_os("HOME")
+    if let Some(home) = std::env::var_os("HOME")
         .map(PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "HOME is not set; pass --dir <DIR> explicitly to specify a receive directory"
-            )
-        })?;
-    Ok(home.join("Downloads"))
+    {
+        return Ok(home.join("Downloads"));
+    }
+    #[cfg(windows)]
+    if let Some(profile) = std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty() && p.is_absolute())
+    {
+        return Ok(profile.join("Downloads"));
+    }
+    anyhow::bail!(
+        "HOME/USERPROFILE is not set; pass --dir <DIR> explicitly to specify a receive directory"
+    )
 }
 
 /// Non-mutating collision preview for confirmation prompts (`Save to: ~/Downloads/report (1).pdf`).
 ///
 /// The actual commit still uses atomic `hard_link` / `create_dir` (`O_EXCL`) loops to remain
 /// 100% TOCTOU-free even if another file appears concurrently.
-#[cfg(unix)]
 pub fn predict_collision_free_name(
     dir: &cap_std::fs::Dir,
     root_name: &str,
@@ -499,12 +629,14 @@ pub fn predict_collision_free_name(
 }
 
 /// Reads `.meta.json` (`<= 16 KiB`) from an already-opened confined staging directory.
-#[cfg(unix)]
 pub fn read_staging_dir_meta(staging_dir: &cap_std::fs::Dir) -> Option<StagingDirMeta> {
     use std::io::Read;
-    let file = staging_dir.open(STAGING_META_FILENAME).ok()?;
+    let mut opts = cap_std::fs::OpenOptions::new();
+    opts.read(true);
+    set_windows_open_no_reparse(&mut opts);
+    let file = staging_dir.open_with(STAGING_META_FILENAME, &opts).ok()?;
     let meta = file.metadata().ok()?;
-    if !meta.is_file() || meta.len() > 16 * 1024 {
+    if !meta.is_file() || is_cap_reparse_point(&meta) || meta.len() > 16 * 1024 {
         return None;
     }
     let mut buf = Vec::with_capacity(meta.len() as usize);
@@ -513,18 +645,18 @@ pub fn read_staging_dir_meta(staging_dir: &cap_std::fs::Dir) -> Option<StagingDi
 }
 
 /// Writes `.meta.json` (`0600`) inside an already-opened confined staging directory.
-#[cfg(unix)]
 pub fn write_staging_dir_meta(
     staging_dir: &cap_std::fs::Dir,
     meta: &StagingDirMeta,
 ) -> anyhow::Result<()> {
-    use cap_std::fs::{OpenOptions, OpenOptionsExt};
+    use cap_std::fs::OpenOptions;
     use std::io::Write;
 
     let bytes = serde_json::to_vec_pretty(meta)?;
     let tmp_name = ".meta.json.tmp";
     let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true).mode(0o600);
+    opts.write(true).create(true).truncate(true);
+    set_unix_open_mode(&mut opts, 0o600);
     let mut file = staging_dir.open_with(tmp_name, &opts)?;
     file.write_all(&bytes)?;
     file.sync_data()?;
@@ -535,7 +667,6 @@ pub fn write_staging_dir_meta(
 
 /// Safely removes expired (`> 24 h`) `.hogman-part-*` staging directories inside an
 /// already-opened confined destination `cap_std::fs::Dir`.
-#[cfg(unix)]
 pub fn sweep_expired_partials_in_dir(dir: &cap_std::fs::Dir, now_unix: i64) -> usize {
     let Ok(entries) = dir.entries() else {
         return 0;
@@ -552,9 +683,10 @@ pub fn sweep_expired_partials_in_dir(dir: &cap_std::fs::Dir, now_unix: i64) -> u
         let Ok(meta) = dir.symlink_metadata(name) else {
             continue;
         };
-        if !meta.is_dir() {
+        if !meta.is_dir() || is_cap_reparse_point(&meta) {
             continue;
         }
+        // NTFS invariant: `sub` MUST be dropped strictly BEFORE `dir.remove_dir_all(name)`!
         let expired = match dir.open_dir(name) {
             Ok(sub) => {
                 if let Some(m) = read_staging_dir_meta(&sub) {
@@ -580,7 +712,6 @@ pub fn sweep_expired_partials_in_dir(dir: &cap_std::fs::Dir, now_unix: i64) -> u
 
 /// Safely removes `.hogman-part-*` staging directories inside an already-opened confined
 /// destination `cap_std::fs::Dir`, optionally filtered by `group_id` and/or `sender_peer_id`.
-#[cfg(unix)]
 pub fn clean_partials_in_dir(
     dir: &cap_std::fs::Dir,
     group_filter: Option<&str>,
@@ -601,9 +732,10 @@ pub fn clean_partials_in_dir(
         let Ok(meta) = dir.symlink_metadata(name) else {
             continue;
         };
-        if !meta.is_dir() {
+        if !meta.is_dir() || is_cap_reparse_point(&meta) {
             continue;
         }
+        // NTFS invariant: temporary `sub` handle drops strictly BEFORE `dir.remove_dir_all(name)`.
         let matches = match (group_filter, sender_filter) {
             (None, None) => true,
             _ => dir
@@ -623,7 +755,6 @@ pub fn clean_partials_in_dir(
 }
 
 /// Lists non-expired resumable `.hogman-part-*` partials inside a confined destination dir.
-#[cfg(unix)]
 pub fn list_partials_in_dir(
     dir: &cap_std::fs::Dir,
     dest_dir_display: &Path,
@@ -642,7 +773,10 @@ pub fn list_partials_in_dir(
         let Some(resume_key) = name.strip_prefix(STAGING_DIR_PREFIX) else {
             continue;
         };
-        if !dir.symlink_metadata(name).is_ok_and(|m| m.is_dir()) {
+        if !dir
+            .symlink_metadata(name)
+            .is_ok_and(|m| m.is_dir() && !is_cap_reparse_point(&m))
+        {
             continue;
         }
         let Ok(sub) = dir.open_dir(name) else {

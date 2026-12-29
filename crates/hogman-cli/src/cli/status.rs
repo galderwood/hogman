@@ -158,7 +158,6 @@ fn short_device_fingerprint(pk: &Ed25519PublicKey) -> String {
     format!("{}-{}", &hex_str[0..4], &hex_str[4..8])
 }
 
-#[cfg(unix)]
 pub(crate) fn check_local_owner_readonly(
     state_dir: &Path,
     group_id: hogman_dag::GroupId,

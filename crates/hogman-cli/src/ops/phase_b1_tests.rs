@@ -769,7 +769,7 @@ fn local_shares_file_json_parity_with_hostd_and_target_validation_ssrf_d92_symli
     assert!(validate_game_target(GameProtocol::Tcp, "8.8.8.8:25565", &policy).is_err());
     assert!(validate_game_target(GameProtocol::Tcp, "127.0.0.1:9443", &policy).is_err());
 
-    // 4. Folder target symlink rejection (Unix) and fail-closed non-Unix rejection.
+    // 4. Folder target symlink/junction/UNC rejection (Unix + Windows) and fail-closed fallback.
     #[cfg(unix)]
     {
         assert!(validate_folder_target(&real_folder, &policy).is_ok());
@@ -780,14 +780,48 @@ fn local_shares_file_json_parity_with_hostd_and_target_validation_ssrf_d92_symli
             "symlink folder share target MUST fail closed"
         );
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        assert!(
+            validate_folder_target(&real_folder, &policy).is_ok(),
+            "real local folder share target MUST succeed on Windows"
+        );
+        let junction = tmp.join("docs-junction");
+        let mklink_out = std::process::Command::new("cmd")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &junction.to_string_lossy(),
+                &real_folder.to_string_lossy(),
+            ])
+            .output()
+            .expect("cmd /c mklink /J should execute on Windows");
+        assert!(
+            mklink_out.status.success(),
+            "mklink /J failed: {}",
+            String::from_utf8_lossy(&mklink_out.stderr)
+        );
+        assert!(
+            validate_folder_target(&junction, &policy).is_err(),
+            "NTFS junction folder share target MUST fail closed"
+        );
+        for unc in [r"\\server\share\docs", r"\\?\UNC\server\share\docs"] {
+            assert!(
+                validate_folder_target(std::path::Path::new(unc), &policy).is_err(),
+                "UNC folder share target {unc:?} MUST fail closed"
+            );
+        }
+        // Remove the junction cleanly before recursive temp-root cleanup.
+        let _ = std::fs::remove_dir(&junction);
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let err = validate_folder_target(&real_folder, &policy)
-            .expect_err("folder shares must fail closed on non-Unix platforms");
+            .expect_err("folder shares must fail closed on unsupported platforms");
         assert!(
-            err.to_string()
-                .contains("not yet supported on non-Unix platforms"),
-            "unexpected non-Unix folder target error: {err}"
+            err.to_string().contains("not supported on this platform"),
+            "unexpected unsupported-platform folder target error: {err}"
         );
     }
     let _ = std::fs::remove_dir_all(&tmp);

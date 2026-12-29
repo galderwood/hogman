@@ -38,8 +38,6 @@ use super::hosting::{
     SelfDialSlot, clear_pen_acme_certs_on_disk, make_self_dial_opener,
     merge_local_hosted_shares_for_self_dial, stop_embedded_host,
 };
-#[cfg(not(unix))]
-use super::inbound_router::DecliningSendHandler;
 use super::inbound_router::{
     DEFAULT_PEN_MAX_INBOUND_CONNECTIONS, PenInboundRouter, SendConnectionHandler,
 };
@@ -885,11 +883,8 @@ impl DaemonInner {
 
         let proxy_addr = proxy.local_addr();
         let (routes_version, routes_version_rx) = watch::channel(0u64);
-        #[cfg(unix)]
         let send_handler: Arc<dyn SendConnectionHandler> =
             Arc::clone(&self.transfer_manager) as Arc<dyn SendConnectionHandler>;
-        #[cfg(not(unix))]
-        let send_handler: Arc<dyn SendConnectionHandler> = Arc::new(DecliningSendHandler);
         let inbound_router = PenInboundRouter::start(
             rec.group_id,
             rec.device_pubkey,

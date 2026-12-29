@@ -18,14 +18,10 @@ use hogman_dag::{DirectorySnapshot, Ed25519PublicKey, GroupId, derive_pen_transp
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{load_configured_proxy, resolve_effective_pen_arg};
-#[cfg(unix)]
 use crate::daemon::{
-    EventsConsumer, default_ipc_socket_path, notify_wake_via_daemon_ipc,
+    DEFAULT_DAEMON_SYNC_INTERVAL, DaemonEvent, DaemonEventBus, DaemonLockGuard, EventsConsumer,
+    default_ipc_socket_path, notify_wake_via_daemon_ipc, start_standalone_pobox_sync,
     subscribe_events_via_daemon_ipc,
-};
-use crate::daemon::{
-    DEFAULT_DAEMON_SYNC_INTERVAL, DaemonEvent, DaemonEventBus, DaemonLockGuard,
-    start_standalone_pobox_sync,
 };
 use crate::ops::pobox::{
     RecipientTarget, SendDirectOutcome, SendShoutOutcome, UnifiedMessageView,
@@ -404,10 +400,10 @@ fn load_payload_bytes(source: &MsgPayloadSource, max_bytes: usize) -> anyhow::Re
 }
 
 /// Post-upload wake handoff for `hogman msg`:
-/// - On Unix, if `<state_dir>/ipc.sock` exists, hands off accepted devices to the running
-///   daemon's bounded `WakeDispatcher` via `wake_notify`.
-/// - On IPC absence/error (and always on Windows), falls back to inline best-effort wake
-///   execution (`0` retries, zero background tasks) inside the CLI process.
+/// - When `hogman daemon` is running (local IPC endpoint active), hands off accepted devices to
+///   the running daemon's bounded `WakeDispatcher` via `wake_notify`.
+/// - On IPC absence/error, falls back to inline best-effort wake execution (`0` retries, zero
+///   background tasks) inside the CLI process.
 pub(crate) async fn dispatch_cli_post_send_wakes_with_executor(
     state_dir: &Path,
     group_id: &GroupId,
@@ -419,19 +415,20 @@ pub(crate) async fn dispatch_cli_post_send_wakes_with_executor(
     if accepted_devices.is_empty() {
         return Vec::new();
     }
+    let ipc_sock = default_ipc_socket_path(state_dir);
     #[cfg(unix)]
-    {
-        let ipc_sock = default_ipc_socket_path(state_dir);
-        if std::fs::symlink_metadata(&ipc_sock).is_ok() {
-            match notify_wake_via_daemon_ipc(&ipc_sock, group_id, accepted_devices).await {
-                Ok(()) => return Vec::new(),
-                Err(err) => {
-                    tracing::debug!(
-                        group_id = %group_id.to_hex(),
-                        %err,
-                        "daemon ipc wake_notify unavailable; falling back to inline best-effort wake"
-                    );
-                }
+    let should_try_ipc = std::fs::symlink_metadata(&ipc_sock).is_ok();
+    #[cfg(not(unix))]
+    let should_try_ipc = crate::daemon::is_daemon_lock_held(state_dir);
+    if should_try_ipc {
+        match notify_wake_via_daemon_ipc(&ipc_sock, group_id, accepted_devices).await {
+            Ok(()) => return Vec::new(),
+            Err(err) => {
+                tracing::debug!(
+                    group_id = %group_id.to_hex(),
+                    %err,
+                    "daemon ipc wake_notify unavailable; falling back to inline best-effort wake"
+                );
             }
         }
     }
@@ -1381,67 +1378,58 @@ pub(crate) async fn run_inbox_watch_to_writer<W: std::io::Write>(
     }
 
     if !args.standalone {
-        #[cfg(unix)]
-        {
-            let ipc_sock = default_ipc_socket_path(&ctx.state_dir);
-            // Subscribe FIRST before scanning local store so arrivals during initial catch-up
-            // are buffered on the socket and deduplicated cleanly via `seen`.
-            let mut stream = subscribe_events_via_daemon_ipc(
-                &ipc_sock,
-                Some(rec.group_id.to_hex()),
-                EventsConsumer::InboxWatch,
+        let ipc_sock = default_ipc_socket_path(&ctx.state_dir);
+        // Subscribe FIRST before scanning local store so arrivals during initial catch-up
+        // are buffered on the local IPC channel and deduplicated cleanly via `seen`.
+        let mut stream = subscribe_events_via_daemon_ipc(
+            &ipc_sock,
+            Some(rec.group_id.to_hex()),
+            EventsConsumer::InboxWatch,
+        )
+        .await
+        .map_err(|err| {
+            anyhow::anyhow!(
+                "hogman daemon is not running or local daemon IPC '{}' is unavailable ({err}); start `hogman daemon` or pass `--standalone` for headless mode without a daemon",
+                sanitize_cli_display(&ipc_sock.display().to_string())
             )
-            .await
-            .map_err(|err| {
-                        anyhow::anyhow!(
-                            "hogman daemon is not running or ipc.sock '{}' is unavailable ({err}); start `hogman daemon` or pass `--standalone` for headless mode without a daemon",
-                            sanitize_cli_display(&ipc_sock.display().to_string())
-                        )
-                    })?;
+        })?;
 
-            let mut seen = emit_initial_watch_backlog(
+        let mut seen = emit_initial_watch_backlog(
+            &ctx.state_dir,
+            &rec.group_id,
+            &rec.pen_slug,
+            rec.directory.as_ref(),
+            args.app.as_deref(),
+            args.shouts_only,
+            args.from_start,
+            args.since.as_deref(),
+            ctx.json,
+            writer,
+        )?;
+
+        loop {
+            let next = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Ok(()),
+                ev = stream.next_event() => ev?,
+            };
+            let Some(ev) = next else {
+                // Clean EOF from daemon (shutdown, lag disconnect, or pen_revoked close).
+                return Ok(());
+            };
+            if !handle_live_daemon_event(
                 &ctx.state_dir,
                 &rec.group_id,
                 &rec.pen_slug,
-                rec.directory.as_ref(),
                 args.app.as_deref(),
                 args.shouts_only,
-                args.from_start,
-                args.since.as_deref(),
                 ctx.json,
+                ev,
+                &mut seen,
                 writer,
-            )?;
-
-            loop {
-                let next = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return Ok(()),
-                    ev = stream.next_event() => ev?,
-                };
-                let Some(ev) = next else {
-                    // Clean EOF from daemon (shutdown, lag disconnect, or pen_revoked close).
-                    return Ok(());
-                };
-                if !handle_live_daemon_event(
-                    &ctx.state_dir,
-                    &rec.group_id,
-                    &rec.pen_slug,
-                    args.app.as_deref(),
-                    args.shouts_only,
-                    ctx.json,
-                    ev,
-                    &mut seen,
-                    writer,
-                )? {
-                    return Ok(());
-                }
+            )? {
+                return Ok(());
             }
-        }
-        #[cfg(not(unix))]
-        {
-            bail!(
-                "daemon-backed `hogman inbox --watch` requires Unix ipc.sock (pass `--standalone` on this platform until Windows named-pipe IPC lands)"
-            );
         }
     }
 

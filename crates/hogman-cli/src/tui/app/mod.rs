@@ -63,26 +63,20 @@ use self::keys::{RapidBurstPasteGuard, handle_key_event_with_burst_guard_at, han
 use self::keys::{handle_key_event_at, handle_paste_event};
 #[cfg(test)]
 pub(crate) use self::tasks::{
-    BgApplyOutcome, BgTaskResult, PassiveApprovalsResult, apply_action_report,
+    BgApplyOutcome, BgTaskResult, PassiveApprovalsResult, TuiTransferUpdate, apply_action_report,
     apply_bg_task_result, apply_passive_approvals_result, apply_snapshot_if_current,
-    drain_door_events_at, push_tracing_line,
+    apply_tui_transfer_update, drain_door_events_at, push_tracing_line,
 };
-#[cfg(all(test, unix))]
-pub(crate) use self::tasks::{TuiTransferUpdate, apply_tui_transfer_update};
 #[cfg(not(test))]
 use self::tasks::{
-    BgTaskResult, PassiveApprovalsResult, apply_bg_task_result, apply_passive_approvals_result,
-    apply_snapshot_if_current, drain_door_events_at, push_tracing_line,
-};
-#[cfg(all(not(test), unix))]
-use self::tasks::{TuiTransferUpdate, apply_tui_transfer_update};
-#[cfg(unix)]
-use self::tasks::{
-    spawn_daemon_transfer_watcher, spawn_receive_accept_task, spawn_receive_decline_task,
+    BgTaskResult, PassiveApprovalsResult, TuiTransferUpdate, apply_bg_task_result,
+    apply_passive_approvals_result, apply_snapshot_if_current, apply_tui_transfer_update,
+    drain_door_events_at, push_tracing_line,
 };
 use self::tasks::{
-    drain_tracing_logs, spawn_foreground_action, spawn_local_snapshot_refresh,
-    spawn_passive_approvals_refresh,
+    drain_tracing_logs, spawn_daemon_transfer_watcher, spawn_foreground_action,
+    spawn_local_snapshot_refresh, spawn_passive_approvals_refresh, spawn_receive_accept_task,
+    spawn_receive_decline_task,
 };
 
 static TUI_PANICKED: AtomicBool = AtomicBool::new(false);
@@ -740,20 +734,14 @@ pub(crate) async fn run_terminal_with_door_and_cache(
     let mut refresh_task: Option<(u64, JoinHandle<TuiSnapshot>)> = None;
     let mut snapshot_epoch: u64 = 0;
 
-    #[cfg(unix)]
     let (transfer_tx, mut transfer_rx) = mpsc::channel::<TuiTransferUpdate>(64);
-    #[cfg(unix)]
     let transfer_refresh_notify = Arc::new(tokio::sync::Notify::new());
-    #[cfg(unix)]
     let transfer_watcher_task = spawn_daemon_transfer_watcher(
         cmd_ctx.state_dir.clone(),
         transfer_tx.clone(),
         Arc::clone(&transfer_refresh_notify),
     );
-    #[cfg(unix)]
     let mut active_receive_tasks: HashMap<String, JoinHandle<()>> = HashMap::new();
-    #[cfg(not(unix))]
-    let _unused_receive_tasks: HashMap<String, ()> = HashMap::new();
 
     // Trigger initial passive pending-approvals inspection for active pen on startup.
     if let Some(slug) = state.active_pen.clone()
@@ -788,7 +776,6 @@ pub(crate) async fn run_terminal_with_door_and_cache(
 
     let mut prev_links: Vec<Osc8Link> = Vec::new();
     let mut tracing_open = true;
-    #[cfg(unix)]
     let mut transfer_open = true;
 
     let loop_result: anyhow::Result<()> = loop {
@@ -910,7 +897,6 @@ pub(crate) async fn run_terminal_with_door_and_cache(
                                 }
                             }
                             KeyAction::RefreshApprovals { pen_slug, .. } => {
-                                #[cfg(unix)]
                                 transfer_refresh_notify.notify_one();
                                 if state.snapshot.state_error.is_none() {
                                     if approvals_task.is_none() {
@@ -932,37 +918,25 @@ pub(crate) async fn run_terminal_with_door_and_cache(
                                 root_name,
                                 peer_label,
                             } => {
-                                #[cfg(unix)]
-                                {
-                                    state.begin_accepting_incoming_send(
-                                        &pen_slug,
-                                        &group_id_hex,
-                                        &transfer_id_hex,
-                                        &root_name,
-                                        &peer_label,
-                                        now,
-                                    );
-                                    let key = transfer_id_hex.to_ascii_lowercase();
-                                    let handle = spawn_receive_accept_task(
-                                        cmd_ctx.state_dir.clone(),
-                                        pen_slug,
-                                        group_id_hex,
-                                        transfer_id_hex,
-                                        dest_dir,
-                                        transfer_tx.clone(),
-                                    );
-                                    if let Some(old) = active_receive_tasks.insert(key, handle) {
-                                        old.abort();
-                                    }
-                                }
-                                #[cfg(not(unix))]
-                                {
-                                    let _ = (pen_slug, group_id_hex, dest_dir, root_name, peer_label);
-                                    state.apply_transfer_local_error(
-                                        &transfer_id_hex,
-                                        crate::send::WINDOWS_UNSUPPORTED_SEND_MSG,
-                                        now,
-                                    );
+                                state.begin_accepting_incoming_send(
+                                    &pen_slug,
+                                    &group_id_hex,
+                                    &transfer_id_hex,
+                                    &root_name,
+                                    &peer_label,
+                                    now,
+                                );
+                                let key = transfer_id_hex.to_ascii_lowercase();
+                                let handle = spawn_receive_accept_task(
+                                    cmd_ctx.state_dir.clone(),
+                                    pen_slug,
+                                    group_id_hex,
+                                    transfer_id_hex,
+                                    dest_dir,
+                                    transfer_tx.clone(),
+                                );
+                                if let Some(old) = active_receive_tasks.insert(key, handle) {
+                                    old.abort();
                                 }
                             }
                             KeyAction::DeclineIncomingSend {
@@ -971,7 +945,6 @@ pub(crate) async fn run_terminal_with_door_and_cache(
                                 transfer_id_hex,
                                 root_name,
                             } => {
-                                #[cfg(unix)]
                                 spawn_receive_decline_task(
                                     cmd_ctx.state_dir.clone(),
                                     group_id_hex,
@@ -979,22 +952,11 @@ pub(crate) async fn run_terminal_with_door_and_cache(
                                     root_name,
                                     transfer_tx.clone(),
                                 );
-                                #[cfg(not(unix))]
-                                {
-                                    let _ = group_id_hex;
-                                    state.apply_transfer_decline_result(
-                                        &transfer_id_hex,
-                                        &root_name,
-                                        Err(crate::send::WINDOWS_UNSUPPORTED_SEND_MSG.to_owned()),
-                                        now,
-                                    );
-                                }
                             }
                             KeyAction::CancelActiveTransfer {
                                 transfer_id_hex,
                                 root_name,
                             } => {
-                                #[cfg(unix)]
                                 if let Some(handle) =
                                     active_receive_tasks.remove(&transfer_id_hex.to_ascii_lowercase())
                                 {
@@ -1067,7 +1029,6 @@ pub(crate) async fn run_terminal_with_door_and_cache(
                                 );
                             }
                             other => {
-                                #[cfg(unix)]
                                 if matches!(other, KeyAction::SyncPen { .. }) {
                                     transfer_refresh_notify.notify_one();
                                 }
@@ -1285,21 +1246,7 @@ pub(crate) async fn run_terminal_with_door_and_cache(
                     None => tracing_open = false,
                 }
             }
-            maybe_xfr = async {
-                #[cfg(unix)]
-                {
-                    if transfer_open {
-                        transfer_rx.recv().await
-                    } else {
-                        std::future::pending().await
-                    }
-                }
-                #[cfg(not(unix))]
-                {
-                    std::future::pending::<Option<()>>().await
-                }
-            } => {
-                #[cfg(unix)]
+            maybe_xfr = transfer_rx.recv(), if transfer_open => {
                 match maybe_xfr {
                     Some(update) => {
                         if let Some(done_id) = apply_tui_transfer_update(
@@ -1315,8 +1262,6 @@ pub(crate) async fn run_terminal_with_door_and_cache(
                         transfer_open = false;
                     }
                 }
-                #[cfg(not(unix))]
-                let _ = maybe_xfr;
             }
             _ = refresh_ticker.tick() => {
                 if refresh_task.is_none() {
@@ -1444,12 +1389,9 @@ pub(crate) async fn run_terminal_with_door_and_cache(
     if let Some(task) = approvals_task {
         task.abort();
     }
-    #[cfg(unix)]
-    {
-        transfer_watcher_task.abort();
-        for (_, task) in active_receive_tasks.drain() {
-            task.abort();
-        }
+    transfer_watcher_task.abort();
+    for (_, task) in active_receive_tasks.drain() {
+        task.abort();
     }
     if let Some(task) = active_task {
         task.abort();

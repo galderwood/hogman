@@ -24,6 +24,7 @@ use hogman_dag::{Ed25519PublicKey, GroupId};
 use hogman_hostd::config::{
     read_strict_owner_file, read_strict_owner_file_optional, write_strict_owner_file,
 };
+#[cfg(unix)]
 use hogman_hostd::sidecar::validate_unix_socket_path;
 #[cfg(unix)]
 use hogman_hostd::ssrf::ForbiddenUnixPathGuard;
@@ -257,21 +258,32 @@ impl LocalDialSpec {
                 DialBindTarget::Tcp(SocketAddr::new(canonical_ip, addr.port()))
             }
             (None, Some(raw_unix)) => {
-                if raw_unix.starts_with("unix://") {
+                #[cfg(not(unix))]
+                {
+                    let _ = (raw_unix, dial_guard);
                     bail!(
-                        "dial {:?} bind_unix must be a raw absolute filesystem path, not a unix:// URL",
+                        "dial {:?} bind_unix is not supported on Windows (use loopback TCP bind_tcp instead)",
                         name
                     );
                 }
-                let validated_path = validate_unix_socket_path(raw_unix).map_err(|err| {
-                    anyhow::anyhow!("dial {:?} invalid bind_unix path: {err}", name)
-                })?;
-                dial_guard
-                    .check_unix_socket_path_static(&validated_path)
-                    .map_err(|err| {
-                        anyhow::anyhow!("dial {:?} bind_unix blocked by DialGuard: {err}", name)
+                #[cfg(unix)]
+                {
+                    if raw_unix.starts_with("unix://") {
+                        bail!(
+                            "dial {:?} bind_unix must be a raw absolute filesystem path, not a unix:// URL",
+                            name
+                        );
+                    }
+                    let validated_path = validate_unix_socket_path(raw_unix).map_err(|err| {
+                        anyhow::anyhow!("dial {:?} invalid bind_unix path: {err}", name)
                     })?;
-                DialBindTarget::Unix(validated_path)
+                    dial_guard
+                        .check_unix_socket_path_static(&validated_path)
+                        .map_err(|err| {
+                            anyhow::anyhow!("dial {:?} bind_unix blocked by DialGuard: {err}", name)
+                        })?;
+                    DialBindTarget::Unix(validated_path)
+                }
             }
             (Some(_), Some(_)) => {
                 bail!(
@@ -446,13 +458,11 @@ pub struct EphemeralDialEntry {
 
 /// RAII guard removing a tracked ephemeral dial from [`super::runtime::RunningPen::ephemeral_dials`]
 /// on drop (`RT-8`).
-#[cfg(unix)]
 pub(super) struct EphemeralDialGuard {
     map: Arc<DashMap<u64, EphemeralDialEntry>>,
     id: u64,
 }
 
-#[cfg(unix)]
 impl EphemeralDialGuard {
     pub(super) fn register(
         map: Arc<DashMap<u64, EphemeralDialEntry>>,
@@ -464,7 +474,6 @@ impl EphemeralDialGuard {
     }
 }
 
-#[cfg(unix)]
 impl Drop for EphemeralDialGuard {
     fn drop(&mut self) {
         self.map.remove(&self.id);

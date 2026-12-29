@@ -23,9 +23,7 @@ use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointManager};
 use hogman_net::transport::{PeerEndpointAddr, PenTransport};
 
 use crate::blind_proxy::BlindConnectProxy;
-use crate::native_host::NativeHostSnapshot;
-#[cfg(unix)]
-use crate::native_host::UnixDaemonSnapshotServer;
+use crate::native_host::{DaemonSnapshotServer, NativeHostSnapshot};
 use crate::ops::{self, SyncPenOutcome};
 use crate::state::{ClientStore, PenLifecycleStatus, ValidatedAuthorityCache, open_hot_keychain};
 
@@ -54,13 +52,10 @@ use super::hosting::{
 };
 use super::inbound_router::{
     EphemeralReceiveGuard, PenInboundRouter, SendConnectionHandler,
+    is_send_peer_authorized_in_state,
 };
-#[cfg(unix)]
-use super::inbound_router::is_send_peer_authorized_in_state;
-#[cfg(unix)]
 use crate::send::manager::{AuthorizedSendPeerMeta, PenTransferManager, SendAuthorityChecker};
-#[cfg(unix)]
-use super::ipc::{BoundIpcSocket, UnixDaemonIpcServer};
+use super::ipc::{BoundIpcListener, DaemonIpcServer};
 use super::lock_log::DaemonLockGuard;
 use super::reconcile::LockFreeSyncOutcome;
 use super::resolver::LivePenRouteTable;
@@ -74,7 +69,6 @@ use super::wake_dispatch::WakeDispatcher;
 pub(super) struct RunningPen {
     pub(super) pen_slug: String,
     pub(super) pen_apex: String,
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub(super) local_device_pubkey: Ed25519PublicKey,
     pub(super) endpoint: Arc<ManagedPenEndpoint>,
     pub(super) proxy: Option<BlindConnectProxy>,
@@ -88,7 +82,6 @@ pub(super) struct RunningPen {
     pub(super) dial_supervisor: Arc<DialSupervisor>,
     pub(super) api_dial_pool: Arc<ApiDialPool>,
     pub(super) ephemeral_dials: Arc<DashMap<u64, EphemeralDialEntry>>,
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub(super) next_ephemeral_dial_id: AtomicU64,
     pub(super) embedded_host: Option<EmbeddedHostHandle>,
     pub(super) registered_endpoint_ports: Vec<u16>,
@@ -124,7 +117,6 @@ pub(crate) struct DaemonInner {
     pub(crate) config: DaemonConfig,
     pub(crate) store_lock: Arc<Mutex<()>>,
     pub(super) authority_cache: Arc<ValidatedAuthorityCache>,
-    #[cfg_attr(not(unix), allow(dead_code))]
     pub(super) pen_config_reload_lock: Mutex<()>,
     pub(super) reconcile_lock: Mutex<()>,
     pub(super) hosting_lock: Mutex<()>,
@@ -133,7 +125,6 @@ pub(crate) struct DaemonInner {
     pub(super) dial_guard: DialGuard,
     pub(super) event_bus: DaemonEventBus,
     pub(super) wake_dispatcher: Arc<WakeDispatcher>,
-    #[cfg(unix)]
     pub(super) transfer_manager: Arc<PenTransferManager>,
     pub(super) emitted_wake_rotation_warnings:
         std::sync::Mutex<HashSet<(GroupId, String, String, u64)>>,
@@ -158,10 +149,8 @@ pub(crate) struct DaemonInner {
     pub(super) store_watcher_task: Mutex<Option<JoinHandle<()>>>,
     pub(super) shares_watcher_task: Mutex<Option<JoinHandle<()>>>,
     pub(super) direct_hints: RwLock<HashMap<GroupId, HashMap<Ed25519PublicKey, Vec<SocketAddr>>>>,
-    #[cfg(unix)]
-    snapshot_server: Mutex<Option<UnixDaemonSnapshotServer>>,
-    #[cfg(unix)]
-    ipc_server: Mutex<Option<UnixDaemonIpcServer>>,
+    snapshot_server: Mutex<Option<DaemonSnapshotServer>>,
+    ipc_server: Mutex<Option<DaemonIpcServer>>,
     #[cfg(unix)]
     api_server: Mutex<Option<UnixDeveloperApiServer>>,
     #[cfg(unix)]
@@ -218,7 +207,6 @@ impl DaemonInner {
             event_bus.clone(),
             cancel.child_token(),
         ));
-        #[cfg(unix)]
         let transfer_manager = PenTransferManager::new(
             state_dir.clone(),
             event_bus.clone(),
@@ -239,7 +227,6 @@ impl DaemonInner {
             dial_guard: DialGuard::new(),
             event_bus,
             wake_dispatcher,
-            #[cfg(unix)]
             transfer_manager,
             emitted_wake_rotation_warnings: std::sync::Mutex::new(HashSet::new()),
             pen_event_state: std::sync::Mutex::new(HashMap::new()),
@@ -253,9 +240,7 @@ impl DaemonInner {
             store_watcher_task: Mutex::new(None),
             shares_watcher_task: Mutex::new(None),
             direct_hints: RwLock::new(HashMap::new()),
-            #[cfg(unix)]
             snapshot_server: Mutex::new(None),
-            #[cfg(unix)]
             ipc_server: Mutex::new(None),
             #[cfg(unix)]
             api_server: Mutex::new(None),
@@ -509,13 +494,10 @@ impl DaemonRuntime {
             .map_err(|err| anyhow::anyhow!("daemon startup prep task panicked: {err}"))??
         };
 
-        #[cfg(unix)]
         let snapshot_server = match &config.socket_path {
-            Some(path) => Some(UnixDaemonSnapshotServer::bind(path.clone(), initial_snap)?),
+            Some(path) => Some(DaemonSnapshotServer::bind(path.clone(), initial_snap)?),
             None => None,
         };
-        #[cfg(not(unix))]
-        let _ = &initial_snap;
 
         // Dedicated bounded inbound Tokio runtime (G7): built only after all fallible
         // synchronous setup above so early `?` returns never drop a `tokio::runtime::Runtime`
@@ -559,7 +541,6 @@ impl DaemonRuntime {
             event_bus.clone(),
             cancel.child_token(),
         ));
-        #[cfg(unix)]
         let transfer_manager = PenTransferManager::new(
             config.state_dir.clone(),
             event_bus.clone(),
@@ -568,7 +549,6 @@ impl DaemonRuntime {
                 authority_cache: Arc::clone(&authority_cache),
             }),
         );
-        #[cfg(unix)]
         {
             let _ = transfer_manager.sweep_all_expired_partials();
         }
@@ -584,7 +564,6 @@ impl DaemonRuntime {
             dial_guard,
             event_bus,
             wake_dispatcher,
-            #[cfg(unix)]
             transfer_manager,
             emitted_wake_rotation_warnings: std::sync::Mutex::new(HashSet::new()),
             pen_event_state: std::sync::Mutex::new(HashMap::new()),
@@ -598,9 +577,7 @@ impl DaemonRuntime {
             store_watcher_task: Mutex::new(None),
             shares_watcher_task: Mutex::new(None),
             direct_hints: RwLock::new(direct_hints),
-            #[cfg(unix)]
             snapshot_server: Mutex::new(snapshot_server),
-            #[cfg(unix)]
             ipc_server: Mutex::new(None),
             #[cfg(unix)]
             api_server: Mutex::new(None),
@@ -720,19 +697,18 @@ impl DaemonRuntime {
             return Err(err);
         }
 
-        // Bind `ipc.sock` right before starting `UnixDaemonIpcServer` (after initial sync
-        // and `refresh_from_store`) so tunnel clients never hang in an unserviced listen
-        // backlog during slow offline startup.
-        #[cfg(unix)]
+        // Bind `ipc.sock` / Windows IPC named pipe right before starting `DaemonIpcServer`
+        // (after initial sync and `refresh_from_store`) so tunnel clients never hang in an
+        // unserviced listen backlog during slow offline startup.
         if let Some(ref ipc_sock_path) = runtime.inner.config.ipc_socket_path {
-            let bound = match BoundIpcSocket::bind(ipc_sock_path.clone()) {
+            let bound = match BoundIpcListener::bind(ipc_sock_path.clone()) {
                 Ok(bound) => bound,
                 Err(err) => {
                     runtime.shutdown().await;
                     return Err(err.into());
                 }
             };
-            let srv = UnixDaemonIpcServer::start(bound, Arc::downgrade(&runtime.inner));
+            let srv = DaemonIpcServer::start(bound, Arc::downgrade(&runtime.inner));
             *runtime.inner.ipc_server.lock().await = Some(srv);
         }
 
@@ -1010,7 +986,6 @@ impl DaemonRuntime {
     }
 
     /// Returns a handle to the daemon's P2P file transfer manager.
-    #[cfg(unix)]
     pub fn transfer_manager(&self) -> &Arc<PenTransferManager> {
         &self.inner.transfer_manager
     }
@@ -1482,17 +1457,14 @@ impl DaemonInner {
             .unwrap_or(None)
         };
 
-        #[cfg(unix)]
         if let Some(native) = native_snap {
             let srv = self.snapshot_server.lock().await;
             if let Some(ref ipc) = *srv
                 && let Err(err) = ipc.publish(native)
             {
-                warn!(%err, "failed publishing NativeHostSnapshot to Unix socket");
+                warn!(%err, "failed publishing NativeHostSnapshot to local daemon IPC");
             }
         }
-        #[cfg(not(unix))]
-        let _ = native_snap;
     }
 
     async fn shutdown_all(&self) {
@@ -1524,6 +1496,8 @@ impl DaemonInner {
             if let Some(srv) = api {
                 srv.shutdown().await;
             }
+        }
+        {
             let ipc = self.ipc_server.lock().await.take();
             if let Some(srv) = ipc {
                 srv.shutdown().await;
@@ -1600,7 +1574,6 @@ impl DaemonInner {
             .await;
         }
 
-        #[cfg(unix)]
         {
             let ipc = self.snapshot_server.lock().await.take();
             if let Some(srv) = ipc {
@@ -1650,14 +1623,12 @@ impl DaemonInner {
     }
 }
 
-#[cfg(unix)]
 #[derive(Debug)]
 struct DaemonSendAuthorityChecker {
     state_dir: std::path::PathBuf,
     authority_cache: Arc<ValidatedAuthorityCache>,
 }
 
-#[cfg(unix)]
 impl SendAuthorityChecker for DaemonSendAuthorityChecker {
     fn verify_sender_authorized(
         &self,
@@ -1751,18 +1722,16 @@ mod tests {
         use std::sync::Arc;
         use std::time::Duration;
 
-        #[cfg(unix)]
-        use super::super::default_ipc_socket_path;
-        use super::super::{DaemonConfig, DaemonRuntime, is_daemon_lock_held};
+        use super::super::{DaemonConfig, DaemonRuntime, default_ipc_socket_path, is_daemon_lock_held};
 
         let mut rnd = [0u8; 8];
         aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
             .expect("random bytes");
         let root = std::env::temp_dir().join(format!("hm-rt-drop-{}", hex::encode(rnd)));
-        std::fs::create_dir_all(&root).expect("create temp state dir");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            std::fs::create_dir_all(&root).expect("create temp state dir");
             std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
                 .expect("chmod 0700");
         }
@@ -1770,11 +1739,8 @@ mod tests {
         let mut cfg = DaemonConfig::new(root.clone());
         cfg.sync_interval = Duration::from_millis(50);
         cfg.shares_watch_interval = Duration::from_millis(50);
-        #[cfg(unix)]
-        {
-            cfg.socket_path = Some(root.join("daemon.sock"));
-            cfg.ipc_socket_path = Some(default_ipc_socket_path(&root));
-        }
+        cfg.socket_path = Some(crate::config::default_daemon_socket_path(&root));
+        cfg.ipc_socket_path = Some(default_ipc_socket_path(&root));
 
         let daemon = DaemonRuntime::start(cfg).await.expect("start daemon");
         assert!(

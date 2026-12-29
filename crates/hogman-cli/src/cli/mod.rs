@@ -70,8 +70,8 @@ pub(crate) use runtime::spawn_native_snapshot_watcher;
 pub use server::execute_server_with_io;
 pub use service::{AutoSetupReport, run_post_enrollment_setup};
 pub use status::{
-    DeviceStatusView, MemberStatusView, PenStatusView, PendingNoticeStatusView, StatusReport,
-    build_status_report, render_status_plain,
+    DeviceStatusView, MemberStatusView, PenStatusView, PendingNoticeStatusView, ShareStatusView,
+    StatusReport, build_status_report, render_status_plain,
 };
 pub use stream::{ResolvedStreamPeer, StreamEndpointArg, parse_stream_endpoint_arg, resolve_stream_peer_arg};
 pub use style::{WRAP_WIDTH, stderr_color};
@@ -105,6 +105,26 @@ pub(crate) struct CliContext {
     pub(crate) allow_insecure_http: bool,
     pub(crate) password_file: Option<PathBuf>,
     pub(crate) config: HogmanConfig,
+}
+
+impl CliContext {
+    pub(crate) fn resolve_effective_pen_or_pick(
+        &self,
+        store: &crate::state::ClientStore,
+        explicit_pen: Option<&str>,
+        allow_multi_default: bool,
+    ) -> anyhow::Result<ResolvedPenArg> {
+        let mut io = knock::StdApproveIo;
+        terminal::resolve_effective_pen_or_pick_with_io(
+            store,
+            &self.config,
+            explicit_pen,
+            allow_multi_default,
+            self.json,
+            self.password_file.as_deref(),
+            &mut io,
+        )
+    }
 }
 
 fn note_implicit_pen(ctx: &CliContext, resolved: &ResolvedPenArg) {
@@ -347,7 +367,7 @@ fn dispatch_cli_command(
             let a = *args;
             let mut io = knock::StdApproveIo;
             let auto_service_enabled = service::is_auto_service_enabled(&ctx, a.no_service);
-            let (_submitted, outcome) = knock::run_pobox_knock(
+            let (submitted, outcome) = knock::run_pobox_knock(
                 &ctx.state_dir,
                 ctx.allow_insecure_http,
                 ctx.json,
@@ -365,12 +385,37 @@ fn dispatch_cli_command(
             )
             .await?;
             if outcome != crate::ops::pobox_door::KnockWaitOutcome::DoorClosedOrExpired {
-                service::maybe_auto_setup_after_enrollment(
+                service::maybe_auto_setup_after_enrollment_with_verbosity(
                     &ctx,
                     false,
                     a.no_service,
                     a.no_browser_setup,
                     true,
+                    ctx.verbose,
+                );
+            }
+            if !ctx.json && outcome == crate::ops::pobox_door::KnockWaitOutcome::Approved {
+                let active_pen_count =
+                    crate::state::ClientStore::open_readonly(ctx.state_dir.clone())
+                        .map(|store| {
+                            store
+                                .list_pens()
+                                .into_iter()
+                                .filter(|r| {
+                                    matches!(r.status, crate::state::PenLifecycleStatus::Active)
+                                        && (r.head_seq > 0 || r.group_id == submitted.group_id)
+                                })
+                                .count()
+                        })
+                        .unwrap_or(1)
+                        .max(1);
+                print!(
+                    "{}",
+                    knock::format_knock_approved_next_steps(
+                        &submitted.pen_slug,
+                        active_pen_count,
+                        style::stdout_color(ctx.json),
+                    )
                 );
             }
             Ok(())
@@ -505,6 +550,7 @@ fn dispatch_cli_command(
         } => Box::pin(async move { kick::run_kick(&ctx, pen, target, device, all, yes).await }),
         Commands::Member { action } => Box::pin(async move { pen::run_member(&ctx, action).await }),
         Commands::Pen { action } => Box::pin(async move { pen::run_pen(&ctx, action).await }),
+        Commands::Pens => Box::pin(async move { pen::run_pen_list(&ctx) }),
         Commands::Leave { pen, yes, offline } => {
             Box::pin(async move { pen::run_leave(&ctx, pen, yes, offline).await })
         }

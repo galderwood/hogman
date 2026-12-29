@@ -828,6 +828,86 @@ fn osc8_web_folder_emitted_game_never_emitted_and_modals_clear_all_links() {
     assert!(!buffer_text(&term_modal).contains('\x1b'));
 }
 
+#[test]
+fn pen_overview_emits_osc8_links_for_web_folder_not_game_stream_and_clears_on_modal() {
+    let theme = Theme::amber();
+    let now = Instant::now();
+    let mut state = sample_populated_state();
+    // Append a Stream share alongside Web (`photos`), Folder (`wiki`), and Game (`mc`).
+    state.snapshot.dashboard.pens[0].shares.push(AdminShareView {
+        share_slug: "rpc".to_owned(),
+        fqdn: "rpc--homepen.p.example.net".to_owned(),
+        display_name: "RPC Stream".to_owned(),
+        kind: HostShareKind::Stream,
+        game_proto: None,
+        default_port: None,
+        stream_http_identity: true,
+        stream_allow_relay: false,
+        host_pubkey_hex: "aa".repeat(32),
+        host_device_name: "nas-box".to_owned(),
+        hosted_by_this_device: false,
+        upstream_target: None,
+        cert_status: None,
+    });
+    // Default landing focus is `[1] Pens` (`Pen Overview`).
+    state.focus = FocusPanel::Pens;
+
+    let (term, out) = render_with_output_to_terminal(140, 40, &state, &theme);
+    let text = buffer_text(&term);
+    assert!(!text.contains('\x1b'));
+    assert!(text.contains("Shares (4):"), "overview:\n{text}");
+    assert!(
+        text.contains("hogman game connect --pen homepen mc"),
+        "Game share must render CLI command:\n{text}"
+    );
+    assert!(
+        text.contains("hogman dial --pen homepen rpc"),
+        "Stream share must render dial command:\n{text}"
+    );
+    assert!(
+        !text.contains("https://mc--homepen"),
+        "Game share must NEVER emit https:// URL:\n{text}"
+    );
+    assert!(
+        !text.contains("https://rpc--homepen"),
+        "Stream share must NEVER emit https:// URL:\n{text}"
+    );
+
+    // Exactly 2 OSC 8 links (Web `photos` + Folder `wiki`), NEVER Game or Stream!
+    let link_urls: Vec<&str> = out.links.iter().map(|l| l.url.as_str()).collect();
+    assert_eq!(
+        link_urls,
+        vec![
+            "https://photos--homepen.p.example.net",
+            "https://wiki--homepen.p.example.net",
+        ]
+    );
+    // Every OSC 8 link must align 1:1 with the exact rendered cells in the buffer.
+    let rows = buffer_rows(&term);
+    for link in &out.links {
+        let target_row = &rows[usize::from(link.y)];
+        let col_slice: String = target_row.chars().skip(usize::from(link.x)).collect();
+        assert!(
+            col_slice.starts_with(&link.url),
+            "Pen Overview OSC 8 link at ({}, {}) must align with {:?}, got row {:?}",
+            link.x,
+            link.y,
+            link.url,
+            target_row
+        );
+    }
+
+    // Opening ANY modal must clear all Pen Overview OSC 8 links unconditionally.
+    state.open_modal_at(ModalState::Help, now);
+    let (term_modal, out_modal) = render_with_output_to_terminal(140, 40, &state, &theme);
+    assert!(
+        out_modal.links.is_empty(),
+        "open modal must clear Pen Overview OSC 8 links: {:?}",
+        out_modal.links
+    );
+    assert!(!buffer_text(&term_modal).contains('\x1b'));
+}
+
 // ---------------------------------------------------------------------------
 // 4. B1 Invariant: 6-Digit SAS Hidden in Passive View, Shown Only in ApproveKnock
 // ---------------------------------------------------------------------------

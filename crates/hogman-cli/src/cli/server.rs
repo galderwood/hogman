@@ -6,7 +6,7 @@ use std::path::Path;
 
 use anyhow::bail;
 
-use crate::config::{load_config, resolve_effective_pen_arg};
+use crate::config::load_config;
 use crate::ops::{
     ServerDeviceCandidate, ServerTargetResolution, prepare_server_target_candidates, resolve_pen,
     server_disable, server_enable,
@@ -16,7 +16,7 @@ use crate::state::{ClientStore, SessionDeviceKeychains};
 use super::knock::{ApprovePromptIo, StdApproveIo};
 use super::owner_unlock::{PasswordSource, reconcile_and_unlock_pen_record};
 use super::style;
-use super::terminal::sanitize_cli_display;
+use super::terminal::{resolve_effective_pen_or_pick_with_io, sanitize_cli_display};
 use super::{CliContext, ServerCommand, note_implicit_pen};
 
 pub(super) async fn run_server(ctx: &CliContext, action: ServerCommand) -> anyhow::Result<()> {
@@ -62,7 +62,15 @@ async fn run_server_with_io<IO: ApprovePromptIo>(
         } => {
             let mut store = ClientStore::open(ctx.state_dir.clone())?;
             let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
-            let resolved = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
+            let resolved = resolve_effective_pen_or_pick_with_io(
+                &store,
+                &ctx.config,
+                pen.as_deref(),
+                true,
+                ctx.json || !interactive,
+                ctx.password_file.as_deref(),
+                io,
+            )?;
             note_implicit_pen(ctx, &resolved);
             if let Ok(rec) = resolve_pen(&store, &resolved.pen) {
                 let gid = rec.group_id;
@@ -140,7 +148,15 @@ async fn run_server_with_io<IO: ApprovePromptIo>(
         } => {
             let mut store = ClientStore::open(ctx.state_dir.clone())?;
             let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
-            let resolved = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
+            let resolved = resolve_effective_pen_or_pick_with_io(
+                &store,
+                &ctx.config,
+                pen.as_deref(),
+                true,
+                ctx.json || !interactive,
+                ctx.password_file.as_deref(),
+                io,
+            )?;
             note_implicit_pen(ctx, &resolved);
             if let Ok(rec) = resolve_pen(&store, &resolved.pen) {
                 let gid = rec.group_id;

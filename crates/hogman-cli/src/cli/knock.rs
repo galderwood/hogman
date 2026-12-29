@@ -21,7 +21,7 @@ use hogman_dag::{
 use url::Url;
 use zeroize::Zeroizing;
 
-use crate::config::{load_config, resolve_effective_pen_arg};
+use crate::config::load_config;
 use crate::ops::load_or_hydrate_directory;
 use crate::ops::pobox_door::{
     DEFAULT_KNOCK_POLL_INTERVAL, DEFAULT_KNOCK_WAIT_DURATION, KNOCK_WAIT_TIMEOUT_MANUAL_SYNC_MSG,
@@ -45,10 +45,12 @@ use crate::state::{
 use super::DEFAULT_REGISTRY_URL;
 use super::style;
 use super::terminal::{
-    MAX_SECRET_LINE_BYTES, NoEchoGuard, prompt_device_name_proposal_with_io,
-    propose_default_device_name_with_config, read_bounded_secret_line,
+    MAX_SECRET_LINE_BYTES, NoEchoGuard, persist_identity_defaults_best_effort,
+    prompt_device_name_proposal_with_io, prompt_handle_with_default_io,
+    propose_default_device_name_with_store_and_config,
+    propose_default_handle_with_store_and_config, read_bounded_secret_line, read_os_user_env,
     read_secret_line_with_active_guard, resolve_default_device_name_non_interactive,
-    sanitize_cli_display,
+    resolve_effective_pen_or_pick_with_io, sanitize_cli_display,
 };
 
 /// Abstract terminal I/O channel for interactive onboarding commands so prompts never hold
@@ -62,6 +64,9 @@ pub trait ApprovePromptIo {
     }
     fn is_interactive(&self) -> bool {
         false
+    }
+    fn is_prompt_tty(&self) -> bool {
+        self.is_interactive()
     }
     fn is_stderr_tty(&self) -> bool {
         false
@@ -79,6 +84,10 @@ pub(super) struct StdApproveIo;
 impl ApprovePromptIo for StdApproveIo {
     fn is_interactive(&self) -> bool {
         io::stdin().is_terminal()
+    }
+
+    fn is_prompt_tty(&self) -> bool {
+        io::stdin().is_terminal() && io::stderr().is_terminal()
     }
 
     fn is_stderr_tty(&self) -> bool {
@@ -264,6 +273,45 @@ where
     }
 }
 
+fn format_open_door_handoff(
+    opened: &OpenedPoboxDoor,
+    header_line: &str,
+    use_color: bool,
+) -> String {
+    let you_run_line = match opened.door_kind {
+        DoorKind::JoinPen => {
+            "hogman approve (or press 'a' in hogman vt100) to match the 6-digit code"
+        }
+        DoorKind::AddOwnDevice => {
+            "hogman device add (or press 'a' in hogman vt100) to match the 6-digit code and forward to the owner"
+        }
+    };
+    format!(
+        "{header_line}\n\nSend this door key to the person/device joining:\n\n  {}\n\nThey run: hogman knock (paste the key at the prompt, then send you their 6-digit verify code)\nYou run:  {you_run_line}\nClose:    hogman close\n",
+        style::code(&opened.door_key, use_color),
+    )
+}
+
+/// Formats the post-approval `"Next steps:"` block printed at the end of human `hogman knock`
+/// once the join request has been approved (`#6101`).
+pub(crate) fn format_knock_approved_next_steps(
+    pen_slug: &str,
+    active_pen_count: usize,
+    use_color: bool,
+) -> String {
+    let safe_slug = sanitize_cli_display(pen_slug);
+    let styled_slug = style::pen_name(&safe_slug, use_color);
+    let multi_pen_note = if active_pen_count > 1 {
+        " (new pens start OFF by default in the extension)"
+    } else {
+        ""
+    };
+    format!(
+        "\n{}\n  - Click the Hogman icon in your browser toolbar and toggle '{styled_slug}' ON to open shared apps{multi_pen_note}.\n  - Run 'hogman vt100' for your live pen dashboard (members, shares, messages), or 'hogman share list --pen {safe_slug}' for URLs.\n",
+        style::heading("Next steps:", use_color),
+    )
+}
+
 fn format_open_door_json(opened: &OpenedPoboxDoor) -> anyhow::Result<String> {
     Ok(serde_json::to_string_pretty(&serde_json::json!({
         "door_id": hex::encode(opened.door_id),
@@ -319,7 +367,15 @@ pub(super) async fn run_pobox_open_with_password_file<IO: ApprovePromptIo>(
     let keychain = SessionDeviceKeychains::open(state_dir)?;
     let _ = sweep_expired_doors(&store, &keychain)?;
     let config = load_config(state_dir, allow_insecure_http)?;
-    let resolved = resolve_effective_pen_arg(&store, &config, pen, true)?;
+    let resolved = resolve_effective_pen_or_pick_with_io(
+        &store,
+        &config,
+        pen,
+        true,
+        json,
+        password_file,
+        io,
+    )?;
     let ttl_secs = parse_pobox_door_ttl(duration)?;
 
     // Pre-unlock password-sealed owner vault BEFORE starting the stderr spinner so the
@@ -369,11 +425,11 @@ pub(super) async fn run_pobox_open_with_password_file<IO: ApprovePromptIo>(
             format!("up to {} pending", opened.max_drops)
         };
         let use_color = io.use_stdout_color();
-        io.write_output(&format!(
-            "Pen '{}' is now open to {kind_label} (auto-closes in {dur_label}, {cap_label}).\n\n  Door key: {}\n\nRun 'hogman approve' to review requests, or 'hogman close' to stop accepting requests.\n",
+        let header_line = format!(
+            "Pen '{}' is now open to {kind_label} (auto-closes in {dur_label}, {cap_label}).",
             style::pen_name(&sanitize_cli_display(&opened.pen_slug), use_color),
-            style::code(&opened.door_key, use_color),
-        ))?;
+        );
+        io.write_output(&format_open_door_handoff(&opened, &header_line, use_color))?;
     }
     Ok(opened)
 }
@@ -391,7 +447,8 @@ pub async fn run_pobox_open_show<IO: ApprovePromptIo>(
     let keychain = open_device_keychains(state_dir)?;
     let _ = sweep_expired_doors(&store, &keychain)?;
     let config = load_config(state_dir, allow_insecure_http)?;
-    let resolved = resolve_effective_pen_arg(&store, &config, pen, true)?;
+    let resolved =
+        resolve_effective_pen_or_pick_with_io(&store, &config, pen, true, json, None, io)?;
     let rec = resolve_pen(&store, &resolved.pen)?.clone();
 
     let now_unix = unix_now_secs();
@@ -493,11 +550,11 @@ pub async fn run_pobox_open_show<IO: ApprovePromptIo>(
             format!("up to {} pending", opened.max_drops)
         };
         let use_color = io.use_stdout_color();
-        io.write_output(&format!(
-            "Pen '{}' has an open door for {kind_label} ({rem_label} left, {cap_label}).\n\n  Door key: {}\n\nRun 'hogman approve' to review requests, or 'hogman close' to stop accepting requests.\n",
+        let header_line = format!(
+            "Pen '{}' has an open door for {kind_label} ({rem_label} left, {cap_label}).",
             style::pen_name(&sanitize_cli_display(&opened.pen_slug), use_color),
-            style::code(&opened.door_key, use_color),
-        ))?;
+        );
+        io.write_output(&format_open_door_handoff(&opened, &header_line, use_color))?;
     }
     Ok(opened)
 }
@@ -604,7 +661,15 @@ pub(super) async fn run_pobox_close_with_password_file<IO: ApprovePromptIo>(
             hogman_dag::GroupId::from_hex(&entry.group_id_hex)?
         } else {
             let config = load_config(state_dir, allow_insecure_http)?;
-            let resolved = resolve_effective_pen_arg(&store, &config, None, true)?;
+            let resolved = resolve_effective_pen_or_pick_with_io(
+                &store,
+                &config,
+                None,
+                true,
+                json,
+                password_file,
+                io,
+            )?;
             resolve_pen(&store, &resolved.pen)?.group_id
         };
         if door_close_may_need_owner_key(&keychain, group_id, &door_id) {
@@ -924,14 +989,13 @@ pub async fn run_pobox_knock<IO: ApprovePromptIo>(
         io.read_secret_line(false)?
             .ok_or_else(|| anyhow::anyhow!("canceled (empty door key on stdin)"))?
     } else if let Some(key) = door_key_arg {
-        let warn_prefix = format!("{} ", style::warn("Warning:", io.use_stderr_color()));
-        let wrapped = style::wrap_indented(
-            "passing a door key as an argument may expose it via /proc/<pid>/cmdline and shell history; prefer --stdin or the interactive prompt.",
-            style::WRAP_WIDTH,
-            &warn_prefix,
-            "         ",
-        );
-        io.write_prompt(&format!("{wrapped}\n"))?;
+        io.write_prompt(&format!(
+            "{}\n",
+            style::dim(
+                "Tip: run 'hogman knock' without the key (or --stdin) to avoid shell history.",
+                io.use_stderr_color(),
+            )
+        ))?;
         Zeroizing::new(key.to_owned())
     } else {
         io.write_prompt("Door key (hgd1....): ")?;
@@ -940,26 +1004,21 @@ pub async fn run_pobox_knock<IO: ApprovePromptIo>(
     };
     let trimmed_key = door_key.trim_matches(|c: char| c.is_ascii_whitespace());
 
+    let interactive = !stdin && io.is_interactive() && !json;
+    let os_user = read_os_user_env();
+    let default_handle =
+        propose_default_handle_with_store_and_config(Some(&store), &config, os_user.as_deref());
     let effective_handle = match handle {
         Some(h) => h.to_owned(),
-        None => {
-            io.write_prompt("Your handle: ")?;
-            let Some(line) = io.read_line()? else {
-                bail!("canceled (EOF)");
-            };
-            line.trim().to_owned()
-        }
+        None => prompt_handle_with_default_io(default_handle.as_deref(), io)?,
     };
+    let proposal = propose_default_device_name_with_store_and_config(Some(&store), &config);
     let effective_device_name = match device_name {
         Some(d) => normalize_and_validate_device_name(d)?,
         None if stdin || !io.is_interactive() => {
-            let proposal = propose_default_device_name_with_config(&config);
             resolve_default_device_name_non_interactive(&proposal)?
         }
-        None => {
-            let proposal = propose_default_device_name_with_config(&config);
-            prompt_device_name_proposal_with_io(&proposal, io)?
-        }
+        None => prompt_device_name_proposal_with_io(&proposal, io)?,
     };
 
     let registry_url = match registry_override {
@@ -982,6 +1041,14 @@ pub async fn run_pobox_knock<IO: ApprovePromptIo>(
         allow_insecure_http,
     )
     .await?;
+
+    persist_identity_defaults_best_effort(
+        state_dir,
+        allow_insecure_http,
+        &effective_handle,
+        &effective_device_name,
+        interactive,
+    );
 
     if json {
         io.write_prompt(&format!("Verification code: {}\n", submitted.sas))?;
@@ -1073,7 +1140,8 @@ pub async fn run_pobox_device_add<IO: ApprovePromptIo>(
     let keychain = open_device_keychains(state_dir)?;
     let _ = sweep_expired_doors(&store, &keychain)?;
     let config = load_config(state_dir, allow_insecure_http)?;
-    let resolved = resolve_effective_pen_arg(&store, &config, pen, true)?;
+    let resolved =
+        resolve_effective_pen_or_pick_with_io(&store, &config, pen, true, json, None, io)?;
     let rec = resolve_pen(&store, &resolved.pen)?.clone();
     let client =
         RegistryClient::for_state_dir(state_dir, rec.registry_url.clone(), allow_insecure_http)?;
@@ -1230,7 +1298,15 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
     let keychain = SessionDeviceKeychains::open(state_dir)?;
     let _ = sweep_expired_doors(&store, &keychain)?;
     let config = load_config(state_dir, allow_insecure_http)?;
-    let resolved = resolve_effective_pen_arg(&store, &config, pen, true)?;
+    let resolved = resolve_effective_pen_or_pick_with_io(
+        &store,
+        &config,
+        pen,
+        true,
+        json,
+        password_file,
+        io,
+    )?;
     let rec = resolve_pen(&store, &resolved.pen)?.clone();
     let pw_source = super::owner_unlock::PasswordSource::InteractiveOrFile {
         password_file,
@@ -1254,6 +1330,8 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
 
     let mut approved_count = 0usize;
     let mut shown_any_prompt = false;
+    let mut has_open_join_door = false;
+    let mut emitted_any_action = false;
 
     // 1. Open `JoinPen` door drops.
     let door_ids: Vec<[u8; POBOX_ID_LEN]> = match door_id_hex {
@@ -1363,6 +1441,7 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
                 {
                     Ok(Some(_dir_seq)) => {
                         stale_or_invalid_drop_ids.push(drop.drop_id);
+                        emitted_any_action = true;
                         if !json {
                             io.write_output(&format!(
                                 "Backfilled directory entry for '{}' ({}).\n",
@@ -1490,6 +1569,9 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
             }
         }
 
+        if batch.door_kind == DoorKind::JoinPen && !door_closed {
+            has_open_join_door = true;
+        }
         if !door_closed
             && !stale_or_invalid_drop_ids.is_empty()
             && let Err(err) = ack_pobox_door_drops(
@@ -1564,6 +1646,7 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
                 device_name,
                 ..
             } => {
+                emitted_any_action = true;
                 if !json {
                     io.write_output(&format!(
                         "Backfilled directory entry for '{}' ({}) and acknowledged.\n",
@@ -1575,6 +1658,18 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
             OwnerRequestAction::AutoAckedAlreadyPresent { .. }
             | OwnerRequestAction::AutoAckedRevoked { .. } => {}
         }
+    }
+
+    if !json && !shown_any_prompt && approved_count == 0 && !emitted_any_action {
+        let safe_slug = sanitize_cli_display(&rec.pen_slug);
+        let hint = if has_open_join_door {
+            "Run 'hogman open --show' to view your active door key."
+        } else {
+            "Run 'hogman open' to open a door."
+        };
+        io.write_output(&format!(
+            "No pending join requests for pen '{safe_slug}'.\n{hint}\n"
+        ))?;
     }
 
     Ok(approved_count)
@@ -3623,5 +3718,467 @@ mod tests {
                 && loop2_err.to_string().contains("hogman approve"),
             "unexpected Loop 2 EOF error: {loop2_err}"
         );
+    }
+
+    #[tokio::test]
+    async fn open_and_open_show_emit_role_accurate_handoff_for_join_pen_and_add_own_device() {
+        let fx = setup_local_pen_fixture().await;
+        let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
+
+        // 1. Owner (`DoorKind::JoinPen`): `open` and `open --show` print explicit handoff with `hogman approve`.
+        let mut open_io = ScriptedIo::new(&[]);
+        let opened = run_pobox_open(
+            fx.owner_dir.path(),
+            true,
+            false,
+            Some("farm"),
+            Some("10m"),
+            Some(5),
+            &mut open_io,
+        )
+        .await
+        .unwrap();
+        assert!(
+            open_io
+                .output
+                .contains("Pen 'farm' is now open to join requests (auto-closes in 10m, up to 5 pending)."),
+            "open output:\n{}",
+            open_io.output
+        );
+        assert!(
+            open_io
+                .output
+                .contains("Send this door key to the person/device joining:\n\n  "),
+            "open output:\n{}",
+            open_io.output
+        );
+        assert!(open_io.output.contains(&*opened.door_key));
+        assert!(
+            open_io.output.contains(
+                "They run: hogman knock (paste the key at the prompt, then send you their 6-digit verify code)"
+            ),
+            "open output:\n{}",
+            open_io.output
+        );
+        assert!(
+            open_io.output.contains(
+                "You run:  hogman approve (or press 'a' in hogman vt100) to match the 6-digit code"
+            ),
+            "open output:\n{}",
+            open_io.output
+        );
+        assert!(open_io.output.contains("Close:    hogman close"));
+
+        let mut show_io = ScriptedIo::new(&[]);
+        run_pobox_open_show(fx.owner_dir.path(), true, false, Some("farm"), &mut show_io)
+            .await
+            .unwrap();
+        assert!(
+            show_io
+                .output
+                .contains("Pen 'farm' has an open door for join requests"),
+            "open --show output:\n{}",
+            show_io.output
+        );
+        assert!(
+            show_io.output.contains(
+                "You run:  hogman approve (or press 'a' in hogman vt100) to match the 6-digit code"
+            ),
+            "open --show output:\n{}",
+            show_io.output
+        );
+
+        // 2. Non-owner member (`DoorKind::AddOwnDevice`): `You run:` directs to `hogman device add`, NOT `hogman approve`.
+        let member_dir = LocalTestDir::new("handoff-member");
+        let mut m_store = ClientStore::open(member_dir.path().to_path_buf()).unwrap();
+        let m_kc = open_device_keychains(member_dir.path()).unwrap();
+        submit_pobox_knock(
+            &mut m_store,
+            &m_kc,
+            &client,
+            &opened.door_key,
+            "alice",
+            "alice-box",
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+        let mut approve_io = ScriptedIo::new(&["y"]);
+        assert_eq!(
+            run_pobox_approve(
+                fx.owner_dir.path(),
+                true,
+                false,
+                Some("farm"),
+                None,
+                false,
+                &mut approve_io,
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        crate::ops::sync_pen_once(&mut m_store, &m_kc, "farm", None, false, true)
+            .await
+            .unwrap();
+
+        let mut m_open_io = ScriptedIo::new(&[]);
+        let m_opened = run_pobox_open(
+            member_dir.path(),
+            true,
+            false,
+            Some("farm"),
+            Some("10m"),
+            None,
+            &mut m_open_io,
+        )
+        .await
+        .unwrap();
+        assert_eq!(m_opened.door_kind, DoorKind::AddOwnDevice);
+        assert!(
+            m_open_io.output.contains(
+                "You run:  hogman device add (or press 'a' in hogman vt100) to match the 6-digit code and forward to the owner"
+            ),
+            "member open output:\n{}",
+            m_open_io.output
+        );
+        assert!(!m_open_io.output.contains("hogman approve"));
+
+        let mut m_show_io = ScriptedIo::new(&[]);
+        run_pobox_open_show(member_dir.path(), true, false, Some("farm"), &mut m_show_io)
+            .await
+            .unwrap();
+        assert!(
+            m_show_io.output.contains(
+                "You run:  hogman device add (or press 'a' in hogman vt100) to match the 6-digit code and forward to the owner"
+            ),
+            "member open --show output:\n{}",
+            m_show_io.output
+        );
+        assert!(!m_show_io.output.contains("hogman approve"));
+    }
+
+    #[tokio::test]
+    async fn approve_zero_pending_prints_contextual_hint_and_keeps_json_clean() {
+        let fx = setup_local_pen_fixture().await;
+
+        // 1. No open join door, human mode: suggests `hogman open`.
+        let mut no_door_io = ScriptedIo::new(&[]);
+        assert_eq!(
+            run_pobox_approve(
+                fx.owner_dir.path(),
+                true,
+                false,
+                Some("farm"),
+                None,
+                false,
+                &mut no_door_io,
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            no_door_io.output,
+            "No pending join requests for pen 'farm'.\nRun 'hogman open' to open a door.\n"
+        );
+
+        // 2. No open join door, `--json`: emits zero non-JSON prose.
+        let mut no_door_json_io = ScriptedIo::new(&[]);
+        assert_eq!(
+            run_pobox_approve(
+                fx.owner_dir.path(),
+                true,
+                true,
+                Some("farm"),
+                None,
+                false,
+                &mut no_door_json_io,
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        assert!(
+            no_door_json_io.output.is_empty(),
+            "approve --json with 0 pending must emit no prose: {:?}",
+            no_door_json_io.output
+        );
+
+        // 3. Open join door with 0 drops, human mode: suggests `hogman open --show`.
+        let mut open_io = ScriptedIo::new(&[]);
+        let _opened = run_pobox_open(
+            fx.owner_dir.path(),
+            true,
+            false,
+            Some("farm"),
+            Some("10m"),
+            Some(5),
+            &mut open_io,
+        )
+        .await
+        .unwrap();
+
+        let mut with_door_io = ScriptedIo::new(&[]);
+        assert_eq!(
+            run_pobox_approve(
+                fx.owner_dir.path(),
+                true,
+                false,
+                Some("farm"),
+                None,
+                false,
+                &mut with_door_io,
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            with_door_io.output,
+            "No pending join requests for pen 'farm'.\nRun 'hogman open --show' to view your active door key.\n"
+        );
+
+        // 4. Open join door with 0 drops, `--json`: stays clean.
+        let mut with_door_json_io = ScriptedIo::new(&[]);
+        assert_eq!(
+            run_pobox_approve(
+                fx.owner_dir.path(),
+                true,
+                true,
+                Some("farm"),
+                None,
+                false,
+                &mut with_door_json_io,
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        assert!(with_door_json_io.output.is_empty());
+    }
+
+    #[test]
+    fn knock_approved_next_steps_handles_single_and_multi_pen_extension_hint() {
+        let single = format_knock_approved_next_steps("myfarm", 1, false);
+        assert!(!single.contains('\x1b'));
+        assert!(single.contains("Next steps:"));
+        assert!(single.contains("toggle 'myfarm' ON"));
+        assert!(!single.contains("new pens start OFF by default in the extension"));
+        assert!(single.contains("hogman vt100"));
+        assert!(single.contains("hogman share list --pen myfarm"));
+
+        let multi = format_knock_approved_next_steps("secondpen", 2, false);
+        assert!(multi.contains("toggle 'secondpen' ON"));
+        assert!(multi.contains(" (new pens start OFF by default in the extension)"));
+        assert!(multi.contains("hogman share list --pen secondpen"));
+
+        let hostile = format_knock_approved_next_steps("pen\x1b[31m", 1, false);
+        assert!(!hostile.contains('\x1b'));
+        assert!(hostile.contains("\\u{1b}"));
+    }
+
+    #[tokio::test]
+    async fn knock_positional_door_key_prints_compact_tip_without_proc_jargon() {
+        let fx = setup_local_pen_fixture().await;
+        let mut open_io = ScriptedIo::new(&[]);
+        let opened = run_pobox_open(
+            fx.owner_dir.path(),
+            true,
+            true,
+            Some("farm"),
+            Some("10m"),
+            Some(5),
+            &mut open_io,
+        )
+        .await
+        .unwrap();
+
+        let joiner_dir = LocalTestDir::new("argv-tip");
+        let mut knock_io = ScriptedIo::new(&[]);
+        let _ = run_pobox_knock(
+            joiner_dir.path(),
+            true,
+            false,
+            Some(&opened.door_key),
+            false,
+            Some("alice"),
+            Some("alice-laptop"),
+            false,
+            true,
+            false,
+            Some(fx.registry_url.clone()),
+            None,
+            None,
+            &mut knock_io,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            knock_io.prompts,
+            "Tip: run 'hogman knock' without the key (or --stdin) to avoid shell history.\n"
+        );
+        assert!(!knock_io.prompts.contains("/proc"));
+        assert!(!knock_io.prompts.contains("cmdline"));
+        assert!(!knock_io.prompts.contains("Warning:"));
+    }
+
+    #[tokio::test]
+    async fn knock_reuses_chosen_handle_and_device_name_on_second_pen_and_survives_readonly_config()
+    {
+        let fx1 = setup_local_pen_fixture().await;
+        let fx2 = setup_local_pen_fixture().await;
+
+        let mut o1 = ScriptedIo::new(&[]);
+        let door1 = run_pobox_open(
+            fx1.owner_dir.path(),
+            true,
+            true,
+            Some("farm"),
+            Some("10m"),
+            Some(5),
+            &mut o1,
+        )
+        .await
+        .unwrap();
+
+        let mut o2 = ScriptedIo::new(&[]);
+        let door2 = run_pobox_open(
+            fx2.owner_dir.path(),
+            true,
+            true,
+            Some("farm"),
+            Some("10m"),
+            Some(5),
+            &mut o2,
+        )
+        .await
+        .unwrap();
+
+        let joiner_dir = LocalTestDir::new("reuse-identity");
+
+        // Pen #1: interactive knock typing custom handle + non-hostname device name.
+        let mut k1_io = ScriptedIo::new_interactive(&[
+            &door1.door_key,
+            "externaldev\n",
+            "workstation-99\n",
+        ]);
+        run_pobox_knock(
+            joiner_dir.path(),
+            true,
+            false,
+            None,
+            false,
+            None,
+            None,
+            false,
+            true,
+            false,
+            Some(fx1.registry_url.clone()),
+            None,
+            None,
+            &mut k1_io,
+        )
+        .await
+        .unwrap();
+
+        let saved_cfg = load_config(joiner_dir.path(), true).unwrap();
+        assert_eq!(saved_cfg.default_handle.as_deref(), Some("externaldev"));
+        assert_eq!(saved_cfg.device_name.as_deref(), Some("workstation-99"));
+
+        // Pen #2: pressing Enter at handle & device-name prompts reuses pen #1 choices!
+        let mut k2_io = ScriptedIo::new_interactive(&[&door2.door_key, "\n", "\n"]);
+        let (submitted2, _) = run_pobox_knock(
+            joiner_dir.path(),
+            true,
+            false,
+            None,
+            false,
+            None,
+            None,
+            false,
+            true,
+            false,
+            Some(fx2.registry_url.clone()),
+            None,
+            None,
+            &mut k2_io,
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            k2_io.prompts.contains("Your handle [externaldev]: "),
+            "prompts={}",
+            k2_io.prompts
+        );
+        assert!(
+            k2_io.prompts.contains("Device name [workstation-99]: "),
+            "prompts={}",
+            k2_io.prompts
+        );
+
+        let owner2_kc = open_device_keychains(fx2.owner_dir.path()).unwrap();
+        let client2 = RegistryClient::new(fx2.registry_url.clone(), true).unwrap();
+        let batch2 =
+            fetch_and_verify_door_drops(&owner2_kc, &client2, &fx2.sk_owner, &door2.door_id)
+                .await
+                .unwrap();
+        assert_eq!(batch2.drops.len(), 1);
+        assert_eq!(batch2.drops[0].knock.handle, "externaldev");
+        assert_eq!(batch2.drops[0].knock.device_name, "workstation-99");
+        assert_eq!(batch2.drops[0].knock.pk_device, submitted2.device_pubkey);
+
+        // Read-only `0400` config.json MUST NOT fail an already-committed `knock`.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let cfg_file = crate::config::config_path(joiner_dir.path());
+            std::fs::set_permissions(&cfg_file, std::fs::Permissions::from_mode(0o400)).unwrap();
+
+            let fx3 = setup_local_pen_fixture().await;
+            let mut o3 = ScriptedIo::new(&[]);
+            let door3 = run_pobox_open(
+                fx3.owner_dir.path(),
+                true,
+                true,
+                Some("farm"),
+                Some("10m"),
+                Some(5),
+                &mut o3,
+            )
+            .await
+            .unwrap();
+
+            let mut k3_io = ScriptedIo::new_interactive(&[
+                &door3.door_key,
+                "otherdev\n",
+                "other-box\n",
+            ]);
+            run_pobox_knock(
+                joiner_dir.path(),
+                true,
+                false,
+                None,
+                false,
+                None,
+                None,
+                false,
+                true,
+                false,
+                Some(fx3.registry_url.clone()),
+                None,
+                None,
+                &mut k3_io,
+            )
+            .await
+            .expect("read-only 0400 config.json must not fail knock");
+
+            let reloaded = load_config(joiner_dir.path(), true).unwrap();
+            assert_eq!(reloaded.default_handle.as_deref(), Some("externaldev"));
+            assert_eq!(reloaded.device_name.as_deref(), Some("workstation-99"));
+        }
     }
 }

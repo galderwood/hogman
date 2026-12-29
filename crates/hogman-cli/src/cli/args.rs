@@ -309,11 +309,15 @@ pub enum Commands {
         action: MemberCommand,
     },
 
-    /// Manage pen-level settings (default pen, relays, deletion, and delete cancellation).
+    /// Manage pens and pen-level settings (list, default pen, relays, deletion, and delete cancellation).
     Pen {
         #[command(subcommand)]
         action: PenCommand,
     },
+
+    /// List locally configured pens (alias for `hogman pen list`, read-only).
+    #[command(hide = true)]
+    Pens,
 
     /// Leave a pen and securely wipe local keys, shares, and state on this device.
     Leave {
@@ -1235,6 +1239,10 @@ pub struct ShareArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum PenCommand {
+    /// List locally configured pens, active status, default marker, and member/share counts (read-only).
+    #[command(visible_alias = "ls")]
+    List,
+
     /// Set, inspect, or clear the default pen in `~/.hogman/config.json`.
     Use {
         /// Active pen slug to set as the default pen.

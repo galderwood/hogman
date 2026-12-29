@@ -20,7 +20,6 @@ use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
 use hogman_net::transport::PeerEndpointAddr;
 
 use crate::browser_setup::BrowserSetupEnv;
-use crate::config::resolve_effective_pen_arg;
 use crate::daemon::{
     DaemonConfig, DaemonLockGuard, DaemonRuntime, RotatingDaemonLog, default_ipc_socket_path,
     is_daemon_lock_held,
@@ -107,8 +106,7 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
                 );
             }
             let mut store = ClientStore::open(ctx.state_dir.clone())?;
-            let resolved_pen =
-                resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
+            let resolved_pen = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
             let pen_target = parse_pen_target(&resolved_pen.pen)?;
 
             let (resolved_fqdn, peer_pk, effective_proto, advisory_default_port) = if let Some(

@@ -401,6 +401,7 @@ fn load_payload_bytes(source: &MsgPayloadSource, max_bytes: usize) -> anyhow::Re
 
 /// CLI entrypoint for `hogman msg` (handle DM / SecretDrop OR `--peer` / `--app` single-device).
 pub(super) async fn run_msg(ctx: &CliContext, cmd: MsgCommandArgs) -> anyhow::Result<()> {
+    let reads_stdin = cmd.stdin;
     let parsed = parse_msg_invocation(
         cmd.args,
         cmd.peer,
@@ -489,7 +490,11 @@ pub(super) async fn run_msg(ctx: &CliContext, cmd: MsgCommandArgs) -> anyhow::Re
 
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
     let keychain = open_hot_keychain(&ctx.state_dir)?;
-    let resolved_pen = resolve_effective_pen_arg(&store, &ctx.config, cmd.pen.as_deref(), true)?;
+    let resolved_pen = if reads_stdin {
+        resolve_effective_pen_arg(&store, &ctx.config, cmd.pen.as_deref(), true)?
+    } else {
+        ctx.resolve_effective_pen_or_pick(&store, cmd.pen.as_deref(), true)?
+    };
     note_implicit_pen(ctx, &resolved_pen);
     let rec = resolve_pen(&store, &resolved_pen.pen)?.clone();
     let now_unix = unix_now_secs();
@@ -611,7 +616,7 @@ pub(super) async fn run_shout(
 ) -> anyhow::Result<()> {
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
     let keychain = open_hot_keychain(&ctx.state_dir)?;
-    let resolved_pen = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
+    let resolved_pen = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
     note_implicit_pen(ctx, &resolved_pen);
     let rec = resolve_pen(&store, &resolved_pen.pen)?.clone();
     let now_unix = unix_now_secs();
@@ -683,7 +688,7 @@ pub(super) async fn run_inbox(
 ) -> anyhow::Result<()> {
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
     let keychain = open_hot_keychain(&ctx.state_dir)?;
-    let resolved_pen = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
+    let resolved_pen = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
     note_implicit_pen(ctx, &resolved_pen);
     let rec = resolve_pen(&store, &resolved_pen.pen)?.clone();
     let now_unix = unix_now_secs();
@@ -889,7 +894,7 @@ pub(super) async fn run_inbox_read_secret(
     let msg_id = parse_msg_id_hex(&msg_id_hex)?;
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
     let keychain = open_hot_keychain(&ctx.state_dir)?;
-    let resolved_pen = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
+    let resolved_pen = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
     note_implicit_pen(ctx, &resolved_pen);
     let rec = resolve_pen(&store, &resolved_pen.pen)?.clone();
     let now_unix = unix_now_secs();
@@ -1254,8 +1259,7 @@ pub(crate) async fn run_inbox_watch_to_writer<W: std::io::Write>(
     }
 
     let store_ro = ClientStore::open_readonly(ctx.state_dir.clone())?;
-    let resolved_pen =
-        resolve_effective_pen_arg(&store_ro, &ctx.config, args.pen.as_deref(), true)?;
+    let resolved_pen = ctx.resolve_effective_pen_or_pick(&store_ro, args.pen.as_deref(), true)?;
     note_implicit_pen(ctx, &resolved_pen);
     let rec = resolve_pen(&store_ro, &resolved_pen.pen)?.clone();
     if !matches!(rec.status, PenLifecycleStatus::Active) {
@@ -1424,7 +1428,7 @@ pub(super) async fn run_inbox_shouts(
     since: Option<String>,
 ) -> anyhow::Result<()> {
     let store = ClientStore::open_readonly(ctx.state_dir.clone())?;
-    let resolved_pen = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
+    let resolved_pen = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
     note_implicit_pen(ctx, &resolved_pen);
     let rec = resolve_pen(&store, &resolved_pen.pen)?.clone();
 
@@ -1590,7 +1594,7 @@ pub(super) async fn run_inbox_read_result(
     let msg_id_lower = hex::encode(msg_id);
 
     let store = ClientStore::open_readonly(ctx.state_dir.clone())?;
-    let resolved_pen = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
+    let resolved_pen = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
     note_implicit_pen(ctx, &resolved_pen);
     let rec = resolve_pen(&store, &resolved_pen.pen)?.clone();
     let sender_pk = resolve_inbox_sender_arg(&store, &rec, &sender_arg)?;
@@ -1636,7 +1640,7 @@ pub(super) async fn run_inbox_delete(
     let msg_id = parse_msg_id_hex(&msg_id_hex)?;
 
     let store = ClientStore::open_readonly(ctx.state_dir.clone())?;
-    let resolved_pen = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
+    let resolved_pen = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
     note_implicit_pen(ctx, &resolved_pen);
     let rec = resolve_pen(&store, &resolved_pen.pen)?.clone();
     let sender_pk = resolve_inbox_sender_arg(&store, &rec, &sender_arg)?;

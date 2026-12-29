@@ -10,7 +10,6 @@ use zeroize::Zeroizing;
 
 use hogman_dag::GroupId;
 
-use crate::config::resolve_effective_pen_arg;
 use crate::ops::{
     load_pending_owner_kem_keypair_opt, load_pending_owner_secret_key_opt, resolve_pen,
 };
@@ -168,7 +167,7 @@ fn run_key_lock(ctx: &CliContext, pen: Option<String>, all: bool) -> anyhow::Res
         }
         pairs.into_iter().map(|(_, gid)| gid).collect()
     } else {
-        let resolved = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
+        let resolved = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
         note_implicit_pen(ctx, &resolved);
         let rec = resolve_pen(&store, &resolved.pen)?;
         vec![rec.group_id]
@@ -434,7 +433,7 @@ fn run_key_passwd(ctx: &CliContext, pen: Option<String>, all: bool) -> anyhow::R
         }
         pairs.into_iter().map(|(_, gid)| gid).collect()
     } else {
-        let resolved = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
+        let resolved = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
         note_implicit_pen(ctx, &resolved);
         let rec = resolve_pen(&store, &resolved.pen)?;
         let info = vault.inspect_owner_state(rec.group_id)?;
@@ -630,7 +629,7 @@ fn run_key_unlock_to_file(
     }
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
     let vault = open_owner_vault(&ctx.state_dir)?;
-    let resolved = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
+    let resolved = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
     note_implicit_pen(ctx, &resolved);
     let rec = resolve_pen(&store, &resolved.pen)?.clone();
 

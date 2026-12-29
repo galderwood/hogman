@@ -858,7 +858,6 @@ async fn run_listen_remove(
 ) -> anyhow::Result<()> {
     use hogman_net::stream::validate_stream_service_slug;
 
-    use crate::config::resolve_effective_pen_arg;
     use crate::daemon::{
         DaemonIpcError, default_ipc_socket_path, reload_streams_via_daemon_ipc,
     };
@@ -868,7 +867,7 @@ async fn run_listen_remove(
     let service = validate_stream_service_slug(&service)?;
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
     let keychain = open_hot_keychain(&ctx.state_dir)?;
-    let resolved_pen = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
+    let resolved_pen = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
     let pen_target = parse_pen_target(&resolved_pen.pen)?;
     let (_rec, _state) = verify_pen_active_and_load_state(&mut store, &pen_target.pen_slug)?;
 
@@ -969,7 +968,6 @@ pub(super) async fn run_listen(ctx: &CliContext, args: StreamListenArgs) -> anyh
     use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
     use tokio_util::sync::CancellationToken;
 
-    use crate::config::resolve_effective_pen_arg;
     use crate::daemon::{
         DaemonIpcError, DaemonIpcRequest, DaemonLockGuard, LocalDialsFile,
         connect_stream_listen_via_daemon_ipc, default_dials_file_path, default_ipc_socket_path,
@@ -1072,7 +1070,7 @@ pub(super) async fn run_listen(ctx: &CliContext, args: StreamListenArgs) -> anyh
     }
 
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let resolved_pen = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
+    let resolved_pen = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
     let pen_target = parse_pen_target(&resolved_pen.pen)?;
     let (rec, state) = verify_pen_active_and_load_state(&mut store, &pen_target.pen_slug)?;
 
@@ -1725,7 +1723,6 @@ async fn run_dial_remove(
 ) -> anyhow::Result<()> {
     use hogman_net::stream::validate_stream_service_slug;
 
-    use crate::config::resolve_effective_pen_arg;
     use crate::daemon::{
         DaemonIpcError, LocalDialsFile, default_dials_file_path, default_ipc_socket_path,
         reload_dials_via_daemon_ipc,
@@ -1735,7 +1732,7 @@ async fn run_dial_remove(
 
     let name = validate_stream_service_slug(&name)?;
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let resolved_pen = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
+    let resolved_pen = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
     let pen_target = parse_pen_target(&resolved_pen.pen)?;
     let (rec, _state) = verify_pen_active_and_load_state(&mut store, &pen_target.pen_slug)?;
     drop(store);
@@ -1973,7 +1970,11 @@ pub(super) async fn run_dial(ctx: &CliContext, args: StreamDialArgs) -> anyhow::
     }
 
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
-    let resolved_pen = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
+    let resolved_pen = if parsed_bind.is_some() {
+        ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?
+    } else {
+        resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?
+    };
     let pen_target = parse_pen_target(&resolved_pen.pen)?;
     let (rec, state) = verify_pen_active_and_load_state(&mut store, &pen_target.pen_slug)?;
 

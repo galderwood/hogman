@@ -2406,7 +2406,7 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
     let root_help = root.render_help().to_string();
 
     // Hidden internal/plumbing commands MUST NOT appear in top-level `--help`.
-    for hidden_cmd in ["native-host", "daemon", "issue-grant", "hostd"] {
+    for hidden_cmd in ["native-host", "daemon", "issue-grant", "hostd", "pens"] {
         assert!(
             !root_help.contains(&format!("  {hidden_cmd}")),
             "hidden plumbing command {hidden_cmd:?} leaked into root --help:\n{root_help}"
@@ -2431,9 +2431,25 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
         "pen register must be hidden:\n{pen_help}"
     );
     assert!(
+        pen_help.contains("list"),
+        "pen list must be visible:\n{pen_help}"
+    );
+    assert!(
         pen_help.contains("use"),
         "pen use must be visible:\n{pen_help}"
     );
+    assert!(matches!(
+        Cli::try_parse_from(["hogman", "pen", "list"]).unwrap().command,
+        Commands::Pen { action: PenCommand::List }
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["hogman", "pen", "ls"]).unwrap().command,
+        Commands::Pen { action: PenCommand::List }
+    ));
+    assert!(matches!(
+        Cli::try_parse_from(["hogman", "pens"]).unwrap().command,
+        Commands::Pens
+    ));
     assert!(
         pen_help.contains("delete"),
         "pen delete must be visible:\n{pen_help}"
@@ -3572,6 +3588,7 @@ fn status_render_aligns_rows_dims_metadata_formats_delete_time_and_wraps_notices
                     ],
                 },
             ],
+            shares: Vec::new(),
             stream_service_count: None,
             pending_notices: vec![PendingNoticeStatusView {
                 kind: "new_member_device",
@@ -3758,6 +3775,7 @@ fn status_and_share_list_surface_orphaned_share_slugs_with_assign_hint() {
             dir_seq: 1,
             directory_etag: "1:2:1".to_owned(),
             members: Vec::new(),
+            shares: Vec::new(),
             stream_service_count: None,
             pending_notices: Vec::new(),
             orphaned_share_slugs: vec!["plex".to_owned(), "wiki".to_owned()],
@@ -4247,6 +4265,7 @@ fn status_plain_displays_sanitized_owner_handle_without_leaking_peer_ids() {
                 dir_seq: 2,
                 directory_etag: "1:1:2".to_owned(),
                 members: Vec::new(),
+                shares: Vec::new(),
                 stream_service_count: None,
                 pending_notices: Vec::new(),
                 orphaned_share_slugs: Vec::new(),
@@ -4274,6 +4293,7 @@ fn status_plain_displays_sanitized_owner_handle_without_leaking_peer_ids() {
                 dir_seq: 1,
                 directory_etag: "2:1:1".to_owned(),
                 members: Vec::new(),
+                shares: Vec::new(),
                 stream_service_count: None,
                 pending_notices: Vec::new(),
                 orphaned_share_slugs: Vec::new(),

@@ -33,11 +33,13 @@ pub use stream::validate_stream_service_slug;
 pub use target_validation::SENSITIVE_SYSTEM_DIRS;
 pub use target_validation::{
     GAME_PORT_DENYLIST, GAME_PORT_MIN, TargetValidationError, TargetValidationPolicy,
-    UpstreamPolicy, check_forbidden_self_target, is_blocked_metadata_hostname,
-    is_denied_game_port, is_private_lan_ip, is_unconditionally_blocked_ip, unmap_ip,
+    UpstreamPolicy, WINDOWS_SENSITIVE_SYSTEM_DIRS, check_forbidden_self_target,
+    is_blocked_metadata_hostname, is_denied_game_port, is_private_lan_ip,
+    is_unconditionally_blocked_ip, normalize_win_path_for_policy, unmap_ip,
     validate_folder_path_policy, validate_folder_target, validate_game_backend_addr,
     validate_game_port, validate_game_target, validate_resolved_addrs, validate_target_ip,
     validate_upstream_hostname, validate_upstream_ip, validate_web_target,
+    validate_windows_folder_path_policy_str,
 };
 pub use webhook_validation::{
     validate_public_webhook_ip, validate_resolved_public_webhook_addrs, validate_webhook_url,

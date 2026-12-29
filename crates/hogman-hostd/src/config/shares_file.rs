@@ -1227,7 +1227,20 @@ fn verify_ancestors_no_symlinks(dir: &Path) -> Result<AncestorCheck> {
                     }
                 };
 
-                if lmeta.file_type().is_symlink() {
+                let is_symlink_or_reparse = {
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::fs::MetadataExt;
+                        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                        lmeta.file_type().is_symlink()
+                            || (lmeta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        lmeta.file_type().is_symlink()
+                    }
+                };
+                if is_symlink_or_reparse {
                     #[cfg(unix)]
                     {
                         if verify_trusted_os_compat_symlink(&cur, &parent_dir, &lmeta)? {

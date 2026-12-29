@@ -1,8 +1,8 @@
 //! Strict local target validation for `hogman-hostd` (`#4395`, D-92).
 //!
 //! Pure validation rules live in [`hogman_net::target_validation`]; this module provides
-//! `HostdError`-typed wrappers, `GameProtocol` string parsing, and TOCTOU-free
-//! `O_NOFOLLOW | O_NONBLOCK` `cap_std::fs::Dir` opening.
+//! `HostdError`-typed wrappers, `GameProtocol` string parsing, and no-follow
+//! `cap_std::fs::Dir` opening on Unix and Windows.
 
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -105,10 +105,16 @@ fn open_folder_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
         .open(path)
 }
 
-/// Validates a static folder share target path using `O_NOFOLLOW | O_NONBLOCK` on Unix
-/// and failing closed on non-Unix platforms.
+#[cfg(windows)]
+fn open_folder_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    hogman_net::target_validation::open_windows_folder_nofollow(path)
+}
+
+/// Validates a static folder share target path using `O_NOFOLLOW | O_NONBLOCK` on Unix,
+/// pure-safe ancestor/leaf reparse-point confinement on Windows, and failing closed on
+/// other platforms.
 pub fn validate_folder_target(path: &Path, policy: &TargetValidationPolicy) -> Result<PathBuf> {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         Ok(hogman_net::target_validation::validate_folder_target(
             path,
@@ -116,17 +122,16 @@ pub fn validate_folder_target(path: &Path, policy: &TargetValidationPolicy) -> R
             open_folder_nofollow,
         )?)
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (path, policy);
         Err(HostdError::Config(
-            "folder shares are not yet supported on non-Unix platforms (pending native reparse-point confinement)"
-                .to_owned(),
+            "folder shares are not supported on this platform".to_owned(),
         ))
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(test, any(unix, windows)))]
 pub(crate) fn validate_folder_target_with_home(
     path: &Path,
     policy: &TargetValidationPolicy,
@@ -143,10 +148,10 @@ pub(crate) fn validate_folder_target_with_home(
 }
 
 /// Opaque identity of an opened static folder root directory (`(dev, ino)` on Unix;
-/// unique monotonic generation on non-Unix) used by `ShareRouteKey` to detect
+/// unique monotonic generation on Windows/non-Unix) used by `ShareRouteKey` to detect
 /// delete-and-recreate or atomic directory replacement at the same path during live reload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 pub(crate) struct FolderRootIdentity {
     #[cfg(unix)]
     dev: u64,
@@ -158,7 +163,7 @@ pub(crate) struct FolderRootIdentity {
 
 /// Validates `path` with [`validate_folder_target`] and returns both the opened
 /// `cap_std::fs::Dir` handle and its [`FolderRootIdentity`] read directly from the
-/// `O_NOFOLLOW`-verified directory file descriptor on Unix.
+/// validated no-follow directory handle on Unix and Windows.
 pub(crate) fn open_validated_folder_dir_with_identity(
     path: &Path,
     policy: &TargetValidationPolicy,
@@ -186,19 +191,35 @@ pub(crate) fn open_validated_folder_dir_with_identity(
         };
         Ok((cap_std::fs::Dir::from_std_file(dir_file), identity))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_WIN_FOLDER_GEN: AtomicU64 = AtomicU64::new(1);
+
+        let home = hogman_net::target_validation::default_user_home_dir();
+        let dir_file = hogman_net::target_validation::open_validated_folder_file_with_home(
+            path,
+            policy,
+            home.as_deref(),
+            open_folder_nofollow,
+        )?;
+        let identity = FolderRootIdentity {
+            generation: NEXT_WIN_FOLDER_GEN.fetch_add(1, Ordering::Relaxed),
+        };
+        Ok((cap_std::fs::Dir::from_std_file(dir_file), identity))
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (path, policy);
         Err(HostdError::Config(
-            "folder shares are not yet supported on non-Unix platforms (pending native reparse-point confinement)"
-                .to_owned(),
+            "folder shares are not supported on this platform".to_owned(),
         ))
     }
 }
 
 /// Validates `path` with [`validate_folder_target`] and returns an already-opened
-/// `cap_std::fs::Dir` handle created from the `O_NOFOLLOW`-verified directory FD
-/// on Unix (eliminating TOCTOU between validation and folder serving).
+/// `cap_std::fs::Dir` handle created from the validated no-follow directory handle
+/// on Unix and Windows.
 pub fn open_validated_folder_dir(
     path: &Path,
     policy: &TargetValidationPolicy,

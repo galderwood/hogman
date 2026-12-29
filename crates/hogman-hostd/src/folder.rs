@@ -48,8 +48,15 @@ use tokio_util::sync::CancellationToken;
 use crate::sidecar::{unix_o_nofollow, unix_o_nonblock};
 use crate::{HostdError, Result};
 
-/// Maximum symlink hops permitted while walking intra-folder relative symlinks.
+/// Maximum symlink hops permitted while walking intra-folder relative symlinks on Unix.
+#[cfg(not(windows))]
 const MAX_SYMLINK_HOPS: usize = 16;
+
+#[cfg(windows)]
+const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+
+#[cfg(windows)]
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
 /// Bounded streaming read chunk size (`64 KiB`).
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
@@ -498,7 +505,13 @@ fn decode_and_validate_request_path(
         if seg.is_empty() || seg == "." || seg == ".." {
             return Err(PathRejectReason::BadRequest);
         }
-        if is_dotfile_component(seg) {
+        if is_dotfile_component(seg)
+            || seg.ends_with('.')
+            || seg.ends_with(' ')
+            || seg
+                .chars()
+                .any(|ch| ch.is_ascii_control() || matches!(ch, '<' | '>' | '"' | '|' | '?' | '*'))
+        {
             return Err(PathRejectReason::Forbidden);
         }
         segments.push(seg.to_owned());
@@ -546,9 +559,111 @@ fn is_dotfile_component(seg: &str) -> bool {
     seg.starts_with('.')
 }
 
+/// Returns `true` if `seg` is forbidden as a served path component (dotfiles, Win32 trailing
+/// `.` or `' '` stripping bypasses, path separators, NUL, colon/ADS, Win32 forbidden filename
+/// characters, or ASCII control characters).
+#[inline]
+fn is_unsafe_segment(seg: &str) -> bool {
+    is_dotfile_component(seg)
+        || seg.ends_with('.')
+        || seg.ends_with(' ')
+        || seg.contains('\0')
+        || seg.contains('\\')
+        || seg.contains(':')
+        || seg
+            .chars()
+            .any(|ch| ch.is_ascii_control() || matches!(ch, '<' | '>' | '"' | '|' | '?' | '*'))
+}
+
+#[cfg(windows)]
+#[inline]
+fn is_windows_reparse_point(meta: &cap_std::fs::Metadata) -> bool {
+    use cap_std::fs::MetadataExt;
+    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+}
+
+/// Walks every path segment under `root` on Windows using `cap_std::fs::Dir::entries()` real
+/// long filenames (blocking NTFS 8.3 short-name dotfile aliases like `SSH~1` -> `.ssh`),
+/// rejecting trailing `.`/`' '`, dotfiles, and ANY NTFS reparse point (`FILE_ATTRIBUTE_REPARSE_POINT`,
+/// including junctions, symlinks, mount points, and AppExecLinks).
+#[cfg(windows)]
+fn resolve_confined_segments(
+    root: &Dir,
+    initial_segments: &[String],
+) -> std::result::Result<Vec<String>, FolderError> {
+    if initial_segments.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut owned_dir: Option<Dir> = None;
+    let mut resolved: Vec<String> = Vec::with_capacity(initial_segments.len());
+
+    for (idx, seg) in initial_segments.iter().enumerate() {
+        if seg.is_empty() || seg == "." || seg == ".." || is_unsafe_segment(seg) {
+            return Err(FolderError::NotFound);
+        }
+
+        let parent: &Dir = owned_dir.as_ref().unwrap_or(root);
+        let seg_lower = seg.to_lowercase();
+
+        // Match strictly against real long filenames returned by FindFirstFileW/FindNextFileW
+        // (`cFileName`, never 8.3 `cAlternateFileName`), preferring an exact case match if
+        // present (for per-directory case-sensitive NTFS directories).
+        let mut matched_name: Option<String> = None;
+        for item in parent.entries().map_err(map_cap_err)? {
+            let Ok(entry) = item else {
+                continue;
+            };
+            let os_name = entry.file_name();
+            let Some(name) = os_name.to_str() else {
+                continue;
+            };
+            if name == seg.as_str() {
+                matched_name = Some(name.to_owned());
+                break;
+            }
+            if matched_name.is_none() && name.to_lowercase() == seg_lower {
+                matched_name = Some(name.to_owned());
+            }
+        }
+
+        let Some(real_long_name) = matched_name else {
+            return Err(FolderError::NotFound);
+        };
+        if is_unsafe_segment(&real_long_name) {
+            return Err(FolderError::NotFound);
+        }
+
+        let lmeta = parent
+            .symlink_metadata(&real_long_name)
+            .map_err(map_cap_err)?;
+        if is_windows_reparse_point(&lmeta) {
+            return Err(FolderError::NotFound);
+        }
+
+        let is_last = idx + 1 == initial_segments.len();
+        if !is_last {
+            if !lmeta.is_dir() {
+                return Err(FolderError::NotFound);
+            }
+            let next_dir = parent.open_dir(&real_long_name).map_err(map_cap_err)?;
+            let dmeta = next_dir.dir_metadata().map_err(map_cap_err)?;
+            if is_windows_reparse_point(&dmeta) || !dmeta.is_dir() {
+                return Err(FolderError::NotFound);
+            }
+            owned_dir = Some(next_dir);
+        }
+
+        resolved.push(real_long_name);
+    }
+
+    Ok(resolved)
+}
+
 /// Walks every path segment under `root` via `symlink_metadata` + `read_link_contents`,
-/// rejecting dotfiles, symlink escapes outside `root`, symlinks targeting dotfiles,
-/// symlink loops, and special filesystem objects (FIFOs, sockets, device nodes).
+/// rejecting dotfiles, trailing `.`/`' '`, symlink escapes outside `root`, symlinks targeting
+/// dotfiles, symlink loops, and special filesystem objects (FIFOs, sockets, device nodes).
+#[cfg(not(windows))]
 fn resolve_confined_segments(
     root: &Dir,
     initial_segments: &[String],
@@ -569,11 +684,7 @@ fn resolve_confined_segments(
             resolved.pop();
             continue;
         }
-        if seg.contains('\0')
-            || seg.contains('\\')
-            || seg.contains(':')
-            || is_dotfile_component(&seg)
-        {
+        if is_unsafe_segment(&seg) {
             return Err(FolderError::NotFound);
         }
 
@@ -605,7 +716,7 @@ fn resolve_confined_segments(
                 if part.is_empty() || part == "." {
                     continue;
                 }
-                if part != ".." && is_dotfile_component(part) {
+                if part != ".." && is_unsafe_segment(part) {
                     return Err(FolderError::NotFound);
                 }
                 expanded.push(part.to_owned());
@@ -621,6 +732,7 @@ fn resolve_confined_segments(
     Ok(resolved)
 }
 
+#[cfg(not(windows))]
 fn join_relative(prefix: &[String], leaf: &str) -> PathBuf {
     let mut p = PathBuf::new();
     for seg in prefix {
@@ -647,12 +759,19 @@ fn open_confined_regular_file(
 ) -> std::result::Result<OpenedTarget, FolderError> {
     // Open with O_NONBLOCK | O_NOFOLLOW on Unix so planted FIFOs return immediately
     // without blocking for a writer and TOCTOU symlinks fail with ELOOP.
+    // On Windows, pass FILE_FLAG_OPEN_REPARSE_POINT and re-check FILE_ATTRIBUTE_REPARSE_POINT
+    // on the opened handle so TOCTOU reparse-point swaps never follow a symlink/junction.
     let mut opts = OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     {
         use cap_std::fs::OpenOptionsExt;
         opts.custom_flags(unix_o_nonblock() | unix_o_nofollow());
+    }
+    #[cfg(windows)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
 
     let cap_file = root.open_with(rel_path, &opts).map_err(|err| {
@@ -666,9 +785,13 @@ fn open_confined_regular_file(
         }
     })?;
 
-    // CRITICAL: Assert `file_type().is_file()` on the opened FD before ANY read!
-    // Rejects planted FIFOs, character/block devices, and Unix sockets cleanly.
+    // CRITICAL: Assert `file_type().is_file()` (and non-reparse-point on Windows) on the opened
+    // handle before ANY read! Rejects planted FIFOs, devices, sockets, and TOCTOU reparse points.
     let meta = cap_file.metadata().map_err(FolderError::Io)?;
+    #[cfg(windows)]
+    if is_windows_reparse_point(&meta) {
+        return Err(FolderError::NotFound);
+    }
     if !meta.file_type().is_file() {
         return Err(FolderError::Forbidden);
     }
@@ -696,6 +819,10 @@ fn open_directory_target(
                     index_rel.push(seg);
                 }
                 match root.symlink_metadata(&index_rel) {
+                    #[cfg(windows)]
+                    Ok(meta) if is_windows_reparse_point(&meta) => {
+                        return Err(FolderError::NotFound);
+                    }
                     Ok(meta) if meta.file_type().is_symlink() => {
                         return Err(FolderError::Forbidden);
                     }
@@ -758,6 +885,10 @@ fn open_confined_target(
 
     // Check symlink_metadata first to distinguish directories cleanly without opening a FIFO.
     let lmeta = root.symlink_metadata(&rel_path).map_err(map_cap_err)?;
+    #[cfg(windows)]
+    if is_windows_reparse_point(&lmeta) {
+        return Err(FolderError::NotFound);
+    }
     if lmeta.file_type().is_symlink() {
         // TOCTOU: replaced with symlink after resolution!
         return Err(FolderError::Forbidden);
@@ -780,6 +911,28 @@ fn list_safe_dir_entries(
     root: &Dir,
     dir_segments: &[String],
 ) -> std::result::Result<Vec<(String, bool)>, FolderError> {
+    #[cfg(windows)]
+    let sub_dir = if dir_segments.is_empty() {
+        None
+    } else {
+        let mut p = PathBuf::new();
+        for seg in dir_segments {
+            p.push(seg);
+        }
+        let d = root.open_dir(&p).map_err(map_cap_err)?;
+        let dmeta = d.dir_metadata().map_err(map_cap_err)?;
+        if is_windows_reparse_point(&dmeta) || !dmeta.is_dir() {
+            return Err(FolderError::NotFound);
+        }
+        Some(d)
+    };
+    #[cfg(windows)]
+    let target_dir: &Dir = sub_dir.as_ref().unwrap_or(root);
+
+    #[cfg(windows)]
+    let iter = target_dir.entries().map_err(map_cap_err)?;
+
+    #[cfg(not(windows))]
     let iter = if dir_segments.is_empty() {
         root.entries().map_err(map_cap_err)?
     } else {
@@ -799,34 +952,57 @@ fn list_safe_dir_entries(
         let Some(name) = os_name.to_str() else {
             continue;
         };
-        if is_dotfile_component(name)
-            || name.contains('\0')
-            || name.contains('\\')
-            || name.contains(':')
-        {
+        if is_unsafe_segment(name) {
             continue;
         }
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if ft.is_symlink() {
-            let mut candidate = dir_segments.to_vec();
-            candidate.push(name.to_owned());
-            let Ok(resolved) = resolve_confined_segments(root, &candidate) else {
+        #[cfg(windows)]
+        {
+            let Ok(ft) = entry.file_type() else {
                 continue;
             };
-            let mut p = PathBuf::new();
-            for seg in &resolved {
-                p.push(seg);
+            if ft.is_symlink() {
+                continue;
             }
-            let Ok(meta) = root.symlink_metadata(&p) else {
+            let Ok(meta) = entry.metadata() else {
                 continue;
             };
-            if meta.file_type().is_file() || meta.is_dir() {
-                out.push((name.to_owned(), meta.is_dir()));
+            if is_windows_reparse_point(&meta) {
+                continue;
             }
-        } else if ft.is_file() || ft.is_dir() {
-            out.push((name.to_owned(), ft.is_dir()));
+            let Ok(lmeta) = target_dir.symlink_metadata(name) else {
+                continue;
+            };
+            if is_windows_reparse_point(&lmeta) {
+                continue;
+            }
+            if lmeta.file_type().is_file() || lmeta.is_dir() {
+                out.push((name.to_owned(), lmeta.is_dir()));
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                let mut candidate = dir_segments.to_vec();
+                candidate.push(name.to_owned());
+                let Ok(resolved) = resolve_confined_segments(root, &candidate) else {
+                    continue;
+                };
+                let mut p = PathBuf::new();
+                for seg in &resolved {
+                    p.push(seg);
+                }
+                let Ok(meta) = root.symlink_metadata(&p) else {
+                    continue;
+                };
+                if meta.file_type().is_file() || meta.is_dir() {
+                    out.push((name.to_owned(), meta.is_dir()));
+                }
+            } else if ft.is_file() || ft.is_dir() {
+                out.push((name.to_owned(), ft.is_dir()));
+            }
         }
     }
     out.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1175,15 +1351,15 @@ fn push_html_escaped(out: &mut String, s: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     use std::sync::atomic::{AtomicU64, Ordering};
     #[cfg(unix)]
     use std::time::Duration;
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     static FOLDER_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn temp_folder_dir(tag: &str) -> PathBuf {
         let n = FOLDER_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
@@ -1762,5 +1938,196 @@ mod tests {
                 "signed/malformed range {bad:?} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn path_validation_rejects_trailing_dot_space_and_win32_forbidden_chars() {
+        for forbidden in [
+            "/x.txt.",
+            "/x.txt%20",
+            "/x.txt ",
+            "/sub./file.txt",
+            "/sub%20/file.txt",
+            "/a<b.txt",
+            "/a>b.txt",
+            "/a\"b.txt",
+            "/a|b.txt",
+            "/a%3fb.txt",
+            "/a*b.txt",
+            "/ctrl%07.txt",
+        ] {
+            assert_eq!(
+                decode_and_validate_request_path(forbidden),
+                Err(PathRejectReason::Forbidden),
+                "path {forbidden:?} must be rejected as Forbidden (404)"
+            );
+        }
+
+        // Interior spaces and normal dots remain allowed.
+        assert_eq!(
+            decode_and_validate_request_path("/my%20docs/file%20v1.txt").unwrap(),
+            ParsedRequestPath {
+                segments: vec!["my docs".to_owned(), "file v1.txt".to_owned()],
+                trailing_slash: false,
+            }
+        );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn windows_folder_blocks_8_3_short_name_dotfiles_trailing_dot_space_and_junctions() {
+        let base = temp_folder_dir("win-confinement");
+        let outside = base.join("outside");
+        let root = base.join("share");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(root.join(".ssh")).unwrap();
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::create_dir_all(root.join("site")).unwrap();
+
+        std::fs::write(outside.join("secret.txt"), b"OUTSIDE SECRET").unwrap();
+        std::fs::write(root.join(".ssh").join("id_ed25519"), b"PRIVATE KEY").unwrap();
+        std::fs::write(root.join(".ssh").join("x"), b"DOTFILE SECRET").unwrap();
+        std::fs::write(root.join("x.txt"), b"x payload").unwrap();
+        std::fs::write(root.join("hello.txt"), b"hello windows share").unwrap();
+        std::fs::write(root.join("sub").join("nested.txt"), b"nested ok").unwrap();
+        std::fs::write(root.join("site").join("index.html"), b"<h1>WinSite</h1>").unwrap();
+
+        // Plant an NTFS directory junction escaping outside the shared root.
+        let link_out = root.join("link_out");
+        let mklink_status = std::process::Command::new("cmd")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                link_out.to_str().unwrap(),
+                outside.to_str().unwrap(),
+            ])
+            .status()
+            .expect("cmd /c mklink /J should execute");
+        assert!(mklink_status.success(), "mklink /J failed: {mklink_status:?}");
+
+        // Query actual NTFS 8.3 short alias for `.ssh` if enabled on this volume (`dir /a /x`).
+        let mut short_aliases = vec!["SSH~1".to_owned(), "ssh~1".to_owned()];
+        let mut observed_os_alias: Option<String> = None;
+        if let Ok(output) = std::process::Command::new("cmd")
+            .args(["/c", "dir", "/a", "/x", root.to_str().unwrap()])
+            .output()
+        {
+            let listing = String::from_utf8_lossy(&output.stdout);
+            for line in listing.lines() {
+                if line.trim_end().ends_with(" .ssh") {
+                    for token in line.split_whitespace() {
+                        if token.contains('~') {
+                            observed_os_alias = Some(token.to_owned());
+                            if !short_aliases.iter().any(|s| s == token) {
+                                short_aliases.push(token.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // When the test volume generates an NTFS 8.3 short name, confirm the raw OS really DOES
+        // resolve `<alias>\x` to `.ssh\x` so the 404 assertions below prove genuine blocking!
+        if let Some(ref alias) = observed_os_alias {
+            assert!(
+                root.join(alias).join("x").exists(),
+                "expected NTFS 8.3 alias {alias}\\x to exist at raw OS layer"
+            );
+        }
+
+        let server = ConfinedFolderServer::open(&root, true).unwrap();
+        let cancel = CancellationToken::new();
+        let empty = HeaderMap::new();
+
+        // 1. Direct dotfile AND 8.3 short-name dotfile aliases MUST return 404 Not Found.
+        for alias in &short_aliases {
+            for target_file in ["x", "id_ed25519"] {
+                let req = format!("/{alias}/{target_file}");
+                let resp = server
+                    .serve_request(&Method::GET, &req, &empty, cancel.clone())
+                    .await;
+                assert_eq!(
+                    resp.status(),
+                    StatusCode::NOT_FOUND,
+                    "8.3 short-name dotfile request {req:?} MUST return 404"
+                );
+            }
+        }
+        for dot_req in ["/.ssh/x", "/.ssh/id_ed25519", "/.ssh/"] {
+            let resp = server
+                .serve_request(&Method::GET, dot_req, &empty, cancel.clone())
+                .await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::NOT_FOUND,
+                "dotfile request {dot_req:?} MUST return 404"
+            );
+        }
+
+        // 2. Trailing dot and trailing space requests MUST return 404 Not Found.
+        for trailing_req in ["/x.txt.", "/x.txt%20", "/sub./nested.txt", "/sub%20/nested.txt"] {
+            let resp = server
+                .serve_request(&Method::GET, trailing_req, &empty, cancel.clone())
+                .await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::NOT_FOUND,
+                "trailing dot/space request {trailing_req:?} MUST return 404"
+            );
+        }
+
+        // 3. NTFS junction escape MUST return 404 Not Found (never reading outside!).
+        for junction_req in ["/link_out/secret.txt", "/link_out/", "/link_out"] {
+            let resp = server
+                .serve_request(&Method::GET, junction_req, &empty, cancel.clone())
+                .await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::NOT_FOUND,
+                "NTFS junction request {junction_req:?} MUST return 404"
+            );
+        }
+
+        // 4. Legitimate files (exact & case-insensitive real long names) and index.html serve 200 OK!
+        for (req_path, expected_body) in [
+            ("/hello.txt", b"hello windows share".as_slice()),
+            ("/HELLO.TXT", b"hello windows share".as_slice()),
+            ("/x.txt", b"x payload".as_slice()),
+            ("/sub/nested.txt", b"nested ok".as_slice()),
+            ("/site/", b"<h1>WinSite</h1>".as_slice()),
+        ] {
+            let resp = server
+                .serve_request(&Method::GET, req_path, &empty, cancel.clone())
+                .await;
+            assert_eq!(resp.status(), StatusCode::OK, "expected 200 for {req_path}");
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(&body[..], expected_body, "body mismatch for {req_path}");
+        }
+
+        // 5. Directory listing shows normal entries and hides `.ssh` and `link_out`.
+        let list_resp = server
+            .serve_request(&Method::GET, "/", &empty, cancel.clone())
+            .await;
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let html = String::from_utf8(
+            list_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(html.contains("hello.txt"), "listing missing hello.txt: {html}");
+        assert!(html.contains("x.txt"), "listing missing x.txt: {html}");
+        assert!(html.contains("sub/"), "listing missing sub/: {html}");
+        assert!(!html.contains(".ssh"), "listing leaked .ssh: {html}");
+        assert!(!html.contains("link_out"), "listing leaked NTFS junction link_out: {html}");
+
+        // Clean up junction before remove_dir_all.
+        let _ = std::fs::remove_dir(&link_out);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

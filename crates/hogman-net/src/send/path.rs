@@ -5,7 +5,8 @@
 //! - Path traversal (`..`, `.`, leading/trailing `/`, empty segments, `\` or `:`)
 //! - Dotfile overwrites (ALL leading `.` segments are rejected fail-closed on the wire)
 //! - Control / BiDi / zero-width display spoofing (`hogman_dag::is_forbidden_display_char`)
-//! - Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`)
+//! - Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`,
+//!   `CONIN$`, `CONOUT$`), Win32 forbidden filename characters (`<`, `>`, `"`, `|`, `?`, `*`),
 //!   and trailing `.` or ASCII space `' '`
 //! - APFS Unicode normalization collisions (rejects all non-NFC segments fail-closed)
 //! - APFS / NTFS / HFS+ case-folding collisions including ASCII (`A.txt`/`a.txt`),
@@ -32,12 +33,13 @@ pub const MAX_SEGMENT_BYTES: usize = 255;
 /// Maximum path segment depth (number of `/`-separated components).
 pub const MAX_PATH_DEPTH: usize = 32;
 
-/// Returns `true` iff `seg` matches a Windows reserved DOS device name (`CON`, `PRN`, `AUX`,
-/// `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`), case-insensitively, either bare or before the first
-/// `.` (with trailing ASCII spaces on the stem trimmed, matching Win32 `CreateFile` semantics).
-fn is_windows_reserved_device_name(seg: &str) -> bool {
+/// Returns `true` iff `seg` matches a Windows reserved DOS or console device name (`CON`, `PRN`,
+/// `AUX`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`, `CONIN$`, `CONOUT$`), case-insensitively, either
+/// bare or before the first `.` (with trailing ASCII spaces on the stem trimmed, matching Win32
+/// `CreateFile` semantics).
+pub(crate) fn is_windows_reserved_device_name(seg: &str) -> bool {
     let stem = seg.split('.').next().unwrap_or(seg).trim_end_matches(' ');
-    if stem.len() < 3 || stem.len() > 4 || !stem.is_ascii() {
+    if stem.len() < 3 || stem.len() > 7 || !stem.is_ascii() {
         return false;
     }
     let upper = stem.to_ascii_uppercase();
@@ -65,6 +67,8 @@ fn is_windows_reserved_device_name(seg: &str) -> bool {
             | "LPT7"
             | "LPT8"
             | "LPT9"
+            | "CONIN$"
+            | "CONOUT$"
     )
 }
 
@@ -115,6 +119,7 @@ pub fn validate_send_segment(seg: &str) -> Result<()> {
             || ch == '/'
             || ch == '\\'
             || ch == ':'
+            || matches!(ch, '<' | '>' | '"' | '|' | '?' | '*')
             || ch.is_ascii_control()
             || is_forbidden_display_char(ch)
         {

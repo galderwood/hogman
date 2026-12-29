@@ -3,10 +3,11 @@
 //! `#4417`, `#4420`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 use anyhow::bail;
 use serde::Serialize;
-use tracing::warn;
+use tracing::{info, warn};
 
 use hogman_dag::names::{ShareLabel, validate_share_slug};
 use hogman_dag::{
@@ -16,6 +17,7 @@ use hogman_dag::{
 
 use crate::state::{ClientStore, PenClientRecord, canonical_share_scope_key};
 
+use super::server::format_short_device_fingerprint;
 use super::resolve::PenTarget;
 use super::share_target_validation::is_denied_game_port;
 use super::{resolve_pen, unix_now_secs};
@@ -112,15 +114,193 @@ pub fn active_cert_grant_expiry_for_scope(
     best_expiry
 }
 
+/// Diagnostic describing a multi-host share-slug collision or shadowing attempt (`#6389` #2).
+///
+/// - When `pinned_host == None && !orphaned`: `>= 2` active eligible hosts advertise the same
+///   unpinned non-owner-assigned share slug — routing fails closed until the owner resolves it
+///   with `hogman share assign <slug> --device <host>`.
+/// - When `pinned_host == Some(pk)`: one or more non-pinned hosts are shadowing a pinned slug.
+/// - When `orphaned == true`: one or more hosts are advertising an orphaned slug awaiting owner
+///   reassignment via `hogman share assign`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ShareSlugConflict {
+    pub scope_key: String,
+    pub share_slug: String,
+    pub competing_hosts: Vec<Ed25519PublicKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_host: Option<Ed25519PublicKey>,
+    pub orphaned: bool,
+}
+
+/// Returns `true` iff `host_pk` currently advertises or hosts `>= 1` HTTPS (`Web` or `Folder`)
+/// share that requires a Layer-0 ACME `CertGrant` (`v0.2.15` §3.3 / `RT-6`).
+///
+/// Used to gate background `CertGrant` auto-renewal, `hogman grant renew`, and `status`/`doctor`
+/// expiry alerts so idle desktop member hosts produce zero renewal churn and zero false warnings.
+pub fn host_has_active_https_shares(
+    rec: &PenClientRecord,
+    state_dir: Option<&Path>,
+    host_pk: &Ed25519PublicKey,
+) -> bool {
+    // 1. Verified decrypted SignedHostShares for `host_pk` contains >= 1 Web or Folder entry.
+    if rec.cached_host_shares.get(host_pk).is_some_and(|entries| {
+        entries
+            .iter()
+            .any(|e| e.kind.requires_cert_grant() && e.validate().is_ok())
+    }) {
+        return true;
+    }
+    // 2. Owner DirectorySnapshot.shares binds a share to `host_pk` (unless host metadata
+    //    explicitly classifies it as non-HTTPS).
+    if let Some(ref dir) = rec.directory {
+        for def in dir.shares.values() {
+            if def.host_pubkey != *host_pk {
+                continue;
+            }
+            let explicitly_non_https = rec
+                .cached_host_shares
+                .get(host_pk)
+                .and_then(|entries| entries.iter().find(|e| e.slug == def.share_slug))
+                .is_some_and(|e| !e.kind.requires_cert_grant());
+            if !explicitly_non_https {
+                return true;
+            }
+        }
+    }
+    // 3. For this local device itself, also inspect local `shares.json` so a freshly added
+    //    local HTTPS share triggers renewal even before registry round-trip completes.
+    if *host_pk == rec.device_pubkey
+        && let Some(sd) = state_dir
+    {
+        let shares_path = super::default_shares_file_path(sd, &rec.group_id);
+        if let Ok(Some(file)) = super::load_local_shares_file_optional(&shares_path)
+            && file.shares.iter().any(|s| {
+                matches!(
+                    s.kind,
+                    super::LocalShareKind::Web | super::LocalShareKind::Folder
+                )
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn format_host_label_for_tofu(rec: &PenClientRecord, host_pk: &Ed25519PublicKey) -> String {
+    let fp = format_short_device_fingerprint(host_pk);
+    match rec.directory.as_ref().and_then(|d| d.members.get(host_pk)) {
+        Some(p) => format!("@{}/{} [{fp}]", p.handle, p.device_name),
+        None => format!("[{fp}]"),
+    }
+}
+
+/// Deterministically detects multi-host unpinned share-slug collisions and shadowing attempts
+/// against existing pinned or orphaned slugs (`#6389` #2).
+pub fn detect_share_slug_conflicts(
+    state: &AuthorityState,
+    rec: &PenClientRecord,
+    now_unix: i64,
+) -> Vec<ShareSlugConflict> {
+    if state.is_frozen()
+        || state.is_pending_delete()
+        || rec.is_quarantined()
+        || rec.is_pending_delete()
+    {
+        return Vec::new();
+    }
+
+    let mut owner_claimed_keys: BTreeSet<String> = BTreeSet::new();
+    if let Some(ref dir) = rec.directory {
+        for (share_key, def) in &dir.shares {
+            if let Ok(label) = ShareLabel::new(&def.share_slug, &rec.pen_slug)
+                && share_key.as_str() == label.as_label().as_str()
+            {
+                owner_claimed_keys.insert(canonical_share_scope_key(&def.share_slug));
+            }
+        }
+    }
+
+    let mut advertisers: BTreeMap<String, (String, BTreeSet<Ed25519PublicKey>)> = BTreeMap::new();
+    for (&host_pk, entries) in &rec.cached_host_shares {
+        if !state.is_host_active(&host_pk) {
+            continue;
+        }
+        for entry in entries {
+            if entry.kind == HostShareKind::Stream || entry.validate().is_err() {
+                continue;
+            }
+            if entry.kind.requires_cert_grant()
+                && active_cert_grant_expiry_for_scope(state, &host_pk, now_unix).is_none()
+            {
+                continue;
+            }
+            let scope_key = canonical_share_scope_key(&entry.slug);
+            if owner_claimed_keys.contains(&scope_key) {
+                continue;
+            }
+            let (_, set) = advertisers
+                .entry(scope_key)
+                .or_insert_with(|| (entry.slug.clone(), BTreeSet::new()));
+            set.insert(host_pk);
+        }
+    }
+
+    let mut conflicts = Vec::new();
+    for (scope_key, (share_slug, host_set)) in advertisers {
+        if rec.orphaned_share_slugs.contains(&scope_key) {
+            if !host_set.is_empty() {
+                let mut hosts: Vec<Ed25519PublicKey> = host_set.into_iter().collect();
+                hosts.sort_by_key(|pk| (host_add_seq(state, pk), *pk));
+                conflicts.push(ShareSlugConflict {
+                    scope_key,
+                    share_slug,
+                    competing_hosts: hosts,
+                    pinned_host: None,
+                    orphaned: true,
+                });
+            }
+        } else if let Some(&pinned_pk) = rec.pinned_share_hosts.get(&scope_key) {
+            let mut shadowers: Vec<Ed25519PublicKey> = host_set
+                .into_iter()
+                .filter(|pk| *pk != pinned_pk)
+                .collect();
+            if !shadowers.is_empty() {
+                shadowers.sort_by_key(|pk| (host_add_seq(state, pk), *pk));
+                conflicts.push(ShareSlugConflict {
+                    scope_key,
+                    share_slug,
+                    competing_hosts: shadowers,
+                    pinned_host: Some(pinned_pk),
+                    orphaned: false,
+                });
+            }
+        } else if host_set.len() >= 2 {
+            let mut hosts: Vec<Ed25519PublicKey> = host_set.into_iter().collect();
+            hosts.sort_by_key(|pk| (host_add_seq(state, pk), *pk));
+            conflicts.push(ShareSlugConflict {
+                scope_key,
+                share_slug,
+                competing_hosts: hosts,
+                pinned_host: None,
+                orphaned: false,
+            });
+        }
+    }
+    conflicts
+}
+
 /// Computes all currently routable shares for a pen, enforcing ALL THREE fail-closed rules
 /// identically for `daemon/resolver.rs`, `daemon/snapshots.rs`, share listing, and
 /// `resolve_game_share`:
 ///
 /// 1. `state.is_host_active(&host_pubkey)`
-/// 2. Active non-expired, non-revoked Layer-0 `CertGrant` covering the share's exact scope
+/// 2. Active non-expired, non-revoked Layer-0 `CertGrant` for HTTPS share kinds (`Web` / `Folder`);
+///    `HostShareKind::Game` requires ONLY `state.is_host_active` (`requires_cert_grant() == false`)
 /// 3. Exact host ownership matching Owner `DirectorySnapshot` (always takes precedence) OR
 ///    anti-hijack pinned `SignedHostShares` host (NEVER routing to another host that merely
-///    holds a valid cert for that slug!).
+///    holds a valid cert for that slug, and failing closed on multi-host unpinned slug collisions
+///    per `#6389` #2!).
 pub fn resolve_effective_pen_shares(
     state: &AuthorityState,
     rec: &PenClientRecord,
@@ -153,11 +333,9 @@ pub fn resolve_effective_pen_shares(
             // Claim scope_key even if owner's host is currently ineligible so no other host can hijack it!
             owner_claimed_keys.insert(scope_key.clone());
 
-            let Some(grant_expires_at_unix) =
-                active_cert_grant_expiry_for_scope(state, &def.host_pubkey, now_unix)
-            else {
+            if !state.is_host_active(&def.host_pubkey) {
                 continue;
-            };
+            }
 
             // Optional metadata enrichment strictly from the SAME owning host's SignedHostShares
             // (strictly ignoring `HostShareKind::Stream` entries per `RT-4`).
@@ -176,6 +354,17 @@ pub fn resolve_effective_pen_shares(
                     Some(e) => (e.kind, e.game_proto, e.default_port, true),
                     None => (HostShareKind::Web, None, None, false),
                 };
+
+            let grant_expires_at_unix = if kind.requires_cert_grant() {
+                let Some(exp) =
+                    active_cert_grant_expiry_for_scope(state, &def.host_pubkey, now_unix)
+                else {
+                    continue;
+                };
+                exp
+            } else {
+                active_cert_grant_expiry_for_scope(state, &def.host_pubkey, now_unix).unwrap_or(0)
+            };
 
             resolved.insert(
                 scope_key.clone(),
@@ -197,10 +386,10 @@ pub fn resolve_effective_pen_shares(
         }
     }
 
-    // Build deterministic winner map for any unpinned scope_key advertised in cached_host_shares.
-    // Only hosts that ALSO hold an active non-expired Layer-0 CertGrant are eligible to win an
-    // unpinned slot (prevents unauthorized lower-seq servers from squatting!).
-    let mut unpinned_advertisers: BTreeMap<String, Vec<Ed25519PublicKey>> = BTreeMap::new();
+    // Build single-advertiser winner map for any unpinned scope_key advertised in
+    // cached_host_shares. Multi-host unpinned collisions (2+ distinct active eligible hosts)
+    // FAIL CLOSED (`#6389` #2) instead of letting a lower `host_add_seq` host hijack the slug!
+    let mut unpinned_advertisers: BTreeMap<String, BTreeSet<Ed25519PublicKey>> = BTreeMap::new();
     for (&host_pk, entries) in &rec.cached_host_shares {
         if !state.is_host_active(&host_pk) {
             continue;
@@ -216,20 +405,36 @@ pub fn resolve_effective_pen_shares(
             {
                 continue;
             }
-            if active_cert_grant_expiry_for_scope(state, &host_pk, now_unix).is_none() {
+            if entry.kind.requires_cert_grant()
+                && active_cert_grant_expiry_for_scope(state, &host_pk, now_unix).is_none()
+            {
                 continue;
             }
             unpinned_advertisers
                 .entry(scope_key)
                 .or_default()
-                .push(host_pk);
+                .insert(host_pk);
         }
     }
     let mut unpinned_winner: BTreeMap<String, Ed25519PublicKey> = BTreeMap::new();
-    for (scope_key, mut hosts) in unpinned_advertisers {
-        hosts.sort_by_key(|pk| (host_add_seq(state, pk), *pk));
-        if let Some(&winner) = hosts.first() {
+    for (scope_key, hosts) in unpinned_advertisers {
+        if hosts.len() == 1
+            && let Some(&winner) = hosts.iter().next()
+        {
             unpinned_winner.insert(scope_key, winner);
+        } else if hosts.len() >= 2 {
+            let candidates: Vec<String> = hosts
+                .iter()
+                .map(|pk| format_host_label_for_tofu(rec, pk))
+                .collect();
+            warn!(
+                pen = %rec.pen_slug,
+                share_slug = %scope_key,
+                competing_hosts = %candidates.join(", "),
+                "refusing unpinned share slug advertised by multiple hosts (ShareSlugConflict); resolve with `hogman share assign {} --device <host> --pen {}`",
+                scope_key,
+                rec.pen_slug
+            );
         }
     }
 
@@ -255,16 +460,27 @@ pub fn resolve_effective_pen_shares(
             // host dropped the slug and this host holds a valid cert!).
             if let Some(&pinned_pk) = rec.pinned_share_hosts.get(&scope_key) {
                 if pinned_pk != host_pk {
+                    warn!(
+                        pen = %rec.pen_slug,
+                        share_slug = %entry.slug,
+                        pinned_host = %format_host_label_for_tofu(rec, &pinned_pk),
+                        shadowing_host = %format_host_label_for_tofu(rec, &host_pk),
+                        "ignoring non-pinned host shadowing pinned share slug"
+                    );
                     continue;
                 }
             } else if unpinned_winner.get(&scope_key) != Some(&host_pk) {
                 continue;
             }
 
-            let Some(grant_expires_at_unix) =
-                active_cert_grant_expiry_for_scope(state, &host_pk, now_unix)
-            else {
-                continue;
+            let grant_expires_at_unix = if entry.kind.requires_cert_grant() {
+                let Some(exp) = active_cert_grant_expiry_for_scope(state, &host_pk, now_unix)
+                else {
+                    continue;
+                };
+                exp
+            } else {
+                active_cert_grant_expiry_for_scope(state, &host_pk, now_unix).unwrap_or(0)
             };
 
             let Ok(label) = ShareLabel::new(&entry.slug, &rec.pen_slug) else {
@@ -455,12 +671,14 @@ pub fn apply_fetched_host_shares_and_pins(
     //         update `pinned_share_hosts` and clear `orphaned_share_slugs`.
     updated_rec.reconcile_share_pins_with_state(state);
 
-    // Step C: For truly unpinned and non-orphaned shares discovered from SignedHostShares, pin to
-    //         the authorized active host (holding an active non-expired Layer-0 CertGrant) with
-    //         lowest Layer-0 AddDevice seq. NEVER transfer an existing pin when a host drops a
-    //         slug or loses its grant, NEVER TOFU-pin an orphaned slug, and NEVER pin
-    //         `HostShareKind::Stream` entries (`RT-4`)!
-    let mut unpinned_advertisers: BTreeMap<String, Vec<Ed25519PublicKey>> = BTreeMap::new();
+    // Step C: For truly unpinned and non-orphaned shares discovered from SignedHostShares:
+    // - If exactly ONE authorized active host advertises the slug, TOFU-pin it and display the
+    //   hosting `@handle/device [XXXX-XXXX]`.
+    // - If TWO OR MORE active eligible hosts advertise the same unpinned slug, FAIL CLOSED
+    //   (`#6389` #2) — do NOT auto-pin lowest `host_add_seq`; require `hogman share assign`!
+    // - NEVER transfer an existing pin on host drop/grant expiry, NEVER TOFU-pin an orphaned
+    //   slug, and NEVER pin `HostShareKind::Stream` entries (`RT-4`)!
+    let mut unpinned_advertisers: BTreeMap<String, BTreeSet<Ed25519PublicKey>> = BTreeMap::new();
     for (&host_pk, entries) in &updated_rec.cached_host_shares {
         if !state.is_host_active(&host_pk) {
             continue;
@@ -475,19 +693,46 @@ pub fn apply_fetched_host_shares_and_pins(
             {
                 continue;
             }
-            if active_cert_grant_expiry_for_scope(state, &host_pk, now_unix).is_none() {
+            if entry.kind.requires_cert_grant()
+                && active_cert_grant_expiry_for_scope(state, &host_pk, now_unix).is_none()
+            {
                 continue;
             }
             unpinned_advertisers
                 .entry(scope_key)
                 .or_default()
-                .push(host_pk);
+                .insert(host_pk);
         }
     }
-    for (scope_key, mut hosts) in unpinned_advertisers {
-        hosts.sort_by_key(|pk| (host_add_seq(state, pk), *pk));
-        if let Some(&winner) = hosts.first() {
+    for (scope_key, hosts) in unpinned_advertisers {
+        if hosts.len() == 1
+            && let Some(&winner) = hosts.iter().next()
+        {
+            let host_label = format_host_label_for_tofu(updated_rec, &winner);
+            info!(
+                pen = %updated_rec.pen_slug,
+                share_slug = %scope_key,
+                host = %host_label,
+                "Pinned share '{}' -> {} (first TOFU discovery)",
+                scope_key,
+                host_label
+            );
             updated_rec.pinned_share_hosts.insert(scope_key, winner);
+        } else if hosts.len() >= 2 {
+            let candidates: Vec<String> = hosts
+                .iter()
+                .map(|pk| format_host_label_for_tofu(updated_rec, pk))
+                .collect();
+            warn!(
+                pen = %updated_rec.pen_slug,
+                share_slug = %scope_key,
+                competing_hosts = %candidates.join(", "),
+                "refusing automatic TOFU pin for share '{}' advertised by multiple hosts ({}); pen owner must resolve with `hogman share assign {} --device <host> --pen {}`",
+                scope_key,
+                candidates.join(", "),
+                scope_key,
+                updated_rec.pen_slug
+            );
         }
     }
 
@@ -1189,5 +1434,271 @@ mod tests {
             resolve_effective_stream_services(&fx.state, &fx.rec).is_empty(),
             "revoked host and stale gmk_epoch must return empty stream services"
         );
+    }
+
+    #[test]
+    fn v0215_game_share_resolves_without_cert_grant_while_web_requires_grant() {
+        let mut fx = ShareResolveFixture::setup();
+        let host_a_pk = fx.host_a_sk.public_key();
+        let host_b_pk = fx.host_b_sk.public_key();
+        // Evaluate past the 90-day CertGrant expiry so neither host has ANY active CertGrant!
+        let now_no_grant = fx.now + 100 * 86_400;
+
+        fx.rec.cached_host_shares.insert(
+            host_a_pk,
+            vec![
+                HostShareEntry {
+                    slug: "minecraft".to_owned(),
+                    display_name: Some("Minecraft".to_owned()),
+                    kind: HostShareKind::Game,
+                    game_proto: Some(hogman_dag::GameProtocol::Tcp),
+                    default_port: Some(25565),
+                    stream_http_identity: false,
+                    stream_allow_relay: false,
+                },
+                HostShareEntry {
+                    slug: "blog".to_owned(),
+                    display_name: Some("Blog".to_owned()),
+                    kind: HostShareKind::Web,
+                    game_proto: None,
+                    default_port: None,
+                    stream_http_identity: false,
+                    stream_allow_relay: false,
+                },
+            ],
+        );
+        fx.rec.cached_host_shares.insert(
+            host_b_pk,
+            vec![HostShareEntry {
+                slug: "valheim".to_owned(),
+                display_name: Some("Valheim".to_owned()),
+                kind: HostShareKind::Game,
+                game_proto: Some(hogman_dag::GameProtocol::Udp),
+                default_port: Some(2456),
+                stream_http_identity: false,
+                stream_allow_relay: false,
+            }],
+        );
+        let valheim_label = ShareLabel::new("valheim", "testpen").unwrap();
+        fx.rec.directory.as_mut().unwrap().shares.insert(
+            valheim_label.as_label(),
+            ShareDefinition {
+                share_slug: "valheim".to_owned(),
+                display_name: "Valheim".to_owned(),
+                host_pubkey: host_b_pk,
+                grant_id: None,
+            },
+        );
+
+        let routes = resolve_effective_pen_shares(&fx.state, &fx.rec, now_no_grant);
+        assert_eq!(routes.len(), 2, "both Game shares must resolve with 0 active CertGrant");
+        assert!(routes.iter().all(|r| r.kind == HostShareKind::Game));
+        assert!(
+            routes.iter().all(|r| r.grant_expires_at_unix == 0),
+            "Game shares without active CertGrant report grant_expires_at_unix == 0"
+        );
+        assert!(
+            !routes.iter().any(|r| r.share_slug == "blog"),
+            "Web share without active CertGrant MUST stay filtered out"
+        );
+
+        // LivePenRouteTable (ALPN_WEB) refuses Game shares (grant_expires_at_unix == 0 <= now)!
+        let live_rt = crate::daemon::LivePenRouteTable::from_verified_state(
+            &fx.state,
+            &fx.rec,
+            std::collections::HashMap::new(),
+            now_no_grant,
+        );
+        let mc_label = ShareLabel::new("minecraft", "testpen").unwrap();
+        assert!(
+            live_rt.resolve_at(&mc_label, now_no_grant).is_none(),
+            "LivePenRouteTable must never route Game share over ALPN_WEB"
+        );
+    }
+
+    #[test]
+    fn v0215_multi_host_unpinned_share_slug_fails_closed_until_owner_assign() {
+        let mut fx = ShareResolveFixture::setup();
+        let host_a_pk = fx.host_a_sk.public_key();
+        let host_b_pk = fx.host_b_sk.public_key();
+
+        let plex_entry = HostShareEntry {
+            slug: "plex".to_owned(),
+            display_name: Some("Plex".to_owned()),
+            kind: HostShareKind::Web,
+            game_proto: None,
+            default_port: None,
+            stream_http_identity: false,
+            stream_allow_relay: false,
+        };
+        let docs_entry = HostShareEntry {
+            slug: "docs".to_owned(),
+            display_name: Some("Docs".to_owned()),
+            kind: HostShareKind::Folder,
+            game_proto: None,
+            default_port: None,
+            stream_http_identity: false,
+            stream_allow_relay: false,
+        };
+
+        // 1. Both Host A (lower seq) and Host B (higher seq) advertise unpinned "plex".
+        //    Host A alone advertises "docs".
+        fx.rec
+            .cached_host_shares
+            .insert(host_a_pk, vec![plex_entry.clone(), docs_entry.clone()]);
+        fx.rec
+            .cached_host_shares
+            .insert(host_b_pk, vec![plex_entry.clone()]);
+
+        // "plex" MUST fail closed (neither routed nor pinned), while single-advertiser "docs" routes!
+        let routes = resolve_effective_pen_shares(&fx.state, &fx.rec, fx.now);
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].share_slug, "docs");
+        assert_eq!(routes[0].host_pubkey, host_a_pk);
+
+        let conflicts = detect_share_slug_conflicts(&fx.state, &fx.rec, fx.now);
+        assert_eq!(conflicts.len(), 1);
+        assert_eq!(conflicts[0].share_slug, "plex");
+        assert_eq!(conflicts[0].pinned_host, None);
+        assert!(!conflicts[0].orphaned);
+        assert_eq!(conflicts[0].competing_hosts, vec![host_a_pk, host_b_pk]);
+
+        // apply_fetched_host_shares_and_pins pins "docs" -> Host A, NEVER pins conflicted "plex"!
+        let signed_a = encrypt_and_sign_host_shares(
+            &fx.gmk,
+            &fx.host_a_sk,
+            &HostSharesPayload {
+                group_id: fx.group_id,
+                host_pubkey: host_a_pk,
+                gmk_epoch: 1,
+                shares_seq: 1,
+                shares: vec![docs_entry.clone(), plex_entry.clone()],
+            },
+        )
+        .unwrap();
+        let signed_b = encrypt_and_sign_host_shares(
+            &fx.gmk,
+            &fx.host_b_sk,
+            &HostSharesPayload {
+                group_id: fx.group_id,
+                host_pubkey: host_b_pk,
+                gmk_epoch: 1,
+                shares_seq: 1,
+                shares: vec![plex_entry.clone()],
+            },
+        )
+        .unwrap();
+        apply_fetched_host_shares_and_pins(
+            &fx.state,
+            1,
+            1,
+            &mut fx.rec,
+            &fx.gmk,
+            vec![signed_a, signed_b],
+            fx.now,
+        )
+        .unwrap();
+        assert_eq!(
+            fx.rec
+                .pinned_share_hosts
+                .get(&canonical_share_scope_key("docs")),
+            Some(&host_a_pk)
+        );
+        assert!(
+            !fx.rec
+                .pinned_share_hosts
+                .contains_key(&canonical_share_scope_key("plex")),
+            "#6389 #2: multi-host unpinned collision MUST NOT TOFU-pin either host"
+        );
+
+        // 2. Host B now also starts shadowing already-pinned "docs" -> stays routed to Host A,
+        //    and detect_share_slug_conflicts surfaces shadowing warning!
+        fx.rec
+            .cached_host_shares
+            .get_mut(&host_b_pk)
+            .unwrap()
+            .push(docs_entry);
+        let shadow_conflicts = detect_share_slug_conflicts(&fx.state, &fx.rec, fx.now);
+        let docs_shadow = shadow_conflicts
+            .iter()
+            .find(|c| c.share_slug == "docs")
+            .expect("docs shadowing conflict detected");
+        assert_eq!(docs_shadow.pinned_host, Some(host_a_pk));
+        assert_eq!(docs_shadow.competing_hosts, vec![host_b_pk]);
+
+        // 3. Owner resolves "plex" via `dir.shares` assignment to Host B -> conflict clears and routes to Host B!
+        let plex_label = ShareLabel::new("plex", "testpen").unwrap();
+        fx.rec.directory.as_mut().unwrap().shares.insert(
+            plex_label.as_label(),
+            ShareDefinition {
+                share_slug: "plex".to_owned(),
+                display_name: "Plex".to_owned(),
+                host_pubkey: host_b_pk,
+                grant_id: None,
+            },
+        );
+        let resolved_after = resolve_effective_pen_shares(&fx.state, &fx.rec, fx.now);
+        let plex_route = resolved_after
+            .iter()
+            .find(|r| r.share_slug == "plex")
+            .expect("owner-assigned plex resolves");
+        assert_eq!(plex_route.host_pubkey, host_b_pk);
+        assert!(
+            !detect_share_slug_conflicts(&fx.state, &fx.rec, fx.now)
+                .iter()
+                .any(|c| c.share_slug == "plex")
+        );
+    }
+
+    #[test]
+    fn v0215_host_has_active_https_shares_distinguishes_web_folder_vs_idle_game_stream() {
+        let mut fx = ShareResolveFixture::setup();
+        let host_a_pk = fx.host_a_sk.public_key();
+        assert!(!host_has_active_https_shares(&fx.rec, None, &host_a_pk));
+
+        // Only Game + Stream -> false!
+        fx.rec.cached_host_shares.insert(
+            host_a_pk,
+            vec![
+                HostShareEntry {
+                    slug: "mcraft".to_owned(),
+                    display_name: None,
+                    kind: HostShareKind::Game,
+                    game_proto: Some(hogman_dag::GameProtocol::Tcp),
+                    default_port: Some(25565),
+                    stream_http_identity: false,
+                    stream_allow_relay: false,
+                },
+                HostShareEntry {
+                    slug: "rpc".to_owned(),
+                    display_name: None,
+                    kind: HostShareKind::Stream,
+                    game_proto: None,
+                    default_port: None,
+                    stream_http_identity: false,
+                    stream_allow_relay: false,
+                },
+            ],
+        );
+        assert!(
+            !host_has_active_https_shares(&fx.rec, None, &host_a_pk),
+            "Game and Stream shares alone must not trigger HTTPS CertGrant renewal"
+        );
+
+        // Adding a Folder share -> true!
+        fx.rec
+            .cached_host_shares
+            .get_mut(&host_a_pk)
+            .unwrap()
+            .push(HostShareEntry {
+                slug: "docs".to_owned(),
+                display_name: None,
+                kind: HostShareKind::Folder,
+                game_proto: None,
+                default_port: None,
+                stream_http_identity: false,
+                stream_allow_relay: false,
+            });
+        assert!(host_has_active_https_shares(&fx.rec, None, &host_a_pk));
     }
 }

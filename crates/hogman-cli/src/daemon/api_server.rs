@@ -929,11 +929,13 @@ async fn handle_get_members(
             let device_name = profile
                 .map(|p| p.device_name.clone())
                 .unwrap_or_else(|| "device".to_owned());
+            let member_id = profile.and_then(|p| p.member_id).map(hex::encode);
             let is_host = dev_rec.is_host && auth.authority.is_host_active(pk);
             let is_self = *pk == auth.rec.device_pubkey;
             serde_json::json!({
                 "handle": handle,
                 "device_name": device_name,
+                "member_id": member_id,
                 "peer_id": pk_hex,
                 "fingerprint": format_short_device_fingerprint(pk),
                 "is_host": is_host,
@@ -956,6 +958,24 @@ async fn handle_get_members(
         ka.cmp(&kb)
     });
 
+    let member_ids_active = dir.is_some_and(hogman_dag::DirectorySnapshot::is_phase_b_identity_active);
+    let handles_exhausted = dir.is_some_and(hogman_dag::DirectorySnapshot::handles_exhausted);
+    let handles_exhausted_at_unix = dir.and_then(|d| d.handles_exhausted_at_unix);
+    let members_can_host = dir.is_none_or(|d| d.members_can_host);
+    let retired_handles: Vec<serde_json::Value> = dir
+        .map(|d| {
+            d.retired_handles
+                .iter()
+                .map(|(h, mid)| {
+                    serde_json::json!({
+                        "handle": h,
+                        "member_id": hex::encode(mid),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
     Ok(json_response(
         StatusCode::OK,
         &serde_json::json!({
@@ -965,6 +985,11 @@ async fn handle_get_members(
             "gmk_epoch": gmk_epoch,
             "dir_seq": dir_seq,
             "directory_etag": directory_etag,
+            "member_ids_active": member_ids_active,
+            "handles_exhausted": handles_exhausted,
+            "handles_exhausted_at_unix": handles_exhausted_at_unix,
+            "members_can_host": members_can_host,
+            "retired_handles": retired_handles,
             "members": members,
         }),
     ))
@@ -2297,5 +2322,175 @@ mod tests {
                 "wake_dispatch.rs production code MUST NOT reference `{forbidden}` (`#5608`)"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn v0215_api_members_exposes_phase_b_member_id_retired_handles_and_members_can_host() {
+        use super::super::api_pobox::ApiBoxFuture;
+        use crate::ops::pobox::{RecipientTarget, SendDirectOutcome, SendShoutOutcome};
+        use http_body_util::BodyExt as _;
+        use hogman_dag::{
+            AuthorityState, DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey, EntryHash,
+            GeneratedRecoveryBundle, GenesisOp, Gmk, HybridKemKeyPair, LogOp, MemberProfile,
+            PROTOCOL_VERSION, SigAlg, UnsignedLogEntry, WrapAlg, compute_key_commit,
+            encrypt_directory, sign_device_pop, wrap_gmk,
+        };
+
+        struct NoopSender;
+        impl ApiPoboxSender for NoopSender {
+            fn send_text_dm<'a>(
+                &'a self,
+                _: GroupId,
+                _: RecipientTarget,
+                _: String,
+            ) -> ApiBoxFuture<'a, anyhow::Result<SendDirectOutcome>> {
+                unreachable!()
+            }
+            fn send_agent_result<'a>(
+                &'a self,
+                _: GroupId,
+                _: Ed25519PublicKey,
+                _: String,
+                _: String,
+                _: Vec<u8>,
+            ) -> ApiBoxFuture<'a, anyhow::Result<SendDirectOutcome>> {
+                unreachable!()
+            }
+            fn send_shout<'a>(
+                &'a self,
+                _: GroupId,
+                _: String,
+            ) -> ApiBoxFuture<'a, anyhow::Result<SendShoutOutcome>> {
+                unreachable!()
+            }
+        }
+        struct EmptyPorts;
+        impl ApiProxyPortLookup for EmptyPorts {
+            fn active_proxy_ports(&self) -> ApiBoxFuture<'_, HashMap<GroupId, u16>> {
+                Box::pin(async { HashMap::new() })
+            }
+        }
+
+        let mut rnd = [0u8; 6];
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
+            .unwrap();
+        let state_dir = std::env::temp_dir().join(format!("hm-api-pb-{}", hex::encode(rnd)));
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let sk_owner = Ed25519SecretKey::generate().unwrap();
+        let (group_id, rb) = GeneratedRecoveryBundle::generate_for_genesis(
+            &sk_owner.public_key(),
+            WrapAlg::X25519MlKem768,
+        )
+        .unwrap();
+        let sk_dev = Ed25519SecretKey::generate().unwrap();
+        let dev_pk = sk_dev.public_key();
+        let dev_kem = HybridKemKeyPair::generate().unwrap();
+        let dev_ek = dev_kem.public_key().unwrap();
+        let gmk = Gmk::generate().unwrap();
+        let mut dir = DirectorySnapshot {
+            pen_name: "Ident Lab".to_owned(),
+            pen_slug: "identlab".to_owned(),
+            members_can_host: false,
+            handles_exhausted_at_unix: Some(1_780_000_000),
+            ..Default::default()
+        };
+        dir.members.insert(
+            dev_pk,
+            MemberProfile {
+                handle: "alice".to_owned(),
+                device_name: "mac".to_owned(),
+                member_id: Some([0x11u8; 16]),
+            },
+        );
+        dir.retired_handles.insert("oldbob".to_owned(), [0x22u8; 16]);
+        let genesis = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: 1,
+            prev_hash: EntryHash::ZERO,
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::Genesis(Box::new(GenesisOp {
+                pk_owner: sk_owner.public_key(),
+                owner_key_alg: SigAlg::Ed25519,
+                pk_recovery: rb.pk_recovery,
+                recovery_key_alg: SigAlg::Ed25519,
+                ek_recovery: rb.ek_recovery.clone(),
+                enc_dk_recovery: rb.enc_dk_recovery.clone(),
+                initial_device_pubkey: dev_pk,
+                initial_device_key_alg: SigAlg::Ed25519,
+                initial_device_ek: dev_ek.clone(),
+                initial_device_pop: sign_device_pop(&sk_dev, &group_id, &dev_ek).unwrap(),
+                initial_device_is_host: true,
+                initial_device_wrap: wrap_gmk(&gmk, &dev_ek, &group_id, 1, 1, &dev_pk).unwrap(),
+                recovery_wrap: wrap_gmk(&gmk, &rb.ek_recovery, &group_id, 1, 1, &rb.pk_recovery)
+                    .unwrap(),
+                key_commit: compute_key_commit(&group_id, 1, 1, &gmk),
+                directory: encrypt_directory(&gmk, &group_id, 1, 1, 1, &sk_owner.public_key(), &dir)
+                    .unwrap(),
+                min_sig_alg: SigAlg::Ed25519,
+                min_wrap_alg: WrapAlg::X25519MlKem768,
+                freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                    &rb.sk_recovery,
+                    group_id,
+                    unix_now_secs() - 60,
+                )
+                .unwrap(),
+                owner_ek_hash: None,
+            })),
+        }
+        .sign(&sk_owner)
+        .unwrap();
+        let auth_state = AuthorityState::from_genesis(genesis).unwrap();
+
+        let mut store = ClientStore::open(state_dir.clone()).unwrap();
+        let mut rec = PenClientRecord::new_joined_pin(
+            group_id,
+            auth_state.genesis_hash(),
+            sk_owner.public_key(),
+            dev_pk,
+        );
+        rec.pen_slug = "identlab".to_owned();
+        rec.record_verified_authority_head(&auth_state);
+        rec.directory = Some(dir);
+        rec.directory_seq = 1;
+        store.upsert_pen(rec).unwrap();
+        store.save_pen_authority_log(&auth_state).unwrap();
+
+        let state = ApiServerState::new(
+            state_dir.clone(),
+            Arc::new(Mutex::new(())),
+            Arc::new(ValidatedAuthorityCache::new()),
+            DeveloperApiConfig {
+                enabled: true,
+                allowed_pens: vec!["identlab".to_owned()],
+                allowed_dial_services: Vec::new(),
+                allow_dial_relay: false,
+            },
+            false,
+            DaemonEventBus::new(),
+            Arc::new(NoopSender),
+            Arc::new(EmptyPorts),
+            ApiServerLimits::default(),
+            CancellationToken::new(),
+        );
+        let resp = handle_get_members(&state, "identlab").await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let parsed: serde_json::Value = serde_json::from_slice(&body_bytes).unwrap();
+        assert_eq!(parsed["member_ids_active"], true);
+        assert_eq!(parsed["handles_exhausted"], true);
+        assert_eq!(parsed["handles_exhausted_at_unix"], 1_780_000_000);
+        assert_eq!(parsed["members_can_host"], false);
+        assert_eq!(parsed["members"][0]["member_id"], "11".repeat(16));
+        assert_eq!(parsed["retired_handles"][0]["handle"], "oldbob");
+        assert_eq!(parsed["retired_handles"][0]["member_id"], "22".repeat(16));
+
+        let _ = std::fs::remove_dir_all(&state_dir);
     }
 }

@@ -638,6 +638,15 @@ pub struct PenClientRecord {
     /// or `hogman.toml` `accept_incoming_sends = true`). Strictly `false` by default.
     #[serde(default)]
     pub accept_incoming_sends: bool,
+    /// Whether the one-time public certificate-log visibility notice has already been shown for
+    /// this pen on its first HTTPS (`Web` / `Folder`) share creation (`#6417`/`#6418`/`#6420`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ct_log_notice_shown: bool,
+    /// Owner-local pending `hogman member restore <handle>` bindings mapping normalized handle to
+    /// its 32-char lowercase hex `original_member_id`, consumed when the returning member's
+    /// replacement device is approved via `hogman approve`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pending_restored_member_ids: BTreeMap<String, String>,
     /// Live in-memory `GMK` (never serialized to cleartext disk JSON; zeroized on drop or quarantine).
     #[serde(skip)]
     pub(super) gmk: Option<Gmk>,
@@ -698,6 +707,11 @@ impl fmt::Debug for PenClientRecord {
             )
             .field("owner_vault_sealed", &self.owner_vault_sealed)
             .field("accept_incoming_sends", &self.accept_incoming_sends)
+            .field("ct_log_notice_shown", &self.ct_log_notice_shown)
+            .field(
+                "pending_restored_member_ids_count",
+                &self.pending_restored_member_ids.len(),
+            )
             .field("status", &self.status)
             .field("has_gmk", &self.gmk.is_some())
             .finish()
@@ -772,6 +786,8 @@ impl PenClientRecord {
             notified_member_devices_seeded: false,
             owner_vault_sealed: false,
             accept_incoming_sends: false,
+            ct_log_notice_shown: false,
+            pending_restored_member_ids: BTreeMap::new(),
             gmk: None,
         }
     }
@@ -834,6 +850,8 @@ impl PenClientRecord {
             notified_member_devices_seeded: false,
             owner_vault_sealed: false,
             accept_incoming_sends: false,
+            ct_log_notice_shown: false,
+            pending_restored_member_ids: BTreeMap::new(),
             gmk: None,
         }
     }

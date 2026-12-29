@@ -676,6 +676,7 @@ fn render_monochrome_emits_no_rgb_colors_across_workspace_and_modals() {
             device_name: "tablet".to_owned(),
             fingerprint: "1122-3344-5566-7788".to_owned(),
             wants_host: false,
+            client_only: false,
             sas_code: "654-321".to_owned(),
             is_owner_handle_collision: false,
             from_live_door: true,
@@ -1312,7 +1313,8 @@ fn confirmation_debounce_repeat_rejection_and_exact_tokens() {
     ));
     state.close_modal();
 
-    // 5. ApproveKnock (`wants_host=true`) -> `y` + Enter escalates to exact `SERVER` with fresh debounce!
+    // 5. ApproveKnock (`wants_host=true`) approves directly with `y` + Enter (default-on desktop
+    //    hosting, no `SERVER` escalation!), and `Tab` toggles `client_only` before confirming!
     let srv_knock = ModalState::ApproveKnock {
         pen_slug: "homepen".to_owned(),
         door_id_hex: "01".repeat(16),
@@ -1322,6 +1324,7 @@ fn confirmation_debounce_repeat_rejection_and_exact_tokens() {
         device_name: "srv-box".to_owned(),
         fingerprint: "1122-3344-5566-7788".to_owned(),
         wants_host: true,
+        client_only: false,
         sas_code: "957-115".to_owned(),
         is_owner_handle_collision: false,
         from_live_door: true,
@@ -1330,27 +1333,38 @@ fn confirmation_debounce_repeat_rejection_and_exact_tokens() {
     };
     state.open_modal_at(srv_knock, t0);
     let t1 = t0 + CONFIRM_ENTER_DEBOUNCE;
-    assert_eq!(press(&mut state, KeyCode::Enter, t1), KeyAction::None);
-    assert!(matches!(
-        state.modal,
-        Some(ModalState::ApproveEscalation {
-            required_token: "SERVER",
-            ..
-        })
-    ));
-    assert_eq!(state.confirm_installed_at, Some(t1));
-
-    // Lowercase "server" fails; exact "SERVER" after debounce succeeds!
-    type_str(&mut state, "server", t1 + CONFIRM_ENTER_DEBOUNCE);
     assert_eq!(
-        press(&mut state, KeyCode::Enter, t1 + CONFIRM_ENTER_DEBOUNCE),
-        KeyAction::None
+        press(&mut state, KeyCode::Enter, t1),
+        KeyAction::ResolveLiveKnock {
+            pen_slug: "homepen".to_owned(),
+            door_id_hex: "01".repeat(16),
+            decision: DoorKnockDecision::Approve {
+                door_id_hex: "01".repeat(16),
+                knock_id: "02".repeat(16),
+                client_only: false,
+                confirm_owner_handle: false,
+            },
+        }
     );
-    assert!(state.modal.is_some());
-    if let Some(ref mut m) = state.modal {
-        m.active_input_mut().unwrap().clear();
-    }
-    type_str(&mut state, "SERVER", t1 + CONFIRM_ENTER_DEBOUNCE);
+    // Re-open and press Tab to toggle `client_only=true`, then confirm!
+    let srv_knock_co = ModalState::ApproveKnock {
+        pen_slug: "homepen".to_owned(),
+        door_id_hex: "01".repeat(16),
+        knock_id: "02".repeat(16),
+        door_kind: DoorKind::JoinPen,
+        handle: "dave".to_owned(),
+        device_name: "srv-box".to_owned(),
+        fingerprint: "1122-3344-5566-7788".to_owned(),
+        wants_host: true,
+        client_only: false,
+        sas_code: "957-115".to_owned(),
+        is_owner_handle_collision: false,
+        from_live_door: true,
+        input: ModalInput::new("y"),
+        error: None,
+    };
+    state.open_modal_at(srv_knock_co, t1);
+    assert_eq!(press(&mut state, KeyCode::Tab, t1), KeyAction::None);
     assert_eq!(
         press(&mut state, KeyCode::Enter, t1 + CONFIRM_ENTER_DEBOUNCE),
         KeyAction::ResolveLiveKnock {
@@ -1359,7 +1373,7 @@ fn confirmation_debounce_repeat_rejection_and_exact_tokens() {
             decision: DoorKnockDecision::Approve {
                 door_id_hex: "01".repeat(16),
                 knock_id: "02".repeat(16),
-                confirm_server: Some("SERVER".to_owned()),
+                client_only: true,
                 confirm_owner_handle: false,
             },
         }
@@ -1876,6 +1890,7 @@ fn incoming_live_knock_queues_without_clobbering_open_modal_and_prunes_stale() {
             device_name: "tablet".to_owned(),
             fingerprint: "1122-3344-5566-7788".to_owned(),
             wants_host: false,
+            client_only: false,
             sas_code: "957-115".to_owned(),
             is_owner_handle_collision: false,
             from_live_door: true,
@@ -2608,7 +2623,7 @@ async fn vt100_pobox_owner_open_approve_escalations_and_close_e2e() {
         "farm".to_owned(),
         active_door.window_id_hex.clone(),
         dave_knock_id.clone(),
-        None,
+        false,
         false,
     )
     .await;
@@ -2626,13 +2641,13 @@ async fn vt100_pobox_owner_open_approve_escalations_and_close_e2e() {
     assert_eq!(state.pending_requests_for_pen("farm").len(), 2);
     assert_eq!(fx.mock.lock().unwrap().entries.len(), 3);
 
-    // 5. Approve server (`bob`) with exact `SERVER` -> AddDevice(is_host=true) + IssueCertGrant.
+    // 5. Approve desktop host (`bob`) directly -> AddDevice(is_host=true) + IssueCertGrant.
     let bob_rep = execute_commit_join_approval(
         ctx.clone(),
         "farm".to_owned(),
         active_door.window_id_hex.clone(),
         bob_knock_id,
-        Some("SERVER".to_owned()),
+        false,
         false,
     )
     .await;
@@ -2649,7 +2664,7 @@ async fn vt100_pobox_owner_open_approve_escalations_and_close_e2e() {
         "farm".to_owned(),
         active_door.window_id_hex.clone(),
         owner_col_knock_id,
-        None,
+        false,
         true,
     )
     .await;
@@ -2757,6 +2772,7 @@ async fn vt100_pobox_non_owner_add_own_device_and_owner_device_add_e2e() {
         "farm".to_owned(),
         opened.window_id_hex.clone(),
         phone_knock_id,
+        false,
     )
     .await;
     assert!(fwd_rep.close_live_door_id.is_some());
@@ -2787,15 +2803,24 @@ async fn vt100_pobox_non_owner_add_own_device_and_owner_device_add_e2e() {
         other => panic!("expected OwnerDeviceAdd, got {other:?}"),
     };
 
-    // 6. Owner approves `OwnerDeviceAdd` -> commits Layer-0 AddDevice & acks owner envelope!
-    let appr_rep = execute_commit_owner_device_add(owner_ctx, "farm".to_owned(), msg_id_hex).await;
+    // 6. Owner approves `OwnerDeviceAdd` -> commits Layer-0 AddDevice(is_host=true) + 90d CertGrant & acks owner envelope!
+    let appr_rep =
+        execute_commit_owner_device_add(owner_ctx, "farm".to_owned(), msg_id_hex, false).await;
     assert!(
         appr_rep
             .logs
             .iter()
             .any(|(lvl, m)| *lvl == LogLevel::Ok && m.contains("alice-phone"))
     );
-    assert_eq!(fx.mock.lock().unwrap().entries.len(), 3);
+    assert_eq!(fx.mock.lock().unwrap().entries.len(), 4);
+    assert!(matches!(
+        &fx.mock.lock().unwrap().entries[2].1.body.op,
+        hogman_dag::LogOp::AddDevice(op) if op.is_host
+    ));
+    assert!(matches!(
+        &fx.mock.lock().unwrap().entries[3].1.body.op,
+        hogman_dag::LogOp::IssueCertGrant(_)
+    ));
     assert_eq!(fx.mock.lock().unwrap().acked_owner_ids.len(), 1);
 }
 
@@ -2847,7 +2872,7 @@ async fn vt100_pobox_live_controller_resolve_knock_auto_closes_single_drop_door(
         .resolve_knock(DoorKnockDecision::Approve {
             door_id_hex: active.window_id_hex.clone(),
             knock_id: erin_knock_id,
-            confirm_server: None,
+            client_only: false,
             confirm_owner_handle: false,
         })
         .await
@@ -2927,7 +2952,7 @@ async fn i152_single_use_door_close_is_terminal_under_aggressive_1ms_poller() {
             .resolve_knock(DoorKnockDecision::Approve {
                 door_id_hex: active.window_id_hex.clone(),
                 knock_id,
-                confirm_server: None,
+                client_only: false,
                 confirm_owner_handle: false,
             })
             .await
@@ -4294,6 +4319,7 @@ fn standalone_door_decline_emits_decline_door_drop_action() {
             device_name: "dave-box".to_owned(),
             fingerprint: "1122-3344-5566-7788".to_owned(),
             wants_host: false,
+            client_only: false,
             sas_code: "123-456".to_owned(),
             is_owner_handle_collision: false,
             from_live_door: false,
@@ -4467,7 +4493,7 @@ async fn vt100_pobox_streaming_door_never_auto_closes_and_decline_acks_server_dr
         .resolve_knock(DoorKnockDecision::Approve {
             door_id_hex: door_hex.clone(),
             knock_id: bob_knock_id,
-            confirm_server: None,
+            client_only: false,
             confirm_owner_handle: false,
         })
         .await
@@ -4501,7 +4527,7 @@ async fn vt100_pobox_streaming_door_never_auto_closes_and_decline_acks_server_dr
         "farm".to_owned(),
         door_hex.clone(),
         carol_knock_id,
-        None,
+        false,
         false,
     )
     .await;
@@ -4724,7 +4750,7 @@ async fn vt100_pobox_reknock_after_decline_same_device_appears_and_approves() {
         .resolve_knock(DoorKnockDecision::Approve {
             door_id_hex: door_hex,
             knock_id: id2,
-            confirm_server: None,
+            client_only: false,
             confirm_owner_handle: false,
         })
         .await
@@ -4892,7 +4918,7 @@ async fn vt100_pobox_duplicate_drops_same_device_isolate_decline_and_commit_exac
         .resolve_knock(DoorKnockDecision::Approve {
             door_id_hex: door_hex,
             knock_id: drop3_view.knock_id,
-            confirm_server: None,
+            client_only: false,
             confirm_owner_handle: false,
         })
         .await
@@ -4965,7 +4991,7 @@ async fn vt100_pobox_resolve_knock_fails_closed_on_mismatched_door_or_missing_dr
         .resolve_knock(DoorKnockDecision::Approve {
             door_id_hex: "ff".repeat(16),
             knock_id: bob_knock_id,
-            confirm_server: None,
+            client_only: false,
             confirm_owner_handle: false,
         })
         .await
@@ -7619,6 +7645,7 @@ fn vt100_open_door_config_owner_toggles_friend_vs_own_device_and_renders_live_hi
         device_name: "alice-phone".to_owned(),
         fingerprint: "1122-3344-5566-7788".to_owned(),
         wants_host: false,
+        client_only: false,
         sas_code: "654-321".to_owned(),
         is_owner_handle_collision: false,
         from_live_door: true,
@@ -7711,7 +7738,7 @@ async fn vt100_owner_opens_and_directly_approves_own_device_door_live_and_standa
         .resolve_knock(DoorKnockDecision::Approve {
             door_id_hex: opened.window_id_hex.clone(),
             knock_id: pk.knock_id.clone(),
-            confirm_server: None,
+            client_only: false,
             confirm_owner_handle: false,
         })
         .await
@@ -7773,11 +7800,11 @@ async fn vt100_owner_opens_and_directly_approves_own_device_door_live_and_standa
     };
 
     let report =
-        execute_commit_add_own_forward(ctx, "farm".to_owned(), door_id_hex, knock_id).await;
+        execute_commit_add_own_forward(ctx, "farm".to_owned(), door_id_hex, knock_id, false).await;
     assert!(
         report.logs.iter().any(|(_, line)| line
-            .contains("To host on that device: hogman server enable owner owner-mini")),
-        "expected direct approval log with server enable hint, got: {:?}",
+            .contains("Approved own device 'owner-mini' for '@owner' in 'farm' (desktop hosting enabled")),
+        "expected direct approval log with desktop hosting enabled, got: {:?}",
         report.logs
     );
     assert!(
@@ -8920,6 +8947,7 @@ async fn v0215_vt100_execute_kick_member_atomic_and_toctou_drift_abort() {
         "farm".to_owned(),
         opened.window_id_hex,
         phone_knock_id,
+        false,
     )
     .await;
     let owner_inspect =
@@ -8929,7 +8957,9 @@ async fn v0215_vt100_execute_kick_member_atomic_and_toctou_drift_abort() {
         [PendingRequestItem::OwnerDeviceAdd { msg_id_hex, .. }] => msg_id_hex.clone(),
         other => panic!("expected OwnerDeviceAdd, got {other:?}"),
     };
-    let _ = execute_commit_owner_device_add(owner_ctx.clone(), "farm".to_owned(), msg_id_hex).await;
+    let _ =
+        execute_commit_owner_device_add(owner_ctx.clone(), "farm".to_owned(), msg_id_hex, false)
+            .await;
     let alice_pk2 = phone.device_pubkey;
 
     // 1. Stale `execute_kick_member` (1 expected pk when alice now has 2 active devices) MUST abort TOCTOU!

@@ -444,6 +444,7 @@ pub(super) fn render_modal(
             device_name,
             fingerprint,
             wants_host,
+            client_only,
             sas_code,
             is_owner_handle_collision,
             input,
@@ -492,13 +493,18 @@ pub(super) fn render_modal(
                     "[!OWN] OWNER-HANDLE collision (host forced OFF; Step 2 OWNER-HANDLE)",
                     theme.err_text(),
                 )
-            } else if *wants_host {
+            } else if *client_only {
                 (
-                    "[HOST] hosting requested — Step 2 exact SERVER token required",
-                    theme.err_text(),
+                    "client-only (--client-only; Tab to enable hosting)",
+                    theme.base(),
+                )
+            } else if *wants_host || *door_kind == DoorKind::AddOwnDevice {
+                (
+                    "desktop (hosting enabled; Tab for client-only)",
+                    theme.bright(),
                 )
             } else {
-                ("device", theme.base())
+                ("client-only", theme.base())
             };
             body.push_kv("Role:", role_str, role_style, theme);
             body.push_kv(
@@ -599,6 +605,7 @@ pub(super) fn render_modal(
             requester_device_name,
             new_device_name,
             fingerprint,
+            client_only,
             input,
             error,
             ..
@@ -625,8 +632,13 @@ pub(super) fn render_modal(
             body.push_kv(
                 "New Device:",
                 format!(
-                    "{} (device, non-host)",
-                    sanitize_single_line(new_device_name)
+                    "{} ({})",
+                    sanitize_single_line(new_device_name),
+                    if *client_only {
+                        "client-only; Tab to enable hosting"
+                    } else {
+                        "desktop hosting enabled; Tab for client-only"
+                    }
                 ),
                 theme.base(),
                 theme,

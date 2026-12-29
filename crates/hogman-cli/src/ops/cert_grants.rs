@@ -467,8 +467,12 @@ pub async fn renew_due_cert_grants(
     let mut skipped_not_due = 0usize;
     let mut any_registry_synced = false;
 
-    // Pass 1: evaluate tracked `auto_renew_grants` using the same fail-closed window & TTL rules
-    // as `daemon/autorenew.rs`.
+    // Pass 1: evaluate tracked `auto_renew_grants` using the same fail-closed window, TTL,
+    // and active-HTTPS-only eligibility rules as `daemon/autorenew.rs` (`RT-6`).
+    let rec_snapshot = store
+        .get_pen(&rec.group_id)
+        .cloned()
+        .unwrap_or_else(|| rec.clone());
     for cand in tracked_list {
         let live_grant = state.active_grants().get(&cand.grant_id).cloned();
         let eligible = state.is_host_active(&cand.host_pubkey)
@@ -486,6 +490,23 @@ pub async fn renew_due_cert_grants(
             continue;
         }
         let live_grant = live_grant.expect("checked eligible above");
+        if !super::share_resolve::host_has_active_https_shares(
+            &rec_snapshot,
+            Some(store.root_dir()),
+            &cand.host_pubkey,
+        ) {
+            if live_grant.expires_at_unix <= now_unix {
+                let prune_gid = cand.grant_id;
+                store.mutate_pen_atomic(&rec.group_id, |latest| {
+                    latest.remove_auto_renew_for_grant(&prune_gid);
+                    Ok(())
+                })?;
+                pruned += 1;
+            } else {
+                skipped_not_due += 1;
+            }
+            continue;
+        }
         let ttl_days = cand.ttl_days.clamp(1, AUTO_SERVER_CERT_GRANT_TTL_DAYS as u64);
         let ttl_secs = (ttl_days as i64).saturating_mul(86_400);
         let renew_window_secs = (ttl_secs / 3).max(3_600);
@@ -583,10 +604,22 @@ pub async fn renew_due_cert_grants(
         });
     }
 
-    // Pass 2: renew any remaining active host whose best covering grant expires within <= 30d
-    // (for example, hosts whose grant was issued manually or recovered on a new machine).
+    // Pass 2: renew any remaining active HTTPS host whose best covering grant expires within
+    // <= 30d (for example, hosts whose grant was issued manually or recovered on a new machine).
+    // Strictly skips idle hosts with zero active HTTPS shares (`v0.2.15` §3.3 / `RT-6`).
+    let rec_for_pass2 = store
+        .get_pen(&rec.group_id)
+        .cloned()
+        .unwrap_or_else(|| rec.clone());
     let mut best_by_host: BTreeMap<Ed25519PublicKey, (GrantId, i64)> = BTreeMap::new();
     for (_, grant) in state.effective_active_grants() {
+        if !super::share_resolve::host_has_active_https_shares(
+            &rec_for_pass2,
+            Some(store.root_dir()),
+            &grant.host_pubkey,
+        ) {
+            continue;
+        }
         match best_by_host.get(&grant.host_pubkey) {
             Some(&(_, prev_exp)) if prev_exp >= grant.expires_at_unix => {}
             _ => {
@@ -670,9 +703,20 @@ pub async fn renew_due_cert_grants(
         });
     }
 
-    // Recompute earliest remaining lifetime across all active hosts after renewals.
+    // Recompute earliest remaining lifetime across all active HTTPS hosts after renewals.
+    let rec_final = store
+        .get_pen(&rec.group_id)
+        .cloned()
+        .unwrap_or_else(|| rec.clone());
     let mut final_best: BTreeMap<Ed25519PublicKey, i64> = BTreeMap::new();
     for (_, grant) in state.effective_active_grants() {
+        if !super::share_resolve::host_has_active_https_shares(
+            &rec_final,
+            Some(store.root_dir()),
+            &grant.host_pubkey,
+        ) {
+            continue;
+        }
         final_best
             .entry(grant.host_pubkey)
             .and_modify(|exp| {

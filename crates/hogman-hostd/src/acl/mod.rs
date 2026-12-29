@@ -18,6 +18,7 @@
 mod apply;
 mod bootstrap;
 mod controller;
+mod identity;
 mod persistence;
 mod pin;
 mod push;
@@ -30,6 +31,9 @@ mod tests;
 
 pub use bootstrap::load_or_bootstrap_authority_state;
 pub use controller::{AclController, ExternalEntriesHook, find_active_cert_grant_in_state};
+pub use identity::{
+    PEER_HANDLE_MAX_LEN, PeerIdentityMap, PeerIdentityView, is_valid_peer_handle,
+};
 pub use persistence::{
     PersistedAuthorityLog, load_authority_log_from_file_with_pin,
     load_authority_state_from_file_with_pin, save_authority_log_atomic,

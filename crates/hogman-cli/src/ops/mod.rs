@@ -57,9 +57,13 @@ pub use cert_status::{
 };
 pub(crate) use directory::load_or_hydrate_directory;
 pub use directory::{
-    AddShareOutcome, AssignShareOutcome, ListedShare, PublishDirectoryOutcome, RemoveShareOutcome,
-    RenameMemberOutcome, SetPenRelaysOutcome, add_share, assign_share, list_shares,
-    publish_directory, remove_share, rename_member, set_pen_relays,
+    AddShareOutcome, AssignShareOutcome, ExistingMemberHostSummary, ListedShare,
+    PublishDirectoryOutcome, RemoveShareOutcome, RenameMemberOutcome, RestoreMemberOutcome,
+    RestoreMemberPlan, SetPenPolicyOutcome, SetPenRelaysOutcome, UpgradeFormatMemberGroup,
+    UpgradePenFormatOutcome, UpgradePenFormatPlan, add_share, assign_share,
+    generate_nonzero_member_id, generate_unique_member_id, list_shares, plan_restore_member,
+    plan_upgrade_pen_format, publish_directory, reconcile_retired_handles_with_state, remove_share,
+    rename_member, restore_member, set_pen_members_can_host, set_pen_relays, upgrade_pen_format,
 };
 pub(crate) use host_shares::{
     build_merged_host_share_entries, collect_existing_host_overrides,
@@ -107,8 +111,8 @@ pub use recovery::{
     RecoverRotateOwnerOutcome, RecoverRotateOwnerPlan, RecoveryDeviceSummary,
     RecoveryRevocationPolicy, execute_recover_rotate_owner,
     execute_recover_rotate_owner_with_vault_password, mint_freshness_attestation_for_state,
-    plan_recover_rotate_owner, recover_rotate_owner, sign_rotate_owner_cutover_artifacts,
-    sign_rotate_recovery_freshness,
+    plan_recover_rotate_owner, plan_recover_rotate_owner_with_options, recover_rotate_owner,
+    sign_rotate_owner_cutover_artifacts, sign_rotate_recovery_freshness,
 };
 pub use resolve::{
     PenTarget, ResolveDeviceOpts, ResolvedDeviceCandidate, ResolvedDeviceMatch,
@@ -121,8 +125,9 @@ pub use server::{
     server_enable,
 };
 pub use share_resolve::{
-    ResolvedGameShare, ResolvedShareRoute, ResolvedStreamService,
-    active_cert_grant_expiry_for_scope, apply_fetched_host_shares_and_pins, host_add_seq,
+    ResolvedGameShare, ResolvedShareRoute, ResolvedStreamService, ShareSlugConflict,
+    active_cert_grant_expiry_for_scope, apply_fetched_host_shares_and_pins,
+    detect_share_slug_conflicts, host_add_seq, host_has_active_https_shares,
     list_effective_shares, resolve_effective_pen_shares, resolve_effective_stream_services,
     resolve_game_share, update_share_host_pin,
 };

@@ -288,6 +288,61 @@ pub(super) fn validate_cli_share_name(name: &str) -> anyhow::Result<()> {
     );
 }
 
+/// Exact locked one-time Certificate-Log visibility notice printed to stderr on a host's
+/// first HTTPS (`Web`/`Folder`) share in a pen (`v0.2.15` §3.6, `#6417`/`#6418`/`#6420`).
+pub(crate) fn format_ct_log_visibility_notice(fqdn: &str) -> String {
+    format!(
+        "Note: HTTPS share names like {} appear in public certificate logs. Share contents stay encrypted between viewers and your device.",
+        sanitize_cli_display(fqdn)
+    )
+}
+
+/// Checks whether a pen had zero existing local HTTPS (`Web`/`Folder`) shares BEFORE a share
+/// write and has not yet shown the one-time CT-log notice.
+pub(crate) fn should_emit_ct_log_notice_before_write(
+    store: &ClientStore,
+    state_dir: &Path,
+    group_id: &hogman_dag::GroupId,
+) -> bool {
+    let Some(rec) = store.get_pen(group_id) else {
+        return false;
+    };
+    if rec.ct_log_notice_shown {
+        return false;
+    }
+    let shares_path = default_shares_file_path(state_dir, group_id);
+    let had_https = crate::ops::load_local_shares_file_optional(&shares_path)
+        .ok()
+        .flatten()
+        .is_some_and(|file| {
+            file.shares.iter().any(|s| {
+                matches!(
+                    s.kind,
+                    crate::ops::LocalShareKind::Web | crate::ops::LocalShareKind::Folder
+                )
+            })
+        });
+    !had_https
+}
+
+/// Prints the one-time CT-log notice to stderr (never in `--json` mode) and atomically marks
+/// `rec.ct_log_notice_shown = true`.
+pub(crate) fn emit_ct_log_notice_once(
+    store: &mut ClientStore,
+    group_id: &hogman_dag::GroupId,
+    fqdn: &str,
+    json: bool,
+) {
+    if json {
+        return;
+    }
+    eprintln!("{}", format_ct_log_visibility_notice(fqdn));
+    let _ = store.mutate_pen_atomic(group_id, |rec| {
+        rec.ct_log_notice_shown = true;
+        Ok(())
+    });
+}
+
 /// Returns clear 1-line stderr warnings when an imperative `hogman share` command replaces an
 /// existing local share in `shares.json` and loosens its host-local `hogman.toml` settings
 /// (`direct_only: true -> false` or web `forwarded_headers: Some(false) -> default true`, `#6289`).
@@ -357,6 +412,16 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
     let keychain = open_hot_keychain(&ctx.state_dir)?;
     let pen_target = resolve_host_pen_target(ctx, &store, args.pen.as_deref())?;
 
+    let existing_pen_gid = resolve_pen(&store, &pen_target.pen_slug)
+        .ok()
+        .map(|p| p.group_id);
+    let emit_ct_notice = matches!(
+        target,
+        PublishShareTarget::Web { .. } | PublishShareTarget::Folder { .. }
+    ) && existing_pen_gid.is_some_and(|gid| {
+        should_emit_ct_log_notice_before_write(&store, &ctx.state_dir, &gid)
+    });
+
     // Inspect any existing local share spec BEFORE overwriting `shares.json` so imperative
     // `hogman share` warns if it loosens `direct_only = true` or `forwarded_headers = false`
     // (`@swinherd` `#6289` nit).
@@ -400,6 +465,9 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
 
     for warning in &loosening_warnings {
         eprintln!("{warning}");
+    }
+    if emit_ct_notice && out.kind.requires_cert_grant() {
+        emit_ct_log_notice_once(&mut store, &out.group_id, &out.fqdn, ctx.json);
     }
 
     // Unified single-daemon hosting (`G2`, `G8`, `#4665` §3): never write plaintext workstation
@@ -882,6 +950,7 @@ struct ShareListItem {
 struct ShareListState {
     items: Vec<ShareListItem>,
     orphaned_list: Vec<String>,
+    conflicts: Vec<crate::ops::ShareSlugConflict>,
     stream_services: Vec<crate::ops::ResolvedStreamService>,
     cert_file: Option<crate::ops::CertStatusFile>,
     local_shares_direct_only: std::collections::HashMap<String, bool>,
@@ -963,6 +1032,10 @@ fn collect_share_list_state(
 
     let items: Vec<ShareListItem> = by_fqdn.into_values().collect();
     let orphaned_list: Vec<String> = orphaned_slugs.into_iter().collect();
+    let conflicts = auth_state
+        .as_ref()
+        .map(|st| crate::ops::detect_share_slug_conflicts(st, rec, unix_now_secs()))
+        .unwrap_or_default();
     let stream_services = auth_state
         .as_ref()
         .map(|st| crate::ops::resolve_effective_stream_services(st, rec))
@@ -971,6 +1044,7 @@ fn collect_share_list_state(
     Ok(ShareListState {
         items,
         orphaned_list,
+        conflicts,
         stream_services,
         cert_file,
         local_shares_direct_only,
@@ -1070,6 +1144,7 @@ fn build_share_list_json_value(
         "pen": rec.pen_slug,
         "shares": rows,
         "orphaned_shares": orphaned_rows,
+        "share_slug_conflicts": &state.conflicts,
         "stream_services": &state.stream_services,
     })
 }
@@ -1098,6 +1173,7 @@ fn run_share_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Result<()> {
         println!("{}", serde_json::to_string_pretty(&json_val)?);
     } else if state.items.is_empty()
         && state.orphaned_list.is_empty()
+        && state.conflicts.is_empty()
         && state.stream_services.is_empty()
     {
         println!(
@@ -1139,6 +1215,37 @@ fn run_share_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Result<()> {
                 "{}",
                 format_orphaned_share_line(slug, &rec.pen_slug, &rec.pen_apex)
             );
+        }
+        for conflict in &state.conflicts {
+            let safe_slug = sanitize_cli_display(&conflict.share_slug);
+            let safe_pen = sanitize_cli_display(&rec.pen_slug);
+            let hosts: Vec<String> = conflict
+                .competing_hosts
+                .iter()
+                .map(|pk| {
+                    let fp = super::style::short_hex_fingerprint(&pk.to_hex());
+                    match rec.directory.as_ref().and_then(|d| d.members.get(pk)) {
+                        Some(p) => format!(
+                            "@{}/{} [{fp}]",
+                            sanitize_cli_display(&p.handle),
+                            sanitize_cli_display(&p.device_name)
+                        ),
+                        None => format!("[{fp}]"),
+                    }
+                })
+                .collect();
+            if conflict.pinned_host.is_none() && !conflict.orphaned {
+                println!(
+                    "! CONFLICT  {safe_slug}  advertised by multiple hosts: {}  (Owner: `hogman share assign {safe_slug} --device <host> --pen {safe_pen}`)",
+                    hosts.join(", ")
+                );
+            } else if let Some(pinned_pk) = conflict.pinned_host {
+                let pinned_fp = super::style::short_hex_fingerprint(&pinned_pk.to_hex());
+                println!(
+                    "! SHADOWED  {safe_slug}  pinned to [{pinned_fp}], also advertised by {} (ignored)",
+                    hosts.join(", ")
+                );
+            }
         }
         if !state.stream_services.is_empty() {
             if !state.items.is_empty() || !state.orphaned_list.is_empty() {
@@ -1573,5 +1680,92 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn v0215_ct_log_visibility_notice_exact_copy_and_once_per_pen_https_only() {
+        use crate::ops::{
+            LOCAL_SHARES_FILE_VERSION, LocalShareSpec, LocalSharesFile, save_local_shares_file,
+        };
+        use crate::state::PenClientRecord;
+        use hogman_dag::{Ed25519SecretKey, EntryHash, GroupId};
+        use url::Url;
+
+        // 1. Exact locked copy (`v0.2.15` §3.6, `#6417`/`#6418`/`#6420`).
+        assert_eq!(
+            format_ct_log_visibility_notice("photos--myfarm.p.hogpen.network"),
+            "Note: HTTPS share names like photos--myfarm.p.hogpen.network appear in public certificate logs. Share contents stay encrypted between viewers and your device."
+        );
+
+        let mut rnd = [0u8; 8];
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
+            .unwrap();
+        let state_dir = std::env::temp_dir().join(format!("hm-ct-notice-{}", hex::encode(rnd)));
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let mut store = ClientStore::open(state_dir.clone()).unwrap();
+        let gid = GroupId::generate().unwrap();
+        let dev = Ed25519SecretKey::generate().unwrap().public_key();
+        let owner = Ed25519SecretKey::generate().unwrap().public_key();
+        let rec_pk = Ed25519SecretKey::generate().unwrap().public_key();
+        let rec = PenClientRecord::new_active(
+            gid,
+            EntryHash([0x11; 32]),
+            "myfarm".to_owned(),
+            hogman_dag::DEFAULT_PEN_APEX.to_owned(),
+            dev,
+            owner,
+            rec_pk,
+            1,
+            1,
+            1,
+            1,
+            EntryHash([0x22; 32]),
+            Url::parse("https://registry.example").unwrap(),
+            Vec::new(),
+            None,
+        );
+        store.upsert_pen(rec).unwrap();
+
+        // 2. Zero shares -> notice SHOULD emit!
+        assert!(should_emit_ct_log_notice_before_write(&store, &state_dir, &gid));
+
+        // 3. Only a Game share in shares.json -> notice STILL SHOULD emit on first HTTPS share!
+        let shares_path = default_shares_file_path(&state_dir, &gid);
+        save_local_shares_file(
+            &shares_path,
+            &LocalSharesFile {
+                version: LOCAL_SHARES_FILE_VERSION,
+                pen_slug: Some("myfarm".to_owned()),
+                shares: vec![LocalShareSpec::game("mcraft", "tcp", "127.0.0.1:25565")],
+            },
+        )
+        .unwrap();
+        assert!(should_emit_ct_log_notice_before_write(&store, &state_dir, &gid));
+
+        // 4. After emitting once -> `ct_log_notice_shown = true`, never spammed again!
+        emit_ct_log_notice_once(&mut store, &gid, "photos--myfarm.p.hogpen.network", false);
+        assert!(store.get_pen(&gid).unwrap().ct_log_notice_shown);
+        assert!(!should_emit_ct_log_notice_before_write(&store, &state_dir, &gid));
+
+        // 5. Even if `ct_log_notice_shown` is false (upgraded pen with existing HTTPS share),
+        //    existing HTTPS share in `shares.json` suppresses the first-share notice.
+        store
+            .mutate_pen_atomic(&gid, |r| {
+                r.ct_log_notice_shown = false;
+                Ok(())
+            })
+            .unwrap();
+        save_local_shares_file(
+            &shares_path,
+            &LocalSharesFile {
+                version: LOCAL_SHARES_FILE_VERSION,
+                pen_slug: Some("myfarm".to_owned()),
+                shares: vec![LocalShareSpec::web("photos", "http://127.0.0.1:8080")],
+            },
+        )
+        .unwrap();
+        assert!(!should_emit_ct_log_notice_before_write(&store, &state_dir, &gid));
+
+        let _ = std::fs::remove_dir_all(&state_dir);
     }
 }

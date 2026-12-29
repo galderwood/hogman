@@ -278,7 +278,10 @@ pub(super) fn check_client_state(state_dir: &Path, checks: &mut Vec<DoctorCheck>
                                     });
                                 let safe_slug = crate::cli::sanitize_cli_display(&pen.pen_slug);
                                 for exp in crate::daemon::collect_expiring_cert_grants(
-                                    &state, pen, now_unix,
+                                    &state,
+                                    pen,
+                                    Some(state_dir),
+                                    now_unix,
                                 ) {
                                     let host_fp =
                                         crate::ops::format_device_fingerprint(&exp.host_pubkey);
@@ -442,6 +445,7 @@ pub(super) fn check_client_state(state_dir: &Path, checks: &mut Vec<DoctorCheck>
             }
 
             check_share_certs(state_dir, &pens, now_unix, checks);
+            check_layer1_identity_and_share_conflicts(&store, &pens, now_unix, checks);
             check_staged_recovery_keys(state_dir, &pens, checks);
             check_owner_key_custody(state_dir, &pens, checks);
             check_hot_key_backend(state_dir, checks);
@@ -811,6 +815,107 @@ fn check_hot_key_backend(state_dir: &Path, checks: &mut Vec<DoctorCheck>) {
                 "{backend} (0600 device-local key files inside 0700 keys directory)"
             ),
             remediation: None,
+        });
+    }
+}
+
+/// Checks Layer-1 Phase-B identity format status (`member_ids_active`, `handles_exhausted` +
+/// latch date) and multi-host unpinned share-slug conflicts (`#6389` #2) across active pens.
+fn check_layer1_identity_and_share_conflicts(
+    store: &ClientStore,
+    pens: &[crate::state::PenClientRecord],
+    now_unix: i64,
+    checks: &mut Vec<DoctorCheck>,
+) {
+    let mut pre_phase_b_pens = Vec::new();
+    let mut exhausted_pens = Vec::new();
+    let mut conflict_items = Vec::new();
+
+    for pen in pens {
+        if !matches!(pen.status, PenLifecycleStatus::Active) {
+            continue;
+        }
+        let safe_slug = crate::cli::sanitize_cli_display(&pen.pen_slug);
+        if let Some(ref dir) = pen.directory {
+            if dir.handles_exhausted() {
+                let latch_desc = dir
+                    .handles_exhausted_at_unix
+                    .map(|ts| {
+                        format!(
+                            " (latched {}, unix {ts})",
+                            crate::cli::style::format_unix_brief(ts)
+                        )
+                    })
+                    .unwrap_or_default();
+                exhausted_pens.push(format!(
+                    "{safe_slug}: retired_handles reached 512-entry cap{latch_desc}"
+                ));
+            } else if !dir.members.is_empty() && !dir.is_phase_b_identity_active() {
+                pre_phase_b_pens.push(safe_slug.clone());
+            }
+        }
+        if let Ok(Some(state)) = store.load_pen_authority_log_readonly(&pen.group_id) {
+            for conflict in crate::ops::detect_share_slug_conflicts(&state, pen, now_unix) {
+                let safe_share = crate::cli::sanitize_cli_display(&conflict.share_slug);
+                if conflict.pinned_host.is_none() && !conflict.orphaned {
+                    conflict_items.push(format!(
+                        "{safe_slug}/{safe_share}: {} hosts advertising unpinned slug (run `hogman share assign {safe_share} --device <host> --pen {safe_slug}`)",
+                        conflict.competing_hosts.len()
+                    ));
+                } else if conflict.pinned_host.is_some() {
+                    conflict_items.push(format!(
+                        "{safe_slug}/{safe_share}: shadowed by {} non-pinned host(s)",
+                        conflict.competing_hosts.len()
+                    ));
+                }
+            }
+        }
+    }
+
+    if !exhausted_pens.is_empty() {
+        let mut detail = format!(
+            "retired handles exhausted (new handles and renames blocked): {}",
+            exhausted_pens.join("; ")
+        );
+        if !pre_phase_b_pens.is_empty() {
+            detail.push_str(&format!(
+                "; pre-Phase-B format on: {}",
+                pre_phase_b_pens.join(", ")
+            ));
+        }
+        checks.push(DoctorCheck {
+            name: "member_identity".to_string(),
+            status: CheckStatus::Warn,
+            detail,
+            remediation: Some(
+                "Audit handle-keyed app accounts, then run `hogman recover --pen <slug> --clear-retired-handles` on the owner device."
+                    .to_string(),
+            ),
+        });
+    } else if !pre_phase_b_pens.is_empty() {
+        checks.push(DoctorCheck {
+            name: "member_identity".to_string(),
+            status: CheckStatus::Pass,
+            detail: format!(
+                "pre-Phase-B directory format on {} (member_ids_active=false; run `hogman pen upgrade-format --pen <slug>` after updating peers to >= v0.2.14)",
+                pre_phase_b_pens.join(", ")
+            ),
+            remediation: None,
+        });
+    }
+
+    if !conflict_items.is_empty() {
+        checks.push(DoctorCheck {
+            name: "share_slug_conflicts".to_string(),
+            status: CheckStatus::Warn,
+            detail: format!(
+                "share slug conflict(s) detected: {}",
+                conflict_items.join("; ")
+            ),
+            remediation: Some(
+                "Pen owner can resolve collisions authoritatively with `hogman share assign <slug> --device <host> --pen <slug>`."
+                    .to_string(),
+            ),
         });
     }
 }

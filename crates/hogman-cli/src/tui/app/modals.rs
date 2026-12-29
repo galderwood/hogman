@@ -200,8 +200,27 @@ pub(super) fn handle_modal_key_event(
         _ => {}
     }
 
-    // Shortcuts inside `NewShare` and `ComposeMessage`.
+    // Shortcuts inside `NewShare`, `ComposeMessage`, and approval modals (`Tab` toggles client-only).
     match state.modal.as_mut() {
+        Some(ModalState::ApproveKnock {
+            client_only,
+            is_owner_handle_collision,
+            error,
+            ..
+        }) if matches!(code, KeyCode::Tab | KeyCode::BackTab) => {
+            if !*is_owner_handle_collision {
+                *client_only = !*client_only;
+                *error = None;
+            }
+            return KeyAction::None;
+        }
+        Some(ModalState::ApproveOwnerDeviceAdd {
+            client_only, error, ..
+        }) if matches!(code, KeyCode::Tab | KeyCode::BackTab) => {
+            *client_only = !*client_only;
+            *error = None;
+            return KeyAction::None;
+        }
         Some(ModalState::NewShare { active_field, .. }) => match code {
             KeyCode::Tab | KeyCode::Down => {
                 *active_field = active_field.next();
@@ -423,7 +442,7 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
             handle,
             device_name,
             fingerprint,
-            wants_host,
+            client_only,
             is_owner_handle_collision,
             from_live_door,
             ..
@@ -447,24 +466,6 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
                     );
                     return KeyAction::None;
                 }
-                if door_kind == DoorKind::JoinPen && wants_host {
-                    state.open_modal_at(
-                        ModalState::ApproveEscalation {
-                            pen_slug,
-                            door_id_hex,
-                            knock_id,
-                            handle,
-                            device_name,
-                            fingerprint,
-                            required_token: "SERVER",
-                            from_live_door,
-                            input: ModalInput::default(),
-                            error: None,
-                        },
-                        now,
-                    );
-                    return KeyAction::None;
-                }
                 state.close_modal();
                 if from_live_door {
                     KeyAction::ResolveLiveKnock {
@@ -473,7 +474,7 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
                         decision: DoorKnockDecision::Approve {
                             door_id_hex,
                             knock_id,
-                            confirm_server: None,
+                            client_only,
                             confirm_owner_handle: false,
                         },
                     }
@@ -482,7 +483,7 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
                         pen_slug,
                         door_id_hex,
                         knock_id,
-                        confirm_server: None,
+                        client_only,
                         confirm_owner_handle: false,
                     }
                 } else {
@@ -490,6 +491,7 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
                         pen_slug,
                         door_id_hex,
                         knock_id,
+                        client_only,
                     }
                 }
             }
@@ -529,7 +531,6 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
         } => match confirm_decision.expect("confirmation modal") {
             ModalConfirmDecision::Confirmed => {
                 state.close_modal();
-                let confirm_server = (required_token == "SERVER").then(|| "SERVER".to_owned());
                 let confirm_owner_handle = required_token == "OWNER-HANDLE";
                 if from_live_door {
                     KeyAction::ResolveLiveKnock {
@@ -538,7 +539,7 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
                         decision: DoorKnockDecision::Approve {
                             door_id_hex,
                             knock_id,
-                            confirm_server,
+                            client_only: false,
                             confirm_owner_handle,
                         },
                     }
@@ -547,7 +548,7 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
                         pen_slug,
                         door_id_hex,
                         knock_id,
-                        confirm_server,
+                        client_only: false,
                         confirm_owner_handle,
                     }
                 }
@@ -585,6 +586,7 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
         ModalState::ApproveOwnerDeviceAdd {
             pen_slug,
             msg_id_hex,
+            client_only,
             ..
         } => match confirm_decision.expect("confirmation modal") {
             ModalConfirmDecision::Confirmed => {
@@ -592,6 +594,7 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
                 KeyAction::CommitOwnerDeviceAdd {
                     pen_slug,
                     msg_id_hex,
+                    client_only,
                 }
             }
             ModalConfirmDecision::Declined => {

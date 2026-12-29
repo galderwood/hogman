@@ -1,16 +1,19 @@
 //! Out-of-log encrypted directory publishing and share catalog CRUD operations
 //! (`publish_directory`, `add_share`, `remove_share`, `list_shares`).
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use anyhow::bail;
 use serde::Serialize;
 use url::Url;
 
+use hogman_dag::crypto::random_bytes;
 use hogman_dag::names::ShareLabel;
 use hogman_dag::{
     AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey, GrantId,
-    GroupId, LogOp, ShareDefinition, SignedDirectorySnapshot, normalize_member_handle,
-    normalize_member_handle_for_write,
-    sign_pen_slug_binding, validate_directory_display_str,
+    GroupId, LogOp, MAX_RETIRED_HANDLES, MEMBER_ID_LEN, ShareDefinition, SignedDirectorySnapshot,
+    normalize_member_handle, normalize_member_handle_for_write, sign_pen_slug_binding,
+    validate_directory_display_str,
 };
 
 use crate::registry_client::RegistryClient;
@@ -20,13 +23,64 @@ use super::hostd_config::refresh_hostd_config_pen_slug_binding_locked;
 use super::resolve::resolve_host_device_selector;
 use super::share_resolve::active_cert_grant_expiry_for_scope;
 use super::sync::{
-    PHASE_B_IDENTITY_UPGRADE_MSG, decrypt_latest_directory, map_canonical_cbor_upgrade_error,
-    sync_owner_log_or_local,
+    decrypt_latest_directory, map_canonical_cbor_upgrade_error, sync_owner_log_or_local,
 };
 use super::{
     collect_directory_relay_urls, load_owner_secret_key, load_verified_pen_gmk,
     parse_and_validate_relays, resolve_pen, unix_now_secs,
 };
+
+/// Generates a fresh non-zero 128-bit CSPRNG Layer-1 `member_id`.
+pub fn generate_nonzero_member_id() -> anyhow::Result<[u8; MEMBER_ID_LEN]> {
+    for _ in 0..64 {
+        let candidate: [u8; MEMBER_ID_LEN] = random_bytes()?;
+        if candidate != [0u8; MEMBER_ID_LEN] {
+            return Ok(candidate);
+        }
+    }
+    bail!("CSPRNG failed generating non-zero member_id");
+}
+
+/// Generates a fresh non-zero 128-bit CSPRNG Layer-1 `member_id` guaranteed unused across
+/// both `dir.members` and `dir.retired_handles`.
+pub fn generate_unique_member_id(dir: &DirectorySnapshot) -> anyhow::Result<[u8; MEMBER_ID_LEN]> {
+    let mut used: BTreeSet<[u8; MEMBER_ID_LEN]> = dir
+        .members
+        .values()
+        .filter_map(|m| m.member_id)
+        .chain(dir.retired_handles.values().copied())
+        .collect();
+    used.insert([0u8; MEMBER_ID_LEN]);
+    for _ in 0..64 {
+        let candidate: [u8; MEMBER_ID_LEN] = random_bytes()?;
+        if !used.contains(&candidate) {
+            return Ok(candidate);
+        }
+    }
+    bail!("CSPRNG failed generating unique non-zero member_id");
+}
+
+/// Reconciles `dir.members` against `state.revoked_pubkeys()`, removing revoked/self-revoked
+/// device pubkeys and — on Phase-B snapshots — retiring last-device handles into
+/// `dir.retired_handles` (latching `handles_exhausted_at_unix` at 512 without failing).
+pub fn reconcile_retired_handles_with_state(
+    state: &AuthorityState,
+    dir: &mut DirectorySnapshot,
+    now_unix: i64,
+) -> usize {
+    let revoked_in_dir: Vec<Ed25519PublicKey> = dir
+        .members
+        .keys()
+        .copied()
+        .filter(|pk| state.revoked_pubkeys().contains(pk))
+        .collect();
+    if revoked_in_dir.is_empty() {
+        return 0;
+    }
+    let count = revoked_in_dir.len();
+    dir.remove_devices_and_retire_phase_b_handles(&revoked_in_dir, now_unix);
+    count
+}
 
 /// Result of signing and publishing an out-of-log [`SignedDirectorySnapshot`].
 #[derive(Debug, Clone, Serialize)]
@@ -289,6 +343,11 @@ async fn publish_directory_with_state_inner(
 
     // #4680 §2: Always preserve or populate Owner's `owner_ek` matching Layer-0 `owner_ek_hash`.
     super::ensure_owner_ek_on_directory(keychain, state, &mut snapshot, rec.directory.as_ref())?;
+
+    // Phase-B self-revoke reconciliation: prune any revoked/self-revoked device pubkeys from
+    // `snapshot.members` and retire last-device handles into `snapshot.retired_handles`
+    // (latching `handles_exhausted_at_unix` on 512-cap overflow without ever failing).
+    reconcile_retired_handles_with_state(state, &mut snapshot, unix_now_secs());
 
     let local_seq = if (rec.owner_epoch, rec.gmk_epoch) == (state.owner_epoch(), state.gmk_epoch())
     {
@@ -867,8 +926,38 @@ pub async fn rename_member(
     let hydrated =
         load_or_hydrate_directory(store, keychain, &state, client_opt.as_ref(), &sk_owner).await?;
     let mut dir = hydrated.snapshot;
-    if dir.uses_phase_b_identity() {
-        bail!("{PHASE_B_IDENTITY_UPGRADE_MSG}");
+    reconcile_retired_handles_with_state(&state, &mut dir, unix_now_secs());
+
+    let is_phase_b = dir.uses_phase_b_identity();
+    if is_phase_b {
+        if dir.handles_exhausted() {
+            bail!(
+                "cannot rename member in pen '{}': retired handles reached the {} limit (handles_exhausted); resolve with `hogman recover --pen {} --clear-retired-handles`",
+                rec.pen_slug,
+                MAX_RETIRED_HANDLES,
+                rec.pen_slug
+            );
+        }
+        if dir.retired_handles.contains_key(&new_norm) {
+            bail!(
+                "Handle '@{new_norm}' was previously retired in pen '{}' and cannot be reused (prevents account-takeover collisions in apps using X-Hogman-Handle). Choose a different handle.",
+                rec.pen_slug
+            );
+        }
+        if rec.pending_restored_member_ids.contains_key(&new_norm) {
+            bail!(
+                "Handle '@{new_norm}' is reserved for a pending `hogman member restore` in pen '{}'; choose a different handle.",
+                rec.pen_slug
+            );
+        }
+        if dir.retired_handles.len() >= MAX_RETIRED_HANDLES {
+            bail!(
+                "cannot rename member in pen '{}': retired handles reached the {} limit; resolve with `hogman recover --pen {} --clear-retired-handles`",
+                rec.pen_slug,
+                MAX_RETIRED_HANDLES,
+                rec.pen_slug
+            );
+        }
     }
 
     let mut matching_pks: Vec<Ed25519PublicKey> = Vec::new();
@@ -898,10 +987,38 @@ pub async fn rename_member(
         );
     }
 
+    let preserved_member_id = if is_phase_b {
+        let mut group_id: Option<[u8; MEMBER_ID_LEN]> = None;
+        for pk in &matching_pks {
+            let Some(mid) = dir.members.get(pk).and_then(|p| p.member_id) else {
+                bail!(
+                    "directory inconsistency in pen '{}': active member '{old_norm}' is missing member_id on Phase-B pen",
+                    rec.pen_slug
+                );
+            };
+            if let Some(prev) = group_id
+                && prev != mid
+            {
+                bail!(
+                    "directory inconsistency in pen '{}': devices for '{old_norm}' have mismatched member_id values",
+                    rec.pen_slug
+                );
+            }
+            group_id = Some(mid);
+        }
+        group_id
+    } else {
+        None
+    };
+
     for pk in &matching_pks {
         if let Some(profile) = dir.members.get_mut(pk) {
             profile.handle = new_norm.clone();
         }
+    }
+    if let Some(mid) = preserved_member_id {
+        dir.retired_handles.insert(old_norm.clone(), mid);
+        dir.validate_identity_invariants()?;
     }
 
     let published = publish_directory_with_state(
@@ -921,6 +1038,506 @@ pub async fn rename_member(
         old_handle: old_norm,
         new_handle: new_norm,
         updated_device_count: matching_pks.len(),
+        owner_epoch: published.owner_epoch,
+        gmk_epoch: published.gmk_epoch,
+        dir_seq: published.dir_seq,
+        registry_synced: published.registry_synced,
+    })
+}
+
+/// Summary of an existing active non-owner host returned by [`set_pen_members_can_host`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ExistingMemberHostSummary {
+    pub handle: String,
+    pub device_name: String,
+    pub device_pubkey: Ed25519PublicKey,
+}
+
+/// Result of updating `DirectorySnapshot.members_can_host` (`hogman pen policy`).
+#[derive(Debug, Clone, Serialize)]
+pub struct SetPenPolicyOutcome {
+    pub group_id: GroupId,
+    pub pen_slug: String,
+    pub members_can_host: bool,
+    pub existing_non_owner_hosts: Vec<ExistingMemberHostSummary>,
+    pub owner_epoch: u64,
+    pub gmk_epoch: u64,
+    pub dir_seq: u64,
+    pub registry_synced: bool,
+}
+
+/// Owner-only: updates `DirectorySnapshot.members_can_host` (CBOR key `10`) and publishes a new
+/// owner-signed `SignedDirectorySnapshot`. Does NOT demote existing hosts; returns the list of
+/// existing non-owner hosts so the CLI can remind the owner of `hogman server disable`.
+pub async fn set_pen_members_can_host(
+    store: &mut ClientStore,
+    keychain: &dyn KeychainStore,
+    pen_slug: &str,
+    members_can_host: bool,
+    offline: bool,
+    allow_insecure_http: bool,
+) -> anyhow::Result<SetPenPolicyOutcome> {
+    let rec = resolve_pen(store, pen_slug)?.clone();
+    let sk_owner = load_owner_secret_key(keychain, rec.group_id)?;
+    let (state, client_opt) =
+        sync_owner_log_or_local(store, &rec, &sk_owner, allow_insecure_http, offline).await?;
+    let hydrated =
+        load_or_hydrate_directory(store, keychain, &state, client_opt.as_ref(), &sk_owner).await?;
+    let mut dir = hydrated.snapshot;
+    dir.members_can_host = members_can_host;
+
+    let owner_handle = dir
+        .members
+        .get(&rec.device_pubkey)
+        .and_then(|p| normalize_member_handle(&p.handle).ok());
+    let mut existing_non_owner_hosts = Vec::new();
+    for (pk, dev) in state.active_devices() {
+        if !dev.is_host || !state.is_host_active(pk) || *pk == rec.device_pubkey {
+            continue;
+        }
+        let profile = dir.members.get(pk);
+        let handle = profile
+            .map(|p| p.handle.clone())
+            .unwrap_or_else(|| pk.to_hex()[..12].to_owned());
+        if owner_handle.is_some()
+            && normalize_member_handle(&handle).ok().as_deref() == owner_handle.as_deref()
+        {
+            continue;
+        }
+        let device_name = profile
+            .map(|p| p.device_name.clone())
+            .unwrap_or_else(|| "device".to_owned());
+        existing_non_owner_hosts.push(ExistingMemberHostSummary {
+            handle,
+            device_name,
+            device_pubkey: *pk,
+        });
+    }
+    existing_non_owner_hosts.sort_by(|a, b| {
+        a.handle
+            .cmp(&b.handle)
+            .then_with(|| a.device_name.cmp(&b.device_name))
+            .then_with(|| a.device_pubkey.cmp(&b.device_pubkey))
+    });
+
+    let published = publish_directory_with_state(
+        store,
+        keychain,
+        &state,
+        client_opt.as_ref(),
+        &sk_owner,
+        dir,
+        hydrated.dir_seq,
+    )
+    .await?;
+
+    Ok(SetPenPolicyOutcome {
+        group_id: published.group_id,
+        pen_slug: published.pen_slug,
+        members_can_host,
+        existing_non_owner_hosts,
+        owner_epoch: published.owner_epoch,
+        gmk_epoch: published.gmk_epoch,
+        dir_seq: published.dir_seq,
+        registry_synced: published.registry_synced,
+    })
+}
+
+/// Preview entry for one active member group during `hogman pen upgrade-format`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UpgradeFormatMemberGroup {
+    pub handle: String,
+    pub device_count: usize,
+}
+
+/// Read-only preview returned by [`plan_upgrade_pen_format`].
+#[derive(Debug, Clone, Serialize)]
+pub struct UpgradePenFormatPlan {
+    pub group_id: GroupId,
+    pub pen_slug: String,
+    pub already_active: bool,
+    pub member_groups: Vec<UpgradeFormatMemberGroup>,
+    pub stale_revoked_to_prune: usize,
+}
+
+/// Outcome returned by [`upgrade_pen_format`].
+#[derive(Debug, Clone, Serialize)]
+pub struct UpgradePenFormatOutcome {
+    pub group_id: GroupId,
+    pub pen_slug: String,
+    pub already_active: bool,
+    pub upgraded_member_count: usize,
+    pub upgraded_device_count: usize,
+    pub assigned_member_ids: BTreeMap<String, String>,
+    pub owner_epoch: u64,
+    pub gmk_epoch: u64,
+    pub dir_seq: u64,
+    pub registry_synced: bool,
+}
+
+/// Plans `hogman pen upgrade-format` without mutating state.
+pub async fn plan_upgrade_pen_format(
+    store: &mut ClientStore,
+    keychain: &dyn KeychainStore,
+    pen_slug: &str,
+    offline: bool,
+    allow_insecure_http: bool,
+) -> anyhow::Result<UpgradePenFormatPlan> {
+    let rec = resolve_pen(store, pen_slug)?.clone();
+    let sk_owner = load_owner_secret_key(keychain, rec.group_id)?;
+    let (state, client_opt) =
+        sync_owner_log_or_local(store, &rec, &sk_owner, allow_insecure_http, offline).await?;
+    if state.is_frozen() {
+        bail!(
+            "cannot upgrade pen '{}' directory format while pen is frozen; run `hogman recover --pen {}` with your 24-word recovery phrase",
+            rec.pen_slug,
+            rec.pen_slug
+        );
+    }
+    if sk_owner.public_key() != state.pk_owner() {
+        bail!(
+            "upgrading pen format is an owner-only action for pen '{}'",
+            rec.pen_slug
+        );
+    }
+    let hydrated =
+        load_or_hydrate_directory(store, keychain, &state, client_opt.as_ref(), &sk_owner).await?;
+    let dir = hydrated.snapshot;
+
+    if dir.is_phase_b_identity_active() {
+        return Ok(UpgradePenFormatPlan {
+            group_id: rec.group_id,
+            pen_slug: rec.pen_slug,
+            already_active: true,
+            member_groups: Vec::new(),
+            stale_revoked_to_prune: 0,
+        });
+    }
+
+    let stale_revoked_to_prune = dir
+        .members
+        .keys()
+        .filter(|pk| state.revoked_pubkeys().contains(pk))
+        .count();
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for (pk, profile) in &dir.members {
+        if state.revoked_pubkeys().contains(pk) {
+            continue;
+        }
+        let norm = normalize_member_handle(&profile.handle)?;
+        *counts.entry(norm).or_insert(0) += 1;
+    }
+    let member_groups = counts
+        .into_iter()
+        .map(|(handle, device_count)| UpgradeFormatMemberGroup {
+            handle,
+            device_count,
+        })
+        .collect();
+
+    Ok(UpgradePenFormatPlan {
+        group_id: rec.group_id,
+        pen_slug: rec.pen_slug,
+        already_active: false,
+        member_groups,
+        stale_revoked_to_prune,
+    })
+}
+
+/// Owner-only: explicitly upgrades a pre-Phase-B pen directory to Layer-1 Phase-B format,
+/// assigning one unique CSPRNG non-zero 16-byte `member_id` per distinct active normalized
+/// member handle across all devices of that member, pruning stale revoked devices, validating
+/// all 6 identity invariants, and publishing `SignedDirectorySnapshot`. Idempotent if already
+/// Phase-B active.
+pub async fn upgrade_pen_format(
+    store: &mut ClientStore,
+    keychain: &dyn KeychainStore,
+    pen_slug: &str,
+    offline: bool,
+    allow_insecure_http: bool,
+) -> anyhow::Result<UpgradePenFormatOutcome> {
+    let rec = resolve_pen(store, pen_slug)?.clone();
+    let sk_owner = load_owner_secret_key(keychain, rec.group_id)?;
+    let (state, client_opt) =
+        sync_owner_log_or_local(store, &rec, &sk_owner, allow_insecure_http, offline).await?;
+    let hydrated =
+        load_or_hydrate_directory(store, keychain, &state, client_opt.as_ref(), &sk_owner).await?;
+    let mut dir = hydrated.snapshot;
+
+    if dir.is_phase_b_identity_active() {
+        let mut assigned_member_ids = BTreeMap::new();
+        for profile in dir.members.values() {
+            if let (Ok(h), Some(mid)) = (normalize_member_handle(&profile.handle), profile.member_id)
+            {
+                assigned_member_ids.insert(h, hex::encode(mid));
+            }
+        }
+        return Ok(UpgradePenFormatOutcome {
+            group_id: rec.group_id,
+            pen_slug: rec.pen_slug,
+            already_active: true,
+            upgraded_member_count: assigned_member_ids.len(),
+            upgraded_device_count: dir.members.len(),
+            assigned_member_ids,
+            owner_epoch: state.owner_epoch(),
+            gmk_epoch: state.gmk_epoch(),
+            dir_seq: hydrated.dir_seq,
+            registry_synced: !offline,
+        });
+    }
+
+    reconcile_retired_handles_with_state(&state, &mut dir, unix_now_secs());
+    if dir.members.is_empty() {
+        bail!(
+            "cannot upgrade pen '{}' directory format: no active members found in directory",
+            rec.pen_slug
+        );
+    }
+
+    let mut handle_to_mid: BTreeMap<String, [u8; MEMBER_ID_LEN]> = BTreeMap::new();
+    let mut used_mids: BTreeSet<[u8; MEMBER_ID_LEN]> =
+        dir.retired_handles.values().copied().collect();
+    used_mids.insert([0u8; MEMBER_ID_LEN]);
+
+    let pks: Vec<Ed25519PublicKey> = dir.members.keys().copied().collect();
+    for pk in pks {
+        let norm = {
+            let profile = dir.members.get(&pk).expect("pk present");
+            normalize_member_handle(&profile.handle)?
+        };
+        let mid = match handle_to_mid.get(&norm) {
+            Some(&existing) => existing,
+            None => {
+                let mut minted = None;
+                for _ in 0..64 {
+                    let candidate: [u8; MEMBER_ID_LEN] = random_bytes()?;
+                    if !used_mids.contains(&candidate) {
+                        used_mids.insert(candidate);
+                        minted = Some(candidate);
+                        break;
+                    }
+                }
+                let m = minted
+                    .ok_or_else(|| anyhow::anyhow!("CSPRNG failed generating unique member_id"))?;
+                handle_to_mid.insert(norm, m);
+                m
+            }
+        };
+        if let Some(profile) = dir.members.get_mut(&pk) {
+            profile.member_id = Some(mid);
+        }
+    }
+
+    dir.validate_identity_invariants()?;
+    let upgraded_device_count = dir.members.len();
+    let assigned_member_ids: BTreeMap<String, String> = handle_to_mid
+        .into_iter()
+        .map(|(h, mid)| (h, hex::encode(mid)))
+        .collect();
+    let upgraded_member_count = assigned_member_ids.len();
+
+    let published = publish_directory_with_state(
+        store,
+        keychain,
+        &state,
+        client_opt.as_ref(),
+        &sk_owner,
+        dir,
+        hydrated.dir_seq,
+    )
+    .await?;
+
+    Ok(UpgradePenFormatOutcome {
+        group_id: published.group_id,
+        pen_slug: published.pen_slug,
+        already_active: false,
+        upgraded_member_count,
+        upgraded_device_count,
+        assigned_member_ids,
+        owner_epoch: published.owner_epoch,
+        gmk_epoch: published.gmk_epoch,
+        dir_seq: published.dir_seq,
+        registry_synced: published.registry_synced,
+    })
+}
+
+/// Preview returned by [`plan_restore_member`] for `hogman member restore <handle>`.
+#[derive(Debug, Clone, Serialize)]
+pub struct RestoreMemberPlan {
+    pub group_id: GroupId,
+    pub pen_slug: String,
+    pub handle: String,
+    pub original_member_id: String,
+    pub handles_exhausted: bool,
+}
+
+/// Result returned by [`restore_member`] for `hogman member restore <handle>`.
+#[derive(Debug, Clone, Serialize)]
+pub struct RestoreMemberOutcome {
+    pub group_id: GroupId,
+    pub pen_slug: String,
+    pub handle: String,
+    pub original_member_id: String,
+    pub owner_epoch: u64,
+    pub gmk_epoch: u64,
+    pub dir_seq: u64,
+    pub registry_synced: bool,
+}
+
+/// Validates and previews `hogman member restore <handle>` without mutating state:
+/// - Confirms `<handle>` exists in `dir.retired_handles`
+/// - Verifies `original_member_id` is NOT currently active under another handle in `dir.members`
+///   (blocking split-ID conflicts on renamed aliases).
+pub async fn plan_restore_member(
+    store: &mut ClientStore,
+    keychain: &dyn KeychainStore,
+    pen_slug: &str,
+    handle: &str,
+    offline: bool,
+    allow_insecure_http: bool,
+) -> anyhow::Result<RestoreMemberPlan> {
+    let norm_handle = normalize_member_handle_for_write(handle)?;
+    let rec = resolve_pen(store, pen_slug)?.clone();
+    let sk_owner = load_owner_secret_key(keychain, rec.group_id)?;
+    let (state, client_opt) =
+        sync_owner_log_or_local(store, &rec, &sk_owner, allow_insecure_http, offline).await?;
+    if state.is_frozen() {
+        bail!(
+            "cannot restore member while pen '{}' is frozen; run `hogman recover --pen {}` with your 24-word recovery phrase",
+            rec.pen_slug,
+            rec.pen_slug
+        );
+    }
+    if sk_owner.public_key() != state.pk_owner() {
+        bail!(
+            "member restore is an owner-only action for pen '{}'",
+            rec.pen_slug
+        );
+    }
+    let hydrated =
+        load_or_hydrate_directory(store, keychain, &state, client_opt.as_ref(), &sk_owner).await?;
+    let mut dir = hydrated.snapshot;
+    reconcile_retired_handles_with_state(&state, &mut dir, unix_now_secs());
+
+    if !dir.uses_phase_b_identity() {
+        bail!(
+            "pen '{}' is not using Layer-1 Phase-B identity format; there are no retired handles to restore",
+            rec.pen_slug
+        );
+    }
+    let Some(&original_mid) = dir.retired_handles.get(&norm_handle) else {
+        bail!(
+            "handle '@{norm_handle}' is not in retired_handles for pen '{}'",
+            rec.pen_slug
+        );
+    };
+    for (pk, profile) in &dir.members {
+        if state.active_devices().contains_key(pk) && profile.member_id == Some(original_mid) {
+            bail!(
+                "cannot restore '@{norm_handle}' in pen '{}': original member_id {} is currently active under handle '@{}' (restoring a renamed alias would cause a split-ID conflict)",
+                rec.pen_slug,
+                hex::encode(original_mid),
+                profile.handle
+            );
+        }
+    }
+
+    Ok(RestoreMemberPlan {
+        group_id: rec.group_id,
+        pen_slug: rec.pen_slug,
+        handle: norm_handle,
+        original_member_id: hex::encode(original_mid),
+        handles_exhausted: dir.handles_exhausted(),
+    })
+}
+
+/// Owner-only: deliberately removes `handle` from `dir.retired_handles` (preserving
+/// `handles_exhausted_at_unix` if already latched), publishes the owner-signed directory, and
+/// records `(handle -> original_member_id)` in owner-local `pending_restored_member_ids` so the
+/// returning member's approved device inherits both their original handle AND original `member_id`.
+pub async fn restore_member(
+    store: &mut ClientStore,
+    keychain: &dyn KeychainStore,
+    pen_slug: &str,
+    handle: &str,
+    offline: bool,
+    allow_insecure_http: bool,
+) -> anyhow::Result<RestoreMemberOutcome> {
+    let norm_handle = normalize_member_handle_for_write(handle)?;
+    let rec = resolve_pen(store, pen_slug)?.clone();
+    let sk_owner = load_owner_secret_key(keychain, rec.group_id)?;
+    let (state, client_opt) =
+        sync_owner_log_or_local(store, &rec, &sk_owner, allow_insecure_http, offline).await?;
+    if state.is_frozen() {
+        bail!(
+            "cannot restore member while pen '{}' is frozen; run `hogman recover --pen {}` with your 24-word recovery phrase",
+            rec.pen_slug,
+            rec.pen_slug
+        );
+    }
+    if sk_owner.public_key() != state.pk_owner() {
+        bail!(
+            "member restore is an owner-only action for pen '{}'",
+            rec.pen_slug
+        );
+    }
+    let hydrated =
+        load_or_hydrate_directory(store, keychain, &state, client_opt.as_ref(), &sk_owner).await?;
+    let mut dir = hydrated.snapshot;
+    reconcile_retired_handles_with_state(&state, &mut dir, unix_now_secs());
+
+    if !dir.uses_phase_b_identity() {
+        bail!(
+            "pen '{}' is not using Layer-1 Phase-B identity format; there are no retired handles to restore",
+            rec.pen_slug
+        );
+    }
+    let Some(&original_mid) = dir.retired_handles.get(&norm_handle) else {
+        bail!(
+            "handle '@{norm_handle}' is not in retired_handles for pen '{}'",
+            rec.pen_slug
+        );
+    };
+    for (pk, profile) in &dir.members {
+        if state.active_devices().contains_key(pk) && profile.member_id == Some(original_mid) {
+            bail!(
+                "cannot restore '@{norm_handle}' in pen '{}': original member_id {} is currently active under handle '@{}' (restoring a renamed alias would cause a split-ID conflict)",
+                rec.pen_slug,
+                hex::encode(original_mid),
+                profile.handle
+            );
+        }
+    }
+
+    dir.retired_handles.remove(&norm_handle);
+    dir.validate_identity_invariants()?;
+
+    let published = publish_directory_with_state(
+        store,
+        keychain,
+        &state,
+        client_opt.as_ref(),
+        &sk_owner,
+        dir,
+        hydrated.dir_seq,
+    )
+    .await?;
+
+    let original_mid_hex = hex::encode(original_mid);
+    let handle_key = norm_handle.clone();
+    let mid_val = original_mid_hex.clone();
+    store.mutate_pen_atomic(&rec.group_id, |updated_rec| {
+        updated_rec
+            .pending_restored_member_ids
+            .insert(handle_key, mid_val);
+        Ok(())
+    })?;
+
+    Ok(RestoreMemberOutcome {
+        group_id: published.group_id,
+        pen_slug: published.pen_slug,
+        handle: norm_handle,
+        original_member_id: original_mid_hex,
         owner_epoch: published.owner_epoch,
         gmk_epoch: published.gmk_epoch,
         dir_seq: published.dir_seq,

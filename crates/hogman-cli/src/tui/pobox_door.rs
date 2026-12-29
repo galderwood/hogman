@@ -599,7 +599,7 @@ impl DoorController for PoboxDoorController {
                 DoorKnockDecision::Approve {
                     door_id_hex,
                     knock_id,
-                    confirm_server,
+                    client_only,
                     confirm_owner_handle,
                 } => {
                     let (drop, group_id, door_kind, max_drops, pen_slug, poll_resolve_lock) = {
@@ -665,7 +665,7 @@ impl DoorController for PoboxDoorController {
                                 &sk_owner,
                                 &drop,
                                 true,
-                                confirm_server.as_deref(),
+                                client_only,
                                 None,
                                 confirm_owner_handle,
                                 close_door_after,
@@ -723,6 +723,8 @@ impl DoorController for PoboxDoorController {
                                     &sk_member,
                                     &drop,
                                     true,
+                                    client_only,
+                                    false,
                                 )
                                 .await?;
                                 if let Some(ref sess) = self.active {
@@ -1041,8 +1043,8 @@ async fn poll_door_once(
                 "WARNING: knock uses the owner's handle; host/server role forced OFF (requires OWNER-HANDLE after SAS)."
                     .to_owned(),
             )
-        } else if drop.knock.wants_host {
-            Some("SERVER access requested (requires typing SERVER after 6-digit SAS).".to_owned())
+        } else if drop.knock.wants_host && !hydrated.snapshot.members_can_host {
+            Some("Pen policy members_can_host=off: will approve as client-only.".to_owned())
         } else {
             None
         };
@@ -1428,9 +1430,10 @@ pub(crate) async fn inspect_pen_pending_approvals(
         for req in req_batch.requests {
             if req.already_active || req.already_revoked {
                 if auto_handle_recovery {
-                    let action =
-                        process_pobox_owner_request(&mut store, &keychain, &client, sk_owner, &req)
-                            .await?;
+                    let action = process_pobox_owner_request(
+                        &mut store, &keychain, &client, sk_owner, &req, false, false,
+                    )
+                    .await?;
                     if let OwnerRequestAction::BackfilledDirectoryAndAcked {
                         handle,
                         device_name,
@@ -1468,7 +1471,7 @@ pub(crate) async fn commit_pobox_join_approval(
     pen_slug: &str,
     door_id_hex: &str,
     knock_id: &str,
-    confirm_server: Option<&str>,
+    client_only: bool,
     confirm_owner_handle: bool,
     owner_unlock_cache: &Arc<OwnerUnlockCache>,
 ) -> anyhow::Result<(PoboxApprovedDevice, bool)> {
@@ -1497,7 +1500,7 @@ pub(crate) async fn commit_pobox_join_approval(
         &sk_owner,
         drop,
         true,
-        confirm_server,
+        client_only,
         None,
         confirm_owner_handle,
         close_door_after,
@@ -1695,6 +1698,7 @@ pub(crate) async fn commit_pobox_add_own_forward(
     pen_slug: &str,
     door_id_hex: &str,
     knock_id: &str,
+    client_only: bool,
     owner_unlock_cache: &Arc<OwnerUnlockCache>,
 ) -> anyhow::Result<AddOwnCommitOutcome> {
     let door_id = parse_door_id_hex(door_id_hex)?;
@@ -1726,7 +1730,15 @@ pub(crate) async fn commit_pobox_add_own_forward(
         let sk_owner = load_owner_secret_key_opt(&keychain, rec.group_id)?
             .ok_or_else(|| anyhow::anyhow!("owner signing key not found for pen '{pen_slug}'"))?;
         let approved = approve_pobox_owner_own_device_drop(
-            &mut store, &keychain, &client, &sk_owner, &sk_member, drop, true,
+            &mut store,
+            &keychain,
+            &client,
+            &sk_owner,
+            &sk_member,
+            drop,
+            true,
+            client_only,
+            false,
         )
         .await?;
         Ok(AddOwnCommitOutcome::ApprovedByOwner(Box::new(approved)))
@@ -1743,6 +1755,7 @@ pub(crate) async fn commit_pobox_owner_device_add(
     allow_insecure_http: bool,
     pen_slug: &str,
     msg_id_hex: &str,
+    client_only: bool,
     owner_unlock_cache: &Arc<OwnerUnlockCache>,
 ) -> anyhow::Result<OwnerRequestAction> {
     let msg_id_bytes =
@@ -1766,7 +1779,16 @@ pub(crate) async fn commit_pobox_owner_device_add(
         .ok_or_else(|| {
             anyhow::anyhow!("owner device-add request {msg_id_hex} is no longer pending")
         })?;
-    process_pobox_owner_request(&mut store, &keychain, &client, &sk_owner, req).await
+    process_pobox_owner_request(
+        &mut store,
+        &keychain,
+        &client,
+        &sk_owner,
+        req,
+        client_only,
+        false,
+    )
+    .await
 }
 
 #[cfg(test)]

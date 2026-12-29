@@ -398,6 +398,17 @@ pub(crate) async fn load_verified_host_context_hot_only(
         let handle_display = profile
             .map(|p| sanitize_device_name_for_render(&p.handle))
             .unwrap_or_else(|| "<handle>".to_owned());
+        let members_can_host = initial_rec
+            .directory
+            .as_ref()
+            .is_none_or(|d| d.members_can_host);
+        if !members_can_host {
+            bail!(
+                "Member hosting is disabled by pen policy; ask the pen owner to run 'hogman server enable @{handle_display}/{device_display} --pen {}' or enable member hosting with 'hogman pen policy {} --members-can-host on'.",
+                initial_rec.pen_slug,
+                initial_rec.pen_slug
+            );
+        }
         bail!(
             "Hosting is not enabled on this computer ({device_display}) for pen '{}'. Have the pen owner run: hogman server enable {handle_display} {device_display}",
             initial_rec.pen_slug
@@ -508,6 +519,17 @@ async fn load_verified_host_context(
         if is_owner {
             bail!(
                 "Hosting is not enabled on this computer ({device_display}). Run: hogman server enable {handle_display} {device_display}"
+            );
+        }
+        let members_can_host = initial_rec
+            .directory
+            .as_ref()
+            .is_none_or(|d| d.members_can_host);
+        if !members_can_host {
+            bail!(
+                "Member hosting is disabled by pen policy; ask the pen owner to run 'hogman server enable @{handle_display}/{device_display} --pen {}' or enable member hosting with 'hogman pen policy {} --members-can-host on'.",
+                initial_rec.pen_slug,
+                initial_rec.pen_slug
             );
         }
         bail!(
@@ -1067,6 +1089,53 @@ pub async fn publish_host_share(
             )
         }
     };
+
+    // Fail fast on expired/missing HTTPS CertGrant (`v0.2.15` §3.3 / `RT-6`) BEFORE writing
+    // `shares.json` or waiting on ACME. Offline freshly initialized pens (no grants yet) remain
+    // allowed for offline staging, while any online host or any host with an expired grant fails
+    // closed with exact remediation.
+    if share_kind.requires_cert_grant() {
+        let now_unix = super::unix_now_secs();
+        let has_active_grant =
+            super::active_cert_grant_expiry_for_scope(&state, &rec.device_pubkey, now_unix)
+                .is_some();
+        let has_expired_grant_for_host = state
+            .active_grants()
+            .values()
+            .any(|g| g.host_pubkey == rec.device_pubkey && g.expires_at_unix <= now_unix);
+        if !has_active_grant && (!req.offline || has_expired_grant_for_host) {
+            let profile = rec
+                .directory
+                .as_ref()
+                .and_then(|d| d.members.get(&rec.device_pubkey));
+            let device_display = profile
+                .map(|p| format_device_name_for_render(&p.device_name, &rec.device_pubkey))
+                .unwrap_or_else(|| format_short_device_fingerprint(&rec.device_pubkey));
+            let handle_display = profile
+                .map(|p| sanitize_device_name_for_render(&p.handle))
+                .unwrap_or_else(|| "<handle>".to_owned());
+            let is_owner = open_owner_vault_readonly(store.root_dir())
+                .inspect_owner_state(rec.group_id)
+                .ok()
+                .and_then(|info| info.matches_active_owner(&state.pk_owner()).ok())
+                .unwrap_or(false);
+            let owner_action = if is_owner {
+                format!(
+                    "Re-issue a 90-day certificate grant by running:\n  hogman server enable @{handle_display}/{device_display} --pen {}",
+                    rec.pen_slug
+                )
+            } else {
+                format!(
+                    "Ask the pen owner to re-issue a 90-day certificate grant by running:\n  hogman server enable @{handle_display}/{device_display} --pen {}",
+                    rec.pen_slug
+                )
+            };
+            bail!(
+                "this device's initial HTTPS certificate grant in pen '{}' expired unused.\n{owner_action}\n(TCP/UDP listeners via 'hogman listen' do not require a certificate grant.)",
+                rec.pen_slug
+            );
+        }
+    }
 
     let scope_key = canonical_share_scope_key(&req.slug);
     let persisted = sign_save_upload_and_signal(

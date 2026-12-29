@@ -65,16 +65,19 @@ impl HttpProxyServer {
 
         // Prepare sanitized upstream headers:
         // - Unconditionally strip X-Hogman-*, X_Hogman_*, and untrusted proxy/auth headers first!
-        // - Inject verified identity headers only if enabled for this share.
+        // - Inject verified identity headers only if enabled for this share (including verified
+        //   X-Hogman-Handle + X-Hogman-Member-Id when pushed by unified daemon on Phase-B pens).
         // - Inject trusted X-Forwarded-Proto: https + X-Forwarded-Host: <route.fqdn> when enabled.
         let mut upstream_headers = client_req.headers().clone();
         strip_hop_by_hop_headers(&mut upstream_headers, is_ws_upgrade);
+        let peer_identity = self.acl.peer_identity(&session_guard.peer());
         sanitize_and_inject_identity_headers(
             &mut upstream_headers,
             &session_guard.peer(),
             IdentityScope::from(route.scope),
             &route.fqdn,
             &route.identity_headers,
+            peer_identity.as_ref(),
         );
         if route.forwarded_headers {
             inject_trusted_forwarded_headers(&mut upstream_headers, &route.fqdn);

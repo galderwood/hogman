@@ -16,15 +16,16 @@ use serde::Serialize;
 
 use crate::config::{HogmanConfig, mutate_config_atomic};
 use crate::ops::{
-    canonical_relay_url_str, collect_directory_relay_urls, rename_member, resolve_pen,
-    set_pen_relays, unix_now_secs,
+    canonical_relay_url_str, collect_directory_relay_urls, plan_restore_member,
+    plan_upgrade_pen_format, rename_member, resolve_pen, restore_member, set_pen_members_can_host,
+    set_pen_relays, unix_now_secs, upgrade_pen_format,
 };
 use crate::state::{
     ClientStore, OwnerKeyVaultStore, PenLifecycleStatus, SessionDeviceKeychains,
     open_owner_vault_readonly,
 };
 
-use super::knock::StdApproveIo;
+use super::knock::{ApprovePromptIo, StdApproveIo};
 use super::owner_unlock::{PasswordSource, reconcile_and_unlock_pen_record};
 use super::terminal::sanitize_cli_display;
 use super::{CliContext, MemberCommand, PenCommand, note_implicit_pen};
@@ -292,12 +293,323 @@ pub(super) async fn run_member(ctx: &CliContext, action: MemberCommand) -> anyho
             }
             Ok(())
         }
+        MemberCommand::Restore {
+            handle,
+            pen,
+            yes,
+            offline,
+        } => {
+            let mut store = ClientStore::open(ctx.state_dir.clone())?;
+            let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
+            let resolved = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
+            note_implicit_pen(ctx, &resolved);
+            if let Ok(rec) = resolve_pen(&store, &resolved.pen) {
+                let gid = rec.group_id;
+                let pw_source = PasswordSource::from_cli(ctx.password_file.as_deref(), ctx.json);
+                reconcile_and_unlock_pen_record(&mut store, &keychain, gid, true, &pw_source)?;
+            }
+
+            let plan = plan_restore_member(
+                &mut store,
+                &keychain,
+                &resolved.pen,
+                &handle,
+                offline,
+                ctx.allow_insecure_http,
+            )
+            .await?;
+
+            let interactive = std::io::stdin().is_terminal() && !ctx.json;
+            if !yes {
+                if !interactive {
+                    bail!(
+                        "restoring retired handle '@{}' requires explicit confirmation; pass --yes non-interactively",
+                        sanitize_cli_display(&plan.handle)
+                    );
+                }
+                let mut io = StdApproveIo;
+                let safe_handle = sanitize_cli_display(&plan.handle);
+                let safe_pen = sanitize_cli_display(&plan.pen_slug);
+                io.write_prompt(&format!(
+                    "Restore retired member handle '@{safe_handle}' in pen '{safe_pen}':\n  Original member_id: {}\n\nWARNING: Restoring '@{safe_handle}' removes it from retired_handles so the returning member's next approved device inherits all app accounts keyed to '@{safe_handle}' and member_id {}.\n\nType RESTORE (or '{safe_handle}') to confirm [anything else cancels]: ",
+                    plan.original_member_id, plan.original_member_id
+                ))?;
+                let Some(line) = io.read_line()? else {
+                    io.write_output("Canceled.\n")?;
+                    return Ok(());
+                };
+                let typed = line.trim();
+                if typed != "RESTORE" && typed != plan.handle {
+                    io.write_output("Canceled.\n")?;
+                    return Ok(());
+                }
+            }
+
+            let out = restore_member(
+                &mut store,
+                &keychain,
+                &resolved.pen,
+                &handle,
+                offline,
+                ctx.allow_insecure_http,
+            )
+            .await?;
+
+            if ctx.json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                let offline_note = if out.registry_synced {
+                    ""
+                } else {
+                    " (offline)"
+                };
+                let safe_handle = sanitize_cli_display(&out.handle);
+                let safe_pen = sanitize_cli_display(&out.pen_slug);
+                println!(
+                    "Restored '@{safe_handle}' (member_id={}) in pen '{safe_pen}'{offline_note}.",
+                    out.original_member_id
+                );
+                println!(
+                    "Next: have the returning member knock with '--handle {safe_handle}' and run `hogman approve --pen {safe_pen}` to re-enroll under their original member_id."
+                );
+            }
+            Ok(())
+        }
     }
 }
 
 pub(super) async fn run_pen(ctx: &CliContext, action: PenCommand) -> anyhow::Result<()> {
     match action {
         PenCommand::List => run_pen_list(ctx),
+        PenCommand::Policy {
+            pen,
+            pen_flag,
+            members_can_host,
+            yes,
+            offline,
+        } => {
+            let explicit = pen.or(pen_flag);
+            let Some(toggle) = members_can_host else {
+                let store = ClientStore::open_readonly(ctx.state_dir.clone())?;
+                let resolved =
+                    ctx.resolve_effective_pen_or_pick(&store, explicit.as_deref(), true)?;
+                let rec = resolve_pen(&store, &resolved.pen)?;
+                let current = rec.directory.as_ref().is_none_or(|d| d.members_can_host);
+                if ctx.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "group_id": rec.group_id.to_hex(),
+                            "pen_slug": rec.pen_slug,
+                            "members_can_host": current,
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "Pen '{}' policy:\n  members_can_host: {}",
+                        sanitize_cli_display(&rec.pen_slug),
+                        if current { "on" } else { "off" }
+                    );
+                }
+                return Ok(());
+            };
+
+            let target_enabled = toggle.as_bool();
+            let mut store = ClientStore::open(ctx.state_dir.clone())?;
+            let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
+            let resolved = ctx.resolve_effective_pen_or_pick(&store, explicit.as_deref(), true)?;
+            note_implicit_pen(ctx, &resolved);
+            let safe_slug = sanitize_cli_display(&resolved.pen);
+
+            if !target_enabled && !yes {
+                let interactive = std::io::stdin().is_terminal() && !ctx.json;
+                if !interactive {
+                    bail!(
+                        "disabling members_can_host writes a v0.2.15 directory policy field (<= v0.2.14 peers will stop syncing until updated); pass --yes to confirm non-interactively"
+                    );
+                }
+                let mut io = StdApproveIo;
+                io.write_prompt(&format!(
+                    "Disabling member hosting for pen '{safe_slug}' writes a v0.2.15 directory policy field (CBOR key 10=false).\n  - Devices on Hogman <= 0.2.14 will stop syncing until updated via `hogman update`.\n  - Existing member hosts stay active (use `hogman server disable` to demote existing hosts).\n\nType OFF (or '{safe_slug}') to confirm [anything else cancels]: "
+                ))?;
+                let Some(line) = io.read_line()? else {
+                    io.write_output("Canceled.\n")?;
+                    return Ok(());
+                };
+                let typed = line.trim();
+                if typed != "OFF" && typed != resolved.pen {
+                    io.write_output("Canceled.\n")?;
+                    return Ok(());
+                }
+            }
+
+            if let Ok(rec) = resolve_pen(&store, &resolved.pen) {
+                let gid = rec.group_id;
+                let pw_source = PasswordSource::from_cli(ctx.password_file.as_deref(), ctx.json);
+                reconcile_and_unlock_pen_record(&mut store, &keychain, gid, true, &pw_source)?;
+            }
+
+            let out = set_pen_members_can_host(
+                &mut store,
+                &keychain,
+                &resolved.pen,
+                target_enabled,
+                offline,
+                ctx.allow_insecure_http,
+            )
+            .await?;
+
+            if ctx.json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                let offline_note = if out.registry_synced {
+                    ""
+                } else {
+                    " (offline)"
+                };
+                let mode = if out.members_can_host { "on" } else { "off" };
+                println!(
+                    "Updated pen '{}' policy: members_can_host={mode}{offline_note}.",
+                    sanitize_cli_display(&out.pen_slug)
+                );
+                if !out.members_can_host {
+                    if out.existing_non_owner_hosts.is_empty() {
+                        println!(
+                            "  Future non-owner approvals will default to client-only (no existing non-owner hosts)."
+                        );
+                    } else {
+                        println!(
+                            "  Future non-owner approvals will default to client-only. Existing non-owner hosts remain enabled unless disabled via `hogman server disable`:"
+                        );
+                        for h in &out.existing_non_owner_hosts {
+                            println!(
+                                "    - @{}/{}  (hogman server disable {} {} --pen {})",
+                                sanitize_cli_display(&h.handle),
+                                sanitize_cli_display(&h.device_name),
+                                sanitize_cli_display(&h.handle),
+                                sanitize_cli_display(&h.device_name),
+                                sanitize_cli_display(&out.pen_slug),
+                            );
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        PenCommand::UpgradeFormat { pen, yes, offline } => {
+            let mut store = ClientStore::open(ctx.state_dir.clone())?;
+            let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
+            let resolved = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
+            note_implicit_pen(ctx, &resolved);
+            if let Ok(rec) = resolve_pen(&store, &resolved.pen) {
+                let gid = rec.group_id;
+                let pw_source = PasswordSource::from_cli(ctx.password_file.as_deref(), ctx.json);
+                reconcile_and_unlock_pen_record(&mut store, &keychain, gid, true, &pw_source)?;
+            }
+
+            let plan = plan_upgrade_pen_format(
+                &mut store,
+                &keychain,
+                &resolved.pen,
+                offline,
+                ctx.allow_insecure_http,
+            )
+            .await?;
+
+            if plan.already_active {
+                let out = upgrade_pen_format(
+                    &mut store,
+                    &keychain,
+                    &resolved.pen,
+                    offline,
+                    ctx.allow_insecure_http,
+                )
+                .await?;
+                if ctx.json {
+                    println!("{}", serde_json::to_string_pretty(&out)?);
+                } else {
+                    println!(
+                        "Pen '{}' is already using Layer-1 Phase-B identity format ({} member(s), {} device(s)).",
+                        sanitize_cli_display(&out.pen_slug),
+                        out.upgraded_member_count,
+                        out.upgraded_device_count,
+                    );
+                }
+                return Ok(());
+            }
+
+            if !yes {
+                let interactive = std::io::stdin().is_terminal() && !ctx.json;
+                if !interactive {
+                    bail!(
+                        "upgrading pen '{}' directory format requires explicit confirmation (devices on Hogman <= 0.2.13 will stop syncing until updated); pass --yes non-interactively",
+                        sanitize_cli_display(&plan.pen_slug)
+                    );
+                }
+                let mut io = StdApproveIo;
+                let safe_slug = sanitize_cli_display(&plan.pen_slug);
+                let mut preview = format!(
+                    "Upgrade pen '{safe_slug}' to Layer-1 Phase-B identity format:\n  Active members to assign immutable member_id ({}):\n",
+                    plan.member_groups.len()
+                );
+                for g in &plan.member_groups {
+                    preview.push_str(&format!(
+                        "    - @{} ({} device{})\n",
+                        sanitize_cli_display(&g.handle),
+                        g.device_count,
+                        if g.device_count == 1 { "" } else { "s" }
+                    ));
+                }
+                if plan.stale_revoked_to_prune > 0 {
+                    preview.push_str(&format!(
+                        "  Stale revoked directory entries to prune: {}\n",
+                        plan.stale_revoked_to_prune
+                    ));
+                }
+                preview.push_str(
+                    "\nWARNING: devices on Hogman <= 0.2.13 will stop syncing, and so won't get revocations or GMK rotations, until updated.\nNote: handle retirement cannot retroactively cover handles removed before upgrading; audit existing handle-keyed app accounts after upgrading.\n\n",
+                );
+                preview.push_str(&format!(
+                    "Type UPGRADE (or '{safe_slug}') to confirm [anything else cancels]: "
+                ));
+                io.write_prompt(&preview)?;
+                let Some(line) = io.read_line()? else {
+                    io.write_output("Canceled.\n")?;
+                    return Ok(());
+                };
+                let typed = line.trim();
+                if typed != "UPGRADE" && typed != plan.pen_slug {
+                    io.write_output("Canceled.\n")?;
+                    return Ok(());
+                }
+            }
+
+            let out = upgrade_pen_format(
+                &mut store,
+                &keychain,
+                &resolved.pen,
+                offline,
+                ctx.allow_insecure_http,
+            )
+            .await?;
+            if ctx.json {
+                println!("{}", serde_json::to_string_pretty(&out)?);
+            } else {
+                let offline_note = if out.registry_synced {
+                    ""
+                } else {
+                    " (offline)"
+                };
+                println!(
+                    "Upgraded pen '{}' to Layer-1 Phase-B identity format ({} member(s), {} device(s), dir_seq={}){offline_note}.",
+                    sanitize_cli_display(&out.pen_slug),
+                    out.upgraded_member_count,
+                    out.upgraded_device_count,
+                    out.dir_seq,
+                );
+            }
+            Ok(())
+        }
         PenCommand::Use { slug, clear } => {
             if clear {
                 if ctx.state_dir.exists() {

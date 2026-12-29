@@ -873,7 +873,7 @@ fn build_admin_pen_view(
     // 4. Expiring CertGrants (<= 14d remaining) & recent auto-renew audit entries (#4416).
     let expiring_cert_grants = authority
         .map(|st| {
-            collect_expiring_cert_grants(st, rec, now_unix)
+            collect_expiring_cert_grants(st, rec, Some(state_dir), now_unix)
                 .into_iter()
                 .map(|g| AdminExpiringGrantView {
                     grant_id_hex: g.grant_id.to_hex(),

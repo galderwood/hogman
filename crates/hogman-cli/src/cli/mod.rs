@@ -466,7 +466,7 @@ fn dispatch_cli_command(
             let a = *args;
             let mut io = knock::StdApproveIo;
             let auto_service_enabled = service::is_auto_service_enabled(&ctx, a.no_service);
-            let (submitted, outcome) = knock::run_pobox_knock(
+            let (submitted, outcome) = knock::run_pobox_knock_with_client_only(
                 &ctx.state_dir,
                 ctx.allow_insecure_http,
                 ctx.json,
@@ -475,6 +475,7 @@ fn dispatch_cli_command(
                 a.handle.as_deref(),
                 a.device_name.as_deref(),
                 a.server,
+                a.client_only,
                 a.no_wait,
                 auto_service_enabled,
                 a.registry,
@@ -550,6 +551,7 @@ fn dispatch_cli_command(
         Commands::Approve {
             pen,
             door_id,
+            client_only,
             no_auto_renew,
         } => Box::pin(async move {
             let mut io = knock::StdApproveIo;
@@ -559,6 +561,7 @@ fn dispatch_cli_command(
                 ctx.json,
                 pen.as_deref(),
                 door_id.as_deref(),
+                client_only,
                 no_auto_renew,
                 ctx.password_file.as_deref(),
                 &mut io,
@@ -676,6 +679,7 @@ fn dispatch_cli_command(
                     offline: a.offline,
                     lock: a.lock,
                     no_lock: a.no_lock,
+                    clear_retired_handles: a.clear_retired_handles,
                 },
             )
             .await

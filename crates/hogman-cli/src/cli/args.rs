@@ -145,7 +145,11 @@ pub enum Commands {
         #[arg(long)]
         door_id: Option<String>,
 
-        /// Do not record local `0600` automatic 90-day `CertGrant` renewal when approving a `--server`.
+        /// Approve as a client-only device (`is_host=false`, no initial 90-day `CertGrant`).
+        #[arg(long)]
+        client_only: bool,
+
+        /// Do not record local `0600` automatic 90-day `CertGrant` renewal when hosting is enabled.
         #[arg(long, hide = true)]
         no_auto_renew: bool,
     },
@@ -678,8 +682,12 @@ pub struct KnockArgs {
     #[arg(long)]
     pub device_name: Option<String>,
 
-    /// Request hosting server authority (requires exact `SERVER` owner confirmation).
-    #[arg(long)]
+    /// Join as a client-only device without hosting privileges (recommended for bots, mobile, or headless clients).
+    #[arg(long, conflicts_with = "server")]
+    pub client_only: bool,
+
+    /// Explicitly request hosting server authority (now default on for desktop joins unless `--client-only` is set).
+    #[arg(long, hide = true, conflicts_with = "client_only")]
     pub server: bool,
 
     /// Print the 6-digit verification code and return immediately after submitting the knock without waiting up to 120s for owner approval (recommended for scripted/bot joins).
@@ -791,6 +799,10 @@ pub struct RecoverArgs {
     /// Store the rotated owner key as an unencrypted local `0600` file even if this pen was previously password-sealed.
     #[arg(long, hide = true, conflicts_with = "lock")]
     pub no_lock: bool,
+
+    /// Clear `retired_handles` and reset the `handles_exhausted` latch after explicit confirmation (allows retired handles to be re-enrolled; audit handle-keyed app accounts first).
+    #[arg(long, hide = true)]
+    pub clear_retired_handles: bool,
 }
 
 /// Arguments for `hogman native-host`.
@@ -1058,6 +1070,24 @@ pub enum MemberCommand {
         #[arg(long, hide = true)]
         offline: bool,
     },
+
+    /// Owner-only: restore a previously retired member handle (and its original `member_id`) for deliberate re-enrollment.
+    Restore {
+        /// Retired member handle to restore.
+        handle: String,
+
+        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
+        pen: Option<String>,
+
+        /// Confirm restoration non-interactively.
+        #[arg(short = 'y', long)]
+        yes: bool,
+
+        /// Persist updated directory locally without PUTting to `hogman-registry`.
+        #[arg(long, hide = true)]
+        offline: bool,
+    },
 }
 
 /// Arguments for `hogman listen <service> <target> --allow-peer <peer>` or `hogman listen list`.
@@ -1178,11 +1208,61 @@ pub struct ShareArgs {
     pub offline: bool,
 }
 
+/// Toggle value (`on` / `off`) for pen policy switches such as `--members-can-host`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum PolicyToggle {
+    On,
+    Off,
+}
+
+impl PolicyToggle {
+    pub const fn as_bool(self) -> bool {
+        matches!(self, Self::On)
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub enum PenCommand {
     /// List locally configured pens, active status, default marker, and member/share counts (read-only).
     #[command(visible_alias = "ls")]
     List,
+
+    /// Inspect or update pen-level default hosting policy (`members_can_host`).
+    Policy {
+        /// Pen slug or 64-hex `GroupID` (defaults to sole active pen or `config.json` `default_pen`).
+        pen: Option<String>,
+
+        /// Explicit pen slug override (flag form).
+        #[arg(long = "pen", conflicts_with = "pen")]
+        pen_flag: Option<String>,
+
+        /// Enable or disable default hosting for non-owner desktop members (`on` or `off`).
+        #[arg(long, value_enum)]
+        members_can_host: Option<PolicyToggle>,
+
+        /// Confirm policy change non-interactively.
+        #[arg(short = 'y', long, hide = true)]
+        yes: bool,
+
+        /// Persist locally without PUTting the signed `DirectorySnapshot` to `hogman-registry`.
+        #[arg(long, hide = true)]
+        offline: bool,
+    },
+
+    /// Owner-only: upgrade this pen's directory to Layer-1 Phase-B identity format (`member_id` + permanent `retired_handles`).
+    UpgradeFormat {
+        /// Pen slug or 64-hex `GroupID` (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
+        pen: Option<String>,
+
+        /// Confirm format upgrade non-interactively.
+        #[arg(short = 'y', long)]
+        yes: bool,
+
+        /// Persist locally without PUTting the signed `DirectorySnapshot` to `hogman-registry`.
+        #[arg(long, hide = true)]
+        offline: bool,
+    },
 
     /// Set, inspect, or clear the default pen in `~/.hogman/config.json`.
     Use {

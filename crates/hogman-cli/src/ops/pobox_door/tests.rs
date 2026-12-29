@@ -818,7 +818,7 @@ async fn approve_pobox_join_drop_enforces_sas_and_server_confirmation() {
             &fx.sk_owner,
             drop,
             false,
-            Some("SERVER"),
+            false,
             None,
             false,
             false,
@@ -828,26 +828,8 @@ async fn approve_pobox_join_drop_enforces_sas_and_server_confirmation() {
         .is_err()
     );
 
-    // Missing/lowercase SERVER confirmation rejected
-    assert!(
-        approve_pobox_join_drop(
-            &mut fx.owner_store,
-            &fx.owner_kc,
-            &client,
-            &fx.sk_owner,
-            drop,
-            true,
-            Some("server"),
-            None,
-            false,
-            false,
-            false,
-        )
-        .await
-        .is_err()
-    );
-
-    // Confirmed SAS + exact SERVER succeeds and issues auto 90-day CertGrant
+    // Confirmed SAS with default-on hosting (client_only=false) succeeds without SERVER ceremony
+    // and issues auto 90-day CertGrant!
     let approved = approve_pobox_join_drop(
         &mut fx.owner_store,
         &fx.owner_kc,
@@ -855,7 +837,7 @@ async fn approve_pobox_join_drop_enforces_sas_and_server_confirmation() {
         &fx.sk_owner,
         drop,
         true,
-        Some("SERVER"),
+        false,
         None,
         false,
         true,
@@ -1064,7 +1046,10 @@ async fn approve_pobox_owner_requests_uses_directory_handle_and_backfills_before
     match &actions[0] {
         OwnerRequestAction::ApprovedAndAcked(approved) => {
             assert_eq!(approved.handle, "alice");
-            assert!(!approved.is_host);
+            assert!(
+                approved.is_host,
+                "default-on desktop hosting enables is_host=true when pen members_can_host=true"
+            );
             assert_eq!(approved.device_name, "alice-phone");
         }
         other => panic!("expected ApprovedAndAcked, got {other:?}"),
@@ -1606,7 +1591,7 @@ async fn streaming_door_enrolls_more_than_max_drops_and_acks_invalid_drops() {
         &fx.sk_owner,
         &bob_drop,
         true,
-        None,
+        false,
         None,
         false,
         false,
@@ -1672,7 +1657,7 @@ async fn streaming_door_enrolls_more_than_max_drops_and_acks_invalid_drops() {
             &fx.sk_owner,
             drop,
             true,
-            None,
+            false,
             None,
             false,
             false,
@@ -2086,7 +2071,7 @@ async fn cc09b_close_door_error_preserves_local_secret_and_owner_ack_chunks_by_2
         &fx.sk_owner,
         &batch.drops[0],
         true,
-        None,
+        false,
         None,
         false,
         true,
@@ -2237,6 +2222,8 @@ async fn process_pobox_owner_request_rejects_revoked_requester_and_changed_owner
         &client,
         &fx.sk_owner,
         &stale_epoch_req,
+        false,
+        false,
     )
     .await
     .expect_err("changed owner_epoch must fail closed");
@@ -2313,6 +2300,8 @@ async fn process_pobox_owner_request_rejects_revoked_requester_and_changed_owner
         &client,
         &fx.sk_owner,
         &listed,
+        false,
+        false,
     )
     .await
     .expect_err("revoked requesting device must fail closed");
@@ -2320,4 +2309,119 @@ async fn process_pobox_owner_request_rejects_revoked_requester_and_changed_owner
         rev_err.to_string().contains("has been revoked"),
         "unexpected revoked requester error: {rev_err}"
     );
+}
+
+#[tokio::test]
+async fn v0215_process_pobox_owner_request_respects_members_can_host_off_and_client_only() {
+    let mut fx = setup_pen_fixture().await;
+    let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
+    let owner_ek = fx.owner_kp.public_key().unwrap();
+    let owner_ek_hash = compute_owner_ek_hash(&owner_ek).unwrap();
+    let now = unix_now_secs();
+
+    // Flip `members_can_host = false` on pen directory (published out-of-log).
+    let mut dir_off = fx
+        .owner_store
+        .get_pen(&fx.group_id)
+        .unwrap()
+        .directory
+        .clone()
+        .unwrap();
+    dir_off.members_can_host = false;
+    let signed_off = SignedDirectorySnapshot::sign(
+        &fx.sk_owner,
+        fx.group_id,
+        1,
+        1,
+        2,
+        &fx.gmk,
+        &dir_off,
+    )
+    .unwrap();
+    client
+        .put_directory(
+            &fx.group_id,
+            &fx.sk_owner,
+            &signed_off.to_canonical_cbor().unwrap(),
+        )
+        .await
+        .unwrap();
+    fx.owner_store
+        .mutate_pen_atomic(&fx.group_id, |r| {
+            r.directory = Some(dir_off);
+            r.directory_seq = 2;
+            Ok(())
+        })
+        .unwrap();
+
+    // Member `alice` forwards a second desktop device (`wants_host=false` on AddOwnDevice wire).
+    let dev_sk = Ed25519SecretKey::generate().unwrap();
+    let dev_kp = HybridKemKeyPair::generate().unwrap();
+    let dev_ek = dev_kp.public_key().unwrap();
+    let mut knock = KnockPayload {
+        version: POBOX_VERSION,
+        door_id: [0x55; POBOX_ID_LEN],
+        group_id: fx.group_id,
+        opener_pubkey: fx.sk_member.public_key(),
+        pk_device: dev_sk.public_key(),
+        device_key_alg: SigAlg::Ed25519,
+        ek_device: dev_ek.clone(),
+        device_pop: sign_device_pop(&dev_sk, &fx.group_id, &dev_ek).unwrap(),
+        handle: hogman_dag::RESERVED_OWN_DEVICE_HANDLE.to_owned(),
+        device_name: "alice-desktop".to_owned(),
+        wants_host: false,
+        sent_at_unix: now,
+        sig: Ed25519Signature([0u8; 64]),
+    };
+    knock.sign(&dev_sk).unwrap();
+    let mut mail = SignedMailPayload {
+        version: POBOX_VERSION,
+        group_id: fx.group_id,
+        msg_id: [0xcc; POBOX_ID_LEN],
+        sent_at_unix: now,
+        sender_pubkey: fx.sk_member.public_key(),
+        scope: MailScope::Owner { owner_epoch: 1 },
+        body: MailBody::DeviceAddRequest(Box::new(DeviceAddBody {
+            knock_payload: knock,
+        })),
+        sig: Ed25519Signature([0u8; 64]),
+    };
+    mail.sign(&fx.sk_member).unwrap();
+    let env = seal_owner_mail(&owner_ek, &owner_ek_hash, &mail).unwrap();
+    fx.mock.lock().unwrap().owner_envelopes.push(env);
+
+    let batch = list_pobox_owner_requests(
+        &mut fx.owner_store,
+        &fx.owner_kc,
+        &client,
+        &fx.sk_owner,
+        &fx.group_id,
+    )
+    .await
+    .unwrap();
+    assert_eq!(batch.requests.len(), 1);
+
+    // Because `members_can_host == false`, approving even with `client_only = false` yields `is_host = false`!
+    let action = process_pobox_owner_request(
+        &mut fx.owner_store,
+        &fx.owner_kc,
+        &client,
+        &fx.sk_owner,
+        &batch.requests[0],
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    match action {
+        OwnerRequestAction::ApprovedAndAcked(appr) => {
+            assert_eq!(appr.handle, "alice");
+            assert!(
+                !appr.is_host,
+                "members_can_host=false must force forwarded non-owner DeviceAddRequest to client-only"
+            );
+            assert!(appr.auto_cert_grant_id.is_none());
+        }
+        other => panic!("expected ApprovedAndAcked, got {other:?}"),
+    }
 }

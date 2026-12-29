@@ -56,8 +56,8 @@ use zeroize::Zeroize;
 
 use crate::acl::{
     ALPN_REVOCATION_PUSH, AclController, DEFAULT_LOG_PUSH_READ_TIMEOUT, ExternalEntriesHook,
-    HOSTD_CLOSE_CODE_REVOKED, MAX_CONCURRENT_REVOCATION_PUSHES, handle_direct_log_push_stream,
-    spawn_registry_watch_loop,
+    HOSTD_CLOSE_CODE_REVOKED, MAX_CONCURRENT_REVOCATION_PUSHES, PeerIdentityMap,
+    handle_direct_log_push_stream, spawn_registry_watch_loop,
 };
 use crate::acme_worker::{
     AcmeWorkerParams, PenAdmissionState, new_pen_admission_slot, spawn_acme_worker,
@@ -195,6 +195,11 @@ pub struct EmbeddedHostdOptions {
     /// Defaults to `false` so standalone `HostdServer` and existing embedded callers keep
     /// their self-contained accept loop unchanged.
     pub external_inbound_router: bool,
+    /// Optional initial GMK-free read-only [`PeerIdentityMap`] pushed by the unified
+    /// `hogman daemon` when the pen's verified `DirectorySnapshot` has Phase-B format active.
+    /// `None` (default) leaves `peer_identities` empty so `X-Hogman-Handle` and
+    /// `X-Hogman-Member-Id` are omitted fail-closed.
+    pub initial_peer_identities: Option<PeerIdentityMap>,
 }
 
 impl EmbeddedHostdOptions {
@@ -212,6 +217,7 @@ impl EmbeddedHostdOptions {
             host_secret_key: None,
             stream_registry: None,
             external_inbound_router: false,
+            initial_peer_identities: None,
         }
     }
 }
@@ -232,6 +238,10 @@ impl fmt::Debug for EmbeddedHostdOptions {
             .field("has_host_secret_key", &self.host_secret_key.is_some())
             .field("has_stream_registry", &self.stream_registry.is_some())
             .field("external_inbound_router", &self.external_inbound_router)
+            .field(
+                "initial_peer_identities_len",
+                &self.initial_peer_identities.as_ref().map(std::collections::HashMap::len),
+            )
             .finish()
     }
 }
@@ -584,6 +594,19 @@ impl HostdServer {
 
         let initial_share_configs: Vec<ShareConfig> =
             effective_shares.into_iter().map(|(s, _)| s).collect();
+        if initial_share_configs
+            .iter()
+            .any(|s| s.identity_headers.enabled)
+        {
+            info!(
+                mode = if config.sealed_sidecar {
+                    "sealed"
+                } else {
+                    "standalone"
+                },
+                "standalone/sealed hogman-hostd is GMK-free: identity_headers emits X-Hogman-Peer-Id, X-Hogman-Scope, and X-Hogman-Share only; X-Hogman-Handle and X-Hogman-Member-Id require unified hogman daemon"
+            );
+        }
         let has_initial_shares = !initial_share_configs.is_empty();
         let (shares_tx, _) = watch::channel(initial_share_configs);
 
@@ -753,6 +776,9 @@ impl HostdServer {
         )?;
         acl.attach_cert_resolver(Arc::clone(&cert_resolver));
         acl.set_on_external_entries_hook(opts.on_external_authority_entries);
+        if let Some(identities) = opts.initial_peer_identities {
+            acl.update_peer_identities(identities).await;
+        }
 
         let proxy_cfg = HttpProxyConfig {
             upstream_policy: config.upstream_policy,
@@ -792,6 +818,19 @@ impl HostdServer {
 
         let initial_share_configs: Vec<ShareConfig> =
             effective_shares.into_iter().map(|(s, _)| s).collect();
+        if initial_share_configs
+            .iter()
+            .any(|s| s.identity_headers.enabled)
+        {
+            info!(
+                mode = if config.sealed_sidecar {
+                    "sealed"
+                } else {
+                    "standalone"
+                },
+                "standalone/sealed hogman-hostd is GMK-free: identity_headers emits X-Hogman-Peer-Id, X-Hogman-Scope, and X-Hogman-Share only; X-Hogman-Handle and X-Hogman-Member-Id require unified hogman daemon"
+            );
+        }
         let has_initial_shares = !initial_share_configs.is_empty();
         let (shares_tx, _) = watch::channel(initial_share_configs);
 

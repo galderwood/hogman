@@ -138,6 +138,11 @@ async fn run_server_with_io<IO: ApprovePromptIo>(
                     sanitize_cli_display(&out.pen_apex),
                     out.set_host_seq,
                 ))?;
+                if !out.pen_members_can_host {
+                    io.write_output(
+                        "  Note: pen policy members_can_host is currently off; this device was explicitly enabled as an owner override.\n",
+                    )?;
+                }
             }
             Ok(())
         }

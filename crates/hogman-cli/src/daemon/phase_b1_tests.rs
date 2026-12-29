@@ -560,12 +560,41 @@ async fn anti_hijack_host_b_with_valid_cert_never_hijacks_host_a_share_even_afte
     fx.shutdown().await;
 }
 
+fn attach_active_web_share_in_cache(
+    store: &mut ClientStore,
+    group_id: hogman_dag::GroupId,
+    host_pk: hogman_dag::Ed25519PublicKey,
+    slug: &str,
+) {
+    store
+        .mutate_pen_atomic(&group_id, |rec| {
+            rec.cached_host_shares.insert(
+                host_pk,
+                vec![HostShareEntry {
+                    slug: slug.to_owned(),
+                    kind: HostShareKind::Web,
+                    display_name: Some(slug.to_owned()),
+                    game_proto: None,
+                    default_port: None,
+                    stream_http_identity: false,
+                    stream_allow_relay: false,
+                }],
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
 #[tokio::test]
 async fn autorenew_renews_due_grants_and_refuses_revoked_or_unauthorized() {
     let fx = DaemonFixture::setup().await;
     let (_host_dir, host_sk, approve_host) = fx.enroll("host", "nas", "nas-1", true).await;
     let (member_dir, _member_sk, _) = fx.enroll("member", "carol", "carol-mac", false).await;
     let host_pk = host_sk.public_key();
+    {
+        let mut s = ClientStore::open(fx.owner_dir.clone()).unwrap();
+        attach_active_web_share_in_cache(&mut s, fx.group_id, host_pk, "app");
+    }
     let initial_root_grant_id = approve_host.auto_cert_grant_id.unwrap();
     let initial_root_exp = approve_host.auto_cert_expires_at_unix.unwrap();
 
@@ -644,6 +673,7 @@ async fn autorenew_renews_due_grants_and_refuses_revoked_or_unauthorized() {
         sync_pen_once(&mut member_store, &member_kc, "myfarm", None, false, true)
             .await
             .unwrap();
+        attach_active_web_share_in_cache(&mut member_store, fx.group_id, host_pk, "app");
         let mut rec = member_store.get_pen(&fx.group_id).unwrap().clone();
         rec.record_auto_renew_grant(AutoRenewGrantRecord {
             grant_id: initial_root_grant_id,
@@ -673,13 +703,14 @@ async fn expiring_cert_grants_and_snapshot_warn_within_14_days() {
     let (_srv_dir, srv_sk, _) = fx.enroll("srv-snap", "srv1", "nas-snap", true).await;
     let srv_pk = srv_sk.public_key();
     let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
+    attach_active_web_share_in_cache(&mut store, fx.group_id, srv_pk, "snap-app");
     let kc = open_device_keychains(&fx.owner_dir).unwrap();
 
     // Verify collect_expiring_cert_grants warns when only <= 14d remains.
     let rec = store.get_pen(&fx.group_id).unwrap().clone();
     let st = store.load_pen_authority_log(&fx.group_id).unwrap().unwrap();
     let near_exp = unix_now_secs() + 80 * 86_400; // 10 days before the 90-day auto grant expires
-    let expiring = collect_expiring_cert_grants(&st, &rec, near_exp);
+    let expiring = collect_expiring_cert_grants(&st, &rec, Some(&fx.owner_dir), near_exp);
     assert_eq!(expiring.len(), 1);
     assert_eq!(expiring[0].host_pubkey, srv_pk);
 
@@ -890,7 +921,7 @@ async fn unpinned_share_requires_active_cert_grant_and_blocks_unauthorized_squat
 #[tokio::test]
 async fn autorenew_post_commit_handles_concurrent_sync_without_duplicate_grant() {
     let fx = DaemonFixture::setup().await;
-    let (_host_dir, _host_sk, approve_host) = fx.enroll("host", "nas", "nas-1", true).await;
+    let (_host_dir, host_sk, approve_host) = fx.enroll("host", "nas", "nas-1", true).await;
     let old_grant_id = approve_host.auto_cert_grant_id.unwrap();
     let initial_exp = approve_host.auto_cert_expires_at_unix.unwrap();
     let now_due = initial_exp - (AUTO_RENEW_THRESHOLD_SECS - 3_600);
@@ -898,12 +929,15 @@ async fn autorenew_post_commit_handles_concurrent_sync_without_duplicate_grant()
     // 1. Prepare a due renewal candidate under lock (exactly as run_autorenew_pass_for_pen does).
     let prep = {
         let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
+        attach_active_web_share_in_cache(&mut store, fx.group_id, host_sk.public_key(), "nas-app");
         let kc = open_device_keychains(&fx.owner_dir).unwrap();
         let rec = store.get_pen(&fx.group_id).unwrap().clone();
         let st = store.load_pen_authority_log(&fx.group_id).unwrap().unwrap();
         let cand = rec.auto_renew_grants[0].clone();
         assert_eq!(cand.grant_id, old_grant_id);
-        match evaluate_candidate_under_lock(&rec, &st, &kc, &cand, now_due).unwrap() {
+        match evaluate_candidate_under_lock(&rec, &st, &kc, &cand, Some(&fx.owner_dir), now_due)
+            .unwrap()
+        {
             CandidateDecision::Ready(p) => *p,
             _ => panic!("expected CandidateDecision::Ready for due grant"),
         }
@@ -1005,6 +1039,10 @@ async fn issue_grant_short_ttl_is_opt_in_and_autorenew_preserves_ttl_without_wid
     let fx = DaemonFixture::setup().await;
     let (_host_dir, host_sk, approve_host) = fx.enroll("host", "nas", "nas-1", true).await;
     let host_pk = host_sk.public_key();
+    {
+        let mut s = ClientStore::open(fx.owner_dir.clone()).unwrap();
+        attach_active_web_share_in_cache(&mut s, fx.group_id, host_pk, "short-ttl-app");
+    }
     let initial_root_gid = approve_host.auto_cert_grant_id.unwrap();
 
     // Clear the automatic 90d auto-renew so we test explicit `issue_cert_grant` in isolation.
@@ -1262,10 +1300,11 @@ async fn g5_autorenew_evaluate_candidate_never_loads_owner_key_when_not_due() {
     }
 
     let fx = DaemonFixture::setup().await;
-    let (_host_dir, _host_sk, approve_host) = fx.enroll("host-g5", "nas", "nas-g5", true).await;
+    let (_host_dir, host_sk, approve_host) = fx.enroll("host-g5", "nas", "nas-g5", true).await;
     let initial_exp = approve_host.auto_cert_expires_at_unix.unwrap();
 
     let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
+    attach_active_web_share_in_cache(&mut store, fx.group_id, host_sk.public_key(), "g5-app");
     let rec = store.get_pen(&fx.group_id).unwrap().clone();
     let st = store.load_pen_authority_log(&fx.group_id).unwrap().unwrap();
     let cand = rec.auto_renew_grants[0].clone();
@@ -1280,7 +1319,9 @@ async fn g5_autorenew_evaluate_candidate_never_loads_owner_key_when_not_due() {
 
     // Outside renewal window (> 30d left): NotDue with ZERO owner_key loads.
     let now_early = initial_exp - (AUTO_RENEW_THRESHOLD_SECS + 10_000);
-    let early_dec = evaluate_candidate_under_lock(&rec, &st, &spy, &cand, now_early).unwrap();
+    let early_dec =
+        evaluate_candidate_under_lock(&rec, &st, &spy, &cand, Some(&fx.owner_dir), now_early)
+            .unwrap();
     assert!(matches!(early_dec, CandidateDecision::NotDue));
     assert_eq!(
         spy.owner_key_loads(fx.group_id),
@@ -1290,7 +1331,9 @@ async fn g5_autorenew_evaluate_candidate_never_loads_owner_key_when_not_due() {
 
     // Inside renewal window (<= 30d left): loads sk_owner exactly once and returns Ready.
     let now_due = initial_exp - (AUTO_RENEW_THRESHOLD_SECS - 3_600);
-    let due_dec = evaluate_candidate_under_lock(&rec, &st, &spy, &cand, now_due).unwrap();
+    let due_dec =
+        evaluate_candidate_under_lock(&rec, &st, &spy, &cand, Some(&fx.owner_dir), now_due)
+            .unwrap();
     assert!(matches!(due_dec, CandidateDecision::Ready(_)));
     assert_eq!(
         spy.owner_key_loads(fx.group_id),
@@ -1366,10 +1409,11 @@ async fn phase0_autorenew_locked_vault_returns_needs_owner_unlock_and_never_prun
     }
 
     let fx = DaemonFixture::setup().await;
-    let (_host_dir, _host_sk, approve_host) = fx.enroll("host-lock", "nas", "nas-lock", true).await;
+    let (_host_dir, host_sk, approve_host) = fx.enroll("host-lock", "nas", "nas-lock", true).await;
     let initial_exp = approve_host.auto_cert_expires_at_unix.unwrap();
 
     let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
+    attach_active_web_share_in_cache(&mut store, fx.group_id, host_sk.public_key(), "lock-app");
     let rec = store.get_pen(&fx.group_id).unwrap().clone();
     let st = store.load_pen_authority_log(&fx.group_id).unwrap().unwrap();
     let cand = rec.auto_renew_grants[0].clone();
@@ -1382,7 +1426,15 @@ async fn phase0_autorenew_locked_vault_returns_needs_owner_unlock_and_never_prun
     // 1. NotDue short-circuits before calling try_load_unattended.
     let now_early = initial_exp - (AUTO_RENEW_THRESHOLD_SECS + 10_000);
     assert!(matches!(
-        evaluate_candidate_under_lock(&rec, &st, &locked_active, &cand, now_early).unwrap(),
+        evaluate_candidate_under_lock(
+            &rec,
+            &st,
+            &locked_active,
+            &cand,
+            Some(&fx.owner_dir),
+            now_early
+        )
+        .unwrap(),
         CandidateDecision::NotDue
     ));
     assert_eq!(locked_active.unattended_calls.load(Ordering::Acquire), 0);
@@ -1390,7 +1442,15 @@ async fn phase0_autorenew_locked_vault_returns_needs_owner_unlock_and_never_prun
     // 2. Due grant against locked active owner vault -> NeedsOwnerUnlock (NEVER Prune!).
     let now_due = initial_exp - (AUTO_RENEW_THRESHOLD_SECS - 3_600);
     assert!(matches!(
-        evaluate_candidate_under_lock(&rec, &st, &locked_active, &cand, now_due).unwrap(),
+        evaluate_candidate_under_lock(
+            &rec,
+            &st,
+            &locked_active,
+            &cand,
+            Some(&fx.owner_dir),
+            now_due
+        )
+        .unwrap(),
         CandidateDecision::NeedsOwnerUnlock
     ));
     assert_eq!(locked_active.unattended_calls.load(Ordering::Acquire), 1);
@@ -1404,7 +1464,15 @@ async fn phase0_autorenew_locked_vault_returns_needs_owner_unlock_and_never_prun
         unattended_calls: AtomicUsize::new(0),
     };
     assert!(matches!(
-        evaluate_candidate_under_lock(&rec, &st, &locked_retired, &cand, now_due).unwrap(),
+        evaluate_candidate_under_lock(
+            &rec,
+            &st,
+            &locked_retired,
+            &cand,
+            Some(&fx.owner_dir),
+            now_due
+        )
+        .unwrap(),
         CandidateDecision::Prune { .. }
     ));
 
@@ -1444,15 +1512,18 @@ async fn phase0_autorenew_locked_vault_returns_needs_owner_unlock_and_never_prun
 #[tokio::test]
 async fn phase0_grant_renew_renews_due_tracked_and_untracked_expiring_grants() {
     let fx = DaemonFixture::setup().await;
-    let (_h1_dir, _h1_sk, approve_h1) = fx.enroll("host-r1", "nas1", "nas-r1", true).await;
+    let (_h1_dir, h1_sk, approve_h1) = fx.enroll("host-r1", "nas1", "nas-r1", true).await;
     let (_h2_dir, h2_sk, approve_h2) = fx.enroll("host-r2", "nas2", "nas-r2", true).await;
     let h1_exp = approve_h1.auto_cert_expires_at_unix.unwrap();
     let h2_exp = approve_h2.auto_cert_expires_at_unix.unwrap();
+    let h1_pk = h1_sk.public_key();
     let h2_pk = h2_sk.public_key();
     let h1_orig_gid = approve_h1.auto_cert_grant_id.unwrap();
 
     // Remove host 2 from `auto_renew_grants` to prove Pass 2 also renews untracked expiring hosts.
     let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
+    attach_active_web_share_in_cache(&mut store, fx.group_id, h1_pk, "r1-app");
+    attach_active_web_share_in_cache(&mut store, fx.group_id, h2_pk, "r2-app");
     store
         .mutate_pen_atomic(&fx.group_id, |r| {
             r.auto_renew_grants.retain(|g| g.host_pubkey != h2_pk);
@@ -1503,6 +1574,213 @@ async fn phase0_grant_renew_renews_due_tracked_and_untracked_expiring_grants() {
     .expect("idempotent second renew_due_cert_grants");
     assert!(out2.renewed.is_empty());
     assert!(out2.earliest_remaining_secs.unwrap_or(0) > 80 * 86_400);
+
+    fx.shutdown().await;
+}
+
+/// Regression test (`v0.2.15` §3.3 / `RT-6`):
+/// 1. Idle desktop hosts with 0 HTTPS shares (or only Game/Stream shares) generate ZERO
+///    background auto-renewals, ZERO `hogman grant renew` writes, and ZERO `collect_expiring_cert_grants`
+///    warnings/failures (`status`/`doctor`).
+/// 2. Adding a Web/Folder share before day 90 resumes auto-renewal immediately.
+/// 3. Once an idle host's initial 90-day grant expires unused, the auto-renew tracking entry is
+///    pruned cleanly.
+#[tokio::test]
+async fn v0215_idle_host_zero_autorenew_churn_and_resumes_when_https_share_added_or_prunes_after_expiry()
+{
+    let fx = DaemonFixture::setup().await;
+    let (_h1_dir, h1_sk, approve_h1) = fx.enroll("idle-h1", "alice", "alice-mac", true).await;
+    let (_h2_dir, h2_sk, approve_h2) = fx.enroll("idle-h2", "bob", "bob-linux", true).await;
+    let h1_pk = h1_sk.public_key();
+    let h2_pk = h2_sk.public_key();
+    let exp1 = approve_h1.auto_cert_expires_at_unix.unwrap();
+    let exp2 = approve_h2.auto_cert_expires_at_unix.unwrap();
+
+    // Give h1 a Game-only share (still non-HTTPS!) and h2 zero shares.
+    {
+        let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
+        store
+            .mutate_pen_atomic(&fx.group_id, |rec| {
+                rec.cached_host_shares.insert(
+                    h1_pk,
+                    vec![HostShareEntry {
+                        slug: "mcraft".to_owned(),
+                        display_name: None,
+                        kind: HostShareKind::Game,
+                        game_proto: Some(hogman_dag::GameProtocol::Tcp),
+                        default_port: Some(25565),
+                        stream_http_identity: false,
+                        stream_allow_relay: false,
+                    }],
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    let lock = Mutex::new(());
+    let now_due = exp1.max(exp2) - (10 * 86_400); // 10 days before expiry (inside 30d & 14d windows)
+
+    // 1. Both idle hosts skipped cleanly: 0 renewals, 0 prunes, 0 expiring warnings!
+    let r_idle = run_autorenew_pass_for_pen(&fx.owner_dir, fx.group_id, &lock, true, now_due)
+        .await
+        .unwrap();
+    assert!(r_idle.renewed.is_empty());
+    assert_eq!(r_idle.skipped_idle_host, 2);
+    assert_eq!(r_idle.pruned, 0);
+    {
+        let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
+        let kc = open_device_keychains(&fx.owner_dir).unwrap();
+        let rec = store.get_pen(&fx.group_id).unwrap().clone();
+        let st = store.load_pen_authority_log(&fx.group_id).unwrap().unwrap();
+        assert!(
+            collect_expiring_cert_grants(&st, &rec, Some(&fx.owner_dir), now_due).is_empty(),
+            "idle hosts with 0 HTTPS shares must produce zero status/doctor expiry warnings"
+        );
+        let manual = crate::ops::renew_due_cert_grants(
+            &mut store,
+            &kc,
+            &fx.group_id.to_hex(),
+            false,
+            true,
+            now_due,
+        )
+        .await
+        .unwrap();
+        assert!(
+            manual.renewed.is_empty(),
+            "manual grant renew must skip idle hosts without HTTPS shares"
+        );
+        // Tracking entries stay intact until expiry so enabling HTTPS before day 90 resumes!
+        assert_eq!(store.get_pen(&fx.group_id).unwrap().auto_renew_grants.len(), 2);
+    }
+
+    // 2. Host 1 activates an HTTPS Web share before day 90 -> auto-renewal immediately renews h1 ONLY!
+    {
+        let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
+        attach_active_web_share_in_cache(&mut store, fx.group_id, h1_pk, "photos");
+    }
+    let r_wake = run_autorenew_pass_for_pen(&fx.owner_dir, fx.group_id, &lock, true, now_due)
+        .await
+        .unwrap();
+    assert_eq!(r_wake.renewed.len(), 1);
+    assert_eq!(r_wake.renewed[0].host_pubkey, h1_pk);
+    assert_eq!(r_wake.skipped_idle_host, 1);
+
+    // 3. Past day 90, idle Host 2's unused grant expires -> pruned cleanly!
+    let now_after_exp = exp2 + 3_600;
+    let r_exp = run_autorenew_pass_for_pen(&fx.owner_dir, fx.group_id, &lock, true, now_after_exp)
+        .await
+        .unwrap();
+    assert_eq!(r_exp.pruned, 1, "expired unused idle grant must prune cleanly");
+    let store = ClientStore::open(fx.owner_dir.clone()).unwrap();
+    let rec = store.get_pen(&fx.group_id).unwrap();
+    assert!(!rec.auto_renew_grants.iter().any(|g| g.host_pubkey == h2_pk));
+
+    fx.shutdown().await;
+}
+
+/// Regression test (`v0.2.15` §3.3): when a desktop host with `is_host=true` attempts to create
+/// its first HTTPS share after its initial 90-day `CertGrant` expired unused (or without any
+/// active grant), `publish_host_share` fails fast with an actionable `hogman server enable` hint,
+/// while a `Game` share succeeds with zero `CertGrant`!
+#[tokio::test]
+async fn v0215_expired_unused_cert_grant_fails_fast_on_first_https_share_with_server_enable_guidance()
+{
+    let fx = DaemonFixture::setup().await;
+    let (host_dir, host_sk, approve_host) = fx.enroll("exp-host", "alice", "alice-box", true).await;
+    let host_pk = host_sk.public_key();
+    let orig_grant_id = approve_host.auto_cert_grant_id.unwrap();
+
+    // Revoke the initial grant (simulating no active CertGrant on an active host).
+    {
+        let mut owner_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
+        let owner_kc = open_device_keychains(&fx.owner_dir).unwrap();
+        revoke_cert_grant(
+            &mut owner_store,
+            &owner_kc,
+            "myfarm",
+            &orig_grant_id.to_hex(),
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+    }
+
+    // Sync host so it sees `is_host=true` with zero active CertGrants.
+    let mut host_store = ClientStore::open(host_dir.clone()).unwrap();
+    let host_kc = open_device_keychains(&host_dir).unwrap();
+    sync_pen_once(&mut host_store, &host_kc, "myfarm", None, false, true)
+        .await
+        .unwrap();
+    let st = host_store
+        .load_pen_authority_log(&fx.group_id)
+        .unwrap()
+        .unwrap();
+    assert!(st.is_host_active(&host_pk));
+
+    // 1. First HTTPS Web share fails fast with `hogman server enable` guidance!
+    let web_err = ops::publish_host_share(
+        &mut host_store,
+        &host_kc,
+        ops::PublishHostShareRequest {
+            pen_target: PenTarget {
+                pen_slug: "myfarm".to_owned(),
+            },
+            slug: "photos".to_owned(),
+            target: ops::PublishShareTarget::Web {
+                url: "http://127.0.0.1:8080".to_owned(),
+                upstream_host: None,
+                upstream_ca_pem: None,
+                upstream_cert_sha256: None,
+                upstream_server_name: None,
+                identity_headers: false,
+                allow_lan_identity_headers: false,
+            },
+            display_name: None,
+            direct_only: false,
+            shares_file_override: None,
+            pid_file_override: None,
+            forbidden_self_ports: Vec::new(),
+            offline: false,
+            allow_insecure_http: true,
+        },
+    )
+    .await
+    .expect_err("HTTPS share without active CertGrant must fail fast");
+    let msg = web_err.to_string();
+    assert!(
+        msg.contains("hogman server enable") && msg.contains("@alice/alice-box"),
+        "expected actionable server enable guidance, got: {msg}"
+    );
+
+    // 2. Game share succeeds cleanly without any CertGrant!
+    let game_out = ops::publish_host_share(
+        &mut host_store,
+        &host_kc,
+        ops::PublishHostShareRequest {
+            pen_target: PenTarget {
+                pen_slug: "myfarm".to_owned(),
+            },
+            slug: "mcraft".to_owned(),
+            target: ops::PublishShareTarget::Game {
+                proto: hogman_dag::GameProtocol::Tcp,
+                backend_addr: "127.0.0.1:25565".to_owned(),
+                default_port: Some(25565),
+            },
+            display_name: None,
+            direct_only: false,
+            shares_file_override: None,
+            pid_file_override: None,
+            forbidden_self_ports: Vec::new(),
+            offline: false,
+            allow_insecure_http: true,
+        },
+    )
+    .await
+    .expect("Game share must succeed even when host has no active CertGrant");
+    assert_eq!(game_out.kind, HostShareKind::Game);
 
     fx.shutdown().await;
 }

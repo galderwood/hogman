@@ -759,12 +759,13 @@ pub(in crate::cli) async fn run_init_with_verbosity(
         owner_ek: Some(owner_ek),
         ..Default::default()
     };
+    let owner_member_id = crate::ops::generate_nonzero_member_id()?;
     dir_snap.members.insert(
         sk_transport.public_key(),
         MemberProfile {
             handle: handle.clone(),
             device_name: device_name.clone(),
-            member_id: None,
+            member_id: Some(owner_member_id),
         },
     );
     let enc_dir = encrypt_directory(&gmk, &group_id, 1, 1, 1, &sk_owner.public_key(), &dir_snap)?;

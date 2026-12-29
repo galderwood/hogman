@@ -65,6 +65,13 @@ pub struct PenStatusView {
     pub gmk_epoch: u64,
     pub dir_seq: u64,
     pub directory_etag: String,
+    pub member_ids_active: bool,
+    pub handles_exhausted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handles_exhausted_at_unix: Option<i64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired_handles: Vec<RetiredHandleStatusView>,
+    pub members_can_host: bool,
     pub members: Vec<MemberStatusView>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shares: Vec<ShareStatusView>,
@@ -123,10 +130,19 @@ pub struct ShareStatusView {
     pub grant_active: bool,
 }
 
+/// Retired handle entry exposed in [`PenStatusView`] (`hogman status --json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RetiredHandleStatusView {
+    pub handle: String,
+    pub member_id: String,
+}
+
 /// Member-grouped device summary in [`PenStatusView`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MemberStatusView {
     pub handle: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member_id: Option<String>,
     pub devices: Vec<DeviceStatusView>,
 }
 
@@ -463,16 +479,15 @@ fn build_pen_status_view(
     let (owner_handle, owner_peer_id) =
         resolve_pen_owner_info(auth_state.as_ref(), rec, &effective_pk_owner, is_owner);
 
-    let mut grouped: BTreeMap<String, Vec<DeviceStatusView>> = BTreeMap::new();
+    let mut grouped: BTreeMap<String, (Option<String>, Vec<DeviceStatusView>)> = BTreeMap::new();
     if let Some(ref st) = auth_state {
         for (pk, dev_rec) in st.active_devices() {
             let is_host = dev_rec.is_host && st.is_host_active(pk);
-            let (raw_handle, raw_dev_name) = rec
-                .directory
-                .as_ref()
-                .and_then(|d| d.members.get(pk))
+            let profile_opt = rec.directory.as_ref().and_then(|d| d.members.get(pk));
+            let (raw_handle, raw_dev_name) = profile_opt
                 .map(|p| (p.handle.as_str(), p.device_name.as_str()))
                 .unwrap_or(("(unknown)", "device"));
+            let member_id_hex = profile_opt.and_then(|p| p.member_id).map(hex::encode);
             let handle = sanitize_render(raw_handle);
             let device_name = sanitize_device_render(raw_dev_name, pk);
             let share_count = if is_host {
@@ -486,7 +501,11 @@ fn build_pen_status_view(
             } else {
                 None
             };
-            grouped.entry(handle).or_default().push(DeviceStatusView {
+            let entry = grouped.entry(handle).or_insert_with(|| (None, Vec::new()));
+            if entry.0.is_none() {
+                entry.0 = member_id_hex;
+            }
+            entry.1.push(DeviceStatusView {
                 device_name,
                 fingerprint: short_device_fingerprint(pk),
                 peer_id: pk.to_hex(),
@@ -502,6 +521,7 @@ fn build_pen_status_view(
             let is_host = *pk == rec.device_pubkey && rec.is_host;
             let handle = sanitize_render(&profile.handle);
             let device_name = sanitize_device_render(&profile.device_name, pk);
+            let member_id_hex = profile.member_id.map(hex::encode);
             let share_count = if is_host {
                 Some(count_server_shares_local(rec, pk))
             } else {
@@ -513,7 +533,11 @@ fn build_pen_status_view(
             } else {
                 None
             };
-            grouped.entry(handle).or_default().push(DeviceStatusView {
+            let entry = grouped.entry(handle).or_insert_with(|| (None, Vec::new()));
+            if entry.0.is_none() {
+                entry.0 = member_id_hex;
+            }
+            entry.1.push(DeviceStatusView {
                 device_name,
                 fingerprint: short_device_fingerprint(pk),
                 peer_id: pk.to_hex(),
@@ -527,13 +551,17 @@ fn build_pen_status_view(
     }
 
     let mut members: Vec<MemberStatusView> = Vec::with_capacity(grouped.len());
-    for (handle, mut devices) in grouped {
+    for (handle, (member_id, mut devices)) in grouped {
         devices.sort_by(|a, b| {
             a.device_name
                 .cmp(&b.device_name)
                 .then_with(|| a.fingerprint.cmp(&b.fingerprint))
         });
-        members.push(MemberStatusView { handle, devices });
+        members.push(MemberStatusView {
+            handle,
+            member_id,
+            devices,
+        });
     }
 
     let pending_notices: Vec<PendingNoticeStatusView> = rec
@@ -606,6 +634,33 @@ fn build_pen_status_view(
     let shares = collect_pen_shares_readonly(auth_state.as_ref(), rec, now_unix);
 
     let safe_slug = sanitize_render(&rec.pen_slug);
+    let dir_ref = rec.directory.as_ref();
+    let member_ids_active =
+        dir_ref.is_some_and(hogman_dag::DirectorySnapshot::is_phase_b_identity_active);
+    let handles_exhausted = dir_ref.is_some_and(hogman_dag::DirectorySnapshot::handles_exhausted);
+    let handles_exhausted_at_unix = dir_ref.and_then(|d| d.handles_exhausted_at_unix);
+    let members_can_host = dir_ref.is_none_or(|d| d.members_can_host);
+    let retired_handles: Vec<RetiredHandleStatusView> = dir_ref
+        .map(|d| {
+            d.retired_handles
+                .iter()
+                .map(|(h, mid)| RetiredHandleStatusView {
+                    handle: sanitize_render(h),
+                    member_id: hex::encode(mid),
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if handles_exhausted {
+        let latch_desc = handles_exhausted_at_unix
+            .map(|ts| format!(" (latched {})", super::style::format_unix_brief(ts)))
+            .unwrap_or_default();
+        warnings.push(format!(
+            "retired handles reached the 512-entry limit{latch_desc}; new member handles and renames are paused — run `hogman recover --pen {safe_slug} --clear-retired-handles` after auditing app accounts"
+        ));
+    }
+
     let is_sealed_active_owner = is_owner
         && owner_key_custody.as_deref()
             == Some(crate::state::OwnerCustodyKind::PasswordSealed.as_str());
@@ -614,7 +669,35 @@ fn build_pen_status_view(
     if matches!(rec.status, PenLifecycleStatus::Active)
         && let Some(ref st) = auth_state
     {
-        for exp in crate::daemon::collect_expiring_cert_grants(st, rec, now_unix) {
+        for conflict in crate::ops::detect_share_slug_conflicts(st, rec, now_unix) {
+            let safe_share = sanitize_render(&conflict.share_slug);
+            let competing: Vec<String> = conflict
+                .competing_hosts
+                .iter()
+                .map(|pk| match rec.directory.as_ref().and_then(|d| d.members.get(pk)) {
+                    Some(p) => format!(
+                        "@{}/{} [{}]",
+                        sanitize_render(&p.handle),
+                        sanitize_device_render(&p.device_name, pk),
+                        short_device_fingerprint(pk)
+                    ),
+                    None => format!("[{}]", short_device_fingerprint(pk)),
+                })
+                .collect();
+            if conflict.pinned_host.is_none() && !conflict.orphaned {
+                warnings.push(format!(
+                    "Share slug collision on '{safe_share}': advertised by multiple hosts ({}) — routing paused until owner runs `hogman share assign {safe_share} --device <host> --pen {safe_slug}`",
+                    competing.join(", ")
+                ));
+            } else if let Some(pinned_pk) = conflict.pinned_host {
+                warnings.push(format!(
+                    "Share '{safe_share}' pinned to [{}] is also advertised by {} (ignored; owner can reassign via `hogman share assign {safe_share} --device <host> --pen {safe_slug}`)",
+                    short_device_fingerprint(&pinned_pk),
+                    competing.join(", ")
+                ));
+            }
+        }
+        for exp in crate::daemon::collect_expiring_cert_grants(st, rec, Some(state_dir), now_unix) {
             let host_fp = crate::ops::format_device_fingerprint(&exp.host_pubkey);
             let scope = sanitize_cli_display(&exp.scope_label);
             let status_desc = if exp.remaining_secs <= 0 {
@@ -672,6 +755,11 @@ fn build_pen_status_view(
         gmk_epoch,
         dir_seq,
         directory_etag,
+        member_ids_active,
+        handles_exhausted,
+        handles_exhausted_at_unix,
+        retired_handles,
+        members_can_host,
         members,
         shares,
         stream_service_count,
@@ -834,6 +922,9 @@ pub(crate) fn render_status_with_color(report: &StatusReport, use_color: bool) -
                 "  Owner: @{}\n",
                 sanitize_cli_display(owner_handle)
             ));
+        }
+        if !pen.members_can_host {
+            out.push_str("  Policy: members_can_host=off (new non-owner joins default to client-only)\n");
         }
         if let Some(delete_seq) = pen.delete_seq {
             let when = match pen.delete_at_unix {
@@ -1943,6 +2034,18 @@ mod tests {
                 Some(dir),
             );
             rec.owner_vault_sealed = sealed;
+            rec.cached_host_shares.insert(
+                host_sk.public_key(),
+                vec![hogman_dag::HostShareEntry {
+                    slug: "app".to_owned(),
+                    display_name: Some("App".to_owned()),
+                    kind: hogman_dag::HostShareKind::Web,
+                    game_proto: None,
+                    default_port: None,
+                    stream_http_identity: false,
+                    stream_allow_relay: false,
+                }],
+            );
             store.upsert_pen(rec).unwrap();
             store.save_pen_authority_log(&state).unwrap();
 
@@ -2331,5 +2434,276 @@ mod tests {
         assert!(!shares_json_str.contains(&other_host.public_key().to_hex()));
         assert!(!shares_json_str.contains(&grant_id.to_hex()));
         assert!(!shares_json_str.contains("https://mcraft--homepen"));
+    }
+
+    #[test]
+    fn v0215_status_exposes_phase_b_fields_idle_host_zero_grant_warnings_and_conflict_warnings() {
+        use hogman_dag::{HostShareEntry, IssueCertGrantOp, sign_acme_root_grant};
+
+        let mut rnd = [0u8; 6];
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
+            .unwrap();
+        let state_dir = std::env::temp_dir().join(format!("hm-status-v0215-{}", hex::encode(rnd)));
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let mut store = ClientStore::open(state_dir.clone()).unwrap();
+
+        let sk_owner = Ed25519SecretKey::generate().unwrap();
+        let (gid, rb) = GeneratedRecoveryBundle::generate_for_genesis(
+            &sk_owner.public_key(),
+            WrapAlg::X25519MlKem768,
+        )
+        .unwrap();
+        let host_a = Ed25519SecretKey::generate().unwrap();
+        let host_a_kem = HybridKemKeyPair::generate().unwrap();
+        let host_a_ek = host_a_kem.public_key().unwrap();
+        let host_b = Ed25519SecretKey::generate().unwrap();
+        let host_b_kem = HybridKemKeyPair::generate().unwrap();
+        let host_b_ek = host_b_kem.public_key().unwrap();
+        let gmk = Gmk::generate().unwrap();
+        let now = crate::ops::unix_now_secs();
+
+        let mut dir = DirectorySnapshot {
+            pen_name: "Phase B Pen".to_owned(),
+            pen_slug: "phasebpen".to_owned(),
+            members_can_host: false,
+            handles_exhausted_at_unix: Some(1_780_000_000),
+            ..Default::default()
+        };
+        dir.members.insert(
+            host_a.public_key(),
+            MemberProfile {
+                handle: "alice".to_owned(),
+                device_name: "mac".to_owned(),
+                member_id: Some([0x11u8; 16]),
+            },
+        );
+        dir.members.insert(
+            host_b.public_key(),
+            MemberProfile {
+                handle: "bob".to_owned(),
+                device_name: "nas".to_owned(),
+                member_id: Some([0x22u8; 16]),
+            },
+        );
+        dir.retired_handles.insert("former".to_owned(), [0x33u8; 16]);
+
+        let genesis = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: gid,
+            seq: 1,
+            prev_hash: EntryHash::ZERO,
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::Genesis(Box::new(GenesisOp {
+                pk_owner: sk_owner.public_key(),
+                owner_key_alg: SigAlg::Ed25519,
+                pk_recovery: rb.pk_recovery,
+                recovery_key_alg: SigAlg::Ed25519,
+                ek_recovery: rb.ek_recovery.clone(),
+                enc_dk_recovery: rb.enc_dk_recovery.clone(),
+                initial_device_pubkey: host_a.public_key(),
+                initial_device_key_alg: SigAlg::Ed25519,
+                initial_device_ek: host_a_ek.clone(),
+                initial_device_pop: sign_device_pop(&host_a, &gid, &host_a_ek).unwrap(),
+                initial_device_is_host: true,
+                initial_device_wrap: wrap_gmk(&gmk, &host_a_ek, &gid, 1, 1, &host_a.public_key())
+                    .unwrap(),
+                recovery_wrap: wrap_gmk(&gmk, &rb.ek_recovery, &gid, 1, 1, &rb.pk_recovery)
+                    .unwrap(),
+                key_commit: compute_key_commit(&gid, 1, 1, &gmk),
+                directory: encrypt_directory(&gmk, &gid, 1, 1, 1, &sk_owner.public_key(), &dir)
+                    .unwrap(),
+                min_sig_alg: SigAlg::Ed25519,
+                min_wrap_alg: WrapAlg::X25519MlKem768,
+                freshness_attestation: sign_genesis_freshness_attestation(
+                    &rb.sk_recovery,
+                    gid,
+                    now - 10,
+                )
+                .unwrap(),
+                owner_ek_hash: None,
+            })),
+        }
+        .sign(&sk_owner)
+        .unwrap();
+        let mut state = AuthorityState::from_genesis(genesis).unwrap();
+
+        let add_b = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: gid,
+            seq: 2,
+            prev_hash: state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                device_pubkey: host_b.public_key(),
+                device_key_alg: SigAlg::Ed25519,
+                device_ek: host_b_ek.clone(),
+                device_pop: sign_device_pop(&host_b, &gid, &host_b_ek).unwrap(),
+                is_host: true,
+                device_wrap: wrap_gmk(&gmk, &host_b_ek, &gid, 1, 1, &host_b.public_key()).unwrap(),
+            })),
+        }
+        .sign(&sk_owner)
+        .unwrap();
+        state.apply_entry(add_b, None).unwrap();
+
+        // Issue expiring (3-day) CertGrants on idle host_a (zero HTTPS shares!) and active host_b (long grant).
+        let ga_id = GrantId::generate().unwrap();
+        let ga_exp = now + 3 * 86_400;
+        let ga_entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: gid,
+            seq: 3,
+            prev_hash: state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: LogOp::IssueCertGrant(IssueCertGrantOp {
+                grant_id: ga_id,
+                host_pubkey: host_a.public_key(),
+                expires_at_unix: ga_exp,
+                ns1_grant_sig: sign_acme_root_grant(
+                    &sk_owner,
+                    &gid,
+                    1,
+                    &ga_id,
+                    &host_a.public_key(),
+                    ga_exp,
+                ),
+            }),
+        }
+        .sign(&sk_owner)
+        .unwrap();
+        state.apply_entry(ga_entry, None).unwrap();
+
+        let mut rec = PenClientRecord::new_active(
+            gid,
+            state.genesis_hash(),
+            "phasebpen".to_owned(),
+            hogman_dag::DEFAULT_PEN_APEX.to_owned(),
+            host_a.public_key(),
+            sk_owner.public_key(),
+            rb.pk_recovery,
+            1,
+            1,
+            1,
+            state.head_seq(),
+            state.head_hash(),
+            Url::parse("https://registry.hogman.example").unwrap(),
+            Vec::new(),
+            Some(dir),
+        );
+        rec.owner_vault_sealed = true;
+        store.upsert_pen(rec.clone()).unwrap();
+        store.save_pen_authority_log(&state).unwrap();
+
+        // 1. Sealed idle host_a with 3-day grant and ZERO HTTPS shares -> cert_grant_status is None & 0 grant errors!
+        let report_idle = build_status_report(
+            &state_dir,
+            &HogmanConfig::default(),
+            &state_dir.join("daemon.sock"),
+            None,
+        )
+        .unwrap();
+        let pen = &report_idle.pens[0];
+        assert!(pen.member_ids_active);
+        assert!(pen.handles_exhausted);
+        assert_eq!(pen.handles_exhausted_at_unix, Some(1_780_000_000));
+        assert!(!pen.members_can_host);
+        assert_eq!(pen.retired_handles.len(), 1);
+        assert_eq!(pen.retired_handles[0].handle, "former");
+        assert_eq!(pen.retired_handles[0].member_id, "33".repeat(16));
+        assert_eq!(
+            pen.cert_grant_status, None,
+            "idle host with 0 HTTPS shares must not trigger status cert_grant warning/fail"
+        );
+        assert!(pen.errors.is_empty());
+        assert!(
+            pen.warnings
+                .iter()
+                .any(|w| w.contains("retired handles reached")
+                    && w.contains("latched 2026-05-28")
+                    && w.contains("--clear-retired-handles")),
+            "expected handles_exhausted warning: {:?}",
+            pen.warnings
+        );
+
+        // 2. Multi-host unpinned share conflict -> surfaced in status warnings!
+        let gb_id = GrantId::generate().unwrap();
+        let gb_exp = now + 80 * 86_400;
+        let gb_entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: gid,
+            seq: 4,
+            prev_hash: state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: LogOp::IssueCertGrant(IssueCertGrantOp {
+                grant_id: gb_id,
+                host_pubkey: host_b.public_key(),
+                expires_at_unix: gb_exp,
+                ns1_grant_sig: sign_acme_root_grant(
+                    &sk_owner,
+                    &gid,
+                    1,
+                    &gb_id,
+                    &host_b.public_key(),
+                    gb_exp,
+                ),
+            }),
+        }
+        .sign(&sk_owner)
+        .unwrap();
+        state.apply_entry(gb_entry, None).unwrap();
+        let web_entry = HostShareEntry {
+            slug: "plex".to_owned(),
+            display_name: None,
+            kind: HostShareKind::Web,
+            game_proto: None,
+            default_port: None,
+            stream_http_identity: false,
+            stream_allow_relay: false,
+        };
+        rec.record_verified_authority_head(&state);
+        rec.cached_host_shares
+            .insert(host_a.public_key(), vec![web_entry.clone()]);
+        rec.cached_host_shares
+            .insert(host_b.public_key(), vec![web_entry]);
+        store.upsert_pen(rec).unwrap();
+        store.save_pen_authority_log(&state).unwrap();
+
+        let report_conflict = build_status_report(
+            &state_dir,
+            &HogmanConfig::default(),
+            &state_dir.join("daemon.sock"),
+            None,
+        )
+        .unwrap();
+        assert!(
+            report_conflict.pens[0]
+                .warnings
+                .iter()
+                .any(|w| w.contains("plex") && w.contains("hogman share assign")),
+            "expected share conflict warning: {:?}",
+            report_conflict.pens[0].warnings
+        );
+
+        let _ = std::fs::remove_dir_all(&state_dir);
     }
 }

@@ -76,6 +76,7 @@ pub struct ServerEnableOutcome {
     pub cert_grant_seq: u64,
     pub cert_grant_expires_at_unix: i64,
     pub auto_renew_enabled: bool,
+    pub pen_members_can_host: bool,
     pub registry_synced: bool,
 }
 
@@ -438,6 +439,7 @@ pub async fn server_enable(
     };
     let auto_renew_enabled = auto_renew_record.is_some();
 
+    let pen_members_can_host = hydrated.snapshot.members_can_host;
     let hydrated_dir = hydrated.snapshot;
     let hydrated_dir_seq = hydrated.dir_seq;
     store.mutate_pen_with_locked_post_commit(
@@ -475,6 +477,7 @@ pub async fn server_enable(
         cert_grant_seq,
         cert_grant_expires_at_unix: expires_at_unix,
         auto_renew_enabled,
+        pen_members_can_host,
         registry_synced: true,
     })
 }

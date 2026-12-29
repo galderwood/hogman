@@ -776,6 +776,9 @@ pub(crate) async fn run_terminal_with_door_and_cache(
     vault_ttl_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     let mut prev_links: Vec<Osc8Link> = Vec::new();
+    let mut tracing_open = true;
+    #[cfg(unix)]
+    let mut transfer_open = true;
 
     let loop_result: anyhow::Result<()> = loop {
         if let Err(err) = check_tui_panicked(TUI_PANICKED.load(Ordering::SeqCst)) {
@@ -1265,15 +1268,20 @@ pub(crate) async fn run_terminal_with_door_and_cache(
                     ));
                 }
             }
-            maybe_line = tracing_rx.recv() => {
-                if let Some(line) = maybe_line {
-                    push_tracing_line(&mut state, &line);
+            maybe_line = tracing_rx.recv(), if tracing_open => {
+                match maybe_line {
+                    Some(line) => push_tracing_line(&mut state, &line),
+                    None => tracing_open = false,
                 }
             }
             maybe_xfr = async {
                 #[cfg(unix)]
                 {
-                    transfer_rx.recv().await
+                    if transfer_open {
+                        transfer_rx.recv().await
+                    } else {
+                        std::future::pending().await
+                    }
                 }
                 #[cfg(not(unix))]
                 {
@@ -1281,15 +1289,20 @@ pub(crate) async fn run_terminal_with_door_and_cache(
                 }
             } => {
                 #[cfg(unix)]
-                if let Some(update) = maybe_xfr
-                    && let Some(done_id) = apply_tui_transfer_update(
-                        &mut state,
-                        update,
-                        &cmd_ctx.state_dir,
-                        Instant::now(),
-                    )
-                {
-                    active_receive_tasks.remove(&done_id.to_ascii_lowercase());
+                match maybe_xfr {
+                    Some(update) => {
+                        if let Some(done_id) = apply_tui_transfer_update(
+                            &mut state,
+                            update,
+                            &cmd_ctx.state_dir,
+                            Instant::now(),
+                        ) {
+                            active_receive_tasks.remove(&done_id.to_ascii_lowercase());
+                        }
+                    }
+                    None => {
+                        transfer_open = false;
+                    }
                 }
                 #[cfg(not(unix))]
                 let _ = maybe_xfr;

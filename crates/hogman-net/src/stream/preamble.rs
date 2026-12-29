@@ -76,7 +76,7 @@ const ACK_KEY_STATUS: u64 = 1;
 pub fn validate_stream_service_slug(slug: &str) -> Result<String> {
     let bytes = slug.as_bytes();
     if bytes.len() < MIN_STREAM_SERVICE_SLUG_LEN || bytes.len() > MAX_STREAM_SERVICE_SLUG_LEN {
-        return Err(NetError::Framing(format!(
+        return Err(NetError::InvalidSlug(format!(
             "stream service slug must be {MIN_STREAM_SERVICE_SLUG_LEN}..={MAX_STREAM_SERVICE_SLUG_LEN} chars, got {}",
             bytes.len()
         )));
@@ -84,12 +84,12 @@ pub fn validate_stream_service_slug(slug: &str) -> Result<String> {
     let first = bytes[0];
     let last = bytes[bytes.len() - 1];
     if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
-        return Err(NetError::Framing(
+        return Err(NetError::InvalidSlug(
             "stream service slug must start with lowercase ASCII [a-z0-9]".to_owned(),
         ));
     }
     if !(last.is_ascii_lowercase() || last.is_ascii_digit()) {
-        return Err(NetError::Framing(
+        return Err(NetError::InvalidSlug(
             "stream service slug must end with lowercase ASCII [a-z0-9]".to_owned(),
         ));
     }
@@ -97,7 +97,7 @@ pub fn validate_stream_service_slug(slug: &str) -> Result<String> {
         .iter()
         .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
     {
-        return Err(NetError::Framing(
+        return Err(NetError::InvalidSlug(
             "stream service slug may contain only lowercase ASCII [a-z0-9-]".to_owned(),
         ));
     }
@@ -586,11 +586,23 @@ mod tests {
             "box\0",
             "café",
         ] {
+            let err = validate_stream_service_slug(invalid)
+                .expect_err(&format!("expected slug {invalid:?} to be rejected"));
             assert!(
-                validate_stream_service_slug(invalid).is_err(),
-                "expected slug {invalid:?} to be rejected"
+                matches!(err, NetError::InvalidSlug(_)),
+                "expected InvalidSlug for {invalid:?}, got {err:?}"
+            );
+            assert!(
+                !err.to_string().contains("UDP framing error:"),
+                "slug error must not leak UDP framing prefix: {err}"
             );
         }
+
+        let short_err = validate_stream_service_slug("d1").unwrap_err();
+        assert_eq!(
+            short_err.to_string(),
+            "stream service slug must be 3..=32 chars, got 2"
+        );
     }
 
     #[tokio::test]

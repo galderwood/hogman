@@ -669,15 +669,21 @@ impl PenInboundRouter {
     ) {
         let mut hosting_alpns_rx: Option<watch::Receiver<Vec<Vec<u8>>>> =
             self.subscribe_current_host_alpns();
+        let mut routes_open = true;
         let spawn_rt = self.runtime_handle();
 
         loop {
             let incoming_opt = tokio::select! {
                 biased;
                 _ = self.cancel.cancelled() => break,
-                res = routes_version_rx.changed() => {
-                    if res.is_ok() {
-                        self.handle_authority_update(&mut prev_active_members, &mut prev_owner_epoch);
+                res = routes_version_rx.changed(), if routes_open => {
+                    match res {
+                        Ok(()) => {
+                            self.handle_authority_update(&mut prev_active_members, &mut prev_owner_epoch);
+                        }
+                        Err(_) => {
+                            routes_open = false;
+                        }
                     }
                     continue;
                 }

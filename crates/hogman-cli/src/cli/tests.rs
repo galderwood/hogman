@@ -4746,3 +4746,170 @@ fn share_relative_folder_resolution_symlinks_traversal_and_missing_hints() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn wake_cli_help_disclosure_subcommands_and_forbids_argv_secrets() {
+    use clap::CommandFactory;
+
+    let mut root = Cli::command();
+    let wake_cmd = root
+        .find_subcommand_mut("wake")
+        .expect("`hogman wake` subcommand must exist");
+    let wake_long_help = wake_cmd.render_long_help().to_string();
+
+    // Verbatim Design v2.1 §5 metadata disclosure in `hogman wake --help`.
+    assert!(
+        wake_long_help.contains(
+            "Waking a bot sends direct HTTPS POST requests from THIS machine to the bot's webhook host. The external webhook provider will see this machine's public egress IP address and wake timestamps (never message content)."
+        ),
+        "wake --help missing verbatim egress-IP disclosure:\n{wake_long_help}"
+    );
+
+    // All 8 leaf subcommands listed in `hogman wake --help`.
+    for sub in [
+        "publish", "revoke", "set", "list", "trust", "test", "remove", "status",
+    ] {
+        assert!(
+            wake_long_help.contains(&format!("  {sub}")),
+            "wake --help missing subcommand {sub:?}:\n{wake_long_help}"
+        );
+    }
+
+    // Hidden override flags on `wake trust` stay hidden from `--help`.
+    let trust_help = wake_cmd
+        .find_subcommand_mut("trust")
+        .expect("wake trust")
+        .render_help()
+        .to_string();
+    assert!(
+        !trust_help.contains("--min-interval") && !trust_help.contains("--max-per-day"),
+        "hidden rate-limit flags must not appear in wake trust --help:\n{trust_help}"
+    );
+
+    // Strict zero-argv-secret invariant across EVERY wake subcommand.
+    let forbidden_flags = [
+        "--url",
+        "--token",
+        "--auth",
+        "--authorization",
+        "--body",
+        "--header",
+        "--secret",
+        "--accept",
+    ];
+    for flag in forbidden_flags {
+        assert!(
+            Cli::try_parse_from([
+                "hogman",
+                "wake",
+                "publish",
+                "--to",
+                "@waker/box",
+                flag,
+                "secret-value",
+            ])
+            .is_err(),
+            "wake publish MUST NOT accept argv secret flag {flag}"
+        );
+        assert!(
+            Cli::try_parse_from(["hogman", "wake", "set", "@bot/w1", flag, "secret-value"])
+                .is_err(),
+            "wake set MUST NOT accept argv secret flag {flag}"
+        );
+        assert!(
+            Cli::try_parse_from(["hogman", "wake", "trust", "@bot/w1", flag, "secret-value"])
+                .is_err(),
+            "wake trust MUST NOT accept argv secret flag {flag}"
+        );
+    }
+
+    // Valid parsing & bounds checks.
+    assert!(
+        Cli::try_parse_from(["hogman", "wake", "publish", "--config-file", "-"]).is_err(),
+        "wake publish must require at least one --to"
+    );
+    assert!(
+        Cli::try_parse_from([
+            "hogman",
+            "wake",
+            "publish",
+            "--pen",
+            "demo",
+            "--to",
+            "@w1/box",
+            "--to",
+            "@w2/box",
+            "--config-file",
+            "-",
+        ])
+        .is_ok()
+    );
+    assert!(Cli::try_parse_from(["hogman", "wake", "revoke"]).is_ok());
+    assert!(
+        Cli::try_parse_from(["hogman", "wake", "revoke", "--to", "@w1/box"]).is_ok()
+    );
+    assert!(
+        Cli::try_parse_from([
+            "hogman",
+            "wake",
+            "set",
+            "@bot/w1",
+            "--config-file",
+            "hook.json",
+            "--yes",
+        ])
+        .is_ok()
+    );
+    assert!(
+        Cli::try_parse_from([
+            "hogman",
+            "wake",
+            "trust",
+            "@bot/w1",
+            "--host",
+            "hooks.example.com",
+            "--yes",
+            "--min-interval",
+            "120",
+            "--max-per-day",
+            "50",
+        ])
+        .is_ok()
+    );
+    assert!(
+        Cli::try_parse_from([
+            "hogman",
+            "wake",
+            "trust",
+            "@bot/w1",
+            "--min-interval",
+            "29",
+        ])
+        .is_err(),
+        "--min-interval < 30 must be rejected"
+    );
+    assert!(
+        Cli::try_parse_from([
+            "hogman",
+            "wake",
+            "trust",
+            "@bot/w1",
+            "--max-per-day",
+            "501",
+        ])
+        .is_err(),
+        "--max-per-day > 500 must be rejected"
+    );
+    assert!(
+        Cli::try_parse_from(["hogman", "wake", "remove"]).is_err(),
+        "wake remove must require <peer> or --all"
+    );
+    assert!(
+        Cli::try_parse_from(["hogman", "wake", "remove", "@bot/w1", "--all"]).is_err(),
+        "wake remove <peer> and --all must conflict"
+    );
+    assert!(Cli::try_parse_from(["hogman", "wake", "remove", "--all"]).is_ok());
+    assert!(Cli::try_parse_from(["hogman", "wake", "list", "--pen", "demo"]).is_ok());
+    assert!(Cli::try_parse_from(["hogman", "wake", "status", "--pen", "demo"]).is_ok());
+    assert!(Cli::try_parse_from(["hogman", "wake", "test", "@bot/w1"]).is_ok());
+}

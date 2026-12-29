@@ -34,7 +34,6 @@ use hogman_hostd::sidecar::CaBundleConfig;
 use hogman_hostd::ssrf::{DialGuard, UpstreamPolicy, unmap_ip};
 use hogman_hostd::stream_host::StreamServiceSpec;
 use hogman_hostd::{EmbeddedHostdOptions, HostdServer};
-use hogman_net::endpoint::ManagedPenEndpoint;
 use hogman_net::transport::PenTransport;
 
 use crate::blind_proxy::{BlindProxyError, SelfDialOpener};
@@ -48,6 +47,7 @@ use super::dials::{
     DialBindTarget, LocalDialSpec, LocalDialsFile, MAX_PERSISTENT_DIALS_PER_PEN,
     MAX_PERSISTENT_DIALS_TOTAL, default_dials_file_path,
 };
+use super::inbound_router::PenInboundRouter;
 use super::runtime::DaemonInner;
 
 /// Default polling interval for the debounced `pens/*/shares.json` watcher (`200 ms`).
@@ -86,7 +86,7 @@ impl Drop for EmbeddedHostHandle {
 struct UncommittedEmbeddedHostGuard {
     handle: Option<EmbeddedHostHandle>,
     self_dial_slot: SelfDialSlot,
-    endpoint: Arc<ManagedPenEndpoint>,
+    inbound_router: Arc<PenInboundRouter>,
 }
 
 impl Drop for UncommittedEmbeddedHostGuard {
@@ -102,7 +102,7 @@ impl Drop for UncommittedEmbeddedHostGuard {
             if let Some(run_task) = handle.run_task.take() {
                 run_task.abort();
             }
-            let _ = self.endpoint.set_alpns(Vec::new());
+            self.inbound_router.clear_embedded_host();
         }
     }
 }
@@ -193,14 +193,16 @@ pub(super) async fn clear_pen_acme_certs_on_disk(state_dir: &Path, group_id: &Gr
     }
 }
 
-/// Stops an embedded [`HostdServer`] cleanly while keeping the shared [`ManagedPenEndpoint`]
-/// and outbound [`crate::blind_proxy::BlindConnectProxy`] alive (`G2`).
+/// Stops an embedded [`HostdServer`] cleanly while keeping the shared [`ManagedPenEndpoint`],
+/// outbound [`crate::blind_proxy::BlindConnectProxy`], and [`PenInboundRouter`] (including any
+/// active `ALPN_SEND` transfer) alive (`G2`).
 pub(super) async fn stop_embedded_host(
     mut host: EmbeddedHostHandle,
     self_dial_slot: &SelfDialSlot,
-    endpoint: &Arc<ManagedPenEndpoint>,
+    inbound_router: &PenInboundRouter,
 ) {
     self_dial_slot.store(Arc::new(None));
+    inbound_router.clear_embedded_host();
     host.server.acl().mark_stopped();
     host.cancel.cancel();
     if let Some(mut run_task) = host.run_task.take()
@@ -217,7 +219,7 @@ pub(super) async fn stop_embedded_host(
         hogman_hostd::acl::HOSTD_CLOSE_CODE_REVOKED,
         b"embedded hostd stopped",
     );
-    let _ = endpoint.set_alpns(Vec::new());
+    inbound_router.clear_embedded_host();
 }
 
 /// Safely removes local `<state_dir>/pens/<gid>/streams.json` on confirmed host demotion
@@ -689,20 +691,18 @@ impl DaemonInner {
             (
                 running.embedded_host.take(),
                 Arc::clone(&running.self_dial_slot),
-                Arc::clone(&running.endpoint),
+                Arc::clone(&running.inbound_router),
             )
         };
-        if let (Some(host), slot, endpoint) = taken {
-            stop_embedded_host(host, &slot, &endpoint).await;
+        if let (Some(host), slot, inbound_router) = taken {
+            stop_embedded_host(host, &slot, &inbound_router).await;
             info!(
                 group_id = %group_id.to_hex(),
-                "stopped embedded HostdServer while keeping outbound pen proxy active"
+                "stopped embedded HostdServer while keeping outbound pen proxy and PenInboundRouter active"
             );
         } else {
-            let (_, _, endpoint) = taken;
-            if !endpoint.alpns().is_empty() {
-                let _ = endpoint.set_alpns(Vec::new());
-            }
+            let (_, _, inbound_router) = taken;
+            inbound_router.clear_embedded_host();
         }
     }
 
@@ -724,13 +724,14 @@ impl DaemonInner {
             .await
             .map_err(|err| anyhow::anyhow!("streams.json reload task panicked: {err}"))??;
 
-        let (stream_registry, hostd_opt) = {
+        let (stream_registry, inbound_router, hostd_opt) = {
             let pens = self.active_pens.lock().await;
             let Some(running) = pens.get(group_id) else {
                 anyhow::bail!("pen {} is not active in hogman daemon", group_id.to_hex());
             };
             (
                 Arc::clone(&running.stream_registry),
+                Arc::clone(&running.inbound_router),
                 running
                     .embedded_host
                     .as_ref()
@@ -741,6 +742,7 @@ impl DaemonInner {
 
         if let Some(hostd) = hostd_opt {
             hostd.reload_streams(specs)?;
+            inbound_router.sync_hosting_alpns_now();
             if hostd.active_shares().is_empty() && hostd.stream_registry().is_empty() {
                 info!(
                     group_id = %group_id.to_hex(),
@@ -1034,15 +1036,21 @@ impl DaemonInner {
         self.reconcile_dials_for_pen(group_id).await?;
 
         // RT-5 Step 2: Reconcile shares then streams.
-        let hostd_opt = {
+        let (inbound_router_opt, hostd_opt) = {
             let pens = self.active_pens.lock().await;
-            pens.get(group_id)
-                .and_then(|r| r.embedded_host.as_ref())
-                .filter(|h| h.is_running())
-                .map(|h| Arc::clone(&h.server))
+            (
+                pens.get(group_id).map(|r| Arc::clone(&r.inbound_router)),
+                pens.get(group_id)
+                    .and_then(|r| r.embedded_host.as_ref())
+                    .filter(|h| h.is_running())
+                    .map(|h| Arc::clone(&h.server)),
+            )
         };
         if let Some(hostd) = hostd_opt {
             hostd.reload_shares().await?;
+            if let Some(router) = inbound_router_opt {
+                router.sync_hosting_alpns_now();
+            }
             self.reload_persistent_streams_for_pen(group_id).await?;
         } else {
             self.reload_persistent_streams_for_pen(group_id).await?;
@@ -1141,6 +1149,7 @@ impl DaemonInner {
             (
                 Arc::clone(&running.endpoint),
                 Arc::clone(&running.self_dial_slot),
+                Arc::clone(&running.inbound_router),
                 Arc::clone(&running.stream_registry),
                 running.cancel.clone(),
                 existing_server,
@@ -1152,6 +1161,7 @@ impl DaemonInner {
         let (
             endpoint,
             self_dial_slot,
+            inbound_router,
             stream_registry,
             pen_cancel,
             existing_server,
@@ -1160,7 +1170,7 @@ impl DaemonInner {
         ) = snapshot;
 
         if let Some(stale) = finished_host {
-            stop_embedded_host(stale, &self_dial_slot, &endpoint).await;
+            stop_embedded_host(stale, &self_dial_slot, &inbound_router).await;
         }
 
         if authority_log_error {
@@ -1284,9 +1294,7 @@ impl DaemonInner {
                 self.stop_embedded_host_for_pen_locked(&gid).await;
             } else {
                 self_dial_slot.store(Arc::new(None));
-                if !endpoint.alpns().is_empty() {
-                    let _ = endpoint.set_alpns(Vec::new());
-                }
+                inbound_router.clear_embedded_host();
             }
             // Clear cached ACME certs and local streams.json on disk for offline demotion
             // (`existing_server == None`) and as defense-in-depth after live demotion/revocation
@@ -1314,6 +1322,7 @@ impl DaemonInner {
                     "embedded HostdServer failed recomputing endpoint ALPNs"
                 );
             }
+            inbound_router.sync_hosting_alpns_now();
             let candidate_binding = rec.pen_slug_binding.clone().or_else(|| {
                 rec.directory
                     .as_ref()
@@ -1392,6 +1401,7 @@ impl DaemonInner {
         opts.inbound_runtime = self.inbound_runtime_handle();
         opts.host_secret_key = Some(Ed25519SecretKey::from_bytes(*sk_transport.as_bytes()));
         opts.stream_registry = Some(Arc::clone(&stream_registry));
+        opts.external_inbound_router = true;
 
         let inner_weak = Arc::downgrade(self);
         let daemon_rt = tokio::runtime::Handle::current();
@@ -1443,11 +1453,11 @@ impl DaemonInner {
             run_task: Some(run_task),
         };
         // Guard the uncommitted embedded host across `active_pens.lock().await` so task
-        // cancellation can never orphan `HostdServer` or leave inbound ALPNs enabled.
+        // cancellation can never orphan `HostdServer` or leave inbound hosting ALPNs enabled.
         let mut uncommitted_guard = UncommittedEmbeddedHostGuard {
             handle: Some(handle),
             self_dial_slot: Arc::clone(&self_dial_slot),
-            endpoint: Arc::clone(&endpoint),
+            inbound_router: Arc::clone(&inbound_router),
         };
 
         let commit_ok = {
@@ -1459,14 +1469,16 @@ impl DaemonInner {
                 && running.embedded_host.is_none()
             {
                 let committed = uncommitted_guard.handle.take().expect("just set Some");
-                self_dial_slot.store(Arc::new(Some((server, host_cancel))));
+                running
+                    .inbound_router
+                    .attach_embedded_host(server, host_cancel);
                 running.embedded_host = Some(committed);
                 true
             } else {
                 // Raced teardown/cancel during startup: stop the freshly started host cleanly.
                 drop(pens);
                 if let Some(aborted) = uncommitted_guard.handle.take() {
-                    stop_embedded_host(aborted, &self_dial_slot, &endpoint).await;
+                    stop_embedded_host(aborted, &self_dial_slot, &inbound_router).await;
                 }
                 false
             }
@@ -1660,6 +1672,15 @@ impl DaemonInner {
                                     if let Some(hostd) = hostd_opt {
                                         match hostd.reload_shares().await {
                                             Ok(count) => {
+                                                if let Some(router) = inner
+                                                    .active_pens
+                                                    .lock()
+                                                    .await
+                                                    .get(&gid)
+                                                    .map(|r| Arc::clone(&r.inbound_router))
+                                                {
+                                                    router.sync_hosting_alpns_now();
+                                                }
                                                 info!(
                                                     group_id = %gid.to_hex(),
                                                     shares = count,
@@ -1694,6 +1715,15 @@ impl DaemonInner {
                                                 %err,
                                                 "failed clearing share routes during shares.json removal"
                                             );
+                                        }
+                                        if let Some(router) = inner
+                                            .active_pens
+                                            .lock()
+                                            .await
+                                            .get(&gid)
+                                            .map(|r| Arc::clone(&r.inbound_router))
+                                        {
+                                            router.sync_hosting_alpns_now();
                                         }
                                         if hostd.stream_registry().is_empty() {
                                             info!(

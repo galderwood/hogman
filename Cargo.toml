@@ -61,6 +61,7 @@ data-encoding = "2.11.1"
 hex = "0.4.3"
 bytes = "1.12.2"
 url = { version = "2.5.9", features = ["serde"] }
+unicode-normalization = "0.1.26"
 
 # Async runtime, HTTP, WebSockets & TLS
 tokio = { version = "1.54.2", features = ["rt", "net", "io-util", "sync", "time", "macros"] }

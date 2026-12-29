@@ -33,19 +33,31 @@ pub struct VerifiedAuthorityRoutes {
     pub active_members: HashSet<Ed25519PublicKey>,
     pub active_hosts: HashSet<Ed25519PublicKey>,
     pub recent_gossip_cbor: Vec<Vec<u8>>,
+    pub owner_epoch: u64,
 }
 
 impl VerifiedAuthorityRoutes {
-    /// Extracts active members, active servers (`is_host_active`), and recent Layer-0 gossip
-    /// frames strictly from a verified [`AuthorityState`].
+    /// Extracts active members, active servers (`is_host_active`), recent Layer-0 gossip
+    /// frames, and the current `owner_epoch` strictly from a verified [`AuthorityState`].
     ///
-    /// Returns empty sets when the pen is frozen due to active-epoch equivocation or pending deletion.
+    /// Returns empty authorization sets when the pen is frozen due to active-epoch
+    /// equivocation or pending deletion. Active members strictly exclude revoked keys and
+    /// devices below `state.min_sig_alg()`.
     pub fn from_authority_state(state: &AuthorityState) -> Self {
+        let owner_epoch = state.owner_epoch();
         if state.is_frozen() || state.is_pending_delete() {
-            return Self::default();
+            return Self {
+                owner_epoch,
+                ..Self::default()
+            };
         }
-        let active_members: HashSet<Ed25519PublicKey> =
-            state.active_devices().keys().copied().collect();
+        let min_sig_alg = state.min_sig_alg();
+        let active_members: HashSet<Ed25519PublicKey> = state
+            .active_devices()
+            .iter()
+            .filter(|(pk, rec)| !state.revoked_pubkeys().contains(*pk) && rec.key_alg >= min_sig_alg)
+            .map(|(pk, _)| *pk)
+            .collect();
         let active_hosts = active_members
             .iter()
             .copied()
@@ -56,6 +68,7 @@ impl VerifiedAuthorityRoutes {
             active_members,
             active_hosts,
             recent_gossip_cbor,
+            owner_epoch,
         }
     }
 }
@@ -69,10 +82,12 @@ pub struct LivePenRouteTable {
     pub allowed_relay_urls: Vec<Url>,
     pub recent_gossip_cbor: Vec<Vec<u8>>,
     pub direct_addrs: HashMap<Ed25519PublicKey, Vec<SocketAddr>>,
-    /// Verified Layer-0 active member device public keys.
+    /// Verified Layer-0 active member device public keys (`!frozen && !pending_delete && !revoked && key_alg >= min_sig_alg`).
     pub active_members: HashSet<Ed25519PublicKey>,
     /// Verified Layer-0 active server (`is_host_active`) public keys.
     pub active_hosts: HashSet<Ed25519PublicKey>,
+    /// Verified Layer-0 `owner_epoch` (`0` when uninitialized/cleared).
+    pub owner_epoch: u64,
 }
 
 impl LivePenRouteTable {
@@ -95,6 +110,7 @@ impl LivePenRouteTable {
             direct_addrs,
             active_members: authority.active_members,
             active_hosts: authority.active_hosts,
+            owner_epoch: authority.owner_epoch,
         }
     }
 
@@ -132,6 +148,7 @@ impl LivePenRouteTable {
         self.recent_gossip_cbor = authority.recent_gossip_cbor;
         self.active_members = authority.active_members;
         self.active_hosts = authority.active_hosts;
+        self.owner_epoch = authority.owner_epoch;
     }
 
     /// Refreshes this route table directly from verified [`AuthorityState`] + [`PenClientRecord`].
@@ -154,6 +171,7 @@ impl LivePenRouteTable {
         self.direct_addrs.clear();
         self.active_members.clear();
         self.active_hosts.clear();
+        self.owner_epoch = 0;
     }
 
     /// Sets optional direct socket address hints for a specific host public key.

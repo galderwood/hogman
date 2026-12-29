@@ -35,7 +35,7 @@ use crate::ops::{
     default_hostd_pid_path, default_shares_file_path, default_streams_file_path,
     load_local_shares_file_optional, validate_game_port, validate_identity_headers_for_web_url,
 };
-use crate::state::{PenClientRecord, pen_has_local_owner_custody_files};
+use crate::state::{PenClientRecord, pen_has_local_owner_custody};
 
 use super::schema::{
     DialManifestEntry, HogmanManifest, ListenerManifestEntry, PenManifest, ShareKindManifest,
@@ -933,7 +933,7 @@ pub(crate) fn build_and_validate_pen_plan(
             if !rec.accept_incoming_sends
                 && desired
                 && (rec.owner_vault_sealed
-                    || pen_has_local_owner_custody_files(state_dir, &group_id))
+                    || pen_has_local_owner_custody(state_dir, &group_id))
             {
                 elevations.push(ElevationItem {
                     pen_slug: pen_slug.clone(),

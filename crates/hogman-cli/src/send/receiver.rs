@@ -9,8 +9,9 @@
 
 #![forbid(unsafe_code)]
 
+use std::ffi::OsString;
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -952,12 +953,30 @@ pub async fn receive_transfer_body(
         &params.offer.root_name,
     )
     .map_err(|err| {
-        let _ = params.dest_dir.remove_dir_all(&staging_dir_name);
-        (params.on_staging_remove)(&resume_key_hex);
+        if err.staging_intact {
+            staging_meta.verified_bytes = total_bytes_verified;
+            staging_meta.updated_at_unix = unix_now_secs();
+            let _ = write_staging_dir_meta(&staging_dir, &staging_meta);
+            (params.on_staging_update)(SendStagingIndexEntry {
+                group_id: group_id_hex.clone(),
+                sender_peer_id: sender_peer_hex.clone(),
+                resume_key: resume_key_hex.clone(),
+                dest_dir: params.dest_dir_path.to_path_buf(),
+                root_name: params.offer.root_name.clone(),
+                kind: transfer_kind_str(params.offer.kind).to_owned(),
+                total_bytes: params.offer.total_bytes,
+                verified_bytes: total_bytes_verified,
+                created_at_unix,
+                updated_at_unix: staging_meta.updated_at_unix,
+            });
+        } else {
+            let _ = params.dest_dir.remove_dir_all(&staging_dir_name);
+            (params.on_staging_remove)(&resume_key_hex);
+        }
         ReceiveAbortError {
             reason_token: "io_error",
-            message: format!("failed atomic non-clobbering commit: {err}"),
-            preserve_staging_for_resume: false,
+            message: format!("failed atomic non-clobbering commit: {}", err.message),
+            preserve_staging_for_resume: err.staging_intact,
         }
     })?;
 
@@ -1025,20 +1044,63 @@ fn open_or_create_staging_dir(dest_dir: &Dir, staging_dir_name: &str) -> anyhow:
     Ok(dir)
 }
 
+/// Structured failure returned by [`commit_staged_transfer`] indicating whether staging
+/// remained cleanly intact for verified resume after rolling back any partial folder moves.
+#[derive(Debug)]
+pub(crate) struct CommitTransferError {
+    pub(crate) message: String,
+    pub(crate) staging_intact: bool,
+}
+
+impl std::fmt::Display for CommitTransferError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CommitTransferError {}
+
 /// Performs atomic non-clobbering finalization inside confined `dest_dir`:
 /// - `File`: atomic `hard_link` loop (`EEXIST` -> `stem (1).ext`, ..., `stem (999).ext`) +
 ///   unlink staging file + remove staging dir.
 /// - `Folder`: atomic `create_dir` (`O_EXCL` loop -> `<name>`, `<name> (1)`, ..., `<name> (999)`)
-///   + open claimed dir FD (`O_NOFOLLOW`) + move staged children in via `rename`
-///   + stamp macOS `com.apple.quarantine` directly on the claimed top-level directory FD
-///   + remove staging dir.
+///   plus opening the claimed dir FD (`O_NOFOLLOW`), moving staged children in via `rename`
+///   (tracking every moved child and rolling them back into `staged_root` + removing `claimed_dir`
+///   on any partial rename or quarantine failure, `@swinherd` `#6294` Nit 1), stamping macOS
+///   `com.apple.quarantine` directly on the claimed top-level directory FD, and removing staging.
 fn commit_staged_transfer(
     dest_dir: &Dir,
     staging_dir: &Dir,
     staging_dir_name: &str,
     kind: TransferKind,
     root_name: &str,
-) -> anyhow::Result<(String, bool)> {
+) -> std::result::Result<(String, bool), CommitTransferError> {
+    commit_staged_transfer_with_ops(
+        dest_dir,
+        staging_dir,
+        staging_dir_name,
+        kind,
+        root_name,
+        |staged_root, claimed_dir, child| staged_root.rename(child, claimed_dir, child),
+        |fd| stamp_quarantine_fd(fd, unix_now_secs().max(0) as u64),
+    )
+}
+
+/// Testable core of [`commit_staged_transfer`] accepting custom folder-child rename and
+/// directory-quarantine callbacks so unit tests can inject mid-folder failures cleanly.
+pub(crate) fn commit_staged_transfer_with_ops<FRename, FQuarantine>(
+    dest_dir: &Dir,
+    staging_dir: &Dir,
+    staging_dir_name: &str,
+    kind: TransferKind,
+    root_name: &str,
+    mut rename_child: FRename,
+    mut stamp_dir_quarantine: FQuarantine,
+) -> std::result::Result<(String, bool), CommitTransferError>
+where
+    FRename: FnMut(&Dir, &Dir, &OsString) -> std::io::Result<()>,
+    FQuarantine: FnMut(BorrowedFd<'_>) -> std::io::Result<()>,
+{
     match kind {
         TransferKind::File => {
             let mut committed_name = None;
@@ -1052,11 +1114,21 @@ fn commit_staged_transfer(
                         break;
                     }
                     Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
-                    Err(err) => return Err(err.into()),
+                    Err(err) => {
+                        return Err(CommitTransferError {
+                            message: err.to_string(),
+                            staging_intact: true,
+                        });
+                    }
                 }
             }
             let Some(saved_name) = committed_name else {
-                bail!("exceeded {MAX_COLLISION_SUFFIX} collision suffixes for '{root_name}'");
+                return Err(CommitTransferError {
+                    message: format!(
+                        "exceeded {MAX_COLLISION_SUFFIX} collision suffixes for '{root_name}'"
+                    ),
+                    staging_intact: true,
+                });
             };
             let _ = staging_dir.remove_file(root_name);
             let _ = dest_dir.remove_dir_all(staging_dir_name);
@@ -1076,34 +1148,113 @@ fn commit_staged_transfer(
                         break;
                     }
                     Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
-                    Err(err) => return Err(err.into()),
+                    Err(err) => {
+                        return Err(CommitTransferError {
+                            message: err.to_string(),
+                            staging_intact: true,
+                        });
+                    }
                 }
             }
             let Some(saved_name) = claimed_name else {
-                bail!("exceeded {MAX_COLLISION_SUFFIX} collision suffixes for '{root_name}'");
+                return Err(CommitTransferError {
+                    message: format!(
+                        "exceeded {MAX_COLLISION_SUFFIX} collision suffixes for '{root_name}'"
+                    ),
+                    staging_intact: true,
+                });
             };
 
-            let claimed_dir = dest_dir.open_dir(&saved_name)?;
-
-            // Move every child of `staging_dir/<root_name>` into `claimed_dir`.
-            if let Ok(staged_root) = staging_dir.open_dir(root_name) {
-                let mut children = Vec::new();
-                for entry_res in staged_root.entries()? {
-                    children.push(entry_res?.file_name());
+            let claimed_dir = match dest_dir.open_dir(&saved_name) {
+                Ok(dir) => dir,
+                Err(err) => {
+                    let _ = dest_dir.remove_dir(&saved_name);
+                    return Err(CommitTransferError {
+                        message: format!("failed opening claimed directory '{saved_name}': {err}"),
+                        staging_intact: true,
+                    });
                 }
+            };
+
+            // Move every child of `staging_dir/<root_name>` into `claimed_dir`, tracking every
+            // moved child so any partial failure rolls back cleanly without leaving a
+            // half-populated `<dest>/<saved_name>` behind (`@swinherd` `#6294` Nit 1).
+            let staged_root = staging_dir.open_dir(root_name).ok();
+            let mut moved_children: Vec<OsString> = Vec::new();
+            let rollback_claimed_folder =
+                |claimed: Dir, staged: Option<&Dir>, moved: &[OsString]| -> bool {
+                    let mut all_restored = true;
+                    if let Some(sr) = staged {
+                        for child in moved.iter().rev() {
+                            if claimed.rename(child, sr, child).is_err() {
+                                all_restored = false;
+                            }
+                        }
+                    } else if !moved.is_empty() {
+                        all_restored = false;
+                    }
+                    drop(claimed);
+                    if dest_dir.remove_dir(&saved_name).is_err() {
+                        let _ = dest_dir.remove_dir_all(&saved_name);
+                    }
+                    all_restored
+                };
+
+            if let Some(ref sr) = staged_root {
+                let entries = match sr.entries() {
+                    Ok(it) => it,
+                    Err(err) => {
+                        let intact = rollback_claimed_folder(claimed_dir, Some(sr), &moved_children);
+                        return Err(CommitTransferError {
+                            message: format!("failed listing staged folder '{root_name}': {err}"),
+                            staging_intact: intact,
+                        });
+                    }
+                };
+                let mut children: Vec<OsString> = Vec::new();
+                for entry_res in entries {
+                    match entry_res {
+                        Ok(entry) => children.push(entry.file_name()),
+                        Err(err) => {
+                            let intact =
+                                rollback_claimed_folder(claimed_dir, Some(sr), &moved_children);
+                            return Err(CommitTransferError {
+                                message: format!(
+                                    "failed reading staged folder entry in '{root_name}': {err}"
+                                ),
+                                staging_intact: intact,
+                            });
+                        }
+                    }
+                }
+                children.sort();
                 for child_name in children {
-                    staged_root.rename(&child_name, &claimed_dir, &child_name)?;
+                    if let Err(err) = rename_child(sr, &claimed_dir, &child_name) {
+                        let intact =
+                            rollback_claimed_folder(claimed_dir, Some(sr), &moved_children);
+                        return Err(CommitTransferError {
+                            message: format!(
+                                "failed moving staged entry '{}' into '{saved_name}': {err}",
+                                child_name.to_string_lossy()
+                            ),
+                            staging_intact: intact,
+                        });
+                    }
+                    moved_children.push(child_name);
                 }
             }
 
             // Stamp macOS `com.apple.quarantine` directly on the claimed top-level directory FD
-            // (`@swinherd` `#6274`)! Fails closed if stamping fails.
-            if let Err(err) =
-                stamp_quarantine_fd(claimed_dir.as_fd(), unix_now_secs().max(0) as u64)
-            {
-                drop(claimed_dir);
-                let _ = dest_dir.remove_dir_all(&saved_name);
-                bail!("failed stamping macOS com.apple.quarantine on received directory '{saved_name}': {err}");
+            // (`@swinherd` `#6274`)! Fails closed and rolls back moved children on error.
+            if let Err(err) = stamp_dir_quarantine(claimed_dir.as_fd()) {
+                let intact =
+                    rollback_claimed_folder(claimed_dir, staged_root.as_ref(), &moved_children);
+                return Err(CommitTransferError {
+                    message: format!(
+                        "failed stamping macOS com.apple.quarantine on received directory '{saved_name}': {err}"
+                    ),
+                    staging_intact: intact,
+                });
             }
             drop(claimed_dir);
 

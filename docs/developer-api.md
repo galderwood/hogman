@@ -355,8 +355,8 @@ $json | hogman wake publish --pen dev-lab --to @alice/laptop --config-file -
 hogman events [--pen <slug>] [--json]
 ```
 
-- **Read-only & zero `api.sock` required:** opens local state read-only (`ClientStore::open_readonly`), uses an `ipc.sock` permit pool (`16`) partitioned from `hogman inbox --watch` (`16`), and flushes stdout immediately on every event (compact single-line NDJSON under `--json`, sanitized 1-line text by default).
-- **Event types:** `directory_updated`, `member_joined`, `member_revoked`, `share_updated`, `stream_share_updated`, `message_received`, `shout_received`, `pen_revoked`, and host-only `dial_state_changed` (`state`: `"idle" | "connected" | "reconnecting" | "denied" | "bind_error" | "stopped"`, damped at `>= 1s` per dial).
+- **Read-only & zero `api.sock` required:** opens local state read-only (`ClientStore::open_readonly`), uses an `ipc.sock` permit pool (`16`) partitioned from `hogman inbox --watch` (`16`) and `hogman vt100` (`4`), and flushes stdout immediately on every event (compact single-line NDJSON under `--json`, sanitized 1-line text by default).
+- **Event types:** `directory_updated`, `member_joined`, `member_revoked`, `share_updated`, `stream_share_updated`, `message_received`, `shout_received`, `pen_revoked`, host-only `dial_state_changed` (`state`: `"idle" | "connected" | "reconnecting" | "denied" | "bind_error" | "stopped"`, damped at `>= 1s` per dial), and host-only direct P2P transfer lifecycle events (`transfer_offer_received`, `transfer_progress`, `transfer_completed`, `transfer_failed`, `transfer_declined` — carrying strictly sanitized metadata and fixed reason tokens, never host filesystem paths).
 - **Exit status:** exits `0` on `SIGINT`/`SIGTERM`, downstream `BrokenPipe` (e.g. `| head -n 1`), or `pen_revoked` matching `--pen <slug>` (after flushing that event). Exits non-zero on unexpected EOF or daemon/lag disconnect with a hint to resync via `hogman status --json`.
 
 ---
@@ -405,7 +405,7 @@ Both sockets are **off by default**. Enable them by creating `<state_dir>/develo
 | --- | --- |
 | `GET /v1/status` | Daemon status (`version`, `healthy`, `dial_socket_available`, `allowed_active_pens`, and allowed active pen summaries) |
 | `GET /v1/pens` | Allowed active pens (`role`, `is_host`, epochs, `directory_etag`, `proxy_url`, `unread_count`) |
-| `GET /v1/events[?pen=<slug\|gid>]` | Live metadata event stream (SSE `text/event-stream` by default, or NDJSON with `Accept: application/x-ndjson`; includes `stream_share_updated` and `directory_updated` on `is_host` role transitions even for unpublished workers; strictly excludes host-only `dial_state_changed`) |
+| `GET /v1/events[?pen=<slug\|gid>]` | Live metadata event stream (SSE `text/event-stream` by default, or NDJSON with `Accept: application/x-ndjson`; includes `stream_share_updated` and `directory_updated` on `is_host` role transitions even for unpublished workers; strictly excludes host-only `dial_state_changed`, wake events, and `transfer_*` P2P file-send events) |
 | `GET /v1/pens/{pen}/members` | Active verified devices (`handle`, `device_name`, `peer_id`, `fingerprint`, `is_host`, `is_self`) |
 | `GET /v1/pens/{pen}/shares` | Verified `Web`/`Folder`/`Game` shares (`shares[]`: `share_slug`, `fqdn`, `kind`, `host_peer_id`, `cert_ready`, `local_owned`) and discovered `ALPN_STREAM` services (`stream_services[]`: `slug`, `host_peer_id`, `host_handle`, `host_device_name`, `http_identity`, `allow_relay`, `local_owned`) |
 | `GET /v1/pens/{pen}/messages[?app=&since=&limit=]` | Local DMs, `AgentResult`s, and metadata-only `SecretDrop` entries |
@@ -455,7 +455,7 @@ Both sockets are **off by default**. Enable them by creating `<state_dir>/develo
 
 ### Compile-time `sk_owner` exclusion and read/send separation
 
-- **Compile-time `sk_owner` exclusion:** `api.sock` never opens or touches `sk_owner`. Owner-only operations (approving knocks, kicking devices, rotating keys, enabling/disabling servers, pinning shouts) and `SecretDrop` decryption do not exist on `api.sock`.
+- **Compile-time `sk_owner` exclusion & host-only P2P send isolation:** `api.sock` never opens or touches `sk_owner`. Owner-only operations (approving knocks, kicking devices, rotating keys, enabling/disabling servers, pinning shouts), `SecretDrop` decryption, and host-filesystem P2P file transfers (`hogman send` / `hogman receive`, `transfer_*` events) do not exist on `api.sock` — containers attached to `api.sock` cannot inspect, trigger, accept, or decline host file transfers.
 - **Lethal Trifecta note (reads + sends on one socket):** `api.sock` exposes both read endpoints (`GET`) and outbound send endpoints (`POST /v1/pens/{pen}/messages`, `POST /v1/pens/{pen}/shouts`) on a single socket. If an agent or worker processes untrusted external input alongside private pen data and should only have read access, do **not** mount `api.sock` directly into that worker — place a small external `GET`-only Unix socket proxy in front of `api.sock` (blocking `POST` and `DELETE`) so prompt injection cannot exfiltrate data through outbound messages.
 
 ---

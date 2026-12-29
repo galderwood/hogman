@@ -54,11 +54,12 @@ pub use sanitize::{
     sanitize_single_line,
 };
 pub use state::{
-    ActiveDoorView, CONFIRM_ENTER_DEBOUNCE, ComposeField, ComposeMode, DoorPanelRow, DoorTtlPreset,
-    FocusPanel, LogLevel, LogLine, MAX_INPUT_BYTES, MemberGroupView, MemberPanelRow, ModalInput,
-    ModalInputInsert, ModalState, NewShareField, PanelListState, PenPendingApprovals,
-    PendingDoorKnockView, PendingRequestItem, PersistedDoorBanner, RightTab, ServiceHealthSummary,
-    TuiSnapshot, TuiState, load_tui_snapshot,
+    ActiveDoorView, ActiveTransferView, CONFIRM_ENTER_DEBOUNCE, ComposeField, ComposeMode,
+    DoorPanelRow, DoorTtlPreset, FocusPanel, IncomingSendOfferView, LogLevel, LogLine,
+    MAX_INPUT_BYTES, MemberGroupView, MemberPanelRow, ModalInput, ModalInputInsert, ModalState,
+    NewShareField, PanelListState, PenPendingApprovals, PendingDoorKnockView, PendingRequestItem,
+    PersistedDoorBanner, RightTab, ServiceHealthSummary, TuiSnapshot, TuiState,
+    format_send_peer_label, format_transfer_bytes, load_tui_snapshot, resolve_send_dest_preview,
 };
 pub use theme::{
     ColorCapability, Theme, detect_color_capability, detect_color_capability_from,

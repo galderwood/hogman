@@ -87,7 +87,7 @@ pub use keychain::{
     SessionDeviceKeychains, StagedOwnerKemSlotInfo, StagedOwnerKeySlotInfo, UnlockedOwnerKeys,
     hot_key_backend_name, open_device_keychains, open_hot_keychain, open_hot_keychain_readonly,
     open_owner_vault, open_owner_vault_readonly, open_session_keychains,
-    pen_has_local_owner_custody_files,
+    owner_store_has_local_custody, pen_has_local_owner_custody,
 };
 pub use storage::{ClientStore, InMemoryKeychain, LocalFileKeychain};
 pub use types::{

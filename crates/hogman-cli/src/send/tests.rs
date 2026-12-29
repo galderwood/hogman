@@ -1547,3 +1547,181 @@ async fn e2e_run_outbound_send_resumes_across_fresh_random_transfer_id() {
 
     h.shutdown().await;
 }
+
+#[test]
+fn partial_folder_commit_failure_rolls_back_moved_children_and_preserves_staging() {
+    use cap_std::fs::Dir;
+    use hogman_net::send::TransferKind;
+    use std::io;
+
+    let root = unique_temp_root("folder-commit-rollback");
+    let dest_path = root.join("dest");
+    let staging_name = format!("{STAGING_DIR_PREFIX}rollbacktest");
+    let staged_root_path = dest_path.join(&staging_name).join("bundle");
+    std::fs::create_dir_all(staged_root_path.join("nested")).unwrap();
+    std::fs::write(staged_root_path.join("a.txt"), b"alpha-bytes").unwrap();
+    std::fs::write(staged_root_path.join("b.txt"), b"beta-bytes").unwrap();
+    std::fs::write(staged_root_path.join("nested/c.txt"), b"gamma-bytes").unwrap();
+
+    let dest_dir = Dir::open_ambient_dir(&dest_path, cap_std::ambient_authority()).unwrap();
+    let staging_dir = dest_dir.open_dir(&staging_name).unwrap();
+
+    // 1. Fail on the 2nd child rename after moving the 1st child into `claimed_dir`.
+    let mut moved_calls = 0usize;
+    let err = super::receiver::commit_staged_transfer_with_ops(
+        &dest_dir,
+        &staging_dir,
+        &staging_name,
+        TransferKind::Folder,
+        "bundle",
+        |staged_root, claimed_dir, child| {
+            moved_calls += 1;
+            if moved_calls == 2 {
+                return Err(io::Error::other("injected mid-folder rename failure"));
+            }
+            staged_root.rename(child, claimed_dir, child)
+        },
+        |_fd| Ok(()),
+    )
+    .expect_err("mid-folder rename failure must return error");
+    assert!(
+        err.staging_intact,
+        "rollback must restore all moved children into staging cleanly"
+    );
+    assert!(
+        !dest_path.join("bundle").exists(),
+        "half-populated claimed folder MUST NOT be left behind in <dest>"
+    );
+    assert_eq!(
+        std::fs::read(staged_root_path.join("a.txt")).unwrap(),
+        b"alpha-bytes"
+    );
+    assert_eq!(
+        std::fs::read(staged_root_path.join("b.txt")).unwrap(),
+        b"beta-bytes"
+    );
+    assert_eq!(
+        std::fs::read(staged_root_path.join("nested/c.txt")).unwrap(),
+        b"gamma-bytes"
+    );
+
+    // 2. Fail on top-level directory quarantine stamp AFTER all children were moved.
+    let q_err = super::receiver::commit_staged_transfer_with_ops(
+        &dest_dir,
+        &staging_dir,
+        &staging_name,
+        TransferKind::Folder,
+        "bundle",
+        |staged_root, claimed_dir, child| staged_root.rename(child, claimed_dir, child),
+        |_fd| Err(io::Error::other("injected quarantine failure")),
+    )
+    .expect_err("quarantine stamp failure must return error");
+    assert!(q_err.staging_intact);
+    assert!(
+        !dest_path.join("bundle").exists(),
+        "claimed folder MUST be removed when top-level directory quarantine fails"
+    );
+    assert_eq!(
+        std::fs::read(staged_root_path.join("a.txt")).unwrap(),
+        b"alpha-bytes"
+    );
+    assert_eq!(
+        std::fs::read(staged_root_path.join("b.txt")).unwrap(),
+        b"beta-bytes"
+    );
+    assert_eq!(
+        std::fs::read(staged_root_path.join("nested/c.txt")).unwrap(),
+        b"gamma-bytes"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn owner_custody_check_uses_inspect_owner_state_backend_agnostically() {
+    use crate::state::{
+        OwnerCustodyKind, OwnerKeyAccess, OwnerKeySlot, OwnerKeyVaultStore, OwnerVaultInspection,
+        StagedOwnerKeySlotInfo, owner_store_has_local_custody, pen_has_local_owner_custody,
+    };
+
+    #[derive(Debug)]
+    struct MockBackendOwnerStore {
+        outcome: Result<OwnerVaultInspection, String>,
+    }
+
+    impl OwnerKeyVaultStore for MockBackendOwnerStore {
+        fn inspect_owner_state(&self, _group_id: GroupId) -> crate::Result<OwnerVaultInspection> {
+            self.outcome.clone().map_err(crate::CliError::Config)
+        }
+        fn try_load_unattended(&self, _group_id: GroupId) -> crate::Result<OwnerKeyAccess> {
+            unreachable!("custody check must never decrypt/unlock owner keys")
+        }
+        fn store_owner_secret(
+            &self,
+            _slot: &OwnerKeySlot,
+            _policy: crate::state::KeySyncPolicy,
+            _secret: &[u8],
+        ) -> crate::Result<()> {
+            unreachable!("custody check must never mutate secret slots")
+        }
+        fn load_owner_secret(
+            &self,
+            _slot: &OwnerKeySlot,
+        ) -> crate::Result<Option<zeroize::Zeroizing<Vec<u8>>>> {
+            unreachable!("custody check must never read raw secret slots")
+        }
+        fn delete_owner_secret(&self, _slot: &OwnerKeySlot) -> crate::Result<()> {
+            unreachable!("custody check must never delete secret slots")
+        }
+    }
+
+    let gid = GroupId([0x77u8; 32]);
+
+    // 1. Absent custody in custom backend -> false.
+    let absent = MockBackendOwnerStore {
+        outcome: Ok(OwnerVaultInspection::default()),
+    };
+    assert!(!owner_store_has_local_custody(&absent, &gid));
+
+    // 2. Password-sealed custody in custom backend (e.g. OS keychain) -> true.
+    let sealed = MockBackendOwnerStore {
+        outcome: Ok(OwnerVaultInspection {
+            custody: OwnerCustodyKind::PasswordSealed,
+            ..OwnerVaultInspection::default()
+        }),
+    };
+    assert!(owner_store_has_local_custody(&sealed, &gid));
+
+    // 3. Plaintext custody in custom backend -> true.
+    let plain = MockBackendOwnerStore {
+        outcome: Ok(OwnerVaultInspection {
+            custody: OwnerCustodyKind::PlaintextFile,
+            ..OwnerVaultInspection::default()
+        }),
+    };
+    assert!(owner_store_has_local_custody(&plain, &gid));
+
+    // 4. Staged pending owner key/vault -> true.
+    let staged = MockBackendOwnerStore {
+        outcome: Ok(OwnerVaultInspection {
+            staged_sk: Some(StagedOwnerKeySlotInfo {
+                target_epoch: 2,
+                pending_pk_owner: None,
+                sealed: true,
+            }),
+            ..OwnerVaultInspection::default()
+        }),
+    };
+    assert!(owner_store_has_local_custody(&staged, &gid));
+
+    // 5. Inspection error -> fails closed (true).
+    let errored = MockBackendOwnerStore {
+        outcome: Err("backend unavailable".to_owned()),
+    };
+    assert!(owner_store_has_local_custody(&errored, &gid));
+
+    // 6. Filesystem OwnerKeyVault path via `pen_has_local_owner_custody` on clean empty dir -> false.
+    let root = unique_temp_root("owner-custody-inspect");
+    assert!(!pen_has_local_owner_custody(&root, &gid));
+    let _ = std::fs::remove_dir_all(&root);
+}

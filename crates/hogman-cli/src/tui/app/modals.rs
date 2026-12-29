@@ -116,6 +116,34 @@ pub(super) fn handle_modal_key_event(
             }
             return KeyAction::None;
         }
+        Some(ModalState::AcceptIncomingSend {
+            pen_slug,
+            group_id_hex,
+            transfer_id_hex,
+            root_name,
+            ..
+        }) => {
+            if matches!(code, KeyCode::Char('d' | 'D'))
+                && !modifiers.contains(KeyModifiers::CONTROL)
+                && !modifiers.contains(KeyModifiers::ALT)
+            {
+                let pen = pen_slug.clone();
+                let gid = group_id_hex.clone();
+                let tid = transfer_id_hex.clone();
+                let rname = root_name.clone();
+                state.close_modal();
+                return KeyAction::DeclineIncomingSend {
+                    pen_slug: pen,
+                    group_id_hex: gid,
+                    transfer_id_hex: tid,
+                    root_name: rname,
+                };
+            }
+            if code == KeyCode::Enter {
+                return submit_active_modal(state, now);
+            }
+            return KeyAction::None;
+        }
         Some(ModalState::OpenDoorConfig {
             pen_slug,
             local_is_owner,
@@ -357,7 +385,8 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
         | ModalState::KickDevice { pen_slug, .. }
         | ModalState::NewShare { pen_slug, .. }
         | ModalState::RemoveShare { pen_slug, .. }
-        | ModalState::ComposeMessage { pen_slug, .. } => Some(pen_slug.as_str()),
+        | ModalState::ComposeMessage { pen_slug, .. }
+        | ModalState::AcceptIncomingSend { pen_slug, .. } => Some(pen_slug.as_str()),
         ModalState::OpenDoorConfig { .. }
         | ModalState::OpenDoorAlreadyExists { .. }
         | ModalState::OpenDoorLive { .. }
@@ -797,6 +826,39 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
                 pen_slug,
                 group_id_hex,
                 password: super::RedactedPassword(pw),
+            }
+        }
+        ModalState::AcceptIncomingSend {
+            pen_slug,
+            group_id_hex,
+            transfer_id_hex,
+            sender_handle,
+            sender_device,
+            root_name,
+            dest_dir,
+            dest_error,
+            ..
+        } => {
+            let Some(dir) = dest_dir else {
+                let err = dest_error.unwrap_or_else(|| {
+                    "Default download directory unavailable — press Esc and run CLI --dir."
+                        .to_owned()
+                });
+                if let Some(ref mut m) = state.modal {
+                    m.set_error(Some(err));
+                }
+                return KeyAction::None;
+            };
+            let peer_label =
+                super::super::state::format_send_peer_label(&sender_handle, &sender_device);
+            state.close_modal();
+            KeyAction::AcceptIncomingSend {
+                pen_slug,
+                group_id_hex,
+                transfer_id_hex,
+                dest_dir: dir,
+                root_name,
+                peer_label,
             }
         }
         ModalState::OpenDoorConfig { .. }

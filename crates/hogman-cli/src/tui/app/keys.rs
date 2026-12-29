@@ -305,6 +305,10 @@ pub(crate) fn resolve_copy_payload(state: &TuiState) -> Result<(String, String),
                     format!("request Key ID {}", sanitize_single_line(&fp)),
                 ))
             }
+            Ok(Some(DoorPanelRow::ActiveTransfer(xfr))) => Ok((
+                xfr.short_id.clone(),
+                format!("transfer ID {}", sanitize_single_line(&xfr.short_id)),
+            )),
             Err(_) => Err("Selection changed after refresh — move with j/k first.".to_owned()),
         },
     }
@@ -538,6 +542,22 @@ pub(crate) fn handle_key_event_at(
             trigger_open_door(state, now)
         }
         KeyCode::Char('c') if !modifiers.contains(KeyModifiers::CONTROL) => {
+            if state.focus == FocusPanel::DoorsRequests
+                && let Ok(Some(DoorPanelRow::ActiveTransfer(xfr))) = state.selected_door_row()
+            {
+                if xfr.direction == "inbound" {
+                    return KeyAction::CancelActiveTransfer {
+                        transfer_id_hex: xfr.transfer_id_hex,
+                        root_name: xfr.root_name,
+                    };
+                }
+                state.set_toast(
+                    LogLevel::Info,
+                    "Outbound transfers are cancelled from the sending terminal (Ctrl-C).",
+                    now,
+                );
+                return KeyAction::None;
+            }
             if reject_if_busy(state, now) {
                 return KeyAction::None;
             }
@@ -681,6 +701,10 @@ pub(crate) fn handle_key_event_at(
                 match state.selected_door_row() {
                     Ok(Some(DoorPanelRow::Request(_))) => {
                         trigger_approve_request(state, now);
+                        KeyAction::None
+                    }
+                    Ok(Some(DoorPanelRow::ActiveTransfer(_))) => {
+                        state.set_right_tab(RightTab::Details);
                         KeyAction::None
                     }
                     Ok(Some(_)) => trigger_open_door(state, now),
@@ -1042,6 +1066,44 @@ fn trigger_approve_request(state: &mut TuiState, now: Instant) {
             input: ModalInput::default(),
             error: None,
         },
+        PendingRequestItem::IncomingSend {
+            transfer_id_hex,
+            short_id,
+            pen_slug,
+            group_id_hex,
+            sender_handle,
+            sender_device,
+            sender_fingerprint,
+            root_name,
+            kind,
+            file_count,
+            total_bytes,
+            dest_preview,
+            expires_at_unix,
+        } => {
+            let (dest_dir, dest_error) = state
+                .incoming_send_offer_by_id(&transfer_id_hex)
+                .map(|o| (o.dest_dir.clone(), o.dest_error.clone()))
+                .unwrap_or((None, None));
+            ModalState::AcceptIncomingSend {
+                pen_slug,
+                group_id_hex,
+                transfer_id_hex,
+                short_id,
+                sender_handle,
+                sender_device,
+                sender_fingerprint,
+                root_name,
+                kind,
+                file_count,
+                total_bytes,
+                dest_preview,
+                dest_dir,
+                dest_error,
+                expires_at_unix,
+                error: None,
+            }
+        }
     };
     state.open_modal_at(modal, now);
 }

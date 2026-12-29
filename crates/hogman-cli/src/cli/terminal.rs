@@ -20,7 +20,10 @@ use hogman_dag::{
     propose_default_device_name_from_hostname,
 };
 
-use crate::config::HogmanConfig;
+use crate::config::{
+    HogmanConfig, ResolvedPenArg, config_path, mutate_config_atomic, resolve_effective_pen_arg,
+};
+use crate::state::{ClientStore, PenClientRecord, PenLifecycleStatus};
 
 use super::knock::ApprovePromptIo;
 
@@ -141,13 +144,228 @@ pub fn prompt_handle_with_io<IO: ApprovePromptIo>(io: &mut IO) -> anyhow::Result
 }
 
 /// Normalizes an OS username (`USER` / `LOGNAME` / `USERNAME`) into a suggested default handle
-/// for interactive `hogman init`. Returns `None` if absent, empty, invalid, or `"owner"`.
+/// for interactive `hogman init` / `hogman knock`. Returns `None` if absent, empty, invalid, or `"owner"`.
 pub fn propose_default_handle_from_os_user(raw: Option<&str>) -> Option<String> {
     let norm = normalize_member_handle(raw?).ok()?;
     if norm == "owner" {
         return None;
     }
     Some(norm)
+}
+
+/// Reads the current OS username from standard environment variables (`USER`, `LOGNAME`, `USERNAME`).
+pub(crate) fn read_os_user_env() -> Option<String> {
+    for key in ["USER", "LOGNAME", "USERNAME"] {
+        if let Ok(val) = std::env::var(key)
+            && !val.trim().is_empty()
+        {
+            return Some(val);
+        }
+    }
+    None
+}
+
+/// Proposes a default member handle for interactive `hogman init` / `hogman knock` (`#6101`):
+/// 1. `config.normalized_default_handle()` (when present and `!= "owner"`),
+/// 2. This device's handle in an existing pen's `DirectorySnapshot` (when `!= "owner"`),
+///    preferring `config.default_pen` then sorted pen slug,
+/// 3. [`propose_default_handle_from_os_user`].
+pub(crate) fn propose_default_handle_with_store_and_config(
+    store: Option<&ClientStore>,
+    config: &HogmanConfig,
+    os_user_raw: Option<&str>,
+) -> Option<String> {
+    if let Ok(Some(handle)) = config.normalized_default_handle()
+        && handle != "owner"
+    {
+        return Some(handle);
+    }
+    if let Some(store) = store {
+        let mut pens = store.list_pens();
+        pens.sort_by(|a, b| a.pen_slug.cmp(&b.pen_slug));
+        let local_handle = |rec: &PenClientRecord| -> Option<String> {
+            let raw = rec
+                .directory
+                .as_ref()?
+                .members
+                .get(&rec.device_pubkey)?
+                .handle
+                .as_str();
+            let norm = normalize_member_handle(raw).ok()?;
+            (norm != "owner").then_some(norm)
+        };
+        if let Some(from_store) = config
+            .default_pen
+            .as_deref()
+            .and_then(|slug| pens.iter().copied().find(|rec| rec.pen_slug == slug))
+            .and_then(local_handle)
+            .or_else(|| pens.iter().copied().find_map(local_handle))
+        {
+            return Some(from_store);
+        }
+    }
+    propose_default_handle_from_os_user(os_user_raw)
+}
+
+/// Proposes a default device name for `hogman init` / `hogman knock` (`#6101`):
+/// 1. `config.normalized_device_name()`,
+/// 2. This device's validated `device_name` in an existing pen's `DirectorySnapshot`,
+///    preferring `config.default_pen` then sorted pen slug,
+/// 3. OS hostname fallback via [`propose_default_device_name`].
+pub(crate) fn propose_default_device_name_with_store_and_config(
+    store: Option<&ClientStore>,
+    config: &HogmanConfig,
+) -> DefaultDeviceNameProposal {
+    if let Ok(Some(dn)) = config.normalized_device_name() {
+        return DefaultDeviceNameProposal::Valid(dn);
+    }
+    if let Some(store) = store {
+        let mut pens = store.list_pens();
+        pens.sort_by(|a, b| a.pen_slug.cmp(&b.pen_slug));
+        let local_device_name = |rec: &PenClientRecord| -> Option<String> {
+            let raw = rec
+                .directory
+                .as_ref()?
+                .members
+                .get(&rec.device_pubkey)?
+                .device_name
+                .as_str();
+            normalize_and_validate_device_name(raw).ok()
+        };
+        if let Some(from_store) = config
+            .default_pen
+            .as_deref()
+            .and_then(|slug| pens.iter().copied().find(|rec| rec.pen_slug == slug))
+            .and_then(local_device_name)
+            .or_else(|| pens.iter().copied().find_map(local_device_name))
+        {
+            return DefaultDeviceNameProposal::Valid(from_store);
+        }
+    }
+    propose_default_device_name()
+}
+
+/// Best-effort persistence of chosen `default_handle` (when `!= "owner"`) and `device_name` into
+/// `<state_dir>/config.json` after `hogman init` or `hogman knock` commits (`#6101`).
+///
+/// Respects read-only (`0400`) `config.json` files and logs warnings on write failures so
+/// persisting identity defaults NEVER fails an already-committed enrollment.
+pub(crate) fn persist_identity_defaults_best_effort(
+    state_dir: &Path,
+    allow_insecure_http: bool,
+    handle: &str,
+    device_name: &str,
+    overwrite_existing: bool,
+) {
+    let norm_handle = normalize_member_handle(handle)
+        .ok()
+        .filter(|h| h != "owner");
+    let norm_device_name = normalize_and_validate_device_name(device_name).ok();
+    if norm_handle.is_none() && norm_device_name.is_none() {
+        return;
+    }
+
+    let cfg_path = config_path(state_dir);
+    if let Ok(meta) = std::fs::symlink_metadata(&cfg_path)
+        && meta.permissions().readonly()
+    {
+        tracing::warn!(
+            path = %cfg_path.display(),
+            "skipping identity default persistence because config.json is read-only"
+        );
+        return;
+    }
+
+    if let Err(err) = mutate_config_atomic(state_dir, allow_insecure_http, |cfg| {
+        if let Some(ref h) = norm_handle
+            && (overwrite_existing || cfg.default_handle.is_none())
+        {
+            cfg.default_handle = Some(h.clone());
+        }
+        if let Some(ref dn) = norm_device_name
+            && (overwrite_existing || cfg.device_name.is_none())
+        {
+            cfg.device_name = Some(dn.clone());
+        }
+        Ok(())
+    }) {
+        tracing::warn!(%err, "failed persisting identity defaults to config.json");
+    }
+}
+
+/// Interactive TTY wrapper around [`resolve_effective_pen_arg`] (`#6101`):
+/// when `explicit_pen` is `None`, `allow_multi_default` is `true`, `config.default_pen` is `None`,
+/// `!json`, `io.is_prompt_tty()` is `true`, `password_file != Some("-")`, and 2+ active pens
+/// exist, presents a numbered menu on stderr accepting `1..=N` or an exact active slug
+/// (returning `implicit: false`), canceling on Enter/EOF and bailing on invalid input.
+///
+/// In all other cases, delegates strictly to pure fail-closed [`resolve_effective_pen_arg`].
+pub(crate) fn resolve_effective_pen_or_pick_with_io<IO: ApprovePromptIo>(
+    store: &ClientStore,
+    config: &HogmanConfig,
+    explicit_pen: Option<&str>,
+    allow_multi_default: bool,
+    json: bool,
+    password_file: Option<&Path>,
+    io: &mut IO,
+) -> anyhow::Result<ResolvedPenArg> {
+    let can_pick = explicit_pen.is_none()
+        && allow_multi_default
+        && config.default_pen.is_none()
+        && !json
+        && io.is_prompt_tty()
+        && password_file != Some(Path::new("-"));
+    if !can_pick {
+        return resolve_effective_pen_arg(store, config, explicit_pen, allow_multi_default);
+    }
+
+    let mut active_slugs: Vec<String> = store
+        .list_pens()
+        .into_iter()
+        .filter(|r| matches!(r.status, PenLifecycleStatus::Active))
+        .map(|r| r.pen_slug.clone())
+        .collect();
+    active_slugs.sort();
+
+    if active_slugs.len() < 2 {
+        return resolve_effective_pen_arg(store, config, explicit_pen, allow_multi_default);
+    }
+
+    let mut menu = String::from("Multiple active pens:\n");
+    for (idx, slug) in active_slugs.iter().enumerate() {
+        menu.push_str(&format!("  {}) {}\n", idx + 1, sanitize_cli_display(slug)));
+    }
+    menu.push_str(&format!(
+        "Select pen [1-{}, or Enter to cancel]: ",
+        active_slugs.len()
+    ));
+    io.write_prompt(&menu)?;
+    let Some(line) = io.read_line()? else {
+        bail!("canceled");
+    };
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        bail!("canceled");
+    }
+    if let Ok(choice) = trimmed.parse::<usize>()
+        && (1..=active_slugs.len()).contains(&choice)
+    {
+        return Ok(ResolvedPenArg {
+            pen: active_slugs.swap_remove(choice - 1),
+            implicit: false,
+        });
+    }
+    if let Some(matched) = active_slugs.iter().find(|s| s.as_str() == trimmed) {
+        return Ok(ResolvedPenArg {
+            pen: matched.clone(),
+            implicit: false,
+        });
+    }
+    bail!(
+        "invalid pen selection '{}' (expected 1-{} or an active pen slug)",
+        sanitize_cli_display(trimmed),
+        active_slugs.len()
+    );
 }
 
 /// Interactive `Device name` prompt handling all [`DefaultDeviceNameProposal`] variants without
@@ -898,6 +1116,7 @@ mod tests {
     struct ScriptedIo {
         prompts: String,
         replies: std::collections::VecDeque<Option<String>>,
+        interactive: bool,
     }
 
     impl ScriptedIo {
@@ -905,11 +1124,24 @@ mod tests {
             Self {
                 prompts: String::new(),
                 replies: replies.into_iter().map(|r| r.map(str::to_owned)).collect(),
+                interactive: false,
+            }
+        }
+
+        fn new_interactive(replies: impl IntoIterator<Item = Option<&'static str>>) -> Self {
+            Self {
+                prompts: String::new(),
+                replies: replies.into_iter().map(|r| r.map(str::to_owned)).collect(),
+                interactive: true,
             }
         }
     }
 
     impl ApprovePromptIo for ScriptedIo {
+        fn is_interactive(&self) -> bool {
+            self.interactive
+        }
+
         fn write_prompt(&mut self, text: &str) -> io::Result<()> {
             self.prompts.push_str(text);
             Ok(())
@@ -1107,5 +1339,171 @@ mod tests {
             !read_called,
             "read_fn must never be invoked once cancel flag is set"
         );
+    }
+
+    #[test]
+    fn resolve_effective_pen_or_pick_interactive_and_fail_closed_gates() {
+        use hogman_dag::{Ed25519SecretKey, EntryHash, GroupId};
+        use url::Url;
+
+        let rnd: [u8; 8] = hogman_dag::crypto::random_bytes().expect("rng");
+        let dir = std::env::temp_dir().join(format!("hm-pick-test-{}", hex::encode(rnd)));
+        let mut store = ClientStore::open(dir.clone()).expect("open store");
+
+        let seed_pen = |store: &mut ClientStore, slug: &str| {
+            let sk = Ed25519SecretKey::generate().unwrap();
+            let gid = GroupId::from_bytes(*blake3::hash(slug.as_bytes()).as_bytes());
+            let ghash = EntryHash::from_bytes(*blake3::hash(format!("g:{slug}").as_bytes()).as_bytes());
+            let rec = PenClientRecord::new_active(
+                gid,
+                ghash,
+                slug.to_owned(),
+                crate::cli::DEFAULT_PEN_APEX.to_owned(),
+                sk.public_key(),
+                sk.public_key(),
+                sk.public_key(),
+                1,
+                1,
+                1,
+                1,
+                ghash,
+                Url::parse("https://registry.example").unwrap(),
+                Vec::new(),
+                None,
+            );
+            store.upsert_pen(rec).unwrap();
+        };
+
+        seed_pen(&mut store, "beta");
+        seed_pen(&mut store, "alpha");
+        let empty_cfg = HogmanConfig::default();
+
+        // 1. Pick by number (1-based sorted order: 1=alpha, 2=beta).
+        let mut io_num = ScriptedIo::new_interactive([Some("2\n")]);
+        let picked_num = resolve_effective_pen_or_pick_with_io(
+            &store, &empty_cfg, None, true, false, None, &mut io_num,
+        )
+        .expect("number selection succeeds");
+        assert_eq!(picked_num.pen, "beta");
+        assert!(!picked_num.implicit);
+        assert!(io_num.prompts.contains("1) alpha\n"), "{}", io_num.prompts);
+        assert!(io_num.prompts.contains("2) beta\n"), "{}", io_num.prompts);
+        assert!(
+            io_num
+                .prompts
+                .contains("Select pen [1-2, or Enter to cancel]: "),
+            "{}",
+            io_num.prompts
+        );
+
+        // 2. Pick by exact slug.
+        let mut io_slug = ScriptedIo::new_interactive([Some("alpha\n")]);
+        let picked_slug = resolve_effective_pen_or_pick_with_io(
+            &store, &empty_cfg, None, true, false, None, &mut io_slug,
+        )
+        .expect("exact slug selection succeeds");
+        assert_eq!(picked_slug.pen, "alpha");
+        assert!(!picked_slug.implicit);
+
+        // 3. Empty Enter cancels.
+        let mut io_enter = ScriptedIo::new_interactive([Some("\n")]);
+        let err_enter = resolve_effective_pen_or_pick_with_io(
+            &store, &empty_cfg, None, true, false, None, &mut io_enter,
+        )
+        .expect_err("empty enter cancels");
+        assert!(err_enter.to_string().contains("canceled"), "{err_enter}");
+
+        // 4. EOF cancels.
+        let mut io_eof = ScriptedIo::new_interactive([None]);
+        let err_eof = resolve_effective_pen_or_pick_with_io(
+            &store, &empty_cfg, None, true, false, None, &mut io_eof,
+        )
+        .expect_err("EOF cancels");
+        assert!(err_eof.to_string().contains("canceled"), "{err_eof}");
+
+        // 5. Invalid selection fails closed.
+        for bad in ["0\n", "3\n", "gamma\n"] {
+            let mut io_bad = ScriptedIo::new_interactive([Some(bad)]);
+            let err = resolve_effective_pen_or_pick_with_io(
+                &store, &empty_cfg, None, true, false, None, &mut io_bad,
+            )
+            .expect_err("invalid input must fail");
+            assert!(
+                err.to_string().contains("invalid pen selection"),
+                "bad={bad:?}, err={err}"
+            );
+        }
+
+        // 6. Non-TTY remains strictly fail-closed without prompting.
+        let mut io_non_tty = ScriptedIo::new([Some("1\n")]);
+        let err_non_tty = resolve_effective_pen_or_pick_with_io(
+            &store, &empty_cfg, None, true, false, None, &mut io_non_tty,
+        )
+        .expect_err("non-TTY must fail closed");
+        assert!(
+            err_non_tty.to_string().contains("multiple active pens"),
+            "{err_non_tty}"
+        );
+        assert!(io_non_tty.prompts.is_empty());
+
+        // 7. `--json` remains strictly fail-closed without prompting.
+        let mut io_json = ScriptedIo::new_interactive([Some("1\n")]);
+        let err_json = resolve_effective_pen_or_pick_with_io(
+            &store, &empty_cfg, None, true, true, None, &mut io_json,
+        )
+        .expect_err("--json must fail closed");
+        assert!(
+            err_json.to_string().contains("multiple active pens"),
+            "{err_json}"
+        );
+        assert!(io_json.prompts.is_empty());
+
+        // 8. Stale `config.default_pen` fails closed (never silently prompts over stale config).
+        let stale_cfg = HogmanConfig {
+            default_pen: Some("deleted-pen".to_owned()),
+            ..Default::default()
+        };
+        let mut io_stale = ScriptedIo::new_interactive([Some("1\n")]);
+        let err_stale = resolve_effective_pen_or_pick_with_io(
+            &store, &stale_cfg, None, true, false, None, &mut io_stale,
+        )
+        .expect_err("stale default_pen must fail closed");
+        assert!(
+            err_stale.to_string().contains("no longer present"),
+            "{err_stale}"
+        );
+        assert!(io_stale.prompts.is_empty());
+
+        // 9. `--password-file -` disables interactive picker so stdin is never stolen.
+        let mut io_pw_stdin = ScriptedIo::new_interactive([Some("1\n")]);
+        let err_pw = resolve_effective_pen_or_pick_with_io(
+            &store,
+            &empty_cfg,
+            None,
+            true,
+            false,
+            Some(Path::new("-")),
+            &mut io_pw_stdin,
+        )
+        .expect_err("--password-file - must fail closed");
+        assert!(
+            err_pw.to_string().contains("multiple active pens"),
+            "{err_pw}"
+        );
+        assert!(io_pw_stdin.prompts.is_empty());
+
+        // 10. `allow_multi_default = false` (e.g., kick) remains strictly fail-closed.
+        let mut io_strict = ScriptedIo::new_interactive([Some("1\n")]);
+        let err_strict = resolve_effective_pen_or_pick_with_io(
+            &store, &empty_cfg, None, false, false, None, &mut io_strict,
+        )
+        .expect_err("allow_multi_default=false must fail closed");
+        assert!(
+            err_strict.to_string().contains("pass --pen <slug> explicitly"),
+            "{err_strict}"
+        );
+        assert!(io_strict.prompts.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

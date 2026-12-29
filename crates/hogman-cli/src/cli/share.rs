@@ -55,7 +55,7 @@ fn resolve_host_pen_target(
     store: &ClientStore,
     pen_arg: Option<&str>,
 ) -> anyhow::Result<PenTarget> {
-    let resolved = resolve_effective_pen_arg(store, &ctx.config, pen_arg, true)?;
+    let resolved = ctx.resolve_effective_pen_or_pick(store, pen_arg, true)?;
     note_implicit_pen(ctx, &resolved);
     parse_pen_target(&resolved.pen)
 }
@@ -66,7 +66,7 @@ fn resolve_list_pen_target(
     store: &ClientStore,
     pen_arg: Option<&str>,
 ) -> anyhow::Result<String> {
-    let resolved = resolve_effective_pen_arg(store, &ctx.config, pen_arg, true)?;
+    let resolved = ctx.resolve_effective_pen_or_pick(store, pen_arg, true)?;
     Ok(resolved.pen)
 }
 
@@ -696,7 +696,7 @@ async fn run_share_subcommand(ctx: &CliContext, action: ShareCommand) -> anyhow:
         } => {
             let mut store = ClientStore::open(ctx.state_dir.clone())?;
             let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
-            let resolved = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
+            let resolved = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
             note_implicit_pen(ctx, &resolved);
             if let Ok(rec) = resolve_pen(&store, &resolved.pen) {
                 let gid = rec.group_id;

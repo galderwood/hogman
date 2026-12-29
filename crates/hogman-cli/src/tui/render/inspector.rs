@@ -32,6 +32,7 @@ use super::{
 
 struct PendingOsc8Candidate {
     line_index: usize,
+    x_offset: u16,
     url: String,
     style: Style,
 }
@@ -125,14 +126,14 @@ pub(super) fn render_right_pane(
     let wrap_w = usize::from(inner_width).max(1);
 
     // Optional pinned-shout header anchored at top of `Messages` above a horizontal rule.
-    let (pinned_wrapped, lines, osc8_candidate): (
+    let (pinned_wrapped, lines, osc8_candidates): (
         Vec<Line<'static>>,
         Vec<AnnotatedLine>,
-        Option<PendingOsc8Candidate>,
+        Vec<PendingOsc8Candidate>,
     ) = match state.right_tab {
         RightTab::Details => {
-            let (dlines, cand) = build_details_lines(state, theme, inner_width);
-            (Vec::new(), dlines, cand)
+            let (dlines, cands) = build_details_lines(state, theme, inner_width);
+            (Vec::new(), dlines, cands)
         }
         RightTab::Messages => {
             let (pinned_lines, stream_lines) = build_messages_lines(state, theme, inner_width);
@@ -140,16 +141,16 @@ pub(super) fn render_right_pane(
             if !wrapped_pin.is_empty()
                 && usize::from(inner_height) >= wrapped_pin.len().saturating_add(3)
             {
-                (wrapped_pin, stream_lines, None)
+                (wrapped_pin, stream_lines, Vec::new())
             } else {
                 // Tiny viewport fallback: keep pinned banner inline so stream never collapses.
                 let mut combined: Vec<AnnotatedLine> =
                     wrapped_pin.into_iter().map(|l| (l, 0)).collect();
                 combined.extend(stream_lines);
-                (Vec::new(), combined, None)
+                (Vec::new(), combined, Vec::new())
             }
         }
-        RightTab::Activity => (Vec::new(), build_activity_lines(state, theme), None),
+        RightTab::Activity => (Vec::new(), build_activity_lines(state, theme), Vec::new()),
     };
 
     // Deterministically word-wrap BEFORE rendering and render Paragraph WITHOUT `.wrap(...)` so
@@ -243,22 +244,29 @@ pub(super) fn render_right_pane(
         return;
     }
 
-    // Emit post-draw OSC 8 link ONLY when the validated URL fits un-truncated on its own row
-    // inside the visible scrolled viewport of `stream_area`.
-    if let Some(cand) = osc8_candidate
-        && cand.url.len() <= usize::from(stream_area.width)
-        && cand.line_index < line_starts.len()
-    {
-        let visual_row = line_starts[cand.line_index];
-        if visual_row >= top_row && visual_row < top_row.saturating_add(visible_rows) {
-            let dy = (visual_row - top_row) as u16;
-            out.links.push(Osc8Link {
-                x: stream_area.x,
-                y: stream_area.y.saturating_add(dy),
-                label: cand.url.clone(),
-                url: cand.url,
-                style: cand.style,
-            });
+    // Emit post-draw OSC 8 links ONLY when each validated URL fits un-truncated on a single
+    // rendered row inside the visible scrolled viewport of `stream_area`.
+    for cand in osc8_candidates {
+        let end_x = usize::from(cand.x_offset).saturating_add(cand.url.len());
+        if end_x <= usize::from(stream_area.width) && cand.line_index < line_starts.len() {
+            let visual_row = line_starts[cand.line_index];
+            let next_row = line_starts
+                .get(cand.line_index + 1)
+                .copied()
+                .unwrap_or(total_rows);
+            if next_row == visual_row.saturating_add(1)
+                && visual_row >= top_row
+                && visual_row < top_row.saturating_add(visible_rows)
+            {
+                let dy = (visual_row - top_row) as u16;
+                out.links.push(Osc8Link {
+                    x: stream_area.x.saturating_add(cand.x_offset),
+                    y: stream_area.y.saturating_add(dy),
+                    label: cand.url.clone(),
+                    url: cand.url,
+                    style: cand.style,
+                });
+            }
         }
     }
 
@@ -273,7 +281,7 @@ fn build_details_lines(
     state: &TuiState,
     theme: &Theme,
     inner_width: u16,
-) -> (Vec<AnnotatedLine>, Option<PendingOsc8Candidate>) {
+) -> (Vec<AnnotatedLine>, Vec<PendingOsc8Candidate>) {
     let mut lines: Vec<AnnotatedLine> = Vec::new();
 
     if let Some(ref err) = state.snapshot.state_error {
@@ -303,7 +311,7 @@ fn build_details_lines(
             )),
             0,
         ));
-        return (lines, None);
+        return (lines, Vec::new());
     }
 
     if !state.snapshot.snapshot_warnings.is_empty() {
@@ -334,13 +342,13 @@ fn build_details_lines(
             )),
             0,
         ));
-        return (lines, None);
+        return (lines, Vec::new());
     };
 
     match state.focus {
         FocusPanel::Pens => {
-            append_pen_overview_lines(&mut lines, state, pen, theme);
-            (lines, None)
+            let osc8 = append_pen_overview_lines(&mut lines, state, pen, theme, inner_width);
+            (lines, osc8)
         }
         FocusPanel::Members => {
             match state.selected_member_row() {
@@ -362,7 +370,7 @@ fn build_details_lines(
                     0,
                 )),
             }
-            (lines, None)
+            (lines, Vec::new())
         }
         FocusPanel::Shares => {
             let osc8 = match state.selected_share() {
@@ -391,7 +399,7 @@ fn build_details_lines(
                     None
                 }
             };
-            (lines, osc8)
+            (lines, osc8.into_iter().collect())
         }
         FocusPanel::DoorsRequests => {
             match state.selected_door_row() {
@@ -411,7 +419,7 @@ fn build_details_lines(
                     0,
                 )),
             }
-            (lines, None)
+            (lines, Vec::new())
         }
     }
 }
@@ -421,7 +429,8 @@ fn append_pen_overview_lines(
     state: &TuiState,
     pen: &AdminPenView,
     theme: &Theme,
-) {
+    inner_width: u16,
+) -> Vec<PendingOsc8Candidate> {
     let pen_name = sanitize_single_line(&pen.pen_name);
     let pen_slug = sanitize_single_line(&pen.pen_slug);
     let pen_apex = sanitize_single_line(&pen.pen_apex);
@@ -535,6 +544,93 @@ fn append_pen_overview_lines(
         theme.base(),
         theme,
     ));
+
+    let mut osc8_candidates = Vec::new();
+    if !pen.shares.is_empty() {
+        lines.push((Line::from(""), 0));
+        lines.push((
+            Line::from(Span::styled(
+                format!("Shares ({}):", pen.shares.len()),
+                theme.dim(),
+            )),
+            0,
+        ));
+        let slug_width = pen
+            .shares
+            .iter()
+            .map(|s| display_width(&sanitize_single_line(&s.share_slug)))
+            .max()
+            .unwrap_or(0)
+            .clamp(1, 20);
+        let link_style = theme.ok().add_modifier(Modifier::UNDERLINED);
+        for share in &pen.shares {
+            let slug = sanitize_single_line(&share.share_slug);
+            let pad = slug_width.saturating_sub(display_width(&slug));
+            let prefix = format!("  {slug}{}  ", " ".repeat(pad));
+            match share.kind {
+                HostShareKind::Web | HostShareKind::Folder => {
+                    if let Some(url) = build_validated_share_https_url(&share.fqdn) {
+                        let line_idx = lines.len();
+                        lines.push((
+                            Line::from(vec![
+                                Span::styled(prefix.clone(), theme.bright()),
+                                Span::styled(url.clone(), link_style),
+                            ]),
+                            4,
+                        ));
+                        if let Ok(x_offset) = u16::try_from(display_width(&prefix))
+                            && usize::from(x_offset).saturating_add(url.len())
+                                <= usize::from(inner_width)
+                        {
+                            osc8_candidates.push(PendingOsc8Candidate {
+                                line_index: line_idx,
+                                x_offset,
+                                url,
+                                style: link_style,
+                            });
+                        }
+                    } else {
+                        lines.push((
+                            Line::from(vec![
+                                Span::styled(prefix, theme.bright()),
+                                Span::styled(sanitize_single_line(&share.fqdn), theme.base()),
+                            ]),
+                            4,
+                        ));
+                    }
+                }
+                HostShareKind::Game => {
+                    // NEVER emit an https:// URL or OSC 8 link for HostShareKind::Game.
+                    let cmd = format!("hogman game connect --pen {pen_slug} {slug}");
+                    lines.push((
+                        Line::from(vec![
+                            Span::styled(prefix, theme.bright()),
+                            Span::styled(cmd, theme.base()),
+                        ]),
+                        4,
+                    ));
+                }
+                HostShareKind::Stream => {
+                    // NEVER emit an https:// URL or OSC 8 link for HostShareKind::Stream.
+                    let cmd = if share.host_pubkey_hex.is_empty() {
+                        format!("hogman dial --pen {pen_slug} {slug}")
+                    } else {
+                        format!(
+                            "hogman dial --pen {pen_slug} {slug} --peer {}",
+                            sanitize_single_line(&share.host_pubkey_hex)
+                        )
+                    };
+                    lines.push((
+                        Line::from(vec![
+                            Span::styled(prefix, theme.bright()),
+                            Span::styled(cmd, theme.base()),
+                        ]),
+                        4,
+                    ));
+                }
+            }
+        }
+    }
 
     if let Some(delete_at) = pen.delete_at_unix {
         let rem = format_remaining_ttl(delete_at, crate::ops::unix_now_secs());
@@ -683,6 +779,7 @@ fn append_pen_overview_lines(
         ]),
         0,
     ));
+    osc8_candidates
 }
 
 fn append_member_inspector_lines(
@@ -930,6 +1027,7 @@ fn append_share_inspector_lines(
                 if url.len() <= usize::from(inner_width) {
                     osc8_candidate = Some(PendingOsc8Candidate {
                         line_index: url_line_idx,
+                        x_offset: 0,
                         url,
                         style: link_style,
                     });

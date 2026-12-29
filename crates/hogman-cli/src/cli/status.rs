@@ -11,8 +11,9 @@ use std::path::Path;
 
 use serde::Serialize;
 
+use hogman_dag::names::ShareLabel;
 use hogman_dag::{
-    AuthorityState, Ed25519PublicKey, LogOp, format_device_name_for_render,
+    AuthorityState, Ed25519PublicKey, HostShareKind, LogOp, format_device_name_for_render,
     sanitize_device_name_for_render,
 };
 
@@ -65,6 +66,8 @@ pub struct PenStatusView {
     pub dir_seq: u64,
     pub directory_etag: String,
     pub members: Vec<MemberStatusView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shares: Vec<ShareStatusView>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream_service_count: Option<usize>,
     pub pending_notices: Vec<PendingNoticeStatusView>,
@@ -100,6 +103,24 @@ pub struct PendingNoticeStatusView {
     pub short_fingerprint: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub overflow_count: Option<u64>,
+}
+
+/// Safe read-only projection of one share in [`PenStatusView`] (`#6101`):
+/// strictly excludes `grant_id` and 64-hex `host_pubkey`, and emits `url: Some("https://<fqdn>/")`
+/// only for Web/Folder shares (`None` for Game shares; Stream shares excluded).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ShareStatusView {
+    pub share_slug: String,
+    pub fqdn: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    pub display_name: String,
+    pub kind: &'static str,
+    pub host_device_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host_handle: Option<String>,
+    pub hosted_by_this_device: bool,
+    pub grant_active: bool,
 }
 
 /// Member-grouped device summary in [`PenStatusView`].
@@ -224,6 +245,134 @@ fn count_server_stream_services_local(
                 .filter(|e| e.kind == hogman_dag::HostShareKind::Stream && e.validate().is_ok())
                 .count()
         })
+}
+
+/// Collects strictly read-only Web/Folder/Game [`ShareStatusView`] entries for one pen
+/// (`resolve_effective_pen_shares` excluding `HostShareKind::Stream`, plus active non-orphaned
+/// `DirectorySnapshot.shares` with `grant_active: false`), never exposing `grant_id` or 64-hex
+/// `host_pubkey` (`#4665` §5, `#6101`).
+pub(crate) fn collect_pen_shares_readonly(
+    auth_state: Option<&AuthorityState>,
+    rec: &PenClientRecord,
+    now_unix: i64,
+) -> Vec<ShareStatusView> {
+    if !matches!(rec.status, PenLifecycleStatus::Active) {
+        return Vec::new();
+    }
+    if auth_state.is_some_and(|st| st.is_frozen() || st.is_pending_delete()) {
+        return Vec::new();
+    }
+
+    let lookup_host_identity = |host_pk: &Ed25519PublicKey| -> (String, Option<String>) {
+        match rec.directory.as_ref().and_then(|d| d.members.get(host_pk)) {
+            Some(profile) => (
+                sanitize_device_render(&profile.device_name, host_pk),
+                Some(sanitize_render(&profile.handle)),
+            ),
+            None => (sanitize_device_render("device", host_pk), None),
+        }
+    };
+
+    let mut shares_by_slug: BTreeMap<String, ShareStatusView> = BTreeMap::new();
+
+    if let Some(st) = auth_state {
+        for route in crate::ops::resolve_effective_pen_shares(st, rec, now_unix) {
+            if route.kind == HostShareKind::Stream {
+                continue;
+            }
+            let safe_slug = sanitize_render(&route.share_slug);
+            let safe_fqdn = sanitize_render(&route.fqdn);
+            let safe_display = sanitize_render(&route.display_name);
+            let (kind_str, url) = match route.kind {
+                HostShareKind::Web => ("web", Some(format!("https://{safe_fqdn}/"))),
+                HostShareKind::Folder => ("folder", Some(format!("https://{safe_fqdn}/"))),
+                HostShareKind::Game => ("game", None),
+                HostShareKind::Stream => continue,
+            };
+            let (host_device_name, host_handle) = lookup_host_identity(&route.host_pubkey);
+            shares_by_slug.insert(
+                safe_slug.clone(),
+                ShareStatusView {
+                    share_slug: safe_slug,
+                    fqdn: safe_fqdn,
+                    url,
+                    display_name: safe_display,
+                    kind: kind_str,
+                    host_device_name,
+                    host_handle,
+                    hosted_by_this_device: route.host_pubkey == rec.device_pubkey,
+                    grant_active: true,
+                },
+            );
+        }
+    }
+
+    if let Some(ref dir) = rec.directory {
+        let orphaned: BTreeSet<&str> = rec
+            .orphaned_share_slugs
+            .iter()
+            .map(String::as_str)
+            .collect();
+        for (share_key, def) in &dir.shares {
+            let scope_key = crate::state::canonical_share_scope_key(&def.share_slug);
+            if orphaned.contains(scope_key.as_str()) {
+                continue;
+            }
+            if auth_state.is_some_and(|st| !st.is_host_active(&def.host_pubkey)) {
+                continue;
+            }
+            let Ok(label) = ShareLabel::new(&def.share_slug, &rec.pen_slug) else {
+                continue;
+            };
+            if share_key.as_str() != label.as_label().as_str() {
+                continue;
+            }
+            let Ok(fqdn) = label.to_fqdn(&rec.pen_apex) else {
+                continue;
+            };
+            let safe_slug = sanitize_render(&def.share_slug);
+            if shares_by_slug.contains_key(&safe_slug) {
+                continue;
+            }
+            let matching_host_entry = rec
+                .cached_host_shares
+                .get(&def.host_pubkey)
+                .and_then(|entries| {
+                    entries.iter().find(|e| {
+                        e.slug == def.share_slug
+                            && e.kind != HostShareKind::Stream
+                            && e.validate().is_ok()
+                    })
+                });
+            let kind = matching_host_entry
+                .map(|e| e.kind)
+                .unwrap_or(HostShareKind::Web);
+            let safe_fqdn = sanitize_render(&fqdn);
+            let (kind_str, url) = match kind {
+                HostShareKind::Web => ("web", Some(format!("https://{safe_fqdn}/"))),
+                HostShareKind::Folder => ("folder", Some(format!("https://{safe_fqdn}/"))),
+                HostShareKind::Game => ("game", None),
+                HostShareKind::Stream => continue,
+            };
+            let (host_device_name, host_handle) = lookup_host_identity(&def.host_pubkey);
+            shares_by_slug.insert(
+                safe_slug.clone(),
+                ShareStatusView {
+                    share_slug: safe_slug,
+                    fqdn: safe_fqdn,
+                    url,
+                    display_name: sanitize_render(&def.display_name),
+                    kind: kind_str,
+                    host_device_name,
+                    host_handle,
+                    hosted_by_this_device: def.host_pubkey == rec.device_pubkey,
+                    grant_active: false,
+                },
+            );
+        }
+    }
+
+    shares_by_slug.into_values().collect()
 }
 
 fn build_pen_status_view(
@@ -453,6 +602,9 @@ fn build_pen_status_view(
         .map(|st| crate::ops::resolve_effective_stream_services(st, rec).len())
         .filter(|&n| n > 0);
 
+    let now_unix = crate::ops::unix_now_secs();
+    let shares = collect_pen_shares_readonly(auth_state.as_ref(), rec, now_unix);
+
     let safe_slug = sanitize_render(&rec.pen_slug);
     let is_sealed_active_owner = is_owner
         && owner_key_custody.as_deref()
@@ -462,7 +614,6 @@ fn build_pen_status_view(
     if matches!(rec.status, PenLifecycleStatus::Active)
         && let Some(ref st) = auth_state
     {
-        let now_unix = crate::ops::unix_now_secs();
         for exp in crate::daemon::collect_expiring_cert_grants(st, rec, now_unix) {
             let host_fp = crate::ops::format_device_fingerprint(&exp.host_pubkey);
             let scope = sanitize_cli_display(&exp.scope_label);
@@ -522,6 +673,7 @@ fn build_pen_status_view(
         dir_seq,
         directory_etag,
         members,
+        shares,
         stream_service_count,
         pending_notices,
         orphaned_share_slugs,
@@ -819,6 +971,47 @@ pub(crate) fn render_status_with_color(report: &StatusReport, use_color: bool) -
                     out.push_str(row.trim_end());
                     out.push('\n');
                 }
+            }
+        }
+
+        if !pen.shares.is_empty() {
+            out.push_str("\n  Shares:\n");
+            let slug_width = pen
+                .shares
+                .iter()
+                .map(|s| s.share_slug.chars().count())
+                .max()
+                .unwrap_or(0)
+                .clamp(1, 20);
+            for share in &pen.shares {
+                let slug_pad = slug_width.saturating_sub(share.share_slug.chars().count());
+                let target = match share.url.as_deref() {
+                    Some(u) => super::style::url(u, use_color),
+                    None => format!(
+                        "hogman game connect --pen {} {}",
+                        pen.pen_slug, share.share_slug
+                    ),
+                };
+                let mut meta_parts = Vec::new();
+                meta_parts.push(share.kind.to_owned());
+                let host_desc = match share.host_handle.as_deref() {
+                    Some(h) if !h.is_empty() => format!("@{h}/{}", share.host_device_name),
+                    _ => share.host_device_name.clone(),
+                };
+                meta_parts.push(host_desc);
+                if share.hosted_by_this_device {
+                    meta_parts.push("this device".to_owned());
+                }
+                if !share.grant_active {
+                    meta_parts.push("cert grant pending".to_owned());
+                }
+                out.push_str(&format!(
+                    "    {}{}  {}  ({})\n",
+                    share.share_slug,
+                    " ".repeat(slug_pad),
+                    target,
+                    meta_parts.join(", "),
+                ));
             }
         }
 
@@ -1824,5 +2017,315 @@ mod tests {
         );
         assert!(!plain.contains(&host_pk.to_hex()));
         assert!(json.contains("\"cert_grant_status\": \"fail\""));
+    }
+
+    #[test]
+    fn status_renders_clickable_web_folder_urls_and_game_connect_without_secrets() {
+        use hogman_dag::{
+            GameProtocol, HostShareEntry, IssueCertGrantOp, sign_acme_root_grant,
+        };
+
+        let work = TempDirGuard::new("shares-urls");
+        let state_dir = work.path().join("state");
+        let mut store = ClientStore::open(state_dir.clone()).unwrap();
+
+        let sk_owner = Ed25519SecretKey::generate().unwrap();
+        let (gid, rb) = GeneratedRecoveryBundle::generate_for_genesis(
+            &sk_owner.public_key(),
+            WrapAlg::X25519MlKem768,
+        )
+        .unwrap();
+        let host_dev = Ed25519SecretKey::generate().unwrap();
+        let host_kem = HybridKemKeyPair::generate().unwrap();
+        let host_ek = host_kem.public_key().unwrap();
+        let other_host = Ed25519SecretKey::generate().unwrap();
+        let other_kem = HybridKemKeyPair::generate().unwrap();
+        let other_ek = other_kem.public_key().unwrap();
+        let inactive_host = Ed25519SecretKey::generate().unwrap();
+        let gmk = Gmk::generate().unwrap();
+        let now = crate::ops::unix_now_secs();
+
+        let grant_id = GrantId::from_bytes([0x88; 16]);
+        let mut dir = DirectorySnapshot {
+            pen_name: "Home Pen".to_owned(),
+            pen_slug: "homepen".to_owned(),
+            ..Default::default()
+        };
+        dir.members.insert(
+            host_dev.public_key(),
+            MemberProfile {
+                handle: "alice".to_owned(),
+                device_name: "mac-studio".to_owned(),
+            },
+        );
+        dir.members.insert(
+            other_host.public_key(),
+            MemberProfile {
+                handle: "bob".to_owned(),
+                device_name: "nas-box".to_owned(),
+            },
+        );
+        dir.shares.insert(
+            "pendingweb--homepen".to_owned(),
+            ShareDefinition {
+                share_slug: "pendingweb".to_owned(),
+                host_pubkey: other_host.public_key(),
+                display_name: "Pending Web".to_owned(),
+                grant_id: Some(grant_id),
+            },
+        );
+        dir.shares.insert(
+            "orphanweb--homepen".to_owned(),
+            ShareDefinition {
+                share_slug: "orphanweb".to_owned(),
+                host_pubkey: inactive_host.public_key(),
+                display_name: "Orphan Web".to_owned(),
+                grant_id: None,
+            },
+        );
+
+        let genesis = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: gid,
+            seq: 1,
+            prev_hash: EntryHash::ZERO,
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::Genesis(Box::new(GenesisOp {
+                pk_owner: sk_owner.public_key(),
+                owner_key_alg: SigAlg::Ed25519,
+                pk_recovery: rb.pk_recovery,
+                recovery_key_alg: SigAlg::Ed25519,
+                ek_recovery: rb.ek_recovery.clone(),
+                enc_dk_recovery: rb.enc_dk_recovery.clone(),
+                initial_device_pubkey: host_dev.public_key(),
+                initial_device_key_alg: SigAlg::Ed25519,
+                initial_device_ek: host_ek.clone(),
+                initial_device_pop: sign_device_pop(&host_dev, &gid, &host_ek).unwrap(),
+                initial_device_is_host: true,
+                initial_device_wrap: wrap_gmk(&gmk, &host_ek, &gid, 1, 1, &host_dev.public_key())
+                    .unwrap(),
+                recovery_wrap: wrap_gmk(&gmk, &rb.ek_recovery, &gid, 1, 1, &rb.pk_recovery)
+                    .unwrap(),
+                key_commit: compute_key_commit(&gid, 1, 1, &gmk),
+                directory: encrypt_directory(&gmk, &gid, 1, 1, 1, &sk_owner.public_key(), &dir)
+                    .unwrap(),
+                min_sig_alg: SigAlg::Ed25519,
+                min_wrap_alg: WrapAlg::X25519MlKem768,
+                freshness_attestation: sign_genesis_freshness_attestation(
+                    &rb.sk_recovery,
+                    gid,
+                    now - 10,
+                )
+                .unwrap(),
+                owner_ek_hash: None,
+            })),
+        }
+        .sign(&sk_owner)
+        .unwrap();
+        let mut state = AuthorityState::from_genesis(genesis).unwrap();
+
+        let add_other = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: gid,
+            seq: 2,
+            prev_hash: state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(WrapAlg::X25519MlKem768),
+            op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                device_pubkey: other_host.public_key(),
+                device_key_alg: SigAlg::Ed25519,
+                device_ek: other_ek.clone(),
+                device_pop: sign_device_pop(&other_host, &gid, &other_ek).unwrap(),
+                is_host: true,
+                device_wrap: wrap_gmk(&gmk, &other_ek, &gid, 1, 1, &other_host.public_key())
+                    .unwrap(),
+            })),
+        }
+        .sign(&sk_owner)
+        .unwrap();
+        state.apply_entry(add_other, None).unwrap();
+
+        // Issue active CertGrant ONLY for `host_dev` (`other_host` has no CertGrant).
+        let exp = now + 30 * 86_400;
+        let grant_entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: gid,
+            seq: 3,
+            prev_hash: state.head_hash(),
+            owner_epoch: 1,
+            recovery_epoch: 1,
+            author: sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: LogOp::IssueCertGrant(IssueCertGrantOp {
+                grant_id,
+                host_pubkey: host_dev.public_key(),
+                expires_at_unix: exp,
+                ns1_grant_sig: sign_acme_root_grant(
+                    &sk_owner,
+                    &gid,
+                    1,
+                    &grant_id,
+                    &host_dev.public_key(),
+                    exp,
+                ),
+            }),
+        }
+        .sign(&sk_owner)
+        .unwrap();
+        state.apply_entry(grant_entry, None).unwrap();
+
+        let mut rec = PenClientRecord::new_active(
+            gid,
+            state.genesis_hash(),
+            "homepen".to_owned(),
+            hogman_dag::DEFAULT_PEN_APEX.to_owned(),
+            host_dev.public_key(),
+            sk_owner.public_key(),
+            rb.pk_recovery,
+            1,
+            1,
+            1,
+            state.head_seq(),
+            state.head_hash(),
+            Url::parse("https://registry.hogman.example").unwrap(),
+            Vec::new(),
+            Some(dir),
+        );
+        rec.record_verified_authority_head(&state);
+        rec.orphaned_share_slugs = BTreeSet::from(["orphanweb".to_owned()]);
+        rec.cached_host_shares.insert(
+            host_dev.public_key(),
+            vec![
+                HostShareEntry {
+                    slug: "photos".to_owned(),
+                    display_name: Some("Photos".to_owned()),
+                    kind: HostShareKind::Web,
+                    game_proto: None,
+                    default_port: None,
+                    stream_http_identity: false,
+                    stream_allow_relay: false,
+                },
+                HostShareEntry {
+                    slug: "docs".to_owned(),
+                    display_name: Some("Docs".to_owned()),
+                    kind: HostShareKind::Folder,
+                    game_proto: None,
+                    default_port: None,
+                    stream_http_identity: false,
+                    stream_allow_relay: false,
+                },
+                HostShareEntry {
+                    slug: "mcraft".to_owned(),
+                    display_name: Some("Minecraft".to_owned()),
+                    kind: HostShareKind::Game,
+                    game_proto: Some(GameProtocol::Tcp),
+                    default_port: Some(25565),
+                    stream_http_identity: false,
+                    stream_allow_relay: false,
+                },
+                HostShareEntry {
+                    slug: "internalrpc".to_owned(),
+                    display_name: Some("Internal RPC".to_owned()),
+                    kind: HostShareKind::Stream,
+                    game_proto: None,
+                    default_port: None,
+                    stream_http_identity: true,
+                    stream_allow_relay: false,
+                },
+            ],
+        );
+        store.upsert_pen(rec).unwrap();
+        store.save_pen_authority_log(&state).unwrap();
+
+        let report = build_status_report(
+            &state_dir,
+            &HogmanConfig::default(),
+            &state_dir.join("daemon.sock"),
+            None,
+        )
+        .unwrap();
+        let pen = &report.pens[0];
+        let slugs: Vec<&str> = pen.shares.iter().map(|s| s.share_slug.as_str()).collect();
+        assert_eq!(slugs, vec!["docs", "mcraft", "pendingweb", "photos"]);
+
+        let photos = pen.shares.iter().find(|s| s.share_slug == "photos").unwrap();
+        assert_eq!(photos.kind, "web");
+        assert_eq!(
+            photos.url.as_deref(),
+            Some("https://photos--homepen.p.hogpen.network/")
+        );
+        assert!(photos.grant_active);
+        assert!(photos.hosted_by_this_device);
+
+        let docs = pen.shares.iter().find(|s| s.share_slug == "docs").unwrap();
+        assert_eq!(docs.kind, "folder");
+        assert_eq!(
+            docs.url.as_deref(),
+            Some("https://docs--homepen.p.hogpen.network/")
+        );
+        assert!(docs.grant_active);
+
+        let mc = pen.shares.iter().find(|s| s.share_slug == "mcraft").unwrap();
+        assert_eq!(mc.kind, "game");
+        assert_eq!(mc.url, None);
+        assert!(mc.grant_active);
+
+        let pending = pen
+            .shares
+            .iter()
+            .find(|s| s.share_slug == "pendingweb")
+            .unwrap();
+        assert_eq!(pending.kind, "web");
+        assert!(!pending.grant_active);
+        assert_eq!(pending.host_handle.as_deref(), Some("bob"));
+
+        let plain = render_status_plain(&report);
+        let json = serde_json::to_string_pretty(&report).unwrap();
+        assert!(plain.contains("  Shares:\n"), "plain=\n{plain}");
+        assert!(
+            plain.contains("https://photos--homepen.p.hogpen.network/"),
+            "plain=\n{plain}"
+        );
+        assert!(
+            plain.contains("https://docs--homepen.p.hogpen.network/"),
+            "plain=\n{plain}"
+        );
+        assert!(
+            plain.contains("hogman game connect --pen homepen mcraft"),
+            "plain=\n{plain}"
+        );
+        assert!(
+            !plain.contains("https://mcraft--homepen"),
+            "Game share must NEVER render https:// URL:\n{plain}"
+        );
+        assert!(
+            !plain.contains("internalrpc"),
+            "Stream share must be excluded from Shares:\n{plain}"
+        );
+        assert!(
+            plain.contains("cert grant pending"),
+            "directory-only share should note pending cert grant:\n{plain}"
+        );
+
+        // Zero grant_id or 64-hex host_pubkey in shares JSON or plain output!
+        assert!(!plain.contains(&grant_id.to_hex()) && !json.contains(&grant_id.to_hex()));
+        assert!(!plain.contains(&host_dev.public_key().to_hex()));
+        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let shares_json_str = serde_json::to_string(&parsed["pens"][0]["shares"]).unwrap();
+        assert!(!shares_json_str.contains(&host_dev.public_key().to_hex()));
+        assert!(!shares_json_str.contains(&other_host.public_key().to_hex()));
+        assert!(!shares_json_str.contains(&grant_id.to_hex()));
+        assert!(!shares_json_str.contains("https://mcraft--homepen"));
     }
 }

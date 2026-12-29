@@ -5,7 +5,9 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use hogman_dag::names::{validate_pen_apex, validate_pen_slug};
-use hogman_dag::{MAX_DIRECTORY_RELAY_URLS, normalize_and_validate_device_name};
+use hogman_dag::{
+    MAX_DIRECTORY_RELAY_URLS, normalize_and_validate_device_name, normalize_member_handle,
+};
 
 use crate::cli::{DEFAULT_PEN_APEX, DEFAULT_REGISTRY_URL, DEFAULT_SIGNUP_URL};
 use crate::state::validate_control_plane_url;
@@ -30,7 +32,11 @@ pub struct HogmanConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_pen: Option<String>,
 
-    /// Default device display name proposed during `hogman init` and `hogman join`.
+    /// Default member handle proposed during `hogman init` and `hogman knock`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_handle: Option<String>,
+
+    /// Default device display name proposed during `hogman init` and `hogman knock`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub device_name: Option<String>,
 
@@ -74,6 +80,7 @@ impl fmt::Debug for HogmanConfig {
         let redacted_proxy = self.proxy.as_deref().map(redact_proxy_str);
         f.debug_struct("HogmanConfig")
             .field("default_pen", &self.default_pen)
+            .field("default_handle", &self.default_handle)
             .field("device_name", &self.device_name)
             .field("auto_service", &self.auto_service)
             .field("auto_browser_setup", &self.auto_browser_setup)
@@ -164,6 +171,10 @@ impl HogmanConfig {
             validate_pen_slug(pen)
                 .map_err(|err| CliError::Config(format!("invalid config.default_pen: {err}")))?;
         }
+        if let Some(ref handle) = self.default_handle {
+            normalize_member_handle(handle)
+                .map_err(|err| CliError::Config(format!("invalid config.default_handle: {err}")))?;
+        }
         if let Some(ref dn) = self.device_name {
             normalize_and_validate_device_name(dn)
                 .map_err(|err| CliError::Config(format!("invalid config.device_name: {err}")))?;
@@ -240,6 +251,18 @@ impl HogmanConfig {
             )?);
         }
         Ok(out)
+    }
+
+    /// Returns the validated normalized `default_handle` from `config.json`, if configured.
+    pub fn normalized_default_handle(&self) -> Result<Option<String>> {
+        self.default_handle
+            .as_deref()
+            .map(|h| {
+                normalize_member_handle(h).map_err(|err| {
+                    CliError::Config(format!("invalid config.default_handle: {err}"))
+                })
+            })
+            .transpose()
     }
 
     /// Returns the validated normalized `device_name` from `config.json`, if configured.

@@ -474,3 +474,318 @@ fn init_summary_and_ready_footer_format_cleanly() {
     assert!(!footer_client.contains("hogman share"));
     assert!(footer_client.contains("hogman open"));
 }
+
+#[test]
+fn propose_default_handle_and_device_name_reuse_across_pens_and_respect_readonly_config() {
+    use crate::cli::terminal::{
+        persist_identity_defaults_best_effort, propose_default_device_name_with_store_and_config,
+        propose_default_handle_with_store_and_config,
+    };
+    use crate::config::{HogmanConfig, load_config};
+    use hogman_dag::DefaultDeviceNameProposal;
+
+    let tmp = TestDir::new("identity-reuse");
+    let state_dir = tmp.path().join("state");
+    let mut store = ClientStore::open(state_dir.clone()).expect("open store");
+    // Seed pen #1 with custom handle and non-hostname device name (`hostbox`).
+    seed_pen_with_handle(&mut store, "alpha", "alice_dev");
+
+    // Without config.json, store DirectorySnapshot provides both handle and device name!
+    let empty_cfg = HogmanConfig::default();
+    assert_eq!(
+        propose_default_handle_with_store_and_config(Some(&store), &empty_cfg, Some("osuser")),
+        Some("alice_dev".to_owned())
+    );
+    assert_eq!(
+        propose_default_device_name_with_store_and_config(Some(&store), &empty_cfg),
+        DefaultDeviceNameProposal::Valid("hostbox".to_owned())
+    );
+
+    // Config defaults take priority over store DirectorySnapshot and OS fallbacks.
+    let cfg_priority = HogmanConfig {
+        default_handle: Some("preferred".to_owned()),
+        device_name: Some("custom-laptop".to_owned()),
+        ..Default::default()
+    };
+    assert_eq!(
+        propose_default_handle_with_store_and_config(Some(&store), &cfg_priority, Some("osuser")),
+        Some("preferred".to_owned())
+    );
+    assert_eq!(
+        propose_default_device_name_with_store_and_config(Some(&store), &cfg_priority),
+        DefaultDeviceNameProposal::Valid("custom-laptop".to_owned())
+    );
+
+    // `"owner"` in config.default_handle is ignored in favor of store / OS fallback.
+    let cfg_owner = HogmanConfig {
+        default_handle: Some("owner".to_owned()),
+        ..Default::default()
+    };
+    assert_eq!(
+        propose_default_handle_with_store_and_config(Some(&store), &cfg_owner, Some("osuser")),
+        Some("alice_dev".to_owned())
+    );
+
+    // `persist_identity_defaults_best_effort` writes both fields, skips `"owner"`, and respects `overwrite_existing`.
+    persist_identity_defaults_best_effort(&state_dir, true, "owner", "first-box", false);
+    let c1 = load_config(&state_dir, true).unwrap();
+    assert_eq!(c1.default_handle, None);
+    assert_eq!(c1.device_name.as_deref(), Some("first-box"));
+
+    persist_identity_defaults_best_effort(&state_dir, true, "bob_dev", "second-box", false);
+    let c2 = load_config(&state_dir, true).unwrap();
+    assert_eq!(c2.default_handle.as_deref(), Some("bob_dev"));
+    assert_eq!(
+        c2.device_name.as_deref(),
+        Some("first-box"),
+        "overwrite_existing=false must preserve existing device_name"
+    );
+
+    persist_identity_defaults_best_effort(&state_dir, true, "carol_dev", "third-box", true);
+    let c3 = load_config(&state_dir, true).unwrap();
+    assert_eq!(c3.default_handle.as_deref(), Some("carol_dev"));
+    assert_eq!(c3.device_name.as_deref(), Some("third-box"));
+
+    // Read-only `0400` config.json on Unix is preserved and never fails.
+    #[cfg(unix)]
+    {
+        use crate::config::{config_path, save_config};
+        use std::os::unix::fs::PermissionsExt;
+        save_config(&state_dir, &c3, true).unwrap();
+        let cfg_file = config_path(&state_dir);
+        std::fs::set_permissions(&cfg_file, std::fs::Permissions::from_mode(0o400)).unwrap();
+        persist_identity_defaults_best_effort(&state_dir, true, "dave", "fourth-box", true);
+        let reloaded = load_config(&state_dir, true).unwrap();
+        assert_eq!(reloaded.default_handle.as_deref(), Some("carol_dev"));
+        assert_eq!(reloaded.device_name.as_deref(), Some("third-box"));
+    }
+}
+
+#[tokio::test]
+async fn init_offline_persists_identity_defaults_and_survives_readonly_config() {
+    use crate::cli::CliContext;
+    use crate::cli::pen::init::{InitCommandArgs, run_init_with_verbosity};
+    use crate::config::{HogmanConfig, load_config};
+
+    let tmp = TestDir::new("init-defaults");
+    let state_dir = tmp.path().join("state");
+    let ctx = CliContext {
+        state_dir: state_dir.clone(),
+        using_default_state_dir: false,
+        json: true,
+        verbose: false,
+        allow_insecure_http: true,
+        password_file: None,
+        config: HogmanConfig::default(),
+    };
+    run_init_with_verbosity(
+        &ctx,
+        InitCommandArgs {
+            code: None,
+            pen: Some("penone".to_owned()),
+            name: None,
+            apex: None,
+            handle: Some("devone".to_owned()),
+            device_name: Some("dev-laptop-1".to_owned()),
+            registry: Some(Url::parse("https://registry.example").unwrap()),
+            relays: Vec::new(),
+            server: false,
+            client_only: true,
+            no_browser_open: true,
+            offline: true,
+            no_service: true,
+            no_browser_setup: true,
+            admission_voucher_file: None,
+            claim_code_file: None,
+            claim_code_stdin: false,
+            email: None,
+            signup_url: None,
+            lock: false,
+        },
+        false,
+    )
+    .await
+    .expect("offline init succeeds");
+
+    let cfg = load_config(&state_dir, true).unwrap();
+    assert_eq!(cfg.default_handle.as_deref(), Some("devone"));
+    assert_eq!(cfg.device_name.as_deref(), Some("dev-laptop-1"));
+
+    // Read-only `0400` config.json must NOT fail offline init for pen #2!
+    #[cfg(unix)]
+    {
+        use crate::config::{config_path, save_config};
+        use std::os::unix::fs::PermissionsExt;
+        save_config(&state_dir, &cfg, true).unwrap();
+        let cfg_file = config_path(&state_dir);
+        std::fs::set_permissions(&cfg_file, std::fs::Permissions::from_mode(0o400)).unwrap();
+
+        let ctx2 = CliContext {
+            state_dir: state_dir.clone(),
+            using_default_state_dir: false,
+            json: true,
+            verbose: false,
+            allow_insecure_http: true,
+            password_file: None,
+            config: cfg.clone(),
+        };
+        run_init_with_verbosity(
+            &ctx2,
+            InitCommandArgs {
+                code: None,
+                pen: Some("pentwo".to_owned()),
+                name: None,
+                apex: None,
+                handle: Some("devtwo".to_owned()),
+                device_name: Some("dev-laptop-2".to_owned()),
+                registry: Some(Url::parse("https://registry.example").unwrap()),
+                relays: Vec::new(),
+                server: false,
+                client_only: true,
+                no_browser_open: true,
+                offline: true,
+                no_service: true,
+                no_browser_setup: true,
+                admission_voucher_file: None,
+                claim_code_file: None,
+                claim_code_stdin: false,
+                email: None,
+                signup_url: None,
+                lock: false,
+            },
+            false,
+        )
+        .await
+        .expect("read-only 0400 config.json must not fail init");
+    }
+}
+
+#[test]
+fn pen_list_is_readonly_sorted_marks_default_and_excludes_all_secrets() {
+    use super::{build_pen_list_report, render_pen_list_with_color};
+    use crate::config::HogmanConfig;
+    use crate::state::{KeySyncPolicy, KeychainSlot, KeychainStore, open_device_keychains};
+    use hogman_dag::{GrantId, ShareDefinition, SignupAdmissionVoucher};
+
+    // 1. Missing directory stays strictly read-only.
+    let tmp = TestDir::new("pen-list");
+    let missing = tmp.path().join("missing-state");
+    let empty_report = build_pen_list_report(&missing, &HogmanConfig::default()).unwrap();
+    assert!(empty_report.pens.is_empty());
+    assert_eq!(empty_report.default_pen, None);
+    assert!(
+        !missing.exists(),
+        "hogman pen list MUST NOT create state_dir"
+    );
+    let empty_plain = render_pen_list_with_color(&empty_report, false);
+    assert!(empty_plain.contains("No pens configured locally."));
+
+    // 2. Populated store with owner pen + share + voucher + proxy credential.
+    let state_dir = tmp.path().join("state");
+    let mut store = ClientStore::open(state_dir.clone()).unwrap();
+    let keychain = open_device_keychains(&state_dir).unwrap();
+    let (rb, gid, _genesis, state, sk_owner, sk_transport, gmk, mut dir) = build_genesis_fixture();
+    let grant_id = GrantId::from_bytes([0x55; 16]);
+    dir.pen_slug = "zeta".to_owned();
+    dir.shares.insert(
+        "app--zeta".to_owned(),
+        ShareDefinition {
+            share_slug: "app".to_owned(),
+            host_pubkey: sk_transport.public_key(),
+            display_name: "App".to_owned(),
+            grant_id: Some(grant_id),
+        },
+    );
+    keychain
+        .store_secret(
+            &KeychainSlot::owner_key(gid),
+            KeySyncPolicy::ThisDeviceOnlyNonSynchronizable,
+            sk_owner.as_bytes(),
+        )
+        .unwrap();
+    let mut rec = PenClientRecord::new_active(
+        gid,
+        state.genesis_hash(),
+        "zeta".to_owned(),
+        DEFAULT_PEN_APEX.to_owned(),
+        sk_transport.public_key(),
+        sk_owner.public_key(),
+        rb.pk_recovery,
+        1,
+        1,
+        1,
+        state.head_seq(),
+        state.head_hash(),
+        Url::parse("https://registry.example").unwrap(),
+        Vec::new(),
+        Some(dir),
+    );
+    rec.record_verified_authority_head(&state);
+    rec.admission_voucher = Some(SignupAdmissionVoucher {
+        version: "v1".to_owned(),
+        group_id: gid.to_hex(),
+        pen_slug: "zeta".to_owned(),
+        tier: "free".to_owned(),
+        issued_at: 100,
+        expires_at: 200,
+        nonce: "PENLIST_VOUCHER_NONCE".to_owned(),
+        signature_hex: "PENLIST_VOUCHER_SIG".to_owned(),
+    });
+    store.upsert_pen(rec).unwrap();
+    store.save_pen_authority_log(&state).unwrap();
+
+    // Add a second pen sorted earlier (`alpha`, not owner).
+    seed_pen_with_handle(&mut store, "alpha", "bob");
+
+    let cfg = HogmanConfig {
+        default_pen: Some("zeta".to_owned()),
+        proxy: Some("https://secretuser:SUPER_SECRET_PROXY@proxy.example:8443".to_owned()),
+        ..Default::default()
+    };
+    let report = build_pen_list_report(&state_dir, &cfg).unwrap();
+    assert_eq!(report.default_pen.as_deref(), Some("zeta"));
+    assert_eq!(report.pens.len(), 2);
+    assert_eq!(report.pens[0].pen_slug, "alpha");
+    assert!(!report.pens[0].is_default);
+    assert!(!report.pens[0].is_owner);
+    assert_eq!(report.pens[1].pen_slug, "zeta");
+    assert!(report.pens[1].is_default);
+    assert!(report.pens[1].is_owner);
+    assert_eq!(report.pens[1].member_count, 1);
+    assert_eq!(report.pens[1].share_count, 1);
+
+    let plain = render_pen_list_with_color(&report, false);
+    let json = serde_json::to_string_pretty(&report).unwrap();
+    assert!(plain.contains("  alpha"), "plain=\n{plain}");
+    assert!(plain.contains("* zeta"), "plain=\n{plain}");
+    assert!(plain.contains("[Owner]"), "plain=\n{plain}");
+    assert!(plain.contains("(1 member, 1 share)"), "plain=\n{plain}");
+    assert!(plain.contains(DEFAULT_PEN_APEX), "plain=\n{plain}");
+    assert!(!plain.contains(&gid.to_hex()));
+
+    let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(parsed["default_pen"], "zeta");
+    let zeta_json = &parsed["pens"][1];
+    assert_eq!(zeta_json["pen_slug"], "zeta");
+    assert_eq!(zeta_json["pen_apex"], DEFAULT_PEN_APEX);
+    assert_eq!(zeta_json["group_id"], gid.to_hex());
+    assert_eq!(zeta_json["status"], "active");
+    assert_eq!(zeta_json["is_default"], true);
+    assert_eq!(zeta_json["is_owner"], true);
+    assert_eq!(zeta_json["member_count"], 1);
+    assert_eq!(zeta_json["share_count"], 1);
+
+    for secret in [
+        hex::encode(sk_owner.as_bytes()),
+        sk_owner.public_key().to_hex(),
+        hex::encode(gmk.as_bytes()),
+        grant_id.to_hex(),
+        "PENLIST_VOUCHER_NONCE".to_owned(),
+        "PENLIST_VOUCHER_SIG".to_owned(),
+        "secretuser".to_owned(),
+        "SUPER_SECRET_PROXY".to_owned(),
+    ] {
+        assert!(!plain.contains(&secret), "secret {secret} leaked in plain");
+        assert!(!json.contains(&secret), "secret {secret} leaked in json");
+    }
+}

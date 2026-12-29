@@ -31,8 +31,10 @@ use crate::cli::cli_handoff::{
 use crate::cli::knock::{ApprovePromptIo, StdApproveIo};
 use crate::cli::style;
 use crate::cli::terminal::{
-    prompt_device_name_proposal_with_io, prompt_handle_with_default_io, prompt_pen_name_with_io,
-    propose_default_device_name_with_config, propose_default_handle_from_os_user,
+    persist_identity_defaults_best_effort, prompt_device_name_proposal_with_io,
+    prompt_handle_with_default_io, prompt_pen_name_with_io,
+    propose_default_device_name_with_config, propose_default_device_name_with_store_and_config,
+    propose_default_handle_with_store_and_config, read_os_user_env,
     resolve_default_device_name_non_interactive, sanitize_cli_display,
 };
 use crate::cli::{
@@ -111,6 +113,26 @@ pub fn resolve_init_prompts_with_proposal_io<IO: ApprovePromptIo>(
     interactive: bool,
     io: &mut IO,
 ) -> anyhow::Result<(String, String, String)> {
+    resolve_init_prompts_with_defaults_io(
+        pen,
+        handle,
+        device_name,
+        None,
+        default_proposal,
+        interactive,
+        io,
+    )
+}
+
+fn resolve_init_prompts_with_defaults_io<IO: ApprovePromptIo>(
+    pen: Option<&str>,
+    handle: Option<&str>,
+    device_name: Option<&str>,
+    default_handle: Option<&str>,
+    default_proposal: &DefaultDeviceNameProposal,
+    interactive: bool,
+    io: &mut IO,
+) -> anyhow::Result<(String, String, String)> {
     let resolved_pen = match pen {
         Some(raw) => {
             validate_pen_slug(raw)?;
@@ -121,7 +143,7 @@ pub fn resolve_init_prompts_with_proposal_io<IO: ApprovePromptIo>(
     };
     let resolved_handle = match handle {
         Some(raw) => normalize_member_handle(raw)?,
-        None if interactive => prompt_handle_with_default_io(None, io)?,
+        None if interactive => prompt_handle_with_default_io(default_handle, io)?,
         None => bail!("--handle <handle> is required in non-interactive mode"),
     };
     let resolved_device_name = match device_name {
@@ -143,8 +165,21 @@ pub fn resolve_init_prompts_with_io<IO: ApprovePromptIo>(
     interactive: bool,
     io: &mut IO,
 ) -> anyhow::Result<(String, String, String)> {
+    let default_handle = config
+        .normalized_default_handle()
+        .ok()
+        .flatten()
+        .filter(|h| h != "owner");
     let proposal = propose_default_device_name_with_config(config);
-    resolve_init_prompts_with_proposal_io(pen, handle, device_name, &proposal, interactive, io)
+    resolve_init_prompts_with_defaults_io(
+        pen,
+        handle,
+        device_name,
+        default_handle.as_deref(),
+        &proposal,
+        interactive,
+        io,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -219,57 +254,41 @@ fn attach_unused_code_notice(claim_code_supplied: bool, err: anyhow::Error) -> a
     }
 }
 
-fn read_os_user_env() -> Option<String> {
-    for key in ["USER", "LOGNAME", "USERNAME"] {
-        if let Ok(val) = std::env::var(key)
-            && !val.trim().is_empty()
-        {
-            return Some(val);
-        }
-    }
-    None
-}
-
 /// Returns sorted existing pen slugs in `state_dir` and a suggested default handle for
-/// interactive `hogman init` (`#4889`).
-///
-/// Prefers this device's handle in `default_pen` (if present and valid), else the first existing
-/// pen (by sorted slug) with a valid local device handle, else
-/// [`propose_default_handle_from_os_user`]. Gracefully returns `(vec![], fallback)` when state
-/// is missing or unreadable.
+/// interactive `hogman init` (`#4889`, `#6101`).
+#[cfg(test)]
 pub(crate) fn existing_pens_summary_and_default_handle(
     state_dir: &Path,
     default_pen: Option<&str>,
     os_user_raw: Option<&str>,
 ) -> (Vec<String>, Option<String>) {
-    let store = match ClientStore::open_readonly(state_dir.to_path_buf()) {
-        Ok(s) => s,
-        Err(_) => return (Vec::new(), propose_default_handle_from_os_user(os_user_raw)),
+    let cfg = HogmanConfig {
+        default_pen: default_pen.map(str::to_owned),
+        ..Default::default()
     };
-    let mut pens = store.list_pens();
-    if pens.is_empty() {
-        return (Vec::new(), propose_default_handle_from_os_user(os_user_raw));
-    }
-    pens.sort_by(|a, b| a.pen_slug.cmp(&b.pen_slug));
+    existing_pens_summary_and_default_handle_with_config(state_dir, &cfg, os_user_raw)
+}
 
-    let slugs: Vec<String> = pens.iter().map(|r| r.pen_slug.clone()).collect();
-    let local_handle = |rec: &PenClientRecord| -> Option<String> {
-        let raw = rec
-            .directory
-            .as_ref()?
-            .members
-            .get(&rec.device_pubkey)?
-            .handle
-            .as_str();
-        let norm = normalize_member_handle(raw).ok()?;
-        (norm != "owner").then_some(norm)
-    };
-    let preferred = default_pen
-        .and_then(|slug| pens.iter().copied().find(|rec| rec.pen_slug == slug))
-        .and_then(local_handle)
-        .or_else(|| pens.iter().copied().find_map(local_handle))
-        .or_else(|| propose_default_handle_from_os_user(os_user_raw));
-
+pub(crate) fn existing_pens_summary_and_default_handle_with_config(
+    state_dir: &Path,
+    config: &HogmanConfig,
+    os_user_raw: Option<&str>,
+) -> (Vec<String>, Option<String>) {
+    let store = ClientStore::open_readonly(state_dir.to_path_buf()).ok();
+    let slugs = store
+        .as_ref()
+        .map(|s| {
+            let mut slugs: Vec<String> = s
+                .list_pens()
+                .into_iter()
+                .map(|r| r.pen_slug.clone())
+                .collect();
+            slugs.sort();
+            slugs
+        })
+        .unwrap_or_default();
+    let preferred =
+        propose_default_handle_with_store_and_config(store.as_ref(), config, os_user_raw);
     (slugs, preferred)
 }
 
@@ -456,13 +475,15 @@ pub(in crate::cli) async fn run_init_with_verbosity(
         // signup assigns an 8-char CSPRNG slug automatically (D-98, #4785).
         let needs_pen_now = offline || ctx.allow_insecure_http || admission_voucher_file.is_some();
         let mut std_io = StdApproveIo;
+        let ro_store = ClientStore::open_readonly(ctx.state_dir.clone()).ok();
         let default_handle = if interactive {
             let os_user = read_os_user_env();
-            let (existing_pens, suggested_handle) = existing_pens_summary_and_default_handle(
-                &ctx.state_dir,
-                ctx.config.default_pen.as_deref(),
-                os_user.as_deref(),
-            );
+            let (existing_pens, suggested_handle) =
+                existing_pens_summary_and_default_handle_with_config(
+                    &ctx.state_dir,
+                    &ctx.config,
+                    os_user.as_deref(),
+                );
             if !existing_pens.is_empty() {
                 std_io.write_prompt(&format_existing_pens_headsup(&existing_pens))?;
             }
@@ -486,7 +507,8 @@ pub(in crate::cli) async fn run_init_with_verbosity(
             }
             None => bail!("--handle <handle> is required in non-interactive mode"),
         };
-        let proposal = propose_default_device_name_with_config(&ctx.config);
+        let proposal =
+            propose_default_device_name_with_store_and_config(ro_store.as_ref(), &ctx.config);
         let device_name = match device_name.as_deref() {
             Some(raw) => normalize_and_validate_device_name(raw)?,
             None if interactive => prompt_device_name_proposal_with_io(&proposal, &mut std_io)?,
@@ -611,6 +633,7 @@ pub(in crate::cli) async fn run_init_with_verbosity(
             dev_wrap,
             rec_wrap,
             owner_vault_password,
+            interactive,
         ))
     }
     .await;
@@ -642,6 +665,7 @@ pub(in crate::cli) async fn run_init_with_verbosity(
         dev_wrap,
         rec_wrap,
         owner_vault_password,
+        interactive,
     ) = pre;
 
     let (effective_pen, admission_voucher) = match admission_input {
@@ -868,6 +892,14 @@ pub(in crate::cli) async fn run_init_with_verbosity(
             Ok((effective_relays, has_admission_voucher))
         },
     )?;
+
+    persist_identity_defaults_best_effort(
+        &ctx.state_dir,
+        ctx.allow_insecure_http,
+        &handle,
+        &device_name,
+        interactive,
+    );
 
     if !ctx.json {
         if verbose {

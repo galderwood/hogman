@@ -6,16 +6,23 @@ mod recovery;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeSet;
 use std::io::IsTerminal;
+use std::path::Path;
 
 use anyhow::bail;
+use hogman_dag::sanitize_device_name_for_render;
+use serde::Serialize;
 
-use crate::config::{mutate_config_atomic, resolve_effective_pen_arg};
+use crate::config::{HogmanConfig, mutate_config_atomic};
 use crate::ops::{
     canonical_relay_url_str, collect_directory_relay_urls, rename_member, resolve_pen,
-    set_pen_relays,
+    set_pen_relays, unix_now_secs,
 };
-use crate::state::{ClientStore, PenLifecycleStatus, SessionDeviceKeychains};
+use crate::state::{
+    ClientStore, OwnerKeyVaultStore, PenLifecycleStatus, SessionDeviceKeychains,
+    open_owner_vault_readonly,
+};
 
 use super::knock::StdApproveIo;
 use super::owner_unlock::{PasswordSource, reconcile_and_unlock_pen_record};
@@ -48,6 +55,178 @@ pub(crate) use self::recovery::{
     format_recovery_audit_summary, format_recovery_phrase_callout, run_recover_with_io,
 };
 
+/// Secret-free JSON output for `hogman pen list --json` / `hogman pens --json` (`#6101`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct PenListReport {
+    pub default_pen: Option<String>,
+    pub pens: Vec<PenListEntry>,
+}
+
+/// Summary row for one local pen in [`PenListReport`] (strictly secret-free).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct PenListEntry {
+    pub pen_slug: String,
+    pub pen_apex: String,
+    pub group_id: String,
+    pub status: String,
+    pub is_default: bool,
+    pub is_owner: bool,
+    pub member_count: usize,
+    pub share_count: usize,
+}
+
+fn sanitize_pen_list_field(raw: &str) -> String {
+    sanitize_cli_display(&sanitize_device_name_for_render(raw))
+}
+
+/// Builds a strictly local, read-only [`PenListReport`] without network calls or disk writes.
+pub(crate) fn build_pen_list_report(
+    state_dir: &Path,
+    config: &HogmanConfig,
+) -> anyhow::Result<PenListReport> {
+    let store = ClientStore::open_readonly(state_dir.to_path_buf())?;
+    let owner_vault = open_owner_vault_readonly(state_dir);
+    let now_unix = unix_now_secs();
+
+    let mut active_slugs: Vec<String> = store
+        .list_pens()
+        .into_iter()
+        .filter(|r| matches!(r.status, PenLifecycleStatus::Active))
+        .map(|r| r.pen_slug.clone())
+        .collect();
+    active_slugs.sort();
+
+    let default_pen = if active_slugs.len() == 1 {
+        Some(sanitize_pen_list_field(&active_slugs[0]))
+    } else if let Some(ref configured) = config.default_pen {
+        store
+            .find_by_slug(configured)
+            .filter(|r| matches!(r.status, PenLifecycleStatus::Active))
+            .map(|r| sanitize_pen_list_field(&r.pen_slug))
+    } else {
+        None
+    };
+
+    let mut records = store.list_pens();
+    records.sort_by(|a, b| {
+        a.pen_slug
+            .cmp(&b.pen_slug)
+            .then_with(|| a.group_id.cmp(&b.group_id))
+    });
+
+    let mut pens = Vec::with_capacity(records.len());
+    for rec in records {
+        let auth_state = store
+            .load_pen_authority_log_readonly(&rec.group_id)
+            .ok()
+            .flatten();
+        let status = match &rec.status {
+            PenLifecycleStatus::Active if rec.head_seq == 0 => "pending approval".to_owned(),
+            PenLifecycleStatus::Active => "active".to_owned(),
+            PenLifecycleStatus::Quarantined { .. } => "quarantined".to_owned(),
+            PenLifecycleStatus::Frozen { .. } => "frozen".to_owned(),
+            PenLifecycleStatus::PendingDelete { .. } => "pending delete".to_owned(),
+        };
+        let effective_pk_owner = auth_state.as_ref().map_or(rec.pk_owner, |st| st.pk_owner());
+        let is_owner = owner_vault
+            .inspect_owner_state(rec.group_id)
+            .ok()
+            .and_then(|info| info.matches_active_owner(&effective_pk_owner).ok())
+            .unwrap_or(false);
+
+        let mut member_handles: BTreeSet<String> = BTreeSet::new();
+        if let Some(ref st) = auth_state {
+            for pk in st.active_devices().keys() {
+                let raw_handle = rec
+                    .directory
+                    .as_ref()
+                    .and_then(|d| d.members.get(pk))
+                    .map(|p| p.handle.as_str())
+                    .unwrap_or("(unknown)");
+                member_handles.insert(sanitize_pen_list_field(raw_handle));
+            }
+        } else if let Some(ref dir) = rec.directory {
+            for profile in dir.members.values() {
+                member_handles.insert(sanitize_pen_list_field(&profile.handle));
+            }
+        }
+
+        let share_count =
+            super::status::collect_pen_shares_readonly(auth_state.as_ref(), rec, now_unix).len();
+        let safe_slug = sanitize_pen_list_field(&rec.pen_slug);
+        let is_default = matches!(rec.status, PenLifecycleStatus::Active)
+            && default_pen.as_deref() == Some(safe_slug.as_str());
+
+        pens.push(PenListEntry {
+            pen_slug: safe_slug,
+            pen_apex: sanitize_pen_list_field(&rec.pen_apex),
+            group_id: rec.group_id.to_hex(),
+            status,
+            is_default,
+            is_owner,
+            member_count: member_handles.len(),
+            share_count,
+        });
+    }
+
+    Ok(PenListReport { default_pen, pens })
+}
+
+/// Renders [`PenListReport`] for human terminal output.
+pub(crate) fn render_pen_list_with_color(report: &PenListReport, use_color: bool) -> String {
+    if report.pens.is_empty() {
+        return "No pens configured locally. Run `hogman init` or `hogman knock`.\n".to_owned();
+    }
+
+    let slug_width = report
+        .pens
+        .iter()
+        .map(|p| p.pen_slug.chars().count())
+        .max()
+        .unwrap_or(0)
+        .clamp(1, 20);
+    let mut out = String::new();
+    for pen in &report.pens {
+        let marker = if pen.is_default { "*" } else { " " };
+        let slug_pad = slug_width.saturating_sub(pen.pen_slug.chars().count());
+        let owner_badge = if pen.is_owner { " [Owner]" } else { "" };
+        let member_word = if pen.member_count == 1 {
+            "member"
+        } else {
+            "members"
+        };
+        let share_word = if pen.share_count == 1 {
+            "share"
+        } else {
+            "shares"
+        };
+        out.push_str(&format!(
+            "{marker} {}{}  {}{}  ({} {member_word}, {} {share_word})  {}\n",
+            super::style::pen_name(&pen.pen_slug, use_color),
+            " ".repeat(slug_pad),
+            pen.status,
+            owner_badge,
+            pen.member_count,
+            pen.share_count,
+            super::style::dim(&pen.pen_apex, use_color),
+        ));
+    }
+    out
+}
+
+pub(super) fn run_pen_list(ctx: &CliContext) -> anyhow::Result<()> {
+    let report = build_pen_list_report(&ctx.state_dir, &ctx.config)?;
+    if ctx.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!(
+            "{}",
+            render_pen_list_with_color(&report, super::style::stdout_color(ctx.json))
+        );
+    }
+    Ok(())
+}
+
 pub(super) async fn run_member(ctx: &CliContext, action: MemberCommand) -> anyhow::Result<()> {
     match action {
         MemberCommand::Rename {
@@ -58,7 +237,7 @@ pub(super) async fn run_member(ctx: &CliContext, action: MemberCommand) -> anyho
         } => {
             let mut store = ClientStore::open(ctx.state_dir.clone())?;
             let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
-            let resolved = resolve_effective_pen_arg(&store, &ctx.config, pen.as_deref(), true)?;
+            let resolved = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), true)?;
             note_implicit_pen(ctx, &resolved);
             if let Ok(rec) = resolve_pen(&store, &resolved.pen) {
                 let gid = rec.group_id;
@@ -118,6 +297,7 @@ pub(super) async fn run_member(ctx: &CliContext, action: MemberCommand) -> anyho
 
 pub(super) async fn run_pen(ctx: &CliContext, action: PenCommand) -> anyhow::Result<()> {
     match action {
+        PenCommand::List => run_pen_list(ctx),
         PenCommand::Use { slug, clear } => {
             if clear {
                 if ctx.state_dir.exists() {
@@ -189,8 +369,7 @@ pub(super) async fn run_pen(ctx: &CliContext, action: PenCommand) -> anyhow::Res
         PenCommand::Relays { pen, pen_flag } => {
             let store = ClientStore::open_readonly(ctx.state_dir.clone())?;
             let explicit = pen.or(pen_flag);
-            let resolved =
-                resolve_effective_pen_arg(&store, &ctx.config, explicit.as_deref(), true)?;
+            let resolved = ctx.resolve_effective_pen_or_pick(&store, explicit.as_deref(), true)?;
             let rec = resolve_pen(&store, &resolved.pen)?;
             let owner_signed: Vec<String> = rec
                 .owner_signed_relay_urls
@@ -266,8 +445,7 @@ pub(super) async fn run_pen(ctx: &CliContext, action: PenCommand) -> anyhow::Res
             let mut store = ClientStore::open(ctx.state_dir.clone())?;
             let keychain = SessionDeviceKeychains::open(&ctx.state_dir)?;
             let explicit = pen.or(pen_flag);
-            let resolved =
-                resolve_effective_pen_arg(&store, &ctx.config, explicit.as_deref(), true)?;
+            let resolved = ctx.resolve_effective_pen_or_pick(&store, explicit.as_deref(), true)?;
             note_implicit_pen(ctx, &resolved);
             let pen = resolved.pen;
             if let Ok(rec) = resolve_pen(&store, &pen) {

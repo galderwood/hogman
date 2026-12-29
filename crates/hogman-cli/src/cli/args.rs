@@ -84,7 +84,7 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub json: bool,
 
-    /// Show detailed protocol and service plumbing output
+    /// Show detailed protocol, service, and debug tracing output (includes pen and peer IDs; avoid pasting publicly).
     #[arg(long, global = true)]
     pub verbose: bool,
 
@@ -1728,10 +1728,25 @@ pub enum ServiceCommand {
     },
 }
 
+const WAKE_CONFIG_FILE_AFTER_HELP: &str = "\
+--config-file JSON schema (strict: unknown fields rejected, mode 0600/0400 on Unix, <= 8 KiB):
+  target_url         string (required)  Public https:// webhook URL (ASCII domain, port 443, no IP literals)
+  authorization      string (optional)  HTTP Authorization header value (1..=512 printable ASCII)
+  accept             string (optional)  HTTP Accept header value (1..=128 printable ASCII)
+  static_body        object (optional)  Static JSON object body (default {}, 2..=512 B, max depth 16)
+  min_interval_secs  integer (optional) Cooldown floor in seconds (30..=86400, default 60)
+  max_per_day        integer (optional) Daily wake cap (1..=500, default 100)
+  expires_in_days    integer (optional) Relative expiry in days (1..=365; mutually exclusive with expires_at_unix)
+  expires_at_unix    integer (optional) Absolute Unix expiry timestamp (<= 365d ahead; default 365d)
+
+Minimal example:
+  {\"target_url\":\"https://hooks.example.com/v1/wake\",\"static_body\":{}}";
+
 /// Subcommands for `hogman wake` (content-blind PO Box HTTPS wake hooks).
 #[derive(Debug, Subcommand)]
 pub enum WakeCommand {
     /// Publish a bot-signed wake hook to explicit authorized waker device(s) over PO Box direct mail.
+    #[command(after_help = WAKE_CONFIG_FILE_AFTER_HELP)]
     Publish {
         /// Pen slug or 64-hex `GroupID` (defaults to sole active pen or `config.json` `default_pen`).
         #[arg(long)]
@@ -1758,6 +1773,7 @@ pub enum WakeCommand {
     },
 
     /// Bind a local manual wake hook (`source=local_manual`) on this waker for a target bot device.
+    #[command(after_help = WAKE_CONFIG_FILE_AFTER_HELP)]
     Set {
         /// Target bot device: `@handle/device` or 64-hex `peer_id`.
         peer: String,

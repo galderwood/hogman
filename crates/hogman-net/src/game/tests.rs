@@ -502,3 +502,54 @@ async fn real_loopback_direct_path_monitor_acquires_guard_and_cleans_up_on_drop(
     client_ep.shutdown().await;
     server_ep.shutdown().await;
 }
+
+#[test]
+fn fric035_connecting_error_classifies_timeout_and_barrier_close_code() {
+    use iroh::endpoint::{ApplicationClose, ConnectionError, VarInt};
+
+    use super::direct::classify_connecting_connection_error;
+    use crate::{ALPN_GAME, NetError};
+
+    let (timeout_err, timeout_stage) =
+        classify_connecting_connection_error(ALPN_GAME, &ConnectionError::TimedOut);
+    assert!(
+        matches!(timeout_err, NetError::HandshakeTimeout),
+        "ConnectionError::TimedOut must map to NetError::HandshakeTimeout, got {timeout_err:?}"
+    );
+    assert_eq!(timeout_stage, "quic_handshake");
+    let timeout_display = timeout_err.to_string();
+    assert!(
+        timeout_display.contains("handshake timed out") && timeout_display.contains("--verbose"),
+        "HandshakeTimeout display should include actionable context: {timeout_display}"
+    );
+
+    let barrier_close = ConnectionError::ApplicationClosed(ApplicationClose {
+        error_code: VarInt::from_u32(GAME_CLOSE_CODE_BARRIER_TIMEOUT),
+        reason: b"direct-only barrier timeout".as_slice().into(),
+    });
+    let (barrier_err, barrier_stage) =
+        classify_connecting_connection_error(ALPN_GAME, &barrier_close);
+    assert!(
+        matches!(barrier_err, NetError::DirectPathRequired),
+        "GAME_CLOSE_CODE_BARRIER_TIMEOUT close must map to NetError::DirectPathRequired, got {barrier_err:?}"
+    );
+    assert_eq!(barrier_stage, "direct_barrier");
+    let barrier_display = barrier_err.to_string();
+    assert!(
+        barrier_display.contains("direct-only path barrier timed out")
+            && barrier_display.contains("NAT")
+            && barrier_display.contains("--verbose"),
+        "DirectPathRequired display should include direct-path / NAT context: {barrier_display}"
+    );
+
+    let other_close = ConnectionError::ApplicationClosed(ApplicationClose {
+        error_code: VarInt::from_u32(0x1234),
+        reason: b"other reason".as_slice().into(),
+    });
+    let (other_err, other_stage) = classify_connecting_connection_error(ALPN_GAME, &other_close);
+    assert!(
+        matches!(other_err, NetError::Connection(ref msg) if msg.contains("hogman-game/2 handshake failed")),
+        "unrelated ApplicationClosed must remain NetError::Connection, got {other_err:?}"
+    );
+    assert_eq!(other_stage, "quic_handshake");
+}

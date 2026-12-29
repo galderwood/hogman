@@ -26,7 +26,7 @@ use crate::state::{
 use super::cert_status::default_cert_status_path;
 use super::local_shares_io::{
     HostdSignalOutcome, load_local_shares_file_optional, save_local_shares_file,
-    signal_hostd_sighup,
+    signal_hostd_sighup_with_state_dir,
 };
 use super::resolve::PenTarget;
 use super::server::format_short_device_fingerprint;
@@ -881,7 +881,7 @@ async fn sign_save_upload_and_signal(
         (next_seq, false)
     };
 
-    let signal = signal_hostd_sighup(pid_path)?;
+    let signal = signal_hostd_sighup_with_state_dir(pid_path, Some(store.root_dir()))?;
     Ok(PersistHostSharesResult {
         shares_seq: next_seq,
         gmk_epoch: current_gmk_epoch,

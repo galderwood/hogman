@@ -792,6 +792,25 @@ impl Drop for DaemonLogSinkGuard {
     }
 }
 
+fn format_daemon_running_message(state_dir: &Path, sock_path: &Path) -> String {
+    #[cfg(unix)]
+    {
+        let _ = state_dir;
+        format!(
+            "Hogman daemon running (socket: {}). Press Ctrl-C to stop.",
+            sock_path.display()
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = sock_path;
+        format!(
+            "Hogman daemon running (state: {}). Press Ctrl-C to stop.",
+            state_dir.display()
+        )
+    }
+}
+
 pub(super) async fn run_daemon(
     ctx: &CliContext,
     default_sock: PathBuf,
@@ -799,14 +818,18 @@ pub(super) async fn run_daemon(
 ) -> anyhow::Result<()> {
     // Acquire the exclusive daemon lock BEFORE opening or activating `RotatingDaemonLog`
     // so a contending second daemon can never write to or rotate `daemon.log` under a live daemon.
-    let daemon_lock = DaemonLockGuard::acquire(&ctx.state_dir)?;
+    let state_dir_for_lock = ctx.state_dir.clone();
+    let daemon_lock = tokio::task::spawn_blocking(move || DaemonLockGuard::acquire(&state_dir_for_lock))
+        .await
+        .map_err(|err| anyhow::anyhow!("daemon lock acquisition task panicked: {err}"))??;
     let daemon_log = Arc::new(RotatingDaemonLog::open(&ctx.state_dir)?);
     crate::tui::tracing_sink::activate_daemon_log_sink(daemon_log);
     let _log_guard = DaemonLogSinkGuard;
 
     let sock_path = socket.unwrap_or(default_sock);
+    let running_msg = format_daemon_running_message(&ctx.state_dir, &sock_path);
     let mut cfg = DaemonConfig::new(ctx.state_dir.clone());
-    cfg.socket_path = Some(sock_path.clone());
+    cfg.socket_path = Some(sock_path);
     cfg.ipc_socket_path = Some(default_ipc_socket_path(&ctx.state_dir));
     cfg.allow_insecure_http = ctx.allow_insecure_http;
 
@@ -826,10 +849,7 @@ pub(super) async fn run_daemon(
         }
     }
 
-    println!(
-        "Hogman daemon running (socket: {}). Press Ctrl-C to stop.",
-        sock_path.display()
-    );
+    println!("{running_msg}");
     wait_for_shutdown_signal().await;
 
     daemon.shutdown_shared().await;
@@ -854,5 +874,31 @@ pub(super) async fn wait_for_shutdown_signal() {
     #[cfg(not(unix))]
     {
         let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+#[cfg(test)]
+mod daemon_startup_msg_tests {
+    use super::*;
+
+    #[test]
+    fn fric033_daemon_running_message_matches_platform() {
+        let state_dir = Path::new("hogman-state");
+        let sock_path = state_dir.join("daemon.sock");
+        let msg = format_daemon_running_message(state_dir, &sock_path);
+        #[cfg(unix)]
+        {
+            assert!(
+                msg.contains("(socket: ") && msg.contains("daemon.sock"),
+                "Unix daemon startup message must report socket path: {msg}"
+            );
+        }
+        #[cfg(not(unix))]
+        {
+            assert!(
+                msg.contains("(state: ") && !msg.contains("daemon.sock"),
+                "non-Unix daemon startup message must report state_dir instead of daemon.sock: {msg}"
+            );
+        }
     }
 }

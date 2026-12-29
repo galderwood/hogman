@@ -1295,6 +1295,8 @@ struct PersistedInboxFile {
     version: u16,
     #[serde(default)]
     shout_cursor: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_direct_poll_unix: Option<i64>,
     entries: Vec<InboxEntry>,
 }
 
@@ -1309,6 +1311,7 @@ fn read_inbox_locked(root_dir: &Path, group_id: &GroupId) -> Result<PersistedInb
         return Ok(PersistedInboxFile {
             version: 1,
             shout_cursor: 0,
+            last_direct_poll_unix: None,
             entries: Vec::new(),
         });
     };
@@ -1320,6 +1323,8 @@ fn read_inbox_locked(root_dir: &Path, group_id: &GroupId) -> Result<PersistedInb
 struct BorrowedInboxFile<'a> {
     version: u16,
     shout_cursor: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_direct_poll_unix: Option<i64>,
     entries: &'a [InboxEntry],
 }
 
@@ -1336,6 +1341,7 @@ fn serialize_inbox_bounded(
         serde_json::to_vec_pretty(&BorrowedInboxFile {
             version: inbox.version,
             shout_cursor: inbox.shout_cursor,
+            last_direct_poll_unix: inbox.last_direct_poll_unix,
             entries: slice,
         })
         .map_err(|err| CliError::Config(format!("failed serializing PO Box inbox: {err}")))
@@ -1570,6 +1576,38 @@ pub fn advance_shout_cursor(
         write_inbox_locked(store.root_dir(), group_id, &mut inbox)?;
     }
     Ok(inbox.shout_cursor)
+}
+
+/// Reads the persisted last successful direct PO Box inbox poll timestamp (Unix seconds) for
+/// `group_id` under a shared `.state.lock` (strictly read-only; returns `Ok(None)` when
+/// `inbox.json` does not exist or has never recorded a direct poll).
+pub fn get_last_direct_poll_unix_readonly(
+    state_dir: &Path,
+    group_id: &GroupId,
+) -> Result<Option<i64>> {
+    let _lock = acquire_state_lock_shared(state_dir)?;
+    Ok(read_inbox_locked(state_dir, group_id)?.last_direct_poll_unix)
+}
+
+/// Atomically persists the monotonic last successful direct PO Box inbox poll timestamp
+/// (`last_direct_poll_unix`) on `<state_dir>/pens/<group_id>/pobox/inbox.json` under an
+/// exclusive `.state.lock` (including 0-envelope syncs).
+pub fn record_last_direct_poll_unix_atomic(
+    state_dir: &Path,
+    group_id: &GroupId,
+    now_unix: i64,
+) -> Result<i64> {
+    let _lock = acquire_state_lock_exclusive(state_dir)?;
+    let mut inbox = read_inbox_locked(state_dir, group_id)?;
+    let next = inbox
+        .last_direct_poll_unix
+        .map_or(now_unix, |prev| prev.max(now_unix));
+    if inbox.last_direct_poll_unix != Some(next) || !inbox_path(state_dir, group_id).exists() {
+        inbox.version = 1;
+        inbox.last_direct_poll_unix = Some(next);
+        write_inbox_locked(state_dir, group_id, &mut inbox)?;
+    }
+    Ok(next)
 }
 
 // ---------------------------------------------------------------------------

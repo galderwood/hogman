@@ -1531,3 +1531,128 @@ async fn pen_inbound_router_enforces_256kib_send_clamp_and_routes_alpn_revocatio
     peer_b_ep.shutdown().await;
     host_ep.shutdown().await;
 }
+
+#[tokio::test]
+async fn route_table_sender_drop_fails_closed_clears_alpns_closes_send_and_fires_hook() {
+    let mut pen = TestPen::new(false);
+    let peer_sk = pen.add_device(false);
+
+    let recv_ep = bind_loopback_ep(pen.gid, &pen.host_sk).await;
+    let peer_ep = bind_loopback_ep(pen.gid, &peer_sk).await;
+
+    let routes = Arc::new(RwLock::new(LivePenRouteTable::new(
+        Vec::new(),
+        Vec::new(),
+        VerifiedAuthorityRoutes::from_authority_state(&pen.state),
+        HashMap::new(),
+    )));
+    let (routes_tx, routes_rx) = watch::channel(0u64);
+    let host_slot = Arc::new(ArcSwap::from_pointee(None));
+    let (handler, mut connected_rx) = RecordingSendHandler::new(true);
+    let cancel = CancellationToken::new();
+    let cancel_watch = cancel.clone();
+
+    let router = PenInboundRouter::start(
+        pen.gid,
+        pen.host_sk.public_key(),
+        Arc::clone(&recv_ep),
+        Arc::clone(&routes),
+        routes_rx,
+        host_slot,
+        None,
+        cancel,
+        DEFAULT_PEN_MAX_INBOUND_CONNECTIONS,
+        Arc::clone(&handler) as Arc<dyn SendConnectionHandler>,
+    );
+    router.set_send_persistent_enabled(true).unwrap();
+    assert_eq!(recv_ep.alpns(), vec![ALPN_SEND.to_vec()]);
+    assert!(router.is_send_enabled());
+
+    let recv_addr = recv_ep.local_addr().to_iroh_addr().unwrap();
+
+    // Establish a live ALPN_SEND connection and prove traffic flows before dropping routes_tx.
+    let (send_conn, _send_guard) = connect_send_direct_with_budget(
+        peer_ep.endpoint(),
+        recv_addr.clone(),
+        Duration::from_secs(3),
+    )
+    .await
+    .expect("active ALPN_SEND connection before authority feed drop");
+    let (mut tx, mut rx) = send_conn.inner().open_bi().await.unwrap();
+    let connected_pk = tokio::time::timeout(Duration::from_secs(3), connected_rx.recv())
+        .await
+        .expect("handler signal")
+        .unwrap();
+    assert_eq!(connected_pk, peer_sk.public_key());
+    tx.write_all(b"live").await.unwrap();
+    let mut echo = [0u8; 4];
+    rx.read_exact(&mut echo).await.unwrap();
+    assert_eq!(&echo, b"live");
+    assert_eq!(router.active_send_connection_count(), 1);
+    assert_eq!(handler.pen_unavailable_count.load(Ordering::SeqCst), 0);
+
+    // Drop the route-table sender -> routes_version_rx.changed() returns Err.
+    // The router MUST fail closed immediately rather than serving with a frozen ACL snapshot.
+    drop(routes_tx);
+
+    let closed = tokio::time::timeout(Duration::from_secs(3), send_conn.inner().closed())
+        .await
+        .expect("dropping route-table sender must close active ALPN_SEND immediately");
+    assert!(
+        matches!(
+            closed,
+            iroh::endpoint::ConnectionError::ApplicationClosed(ref c)
+                if c.error_code == iroh::endpoint::VarInt::from_u32(SEND_CLOSE_CODE_REVOKED)
+        ),
+        "active ALPN_SEND must close with SEND_CLOSE_CODE_REVOKED, got {closed:?}"
+    );
+
+    // Wait for router cancellation (happens-after mark_pen_unavailable + on_pen_unavailable).
+    tokio::time::timeout(Duration::from_secs(3), cancel_watch.cancelled())
+        .await
+        .expect("PenInboundRouter must cancel and exit when route-table watch closes");
+
+    assert!(
+        recv_ep.alpns().is_empty(),
+        "endpoint ALPNs must be cleared to empty when authority feed drops"
+    );
+    assert!(
+        router.active_alpns().is_empty(),
+        "router active_alpns must be empty when authority feed drops"
+    );
+    assert!(
+        !router.is_send_enabled(),
+        "router must mark send disabled when authority feed drops"
+    );
+    assert_eq!(
+        handler.pen_unavailable_count.load(Ordering::SeqCst),
+        1,
+        "on_pen_unavailable hook must fire when authority feed drops"
+    );
+
+    // Fail-closed permanence: subsequent opt-in calls cannot re-advertise ALPN_SEND.
+    let _ = router.set_send_persistent_enabled(true);
+    let _ephemeral = router.acquire_ephemeral_receive();
+    assert!(
+        recv_ep.alpns().is_empty(),
+        "subsequent send opt-in must not re-advertise ALPNs after authority feed closure"
+    );
+    assert!(!router.is_send_enabled());
+
+    // Subsequent ALPN_SEND dial must fail.
+    let redial = connect_send_direct_with_budget(
+        peer_ep.endpoint(),
+        recv_addr,
+        Duration::from_millis(500),
+    )
+    .await;
+    assert!(
+        redial.is_err(),
+        "new ALPN_SEND connections must not succeed after authority feed closure"
+    );
+
+    handler.release_all();
+    router.shutdown().await;
+    peer_ep.shutdown().await;
+    recv_ep.shutdown().await;
+}

@@ -123,6 +123,9 @@ pub enum NetError {
     #[error("UDP framing error: {0}")]
     Framing(String),
 
+    #[error("{0}")]
+    InvalidSlug(String),
+
     #[error("preflight diagnostic failed: {0}")]
     Preflight(#[from] PreflightError),
 

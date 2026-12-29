@@ -3414,12 +3414,13 @@ async fn handle_send_start(
     mut write_half: tokio::net::unix::OwnedWriteHalf,
     inner: Arc<DaemonInner>,
     server_cancel: CancellationToken,
-    _permit: OwnedSemaphorePermit,
+    permit: OwnedSemaphorePermit,
 ) {
     let daemon_cancel = inner.cancel.clone();
     let gid = match GroupId::from_hex(&group_id_hex) {
         Ok(g) => g,
         Err(err) => {
+            drop(permit);
             send_error_and_drain(
                 &mut write_half,
                 &mut reader,
@@ -3432,6 +3433,7 @@ async fn handle_send_start(
     let peer_pk = match Ed25519PublicKey::from_hex(&peer_pubkey_hex) {
         Ok(pk) => pk,
         Err(err) => {
+            drop(permit);
             send_error_and_drain(
                 &mut write_half,
                 &mut reader,
@@ -3442,6 +3444,7 @@ async fn handle_send_start(
         }
     };
     if direct_addrs.len() > MAX_GAME_IPC_DIRECT_ADDRS {
+        drop(permit);
         send_error_and_drain(
             &mut write_half,
             &mut reader,
@@ -3486,10 +3489,12 @@ async fn handle_send_start(
         match verify_res {
             Ok(Ok(pair)) => pair,
             Ok(Err(err)) => {
+                drop(permit);
                 send_error_and_drain(&mut write_half, &mut reader, &err.to_string()).await;
                 return;
             }
             Err(err) => {
+                drop(permit);
                 send_error_and_drain(
                     &mut write_half,
                     &mut reader,
@@ -3505,6 +3510,7 @@ async fn handle_send_start(
         let pens = inner.active_pens.lock().await;
         let Some(running) = pens.get(&gid) else {
             drop(pens);
+            drop(permit);
             send_error_and_drain(
                 &mut write_half,
                 &mut reader,
@@ -3532,6 +3538,7 @@ async fn handle_send_start(
             Ok(a) => a,
             Err(err) => {
                 drop(pens);
+                drop(permit);
                 send_error_and_drain(
                     &mut write_half,
                     &mut reader,
@@ -3583,6 +3590,8 @@ async fn handle_send_start(
     });
 
     let mut terminal_emitted = false;
+    let mut progress_open = true;
+    let mut send_task_finished = false;
     loop {
         tokio::select! {
             biased;
@@ -3602,8 +3611,9 @@ async fn handle_send_start(
                 send_cancel.cancel();
                 break;
             }
-            maybe_ev = progress_rx.recv() => {
+            maybe_ev = progress_rx.recv(), if progress_open => {
                 let Some(ev) = maybe_ev else {
+                    progress_open = false;
                     continue;
                 };
                 if matches!(
@@ -3623,7 +3633,9 @@ async fn handle_send_start(
                 }
             }
             res = &mut send_task => {
+                send_task_finished = true;
                 // Drain any queued progress/terminal events first.
+                let mut write_failed = false;
                 while let Ok(ev) = progress_rx.try_recv() {
                     if matches!(
                         ev,
@@ -3633,9 +3645,15 @@ async fn handle_send_start(
                     ) {
                         terminal_emitted = true;
                     }
-                    let _ = write_json_line(&mut write_half, &ev, Duration::from_secs(2)).await;
+                    if write_json_line(&mut write_half, &ev, Duration::from_secs(2))
+                        .await
+                        .is_err()
+                    {
+                        write_failed = true;
+                        break;
+                    }
                 }
-                if !terminal_emitted {
+                if !write_failed && !terminal_emitted {
                     match res {
                         Ok(Ok(outcome)) => {
                             let _ = write_json_line(
@@ -3682,7 +3700,10 @@ async fn handle_send_start(
         }
     }
     send_cancel.cancel();
-    let _ = tokio::time::timeout(Duration::from_secs(2), send_task).await;
+    if !send_task_finished {
+        let _ = tokio::time::timeout(Duration::from_secs(2), send_task).await;
+    }
+    drop(permit);
     let _ = write_half.shutdown().await;
 }
 
@@ -3864,12 +3885,13 @@ async fn handle_receive_accept(
     mut write_half: tokio::net::unix::OwnedWriteHalf,
     inner: Arc<DaemonInner>,
     server_cancel: CancellationToken,
-    _permit: OwnedSemaphorePermit,
+    permit: OwnedSemaphorePermit,
 ) {
     let daemon_cancel = inner.cancel.clone();
     let gid = match GroupId::from_hex(&group_id_hex) {
         Ok(g) => g,
         Err(err) => {
+            drop(permit);
             send_error_and_drain(
                 &mut write_half,
                 &mut reader,
@@ -3883,6 +3905,7 @@ async fn handle_receive_accept(
         .transfer_manager
         .resolve_pending_transfer_id(Some(&gid), &transfer_id_hex)
     {
+        drop(permit);
         send_error_and_drain(&mut write_half, &mut reader, &err.to_string()).await;
         return;
     }
@@ -3907,14 +3930,16 @@ async fn handle_receive_accept(
     });
 
     let mut terminal_emitted = false;
+    let mut progress_open = true;
     loop {
         tokio::select! {
             biased;
             _ = daemon_cancel.cancelled() => break,
             _ = server_cancel.cancelled() => break,
             _ = wait_for_client_disconnect(&mut reader) => break,
-            maybe_ev = progress_rx.recv() => {
+            maybe_ev = progress_rx.recv(), if progress_open => {
                 let Some(ev) = maybe_ev else {
+                    progress_open = false;
                     continue;
                 };
                 if matches!(
@@ -3932,6 +3957,7 @@ async fn handle_receive_accept(
                 }
             }
             res = &mut accept_task => {
+                let mut write_failed = false;
                 while let Ok(ev) = progress_rx.try_recv() {
                     if matches!(
                         ev,
@@ -3940,9 +3966,15 @@ async fn handle_receive_accept(
                     ) {
                         terminal_emitted = true;
                     }
-                    let _ = write_json_line(&mut write_half, &ev, Duration::from_secs(2)).await;
+                    if write_json_line(&mut write_half, &ev, Duration::from_secs(2))
+                        .await
+                        .is_err()
+                    {
+                        write_failed = true;
+                        break;
+                    }
                 }
-                if !terminal_emitted {
+                if !write_failed && !terminal_emitted {
                     match res {
                         Ok(Ok(outcome)) => {
                             let _ = write_json_line(
@@ -3988,6 +4020,7 @@ async fn handle_receive_accept(
             }
         }
     }
+    drop(permit);
     let _ = write_half.shutdown().await;
 }
 
@@ -5691,5 +5724,626 @@ mod tests {
         drop(cli_sub);
         daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[cfg(unix)]
+    struct SendIpcPairHarness {
+        root: PathBuf,
+        bob_state_dir: PathBuf,
+        bob_dest_dir: PathBuf,
+        alice_ipc: PathBuf,
+        bob_ipc: PathBuf,
+        group_id: GroupId,
+        bob_pk: Ed25519PublicKey,
+        bob_direct_addrs: Vec<SocketAddr>,
+        alice_daemon: super::super::DaemonRuntime,
+        bob_daemon: super::super::DaemonRuntime,
+    }
+
+    #[cfg(unix)]
+    impl SendIpcPairHarness {
+        async fn start(label: &str) -> Self {
+            use std::net::Ipv4Addr;
+            use std::os::unix::fs::PermissionsExt;
+
+            use hogman_dag::{
+                AddDeviceOp, AuthorityState, DirectorySnapshot, EntryHash, GeneratedRecoveryBundle,
+                GenesisOp, Gmk, HybridKemKeyPair, LogOp, MemberProfile, PROTOCOL_VERSION, SigAlg,
+                UnsignedLogEntry, WrapAlg, compute_key_commit, derive_pen_transport_key,
+                encrypt_directory, sign_device_pop, sign_genesis_freshness_attestation, wrap_gmk,
+            };
+            use url::Url;
+
+            use super::super::{DaemonConfig, DaemonRuntime};
+            use crate::ops::{load_or_init_master_seed, store_pen_gmk};
+            use crate::state::{PenClientRecord, open_device_keychains};
+
+            hogman_net::ensure_crypto_provider();
+            let mut rnd = [0u8; 6];
+            aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
+                .unwrap();
+            let root = std::env::temp_dir().join(format!("hm-isnd-{label}-{}", hex::encode(rnd)));
+            let alice_state_dir = root.join("a");
+            let bob_state_dir = root.join("b");
+            let bob_dest_dir = root.join("dl");
+            std::fs::create_dir_all(&alice_state_dir).unwrap();
+            std::fs::create_dir_all(&bob_state_dir).unwrap();
+            std::fs::create_dir_all(&bob_dest_dir).unwrap();
+            std::fs::set_permissions(&alice_state_dir, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+            std::fs::set_permissions(&bob_state_dir, std::fs::Permissions::from_mode(0o700))
+                .unwrap();
+
+            let mut alice_store = ClientStore::open(alice_state_dir.clone()).unwrap();
+            let alice_kc = open_device_keychains(&alice_state_dir).unwrap();
+            let alice_master = load_or_init_master_seed(&alice_kc).unwrap();
+
+            let mut bob_store = ClientStore::open(bob_state_dir.clone()).unwrap();
+            let bob_kc = open_device_keychains(&bob_state_dir).unwrap();
+            let bob_master = load_or_init_master_seed(&bob_kc).unwrap();
+
+            let sk_owner = Ed25519SecretKey::generate().unwrap();
+            let (group_id, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+                &sk_owner.public_key(),
+                WrapAlg::X25519MlKem768,
+            )
+            .unwrap();
+            let alice_sk = derive_pen_transport_key(&alice_master, &group_id);
+            let bob_sk = derive_pen_transport_key(&bob_master, &group_id);
+            let alice_pk = alice_sk.public_key();
+            let bob_pk = bob_sk.public_key();
+
+            let alice_kem = HybridKemKeyPair::generate().unwrap();
+            let alice_ek = alice_kem.public_key().unwrap();
+            let bob_kem = HybridKemKeyPair::generate().unwrap();
+            let bob_ek = bob_kem.public_key().unwrap();
+            let gmk = Gmk::generate().unwrap();
+
+            let mut dir = DirectorySnapshot {
+                pen_name: "Send IPC Test".to_owned(),
+                pen_slug: "sendipc".to_owned(),
+                ..Default::default()
+            };
+            dir.members.insert(
+                alice_pk,
+                MemberProfile {
+                    handle: "alice".to_owned(),
+                    device_name: "laptop".to_owned(),
+                    member_id: None,
+                },
+            );
+            dir.members.insert(
+                bob_pk,
+                MemberProfile {
+                    handle: "bob".to_owned(),
+                    device_name: "desktop".to_owned(),
+                    member_id: None,
+                },
+            );
+
+            let now_unix = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs() as i64;
+            let genesis = UnsignedLogEntry {
+                protocol_version: PROTOCOL_VERSION,
+                group_id,
+                seq: 1,
+                prev_hash: EntryHash::ZERO,
+                owner_epoch: 1,
+                recovery_epoch: 1,
+                author: sk_owner.public_key(),
+                co_signer: None,
+                sig_alg: SigAlg::Ed25519,
+                wrap_alg: Some(WrapAlg::X25519MlKem768),
+                op: LogOp::Genesis(Box::new(GenesisOp {
+                    pk_owner: sk_owner.public_key(),
+                    owner_key_alg: SigAlg::Ed25519,
+                    pk_recovery: rec_bundle.pk_recovery,
+                    recovery_key_alg: SigAlg::Ed25519,
+                    ek_recovery: rec_bundle.ek_recovery.clone(),
+                    enc_dk_recovery: rec_bundle.enc_dk_recovery.clone(),
+                    initial_device_pubkey: alice_pk,
+                    initial_device_key_alg: SigAlg::Ed25519,
+                    initial_device_ek: alice_ek.clone(),
+                    initial_device_pop: sign_device_pop(&alice_sk, &group_id, &alice_ek).unwrap(),
+                    initial_device_is_host: false,
+                    initial_device_wrap: wrap_gmk(&gmk, &alice_ek, &group_id, 1, 1, &alice_pk)
+                        .unwrap(),
+                    recovery_wrap: wrap_gmk(
+                        &gmk,
+                        &rec_bundle.ek_recovery,
+                        &group_id,
+                        1,
+                        1,
+                        &rec_bundle.pk_recovery,
+                    )
+                    .unwrap(),
+                    key_commit: compute_key_commit(&group_id, 1, 1, &gmk),
+                    directory: encrypt_directory(
+                        &gmk,
+                        &group_id,
+                        1,
+                        1,
+                        1,
+                        &sk_owner.public_key(),
+                        &dir,
+                    )
+                    .unwrap(),
+                    min_sig_alg: SigAlg::Ed25519,
+                    min_wrap_alg: WrapAlg::X25519MlKem768,
+                    freshness_attestation: sign_genesis_freshness_attestation(
+                        &rec_bundle.sk_recovery,
+                        group_id,
+                        now_unix - 60,
+                    )
+                    .unwrap(),
+                    owner_ek_hash: None,
+                })),
+            }
+            .sign(&sk_owner)
+            .unwrap();
+            let mut state = AuthorityState::from_genesis(genesis).unwrap();
+
+            let add_bob = UnsignedLogEntry {
+                protocol_version: PROTOCOL_VERSION,
+                group_id,
+                seq: state.head_seq() + 1,
+                prev_hash: state.head_hash(),
+                owner_epoch: state.owner_epoch(),
+                recovery_epoch: state.recovery_epoch(),
+                author: sk_owner.public_key(),
+                co_signer: None,
+                sig_alg: SigAlg::Ed25519,
+                wrap_alg: Some(WrapAlg::X25519MlKem768),
+                op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                    device_pubkey: bob_pk,
+                    device_key_alg: SigAlg::Ed25519,
+                    device_ek: bob_ek.clone(),
+                    device_pop: sign_device_pop(&bob_sk, &group_id, &bob_ek).unwrap(),
+                    is_host: false,
+                    device_wrap: wrap_gmk(
+                        &gmk,
+                        &bob_ek,
+                        &group_id,
+                        state.owner_epoch(),
+                        state.gmk_epoch(),
+                        &bob_pk,
+                    )
+                    .unwrap(),
+                })),
+            }
+            .sign(&sk_owner)
+            .unwrap();
+            state.apply_entry(add_bob, None).unwrap();
+
+            let reg_url = Url::parse("http://127.0.0.1:1").unwrap();
+            store_pen_gmk(&alice_kc, group_id, &gmk).unwrap();
+            store_pen_gmk(&bob_kc, group_id, &gmk).unwrap();
+
+            let make_rec = |dev_pk: Ed25519PublicKey| {
+                PenClientRecord::new_active(
+                    group_id,
+                    state.genesis_hash(),
+                    "sendipc".to_owned(),
+                    "p.example".to_owned(),
+                    dev_pk,
+                    sk_owner.public_key(),
+                    rec_bundle.pk_recovery,
+                    state.owner_epoch(),
+                    state.recovery_epoch(),
+                    state.gmk_epoch(),
+                    state.head_seq(),
+                    state.head_hash(),
+                    reg_url.clone(),
+                    Vec::new(),
+                    Some(dir.clone()),
+                )
+            };
+
+            alice_store.upsert_pen(make_rec(alice_pk)).unwrap();
+            alice_store.save_pen_authority_log(&state).unwrap();
+            bob_store.upsert_pen(make_rec(bob_pk)).unwrap();
+            bob_store.save_pen_authority_log(&state).unwrap();
+
+            let alice_ipc = default_ipc_socket_path(&alice_state_dir);
+            let bob_ipc = default_ipc_socket_path(&bob_state_dir);
+
+            let make_cfg = |state_dir: PathBuf, ipc_sock: PathBuf| {
+                let mut cfg = DaemonConfig::new(state_dir);
+                cfg.ipc_socket_path = Some(ipc_sock);
+                cfg.allow_insecure_http = true;
+                cfg.allow_relay_disabled = true;
+                cfg.sync_interval = Duration::from_secs(300);
+                cfg.bind_addrs = vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))];
+                cfg
+            };
+
+            let alice_daemon = DaemonRuntime::start(make_cfg(
+                alice_state_dir.clone(),
+                alice_ipc.clone(),
+            ))
+            .await
+            .expect("start alice daemon");
+            let bob_daemon =
+                DaemonRuntime::start(make_cfg(bob_state_dir.clone(), bob_ipc.clone()))
+                    .await
+                    .expect("start bob daemon");
+
+            let bob_direct_addrs = {
+                let pens = bob_daemon.inner.active_pens.lock().await;
+                let running = pens.get(&group_id).expect("bob pen running");
+                running.endpoint.local_addr().direct_addrs
+            };
+            assert!(
+                !bob_direct_addrs.is_empty(),
+                "bob daemon endpoint must bind a local direct address"
+            );
+
+            Self {
+                root,
+                bob_state_dir,
+                bob_dest_dir,
+                alice_ipc,
+                bob_ipc,
+                group_id,
+                bob_pk,
+                bob_direct_addrs,
+                alice_daemon,
+                bob_daemon,
+            }
+        }
+
+        async fn shutdown(self) {
+            self.alice_daemon.shutdown().await;
+            self.bob_daemon.shutdown().await;
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    #[cfg(unix)]
+    async fn drain_transfer_ipc_stream(
+        stream: &mut DaemonTransferIpcStream,
+    ) -> Vec<TransferIpcStreamEvent> {
+        let mut events = Vec::new();
+        while let Some(ev) = stream.next_event().await.expect("read transfer IPC event") {
+            events.push(ev);
+        }
+        events
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ipc_send_start_fast_error_emits_terminal_failure_and_releases_permit() {
+        let h = SendIpcPairHarness::start("sfast").await;
+        let payload_path = h.root.join("note.txt");
+        std::fs::write(&payload_path, b"hello default-off peer").unwrap();
+
+        // 1. Bob has ALPN_SEND default-OFF: `run_outbound_send` drops `progress_tx` and returns
+        //    `Err` immediately without emitting progress. `handle_send_start` MUST emit terminal
+        //    `Failed` and close cleanly with EOF in < 1 s (no biased select! livelock or panic!).
+        let events = tokio::time::timeout(Duration::from_secs(1), async {
+            let mut stream = start_send_via_daemon_ipc(
+                &h.alice_ipc,
+                h.group_id.to_hex(),
+                h.bob_pk.to_hex(),
+                h.bob_direct_addrs.clone(),
+                payload_path.clone(),
+                Some(10),
+            )
+            .await
+            .expect("send_start ack");
+            drain_transfer_ipc_stream(&mut stream).await
+        })
+        .await
+        .expect("SendStart dialing default-OFF peer must complete cleanly within 1 s");
+
+        assert!(
+            events.iter().any(|ev| matches!(
+                ev,
+                TransferIpcStreamEvent::Failed { reason, message, .. }
+                    if reason == "send_failed" && message.contains("isn't accepting files right now")
+            )),
+            "expected terminal send_failed event for default-OFF peer, got: {events:?}"
+        );
+
+        // 2. Exceed `MAX_CONCURRENT_DAEMON_SEND_OUTBOUND` sequentially via immediate fast errors
+        //    (missing source path -> `send_task` exits immediately dropping `progress_tx`): every
+        //    call MUST return terminal `Failed` + clean EOF in < 1 s and release its semaphore
+        //    permit so none ever hits the concurrency cap.
+        let missing_path = h.root.join("does-not-exist.bin");
+        for attempt in 0..(MAX_CONCURRENT_DAEMON_SEND_OUTBOUND + 2) {
+            let evs = tokio::time::timeout(Duration::from_secs(1), async {
+                let mut stream = start_send_via_daemon_ipc(
+                    &h.alice_ipc,
+                    h.group_id.to_hex(),
+                    h.bob_pk.to_hex(),
+                    h.bob_direct_addrs.clone(),
+                    missing_path.clone(),
+                    Some(10),
+                )
+                .await
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "send_outbound permit leaked before attempt {attempt} (cap {}): {err:?}",
+                        MAX_CONCURRENT_DAEMON_SEND_OUTBOUND
+                    )
+                });
+                drain_transfer_ipc_stream(&mut stream).await
+            })
+            .await
+            .unwrap_or_else(|_| panic!("SendStart fast-error attempt {attempt} hung past 1 s"));
+
+            assert!(
+                evs.iter().any(|ev| matches!(
+                    ev,
+                    TransferIpcStreamEvent::Failed { reason, .. } if reason == "send_failed"
+                )),
+                "attempt {attempt}: expected terminal Failed event, got: {evs:?}"
+            );
+        }
+
+        h.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ipc_send_start_normal_completion_streams_progress_completed_and_eof() {
+        let h = SendIpcPairHarness::start("snorm").await;
+        let payload: Vec<u8> = (0..(160 * 1024)).map(|i| (i % 251) as u8).collect();
+        let src_path = h.root.join("report.bin");
+        std::fs::write(&src_path, &payload).unwrap();
+
+        let mut listen_stream =
+            receive_listen_via_daemon_ipc(&h.bob_ipc, Some(h.group_id.to_hex()))
+                .await
+                .expect("bob receive_listen");
+
+        let mut send_stream = start_send_via_daemon_ipc(
+            &h.alice_ipc,
+            h.group_id.to_hex(),
+            h.bob_pk.to_hex(),
+            h.bob_direct_addrs.clone(),
+            src_path,
+            Some(15),
+        )
+        .await
+        .expect("alice send_start ack");
+
+        let offer = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                match listen_stream.next_event().await.expect("listen event") {
+                    Some(TransferIpcStreamEvent::OfferReceived { offer }) => break offer,
+                    Some(_) => continue,
+                    None => panic!("receive_listen closed before OfferReceived"),
+                }
+            }
+        })
+        .await
+        .expect("bob receives OfferReceived within 1 s");
+
+        let bob_ipc = h.bob_ipc.clone();
+        let gid_hex = h.group_id.to_hex();
+        let tid = offer.transfer_id.clone();
+        let dest_dir = h.bob_dest_dir.clone();
+        let accept_handle = tokio::spawn(async move {
+            let mut accept_stream = receive_accept_via_daemon_ipc(&bob_ipc, gid_hex, tid, dest_dir)
+                .await
+                .expect("bob receive_accept ack");
+            drain_transfer_ipc_stream(&mut accept_stream).await
+        });
+
+        let send_events =
+            tokio::time::timeout(Duration::from_secs(1), drain_transfer_ipc_stream(&mut send_stream))
+                .await
+                .expect("SendStart normal completion must emit progress, Completed, and EOF within 1 s");
+        let _accept_events = tokio::time::timeout(Duration::from_secs(1), accept_handle)
+            .await
+            .expect("receiver completes within 1 s")
+            .expect("receiver task join");
+
+        assert!(
+            send_events
+                .iter()
+                .any(|ev| matches!(ev, TransferIpcStreamEvent::OfferSent { .. })),
+            "expected OfferSent on SendStart stream, got: {send_events:?}"
+        );
+        assert!(
+            send_events
+                .iter()
+                .any(|ev| matches!(ev, TransferIpcStreamEvent::Progress { .. })),
+            "expected Progress on SendStart stream, got: {send_events:?}"
+        );
+        assert!(
+            send_events.iter().any(|ev| matches!(
+                ev,
+                TransferIpcStreamEvent::Completed {
+                    files_verified: 1,
+                    bytes_verified,
+                    ..
+                } if *bytes_verified == payload.len() as u64
+            )),
+            "expected terminal Completed event on SendStart stream, got: {send_events:?}"
+        );
+
+        drop(listen_stream);
+        h.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ipc_receive_accept_fast_error_emits_terminal_failure_and_releases_permit() {
+        let h = SendIpcPairHarness::start("rfast").await;
+
+        // 1. Nonexistent transfer_id: rejected cleanly before stream ack and releases permit.
+        for attempt in 0..(MAX_CONCURRENT_DAEMON_SEND_RECEIVE + 2) {
+            let res = tokio::time::timeout(
+                Duration::from_secs(1),
+                receive_accept_via_daemon_ipc(
+                    &h.bob_ipc,
+                    h.group_id.to_hex(),
+                    "deadbeef".to_owned(),
+                    h.bob_dest_dir.clone(),
+                ),
+            )
+            .await
+            .expect("ReceiveAccept unknown transfer_id must finish within 1 s");
+            assert!(
+                matches!(res, Err(DaemonIpcError::DaemonRejected(_))),
+                "attempt {attempt}: expected DaemonRejected for unknown transfer_id, got: {res:?}"
+            );
+        }
+
+        // 2. Real pending offer + failed confinement (`dest_dir == state_dir`): passes
+        //    `resolve_pending_transfer_id`, writes `ok_transfer_stream()`, spawns `accept_task`
+        //    into the `tokio::select! { biased; ... }` loop, and immediately errors dropping
+        //    `progress_tx`. Repeating > `MAX_CONCURRENT_DAEMON_SEND_RECEIVE` times proves ZERO
+        //    livelock AND deterministic `send_receive` permit release!
+        let src_path = h.root.join("payload.bin");
+        std::fs::write(&src_path, b"confinement check payload").unwrap();
+
+        let mut listen_stream =
+            receive_listen_via_daemon_ipc(&h.bob_ipc, Some(h.group_id.to_hex()))
+                .await
+                .expect("bob receive_listen");
+        let _send_stream = start_send_via_daemon_ipc(
+            &h.alice_ipc,
+            h.group_id.to_hex(),
+            h.bob_pk.to_hex(),
+            h.bob_direct_addrs.clone(),
+            src_path,
+            Some(15),
+        )
+        .await
+        .expect("alice send_start ack");
+
+        let offer = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                match listen_stream.next_event().await.expect("listen event") {
+                    Some(TransferIpcStreamEvent::OfferReceived { offer }) => break offer,
+                    Some(_) => continue,
+                    None => panic!("receive_listen closed before OfferReceived"),
+                }
+            }
+        })
+        .await
+        .expect("bob receives OfferReceived within 1 s");
+
+        for attempt in 0..(MAX_CONCURRENT_DAEMON_SEND_RECEIVE + 2) {
+            let evs = tokio::time::timeout(Duration::from_secs(1), async {
+                let mut accept_stream = receive_accept_via_daemon_ipc(
+                    &h.bob_ipc,
+                    h.group_id.to_hex(),
+                    offer.transfer_id.clone(),
+                    h.bob_state_dir.clone(),
+                )
+                .await
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "send_receive permit leaked before attempt {attempt} (cap {}): {err:?}",
+                        MAX_CONCURRENT_DAEMON_SEND_RECEIVE
+                    )
+                });
+                drain_transfer_ipc_stream(&mut accept_stream).await
+            })
+            .await
+            .unwrap_or_else(|_| panic!("ReceiveAccept fast-error attempt {attempt} hung past 1 s"));
+
+            assert!(
+                evs.iter().any(|ev| matches!(
+                    ev,
+                    TransferIpcStreamEvent::Failed { reason, .. } if reason == "receive_failed"
+                )),
+                "attempt {attempt}: expected terminal receive_failed event, got: {evs:?}"
+            );
+        }
+
+        drop(_send_stream);
+        drop(listen_stream);
+        h.shutdown().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ipc_receive_accept_normal_completion_streams_progress_completed_and_eof() {
+        let h = SendIpcPairHarness::start("rnorm").await;
+        let payload: Vec<u8> = (0..(160 * 1024)).map(|i| ((i * 7) % 251) as u8).collect();
+        let src_path = h.root.join("archive.bin");
+        std::fs::write(&src_path, &payload).unwrap();
+
+        let mut listen_stream =
+            receive_listen_via_daemon_ipc(&h.bob_ipc, Some(h.group_id.to_hex()))
+                .await
+                .expect("bob receive_listen");
+
+        let mut send_stream = start_send_via_daemon_ipc(
+            &h.alice_ipc,
+            h.group_id.to_hex(),
+            h.bob_pk.to_hex(),
+            h.bob_direct_addrs.clone(),
+            src_path,
+            Some(15),
+        )
+        .await
+        .expect("alice send_start ack");
+
+        let offer = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                match listen_stream.next_event().await.expect("listen event") {
+                    Some(TransferIpcStreamEvent::OfferReceived { offer }) => break offer,
+                    Some(_) => continue,
+                    None => panic!("receive_listen closed before OfferReceived"),
+                }
+            }
+        })
+        .await
+        .expect("bob receives OfferReceived within 1 s");
+
+        let send_drain = tokio::spawn(async move { drain_transfer_ipc_stream(&mut send_stream).await });
+
+        let accept_events = tokio::time::timeout(Duration::from_secs(1), async {
+            let mut accept_stream = receive_accept_via_daemon_ipc(
+                &h.bob_ipc,
+                h.group_id.to_hex(),
+                offer.transfer_id.clone(),
+                h.bob_dest_dir.clone(),
+            )
+            .await
+            .expect("bob receive_accept ack");
+            drain_transfer_ipc_stream(&mut accept_stream).await
+        })
+        .await
+        .expect("ReceiveAccept normal completion must emit progress, Completed, and EOF within 1 s");
+
+        let _send_events = tokio::time::timeout(Duration::from_secs(1), send_drain)
+            .await
+            .expect("sender completes within 1 s")
+            .expect("sender task join");
+
+        assert!(
+            accept_events
+                .iter()
+                .any(|ev| matches!(ev, TransferIpcStreamEvent::Progress { .. })),
+            "expected Progress on ReceiveAccept stream, got: {accept_events:?}"
+        );
+        let saved_path = accept_events
+            .iter()
+            .find_map(|ev| match ev {
+                TransferIpcStreamEvent::Completed {
+                    files_verified: 1,
+                    bytes_verified,
+                    saved_path: Some(p),
+                    collided: false,
+                    ..
+                } if *bytes_verified == payload.len() as u64 => Some(p.clone()),
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                panic!("expected terminal Completed with saved_path on ReceiveAccept stream, got: {accept_events:?}")
+            });
+        assert_eq!(std::fs::read(&saved_path).unwrap(), payload);
+
+        drop(listen_stream);
+        h.shutdown().await;
     }
 }

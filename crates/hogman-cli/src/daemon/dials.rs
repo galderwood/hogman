@@ -2184,6 +2184,39 @@ mod tests {
     }
 
     #[test]
+    fn short_dial_and_service_slug_errors_omit_udp_framing_prefix() {
+        let own_pk = sample_pk();
+        let remote_pk = sample_pk();
+        let dg = DialGuard::new();
+
+        let bad_name = LocalDialSpec::tcp(
+            "d1",
+            "api",
+            remote_pk.to_hex(),
+            "127.0.0.1:19090".parse().unwrap(),
+        );
+        let name_err = bad_name.validate(&own_pk, &dg).unwrap_err().to_string();
+        assert_eq!(
+            name_err,
+            "invalid dial name \"d1\": stream service slug must be 3..=32 chars, got 2"
+        );
+        assert!(!name_err.contains("UDP framing error:"));
+
+        let bad_svc = LocalDialSpec::tcp(
+            "web",
+            "s1",
+            remote_pk.to_hex(),
+            "127.0.0.1:19090".parse().unwrap(),
+        );
+        let svc_err = bad_svc.validate(&own_pk, &dg).unwrap_err().to_string();
+        assert_eq!(
+            svc_err,
+            "invalid dial service \"s1\": stream service slug must be 3..=32 chars, got 2"
+        );
+        assert!(!svc_err.contains("UDP framing error:"));
+    }
+
+    #[test]
     fn dials_file_roundtrip_strict_io_and_validation_invariants() {
         let mut rnd = [0u8; 6];
         aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)

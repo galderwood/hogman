@@ -1517,6 +1517,7 @@ impl HostdServer {
         );
 
         let mut quarantined = false;
+        let mut stream_reg_open = true;
         if self.external_inbound_router {
             // Daemon-owned `PenInboundRouter` exclusively owns `endpoint.endpoint().accept()`
             // and `endpoint.set_alpns(...)`. This control loop handles quarantine, cancellation,
@@ -1541,11 +1542,16 @@ impl HostdServer {
                         break;
                     }
                     _ = cancel.cancelled() => break,
-                    res = stream_reg_rx.changed() => {
-                        if res.is_ok()
-                            && let Err(err) = self.recompute_alpns()
-                        {
-                            debug!(%err, "failed recomputing hosting ALPNs after stream registry update");
+                    res = stream_reg_rx.changed(), if stream_reg_open => {
+                        match res {
+                            Ok(()) => {
+                                if let Err(err) = self.recompute_alpns() {
+                                    debug!(%err, "failed recomputing hosting ALPNs after stream registry update");
+                                }
+                            }
+                            Err(_) => {
+                                stream_reg_open = false;
+                            }
                         }
                     }
                 }
@@ -1571,11 +1577,16 @@ impl HostdServer {
                         break;
                     }
                     _ = cancel.cancelled() => break,
-                    res = stream_reg_rx.changed() => {
-                        if res.is_ok()
-                            && let Err(err) = self.recompute_alpns()
-                        {
-                            debug!(%err, "failed recomputing endpoint ALPNs after stream registry update");
+                    res = stream_reg_rx.changed(), if stream_reg_open => {
+                        match res {
+                            Ok(()) => {
+                                if let Err(err) = self.recompute_alpns() {
+                                    debug!(%err, "failed recomputing endpoint ALPNs after stream registry update");
+                                }
+                            }
+                            Err(_) => {
+                                stream_reg_open = false;
+                            }
                         }
                         continue;
                     }

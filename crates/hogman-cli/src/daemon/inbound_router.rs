@@ -584,17 +584,30 @@ impl PenInboundRouter {
     fn close_send_conns_for_peer(&self, peer_pk: &Ed25519PublicKey, code: u32, reason: &[u8]) {
         for entry in self.active_send_conns.iter() {
             if &entry.value().peer_pubkey == peer_pk {
-                entry.value().cancel.cancel();
                 entry.value().conn.close(code, reason);
+                entry.value().cancel.cancel();
             }
         }
     }
 
     fn close_all_send_conns(&self, code: u32, reason: &[u8]) {
         for entry in self.active_send_conns.iter() {
-            entry.value().cancel.cancel();
             entry.value().conn.close(code, reason);
+            entry.value().cancel.cancel();
         }
+    }
+
+    fn mark_pen_unavailable(&self, close_reason: &[u8]) {
+        {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.pen_eligible = false;
+            st.active_alpns.clear();
+            st.pq_union_cache = None;
+            let _ = self.endpoint.set_alpns(Vec::new());
+        }
+        self.close_all_send_conns(SEND_CLOSE_CODE_REVOKED, close_reason);
+        let handler: Arc<dyn SendConnectionHandler> = Arc::clone(&**self.send_handler.load());
+        handler.on_pen_unavailable(self.group_id);
     }
 
     fn is_peer_authorized_in_routes(&self, peer_pk: &Ed25519PublicKey) -> bool {
@@ -617,20 +630,19 @@ impl PenInboundRouter {
         };
         let now_eligible = new_active_members.contains(&self.local_device_pubkey);
 
-        {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if st.pen_eligible != now_eligible {
-                st.pen_eligible = now_eligible;
-                let _ = self.apply_alpns_locked(&mut st);
-            }
-        }
-
-        let handler: Arc<dyn SendConnectionHandler> = Arc::clone(&**self.send_handler.load());
-
         if !now_eligible {
-            self.close_all_send_conns(SEND_CLOSE_CODE_REVOKED, b"pen unavailable");
-            handler.on_pen_unavailable(self.group_id);
+            self.mark_pen_unavailable(b"pen unavailable");
         } else {
+            {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if !st.pen_eligible {
+                    st.pen_eligible = true;
+                    let _ = self.apply_alpns_locked(&mut st);
+                }
+            }
+
+            let handler: Arc<dyn SendConnectionHandler> = Arc::clone(&**self.send_handler.load());
+
             // Collect peers removed from active_members (from prior snapshot OR live active conns).
             let mut revoked_peers: HashSet<Ed25519PublicKey> = prev_active_members
                 .difference(&new_active_members)
@@ -676,10 +688,21 @@ impl PenInboundRouter {
                 biased;
                 _ = self.cancel.cancelled() => break,
                 res = routes_version_rx.changed() => {
-                    if res.is_ok() {
-                        self.handle_authority_update(&mut prev_active_members, &mut prev_owner_epoch);
+                    match res {
+                        Ok(()) => {
+                            self.handle_authority_update(&mut prev_active_members, &mut prev_owner_epoch);
+                            continue;
+                        }
+                        Err(_) => {
+                            warn!(
+                                group_id = %self.group_id.to_hex(),
+                                "authority route-table watch closed; failing closed and stopping inbound router"
+                            );
+                            self.mark_pen_unavailable(b"authority feed closed");
+                            self.cancel.cancel();
+                            break;
+                        }
                     }
-                    continue;
                 }
                 _ = self.host_changed_notify.notified() => {
                     hosting_alpns_rx = self.subscribe_current_host_alpns();
@@ -753,6 +776,7 @@ impl PenInboundRouter {
         // Cleanup on loop exit.
         self.close_all_send_conns(SEND_CLOSE_CODE_REVOKED, b"pen router stopped");
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.pen_eligible = false;
         st.active_alpns.clear();
         st.pq_union_cache = None;
         let _ = self.endpoint.set_alpns(Vec::new());

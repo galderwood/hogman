@@ -65,7 +65,7 @@ use crate::acme_worker::{
 };
 use crate::config::{
     HostdConfig, LocalStreamsFile, PidFileGuard, ShareConfig, TargetValidationPolicy,
-    UpstreamTarget, enforce_inline_share_policy, write_pid_file,
+    UpstreamTarget, enforce_inline_share_policy, write_pid_file_with_mode,
 };
 use crate::game_host::GameHostServer;
 use crate::http_proxy::{
@@ -501,9 +501,12 @@ impl HostdServer {
         ep_cfg.ca_mode = ca_report.to_net_ca_root_mode(config.sealed_sidecar);
 
         let pid_file_guard = match preacquired_pid_guard {
-            Some(guard) => Some(guard),
+            Some(guard) => {
+                guard.write_runtime_mode(config.sealed_sidecar)?;
+                Some(guard)
+            }
             None => match config.effective_pid_file() {
-                Some(pid_path) => Some(write_pid_file(&pid_path)?),
+                Some(pid_path) => Some(write_pid_file_with_mode(&pid_path, config.sealed_sidecar)?),
                 None => None,
             },
         };
@@ -852,7 +855,7 @@ impl HostdServer {
         let handle = self.inbound_runtime_handle();
         handle.spawn(async move {
             proxy
-                .handle_duplex_web_stream(local_peer, stream, stream_cancel)
+                .handle_self_dial_duplex_web_stream(local_peer, stream, stream_cancel)
                 .await
         })
     }

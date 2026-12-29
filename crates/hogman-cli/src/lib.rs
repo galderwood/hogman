@@ -12,6 +12,7 @@ pub mod daemon;
 pub mod dev_guard;
 pub mod doctor;
 pub mod game_client;
+pub mod manifest;
 pub mod native_host;
 pub mod net_bind;
 pub mod ops;

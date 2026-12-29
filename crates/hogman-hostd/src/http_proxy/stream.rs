@@ -159,7 +159,8 @@ impl AsyncRead for CancellableIrohBiStream {
         if self.recv_stopped.load(Ordering::Acquire) {
             // Incoming QUIC recv was explicitly stopped with STOP_SENDING while flushing
             // an HTTP/1.1 `503` response + `Connection: close`; surface clean read EOF so
-            // TLS/hyper finishes writing the 503 response cleanly without reading body bytes.
+            // TLS/hyper finishes writing the 503 response cleanly (request body is never
+            // read; bounded by QUIC/HTTP2 flow control).
             return Poll::Ready(Ok(()));
         }
         let mut guard = self.recv.lock().unwrap_or_else(|e| e.into_inner());

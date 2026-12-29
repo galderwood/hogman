@@ -583,6 +583,99 @@ pub(crate) fn atomic_write_private(target: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Atomically writes clean BOM-free UTF-8 `content` to a user-editable, secret-free file
+/// (such as `hogman export -o hogman.toml`) with **normal umask / normal user permissions**
+/// (NOT `0600` on Unix and NOT Windows owner-only `PROTECTED_DACL`), while strictly rejecting
+/// symlinks, non-regular files, and Windows reparse points at `target`.
+pub(crate) fn atomic_write_public_utf8(target: &Path, content: &str) -> Result<()> {
+    if target.as_os_str().is_empty() || target.file_name().is_none() {
+        return Err(CliError::Config(format!(
+            "invalid output file path '{}'",
+            target.display()
+        )));
+    }
+    if target.as_os_str().as_encoded_bytes().contains(&0) {
+        return Err(CliError::Config(
+            "output file path must not contain NUL bytes".to_owned(),
+        ));
+    }
+
+    let check_target_not_symlink_or_reparse = |path: &Path| -> Result<()> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(CliError::Config(format!(
+                        "refusing to overwrite symlink '{}'",
+                        path.display()
+                    )));
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+                    if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                        return Err(CliError::Config(format!(
+                            "refusing to overwrite reparse point '{}'",
+                            path.display()
+                        )));
+                    }
+                }
+                if !meta.file_type().is_file() {
+                    return Err(CliError::Config(format!(
+                        "refusing to overwrite non-regular file '{}'",
+                        path.display()
+                    )));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(CliError::Io(err)),
+        }
+        Ok(())
+    };
+
+    check_target_not_symlink_or_reparse(target)?;
+
+    if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+
+    let mut rand_suffix = [0u8; 8];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rand_suffix)
+        .map_err(|_| CliError::Config("OS CSPRNG failed generating temp filename".to_owned()))?;
+    let tmp_name = format!(
+        ".{}.tmp-{}",
+        target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("hogman-export"),
+        hex::encode(rand_suffix)
+    );
+    let tmp_path = target.with_file_name(tmp_name);
+
+    let write_res: Result<()> = (|| {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(unix_o_nofollow() | unix_o_nonblock());
+        }
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        check_target_not_symlink_or_reparse(target)?;
+        std::fs::rename(&tmp_path, target)?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
 /// Opens `<root_dir>/.state.lock` safely (`0700` parent dir, `0600` + `O_NOFOLLOW | O_NONBLOCK`
 /// on Unix, verified regular file owned by current UID with no group/other permission bits, and
 /// non-reparse-point protected Windows DACL granting Full Control strictly to

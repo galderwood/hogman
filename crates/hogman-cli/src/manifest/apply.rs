@@ -1,0 +1,1230 @@
+//! 4-phase pre-validated, single-publish, single-reload `hogman apply` reconciliation engine.
+//!
+//! Security boundary (`#5608`): operates strictly on `ClientStore` + `&dyn HotKeychainStore`
+//! (NEVER opens `OwnerKeyVault` or touches `sk_owner`).
+
+#![forbid(unsafe_code)]
+
+use std::collections::{BTreeMap, HashSet};
+use std::io::{self, IsTerminal, Write};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, bail};
+use hogman_dag::{
+    AuthorityState, Ed25519SecretKey, HostShareEntry, HostSharesPayload,
+    encrypt_and_sign_host_shares,
+};
+use hogman_hostd::config::LocalSharesFile;
+use hogman_hostd::ssrf::DialGuard;
+
+use crate::cli::sanitize_cli_display;
+#[cfg(unix)]
+use crate::daemon::{default_ipc_socket_path, is_daemon_lock_held};
+use crate::daemon::{DialBindTarget, LocalDialsFile, default_dials_file_path};
+use crate::ops::{
+    default_hostd_pid_path, default_shares_file_path, default_streams_file_path,
+    load_verified_host_context_hot_only, load_verified_pen_gmk, signal_hostd_sighup,
+};
+use crate::registry_client::RegistryClient;
+use crate::state::{
+    ClientStore, HotKeychainStore, PenClientRecord, PenLifecycleStatus, atomic_write_private,
+    canonical_share_scope_key, read_regular_file_nofollow_bounded_optional,
+    wipe_and_remove_private_file,
+};
+
+use super::schema::{MAX_MANIFEST_FILE_BYTES, parse_manifest_bytes};
+use super::validate::{
+    PenPlan, PlannedManifest, build_and_validate_pen_plan, format_apply_plan, select_target_pens,
+    validate_platform_constraints,
+};
+
+/// Options for [`apply_manifest_with_io`].
+#[derive(Debug, Clone, Default)]
+pub struct ApplyOptions {
+    /// Explicit manifest file path (defaults to exact `./hogman.toml` in CWD; never walks parents).
+    pub file: Option<PathBuf>,
+    /// Optional single-pen filter (`--pen <SLUG>`).
+    pub pen: Option<String>,
+    /// Preview plan only (zero disk writes, zero network publish).
+    pub dry_run: bool,
+    /// Pen-scoped prune (remove unlisted shares/listeners/dials in targeted pens only).
+    pub prune: bool,
+    /// Skip normal confirmation prompt (required in non-TTY mode).
+    pub yes: bool,
+    /// Explicitly authorize newly introduced / retargeted security elevations.
+    pub allow_unsafe: bool,
+    /// Skip registry sync and `SignedHostShares` upload (local-only commit).
+    pub offline: bool,
+    /// Allow loopback `http://` control-plane URLs in tests.
+    pub allow_insecure_http: bool,
+    /// Test hook: inject a Phase 3 post-publish failure after Phase 2 succeeds to test `seq+2` rollback.
+    #[cfg(test)]
+    pub fail_phase3_after_publish_for_test: Option<String>,
+}
+
+/// Interactive confirmation I/O abstraction (allows deterministic TTY and non-TTY tests).
+pub trait ApplyPromptIo {
+    fn is_tty(&self) -> bool;
+    fn print_plan(&mut self, plan_text: &str) -> anyhow::Result<()>;
+    fn prompt_confirm(&mut self, prompt: &str) -> anyhow::Result<bool>;
+}
+
+/// Production stdin/stderr TTY confirmation implementation.
+#[derive(Debug, Default)]
+pub struct StdApplyPromptIo;
+
+impl ApplyPromptIo for StdApplyPromptIo {
+    fn is_tty(&self) -> bool {
+        io::stdin().is_terminal() && io::stderr().is_terminal()
+    }
+
+    fn print_plan(&mut self, plan_text: &str) -> anyhow::Result<()> {
+        let mut stderr = io::stderr();
+        write!(stderr, "{plan_text}")?;
+        stderr.flush()?;
+        Ok(())
+    }
+
+    fn prompt_confirm(&mut self, prompt: &str) -> anyhow::Result<bool> {
+        let mut stderr = io::stderr();
+        write!(stderr, "{prompt}")?;
+        stderr.flush()?;
+        let mut line = String::new();
+        io::stdin().read_line(&mut line)?;
+        let ans = line.trim().to_ascii_lowercase();
+        Ok(matches!(ans.as_str(), "y" | "yes"))
+    }
+}
+
+/// Final outcome of applying one pen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplyPenStatus {
+    Applied,
+    Unchanged,
+    Failed,
+    Skipped,
+}
+
+impl ApplyPenStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Applied => "applied",
+            Self::Unchanged => "unchanged",
+            Self::Failed => "failed",
+            Self::Skipped => "skipped",
+        }
+    }
+}
+
+/// Per-pen execution summary in [`ApplyReport`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApplyPenOutcome {
+    pub pen_slug: String,
+    pub status: ApplyPenStatus,
+    pub message: String,
+    pub published_seq: Option<u64>,
+    pub registry_ahead: bool,
+}
+
+/// Full structured report returned by [`apply_manifest_with_io`].
+#[derive(Debug, Clone)]
+pub struct ApplyReport {
+    pub plan: PlannedManifest,
+    pub plan_text: String,
+    pub dry_run: bool,
+    pub declined: bool,
+    pub outcomes: Vec<ApplyPenOutcome>,
+}
+
+impl ApplyReport {
+    pub fn has_failure(&self) -> bool {
+        self.outcomes
+            .iter()
+            .any(|o| o.status == ApplyPenStatus::Failed)
+    }
+
+    /// Formats the deterministic per-pen status table (`@swinherd` `#6204` Q4).
+    pub fn format_status_table(&self) -> String {
+        let mut out = String::new();
+        out.push_str("\nApply summary:\n");
+        let mut live_pens = Vec::new();
+        for o in &self.outcomes {
+            out.push_str(&format!(
+                "  {:<20} {:<10} {}\n",
+                sanitize_cli_display(&o.pen_slug),
+                o.status.as_str(),
+                o.message
+            ));
+            if o.status == ApplyPenStatus::Applied {
+                live_pens.push(o.pen_slug.as_str());
+            }
+        }
+        if self.has_failure() && !live_pens.is_empty() {
+            out.push_str(&format!(
+                "Note: earlier pen(s) already live: {} (no cross-pen rollback performed; fix the failing pen and re-run `hogman apply`).\n",
+                live_pens.join(", ")
+            ));
+        }
+        out
+    }
+}
+
+struct PenRuntimeContext {
+    plan: PenPlan,
+    rec: PenClientRecord,
+    sk_host: Ed25519SecretKey,
+    state: AuthorityState,
+    client_opt: Option<RegistryClient>,
+}
+
+/// Executes the 4-phase declarative `hogman apply` workflow using strictly `ClientStore` +
+/// `&dyn HotKeychainStore` (zero `OwnerKeyVault` access).
+pub async fn apply_manifest_with_io(
+    state_dir: &Path,
+    keychain: &dyn HotKeychainStore,
+    opts: &ApplyOptions,
+    prompt_io: &mut dyn ApplyPromptIo,
+) -> anyhow::Result<ApplyReport> {
+    // --- Phase 0: Safe read, BOM sniff, parse, platform & sealed-sidecar gates, diff & elevation ---
+    let manifest_path = opts
+        .file
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("hogman.toml"));
+
+    let raw_bytes =
+        read_regular_file_nofollow_bounded_optional(&manifest_path, MAX_MANIFEST_FILE_BYTES)
+            .with_context(|| {
+                format!(
+                    "failed reading manifest '{}' safely",
+                    manifest_path.display()
+                )
+            })?
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "manifest file '{}' not found (hogman apply reads only the explicit path or ./hogman.toml in the current directory)",
+                    manifest_path.display()
+                )
+            })?;
+
+    let manifest = parse_manifest_bytes(&raw_bytes)?;
+    let selected_pens = select_target_pens(&manifest, opts.pen.as_deref())?;
+
+    // Windows fail-closed scope (zero registry PUT, zero local writes).
+    validate_platform_constraints(&manifest, &selected_pens, cfg!(not(unix)))?;
+
+    let canonical_manifest_path =
+        std::fs::canonicalize(&manifest_path).unwrap_or_else(|_| manifest_path.clone());
+
+    let mut store = if opts.dry_run {
+        ClientStore::open_readonly(state_dir.to_path_buf())?
+    } else {
+        ClientStore::open(state_dir.to_path_buf())?
+    };
+
+    // Determine whether `hogman daemon` `ipc.sock` is currently active on Unix.
+    #[cfg(unix)]
+    let ipc_sock_path = default_ipc_socket_path(state_dir);
+    #[cfg(unix)]
+    let ipc_active = ipc_sock_path.exists() && is_daemon_lock_held(state_dir);
+    #[cfg(not(unix))]
+    let ipc_active = false;
+
+    // Collect existing dial binds/counts from UNTOUCHED pens (so MAX_PERSISTENT_DIALS_TOTAL = 64
+    // and cross-pen bind uniqueness are enforced across the whole machine in Phase 0!).
+    let selected_set: HashSet<&str> = selected_pens.iter().map(String::as_str).collect();
+    let mut untouched_dial_binds: HashSet<DialBindTarget> = HashSet::new();
+    let mut untouched_dial_count: usize = 0;
+    for rec in store.list_pens() {
+        if !matches!(rec.status, PenLifecycleStatus::Active) {
+            continue;
+        }
+        if selected_set.contains(rec.pen_slug.as_str()) {
+            continue;
+        }
+        let dials_path = default_dials_file_path(state_dir, &rec.group_id);
+        if let Some(df) = LocalDialsFile::load_from_file_optional(&dials_path)? {
+            untouched_dial_count = untouched_dial_count.saturating_add(df.dials.len());
+            let dg = DialGuard::new();
+            if let Ok(validated) = df.validate_entries(&rec.device_pubkey, &dg) {
+                for vd in validated {
+                    untouched_dial_binds.insert(vd.bind);
+                }
+            }
+        }
+    }
+
+    // Track cumulative dial binds/counts across earlier targeted pens in this same manifest!
+    let mut cumulative_dial_binds = untouched_dial_binds;
+    let mut cumulative_dial_count = untouched_dial_count;
+
+    let mut pen_contexts: Vec<PenRuntimeContext> = Vec::with_capacity(selected_pens.len());
+    let mut plans_for_display: Vec<PenPlan> = Vec::with_capacity(selected_pens.len());
+
+    for pen_slug in &selected_pens {
+        let pen_manifest = manifest
+            .pens
+            .get(pen_slug)
+            .expect("selected pen must exist in manifest");
+
+        // In `--dry-run` mode, stay strictly read-only with ZERO network calls, ZERO disk writes,
+        // and ZERO `.state.lock` / keychain mutations.
+        let (rec, sk_host_opt, state, client_opt) = if opts.dry_run {
+            let rec = crate::ops::resolve_pen(&store, pen_slug)?.clone();
+            if rec.is_quarantined() {
+                bail!(
+                    "pen '{}' is quarantined; run `hogman recover --pen {}` to recover ownership first",
+                    rec.pen_slug,
+                    rec.pen_slug
+                );
+            }
+            if !matches!(rec.status, PenLifecycleStatus::Active) {
+                bail!("pen '{}' is not active", rec.pen_slug);
+            }
+            let st = store
+                .load_pen_authority_log(&rec.group_id)?
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "no verified local authority log found for pen '{}'",
+                        rec.pen_slug
+                    )
+                })?;
+            if st.is_frozen() {
+                bail!("pen '{}' is frozen due to a security conflict", rec.pen_slug);
+            }
+            if st.is_pending_delete() {
+                bail!("pen '{}' is pending deletion", rec.pen_slug);
+            }
+            (rec, None, st, None)
+        } else {
+            let (rec, sk_host, st, client_opt) = load_verified_host_context_hot_only(
+                &mut store,
+                keychain,
+                pen_slug,
+                false,
+                opts.offline,
+                opts.allow_insecure_http,
+            )
+            .await?;
+            (rec, Some(sk_host), st, client_opt)
+        };
+
+        let plan = build_and_validate_pen_plan(
+            state_dir,
+            &rec,
+            &state,
+            pen_manifest,
+            opts.prune,
+            ipc_active,
+            &cumulative_dial_binds,
+            cumulative_dial_count,
+        )?;
+
+        if plan.requires_host_active && !state.is_host_active(&rec.device_pubkey) {
+            bail!(
+                "Hosting is not enabled on this computer for pen '{pen_slug}' (required to serve shares or listeners; dials-only pens do not require hosting)."
+            );
+        }
+
+        // Accumulate this pen's validated desired dials for cross-pen collision checks against
+        // subsequent pens in the same multi-pen manifest.
+        let dg = DialGuard::new();
+        for vd in plan
+            .desired_dials_file
+            .validate_entries(&rec.device_pubkey, &dg)?
+        {
+            cumulative_dial_binds.insert(vd.bind);
+        }
+        cumulative_dial_count =
+            cumulative_dial_count.saturating_add(plan.desired_dials_file.dials.len());
+
+        plans_for_display.push(plan.clone());
+        if let Some(sk_host) = sk_host_opt {
+            pen_contexts.push(PenRuntimeContext {
+                plan,
+                rec,
+                sk_host,
+                state,
+                client_opt,
+            });
+        }
+    }
+
+    let planned = PlannedManifest {
+        manifest_display_path: canonical_manifest_path,
+        prune: opts.prune,
+        pens: plans_for_display,
+    };
+    let plan_text = format_apply_plan(&planned);
+
+    if opts.dry_run {
+        let outcomes = planned
+            .pens
+            .iter()
+            .map(|p| ApplyPenOutcome {
+                pen_slug: p.pen_slug.clone(),
+                status: if p.has_any_change() {
+                    ApplyPenStatus::Skipped
+                } else {
+                    ApplyPenStatus::Unchanged
+                },
+                message: if p.has_any_change() {
+                    "dry-run (no changes written)".to_owned()
+                } else {
+                    "unchanged".to_owned()
+                },
+                published_seq: None,
+                registry_ahead: false,
+            })
+            .collect();
+        return Ok(ApplyReport {
+            plan: planned,
+            plan_text,
+            dry_run: true,
+            declined: false,
+            outcomes,
+        });
+    }
+
+    if !planned.has_any_change() {
+        let outcomes = planned
+            .pens
+            .iter()
+            .map(|p| ApplyPenOutcome {
+                pen_slug: p.pen_slug.clone(),
+                status: ApplyPenStatus::Unchanged,
+                message: "unchanged".to_owned(),
+                published_seq: None,
+                registry_ahead: false,
+            })
+            .collect();
+        return Ok(ApplyReport {
+            plan: planned,
+            plan_text,
+            dry_run: false,
+            declined: false,
+            outcomes,
+        });
+    }
+
+    // --- Confirmation & Widened Elevation Gate ---
+    let elevations = planned.all_elevations();
+    let is_tty = prompt_io.is_tty();
+    if !is_tty {
+        if !opts.yes {
+            bail!(
+                "non-interactive mode requires --yes to apply changes (use --dry-run to preview)"
+            );
+        }
+        if !elevations.is_empty() && !opts.allow_unsafe {
+            let flags: Vec<String> = elevations
+                .iter()
+                .map(|e| format!("{}/{} ({})", e.pen_slug, e.resource, e.flag.as_str()))
+                .collect();
+            bail!(
+                "manifest introduces security-sensitive elevation(s): {}; pass both --yes and --allow-unsafe to apply non-interactively",
+                flags.join(", ")
+            );
+        }
+    } else if !elevations.is_empty() && !opts.allow_unsafe {
+        prompt_io.print_plan(&plan_text)?;
+        let confirmed = prompt_io.prompt_confirm(
+            "Manifest introduces security-sensitive elevation(s) listed above. Apply anyway? [y/N] ",
+        )?;
+        if !confirmed {
+            return Ok(ApplyReport {
+                plan: planned,
+                plan_text,
+                dry_run: false,
+                declined: true,
+                outcomes: Vec::new(),
+            });
+        }
+    } else if !opts.yes {
+        prompt_io.print_plan(&plan_text)?;
+        let confirmed = prompt_io.prompt_confirm("Apply these changes? [y/N] ")?;
+        if !confirmed {
+            return Ok(ApplyReport {
+                plan: planned,
+                plan_text,
+                dry_run: false,
+                declined: true,
+                outcomes: Vec::new(),
+            });
+        }
+    }
+
+    // --- Phases 1, 2, 3 per pen in deterministic sorted order (stop-and-report on first failure) ---
+    let mut outcomes: Vec<ApplyPenOutcome> = Vec::with_capacity(pen_contexts.len());
+    let mut stop_remaining = false;
+
+    for ctx in pen_contexts {
+        if stop_remaining {
+            outcomes.push(ApplyPenOutcome {
+                pen_slug: ctx.plan.pen_slug.clone(),
+                status: ApplyPenStatus::Skipped,
+                message: "skipped after earlier pen failure".to_owned(),
+                published_seq: None,
+                registry_ahead: false,
+            });
+            continue;
+        }
+        if !ctx.plan.has_any_change() {
+            outcomes.push(ApplyPenOutcome {
+                pen_slug: ctx.plan.pen_slug.clone(),
+                status: ApplyPenStatus::Unchanged,
+                message: "unchanged".to_owned(),
+                published_seq: None,
+                registry_ahead: false,
+            });
+            continue;
+        }
+
+        let outcome = apply_single_pen(
+            state_dir,
+            &mut store,
+            keychain,
+            ctx,
+            ipc_active,
+            opts,
+        )
+        .await;
+        if outcome.status == ApplyPenStatus::Failed {
+            stop_remaining = true;
+        }
+        outcomes.push(outcome);
+    }
+
+    Ok(ApplyReport {
+        plan: planned,
+        plan_text,
+        dry_run: false,
+        declined: false,
+        outcomes,
+    })
+}
+
+async fn apply_single_pen(
+    state_dir: &Path,
+    store: &mut ClientStore,
+    keychain: &dyn HotKeychainStore,
+    ctx: PenRuntimeContext,
+    ipc_active: bool,
+    opts: &ApplyOptions,
+) -> ApplyPenOutcome {
+    let pen_slug = ctx.plan.pen_slug.clone();
+    let gid = ctx.plan.group_id;
+    let device_pubkey = ctx.plan.device_pubkey;
+    let current_gmk_epoch = ctx.state.gmk_epoch();
+
+    // --- Phase 1: Pre-Publish Live Daemon Validation (`ValidatePenConfig`) ---
+    #[cfg(unix)]
+    let daemon_ipc_sock = if ipc_active {
+        let sock = default_ipc_socket_path(state_dir);
+        match crate::daemon::validate_pen_config_via_daemon_ipc(
+            &sock,
+            gid.to_hex(),
+            ctx.plan.desired_shares_file.shares.clone(),
+            ctx.plan.desired_streams_file.streams.clone(),
+            ctx.plan.desired_dials_file.dials.clone(),
+        )
+        .await
+        {
+            Ok(()) => Some(sock),
+            Err(crate::daemon::DaemonIpcError::DaemonRejected(reason)) => {
+                return ApplyPenOutcome {
+                    pen_slug,
+                    status: ApplyPenStatus::Failed,
+                    message: format!("rejected by hogman daemon pre-publish validation: {reason}"),
+                    published_seq: None,
+                    registry_ahead: false,
+                };
+            }
+            Err(crate::daemon::DaemonIpcError::LocalIpc(reason)) => {
+                // Fail closed if daemon.lock is actively held so we never silently bypass live validation.
+                if is_daemon_lock_held(state_dir) {
+                    return ApplyPenOutcome {
+                        pen_slug,
+                        status: ApplyPenStatus::Failed,
+                        message: format!(
+                            "failed pre-publish validation against running hogman daemon: {reason}"
+                        ),
+                        published_seq: None,
+                        registry_ahead: false,
+                    };
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
+    #[cfg(not(unix))]
+    let _ = ipc_active;
+
+    // --- Phase 2: Single Idempotent `SignedHostShares` Publish (outside `.state.lock`) ---
+    let mut published_seq: Option<u64> = None;
+    let mut expected_gmk_epoch = ctx.rec.gmk_epoch;
+    let mut expected_local_seq = ctx.rec.local_host_shares_seq;
+    let mut prior_entries_for_rollback: Vec<HostShareEntry> = Vec::new();
+    let mut gmk_for_rollback: Option<hogman_dag::Gmk> = None;
+
+    if ctx.plan.published_metadata_changed && !opts.offline {
+        let Some(ref client) = ctx.client_opt else {
+            return ApplyPenOutcome {
+                pen_slug,
+                status: ApplyPenStatus::Failed,
+                message: "registry client unavailable while online publish is required".to_owned(),
+                published_seq: None,
+                registry_ahead: false,
+            };
+        };
+        let gmk = match load_verified_pen_gmk(keychain, &ctx.state) {
+            Ok(g) => g,
+            Err(err) => {
+                return ApplyPenOutcome {
+                    pen_slug,
+                    status: ApplyPenStatus::Failed,
+                    message: format!("failed loading pen GMK: {err}"),
+                    published_seq: None,
+                    registry_ahead: false,
+                };
+            }
+        };
+
+        let prep = store.inspect_pen_locked(&gid, |current_rec, _root_dir| {
+            if !matches!(current_rec.status, PenLifecycleStatus::Active) {
+                return Err(crate::CliError::Config(format!(
+                    "pen '{}' is not active; refusing to publish host shares",
+                    current_rec.pen_slug
+                )));
+            }
+            if current_rec.owner_epoch == ctx.state.owner_epoch()
+                && current_gmk_epoch < current_rec.gmk_epoch
+            {
+                return Err(crate::CliError::Config(format!(
+                    "host shares GMK epoch {} is behind pinned gmk_epoch {}",
+                    current_gmk_epoch, current_rec.gmk_epoch
+                )));
+            }
+            let exp_epoch = current_rec.gmk_epoch;
+            let exp_seq = current_rec.local_host_shares_seq;
+
+            let mut preview_rec = current_rec.clone();
+            if preview_rec.gmk_epoch != current_gmk_epoch {
+                preview_rec.reset_host_shares_for_new_epoch();
+            }
+            let prev_entries = preview_rec
+                .cached_host_shares
+                .get(&device_pubkey)
+                .cloned()
+                .unwrap_or_default();
+            let pinned_same_epoch = preview_rec
+                .host_shares_pins
+                .get(&device_pubkey)
+                .is_some_and(|(ep, _)| *ep == current_gmk_epoch);
+            if pinned_same_epoch && prev_entries == ctx.plan.desired_host_entries {
+                return Ok((exp_epoch, exp_seq, prev_entries, None));
+            }
+            let prev_seq = {
+                let pinned_seq = preview_rec
+                    .host_shares_pins
+                    .get(&device_pubkey)
+                    .filter(|(ep, _)| *ep == current_gmk_epoch)
+                    .map_or(0, |(_, s)| *s);
+                preview_rec.local_host_shares_seq.max(pinned_seq)
+            };
+            let seq_next = prev_seq
+                .checked_add(1)
+                .ok_or_else(|| crate::CliError::Config("shares_seq overflow".to_owned()))?;
+            let payload = HostSharesPayload {
+                group_id: gid,
+                host_pubkey: device_pubkey,
+                gmk_epoch: current_gmk_epoch,
+                shares_seq: seq_next,
+                shares: ctx.plan.desired_host_entries.clone(),
+            };
+            let signed = encrypt_and_sign_host_shares(&gmk, &ctx.sk_host, &payload)
+                .map_err(|e| crate::CliError::Config(e.to_string()))?;
+            Ok((exp_epoch, exp_seq, prev_entries, Some((seq_next, signed))))
+        });
+
+        let (exp_epoch, exp_seq, prev_entries, to_upload) = match prep {
+            Ok(v) => v,
+            Err(err) => {
+                return ApplyPenOutcome {
+                    pen_slug,
+                    status: ApplyPenStatus::Failed,
+                    message: format!("failed preparing SignedHostShares publish: {err}"),
+                    published_seq: None,
+                    registry_ahead: false,
+                };
+            }
+        };
+        expected_gmk_epoch = exp_epoch;
+        expected_local_seq = exp_seq;
+        prior_entries_for_rollback = prev_entries;
+
+        if let Some((seq_next, signed)) = to_upload {
+            if let Err(err) = client.put_host_shares(&ctx.sk_host, &gid, &signed).await {
+                return ApplyPenOutcome {
+                    pen_slug,
+                    status: ApplyPenStatus::Failed,
+                    message: format!("registry PUT /host-shares failed (local disk untouched): {err}"),
+                    published_seq: None,
+                    registry_ahead: false,
+                };
+            }
+            published_seq = Some(seq_next);
+            gmk_for_rollback = Some(gmk);
+        }
+    }
+
+    // --- Phase 3: Snapshot previous local files, single `.state.lock` atomic commit, reload ---
+    let shares_path = default_shares_file_path(state_dir, &gid);
+    let streams_path = default_streams_file_path(state_dir, &gid);
+    let dials_path = default_dials_file_path(state_dir, &gid);
+    let pid_path = ctx
+        .plan
+        .standalone_hostd
+        .as_ref()
+        .map(|s| s.pid_path.clone())
+        .unwrap_or_else(|| default_hostd_pid_path(&shares_path));
+
+    let prev_shares_bytes = match read_optional_existing_bytes(&shares_path) {
+        Ok(b) => b,
+        Err(err) => {
+            return run_phase3_rollback(
+                store,
+                &ctx,
+                &shares_path,
+                &streams_path,
+                &dials_path,
+                None,
+                None,
+                None,
+                published_seq,
+                &prior_entries_for_rollback,
+                gmk_for_rollback.as_ref(),
+                #[cfg(unix)]
+                daemon_ipc_sock.as_deref(),
+                format!("failed snapshotting shares.json before commit: {err}"),
+            )
+            .await;
+        }
+    };
+    let prev_streams_bytes = match read_optional_existing_bytes(&streams_path) {
+        Ok(b) => b,
+        Err(err) => {
+            return run_phase3_rollback(
+                store,
+                &ctx,
+                &shares_path,
+                &streams_path,
+                &dials_path,
+                prev_shares_bytes.as_deref(),
+                None,
+                None,
+                published_seq,
+                &prior_entries_for_rollback,
+                gmk_for_rollback.as_ref(),
+                #[cfg(unix)]
+                daemon_ipc_sock.as_deref(),
+                format!("failed snapshotting streams.json before commit: {err}"),
+            )
+            .await;
+        }
+    };
+    let prev_dials_bytes = match read_optional_existing_bytes(&dials_path) {
+        Ok(b) => b,
+        Err(err) => {
+            return run_phase3_rollback(
+                store,
+                &ctx,
+                &shares_path,
+                &streams_path,
+                &dials_path,
+                prev_shares_bytes.as_deref(),
+                prev_streams_bytes.as_deref(),
+                None,
+                published_seq,
+                &prior_entries_for_rollback,
+                gmk_for_rollback.as_ref(),
+                #[cfg(unix)]
+                daemon_ipc_sock.as_deref(),
+                format!("failed snapshotting dials.json before commit: {err}"),
+            )
+            .await;
+        }
+    };
+
+    #[cfg(test)]
+    if let Some(ref injected_err) = opts.fail_phase3_after_publish_for_test {
+        return run_phase3_rollback(
+            store,
+            &ctx,
+            &shares_path,
+            &streams_path,
+            &dials_path,
+            prev_shares_bytes.as_deref(),
+            prev_streams_bytes.as_deref(),
+            prev_dials_bytes.as_deref(),
+            published_seq,
+            &prior_entries_for_rollback,
+            gmk_for_rollback.as_ref(),
+            #[cfg(unix)]
+            daemon_ipc_sock.as_deref(),
+            injected_err.clone(),
+        )
+        .await;
+    }
+
+    let dials_bytes = match serde_json::to_vec_pretty(&ctx.plan.desired_dials_file) {
+        Ok(b) => b,
+        Err(err) => {
+            return run_phase3_rollback(
+                store,
+                &ctx,
+                &shares_path,
+                &streams_path,
+                &dials_path,
+                prev_shares_bytes.as_deref(),
+                prev_streams_bytes.as_deref(),
+                prev_dials_bytes.as_deref(),
+                published_seq,
+                &prior_entries_for_rollback,
+                gmk_for_rollback.as_ref(),
+                #[cfg(unix)]
+                daemon_ipc_sock.as_deref(),
+                format!("failed serializing dials.json: {err}"),
+            )
+            .await;
+        }
+    };
+    let shares_bytes = match serde_json::to_vec_pretty(&ctx.plan.desired_shares_file) {
+        Ok(b) => b,
+        Err(err) => {
+            return run_phase3_rollback(
+                store,
+                &ctx,
+                &shares_path,
+                &streams_path,
+                &dials_path,
+                prev_shares_bytes.as_deref(),
+                prev_streams_bytes.as_deref(),
+                prev_dials_bytes.as_deref(),
+                published_seq,
+                &prior_entries_for_rollback,
+                gmk_for_rollback.as_ref(),
+                #[cfg(unix)]
+                daemon_ipc_sock.as_deref(),
+                format!("failed serializing shares.json: {err}"),
+            )
+            .await;
+        }
+    };
+    let streams_bytes = match serde_json::to_vec_pretty(&ctx.plan.desired_streams_file) {
+        Ok(b) => b,
+        Err(err) => {
+            return run_phase3_rollback(
+                store,
+                &ctx,
+                &shares_path,
+                &streams_path,
+                &dials_path,
+                prev_shares_bytes.as_deref(),
+                prev_streams_bytes.as_deref(),
+                prev_dials_bytes.as_deref(),
+                published_seq,
+                &prior_entries_for_rollback,
+                gmk_for_rollback.as_ref(),
+                #[cfg(unix)]
+                daemon_ipc_sock.as_deref(),
+                format!("failed serializing streams.json: {err}"),
+            )
+            .await;
+        }
+    };
+
+    let write_dials = ctx.plan.dials_changed
+        || (prev_dials_bytes.is_none() && !ctx.plan.desired_dials_file.dials.is_empty());
+    let write_shares = ctx.plan.shares_changed
+        || (prev_shares_bytes.is_none() && !ctx.plan.desired_shares_file.shares.is_empty());
+    let write_streams = ctx.plan.streams_changed
+        || (prev_streams_bytes.is_none() && !ctx.plan.desired_streams_file.streams.is_empty());
+
+    let commit_res = store.mutate_pen_with_log_if_current_and_locked_post_commit(
+        &gid,
+        &ctx.state,
+        |updated_rec| {
+            if !matches!(updated_rec.status, PenLifecycleStatus::Active) {
+                return Err(crate::CliError::Config(format!(
+                    "pen '{}' is not active; refusing to commit",
+                    updated_rec.pen_slug
+                )));
+            }
+            if updated_rec.owner_epoch == ctx.state.owner_epoch()
+                && current_gmk_epoch < updated_rec.gmk_epoch
+            {
+                return Err(crate::CliError::Config(format!(
+                    "host shares GMK epoch {} is behind pinned gmk_epoch {}",
+                    current_gmk_epoch, updated_rec.gmk_epoch
+                )));
+            }
+            if published_seq.is_some() {
+                let seq_matches = (updated_rec.gmk_epoch == expected_gmk_epoch
+                    && updated_rec.local_host_shares_seq == expected_local_seq)
+                    || (expected_gmk_epoch < current_gmk_epoch
+                        && updated_rec.gmk_epoch == current_gmk_epoch
+                        && updated_rec.local_host_shares_seq == 0);
+                if !seq_matches {
+                    return Err(crate::CliError::Config(format!(
+                        "concurrent host shares update detected while uploading to registry (expected epoch={expected_gmk_epoch} seq={expected_local_seq}, found epoch={} seq={})",
+                        updated_rec.gmk_epoch, updated_rec.local_host_shares_seq
+                    )));
+                }
+            }
+            if updated_rec.gmk_epoch != current_gmk_epoch {
+                updated_rec.reset_host_shares_for_new_epoch();
+            }
+            if ctx.state.owner_epoch() > updated_rec.owner_epoch
+                || (ctx.state.owner_epoch() == updated_rec.owner_epoch
+                    && ctx.state.head_seq() >= updated_rec.head_seq)
+            {
+                updated_rec.record_verified_authority_head(&ctx.state);
+                updated_rec.owner_epoch = ctx.state.owner_epoch();
+                updated_rec.is_host = ctx.state.is_host_active(&device_pubkey);
+            }
+            updated_rec.gmk_epoch = current_gmk_epoch;
+            Ok(())
+        },
+        |updated_rec, _root_dir| {
+            // Write dials -> shares -> streams atomically via atomic_write_private (0600 / Windows PROTECTED_DACL).
+            let mut wrote_dials = false;
+            let mut wrote_shares = false;
+            if write_dials {
+                atomic_write_private(&dials_path, &dials_bytes)?;
+                wrote_dials = true;
+            }
+            if write_shares
+                && let Err(err) = atomic_write_private(&shares_path, &shares_bytes)
+            {
+                if wrote_dials {
+                    let _ = restore_file_bytes(&dials_path, prev_dials_bytes.as_deref());
+                }
+                return Err(err);
+            } else if write_shares {
+                wrote_shares = true;
+            }
+            if write_streams
+                && let Err(err) = atomic_write_private(&streams_path, &streams_bytes)
+            {
+                if wrote_shares {
+                    let _ = restore_file_bytes(&shares_path, prev_shares_bytes.as_deref());
+                }
+                if wrote_dials {
+                    let _ = restore_file_bytes(&dials_path, prev_dials_bytes.as_deref());
+                }
+                return Err(err);
+            }
+
+            // Persist local host shares sequence & pins when metadata changed (online OR offline).
+            let effective_seq = if let Some(seq_next) = published_seq {
+                Some(seq_next)
+            } else if ctx.plan.published_metadata_changed && opts.offline {
+                let pinned_seq = updated_rec
+                    .host_shares_pins
+                    .get(&device_pubkey)
+                    .filter(|(ep, _)| *ep == current_gmk_epoch)
+                    .map_or(0, |(_, s)| *s);
+                let prev_seq = updated_rec.local_host_shares_seq.max(pinned_seq);
+                let offline_next = prev_seq
+                    .checked_add(1)
+                    .ok_or_else(|| crate::CliError::Config("shares_seq overflow".to_owned()))?;
+                Some(offline_next)
+            } else {
+                None
+            };
+
+            if let Some(seq_val) = effective_seq {
+                updated_rec.local_host_shares_seq = updated_rec.local_host_shares_seq.max(seq_val);
+                let prev_pin = updated_rec.host_shares_pins.get(&device_pubkey).copied();
+                if prev_pin.is_none_or(|p| (current_gmk_epoch, seq_val) >= p) {
+                    updated_rec
+                        .host_shares_pins
+                        .insert(device_pubkey, (current_gmk_epoch, seq_val));
+                    updated_rec
+                        .cached_host_shares
+                        .insert(device_pubkey, ctx.plan.desired_host_entries.clone());
+                }
+                updated_rec.reconcile_share_pins_with_state(&ctx.state);
+                for entry in &ctx.plan.desired_host_entries {
+                    let scope_key = canonical_share_scope_key(&entry.slug);
+                    if !updated_rec.orphaned_share_slugs.contains(&scope_key) {
+                        updated_rec
+                            .pinned_share_hosts
+                            .entry(scope_key)
+                            .or_insert(device_pubkey);
+                    }
+                }
+            }
+            Ok(effective_seq)
+        },
+    );
+
+    let committed_seq = match commit_res {
+        Ok((_, seq_opt)) => seq_opt,
+        Err(err) => {
+            return run_phase3_rollback(
+                store,
+                &ctx,
+                &shares_path,
+                &streams_path,
+                &dials_path,
+                prev_shares_bytes.as_deref(),
+                prev_streams_bytes.as_deref(),
+                prev_dials_bytes.as_deref(),
+                published_seq,
+                &prior_entries_for_rollback,
+                gmk_for_rollback.as_ref(),
+                #[cfg(unix)]
+                daemon_ipc_sock.as_deref(),
+                format!("Phase 3 local commit failed: {err}"),
+            )
+            .await;
+        }
+    };
+
+    // --- Platform Reload Dispatch ---
+    #[cfg(unix)]
+    {
+        if let Some(ref sock) = daemon_ipc_sock {
+            if let Err(reload_err) =
+                crate::daemon::reload_pen_config_via_daemon_ipc(sock, gid.to_hex()).await
+            {
+                return run_phase3_rollback(
+                    store,
+                    &ctx,
+                    &shares_path,
+                    &streams_path,
+                    &dials_path,
+                    prev_shares_bytes.as_deref(),
+                    prev_streams_bytes.as_deref(),
+                    prev_dials_bytes.as_deref(),
+                    published_seq,
+                    &prior_entries_for_rollback,
+                    gmk_for_rollback.as_ref(),
+                    Some(sock.as_path()),
+                    format!("hogman daemon ReloadPenConfig failed: {reload_err}"),
+                )
+                .await;
+            }
+            return ApplyPenOutcome {
+                pen_slug,
+                status: ApplyPenStatus::Applied,
+                message: "applied (reloaded hogman daemon)".to_owned(),
+                published_seq: committed_seq,
+                registry_ahead: false,
+            };
+        }
+
+        if ctx.plan.standalone_hostd.is_some() {
+            // Standalone hogman-hostd has no control socket: signal via live-flock SIGHUP,
+            // NEVER report "applied", and exit non-zero (`@swinherd` `#6204` #1b).
+            let sighup_detail = match signal_hostd_sighup(&pid_path) {
+                Ok(out) if out.signaled => {
+                    "written; SIGHUP sent to standalone hogman-hostd — reload result unknown; check hogman-hostd logs".to_owned()
+                }
+                Ok(out) => format!(
+                    "written; standalone hogman-hostd SIGHUP did not signal ({}) — reload result unknown; check hogman-hostd logs",
+                    out.note.unwrap_or_else(|| "not signaled".to_owned())
+                ),
+                Err(err) => format!(
+                    "written; standalone hogman-hostd SIGHUP failed ({err}) — reload result unknown; check hogman-hostd logs"
+                ),
+            };
+            return ApplyPenOutcome {
+                pen_slug,
+                status: ApplyPenStatus::Failed,
+                message: sighup_detail,
+                published_seq: committed_seq,
+                registry_ahead: false,
+            };
+        }
+
+        ApplyPenOutcome {
+            pen_slug,
+            status: ApplyPenStatus::Applied,
+            message: "saved; start hogman daemon to serve".to_owned(),
+            published_seq: committed_seq,
+            registry_ahead: false,
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (&pid_path, signal_hostd_sighup);
+        ApplyPenOutcome {
+            pen_slug,
+            status: ApplyPenStatus::Applied,
+            message: "saved; daemon watcher will reload".to_owned(),
+            published_seq: committed_seq,
+            registry_ahead: false,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_phase3_rollback(
+    store: &mut ClientStore,
+    ctx: &PenRuntimeContext,
+    shares_path: &Path,
+    streams_path: &Path,
+    dials_path: &Path,
+    prev_shares_bytes: Option<&[u8]>,
+    prev_streams_bytes: Option<&[u8]>,
+    prev_dials_bytes: Option<&[u8]>,
+    published_seq: Option<u64>,
+    prior_entries: &[HostShareEntry],
+    gmk_for_rollback: Option<&hogman_dag::Gmk>,
+    #[cfg(unix)] daemon_ipc_sock: Option<&Path>,
+    cause: String,
+) -> ApplyPenOutcome {
+    let pen_slug = ctx.plan.pen_slug.clone();
+    let gid = ctx.plan.group_id;
+    let device_pubkey = ctx.plan.device_pubkey;
+    let current_gmk_epoch = ctx.state.gmk_epoch();
+
+    // 1. Restore local JSON files atomically.
+    let _ = restore_file_bytes(dials_path, prev_dials_bytes);
+    let _ = restore_file_bytes(shares_path, prev_shares_bytes);
+    let _ = restore_file_bytes(streams_path, prev_streams_bytes);
+
+    #[cfg(unix)]
+    if let Some(sock) = daemon_ipc_sock {
+        let _ = crate::daemon::reload_pen_config_via_daemon_ipc(sock, gid.to_hex()).await;
+    }
+
+    // 2. If Phase 2 already published at `seq_next`, ALWAYS persist the monotonic floor
+    //    `local_host_shares_seq = max(local_host_shares_seq, seq_next)` (even after concurrent
+    //    writer conflicts!) and publish a NEW rollback blob at `rollback_seq = max_seq + 1`
+    //    (`prev_seq + 2`, NEVER replaying `prev_seq`).
+    if let Some(seq_next) = published_seq {
+        let floor_res = store.mutate_pen_with_log_if_current_and_locked_post_commit(
+            &gid,
+            &ctx.state,
+            |rec| {
+                if rec.gmk_epoch != current_gmk_epoch {
+                    rec.reset_host_shares_for_new_epoch();
+                    rec.gmk_epoch = current_gmk_epoch;
+                }
+                Ok(())
+            },
+            |rec, _| {
+                rec.local_host_shares_seq = rec.local_host_shares_seq.max(seq_next);
+                let pinned_seq = rec
+                    .host_shares_pins
+                    .get(&device_pubkey)
+                    .filter(|(ep, _)| *ep == current_gmk_epoch)
+                    .map_or(0, |(_, s)| *s);
+                Ok(rec.local_host_shares_seq.max(pinned_seq))
+            },
+        );
+
+        let highest_seq = match floor_res {
+            Ok((_, seq)) => seq.max(seq_next),
+            Err(_) => seq_next,
+        };
+        let rollback_seq = highest_seq.saturating_add(1);
+
+        if let (Some(client), Some(gmk)) = (&ctx.client_opt, gmk_for_rollback) {
+            let rollback_payload = HostSharesPayload {
+                group_id: gid,
+                host_pubkey: device_pubkey,
+                gmk_epoch: current_gmk_epoch,
+                shares_seq: rollback_seq,
+                shares: prior_entries.to_vec(),
+            };
+            match encrypt_and_sign_host_shares(gmk, &ctx.sk_host, &rollback_payload) {
+                Ok(signed_rb) => {
+                    match client.put_host_shares(&ctx.sk_host, &gid, &signed_rb).await {
+                        Ok(_) => {
+                            let _ = store.mutate_pen_with_log_if_current_and_locked_post_commit(
+                                &gid,
+                                &ctx.state,
+                                |rec| {
+                                    if rec.gmk_epoch != current_gmk_epoch {
+                                        rec.reset_host_shares_for_new_epoch();
+                                        rec.gmk_epoch = current_gmk_epoch;
+                                    }
+                                    Ok(())
+                                },
+                                |rec, _| {
+                                    rec.local_host_shares_seq =
+                                        rec.local_host_shares_seq.max(rollback_seq);
+                                    rec.host_shares_pins
+                                        .insert(device_pubkey, (current_gmk_epoch, rollback_seq));
+                                    rec.cached_host_shares
+                                        .insert(device_pubkey, prior_entries.to_vec());
+                                    Ok(())
+                                },
+                            );
+                            return ApplyPenOutcome {
+                                pen_slug,
+                                status: ApplyPenStatus::Failed,
+                                message: format!(
+                                    "{cause}; local files restored and registry rolled back at seq {rollback_seq}"
+                                ),
+                                published_seq: Some(rollback_seq),
+                                registry_ahead: false,
+                            };
+                        }
+                        Err(rb_err) => {
+                            return ApplyPenOutcome {
+                                pen_slug: pen_slug.clone(),
+                                status: ApplyPenStatus::Failed,
+                                message: format!(
+                                    "CRITICAL: registry is ahead of local disk for pen '{pen_slug}' ({cause}; published seq {seq_next}, rollback PUT at seq {rollback_seq} failed: {rb_err}). Re-run `hogman apply` or `hogman unshare` to reconcile."
+                                ),
+                                published_seq: Some(seq_next),
+                                registry_ahead: true,
+                            };
+                        }
+                    }
+                }
+                Err(sign_err) => {
+                    return ApplyPenOutcome {
+                        pen_slug: pen_slug.clone(),
+                        status: ApplyPenStatus::Failed,
+                        message: format!(
+                            "CRITICAL: registry is ahead of local disk for pen '{pen_slug}' ({cause}; published seq {seq_next}, failed signing rollback at seq {rollback_seq}: {sign_err}). Re-run `hogman apply` or `hogman unshare` to reconcile."
+                        ),
+                        published_seq: Some(seq_next),
+                        registry_ahead: true,
+                    };
+                }
+            }
+        }
+    }
+
+    ApplyPenOutcome {
+        pen_slug,
+        status: ApplyPenStatus::Failed,
+        message: format!("{cause}; local files restored"),
+        published_seq: None,
+        registry_ahead: false,
+    }
+}
+
+fn read_optional_existing_bytes(path: &Path) -> crate::Result<Option<Vec<u8>>> {
+    read_regular_file_nofollow_bounded_optional(path, MAX_MANIFEST_FILE_BYTES)
+}
+
+fn restore_file_bytes(path: &Path, prev: Option<&[u8]>) -> crate::Result<()> {
+    match prev {
+        Some(bytes) => atomic_write_private(path, bytes),
+        None => wipe_and_remove_private_file(path),
+    }
+}
+
+// Keep unused imports clean on non-unix targets.
+const _: fn() -> BTreeMap<String, LocalSharesFile> = BTreeMap::new;

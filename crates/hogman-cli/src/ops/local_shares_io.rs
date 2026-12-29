@@ -3,11 +3,13 @@
 
 #[cfg(unix)]
 use std::io;
+#[cfg(unix)]
+use std::path::PathBuf;
 use std::path::Path;
 
 use anyhow::bail;
 
-pub use hogman_hostd::config::pid_lock_path;
+pub use hogman_hostd::config::{HostdRuntimeModeFile, pid_lock_path, pid_mode_path};
 
 use super::share_target_validation::{LocalSharesFile, MAX_HOSTD_PID_FILE_BYTES};
 
@@ -28,6 +30,129 @@ pub fn load_local_shares_file_optional(path: &Path) -> anyhow::Result<Option<Loc
 /// Atomically writes [`LocalSharesFile`] to `path` with `0600` + `O_NOFOLLOW` + symlink refusal.
 pub fn save_local_shares_file(path: &Path, file_data: &LocalSharesFile) -> anyhow::Result<()> {
     Ok(file_data.save_to_file(path)?)
+}
+
+/// Result of probing whether a standalone `hogman-hostd` process is actively running for a
+/// given `hostd.pid` path (proven via `0600`/`0400` `O_NOFOLLOW` `hostd.pid` + held exclusive
+/// `flock` on sibling `<pid_path>.lock`).
+#[cfg(unix)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum StandaloneHostdStatus {
+    NotRunning,
+    Running {
+        pid: u32,
+        pid_path: PathBuf,
+        mode_path: PathBuf,
+    },
+}
+
+/// Probes whether a live same-UID standalone `hogman-hostd` holds `<pid_path>.lock` alongside
+/// a valid `0600`/`0400` `O_NOFOLLOW` `<pid_path>`.
+///
+/// Returns `Ok(StandaloneHostdStatus::NotRunning)` when either `<pid_path>` or `<pid_path>.lock`
+/// is missing or unlocked. Fails closed on symlinks, unsafe permissions, or foreign ownership.
+#[cfg(unix)]
+pub(crate) fn probe_standalone_hostd_live(pid_path: &Path) -> anyhow::Result<StandaloneHostdStatus> {
+    let Some(raw) = read_strict_owner_file_optional(pid_path, MAX_HOSTD_PID_FILE_BYTES)? else {
+        return Ok(StandaloneHostdStatus::NotRunning);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        bail!("invalid hostd.pid file {} contents", pid_path.display());
+    }
+    let pid: u32 = trimmed.parse()?;
+    if pid <= 1 || pid > i32::MAX as u32 {
+        bail!(
+            "refusing unsafe PID {pid} from {}",
+            pid_path.display()
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+
+        let my_uid = crate::peer_uid::current_uid().map_err(|e| anyhow::anyhow!("{e}"))?;
+        let lock_path = pid_lock_path(pid_path);
+
+        let mut lock_opts = std::fs::OpenOptions::new();
+        lock_opts
+            .read(true)
+            .custom_flags(crate::state::unix_o_nofollow() | crate::state::unix_o_nonblock());
+        let lock_file = match lock_opts.open(&lock_path) {
+            Ok(f) => f,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Ok(StandaloneHostdStatus::NotRunning);
+            }
+            Err(err) => {
+                bail!(
+                    "failed opening PID lock file {} (symlinks are not allowed): {err}",
+                    lock_path.display()
+                );
+            }
+        };
+        let lock_meta = lock_file.metadata()?;
+        if !lock_meta.file_type().is_file() {
+            bail!(
+                "PID lock path {} must be a regular file",
+                lock_path.display()
+            );
+        }
+        let lock_mode = lock_meta.permissions().mode() & 0o7777;
+        if (lock_mode & 0o7177) != 0 {
+            bail!(
+                "PID lock file {} has unsafe permissions {:04o}; require 0600 or 0400",
+                lock_path.display(),
+                lock_mode
+            );
+        }
+        if lock_meta.uid() != my_uid {
+            bail!(
+                "PID lock file {} is owned by UID {}, expected current UID {my_uid}",
+                lock_path.display(),
+                lock_meta.uid()
+            );
+        }
+        match lock_file.try_lock() {
+            Err(std::fs::TryLockError::WouldBlock) => {
+                // Live standalone hogman-hostd holds the exclusive flock.
+            }
+            Ok(()) => {
+                let _ = lock_file.unlock();
+                drop(lock_file);
+                return Ok(StandaloneHostdStatus::NotRunning);
+            }
+            Err(std::fs::TryLockError::Error(err)) => {
+                bail!(
+                    "failed probing PID lock file {}: {err}",
+                    lock_path.display()
+                );
+            }
+        }
+        drop(lock_file);
+
+        if pid != std::process::id() {
+            let Some(proc_uid) = lookup_process_uid(pid)? else {
+                return Ok(StandaloneHostdStatus::NotRunning);
+            };
+            if proc_uid != my_uid {
+                bail!(
+                    "hostd.pid PID {pid} is owned by UID {proc_uid} (expected current UID {my_uid})"
+                );
+            }
+        }
+
+        Ok(StandaloneHostdStatus::Running {
+            pid,
+            pid_path: pid_path.to_path_buf(),
+            mode_path: pid_mode_path(pid_path),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = pid;
+        Ok(StandaloneHostdStatus::NotRunning)
+    }
 }
 
 /// Outcome of attempting to send `SIGHUP` to a local same-UID `hogman hostd` via `hostd.pid`.

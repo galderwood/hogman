@@ -1,12 +1,10 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
-#[cfg(unix)]
 use std::sync::atomic::Ordering;
 
 use hogman_dag::{EntryHash, GroupId};
 use url::Url;
 
-#[cfg(unix)]
 use super::secret_io::CONFIG_TMP_NONCE;
 use super::*;
 use crate::HostdError;
@@ -712,9 +710,18 @@ fn target_validation_folder_rejects_relative_files_traversal_and_symlinks() {
 
     let policy = TargetValidationPolicy::default();
 
-    // Valid absolute real directory succeeds (including under macOS /var -> /private/var).
-    assert!(validate_folder_target(&real_dir, &policy).is_ok());
-    assert!(crate::folder::ConfinedFolderServer::open(&real_dir, false).is_ok());
+    // Valid absolute real directory succeeds on Unix (including under macOS /var -> /private/var),
+    // and fails closed on non-Unix platforms pending native reparse-point confinement.
+    #[cfg(unix)]
+    {
+        assert!(validate_folder_target(&real_dir, &policy).is_ok());
+        assert!(crate::folder::ConfinedFolderServer::open(&real_dir, false).is_ok());
+    }
+    #[cfg(not(unix))]
+    {
+        assert!(validate_folder_target(&real_dir, &policy).is_err());
+        assert!(crate::folder::ConfinedFolderServer::open(&real_dir, false).is_err());
+    }
 
     // Relative, empty, root, missing, file, and '..'/'.' traversal paths are rejected.
     assert!(validate_folder_target(std::path::Path::new(""), &policy).is_err());
@@ -1449,36 +1456,49 @@ fn static_folder_serde_defaults_preserve_legacy_download_only_and_support_truste
     );
     assert!(!serialized_site.contains("trusted_site"));
 
-    let configs = parsed
-        .to_share_configs("pens.example", &TargetValidationPolicy::default())
-        .expect("to_share_configs must succeed");
-    assert!(matches!(
-        configs[0].target,
-        UpstreamTarget::StaticFolder {
-            allow_directory_listing: true,
-            download_only: true,
-            trusted_site: false,
-            ..
-        }
-    ));
-    assert!(matches!(
-        configs[1].target,
-        UpstreamTarget::StaticFolder {
-            allow_directory_listing: true,
-            download_only: false,
-            trusted_site: false,
-            ..
-        }
-    ));
-    assert!(matches!(
-        configs[2].target,
-        UpstreamTarget::StaticFolder {
-            allow_directory_listing: true,
-            download_only: false,
-            trusted_site: true,
-            ..
-        }
-    ));
+    #[cfg(unix)]
+    {
+        let configs = parsed
+            .to_share_configs("pens.example", &TargetValidationPolicy::default())
+            .expect("to_share_configs must succeed");
+        assert!(matches!(
+            configs[0].target,
+            UpstreamTarget::StaticFolder {
+                allow_directory_listing: true,
+                download_only: true,
+                trusted_site: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            configs[1].target,
+            UpstreamTarget::StaticFolder {
+                allow_directory_listing: true,
+                download_only: false,
+                trusted_site: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            configs[2].target,
+            UpstreamTarget::StaticFolder {
+                allow_directory_listing: true,
+                download_only: false,
+                trusted_site: true,
+                ..
+            }
+        ));
+    }
+    #[cfg(not(unix))]
+    {
+        let err = parsed
+            .to_share_configs("pens.example", &TargetValidationPolicy::default())
+            .expect_err("folder shares must fail closed on non-Unix platforms");
+        assert!(
+            err.to_string().contains("not yet supported on non-Unix"),
+            "unexpected non-Unix folder error: {err}"
+        );
+    }
 
     // Conflicting `download_only: true` + `trusted_site: true` in LocalShareSpec fails closed.
     let bad_spec = LocalShareSpec::folder("bad", &dir, true)

@@ -87,7 +87,8 @@ pub use ipc::{
     connect_stream_dial_bind_via_daemon_ipc, connect_stream_dial_stdio_via_daemon_ipc,
     connect_stream_listen_via_daemon_ipc, list_dials_via_daemon_ipc,
     list_stream_services_via_daemon_ipc, notify_wake_via_daemon_ipc, reload_dials_via_daemon_ipc,
-    reload_streams_via_daemon_ipc, subscribe_events_via_daemon_ipc,
+    reload_pen_config_via_daemon_ipc, reload_streams_via_daemon_ipc,
+    subscribe_events_via_daemon_ipc, validate_pen_config_via_daemon_ipc,
 };
 pub use ipc::{
     DaemonIpcNotice, DaemonIpcRequest, DaemonIpcResponse, EventsConsumer, GameProtocolIpc,

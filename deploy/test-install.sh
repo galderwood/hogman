@@ -120,11 +120,10 @@ for label, txt in (("deploy/install.sh", sh_text), ("deploy/install.ps1", ps1_te
     for req_cmd in ("hogman knock", "hogman knock --server"):
         if req_cmd not in txt:
             die(f"{label} missing expected PO Box onboarding command {req_cmd!r}")
-
-if "hogman init --pen <name> --handle <you>" in sh_text:
-    die("deploy/install.sh must not direct users to flag-heavy 'hogman init --pen <name> --handle <you>' (use 'hogman init')")
-if "  Create a new pen:             hogman init\n" not in sh_text and '  Create a new pen:             hogman init"' not in sh_text:
-    die("deploy/install.sh missing expected 'Create a new pen:             hogman init' next step")
+    if "hogman init --pen <name> --handle <you>" in txt:
+        die(f"{label} must not direct users to flag-heavy 'hogman init --pen <name> --handle <you>' (use 'hogman init')")
+    if '  Create a new pen:             hogman init"' not in txt:
+        die(f"{label} missing expected 'Create a new pen:             hogman init' next step")
 
 # 2. Extract pinned keys from crates/hogman-cli/src/update/verifier.rs.
 verifier_rs = (repo / "crates/hogman-cli/src/update/verifier.rs").read_text(encoding="utf-8")

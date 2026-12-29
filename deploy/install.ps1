@@ -1132,7 +1132,7 @@ function Invoke-HogmanInstall([string]$VersionArg, [string]$BinDirArg, [bool]$No
         # 8. Next steps.
         Say ""
         Say "Next steps:"
-        Say "  Create a new pen:             hogman init --pen <name> --handle <you>"
+        Say "  Create a new pen:             hogman init"
         Say "  Join an existing pen:         hogman knock"
         Say "  Join as an always-on server:  hogman knock --server"
         Say "  (Joining prompts for a door key from 'hogman open'; owner confirms with 'hogman approve'.)"

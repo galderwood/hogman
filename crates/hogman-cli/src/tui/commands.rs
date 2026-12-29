@@ -508,8 +508,7 @@ pub async fn execute_share_publish(
     raw_target: String,
     display_name: Option<String>,
 ) -> ActionReport {
-    let target =
-        match crate::cli::share::infer_publish_target(&raw_target, None, None, false, false) {
+    let target = match crate::cli::share::infer_publish_target(&raw_target, None) {
             Ok(t) => t,
             Err(err) => {
                 let msg = format_safe_error("Invalid share target", err);

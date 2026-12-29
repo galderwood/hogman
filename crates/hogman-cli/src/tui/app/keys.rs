@@ -1172,16 +1172,14 @@ fn trigger_remove_share(state: &mut TuiState, now: Instant) {
     if share.kind == HostShareKind::Stream {
         let msg = if share.hosted_by_this_device {
             format!(
-                "Stream service '{}' is managed via `hogman listen --remove {}`.",
-                sanitize_single_line(&share.share_slug),
+                "Stream service '{}' is managed via hogman.toml + `hogman apply --prune`.",
                 sanitize_single_line(&share.share_slug),
             )
         } else {
             format!(
-                "Stream service '{}' is hosted on {} — remove it on that host via `hogman listen --remove {}`.",
+                "Stream service '{}' is hosted on {} — manage it on that host via hogman.toml + `hogman apply --prune`.",
                 sanitize_single_line(&share.share_slug),
                 sanitize_single_line(&share.host_device_name),
-                sanitize_single_line(&share.share_slug),
             )
         };
         state.set_toast(LogLevel::Warn, msg, now);

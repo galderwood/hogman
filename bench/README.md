@@ -20,7 +20,7 @@ bench-client (10.200.3.2/24)
 3. **`wireguard-go`** — userspace WireGuard TUN (`wireguard-go`, `10.200.11.1/24 <-> 10.200.11.2/24`, runtime-generated ephemeral keys).
 4. **`hogman`** — unmodified shipped `hogman` binary in isolated `0700` throwaway `HOGMAN_STATE_DIR`s (`HOGMAN_NO_SERVICE=1`), measuring all three Hogman transports:
    - **`hogman-game`**: `ALPN_GAME` (`hogman share ... --game tcp_udp` + `hogman game connect`) — 20/s TCP ticks (Minecraft-style) + 30/s UDP datagrams (Valheim/Bedrock-style, `1300 B` at 1500 MTU or `1200 B` at 1280 MTU), including concurrent bulk saturation over `ALPN_STREAM` and `conntrack -D` NAT rebind recovery.
-   - **`hogman-stream`**: `ALPN_STREAM` (`hogman listen --persist` + `hogman dial --bind 127.0.0.1:0 --json`) — 20/s TCP ticks + 50 MiB bulk throughput.
+   - **`hogman-stream`**: `ALPN_STREAM` (persistent listeners via `hogman apply` + `hogman dial --bind 127.0.0.1:0 --json`) — 20/s TCP ticks + 50 MiB bulk throughput.
    - **`hogman-web`**: `ALPN_WEB` (`hogman share ... --no-wait` with a runtime-generated ephemeral single-SAN `bundle.json` loaded by `spawn_cached_cert_watcher` + `BlindConnectProxy` via `hogman proxy-url`) — HTTPS `/ping` TTFB/RTT + 50 MiB HTTPS bulk download throughput.
 
 ### Network Profiles

@@ -29,3 +29,5 @@ pub use validate::{
     ElevationFlag, ElevationItem, PenPlan, PlanDiffItem, PlanDiffOp, PlannedManifest,
     format_apply_plan,
 };
+#[cfg(all(test, unix))]
+pub(crate) use validate::validate_persist_dial_unix_bind_target;

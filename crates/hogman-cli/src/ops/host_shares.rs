@@ -83,9 +83,9 @@ pub enum PublishShareTarget {
     },
 }
 
-/// Validates `--identity-headers` / `--allow-lan-identity-headers` against a parsed web/Unix URL
+/// Validates `identity_headers` / `allow_lan_identity_headers` against a parsed web/Unix URL
 /// fail-closed:
-/// - Rejects `--allow-lan-identity-headers` when `--identity-headers` is not set.
+/// - Rejects `allow_lan_identity_headers` when `identity_headers` is not set.
 /// - Permits `unix://` local sockets and loopback HTTP/HTTPS hosts (`is_configured_loopback_host`).
 /// - Rejects non-loopback HTTP/HTTPS hosts unless `allow_lan_identity_headers == true`.
 pub fn validate_identity_headers_for_web_url(
@@ -94,7 +94,7 @@ pub fn validate_identity_headers_for_web_url(
     allow_lan_identity_headers: bool,
 ) -> anyhow::Result<()> {
     if allow_lan_identity_headers && !identity_headers {
-        bail!("--allow-lan-identity-headers requires --identity-headers");
+        bail!("allow_lan_identity_headers requires identity_headers = true in hogman.toml");
     }
     if !identity_headers {
         return Ok(());
@@ -103,18 +103,18 @@ pub fn validate_identity_headers_for_web_url(
         return Ok(());
     }
     let host = parsed_url.host_str().ok_or_else(|| {
-        anyhow::anyhow!("web share target URL is missing a host; refusing --identity-headers")
+        anyhow::anyhow!("web share target URL is missing a host; refusing identity_headers")
     })?;
     if !hogman_hostd::ssrf::is_configured_loopback_host(host) && !allow_lan_identity_headers {
         bail!(
-            "--identity-headers is restricted to loopback (127.0.0.1, ::1, localhost) or Unix socket upstreams by default; target host '{}' is non-loopback (pass --allow-lan-identity-headers explicitly to permit LAN identity header forwarding)",
+            "identity_headers is restricted to loopback (127.0.0.1, ::1, localhost) or Unix socket upstreams by default; target host '{}' is non-loopback (set allow_lan_identity_headers = true in hogman.toml to permit LAN identity header forwarding)",
             host
         );
     }
     Ok(())
 }
 
-/// Validates `--identity-headers` / `--allow-lan-identity-headers` against a resolved
+/// Validates `identity_headers` / `allow_lan_identity_headers` against a resolved
 /// [`hogman_hostd::config::UpstreamTarget`] fail-closed.
 pub fn validate_identity_headers_for_upstream(
     target: &hogman_hostd::config::UpstreamTarget,
@@ -122,7 +122,7 @@ pub fn validate_identity_headers_for_upstream(
     allow_lan_identity_headers: bool,
 ) -> anyhow::Result<()> {
     if allow_lan_identity_headers && !identity_headers {
-        bail!("--allow-lan-identity-headers requires --identity-headers");
+        bail!("allow_lan_identity_headers requires identity_headers = true in hogman.toml");
     }
     if !identity_headers {
         return Ok(());
@@ -134,10 +134,10 @@ pub fn validate_identity_headers_for_upstream(
         }
         hogman_hostd::config::UpstreamTarget::UnixSocket { .. } => Ok(()),
         hogman_hostd::config::UpstreamTarget::StaticFolder { .. } => {
-            bail!("--identity-headers is only valid for web (HTTP/HTTPS) shares, not folder shares")
+            bail!("identity_headers is only valid for web (HTTP/HTTPS) shares, not folder shares")
         }
         hogman_hostd::config::UpstreamTarget::Game { .. } => {
-            bail!("--identity-headers is only valid for web (HTTP/HTTPS) shares, not game shares")
+            bail!("identity_headers is only valid for web (HTTP/HTTPS) shares, not game shares")
         }
     }
 }

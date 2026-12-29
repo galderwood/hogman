@@ -8,6 +8,7 @@ Python packages (Python 3.9+ stdlib only).
 from __future__ import annotations
 
 import http.server
+import ipaddress
 import json
 import os
 import select
@@ -408,6 +409,110 @@ class TestSafetyCheck(unittest.TestCase):
             check=False,
         )
         self.assertNotEqual(bad_apex.returncode, 0)
+
+    def test_rejects_public_and_cgnat_ip_literals_and_allows_local_private_testnet(self) -> None:
+        # Construct RFC 6598 CGNAT addresses dynamically without embedding literal
+        # CGNAT dotted-quad strings in source files.
+        cgnat_first = str(ipaddress.IPv4Address((100 << 24) | (64 << 16) | 1))
+        cgnat_mid = str(ipaddress.IPv4Address((100 << 24) | (100 << 16) | (1 << 8) | 1))
+        cgnat_last = str(ipaddress.IPv4Address((100 << 24) | (127 << 16) | (255 << 8) | 254))
+
+        rejected_hosts = [
+            "1.1.1.1",
+            "8.8.8.8",
+            "172.32.0.1",
+            "0.0.0.0",
+            "169.254.1.1",
+            "[2606:4700::1]",
+            "2606:4700::1",
+            "[2001:4860:4860::8888]",
+            "::",
+            "fe80::1",
+            "[::ffff:1.1.1.1]",
+            cgnat_first,
+            cgnat_mid,
+            cgnat_last,
+            f"[::ffff:{cgnat_first}]",
+        ]
+        for host in rejected_hosts:
+            with self.subTest(host=host):
+                err = workload.check_hostname_safety(host, label="apex")
+                self.assertIsNotNone(err, f"expected IP literal rejection for {host!r}")
+
+        rejected_urls = [
+            "https://1.1.1.1:8443",
+            "https://8.8.8.8/ping",
+            "https://[2606:4700::1]:8443",
+            "http://[2001:4860:4860::8888]:8080",
+            f"https://{cgnat_first}:8443",
+            f"https://{cgnat_mid}:8443",
+        ]
+        for url in rejected_urls:
+            with self.subTest(url=url):
+                err = workload.check_url_safety(url, label="registry-url")
+                self.assertIsNotNone(err, f"expected URL IP literal rejection for {url!r}")
+
+        allowed_hosts = [
+            "10.200.1.1",
+            "127.0.0.1",
+            "127.0.1.1",
+            "[::1]",
+            "::1",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.168.1.10",
+            "192.0.2.1",
+            "198.51.100.1",
+            "203.0.113.1",
+        ]
+        for host in allowed_hosts:
+            with self.subTest(allowed_host=host):
+                err = workload.check_hostname_safety(host, label="apex")
+                self.assertIsNone(err, f"expected acceptance for {host!r}, got {err}")
+
+        allowed_urls = [
+            "https://10.200.1.1:8443",
+            "http://127.0.0.1:18080",
+            "http://[::1]:18080",
+            "https://192.0.2.10:8443",
+            "https://198.51.100.10:8443",
+            "https://203.0.113.10:8443",
+        ]
+        for url in allowed_urls:
+            with self.subTest(allowed_url=url):
+                err = workload.check_url_safety(url, label="registry-url")
+                self.assertIsNone(err, f"expected acceptance for {url!r}, got {err}")
+
+        # Verify CLI exit codes end-to-end for public IPv4, public IPv6, CGNAT, and allowed locals.
+        for bad_args in (
+            ["--registry-url", "https://1.1.1.1:8443"],
+            ["--relay-url", "https://8.8.8.8:8443"],
+            ["--registry-url", "https://[2606:4700::1]:8443"],
+            ["--apex", "[2606:4700::1]"],
+            ["--registry-url", f"https://{cgnat_first}:8443"],
+        ):
+            with self.subTest(cli_reject=bad_args):
+                proc = subprocess.run(
+                    [sys.executable, str(WORKLOAD_PY), "safety-check", *bad_args],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(proc.returncode, 0, f"expected CLI failure for {bad_args}")
+                self.assertIn("SAFETY CHECK FAILED", proc.stderr)
+
+        for ok_args in (
+            ["--registry-url", "https://10.200.1.1:8443", "--relay-url", "http://127.0.0.1:18080", "--apex", "[::1]"],
+            ["--registry-url", "http://[::1]:18080", "--apex", "10.200.1.1"],
+        ):
+            with self.subTest(cli_allow=ok_args):
+                proc = subprocess.run(
+                    [sys.executable, str(WORKLOAD_PY), "safety-check", *ok_args],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
 class TestMetricsMath(unittest.TestCase):
@@ -1157,6 +1262,136 @@ class TestRunBenchScript(unittest.TestCase):
                 )
                 self.assertNotEqual(proc.returncode, 0, f"expected fail-closed for {reg}, {rel}")
                 self.assertIn("SAFETY CHECK FAILED", proc.stderr)
+
+    def test_dry_run_accepts_force_clean_flag(self) -> None:
+        proc = subprocess.run(
+            [
+                "bash",
+                str(RUN_BENCH_SH),
+                "--dry-run",
+                "--force-clean",
+                "--registry-url",
+                "https://registry.bench.internal:8443",
+                "--relay-url",
+                "https://relay.bench.internal:8443",
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("DRY RUN (safety-check: PASSED)", proc.stdout)
+        self.assertIn("force_clean:  true", proc.stdout)
+
+    def test_dry_run_fails_closed_on_public_ip_literals(self) -> None:
+        for reg, rel in (
+            ("https://1.1.1.1:8443", "https://relay.bench.internal:8443"),
+            ("https://registry.bench.internal:8443", "https://8.8.8.8:8443"),
+            ("https://[2606:4700::1]:8443", "https://relay.bench.internal:8443"),
+        ):
+            with self.subTest(reg=reg, rel=rel):
+                proc = subprocess.run(
+                    [
+                        "bash",
+                        str(RUN_BENCH_SH),
+                        "--dry-run",
+                        "--registry-url",
+                        reg,
+                        "--relay-url",
+                        rel,
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertNotEqual(proc.returncode, 0, f"expected fail-closed for {reg}, {rel}")
+                self.assertIn("SAFETY CHECK FAILED", proc.stderr)
+
+    def test_preexisting_netns_fails_closed_without_force_clean_and_preserves_ns(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="hogman-netns-guard-") as td:
+            td_path = Path(td)
+            fake_bin = td_path / "bin"
+            fake_bin.mkdir()
+            ip_log = td_path / "ip.log"
+
+            # Fake `uname` reports Linux so dry-run executes the Linux netns guard on any OS.
+            fake_uname = fake_bin / "uname"
+            fake_uname.write_text("#!/bin/sh\necho Linux\n", encoding="utf-8")
+            os.chmod(fake_uname, 0o755)
+
+            # Fake `ip` logs every call and reports a pre-existing `bench-host` namespace.
+            fake_ip = fake_bin / "ip"
+            fake_ip.write_text(
+                "#!/bin/sh\n"
+                f"printf '%s\\n' \"$*\" >> '{ip_log}'\n"
+                "if [ \"$1\" = \"netns\" ] && [ \"$2\" = \"list\" ]; then\n"
+                "  echo 'bench-host (id: 0)'\n"
+                "  echo 'unrelated-ns (id: 1)'\n"
+                "  exit 0\n"
+                "fi\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_ip, 0o755)
+
+            env = dict(os.environ)
+            env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+
+            # Without --force-clean: fail closed and never invoke `ip netns del` in cleanup().
+            fail_proc = subprocess.run(
+                [
+                    "bash",
+                    str(RUN_BENCH_SH),
+                    "--dry-run",
+                    "--registry-url",
+                    "https://registry.bench.internal:8443",
+                    "--relay-url",
+                    "https://relay.bench.internal:8443",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertNotEqual(fail_proc.returncode, 0)
+            self.assertIn(
+                "refusing to destroy pre-existing netns 'bench-host'; pass --force-clean to remove stale bench namespaces",
+                fail_proc.stderr,
+            )
+            calls_without = ip_log.read_text(encoding="utf-8").splitlines()
+            self.assertIn("netns list", calls_without)
+            self.assertFalse(
+                any(c.startswith("netns del") for c in calls_without),
+                f"cleanup must not delete pre-existing netns: {calls_without}",
+            )
+
+            # With --force-clean: dry-run succeeds and still does not mutate namespaces.
+            ip_log.unlink()
+            ok_proc = subprocess.run(
+                [
+                    "bash",
+                    str(RUN_BENCH_SH),
+                    "--dry-run",
+                    "--force-clean",
+                    "--registry-url",
+                    "https://registry.bench.internal:8443",
+                    "--relay-url",
+                    "https://relay.bench.internal:8443",
+                ],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=False,
+            )
+            self.assertEqual(ok_proc.returncode, 0, ok_proc.stderr)
+            self.assertIn("DRY RUN (safety-check: PASSED)", ok_proc.stdout)
+            self.assertIn("force_clean:  true", ok_proc.stdout)
+            calls_with = ip_log.read_text(encoding="utf-8").splitlines()
+            self.assertIn("netns list", calls_with)
+            self.assertFalse(
+                any(c.startswith("netns del") for c in calls_with),
+                f"dry-run must not delete netns even with --force-clean: {calls_with}",
+            )
 
 
 if __name__ == "__main__":

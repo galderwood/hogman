@@ -1,1 +1,0 @@
-- `browser-ext`: bumped extension manifests and README to `0.2.3` for Chrome Web Store and Firefox AMO publishing (packaging `D-100` `pending_delete` fail-closed handling, Sub-Pen removal, `vt100` console transition, and Firefox `proxyError` / error-handling hardening).

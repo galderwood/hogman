@@ -243,6 +243,11 @@ fn export_share_entry(
                     SetCookieGuardMode::Strip => None,
                     SetCookieGuardMode::Reject => Some(SetCookieGuardManifest::Reject),
                 },
+                forwarded_headers: if spec.forwarded_headers == Some(false) {
+                    Some(false)
+                } else {
+                    None
+                },
                 path: None,
                 allow_directory_listing: None,
                 download_only: None,
@@ -268,6 +273,7 @@ fn export_share_entry(
                 identity_headers: None,
                 allow_lan_identity_headers: None,
                 set_cookie_guard: None,
+                forwarded_headers: None,
                 path: Some(path_str),
                 allow_directory_listing: if spec.allow_directory_listing {
                     None
@@ -298,6 +304,7 @@ fn export_share_entry(
                 identity_headers: None,
                 allow_lan_identity_headers: None,
                 set_cookie_guard: None,
+                forwarded_headers: None,
                 path: None,
                 allow_directory_listing: None,
                 download_only: None,

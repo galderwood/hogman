@@ -143,6 +143,11 @@ pub struct LocalShareSpec {
     /// Never published in `SignedHostShares`. Forbidden on `LocalShareKind::Game`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub direct_only: bool,
+    /// Host-local trusted `X-Forwarded-Proto: https` and `X-Forwarded-Host: <share-fqdn>`
+    /// injection for Web shares only (`None | Some(true)` = enabled, `Some(false)` = opt-out).
+    /// Never published in `SignedHostShares`. Rejected fail-closed on Folder and Game shares.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forwarded_headers: Option<bool>,
 }
 
 impl LocalShareSpec {
@@ -166,6 +171,7 @@ impl LocalShareSpec {
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
+            forwarded_headers: None,
         }
     }
 
@@ -193,6 +199,7 @@ impl LocalShareSpec {
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
+            forwarded_headers: None,
         }
     }
 
@@ -220,6 +227,7 @@ impl LocalShareSpec {
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
+            forwarded_headers: None,
         }
     }
 
@@ -238,6 +246,16 @@ impl LocalShareSpec {
     /// Enables or disables host-local `direct_only` enforcement on a Web or Folder share spec.
     pub fn with_direct_only(mut self, direct_only: bool) -> Self {
         self.direct_only = direct_only;
+        self
+    }
+
+    /// Enables or disables trusted `X-Forwarded-Proto` / `X-Forwarded-Host` injection on a Web
+    /// share spec (default: enabled).
+    ///
+    /// Stores `None` when `true` so default `shares.json` omits the field cleanly, and
+    /// `Some(false)` when opting out.
+    pub fn with_forwarded_headers(mut self, forwarded_headers: bool) -> Self {
+        self.forwarded_headers = if forwarded_headers { None } else { Some(false) };
         self
     }
 
@@ -333,6 +351,12 @@ impl LocalShareSpec {
                 }
             }
             LocalShareKind::Folder => {
+                if self.forwarded_headers.is_some() {
+                    return Err(HostdError::Config(format!(
+                        "folder share {:?}: forwarded_headers is only valid on web shares",
+                        self.slug
+                    )));
+                }
                 if self.upstream_url.is_some()
                     || self.upstream_host.is_some()
                     || self.upstream_ca_pem.is_some()
@@ -370,6 +394,12 @@ impl LocalShareSpec {
                         self.slug
                     )));
                 }
+                if self.forwarded_headers.is_some() {
+                    return Err(HostdError::Config(format!(
+                        "game share {:?}: forwarded_headers is only valid on web shares",
+                        self.slug
+                    )));
+                }
                 if self.upstream_url.is_some()
                     || self.upstream_host.is_some()
                     || self.upstream_ca_pem.is_some()
@@ -400,6 +430,7 @@ impl LocalShareSpec {
             identity_headers: self.identity_headers,
             set_cookie_guard: self.set_cookie_guard,
             direct_only: self.direct_only,
+            forwarded_headers: self.forwarded_headers.unwrap_or(true),
         })
     }
 }

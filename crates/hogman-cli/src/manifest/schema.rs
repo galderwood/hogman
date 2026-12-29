@@ -193,6 +193,12 @@ pub struct ShareManifestEntry {
     pub allow_lan_identity_headers: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub set_cookie_guard: Option<SetCookieGuardManifest>,
+    /// Trusted `X-Forwarded-Proto: https` and `X-Forwarded-Host: <share-fqdn>` injection
+    /// (Web shares only; defaults to `true`, set `false` to opt out for strict host-allowlist
+    /// apps such as Rails `config.hosts`). Note: on LAN `http://` upstreams,
+    /// `X-Forwarded-Host` carries the share FQDN in plaintext on the local network.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forwarded_headers: Option<bool>,
 
     // Folder-only fields.
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -1054,7 +1054,7 @@ async fn apply_single_pen(
         ApplyPenOutcome {
             pen_slug,
             status: ApplyPenStatus::Applied,
-            message: "saved; start hogman daemon to serve".to_owned(),
+            message: "saved; no running hogman daemon or discoverable hogman-hostd found — nothing has reloaded these changes yet".to_owned(),
             published_seq: committed_seq,
             registry_ahead: false,
         }

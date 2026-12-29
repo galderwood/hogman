@@ -25,6 +25,7 @@ fn validates_share_fqdn_and_scope_consistency() {
         identity_headers: IdentityHeaderConfig::default(),
         set_cookie_guard: SetCookieGuardMode::Strip,
         direct_only: false,
+        forwarded_headers: true,
     };
     assert!(root_ok.validate("pens.example", &policy).is_ok());
 
@@ -36,6 +37,7 @@ fn validates_share_fqdn_and_scope_consistency() {
         identity_headers: IdentityHeaderConfig::default(),
         set_cookie_guard: SetCookieGuardMode::Strip,
         direct_only: false,
+        forwarded_headers: true,
     };
     assert!(mismatch.validate("pens.example", &policy).is_err());
 
@@ -50,6 +52,7 @@ fn validates_share_fqdn_and_scope_consistency() {
         identity_headers: IdentityHeaderConfig::default(),
         set_cookie_guard: SetCookieGuardMode::Strip,
         direct_only: false,
+        forwarded_headers: true,
     };
     assert!(imds_target.validate("pens.example", &policy).is_err());
 
@@ -62,6 +65,7 @@ fn validates_share_fqdn_and_scope_consistency() {
         identity_headers: IdentityHeaderConfig::default(),
         set_cookie_guard: SetCookieGuardMode::Strip,
         direct_only: false,
+        forwarded_headers: true,
     };
     assert!(prod_root.validate(crate::DEFAULT_PEN_APEX, &policy).is_ok());
 
@@ -72,6 +76,7 @@ fn validates_share_fqdn_and_scope_consistency() {
         identity_headers: IdentityHeaderConfig::default(),
         set_cookie_guard: SetCookieGuardMode::Strip,
         direct_only: false,
+        forwarded_headers: true,
     };
     assert!(
         prod_multilabel
@@ -332,6 +337,7 @@ fn sealed_sidecar_enforces_unix_socket_targets_only() {
         identity_headers: IdentityHeaderConfig::default(),
         set_cookie_guard: SetCookieGuardMode::Strip,
         direct_only: false,
+        forwarded_headers: true,
     }];
     assert!(cfg.validate().is_ok());
 
@@ -366,6 +372,7 @@ fn sealed_sidecar_enforces_unix_socket_targets_only() {
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
+            forwarded_headers: true,
         }];
         assert!(
             cfg.validate().is_err(),
@@ -1340,6 +1347,7 @@ fn hostd_config_validates_admission_voucher_and_round_trips_json() {
         identity_headers: IdentityHeaderConfig::default(),
         set_cookie_guard: SetCookieGuardMode::Strip,
         direct_only: false,
+        forwarded_headers: true,
     });
     assert!(wrong_share_slug.validate().is_err());
 
@@ -1607,6 +1615,7 @@ fn local_share_spec_and_share_config_direct_only_roundtrip_and_game_rejection() 
         identity_headers: IdentityHeaderConfig::default(),
         set_cookie_guard: SetCookieGuardMode::Strip,
         direct_only: true,
+        forwarded_headers: true,
     };
     let err2 = bad_game_cfg
         .validate("pens.example", &UpstreamPolicy::default())
@@ -1615,6 +1624,149 @@ fn local_share_spec_and_share_config_direct_only_roundtrip_and_game_rejection() 
         err2.to_string().contains("game shares are already direct-only"),
         "unexpected ShareConfig game+direct_only error: {err2}"
     );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn forwarded_headers_serde_roundtrip_and_fail_closed_on_folder_and_game() {
+    let dir = std::env::temp_dir().join(format!(
+        "hm-fwd-hdr-cfg-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let folder_root = dir.join("drops");
+    std::fs::create_dir_all(&folder_root).unwrap();
+
+    // 1. ShareConfig defaults to forwarded_headers = true and omits it when true.
+    let web_cfg = ShareConfig {
+        fqdn: "app--mypen.pens.example".to_owned(),
+        scope: ShareScope::RootPen,
+        target: UpstreamTarget::Http {
+            url: Url::parse("http://127.0.0.1:8080").unwrap(),
+            upstream_host: None,
+        },
+        identity_headers: IdentityHeaderConfig::default(),
+        set_cookie_guard: SetCookieGuardMode::Strip,
+        direct_only: false,
+        forwarded_headers: true,
+    };
+    let web_cfg_json = serde_json::to_string(&web_cfg).unwrap();
+    assert!(
+        !web_cfg_json.contains("forwarded_headers"),
+        "ShareConfig with default forwarded_headers=true must omit key: {web_cfg_json}"
+    );
+    let legacy_decoded: ShareConfig = serde_json::from_str(&web_cfg_json).unwrap();
+    assert!(legacy_decoded.forwarded_headers);
+
+    let mut opt_out_cfg = web_cfg.clone();
+    opt_out_cfg.forwarded_headers = false;
+    let opt_out_json = serde_json::to_string(&opt_out_cfg).unwrap();
+    assert!(opt_out_json.contains("\"forwarded_headers\":false"));
+    let opt_out_decoded: ShareConfig = serde_json::from_str(&opt_out_json).unwrap();
+    assert!(!opt_out_decoded.forwarded_headers);
+
+    // Existing Folder & Game ShareConfigs deserialize forwarded_headers=true and still validate!
+    let folder_cfg = ShareConfig {
+        fqdn: "files--mypen.pens.example".to_owned(),
+        scope: ShareScope::RootPen,
+        target: UpstreamTarget::StaticFolder {
+            root_dir: folder_root.clone(),
+            allow_directory_listing: true,
+            download_only: false,
+            trusted_site: false,
+        },
+        identity_headers: IdentityHeaderConfig::default(),
+        set_cookie_guard: SetCookieGuardMode::Strip,
+        direct_only: false,
+        forwarded_headers: true,
+    };
+    folder_cfg
+        .validate("pens.example", &UpstreamPolicy::default())
+        .expect("Folder ShareConfig with default forwarded_headers=true must remain valid");
+
+    let game_cfg = ShareConfig {
+        fqdn: "mcsrv--mypen.pens.example".to_owned(),
+        scope: ShareScope::RootPen,
+        target: UpstreamTarget::Game {
+            protocol: GameProtocol::Tcp,
+            target: "127.0.0.1:25565".parse().unwrap(),
+        },
+        identity_headers: IdentityHeaderConfig::default(),
+        set_cookie_guard: SetCookieGuardMode::Strip,
+        direct_only: false,
+        forwarded_headers: true,
+    };
+    game_cfg
+        .validate("pens.example", &UpstreamPolicy::default())
+        .expect("Game ShareConfig with default forwarded_headers=true must remain valid");
+
+    // 2. LocalShareSpec Web: default omits forwarded_headers; with_forwarded_headers(false) stores Some(false).
+    let default_web = LocalShareSpec::web("app", "http://127.0.0.1:8080");
+    assert_eq!(default_web.forwarded_headers, None);
+    let default_web_json = serde_json::to_string(&default_web).unwrap();
+    assert!(
+        !default_web_json.contains("forwarded_headers"),
+        "default Web LocalShareSpec must stay byte-identical and omit forwarded_headers"
+    );
+    let converted_default = default_web
+        .to_share_config(Some("mypen"), "pens.example", &TargetValidationPolicy::default())
+        .unwrap();
+    assert!(converted_default.forwarded_headers);
+
+    let reenabled_web = LocalShareSpec::web("app", "http://127.0.0.1:8080")
+        .with_forwarded_headers(false)
+        .with_forwarded_headers(true);
+    assert_eq!(reenabled_web.forwarded_headers, None);
+
+    let opt_out_web = LocalShareSpec::web("app", "http://127.0.0.1:8080").with_forwarded_headers(false);
+    assert_eq!(opt_out_web.forwarded_headers, Some(false));
+    let opt_out_web_json = serde_json::to_string(&opt_out_web).unwrap();
+    assert!(opt_out_web_json.contains("\"forwarded_headers\":false"));
+    let round_tripped_web: LocalShareSpec = serde_json::from_str(&opt_out_web_json).unwrap();
+    assert_eq!(round_tripped_web.forwarded_headers, Some(false));
+    let converted_opt_out = round_tripped_web
+        .to_share_config(Some("mypen"), "pens.example", &TargetValidationPolicy::default())
+        .unwrap();
+    assert!(!converted_opt_out.forwarded_headers);
+
+    // Explicit Some(true) from hand-edited JSON on Web also succeeds cleanly.
+    let mut explicit_true_web = LocalShareSpec::web("app", "http://127.0.0.1:8080");
+    explicit_true_web.forwarded_headers = Some(true);
+    let explicit_true_json = serde_json::to_string(&explicit_true_web).unwrap();
+    let parsed_true: LocalShareSpec = serde_json::from_str(&explicit_true_json).unwrap();
+    assert_eq!(parsed_true.forwarded_headers, Some(true));
+    assert!(
+        parsed_true
+            .to_share_config(Some("mypen"), "pens.example", &TargetValidationPolicy::default())
+            .unwrap()
+            .forwarded_headers
+    );
+
+    // 3. Folder and Game LocalShareSpec fail closed if forwarded_headers is Some(true) OR Some(false).
+    for val in [true, false] {
+        let mut bad_folder = LocalShareSpec::folder("files", &folder_root, true);
+        bad_folder.forwarded_headers = Some(val);
+        let err = bad_folder
+            .to_share_config(Some("mypen"), "pens.example", &TargetValidationPolicy::default())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("forwarded_headers is only valid on web shares"),
+            "folder with forwarded_headers={val} error: {err}"
+        );
+
+        let mut bad_game = LocalShareSpec::game("mcsrv", "tcp", "127.0.0.1:25565");
+        bad_game.forwarded_headers = Some(val);
+        let err = bad_game
+            .to_share_config(Some("mypen"), "pens.example", &TargetValidationPolicy::default())
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("forwarded_headers is only valid on web shares"),
+            "game with forwarded_headers={val} error: {err}"
+        );
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }

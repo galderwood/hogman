@@ -696,6 +696,9 @@ pub(crate) fn build_and_validate_pen_plan(
                 if ps_norm.fqdn.is_none() {
                     ps_norm.fqdn = ns.fqdn.clone();
                 }
+                if ps_norm.forwarded_headers == Some(true) {
+                    ps_norm.forwarded_headers = None;
+                }
                 let spec_changed = ps_norm != *ns;
                 let meta_changed = prev_dn != next_dn || prev_port != next_port;
                 if spec_changed {
@@ -1093,6 +1096,10 @@ fn synthesize_share_spec(
                     .map(SetCookieGuardMode::from)
                     .unwrap_or(SetCookieGuardMode::Strip),
                 direct_only: entry.direct_only.unwrap_or(false),
+                forwarded_headers: match entry.forwarded_headers {
+                    Some(false) => Some(false),
+                    None | Some(true) => None,
+                },
             };
             Ok((
                 spec,
@@ -1102,6 +1109,11 @@ fn synthesize_share_spec(
             ))
         }
         ShareKindManifest::Folder => {
+            if entry.forwarded_headers.is_some() {
+                bail!(
+                    "pen '{pen_slug}' folder share '{share_slug}': forwarded_headers is only valid on web shares"
+                );
+            }
             if entry.target.is_some()
                 || entry.upstream_host.is_some()
                 || entry.upstream_ca_pem.is_some()
@@ -1151,6 +1163,7 @@ fn synthesize_share_spec(
                 identity_headers: IdentityHeaderConfig::default(),
                 set_cookie_guard: SetCookieGuardMode::Strip,
                 direct_only: entry.direct_only.unwrap_or(false),
+                forwarded_headers: None,
             };
             Ok((spec, entry.display_name.clone(), None, false))
         }
@@ -1158,6 +1171,11 @@ fn synthesize_share_spec(
             if entry.direct_only.is_some() {
                 bail!(
                     "pen '{pen_slug}' game share '{share_slug}': direct_only is forbidden on game shares (game shares are already direct-only)"
+                );
+            }
+            if entry.forwarded_headers.is_some() {
+                bail!(
+                    "pen '{pen_slug}' game share '{share_slug}': forwarded_headers is only valid on web shares"
                 );
             }
             if entry.path.is_some()
@@ -1212,6 +1230,7 @@ fn synthesize_share_spec(
                 identity_headers: IdentityHeaderConfig::default(),
                 set_cookie_guard: SetCookieGuardMode::Strip,
                 direct_only: false,
+                forwarded_headers: None,
             };
             Ok((spec, entry.display_name.clone(), explicit_port, false))
         }
@@ -1450,9 +1469,21 @@ fn describe_share_for_plan(
             let target = spec.upstream_url.as_deref().unwrap_or("");
             let is_lo = web_url_is_loopback(target);
             let badge = if is_lo { "[loopback]" } else { "[LAN]" };
+            let forwarded_suffix = if spec.forwarded_headers == Some(false) {
+                " [no-forwarded-headers]"
+            } else {
+                ""
+            };
             let highlight = if is_new && !is_lo {
+                let lan_http_note = if target.starts_with("http://")
+                    && spec.forwarded_headers != Some(false)
+                {
+                    " (sends X-Forwarded-Host in plaintext over LAN http://; set forwarded_headers = false to disable)"
+                } else {
+                    ""
+                };
                 Some(format!(
-                    "pen '{pen_slug}' share '{}': newly added LAN web target {}",
+                    "pen '{pen_slug}' share '{}': newly added LAN web target {}{lan_http_note}",
                     spec.slug,
                     sanitize_cli_display(target)
                 ))
@@ -1461,7 +1492,7 @@ fn describe_share_for_plan(
             };
             (
                 format!(
-                    "web {}{direct_suffix}{dn_suffix}",
+                    "web {}{direct_suffix}{forwarded_suffix}{dn_suffix}",
                     sanitize_cli_display(target)
                 ),
                 Some(badge),

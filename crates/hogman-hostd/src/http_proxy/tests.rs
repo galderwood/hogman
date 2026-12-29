@@ -488,6 +488,7 @@ fn register_share_rejects_unix_socket_inside_forbidden_prefix() {
         identity_headers: IdentityHeaderConfig::default(),
         set_cookie_guard: SetCookieGuardMode::Strip,
         direct_only: false,
+        forwarded_headers: true,
     };
     assert!(matches!(
         proxy.register_share(&evil_share),
@@ -902,6 +903,7 @@ async fn direct_only_unknown_path_returns_503_h1_and_h2_without_reading_body_or_
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: true,
+            forwarded_headers: true,
         })
         .unwrap();
 
@@ -1143,6 +1145,7 @@ async fn direct_only_relayed_wait_does_not_starve_permit_and_always_direct_succe
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: true,
+            forwarded_headers: true,
         })
         .unwrap();
 
@@ -1293,6 +1296,7 @@ async fn direct_to_relay_cut_severs_active_http_stream_and_wss_without_closing_s
                 identity_headers: IdentityHeaderConfig::default(),
                 set_cookie_guard: SetCookieGuardMode::Strip,
                 direct_only: true,
+                forwarded_headers: true,
             },
             ShareConfig {
                 fqdn: direct_ws_fqdn.to_owned(),
@@ -1304,6 +1308,7 @@ async fn direct_to_relay_cut_severs_active_http_stream_and_wss_without_closing_s
                 identity_headers: IdentityHeaderConfig::default(),
                 set_cookie_guard: SetCookieGuardMode::Strip,
                 direct_only: true,
+                forwarded_headers: true,
             },
             ShareConfig {
                 fqdn: sibling_fqdn.to_owned(),
@@ -1315,6 +1320,7 @@ async fn direct_to_relay_cut_severs_active_http_stream_and_wss_without_closing_s
                 identity_headers: IdentityHeaderConfig::default(),
                 set_cookie_guard: SetCookieGuardMode::Strip,
                 direct_only: false,
+                forwarded_headers: true,
             },
         ])
         .unwrap();
@@ -1614,6 +1620,7 @@ async fn share_route_key_noop_reload_carries_over_route_cancel_and_invalidation_
         identity_headers: IdentityHeaderConfig::default(),
         set_cookie_guard: SetCookieGuardMode::Strip,
         direct_only: false,
+        forwarded_headers: true,
     };
     let ws_cfg = ShareConfig {
         fqdn: ws_fqdn.to_owned(),
@@ -1625,6 +1632,7 @@ async fn share_route_key_noop_reload_carries_over_route_cancel_and_invalidation_
         identity_headers: IdentityHeaderConfig::default(),
         set_cookie_guard: SetCookieGuardMode::Strip,
         direct_only: false,
+        forwarded_headers: true,
     };
     proxy
         .replace_shares(&[http_cfg.clone(), ws_cfg.clone()])
@@ -1813,6 +1821,7 @@ async fn folder_recreate_at_same_path_invalidates_route_key_replaces_dir_and_can
         identity_headers: IdentityHeaderConfig::default(),
         set_cookie_guard: SetCookieGuardMode::Strip,
         direct_only: false,
+        forwarded_headers: true,
     };
     proxy.replace_shares(std::slice::from_ref(&folder_cfg)).unwrap();
     let orig_cancel = proxy.route_cancel_token_for_test(fqdn).unwrap();
@@ -1936,6 +1945,7 @@ fn share_route_key_ca_pem_rotation_invalidates_route_cancel() {
         identity_headers: IdentityHeaderConfig::default(),
         set_cookie_guard: SetCookieGuardMode::Strip,
         direct_only: false,
+        forwarded_headers: true,
     };
     proxy.replace_shares(std::slice::from_ref(&cfg)).unwrap();
     let orig_cancel = proxy.route_cancel_token_for_test(fqdn).unwrap();
@@ -1954,4 +1964,49 @@ fn share_route_key_ca_pem_rotation_invalidates_route_cancel() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn share_route_key_forwarded_headers_toggle_invalidates_route_cancel() {
+    use crate::config::{ShareConfig, ShareScope, UpstreamTarget};
+    use crate::ssrf::IdentityHeaderConfig;
+
+    hogman_net::ensure_crypto_provider();
+    let acl = make_unit_proxy_acl();
+    let resolver = ShareCertResolver::new();
+    let proxy = HttpProxyServer::new(
+        acl,
+        resolver,
+        HttpProxyConfig::default(),
+        rustls::RootCertStore::empty(),
+    )
+    .unwrap();
+
+    let fqdn = "app--mypen.pens.example";
+    let mut cfg = ShareConfig {
+        fqdn: fqdn.to_owned(),
+        scope: ShareScope::RootPen,
+        target: UpstreamTarget::Http {
+            url: url::Url::parse("http://127.0.0.1:8080").unwrap(),
+            upstream_host: None,
+        },
+        identity_headers: IdentityHeaderConfig::default(),
+        set_cookie_guard: SetCookieGuardMode::Strip,
+        direct_only: false,
+        forwarded_headers: true,
+    };
+    proxy.replace_shares(std::slice::from_ref(&cfg)).unwrap();
+    let orig_cancel = proxy.route_cancel_token_for_test(fqdn).unwrap();
+
+    // No-op reload preserves route_cancel.
+    proxy.replace_shares(std::slice::from_ref(&cfg)).unwrap();
+    assert!(!orig_cancel.is_cancelled());
+
+    // Live toggle forwarded_headers: true -> false invalidates ShareRouteKey and cancels route_cancel.
+    cfg.forwarded_headers = false;
+    proxy.replace_shares(&[cfg]).unwrap();
+    assert!(
+        orig_cancel.is_cancelled(),
+        "toggling forwarded_headers must invalidate ShareRouteKey and cancel route_cancel"
+    );
 }

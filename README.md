@@ -42,10 +42,11 @@ hogman share notes http://127.0.0.1:8080
 #    For persistent multi-resource config and advanced options, export and apply hogman.toml:
 #    hogman export -o hogman.toml && hogman apply hogman.toml
 
-# 3. Open a PO Box door to add a new member or another device
-hogman open                        # prints an hgd1.<id>.<pin>.<secret> door key (default 1h; --for 24h or --for 7d)
-hogman knock hgd1.<...>            # on the joining device; compare the 6-digit code out-of-band
-hogman approve                     # on the owner device; confirm the 6-digit code to admit the device
+# 3. Open a PO Box door to invite a new member (owner-only) or pair another device of your own
+hogman open                        # owner-only: prints an hgd1.<id>.<pin>.<secret> door key to invite someone
+hogman open --own-device           # owner or member: prints a single-use own-device key (no handle needed on knock)
+hogman knock hgd1.<...>            # on the joining device (or `hogman knock --stdin`); compare the 6-digit code out-of-band
+hogman approve                     # confirm the 6-digit code (owners admit directly; members forward to pen owner)
 hogman close                       # optional: close an open door early
 
 # 4. Send encrypted messages, secret drops, and pen shouts via the PO Box
@@ -64,7 +65,7 @@ hogman receive list                # inspect pending offers and resumable partia
 - `hogman share <name> <target>`: always-on hosted HTTPS web app, static folder, or game server served by a host device (`is_host=true`).
 - `hogman msg <@handle>`: offline, store-and-forward E2E encrypted PO Box text messages and sealed secret drops (`<= 44 KiB`).
 
-Default `hogman init` requires no `sudo` and prints your 24-word recovery phrase once with no typed confirmation prompt. Note that `hogman init --json` emits `recovery_phrase` on stdout, so avoid piping it to logs or shared terminals. On default installs, the owner key and embedded hosting share one machine and user (so compromising the local daemon compromises the owner key); for separate cold-owner setups, use `hogman init --client-only`, a dedicated server running `hogman hostd`, and `hogman open` / `hogman knock` / `hogman approve` (or `hogman device add`). Always compare the 6-digit verification code over a channel outside Hogman (in person, phone call, or chat).
+Default `hogman init` requires no `sudo` and prints your 24-word recovery phrase once with no typed confirmation prompt. Note that `hogman init --json` emits `recovery_phrase` on stdout, so avoid piping it to logs or shared terminals. On default installs, the owner key and embedded hosting share one machine and user (so compromising the local daemon compromises the owner key); for separate cold-owner setups, use `hogman init --client-only`, a dedicated server running `hogman hostd`, and `hogman open` (or `hogman open --own-device`) / `hogman knock` / `hogman approve`. Always compare the 6-digit verification code over a channel outside Hogman (in person, phone call, or chat).
 
 Install the Hogman browser extension ([browser-ext/README.md](browser-ext/README.md)) to open `https://notes--myfarm.p.hogpen.network/` in Chrome or Firefox alongside any OS VPN, and run `hogman vt100` whenever you want the live pen console.
 

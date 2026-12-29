@@ -1821,7 +1821,27 @@ async fn open_pobox_door_enforces_add_own_single_use_and_fails_closed_after_rota
     store_pen_gmk(&member_kc, fx.group_id, &fx.gmk).unwrap();
     store_device_hybrid_kem(&member_kc, fx.group_id, &bob_kem).unwrap();
 
-    // 1. Non-owner passing explicit max_drops > 1 MUST fail closed (never silently clamped!).
+    // 1. Non-owner calling bare `open` (`own_device = false`) MUST fail closed BEFORE any network
+    //    call (proved with a dead unreachable registry client `http://127.0.0.1:1`)!
+    let dead_client =
+        RegistryClient::new(Url::parse("http://127.0.0.1:1").unwrap(), true).unwrap();
+    let bare_err = open_pobox_door_with_client(
+        &mut member_store,
+        &member_kc,
+        &dead_client,
+        &member_rec,
+        600,
+        None,
+        false,
+    )
+    .await
+    .expect_err("non-owner bare open must fail closed before any network call");
+    assert_eq!(
+        bare_err.to_string(),
+        "Only the pen owner can invite new members. To add another device of your own, run: hogman open --own-device --pen farm"
+    );
+
+    // 2. Non-owner passing explicit max_drops > 1 with `own_device = true` MUST fail closed (never silently clamped!).
     for bad in [2u8, 10, 100] {
         let err = open_pobox_door_with_client(
             &mut member_store,
@@ -1830,10 +1850,10 @@ async fn open_pobox_door_enforces_add_own_single_use_and_fails_closed_after_rota
             &member_rec,
             600,
             Some(bad),
-            false,
+            true,
         )
         .await
-        .expect_err("non-owner max_drops > 1 must fail closed");
+        .expect_err("non-owner max_drops > 1 on own_device must fail closed");
         assert!(
             err.to_string()
                 .contains("AddOwnDevice doors only support max_drops = 1"),
@@ -1842,7 +1862,7 @@ async fn open_pobox_door_enforces_add_own_single_use_and_fails_closed_after_rota
     }
     assert!(fx.mock.lock().unwrap().doors.is_empty());
 
-    // 2. Non-owner passing `None` resolves `AddOwnDevice` with `max_drops == 1` after sync.
+    // 3. Non-owner passing `own_device = true` and `None` resolves `AddOwnDevice` with `max_drops == 1` after sync.
     let opened = open_pobox_door_with_client(
         &mut member_store,
         &member_kc,
@@ -1850,7 +1870,7 @@ async fn open_pobox_door_enforces_add_own_single_use_and_fails_closed_after_rota
         &member_rec,
         600,
         None,
-        false,
+        true,
     )
     .await
     .unwrap();
@@ -1867,10 +1887,9 @@ async fn open_pobox_door_enforces_add_own_single_use_and_fails_closed_after_rota
     .await
     .unwrap();
 
-    // 3. Remote `RotateOwner` rotates ownership away from `fx.sk_owner` while keeping the old
-    //    owner's device active as a regular member. The stale local owner calling
-    //    `open_pobox_door(..., Some(100))` MUST fail closed instead of opening `AddOwnDevice`
-    //    with `max_drops = 100`!
+    // 4. Remote `RotateOwner` rotates ownership away from `fx.sk_owner` while keeping the old
+    //    owner's device active as a regular member. The stale local owner calling bare
+    //    `open_pobox_door(..., Some(100), false)` MUST fail closed instead of opening `AddOwnDevice`!
     let sk_owner_new = Ed25519SecretKey::generate().unwrap();
     let owner_kp_new = HybridKemKeyPair::generate().unwrap();
     let owner_ek_new = owner_kp_new.public_key().unwrap();
@@ -1940,11 +1959,10 @@ async fn open_pobox_door_enforces_add_own_single_use_and_fails_closed_after_rota
         false,
     )
     .await
-    .expect_err("stale local owner after RotateOwner must fail closed on max_drops = 100");
-    assert!(
-        err.to_string().contains("no longer the pen owner")
-            && err.to_string().contains("max_drops = 1"),
-        "unexpected stale-owner error: {err}"
+    .expect_err("stale local owner after RotateOwner must fail closed on bare open");
+    assert_eq!(
+        err.to_string(),
+        "Only the pen owner can invite new members. To add another device of your own, run: hogman open --own-device --pen farm"
     );
     assert!(fx.mock.lock().unwrap().doors.is_empty());
 }
@@ -2148,5 +2166,158 @@ async fn cc09b_close_door_error_preserves_local_secret_and_owner_ack_chunks_by_2
         batches,
         vec![POBOX_MAX_ACK_BATCH, 300 - POBOX_MAX_ACK_BATCH],
         "pobox_ack_owner must be chunked by POBOX_MAX_ACK_BATCH (256)"
+    );
+}
+
+#[tokio::test]
+async fn process_pobox_owner_request_rejects_revoked_requester_and_changed_owner_epoch() {
+    use hogman_dag::{RevokeDeviceOp, compute_key_commit, encrypt_directory, wrap_gmk};
+
+    let mut fx = setup_pen_fixture().await;
+    let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
+    let owner_ek = fx.owner_kp.public_key().unwrap();
+    let owner_ek_hash = compute_owner_ek_hash(&owner_ek).unwrap();
+    let now = unix_now_secs();
+
+    let dev_sk = Ed25519SecretKey::generate().unwrap();
+    let dev_kp = HybridKemKeyPair::generate().unwrap();
+    let dev_ek = dev_kp.public_key().unwrap();
+    let mut knock = KnockPayload {
+        version: POBOX_VERSION,
+        door_id: [0x44; POBOX_ID_LEN],
+        group_id: fx.group_id,
+        opener_pubkey: fx.sk_member.public_key(),
+        pk_device: dev_sk.public_key(),
+        device_key_alg: SigAlg::Ed25519,
+        ek_device: dev_ek.clone(),
+        device_pop: sign_device_pop(&dev_sk, &fx.group_id, &dev_ek).unwrap(),
+        handle: "spoofed".to_owned(),
+        device_name: "alice-tablet".to_owned(),
+        wants_host: false,
+        sent_at_unix: now,
+        sig: Ed25519Signature([0u8; 64]),
+    };
+    knock.sign(&dev_sk).unwrap();
+    let mut mail = SignedMailPayload {
+        version: POBOX_VERSION,
+        group_id: fx.group_id,
+        msg_id: [0xbb; POBOX_ID_LEN],
+        sent_at_unix: now,
+        sender_pubkey: fx.sk_member.public_key(),
+        scope: MailScope::Owner { owner_epoch: 1 },
+        body: MailBody::DeviceAddRequest(Box::new(DeviceAddBody {
+            knock_payload: knock,
+        })),
+        sig: Ed25519Signature([0u8; 64]),
+    };
+    mail.sign(&fx.sk_member).unwrap();
+    let env = seal_owner_mail(&owner_ek, &owner_ek_hash, &mail).unwrap();
+    fx.mock.lock().unwrap().owner_envelopes.push(env);
+
+    // List the pending request at owner_epoch == 1.
+    let batch = list_pobox_owner_requests(
+        &mut fx.owner_store,
+        &fx.owner_kc,
+        &client,
+        &fx.sk_owner,
+        &fx.group_id,
+    )
+    .await
+    .unwrap();
+    assert_eq!(batch.requests.len(), 1);
+    let listed = batch.requests[0].clone();
+    assert_eq!(listed.owner_epoch, 1);
+
+    // 1. Stale/mismatched `owner_epoch` MUST fail closed!
+    let mut stale_epoch_req = listed.clone();
+    stale_epoch_req.owner_epoch = 99;
+    let epoch_err = process_pobox_owner_request(
+        &mut fx.owner_store,
+        &fx.owner_kc,
+        &client,
+        &fx.sk_owner,
+        &stale_epoch_req,
+    )
+    .await
+    .expect_err("changed owner_epoch must fail closed");
+    assert!(
+        epoch_err.to_string().contains("owner_epoch changed"),
+        "unexpected owner_epoch error: {epoch_err}"
+    );
+
+    // 2. Revoking the requesting device between list and process MUST fail closed!
+    let state = fx
+        .owner_store
+        .load_pen_authority_log(&fx.group_id)
+        .unwrap()
+        .unwrap();
+    let gmk2 = Gmk::generate().unwrap();
+    let mut dir2 = fx
+        .owner_store
+        .get_pen(&fx.group_id)
+        .unwrap()
+        .directory
+        .clone()
+        .unwrap();
+    dir2.members.remove(&fx.sk_member.public_key());
+    let enc_dir2 = encrypt_directory(
+        &gmk2,
+        &fx.group_id,
+        1,
+        2,
+        2,
+        &fx.sk_owner.public_key(),
+        &dir2,
+    )
+    .unwrap();
+    let rec_wrap2 = wrap_gmk(
+        &gmk2,
+        &fx.ek_recovery,
+        &fx.group_id,
+        1,
+        2,
+        &fx.sk_owner.public_key(),
+    )
+    .unwrap();
+    let revoke = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: fx.group_id,
+        seq: state.head_seq() + 1,
+        prev_hash: state.head_hash(),
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: fx.sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(rec_wrap2.wrap_alg),
+        op: LogOp::RevokeDevice(Box::new(RevokeDeviceOp {
+            device_pubkey: fx.sk_member.public_key(),
+            additional_device_pubkeys: std::collections::BTreeSet::new(),
+            gmk_epoch: 2,
+            key_commit: compute_key_commit(&fx.group_id, 1, 2, &gmk2),
+            recovery_wrap: rec_wrap2,
+            directory: enc_dir2,
+        })),
+    }
+    .sign(&fx.sk_owner)
+    .unwrap();
+    fx.mock
+        .lock()
+        .unwrap()
+        .entries
+        .push((revoke.body.seq, revoke));
+
+    let rev_err = process_pobox_owner_request(
+        &mut fx.owner_store,
+        &fx.owner_kc,
+        &client,
+        &fx.sk_owner,
+        &listed,
+    )
+    .await
+    .expect_err("revoked requesting device must fail closed");
+    assert!(
+        rev_err.to_string().contains("has been revoked"),
+        "unexpected revoked requester error: {rev_err}"
     );
 }

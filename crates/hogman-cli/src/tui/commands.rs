@@ -308,8 +308,11 @@ pub fn check_pen_mutable(pen: &AdminPenView) -> Result<(), String> {
 
 /// Evaluates an operator's typed confirmation input for a security/destructive modal strictly
 /// fail-closed:
-/// - `ApproveKnock` / `ApproveOwnerDeviceAdd` / `RemoveShare`: typed `y`/`yes` (case-insensitive)
-///   confirms; `n`/`no` declines (for approval modals); anything else (including empty) is invalid.
+/// - `ApproveKnock` (`JoinPen`) / `ApproveOwnerDeviceAdd` / `RemoveShare`: typed `y`/`yes`
+///   (case-insensitive) confirms; `n`/`no` declines (for approval modals); anything else
+///   (including empty) is invalid.
+/// - `ApproveKnock` (`AddOwnDevice`) / `ApproveOwnDeviceBackfill`: requires exact typed 6-digit
+///   SAS (constant-time match via `verify_typed_sas`; bare `y` is rejected); `n`/`no` declines.
 /// - `ApproveBackfill`: requires exact case-sensitive `OWNER-HANDLE` on owner-handle collisions,
 ///   or typed `y`/`yes` otherwise; `n`/`no` declines.
 /// - `ApproveEscalation`: requires exact case-sensitive `SERVER` or `OWNER-HANDLE`; `n`/`no`
@@ -319,11 +322,24 @@ pub fn check_pen_mutable(pen: &AdminPenView) -> Result<(), String> {
 pub fn evaluate_modal_confirmation(modal: &ModalState, raw_input: &str) -> ModalConfirmDecision {
     let trimmed = raw_input.trim();
     match modal {
-        ModalState::ApproveKnock { .. } => {
-            if trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes") {
-                ModalConfirmDecision::Confirmed
-            } else if trimmed.eq_ignore_ascii_case("n") || trimmed.eq_ignore_ascii_case("no") {
+        ModalState::ApproveKnock {
+            door_kind,
+            sas_code,
+            ..
+        } => {
+            if trimmed.eq_ignore_ascii_case("n") || trimmed.eq_ignore_ascii_case("no") {
                 ModalConfirmDecision::Declined
+            } else if *door_kind == hogman_dag::pobox::DoorKind::AddOwnDevice {
+                if verify_typed_sas(sas_code, trimmed) {
+                    ModalConfirmDecision::Confirmed
+                } else {
+                    ModalConfirmDecision::Invalid(
+                        "Type the matching 6-digit verify code to continue (or n to decline)."
+                            .to_owned(),
+                    )
+                }
+            } else if trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes") {
+                ModalConfirmDecision::Confirmed
             } else {
                 ModalConfirmDecision::Invalid(
                     "Type y to approve or n to decline (bare Enter never approves).".to_owned(),

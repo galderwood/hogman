@@ -76,19 +76,13 @@ pub enum Commands {
         all: bool,
     },
 
-    /// Manage personal devices in a pen (add another device for your member account).
-    Device {
-        #[command(subcommand)]
-        action: DeviceCommand,
-    },
-
     /// Enable or disable hosting on an active pen device (Owner-only).
     Server {
         #[command(subcommand)]
         action: ServerCommand,
     },
 
-    /// Open a PO Box public drop-slot door (`hgd1.`) for new members/servers or your own device.
+    /// Open a PO Box public drop-slot door (`hgd1.`) for new members/servers (owner-only) or your own device (`--own-device`).
     Open {
         /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
         #[arg(long)]
@@ -141,7 +135,7 @@ pub enum Commands {
         door_id_pos: Option<String>,
     },
 
-    /// Approve pending PO Box `JoinPen` door drops and owner-lane `DeviceAddRequest`s.
+    /// Approve pending PO Box join requests, own-device requests, and forwarded device-add requests.
     Approve {
         /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
         #[arg(long)]
@@ -865,20 +859,6 @@ pub struct BrowserSetupArgs {
     #[cfg(any(test, debug_assertions))]
     #[arg(long = "firefox-id", hide = true)]
     pub firefox_ids: Vec<String>,
-}
-
-#[derive(Debug, Subcommand)]
-pub enum DeviceCommand {
-    /// Inspect `AddOwnDevice` PO Box drops, verify the 6-digit SAS code, and forward to the owner.
-    Add {
-        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
-        #[arg(long)]
-        pen: Option<String>,
-
-        /// Optional 32-hex `door_id` to target a specific open door.
-        #[arg(long)]
-        door_id: Option<String>,
-    },
 }
 
 /// Arguments for `hogman inbox [--pen <slug>]`, `--watch`, `--shouts`, `read-secret`, `read-result`, or `delete`.

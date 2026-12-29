@@ -164,16 +164,8 @@ fn clap_parses_all_v2_subcommands() {
         vec!["hogman", "close"],
         vec!["hogman", "close", "--pen", "myfarm"],
         vec!["hogman", "close", "--all"],
-        vec!["hogman", "device", "add", "--pen", "myfarm"],
-        vec![
-            "hogman",
-            "device",
-            "add",
-            "--pen",
-            "myfarm",
-            "--door-id",
-            "00000000000000000000000000000000",
-        ],
+        vec!["hogman", "open", "--own-device", "--pen", "myfarm"],
+        vec!["hogman", "approve", "--pen", "myfarm"],
         vec![
             "hogman", "server", "enable", "alice", "macbook", "--pen", "myfarm",
         ],
@@ -6043,6 +6035,44 @@ fn open_own_device_flag_conflicts_with_show_and_keeps_flag_budget_at_three() {
         "expected reserved-handle error from init, got: {err}"
     );
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn device_add_subcommand_is_removed_and_active_help_has_zero_references() {
+    use clap::CommandFactory;
+
+    // `hogman device` and `hogman device add` must fail cleanly with clap errors.
+    assert!(Cli::try_parse_from(["hogman", "device"]).is_err());
+    assert!(Cli::try_parse_from(["hogman", "device", "add"]).is_err());
+    assert!(Cli::try_parse_from(["hogman", "device", "add", "--pen", "myfarm"]).is_err());
+
+    // Recursively render `--help` for every visible command and verify zero `"device add"` text remains.
+    fn check_no_device_add_in_help(cmd: &mut clap::Command, path: &str) {
+        if cmd.is_hide_set() {
+            return;
+        }
+        let help = cmd.render_help().to_string();
+        assert!(
+            !help.to_ascii_lowercase().contains("device add"),
+            "active CLI help for `{path}` still mentions `device add`:\n{help}"
+        );
+        let sub_names: Vec<String> = cmd
+            .get_subcommands()
+            .filter(|s| s.get_name() != "help")
+            .map(|s| s.get_name().to_owned())
+            .collect();
+        for name in sub_names {
+            if let Some(sub) = cmd.find_subcommand_mut(&name) {
+                check_no_device_add_in_help(sub, &format!("{path} {name}"));
+            }
+        }
+    }
+    let mut root = Cli::command();
+    assert!(
+        root.find_subcommand("device").is_none(),
+        "`device` top-level command must be removed when `add` was its sole subcommand"
+    );
+    check_no_device_add_in_help(&mut root, "hogman");
 }
 
 #[test]

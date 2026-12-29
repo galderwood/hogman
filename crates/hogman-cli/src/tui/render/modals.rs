@@ -424,6 +424,7 @@ pub(super) fn render_modal(
         }
         ModalState::OpenDoorLive { .. } => unreachable!(),
         ModalState::ApproveKnock {
+            door_kind,
             handle,
             device_name,
             fingerprint,
@@ -493,7 +494,13 @@ pub(super) fn render_modal(
             );
             body.push_blank();
 
-            let prompt = if debouncing {
+            let prompt = if *door_kind == DoorKind::AddOwnDevice {
+                if debouncing {
+                    "Wait 500ms... Type 6-digit verify code: "
+                } else {
+                    "Type 6-digit verify code + Enter (or n to decline): "
+                }
+            } else if debouncing {
                 "Wait 500ms... [y/N]: "
             } else {
                 "Does code match? [y/N]: "
@@ -1233,7 +1240,8 @@ fn render_open_door_live_band(
             .map(|c| c.iter().collect::<String>())
             .collect()
     };
-    let is_owner_own_device = door.door_kind == DoorKind::AddOwnDevice
+    let is_own_device = door.door_kind == DoorKind::AddOwnDevice;
+    let is_owner_own_device = is_own_device
         && state
             .snapshot
             .dashboard
@@ -1276,7 +1284,7 @@ fn render_open_door_live_band(
         format!("[DOOR OPEN · {role} · {pen} · {expires} · {buf_label}]"),
         theme.banner(),
     )));
-    if is_owner_own_device {
+    if is_own_device {
         lines.push(Line::from(vec![
             Span::styled("Other device runs: ", theme.dim()),
             Span::styled("hogman knock --stdin", theme.bright()),

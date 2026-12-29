@@ -86,7 +86,7 @@ pub enum KeyKind {
     /// and promoted to `OwnerSigningKey` only after registry acceptance.
     PendingOwnerSigningKey,
     /// Strictly owner-local hybrid `X25519 + ML-KEM-768` decapsulation keypair (`owner_dk` /
-    /// `owner_ek`) used exclusively to open member-initiated `device add` envelopes.
+    /// `owner_ek`) used exclusively to open member-initiated own-device add envelopes.
     OwnerHybridKemKey,
     /// Staged Owner hybrid `X25519 + ML-KEM-768` decapsulation keypair persisted BEFORE
     /// posting `CommitOwnerEk` or `RotateOwner` and promoted only after registry acceptance.

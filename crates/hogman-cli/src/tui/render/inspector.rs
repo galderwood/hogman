@@ -1428,13 +1428,18 @@ fn append_door_inspector_lines(
                     fingerprint,
                     ..
                 } => {
-                    lines.push((
-                        Line::from(Span::styled(
+                    let (title_text, action_text) = if pen.local_is_owner {
+                        (
+                            "Pending Own-Device Request",
+                            " verify 6-digit code & approve",
+                        )
+                    } else {
+                        (
                             "Pending AddOwnDevice Request (forward to pen owner)",
-                            theme.warn(),
-                        )),
-                        0,
-                    ));
+                            " verify 6-digit code & forward to owner",
+                        )
+                    };
+                    lines.push((Line::from(Span::styled(title_text, theme.warn())), 0));
                     lines.push((Line::from(""), 0));
                     lines.push(kv_row(
                         "Handle:",
@@ -1474,7 +1479,7 @@ fn append_door_inspector_lines(
                             Span::styled("[a]", theme.bright()),
                             Span::styled(" / ", theme.dim()),
                             Span::styled("[Enter]", theme.bright()),
-                            Span::styled(" verify 6-digit code & forward to owner", theme.base()),
+                            Span::styled(action_text, theme.base()),
                         ]),
                         0,
                     ));

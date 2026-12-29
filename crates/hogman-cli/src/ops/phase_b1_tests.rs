@@ -7129,3 +7129,313 @@ async fn hgo1_recover_sealed_forgotten_password_and_no_lock_wipes_stale_vault_an
 
     fx.shutdown().await;
 }
+
+#[tokio::test]
+async fn recover_rotate_owner_preserves_phase_b_identity_retires_stripped_handles_and_handles_cap_overflow()
+{
+    use std::collections::BTreeSet;
+
+    use crate::ops::{
+        PHASE_B_IDENTITY_UPGRADE_MSG, RecoveryRevocationPolicy, decrypt_latest_directory,
+        plan_recover_rotate_owner, recover_rotate_owner,
+    };
+    use hogman_dag::{MAX_RETIRED_HANDLES, MEMBER_ID_LEN, SignedDirectorySnapshot};
+
+    // Part 1: Phase-B recovery preserves existing retired_handles + surviving members'
+    // member_ids, keeps a partially-revoked handle active (alice has 2 devices, 1 kept),
+    // and retires every stripped member with zero surviving devices (bob -> mid_bob)!
+    let fx = LivePenFixture::setup(true).await;
+    let (_a1_dir, alice1_pk, _) = fx
+        .enroll_device(
+            "alice1",
+            "alice",
+            "alice-laptop",
+            false,
+            None,
+            ApproveCommitOptions::default(),
+        )
+        .await;
+    let (_a2_dir, alice2_pk, _) = fx
+        .enroll_device(
+            "alice2",
+            "alice",
+            "alice-phone",
+            false,
+            None,
+            ApproveCommitOptions::default(),
+        )
+        .await;
+    let (_b_dir, bob_pk, _) = fx
+        .enroll_device(
+            "bob",
+            "bob",
+            "bob-box",
+            false,
+            None,
+            ApproveCommitOptions::default(),
+        )
+        .await;
+
+    let mid_owner = [0x11u8; MEMBER_ID_LEN];
+    let mid_alice = [0x22u8; MEMBER_ID_LEN];
+    let mid_bob = [0x33u8; MEMBER_ID_LEN];
+    let mid_former = [0x44u8; MEMBER_ID_LEN];
+
+    let mut owner_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
+    let owner_kc = open_device_keychains(&fx.owner_dir).unwrap();
+    let reg_client = RegistryClient::new(fx.reg_url.clone(), true).unwrap();
+
+    let st1 = fx.registry.authority_state(fx.group_id).unwrap();
+    let mut pb_dir = owner_store
+        .get_pen(&fx.group_id)
+        .unwrap()
+        .directory
+        .clone()
+        .unwrap();
+    pb_dir.members.get_mut(&fx.owner_dev_pk).unwrap().member_id = Some(mid_owner);
+    pb_dir.members.get_mut(&alice1_pk).unwrap().member_id = Some(mid_alice);
+    pb_dir.members.get_mut(&alice2_pk).unwrap().member_id = Some(mid_alice);
+    pb_dir.members.get_mut(&bob_pk).unwrap().member_id = Some(mid_bob);
+    pb_dir
+        .retired_handles
+        .insert("former".to_owned(), mid_former);
+    pb_dir.allowed_relay_urls = vec!["https://rogue-relay.example".to_owned()];
+    pb_dir.validate_display_fields().unwrap();
+
+    let dir_seq_1 = owner_store.get_pen(&fx.group_id).unwrap().directory_seq + 1;
+    let signed_pb_1 = SignedDirectorySnapshot::sign(
+        &fx.owner_sk,
+        fx.group_id,
+        st1.owner_epoch(),
+        st1.gmk_epoch(),
+        dir_seq_1,
+        &fx.gmk,
+        &pb_dir,
+    )
+    .unwrap();
+    reg_client
+        .put_directory(
+            &fx.group_id,
+            &fx.owner_sk,
+            &signed_pb_1.to_canonical_cbor().unwrap(),
+        )
+        .await
+        .unwrap();
+    owner_store
+        .mutate_pen_atomic(&fx.group_id, |r| {
+            r.directory = Some(pb_dir);
+            r.directory_seq = dir_seq_1;
+            Ok(())
+        })
+        .unwrap();
+
+    let out1 = Box::pin(recover_rotate_owner(
+        &mut owner_store,
+        &owner_kc,
+        "myfarm",
+        &fx.recovery_phrase,
+        RecoveryRevocationPolicy::RevokeAllOthers {
+            keep_devices: BTreeSet::from([alice1_pk]),
+            extra_revokes: BTreeSet::new(),
+        },
+        None,
+        false,
+        true,
+    ))
+    .await
+    .expect("Phase-B recover keeping owner + alice-1 must succeed");
+    assert_eq!(out1.new_owner_epoch, 2);
+
+    let st2 = fx.registry.authority_state(fx.group_id).unwrap();
+    let gmk2 = load_verified_pen_gmk(&owner_kc, &st2).unwrap();
+    let owner_sk_2 = crate::ops::load_owner_secret_key(&owner_kc, fx.group_id).unwrap();
+    let inline_dir_2 = decrypt_latest_directory(&st2, &gmk2)
+        .unwrap()
+        .expect("inline RotateOwner directory must decrypt");
+    let reg_dir_2 = SignedDirectorySnapshot::from_canonical_cbor(
+        &reg_client
+            .get_directory(&fx.group_id, &owner_sk_2)
+            .await
+            .unwrap()
+            .expect("published directory on registry"),
+    )
+    .unwrap()
+    .verify_and_decrypt(
+        &fx.group_id,
+        &st2.pk_owner(),
+        st2.owner_epoch(),
+        st2.gmk_epoch(),
+        &gmk2,
+    )
+    .unwrap();
+    let local_dir_2 = owner_store
+        .get_pen(&fx.group_id)
+        .unwrap()
+        .directory
+        .clone()
+        .unwrap();
+
+    for (label, dir) in [
+        ("inline", &inline_dir_2),
+        ("registry", &reg_dir_2),
+        ("local", &local_dir_2),
+    ] {
+        dir.validate_display_fields().unwrap();
+        assert_eq!(
+            dir.members.keys().copied().collect::<BTreeSet<_>>(),
+            BTreeSet::from([fx.owner_dev_pk, alice1_pk]),
+            "{label} members mismatch"
+        );
+        assert_eq!(
+            dir.members[&fx.owner_dev_pk].member_id,
+            Some(mid_owner),
+            "{label} owner member_id must be preserved"
+        );
+        assert_eq!(
+            dir.members[&alice1_pk].member_id,
+            Some(mid_alice),
+            "{label} surviving alice-1 member_id must be preserved"
+        );
+        assert!(
+            !dir.retired_handles.contains_key("alice"),
+            "{label} alice still has surviving device alice-1 and must NOT be retired"
+        );
+        assert_eq!(
+            dir.retired_handles.get("bob"),
+            Some(&mid_bob),
+            "{label} stripped sole-device member bob MUST be retired into retired_handles"
+        );
+        assert_eq!(
+            dir.retired_handles.get("former"),
+            Some(&mid_former),
+            "{label} existing retired handle 'former' MUST be preserved"
+        );
+        assert_eq!(dir.handles_exhausted_at_unix, None);
+        assert!(dir.allowed_relay_urls.is_empty());
+        assert!(dir.shares.is_empty());
+    }
+
+    // Part 2: Fill retired_handles to exact 512 cap (handles_exhausted_at_unix = None), then
+    // recover stripping alice-1 (sole remaining device of alice): MUST SUCCEED, keep all 512
+    // existing entries, and latch handles_exhausted_at_unix = Some(ts)!
+    let mut cap_dir = local_dir_2;
+    let mut i = 0usize;
+    while cap_dir.retired_handles.len() < MAX_RETIRED_HANDLES {
+        let mut id = [0u8; MEMBER_ID_LEN];
+        id[0] = ((i + 1) & 0xff) as u8;
+        id[1] = (((i + 1) >> 8) & 0xff) as u8;
+        id[15] = 0x66;
+        cap_dir.retired_handles.insert(format!("rec-cap-{i:04}"), id);
+        i += 1;
+    }
+    assert_eq!(cap_dir.retired_handles.len(), MAX_RETIRED_HANDLES);
+    let cap_seq = owner_store.get_pen(&fx.group_id).unwrap().directory_seq + 1;
+    let signed_cap = SignedDirectorySnapshot::sign(
+        &owner_sk_2,
+        fx.group_id,
+        st2.owner_epoch(),
+        st2.gmk_epoch(),
+        cap_seq,
+        &gmk2,
+        &cap_dir,
+    )
+    .unwrap();
+    reg_client
+        .put_directory(
+            &fx.group_id,
+            &owner_sk_2,
+            &signed_cap.to_canonical_cbor().unwrap(),
+        )
+        .await
+        .unwrap();
+    owner_store
+        .mutate_pen_atomic(&fx.group_id, |r| {
+            r.directory = Some(cap_dir);
+            r.directory_seq = cap_seq;
+            Ok(())
+        })
+        .unwrap();
+
+    let out2 = Box::pin(recover_rotate_owner(
+        &mut owner_store,
+        &owner_kc,
+        "myfarm",
+        &fx.recovery_phrase,
+        RecoveryRevocationPolicy::default(), // strips alice1_pk, keeps owner_dev_pk
+        None,
+        false,
+        true,
+    ))
+    .await
+    .expect("Phase-B recover at 512 retired_handles cap MUST still succeed");
+    assert_eq!(out2.new_owner_epoch, 3);
+
+    let dir_3 = owner_store
+        .get_pen(&fx.group_id)
+        .unwrap()
+        .directory
+        .clone()
+        .unwrap();
+    dir_3.validate_display_fields().unwrap();
+    assert_eq!(dir_3.retired_handles.len(), MAX_RETIRED_HANDLES);
+    assert_eq!(dir_3.retired_handles.get("bob"), Some(&mid_bob));
+    assert_eq!(dir_3.retired_handles.get("former"), Some(&mid_former));
+    assert!(!dir_3.retired_handles.contains_key("alice"));
+    let exhausted_ts = dir_3
+        .handles_exhausted_at_unix
+        .expect("512-cap overflow during recover MUST set handles_exhausted_at_unix");
+    assert!(exhausted_ts > 0);
+    assert_eq!(dir_3.members[&fx.owner_dev_pk].member_id, Some(mid_owner));
+
+    // Subsequent recover preserves both the 512 retired_handles AND exact handles_exhausted_at_unix!
+    let out3 = Box::pin(recover_rotate_owner(
+        &mut owner_store,
+        &owner_kc,
+        "myfarm",
+        &fx.recovery_phrase,
+        RecoveryRevocationPolicy::default(),
+        None,
+        false,
+        true,
+    ))
+    .await
+    .expect("subsequent Phase-B recover must preserve handles_exhausted_at_unix");
+    assert_eq!(out3.new_owner_epoch, 4);
+    let dir_4 = owner_store
+        .get_pen(&fx.group_id)
+        .unwrap()
+        .directory
+        .clone()
+        .unwrap();
+    assert_eq!(dir_4.retired_handles.len(), MAX_RETIRED_HANDLES);
+    assert_eq!(dir_4.handles_exhausted_at_unix, Some(exhausted_ts));
+    assert_eq!(dir_4.members[&fx.owner_dev_pk].member_id, Some(mid_owner));
+
+    // Part 3: Fail closed cleanly with PHASE_B_IDENTITY_UPGRADE_MSG if recovery strips ALL
+    // active devices on a Phase-B pen (cannot drop retired_handles or emit invalid empty Phase-B).
+    let zero_surviving_err = plan_recover_rotate_owner(
+        &owner_store,
+        "myfarm",
+        &fx.recovery_phrase,
+        RecoveryRevocationPolicy::RevokeAllOthers {
+            keep_devices: BTreeSet::new(),
+            extra_revokes: BTreeSet::from([fx.owner_dev_pk]),
+        },
+        None,
+        false,
+        true,
+    )
+    .await
+    .expect_err("Phase-B recovery leaving 0 surviving members must fail closed with upgrade msg");
+    assert_eq!(zero_surviving_err.to_string(), PHASE_B_IDENTITY_UPGRADE_MSG);
+    assert_eq!(
+        fx.registry
+            .authority_state(fx.group_id)
+            .unwrap()
+            .owner_epoch(),
+        4,
+        "failed Phase-B recovery plan must not mutate registry"
+    );
+
+    fx.shutdown().await;
+}

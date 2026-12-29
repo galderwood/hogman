@@ -34,7 +34,7 @@ use crate::ops::pobox_door::{
     fetch_and_verify_door_for_knock, format_duration_brief, forward_device_add_to_owner,
     list_pobox_owner_requests, open_pobox_door, parse_door_id_hex, parse_pobox_door_ttl,
     poll_knock_pickup, process_pobox_owner_request, reconstruct_persisted_door,
-    resolve_door_opener_key, submit_verified_pobox_knock, sweep_expired_doors,
+    resolve_door_opener_key, submit_verified_pobox_knock, sweep_expired_doors, verify_typed_sas,
 };
 use crate::ops::{
     load_or_init_master_seed, load_owner_secret_key_opt, resolve_pen,
@@ -210,6 +210,23 @@ pub(super) fn prompt_exact_token<IO: ApprovePromptIo>(
     };
     let typed = line.trim().to_owned();
     if typed == expected {
+        Ok(PromptOutcome::Matched(typed))
+    } else {
+        Ok(PromptOutcome::Mismatch)
+    }
+}
+
+fn prompt_typed_sas_outcome<IO: ApprovePromptIo>(
+    io: &mut IO,
+    expected_sas: &str,
+    prompt: &str,
+) -> io::Result<PromptOutcome> {
+    io.write_prompt(prompt)?;
+    let Some(line) = io.read_line()? else {
+        return Ok(PromptOutcome::Eof);
+    };
+    let typed = line.trim().to_owned();
+    if verify_typed_sas(expected_sas, &typed) {
         Ok(PromptOutcome::Matched(typed))
     } else {
         Ok(PromptOutcome::Mismatch)
@@ -1541,6 +1558,36 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
                             stale_or_invalid_drop_ids.push(drop.drop_id);
                             continue;
                         }
+                        if shown_any_prompt {
+                            io.write_prompt("\n")?;
+                        }
+                        shown_any_prompt = true;
+                        io.write_prompt(&format_drop_summary_with_color(
+                            drop,
+                            owner_handle.as_deref(),
+                            io.use_stderr_color(),
+                        ))?;
+                        io.write_prompt(&format!(
+                            "NOTE: device '{}' is already active in Layer-0 but missing its encrypted directory entry under the owner's handle.\n",
+                            sanitize_cli_display(&drop.knock.device_name),
+                        ))?;
+                        match prompt_typed_sas_outcome(
+                            io,
+                            &drop.sas,
+                            "Type the 6-digit verify code to backfill this device under the owner handle [anything else skips]: ",
+                        )? {
+                            PromptOutcome::Matched(_) => {}
+                            PromptOutcome::Mismatch => {
+                                io.write_prompt(
+                                    "Verification code mismatch; skipping own-device directory backfill.\n",
+                                )?;
+                                continue;
+                            }
+                            PromptOutcome::Eof => {
+                                hit_eof = true;
+                                break;
+                            }
+                        }
                         if cached_sk_owner.is_none() {
                             super::owner_unlock::reconcile_and_unlock_pen_record(
                                 &mut store,
@@ -1571,6 +1618,7 @@ pub(super) async fn run_pobox_approve_with_password_file<IO: ApprovePromptIo>(
                             &rec.device_pubkey,
                             &drop.knock.pk_device,
                             drop.knock.device_name.clone(),
+                            true,
                         )
                         .await
                         {
@@ -5301,5 +5349,810 @@ mod tests {
         assert_eq!(alice_door.door_kind, DoorKind::AddOwnDevice);
         assert_eq!(alice_door.max_drops, 1);
         assert!(alice_open_io.output.contains("hogman device add"));
+    }
+
+    #[tokio::test]
+    async fn phase_b_fixture_guards_join_rename_and_allows_own_device_and_owner_lane() {
+        use crate::ops::{
+            PHASE_B_IDENTITY_UPGRADE_MSG, load_verified_pen_gmk, rename_member, sync_pen_once,
+        };
+        use hogman_dag::{MEMBER_ID_LEN, SignedDirectorySnapshot};
+
+        // Heap-allocate the async state machine so debug builds stay well under Windows' 1 MiB
+        // test thread stack.
+        Box::pin(async {
+            let fx = setup_local_pen_fixture().await;
+            let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
+
+            // Enroll alice while still Phase-A.
+            let mut open_io = ScriptedIo::new(&[]);
+            let join_door = Box::pin(run_pobox_open(
+                fx.owner_dir.path(),
+                true,
+                false,
+                Some("farm"),
+                None,
+                Some(10),
+                false,
+                &mut open_io,
+            ))
+            .await
+            .unwrap();
+
+            let alice1_dir = LocalTestDir::new("pb-alice1");
+            let mut a1_store = ClientStore::open(alice1_dir.path().to_path_buf()).unwrap();
+            let a1_kc = open_device_keychains(alice1_dir.path()).unwrap();
+            let a1_knock = Box::pin(submit_pobox_knock(
+                &mut a1_store,
+                &a1_kc,
+                &client,
+                &join_door.door_key,
+                "alice",
+                "alice-laptop",
+                false,
+                true,
+            ))
+            .await
+            .unwrap();
+
+            let mut app_io = ScriptedIo::new(&["y\n"]);
+            assert_eq!(
+                Box::pin(run_pobox_approve(
+                    fx.owner_dir.path(),
+                    true,
+                    false,
+                    Some("farm"),
+                    None,
+                    false,
+                    &mut app_io,
+                ))
+                .await
+                .unwrap(),
+                1
+            );
+
+            // Upgrade directory to a valid Phase-B fixture with member_ids, retired_handles,
+            // and handles_exhausted_at_unix = Some(1_775_000_000).
+            let mid_owner = [0x11u8; MEMBER_ID_LEN];
+            let mid_alice = [0x22u8; MEMBER_ID_LEN];
+            let mid_legacy = [0x55u8; MEMBER_ID_LEN];
+
+            let mut o_store = ClientStore::open(fx.owner_dir.path().to_path_buf()).unwrap();
+            let o_kc = open_device_keychains(fx.owner_dir.path()).unwrap();
+            let gid = o_store.find_by_slug("farm").unwrap().group_id;
+            let owner_dev_pk = o_store.get_pen(&gid).unwrap().device_pubkey;
+            let (st, _) =
+                sync_authority_state_from_registry(&mut o_store, &client, &fx.sk_owner, &gid)
+                    .await
+                    .unwrap();
+            let gmk1 = load_verified_pen_gmk(&o_kc, &st).unwrap();
+            let mut pb_dir = o_store.get_pen(&gid).unwrap().directory.clone().unwrap();
+            pb_dir.members.get_mut(&owner_dev_pk).unwrap().member_id = Some(mid_owner);
+            pb_dir
+                .members
+                .get_mut(&a1_knock.device_pubkey)
+                .unwrap()
+                .member_id = Some(mid_alice);
+            pb_dir
+                .retired_handles
+                .insert("legacy-retired".to_owned(), mid_legacy);
+            pb_dir.handles_exhausted_at_unix = Some(1_775_000_000);
+            pb_dir.validate_display_fields().unwrap();
+
+            let next_seq = o_store.get_pen(&gid).unwrap().directory_seq + 1;
+            let signed_pb = SignedDirectorySnapshot::sign(
+                &fx.sk_owner,
+                gid,
+                st.owner_epoch(),
+                st.gmk_epoch(),
+                next_seq,
+                &gmk1,
+                &pb_dir,
+            )
+            .unwrap();
+            client
+                .put_directory(&gid, &fx.sk_owner, &signed_pb.to_canonical_cbor().unwrap())
+                .await
+                .unwrap();
+            o_store
+                .mutate_pen_atomic(&gid, |r| {
+                    r.directory = Some(pb_dir.clone());
+                    r.directory_seq = next_seq;
+                    Ok(())
+                })
+                .unwrap();
+
+            // 1. JoinPen approve against Phase-B DirectorySnapshot MUST fail closed with upgrade msg.
+            let dave_dir = LocalTestDir::new("pb-dave");
+            let mut dave_store = ClientStore::open(dave_dir.path().to_path_buf()).unwrap();
+            let dave_kc = open_device_keychains(dave_dir.path()).unwrap();
+            let _dave_knock = Box::pin(submit_pobox_knock(
+                &mut dave_store,
+                &dave_kc,
+                &client,
+                &join_door.door_key,
+                "dave",
+                "dave-box",
+                false,
+                true,
+            ))
+            .await
+            .unwrap();
+            let join_batch =
+                fetch_and_verify_door_drops(&o_kc, &client, &fx.sk_owner, &join_door.door_id)
+                    .await
+                    .unwrap();
+            let join_err = Box::pin(approve_pobox_join_drop(
+                &mut o_store,
+                &o_kc,
+                &client,
+                &fx.sk_owner,
+                &join_batch.drops[0],
+                true,
+                None,
+                None,
+                false,
+                false,
+                false,
+            ))
+            .await
+            .expect_err("JoinPen approve on Phase-B pen must fail closed");
+            assert_eq!(join_err.to_string(), PHASE_B_IDENTITY_UPGRADE_MSG);
+            close_pobox_door(&mut o_store, &o_kc, &client, &fx.sk_owner, &gid, &join_door.door_id)
+                .await
+                .unwrap();
+
+            // 2. member rename against Phase-B DirectorySnapshot MUST fail closed with upgrade msg.
+            let rename_err =
+                Box::pin(rename_member(&mut o_store, &o_kc, "farm", "alice", "alicia", false, true))
+                    .await
+                    .expect_err("member rename on Phase-B pen must fail closed");
+            assert_eq!(rename_err.to_string(), PHASE_B_IDENTITY_UPGRADE_MSG);
+
+            // 3. --own-device approve against Phase-B pen MUST succeed, inherit owner's member_id,
+            //    and preserve retired_handles + handles_exhausted_at_unix!
+            let mut own_open_io = ScriptedIo::new(&[]);
+            let own_door = Box::pin(run_pobox_open(
+                fx.owner_dir.path(),
+                true,
+                false,
+                Some("farm"),
+                None,
+                None,
+                true,
+                &mut own_open_io,
+            ))
+            .await
+            .unwrap();
+            let own2_dir = LocalTestDir::new("pb-owner2");
+            let mut own2_store = ClientStore::open(own2_dir.path().to_path_buf()).unwrap();
+            let own2_kc = open_device_keychains(own2_dir.path()).unwrap();
+            let own2_knock = Box::pin(submit_pobox_knock(
+                &mut own2_store,
+                &own2_kc,
+                &client,
+                &own_door.door_key,
+                RESERVED_OWN_DEVICE_HANDLE,
+                "owner-laptop",
+                false,
+                true,
+            ))
+            .await
+            .unwrap();
+            let mut own_app_io = ScriptedIo::new(&["y\n"]);
+            assert_eq!(
+                Box::pin(run_pobox_approve(
+                    fx.owner_dir.path(),
+                    true,
+                    false,
+                    Some("farm"),
+                    None,
+                    false,
+                    &mut own_app_io,
+                ))
+                .await
+                .unwrap(),
+                1
+            );
+            o_store.reload().unwrap();
+            let dir_after_own = o_store.get_pen(&gid).unwrap().directory.clone().unwrap();
+            assert_eq!(
+                dir_after_own.members[&own2_knock.device_pubkey].handle,
+                "owner"
+            );
+            assert_eq!(
+                dir_after_own.members[&own2_knock.device_pubkey].member_id,
+                Some(mid_owner)
+            );
+            assert_eq!(
+                dir_after_own.retired_handles.get("legacy-retired"),
+                Some(&mid_legacy)
+            );
+            assert_eq!(dir_after_own.handles_exhausted_at_unix, Some(1_775_000_000));
+
+            // 4. Owner-lane DeviceAddRequest from alice-laptop adding alice-tablet against Phase-B
+            //    MUST succeed, inherit mid_alice, and preserve retired_handles + exhaustion latch!
+            Box::pin(sync_pen_once(&mut a1_store, &a1_kc, "farm", None, false, true))
+                .await
+                .unwrap();
+            let mut a1_open_io = ScriptedIo::new(&[]);
+            let a1_own_door = Box::pin(run_pobox_open(
+                alice1_dir.path(),
+                true,
+                false,
+                Some("farm"),
+                None,
+                None,
+                true,
+                &mut a1_open_io,
+            ))
+            .await
+            .unwrap();
+            let alice2_dir = LocalTestDir::new("pb-alice2");
+            let mut a2_store = ClientStore::open(alice2_dir.path().to_path_buf()).unwrap();
+            let a2_kc = open_device_keychains(alice2_dir.path()).unwrap();
+            let a2_knock = Box::pin(submit_pobox_knock(
+                &mut a2_store,
+                &a2_kc,
+                &client,
+                &a1_own_door.door_key,
+                RESERVED_OWN_DEVICE_HANDLE,
+                "alice-tablet",
+                false,
+                true,
+            ))
+            .await
+            .unwrap();
+            let mut a1_fwd_io = ScriptedIo::new(&["y\n"]);
+            assert_eq!(
+                Box::pin(run_pobox_device_add(
+                    alice1_dir.path(),
+                    true,
+                    false,
+                    Some("farm"),
+                    None,
+                    &mut a1_fwd_io,
+                ))
+                .await
+                .unwrap(),
+                1
+            );
+            let mut app_a2_io = ScriptedIo::new(&["y\n"]);
+            assert_eq!(
+                Box::pin(run_pobox_approve(
+                    fx.owner_dir.path(),
+                    true,
+                    false,
+                    Some("farm"),
+                    None,
+                    false,
+                    &mut app_a2_io,
+                ))
+                .await
+                .unwrap(),
+                1
+            );
+            o_store.reload().unwrap();
+            let dir_after_a2 = o_store.get_pen(&gid).unwrap().directory.clone().unwrap();
+            assert_eq!(
+                dir_after_a2.members[&a2_knock.device_pubkey].handle,
+                "alice"
+            );
+            assert_eq!(
+                dir_after_a2.members[&a2_knock.device_pubkey].member_id,
+                Some(mid_alice)
+            );
+            assert_eq!(
+                dir_after_a2.retired_handles.get("legacy-retired"),
+                Some(&mid_legacy)
+            );
+            assert_eq!(dir_after_a2.handles_exhausted_at_unix, Some(1_775_000_000));
+            dir_after_a2.validate_display_fields().unwrap();
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn phase_b_fixture_kick_and_self_revoke_retire_handles_and_handle_512_cap() {
+        use crate::ops::{kick_devices, load_verified_pen_gmk};
+        use hogman_dag::{
+            AddDeviceOp, LogOp, MAX_RETIRED_HANDLES, MEMBER_ID_LEN, MemberProfile,
+            PROTOCOL_VERSION, SelfRevokeDeviceOp, SignedDirectorySnapshot, UnsignedLogEntry,
+            wrap_gmk,
+        };
+
+        let fx = setup_local_pen_fixture().await;
+        let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
+        let mut o_store = ClientStore::open(fx.owner_dir.path().to_path_buf()).unwrap();
+        let o_kc = open_device_keychains(fx.owner_dir.path()).unwrap();
+        let gid = o_store.find_by_slug("farm").unwrap().group_id;
+        let owner_dev_pk = o_store.get_pen(&gid).unwrap().device_pubkey;
+        let (mut st, _) =
+            sync_authority_state_from_registry(&mut o_store, &client, &fx.sk_owner, &gid)
+                .await
+                .unwrap();
+        let gmk1 = load_verified_pen_gmk(&o_kc, &st).unwrap();
+
+        let mid_owner = [0x11u8; MEMBER_ID_LEN];
+        let mid_alice = [0x22u8; MEMBER_ID_LEN];
+        let mid_bob = [0x33u8; MEMBER_ID_LEN];
+        let mid_carol = [0x44u8; MEMBER_ID_LEN];
+        let mid_legacy = [0x55u8; MEMBER_ID_LEN];
+
+        let mut add_dev = |handle: &str, dev_name: &str, mid: [u8; MEMBER_ID_LEN]| {
+            let sk = Ed25519SecretKey::generate().unwrap();
+            let kem = HybridKemKeyPair::generate().unwrap();
+            let ek = kem.public_key().unwrap();
+            let pop = sign_device_pop(&sk, &gid, &ek).unwrap();
+            let wrap = wrap_gmk(
+                &gmk1,
+                &ek,
+                &gid,
+                st.owner_epoch(),
+                st.gmk_epoch(),
+                &sk.public_key(),
+            )
+            .unwrap();
+            let entry = UnsignedLogEntry {
+                protocol_version: PROTOCOL_VERSION,
+                group_id: gid,
+                seq: st.head_seq() + 1,
+                prev_hash: st.head_hash(),
+                owner_epoch: st.owner_epoch(),
+                recovery_epoch: st.recovery_epoch(),
+                author: fx.sk_owner.public_key(),
+                co_signer: None,
+                sig_alg: SigAlg::Ed25519,
+                wrap_alg: Some(wrap.wrap_alg),
+                op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                    device_pubkey: sk.public_key(),
+                    device_key_alg: SigAlg::Ed25519,
+                    device_ek: ek,
+                    device_pop: pop,
+                    is_host: false,
+                    device_wrap: wrap,
+                })),
+            }
+            .sign(&fx.sk_owner)
+            .unwrap();
+            st.apply_entry(entry.clone(), None).unwrap();
+            (
+                sk,
+                entry,
+                MemberProfile {
+                    handle: handle.to_owned(),
+                    device_name: dev_name.to_owned(),
+                    member_id: Some(mid),
+                },
+            )
+        };
+
+        let (a1_sk, a1_entry, a1_prof) = add_dev("alice", "alice-laptop", mid_alice);
+        let (a2_sk, a2_entry, a2_prof) = add_dev("alice", "alice-phone", mid_alice);
+        let (bob_sk, bob_entry, bob_prof) = add_dev("bob", "bob-box", mid_bob);
+        let (carol_sk, carol_entry, carol_prof) = add_dev("carol", "carol-box", mid_carol);
+        for e in [&a1_entry, &a2_entry, &bob_entry, &carol_entry] {
+            client.append_entry(&fx.sk_owner, &gid, e, None, &[]).await.unwrap();
+        }
+
+        let mut pb_dir = o_store.get_pen(&gid).unwrap().directory.clone().unwrap();
+        pb_dir.members.get_mut(&owner_dev_pk).unwrap().member_id = Some(mid_owner);
+        pb_dir.members.insert(a1_sk.public_key(), a1_prof);
+        pb_dir.members.insert(a2_sk.public_key(), a2_prof);
+        pb_dir.members.insert(bob_sk.public_key(), bob_prof);
+        pb_dir.members.insert(carol_sk.public_key(), carol_prof);
+        pb_dir
+            .retired_handles
+            .insert("legacy-retired".to_owned(), mid_legacy);
+        pb_dir.validate_display_fields().unwrap();
+
+        let dir_seq = o_store.get_pen(&gid).unwrap().directory_seq + 1;
+        let signed_pb = SignedDirectorySnapshot::sign(
+            &fx.sk_owner,
+            gid,
+            st.owner_epoch(),
+            st.gmk_epoch(),
+            dir_seq,
+            &gmk1,
+            &pb_dir,
+        )
+        .unwrap();
+        client
+            .put_directory(&gid, &fx.sk_owner, &signed_pb.to_canonical_cbor().unwrap())
+            .await
+            .unwrap();
+        o_store.save_pen_authority_log(&st).unwrap();
+        o_store
+            .mutate_pen_atomic(&gid, |r| {
+                r.record_verified_authority_head(&st);
+                r.directory = Some(pb_dir);
+                r.directory_seq = dir_seq;
+                Ok(())
+            })
+            .unwrap();
+
+        // 1. Kick 1 of 2 devices for @alice (`alice-laptop`): @alice stays active (NOT retired)!
+        kick_devices(&mut o_store, &o_kc, "farm", &[a1_sk.public_key()], true)
+            .await
+            .expect("kick 1 of 2 alice devices must succeed");
+        // Lightweight pobox MockState does not auto-clear previous-epoch out-of-log directory on
+        // GMK-rotating append_entry (real registry clears stale gmk_epoch directory on RevokeDevice).
+        fx.mock.lock().unwrap().directory_cbor = None;
+        o_store.reload().unwrap();
+        let dir1 = o_store.get_pen(&gid).unwrap().directory.clone().unwrap();
+        assert!(!dir1.members.contains_key(&a1_sk.public_key()));
+        assert!(dir1.members.contains_key(&a2_sk.public_key()));
+        assert!(!dir1.retired_handles.contains_key("alice"));
+        assert_eq!(dir1.retired_handles.get("legacy-retired"), Some(&mid_legacy));
+
+        // 2. Bob self-revokes (`SelfRevokeDevice`), then owner kicks alice's last device:
+        //    BOTH ("alice", mid_alice) AND self-revoked ("bob", mid_bob) are retired cleanly!
+        let (st_pre_sr, _) =
+            sync_authority_state_from_registry(&mut o_store, &client, &fx.sk_owner, &gid)
+                .await
+                .unwrap();
+        let sr_entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: gid,
+            seq: st_pre_sr.head_seq() + 1,
+            prev_hash: st_pre_sr.head_hash(),
+            owner_epoch: st_pre_sr.owner_epoch(),
+            recovery_epoch: st_pre_sr.recovery_epoch(),
+            author: bob_sk.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: None,
+            op: LogOp::SelfRevokeDevice(SelfRevokeDeviceOp {
+                device_pubkey: bob_sk.public_key(),
+            }),
+        }
+        .sign(&bob_sk)
+        .unwrap();
+        client
+            .append_entry(&bob_sk, &gid, &sr_entry, None, &[])
+            .await
+            .unwrap();
+
+        kick_devices(&mut o_store, &o_kc, "farm", &[a2_sk.public_key()], true)
+            .await
+            .expect("kicking last alice device after bob self-revoke must succeed");
+        o_store.reload().unwrap();
+        let dir2 = o_store.get_pen(&gid).unwrap().directory.clone().unwrap();
+        assert_eq!(dir2.retired_handles.get("alice"), Some(&mid_alice));
+        assert_eq!(dir2.retired_handles.get("bob"), Some(&mid_bob));
+        assert_eq!(dir2.retired_handles.get("legacy-retired"), Some(&mid_legacy));
+        assert_eq!(dir2.handles_exhausted_at_unix, None);
+
+        // 3. Fill retired_handles to exact 512 cap, then kick carol's sole device:
+        //    revocation MUST STILL SUCCEED, keep all 512 entries, and set
+        //    handles_exhausted_at_unix = Some(ts) (> 0)!
+        let (st_pre_cap, _) =
+            sync_authority_state_from_registry(&mut o_store, &client, &fx.sk_owner, &gid)
+                .await
+                .unwrap();
+        let gmk_cur = load_verified_pen_gmk(&o_kc, &st_pre_cap).unwrap();
+        let mut cap_dir = dir2;
+        let mut idx = 0usize;
+        while cap_dir.retired_handles.len() < MAX_RETIRED_HANDLES {
+            let mut id = [0u8; MEMBER_ID_LEN];
+            id[0] = ((idx + 1) & 0xff) as u8;
+            id[1] = (((idx + 1) >> 8) & 0xff) as u8;
+            id[15] = 0x88;
+            cap_dir
+                .retired_handles
+                .insert(format!("cap-filler-{idx:04}"), id);
+            idx += 1;
+        }
+        let cap_seq = o_store.get_pen(&gid).unwrap().directory_seq + 1;
+        let signed_cap = SignedDirectorySnapshot::sign(
+            &fx.sk_owner,
+            gid,
+            st_pre_cap.owner_epoch(),
+            st_pre_cap.gmk_epoch(),
+            cap_seq,
+            &gmk_cur,
+            &cap_dir,
+        )
+        .unwrap();
+        client
+            .put_directory(&gid, &fx.sk_owner, &signed_cap.to_canonical_cbor().unwrap())
+            .await
+            .unwrap();
+        o_store
+            .mutate_pen_atomic(&gid, |r| {
+                r.directory = Some(cap_dir);
+                r.directory_seq = cap_seq;
+                Ok(())
+            })
+            .unwrap();
+
+        kick_devices(&mut o_store, &o_kc, "farm", &[carol_sk.public_key()], true)
+            .await
+            .expect("kicking last carol device at 512 retired_handles cap MUST still succeed");
+        o_store.reload().unwrap();
+        let dir3 = o_store.get_pen(&gid).unwrap().directory.clone().unwrap();
+        assert!(!dir3.members.contains_key(&carol_sk.public_key()));
+        assert_eq!(dir3.retired_handles.len(), MAX_RETIRED_HANDLES);
+        assert!(!dir3.retired_handles.contains_key("carol"));
+        assert!(
+            dir3.handles_exhausted_at_unix.is_some_and(|ts| ts > 0),
+            "512-cap overflow on kick must latch handles_exhausted_at_unix > 0"
+        );
+        dir3.validate_display_fields().unwrap();
+    }
+
+    #[tokio::test]
+    async fn cli_own_device_backfill_requires_matching_typed_6_digit_sas_and_inherits_phase_b_member_id()
+    {
+        use crate::ops::load_verified_pen_gmk;
+        use hogman_dag::{
+            AddDeviceOp, LogOp, MEMBER_ID_LEN, PROTOCOL_VERSION, SignedDirectorySnapshot,
+            UnsignedLogEntry, wrap_gmk,
+        };
+
+        let fx = setup_local_pen_fixture().await;
+        let client = RegistryClient::new(fx.registry_url.clone(), true).unwrap();
+
+        // Upgrade pen directory to Phase-B (`owner` has mid_owner + existing retired handle).
+        let mid_owner = [0xA5u8; MEMBER_ID_LEN];
+        let mid_former = [0x5Au8; MEMBER_ID_LEN];
+        let mut o_store = ClientStore::open(fx.owner_dir.path().to_path_buf()).unwrap();
+        let o_kc = open_device_keychains(fx.owner_dir.path()).unwrap();
+        let gid = o_store.find_by_slug("farm").unwrap().group_id;
+        let owner_dev_pk = o_store.get_pen(&gid).unwrap().device_pubkey;
+        let (mut st, _) =
+            sync_authority_state_from_registry(&mut o_store, &client, &fx.sk_owner, &gid)
+                .await
+                .unwrap();
+        let gmk = load_verified_pen_gmk(&o_kc, &st).unwrap();
+
+        let mut pb_dir = o_store.get_pen(&gid).unwrap().directory.clone().unwrap();
+        pb_dir.members.get_mut(&owner_dev_pk).unwrap().member_id = Some(mid_owner);
+        pb_dir
+            .retired_handles
+            .insert("former".to_owned(), mid_former);
+        let dir_seq = o_store.get_pen(&gid).unwrap().directory_seq + 1;
+        let signed_pb = SignedDirectorySnapshot::sign(
+            &fx.sk_owner,
+            gid,
+            st.owner_epoch(),
+            st.gmk_epoch(),
+            dir_seq,
+            &gmk,
+            &pb_dir,
+        )
+        .unwrap();
+        client
+            .put_directory(&gid, &fx.sk_owner, &signed_pb.to_canonical_cbor().unwrap())
+            .await
+            .unwrap();
+        o_store
+            .mutate_pen_atomic(&gid, |r| {
+                r.directory = Some(pb_dir);
+                r.directory_seq = dir_seq;
+                Ok(())
+            })
+            .unwrap();
+
+        // Owner opens single-use --own-device door, second device knocks.
+        let mut open_io = ScriptedIo::new(&[]);
+        let opened = run_pobox_open(
+            fx.owner_dir.path(),
+            true,
+            false,
+            Some("farm"),
+            None,
+            None,
+            true,
+            &mut open_io,
+        )
+        .await
+        .unwrap();
+        let second_dir = LocalTestDir::new("cli-bf-second");
+        let mut s_store = ClientStore::open(second_dir.path().to_path_buf()).unwrap();
+        let s_kc = open_device_keychains(second_dir.path()).unwrap();
+        let knocked = submit_pobox_knock(
+            &mut s_store,
+            &s_kc,
+            &client,
+            &opened.door_key,
+            RESERVED_OWN_DEVICE_HANDLE,
+            "owner-backup",
+            false,
+            true,
+        )
+        .await
+        .unwrap();
+
+        // Simulate crash between Layer-0 AddDevice and PUT /directory: device is active in
+        // Layer-0 but absent from DirectorySnapshot.members, while drop remains on the door.
+        let sk_opener = resolve_door_opener_key(&o_kc, gid, &opened.door_id).unwrap();
+        let batch = fetch_and_verify_door_drops(&o_kc, &client, &sk_opener, &opened.door_id)
+            .await
+            .unwrap();
+        let drop = &batch.drops[0];
+        let device_wrap = wrap_gmk(
+            &gmk,
+            &drop.knock.ek_device,
+            &gid,
+            st.owner_epoch(),
+            st.gmk_epoch(),
+            &drop.knock.pk_device,
+        )
+        .unwrap();
+        let add_entry = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id: gid,
+            seq: st.head_seq() + 1,
+            prev_hash: st.head_hash(),
+            owner_epoch: st.owner_epoch(),
+            recovery_epoch: st.recovery_epoch(),
+            author: fx.sk_owner.public_key(),
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(device_wrap.wrap_alg),
+            op: LogOp::AddDevice(Box::new(AddDeviceOp {
+                device_pubkey: drop.knock.pk_device,
+                device_key_alg: drop.knock.device_key_alg,
+                device_ek: drop.knock.ek_device.clone(),
+                device_pop: drop.knock.device_pop,
+                is_host: false,
+                device_wrap,
+            })),
+        }
+        .sign(&fx.sk_owner)
+        .unwrap();
+        st.apply_entry(add_entry.clone(), None).unwrap();
+        client
+            .append_entry(&fx.sk_owner, &gid, &add_entry, None, &[])
+            .await
+            .unwrap();
+
+        // 1. Direct backfill helper with sas_confirmed = false MUST fail closed.
+        let mut hydrated =
+            load_or_hydrate_directory(&o_store, &o_kc, &st, Some(&client), &fx.sk_owner)
+                .await
+                .unwrap();
+        let unconfirmed_err = backfill_owner_own_device_directory_if_missing(
+            &mut o_store,
+            &o_kc,
+            &client,
+            &fx.sk_owner,
+            &st,
+            &mut hydrated,
+            &owner_dev_pk,
+            &knocked.device_pubkey,
+            "owner-backup".to_owned(),
+            false,
+        )
+        .await
+        .expect_err("backfill with sas_confirmed=false must fail closed");
+        assert!(unconfirmed_err.to_string().contains("verification code"));
+
+        // 2. CLI with empty stdin (missing SAS / EOF) MUST fail closed.
+        let mut eof_io = ScriptedIo::new(&[]);
+        let eof_err = run_pobox_approve(
+            fx.owner_dir.path(),
+            true,
+            false,
+            Some("farm"),
+            None,
+            false,
+            &mut eof_io,
+        )
+        .await
+        .expect_err("missing SAS (EOF) must fail closed on own-device backfill");
+        assert!(eof_err.to_string().contains("EOF"));
+        assert!(
+            eof_io.prompts.contains(&format!("Verify code: {}", knocked.sas)),
+            "backfill prompt must display exact 6-digit SAS:\n{}",
+            eof_io.prompts
+        );
+        o_store.reload().unwrap();
+        assert!(
+            !o_store
+                .get_pen(&gid)
+                .unwrap()
+                .directory
+                .as_ref()
+                .unwrap()
+                .members
+                .contains_key(&knocked.device_pubkey),
+            "EOF must not backfill directory"
+        );
+
+        // 3. CLI with bare "y" (not 6-digit SAS) MUST NOT backfill!
+        let mut yes_io = ScriptedIo::new(&["y\n"]);
+        run_pobox_approve(
+            fx.owner_dir.path(),
+            true,
+            false,
+            Some("farm"),
+            None,
+            false,
+            &mut yes_io,
+        )
+        .await
+        .unwrap();
+        assert!(yes_io.prompts.contains("Verification code mismatch"));
+        o_store.reload().unwrap();
+        assert!(
+            !o_store
+                .get_pen(&gid)
+                .unwrap()
+                .directory
+                .as_ref()
+                .unwrap()
+                .members
+                .contains_key(&knocked.device_pubkey),
+            "plain 'y' must not bypass typed 6-digit SAS on own-device backfill"
+        );
+
+        // 4. CLI with wrong 6-digit SAS MUST NOT backfill!
+        let wrong_sas = if knocked.sas == "000-000" {
+            "999-999\n"
+        } else {
+            "000-000\n"
+        };
+        let mut wrong_io = ScriptedIo::new(&[wrong_sas]);
+        run_pobox_approve(
+            fx.owner_dir.path(),
+            true,
+            false,
+            Some("farm"),
+            None,
+            false,
+            &mut wrong_io,
+        )
+        .await
+        .unwrap();
+        assert!(wrong_io.prompts.contains("Verification code mismatch"));
+        o_store.reload().unwrap();
+        assert!(
+            !o_store
+                .get_pen(&gid)
+                .unwrap()
+                .directory
+                .as_ref()
+                .unwrap()
+                .members
+                .contains_key(&knocked.device_pubkey),
+            "wrong 6-digit SAS must not backfill directory"
+        );
+
+        // 5. CLI with exact matching 6-digit SAS MUST backfill, inherit owner's Phase-B
+        //    member_id, preserve retired_handles, and ack the drop!
+        let good_line = format!("{}\n", knocked.sas);
+        let mut ok_io = ScriptedIo::new(&[good_line.as_str()]);
+        run_pobox_approve(
+            fx.owner_dir.path(),
+            true,
+            false,
+            Some("farm"),
+            None,
+            false,
+            &mut ok_io,
+        )
+        .await
+        .expect("matching 6-digit SAS backfill must succeed");
+        assert!(
+            ok_io
+                .output
+                .contains("Backfilled directory entry for 'owner' (owner-backup)."),
+            "unexpected backfill output:\n{}",
+            ok_io.output
+        );
+
+        o_store.reload().unwrap();
+        let dir_after = o_store.get_pen(&gid).unwrap().directory.clone().unwrap();
+        let prof = dir_after
+            .members
+            .get(&knocked.device_pubkey)
+            .expect("backfilled device must be present in directory");
+        assert_eq!(prof.handle, "owner");
+        assert_eq!(prof.device_name, "owner-backup");
+        assert_eq!(prof.member_id, Some(mid_owner));
+        assert_eq!(dir_after.retired_handles.get("former"), Some(&mid_former));
+        dir_after.validate_display_fields().unwrap();
     }
 }

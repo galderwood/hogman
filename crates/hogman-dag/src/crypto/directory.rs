@@ -641,6 +641,66 @@ impl DirectorySnapshot {
         !self.members.is_empty() && self.members.values().all(|m| m.member_id.is_some())
     }
 
+    /// Returns `true` when this snapshot carries any Phase-B identity metadata
+    /// (`is_phase_b_identity_active()`, non-empty `retired_handles`, or
+    /// `handles_exhausted_at_unix.is_some()`).
+    #[inline]
+    pub fn uses_phase_b_identity(&self) -> bool {
+        self.is_phase_b_identity_active()
+            || !self.retired_handles.is_empty()
+            || self.handles_exhausted_at_unix.is_some()
+    }
+
+    /// Removes every public key in `revoked_pks` from `self.members`, and — ONLY when
+    /// [`Self::uses_phase_b_identity`] is `true` — permanently retires
+    /// `(norm_handle -> member_id)` into `self.retired_handles` for every removed device whose
+    /// normalized handle has zero remaining active devices in `self.members`.
+    ///
+    /// When `self.retired_handles` is already at [`MAX_RETIRED_HANDLES`] (`512`), retains all
+    /// existing 512 entries and sets `self.handles_exhausted_at_unix = Some(now_unix.max(1))` if
+    /// unset. Never returns an error so revocation always succeeds.
+    ///
+    /// On Phase-A snapshots (`!self.uses_phase_b_identity()`), removes from `self.members` only
+    /// and leaves `retired_handles` and `handles_exhausted_at_unix` untouched.
+    pub fn remove_devices_and_retire_phase_b_handles(
+        &mut self,
+        revoked_pks: &[Ed25519PublicKey],
+        now_unix: i64,
+    ) {
+        let phase_b = self.uses_phase_b_identity();
+        let mut removed_handles: BTreeMap<String, [u8; MEMBER_ID_LEN]> = BTreeMap::new();
+        for pk in revoked_pks {
+            if let Some(profile) = self.members.remove(pk)
+                && phase_b
+                && let Some(member_id) = profile.member_id
+                && member_id != [0u8; MEMBER_ID_LEN]
+                && let Ok(norm_handle) = normalize_member_handle(&profile.handle)
+            {
+                removed_handles.entry(norm_handle).or_insert(member_id);
+            }
+        }
+        if !phase_b || removed_handles.is_empty() {
+            return;
+        }
+        let remaining_handles: BTreeSet<String> = self
+            .members
+            .values()
+            .filter_map(|p| normalize_member_handle(&p.handle).ok())
+            .collect();
+        for (norm_handle, member_id) in removed_handles {
+            if remaining_handles.contains(&norm_handle)
+                || self.retired_handles.contains_key(&norm_handle)
+            {
+                continue;
+            }
+            if self.retired_handles.len() < MAX_RETIRED_HANDLES {
+                self.retired_handles.insert(norm_handle, member_id);
+            } else if self.handles_exhausted_at_unix.is_none() {
+                self.handles_exhausted_at_unix = Some(now_unix.max(1));
+            }
+        }
+    }
+
     /// Validates all Phase-B identity invariants across `members`, `retired_handles`, and
     /// `handles_exhausted_at_unix` (fail-closed on both encode and decode):
     /// 1. Every present `member_id` (active or retired) is non-zero (`!= [0u8; 16]`).

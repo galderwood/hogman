@@ -8,12 +8,13 @@ use anyhow::bail;
 use serde::Serialize;
 
 use hogman_dag::{
-    AuthorityState, DeviceRecord, DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey,
-    FRESHNESS_MAX_TTL_SECS, FreshnessAttestation, Gmk, GroupId, HybridKemKeyPair,
+    AuthorityState, CanonicalCbor, DeviceRecord, DirectorySnapshot, Ed25519PublicKey,
+    Ed25519SecretKey, FRESHNESS_MAX_TTL_SECS, FreshnessAttestation, Gmk, GroupId, HybridKemKeyPair,
     HybridKemPublicKey, LogOp, PROTOCOL_VERSION, PenSlugBinding, RecoveryPhrase, RotateOwnerOp,
-    SigAlg, SignedLogEntry, UnsignedLogEntry, compute_key_commit, compute_owner_ek_hash,
-    encrypt_directory, sign_acme_owner_rotate, sign_epoch_freshness_attestation,
-    sign_freshness_attestation, sign_pen_slug_binding, validate_directory_display_str, wrap_gmk,
+    SigAlg, SignedDirectorySnapshot, SignedLogEntry, UnsignedLogEntry, compute_key_commit,
+    compute_owner_ek_hash, decrypt_recovery_dk, encrypt_directory, sign_acme_owner_rotate,
+    sign_epoch_freshness_attestation, sign_freshness_attestation, sign_pen_slug_binding,
+    unwrap_gmk, validate_directory_display_str, wrap_gmk,
 };
 
 use crate::registry_client::{RegistryClient, WrapUpload};
@@ -24,8 +25,8 @@ use crate::state::{
 
 use super::directory::publish_directory_with_state;
 use super::sync_reconstruct::{
-    fetch_entry_checkpoint_pairs, map_canonical_cbor_upgrade_error,
-    reconstruct_verified_state_for_record,
+    PHASE_B_IDENTITY_UPGRADE_MSG, decrypt_latest_directory, fetch_entry_checkpoint_pairs,
+    map_canonical_cbor_upgrade_error, reconstruct_verified_state_for_record,
 };
 use super::{
     delete_pending_owner_kem_keypair, delete_pending_owner_secret_key, resolve_pen,
@@ -97,6 +98,7 @@ pub struct RecoverRotateOwnerPlan {
     pub local_device_survives: bool,
     state: AuthorityState,
     rec: PenClientRecord,
+    prev_dir: Option<DirectorySnapshot>,
     revoked_set: BTreeSet<Ed25519PublicKey>,
     surviving_devices: BTreeMap<Ed25519PublicKey, DeviceRecord>,
     offline: bool,
@@ -217,10 +219,10 @@ struct DirectoryCleanupSummary {
 }
 
 fn summarize_directory_cleanup(
+    prev_dir: Option<&DirectorySnapshot>,
     rec: &PenClientRecord,
     surviving_devices: &BTreeMap<Ed25519PublicKey, DeviceRecord>,
 ) -> DirectoryCleanupSummary {
-    let prev_dir = rec.directory.as_ref();
     let mut stripped_members = 0usize;
     if let Some(prev) = prev_dir {
         for (pk, profile) in &prev.members {
@@ -268,59 +270,178 @@ struct CleanDirectoryBuild {
     stripped_relay_urls: Vec<String>,
 }
 
+/// Hydrates the best verified pre-recovery [`DirectorySnapshot`] using the offline recovery
+/// phrase (to unwrap the active `GMK` from `state` when local `rec.directory` is absent or
+/// behind `(state.owner_epoch(), state.gmk_epoch())`), preferring newer verified remote
+/// `SignedDirectorySnapshot` payloads when available and propagating `DagError::CanonicalCbor`
+/// upgrade errors fail-closed.
+async fn hydrate_pre_recovery_directory(
+    rec: &PenClientRecord,
+    state: &AuthorityState,
+    phrase: &RecoveryPhrase,
+    client_opt: Option<&RegistryClient>,
+) -> anyhow::Result<Option<DirectorySnapshot>> {
+    let derived = phrase.derive_secrets();
+    let same_epoch = (state.owner_epoch(), state.gmk_epoch()) == (rec.owner_epoch, rec.gmk_epoch);
+
+    let recovered_gmk = (|| -> Option<Gmk> {
+        let dk_recovery = decrypt_recovery_dk(
+            derived.kek_recovery(),
+            &state.group_id(),
+            state.recovery_epoch(),
+            &state.pk_recovery(),
+            state.ek_recovery(),
+            state.enc_dk_recovery(),
+        )
+        .ok()?;
+        for seq in (1..=state.head_seq()).rev() {
+            let Some(entry) = state.entry(seq) else {
+                continue;
+            };
+            let Some((gmk_epoch, key_commit, recovery_wrap)) = entry.body.op.recovery_wrap_info()
+            else {
+                continue;
+            };
+            if entry.body.owner_epoch != state.owner_epoch() || gmk_epoch != state.gmk_epoch() {
+                continue;
+            }
+            if let Ok(gmk) = unwrap_gmk(
+                recovery_wrap,
+                &dk_recovery,
+                &state.group_id(),
+                entry.body.owner_epoch,
+                gmk_epoch,
+                &state.pk_recovery(),
+                key_commit,
+            ) {
+                return Some(gmk);
+            }
+        }
+        None
+    })();
+
+    if let Some(ref gmk) = recovered_gmk {
+        if let Some(client) = client_opt
+            && let Ok(Some(cbor)) = client
+                .get_directory(&rec.group_id, derived.sk_recovery())
+                .await
+        {
+            let signed = SignedDirectorySnapshot::from_canonical_cbor(&cbor)
+                .map_err(|e| map_canonical_cbor_upgrade_error(e.into()))?;
+            let snap = signed
+                .verify_and_decrypt(
+                    &rec.group_id,
+                    &state.pk_owner(),
+                    state.owner_epoch(),
+                    state.gmk_epoch(),
+                    gmk,
+                )
+                .map_err(|e| map_canonical_cbor_upgrade_error(e.into()))?;
+            if rec.directory.is_none() || !same_epoch || signed.body.dir_seq > rec.directory_seq {
+                return Ok(Some(snap));
+            }
+        }
+
+        if (rec.directory.is_none() || !same_epoch)
+            && let Some(inline_dir) = decrypt_latest_directory(state, gmk)?
+        {
+            return Ok(Some(inline_dir));
+        }
+    }
+
+    Ok(rec.directory.clone())
+}
+
 /// Rebuilds a clean [`DirectorySnapshot`] from scratch for `RotateOwner` without trusting
 /// thief-edited directory entries:
 /// - `pen_slug` is always taken from the pinned local `PenClientRecord`
 /// - `members` is strictly filtered to `surviving_devices` only (display-validated)
 /// - `shares` is cleared completely so zero thief-added shares or revoked `CertGrant`s survive
 /// - `allowed_relay_urls` is cleared so zero thief-injected relay overrides survive
-/// - `pen_slug_binding` and `owner_ek` are freshly populated for the new `owner_epoch`.
+/// - `pen_slug_binding` and `owner_ek` are freshly populated for the new `owner_epoch`
+/// - On a Phase-B pen (`prev_dir.uses_phase_b_identity()`), preserves `retired_handles`,
+///   `handles_exhausted_at_unix`, and every surviving member's `member_id`, and retires
+///   `(handle -> member_id)` for every member stripped with zero surviving devices (setting
+///   `handles_exhausted_at_unix` on 512-cap overflow without ever failing on cap overflow).
+///   Fails closed with [`PHASE_B_IDENTITY_UPGRADE_MSG`] if the resulting Phase-B snapshot
+///   cannot satisfy Phase-B identity invariants (e.g. zero surviving Phase-B members while
+///   `retired_handles` or `handles_exhausted_at_unix` is present).
 fn build_clean_recovery_directory(
+    prev_dir: Option<&DirectorySnapshot>,
     rec: &PenClientRecord,
     surviving_devices: &BTreeMap<Ed25519PublicKey, DeviceRecord>,
     pen_slug_binding: PenSlugBinding,
     owner_ek_new: HybridKemPublicKey,
-) -> CleanDirectoryBuild {
-    let prev_dir = rec.directory.as_ref();
+    now_unix: i64,
+) -> anyhow::Result<CleanDirectoryBuild> {
     let pen_name = prev_dir
         .map(|d| d.pen_name.as_str())
         .filter(|n| !n.is_empty() && validate_directory_display_str("pen_name", n).is_ok())
         .unwrap_or(&rec.pen_slug)
         .to_owned();
 
-    let mut members = BTreeMap::new();
-    if let Some(prev) = prev_dir {
-        for (pk, profile) in &prev.members {
-            if surviving_devices.contains_key(pk)
-                && validate_directory_display_str("member.handle", &profile.handle).is_ok()
-                && validate_directory_display_str("member.device_name", &profile.device_name)
-                    .is_ok()
-            {
-                members.insert(*pk, profile.clone());
+    let cleanup = summarize_directory_cleanup(prev_dir, rec, surviving_devices);
+
+    let snapshot = if let Some(prev) = prev_dir.filter(|d| d.uses_phase_b_identity()) {
+        let mut snap = DirectorySnapshot {
+            pen_name,
+            pen_slug: rec.pen_slug.clone(),
+            members: prev.members.clone(),
+            shares: BTreeMap::new(),
+            pen_slug_binding: Some(pen_slug_binding),
+            allowed_relay_urls: Vec::new(),
+            owner_ek: Some(owner_ek_new),
+            retired_handles: prev.retired_handles.clone(),
+            handles_exhausted_at_unix: prev.handles_exhausted_at_unix,
+        };
+        let stripped_pks: Vec<Ed25519PublicKey> = prev
+            .members
+            .iter()
+            .filter_map(|(pk, profile)| {
+                let keep = surviving_devices.contains_key(pk)
+                    && validate_directory_display_str("member.handle", &profile.handle).is_ok()
+                    && validate_directory_display_str("member.device_name", &profile.device_name)
+                        .is_ok();
+                (!keep).then_some(*pk)
+            })
+            .collect();
+        snap.remove_devices_and_retire_phase_b_handles(&stripped_pks, now_unix);
+        if snap.validate_display_fields().is_err() {
+            bail!("{PHASE_B_IDENTITY_UPGRADE_MSG}");
+        }
+        snap
+    } else {
+        let mut members = BTreeMap::new();
+        if let Some(prev) = prev_dir {
+            for (pk, profile) in &prev.members {
+                if surviving_devices.contains_key(pk)
+                    && validate_directory_display_str("member.handle", &profile.handle).is_ok()
+                    && validate_directory_display_str("member.device_name", &profile.device_name)
+                        .is_ok()
+                {
+                    members.insert(*pk, profile.clone());
+                }
             }
         }
-    }
-
-    let cleanup = summarize_directory_cleanup(rec, surviving_devices);
-
-    let snapshot = DirectorySnapshot {
-        pen_name,
-        pen_slug: rec.pen_slug.clone(),
-        members,
-        shares: BTreeMap::new(),
-        pen_slug_binding: Some(pen_slug_binding),
-        allowed_relay_urls: Vec::new(),
-        owner_ek: Some(owner_ek_new),
-        retired_handles: BTreeMap::new(),
-        handles_exhausted_at_unix: None,
+        DirectorySnapshot {
+            pen_name,
+            pen_slug: rec.pen_slug.clone(),
+            members,
+            shares: BTreeMap::new(),
+            pen_slug_binding: Some(pen_slug_binding),
+            allowed_relay_urls: Vec::new(),
+            owner_ek: Some(owner_ek_new),
+            retired_handles: BTreeMap::new(),
+            handles_exhausted_at_unix: None,
+        }
     };
 
-    CleanDirectoryBuild {
+    Ok(CleanDirectoryBuild {
         snapshot,
         stripped_members: cleanup.stripped_members,
         stripped_share_names: cleanup.stripped_share_names,
         stripped_relay_urls: cleanup.stripped_relay_urls,
-    }
+    })
 }
 
 /// Plans a forward-only `RotateOwner` recovery transition for `pen_slug` strictly read-only:
@@ -345,7 +466,7 @@ pub async fn plan_recover_rotate_owner(
         );
     }
 
-    let state = if let Some(path) = authority_log_override {
+    let (state, client_opt) = if let Some(path) = authority_log_override {
         let st = load_authority_state_from_user_file_with_pin(
             path,
             &rec.genesis_hash,
@@ -354,7 +475,7 @@ pub async fn plan_recover_rotate_owner(
         )
         .map_err(|e| map_canonical_cbor_upgrade_error(e.into()))?;
         rec.verify_authority_state(&st)?;
-        st
+        (st, None)
     } else if !offline {
         let client = RegistryClient::for_state_dir(
             store.root_dir(),
@@ -371,7 +492,8 @@ pub async fn plan_recover_rotate_owner(
             stored_entries,
         )
         .await?;
-        reconstruct_verified_state_for_record(&rec, pairs)?
+        let st = reconstruct_verified_state_for_record(&rec, pairs)?;
+        (st, Some(client))
     } else {
         let log_path = store.authority_log_path(&rec.group_id);
         if !log_path.exists() {
@@ -388,7 +510,7 @@ pub async fn plan_recover_rotate_owner(
         )
         .map_err(|e| map_canonical_cbor_upgrade_error(e.into()))?;
         rec.verify_authority_state(&st)?;
-        st
+        (st, None)
     };
 
     if derived.pk_recovery() != state.pk_recovery() {
@@ -397,6 +519,8 @@ pub async fn plan_recover_rotate_owner(
             rec.pen_slug
         );
     }
+
+    let prev_dir = hydrate_pre_recovery_directory(&rec, &state, phrase, client_opt.as_ref()).await?;
 
     let (revoked_set, kept_devices, already_revoked_devices) =
         resolve_recovery_devices(&state, rec.device_pubkey, &policy)?;
@@ -409,19 +533,53 @@ pub async fn plan_recover_rotate_owner(
         .map(|(pk, dev)| (*pk, dev.clone()))
         .collect();
 
+    // Fail closed during planning if this pen uses Phase-B identity metadata and recovery
+    // would produce a snapshot violating Phase-B identity invariants (e.g. zero surviving
+    // Phase-B members while retired_handles / handles_exhausted_at_unix must be preserved).
+    if let Some(ref prev) = prev_dir
+        && prev.uses_phase_b_identity()
+    {
+        let mut preview = DirectorySnapshot {
+            pen_name: prev.pen_name.clone(),
+            pen_slug: rec.pen_slug.clone(),
+            members: prev.members.clone(),
+            shares: BTreeMap::new(),
+            pen_slug_binding: None,
+            allowed_relay_urls: Vec::new(),
+            owner_ek: None,
+            retired_handles: prev.retired_handles.clone(),
+            handles_exhausted_at_unix: prev.handles_exhausted_at_unix,
+        };
+        let stripped_pks: Vec<Ed25519PublicKey> = prev
+            .members
+            .iter()
+            .filter_map(|(pk, profile)| {
+                let keep = surviving_devices.contains_key(pk)
+                    && validate_directory_display_str("member.handle", &profile.handle).is_ok()
+                    && validate_directory_display_str("member.device_name", &profile.device_name)
+                        .is_ok();
+                (!keep).then_some(*pk)
+            })
+            .collect();
+        preview.remove_devices_and_retire_phase_b_handles(&stripped_pks, unix_now_secs());
+        if preview.validate_identity_invariants().is_err() {
+            bail!("{PHASE_B_IDENTITY_UPGRADE_MSG}");
+        }
+    }
+
     let revoked_devices: Vec<Ed25519PublicKey> = revoked_set.iter().copied().collect();
     let revoked_device_summaries: Vec<RecoveryDeviceSummary> = revoked_devices
         .iter()
         .copied()
-        .map(|pk| build_device_summary(pk, rec.device_pubkey, rec.directory.as_ref()))
+        .map(|pk| build_device_summary(pk, rec.device_pubkey, prev_dir.as_ref()))
         .collect();
     let kept_device_summaries: Vec<RecoveryDeviceSummary> = kept_devices
         .iter()
         .copied()
-        .map(|pk| build_device_summary(pk, rec.device_pubkey, rec.directory.as_ref()))
+        .map(|pk| build_device_summary(pk, rec.device_pubkey, prev_dir.as_ref()))
         .collect();
 
-    let cleanup = summarize_directory_cleanup(&rec, &surviving_devices);
+    let cleanup = summarize_directory_cleanup(prev_dir.as_ref(), &rec, &surviving_devices);
     let local_device_already_revoked = state.revoked_pubkeys().contains(&rec.device_pubkey);
     let local_device_survives = surviving_devices.contains_key(&rec.device_pubkey);
 
@@ -462,6 +620,7 @@ pub async fn plan_recover_rotate_owner(
         local_device_survives,
         state,
         rec,
+        prev_dir,
         revoked_set,
         surviving_devices,
         offline,
@@ -517,6 +676,7 @@ pub async fn execute_recover_rotate_owner_with_vault_password(
         local_device_survives,
         mut state,
         rec,
+        prev_dir,
         revoked_set,
         surviving_devices,
         offline,
@@ -562,14 +722,17 @@ pub async fn execute_recover_rotate_owner_with_vault_password(
         &state.pk_recovery(),
     )?;
 
+    let now_unix = unix_now_secs();
     let pen_slug_binding =
         sign_pen_slug_binding(&sk_owner_new, rec.group_id, new_owner_epoch, &rec.pen_slug)?;
     let clean_dir = build_clean_recovery_directory(
+        prev_dir.as_ref(),
         &rec,
         &surviving_devices,
         pen_slug_binding.clone(),
         owner_ek_new,
-    );
+        now_unix,
+    )?;
     let dir_snap = clean_dir.snapshot;
 
     let enc_dir = encrypt_directory(
@@ -582,7 +745,6 @@ pub async fn execute_recover_rotate_owner_with_vault_password(
         &dir_snap,
     )?;
 
-    let now_unix = unix_now_secs();
     let ns1_rotate_sig = sign_acme_owner_rotate(
         derived.sk_recovery(),
         &rec.group_id,

@@ -1447,6 +1447,67 @@ fn append_door_inspector_lines(
                         0,
                     ));
                 }
+                PendingRequestItem::AddOwnBackfill {
+                    door_id_hex,
+                    handle,
+                    device_name,
+                    fingerprint,
+                    ..
+                } => {
+                    lines.push((
+                        Line::from(Span::styled(
+                            "Pending Own-Device Directory Backfill (already active in Layer-0)",
+                            theme.warn(),
+                        )),
+                        0,
+                    ));
+                    lines.push((Line::from(""), 0));
+                    lines.push(kv_row(
+                        "Handle:",
+                        format!("@{}", sanitize_single_line(handle)),
+                        theme.bright(),
+                        theme,
+                    ));
+                    lines.push(kv_row(
+                        "Device:",
+                        sanitize_single_line(device_name),
+                        theme.base(),
+                        theme,
+                    ));
+                    lines.push(kv_row("Role:", "device (non-host)", theme.base(), theme));
+                    lines.push(kv_row(
+                        "Key ID:",
+                        sanitize_single_line(fingerprint),
+                        theme.bright(),
+                        theme,
+                    ));
+                    lines.push(kv_row(
+                        "Door ID:",
+                        abbreviate_hex(door_id_hex, 8, 4),
+                        theme.dim(),
+                        theme,
+                    ));
+                    lines.push((Line::from(""), 0));
+                    lines.push((
+                        Line::from(Span::styled(
+                            "6-digit SAS verification code is hidden in passive view.",
+                            theme.warn_text(),
+                        )),
+                        0,
+                    ));
+                    lines.push((
+                        Line::from(vec![
+                            Span::styled("[a]", theme.bright()),
+                            Span::styled(" / ", theme.dim()),
+                            Span::styled("[Enter]", theme.bright()),
+                            Span::styled(
+                                " verify 6-digit code & backfill encrypted directory",
+                                theme.base(),
+                            ),
+                        ]),
+                        0,
+                    ));
+                }
                 PendingRequestItem::OwnerDeviceAdd {
                     msg_id_hex,
                     authoritative_handle,

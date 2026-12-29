@@ -511,6 +511,14 @@ pub enum PendingRequestItem {
         sas_code: String,
         from_live_door: bool,
     },
+    AddOwnBackfill {
+        door_id_hex: String,
+        knock_id: String,
+        handle: String,
+        device_name: String,
+        fingerprint: String,
+        sas_code: String,
+    },
     OwnerDeviceAdd {
         msg_id_hex: String,
         authoritative_handle: String,
@@ -539,6 +547,11 @@ impl PendingRequestItem {
                 knock_id,
                 ..
             } => format!("req:addown:{door_id_hex}:{knock_id}"),
+            Self::AddOwnBackfill {
+                door_id_hex,
+                knock_id,
+                ..
+            } => format!("req:addownbf:{door_id_hex}:{knock_id}"),
             Self::OwnerDeviceAdd { msg_id_hex, .. } => format!("req:owneradd:{msg_id_hex}"),
         }
     }
@@ -549,6 +562,7 @@ impl PendingRequestItem {
             Self::JoinDrop { fingerprint, .. }
             | Self::JoinBackfill { fingerprint, .. }
             | Self::AddOwnDrop { fingerprint, .. }
+            | Self::AddOwnBackfill { fingerprint, .. }
             | Self::OwnerDeviceAdd { fingerprint, .. } => fingerprint,
         }
     }
@@ -923,6 +937,17 @@ pub enum ModalState {
         input: ModalInput,
         error: Option<String>,
     },
+    ApproveOwnDeviceBackfill {
+        pen_slug: String,
+        door_id_hex: String,
+        knock_id: String,
+        handle: String,
+        device_name: String,
+        fingerprint: String,
+        sas_code: String,
+        input: ModalInput,
+        error: Option<String>,
+    },
     KickDevice {
         pen_slug: String,
         handle: String,
@@ -981,6 +1006,7 @@ impl ModalState {
                 | Self::ApproveEscalation { .. }
                 | Self::ApproveOwnerDeviceAdd { .. }
                 | Self::ApproveBackfill { .. }
+                | Self::ApproveOwnDeviceBackfill { .. }
                 | Self::KickDevice { .. }
                 | Self::RemoveShare { .. }
         )
@@ -994,6 +1020,7 @@ impl ModalState {
             | Self::ApproveEscalation { input, .. }
             | Self::ApproveOwnerDeviceAdd { input, .. }
             | Self::ApproveBackfill { input, .. }
+            | Self::ApproveOwnDeviceBackfill { input, .. }
             | Self::KickDevice { input, .. }
             | Self::RemoveShare { input, .. } => Some(input),
             Self::NewShare {
@@ -1041,6 +1068,7 @@ impl ModalState {
             | Self::ApproveEscalation { error, .. }
             | Self::ApproveOwnerDeviceAdd { error, .. }
             | Self::ApproveBackfill { error, .. }
+            | Self::ApproveOwnDeviceBackfill { error, .. }
             | Self::KickDevice { error, .. }
             | Self::NewShare { error, .. }
             | Self::RemoveShare { error, .. }
@@ -1718,6 +1746,11 @@ impl TuiState {
                     door_id_hex: d,
                     knock_id: k,
                     ..
+                }
+                | PendingRequestItem::AddOwnBackfill {
+                    door_id_hex: d,
+                    knock_id: k,
+                    ..
                 } => !(door_id_hex == Some(d.as_str()) && k == knock_or_msg_id),
                 PendingRequestItem::OwnerDeviceAdd { msg_id_hex, .. } => {
                     msg_id_hex != knock_or_msg_id
@@ -1818,6 +1851,7 @@ impl TuiState {
                         }
                     }
                     PendingRequestItem::JoinBackfill { .. }
+                    | PendingRequestItem::AddOwnBackfill { .. }
                     | PendingRequestItem::OwnerDeviceAdd { .. } => {
                         out.push(item.clone());
                     }

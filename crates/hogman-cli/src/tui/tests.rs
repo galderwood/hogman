@@ -7722,3 +7722,308 @@ async fn vt100_owner_opens_and_directly_approves_own_device_door_live_and_standa
         "owner-mini"
     );
 }
+
+#[tokio::test]
+async fn vt100_owner_own_device_backfill_requires_typed_6_digit_sas_modal_and_never_auto_backfills()
+{
+    use super::commands::{
+        ModalConfirmDecision, evaluate_modal_confirmation, execute_commit_own_device_backfill,
+    };
+    use super::pobox_door::{
+        PoboxDoorController, commit_pobox_add_own_backfill, inspect_pen_pending_approvals,
+    };
+    use hogman_dag::{
+        AddDeviceOp, CanonicalCbor, LogOp, MEMBER_ID_LEN, PROTOCOL_VERSION, SigAlg,
+        SignedDirectorySnapshot, UnsignedLogEntry, wrap_gmk,
+    };
+
+    let fx = setup_pobox_tui_fixture("owner-own-bf-vt100").await;
+    let unlock_cache = std::sync::Arc::new(crate::state::OwnerUnlockCache::new());
+    let ctx = CommandContext {
+        state_dir: fx.state_dir.clone(),
+        using_default_state_dir: false,
+        allow_insecure_http: true,
+        config: crate::config::HogmanConfig::default(),
+        owner_unlock_cache: std::sync::Arc::clone(&unlock_cache),
+    };
+
+    // Upgrade fixture pen to Phase-B (`owner` has mid_owner, member has mid_member, plus
+    // existing retired handle).
+    let mid_owner = [0xC1u8; MEMBER_ID_LEN];
+    let mid_member = [0xC2u8; MEMBER_ID_LEN];
+    let mid_former = [0xD2u8; MEMBER_ID_LEN];
+    let client = crate::registry_client::RegistryClient::new(fx.registry_url.clone(), true).unwrap();
+    let kc = crate::state::open_session_keychains(&fx.state_dir, std::sync::Arc::clone(&unlock_cache))
+        .unwrap();
+    let sk_owner = crate::ops::load_owner_secret_key(&kc, fx.group_id).unwrap();
+    let mut store = crate::state::ClientStore::open(fx.state_dir.clone()).unwrap();
+    let owner_dev_pk = store.get_pen(&fx.group_id).unwrap().device_pubkey;
+    let (mut st, _) = crate::ops::sync_authority_state_from_registry(
+        &mut store,
+        &client,
+        &sk_owner,
+        &fx.group_id,
+    )
+    .await
+    .unwrap();
+    let gmk = crate::ops::load_verified_pen_gmk(&kc, &st).unwrap();
+    let mut pb_dir = store
+        .get_pen(&fx.group_id)
+        .unwrap()
+        .directory
+        .clone()
+        .unwrap();
+    for (pk, prof) in &mut pb_dir.members {
+        if *pk == owner_dev_pk {
+            prof.member_id = Some(mid_owner);
+        } else {
+            prof.member_id = Some(mid_member);
+        }
+    }
+    pb_dir
+        .retired_handles
+        .insert("former".to_owned(), mid_former);
+    let dir_seq = store.get_pen(&fx.group_id).unwrap().directory_seq + 1;
+    let signed_pb = SignedDirectorySnapshot::sign(
+        &sk_owner,
+        fx.group_id,
+        st.owner_epoch(),
+        st.gmk_epoch(),
+        dir_seq,
+        &gmk,
+        &pb_dir,
+    )
+    .unwrap();
+    client
+        .put_directory(
+            &fx.group_id,
+            &sk_owner,
+            &signed_pb.to_canonical_cbor().unwrap(),
+        )
+        .await
+        .unwrap();
+    store
+        .mutate_pen_atomic(&fx.group_id, |r| {
+            r.directory = Some(pb_dir);
+            r.directory_seq = dir_seq;
+            Ok(())
+        })
+        .unwrap();
+
+    // Open owner --own-device door, knock from second device, then simulate Layer-0 AddDevice
+    // without PUT /directory (crash-recovery state).
+    let mut door = PoboxDoorController::with_unlock_cache(
+        fx.state_dir.clone(),
+        true,
+        std::sync::Arc::clone(&unlock_cache),
+    );
+    let opened = door.open("farm", 600, 1, true).await.unwrap();
+    let knocked = submit_test_join_knock(
+        &fx.registry_url,
+        &opened.door_code,
+        hogman_dag::RESERVED_OWN_DEVICE_HANDLE,
+        "owner-backfill-box",
+        false,
+    )
+    .await;
+
+    let door_id = crate::ops::pobox_door::parse_door_id_hex(&opened.window_id_hex).unwrap();
+    let sk_opener =
+        crate::ops::pobox_door::resolve_door_opener_key(&kc, fx.group_id, &door_id).unwrap();
+    let batch =
+        crate::ops::pobox_door::fetch_and_verify_door_drops(&kc, &client, &sk_opener, &door_id)
+            .await
+            .unwrap();
+    let drop = &batch.drops[0];
+    let device_wrap = wrap_gmk(
+        &gmk,
+        &drop.knock.ek_device,
+        &fx.group_id,
+        st.owner_epoch(),
+        st.gmk_epoch(),
+        &drop.knock.pk_device,
+    )
+    .unwrap();
+    let add_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: fx.group_id,
+        seq: st.head_seq() + 1,
+        prev_hash: st.head_hash(),
+        owner_epoch: st.owner_epoch(),
+        recovery_epoch: st.recovery_epoch(),
+        author: sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(device_wrap.wrap_alg),
+        op: LogOp::AddDevice(Box::new(AddDeviceOp {
+            device_pubkey: drop.knock.pk_device,
+            device_key_alg: drop.knock.device_key_alg,
+            device_ek: drop.knock.ek_device.clone(),
+            device_pop: drop.knock.device_pop,
+            is_host: false,
+            device_wrap,
+        })),
+    }
+    .sign(&sk_owner)
+    .unwrap();
+    st.apply_entry(add_entry.clone(), None).unwrap();
+    client
+        .append_entry(&sk_owner, &fx.group_id, &add_entry, None, &[])
+        .await
+        .unwrap();
+
+    // 1. Even with `auto_handle_recovery = true`, inspect_pen_pending_approvals MUST NOT silently
+    //    auto-backfill without SAS! It MUST surface PendingRequestItem::AddOwnBackfill.
+    let inspected = inspect_pen_pending_approvals(
+        &fx.state_dir,
+        true,
+        "farm",
+        true,
+        &unlock_cache,
+    )
+    .await
+    .unwrap();
+    store.reload().unwrap();
+    assert!(
+        !store
+            .get_pen(&fx.group_id)
+            .unwrap()
+            .directory
+            .as_ref()
+            .unwrap()
+            .members
+            .contains_key(&knocked.device_pubkey),
+        "inspect_pen_pending_approvals(auto_handle_recovery=true) MUST NOT auto-backfill without SAS"
+    );
+    let pending = inspected.into_pen_pending_approvals(crate::ops::unix_now_secs());
+    let (door_id_hex, knock_id, sas_code, fp) = match pending.items.as_slice() {
+        [
+            PendingRequestItem::AddOwnBackfill {
+                door_id_hex,
+                knock_id,
+                handle,
+                device_name,
+                fingerprint,
+                sas_code,
+            },
+        ] => {
+            assert_eq!(handle, "owner");
+            assert_eq!(device_name, "owner-backfill-box");
+            assert_eq!(sas_code, &knocked.sas);
+            (
+                door_id_hex.clone(),
+                knock_id.clone(),
+                sas_code.clone(),
+                fingerprint.clone(),
+            )
+        }
+        other => panic!("expected sole AddOwnBackfill item, got {other:?}"),
+    };
+
+    // 2. Modal confirmation evaluator rejects empty, 'y', and wrong 6-digit SAS, accepts exact SAS.
+    let modal = ModalState::ApproveOwnDeviceBackfill {
+        pen_slug: "farm".to_owned(),
+        door_id_hex: door_id_hex.clone(),
+        knock_id: knock_id.clone(),
+        handle: "owner".to_owned(),
+        device_name: "owner-backfill-box".to_owned(),
+        fingerprint: fp,
+        sas_code: sas_code.clone(),
+        input: ModalInput::default(),
+        error: None,
+    };
+    assert!(modal.is_confirmation());
+    assert!(matches!(
+        evaluate_modal_confirmation(&modal, ""),
+        ModalConfirmDecision::Invalid(_)
+    ));
+    assert!(matches!(
+        evaluate_modal_confirmation(&modal, "y"),
+        ModalConfirmDecision::Invalid(_)
+    ));
+    let wrong_sas = if sas_code == "000-000" {
+        "999-999"
+    } else {
+        "000-000"
+    };
+    assert!(matches!(
+        evaluate_modal_confirmation(&modal, wrong_sas),
+        ModalConfirmDecision::Invalid(_)
+    ));
+    assert_eq!(
+        evaluate_modal_confirmation(&modal, "n"),
+        ModalConfirmDecision::Declined
+    );
+    assert_eq!(
+        evaluate_modal_confirmation(&modal, &sas_code),
+        ModalConfirmDecision::Confirmed
+    );
+    let compact_sas = sas_code.replace('-', "");
+    assert_eq!(
+        evaluate_modal_confirmation(&modal, &compact_sas),
+        ModalConfirmDecision::Confirmed
+    );
+
+    // 3. Direct commit with wrong SAS MUST fail closed without modifying directory.
+    let bad_err = commit_pobox_add_own_backfill(
+        &fx.state_dir,
+        true,
+        "farm",
+        &door_id_hex,
+        &knock_id,
+        wrong_sas,
+        &unlock_cache,
+    )
+    .await
+    .expect_err("commit_pobox_add_own_backfill with wrong SAS must fail closed");
+    assert!(bad_err.to_string().contains("verification code mismatch"));
+    store.reload().unwrap();
+    assert!(
+        !store
+            .get_pen(&fx.group_id)
+            .unwrap()
+            .directory
+            .as_ref()
+            .unwrap()
+            .members
+            .contains_key(&knocked.device_pubkey)
+    );
+
+    // 4. Commit via execute_commit_own_device_backfill with exact matching SAS MUST succeed,
+    //    inherit Phase-B mid_owner, preserve retired_handles, and ack the drop!
+    let report = execute_commit_own_device_backfill(
+        ctx,
+        "farm".to_owned(),
+        door_id_hex,
+        knock_id,
+        "owner".to_owned(),
+        "owner-backfill-box".to_owned(),
+        sas_code,
+    )
+    .await;
+    assert!(
+        report
+            .logs
+            .iter()
+            .any(|(lvl, msg)| *lvl == LogLevel::Ok && msg.contains("owner-backfill-box")),
+        "expected Ok backfill log, got: {:?}",
+        report.logs
+    );
+
+    store.reload().unwrap();
+    let dir_after = store
+        .get_pen(&fx.group_id)
+        .unwrap()
+        .directory
+        .clone()
+        .unwrap();
+    let prof = dir_after
+        .members
+        .get(&knocked.device_pubkey)
+        .expect("backfilled device must exist in directory");
+    assert_eq!(prof.handle, "owner");
+    assert_eq!(prof.device_name, "owner-backfill-box");
+    assert_eq!(prof.member_id, Some(mid_owner));
+    assert_eq!(dir_after.retired_handles.get("former"), Some(&mid_former));
+    dir_after.validate_display_fields().unwrap();
+}

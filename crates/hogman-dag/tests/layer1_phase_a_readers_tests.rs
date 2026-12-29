@@ -547,3 +547,154 @@ fn reserved_own_device_handle_rejected_on_write_but_accepted_for_read_compat() {
     dec.validate_display_fields().unwrap();
     assert_eq!(dec, snap);
 }
+
+#[test]
+fn uses_phase_b_identity_and_remove_devices_and_retire_phase_b_handles() {
+    let pk_owner = pk_from_byte(0x01);
+    let pk_alice_1 = pk_from_byte(0x10);
+    let pk_alice_2 = pk_from_byte(0x11);
+    let pk_bob = pk_from_byte(0x20);
+    let pk_carol = pk_from_byte(0x30);
+    let mid_owner = mid_from_byte(0x01);
+    let mid_alice = mid_from_byte(0xA1);
+    let mid_bob = mid_from_byte(0xB2);
+    let mid_carol = mid_from_byte(0xC3);
+
+    // 1. Phase-A snapshot: uses_phase_b_identity() is false; removing devices leaves
+    //    retired_handles empty and handles_exhausted_at_unix = None.
+    let mut phase_a = DirectorySnapshot {
+        pen_name: "Phase A".to_owned(),
+        pen_slug: "phasea".to_owned(),
+        ..Default::default()
+    };
+    phase_a.members.insert(
+        pk_owner,
+        MemberProfile {
+            handle: "owner".to_owned(),
+            device_name: "mac".to_owned(),
+            member_id: None,
+        },
+    );
+    phase_a.members.insert(
+        pk_bob,
+        MemberProfile {
+            handle: "bob".to_owned(),
+            device_name: "box".to_owned(),
+            member_id: None,
+        },
+    );
+    assert!(!phase_a.uses_phase_b_identity());
+    phase_a.remove_devices_and_retire_phase_b_handles(&[pk_bob], 1_775_000_000);
+    assert!(!phase_a.members.contains_key(&pk_bob));
+    assert!(phase_a.retired_handles.is_empty());
+    assert_eq!(phase_a.handles_exhausted_at_unix, None);
+    assert!(!phase_a.uses_phase_b_identity());
+
+    // 2. Phase-B snapshot: removing 1 of 2 devices for @alice keeps @alice active (NOT retired);
+    //    removing the last device for @alice retires ("alice", mid_alice).
+    let mut phase_b = DirectorySnapshot {
+        pen_name: "Phase B".to_owned(),
+        pen_slug: "phaseb".to_owned(),
+        ..Default::default()
+    };
+    phase_b.members.insert(
+        pk_owner,
+        MemberProfile {
+            handle: "owner".to_owned(),
+            device_name: "mac".to_owned(),
+            member_id: Some(mid_owner),
+        },
+    );
+    phase_b.members.insert(
+        pk_alice_1,
+        MemberProfile {
+            handle: "Alice".to_owned(),
+            device_name: "laptop".to_owned(),
+            member_id: Some(mid_alice),
+        },
+    );
+    phase_b.members.insert(
+        pk_alice_2,
+        MemberProfile {
+            handle: "alice".to_owned(),
+            device_name: "phone".to_owned(),
+            member_id: Some(mid_alice),
+        },
+    );
+    phase_b.members.insert(
+        pk_bob,
+        MemberProfile {
+            handle: "bob".to_owned(),
+            device_name: "desktop".to_owned(),
+            member_id: Some(mid_bob),
+        },
+    );
+    phase_b.members.insert(
+        pk_carol,
+        MemberProfile {
+            handle: "carol".to_owned(),
+            device_name: "server".to_owned(),
+            member_id: Some(mid_carol),
+        },
+    );
+    assert!(phase_b.uses_phase_b_identity());
+
+    phase_b.remove_devices_and_retire_phase_b_handles(&[pk_alice_1], 1_775_000_100);
+    assert!(!phase_b.members.contains_key(&pk_alice_1));
+    assert!(phase_b.members.contains_key(&pk_alice_2));
+    assert!(
+        !phase_b.retired_handles.contains_key("alice"),
+        "removing 1 of 2 devices for @alice must NOT retire 'alice'"
+    );
+    phase_b.validate_display_fields().unwrap();
+
+    phase_b.remove_devices_and_retire_phase_b_handles(&[pk_alice_2], 1_775_000_200);
+    assert!(!phase_b.members.contains_key(&pk_alice_2));
+    assert_eq!(phase_b.retired_handles.get("alice"), Some(&mid_alice));
+    assert_eq!(phase_b.handles_exhausted_at_unix, None);
+    phase_b.validate_display_fields().unwrap();
+
+    // 3. At MAX_RETIRED_HANDLES (512) cap: removing @bob's last device keeps all 512 entries,
+    //    sets handles_exhausted_at_unix = Some(now_unix.max(1)), and passes validation + CBOR!
+    let mut i = 0usize;
+    while phase_b.retired_handles.len() < MAX_RETIRED_HANDLES {
+        let mut id = [0u8; MEMBER_ID_LEN];
+        id[0] = ((i + 1) & 0xff) as u8;
+        id[1] = (((i + 1) >> 8) & 0xff) as u8;
+        id[15] = 0x77;
+        phase_b.retired_handles.insert(format!("filler-{i:04}"), id);
+        i += 1;
+    }
+    assert_eq!(phase_b.retired_handles.len(), MAX_RETIRED_HANDLES);
+
+    phase_b.remove_devices_and_retire_phase_b_handles(&[pk_bob], 1_775_000_300);
+    assert!(!phase_b.members.contains_key(&pk_bob));
+    assert_eq!(phase_b.retired_handles.len(), MAX_RETIRED_HANDLES);
+    assert!(!phase_b.retired_handles.contains_key("bob"));
+    assert_eq!(phase_b.handles_exhausted_at_unix, Some(1_775_000_300));
+    phase_b.validate_display_fields().unwrap();
+    let rt = DirectorySnapshot::from_canonical_cbor(&phase_b.to_canonical_cbor().unwrap()).unwrap();
+    assert_eq!(rt, phase_b);
+
+    // Subsequent removal preserves the original handles_exhausted_at_unix timestamp.
+    phase_b.remove_devices_and_retire_phase_b_handles(&[pk_carol], 1_775_000_999);
+    assert!(!phase_b.members.contains_key(&pk_carol));
+    assert_eq!(phase_b.retired_handles.len(), MAX_RETIRED_HANDLES);
+    assert_eq!(phase_b.handles_exhausted_at_unix, Some(1_775_000_300));
+    phase_b.validate_display_fields().unwrap();
+
+    // Non-positive clock clamps handles_exhausted_at_unix to Some(1) so invariants hold.
+    let mut clamp_snap = phase_b.clone();
+    clamp_snap.handles_exhausted_at_unix = None;
+    clamp_snap.members.insert(
+        pk_carol,
+        MemberProfile {
+            handle: "carol".to_owned(),
+            device_name: "server".to_owned(),
+            member_id: Some(mid_carol),
+        },
+    );
+    clamp_snap.remove_devices_and_retire_phase_b_handles(&[pk_carol], 0);
+    assert_eq!(clamp_snap.handles_exhausted_at_unix, Some(1));
+    clamp_snap.validate_display_fields().unwrap();
+}

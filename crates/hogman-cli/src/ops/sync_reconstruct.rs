@@ -19,6 +19,12 @@ use crate::state::{ClientStore, HotKeychainStore, PenClientRecord, PenLifecycleS
 pub const NEWER_FORMAT_UPGRADE_MSG: &str =
     "this pen uses a newer Hogman format; run: hogman update";
 
+/// User-facing upgrade message returned when a Phase-A binary is asked to perform a write
+/// that requires Phase-B identity writer logic on a pen already carrying Phase-B identity
+/// metadata (`#6266`).
+pub const PHASE_B_IDENTITY_UPGRADE_MSG: &str =
+    "this pen uses a newer Hogman identity format; run: hogman update";
+
 /// Returns `true` when any error in `err`'s cause chain is `hogman_dag::DagError::CanonicalCbor`.
 pub fn is_canonical_cbor_error(err: &anyhow::Error) -> bool {
     for cause in err.chain() {

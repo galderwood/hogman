@@ -353,6 +353,7 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
         | ModalState::ApproveEscalation { pen_slug, .. }
         | ModalState::ApproveOwnerDeviceAdd { pen_slug, .. }
         | ModalState::ApproveBackfill { pen_slug, .. }
+        | ModalState::ApproveOwnDeviceBackfill { pen_slug, .. }
         | ModalState::KickDevice { pen_slug, .. }
         | ModalState::NewShare { pen_slug, .. }
         | ModalState::RemoveShare { pen_slug, .. }
@@ -374,6 +375,7 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
         | ModalState::ApproveEscalation { input, .. }
         | ModalState::ApproveOwnerDeviceAdd { input, .. }
         | ModalState::ApproveBackfill { input, .. }
+        | ModalState::ApproveOwnDeviceBackfill { input, .. }
         | ModalState::KickDevice { input, .. }
         | ModalState::RemoveShare { input, .. } => {
             Some(evaluate_modal_confirmation(&modal_snapshot, &input.text))
@@ -598,6 +600,44 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
                 state.close_modal();
                 state.push_log(LogLevel::Warn, "Directory backfill skipped.");
                 state.set_toast(LogLevel::Warn, "Skipped directory backfill.", now);
+                KeyAction::None
+            }
+            ModalConfirmDecision::Invalid(err) => {
+                if let Some(ref mut m) = state.modal {
+                    m.set_error(Some(err));
+                }
+                KeyAction::None
+            }
+        },
+        ModalState::ApproveOwnDeviceBackfill {
+            pen_slug,
+            door_id_hex,
+            knock_id,
+            handle,
+            device_name,
+            input,
+            ..
+        } => match confirm_decision.expect("confirmation modal") {
+            ModalConfirmDecision::Confirmed => {
+                let typed_sas = input.text.trim().to_owned();
+                state.close_modal();
+                KeyAction::CommitOwnDeviceBackfill {
+                    pen_slug,
+                    door_id_hex,
+                    knock_id,
+                    handle,
+                    device_name,
+                    typed_sas,
+                }
+            }
+            ModalConfirmDecision::Declined => {
+                state.close_modal();
+                state.push_log(LogLevel::Warn, "Own-device directory backfill skipped.");
+                state.set_toast(
+                    LogLevel::Warn,
+                    "Skipped own-device directory backfill.",
+                    now,
+                );
                 KeyAction::None
             }
             ModalConfirmDecision::Invalid(err) => {

@@ -20,7 +20,8 @@ use super::hostd_config::refresh_hostd_config_pen_slug_binding_locked;
 use super::resolve::resolve_host_device_selector;
 use super::share_resolve::active_cert_grant_expiry_for_scope;
 use super::sync::{
-    decrypt_latest_directory, map_canonical_cbor_upgrade_error, sync_owner_log_or_local,
+    PHASE_B_IDENTITY_UPGRADE_MSG, decrypt_latest_directory, map_canonical_cbor_upgrade_error,
+    sync_owner_log_or_local,
 };
 use super::{
     collect_directory_relay_urls, load_owner_secret_key, load_verified_pen_gmk,
@@ -866,6 +867,9 @@ pub async fn rename_member(
     let hydrated =
         load_or_hydrate_directory(store, keychain, &state, client_opt.as_ref(), &sk_owner).await?;
     let mut dir = hydrated.snapshot;
+    if dir.uses_phase_b_identity() {
+        bail!("{PHASE_B_IDENTITY_UPGRADE_MSG}");
+    }
 
     let mut matching_pks: Vec<Ed25519PublicKey> = Vec::new();
     let mut new_handle_taken = false;

@@ -32,7 +32,7 @@ use crate::ops::pobox_door::{
     backfill_owner_own_device_directory_if_missing, close_pobox_door, fetch_and_verify_door_drops,
     forward_device_add_to_owner, list_pobox_owner_requests, open_pobox_door,
     process_pobox_owner_request, reconstruct_persisted_door, resolve_door_opener_key,
-    sweep_expired_doors, validate_max_drops,
+    sweep_expired_doors, validate_max_drops, verify_typed_sas,
 };
 use crate::ops::{
     load_or_hydrate_directory, load_or_init_master_seed, load_owner_secret_key_opt, resolve_pen,
@@ -1012,12 +1012,18 @@ async fn poll_door_once(
             continue;
         }
         if state.active_devices().contains_key(&drop.knock.pk_device) {
-            if args.door_kind == DoorKind::AddOwnDevice
-                || hydrated
+            let needs_owner_own_backfill = args.door_kind == DoorKind::AddOwnDevice
+                && drop.door.opener_pubkey == rec.device_pubkey
+                && !hydrated
                     .snapshot
                     .members
-                    .contains_key(&drop.knock.pk_device)
-            {
+                    .contains_key(&drop.knock.pk_device);
+            let needs_join_backfill = args.door_kind == DoorKind::JoinPen
+                && !hydrated
+                    .snapshot
+                    .members
+                    .contains_key(&drop.knock.pk_device);
+            if !needs_owner_own_backfill && !needs_join_backfill {
                 stale_or_invalid_ids.push(drop.drop_id);
             }
             continue;
@@ -1115,6 +1121,7 @@ pub(crate) struct InspectedAddOwnDrop {
     pub knock_id: String,
     pub handle: String,
     pub drop: VerifiedPoboxDrop,
+    pub needs_backfill_only: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1159,15 +1166,26 @@ impl PendingApprovalsSnapshot {
             }
         }
         for d in self.add_own_drops {
-            items.push(PendingRequestItem::AddOwnDrop {
-                door_id_hex: d.door_id_hex,
-                knock_id: d.knock_id,
-                handle: d.handle,
-                device_name: d.drop.knock.device_name,
-                fingerprint: d.drop.fingerprint,
-                sas_code: d.drop.sas,
-                from_live_door: false,
-            });
+            if d.needs_backfill_only {
+                items.push(PendingRequestItem::AddOwnBackfill {
+                    door_id_hex: d.door_id_hex,
+                    knock_id: d.knock_id,
+                    handle: d.handle,
+                    device_name: d.drop.knock.device_name,
+                    fingerprint: d.drop.fingerprint,
+                    sas_code: d.drop.sas,
+                });
+            } else {
+                items.push(PendingRequestItem::AddOwnDrop {
+                    door_id_hex: d.door_id_hex,
+                    knock_id: d.knock_id,
+                    handle: d.handle,
+                    device_name: d.drop.knock.device_name,
+                    fingerprint: d.drop.fingerprint,
+                    sas_code: d.drop.sas,
+                    from_live_door: false,
+                });
+            }
         }
         for req in self.owner_requests {
             items.push(PendingRequestItem::OwnerDeviceAdd {
@@ -1370,29 +1388,19 @@ pub(crate) async fn inspect_pen_pending_approvals(
                                 .members
                                 .contains_key(&drop.knock.pk_device)
                         {
-                            if auto_handle_recovery
-                                && let Some(ref sk_owner) = owner_sk_opt
-                                && let Ok(Some((backfilled_handle, _))) =
-                                    backfill_owner_own_device_directory_if_missing(
-                                        &mut store,
-                                        &keychain,
-                                        &client,
-                                        sk_owner,
-                                        &state,
-                                        &mut hydrated,
-                                        &rec.device_pubkey,
-                                        &drop.knock.pk_device,
-                                        drop.knock.device_name.clone(),
-                                    )
-                                    .await
-                            {
-                                ack_drop_ids.push(drop.drop_id);
-                                auto_handled_notes.push(format!(
-                                    "Backfilled missing directory entry for '{}' ({}).",
-                                    sanitize_single_line(&backfilled_handle),
-                                    sanitize_single_line(&drop.knock.device_name)
-                                ));
-                            }
+                            // Never silently auto-backfill an own-device directory entry without
+                            // explicit 6-digit SAS verification: surface it for the SAS backfill
+                            // modal instead.
+                            let handle = own_handle
+                                .clone()
+                                .unwrap_or_else(|| drop.knock.handle.clone());
+                            add_own_drops.push(InspectedAddOwnDrop {
+                                door_id_hex: door_id_hex.clone(),
+                                knock_id,
+                                handle,
+                                drop,
+                                needs_backfill_only: true,
+                            });
                             continue;
                         }
                         if auto_handle_recovery {
@@ -1408,6 +1416,7 @@ pub(crate) async fn inspect_pen_pending_approvals(
                         knock_id,
                         handle,
                         drop,
+                        needs_backfill_only: false,
                     });
                 }
                 _ => {}
@@ -1609,6 +1618,78 @@ pub(crate) async fn commit_pobox_join_backfill(
             .await;
     }
     Ok(res.map(|dir_seq| (norm_handle, drop.knock.device_name.clone(), dir_seq)))
+}
+
+/// Commits an owner-opened `AddOwnDevice` directory backfill ONLY after constant-time verification
+/// of the operator-typed 6-digit SAS against the live door drop's full-transcript SAS.
+pub(crate) async fn commit_pobox_add_own_backfill(
+    state_dir: &Path,
+    allow_insecure_http: bool,
+    pen_slug: &str,
+    door_id_hex: &str,
+    knock_id: &str,
+    typed_sas: &str,
+    owner_unlock_cache: &Arc<OwnerUnlockCache>,
+) -> anyhow::Result<Option<(String, String, u64)>> {
+    let door_id = parse_door_id_hex(door_id_hex)?;
+    let mut store = ClientStore::open(state_dir.to_path_buf())?;
+    let keychain = open_session_keychains(state_dir, Arc::clone(owner_unlock_cache))?;
+    let rec = resolve_pen(&store, pen_slug)?.clone();
+    let master_seed = load_or_init_master_seed(&keychain)?;
+    let sk_opener = derive_pen_transport_key(&master_seed, &rec.group_id);
+    let client =
+        RegistryClient::for_state_dir(state_dir, rec.registry_url.clone(), allow_insecure_http)?;
+    let batch = fetch_and_verify_door_drops(&keychain, &client, &sk_opener, &door_id).await?;
+    let drop = batch
+        .drops
+        .iter()
+        .find(|d| d.door_kind == DoorKind::AddOwnDevice && hex::encode(d.drop_id) == knock_id)
+        .ok_or_else(|| {
+            anyhow::anyhow!("door drop {knock_id} is no longer present on door {door_id_hex}")
+        })?;
+    if drop.door.opener_pubkey != rec.device_pubkey {
+        bail!(
+            "AddOwnDevice door opener_pubkey does not match this owner device key in pen '{pen_slug}'"
+        );
+    }
+    if !verify_typed_sas(&drop.sas, typed_sas) {
+        bail!("verification code mismatch; refusing own-device directory backfill");
+    }
+    let sk_owner = load_owner_secret_key_opt(&keychain, rec.group_id)?
+        .ok_or_else(|| anyhow::anyhow!("owner signing key not found for pen '{pen_slug}'"))?;
+    let (state, _) =
+        sync_authority_state_from_registry(&mut store, &client, &sk_owner, &rec.group_id).await?;
+    let mut hydrated =
+        load_or_hydrate_directory(&store, &keychain, &state, Some(&client), &sk_owner).await?;
+    let res = backfill_owner_own_device_directory_if_missing(
+        &mut store,
+        &keychain,
+        &client,
+        &sk_owner,
+        &state,
+        &mut hydrated,
+        &rec.device_pubkey,
+        &drop.knock.pk_device,
+        drop.knock.device_name.clone(),
+        true,
+    )
+    .await?;
+    if res.is_some()
+        || hydrated
+            .snapshot
+            .members
+            .contains_key(&drop.knock.pk_device)
+    {
+        let _ = ack_pobox_door_drops(
+            &client,
+            &sk_opener,
+            &rec.group_id,
+            &door_id,
+            &[drop.drop_id],
+        )
+        .await;
+    }
+    Ok(res.map(|(handle, dir_seq)| (handle, drop.knock.device_name.clone(), dir_seq)))
 }
 
 /// Outcome of committing an `AddOwnDevice` door drop from `[4] Doors & Requests`:

@@ -252,6 +252,15 @@ pub(super) fn render_modal(
             72,
             15,
         ),
+        ModalState::ApproveOwnDeviceBackfill { pen_slug, .. } => (
+            format!(
+                " Verify Own-Device Backfill · {} ",
+                sanitize_single_line(pen_slug)
+            ),
+            theme.warn(),
+            72,
+            19,
+        ),
         ModalState::KickDevice { pen_slug, .. } => (
             format!(
                 " Kick (Revoke) Device · {} ",
@@ -677,6 +686,78 @@ pub(super) fn render_modal(
                     theme.dim()
                 } else if *is_owner_handle_collision {
                     theme.err()
+                } else {
+                    theme.bright()
+                },
+                theme,
+                true,
+            );
+            body.push_error(error.as_deref(), theme);
+            body.push_esc_cancel_footer(theme);
+        }
+        ModalState::ApproveOwnDeviceBackfill {
+            handle,
+            device_name,
+            fingerprint,
+            sas_code,
+            input,
+            error,
+            ..
+        } => {
+            // Prominent double-framed `VERIFY CODE: X X X - X X X` box (identical to ApproveKnock).
+            let spaced_sas = format_spaced_sas(sas_code);
+            let banner_body = format!("  VERIFY CODE:  {spaced_sas}  ");
+            let box_inner_w =
+                display_width(&banner_body).min(usize::from(inner.width).saturating_sub(2));
+            let top_rule = format!("╔{}╗", "═".repeat(box_inner_w));
+            let mid_text = format!("║{}║", truncate_to_width(&banner_body, box_inner_w));
+            let bot_rule = format!("╚{}╝", "═".repeat(box_inner_w));
+            body.push_wrapped(
+                Line::from(Span::styled(top_rule, theme.warn())).alignment(Alignment::Center),
+            );
+            body.push_wrapped(
+                Line::from(Span::styled(mid_text, theme.banner())).alignment(Alignment::Center),
+            );
+            body.push_wrapped(
+                Line::from(Span::styled(bot_rule, theme.warn())).alignment(Alignment::Center),
+            );
+            body.push_wrapped(
+                Line::from(Span::styled(
+                    "Device is already active in Layer-0 but missing its owner directory entry",
+                    theme.base(),
+                ))
+                .alignment(Alignment::Center),
+            );
+            body.push_blank();
+            body.push_kv(
+                "Handle:",
+                format!("@{}", sanitize_single_line(handle)),
+                theme.bright(),
+                theme,
+            );
+            body.push_kv(
+                "Device:",
+                sanitize_single_line(device_name),
+                theme.base(),
+                theme,
+            );
+            body.push_kv(
+                "Key ID:",
+                sanitize_single_line(fingerprint),
+                theme.bright(),
+                theme,
+            );
+            body.push_blank();
+            let prompt = if debouncing {
+                "Wait 500ms... Type 6-digit verify code: "
+            } else {
+                "Type 6-digit verify code + Enter (or n to skip): "
+            };
+            body.push_input(
+                prompt,
+                input,
+                if debouncing {
+                    theme.dim()
                 } else {
                     theme.bright()
                 },

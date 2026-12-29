@@ -23,7 +23,10 @@ use crate::ops::directory::{
     HydratedDirectory, load_or_hydrate_directory, publish_directory_with_state,
 };
 use crate::ops::membership::format_device_fingerprint;
-use crate::ops::sync::{load_or_unwrap_verified_pen_gmk, sync_authority_state_from_registry};
+use crate::ops::sync::{
+    PHASE_B_IDENTITY_UPGRADE_MSG, load_or_unwrap_verified_pen_gmk,
+    sync_authority_state_from_registry,
+};
 use crate::ops::{load_owner_kem_keypair, load_verified_pen_gmk, unix_now_secs};
 use crate::registry_client::RegistryClient;
 use crate::state::{
@@ -466,6 +469,9 @@ pub(crate) async fn backfill_join_drop_directory_if_missing(
     {
         return Ok(None);
     }
+    if hydrated.snapshot.uses_phase_b_identity() {
+        bail!("{PHASE_B_IDENTITY_UPGRADE_MSG}");
+    }
     let norm_handle = normalize_member_handle_for_write(&normalized_handle)?;
     let norm_device_name = normalize_and_validate_device_name(&device_name)?;
     let pen_slug = &hydrated.snapshot.pen_slug;
@@ -585,6 +591,9 @@ pub async fn approve_pobox_join_drop(
 
     let hydrated =
         load_or_hydrate_directory(store, keychain, &state, Some(client), sk_owner).await?;
+    if hydrated.snapshot.uses_phase_b_identity() {
+        bail!("{PHASE_B_IDENTITY_UPGRADE_MSG}");
+    }
     let final_handle = match handle_override {
         Some(raw) => normalize_member_handle_for_write(raw)?,
         None => normalize_member_handle_for_write(&drop.knock.handle)?,
@@ -728,7 +737,11 @@ pub(crate) async fn backfill_owner_own_device_directory_if_missing(
     owner_device_pubkey: &Ed25519PublicKey,
     device_pubkey: &Ed25519PublicKey,
     device_name: String,
+    sas_confirmed: bool,
 ) -> anyhow::Result<Option<(String, u64)>> {
+    if !sas_confirmed {
+        bail!("verification code not confirmed; refusing own-device directory backfill");
+    }
     if !state.active_devices().contains_key(device_pubkey)
         || hydrated.snapshot.members.contains_key(device_pubkey)
     {
@@ -763,6 +776,9 @@ pub(crate) async fn backfill_owner_own_device_directory_if_missing(
         bail!(
             "refusing own-device directory backfill: inherited handle '{authoritative_handle}' is marked retired in pen '{pen_slug}' directory"
         );
+    }
+    if hydrated.snapshot.uses_phase_b_identity() && inherited_member_id.is_none() {
+        bail!("{PHASE_B_IDENTITY_UPGRADE_MSG}");
     }
     let norm_device_name = normalize_and_validate_device_name(&device_name)?;
     if member_has_device_name_collision(
@@ -913,6 +929,9 @@ pub async fn approve_pobox_owner_own_device_drop(
             authoritative_handle,
             drop.pen_slug
         );
+    }
+    if hydrated.snapshot.uses_phase_b_identity() && inherited_member_id.is_none() {
+        bail!("{PHASE_B_IDENTITY_UPGRADE_MSG}");
     }
     if member_has_device_name_collision(
         &state,
@@ -1213,6 +1232,15 @@ pub async fn process_pobox_owner_request(
                 device_pubkey: pk_device,
             });
         }
+        if hydrated.snapshot.uses_phase_b_identity()
+            && (inherited_member_id.is_none()
+                || hydrated
+                    .snapshot
+                    .retired_handles
+                    .contains_key(&authoritative_handle))
+        {
+            bail!("{PHASE_B_IDENTITY_UPGRADE_MSG}");
+        }
         // Crash-recovery backfill: PUT /directory strictly BEFORE pobox_ack_owner.
         let mut dir = hydrated.snapshot;
         dir.members.insert(
@@ -1243,6 +1271,16 @@ pub async fn process_pobox_owner_request(
             device_name: req.knock.device_name.clone(),
             directory_seq: pub_out.dir_seq,
         });
+    }
+
+    if hydrated.snapshot.uses_phase_b_identity()
+        && (inherited_member_id.is_none()
+            || hydrated
+                .snapshot
+                .retired_handles
+                .contains_key(&authoritative_handle))
+    {
+        bail!("{PHASE_B_IDENTITY_UPGRADE_MSG}");
     }
 
     if member_has_device_name_collision(

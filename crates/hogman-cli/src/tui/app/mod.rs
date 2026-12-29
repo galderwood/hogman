@@ -260,6 +260,14 @@ pub(crate) enum KeyAction {
         device_name: String,
         confirm_owner_handle: bool,
     },
+    CommitOwnDeviceBackfill {
+        pen_slug: String,
+        door_id_hex: String,
+        knock_id: String,
+        handle: String,
+        device_name: String,
+        typed_sas: String,
+    },
     KickDevice {
         pen_slug: String,
         device_pubkey_hex: String,
@@ -307,6 +315,7 @@ impl KeyAction {
             | Self::CommitJoinApproval { pen_slug, .. }
             | Self::CommitOwnerDeviceAdd { pen_slug, .. }
             | Self::CommitJoinBackfill { pen_slug, .. }
+            | Self::CommitOwnDeviceBackfill { pen_slug, .. }
             | Self::KickDevice { pen_slug, .. } => Some(pen_slug.as_str()),
             Self::SendShout {
                 pen_slug,
@@ -362,7 +371,7 @@ impl KeyAction {
             Self::CommitOwnerDeviceAdd { .. } => {
                 Some(("Approving device-add...".to_owned(), Some("approve")))
             }
-            Self::CommitJoinBackfill { .. } => Some((
+            Self::CommitJoinBackfill { .. } | Self::CommitOwnDeviceBackfill { .. } => Some((
                 "Backfilling directory entry...".to_owned(),
                 Some("directory backfill"),
             )),

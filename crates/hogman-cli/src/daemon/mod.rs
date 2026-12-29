@@ -101,7 +101,7 @@ pub use ipc::{
 pub use hosting::DEFAULT_SHARES_WATCH_INTERVAL;
 pub use lock_log::{
     DAEMON_LOCK_FILE_NAME, DAEMON_LOG_FILE_NAME, DEFAULT_DAEMON_LOG_MAX_BYTES, DaemonLockGuard,
-    RotatingDaemonLog, is_daemon_lock_held,
+    RotatingDaemonLog, is_daemon_lock_held, is_daemon_running,
 };
 pub use resolver::{
     DynamicShareHostResolver, LivePenRouteTable, MAX_DAEMON_GOSSIP_ENTRIES,

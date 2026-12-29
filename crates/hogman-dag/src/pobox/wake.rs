@@ -311,28 +311,28 @@ fn is_dot_path_segment(seg: &str) -> bool {
 ///   (`"`, `<`, `>`, `` ` ``, `{`, `}`)
 pub fn validate_wake_target_url(raw: &str) -> Result<ParsedWakeUrl> {
     if raw.is_empty() {
-        return Err(DagError::Crypto(
+        return Err(DagError::InvalidConfig(
             "wake target URL must not be empty".to_owned(),
         ));
     }
     if raw.len() > MAX_WAKE_TARGET_URL_BYTES {
-        return Err(DagError::Crypto(format!(
+        return Err(DagError::InvalidConfig(format!(
             "wake target URL length {} exceeds maximum {MAX_WAKE_TARGET_URL_BYTES}",
             raw.len()
         )));
     }
     if !raw.bytes().all(|b| (0x21..=0x7E).contains(&b)) {
-        return Err(DagError::Crypto(
+        return Err(DagError::InvalidConfig(
             "wake target URL must contain only printable non-space ASCII characters".to_owned(),
         ));
     }
     if raw.contains('#') || raw.contains('\\') {
-        return Err(DagError::Crypto(
+        return Err(DagError::InvalidConfig(
             "wake target URL must not contain '#' fragments or '\\' backslashes".to_owned(),
         ));
     }
     let Some(rest) = raw.strip_prefix("https://") else {
-        return Err(DagError::Crypto(
+        return Err(DagError::InvalidConfig(
             "wake target URL must start with lowercase https://".to_owned(),
         ));
     };
@@ -342,17 +342,17 @@ pub fn validate_wake_target_url(raw: &str) -> Result<ParsedWakeUrl> {
     let remainder = &rest[auth_end..];
 
     if authority.is_empty() {
-        return Err(DagError::Crypto(
+        return Err(DagError::InvalidConfig(
             "wake target URL must specify a non-empty authority".to_owned(),
         ));
     }
     if authority.contains('@') {
-        return Err(DagError::Crypto(
+        return Err(DagError::InvalidConfig(
             "wake target URL authority must not contain userinfo".to_owned(),
         ));
     }
     if authority.contains('[') || authority.contains(']') {
-        return Err(DagError::Crypto(
+        return Err(DagError::InvalidConfig(
             "wake target URL authority must not contain IPv6 bracket literals".to_owned(),
         ));
     }
@@ -360,7 +360,7 @@ pub fn validate_wake_target_url(raw: &str) -> Result<ParsedWakeUrl> {
     let (host_raw, port_opt) = match authority.split_once(':') {
         Some((h, p)) => {
             if p.contains(':') {
-                return Err(DagError::Crypto(
+                return Err(DagError::InvalidConfig(
                     "wake target URL authority must not contain multiple ':' characters".to_owned(),
                 ));
             }
@@ -371,7 +371,7 @@ pub fn validate_wake_target_url(raw: &str) -> Result<ParsedWakeUrl> {
     if let Some(port) = port_opt
         && port != "443"
     {
-        return Err(DagError::Crypto(
+        return Err(DagError::InvalidConfig(
             "wake target URL port must be omitted or strictly 443".to_owned(),
         ));
     }
@@ -379,12 +379,12 @@ pub fn validate_wake_target_url(raw: &str) -> Result<ParsedWakeUrl> {
     let host_lower = Zeroizing::new(host_raw.to_ascii_lowercase());
     let host = host_lower.strip_suffix('.').unwrap_or(host_lower.as_str());
     if host.is_empty() || host.len() > MAX_FQDN_LEN {
-        return Err(DagError::Crypto(format!(
+        return Err(DagError::InvalidConfig(format!(
             "wake target URL hostname must be 1..={MAX_FQDN_LEN} bytes"
         )));
     }
     if host.parse::<std::net::IpAddr>().is_ok() {
-        return Err(DagError::Crypto(
+        return Err(DagError::InvalidConfig(
             "wake target URL hostname must not be an IP address literal".to_owned(),
         ));
     }
@@ -393,7 +393,7 @@ pub fn validate_wake_target_url(raw: &str) -> Result<ParsedWakeUrl> {
     let mut last_label = "";
     for label in host.split('.') {
         if label.is_empty() || label.len() > MAX_DNS_LABEL_LEN || !is_rfc1123_lower_label(label) {
-            return Err(DagError::Crypto(
+            return Err(DagError::InvalidConfig(
                 "wake target URL hostname contains an invalid ASCII LDH label".to_owned(),
             ));
         }
@@ -401,17 +401,17 @@ pub fn validate_wake_target_url(raw: &str) -> Result<ParsedWakeUrl> {
         last_label = label;
     }
     if label_count < 2 {
-        return Err(DagError::Crypto(
+        return Err(DagError::InvalidConfig(
             "wake target URL hostname must contain at least two DNS labels".to_owned(),
         ));
     }
     if last_label.bytes().all(|b| b.is_ascii_digit()) || last_label.starts_with("0x") {
-        return Err(DagError::Crypto(
+        return Err(DagError::InvalidConfig(
             "wake target URL hostname must not use a numeric or hex TLD".to_owned(),
         ));
     }
     if is_blocked_wake_host(host) {
-        return Err(DagError::Crypto(
+        return Err(DagError::InvalidConfig(
             "wake target URL hostname is a blocked local, internal, or metadata domain".to_owned(),
         ));
     }
@@ -432,13 +432,13 @@ pub fn validate_wake_target_url(raw: &str) -> Result<ParsedWakeUrl> {
         .bytes()
         .any(|b| matches!(b, b'"' | b'<' | b'>' | b'`' | b'{' | b'}'))
     {
-        return Err(DagError::Crypto(
+        return Err(DagError::InvalidConfig(
             "wake target URL path contains forbidden character".to_owned(),
         ));
     }
     for seg in path[1..].split('/') {
         if is_dot_path_segment(seg) {
-            return Err(DagError::Crypto(
+            return Err(DagError::InvalidConfig(
                 "wake target URL path must not contain '.' or '..' segments".to_owned(),
             ));
         }
@@ -457,18 +457,18 @@ pub fn validate_wake_target_url(raw: &str) -> Result<ParsedWakeUrl> {
 
 fn validate_wake_header_value(raw: &str, max_bytes: usize, label: &str) -> Result<()> {
     if raw.is_empty() || raw.len() > max_bytes {
-        return Err(DagError::Crypto(format!(
+        return Err(DagError::InvalidConfig(format!(
             "wake {label} header length {} must be in 1..={max_bytes}",
             raw.len()
         )));
     }
     if !raw.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
-        return Err(DagError::Crypto(format!(
+        return Err(DagError::InvalidConfig(format!(
             "wake {label} header must contain only printable ASCII characters"
         )));
     }
     if raw.starts_with(' ') || raw.ends_with(' ') {
-        return Err(DagError::Crypto(format!(
+        return Err(DagError::InvalidConfig(format!(
             "wake {label} header must not have leading or trailing spaces"
         )));
     }
@@ -494,7 +494,7 @@ pub fn validate_wake_accept(raw: &str) -> Result<()> {
 /// returns strictly secret-free errors.
 pub fn validate_json_nesting_depth(bytes: &[u8], max_depth: usize) -> Result<()> {
     if std::str::from_utf8(bytes).is_err() {
-        return Err(DagError::Crypto(
+        return Err(DagError::InvalidConfig(
             "JSON payload is not valid UTF-8".to_owned(),
         ));
     }
@@ -517,7 +517,7 @@ pub fn validate_json_nesting_depth(bytes: &[u8], max_depth: usize) -> Result<()>
             b'"' => in_string = true,
             b'{' => {
                 if stack.len() >= max_depth {
-                    return Err(DagError::Crypto(format!(
+                    return Err(DagError::InvalidConfig(format!(
                         "JSON nesting depth exceeds maximum {max_depth}"
                     )));
                 }
@@ -525,14 +525,14 @@ pub fn validate_json_nesting_depth(bytes: &[u8], max_depth: usize) -> Result<()>
             }
             b'[' => {
                 if stack.len() >= max_depth {
-                    return Err(DagError::Crypto(format!(
+                    return Err(DagError::InvalidConfig(format!(
                         "JSON nesting depth exceeds maximum {max_depth}"
                     )));
                 }
                 stack.push(b']');
             }
             b'}' | b']' if stack.pop() != Some(b) => {
-                return Err(DagError::Crypto(
+                return Err(DagError::InvalidConfig(
                     "mismatched or unexpected closing JSON delimiter".to_owned(),
                 ));
             }
@@ -540,7 +540,7 @@ pub fn validate_json_nesting_depth(bytes: &[u8], max_depth: usize) -> Result<()>
         }
     }
     if in_string || !stack.is_empty() {
-        return Err(DagError::Crypto(
+        return Err(DagError::InvalidConfig(
             "unterminated JSON container or string".to_owned(),
         ));
     }
@@ -574,23 +574,23 @@ fn zeroize_json_value(v: serde_json::Value) {
 /// - Never interpolates raw body content into error strings
 pub fn validate_wake_static_body(bytes: &[u8]) -> Result<()> {
     if bytes.len() < MIN_WAKE_STATIC_BODY_BYTES || bytes.len() > MAX_WAKE_STATIC_BODY_BYTES {
-        return Err(DagError::Crypto(format!(
+        return Err(DagError::InvalidConfig(format!(
             "wake static_body length {} must be in {MIN_WAKE_STATIC_BODY_BYTES}..={MAX_WAKE_STATIC_BODY_BYTES}",
             bytes.len()
         )));
     }
     if std::str::from_utf8(bytes).is_err() {
-        return Err(DagError::Crypto(
+        return Err(DagError::InvalidConfig(
             "wake static_body must be valid UTF-8".to_owned(),
         ));
     }
     validate_json_nesting_depth(bytes, MAX_WAKE_STATIC_BODY_JSON_DEPTH)?;
     let parsed: serde_json::Value = serde_json::from_slice(bytes)
-        .map_err(|_| DagError::Crypto("wake static_body is not valid JSON".to_owned()))?;
+        .map_err(|_| DagError::InvalidConfig("wake static_body is not valid JSON".to_owned()))?;
     let is_object = parsed.is_object();
     zeroize_json_value(parsed);
     if !is_object {
-        return Err(DagError::Crypto(
+        return Err(DagError::InvalidConfig(
             "wake static_body must be a JSON object".to_owned(),
         ));
     }
@@ -661,13 +661,13 @@ impl SignedWakeConfig {
     /// invariants (without verifying `sig` or wall-clock expiry).
     pub fn validate(&self) -> Result<()> {
         if self.version != WAKE_CONFIG_VERSION {
-            return Err(DagError::Crypto(format!(
+            return Err(DagError::InvalidConfig(format!(
                 "unsupported SignedWakeConfig version {}",
                 self.version
             )));
         }
         if self.config_seq == 0 {
-            return Err(DagError::Crypto(
+            return Err(DagError::InvalidConfig(
                 "SignedWakeConfig config_seq must be >= 1".to_owned(),
             ));
         }
@@ -686,13 +686,13 @@ impl SignedWakeConfig {
             if !(WAKE_MIN_INTERVAL_MIN_SECS..=WAKE_MIN_INTERVAL_MAX_SECS)
                 .contains(&cfg.min_interval_secs)
             {
-                return Err(DagError::Crypto(format!(
+                return Err(DagError::InvalidConfig(format!(
                     "SignedWakeConfig min_interval_secs {} must be in {WAKE_MIN_INTERVAL_MIN_SECS}..={WAKE_MIN_INTERVAL_MAX_SECS}",
                     cfg.min_interval_secs
                 )));
             }
             if !(WAKE_MAX_PER_DAY_MIN..=WAKE_MAX_PER_DAY_MAX).contains(&cfg.max_per_day) {
-                return Err(DagError::Crypto(format!(
+                return Err(DagError::InvalidConfig(format!(
                     "SignedWakeConfig max_per_day {} must be in {WAKE_MAX_PER_DAY_MIN}..={WAKE_MAX_PER_DAY_MAX}",
                     cfg.max_per_day
                 )));
@@ -700,7 +700,7 @@ impl SignedWakeConfig {
             if let Some(exp) = cfg.expires_at_unix
                 && exp <= 0
             {
-                return Err(DagError::Crypto(
+                return Err(DagError::InvalidConfig(
                     "SignedWakeConfig expires_at_unix must be > 0".to_owned(),
                 ));
             }
@@ -1069,5 +1069,126 @@ mod tests {
                 "legacy tag-5 error leaked canary {canary:?}: {err_msg}"
             );
         }
+    }
+
+    #[test]
+    fn fric032_wake_validation_errors_classify_as_invalid_config_not_crypto() {
+        let assert_invalid_config = |label: &str, err: DagError| {
+            assert!(
+                matches!(err, DagError::InvalidConfig(_)),
+                "{label}: expected DagError::InvalidConfig, got {err:?}"
+            );
+            assert!(
+                !matches!(err, DagError::Crypto(_)),
+                "{label}: must NOT classify as DagError::Crypto"
+            );
+            let display = err.to_string();
+            assert!(
+                display.starts_with("invalid configuration: "),
+                "{label}: expected 'invalid configuration: ' prefix, got {display:?}"
+            );
+            assert!(
+                !display.contains("cryptographic operation failed"),
+                "{label}: display must not claim cryptographic failure: {display:?}"
+            );
+        };
+
+        // IP-literal URL (IPv4 and IPv6)
+        assert_invalid_config(
+            "ipv4-literal",
+            validate_wake_target_url("https://198.51.100.10/hook").unwrap_err(),
+        );
+        assert_invalid_config(
+            "ipv6-literal",
+            validate_wake_target_url("https://[::1]/hook").unwrap_err(),
+        );
+
+        // Single-label hostname
+        assert_invalid_config(
+            "single-label",
+            validate_wake_target_url("https://intranet/hook").unwrap_err(),
+        );
+
+        // Invalid authorization / accept headers
+        assert_invalid_config(
+            "auth-crlf",
+            validate_wake_authorization("Bearer tok\r\nX-Evil: 1").unwrap_err(),
+        );
+        assert_invalid_config(
+            "accept-leading-space",
+            validate_wake_accept(" application/json").unwrap_err(),
+        );
+
+        // Excessive JSON nesting depth
+        let deep_json = format!(
+            "{}{}",
+            "{\"a\":".repeat(MAX_WAKE_STATIC_BODY_JSON_DEPTH + 1),
+            "1".to_owned() + &"}".repeat(MAX_WAKE_STATIC_BODY_JSON_DEPTH + 1)
+        );
+        assert_invalid_config(
+            "json-nesting-depth",
+            validate_json_nesting_depth(deep_json.as_bytes(), MAX_WAKE_STATIC_BODY_JSON_DEPTH)
+                .unwrap_err(),
+        );
+        assert_invalid_config(
+            "static-body-nesting",
+            validate_wake_static_body(deep_json.as_bytes()).unwrap_err(),
+        );
+
+        // Invalid cadence, version, sequence, and non-positive expiry in SignedWakeConfig::validate
+        let bot_sk = Ed25519SecretKey::generate().unwrap();
+        let waker_sk = Ed25519SecretKey::generate().unwrap();
+        let base_cfg = || SignedWakeConfig {
+            version: WAKE_CONFIG_VERSION,
+            group_id: GroupId([0x11; 32]),
+            bot_device_pubkey: bot_sk.public_key(),
+            waker_device_pubkey: waker_sk.public_key(),
+            config_seq: 1,
+            action: WakeAction::Upsert(WakeUpsertConfig {
+                target_url: "https://hooks.example.com/v1/wake".to_owned(),
+                authorization: None,
+                accept: None,
+                static_body: b"{}".to_vec(),
+                min_interval_secs: WAKE_DEFAULT_MIN_INTERVAL_SECS,
+                max_per_day: WAKE_DEFAULT_MAX_PER_DAY,
+                expires_at_unix: Some(1_760_086_400),
+            }),
+            sig: Ed25519Signature([0u8; 64]),
+        };
+
+        let mut bad_interval = base_cfg();
+        if let WakeAction::Upsert(ref mut u) = bad_interval.action {
+            u.min_interval_secs = WAKE_MIN_INTERVAL_MIN_SECS - 1;
+        }
+        assert_invalid_config("min-interval", bad_interval.validate().unwrap_err());
+
+        let mut bad_daily = base_cfg();
+        if let WakeAction::Upsert(ref mut u) = bad_daily.action {
+            u.max_per_day = WAKE_MAX_PER_DAY_MAX + 1;
+        }
+        assert_invalid_config("max-per-day", bad_daily.validate().unwrap_err());
+
+        let mut bad_expiry = base_cfg();
+        if let WakeAction::Upsert(ref mut u) = bad_expiry.action {
+            u.expires_at_unix = Some(0);
+        }
+        assert_invalid_config("non-positive-expiry", bad_expiry.validate().unwrap_err());
+
+        let mut bad_version = base_cfg();
+        bad_version.version = 99;
+        assert_invalid_config("bad-version", bad_version.validate().unwrap_err());
+
+        let mut bad_seq = base_cfg();
+        bad_seq.config_seq = 0;
+        assert_invalid_config("zero-config-seq", bad_seq.validate().unwrap_err());
+
+        // Genuine cryptographic signature verification failure MUST remain DagError::Crypto.
+        let mut forged = base_cfg();
+        forged.sign(&bot_sk).unwrap();
+        forged.sig.0[0] ^= 0xFF;
+        assert!(
+            matches!(forged.verify(), Err(DagError::Crypto(_))),
+            "forged Ed25519 signature must still classify as DagError::Crypto"
+        );
     }
 }

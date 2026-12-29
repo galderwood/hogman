@@ -1414,6 +1414,77 @@ fn signal_hostd_sighup_requires_live_flock_and_refuses_stale_recycled_pid() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+#[test]
+fn fric034_missing_hostd_pid_reports_daemon_auto_reload_when_daemon_lock_held() {
+    use crate::daemon::DaemonLockGuard;
+    use crate::ops::{DAEMON_AUTO_RELOAD_NOTE, signal_hostd_sighup_with_state_dir};
+
+    let state_dir = unique_tmp_dir("hm-fric034-daemon-reload");
+    let pid_file = state_dir.join("pens").join("deadbeef").join("hostd.pid");
+
+    // 1. Neither hostd.pid nor daemon lock present -> prompts to start hogman daemon.
+    let no_daemon = signal_hostd_sighup_with_state_dir(&pid_file, Some(&state_dir))
+        .expect("missing pid without daemon returns Ok");
+    assert!(!no_daemon.signaled);
+    assert_eq!(no_daemon.pid, None);
+    let no_daemon_note = no_daemon.note.as_deref().unwrap_or("");
+    assert!(
+        no_daemon_note.contains("no local hostd.pid found")
+            && no_daemon_note.contains("start hogman daemon"),
+        "expected missing-daemon guidance, got: {no_daemon_note}"
+    );
+
+    // 2. Live `hogman daemon` lock held without hostd.pid -> `signaled: false` stays truthful,
+    //    note MUST NOT say "start hogman daemon" and MUST state automatic reload.
+    let daemon_guard = DaemonLockGuard::acquire(&state_dir).expect("acquire daemon lock");
+    let with_daemon = signal_hostd_sighup_with_state_dir(&pid_file, Some(&state_dir))
+        .expect("missing pid with live daemon returns Ok");
+    assert!(!with_daemon.signaled);
+    assert_eq!(with_daemon.pid, None);
+    assert_eq!(
+        with_daemon.note.as_deref(),
+        Some(DAEMON_AUTO_RELOAD_NOTE),
+        "live daemon lock must yield truthful auto-reload note"
+    );
+    assert!(
+        !with_daemon
+            .note
+            .as_deref()
+            .unwrap_or("")
+            .contains("start hogman daemon"),
+        "note must never tell user to start hogman daemon while daemon is running"
+    );
+    drop(daemon_guard);
+
+    // 3. Standalone `hogman game connect` lock (not `Daemon`) MUST NOT claim daemon auto-reload.
+    #[cfg(unix)]
+    {
+        let game_guard = DaemonLockGuard::try_acquire_for_standalone_game(&state_dir)
+            .expect("acquire standalone game lock")
+            .expect("lock free");
+        let with_game = signal_hostd_sighup_with_state_dir(&pid_file, Some(&state_dir))
+            .expect("missing pid with standalone game lock returns Ok");
+        assert!(!with_game.signaled);
+        assert_ne!(
+            with_game.note.as_deref(),
+            Some(DAEMON_AUTO_RELOAD_NOTE),
+            "standalone game connect lock must NOT claim hogman daemon auto-reload"
+        );
+        assert!(
+            with_game
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("no local hostd.pid found"),
+            "standalone game connect should keep missing-daemon note: {:?}",
+            with_game.note
+        );
+        drop(game_guard);
+    }
+
+    let _ = std::fs::remove_dir_all(&state_dir);
+}
+
 /// Simple scripted IO helper for testing CLI `sync` and `kick` formatting/prompts inside ops tests.
 struct OpsScriptedIo {
     answers: std::collections::VecDeque<String>,

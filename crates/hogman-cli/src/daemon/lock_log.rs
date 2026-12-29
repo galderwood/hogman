@@ -10,6 +10,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::thread;
+use std::time::Duration;
 
 use anyhow::{Context, bail};
 
@@ -25,6 +26,14 @@ pub const DAEMON_LOCK_FILE_NAME: &str = "daemon.lock";
 
 /// Filename of the rotating daemon log inside `<state_dir>`.
 pub const DAEMON_LOG_FILE_NAME: &str = "daemon.log";
+
+/// Maximum retry attempts after an initial `WouldBlock` when `hogman daemon` acquires
+/// `<state_dir>/daemon.lock` (`5 * 20 ms = 100 ms` max), absorbing brief read-only probes
+/// (`is_daemon_running` / `is_daemon_lock_held`) without failing daemon startup.
+const DAEMON_ACQUIRE_WOULDBLOCK_RETRIES: usize = 5;
+
+/// Delay between bounded retry attempts in [`DaemonLockGuard::acquire`].
+const DAEMON_ACQUIRE_RETRY_DELAY: Duration = Duration::from_millis(20);
 
 /// Identifies which long-running process currently owns `<state_dir>/daemon.lock`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,25 +93,38 @@ pub struct DaemonLockGuard {
 
 impl DaemonLockGuard {
     /// Acquires the exclusive non-blocking lock on `<state_dir>/daemon.lock` for
-    /// `hogman daemon`, failing closed if another daemon or standalone `hogman game connect`
-    /// session already holds the lock or if `<state_dir>` / `daemon.lock` violates
-    /// symlink, regular-file, ownership, or permission invariants.
+    /// `hogman daemon`, retrying briefly on `WouldBlock` (`5 * 20 ms = 100 ms` max) to absorb
+    /// transient read-only probes (`is_daemon_running` / `is_daemon_lock_held`). Fails closed
+    /// if another daemon or standalone tunnel session remains holding the lock, or immediately
+    /// if `<state_dir>` / `daemon.lock` violates symlink, regular-file, ownership, or
+    /// permission invariants.
     pub fn acquire(state_dir: &Path) -> anyhow::Result<Self> {
-        match Self::try_acquire_with_holder(state_dir, DaemonLockHolder::Daemon)? {
-            Ok(guard) => Ok(guard),
-            Err(Some(DaemonLockHolder::StandaloneGameConnect)) => bail!(
+        let mut last_holder = None;
+        for attempt in 0..=DAEMON_ACQUIRE_WOULDBLOCK_RETRIES {
+            match Self::try_acquire_with_holder(state_dir, DaemonLockHolder::Daemon)? {
+                Ok(guard) => return Ok(guard),
+                Err(holder) => {
+                    last_holder = holder;
+                    if attempt < DAEMON_ACQUIRE_WOULDBLOCK_RETRIES {
+                        thread::sleep(DAEMON_ACQUIRE_RETRY_DELAY);
+                    }
+                }
+            }
+        }
+        match last_holder {
+            Some(DaemonLockHolder::StandaloneGameConnect) => bail!(
                 "a standalone `hogman game connect` session is already running for state directory {} (stop it before starting `hogman daemon`, or start `hogman daemon` first to share its pen endpoint)",
                 state_dir.display()
             ),
-            Err(Some(DaemonLockHolder::StandaloneStream)) => bail!(
+            Some(DaemonLockHolder::StandaloneStream) => bail!(
                 "a standalone `hogman listen` or `hogman dial` session is already running for state directory {} (stop it before starting `hogman daemon`, or start `hogman daemon` first to share its pen endpoint)",
                 state_dir.display()
             ),
-            Err(Some(DaemonLockHolder::Daemon)) => bail!(
+            Some(DaemonLockHolder::Daemon) => bail!(
                 "another hogman daemon is already running for state directory {}",
                 state_dir.display()
             ),
-            Err(None) => bail!(
+            None => bail!(
                 "another hogman daemon is already running (or a standalone tunnel session holds the lock) for state directory {}",
                 state_dir.display()
             ),
@@ -240,6 +262,81 @@ pub fn is_daemon_lock_held(state_dir: &Path) -> bool {
             false
         }
         Err(std::fs::TryLockError::WouldBlock) | Err(std::fs::TryLockError::Error(_)) => true,
+    }
+}
+
+/// Returns `true` when `<state_dir>/daemon.lock` is actively held by `hogman daemon`
+/// (specifically holder `Daemon`, NOT a standalone `hogman game connect` or `hogman listen`/
+/// `dial` session).
+///
+/// Fails closed (returns `false`) when `daemon.lock` is missing, unlocked, unreadable,
+/// or fails symlink/regular-file/UID checks. On non-Unix platforms where mandatory file
+/// locking prevents reading the holder tag of a live lock, returns `true` when the verified
+/// lock file is actively held (`WouldBlock`).
+pub fn is_daemon_running(state_dir: &Path) -> bool {
+    let lock_path = state_dir.join(DAEMON_LOCK_FILE_NAME);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        match std::fs::symlink_metadata(&lock_path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink()
+                    || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                {
+                    return false;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(crate::state::unix_o_nofollow() | crate::state::unix_o_nonblock());
+    }
+    let file = match opts.open(&lock_path) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.file_type().is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(my_uid) = crate::peer_uid::current_uid() else {
+            return false;
+        };
+        if meta.uid() != my_uid {
+            return false;
+        }
+    }
+    match file.try_lock_shared() {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(std::fs::TryLockError::WouldBlock) => {
+            #[cfg(unix)]
+            {
+                matches!(read_lock_holder(&file), Some(DaemonLockHolder::Daemon))
+            }
+            #[cfg(not(unix))]
+            {
+                match read_lock_holder(&file) {
+                    Some(holder) => holder == DaemonLockHolder::Daemon,
+                    None => true,
+                }
+            }
+        }
+        Err(std::fs::TryLockError::Error(_)) => false,
     }
 }
 
@@ -762,6 +859,88 @@ mod tests {
             );
             assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
             let _ = std::fs::remove_dir_all(&sym_dir);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fric034_is_daemon_running_distinguishes_daemon_from_standalone_holders() {
+        let dir = temp_dir("daemon-running-holder");
+        assert!(!is_daemon_running(&dir));
+
+        let daemon_guard = DaemonLockGuard::acquire(&dir).expect("acquire daemon lock");
+        assert!(is_daemon_running(&dir));
+        drop(daemon_guard);
+        assert!(!is_daemon_running(&dir));
+
+        let game_guard = DaemonLockGuard::try_acquire_for_standalone_game(&dir)
+            .expect("acquire standalone game lock")
+            .expect("lock free");
+        #[cfg(unix)]
+        assert!(
+            !is_daemon_running(&dir),
+            "StandaloneGameConnect holder must NOT be reported as running hogman daemon"
+        );
+        drop(game_guard);
+
+        let stream_guard = DaemonLockGuard::try_acquire_for_standalone_stream(&dir)
+            .expect("acquire standalone stream lock")
+            .expect("lock free");
+        #[cfg(unix)]
+        assert!(
+            !is_daemon_running(&dir),
+            "StandaloneStream holder must NOT be reported as running hogman daemon"
+        );
+        drop(stream_guard);
+
+        #[cfg(unix)]
+        {
+            let sym_dir = temp_dir("daemon-running-sym");
+            let victim = sym_dir.join("victim.txt");
+            std::fs::write(&victim, b"daemon\n").unwrap();
+            std::os::unix::fs::symlink(&victim, sym_dir.join(DAEMON_LOCK_FILE_NAME)).unwrap();
+            assert!(!is_daemon_running(&sym_dir));
+            let _ = std::fs::remove_dir_all(&sym_dir);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fric034_daemon_lock_acquire_retries_past_brief_concurrent_probe() {
+        let dir = temp_dir("daemon-lock-probe-retry");
+        // Seed `daemon.lock` with valid 0600 permissions and release it.
+        drop(DaemonLockGuard::acquire(&dir).expect("initial seed acquire"));
+        let lock_path = dir.join(DAEMON_LOCK_FILE_NAME);
+
+        // Verify DaemonLockGuard::acquire succeeds past both a brief shared probe lock
+        // (`is_daemon_running`) and a brief exclusive probe lock (`is_daemon_lock_held`).
+        for use_shared in [true, false] {
+            let probe_path = lock_path.clone();
+            let (locked_tx, locked_rx) = mpsc::sync_channel::<()>(1);
+            let probe_thread = thread::spawn(move || {
+                let file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&probe_path)
+                    .expect("open daemon.lock for transient probe");
+                if use_shared {
+                    file.try_lock_shared().expect("acquire transient shared probe lock");
+                } else {
+                    file.try_lock().expect("acquire transient exclusive probe lock");
+                }
+                locked_tx.send(()).expect("signal probe lock held");
+                thread::sleep(Duration::from_millis(25));
+                let _ = file.unlock();
+            });
+
+            locked_rx.recv().expect("wait for transient probe lock");
+            let guard = DaemonLockGuard::acquire(&dir)
+                .expect("daemon acquire must retry past brief transient probe lock");
+            probe_thread.join().expect("probe thread join");
+            assert!(is_daemon_running(&dir));
+            drop(guard);
         }
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -456,7 +456,7 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
     let keychain = open_hot_keychain(&ctx.state_dir)?;
     let pen_target = resolve_host_pen_target(ctx, &store, args.pen.as_deref())?;
 
-    let out = publish_host_share(
+    let mut out = publish_host_share(
         &mut store,
         &keychain,
         PublishHostShareRequest {
@@ -479,7 +479,10 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
     // installed/started instead; its debounced `pens/*/shares.json` watcher picks up the share.
     super::service::maybe_auto_setup_daemon_on_share(ctx, args.offline);
 
-    let daemon_running = crate::daemon::is_daemon_lock_held(&ctx.state_dir);
+    let daemon_running = crate::daemon::is_daemon_running(&ctx.state_dir);
+    if daemon_running && !out.hostd_signaled && out.hostd_pid.is_none() {
+        out.hostd_signal_note = Some(crate::ops::DAEMON_AUTO_RELOAD_NOTE.to_owned());
+    }
 
     // Non-TLS share kinds (`Game`, `Stream`) NEVER wait for HTTPS certificates (#4441, RT-9).
     if !out.kind.requires_cert_grant() {
@@ -620,7 +623,9 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
                 "Share '{safe_name}' saved ({}).",
                 super::style::url(&format!("https://{safe_fqdn}/"), use_color)
             );
-            if !daemon_running && let Some(ref note) = out.hostd_signal_note {
+            if (!daemon_running || ctx.verbose)
+                && let Some(ref note) = out.hostd_signal_note
+            {
                 println!("  Note: {}", sanitize_cli_display(note));
             }
         }
@@ -665,6 +670,9 @@ pub(super) async fn run_unshare(
             out.registry_synced,
             out.hostd_signaled,
         );
+        if let Some(ref note) = out.hostd_signal_note {
+            println!("  Note: {}", sanitize_cli_display(note));
+        }
     } else {
         let offline_note = if out.registry_synced {
             ""

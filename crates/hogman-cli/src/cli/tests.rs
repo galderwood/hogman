@@ -5316,6 +5316,33 @@ fn wake_cli_help_disclosure_subcommands_and_forbids_argv_secrets() {
         ])
         .is_ok()
     );
+
+    // FRIC-031: `wake publish --help` and `wake set --help` document all 8 JSON keys + example.
+    let mut root = Cli::command();
+    let wake_cmd = root.find_subcommand_mut("wake").expect("wake subcommand");
+    for sub_name in ["publish", "set"] {
+        let help = wake_cmd
+            .find_subcommand_mut(sub_name)
+            .expect(sub_name)
+            .render_help()
+            .to_string();
+        for key in [
+            "target_url",
+            "authorization",
+            "accept",
+            "static_body",
+            "min_interval_secs",
+            "max_per_day",
+            "expires_in_days",
+            "expires_at_unix",
+            "https://hooks.example.com/v1/wake",
+        ] {
+            assert!(
+                help.contains(key),
+                "`hogman wake {sub_name} --help` missing {key:?}:\n{help}"
+            );
+        }
+    }
     assert!(
         Cli::try_parse_from([
             "hogman",

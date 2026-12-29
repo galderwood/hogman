@@ -2,7 +2,10 @@ use std::fmt;
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use iroh::endpoint::{ConnectOptions, Connection, PathEvent, QuicTransportConfig, VarInt};
+use iroh::endpoint::{
+    ConnectOptions, ConnectingError, Connection, ConnectionError, PathEvent, QuicTransportConfig,
+    VarInt,
+};
 use iroh::{Endpoint, EndpointAddr};
 use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
@@ -264,6 +267,7 @@ pub async fn wait_for_direct_path(conn: &Connection, timeout: Duration) -> Resul
             };
             warn!(
                 alpn = %String::from_utf8_lossy(conn.alpn()),
+                stage = "direct_barrier",
                 reason,
                 timeout_ms = timeout.as_millis() as u64,
                 has_relay_path,
@@ -326,6 +330,45 @@ pub async fn connect_game_direct_only_with_budget(
 ///   entire remaining `total_timeout` window so `noq-proto 1.7.0`'s ~4.1 s 9-probe QNT
 ///   round is never killed mid-flight or re-attempted inside `iroh 1.7.0`'s 5 s
 ///   `HOLEPUNCH_ATTEMPTS_INTERVAL` throttle.
+pub(crate) fn classify_connecting_connection_error(
+    alpn: &[u8],
+    err: &ConnectionError,
+) -> (NetError, &'static str) {
+    match err {
+        ConnectionError::TimedOut => (NetError::HandshakeTimeout, "quic_handshake"),
+        ConnectionError::ApplicationClosed(close)
+            if close.error_code == VarInt::from_u32(GAME_CLOSE_CODE_BARRIER_TIMEOUT) =>
+        {
+            (NetError::DirectPathRequired, "direct_barrier")
+        }
+        other => (
+            NetError::Connection(format!(
+                "{} handshake failed: {other}",
+                String::from_utf8_lossy(alpn)
+            )),
+            "quic_handshake",
+        ),
+    }
+}
+
+pub(crate) fn classify_connecting_error(
+    alpn: &[u8],
+    err: ConnectingError,
+) -> (NetError, &'static str) {
+    match err {
+        ConnectingError::ConnectionError { source, .. } => {
+            classify_connecting_connection_error(alpn, &source)
+        }
+        other => (
+            NetError::Connection(format!(
+                "{} handshake failed: {other}",
+                String::from_utf8_lossy(alpn)
+            )),
+            "quic_handshake",
+        ),
+    }
+}
+
 pub(crate) async fn connect_direct_only_with_alpn<F>(
     endpoint: &Endpoint,
     addr: EndpointAddr,
@@ -337,25 +380,61 @@ where
     F: Fn() -> ConnectOptions,
 {
     let deadline = tokio::time::Instant::now() + total_timeout;
+    let relay_count = addr.relay_urls().count();
+    let direct_addr_count = addr.ip_addrs().count();
 
     // Phase 1: Establish QUIC connection (pre-QNT). Retry once ONLY if connect/handshake
-    // itself fails with a non-timeout error while budget remains.
+    // itself fails with a non-timeout, non-barrier error while budget remains.
     let conn =
         match try_handshake_before_qnt(endpoint, addr.clone(), alpn, build_opts(), deadline).await {
             Ok(conn) => conn,
-            Err(NetError::HandshakeTimeout) => return Err(NetError::HandshakeTimeout),
-            Err(err) => {
+            Err((err @ (NetError::HandshakeTimeout | NetError::DirectPathRequired), stage)) => {
+                warn!(
+                    alpn = %String::from_utf8_lossy(alpn),
+                    relay_count,
+                    direct_addr_count,
+                    stage,
+                    %err,
+                    "direct-only Phase 1 connect failed"
+                );
+                return Err(err);
+            }
+            Err((err, stage)) => {
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 if remaining.is_zero() {
+                    warn!(
+                        alpn = %String::from_utf8_lossy(alpn),
+                        relay_count,
+                        direct_addr_count,
+                        stage,
+                        %err,
+                        "direct-only Phase 1 connect failed with no retry budget remaining"
+                    );
                     return Err(err);
                 }
                 debug!(
                     %err,
                     alpn = %String::from_utf8_lossy(alpn),
+                    relay_count,
+                    direct_addr_count,
+                    stage,
                     remaining_ms = remaining.as_millis() as u64,
                     "direct-only pre-QNT handshake attempt 1 failed; retrying once with remaining budget"
                 );
-                try_handshake_before_qnt(endpoint, addr, alpn, build_opts(), deadline).await?
+                match try_handshake_before_qnt(endpoint, addr, alpn, build_opts(), deadline).await {
+                    Ok(conn) => conn,
+                    Err((err2, stage2)) => {
+                        warn!(
+                            alpn = %String::from_utf8_lossy(alpn),
+                            relay_count,
+                            direct_addr_count,
+                            stage = stage2,
+                            %err2,
+                            "direct-only Phase 1 connect failed after retry"
+                        );
+                        return Err(err2);
+                    }
+                }
             }
         };
 
@@ -365,7 +444,10 @@ where
         let (paths, has_relay_path) = format_direct_barrier_paths(&conn);
         warn!(
             alpn = %String::from_utf8_lossy(conn.alpn()),
+            stage = "direct_barrier",
             reason = "budget_exhausted_after_handshake",
+            relay_count,
+            direct_addr_count,
             has_relay_path,
             open_paths = paths.len(),
             ?paths,
@@ -388,7 +470,7 @@ async fn try_handshake_before_qnt(
     alpn: &[u8],
     opts: ConnectOptions,
     deadline: tokio::time::Instant,
-) -> Result<Connection> {
+) -> std::result::Result<Connection, (NetError, &'static str)> {
     let relay_count = addr.relay_urls().count();
     let direct_addr_count = addr.ip_addrs().count();
 
@@ -398,10 +480,10 @@ async fn try_handshake_before_qnt(
             alpn = %String::from_utf8_lossy(alpn),
             relay_count,
             direct_addr_count,
-            stage = "connect_budget_zero",
+            stage = "quic_handshake",
             "direct-only pre-QNT handshake timed out before connect_with_opts"
         );
-        return Err(NetError::HandshakeTimeout);
+        return Err((NetError::HandshakeTimeout, "quic_handshake"));
     }
 
     let connecting = tokio::time::timeout(remaining, endpoint.connect_with_opts(addr, alpn, opts))
@@ -411,16 +493,19 @@ async fn try_handshake_before_qnt(
                 alpn = %String::from_utf8_lossy(alpn),
                 relay_count,
                 direct_addr_count,
-                stage = "connect_with_opts",
+                stage = "quic_handshake",
                 "direct-only pre-QNT connect_with_opts timed out"
             );
-            NetError::HandshakeTimeout
+            (NetError::HandshakeTimeout, "quic_handshake")
         })?
         .map_err(|err| {
-            NetError::Connection(format!(
-                "{} connect failed: {err}",
-                String::from_utf8_lossy(alpn)
-            ))
+            (
+                NetError::Connection(format!(
+                    "{} connect failed: {err}",
+                    String::from_utf8_lossy(alpn)
+                )),
+                "quic_handshake",
+            )
         })?;
 
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -429,10 +514,10 @@ async fn try_handshake_before_qnt(
             alpn = %String::from_utf8_lossy(alpn),
             relay_count,
             direct_addr_count,
-            stage = "handshake_budget_zero",
+            stage = "quic_handshake",
             "direct-only pre-QNT handshake timed out before connecting.await"
         );
-        return Err(NetError::HandshakeTimeout);
+        return Err((NetError::HandshakeTimeout, "quic_handshake"));
     }
 
     tokio::time::timeout(remaining, connecting)
@@ -442,17 +527,12 @@ async fn try_handshake_before_qnt(
                 alpn = %String::from_utf8_lossy(alpn),
                 relay_count,
                 direct_addr_count,
-                stage = "connecting_await",
+                stage = "quic_handshake",
                 "direct-only pre-QNT QUIC/relay handshake timed out"
             );
-            NetError::HandshakeTimeout
+            (NetError::HandshakeTimeout, "quic_handshake")
         })?
-        .map_err(|err| {
-            NetError::Connection(format!(
-                "{} handshake failed: {err}",
-                String::from_utf8_lossy(alpn)
-            ))
-        })
+        .map_err(|err| classify_connecting_error(alpn, err))
 }
 
 /// Server-side Direct-Path Barrier helper invoked by `hostd` immediately after

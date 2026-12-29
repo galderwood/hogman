@@ -38,8 +38,9 @@ use crate::state::{
     list_agent_results_filtered, list_inbox_entries_in_dir, list_sealed_secrets_in_dir,
     load_agent_result_bytes_in_dir, project_agent_result, read_sealed_secret,
     record_and_append_inbox_batch_atomic, record_and_store_agent_result_atomic,
-    record_and_store_sealed_secret_atomic, sealed_secret_size_bytes_metadata_only,
-    sweep_expired_agent_results, sweep_expired_sealed_secrets,
+    record_and_store_sealed_secret_atomic, record_last_direct_poll_unix_atomic,
+    sealed_secret_size_bytes_metadata_only, sweep_expired_agent_results,
+    sweep_expired_sealed_secrets,
 };
 
 /// Hydrates and verifies the latest encrypted directory snapshot for PO Box commands.
@@ -1199,6 +1200,7 @@ pub async fn sync_direct_inbox(
 
     outcome.swept_secrets = sweep_expired_sealed_secrets(store, &group_id, now_unix)?;
     let _ = sweep_expired_agent_results(store.root_dir(), &group_id, now_unix.max(0) as u64)?;
+    record_last_direct_poll_unix_atomic(store.root_dir(), &group_id, now_unix)?;
     Ok(outcome)
 }
 

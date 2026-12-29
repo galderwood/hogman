@@ -91,10 +91,14 @@ pub enum PreflightError {
 /// Top-level transport error type for `hogman-net`.
 #[derive(Debug, Error)]
 pub enum NetError {
-    #[error("direct-only path barrier timed out (zero game bytes relayed)")]
+    #[error(
+        "direct-only path barrier timed out without a direct UDP/IP peer path (zero bytes relayed; firewall or symmetric NAT may be blocking holepunching — retry with --verbose for path diagnostics)"
+    )]
     DirectPathRequired,
 
-    #[error("QUIC relay/bootstrap handshake timed out before connection established")]
+    #[error(
+        "QUIC relay/bootstrap handshake timed out before connection established (peer may be offline, unreachable via relay, or blocked by firewall/NAT — retry with --verbose for handshake diagnostics)"
+    )]
     HandshakeTimeout,
 
     #[error("relay policy rejected configuration: {0}")]

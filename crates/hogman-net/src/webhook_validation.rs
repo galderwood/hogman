@@ -307,6 +307,10 @@ mod tests {
         for raw in cases {
             let err = validate_webhook_url(&raw).unwrap_err();
             let msg = err.to_string();
+            assert!(
+                !msg.contains("cryptographic operation failed"),
+                "validate_webhook_url must not misclassify config/SSRF error as crypto: {msg}"
+            );
             for canary in [
                 secret_path,
                 secret_query,
@@ -321,6 +325,21 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn fric032_webhook_validation_surfaces_invalid_configuration_prefix() {
+        let ip_err = validate_webhook_url("https://198.51.100.10/hook").unwrap_err();
+        assert!(
+            matches!(ip_err, TargetValidationError::Ssrf(ref s) if s.starts_with("invalid configuration: wake target URL")),
+            "expected Ssrf wrapping invalid configuration, got {ip_err:?}"
+        );
+
+        let single_label_err = validate_webhook_url("https://intranet/hook").unwrap_err();
+        assert!(
+            matches!(single_label_err, TargetValidationError::Config(ref s) if s.starts_with("invalid configuration: wake target URL")),
+            "expected Config wrapping invalid configuration, got {single_label_err:?}"
+        );
     }
 
     #[test]

@@ -155,6 +155,11 @@ pub(crate) fn probe_standalone_hostd_live(pid_path: &Path) -> anyhow::Result<Sta
     }
 }
 
+/// Truthful reload note emitted when standalone `hostd.pid` is absent while `hogman daemon`
+/// is actively running and watching `shares.json` for changes (`FRIC-034`).
+pub const DAEMON_AUTO_RELOAD_NOTE: &str =
+    "hogman daemon is running; share changes reload automatically";
+
 /// Outcome of attempting to send `SIGHUP` to a local same-UID `hogman hostd` via `hostd.pid`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostdSignalOutcome {
@@ -169,7 +174,27 @@ pub struct HostdSignalOutcome {
 /// recycled-PID `SIGHUP`), verifies the target process belongs to the current effective UID,
 /// and invokes `/bin/kill -HUP <pid>` (zero `unsafe`).
 pub fn signal_hostd_sighup(pid_path: &Path) -> anyhow::Result<HostdSignalOutcome> {
+    signal_hostd_sighup_with_state_dir(pid_path, None)
+}
+
+/// Same as [`signal_hostd_sighup`], except that when `hostd.pid` is absent and `state_dir` has
+/// a live `hogman daemon` lock (holder `Daemon`, not standalone `game connect` / `stream`),
+/// keeps `signaled: false` truthful while emitting [`DAEMON_AUTO_RELOAD_NOTE`] instead of
+/// telling the user to start `hogman daemon` (`FRIC-034`).
+pub fn signal_hostd_sighup_with_state_dir(
+    pid_path: &Path,
+    state_dir: Option<&Path>,
+) -> anyhow::Result<HostdSignalOutcome> {
     let Some(raw) = read_strict_owner_file_optional(pid_path, MAX_HOSTD_PID_FILE_BYTES)? else {
+        if let Some(dir) = state_dir
+            && crate::daemon::is_daemon_running(dir)
+        {
+            return Ok(HostdSignalOutcome {
+                signaled: false,
+                pid: None,
+                note: Some(DAEMON_AUTO_RELOAD_NOTE.to_owned()),
+            });
+        }
         return Ok(HostdSignalOutcome {
             signaled: false,
             pid: None,

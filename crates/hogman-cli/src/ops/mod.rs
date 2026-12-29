@@ -87,8 +87,9 @@ pub use hogman_hostd::config::{
 #[cfg(unix)]
 pub(crate) use local_shares_io::{StandaloneHostdStatus, probe_standalone_hostd_live};
 pub use local_shares_io::{
-    HostdRuntimeModeFile, HostdSignalOutcome, load_local_shares_file_optional, pid_lock_path,
-    pid_mode_path, save_local_shares_file, signal_hostd_sighup,
+    DAEMON_AUTO_RELOAD_NOTE, HostdRuntimeModeFile, HostdSignalOutcome,
+    load_local_shares_file_optional, pid_lock_path, pid_mode_path, save_local_shares_file,
+    signal_hostd_sighup, signal_hostd_sighup_with_state_dir,
 };
 pub use membership::{
     KickDeviceOutcome, format_device_fingerprint, kick_device, kick_devices,

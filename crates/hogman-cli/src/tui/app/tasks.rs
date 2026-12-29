@@ -2,11 +2,23 @@
 //! event drainers for `hogman vt100`.
 
 use std::collections::HashSet;
+#[cfg(unix)]
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+#[cfg(unix)]
+use std::time::Duration;
 use std::time::Instant;
 
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio::task::JoinHandle;
+
+#[cfg(unix)]
+use crate::daemon::{
+    DaemonEvent, EventsConsumer, default_ipc_socket_path, receive_accept_via_daemon_ipc,
+    receive_decline_via_daemon_ipc, receive_list_via_daemon_ipc, subscribe_events_via_daemon_ipc,
+};
+#[cfg(unix)]
+use crate::send::{PendingOfferSummary, TransferIpcStreamEvent};
 
 use super::super::commands::{
     ActionReport, CommandContext, execute_commit_add_own_forward, execute_commit_join_approval,
@@ -116,7 +128,10 @@ pub(super) fn spawn_foreground_action(
         | KeyAction::LockOwnerVaults
         | KeyAction::CopyToClipboard { .. }
         | KeyAction::OpenShareInBrowser { .. }
-        | KeyAction::RefreshApprovals { .. } => None,
+        | KeyAction::RefreshApprovals { .. }
+        | KeyAction::AcceptIncomingSend { .. }
+        | KeyAction::DeclineIncomingSend { .. }
+        | KeyAction::CancelActiveTransfer { .. } => None,
         foreground => Some(tokio::spawn(async move {
             match foreground {
                 KeyAction::OpenDoor {
@@ -306,7 +321,10 @@ pub(super) fn spawn_foreground_action(
                 | KeyAction::LockOwnerVaults
                 | KeyAction::CopyToClipboard { .. }
                 | KeyAction::OpenShareInBrowser { .. }
-                | KeyAction::RefreshApprovals { .. } => unreachable!(),
+                | KeyAction::RefreshApprovals { .. }
+                | KeyAction::AcceptIncomingSend { .. }
+                | KeyAction::DeclineIncomingSend { .. }
+                | KeyAction::CancelActiveTransfer { .. } => unreachable!(),
             }
         })),
     }
@@ -882,6 +900,294 @@ pub(crate) fn drain_door_events_at(
         }
     }
     door_lifecycle_changed
+}
+
+/// Asynchronous live P2P transfer update delivered from Unix `ipc.sock` tasks into the
+/// `hogman vt100` event loop (`EventsConsumer::Tui`, `ReceiveList`, `ReceiveAccept`, `ReceiveDecline`).
+#[cfg(unix)]
+#[derive(Debug, Clone)]
+pub(crate) enum TuiTransferUpdate {
+    SyncedOffers {
+        offers: Vec<PendingOfferSummary>,
+        ring_on_new: bool,
+    },
+    DaemonEvent(DaemonEvent),
+    AcceptStreamEvent {
+        pen_slug: String,
+        group_id_hex: String,
+        transfer_id_hex: String,
+        event: TransferIpcStreamEvent,
+    },
+    AcceptStreamError {
+        transfer_id_hex: String,
+        message: String,
+    },
+    DeclineResult {
+        transfer_id_hex: String,
+        root_name: String,
+        result: Result<String, String>,
+    },
+}
+
+/// Applies one [`TuiTransferUpdate`] into [`TuiState`], returning `Some(transfer_id_hex)` when
+/// an operator-accepted inbound receive task reached a terminal state and can be removed from
+/// `active_receive_tasks`.
+#[cfg(unix)]
+pub(crate) fn apply_tui_transfer_update(
+    state: &mut TuiState,
+    update: TuiTransferUpdate,
+    state_dir: &Path,
+    now: Instant,
+) -> Option<String> {
+    match update {
+        TuiTransferUpdate::SyncedOffers {
+            offers,
+            ring_on_new,
+        } => {
+            state.sync_incoming_send_offers_with(
+                offers,
+                ring_on_new,
+                |root_name, kind| {
+                    super::super::state::resolve_send_dest_preview(state_dir, root_name, kind)
+                },
+                now,
+            );
+            None
+        }
+        TuiTransferUpdate::DaemonEvent(ev) => {
+            let terminal_id = match &ev {
+                DaemonEvent::TransferCompleted { transfer_id, .. }
+                | DaemonEvent::TransferFailed { transfer_id, .. }
+                | DaemonEvent::TransferDeclined { transfer_id, .. } => Some(transfer_id.clone()),
+                _ => None,
+            };
+            state.apply_daemon_transfer_event(ev, state_dir, now);
+            terminal_id
+        }
+        TuiTransferUpdate::AcceptStreamEvent {
+            pen_slug,
+            group_id_hex,
+            transfer_id_hex,
+            event,
+        } => {
+            let terminal_id = match &event {
+                TransferIpcStreamEvent::Completed { transfer_id, .. }
+                | TransferIpcStreamEvent::Failed { transfer_id, .. }
+                | TransferIpcStreamEvent::Declined { transfer_id, .. } => Some(transfer_id.clone()),
+                _ => None,
+            };
+            state.apply_transfer_ipc_stream_event(
+                &pen_slug,
+                &group_id_hex,
+                &transfer_id_hex,
+                event,
+                now,
+            );
+            terminal_id
+        }
+        TuiTransferUpdate::AcceptStreamError {
+            transfer_id_hex,
+            message,
+        } => {
+            state.apply_transfer_local_error(&transfer_id_hex, &message, now);
+            Some(transfer_id_hex)
+        }
+        TuiTransferUpdate::DeclineResult {
+            transfer_id_hex,
+            root_name,
+            result,
+        } => {
+            state.apply_transfer_decline_result(&transfer_id_hex, &root_name, result, now);
+            None
+        }
+    }
+}
+
+/// Spawns a lightweight background subscriber on `<state_dir>/ipc.sock` using the dedicated
+/// `events_tui` (`EventsConsumer::Tui`) pool with exponential reconnect backoff and immediate
+/// `ReceiveList` hydration on startup, reconnect, and manual refresh notifications.
+#[cfg(unix)]
+pub(super) fn spawn_daemon_transfer_watcher(
+    state_dir: PathBuf,
+    tx: mpsc::Sender<TuiTransferUpdate>,
+    refresh_notify: Arc<tokio::sync::Notify>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let ipc_sock = default_ipc_socket_path(&state_dir);
+        let mut backoff = Duration::from_millis(500);
+        let max_backoff = Duration::from_secs(10);
+        let mut has_synced_once = false;
+
+        loop {
+            if tx.is_closed() {
+                break;
+            }
+            match subscribe_events_via_daemon_ipc(&ipc_sock, None, EventsConsumer::Tui).await {
+                Ok(mut stream) => {
+                    backoff = Duration::from_millis(500);
+                    if let Ok((offers, _partials)) =
+                        receive_list_via_daemon_ipc(&ipc_sock, None, None).await
+                    {
+                        let ring_on_new = has_synced_once;
+                        has_synced_once = true;
+                        if tx
+                            .send(TuiTransferUpdate::SyncedOffers {
+                                offers,
+                                ring_on_new,
+                            })
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+
+                    loop {
+                        tokio::select! {
+                            _ = refresh_notify.notified() => {
+                                if let Ok((offers, _partials)) =
+                                    receive_list_via_daemon_ipc(&ipc_sock, None, None).await
+                                    && tx
+                                        .send(TuiTransferUpdate::SyncedOffers {
+                                            offers,
+                                            ring_on_new: has_synced_once,
+                                        })
+                                        .await
+                                        .is_err()
+                                {
+                                    return;
+                                }
+                                has_synced_once = true;
+                            }
+                            ev_res = stream.next_event() => {
+                                match ev_res {
+                                    Ok(Some(ev)) => {
+                                        if matches!(
+                                            ev,
+                                            DaemonEvent::TransferOfferReceived { .. }
+                                                | DaemonEvent::TransferProgress { .. }
+                                                | DaemonEvent::TransferCompleted { .. }
+                                                | DaemonEvent::TransferFailed { .. }
+                                                | DaemonEvent::TransferDeclined { .. }
+                                        ) && tx.send(TuiTransferUpdate::DaemonEvent(ev)).await.is_err()
+                                        {
+                                            return;
+                                        }
+                                    }
+                                    Ok(None) | Err(_) => {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Err(_) => {
+                    // Daemon offline or restarting: sleep with bounded backoff (waking early if
+                    // operator triggers manual refresh).
+                    tokio::select! {
+                        _ = tokio::time::sleep(backoff) => {}
+                        _ = refresh_notify.notified() => {}
+                    }
+                    backoff = (backoff.saturating_mul(2)).min(max_backoff);
+                }
+            }
+        }
+    })
+}
+
+/// Spawns an independent background task accepting an incoming P2P transfer over `ipc.sock` and
+/// streaming progress + final saved path back to the `vt100` event loop without blocking the UI.
+#[cfg(unix)]
+pub(super) fn spawn_receive_accept_task(
+    state_dir: PathBuf,
+    pen_slug: String,
+    group_id_hex: String,
+    transfer_id_hex: String,
+    dest_dir: PathBuf,
+    tx: mpsc::Sender<TuiTransferUpdate>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let ipc_sock = default_ipc_socket_path(&state_dir);
+        match receive_accept_via_daemon_ipc(
+            &ipc_sock,
+            group_id_hex.clone(),
+            transfer_id_hex.clone(),
+            dest_dir,
+        )
+        .await
+        {
+            Ok(mut stream) => {
+                let mut saw_terminal = false;
+                while let Ok(Some(event)) = stream.next_event().await {
+                    if matches!(
+                        event,
+                        TransferIpcStreamEvent::Completed { .. }
+                            | TransferIpcStreamEvent::Failed { .. }
+                            | TransferIpcStreamEvent::Declined { .. }
+                    ) {
+                        saw_terminal = true;
+                    }
+                    if tx
+                        .send(TuiTransferUpdate::AcceptStreamEvent {
+                            pen_slug: pen_slug.clone(),
+                            group_id_hex: group_id_hex.clone(),
+                            transfer_id_hex: transfer_id_hex.clone(),
+                            event,
+                        })
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                if !saw_terminal {
+                    let _ = tx
+                        .send(TuiTransferUpdate::AcceptStreamError {
+                            transfer_id_hex,
+                            message: "daemon transfer stream closed before completion".to_owned(),
+                        })
+                        .await;
+                }
+            }
+            Err(err) => {
+                let _ = tx
+                    .send(TuiTransferUpdate::AcceptStreamError {
+                        transfer_id_hex,
+                        message: err.to_string(),
+                    })
+                    .await;
+            }
+        }
+    })
+}
+
+/// Spawns an asynchronous `ReceiveDecline` RPC over `ipc.sock` reporting completion back to `vt100`.
+#[cfg(unix)]
+pub(super) fn spawn_receive_decline_task(
+    state_dir: PathBuf,
+    group_id_hex: String,
+    transfer_id_hex: String,
+    root_name: String,
+    tx: mpsc::Sender<TuiTransferUpdate>,
+) {
+    tokio::spawn(async move {
+        let ipc_sock = default_ipc_socket_path(&state_dir);
+        let result = receive_decline_via_daemon_ipc(
+            &ipc_sock,
+            group_id_hex,
+            transfer_id_hex.clone(),
+        )
+        .await
+        .map_err(|err| err.to_string());
+        let _ = tx
+            .send(TuiTransferUpdate::DeclineResult {
+                transfer_id_hex,
+                root_name,
+                result,
+            })
+            .await;
+    });
 }
 
 #[cfg(test)]

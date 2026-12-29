@@ -4,8 +4,8 @@
 //! Security boundary (`#5608`):
 //! - `#![forbid(unsafe_code)]`
 //! - Zero owner key custody: NEVER accesses owner vaults or owner signing keys (uses only
-//!   metadata-only `pen_has_local_owner_custody_files` to trigger the `@swinherd` `#6272`
-//!   Must-Fix #1 warning/confirmation gate on `hogman receive enable`).
+//!   non-decrypting `pen_has_local_owner_custody` to trigger the `@swinherd` `#6272`
+//!   Must-Fix #1 / `#6294` Nit 2 warning/confirmation gate on `hogman receive enable`).
 //! - Phase 1 `hogman receive` is strictly interactive TTY (ZERO `--yes` auto-accept flag).
 
 #![forbid(unsafe_code)]
@@ -31,7 +31,7 @@ use crate::send::{
     DEFAULT_OFFER_TIMEOUT_SECS, SEND_DIRECT_IP_PRIVACY_NOTE, WINDOWS_UNSUPPORTED_SEND_MSG,
     peer_short_fingerprint,
 };
-use crate::state::pen_has_local_owner_custody_files;
+use crate::state::pen_has_local_owner_custody;
 
 use super::args::{ReceiveArgs, SendArgs};
 #[cfg(unix)]
@@ -296,7 +296,7 @@ pub fn confirm_owner_vault_receive_enable_with_io(
     prompt_io: &mut dyn SendPromptIo,
 ) -> anyhow::Result<bool> {
     let has_owner_custody =
-        owner_vault_sealed || pen_has_local_owner_custody_files(state_dir, group_id);
+        owner_vault_sealed || pen_has_local_owner_custody(state_dir, group_id);
     if !has_owner_custody {
         return Ok(true);
     }

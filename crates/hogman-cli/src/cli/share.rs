@@ -288,6 +288,38 @@ pub(super) fn validate_cli_share_name(name: &str) -> anyhow::Result<()> {
     );
 }
 
+/// Returns clear 1-line stderr warnings when an imperative `hogman share` command replaces an
+/// existing local share in `shares.json` and loosens its host-local `hogman.toml` settings
+/// (`direct_only: true -> false` or web `forwarded_headers: Some(false) -> default true`, `#6289`).
+pub(crate) fn collect_share_overwrite_loosening_warnings(
+    existing: Option<&hogman_hostd::config::LocalShareSpec>,
+    slug: &str,
+    new_target: &PublishShareTarget,
+    new_direct_only: bool,
+) -> Vec<String> {
+    let Some(existing) = existing else {
+        return Vec::new();
+    };
+    let safe_slug = sanitize_cli_display(slug);
+    let mut warnings = Vec::new();
+    if existing.direct_only
+        && !new_direct_only
+        && !matches!(new_target, PublishShareTarget::Game { .. })
+    {
+        warnings.push(format!(
+            "Warning: replacing share '{safe_slug}' clears its existing direct_only = true setting (pass --direct-only or use 'hogman apply' to preserve hogman.toml settings)."
+        ));
+    }
+    if existing.forwarded_headers == Some(false)
+        && matches!(new_target, PublishShareTarget::Web { .. })
+    {
+        warnings.push(format!(
+            "Warning: replacing share '{safe_slug}' resets forwarded_headers to default true (use 'hogman apply' to preserve hogman.toml settings)."
+        ));
+    }
+    warnings
+}
+
 pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Result<()> {
     if let Some(action) = args.action {
         return run_share_subcommand(ctx, action).await;
@@ -325,6 +357,29 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
     let keychain = open_hot_keychain(&ctx.state_dir)?;
     let pen_target = resolve_host_pen_target(ctx, &store, args.pen.as_deref())?;
 
+    // Inspect any existing local share spec BEFORE overwriting `shares.json` so imperative
+    // `hogman share` warns if it loosens `direct_only = true` or `forwarded_headers = false`
+    // (`@swinherd` `#6289` nit).
+    let existing_share_spec = resolve_pen(&store, &pen_target.pen_slug)
+        .ok()
+        .and_then(|pen| {
+            let shares_path = default_shares_file_path(&ctx.state_dir, &pen.group_id);
+            crate::ops::load_local_shares_file_optional(&shares_path)
+                .ok()
+                .flatten()
+        })
+        .and_then(|file| {
+            file.shares
+                .into_iter()
+                .find(|s| s.slug.eq_ignore_ascii_case(&name))
+        });
+    let loosening_warnings = collect_share_overwrite_loosening_warnings(
+        existing_share_spec.as_ref(),
+        &name,
+        &target,
+        args.direct_only,
+    );
+
     let mut out = publish_host_share(
         &mut store,
         &keychain,
@@ -342,6 +397,10 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
         },
     )
     .await?;
+
+    for warning in &loosening_warnings {
+        eprintln!("{warning}");
+    }
 
     // Unified single-daemon hosting (`G2`, `G8`, `#4665` §3): never write plaintext workstation
     // `hostd.json` / `hostd.key` or install `ServiceKind::Hostd`. Ensure `hogman-daemon` is
@@ -1381,5 +1440,138 @@ pub(super) async fn run_hostd(ctx: &CliContext, action: HostdCommand) -> anyhow:
             println!("{rendered}");
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hogman_hostd::config::LocalShareSpec;
+
+    fn sample_web_target() -> PublishShareTarget {
+        PublishShareTarget::Web {
+            url: "http://127.0.0.1:8080".to_owned(),
+            upstream_host: None,
+            upstream_ca_pem: None,
+            upstream_cert_sha256: None,
+            upstream_server_name: None,
+            identity_headers: false,
+            allow_lan_identity_headers: false,
+        }
+    }
+
+    fn sample_folder_target() -> PublishShareTarget {
+        PublishShareTarget::Folder {
+            root_dir: PathBuf::from("/tmp/example"),
+            allow_directory_listing: true,
+            download_only: false,
+            trusted_site: false,
+        }
+    }
+
+    fn sample_game_target() -> PublishShareTarget {
+        PublishShareTarget::Game {
+            proto: hogman_dag::GameProtocol::Udp,
+            backend_addr: "127.0.0.1:2456".to_owned(),
+            default_port: None,
+        }
+    }
+
+    #[test]
+    fn share_overwrite_loosening_warnings_detect_direct_only_and_forwarded_headers_only_when_loosened()
+    {
+        // 1. Fresh share (no existing spec) -> silent.
+        assert!(
+            collect_share_overwrite_loosening_warnings(None, "app", &sample_web_target(), false)
+                .is_empty()
+        );
+
+        // 2. Existing `direct_only: true` replaced with `direct_only: false` -> warns.
+        let existing_direct =
+            LocalShareSpec::web("app", "http://127.0.0.1:8080").with_direct_only(true);
+        let warns = collect_share_overwrite_loosening_warnings(
+            Some(&existing_direct),
+            "app",
+            &sample_web_target(),
+            false,
+        );
+        assert_eq!(warns.len(), 1);
+        assert!(warns[0].contains("direct_only = true"));
+        assert!(warns[0].contains("--direct-only"));
+        assert!(warns[0].contains("hogman apply"));
+
+        // 3. Existing `direct_only: true` preserved with `--direct-only` -> silent.
+        assert!(
+            collect_share_overwrite_loosening_warnings(
+                Some(&existing_direct),
+                "app",
+                &sample_web_target(),
+                true
+            )
+            .is_empty()
+        );
+
+        // 4. Existing `direct_only: true` replaced with `--game` (always direct-only) -> silent.
+        assert!(
+            collect_share_overwrite_loosening_warnings(
+                Some(&existing_direct),
+                "app",
+                &sample_game_target(),
+                false
+            )
+            .is_empty()
+        );
+
+        // 5. Existing folder `direct_only: true` replaced with folder `direct_only: false` -> warns.
+        let existing_folder_direct =
+            LocalShareSpec::folder("docs", Path::new("/tmp/example"), true).with_direct_only(true);
+        let folder_warns = collect_share_overwrite_loosening_warnings(
+            Some(&existing_folder_direct),
+            "docs",
+            &sample_folder_target(),
+            false,
+        );
+        assert_eq!(folder_warns.len(), 1);
+        assert!(folder_warns[0].contains("direct_only = true"));
+
+        // 6. Existing web share with `forwarded_headers: Some(false)` replaced -> warns.
+        let existing_no_fwd =
+            LocalShareSpec::web("app", "http://127.0.0.1:8080").with_forwarded_headers(false);
+        let fwd_warns = collect_share_overwrite_loosening_warnings(
+            Some(&existing_no_fwd),
+            "app",
+            &sample_web_target(),
+            false,
+        );
+        assert_eq!(fwd_warns.len(), 1);
+        assert!(fwd_warns[0].contains("forwarded_headers"));
+        assert!(fwd_warns[0].contains("hogman apply"));
+
+        // 7. Existing web share with BOTH `direct_only: true` and `forwarded_headers: Some(false)`
+        //    replaced with default imperative web share -> emits both warnings.
+        let existing_both = LocalShareSpec::web("app", "http://127.0.0.1:8080")
+            .with_direct_only(true)
+            .with_forwarded_headers(false);
+        let both_warns = collect_share_overwrite_loosening_warnings(
+            Some(&existing_both),
+            "app",
+            &sample_web_target(),
+            false,
+        );
+        assert_eq!(both_warns.len(), 2);
+        assert!(both_warns.iter().any(|w| w.contains("direct_only = true")));
+        assert!(both_warns.iter().any(|w| w.contains("forwarded_headers")));
+
+        // 8. Existing web share with default `forwarded_headers: None` -> silent.
+        let existing_default = LocalShareSpec::web("app", "http://127.0.0.1:8080");
+        assert!(
+            collect_share_overwrite_loosening_warnings(
+                Some(&existing_default),
+                "app",
+                &sample_web_target(),
+                false
+            )
+            .is_empty()
+        );
     }
 }

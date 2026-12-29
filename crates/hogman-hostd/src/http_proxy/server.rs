@@ -138,6 +138,7 @@ pub(super) struct ShareRoute {
     pub(super) identity_headers: IdentityHeaderConfig,
     pub(super) set_cookie_guard: SetCookieGuardMode,
     pub(super) direct_only: bool,
+    pub(super) forwarded_headers: bool,
     pub(crate) route_cancel: CancellationToken,
     pub(super) concurrency: Arc<Semaphore>,
 }
@@ -444,6 +445,7 @@ impl HttpProxyServer {
             identity_headers: share.identity_headers,
             set_cookie_guard: share.set_cookie_guard,
             direct_only: share.direct_only,
+            forwarded_headers: share.forwarded_headers,
             route_cancel: CancellationToken::new(),
             concurrency: Arc::new(Semaphore::new(self.config.max_requests_per_share)),
         });

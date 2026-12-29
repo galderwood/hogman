@@ -2388,6 +2388,7 @@ mod nit2_tests {
                 identity_headers: crate::ssrf::IdentityHeaderConfig::default(),
                 set_cookie_guard: crate::config::SetCookieGuardMode::Strip,
                 direct_only: false,
+                forwarded_headers: true,
             }],
             config_path: None,
             shares_file: None,
@@ -2590,6 +2591,7 @@ mod nit2_tests {
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
+            forwarded_headers: true,
         };
 
         let cfg = HostdConfig {

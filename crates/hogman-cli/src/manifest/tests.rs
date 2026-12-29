@@ -1710,6 +1710,7 @@ async fn export_d56_rejects_inline_unix_socket_hostd_json_and_handles_ambiguous_
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
+            forwarded_headers: true,
         }],
         config_path: None,
         shares_file: None,
@@ -2025,6 +2026,244 @@ fn manifest_apply_and_export_source_audit_zero_owner_key_vault_or_sk_owner_acces
                     raw_line.trim()
                 );
             }
+        }
+    }
+}
+
+#[tokio::test]
+async fn manifest_forwarded_headers_opt_out_round_trip_host_local_toggle_and_kind_guards() {
+    let mut fx = ManifestFixture::start().await;
+    let pen = fx.add_pen("homelab", true).await;
+    let gid = pen.group_id;
+    let keychain = open_hot_keychain(&fx.state_dir).unwrap();
+    let mut io = MockPromptIo::non_tty();
+
+    // 1. Web share with `forwarded_headers = false` + default web share omitting it:
+    //    applies cleanly, persists `Some(false)` / `None` in shares.json, and round-trips via export!
+    let initial_path = fx.write_manifest(
+        "fwd_v1.toml",
+        r#"version = 1
+
+[pens.homelab.shares.rails]
+kind = "web"
+target = "http://127.0.0.1:3000"
+forwarded_headers = false
+
+[pens.homelab.shares.nextcloud]
+kind = "web"
+target = "http://127.0.0.1:8080"
+"#,
+    );
+
+    let rep1 = apply_manifest_with_io(
+        &fx.state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(initial_path),
+            yes: true,
+            allow_insecure_http: true,
+            ..Default::default()
+        },
+        &mut io,
+    )
+    .await
+    .expect("apply with forwarded_headers = false must succeed");
+    assert!(!rep1.has_failure());
+    assert_eq!(rep1.outcomes[0].status, ApplyPenStatus::Applied);
+    assert_eq!(rep1.outcomes[0].published_seq, Some(1));
+    #[cfg(unix)]
+    assert_eq!(
+        rep1.outcomes[0].message,
+        "saved; no running hogman daemon or discoverable hogman-hostd found — nothing has reloaded these changes yet"
+    );
+
+    let shares_disk =
+        load_local_shares_file_optional(&default_shares_file_path(&fx.state_dir, &gid))
+            .unwrap()
+            .unwrap();
+    let rails = shares_disk.shares.iter().find(|s| s.slug == "rails").unwrap();
+    let nextcloud = shares_disk
+        .shares
+        .iter()
+        .find(|s| s.slug == "nextcloud")
+        .unwrap();
+    assert_eq!(rails.forwarded_headers, Some(false));
+    assert_eq!(nextcloud.forwarded_headers, None);
+
+    // Export preserves `forwarded_headers = false` on `rails` and omits it on `nextcloud`!
+    let exported = export_manifest(&fx.state_dir, &ExportOptions::default()).unwrap();
+    assert_eq!(
+        exported.manifest.pens["homelab"].shares["rails"].forwarded_headers,
+        Some(false)
+    );
+    assert_eq!(
+        exported.manifest.pens["homelab"].shares["nextcloud"].forwarded_headers,
+        None
+    );
+    assert!(exported.toml.contains("forwarded_headers = false"));
+    assert_eq!(
+        exported.toml.matches("forwarded_headers").count(),
+        1,
+        "default web share must omit forwarded_headers in exported TOML:\n{}",
+        exported.toml
+    );
+
+    let exported_file = fx.write_manifest("exported_fwd.toml", &exported.toml);
+    let rt_dry = apply_manifest_with_io(
+        &fx.state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(exported_file),
+            dry_run: true,
+            allow_insecure_http: true,
+            ..Default::default()
+        },
+        &mut io,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !rt_dry.plan.has_any_change(),
+        "export -> apply --dry-run must be zero-diff:\n{}",
+        rt_dry.plan_text
+    );
+
+    // 2. Toggling `forwarded_headers` (`false` -> `true`) is strictly host-local:
+    //    updates shares.json to `None` and skips SignedHostShares registry PUT (`seq` stays 1)!
+    let toggled_path = fx.write_manifest(
+        "fwd_v2.toml",
+        r#"version = 1
+
+[pens.homelab.shares.rails]
+kind = "web"
+target = "http://127.0.0.1:3000"
+forwarded_headers = true
+
+[pens.homelab.shares.nextcloud]
+kind = "web"
+target = "http://127.0.0.1:8080"
+"#,
+    );
+    let rep_toggle = apply_manifest_with_io(
+        &fx.state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(toggled_path),
+            yes: true,
+            allow_insecure_http: true,
+            ..Default::default()
+        },
+        &mut io,
+    )
+    .await
+    .unwrap();
+    assert_eq!(rep_toggle.outcomes[0].status, ApplyPenStatus::Applied);
+    assert_eq!(
+        rep_toggle.outcomes[0].published_seq, None,
+        "host-local forwarded_headers toggle MUST skip SignedHostShares PUT"
+    );
+    let shares_after_toggle =
+        load_local_shares_file_optional(&default_shares_file_path(&fx.state_dir, &gid))
+            .unwrap()
+            .unwrap();
+    assert_eq!(
+        shares_after_toggle
+            .shares
+            .iter()
+            .find(|s| s.slug == "rails")
+            .unwrap()
+            .forwarded_headers,
+        None
+    );
+
+    // 3. Newly added LAN http:// web share plan mentions plaintext X-Forwarded-Host transparency note.
+    let lan_http_path = fx.write_manifest(
+        "lan_http.toml",
+        r#"version = 1
+
+[pens.homelab.shares.lanapp]
+kind = "web"
+target = "http://192.168.1.40:8080"
+"#,
+    );
+    let lan_dry = apply_manifest_with_io(
+        &fx.state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(lan_http_path),
+            dry_run: true,
+            allow_insecure_http: true,
+            ..Default::default()
+        },
+        &mut io,
+    )
+    .await
+    .unwrap();
+    assert!(
+        lan_dry.plan_text.contains("X-Forwarded-Host")
+            && lan_dry.plan_text.contains("forwarded_headers = false"),
+        "newly added LAN http:// web share plan should note X-Forwarded-Host plaintext behavior:\n{}",
+        lan_dry.plan_text
+    );
+
+    // 4. Folder and Game shares reject `forwarded_headers` fail-closed (both true and false)!
+    for val in [false, true] {
+        let bad_game = fx.write_manifest(
+            &format!("bad_game_fwd_{val}.toml"),
+            &format!(
+                "version = 1\n[pens.homelab.shares.mcsrv]\nkind = \"game\"\nproto = \"tcp\"\ntarget = \"127.0.0.1:25565\"\nforwarded_headers = {val}\n"
+            ),
+        );
+        let err = apply_manifest_with_io(
+            &fx.state_dir,
+            &keychain,
+            &ApplyOptions {
+                file: Some(bad_game),
+                yes: true,
+                allow_insecure_http: true,
+                ..Default::default()
+            },
+            &mut io,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("forwarded_headers is only valid on web shares"),
+            "game forwarded_headers={val} error: {err}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let folder_dir = fx.root.join("drops-fwd");
+        std::fs::create_dir_all(&folder_dir).unwrap();
+        for val in [false, true] {
+            let bad_folder = fx.write_manifest(
+                &format!("bad_folder_fwd_{val}.toml"),
+                &format!(
+                    "version = 1\n[pens.homelab.shares.drops]\nkind = \"folder\"\npath = {:?}\nforwarded_headers = {val}\n",
+                    folder_dir.display().to_string()
+                ),
+            );
+            let err = apply_manifest_with_io(
+                &fx.state_dir,
+                &keychain,
+                &ApplyOptions {
+                    file: Some(bad_folder),
+                    yes: true,
+                    allow_insecure_http: true,
+                    ..Default::default()
+                },
+                &mut io,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("forwarded_headers is only valid on web shares"),
+                "folder forwarded_headers={val} error: {err}"
+            );
         }
     }
 }

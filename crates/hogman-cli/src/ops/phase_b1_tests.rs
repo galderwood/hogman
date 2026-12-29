@@ -672,6 +672,7 @@ fn local_shares_file_json_parity_with_hostd_and_target_validation_ssrf_d92_symli
                 identity_headers: LocalIdentityHeaderConfig::default(),
                 set_cookie_guard: LocalSetCookieGuardMode::Strip,
                 direct_only: false,
+                forwarded_headers: None,
             },
             LocalShareSpec {
                 slug: "files".to_owned(),
@@ -691,6 +692,7 @@ fn local_shares_file_json_parity_with_hostd_and_target_validation_ssrf_d92_symli
                 identity_headers: LocalIdentityHeaderConfig::default(),
                 set_cookie_guard: LocalSetCookieGuardMode::Strip,
                 direct_only: false,
+                forwarded_headers: None,
             },
             LocalShareSpec {
                 slug: "mc".to_owned(),
@@ -710,6 +712,7 @@ fn local_shares_file_json_parity_with_hostd_and_target_validation_ssrf_d92_symli
                 identity_headers: LocalIdentityHeaderConfig::default(),
                 set_cookie_guard: LocalSetCookieGuardMode::Strip,
                 direct_only: false,
+                forwarded_headers: None,
             },
         ],
     };
@@ -5389,6 +5392,7 @@ fn make_unix_socket_share(fqdn: &str, sock_path: &str, gid: u32) -> hogman_hostd
         identity_headers: Default::default(),
         set_cookie_guard: Default::default(),
         direct_only: false,
+        forwarded_headers: true,
     }
 }
 
@@ -5725,6 +5729,7 @@ async fn i160_publish_hostd_shares_merges_inline_and_shares_file_and_rejects_dup
         identity_headers: Default::default(),
         set_cookie_guard: Default::default(),
         direct_only: false,
+        forwarded_headers: true,
     });
     write_private_0600_bytes(&cfg_path, &serde_json::to_vec_pretty(&hostd_cfg).unwrap());
 
@@ -5749,6 +5754,7 @@ async fn i160_publish_hostd_shares_merges_inline_and_shares_file_and_rejects_dup
         identity_headers: LocalIdentityHeaderConfig::default(),
         set_cookie_guard: LocalSetCookieGuardMode::Strip,
         direct_only: false,
+        forwarded_headers: None,
     });
     local_shares.upsert_share(LocalShareSpec {
         slug: "arena".to_owned(),
@@ -5768,6 +5774,7 @@ async fn i160_publish_hostd_shares_merges_inline_and_shares_file_and_rejects_dup
         identity_headers: LocalIdentityHeaderConfig::default(),
         set_cookie_guard: LocalSetCookieGuardMode::Strip,
         direct_only: false,
+        forwarded_headers: None,
     });
     let shares_before = serde_json::to_vec_pretty(&local_shares).unwrap();
     write_private_0600_bytes(&custom_shares_path, &shares_before);
@@ -5838,6 +5845,7 @@ async fn i160_publish_hostd_shares_merges_inline_and_shares_file_and_rejects_dup
         identity_headers: LocalIdentityHeaderConfig::default(),
         set_cookie_guard: LocalSetCookieGuardMode::Strip,
         direct_only: false,
+        forwarded_headers: None,
     });
     write_private_0600_bytes(
         &custom_shares_path,
@@ -5880,6 +5888,7 @@ async fn i160_publish_hostd_shares_merges_inline_and_shares_file_and_rejects_dup
             identity_headers: Default::default(),
             set_cookie_guard: Default::default(),
             direct_only: false,
+            forwarded_headers: true,
         }];
         let bad_folder_cfg_path = host_dir.join("bad-folder-hostd.json");
         write_private_0600_bytes(

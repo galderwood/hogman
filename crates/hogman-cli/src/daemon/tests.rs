@@ -3002,6 +3002,7 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
                 identity_headers: LocalIdentityHeaderConfig::default(),
                 set_cookie_guard: LocalSetCookieGuardMode::Strip,
                 direct_only: false,
+                forwarded_headers: None,
             },
             LocalShareSpec {
                 slug: "docs".to_owned(),
@@ -3021,6 +3022,7 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
                 identity_headers: LocalIdentityHeaderConfig::default(),
                 set_cookie_guard: LocalSetCookieGuardMode::Strip,
                 direct_only: false,
+                forwarded_headers: None,
             },
             LocalShareSpec {
                 slug: "minecraft".to_owned(),
@@ -3040,6 +3042,7 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
                 identity_headers: LocalIdentityHeaderConfig::default(),
                 set_cookie_guard: LocalSetCookieGuardMode::Strip,
                 direct_only: false,
+                forwarded_headers: None,
             },
             LocalShareSpec {
                 slug: "remote-app".to_owned(),
@@ -3059,6 +3062,7 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
                 identity_headers: LocalIdentityHeaderConfig::default(),
                 set_cookie_guard: LocalSetCookieGuardMode::Strip,
                 direct_only: false,
+                forwarded_headers: None,
             },
         ],
     };

@@ -21,8 +21,8 @@ use super::websocket::{
 use crate::acl::SessionCancellationGuard;
 use crate::folder::{HostdBody, empty_body};
 use crate::ssrf::{
-    IdentityScope, UpstreamPolicy, resolve_and_dial_tcp_with_guard,
-    sanitize_and_inject_identity_headers,
+    IdentityScope, UpstreamPolicy, inject_trusted_forwarded_headers,
+    resolve_and_dial_tcp_with_guard, sanitize_and_inject_identity_headers,
 };
 use crate::{HostdError, Result};
 
@@ -64,8 +64,9 @@ impl HttpProxyServer {
         };
 
         // Prepare sanitized upstream headers:
-        // - Unconditionally strip X-Hogman-* and X_Hogman_* first!
+        // - Unconditionally strip X-Hogman-*, X_Hogman_*, and untrusted proxy/auth headers first!
         // - Inject verified identity headers only if enabled for this share.
+        // - Inject trusted X-Forwarded-Proto: https + X-Forwarded-Host: <route.fqdn> when enabled.
         let mut upstream_headers = client_req.headers().clone();
         strip_hop_by_hop_headers(&mut upstream_headers, is_ws_upgrade);
         sanitize_and_inject_identity_headers(
@@ -75,6 +76,9 @@ impl HttpProxyServer {
             &route.fqdn,
             &route.identity_headers,
         );
+        if route.forwarded_headers {
+            inject_trusted_forwarded_headers(&mut upstream_headers, &route.fqdn);
+        }
         if let Ok(hv) = HeaderValue::from_str(&upstream_host_hdr) {
             upstream_headers.insert(header::HOST, hv);
         }

@@ -454,6 +454,7 @@ async fn g4_dynamic_cross_pen_loopback_pivot_refused_for_http_and_unix_shares() 
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
+            forwarded_headers: true,
         })
         .unwrap();
 
@@ -524,6 +525,7 @@ async fn g4_dynamic_cross_pen_loopback_pivot_refused_for_http_and_unix_shares() 
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
+            forwarded_headers: true,
         }),
         Err(HostdError::Ssrf(_))
     ));
@@ -544,6 +546,7 @@ async fn g4_dynamic_cross_pen_loopback_pivot_refused_for_http_and_unix_shares() 
                 identity_headers: IdentityHeaderConfig::default(),
                 set_cookie_guard: SetCookieGuardMode::Strip,
                 direct_only: false,
+                forwarded_headers: true,
             })
             .expect("non-state Unix path registers cleanly before symlink swap");
 
@@ -633,6 +636,7 @@ async fn g4_dynamic_cross_pen_loopback_pivot_refused_for_game_host_tcp() {
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
+            forwarded_headers: true,
         })
         .unwrap();
 
@@ -828,6 +832,7 @@ async fn g1_g2_g6_g7_embedded_hostd_end_to_end_self_dial_fail_closed_and_keep_en
             identity_headers: IdentityHeaderConfig { enabled: true },
             set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
+            forwarded_headers: true,
         }])
         .unwrap();
     assert_eq!(share_count, 1);
@@ -1103,6 +1108,7 @@ async fn g1_g2_g6_g7_embedded_hostd_end_to_end_self_dial_fail_closed_and_keep_en
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
+            forwarded_headers: true,
         }])
         .unwrap();
     assert_eq!(
@@ -1279,6 +1285,7 @@ async fn embedded_stop_marks_acl_stopped_clears_routes_rejects_racing_auth_and_p
                 identity_headers: IdentityHeaderConfig::default(),
                 set_cookie_guard: SetCookieGuardMode::Strip,
                 direct_only: false,
+                forwarded_headers: true,
             },
             ShareConfig {
                 fqdn: game_fqdn.to_owned(),
@@ -1290,6 +1297,7 @@ async fn embedded_stop_marks_acl_stopped_clears_routes_rejects_racing_auth_and_p
                 identity_headers: IdentityHeaderConfig::default(),
                 set_cookie_guard: SetCookieGuardMode::Strip,
                 direct_only: false,
+                forwarded_headers: true,
             },
         ])
         .unwrap();
@@ -1419,6 +1427,7 @@ async fn duplex_stream_cancel_aborts_stalled_tls_and_idle_http1_promptly_with_ze
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: false,
+            forwarded_headers: true,
         })
         .unwrap();
 
@@ -1782,6 +1791,7 @@ async fn direct_only_true_over_hostd_self_dial_web_stream_returns_200_ok() {
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
             direct_only: true,
+            forwarded_headers: true,
         }])
         .unwrap();
 

@@ -4891,6 +4891,7 @@ async fn i160_cli_hostd_publish_shares_invocation_and_secret_free_output() {
         identity_headers: Default::default(),
         set_cookie_guard: Default::default(),
         direct_only: false,
+        forwarded_headers: true,
     });
     hostd_cfg.save_to_file(&cfg_path).unwrap();
     let cfg_bytes_before = std::fs::read(&cfg_path).unwrap();

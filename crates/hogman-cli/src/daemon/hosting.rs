@@ -2305,6 +2305,7 @@ pub fn prod_after_inline_mod() {
                     identity_headers: Default::default(),
                     set_cookie_guard: Default::default(),
                     direct_only: false,
+                    forwarded_headers: None,
                 },
                 LocalShareSpec {
                     slug: "v6game".to_owned(),
@@ -2324,6 +2325,7 @@ pub fn prod_after_inline_mod() {
                     identity_headers: Default::default(),
                     set_cookie_guard: Default::default(),
                     direct_only: false,
+                    forwarded_headers: None,
                 },
             ],
         };

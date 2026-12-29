@@ -121,6 +121,7 @@ impl PenFixture {
             MemberProfile {
                 handle: "owner".to_owned(),
                 device_name: "local-box".to_owned(),
+                member_id: None,
             },
         );
         dir.members.insert(
@@ -128,6 +129,7 @@ impl PenFixture {
             MemberProfile {
                 handle: "bota".to_owned(),
                 device_name: "bot-a".to_owned(),
+                member_id: None,
             },
         );
         dir.members.insert(
@@ -135,6 +137,7 @@ impl PenFixture {
             MemberProfile {
                 handle: "botb".to_owned(),
                 device_name: "bot-b".to_owned(),
+                member_id: None,
             },
         );
 

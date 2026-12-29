@@ -2277,6 +2277,7 @@ mod tests {
             MemberProfile {
                 handle: "alice".to_owned(),
                 device_name: "alice-box".to_owned(),
+                member_id: None,
             },
         );
         dir.members.insert(
@@ -2284,6 +2285,7 @@ mod tests {
             MemberProfile {
                 handle: "bob".to_owned(),
                 device_name: "bob-phone".to_owned(),
+                member_id: None,
             },
         );
         dir.members.insert(
@@ -2291,6 +2293,7 @@ mod tests {
             MemberProfile {
                 handle: "bob".to_owned(),
                 device_name: "bob-laptop".to_owned(),
+                member_id: None,
             },
         );
         dir.members.insert(
@@ -2298,6 +2301,7 @@ mod tests {
             MemberProfile {
                 handle: "charlie".to_owned(),
                 device_name: "charlie-old".to_owned(),
+                member_id: None,
             },
         );
 

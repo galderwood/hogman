@@ -125,6 +125,7 @@ impl LivePenFixture {
             MemberProfile {
                 handle: "owner".to_owned(),
                 device_name: "owner-box".to_owned(),
+                member_id: None,
             },
         );
         let enc_dir =
@@ -340,6 +341,7 @@ impl LivePenFixture {
             MemberProfile {
                 handle: handle.to_owned(),
                 device_name: device_name.to_owned(),
+                member_id: None,
             },
         );
         let dir_seq = owner_rec.directory_seq + 1;
@@ -477,6 +479,7 @@ fn resolve_target_devices_enforces_precedence_exclude_self_require_host_and_ambi
         MemberProfile {
             handle: "owner".to_owned(),
             device_name: "owner-mac".to_owned(),
+            member_id: None,
         },
     );
     dir.members.insert(
@@ -484,6 +487,7 @@ fn resolve_target_devices_enforces_precedence_exclude_self_require_host_and_ambi
         MemberProfile {
             handle: "alice".to_owned(),
             device_name: "workstation".to_owned(),
+            member_id: None,
         },
     );
     dir.members.insert(
@@ -491,13 +495,15 @@ fn resolve_target_devices_enforces_precedence_exclude_self_require_host_and_ambi
         MemberProfile {
             handle: "alice".to_owned(),
             device_name: "alice-phone".to_owned(),
+            member_id: None,
         },
     );
     dir.members.insert(
         nas_1.public_key(),
         MemberProfile {
             handle: "nas".to_owned(),
-            device_name: "workstation".to_owned(), // intentional machine-name collision with alice_1!
+            device_name: "workstation".to_owned(), // intentional machine-name collision with alice_1!,
+            member_id: None,
         },
     );
     // Directory-only ghost device (NOT in Layer-0 active_devices!)
@@ -506,6 +512,7 @@ fn resolve_target_devices_enforces_precedence_exclude_self_require_host_and_ambi
         MemberProfile {
             handle: "ghost".to_owned(),
             device_name: "ghost-box".to_owned(),
+            member_id: None,
         },
     );
 
@@ -2040,6 +2047,7 @@ async fn setup_legacy_pen_without_owner_ek() -> (
         MemberProfile {
             handle: "owner".to_owned(),
             device_name: "owner-box".to_owned(),
+            member_id: None,
         },
     );
     let enc_dir =
@@ -2303,6 +2311,7 @@ async fn low_recover_rotate_owner_stages_pending_keys_before_commit_and_promotes
         MemberProfile {
             handle: "owner".to_owned(),
             device_name: "owner-box".to_owned(),
+            member_id: None,
         },
     );
     let dev_wrap = wrap_gmk(&gmk, &dev_ek, &group_id, 1, 1, &dev_pk).unwrap();
@@ -2792,6 +2801,7 @@ async fn n4_notified_member_devices_detects_dir_ahead_of_log_and_survives_frozen
         MemberProfile {
             handle: "owner".to_owned(),
             device_name: "owner-box".to_owned(),
+            member_id: None,
         },
     );
     let genesis = UnsignedLogEntry {
@@ -2891,6 +2901,7 @@ async fn n4_notified_member_devices_detects_dir_ahead_of_log_and_survives_frozen
         MemberProfile {
             handle: "alice".to_owned(),
             device_name: "alice-laptop".to_owned(),
+            member_id: None,
         },
     );
     let signed_dir1 =
@@ -2934,6 +2945,7 @@ async fn n4_notified_member_devices_detects_dir_ahead_of_log_and_survives_frozen
         MemberProfile {
             handle: "alice".to_owned(),
             device_name: "alice-early-dir".to_owned(),
+            member_id: None,
         },
     );
     let signed_dir2 =
@@ -3053,6 +3065,7 @@ async fn n4_notified_member_devices_detects_dir_ahead_of_log_and_survives_frozen
         MemberProfile {
             handle: "alice".to_owned(),
             device_name: "alice-after-freeze".to_owned(),
+            member_id: None,
         },
     );
     let rotate_entry = UnsignedLogEntry {
@@ -3257,6 +3270,7 @@ async fn n5_sync_promotes_staged_pending_owner_keys_after_dropped_rotate_owner_r
         MemberProfile {
             handle: "owner".to_owned(),
             device_name: "owner-box".to_owned(),
+            member_id: None,
         },
     );
     let genesis = UnsignedLogEntry {
@@ -3640,6 +3654,7 @@ async fn sf1_pending_owner_keys_survive_pre_rotate_sync_promote_on_match_and_del
         MemberProfile {
             handle: "owner".to_owned(),
             device_name: "owner-box".to_owned(),
+            member_id: None,
         },
     );
     let genesis = UnsignedLogEntry {
@@ -4204,6 +4219,7 @@ async fn d106_recover_default_wipes_thief_device_grants_poisoned_directory_and_s
         MemberProfile {
             handle: "evil".to_owned(),
             device_name: "evil-box".to_owned(),
+            member_id: None,
         },
     );
     poisoned_dir.shares.insert(
@@ -4652,6 +4668,7 @@ async fn d106_r2_recover_dry_run_previews_full_impact_with_zero_mutations() {
         MemberProfile {
             handle: "evil".to_owned(),
             device_name: "evil-box".to_owned(),
+            member_id: None,
         },
     );
     poisoned_dir.shares.insert(
@@ -5098,6 +5115,7 @@ async fn d106_r2_recover_after_thief_revoked_local_device_stays_quarantined_and_
         MemberProfile {
             handle: "evil".to_owned(),
             device_name: "evil-box".to_owned(),
+            member_id: None,
         },
     );
     poisoned_dir.shares.insert(
@@ -5349,6 +5367,7 @@ async fn d106_r2_recover_after_thief_revoked_local_device_stays_quarantined_and_
         "myfarm",
         600,
         Some(10),
+        false,
         true,
     )
     .await

@@ -12,8 +12,9 @@ use hogman_dag::pobox::{
 use hogman_dag::{
     AddDeviceOp, AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519PublicKey,
     Ed25519SecretKey, Ed25519Signature, GrantId, GroupId, HybridKemPublicKey, IssueCertGrantOp,
-    LogOp, MemberProfile, PROTOCOL_VERSION, SigAlg, UnsignedLogEntry,
-    normalize_and_validate_device_name, normalize_member_handle, sign_acme_root_grant, wrap_gmk,
+    LogOp, MEMBER_ID_LEN, MemberProfile, PROTOCOL_VERSION, SigAlg, UnsignedLogEntry,
+    normalize_and_validate_device_name, normalize_member_handle, normalize_member_handle_for_write,
+    sign_acme_root_grant, wrap_gmk,
 };
 use serde::Serialize;
 
@@ -143,6 +144,7 @@ async fn commit_pobox_add_device(
     device_ek: HybridKemPublicKey,
     device_pop: hogman_dag::DeviceKeyPop,
     handle: String,
+    member_id: Option<[u8; MEMBER_ID_LEN]>,
     device_name: String,
     is_host: bool,
     no_auto_renew: bool,
@@ -270,6 +272,7 @@ async fn commit_pobox_add_device(
         MemberProfile {
             handle: handle.clone(),
             device_name: device_name.clone(),
+            member_id,
         },
     );
     let pub_out = publish_directory_with_state(
@@ -463,7 +466,7 @@ pub(crate) async fn backfill_join_drop_directory_if_missing(
     {
         return Ok(None);
     }
-    let norm_handle = normalize_member_handle(&normalized_handle)?;
+    let norm_handle = normalize_member_handle_for_write(&normalized_handle)?;
     let norm_device_name = normalize_and_validate_device_name(&device_name)?;
     let pen_slug = &hydrated.snapshot.pen_slug;
     let active_handles = collect_active_member_handles(&hydrated.snapshot, state);
@@ -505,6 +508,7 @@ pub(crate) async fn backfill_join_drop_directory_if_missing(
         MemberProfile {
             handle: norm_handle,
             device_name: norm_device_name,
+            member_id: None,
         },
     );
     let pub_out = publish_directory_with_state(
@@ -582,8 +586,8 @@ pub async fn approve_pobox_join_drop(
     let hydrated =
         load_or_hydrate_directory(store, keychain, &state, Some(client), sk_owner).await?;
     let final_handle = match handle_override {
-        Some(raw) => normalize_member_handle(raw)?,
-        None => normalize_member_handle(&drop.knock.handle)?,
+        Some(raw) => normalize_member_handle_for_write(raw)?,
+        None => normalize_member_handle_for_write(&drop.knock.handle)?,
     };
     let active_handles = collect_active_member_handles(&hydrated.snapshot, &state);
     let owner_handle = store
@@ -649,6 +653,7 @@ pub async fn approve_pobox_join_drop(
         drop.knock.ek_device.clone(),
         drop.knock.device_pop,
         final_handle,
+        None,
         drop.knock.device_name.clone(),
         effective_wants_host,
         no_auto_renew,
@@ -698,6 +703,273 @@ pub async fn approve_pobox_join_drop(
                 %err,
                 "failed acknowledging approved JoinPen door drop"
             );
+        }
+    }
+
+    Ok(approved)
+}
+
+// ---------------------------------------------------------------------------
+// Owner approve: Owner-opened AddOwnDevice door drop (single-step, #6111)
+// ---------------------------------------------------------------------------
+
+/// Crash-recovery helper for owner-opened `AddOwnDevice` doors: if `device_pubkey` is already
+/// active in Layer-0 `state` (with `is_host == false`) but missing from
+/// `hydrated.snapshot.members`, inherits the owner's handle (and `member_id` if present),
+/// checks defense-in-depth against `retired_handles`, and publishes `PUT /directory`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn backfill_owner_own_device_directory_if_missing(
+    store: &mut ClientStore,
+    keychain: &dyn KeychainStore,
+    client: &RegistryClient,
+    sk_owner: &Ed25519SecretKey,
+    state: &AuthorityState,
+    hydrated: &mut HydratedDirectory,
+    owner_device_pubkey: &Ed25519PublicKey,
+    device_pubkey: &Ed25519PublicKey,
+    device_name: String,
+) -> anyhow::Result<Option<(String, u64)>> {
+    if !state.active_devices().contains_key(device_pubkey)
+        || hydrated.snapshot.members.contains_key(device_pubkey)
+    {
+        return Ok(None);
+    }
+    let pen_slug = &hydrated.snapshot.pen_slug;
+    if state
+        .active_devices()
+        .get(device_pubkey)
+        .is_some_and(|d| d.is_host)
+    {
+        bail!(
+            "refusing own-device directory backfill: device must not have host/server role in pen '{pen_slug}'"
+        );
+    }
+    let owner_profile = hydrated
+        .snapshot
+        .members
+        .get(owner_device_pubkey)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "refusing own-device directory backfill: owner device is missing from directory in pen '{pen_slug}'"
+            )
+        })?;
+    let authoritative_handle = normalize_member_handle(&owner_profile.handle)?;
+    let inherited_member_id = owner_profile.member_id;
+    if hydrated
+        .snapshot
+        .retired_handles
+        .contains_key(&authoritative_handle)
+    {
+        bail!(
+            "refusing own-device directory backfill: inherited handle '{authoritative_handle}' is marked retired in pen '{pen_slug}' directory"
+        );
+    }
+    let norm_device_name = normalize_and_validate_device_name(&device_name)?;
+    if member_has_device_name_collision(
+        state,
+        &hydrated.snapshot,
+        &authoritative_handle,
+        &norm_device_name,
+    ) {
+        bail!(
+            "refusing own-device directory backfill: member '{authoritative_handle}' already has an active device named '{norm_device_name}' in pen '{pen_slug}'"
+        );
+    }
+    let mut dir = hydrated.snapshot.clone();
+    dir.members.insert(
+        *device_pubkey,
+        MemberProfile {
+            handle: authoritative_handle.clone(),
+            device_name: norm_device_name,
+            member_id: inherited_member_id,
+        },
+    );
+    let pub_out = publish_directory_with_state(
+        store,
+        keychain,
+        state,
+        Some(client),
+        sk_owner,
+        dir.clone(),
+        hydrated.dir_seq,
+    )
+    .await?;
+    hydrated.snapshot = dir;
+    hydrated.dir_seq = pub_out.dir_seq;
+    Ok(Some((authoritative_handle, pub_out.dir_seq)))
+}
+
+/// Approves an owner-opened `AddOwnDevice` door drop directly in a single step without forwarding
+/// through `pobox/owner` (`#6111`).
+///
+/// Security invariants:
+/// - Verifies `drop.door_kind == DoorKind::AddOwnDevice`, `drop.door.opener_pubkey == rec.device_pubkey`,
+///   `sk_opener.public_key() == rec.device_pubkey`, `drop.knock.wants_host == false`,
+///   `sas_confirmed == true`, and `sk_owner.public_key() == state.pk_owner()`.
+/// - Inherits `authoritative_handle` (and `member_id` if present on the directory snapshot)
+///   strictly from `DirectorySnapshot.members[rec.device_pubkey]` (NEVER from `drop.knock.handle`).
+/// - Defense in depth: asserts `authoritative_handle` is NOT in `hydrated.snapshot.retired_handles`.
+/// - Commits `AddDevice(is_host: false)` + `PUT /directory` signed by `sk_owner` (zero `sk_owner`
+///   transfer to the new device).
+/// - Closes the single-use `AddOwnDevice` door using `sk_opener` (`sk_transport`) and wipes its
+///   local `StoredDoorSecret`.
+#[allow(clippy::too_many_arguments)]
+pub async fn approve_pobox_owner_own_device_drop(
+    store: &mut ClientStore,
+    keychain: &dyn KeychainStore,
+    client: &RegistryClient,
+    sk_owner: &Ed25519SecretKey,
+    sk_opener: &Ed25519SecretKey,
+    drop: &VerifiedPoboxDrop,
+    sas_confirmed: bool,
+) -> anyhow::Result<PoboxApprovedDevice> {
+    if drop.door_kind != DoorKind::AddOwnDevice {
+        bail!("expected an AddOwnDevice door drop");
+    }
+    if drop.knock.wants_host {
+        bail!("AddOwnDevice door drop cannot request server/host role");
+    }
+    if !sas_confirmed {
+        bail!("verification code not confirmed; refusing to approve own-device drop");
+    }
+    drop.door.verify()?;
+    drop.knock.verify_for_door(&drop.door)?;
+
+    let rec = store
+        .get_pen(&drop.group_id)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("pen '{}' not found in client store", drop.pen_slug))?;
+    if drop.door.opener_pubkey != rec.device_pubkey || sk_opener.public_key() != rec.device_pubkey {
+        bail!(
+            "AddOwnDevice door opener_pubkey does not match this owner device key in pen '{}'",
+            drop.pen_slug
+        );
+    }
+
+    let (mut state, _) =
+        sync_authority_state_from_registry(store, client, sk_owner, &drop.group_id).await?;
+    if state.is_frozen() {
+        bail!(
+            "pen '{}' is frozen due to a security conflict; run `hogman recover --pen {}` with your 24-word recovery phrase",
+            drop.pen_slug,
+            drop.pen_slug
+        );
+    }
+    if state.is_pending_delete() {
+        bail!(
+            "pen '{}' is pending deletion; cancel deletion before approving devices",
+            drop.pen_slug
+        );
+    }
+    if sk_owner.public_key() != state.pk_owner() {
+        bail!(
+            "this is an owner-only action for pen '{}'; run this command on your owner device (or recover ownership with `hogman recover --pen {}`)",
+            drop.pen_slug,
+            drop.pen_slug
+        );
+    }
+    if !state.active_devices().contains_key(&rec.device_pubkey) {
+        bail!(
+            "this owner device is not an active device in pen '{}'",
+            drop.pen_slug
+        );
+    }
+    if state.active_devices().contains_key(&drop.knock.pk_device) {
+        bail!(
+            "device {} is already active in pen '{}'",
+            drop.knock.pk_device.to_hex(),
+            drop.pen_slug
+        );
+    }
+    if state.revoked_pubkeys().contains(&drop.knock.pk_device) {
+        bail!(
+            "device {} was previously revoked in pen '{}'",
+            drop.knock.pk_device.to_hex(),
+            drop.pen_slug
+        );
+    }
+
+    let hydrated =
+        load_or_hydrate_directory(store, keychain, &state, Some(client), sk_owner).await?;
+    let owner_profile = hydrated
+        .snapshot
+        .members
+        .get(&rec.device_pubkey)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "owner device is missing from directory for pen '{}'",
+                drop.pen_slug
+            )
+        })?;
+    let authoritative_handle = normalize_member_handle(&owner_profile.handle)?;
+    let inherited_member_id = owner_profile.member_id;
+    if hydrated
+        .snapshot
+        .retired_handles
+        .contains_key(&authoritative_handle)
+    {
+        bail!(
+            "refusing own-device approval: inherited handle '{}' is marked retired in pen '{}' directory",
+            authoritative_handle,
+            drop.pen_slug
+        );
+    }
+    if member_has_device_name_collision(
+        &state,
+        &hydrated.snapshot,
+        &authoritative_handle,
+        &drop.knock.device_name,
+    ) {
+        bail!(
+            "member '{}' already has an active device named '{}' in pen '{}'",
+            authoritative_handle,
+            drop.knock.device_name,
+            drop.pen_slug
+        );
+    }
+
+    let mut approved = commit_pobox_add_device(
+        store,
+        keychain,
+        client,
+        sk_owner,
+        &mut state,
+        hydrated,
+        drop.knock.pk_device,
+        drop.knock.device_key_alg,
+        drop.knock.ek_device.clone(),
+        drop.knock.device_pop,
+        authoritative_handle,
+        inherited_member_id,
+        drop.knock.device_name.clone(),
+        false,
+        false,
+    )
+    .await?;
+    approved.sas = Some(drop.sas.clone());
+
+    // Close the single-use AddOwnDevice door using `sk_opener` (`sk_transport`), matching
+    // `door.opener_pubkey` on hogman-registry.
+    match client
+        .pobox_close_door(sk_opener, &drop.group_id, &drop.door_id)
+        .await
+    {
+        Ok(_) => {
+            delete_door_secret(store, keychain, &drop.door_id)?;
+            approved.door_closed = true;
+        }
+        Err(err) if err.http_status() == Some(404) => {
+            delete_door_secret(store, keychain, &drop.door_id)?;
+            approved.door_closed = true;
+        }
+        Err(err) => {
+            tracing::warn!(
+                group_id = %drop.group_id.to_hex(),
+                door_id = %hex::encode(drop.door_id),
+                %err,
+                "failed closing AddOwnDevice PO Box door after owner approval; keeping local door secret so `hogman close` can retry"
+            );
+            approved.door_closed = false;
         }
     }
 
@@ -912,12 +1184,13 @@ pub async fn process_pobox_owner_request(
 
     let hydrated =
         load_or_hydrate_directory(store, keychain, &state, Some(client), sk_owner).await?;
-    let authoritative_handle = hydrated
+    let requester_profile = hydrated
         .snapshot
         .members
         .get(&req.sender_device_pubkey)
-        .ok_or_else(|| anyhow::anyhow!("requesting device is missing from directory"))
-        .and_then(|p| Ok(normalize_member_handle(&p.handle)?))?;
+        .ok_or_else(|| anyhow::anyhow!("requesting device is missing from directory"))?;
+    let authoritative_handle = normalize_member_handle(&requester_profile.handle)?;
+    let inherited_member_id = requester_profile.member_id;
 
     let pk_device = req.knock.pk_device;
     if state.revoked_pubkeys().contains(&pk_device) {
@@ -947,6 +1220,7 @@ pub async fn process_pobox_owner_request(
             MemberProfile {
                 handle: authoritative_handle.clone(),
                 device_name: req.knock.device_name.clone(),
+                member_id: inherited_member_id,
             },
         );
         let pub_out = publish_directory_with_state(
@@ -997,6 +1271,7 @@ pub async fn process_pobox_owner_request(
         req.knock.ek_device.clone(),
         req.knock.device_pop,
         authoritative_handle,
+        inherited_member_id,
         req.knock.device_name.clone(),
         false,
         false,

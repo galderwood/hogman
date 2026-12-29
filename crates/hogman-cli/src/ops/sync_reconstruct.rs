@@ -505,7 +505,15 @@ pub(super) fn find_inline_wrap_for_device(
 
 /// Decrypts the newest Layer-0 inline `EncryptedDirectory` matching `state`'s current
 /// `(owner_epoch, gmk_epoch)` under `gmk`.
-pub fn decrypt_latest_directory(state: &AuthorityState, gmk: &Gmk) -> Option<DirectorySnapshot> {
+///
+/// AEAD authentication failures (`DagError::Crypto`) fall back cleanly to `alt_author` (e.g.
+/// `RotateOwner` encrypted with `pk_owner_new`) or earlier entries, whereas `DagError::CanonicalCbor`
+/// after successful AEAD decryption propagates fail-closed via [`map_canonical_cbor_upgrade_error`]
+/// so older clients receive an explicit upgrade error instead of silently dropping the directory.
+pub fn decrypt_latest_directory(
+    state: &AuthorityState,
+    gmk: &Gmk,
+) -> anyhow::Result<Option<DirectorySnapshot>> {
     let target_owner_epoch = state.owner_epoch();
     let target_gmk_epoch = state.gmk_epoch();
     for seq in (1..=state.head_seq()).rev() {
@@ -523,7 +531,7 @@ pub fn decrypt_latest_directory(state: &AuthorityState, gmk: &Gmk) -> Option<Dir
         if entry.body.owner_epoch != target_owner_epoch || op_gmk_epoch != target_gmk_epoch {
             continue;
         }
-        if let Ok(snap) = decrypt_directory(
+        match decrypt_directory(
             gmk,
             &state.group_id(),
             entry.body.owner_epoch,
@@ -532,10 +540,14 @@ pub fn decrypt_latest_directory(state: &AuthorityState, gmk: &Gmk) -> Option<Dir
             &entry.body.author,
             enc_dir,
         ) {
-            return Some(snap);
+            Ok(snap) => return Ok(Some(snap)),
+            Err(err @ hogman_dag::DagError::CanonicalCbor(_)) => {
+                return Err(map_canonical_cbor_upgrade_error(err.into()));
+            }
+            Err(_) => {}
         }
-        if let Some(pk) = alt_author
-            && let Ok(snap) = decrypt_directory(
+        if let Some(pk) = alt_author {
+            match decrypt_directory(
                 gmk,
                 &state.group_id(),
                 entry.body.owner_epoch,
@@ -543,10 +555,14 @@ pub fn decrypt_latest_directory(state: &AuthorityState, gmk: &Gmk) -> Option<Dir
                 entry.body.seq,
                 &pk,
                 enc_dir,
-            )
-        {
-            return Some(snap);
+            ) {
+                Ok(snap) => return Ok(Some(snap)),
+                Err(err @ hogman_dag::DagError::CanonicalCbor(_)) => {
+                    return Err(map_canonical_cbor_upgrade_error(err.into()));
+                }
+                Err(_) => {}
+            }
         }
     }
-    None
+    Ok(None)
 }

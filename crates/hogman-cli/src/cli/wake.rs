@@ -3015,6 +3015,7 @@ mod tests {
                 MemberProfile {
                     handle: "owner".to_owned(),
                     device_name: "owner-box".to_owned(),
+                    member_id: None,
                 },
             );
             dir.members.insert(
@@ -3022,6 +3023,7 @@ mod tests {
                 MemberProfile {
                     handle: "bota".to_owned(),
                     device_name: "worker-a".to_owned(),
+                    member_id: None,
                 },
             );
             dir.members.insert(
@@ -3029,6 +3031,7 @@ mod tests {
                 MemberProfile {
                     handle: "waker1".to_owned(),
                     device_name: "box1".to_owned(),
+                    member_id: None,
                 },
             );
             dir.members.insert(
@@ -3036,6 +3039,7 @@ mod tests {
                 MemberProfile {
                     handle: "waker2".to_owned(),
                     device_name: "box2".to_owned(),
+                    member_id: None,
                 },
             );
 

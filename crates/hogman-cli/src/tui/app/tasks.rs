@@ -122,9 +122,10 @@ pub(super) fn spawn_foreground_action(
                     pen_slug,
                     ttl_secs,
                     max_drops,
+                    own_device,
                 } => {
                     let mut guard = door.lock().await;
-                    let result = guard.open(&pen_slug, ttl_secs, max_drops).await;
+                    let result = guard.open(&pen_slug, ttl_secs, max_drops, own_device).await;
                     BgTaskResult::DoorOpened { result }
                 }
                 KeyAction::AttachDoor {
@@ -548,6 +549,35 @@ pub(crate) fn apply_bg_task_result(
                         format!("Approved '@{h}' ({d}, {role}) in pen '{p}' (seq={entry_seq})."),
                     );
                     state.set_toast(LogLevel::Ok, format!("Approved @{h} / {d} ({role})"), now);
+                    if door_closed {
+                        clear_closed_door_state(state, Some(&door_id_hex), Some(&resolved_pen));
+                        state.push_log(LogLevel::Info, "Single-use door auto-closed.");
+                    }
+                    state.sync_all_panel_selections();
+                    BgApplyOutcome {
+                        trigger_snapshot: true,
+                        bump_approvals_epoch: true,
+                        refresh_approvals_pen: Some(resolved_pen),
+                    }
+                }
+                Ok(DoorKnockResolution::ApprovedOwnerOwnDevice {
+                    pen_slug: resolved_pen,
+                    handle,
+                    device_name,
+                    entry_seq,
+                    door_closed,
+                }) => {
+                    state.remove_resolved_request(&pen_slug, Some(&door_id_hex), &knock_id);
+                    let h = sanitize_single_line(&handle);
+                    let d = sanitize_single_line(&device_name);
+                    let p = sanitize_single_line(&resolved_pen);
+                    state.push_log(
+                        LogLevel::Ok,
+                        format!(
+                            "Approved own device '{d}' for '@{h}' in pen '{p}' (seq={entry_seq}). To host on that device: hogman server enable {h} {d}"
+                        ),
+                    );
+                    state.set_toast(LogLevel::Ok, format!("Approved own device @{h} / {d}"), now);
                     if door_closed {
                         clear_closed_door_state(state, Some(&door_id_hex), Some(&resolved_pen));
                         state.push_log(LogLevel::Info, "Single-use door auto-closed.");

@@ -805,6 +805,7 @@ pub(super) fn open_door_config_for_pen(state: &mut TuiState, pen_slug: &str, now
     state.open_modal_at(
         ModalState::OpenDoorConfig {
             pen_slug: pen.pen_slug,
+            local_is_owner: pen.local_is_owner,
             door_kind,
             ttl_preset: DoorTtlPreset::OneHour,
             error: None,

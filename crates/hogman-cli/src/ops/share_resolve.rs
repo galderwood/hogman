@@ -1016,6 +1016,7 @@ mod tests {
             MemberProfile {
                 handle: "alice".to_owned(),
                 device_name: "box-a".to_owned(),
+                member_id: None,
             },
         );
         dir.members.insert(
@@ -1023,6 +1024,7 @@ mod tests {
             MemberProfile {
                 handle: "dave".to_owned(),
                 device_name: "stream-only".to_owned(),
+                member_id: None,
             },
         );
 

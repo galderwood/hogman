@@ -150,14 +150,17 @@ where
         .await?
     {
         Some(cbor) => {
-            let signed_dir = SignedDirectorySnapshot::from_canonical_cbor(&cbor)?;
-            let snap = signed_dir.verify_and_decrypt(
-                &rec.group_id,
-                &state.pk_owner(),
-                state.owner_epoch(),
-                state.gmk_epoch(),
-                &gmk,
-            )?;
+            let signed_dir = SignedDirectorySnapshot::from_canonical_cbor(&cbor)
+                .map_err(|e| map_canonical_cbor_upgrade_error(e.into()))?;
+            let snap = signed_dir
+                .verify_and_decrypt(
+                    &rec.group_id,
+                    &state.pk_owner(),
+                    state.owner_epoch(),
+                    state.gmk_epoch(),
+                    &gmk,
+                )
+                .map_err(|e| map_canonical_cbor_upgrade_error(e.into()))?;
             if signed_dir.body.dir_seq < pinned_dir_seq {
                 bail!(
                     "directory rollback detected: registry returned dir_seq {} < pinned directory_seq {} in (owner_epoch={}, gmk_epoch={})",
@@ -174,7 +177,7 @@ where
                 (rec.directory.clone(), pinned_dir_seq, false)
             } else {
                 (
-                    decrypt_latest_directory(&state, &gmk),
+                    decrypt_latest_directory(&state, &gmk)?,
                     pinned_dir_seq,
                     false,
                 )

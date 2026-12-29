@@ -311,6 +311,8 @@ fn build_clean_recovery_directory(
         pen_slug_binding: Some(pen_slug_binding),
         allowed_relay_urls: Vec::new(),
         owner_ek: Some(owner_ek_new),
+        retired_handles: BTreeMap::new(),
+        handles_exhausted_at_unix: None,
     };
 
     CleanDirectoryBuild {

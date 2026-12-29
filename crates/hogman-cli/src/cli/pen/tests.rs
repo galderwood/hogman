@@ -88,6 +88,7 @@ fn build_genesis_fixture() -> (
         MemberProfile {
             handle: "alice".to_owned(),
             device_name: "hostbox".to_owned(),
+            member_id: None,
         },
     );
     let enc_dir = encrypt_directory(&gmk, &group_id, 1, 1, 1, &sk_owner.public_key(), &dir_snap)
@@ -381,6 +382,7 @@ fn seed_pen_with_handle(store: &mut ClientStore, slug: &str, handle: &str) {
         MemberProfile {
             handle: handle.to_owned(),
             device_name: "hostbox".to_owned(),
+            member_id: None,
         },
     );
     let registry = Url::parse("https://registry.hogman.network").unwrap();

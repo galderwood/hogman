@@ -118,6 +118,7 @@ pub(super) fn handle_modal_key_event(
         }
         Some(ModalState::OpenDoorConfig {
             pen_slug,
+            local_is_owner,
             door_kind,
             ttl_preset,
             error,
@@ -131,9 +132,23 @@ pub(super) fn handle_modal_key_event(
                     *ttl_preset = ttl_preset.next();
                     *error = None;
                 }
+                KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::Tab
+                | KeyCode::BackTab
+                | KeyCode::Char(' ') => {
+                    if *local_is_owner {
+                        *door_kind = match *door_kind {
+                            DoorKind::JoinPen => DoorKind::AddOwnDevice,
+                            DoorKind::AddOwnDevice => DoorKind::JoinPen,
+                        };
+                        *error = None;
+                    }
+                }
                 KeyCode::Enter => {
                     let pen = pen_slug.clone();
                     let ttl_secs = ttl_preset.secs();
+                    let own_device = *door_kind == DoorKind::AddOwnDevice;
                     let drops = if *door_kind == DoorKind::JoinPen {
                         POBOX_DEFAULT_MAX_DROPS
                     } else {
@@ -147,6 +162,7 @@ pub(super) fn handle_modal_key_event(
                         pen_slug: pen,
                         ttl_secs,
                         max_drops: drops,
+                        own_device,
                     };
                 }
                 _ => {}

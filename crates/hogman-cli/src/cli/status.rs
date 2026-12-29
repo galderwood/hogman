@@ -1226,6 +1226,7 @@ mod tests {
             MemberProfile {
                 handle: "alice".to_owned(),
                 device_name: "macbook-pro".to_owned(),
+                member_id: None,
             },
         );
         dir.members.insert(
@@ -1233,6 +1234,7 @@ mod tests {
             MemberProfile {
                 handle: "bob".to_owned(),
                 device_name: "nas-box".to_owned(),
+                member_id: None,
             },
         );
         dir.shares.insert(
@@ -2056,6 +2058,7 @@ mod tests {
             MemberProfile {
                 handle: "alice".to_owned(),
                 device_name: "mac-studio".to_owned(),
+                member_id: None,
             },
         );
         dir.members.insert(
@@ -2063,6 +2066,7 @@ mod tests {
             MemberProfile {
                 handle: "bob".to_owned(),
                 device_name: "nas-box".to_owned(),
+                member_id: None,
             },
         );
         dir.shares.insert(

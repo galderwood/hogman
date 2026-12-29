@@ -3,19 +3,26 @@ use std::collections::{BTreeMap, BTreeSet};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use ciborium::Value;
-use serde::{Deserialize, Serialize};
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::hybrid_kem::{HybridKemPublicKey, validate_mlkem_ek, validate_x25519_public_key};
 use super::hybrid_seal::AEAD_TAG_LEN;
 use super::types::{Ed25519PublicKey, GrantId, GroupId, SigAlg};
 use super::wrap::Gmk;
-use super::{deserialize_fixed_bytes, random_bytes, serialize_fixed_bytes};
+use super::{
+    deserialize_fixed_bytes, deserialize_opt_fixed_bytes, random_bytes, serialize_fixed_bytes,
+    serialize_opt_fixed_bytes,
+};
 use crate::acme_proof::PenSlugBinding;
 use crate::cbor::{
-    CanonicalCbor, CborMapBuilder, CborMapReader, cbor_bytes, cbor_text, expect_bytes,
-    expect_fixed_bytes, expect_text,
+    CanonicalCbor, CborMapBuilder, CborMapReader, cbor_bytes, cbor_i64, cbor_text, expect_bytes,
+    expect_fixed_bytes, expect_i64, expect_text,
 };
-use crate::names::{MAX_DNS_LABEL_LEN, MAX_FQDN_LEN, is_rfc1123_lower_label, validate_pen_slug};
+use crate::names::{
+    MAX_DNS_LABEL_LEN, MAX_FQDN_LEN, is_rfc1123_lower_label, normalize_member_handle,
+    validate_pen_slug,
+};
 use crate::{
     DIRECTORY_AAD_DOMAIN, DagError, ED25519_PK_LEN, ED25519_SIG_LEN, GRANT_ID_LEN, GROUP_ID_LEN,
     Result, XCHACHA20_NONCE_LEN,
@@ -41,6 +48,58 @@ pub const MAX_DIRECTORY_RELAY_URL_BYTES: usize = 256;
 /// [`SignedDirectorySnapshot`] payloads (`256 KiB`, matching the registry directory
 /// body cap while blocking multi-megabyte blob smuggling in Layer-0 entries).
 pub const MAX_DIRECTORY_CIPHERTEXT_BYTES: usize = 256 * 1024;
+
+/// Exact byte length of a Layer-1 immutable pen-scoped `member_id` (128 bits, non-zero).
+pub const MEMBER_ID_LEN: usize = 16;
+
+/// Maximum number of permanently retired handle entries (`handle -> member_id`) stored in
+/// [`DirectorySnapshot::retired_handles`] (`~28 KiB` worst case inside the `256 KiB` AEAD cap).
+pub const MAX_RETIRED_HANDLES: usize = 512;
+
+fn serialize_retired_handles<S: Serializer>(
+    map: &BTreeMap<String, [u8; MEMBER_ID_LEN]>,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error> {
+    let human = serializer.is_human_readable();
+    let mut ser_map = serializer.serialize_map(Some(map.len()))?;
+    if human {
+        for (handle, member_id) in map {
+            ser_map.serialize_entry(handle, &hex::encode(member_id))?;
+        }
+    } else {
+        for (handle, member_id) in map {
+            ser_map.serialize_entry(handle, serde_bytes::Bytes::new(member_id.as_slice()))?;
+        }
+    }
+    ser_map.end()
+}
+
+fn deserialize_retired_handles<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<String, [u8; MEMBER_ID_LEN]>, D::Error> {
+    if deserializer.is_human_readable() {
+        let raw_map: BTreeMap<String, String> = BTreeMap::deserialize(deserializer)?;
+        let mut out = BTreeMap::new();
+        for (handle, hex_id) in raw_map {
+            let raw = hex::decode(&hex_id).map_err(serde::de::Error::custom)?;
+            let arr: [u8; MEMBER_ID_LEN] = raw.try_into().map_err(|v: Vec<u8>| {
+                serde::de::Error::invalid_length(v.len(), &"16")
+            })?;
+            out.insert(handle, arr);
+        }
+        Ok(out)
+    } else {
+        let raw_map: BTreeMap<String, serde_bytes::ByteBuf> = BTreeMap::deserialize(deserializer)?;
+        let mut out = BTreeMap::new();
+        for (handle, buf) in raw_map {
+            let arr: [u8; MEMBER_ID_LEN] = buf.into_vec().try_into().map_err(|v: Vec<u8>| {
+                serde::de::Error::invalid_length(v.len(), &"16")
+            })?;
+            out.insert(handle, arr);
+        }
+        Ok(out)
+    }
+}
 
 /// Strictly validates a single owner-signed relay URL (`L4`):
 /// - non-empty and `<= 256` bytes, printable ASCII without whitespace or control characters
@@ -431,13 +490,35 @@ pub fn format_device_name_for_render(raw: &str, pk: &Ed25519PublicKey) -> String
 pub struct MemberProfile {
     pub handle: String,
     pub device_name: String,
+    /// Optional immutable 128-bit pen-scoped person identifier (CBOR key `2`, omitted when `None`,
+    /// must be non-zero when present). Phase A keeps emission `None` on all writes while decoding
+    /// key `2` fail-closed for forward compatibility with Phase B.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_opt_fixed_bytes",
+        deserialize_with = "deserialize_opt_fixed_bytes"
+    )]
+    pub member_id: Option<[u8; MEMBER_ID_LEN]>,
 }
 
 impl CanonicalCbor for MemberProfile {
     fn to_cbor_value(&self) -> Result<Value> {
+        let member_id_val = match self.member_id {
+            Some(id) => {
+                if id == [0u8; MEMBER_ID_LEN] {
+                    return Err(DagError::CanonicalCbor(
+                        "MemberProfile.member_id must not be all-zero".to_owned(),
+                    ));
+                }
+                Some(cbor_bytes(id.as_slice()))
+            }
+            None => None,
+        };
         let mut map = CborMapBuilder::new();
         map.insert(0, cbor_text(&self.handle))
-            .insert(1, cbor_text(&self.device_name));
+            .insert(1, cbor_text(&self.device_name))
+            .insert_opt(2, member_id_val);
         Ok(map.build())
     }
 
@@ -445,10 +526,23 @@ impl CanonicalCbor for MemberProfile {
         let mut r = CborMapReader::new(value)?;
         let handle = expect_text(r.take_required(0)?)?.to_owned();
         let device_name = expect_text(r.take_required(1)?)?.to_owned();
+        let member_id = match r.take_optional(2) {
+            Some(v) => {
+                let id = expect_fixed_bytes::<MEMBER_ID_LEN>(v)?;
+                if id == [0u8; MEMBER_ID_LEN] {
+                    return Err(DagError::CanonicalCbor(
+                        "MemberProfile.member_id must not be all-zero".to_owned(),
+                    ));
+                }
+                Some(id)
+            }
+            None => None,
+        };
         r.finish()?;
         Ok(Self {
             handle,
             device_name,
+            member_id,
         })
     }
 }
@@ -516,11 +610,153 @@ pub struct DirectorySnapshot {
     /// member-initiated `device add` envelopes (`#4664`, `#4665`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_ek: Option<HybridKemPublicKey>,
+    /// Permanently retired normalized handles mapped to the `member_id` that owned them
+    /// (`handle -> member_id`, CBOR key `8`, omitted when empty, cap [`MAX_RETIRED_HANDLES`]).
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        serialize_with = "serialize_retired_handles",
+        deserialize_with = "deserialize_retired_handles"
+    )]
+    pub retired_handles: BTreeMap<String, [u8; MEMBER_ID_LEN]>,
+    /// Positive Unix timestamp (`> 0`) recording when `retired_handles` reached
+    /// [`MAX_RETIRED_HANDLES`] during a revocation (CBOR key `9`, omitted when `None`).
+    /// While `Some(_)`, new-handle creation fails closed until explicitly resolved by the owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handles_exhausted_at_unix: Option<i64>,
 }
 
 impl DirectorySnapshot {
-    /// Validates all human-readable display fields, optional `pen_slug_binding`, and
-    /// `allowed_relay_urls` in this snapshot.
+    /// Returns `true` when the retired-handle exhaustion latch is active
+    /// (`handles_exhausted_at_unix.is_some()`).
+    #[inline]
+    pub fn handles_exhausted(&self) -> bool {
+        self.handles_exhausted_at_unix.is_some()
+    }
+
+    /// Returns `true` when Phase-B identity format is active on this snapshot
+    /// (`!members.is_empty()` and every active member carries a `member_id`).
+    #[inline]
+    pub fn is_phase_b_identity_active(&self) -> bool {
+        !self.members.is_empty() && self.members.values().all(|m| m.member_id.is_some())
+    }
+
+    /// Validates all Phase-B identity invariants across `members`, `retired_handles`, and
+    /// `handles_exhausted_at_unix` (fail-closed on both encode and decode):
+    /// 1. Every present `member_id` (active or retired) is non-zero (`!= [0u8; 16]`).
+    /// 2. `retired_handles.len() <= MAX_RETIRED_HANDLES` (`512`) and every key is canonically
+    ///    normalized (`normalize_member_handle(h) == Ok(h)`).
+    /// 3. `handles_exhausted_at_unix`, when present, is strictly positive (`> 0`).
+    /// 4. No mixed `Some`/`None` `member_id` states across `members`; when `retired_handles` is
+    ///    non-empty or `handles_exhausted_at_unix.is_some()`, `is_phase_b_identity_active()` MUST
+    ///    be `true`.
+    /// 5. Within active `members` under Phase-B, all devices sharing a normalized handle carry the
+    ///    exact same `member_id`, and distinct normalized handles carry distinct `member_id`s.
+    /// 6. No handle key in `retired_handles` overlaps any active member's normalized handle.
+    ///    (A retired handle's `member_id` value MAY match an active member's `member_id`, which
+    ///    occurs after `hogman member rename`.)
+    pub fn validate_identity_invariants(&self) -> Result<()> {
+        if let Some(ts) = self.handles_exhausted_at_unix
+            && ts <= 0
+        {
+            return Err(DagError::CanonicalCbor(format!(
+                "DirectorySnapshot.handles_exhausted_at_unix must be > 0, got {ts}"
+            )));
+        }
+
+        if self.retired_handles.len() > MAX_RETIRED_HANDLES {
+            return Err(DagError::CanonicalCbor(format!(
+                "DirectorySnapshot.retired_handles exceeds maximum of {MAX_RETIRED_HANDLES} entries (got {})",
+                self.retired_handles.len()
+            )));
+        }
+        for (handle, member_id) in &self.retired_handles {
+            let norm = normalize_member_handle(handle)?;
+            if norm != *handle {
+                return Err(DagError::CanonicalCbor(format!(
+                    "DirectorySnapshot.retired_handles handle {handle:?} is not canonically normalized"
+                )));
+            }
+            if *member_id == [0u8; MEMBER_ID_LEN] {
+                return Err(DagError::CanonicalCbor(format!(
+                    "DirectorySnapshot.retired_handles[{handle:?}] member_id must not be all-zero"
+                )));
+            }
+        }
+
+        let mut some_count = 0usize;
+        let mut none_count = 0usize;
+        for profile in self.members.values() {
+            match profile.member_id {
+                Some(id) => {
+                    if id == [0u8; MEMBER_ID_LEN] {
+                        return Err(DagError::CanonicalCbor(
+                            "MemberProfile.member_id must not be all-zero".to_owned(),
+                        ));
+                    }
+                    some_count += 1;
+                }
+                None => {
+                    none_count += 1;
+                }
+            }
+        }
+
+        if some_count > 0 && none_count > 0 {
+            return Err(DagError::CanonicalCbor(
+                "DirectorySnapshot.members cannot mix Some and None member_id values".to_owned(),
+            ));
+        }
+
+        if (!self.retired_handles.is_empty() || self.handles_exhausted_at_unix.is_some())
+            && !self.is_phase_b_identity_active()
+        {
+            return Err(DagError::CanonicalCbor(
+                "DirectorySnapshot cannot carry retired_handles or handles_exhausted_at_unix without active Phase-B member_ids"
+                    .to_owned(),
+            ));
+        }
+
+        if some_count > 0 {
+            let mut handle_to_mid: BTreeMap<String, [u8; MEMBER_ID_LEN]> = BTreeMap::new();
+            let mut mid_to_handle: BTreeMap<[u8; MEMBER_ID_LEN], String> = BTreeMap::new();
+            for profile in self.members.values() {
+                let norm_handle = normalize_member_handle(&profile.handle)?;
+                let mid = profile.member_id.expect("all members have Some(member_id)");
+                if let Some(&prev_mid) = handle_to_mid.get(&norm_handle) {
+                    if prev_mid != mid {
+                        return Err(DagError::CanonicalCbor(format!(
+                            "DirectorySnapshot active members with handle {norm_handle:?} have conflicting member_id values"
+                        )));
+                    }
+                } else {
+                    handle_to_mid.insert(norm_handle.clone(), mid);
+                }
+                if let Some(prev_handle) = mid_to_handle.get(&mid) {
+                    if *prev_handle != norm_handle {
+                        return Err(DagError::CanonicalCbor(format!(
+                            "DirectorySnapshot active members with distinct handles {prev_handle:?} and {norm_handle:?} share the same member_id"
+                        )));
+                    }
+                } else {
+                    mid_to_handle.insert(mid, norm_handle);
+                }
+            }
+
+            for retired_handle in self.retired_handles.keys() {
+                if handle_to_mid.contains_key(retired_handle) {
+                    return Err(DagError::CanonicalCbor(format!(
+                        "DirectorySnapshot handle {retired_handle:?} cannot appear in both active members and retired_handles"
+                    )));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Validates all human-readable display fields, optional `pen_slug_binding`,
+    /// `allowed_relay_urls`, `owner_ek`, and Layer-1 identity invariants in this snapshot.
     pub fn validate_display_fields(&self) -> Result<()> {
         validate_directory_display_str("pen_name", &self.pen_name)?;
         validate_directory_display_str("pen_slug", &self.pen_slug)?;
@@ -539,6 +775,7 @@ impl DirectorySnapshot {
             validate_x25519_public_key(&ek.ek_x25519)?;
             validate_mlkem_ek(&ek.ek_mlkem)?;
         }
+        self.validate_identity_invariants()?;
         Ok(())
     }
 
@@ -599,6 +836,8 @@ impl DirectorySnapshot {
 
 impl CanonicalCbor for DirectorySnapshot {
     fn to_cbor_value(&self) -> Result<Value> {
+        self.validate_identity_invariants()?;
+
         let mut members_arr = Vec::with_capacity(self.members.len());
         for (pk, profile) in &self.members {
             let mut item = CborMapBuilder::new();
@@ -634,6 +873,19 @@ impl CanonicalCbor for DirectorySnapshot {
             }
             None => None,
         };
+        let retired_val = if self.retired_handles.is_empty() {
+            None
+        } else {
+            let mut arr = Vec::with_capacity(self.retired_handles.len());
+            for (handle, member_id) in &self.retired_handles {
+                let mut item = CborMapBuilder::new();
+                item.insert(0, cbor_text(handle))
+                    .insert(1, cbor_bytes(member_id.as_slice()));
+                arr.push(item.build());
+            }
+            Some(Value::Array(arr))
+        };
+        let exhausted_val = self.handles_exhausted_at_unix.map(cbor_i64);
 
         let mut map = CborMapBuilder::new();
         map.insert(0, cbor_text(&self.pen_name))
@@ -642,7 +894,9 @@ impl CanonicalCbor for DirectorySnapshot {
             .insert(4, Value::Array(shares_arr))
             .insert_opt(5, binding_val)
             .insert_opt(6, relays_val)
-            .insert_opt(7, owner_ek_val);
+            .insert_opt(7, owner_ek_val)
+            .insert_opt(8, retired_val)
+            .insert_opt(9, exhausted_val);
         Ok(map.build())
     }
 
@@ -709,8 +963,54 @@ impl CanonicalCbor for DirectorySnapshot {
             None => None,
         };
 
+        let mut retired_handles = BTreeMap::new();
+        if let Some(retired_val) = r.take_optional(8) {
+            let items = crate::cbor::expect_array(retired_val)?;
+            if items.is_empty() {
+                return Err(DagError::CanonicalCbor(
+                    "DirectorySnapshot.retired_handles must be omitted when empty".to_owned(),
+                ));
+            }
+            if items.len() > MAX_RETIRED_HANDLES {
+                return Err(DagError::CanonicalCbor(format!(
+                    "DirectorySnapshot.retired_handles exceeds maximum of {MAX_RETIRED_HANDLES} entries (got {})",
+                    items.len()
+                )));
+            }
+            let mut prev_retired: Option<String> = None;
+            for item in items {
+                let mut ir = CborMapReader::new(item)?;
+                let handle = expect_text(ir.take_required(0)?)?.to_owned();
+                let member_id = expect_fixed_bytes::<MEMBER_ID_LEN>(ir.take_required(1)?)?;
+                ir.finish()?;
+                if let Some(ref prev) = prev_retired
+                    && handle.as_str() <= prev.as_str()
+                {
+                    return Err(DagError::CanonicalCbor(
+                        "DirectorySnapshot.retired_handles must be strictly sorted and unique"
+                            .to_owned(),
+                    ));
+                }
+                prev_retired = Some(handle.clone());
+                retired_handles.insert(handle, member_id);
+            }
+        }
+
+        let handles_exhausted_at_unix = match r.take_optional(9) {
+            Some(v) => {
+                let ts = expect_i64(v)?;
+                if ts <= 0 {
+                    return Err(DagError::CanonicalCbor(format!(
+                        "DirectorySnapshot.handles_exhausted_at_unix must be > 0, got {ts}"
+                    )));
+                }
+                Some(ts)
+            }
+            None => None,
+        };
+
         r.finish()?;
-        Ok(Self {
+        let snapshot = Self {
             pen_name,
             pen_slug,
             members,
@@ -718,7 +1018,11 @@ impl CanonicalCbor for DirectorySnapshot {
             pen_slug_binding,
             allowed_relay_urls,
             owner_ek,
-        })
+            retired_handles,
+            handles_exhausted_at_unix,
+        };
+        snapshot.validate_identity_invariants()?;
+        Ok(snapshot)
     }
 
     fn from_canonical_cbor(bytes: &[u8]) -> Result<Self> {

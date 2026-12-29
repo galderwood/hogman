@@ -214,6 +214,7 @@ impl ManifestFixture {
             MemberProfile {
                 handle: "owner".to_owned(),
                 device_name: "local-box".to_owned(),
+                member_id: None,
             },
         );
         dir.members.insert(
@@ -221,6 +222,7 @@ impl ManifestFixture {
             MemberProfile {
                 handle: "alice".to_owned(),
                 device_name: "laptop".to_owned(),
+                member_id: None,
             },
         );
         dir.members.insert(
@@ -228,6 +230,7 @@ impl ManifestFixture {
             MemberProfile {
                 handle: "bob".to_owned(),
                 device_name: "workstation".to_owned(),
+                member_id: None,
             },
         );
         dir.members.insert(
@@ -235,6 +238,7 @@ impl ManifestFixture {
             MemberProfile {
                 handle: "old".to_owned(),
                 device_name: "retired".to_owned(),
+                member_id: None,
             },
         );
 
@@ -1649,6 +1653,7 @@ async fn export_d56_rejects_inline_unix_socket_hostd_json_and_handles_ambiguous_
             MemberProfile {
                 handle: "alice".to_owned(),
                 device_name: "laptop".to_owned(),
+                member_id: None,
             },
         );
         store.upsert_pen(rec).unwrap();

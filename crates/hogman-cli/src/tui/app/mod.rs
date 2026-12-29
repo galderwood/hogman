@@ -131,6 +131,13 @@ pub enum DoorKnockResolution {
         entry_seq: u64,
         door_closed: bool,
     },
+    ApprovedOwnerOwnDevice {
+        pen_slug: String,
+        handle: String,
+        device_name: String,
+        entry_seq: u64,
+        door_closed: bool,
+    },
     ForwardedDeviceAdd {
         pen_slug: String,
         device_name: String,
@@ -149,12 +156,14 @@ pub enum AttachDoorOutcome {
 
 /// Hook interface decoupling the TUI event loop from door controllers.
 pub trait DoorController: fmt::Debug + Send {
-    /// Opens a Unified PO Box door for `pen_slug` with TTL `ttl_secs` (`1..=7d`) and `max_drops`.
+    /// Opens a Unified PO Box door for `pen_slug` with TTL `ttl_secs` (`1..=7d`), `max_drops`,
+    /// and optional `own_device` flag (`AddOwnDevice` signed with `sk_transport`, zero `HGO1` unlock).
     fn open<'a>(
         &'a mut self,
         pen_slug: &'a str,
         ttl_secs: i64,
         max_drops: u8,
+        own_device: bool,
     ) -> DoorFuture<'a, anyhow::Result<ActiveDoorView>>;
 
     /// Re-attaches live polling and reconstructs the `hgd1.` key for an existing persisted PO Box door.
@@ -205,6 +214,7 @@ pub(crate) enum KeyAction {
         pen_slug: String,
         ttl_secs: i64,
         max_drops: u8,
+        own_device: bool,
     },
     AttachDoor {
         pen_slug: String,

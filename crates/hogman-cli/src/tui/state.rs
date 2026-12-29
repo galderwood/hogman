@@ -862,6 +862,7 @@ pub enum ComposeField {
 pub enum ModalState {
     OpenDoorConfig {
         pen_slug: String,
+        local_is_owner: bool,
         door_kind: DoorKind,
         ttl_preset: DoorTtlPreset,
         error: Option<String>,

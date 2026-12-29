@@ -202,8 +202,8 @@ pub(super) fn render_modal(
         ModalState::OpenDoorConfig { pen_slug, .. } => (
             format!(" Open PO Box Door · {} ", sanitize_single_line(pen_slug)),
             theme.border_focus(),
-            66,
-            12,
+            72,
+            13,
         ),
         ModalState::OpenDoorAlreadyExists { pen_slug, .. } => (
             format!(" Door Already Open · {} ", sanitize_single_line(pen_slug)),
@@ -318,16 +318,40 @@ pub(super) fn render_modal(
 
     match modal {
         ModalState::OpenDoorConfig {
+            local_is_owner,
             door_kind,
             ttl_preset,
             error,
             ..
         } => {
-            let kind_desc = match door_kind {
-                DoorKind::JoinPen => "JoinPen (owner — streams knocks until closed)",
-                DoorKind::AddOwnDevice => "AddOwnDevice (member — single-use)",
-            };
-            body.push_kv("Kind:", kind_desc, theme.bright(), theme);
+            if *local_is_owner {
+                let is_friend = *door_kind == DoorKind::JoinPen;
+                let kind_spans = vec![
+                    Span::styled(format!("{:<14}", "Door for:"), theme.dim()),
+                    Span::styled(
+                        " [ Friend ] ",
+                        if is_friend { theme.bar() } else { theme.dim() },
+                    ),
+                    Span::styled(
+                        " [ Own Device ] ",
+                        if !is_friend { theme.bar() } else { theme.dim() },
+                    ),
+                    Span::styled(" (↑/↓ or Tab)", theme.dim()),
+                ];
+                body.push_wrapped(Line::from(kind_spans));
+                let kind_desc = match door_kind {
+                    DoorKind::JoinPen => "JoinPen (owner — streams knocks until closed)",
+                    DoorKind::AddOwnDevice => "AddOwnDevice (own device — single-use)",
+                };
+                body.push_kv("Mode:", kind_desc, theme.bright(), theme);
+            } else {
+                body.push_kv(
+                    "Kind:",
+                    "AddOwnDevice (member — single-use)",
+                    theme.bright(),
+                    theme,
+                );
+            }
             let mut ttl_spans = vec![Span::styled(format!("{:<14}", "Duration:"), theme.dim())];
             for preset in DoorTtlPreset::ALL {
                 let active = *ttl_preset == preset;
@@ -1042,8 +1066,16 @@ fn render_open_door_live_band(
             .map(|c| c.iter().collect::<String>())
             .collect()
     };
+    let is_owner_own_device = door.door_kind == DoorKind::AddOwnDevice
+        && state
+            .snapshot
+            .dashboard
+            .pens
+            .iter()
+            .any(|p| p.pen_slug == pen_slug && p.local_is_owner);
     let key_rows = u16::try_from(key_chunks.len()).unwrap_or(1);
-    let desired_h = 6u16.saturating_add(key_rows).min(area.height);
+    let base_rows: u16 = if is_owner_own_device { 7 } else { 6 };
+    let desired_h = base_rows.saturating_add(key_rows).min(area.height);
     let band_y = area
         .y
         .saturating_add(area.height.saturating_sub(desired_h) / 2);
@@ -1077,13 +1109,21 @@ fn render_open_door_live_band(
         format!("[DOOR OPEN · {role} · {pen} · {expires} · {buf_label}]"),
         theme.banner(),
     )));
-    lines.push(Line::from(vec![
-        Span::styled("Joining device runs: ", theme.dim()),
-        Span::styled("hogman knock", theme.bright()),
-        Span::styled(" (paste key at prompt, or ", theme.dim()),
-        Span::styled("hogman knock --stdin", theme.bright()),
-        Span::styled(")", theme.dim()),
-    ]));
+    if is_owner_own_device {
+        lines.push(Line::from(vec![
+            Span::styled("Other device runs: ", theme.dim()),
+            Span::styled("hogman knock --stdin", theme.bright()),
+            Span::styled(" (paste key; no handle needed)", theme.dim()),
+        ]));
+    } else {
+        lines.push(Line::from(vec![
+            Span::styled("Joining device runs: ", theme.dim()),
+            Span::styled("hogman knock", theme.bright()),
+            Span::styled(" (paste key at prompt, or ", theme.dim()),
+            Span::styled("hogman knock --stdin", theme.bright()),
+            Span::styled(")", theme.dim()),
+        ]));
+    }
 
     // Emit the 94-char `hgd1.` key starting at column `x = 0` with zero side padding or borders.
     for chunk in key_chunks {
@@ -1100,6 +1140,13 @@ fn render_open_door_live_band(
             "Width >= 94 cols — single unbroken line (drag-select or press [y] to copy)",
             theme.ok(),
         )));
+    }
+    if is_owner_own_device {
+        lines.push(Line::from(vec![
+            Span::styled("To host on that box: ", theme.dim()),
+            Span::styled("hogman server enable <handle> <device-name>", theme.bright()),
+            Span::styled(" (after approval)", theme.dim()),
+        ]));
     }
 
     lines.push(Line::from(vec![

@@ -1429,16 +1429,34 @@ fn share_list_line_and_folder_target_defaults_behave_cleanly() {
     );
     assert!(game_line.contains("[game (direct-only)]"));
 
+    let mut rnd = [0u8; 6];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let tmp = std::env::temp_dir().join(format!("hm-share-defaults-{}", hex::encode(rnd)));
+    let videos_dir = tmp.join("videos");
+    let drop_dir = tmp.join("drop");
+    let app_dir = tmp.join("app");
+    let some_folder_dir = tmp.join("some-folder");
+    for d in [&videos_dir, &drop_dir, &app_dir, &some_folder_dir] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+
     // Folder share defaults to `allow_directory_listing: true`, `download_only: false`, `trusted_site: false`.
-    let folder = super::share::infer_publish_target("/srv/videos", None, None, false, false)
-        .expect("folder target inferred");
+    let folder = super::share::infer_publish_target(
+        videos_dir.to_str().unwrap(),
+        None,
+        None,
+        false,
+        false,
+    )
+    .expect("folder target inferred");
     match folder {
         PublishShareTarget::Folder {
+            root_dir,
             allow_directory_listing,
             download_only,
             trusted_site,
-            ..
         } => {
+            assert_eq!(root_dir, videos_dir);
             assert!(allow_directory_listing);
             assert!(!download_only);
             assert!(!trusted_site);
@@ -1446,28 +1464,102 @@ fn share_list_line_and_folder_target_defaults_behave_cleanly() {
         other => panic!("expected Folder target, got {other:?}"),
     }
 
-    // Windows-style relative folder paths (`.\...` and `..\...`) infer Folder targets too
-    // (`FRIC-028`), so Windows fails fast with a clear unsupported-folder-share message.
-    for win_rel in [r".\some-folder", r"..\other-folder"] {
-        let inferred = super::share::infer_publish_target(win_rel, None, None, false, false)
-            .unwrap_or_else(|err| panic!("expected Folder target for {win_rel:?}, got {err}"));
+    // Relative `./some-folder` resolves cleanly against base_dir on all platforms, and `.\some-folder`
+    // resolves cleanly on Windows (preserving `FRIC-028` fail-fast even when nonexistent) while
+    // `..` parent traversal fails closed on every platform (`#6082`).
+    let rel_posix = super::share::infer_publish_target_with_base_dir(
+        "./some-folder",
+        None,
+        None,
+        false,
+        false,
+        false,
+        false,
+        &tmp,
+    )
+    .expect("./some-folder resolves cleanly against base_dir");
+    assert!(
+        matches!(rel_posix, PublishShareTarget::Folder { ref root_dir, .. } if *root_dir == some_folder_dir),
+        "expected resolved Folder target for ./some-folder, got {rel_posix:?}"
+    );
+
+    #[cfg(not(unix))]
+    {
+        let win_rel = super::share::infer_publish_target_with_base_dir(
+            r".\some-folder",
+            None,
+            None,
+            false,
+            false,
+            false,
+            false,
+            &tmp,
+        )
+        .expect(r".\some-folder must resolve to Folder target on Windows");
         assert!(
-            matches!(inferred, PublishShareTarget::Folder { .. }),
-            "expected Folder target for {win_rel:?}, got {inferred:?}"
+            matches!(win_rel, PublishShareTarget::Folder { ref root_dir, .. } if *root_dir == some_folder_dir),
+            "expected resolved Folder target for .\\some-folder, got {win_rel:?}"
+        );
+        let win_missing = super::share::infer_publish_target_with_base_dir(
+            r".\does-not-exist",
+            None,
+            None,
+            false,
+            false,
+            false,
+            false,
+            &tmp,
+        )
+        .expect(r".\does-not-exist must still infer Folder on Windows for FRIC-028 fail-fast");
+        assert!(matches!(win_missing, PublishShareTarget::Folder { .. }));
+    }
+    #[cfg(unix)]
+    {
+        let win_rel_err = super::share::infer_publish_target_with_base_dir(
+            r".\some-folder",
+            None,
+            None,
+            false,
+            false,
+            false,
+            false,
+            &tmp,
+        )
+        .expect_err(r"on Unix '\' is literal, so missing .\some-folder reports does not exist");
+        assert!(
+            win_rel_err.to_string().contains("does not exist"),
+            "unexpected error for .\\some-folder on Unix: {win_rel_err}"
+        );
+    }
+
+    for traversal in ["../other-folder", r"..\other-folder"] {
+        let err = super::share::infer_publish_target_with_base_dir(
+            traversal, None, None, false, false, false, false, &tmp,
+        )
+        .expect_err(".. traversal must fail closed");
+        assert!(
+            err.to_string().contains("must not contain '..'"),
+            "expected '..' rejection for {traversal:?}, got: {err}"
         );
     }
 
     // `--download-only` sets `download_only: true` on folder shares and fails on web/game shares.
-    let drop_folder = super::share::infer_publish_target("/srv/drop", None, None, true, false)
-        .expect("download-only folder target inferred");
+    let drop_folder = super::share::infer_publish_target(
+        drop_dir.to_str().unwrap(),
+        None,
+        None,
+        true,
+        false,
+    )
+    .expect("download-only folder target inferred");
     assert!(matches!(
         drop_folder,
         PublishShareTarget::Folder {
+            ref root_dir,
             allow_directory_listing: true,
             download_only: true,
             trusted_site: false,
-            ..
-        }
+        } if *root_dir == drop_dir
     ));
     assert!(
         super::share::infer_publish_target("http://127.0.0.1:8080", None, None, true, false)
@@ -1486,16 +1578,22 @@ fn share_list_line_and_folder_target_defaults_behave_cleanly() {
 
     // `--trusted-site` sets `trusted_site: true` (with `download_only: false`), fails on web/game
     // shares, and conflicts with `--download-only` at both CLI arg parsing and inference layers.
-    let trusted_folder = super::share::infer_publish_target("/srv/app", None, None, false, true)
-        .expect("trusted-site folder target inferred");
+    let trusted_folder = super::share::infer_publish_target(
+        app_dir.to_str().unwrap(),
+        None,
+        None,
+        false,
+        true,
+    )
+    .expect("trusted-site folder target inferred");
     assert!(matches!(
         trusted_folder,
         PublishShareTarget::Folder {
+            ref root_dir,
             allow_directory_listing: true,
             download_only: false,
             trusted_site: true,
-            ..
-        }
+        } if *root_dir == app_dir
     ));
     assert!(
         super::share::infer_publish_target("http://127.0.0.1:8080", None, None, false, true)
@@ -1512,7 +1610,8 @@ fn share_list_line_and_folder_target_defaults_behave_cleanly() {
         .is_err()
     );
     assert!(
-        super::share::infer_publish_target("/srv/app", None, None, true, true).is_err(),
+        super::share::infer_publish_target(app_dir.to_str().unwrap(), None, None, true, true)
+            .is_err(),
         "--download-only and --trusted-site must conflict"
     );
     assert!(
@@ -1520,13 +1619,15 @@ fn share_list_line_and_folder_target_defaults_behave_cleanly() {
             "hogman",
             "share",
             "site",
-            "/srv/site",
+            app_dir.to_str().unwrap(),
             "--download-only",
             "--trusted-site",
         ])
         .is_err(),
         "clap must reject --download-only combined with --trusted-site"
     );
+
+    let _ = std::fs::remove_dir_all(&tmp);
 
     // Legacy pre-v0.2.1 LocalShareSpec JSON omitting `download_only` MUST default `download_only`
     // to `true` and `trusted_site` to `false` so existing shares keep strict drop posture.
@@ -3289,13 +3390,14 @@ fn cli_share_name_validation_emits_plain_english_hints_for_paths_and_reserved_na
     super::share::validate_cli_share_name("my-app-1").unwrap();
 
     // Slash / path-like first arg explains `<name> <target>` order and `--pen`.
-    for bad_path in ["uqz9cy4k/shared", "/tmp/site", "./docs", "~/photos"] {
+    for bad_path in ["mypen/docs", "uqz9cy4k/shared", "/tmp/site", "./docs", "~/photos"] {
         let err = super::share::validate_cli_share_name(bad_path)
             .unwrap_err()
             .to_string();
         assert!(
-            err.contains("hogman share <name> /path/to/folder") && err.contains("--pen <pen>"),
-            "expected folder order + --pen hint for {bad_path:?}, got: {err}"
+            err.contains("hogman share <name> /path/to/folder")
+                && err.contains("hint: use --pen <pen> instead of <pen>/<name>"),
+            "expected folder order + exact --pen hint for {bad_path:?}, got: {err}"
         );
         assert!(
             !err.contains("^[a-z0-9]"),
@@ -4450,4 +4552,151 @@ fn clap_parses_events_subcommand_and_exposes_visible_help() {
         Commands::Events { pen } => assert_eq!(pen.as_deref(), Some("demo")),
         other => panic!("unexpected command: {other:?}"),
     }
+}
+
+#[test]
+fn share_relative_folder_resolution_symlinks_traversal_and_missing_hints() {
+    use crate::ops::PublishShareTarget;
+
+    let mut rnd = [0u8; 6];
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
+    let tmp = std::env::temp_dir().join(format!("hm-share-rel-{}", hex::encode(rnd)));
+    let myfolder = tmp.join("myfolder");
+    let nested = tmp.join("sub").join("nested");
+    std::fs::create_dir_all(&myfolder).unwrap();
+    std::fs::create_dir_all(&nested).unwrap();
+
+    // 1. Relative folder paths (`./myfolder`, `myfolder`, `.`, `./sub/./nested`) resolve lexically
+    //    to clean absolute PathBufs without calling canonicalize and pass `validate_folder_target` on Unix.
+    let cases = [
+        ("./myfolder", myfolder.clone()),
+        ("myfolder", myfolder.clone()),
+        (".", tmp.clone()),
+        ("./sub/./nested", nested.clone()),
+    ];
+    for (raw, expected) in cases {
+        let target = super::share::infer_publish_target_with_base_dir(
+            raw, None, None, false, false, false, false, &tmp,
+        )
+        .unwrap_or_else(|err| panic!("expected Folder target for {raw:?}, got: {err}"));
+        match target {
+            PublishShareTarget::Folder { root_dir, .. } => {
+                assert!(root_dir.is_absolute(), "resolved path must be absolute: {root_dir:?}");
+                assert_eq!(root_dir, expected, "unexpected resolved path for {raw:?}");
+                #[cfg(unix)]
+                {
+                    let policy = crate::ops::TargetValidationPolicy::default();
+                    crate::ops::validate_folder_target(&root_dir, &policy)
+                        .unwrap_or_else(|err| panic!("validate_folder_target failed for {raw:?} ({root_dir:?}): {err}"));
+                }
+            }
+            other => panic!("expected Folder target for {raw:?}, got {other:?}"),
+        }
+    }
+
+    // Bare existing folder still rejects `--identity-headers`.
+    assert!(
+        super::share::infer_publish_target_with_base_dir(
+            "myfolder", None, None, false, false, true, false, &tmp,
+        )
+        .is_err(),
+        "bare existing folder with --identity-headers must fail closed"
+    );
+
+    // Interior NUL fails closed.
+    assert!(
+        super::share::infer_publish_target_with_base_dir(
+            "./bad\0dir", None, None, false, false, false, false, &tmp,
+        )
+        .is_err(),
+        "interior NUL must fail closed"
+    );
+
+    // 2. Parent directory `..` traversal fails closed before joining on all platforms.
+    for traversal in ["..", "../sibling", "./a/../b", "/tmp/a/../b", r"..\sibling"] {
+        let err = super::share::infer_publish_target_with_base_dir(
+            traversal, None, None, false, false, false, false, &tmp,
+        )
+        .expect_err(".. traversal must fail closed");
+        assert!(
+            err.to_string().contains("must not contain '..'"),
+            "expected '..' rejection for {traversal:?}, got: {err}"
+        );
+    }
+
+    // 3. Relative symlinks are NOT canonicalized and still fail closed in `validate_folder_target`!
+    #[cfg(unix)]
+    {
+        let link = tmp.join("link-to-dir");
+        std::os::unix::fs::symlink(&myfolder, &link).unwrap();
+        let policy = crate::ops::TargetValidationPolicy::default();
+        for raw_link in ["./link-to-dir", "link-to-dir"] {
+            let target = super::share::infer_publish_target_with_base_dir(
+                raw_link, None, None, false, false, false, false, &tmp,
+            )
+            .unwrap_or_else(|err| panic!("symlink {raw_link:?} must reach validate_folder_target, got: {err}"));
+            match target {
+                PublishShareTarget::Folder { root_dir, .. } => {
+                    assert_eq!(
+                        root_dir, link,
+                        "symlink {raw_link:?} MUST NOT be canonicalized to target directory"
+                    );
+                    assert!(
+                        crate::ops::validate_folder_target(&root_dir, &policy).is_err(),
+                        "relative symlink {raw_link:?} MUST fail closed in validate_folder_target"
+                    );
+                }
+                other => panic!("expected Folder target for symlink {raw_link:?}, got {other:?}"),
+            }
+        }
+    }
+
+    // 4. Nonexistent explicit paths report `folder '...' does not exist` on Unix without creating
+    //    any directories; on non-Unix they still infer Folder so `run_share` fails fast (`FRIC-028`).
+    for missing in ["missing/dir", "./missing", r"a\b"] {
+        let res = super::share::infer_publish_target_with_base_dir(
+            missing, None, None, false, false, false, false, &tmp,
+        );
+        #[cfg(unix)]
+        {
+            let err = res.expect_err("nonexistent explicit path must fail on Unix");
+            let expected_msg = format!("folder '{missing}' does not exist");
+            assert!(
+                err.to_string().contains(&expected_msg),
+                "expected {expected_msg:?}, got: {err}"
+            );
+        }
+        #[cfg(not(unix))]
+        {
+            assert!(
+                matches!(res, Ok(PublishShareTarget::Folder { .. })),
+                "expected Folder target on non-Unix for FRIC-028 fail-fast ({missing:?}), got: {res:?}"
+            );
+        }
+    }
+    assert!(!tmp.join("missing").exists(), "must never auto-create missing/");
+    assert!(!tmp.join("a").exists(), "must never auto-create a/");
+
+    // 5. Unsupported URL schemes and nonexistent bare tokens still fail with `could not infer share type`.
+    for non_folder in ["ftp://host/path", "ws://127.0.0.1:8080/ws", "unknown-token"] {
+        let err = super::share::infer_publish_target_with_base_dir(
+            non_folder, None, None, false, false, false, false, &tmp,
+        )
+        .expect_err("non-HTTP URL / unknown token must fail closed");
+        assert!(
+            err.to_string().contains("could not infer share type"),
+            "expected 'could not infer share type' for {non_folder:?}, got: {err}"
+        );
+    }
+
+    // 6. `<pen>/<name>` share-name hint emits exact `hint: use --pen <pen> instead of <pen>/<name>`.
+    let name_err = super::share::validate_cli_share_name("mypen/docs")
+        .expect_err("<pen>/<name> must be rejected")
+        .to_string();
+    assert!(
+        name_err.contains("hint: use --pen <pen> instead of <pen>/<name>"),
+        "expected exact --pen hint for mypen/docs, got: {name_err}"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

@@ -4146,10 +4146,20 @@ fn phase0_centralized_keychain_factory_source_audit() {
         }
     }
 
-    let src_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    if !manifest_dir.is_dir() {
+        eprintln!("skipping source audit: relocated test binary without checkout");
+        return;
+    }
+    let src_root = manifest_dir.join("src");
     let state_dir = src_root.join("state");
     let mut files = Vec::new();
     visit_rs_files(&src_root, &mut files);
+    assert!(
+        !files.is_empty(),
+        "source audit must inspect at least one .rs file under {}",
+        src_root.display()
+    );
     files.sort();
 
     for path in files {

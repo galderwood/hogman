@@ -1671,7 +1671,12 @@ pub fn prod_after_inline_mod() {
 
     #[test]
     fn swinherd_5425_condition1_single_caller_asserted_self_dial_call_site() {
-        let cli_src_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        if !manifest_dir.is_dir() {
+            eprintln!("skipping source audit: relocated test binary without checkout");
+            return;
+        }
+        let cli_src_dir = manifest_dir.join("src");
         let mut files = Vec::new();
         collect_rs_files(&cli_src_dir, &mut files);
         files.sort();

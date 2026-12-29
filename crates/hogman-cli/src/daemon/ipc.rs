@@ -3644,6 +3644,10 @@ mod tests {
     fn validate_game_stream_listen_and_dial_requests_fail_closed() {
         let pk = Ed25519SecretKey::generate().unwrap().public_key();
         let gid = GroupId([0x42u8; 32]).to_hex();
+        #[cfg(unix)]
+        let abs_sock = PathBuf::from("/run/app.sock");
+        #[cfg(not(unix))]
+        let abs_sock = PathBuf::from(r"C:\run\app.sock");
 
         // GameConnect valid + normalization
         let v = validate_game_connect_fields(
@@ -3740,7 +3744,7 @@ mod tests {
                 gid.clone(),
                 "box-ssh".to_owned(),
                 Some("127.0.0.1:22".parse().unwrap()),
-                Some(PathBuf::from("/tmp/x.sock")),
+                Some(abs_sock.clone()),
                 vec![pk.to_hex()],
                 true,
                 false,
@@ -3837,7 +3841,7 @@ mod tests {
                 gid.clone(),
                 "id-api".to_owned(),
                 None,
-                Some(PathBuf::from("/run/app.sock")),
+                Some(abs_sock.clone()),
                 vec![pk.to_hex()],
                 false,
                 false,
@@ -3856,7 +3860,7 @@ mod tests {
                 gid.clone(),
                 "id-api".to_owned(),
                 None,
-                Some(PathBuf::from("/run/app.sock")),
+                Some(abs_sock.clone()),
                 vec![pk.to_hex()],
                 false,
                 false,
@@ -3875,7 +3879,7 @@ mod tests {
                 gid.clone(),
                 "id-api".to_owned(),
                 None,
-                Some(PathBuf::from("/run/app.sock")),
+                Some(abs_sock.clone()),
                 vec![pk.to_hex()],
                 false,
                 false,
@@ -3894,7 +3898,7 @@ mod tests {
                 gid.clone(),
                 "id-api".to_owned(),
                 None,
-                Some(PathBuf::from("/run/app.sock")),
+                Some(abs_sock.clone()),
                 vec![pk.to_hex()],
                 false,
                 false,
@@ -3913,7 +3917,7 @@ mod tests {
                 gid.clone(),
                 "id-api".to_owned(),
                 None,
-                Some(PathBuf::from("/run/app.sock")),
+                Some(abs_sock.clone()),
                 vec![pk.to_hex()],
                 false,
                 false,
@@ -3933,7 +3937,7 @@ mod tests {
                 gid.clone(),
                 "id-api".to_owned(),
                 None,
-                Some(PathBuf::from("/run/app.sock")),
+                Some(abs_sock.clone()),
                 vec![pk.to_hex()],
                 false,
                 false,
@@ -3952,7 +3956,7 @@ mod tests {
                 gid.clone(),
                 "id-api".to_owned(),
                 None,
-                Some(PathBuf::from("/run/app.sock")),
+                Some(abs_sock.clone()),
                 vec![pk.to_hex()],
                 false,
                 false,
@@ -3971,7 +3975,7 @@ mod tests {
                 gid.clone(),
                 "id-api".to_owned(),
                 None,
-                Some(PathBuf::from("/run/app.sock")),
+                Some(abs_sock.clone()),
                 vec![pk.to_hex()],
                 false,
                 false,
@@ -4018,7 +4022,7 @@ mod tests {
                 "box-ssh".to_owned(),
                 pk.to_hex(),
                 None,
-                Some(PathBuf::from("/run/app.sock")),
+                Some(abs_sock.clone()),
                 true,
                 false,
             )
@@ -4042,7 +4046,7 @@ mod tests {
                 "box-ssh".to_owned(),
                 pk.to_hex(),
                 Some("127.0.0.1:0".parse().unwrap()),
-                Some(PathBuf::from("/run/app.sock")),
+                Some(abs_sock),
                 false,
                 false,
             )

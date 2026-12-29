@@ -661,9 +661,15 @@ mod tests {
             .await
             .expect_err("must fail when hogman daemon is not running");
         let msg = err.to_string();
+        #[cfg(unix)]
         assert!(
             msg.contains("hogman daemon") && msg.contains("ipc.sock"),
             "error must clearly mention hogman daemon / ipc.sock, got: {msg}"
+        );
+        #[cfg(not(unix))]
+        assert!(
+            msg.contains("ipc.sock") && msg.contains("not yet supported"),
+            "non-Unix error must clearly mention ipc.sock / not yet supported, got: {msg}"
         );
         assert!(
             !state_dir.join(DAEMON_LOCK_FILE_NAME).exists() && !is_daemon_lock_held(&state_dir),

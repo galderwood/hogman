@@ -756,15 +756,25 @@ fn local_shares_file_json_parity_with_hostd_and_target_validation_ssrf_d92_symli
     assert!(validate_game_target(GameProtocol::Tcp, "8.8.8.8:25565", &policy).is_err());
     assert!(validate_game_target(GameProtocol::Tcp, "127.0.0.1:9443", &policy).is_err());
 
-    // 4. Folder target symlink rejection.
-    assert!(validate_folder_target(&real_folder, &policy).is_ok());
+    // 4. Folder target symlink rejection (Unix) and fail-closed non-Unix rejection.
     #[cfg(unix)]
     {
+        assert!(validate_folder_target(&real_folder, &policy).is_ok());
         let link = tmp.join("docs-link");
         std::os::unix::fs::symlink(&real_folder, &link).unwrap();
         assert!(
             validate_folder_target(&link, &policy).is_err(),
             "symlink folder share target MUST fail closed"
+        );
+    }
+    #[cfg(not(unix))]
+    {
+        let err = validate_folder_target(&real_folder, &policy)
+            .expect_err("folder shares must fail closed on non-Unix platforms");
+        assert!(
+            err.to_string()
+                .contains("not yet supported on non-Unix platforms"),
+            "unexpected non-Unix folder target error: {err}"
         );
     }
     let _ = std::fs::remove_dir_all(&tmp);

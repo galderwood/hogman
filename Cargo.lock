@@ -1686,6 +1686,9 @@ dependencies = [
 name = "hogman-win-proc"
 version = "0.2.14"
 dependencies = [
+ "blake3",
+ "hex",
+ "tokio",
  "windows-sys 0.61.2",
  "zeroize",
 ]

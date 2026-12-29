@@ -1,6 +1,6 @@
 [package]
 name = "hogman-win-proc"
-description = "Audited minimal Windows Win32 FFI wrapper for fail-closed same-SID loopback TCP/UDP peer verification, AppContainer/integrity enforcement, handle-based DACL management, and non-roaming local DPAPI hot-key protection"
+description = "Audited minimal Windows Win32 FFI wrapper for fail-closed same-SID loopback TCP/UDP and Named Pipe peer verification, AppContainer/integrity enforcement, handle-based DACL/MOTW/disk-space helpers, and non-roaming local DPAPI hot-key protection"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,9 +12,12 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+blake3.workspace = true
+hex.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+tokio.workspace = true
 windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
@@ -23,6 +26,7 @@ windows-sys = { workspace = true, features = [
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
+    "Win32_System_Pipes",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
 ] }

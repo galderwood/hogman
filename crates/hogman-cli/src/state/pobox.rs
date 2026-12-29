@@ -2660,7 +2660,6 @@ mod tests {
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
         dir
     }
 
@@ -2675,7 +2674,7 @@ mod tests {
         let dir = temp_store_dir("door-sweep");
         let store = ClientStore::open(dir.clone()).unwrap();
         let kc = open_device_keychains(&dir).unwrap();
-        let gid = GroupId::generate().unwrap();
+        let gid = GroupId([0x33; 32]);
 
         let expired = StoredDoorSecret {
             door_id: [0x11; POBOX_ID_LEN],
@@ -2699,6 +2698,10 @@ mod tests {
 
         // Debug representation must redact secrets.
         let dbg = format!("{expired:?}");
+        assert!(dbg.contains("door_dk: \"<redacted>\""));
+        assert!(dbg.contains("door_secret: \"<redacted>\""));
+        assert!(!dbg.contains(&hex::encode([0xAAu8; 32])));
+        assert!(!dbg.contains(&hex::encode([0xBBu8; 32])));
         assert!(!dbg.contains("bbbb"));
         assert!(!dbg.contains("aaaa"));
 

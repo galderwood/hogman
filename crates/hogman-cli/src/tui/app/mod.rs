@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::bail;
 use crossterm::cursor::Show;
+use hogman_dag::Ed25519PublicKey;
 use crossterm::event::{self, Event};
 #[cfg(not(windows))]
 use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
@@ -283,6 +284,11 @@ pub(crate) enum KeyAction {
         device_pubkey_hex: String,
         target_summary: String,
     },
+    KickMember {
+        pen_slug: String,
+        handle: String,
+        expected_pks: Vec<Ed25519PublicKey>,
+    },
     PublishShare {
         pen_slug: String,
         slug: String,
@@ -344,7 +350,8 @@ impl KeyAction {
             | Self::CommitOwnerDeviceAdd { pen_slug, .. }
             | Self::CommitJoinBackfill { pen_slug, .. }
             | Self::CommitOwnDeviceBackfill { pen_slug, .. }
-            | Self::KickDevice { pen_slug, .. } => Some(pen_slug.as_str()),
+            | Self::KickDevice { pen_slug, .. }
+            | Self::KickMember { pen_slug, .. } => Some(pen_slug.as_str()),
             Self::SendShout {
                 pen_slug,
                 pinned: true,
@@ -404,6 +411,10 @@ impl KeyAction {
                 Some("directory backfill"),
             )),
             Self::KickDevice { .. } => Some(("Revoking device...".to_owned(), Some("kick"))),
+            Self::KickMember { handle, .. } => Some((
+                format!("Revoking @{}...", sanitize_single_line(handle)),
+                Some("kick"),
+            )),
             Self::PublishShare { slug, .. } => Some((
                 format!("Publishing share '{}'...", sanitize_single_line(slug)),
                 Some("share publish"),

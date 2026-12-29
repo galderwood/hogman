@@ -1062,7 +1062,6 @@ async fn revoked_published_wakers_warnings_across_kick_sync_inbox_and_daemon_ded
         fx.pen_slug.clone(),
         Some(fx.waker.pk_device.to_hex()),
         None,
-        false,
         true,
         false,
         &mut kick_io,

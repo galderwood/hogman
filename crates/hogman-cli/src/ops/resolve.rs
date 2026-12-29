@@ -336,6 +336,36 @@ pub fn active_devices_for_handle(
     out
 }
 
+/// Lists all Layer-0-verified active devices in `state`, enriched with `DirectorySnapshot`
+/// profiles and sorted deterministically by `(handle, device_name, device_pubkey)`.
+pub fn list_active_device_candidates(
+    state: &AuthorityState,
+    dir: &DirectorySnapshot,
+) -> Vec<ResolvedDeviceCandidate> {
+    let mut out: Vec<ResolvedDeviceCandidate> = state
+        .active_devices()
+        .keys()
+        .copied()
+        .filter_map(|pk| build_candidate(state, dir, pk))
+        .collect();
+    out.sort_by(|a, b| {
+        a.handle
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .cmp(&b.handle.as_deref().unwrap_or("").to_ascii_lowercase())
+            .then_with(|| {
+                a.device_name
+                    .as_deref()
+                    .unwrap_or("")
+                    .to_ascii_lowercase()
+                    .cmp(&b.device_name.as_deref().unwrap_or("").to_ascii_lowercase())
+            })
+            .then_with(|| a.device_pubkey.cmp(&b.device_pubkey))
+    });
+    out
+}
+
 fn format_candidate_list(cands: &[ResolvedDeviceCandidate]) -> String {
     cands
         .iter()

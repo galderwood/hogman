@@ -22,7 +22,7 @@ use crate::ops::pobox::{
 };
 use crate::ops::pobox_door::{OwnerRequestAction, sweep_expired_doors, verify_typed_sas};
 use crate::ops::{
-    PenTarget, PublishHostShareRequest, kick_devices, load_device_hybrid_kem,
+    PenTarget, PublishHostShareRequest, kick_devices, kick_devices_checked, load_device_hybrid_kem,
     load_master_seed_readonly, load_or_unwrap_verified_pen_gmk, load_owner_secret_key,
     load_verified_pen_gmk, publish_host_share, remove_host_share, resolve_pen,
     sync_authority_state_from_registry, sync_pen_once, unix_now_secs,
@@ -422,6 +422,29 @@ pub fn evaluate_modal_confirmation(modal: &ModalState, raw_input: &str) -> Modal
                 ModalConfirmDecision::Invalid("Type y or KICK to revoke (Esc cancels).".to_owned())
             }
         }
+        ModalState::KickMember {
+            require_exact_kick, ..
+        } => {
+            if *require_exact_kick {
+                if trimmed == "KICK" {
+                    ModalConfirmDecision::Confirmed
+                } else {
+                    ModalConfirmDecision::Invalid(
+                        "Members with [HOST] devices require exact case-sensitive KICK (Esc cancels)."
+                            .to_owned(),
+                    )
+                }
+            } else if trimmed == "KICK"
+                || trimmed.eq_ignore_ascii_case("y")
+                || trimmed.eq_ignore_ascii_case("yes")
+            {
+                ModalConfirmDecision::Confirmed
+            } else {
+                ModalConfirmDecision::Invalid(
+                    "Type y or KICK to revoke all listed devices (Esc cancels).".to_owned(),
+                )
+            }
+        }
         ModalState::RemoveShare { .. } => {
             if trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes") {
                 ModalConfirmDecision::Confirmed
@@ -495,6 +518,81 @@ pub async fn execute_kick_device(
                     format!(
                         "Kicked {} (GMK epoch {})",
                         sanitize_single_line(&target_summary),
+                        out.gmk_epoch
+                    ),
+                )),
+                refresh_snapshot: true,
+                ..ActionReport::default()
+            }
+        }
+        Err(err) => {
+            let msg = format_safe_error("Kick failed", err);
+            ActionReport {
+                logs: vec![(LogLevel::Error, msg.clone())],
+                toast: Some((LogLevel::Error, msg)),
+                refresh_snapshot: true,
+                ..ActionReport::default()
+            }
+        }
+    }
+}
+
+/// Atomically revokes all expected active devices for `handle` in `pen_slug` with commit-time
+/// TOCTOU device-set and owner-handle verification (`#6372`, `#6374`).
+pub async fn execute_kick_member(
+    ctx: CommandContext,
+    pen_slug: String,
+    handle: String,
+    expected_pks: Vec<Ed25519PublicKey>,
+) -> ActionReport {
+    if expected_pks.is_empty() {
+        let msg = "No active devices to revoke.";
+        return ActionReport::error(msg, msg);
+    }
+    let (mut store, keychain) = match open_store_and_keychain(&ctx) {
+        Ok(pair) => pair,
+        Err(report) => return *report,
+    };
+    let rec = match resolve_pen(&store, &pen_slug) {
+        Ok(r) => r.clone(),
+        Err(err) => {
+            return ActionReport::error(
+                "Pen not found",
+                format_safe_error("Kick lookup failed", err),
+            );
+        }
+    };
+    if expected_pks.contains(&rec.device_pubkey) {
+        let msg = "Cannot kick this active owner device — use hogman recover";
+        return ActionReport::error(msg, msg);
+    }
+
+    match kick_devices_checked(
+        &mut store,
+        &keychain,
+        &pen_slug,
+        &expected_pks,
+        Some(&handle),
+        ctx.allow_insecure_http,
+    )
+    .await
+    {
+        Ok(out) => {
+            let count = out.revoked_devices.len();
+            let noun = if count == 1 { "device" } else { "devices" };
+            let safe_handle = sanitize_single_line(&handle);
+            let msg = format!(
+                "Revoked @{safe_handle} ({count} {noun}) in pen '{}' (seq={}, new gmk_epoch={}).",
+                sanitize_single_line(&out.pen_slug),
+                out.entry_seq,
+                out.gmk_epoch
+            );
+            ActionReport {
+                logs: vec![(LogLevel::Ok, msg)],
+                toast: Some((
+                    LogLevel::Ok,
+                    format!(
+                        "Kicked @{safe_handle} ({count} {noun}, GMK epoch {})",
                         out.gmk_epoch
                     ),
                 )),

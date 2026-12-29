@@ -1744,7 +1744,7 @@ async fn s1_kick_devices_refuses_owner_self_device_even_by_64_hex_and_cli_refuse
         );
     }
 
-    // 2. `hogman kick owner --all --yes` MUST be refused!
+    // 2. Whole-member `hogman kick owner --yes` MUST be refused!
     let mut io_yes = OpsScriptedIo::new([]);
     let err_all_yes = crate::cli::execute_kick_with_io(
         &fx.owner_dir,
@@ -1753,22 +1753,20 @@ async fn s1_kick_devices_refuses_owner_self_device_even_by_64_hex_and_cli_refuse
         "myfarm".to_owned(),
         Some("owner".to_owned()),
         None,
-        true,  // --all
         true,  // --yes
         false, // non-interactive
         &mut io_yes,
     )
     .await
-    .expect_err("kick <owner-handle> --all --yes must be refused");
+    .expect_err("whole-member kick <owner-handle> --yes must be refused");
     assert!(
-        err_all_yes
-            .to_string()
-            .contains("hogman kick owner --device <name>"),
-        "expected explicit --device guidance, got: {err_all_yes}"
+        err_all_yes.to_string().contains("@owner/<device>")
+            && err_all_yes.to_string().contains("hogman kick owner --device"),
+        "expected explicit secondary-device guidance, got: {err_all_yes}"
     );
 
-    // 3. Interactive `hogman kick owner --all` MUST also be refused!
-    let mut io_tty = OpsScriptedIo::new(["yes"]);
+    // 3. Interactive whole-member `hogman kick owner` MUST also be refused!
+    let mut io_tty = OpsScriptedIo::new(["KICK"]);
     let err_all_tty = crate::cli::execute_kick_with_io(
         &fx.owner_dir,
         true,
@@ -1776,18 +1774,16 @@ async fn s1_kick_devices_refuses_owner_self_device_even_by_64_hex_and_cli_refuse
         "myfarm".to_owned(),
         Some("owner".to_owned()),
         None,
-        true,  // --all
         false, // no --yes
         true,  // interactive
         &mut io_tty,
     )
     .await
-    .expect_err("interactive kick <owner-handle> --all must be refused");
+    .expect_err("interactive whole-member kick <owner-handle> must be refused");
     assert!(
-        err_all_tty
-            .to_string()
-            .contains("hogman kick owner --device <name>"),
-        "expected explicit --device guidance, got: {err_all_tty}"
+        err_all_tty.to_string().contains("@owner/<device>")
+            && err_all_tty.to_string().contains("hogman kick owner --device"),
+        "expected explicit secondary-device guidance, got: {err_all_tty}"
     );
 
     // Both owner devices MUST still be active!
@@ -1803,8 +1799,7 @@ async fn s1_kick_devices_refuses_owner_self_device_even_by_64_hex_and_cli_refuse
         false,
         "myfarm".to_owned(),
         Some("owner".to_owned()),
-        Some("owner-backup".to_owned()),
-        false,
+        Some(Some("owner-backup".to_owned())),
         true,
         false,
         &mut io_single,
@@ -3589,12 +3584,11 @@ async fn low_v021_joiner_device_name_error_and_kick_all_fails_closed_on_missing_
         Some("alice".to_owned()),
         None,
         true,
-        true,
         false,
         &mut io,
     )
     .await
-    .expect_err("kick --all MUST fail closed when owner_handle cannot be resolved from directory");
+    .expect_err("whole-member kick MUST fail closed when owner_handle cannot be resolved from directory");
     assert!(
         kick_err
             .to_string()
@@ -7445,6 +7439,714 @@ async fn recover_rotate_owner_preserves_phase_b_identity_retires_stripped_handle
         4,
         "failed Phase-B recovery plan must not mutate registry"
     );
+
+    fx.shutdown().await;
+}
+
+/// `v0.2.15` (`#6371`, `#6418`): Whole-member default flip, strict handle-only bare targeting
+/// (no bare device-name fallback), leading `@` stripping, `@handle/device` / `--device <name|hex>`
+/// / `<64-hex>` single-device resolution, and fail-closed conflict errors.
+#[tokio::test]
+async fn v0215_kick_whole_member_default_handle_only_and_single_device_selectors() {
+    let fx = LivePenFixture::setup(false).await;
+    let (alice1_dir, alice1_pk, _) = fx
+        .enroll_device(
+            "alice1",
+            "alice",
+            "alice-laptop",
+            false,
+            None,
+            ApproveCommitOptions::default(),
+        )
+        .await;
+    let (_alice2_dir, alice2_pk, _) = fx
+        .enroll_additional_device(&alice1_dir, "alice2", "alice-phone")
+        .await;
+    let (_carol_dir, carol_pk, _) = fx
+        .enroll_device(
+            "carol1",
+            "carol",
+            "workstation",
+            false,
+            None,
+            ApproveCommitOptions::default(),
+        )
+        .await;
+    let (_dave_dir, dave_pk, _) = fx
+        .enroll_device(
+            "dave1",
+            "dave",
+            "workstation",
+            false,
+            None,
+            ApproveCommitOptions::default(),
+        )
+        .await;
+    let (eve1_dir, eve1_pk, _) = fx
+        .enroll_device(
+            "eve1",
+            "eve",
+            "eve-mac",
+            false,
+            None,
+            ApproveCommitOptions::default(),
+        )
+        .await;
+    let (_eve2_dir, eve2_pk, _) = fx
+        .enroll_additional_device(&eve1_dir, "eve2", "eve-ipad")
+        .await;
+
+    // 1. Bare device name (`alice-laptop`) MUST fail closed with actionable `@alice/alice-laptop` hint!
+    let mut io = OpsScriptedIo::new([]);
+    let dev_err = crate::cli::execute_kick_with_io(
+        &fx.owner_dir,
+        true,
+        false,
+        "myfarm".to_owned(),
+        Some("alice-laptop".to_owned()),
+        None,
+        true,
+        false,
+        &mut io,
+    )
+    .await
+    .expect_err("bare device name MUST fail closed instead of silently kicking");
+    let dev_msg = dev_err.to_string();
+    assert!(
+        dev_msg.contains("no member handle 'alice-laptop'")
+            && dev_msg.contains("@alice/alice-laptop")
+            && dev_msg.contains("hogman kick alice --device alice-laptop"),
+        "expected helpful @alice/alice-laptop hint, got: {dev_msg}"
+    );
+    assert!(
+        fx.registry
+            .authority_state(fx.group_id)
+            .unwrap()
+            .active_devices()
+            .contains_key(&alice1_pk)
+    );
+
+    // 2. Bare shared device name (`workstation`) MUST fail closed listing both matching devices!
+    let ambig_err = crate::cli::execute_kick_with_io(
+        &fx.owner_dir,
+        true,
+        false,
+        "myfarm".to_owned(),
+        Some("workstation".to_owned()),
+        None,
+        true,
+        false,
+        &mut io,
+    )
+    .await
+    .expect_err("bare shared device name must fail closed");
+    let ambig_msg = ambig_err.to_string();
+    assert!(
+        ambig_msg.contains("@carol/workstation") && ambig_msg.contains("@dave/workstation"),
+        "expected both matching @handle/device hints, got: {ambig_msg}"
+    );
+
+    // 3. Bare active owner device name (`owner-box`) fails closed pointing to `hogman recover`!
+    let owner_dev_err = crate::cli::execute_kick_with_io(
+        &fx.owner_dir,
+        true,
+        false,
+        "myfarm".to_owned(),
+        Some("owner-box".to_owned()),
+        None,
+        true,
+        false,
+        &mut io,
+    )
+    .await
+    .expect_err("bare owner device name must fail closed");
+    assert!(
+        owner_dev_err.to_string().contains("hogman recover"),
+        "unexpected owner-box bare error: {owner_dev_err}"
+    );
+
+    // 4. Conflict errors: `@handle/device` + `--device`, `<64-hex>` + `--device`, double `@`, bad slashes!
+    for (target, device) in [
+        (Some("@alice/alice-laptop".to_owned()), Some(None)),
+        (
+            Some("@alice/alice-laptop".to_owned()),
+            Some(Some("alice-phone".to_owned())),
+        ),
+        (Some(alice1_pk.to_hex()), Some(None)),
+        (
+            Some(alice1_pk.to_hex()),
+            Some(Some("alice-laptop".to_owned())),
+        ),
+        (Some("@@alice".to_owned()), None),
+        (Some("@alice/laptop/extra".to_owned()), None),
+        (Some("alice/".to_owned()), None),
+        (Some("/alice-laptop".to_owned()), None),
+    ] {
+        assert!(
+            crate::cli::execute_kick_with_io(
+                &fx.owner_dir,
+                true,
+                false,
+                "myfarm".to_owned(),
+                target.clone(),
+                device.clone(),
+                true,
+                false,
+                &mut io,
+            )
+            .await
+            .is_err(),
+            "conflicting/invalid target={target:?} device={device:?} must fail closed"
+        );
+    }
+
+    // 5. Single-device `@alice/alice-laptop` (interactive `[y/N]`) revokes ONLY `alice-laptop`!
+    let mut io_single = OpsScriptedIo::new(["y"]);
+    crate::cli::execute_kick_with_io(
+        &fx.owner_dir,
+        true,
+        false,
+        "myfarm".to_owned(),
+        Some("@alice/alice-laptop".to_owned()),
+        None,
+        false,
+        true,
+        &mut io_single,
+    )
+    .await
+    .expect("@alice/alice-laptop must succeed");
+    assert!(io_single.output.contains("@alice"));
+    assert!(io_single.output.contains("alice-laptop"));
+    assert!(io_single.output.contains("[y/N]"));
+    let st1 = fx.registry.authority_state(fx.group_id).unwrap();
+    assert!(!st1.active_devices().contains_key(&alice1_pk));
+    assert!(st1.active_devices().contains_key(&alice2_pk));
+
+    // 6. Single-device `alice --device <16-hex-prefix> --yes` revokes ONLY `alice-phone`!
+    let alice2_prefix = alice2_pk.to_hex()[..16].to_owned();
+    crate::cli::execute_kick_with_io(
+        &fx.owner_dir,
+        true,
+        false,
+        "myfarm".to_owned(),
+        Some("alice".to_owned()),
+        Some(Some(alice2_prefix)),
+        true,
+        false,
+        &mut io,
+    )
+    .await
+    .expect("alice --device <16-hex-prefix> must succeed");
+    assert!(
+        !fx.registry
+            .authority_state(fx.group_id)
+            .unwrap()
+            .active_devices()
+            .contains_key(&alice2_pk)
+    );
+
+    // 7. Bare whole-member kick with leading `@` (`@EVE`) revokes ALL 2 devices atomically in 1 op!
+    let seq_before_eve = fx.registry.authority_state(fx.group_id).unwrap().head_seq();
+    let gmk_before_eve = fx.registry.authority_state(fx.group_id).unwrap().gmk_epoch();
+    let mut io_eve = OpsScriptedIo::new(["y"]);
+    crate::cli::execute_kick_with_io(
+        &fx.owner_dir,
+        true,
+        false,
+        "myfarm".to_owned(),
+        Some("@EVE".to_owned()),
+        None,
+        false,
+        true,
+        &mut io_eve,
+    )
+    .await
+    .expect("interactive whole-member kick @EVE must revoke all devices");
+    assert!(io_eve.output.contains("@eve"));
+    assert!(io_eve.output.contains("2 active devices"));
+    assert!(io_eve.output.contains("eve-mac"));
+    assert!(io_eve.output.contains("eve-ipad"));
+    let st_eve = fx.registry.authority_state(fx.group_id).unwrap();
+    assert_eq!(st_eve.head_seq(), seq_before_eve + 1);
+    assert_eq!(st_eve.gmk_epoch(), gmk_before_eve + 1);
+    assert!(!st_eve.active_devices().contains_key(&eve1_pk));
+    assert!(!st_eve.active_devices().contains_key(&eve2_pk));
+
+    // 8. Exact `<64-hex>` revokes ONLY `carol` (leaving `dave` active)!
+    crate::cli::execute_kick_with_io(
+        &fx.owner_dir,
+        true,
+        false,
+        "myfarm".to_owned(),
+        Some(carol_pk.to_hex()),
+        None,
+        true,
+        false,
+        &mut io,
+    )
+    .await
+    .expect("exact 64-hex kick must succeed");
+    let st_final = fx.registry.authority_state(fx.group_id).unwrap();
+    assert!(!st_final.active_devices().contains_key(&carol_pk));
+    assert!(st_final.active_devices().contains_key(&dave_pk));
+
+    fx.shutdown().await;
+}
+
+/// `v0.2.15` (`#6371`, `#6418`): Interactive `--device` picker (`hogman kick <handle> --device`),
+/// non-TTY fail-closed device listing, invalid-choice rejection, and owner secondary-device
+/// picker excluding active owner device + requiring typed `KICK`.
+#[tokio::test]
+async fn v0215_kick_interactive_device_picker_tty_non_tty_and_owner_secondary() {
+    let fx = LivePenFixture::setup(false).await;
+    let (alice1_dir, alice1_pk, _) = fx
+        .enroll_device(
+            "alice1",
+            "alice",
+            "alice-laptop",
+            false,
+            None,
+            ApproveCommitOptions::default(),
+        )
+        .await;
+    let (_alice2_dir, alice2_pk, _) = fx
+        .enroll_additional_device(&alice1_dir, "alice2", "alice-nas")
+        .await;
+    // Promote `alice-nas` to `[HOST]` so picker displays `[HOST]` and escalates confirmation!
+    {
+        let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
+        let kc = open_device_keychains(&fx.owner_dir).unwrap();
+        crate::ops::server_enable(&mut store, &kc, "myfarm", alice2_pk, false, true)
+            .await
+            .expect("promote alice-nas to host");
+    }
+    let (_owner2_dir, owner2_pk, _) = fx
+        .enroll_additional_device(&fx.owner_dir, "owner2", "owner-backup")
+        .await;
+
+    // 1. Non-TTY bare `--device` MUST fail closed listing `@alice/alice-laptop` and `@alice/alice-nas`!
+    let mut io_nontty = OpsScriptedIo::new([]);
+    let nontty_err = crate::cli::execute_kick_with_io(
+        &fx.owner_dir,
+        true,
+        false,
+        "myfarm".to_owned(),
+        Some("alice".to_owned()),
+        Some(None), // bare `--device`
+        true,       // even with --yes!
+        false,      // non-TTY
+        &mut io_nontty,
+    )
+    .await
+    .expect_err("non-TTY bare --device must fail closed");
+    let nontty_msg = nontty_err.to_string();
+    assert!(
+        nontty_msg.contains("@alice/alice-laptop")
+            && nontty_msg.contains("@alice/alice-nas")
+            && nontty_msg.contains("[HOST]")
+            && nontty_msg.contains("--device <name>"),
+        "expected non-TTY listing with @alice/<dev> and --device hint, got: {nontty_msg}"
+    );
+
+    // 2. TTY bare `--device` rejects invalid / out-of-range / empty / EOF selections fail-closed!
+    for bad_input in [vec!["0"], vec!["3"], vec!["abc"], vec![""], vec![]] {
+        let mut bad_io = OpsScriptedIo::new(bad_input.clone());
+        assert!(
+            crate::cli::execute_kick_with_io(
+                &fx.owner_dir,
+                true,
+                false,
+                "myfarm".to_owned(),
+                Some("alice".to_owned()),
+                Some(None),
+                false,
+                true,
+                &mut bad_io,
+            )
+            .await
+            .is_err(),
+            "picker input {bad_input:?} must fail closed"
+        );
+    }
+    let st_still = fx.registry.authority_state(fx.group_id).unwrap();
+    assert!(st_still.active_devices().contains_key(&alice1_pk));
+    assert!(st_still.active_devices().contains_key(&alice2_pk));
+
+    // 3. TTY picker selects #2 (`alice-nas`, `[HOST]`): typing `y` cancels; exact `KICK` revokes ONLY `alice-nas`!
+    let mut io_pick_cancel = OpsScriptedIo::new(["2", "y"]);
+    assert!(
+        crate::cli::execute_kick_with_io(
+            &fx.owner_dir,
+            true,
+            false,
+            "myfarm".to_owned(),
+            Some("alice".to_owned()),
+            Some(None),
+            false,
+            true,
+            &mut io_pick_cancel,
+        )
+        .await
+        .is_err(),
+        "picking [HOST] device and answering 'y' must cancel"
+    );
+    assert!(io_pick_cancel.output.contains("1. alice-laptop"));
+    assert!(io_pick_cancel.output.contains("2. alice-nas"));
+    assert!(io_pick_cancel.output.contains("[HOST]"));
+    assert!(io_pick_cancel.output.contains("Type KICK"));
+    assert!(
+        fx.registry
+            .authority_state(fx.group_id)
+            .unwrap()
+            .active_devices()
+            .contains_key(&alice2_pk)
+    );
+
+    let mut io_pick_ok = OpsScriptedIo::new(["2", "KICK"]);
+    crate::cli::execute_kick_with_io(
+        &fx.owner_dir,
+        true,
+        false,
+        "myfarm".to_owned(),
+        Some("alice".to_owned()),
+        Some(None),
+        false,
+        true,
+        &mut io_pick_ok,
+    )
+    .await
+    .expect("picking [HOST] device #2 and typing exact KICK must succeed");
+    let st_after_pick = fx.registry.authority_state(fx.group_id).unwrap();
+    assert!(!st_after_pick.active_devices().contains_key(&alice2_pk));
+    assert!(st_after_pick.active_devices().contains_key(&alice1_pk));
+
+    // 4. TTY `hogman kick owner --device`: MUST filter out active `owner-box`, show ONLY
+    //    `1. owner-backup [OWNER-HANDLE]`, reject `y`, and revoke `owner-backup` on exact `KICK`!
+    let mut io_own_cancel = OpsScriptedIo::new(["1", "y"]);
+    assert!(
+        crate::cli::execute_kick_with_io(
+            &fx.owner_dir,
+            true,
+            false,
+            "myfarm".to_owned(),
+            Some("owner".to_owned()),
+            Some(None),
+            false,
+            true,
+            &mut io_own_cancel,
+        )
+        .await
+        .is_err(),
+        "owner-handle secondary device must require exact KICK, not y"
+    );
+    assert!(
+        !io_own_cancel.output.contains("owner-box"),
+        "picker for owner handle MUST exclude active owner device: {}",
+        io_own_cancel.output
+    );
+    assert!(io_own_cancel.output.contains("1. owner-backup"));
+    assert!(io_own_cancel.output.contains("[OWNER-HANDLE]"));
+    assert!(io_own_cancel.output.contains("Type KICK"));
+
+    let mut io_own_ok = OpsScriptedIo::new(["1", "KICK"]);
+    crate::cli::execute_kick_with_io(
+        &fx.owner_dir,
+        true,
+        false,
+        "myfarm".to_owned(),
+        Some("owner".to_owned()),
+        Some(None),
+        false,
+        true,
+        &mut io_own_ok,
+    )
+    .await
+    .expect("picking owner secondary device + exact KICK must succeed");
+    let st_own_end = fx.registry.authority_state(fx.group_id).unwrap();
+    assert!(!st_own_end.active_devices().contains_key(&owner2_pk));
+    assert!(st_own_end.active_devices().contains_key(&fx.owner_dev_pk));
+
+    // 5. With zero remaining secondary owner devices, `hogman kick owner --device` fails cleanly,
+    //    and `@owner/owner-box` hits the active owner device hard-block!
+    let mut io_none = OpsScriptedIo::new([]);
+    let no_sec_err = crate::cli::execute_kick_with_io(
+        &fx.owner_dir,
+        true,
+        false,
+        "myfarm".to_owned(),
+        Some("owner".to_owned()),
+        Some(None),
+        false,
+        true,
+        &mut io_none,
+    )
+    .await
+    .expect_err("owner --device with 0 secondaries must fail closed");
+    assert!(
+        no_sec_err.to_string().contains("no secondary devices")
+            && no_sec_err.to_string().contains("hogman recover"),
+        "unexpected no-secondaries error: {no_sec_err}"
+    );
+
+    let self_slash_err = crate::cli::execute_kick_with_io(
+        &fx.owner_dir,
+        true,
+        false,
+        "myfarm".to_owned(),
+        Some("@owner/owner-box".to_owned()),
+        None,
+        true,
+        false,
+        &mut io_none,
+    )
+    .await
+    .expect_err("@owner/owner-box must hit active owner device hard-block");
+    assert!(
+        self_slash_err
+            .to_string()
+            .contains("cannot kick the active owner device; use 'hogman recover'"),
+        "unexpected @owner/owner-box error: {self_slash_err}"
+    );
+
+    fx.shutdown().await;
+}
+
+/// `v0.2.15` (`#6372`, `#6374`, `RT-4`): Typed `KICK` escalation on whole-member kick containing
+/// any `[HOST]` device, plus commit-time TOCTOU drift abort both directly (`kick_devices_checked`)
+/// and mid-prompt inside `execute_kick_with_io` when a new device joins before commit!
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn v0215_kick_typed_kick_escalation_and_commit_time_toctou_drift_abort() {
+    let fx = LivePenFixture::setup(false).await;
+
+    // 1. Whole-member kick of `@bob` (1 non-host + 1 `[HOST]`) requires exact `KICK`!
+    let (bob1_dir, bob1_pk, _) = fx
+        .enroll_device(
+            "bob1",
+            "bob",
+            "bob-laptop",
+            false,
+            None,
+            ApproveCommitOptions::default(),
+        )
+        .await;
+    let (_bob2_dir, bob2_pk, _) = fx
+        .enroll_additional_device(&bob1_dir, "bob2", "bob-nas")
+        .await;
+    {
+        let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
+        let kc = open_device_keychains(&fx.owner_dir).unwrap();
+        crate::ops::server_enable(&mut store, &kc, "myfarm", bob2_pk, false, true)
+            .await
+            .expect("promote bob-nas to host");
+    }
+
+    for rejected_reply in ["y", "yes", "kick", ""] {
+        let mut io_rej = OpsScriptedIo::new([rejected_reply]);
+        assert!(
+            crate::cli::execute_kick_with_io(
+                &fx.owner_dir,
+                true,
+                false,
+                "myfarm".to_owned(),
+                Some("bob".to_owned()),
+                None,
+                false,
+                true,
+                &mut io_rej,
+            )
+            .await
+            .is_err(),
+            "whole-member kick with [HOST] device must reject reply {rejected_reply:?}"
+        );
+        assert!(io_rej.output.contains("@bob"));
+        assert!(io_rej.output.contains("2 active devices"));
+        assert!(io_rej.output.contains("bob-laptop"));
+        assert!(io_rej.output.contains("bob-nas"));
+        assert!(io_rej.output.contains("[HOST]"));
+        assert!(io_rej.output.contains("Type KICK"));
+    }
+    let st_bob_pre = fx.registry.authority_state(fx.group_id).unwrap();
+    assert!(st_bob_pre.active_devices().contains_key(&bob1_pk));
+    assert!(st_bob_pre.active_devices().contains_key(&bob2_pk));
+
+    let mut io_bob_ok = OpsScriptedIo::new(["KICK"]);
+    crate::cli::execute_kick_with_io(
+        &fx.owner_dir,
+        true,
+        false,
+        "myfarm".to_owned(),
+        Some("bob".to_owned()),
+        None,
+        false,
+        true,
+        &mut io_bob_ok,
+    )
+    .await
+    .expect("exact KICK must atomically revoke both of bob's devices");
+    let st_bob_post = fx.registry.authority_state(fx.group_id).unwrap();
+    assert_eq!(st_bob_post.head_seq(), st_bob_pre.head_seq() + 1);
+    assert!(!st_bob_post.active_devices().contains_key(&bob1_pk));
+    assert!(!st_bob_post.active_devices().contains_key(&bob2_pk));
+
+    // 2. Direct commit-time TOCTOU check (`kick_devices_checked`): concurrent device JOIN aborts!
+    let (alice1_dir, alice1_pk, _) = fx
+        .enroll_device(
+            "alice1",
+            "alice",
+            "alice-mac",
+            false,
+            None,
+            ApproveCommitOptions::default(),
+        )
+        .await;
+    // Simulate: prompt showed only `[alice1_pk]`, then `alice2_pk` joins before commit!
+    let (_alice2_dir, alice2_pk, _) = fx
+        .enroll_additional_device(&alice1_dir, "alice2", "alice-phone")
+        .await;
+    let seq_before_toctou = fx.registry.authority_state(fx.group_id).unwrap().head_seq();
+    let gmk_before_toctou = fx
+        .registry
+        .authority_state(fx.group_id)
+        .unwrap()
+        .gmk_epoch();
+    {
+        let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
+        let kc = open_device_keychains(&fx.owner_dir).unwrap();
+        let drift_err = crate::ops::kick_devices_checked(
+            &mut store,
+            &kc,
+            "myfarm",
+            &[alice1_pk],
+            Some("alice"),
+            true,
+        )
+        .await
+        .expect_err("kick_devices_checked MUST abort when a new device joined mid-confirmation");
+        assert!(
+            drift_err
+                .to_string()
+                .contains("active devices for '@alice' changed while awaiting confirmation (expected 1, now 2)"),
+            "unexpected TOCTOU join drift error: {drift_err}"
+        );
+    }
+    let st_after_join_drift = fx.registry.authority_state(fx.group_id).unwrap();
+    assert_eq!(st_after_join_drift.head_seq(), seq_before_toctou);
+    assert_eq!(st_after_join_drift.gmk_epoch(), gmk_before_toctou);
+    assert!(st_after_join_drift.active_devices().contains_key(&alice1_pk));
+    assert!(st_after_join_drift.active_devices().contains_key(&alice2_pk));
+
+    // 3. Direct commit-time TOCTOU check: concurrent device SHRINK (revocation) also aborts!
+    {
+        let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
+        let kc = open_device_keychains(&fx.owner_dir).unwrap();
+        crate::ops::kick_devices(&mut store, &kc, "myfarm", &[alice2_pk], true)
+            .await
+            .expect("revoke alice2 concurrently");
+        let seq_mid = fx.registry.authority_state(fx.group_id).unwrap().head_seq();
+        let shrink_err = crate::ops::kick_devices_checked(
+            &mut store,
+            &kc,
+            "myfarm",
+            &[alice1_pk, alice2_pk],
+            Some("alice"),
+            true,
+        )
+        .await
+        .expect_err("kick_devices_checked MUST abort when device set shrunk mid-confirmation");
+        assert!(
+            shrink_err
+                .to_string()
+                .contains("active devices for '@alice' changed while awaiting confirmation (expected 2, now 1)"),
+            "unexpected TOCTOU shrink drift error: {shrink_err}"
+        );
+        assert_eq!(
+            fx.registry.authority_state(fx.group_id).unwrap().head_seq(),
+            seq_mid
+        );
+        assert!(
+            fx.registry
+                .authority_state(fx.group_id)
+                .unwrap()
+                .active_devices()
+                .contains_key(&alice1_pk)
+        );
+    }
+
+    // 4. End-to-end mid-prompt TOCTOU through `execute_kick_with_io`: enroll `frank-phone`
+    //    DURING `io.read_line()` right before the operator answers `"y"`!
+    let (frank1_dir, frank1_pk, _) = fx
+        .enroll_device(
+            "frank1",
+            "frank",
+            "frank-mac",
+            false,
+            None,
+            ApproveCommitOptions::default(),
+        )
+        .await;
+
+    struct MidPromptJoinIo<'a> {
+        fx: &'a LivePenFixture,
+        frank1_dir: PathBuf,
+        joined_pk: Option<hogman_dag::Ed25519PublicKey>,
+        prompts: String,
+        output: String,
+    }
+
+    impl crate::cli::ApprovePromptIo for MidPromptJoinIo<'_> {
+        fn write_prompt(&mut self, text: &str) -> std::io::Result<()> {
+            self.prompts.push_str(text);
+            Ok(())
+        }
+        fn read_line(&mut self) -> std::io::Result<Option<String>> {
+            let fx = self.fx;
+            let frank1_dir = self.frank1_dir.clone();
+            let (_dir2, pk2, _) = tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(fx.enroll_additional_device(
+                    &frank1_dir,
+                    "frank2",
+                    "frank-phone",
+                ))
+            });
+            self.joined_pk = Some(pk2);
+            Ok(Some("y\n".to_owned()))
+        }
+        fn write_output(&mut self, text: &str) -> std::io::Result<()> {
+            self.output.push_str(text);
+            Ok(())
+        }
+    }
+
+    let mut race_io = MidPromptJoinIo {
+        fx: &fx,
+        frank1_dir,
+        joined_pk: None,
+        prompts: String::new(),
+        output: String::new(),
+    };
+    let race_err = crate::cli::execute_kick_with_io(
+        &fx.owner_dir,
+        true,
+        false,
+        "myfarm".to_owned(),
+        Some("frank".to_owned()),
+        None,
+        false,
+        true,
+        &mut race_io,
+    )
+    .await
+    .expect_err("mid-prompt concurrent device join MUST abort execute_kick_with_io fail-closed");
+    let frank2_pk = race_io.joined_pk.expect("frank2 enrolled during prompt");
+    assert!(
+        race_err
+            .to_string()
+            .contains("active devices for '@frank' changed while awaiting confirmation (expected 1, now 2)"),
+        "unexpected end-to-end TOCTOU race error: {race_err}"
+    );
+    let st_race = fx.registry.authority_state(fx.group_id).unwrap();
+    assert!(st_race.active_devices().contains_key(&frank1_pk));
+    assert!(st_race.active_devices().contains_key(&frank2_pk));
 
     fx.shutdown().await;
 }

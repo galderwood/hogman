@@ -234,22 +234,18 @@ pub enum Commands {
         offline: bool,
     },
 
-    /// Revoke a device from a pen (Owner operation rotating `GMK` and posting `RevokeDevice` atomically).
+    /// Revoke all active devices of a member (or a single device via `@handle/device`, `--device`, or 64-hex pubkey).
     Kick {
         /// Pen slug (required when multiple active pens exist).
         #[arg(long)]
         pen: Option<String>,
 
-        /// Target member handle, unique machine name, or 64-hex `device_pubkey`.
+        /// Target member handle (`alice` / `@alice`), single device (`@alice/laptop`), or 64-hex `device_pubkey`.
         target: Option<String>,
 
-        /// Narrow a multi-device handle or select a device directly (`<machine-name|64-hex>`).
-        #[arg(long)]
-        device: Option<String>,
-
-        /// Revoke all active devices belonging to the target handle (excluding owner's own device).
-        #[arg(long, hide = true)]
-        all: bool,
+        /// Target a single device (`<name|16..64-hex>`), or omit the value in a TTY to pick interactively.
+        #[arg(long, num_args = 0..=1, value_name = "DEVICE")]
+        device: Option<Option<String>>,
 
         /// Confirm high-privilege Owner revocation non-interactively.
         #[arg(long = "yes", alias = "confirm")]

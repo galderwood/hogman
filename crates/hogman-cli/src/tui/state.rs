@@ -13,7 +13,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use hogman_dag::GroupId;
+use hogman_dag::{Ed25519PublicKey, GroupId};
 use hogman_dag::pobox::DoorKind;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -1105,6 +1105,15 @@ pub enum ComposeField {
     Body,
 }
 
+/// Device summary displayed inside [`ModalState::KickMember`] for whole-member revocation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KickMemberDeviceSummary {
+    pub device_name: String,
+    pub device_pubkey_hex: String,
+    pub fingerprint: String,
+    pub is_host: bool,
+}
+
 /// Inline modal state rendered over the main workspace (unconditionally clearing OSC 8 links).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModalState {
@@ -1194,6 +1203,15 @@ pub enum ModalState {
         input: ModalInput,
         error: Option<String>,
     },
+    KickMember {
+        pen_slug: String,
+        handle: String,
+        devices: Vec<KickMemberDeviceSummary>,
+        expected_pks: BTreeSet<Ed25519PublicKey>,
+        require_exact_kick: bool,
+        input: ModalInput,
+        error: Option<String>,
+    },
     NewShare {
         pen_slug: String,
         pen_apex: String,
@@ -1262,6 +1280,7 @@ impl ModalState {
                 | Self::ApproveBackfill { .. }
                 | Self::ApproveOwnDeviceBackfill { .. }
                 | Self::KickDevice { .. }
+                | Self::KickMember { .. }
                 | Self::RemoveShare { .. }
                 | Self::AcceptIncomingSend { .. }
         )
@@ -1277,6 +1296,7 @@ impl ModalState {
             | Self::ApproveBackfill { input, .. }
             | Self::ApproveOwnDeviceBackfill { input, .. }
             | Self::KickDevice { input, .. }
+            | Self::KickMember { input, .. }
             | Self::RemoveShare { input, .. } => Some(input),
             Self::NewShare {
                 active_field,
@@ -1326,6 +1346,7 @@ impl ModalState {
             | Self::ApproveBackfill { error, .. }
             | Self::ApproveOwnDeviceBackfill { error, .. }
             | Self::KickDevice { error, .. }
+            | Self::KickMember { error, .. }
             | Self::NewShare { error, .. }
             | Self::RemoveShare { error, .. }
             | Self::ComposeMessage { error, .. }

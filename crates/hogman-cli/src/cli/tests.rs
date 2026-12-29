@@ -292,8 +292,33 @@ fn clap_parses_all_v2_subcommands() {
             "--pen",
             "myfarm",
             "alice",
-            "--all",
-            "--confirm",
+            "--yes",
+        ],
+        vec![
+            "hogman",
+            "kick",
+            "--pen",
+            "myfarm",
+            "alice",
+            "--device",
+        ],
+        vec![
+            "hogman",
+            "kick",
+            "--pen",
+            "myfarm",
+            "alice",
+            "--device",
+            "laptop",
+            "--yes",
+        ],
+        vec![
+            "hogman",
+            "kick",
+            "--pen",
+            "myfarm",
+            "@alice/laptop",
+            "--yes",
         ],
         vec![
             "hogman",
@@ -529,6 +554,14 @@ fn clap_parses_all_v2_subcommands() {
         // #4375: approve MUST NOT accept --is-host or --server (role comes from verified enc_meta).
         vec!["hogman", "approve", "--pen", "myfarm", "--is-host"],
         vec!["hogman", "approve", "--pen", "myfarm", "--server"],
+        vec![
+            "hogman",
+            "kick",
+            "--pen",
+            "myfarm",
+            "alice",
+            "--all",
+        ],
         vec![
             "hogman",
             "kick",
@@ -2696,6 +2729,14 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
         "kick help must show --yes:\n{kick_help}"
     );
     assert!(
+        kick_help.contains("--device"),
+        "kick help must show --device:\n{kick_help}"
+    );
+    assert!(
+        !kick_help.contains("--all"),
+        "kick help must not expose retired --all:\n{kick_help}"
+    );
+    assert!(
         !kick_help.contains("--confirm"),
         "kick help must not expose legacy --confirm:\n{kick_help}"
     );
@@ -2703,7 +2744,130 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
         .unwrap()
         .command
     {
-        Commands::Kick { yes, .. } => assert!(yes),
+        Commands::Kick {
+            target,
+            device,
+            yes,
+            ..
+        } => {
+            assert_eq!(target.as_deref(), Some("bob"));
+            assert_eq!(device, None);
+            assert!(yes);
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+    match Cli::try_parse_from(["hogman", "kick", "bob", "--device"])
+        .unwrap()
+        .command
+    {
+        Commands::Kick { target, device, .. } => {
+            assert_eq!(target.as_deref(), Some("bob"));
+            assert_eq!(device, Some(None));
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+    match Cli::try_parse_from(["hogman", "kick", "bob", "--device", "laptop"])
+        .unwrap()
+        .command
+    {
+        Commands::Kick { target, device, .. } => {
+            assert_eq!(target.as_deref(), Some("bob"));
+            assert_eq!(device, Some(Some("laptop".to_owned())));
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+    match Cli::try_parse_from(["hogman", "kick", "bob", "--device", "--yes"])
+        .unwrap()
+        .command
+    {
+        Commands::Kick {
+            target,
+            device,
+            yes,
+            ..
+        } => {
+            assert_eq!(target.as_deref(), Some("bob"));
+            assert_eq!(device, Some(None));
+            assert!(yes);
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+    assert!(
+        Cli::try_parse_from(["hogman", "kick", "bob", "--all"]).is_err(),
+        "retired --all must fail clap parsing"
+    );
+    assert!(
+        Cli::try_parse_from(["hogman", "kick", "--all", "bob"]).is_err(),
+        "retired --all before target must fail clap parsing"
+    );
+    match Cli::try_parse_from(["hogman", "kick", "@bob/laptop", "--yes"])
+        .unwrap()
+        .command
+    {
+        Commands::Kick {
+            target,
+            device,
+            yes,
+            ..
+        } => {
+            assert_eq!(target.as_deref(), Some("@bob/laptop"));
+            assert_eq!(device, None);
+            assert!(yes);
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+    match Cli::try_parse_from(["hogman", "kick", "bob", "--device=laptop"])
+        .unwrap()
+        .command
+    {
+        Commands::Kick { target, device, .. } => {
+            assert_eq!(target.as_deref(), Some("bob"));
+            assert_eq!(device, Some(Some("laptop".to_owned())));
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+    match Cli::try_parse_from(["hogman", "kick", "bob", "--device="])
+        .unwrap()
+        .command
+    {
+        Commands::Kick { target, device, .. } => {
+            assert_eq!(target.as_deref(), Some("bob"));
+            assert_eq!(device, Some(Some(String::new())));
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+    match Cli::try_parse_from(["hogman", "kick", "bob", "--device", "--pen", "myfarm"])
+        .unwrap()
+        .command
+    {
+        Commands::Kick {
+            pen,
+            target,
+            device,
+            ..
+        } => {
+            assert_eq!(pen.as_deref(), Some("myfarm"));
+            assert_eq!(target.as_deref(), Some("bob"));
+            assert_eq!(device, Some(None));
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+    let pk_hex = "ab".repeat(32);
+    match Cli::try_parse_from(["hogman", "kick", "--pen", "myfarm", "--device", &pk_hex, "--yes"])
+        .unwrap()
+        .command
+    {
+        Commands::Kick {
+            pen,
+            target,
+            device,
+            yes,
+        } => {
+            assert_eq!(pen.as_deref(), Some("myfarm"));
+            assert_eq!(target, None);
+            assert_eq!(device, Some(Some(pk_hex)));
+            assert!(yes);
+        }
         other => panic!("unexpected: {other:?}"),
     }
     match Cli::try_parse_from(["hogman", "kick", "bob", "--confirm"])
@@ -6135,6 +6299,10 @@ fn pr3_cli_flag_cleanup_budget_after_help_and_list_subcommands() {
     assert_eq!(
         count_visible_opts(root.find_subcommand("export").unwrap()),
         vec!["pen", "out"]
+    );
+    assert_eq!(
+        count_visible_opts(root.find_subcommand("kick").unwrap()),
+        vec!["pen", "device", "yes"]
     );
 
     // Every 1-line `after_help` discoverability pointer renders on `--help`.

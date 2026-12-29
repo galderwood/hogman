@@ -871,17 +871,24 @@ fn append_member_inspector_lines(
     } else {
         " expand devices  "
     };
-    lines.push((
-        Line::from(vec![
-            Span::styled("[Enter/Space]", theme.bright()),
-            Span::styled(toggle_label, theme.dim()),
-            Span::styled("[m]", theme.bright()),
-            Span::styled(format!(" DM @{handle}  "), theme.dim()),
-            Span::styled("[y]", theme.bright()),
-            Span::styled(" copy @handle", theme.dim()),
-        ]),
-        0,
-    ));
+    let mut footer_spans = vec![
+        Span::styled("[Enter/Space]", theme.bright()),
+        Span::styled(toggle_label, theme.dim()),
+        Span::styled("[m]", theme.bright()),
+        Span::styled(format!(" DM @{handle}  "), theme.dim()),
+    ];
+    if state
+        .active_pen_view()
+        .is_some_and(|p| p.local_is_owner)
+        && !group.is_owner_handle
+        && !group.has_this_device
+    {
+        footer_spans.push(Span::styled("[x]", theme.err_text()));
+        footer_spans.push(Span::styled(" kick all  ", theme.dim()));
+    }
+    footer_spans.push(Span::styled("[y]", theme.bright()));
+    footer_spans.push(Span::styled(" copy @handle", theme.dim()));
+    lines.push((Line::from(footer_spans), 0));
 }
 
 fn append_device_inspector_lines(

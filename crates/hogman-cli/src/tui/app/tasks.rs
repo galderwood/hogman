@@ -24,7 +24,8 @@ use super::super::commands::{
     ActionReport, CommandContext, execute_commit_add_own_forward, execute_commit_join_approval,
     execute_commit_join_backfill, execute_commit_own_device_backfill,
     execute_commit_owner_device_add, execute_decline_door_drop,
-    execute_doctor, execute_kick_device, execute_refresh_approvals, execute_send_dm,
+    execute_doctor, execute_kick_device, execute_kick_member, execute_refresh_approvals,
+    execute_send_dm,
     execute_send_shout, execute_share_publish, execute_share_remove, execute_sync_pen,
     execute_unlock_owner_vault,
 };
@@ -271,6 +272,13 @@ pub(super) fn spawn_foreground_action(
                     target_summary,
                 } => BgTaskResult::Action(
                     execute_kick_device(ctx, pen_slug, device_pubkey_hex, target_summary).await,
+                ),
+                KeyAction::KickMember {
+                    pen_slug,
+                    handle,
+                    expected_pks,
+                } => BgTaskResult::Action(
+                    execute_kick_member(ctx, pen_slug, handle, expected_pks).await,
                 ),
                 KeyAction::PublishShare {
                     pen_slug,

@@ -799,7 +799,7 @@ async fn e2e_server_enable_disable_share_gate_sync_notices_and_atomic_kick() {
     )
     .await;
 
-    // 8. Atomic `hogman kick alice --all --yes` (`#4664`, `#4665` §5, `#4680` §4):
+    // 8. Atomic whole-member `hogman kick alice --yes` (`#4664`, `#4665` §5, `#4680` §4, `#6371`):
     //    Revokes ALL 3 of alice's mixed personal + server devices in ONE single `RevokeDevice` op
     //    with ONE `gmk_epoch` increment, preserving `owner_ek` and surviving members!
     let st_pre_kick = registry.authority_state(gid).unwrap();
@@ -815,7 +815,6 @@ async fn e2e_server_enable_disable_share_gate_sync_notices_and_atomic_kick() {
             "--pen",
             "v22pen",
             "alice",
-            "--all",
             "--yes",
         ],
         None,

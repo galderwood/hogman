@@ -6,7 +6,7 @@
 # Flags:
 #   --version <tag>    Install a specific V2 release or prerelease tag (e.g. v0.2.1)
 #   --bin-dir <dir>    Install directory (default: $HOME/.local/bin)
-#   --no-path          Do not update shell startup files (~/.zshrc, ~/.bashrc, ~/.profile)
+#   --no-path          Do not update shell startup files (~/.zshrc, ~/.bash_profile, ~/.bash_login, ~/.bashrc, ~/.profile)
 #   -h, --help         Show this help text
 #
 # Security boundary:
@@ -981,6 +981,28 @@ if [ "$legacy_hostd_was_running" = "1" ] || [ "$legacy_hostd_unit_existed" = "1"
 fi
 
 # 7. Ensure install directory is on PATH (unless --no-path).
+append_path_to_rc_file() {
+  _rc_file="$1"
+  _rc_path_line="$2"
+  if [ -L "$_rc_file" ] || [ -d "$_rc_file" ] || { [ -e "$_rc_file" ] && [ ! -f "$_rc_file" ]; }; then
+    say "Skipped updating $_rc_file (symlink or non-regular file)."
+    return 1
+  elif [ -f "$_rc_file" ] && grep -Fqx -- "$_rc_path_line" "$_rc_file" 2>/dev/null; then
+    return 0
+  else
+    if {
+      printf '\n# Added by Hogman installer\n'
+      printf '%s\n' "$_rc_path_line"
+    } >> "$_rc_file"; then
+      say "Added $bin_dir to $_rc_file"
+      return 0
+    else
+      say "Skipped updating $_rc_file (could not write)."
+      return 1
+    fi
+  fi
+}
+
 case ":${PATH:-}:" in
   *":${bin_dir}:"*) in_path=1 ;;
   *) in_path=0 ;;
@@ -1003,22 +1025,51 @@ if [ "$no_path" = "0" ] && [ "$in_path" = "0" ]; then
 
   if [ -n "$path_line" ] && [ -n "${HOME:-}" ] && [ ! -L "$HOME" ]; then
     case "${SHELL:-}" in
-      */zsh)  rc_file="$HOME/.zshrc" ;;
-      */bash) rc_file="$HOME/.bashrc" ;;
-      *)      rc_file="$HOME/.profile" ;;
+      */zsh)
+        append_path_to_rc_file "$HOME/.zshrc" "$path_line" || true
+        say "Run: $path_line  (or open a new terminal)"
+        ;;
+      */bash)
+        if [ "$os" = "darwin" ]; then
+          # macOS Terminal.app launches bash as a login shell, which reads only the
+          # first existing file among ~/.bash_profile, ~/.bash_login, and ~/.profile
+          # (and does not source ~/.bashrc by default).
+          if [ -L "$HOME/.bash_profile" ] || [ -e "$HOME/.bash_profile" ]; then
+            _login_rc="$HOME/.bash_profile"
+            _login_rc_display='~/.bash_profile'
+          elif [ -L "$HOME/.bash_login" ] || [ -e "$HOME/.bash_login" ]; then
+            _login_rc="$HOME/.bash_login"
+            _login_rc_display='~/.bash_login'
+          elif [ -L "$HOME/.profile" ] || [ -e "$HOME/.profile" ]; then
+            _login_rc="$HOME/.profile"
+            _login_rc_display='~/.profile'
+          else
+            _login_rc="$HOME/.bash_profile"
+            _login_rc_display='~/.bash_profile'
+          fi
+          if append_path_to_rc_file "$_login_rc" "$path_line"; then
+            _login_rc_ready=1
+          else
+            _login_rc_ready=0
+          fi
+          if [ -L "$HOME/.bashrc" ] || [ -e "$HOME/.bashrc" ]; then
+            append_path_to_rc_file "$HOME/.bashrc" "$path_line" || true
+          fi
+          if [ "$_login_rc_ready" = "1" ]; then
+            say "Run: source ${_login_rc_display}  (or open a new terminal)"
+          else
+            say "Run: $path_line  (or open a new terminal)"
+          fi
+        else
+          append_path_to_rc_file "$HOME/.bashrc" "$path_line" || true
+          say "Run: $path_line  (or open a new terminal)"
+        fi
+        ;;
+      *)
+        append_path_to_rc_file "$HOME/.profile" "$path_line" || true
+        say "Run: $path_line  (or open a new terminal)"
+        ;;
     esac
-    if [ -L "$rc_file" ] || [ -d "$rc_file" ]; then
-      say "Skipped updating $rc_file (symlink or directory)."
-    elif [ -f "$rc_file" ] && grep -Fqx "$path_line" "$rc_file" 2>/dev/null; then
-      :
-    else
-      {
-        printf '\n# Added by Hogman installer\n'
-        printf '%s\n' "$path_line"
-      } >> "$rc_file"
-      say "Added $bin_dir to $rc_file"
-    fi
-    say "Run: $path_line  (or open a new terminal)"
   else
     say "Add $bin_dir to your PATH to run hogman directly."
   fi
@@ -1027,7 +1078,7 @@ fi
 # 8. Next steps.
 say ""
 say "Next steps:"
-say "  Create a new pen:             hogman init --pen <name> --handle <you>"
+say "  Create a new pen:             hogman init"
 say "  Join an existing pen:         hogman knock"
 say "  Join as an always-on server:  hogman knock --server"
 say "  (Joining prompts for a door key from 'hogman open'; owner confirms with 'hogman approve'.)"

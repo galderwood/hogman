@@ -192,24 +192,12 @@ impl DoorController for PoboxDoorController {
             let _ = sweep_expired_doors(&store, &keychain)?;
 
             // Fail closed on out-of-range `max_drops` (`0` or `> POBOX_MAX_DROPS_LIMIT`) and
-            // on `AddOwnDevice` doors (either explicit `own_device == true` or non-owner) with
-            // `max_drops != 1` (no silent clamping). Never unlocks `HGO1` when `own_device == true`.
+            // on `own_device == true` (`AddOwnDevice`) doors with `max_drops != 1` (no silent
+            // clamping). Bare `own_device == false` is strictly owner-only and fails closed in
+            // `open_pobox_door` after Layer-0 sync. Never unlocks `HGO1` when `own_device == true`.
             let validated_max_drops = validate_max_drops(max_drops)?;
-            let rec = resolve_pen(&store, &pen)?.clone();
-            if own_device {
-                if validated_max_drops != 1 {
-                    bail!(
-                        "AddOwnDevice doors only support max_drops = 1 (got {validated_max_drops})"
-                    );
-                }
-            } else {
-                let is_local_owner = load_owner_secret_key_opt(&keychain, rec.group_id)?
-                    .is_some_and(|sk| sk.public_key() == rec.pk_owner);
-                if !is_local_owner && validated_max_drops != 1 {
-                    bail!(
-                        "AddOwnDevice doors only support max_drops = 1 (got {validated_max_drops})"
-                    );
-                }
+            if own_device && validated_max_drops != 1 {
+                bail!("AddOwnDevice doors only support max_drops = 1 (got {validated_max_drops})");
             }
 
             let opened = open_pobox_door(

@@ -2706,11 +2706,13 @@ async fn vt100_pobox_non_owner_add_own_device_and_owner_device_add_e2e() {
         owner_unlock_cache: std::sync::Arc::new(crate::state::OwnerUnlockCache::new()),
     };
 
-    // 1. Non-owner (`alice`) fails closed on max_drops > 1 and opens `AddOwnDevice` with max_drops = 1.
+    // 1. Non-owner (`alice`) fails closed on bare `own_device = false` and on `max_drops > 1`,
+    //    and opens `AddOwnDevice` with `own_device = true` and `max_drops = 1`.
     let mut mem_door = PoboxDoorController::new(fx.member_state_dir.clone(), true)
         .with_poll_interval(Duration::from_millis(25));
-    assert!(mem_door.open("farm", 3600, 10, false).await.is_err());
-    let opened = mem_door.open("farm", 3600, 1, false).await.unwrap();
+    assert!(mem_door.open("farm", 3600, 1, false).await.is_err());
+    assert!(mem_door.open("farm", 3600, 10, true).await.is_err());
+    let opened = mem_door.open("farm", 3600, 1, true).await.unwrap();
     assert_eq!(opened.door_kind, DoorKind::AddOwnDevice);
     assert_eq!(opened.max_knocks, 1);
     let door_id = parse_door_id_hex(&opened.window_id_hex).unwrap();
@@ -5005,7 +5007,7 @@ async fn vt100_pobox_add_own_device_acks_invalid_and_wants_host_drops_unwedging_
     };
     let mut mem_door = PoboxDoorController::new(fx.member_state_dir.clone(), true)
         .with_poll_interval(Duration::from_millis(25));
-    let opened = mem_door.open("farm", 3600, 1, false).await.unwrap();
+    let opened = mem_door.open("farm", 3600, 1, true).await.unwrap();
     assert_eq!(opened.door_kind, DoorKind::AddOwnDevice);
     assert_eq!(opened.max_knocks, 1);
     let door_hex = opened.window_id_hex.clone();
@@ -5174,13 +5176,22 @@ async fn vt100_pobox_add_own_device_rejects_max_drops_gt_1_and_stale_owner_after
 
     let fx = setup_pobox_tui_fixture("p1-3-tui").await;
 
-    // 1. Non-owner passing max_drops = 2 / 10 / 100 MUST fail closed in PoboxDoorController::open.
+    // 1. Non-owner passing bare `own_device = false` fails closed with `--own-device` hint, and
+    //    passing `own_device = true` with `max_drops = 2 / 10 / 100` MUST fail closed in PoboxDoorController::open.
     let mut mem_door = PoboxDoorController::new(fx.member_state_dir.clone(), true);
+    let bare_err = mem_door
+        .open("farm", 3600, 1, false)
+        .await
+        .expect_err("non-owner bare open must fail closed");
+    assert_eq!(
+        bare_err.to_string(),
+        "Only the pen owner can invite new members. To add another device of your own, run: hogman open --own-device --pen farm"
+    );
     for bad in [2u8, 10, 100] {
         let err = mem_door
-            .open("farm", 3600, bad, false)
+            .open("farm", 3600, bad, true)
             .await
-            .expect_err("non-owner max_drops > 1 must fail closed");
+            .expect_err("non-owner max_drops > 1 on own_device must fail closed");
         assert!(
             err.to_string()
                 .contains("AddOwnDevice doors only support max_drops = 1"),
@@ -5261,11 +5272,10 @@ async fn vt100_pobox_add_own_device_rejects_max_drops_gt_1_and_stale_owner_after
     let err = stale_owner_door
         .open("farm", 3600, 100, false)
         .await
-        .expect_err("stale local owner after RotateOwner must fail closed on max_drops = 100");
-    assert!(
-        err.to_string().contains("no longer the pen owner")
-            && err.to_string().contains("max_drops = 1"),
-        "unexpected stale-owner error: {err}"
+        .expect_err("stale local owner after RotateOwner must fail closed on bare open");
+    assert_eq!(
+        err.to_string(),
+        "Only the pen owner can invite new members. To add another device of your own, run: hogman open --own-device --pen farm"
     );
     assert!(fx.mock.lock().unwrap().doors.is_empty());
 }
@@ -7567,6 +7577,69 @@ fn vt100_open_door_config_owner_toggles_friend_vs_own_device_and_renders_live_hi
     assert!(live_text.contains("hogman knock --stdin"));
     assert!(live_text.contains("no handle needed"));
     assert!(live_text.contains("hogman server enable <handle> <device-name>"));
+
+    // 4. `OpenDoorLive` for non-owner `AddOwnDevice` also shows `hogman knock --stdin` /
+    //    `no handle needed`, without the owner-only `hogman server enable` hint.
+    let mut mem_live_state = sample_multi_pen_state();
+    mem_live_state.select_pen("pen-b");
+    let mut mem_own_view = sample_door_view(Vec::new());
+    mem_own_view.pen_slug = "pen-b".to_owned();
+    mem_own_view.door_kind = DoorKind::AddOwnDevice;
+    mem_own_view.role_label = "AddOwnDevice".to_owned();
+    mem_own_view.max_knocks = 1;
+    mem_live_state.active_door = Some(mem_own_view);
+    mem_live_state.open_modal_at(
+        ModalState::OpenDoorLive {
+            pen_slug: "pen-b".to_owned(),
+        },
+        now,
+    );
+    let (mem_term, _) = render_with_output_to_terminal(120, 36, &mem_live_state, &theme);
+    let mem_live_text = buffer_text(&mem_term);
+    assert!(mem_live_text.contains("hogman knock --stdin"));
+    assert!(mem_live_text.contains("no handle needed"));
+    assert!(!mem_live_text.contains("hogman server enable"));
+
+    // 5. `ApproveKnock` for `AddOwnDevice` MUST require exact typed 6-digit SAS (rejects bare `y`).
+    let own_modal = ModalState::ApproveKnock {
+        pen_slug: "pen-b".to_owned(),
+        door_id_hex: "01".repeat(16),
+        knock_id: "02".repeat(16),
+        door_kind: DoorKind::AddOwnDevice,
+        handle: "alice".to_owned(),
+        device_name: "alice-phone".to_owned(),
+        fingerprint: "1122-3344-5566-7788".to_owned(),
+        wants_host: false,
+        sas_code: "654-321".to_owned(),
+        is_owner_handle_collision: false,
+        from_live_door: true,
+        input: ModalInput::default(),
+        error: None,
+    };
+    assert!(matches!(
+        evaluate_modal_confirmation(&own_modal, "y"),
+        ModalConfirmDecision::Invalid(_)
+    ));
+    assert!(matches!(
+        evaluate_modal_confirmation(&own_modal, "yes"),
+        ModalConfirmDecision::Invalid(_)
+    ));
+    assert!(matches!(
+        evaluate_modal_confirmation(&own_modal, "111-111"),
+        ModalConfirmDecision::Invalid(_)
+    ));
+    assert_eq!(
+        evaluate_modal_confirmation(&own_modal, "n"),
+        ModalConfirmDecision::Declined
+    );
+    assert_eq!(
+        evaluate_modal_confirmation(&own_modal, "654-321"),
+        ModalConfirmDecision::Confirmed
+    );
+    assert_eq!(
+        evaluate_modal_confirmation(&own_modal, "654321"),
+        ModalConfirmDecision::Confirmed
+    );
 }
 
 #[tokio::test]

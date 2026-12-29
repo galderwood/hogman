@@ -309,7 +309,7 @@ async fn commit_pobox_add_device(
 }
 
 // ---------------------------------------------------------------------------
-// Forward AddOwnDevice to owner lane (`hogman device add`)
+// Forward AddOwnDevice to owner lane (non-owner `hogman approve`)
 // ---------------------------------------------------------------------------
 
 /// Result of forwarding a SAS-verified `AddOwnDevice` drop to `pobox/owner`.
@@ -347,8 +347,15 @@ pub async fn forward_device_add_to_owner(
     }
     drop.door.verify()?;
     drop.knock.verify_for_door(&drop.door)?;
-    if drop.knock.opener_pubkey != sk_member.public_key() {
+    if drop.door.opener_pubkey != sk_member.public_key()
+        || drop.knock.opener_pubkey != sk_member.public_key()
+    {
         bail!("AddOwnDevice door opener_pubkey does not match this device key");
+    }
+    if let Some(rec) = store.get_pen(&drop.group_id)
+        && rec.device_pubkey != sk_member.public_key()
+    {
+        bail!("AddOwnDevice door opener_pubkey does not match local pen device key");
     }
 
     let (state, _) =
@@ -360,7 +367,9 @@ pub async fn forward_device_add_to_owner(
             drop.pen_slug
         );
     }
-    if !state.active_devices().contains_key(&sk_member.public_key()) {
+    if state.revoked_pubkeys().contains(&sk_member.public_key())
+        || !state.active_devices().contains_key(&sk_member.public_key())
+    {
         bail!(
             "this device is not an active member of pen '{}'",
             drop.pen_slug
@@ -379,6 +388,26 @@ pub async fn forward_device_add_to_owner(
     let _gmk = load_or_unwrap_verified_pen_gmk(store, keychain, client, sk_member, &state).await?;
     let hydrated =
         load_or_hydrate_directory(store, keychain, &state, Some(client), sk_member).await?;
+    let requester_profile = hydrated
+        .snapshot
+        .members
+        .get(&sk_member.public_key())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "this device is missing from pen '{}' directory",
+                drop.pen_slug
+            )
+        })?;
+    let requester_handle = normalize_member_handle(&requester_profile.handle)?;
+    if hydrated.snapshot.uses_phase_b_identity()
+        && (requester_profile.member_id.is_none()
+            || hydrated
+                .snapshot
+                .retired_handles
+                .contains_key(&requester_handle))
+    {
+        bail!("{PHASE_B_IDENTITY_UPGRADE_MSG}");
+    }
     let (owner_ek, expected_owner_ek_hash) =
         verify_directory_owner_ek(&state, &hydrated.snapshot, &drop.pen_slug)?;
 
@@ -631,8 +660,9 @@ pub async fn approve_pobox_join_drop(
     }
     if active_handles.contains(&final_handle) && !is_owner_handle_collision {
         bail!(
-            "handle '{}' is already taken in pen '{}'; choose a distinct handle or have them use `hogman device add`",
+            "handle '{}' is already taken in pen '{}'; choose a distinct handle or have them run `hogman open --own-device --pen {}` on an existing device",
             final_handle,
+            drop.pen_slug,
             drop.pen_slug
         );
     }
@@ -1004,6 +1034,9 @@ pub async fn approve_pobox_owner_own_device_drop(
 pub struct VerifiedOwnerDeviceAdd {
     pub msg_id: [u8; POBOX_ID_LEN],
     pub group_id: GroupId,
+    /// Authenticated `owner_epoch` under which the `OwnerEnvelope` was opened; verified unchanged
+    /// in [`process_pobox_owner_request`].
+    pub owner_epoch: u64,
     pub sender_device_pubkey: Ed25519PublicKey,
     /// Strictly resolved from `DirectorySnapshot.members[sender_device_pubkey]`.
     pub authoritative_handle: String,
@@ -1101,9 +1134,17 @@ pub async fn list_pobox_owner_requests(
             invalid_msg_ids.push(env.msg_id);
             continue;
         }
-        if !state
-            .active_devices()
-            .contains_key(&env.sender_device_pubkey)
+        if knock.opener_pubkey != env.sender_device_pubkey {
+            invalid_count += 1;
+            invalid_msg_ids.push(env.msg_id);
+            continue;
+        }
+        if state
+            .revoked_pubkeys()
+            .contains(&env.sender_device_pubkey)
+            || !state
+                .active_devices()
+                .contains_key(&env.sender_device_pubkey)
         {
             invalid_count += 1;
             invalid_msg_ids.push(env.msg_id);
@@ -1131,6 +1172,7 @@ pub async fn list_pobox_owner_requests(
         requests.push(VerifiedOwnerDeviceAdd {
             msg_id: env.msg_id,
             group_id: *group_id,
+            owner_epoch: state.owner_epoch(),
             sender_device_pubkey: env.sender_device_pubkey,
             authoritative_handle,
             requester_device_name: requester_profile.device_name.clone(),
@@ -1189,6 +1231,25 @@ pub async fn process_pobox_owner_request(
     if sk_owner.public_key() != state.pk_owner() {
         bail!(
             "this is an owner-only action for pen '{pen_label}'; run this command on your owner device (or recover ownership with `hogman recover --pen {pen_label}`)"
+        );
+    }
+    if state.owner_epoch() != req.owner_epoch {
+        bail!(
+            "pen '{pen_label}' owner_epoch changed ({} -> {}); re-list pending requests before approving",
+            req.owner_epoch,
+            state.owner_epoch()
+        );
+    }
+    if req.knock.opener_pubkey != req.sender_device_pubkey {
+        bail!(
+            "DeviceAddRequest opener_pubkey does not match requesting device {}",
+            req.sender_device_pubkey.to_hex()
+        );
+    }
+    if state.revoked_pubkeys().contains(&req.sender_device_pubkey) {
+        bail!(
+            "requesting device {} has been revoked in pen '{pen_label}'",
+            req.sender_device_pubkey.to_hex()
         );
     }
     if !state

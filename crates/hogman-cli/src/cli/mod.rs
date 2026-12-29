@@ -4,7 +4,6 @@ mod admission;
 mod args;
 mod browser_setup;
 pub(crate) mod cli_handoff;
-mod device;
 mod events;
 mod grant;
 pub(crate) mod key;
@@ -53,8 +52,8 @@ pub use admission::{
     validate_signup_url,
 };
 pub use args::{
-    ApplyArgs, BrowserSetupArgs, BrowserTarget, Cli, CliGameProto, Commands, DeviceCommand,
-    DialArgs, DialCommand, ExportArgs, GameCommand, HostdCommand, HostdInitConfigArgs, InboxArgs,
+    ApplyArgs, BrowserSetupArgs, BrowserTarget, Cli, CliGameProto, Commands, DialArgs,
+    DialCommand, ExportArgs, GameCommand, HostdCommand, HostdInitConfigArgs, InboxArgs,
     InboxCommand, InitArgs, KeyCommand, KnockArgs, ListenArgs, ListenCommand, MemberCommand,
     MsgArgs, NativeHostArgs, PenCommand, ReceiveArgs, ReceiveCommand, RecoverArgs, SendArgs,
     ServerCommand, ServiceCommand, ShareArgs, ShareCommand, WakeCommand,
@@ -547,7 +546,6 @@ fn dispatch_cli_command(
         Commands::ProxyUrl { pen, all } => {
             Box::pin(async move { proxy_url::run_proxy_url(&ctx, &default_sock, pen, all).await })
         }
-        Commands::Device { action } => Box::pin(async move { device::run_device(&ctx, action).await }),
         Commands::Server { action } => Box::pin(async move { server::run_server(&ctx, action).await }),
         Commands::Approve {
             pen,

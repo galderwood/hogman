@@ -1588,7 +1588,7 @@ async fn b2_daemon_sync_queues_pending_notices_status_displays_readonly_and_cli_
         );
     }
 
-    // Enroll a second ("stolen/unexpected") device under alice's handle via `device add`!
+    // Enroll a second ("stolen/unexpected") device under alice's handle via own-device enrollment!
     let (_alice2_dir, alice2_pk, _) = fx
         .enroll_additional_device(&alice1_dir, "alice2", "rogue-phone")
         .await;
@@ -1724,7 +1724,7 @@ async fn b2_daemon_sync_queues_pending_notices_status_displays_readonly_and_cli_
 #[tokio::test]
 async fn s1_kick_devices_refuses_owner_self_device_even_by_64_hex_and_cli_refuses_owner_all() {
     let fx = LivePenFixture::setup(false).await;
-    // Enroll a secondary device under the owner's own handle ("owner") via `device add`!
+    // Enroll a secondary device under the owner's own handle ("owner") via own-device enrollment!
     let (_owner2_dir, owner2_pk, _) = fx
         .enroll_additional_device(&fx.owner_dir, "owner2", "owner-backup")
         .await;

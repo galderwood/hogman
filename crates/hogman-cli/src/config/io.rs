@@ -25,7 +25,7 @@ fn open_state_dir_unix(state_dir: &Path) -> Result<Option<std::fs::File>> {
         Ok(f) => Ok(Some(f)),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(CliError::Config(format!(
-            "refusing unsafe state directory '{}' (O_DIRECTORY|O_NOFOLLOW open failed): {err}",
+            "refusing unsafe state directory '{}' (symlinks are not allowed): {err}",
             state_dir.display()
         ))),
     }
@@ -235,7 +235,7 @@ pub fn load_config(state_dir: &Path, allow_insecure_http: bool) -> Result<Hogman
         }
         Err(err) => {
             return Err(CliError::Config(format!(
-                "refusing to open config file '{}' (O_NOFOLLOW): {err}",
+                "refusing to open config file '{}' (symlinks are not allowed): {err}",
                 path.display()
             )));
         }

@@ -67,7 +67,7 @@ pub(crate) fn read_private_file_bounded_readonly_with_stamp(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => {
             return Err(CliError::Config(format!(
-                "refusing private file '{}' (O_NOFOLLOW open failed): {err}",
+                "refusing private file '{}' (symlinks are not allowed): {err}",
                 path.display()
             )));
         }
@@ -155,7 +155,7 @@ pub(crate) fn read_private_file_bounded_readonly(
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => {
                 return Err(CliError::Config(format!(
-                    "refusing private file '{}' (O_NOFOLLOW open failed): {err}",
+                    "refusing private file '{}' (symlinks are not allowed): {err}",
                     path.display()
                 )));
             }
@@ -259,7 +259,7 @@ fn read_regular_file_nofollow_bounded_optional_inner(
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => {
             return Err(CliError::Config(format!(
-                "refusing file '{}' (O_NOFOLLOW open failed): {err}",
+                "refusing file '{}' (symlinks are not allowed): {err}",
                 path.display()
             )));
         }
@@ -385,7 +385,7 @@ pub(crate) fn ensure_private_dir(dir: &Path) -> Result<()> {
             .custom_flags(unix_o_directory() | unix_o_nofollow() | unix_o_nonblock());
         let dir_file = dir_opts.open(dir).map_err(|err| {
             CliError::Config(format!(
-                "refusing private directory '{}' (O_DIRECTORY|O_NOFOLLOW open failed): {err}",
+                "refusing private directory '{}' (symlinks are not allowed): {err}",
                 dir.display()
             ))
         })?;
@@ -473,7 +473,7 @@ pub(crate) fn wipe_and_remove_private_file(path: &Path) -> Result<()> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(err) => {
             return Err(CliError::Config(format!(
-                "refusing to wipe private file {} (O_NOFOLLOW|O_NONBLOCK open failed): {err}",
+                "refusing to wipe private file {} (symlinks are not allowed): {err}",
                 path.display()
             )));
         }
@@ -627,7 +627,7 @@ fn open_state_lock_file(root_dir: &Path) -> Result<std::fs::File> {
     }
     let file = opts.open(&lock_path).map_err(|err| {
         CliError::Config(format!(
-            "failed opening client state lock file {} (O_NOFOLLOW): {err}",
+            "failed opening client state lock file {} (symlinks are not allowed): {err}",
             lock_path.display()
         ))
     })?;

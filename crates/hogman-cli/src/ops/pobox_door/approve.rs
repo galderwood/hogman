@@ -196,7 +196,7 @@ async fn commit_pobox_add_device(
         let now_unix = unix_now_secs();
         let expires_at_unix = now_unix
             .checked_add(AUTO_SERVER_CERT_GRANT_TTL_DAYS.saturating_mul(86_400))
-            .ok_or_else(|| anyhow::anyhow!("auto CertGrant expires_at_unix overflow"))?;
+            .ok_or_else(|| anyhow::anyhow!("host certificate grant expiry timestamp overflow"))?;
         let ns1_grant_sig = sign_acme_root_grant(
             sk_owner,
             &group_id,
@@ -348,7 +348,11 @@ pub async fn forward_device_add_to_owner(
     let (state, _) =
         sync_authority_state_from_registry(store, client, sk_member, &drop.group_id).await?;
     if state.is_frozen() {
-        bail!("pen '{}' is frozen pending RotateOwner", drop.pen_slug);
+        bail!(
+            "pen '{}' is frozen due to a security conflict; run `hogman recover --pen {}` with your 24-word recovery phrase",
+            drop.pen_slug,
+            drop.pen_slug
+        );
     }
     if !state.active_devices().contains_key(&sk_member.public_key()) {
         bail!(
@@ -547,10 +551,18 @@ pub async fn approve_pobox_join_drop(
     let (mut state, _) =
         sync_authority_state_from_registry(store, client, sk_owner, &drop.group_id).await?;
     if state.is_frozen() {
-        bail!("pen '{}' is frozen pending RotateOwner", drop.pen_slug);
+        bail!(
+            "pen '{}' is frozen due to a security conflict; run `hogman recover --pen {}` with your 24-word recovery phrase",
+            drop.pen_slug,
+            drop.pen_slug
+        );
     }
     if sk_owner.public_key() != state.pk_owner() {
-        bail!("local owner key does not match active Layer-0 pk_owner");
+        bail!(
+            "this is an owner-only action for pen '{}'; run this command on your owner device (or recover ownership with `hogman recover --pen {}`)",
+            drop.pen_slug,
+            drop.pen_slug
+        );
     }
     if state.active_devices().contains_key(&drop.knock.pk_device) {
         bail!(
@@ -874,21 +886,26 @@ pub async fn process_pobox_owner_request(
 
     let (mut state, _) =
         sync_authority_state_from_registry(store, client, sk_owner, &req.group_id).await?;
+    let pen_label = store
+        .get_pen(&req.group_id)
+        .map(|r| r.pen_slug.clone())
+        .unwrap_or_else(|| req.group_id.to_hex());
     if state.is_frozen() {
         bail!(
-            "pen {} is frozen pending RotateOwner",
-            req.group_id.to_hex()
+            "pen '{pen_label}' is frozen due to a security conflict; run `hogman recover --pen {pen_label}` with your 24-word recovery phrase"
         );
     }
     if sk_owner.public_key() != state.pk_owner() {
-        bail!("local owner key does not match active Layer-0 pk_owner");
+        bail!(
+            "this is an owner-only action for pen '{pen_label}'; run this command on your owner device (or recover ownership with `hogman recover --pen {pen_label}`)"
+        );
     }
     if !state
         .active_devices()
         .contains_key(&req.sender_device_pubkey)
     {
         bail!(
-            "requesting device {} is no longer active in Layer-0",
+            "requesting device {} is no longer an active device in pen '{pen_label}'",
             req.sender_device_pubkey.to_hex()
         );
     }

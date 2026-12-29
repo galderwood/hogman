@@ -282,7 +282,7 @@ fn build_merged_host_share_entries(
         for spec in &file.streams {
             if share_slugs.contains(&spec.service) {
                 bail!(
-                    "slug '{}' collides between shares.json and persistent ALPN_STREAM streams.json; choose a unique slug or remove the conflicting share/listener first",
+                    "slug '{}' collides between shares.json and persistent stream listeners (streams.json); choose a unique slug or remove the conflicting share/listener first",
                     spec.service
                 );
             }
@@ -321,7 +321,8 @@ async fn load_verified_host_context(
     let initial_rec = resolve_pen(store, pen_slug)?.clone();
     if initial_rec.is_quarantined() {
         bail!(
-            "pen '{}' is Quarantined; recover ownership first",
+            "pen '{}' is quarantined; run `hogman recover --pen {}` to recover ownership first",
+            initial_rec.pen_slug,
             initial_rec.pen_slug
         );
     }
@@ -360,7 +361,8 @@ async fn load_verified_host_context(
 
     if state.is_frozen() {
         bail!(
-            "pen '{}' is frozen pending RotateOwner",
+            "pen '{}' is frozen due to a security conflict; run `hogman recover --pen {}` with your 24-word recovery phrase",
+            initial_rec.pen_slug,
             initial_rec.pen_slug
         );
     }
@@ -1223,7 +1225,8 @@ pub async fn publish_hostd_shares(
     let (rec, sk_host, state, client_opt) = if is_delegated_sidecar_key {
         if initial_rec.is_quarantined() {
             bail!(
-                "pen '{}' is Quarantined; recover ownership first",
+                "pen '{}' is quarantined; run `hogman recover --pen {}` to recover ownership first",
+                initial_rec.pen_slug,
                 initial_rec.pen_slug
             );
         }
@@ -1263,7 +1266,8 @@ pub async fn publish_hostd_shares(
         };
         if st.is_frozen() {
             bail!(
-                "pen '{}' is frozen pending RotateOwner",
+                "pen '{}' is frozen due to a security conflict; run `hogman recover --pen {}` with your 24-word recovery phrase",
+                initial_rec.pen_slug,
                 initial_rec.pen_slug
             );
         }
@@ -1307,7 +1311,7 @@ pub async fn publish_hostd_shares(
     // 7. Load verified GMK with clear guidance if GMK rotated and has not been unwrapped yet.
     let gmk = load_verified_pen_gmk(keychain, &state).with_context(|| {
         format!(
-            "verified GMK unavailable for pen '{}' (run `hogman sync --pen {}` first)",
+            "pen encryption key is unavailable for pen '{}'; run `hogman sync --pen {}` first",
             rec.pen_slug, rec.pen_slug
         )
     })?;
@@ -1922,12 +1926,12 @@ fn apply_local_streams_mutation(
         LocalStreamsMutation::Remove { service } => {
             let Some(mut file) = existing.clone() else {
                 return Err(crate::CliError::Config(format!(
-                    "no persistent ALPN_STREAM listener named '{service}' in pen '{pen_slug}'"
+                    "no persistent stream listener named '{service}' in pen '{pen_slug}'"
                 )));
             };
             if !file.remove_stream(&service) {
                 return Err(crate::CliError::Config(format!(
-                    "no persistent ALPN_STREAM listener named '{service}' in pen '{pen_slug}'"
+                    "no persistent stream listener named '{service}' in pen '{pen_slug}'"
                 )));
             }
             let next_file = if file.streams.is_empty() {
@@ -1972,7 +1976,7 @@ async fn sign_save_upload_streams(
     }
     let gmk = load_verified_pen_gmk(keychain, state).with_context(|| {
         format!(
-            "verified GMK unavailable for pen '{}' (run `hogman sync --pen {}` first)",
+            "pen encryption key is unavailable for pen '{}'; run `hogman sync --pen {}` first",
             rec.pen_slug, rec.pen_slug
         )
     })?;

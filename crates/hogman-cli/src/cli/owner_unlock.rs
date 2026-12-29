@@ -112,11 +112,11 @@ pub(crate) fn reconcile_and_unlock_owner_vault(
                 })
         })?;
         let sk_owner = pending.pending_sk_owner.ok_or_else(|| {
-            anyhow::anyhow!("pending owner vault for pen '{safe_slug}' missing pending_sk_owner")
+            anyhow::anyhow!("pending owner vault for pen '{safe_slug}' is missing its pending owner key")
         })?;
         if sk_owner.public_key() != effective_pk_owner {
             bail!(
-                "pending owner vault key for pen '{safe_slug}' does not match verified Layer-0 pk_owner"
+                "pending owner vault key for pen '{safe_slug}' does not match the pen's active owner key"
             );
         }
         let owner_kem = pending.pending_owner_kem;
@@ -174,7 +174,7 @@ pub(crate) fn reconcile_and_unlock_owner_vault(
                 Ok((active, pend))
             })?;
         if active_keys.sk_owner.public_key() != effective_pk_owner {
-            bail!("active owner vault key does not match verified Layer-0 pk_owner");
+            bail!("active owner vault key does not match the pen's active owner key");
         }
         let merged_kem = pending.pending_owner_kem.or(active_keys.owner_kem);
         let active_sealed =

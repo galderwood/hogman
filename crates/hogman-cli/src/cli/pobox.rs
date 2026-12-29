@@ -897,7 +897,7 @@ pub(super) async fn run_inbox(
                         {
                             tracing::warn!(pen = %rec.pen_slug, %err, "shout retry sync failed after Layer-0 resync");
                             sync_warnings.push(format!(
-                                "shout sync failed after Layer-0 resync (showing cached local state): {}",
+                                "shout sync failed after pen sync (showing cached local state): {}",
                                 sanitize_cli_display(&err.to_string())
                             ));
                         }
@@ -905,7 +905,7 @@ pub(super) async fn run_inbox(
                     Err(err) => {
                         tracing::warn!(pen = %rec.pen_slug, %err, "failed reloading/unwrapping verified GMK after Layer-0 resync");
                         sync_warnings.push(format!(
-                            "failed unwrapping pen GMK after Layer-0 resync; shout sync skipped ({})",
+                            "failed unlocking pen encryption key after pen sync; shout sync skipped ({})",
                             sanitize_cli_display(&err.to_string())
                         ));
                     }
@@ -923,7 +923,7 @@ pub(super) async fn run_inbox(
         Err(err) => {
             tracing::warn!(pen = %rec.pen_slug, %err, "failed loading/unwrapping verified GMK; skipping shout sync");
             sync_warnings.push(format!(
-                "failed unwrapping pen GMK; shout sync skipped ({})",
+                "failed unlocking pen encryption key; shout sync skipped ({})",
                 sanitize_cli_display(&err.to_string())
             ));
         }
@@ -1609,7 +1609,7 @@ fn resolve_inbox_sender_arg(
         .load_pen_authority_log_readonly(&rec.group_id)?
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "no verified local Layer-0 authority log found for pen '{}' to resolve '{}'; run `hogman sync` or pass a 64-hex peer_id",
+                "no local pen state found for '{}' to resolve '{}'; run `hogman sync` first or pass a 64-hex device ID",
                 sanitize_cli_display(&rec.pen_slug),
                 sanitize_cli_display(trimmed),
             )

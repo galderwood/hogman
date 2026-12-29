@@ -130,11 +130,16 @@ pub async fn prepare_server_target_candidates(
     let (state, _) =
         sync_authority_state_from_registry(store, &client, &sk_owner, &rec.group_id).await?;
     if state.is_frozen() {
-        bail!("pen '{}' is frozen pending RotateOwner", rec.pen_slug);
+        bail!(
+            "pen '{}' is frozen due to a security conflict; run `hogman recover --pen {}` with your 24-word recovery phrase",
+            rec.pen_slug,
+            rec.pen_slug
+        );
     }
     if sk_owner.public_key() != state.pk_owner() {
         bail!(
-            "local owner key does not match active pk_owner for pen '{}'",
+            "this is an owner-only action for pen '{}'; run this command on your owner device (or recover ownership with `hogman recover --pen {}`)",
+            rec.pen_slug,
             rec.pen_slug
         );
     }
@@ -304,11 +309,16 @@ pub async fn server_enable(
     let (mut state, _) =
         sync_authority_state_from_registry(store, &client, &sk_owner, &rec.group_id).await?;
     if state.is_frozen() {
-        bail!("pen '{}' is frozen pending RotateOwner", rec.pen_slug);
+        bail!(
+            "pen '{}' is frozen due to a security conflict; run `hogman recover --pen {}` with your 24-word recovery phrase",
+            rec.pen_slug,
+            rec.pen_slug
+        );
     }
     if sk_owner.public_key() != state.pk_owner() {
         bail!(
-            "local owner key does not match active pk_owner for pen '{}'",
+            "this is an owner-only action for pen '{}'; run this command on your owner device (or recover ownership with `hogman recover --pen {}`)",
+            rec.pen_slug,
             rec.pen_slug
         );
     }
@@ -378,7 +388,7 @@ pub async fn server_enable(
     let grant_id = GrantId::generate()?;
     let expires_at_unix = now_unix
         .checked_add(AUTO_SERVER_CERT_GRANT_TTL_DAYS.saturating_mul(86_400))
-        .ok_or_else(|| anyhow::anyhow!("Root-Pen CertGrant expires_at_unix overflow"))?;
+        .ok_or_else(|| anyhow::anyhow!("host certificate grant expiry timestamp overflow"))?;
     let ns1_grant_sig = sign_acme_root_grant(
         &sk_owner,
         &rec.group_id,
@@ -489,11 +499,16 @@ pub async fn server_disable(
     let (mut state, _) =
         sync_authority_state_from_registry(store, &client, &sk_owner, &rec.group_id).await?;
     if state.is_frozen() {
-        bail!("pen '{}' is frozen pending RotateOwner", rec.pen_slug);
+        bail!(
+            "pen '{}' is frozen due to a security conflict; run `hogman recover --pen {}` with your 24-word recovery phrase",
+            rec.pen_slug,
+            rec.pen_slug
+        );
     }
     if sk_owner.public_key() != state.pk_owner() {
         bail!(
-            "local owner key does not match active pk_owner for pen '{}'",
+            "this is an owner-only action for pen '{}'; run this command on your owner device (or recover ownership with `hogman recover --pen {}`)",
+            rec.pen_slug,
             rec.pen_slug
         );
     }

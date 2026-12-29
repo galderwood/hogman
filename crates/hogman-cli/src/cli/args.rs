@@ -73,7 +73,7 @@ use super::DEFAULT_PEN_APEX;
 #[command(
     name = crate::dev_guard::CLI_BINARY_NAME,
     version = crate::CLI_VERSION_DISPLAY,
-    about = "Hogman V2 private HTTPS and direct-only game sharing client"
+    about = "Hogman private HTTPS and direct-only game sharing client"
 )]
 pub struct Cli {
     /// Local state directory storing pen metadata, pending ops, and local 0600 keys.

@@ -173,7 +173,8 @@ fn note_implicit_pen(ctx: &CliContext, resolved: &ResolvedPenArg) {
 
 /// Formats a top-level CLI error for stderr, redacting invite tokens on every line, coloring
 /// `Error:` red on stderr TTYs, optionally wrapping prose while preserving embedded newlines,
-/// and displaying nested `anyhow` causes as indented `  Caused by:` lines.
+/// displaying nested `anyhow` causes as indented `  Caused by:` lines, and appending a single
+/// actionable `Hint:` line for registry HTTP or connectivity errors when one is not already present.
 pub fn format_cli_error(err: &anyhow::Error, use_color: bool, wrap_width: Option<usize>) -> String {
     let label = style::error("Error:", use_color);
     let primary_raw = crate::registry_client::redact_invite_tokens(&err.to_string());
@@ -201,7 +202,64 @@ pub fn format_cli_error(err: &anyhow::Error, use_color: bool, wrap_width: Option
             ));
         }
     }
+
+    if !out.contains("Hint:")
+        && let Some(hint) = registry_error_hint(err)
+    {
+        let hint_label = style::dim("Hint:", use_color);
+        let hint_first = format!("{hint_label} ");
+        let hint_cont = "      ";
+        out.push('\n');
+        out.push_str(&format_error_block(hint, &hint_first, hint_cont, wrap_width));
+    }
+
     out
+}
+
+fn registry_error_hint(err: &anyhow::Error) -> Option<&'static str> {
+    for cause in err.chain() {
+        let Some(reg_err) = cause.downcast_ref::<crate::registry_client::RegistryClientError>()
+        else {
+            continue;
+        };
+        match reg_err {
+            crate::registry_client::RegistryClientError::Transport(detail) => {
+                let lower = detail.to_ascii_lowercase();
+                if lower.contains("tls") || lower.contains("certificate") {
+                    return Some(
+                        "Check your system clock and proxy or firewall TLS settings, then run `hogman doctor` to diagnose connectivity.",
+                    );
+                }
+                return Some(
+                    "Check your internet connection, DNS, or proxy settings, then run `hogman doctor` to diagnose connectivity.",
+                );
+            }
+            crate::registry_client::RegistryClientError::HttpStatus {
+                status: 401 | 403, ..
+            } => {
+                return Some(
+                    "Check that your system clock is accurate and run `hogman sync` (this device may have been revoked or lack permission for this action).",
+                );
+            }
+            crate::registry_client::RegistryClientError::HttpStatus { status: 404, .. } => {
+                return Some(
+                    "Run `hogman pen list` to verify the pen name, or run `hogman sync` if the pen or resource changed recently.",
+                );
+            }
+            crate::registry_client::RegistryClientError::HttpStatus { status: 429, .. } => {
+                return Some("Too many requests; wait a moment and try again.");
+            }
+            crate::registry_client::RegistryClientError::HttpStatus {
+                status: 500..=599, ..
+            } => {
+                return Some(
+                    "The Hogman registry is temporarily unavailable; try again in a moment or run `hogman doctor`.",
+                );
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn format_error_block(

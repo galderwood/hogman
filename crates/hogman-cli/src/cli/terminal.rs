@@ -67,12 +67,12 @@ pub fn resolve_default_device_name_non_interactive(
     match proposal {
         DefaultDeviceNameProposal::Valid(name) => Ok(normalize_and_validate_device_name(name)?),
         DefaultDeviceNameProposal::TooLong(full_proposal) => bail!(
-            "derived default device name '{}' ({} chars) exceeds maximum length of {MAX_DEVICE_NAME_LEN} characters; pass --device-name <name> (1..={MAX_DEVICE_NAME_LEN} chars, [a-z0-9-])",
+            "derived default device name '{}' ({} chars) exceeds maximum length of {MAX_DEVICE_NAME_LEN} characters; pass --device-name <name> (1-{MAX_DEVICE_NAME_LEN} lowercase letters, digits, or hyphens, starting with a letter or digit)",
             sanitize_cli_display(full_proposal),
             full_proposal.len()
         ),
         DefaultDeviceNameProposal::Empty => bail!(
-            "could not derive a valid default device name from OS hostname; pass --device-name <name> (1..={MAX_DEVICE_NAME_LEN} chars, [a-z0-9-])"
+            "could not derive a valid default device name from OS hostname; pass --device-name <name> (1-{MAX_DEVICE_NAME_LEN} lowercase letters, digits, or hyphens, starting with a letter or digit)"
         ),
     }
 }
@@ -400,7 +400,7 @@ pub fn prompt_device_name_proposal_with_io<IO: ApprovePromptIo>(
         }
         DefaultDeviceNameProposal::TooLong(full_proposal) => {
             io.write_prompt(&format!(
-                "Hostname-derived device name '{}' ({} chars) exceeds the {MAX_DEVICE_NAME_LEN}-character limit; enter a name of at most {MAX_DEVICE_NAME_LEN} chars ([a-z0-9-]).\n",
+                "Hostname-derived device name '{}' ({} chars) exceeds the {MAX_DEVICE_NAME_LEN}-character limit; enter a name of 1-{MAX_DEVICE_NAME_LEN} lowercase letters, digits, or hyphens, starting with a letter or digit.\n",
                 sanitize_cli_display(full_proposal),
                 full_proposal.len()
             ))?;
@@ -424,7 +424,9 @@ pub fn prompt_device_name_proposal_with_io<IO: ApprovePromptIo>(
             };
             let entered = strip_line_endings(&line);
             if entered.is_empty() {
-                bail!("device name is required (1..={MAX_DEVICE_NAME_LEN} chars, [a-z0-9-])");
+                bail!(
+                    "device name is required (1-{MAX_DEVICE_NAME_LEN} lowercase letters, digits, or hyphens, starting with a letter or digit)"
+                );
             }
             Ok(normalize_and_validate_device_name(entered)?)
         }

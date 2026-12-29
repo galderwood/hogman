@@ -91,7 +91,7 @@ pub fn signal_hostd_sighup(pid_path: &Path) -> anyhow::Result<HostdSignalOutcome
             }
             Err(err) => {
                 bail!(
-                    "failed opening PID lock file {} with O_NOFOLLOW: {err}",
+                    "failed opening PID lock file {} (symlinks are not allowed): {err}",
                     lock_path.display()
                 );
             }

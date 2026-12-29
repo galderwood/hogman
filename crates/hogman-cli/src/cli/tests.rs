@@ -3157,8 +3157,8 @@ async fn s12_hidden_flags_fail_closed_on_invalid_join_and_authority_log() {
         .await
         .expect_err("S12: symlinked --authority-log on recover must fail closed via O_NOFOLLOW");
         assert!(
-            sym_err.to_string().contains("O_NOFOLLOW") || sym_err.to_string().contains("refusing"),
-            "expected O_NOFOLLOW symlink rejection, got: {sym_err}"
+            sym_err.to_string().contains("symlink") || sym_err.to_string().contains("refusing"),
+            "expected symlink rejection, got: {sym_err}"
         );
     }
 
@@ -3375,6 +3375,454 @@ fn format_cli_error_renders_causes_redacts_tokens_and_colors_on_tty() {
     let rendered_color = format_cli_error(&nested, true, Some(WRAP_WIDTH));
     assert!(rendered_color.contains("\x1b[31mError:\x1b[0m"));
     assert!(rendered_color.contains("\x1b[2mCaused by:\x1b[0m"));
+}
+
+#[tokio::test]
+async fn cli_rendered_user_facing_errors_reject_internal_jargon_and_include_hints() {
+    use crate::registry_client::RegistryClientError;
+    use crate::state::{InMemoryKeychain, PenClientRecord, PenLifecycleStatus};
+    use hogman_dag::{
+        DefaultDeviceNameProposal, Ed25519SecretKey, GeneratedRecoveryBundle, Gmk, GroupId,
+        RecoveryPhrase, normalize_and_validate_device_name, normalize_member_handle,
+        validate_pen_slug, validate_share_slug,
+    };
+
+    const BANNED_JARGON: &[&str] = &[
+        "V2 ",
+        "Layer-0",
+        "ALPN_",
+        "sk_owner",
+        "pk_owner",
+        "pk_recovery",
+        "^[a-z0-9",
+        "RotateOwner",
+        "IssueCertGrant",
+        "CertGrant",
+        "O_NOFOLLOW",
+        " GMK",
+        "GMK ",
+    ];
+
+    let assert_clean = |label: &str, err: &anyhow::Error| -> String {
+        let rendered_unwrapped = format_cli_error(err, false, None);
+        let rendered_wrapped = format_cli_error(err, false, Some(WRAP_WIDTH));
+        for (mode, rendered) in [("unwrapped", &rendered_unwrapped), ("wrapped", &rendered_wrapped)]
+        {
+            for banned in BANNED_JARGON {
+                assert!(
+                    !rendered.contains(banned),
+                    "[{label}] ({mode}) leaked internal jargon {banned:?}:\n{rendered}"
+                );
+            }
+        }
+        rendered_unwrapped
+    };
+
+    // 1. Slugs, handles, and device names (real validators & non-interactive hostname resolver).
+    let slug_len = assert_clean("slug_len", &anyhow::Error::new(validate_pen_slug("ab").unwrap_err()));
+    assert!(slug_len.contains("3-20 characters"), "got: {slug_len}");
+
+    let slug_dbl = assert_clean(
+        "slug_double_hyphen",
+        &anyhow::Error::new(validate_pen_slug("bad--pen").unwrap_err()),
+    );
+    assert!(slug_dbl.contains("double hyphens"), "got: {slug_dbl}");
+
+    let slug_chars = assert_clean(
+        "slug_chars",
+        &anyhow::Error::new(validate_pen_slug("-bad").unwrap_err()),
+    );
+    assert!(
+        slug_chars.contains("lowercase letters, digits, or single hyphens"),
+        "got: {slug_chars}"
+    );
+
+    let share_chars = assert_clean(
+        "share_chars",
+        &anyhow::Error::new(validate_share_slug("Bad!").unwrap_err()),
+    );
+    assert!(share_chars.contains("invalid name:"), "got: {share_chars}");
+
+    let handle_start = assert_clean(
+        "handle_start",
+        &anyhow::Error::new(normalize_member_handle("-alice").unwrap_err()),
+    );
+    assert!(
+        handle_start.contains("must start with a lowercase letter or digit"),
+        "got: {handle_start}"
+    );
+
+    let handle_chars = assert_clean(
+        "handle_chars",
+        &anyhow::Error::new(normalize_member_handle("alice!bob").unwrap_err()),
+    );
+    assert!(
+        handle_chars.contains("lowercase letters, digits, underscores"),
+        "got: {handle_chars}"
+    );
+
+    let dev_start = assert_clean(
+        "device_start",
+        &anyhow::Error::new(normalize_and_validate_device_name("-laptop").unwrap_err()),
+    );
+    assert!(
+        dev_start.contains("must start with a lowercase letter or digit"),
+        "got: {dev_start}"
+    );
+
+    let dev_empty = assert_clean(
+        "device_empty_hostname",
+        &resolve_default_device_name_non_interactive(&DefaultDeviceNameProposal::Empty)
+            .unwrap_err(),
+    );
+    assert!(
+        dev_empty.contains("lowercase letters, digits, or hyphens"),
+        "got: {dev_empty}"
+    );
+
+    let dev_too_long = assert_clean(
+        "device_long_hostname",
+        &resolve_default_device_name_non_interactive(&DefaultDeviceNameProposal::TooLong(
+            "a".repeat(40),
+        ))
+        .unwrap_err(),
+    );
+    assert!(
+        dev_too_long.contains("lowercase letters, digits, or hyphens"),
+        "got: {dev_too_long}"
+    );
+
+    // 2. Pending-delete DagError.
+    let pending_del = assert_clean(
+        "pending_delete",
+        &anyhow::Error::new(hogman_dag::DagError::PenPendingDelete { delete_seq: 7 }),
+    );
+    assert!(
+        pending_del.contains("hogman pen cancel-delete") && pending_del.contains("hogman recover"),
+        "got: {pending_del}"
+    );
+
+    // 3. Missing owner key, missing owner encryption key, and missing pen encryption key.
+    let empty_kc = InMemoryKeychain::new();
+    let owner_sk = Ed25519SecretKey::generate().unwrap();
+    let dev_sk = Ed25519SecretKey::generate().unwrap();
+    let (gid, rec_bundle) = GeneratedRecoveryBundle::generate_for_genesis(
+        &owner_sk.public_key(),
+        WrapAlg::X25519MlKem768,
+    )
+    .unwrap();
+
+    let missing_owner = assert_clean(
+        "missing_owner_key",
+        &crate::ops::load_owner_secret_key(&empty_kc, gid).unwrap_err(),
+    );
+    assert!(
+        missing_owner.contains("owner key") && missing_owner.contains("hogman recover"),
+        "got: {missing_owner}"
+    );
+
+    let missing_owner_kem = assert_clean(
+        "missing_owner_kem",
+        &crate::ops::load_owner_kem_keypair(&empty_kc, gid).unwrap_err(),
+    );
+    assert!(
+        missing_owner_kem.contains("owner encryption key")
+            && missing_owner_kem.contains("hogman recover"),
+        "got: {missing_owner_kem}"
+    );
+
+    // 4. Wrong recovery phrase, frozen pen, quarantined pen, and missing local pen state.
+    let work = std::env::temp_dir().join(format!(
+        "hogman-plain-errors-{}",
+        hex::encode(hogman_dag::crypto::random_bytes::<8>().unwrap())
+    ));
+    let state_dir = work.join("state");
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let mut store = ClientStore::open(state_dir.clone()).unwrap();
+
+    let reg_url = url::Url::parse("https://registry.example/").unwrap();
+    let relay_urls = vec![url::Url::parse("https://relay.example/").unwrap()];
+
+    let make_record = |slug: &str, status: PenLifecycleStatus| {
+        let mut r = PenClientRecord::new_active(
+            GroupId::generate().unwrap(),
+            EntryHash([1u8; 32]),
+            slug.to_owned(),
+            "pens.example".to_owned(),
+            dev_sk.public_key(),
+            owner_sk.public_key(),
+            rec_bundle.pk_recovery,
+            1,
+            1,
+            1,
+            1,
+            EntryHash([1u8; 32]),
+            reg_url.clone(),
+            relay_urls.clone(),
+            None,
+        );
+        r.status = status;
+        r
+    };
+
+    let active_rec = make_record("alpha", PenLifecycleStatus::Active);
+    let frozen_rec = make_record("bravo", PenLifecycleStatus::Frozen { equiv_seq: 2 });
+    let quarantined_rec = make_record(
+        "charlie",
+        PenLifecycleStatus::Quarantined {
+            reason: "revoked".to_owned(),
+            revoked_at_seq: Some(3),
+            webview_cache_purged: true,
+        },
+    );
+    store.upsert_pen(active_rec).unwrap();
+    store.upsert_pen(frozen_rec).unwrap();
+    store.upsert_pen(quarantined_rec).unwrap();
+
+    let wrong_phrase = RecoveryPhrase::generate().unwrap();
+    let wrong_recovery = assert_clean(
+        "wrong_recovery_phrase",
+        &crate::ops::plan_recover_rotate_owner(
+            &store,
+            "alpha",
+            &wrong_phrase,
+            crate::ops::RecoveryRevocationPolicy::default(),
+            None,
+            true,
+            false,
+        )
+        .await
+        .unwrap_err(),
+    );
+    assert!(
+        wrong_recovery.contains("24-word recovery phrase does not match pen 'alpha'"),
+        "got: {wrong_recovery}"
+    );
+
+    let missing_log = assert_clean(
+        "missing_local_pen_state",
+        &runtime::verify_pen_game_host(&mut store, "alpha", &dev_sk.public_key()).unwrap_err(),
+    );
+    assert!(
+        missing_log.contains("no local pen state found")
+            && missing_log.contains("hogman sync --pen alpha"),
+        "got: {missing_log}"
+    );
+
+    let frozen_err = assert_clean(
+        "frozen_pen",
+        &runtime::verify_pen_game_host(&mut store, "bravo", &dev_sk.public_key()).unwrap_err(),
+    );
+    assert!(
+        frozen_err.contains("hogman recover --pen bravo"),
+        "got: {frozen_err}"
+    );
+
+    let quarantined_err = assert_clean(
+        "quarantined_pen",
+        &runtime::verify_pen_game_host(&mut store, "charlie", &dev_sk.public_key()).unwrap_err(),
+    );
+    assert!(
+        quarantined_err.contains("hogman recover --pen charlie"),
+        "got: {quarantined_err}"
+    );
+
+    // 5. Missing GMK check against a real Genesis AuthorityState.
+    let dev_kem = HybridKemKeyPair::generate().unwrap();
+    let dev_ek = dev_kem.public_key().unwrap();
+    let dev_pop = sign_device_pop(&dev_sk, &gid, &dev_ek).unwrap();
+    let gmk = Gmk::generate().unwrap();
+    let dev_wrap = wrap_gmk(&gmk, &dev_ek, &gid, 1, 1, &dev_sk.public_key()).unwrap();
+    let rec_wrap = wrap_gmk(
+        &gmk,
+        &rec_bundle.ek_recovery,
+        &gid,
+        1,
+        1,
+        &rec_bundle.pk_recovery,
+    )
+    .unwrap();
+    let enc_dir = hogman_dag::encrypt_directory(
+        &gmk,
+        &gid,
+        1,
+        1,
+        1,
+        &owner_sk.public_key(),
+        &hogman_dag::DirectorySnapshot {
+            pen_name: "Alpha".to_owned(),
+            pen_slug: "alpha".to_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let genesis = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: gid,
+        seq: 1,
+        prev_hash: EntryHash::ZERO,
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: owner_sk.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(WrapAlg::X25519MlKem768),
+        op: LogOp::Genesis(Box::new(GenesisOp {
+            pk_owner: owner_sk.public_key(),
+            owner_key_alg: SigAlg::Ed25519,
+            pk_recovery: rec_bundle.pk_recovery,
+            recovery_key_alg: SigAlg::Ed25519,
+            ek_recovery: rec_bundle.ek_recovery,
+            enc_dk_recovery: rec_bundle.enc_dk_recovery,
+            initial_device_pubkey: dev_sk.public_key(),
+            initial_device_key_alg: SigAlg::Ed25519,
+            initial_device_ek: dev_ek,
+            initial_device_pop: dev_pop,
+            initial_device_is_host: false,
+            initial_device_wrap: dev_wrap,
+            recovery_wrap: rec_wrap,
+            key_commit: hogman_dag::compute_key_commit(&gid, 1, 1, &gmk),
+            directory: enc_dir,
+            min_sig_alg: SigAlg::Ed25519,
+            min_wrap_alg: WrapAlg::X25519MlKem768,
+            freshness_attestation: hogman_dag::sign_genesis_freshness_attestation(
+                &rec_bundle.sk_recovery,
+                gid,
+                crate::ops::unix_now_secs() - 60,
+            )
+            .unwrap(),
+            owner_ek_hash: None,
+        })),
+    }
+    .sign(&owner_sk)
+    .unwrap();
+    let genesis_state = hogman_dag::AuthorityState::from_genesis(genesis).unwrap();
+    let missing_gmk = assert_clean(
+        "missing_gmk",
+        &crate::ops::load_verified_pen_gmk(&empty_kc, &genesis_state).unwrap_err(),
+    );
+    assert!(
+        missing_gmk.contains("pen encryption key") && missing_gmk.contains("hogman sync"),
+        "got: {missing_gmk}"
+    );
+
+    // 6. Symlink refusal (Unix).
+    #[cfg(unix)]
+    {
+        let real_claim = work.join("claim.txt");
+        std::fs::write(&real_claim, "PIG-AAAA-BBBB\n").unwrap();
+        let sym_claim = work.join("claim-link.txt");
+        std::os::unix::fs::symlink(&real_claim, &sym_claim).unwrap();
+        let sym_err = assert_clean("symlink_claim_file", &read_claim_code_file(&sym_claim).unwrap_err());
+        assert!(
+            sym_err.contains("symlinks are not allowed"),
+            "got: {sym_err}"
+        );
+    }
+
+    // 7. RegistryClientError centralized actionable Hint: lines.
+    let reg_cases: &[(&str, RegistryClientError, &[&str])] = &[
+        (
+            "reg_transport_offline",
+            RegistryClientError::Transport("registry.example: connection refused".to_owned()),
+            &["\nHint:", "hogman doctor"],
+        ),
+        (
+            "reg_transport_tls",
+            RegistryClientError::Transport("registry.example: TLS certificate error".to_owned()),
+            &["\nHint:", "clock", "TLS", "hogman doctor"],
+        ),
+        (
+            "reg_http_401",
+            RegistryClientError::HttpStatus {
+                status: 401,
+                code: None,
+                message: "unauthorized".to_owned(),
+            },
+            &["\nHint:", "hogman sync"],
+        ),
+        (
+            "reg_http_403",
+            RegistryClientError::HttpStatus {
+                status: 403,
+                code: None,
+                message: "forbidden".to_owned(),
+            },
+            &["\nHint:", "hogman sync"],
+        ),
+        (
+            "reg_http_404",
+            RegistryClientError::HttpStatus {
+                status: 404,
+                code: None,
+                message: "pen not found".to_owned(),
+            },
+            &["\nHint:", "hogman pen list", "hogman sync"],
+        ),
+        (
+            "reg_http_429",
+            RegistryClientError::HttpStatus {
+                status: 429,
+                code: None,
+                message: "rate limit exceeded".to_owned(),
+            },
+            &["\nHint:", "try again"],
+        ),
+        (
+            "reg_http_503",
+            RegistryClientError::HttpStatus {
+                status: 503,
+                code: None,
+                message: "service unavailable".to_owned(),
+            },
+            &["\nHint:", "temporarily unavailable", "hogman doctor"],
+        ),
+    ];
+
+    for (label, reg_err, required_fragments) in reg_cases {
+        let wrapped = anyhow::Error::new(match reg_err {
+            RegistryClientError::Transport(m) => RegistryClientError::Transport(m.clone()),
+            RegistryClientError::HttpStatus {
+                status,
+                code,
+                message,
+            } => RegistryClientError::HttpStatus {
+                status: *status,
+                code: code.clone(),
+                message: message.clone(),
+            },
+            _ => unreachable!(),
+        })
+        .context("failed talking to registry");
+        let rendered = assert_clean(label, &wrapped);
+        for frag in *required_fragments {
+            assert!(
+                rendered.contains(frag),
+                "[{label}] expected {frag:?} in:\n{rendered}"
+            );
+        }
+        assert_eq!(
+            rendered.matches("Hint:").count(),
+            1,
+            "[{label}] expected exactly one Hint: line in:\n{rendered}"
+        );
+    }
+
+    // Do not duplicate Hint: when the error already carries one.
+    let pre_hinted = anyhow::Error::new(RegistryClientError::HttpStatus {
+        status: 503,
+        code: None,
+        message: "service unavailable".to_owned(),
+    })
+    .context("sync failed\nHint: already provided");
+    let rendered_pre = assert_clean("pre_hinted_registry_err", &pre_hinted);
+    assert_eq!(
+        rendered_pre.matches("Hint:").count(),
+        1,
+        "must not append duplicate Hint: line:\n{rendered_pre}"
+    );
+
+    let _ = std::fs::remove_dir_all(&work);
 }
 
 #[test]

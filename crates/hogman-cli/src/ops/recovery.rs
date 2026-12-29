@@ -172,13 +172,13 @@ fn resolve_recovery_devices(
                 }
                 if state.revoked_pubkeys().contains(pk) {
                     bail!(
-                        "cannot --keep-device {}: device is already permanently revoked in Layer-0 and must re-enroll with a fresh keypair via `hogman open` -> `hogman knock` -> `hogman approve`",
+                        "cannot --keep-device {}: device is already permanently revoked and must re-enroll with a fresh keypair via `hogman open` -> `hogman knock` -> `hogman approve`",
                         pk.to_hex()
                     );
                 }
                 if !state.active_devices().contains_key(pk) {
                     bail!(
-                        "cannot --keep-device {}: device is not an active Layer-0 device",
+                        "cannot --keep-device {}: device is not an active device in this pen",
                         pk.to_hex()
                     );
                 }
@@ -338,7 +338,7 @@ pub async fn plan_recover_rotate_owner(
     let derived = phrase.derive_secrets();
     if derived.pk_recovery() != rec.pk_recovery {
         bail!(
-            "derived recovery public key does not match pinned pk_recovery for pen '{}'",
+            "this 24-word recovery phrase does not match pen '{}'; check word order and spelling (each pen has its own recovery phrase)",
             rec.pen_slug
         );
     }
@@ -391,7 +391,7 @@ pub async fn plan_recover_rotate_owner(
 
     if derived.pk_recovery() != state.pk_recovery() {
         bail!(
-            "derived recovery public key does not match active Layer-0 pk_recovery for pen '{}'",
+            "this 24-word recovery phrase does not match pen '{}'; check word order and spelling (each pen has its own recovery phrase)",
             rec.pen_slug
         );
     }
@@ -524,7 +524,7 @@ pub async fn execute_recover_rotate_owner_with_vault_password(
     let derived = phrase.derive_secrets();
     if derived.pk_recovery() != state.pk_recovery() {
         bail!(
-            "derived recovery public key does not match active Layer-0 pk_recovery for pen '{}'",
+            "this 24-word recovery phrase does not match pen '{}'; check word order and spelling (each pen has its own recovery phrase)",
             rec.pen_slug
         );
     }
@@ -751,9 +751,9 @@ pub async fn execute_recover_rotate_owner_with_vault_password(
                     _ => None,
                 };
                 let reason = if local_device_already_revoked {
-                    "local device was permanently revoked in Layer-0 prior to RotateOwner; re-enroll a fresh device under the rotated owner key".to_owned()
+                    "local device was permanently revoked prior to ownership recovery; re-enroll a fresh device under the new owner key".to_owned()
                 } else {
-                    "local device was revoked during RotateOwner; re-enroll a fresh device under the rotated owner key".to_owned()
+                    "local device was revoked during ownership recovery; re-enroll a fresh device under the new owner key".to_owned()
                 };
                 updated_rec.status = PenLifecycleStatus::Quarantined {
                     reason,
@@ -895,7 +895,7 @@ pub fn mint_freshness_attestation_for_state(
     now_unix: i64,
 ) -> anyhow::Result<FreshnessAttestation> {
     if sk_recovery.public_key() != state.pk_recovery() {
-        bail!("sk_recovery does not match active Layer-0 pk_recovery");
+        bail!("this 24-word recovery phrase does not match the pen's active recovery key");
     }
     let expires_at_unix = now_unix
         .checked_add(FRESHNESS_MAX_TTL_SECS)
@@ -927,7 +927,7 @@ pub fn sign_rotate_owner_cutover_artifacts(
     now_unix: i64,
 ) -> anyhow::Result<(FreshnessAttestation, PenSlugBinding)> {
     if sk_owner_new.public_key() != post_rotate_state.pk_owner() {
-        bail!("sk_owner_new does not match post-RotateOwner active pk_owner");
+        bail!("new owner key does not match the pen's active owner key after recovery");
     }
     let att = mint_freshness_attestation_for_state(sk_recovery, post_rotate_state, now_unix)?;
     let binding = sign_pen_slug_binding(

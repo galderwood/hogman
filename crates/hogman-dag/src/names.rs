@@ -186,18 +186,18 @@ fn validate_slug_common(
 ) -> Result<()> {
     if slug.len() < min_len || slug.len() > max_len {
         return Err(DagError::InvalidName(format!(
-            "{kind} slug {slug:?} must be {min_len}..={max_len} bytes, got {}",
+            "{kind} name {slug:?} must be {min_len}-{max_len} characters (got {})",
             slug.len()
         )));
     }
     if slug.contains("--") {
         return Err(DagError::InvalidName(format!(
-            "{kind} slug {slug:?} must not contain \"--\""
+            "{kind} name {slug:?} cannot contain double hyphens ('--')"
         )));
     }
     if !is_rfc1123_lower_label(slug) {
         return Err(DagError::InvalidName(format!(
-            "{kind} slug {slug:?} must match ^[a-z0-9]([a-z0-9-]*[a-z0-9])?$"
+            "{kind} name {slug:?} must be {min_len}-{max_len} lowercase letters, digits, or single hyphens, starting and ending with a letter or digit"
         )));
     }
     Ok(())
@@ -393,7 +393,7 @@ pub fn normalize_member_handle(raw: &str) -> Result<String> {
     let bytes = norm.as_bytes();
     if !(bytes[0].is_ascii_lowercase() || bytes[0].is_ascii_digit()) {
         return Err(DagError::InvalidName(format!(
-            "member handle {norm:?} must start with [a-z0-9]"
+            "member handle {norm:?} must start with a lowercase letter or digit"
         )));
     }
     if !bytes
@@ -401,7 +401,7 @@ pub fn normalize_member_handle(raw: &str) -> Result<String> {
         .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
     {
         return Err(DagError::InvalidName(format!(
-            "member handle {norm:?} may contain only [a-z0-9_-]"
+            "member handle {norm:?} may contain only lowercase letters, digits, underscores ('_'), and hyphens ('-')"
         )));
     }
     Ok(norm)

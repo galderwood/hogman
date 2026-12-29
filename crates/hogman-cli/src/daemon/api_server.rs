@@ -1911,6 +1911,7 @@ mod tests {
                     Ok(SendDirectOutcome {
                         target_devices: vec![],
                         accepted_msg_ids: vec![[0x11; 16]],
+                        accepted_devices: vec![],
                         rejected: vec![],
                     })
                 })
@@ -1929,6 +1930,7 @@ mod tests {
                     Ok(SendDirectOutcome {
                         target_devices: vec![recipient_device],
                         accepted_msg_ids: vec![[0x22; 16]],
+                        accepted_devices: vec![recipient_device],
                         rejected: vec![],
                     })
                 })
@@ -2279,6 +2281,19 @@ mod tests {
             assert!(
                 !prod_dial_adapter_code.contains(forbidden),
                 "api_dial_adapter.rs production code MUST NOT reference `{forbidden}` (`#5608`)"
+            );
+        }
+
+        // 5. `daemon/wake_dispatch.rs` (zero keychain handles, zero DaemonInner, zero ClientStore::open, zero store_lock, zero Owner ops)
+        let prod_wake_dispatch_code =
+            strip_tests_and_comments(include_str!("wake_dispatch.rs"));
+        for forbidden in strict_forbidden
+            .into_iter()
+            .chain(["DaemonInner", "store_lock"])
+        {
+            assert!(
+                !prod_wake_dispatch_code.contains(forbidden),
+                "wake_dispatch.rs production code MUST NOT reference `{forbidden}` (`#5608`)"
             );
         }
     }

@@ -12,7 +12,7 @@
 //!   require `sender_pubkey == state.pk_owner()` for pinned shouts, and never trial-decrypt
 //!   shouts across `gmk_epoch`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{Read, Write};
 use std::path::Path;
 
@@ -183,6 +183,9 @@ pub fn resolve_recipient_device(
 pub struct SendDirectOutcome {
     pub target_devices: Vec<Ed25519PublicKey>,
     pub accepted_msg_ids: Vec<[u8; POBOX_ID_LEN]>,
+    /// Deduplicated verified recipient devices whose sent `msg_id` was accepted by the registry
+    /// and NOT present in `rejected` (fail-closed; unknown/forged `msg_id`s are ignored).
+    pub accepted_devices: Vec<Ed25519PublicKey>,
     pub rejected: Vec<PoboxDirectRejection>,
 }
 
@@ -747,6 +750,8 @@ async fn send_direct_to_targets(
 
     let mut target_devices = Vec::with_capacity(targets.len());
     let mut envelopes = Vec::with_capacity(targets.len());
+    let mut msg_id_to_device: HashMap<[u8; POBOX_ID_LEN], Ed25519PublicKey> =
+        HashMap::with_capacity(targets.len());
 
     for (recipient_pk, recipient_ek) in targets {
         let msg_id: [u8; POBOX_ID_LEN] = random_bytes()?;
@@ -765,6 +770,7 @@ async fn send_direct_to_targets(
         payload.sign(sk_sender)?;
         let env = seal_direct_mail(&recipient_ek, &payload)?;
         envelopes.push(env.to_canonical_cbor()?);
+        msg_id_to_device.insert(msg_id, recipient_pk);
         target_devices.push(recipient_pk);
     }
     drop(body);
@@ -779,9 +785,30 @@ async fn send_direct_to_targets(
         rejected.extend(resp.rejected);
     }
 
+    let rejected_devices: BTreeSet<Ed25519PublicKey> =
+        rejected.iter().map(|r| r.recipient_device_pubkey).collect();
+    let rejected_msg_ids: BTreeSet<[u8; POBOX_ID_LEN]> = rejected.iter().map(|r| r.msg_id).collect();
+    let mut seen_accepted_devices = BTreeSet::new();
+    let mut accepted_devices = Vec::new();
+    for msg_id in &accepted_msg_ids {
+        if rejected_msg_ids.contains(msg_id) {
+            continue;
+        }
+        let Some(&device_pk) = msg_id_to_device.get(msg_id) else {
+            continue;
+        };
+        if rejected_devices.contains(&device_pk) {
+            continue;
+        }
+        if seen_accepted_devices.insert(device_pk) {
+            accepted_devices.push(device_pk);
+        }
+    }
+
     Ok(SendDirectOutcome {
         target_devices,
         accepted_msg_ids,
+        accepted_devices,
         rejected,
     })
 }
@@ -4430,6 +4457,192 @@ mod tests {
                 .as_deref(),
             Some("hooks.local-manual.example")
         );
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn send_direct_outcome_accepted_devices_filters_partial_forged_and_dual_listed_ids() {
+        use axum::Router;
+        use axum::body::Bytes;
+        use axum::extract::Path as AxumPath;
+        use axum::http::StatusCode;
+        use axum::routing::post;
+        use ciborium::Value;
+        use hogman_dag::cbor::{
+            CborMapBuilder, CborMapReader, cbor_bytes, decode_canonical_value_int_keys,
+            encode_canonical_value_int_keys, expect_array, expect_bytes,
+        };
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        let now = 1_760_000_000i64;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let reg_url = Url::parse(&format!("http://{addr}")).unwrap();
+        let pen = build_test_pen(reg_url.clone(), now);
+        let bob_desktop_pk = pen.bob.sk.public_key();
+        let bob_laptop_pk = pen._bob_laptop.sk.public_key();
+        let mode = Arc::new(AtomicU8::new(0));
+        let mode_srv = Arc::clone(&mode);
+
+        let app = Router::new().route(
+            "/v2/pens/{gid}/pobox/direct",
+            post(move |AxumPath(_gid): AxumPath<String>, body: Bytes| {
+                let mode = Arc::clone(&mode_srv);
+                async move {
+                    let val = decode_canonical_value_int_keys(&body).unwrap();
+                    let mut r = CborMapReader::new(&val).unwrap();
+                    let arr = expect_array(r.take_required(1).unwrap()).unwrap();
+                    r.finish().unwrap();
+
+                    let mut envs = Vec::new();
+                    for item in arr {
+                        let raw = expect_bytes(item).unwrap();
+                        envs.push(DirectEnvelope::from_canonical_cbor(raw).unwrap());
+                    }
+
+                    let make_rej = |pk: Ed25519PublicKey, msg_id: [u8; POBOX_ID_LEN], reason: &str| {
+                        let mut m = CborMapBuilder::new();
+                        m.insert(1, cbor_bytes(pk.as_bytes()))
+                            .insert(2, cbor_bytes(msg_id))
+                            .insert(3, Value::Text(reason.to_owned()));
+                        m.build()
+                    };
+
+                    let mut accepted = Vec::new();
+                    let mut rejected = Vec::new();
+                    match mode.load(Ordering::SeqCst) {
+                        // Mode 0: Partial acceptance (bob_desktop accepted, bob_laptop rejected).
+                        0 => {
+                            for env in &envs {
+                                if env.recipient_device_pubkey == bob_desktop_pk {
+                                    accepted.push(cbor_bytes(env.msg_id));
+                                } else {
+                                    rejected.push(make_rej(
+                                        env.recipient_device_pubkey,
+                                        env.msg_id,
+                                        "quota_full",
+                                    ));
+                                }
+                            }
+                        }
+                        // Mode 1: Registry returns forged/unknown msg_id + duplicate accepted ID.
+                        1 => {
+                            let forged = [0xfe; POBOX_ID_LEN];
+                            accepted.push(cbor_bytes(forged));
+                            if let Some(first) = envs
+                                .iter()
+                                .find(|e| e.recipient_device_pubkey == bob_desktop_pk)
+                            {
+                                accepted.push(cbor_bytes(first.msg_id));
+                                accepted.push(cbor_bytes(first.msg_id));
+                            }
+                        }
+                        // Mode 2: Same device appears in BOTH accepted and rejected (fail-closed exclude!).
+                        2 => {
+                            for env in &envs {
+                                accepted.push(cbor_bytes(env.msg_id));
+                                if env.recipient_device_pubkey == bob_desktop_pk {
+                                    rejected.push(make_rej(
+                                        env.recipient_device_pubkey,
+                                        env.msg_id,
+                                        "contradictory_reject",
+                                    ));
+                                }
+                            }
+                        }
+                        // Mode 3: All rejected.
+                        _ => {
+                            for env in &envs {
+                                rejected.push(make_rej(
+                                    env.recipient_device_pubkey,
+                                    env.msg_id,
+                                    "all_rejected",
+                                ));
+                            }
+                        }
+                    }
+
+                    let mut resp_map = CborMapBuilder::new();
+                    resp_map
+                        .insert(1, Value::Array(accepted))
+                        .insert(2, Value::Array(rejected));
+                    (
+                        StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "application/cbor")],
+                        encode_canonical_value_int_keys(&resp_map.build()).unwrap(),
+                    )
+                }
+            }),
+        );
+
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let client = RegistryClient::new(reg_url, true).unwrap();
+
+        // Mode 0: partial acceptance -> ONLY bob_desktop in accepted_devices.
+        mode.store(0, Ordering::SeqCst);
+        let out0 = send_direct_message(
+            &client,
+            &pen.alice.sk,
+            &pen.state,
+            &pen.dir,
+            RecipientTarget::Handle("bob".to_owned()),
+            MailBody::TextMessage("partial".to_owned()),
+            now,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out0.target_devices.len(), 2);
+        assert_eq!(out0.accepted_devices, vec![bob_desktop_pk]);
+        assert_eq!(out0.rejected.len(), 1);
+        assert_eq!(out0.rejected[0].recipient_device_pubkey, bob_laptop_pk);
+
+        // Mode 1: forged unknown msg_id ignored and duplicate accepted msg_id deduplicated.
+        mode.store(1, Ordering::SeqCst);
+        let out1 = send_direct_message(
+            &client,
+            &pen.alice.sk,
+            &pen.state,
+            &pen.dir,
+            RecipientTarget::Handle("bob".to_owned()),
+            MailBody::TextMessage("forged".to_owned()),
+            now + 1,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out1.accepted_devices, vec![bob_desktop_pk]);
+
+        // Mode 2: device appearing in BOTH accepted and rejected is excluded fail-closed.
+        mode.store(2, Ordering::SeqCst);
+        let out2 = send_direct_message(
+            &client,
+            &pen.alice.sk,
+            &pen.state,
+            &pen.dir,
+            RecipientTarget::Handle("bob".to_owned()),
+            MailBody::TextMessage("both".to_owned()),
+            now + 2,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out2.accepted_devices, vec![bob_laptop_pk]);
+
+        // Mode 3: all rejected -> accepted_devices empty.
+        mode.store(3, Ordering::SeqCst);
+        let out3 = send_direct_message(
+            &client,
+            &pen.alice.sk,
+            &pen.state,
+            &pen.dir,
+            RecipientTarget::Handle("bob".to_owned()),
+            MailBody::TextMessage("none".to_owned()),
+            now + 3,
+        )
+        .await
+        .unwrap();
+        assert!(out3.accepted_devices.is_empty());
 
         server.abort();
     }

@@ -25,11 +25,14 @@ mod revocation;
 mod runtime;
 mod snapshots;
 mod sync_loop;
+mod wake_dispatch;
 
 #[cfg(test)]
 mod phase_b1_tests;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod wake_tests;
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -83,7 +86,7 @@ pub use ipc::{
     DaemonStreamListenSession, DaemonStreamStdioSession, connect_game_via_daemon_ipc,
     connect_stream_dial_bind_via_daemon_ipc, connect_stream_dial_stdio_via_daemon_ipc,
     connect_stream_listen_via_daemon_ipc, list_dials_via_daemon_ipc,
-    list_stream_services_via_daemon_ipc, reload_dials_via_daemon_ipc,
+    list_stream_services_via_daemon_ipc, notify_wake_via_daemon_ipc, reload_dials_via_daemon_ipc,
     reload_streams_via_daemon_ipc, subscribe_events_via_daemon_ipc,
 };
 pub use ipc::{
@@ -91,7 +94,8 @@ pub use ipc::{
     IPC_SOCKET_FILE_NAME, MAX_CONCURRENT_DAEMON_GAME_TUNNELS, MAX_CONCURRENT_DAEMON_STREAM_DIALS,
     MAX_CONCURRENT_DAEMON_STREAM_LISTENERS, MAX_CONCURRENT_EVENTS_CLI_STREAMS,
     MAX_CONCURRENT_INBOX_WATCH_STREAMS, MAX_GAME_IPC_DIRECT_ADDRS, MAX_IPC_REQUEST_BYTES,
-    MAX_STREAM_LISTEN_ALLOWED_PEERS, StreamServiceListEntry, default_ipc_socket_path,
+    MAX_STREAM_LISTEN_ALLOWED_PEERS, MAX_WAKE_NOTIFY_DEVICES, StreamServiceListEntry,
+    default_ipc_socket_path,
 };
 pub use hosting::DEFAULT_SHARES_WATCH_INTERVAL;
 pub use lock_log::{
@@ -112,6 +116,10 @@ pub use snapshots::{
 };
 pub use sync_loop::{MAX_SSE_FRAME_BYTES, SseEvent, SseLineParser};
 pub(crate) use sync_loop::start_standalone_pobox_sync;
+pub use wake_dispatch::{
+    MAX_WAKE_CONCURRENT_TASKS, MAX_WAKE_QUEUE_ENTRIES, MAX_WAKE_TIMERS,
+    WAKE_TRAILING_JITTER_MAX_SECS, WAKE_TRANSIENT_RETRY_DELAY, WakeDispatcher,
+};
 
 /// Default background reconciliation interval for each active pen (30 seconds).
 pub const DEFAULT_DAEMON_SYNC_INTERVAL: Duration = Duration::from_secs(30);

@@ -134,6 +134,7 @@ pub fn apply_pen_sync_result_split(
                 pending_notices: Vec::new(),
                 committed_owner_ek: false,
                 self_revokes_since_gmk_rotation: 0,
+                revoked_published_wakers: Vec::new(),
                 directory: None,
             };
             Ok((outcome, Some(*state)))
@@ -181,6 +182,7 @@ pub fn apply_pen_sync_result_split(
                 pending_notices: Vec::new(),
                 committed_owner_ek: false,
                 self_revokes_since_gmk_rotation: 0,
+                revoked_published_wakers: Vec::new(),
                 directory: None,
             };
             Ok((outcome, Some(*state)))
@@ -261,6 +263,7 @@ pub fn apply_pen_sync_result_split(
                 pending_notices: Vec::new(),
                 committed_owner_ek: false,
                 self_revokes_since_gmk_rotation: 0,
+                revoked_published_wakers: Vec::new(),
                 directory: None,
             };
             Ok((outcome, Some(*state)))
@@ -293,6 +296,9 @@ pub fn apply_pen_sync_result_split(
             let mut outcome_dir_seq = 0u64;
             let refreshed_binding: std::cell::RefCell<Option<hogman_dag::PenSlugBinding>> =
                 std::cell::RefCell::new(None);
+            let revoked_published_wakers: std::cell::RefCell<
+                Vec<crate::state::RevokedPublishedWaker>,
+            > = std::cell::RefCell::new(Vec::new());
             let mut new_member_devices: Vec<NewMemberDeviceNotice> = Vec::new();
             let mut hosting_enabled_notice = false;
             let prev_is_host_in_lock = std::cell::Cell::new(false);
@@ -516,11 +522,13 @@ pub fn apply_pen_sync_result_split(
                             .map_err(|e| crate::CliError::Config(e.to_string()))?;
                         let gmk_res = store_pen_gmk(hot, group_id, &gmk)
                             .map_err(|e| crate::CliError::Config(e.to_string()));
-                        let wakes_res = crate::state::purge_revoked_bot_wakes_locked(
+                        let wakes_res = crate::state::reconcile_wakes_with_authority_locked(
                             root_dir, &group_id, &state,
                         );
                         gmk_res?;
-                        wakes_res?;
+                        let wakes_report = wakes_res?;
+                        *revoked_published_wakers.borrow_mut() =
+                            wakes_report.revoked_published_wakers;
 
                         // Unified single-daemon hosting never auto-creates workstation hostd.json /
                         // hostd.key during sync. Keep pen_slug_binding refresh/strip strictly for
@@ -639,6 +647,7 @@ pub fn apply_pen_sync_result_split(
                 pending_notices: persisted_pending_notices,
                 committed_owner_ek: false,
                 self_revokes_since_gmk_rotation,
+                revoked_published_wakers: revoked_published_wakers.into_inner(),
                 directory: outcome_dir,
             };
             Ok((outcome, Some(state)))

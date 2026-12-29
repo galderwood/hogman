@@ -128,22 +128,26 @@ pub(super) fn build_upstream_tls_connector(
     upstream_ca_pem: Option<&Path>,
     upstream_cert_sha256: Option<&str>,
     default_roots: &Arc<RootCertStore>,
-) -> Result<TlsConnector> {
+) -> Result<(TlsConnector, Option<[u8; 32]>)> {
     ensure_crypto_provider();
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let base_builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|err| HostdError::Tls(format!("upstream TLS config failed: {err}")))?;
 
-    let cfg = if let Some(pin_hex) = upstream_cert_sha256 {
+    let (cfg, ca_pem_hash) = if let Some(pin_hex) = upstream_cert_sha256 {
         let pin = parse_spki_sha256_pin(pin_hex)?;
         let verifier = Arc::new(SpkiPinServerVerifier::new(pin));
-        base_builder
-            .dangerous()
-            .with_custom_certificate_verifier(verifier)
-            .with_no_client_auth()
+        (
+            base_builder
+                .dangerous()
+                .with_custom_certificate_verifier(verifier)
+                .with_no_client_auth(),
+            None,
+        )
     } else if let Some(ca_path) = upstream_ca_pem {
         let pem_bytes = read_validated_pem_file(ca_path, MAX_ACME_CUSTOM_ROOT_PEM_BYTES)?;
+        let pem_hash = *blake3::hash(&pem_bytes).as_bytes();
         let mut reader = io::Cursor::new(&pem_bytes);
         let mut store = RootCertStore::empty();
         for item in rustls_pemfile::certs(&mut reader) {
@@ -166,16 +170,22 @@ pub(super) fn build_upstream_tls_connector(
                 ca_path.display()
             )));
         }
-        base_builder
-            .with_root_certificates(store)
-            .with_no_client_auth()
+        (
+            base_builder
+                .with_root_certificates(store)
+                .with_no_client_auth(),
+            Some(pem_hash),
+        )
     } else {
-        base_builder
-            .with_root_certificates(Arc::clone(default_roots))
-            .with_no_client_auth()
+        (
+            base_builder
+                .with_root_certificates(Arc::clone(default_roots))
+                .with_no_client_auth(),
+            None,
+        )
     };
 
-    Ok(TlsConnector::from(Arc::new(cfg)))
+    Ok((TlsConnector::from(Arc::new(cfg)), ca_pem_hash))
 }
 
 /// Leaf SPKI SHA-256 certificate verifier for LAN HTTPS upstreams with self-signed certs.

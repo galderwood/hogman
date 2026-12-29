@@ -21,7 +21,7 @@ use super::super::pobox_door::format_remaining_ttl;
 use super::super::sanitize::sanitize_single_line;
 use super::super::state::{
     DoorPanelRow, FocusPanel, LogLevel, MemberGroupView, MemberPanelRow, PendingRequestItem,
-    RightTab, TuiState,
+    RightTab, TuiState, format_send_peer_label, format_transfer_bytes,
 };
 use super::super::theme::Theme;
 use super::panels::share_status_badge;
@@ -733,6 +733,38 @@ fn append_pen_overview_lines(
         }
     }
 
+    let active_xfrs = state.active_transfers_for_pen(&pen.pen_slug);
+    if !active_xfrs.is_empty() {
+        lines.push((Line::from(""), 0));
+        lines.push((
+            Line::from(Span::styled(
+                format!("Active P2P Transfers ({}):", active_xfrs.len()),
+                theme.ok(),
+            )),
+            0,
+        ));
+        for xfr in active_xfrs {
+            let pct = xfr.percent();
+            let bar = format_ascii_progress_bar(pct, 16);
+            lines.push((
+                Line::from(vec![
+                    Span::styled("  [XFR] ", theme.ok()),
+                    Span::styled(format!("{bar} {pct:>3}%  "), theme.bright()),
+                    Span::styled(
+                        format!(
+                            "{} ({}/{})",
+                            sanitize_single_line(&xfr.root_name),
+                            format_transfer_bytes(xfr.bytes_done),
+                            format_transfer_bytes(xfr.total_bytes),
+                        ),
+                        theme.base(),
+                    ),
+                ]),
+                4,
+            ));
+        }
+    }
+
     if !pen.pending_notices.is_empty() {
         lines.push((Line::from(""), 0));
         lines.push((
@@ -1396,13 +1428,18 @@ fn append_door_inspector_lines(
                     fingerprint,
                     ..
                 } => {
-                    lines.push((
-                        Line::from(Span::styled(
+                    let (title_text, action_text) = if pen.local_is_owner {
+                        (
+                            "Pending Own-Device Request",
+                            " verify 6-digit code & approve",
+                        )
+                    } else {
+                        (
                             "Pending AddOwnDevice Request (forward to pen owner)",
-                            theme.warn(),
-                        )),
-                        0,
-                    ));
+                            " verify 6-digit code & forward to owner",
+                        )
+                    };
+                    lines.push((Line::from(Span::styled(title_text, theme.warn())), 0));
                     lines.push((Line::from(""), 0));
                     lines.push(kv_row(
                         "Handle:",
@@ -1442,7 +1479,68 @@ fn append_door_inspector_lines(
                             Span::styled("[a]", theme.bright()),
                             Span::styled(" / ", theme.dim()),
                             Span::styled("[Enter]", theme.bright()),
-                            Span::styled(" verify 6-digit code & forward to owner", theme.base()),
+                            Span::styled(action_text, theme.base()),
+                        ]),
+                        0,
+                    ));
+                }
+                PendingRequestItem::AddOwnBackfill {
+                    door_id_hex,
+                    handle,
+                    device_name,
+                    fingerprint,
+                    ..
+                } => {
+                    lines.push((
+                        Line::from(Span::styled(
+                            "Pending Own-Device Directory Backfill (already active in Layer-0)",
+                            theme.warn(),
+                        )),
+                        0,
+                    ));
+                    lines.push((Line::from(""), 0));
+                    lines.push(kv_row(
+                        "Handle:",
+                        format!("@{}", sanitize_single_line(handle)),
+                        theme.bright(),
+                        theme,
+                    ));
+                    lines.push(kv_row(
+                        "Device:",
+                        sanitize_single_line(device_name),
+                        theme.base(),
+                        theme,
+                    ));
+                    lines.push(kv_row("Role:", "device (non-host)", theme.base(), theme));
+                    lines.push(kv_row(
+                        "Key ID:",
+                        sanitize_single_line(fingerprint),
+                        theme.bright(),
+                        theme,
+                    ));
+                    lines.push(kv_row(
+                        "Door ID:",
+                        abbreviate_hex(door_id_hex, 8, 4),
+                        theme.dim(),
+                        theme,
+                    ));
+                    lines.push((Line::from(""), 0));
+                    lines.push((
+                        Line::from(Span::styled(
+                            "6-digit SAS verification code is hidden in passive view.",
+                            theme.warn_text(),
+                        )),
+                        0,
+                    ));
+                    lines.push((
+                        Line::from(vec![
+                            Span::styled("[a]", theme.bright()),
+                            Span::styled(" / ", theme.dim()),
+                            Span::styled("[Enter]", theme.bright()),
+                            Span::styled(
+                                " verify 6-digit code & backfill encrypted directory",
+                                theme.base(),
+                            ),
                         ]),
                         0,
                     ));
@@ -1510,9 +1608,178 @@ fn append_door_inspector_lines(
                         0,
                     ));
                 }
+                PendingRequestItem::IncomingSend {
+                    short_id,
+                    sender_handle,
+                    sender_device,
+                    sender_fingerprint,
+                    root_name,
+                    kind,
+                    file_count,
+                    total_bytes,
+                    dest_preview,
+                    expires_at_unix,
+                    ..
+                } => {
+                    let rem = format_remaining_ttl(*expires_at_unix, crate::ops::unix_now_secs());
+                    let sender_label = format!(
+                        "{} [{}]",
+                        format_send_peer_label(sender_handle, sender_device),
+                        sanitize_single_line(sender_fingerprint),
+                    );
+                    let kind_desc = if kind == "folder" {
+                        format!("Folder ({file_count} file(s))")
+                    } else {
+                        "File".to_owned()
+                    };
+                    lines.push((
+                        Line::from(Span::styled(
+                            "Pending Incoming Direct P2P Send [SND]",
+                            theme.warn(),
+                        )),
+                        0,
+                    ));
+                    lines.push((Line::from(""), 0));
+                    lines.push(kv_row(
+                        "Transfer ID:",
+                        sanitize_single_line(short_id),
+                        theme.bright(),
+                        theme,
+                    ));
+                    lines.push(kv_row("From:", sender_label, theme.bright(), theme));
+                    lines.push(kv_row(
+                        "Item:",
+                        sanitize_single_line(root_name),
+                        theme.bright(),
+                        theme,
+                    ));
+                    lines.push(kv_row("Kind:", kind_desc, theme.base(), theme));
+                    lines.push(kv_row(
+                        "Size:",
+                        format_transfer_bytes(*total_bytes),
+                        theme.base(),
+                        theme,
+                    ));
+                    lines.push(kv_row(
+                        "Save to:",
+                        sanitize_single_line(dest_preview),
+                        theme.ok(),
+                        theme,
+                    ));
+                    lines.push(kv_row("Expires:", rem, theme.warn_text(), theme));
+                    lines.push(kv_row(
+                        "Transport:",
+                        "Direct P2P UDP (reveals public IP/UDP port; zero bytes relayed)",
+                        theme.dim(),
+                        theme,
+                    ));
+                    lines.push((Line::from(""), 0));
+                    lines.push((
+                        Line::from(vec![
+                            Span::styled("[a]", theme.bright()),
+                            Span::styled(" / ", theme.dim()),
+                            Span::styled("[Enter]", theme.bright()),
+                            Span::styled(" review & accept / decline  ", theme.base()),
+                            Span::styled("[y]", theme.bright()),
+                            Span::styled(" copy sender Key ID", theme.dim()),
+                        ]),
+                        0,
+                    ));
+                    lines.push((
+                        Line::from(Span::styled(
+                            format!(
+                                "Different folder? hogman receive {} --dir <path>",
+                                sanitize_single_line(short_id),
+                            ),
+                            theme.dim(),
+                        )),
+                        0,
+                    ));
+                }
+            }
+        }
+        DoorPanelRow::ActiveTransfer(xfr) => {
+            let pct = xfr.percent();
+            let bar = format_ascii_progress_bar(pct, 24);
+            let dir_label = if xfr.direction == "outbound" {
+                "Outbound (sending)"
+            } else {
+                "Inbound (receiving)"
+            };
+            lines.push((
+                Line::from(Span::styled(
+                    "Active Direct P2P Transfer [XFR]",
+                    theme.ok(),
+                )),
+                0,
+            ));
+            lines.push((Line::from(""), 0));
+            lines.push(kv_row(
+                "Transfer ID:",
+                sanitize_single_line(&xfr.short_id),
+                theme.bright(),
+                theme,
+            ));
+            lines.push(kv_row("Direction:", dir_label, theme.base(), theme));
+            lines.push(kv_row(
+                "Peer:",
+                sanitize_single_line(&xfr.peer_label),
+                theme.bright(),
+                theme,
+            ));
+            lines.push(kv_row(
+                "Item:",
+                sanitize_single_line(&xfr.root_name),
+                theme.bright(),
+                theme,
+            ));
+            lines.push(kv_row(
+                "Progress:",
+                format!("{bar} {pct}%"),
+                theme.ok(),
+                theme,
+            ));
+            lines.push(kv_row(
+                "Transferred:",
+                format!(
+                    "{} / {} ({}/{} file(s))",
+                    format_transfer_bytes(xfr.bytes_done),
+                    format_transfer_bytes(xfr.total_bytes),
+                    xfr.files_done,
+                    xfr.file_count,
+                ),
+                theme.base(),
+                theme,
+            ));
+            if let Some(ref note) = xfr.status_note {
+                lines.push(kv_row(
+                    "Status:",
+                    sanitize_single_line(note),
+                    theme.warn_text(),
+                    theme,
+                ));
+            }
+            if xfr.direction == "inbound" {
+                lines.push((Line::from(""), 0));
+                lines.push((
+                    Line::from(vec![
+                        Span::styled("[c]", theme.bright()),
+                        Span::styled(" cancel transfer  ", theme.base()),
+                        Span::styled("[y]", theme.bright()),
+                        Span::styled(" copy transfer ID", theme.dim()),
+                    ]),
+                    0,
+                ));
             }
         }
     }
+}
+
+fn format_ascii_progress_bar(percent: u8, width: usize) -> String {
+    let filled = ((usize::from(percent.min(100)) * width) + 50) / 100;
+    let filled = filled.min(width);
+    let empty = width.saturating_sub(filled);
+    format!("[{}{}]", "█".repeat(filled), "░".repeat(empty))
 }
 
 enum StreamItem<'a> {

@@ -1470,7 +1470,7 @@ dependencies = [
 
 [[package]]
 name = "hogman-acme"
-version = "0.2.13"
+version = "0.2.14"
 dependencies = [
  "blake3",
  "bytes",
@@ -1498,7 +1498,7 @@ dependencies = [
 
 [[package]]
 name = "hogman-cli"
-version = "0.2.13"
+version = "0.2.14"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1507,6 +1507,7 @@ dependencies = [
  "axum",
  "blake3",
  "bytes",
+ "cap-std",
  "chacha20poly1305",
  "ciborium",
  "clap",
@@ -1532,6 +1533,7 @@ dependencies = [
  "ratatui",
  "rcgen",
  "reqwest",
+ "rustix",
  "rustls",
  "rustls-pki-types",
  "serde",
@@ -1542,6 +1544,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-util",
+ "toml",
  "tracing",
  "tracing-subscriber",
  "url",
@@ -1550,7 +1553,7 @@ dependencies = [
 
 [[package]]
 name = "hogman-dag"
-version = "0.2.13"
+version = "0.2.14"
 dependencies = [
  "aws-lc-rs",
  "bip39",
@@ -1571,14 +1574,14 @@ dependencies = [
 
 [[package]]
 name = "hogman-darwin-proc"
-version = "0.2.13"
+version = "0.2.14"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "hogman-hostd"
-version = "0.2.13"
+version = "0.2.14"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -1621,7 +1624,7 @@ dependencies = [
 
 [[package]]
 name = "hogman-mobile"
-version = "0.2.13"
+version = "0.2.14"
 dependencies = [
  "bytes",
  "hex",
@@ -1644,9 +1647,10 @@ dependencies = [
 
 [[package]]
 name = "hogman-net"
-version = "0.2.13"
+version = "0.2.14"
 dependencies = [
  "arc-swap",
+ "blake3",
  "bytes",
  "ciborium",
  "dashmap",
@@ -1672,6 +1676,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-util",
  "tracing",
+ "unicode-normalization",
  "url",
  "webpki-roots",
  "zeroize",
@@ -1679,7 +1684,7 @@ dependencies = [
 
 [[package]]
 name = "hogman-win-proc"
-version = "0.2.13"
+version = "0.2.14"
 dependencies = [
  "windows-sys 0.61.2",
  "zeroize",
@@ -3913,6 +3918,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "serde_spanned"
+version = "1.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782"
+dependencies = [
+ "serde_core",
+]
+
+[[package]]
 name = "serde_urlencoded"
 version = "0.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4416,6 +4430,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "toml"
+version = "1.2.3+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "26b1f26e9485c1fa43ee89fe76e9f3fb9e2e52bb227f8594b4d687496b83d073"
+dependencies = [
+ "indexmap",
+ "serde_core",
+ "serde_spanned",
+ "toml_datetime",
+ "toml_parser",
+ "toml_writer",
+ "winnow",
+]
+
+[[package]]
 name = "toml_datetime"
 version = "1.1.3+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4444,6 +4473,12 @@ checksum = "0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a"
 dependencies = [
  "winnow",
 ]
+
+[[package]]
+name = "toml_writer"
+version = "1.2.0+spec-1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tower"

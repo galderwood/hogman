@@ -1,12 +1,12 @@
-//! Unified PO Box onboarding operations (`open`, `knock`, `device add`, `approve`) — Draft v5.
+//! Unified PO Box onboarding operations (`open`, `knock`, `approve`, `close`) — Draft v5.
 //!
 //! Security invariants:
 //! - Never logs `hgd1.` door keys, `door_secret`, or raw secret material.
 //! - Uses strict `hgd1.<door_id>.<payload_pin>.<door_secret>` parsing with no legacy fallback.
 //! - Binds `door_secret` inside `door_drop_aad` via `hogman_dag::pobox::{seal_door_drop, open_door_drop}`.
 //! - Requires explicit operator confirmation of the 6-digit full-transcript SAS code
-//!   on ALL `JoinPen` approvals and ALL `AddOwnDevice` forwards.
-//! - Never closes a door or deletes local `DoorHybridKem` state on `device add` until
+//!   on ALL `JoinPen` approvals and ALL `AddOwnDevice` approvals/forwards.
+//! - Never closes a door or deletes local `DoorHybridKem` state when forwarding `AddOwnDevice` until
 //!   `pobox_send_owner` succeeds.
 //! - Resolves authoritative handle strictly from `DirectorySnapshot.members[sender_device_pubkey]`
 //!   on owner-lane `DeviceAddRequest` approvals (never `knock.handle`) and always rejects `wants_host`.
@@ -55,17 +55,20 @@ use super::{
     load_verified_pen_gmk, resolve_pen, unix_now_secs,
 };
 
-pub(crate) use approve::backfill_join_drop_directory_if_missing;
+pub(crate) use approve::{
+    backfill_join_drop_directory_if_missing, backfill_owner_own_device_directory_if_missing,
+};
 pub use approve::{
     ForwardedDeviceAdd, OwnerRequestAction, OwnerRequestsBatch, PoboxApprovedDevice,
     VerifiedOwnerDeviceAdd, ack_pobox_door_drops, approve_pobox_join_drop,
-    approve_pobox_owner_requests, forward_device_add_to_owner, list_pobox_owner_requests,
-    process_pobox_owner_request,
+    approve_pobox_owner_own_device_drop, approve_pobox_owner_requests, forward_device_add_to_owner,
+    list_pobox_owner_requests, process_pobox_owner_request,
 };
 pub use knock::{
-    DoorDropsBatch, KnockWaitOutcome, SubmittedKnock, VerifiedPoboxDrop,
-    fetch_and_verify_door_drops, poll_knock_pickup, poll_knock_pickup_with_door_recheck,
-    submit_pobox_knock,
+    DoorDropsBatch, KnockWaitOutcome, OWN_DEVICE_HANDLE_FLAG_ERR, OWN_DEVICE_SERVER_FLAG_ERR,
+    SubmittedKnock, VerifiedKnockDoor, VerifiedPoboxDrop, fetch_and_verify_door_drops,
+    fetch_and_verify_door_for_knock, poll_knock_pickup, poll_knock_pickup_with_door_recheck,
+    submit_pobox_knock, submit_verified_pobox_knock,
 };
 
 /// Maximum number of door drop IDs acknowledged per `POST .../drops/ack` request.
@@ -294,20 +297,28 @@ impl fmt::Debug for OpenedPoboxDoor {
     }
 }
 
-/// Opens a PO Box public drop-slot door (`JoinPen` for active owner, `AddOwnDevice` for active
-/// member device), persists its ephemeral `DoorHybridKem` state locally, and rolls back the local
-/// secret immediately if uploading the door to `hogman-registry` fails.
+/// Opens a PO Box public drop-slot door (`JoinPen` for active owner when `own_device == false`,
+/// or `AddOwnDevice` for any active pen member or owner when `own_device == true`), persists
+/// its ephemeral `DoorHybridKem` state locally, and rolls back the local secret immediately if
+/// uploading the door to `hogman-registry` fails.
+///
+/// Bare `open` (`own_device == false`) is strictly owner-only: calling it on a non-owner device
+/// fails closed with an actionable `--own-device` hint.
+///
+/// When `own_device == true`, NEVER loads or unlocks `sk_owner` (`HGO1` vault stays locked), signs
+/// `DoorKind::AddOwnDevice` with `sk_transport`, and enforces `max_drops == 1`.
 ///
 /// When `max_drops` is `None`, resolves the default **after** Layer-0 sync:
 /// `POBOX_DEFAULT_MAX_DROPS` (`100`) for `JoinPen` and `1` for `AddOwnDevice`. When `Some(n)` is
-/// provided, validates `1..=POBOX_MAX_DROPS_LIMIT` upfront and fails closed if the synced door
-/// resolves to `AddOwnDevice` with `n != 1`.
+/// provided, validates `1..=POBOX_MAX_DROPS_LIMIT` upfront and fails closed if `own_device == true`
+/// with `n != 1`.
 pub async fn open_pobox_door(
     store: &mut ClientStore,
     keychain: &dyn KeychainStore,
     pen_or_group_id: &str,
     ttl_secs: i64,
     max_drops: Option<u8>,
+    own_device: bool,
     allow_insecure_http: bool,
 ) -> anyhow::Result<OpenedPoboxDoor> {
     if !(1..=POBOX_TTL_SECS).contains(&ttl_secs) {
@@ -322,7 +333,10 @@ pub async fn open_pobox_door(
         rec.registry_url.clone(),
         allow_insecure_http,
     )?;
-    open_pobox_door_with_client(store, keychain, &client, &rec, ttl_secs, max_drops).await
+    open_pobox_door_with_client(
+        store, keychain, &client, &rec, ttl_secs, max_drops, own_device,
+    )
+    .await
 }
 
 /// Same as [`open_pobox_door`] using an explicit [`RegistryClient`] and [`PenClientRecord`].
@@ -333,12 +347,33 @@ pub async fn open_pobox_door_with_client(
     rec: &PenClientRecord,
     ttl_secs: i64,
     max_drops: Option<u8>,
+    own_device: bool,
 ) -> anyhow::Result<OpenedPoboxDoor> {
     if !(1..=POBOX_TTL_SECS).contains(&ttl_secs) {
         bail!("door TTL {ttl_secs}s must be in 1..={POBOX_TTL_SECS}s");
     }
     if let Some(n) = max_drops {
         validate_max_drops(n)?;
+    }
+
+    // Fail closed BEFORE any network call when bare `hogman open` (`own_device == false`) is
+    // invoked on a non-owner device (metadata-only check; never unlocks `HGO1`).
+    let owner_info = keychain.inspect_owner_state(rec.group_id)?;
+    let local_pk_owner_hint = store
+        .load_pen_authority_log_readonly(&rec.group_id)
+        .ok()
+        .flatten()
+        .map_or(rec.pk_owner, |st| st.pk_owner());
+    let maybe_active_owner = owner_info.active_pk_owner == Some(local_pk_owner_hint);
+    let has_staged_owner_key = owner_info
+        .staged_sk
+        .as_ref()
+        .is_some_and(|s| s.pending_pk_owner == Some(local_pk_owner_hint));
+    if !own_device && !maybe_active_owner && !has_staged_owner_key {
+        bail!(
+            "Only the pen owner can invite new members. To add another device of your own, run: hogman open --own-device --pen {}",
+            rec.pen_slug
+        );
     }
 
     // Enforce at most one open door per pen on this device. Sweep expired local doors first and
@@ -383,14 +418,7 @@ pub async fn open_pobox_door_with_client(
 
     let master_seed = load_or_init_master_seed(keychain)?;
     let sk_transport = derive_pen_transport_key(&master_seed, &rec.group_id);
-    let owner_info = keychain.inspect_owner_state(rec.group_id)?;
-    let local_pk_owner_hint = store
-        .load_pen_authority_log_readonly(&rec.group_id)
-        .ok()
-        .flatten()
-        .map_or(rec.pk_owner, |st| st.pk_owner());
-    let maybe_active_owner = owner_info.active_pk_owner == Some(local_pk_owner_hint);
-    let owner_sk_opt = if maybe_active_owner {
+    let owner_sk_opt = if !own_device && maybe_active_owner {
         load_owner_secret_key_opt(keychain, rec.group_id)?
     } else {
         None
@@ -418,29 +446,48 @@ pub async fn open_pobox_door_with_client(
             load_or_unwrap_verified_pen_gmk(store, keychain, client, &sk_transport, &state).await;
     }
 
+    let is_active_owner = owner_info.active_pk_owner == Some(state.pk_owner());
     // Re-check owner match against freshly synced `state.pk_owner()` in case ownership just
-    // rotated to this device since the cached local log.
-    let owner_sk_opt = match owner_sk_opt {
-        Some(sk) => Some(sk),
-        None if owner_info.active_pk_owner == Some(state.pk_owner()) => {
-            load_owner_secret_key_opt(keychain, rec.group_id)?
+    // rotated to this device since the cached local log (skipped when `own_device == true` so
+    // `hogman open --own-device` NEVER unlocks the `HGO1` owner vault).
+    let owner_sk_opt = if own_device {
+        None
+    } else {
+        match owner_sk_opt {
+            Some(sk) => Some(sk),
+            None if is_active_owner => load_owner_secret_key_opt(keychain, rec.group_id)?,
+            None => None,
         }
-        None => None,
     };
-    let had_local_owner_key = owner_sk_opt.is_some() || owner_info.active_pk_owner.is_some();
-    let (door_kind, opener_sk) = match owner_sk_opt {
-        Some(sk_o) if sk_o.public_key() == state.pk_owner() => (DoorKind::JoinPen, sk_o),
-        _ => {
-            if !state
-                .active_devices()
-                .contains_key(&sk_transport.public_key())
-            {
+    let (door_kind, opener_sk) = if own_device {
+        if !state
+            .active_devices()
+            .contains_key(&sk_transport.public_key())
+        {
+            bail!(
+                "this device is not an active member of pen '{}'",
+                rec.pen_slug
+            );
+        }
+        (DoorKind::AddOwnDevice, sk_transport)
+    } else {
+        match owner_sk_opt {
+            Some(sk_o) if sk_o.public_key() == state.pk_owner() => (DoorKind::JoinPen, sk_o),
+            _ => {
+                if !state
+                    .active_devices()
+                    .contains_key(&sk_transport.public_key())
+                {
+                    bail!(
+                        "this device is not an active member of pen '{}'",
+                        rec.pen_slug
+                    );
+                }
                 bail!(
-                    "this device is not an active member of pen '{}'",
+                    "Only the pen owner can invite new members. To add another device of your own, run: hogman open --own-device --pen {}",
                     rec.pen_slug
                 );
             }
-            (DoorKind::AddOwnDevice, sk_transport)
         }
     };
 
@@ -449,11 +496,6 @@ pub async fn open_pobox_door_with_client(
         (DoorKind::JoinPen, None) => POBOX_DEFAULT_MAX_DROPS,
         (DoorKind::AddOwnDevice, None | Some(1)) => 1,
         (DoorKind::AddOwnDevice, Some(n)) => {
-            if had_local_owner_key {
-                bail!(
-                    "this device is no longer the pen owner; AddOwnDevice doors only support max_drops = 1 (got {n}; refresh snapshot and reopen)"
-                );
-            }
             bail!("AddOwnDevice doors only support max_drops = 1 (got {n})");
         }
     };
@@ -461,7 +503,9 @@ pub async fn open_pobox_door_with_client(
     let hydrated =
         load_or_hydrate_directory(store, keychain, &state, Some(client), &opener_sk).await?;
 
-    if door_kind == DoorKind::AddOwnDevice {
+    // Non-owner AddOwnDevice doors must verify `owner_ek` so `hogman approve` can seal to `pobox/owner`.
+    // Owner-opened AddOwnDevice doors approve directly on this device without `pobox/owner` sealing.
+    if door_kind == DoorKind::AddOwnDevice && !is_active_owner {
         verify_directory_owner_ek(&state, &hydrated.snapshot, &rec.pen_slug)?;
     }
 

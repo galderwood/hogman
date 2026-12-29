@@ -2001,6 +2001,7 @@ mod tests {
             MemberProfile {
                 handle: "alice".to_owned(),
                 device_name: "box".to_owned(),
+                member_id: None,
             },
         );
         let enc_dir =

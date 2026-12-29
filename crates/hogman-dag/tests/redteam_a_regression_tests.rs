@@ -1242,6 +1242,7 @@ fn redteam_a_m2_canonical_uniqueness_checkpoint_and_directory() {
         MemberProfile {
             handle: "alice".to_owned(),
             device_name: "laptop".to_owned(),
+            member_id: None,
         },
     );
     members.insert(
@@ -1249,6 +1250,7 @@ fn redteam_a_m2_canonical_uniqueness_checkpoint_and_directory() {
         MemberProfile {
             handle: "bob".to_owned(),
             device_name: "phone".to_owned(),
+            member_id: None,
         },
     );
     let mut shares = BTreeMap::new();
@@ -1279,6 +1281,8 @@ fn redteam_a_m2_canonical_uniqueness_checkpoint_and_directory() {
         pen_slug_binding: None,
         allowed_relay_urls: Vec::new(),
         owner_ek: None,
+        retired_handles: BTreeMap::new(),
+        handles_exhausted_at_unix: None,
     };
     let canon_bytes = snap.to_canonical_cbor().unwrap();
     assert_eq!(

@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hogman_dag::GroupId;
@@ -20,8 +20,9 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::config::HogmanConfig;
 use crate::daemon::{
     AdminDashboardSnapshot, AdminInboxMessageView, AdminMemberView, AdminPenView, AdminShareView,
-    build_admin_dashboard_snapshot,
+    DaemonEvent, build_admin_dashboard_snapshot,
 };
+use crate::send::{PendingOfferSummary, TransferIpcStreamEvent};
 use crate::native_host::{check_daemon_socket_status, daemon_snapshot_source};
 use crate::service::{
     CommandRunner, ServiceEnv, ServiceKind, ServicePlatform, ServiceStatus, SystemCommandRunner,
@@ -480,7 +481,216 @@ impl std::fmt::Debug for ActiveDoorView {
     }
 }
 
-/// One of the 4 real PO Box pending approval request types surfaced in `[4] Doors & Requests`.
+/// Maximum finalized transfer IDs retained in the short-lived dedup ring so a transfer
+/// completed via both `ReceiveAccept` stream and `DaemonEvent::TransferCompleted` never double-toasts.
+const MAX_COMPLETED_TRANSFER_DEDUP: usize = 32;
+
+/// Formats a byte count cleanly for `[SND]` rows, modals, and transfer progress views.
+pub fn format_transfer_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    const TIB: f64 = GIB * 1024.0;
+    let b = bytes as f64;
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if b < MIB {
+        format!("{:.1} KiB", b / KIB)
+    } else if b < GIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b < TIB {
+        format!("{:.2} GiB", b / GIB)
+    } else {
+        format!("{:.2} TiB", b / TIB)
+    }
+}
+
+/// Formats a sanitized sender/peer display label (`@handle/device`, `@handle`, or `<device>`).
+pub fn format_send_peer_label(handle: &str, device: &str) -> String {
+    let h = sanitize_single_line(handle);
+    let d = sanitize_single_line(device);
+    match (!h.is_empty(), !d.is_empty()) {
+        (true, true) => format!("@{h}/{d}"),
+        (true, false) => format!("@{h}"),
+        (false, true) => d,
+        (false, false) => "unknown".to_owned(),
+    }
+}
+
+/// Derives an uppercase `XXXX-XXXX` short fingerprint from a 64-hex peer pubkey string.
+fn short_fingerprint_from_hex(peer_hex: &str) -> String {
+    let hex_chars: String = peer_hex
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .take(8)
+        .collect::<String>()
+        .to_ascii_uppercase();
+    if hex_chars.len() == 8 {
+        format!("{}-{}", &hex_chars[0..4], &hex_chars[4..8])
+    } else if !hex_chars.is_empty() {
+        hex_chars
+    } else {
+        "????-????".to_owned()
+    }
+}
+
+#[cfg(unix)]
+fn format_home_short_dir(path: &Path) -> String {
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+        && let Ok(rel) = path.strip_prefix(&home)
+    {
+        if rel.as_os_str().is_empty() {
+            return "~".to_owned();
+        }
+        return format!("~/{}", sanitize_single_line(&rel.display().to_string()));
+    }
+    sanitize_single_line(&path.display().to_string())
+}
+
+/// Resolves the explicit default download destination preview (`~/Downloads/<name>` or collision
+/// preview `~/Downloads/<name> (1)... (existing file kept)`) plus validated `dest_dir` or
+/// confinement error for `ModalState::AcceptIncomingSend`.
+pub fn resolve_send_dest_preview(
+    state_dir: &Path,
+    root_name: &str,
+    kind_str: &str,
+) -> (String, Option<PathBuf>, Option<String>) {
+    let safe_root = sanitize_single_line(root_name);
+    #[cfg(not(unix))]
+    {
+        let _ = (state_dir, kind_str);
+        (
+            format!("~/Downloads/{safe_root} (unavailable)"),
+            None,
+            Some(crate::send::WINDOWS_UNSUPPORTED_SEND_MSG.to_owned()),
+        )
+    }
+    #[cfg(unix)]
+    {
+        let kind = crate::send::parse_transfer_kind_str(kind_str)
+            .unwrap_or(hogman_net::send::TransferKind::File);
+        let dir_path = match crate::send::resolve_default_receive_dir_path() {
+            Ok(p) => p,
+            Err(err) => {
+                let msg = sanitize_single_line(&err.to_string());
+                return (format!("~/Downloads/{safe_root} (unavailable)"), None, Some(msg));
+            }
+        };
+        let display_dir = format_home_short_dir(&dir_path);
+        if std::fs::symlink_metadata(&dir_path).is_err() {
+            return (
+                format!("{display_dir}/{safe_root} (unavailable)"),
+                None,
+                Some(format!(
+                    "Default download directory {display_dir} does not exist; create it or use CLI --dir."
+                )),
+            );
+        }
+        match crate::send::open_validated_receive_dir(&dir_path, state_dir) {
+            Ok(confined_dir) => {
+                let (candidate, collided) =
+                    crate::send::predict_collision_free_name(&confined_dir, root_name, kind);
+                let safe_cand = sanitize_single_line(&candidate);
+                let preview = if collided {
+                    let noun = match kind {
+                        hogman_net::send::TransferKind::Folder => "folder",
+                        hogman_net::send::TransferKind::File => "file",
+                    };
+                    format!("{display_dir}/{safe_cand} (existing {noun} kept)")
+                } else {
+                    format!("{display_dir}/{safe_cand}")
+                };
+                (preview, Some(dir_path), None)
+            }
+            Err(err) => {
+                let msg = sanitize_single_line(&err.to_string());
+                (
+                    format!("{display_dir}/{safe_root} (unavailable)"),
+                    None,
+                    Some(msg),
+                )
+            }
+        }
+    }
+}
+
+/// Live incoming direct-only P2P file/folder send offer tracked in `TuiState` via `ipc.sock`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncomingSendOfferView {
+    pub transfer_id_hex: String,
+    pub short_id: String,
+    pub pen_slug: String,
+    pub group_id_hex: String,
+    pub sender_peer_id: String,
+    pub sender_handle: String,
+    pub sender_device: String,
+    pub sender_fingerprint: String,
+    pub root_name: String,
+    /// `"file" | "folder"`
+    pub kind: String,
+    pub file_count: u32,
+    pub total_bytes: u64,
+    pub dest_preview: String,
+    pub dest_dir: Option<PathBuf>,
+    pub dest_error: Option<String>,
+    pub expires_at_unix: i64,
+}
+
+impl IncomingSendOfferView {
+    pub fn to_pending_request_item(&self) -> PendingRequestItem {
+        PendingRequestItem::IncomingSend {
+            transfer_id_hex: self.transfer_id_hex.clone(),
+            short_id: self.short_id.clone(),
+            pen_slug: self.pen_slug.clone(),
+            group_id_hex: self.group_id_hex.clone(),
+            sender_handle: self.sender_handle.clone(),
+            sender_device: self.sender_device.clone(),
+            sender_fingerprint: self.sender_fingerprint.clone(),
+            root_name: self.root_name.clone(),
+            kind: self.kind.clone(),
+            file_count: self.file_count,
+            total_bytes: self.total_bytes,
+            dest_preview: self.dest_preview.clone(),
+            expires_at_unix: self.expires_at_unix,
+        }
+    }
+}
+
+/// Live progress for an active direct-only P2P file/folder transfer surfaced via `ipc.sock`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveTransferView {
+    pub pen_slug: String,
+    pub group_id_hex: String,
+    pub transfer_id_hex: String,
+    pub short_id: String,
+    /// `"inbound" | "outbound"`
+    pub direction: String,
+    pub peer_label: String,
+    pub root_name: String,
+    pub files_done: u32,
+    pub file_count: u32,
+    pub bytes_done: u64,
+    pub total_bytes: u64,
+    pub status_note: Option<String>,
+}
+
+impl ActiveTransferView {
+    /// Returns integer progress percentage in `0..=100`.
+    pub fn percent(&self) -> u8 {
+        if self.total_bytes == 0 {
+            if self.file_count > 0 && self.files_done >= self.file_count {
+                100
+            } else {
+                0
+            }
+        } else {
+            ((self.bytes_done.min(self.total_bytes) as u128 * 100) / self.total_bytes as u128)
+                .min(100) as u8
+        }
+    }
+}
+
+/// One of the pending approval / transfer request types surfaced in `[4] Doors & Requests`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PendingRequestItem {
     JoinDrop {
@@ -511,12 +721,35 @@ pub enum PendingRequestItem {
         sas_code: String,
         from_live_door: bool,
     },
+    AddOwnBackfill {
+        door_id_hex: String,
+        knock_id: String,
+        handle: String,
+        device_name: String,
+        fingerprint: String,
+        sas_code: String,
+    },
     OwnerDeviceAdd {
         msg_id_hex: String,
         authoritative_handle: String,
         requester_device_name: String,
         new_device_name: String,
         fingerprint: String,
+    },
+    IncomingSend {
+        transfer_id_hex: String,
+        short_id: String,
+        pen_slug: String,
+        group_id_hex: String,
+        sender_handle: String,
+        sender_device: String,
+        sender_fingerprint: String,
+        root_name: String,
+        kind: String,
+        file_count: u32,
+        total_bytes: u64,
+        dest_preview: String,
+        expires_at_unix: i64,
     },
 }
 
@@ -539,7 +772,15 @@ impl PendingRequestItem {
                 knock_id,
                 ..
             } => format!("req:addown:{door_id_hex}:{knock_id}"),
+            Self::AddOwnBackfill {
+                door_id_hex,
+                knock_id,
+                ..
+            } => format!("req:addownbf:{door_id_hex}:{knock_id}"),
             Self::OwnerDeviceAdd { msg_id_hex, .. } => format!("req:owneradd:{msg_id_hex}"),
+            Self::IncomingSend {
+                transfer_id_hex, ..
+            } => format!("req:send:{transfer_id_hex}"),
         }
     }
 
@@ -549,7 +790,12 @@ impl PendingRequestItem {
             Self::JoinDrop { fingerprint, .. }
             | Self::JoinBackfill { fingerprint, .. }
             | Self::AddOwnDrop { fingerprint, .. }
-            | Self::OwnerDeviceAdd { fingerprint, .. } => fingerprint,
+            | Self::AddOwnBackfill { fingerprint, .. }
+            | Self::OwnerDeviceAdd { fingerprint, .. }
+            | Self::IncomingSend {
+                sender_fingerprint: fingerprint,
+                ..
+            } => fingerprint,
         }
     }
 }
@@ -760,6 +1006,7 @@ pub enum DoorPanelRow {
     PersistedDoor(PersistedDoorBanner),
     NoDoor,
     Request(PendingRequestItem),
+    ActiveTransfer(ActiveTransferView),
 }
 
 impl DoorPanelRow {
@@ -769,6 +1016,7 @@ impl DoorPanelRow {
             Self::PersistedDoor(d) => format!("door:{}", d.door_id_hex),
             Self::NoDoor => "door:none".to_owned(),
             Self::Request(r) => r.key(),
+            Self::ActiveTransfer(x) => format!("xfr:{}", x.transfer_id_hex),
         }
     }
 }
@@ -862,6 +1110,7 @@ pub enum ComposeField {
 pub enum ModalState {
     OpenDoorConfig {
         pen_slug: String,
+        local_is_owner: bool,
         door_kind: DoorKind,
         ttl_preset: DoorTtlPreset,
         error: Option<String>,
@@ -922,6 +1171,17 @@ pub enum ModalState {
         input: ModalInput,
         error: Option<String>,
     },
+    ApproveOwnDeviceBackfill {
+        pen_slug: String,
+        door_id_hex: String,
+        knock_id: String,
+        handle: String,
+        device_name: String,
+        fingerprint: String,
+        sas_code: String,
+        input: ModalInput,
+        error: Option<String>,
+    },
     KickDevice {
         pen_slug: String,
         handle: String,
@@ -967,6 +1227,26 @@ pub enum ModalState {
         error: Option<String>,
         has_pending_action: bool,
     },
+    /// Strictly zero-text-input confirmation modal for incoming direct-only P2P file/folder
+    /// sends (`hogman send` / `hogman receive`, `#6178`).
+    AcceptIncomingSend {
+        pen_slug: String,
+        group_id_hex: String,
+        transfer_id_hex: String,
+        short_id: String,
+        sender_handle: String,
+        sender_device: String,
+        sender_fingerprint: String,
+        root_name: String,
+        kind: String,
+        file_count: u32,
+        total_bytes: u64,
+        dest_preview: String,
+        dest_dir: Option<PathBuf>,
+        dest_error: Option<String>,
+        expires_at_unix: i64,
+        error: Option<String>,
+    },
     Help,
 }
 
@@ -980,8 +1260,10 @@ impl ModalState {
                 | Self::ApproveEscalation { .. }
                 | Self::ApproveOwnerDeviceAdd { .. }
                 | Self::ApproveBackfill { .. }
+                | Self::ApproveOwnDeviceBackfill { .. }
                 | Self::KickDevice { .. }
                 | Self::RemoveShare { .. }
+                | Self::AcceptIncomingSend { .. }
         )
     }
 
@@ -993,6 +1275,7 @@ impl ModalState {
             | Self::ApproveEscalation { input, .. }
             | Self::ApproveOwnerDeviceAdd { input, .. }
             | Self::ApproveBackfill { input, .. }
+            | Self::ApproveOwnDeviceBackfill { input, .. }
             | Self::KickDevice { input, .. }
             | Self::RemoveShare { input, .. } => Some(input),
             Self::NewShare {
@@ -1020,6 +1303,7 @@ impl ModalState {
             | Self::OpenDoorAlreadyExists { .. }
             | Self::OpenDoorLive { .. }
             | Self::UnlockOwnerVault { .. }
+            | Self::AcceptIncomingSend { .. }
             | Self::Help => None,
         }
     }
@@ -1040,11 +1324,13 @@ impl ModalState {
             | Self::ApproveEscalation { error, .. }
             | Self::ApproveOwnerDeviceAdd { error, .. }
             | Self::ApproveBackfill { error, .. }
+            | Self::ApproveOwnDeviceBackfill { error, .. }
             | Self::KickDevice { error, .. }
             | Self::NewShare { error, .. }
             | Self::RemoveShare { error, .. }
             | Self::ComposeMessage { error, .. }
-            | Self::UnlockOwnerVault { error, .. } => *error = err,
+            | Self::UnlockOwnerVault { error, .. }
+            | Self::AcceptIncomingSend { error, .. } => *error = err,
             Self::OpenDoorAlreadyExists { .. } | Self::OpenDoorLive { .. } | Self::Help => {}
         }
     }
@@ -1109,6 +1395,11 @@ pub struct TuiState {
     pub unread_activity_warn: bool,
     pending_bell: bool,
     pub pending_approvals: BTreeMap<String, PenPendingApprovals>,
+    /// Live incoming direct-only P2P send offers synced from `hogman daemon` over `ipc.sock`.
+    pub incoming_send_offers: Vec<IncomingSendOfferView>,
+    /// Active in-progress P2P file/folder transfers tracked via `ipc.sock`.
+    pub active_transfers: Vec<ActiveTransferView>,
+    completed_transfer_ids: VecDeque<String>,
     pub log_lines: Vec<LogLine>,
     pub toast: Option<(LogLevel, String, Instant)>,
     pub modal: Option<ModalState>,
@@ -1174,6 +1465,9 @@ impl TuiState {
             unread_activity_warn: false,
             pending_bell: false,
             pending_approvals: BTreeMap::new(),
+            incoming_send_offers: Vec::new(),
+            active_transfers: Vec::new(),
+            completed_transfer_ids: VecDeque::new(),
             log_lines: Vec::new(),
             toast: None,
             modal: None,
@@ -1400,6 +1694,10 @@ impl TuiState {
             .collect();
         self.pending_approvals
             .retain(|slug, _| live_slugs.contains(slug.as_str()));
+        self.incoming_send_offers
+            .retain(|offer| live_slugs.contains(offer.pen_slug.as_str()));
+        self.active_transfers
+            .retain(|xfr| live_slugs.contains(xfr.pen_slug.as_str()));
         self.seen_message_counts
             .retain(|slug, _| live_slugs.contains(slug.as_str()));
         self.seen_shout_counts
@@ -1415,6 +1713,26 @@ impl TuiState {
         }
 
         self.snapshot = snapshot;
+        // Backfill sender handle/device/fingerprint on any live incoming send offer whose member
+        // profile was not yet hydrated when the offer event arrived.
+        for offer in &mut self.incoming_send_offers {
+            if offer.sender_handle.is_empty()
+                && let Some(pen) = self
+                    .snapshot
+                    .dashboard
+                    .pens
+                    .iter()
+                    .find(|p| p.pen_slug == offer.pen_slug || p.group_id_hex == offer.group_id_hex)
+                && let Some(member) = pen
+                    .members
+                    .iter()
+                    .find(|m| m.device_pubkey_hex.eq_ignore_ascii_case(&offer.sender_peer_id))
+            {
+                offer.sender_handle = member.handle.clone();
+                offer.sender_device = member.device_name.clone();
+                offer.sender_fingerprint = member.fingerprint.clone();
+            }
+        }
         let live_member_handles: HashSet<String> = self
             .member_groups()
             .into_iter()
@@ -1717,14 +2035,718 @@ impl TuiState {
                     door_id_hex: d,
                     knock_id: k,
                     ..
+                }
+                | PendingRequestItem::AddOwnBackfill {
+                    door_id_hex: d,
+                    knock_id: k,
+                    ..
                 } => !(door_id_hex == Some(d.as_str()) && k == knock_or_msg_id),
                 PendingRequestItem::OwnerDeviceAdd { msg_id_hex, .. } => {
                     msg_id_hex != knock_or_msg_id
                 }
+                PendingRequestItem::IncomingSend {
+                    transfer_id_hex, ..
+                } => transfer_id_hex != knock_or_msg_id,
             });
         }
         let door_keys = self.door_panel_keys();
         self.panel_lists[FocusPanel::DoorsRequests.index()].sync_keys(&door_keys);
+    }
+
+    /// Looks up a live pending incoming send offer by exact `transfer_id_hex`.
+    pub fn incoming_send_offer_by_id(&self, transfer_id_hex: &str) -> Option<&IncomingSendOfferView> {
+        self.incoming_send_offers
+            .iter()
+            .find(|o| o.transfer_id_hex.eq_ignore_ascii_case(transfer_id_hex))
+    }
+
+    /// Returns all active transfers currently associated with `pen_slug`.
+    pub fn active_transfers_for_pen(&self, pen_slug: &str) -> Vec<&ActiveTransferView> {
+        self.active_transfers
+            .iter()
+            .filter(|x| x.pen_slug == pen_slug)
+            .collect()
+    }
+
+    fn resolve_peer_display(
+        &self,
+        pen_slug: &str,
+        group_id_hex: &str,
+        peer_pubkey_hex: &str,
+    ) -> (String, String, String) {
+        if let Some(pen) = self
+            .snapshot
+            .dashboard
+            .pens
+            .iter()
+            .find(|p| p.pen_slug == pen_slug || p.group_id_hex.eq_ignore_ascii_case(group_id_hex))
+            && let Some(m) = pen
+                .members
+                .iter()
+                .find(|m| m.device_pubkey_hex.eq_ignore_ascii_case(peer_pubkey_hex))
+        {
+            return (
+                m.handle.clone(),
+                m.device_name.clone(),
+                m.fingerprint.clone(),
+            );
+        }
+        let fp = short_fingerprint_from_hex(peer_pubkey_hex);
+        let fallback_dev: String = sanitize_single_line(peer_pubkey_hex)
+            .chars()
+            .take(12)
+            .collect();
+        (String::new(), fallback_dev, fp)
+    }
+
+    fn record_finalized_transfer(&mut self, transfer_id_hex: &str) -> bool {
+        if self
+            .completed_transfer_ids
+            .iter()
+            .any(|id| id.eq_ignore_ascii_case(transfer_id_hex))
+        {
+            return false;
+        }
+        self.completed_transfer_ids
+            .push_back(transfer_id_hex.to_ascii_lowercase());
+        while self.completed_transfer_ids.len() > MAX_COMPLETED_TRANSFER_DEDUP {
+            self.completed_transfer_ids.pop_front();
+        }
+        true
+    }
+
+    fn close_send_modal_if_matching(&mut self, transfer_id_hex: &str) {
+        if matches!(
+            self.modal.as_ref(),
+            Some(ModalState::AcceptIncomingSend {
+                transfer_id_hex: mid,
+                ..
+            }) if mid.eq_ignore_ascii_case(transfer_id_hex)
+        ) {
+            self.close_modal();
+        }
+    }
+
+    /// Synchronizes live pending incoming send offers fetched via `ReceiveList` over `ipc.sock`.
+    pub fn sync_incoming_send_offers_with<F>(
+        &mut self,
+        offers: Vec<PendingOfferSummary>,
+        ring_on_new: bool,
+        dest_resolver: F,
+        now: Instant,
+    ) where
+        F: Fn(&str, &str) -> (String, Option<PathBuf>, Option<String>),
+    {
+        let prev_ids: HashSet<String> = self
+            .incoming_send_offers
+            .iter()
+            .map(|o| o.transfer_id_hex.to_ascii_lowercase())
+            .collect();
+        let mut next = Vec::with_capacity(offers.len());
+        let mut new_bell_pens: Vec<String> = Vec::new();
+        for summary in offers {
+            let tid_norm = summary.transfer_id.to_ascii_lowercase();
+            // Do not re-add an offer whose acceptance is already actively transferring.
+            if self
+                .active_transfers
+                .iter()
+                .any(|x| x.transfer_id_hex.eq_ignore_ascii_case(&tid_norm))
+            {
+                continue;
+            }
+            let (fallback_h, fallback_d, fallback_fp) = self.resolve_peer_display(
+                &summary.pen_slug,
+                &summary.group_id,
+                &summary.sender_peer_id,
+            );
+            let sender_handle = summary.sender_handle.unwrap_or(fallback_h);
+            let sender_device = summary.sender_device_name.unwrap_or(fallback_d);
+            let sender_fingerprint = if summary.sender_fingerprint.is_empty() {
+                fallback_fp
+            } else {
+                summary.sender_fingerprint
+            };
+            let short_id: String = summary.transfer_id.chars().take(8).collect();
+            let (dest_preview, dest_dir, dest_error) =
+                dest_resolver(&summary.root_name, &summary.kind);
+            if ring_on_new && !prev_ids.contains(&tid_norm) {
+                new_bell_pens.push(summary.pen_slug.clone());
+                let peer_lbl = format_send_peer_label(&sender_handle, &sender_device);
+                let safe_root = sanitize_single_line(&summary.root_name);
+                let size_str = format_transfer_bytes(summary.total_bytes);
+                self.push_log(
+                    LogLevel::Warn,
+                    format!(
+                        "Incoming send [{short_id}] on '{}' from {peer_lbl} · {safe_root} ({size_str}) — review in [4] Doors & Requests.",
+                        sanitize_single_line(&summary.pen_slug),
+                    ),
+                );
+                self.set_toast(
+                    LogLevel::Warn,
+                    format!("Incoming send from {peer_lbl}: {safe_root} — review in [4]"),
+                    now,
+                );
+            }
+            next.push(IncomingSendOfferView {
+                transfer_id_hex: summary.transfer_id,
+                short_id,
+                pen_slug: summary.pen_slug,
+                group_id_hex: summary.group_id,
+                sender_peer_id: summary.sender_peer_id,
+                sender_handle,
+                sender_device,
+                sender_fingerprint,
+                root_name: summary.root_name,
+                kind: summary.kind,
+                file_count: summary.file_count,
+                total_bytes: summary.total_bytes,
+                dest_preview,
+                dest_dir,
+                dest_error,
+                expires_at_unix: summary.expires_at_unix,
+            });
+        }
+        let live_ids: HashSet<String> = next
+            .iter()
+            .map(|o| o.transfer_id_hex.to_ascii_lowercase())
+            .collect();
+        if let Some(ModalState::AcceptIncomingSend {
+            transfer_id_hex, ..
+        }) = self.modal.as_ref()
+            && !live_ids.contains(&transfer_id_hex.to_ascii_lowercase())
+        {
+            self.close_modal();
+        }
+        self.incoming_send_offers = next;
+        for pen_slug in new_bell_pens {
+            self.trigger_bell_for_pen(&pen_slug);
+        }
+        self.sync_all_panel_selections();
+    }
+
+    /// Processes a host-only `DaemonEvent::Transfer*` event from `ipc.sock`, updating pending
+    /// `[SND]` offers, live transfer progress, logs/toasts, and terminal bell cleanly.
+    pub fn apply_daemon_transfer_event(
+        &mut self,
+        event: DaemonEvent,
+        state_dir: &Path,
+        now: Instant,
+    ) {
+        self.apply_daemon_transfer_event_with(
+            event,
+            |root_name, kind| resolve_send_dest_preview(state_dir, root_name, kind),
+            now,
+        );
+    }
+
+    /// Testable variant of [`Self::apply_daemon_transfer_event`] accepting an explicit destination
+    /// resolver closure.
+    pub fn apply_daemon_transfer_event_with<F>(
+        &mut self,
+        event: DaemonEvent,
+        dest_resolver: F,
+        now: Instant,
+    ) where
+        F: Fn(&str, &str) -> (String, Option<PathBuf>, Option<String>),
+    {
+        match event {
+            DaemonEvent::TransferOfferReceived {
+                pen,
+                group_id,
+                transfer_id,
+                sender_peer_id,
+                kind,
+                root_name,
+                file_count,
+                total_bytes,
+                expires_at_unix,
+            } => {
+                let (sender_handle, sender_device, sender_fingerprint) =
+                    self.resolve_peer_display(&pen, &group_id, &sender_peer_id);
+                let short_id: String = transfer_id.chars().take(8).collect();
+                let (dest_preview, dest_dir, dest_error) = dest_resolver(&root_name, &kind);
+                let is_new = !self
+                    .incoming_send_offers
+                    .iter()
+                    .any(|o| o.transfer_id_hex.eq_ignore_ascii_case(&transfer_id));
+                let offer = IncomingSendOfferView {
+                    transfer_id_hex: transfer_id.clone(),
+                    short_id: short_id.clone(),
+                    pen_slug: pen.clone(),
+                    group_id_hex: group_id,
+                    sender_peer_id,
+                    sender_handle: sender_handle.clone(),
+                    sender_device: sender_device.clone(),
+                    sender_fingerprint,
+                    root_name: root_name.clone(),
+                    kind,
+                    file_count,
+                    total_bytes,
+                    dest_preview,
+                    dest_dir,
+                    dest_error,
+                    expires_at_unix,
+                };
+                if let Some(slot) = self
+                    .incoming_send_offers
+                    .iter_mut()
+                    .find(|o| o.transfer_id_hex.eq_ignore_ascii_case(&transfer_id))
+                {
+                    *slot = offer;
+                } else {
+                    self.incoming_send_offers.push(offer);
+                }
+                if is_new {
+                    let peer_lbl = format_send_peer_label(&sender_handle, &sender_device);
+                    let safe_root = sanitize_single_line(&root_name);
+                    let size_str = format_transfer_bytes(total_bytes);
+                    self.push_log(
+                        LogLevel::Warn,
+                        format!(
+                            "Incoming send [{short_id}] on '{}' from {peer_lbl} · {safe_root} ({size_str}) — review in [4] Doors & Requests.",
+                            sanitize_single_line(&pen),
+                        ),
+                    );
+                    self.set_toast(
+                        LogLevel::Warn,
+                        format!("Incoming send from {peer_lbl}: {safe_root} — review in [4]"),
+                        now,
+                    );
+                    self.trigger_bell_for_pen(&pen);
+                }
+                self.sync_all_panel_selections();
+            }
+            DaemonEvent::TransferProgress {
+                pen,
+                group_id,
+                transfer_id,
+                direction,
+                files_done,
+                file_count,
+                bytes_done,
+                total_bytes,
+            } => {
+                // Moving into active transfer: remove from pending offers if still present.
+                let removed_offer = self
+                    .incoming_send_offers
+                    .iter()
+                    .position(|o| o.transfer_id_hex.eq_ignore_ascii_case(&transfer_id))
+                    .map(|idx| self.incoming_send_offers.remove(idx));
+                self.close_send_modal_if_matching(&transfer_id);
+
+                if let Some(existing) = self
+                    .active_transfers
+                    .iter_mut()
+                    .find(|x| x.transfer_id_hex.eq_ignore_ascii_case(&transfer_id))
+                {
+                    existing.files_done = files_done;
+                    existing.file_count = file_count.max(existing.file_count);
+                    existing.bytes_done = bytes_done;
+                    existing.total_bytes = total_bytes.max(existing.total_bytes);
+                    existing.status_note = None;
+                } else {
+                    let short_id: String = transfer_id.chars().take(8).collect();
+                    let (peer_label, root_name) = match removed_offer {
+                        Some(o) => (
+                            format_send_peer_label(&o.sender_handle, &o.sender_device),
+                            o.root_name,
+                        ),
+                        None => (direction.clone(), format!("transfer {short_id}")),
+                    };
+                    self.active_transfers.push(ActiveTransferView {
+                        pen_slug: pen,
+                        group_id_hex: group_id,
+                        transfer_id_hex: transfer_id,
+                        short_id,
+                        direction,
+                        peer_label,
+                        root_name,
+                        files_done,
+                        file_count,
+                        bytes_done,
+                        total_bytes,
+                        status_note: None,
+                    });
+                }
+                self.sync_all_panel_selections();
+            }
+            DaemonEvent::TransferCompleted {
+                pen: _,
+                group_id: _,
+                transfer_id,
+                direction: _,
+                files_verified,
+                bytes_verified,
+            } => {
+                let removed_offer = self
+                    .incoming_send_offers
+                    .iter()
+                    .position(|o| o.transfer_id_hex.eq_ignore_ascii_case(&transfer_id))
+                    .map(|idx| self.incoming_send_offers.remove(idx));
+                let removed_active = self
+                    .active_transfers
+                    .iter()
+                    .position(|x| x.transfer_id_hex.eq_ignore_ascii_case(&transfer_id))
+                    .map(|idx| self.active_transfers.remove(idx));
+                self.close_send_modal_if_matching(&transfer_id);
+
+                if self.record_finalized_transfer(&transfer_id) {
+                    let short_id: String = transfer_id.chars().take(8).collect();
+                    let name = removed_active
+                        .as_ref()
+                        .map(|x| x.root_name.as_str())
+                        .or_else(|| removed_offer.as_ref().map(|o| o.root_name.as_str()))
+                        .unwrap_or(&short_id);
+                    let msg = format!(
+                        "Transfer [{short_id}] completed: {} ({files_verified} file(s), {} verified).",
+                        sanitize_single_line(name),
+                        format_transfer_bytes(bytes_verified),
+                    );
+                    self.push_log(LogLevel::Ok, &msg);
+                    self.set_toast(LogLevel::Ok, msg, now);
+                }
+                self.sync_all_panel_selections();
+            }
+            DaemonEvent::TransferFailed {
+                pen: _,
+                group_id: _,
+                transfer_id,
+                direction: _,
+                reason,
+            } => {
+                let removed_offer = self
+                    .incoming_send_offers
+                    .iter()
+                    .position(|o| o.transfer_id_hex.eq_ignore_ascii_case(&transfer_id))
+                    .map(|idx| self.incoming_send_offers.remove(idx));
+                let removed_active = self
+                    .active_transfers
+                    .iter()
+                    .position(|x| x.transfer_id_hex.eq_ignore_ascii_case(&transfer_id))
+                    .map(|idx| self.active_transfers.remove(idx));
+                self.close_send_modal_if_matching(&transfer_id);
+
+                if self.record_finalized_transfer(&transfer_id) {
+                    let short_id: String = transfer_id.chars().take(8).collect();
+                    let name = removed_active
+                        .as_ref()
+                        .map(|x| x.root_name.as_str())
+                        .or_else(|| removed_offer.as_ref().map(|o| o.root_name.as_str()))
+                        .unwrap_or(&short_id);
+                    let msg = format!(
+                        "Transfer [{short_id}] failed for {}: {}",
+                        sanitize_single_line(name),
+                        sanitize_single_line(&reason),
+                    );
+                    self.push_log(LogLevel::Error, &msg);
+                    self.set_toast(LogLevel::Error, msg, now);
+                }
+                self.sync_all_panel_selections();
+            }
+            DaemonEvent::TransferDeclined {
+                pen: _,
+                group_id: _,
+                transfer_id,
+                direction: _,
+                reason,
+            } => {
+                let removed_offer = self
+                    .incoming_send_offers
+                    .iter()
+                    .position(|o| o.transfer_id_hex.eq_ignore_ascii_case(&transfer_id))
+                    .map(|idx| self.incoming_send_offers.remove(idx));
+                self.active_transfers
+                    .retain(|x| !x.transfer_id_hex.eq_ignore_ascii_case(&transfer_id));
+                self.close_send_modal_if_matching(&transfer_id);
+
+                if self.record_finalized_transfer(&transfer_id) {
+                    let short_id: String = transfer_id.chars().take(8).collect();
+                    let name = removed_offer
+                        .as_ref()
+                        .map(|o| o.root_name.as_str())
+                        .unwrap_or(&short_id);
+                    let safe_reason = sanitize_single_line(&reason);
+                    let msg = if safe_reason == "expired" {
+                        format!(
+                            "Incoming send [{short_id}] ({}) expired.",
+                            sanitize_single_line(name),
+                        )
+                    } else {
+                        format!(
+                            "Incoming send [{short_id}] ({}) declined ({safe_reason}).",
+                            sanitize_single_line(name),
+                        )
+                    };
+                    self.push_log(LogLevel::Warn, &msg);
+                    self.set_toast(LogLevel::Warn, msg, now);
+                }
+                self.sync_all_panel_selections();
+            }
+            _ => {}
+        }
+    }
+
+    /// Transitions a pending incoming offer into `active_transfers` immediately when the operator
+    /// confirms acceptance in `ModalState::AcceptIncomingSend`.
+    pub fn begin_accepting_incoming_send(
+        &mut self,
+        pen_slug: &str,
+        group_id_hex: &str,
+        transfer_id_hex: &str,
+        root_name: &str,
+        peer_label: &str,
+        now: Instant,
+    ) {
+        let removed_offer = self
+            .incoming_send_offers
+            .iter()
+            .position(|o| o.transfer_id_hex.eq_ignore_ascii_case(transfer_id_hex))
+            .map(|idx| self.incoming_send_offers.remove(idx));
+        let short_id: String = transfer_id_hex.chars().take(8).collect();
+        let (file_count, total_bytes) = removed_offer
+            .as_ref()
+            .map_or((1, 0), |o| (o.file_count, o.total_bytes));
+        if !self
+            .active_transfers
+            .iter()
+            .any(|x| x.transfer_id_hex.eq_ignore_ascii_case(transfer_id_hex))
+        {
+            self.active_transfers.push(ActiveTransferView {
+                pen_slug: pen_slug.to_owned(),
+                group_id_hex: group_id_hex.to_owned(),
+                transfer_id_hex: transfer_id_hex.to_owned(),
+                short_id: short_id.clone(),
+                direction: "inbound".to_owned(),
+                peer_label: peer_label.to_owned(),
+                root_name: root_name.to_owned(),
+                files_done: 0,
+                file_count,
+                bytes_done: 0,
+                total_bytes,
+                status_note: Some("Accepting transfer…".to_owned()),
+            });
+        }
+        let msg = format!(
+            "Accepted incoming send [{short_id}] ({}) — receiving…",
+            sanitize_single_line(root_name),
+        );
+        self.push_log(LogLevel::Info, &msg);
+        self.set_toast(LogLevel::Info, msg, now);
+        self.sync_all_panel_selections();
+    }
+
+    /// Applies an event streamed directly from an operator-initiated `ReceiveAccept` IPC stream
+    /// (carrying final `saved_path` and `collided` metadata omitted from the broadcast event bus).
+    pub fn apply_transfer_ipc_stream_event(
+        &mut self,
+        pen_slug: &str,
+        group_id_hex: &str,
+        transfer_id_hex: &str,
+        event: TransferIpcStreamEvent,
+        now: Instant,
+    ) {
+        match event {
+            TransferIpcStreamEvent::Progress {
+                transfer_id,
+                files_done,
+                file_count,
+                bytes_done,
+                total_bytes,
+            } => {
+                self.apply_daemon_transfer_event_with(
+                    DaemonEvent::TransferProgress {
+                        pen: pen_slug.to_owned(),
+                        group_id: group_id_hex.to_owned(),
+                        transfer_id,
+                        direction: "inbound".to_owned(),
+                        files_done,
+                        file_count,
+                        bytes_done,
+                        total_bytes,
+                    },
+                    |r, _| (sanitize_single_line(r), None, None),
+                    now,
+                );
+            }
+            TransferIpcStreamEvent::Completed {
+                transfer_id,
+                files_verified,
+                bytes_verified,
+                saved_path,
+                collided,
+            } => {
+                let removed_active = self
+                    .active_transfers
+                    .iter()
+                    .position(|x| x.transfer_id_hex.eq_ignore_ascii_case(&transfer_id))
+                    .map(|idx| self.active_transfers.remove(idx));
+                self.incoming_send_offers
+                    .retain(|o| !o.transfer_id_hex.eq_ignore_ascii_case(&transfer_id));
+                self.close_send_modal_if_matching(&transfer_id);
+
+                if self.record_finalized_transfer(&transfer_id) {
+                    let short_id: String = transfer_id.chars().take(8).collect();
+                    let name = removed_active
+                        .as_ref()
+                        .map(|x| x.root_name.as_str())
+                        .unwrap_or(&short_id);
+                    let dest_suffix = match saved_path {
+                        Some(p) => {
+                            #[cfg(unix)]
+                            let p_disp = format_home_short_dir(&p);
+                            #[cfg(not(unix))]
+                            let p_disp = sanitize_single_line(&p.display().to_string());
+                            let col_note = if collided {
+                                " (existing kept)"
+                            } else {
+                                ""
+                            };
+                            format!(" -> {p_disp}{col_note}")
+                        }
+                        None => String::new(),
+                    };
+                    let msg = format!(
+                        "Saved [{short_id}] {} ({files_verified} file(s), {}){dest_suffix}",
+                        sanitize_single_line(name),
+                        format_transfer_bytes(bytes_verified),
+                    );
+                    self.push_log(LogLevel::Ok, &msg);
+                    self.set_toast(LogLevel::Ok, msg, now);
+                }
+                self.sync_all_panel_selections();
+            }
+            TransferIpcStreamEvent::Failed {
+                transfer_id,
+                reason,
+                message,
+            } => {
+                self.incoming_send_offers
+                    .retain(|o| !o.transfer_id_hex.eq_ignore_ascii_case(&transfer_id));
+                let removed_active = self
+                    .active_transfers
+                    .iter()
+                    .position(|x| x.transfer_id_hex.eq_ignore_ascii_case(&transfer_id))
+                    .map(|idx| self.active_transfers.remove(idx));
+                self.close_send_modal_if_matching(&transfer_id);
+
+                if self.record_finalized_transfer(&transfer_id) {
+                    let short_id: String = transfer_id.chars().take(8).collect();
+                    let name = removed_active
+                        .as_ref()
+                        .map(|x| x.root_name.as_str())
+                        .unwrap_or(&short_id);
+                    let detail = if message.is_empty() {
+                        sanitize_single_line(&reason)
+                    } else {
+                        sanitize_single_line(&message)
+                    };
+                    let msg = format!(
+                        "Transfer [{short_id}] failed for {}: {detail}",
+                        sanitize_single_line(name),
+                    );
+                    self.push_log(LogLevel::Error, &msg);
+                    self.set_toast(LogLevel::Error, msg, now);
+                }
+                self.sync_all_panel_selections();
+            }
+            TransferIpcStreamEvent::Declined {
+                transfer_id,
+                reason,
+            } => {
+                self.apply_daemon_transfer_event_with(
+                    DaemonEvent::TransferDeclined {
+                        pen: pen_slug.to_owned(),
+                        group_id: group_id_hex.to_owned(),
+                        transfer_id,
+                        direction: "inbound".to_owned(),
+                        reason,
+                    },
+                    |r, _| (sanitize_single_line(r), None, None),
+                    now,
+                );
+            }
+            TransferIpcStreamEvent::OfferAccepted { .. }
+            | TransferIpcStreamEvent::OfferSent { .. }
+            | TransferIpcStreamEvent::OfferReceived { .. } => {
+                let _ = transfer_id_hex;
+            }
+        }
+    }
+
+    /// Handles a local `ipc.sock` error while accepting or streaming an inbound transfer.
+    pub fn apply_transfer_local_error(
+        &mut self,
+        transfer_id_hex: &str,
+        message: &str,
+        now: Instant,
+    ) {
+        self.active_transfers
+            .retain(|x| !x.transfer_id_hex.eq_ignore_ascii_case(transfer_id_hex));
+        let short_id: String = transfer_id_hex.chars().take(8).collect();
+        let msg = format!(
+            "Receive [{short_id}] error: {}",
+            sanitize_single_line(message)
+        );
+        self.push_log(LogLevel::Error, &msg);
+        self.set_toast(LogLevel::Error, msg, now);
+        self.sync_all_panel_selections();
+    }
+
+    /// Handles completion of an operator-initiated `ReceiveDecline` RPC.
+    pub fn apply_transfer_decline_result(
+        &mut self,
+        transfer_id_hex: &str,
+        root_name: &str,
+        result: Result<String, String>,
+        now: Instant,
+    ) {
+        let short_id: String = transfer_id_hex.chars().take(8).collect();
+        match result {
+            Ok(_) => {
+                self.incoming_send_offers
+                    .retain(|o| !o.transfer_id_hex.eq_ignore_ascii_case(transfer_id_hex));
+                self.close_send_modal_if_matching(transfer_id_hex);
+                if self.record_finalized_transfer(transfer_id_hex) {
+                    let msg = format!(
+                        "Declined incoming send [{short_id}] ({}).",
+                        sanitize_single_line(root_name),
+                    );
+                    self.push_log(LogLevel::Warn, &msg);
+                    self.set_toast(LogLevel::Warn, msg, now);
+                }
+            }
+            Err(err) => {
+                let msg = format!(
+                    "Decline [{short_id}] failed: {}",
+                    sanitize_single_line(&err)
+                );
+                self.push_log(LogLevel::Error, &msg);
+                self.set_toast(LogLevel::Error, msg, now);
+            }
+        }
+        self.sync_all_panel_selections();
+    }
+
+    /// Removes locally expired incoming send offers (defense-in-depth alongside daemon TTL).
+    pub fn prune_expired_incoming_sends(&mut self, now_unix: i64) {
+        let before = self.incoming_send_offers.len();
+        self.incoming_send_offers
+            .retain(|o| o.expires_at_unix > now_unix);
+        if self.incoming_send_offers.len() != before {
+            let live_ids: HashSet<String> = self
+                .incoming_send_offers
+                .iter()
+                .map(|o| o.transfer_id_hex.to_ascii_lowercase())
+                .collect();
+            if let Some(ModalState::AcceptIncomingSend {
+                transfer_id_hex, ..
+            }) = self.modal.as_ref()
+                && !live_ids.contains(&transfer_id_hex.to_ascii_lowercase())
+            {
+                self.close_modal();
+            }
+            self.sync_all_panel_selections();
+        }
     }
 
     /// Returns the currently selected [`AdminPenView`], if any.
@@ -1817,10 +2839,19 @@ impl TuiState {
                         }
                     }
                     PendingRequestItem::JoinBackfill { .. }
-                    | PendingRequestItem::OwnerDeviceAdd { .. } => {
+                    | PendingRequestItem::AddOwnBackfill { .. }
+                    | PendingRequestItem::OwnerDeviceAdd { .. }
+                    | PendingRequestItem::IncomingSend { .. } => {
                         out.push(item.clone());
                     }
                 }
+            }
+        }
+
+        // 3. Live incoming direct-only P2P file/folder send offers (`[SND]`).
+        for offer in &self.incoming_send_offers {
+            if offer.pen_slug == pen_slug {
+                out.push(offer.to_pending_request_item());
             }
         }
 
@@ -1849,6 +2880,9 @@ impl TuiState {
         }
         for req in self.pending_requests_for_pen(slug) {
             rows.push(DoorPanelRow::Request(req));
+        }
+        for xfr in self.active_transfers_for_pen(slug) {
+            rows.push(DoorPanelRow::ActiveTransfer(xfr.clone()));
         }
         rows
     }

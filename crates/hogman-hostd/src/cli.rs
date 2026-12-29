@@ -480,12 +480,16 @@ fn acquire_pid_lock_and_probe_no_live_daemon(
 ) -> anyhow::Result<Option<crate::config::PidFileGuard>> {
     let sibling_daemon_present = has_sibling_daemon_state_dir(config_path, authority_log_path)?;
     let pid_guard = match cfg.effective_pid_file() {
-        Some(pid_path) => Some(crate::config::write_pid_file(&pid_path).with_context(|| {
-            format!(
-                "failed acquiring hostd PID lock at {} before daemon.lock exclusion check",
-                pid_path.display()
-            )
-        })?),
+        Some(pid_path) => Some(
+            crate::config::write_pid_file_with_mode(&pid_path, cfg.sealed_sidecar).with_context(
+                || {
+                    format!(
+                        "failed acquiring hostd PID lock at {} before daemon.lock exclusion check",
+                        pid_path.display()
+                    )
+                },
+            )?,
+        ),
         None if sibling_daemon_present => {
             bail!(
                 "refusing to start hogman-hostd alongside a sibling hogman daemon state directory without pid_file configured; set pid_file (or shares_file) so hostd.pid.lock can enforce mutual exclusion with hogman daemon"
@@ -903,7 +907,7 @@ mod tests {
         let pid_lock = crate::config::pid_lock_path(&pid_path);
         let daemon_lock_path = state_dir.join("daemon.lock");
         {
-            let f = std::fs::OpenOptions::new()
+            let _f = std::fs::OpenOptions::new()
                 .read(true)
                 .write(true)
                 .create(true)
@@ -913,7 +917,7 @@ mod tests {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                f.set_permissions(std::fs::Permissions::from_mode(0o600))
+                _f.set_permissions(std::fs::Permissions::from_mode(0o600))
                     .unwrap();
             }
         }

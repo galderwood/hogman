@@ -938,6 +938,7 @@ mod tests {
                 MemberProfile {
                     handle: "waker".to_owned(),
                     device_name: "daemon".to_owned(),
+                    member_id: None,
                 },
             );
 

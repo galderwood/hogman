@@ -56,6 +56,7 @@ fn sample_genesis_state() -> AuthorityState {
         MemberProfile {
             handle: "owner".to_owned(),
             device_name: "laptop".to_owned(),
+            member_id: None,
         },
     );
     let enc_dir =
@@ -149,6 +150,7 @@ fn route_table_matches_shares_and_exposes_gossip() {
         active_members: active_hosts.clone(),
         active_hosts,
         recent_gossip_cbor: gossip.clone(),
+        owner_epoch: 1,
     };
 
     let mut direct_addrs = HashMap::new();
@@ -221,6 +223,7 @@ fn route_table_matches_shares_and_exposes_gossip() {
             active_members: HashSet::from([root_host, second_host]),
             active_hosts: HashSet::from([second_host]),
             recent_gossip_cbor: gossip.clone(),
+            owner_epoch: 1,
         };
         guard.update(resolved_shares, vec![relay_url], demoted_auth);
         assert!(
@@ -611,6 +614,7 @@ async fn snapshot_omits_shares_without_active_cert_grant_and_mismatched_key() {
         MemberProfile {
             handle: "owner".to_owned(),
             device_name: "prod-server".to_owned(),
+            member_id: None,
         },
     );
     dir.members.insert(
@@ -618,6 +622,7 @@ async fn snapshot_omits_shares_without_active_cert_grant_and_mismatched_key() {
         MemberProfile {
             handle: "alice".to_owned(),
             device_name: "work-laptop".to_owned(),
+            member_id: None,
         },
     );
     let enc_dir =
@@ -1100,6 +1105,7 @@ async fn h1_pending_join_poller_activates_pen_without_self_abort_or_store_watche
         MemberProfile {
             handle: "alice".to_owned(),
             device_name: "alice-laptop".to_owned(),
+            member_id: None,
         },
     );
     let genesis = UnsignedLogEntry {
@@ -2657,6 +2663,7 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
         MemberProfile {
             handle: "alice".to_owned(),
             device_name: "laptop".to_owned(),
+            member_id: None,
         },
     );
     // Mixed-case secondary owner device handle should still match normalized owner handle.
@@ -2665,6 +2672,7 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
         MemberProfile {
             handle: "ALICE".to_owned(),
             device_name: "phone".to_owned(),
+            member_id: None,
         },
     );
     dir.members.insert(
@@ -2672,6 +2680,7 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
         MemberProfile {
             handle: "bob".to_owned(),
             device_name: "nas-box".to_owned(),
+            member_id: None,
         },
     );
     dir.members.insert(
@@ -2679,6 +2688,7 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
         MemberProfile {
             handle: "charlie".to_owned(),
             device_name: "old-srv".to_owned(),
+            member_id: None,
         },
     );
     // Intentionally omit `sk_unprofiled_srv` from `dir.members` to verify short key ID fallback.
@@ -3001,6 +3011,8 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
                 backend_addr: None,
                 identity_headers: LocalIdentityHeaderConfig::default(),
                 set_cookie_guard: LocalSetCookieGuardMode::Strip,
+                direct_only: false,
+                forwarded_headers: None,
             },
             LocalShareSpec {
                 slug: "docs".to_owned(),
@@ -3019,6 +3031,8 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
                 backend_addr: None,
                 identity_headers: LocalIdentityHeaderConfig::default(),
                 set_cookie_guard: LocalSetCookieGuardMode::Strip,
+                direct_only: false,
+                forwarded_headers: None,
             },
             LocalShareSpec {
                 slug: "minecraft".to_owned(),
@@ -3037,6 +3051,8 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
                 backend_addr: Some("127.0.0.1:25565".to_owned()),
                 identity_headers: LocalIdentityHeaderConfig::default(),
                 set_cookie_guard: LocalSetCookieGuardMode::Strip,
+                direct_only: false,
+                forwarded_headers: None,
             },
             LocalShareSpec {
                 slug: "remote-app".to_owned(),
@@ -3055,6 +3071,8 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
                 backend_addr: None,
                 identity_headers: LocalIdentityHeaderConfig::default(),
                 set_cookie_guard: LocalSetCookieGuardMode::Strip,
+                direct_only: false,
+                forwarded_headers: None,
             },
         ],
     };
@@ -3586,6 +3604,7 @@ fn daemon_evaluate_local_state_transition_wipes_gmk_under_exclusive_state_lock()
             MemberProfile {
                 handle: "owner".to_owned(),
                 device_name: "host".to_owned(),
+                member_id: None,
             },
         );
         dir_snap.members.insert(
@@ -3593,6 +3612,7 @@ fn daemon_evaluate_local_state_transition_wipes_gmk_under_exclusive_state_lock()
             MemberProfile {
                 handle: "bob".to_owned(),
                 device_name: "laptop".to_owned(),
+                member_id: None,
             },
         );
 
@@ -4031,6 +4051,7 @@ fn post_commit_delete_failure_still_commits_non_active_and_startup_sync_sweeps_g
             MemberProfile {
                 handle: "owner".to_owned(),
                 device_name: "host".to_owned(),
+                member_id: None,
             },
         );
         dir_snap.members.insert(
@@ -4038,6 +4059,7 @@ fn post_commit_delete_failure_still_commits_non_active_and_startup_sync_sweeps_g
             MemberProfile {
                 handle: "bob".to_owned(),
                 device_name: "laptop".to_owned(),
+                member_id: None,
             },
         );
 

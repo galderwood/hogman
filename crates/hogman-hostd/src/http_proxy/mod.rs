@@ -22,6 +22,7 @@
 
 mod forward;
 mod headers;
+mod path_ctx;
 mod server;
 mod stream;
 mod tls;
@@ -34,9 +35,10 @@ pub use hogman_net::preamble::{WEB_STREAM_PREAMBLE_MAGIC, WebStreamPreamble};
 
 pub(crate) use headers::strip_hop_by_hop_headers;
 pub use headers::{
-    TripleLockError, enforce_set_cookie_guard, harden_response_headers, is_set_cookie_domain_safe,
-    loopback_http_url, verify_triple_lock,
+    DIRECT_ONLY_503_BODY, TripleLockError, enforce_set_cookie_guard, harden_response_headers,
+    is_set_cookie_domain_safe, loopback_http_url, verify_triple_lock,
 };
+pub(crate) use path_ctx::WebConnectionPathContext;
 pub use server::{
     DEFAULT_MAX_H2_CONCURRENT_STREAMS, HttpProxyConfig, HttpProxyServer, PreparedHttpShareTable,
 };

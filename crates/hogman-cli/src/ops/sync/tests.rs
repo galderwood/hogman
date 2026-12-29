@@ -222,6 +222,7 @@ impl OwnerSyncFixture {
             MemberProfile {
                 handle: "owner".to_owned(),
                 device_name: "owner-box".to_owned(),
+                member_id: None,
             },
         );
         let enc_dir =
@@ -893,6 +894,7 @@ mod perf002_tests {
                 MemberProfile {
                     handle: "owner".to_owned(),
                     device_name: "owner-box".to_owned(),
+                    member_id: None,
                 },
             );
             let enc_dir =

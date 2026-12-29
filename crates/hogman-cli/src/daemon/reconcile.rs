@@ -38,6 +38,11 @@ use super::hosting::{
     SelfDialSlot, clear_pen_acme_certs_on_disk, make_self_dial_opener,
     merge_local_hosted_shares_for_self_dial, stop_embedded_host,
 };
+#[cfg(not(unix))]
+use super::inbound_router::DecliningSendHandler;
+use super::inbound_router::{
+    DEFAULT_PEN_MAX_INBOUND_CONNECTIONS, PenInboundRouter, SendConnectionHandler,
+};
 use super::resolver::{DynamicShareHostResolver, LivePenRouteTable, VerifiedAuthorityRoutes};
 use super::revocation::{Layer0RevocationVerifier, confirm_revoked_or_frozen_in_store};
 use super::runtime::{DaemonInner, RunningPen};
@@ -879,7 +884,27 @@ impl DaemonInner {
         );
 
         let proxy_addr = proxy.local_addr();
-        let (routes_version, _routes_rx) = watch::channel(0u64);
+        let (routes_version, routes_version_rx) = watch::channel(0u64);
+        #[cfg(unix)]
+        let send_handler: Arc<dyn SendConnectionHandler> =
+            Arc::clone(&self.transfer_manager) as Arc<dyn SendConnectionHandler>;
+        #[cfg(not(unix))]
+        let send_handler: Arc<dyn SendConnectionHandler> = Arc::new(DecliningSendHandler);
+        let inbound_router = PenInboundRouter::start(
+            rec.group_id,
+            rec.device_pubkey,
+            Arc::clone(&endpoint),
+            Arc::clone(&routes),
+            routes_version_rx,
+            Arc::clone(&self_dial_slot),
+            self.inbound_runtime_handle(),
+            pen_cancel.child_token(),
+            DEFAULT_PEN_MAX_INBOUND_CONNECTIONS,
+            send_handler,
+        );
+        if rec.accept_incoming_sends {
+            let _ = inbound_router.set_send_persistent_enabled(true);
+        }
         let dial_supervisor = DialSupervisor::new(
             rec.pen_slug.clone(),
             rec.group_id,
@@ -915,6 +940,7 @@ impl DaemonInner {
             head_seq,
             allowed_relays: rec.allowed_relay_urls.clone(),
             self_dial_slot,
+            inbound_router,
             stream_registry: StreamHostRegistry::new(),
             dial_supervisor,
             api_dial_pool,
@@ -1453,8 +1479,14 @@ impl DaemonInner {
         running.self_dial_slot.store(Arc::new(None));
         running.stream_registry.cancel_all();
         if let Some(embedded_host) = running.embedded_host.take() {
-            stop_embedded_host(embedded_host, &running.self_dial_slot, &running.endpoint).await;
+            stop_embedded_host(
+                embedded_host,
+                &running.self_dial_slot,
+                &running.inbound_router,
+            )
+            .await;
         }
+        running.inbound_router.shutdown().await;
         if let Some(proxy) = running.proxy.take() {
             proxy.shutdown().await;
         }

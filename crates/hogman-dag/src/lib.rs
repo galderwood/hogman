@@ -32,6 +32,9 @@ pub const ALPN_GAME: &[u8] = b"hogman-game/2";
 /// ALPN for generic direct-first raw bidirectional stream tunnels (`hogman listen` / `hogman dial`).
 pub const ALPN_STREAM: &[u8] = b"hogman-stream/1";
 
+/// ALPN for direct-only peer-to-peer file and folder transfers (`hogman send` / `hogman receive`).
+pub const ALPN_SEND: &[u8] = b"hogman-send/1";
+
 /// Domain separator for unsigned Layer-0 authority log entry hashes.
 pub const ENTRY_HASH_DOMAIN: &[u8] = b"hogman-v2-entry-hash";
 
@@ -125,6 +128,9 @@ pub enum DagError {
     #[error("cryptographic operation failed: {0}")]
     Crypto(String),
 
+    #[error("invalid configuration: {0}")]
+    InvalidConfig(String),
+
     #[error("freshness error: {0}")]
     Freshness(String),
 
@@ -189,8 +195,8 @@ pub use crate::crypto::{
     HOST_SHARES_VERSION_V1, HYBRID_SEAL_AAD_HASH_DOMAIN, HYBRID_SEAL_KDF_CONTEXT, HostShareEntry,
     HostShareKind, HostSharesPayload, HybridKemKeyPair, HybridKemPublicKey, HybridSealedBox,
     KeyCommit, MAX_DEVICE_NAME_LEN, MAX_DIRECTORY_CIPHERTEXT_BYTES, MAX_DIRECTORY_DISPLAY_LEN,
-    MAX_DIRECTORY_RELAY_URL_BYTES, MAX_DIRECTORY_RELAY_URLS, MemberProfile,
-    MlKem768EncapsulationKey, MlKem768KeyPair,
+    MAX_DIRECTORY_RELAY_URL_BYTES, MAX_DIRECTORY_RELAY_URLS, MAX_RETIRED_HANDLES, MEMBER_ID_LEN,
+    MemberProfile, MlKem768EncapsulationKey, MlKem768KeyPair,
     PAD_LEN_PREFIX_BYTES, ShareDefinition, SigAlg, SignedDirectorySnapshot, SignedHostShares,
     WrapAlg, WrappedGmk, X25519PublicKey, X25519SecretKey, compute_key_commit,
     compute_owner_ek_hash, decrypt_directory, decrypt_directory_bytes, derive_host_shares_key,
@@ -213,10 +219,10 @@ pub use crate::log::{
 };
 pub use crate::names::{
     DEFAULT_PEN_APEX, FREE_BASE32_ALPHABET, FREE_LEGACY_MAX_BASE_LEN, FREE_LEGACY_SUFFIX_LEN,
-    FREE_RANDOM_PEN_LEN, MAX_MEMBER_HANDLE_LEN, RESERVED_PEN_SLUGS, ShareLabel,
-    is_reserved_pen_slug, is_reserved_share_slug, is_v2_free_random_pen_slug,
-    is_v2_free_suffixed_pen_slug, normalize_member_handle, validate_pen_apex, validate_pen_slug,
-    validate_share_slug, validate_v2_pen_slug_for_tier,
+    FREE_RANDOM_PEN_LEN, MAX_MEMBER_HANDLE_LEN, RESERVED_OWN_DEVICE_HANDLE, RESERVED_PEN_SLUGS,
+    ShareLabel, is_reserved_pen_slug, is_reserved_share_slug, is_v2_free_random_pen_slug,
+    is_v2_free_suffixed_pen_slug, normalize_member_handle, normalize_member_handle_for_write,
+    validate_pen_apex, validate_pen_slug, validate_share_slug, validate_v2_pen_slug_for_tier,
 };
 pub use crate::recovery::{
     EncryptedRecoveryDk, GeneratedRecoveryBundle, RecoveredAuthority, RecoveryDerivedSecrets,

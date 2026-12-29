@@ -64,6 +64,10 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
 /// Strictly local-only upstream backend definition for a Hogman share.
 ///
 /// Never accepted from remote Layer-0 or Layer-1 authority payloads.
@@ -145,6 +149,16 @@ pub struct ShareConfig {
     /// Optional per-share override of `Set-Cookie` wider-domain handling.
     #[serde(default)]
     pub set_cookie_guard: SetCookieGuardMode,
+    /// Host-local direct-P2P-only enforcement for Web and Folder shares.
+    /// Never published in `SignedHostShares`. Forbidden on `UpstreamTarget::Game`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub direct_only: bool,
+    /// Host-local trusted `X-Forwarded-Proto: https` and `X-Forwarded-Host: <share-fqdn>`
+    /// injection for proxied Web shares (defaults to `true`; set to `false` to opt out for
+    /// strict host-allowlist apps such as Rails `config.hosts`).
+    /// Never published in `SignedHostShares`. Ignored on `StaticFolder` and `Game` shares.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub forwarded_headers: bool,
 }
 
 impl ShareConfig {
@@ -153,6 +167,12 @@ impl ShareConfig {
         let parsed = ShareFqdn::parse(&self.fqdn, pen_apex).map_err(|err| {
             HostdError::Config(format!("invalid share FQDN {:?}: {err}", self.fqdn))
         })?;
+
+        if self.direct_only && matches!(self.target, UpstreamTarget::Game { .. }) {
+            return Err(HostdError::Config(
+                "game shares are already direct-only".to_owned(),
+            ));
+        }
 
         validate_upstream_target(&self.target, policy)?;
         Ok(parsed)

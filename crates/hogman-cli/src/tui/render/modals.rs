@@ -14,7 +14,7 @@ use super::super::pobox_door::format_remaining_ttl;
 use super::super::sanitize::{escape_live_input_preserving_spaces, sanitize_single_line};
 use super::super::state::{
     ActiveDoorView, ComposeField, ComposeMode, DoorTtlPreset, ModalInput, ModalState,
-    NewShareField, SecretModalInput, TuiState,
+    NewShareField, SecretModalInput, TuiState, format_send_peer_label, format_transfer_bytes,
 };
 use super::super::theme::Theme;
 use super::{
@@ -202,8 +202,8 @@ pub(super) fn render_modal(
         ModalState::OpenDoorConfig { pen_slug, .. } => (
             format!(" Open PO Box Door · {} ", sanitize_single_line(pen_slug)),
             theme.border_focus(),
-            66,
-            12,
+            72,
+            13,
         ),
         ModalState::OpenDoorAlreadyExists { pen_slug, .. } => (
             format!(" Door Already Open · {} ", sanitize_single_line(pen_slug)),
@@ -252,6 +252,15 @@ pub(super) fn render_modal(
             72,
             15,
         ),
+        ModalState::ApproveOwnDeviceBackfill { pen_slug, .. } => (
+            format!(
+                " Verify Own-Device Backfill · {} ",
+                sanitize_single_line(pen_slug)
+            ),
+            theme.warn(),
+            72,
+            19,
+        ),
         ModalState::KickDevice { pen_slug, .. } => (
             format!(
                 " Kick (Revoke) Device · {} ",
@@ -288,6 +297,12 @@ pub(super) fn render_modal(
             70,
             13,
         ),
+        ModalState::AcceptIncomingSend { pen_slug, .. } => (
+            format!(" Incoming P2P Send · {} ", sanitize_single_line(pen_slug)),
+            theme.warn(),
+            78,
+            17,
+        ),
         ModalState::Help => (
             " hogman vt100 · Keybindings (lazygit layout) ".to_owned(),
             theme.border_focus(),
@@ -318,16 +333,40 @@ pub(super) fn render_modal(
 
     match modal {
         ModalState::OpenDoorConfig {
+            local_is_owner,
             door_kind,
             ttl_preset,
             error,
             ..
         } => {
-            let kind_desc = match door_kind {
-                DoorKind::JoinPen => "JoinPen (owner — streams knocks until closed)",
-                DoorKind::AddOwnDevice => "AddOwnDevice (member — single-use)",
-            };
-            body.push_kv("Kind:", kind_desc, theme.bright(), theme);
+            if *local_is_owner {
+                let is_friend = *door_kind == DoorKind::JoinPen;
+                let kind_spans = vec![
+                    Span::styled(format!("{:<14}", "Door for:"), theme.dim()),
+                    Span::styled(
+                        " [ Friend ] ",
+                        if is_friend { theme.bar() } else { theme.dim() },
+                    ),
+                    Span::styled(
+                        " [ Own Device ] ",
+                        if !is_friend { theme.bar() } else { theme.dim() },
+                    ),
+                    Span::styled(" (↑/↓ or Tab)", theme.dim()),
+                ];
+                body.push_wrapped(Line::from(kind_spans));
+                let kind_desc = match door_kind {
+                    DoorKind::JoinPen => "JoinPen (owner — streams knocks until closed)",
+                    DoorKind::AddOwnDevice => "AddOwnDevice (own device — single-use)",
+                };
+                body.push_kv("Mode:", kind_desc, theme.bright(), theme);
+            } else {
+                body.push_kv(
+                    "Kind:",
+                    "AddOwnDevice (member — single-use)",
+                    theme.bright(),
+                    theme,
+                );
+            }
             let mut ttl_spans = vec![Span::styled(format!("{:<14}", "Duration:"), theme.dim())];
             for preset in DoorTtlPreset::ALL {
                 let active = *ttl_preset == preset;
@@ -385,6 +424,7 @@ pub(super) fn render_modal(
         }
         ModalState::OpenDoorLive { .. } => unreachable!(),
         ModalState::ApproveKnock {
+            door_kind,
             handle,
             device_name,
             fingerprint,
@@ -454,7 +494,13 @@ pub(super) fn render_modal(
             );
             body.push_blank();
 
-            let prompt = if debouncing {
+            let prompt = if *door_kind == DoorKind::AddOwnDevice {
+                if debouncing {
+                    "Wait 500ms... Type 6-digit verify code: "
+                } else {
+                    "Type 6-digit verify code + Enter (or n to decline): "
+                }
+            } else if debouncing {
                 "Wait 500ms... [y/N]: "
             } else {
                 "Does code match? [y/N]: "
@@ -653,6 +699,78 @@ pub(super) fn render_modal(
                     theme.dim()
                 } else if *is_owner_handle_collision {
                     theme.err()
+                } else {
+                    theme.bright()
+                },
+                theme,
+                true,
+            );
+            body.push_error(error.as_deref(), theme);
+            body.push_esc_cancel_footer(theme);
+        }
+        ModalState::ApproveOwnDeviceBackfill {
+            handle,
+            device_name,
+            fingerprint,
+            sas_code,
+            input,
+            error,
+            ..
+        } => {
+            // Prominent double-framed `VERIFY CODE: X X X - X X X` box (identical to ApproveKnock).
+            let spaced_sas = format_spaced_sas(sas_code);
+            let banner_body = format!("  VERIFY CODE:  {spaced_sas}  ");
+            let box_inner_w =
+                display_width(&banner_body).min(usize::from(inner.width).saturating_sub(2));
+            let top_rule = format!("╔{}╗", "═".repeat(box_inner_w));
+            let mid_text = format!("║{}║", truncate_to_width(&banner_body, box_inner_w));
+            let bot_rule = format!("╚{}╝", "═".repeat(box_inner_w));
+            body.push_wrapped(
+                Line::from(Span::styled(top_rule, theme.warn())).alignment(Alignment::Center),
+            );
+            body.push_wrapped(
+                Line::from(Span::styled(mid_text, theme.banner())).alignment(Alignment::Center),
+            );
+            body.push_wrapped(
+                Line::from(Span::styled(bot_rule, theme.warn())).alignment(Alignment::Center),
+            );
+            body.push_wrapped(
+                Line::from(Span::styled(
+                    "Device is already active in Layer-0 but missing its owner directory entry",
+                    theme.base(),
+                ))
+                .alignment(Alignment::Center),
+            );
+            body.push_blank();
+            body.push_kv(
+                "Handle:",
+                format!("@{}", sanitize_single_line(handle)),
+                theme.bright(),
+                theme,
+            );
+            body.push_kv(
+                "Device:",
+                sanitize_single_line(device_name),
+                theme.base(),
+                theme,
+            );
+            body.push_kv(
+                "Key ID:",
+                sanitize_single_line(fingerprint),
+                theme.bright(),
+                theme,
+            );
+            body.push_blank();
+            let prompt = if debouncing {
+                "Wait 500ms... Type 6-digit verify code: "
+            } else {
+                "Type 6-digit verify code + Enter (or n to skip): "
+            };
+            body.push_input(
+                prompt,
+                input,
+                if debouncing {
+                    theme.dim()
                 } else {
                     theme.bright()
                 },
@@ -957,6 +1075,86 @@ pub(super) fn render_modal(
                 Span::styled(" Cancel", theme.dim()),
             ]));
         }
+        ModalState::AcceptIncomingSend {
+            short_id,
+            sender_handle,
+            sender_device,
+            sender_fingerprint,
+            root_name,
+            kind,
+            file_count,
+            total_bytes,
+            dest_preview,
+            dest_dir,
+            dest_error,
+            expires_at_unix,
+            error,
+            ..
+        } => {
+            let sender_label = format!(
+                "{} [{}]",
+                format_send_peer_label(sender_handle, sender_device),
+                sanitize_single_line(sender_fingerprint),
+            );
+            let safe_root = sanitize_single_line(root_name);
+            let rem = format_remaining_ttl(*expires_at_unix, crate::ops::unix_now_secs());
+            let kind_summary = if kind == "folder" {
+                format!(
+                    "Folder ({file_count} file(s), {}, {rem})",
+                    format_transfer_bytes(*total_bytes),
+                )
+            } else {
+                format!("File ({}, {rem})", format_transfer_bytes(*total_bytes))
+            };
+            body.push_kv("From:", sender_label, theme.bright(), theme);
+            body.push_kv("Item:", safe_root, theme.bright(), theme);
+            body.push_kv("Kind:", kind_summary, theme.base(), theme);
+            body.push_kv(
+                "Save to:",
+                sanitize_single_line(dest_preview),
+                if dest_error.is_none() {
+                    theme.ok()
+                } else {
+                    theme.err_text()
+                },
+                theme,
+            );
+            if let Some(derr) = dest_error {
+                body.push_wrapped(Line::from(Span::styled(
+                    sanitize_single_line(derr),
+                    theme.err_text(),
+                )));
+            }
+            body.push_kv(
+                "Transport:",
+                "Direct P2P UDP (reveals public IP/UDP port; zero bytes relayed)",
+                theme.dim(),
+                theme,
+            );
+            body.push_blank();
+            let mut action_spans = Vec::new();
+            if debouncing {
+                action_spans.push(Span::styled("[Enter]", theme.dim()));
+                action_spans.push(Span::styled(" Wait 500ms...   ", theme.dim()));
+            } else if dest_dir.is_some() {
+                action_spans.push(Span::styled("[Enter]", theme.bar()));
+                action_spans.push(Span::styled(" Accept & Save   ", theme.base()));
+            }
+            action_spans.push(Span::styled("[d]", theme.warn()));
+            action_spans.push(Span::styled(" Decline   ", theme.base()));
+            action_spans.push(Span::styled("[Esc]", theme.dim()));
+            action_spans.push(Span::styled(" Keep pending", theme.dim()));
+            body.push_wrapped(Line::from(action_spans));
+            body.push_error(error.as_deref(), theme);
+            body.push_blank();
+            body.push_wrapped(Line::from(Span::styled(
+                format!(
+                    "Different folder? Press Esc and run: hogman receive {} --dir <path>",
+                    sanitize_single_line(short_id),
+                ),
+                theme.dim(),
+            )));
+        }
         ModalState::Help => {
             let rows = [
                 ("1-4 / Tab / S-Tab", "Focus left panels ([1]..[4])"),
@@ -969,10 +1167,10 @@ pub(super) fn render_modal(
                     "Switch right tab (Details / Messages / Activity)",
                 ),
                 ("Ctrl-U/D, J/K, PgUp/Dn", "Scroll right pane"),
-                ("o / c", "Open PO Box door (or key band) / Close door"),
+                ("o / c", "Open PO Box door / Close door or cancel [XFR]"),
                 (
                     "a / Enter in [4]",
-                    "Approve selected knock / device-add / backfill",
+                    "Review knock / incoming send [SND] / device-add",
                 ),
                 ("Enter / Space", "Expand/collapse member in [2] / inspect"),
                 ("x / d", "Kick selected device ([2]) / Remove share ([3])"),
@@ -1042,8 +1240,17 @@ fn render_open_door_live_band(
             .map(|c| c.iter().collect::<String>())
             .collect()
     };
+    let is_own_device = door.door_kind == DoorKind::AddOwnDevice;
+    let is_owner_own_device = is_own_device
+        && state
+            .snapshot
+            .dashboard
+            .pens
+            .iter()
+            .any(|p| p.pen_slug == pen_slug && p.local_is_owner);
     let key_rows = u16::try_from(key_chunks.len()).unwrap_or(1);
-    let desired_h = 6u16.saturating_add(key_rows).min(area.height);
+    let base_rows: u16 = if is_owner_own_device { 7 } else { 6 };
+    let desired_h = base_rows.saturating_add(key_rows).min(area.height);
     let band_y = area
         .y
         .saturating_add(area.height.saturating_sub(desired_h) / 2);
@@ -1077,13 +1284,21 @@ fn render_open_door_live_band(
         format!("[DOOR OPEN · {role} · {pen} · {expires} · {buf_label}]"),
         theme.banner(),
     )));
-    lines.push(Line::from(vec![
-        Span::styled("Joining device runs: ", theme.dim()),
-        Span::styled("hogman knock", theme.bright()),
-        Span::styled(" (paste key at prompt, or ", theme.dim()),
-        Span::styled("hogman knock --stdin", theme.bright()),
-        Span::styled(")", theme.dim()),
-    ]));
+    if is_own_device {
+        lines.push(Line::from(vec![
+            Span::styled("Other device runs: ", theme.dim()),
+            Span::styled("hogman knock --stdin", theme.bright()),
+            Span::styled(" (paste key; no handle needed)", theme.dim()),
+        ]));
+    } else {
+        lines.push(Line::from(vec![
+            Span::styled("Joining device runs: ", theme.dim()),
+            Span::styled("hogman knock", theme.bright()),
+            Span::styled(" (paste key at prompt, or ", theme.dim()),
+            Span::styled("hogman knock --stdin", theme.bright()),
+            Span::styled(")", theme.dim()),
+        ]));
+    }
 
     // Emit the 94-char `hgd1.` key starting at column `x = 0` with zero side padding or borders.
     for chunk in key_chunks {
@@ -1100,6 +1315,13 @@ fn render_open_door_live_band(
             "Width >= 94 cols — single unbroken line (drag-select or press [y] to copy)",
             theme.ok(),
         )));
+    }
+    if is_owner_own_device {
+        lines.push(Line::from(vec![
+            Span::styled("To host on that box: ", theme.dim()),
+            Span::styled("hogman server enable <handle> <device-name>", theme.bright()),
+            Span::styled(" (after approval)", theme.dim()),
+        ]));
     }
 
     lines.push(Line::from(vec![

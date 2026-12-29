@@ -88,6 +88,7 @@ pub fn empty_body() -> HostdBody {
 /// Confined static folder handler backed by `cap_std::fs::Dir`.
 pub struct ConfinedFolderServer {
     root: Arc<Dir>,
+    root_identity: crate::config::FolderRootIdentity,
     allow_directory_listing: bool,
     download_only: bool,
     trusted_site: bool,
@@ -145,14 +146,22 @@ impl ConfinedFolderServer {
                 "ConfinedFolderServer cannot enable both download_only and trusted_site".to_owned(),
             ));
         }
-        let dir = crate::config::open_validated_folder_dir(root_dir, policy)?;
+        let (dir, root_identity) =
+            crate::config::open_validated_folder_dir_with_identity(root_dir, policy)?;
         Ok(Self {
             root: Arc::new(dir),
+            root_identity,
             allow_directory_listing,
             download_only,
             trusted_site,
             blocking_io_sem: Arc::new(Semaphore::new(DEFAULT_MAX_FOLDER_BLOCKING_IO)),
         })
+    }
+
+    /// Returns the opened directory's root identity (`(dev, ino)` on Unix) for `ShareRouteKey`
+    /// change detection across live reloads.
+    pub(crate) fn root_identity(&self) -> crate::config::FolderRootIdentity {
+        self.root_identity
     }
 
     /// Overrides the maximum concurrent blocking filesystem I/O operations for this folder
@@ -1166,11 +1175,15 @@ fn push_html_escaped(out: &mut String, s: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::sync::atomic::{AtomicU64, Ordering};
+    #[cfg(unix)]
     use std::time::Duration;
 
+    #[cfg(unix)]
     static FOLDER_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
+    #[cfg(unix)]
     fn temp_folder_dir(tag: &str) -> PathBuf {
         let n = FOLDER_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
@@ -1256,6 +1269,7 @@ mod tests {
         assert!(parse_single_byte_range("bytes=-0", 10).is_err());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn static_site_mode_serves_index_html_and_inline_assets_with_baseline_headers() {
         let base = temp_folder_dir("static-site");
@@ -1472,6 +1486,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn directory_without_index_renders_index_of_root_and_download_only_enforces_strict_mode()
     {
@@ -1673,6 +1688,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn blocking_io_semaphore_bounds_concurrent_folder_reads_and_releases_permits() {
         let base = temp_folder_dir("blocking-io-cap");

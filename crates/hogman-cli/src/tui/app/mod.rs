@@ -5,10 +5,12 @@ mod keys;
 mod modals;
 mod tasks;
 
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fmt;
 use std::future::Future;
 use std::io::{self, IsTerminal, Write as _};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -64,10 +66,18 @@ pub(crate) use self::tasks::{
     apply_bg_task_result, apply_passive_approvals_result, apply_snapshot_if_current,
     drain_door_events_at, push_tracing_line,
 };
+#[cfg(all(test, unix))]
+pub(crate) use self::tasks::{TuiTransferUpdate, apply_tui_transfer_update};
 #[cfg(not(test))]
 use self::tasks::{
     BgTaskResult, PassiveApprovalsResult, apply_bg_task_result, apply_passive_approvals_result,
     apply_snapshot_if_current, drain_door_events_at, push_tracing_line,
+};
+#[cfg(all(not(test), unix))]
+use self::tasks::{TuiTransferUpdate, apply_tui_transfer_update};
+#[cfg(unix)]
+use self::tasks::{
+    spawn_daemon_transfer_watcher, spawn_receive_accept_task, spawn_receive_decline_task,
 };
 use self::tasks::{
     drain_tracing_logs, spawn_foreground_action, spawn_local_snapshot_refresh,
@@ -131,6 +141,13 @@ pub enum DoorKnockResolution {
         entry_seq: u64,
         door_closed: bool,
     },
+    ApprovedOwnerOwnDevice {
+        pen_slug: String,
+        handle: String,
+        device_name: String,
+        entry_seq: u64,
+        door_closed: bool,
+    },
     ForwardedDeviceAdd {
         pen_slug: String,
         device_name: String,
@@ -149,12 +166,14 @@ pub enum AttachDoorOutcome {
 
 /// Hook interface decoupling the TUI event loop from door controllers.
 pub trait DoorController: fmt::Debug + Send {
-    /// Opens a Unified PO Box door for `pen_slug` with TTL `ttl_secs` (`1..=7d`) and `max_drops`.
+    /// Opens a Unified PO Box door for `pen_slug` with TTL `ttl_secs` (`1..=7d`), `max_drops`,
+    /// and optional `own_device` flag (`AddOwnDevice` signed with `sk_transport`, zero `HGO1` unlock).
     fn open<'a>(
         &'a mut self,
         pen_slug: &'a str,
         ttl_secs: i64,
         max_drops: u8,
+        own_device: bool,
     ) -> DoorFuture<'a, anyhow::Result<ActiveDoorView>>;
 
     /// Re-attaches live polling and reconstructs the `hgd1.` key for an existing persisted PO Box door.
@@ -205,6 +224,7 @@ pub(crate) enum KeyAction {
         pen_slug: String,
         ttl_secs: i64,
         max_drops: u8,
+        own_device: bool,
     },
     AttachDoor {
         pen_slug: String,
@@ -250,6 +270,14 @@ pub(crate) enum KeyAction {
         device_name: String,
         confirm_owner_handle: bool,
     },
+    CommitOwnDeviceBackfill {
+        pen_slug: String,
+        door_id_hex: String,
+        knock_id: String,
+        handle: String,
+        device_name: String,
+        typed_sas: String,
+    },
     KickDevice {
         pen_slug: String,
         device_pubkey_hex: String,
@@ -285,6 +313,24 @@ pub(crate) enum KeyAction {
     },
     LockOwnerVaults,
     RunDoctor,
+    AcceptIncomingSend {
+        pen_slug: String,
+        group_id_hex: String,
+        transfer_id_hex: String,
+        dest_dir: PathBuf,
+        root_name: String,
+        peer_label: String,
+    },
+    DeclineIncomingSend {
+        pen_slug: String,
+        group_id_hex: String,
+        transfer_id_hex: String,
+        root_name: String,
+    },
+    CancelActiveTransfer {
+        transfer_id_hex: String,
+        root_name: String,
+    },
 }
 
 impl KeyAction {
@@ -297,6 +343,7 @@ impl KeyAction {
             | Self::CommitJoinApproval { pen_slug, .. }
             | Self::CommitOwnerDeviceAdd { pen_slug, .. }
             | Self::CommitJoinBackfill { pen_slug, .. }
+            | Self::CommitOwnDeviceBackfill { pen_slug, .. }
             | Self::KickDevice { pen_slug, .. } => Some(pen_slug.as_str()),
             Self::SendShout {
                 pen_slug,
@@ -352,7 +399,7 @@ impl KeyAction {
             Self::CommitOwnerDeviceAdd { .. } => {
                 Some(("Approving device-add...".to_owned(), Some("approve")))
             }
-            Self::CommitJoinBackfill { .. } => Some((
+            Self::CommitJoinBackfill { .. } | Self::CommitOwnDeviceBackfill { .. } => Some((
                 "Backfilling directory entry...".to_owned(),
                 Some("directory backfill"),
             )),
@@ -390,7 +437,10 @@ impl KeyAction {
             | Self::LockOwnerVaults
             | Self::RefreshApprovals { .. }
             | Self::CopyToClipboard { .. }
-            | Self::OpenShareInBrowser { .. } => None,
+            | Self::OpenShareInBrowser { .. }
+            | Self::AcceptIncomingSend { .. }
+            | Self::DeclineIncomingSend { .. }
+            | Self::CancelActiveTransfer { .. } => None,
         }
     }
 }
@@ -679,6 +729,21 @@ pub(crate) async fn run_terminal_with_door_and_cache(
     let mut refresh_task: Option<(u64, JoinHandle<TuiSnapshot>)> = None;
     let mut snapshot_epoch: u64 = 0;
 
+    #[cfg(unix)]
+    let (transfer_tx, mut transfer_rx) = mpsc::channel::<TuiTransferUpdate>(64);
+    #[cfg(unix)]
+    let transfer_refresh_notify = Arc::new(tokio::sync::Notify::new());
+    #[cfg(unix)]
+    let transfer_watcher_task = spawn_daemon_transfer_watcher(
+        cmd_ctx.state_dir.clone(),
+        transfer_tx.clone(),
+        Arc::clone(&transfer_refresh_notify),
+    );
+    #[cfg(unix)]
+    let mut active_receive_tasks: HashMap<String, JoinHandle<()>> = HashMap::new();
+    #[cfg(not(unix))]
+    let _unused_receive_tasks: HashMap<String, ()> = HashMap::new();
+
     // Trigger initial passive pending-approvals inspection for active pen on startup.
     if let Some(slug) = state.active_pen.clone()
         && state.snapshot.state_error.is_none()
@@ -711,6 +776,9 @@ pub(crate) async fn run_terminal_with_door_and_cache(
     vault_ttl_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
     let mut prev_links: Vec<Osc8Link> = Vec::new();
+    let mut tracing_open = true;
+    #[cfg(unix)]
+    let mut transfer_open = true;
 
     let loop_result: anyhow::Result<()> = loop {
         if let Err(err) = check_tui_panicked(TUI_PANICKED.load(Ordering::SeqCst)) {
@@ -831,6 +899,8 @@ pub(crate) async fn run_terminal_with_door_and_cache(
                                 }
                             }
                             KeyAction::RefreshApprovals { pen_slug, .. } => {
+                                #[cfg(unix)]
+                                transfer_refresh_notify.notify_one();
                                 if state.snapshot.state_error.is_none() {
                                     if approvals_task.is_none() {
                                         approvals_task = Some(spawn_passive_approvals_refresh(
@@ -842,6 +912,94 @@ pub(crate) async fn run_terminal_with_door_and_cache(
                                         queued_approvals_pen = Some(pen_slug);
                                     }
                                 }
+                            }
+                            KeyAction::AcceptIncomingSend {
+                                pen_slug,
+                                group_id_hex,
+                                transfer_id_hex,
+                                dest_dir,
+                                root_name,
+                                peer_label,
+                            } => {
+                                #[cfg(unix)]
+                                {
+                                    state.begin_accepting_incoming_send(
+                                        &pen_slug,
+                                        &group_id_hex,
+                                        &transfer_id_hex,
+                                        &root_name,
+                                        &peer_label,
+                                        now,
+                                    );
+                                    let key = transfer_id_hex.to_ascii_lowercase();
+                                    let handle = spawn_receive_accept_task(
+                                        cmd_ctx.state_dir.clone(),
+                                        pen_slug,
+                                        group_id_hex,
+                                        transfer_id_hex,
+                                        dest_dir,
+                                        transfer_tx.clone(),
+                                    );
+                                    if let Some(old) = active_receive_tasks.insert(key, handle) {
+                                        old.abort();
+                                    }
+                                }
+                                #[cfg(not(unix))]
+                                {
+                                    let _ = (pen_slug, group_id_hex, dest_dir, root_name, peer_label);
+                                    state.apply_transfer_local_error(
+                                        &transfer_id_hex,
+                                        crate::send::WINDOWS_UNSUPPORTED_SEND_MSG,
+                                        now,
+                                    );
+                                }
+                            }
+                            KeyAction::DeclineIncomingSend {
+                                pen_slug: _,
+                                group_id_hex,
+                                transfer_id_hex,
+                                root_name,
+                            } => {
+                                #[cfg(unix)]
+                                spawn_receive_decline_task(
+                                    cmd_ctx.state_dir.clone(),
+                                    group_id_hex,
+                                    transfer_id_hex,
+                                    root_name,
+                                    transfer_tx.clone(),
+                                );
+                                #[cfg(not(unix))]
+                                {
+                                    let _ = group_id_hex;
+                                    state.apply_transfer_decline_result(
+                                        &transfer_id_hex,
+                                        &root_name,
+                                        Err(crate::send::WINDOWS_UNSUPPORTED_SEND_MSG.to_owned()),
+                                        now,
+                                    );
+                                }
+                            }
+                            KeyAction::CancelActiveTransfer {
+                                transfer_id_hex,
+                                root_name,
+                            } => {
+                                #[cfg(unix)]
+                                if let Some(handle) =
+                                    active_receive_tasks.remove(&transfer_id_hex.to_ascii_lowercase())
+                                {
+                                    handle.abort();
+                                }
+                                state.active_transfers.retain(|x| {
+                                    !x.transfer_id_hex.eq_ignore_ascii_case(&transfer_id_hex)
+                                });
+                                let short_id: String = transfer_id_hex.chars().take(8).collect();
+                                let msg = format!(
+                                    "Cancelled transfer [{short_id}] ({}).",
+                                    sanitize_single_line(&root_name),
+                                );
+                                state.push_log(LogLevel::Warn, &msg);
+                                state.set_toast(LogLevel::Warn, msg, now);
+                                state.sync_all_panel_selections();
                             }
                             KeyAction::CopyToClipboard { payload, label } => {
                                 match copy_to_clipboard_with_mode(
@@ -898,6 +1056,10 @@ pub(crate) async fn run_terminal_with_door_and_cache(
                                 );
                             }
                             other => {
+                                #[cfg(unix)]
+                                if matches!(other, KeyAction::SyncPen { .. }) {
+                                    transfer_refresh_notify.notify_one();
+                                }
                                 // Intercept owner-only foreground actions when the target pen's
                                 // sealed owner vault is currently locked: open the in-TUI unlock
                                 // modal and auto-resume the pending action on unlock (`§4.4`).
@@ -1106,10 +1268,44 @@ pub(crate) async fn run_terminal_with_door_and_cache(
                     ));
                 }
             }
-            maybe_line = tracing_rx.recv() => {
-                if let Some(line) = maybe_line {
-                    push_tracing_line(&mut state, &line);
+            maybe_line = tracing_rx.recv(), if tracing_open => {
+                match maybe_line {
+                    Some(line) => push_tracing_line(&mut state, &line),
+                    None => tracing_open = false,
                 }
+            }
+            maybe_xfr = async {
+                #[cfg(unix)]
+                {
+                    if transfer_open {
+                        transfer_rx.recv().await
+                    } else {
+                        std::future::pending().await
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    std::future::pending::<Option<()>>().await
+                }
+            } => {
+                #[cfg(unix)]
+                match maybe_xfr {
+                    Some(update) => {
+                        if let Some(done_id) = apply_tui_transfer_update(
+                            &mut state,
+                            update,
+                            &cmd_ctx.state_dir,
+                            Instant::now(),
+                        ) {
+                            active_receive_tasks.remove(&done_id.to_ascii_lowercase());
+                        }
+                    }
+                    None => {
+                        transfer_open = false;
+                    }
+                }
+                #[cfg(not(unix))]
+                let _ = maybe_xfr;
             }
             _ = refresh_ticker.tick() => {
                 if refresh_task.is_none() {
@@ -1197,6 +1393,7 @@ pub(crate) async fn run_terminal_with_door_and_cache(
                 state.expire_toast(Instant::now());
             }
             _ = vault_ttl_ticker.tick() => {
+                state.prune_expired_incoming_sends(crate::ops::unix_now_secs());
                 let expired = cmd_ctx.owner_unlock_cache.purge_if_expired();
                 if expired > 0 {
                     state.sync_unlocked_pens_from_cache(&cmd_ctx.owner_unlock_cache);
@@ -1235,6 +1432,13 @@ pub(crate) async fn run_terminal_with_door_and_cache(
     }
     if let Some(task) = approvals_task {
         task.abort();
+    }
+    #[cfg(unix)]
+    {
+        transfer_watcher_task.abort();
+        for (_, task) in active_receive_tasks.drain() {
+            task.abort();
+        }
     }
     if let Some(task) = active_task {
         task.abort();

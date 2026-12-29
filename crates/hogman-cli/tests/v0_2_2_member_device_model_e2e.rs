@@ -1,5 +1,5 @@
 //! Comprehensive end-to-end tests for Hogman `v0.2.2` member/device model, owner KEM,
-//! `hogman device add`, `hogman server enable|disable`, uniform `hogman share` hosting gate,
+//! own-device enrollment (`hogman open --own-device` / `hogman approve`), `hogman server enable|disable`, uniform `hogman share` hosting gate,
 //! sync notices, and atomic `hogman kick --all`.
 
 mod common;
@@ -335,6 +335,7 @@ async fn e2e_owner_kem_init_recover_rotation_and_legacy_commit_owner_ek() {
         MemberProfile {
             handle: "owner".to_owned(),
             device_name: "legacy-box".to_owned(),
+            member_id: None,
         },
     );
     let leg_enc_dir = encrypt_directory(

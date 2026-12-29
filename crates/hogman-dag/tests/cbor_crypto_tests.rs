@@ -492,6 +492,7 @@ fn directory_encryption_device_pop_and_revocation_ack() {
         MemberProfile {
             handle: "owner".to_owned(),
             device_name: "laptop".to_owned(),
+            member_id: None,
         },
     );
     let mut shares = BTreeMap::new();
@@ -512,6 +513,8 @@ fn directory_encryption_device_pop_and_revocation_ack() {
         pen_slug_binding: None,
         allowed_relay_urls: Vec::new(),
         owner_ek: None,
+        retired_handles: BTreeMap::new(),
+        handles_exhausted_at_unix: None,
     };
 
     let enc = encrypt_directory(&gmk, &group_id, 1, 2, 7, &author_pk, &snapshot).unwrap();
@@ -598,6 +601,8 @@ fn signed_directory_snapshot_roundtrip_and_rejections() {
         pen_slug_binding: None,
         allowed_relay_urls: Vec::new(),
         owner_ek: None,
+        retired_handles: BTreeMap::new(),
+        handles_exhausted_at_unix: None,
     };
 
     // dir_seq == 0 rejected at sign time

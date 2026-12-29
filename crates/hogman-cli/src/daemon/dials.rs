@@ -726,6 +726,30 @@ impl DialSupervisor {
         out
     }
 
+    /// Returns the number of persistent dials currently managed by this pen's supervisor.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(super) fn persistent_dial_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Snapshots the TCP and Unix socket binds currently managed by this pen's persistent
+    /// dials so [`DaemonInner::validate_pen_config_candidate`] can subtract ONLY this pen's
+    /// own currently-managed persistent dials when computing the effective baseline
+    /// [`DialGuard`] and `claimed_dial_tcp_binds`.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(super) async fn current_persistent_bind_snapshot(&self) -> (Vec<SocketAddr>, Vec<PathBuf>) {
+        let managed = self.managed.lock().await;
+        let mut tcp_binds = Vec::new();
+        let mut unix_binds = Vec::new();
+        for handle in managed.values() {
+            match &handle.spec.bind {
+                DialBindTarget::Tcp(addr) => tcp_binds.push(*addr),
+                DialBindTarget::Unix(path) => unix_binds.push(path.clone()),
+            }
+        }
+        (tcp_binds, unix_binds)
+    }
+
     /// Reconciles this pen's persistent dials against `<state_dir>/pens/<gid>/dials.json`.
     ///
     /// Fails closed WITHOUT modifying currently running dials if `dials.json` fails strict
@@ -2157,6 +2181,39 @@ mod tests {
 
     fn sample_pk() -> Ed25519PublicKey {
         Ed25519SecretKey::generate().unwrap().public_key()
+    }
+
+    #[test]
+    fn short_dial_and_service_slug_errors_omit_udp_framing_prefix() {
+        let own_pk = sample_pk();
+        let remote_pk = sample_pk();
+        let dg = DialGuard::new();
+
+        let bad_name = LocalDialSpec::tcp(
+            "d1",
+            "api",
+            remote_pk.to_hex(),
+            "127.0.0.1:19090".parse().unwrap(),
+        );
+        let name_err = bad_name.validate(&own_pk, &dg).unwrap_err().to_string();
+        assert_eq!(
+            name_err,
+            "invalid dial name \"d1\": stream service slug must be 3..=32 chars, got 2"
+        );
+        assert!(!name_err.contains("UDP framing error:"));
+
+        let bad_svc = LocalDialSpec::tcp(
+            "web",
+            "s1",
+            remote_pk.to_hex(),
+            "127.0.0.1:19090".parse().unwrap(),
+        );
+        let svc_err = bad_svc.validate(&own_pk, &dg).unwrap_err().to_string();
+        assert_eq!(
+            svc_err,
+            "invalid dial service \"s1\": stream service slug must be 3..=32 chars, got 2"
+        );
+        assert!(!svc_err.contains("UDP framing error:"));
     }
 
     #[test]

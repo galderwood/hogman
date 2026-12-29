@@ -26,7 +26,7 @@ use crate::state::{
 use super::cert_status::default_cert_status_path;
 use super::local_shares_io::{
     HostdSignalOutcome, load_local_shares_file_optional, save_local_shares_file,
-    signal_hostd_sighup,
+    signal_hostd_sighup_with_state_dir,
 };
 use super::resolve::PenTarget;
 use super::server::format_short_device_fingerprint;
@@ -83,9 +83,9 @@ pub enum PublishShareTarget {
     },
 }
 
-/// Validates `--identity-headers` / `--allow-lan-identity-headers` against a parsed web/Unix URL
+/// Validates `identity_headers` / `allow_lan_identity_headers` against a parsed web/Unix URL
 /// fail-closed:
-/// - Rejects `--allow-lan-identity-headers` when `--identity-headers` is not set.
+/// - Rejects `allow_lan_identity_headers` when `identity_headers` is not set.
 /// - Permits `unix://` local sockets and loopback HTTP/HTTPS hosts (`is_configured_loopback_host`).
 /// - Rejects non-loopback HTTP/HTTPS hosts unless `allow_lan_identity_headers == true`.
 pub fn validate_identity_headers_for_web_url(
@@ -94,7 +94,7 @@ pub fn validate_identity_headers_for_web_url(
     allow_lan_identity_headers: bool,
 ) -> anyhow::Result<()> {
     if allow_lan_identity_headers && !identity_headers {
-        bail!("--allow-lan-identity-headers requires --identity-headers");
+        bail!("allow_lan_identity_headers requires identity_headers = true in hogman.toml");
     }
     if !identity_headers {
         return Ok(());
@@ -103,18 +103,18 @@ pub fn validate_identity_headers_for_web_url(
         return Ok(());
     }
     let host = parsed_url.host_str().ok_or_else(|| {
-        anyhow::anyhow!("web share target URL is missing a host; refusing --identity-headers")
+        anyhow::anyhow!("web share target URL is missing a host; refusing identity_headers")
     })?;
     if !hogman_hostd::ssrf::is_configured_loopback_host(host) && !allow_lan_identity_headers {
         bail!(
-            "--identity-headers is restricted to loopback (127.0.0.1, ::1, localhost) or Unix socket upstreams by default; target host '{}' is non-loopback (pass --allow-lan-identity-headers explicitly to permit LAN identity header forwarding)",
+            "identity_headers is restricted to loopback (127.0.0.1, ::1, localhost) or Unix socket upstreams by default; target host '{}' is non-loopback (set allow_lan_identity_headers = true in hogman.toml to permit LAN identity header forwarding)",
             host
         );
     }
     Ok(())
 }
 
-/// Validates `--identity-headers` / `--allow-lan-identity-headers` against a resolved
+/// Validates `identity_headers` / `allow_lan_identity_headers` against a resolved
 /// [`hogman_hostd::config::UpstreamTarget`] fail-closed.
 pub fn validate_identity_headers_for_upstream(
     target: &hogman_hostd::config::UpstreamTarget,
@@ -122,7 +122,7 @@ pub fn validate_identity_headers_for_upstream(
     allow_lan_identity_headers: bool,
 ) -> anyhow::Result<()> {
     if allow_lan_identity_headers && !identity_headers {
-        bail!("--allow-lan-identity-headers requires --identity-headers");
+        bail!("allow_lan_identity_headers requires identity_headers = true in hogman.toml");
     }
     if !identity_headers {
         return Ok(());
@@ -134,10 +134,10 @@ pub fn validate_identity_headers_for_upstream(
         }
         hogman_hostd::config::UpstreamTarget::UnixSocket { .. } => Ok(()),
         hogman_hostd::config::UpstreamTarget::StaticFolder { .. } => {
-            bail!("--identity-headers is only valid for web (HTTP/HTTPS) shares, not folder shares")
+            bail!("identity_headers is only valid for web (HTTP/HTTPS) shares, not folder shares")
         }
         hogman_hostd::config::UpstreamTarget::Game { .. } => {
-            bail!("--identity-headers is only valid for web (HTTP/HTTPS) shares, not game shares")
+            bail!("identity_headers is only valid for web (HTTP/HTTPS) shares, not game shares")
         }
     }
 }
@@ -149,6 +149,7 @@ pub struct PublishHostShareRequest {
     pub slug: String,
     pub target: PublishShareTarget,
     pub display_name: Option<String>,
+    pub direct_only: bool,
     pub shares_file_override: Option<PathBuf>,
     pub pid_file_override: Option<PathBuf>,
     pub forbidden_self_ports: Vec<u16>,
@@ -165,6 +166,7 @@ pub struct PublishHostShareOutcome {
     pub fqdn: String,
     pub url: String,
     pub kind: HostShareKind,
+    pub direct_only: bool,
     pub shares_file: PathBuf,
     pub shares_seq: u64,
     pub gmk_epoch: u64,
@@ -211,7 +213,7 @@ type HostShareOverrides = (
     BTreeMap<ShareOverrideKey, u16>,
 );
 
-fn collect_existing_host_overrides(rec: &PenClientRecord) -> HostShareOverrides {
+pub(crate) fn collect_existing_host_overrides(rec: &PenClientRecord) -> HostShareOverrides {
     let mut display_overrides = BTreeMap::new();
     let mut port_overrides = BTreeMap::new();
     if let Some(prev_entries) = rec.cached_host_shares.get(&rec.device_pubkey) {
@@ -228,7 +230,7 @@ fn collect_existing_host_overrides(rec: &PenClientRecord) -> HostShareOverrides 
     (display_overrides, port_overrides)
 }
 
-fn build_merged_host_share_entries(
+pub(crate) fn build_merged_host_share_entries(
     shares_file: Option<&LocalSharesFile>,
     streams_file: Option<&LocalStreamsFile>,
     display_overrides: &BTreeMap<ShareOverrideKey, String>,
@@ -304,6 +306,109 @@ fn build_merged_host_share_entries(
 
     entries.sort_by(|a, b| a.slug.cmp(&b.slug));
     Ok(entries)
+}
+
+/// Strictly `HotKeychainStore`-only verified host context loader (`#5608` / `hogman apply`).
+///
+/// Never opens `OwnerKeyVault` or touches `sk_owner` on any code path. When `require_host_active`
+/// is `false` (e.g. a client-only pen declaring only persistent `dials`), succeeds without
+/// requiring `state.is_host_active(&rec.device_pubkey)`.
+pub(crate) async fn load_verified_host_context_hot_only(
+    store: &mut ClientStore,
+    keychain: &dyn HotKeychainStore,
+    pen_slug: &str,
+    require_host_active: bool,
+    offline: bool,
+    allow_insecure_http: bool,
+) -> anyhow::Result<(
+    PenClientRecord,
+    Ed25519SecretKey,
+    AuthorityState,
+    Option<RegistryClient>,
+)> {
+    let initial_rec = resolve_pen(store, pen_slug)?.clone();
+    if initial_rec.is_quarantined() {
+        bail!(
+            "pen '{}' is quarantined; run `hogman recover --pen {}` to recover ownership first",
+            initial_rec.pen_slug,
+            initial_rec.pen_slug
+        );
+    }
+    if !matches!(initial_rec.status, PenLifecycleStatus::Active) {
+        bail!(
+            "pen '{}' is not active (status={:?})",
+            initial_rec.pen_slug,
+            initial_rec.status
+        );
+    }
+
+    let master_seed = load_or_init_master_seed(keychain)?;
+    let sk_host = derive_pen_transport_key(&master_seed, &initial_rec.group_id);
+    if sk_host.public_key() != initial_rec.device_pubkey {
+        bail!(
+            "derived local device_pubkey {} does not match pinned pen record {}",
+            sk_host.public_key().to_hex(),
+            initial_rec.device_pubkey.to_hex()
+        );
+    }
+
+    let (state, client_opt) = if offline {
+        let st = store
+            .load_pen_authority_log(&initial_rec.group_id)?
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "no verified local authority log found for pen '{}' in --offline mode",
+                    initial_rec.pen_slug
+                )
+            })?;
+        (st, None)
+    } else {
+        let client = RegistryClient::for_state_dir(
+            store.root_dir(),
+            initial_rec.registry_url.clone(),
+            allow_insecure_http,
+        )?;
+        let (st, _) =
+            sync_authority_state_from_registry(store, &client, &sk_host, &initial_rec.group_id)
+                .await?;
+        (st, Some(client))
+    };
+
+    if state.is_frozen() {
+        bail!(
+            "pen '{}' is frozen due to a security conflict; run `hogman recover --pen {}` with your 24-word recovery phrase",
+            initial_rec.pen_slug,
+            initial_rec.pen_slug
+        );
+    }
+    if state.is_pending_delete() {
+        bail!(
+            "pen '{}' is pending deletion; cancel deletion before applying configuration",
+            initial_rec.pen_slug
+        );
+    }
+    if require_host_active && !state.is_host_active(&initial_rec.device_pubkey) {
+        let profile = initial_rec
+            .directory
+            .as_ref()
+            .and_then(|d| d.members.get(&initial_rec.device_pubkey));
+        let device_display = profile
+            .map(|p| format_device_name_for_render(&p.device_name, &initial_rec.device_pubkey))
+            .unwrap_or_else(|| format_short_device_fingerprint(&initial_rec.device_pubkey));
+        let handle_display = profile
+            .map(|p| sanitize_device_name_for_render(&p.handle))
+            .unwrap_or_else(|| "<handle>".to_owned());
+        bail!(
+            "Hosting is not enabled on this computer ({device_display}) for pen '{}'. Have the pen owner run: hogman server enable {handle_display} {device_display}",
+            initial_rec.pen_slug
+        );
+    }
+
+    let rec = store
+        .get_pen(&initial_rec.group_id)
+        .cloned()
+        .unwrap_or(initial_rec);
+    Ok((rec, sk_host, state, client_opt))
 }
 
 async fn load_verified_host_context(
@@ -776,7 +881,7 @@ async fn sign_save_upload_and_signal(
         (next_seq, false)
     };
 
-    let signal = signal_hostd_sighup(pid_path)?;
+    let signal = signal_hostd_sighup_with_state_dir(pid_path, Some(store.root_dir()))?;
     Ok(PersistHostSharesResult {
         shares_seq: next_seq,
         gmk_epoch: current_gmk_epoch,
@@ -877,6 +982,8 @@ pub async fn publish_host_share(
                         enabled: identity_headers,
                     },
                     set_cookie_guard: LocalSetCookieGuardMode::Strip,
+                    direct_only: req.direct_only,
+                    forwarded_headers: None,
                 },
                 HostShareKind::Web,
                 None,
@@ -910,6 +1017,8 @@ pub async fn publish_host_share(
                     backend_addr: None,
                     identity_headers: LocalIdentityHeaderConfig::default(),
                     set_cookie_guard: LocalSetCookieGuardMode::Strip,
+                    direct_only: req.direct_only,
+                    forwarded_headers: None,
                 },
                 HostShareKind::Folder,
                 None,
@@ -920,6 +1029,9 @@ pub async fn publish_host_share(
             backend_addr,
             default_port,
         } => {
+            if req.direct_only {
+                bail!("game shares are already direct-only");
+            }
             let (validated_proto, validated_addr) =
                 validate_game_target(proto, &backend_addr, &policy)?;
             let advertised_port = match default_port {
@@ -947,6 +1059,8 @@ pub async fn publish_host_share(
                     backend_addr: Some(validated_addr.to_string()),
                     identity_headers: LocalIdentityHeaderConfig::default(),
                     set_cookie_guard: LocalSetCookieGuardMode::Strip,
+                    direct_only: false,
+                    forwarded_headers: None,
                 },
                 HostShareKind::Game,
                 Some(advertised_port),
@@ -981,6 +1095,7 @@ pub async fn publish_host_share(
         url: format!("https://{fqdn}/"),
         fqdn,
         kind: share_kind,
+        direct_only: req.direct_only,
         shares_file: shares_path,
         shares_seq: persisted.shares_seq,
         gmk_epoch: persisted.gmk_epoch,

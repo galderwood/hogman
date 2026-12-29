@@ -20,7 +20,7 @@ use crate::ops::pobox::{
     load_or_hydrate_directory, send_direct_message, send_shout, sync_direct_inbox, sync_shouts,
     sync_shouts_with_options,
 };
-use crate::ops::pobox_door::{OwnerRequestAction, sweep_expired_doors};
+use crate::ops::pobox_door::{OwnerRequestAction, sweep_expired_doors, verify_typed_sas};
 use crate::ops::{
     PenTarget, PublishHostShareRequest, kick_devices, load_device_hybrid_kem,
     load_master_seed_readonly, load_or_unwrap_verified_pen_gmk, load_owner_secret_key,
@@ -37,8 +37,9 @@ use crate::state::{
 };
 
 use super::pobox_door::{
-    commit_pobox_add_own_forward, commit_pobox_join_approval, commit_pobox_join_backfill,
-    commit_pobox_owner_device_add, decline_pobox_door_drop, inspect_pen_pending_approvals,
+    AddOwnCommitOutcome, commit_pobox_add_own_backfill, commit_pobox_add_own_forward,
+    commit_pobox_join_approval, commit_pobox_join_backfill, commit_pobox_owner_device_add,
+    decline_pobox_door_drop, inspect_pen_pending_approvals,
 };
 use super::sanitize::{format_safe_error, sanitize_single_line};
 use super::state::{LogLevel, ModalState, PenPendingApprovals};
@@ -307,8 +308,11 @@ pub fn check_pen_mutable(pen: &AdminPenView) -> Result<(), String> {
 
 /// Evaluates an operator's typed confirmation input for a security/destructive modal strictly
 /// fail-closed:
-/// - `ApproveKnock` / `ApproveOwnerDeviceAdd` / `RemoveShare`: typed `y`/`yes` (case-insensitive)
-///   confirms; `n`/`no` declines (for approval modals); anything else (including empty) is invalid.
+/// - `ApproveKnock` (`JoinPen`) / `ApproveOwnerDeviceAdd` / `RemoveShare`: typed `y`/`yes`
+///   (case-insensitive) confirms; `n`/`no` declines (for approval modals); anything else
+///   (including empty) is invalid.
+/// - `ApproveKnock` (`AddOwnDevice`) / `ApproveOwnDeviceBackfill`: requires exact typed 6-digit
+///   SAS (constant-time match via `verify_typed_sas`; bare `y` is rejected); `n`/`no` declines.
 /// - `ApproveBackfill`: requires exact case-sensitive `OWNER-HANDLE` on owner-handle collisions,
 ///   or typed `y`/`yes` otherwise; `n`/`no` declines.
 /// - `ApproveEscalation`: requires exact case-sensitive `SERVER` or `OWNER-HANDLE`; `n`/`no`
@@ -318,11 +322,24 @@ pub fn check_pen_mutable(pen: &AdminPenView) -> Result<(), String> {
 pub fn evaluate_modal_confirmation(modal: &ModalState, raw_input: &str) -> ModalConfirmDecision {
     let trimmed = raw_input.trim();
     match modal {
-        ModalState::ApproveKnock { .. } => {
-            if trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes") {
-                ModalConfirmDecision::Confirmed
-            } else if trimmed.eq_ignore_ascii_case("n") || trimmed.eq_ignore_ascii_case("no") {
+        ModalState::ApproveKnock {
+            door_kind,
+            sas_code,
+            ..
+        } => {
+            if trimmed.eq_ignore_ascii_case("n") || trimmed.eq_ignore_ascii_case("no") {
                 ModalConfirmDecision::Declined
+            } else if *door_kind == hogman_dag::pobox::DoorKind::AddOwnDevice {
+                if verify_typed_sas(sas_code, trimmed) {
+                    ModalConfirmDecision::Confirmed
+                } else {
+                    ModalConfirmDecision::Invalid(
+                        "Type the matching 6-digit verify code to continue (or n to decline)."
+                            .to_owned(),
+                    )
+                }
+            } else if trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes") {
+                ModalConfirmDecision::Confirmed
             } else {
                 ModalConfirmDecision::Invalid(
                     "Type y to approve or n to decline (bare Enter never approves).".to_owned(),
@@ -369,6 +386,18 @@ pub fn evaluate_modal_confirmation(modal: &ModalState, raw_input: &str) -> Modal
             } else {
                 ModalConfirmDecision::Invalid(
                     "Type y to backfill directory or n to skip.".to_owned(),
+                )
+            }
+        }
+        ModalState::ApproveOwnDeviceBackfill { sas_code, .. } => {
+            if trimmed.eq_ignore_ascii_case("n") || trimmed.eq_ignore_ascii_case("no") {
+                ModalConfirmDecision::Declined
+            } else if verify_typed_sas(sas_code, trimmed) {
+                ModalConfirmDecision::Confirmed
+            } else {
+                ModalConfirmDecision::Invalid(
+                    "Type the matching 6-digit verify code to backfill directory (or n to skip)."
+                        .to_owned(),
                 )
             }
         }
@@ -495,8 +524,7 @@ pub async fn execute_share_publish(
     raw_target: String,
     display_name: Option<String>,
 ) -> ActionReport {
-    let target =
-        match crate::cli::share::infer_publish_target(&raw_target, None, None, false, false) {
+    let target = match crate::cli::share::infer_publish_target(&raw_target, None) {
             Ok(t) => t,
             Err(err) => {
                 let msg = format_safe_error("Invalid share target", err);
@@ -539,6 +567,7 @@ pub async fn execute_share_publish(
             slug,
             target,
             display_name: clean_display,
+            direct_only: false,
             shares_file_override: None,
             pid_file_override: None,
             forbidden_self_ports: Vec::new(),
@@ -1450,7 +1479,8 @@ pub async fn execute_decline_door_drop(
     }
 }
 
-/// Forwards a non-owner `AddOwnDevice` door drop to the pen owner's mailbox after SAS match.
+/// Approves an owner-opened `AddOwnDevice` door drop directly in a single step, or forwards a
+/// non-owner `AddOwnDevice` door drop to the pen owner's mailbox after SAS match.
 pub async fn execute_commit_add_own_forward(
     ctx: CommandContext,
     pen_slug: String,
@@ -1467,7 +1497,59 @@ pub async fn execute_commit_add_own_forward(
     )
     .await
     {
-        Ok(out) => {
+        Ok(AddOwnCommitOutcome::ApprovedByOwner(approved)) => {
+            let handle = sanitize_single_line(&approved.handle);
+            let dev = sanitize_single_line(&approved.device_name);
+            let pen = sanitize_single_line(&approved.pen_slug);
+            let (logs, toast, close_live_door_id) = if approved.door_closed {
+                (
+                    vec![(
+                        LogLevel::Ok,
+                        format!(
+                            "Approved own device '{dev}' for '@{handle}' in '{pen}' (seq={}). To host on that device: hogman server enable {handle} {dev}",
+                            approved.entry_seq
+                        ),
+                    )],
+                    Some((LogLevel::Ok, format!("Approved own device @{handle} / {dev}"))),
+                    Some(door_id_hex.clone()),
+                )
+            } else {
+                (
+                    vec![
+                        (
+                            LogLevel::Ok,
+                            format!(
+                                "Approved own device '{dev}' for '@{handle}' in '{pen}' (seq={}). To host on that device: hogman server enable {handle} {dev}",
+                                approved.entry_seq
+                            ),
+                        ),
+                        (
+                            LogLevel::Warn,
+                            format!(
+                                "Failed closing door for '{pen}'; door remains open and local door secret was preserved so you can retry closing."
+                            ),
+                        ),
+                    ],
+                    Some((
+                        LogLevel::Warn,
+                        format!(
+                            "Approved own device @{handle} / {dev}, but door close failed (retry closing)"
+                        ),
+                    )),
+                    None,
+                )
+            };
+            ActionReport {
+                logs,
+                toast,
+                refresh_snapshot: true,
+                resolved_request: Some((pen_slug.clone(), Some(door_id_hex), knock_id)),
+                refresh_approvals_pen: Some(pen_slug),
+                close_live_door_id,
+                ..ActionReport::default()
+            }
+        }
+        Ok(AddOwnCommitOutcome::ForwardedToOwner(out)) => {
             let dev = sanitize_single_line(&out.device_name);
             let pen = sanitize_single_line(&pen_slug);
             let (logs, toast, close_live_door_id) = if out.door_closed {
@@ -1522,7 +1604,7 @@ pub async fn execute_commit_add_own_forward(
             }
         }
         Err(err) => {
-            let msg = format_safe_error("Device-add forward failed", err);
+            let msg = format_safe_error("Device-add approval failed", err);
             ActionReport {
                 logs: vec![(LogLevel::Error, msg.clone())],
                 toast: Some((LogLevel::Error, msg)),
@@ -1676,6 +1758,71 @@ pub async fn execute_commit_join_backfill(
         }
         Err(err) => {
             let msg = format_safe_error("Directory backfill failed", err);
+            ActionReport {
+                logs: vec![(LogLevel::Error, msg.clone())],
+                toast: Some((LogLevel::Error, msg)),
+                ..ActionReport::default()
+            }
+        }
+    }
+}
+
+/// Backfills a missing encrypted directory entry for an already-active owner `AddOwnDevice`
+/// device after operator verification of the 6-digit SAS code.
+pub async fn execute_commit_own_device_backfill(
+    ctx: CommandContext,
+    pen_slug: String,
+    door_id_hex: String,
+    knock_id: String,
+    handle: String,
+    device_name: String,
+    typed_sas: String,
+) -> ActionReport {
+    match commit_pobox_add_own_backfill(
+        &ctx.state_dir,
+        ctx.allow_insecure_http,
+        &pen_slug,
+        &door_id_hex,
+        &knock_id,
+        &typed_sas,
+        &ctx.owner_unlock_cache,
+    )
+    .await
+    {
+        Ok(Some((h, dn, dir_seq))) => {
+            let hc = sanitize_single_line(&h);
+            let dc = sanitize_single_line(&dn);
+            ActionReport {
+                logs: vec![(
+                    LogLevel::Ok,
+                    format!(
+                        "Backfilled own-device directory entry for '@{hc}' ({dc}) (dir_seq={dir_seq})."
+                    ),
+                )],
+                toast: Some((LogLevel::Ok, format!("Backfilled @{hc} / {dc}"))),
+                refresh_snapshot: true,
+                resolved_request: Some((pen_slug.clone(), Some(door_id_hex), knock_id)),
+                refresh_approvals_pen: Some(pen_slug),
+                ..ActionReport::default()
+            }
+        }
+        Ok(None) => {
+            let hc = sanitize_single_line(&handle);
+            let dc = sanitize_single_line(&device_name);
+            ActionReport {
+                logs: vec![(
+                    LogLevel::Info,
+                    format!("Directory entry for '@{hc}' ({dc}) is already up to date."),
+                )],
+                toast: Some((LogLevel::Info, "Directory already up to date".to_owned())),
+                refresh_snapshot: true,
+                resolved_request: Some((pen_slug.clone(), Some(door_id_hex), knock_id)),
+                refresh_approvals_pen: Some(pen_slug),
+                ..ActionReport::default()
+            }
+        }
+        Err(err) => {
+            let msg = format_safe_error("Own-device directory backfill failed", err);
             ActionReport {
                 logs: vec![(LogLevel::Error, msg.clone())],
                 toast: Some((LogLevel::Error, msg)),

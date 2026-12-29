@@ -403,7 +403,7 @@ fn format_sync_outcome(out: &SyncPenOutcome, verbose: bool, use_color: bool) -> 
         }
         if out.committed_owner_ek {
             rendered.push_str(&format!(
-                "  Upgraded pen '{safe_slug}' with Layer-0 owner_ek commitment (enables 'hogman device add').\n",
+                "  Upgraded pen '{safe_slug}' with Layer-0 owner_ek commitment (enables member own-device enrollment via 'hogman open --own-device').\n",
             ));
         }
         // Surface ALL persisted pending notices (both newly detected and previously queued by daemon).

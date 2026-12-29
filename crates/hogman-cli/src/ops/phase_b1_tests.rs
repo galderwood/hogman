@@ -125,6 +125,7 @@ impl LivePenFixture {
             MemberProfile {
                 handle: "owner".to_owned(),
                 device_name: "owner-box".to_owned(),
+                member_id: None,
             },
         );
         let enc_dir =
@@ -340,6 +341,7 @@ impl LivePenFixture {
             MemberProfile {
                 handle: handle.to_owned(),
                 device_name: device_name.to_owned(),
+                member_id: None,
             },
         );
         let dir_seq = owner_rec.directory_seq + 1;
@@ -477,6 +479,7 @@ fn resolve_target_devices_enforces_precedence_exclude_self_require_host_and_ambi
         MemberProfile {
             handle: "owner".to_owned(),
             device_name: "owner-mac".to_owned(),
+            member_id: None,
         },
     );
     dir.members.insert(
@@ -484,6 +487,7 @@ fn resolve_target_devices_enforces_precedence_exclude_self_require_host_and_ambi
         MemberProfile {
             handle: "alice".to_owned(),
             device_name: "workstation".to_owned(),
+            member_id: None,
         },
     );
     dir.members.insert(
@@ -491,13 +495,15 @@ fn resolve_target_devices_enforces_precedence_exclude_self_require_host_and_ambi
         MemberProfile {
             handle: "alice".to_owned(),
             device_name: "alice-phone".to_owned(),
+            member_id: None,
         },
     );
     dir.members.insert(
         nas_1.public_key(),
         MemberProfile {
             handle: "nas".to_owned(),
-            device_name: "workstation".to_owned(), // intentional machine-name collision with alice_1!
+            device_name: "workstation".to_owned(), // intentional machine-name collision with alice_1!,
+            member_id: None,
         },
     );
     // Directory-only ghost device (NOT in Layer-0 active_devices!)
@@ -506,6 +512,7 @@ fn resolve_target_devices_enforces_precedence_exclude_self_require_host_and_ambi
         MemberProfile {
             handle: "ghost".to_owned(),
             device_name: "ghost-box".to_owned(),
+            member_id: None,
         },
     );
 
@@ -671,6 +678,8 @@ fn local_shares_file_json_parity_with_hostd_and_target_validation_ssrf_d92_symli
                 backend_addr: None,
                 identity_headers: LocalIdentityHeaderConfig::default(),
                 set_cookie_guard: LocalSetCookieGuardMode::Strip,
+                direct_only: false,
+                forwarded_headers: None,
             },
             LocalShareSpec {
                 slug: "files".to_owned(),
@@ -689,6 +698,8 @@ fn local_shares_file_json_parity_with_hostd_and_target_validation_ssrf_d92_symli
                 backend_addr: None,
                 identity_headers: LocalIdentityHeaderConfig::default(),
                 set_cookie_guard: LocalSetCookieGuardMode::Strip,
+                direct_only: false,
+                forwarded_headers: None,
             },
             LocalShareSpec {
                 slug: "mc".to_owned(),
@@ -707,6 +718,8 @@ fn local_shares_file_json_parity_with_hostd_and_target_validation_ssrf_d92_symli
                 backend_addr: Some("127.0.0.1:25565".to_owned()),
                 identity_headers: LocalIdentityHeaderConfig::default(),
                 set_cookie_guard: LocalSetCookieGuardMode::Strip,
+                direct_only: false,
+                forwarded_headers: None,
             },
         ],
     };
@@ -820,6 +833,7 @@ async fn publish_remove_host_share_sync_and_resolve_game_share_end_to_end() {
             forbidden_self_ports: Vec::new(),
             offline: false,
             allow_insecure_http: true,
+            direct_only: false,
         },
     )
     .await
@@ -856,6 +870,7 @@ async fn publish_remove_host_share_sync_and_resolve_game_share_end_to_end() {
             forbidden_self_ports: Vec::new(),
             offline: false,
             allow_insecure_http: true,
+            direct_only: false,
         },
     )
     .await
@@ -881,6 +896,7 @@ async fn publish_remove_host_share_sync_and_resolve_game_share_end_to_end() {
             forbidden_self_ports: Vec::new(),
             offline: false,
             allow_insecure_http: true,
+            direct_only: false,
         },
     )
     .await
@@ -992,6 +1008,7 @@ async fn publish_remove_host_share_sync_and_resolve_game_share_end_to_end() {
             forbidden_self_ports: Vec::new(),
             offline: false,
             allow_insecure_http: true,
+            direct_only: false,
         },
     )
     .await
@@ -1306,6 +1323,7 @@ async fn folder_share_validation_refuses_dotfiles_home_system_sensitive_and_cli_
                 forbidden_self_ports: Vec::new(),
                 offline: true,
                 allow_insecure_http: true,
+                direct_only: false,
             },
         )
         .await;
@@ -1406,6 +1424,77 @@ fn signal_hostd_sighup_requires_live_flock_and_refuses_stale_recycled_pid() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+#[test]
+fn fric034_missing_hostd_pid_reports_daemon_auto_reload_when_daemon_lock_held() {
+    use crate::daemon::DaemonLockGuard;
+    use crate::ops::{DAEMON_AUTO_RELOAD_NOTE, signal_hostd_sighup_with_state_dir};
+
+    let state_dir = unique_tmp_dir("hm-fric034-daemon-reload");
+    let pid_file = state_dir.join("pens").join("deadbeef").join("hostd.pid");
+
+    // 1. Neither hostd.pid nor daemon lock present -> prompts to start hogman daemon.
+    let no_daemon = signal_hostd_sighup_with_state_dir(&pid_file, Some(&state_dir))
+        .expect("missing pid without daemon returns Ok");
+    assert!(!no_daemon.signaled);
+    assert_eq!(no_daemon.pid, None);
+    let no_daemon_note = no_daemon.note.as_deref().unwrap_or("");
+    assert!(
+        no_daemon_note.contains("no local hostd.pid found")
+            && no_daemon_note.contains("start hogman daemon"),
+        "expected missing-daemon guidance, got: {no_daemon_note}"
+    );
+
+    // 2. Live `hogman daemon` lock held without hostd.pid -> `signaled: false` stays truthful,
+    //    note MUST NOT say "start hogman daemon" and MUST state automatic reload.
+    let daemon_guard = DaemonLockGuard::acquire(&state_dir).expect("acquire daemon lock");
+    let with_daemon = signal_hostd_sighup_with_state_dir(&pid_file, Some(&state_dir))
+        .expect("missing pid with live daemon returns Ok");
+    assert!(!with_daemon.signaled);
+    assert_eq!(with_daemon.pid, None);
+    assert_eq!(
+        with_daemon.note.as_deref(),
+        Some(DAEMON_AUTO_RELOAD_NOTE),
+        "live daemon lock must yield truthful auto-reload note"
+    );
+    assert!(
+        !with_daemon
+            .note
+            .as_deref()
+            .unwrap_or("")
+            .contains("start hogman daemon"),
+        "note must never tell user to start hogman daemon while daemon is running"
+    );
+    drop(daemon_guard);
+
+    // 3. Standalone `hogman game connect` lock (not `Daemon`) MUST NOT claim daemon auto-reload.
+    #[cfg(unix)]
+    {
+        let game_guard = DaemonLockGuard::try_acquire_for_standalone_game(&state_dir)
+            .expect("acquire standalone game lock")
+            .expect("lock free");
+        let with_game = signal_hostd_sighup_with_state_dir(&pid_file, Some(&state_dir))
+            .expect("missing pid with standalone game lock returns Ok");
+        assert!(!with_game.signaled);
+        assert_ne!(
+            with_game.note.as_deref(),
+            Some(DAEMON_AUTO_RELOAD_NOTE),
+            "standalone game connect lock must NOT claim hogman daemon auto-reload"
+        );
+        assert!(
+            with_game
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("no local hostd.pid found"),
+            "standalone game connect should keep missing-daemon note: {:?}",
+            with_game.note
+        );
+        drop(game_guard);
+    }
+
+    let _ = std::fs::remove_dir_all(&state_dir);
+}
+
 /// Simple scripted IO helper for testing CLI `sync` and `kick` formatting/prompts inside ops tests.
 struct OpsScriptedIo {
     answers: std::collections::VecDeque<String>,
@@ -1499,7 +1588,7 @@ async fn b2_daemon_sync_queues_pending_notices_status_displays_readonly_and_cli_
         );
     }
 
-    // Enroll a second ("stolen/unexpected") device under alice's handle via `device add`!
+    // Enroll a second ("stolen/unexpected") device under alice's handle via own-device enrollment!
     let (_alice2_dir, alice2_pk, _) = fx
         .enroll_additional_device(&alice1_dir, "alice2", "rogue-phone")
         .await;
@@ -1635,7 +1724,7 @@ async fn b2_daemon_sync_queues_pending_notices_status_displays_readonly_and_cli_
 #[tokio::test]
 async fn s1_kick_devices_refuses_owner_self_device_even_by_64_hex_and_cli_refuses_owner_all() {
     let fx = LivePenFixture::setup(false).await;
-    // Enroll a secondary device under the owner's own handle ("owner") via `device add`!
+    // Enroll a secondary device under the owner's own handle ("owner") via own-device enrollment!
     let (_owner2_dir, owner2_pk, _) = fx
         .enroll_additional_device(&fx.owner_dir, "owner2", "owner-backup")
         .await;
@@ -1961,6 +2050,7 @@ async fn setup_legacy_pen_without_owner_ek() -> (
         MemberProfile {
             handle: "owner".to_owned(),
             device_name: "owner-box".to_owned(),
+            member_id: None,
         },
     );
     let enc_dir =
@@ -2224,6 +2314,7 @@ async fn low_recover_rotate_owner_stages_pending_keys_before_commit_and_promotes
         MemberProfile {
             handle: "owner".to_owned(),
             device_name: "owner-box".to_owned(),
+            member_id: None,
         },
     );
     let dev_wrap = wrap_gmk(&gmk, &dev_ek, &group_id, 1, 1, &dev_pk).unwrap();
@@ -2713,6 +2804,7 @@ async fn n4_notified_member_devices_detects_dir_ahead_of_log_and_survives_frozen
         MemberProfile {
             handle: "owner".to_owned(),
             device_name: "owner-box".to_owned(),
+            member_id: None,
         },
     );
     let genesis = UnsignedLogEntry {
@@ -2812,6 +2904,7 @@ async fn n4_notified_member_devices_detects_dir_ahead_of_log_and_survives_frozen
         MemberProfile {
             handle: "alice".to_owned(),
             device_name: "alice-laptop".to_owned(),
+            member_id: None,
         },
     );
     let signed_dir1 =
@@ -2855,6 +2948,7 @@ async fn n4_notified_member_devices_detects_dir_ahead_of_log_and_survives_frozen
         MemberProfile {
             handle: "alice".to_owned(),
             device_name: "alice-early-dir".to_owned(),
+            member_id: None,
         },
     );
     let signed_dir2 =
@@ -2974,6 +3068,7 @@ async fn n4_notified_member_devices_detects_dir_ahead_of_log_and_survives_frozen
         MemberProfile {
             handle: "alice".to_owned(),
             device_name: "alice-after-freeze".to_owned(),
+            member_id: None,
         },
     );
     let rotate_entry = UnsignedLogEntry {
@@ -3178,6 +3273,7 @@ async fn n5_sync_promotes_staged_pending_owner_keys_after_dropped_rotate_owner_r
         MemberProfile {
             handle: "owner".to_owned(),
             device_name: "owner-box".to_owned(),
+            member_id: None,
         },
     );
     let genesis = UnsignedLogEntry {
@@ -3561,6 +3657,7 @@ async fn sf1_pending_owner_keys_survive_pre_rotate_sync_promote_on_match_and_del
         MemberProfile {
             handle: "owner".to_owned(),
             device_name: "owner-box".to_owned(),
+            member_id: None,
         },
     );
     let genesis = UnsignedLogEntry {
@@ -4125,6 +4222,7 @@ async fn d106_recover_default_wipes_thief_device_grants_poisoned_directory_and_s
         MemberProfile {
             handle: "evil".to_owned(),
             device_name: "evil-box".to_owned(),
+            member_id: None,
         },
     );
     poisoned_dir.shares.insert(
@@ -4573,6 +4671,7 @@ async fn d106_r2_recover_dry_run_previews_full_impact_with_zero_mutations() {
         MemberProfile {
             handle: "evil".to_owned(),
             device_name: "evil-box".to_owned(),
+            member_id: None,
         },
     );
     poisoned_dir.shares.insert(
@@ -5019,6 +5118,7 @@ async fn d106_r2_recover_after_thief_revoked_local_device_stays_quarantined_and_
         MemberProfile {
             handle: "evil".to_owned(),
             device_name: "evil-box".to_owned(),
+            member_id: None,
         },
     );
     poisoned_dir.shares.insert(
@@ -5270,6 +5370,7 @@ async fn d106_r2_recover_after_thief_revoked_local_device_stays_quarantined_and_
         "myfarm",
         600,
         Some(10),
+        false,
         true,
     )
     .await
@@ -5380,6 +5481,8 @@ fn make_unix_socket_share(fqdn: &str, sock_path: &str, gid: u32) -> hogman_hostd
         },
         identity_headers: Default::default(),
         set_cookie_guard: Default::default(),
+        direct_only: false,
+        forwarded_headers: true,
     }
 }
 
@@ -5715,6 +5818,8 @@ async fn i160_publish_hostd_shares_merges_inline_and_shares_file_and_rejects_dup
         },
         identity_headers: Default::default(),
         set_cookie_guard: Default::default(),
+        direct_only: false,
+        forwarded_headers: true,
     });
     write_private_0600_bytes(&cfg_path, &serde_json::to_vec_pretty(&hostd_cfg).unwrap());
 
@@ -5738,6 +5843,8 @@ async fn i160_publish_hostd_shares_merges_inline_and_shares_file_and_rejects_dup
         backend_addr: None,
         identity_headers: LocalIdentityHeaderConfig::default(),
         set_cookie_guard: LocalSetCookieGuardMode::Strip,
+        direct_only: false,
+        forwarded_headers: None,
     });
     local_shares.upsert_share(LocalShareSpec {
         slug: "arena".to_owned(),
@@ -5756,6 +5863,8 @@ async fn i160_publish_hostd_shares_merges_inline_and_shares_file_and_rejects_dup
         backend_addr: Some("127.0.0.1:27015".to_owned()),
         identity_headers: LocalIdentityHeaderConfig::default(),
         set_cookie_guard: LocalSetCookieGuardMode::Strip,
+        direct_only: false,
+        forwarded_headers: None,
     });
     let shares_before = serde_json::to_vec_pretty(&local_shares).unwrap();
     write_private_0600_bytes(&custom_shares_path, &shares_before);
@@ -5825,6 +5934,8 @@ async fn i160_publish_hostd_shares_merges_inline_and_shares_file_and_rejects_dup
         backend_addr: None,
         identity_headers: LocalIdentityHeaderConfig::default(),
         set_cookie_guard: LocalSetCookieGuardMode::Strip,
+        direct_only: false,
+        forwarded_headers: None,
     });
     write_private_0600_bytes(
         &custom_shares_path,
@@ -5866,6 +5977,8 @@ async fn i160_publish_hostd_shares_merges_inline_and_shares_file_and_rejects_dup
             },
             identity_headers: Default::default(),
             set_cookie_guard: Default::default(),
+            direct_only: false,
+            forwarded_headers: true,
         }];
         let bad_folder_cfg_path = host_dir.join("bad-folder-hostd.json");
         write_private_0600_bytes(
@@ -6411,6 +6524,7 @@ async fn pr3_stream_signed_host_shares_merge_collision_cc10_and_rt4_isolation() 
             forbidden_self_ports: Vec::new(),
             offline: false,
             allow_insecure_http: true,
+            direct_only: false,
         },
     )
     .await
@@ -6465,6 +6579,7 @@ async fn pr3_stream_signed_host_shares_merge_collision_cc10_and_rt4_isolation() 
             forbidden_self_ports: Vec::new(),
             offline: false,
             allow_insecure_http: true,
+            direct_only: false,
         },
     )
     .await
@@ -6515,6 +6630,7 @@ async fn pr3_stream_signed_host_shares_merge_collision_cc10_and_rt4_isolation() 
             forbidden_self_ports: Vec::new(),
             offline: false,
             allow_insecure_http: true,
+            direct_only: false,
         },
     )
     .await
@@ -7019,6 +7135,316 @@ async fn hgo1_recover_sealed_forgotten_password_and_no_lock_wipes_stale_vault_an
         OwnerKeyAccess::Unlocked(keys) => assert_eq!(keys.sk_owner.public_key(), rec2.pk_owner_new),
         other => panic!("expected Unlocked plaintext key after --no-lock recover, got {other:?}"),
     }
+
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn recover_rotate_owner_preserves_phase_b_identity_retires_stripped_handles_and_handles_cap_overflow()
+{
+    use std::collections::BTreeSet;
+
+    use crate::ops::{
+        PHASE_B_IDENTITY_UPGRADE_MSG, RecoveryRevocationPolicy, decrypt_latest_directory,
+        plan_recover_rotate_owner, recover_rotate_owner,
+    };
+    use hogman_dag::{MAX_RETIRED_HANDLES, MEMBER_ID_LEN, SignedDirectorySnapshot};
+
+    // Part 1: Phase-B recovery preserves existing retired_handles + surviving members'
+    // member_ids, keeps a partially-revoked handle active (alice has 2 devices, 1 kept),
+    // and retires every stripped member with zero surviving devices (bob -> mid_bob)!
+    let fx = LivePenFixture::setup(true).await;
+    let (_a1_dir, alice1_pk, _) = fx
+        .enroll_device(
+            "alice1",
+            "alice",
+            "alice-laptop",
+            false,
+            None,
+            ApproveCommitOptions::default(),
+        )
+        .await;
+    let (_a2_dir, alice2_pk, _) = fx
+        .enroll_device(
+            "alice2",
+            "alice",
+            "alice-phone",
+            false,
+            None,
+            ApproveCommitOptions::default(),
+        )
+        .await;
+    let (_b_dir, bob_pk, _) = fx
+        .enroll_device(
+            "bob",
+            "bob",
+            "bob-box",
+            false,
+            None,
+            ApproveCommitOptions::default(),
+        )
+        .await;
+
+    let mid_owner = [0x11u8; MEMBER_ID_LEN];
+    let mid_alice = [0x22u8; MEMBER_ID_LEN];
+    let mid_bob = [0x33u8; MEMBER_ID_LEN];
+    let mid_former = [0x44u8; MEMBER_ID_LEN];
+
+    let mut owner_store = ClientStore::open(fx.owner_dir.clone()).unwrap();
+    let owner_kc = open_device_keychains(&fx.owner_dir).unwrap();
+    let reg_client = RegistryClient::new(fx.reg_url.clone(), true).unwrap();
+
+    let st1 = fx.registry.authority_state(fx.group_id).unwrap();
+    let mut pb_dir = owner_store
+        .get_pen(&fx.group_id)
+        .unwrap()
+        .directory
+        .clone()
+        .unwrap();
+    pb_dir.members.get_mut(&fx.owner_dev_pk).unwrap().member_id = Some(mid_owner);
+    pb_dir.members.get_mut(&alice1_pk).unwrap().member_id = Some(mid_alice);
+    pb_dir.members.get_mut(&alice2_pk).unwrap().member_id = Some(mid_alice);
+    pb_dir.members.get_mut(&bob_pk).unwrap().member_id = Some(mid_bob);
+    pb_dir
+        .retired_handles
+        .insert("former".to_owned(), mid_former);
+    pb_dir.allowed_relay_urls = vec!["https://rogue-relay.example".to_owned()];
+    pb_dir.validate_display_fields().unwrap();
+
+    let dir_seq_1 = owner_store.get_pen(&fx.group_id).unwrap().directory_seq + 1;
+    let signed_pb_1 = SignedDirectorySnapshot::sign(
+        &fx.owner_sk,
+        fx.group_id,
+        st1.owner_epoch(),
+        st1.gmk_epoch(),
+        dir_seq_1,
+        &fx.gmk,
+        &pb_dir,
+    )
+    .unwrap();
+    reg_client
+        .put_directory(
+            &fx.group_id,
+            &fx.owner_sk,
+            &signed_pb_1.to_canonical_cbor().unwrap(),
+        )
+        .await
+        .unwrap();
+    owner_store
+        .mutate_pen_atomic(&fx.group_id, |r| {
+            r.directory = Some(pb_dir);
+            r.directory_seq = dir_seq_1;
+            Ok(())
+        })
+        .unwrap();
+
+    let out1 = Box::pin(recover_rotate_owner(
+        &mut owner_store,
+        &owner_kc,
+        "myfarm",
+        &fx.recovery_phrase,
+        RecoveryRevocationPolicy::RevokeAllOthers {
+            keep_devices: BTreeSet::from([alice1_pk]),
+            extra_revokes: BTreeSet::new(),
+        },
+        None,
+        false,
+        true,
+    ))
+    .await
+    .expect("Phase-B recover keeping owner + alice-1 must succeed");
+    assert_eq!(out1.new_owner_epoch, 2);
+
+    let st2 = fx.registry.authority_state(fx.group_id).unwrap();
+    let gmk2 = load_verified_pen_gmk(&owner_kc, &st2).unwrap();
+    let owner_sk_2 = crate::ops::load_owner_secret_key(&owner_kc, fx.group_id).unwrap();
+    let inline_dir_2 = decrypt_latest_directory(&st2, &gmk2)
+        .unwrap()
+        .expect("inline RotateOwner directory must decrypt");
+    let reg_dir_2 = SignedDirectorySnapshot::from_canonical_cbor(
+        &reg_client
+            .get_directory(&fx.group_id, &owner_sk_2)
+            .await
+            .unwrap()
+            .expect("published directory on registry"),
+    )
+    .unwrap()
+    .verify_and_decrypt(
+        &fx.group_id,
+        &st2.pk_owner(),
+        st2.owner_epoch(),
+        st2.gmk_epoch(),
+        &gmk2,
+    )
+    .unwrap();
+    let local_dir_2 = owner_store
+        .get_pen(&fx.group_id)
+        .unwrap()
+        .directory
+        .clone()
+        .unwrap();
+
+    for (label, dir) in [
+        ("inline", &inline_dir_2),
+        ("registry", &reg_dir_2),
+        ("local", &local_dir_2),
+    ] {
+        dir.validate_display_fields().unwrap();
+        assert_eq!(
+            dir.members.keys().copied().collect::<BTreeSet<_>>(),
+            BTreeSet::from([fx.owner_dev_pk, alice1_pk]),
+            "{label} members mismatch"
+        );
+        assert_eq!(
+            dir.members[&fx.owner_dev_pk].member_id,
+            Some(mid_owner),
+            "{label} owner member_id must be preserved"
+        );
+        assert_eq!(
+            dir.members[&alice1_pk].member_id,
+            Some(mid_alice),
+            "{label} surviving alice-1 member_id must be preserved"
+        );
+        assert!(
+            !dir.retired_handles.contains_key("alice"),
+            "{label} alice still has surviving device alice-1 and must NOT be retired"
+        );
+        assert_eq!(
+            dir.retired_handles.get("bob"),
+            Some(&mid_bob),
+            "{label} stripped sole-device member bob MUST be retired into retired_handles"
+        );
+        assert_eq!(
+            dir.retired_handles.get("former"),
+            Some(&mid_former),
+            "{label} existing retired handle 'former' MUST be preserved"
+        );
+        assert_eq!(dir.handles_exhausted_at_unix, None);
+        assert!(dir.allowed_relay_urls.is_empty());
+        assert!(dir.shares.is_empty());
+    }
+
+    // Part 2: Fill retired_handles to exact 512 cap (handles_exhausted_at_unix = None), then
+    // recover stripping alice-1 (sole remaining device of alice): MUST SUCCEED, keep all 512
+    // existing entries, and latch handles_exhausted_at_unix = Some(ts)!
+    let mut cap_dir = local_dir_2;
+    let mut i = 0usize;
+    while cap_dir.retired_handles.len() < MAX_RETIRED_HANDLES {
+        let mut id = [0u8; MEMBER_ID_LEN];
+        id[0] = ((i + 1) & 0xff) as u8;
+        id[1] = (((i + 1) >> 8) & 0xff) as u8;
+        id[15] = 0x66;
+        cap_dir.retired_handles.insert(format!("rec-cap-{i:04}"), id);
+        i += 1;
+    }
+    assert_eq!(cap_dir.retired_handles.len(), MAX_RETIRED_HANDLES);
+    let cap_seq = owner_store.get_pen(&fx.group_id).unwrap().directory_seq + 1;
+    let signed_cap = SignedDirectorySnapshot::sign(
+        &owner_sk_2,
+        fx.group_id,
+        st2.owner_epoch(),
+        st2.gmk_epoch(),
+        cap_seq,
+        &gmk2,
+        &cap_dir,
+    )
+    .unwrap();
+    reg_client
+        .put_directory(
+            &fx.group_id,
+            &owner_sk_2,
+            &signed_cap.to_canonical_cbor().unwrap(),
+        )
+        .await
+        .unwrap();
+    owner_store
+        .mutate_pen_atomic(&fx.group_id, |r| {
+            r.directory = Some(cap_dir);
+            r.directory_seq = cap_seq;
+            Ok(())
+        })
+        .unwrap();
+
+    let out2 = Box::pin(recover_rotate_owner(
+        &mut owner_store,
+        &owner_kc,
+        "myfarm",
+        &fx.recovery_phrase,
+        RecoveryRevocationPolicy::default(), // strips alice1_pk, keeps owner_dev_pk
+        None,
+        false,
+        true,
+    ))
+    .await
+    .expect("Phase-B recover at 512 retired_handles cap MUST still succeed");
+    assert_eq!(out2.new_owner_epoch, 3);
+
+    let dir_3 = owner_store
+        .get_pen(&fx.group_id)
+        .unwrap()
+        .directory
+        .clone()
+        .unwrap();
+    dir_3.validate_display_fields().unwrap();
+    assert_eq!(dir_3.retired_handles.len(), MAX_RETIRED_HANDLES);
+    assert_eq!(dir_3.retired_handles.get("bob"), Some(&mid_bob));
+    assert_eq!(dir_3.retired_handles.get("former"), Some(&mid_former));
+    assert!(!dir_3.retired_handles.contains_key("alice"));
+    let exhausted_ts = dir_3
+        .handles_exhausted_at_unix
+        .expect("512-cap overflow during recover MUST set handles_exhausted_at_unix");
+    assert!(exhausted_ts > 0);
+    assert_eq!(dir_3.members[&fx.owner_dev_pk].member_id, Some(mid_owner));
+
+    // Subsequent recover preserves both the 512 retired_handles AND exact handles_exhausted_at_unix!
+    let out3 = Box::pin(recover_rotate_owner(
+        &mut owner_store,
+        &owner_kc,
+        "myfarm",
+        &fx.recovery_phrase,
+        RecoveryRevocationPolicy::default(),
+        None,
+        false,
+        true,
+    ))
+    .await
+    .expect("subsequent Phase-B recover must preserve handles_exhausted_at_unix");
+    assert_eq!(out3.new_owner_epoch, 4);
+    let dir_4 = owner_store
+        .get_pen(&fx.group_id)
+        .unwrap()
+        .directory
+        .clone()
+        .unwrap();
+    assert_eq!(dir_4.retired_handles.len(), MAX_RETIRED_HANDLES);
+    assert_eq!(dir_4.handles_exhausted_at_unix, Some(exhausted_ts));
+    assert_eq!(dir_4.members[&fx.owner_dev_pk].member_id, Some(mid_owner));
+
+    // Part 3: Fail closed cleanly with PHASE_B_IDENTITY_UPGRADE_MSG if recovery strips ALL
+    // active devices on a Phase-B pen (cannot drop retired_handles or emit invalid empty Phase-B).
+    let zero_surviving_err = plan_recover_rotate_owner(
+        &owner_store,
+        "myfarm",
+        &fx.recovery_phrase,
+        RecoveryRevocationPolicy::RevokeAllOthers {
+            keep_devices: BTreeSet::new(),
+            extra_revokes: BTreeSet::from([fx.owner_dev_pk]),
+        },
+        None,
+        false,
+        true,
+    )
+    .await
+    .expect_err("Phase-B recovery leaving 0 surviving members must fail closed with upgrade msg");
+    assert_eq!(zero_surviving_err.to_string(), PHASE_B_IDENTITY_UPGRADE_MSG);
+    assert_eq!(
+        fx.registry
+            .authority_state(fx.group_id)
+            .unwrap()
+            .owner_epoch(),
+        4,
+        "failed Phase-B recovery plan must not mutate registry"
+    );
 
     fx.shutdown().await;
 }

@@ -241,6 +241,49 @@ impl DialGuard {
         ports
     }
 
+    /// Builds an isolated snapshot clone of this [`DialGuard`] excluding `ports_to_exclude`
+    /// and decrementing dynamic Unix socket refcounts for `unix_paths_to_subtract` by 1
+    /// (removing a path key only when its refcount reaches 0).
+    ///
+    /// Used by `hogman daemon` `ValidatePenConfig` / `ReloadPenConfig` to validate a
+    /// candidate pen's dials, listeners, and shares against all OTHER pens' persistent dials
+    /// and all live ephemeral binds without mutating the live `DialGuard`.
+    pub fn snapshot_excluding(
+        &self,
+        ports_to_exclude: &HashSet<u16>,
+        unix_paths_to_subtract: &[PathBuf],
+    ) -> Self {
+        let mut ports = match self.forbidden_self_ports.read() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        for port in ports_to_exclude {
+            ports.remove(port);
+        }
+
+        let mut unix_paths = match self.forbidden_unix_paths.read() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        for path in unix_paths_to_subtract {
+            for key in canonical_unix_path_keys(path) {
+                if let Some(count) = unix_paths.get_mut(&key) {
+                    if *count <= 1 {
+                        unix_paths.remove(&key);
+                    } else {
+                        *count -= 1;
+                    }
+                }
+            }
+        }
+
+        Self {
+            forbidden_self_ports: Arc::new(RwLock::new(ports)),
+            forbidden_unix_prefixes: Arc::clone(&self.forbidden_unix_prefixes),
+            forbidden_unix_paths: Arc::new(RwLock::new(unix_paths)),
+        }
+    }
+
     /// Dynamically adds a live local listener port to the forbidden loopback port set.
     pub fn add_forbidden_port(&self, port: u16) {
         if port == 0 {
@@ -1015,6 +1058,28 @@ pub fn sanitize_and_inject_identity_headers(
     }
 }
 
+/// Injects trusted reverse-proxy origin headers (`X-Forwarded-Proto: https` and
+/// `X-Forwarded-Host: <share_fqdn>`) for a Triple-Lock-verified `ALPN_WEB` route.
+///
+/// MUST ONLY be called AFTER [`strip_untrusted_ingress_headers`] (or
+/// [`sanitize_and_inject_identity_headers`]) has unconditionally stripped all untrusted
+/// client-supplied proxy headers (`X-Forwarded-*`, `X_Forwarded_*`, `Forwarded`,
+/// `X-Real-IP`, etc.).
+///
+/// Security invariants:
+/// - Injects ONLY `x-forwarded-proto: https` and `x-forwarded-host: <verified_fqdn>`.
+/// - NEVER injects `X-Forwarded-For`, `X-Real-IP`, `X-Forwarded-Port`, or `Forwarded`.
+/// - Uses `HeaderMap::insert` so each header appears at most once with the verified value.
+pub fn inject_trusted_forwarded_headers(headers: &mut HeaderMap, share_fqdn: &str) {
+    headers.insert(
+        HeaderName::from_static("x-forwarded-proto"),
+        HeaderValue::from_static("https"),
+    );
+    if let Ok(val) = HeaderValue::from_str(share_fqdn) {
+        headers.insert(HeaderName::from_static("x-forwarded-host"), val);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1111,7 +1176,10 @@ mod tests {
             ("x-forwarded-for", "127.0.0.1"),
             ("x_forwarded_for", "127.0.0.1"),
             ("x-forwarded-host", "internal.local"),
+            ("x_forwarded_host", "internal.local"),
             ("x-forwarded-proto", "https"),
+            ("x_forwarded_proto", "https"),
+            ("x-forwarded-port", "80"),
             ("x-forwarded-user", "admin"),
             ("x-forwarded-groups", "wheel,admins"),
             ("x-forwarded-email", "admin@example.com"),
@@ -1174,6 +1242,132 @@ mod tests {
             "Connection header must drop untrusted proxy-auth tokens"
         );
         assert_eq!(headers.get("x-app-safe").unwrap(), "preserved");
+    }
+
+    #[test]
+    fn trusted_forwarded_headers_inject_only_proto_and_host_after_stripping_spoofed() {
+        let mut base_headers = HeaderMap::new();
+        // Append duplicate spoofed X-Forwarded-* and underscore variants plus Forwarded / X-Real-IP.
+        base_headers.append(
+            HeaderName::from_static("x-forwarded-host"),
+            HeaderValue::from_static("evil-1.example"),
+        );
+        base_headers.append(
+            HeaderName::from_static("x-forwarded-host"),
+            HeaderValue::from_static("evil-2.example"),
+        );
+        base_headers.insert(
+            HeaderName::from_bytes(b"x_forwarded_host").unwrap(),
+            HeaderValue::from_static("evil-underscore"),
+        );
+        base_headers.append(
+            HeaderName::from_static("x-forwarded-proto"),
+            HeaderValue::from_static("http"),
+        );
+        base_headers.append(
+            HeaderName::from_static("x-forwarded-proto"),
+            HeaderValue::from_static("ftp"),
+        );
+        base_headers.insert(
+            HeaderName::from_bytes(b"x_forwarded_proto").unwrap(),
+            HeaderValue::from_static("http"),
+        );
+        base_headers.insert(
+            HeaderName::from_static("forwarded"),
+            HeaderValue::from_static("host=evil.example;proto=http;for=1.2.3.4"),
+        );
+        base_headers.insert(
+            HeaderName::from_static("x-forwarded-for"),
+            HeaderValue::from_static("1.2.3.4"),
+        );
+        base_headers.insert(
+            HeaderName::from_static("x-real-ip"),
+            HeaderValue::from_static("1.2.3.4"),
+        );
+        base_headers.insert(
+            HeaderName::from_static("x-forwarded-port"),
+            HeaderValue::from_static("80"),
+        );
+        base_headers.insert(
+            http::header::CONNECTION,
+            HeaderValue::from_static("keep-alive, X-Forwarded-Host, X-Forwarded-Proto, Forwarded"),
+        );
+        base_headers.insert(
+            HeaderName::from_static("x-app-safe"),
+            HeaderValue::from_static("keep-me"),
+        );
+
+        let peer = Ed25519PublicKey([0xEF; 32]);
+        let verified_fqdn = "app--mypen.pens.example";
+
+        // 1. forwarded_headers = true: strips ALL spoofed headers first, then injects ONLY
+        //    exact single x-forwarded-proto: https and x-forwarded-host: <verified_fqdn>.
+        let mut enabled = base_headers.clone();
+        sanitize_and_inject_identity_headers(
+            &mut enabled,
+            &peer,
+            IdentityScope::RootPen,
+            verified_fqdn,
+            &IdentityHeaderConfig { enabled: false },
+        );
+        inject_trusted_forwarded_headers(&mut enabled, verified_fqdn);
+
+        let proto_vals: Vec<&str> = enabled
+            .get_all("x-forwarded-proto")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(proto_vals, vec!["https"]);
+
+        let host_vals: Vec<&str> = enabled
+            .get_all("x-forwarded-host")
+            .iter()
+            .map(|v| v.to_str().unwrap())
+            .collect();
+        assert_eq!(host_vals, vec![verified_fqdn]);
+
+        for forbidden in [
+            "x_forwarded_host",
+            "x_forwarded_proto",
+            "forwarded",
+            "x-forwarded-for",
+            "x-real-ip",
+            "x-forwarded-port",
+        ] {
+            assert!(
+                enabled.get(forbidden).is_none(),
+                "header '{forbidden}' MUST NOT be forwarded or injected"
+            );
+        }
+        assert_eq!(enabled.get(http::header::CONNECTION).unwrap(), "keep-alive");
+        assert_eq!(enabled.get("x-app-safe").unwrap(), "keep-me");
+
+        // 2. forwarded_headers = false: ZERO x-forwarded-* / forwarded / x-real-ip reach upstream.
+        let mut disabled = base_headers;
+        sanitize_and_inject_identity_headers(
+            &mut disabled,
+            &peer,
+            IdentityScope::RootPen,
+            verified_fqdn,
+            &IdentityHeaderConfig { enabled: false },
+        );
+        for forbidden in [
+            "x-forwarded-proto",
+            "x-forwarded-host",
+            "x_forwarded_host",
+            "x_forwarded_proto",
+            "forwarded",
+            "x-forwarded-for",
+            "x-real-ip",
+            "x-forwarded-port",
+        ] {
+            assert!(
+                disabled.get(forbidden).is_none(),
+                "header '{forbidden}' MUST NOT reach upstream when forwarded_headers = false"
+            );
+        }
+        assert_eq!(disabled.get(http::header::CONNECTION).unwrap(), "keep-alive");
+        assert_eq!(disabled.get("x-app-safe").unwrap(), "keep-me");
     }
 
     #[test]

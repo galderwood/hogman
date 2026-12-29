@@ -25,14 +25,16 @@ use hogman_dag::{
 };
 use hogman_hostd::config::{
     AcmeHostdConfig, DEFAULT_ACME_PROPAGATION_DELAY_MS, DEFAULT_ACME_RENEWAL_CHECK_INTERVAL_SECS,
-    DEFAULT_MAX_REQUESTS_PER_SHARE, DEFAULT_MAX_STREAMS_PER_PEER, HostdConfig,
+    DEFAULT_MAX_REQUESTS_PER_SHARE, DEFAULT_MAX_STREAMS_PER_PEER, HostdConfig, LocalShareSpec,
+    LocalSharesFile, LocalStreamSpec, LocalStreamsFile, MAX_PERSISTENT_STREAMS_PER_PEN,
+    TargetValidationPolicy,
 };
 use hogman_hostd::http_proxy::ShareCertResolver;
 use hogman_hostd::sidecar::CaBundleConfig;
-use hogman_hostd::ssrf::{DialGuard, UpstreamPolicy};
+use hogman_hostd::ssrf::{DialGuard, UpstreamPolicy, unmap_ip};
 use hogman_hostd::stream_host::StreamServiceSpec;
 use hogman_hostd::{EmbeddedHostdOptions, HostdServer};
-use hogman_net::endpoint::ManagedPenEndpoint;
+use hogman_net::transport::PenTransport;
 
 use crate::blind_proxy::{BlindProxyError, SelfDialOpener};
 use crate::ops::{self, ResolvedShareRoute};
@@ -41,6 +43,11 @@ use crate::state::{
     canonical_share_scope_key, open_hot_keychain,
 };
 
+use super::dials::{
+    DialBindTarget, LocalDialSpec, LocalDialsFile, MAX_PERSISTENT_DIALS_PER_PEN,
+    MAX_PERSISTENT_DIALS_TOTAL, default_dials_file_path,
+};
+use super::inbound_router::PenInboundRouter;
 use super::runtime::DaemonInner;
 
 /// Default polling interval for the debounced `pens/*/shares.json` watcher (`200 ms`).
@@ -79,7 +86,7 @@ impl Drop for EmbeddedHostHandle {
 struct UncommittedEmbeddedHostGuard {
     handle: Option<EmbeddedHostHandle>,
     self_dial_slot: SelfDialSlot,
-    endpoint: Arc<ManagedPenEndpoint>,
+    inbound_router: Arc<PenInboundRouter>,
 }
 
 impl Drop for UncommittedEmbeddedHostGuard {
@@ -95,7 +102,7 @@ impl Drop for UncommittedEmbeddedHostGuard {
             if let Some(run_task) = handle.run_task.take() {
                 run_task.abort();
             }
-            let _ = self.endpoint.set_alpns(Vec::new());
+            self.inbound_router.clear_embedded_host();
         }
     }
 }
@@ -186,14 +193,16 @@ pub(super) async fn clear_pen_acme_certs_on_disk(state_dir: &Path, group_id: &Gr
     }
 }
 
-/// Stops an embedded [`HostdServer`] cleanly while keeping the shared [`ManagedPenEndpoint`]
-/// and outbound [`crate::blind_proxy::BlindConnectProxy`] alive (`G2`).
+/// Stops an embedded [`HostdServer`] cleanly while keeping the shared [`ManagedPenEndpoint`],
+/// outbound [`crate::blind_proxy::BlindConnectProxy`], and [`PenInboundRouter`] (including any
+/// active `ALPN_SEND` transfer) alive (`G2`).
 pub(super) async fn stop_embedded_host(
     mut host: EmbeddedHostHandle,
     self_dial_slot: &SelfDialSlot,
-    endpoint: &Arc<ManagedPenEndpoint>,
+    inbound_router: &PenInboundRouter,
 ) {
     self_dial_slot.store(Arc::new(None));
+    inbound_router.clear_embedded_host();
     host.server.acl().mark_stopped();
     host.cancel.cancel();
     if let Some(mut run_task) = host.run_task.take()
@@ -210,7 +219,7 @@ pub(super) async fn stop_embedded_host(
         hogman_hostd::acl::HOSTD_CLOSE_CODE_REVOKED,
         b"embedded hostd stopped",
     );
-    let _ = endpoint.set_alpns(Vec::new());
+    inbound_router.clear_embedded_host();
 }
 
 /// Safely removes local `<state_dir>/pens/<gid>/streams.json` on confirmed host demotion
@@ -404,11 +413,77 @@ struct FileStamp {
     ctime: i64,
     #[cfg(unix)]
     ctime_nsec: i64,
+    #[cfg(not(unix))]
+    content_hash: Option<[u8; 32]>,
+}
+
+/// Hard cap for streaming `blake3` content hashes of watched local JSON files (`256 KiB`).
+/// Files exceeding this bound fail closed to `content_hash: None`.
+#[cfg(any(not(unix), test))]
+const MAX_WATCHED_FILE_HASH_BYTES: u64 = 256 * 1024;
+
+#[cfg(any(not(unix), test))]
+fn hash_watched_file_bounded(path: &Path) -> Option<[u8; 32]> {
+    use std::io::Read as _;
+
+    let sym = std::fs::symlink_metadata(path).ok()?;
+    if sym.file_type().is_symlink() || !sym.file_type().is_file() {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (sym.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return None;
+        }
+    }
+    if sym.len() > MAX_WATCHED_FILE_HASH_BYTES {
+        return None;
+    }
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(crate::state::unix_o_nofollow() | crate::state::unix_o_nonblock());
+    }
+    let file = opts.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return None;
+        }
+    }
+
+    let mut reader = file.take(MAX_WATCHED_FILE_HASH_BYTES.saturating_add(1));
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = [0u8; 8192];
+    let mut total: u64 = 0;
+    loop {
+        let n = reader.read(&mut buf).ok()?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > MAX_WATCHED_FILE_HASH_BYTES {
+            return None;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Some(*hasher.finalize().as_bytes())
 }
 
 fn stat_watched_file(path: &Path) -> Option<FileStamp> {
     let meta = std::fs::symlink_metadata(path).ok()?;
-    if !meta.file_type().is_file() {
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
         return None;
     }
     #[cfg(unix)]
@@ -426,9 +501,19 @@ fn stat_watched_file(path: &Path) -> Option<FileStamp> {
     }
     #[cfg(not(unix))]
     {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                return None;
+            }
+        }
+        let content_hash = hash_watched_file_bounded(path);
         Some(FileStamp {
             len: meta.len(),
             modified: meta.modified().ok(),
+            content_hash,
         })
     }
 }
@@ -606,20 +691,18 @@ impl DaemonInner {
             (
                 running.embedded_host.take(),
                 Arc::clone(&running.self_dial_slot),
-                Arc::clone(&running.endpoint),
+                Arc::clone(&running.inbound_router),
             )
         };
-        if let (Some(host), slot, endpoint) = taken {
-            stop_embedded_host(host, &slot, &endpoint).await;
+        if let (Some(host), slot, inbound_router) = taken {
+            stop_embedded_host(host, &slot, &inbound_router).await;
             info!(
                 group_id = %group_id.to_hex(),
-                "stopped embedded HostdServer while keeping outbound pen proxy active"
+                "stopped embedded HostdServer while keeping outbound pen proxy and PenInboundRouter active"
             );
         } else {
-            let (_, _, endpoint) = taken;
-            if !endpoint.alpns().is_empty() {
-                let _ = endpoint.set_alpns(Vec::new());
-            }
+            let (_, _, inbound_router) = taken;
+            inbound_router.clear_embedded_host();
         }
     }
 
@@ -641,13 +724,14 @@ impl DaemonInner {
             .await
             .map_err(|err| anyhow::anyhow!("streams.json reload task panicked: {err}"))??;
 
-        let (stream_registry, hostd_opt) = {
+        let (stream_registry, inbound_router, hostd_opt) = {
             let pens = self.active_pens.lock().await;
             let Some(running) = pens.get(group_id) else {
                 anyhow::bail!("pen {} is not active in hogman daemon", group_id.to_hex());
             };
             (
                 Arc::clone(&running.stream_registry),
+                Arc::clone(&running.inbound_router),
                 running
                     .embedded_host
                     .as_ref()
@@ -658,6 +742,7 @@ impl DaemonInner {
 
         if let Some(hostd) = hostd_opt {
             hostd.reload_streams(specs)?;
+            inbound_router.sync_hosting_alpns_now();
             if hostd.active_shares().is_empty() && hostd.stream_registry().is_empty() {
                 info!(
                     group_id = %group_id.to_hex(),
@@ -676,6 +761,317 @@ impl DaemonInner {
         if is_non_empty {
             self.reconcile_stream_host_for_pen(group_id).await;
         }
+        Ok(())
+    }
+
+    /// Read-only validation of candidate `dials`, `shares`, and `streams` for one active pen
+    /// against live daemon state (`DialGuard`, live ephemeral `StreamDial` TCP/UDS binds,
+    /// `BlindConnectProxy`, `GameClientTunnel`, endpoint ports, OTHER pens' persistent dials,
+    /// live ephemeral `StreamListen` slugs, and `TargetValidationPolicy`) WITHOUT mutating
+    /// disk or runtime state (`@swinherd` `#6204` #2 / `#6211`).
+    ///
+    /// Shared identically by both `DaemonIpcRequest::ValidatePenConfig` (Phase 1 pre-publish)
+    /// and `DaemonIpcRequest::ReloadPenConfig` (Phase 3 reload).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(super) async fn validate_pen_config_candidate(
+        &self,
+        group_id: &GroupId,
+        shares: &[LocalShareSpec],
+        streams: &[LocalStreamSpec],
+        dials: &[LocalDialSpec],
+    ) -> anyhow::Result<()> {
+        if self.cancel.is_cancelled() {
+            anyhow::bail!("hogman daemon is shutting down");
+        }
+
+        if dials.len() > MAX_PERSISTENT_DIALS_PER_PEN {
+            anyhow::bail!(
+                "persistent dial count {} exceeds maximum ({MAX_PERSISTENT_DIALS_PER_PEN}) per pen",
+                dials.len()
+            );
+        }
+        if streams.len() > MAX_PERSISTENT_STREAMS_PER_PEN {
+            anyhow::bail!(
+                "persistent stream listener count {} exceeds maximum ({MAX_PERSISTENT_STREAMS_PER_PEN}) per pen",
+                streams.len()
+            );
+        }
+        if shares.len().saturating_add(streams.len()) > hogman_dag::HOST_SHARES_MAX_ENTRIES {
+            anyhow::bail!(
+                "combined share + listener count {} exceeds HOST_SHARES_MAX_ENTRIES ({})",
+                shares.len().saturating_add(streams.len()),
+                hogman_dag::HOST_SHARES_MAX_ENTRIES
+            );
+        }
+
+        let (
+            pen_slug,
+            pen_apex,
+            local_device_pubkey,
+            endpoint,
+            stream_registry,
+            dial_supervisor,
+            other_persistent_dials,
+        ) = {
+            let pens = self.active_pens.lock().await;
+            let Some(running) = pens.get(group_id) else {
+                anyhow::bail!("pen {} is not active in hogman daemon", group_id.to_hex());
+            };
+            let other_dials: usize = pens
+                .iter()
+                .filter(|(other_gid, _)| **other_gid != *group_id)
+                .map(|(_, r)| r.dial_supervisor.persistent_dial_count())
+                .sum();
+            (
+                running.pen_slug.clone(),
+                running.pen_apex.clone(),
+                running.local_device_pubkey,
+                Arc::clone(&running.endpoint),
+                Arc::clone(&running.stream_registry),
+                Arc::clone(&running.dial_supervisor),
+                other_dials,
+            )
+        };
+
+        if other_persistent_dials.saturating_add(dials.len()) > MAX_PERSISTENT_DIALS_TOTAL {
+            anyhow::bail!(
+                "global persistent dial cap ({MAX_PERSISTENT_DIALS_TOTAL}) exceeded ({other_persistent_dials} active in other pens + {} requested)",
+                dials.len()
+            );
+        }
+
+        // Subtract ONLY this pen's own currently-managed persistent dials when computing the
+        // effective baseline `DialGuard` and `claimed_dial_tcp_binds`, keeping ALL live
+        // ephemeral `StreamDial` binds, `BlindConnectProxy`, `GameClientTunnel`, endpoint ports,
+        // and OTHER pens' persistent dials protected!
+        let (own_tcp_binds, own_unix_binds) =
+            dial_supervisor.current_persistent_bind_snapshot().await;
+
+        let mut ports_to_exclude = std::collections::HashSet::new();
+        {
+            let mut remaining_counts = self
+                .port_refcounts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            for addr in &own_tcp_binds {
+                let port = addr.port();
+                if let Some(count) = remaining_counts.get_mut(&port) {
+                    if *count <= 1 {
+                        remaining_counts.remove(&port);
+                        ports_to_exclude.insert(port);
+                    } else {
+                        *count -= 1;
+                    }
+                }
+            }
+        }
+
+        let mut effective_claimed_tcp = self
+            .claimed_dial_tcp_binds
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for addr in &own_tcp_binds {
+            let canonical = std::net::SocketAddr::new(unmap_ip(addr.ip()), addr.port());
+            effective_claimed_tcp.remove(&canonical);
+        }
+
+        let candidate_dial_guard = self
+            .dial_guard
+            .snapshot_excluding(&ports_to_exclude, &own_unix_binds);
+
+        let shares_owned = shares.to_vec();
+        let streams_owned = streams.to_vec();
+        let dials_owned = dials.to_vec();
+        let state_dir = self.config.state_dir.clone();
+        let bind_addrs = self.config.bind_addrs.clone();
+        let endpoint_bound = endpoint.bound_sockets();
+        let endpoint_direct = endpoint.local_addr().direct_addrs;
+        let gid = *group_id;
+
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            // 1. Validate candidate dials against effective baseline DialGuard + claimed TCP binds,
+            //    then augment `candidate_dial_guard` with candidate dials (`RT-5` loop prevention).
+            let dials_file = LocalDialsFile::new(dials_owned);
+            let validated_dials =
+                dials_file.validate_entries(&local_device_pubkey, &candidate_dial_guard)?;
+            let mut held_unix_guards = Vec::new();
+            for dial in &validated_dials {
+                match &dial.bind {
+                    DialBindTarget::Tcp(addr) => {
+                        let canonical =
+                            std::net::SocketAddr::new(unmap_ip(addr.ip()), addr.port());
+                        if effective_claimed_tcp.contains(&canonical) {
+                            anyhow::bail!(
+                                "dial {:?} bind address {canonical} is already claimed by another dial",
+                                dial.name
+                            );
+                        }
+                        if candidate_dial_guard.is_forbidden_loopback_port(canonical.port()) {
+                            anyhow::bail!(
+                                "dial {:?} bind port {} collides with an active local listener, proxy, endpoint, or ephemeral dial",
+                                dial.name,
+                                canonical.port()
+                            );
+                        }
+                        effective_claimed_tcp.insert(canonical);
+                        candidate_dial_guard.add_forbidden_port(canonical.port());
+                    }
+                    DialBindTarget::Unix(path) => {
+                        let guard = candidate_dial_guard
+                            .try_register_forbidden_unix_path(path.clone())
+                            .map_err(|err| {
+                                anyhow::anyhow!(
+                                    "dial {:?} bind_unix collides with an active or persisted dial: {err}",
+                                    dial.name
+                                )
+                            })?;
+                        held_unix_guards.push(guard);
+                    }
+                }
+            }
+
+            // 2. Validate candidate listeners (`streams`) against augmented `DialGuard` AND
+            //    live ephemeral `StreamHostRegistry` listeners.
+            let streams_file = LocalStreamsFile::new(streams_owned);
+            let validated_streams =
+                streams_file.to_stream_service_specs(&candidate_dial_guard, false)?;
+            let mut stream_slugs = std::collections::HashSet::with_capacity(validated_streams.len());
+            for spec in &validated_streams {
+                if stream_registry.has_ephemeral_service(&spec.service) {
+                    anyhow::bail!(
+                        "persistent stream listener {:?} collides with an active ephemeral `hogman listen` session",
+                        spec.service
+                    );
+                }
+                stream_slugs.insert(spec.service.clone());
+            }
+
+            // 3. Validate candidate shares against `TargetValidationPolicy` built from the
+            //    augmented `DialGuard` + endpoint sockets + forbidden folder roots.
+            for spec in &shares_owned {
+                if stream_slugs.contains(&spec.slug) {
+                    anyhow::bail!(
+                        "slug {:?} collides between shares and persistent stream listeners",
+                        spec.slug
+                    );
+                }
+            }
+            let pen_dir = state_dir.join("pens").join(gid.to_hex());
+            let mut forbidden_roots = vec![
+                state_dir.clone(),
+                state_dir.join("keys"),
+                pen_dir.clone(),
+                pen_dir.join("acme"),
+            ];
+            forbidden_roots.extend(
+                candidate_dial_guard
+                    .forbidden_unix_prefixes()
+                    .iter()
+                    .cloned(),
+            );
+            let target_policy = TargetValidationPolicy::with_self_listeners(
+                candidate_dial_guard.snapshot_forbidden_ports(),
+                endpoint_bound
+                    .into_iter()
+                    .chain(bind_addrs)
+                    .chain(endpoint_direct),
+            )
+            .with_forbidden_folder_roots(forbidden_roots);
+
+            let shares_file = LocalSharesFile::new(Some(pen_slug), shares_owned);
+            let _ = shares_file.to_share_configs(&pen_apex, &target_policy)?;
+            drop(held_unix_guards);
+            Ok(())
+        })
+        .await
+        .map_err(|err| anyhow::anyhow!("pen config validation task panicked: {err}"))?
+    }
+
+    /// Reads updated `shares.json`, `streams.json`, and `dials.json` for `group_id`, validates
+    /// them via [`Self::validate_pen_config_candidate`], then reconciles in strict **`RT-5`**
+    /// order (**dials -> shares -> streams**) and refreshes `LivePenRouteTable` +
+    /// `NativeHostSnapshot` (`@swinherd` `#6204` #2 / `#6211`).
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(super) async fn reload_pen_config(
+        self: &Arc<Self>,
+        group_id: &GroupId,
+    ) -> anyhow::Result<()> {
+        let _reload_guard = self.pen_config_reload_lock.lock().await;
+        if self.cancel.is_cancelled() {
+            anyhow::bail!("hogman daemon is shutting down");
+        }
+
+        let state_dir = self.config.state_dir.clone();
+        let gid = *group_id;
+        let (shares_file, streams_file, dials_file, accept_incoming_sends) = tokio::task::spawn_blocking(
+            move || -> anyhow::Result<(LocalSharesFile, LocalStreamsFile, LocalDialsFile, bool)> {
+                let shares_path = ops::default_shares_file_path(&state_dir, &gid);
+                let streams_path = ops::default_streams_file_path(&state_dir, &gid);
+                let dials_path = default_dials_file_path(&state_dir, &gid);
+                let shares = ops::load_local_shares_file_optional(&shares_path)?
+                    .unwrap_or_default();
+                let streams = LocalStreamsFile::load_from_file_optional(&streams_path)?
+                    .unwrap_or_default();
+                let dials = LocalDialsFile::load_from_file_optional(&dials_path)?
+                    .unwrap_or_default();
+                let accept_sends = ClientStore::open_readonly(state_dir)
+                    .ok()
+                    .and_then(|s| s.get_pen(&gid).map(|r| r.accept_incoming_sends))
+                    .unwrap_or(false);
+                Ok((shares, streams, dials, accept_sends))
+            },
+        )
+        .await
+        .map_err(|err| anyhow::anyhow!("reload_pen_config disk read task panicked: {err}"))??;
+
+        // Validate candidate state with the exact same validator used in Phase 1 before mutating.
+        self.validate_pen_config_candidate(
+            group_id,
+            &shares_file.shares,
+            &streams_file.streams,
+            &dials_file.dials,
+        )
+        .await?;
+
+        // RT-5 Step 1: Reconcile dials first so all dial TCP/UDS binds enter DialGuard before
+        // shares/streams start or reload.
+        self.reconcile_dials_for_pen(group_id).await?;
+
+        // RT-5 Step 2: Reconcile shares then streams.
+        let (inbound_router_opt, hostd_opt) = {
+            let pens = self.active_pens.lock().await;
+            (
+                pens.get(group_id).map(|r| Arc::clone(&r.inbound_router)),
+                pens.get(group_id)
+                    .and_then(|r| r.embedded_host.as_ref())
+                    .filter(|h| h.is_running())
+                    .map(|h| Arc::clone(&h.server)),
+            )
+        };
+        if let Some(hostd) = hostd_opt {
+            hostd.reload_shares().await?;
+            if let Some(ref router) = inbound_router_opt {
+                router.sync_hosting_alpns_now();
+            }
+            self.reload_persistent_streams_for_pen(group_id).await?;
+        } else {
+            self.reload_persistent_streams_for_pen(group_id).await?;
+            if !shares_file.shares.is_empty() {
+                self.reconcile_stream_host_for_pen(group_id).await;
+            }
+        }
+        if let Some(router) = inbound_router_opt {
+            let _ = router.set_send_persistent_enabled(accept_incoming_sends);
+            #[cfg(unix)]
+            if !accept_incoming_sends {
+                self.transfer_manager.clear_pending_offers_for_pen(group_id);
+            }
+        }
+
+        // RT-5 Step 3: Refresh LivePenRouteTable from ClientStore and publish NativeHostSnapshot.
+        self.refresh_from_store().await?;
         Ok(())
     }
 
@@ -764,6 +1160,7 @@ impl DaemonInner {
             (
                 Arc::clone(&running.endpoint),
                 Arc::clone(&running.self_dial_slot),
+                Arc::clone(&running.inbound_router),
                 Arc::clone(&running.stream_registry),
                 running.cancel.clone(),
                 existing_server,
@@ -775,6 +1172,7 @@ impl DaemonInner {
         let (
             endpoint,
             self_dial_slot,
+            inbound_router,
             stream_registry,
             pen_cancel,
             existing_server,
@@ -783,7 +1181,7 @@ impl DaemonInner {
         ) = snapshot;
 
         if let Some(stale) = finished_host {
-            stop_embedded_host(stale, &self_dial_slot, &endpoint).await;
+            stop_embedded_host(stale, &self_dial_slot, &inbound_router).await;
         }
 
         if authority_log_error {
@@ -907,9 +1305,7 @@ impl DaemonInner {
                 self.stop_embedded_host_for_pen_locked(&gid).await;
             } else {
                 self_dial_slot.store(Arc::new(None));
-                if !endpoint.alpns().is_empty() {
-                    let _ = endpoint.set_alpns(Vec::new());
-                }
+                inbound_router.clear_embedded_host();
             }
             // Clear cached ACME certs and local streams.json on disk for offline demotion
             // (`existing_server == None`) and as defense-in-depth after live demotion/revocation
@@ -937,6 +1333,7 @@ impl DaemonInner {
                     "embedded HostdServer failed recomputing endpoint ALPNs"
                 );
             }
+            inbound_router.sync_hosting_alpns_now();
             let candidate_binding = rec.pen_slug_binding.clone().or_else(|| {
                 rec.directory
                     .as_ref()
@@ -1015,6 +1412,7 @@ impl DaemonInner {
         opts.inbound_runtime = self.inbound_runtime_handle();
         opts.host_secret_key = Some(Ed25519SecretKey::from_bytes(*sk_transport.as_bytes()));
         opts.stream_registry = Some(Arc::clone(&stream_registry));
+        opts.external_inbound_router = true;
 
         let inner_weak = Arc::downgrade(self);
         let daemon_rt = tokio::runtime::Handle::current();
@@ -1066,11 +1464,11 @@ impl DaemonInner {
             run_task: Some(run_task),
         };
         // Guard the uncommitted embedded host across `active_pens.lock().await` so task
-        // cancellation can never orphan `HostdServer` or leave inbound ALPNs enabled.
+        // cancellation can never orphan `HostdServer` or leave inbound hosting ALPNs enabled.
         let mut uncommitted_guard = UncommittedEmbeddedHostGuard {
             handle: Some(handle),
             self_dial_slot: Arc::clone(&self_dial_slot),
-            endpoint: Arc::clone(&endpoint),
+            inbound_router: Arc::clone(&inbound_router),
         };
 
         let commit_ok = {
@@ -1082,14 +1480,16 @@ impl DaemonInner {
                 && running.embedded_host.is_none()
             {
                 let committed = uncommitted_guard.handle.take().expect("just set Some");
-                self_dial_slot.store(Arc::new(Some((server, host_cancel))));
+                running
+                    .inbound_router
+                    .attach_embedded_host(server, host_cancel);
                 running.embedded_host = Some(committed);
                 true
             } else {
                 // Raced teardown/cancel during startup: stop the freshly started host cleanly.
                 drop(pens);
                 if let Some(aborted) = uncommitted_guard.handle.take() {
-                    stop_embedded_host(aborted, &self_dial_slot, &endpoint).await;
+                    stop_embedded_host(aborted, &self_dial_slot, &inbound_router).await;
                 }
                 false
             }
@@ -1283,6 +1683,15 @@ impl DaemonInner {
                                     if let Some(hostd) = hostd_opt {
                                         match hostd.reload_shares().await {
                                             Ok(count) => {
+                                                if let Some(router) = inner
+                                                    .active_pens
+                                                    .lock()
+                                                    .await
+                                                    .get(&gid)
+                                                    .map(|r| Arc::clone(&r.inbound_router))
+                                                {
+                                                    router.sync_hosting_alpns_now();
+                                                }
                                                 info!(
                                                     group_id = %gid.to_hex(),
                                                     shares = count,
@@ -1317,6 +1726,15 @@ impl DaemonInner {
                                                 %err,
                                                 "failed clearing share routes during shares.json removal"
                                             );
+                                        }
+                                        if let Some(router) = inner
+                                            .active_pens
+                                            .lock()
+                                            .await
+                                            .get(&gid)
+                                            .map(|r| Arc::clone(&r.inbound_router))
+                                        {
+                                            router.sync_hosting_alpns_now();
                                         }
                                         if hostd.stream_registry().is_empty() {
                                             info!(
@@ -1805,6 +2223,7 @@ pub fn prod_after_inline_mod() {
             MemberProfile {
                 handle: "owner".to_owned(),
                 device_name: "host-box".to_owned(),
+                member_id: None,
             },
         );
         let enc_dir =
@@ -1927,6 +2346,8 @@ pub fn prod_after_inline_mod() {
                     backend_addr: Some("localhost:25565".to_owned()),
                     identity_headers: Default::default(),
                     set_cookie_guard: Default::default(),
+                    direct_only: false,
+                    forwarded_headers: None,
                 },
                 LocalShareSpec {
                     slug: "v6game".to_owned(),
@@ -1945,6 +2366,8 @@ pub fn prod_after_inline_mod() {
                     backend_addr: Some("[::1]:2456".to_owned()),
                     identity_headers: Default::default(),
                     set_cookie_guard: Default::default(),
+                    direct_only: false,
+                    forwarded_headers: None,
                 },
             ],
         };
@@ -1970,5 +2393,62 @@ pub fn prod_after_inline_mod() {
         assert_eq!(v6.default_port, Some(2456));
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn watched_file_blake3_hash_distinguishes_same_length_same_tick_edits_and_caps_size() {
+        use super::{MAX_WATCHED_FILE_HASH_BYTES, hash_watched_file_bounded};
+
+        let mut rnd = [0u8; 8];
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
+            .expect("random");
+        let dir = std::env::temp_dir().join(format!("hm-filestamp-blake3-{}", hex::encode(rnd)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_path = dir.join("shares.json");
+
+        // Two writes of identical byte length within the same timestamp tick with different content.
+        let payload_a = br#"{"version":1,"shares":[{"slug":"aaaa"}]}"#;
+        let payload_b = br#"{"version":1,"shares":[{"slug":"bbbb"}]}"#;
+        assert_eq!(payload_a.len(), payload_b.len());
+
+        std::fs::write(&file_path, payload_a).unwrap();
+        let hash_a = hash_watched_file_bounded(&file_path).expect("hash payload_a");
+        #[cfg(not(unix))]
+        let stamp_a = super::stat_watched_file(&file_path).expect("stamp_a");
+
+        std::fs::write(&file_path, payload_b).unwrap();
+        let hash_b = hash_watched_file_bounded(&file_path).expect("hash payload_b");
+        #[cfg(not(unix))]
+        let stamp_b = super::stat_watched_file(&file_path).expect("stamp_b");
+
+        assert_ne!(
+            hash_a, hash_b,
+            "same-length writes with different content MUST produce distinct blake3 hashes"
+        );
+        #[cfg(not(unix))]
+        {
+            assert_eq!(stamp_a.len, stamp_b.len);
+            assert_ne!(
+                stamp_a, stamp_b,
+                "Windows FileStamp MUST differ on same-length same-tick content mutation"
+            );
+            assert_ne!(stamp_a.content_hash, stamp_b.content_hash);
+        }
+
+        // Oversized (> 256 KiB) file must fail closed to None rather than reading unbounded bytes.
+        let oversized = vec![b'x'; (MAX_WATCHED_FILE_HASH_BYTES + 1) as usize];
+        std::fs::write(&file_path, &oversized).unwrap();
+        assert_eq!(
+            hash_watched_file_bounded(&file_path),
+            None,
+            "file exceeding 256 KiB must fail closed with content_hash: None"
+        );
+        #[cfg(not(unix))]
+        {
+            let oversized_stamp = super::stat_watched_file(&file_path).expect("oversized stamp");
+            assert_eq!(oversized_stamp.content_hash, None);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

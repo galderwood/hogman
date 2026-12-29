@@ -607,6 +607,8 @@ async fn gate3_triple_lock_set_cookie_guard_hsts_ssrf_and_identity_headers() {
             },
             identity_headers: IdentityHeaderConfig { enabled: true },
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
+            forwarded_headers: true,
         })
         .unwrap();
 
@@ -620,6 +622,8 @@ async fn gate3_triple_lock_set_cookie_guard_hsts_ssrf_and_identity_headers() {
             },
             identity_headers: IdentityHeaderConfig { enabled: false },
             set_cookie_guard: SetCookieGuardMode::Reject,
+            direct_only: false,
+            forwarded_headers: true,
         })
         .unwrap();
 
@@ -635,6 +639,8 @@ async fn gate3_triple_lock_set_cookie_guard_hsts_ssrf_and_identity_headers() {
             },
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
+            forwarded_headers: true,
         })
         .unwrap();
     proxy
@@ -647,6 +653,8 @@ async fn gate3_triple_lock_set_cookie_guard_hsts_ssrf_and_identity_headers() {
             },
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
+            forwarded_headers: true,
         })
         .unwrap();
 
@@ -878,6 +886,8 @@ async fn gate3_pre_acl_live_wss_teardown_rootpen_and_direct_push_and_gossip() {
                 },
                 identity_headers: IdentityHeaderConfig::default(),
                 set_cookie_guard: SetCookieGuardMode::Strip,
+                direct_only: false,
+                forwarded_headers: true,
             },
             ShareConfig {
                 fqdn: app_fqdn.clone(),
@@ -888,6 +898,8 @@ async fn gate3_pre_acl_live_wss_teardown_rootpen_and_direct_push_and_gossip() {
                 },
                 identity_headers: IdentityHeaderConfig::default(),
                 set_cookie_guard: SetCookieGuardMode::Strip,
+                direct_only: false,
+                forwarded_headers: true,
             },
         ],
         max_streams_per_peer: 16,
@@ -1462,6 +1474,8 @@ async fn gate3_direct_only_game_host_tcp_and_6b_udp_bridge_and_acl_enforcement()
         },
         identity_headers: IdentityHeaderConfig::default(),
         set_cookie_guard: SetCookieGuardMode::Strip,
+        direct_only: false,
+        forwarded_headers: true,
     }];
     shares.push(ShareConfig {
         fqdn: game_udp_fqdn.clone(),
@@ -1472,6 +1486,8 @@ async fn gate3_direct_only_game_host_tcp_and_6b_udp_bridge_and_acl_enforcement()
         },
         identity_headers: IdentityHeaderConfig::default(),
         set_cookie_guard: SetCookieGuardMode::Strip,
+        direct_only: false,
+        forwarded_headers: true,
     });
 
     let host_cfg = HostdConfig {
@@ -1828,6 +1844,8 @@ async fn gate3_sealed_sidecar_unix_bridge_end_to_end() {
             },
             identity_headers: IdentityHeaderConfig { enabled: true },
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
+            forwarded_headers: true,
         })
         .unwrap();
 
@@ -1963,6 +1981,8 @@ async fn gate3_https_upstream_spki_pin_and_wss_upgrade_permit_transfer() {
             },
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
+            forwarded_headers: true,
         })
         .unwrap();
 
@@ -1979,6 +1999,8 @@ async fn gate3_https_upstream_spki_pin_and_wss_upgrade_permit_transfer() {
             },
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
+            forwarded_headers: true,
         })
         .unwrap();
 
@@ -1992,6 +2014,8 @@ async fn gate3_https_upstream_spki_pin_and_wss_upgrade_permit_transfer() {
             },
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
+            forwarded_headers: true,
         })
         .unwrap();
 
@@ -2274,6 +2298,8 @@ async fn regression_bh1_blocks_h2c_upgrade_smuggling_invalid_101_and_connection_
             },
             identity_headers: IdentityHeaderConfig { enabled: true },
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
+            forwarded_headers: true,
         })
         .unwrap();
     proxy
@@ -2286,6 +2312,8 @@ async fn regression_bh1_blocks_h2c_upgrade_smuggling_invalid_101_and_connection_
             },
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
+            forwarded_headers: true,
         })
         .unwrap();
     proxy
@@ -2298,6 +2326,8 @@ async fn regression_bh1_blocks_h2c_upgrade_smuggling_invalid_101_and_connection_
             },
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
+            forwarded_headers: true,
         })
         .unwrap();
 
@@ -2508,6 +2538,8 @@ async fn regression_bh3_apply_log_entry_equivocation_kills_active_wss_and_batch_
             },
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
+            forwarded_headers: true,
         })
         .unwrap();
 
@@ -2761,6 +2793,8 @@ async fn regression_bh4_revocation_push_timeout_bounded_incremental_read_and_sem
             },
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
+            forwarded_headers: true,
         }],
         max_streams_per_peer: 32,
         max_requests_per_share: 32,
@@ -3016,6 +3050,8 @@ async fn regression_bh6_streaming_permit_lifetime_ws_bridge_cleanup_and_abort_pr
             },
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
+            forwarded_headers: true,
         })
         .unwrap();
     proxy
@@ -3028,6 +3064,8 @@ async fn regression_bh6_streaming_permit_lifetime_ws_bridge_cleanup_and_abort_pr
             },
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
+            forwarded_headers: true,
         })
         .unwrap();
 
@@ -3819,6 +3857,8 @@ async fn swinherd_4322_proxy_strips_trusted_proxy_auth_headers_end_to_end() {
             },
             identity_headers: IdentityHeaderConfig { enabled: false },
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
+            forwarded_headers: true,
         })
         .unwrap();
 
@@ -3899,6 +3939,8 @@ async fn swinherd_4322_unknown_peers_rejected_before_revocation_push_semaphore()
             },
             identity_headers: IdentityHeaderConfig::default(),
             set_cookie_guard: SetCookieGuardMode::Strip,
+            direct_only: false,
+            forwarded_headers: true,
         }],
         max_streams_per_peer: 32,
         max_requests_per_share: 32,
@@ -4631,4 +4673,388 @@ async fn hostd_set_device_host_false_tears_down_server_and_clears_disk_certs_wit
     ));
 
     let _ = fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn trusted_forwarded_headers_h1_h2_wss_and_opt_out_end_to_end() {
+    let pen = TestPen::new();
+    let ca = TestCa::new();
+    let app_fqdn = format!("app--mypen.{PEN_APEX}");
+    let ws_fqdn = format!("chat--mypen.{PEN_APEX}");
+
+    type CapturedHeaderLists = Arc<Mutex<Vec<Vec<(String, String)>>>>;
+
+    // 1. Spawn a header-list capturing HTTP/1.1 upstream (preserving duplicate header names!).
+    let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let http_addr = http_listener.local_addr().unwrap();
+    let seen_http: CapturedHeaderLists = Arc::new(Mutex::new(Vec::new()));
+    let seen_http_bg = Arc::clone(&seen_http);
+    let http_cancel = CancellationToken::new();
+    let http_task_cancel = http_cancel.clone();
+    tokio::spawn(async move {
+        loop {
+            let accepted = tokio::select! {
+                biased;
+                _ = http_task_cancel.cancelled() => break,
+                res = http_listener.accept() => res,
+            };
+            let Ok((tcp, _)) = accepted else { break };
+            let seen_conn = Arc::clone(&seen_http_bg);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let seen_req = Arc::clone(&seen_conn);
+                    async move {
+                        let pairs: Vec<(String, String)> = req
+                            .headers()
+                            .iter()
+                            .map(|(k, v)| {
+                                (
+                                    k.as_str().to_owned(),
+                                    v.to_str().unwrap_or("<non-utf8>").to_owned(),
+                                )
+                            })
+                            .collect();
+                        seen_req.lock().await.push(pairs);
+                        Ok::<Response<Full<Bytes>>, std::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::from_static(b"ok")))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(tcp), svc)
+                    .await;
+            });
+        }
+    });
+
+    // 2. Spawn a header-list capturing WebSocket upgrade upstream (preserving duplicates!).
+    let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ws_addr = ws_listener.local_addr().unwrap();
+    let seen_ws: CapturedHeaderLists = Arc::new(Mutex::new(Vec::new()));
+    let seen_ws_bg = Arc::clone(&seen_ws);
+    let ws_cancel = CancellationToken::new();
+    let ws_task_cancel = ws_cancel.clone();
+    tokio::spawn(async move {
+        loop {
+            let accepted = tokio::select! {
+                biased;
+                _ = ws_task_cancel.cancelled() => break,
+                res = ws_listener.accept() => res,
+            };
+            let Ok((tcp, _)) = accepted else { break };
+            let seen_conn = Arc::clone(&seen_ws_bg);
+            tokio::spawn(async move {
+                let Ok((req, mut ws)) = tokio_websockets::ServerBuilder::new().accept(tcp).await
+                else {
+                    return;
+                };
+                let pairs: Vec<(String, String)> = req
+                    .headers()
+                    .iter()
+                    .map(|(k, v)| {
+                        (
+                            k.as_str().to_owned(),
+                            v.to_str().unwrap_or("<non-utf8>").to_owned(),
+                        )
+                    })
+                    .collect();
+                seen_conn.lock().await.push(pairs);
+                while let Some(Ok(msg)) = ws.next().await {
+                    if let Some(txt) = msg.as_text() {
+                        if ws
+                            .send(tokio_websockets::Message::text(format!("echo:{txt}")))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    } else if msg.is_close() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let acl = test_pinned_acl(
+        pen.state.clone(),
+        pen.host_pk,
+        Some(pen.host_sk.clone()),
+        None,
+    );
+    let resolver = ShareCertResolver::new();
+    resolver.insert_cert(&app_fqdn, ca.issue_single_san(&app_fqdn));
+    resolver.insert_cert(&ws_fqdn, ca.issue_single_san(&ws_fqdn));
+    let proxy = HttpProxyServer::new(
+        acl,
+        resolver,
+        HttpProxyConfig::default(),
+        RootCertStore::empty(),
+    )
+    .unwrap();
+
+    let make_shares = |forwarded_headers: bool| {
+        vec![
+            ShareConfig {
+                fqdn: app_fqdn.clone(),
+                scope: ShareScope::RootPen,
+                target: UpstreamTarget::Http {
+                    url: loopback_http_url(http_addr),
+                    upstream_host: Some("internal.local:8080".to_owned()),
+                },
+                identity_headers: IdentityHeaderConfig { enabled: false },
+                set_cookie_guard: SetCookieGuardMode::Strip,
+                direct_only: false,
+                forwarded_headers,
+            },
+            ShareConfig {
+                fqdn: ws_fqdn.clone(),
+                scope: ShareScope::RootPen,
+                target: UpstreamTarget::Http {
+                    url: loopback_http_url(ws_addr),
+                    upstream_host: None,
+                },
+                identity_headers: IdentityHeaderConfig { enabled: false },
+                set_cookie_guard: SetCookieGuardMode::Strip,
+                direct_only: false,
+                forwarded_headers,
+            },
+        ]
+    };
+
+    let build_spoofed_http_req = |version: Version, uri: String, include_host: bool| {
+        let mut builder = Request::builder()
+            .method(Method::GET)
+            .uri(uri)
+            .version(version)
+            .header("x-forwarded-host", "evil-1.example")
+            .header("x-forwarded-host", "evil-2.example")
+            .header("x_forwarded_host", "evil-underscore")
+            .header("x-forwarded-proto", "http")
+            .header("forwarded", "host=evil.example;proto=http")
+            .header("x-forwarded-for", "1.2.3.4")
+            .header("x-real-ip", "1.2.3.4")
+            .header("x-forwarded-port", "80")
+            .header("x-legit", "preserved");
+        if include_host {
+            builder = builder.header(header::HOST, &app_fqdn);
+        }
+        builder.body(Empty::new()).unwrap()
+    };
+
+    let send_spoofed_wss = |proxy: Arc<HttpProxyServer>,
+                            ca: &TestCa,
+                            fqdn: String,
+                            msg_text: &'static str| {
+        let connector = ca.client_tls_connector(vec![b"http/1.1".to_vec()]);
+        let peer_pk = pen.peer_pk;
+        async move {
+            let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+            let fqdn_srv = fqdn.clone();
+            let srv_task = tokio::spawn(async move {
+                let _ = proxy
+                    .handle_tls_stream(peer_pk, fqdn_srv, server_io, CancellationToken::new())
+                    .await;
+            });
+            let tls = connector
+                .connect(ServerName::try_from(fqdn.clone()).unwrap(), client_io)
+                .await
+                .unwrap();
+            let (mut ws, up_resp) = tokio_websockets::ClientBuilder::new()
+                .uri(&format!("wss://{fqdn}/ws"))
+                .unwrap()
+                .add_header(
+                    header::HeaderName::from_static("x-forwarded-host"),
+                    header::HeaderValue::from_static("evil.example"),
+                )
+                .unwrap()
+                .add_header(
+                    header::HeaderName::from_static("x-forwarded-proto"),
+                    header::HeaderValue::from_static("http"),
+                )
+                .unwrap()
+                .add_header(
+                    header::HeaderName::from_static("forwarded"),
+                    header::HeaderValue::from_static("host=evil.example;proto=http"),
+                )
+                .unwrap()
+                .add_header(
+                    header::HeaderName::from_static("x-forwarded-for"),
+                    header::HeaderValue::from_static("1.2.3.4"),
+                )
+                .unwrap()
+                .add_header(
+                    header::HeaderName::from_static("x-real-ip"),
+                    header::HeaderValue::from_static("1.2.3.4"),
+                )
+                .unwrap()
+                .add_header(
+                    header::HeaderName::from_static("x-forwarded-port"),
+                    header::HeaderValue::from_static("80"),
+                )
+                .unwrap()
+                .connect_on(tls)
+                .await
+                .unwrap();
+            assert_eq!(up_resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+            ws.send(tokio_websockets::Message::text(msg_text))
+                .await
+                .unwrap();
+            let reply = ws.next().await.unwrap().unwrap();
+            assert_eq!(reply.as_text(), Some(format!("echo:{msg_text}").as_str()));
+            let _ = ws.close().await;
+            drop(ws);
+            let _ = tokio::time::timeout(Duration::from_secs(2), srv_task).await;
+        }
+    };
+
+    let assert_headers = |pairs: &[(String, String)],
+                          expected_fqdn: Option<&str>,
+                          label: &str| {
+        let protos: Vec<&str> = pairs
+            .iter()
+            .filter(|(k, _)| k == "x-forwarded-proto")
+            .map(|(_, v)| v.as_str())
+            .collect();
+        let hosts: Vec<&str> = pairs
+            .iter()
+            .filter(|(k, _)| k == "x-forwarded-host")
+            .map(|(_, v)| v.as_str())
+            .collect();
+
+        if let Some(fqdn) = expected_fqdn {
+            assert_eq!(
+                protos,
+                vec!["https"],
+                "{label}: expected exact single x-forwarded-proto: https, got pairs={pairs:?}"
+            );
+            assert_eq!(
+                hosts,
+                vec![fqdn],
+                "{label}: expected exact single x-forwarded-host: {fqdn}, got pairs={pairs:?}"
+            );
+        } else {
+            assert!(
+                protos.is_empty(),
+                "{label}: expected zero x-forwarded-proto when opted out, got pairs={pairs:?}"
+            );
+            assert!(
+                hosts.is_empty(),
+                "{label}: expected zero x-forwarded-host when opted out, got pairs={pairs:?}"
+            );
+        }
+
+        for forbidden in [
+            "x_forwarded_host",
+            "x_forwarded_proto",
+            "x-forwarded-for",
+            "x-real-ip",
+            "x-forwarded-port",
+            "forwarded",
+        ] {
+            assert!(
+                !pairs.iter().any(|(k, _)| k == forbidden),
+                "{label}: forbidden header '{forbidden}' MUST NOT reach upstream, got pairs={pairs:?}"
+            );
+        }
+    };
+
+    // --- Phase A: Default `forwarded_headers = true` across HTTP/1.1, HTTP/2, and wss:// ---
+    proxy.replace_shares(&make_shares(true)).unwrap();
+
+    // HTTP/1.1
+    let r_h1 = send_http1_over_tls(
+        &proxy,
+        &ca,
+        pen.peer_pk,
+        &app_fqdn,
+        &app_fqdn,
+        build_spoofed_http_req(Version::HTTP_11, "/h1".to_owned(), true),
+    )
+    .await;
+    assert_eq!(r_h1.status(), StatusCode::OK);
+    {
+        let captured = seen_http.lock().await;
+        let h1_pairs = captured.last().unwrap();
+        assert_headers(h1_pairs, Some(&app_fqdn), "H1 enabled");
+        assert!(
+            h1_pairs
+                .iter()
+                .any(|(k, v)| k == "host" && v == "internal.local:8080"),
+            "upstream Host must still honor upstream_host override: {h1_pairs:?}"
+        );
+        assert!(
+            h1_pairs
+                .iter()
+                .any(|(k, v)| k == "x-legit" && v == "preserved")
+        );
+    }
+
+    // HTTP/2
+    let r_h2 = send_http2_over_tls(
+        &proxy,
+        &ca,
+        pen.peer_pk,
+        &app_fqdn,
+        &app_fqdn,
+        build_spoofed_http_req(Version::HTTP_2, format!("https://{app_fqdn}/h2"), false),
+    )
+    .await;
+    assert_eq!(r_h2.status(), StatusCode::OK);
+    {
+        let captured = seen_http.lock().await;
+        assert_headers(captured.last().unwrap(), Some(&app_fqdn), "H2 enabled");
+    }
+
+    // wss:// WebSocket upgrade
+    send_spoofed_wss(Arc::clone(&proxy), &ca, ws_fqdn.clone(), "ws-enabled").await;
+    {
+        let captured = seen_ws.lock().await;
+        assert_headers(captured.last().unwrap(), Some(&ws_fqdn), "WSS enabled");
+    }
+
+    // --- Phase B: Opt-out `forwarded_headers = false` across HTTP/1.1, HTTP/2, and wss:// ---
+    proxy.replace_shares(&make_shares(false)).unwrap();
+
+    let r_h1_off = send_http1_over_tls(
+        &proxy,
+        &ca,
+        pen.peer_pk,
+        &app_fqdn,
+        &app_fqdn,
+        build_spoofed_http_req(Version::HTTP_11, "/h1-off".to_owned(), true),
+    )
+    .await;
+    assert_eq!(r_h1_off.status(), StatusCode::OK);
+    {
+        let captured = seen_http.lock().await;
+        assert_headers(captured.last().unwrap(), None, "H1 opt-out");
+    }
+
+    let r_h2_off = send_http2_over_tls(
+        &proxy,
+        &ca,
+        pen.peer_pk,
+        &app_fqdn,
+        &app_fqdn,
+        build_spoofed_http_req(Version::HTTP_2, format!("https://{app_fqdn}/h2-off"), false),
+    )
+    .await;
+    assert_eq!(r_h2_off.status(), StatusCode::OK);
+    {
+        let captured = seen_http.lock().await;
+        assert_headers(captured.last().unwrap(), None, "H2 opt-out");
+    }
+
+    send_spoofed_wss(Arc::clone(&proxy), &ca, ws_fqdn.clone(), "ws-opt-out").await;
+    {
+        let captured = seen_ws.lock().await;
+        assert_headers(captured.last().unwrap(), None, "WSS opt-out");
+    }
+
+    http_cancel.cancel();
+    ws_cancel.cancel();
 }

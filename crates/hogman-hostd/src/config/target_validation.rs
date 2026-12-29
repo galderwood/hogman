@@ -142,15 +142,31 @@ pub(crate) fn validate_folder_target_with_home(
     )
 }
 
-/// Validates `path` with [`validate_folder_target`] and returns an already-opened
-/// `cap_std::fs::Dir` handle created from the `O_NOFOLLOW`-verified directory FD
-/// on Unix (eliminating TOCTOU between validation and folder serving).
-pub fn open_validated_folder_dir(
+/// Opaque identity of an opened static folder root directory (`(dev, ino)` on Unix;
+/// unique monotonic generation on non-Unix) used by `ShareRouteKey` to detect
+/// delete-and-recreate or atomic directory replacement at the same path during live reload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(unix), allow(dead_code))]
+pub(crate) struct FolderRootIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(not(unix))]
+    generation: u64,
+}
+
+/// Validates `path` with [`validate_folder_target`] and returns both the opened
+/// `cap_std::fs::Dir` handle and its [`FolderRootIdentity`] read directly from the
+/// `O_NOFOLLOW`-verified directory file descriptor on Unix.
+pub(crate) fn open_validated_folder_dir_with_identity(
     path: &Path,
     policy: &TargetValidationPolicy,
-) -> Result<cap_std::fs::Dir> {
+) -> Result<(cap_std::fs::Dir, FolderRootIdentity)> {
     #[cfg(unix)]
     {
+        use std::os::unix::fs::MetadataExt;
+
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let dir_file = hogman_net::target_validation::open_validated_folder_file_with_home(
             path,
@@ -158,7 +174,17 @@ pub fn open_validated_folder_dir(
             home.as_deref(),
             open_folder_nofollow,
         )?;
-        Ok(cap_std::fs::Dir::from_std_file(dir_file))
+        let meta = dir_file.metadata().map_err(|err| {
+            HostdError::Config(format!(
+                "failed to stat validated folder {}: {err}",
+                path.display()
+            ))
+        })?;
+        let identity = FolderRootIdentity {
+            dev: meta.dev(),
+            ino: meta.ino(),
+        };
+        Ok((cap_std::fs::Dir::from_std_file(dir_file), identity))
     }
     #[cfg(not(unix))]
     {
@@ -168,4 +194,14 @@ pub fn open_validated_folder_dir(
                 .to_owned(),
         ))
     }
+}
+
+/// Validates `path` with [`validate_folder_target`] and returns an already-opened
+/// `cap_std::fs::Dir` handle created from the `O_NOFOLLOW`-verified directory FD
+/// on Unix (eliminating TOCTOU between validation and folder serving).
+pub fn open_validated_folder_dir(
+    path: &Path,
+    policy: &TargetValidationPolicy,
+) -> Result<cap_std::fs::Dir> {
+    open_validated_folder_dir_with_identity(path, policy).map(|(dir, _)| dir)
 }

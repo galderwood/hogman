@@ -30,7 +30,7 @@ pub(crate) use authority::load_authority_state_from_user_file_with_pin;
 pub use fs_security::PrivateFileStamp;
 pub(crate) use fs_security::{
     acquire_state_lock_exclusive, acquire_state_lock_shared, atomic_write_private,
-    ensure_private_dir, read_private_file_bounded_readonly,
+    atomic_write_public_utf8, ensure_private_dir, read_private_file_bounded_readonly,
     read_regular_file_nofollow_bounded_optional, read_regular_file_owner_nofollow_bounded_optional,
     wipe_and_remove_private_file,
 };
@@ -44,11 +44,12 @@ pub use pobox::{
     POBOX_REPLAY_RETENTION_SECS, PoboxDoorIndexEntry, PoboxReplayCache, ProjectedAgentResult,
     SealedSecretIndexEntry, SentDmEntry, StoredDoorSecret, advance_shout_cursor,
     append_inbox_entries, append_sent_dm_entry, delete_agent_result, delete_door_secret,
-    delete_sealed_secret, get_shout_cursor, list_agent_results, list_agent_results_filtered,
-    list_door_index, list_inbox_entries, list_inbox_entries_in_dir, list_sealed_secrets,
-    list_sealed_secrets_in_dir, list_sent_dm_entries, load_agent_result_bytes,
-    load_agent_result_bytes_in_dir, load_door_secret, project_agent_result, read_sealed_secret,
-    reset_clock_watermark, save_door_secret, sealed_secret_size_bytes_metadata_only,
+    delete_sealed_secret, get_last_direct_poll_unix_readonly, get_shout_cursor,
+    list_agent_results, list_agent_results_filtered, list_door_index, list_inbox_entries,
+    list_inbox_entries_in_dir, list_sealed_secrets, list_sealed_secrets_in_dir,
+    list_sent_dm_entries, load_agent_result_bytes, load_agent_result_bytes_in_dir,
+    load_door_secret, project_agent_result, read_sealed_secret,
+    record_last_direct_poll_unix_atomic, reset_clock_watermark, save_door_secret, sealed_secret_size_bytes_metadata_only,
     store_agent_result, store_sealed_secret, sweep_expired_agent_results, sweep_expired_door_keys,
     sweep_expired_sealed_secrets, validate_agent_result_app, validate_agent_result_content_type,
     validate_json_nesting_depth, wipe_pen_pobox_doors_locked,
@@ -86,6 +87,7 @@ pub use keychain::{
     SessionDeviceKeychains, StagedOwnerKemSlotInfo, StagedOwnerKeySlotInfo, UnlockedOwnerKeys,
     hot_key_backend_name, open_device_keychains, open_hot_keychain, open_hot_keychain_readonly,
     open_owner_vault, open_owner_vault_readonly, open_session_keychains,
+    owner_store_has_local_custody, pen_has_local_owner_custody,
 };
 pub use storage::{ClientStore, InMemoryKeychain, LocalFileKeychain};
 pub use types::{

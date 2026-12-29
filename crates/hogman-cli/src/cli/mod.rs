@@ -4,12 +4,12 @@ mod admission;
 mod args;
 mod browser_setup;
 pub(crate) mod cli_handoff;
-mod device;
 mod events;
 mod grant;
 pub(crate) mod key;
 mod kick;
 pub mod knock;
+mod manifest;
 mod owner_unlock;
 mod pen;
 #[cfg(test)]
@@ -17,6 +17,7 @@ pub(crate) use self::pen::{RecoverCliOptions, format_recovery_audit_summary, run
 pub mod pobox;
 mod proxy_url;
 pub(crate) mod runtime;
+pub mod send;
 mod server;
 mod service;
 pub(crate) mod share;
@@ -51,10 +52,11 @@ pub use admission::{
     validate_signup_url,
 };
 pub use args::{
-    BrowserSetupArgs, BrowserTarget, Cli, CliGameProto, Commands, DeviceCommand, GameCommand,
-    HostdCommand, HostdInitConfigArgs, InboxArgs, InboxCommand, InitArgs, KeyCommand, KnockArgs,
-    MemberCommand, MsgArgs, NativeHostArgs, PenCommand, RecoverArgs, ServerCommand, ServiceCommand,
-    ShareArgs, ShareCommand, WakeCommand,
+    ApplyArgs, BrowserSetupArgs, BrowserTarget, Cli, CliGameProto, Commands, DialArgs,
+    DialCommand, ExportArgs, GameCommand, HostdCommand, HostdInitConfigArgs, InboxArgs,
+    InboxCommand, InitArgs, KeyCommand, KnockArgs, ListenArgs, ListenCommand, MemberCommand,
+    MsgArgs, NativeHostArgs, PenCommand, ReceiveArgs, ReceiveCommand, RecoverArgs, SendArgs,
+    ServerCommand, ServiceCommand, ShareArgs, ShareCommand, WakeCommand,
 };
 pub use events::format_daemon_event_plain;
 pub use kick::execute_kick_with_io;
@@ -428,6 +430,7 @@ fn dispatch_cli_command(
         }),
         Commands::Open {
             pen,
+            own_device,
             ttl,
             max_drops,
             show,
@@ -451,6 +454,7 @@ fn dispatch_cli_command(
                     pen.as_deref(),
                     ttl.as_deref(),
                     max_drops,
+                    own_device,
                     ctx.password_file.as_deref(),
                     &mut io,
                 )
@@ -542,7 +546,6 @@ fn dispatch_cli_command(
         Commands::ProxyUrl { pen, all } => {
             Box::pin(async move { proxy_url::run_proxy_url(&ctx, &default_sock, pen, all).await })
         }
-        Commands::Device { action } => Box::pin(async move { device::run_device(&ctx, action).await }),
         Commands::Server { action } => Box::pin(async move { server::run_server(&ctx, action).await }),
         Commands::Approve {
             pen,
@@ -651,87 +654,13 @@ fn dispatch_cli_command(
             Box::pin(async move { pen::run_leave(&ctx, pen, yes, offline).await })
         }
         Commands::Share(args) => Box::pin(async move { share::run_share(&ctx, args).await }),
-        Commands::Unshare {
-            name,
-            pen,
-            shares_file,
-            pid_file,
-            offline,
-        } => Box::pin(async move {
-            share::run_unshare(&ctx, name, pen, shares_file, pid_file, offline).await
-        }),
+        Commands::Unshare { name, pen, offline } => {
+            Box::pin(async move { share::run_unshare(&ctx, name, pen, offline).await })
+        }
         Commands::Hostd { action } => Box::pin(async move { share::run_hostd(&ctx, action).await }),
         Commands::Game { action } => Box::pin(async move { runtime::run_game(&ctx, action).await }),
-        Commands::Listen {
-            pen,
-            list,
-            persist,
-            remove,
-            service,
-            target,
-            allow_peers,
-            allow_sensitive_port,
-            allow_relay,
-            http_identity,
-            allow_loopback_identity_headers,
-            max_body_bytes,
-            max_streams_per_peer,
-            max_concurrent_streams,
-            response_header_timeout,
-            log_requests,
-        } => Box::pin(async move {
-            stream::run_listen(
-                &ctx,
-                stream::StreamListenArgs {
-                    pen,
-                    list,
-                    persist,
-                    remove,
-                    service,
-                    target,
-                    allow_peers,
-                    allow_sensitive_port,
-                    allow_relay,
-                    http_identity,
-                    allow_loopback_identity_headers,
-                    max_body_bytes,
-                    max_streams_per_peer,
-                    max_concurrent_streams,
-                    response_header_timeout_secs: response_header_timeout,
-                    log_requests,
-                },
-            )
-            .await
-        }),
-        Commands::Dial {
-            pen,
-            list,
-            persist,
-            remove,
-            name,
-            service,
-            peer,
-            bind,
-            http,
-            allow_relay,
-        } => Box::pin(async move {
-            stream::run_dial(
-                &ctx,
-                stream::StreamDialArgs {
-                    pen,
-                    list,
-                    persist,
-                    remove,
-                    name,
-                    service,
-                    peer,
-                    bind,
-                    http,
-                    allow_relay,
-                },
-            )
-            .await
-        }),
+        Commands::Listen(args) => Box::pin(async move { stream::run_listen(&ctx, args).await }),
+        Commands::Dial(args) => Box::pin(async move { stream::run_dial(&ctx, args).await }),
         Commands::Recover(args) => Box::pin(async move {
             let a = *args;
             let _ = a.revoke_all_others;
@@ -805,6 +734,10 @@ fn dispatch_cli_command(
         Commands::Daemon { socket } => {
             Box::pin(async move { runtime::run_daemon(&ctx, default_sock, socket).await })
         }
+        Commands::Apply(args) => Box::pin(async move { manifest::run_apply(&ctx, args).await }),
+        Commands::Export(args) => Box::pin(async move { manifest::run_export(&ctx, args) }),
+        Commands::Send(args) => Box::pin(async move { send::run_send(&ctx, args).await }),
+        Commands::Receive(args) => Box::pin(async move { send::run_receive(&ctx, args).await }),
         Commands::Vt100 { pen, refresh_secs } => Box::pin(async move {
             if ctx.json {
                 bail!(

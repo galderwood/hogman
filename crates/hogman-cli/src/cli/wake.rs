@@ -55,8 +55,8 @@ use crate::state::{
     ClientStore, LocalManualWakeInput, PenClientRecord, PenLifecycleStatus, WakeBindingSource,
     WakeBindingState, WakeBindingSummary, WakeHookSecrets, WakeSlotMode, WakeSlotRejection,
     WakeSlotReservation, allocate_next_publish_config_seq_atomic,
-    detect_revoked_published_wakers_readonly, load_pen_wakes_summary_readonly, open_hot_keychain,
-    prune_revoked_published_wakers_atomic, read_private_file_bounded_readonly,
+    detect_revoked_published_wakers_readonly, get_last_direct_poll_unix_readonly,
+    load_pen_wakes_summary_readonly, open_hot_keychain, prune_revoked_published_wakers_atomic, read_private_file_bounded_readonly,
     record_published_waker_atomic, record_wake_result_atomic, remove_all_wake_bindings_atomic,
     remove_published_wakers_atomic, remove_wake_binding_atomic,
     reserve_wake_slot_with_authority_atomic, set_local_manual_wake_atomic,
@@ -1801,6 +1801,19 @@ fn project_list_entry(
     (entry, bot_label)
 }
 
+#[derive(Debug, Clone, Serialize)]
+struct WakePublishedTargetJson {
+    waker_peer_id: String,
+    waker_prefix: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    handle: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device_name: Option<String>,
+    url_host: String,
+    config_seq: u64,
+    published_at_unix: i64,
+}
+
 fn execute_wake_list_inner<IO: WakePromptIo>(
     ctx: &CliContext,
     opts: WakeListOptions,
@@ -1812,6 +1825,8 @@ fn execute_wake_list_inner<IO: WakePromptIo>(
     let resolved_pen = resolve_pen_for_wake(ctx, &store, opts.pen.as_deref(), false, io)?;
     let rec = resolve_pen(&store, &resolved_pen.pen)?.clone();
     let summary = load_pen_wakes_summary_readonly(store.root_dir(), &rec.group_id)?;
+    let last_inbox_poll_unix =
+        get_last_direct_poll_unix_readonly(store.root_dir(), &rec.group_id)?;
 
     let mut entries: Vec<(WakeListEntryJson, String)> = summary
         .bindings
@@ -1821,19 +1836,46 @@ fn execute_wake_list_inner<IO: WakePromptIo>(
         .collect();
     entries.sort_by(|a, b| a.0.bot_peer_id.cmp(&b.0.bot_peer_id));
 
+    let mut published_to: Vec<(WakePublishedTargetJson, String)> = summary
+        .published_wakers
+        .iter()
+        .map(|pw| {
+            let (handle, device_name, waker_label) =
+                format_peer_identity_hex(&pw.waker_device_pubkey_hex, rec.directory.as_ref());
+            let waker_prefix: String = pw.waker_device_pubkey_hex.chars().take(12).collect();
+            (
+                WakePublishedTargetJson {
+                    waker_peer_id: pw.waker_device_pubkey_hex.clone(),
+                    waker_prefix,
+                    handle,
+                    device_name,
+                    url_host: pw.url_host.clone(),
+                    config_seq: pw.config_seq,
+                    published_at_unix: pw.published_at_unix,
+                },
+                waker_label,
+            )
+        })
+        .collect();
+    published_to.sort_by(|a, b| a.0.waker_peer_id.cmp(&b.0.waker_peer_id));
+
     if ctx.json {
         let json_entries: Vec<WakeListEntryJson> = entries.into_iter().map(|(e, _)| e).collect();
+        let json_published: Vec<WakePublishedTargetJson> =
+            published_to.into_iter().map(|(p, _)| p).collect();
         let payload = serde_json::json!({
             "pen": rec.pen_slug,
             "group_id": rec.group_id.to_hex(),
             "bindings": json_entries,
+            "published_to": json_published,
+            "last_inbox_poll_unix": last_inbox_poll_unix,
         });
         io.write_output(&format!("{}\n", serde_json::to_string_pretty(&payload)?))?;
         return Ok(());
     }
 
     let safe_pen = sanitize_cli_display(&rec.pen_slug);
-    if entries.is_empty() {
+    if entries.is_empty() && published_to.is_empty() {
         io.write_output(&format!(
             "No wake hooks configured for pen '{safe_pen}'.\n"
         ))?;
@@ -1901,6 +1943,18 @@ fn execute_wake_list_inner<IO: WakePromptIo>(
             "    breaker: 4xx={}, transient={}{last_wake_part}",
             entry.consecutive_4xx, entry.consecutive_transient
         ));
+    }
+
+    if !published_to.is_empty() {
+        lines.push("Published wake targets:".to_owned());
+        for (target, waker_label) in &published_to {
+            let host = sanitize_cli_display(&target.url_host);
+            let published_at = style::format_unix_brief(target.published_at_unix);
+            lines.push(format!(
+                "  {waker_label}  destination: https://{host}  seq={}  published: {published_at}",
+                target.config_seq
+            ));
+        }
     }
 
     io.write_output(&format!("{}\n", lines.join("\n")))?;
@@ -2394,6 +2448,8 @@ fn execute_wake_status_inner<IO: WakePromptIo>(
     let resolved_pen = resolve_pen_for_wake(ctx, &store, opts.pen.as_deref(), false, io)?;
     let rec = resolve_pen(&store, &resolved_pen.pen)?.clone();
     let summary = load_pen_wakes_summary_readonly(store.root_dir(), &rec.group_id)?;
+    let last_inbox_poll_unix =
+        get_last_direct_poll_unix_readonly(store.root_dir(), &rec.group_id)?;
     let auth_state = store.load_pen_authority_log_readonly(&rec.group_id)?;
 
     let mut trusted = 0usize;
@@ -2493,12 +2549,16 @@ fn execute_wake_status_inner<IO: WakePromptIo>(
             "path_changed_bots": path_changed_bots,
             "published_wakers_count": published_wakers_count,
             "revoked_published_wakers": revoked_published_wakers,
+            "last_inbox_poll_unix": last_inbox_poll_unix,
         });
         io.write_output(&format!("{}\n", serde_json::to_string_pretty(&payload)?))?;
         return Ok(());
     }
 
     let safe_pen = sanitize_cli_display(&rec.pen_slug);
+    let last_poll_display = last_inbox_poll_unix
+        .map(style::format_unix_brief)
+        .unwrap_or_else(|| "never".to_owned());
     let mut lines = vec![
         format!("Wake status — {safe_pen}"),
         format!(
@@ -2509,6 +2569,7 @@ fn execute_wake_status_inner<IO: WakePromptIo>(
             "  published wakers: {published_wakers_count} ({} revoked needing rotation)",
             revoked_published_wakers.len()
         ),
+        format!("  last inbox poll: {last_poll_display}"),
     ];
     for bot in &path_changed_bots {
         let label = match (&bot.handle, &bot.device_name) {
@@ -2954,6 +3015,7 @@ mod tests {
                 MemberProfile {
                     handle: "owner".to_owned(),
                     device_name: "owner-box".to_owned(),
+                    member_id: None,
                 },
             );
             dir.members.insert(
@@ -2961,6 +3023,7 @@ mod tests {
                 MemberProfile {
                     handle: "bota".to_owned(),
                     device_name: "worker-a".to_owned(),
+                    member_id: None,
                 },
             );
             dir.members.insert(
@@ -2968,6 +3031,7 @@ mod tests {
                 MemberProfile {
                     handle: "waker1".to_owned(),
                     device_name: "box1".to_owned(),
+                    member_id: None,
                 },
             );
             dir.members.insert(
@@ -2975,6 +3039,7 @@ mod tests {
                 MemberProfile {
                     handle: "waker2".to_owned(),
                     device_name: "box2".to_owned(),
+                    member_id: None,
                 },
             );
 
@@ -4306,5 +4371,228 @@ mod tests {
         let rem_revoked_v: serde_json::Value =
             serde_json::from_str(&rem_revoked_io.output).unwrap();
         assert_eq!(rem_revoked_v["removed"], true);
+    }
+
+    #[tokio::test]
+    async fn fric036_wake_list_and_status_surface_published_to_and_last_inbox_poll_secret_free() {
+        let fx = WakeE2eFixture::setup("fric036-summary").await;
+        let host = "hooks.fric036.example";
+        let now = unix_now_secs();
+
+        let cfg_path = fx.root.join("cfg.json");
+        let cfg_json = serde_json::json!({
+            "target_url": format!("https://{host}/v1/{CANARY_PATH_1}?{CANARY_QUERY}"),
+            "authorization": CANARY_AUTH,
+            "accept": CANARY_ACCEPT,
+            "static_body": { "wake": CANARY_BODY },
+            "min_interval_secs": 60,
+            "max_per_day": 50,
+            "expires_in_days": 30
+        })
+        .to_string();
+        atomic_write_private(&cfg_path, cfg_json.as_bytes()).unwrap();
+
+        let bot_ctx = make_ctx(&fx.bot_a.state_dir, false);
+        let bot_ctx_json = make_ctx(&fx.bot_a.state_dir, true);
+        let waker_ctx = make_ctx(&fx.waker_1.state_dir, false);
+        let waker_ctx_json = make_ctx(&fx.waker_1.state_dir, true);
+
+        // 1. Before any publish or direct-inbox sync: both `bindings` and `published_to` are empty,
+        //    `last_inbox_poll_unix` is null, and human `wake list` prints "No wake hooks configured".
+        let mut empty_human_io = ScriptedWakeIo::non_interactive();
+        execute_wake_list_with_io(
+            &bot_ctx,
+            WakeListOptions {
+                pen: Some(fx.pen_slug.clone()),
+            },
+            now,
+            &mut empty_human_io,
+        )
+        .unwrap();
+        assert!(
+            empty_human_io.output.contains("No wake hooks configured"),
+            "empty bot list must report no wake hooks: {}",
+            empty_human_io.output
+        );
+
+        let mut empty_waker_list_io = ScriptedWakeIo::non_interactive();
+        execute_wake_list_with_io(
+            &waker_ctx_json,
+            WakeListOptions {
+                pen: Some(fx.pen_slug.clone()),
+            },
+            now,
+            &mut empty_waker_list_io,
+        )
+        .unwrap();
+        let empty_waker_v: serde_json::Value =
+            serde_json::from_str(&empty_waker_list_io.output).unwrap();
+        assert_eq!(empty_waker_v["bindings"].as_array().unwrap().len(), 0);
+        assert_eq!(empty_waker_v["published_to"].as_array().unwrap().len(), 0);
+        assert!(empty_waker_v["last_inbox_poll_unix"].is_null());
+
+        let mut empty_waker_status_io = ScriptedWakeIo::non_interactive();
+        execute_wake_status_with_io(
+            &waker_ctx_json,
+            WakeStatusOptions {
+                pen: Some(fx.pen_slug.clone()),
+            },
+            now,
+            &mut empty_waker_status_io,
+        )
+        .unwrap();
+        let empty_status_v: serde_json::Value =
+            serde_json::from_str(&empty_waker_status_io.output).unwrap();
+        assert!(empty_status_v["last_inbox_poll_unix"].is_null());
+
+        // 2. Even a 0-envelope direct inbox sync persists `last_direct_poll_unix` atomically!
+        assert_eq!(fx.sync_waker_inbox(&fx.waker_1, now).await, 0);
+        assert_eq!(
+            get_last_direct_poll_unix_readonly(&fx.waker_1.state_dir, &fx.group_id).unwrap(),
+            Some(now)
+        );
+        let mut polled_list_io = ScriptedWakeIo::non_interactive();
+        execute_wake_list_with_io(
+            &waker_ctx_json,
+            WakeListOptions {
+                pen: Some(fx.pen_slug.clone()),
+            },
+            now,
+            &mut polled_list_io,
+        )
+        .unwrap();
+        let polled_list_v: serde_json::Value =
+            serde_json::from_str(&polled_list_io.output).unwrap();
+        assert_eq!(polled_list_v["last_inbox_poll_unix"], now);
+
+        let mut polled_status_io = ScriptedWakeIo::non_interactive();
+        execute_wake_status_with_io(
+            &waker_ctx_json,
+            WakeStatusOptions {
+                pen: Some(fx.pen_slug.clone()),
+            },
+            now,
+            &mut polled_status_io,
+        )
+        .unwrap();
+        let polled_status_v: serde_json::Value =
+            serde_json::from_str(&polled_status_io.output).unwrap();
+        assert_eq!(polled_status_v["last_inbox_poll_unix"], now);
+
+        // 3. Bot publishes to waker_1 -> bot has 0 inbound bindings and 1 outbound `published_to`.
+        let mut pub_io = ScriptedWakeIo::non_interactive();
+        execute_wake_publish_with_io(
+            &bot_ctx,
+            WakePublishOptions {
+                pen: Some(fx.pen_slug.clone()),
+                to: vec!["@waker1/box1".to_owned()],
+                config_file: Some(cfg_path.clone()),
+            },
+            now + 5,
+            &mut pub_io,
+            None,
+        )
+        .await
+        .expect("bot publish succeeds");
+
+        // Bot human `wake list` MUST render `Published wake targets:` and MUST NOT say "No wake hooks configured".
+        let mut bot_list_human_io = ScriptedWakeIo::non_interactive();
+        execute_wake_list_with_io(
+            &bot_ctx,
+            WakeListOptions {
+                pen: Some(fx.pen_slug.clone()),
+            },
+            now + 5,
+            &mut bot_list_human_io,
+        )
+        .unwrap();
+        assert!(
+            bot_list_human_io.output.contains("Published wake targets:"),
+            "bot human list must render Published wake targets section:\n{}",
+            bot_list_human_io.output
+        );
+        assert!(
+            !bot_list_human_io.output.contains("No wake hooks configured"),
+            "bot human list must not say no wake hooks configured when published_to is non-empty:\n{}",
+            bot_list_human_io.output
+        );
+        assert!(bot_list_human_io.output.contains("@waker1/box1"));
+        assert!(bot_list_human_io.output.contains(&format!("https://{host}")));
+        assert_no_canaries("bot list human", &bot_list_human_io.output);
+
+        // Bot JSON `wake list` includes secret-free `published_to[]` + `last_inbox_poll_unix`.
+        let mut bot_list_json_io = ScriptedWakeIo::non_interactive();
+        execute_wake_list_with_io(
+            &bot_ctx_json,
+            WakeListOptions {
+                pen: Some(fx.pen_slug.clone()),
+            },
+            now + 5,
+            &mut bot_list_json_io,
+        )
+        .unwrap();
+        assert_no_canaries("bot list json", &bot_list_json_io.output);
+        let bot_list_v: serde_json::Value =
+            serde_json::from_str(&bot_list_json_io.output).unwrap();
+        assert_eq!(bot_list_v["bindings"].as_array().unwrap().len(), 0);
+        let published_arr = bot_list_v["published_to"].as_array().unwrap();
+        assert_eq!(published_arr.len(), 1);
+        let target = &published_arr[0];
+        let expected_waker_hex = fx.waker_1.pk_device.to_hex();
+        assert_eq!(target["waker_peer_id"], expected_waker_hex);
+        assert_eq!(target["waker_prefix"], &expected_waker_hex[..12]);
+        assert_eq!(target["handle"], "waker1");
+        assert_eq!(target["device_name"], "box1");
+        assert_eq!(target["url_host"], host);
+        assert_eq!(target["config_seq"], 1);
+        assert_eq!(target["published_at_unix"], now + 5);
+        assert!(bot_list_v["last_inbox_poll_unix"].is_null());
+
+        // 4. Waker syncs again at `now + 10` -> receives tag-5 config and advances `last_inbox_poll_unix`.
+        assert_eq!(fx.sync_waker_inbox(&fx.waker_1, now + 10).await, 1);
+        let mut waker_list_after_io = ScriptedWakeIo::non_interactive();
+        execute_wake_list_with_io(
+            &waker_ctx_json,
+            WakeListOptions {
+                pen: Some(fx.pen_slug.clone()),
+            },
+            now + 10,
+            &mut waker_list_after_io,
+        )
+        .unwrap();
+        assert_no_canaries("waker list json", &waker_list_after_io.output);
+        let waker_after_v: serde_json::Value =
+            serde_json::from_str(&waker_list_after_io.output).unwrap();
+        assert_eq!(waker_after_v["bindings"].as_array().unwrap().len(), 1);
+        assert_eq!(waker_after_v["published_to"].as_array().unwrap().len(), 0);
+        assert_eq!(waker_after_v["last_inbox_poll_unix"], now + 10);
+
+        let mut waker_status_after_io = ScriptedWakeIo::non_interactive();
+        execute_wake_status_with_io(
+            &waker_ctx_json,
+            WakeStatusOptions {
+                pen: Some(fx.pen_slug.clone()),
+            },
+            now + 10,
+            &mut waker_status_after_io,
+        )
+        .unwrap();
+        assert_no_canaries("waker status json", &waker_status_after_io.output);
+        let waker_status_v: serde_json::Value =
+            serde_json::from_str(&waker_status_after_io.output).unwrap();
+        assert_eq!(waker_status_v["last_inbox_poll_unix"], now + 10);
+
+        let mut waker_human_io = ScriptedWakeIo::non_interactive();
+        execute_wake_list_with_io(
+            &waker_ctx,
+            WakeListOptions {
+                pen: Some(fx.pen_slug.clone()),
+            },
+            now + 10,
+            &mut waker_human_io,
+        )
+        .unwrap();
+        assert!(!waker_human_io.output.contains("Published wake targets:"));
+        assert_no_canaries("waker list human", &waker_human_io.output);
     }
 }

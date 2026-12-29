@@ -365,7 +365,7 @@ pub(crate) fn validate_stream_tcp_target(
     }
     if !allow_sensitive_port && is_denied_game_port(port) {
         return Err(HostdError::Config(format!(
-            "stream TCP target port {port} is a privileged or D-92 sensitive port; pass --allow-sensitive-port explicitly to expose it"
+            "stream TCP target port {port} is a privileged or D-92 sensitive port; set allow_sensitive_port = true in hogman.toml to expose it"
         )));
     }
     Ok(SocketAddr::new(canonical_ip, port))

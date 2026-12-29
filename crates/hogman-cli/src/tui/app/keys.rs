@@ -305,6 +305,10 @@ pub(crate) fn resolve_copy_payload(state: &TuiState) -> Result<(String, String),
                     format!("request Key ID {}", sanitize_single_line(&fp)),
                 ))
             }
+            Ok(Some(DoorPanelRow::ActiveTransfer(xfr))) => Ok((
+                xfr.short_id.clone(),
+                format!("transfer ID {}", sanitize_single_line(&xfr.short_id)),
+            )),
             Err(_) => Err("Selection changed after refresh — move with j/k first.".to_owned()),
         },
     }
@@ -538,6 +542,22 @@ pub(crate) fn handle_key_event_at(
             trigger_open_door(state, now)
         }
         KeyCode::Char('c') if !modifiers.contains(KeyModifiers::CONTROL) => {
+            if state.focus == FocusPanel::DoorsRequests
+                && let Ok(Some(DoorPanelRow::ActiveTransfer(xfr))) = state.selected_door_row()
+            {
+                if xfr.direction == "inbound" {
+                    return KeyAction::CancelActiveTransfer {
+                        transfer_id_hex: xfr.transfer_id_hex,
+                        root_name: xfr.root_name,
+                    };
+                }
+                state.set_toast(
+                    LogLevel::Info,
+                    "Outbound transfers are cancelled from the sending terminal (Ctrl-C).",
+                    now,
+                );
+                return KeyAction::None;
+            }
             if reject_if_busy(state, now) {
                 return KeyAction::None;
             }
@@ -683,6 +703,10 @@ pub(crate) fn handle_key_event_at(
                         trigger_approve_request(state, now);
                         KeyAction::None
                     }
+                    Ok(Some(DoorPanelRow::ActiveTransfer(_))) => {
+                        state.set_right_tab(RightTab::Details);
+                        KeyAction::None
+                    }
                     Ok(Some(_)) => trigger_open_door(state, now),
                     Ok(None) => KeyAction::None,
                     Err(_) => {
@@ -805,6 +829,7 @@ pub(super) fn open_door_config_for_pen(state: &mut TuiState, pen_slug: &str, now
     state.open_modal_at(
         ModalState::OpenDoorConfig {
             pen_slug: pen.pen_slug,
+            local_is_owner: pen.local_is_owner,
             door_kind,
             ttl_preset: DoorTtlPreset::OneHour,
             error: None,
@@ -989,6 +1014,24 @@ fn trigger_approve_request(state: &mut TuiState, now: Instant) {
             input: ModalInput::default(),
             error: None,
         },
+        PendingRequestItem::AddOwnBackfill {
+            door_id_hex,
+            knock_id,
+            handle,
+            device_name,
+            fingerprint,
+            sas_code,
+        } => ModalState::ApproveOwnDeviceBackfill {
+            pen_slug: pen.pen_slug,
+            door_id_hex,
+            knock_id,
+            handle,
+            device_name,
+            fingerprint,
+            sas_code,
+            input: ModalInput::default(),
+            error: None,
+        },
         PendingRequestItem::OwnerDeviceAdd {
             msg_id_hex,
             authoritative_handle,
@@ -1023,6 +1066,44 @@ fn trigger_approve_request(state: &mut TuiState, now: Instant) {
             input: ModalInput::default(),
             error: None,
         },
+        PendingRequestItem::IncomingSend {
+            transfer_id_hex,
+            short_id,
+            pen_slug,
+            group_id_hex,
+            sender_handle,
+            sender_device,
+            sender_fingerprint,
+            root_name,
+            kind,
+            file_count,
+            total_bytes,
+            dest_preview,
+            expires_at_unix,
+        } => {
+            let (dest_dir, dest_error) = state
+                .incoming_send_offer_by_id(&transfer_id_hex)
+                .map(|o| (o.dest_dir.clone(), o.dest_error.clone()))
+                .unwrap_or((None, None));
+            ModalState::AcceptIncomingSend {
+                pen_slug,
+                group_id_hex,
+                transfer_id_hex,
+                short_id,
+                sender_handle,
+                sender_device,
+                sender_fingerprint,
+                root_name,
+                kind,
+                file_count,
+                total_bytes,
+                dest_preview,
+                dest_dir,
+                dest_error,
+                expires_at_unix,
+                error: None,
+            }
+        }
     };
     state.open_modal_at(modal, now);
 }
@@ -1153,16 +1234,14 @@ fn trigger_remove_share(state: &mut TuiState, now: Instant) {
     if share.kind == HostShareKind::Stream {
         let msg = if share.hosted_by_this_device {
             format!(
-                "Stream service '{}' is managed via `hogman listen --remove {}`.",
-                sanitize_single_line(&share.share_slug),
+                "Stream service '{}' is managed via hogman.toml + `hogman apply --prune`.",
                 sanitize_single_line(&share.share_slug),
             )
         } else {
             format!(
-                "Stream service '{}' is hosted on {} — remove it on that host via `hogman listen --remove {}`.",
+                "Stream service '{}' is hosted on {} — manage it on that host via hogman.toml + `hogman apply --prune`.",
                 sanitize_single_line(&share.share_slug),
                 sanitize_single_line(&share.host_device_name),
-                sanitize_single_line(&share.share_slug),
             )
         };
         state.set_toast(LogLevel::Warn, msg, now);

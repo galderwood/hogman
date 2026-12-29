@@ -978,6 +978,8 @@ async fn milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_and_revocation(
         },
         identity_headers: IdentityHeaderConfig::default(),
         set_cookie_guard: SetCookieGuardMode::Strip,
+        direct_only: false,
+        forwarded_headers: true,
     });
     if let Some(ref mut acme) = hostd_cfg.acme {
         acme.custom_root_pem_path = Some(pki.ca_pem_path.clone());

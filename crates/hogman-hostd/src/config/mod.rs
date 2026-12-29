@@ -45,15 +45,17 @@ pub use share::{
     UpstreamTarget, is_denied_game_port, parse_spki_sha256_pin, validate_upstream_target,
 };
 pub use shares_file::{
-    LOCAL_SHARES_FILE_VERSION, LocalShareKind, LocalShareSpec, LocalSharesFile,
-    MAX_HOSTD_PID_FILE_BYTES, MAX_LOCAL_SHARES_FILE_BYTES, PidFileGuard, pid_lock_path,
-    read_pid_file, read_strict_owner_file, read_strict_owner_file_optional, write_pid_file,
-    write_strict_owner_file,
+    HOSTD_RUNTIME_MODE_FILE_VERSION, HostdRuntimeModeFile, LOCAL_SHARES_FILE_VERSION,
+    LocalShareKind, LocalShareSpec, LocalSharesFile, MAX_HOSTD_PID_FILE_BYTES,
+    MAX_HOSTD_RUNTIME_MODE_FILE_BYTES, MAX_LOCAL_SHARES_FILE_BYTES, PidFileGuard, pid_lock_path,
+    pid_mode_path, read_pid_file, read_strict_owner_file, read_strict_owner_file_optional,
+    write_pid_file, write_pid_file_with_mode, write_strict_owner_file,
 };
 pub use streams_file::{
     LOCAL_STREAMS_FILE_VERSION, LocalStreamSpec, LocalStreamsFile, MAX_LOCAL_STREAMS_FILE_BYTES,
     MAX_PERSISTENT_STREAMS_PER_PEN, MAX_STREAM_ALLOWED_PEERS, default_streams_file_path,
 };
+pub(crate) use target_validation::{FolderRootIdentity, open_validated_folder_dir_with_identity};
 pub use target_validation::{
     TargetValidationPolicy, check_forbidden_self_target, open_validated_folder_dir,
     parse_game_protocol, validate_folder_target, validate_game_backend_addr, validate_game_target,

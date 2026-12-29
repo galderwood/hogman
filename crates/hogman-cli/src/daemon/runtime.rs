@@ -52,6 +52,13 @@ use super::events::{DaemonEventBus, PenEventSnapshot};
 use super::hosting::{
     EmbeddedHostHandle, SelfDialSlot, clear_pen_acme_certs_on_disk, stop_embedded_host,
 };
+use super::inbound_router::{
+    EphemeralReceiveGuard, PenInboundRouter, SendConnectionHandler,
+};
+#[cfg(unix)]
+use super::inbound_router::is_send_peer_authorized_in_state;
+#[cfg(unix)]
+use crate::send::manager::{AuthorizedSendPeerMeta, PenTransferManager, SendAuthorityChecker};
 #[cfg(unix)]
 use super::ipc::{BoundIpcSocket, UnixDaemonIpcServer};
 use super::lock_log::DaemonLockGuard;
@@ -76,6 +83,7 @@ pub(super) struct RunningPen {
     pub(super) head_seq: Arc<AtomicU64>,
     pub(super) allowed_relays: Vec<Url>,
     pub(super) self_dial_slot: SelfDialSlot,
+    pub(super) inbound_router: Arc<PenInboundRouter>,
     pub(super) stream_registry: Arc<StreamHostRegistry>,
     pub(super) dial_supervisor: Arc<DialSupervisor>,
     pub(super) api_dial_pool: Arc<ApiDialPool>,
@@ -105,6 +113,7 @@ impl Drop for RunningPen {
             sync_task.abort();
         }
         self.self_dial_slot.store(Arc::new(None));
+        self.inbound_router.shutdown_sync();
         self.stream_registry.cancel_all();
         drop(self.embedded_host.take());
         drop(self.proxy.take());
@@ -115,6 +124,8 @@ pub(crate) struct DaemonInner {
     pub(crate) config: DaemonConfig,
     pub(crate) store_lock: Arc<Mutex<()>>,
     pub(super) authority_cache: Arc<ValidatedAuthorityCache>,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(super) pen_config_reload_lock: Mutex<()>,
     pub(super) reconcile_lock: Mutex<()>,
     pub(super) hosting_lock: Mutex<()>,
     pub(super) reconcile_notify: Arc<Notify>,
@@ -122,6 +133,8 @@ pub(crate) struct DaemonInner {
     pub(super) dial_guard: DialGuard,
     pub(super) event_bus: DaemonEventBus,
     pub(super) wake_dispatcher: Arc<WakeDispatcher>,
+    #[cfg(unix)]
+    pub(super) transfer_manager: Arc<PenTransferManager>,
     pub(super) emitted_wake_rotation_warnings:
         std::sync::Mutex<HashSet<(GroupId, String, String, u64)>>,
     pub(super) pen_event_state: std::sync::Mutex<HashMap<GroupId, PenEventSnapshot>>,
@@ -205,10 +218,20 @@ impl DaemonInner {
             event_bus.clone(),
             cancel.child_token(),
         ));
+        #[cfg(unix)]
+        let transfer_manager = PenTransferManager::new(
+            state_dir.clone(),
+            event_bus.clone(),
+            Arc::new(DaemonSendAuthorityChecker {
+                state_dir: state_dir.clone(),
+                authority_cache: Arc::clone(&authority_cache),
+            }),
+        );
         Arc::new(Self {
             config: DaemonConfig::new(state_dir),
             store_lock: Arc::new(Mutex::new(())),
             authority_cache,
+            pen_config_reload_lock: Mutex::new(()),
             reconcile_lock: Mutex::new(()),
             hosting_lock: Mutex::new(()),
             reconcile_notify: Arc::new(Notify::new()),
@@ -216,6 +239,8 @@ impl DaemonInner {
             dial_guard: DialGuard::new(),
             event_bus,
             wake_dispatcher,
+            #[cfg(unix)]
+            transfer_manager,
             emitted_wake_rotation_warnings: std::sync::Mutex::new(HashSet::new()),
             pen_event_state: std::sync::Mutex::new(HashMap::new()),
             port_refcounts: std::sync::Mutex::new(HashMap::new()),
@@ -534,10 +559,24 @@ impl DaemonRuntime {
             event_bus.clone(),
             cancel.child_token(),
         ));
+        #[cfg(unix)]
+        let transfer_manager = PenTransferManager::new(
+            config.state_dir.clone(),
+            event_bus.clone(),
+            Arc::new(DaemonSendAuthorityChecker {
+                state_dir: config.state_dir.clone(),
+                authority_cache: Arc::clone(&authority_cache),
+            }),
+        );
+        #[cfg(unix)]
+        {
+            let _ = transfer_manager.sweep_all_expired_partials();
+        }
         let inner = Arc::new(DaemonInner {
             config,
             store_lock: Arc::new(Mutex::new(())),
             authority_cache,
+            pen_config_reload_lock: Mutex::new(()),
             reconcile_lock: Mutex::new(()),
             hosting_lock: Mutex::new(()),
             reconcile_notify: Arc::new(Notify::new()),
@@ -545,6 +584,8 @@ impl DaemonRuntime {
             dial_guard,
             event_bus,
             wake_dispatcher,
+            #[cfg(unix)]
+            transfer_manager,
             emitted_wake_rotation_warnings: std::sync::Mutex::new(HashSet::new()),
             pen_event_state: std::sync::Mutex::new(HashMap::new()),
             port_refcounts: std::sync::Mutex::new(HashMap::new()),
@@ -906,6 +947,58 @@ impl DaemonRuntime {
             .is_some_and(|p| p.embedded_host.as_ref().is_some_and(|h| h.is_running()))
     }
 
+    /// Sets persistent `ALPN_SEND` opt-in for `group_id` on its [`PenInboundRouter`].
+    pub async fn set_pen_send_enabled(&self, group_id: &GroupId, enabled: bool) -> anyhow::Result<()> {
+        let router = {
+            let pens = self.inner.active_pens.lock().await;
+            pens.get(group_id)
+                .map(|p| Arc::clone(&p.inbound_router))
+                .ok_or_else(|| anyhow::anyhow!("pen {} is not active", group_id.to_hex()))?
+        };
+        router.set_send_persistent_enabled(enabled)?;
+        Ok(())
+    }
+
+    /// Acquires an ephemeral foreground `ALPN_SEND` receive guard for `group_id`.
+    pub async fn acquire_pen_ephemeral_receive(
+        &self,
+        group_id: &GroupId,
+    ) -> anyhow::Result<EphemeralReceiveGuard> {
+        let router = {
+            let pens = self.inner.active_pens.lock().await;
+            pens.get(group_id)
+                .map(|p| Arc::clone(&p.inbound_router))
+                .ok_or_else(|| anyhow::anyhow!("pen {} is not active", group_id.to_hex()))?
+        };
+        Ok(router.acquire_ephemeral_receive())
+    }
+
+    /// Replaces the pluggable [`SendConnectionHandler`] on `group_id`'s [`PenInboundRouter`].
+    pub async fn set_pen_send_handler(
+        &self,
+        group_id: &GroupId,
+        handler: Arc<dyn SendConnectionHandler>,
+    ) -> anyhow::Result<()> {
+        let router = {
+            let pens = self.inner.active_pens.lock().await;
+            pens.get(group_id)
+                .map(|p| Arc::clone(&p.inbound_router))
+                .ok_or_else(|| anyhow::anyhow!("pen {} is not active", group_id.to_hex()))?
+        };
+        router.set_send_handler(handler);
+        Ok(())
+    }
+
+    /// Returns the number of currently active inbound `ALPN_SEND` connections for `group_id`.
+    pub async fn pen_active_send_connection_count(&self, group_id: &GroupId) -> Option<usize> {
+        self.inner
+            .active_pens
+            .lock()
+            .await
+            .get(group_id)
+            .map(|p| p.inbound_router.active_send_connection_count())
+    }
+
     /// Returns the daemon's live SSRF [`DialGuard`] (forbidden self-ports and Unix prefixes).
     pub fn dial_guard(&self) -> &DialGuard {
         &self.inner.dial_guard
@@ -914,6 +1007,12 @@ impl DaemonRuntime {
     /// Returns a handle to the daemon's bounded in-memory [`DaemonEventBus`].
     pub fn event_bus(&self) -> &DaemonEventBus {
         &self.inner.event_bus
+    }
+
+    /// Returns a handle to the daemon's P2P file transfer manager.
+    #[cfg(unix)]
+    pub fn transfer_manager(&self) -> &Arc<PenTransferManager> {
+        &self.inner.transfer_manager
     }
 
     /// Returns `true` iff the opt-in `<state_dir>/api/api.sock` server is running.
@@ -1468,8 +1567,14 @@ impl DaemonInner {
             running.self_dial_slot.store(Arc::new(None));
             running.stream_registry.cancel_all();
             if let Some(embedded_host) = running.embedded_host.take() {
-                stop_embedded_host(embedded_host, &running.self_dial_slot, &running.endpoint).await;
+                stop_embedded_host(
+                    embedded_host,
+                    &running.self_dial_slot,
+                    &running.inbound_router,
+                )
+                .await;
             }
+            running.inbound_router.shutdown().await;
             if let Some(proxy) = running.proxy.take() {
                 proxy.shutdown().await;
             }
@@ -1542,6 +1647,47 @@ impl DaemonInner {
                 *count -= 1;
             }
         }
+    }
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+struct DaemonSendAuthorityChecker {
+    state_dir: std::path::PathBuf,
+    authority_cache: Arc<ValidatedAuthorityCache>,
+}
+
+#[cfg(unix)]
+impl SendAuthorityChecker for DaemonSendAuthorityChecker {
+    fn verify_sender_authorized(
+        &self,
+        group_id: &GroupId,
+        sender_peer_id: &Ed25519PublicKey,
+    ) -> Option<AuthorizedSendPeerMeta> {
+        let store = ClientStore::open_readonly(self.state_dir.clone()).ok()?;
+        let rec = store.get_pen(group_id)?;
+        if !matches!(rec.status, PenLifecycleStatus::Active) {
+            return None;
+        }
+        let state = self
+            .authority_cache
+            .get_or_load_readonly(&store, rec)
+            .ok()??;
+        if !is_send_peer_authorized_in_state(&state, &rec.device_pubkey, sender_peer_id) {
+            return None;
+        }
+        let (sender_handle, sender_device_name) = rec
+            .directory
+            .as_ref()
+            .and_then(|d| d.members.get(sender_peer_id))
+            .map(|p| (Some(p.handle.clone()), Some(p.device_name.clone())))
+            .unwrap_or((None, None));
+        Some(AuthorizedSendPeerMeta {
+            pen_slug: rec.pen_slug.clone(),
+            owner_epoch: state.owner_epoch(),
+            sender_handle,
+            sender_device_name,
+        })
     }
 }
 

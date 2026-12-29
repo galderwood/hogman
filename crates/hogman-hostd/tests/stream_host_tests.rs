@@ -17,6 +17,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::net::SocketAddr;
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -317,6 +318,8 @@ fn dummy_web_share(port: u16) -> ShareConfig {
         },
         identity_headers: IdentityHeaderConfig::default(),
         set_cookie_guard: SetCookieGuardMode::Strip,
+        direct_only: false,
+        forwarded_headers: true,
     }
 }
 
@@ -2160,6 +2163,9 @@ async fn http_identity_headers_trailers_sse_idle_kick_101_and_raw_regression() {
             "X-Hogman-Handle: spoofed-handle\r\n",
             "X_Hogman_Extra: drop-underscore\r\n",
             "X-Forwarded-For: 1.2.3.4\r\n",
+            "X-Forwarded-Host: evil.example\r\n",
+            "X-Forwarded-Proto: http\r\n",
+            "X-Forwarded-Port: 80\r\n",
             "Forwarded: for=1.2.3.4\r\n",
             "X-Real-IP: 1.2.3.4\r\n",
             "Remote-User: root\r\n",
@@ -2212,6 +2218,9 @@ async fn http_identity_headers_trailers_sse_idle_kick_101_and_raw_regression() {
             "x-hogman-handle",
             "x_hogman_extra",
             "x-forwarded-for",
+            "x-forwarded-host",
+            "x-forwarded-proto",
+            "x-forwarded-port",
             "forwarded:",
             "x-real-ip",
             "remote-user",

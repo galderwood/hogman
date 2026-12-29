@@ -16,6 +16,7 @@ mod developer_api_config;
 mod dials;
 mod events;
 mod hosting;
+mod inbound_router;
 mod ipc;
 mod lock_log;
 mod pending;
@@ -83,24 +84,33 @@ pub use events::{DAEMON_EVENT_BUS_CAPACITY, DaemonEvent, DaemonEventBus, format_
 #[cfg(unix)]
 pub use ipc::{
     DaemonEventsIpcStream, DaemonGameIpcSession, DaemonIpcError, DaemonStreamBindSession,
-    DaemonStreamListenSession, DaemonStreamStdioSession, connect_game_via_daemon_ipc,
-    connect_stream_dial_bind_via_daemon_ipc, connect_stream_dial_stdio_via_daemon_ipc,
-    connect_stream_listen_via_daemon_ipc, list_dials_via_daemon_ipc,
-    list_stream_services_via_daemon_ipc, notify_wake_via_daemon_ipc, reload_dials_via_daemon_ipc,
-    reload_streams_via_daemon_ipc, subscribe_events_via_daemon_ipc,
+    DaemonStreamListenSession, DaemonStreamStdioSession, DaemonTransferIpcStream,
+    connect_game_via_daemon_ipc, connect_stream_dial_bind_via_daemon_ipc,
+    connect_stream_dial_stdio_via_daemon_ipc, connect_stream_listen_via_daemon_ipc,
+    list_dials_via_daemon_ipc, list_stream_services_via_daemon_ipc, notify_wake_via_daemon_ipc,
+    receive_accept_via_daemon_ipc, receive_clean_via_daemon_ipc, receive_decline_via_daemon_ipc,
+    receive_list_via_daemon_ipc, receive_listen_via_daemon_ipc, receive_set_enabled_via_daemon_ipc,
+    reload_dials_via_daemon_ipc, reload_pen_config_via_daemon_ipc, reload_streams_via_daemon_ipc,
+    start_send_via_daemon_ipc, subscribe_events_via_daemon_ipc, validate_pen_config_via_daemon_ipc,
 };
 pub use ipc::{
     DaemonIpcNotice, DaemonIpcRequest, DaemonIpcResponse, EventsConsumer, GameProtocolIpc,
-    IPC_SOCKET_FILE_NAME, MAX_CONCURRENT_DAEMON_GAME_TUNNELS, MAX_CONCURRENT_DAEMON_STREAM_DIALS,
+    IPC_SOCKET_FILE_NAME, MAX_CONCURRENT_DAEMON_GAME_TUNNELS, MAX_CONCURRENT_DAEMON_SEND_OUTBOUND,
+    MAX_CONCURRENT_DAEMON_SEND_RECEIVE, MAX_CONCURRENT_DAEMON_STREAM_DIALS,
     MAX_CONCURRENT_DAEMON_STREAM_LISTENERS, MAX_CONCURRENT_EVENTS_CLI_STREAMS,
-    MAX_CONCURRENT_INBOX_WATCH_STREAMS, MAX_GAME_IPC_DIRECT_ADDRS, MAX_IPC_REQUEST_BYTES,
-    MAX_STREAM_LISTEN_ALLOWED_PEERS, MAX_WAKE_NOTIFY_DEVICES, StreamServiceListEntry,
-    default_ipc_socket_path,
+    MAX_CONCURRENT_INBOX_WATCH_STREAMS, MAX_CONCURRENT_TUI_EVENT_STREAMS,
+    MAX_GAME_IPC_DIRECT_ADDRS, MAX_IPC_REQUEST_BYTES, MAX_STREAM_LISTEN_ALLOWED_PEERS,
+    MAX_WAKE_NOTIFY_DEVICES, StreamServiceListEntry, default_ipc_socket_path,
 };
 pub use hosting::DEFAULT_SHARES_WATCH_INTERVAL;
+pub use inbound_router::{
+    DEFAULT_PEN_MAX_INBOUND_CONNECTIONS, DecliningSendHandler, EphemeralReceiveGuard,
+    InboundSendContext, MAX_CONCURRENT_SEND_CONNS_PER_PEER, PenInboundRouter,
+    SendConnectionHandler, is_send_peer_authorized_in_state,
+};
 pub use lock_log::{
     DAEMON_LOCK_FILE_NAME, DAEMON_LOG_FILE_NAME, DEFAULT_DAEMON_LOG_MAX_BYTES, DaemonLockGuard,
-    RotatingDaemonLog, is_daemon_lock_held,
+    RotatingDaemonLog, is_daemon_lock_held, is_daemon_running,
 };
 pub use resolver::{
     DynamicShareHostResolver, LivePenRouteTable, MAX_DAEMON_GOSSIP_ENTRIES,

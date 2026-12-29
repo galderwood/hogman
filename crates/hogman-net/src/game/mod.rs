@@ -16,7 +16,8 @@
 //!   `1 <= total <= 16`, `chunk_cap = min(mds.saturating_sub(6), 1140)`, and an O(1)
 //!   bounded 64-slot / 256 KiB ring reassembler with 250 ms expiry.
 
-mod direct;
+pub(crate) mod direct;
+mod direct_monitor;
 mod framing;
 
 #[cfg(test)]
@@ -33,6 +34,9 @@ pub use direct::{
     game_connect_options, game_transport_config, is_direct_selected, reconnect_game_direct_only,
     should_close_on_ip_path_closed, should_close_on_selected_path, wait_for_direct_path,
     watch_direct_only,
+};
+pub use direct_monitor::{
+    DirectOnlyDenied, DirectOnlyGuard, DirectPathMonitor, WEB_DIRECT_ONLY_STOP_CODE,
 };
 pub use framing::{
     REASSEMBLER_EXPIRY, REASSEMBLER_MAX_BYTES, REASSEMBLER_MAX_SLOTS, UdpFragmenter,

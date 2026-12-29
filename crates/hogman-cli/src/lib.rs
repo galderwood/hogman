@@ -12,12 +12,14 @@ pub mod daemon;
 pub mod dev_guard;
 pub mod doctor;
 pub mod game_client;
+pub mod manifest;
 pub mod native_host;
 pub mod net_bind;
 pub mod ops;
 pub mod pac;
 pub mod peer_uid;
 pub mod registry_client;
+pub mod send;
 pub mod service;
 pub mod state;
 pub mod stream_forward;
@@ -187,22 +189,43 @@ fn print_cli_error(err: &anyhow::Error) {
 
 /// Default `tracing_subscriber::EnvFilter` directive for `hogman daemon` when `RUST_LOG`
 /// is unset (`FRIC-022`): keeps general daemon logs at `warn` while enabling opt-in
-/// `hogman::stream_request` logs (`hogman listen --persist --log-requests`) at `info`.
+/// `hogman::stream_request` logs (`log_requests = true` in `hogman.toml`) at `info`.
 pub const DEFAULT_DAEMON_TRACING_FILTER: &str = "warn,hogman::stream_request=info";
+
+/// Default `tracing_subscriber::EnvFilter` directive for `--verbose` CLI commands when
+/// `RUST_LOG` is unset (`FRIC-035`).
+pub const VERBOSE_CLI_TRACING_FILTER: &str =
+    "warn,hogman_cli=debug,hogman_net=debug,hogman_hostd=debug";
+
+/// Default `tracing_subscriber::EnvFilter` directive for `hogman --verbose daemon` when
+/// `RUST_LOG` is unset (`FRIC-035`).
+pub const VERBOSE_DAEMON_TRACING_FILTER: &str =
+    "warn,hogman_cli=debug,hogman_net=debug,hogman_hostd=debug,hogman::stream_request=info";
 
 /// Builds the default [`EnvFilter`] for `hogman daemon` when `RUST_LOG` is unset.
 pub fn default_daemon_env_filter() -> EnvFilter {
     EnvFilter::new(DEFAULT_DAEMON_TRACING_FILTER)
 }
 
-fn init_cli_tracing(is_daemon: bool) {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        if is_daemon {
-            default_daemon_env_filter()
-        } else {
-            EnvFilter::new("warn")
-        }
-    });
+/// Returns the default `tracing_subscriber::EnvFilter` directive string for `(is_daemon, verbose)`
+/// when `RUST_LOG` is unset (`FRIC-022`, `FRIC-035`).
+pub fn default_cli_tracing_directive(is_daemon: bool, verbose: bool) -> &'static str {
+    match (is_daemon, verbose) {
+        (true, true) => VERBOSE_DAEMON_TRACING_FILTER,
+        (true, false) => DEFAULT_DAEMON_TRACING_FILTER,
+        (false, true) => VERBOSE_CLI_TRACING_FILTER,
+        (false, false) => "warn",
+    }
+}
+
+/// Builds the default [`EnvFilter`] for CLI / daemon invocations when `RUST_LOG` is unset.
+pub fn default_cli_env_filter(is_daemon: bool, verbose: bool) -> EnvFilter {
+    EnvFilter::new(default_cli_tracing_directive(is_daemon, verbose))
+}
+
+fn init_cli_tracing(is_daemon: bool, verbose: bool) {
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| default_cli_env_filter(is_daemon, verbose));
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_writer(tui::tracing_sink::TuiAwareMakeWriter)
@@ -219,7 +242,7 @@ async fn async_entrypoint(raw_args: Vec<OsString>) -> ExitCode {
     if let Some((argv0, rest)) = raw_args.split_first()
         && native_host::is_native_host_argv0(argv0)
     {
-        init_cli_tracing(false);
+        init_cli_tracing(false, false);
         if let Err(err) = Box::pin(cli::run_native_host_multicall(rest)).await {
             print_cli_error(&err);
             return ExitCode::FAILURE;
@@ -240,7 +263,10 @@ async fn async_entrypoint(raw_args: Vec<OsString>) -> ExitCode {
             return ExitCode::from(u8::try_from(code).unwrap_or(1));
         }
     };
-    init_cli_tracing(matches!(parsed.command, cli::Commands::Daemon { .. }));
+    init_cli_tracing(
+        matches!(parsed.command, cli::Commands::Daemon { .. }),
+        parsed.verbose,
+    );
     if let Err(err) = Box::pin(cli::run_cli(parsed)).await {
         print_cli_error(&err);
         return ExitCode::FAILURE;
@@ -493,6 +519,102 @@ mod entrypoint_tests {
         assert!(
             out.contains("visible general daemon warn"),
             "general daemon WARN must be emitted under default daemon filter: {out:?}"
+        );
+    }
+
+    #[test]
+    fn fric035_verbose_tracing_filter_enables_hogman_debug_and_preserves_daemon_stream_request() {
+        use std::io;
+        use std::sync::{Arc, Mutex};
+
+        use tracing_subscriber::fmt::MakeWriter;
+
+        #[derive(Clone)]
+        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+
+        struct BufWriter(Arc<Mutex<Vec<u8>>>);
+
+        impl io::Write for BufWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl<'a> MakeWriter<'a> for SharedBuf {
+            type Writer = BufWriter;
+            fn make_writer(&'a self) -> Self::Writer {
+                BufWriter(Arc::clone(&self.0))
+            }
+        }
+
+        assert_eq!(default_cli_tracing_directive(false, false), "warn");
+        assert_eq!(
+            default_cli_tracing_directive(true, false),
+            DEFAULT_DAEMON_TRACING_FILTER
+        );
+        assert_eq!(
+            default_cli_tracing_directive(false, true),
+            VERBOSE_CLI_TRACING_FILTER
+        );
+        assert_eq!(
+            default_cli_tracing_directive(true, true),
+            VERBOSE_DAEMON_TRACING_FILTER
+        );
+
+        let cli_buf = Arc::new(Mutex::new(Vec::new()));
+        let cli_sub = tracing_subscriber::fmt()
+            .with_env_filter(default_cli_env_filter(false, true))
+            .with_ansi(false)
+            .with_writer(SharedBuf(Arc::clone(&cli_buf)))
+            .finish();
+
+        tracing::subscriber::with_default(cli_sub, || {
+            tracing::debug!(target: "hogman_cli::game_client", "cli debug visible");
+            tracing::debug!(target: "hogman_net::game::direct", "net debug visible");
+            tracing::debug!(target: "hogman_hostd::game_host", "hostd debug visible");
+            tracing::debug!(target: "iroh::net", "third party debug suppressed");
+            tracing::warn!(target: "iroh::net", "third party warn visible");
+        });
+
+        let cli_out = String::from_utf8(cli_buf.lock().unwrap().clone()).unwrap();
+        assert!(cli_out.contains("cli debug visible"), "{cli_out}");
+        assert!(cli_out.contains("net debug visible"), "{cli_out}");
+        assert!(cli_out.contains("hostd debug visible"), "{cli_out}");
+        assert!(!cli_out.contains("third party debug suppressed"), "{cli_out}");
+        assert!(cli_out.contains("third party warn visible"), "{cli_out}");
+
+        let daemon_buf = Arc::new(Mutex::new(Vec::new()));
+        let daemon_sub = tracing_subscriber::fmt()
+            .with_env_filter(default_cli_env_filter(true, true))
+            .with_ansi(false)
+            .with_writer(SharedBuf(Arc::clone(&daemon_buf)))
+            .finish();
+
+        tracing::subscriber::with_default(daemon_sub, || {
+            tracing::debug!(target: "hogman_net::game::direct", "daemon net debug visible");
+            tracing::info!(target: "hogman::stream_request", "daemon stream request info visible");
+        });
+
+        let daemon_out = String::from_utf8(daemon_buf.lock().unwrap().clone()).unwrap();
+        assert!(daemon_out.contains("daemon net debug visible"), "{daemon_out}");
+        assert!(
+            daemon_out.contains("daemon stream request info visible"),
+            "{daemon_out}"
+        );
+
+        // Verify `--verbose` help wording warns that output includes pen and peer IDs.
+        let root_help = <cli::Cli as clap::CommandFactory>::command()
+            .render_help()
+            .to_string();
+        assert!(
+            root_help.contains("--verbose")
+                && root_help.contains("pen and peer IDs")
+                && root_help.contains("publicly"),
+            "`hogman --help` must warn that --verbose output includes pen and peer IDs:\n{root_help}"
         );
     }
 }

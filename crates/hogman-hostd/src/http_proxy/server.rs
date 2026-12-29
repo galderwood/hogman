@@ -1,15 +1,16 @@
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use hogman_dag::Ed25519PublicKey;
+use hogman_net::game::{DIRECT_BARRIER_TIMEOUT, WEB_DIRECT_ONLY_STOP_CODE};
 use hogman_net::preamble::WebStreamPreamble;
 use hogman_net::transport::{NetRecvStream, NetSendStream};
-use http::{Request, Response, StatusCode};
+use http::{Request, Response, StatusCode, Version};
 use hyper::body::Incoming;
 use hyper::server::conn::{http1 as server_http1, http2 as server_http2};
 use hyper::service::service_fn;
@@ -17,23 +18,29 @@ use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rustls::RootCertStore;
 use rustls_pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
 use super::headers::{
-    enforce_set_cookie_guard, extract_url_host_port, harden_response_headers,
-    hardened_text_response, verify_triple_lock,
+    direct_only_503_response, enforce_set_cookie_guard, extract_url_host_port,
+    harden_response_headers, hardened_text_response, verify_triple_lock,
 };
+use super::path_ctx::{WebConnectionPathContext, WebStreamPathContext};
 use super::stream::{
     BridgeTaskCounterGuard, CancelOnDrop, CancellableIrohBiStream, CancellableStream,
+    RecvStopHandle,
 };
 use super::tls::{ShareCertResolver, build_tls_acceptor, build_upstream_tls_connector};
-use crate::acl::{AclController, AclScope, HOSTD_CLOSE_CODE_REVOKED, SessionCancellationGuard};
+use crate::acl::{
+    AclController, AclScope, HOSTD_CLOSE_CODE_DIRECT_LOST, HOSTD_CLOSE_CODE_REVOKED,
+    SessionCancellationGuard,
+};
 use crate::config::{
     DEFAULT_HTTP_HEADER_TIMEOUT, DEFAULT_MAX_REQUESTS_PER_SHARE, DEFAULT_MAX_STREAMS_PER_PEER,
-    DEFAULT_TLS_HANDSHAKE_TIMEOUT, SetCookieGuardMode, ShareConfig, UpstreamTarget,
+    DEFAULT_TLS_HANDSHAKE_TIMEOUT, FolderRootIdentity, SetCookieGuardMode, ShareConfig,
+    UpstreamTarget,
 };
 use crate::folder::{ConfinedFolderServer, HostdBody};
 use crate::sidecar::{UnixPeerCredPolicy, UnixSocketAccessMode};
@@ -106,14 +113,42 @@ pub(super) enum PreparedBackend {
     StaticFolder(Arc<ConfinedFolderServer>),
 }
 
+/// Complete structural key identifying one live HTTP/Folder route configuration.
+///
+/// Used by [`HttpProxyServer::commit_prepared_shares`] to carry over `Arc<ShareRoute>`
+/// (preserving `route_cancel`, concurrency permits, and `ConfinedFolderServer`) on no-op
+/// reloads while invalidating and cancelling `prev_route.route_cancel` whenever ANY field
+/// changes — including `direct_only`, policy flags, on-disk CA PEM bytes, or Unix folder
+/// `(dev, ino)` identity after delete-and-recreate at the same path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ShareRouteKey {
+    pub(crate) share: ShareConfig,
+    pub(crate) upstream_policy: UpstreamPolicy,
+    pub(crate) upstream_ca_pem_hash: Option<[u8; 32]>,
+    pub(crate) max_requests_per_share: usize,
+    pub(crate) folder_root_identity: Option<FolderRootIdentity>,
+}
+
 pub(super) struct ShareRoute {
     pub(super) fqdn: String,
+    pub(crate) route_key: ShareRouteKey,
     pub(super) scope: AclScope,
     pub(super) backend: PreparedBackend,
     pub(super) upstream_policy: UpstreamPolicy,
     pub(super) identity_headers: IdentityHeaderConfig,
     pub(super) set_cookie_guard: SetCookieGuardMode,
+    pub(super) direct_only: bool,
+    pub(super) forwarded_headers: bool,
+    pub(crate) route_cancel: CancellationToken,
     pub(super) concurrency: Arc<Semaphore>,
+}
+
+/// Active cancellation bindings pushed from `handle_http_request` into the per-stream
+/// `bridge_task` once a request passes `direct_only` enforcement and is dispatched.
+#[derive(Clone, Default)]
+struct StreamGuardBindings {
+    route_cancel: Option<CancellationToken>,
+    direct_loss_cancel: Option<CancellationToken>,
 }
 
 /// Pre-validated, pre-opened HTTP/HTTPS/Unix/StaticFolder routing table ready to be
@@ -164,10 +199,12 @@ pub struct HttpProxyServer {
     pub(super) tls_acceptor: TlsAcceptor,
     pub(super) cert_resolver: Arc<ShareCertResolver>,
     pub(super) routes: ArcSwap<HashMap<String, Arc<ShareRoute>>>,
+    route_write_lock: Mutex<()>,
     pub(super) peer_semaphores: Arc<DashMap<Ed25519PublicKey, Arc<Semaphore>>>,
     pub(super) config: HttpProxyConfig,
     pub(super) upstream_response_header_timeout: Duration,
     pub(super) upstream_ws_upgrade_timeout: Duration,
+    pub(super) direct_only_barrier_timeout: Duration,
     pub(super) default_upstream_roots: Arc<RootCertStore>,
     pub(super) active_bridge_tasks: Arc<AtomicUsize>,
 }
@@ -205,10 +242,12 @@ impl HttpProxyServer {
             tls_acceptor,
             cert_resolver,
             routes: ArcSwap::from_pointee(HashMap::new()),
+            route_write_lock: Mutex::new(()),
             peer_semaphores: Arc::new(DashMap::new()),
             config,
             upstream_response_header_timeout: DEFAULT_UPSTREAM_RESPONSE_HEADER_TIMEOUT,
             upstream_ws_upgrade_timeout: DEFAULT_UPSTREAM_WS_UPGRADE_TIMEOUT,
+            direct_only_barrier_timeout: DIRECT_BARRIER_TIMEOUT,
             default_upstream_roots: Arc::new(default_upstream_roots),
             active_bridge_tasks: Arc::new(AtomicUsize::new(0)),
         }))
@@ -246,6 +285,41 @@ impl HttpProxyServer {
         self.routes.load().len()
     }
 
+    #[cfg(test)]
+    pub(super) fn new_with_direct_timeout_for_test(
+        acl: Arc<AclController>,
+        cert_resolver: Arc<ShareCertResolver>,
+        config: HttpProxyConfig,
+        default_upstream_roots: RootCertStore,
+        direct_only_barrier_timeout: Duration,
+    ) -> Result<Arc<Self>> {
+        let mut srv = Arc::try_unwrap(Self::new(
+            acl,
+            cert_resolver,
+            config,
+            default_upstream_roots,
+        )?)
+        .expect("fresh HttpProxyServer Arc has refcount 1");
+        srv.direct_only_barrier_timeout = direct_only_barrier_timeout;
+        Ok(Arc::new(srv))
+    }
+
+    #[cfg(test)]
+    pub(super) fn route_concurrency_available_for_test(&self, fqdn: &str) -> Option<usize> {
+        self.routes
+            .load()
+            .get(&fqdn.trim().to_ascii_lowercase())
+            .map(|r| r.concurrency.available_permits())
+    }
+
+    #[cfg(test)]
+    pub(super) fn route_cancel_token_for_test(&self, fqdn: &str) -> Option<CancellationToken> {
+        self.routes
+            .load()
+            .get(&fqdn.trim().to_ascii_lowercase())
+            .map(|r| r.route_cancel.clone())
+    }
+
     /// Returns `true` if a share route is currently loaded for `fqdn`.
     pub fn has_route(&self, fqdn: &str) -> bool {
         self.routes
@@ -262,16 +336,20 @@ impl HttpProxyServer {
         let fqdn = share.fqdn.trim().to_ascii_lowercase();
         let scope = AclScope::from(&share.scope);
 
-        let backend = match &share.target {
+        let (backend, upstream_ca_pem_hash, folder_root_identity) = match &share.target {
             UpstreamTarget::Http { url, upstream_host } => {
                 let (host, port, default_host_hdr) = extract_url_host_port(url, 80)?;
                 let allow_loopback_target = is_configured_loopback_host(&host);
-                PreparedBackend::Http {
-                    host,
-                    port,
-                    upstream_host_header: upstream_host.clone().unwrap_or(default_host_hdr),
-                    allow_loopback_target,
-                }
+                (
+                    PreparedBackend::Http {
+                        host,
+                        port,
+                        upstream_host_header: upstream_host.clone().unwrap_or(default_host_hdr),
+                        allow_loopback_target,
+                    },
+                    None,
+                    None,
+                )
             }
             UpstreamTarget::Https {
                 url,
@@ -286,19 +364,23 @@ impl HttpProxyServer {
                 let server_name = ServerName::try_from(tls_name_str.to_owned()).map_err(|_| {
                     HostdError::Config(format!("invalid upstream TLS server name {tls_name_str:?}"))
                 })?;
-                let tls_connector = build_upstream_tls_connector(
+                let (tls_connector, ca_pem_hash) = build_upstream_tls_connector(
                     upstream_ca_pem.as_deref(),
                     upstream_cert_sha256.as_deref(),
                     &self.default_upstream_roots,
                 )?;
-                PreparedBackend::Https {
-                    host,
-                    port,
-                    upstream_host_header: upstream_host.clone().unwrap_or(default_host_hdr),
-                    server_name,
-                    tls_connector,
-                    allow_loopback_target,
-                }
+                (
+                    PreparedBackend::Https {
+                        host,
+                        port,
+                        upstream_host_header: upstream_host.clone().unwrap_or(default_host_hdr),
+                        server_name,
+                        tls_connector,
+                        allow_loopback_target,
+                    },
+                    ca_pem_hash,
+                    None,
+                )
             }
             UpstreamTarget::UnixSocket {
                 path,
@@ -308,12 +390,16 @@ impl HttpProxyServer {
             } => {
                 peer_cred_policy.validate()?;
                 self.config.dial_guard.check_unix_socket_path(path)?;
-                PreparedBackend::UnixSocket {
-                    path: path.clone(),
-                    upstream_host_header: upstream_host.clone().unwrap_or_else(|| fqdn.clone()),
-                    access_mode: *access_mode,
-                    peer_cred_policy: *peer_cred_policy,
-                }
+                (
+                    PreparedBackend::UnixSocket {
+                        path: path.clone(),
+                        upstream_host_header: upstream_host.clone().unwrap_or_else(|| fqdn.clone()),
+                        access_mode: *access_mode,
+                        peer_cred_policy: *peer_cred_policy,
+                    },
+                    None,
+                    None,
+                )
             }
             UpstreamTarget::StaticFolder {
                 root_dir,
@@ -328,20 +414,39 @@ impl HttpProxyServer {
                     *trusted_site,
                     folder_policy,
                 )?;
-                PreparedBackend::StaticFolder(Arc::new(folder))
+                let root_identity = folder.root_identity();
+                (
+                    PreparedBackend::StaticFolder(Arc::new(folder)),
+                    None,
+                    Some(root_identity),
+                )
             }
             UpstreamTarget::Game { .. } => {
                 return Ok(None);
             }
         };
 
+        let mut normalized_share = share.clone();
+        normalized_share.fqdn = fqdn.clone();
+        let route_key = ShareRouteKey {
+            share: normalized_share,
+            upstream_policy,
+            upstream_ca_pem_hash,
+            max_requests_per_share: self.config.max_requests_per_share,
+            folder_root_identity,
+        };
+
         let route = Arc::new(ShareRoute {
             fqdn: fqdn.clone(),
+            route_key,
             scope,
             backend,
             upstream_policy,
             identity_headers: share.identity_headers,
             set_cookie_guard: share.set_cookie_guard,
+            direct_only: share.direct_only,
+            forwarded_headers: share.forwarded_headers,
+            route_cancel: CancellationToken::new(),
             concurrency: Arc::new(Semaphore::new(self.config.max_requests_per_share)),
         });
         Ok(Some((fqdn, route)))
@@ -365,19 +470,54 @@ impl HttpProxyServer {
         Ok(PreparedHttpShareTable { routes })
     }
 
-    /// Atomically swaps `prepared` into the live routing table and removes TLS certificates
-    /// for any FQDNs that were present previously and are no longer served.
+    /// Atomically swaps `prepared` into the live routing table:
+    /// - Reuses `Arc::clone(prev_route)` whenever `prev_route.route_key == next_route.route_key`
+    ///   (carrying over `route_cancel`, concurrency permits, and `ConfinedFolderServer` on no-op reloads).
+    /// - Cancels `prev_route.route_cancel` for any route that was removed or whose [`ShareRouteKey`]
+    ///   changed (e.g. `direct_only`, policy flags, CA PEM bytes, or folder `(dev, ino)`).
+    /// - Removes TLS certificates for FQDNs that are no longer served.
     ///
     /// Returns the list of removed HTTP/Folder share FQDNs.
     pub fn commit_prepared_shares(&self, prepared: PreparedHttpShareTable) -> Vec<String> {
-        let next = Arc::new(prepared.routes);
-        let prev = self.routes.swap(Arc::clone(&next));
-        let mut removed = Vec::new();
-        for fqdn in prev.keys() {
-            if !next.contains_key(fqdn) {
-                self.cert_resolver.remove_cert(fqdn);
-                removed.push(fqdn.clone());
+        let (removed, cancelled_routes) = {
+            let _guard = self
+                .route_write_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let prev = self.routes.load_full();
+            let mut merged = HashMap::with_capacity(prepared.routes.len());
+            let mut cancelled_routes = Vec::new();
+
+            for (fqdn, next_route) in prepared.routes {
+                if let Some(prev_route) = prev.get(&fqdn)
+                    && prev_route.route_key == next_route.route_key
+                {
+                    merged.insert(fqdn, Arc::clone(prev_route));
+                } else {
+                    if let Some(prev_route) = prev.get(&fqdn) {
+                        cancelled_routes.push(Arc::clone(prev_route));
+                    }
+                    merged.insert(fqdn, next_route);
+                }
             }
+
+            let mut removed = Vec::new();
+            for (fqdn, prev_route) in prev.iter() {
+                if !merged.contains_key(fqdn) {
+                    removed.push(fqdn.clone());
+                    cancelled_routes.push(Arc::clone(prev_route));
+                }
+            }
+
+            self.routes.store(Arc::new(merged));
+            (removed, cancelled_routes)
+        };
+
+        for fqdn in &removed {
+            self.cert_resolver.remove_cert(fqdn);
+        }
+        for prev_route in cancelled_routes {
+            prev_route.route_cancel.cancel();
         }
         removed
     }
@@ -405,23 +545,46 @@ impl HttpProxyServer {
         else {
             return Ok(());
         };
-        self.routes.rcu(|current| {
-            let mut next = (**current).clone();
-            next.insert(fqdn.clone(), Arc::clone(&route));
-            next
-        });
+        let prev_to_cancel = {
+            let _guard = self
+                .route_write_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let prev = self.routes.load_full();
+            let mut next = (*prev).clone();
+            if let Some(existing) = prev.get(&fqdn)
+                && existing.route_key == route.route_key
+            {
+                return Ok(());
+            }
+            let replaced = next.insert(fqdn, route);
+            self.routes.store(Arc::new(next));
+            replaced
+        };
+        if let Some(prev_route) = prev_to_cancel {
+            prev_route.route_cancel.cancel();
+        }
         Ok(())
     }
 
-    /// Removes a share route and its certificate.
+    /// Removes a share route and its certificate, cancelling active sessions on that route.
     pub fn remove_share(&self, fqdn: &str) {
         let key = fqdn.trim().to_ascii_lowercase();
-        self.routes.rcu(|current| {
-            let mut next = (**current).clone();
-            next.remove(&key);
-            next
-        });
+        let removed_route = {
+            let _guard = self
+                .route_write_lock
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let prev = self.routes.load_full();
+            let mut next = (*prev).clone();
+            let removed = next.remove(&key);
+            self.routes.store(Arc::new(next));
+            removed
+        };
         self.cert_resolver.remove_cert(&key);
+        if let Some(prev_route) = removed_route {
+            prev_route.route_cancel.cancel();
+        }
     }
 
     pub(super) fn acquire_peer_permit(&self, peer: Ed25519PublicKey) -> Result<PeerStreamPermit> {
@@ -455,14 +618,56 @@ impl HttpProxyServer {
         }
     }
 
-    /// Handles one in-process `tokio::io::duplex` self-dial `ALPN_WEB` stream carrying a
+    /// Handles one in-process `tokio::io::duplex` self-dial `ALPN_WEB` stream with
+    /// `WebStreamPathContext::AlwaysDirect`. Strictly `pub(crate)` so
+    /// [`crate::HostdServer::handle_self_dial_web_stream`] remains the sole public self-dial
+    /// entry point (which pins `peer_pubkey` to `self.endpoint.local_peer_id()`).
+    pub(crate) async fn handle_self_dial_duplex_web_stream(
+        self: &Arc<Self>,
+        peer_pubkey: Ed25519PublicKey,
+        stream: tokio::io::DuplexStream,
+        stream_cancel: CancellationToken,
+    ) -> Result<()> {
+        self.handle_duplex_web_stream_with_path_ctx(
+            peer_pubkey,
+            stream,
+            stream_cancel,
+            WebStreamPathContext::AlwaysDirect,
+        )
+        .await
+    }
+
+    /// Handles one in-process `tokio::io::duplex` `ALPN_WEB` stream carrying a
     /// [`WebStreamPreamble`] followed by full single-SAN TLS 1.3 + RFC 9113 Triple-Lock +
     /// `AclController` + `Set-Cookie` guard + ingress header sanitization (zero bypass).
+    ///
+    /// Security invariant: remains `#[doc(hidden)] pub` strictly for `hogman-hostd`
+    /// integration tests (`tests/embedded_hostd_tests.rs`) that exercise [`HttpProxyServer`]
+    /// with synthetic peer keys; uses `WebStreamPathContext::Unknown` (fail-closed `503` for
+    /// `direct_only = true`) so [`crate::HostdServer::handle_self_dial_web_stream`] is the
+    /// sole public self-dial entry point.
+    #[doc(hidden)]
     pub async fn handle_duplex_web_stream(
+        self: &Arc<Self>,
+        peer_pubkey: Ed25519PublicKey,
+        stream: tokio::io::DuplexStream,
+        stream_cancel: CancellationToken,
+    ) -> Result<()> {
+        self.handle_duplex_web_stream_with_path_ctx(
+            peer_pubkey,
+            stream,
+            stream_cancel,
+            WebStreamPathContext::Unknown,
+        )
+        .await
+    }
+
+    async fn handle_duplex_web_stream_with_path_ctx(
         self: &Arc<Self>,
         peer_pubkey: Ed25519PublicKey,
         mut stream: tokio::io::DuplexStream,
         stream_cancel: CancellationToken,
+        path_ctx: WebStreamPathContext,
     ) -> Result<()> {
         let peer_permit = self.acquire_peer_permit(peer_pubkey)?;
 
@@ -493,12 +698,36 @@ impl HttpProxyServer {
 
         let cancellable =
             CancellableStream::new(stream, stream_cancel.clone(), HOSTD_CLOSE_CODE_REVOKED);
+        let reset_code_slot = cancellable.reset_code_slot();
         self.serve_tls_stream_inner(
             peer_pubkey,
             preamble.target_fqdn,
             cancellable,
             stream_cancel,
             peer_permit,
+            path_ctx,
+            None,
+            reset_code_slot,
+        )
+        .await
+    }
+
+    /// Handles one framed `ALPN_WEB` `iroh` bidirectional stream (`WebStreamPreamble`
+    /// followed by single-SAN TLS + HTTP/1.1 / HTTP/2 / `wss://`) using the shared
+    /// per-connection [`WebConnectionPathContext`] instantiated once in
+    /// `HostdServer::dispatch_connection`.
+    pub(crate) async fn handle_iroh_web_stream_with_path_context(
+        self: &Arc<Self>,
+        peer_pubkey: Ed25519PublicKey,
+        web_path_ctx: Arc<WebConnectionPathContext>,
+        send: NetSendStream,
+        recv: NetRecvStream,
+    ) -> Result<()> {
+        self.handle_iroh_web_stream_inner(
+            peer_pubkey,
+            WebStreamPathContext::Iroh(web_path_ctx),
+            send,
+            recv,
         )
         .await
     }
@@ -509,9 +738,23 @@ impl HttpProxyServer {
     /// Automatically ingests any self-verifying Layer-0 gossip entries carried in the
     /// stream preamble BEFORE checking ACL, and wires revocation cancellation directly
     /// to `send.reset()` / `recv.stop()`.
+    ///
+    /// Note: callers without a per-connection `WebConnectionPathContext` enter with
+    /// `WebStreamPathContext::Unknown` and fail closed with `503` for `direct_only = true` shares.
     pub async fn handle_iroh_web_stream(
         self: &Arc<Self>,
         peer_pubkey: Ed25519PublicKey,
+        send: NetSendStream,
+        recv: NetRecvStream,
+    ) -> Result<()> {
+        self.handle_iroh_web_stream_inner(peer_pubkey, WebStreamPathContext::Unknown, send, recv)
+            .await
+    }
+
+    async fn handle_iroh_web_stream_inner(
+        self: &Arc<Self>,
+        peer_pubkey: Ed25519PublicKey,
+        path_ctx: WebStreamPathContext,
         send: NetSendStream,
         mut recv: NetRecvStream,
     ) -> Result<()> {
@@ -541,6 +784,8 @@ impl HttpProxyServer {
             stream_cancel.clone(),
             HOSTD_CLOSE_CODE_REVOKED,
         );
+        let reset_code_slot = bi_stream.reset_code_slot();
+        let recv_stop = bi_stream.recv_stop_handle();
 
         self.serve_tls_stream_inner(
             peer_pubkey,
@@ -548,12 +793,19 @@ impl HttpProxyServer {
             bi_stream,
             stream_cancel,
             peer_permit,
+            path_ctx,
+            Some(recv_stop),
+            reset_code_slot,
         )
         .await
     }
 
     /// Serves a raw TLS stream (e.g. loopback/Gate 3 test or pre-framed `ALPN_WEB` stream)
     /// with an explicit `stream_target_fqdn` and cancellation token bound to the stream.
+    ///
+    /// Security invariant: because raw TLS streams carry no QUIC path context, this entry
+    /// point ALWAYS uses `WebStreamPathContext::Unknown` and fails closed with `503` for
+    /// any share configured with `direct_only = true`.
     pub async fn handle_tls_stream<S>(
         self: &Arc<Self>,
         peer_pubkey: Ed25519PublicKey,
@@ -571,10 +823,43 @@ impl HttpProxyServer {
             stream,
             stream_cancel,
             peer_permit,
+            WebStreamPathContext::Unknown,
+            None,
+            Arc::new(AtomicU32::new(HOSTD_CLOSE_CODE_REVOKED)),
         )
         .await
     }
 
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn handle_tls_stream_with_path_context_for_test<S>(
+        self: &Arc<Self>,
+        peer_pubkey: Ed25519PublicKey,
+        stream_target_fqdn: String,
+        stream: S,
+        stream_cancel: CancellationToken,
+        path_ctx: WebStreamPathContext,
+        recv_stop: Option<RecvStopHandle>,
+        reset_code_slot: Arc<AtomicU32>,
+    ) -> Result<()>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let peer_permit = self.acquire_peer_permit(peer_pubkey)?;
+        self.serve_tls_stream_inner(
+            peer_pubkey,
+            stream_target_fqdn,
+            stream,
+            stream_cancel,
+            peer_permit,
+            path_ctx,
+            recv_stop,
+            reset_code_slot,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn serve_tls_stream_inner<S>(
         self: &Arc<Self>,
         peer_pubkey: Ed25519PublicKey,
@@ -582,6 +867,9 @@ impl HttpProxyServer {
         stream: S,
         stream_cancel: CancellationToken,
         peer_permit: PeerStreamPermit,
+        path_ctx: WebStreamPathContext,
+        recv_stop: Option<RecvStopHandle>,
+        reset_code_slot: Arc<AtomicU32>,
     ) -> Result<()>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -615,31 +903,114 @@ impl HttpProxyServer {
             }
         };
 
-        // Bridge session_guard's token and stream_cancel bidirectionally so:
-        // - any ACL revocation/kick cancels stream_cancel -> fires send.reset() + recv.stop(),
-        // - any caller-side stream_cancel cancels session_token -> immediately wakes TLS accept,
-        //   HTTP/1.1, HTTP/2, upstream forwarding, and upgraded WS tasks.
+        // Bridge session_guard's token, stream_cancel, route_cancel, and direct_only loss_cancel
+        // inside ONE per-stream task so:
+        // - any ACL revocation/kick cancels stream_cancel -> fires send.reset(REVOKED) + recv.stop(REVOKED),
+        // - any Direct -> Relay transition cancels session + stream_cancel -> fires send.reset(DIRECT_LOST)
+        //   + recv.stop(DIRECT_LOST) on ONLY this bi-stream and aborts upgraded wss:// tasks,
+        // - any live route removal or ShareRouteKey change cancels session + stream_cancel immediately,
+        // - any caller-side stream_cancel cancels session_token and aborts upstream tasks.
         // Tied to `shared_bridge_done` so normal HTTP/WS close cancels and exits `bridge_task`
         // immediately (zero leaked tasks).
         let session_token = session_guard.token();
+        let session_cancel_handle = session_guard.cancel_handle();
         let bridge_done = CancellationToken::new();
         let shared_bridge_done = Arc::new(CancelOnDrop(bridge_done.clone()));
+        let (bindings_tx, mut bindings_rx) = watch::channel(StreamGuardBindings::default());
+        let shared_bindings_tx = Arc::new(bindings_tx);
         let bridge_cancel = stream_cancel.clone();
         let bridge_token = session_token.clone();
+        let bridge_reset_code = Arc::clone(&reset_code_slot);
         let bridge_counter = BridgeTaskCounterGuard::new(Arc::clone(&self.active_bridge_tasks));
         let _bridge_task = tokio::spawn(async move {
             let _counter_guard = bridge_counter;
-            tokio::select! {
-                biased;
-                _ = bridge_token.cancelled() => {
+            let mut bindings_open = true;
+            loop {
+                let (route_cancel, direct_loss_cancel) = {
+                    let b = bindings_rx.borrow_and_update();
+                    (b.route_cancel.clone(), b.direct_loss_cancel.clone())
+                };
+                if let Some(ref tok) = direct_loss_cancel
+                    && tok.is_cancelled()
+                {
+                    if !bridge_token.is_cancelled() {
+                        let _ = bridge_reset_code.compare_exchange(
+                            HOSTD_CLOSE_CODE_REVOKED,
+                            HOSTD_CLOSE_CODE_DIRECT_LOST,
+                            Ordering::AcqRel,
+                            Ordering::Acquire,
+                        );
+                    }
+                    session_cancel_handle.cancel_and_abort();
                     bridge_cancel.cancel();
+                    break;
                 }
-                _ = bridge_cancel.cancelled() => {
-                    bridge_token.cancel();
+                if let Some(ref tok) = route_cancel
+                    && tok.is_cancelled()
+                {
+                    session_cancel_handle.cancel_and_abort();
+                    bridge_cancel.cancel();
+                    break;
                 }
-                _ = bridge_done.cancelled() => {
-                    if bridge_token.is_cancelled() {
+
+                tokio::select! {
+                    biased;
+                    _ = bridge_token.cancelled() => {
                         bridge_cancel.cancel();
+                        break;
+                    }
+                    _ = bridge_cancel.cancelled() => {
+                        session_cancel_handle.cancel_and_abort();
+                        break;
+                    }
+                    _ = async {
+                        match direct_loss_cancel {
+                            Some(tok) => tok.cancelled().await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        if !bridge_token.is_cancelled() {
+                            let _ = bridge_reset_code.compare_exchange(
+                                HOSTD_CLOSE_CODE_REVOKED,
+                                HOSTD_CLOSE_CODE_DIRECT_LOST,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            );
+                        }
+                        session_cancel_handle.cancel_and_abort();
+                        bridge_cancel.cancel();
+                        break;
+                    }
+                    _ = async {
+                        match route_cancel {
+                            Some(tok) => tok.cancelled().await,
+                            None => std::future::pending::<()>().await,
+                        }
+                    } => {
+                        session_cancel_handle.cancel_and_abort();
+                        bridge_cancel.cancel();
+                        break;
+                    }
+                    res = async {
+                        if bindings_open {
+                            bindings_rx.changed().await
+                        } else {
+                            std::future::pending().await
+                        }
+                    } => {
+                        if res.is_err() {
+                            // Sender dropped (e.g. `serve_connection().with_upgrades()` returned
+                            // after 101 Switching Protocols while `ws_task` keeps running).
+                            // Keep monitoring existing `route_cancel` / `direct_loss_cancel` until
+                            // `bridge_done` fires when `ws_task` finishes!
+                            bindings_open = false;
+                        }
+                    }
+                    _ = bridge_done.cancelled() => {
+                        if bridge_token.is_cancelled() {
+                            bridge_cancel.cancel();
+                        }
+                        break;
                     }
                 }
             }
@@ -680,6 +1051,10 @@ impl HttpProxyServer {
         let guard_for_svc = Arc::clone(&session_guard);
         let permit_for_svc = Arc::clone(&shared_peer_permit);
         let bridge_for_svc = Arc::clone(&shared_bridge_done);
+        let path_ctx_for_svc = path_ctx;
+        let recv_stop_for_svc = recv_stop;
+        let bindings_tx_for_svc = Arc::clone(&shared_bindings_tx);
+        let reset_code_for_svc = Arc::clone(&reset_code_slot);
 
         let service = service_fn(move |req: Request<Incoming>| {
             let server = Arc::clone(&server);
@@ -688,10 +1063,25 @@ impl HttpProxyServer {
             let guard = Arc::clone(&guard_for_svc);
             let peer_permit = Arc::clone(&permit_for_svc);
             let bridge_guard = Arc::clone(&bridge_for_svc);
+            let path_ctx = path_ctx_for_svc.clone();
+            let recv_stop = recv_stop_for_svc.clone();
+            let bindings_tx = Arc::clone(&bindings_tx_for_svc);
+            let reset_code_slot = Arc::clone(&reset_code_for_svc);
             async move {
                 Ok::<Response<HostdBody>, std::convert::Infallible>(
                     server
-                        .handle_http_request(req, &target, &sni, guard, peer_permit, bridge_guard)
+                        .handle_http_request(
+                            req,
+                            &target,
+                            &sni,
+                            guard,
+                            peer_permit,
+                            bridge_guard,
+                            path_ctx,
+                            recv_stop,
+                            bindings_tx,
+                            reset_code_slot,
+                        )
                         .await,
                 )
             }
@@ -752,6 +1142,7 @@ impl HttpProxyServer {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn handle_http_request(
         self: &Arc<Self>,
         req: Request<Incoming>,
@@ -760,13 +1151,18 @@ impl HttpProxyServer {
         session_guard: Arc<SessionCancellationGuard>,
         peer_permit: Arc<PeerStreamPermit>,
         bridge_done_guard: Arc<CancelOnDrop>,
+        path_ctx: WebStreamPathContext,
+        recv_stop: Option<RecvStopHandle>,
+        bindings_tx: Arc<watch::Sender<StreamGuardBindings>>,
+        reset_code_slot: Arc<AtomicU32>,
     ) -> Response<HostdBody> {
+        // 1. Check cancellation first.
         let cancel = session_guard.token();
         if cancel.is_cancelled() {
             return hardened_text_response(StatusCode::FORBIDDEN, "access revoked\n");
         }
 
-        // 1. RFC 9113 strict Triple-Lock: stream_target == SNI == Host == :authority!
+        // 2. RFC 9113 strict Triple-Lock: stream_target == SNI == Host == :authority!
         let verified_fqdn = match verify_triple_lock(&req, stream_target_fqdn, tls_sni) {
             Ok(fqdn) => fqdn,
             Err(err) => {
@@ -781,12 +1177,12 @@ impl HttpProxyServer {
             }
         };
 
-        // 2. Resolve locally configured share route.
+        // 3. Resolve locally configured share route.
         let Some(route) = self.routes.load().get(&verified_fqdn).cloned() else {
             return hardened_text_response(StatusCode::NOT_FOUND, "share not found\n");
         };
 
-        // 3. Ensure session_guard matches this exact route's ACL scope (defense-in-depth).
+        // 4. Ensure session_guard matches this exact route's ACL scope (defense-in-depth).
         let req_guard = if session_guard.scope() == route.scope {
             session_guard
         } else {
@@ -806,12 +1202,87 @@ impl HttpProxyServer {
             return hardened_text_response(StatusCode::FORBIDDEN, "access revoked\n");
         }
 
-        // 4. Acquire per-share concurrency slot.
+        // 5. Host-local `direct_only` barrier — strictly BEFORE `route.concurrency` permit
+        //    acquisition AND strictly BEFORE polling or reading `req`'s body!
+        let direct_guard = if route.direct_only {
+            let guard_res = tokio::select! {
+                biased;
+                _ = req_cancel.cancelled() => {
+                    return hardened_text_response(StatusCode::FORBIDDEN, "access revoked\n");
+                }
+                _ = route.route_cancel.cancelled() => {
+                    drop(req);
+                    return hardened_text_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "share reloaded\n",
+                    );
+                }
+                res = path_ctx.acquire_direct_only_guard(self.direct_only_barrier_timeout) => res,
+            };
+            match guard_res {
+                Ok(guard) => Some(guard),
+                Err(_) => {
+                    let is_h2 = req.version() == Version::HTTP_2;
+                    // CRITICAL: Drop `req` unread (request body is never read; bounded by
+                    // QUIC/HTTP2 flow control). On HTTP/2, dropping `Request<Incoming>` unread
+                    // triggers `RST_STREAM(NO_ERROR)`. On HTTP/1.1, set `Connection: close`
+                    // and send QUIC `STOP_SENDING` on recv.
+                    drop(req);
+                    if !is_h2
+                        && let Some(ref stop_handle) = recv_stop
+                    {
+                        stop_handle.stop_recv(WEB_DIRECT_ONLY_STOP_CODE);
+                    }
+                    return direct_only_503_response(is_h2);
+                }
+            }
+        } else {
+            None
+        };
+
+        // 6. Acquire per-share concurrency slot (only after direct_only barrier succeeds!).
         let Ok(share_permit) = Arc::clone(&route.concurrency).try_acquire_owned() else {
             return hardened_text_response(StatusCode::SERVICE_UNAVAILABLE, "share busy\n");
         };
 
-        // 5. Dispatch static folder OR reverse proxy (including wss:// upgrade).
+        // 7. Wire `route.route_cancel` and `direct_guard.loss_cancel` into `bridge_task`
+        //    BEFORE dialing upstream or opening the confined folder so mid-stream Direct -> Relay
+        //    or live reload invalidation cuts HTTP downloads and upgraded wss:// immediately.
+        let direct_loss_cancel = direct_guard.as_ref().map(|g| g.loss_cancel());
+        let _ = bindings_tx.send(StreamGuardBindings {
+            route_cancel: Some(route.route_cancel.clone()),
+            direct_loss_cancel: direct_loss_cancel.clone(),
+        });
+        if let Some(ref loss_tok) = direct_loss_cancel
+            && loss_tok.is_cancelled()
+        {
+            if !req_cancel.is_cancelled() {
+                let _ = reset_code_slot.compare_exchange(
+                    HOSTD_CLOSE_CODE_REVOKED,
+                    HOSTD_CLOSE_CODE_DIRECT_LOST,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
+            req_guard.cancel_and_abort();
+            let is_h2 = req.version() == Version::HTTP_2;
+            drop(req);
+            if !is_h2
+                && let Some(ref stop_handle) = recv_stop
+            {
+                stop_handle.stop_recv(WEB_DIRECT_ONLY_STOP_CODE);
+            }
+            return direct_only_503_response(is_h2);
+        }
+        if route.route_cancel.is_cancelled() {
+            req_guard.cancel_and_abort();
+            return hardened_text_response(StatusCode::SERVICE_UNAVAILABLE, "share reloaded\n");
+        }
+        if req_cancel.is_cancelled() {
+            return hardened_text_response(StatusCode::FORBIDDEN, "access revoked\n");
+        }
+
+        // 8. Dispatch static folder OR reverse proxy (including wss:// upgrade).
         match &route.backend {
             PreparedBackend::StaticFolder(folder) => {
                 let mut resp = folder

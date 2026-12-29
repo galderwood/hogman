@@ -61,7 +61,10 @@ pub use directory::{
     RenameMemberOutcome, SetPenRelaysOutcome, add_share, assign_share, list_shares,
     publish_directory, remove_share, rename_member, set_pen_relays,
 };
-pub(crate) use host_shares::extract_port_from_backend_addr;
+pub(crate) use host_shares::{
+    build_merged_host_share_entries, collect_existing_host_overrides,
+    extract_port_from_backend_addr, load_verified_host_context_hot_only,
+};
 pub use host_shares::{
     PublishHostShareOutcome, PublishHostShareRequest, PublishHostStreamOutcome,
     PublishHostStreamRequest, PublishHostdSharesOutcome, PublishHostdSharesRequest,
@@ -81,9 +84,12 @@ pub use hogman_hostd::config::{
     LOCAL_STREAMS_FILE_VERSION, LocalStreamSpec, LocalStreamsFile, MAX_LOCAL_STREAMS_FILE_BYTES,
     MAX_PERSISTENT_STREAMS_PER_PEN, MAX_STREAM_ALLOWED_PEERS, default_streams_file_path,
 };
+#[cfg(unix)]
+pub(crate) use local_shares_io::{StandaloneHostdStatus, probe_standalone_hostd_live};
 pub use local_shares_io::{
-    HostdSignalOutcome, load_local_shares_file_optional, pid_lock_path, save_local_shares_file,
-    signal_hostd_sighup,
+    DAEMON_AUTO_RELOAD_NOTE, HostdRuntimeModeFile, HostdSignalOutcome,
+    load_local_shares_file_optional, pid_lock_path, pid_mode_path, save_local_shares_file,
+    signal_hostd_sighup, signal_hostd_sighup_with_state_dir,
 };
 pub use membership::{
     KickDeviceOutcome, format_device_fingerprint, kick_device, kick_devices,
@@ -129,8 +135,9 @@ pub use share_target_validation::{
 pub(crate) use sync::prepare_pen_sync_with_cache;
 pub use sync::{
     FetchedActivePenSync, FetchedPenSync, NEWER_FORMAT_UPGRADE_MSG, NewMemberDeviceNotice,
-    PreparedPenSync, SyncPenOutcome, apply_pen_sync_result, apply_pen_sync_result_split,
-    decrypt_latest_directory, fetch_pen_sync_network_with_owner_fallback, is_canonical_cbor_error,
+    PHASE_B_IDENTITY_UPGRADE_MSG, PreparedPenSync, SyncPenOutcome, apply_pen_sync_result,
+    apply_pen_sync_result_split, decrypt_latest_directory,
+    fetch_pen_sync_network_with_owner_fallback, is_canonical_cbor_error,
     load_or_unwrap_verified_pen_gmk, log_sync_pending_notices_warn,
     map_canonical_cbor_upgrade_error, prepare_pen_sync, sync_authority_state_from_registry,
     sync_authority_state_from_registry_with_local, sync_owner_log_or_local, sync_pen_once,

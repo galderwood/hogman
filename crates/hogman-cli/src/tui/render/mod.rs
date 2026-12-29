@@ -209,6 +209,20 @@ fn render_top_bar(frame: &mut Frame<'_>, area: Rect, state: &TuiState, theme: &T
         right_spans.push((format!("[{pending_count} PENDING]"), theme.warn()));
     }
 
+    if let Some(slug) = state.active_pen.as_deref() {
+        let active_xfrs = state.active_transfers_for_pen(slug);
+        if active_xfrs.len() == 1 {
+            right_spans.push((format!("[XFR {}%]", active_xfrs[0].percent()), theme.ok()));
+        } else if active_xfrs.len() > 1 {
+            let sum: u64 = active_xfrs.iter().map(|x| u64::from(x.percent())).sum();
+            let avg = (sum / active_xfrs.len() as u64).min(100);
+            right_spans.push((
+                format!("[{} XFR {}%]", active_xfrs.len(), avg),
+                theme.ok(),
+            ));
+        }
+    }
+
     if state.any_unread_shout() {
         right_spans.push(("[SHOUT]".to_owned(), theme.warn()));
     }

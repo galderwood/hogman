@@ -269,6 +269,7 @@ async fn enroll_member_device(
         MemberProfile {
             handle: handle.to_owned(),
             device_name: device_name.to_owned(),
+            member_id: None,
         },
     );
     let dir_seq = owner_rec.directory_seq + 1;
@@ -2729,27 +2730,32 @@ async fn pr3_api_sock_shares_exposes_stream_services_and_events_emits_stream_sha
     let mut api_body = api_resp.into_body();
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    // 3. Host persists stream `tickets` -> Bob syncs -> `api.sock` `/v1/events` receives
-    //    `StreamShareUpdated(action="added")` AND `GET /v1/pens/apilab/shares` keeps `shares[]`
-    //    unchanged (`docs` only) while returning `stream_services: [tickets]`!
-    let _ = run_hogman_json(
+    // 3. Host persists stream `tickets` via `hogman.toml` + `hogman apply` -> Bob syncs ->
+    //    `api.sock` `/v1/events` receives `StreamShareUpdated(action="added")` AND
+    //    `GET /v1/pens/apilab/shares` keeps `shares[]` unchanged (`docs` only) while returning
+    //    `stream_services: [tickets]`!
+    let add_stream_toml = work.path().join("add-stream.toml");
+    std::fs::write(
+        &add_stream_toml,
+        format!(
+            "version = 1\n\n[pens.apilab.listeners.tickets]\ntarget = \"127.0.0.1:18099\"\nallow_peers = [\"{}\"]\nhttp_identity = true\nallow_loopback_identity_headers = true\n",
+            client_pk.to_hex()
+        ),
+    )
+    .unwrap();
+    let apply_add = run_hogman_json(
         &host_dir,
         &[
             "--allow-insecure-http",
             "--json",
-            "listen",
-            "--persist",
-            "--pen",
-            "apilab",
-            "tickets",
-            "127.0.0.1:18099",
-            "--allow-peer",
-            &client_pk.to_hex(),
-            "--http-identity",
-            "--allow-loopback-identity-headers",
+            "apply",
+            add_stream_toml.to_str().unwrap(),
+            "--yes",
+            "--allow-unsafe",
         ],
     )
     .await;
+    assert_eq!(apply_add["ok"], true, "apply add stream failed: {apply_add}");
     client_daemon
         .trigger_sync("apilab")
         .await
@@ -2801,21 +2807,28 @@ async fn pr3_api_sock_shares_exposes_stream_services_and_events_emits_stream_sha
     assert_eq!(ss1[0]["allow_relay"], false);
     assert_eq!(ss1[0]["local_owned"], false);
 
-    // 4. Host removes persistent stream `tickets` -> Bob syncs -> `api.sock` `/v1/events`
-    //    receives `StreamShareUpdated(action="removed")` AND `stream_services[]` is empty!
-    let _ = run_hogman_json(
+    // 4. Host removes persistent stream `tickets` via `hogman apply --prune` (preserving `docs`) ->
+    //    Bob syncs -> `api.sock` `/v1/events` receives `StreamShareUpdated(action="removed")` AND
+    //    `stream_services[]` is empty!
+    let rem_stream_toml = work.path().join("rem-stream.toml");
+    std::fs::write(
+        &rem_stream_toml,
+        "version = 1\n\n[pens.apilab.shares.docs]\nkind = \"web\"\ntarget = \"http://127.0.0.1:18080\"\n",
+    )
+    .unwrap();
+    let apply_rem = run_hogman_json(
         &host_dir,
         &[
             "--allow-insecure-http",
             "--json",
-            "listen",
-            "--remove",
-            "tickets",
-            "--pen",
-            "apilab",
+            "apply",
+            rem_stream_toml.to_str().unwrap(),
+            "--prune",
+            "--yes",
         ],
     )
     .await;
+    assert_eq!(apply_rem["ok"], true, "apply remove stream failed: {apply_rem}");
     client_daemon
         .trigger_sync("apilab")
         .await

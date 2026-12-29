@@ -19,6 +19,10 @@ pub const HOSTD_CLOSE_CODE_FROZEN: u32 = 0x484F_5302;
 /// Application QUIC close code used when closing connections during a pen pending-deletion grace window.
 pub const HOSTD_CLOSE_CODE_PENDING_DELETE: u32 = 0x484F_5303;
 
+/// Application QUIC stream reset/stop code used when severing a `direct_only` `ALPN_WEB`
+/// bi-stream after direct-path loss without closing the parent QUIC connection.
+pub const HOSTD_CLOSE_CODE_DIRECT_LOST: u32 = 0x484F_5304;
+
 /// Access scope enforced by [`AclController`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum AclScope {
@@ -162,6 +166,34 @@ impl SessionCancellationGuard {
     /// Returns the ACL scope bound to this session.
     pub const fn scope(&self) -> AclScope {
         self.scope
+    }
+
+    /// Cancels this session's token and aborts all attached upstream/upgrade task handles
+    /// without closing the parent QUIC connection or affecting sibling streams.
+    pub(crate) fn cancel_and_abort(&self) {
+        self.session.cancel_and_abort();
+    }
+
+    /// Returns a lightweight handle capable of invoking [`RegisteredSession::cancel_and_abort`]
+    /// without keeping this [`SessionCancellationGuard`] registered in [`AclController`].
+    pub(crate) fn cancel_handle(&self) -> SessionCancelHandle {
+        SessionCancelHandle {
+            session: Arc::clone(&self.session),
+        }
+    }
+}
+
+/// Lightweight handle allowing per-stream monitor tasks (e.g., `direct_only` path-loss or
+/// `route_cancel` watchers) to cancel and abort a session's attached tasks without extending
+/// [`SessionCancellationGuard`]'s ACL registration lifetime.
+#[derive(Clone, Debug)]
+pub(crate) struct SessionCancelHandle {
+    session: Arc<RegisteredSession>,
+}
+
+impl SessionCancelHandle {
+    pub(crate) fn cancel_and_abort(&self) {
+        self.session.cancel_and_abort();
     }
 }
 

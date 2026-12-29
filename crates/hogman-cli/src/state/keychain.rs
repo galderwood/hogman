@@ -1044,6 +1044,43 @@ impl OwnerKeyVault {
     }
 }
 
+/// Backend-agnostic, non-decrypting check via [`OwnerKeyVaultStore::inspect_owner_state`]
+/// returning `true` when `owner_store` holds any local owner custody (an `HGO1` sealed owner
+/// vault, an unsealed plaintext owner key, a staged pending owner key/vault, or an
+/// unreadable/corrupt owner-custody record) for `group_id`.
+///
+/// Strictly non-decrypting: NEVER unlocks the vault or accesses `sk_owner` bytes (`#5608`).
+/// Fails closed (`true`) if inspection itself returns an error or reports any active/staged
+/// inspection error so a corrupt or unreadable vault never bypasses owner-device gates.
+pub fn owner_store_has_local_custody(
+    owner_store: &dyn OwnerKeyVaultStore,
+    group_id: &GroupId,
+) -> bool {
+    match owner_store.inspect_owner_state(*group_id) {
+        Ok(info) => {
+            info.custody != OwnerCustodyKind::Absent
+                || info.active_error.is_some()
+                || info.has_staged_owner_signing_key()
+                || info.staged_sk_error.is_some()
+                || info.staged_kem.is_some()
+                || info.staged_kem_error.is_some()
+        }
+        Err(_) => true,
+    }
+}
+
+/// Checks via non-decrypting [`OwnerKeyVaultStore::inspect_owner_state`] whether this device
+/// holds local owner custody for `group_id` under `state_dir`.
+///
+/// Delegates through `open_owner_vault_readonly(state_dir)` + [`owner_store_has_local_custody`]
+/// instead of hard-coding `keys/` filenames so future storage backends (e.g., OS keychain)
+/// automatically honor the owner-device `accept_incoming_sends` warning/elevation gate without
+/// decrypting `sk_owner` (`#5608`, `@swinherd` `#6272` Must-Fix #1 / `#6294` Nit 2).
+pub fn pen_has_local_owner_custody(state_dir: &Path, group_id: &GroupId) -> bool {
+    let vault = open_owner_vault_readonly(state_dir);
+    owner_store_has_local_custody(&vault, group_id)
+}
+
 fn sanitize_err_display(raw: &str) -> String {
     crate::cli::sanitize_cli_display(raw)
 }

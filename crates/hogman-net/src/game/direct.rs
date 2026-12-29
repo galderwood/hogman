@@ -2,13 +2,19 @@ use std::fmt;
 use std::time::Duration;
 
 use futures_util::StreamExt;
-use iroh::endpoint::{ConnectOptions, Connection, PathEvent, QuicTransportConfig, VarInt};
+use iroh::endpoint::{
+    ConnectOptions, ConnectingError, Connection, ConnectionError, PathEvent, QuicTransportConfig,
+    VarInt,
+};
 use iroh::{Endpoint, EndpointAddr};
 use tokio::sync::oneshot;
 use tokio::task::AbortHandle;
 use tracing::{debug, warn};
 
-use crate::{ALPN_GAME, NetError, Result};
+use crate::send::{
+    SEND_CLOSE_CODE_BARRIER_TIMEOUT, SEND_CLOSE_CODE_DISABLED,
+};
+use crate::{ALPN_GAME, ALPN_SEND, NetError, Result};
 
 /// Default per-path idle timeout for dedicated `ALPN_GAME` connections (5 s).
 pub const GAME_PATH_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -127,12 +133,12 @@ pub fn is_direct_selected(conn: &Connection) -> bool {
 /// relay paths open at `PathStatus::Backup`, and `noq` can schedule application traffic onto
 /// any `Backup` path whenever no `Available` path exists (`selected == None`). Therefore
 /// [`watch_direct_only`] MUST NEVER enter a handoff grace window while any non-IP path is open.
-fn has_open_non_ip_path(conn: &Connection) -> bool {
+pub(super) fn has_open_non_ip_path(conn: &Connection) -> bool {
     conn.paths().iter().any(|p| !p.is_ip())
 }
 
 /// Returns `true` iff `conn` currently has at least one open direct IP path.
-fn has_open_direct_ip_path(conn: &Connection) -> bool {
+pub(super) fn has_open_direct_ip_path(conn: &Connection) -> bool {
     conn.paths().iter().any(|p| p.is_ip())
 }
 
@@ -229,6 +235,14 @@ fn format_direct_barrier_paths(conn: &Connection) -> (Vec<String>, bool) {
 /// without a direct IP path, logs `conn.paths()` and relay state, immediately closes `conn`,
 /// and returns [`NetError::DirectPathRequired`] so zero application bytes are ever relayed.
 pub async fn wait_for_direct_path(conn: &Connection, timeout: Duration) -> Result<()> {
+    wait_for_direct_path_with_close_code(conn, timeout, GAME_CLOSE_CODE_BARRIER_TIMEOUT).await
+}
+
+pub(crate) async fn wait_for_direct_path_with_close_code(
+    conn: &Connection,
+    timeout: Duration,
+    barrier_close_code: u32,
+) -> Result<()> {
     // Subscribe BEFORE checking snapshot so no transition is missed.
     let mut events = conn.path_events();
     if conn.close_reason().is_none() && is_direct_selected(conn) {
@@ -264,6 +278,7 @@ pub async fn wait_for_direct_path(conn: &Connection, timeout: Duration) -> Resul
             };
             warn!(
                 alpn = %String::from_utf8_lossy(conn.alpn()),
+                stage = "direct_barrier",
                 reason,
                 timeout_ms = timeout.as_millis() as u64,
                 has_relay_path,
@@ -273,7 +288,7 @@ pub async fn wait_for_direct_path(conn: &Connection, timeout: Duration) -> Resul
                 "direct-only path barrier failed without a selected direct IP path; closing connection"
             );
             conn.close(
-                VarInt::from_u32(GAME_CLOSE_CODE_BARRIER_TIMEOUT),
+                VarInt::from_u32(barrier_close_code),
                 b"direct-only barrier timeout",
             );
             Err(NetError::DirectPathRequired)
@@ -326,6 +341,59 @@ pub async fn connect_game_direct_only_with_budget(
 ///   entire remaining `total_timeout` window so `noq-proto 1.7.0`'s ~4.1 s 9-probe QNT
 ///   round is never killed mid-flight or re-attempted inside `iroh 1.7.0`'s 5 s
 ///   `HOLEPUNCH_ATTEMPTS_INTERVAL` throttle.
+pub(crate) fn classify_connecting_connection_error(
+    alpn: &[u8],
+    err: &ConnectionError,
+) -> (NetError, &'static str) {
+    match err {
+        ConnectionError::TimedOut => (NetError::HandshakeTimeout, "quic_handshake"),
+        ConnectionError::ApplicationClosed(close)
+            if close.error_code == VarInt::from_u32(GAME_CLOSE_CODE_BARRIER_TIMEOUT)
+                || close.error_code == VarInt::from_u32(SEND_CLOSE_CODE_BARRIER_TIMEOUT) =>
+        {
+            (NetError::DirectPathRequired, "direct_barrier")
+        }
+        ConnectionError::ApplicationClosed(close)
+            if alpn == ALPN_SEND
+                && close.error_code == VarInt::from_u32(SEND_CLOSE_CODE_DISABLED) =>
+        {
+            (NetError::SendDisabledByPeer, "alpn_send_disabled")
+        }
+        ConnectionError::ConnectionClosed(frame)
+            if alpn == ALPN_SEND
+                && (frame.error_code == noq::TransportErrorCode::CONNECTION_REFUSED
+                    || frame.error_code == noq::TransportErrorCode::crypto(120)) =>
+        {
+            (NetError::SendDisabledByPeer, "alpn_send_refused")
+        }
+        other => (
+            NetError::Connection(format!(
+                "{} handshake failed: {other}",
+                String::from_utf8_lossy(alpn)
+            )),
+            "quic_handshake",
+        ),
+    }
+}
+
+pub(crate) fn classify_connecting_error(
+    alpn: &[u8],
+    err: ConnectingError,
+) -> (NetError, &'static str) {
+    match err {
+        ConnectingError::ConnectionError { source, .. } => {
+            classify_connecting_connection_error(alpn, &source)
+        }
+        other => (
+            NetError::Connection(format!(
+                "{} handshake failed: {other}",
+                String::from_utf8_lossy(alpn)
+            )),
+            "quic_handshake",
+        ),
+    }
+}
+
 pub(crate) async fn connect_direct_only_with_alpn<F>(
     endpoint: &Endpoint,
     addr: EndpointAddr,
@@ -336,26 +404,94 @@ pub(crate) async fn connect_direct_only_with_alpn<F>(
 where
     F: Fn() -> ConnectOptions,
 {
+    let barrier_close_code = if alpn == ALPN_SEND {
+        SEND_CLOSE_CODE_BARRIER_TIMEOUT
+    } else {
+        GAME_CLOSE_CODE_BARRIER_TIMEOUT
+    };
+    connect_direct_only_with_alpn_and_close_code(
+        endpoint,
+        addr,
+        alpn,
+        build_opts,
+        total_timeout,
+        barrier_close_code,
+    )
+    .await
+}
+
+pub(crate) async fn connect_direct_only_with_alpn_and_close_code<F>(
+    endpoint: &Endpoint,
+    addr: EndpointAddr,
+    alpn: &[u8],
+    build_opts: F,
+    total_timeout: Duration,
+    barrier_close_code: u32,
+) -> Result<Connection>
+where
+    F: Fn() -> ConnectOptions,
+{
     let deadline = tokio::time::Instant::now() + total_timeout;
+    let relay_count = addr.relay_urls().count();
+    let direct_addr_count = addr.ip_addrs().count();
 
     // Phase 1: Establish QUIC connection (pre-QNT). Retry once ONLY if connect/handshake
-    // itself fails with a non-timeout error while budget remains.
+    // itself fails with a non-timeout, non-barrier, non-refused error while budget remains.
     let conn =
         match try_handshake_before_qnt(endpoint, addr.clone(), alpn, build_opts(), deadline).await {
             Ok(conn) => conn,
-            Err(NetError::HandshakeTimeout) => return Err(NetError::HandshakeTimeout),
-            Err(err) => {
+            Err((
+                err @ (NetError::HandshakeTimeout
+                | NetError::DirectPathRequired
+                | NetError::SendDisabledByPeer),
+                stage,
+            )) => {
+                warn!(
+                    alpn = %String::from_utf8_lossy(alpn),
+                    relay_count,
+                    direct_addr_count,
+                    stage,
+                    %err,
+                    "direct-only Phase 1 connect failed"
+                );
+                return Err(err);
+            }
+            Err((err, stage)) => {
                 let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
                 if remaining.is_zero() {
+                    warn!(
+                        alpn = %String::from_utf8_lossy(alpn),
+                        relay_count,
+                        direct_addr_count,
+                        stage,
+                        %err,
+                        "direct-only Phase 1 connect failed with no retry budget remaining"
+                    );
                     return Err(err);
                 }
                 debug!(
                     %err,
                     alpn = %String::from_utf8_lossy(alpn),
+                    relay_count,
+                    direct_addr_count,
+                    stage,
                     remaining_ms = remaining.as_millis() as u64,
                     "direct-only pre-QNT handshake attempt 1 failed; retrying once with remaining budget"
                 );
-                try_handshake_before_qnt(endpoint, addr, alpn, build_opts(), deadline).await?
+                match try_handshake_before_qnt(endpoint, addr, alpn, build_opts(), deadline).await {
+                    Ok(conn) => conn,
+                    Err((err2, stage2)) => {
+                        warn!(
+                            alpn = %String::from_utf8_lossy(alpn),
+                            relay_count,
+                            direct_addr_count,
+                            stage = stage2,
+                            %err2,
+                            "direct-only Phase 1 connect failed after retry"
+                        );
+                        return Err(err2);
+                    }
+                }
             }
         };
 
@@ -365,20 +501,23 @@ where
         let (paths, has_relay_path) = format_direct_barrier_paths(&conn);
         warn!(
             alpn = %String::from_utf8_lossy(conn.alpn()),
+            stage = "direct_barrier",
             reason = "budget_exhausted_after_handshake",
+            relay_count,
+            direct_addr_count,
             has_relay_path,
             open_paths = paths.len(),
             ?paths,
             "direct-only path barrier had zero remaining budget after handshake without a direct IP path; closing connection"
         );
         conn.close(
-            VarInt::from_u32(GAME_CLOSE_CODE_BARRIER_TIMEOUT),
+            VarInt::from_u32(barrier_close_code),
             b"direct-only barrier timeout",
         );
         return Err(NetError::DirectPathRequired);
     }
 
-    wait_for_direct_path(&conn, barrier_budget).await?;
+    wait_for_direct_path_with_close_code(&conn, barrier_budget, barrier_close_code).await?;
     Ok(conn)
 }
 
@@ -388,7 +527,7 @@ async fn try_handshake_before_qnt(
     alpn: &[u8],
     opts: ConnectOptions,
     deadline: tokio::time::Instant,
-) -> Result<Connection> {
+) -> std::result::Result<Connection, (NetError, &'static str)> {
     let relay_count = addr.relay_urls().count();
     let direct_addr_count = addr.ip_addrs().count();
 
@@ -398,10 +537,10 @@ async fn try_handshake_before_qnt(
             alpn = %String::from_utf8_lossy(alpn),
             relay_count,
             direct_addr_count,
-            stage = "connect_budget_zero",
+            stage = "quic_handshake",
             "direct-only pre-QNT handshake timed out before connect_with_opts"
         );
-        return Err(NetError::HandshakeTimeout);
+        return Err((NetError::HandshakeTimeout, "quic_handshake"));
     }
 
     let connecting = tokio::time::timeout(remaining, endpoint.connect_with_opts(addr, alpn, opts))
@@ -411,16 +550,19 @@ async fn try_handshake_before_qnt(
                 alpn = %String::from_utf8_lossy(alpn),
                 relay_count,
                 direct_addr_count,
-                stage = "connect_with_opts",
+                stage = "quic_handshake",
                 "direct-only pre-QNT connect_with_opts timed out"
             );
-            NetError::HandshakeTimeout
+            (NetError::HandshakeTimeout, "quic_handshake")
         })?
         .map_err(|err| {
-            NetError::Connection(format!(
-                "{} connect failed: {err}",
-                String::from_utf8_lossy(alpn)
-            ))
+            (
+                NetError::Connection(format!(
+                    "{} connect failed: {err}",
+                    String::from_utf8_lossy(alpn)
+                )),
+                "quic_handshake",
+            )
         })?;
 
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -429,10 +571,10 @@ async fn try_handshake_before_qnt(
             alpn = %String::from_utf8_lossy(alpn),
             relay_count,
             direct_addr_count,
-            stage = "handshake_budget_zero",
+            stage = "quic_handshake",
             "direct-only pre-QNT handshake timed out before connecting.await"
         );
-        return Err(NetError::HandshakeTimeout);
+        return Err((NetError::HandshakeTimeout, "quic_handshake"));
     }
 
     tokio::time::timeout(remaining, connecting)
@@ -442,17 +584,12 @@ async fn try_handshake_before_qnt(
                 alpn = %String::from_utf8_lossy(alpn),
                 relay_count,
                 direct_addr_count,
-                stage = "connecting_await",
+                stage = "quic_handshake",
                 "direct-only pre-QNT QUIC/relay handshake timed out"
             );
-            NetError::HandshakeTimeout
+            (NetError::HandshakeTimeout, "quic_handshake")
         })?
-        .map_err(|err| {
-            NetError::Connection(format!(
-                "{} handshake failed: {err}",
-                String::from_utf8_lossy(alpn)
-            ))
-        })
+        .map_err(|err| classify_connecting_error(alpn, err))
 }
 
 /// Server-side Direct-Path Barrier helper invoked by `hostd` immediately after
@@ -522,11 +659,12 @@ pub(crate) fn classify_ip_path_closed(
 /// `select_path` direct-IP handoff when another direct IP path is already open and ZERO
 /// non-IP/relay paths exist on the connection. Fails closed immediately if any non-IP path
 /// opens, all open IP paths disappear, or the deadline expires.
-const DIRECT_IP_HANDOFF_GRACE: Duration = Duration::from_millis(50);
+pub(super) const DIRECT_IP_HANDOFF_GRACE: Duration = Duration::from_millis(50);
 
 async fn await_direct_ip_handoff(
     conn: &Connection,
     events: &mut iroh::endpoint::PathEventStream,
+    close_code: u32,
 ) -> std::result::Result<(), DirectLossReason> {
     let deadline = tokio::time::Instant::now() + DIRECT_IP_HANDOFF_GRACE;
     loop {
@@ -535,45 +673,39 @@ async fn await_direct_ip_handoff(
         }
         if has_open_non_ip_path(conn) {
             warn!(
-                "ALPN_GAME has an open non-IP path while no direct path is selected; terminating connection immediately"
+                alpn = %String::from_utf8_lossy(conn.alpn()),
+                "direct-only connection has an open non-IP path while no direct path is selected; terminating connection immediately"
             );
-            conn.close(
-                VarInt::from_u32(GAME_CLOSE_CODE_RELAY_FALLBACK),
-                b"direct IP path required",
-            );
+            conn.close(VarInt::from_u32(close_code), b"direct IP path required");
             return Err(DirectLossReason::SelectedRelay);
         }
         if !has_open_direct_ip_path(conn) {
             warn!(
-                "ALPN_GAME direct IP path closed with no direct path remaining; terminating connection immediately"
+                alpn = %String::from_utf8_lossy(conn.alpn()),
+                "direct-only IP path closed with no direct path remaining; terminating connection immediately"
             );
-            conn.close(
-                VarInt::from_u32(GAME_CLOSE_CODE_RELAY_FALLBACK),
-                b"direct path closed",
-            );
+            conn.close(VarInt::from_u32(close_code), b"direct path closed");
             return Err(DirectLossReason::DirectPathClosed);
         }
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         if remaining.is_zero() {
             warn!(
-                "ALPN_GAME direct IP handoff did not select a direct path within {} ms; terminating connection",
+                alpn = %String::from_utf8_lossy(conn.alpn()),
+                "direct-only IP handoff did not select a direct path within {} ms; terminating connection",
                 DIRECT_IP_HANDOFF_GRACE.as_millis()
             );
-            conn.close(
-                VarInt::from_u32(GAME_CLOSE_CODE_RELAY_FALLBACK),
-                b"direct path closed",
-            );
+            conn.close(VarInt::from_u32(close_code), b"direct path closed");
             return Err(DirectLossReason::DirectPathClosed);
         }
 
         match tokio::time::timeout(remaining, events.next()).await {
             Ok(Some(PathEvent::Selected { remote_addr, .. })) => {
                 if should_close_on_selected_path(remote_addr.is_ip()) {
-                    warn!("ALPN_GAME selected non-IP path; terminating connection immediately");
-                    conn.close(
-                        VarInt::from_u32(GAME_CLOSE_CODE_RELAY_FALLBACK),
-                        b"direct IP path required",
+                    warn!(
+                        alpn = %String::from_utf8_lossy(conn.alpn()),
+                        "direct-only connection selected non-IP path; terminating connection immediately"
                     );
+                    conn.close(VarInt::from_u32(close_code), b"direct IP path required");
                     return Err(DirectLossReason::SelectedRelay);
                 }
                 return Ok(());
@@ -583,12 +715,10 @@ async fn await_direct_ip_handoff(
                     return Ok(());
                 }
                 warn!(
-                    "ALPN_GAME opened non-IP path during direct IP handoff; terminating connection immediately"
+                    alpn = %String::from_utf8_lossy(conn.alpn()),
+                    "direct-only connection opened non-IP path during direct IP handoff; terminating connection immediately"
                 );
-                conn.close(
-                    VarInt::from_u32(GAME_CLOSE_CODE_RELAY_FALLBACK),
-                    b"direct IP path required",
-                );
+                conn.close(VarInt::from_u32(close_code), b"direct IP path required");
                 return Err(DirectLossReason::SelectedRelay);
             }
             Ok(Some(_)) => {
@@ -602,12 +732,10 @@ async fn await_direct_ip_handoff(
                     return Ok(());
                 }
                 warn!(
-                    "ALPN_GAME direct IP handoff timed out without a selected direct path; terminating connection"
+                    alpn = %String::from_utf8_lossy(conn.alpn()),
+                    "direct-only IP handoff timed out without a selected direct path; terminating connection"
                 );
-                conn.close(
-                    VarInt::from_u32(GAME_CLOSE_CODE_RELAY_FALLBACK),
-                    b"direct path closed",
-                );
+                conn.close(VarInt::from_u32(close_code), b"direct path closed");
                 return Err(DirectLossReason::DirectPathClosed);
             }
         }
@@ -623,21 +751,28 @@ async fn await_direct_ip_handoff(
 /// relay-free direct-IP-to-direct-IP handoffs on multi-homed hosts (failing closed at 0 ms
 /// whenever any non-IP/relay path is open on the connection).
 pub fn watch_direct_only(conn: Connection) -> DirectPathGuard {
+    watch_direct_only_with_close_code(conn, GAME_CLOSE_CODE_RELAY_FALLBACK)
+}
+
+pub(crate) fn watch_direct_only_with_close_code(
+    conn: Connection,
+    close_code: u32,
+) -> DirectPathGuard {
     let (loss_tx, loss_rx) = oneshot::channel();
     let handle = tokio::spawn(async move {
         let mut events = conn.path_events();
         if !is_direct_selected(&conn) {
             if !has_open_non_ip_path(&conn) && has_open_direct_ip_path(&conn) {
-                if let Err(reason) = await_direct_ip_handoff(&conn, &mut events).await {
+                if let Err(reason) = await_direct_ip_handoff(&conn, &mut events, close_code).await {
                     let _ = loss_tx.send(reason);
                     return;
                 }
             } else {
-                warn!("ALPN_GAME connection has no selected direct path; closing immediately");
-                conn.close(
-                    VarInt::from_u32(GAME_CLOSE_CODE_RELAY_FALLBACK),
-                    b"direct path required",
+                warn!(
+                    alpn = %String::from_utf8_lossy(conn.alpn()),
+                    "direct-only connection has no selected direct path; closing immediately"
                 );
+                conn.close(VarInt::from_u32(close_code), b"direct path required");
                 let _ = loss_tx.send(DirectLossReason::SelectedRelay);
                 return;
             }
@@ -655,17 +790,17 @@ pub fn watch_direct_only(conn: Connection) -> DirectPathGuard {
                         IpPathClosedAction::Ignore => {}
                         IpPathClosedAction::CloseImmediately => {
                             warn!(
-                                "ALPN_GAME direct IP path closed with no direct path selected; terminating connection immediately"
+                                alpn = %String::from_utf8_lossy(conn.alpn()),
+                                "direct-only IP path closed with no direct path selected; terminating connection immediately"
                             );
-                            conn.close(
-                                VarInt::from_u32(GAME_CLOSE_CODE_RELAY_FALLBACK),
-                                b"direct path closed",
-                            );
+                            conn.close(VarInt::from_u32(close_code), b"direct path closed");
                             let _ = loss_tx.send(DirectLossReason::DirectPathClosed);
                             return;
                         }
                         IpPathClosedAction::AwaitDirectHandoff => {
-                            if let Err(reason) = await_direct_ip_handoff(&conn, &mut events).await {
+                            if let Err(reason) =
+                                await_direct_ip_handoff(&conn, &mut events, close_code).await
+                            {
                                 let _ = loss_tx.send(reason);
                                 return;
                             }
@@ -675,26 +810,28 @@ pub fn watch_direct_only(conn: Connection) -> DirectPathGuard {
                 PathEvent::Selected { remote_addr, .. }
                     if should_close_on_selected_path(remote_addr.is_ip()) =>
                 {
-                    warn!("ALPN_GAME selected non-IP path; terminating connection immediately");
-                    conn.close(
-                        VarInt::from_u32(GAME_CLOSE_CODE_RELAY_FALLBACK),
-                        b"direct IP path required",
+                    warn!(
+                        alpn = %String::from_utf8_lossy(conn.alpn()),
+                        "direct-only connection selected non-IP path; terminating connection immediately"
                     );
+                    conn.close(VarInt::from_u32(close_code), b"direct IP path required");
                     let _ = loss_tx.send(DirectLossReason::SelectedRelay);
                     return;
                 }
                 PathEvent::Lagged { .. } if !is_direct_selected(&conn) => {
                     if !has_open_non_ip_path(&conn) && has_open_direct_ip_path(&conn) {
-                        if let Err(reason) = await_direct_ip_handoff(&conn, &mut events).await {
+                        if let Err(reason) =
+                            await_direct_ip_handoff(&conn, &mut events, close_code).await
+                        {
                             let _ = loss_tx.send(reason);
                             return;
                         }
                     } else {
-                        warn!("ALPN_GAME path events lagged and direct path lost; closing");
-                        conn.close(
-                            VarInt::from_u32(GAME_CLOSE_CODE_RELAY_FALLBACK),
-                            b"direct path lost",
+                        warn!(
+                            alpn = %String::from_utf8_lossy(conn.alpn()),
+                            "direct-only path events lagged and direct path lost; closing"
                         );
+                        conn.close(VarInt::from_u32(close_code), b"direct path lost");
                         let _ = loss_tx.send(DirectLossReason::SelectedRelay);
                         return;
                     }

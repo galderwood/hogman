@@ -1506,6 +1506,8 @@ mod tests {
             },
             identity_headers: Default::default(),
             set_cookie_guard: Default::default(),
+            direct_only: false,
+            forwarded_headers: true,
         }
     }
 

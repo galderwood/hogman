@@ -101,6 +101,7 @@ fn build_active_host_pen_fixture(
         MemberProfile {
             handle: "owner".to_owned(),
             device_name: "host-box".to_owned(),
+            member_id: None,
         },
     );
     let enc_dir =
@@ -496,8 +497,7 @@ async fn load_or_hydrate_directory_rejects_directory_seq_rollback() {
     let err =
         load_or_hydrate_directory(&store, &keychain, &fix.state, Some(&client), &fix.sk_owner)
             .await
-            .err()
-            .expect("dir_seq=1 < pinned 2 must fail closed");
+            .expect_err("dir_seq=1 < pinned 2 must fail closed");
     assert!(
         err.to_string().contains("directory rollback detected"),
         "expected rollback error, got: {err}"
@@ -613,8 +613,9 @@ async fn kick_device_preserves_published_directory_shares_when_local_directory_c
     let new_gmk = load_pen_gmk(&keychain, fix.group_id)
         .unwrap()
         .expect("rotated GMK in keychain");
-    let inline_dir =
-        decrypt_latest_directory(&post_state, &new_gmk).expect("decrypt inline RevokeDevice dir");
+    let inline_dir = decrypt_latest_directory(&post_state, &new_gmk)
+        .expect("decrypt inline RevokeDevice dir")
+        .expect("inline RevokeDevice dir present");
     assert!(
         inline_dir.shares.contains_key("app--myfarm"),
         "RevokeDeviceOp embedded directory must preserve published shares"
@@ -772,8 +773,7 @@ async fn b_l2_load_or_hydrate_directory_fails_closed_on_404_and_filters_revoked_
     let err =
         load_or_hydrate_directory(&store, &keychain, &fix.state, Some(&client), &fix.sk_owner)
             .await
-            .err()
-            .expect("404 with missing local directory and directory_seq > 0 must fail closed");
+            .expect_err("404 with missing local directory and directory_seq > 0 must fail closed");
     assert!(
         err.to_string()
             .contains("directory unavailable; refusing to overwrite existing directory"),
@@ -836,8 +836,7 @@ async fn b_l2_load_or_hydrate_directory_fails_closed_on_404_and_filters_revoked_
 
     let err_inline = load_or_hydrate_directory(&store, &empty_kc, &fix.state, None, &fix.sk_owner)
         .await
-        .err()
-        .expect("missing directory with Layer-0 inline directory present must fail closed");
+        .expect_err("missing directory with Layer-0 inline directory present must fail closed");
     assert!(
         err_inline
             .to_string()
@@ -2025,6 +2024,7 @@ async fn server_approval_sync_auto_initializes_hostd_config_once_for_hosts_only(
                 MemberProfile {
                     handle: handle.to_owned(),
                     device_name: device_name.to_owned(),
+                    member_id: None,
                 },
             );
             let dir_seq = owner_rec.directory_seq + 1;
@@ -2302,6 +2302,7 @@ impl ShareAssignE2eFixture {
             MemberProfile {
                 handle: "viewer".to_owned(),
                 device_name: "viewer-laptop".to_owned(),
+                member_id: None,
             },
         );
 
@@ -2422,6 +2423,7 @@ impl ShareAssignE2eFixture {
             MemberProfile {
                 handle: handle.to_owned(),
                 device_name: device_name.to_owned(),
+                member_id: None,
             },
         );
         self.owner_store
@@ -2943,4 +2945,263 @@ async fn i155_active_host_pin_survives_gmk_rotation_while_kicked_host_pin_become
     }
 
     fx.registry.shutdown().await;
+}
+
+#[tokio::test]
+async fn decrypt_latest_directory_surfaces_canonical_cbor_upgrade_error_and_preserves_aead_fallback() {
+    use ciborium::Value;
+    use hogman_dag::cbor::{
+        CborMapBuilder, cbor_bytes, cbor_text, encode_canonical_value_int_keys_owned,
+    };
+    use hogman_dag::{
+        EncryptedDirectory, RotateOwnerOp, compute_key_commit, encrypt_directory_bytes,
+        sign_acme_owner_rotate, sign_epoch_freshness_attestation,
+        sign_genesis_freshness_attestation,
+    };
+
+    let now = crate::ops::unix_now_secs();
+    let sk_owner_v1 = Ed25519SecretKey::generate().unwrap();
+    let sk_owner_v2 = Ed25519SecretKey::generate().unwrap();
+    let (group_id, rb) = GeneratedRecoveryBundle::generate_for_genesis(
+        &sk_owner_v1.public_key(),
+        WrapAlg::X25519MlKem768,
+    )
+    .unwrap();
+    let sk_dev = Ed25519SecretKey::generate().unwrap();
+    let dev_kem = HybridKemKeyPair::generate().unwrap();
+    let dev_ek = dev_kem.public_key().unwrap();
+    let dev_pop = sign_device_pop(&sk_dev, &group_id, &dev_ek).unwrap();
+
+    let gmk1 = Gmk::generate().unwrap();
+    let gmk2 = Gmk::generate().unwrap();
+    let dev_wrap1 = wrap_gmk(&gmk1, &dev_ek, &group_id, 1, 1, &sk_dev.public_key()).unwrap();
+    let rec_wrap1 = wrap_gmk(&gmk1, &rb.ek_recovery, &group_id, 1, 1, &rb.pk_recovery).unwrap();
+
+    let mut dir_v1 = DirectorySnapshot {
+        pen_name: "Test Pen".to_owned(),
+        pen_slug: "testpen".to_owned(),
+        ..Default::default()
+    };
+    dir_v1.members.insert(
+        sk_dev.public_key(),
+        MemberProfile {
+            handle: "alice".to_owned(),
+            device_name: "laptop".to_owned(),
+            member_id: None,
+        },
+    );
+    let enc_dir_v1 =
+        encrypt_directory(&gmk1, &group_id, 1, 1, 1, &sk_owner_v1.public_key(), &dir_v1).unwrap();
+    let genesis = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id,
+        seq: 1,
+        prev_hash: EntryHash::ZERO,
+        owner_epoch: 1,
+        recovery_epoch: 1,
+        author: sk_owner_v1.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(dev_wrap1.wrap_alg),
+        op: LogOp::Genesis(Box::new(GenesisOp {
+            pk_owner: sk_owner_v1.public_key(),
+            owner_key_alg: SigAlg::Ed25519,
+            pk_recovery: rb.pk_recovery,
+            recovery_key_alg: SigAlg::Ed25519,
+            ek_recovery: rb.ek_recovery.clone(),
+            enc_dk_recovery: rb.enc_dk_recovery.clone(),
+            initial_device_pubkey: sk_dev.public_key(),
+            initial_device_key_alg: SigAlg::Ed25519,
+            initial_device_ek: dev_ek.clone(),
+            initial_device_pop: dev_pop,
+            initial_device_is_host: false,
+            initial_device_wrap: dev_wrap1,
+            recovery_wrap: rec_wrap1,
+            key_commit: compute_key_commit(&group_id, 1, 1, &gmk1),
+            directory: enc_dir_v1,
+            min_sig_alg: SigAlg::Ed25519,
+            min_wrap_alg: WrapAlg::X25519MlKem768,
+            freshness_attestation: sign_genesis_freshness_attestation(
+                &rb.sk_recovery,
+                group_id,
+                now - 60,
+            )
+            .unwrap(),
+            owner_ek_hash: None,
+        })),
+    }
+    .sign(&sk_owner_v1)
+    .unwrap();
+    let base_state = AuthorityState::from_genesis(genesis).unwrap();
+
+    // Helper: build a RotateOwner entry (author = pk_recovery, alt_author = pk_owner_v2) carrying
+    // `enc_dir_v2` encrypted with AAD author = `pk_owner_v2` (NOT `pk_recovery`!).
+    let build_rotated_state = |enc_dir_v2: EncryptedDirectory| {
+        let mut st = base_state.clone();
+        let rec_wrap2 = wrap_gmk(&gmk2, &rb.ek_recovery, &group_id, 2, 2, &rb.pk_recovery).unwrap();
+        let rot = UnsignedLogEntry {
+            protocol_version: PROTOCOL_VERSION,
+            group_id,
+            seq: 2,
+            prev_hash: st.head_hash(),
+            owner_epoch: 2,
+            recovery_epoch: 1,
+            author: rb.pk_recovery,
+            co_signer: None,
+            sig_alg: SigAlg::Ed25519,
+            wrap_alg: Some(rec_wrap2.wrap_alg),
+            op: LogOp::RotateOwner(Box::new(RotateOwnerOp {
+                new_owner_epoch: 2,
+                pk_owner_new: sk_owner_v2.public_key(),
+                pk_owner_new_alg: SigAlg::Ed25519,
+                revoked_device_pubkeys: std::collections::BTreeSet::new(),
+                gmk_epoch: 2,
+                key_commit: compute_key_commit(&group_id, 2, 2, &gmk2),
+                recovery_wrap: rec_wrap2,
+                directory: enc_dir_v2,
+                ns1_rotate_sig: sign_acme_owner_rotate(
+                    &rb.sk_recovery,
+                    &group_id,
+                    2,
+                    &sk_owner_v2.public_key(),
+                ),
+                freshness_attestation: sign_epoch_freshness_attestation(
+                    &rb.sk_recovery,
+                    group_id,
+                    2,
+                    1,
+                    1,
+                    *st.head_hash().as_bytes(),
+                    now - 30,
+                )
+                .unwrap(),
+                owner_ek_hash: None,
+            })),
+        }
+        .sign(&rb.sk_recovery)
+        .unwrap();
+        st.apply_entry(rot, None).unwrap();
+        st
+    };
+
+    // 1. AEAD failure (DagError::Crypto) under primary author (`pk_recovery`) MUST fall back
+    //    cleanly to `alt_author` (`pk_owner_v2`) and return `Ok(Some(dir_v2))`!
+    let mut dir_v2 = dir_v1.clone();
+    dir_v2.pen_name = "Rotated Pen".to_owned();
+    let enc_alt_valid =
+        encrypt_directory(&gmk2, &group_id, 2, 2, 2, &sk_owner_v2.public_key(), &dir_v2).unwrap();
+    let st_valid = build_rotated_state(enc_alt_valid);
+    let decrypted = decrypt_latest_directory(&st_valid, &gmk2)
+        .expect("AEAD mismatch on primary author must fall back cleanly to alt_author")
+        .expect("alt_author directory must decrypt");
+    assert_eq!(decrypted, dir_v2);
+
+    // 2. CanonicalCbor failure (unknown future key 99) after valid AEAD decryption under
+    //    `alt_author` MUST propagate as `NEWER_FORMAT_UPGRADE_MSG` instead of returning `Ok(None)`!
+    let mut future_map = CborMapBuilder::new();
+    future_map
+        .insert(0, cbor_text("Future Pen"))
+        .insert(1, cbor_text("testpen"))
+        .insert(2, Value::Array(vec![]))
+        .insert(4, Value::Array(vec![]))
+        .insert(99, cbor_bytes(b"future-field".as_slice()));
+    let future_cbor = encode_canonical_value_int_keys_owned(future_map.build()).unwrap();
+    let enc_alt_future = encrypt_directory_bytes(
+        &gmk2,
+        &group_id,
+        2,
+        2,
+        2,
+        &sk_owner_v2.public_key(),
+        &future_cbor,
+    )
+    .unwrap();
+    let st_future = build_rotated_state(enc_alt_future);
+    let err = decrypt_latest_directory(&st_future, &gmk2)
+        .expect_err("CanonicalCbor decode failure must NOT be swallowed as Ok(None)");
+    assert!(
+        err.to_string().contains(super::sync::NEWER_FORMAT_UPGRADE_MSG),
+        "expected upgrade hint in error, got: {err:#}"
+    );
+
+    // 3. Wrong GMK (pure AEAD failure under BOTH primary and alt_author) still returns `Ok(None)`.
+    let wrong_gmk = Gmk::generate().unwrap();
+    assert!(
+        decrypt_latest_directory(&st_valid, &wrong_gmk)
+            .expect("pure AEAD mismatch must not masquerade as upgrade error")
+            .is_none()
+    );
+
+    // 4. Out-of-log SignedDirectorySnapshot with future CBOR key 99 surfaces `NEWER_FORMAT_UPGRADE_MSG`
+    //    through `load_or_hydrate_directory`.
+    let dir_dir = TempDirGuard::new("dir-hydrate-upgrade");
+    let registry = MockRegistry::start().await;
+    let registry_url = registry.public_url().clone();
+    let mut store = ClientStore::open(dir_dir.path().to_path_buf()).unwrap();
+    let kc = crate::state::open_device_keychains(dir_dir.path()).unwrap();
+    let fix = build_active_host_pen_fixture(&mut store, &kc, registry_url.clone());
+    let client = RegistryClient::new(registry_url, true).unwrap();
+    client
+        .create_pen(&fix.sk_owner, fix.state.entry(1).unwrap(), &[], None)
+        .await
+        .unwrap();
+
+    let enc_out_of_log_future = encrypt_directory_bytes(
+        &fix.gmk,
+        &fix.group_id,
+        1,
+        1,
+        2,
+        &fix.sk_owner.public_key(),
+        &future_cbor,
+    )
+    .unwrap();
+    let body = hogman_dag::DirectorySnapshotBody {
+        group_id: fix.group_id,
+        owner_epoch: 1,
+        gmk_epoch: 1,
+        dir_seq: 2,
+        author: fix.sk_owner.public_key(),
+        directory: enc_out_of_log_future,
+    };
+    let body_cbor = body.to_canonical_cbor().unwrap();
+    let mut msg = Vec::with_capacity(
+        hogman_dag::DIRECTORY_SNAPSHOT_SIGNING_CONTEXT.len() + body_cbor.len(),
+    );
+    msg.extend_from_slice(hogman_dag::DIRECTORY_SNAPSHOT_SIGNING_CONTEXT);
+    msg.extend_from_slice(&body_cbor);
+    let signed_future = SignedDirectorySnapshot {
+        body,
+        signature: fix.sk_owner.sign(&msg),
+    };
+    client
+        .put_directory(
+            &fix.group_id,
+            &fix.sk_owner,
+            &signed_future.to_canonical_cbor().unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let local_state = store
+        .load_pen_authority_log(&fix.group_id)
+        .unwrap()
+        .unwrap();
+    let hydrate_err = super::load_or_hydrate_directory(
+        &store,
+        &kc,
+        &local_state,
+        Some(&client),
+        &fix.sk_owner,
+    )
+    .await
+    .expect_err("load_or_hydrate_directory must fail closed on unknown future CBOR key");
+    assert!(
+        hydrate_err
+            .to_string()
+            .contains(super::sync::NEWER_FORMAT_UPGRADE_MSG),
+        "expected upgrade hint from load_or_hydrate_directory, got: {hydrate_err:#}"
+    );
+
+    registry.shutdown().await;
 }

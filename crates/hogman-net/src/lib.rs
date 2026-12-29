@@ -15,6 +15,7 @@ pub mod endpoint;
 pub mod game;
 pub mod preamble;
 pub mod proxy;
+pub mod send;
 pub mod stream;
 pub mod target_validation;
 pub mod transport;
@@ -26,7 +27,7 @@ pub use cert_status::{
     ShareCertStatus, compute_retry_wait_minutes, default_cert_status_path,
     sanitize_cert_status_error, sanitize_rate_limit_scope,
 };
-pub use hogman_dag::{ALPN_GAME, ALPN_STREAM, ALPN_WEB, PROTOCOL_VERSION};
+pub use hogman_dag::{ALPN_GAME, ALPN_SEND, ALPN_STREAM, ALPN_WEB, PROTOCOL_VERSION};
 pub use stream::validate_stream_service_slug;
 #[cfg(unix)]
 pub use target_validation::SENSITIVE_SYSTEM_DIRS;
@@ -91,11 +92,18 @@ pub enum PreflightError {
 /// Top-level transport error type for `hogman-net`.
 #[derive(Debug, Error)]
 pub enum NetError {
-    #[error("direct-only path barrier timed out (zero game bytes relayed)")]
+    #[error(
+        "direct-only path barrier timed out without a direct UDP/IP peer path (zero bytes relayed; firewall or symmetric NAT may be blocking holepunching — retry with --verbose for path diagnostics)"
+    )]
     DirectPathRequired,
 
-    #[error("QUIC relay/bootstrap handshake timed out before connection established")]
+    #[error(
+        "QUIC relay/bootstrap handshake timed out before connection established (peer may be offline, unreachable via relay, or blocked by firewall/NAT — retry with --verbose for handshake diagnostics)"
+    )]
     HandshakeTimeout,
+
+    #[error("peer is not accepting file transfers right now (ALPN_SEND disabled or refused)")]
+    SendDisabledByPeer,
 
     #[error("relay policy rejected configuration: {0}")]
     RelayPolicy(String),
@@ -114,6 +122,9 @@ pub enum NetError {
 
     #[error("UDP framing error: {0}")]
     Framing(String),
+
+    #[error("{0}")]
+    InvalidSlug(String),
 
     #[error("preflight diagnostic failed: {0}")]
     Preflight(#[from] PreflightError),

@@ -1987,6 +1987,7 @@ async fn companion_pin_file_creation_security_checks_and_rebootstrap_guard() {
     // 2. Pin file security checks (bad mode, symlink, >64 KiB, bad schema version).
     {
         let sec_log = tmp_dir.join("sec-check.json");
+        #[cfg(unix)]
         let sec_pin = authority_pin_path_for_log(&sec_log);
         save_authority_state_to_file(&sec_log, &state_ep1).unwrap();
 

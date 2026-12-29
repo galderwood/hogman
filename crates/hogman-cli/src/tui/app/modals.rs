@@ -116,8 +116,37 @@ pub(super) fn handle_modal_key_event(
             }
             return KeyAction::None;
         }
+        Some(ModalState::AcceptIncomingSend {
+            pen_slug,
+            group_id_hex,
+            transfer_id_hex,
+            root_name,
+            ..
+        }) => {
+            if matches!(code, KeyCode::Char('d' | 'D'))
+                && !modifiers.contains(KeyModifiers::CONTROL)
+                && !modifiers.contains(KeyModifiers::ALT)
+            {
+                let pen = pen_slug.clone();
+                let gid = group_id_hex.clone();
+                let tid = transfer_id_hex.clone();
+                let rname = root_name.clone();
+                state.close_modal();
+                return KeyAction::DeclineIncomingSend {
+                    pen_slug: pen,
+                    group_id_hex: gid,
+                    transfer_id_hex: tid,
+                    root_name: rname,
+                };
+            }
+            if code == KeyCode::Enter {
+                return submit_active_modal(state, now);
+            }
+            return KeyAction::None;
+        }
         Some(ModalState::OpenDoorConfig {
             pen_slug,
+            local_is_owner,
             door_kind,
             ttl_preset,
             error,
@@ -131,9 +160,23 @@ pub(super) fn handle_modal_key_event(
                     *ttl_preset = ttl_preset.next();
                     *error = None;
                 }
+                KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::Tab
+                | KeyCode::BackTab
+                | KeyCode::Char(' ') => {
+                    if *local_is_owner {
+                        *door_kind = match *door_kind {
+                            DoorKind::JoinPen => DoorKind::AddOwnDevice,
+                            DoorKind::AddOwnDevice => DoorKind::JoinPen,
+                        };
+                        *error = None;
+                    }
+                }
                 KeyCode::Enter => {
                     let pen = pen_slug.clone();
                     let ttl_secs = ttl_preset.secs();
+                    let own_device = *door_kind == DoorKind::AddOwnDevice;
                     let drops = if *door_kind == DoorKind::JoinPen {
                         POBOX_DEFAULT_MAX_DROPS
                     } else {
@@ -147,6 +190,7 @@ pub(super) fn handle_modal_key_event(
                         pen_slug: pen,
                         ttl_secs,
                         max_drops: drops,
+                        own_device,
                     };
                 }
                 _ => {}
@@ -337,10 +381,12 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
         | ModalState::ApproveEscalation { pen_slug, .. }
         | ModalState::ApproveOwnerDeviceAdd { pen_slug, .. }
         | ModalState::ApproveBackfill { pen_slug, .. }
+        | ModalState::ApproveOwnDeviceBackfill { pen_slug, .. }
         | ModalState::KickDevice { pen_slug, .. }
         | ModalState::NewShare { pen_slug, .. }
         | ModalState::RemoveShare { pen_slug, .. }
-        | ModalState::ComposeMessage { pen_slug, .. } => Some(pen_slug.as_str()),
+        | ModalState::ComposeMessage { pen_slug, .. }
+        | ModalState::AcceptIncomingSend { pen_slug, .. } => Some(pen_slug.as_str()),
         ModalState::OpenDoorConfig { .. }
         | ModalState::OpenDoorAlreadyExists { .. }
         | ModalState::OpenDoorLive { .. }
@@ -358,6 +404,7 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
         | ModalState::ApproveEscalation { input, .. }
         | ModalState::ApproveOwnerDeviceAdd { input, .. }
         | ModalState::ApproveBackfill { input, .. }
+        | ModalState::ApproveOwnDeviceBackfill { input, .. }
         | ModalState::KickDevice { input, .. }
         | ModalState::RemoveShare { input, .. } => {
             Some(evaluate_modal_confirmation(&modal_snapshot, &input.text))
@@ -591,6 +638,44 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
                 KeyAction::None
             }
         },
+        ModalState::ApproveOwnDeviceBackfill {
+            pen_slug,
+            door_id_hex,
+            knock_id,
+            handle,
+            device_name,
+            input,
+            ..
+        } => match confirm_decision.expect("confirmation modal") {
+            ModalConfirmDecision::Confirmed => {
+                let typed_sas = input.text.trim().to_owned();
+                state.close_modal();
+                KeyAction::CommitOwnDeviceBackfill {
+                    pen_slug,
+                    door_id_hex,
+                    knock_id,
+                    handle,
+                    device_name,
+                    typed_sas,
+                }
+            }
+            ModalConfirmDecision::Declined => {
+                state.close_modal();
+                state.push_log(LogLevel::Warn, "Own-device directory backfill skipped.");
+                state.set_toast(
+                    LogLevel::Warn,
+                    "Skipped own-device directory backfill.",
+                    now,
+                );
+                KeyAction::None
+            }
+            ModalConfirmDecision::Invalid(err) => {
+                if let Some(ref mut m) = state.modal {
+                    m.set_error(Some(err));
+                }
+                KeyAction::None
+            }
+        },
         ModalState::KickDevice {
             pen_slug,
             handle,
@@ -741,6 +826,39 @@ fn submit_active_modal(state: &mut TuiState, now: Instant) -> KeyAction {
                 pen_slug,
                 group_id_hex,
                 password: super::RedactedPassword(pw),
+            }
+        }
+        ModalState::AcceptIncomingSend {
+            pen_slug,
+            group_id_hex,
+            transfer_id_hex,
+            sender_handle,
+            sender_device,
+            root_name,
+            dest_dir,
+            dest_error,
+            ..
+        } => {
+            let Some(dir) = dest_dir else {
+                let err = dest_error.unwrap_or_else(|| {
+                    "Default download directory unavailable — press Esc and run CLI --dir."
+                        .to_owned()
+                });
+                if let Some(ref mut m) = state.modal {
+                    m.set_error(Some(err));
+                }
+                return KeyAction::None;
+            };
+            let peer_label =
+                super::super::state::format_send_peer_label(&sender_handle, &sender_device);
+            state.close_modal();
+            KeyAction::AcceptIncomingSend {
+                pen_slug,
+                group_id_hex,
+                transfer_id_hex,
+                dest_dir: dir,
+                root_name,
+                peer_label,
             }
         }
         ModalState::OpenDoorConfig { .. }

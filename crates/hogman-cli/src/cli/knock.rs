@@ -45,11 +45,11 @@ use crate::state::{
 use super::DEFAULT_REGISTRY_URL;
 use super::style;
 use super::terminal::{
-    MAX_SECRET_LINE_BYTES, NoEchoGuard, persist_identity_defaults_best_effort,
+    MAX_SECRET_LINE_BYTES, persist_identity_defaults_best_effort,
     prompt_device_name_proposal_with_io, prompt_handle_with_default_io,
     propose_default_device_name_with_store_and_config,
     propose_default_handle_with_store_and_config, read_bounded_secret_line, read_os_user_env,
-    read_secret_line_with_active_guard, resolve_default_device_name_non_interactive,
+    read_structured_secret_line_masked_sync, resolve_default_device_name_non_interactive,
     resolve_effective_pen_or_pick_with_io, sanitize_cli_display,
 };
 
@@ -121,13 +121,7 @@ impl ApprovePromptIo for StdApproveIo {
 
     fn read_secret_line(&mut self, no_echo: bool) -> io::Result<Option<Zeroizing<String>>> {
         let res = if no_echo {
-            let guard =
-                NoEchoGuard::disable_echo_with_fallback("pass the door key via --stdin instead")
-                    .map_err(io::Error::other)?;
-            let r = read_secret_line_with_active_guard(&guard, MAX_SECRET_LINE_BYTES);
-            drop(guard);
-            let _ = writeln!(io::stderr());
-            r
+            read_structured_secret_line_masked_sync("pass the door key via --stdin instead")
         } else {
             read_bounded_secret_line(io::stdin().lock(), MAX_SECRET_LINE_BYTES)
         };
@@ -985,6 +979,7 @@ pub async fn run_pobox_knock<IO: ApprovePromptIo>(
     let _ = sweep_expired_doors(&store, &keychain)?;
     let config = load_config(state_dir, allow_insecure_http)?;
 
+    let prompted_interactively = !stdin && door_key_arg.is_none();
     let door_key: Zeroizing<String> = if stdin {
         io.read_secret_line(false)?
             .ok_or_else(|| anyhow::anyhow!("canceled (empty door key on stdin)"))?
@@ -1003,6 +998,13 @@ pub async fn run_pobox_knock<IO: ApprovePromptIo>(
             .ok_or_else(|| anyhow::anyhow!("canceled (EOF)"))?
     };
     let trimmed_key = door_key.trim_matches(|c: char| c.is_ascii_whitespace());
+    let _ = hogman_dag::pobox::parse_door_key(trimmed_key)?;
+    if prompted_interactively && !json {
+        io.write_prompt(&format!(
+            "{} Door key received (hgd1 format OK)\n",
+            style::ok("✓", io.use_stderr_color())
+        ))?;
+    }
 
     let interactive = !stdin && io.is_interactive() && !json;
     let os_user = read_os_user_env();
@@ -4180,5 +4182,129 @@ mod tests {
             assert_eq!(reloaded.default_handle.as_deref(), Some("externaldev"));
             assert_eq!(reloaded.device_name.as_deref(), Some("workstation-99"));
         }
+    }
+
+    #[tokio::test]
+    async fn knock_interactive_confirms_valid_door_key_and_fails_closed_before_handle_on_invalid() {
+        let fx = setup_local_pen_fixture().await;
+        let mut open_io = ScriptedIo::new(&[]);
+        let opened = run_pobox_open(
+            fx.owner_dir.path(),
+            true,
+            true,
+            Some("farm"),
+            Some("10m"),
+            Some(5),
+            &mut open_io,
+        )
+        .await
+        .unwrap();
+
+        // 1. Valid interactive knock emits secret-free format confirmation right after key prompt.
+        let joiner_ok = LocalTestDir::new("confirm-valid-door-key");
+        let mut ok_io = ScriptedIo::new_interactive(&[&opened.door_key, "alice\n", "alice-box\n"]);
+        let _ = run_pobox_knock(
+            joiner_ok.path(),
+            true,
+            false,
+            None,
+            false,
+            None,
+            None,
+            false,
+            true,
+            false,
+            Some(fx.registry_url.clone()),
+            None,
+            None,
+            &mut ok_io,
+        )
+        .await
+        .unwrap();
+        assert!(
+            ok_io
+                .prompts
+                .contains("Door key (hgd1....): ✓ Door key received (hgd1 format OK)\n"),
+            "expected immediate format confirmation after interactive door key prompt: {:?}",
+            ok_io.prompts
+        );
+        assert!(
+            !ok_io.prompts.contains(opened.door_key.as_str()),
+            "confirmation line must never echo any part of the door key"
+        );
+
+        // 2. Interactive `--json` mode suppresses the human confirmation line.
+        let joiner_json = LocalTestDir::new("confirm-json-silent");
+        let mut json_io = ScriptedIo::new_interactive(&[&opened.door_key]);
+        let _ = run_pobox_knock(
+            joiner_json.path(),
+            true,
+            true,
+            None,
+            false,
+            Some("bob"),
+            Some("bob-box"),
+            false,
+            true,
+            false,
+            Some(fx.registry_url.clone()),
+            None,
+            None,
+            &mut json_io,
+        )
+        .await
+        .unwrap();
+        assert!(
+            !json_io.prompts.contains("Door key received"),
+            "--json mode must not print human confirmation line: {:?}",
+            json_io.prompts
+        );
+
+        // 3. Invalid door key fails closed IMMEDIATELY before prompting for handle or device name,
+        //    and never echoes the malformed input.
+        let joiner_bad = LocalTestDir::new("confirm-invalid-door-key");
+        let bogus_secret = "not-a-valid-door-key-super-secret-value";
+        let mut bad_io = ScriptedIo::new_interactive(&[bogus_secret, "carol\n", "carol-box\n"]);
+        let err = run_pobox_knock(
+            joiner_bad.path(),
+            true,
+            false,
+            None,
+            false,
+            None,
+            None,
+            false,
+            true,
+            false,
+            Some(fx.registry_url.clone()),
+            None,
+            None,
+            &mut bad_io,
+        )
+        .await
+        .expect_err("malformed door key must fail immediately");
+        assert!(
+            err.to_string().contains("hgd1."),
+            "expected format error mentioning hgd1., got: {err}"
+        );
+        assert!(
+            !err.to_string().contains(bogus_secret),
+            "error must never echo the invalid secret input: {err}"
+        );
+        assert!(
+            !bad_io.prompts.contains("Your handle"),
+            "invalid door key must fail BEFORE handle prompt: {:?}",
+            bad_io.prompts
+        );
+        assert!(
+            !bad_io.prompts.contains("Device name"),
+            "invalid door key must fail BEFORE device name prompt: {:?}",
+            bad_io.prompts
+        );
+        assert!(
+            !bad_io.prompts.contains("Door key received"),
+            "invalid door key must not print confirmation: {:?}",
+            bad_io.prompts
+        );
     }
 }

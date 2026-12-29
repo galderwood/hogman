@@ -113,7 +113,8 @@ impl ModalBody {
         }
     }
 
-    /// Renders a masked (`•`) single-line [`SecretModalInput`] without ever echoing cleartext.
+    /// Renders a fixed-width, non-length-leaking [`SecretModalInput`] row without ever echoing
+    /// cleartext or setting cursor column from password length.
     fn push_secret_input(
         &mut self,
         prompt: &str,
@@ -121,13 +122,61 @@ impl ModalBody {
         prompt_style: Style,
         theme: &Theme,
     ) {
-        let masked_len = input.char_len();
-        let masked_cursor_chars = input.cursor_char_index().min(masked_len);
-        let masked_text: String = std::iter::repeat_n('•', masked_len).collect();
-        let cursor_byte = masked_cursor_chars * '•'.len_utf8();
-        let mut masked_proxy = ModalInput::new(masked_text);
-        masked_proxy.cursor = cursor_byte;
-        self.push_input(prompt, &masked_proxy, prompt_style, theme, true);
+        const PULSE_FRAMES: [&str; 3] = ["[•  ]", "[ • ]", "[  •]"];
+
+        let max_cols = usize::from(self.inner.width);
+        if max_cols == 0 {
+            self.lines.push(Line::from(""));
+            self.cursor_pos = None;
+            return;
+        }
+
+        let line_y = self
+            .inner
+            .y
+            .saturating_add(u16::try_from(self.lines.len()).unwrap_or(u16::MAX));
+        let prompt_fit = if display_width(prompt) >= max_cols {
+            truncate_to_width(prompt, max_cols.saturating_sub(1))
+        } else {
+            prompt.to_owned()
+        };
+        let prompt_w = display_width(&prompt_fit);
+        let avail = max_cols.saturating_sub(prompt_w);
+
+        let indicator = if input.is_empty() {
+            ""
+        } else {
+            PULSE_FRAMES[usize::from(input.activity_tick()) % PULSE_FRAMES.len()]
+        };
+        let visible = truncate_to_width(indicator, avail);
+        let vis_w = display_width(&visible);
+        let pad_w = avail.saturating_sub(vis_w);
+        let input_style = theme.input_active();
+
+        let mut spans = vec![
+            Span::styled(prompt_fit, prompt_style),
+            Span::styled(visible, input_style),
+        ];
+        if pad_w > 0 && theme.has_surface_bg() {
+            spans.push(Span::styled(" ".repeat(pad_w), input_style));
+        }
+        self.lines.push(Line::from(spans));
+        // When empty, place cursor at fixed `prompt_w`; once non-empty, hide cursor (`None`)
+        // so terminal cursor column can NEVER reveal password length.
+        self.cursor_pos = if input.is_empty() && line_y < self.inner.bottom() {
+            let max_x = self
+                .inner
+                .x
+                .saturating_add(self.inner.width.saturating_sub(1));
+            let cx = self
+                .inner
+                .x
+                .saturating_add(u16::try_from(prompt_w).unwrap_or(u16::MAX))
+                .min(max_x);
+            Some(Position::new(cx, line_y))
+        } else {
+            None
+        };
     }
 }
 

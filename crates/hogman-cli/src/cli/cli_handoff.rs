@@ -13,6 +13,7 @@
 //!   falls back cleanly to manual code paste
 
 use std::ffi::OsStr;
+use std::io::IsTerminal;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -35,9 +36,11 @@ use zeroize::Zeroizing;
 use super::admission::{
     MAX_CLAIM_CODE_FILE_BYTES, read_claim_code_stdin_or_prompt, validate_pig_claim_code,
 };
+#[cfg(any(not(unix), test))]
+use super::terminal::MAX_SECRET_LINE_BYTES;
 #[cfg(not(unix))]
-use super::terminal::read_secret_line_from_event_source;
-use super::terminal::{MAX_SECRET_LINE_BYTES, NoEchoGuard, read_bounded_secret_line};
+use super::terminal::read_bounded_secret_line;
+use super::terminal::{emit_secret_received_ok, read_structured_secret_line_masked};
 
 /// Maximum accepted `POST /callback` body size in bytes (rejects oversize with HTTP 413).
 pub const CLI_CALLBACK_MAX_BODY_BYTES: usize = 4096;
@@ -398,22 +401,10 @@ async fn wait_readable_non_regular_fd(dup_fd: std::os::fd::OwnedFd) -> std::io::
     Ok(true)
 }
 
-/// Waits for pasted claim-code input without spawning a detached blocking stdin reader thread
-/// while the browser callback race is still active.
-///
-/// On Unix, duplicates stdin's fd, checks for regular files (`S_ISREG`, avoiding macOS kqueue
-/// hangs on empty regular files), and registers non-regular fds with
-/// `tokio::net::unix::pipe::Receiver::from_owned_fd_unchecked` (pure safe Rust; compatible with
-/// `#![forbid(unsafe_code)]`, does not call `is_pipe` or toggle `O_NONBLOCK`). Dropping the
-/// `Receiver` closes only the duplicated fd, leaving fd 0 open, blocking, and unconsumed so
-/// subsequent prompts (`prompt_pen_name_with_io`) receive the user's first line.
 #[cfg(unix)]
-async fn wait_for_claim_code_paste() -> anyhow::Result<Zeroizing<String>> {
-    use std::io::{IsTerminal, Write};
+async fn wait_for_claim_code_paste_non_tty() -> anyhow::Result<Zeroizing<String>> {
     use std::os::fd::{AsFd, OwnedFd};
-    use tokio::net::unix::pipe::Receiver;
 
-    let is_tty = std::io::stdin().is_terminal();
     let dup_fd = match std::io::stdin().as_fd().try_clone_to_owned() {
         Ok(fd) => fd,
         Err(_) => return read_claim_code_stdin_or_prompt().await,
@@ -424,110 +415,42 @@ async fn wait_for_claim_code_paste() -> anyhow::Result<Zeroizing<String>> {
         return read_claim_code_stdin_or_prompt().await;
     }
     let dup_fd: OwnedFd = file.into();
-
-    if is_tty {
-        let pipe_rx = match Receiver::from_owned_fd_unchecked(dup_fd) {
-            Ok(rx) => rx,
-            Err(_) => {
-                // Non-pollable fd (e.g. `/dev/null` on some platforms); fall back to direct read.
-                return read_claim_code_stdin_or_prompt().await;
-            }
-        };
-        // Hold NoEchoGuard while waiting on the TTY so pasted codes are never echoed,
-        // and restore echo immediately on Ctrl-C or when the browser callback drops this future.
-        let guard = NoEchoGuard::disable_echo()?;
-        {
-            let mut stderr = std::io::stderr().lock();
-            write!(stderr, "Enter sign-up code (PIG-XXXX-XXXX): ")?;
-            stderr.flush()?;
-        }
-        let read_res = tokio::select! {
-            biased;
-            _ = tokio::signal::ctrl_c() => Err(anyhow::anyhow!("canceled by interrupt")),
-            ready = pipe_rx.readable() => {
-                ready?;
-                drop(pipe_rx);
-                let line = tokio::task::spawn_blocking(|| {
-                    read_bounded_secret_line(std::io::stdin().lock(), MAX_SECRET_LINE_BYTES)
-                })
-                .await
-                .map_err(|err| anyhow::anyhow!("stdin reader task failed: {err}"))??;
-                Ok(line)
-            }
-        };
-        drop(guard);
-        let _ = writeln!(std::io::stderr());
-        let entered = read_res?;
-        validate_pasted_claim_code(&entered)
-    } else {
-        let _ = wait_readable_non_regular_fd(dup_fd).await?;
-        read_claim_code_stdin_or_prompt().await
-    }
+    let _ = wait_readable_non_regular_fd(dup_fd).await?;
+    read_claim_code_stdin_or_prompt().await
 }
 
 #[cfg(not(unix))]
+async fn wait_for_claim_code_paste_non_tty() -> anyhow::Result<Zeroizing<String>> {
+    let line = tokio::task::spawn_blocking(|| {
+        read_bounded_secret_line(std::io::stdin().lock(), MAX_SECRET_LINE_BYTES)
+    })
+    .await
+    .map_err(|err| anyhow::anyhow!("stdin reader task failed: {err}"))??;
+    validate_pasted_claim_code(&line)
+}
+
+/// Waits for pasted claim-code input while racing the browser loopback callback.
+///
+/// - Interactive TTY (Unix & Windows): uses [`read_structured_secret_line_masked`] backed by
+///   `CrosstermRawModeGuard` + `Arc<AtomicBool>` cancel guard + `crossterm::event::poll(50ms)`
+///   with `*` feedback and post-Enter `✓ Claim code received` confirmation. Dropping this future
+///   when the browser callback wins immediately sets `cancel = true` and restores terminal raw
+///   mode and bracketed paste so subsequent prompts (`Pen name:`) receive user input intact.
+/// - Non-TTY: keeps zero-echo piped stdin reading without spawning a blocking reader thread on
+///   Unix until the pipe becomes readable.
 async fn wait_for_claim_code_paste() -> anyhow::Result<Zeroizing<String>> {
-    use std::io::{IsTerminal, Write};
-    use std::sync::atomic::{AtomicBool, Ordering};
-
     if !std::io::stdin().is_terminal() {
-        let line = tokio::task::spawn_blocking(|| {
-            read_bounded_secret_line(std::io::stdin().lock(), MAX_SECRET_LINE_BYTES)
-        })
-        .await
-        .map_err(|err| anyhow::anyhow!("stdin reader task failed: {err}"))??;
-        return validate_pasted_claim_code(&line);
+        return wait_for_claim_code_paste_non_tty().await;
     }
 
-    // Hold the cancel flag and NoEchoGuard together so when `tokio::select!`'s browser callback
-    // arm wins (or Ctrl-C fires), `cancel` is set first and raw mode is disabled immediately
-    // before returning, ensuring the polling task never consumes keystrokes meant for `Pen name:`.
-    struct CancelAndRestoreGuard {
-        cancel: Arc<AtomicBool>,
-        _no_echo: NoEchoGuard,
-    }
-
-    impl Drop for CancelAndRestoreGuard {
-        fn drop(&mut self) {
-            self.cancel.store(true, Ordering::Release);
-        }
-    }
-
-    let no_echo = NoEchoGuard::disable_echo()?;
-    {
-        let mut stderr = std::io::stderr().lock();
-        write!(stderr, "Enter sign-up code (PIG-XXXX-XXXX): ")?;
-        stderr.flush()?;
-    }
-    let cancel = Arc::new(AtomicBool::new(false));
-    let guard = CancelAndRestoreGuard {
-        cancel: Arc::clone(&cancel),
-        _no_echo: no_echo,
-    };
-
-    let reader_handle = tokio::task::spawn_blocking(move || {
-        read_secret_line_from_event_source(
-            MAX_SECRET_LINE_BYTES,
-            &cancel,
-            || crossterm::event::poll(Duration::from_millis(50)),
-            crossterm::event::read,
-        )
-    });
-
-    let read_res: anyhow::Result<Zeroizing<String>> = tokio::select! {
-        biased;
-        _ = tokio::signal::ctrl_c() => Err(anyhow::anyhow!("canceled by interrupt")),
-        res = reader_handle => match res {
-            Ok(Ok(Some(line))) => Ok(line),
-            Ok(Ok(None)) => Err(anyhow::anyhow!("canceled by interrupt")),
-            Ok(Err(err)) => Err(err.into()),
-            Err(err) => Err(anyhow::anyhow!("stdin reader task failed: {err}")),
-        },
-    };
-    drop(guard);
-    let _ = writeln!(std::io::stderr());
-    let entered = read_res?;
-    validate_pasted_claim_code(&entered)
+    let entered = read_structured_secret_line_masked(
+        "Enter sign-up code (PIG-XXXX-XXXX): ",
+        "pass the sign-up code via --claim-code-stdin instead",
+    )
+    .await?;
+    let code = validate_pasted_claim_code(&entered)?;
+    emit_secret_received_ok("Claim code received");
+    Ok(code)
 }
 
 /// Starts a single-use RFC 8252 loopback listener on `127.0.0.1:0`, optionally opens the browser
@@ -605,22 +528,30 @@ pub async fn run_cli_loopback_handoff(
     }
 
     eprintln!("Waiting for browser hand-off (or paste your PIG-XXXX-XXXX code below):");
-    let outcome = tokio::select! {
+    let (outcome, needs_trailing_newline) = tokio::select! {
         res = tokio::time::timeout(timeout, rx) => match res {
-            Ok(Ok((code, pen_slug))) => {
-                eprintln!();
-                CliHandoffOutcome::Received { code, pen_slug }
-            }
-            Ok(Err(_)) | Err(_) => CliHandoffOutcome::TimedOut,
+            Ok(Ok((code, pen_slug))) => (CliHandoffOutcome::Received { code, pen_slug }, true),
+            Ok(Err(_)) | Err(_) => (
+                CliHandoffOutcome::TimedOut,
+                std::io::stdin().is_terminal(),
+            ),
         },
         paste_res = wait_for_claim_code_paste() => {
             let code = paste_res?;
-            CliHandoffOutcome::Received {
-                code,
-                pen_slug: None,
-            }
+            (
+                CliHandoffOutcome::Received {
+                    code,
+                    pen_slug: None,
+                },
+                false,
+            )
         }
     };
+    // `wait_for_claim_code_paste()` (and its `CrosstermRawModeGuard`) has dropped on select exit,
+    // so terminal `ONLCR` is restored before printing the newline.
+    if needs_trailing_newline {
+        eprintln!();
+    }
     let _ = shutdown_tx.send(());
     if tokio::time::timeout(Duration::from_secs(2), &mut server)
         .await
@@ -933,7 +864,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancellable_event_paste_callback_win_preserves_subsequent_prompt_input() {
-        use super::super::terminal::read_secret_line_from_event_source;
+        use super::super::terminal::{SecretFeedbackMode, read_line_from_event_source};
         use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
         use std::collections::VecDeque;
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -958,8 +889,12 @@ mod tests {
         let winner = {
             let cancel_guard = CancelOnDrop(Arc::clone(&cancel));
             let mut reader = tokio::task::spawn_blocking(move || {
-                read_secret_line_from_event_source(
+                let mut sink = Vec::new();
+                read_line_from_event_source(
                     MAX_SECRET_LINE_BYTES,
+                    true,
+                    SecretFeedbackMode::MaskStars,
+                    &mut sink,
                     &cancel_worker,
                     || {
                         std::thread::sleep(Duration::from_millis(20));

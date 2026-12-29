@@ -19,7 +19,7 @@ use crate::cli::admission::{
 use crate::cli::args::PenRegisterArgs;
 use crate::cli::knock::{ApprovePromptIo, StdApproveIo};
 use crate::cli::style;
-use crate::cli::terminal::{read_secret_line_no_echo_with_fallback, sanitize_cli_display};
+use crate::cli::terminal::sanitize_cli_display;
 use crate::cli::{CliContext, parse_and_validate_relays};
 use crate::config::load_config;
 use crate::ops::{
@@ -36,7 +36,9 @@ use crate::state::{
 };
 
 use super::init::{AdmissionInput, load_admission_input};
-use super::recovery::read_recovery_phrase_from_file;
+use super::recovery::{
+    read_recovery_phrase_from_file, read_recovery_phrase_interactive_masked,
+};
 
 /// Mandatory Backblaze B2 Object Lock backup retention disclosure shown on pen deletion (`D-100`).
 pub const B2_BACKUP_RETENTION_DISCLOSURE: &str = "Backups: Backblaze B2 Object Lock retains encrypted pen backup data for up to 28 days after deletion.";
@@ -462,22 +464,20 @@ pub(super) async fn run_pen_cancel_delete_with_io<IO: ApprovePromptIo>(
             bail!("non-interactive recovery cancel-delete requires --phrase-file <path|->");
         }
         let parsed = if use_no_echo_stdin {
-            let line = read_secret_line_no_echo_with_fallback(
-                "Enter 24-word BIP-39 recovery phrase: ",
+            read_recovery_phrase_interactive_masked(
                 "pass the recovery phrase via --phrase-file instead",
             )
-            .await?;
-            RecoveryPhrase::parse(line.trim())
+            .await?
         } else {
-            io.write_prompt("Enter 24-word BIP-39 recovery phrase: ")?;
+            io.write_prompt("Enter 24-word recovery phrase: ")?;
             let Some(mut line) = io.read_line()? else {
                 bail!("canceled (EOF)");
             };
             let res = RecoveryPhrase::parse(line.trim());
             line.zeroize();
-            res
+            res?
         };
-        Some(parsed?)
+        Some(parsed)
     } else {
         let has_local_owner_key = keychain
             .owner()
@@ -489,22 +489,20 @@ pub(super) async fn run_pen_cancel_delete_with_io<IO: ApprovePromptIo>(
                 bail!("non-interactive recovery cancel-delete requires --phrase-file <path|->");
             }
             let parsed = if use_no_echo_stdin {
-                let line = read_secret_line_no_echo_with_fallback(
-                    "Enter 24-word BIP-39 recovery phrase: ",
+                read_recovery_phrase_interactive_masked(
                     "pass the recovery phrase via --phrase-file instead",
                 )
-                .await?;
-                RecoveryPhrase::parse(line.trim())
+                .await?
             } else {
-                io.write_prompt("Enter 24-word BIP-39 recovery phrase: ")?;
+                io.write_prompt("Enter 24-word recovery phrase: ")?;
                 let Some(mut line) = io.read_line()? else {
                     bail!("canceled (EOF)");
                 };
                 let res = RecoveryPhrase::parse(line.trim());
                 line.zeroize();
-                res
+                res?
             };
-            Some(parsed?)
+            Some(parsed)
         } else {
             // Using local owner key for cancel-delete (NOT --recovery / --phrase-file):
             // unlock password-sealed vault cleanly now.

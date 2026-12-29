@@ -390,6 +390,7 @@ async fn hydrate_standalone_pen_directory_best_effort(
     {
         Ok(h) => h,
         Err(err) => {
+            let err = ops::map_canonical_cbor_upgrade_error(err);
             warn!(
                 group_id = %group_id_hex,
                 %err,
@@ -1418,6 +1419,7 @@ mod pobox_tests {
             MemberProfile {
                 handle: "old-owner".to_owned(),
                 device_name: "owner-box".to_owned(),
+                member_id: None,
             },
         );
         dir_epoch1.members.insert(
@@ -1425,6 +1427,7 @@ mod pobox_tests {
             MemberProfile {
                 handle: "bob".to_owned(),
                 device_name: "bob-laptop".to_owned(),
+                member_id: None,
             },
         );
         dir_epoch1.members.insert(
@@ -1432,6 +1435,7 @@ mod pobox_tests {
             MemberProfile {
                 handle: "charlie".to_owned(),
                 device_name: "charlie-phone".to_owned(),
+                member_id: None,
             },
         );
 
@@ -1572,6 +1576,7 @@ mod pobox_tests {
             MemberProfile {
                 handle: "fresh-owner".to_owned(),
                 device_name: "owner-box".to_owned(),
+                member_id: None,
             },
         );
         dir_epoch2.members.insert(
@@ -1579,6 +1584,7 @@ mod pobox_tests {
             MemberProfile {
                 handle: "bob".to_owned(),
                 device_name: "bob-laptop".to_owned(),
+                member_id: None,
             },
         );
         let revoke_charlie = UnsignedLogEntry {

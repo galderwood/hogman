@@ -462,6 +462,18 @@ pub(super) fn render_single_left_panel(
                                 PendingRequestItem::AddOwnDrop { device_name, .. } => {
                                     ("[OWN]", sanitize_single_line(device_name))
                                 }
+                                PendingRequestItem::AddOwnBackfill {
+                                    handle,
+                                    device_name,
+                                    ..
+                                } => (
+                                    "[OBF]",
+                                    format!(
+                                        "@{} / {}",
+                                        sanitize_single_line(handle),
+                                        sanitize_single_line(device_name),
+                                    ),
+                                ),
                                 PendingRequestItem::OwnerDeviceAdd {
                                     authoritative_handle,
                                     new_device_name,

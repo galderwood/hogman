@@ -16,7 +16,9 @@ use std::time::Duration;
 
 use anyhow::{Context, bail};
 use hogman_dag::pobox::{DoorKind, POBOX_ID_LEN};
-use hogman_dag::{GroupId, derive_pen_transport_key, normalize_member_handle};
+use hogman_dag::{
+    GroupId, derive_pen_transport_key, normalize_member_handle, normalize_member_handle_for_write,
+};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
@@ -26,10 +28,11 @@ pub(crate) use crate::ops::pobox_door::parse_door_id_hex;
 use crate::ops::pobox_door::{
     ForwardedDeviceAdd, OwnerRequestAction, PoboxApprovedDevice, VerifiedOwnerDeviceAdd,
     VerifiedPoboxDrop, ack_pobox_door_drops, approve_pobox_join_drop,
-    backfill_join_drop_directory_if_missing, close_pobox_door, fetch_and_verify_door_drops,
+    approve_pobox_owner_own_device_drop, backfill_join_drop_directory_if_missing,
+    backfill_owner_own_device_directory_if_missing, close_pobox_door, fetch_and_verify_door_drops,
     forward_device_add_to_owner, list_pobox_owner_requests, open_pobox_door,
     process_pobox_owner_request, reconstruct_persisted_door, resolve_door_opener_key,
-    sweep_expired_doors, validate_max_drops,
+    sweep_expired_doors, validate_max_drops, verify_typed_sas,
 };
 use crate::ops::{
     load_or_hydrate_directory, load_or_init_master_seed, load_owner_secret_key_opt, resolve_pen,
@@ -37,8 +40,8 @@ use crate::ops::{
 };
 use crate::registry_client::{RegistryClient, RegistryClientError};
 use crate::state::{
-    ClientStore, OwnerUnlockCache, delete_door_secret, list_door_index, load_door_secret,
-    open_session_keychains,
+    ClientStore, OwnerKeyVaultStore, OwnerUnlockCache, delete_door_secret, list_door_index,
+    load_door_secret, open_session_keychains,
 };
 
 use super::app::{
@@ -179,6 +182,7 @@ impl DoorController for PoboxDoorController {
         pen_slug: &'a str,
         ttl_secs: i64,
         max_drops: u8,
+        own_device: bool,
     ) -> DoorFuture<'a, anyhow::Result<ActiveDoorView>> {
         let pen = pen_slug.to_owned();
         Box::pin(async move {
@@ -188,15 +192,24 @@ impl DoorController for PoboxDoorController {
             let _ = sweep_expired_doors(&store, &keychain)?;
 
             // Fail closed on out-of-range `max_drops` (`0` or `> POBOX_MAX_DROPS_LIMIT`) and
-            // on non-owner `AddOwnDevice` doors with `max_drops != 1` (no silent clamping).
-            // `open_pobox_door` also re-enforces `max_drops == 1` post-Layer-0 sync in case
-            // ownership rotated remotely before `open` ran.
+            // on `AddOwnDevice` doors (either explicit `own_device == true` or non-owner) with
+            // `max_drops != 1` (no silent clamping). Never unlocks `HGO1` when `own_device == true`.
             let validated_max_drops = validate_max_drops(max_drops)?;
             let rec = resolve_pen(&store, &pen)?.clone();
-            let is_local_owner = load_owner_secret_key_opt(&keychain, rec.group_id)?
-                .is_some_and(|sk| sk.public_key() == rec.pk_owner);
-            if !is_local_owner && validated_max_drops != 1 {
-                bail!("AddOwnDevice doors only support max_drops = 1 (got {validated_max_drops})");
+            if own_device {
+                if validated_max_drops != 1 {
+                    bail!(
+                        "AddOwnDevice doors only support max_drops = 1 (got {validated_max_drops})"
+                    );
+                }
+            } else {
+                let is_local_owner = load_owner_secret_key_opt(&keychain, rec.group_id)?
+                    .is_some_and(|sk| sk.public_key() == rec.pk_owner);
+                if !is_local_owner && validated_max_drops != 1 {
+                    bail!(
+                        "AddOwnDevice doors only support max_drops = 1 (got {validated_max_drops})"
+                    );
+                }
             }
 
             let opened = open_pobox_door(
@@ -205,6 +218,7 @@ impl DoorController for PoboxDoorController {
                 &pen,
                 ttl_secs,
                 Some(validated_max_drops),
+                own_device,
                 self.allow_insecure_http,
             )
             .await?;
@@ -698,28 +712,75 @@ impl DoorController for PoboxDoorController {
                         DoorKind::AddOwnDevice => {
                             let master_seed = load_or_init_master_seed(&keychain)?;
                             let sk_member = derive_pen_transport_key(&master_seed, &group_id);
-                            let forwarded = forward_device_add_to_owner(
-                                &mut store, &keychain, &client, &sk_member, &drop, true,
-                            )
-                            .await?;
-                            if let Some(ref sess) = self.active {
-                                sess.dismissed_knocks
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .insert(knock_id.clone());
-                                sess.pending_drops
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .remove(&knock_id);
+                            let local_pk_owner = store
+                                .load_pen_authority_log_readonly(&group_id)
+                                .ok()
+                                .flatten()
+                                .map_or(rec.pk_owner, |st| st.pk_owner());
+                            let owner_info = keychain.inspect_owner_state(group_id)?;
+                            if owner_info.active_pk_owner == Some(local_pk_owner)
+                                && drop.door.opener_pubkey == rec.device_pubkey
+                            {
+                                let sk_owner = load_owner_secret_key_opt(&keychain, group_id)?
+                                    .ok_or_else(|| {
+                                        anyhow::anyhow!(
+                                            "owner signing key not found for pen '{pen_slug}'"
+                                        )
+                                    })?;
+                                let approved = approve_pobox_owner_own_device_drop(
+                                    &mut store,
+                                    &keychain,
+                                    &client,
+                                    &sk_owner,
+                                    &sk_member,
+                                    &drop,
+                                    true,
+                                )
+                                .await?;
+                                if let Some(ref sess) = self.active {
+                                    sess.dismissed_knocks
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .insert(knock_id.clone());
+                                    sess.pending_drops
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .remove(&knock_id);
+                                }
+                                if approved.door_closed {
+                                    let _ = self.stop_active_poller();
+                                }
+                                Ok(DoorKnockResolution::ApprovedOwnerOwnDevice {
+                                    pen_slug: approved.pen_slug,
+                                    handle: approved.handle,
+                                    device_name: approved.device_name,
+                                    entry_seq: approved.entry_seq,
+                                    door_closed: approved.door_closed,
+                                })
+                            } else {
+                                let forwarded = forward_device_add_to_owner(
+                                    &mut store, &keychain, &client, &sk_member, &drop, true,
+                                )
+                                .await?;
+                                if let Some(ref sess) = self.active {
+                                    sess.dismissed_knocks
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .insert(knock_id.clone());
+                                    sess.pending_drops
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .remove(&knock_id);
+                                }
+                                if forwarded.door_closed {
+                                    let _ = self.stop_active_poller();
+                                }
+                                Ok(DoorKnockResolution::ForwardedDeviceAdd {
+                                    pen_slug,
+                                    device_name: forwarded.device_name,
+                                    door_closed: forwarded.door_closed,
+                                })
                             }
-                            if forwarded.door_closed {
-                                let _ = self.stop_active_poller();
-                            }
-                            Ok(DoorKnockResolution::ForwardedDeviceAdd {
-                                pen_slug,
-                                device_name: forwarded.device_name,
-                                door_closed: forwarded.door_closed,
-                            })
                         }
                     }
                 }
@@ -951,12 +1012,18 @@ async fn poll_door_once(
             continue;
         }
         if state.active_devices().contains_key(&drop.knock.pk_device) {
-            if args.door_kind == DoorKind::AddOwnDevice
-                || hydrated
+            let needs_owner_own_backfill = args.door_kind == DoorKind::AddOwnDevice
+                && drop.door.opener_pubkey == rec.device_pubkey
+                && !hydrated
                     .snapshot
                     .members
-                    .contains_key(&drop.knock.pk_device)
-            {
+                    .contains_key(&drop.knock.pk_device);
+            let needs_join_backfill = args.door_kind == DoorKind::JoinPen
+                && !hydrated
+                    .snapshot
+                    .members
+                    .contains_key(&drop.knock.pk_device);
+            if !needs_owner_own_backfill && !needs_join_backfill {
                 stale_or_invalid_ids.push(drop.drop_id);
             }
             continue;
@@ -967,7 +1034,7 @@ async fn poll_door_once(
         }
         let (display_handle, is_owner_handle_collision) = match args.door_kind {
             DoorKind::JoinPen => {
-                let Ok(norm_handle) = normalize_member_handle(&drop.knock.handle) else {
+                let Ok(norm_handle) = normalize_member_handle_for_write(&drop.knock.handle) else {
                     stale_or_invalid_ids.push(drop.drop_id);
                     continue;
                 };
@@ -1054,6 +1121,7 @@ pub(crate) struct InspectedAddOwnDrop {
     pub knock_id: String,
     pub handle: String,
     pub drop: VerifiedPoboxDrop,
+    pub needs_backfill_only: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1098,15 +1166,26 @@ impl PendingApprovalsSnapshot {
             }
         }
         for d in self.add_own_drops {
-            items.push(PendingRequestItem::AddOwnDrop {
-                door_id_hex: d.door_id_hex,
-                knock_id: d.knock_id,
-                handle: d.handle,
-                device_name: d.drop.knock.device_name,
-                fingerprint: d.drop.fingerprint,
-                sas_code: d.drop.sas,
-                from_live_door: false,
-            });
+            if d.needs_backfill_only {
+                items.push(PendingRequestItem::AddOwnBackfill {
+                    door_id_hex: d.door_id_hex,
+                    knock_id: d.knock_id,
+                    handle: d.handle,
+                    device_name: d.drop.knock.device_name,
+                    fingerprint: d.drop.fingerprint,
+                    sas_code: d.drop.sas,
+                });
+            } else {
+                items.push(PendingRequestItem::AddOwnDrop {
+                    door_id_hex: d.door_id_hex,
+                    knock_id: d.knock_id,
+                    handle: d.handle,
+                    device_name: d.drop.knock.device_name,
+                    fingerprint: d.drop.fingerprint,
+                    sas_code: d.drop.sas,
+                    from_live_door: false,
+                });
+            }
         }
         for req in self.owner_requests {
             items.push(PendingRequestItem::OwnerDeviceAdd {
@@ -1159,6 +1238,8 @@ pub(crate) async fn inspect_pen_pending_approvals(
     let sync_sk = owner_sk_opt.as_ref().unwrap_or(&sk_member);
     let (state, _) =
         sync_authority_state_from_registry(&mut store, &client, sync_sk, &rec.group_id).await?;
+    let owner_info = keychain.inspect_owner_state(rec.group_id)?;
+    let is_owner_device = owner_info.active_pk_owner == Some(state.pk_owner());
     let is_owner = owner_sk_opt
         .as_ref()
         .is_some_and(|sk| sk.public_key() == state.pk_owner());
@@ -1207,7 +1288,7 @@ pub(crate) async fn inspect_pen_pending_approvals(
         let mut ack_drop_ids: Vec<[u8; 32]> = Vec::new();
         if auto_handle_recovery
             && ((is_owner && batch.door_kind == DoorKind::JoinPen)
-                || (!is_owner && batch.door_kind == DoorKind::AddOwnDevice))
+                || batch.door_kind == DoorKind::AddOwnDevice)
         {
             ack_drop_ids.extend_from_slice(&batch.invalid_drop_ids);
         }
@@ -1216,7 +1297,7 @@ pub(crate) async fn inspect_pen_pending_approvals(
             if state.revoked_pubkeys().contains(&drop.knock.pk_device) {
                 if auto_handle_recovery
                     && ((is_owner && drop.door_kind == DoorKind::JoinPen)
-                        || (!is_owner && drop.door_kind == DoorKind::AddOwnDevice))
+                        || drop.door_kind == DoorKind::AddOwnDevice)
                 {
                     ack_drop_ids.push(drop.drop_id);
                 }
@@ -1225,7 +1306,8 @@ pub(crate) async fn inspect_pen_pending_approvals(
             let knock_id = hex::encode(drop.drop_id);
             match drop.door_kind {
                 DoorKind::JoinPen if is_owner => {
-                    let Ok(norm_handle) = normalize_member_handle(&drop.knock.handle) else {
+                    let Ok(norm_handle) = normalize_member_handle_for_write(&drop.knock.handle)
+                    else {
                         if auto_handle_recovery {
                             ack_drop_ids.push(drop.drop_id);
                         }
@@ -1287,7 +1369,7 @@ pub(crate) async fn inspect_pen_pending_approvals(
                         });
                     }
                 }
-                DoorKind::AddOwnDevice if !is_owner => {
+                DoorKind::AddOwnDevice => {
                     if drop.knock.wants_host {
                         if auto_handle_recovery {
                             ack_drop_ids.push(drop.drop_id);
@@ -1299,6 +1381,28 @@ pub(crate) async fn inspect_pen_pending_approvals(
                         continue;
                     }
                     if state.active_devices().contains_key(&drop.knock.pk_device) {
+                        if is_owner_device
+                            && drop.door.opener_pubkey == rec.device_pubkey
+                            && !hydrated
+                                .snapshot
+                                .members
+                                .contains_key(&drop.knock.pk_device)
+                        {
+                            // Never silently auto-backfill an own-device directory entry without
+                            // explicit 6-digit SAS verification: surface it for the SAS backfill
+                            // modal instead.
+                            let handle = own_handle
+                                .clone()
+                                .unwrap_or_else(|| drop.knock.handle.clone());
+                            add_own_drops.push(InspectedAddOwnDrop {
+                                door_id_hex: door_id_hex.clone(),
+                                knock_id,
+                                handle,
+                                drop,
+                                needs_backfill_only: true,
+                            });
+                            continue;
+                        }
                         if auto_handle_recovery {
                             ack_drop_ids.push(drop.drop_id);
                         }
@@ -1312,6 +1416,7 @@ pub(crate) async fn inspect_pen_pending_approvals(
                         knock_id,
                         handle,
                         drop,
+                        needs_backfill_only: false,
                     });
                 }
                 _ => {}
@@ -1488,7 +1593,7 @@ pub(crate) async fn commit_pobox_join_backfill(
         sync_authority_state_from_registry(&mut store, &client, &sk_owner, &rec.group_id).await?;
     let mut hydrated =
         load_or_hydrate_directory(&store, &keychain, &state, Some(&client), &sk_owner).await?;
-    let norm_handle = normalize_member_handle(&drop.knock.handle)?;
+    let norm_handle = normalize_member_handle_for_write(&drop.knock.handle)?;
     let res = backfill_join_drop_directory_if_missing(
         &mut store,
         &keychain,
@@ -1515,6 +1620,87 @@ pub(crate) async fn commit_pobox_join_backfill(
     Ok(res.map(|dir_seq| (norm_handle, drop.knock.device_name.clone(), dir_seq)))
 }
 
+/// Commits an owner-opened `AddOwnDevice` directory backfill ONLY after constant-time verification
+/// of the operator-typed 6-digit SAS against the live door drop's full-transcript SAS.
+pub(crate) async fn commit_pobox_add_own_backfill(
+    state_dir: &Path,
+    allow_insecure_http: bool,
+    pen_slug: &str,
+    door_id_hex: &str,
+    knock_id: &str,
+    typed_sas: &str,
+    owner_unlock_cache: &Arc<OwnerUnlockCache>,
+) -> anyhow::Result<Option<(String, String, u64)>> {
+    let door_id = parse_door_id_hex(door_id_hex)?;
+    let mut store = ClientStore::open(state_dir.to_path_buf())?;
+    let keychain = open_session_keychains(state_dir, Arc::clone(owner_unlock_cache))?;
+    let rec = resolve_pen(&store, pen_slug)?.clone();
+    let master_seed = load_or_init_master_seed(&keychain)?;
+    let sk_opener = derive_pen_transport_key(&master_seed, &rec.group_id);
+    let client =
+        RegistryClient::for_state_dir(state_dir, rec.registry_url.clone(), allow_insecure_http)?;
+    let batch = fetch_and_verify_door_drops(&keychain, &client, &sk_opener, &door_id).await?;
+    let drop = batch
+        .drops
+        .iter()
+        .find(|d| d.door_kind == DoorKind::AddOwnDevice && hex::encode(d.drop_id) == knock_id)
+        .ok_or_else(|| {
+            anyhow::anyhow!("door drop {knock_id} is no longer present on door {door_id_hex}")
+        })?;
+    if drop.door.opener_pubkey != rec.device_pubkey {
+        bail!(
+            "AddOwnDevice door opener_pubkey does not match this owner device key in pen '{pen_slug}'"
+        );
+    }
+    if !verify_typed_sas(&drop.sas, typed_sas) {
+        bail!("verification code mismatch; refusing own-device directory backfill");
+    }
+    let sk_owner = load_owner_secret_key_opt(&keychain, rec.group_id)?
+        .ok_or_else(|| anyhow::anyhow!("owner signing key not found for pen '{pen_slug}'"))?;
+    let (state, _) =
+        sync_authority_state_from_registry(&mut store, &client, &sk_owner, &rec.group_id).await?;
+    let mut hydrated =
+        load_or_hydrate_directory(&store, &keychain, &state, Some(&client), &sk_owner).await?;
+    let res = backfill_owner_own_device_directory_if_missing(
+        &mut store,
+        &keychain,
+        &client,
+        &sk_owner,
+        &state,
+        &mut hydrated,
+        &rec.device_pubkey,
+        &drop.knock.pk_device,
+        drop.knock.device_name.clone(),
+        true,
+    )
+    .await?;
+    if res.is_some()
+        || hydrated
+            .snapshot
+            .members
+            .contains_key(&drop.knock.pk_device)
+    {
+        let _ = ack_pobox_door_drops(
+            &client,
+            &sk_opener,
+            &rec.group_id,
+            &door_id,
+            &[drop.drop_id],
+        )
+        .await;
+    }
+    Ok(res.map(|(handle, dir_seq)| (handle, drop.knock.device_name.clone(), dir_seq)))
+}
+
+/// Outcome of committing an `AddOwnDevice` door drop from `[4] Doors & Requests`:
+/// owners approve their own device directly in a single step (`#6111`), while non-owner
+/// members forward the SAS-verified request to `pobox/owner`.
+#[derive(Debug, Clone)]
+pub(crate) enum AddOwnCommitOutcome {
+    ApprovedByOwner(Box<PoboxApprovedDevice>),
+    ForwardedToOwner(ForwardedDeviceAdd),
+}
+
 pub(crate) async fn commit_pobox_add_own_forward(
     state_dir: &Path,
     allow_insecure_http: bool,
@@ -1522,7 +1708,7 @@ pub(crate) async fn commit_pobox_add_own_forward(
     door_id_hex: &str,
     knock_id: &str,
     owner_unlock_cache: &Arc<OwnerUnlockCache>,
-) -> anyhow::Result<ForwardedDeviceAdd> {
+) -> anyhow::Result<AddOwnCommitOutcome> {
     let door_id = parse_door_id_hex(door_id_hex)?;
     let mut store = ClientStore::open(state_dir.to_path_buf())?;
     let keychain = open_session_keychains(state_dir, Arc::clone(owner_unlock_cache))?;
@@ -1539,7 +1725,29 @@ pub(crate) async fn commit_pobox_add_own_forward(
         .ok_or_else(|| {
             anyhow::anyhow!("door drop {knock_id} is no longer present on door {door_id_hex}")
         })?;
-    forward_device_add_to_owner(&mut store, &keychain, &client, &sk_member, drop, true).await
+
+    let local_pk_owner = store
+        .load_pen_authority_log_readonly(&rec.group_id)
+        .ok()
+        .flatten()
+        .map_or(rec.pk_owner, |st| st.pk_owner());
+    let owner_info = keychain.inspect_owner_state(rec.group_id)?;
+    if owner_info.active_pk_owner == Some(local_pk_owner)
+        && drop.door.opener_pubkey == rec.device_pubkey
+    {
+        let sk_owner = load_owner_secret_key_opt(&keychain, rec.group_id)?
+            .ok_or_else(|| anyhow::anyhow!("owner signing key not found for pen '{pen_slug}'"))?;
+        let approved = approve_pobox_owner_own_device_drop(
+            &mut store, &keychain, &client, &sk_owner, &sk_member, drop, true,
+        )
+        .await?;
+        Ok(AddOwnCommitOutcome::ApprovedByOwner(Box::new(approved)))
+    } else {
+        let forwarded =
+            forward_device_add_to_owner(&mut store, &keychain, &client, &sk_member, drop, true)
+                .await?;
+        Ok(AddOwnCommitOutcome::ForwardedToOwner(forwarded))
+    }
 }
 
 pub(crate) async fn commit_pobox_owner_device_add(

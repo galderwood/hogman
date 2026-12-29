@@ -84,6 +84,7 @@ async fn enroll_direct_for_cli_test(
         MemberProfile {
             handle: handle.to_owned(),
             device_name: device_name.to_owned(),
+            member_id: None,
         },
     );
     let dir_seq = owner_rec.directory_seq + 1;
@@ -5780,6 +5781,7 @@ async fn share_direct_only_persists_locally_rejects_game_and_gates_share_list_js
                     MemberProfile {
                         handle: "bob".to_owned(),
                         device_name: "remotebox".to_owned(),
+                        member_id: None,
                     },
                 );
             }
@@ -5863,5 +5865,87 @@ async fn share_direct_only_persists_locally_rejects_game_and_gates_share_list_js
         "stale local cert_status.json MUST NOT attach to remote shares, got: {remote_row}"
     );
 
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn open_own_device_flag_conflicts_with_show_and_keeps_flag_budget_at_three() {
+    use clap::CommandFactory;
+
+    let mut root = Cli::command();
+    let open_help = root
+        .find_subcommand_mut("open")
+        .unwrap()
+        .render_help()
+        .to_string();
+    for expected in ["--pen", "--own-device", "--show"] {
+        assert!(
+            open_help.contains(expected),
+            "open --help must expose {expected}:\n{open_help}"
+        );
+    }
+    for hidden in ["--ttl", "--max-drops"] {
+        assert!(
+            !open_help.contains(hidden),
+            "open --help must keep {hidden} hidden to stay within <= 3 visible flags:\n{open_help}"
+        );
+    }
+    match Cli::try_parse_from(["hogman", "open", "--own-device", "--pen", "myfarm"])
+        .unwrap()
+        .command
+    {
+        Commands::Open {
+            own_device,
+            show,
+            pen,
+            ..
+        } => {
+            assert!(own_device);
+            assert!(!show);
+            assert_eq!(pen.as_deref(), Some("myfarm"));
+        }
+        other => panic!("unexpected: {other:?}"),
+    }
+    assert!(
+        Cli::try_parse_from(["hogman", "open", "--own-device", "--show", "--pen", "myfarm"])
+            .is_err(),
+        "--own-device must conflict with --show"
+    );
+    assert!(
+        Cli::try_parse_from(["hogman", "open", "--own-device", "--ttl", "10m"]).is_ok(),
+        "hidden --ttl must still parse with --own-device"
+    );
+
+    // Verify `hogman init --handle own-device` fails closed with reserved-handle error.
+    let tmp = std::env::temp_dir().join(format!(
+        "hm-init-reserved-handle-{}",
+        hex::encode(hogman_dag::crypto::random_bytes::<8>().unwrap())
+    ));
+    let cli = Cli::try_parse_from([
+        "hogman",
+        "--state-dir",
+        tmp.to_str().unwrap(),
+        "--allow-insecure-http",
+        "init",
+        "--pen",
+        "myfarm",
+        "--handle",
+        "own-device",
+        "--device-name",
+        "box",
+        "--offline",
+    ])
+    .unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let err = rt
+        .block_on(run_cli(cli))
+        .expect_err("init --handle own-device must fail closed");
+    assert!(
+        err.to_string().contains("reserved"),
+        "expected reserved-handle error from init, got: {err}"
+    );
     let _ = std::fs::remove_dir_all(&tmp);
 }

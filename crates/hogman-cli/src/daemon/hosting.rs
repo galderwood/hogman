@@ -2182,6 +2182,7 @@ pub fn prod_after_inline_mod() {
             MemberProfile {
                 handle: "owner".to_owned(),
                 device_name: "host-box".to_owned(),
+                member_id: None,
             },
         );
         let enc_dir =

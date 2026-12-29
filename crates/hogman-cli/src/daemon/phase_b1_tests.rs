@@ -118,6 +118,7 @@ impl DaemonFixture {
             MemberProfile {
                 handle: "owner".to_owned(),
                 device_name: "owner-box".to_owned(),
+                member_id: None,
             },
         );
         let enc_dir =
@@ -312,6 +313,7 @@ impl DaemonFixture {
             MemberProfile {
                 handle: handle.to_owned(),
                 device_name: device_name.to_owned(),
+                member_id: None,
             },
         );
         let dir_seq = owner_rec.directory_seq + 1;

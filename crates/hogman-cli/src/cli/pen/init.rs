@@ -15,7 +15,7 @@ use hogman_dag::{
     GeneratedRecoveryBundle, GenesisOp, Gmk, GrantId, HybridKemKeyPair, IssueCertGrantOp, LogOp,
     MemberProfile, PROTOCOL_VERSION, SigAlg, SignupAdmissionVoucher, UnsignedLogEntry, WrapAlg,
     compute_key_commit, compute_owner_ek_hash, derive_pen_transport_key, encrypt_directory,
-    normalize_and_validate_device_name, normalize_member_handle, sign_acme_root_grant,
+    normalize_and_validate_device_name, normalize_member_handle_for_write, sign_acme_root_grant,
     sign_device_pop, sign_genesis_freshness_attestation, sign_pen_slug_binding,
     validate_directory_display_str, wrap_gmk,
 };
@@ -142,7 +142,7 @@ fn resolve_init_prompts_with_defaults_io<IO: ApprovePromptIo>(
         None => bail!("--pen <slug> is required in non-interactive mode"),
     };
     let resolved_handle = match handle {
-        Some(raw) => normalize_member_handle(raw)?,
+        Some(raw) => normalize_member_handle_for_write(raw)?,
         None if interactive => prompt_handle_with_default_io(default_handle, io)?,
         None => bail!("--handle <handle> is required in non-interactive mode"),
     };
@@ -501,7 +501,7 @@ pub(in crate::cli) async fn run_init_with_verbosity(
             None => String::new(),
         };
         let handle = match handle.as_deref() {
-            Some(raw) => normalize_member_handle(raw)?,
+            Some(raw) => normalize_member_handle_for_write(raw)?,
             None if interactive => {
                 prompt_handle_with_default_io(default_handle.as_deref(), &mut std_io)?
             }
@@ -764,6 +764,7 @@ pub(in crate::cli) async fn run_init_with_verbosity(
         MemberProfile {
             handle: handle.clone(),
             device_name: device_name.clone(),
+            member_id: None,
         },
     );
     let enc_dir = encrypt_directory(&gmk, &group_id, 1, 1, 1, &sk_owner.public_key(), &dir_snap)?;

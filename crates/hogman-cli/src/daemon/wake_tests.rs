@@ -224,6 +224,7 @@ impl LiveWakePenFixture {
             MemberProfile {
                 handle: "owner".to_owned(),
                 device_name: "owner-box".to_owned(),
+                member_id: None,
             },
         );
         dir.members.insert(
@@ -231,6 +232,7 @@ impl LiveWakePenFixture {
             MemberProfile {
                 handle: "bota".to_owned(),
                 device_name: "worker-a".to_owned(),
+                member_id: None,
             },
         );
         dir.members.insert(
@@ -238,6 +240,7 @@ impl LiveWakePenFixture {
             MemberProfile {
                 handle: "botb".to_owned(),
                 device_name: "worker-b".to_owned(),
+                member_id: None,
             },
         );
         dir.members.insert(
@@ -245,6 +248,7 @@ impl LiveWakePenFixture {
             MemberProfile {
                 handle: "waker".to_owned(),
                 device_name: "waker-box".to_owned(),
+                member_id: None,
             },
         );
 

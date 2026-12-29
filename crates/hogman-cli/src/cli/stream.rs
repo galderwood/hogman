@@ -2492,6 +2492,7 @@ mod tests {
             MemberProfile {
                 handle: specs[0].0.to_owned(),
                 device_name: specs[0].1.to_owned(),
+                member_id: None,
             },
         );
 
@@ -2573,6 +2574,7 @@ mod tests {
                 MemberProfile {
                     handle: handle.to_owned(),
                     device_name: dev_name.to_owned(),
+                    member_id: None,
                 },
             );
         }

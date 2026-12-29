@@ -335,6 +335,7 @@ async fn e2e_owner_kem_init_recover_rotation_and_legacy_commit_owner_ek() {
         MemberProfile {
             handle: "owner".to_owned(),
             device_name: "legacy-box".to_owned(),
+            member_id: None,
         },
     );
     let leg_enc_dir = encrypt_directory(

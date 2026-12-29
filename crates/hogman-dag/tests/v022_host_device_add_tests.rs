@@ -1264,6 +1264,7 @@ fn device_name_validation_hostname_sanitizer_and_render_defense() {
         MemberProfile {
             handle: "alice".to_owned(),
             device_name: "Workstation-Mini.local".to_owned(),
+            member_id: None,
         },
     );
     let legacy_snap = DirectorySnapshot {
@@ -1274,6 +1275,8 @@ fn device_name_validation_hostname_sanitizer_and_render_defense() {
         pen_slug_binding: None,
         allowed_relay_urls: Vec::new(),
         owner_ek: None,
+        retired_handles: BTreeMap::new(),
+        handles_exhausted_at_unix: None,
     };
     legacy_snap.validate_display_fields().unwrap();
 

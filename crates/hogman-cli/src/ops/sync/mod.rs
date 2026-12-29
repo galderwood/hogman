@@ -29,8 +29,8 @@ use crate::state::{
 use owner_ek::maybe_upgrade_legacy_owner_ek;
 
 pub use super::sync_reconstruct::{
-    NEWER_FORMAT_UPGRADE_MSG, decrypt_latest_directory, is_canonical_cbor_error,
-    load_or_unwrap_verified_pen_gmk, map_canonical_cbor_upgrade_error,
+    NEWER_FORMAT_UPGRADE_MSG, PHASE_B_IDENTITY_UPGRADE_MSG, decrypt_latest_directory,
+    is_canonical_cbor_error, load_or_unwrap_verified_pen_gmk, map_canonical_cbor_upgrade_error,
     sync_authority_state_from_registry, sync_authority_state_from_registry_with_local,
     sync_owner_log_or_local,
 };

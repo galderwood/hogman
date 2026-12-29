@@ -805,6 +805,7 @@ pub(super) fn open_door_config_for_pen(state: &mut TuiState, pen_slug: &str, now
     state.open_modal_at(
         ModalState::OpenDoorConfig {
             pen_slug: pen.pen_slug,
+            local_is_owner: pen.local_is_owner,
             door_kind,
             ttl_preset: DoorTtlPreset::OneHour,
             error: None,
@@ -986,6 +987,24 @@ fn trigger_approve_request(state: &mut TuiState, now: Instant) {
             sas_code,
             is_owner_handle_collision: false,
             from_live_door,
+            input: ModalInput::default(),
+            error: None,
+        },
+        PendingRequestItem::AddOwnBackfill {
+            door_id_hex,
+            knock_id,
+            handle,
+            device_name,
+            fingerprint,
+            sas_code,
+        } => ModalState::ApproveOwnDeviceBackfill {
+            pen_slug: pen.pen_slug,
+            door_id_hex,
+            knock_id,
+            handle,
+            device_name,
+            fingerprint,
+            sas_code,
             input: ModalInput::default(),
             error: None,
         },

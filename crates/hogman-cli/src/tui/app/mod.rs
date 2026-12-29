@@ -131,6 +131,13 @@ pub enum DoorKnockResolution {
         entry_seq: u64,
         door_closed: bool,
     },
+    ApprovedOwnerOwnDevice {
+        pen_slug: String,
+        handle: String,
+        device_name: String,
+        entry_seq: u64,
+        door_closed: bool,
+    },
     ForwardedDeviceAdd {
         pen_slug: String,
         device_name: String,
@@ -149,12 +156,14 @@ pub enum AttachDoorOutcome {
 
 /// Hook interface decoupling the TUI event loop from door controllers.
 pub trait DoorController: fmt::Debug + Send {
-    /// Opens a Unified PO Box door for `pen_slug` with TTL `ttl_secs` (`1..=7d`) and `max_drops`.
+    /// Opens a Unified PO Box door for `pen_slug` with TTL `ttl_secs` (`1..=7d`), `max_drops`,
+    /// and optional `own_device` flag (`AddOwnDevice` signed with `sk_transport`, zero `HGO1` unlock).
     fn open<'a>(
         &'a mut self,
         pen_slug: &'a str,
         ttl_secs: i64,
         max_drops: u8,
+        own_device: bool,
     ) -> DoorFuture<'a, anyhow::Result<ActiveDoorView>>;
 
     /// Re-attaches live polling and reconstructs the `hgd1.` key for an existing persisted PO Box door.
@@ -205,6 +214,7 @@ pub(crate) enum KeyAction {
         pen_slug: String,
         ttl_secs: i64,
         max_drops: u8,
+        own_device: bool,
     },
     AttachDoor {
         pen_slug: String,
@@ -249,6 +259,14 @@ pub(crate) enum KeyAction {
         handle: String,
         device_name: String,
         confirm_owner_handle: bool,
+    },
+    CommitOwnDeviceBackfill {
+        pen_slug: String,
+        door_id_hex: String,
+        knock_id: String,
+        handle: String,
+        device_name: String,
+        typed_sas: String,
     },
     KickDevice {
         pen_slug: String,
@@ -297,6 +315,7 @@ impl KeyAction {
             | Self::CommitJoinApproval { pen_slug, .. }
             | Self::CommitOwnerDeviceAdd { pen_slug, .. }
             | Self::CommitJoinBackfill { pen_slug, .. }
+            | Self::CommitOwnDeviceBackfill { pen_slug, .. }
             | Self::KickDevice { pen_slug, .. } => Some(pen_slug.as_str()),
             Self::SendShout {
                 pen_slug,
@@ -352,7 +371,7 @@ impl KeyAction {
             Self::CommitOwnerDeviceAdd { .. } => {
                 Some(("Approving device-add...".to_owned(), Some("approve")))
             }
-            Self::CommitJoinBackfill { .. } => Some((
+            Self::CommitJoinBackfill { .. } | Self::CommitOwnDeviceBackfill { .. } => Some((
                 "Backfilling directory entry...".to_owned(),
                 Some("directory backfill"),
             )),

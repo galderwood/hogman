@@ -19,7 +19,9 @@ use crate::state::{ClientStore, KeychainStore, RevokedPublishedWaker};
 use super::directory::load_or_hydrate_directory;
 use super::resolve::{ResolveDeviceOpts, ResolvedDeviceMatch, resolve_target_devices};
 use super::sync::sync_authority_state_from_registry;
-use super::{ensure_owner_ek_on_directory, load_owner_secret_key, resolve_pen, store_pen_gmk};
+use super::{
+    ensure_owner_ek_on_directory, load_owner_secret_key, resolve_pen, store_pen_gmk, unix_now_secs,
+};
 
 /// Formats the first 16 uppercase hex characters of a device public key as
 /// `XXXX-XXXX-XXXX-XXXX` for operator verification prompts.
@@ -151,9 +153,13 @@ pub async fn kick_devices(
     let mut dir_snap = load_or_hydrate_directory(store, keychain, &state, Some(&client), &sk_owner)
         .await?
         .snapshot;
-    for pk in &unique_pks {
-        dir_snap.members.remove(pk);
+    let mut pks_to_remove = unique_pks.clone();
+    for &pk in dir_snap.members.keys() {
+        if state.revoked_pubkeys().contains(&pk) && !seen.contains(&pk) {
+            pks_to_remove.push(pk);
+        }
     }
+    dir_snap.remove_devices_and_retire_phase_b_handles(&pks_to_remove, unix_now_secs());
     ensure_owner_ek_on_directory(keychain, &state, &mut dir_snap, rec.directory.as_ref())?;
     if dir_snap.pen_slug_binding.is_none()
         && let Ok(binding) = hogman_dag::sign_pen_slug_binding(

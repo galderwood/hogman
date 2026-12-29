@@ -9,6 +9,7 @@ use hogman_dag::names::ShareLabel;
 use hogman_dag::{
     AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519PublicKey, Ed25519SecretKey, GrantId,
     GroupId, LogOp, ShareDefinition, SignedDirectorySnapshot, normalize_member_handle,
+    normalize_member_handle_for_write,
     sign_pen_slug_binding, validate_directory_display_str,
 };
 
@@ -18,7 +19,10 @@ use crate::state::{ClientStore, HotKeychainStore, KeychainStore, canonical_share
 use super::hostd_config::refresh_hostd_config_pen_slug_binding_locked;
 use super::resolve::resolve_host_device_selector;
 use super::share_resolve::active_cert_grant_expiry_for_scope;
-use super::sync::{decrypt_latest_directory, sync_owner_log_or_local};
+use super::sync::{
+    PHASE_B_IDENTITY_UPGRADE_MSG, decrypt_latest_directory, map_canonical_cbor_upgrade_error,
+    sync_owner_log_or_local,
+};
 use super::{
     collect_directory_relay_urls, load_owner_secret_key, load_verified_pen_gmk,
     parse_and_validate_relays, resolve_pen, unix_now_secs,
@@ -394,6 +398,7 @@ async fn publish_directory_with_state_inner(
     })
 }
 
+#[derive(Debug)]
 pub(crate) struct HydratedDirectory {
     pub snapshot: DirectorySnapshot,
     pub dir_seq: u64,
@@ -447,14 +452,17 @@ pub(crate) async fn load_or_hydrate_directory(
         Ok(gmk) => {
             if let Some(client) = client_opt {
                 if let Some(cbor) = client.get_directory(&group_id, sk_owner).await? {
-                    let signed = SignedDirectorySnapshot::from_canonical_cbor(&cbor)?;
-                    let snap = signed.verify_and_decrypt(
-                        &group_id,
-                        &state.pk_owner(),
-                        state.owner_epoch(),
-                        state.gmk_epoch(),
-                        &gmk,
-                    )?;
+                    let signed = SignedDirectorySnapshot::from_canonical_cbor(&cbor)
+                        .map_err(|e| map_canonical_cbor_upgrade_error(e.into()))?;
+                    let snap = signed
+                        .verify_and_decrypt(
+                            &group_id,
+                            &state.pk_owner(),
+                            state.owner_epoch(),
+                            state.gmk_epoch(),
+                            &gmk,
+                        )
+                        .map_err(|e| map_canonical_cbor_upgrade_error(e.into()))?;
                     if signed.body.dir_seq < pinned_dir_seq {
                         bail!(
                             "directory rollback detected: registry returned dir_seq {} < pinned directory_seq {} in (owner_epoch={}, gmk_epoch={})",
@@ -480,7 +488,7 @@ pub(crate) async fn load_or_hydrate_directory(
             if registry_returned_404 && pinned_dir_seq > 0 {
                 bail!("directory unavailable; refusing to overwrite existing directory");
             }
-            if let Some(inline) = decrypt_latest_directory(state, &gmk) {
+            if let Some(inline) = decrypt_latest_directory(state, &gmk)? {
                 return Ok(HydratedDirectory {
                     snapshot: inline,
                     dir_seq: pinned_dir_seq,
@@ -831,7 +839,7 @@ pub async fn rename_member(
     allow_insecure_http: bool,
 ) -> anyhow::Result<RenameMemberOutcome> {
     let old_norm = normalize_member_handle(old_handle)?;
-    let new_norm = normalize_member_handle(new_handle)?;
+    let new_norm = normalize_member_handle_for_write(new_handle)?;
     if old_norm == new_norm {
         bail!("cannot rename member '{old_norm}' to the same handle");
     }
@@ -859,6 +867,9 @@ pub async fn rename_member(
     let hydrated =
         load_or_hydrate_directory(store, keychain, &state, client_opt.as_ref(), &sk_owner).await?;
     let mut dir = hydrated.snapshot;
+    if dir.uses_phase_b_identity() {
+        bail!("{PHASE_B_IDENTITY_UPGRADE_MSG}");
+    }
 
     let mut matching_pks: Vec<Ed25519PublicKey> = Vec::new();
     let mut new_handle_taken = false;
@@ -1125,6 +1136,7 @@ mod tests {
             MemberProfile {
                 handle: "owner".to_owned(),
                 device_name: "owner-mac".to_owned(),
+                member_id: None,
             },
         );
         dir.members.insert(
@@ -1132,6 +1144,7 @@ mod tests {
             MemberProfile {
                 handle: "alice".to_owned(),
                 device_name: "alice-nas".to_owned(),
+                member_id: None,
             },
         );
         dir.members.insert(
@@ -1139,6 +1152,7 @@ mod tests {
             MemberProfile {
                 handle: "alice".to_owned(),
                 device_name: "alice-laptop".to_owned(),
+                member_id: None,
             },
         );
         dir.members.insert(
@@ -1146,6 +1160,7 @@ mod tests {
             MemberProfile {
                 handle: "bob".to_owned(),
                 device_name: "bob-box".to_owned(),
+                member_id: None,
             },
         );
         dir.members.insert(
@@ -1153,6 +1168,7 @@ mod tests {
             MemberProfile {
                 handle: "bob".to_owned(),
                 device_name: "shared-nas".to_owned(),
+                member_id: None,
             },
         );
         dir.members.insert(
@@ -1160,6 +1176,7 @@ mod tests {
             MemberProfile {
                 handle: "carol".to_owned(),
                 device_name: "shared-nas".to_owned(),
+                member_id: None,
             },
         );
         dir.members.insert(
@@ -1167,6 +1184,7 @@ mod tests {
             MemberProfile {
                 handle: "dave".to_owned(),
                 device_name: "dave-phone".to_owned(),
+                member_id: None,
             },
         );
         // Intentionally leave stale revoked entry in dir to confirm Layer-0 enforcement.
@@ -1175,6 +1193,7 @@ mod tests {
             MemberProfile {
                 handle: "retired".to_owned(),
                 device_name: "old-nas".to_owned(),
+                member_id: None,
             },
         );
 

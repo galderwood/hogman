@@ -269,6 +269,7 @@ async fn enroll_member_device(
         MemberProfile {
             handle: handle.to_owned(),
             device_name: device_name.to_owned(),
+            member_id: None,
         },
     );
     let dir_seq = owner_rec.directory_seq + 1;

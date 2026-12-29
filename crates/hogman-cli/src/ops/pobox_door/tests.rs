@@ -549,6 +549,7 @@ async fn setup_pen_fixture() -> PenFixture {
         MemberProfile {
             handle: "owner".to_owned(),
             device_name: "owner-box".to_owned(),
+            member_id: None,
         },
     );
     let enc_dir =
@@ -631,6 +632,7 @@ async fn setup_pen_fixture() -> PenFixture {
         MemberProfile {
             handle: "alice".to_owned(),
             device_name: "alice-laptop".to_owned(),
+            member_id: None,
         },
     );
 
@@ -778,6 +780,7 @@ async fn approve_pobox_join_drop_enforces_sas_and_server_confirmation() {
         "farm",
         600,
         Some(10),
+        false,
         true,
     )
     .await
@@ -1513,6 +1516,7 @@ async fn streaming_door_enrolls_more_than_max_drops_and_acks_invalid_drops() {
         "farm",
         600,
         Some(2),
+        false,
         true,
     )
     .await
@@ -1826,6 +1830,7 @@ async fn open_pobox_door_enforces_add_own_single_use_and_fails_closed_after_rota
             &member_rec,
             600,
             Some(bad),
+            false,
         )
         .await
         .expect_err("non-owner max_drops > 1 must fail closed");
@@ -1845,6 +1850,7 @@ async fn open_pobox_door_enforces_add_own_single_use_and_fails_closed_after_rota
         &member_rec,
         600,
         None,
+        false,
     )
     .await
     .unwrap();
@@ -1931,6 +1937,7 @@ async fn open_pobox_door_enforces_add_own_single_use_and_fails_closed_after_rota
         &owner_rec,
         600,
         Some(100),
+        false,
     )
     .await
     .expect_err("stale local owner after RotateOwner must fail closed on max_drops = 100");
@@ -1955,6 +1962,7 @@ async fn reconstruct_persisted_door_reproduces_exact_key_and_fails_closed() {
         &owner_rec,
         600,
         Some(10),
+        false,
     )
     .await
     .unwrap();
@@ -2026,6 +2034,7 @@ async fn cc09b_close_door_error_preserves_local_secret_and_owner_ack_chunks_by_2
         "farm",
         600,
         Some(1),
+        false,
         true,
     )
     .await

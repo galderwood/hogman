@@ -429,6 +429,7 @@ fn dispatch_cli_command(
         }),
         Commands::Open {
             pen,
+            own_device,
             ttl,
             max_drops,
             show,
@@ -452,6 +453,7 @@ fn dispatch_cli_command(
                     pen.as_deref(),
                     ttl.as_deref(),
                     max_drops,
+                    own_device,
                     ctx.password_file.as_deref(),
                     &mut io,
                 )

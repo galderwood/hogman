@@ -405,6 +405,7 @@ impl DoorController for QueueDoorController {
         _pen_slug: &'a str,
         _ttl_secs: i64,
         _max_drops: u8,
+        _own_device: bool,
     ) -> DoorFuture<'a, anyhow::Result<ActiveDoorView>> {
         Box::pin(async { anyhow::bail!("unused") })
     }
@@ -1656,6 +1657,7 @@ fn open_door_config_uses_streaming_default_for_owner_and_single_use_for_non_owne
             pen_slug: "pen-a".to_owned(),
             ttl_secs: 86_400,
             max_drops: POBOX_DEFAULT_MAX_DROPS,
+            own_device: false,
         }
     );
 
@@ -1679,6 +1681,7 @@ fn open_door_config_uses_streaming_default_for_owner_and_single_use_for_non_owne
             pen_slug: "pen-b".to_owned(),
             ttl_secs: 3_600,
             max_drops: 1,
+            own_device: true,
         }
     );
 
@@ -2333,6 +2336,7 @@ async fn setup_pobox_tui_fixture(tag: &str) -> PoboxTuiFixture {
         MemberProfile {
             handle: "owner".to_owned(),
             device_name: "owner-box".to_owned(),
+            member_id: None,
         },
     );
     let enc_dir =
@@ -2416,6 +2420,7 @@ async fn setup_pobox_tui_fixture(tag: &str) -> PoboxTuiFixture {
         MemberProfile {
             handle: "alice".to_owned(),
             device_name: "alice-laptop".to_owned(),
+            member_id: None,
         },
     );
 
@@ -2532,7 +2537,7 @@ async fn vt100_pobox_owner_open_approve_escalations_and_close_e2e() {
         .with_poll_interval(Duration::from_millis(25));
 
     // 1. Open a multi-drop JoinPen door (max 10).
-    let active_door = door.open("farm", 600, 10).await.unwrap();
+    let active_door = door.open("farm", 600, 10, false).await.unwrap();
     assert!(active_door.door_code.starts_with("hgd1."));
     assert_eq!(active_door.door_kind, DoorKind::JoinPen);
     let door_id = parse_door_id_hex(&active_door.window_id_hex).unwrap();
@@ -2704,8 +2709,8 @@ async fn vt100_pobox_non_owner_add_own_device_and_owner_device_add_e2e() {
     // 1. Non-owner (`alice`) fails closed on max_drops > 1 and opens `AddOwnDevice` with max_drops = 1.
     let mut mem_door = PoboxDoorController::new(fx.member_state_dir.clone(), true)
         .with_poll_interval(Duration::from_millis(25));
-    assert!(mem_door.open("farm", 3600, 10).await.is_err());
-    let opened = mem_door.open("farm", 3600, 1).await.unwrap();
+    assert!(mem_door.open("farm", 3600, 10, false).await.is_err());
+    let opened = mem_door.open("farm", 3600, 1, false).await.unwrap();
     assert_eq!(opened.door_kind, DoorKind::AddOwnDevice);
     assert_eq!(opened.max_knocks, 1);
     let door_id = parse_door_id_hex(&opened.window_id_hex).unwrap();
@@ -2790,7 +2795,7 @@ async fn vt100_pobox_live_controller_resolve_knock_auto_closes_single_drop_door(
     let fx = setup_pobox_tui_fixture("live-single").await;
     let mut door = PoboxDoorController::new(fx.state_dir.clone(), true)
         .with_poll_interval(Duration::from_millis(25));
-    let active = door.open("farm", 3600, 1).await.unwrap();
+    let active = door.open("farm", 3600, 1, false).await.unwrap();
     let door_id = parse_door_id_hex(&active.window_id_hex).unwrap();
 
     let erin = submit_test_join_knock(
@@ -2873,7 +2878,7 @@ async fn i152_single_use_door_close_is_terminal_under_aggressive_1ms_poller() {
     for round in 0..8 {
         let handle = format!("peer{round}");
         let dev = format!("pad-{round}");
-        let active = door.open("farm", 3600, 1).await.unwrap();
+        let active = door.open("farm", 3600, 1, false).await.unwrap();
         let _knocked =
             submit_test_join_knock(&fx.registry_url, &active.door_code, &handle, &dev, false).await;
 
@@ -3783,6 +3788,7 @@ fn p1_5_submit_active_modal_fails_closed_on_lifecycle_toctou_and_stale_snapshot_
             },
             ModalState::OpenDoorConfig {
                 pen_slug: "homepen".to_owned(),
+                local_is_owner: true,
                 door_kind: DoorKind::JoinPen,
                 ttl_preset: DoorTtlPreset::OneHour,
                 error: None,
@@ -4011,7 +4017,7 @@ async fn p1_6_pobox_controller_poll_event_clears_active_on_remote_close() {
     let fx = setup_pobox_tui_fixture("poll-closed").await;
     let mut door = PoboxDoorController::new(fx.state_dir.clone(), true)
         .with_poll_interval(Duration::from_millis(20));
-    let opened = door.open("farm", 3600, 5).await.unwrap();
+    let opened = door.open("farm", 3600, 5, false).await.unwrap();
     let door_id = parse_door_id_hex(&opened.window_id_hex).unwrap();
 
     // Simulate external/remote close by deleting local door secret so poller emits `DoorEvent::Closed`.
@@ -4330,7 +4336,7 @@ async fn vt100_pobox_open_rejects_out_of_range_max_drops_fail_closed() {
 
     for bad in [0u8, 101u8] {
         let owner_err = owner_door
-            .open("farm", 3600, bad)
+            .open("farm", 3600, bad, false)
             .await
             .expect_err("owner open must reject out-of-range max_drops fail-closed");
         assert!(
@@ -4338,7 +4344,7 @@ async fn vt100_pobox_open_rejects_out_of_range_max_drops_fail_closed() {
             "unexpected owner error for {bad}: {owner_err}"
         );
         let member_err = member_door
-            .open("farm", 3600, bad)
+            .open("farm", 3600, bad, false)
             .await
             .expect_err("member open must reject out-of-range max_drops fail-closed");
         assert!(
@@ -4366,7 +4372,7 @@ async fn vt100_pobox_streaming_door_never_auto_closes_and_decline_acks_server_dr
         .with_poll_interval(Duration::from_millis(25));
 
     // 1. Open JoinPen door with pending buffer cap = 2.
-    let active = door.open("farm", 3600, 2).await.unwrap();
+    let active = door.open("farm", 3600, 2, false).await.unwrap();
     let door_id = parse_door_id_hex(&active.window_id_hex).unwrap();
     let door_hex = active.window_id_hex.clone();
 
@@ -4603,7 +4609,7 @@ async fn vt100_pobox_reknock_after_decline_same_device_appears_and_approves() {
     let config = crate::config::HogmanConfig::default();
     let mut door = PoboxDoorController::new(fx.state_dir.clone(), true)
         .with_poll_interval(Duration::from_millis(25));
-    let active = door.open("farm", 3600, 5).await.unwrap();
+    let active = door.open("farm", 3600, 5, false).await.unwrap();
     let door_hex = active.window_id_hex.clone();
 
     // Persistent joiner identity so both knocks come from the EXACT SAME `pk_device`!
@@ -4728,7 +4734,7 @@ async fn vt100_pobox_duplicate_drops_same_device_isolate_decline_and_commit_exac
     let config = crate::config::HogmanConfig::default();
     let mut door = PoboxDoorController::new(fx.state_dir.clone(), true)
         .with_poll_interval(Duration::from_millis(25));
-    let active = door.open("farm", 3600, 5).await.unwrap();
+    let active = door.open("farm", 3600, 5, false).await.unwrap();
     let door_hex = active.window_id_hex.clone();
 
     let rnd: [u8; 8] = hogman_dag::crypto::random_bytes().expect("rng");
@@ -4913,7 +4919,7 @@ async fn vt100_pobox_resolve_knock_fails_closed_on_mismatched_door_or_missing_dr
 
     // 2. Active door with 1 pending knock -> mismatched door_id_hex MUST fail closed for both
     //    Decline and Approve, leaving the server drop untouched!
-    let active = door.open("farm", 3600, 5).await.unwrap();
+    let active = door.open("farm", 3600, 5, false).await.unwrap();
     let door_hex = active.window_id_hex.clone();
     let _bob =
         submit_test_join_knock(&fx.registry_url, &active.door_code, "bob", "bob-box", false).await;
@@ -4999,7 +5005,7 @@ async fn vt100_pobox_add_own_device_acks_invalid_and_wants_host_drops_unwedging_
     };
     let mut mem_door = PoboxDoorController::new(fx.member_state_dir.clone(), true)
         .with_poll_interval(Duration::from_millis(25));
-    let opened = mem_door.open("farm", 3600, 1).await.unwrap();
+    let opened = mem_door.open("farm", 3600, 1, false).await.unwrap();
     assert_eq!(opened.door_kind, DoorKind::AddOwnDevice);
     assert_eq!(opened.max_knocks, 1);
     let door_hex = opened.window_id_hex.clone();
@@ -5172,7 +5178,7 @@ async fn vt100_pobox_add_own_device_rejects_max_drops_gt_1_and_stale_owner_after
     let mut mem_door = PoboxDoorController::new(fx.member_state_dir.clone(), true);
     for bad in [2u8, 10, 100] {
         let err = mem_door
-            .open("farm", 3600, bad)
+            .open("farm", 3600, bad, false)
             .await
             .expect_err("non-owner max_drops > 1 must fail closed");
         assert!(
@@ -5253,7 +5259,7 @@ async fn vt100_pobox_add_own_device_rejects_max_drops_gt_1_and_stale_owner_after
 
     let mut stale_owner_door = PoboxDoorController::new(fx.state_dir.clone(), true);
     let err = stale_owner_door
-        .open("farm", 3600, 100)
+        .open("farm", 3600, 100, false)
         .await
         .expect_err("stale local owner after RotateOwner must fail closed on max_drops = 100");
     assert!(
@@ -5280,7 +5286,7 @@ async fn vt100_pobox_attach_reconstructs_key_polls_knocks_and_handles_edge_cases
     let opened = {
         let mut store = ClientStore::open(fx.state_dir.clone()).unwrap();
         let kc = open_device_keychains(&fx.state_dir).unwrap();
-        open_pobox_door(&mut store, &kc, "farm", 600, Some(10), true)
+        open_pobox_door(&mut store, &kc, "farm", 600, Some(10), false, true)
             .await
             .unwrap()
     };
@@ -5348,7 +5354,7 @@ async fn vt100_pobox_attach_reconstructs_key_polls_knocks_and_handles_edge_cases
     let opened2 = {
         let mut store = ClientStore::open(fx.state_dir.clone()).unwrap();
         let kc = open_device_keychains(&fx.state_dir).unwrap();
-        open_pobox_door(&mut store, &kc, "farm", 600, Some(10), true)
+        open_pobox_door(&mut store, &kc, "farm", 600, Some(10), false, true)
             .await
             .unwrap()
     };
@@ -5367,7 +5373,7 @@ async fn vt100_pobox_attach_reconstructs_key_polls_knocks_and_handles_edge_cases
     let opened3 = {
         let mut store = ClientStore::open(fx.state_dir.clone()).unwrap();
         let kc = open_device_keychains(&fx.state_dir).unwrap();
-        open_pobox_door(&mut store, &kc, "farm", 600, Some(10), true)
+        open_pobox_door(&mut store, &kc, "farm", 600, Some(10), false, true)
             .await
             .unwrap()
     };
@@ -5386,7 +5392,7 @@ async fn vt100_pobox_attach_reconstructs_key_polls_knocks_and_handles_edge_cases
     let opened4 = {
         let mut store = ClientStore::open(fx.state_dir.clone()).unwrap();
         let kc = open_device_keychains(&fx.state_dir).unwrap();
-        open_pobox_door(&mut store, &kc, "farm", 600, Some(10), true)
+        open_pobox_door(&mut store, &kc, "farm", 600, Some(10), false, true)
             .await
             .unwrap()
     };
@@ -7455,4 +7461,569 @@ fn vt100_owner_vault_unlock_modal_never_leaks_length_and_supports_pulse_clear_an
             "rendered row width must be invariant for len {len}"
         );
     }
+}
+
+#[test]
+fn vt100_open_door_config_owner_toggles_friend_vs_own_device_and_renders_live_hint() {
+    use hogman_dag::pobox::POBOX_DEFAULT_MAX_DROPS;
+
+    let now = Instant::now();
+    let theme = Theme::amber();
+
+    // 1. Owner opens `[o]` modal -> defaults to Friend (`JoinPen`), toggles via Tab/Down to Own Device (`AddOwnDevice`).
+    let mut state = sample_multi_pen_state();
+    let _ = press(&mut state, KeyCode::Char('o'), now);
+    assert!(matches!(
+        state.modal,
+        Some(ModalState::OpenDoorConfig {
+            local_is_owner: true,
+            door_kind: DoorKind::JoinPen,
+            ttl_preset: DoorTtlPreset::OneHour,
+            ..
+        })
+    ));
+    let friend_text = buffer_text(&render_to_terminal(100, 30, &state, &theme));
+    assert!(friend_text.contains("[ Friend ]") && friend_text.contains("[ Own Device ]"));
+    assert!(friend_text.contains("streams knocks until closed"));
+
+    // Toggle to Own Device via Tab.
+    let _ = press(&mut state, KeyCode::Tab, now);
+    assert!(matches!(
+        state.modal,
+        Some(ModalState::OpenDoorConfig {
+            local_is_owner: true,
+            door_kind: DoorKind::AddOwnDevice,
+            ..
+        })
+    ));
+    let own_text = buffer_text(&render_to_terminal(100, 30, &state, &theme));
+    assert!(own_text.contains("AddOwnDevice (own device"));
+    assert!(own_text.contains("single-use"));
+
+    // Enter emits `KeyAction::OpenDoor { own_device: true, max_drops: 1 }`.
+    assert_eq!(
+        press(&mut state, KeyCode::Enter, now),
+        KeyAction::OpenDoor {
+            pen_slug: "pen-a".to_owned(),
+            ttl_secs: 3_600,
+            max_drops: 1,
+            own_device: true,
+        }
+    );
+
+    // Toggle back to Friend -> emits `own_device: false, max_drops: 100`.
+    let _ = press(&mut state, KeyCode::Char('o'), now);
+    let _ = press(&mut state, KeyCode::Down, now);
+    let _ = press(&mut state, KeyCode::Up, now);
+    assert_eq!(
+        press(&mut state, KeyCode::Enter, now),
+        KeyAction::OpenDoor {
+            pen_slug: "pen-a".to_owned(),
+            ttl_secs: 3_600,
+            max_drops: POBOX_DEFAULT_MAX_DROPS,
+            own_device: false,
+        }
+    );
+
+    // 2. Non-owner stays locked on `AddOwnDevice` even when pressing Tab/Down.
+    let mut mem = sample_multi_pen_state();
+    mem.select_pen("pen-b");
+    let _ = press(&mut mem, KeyCode::Char('o'), now);
+    let _ = press(&mut mem, KeyCode::Tab, now);
+    assert!(matches!(
+        mem.modal,
+        Some(ModalState::OpenDoorConfig {
+            local_is_owner: false,
+            door_kind: DoorKind::AddOwnDevice,
+            ..
+        })
+    ));
+
+    // 3. `OpenDoorLive` for owner `AddOwnDevice` shows handoff + server enable pointer and keeps
+    //    the 94-char `hgd1.` key at `x = 0` with zero side borders.
+    let mut live_state = sample_populated_state();
+    let mut own_view = sample_door_view(Vec::new());
+    own_view.door_kind = DoorKind::AddOwnDevice;
+    own_view.role_label = "AddOwnDevice".to_owned();
+    own_view.max_knocks = 1;
+    live_state.active_door = Some(own_view);
+    live_state.open_modal_at(
+        ModalState::OpenDoorLive {
+            pen_slug: "homepen".to_owned(),
+        },
+        now,
+    );
+    let (term, out) = render_with_output_to_terminal(120, 36, &live_state, &theme);
+    assert_eq!(out.modal_rect.unwrap().x, 0);
+    let rows = buffer_rows(&term);
+    let key_row = rows
+        .iter()
+        .find(|r| r.starts_with(SAMPLE_DOOR_KEY_94))
+        .expect("94-char hgd1. key must start at x=0");
+    for side_border in ['│', '┃', '║'] {
+        assert!(!key_row.contains(side_border));
+    }
+    let live_text = buffer_text(&term);
+    assert!(live_text.contains("hogman knock --stdin"));
+    assert!(live_text.contains("no handle needed"));
+    assert!(live_text.contains("hogman server enable <handle> <device-name>"));
+}
+
+#[tokio::test]
+async fn vt100_owner_opens_and_directly_approves_own_device_door_live_and_standalone() {
+    use super::commands::execute_commit_add_own_forward;
+    use super::pobox_door::{PoboxDoorController, inspect_pen_pending_approvals};
+
+    let fx = setup_pobox_tui_fixture("owner-own-device-vt100").await;
+    let unlock_cache = std::sync::Arc::new(crate::state::OwnerUnlockCache::new());
+    let ctx = CommandContext {
+        state_dir: fx.state_dir.clone(),
+        using_default_state_dir: false,
+        allow_insecure_http: true,
+        config: crate::config::HogmanConfig::default(),
+        owner_unlock_cache: std::sync::Arc::clone(&unlock_cache),
+    };
+
+    // 1. Live path: owner opens own-device door in VT100, second device knocks with wire
+    //    placeholder `"own-device"`, owner approves directly via `resolve_knock` -> single-step
+    //    `ApprovedOwnerOwnDevice` (zero `pobox/owner` envelope, inherits owner's handle `"owner"`).
+    let mut door = PoboxDoorController::with_unlock_cache(
+        fx.state_dir.clone(),
+        true,
+        std::sync::Arc::clone(&unlock_cache),
+    )
+    .with_poll_interval(Duration::from_millis(25));
+    let opened = door.open("farm", 600, 1, true).await.unwrap();
+    assert_eq!(opened.door_kind, DoorKind::AddOwnDevice);
+    assert_eq!(opened.max_knocks, 1);
+
+    let knocked = submit_test_join_knock(
+        &fx.registry_url,
+        &opened.door_code,
+        hogman_dag::RESERVED_OWN_DEVICE_HANDLE,
+        "owner-ipad",
+        false,
+    )
+    .await;
+
+    // Wait for poller to surface the pending knock with inherited handle `"owner"`.
+    let mut surfaced_knock = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if let Some(DoorEvent::Updated(view)) = door.poll_event()
+            && let Some(k) = view.pending_knocks.into_iter().next()
+        {
+            surfaced_knock = Some(k);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let pk = surfaced_knock.expect("live poller must surface owner AddOwnDevice knock");
+    assert_eq!(pk.door_kind, DoorKind::AddOwnDevice);
+    assert_eq!(pk.handle, "owner");
+    assert_eq!(pk.device_name, "owner-ipad");
+    assert_eq!(pk.sas_code, knocked.sas);
+    assert!(!pk.is_owner_own_device);
+
+    let res = door
+        .resolve_knock(DoorKnockDecision::Approve {
+            door_id_hex: opened.window_id_hex.clone(),
+            knock_id: pk.knock_id.clone(),
+            confirm_server: None,
+            confirm_owner_handle: false,
+        })
+        .await
+        .expect("live owner own-device approval must succeed");
+    assert!(matches!(
+        res,
+        DoorKnockResolution::ApprovedOwnerOwnDevice {
+            ref pen_slug,
+            ref handle,
+            ref device_name,
+            door_closed: true,
+            ..
+        } if pen_slug == "farm" && handle == "owner" && device_name == "owner-ipad"
+    ));
+    assert!(
+        fx.mock.lock().unwrap().owner_envelopes.is_empty(),
+        "live owner own-device approval must NOT forward to pobox/owner"
+    );
+
+    // 2. Standalone `[4] Doors & Requests` path: owner opens a second own-device door,
+    //    `inspect_pen_pending_approvals` surfaces `PendingRequestItem::AddOwnDrop`, and
+    //    `execute_commit_add_own_forward` approves directly with server-enable guidance!
+    let opened2 = door.open("farm", 600, 1, true).await.unwrap();
+    let knocked2 = submit_test_join_knock(
+        &fx.registry_url,
+        &opened2.door_code,
+        hogman_dag::RESERVED_OWN_DEVICE_HANDLE,
+        "owner-mini",
+        false,
+    )
+    .await;
+    let inspected = inspect_pen_pending_approvals(
+        &fx.state_dir,
+        true,
+        "farm",
+        false,
+        &unlock_cache,
+    )
+    .await
+    .unwrap();
+    let pending = inspected.into_pen_pending_approvals(crate::ops::unix_now_secs());
+    let (door_id_hex, knock_id) = match pending.items.as_slice() {
+        [
+            PendingRequestItem::AddOwnDrop {
+                door_id_hex,
+                knock_id,
+                handle,
+                device_name,
+                sas_code,
+                ..
+            },
+        ] => {
+            assert_eq!(handle, "owner");
+            assert_eq!(device_name, "owner-mini");
+            assert_eq!(sas_code, &knocked2.sas);
+            (door_id_hex.clone(), knock_id.clone())
+        }
+        other => panic!("expected sole AddOwnDrop for owner-mini, got {other:?}"),
+    };
+
+    let report =
+        execute_commit_add_own_forward(ctx, "farm".to_owned(), door_id_hex, knock_id).await;
+    assert!(
+        report.logs.iter().any(|(_, line)| line
+            .contains("To host on that device: hogman server enable owner owner-mini")),
+        "expected direct approval log with server enable hint, got: {:?}",
+        report.logs
+    );
+    assert!(
+        report.close_live_door_id.is_some(),
+        "single-use door must close on direct approval"
+    );
+    assert!(
+        fx.mock.lock().unwrap().owner_envelopes.is_empty(),
+        "standalone owner own-device approval must NOT forward to pobox/owner"
+    );
+
+    let store = crate::state::ClientStore::open(fx.state_dir.clone()).unwrap();
+    let dir = store
+        .get_pen(&fx.group_id)
+        .unwrap()
+        .directory
+        .as_ref()
+        .unwrap();
+    assert_eq!(dir.members[&knocked.device_pubkey].handle, "owner");
+    assert_eq!(dir.members[&knocked.device_pubkey].device_name, "owner-ipad");
+    assert_eq!(dir.members[&knocked2.device_pubkey].handle, "owner");
+    assert_eq!(
+        dir.members[&knocked2.device_pubkey].device_name,
+        "owner-mini"
+    );
+}
+
+#[tokio::test]
+async fn vt100_owner_own_device_backfill_requires_typed_6_digit_sas_modal_and_never_auto_backfills()
+{
+    use super::commands::{
+        ModalConfirmDecision, evaluate_modal_confirmation, execute_commit_own_device_backfill,
+    };
+    use super::pobox_door::{
+        PoboxDoorController, commit_pobox_add_own_backfill, inspect_pen_pending_approvals,
+    };
+    use hogman_dag::{
+        AddDeviceOp, CanonicalCbor, LogOp, MEMBER_ID_LEN, PROTOCOL_VERSION, SigAlg,
+        SignedDirectorySnapshot, UnsignedLogEntry, wrap_gmk,
+    };
+
+    let fx = setup_pobox_tui_fixture("owner-own-bf-vt100").await;
+    let unlock_cache = std::sync::Arc::new(crate::state::OwnerUnlockCache::new());
+    let ctx = CommandContext {
+        state_dir: fx.state_dir.clone(),
+        using_default_state_dir: false,
+        allow_insecure_http: true,
+        config: crate::config::HogmanConfig::default(),
+        owner_unlock_cache: std::sync::Arc::clone(&unlock_cache),
+    };
+
+    // Upgrade fixture pen to Phase-B (`owner` has mid_owner, member has mid_member, plus
+    // existing retired handle).
+    let mid_owner = [0xC1u8; MEMBER_ID_LEN];
+    let mid_member = [0xC2u8; MEMBER_ID_LEN];
+    let mid_former = [0xD2u8; MEMBER_ID_LEN];
+    let client = crate::registry_client::RegistryClient::new(fx.registry_url.clone(), true).unwrap();
+    let kc = crate::state::open_session_keychains(&fx.state_dir, std::sync::Arc::clone(&unlock_cache))
+        .unwrap();
+    let sk_owner = crate::ops::load_owner_secret_key(&kc, fx.group_id).unwrap();
+    let mut store = crate::state::ClientStore::open(fx.state_dir.clone()).unwrap();
+    let owner_dev_pk = store.get_pen(&fx.group_id).unwrap().device_pubkey;
+    let (mut st, _) = crate::ops::sync_authority_state_from_registry(
+        &mut store,
+        &client,
+        &sk_owner,
+        &fx.group_id,
+    )
+    .await
+    .unwrap();
+    let gmk = crate::ops::load_verified_pen_gmk(&kc, &st).unwrap();
+    let mut pb_dir = store
+        .get_pen(&fx.group_id)
+        .unwrap()
+        .directory
+        .clone()
+        .unwrap();
+    for (pk, prof) in &mut pb_dir.members {
+        if *pk == owner_dev_pk {
+            prof.member_id = Some(mid_owner);
+        } else {
+            prof.member_id = Some(mid_member);
+        }
+    }
+    pb_dir
+        .retired_handles
+        .insert("former".to_owned(), mid_former);
+    let dir_seq = store.get_pen(&fx.group_id).unwrap().directory_seq + 1;
+    let signed_pb = SignedDirectorySnapshot::sign(
+        &sk_owner,
+        fx.group_id,
+        st.owner_epoch(),
+        st.gmk_epoch(),
+        dir_seq,
+        &gmk,
+        &pb_dir,
+    )
+    .unwrap();
+    client
+        .put_directory(
+            &fx.group_id,
+            &sk_owner,
+            &signed_pb.to_canonical_cbor().unwrap(),
+        )
+        .await
+        .unwrap();
+    store
+        .mutate_pen_atomic(&fx.group_id, |r| {
+            r.directory = Some(pb_dir);
+            r.directory_seq = dir_seq;
+            Ok(())
+        })
+        .unwrap();
+
+    // Open owner --own-device door, knock from second device, then simulate Layer-0 AddDevice
+    // without PUT /directory (crash-recovery state).
+    let mut door = PoboxDoorController::with_unlock_cache(
+        fx.state_dir.clone(),
+        true,
+        std::sync::Arc::clone(&unlock_cache),
+    );
+    let opened = door.open("farm", 600, 1, true).await.unwrap();
+    let knocked = submit_test_join_knock(
+        &fx.registry_url,
+        &opened.door_code,
+        hogman_dag::RESERVED_OWN_DEVICE_HANDLE,
+        "owner-backfill-box",
+        false,
+    )
+    .await;
+
+    let door_id = crate::ops::pobox_door::parse_door_id_hex(&opened.window_id_hex).unwrap();
+    let sk_opener =
+        crate::ops::pobox_door::resolve_door_opener_key(&kc, fx.group_id, &door_id).unwrap();
+    let batch =
+        crate::ops::pobox_door::fetch_and_verify_door_drops(&kc, &client, &sk_opener, &door_id)
+            .await
+            .unwrap();
+    let drop = &batch.drops[0];
+    let device_wrap = wrap_gmk(
+        &gmk,
+        &drop.knock.ek_device,
+        &fx.group_id,
+        st.owner_epoch(),
+        st.gmk_epoch(),
+        &drop.knock.pk_device,
+    )
+    .unwrap();
+    let add_entry = UnsignedLogEntry {
+        protocol_version: PROTOCOL_VERSION,
+        group_id: fx.group_id,
+        seq: st.head_seq() + 1,
+        prev_hash: st.head_hash(),
+        owner_epoch: st.owner_epoch(),
+        recovery_epoch: st.recovery_epoch(),
+        author: sk_owner.public_key(),
+        co_signer: None,
+        sig_alg: SigAlg::Ed25519,
+        wrap_alg: Some(device_wrap.wrap_alg),
+        op: LogOp::AddDevice(Box::new(AddDeviceOp {
+            device_pubkey: drop.knock.pk_device,
+            device_key_alg: drop.knock.device_key_alg,
+            device_ek: drop.knock.ek_device.clone(),
+            device_pop: drop.knock.device_pop,
+            is_host: false,
+            device_wrap,
+        })),
+    }
+    .sign(&sk_owner)
+    .unwrap();
+    st.apply_entry(add_entry.clone(), None).unwrap();
+    client
+        .append_entry(&sk_owner, &fx.group_id, &add_entry, None, &[])
+        .await
+        .unwrap();
+
+    // 1. Even with `auto_handle_recovery = true`, inspect_pen_pending_approvals MUST NOT silently
+    //    auto-backfill without SAS! It MUST surface PendingRequestItem::AddOwnBackfill.
+    let inspected = inspect_pen_pending_approvals(
+        &fx.state_dir,
+        true,
+        "farm",
+        true,
+        &unlock_cache,
+    )
+    .await
+    .unwrap();
+    store.reload().unwrap();
+    assert!(
+        !store
+            .get_pen(&fx.group_id)
+            .unwrap()
+            .directory
+            .as_ref()
+            .unwrap()
+            .members
+            .contains_key(&knocked.device_pubkey),
+        "inspect_pen_pending_approvals(auto_handle_recovery=true) MUST NOT auto-backfill without SAS"
+    );
+    let pending = inspected.into_pen_pending_approvals(crate::ops::unix_now_secs());
+    let (door_id_hex, knock_id, sas_code, fp) = match pending.items.as_slice() {
+        [
+            PendingRequestItem::AddOwnBackfill {
+                door_id_hex,
+                knock_id,
+                handle,
+                device_name,
+                fingerprint,
+                sas_code,
+            },
+        ] => {
+            assert_eq!(handle, "owner");
+            assert_eq!(device_name, "owner-backfill-box");
+            assert_eq!(sas_code, &knocked.sas);
+            (
+                door_id_hex.clone(),
+                knock_id.clone(),
+                sas_code.clone(),
+                fingerprint.clone(),
+            )
+        }
+        other => panic!("expected sole AddOwnBackfill item, got {other:?}"),
+    };
+
+    // 2. Modal confirmation evaluator rejects empty, 'y', and wrong 6-digit SAS, accepts exact SAS.
+    let modal = ModalState::ApproveOwnDeviceBackfill {
+        pen_slug: "farm".to_owned(),
+        door_id_hex: door_id_hex.clone(),
+        knock_id: knock_id.clone(),
+        handle: "owner".to_owned(),
+        device_name: "owner-backfill-box".to_owned(),
+        fingerprint: fp,
+        sas_code: sas_code.clone(),
+        input: ModalInput::default(),
+        error: None,
+    };
+    assert!(modal.is_confirmation());
+    assert!(matches!(
+        evaluate_modal_confirmation(&modal, ""),
+        ModalConfirmDecision::Invalid(_)
+    ));
+    assert!(matches!(
+        evaluate_modal_confirmation(&modal, "y"),
+        ModalConfirmDecision::Invalid(_)
+    ));
+    let wrong_sas = if sas_code == "000-000" {
+        "999-999"
+    } else {
+        "000-000"
+    };
+    assert!(matches!(
+        evaluate_modal_confirmation(&modal, wrong_sas),
+        ModalConfirmDecision::Invalid(_)
+    ));
+    assert_eq!(
+        evaluate_modal_confirmation(&modal, "n"),
+        ModalConfirmDecision::Declined
+    );
+    assert_eq!(
+        evaluate_modal_confirmation(&modal, &sas_code),
+        ModalConfirmDecision::Confirmed
+    );
+    let compact_sas = sas_code.replace('-', "");
+    assert_eq!(
+        evaluate_modal_confirmation(&modal, &compact_sas),
+        ModalConfirmDecision::Confirmed
+    );
+
+    // 3. Direct commit with wrong SAS MUST fail closed without modifying directory.
+    let bad_err = commit_pobox_add_own_backfill(
+        &fx.state_dir,
+        true,
+        "farm",
+        &door_id_hex,
+        &knock_id,
+        wrong_sas,
+        &unlock_cache,
+    )
+    .await
+    .expect_err("commit_pobox_add_own_backfill with wrong SAS must fail closed");
+    assert!(bad_err.to_string().contains("verification code mismatch"));
+    store.reload().unwrap();
+    assert!(
+        !store
+            .get_pen(&fx.group_id)
+            .unwrap()
+            .directory
+            .as_ref()
+            .unwrap()
+            .members
+            .contains_key(&knocked.device_pubkey)
+    );
+
+    // 4. Commit via execute_commit_own_device_backfill with exact matching SAS MUST succeed,
+    //    inherit Phase-B mid_owner, preserve retired_handles, and ack the drop!
+    let report = execute_commit_own_device_backfill(
+        ctx,
+        "farm".to_owned(),
+        door_id_hex,
+        knock_id,
+        "owner".to_owned(),
+        "owner-backfill-box".to_owned(),
+        sas_code,
+    )
+    .await;
+    assert!(
+        report
+            .logs
+            .iter()
+            .any(|(lvl, msg)| *lvl == LogLevel::Ok && msg.contains("owner-backfill-box")),
+        "expected Ok backfill log, got: {:?}",
+        report.logs
+    );
+
+    store.reload().unwrap();
+    let dir_after = store
+        .get_pen(&fx.group_id)
+        .unwrap()
+        .directory
+        .clone()
+        .unwrap();
+    let prof = dir_after
+        .members
+        .get(&knocked.device_pubkey)
+        .expect("backfilled device must exist in directory");
+    assert_eq!(prof.handle, "owner");
+    assert_eq!(prof.device_name, "owner-backfill-box");
+    assert_eq!(prof.member_id, Some(mid_owner));
+    assert_eq!(dir_after.retired_handles.get("former"), Some(&mid_former));
+    dir_after.validate_display_fields().unwrap();
 }

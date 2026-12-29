@@ -2920,6 +2920,7 @@ mod tests {
             MemberProfile {
                 handle: "waker".to_owned(),
                 device_name: "waker-box".to_owned(),
+                member_id: None,
             },
         );
         let genesis = UnsignedLogEntry {
@@ -3149,6 +3150,7 @@ mod tests {
             MemberProfile {
                 handle: "waker".to_owned(),
                 device_name: "waker-box".to_owned(),
+                member_id: None,
             },
         );
         let genesis = UnsignedLogEntry {

@@ -1,16 +1,19 @@
 //! PO Box knock submission, pickup polling, and door-drop decryption.
 
+use std::fmt;
 use std::time::Duration;
 
 use anyhow::bail;
 use hogman_dag::pobox::{
-    DoorKind, DoorOpenPayload, KnockPayload, POBOX_ID_LEN, POBOX_VERSION, compute_door_drop_id,
-    compute_door_sas, open_door_drop, parse_door_key, seal_door_drop, verify_door_payload_bytes,
+    DoorKind, DoorOpenPayload, DoorSecret, KnockPayload, POBOX_ID_LEN, POBOX_VERSION,
+    compute_door_drop_id, compute_door_sas, open_door_drop, parse_door_key, seal_door_drop,
+    verify_door_payload_bytes,
 };
 use hogman_dag::{
     CanonicalCbor, Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature, GroupId, HybridKemKeyPair,
-    HybridSealedBox, SigAlg, derive_pen_transport_key, normalize_and_validate_device_name,
-    normalize_member_handle, sign_device_pop,
+    HybridSealedBox, RESERVED_OWN_DEVICE_HANDLE, SigAlg, derive_pen_transport_key,
+    normalize_and_validate_device_name, normalize_member_handle, normalize_member_handle_for_write,
+    sign_device_pop,
 };
 use url::Url;
 
@@ -83,20 +86,42 @@ fn ensure_joinable_pen(store: &ClientStore, gid: &GroupId, pen_slug: &str) -> an
     Ok(())
 }
 
-/// Parses a strict `hgd1.` door key, fetches and pin-verifies `DoorOpenPayload`, builds and signs
-/// `KnockPayload`, computes full-transcript 6-digit SAS, persists the pending `PenClientRecord`
-/// and device keys BEFORE uploading, and submits the sealed drop.
-#[allow(clippy::too_many_arguments)]
-pub async fn submit_pobox_knock(
-    store: &mut ClientStore,
-    keychain: &dyn HotKeychainStore,
+/// Plain-English error returned when `--server` is passed against an `AddOwnDevice` door (`#6111`).
+pub const OWN_DEVICE_SERVER_FLAG_ERR: &str = "Own-device doors add a regular device first (omit --server). After approval, run 'hogman server enable <handle> <device>' to enable hosting.";
+
+/// Plain-English error returned when `--handle` is explicitly passed against an `AddOwnDevice` door (`#6111`).
+pub const OWN_DEVICE_HANDLE_FLAG_ERR: &str =
+    "Own-device doors inherit your handle automatically (omit --handle).";
+
+/// Pin-verified PO Box door fetched before prompting for member handle / device name (`#6111`).
+///
+/// Redacts `door_secret` in [`fmt::Debug`].
+#[derive(Clone)]
+pub struct VerifiedKnockDoor {
+    pub door_id: [u8; POBOX_ID_LEN],
+    pub door_cbor: Vec<u8>,
+    pub door: DoorOpenPayload,
+    pub door_secret: DoorSecret,
+}
+
+impl fmt::Debug for VerifiedKnockDoor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VerifiedKnockDoor")
+            .field("door_id", &hex::encode(self.door_id))
+            .field("door_kind", &self.door.door_kind)
+            .field("pen_slug", &self.door.pen_slug)
+            .field("door_secret", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Parses a strict `hgd1.` door key, fetches `DoorOpenPayload` from `client`, verifies its
+/// payload pin, freshness, and dev-guard rules, and returns the verified door so callers can
+/// inspect `door.door_kind` BEFORE prompting for a handle (`#6111`).
+pub async fn fetch_and_verify_door_for_knock(
     client: &RegistryClient,
     raw_key: &str,
-    raw_handle: &str,
-    raw_device_name: &str,
-    is_server: bool,
-    allow_insecure_http: bool,
-) -> anyhow::Result<SubmittedKnock> {
+) -> anyhow::Result<VerifiedKnockDoor> {
     let (door_id, payload_pin, door_secret) = parse_door_key(raw_key)?;
 
     let Some(door_cbor) = client.pobox_get_door_payload(&door_id).await? else {
@@ -111,13 +136,53 @@ pub async fn submit_pobox_knock(
         crate::dev_guard::reject_prod_url_str_in_dev_client("door.relay_url", relay)?;
     }
 
+    Ok(VerifiedKnockDoor {
+        door_id,
+        door_cbor,
+        door,
+        door_secret,
+    })
+}
+
+/// Builds and signs `KnockPayload` against a pre-verified [`VerifiedKnockDoor`], computes
+/// full-transcript 6-digit SAS, persists the pending `PenClientRecord` and device keys BEFORE
+/// uploading, and submits the sealed drop.
+#[allow(clippy::too_many_arguments)]
+pub async fn submit_verified_pobox_knock(
+    store: &mut ClientStore,
+    keychain: &dyn HotKeychainStore,
+    client: &RegistryClient,
+    verified: VerifiedKnockDoor,
+    raw_handle: &str,
+    raw_device_name: &str,
+    is_server: bool,
+    allow_insecure_http: bool,
+) -> anyhow::Result<SubmittedKnock> {
+    let VerifiedKnockDoor {
+        door_id,
+        door_cbor,
+        door,
+        door_secret,
+    } = verified;
+    let now_unix = unix_now_secs();
+    door.verify_active_at(now_unix)?;
+
     if is_server && door.door_kind == DoorKind::AddOwnDevice {
-        bail!("cannot pass --server when knocking on an AddOwnDevice door");
+        bail!("{OWN_DEVICE_SERVER_FLAG_ERR}");
     }
 
     ensure_joinable_pen(store, &door.group_id, &door.pen_slug)?;
 
-    let handle = normalize_member_handle(raw_handle)?;
+    let handle = match door.door_kind {
+        DoorKind::JoinPen => normalize_member_handle_for_write(raw_handle)?,
+        DoorKind::AddOwnDevice => {
+            if raw_handle.trim().is_empty() {
+                RESERVED_OWN_DEVICE_HANDLE.to_owned()
+            } else {
+                normalize_member_handle(raw_handle)?
+            }
+        }
+    };
     let device_name = normalize_and_validate_device_name(raw_device_name)?;
 
     let genesis_pk_owner = if door.owner_epoch == 1 {
@@ -222,6 +287,34 @@ pub async fn submit_pobox_knock(
         wants_host: is_server,
         expires_at_unix: door.expires_at_unix,
     })
+}
+
+/// Parses a strict `hgd1.` door key, fetches and pin-verifies `DoorOpenPayload`, builds and signs
+/// `KnockPayload`, computes full-transcript 6-digit SAS, persists the pending `PenClientRecord`
+/// and device keys BEFORE uploading, and submits the sealed drop.
+#[allow(clippy::too_many_arguments)]
+pub async fn submit_pobox_knock(
+    store: &mut ClientStore,
+    keychain: &dyn HotKeychainStore,
+    client: &RegistryClient,
+    raw_key: &str,
+    raw_handle: &str,
+    raw_device_name: &str,
+    is_server: bool,
+    allow_insecure_http: bool,
+) -> anyhow::Result<SubmittedKnock> {
+    let verified = fetch_and_verify_door_for_knock(client, raw_key).await?;
+    submit_verified_pobox_knock(
+        store,
+        keychain,
+        client,
+        verified,
+        raw_handle,
+        raw_device_name,
+        is_server,
+        allow_insecure_http,
+    )
+    .await
 }
 
 /// Polls `GET /v2/pens/{group_id}/entries` (via `probe_pen_exists`) every `poll_interval` until

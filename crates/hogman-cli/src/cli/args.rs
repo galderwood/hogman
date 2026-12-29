@@ -148,8 +148,12 @@ pub enum Commands {
         #[arg(long)]
         pen: Option<String>,
 
+        /// Open a single-use own-device door to pair another device of yours (no handle needed).
+        #[arg(long, conflicts_with = "show")]
+        own_device: bool,
+
         /// Door lifetime (`10m`, `1h`, `24h`, `7d`, `<N>s/m/h/d`, or integer seconds; default `1h`, max `7d`).
-        #[arg(long, alias = "for", conflicts_with = "show")]
+        #[arg(long, alias = "for", hide = true, conflicts_with = "show")]
         ttl: Option<String>,
 
         /// Maximum number of pending unacknowledged knocks buffered at once (`1..=100`, default `100`; `1` auto-closes after one approval).

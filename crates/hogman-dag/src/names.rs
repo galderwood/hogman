@@ -377,7 +377,15 @@ impl ShareLabel {
 /// Maximum normalized member handle length in ASCII bytes.
 pub const MAX_MEMBER_HANDLE_LEN: usize = 32;
 
-/// Normalizes and validates a pen member handle:
+/// Reserved handle used as a deterministic wire placeholder in `KnockPayload.handle` for
+/// `DoorKind::AddOwnDevice` doors so `<= v0.2.13` verifiers remain wire-compatible without
+/// leaking a member's real handle on the unauthenticated public door slot.
+///
+/// Rejected on all new-handle writes via [`normalize_member_handle_for_write`], while
+/// [`normalize_member_handle`] remains read-compatible for pre-existing stored directories.
+pub const RESERVED_OWN_DEVICE_HANDLE: &str = "own-device";
+
+/// Normalizes and validates a pen member handle (read-compatible):
 /// - Trims leading/trailing ASCII whitespace (`' '`, `'\t'`, `'\n'`, `'\x0C'`, `'\r'`)
 /// - Lowercases ASCII letters
 /// - Requires `1..=32` characters strictly in `[a-z0-9_-]` starting with `[a-z0-9]`
@@ -402,6 +410,19 @@ pub fn normalize_member_handle(raw: &str) -> Result<String> {
     {
         return Err(DagError::InvalidName(format!(
             "member handle {norm:?} may contain only lowercase letters, digits, underscores ('_'), and hyphens ('-')"
+        )));
+    }
+    Ok(norm)
+}
+
+/// Normalizes and validates a member handle for new-handle write entrypoints (`init`, `JoinPen`
+/// `knock`/`approve`, `member rename` target), rejecting reserved [`RESERVED_OWN_DEVICE_HANDLE`]
+/// (`"own-device"`) fail-closed.
+pub fn normalize_member_handle_for_write(raw: &str) -> Result<String> {
+    let norm = normalize_member_handle(raw)?;
+    if norm == RESERVED_OWN_DEVICE_HANDLE {
+        return Err(DagError::InvalidName(format!(
+            "handle '{RESERVED_OWN_DEVICE_HANDLE}' is reserved"
         )));
     }
     Ok(norm)

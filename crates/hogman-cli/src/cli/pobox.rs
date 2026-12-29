@@ -1802,6 +1802,7 @@ mod tests {
             MemberProfile {
                 handle: "alice\u{202e}".to_owned(),
                 device_name: "laptop".to_owned(),
+                member_id: None,
             },
         );
 
@@ -2473,6 +2474,7 @@ mod tests {
             MemberProfile {
                 handle: "alice".to_owned(),
                 device_name: "alice-box".to_owned(),
+                member_id: None,
             },
         );
         dir_v1.members.insert(
@@ -2480,6 +2482,7 @@ mod tests {
             MemberProfile {
                 handle: "bob".to_owned(),
                 device_name: "bob-laptop".to_owned(),
+                member_id: None,
             },
         );
 
@@ -2608,6 +2611,7 @@ mod tests {
             MemberProfile {
                 handle: "charlie".to_owned(),
                 device_name: "charlie-laptop".to_owned(),
+                member_id: None,
             },
         );
         let signed_dir_v1 =

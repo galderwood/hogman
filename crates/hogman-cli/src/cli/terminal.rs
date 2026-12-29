@@ -18,7 +18,8 @@ use zeroize::{Zeroize, Zeroizing};
 use hogman_dag::names::validate_pen_slug;
 use hogman_dag::{
     DefaultDeviceNameProposal, MAX_DEVICE_NAME_LEN, is_forbidden_display_char,
-    normalize_and_validate_device_name, normalize_member_handle,
+    RESERVED_OWN_DEVICE_HANDLE, normalize_and_validate_device_name, normalize_member_handle,
+    normalize_member_handle_for_write,
     propose_default_device_name_from_hostname,
 };
 
@@ -124,9 +125,9 @@ pub fn prompt_handle_with_default_io<IO: ApprovePromptIo>(
             };
             let entered = strip_line_endings(&line);
             if entered.is_empty() {
-                return Ok(normalize_member_handle(default)?);
+                return Ok(normalize_member_handle_for_write(default)?);
             }
-            Ok(normalize_member_handle(entered)?)
+            Ok(normalize_member_handle_for_write(entered)?)
         }
         None => {
             io.write_prompt("Your handle: ")?;
@@ -134,21 +135,22 @@ pub fn prompt_handle_with_default_io<IO: ApprovePromptIo>(
                 bail!("canceled (EOF)");
             };
             let entered = strip_line_endings(&line);
-            Ok(normalize_member_handle(entered)?)
+            Ok(normalize_member_handle_for_write(entered)?)
         }
     }
 }
 
 /// Interactive `Your handle:` prompt for `hogman init` / `hogman join`
-/// (normalizes & validates via [`normalize_member_handle`]).
+/// (normalizes & validates via [`normalize_member_handle_for_write`]).
 pub fn prompt_handle_with_io<IO: ApprovePromptIo>(io: &mut IO) -> anyhow::Result<String> {
     prompt_handle_with_default_io(None, io)
 }
 
 /// Normalizes an OS username (`USER` / `LOGNAME` / `USERNAME`) into a suggested default handle
-/// for interactive `hogman init` / `hogman knock`. Returns `None` if absent, empty, invalid, or `"owner"`.
+/// for interactive `hogman init` / `hogman knock`. Returns `None` if absent, empty, invalid,
+/// `"owner"`, or reserved `"own-device"`.
 pub fn propose_default_handle_from_os_user(raw: Option<&str>) -> Option<String> {
-    let norm = normalize_member_handle(raw?).ok()?;
+    let norm = normalize_member_handle_for_write(raw?).ok()?;
     if norm == "owner" {
         return None;
     }
@@ -179,6 +181,7 @@ pub(crate) fn propose_default_handle_with_store_and_config(
 ) -> Option<String> {
     if let Ok(Some(handle)) = config.normalized_default_handle()
         && handle != "owner"
+        && handle != RESERVED_OWN_DEVICE_HANDLE
     {
         return Some(handle);
     }
@@ -194,7 +197,7 @@ pub(crate) fn propose_default_handle_with_store_and_config(
                 .handle
                 .as_str();
             let norm = normalize_member_handle(raw).ok()?;
-            (norm != "owner").then_some(norm)
+            (norm != "owner" && norm != RESERVED_OWN_DEVICE_HANDLE).then_some(norm)
         };
         if let Some(from_store) = config
             .default_pen
@@ -259,7 +262,7 @@ pub(crate) fn persist_identity_defaults_best_effort(
     device_name: &str,
     overwrite_existing: bool,
 ) {
-    let norm_handle = normalize_member_handle(handle)
+    let norm_handle = normalize_member_handle_for_write(handle)
         .ok()
         .filter(|h| h != "owner");
     let norm_device_name = normalize_and_validate_device_name(device_name).ok();

@@ -42,13 +42,58 @@ use crate::send::{
     write_staging_dir_meta,
 };
 
-fn unique_temp_root(label: &str) -> PathBuf {
-    let mut rnd = [0u8; 8];
-    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
-        .expect("random bytes");
-    let dir = std::env::temp_dir().join(format!("hm-send-{label}-{}", hex::encode(rnd)));
-    std::fs::create_dir_all(&dir).expect("create test temp root");
-    dir
+struct TempDirGuard {
+    path: PathBuf,
+    #[cfg(windows)]
+    junctions: Vec<PathBuf>,
+}
+
+impl TempDirGuard {
+    fn new(label: &str) -> Self {
+        let mut rnd = [0u8; 8];
+        aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd)
+            .expect("random bytes");
+        let path = std::env::temp_dir().join(format!("hm-send-{label}-{}", hex::encode(rnd)));
+        std::fs::create_dir_all(&path).expect("create test temp root");
+        Self {
+            path,
+            #[cfg(windows)]
+            junctions: Vec::new(),
+        }
+    }
+
+    #[cfg(windows)]
+    fn track_junction(&mut self, path: PathBuf) {
+        self.junctions.push(path);
+    }
+}
+
+impl std::ops::Deref for TempDirGuard {
+    type Target = Path;
+
+    fn deref(&self) -> &Self::Target {
+        &self.path
+    }
+}
+
+impl AsRef<Path> for TempDirGuard {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        for junction in &self.junctions {
+            let _ = std::fs::remove_dir(junction);
+        }
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn unique_temp_root(label: &str) -> TempDirGuard {
+    TempDirGuard::new(label)
 }
 
 async fn bind_loopback_pen_endpoint(
@@ -170,7 +215,6 @@ impl SendPromptIo for MockPromptIo {
 }
 
 struct PairHarness {
-    root: PathBuf,
     state_dir: PathBuf,
     dest_dir: PathBuf,
     group_id: GroupId,
@@ -183,6 +227,9 @@ struct PairHarness {
     event_bus: DaemonEventBus,
     manager: Arc<PenTransferManager>,
     router: Arc<PenInboundRouter>,
+    // Declared LAST so struct-field drop order releases router/endpoints/manager before `root`
+    // cleanup runs (even on panic), keeping Windows NTFS directory deletion reliable.
+    root: TempDirGuard,
 }
 
 impl PairHarness {
@@ -243,7 +290,6 @@ impl PairHarness {
         );
 
         Self {
-            root,
             state_dir,
             dest_dir,
             group_id,
@@ -256,6 +302,7 @@ impl PairHarness {
             event_bus,
             manager,
             router,
+            root,
         }
     }
 
@@ -273,10 +320,16 @@ impl PairHarness {
     }
 
     async fn shutdown(self) {
+        let root = self.root;
         self.router.shutdown().await;
         self.sender_ep.shutdown().await;
         self.receiver_ep.shutdown().await;
-        let _ = std::fs::remove_dir_all(&self.root);
+        drop(self.manager);
+        drop(self.authority);
+        drop(self.event_bus);
+        drop(self.routes);
+        drop(self.routes_version);
+        drop(root);
     }
 }
 
@@ -551,7 +604,8 @@ async fn e2e_folder_skips_macos_metadata_preserves_empty_dirs_and_stamps_dir_qua
 
 #[test]
 fn preflight_fails_closed_on_dotfiles_symlinks_and_unicode_casefold_collisions() {
-    let root = unique_temp_root("preflight");
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut root = unique_temp_root("preflight");
     let folder = root.join("project");
     std::fs::create_dir_all(folder.join(".git")).unwrap();
     std::fs::write(folder.join(".env"), b"SECRET=1").unwrap();
@@ -586,6 +640,7 @@ fn preflight_fails_closed_on_dotfiles_symlinks_and_unicode_casefold_collisions()
                 "mklink /J failed: {}",
                 String::from_utf8_lossy(&out.stderr)
             );
+            root.track_junction(link_path);
         }
     }
 
@@ -608,13 +663,6 @@ fn preflight_fails_closed_on_dotfiles_symlinks_and_unicode_casefold_collisions()
     let err_root_sym = prepare_send_source(&folder.join("link.txt"))
         .expect_err("root symlink/reparse point must be rejected");
     assert!(err_root_sym.to_string().contains("symlink"));
-
-    #[cfg(windows)]
-    {
-        let _ = std::fs::remove_dir(folder.join("link.txt"));
-        let _ = std::fs::remove_dir(folder.join(".DS_Store"));
-    }
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[tokio::test]
@@ -1157,9 +1205,11 @@ async fn aggregate_in_flight_reserved_bytes_headroom_guard_and_staging_cleanup()
         },
     )
     .unwrap();
-    // Release open staging dir handle before sweeping `old_dir` (NTFS sharing semantics).
+    // Release open staging and destination dir handles strictly BEFORE sweeping `old_dir` and
+    // calling `h.shutdown().await` (NTFS refuses `remove_dir_all` while `cap_dest` is still open).
     drop(cap_old);
     let swept = sweep_expired_partials_in_dir(&cap_dest, unix_now_secs());
+    drop(cap_dest);
     assert_eq!(swept, 1);
     assert!(!old_dir.exists());
 
@@ -1170,7 +1220,8 @@ async fn aggregate_in_flight_reserved_bytes_headroom_guard_and_staging_cleanup()
 
 #[test]
 fn receive_dir_confinement_rejects_root_home_state_dir_dotdirs_and_symlinks() {
-    let root = unique_temp_root("confinement");
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut root = unique_temp_root("confinement");
     let state_dir = root.join("state");
     let dot_dir = root.join(".hidden");
     let real_ok = root.join("ok_downloads");
@@ -1197,6 +1248,7 @@ fn receive_dir_confinement_rejects_root_home_state_dir_dotdirs_and_symlinks() {
             "mklink /J failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+        root.track_junction(symlink_dir.clone());
     }
 
     #[cfg(unix)]
@@ -1214,10 +1266,6 @@ fn receive_dir_confinement_rejects_root_home_state_dir_dotdirs_and_symlinks() {
     assert!(open_validated_receive_dir(&dot_dir, &state_dir).is_err());
     assert!(open_validated_receive_dir(&symlink_dir, &state_dir).is_err());
     assert!(open_validated_receive_dir(&real_ok, &state_dir).is_ok());
-
-    #[cfg(windows)]
-    let _ = std::fs::remove_dir(&symlink_dir);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -1469,8 +1517,6 @@ fn hgo1_owner_vault_guard_on_receive_enable_warns_and_requires_confirmation() {
         confirm_owner_vault_receive_enable_with_io(&root, &gid, "family", true, &mut tty_yes)
             .unwrap()
     );
-
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -1757,7 +1803,6 @@ fn partial_folder_commit_failure_rolls_back_moved_children_and_preserves_staging
 
     drop(q_err);
     drop(dest_dir);
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[test]
@@ -1846,7 +1891,6 @@ fn owner_custody_check_uses_inspect_owner_state_backend_agnostically() {
     // 6. Filesystem OwnerKeyVault path via `pen_has_local_owner_custody` on clean empty dir -> false.
     let root = unique_temp_root("owner-custody-inspect");
     assert!(!pen_has_local_owner_custody(&root, &gid));
-    let _ = std::fs::remove_dir_all(&root);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1906,7 +1950,7 @@ async fn transfer_done_close_ordering_stress_200_iterations_under_load() {
     for (peer_idx, peer_pk, sender_ep) in sender_peers {
         let gid = h.group_id;
         let peer_pk_hex = peer_pk.to_hex();
-        let root = h.root.clone();
+        let root = h.root.to_path_buf();
         let dest_dir = h.dest_dir.clone();
         let manager = Arc::clone(&h.manager);
         let addr = target_addr.clone();

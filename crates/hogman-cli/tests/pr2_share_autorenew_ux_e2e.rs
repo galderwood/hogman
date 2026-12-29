@@ -320,8 +320,6 @@ async fn e2e_one_command_share_sighup_cert_status_share_list_doctor_and_unshare(
             "share",
             "immich",
             "http://127.0.0.1:2283",
-            "--display-name",
-            "Immich",
         ],
         &[("HOGMAN_CERT_WAIT_TIMEOUT_MS", "2000")],
     )
@@ -406,8 +404,6 @@ async fn e2e_one_command_share_sighup_cert_status_share_list_doctor_and_unshare(
             "127.0.0.1:2456",
             "--game",
             "tcp_udp",
-            "--default-port",
-            "2456",
             "--pen",
             "homelab",
         ],
@@ -1140,26 +1136,29 @@ async fn e2e_game_connect_share_resolution_advisory_port_fallback_and_live_teard
     let backend_port = backend_tcp.local_addr().unwrap().port();
     let backend_addr = format!("127.0.0.1:{backend_port}");
 
-    // Publish game share via 1-command `hogman share` with advisory `--default-port`!
+    // Publish game share via `hogman.toml` + `hogman apply` with advisory `default_port`!
     let occupied_advisory = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let advisory_port = occupied_advisory.local_addr().unwrap().port();
-    let _ = run_hogman_json(
+    let game_manifest = tmp.join("game-share.toml");
+    std::fs::write(
+        &game_manifest,
+        format!(
+            "version = 1\n\n[pens.gamepen.shares.mcsrv]\nkind = \"game\"\nproto = \"tcp\"\ntarget = \"{backend_addr}\"\ndefault_port = {advisory_port}\n"
+        ),
+    )
+    .unwrap();
+    let apply_game = run_hogman_json(
         &host_dir,
         &[
             "--allow-insecure-http",
             "--json",
-            "share",
-            "mcsrv",
-            &backend_addr,
-            "--game",
-            "tcp",
-            "--default-port",
-            &advisory_port.to_string(),
-            "--pen",
-            "gamepen",
+            "apply",
+            game_manifest.to_str().unwrap(),
+            "--yes",
         ],
     )
     .await;
+    assert_eq!(apply_game["ok"], true, "apply game share failed: {apply_game}");
 
     // Start live `HostdServer` reading `shares.json`!
     let hostd_cfg_path = tmp.join("hostd.json");

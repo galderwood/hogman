@@ -37,6 +37,10 @@ hogman init --handle alice
 
 # 2. Share a local web app, static folder, or game server
 hogman share notes http://127.0.0.1:8080
+#    Add --direct-only for high-bandwidth web/folder shares that should refuse relay fallback:
+#    hogman share movies http://127.0.0.1:8096 --direct-only
+#    For persistent multi-resource config and advanced options, export and apply hogman.toml:
+#    hogman export -o hogman.toml && hogman apply hogman.toml
 
 # 3. Open a PO Box door to add a new member or another device
 hogman open                        # prints an hgd1.<id>.<pin>.<secret> door key (default 1h; --for 24h or --for 7d)
@@ -56,7 +60,9 @@ Install the Hogman browser extension ([browser-ext/README.md](browser-ext/README
 
 ## Configuration
 
-Optional local defaults live in `~/.hogman/config.json` (`0600` permissions), supporting `default_pen` (also manageable via `hogman pen use`), `device_name`, and `proxy` (`http://` or `https://` only; loopback targets bypass the proxy). Ambient `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY` environment variables are ignored.
+- **Local defaults (`~/.hogman/config.json`):** Optional `0600` settings supporting `default_pen` (also manageable via `hogman pen use`), `device_name`, and `proxy` (`http://` or `https://` only; loopback targets bypass the proxy). Ambient `HTTP_PROXY`, `HTTPS_PROXY`, and `ALL_PROXY` environment variables are ignored.
+- **Declarative host & tunnel manifest (`hogman.toml`):** Use `hogman export -o hogman.toml` to materialize a machine's existing shares, persistent `ALPN_STREAM` listeners, and persistent dials into a `version = 1` manifest, and `hogman apply [FILE] [--pen <slug>] [--dry-run] [--prune]` to reconcile changes in a single publish and daemon reload. `hogman.toml` is the sole path for persistent listeners/dials and advanced host policies (`allow_sensitive_port`, `allow_relay`, `http_identity`, `identity_headers`, `download_only`, `trusted_site`, `forwarded_headers`, and stream limits). `hogman.toml` never stores keys or secrets, though it does name LAN IPs, filesystem paths, and peer handles — review or scrub before committing to a public repository.
+- **Direct-only web/folder shares (`--direct-only` / `direct_only = true`):** Direct paths reveal each side's public IP and UDP port. Hogman already tries a direct path on every share; `direct_only` only refuses to fall back to a relay when that fails.
 
 ## Workspace Layout
 

@@ -28,12 +28,17 @@
 #      Linux exempts `S_IFSOCK` from `IS_RDONLY` on `connect(2)`), verifies the leaf
 #      socket atomically via `O_PATH | O_NOFOLLOW` + `fstat` + `SO_PEERCRED` on every
 #      connection, and forwards `127.0.0.1:11434` to `/run/hogman-out/agent/ollama.sock`.
-#   3. On the Linux host, `hogman daemon` binds a static persistent `--http` Unix dial:
+#   3. On the Linux host, declare a static persistent `http = true` Unix dial in
+#      `hogman.toml` and apply it so `hogman daemon` binds the socket:
 #        install -d -m 0700 /run/hogman-out/agent
-#        hogman dial --persist --pen lab ollama \
-#          --peer <worker-peer-id> \
-#          --bind /run/hogman-out/agent/ollama.sock \
-#          --http
+#        # hogman.toml:
+#        #   version = 1
+#        #   [pens.lab.dials.ollama]
+#        #   service = "ollama"
+#        #   peer = "<worker-peer-id>"
+#        #   bind_unix = "/run/hogman-out/agent/ollama.sock"
+#        #   http = true
+#        hogman apply hogman.toml
 #      `hogman daemon` enforces origin-form HTTP/1.1, loopback-only `Host`, no `Origin`
 #      or `Upgrade`, and single-request framing before forwarding over P2P `ALPN_STREAM`.
 

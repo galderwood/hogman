@@ -1061,17 +1061,21 @@ setup_hogman() {
     "$HOGMAN_BIN" ${extra_flags:+$extra_flags} share benchweb "http://127.0.0.1:$SRV_HTTP_PORT" \
       --pen "$HOGMAN_PEN_SLUG" --no-wait >/dev/null
 
-  ip netns exec "$NS_HOST" env \
-    HOGMAN_STATE_DIR="$host_state" HOGMAN_NO_SERVICE=1 SSL_CERT_FILE="$ssl_bundle" \
-    "$HOGMAN_BIN" ${extra_flags:+$extra_flags} listen \
-      --pen "$HOGMAN_PEN_SLUG" --persist benchstream "127.0.0.1:$SRV_TCP_PORT" \
-      --allow-peer "@benchclient/client" >/dev/null
+  cat >"$TMP_DIR/bench-listeners.toml" <<EOF_TOML
+version = 1
+
+[pens.${HOGMAN_PEN_SLUG}.listeners.benchstream]
+target = "127.0.0.1:${SRV_TCP_PORT}"
+allow_peers = ["@benchclient/client"]
+
+[pens.${HOGMAN_PEN_SLUG}.listeners.benchbulk]
+target = "127.0.0.1:${SRV_BULK_PORT}"
+allow_peers = ["@benchclient/client"]
+EOF_TOML
 
   ip netns exec "$NS_HOST" env \
     HOGMAN_STATE_DIR="$host_state" HOGMAN_NO_SERVICE=1 SSL_CERT_FILE="$ssl_bundle" \
-    "$HOGMAN_BIN" ${extra_flags:+$extra_flags} listen \
-      --pen "$HOGMAN_PEN_SLUG" --persist benchbulk "127.0.0.1:$SRV_BULK_PORT" \
-      --allow-peer "@benchclient/client" >/dev/null
+    "$HOGMAN_BIN" ${extra_flags:+$extra_flags} apply "$TMP_DIR/bench-listeners.toml" --yes >/dev/null
 
   # 9. Client syncs newly published shares and streams.
   ip netns exec "$NS_CLIENT" env \

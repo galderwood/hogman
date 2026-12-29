@@ -188,7 +188,7 @@ fn print_cli_error(err: &anyhow::Error) {
 
 /// Default `tracing_subscriber::EnvFilter` directive for `hogman daemon` when `RUST_LOG`
 /// is unset (`FRIC-022`): keeps general daemon logs at `warn` while enabling opt-in
-/// `hogman::stream_request` logs (`hogman listen --persist --log-requests`) at `info`.
+/// `hogman::stream_request` logs (`log_requests = true` in `hogman.toml`) at `info`.
 pub const DEFAULT_DAEMON_TRACING_FILTER: &str = "warn,hogman::stream_request=info";
 
 /// Default `tracing_subscriber::EnvFilter` directive for `--verbose` CLI commands when

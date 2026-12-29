@@ -21,7 +21,6 @@ use crate::ops::{
     default_shares_file_path, init_hostd_config, list_effective_shares, list_shares,
     load_cert_status_file_optional, parse_pen_target, poll_share_cert_status, publish_host_share,
     publish_hostd_shares, remove_host_share, remove_share, resolve_pen, unix_now_secs,
-    validate_identity_headers_for_web_url,
 };
 use crate::pac::{PacPenEntry, generate_static_pac};
 use crate::state::{
@@ -70,24 +69,12 @@ fn resolve_list_pen_target(
     Ok(resolved.pen)
 }
 
-/// Infers [`PublishShareTarget`] from positional `<target>` plus optional `--game`,
-/// `--default-port`, `--download-only`, and `--trusted-site`.
+/// Infers [`PublishShareTarget`] from positional `<target>` plus optional `--game`.
 pub(crate) fn infer_publish_target(
     raw_target: &str,
     game: Option<CliGameProto>,
-    default_port: Option<u16>,
-    download_only: bool,
-    trusted_site: bool,
 ) -> anyhow::Result<PublishShareTarget> {
-    infer_publish_target_with_identity_headers(
-        raw_target,
-        game,
-        default_port,
-        download_only,
-        trusted_site,
-        false,
-        false,
-    )
+    infer_publish_target_inner(raw_target, game, None)
 }
 
 /// Lexically resolves a CLI folder share target against `base_dir` without calling
@@ -143,151 +130,57 @@ fn resolve_cli_folder_target(raw: &str, base_dir: &Path) -> anyhow::Result<PathB
     Ok(normalized)
 }
 
-/// Infers [`PublishShareTarget`] from positional `<target>` plus optional `--game`,
-/// `--default-port`, `--download-only`, `--trusted-site`, `--identity-headers`, and
-/// `--allow-lan-identity-headers`, enforcing fail-closed identity header target rules.
-pub(crate) fn infer_publish_target_with_identity_headers(
-    raw_target: &str,
-    game: Option<CliGameProto>,
-    default_port: Option<u16>,
-    download_only: bool,
-    trusted_site: bool,
-    identity_headers: bool,
-    allow_lan_identity_headers: bool,
-) -> anyhow::Result<PublishShareTarget> {
-    infer_publish_target_inner(
-        raw_target,
-        game,
-        default_port,
-        download_only,
-        trusted_site,
-        identity_headers,
-        allow_lan_identity_headers,
-        None,
-    )
-}
-
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn infer_publish_target_with_base_dir(
     raw_target: &str,
     game: Option<CliGameProto>,
-    default_port: Option<u16>,
-    download_only: bool,
-    trusted_site: bool,
-    identity_headers: bool,
-    allow_lan_identity_headers: bool,
     base_dir: &Path,
 ) -> anyhow::Result<PublishShareTarget> {
-    infer_publish_target_inner(
-        raw_target,
-        game,
-        default_port,
-        download_only,
-        trusted_site,
-        identity_headers,
-        allow_lan_identity_headers,
-        Some(base_dir),
-    )
+    infer_publish_target_inner(raw_target, game, Some(base_dir))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn infer_publish_target_inner(
     raw_target: &str,
     game: Option<CliGameProto>,
-    default_port: Option<u16>,
-    download_only: bool,
-    trusted_site: bool,
-    identity_headers: bool,
-    allow_lan_identity_headers: bool,
     base_dir_override: Option<&Path>,
 ) -> anyhow::Result<PublishShareTarget> {
     let trimmed = raw_target.trim();
     if trimmed.is_empty() {
         bail!("share target must not be empty");
     }
-    if download_only && trusted_site {
-        bail!("--trusted-site cannot be combined with --download-only");
-    }
-    if allow_lan_identity_headers && !identity_headers {
-        bail!("--allow-lan-identity-headers requires --identity-headers");
-    }
 
     if let Some(proto) = game {
-        if download_only {
-            bail!("--download-only is only valid for folder shares");
-        }
-        if trusted_site {
-            bail!("--trusted-site is only valid for folder shares");
-        }
-        if identity_headers {
-            bail!("--identity-headers is only valid for web (HTTP/HTTPS) shares, not game shares");
-        }
         return Ok(PublishShareTarget::Game {
             proto: proto.into(),
             backend_addr: trimmed.to_owned(),
-            default_port,
+            default_port: None,
         });
-    }
-
-    if default_port.is_some() {
-        bail!("--default-port is only valid together with --game <tcp|udp|tcp_udp>");
     }
 
     let lower = trimmed.to_ascii_lowercase();
     if lower.starts_with("http://") || lower.starts_with("https://") {
-        if download_only {
-            bail!("--download-only is only valid for folder shares");
-        }
-        if trusted_site {
-            bail!("--trusted-site is only valid for folder shares");
-        }
-        if identity_headers {
-            let parsed_url = url::Url::parse(trimmed).map_err(|err| {
-                anyhow::anyhow!(
-                    "invalid web share URL '{}': {err}",
-                    sanitize_cli_display(trimmed)
-                )
-            })?;
-            validate_identity_headers_for_web_url(&parsed_url, true, allow_lan_identity_headers)?;
-        }
         return Ok(PublishShareTarget::Web {
             url: trimmed.to_owned(),
             upstream_host: None,
             upstream_ca_pem: None,
             upstream_cert_sha256: None,
             upstream_server_name: None,
-            identity_headers,
-            allow_lan_identity_headers,
+            identity_headers: false,
+            allow_lan_identity_headers: false,
         });
     }
 
     // Bare `host:port` web target (e.g. `127.0.0.1:2283`, `[::1]:8080`, `localhost:3000`).
     if is_bare_host_port(trimmed) {
-        if download_only {
-            bail!("--download-only is only valid for folder shares");
-        }
-        if trusted_site {
-            bail!("--trusted-site is only valid for folder shares");
-        }
         let normalized_url = format!("http://{trimmed}");
-        if identity_headers {
-            let parsed_url = url::Url::parse(&normalized_url).map_err(|err| {
-                anyhow::anyhow!(
-                    "invalid web share target '{}': {err}",
-                    sanitize_cli_display(trimmed)
-                )
-            })?;
-            validate_identity_headers_for_web_url(&parsed_url, true, allow_lan_identity_headers)?;
-        }
         return Ok(PublishShareTarget::Web {
             url: normalized_url,
             upstream_host: None,
             upstream_ca_pem: None,
             upstream_cert_sha256: None,
             upstream_server_name: None,
-            identity_headers,
-            allow_lan_identity_headers,
+            identity_headers: false,
+            allow_lan_identity_headers: false,
         });
     }
 
@@ -313,11 +206,6 @@ fn infer_publish_target_inner(
             }
         };
         if Path::new(trimmed).is_absolute() || has_path_sep || is_dot_ref {
-            if identity_headers {
-                bail!(
-                    "--identity-headers is only valid for web (HTTP/HTTPS) shares, not folder shares"
-                );
-            }
             let base_dir = if Path::new(trimmed).is_absolute() {
                 PathBuf::new()
             } else {
@@ -333,25 +221,20 @@ fn infer_publish_target_inner(
             return Ok(PublishShareTarget::Folder {
                 root_dir: resolved,
                 allow_directory_listing: true,
-                download_only,
-                trusted_site,
+                download_only: false,
+                trusted_site: false,
             });
         }
 
         let base_dir = resolve_base_dir()?;
         let candidate = base_dir.join(trimmed);
         if std::fs::symlink_metadata(&candidate).is_ok() {
-            if identity_headers {
-                bail!(
-                    "--identity-headers is only valid for web (HTTP/HTTPS) shares, not folder shares"
-                );
-            }
             let resolved = resolve_cli_folder_target(trimmed, &base_dir)?;
             return Ok(PublishShareTarget::Folder {
                 root_dir: resolved,
                 allow_directory_listing: true,
-                download_only,
-                trusted_site,
+                download_only: false,
+                trusted_site: false,
             });
         }
     }
@@ -429,26 +312,12 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
         bail!("game shares are already direct-only");
     }
 
-    let target = infer_publish_target_with_identity_headers(
-        &raw_target,
-        args.game,
-        args.default_port,
-        args.download_only,
-        args.trusted_site,
-        args.identity_headers,
-        args.allow_lan_identity_headers,
-    )?;
+    let target = infer_publish_target(&raw_target, args.game)?;
 
     #[cfg(not(unix))]
     if matches!(target, PublishShareTarget::Folder { .. }) {
         bail!(
             "folder shares are not yet supported on non-Unix platforms (pending native reparse-point confinement)"
-        );
-    }
-
-    if args.trusted_site {
-        eprintln!(
-            "warning: --trusted-site disables the folder sandbox CSP; only use for folders whose HTML/JS you fully trust."
         );
     }
 
@@ -463,10 +332,10 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
             pen_target: pen_target.clone(),
             slug: name.clone(),
             target,
-            display_name: args.display_name,
+            display_name: None,
             direct_only: args.direct_only,
-            shares_file_override: args.shares_file,
-            pid_file_override: args.pid_file,
+            shares_file_override: None,
+            pid_file_override: None,
             forbidden_self_ports: Vec::new(),
             offline: args.offline,
             allow_insecure_http: ctx.allow_insecure_http,
@@ -638,8 +507,6 @@ pub(super) async fn run_unshare(
     ctx: &CliContext,
     name: String,
     pen: Option<String>,
-    shares_file: Option<PathBuf>,
-    pid_file: Option<PathBuf>,
     offline: bool,
 ) -> anyhow::Result<()> {
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
@@ -651,8 +518,8 @@ pub(super) async fn run_unshare(
         &keychain,
         &pen_target,
         &name,
-        shares_file,
-        pid_file,
+        None,
+        None,
         offline,
         ctx.allow_insecure_http,
     )

@@ -477,6 +477,13 @@ pub(crate) fn build_and_validate_pen_plan(
             &device_pubkey,
             &temp_dial_guard,
         )?;
+        #[cfg(unix)]
+        if let Some(ref uds_str) = spec.bind_unix {
+            let is_same_dial_same_uds = existing_dials_map
+                .get(dial_name)
+                .is_some_and(|prev| prev.bind_unix.as_deref() == Some(uds_str.as_str()));
+            validate_persist_dial_unix_bind_target(Path::new(uds_str), is_same_dial_same_uds)?;
+        }
         dial_peer_labels.insert(dial_name.clone(), resolved_peer_label);
         next_dials_map.insert(dial_name.clone(), spec);
     }
@@ -1416,6 +1423,85 @@ fn synthesize_dial_spec(
     };
     let _ = spec.validate(own_device_pubkey, dial_guard)?;
     Ok((spec, peer_label))
+}
+
+/// Pre-validates a declarative `bind_unix` target BEFORE writing `dials.json` (`FRIC-020`),
+/// failing closed on anything `DialSupervisor` will refuse with `bind_error`:
+/// - invalid Unix socket path (length/relative/traversal)
+/// - symlinked, missing, foreign-owned, or non-`0700` parent directory
+/// - existing symlink at the target path
+/// - existing non-socket file/directory at the target path
+/// - existing foreign-owned socket at the target path
+/// - existing live same-UID socket at the target path (unless `allow_live_same_uid_socket` is
+///   set for an in-place idempotent upsert of the exact same persistent dial)
+#[cfg(unix)]
+pub(crate) fn validate_persist_dial_unix_bind_target(
+    path: &Path,
+    allow_live_same_uid_socket: bool,
+) -> anyhow::Result<PathBuf> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+    use hogman_hostd::sidecar::{
+        UnixSocketAccessMode, validate_unix_socket_path, verify_unix_socket_parent_nofollow,
+    };
+
+    let raw = path
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("bind_unix path must be valid UTF-8"))?;
+    let validated = validate_unix_socket_path(raw)?;
+    let parent = validated.parent().ok_or_else(|| {
+        anyhow::anyhow!(
+            "bind_unix path '{}' has no parent directory",
+            sanitize_cli_display(&validated.display().to_string())
+        )
+    })?;
+    verify_unix_socket_parent_nofollow(parent, UnixSocketAccessMode::PrivateOwnerOnly)?;
+
+    let expected_uid = crate::peer_uid::current_uid()
+        .map_err(|err| anyhow::anyhow!("failed determining current UID: {err}"))?;
+
+    match std::fs::symlink_metadata(&validated) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(validated),
+        Err(err) => bail!(
+            "failed inspecting bind_unix path '{}': {err}",
+            sanitize_cli_display(&validated.display().to_string())
+        ),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "refusing to persist bind_unix socket at symlink '{}'",
+                    sanitize_cli_display(&validated.display().to_string())
+                );
+            }
+            if !meta.file_type().is_socket() {
+                bail!(
+                    "refusing to persist bind_unix socket over existing non-socket path '{}'",
+                    sanitize_cli_display(&validated.display().to_string())
+                );
+            }
+            if meta.uid() != expected_uid {
+                bail!(
+                    "refusing to persist bind_unix socket '{}' owned by uid {} (expected uid {expected_uid})",
+                    sanitize_cli_display(&validated.display().to_string()),
+                    meta.uid()
+                );
+            }
+            if !allow_live_same_uid_socket {
+                match std::os::unix::net::UnixStream::connect(&validated) {
+                    Ok(_) => bail!(
+                        "refusing to persist bind_unix socket over existing live Unix socket '{}'",
+                        sanitize_cli_display(&validated.display().to_string())
+                    ),
+                    Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => {}
+                    Err(err) => bail!(
+                        "refusing to persist bind_unix socket '{}': could not confirm existing socket is stale: {err}",
+                        sanitize_cli_display(&validated.display().to_string())
+                    ),
+                }
+            }
+            Ok(validated)
+        }
+    }
 }
 
 pub(crate) fn share_uses_lan_identity_headers(spec: &LocalShareSpec) -> bool {

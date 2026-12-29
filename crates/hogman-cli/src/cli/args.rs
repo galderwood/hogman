@@ -4,69 +4,15 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use hogman_hostd::stream_host::{
-    DEFAULT_STREAM_MAX_BODY_BYTES, DEFAULT_STREAM_MAX_CONCURRENT, DEFAULT_STREAM_MAX_PER_PEER,
-    DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS, MAX_STREAM_MAX_BODY_BYTES,
-    MAX_STREAM_MAX_CONCURRENT, MAX_STREAM_MAX_PER_PEER,
-    MAX_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
-    MIN_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
-};
 use url::Url;
-
-fn parse_stream_max_body_bytes(raw: &str) -> Result<u64, String> {
-    let val: u64 = raw
-        .parse()
-        .map_err(|_| format!("invalid byte count '{raw}'"))?;
-    if val == 0 || val > MAX_STREAM_MAX_BODY_BYTES {
-        return Err(format!(
-            "max-body-bytes must be in 1..={MAX_STREAM_MAX_BODY_BYTES} (512 MiB)"
-        ));
-    }
-    Ok(val)
-}
-
-fn parse_stream_max_streams_per_peer(raw: &str) -> Result<usize, String> {
-    let val: usize = raw
-        .parse()
-        .map_err(|_| format!("invalid stream count '{raw}'"))?;
-    if val == 0 || val > MAX_STREAM_MAX_PER_PEER {
-        return Err(format!(
-            "max-streams-per-peer must be in 1..={MAX_STREAM_MAX_PER_PEER}"
-        ));
-    }
-    Ok(val)
-}
-
-fn parse_stream_max_concurrent_streams(raw: &str) -> Result<usize, String> {
-    let val: usize = raw
-        .parse()
-        .map_err(|_| format!("invalid stream count '{raw}'"))?;
-    if val == 0 || val > MAX_STREAM_MAX_CONCURRENT {
-        return Err(format!(
-            "max-concurrent-streams must be in 1..={MAX_STREAM_MAX_CONCURRENT}"
-        ));
-    }
-    Ok(val)
-}
-
-fn parse_stream_response_header_timeout_secs(raw: &str) -> Result<u64, String> {
-    let val: u64 = raw
-        .parse()
-        .map_err(|_| format!("invalid timeout seconds '{raw}'"))?;
-    if !(MIN_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS
-        ..=MAX_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS)
-        .contains(&val)
-    {
-        return Err(format!(
-            "response-header-timeout must be in {MIN_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS}..={MAX_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS} seconds"
-        ));
-    }
-    Ok(val)
-}
 
 use crate::game_client::GameProtocol;
 
 use super::DEFAULT_PEN_APEX;
+
+const SHARE_AFTER_HELP: &str = "For persistent config and advanced options (download-only, identity headers, trusted sites, policies), use hogman.toml + hogman apply";
+const LISTEN_AFTER_HELP: &str = "For persistent listeners and advanced options (HTTP identity, relay fallback, sensitive ports, limits), use hogman.toml + hogman apply";
+const DIAL_AFTER_HELP: &str = "For persistent dials and advanced options (HTTP mode, relay fallback), use hogman.toml + hogman apply";
 
 /// Top-level `hogman` V2 CLI parser.
 #[derive(Debug, Parser)]
@@ -358,14 +304,6 @@ pub enum Commands {
         #[arg(long)]
         pen: Option<String>,
 
-        /// Optional override path to the local `0600` `shares.json` file.
-        #[arg(long, hide = true)]
-        shares_file: Option<PathBuf>,
-
-        /// Optional override path to the local `0600` `hostd.pid` file.
-        #[arg(long, hide = true)]
-        pid_file: Option<PathBuf>,
-
         /// Update local `shares.json` without uploading `SignedHostShares` to `hogman-registry`.
         #[arg(long, hide = true)]
         offline: bool,
@@ -384,210 +322,15 @@ pub enum Commands {
         action: GameCommand,
     },
 
-    /// Expose a local loopback TCP port or Unix socket over direct-first `ALPN_STREAM`
+    /// Expose a local loopback TCP port or Unix socket over ephemeral direct-only `ALPN_STREAM`
     /// (requires `is_host=true` on this device; only the pen owner can enable hosting with
-    /// `hogman server enable`).
-    Listen {
-        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
-        #[arg(long)]
-        pen: Option<String>,
+    /// `hogman server enable`), or list listeners (`hogman listen list`).
+    Listen(ListenArgs),
 
-        /// List persistent and active ephemeral `ALPN_STREAM` listeners.
-        #[arg(
-            long,
-            conflicts_with_all = [
-                "persist",
-                "remove",
-                "service",
-                "target",
-                "allow_peers",
-                "allow_sensitive_port",
-                "allow_relay",
-                "http_identity",
-                "allow_loopback_identity_headers",
-                "log_requests",
-            ]
-        )]
-        list: bool,
-
-        /// Persist this listener in `<state_dir>/pens/<gid>/streams.json` (idempotent upsert
-        /// managed by `hogman daemon` across restarts).
-        #[arg(long, conflicts_with_all = ["list", "remove"])]
-        persist: bool,
-
-        /// Remove a persistent listener by service slug from `<state_dir>/pens/<gid>/streams.json`.
-        #[arg(
-            long,
-            value_name = "SERVICE",
-            conflicts_with_all = [
-                "list",
-                "persist",
-                "service",
-                "target",
-                "allow_peers",
-                "allow_sensitive_port",
-                "allow_relay",
-                "http_identity",
-                "allow_loopback_identity_headers",
-                "log_requests",
-            ]
-        )]
-        remove: Option<String>,
-
-        /// Service slug (`3..=20` lowercase ASCII `[a-z0-9-]`, no `--`, not reserved).
-        #[arg(required_unless_present_any = ["list", "remove"])]
-        service: Option<String>,
-
-        /// Local target to expose (`127.0.0.1:<port>`, `[::1]:<port>`, or `/path/to.sock`).
-        #[arg(required_unless_present_any = ["list", "remove"])]
-        target: Option<String>,
-
-        /// Allowed remote peer(s): 64-hex `peer_id` or `@handle/device` (required, repeatable).
-        #[arg(long = "allow-peer", required_unless_present_any = ["list", "remove"], value_name = "PEER")]
-        allow_peers: Vec<String>,
-
-        /// Explicitly allow exposing a privileged or D-92 sensitive port (e.g. 22, 5432, 6379).
-        #[arg(long)]
-        allow_sensitive_port: bool,
-
-        /// Explicitly permit relay fallback through `hogman-relay` (default: direct P2P only; dual-sided opt-in: both listener and dialer must pass `--allow-relay`).
-        #[arg(long)]
-        allow_relay: bool,
-
-        /// Bridge strictly one HTTP/1.1 request per QUIC bi-stream, stripping untrusted ingress
-        /// headers and injecting verified GMK-free identity headers (`X-Hogman-Peer-Id`,
-        /// `X-Hogman-Group-Id`, `X-Hogman-Service`, `X-Hogman-Scope: root`).
-        ///
-        /// For Unix socket targets, the backend trust domain is the daemon UID (any same-UID
-        /// local process can connect directly to that socket; co-located containers must use
-        /// the dual-socket pattern and never mount the identity-trusted socket).
-        #[arg(long)]
-        http_identity: bool,
-
-        /// Explicitly allow `--http-identity` with a loopback TCP target (requires `--http-identity`;
-        /// any same-host process on loopback can connect directly and spoof identity headers).
-        #[arg(long, requires = "http_identity")]
-        allow_loopback_identity_headers: bool,
-
-        /// Maximum HTTP/1.1 request body size in bytes for `--http-identity` (`1..=536870912`, default `67108864` = 64 MiB).
-        #[arg(
-            long,
-            default_value_t = DEFAULT_STREAM_MAX_BODY_BYTES,
-            value_parser = parse_stream_max_body_bytes
-        )]
-        max_body_bytes: u64,
-
-        /// Maximum concurrent streams per remote peer (`1..=64`, default `8`).
-        #[arg(
-            long,
-            default_value_t = DEFAULT_STREAM_MAX_PER_PEER,
-            value_parser = parse_stream_max_streams_per_peer
-        )]
-        max_streams_per_peer: usize,
-
-        /// Maximum total concurrent streams for this service (`1..=256`, default `32`).
-        #[arg(
-            long,
-            default_value_t = DEFAULT_STREAM_MAX_CONCURRENT,
-            value_parser = parse_stream_max_concurrent_streams
-        )]
-        max_concurrent_streams: usize,
-
-        /// Bounded timeout in seconds waiting for local HTTP/1.1 upstream response headers in
-        /// `--http-identity` mode (`1..=600`, default `30`). Raise for cold LLM loads or slow RPC/MCP calls.
-        #[arg(
-            long = "response-header-timeout",
-            value_name = "SECS",
-            default_value_t = DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
-            value_parser = parse_stream_response_header_timeout_secs
-        )]
-        response_header_timeout: u64,
-
-        /// Log accepted streams, HTTP status codes (in `--http-identity` mode), and allowlist
-        /// denials to stderr/tracing (logs only 12-hex peer prefix, service name, and outcome/status;
-        /// never request headers, query strings, or bodies).
-        #[arg(long)]
-        log_requests: bool,
-    },
-
-    /// Dial a remote peer's `ALPN_STREAM` service (remote listener must have hosting enabled
-    /// with `is_host=true`; stdio pipe, ephemeral local forwarder, or daemon-managed `--persist`).
-    Dial {
-        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
-        #[arg(long)]
-        pen: Option<String>,
-
-        /// List persistent and active daemon-proxied ephemeral `ALPN_STREAM` dials.
-        #[arg(
-            long,
-            conflicts_with_all = [
-                "persist",
-                "remove",
-                "service",
-                "peer",
-                "bind",
-                "name",
-                "http",
-                "allow_relay",
-            ]
-        )]
-        list: bool,
-
-        /// Persist this dial in `<state_dir>/pens/<gid>/dials.json` (idempotent upsert managed
-        /// lazily on-demand by `hogman daemon`; requires fixed `--bind`).
-        #[arg(long, requires = "bind", conflicts_with_all = ["list", "remove"])]
-        persist: bool,
-
-        /// Remove a persistent dial by its unique `name` from `<state_dir>/pens/<gid>/dials.json`.
-        #[arg(
-            long,
-            value_name = "NAME",
-            conflicts_with_all = [
-                "list",
-                "persist",
-                "service",
-                "peer",
-                "bind",
-                "name",
-                "http",
-                "allow_relay",
-            ]
-        )]
-        remove: Option<String>,
-
-        /// Unique per-pen alias for a `--persist` dial (defaults to `<SERVICE>` when omitted).
-        #[arg(
-            long,
-            value_name = "ALIAS",
-            requires = "persist",
-            conflicts_with_all = ["list", "remove"]
-        )]
-        name: Option<String>,
-
-        /// Remote service slug (`3..=32` lowercase ASCII `[a-z0-9-]`).
-        #[arg(required_unless_present_any = ["list", "remove"])]
-        service: Option<String>,
-
-        /// Remote host peer (`is_host=true`): 64-hex `peer_id` or `@handle/device`.
-        /// Optional when exactly one active non-self host advertises `<SERVICE>` in
-        /// `SignedHostShares` (fails closed on 0 or >= 2 matches; production/automated dials
-        /// should pass `--peer` explicitly).
-        #[arg(long, value_name = "PEER")]
-        peer: Option<String>,
-
-        /// Bind a hardened local forwarder (`127.0.0.1:0`, `127.0.0.1:<port>`, `[::1]:<port>`, or `/path/to.sock`) instead of bridging stdio.
-        #[arg(long, value_name = "ADDR_OR_SOCK")]
-        bind: Option<String>,
-
-        /// Allow validated HTTP/1.1 requests on a loopback TCP or Unix socket `--bind`
-        /// (origin-form target, loopback/localhost `Host`, no `Origin`/`Upgrade`, `Sec-Fetch-Site` absent or `none`).
-        #[arg(long)]
-        http: bool,
-
-        /// Explicitly permit relay fallback through `hogman-relay` (default: direct P2P only; dual-sided opt-in: both listener and dialer must pass `--allow-relay`).
-        #[arg(long)]
-        allow_relay: bool,
-    },
+    /// Dial a remote peer's direct-only `ALPN_STREAM` service (remote listener must have hosting
+    /// enabled with `is_host=true`; ephemeral stdio pipe or local `--bind` forwarder), or list
+    /// dials (`hogman dial list`).
+    Dial(DialArgs),
 
     /// Recover pen ownership forward-only using a 24-word BIP-39 offline recovery phrase (read from stdin).
     ///
@@ -1237,9 +980,90 @@ pub enum MemberCommand {
     },
 }
 
+/// Arguments for `hogman listen <service> <target> --allow-peer <peer>` or `hogman listen list`.
+#[derive(Debug, Args)]
+#[command(
+    args_conflicts_with_subcommands = true,
+    subcommand_negates_reqs = true,
+    after_help = LISTEN_AFTER_HELP
+)]
+pub struct ListenArgs {
+    #[command(subcommand)]
+    pub action: Option<ListenCommand>,
+
+    /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
+    #[arg(long)]
+    pub pen: Option<String>,
+
+    /// Service slug (`3..=20` lowercase ASCII `[a-z0-9-]`, no `--`, not reserved).
+    #[arg(required = true)]
+    pub service: Option<String>,
+
+    /// Local target to expose (`127.0.0.1:<port>`, `[::1]:<port>`, or `/path/to.sock`).
+    #[arg(required = true)]
+    pub target: Option<String>,
+
+    /// Allowed remote peer(s): 64-hex `peer_id` or `@handle/device` (required, repeatable).
+    #[arg(long = "allow-peer", required = true, value_name = "PEER")]
+    pub allow_peers: Vec<String>,
+}
+
+/// Subcommands for `hogman listen`.
+#[derive(Debug, Subcommand)]
+pub enum ListenCommand {
+    /// List persistent and active ephemeral `ALPN_STREAM` listeners.
+    List {
+        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
+        pen: Option<String>,
+    },
+}
+
+/// Arguments for `hogman dial <service> [--peer <peer>] [--bind <addr|sock>]` or `hogman dial list`.
+#[derive(Debug, Args)]
+#[command(
+    args_conflicts_with_subcommands = true,
+    subcommand_negates_reqs = true,
+    after_help = DIAL_AFTER_HELP
+)]
+pub struct DialArgs {
+    #[command(subcommand)]
+    pub action: Option<DialCommand>,
+
+    /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
+    #[arg(long)]
+    pub pen: Option<String>,
+
+    /// Remote service slug (`3..=32` lowercase ASCII `[a-z0-9-]`).
+    #[arg(required = true)]
+    pub service: Option<String>,
+
+    /// Remote host peer (`is_host=true`): 64-hex `peer_id` or `@handle/device`.
+    /// Optional when exactly one active non-self host advertises `<SERVICE>` in
+    /// `SignedHostShares` (fails closed on 0 or >= 2 matches; production/automated dials
+    /// should pass `--peer` explicitly).
+    #[arg(long, value_name = "PEER")]
+    pub peer: Option<String>,
+
+    /// Bind a hardened local forwarder (`127.0.0.1:0`, `127.0.0.1:<port>`, `[::1]:<port>`, or `/path/to.sock`) instead of bridging stdio.
+    #[arg(long, value_name = "ADDR_OR_SOCK")]
+    pub bind: Option<String>,
+}
+
+/// Subcommands for `hogman dial`.
+#[derive(Debug, Subcommand)]
+pub enum DialCommand {
+    /// List persistent and active daemon-proxied ephemeral `ALPN_STREAM` dials.
+    List {
+        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long)]
+        pen: Option<String>,
+    },
+}
+
 /// Arguments for `hogman share <name> <target>`, `hogman share list`, or `hogman share assign`.
 #[derive(Debug, Args)]
-#[command(args_conflicts_with_subcommands = true)]
+#[command(args_conflicts_with_subcommands = true, after_help = SHARE_AFTER_HELP)]
 pub struct ShareArgs {
     #[command(subcommand)]
     pub action: Option<ShareCommand>,
@@ -1264,38 +1088,6 @@ pub struct ShareArgs {
     /// Privacy note: Direct paths reveal each side's public IP and UDP port. Hogman already tries a direct path on every share; `direct_only` only refuses to fall back to a relay when that fails.
     #[arg(long)]
     pub direct_only: bool,
-
-    /// Advisory local loopback port hint for `hogman game connect` (`>= 1024`, non-denylisted).
-    #[arg(long, hide = true)]
-    pub default_port: Option<u16>,
-
-    /// Optional human-readable display name.
-    #[arg(long, hide = true)]
-    pub display_name: Option<String>,
-
-    /// Force `Content-Disposition: attachment` downloads for folder shares (disables inline browsing/static-site rendering).
-    #[arg(long, conflicts_with = "trusted_site")]
-    pub download_only: bool,
-
-    /// Disable the folder opaque-origin sandbox CSP (only use for folders whose HTML/JS you fully trust).
-    #[arg(long, hide = true, conflicts_with = "download_only")]
-    pub trusted_site: bool,
-
-    /// Inject verified `X-Hogman-Peer-Id`, `X-Hogman-Scope`, and `X-Hogman-Share` headers to local HTTP/HTTPS web upstreams (loopback only unless `--allow-lan-identity-headers` is also passed).
-    #[arg(long)]
-    pub identity_headers: bool,
-
-    /// Permit `--identity-headers` on non-loopback LAN HTTP/HTTPS web upstreams (requires `--identity-headers`).
-    #[arg(long, hide = true, requires = "identity_headers")]
-    pub allow_lan_identity_headers: bool,
-
-    /// Optional override path to the local `0600` `shares.json` file.
-    #[arg(long, hide = true)]
-    pub shares_file: Option<PathBuf>,
-
-    /// Optional override path to the local `0600` `hostd.pid` file.
-    #[arg(long, hide = true)]
-    pub pid_file: Option<PathBuf>,
 
     /// Skip waiting for HTTPS certificate readiness after publishing a share.
     #[arg(long, hide = true)]

@@ -2272,3 +2272,120 @@ target = "http://192.168.1.40:8080"
         }
     }
 }
+
+#[tokio::test]
+async fn manifest_accept_incoming_sends_round_trip_and_owner_vault_elevation_gate() {
+    let mut fx = ManifestFixture::start().await;
+    let pen = fx.add_pen("homelab", false).await;
+    let gid = pen.group_id;
+    let keychain = open_hot_keychain(&fx.state_dir).unwrap();
+
+    // 1. Mark local device as holding an HGO1 owner vault for this pen.
+    let keys_dir = fx.state_dir.join("keys");
+    std::fs::create_dir_all(&keys_dir).unwrap();
+    std::fs::write(
+        keys_dir.join(format!("owner-vault-{}.key", gid.to_hex())),
+        b"HGO1sealed-test",
+    )
+    .unwrap();
+
+    // 2. Enabling `accept_incoming_sends = true` non-interactively without `--allow-unsafe`
+    //    MUST fail closed (elevation gate on Unix; I-156 platform gate on Windows)!
+    let enable_toml = fx.write_manifest(
+        "send_enable.toml",
+        "version = 1\n[pens.homelab]\naccept_incoming_sends = true\n",
+    );
+    let mut io = MockPromptIo::non_tty();
+    let err = apply_manifest_with_io(
+        &fx.state_dir,
+        &keychain,
+        &ApplyOptions {
+            file: Some(enable_toml.clone()),
+            yes: true,
+            allow_unsafe: false,
+            offline: true,
+            allow_insecure_http: true,
+            ..Default::default()
+        },
+        &mut io,
+    )
+    .await
+    .expect_err("accept_incoming_sends false->true must fail closed");
+    assert!(
+        err.to_string().contains("accept_incoming_sends"),
+        "expected accept_incoming_sends error, got: {err}"
+    );
+
+    #[cfg(not(unix))]
+    {
+        // On Windows, even with `--yes --allow-unsafe`, `accept_incoming_sends = true` MUST
+        // fail closed citing I-156 (named-pipe IPC + reparse-point confinement + MOTW).
+        let win_apply_err = apply_manifest_with_io(
+            &fx.state_dir,
+            &keychain,
+            &ApplyOptions {
+                file: Some(enable_toml),
+                yes: true,
+                allow_unsafe: true,
+                offline: true,
+                allow_insecure_http: true,
+                ..Default::default()
+            },
+            &mut io,
+        )
+        .await
+        .expect_err("Windows apply must fail closed on accept_incoming_sends = true");
+        assert!(
+            win_apply_err.to_string().contains("I-156"),
+            "expected I-156 Windows gate error, got: {win_apply_err}"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        // 3. With `--yes --allow-unsafe`, apply succeeds even on a non-host device (`is_host = false`)
+        //    and round-trips cleanly through `hogman export`!
+        let report = apply_manifest_with_io(
+            &fx.state_dir,
+            &keychain,
+            &ApplyOptions {
+                file: Some(enable_toml),
+                yes: true,
+                allow_unsafe: true,
+                offline: true,
+                allow_insecure_http: true,
+                ..Default::default()
+            },
+            &mut io,
+        )
+        .await
+        .expect("apply accept_incoming_sends with --allow-unsafe");
+        assert!(!report.has_failure());
+
+        let store = ClientStore::open_readonly(fx.state_dir.clone()).unwrap();
+        assert!(store.get_pen(&gid).unwrap().accept_incoming_sends);
+
+        let exported = export_manifest(
+            &fx.state_dir,
+            &ExportOptions {
+                pen: Some("homelab".to_owned()),
+                out_file: None,
+            },
+        )
+        .expect("export accept_incoming_sends");
+        assert!(
+            exported.toml.contains("accept_incoming_sends = true"),
+            "exported TOML must include accept_incoming_sends = true:\n{}",
+            exported.toml
+        );
+
+        // 4. Windows platform constraint gate rejects `accept_incoming_sends = true` citing I-156.
+        let win_err = crate::manifest::validate::validate_platform_constraints(
+            &exported.manifest,
+            &["homelab".to_owned()],
+            true,
+        )
+        .expect_err("Windows manifest validation must reject accept_incoming_sends = true");
+        assert!(win_err.to_string().contains("I-156"));
+    }
+}

@@ -1044,6 +1044,22 @@ impl OwnerKeyVault {
     }
 }
 
+/// Checks via metadata-only filesystem inspection whether this device holds a local
+/// `HGO1` owner vault bundle (`owner-vault-<gid>.key`) or unsealed owner key file
+/// (`owner-sk-<gid>.key`) for `group_id`.
+///
+/// Strictly metadata-only: NEVER opens the vault, reads secret bytes, or accesses
+/// owner signing keys (`#5608`). Used by `hogman receive enable` and `hogman apply`
+/// to enforce the `@swinherd` `#6272` Must-Fix #1 warning/elevation gate.
+pub fn pen_has_local_owner_custody_files(state_dir: &Path, group_id: &GroupId) -> bool {
+    let keys_dir = state_dir.join("keys");
+    let gid_hex = group_id.to_hex();
+    let vault_path = keys_dir.join(format!("owner-vault-{gid_hex}.key"));
+    let legacy_path = keys_dir.join(format!("owner-sk-{gid_hex}.key"));
+    std::fs::symlink_metadata(&vault_path).is_ok()
+        || std::fs::symlink_metadata(&legacy_path).is_ok()
+}
+
 fn sanitize_err_display(raw: &str) -> String {
     crate::cli::sanitize_cli_display(raw)
 }

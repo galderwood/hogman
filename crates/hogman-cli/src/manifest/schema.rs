@@ -109,6 +109,10 @@ impl HogmanManifest {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PenManifest {
+    /// Optional persistent opt-in for background `ALPN_SEND` P2P file receiving on this pen
+    /// (defaults to `false`; enabling on an owner-vault machine triggers the elevation gate).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub accept_incoming_sends: Option<bool>,
     /// Web, folder, and game shares under `[pens.<pen_slug>.shares.<share_slug>]`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub shares: BTreeMap<String, ShareManifestEntry>,
@@ -122,7 +126,10 @@ pub struct PenManifest {
 
 impl PenManifest {
     pub fn is_empty(&self) -> bool {
-        self.shares.is_empty() && self.listeners.is_empty() && self.dials.is_empty()
+        self.accept_incoming_sends.is_none()
+            && self.shares.is_empty()
+            && self.listeners.is_empty()
+            && self.dials.is_empty()
     }
 }
 

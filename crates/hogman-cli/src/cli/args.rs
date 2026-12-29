@@ -411,6 +411,110 @@ pub enum Commands {
 
     /// Export this machine's local shares, persistent listeners, and persistent dials as `hogman.toml` (read-only, zero network, secret-free).
     Export(ExportArgs),
+
+    /// Send a file or folder directly peer-to-peer to another device in your pen (direct UDP only, zero relay bytes).
+    #[command(long_about = super::send::SEND_LONG_ABOUT)]
+    Send(SendArgs),
+
+    /// Receive direct peer-to-peer file or folder transfers from devices in your pen.
+    #[command(long_about = super::send::RECEIVE_LONG_ABOUT)]
+    Receive(ReceiveArgs),
+}
+
+/// Arguments for `hogman send <TARGET> <PATH> [--pen <SLUG>]`.
+#[derive(Debug, Args)]
+pub struct SendArgs {
+    /// Recipient device: `@handle`, `@handle/device`, or 64-hex `peer_id`.
+    #[arg(value_name = "TARGET")]
+    pub target: String,
+
+    /// Path to a regular file or folder to send (`O_NOFOLLOW`; rejects symlinks and dotfiles except .DS_Store / ._*).
+    #[arg(value_name = "PATH")]
+    pub path: PathBuf,
+
+    /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
+    #[arg(long, value_name = "SLUG")]
+    pub pen: Option<String>,
+
+    /// Timeout in seconds waiting for the recipient to accept or decline (`5..=600`, default `300`).
+    #[arg(
+        long,
+        hide = true,
+        default_value_t = crate::send::DEFAULT_OFFER_TIMEOUT_SECS,
+        value_parser = clap::value_parser!(u64).range(5..=600)
+    )]
+    pub timeout: u64,
+}
+
+/// Arguments for `hogman receive [TRANSFER_ID] [--pen <SLUG>] [--dir <DIR>]` and subcommands.
+#[derive(Debug, Args)]
+#[command(args_conflicts_with_subcommands = true)]
+pub struct ReceiveArgs {
+    #[command(subcommand)]
+    pub action: Option<ReceiveCommand>,
+
+    /// Optional 32-hex transfer ID (or unambiguous >= 8-hex prefix) of a pending incoming offer.
+    #[arg(value_name = "TRANSFER_ID")]
+    pub transfer_id: Option<String>,
+
+    /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
+    #[arg(long, value_name = "SLUG")]
+    pub pen: Option<String>,
+
+    /// Destination directory (defaults to `~/Downloads`; must already exist on a local POSIX filesystem).
+    #[arg(long, value_name = "DIR")]
+    pub dir: Option<PathBuf>,
+}
+
+/// Subcommands under `hogman receive`.
+#[derive(Debug, Subcommand)]
+pub enum ReceiveCommand {
+    /// List pending incoming transfer offers and resumable `.hogman-part-*` partial transfers.
+    List {
+        /// Filter to a specific pen slug.
+        #[arg(long, value_name = "SLUG")]
+        pen: Option<String>,
+
+        /// Also scan an explicit destination directory for resumable partial transfers.
+        #[arg(long, value_name = "DIR")]
+        dir: Option<PathBuf>,
+    },
+
+    /// Explicitly decline a pending incoming transfer offer and activate a 30s sender cooldown.
+    Decline {
+        /// 32-hex transfer ID (or unambiguous >= 8-hex prefix) to decline.
+        #[arg(value_name = "TRANSFER_ID")]
+        transfer_id: String,
+
+        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long, value_name = "SLUG")]
+        pen: Option<String>,
+    },
+
+    /// Enable persistent always-on background file receiving (`accept_incoming_sends = true`) for a pen.
+    Enable {
+        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long, value_name = "SLUG")]
+        pen: Option<String>,
+    },
+
+    /// Disable persistent always-on background file receiving (`accept_incoming_sends = false`) for a pen.
+    Disable {
+        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long, value_name = "SLUG")]
+        pen: Option<String>,
+    },
+
+    /// Remove interrupted `.hogman-part-*` partial staging directories safely via `cap-std` confinement.
+    Clean {
+        /// Clean partials only for a specific pen slug.
+        #[arg(long, value_name = "SLUG")]
+        pen: Option<String>,
+
+        /// Explicit destination directory to clean (defaults to tracked receive directories and `~/Downloads`).
+        #[arg(long, value_name = "DIR")]
+        dir: Option<PathBuf>,
+    },
 }
 
 /// Arguments for `hogman apply`.

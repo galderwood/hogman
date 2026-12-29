@@ -634,6 +634,10 @@ pub struct PenClientRecord {
     /// `hogman key unlock-to-file --i-understand-same-uid-risk` or `hogman recover --no-lock`.
     #[serde(default)]
     pub owner_vault_sealed: bool,
+    /// Persistent opt-in for background `ALPN_SEND` direct P2P file receive (`hogman receive enable`
+    /// or `hogman.toml` `accept_incoming_sends = true`). Strictly `false` by default.
+    #[serde(default)]
+    pub accept_incoming_sends: bool,
     /// Live in-memory `GMK` (never serialized to cleartext disk JSON; zeroized on drop or quarantine).
     #[serde(skip)]
     pub(super) gmk: Option<Gmk>,
@@ -693,6 +697,7 @@ impl fmt::Debug for PenClientRecord {
                 &self.notified_member_devices_seeded,
             )
             .field("owner_vault_sealed", &self.owner_vault_sealed)
+            .field("accept_incoming_sends", &self.accept_incoming_sends)
             .field("status", &self.status)
             .field("has_gmk", &self.gmk.is_some())
             .finish()
@@ -766,6 +771,7 @@ impl PenClientRecord {
             notified_member_devices: BTreeSet::new(),
             notified_member_devices_seeded: false,
             owner_vault_sealed: false,
+            accept_incoming_sends: false,
             gmk: None,
         }
     }
@@ -827,6 +833,7 @@ impl PenClientRecord {
             notified_member_devices: BTreeSet::new(),
             notified_member_devices_seeded: false,
             owner_vault_sealed: false,
+            accept_incoming_sends: false,
             gmk: None,
         }
     }

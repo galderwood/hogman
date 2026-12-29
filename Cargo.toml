@@ -93,7 +93,7 @@ crossterm = "0.29.0"
 jiff = "1.1.1"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 libc = "0.2"
-windows-sys = "0.61.2"
+windows-sys = "0.101.0"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter", "fmt", "json"] }
 thiserror = "2.0.21"

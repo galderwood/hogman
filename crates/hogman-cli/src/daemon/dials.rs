@@ -726,6 +726,30 @@ impl DialSupervisor {
         out
     }
 
+    /// Returns the number of persistent dials currently managed by this pen's supervisor.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(super) fn persistent_dial_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Snapshots the TCP and Unix socket binds currently managed by this pen's persistent
+    /// dials so [`DaemonInner::validate_pen_config_candidate`] can subtract ONLY this pen's
+    /// own currently-managed persistent dials when computing the effective baseline
+    /// [`DialGuard`] and `claimed_dial_tcp_binds`.
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(super) async fn current_persistent_bind_snapshot(&self) -> (Vec<SocketAddr>, Vec<PathBuf>) {
+        let managed = self.managed.lock().await;
+        let mut tcp_binds = Vec::new();
+        let mut unix_binds = Vec::new();
+        for handle in managed.values() {
+            match &handle.spec.bind {
+                DialBindTarget::Tcp(addr) => tcp_binds.push(*addr),
+                DialBindTarget::Unix(path) => unix_binds.push(path.clone()),
+            }
+        }
+        (tcp_binds, unix_binds)
+    }
+
     /// Reconciles this pen's persistent dials against `<state_dir>/pens/<gid>/dials.json`.
     ///
     /// Fails closed WITHOUT modifying currently running dials if `dials.json` fails strict

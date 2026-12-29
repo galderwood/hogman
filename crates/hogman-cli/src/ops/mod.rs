@@ -61,7 +61,10 @@ pub use directory::{
     RenameMemberOutcome, SetPenRelaysOutcome, add_share, assign_share, list_shares,
     publish_directory, remove_share, rename_member, set_pen_relays,
 };
-pub(crate) use host_shares::extract_port_from_backend_addr;
+pub(crate) use host_shares::{
+    build_merged_host_share_entries, collect_existing_host_overrides,
+    extract_port_from_backend_addr, load_verified_host_context_hot_only,
+};
 pub use host_shares::{
     PublishHostShareOutcome, PublishHostShareRequest, PublishHostStreamOutcome,
     PublishHostStreamRequest, PublishHostdSharesOutcome, PublishHostdSharesRequest,
@@ -81,9 +84,11 @@ pub use hogman_hostd::config::{
     LOCAL_STREAMS_FILE_VERSION, LocalStreamSpec, LocalStreamsFile, MAX_LOCAL_STREAMS_FILE_BYTES,
     MAX_PERSISTENT_STREAMS_PER_PEN, MAX_STREAM_ALLOWED_PEERS, default_streams_file_path,
 };
+#[cfg(unix)]
+pub(crate) use local_shares_io::{StandaloneHostdStatus, probe_standalone_hostd_live};
 pub use local_shares_io::{
-    HostdSignalOutcome, load_local_shares_file_optional, pid_lock_path, save_local_shares_file,
-    signal_hostd_sighup,
+    HostdRuntimeModeFile, HostdSignalOutcome, load_local_shares_file_optional, pid_lock_path,
+    pid_mode_path, save_local_shares_file, signal_hostd_sighup,
 };
 pub use membership::{
     KickDeviceOutcome, format_device_fingerprint, kick_device, kick_devices,

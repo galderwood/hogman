@@ -508,7 +508,7 @@ async fn g4_dynamic_cross_pen_loopback_pivot_refused_for_http_and_unix_shares() 
     // 3. UnixSocket target inside <state_dir>/daemon.sock rejected at registration AND
     //    a symlink created AFTER registration pointing into <state_dir> rejected at dial time!
     let sock_fqdn = "sock--pena.pens.example";
-    let (sock_cert, sock_cert_der) = generate_single_san_cert(sock_fqdn);
+    let (sock_cert, _sock_cert_der) = generate_single_san_cert(sock_fqdn);
     cert_resolver.insert_cert(sock_fqdn, sock_cert);
 
     assert!(matches!(
@@ -558,7 +558,7 @@ async fn g4_dynamic_cross_pen_loopback_pivot_refused_for_http_and_unix_shares() 
                 .await
         });
         let (status, _hdrs, body) =
-            send_duplex_http1_request(client_s, sock_fqdn, sock_cert_der, Vec::new(), false)
+            send_duplex_http1_request(client_s, sock_fqdn, _sock_cert_der, Vec::new(), false)
                 .await
                 .expect("dial-time Unix prefix guard must return 403 SSRF");
         assert_eq!(status, StatusCode::FORBIDDEN);
@@ -1688,6 +1688,12 @@ fn s1_crate_boundary_hogman_hostd_never_depends_on_client_store_or_keychain() {
         "rusqlite",
         "redb",
         "sled",
+        // Declarative `hogman.toml` lives strictly in `hogman-cli` (never `hogman-hostd`).
+        // (`toml_edit`/`toml_parser`/`toml_datetime` exist only as compile-time proc-macro
+        // deps of `iroh-relay`'s `num_enum_derive -> proc-macro-crate`.)
+        "toml",
+        "toml_writer",
+        "serde_spanned",
     ];
     for forbidden in forbidden_external_crates {
         assert!(

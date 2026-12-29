@@ -1175,11 +1175,15 @@ fn push_html_escaped(out: &mut String, s: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::sync::atomic::{AtomicU64, Ordering};
+    #[cfg(unix)]
     use std::time::Duration;
 
+    #[cfg(unix)]
     static FOLDER_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
+    #[cfg(unix)]
     fn temp_folder_dir(tag: &str) -> PathBuf {
         let n = FOLDER_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
@@ -1265,6 +1269,7 @@ mod tests {
         assert!(parse_single_byte_range("bytes=-0", 10).is_err());
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn static_site_mode_serves_index_html_and_inline_assets_with_baseline_headers() {
         let base = temp_folder_dir("static-site");
@@ -1481,6 +1486,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn directory_without_index_renders_index_of_root_and_download_only_enforces_strict_mode()
     {
@@ -1682,6 +1688,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn blocking_io_semaphore_bounds_concurrent_folder_reads_and_releases_permits() {
         let base = temp_folder_dir("blocking-io-cap");

@@ -1193,7 +1193,7 @@ async fn direct_only_relayed_wait_does_not_starve_permit_and_always_direct_succe
     let (mut client_d, server_d) = tokio::io::duplex(64 * 1024);
     let p_d = Arc::clone(&proxy);
     let srv_d = tokio::spawn(async move {
-        p_d.handle_duplex_web_stream(peer_pk, server_d, CancellationToken::new())
+        p_d.handle_self_dial_duplex_web_stream(peer_pk, server_d, CancellationToken::new())
             .await
     });
     WebStreamPreamble::new(fqdn)

@@ -2,8 +2,9 @@
 //! `direct_only` enforcement (`#6167` / `#6170`).
 //!
 //! Security invariant: `WebStreamPathContext` is NEVER exposed publicly from `hogman-hostd`.
-//! - `WebStreamPathContext::AlwaysDirect` is constructed strictly inside in-process duplex
-//!   self-dial handling (`HostdServer::handle_self_dial_web_stream` -> `handle_duplex_web_stream`).
+//! - `WebStreamPathContext::AlwaysDirect` is constructed strictly inside `pub(crate)` in-process
+//!   self-dial handling (`HostdServer::handle_self_dial_web_stream` ->
+//!   `handle_self_dial_duplex_web_stream`).
 //! - `WebStreamPathContext::Iroh(Arc<WebConnectionPathContext>)` shares ONE lazy non-closing
 //!   [`DirectPathMonitor`] per accepted `ALPN_WEB` QUIC connection (`HostdServer::dispatch_connection`).
 //! - `WebStreamPathContext::Unknown` (used by `handle_tls_stream` and fallback callers without
@@ -62,7 +63,7 @@ impl WebConnectionPathContext {
 /// Strictly non-public (`pub(crate)`) path context attached to one `ALPN_WEB` TLS stream.
 #[derive(Clone)]
 pub(crate) enum WebStreamPathContext {
-    /// In-process duplex self-dial constructed strictly inside `handle_duplex_web_stream`
+    /// In-process duplex self-dial constructed strictly inside `handle_self_dial_duplex_web_stream`
     /// (invoked by `HostdServer::handle_self_dial_web_stream`): unconditionally direct.
     AlwaysDirect,
     /// Shared per-connection `ALPN_WEB` `iroh` QUIC path monitor instantiated once in

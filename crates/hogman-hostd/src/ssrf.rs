@@ -241,6 +241,49 @@ impl DialGuard {
         ports
     }
 
+    /// Builds an isolated snapshot clone of this [`DialGuard`] excluding `ports_to_exclude`
+    /// and decrementing dynamic Unix socket refcounts for `unix_paths_to_subtract` by 1
+    /// (removing a path key only when its refcount reaches 0).
+    ///
+    /// Used by `hogman daemon` `ValidatePenConfig` / `ReloadPenConfig` to validate a
+    /// candidate pen's dials, listeners, and shares against all OTHER pens' persistent dials
+    /// and all live ephemeral binds without mutating the live `DialGuard`.
+    pub fn snapshot_excluding(
+        &self,
+        ports_to_exclude: &HashSet<u16>,
+        unix_paths_to_subtract: &[PathBuf],
+    ) -> Self {
+        let mut ports = match self.forbidden_self_ports.read() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        for port in ports_to_exclude {
+            ports.remove(port);
+        }
+
+        let mut unix_paths = match self.forbidden_unix_paths.read() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        };
+        for path in unix_paths_to_subtract {
+            for key in canonical_unix_path_keys(path) {
+                if let Some(count) = unix_paths.get_mut(&key) {
+                    if *count <= 1 {
+                        unix_paths.remove(&key);
+                    } else {
+                        *count -= 1;
+                    }
+                }
+            }
+        }
+
+        Self {
+            forbidden_self_ports: Arc::new(RwLock::new(ports)),
+            forbidden_unix_prefixes: Arc::clone(&self.forbidden_unix_prefixes),
+            forbidden_unix_paths: Arc::new(RwLock::new(unix_paths)),
+        }
+    }
+
     /// Dynamically adds a live local listener port to the forbidden loopback port set.
     pub fn add_forbidden_port(&self, port: u16) {
         if port == 0 {

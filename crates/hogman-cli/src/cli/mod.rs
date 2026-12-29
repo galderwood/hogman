@@ -10,6 +10,7 @@ mod grant;
 pub(crate) mod key;
 mod kick;
 pub mod knock;
+mod manifest;
 mod owner_unlock;
 mod pen;
 #[cfg(test)]
@@ -51,10 +52,10 @@ pub use admission::{
     validate_signup_url,
 };
 pub use args::{
-    BrowserSetupArgs, BrowserTarget, Cli, CliGameProto, Commands, DeviceCommand, GameCommand,
-    HostdCommand, HostdInitConfigArgs, InboxArgs, InboxCommand, InitArgs, KeyCommand, KnockArgs,
-    MemberCommand, MsgArgs, NativeHostArgs, PenCommand, RecoverArgs, ServerCommand, ServiceCommand,
-    ShareArgs, ShareCommand, WakeCommand,
+    ApplyArgs, BrowserSetupArgs, BrowserTarget, Cli, CliGameProto, Commands, DeviceCommand,
+    ExportArgs, GameCommand, HostdCommand, HostdInitConfigArgs, InboxArgs, InboxCommand, InitArgs,
+    KeyCommand, KnockArgs, MemberCommand, MsgArgs, NativeHostArgs, PenCommand, RecoverArgs,
+    ServerCommand, ServiceCommand, ShareArgs, ShareCommand, WakeCommand,
 };
 pub use events::format_daemon_event_plain;
 pub use kick::execute_kick_with_io;
@@ -805,6 +806,8 @@ fn dispatch_cli_command(
         Commands::Daemon { socket } => {
             Box::pin(async move { runtime::run_daemon(&ctx, default_sock, socket).await })
         }
+        Commands::Apply(args) => Box::pin(async move { manifest::run_apply(&ctx, args).await }),
+        Commands::Export(args) => Box::pin(async move { manifest::run_export(&ctx, args) }),
         Commands::Vt100 { pen, refresh_secs } => Box::pin(async move {
             if ctx.json {
                 bail!(

@@ -616,14 +616,56 @@ impl HttpProxyServer {
         }
     }
 
-    /// Handles one in-process `tokio::io::duplex` self-dial `ALPN_WEB` stream carrying a
+    /// Handles one in-process `tokio::io::duplex` self-dial `ALPN_WEB` stream with
+    /// `WebStreamPathContext::AlwaysDirect`. Strictly `pub(crate)` so
+    /// [`crate::HostdServer::handle_self_dial_web_stream`] remains the sole public self-dial
+    /// entry point (which pins `peer_pubkey` to `self.endpoint.local_peer_id()`).
+    pub(crate) async fn handle_self_dial_duplex_web_stream(
+        self: &Arc<Self>,
+        peer_pubkey: Ed25519PublicKey,
+        stream: tokio::io::DuplexStream,
+        stream_cancel: CancellationToken,
+    ) -> Result<()> {
+        self.handle_duplex_web_stream_with_path_ctx(
+            peer_pubkey,
+            stream,
+            stream_cancel,
+            WebStreamPathContext::AlwaysDirect,
+        )
+        .await
+    }
+
+    /// Handles one in-process `tokio::io::duplex` `ALPN_WEB` stream carrying a
     /// [`WebStreamPreamble`] followed by full single-SAN TLS 1.3 + RFC 9113 Triple-Lock +
     /// `AclController` + `Set-Cookie` guard + ingress header sanitization (zero bypass).
+    ///
+    /// Security invariant: remains `#[doc(hidden)] pub` strictly for `hogman-hostd`
+    /// integration tests (`tests/embedded_hostd_tests.rs`) that exercise [`HttpProxyServer`]
+    /// with synthetic peer keys; uses `WebStreamPathContext::Unknown` (fail-closed `503` for
+    /// `direct_only = true`) so [`crate::HostdServer::handle_self_dial_web_stream`] is the
+    /// sole public self-dial entry point.
+    #[doc(hidden)]
     pub async fn handle_duplex_web_stream(
+        self: &Arc<Self>,
+        peer_pubkey: Ed25519PublicKey,
+        stream: tokio::io::DuplexStream,
+        stream_cancel: CancellationToken,
+    ) -> Result<()> {
+        self.handle_duplex_web_stream_with_path_ctx(
+            peer_pubkey,
+            stream,
+            stream_cancel,
+            WebStreamPathContext::Unknown,
+        )
+        .await
+    }
+
+    async fn handle_duplex_web_stream_with_path_ctx(
         self: &Arc<Self>,
         peer_pubkey: Ed25519PublicKey,
         mut stream: tokio::io::DuplexStream,
         stream_cancel: CancellationToken,
+        path_ctx: WebStreamPathContext,
     ) -> Result<()> {
         let peer_permit = self.acquire_peer_permit(peer_pubkey)?;
 
@@ -661,7 +703,7 @@ impl HttpProxyServer {
             cancellable,
             stream_cancel,
             peer_permit,
-            WebStreamPathContext::AlwaysDirect,
+            path_ctx,
             None,
             reset_code_slot,
         )
@@ -1179,9 +1221,10 @@ impl HttpProxyServer {
                 Ok(guard) => Some(guard),
                 Err(_) => {
                     let is_h2 = req.version() == Version::HTTP_2;
-                    // CRITICAL: Drop `req` unread so zero request-body bytes are pulled over relay!
-                    // On HTTP/2, dropping `Request<Incoming>` unread triggers `RST_STREAM(NO_ERROR)`.
-                    // On HTTP/1.1, set `Connection: close` and send QUIC `STOP_SENDING` on recv.
+                    // CRITICAL: Drop `req` unread (request body is never read; bounded by
+                    // QUIC/HTTP2 flow control). On HTTP/2, dropping `Request<Incoming>` unread
+                    // triggers `RST_STREAM(NO_ERROR)`. On HTTP/1.1, set `Connection: close`
+                    // and send QUIC `STOP_SENDING` on recv.
                     drop(req);
                     if !is_h2
                         && let Some(ref stop_handle) = recv_stop

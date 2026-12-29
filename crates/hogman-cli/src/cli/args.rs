@@ -658,6 +658,56 @@ pub enum Commands {
         #[arg(long, value_parser = clap::value_parser!(u64).range(2..=300))]
         refresh_secs: Option<u64>,
     },
+
+    /// Reconcile local shares, persistent listeners, and persistent dials from a declarative `hogman.toml`.
+    Apply(ApplyArgs),
+
+    /// Export this machine's local shares, persistent listeners, and persistent dials as `hogman.toml` (read-only, zero network, secret-free).
+    Export(ExportArgs),
+}
+
+/// Arguments for `hogman apply`.
+#[derive(Debug, Args)]
+pub struct ApplyArgs {
+    /// Path to the declarative manifest file (defaults to `./hogman.toml` in the current directory; never walks parent directories).
+    #[arg(value_name = "FILE")]
+    pub file: Option<PathBuf>,
+
+    /// Target only a single pen slug from the manifest.
+    #[arg(long, value_name = "SLUG")]
+    pub pen: Option<String>,
+
+    /// Preview planned changes and security elevations without writing files or publishing to the registry.
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Remove unlisted shares, persistent listeners, and persistent dials in targeted pen(s) only.
+    #[arg(long)]
+    pub prune: bool,
+
+    /// Skip interactive confirmation prompt (required in non-TTY mode).
+    #[arg(long, hide = true)]
+    pub yes: bool,
+
+    /// Authorize newly introduced or retargeted security elevations (`trusted_site`, `allow_lan_identity_headers`, `allow_sensitive_port`, `allow_loopback_identity_headers`).
+    #[arg(long, hide = true)]
+    pub allow_unsafe: bool,
+
+    /// Commit locally without syncing or uploading `SignedHostShares` to the registry.
+    #[arg(long, hide = true)]
+    pub offline: bool,
+}
+
+/// Arguments for `hogman export`.
+#[derive(Debug, Args)]
+pub struct ExportArgs {
+    /// Export only a single pen slug (omit to export all active pens on this machine).
+    #[arg(long, value_name = "SLUG")]
+    pub pen: Option<String>,
+
+    /// Write clean UTF-8 TOML atomically to a file instead of stdout (normal user permissions; rejects symlinks).
+    #[arg(short = 'o', long = "out", value_name = "FILE")]
+    pub out: Option<PathBuf>,
 }
 
 /// Arguments for `hogman init`.

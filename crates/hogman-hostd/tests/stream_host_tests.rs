@@ -17,6 +17,7 @@
 
 use std::collections::{BTreeSet, HashSet};
 use std::net::SocketAddr;
+#[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

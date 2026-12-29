@@ -187,6 +187,12 @@ impl MonitorShared {
         if matches!(*self.state_tx.borrow(), PublishedState::Closed) {
             return;
         }
+        // Only transition to Relayed if this DirectActive generation is still current;
+        // do not clobber a fresh `Waiting` wave started by `acquire_direct_only_guard`'s
+        // live-snapshot freshness check.
+        if !matches!(*self.state_tx.borrow(), PublishedState::DirectActive(_)) {
+            return;
+        }
         let completed_wait_id = guard.latest_wait_id;
         let _ = self
             .state_tx
@@ -303,9 +309,36 @@ impl DirectPathMonitor {
             let cur = self.shared.state_tx.borrow().clone();
             match cur {
                 PublishedState::DirectActive(gen_token) => {
-                    FastDecision::Immediate(Ok(DirectOnlyGuard {
-                        loss_cancel: gen_token.child_token(),
-                    }))
+                    // Live-snapshot freshness check (`#221` Nit 3): if the connection already
+                    // switched away from direct before the background monitor task processed
+                    // the event, cancel the stale generation token and enter the coalesced
+                    // wait path rather than handing out an already-stale guard.
+                    let snap = self.shared.source.snapshot();
+                    if snap.closed {
+                        gen_token.cancel();
+                        let _ = self.shared.state_tx.send_replace(PublishedState::Closed);
+                        FastDecision::Immediate(Err(DirectOnlyDenied::ConnectionClosed))
+                    } else if snap.direct_selected {
+                        FastDecision::Immediate(Ok(DirectOnlyGuard {
+                            loss_cancel: gen_token.child_token(),
+                        }))
+                    } else {
+                        gen_token.cancel();
+                        inner.next_wait_id = inner.next_wait_id.saturating_add(1);
+                        let wait_id = inner.next_wait_id;
+                        inner.latest_wait_id = wait_id;
+                        let deadline = tokio::time::Instant::now() + timeout;
+                        let _ = self
+                            .shared
+                            .state_tx
+                            .send_replace(PublishedState::Waiting { wait_id, deadline });
+                        let rx = self.shared.state_tx.subscribe();
+                        self.shared.wait_notify.notify_one();
+                        FastDecision::Wait {
+                            rx,
+                            my_wait_id: wait_id,
+                        }
+                    }
                 }
                 PublishedState::Closed => {
                     FastDecision::Immediate(Err(DirectOnlyDenied::ConnectionClosed))
@@ -494,90 +527,99 @@ async fn run_monitor(shared: Arc<MonitorShared>, mut events: PathEventBoxStream)
         match state {
             PublishedState::Idle | PublishedState::Closed => return,
 
-            PublishedState::DirectActive(gen_token) => match events.next().await {
-                None => {
-                    shared.transition_to_closed();
-                    return;
-                }
-                Some(PathMonitorEvent::Selected { is_ip })
-                    if should_close_on_selected_path(is_ip) =>
-                {
-                    warn!(
-                        "ALPN_WEB connection selected non-IP path; cancelling active direct-only streams without closing QUIC connection"
-                    );
-                    shared.transition_direct_lost_to_relayed(&gen_token);
-                }
-                Some(PathMonitorEvent::Closed { is_ip }) => {
-                    let snap = shared.source.snapshot();
-                    if snap.closed {
-                        shared.transition_to_closed();
-                        return;
-                    }
-                    match classify_ip_path_closed(
-                        is_ip,
-                        snap.direct_selected,
-                        snap.any_non_ip_open,
-                        snap.any_direct_ip_open,
-                    ) {
-                        IpPathClosedAction::Ignore => {}
-                        IpPathClosedAction::CloseImmediately => {
+            PublishedState::DirectActive(gen_token) => {
+                tokio::select! {
+                    biased;
+                    ev = events.next() => match ev {
+                        None => {
+                            shared.transition_to_closed();
+                            return;
+                        }
+                        Some(PathMonitorEvent::Selected { is_ip })
+                            if should_close_on_selected_path(is_ip) =>
+                        {
                             warn!(
-                                "ALPN_WEB direct IP path closed with no direct IP path selected; cancelling active direct-only streams without closing QUIC connection"
+                                "ALPN_WEB connection selected non-IP path; cancelling active direct-only streams without closing QUIC connection"
                             );
                             shared.transition_direct_lost_to_relayed(&gen_token);
                         }
-                        IpPathClosedAction::AwaitDirectHandoff => {
-                            match await_non_closing_direct_handoff(
-                                shared.source.as_ref(),
-                                &mut events,
-                            )
-                            .await
-                            {
-                                HandoffOutcome::DirectMaintained => {}
-                                HandoffOutcome::Lost => {
+                        Some(PathMonitorEvent::Closed { is_ip }) => {
+                            let snap = shared.source.snapshot();
+                            if snap.closed {
+                                shared.transition_to_closed();
+                                return;
+                            }
+                            match classify_ip_path_closed(
+                                is_ip,
+                                snap.direct_selected,
+                                snap.any_non_ip_open,
+                                snap.any_direct_ip_open,
+                            ) {
+                                IpPathClosedAction::Ignore => {}
+                                IpPathClosedAction::CloseImmediately => {
+                                    warn!(
+                                        "ALPN_WEB direct IP path closed with no direct IP path selected; cancelling active direct-only streams without closing QUIC connection"
+                                    );
                                     shared.transition_direct_lost_to_relayed(&gen_token);
                                 }
-                                HandoffOutcome::ConnectionClosed => {
-                                    shared.transition_to_closed();
-                                    return;
+                                IpPathClosedAction::AwaitDirectHandoff => {
+                                    match await_non_closing_direct_handoff(
+                                        shared.source.as_ref(),
+                                        &mut events,
+                                    )
+                                    .await
+                                    {
+                                        HandoffOutcome::DirectMaintained => {}
+                                        HandoffOutcome::Lost => {
+                                            shared.transition_direct_lost_to_relayed(&gen_token);
+                                        }
+                                        HandoffOutcome::ConnectionClosed => {
+                                            shared.transition_to_closed();
+                                            return;
+                                        }
+                                    }
                                 }
                             }
                         }
-                    }
-                }
-                Some(PathMonitorEvent::Lagged) => {
-                    let snap = shared.source.snapshot();
-                    if snap.closed {
-                        shared.transition_to_closed();
-                        return;
-                    }
-                    if !snap.direct_selected {
-                        if !snap.any_non_ip_open && snap.any_direct_ip_open {
-                            match await_non_closing_direct_handoff(
-                                shared.source.as_ref(),
-                                &mut events,
-                            )
-                            .await
-                            {
-                                HandoffOutcome::DirectMaintained => {}
-                                HandoffOutcome::Lost => {
+                        Some(PathMonitorEvent::Lagged) => {
+                            let snap = shared.source.snapshot();
+                            if snap.closed {
+                                shared.transition_to_closed();
+                                return;
+                            }
+                            if !snap.direct_selected {
+                                if !snap.any_non_ip_open && snap.any_direct_ip_open {
+                                    match await_non_closing_direct_handoff(
+                                        shared.source.as_ref(),
+                                        &mut events,
+                                    )
+                                    .await
+                                    {
+                                        HandoffOutcome::DirectMaintained => {}
+                                        HandoffOutcome::Lost => {
+                                            shared.transition_direct_lost_to_relayed(&gen_token);
+                                        }
+                                        HandoffOutcome::ConnectionClosed => {
+                                            shared.transition_to_closed();
+                                            return;
+                                        }
+                                    }
+                                } else {
+                                    warn!(
+                                        "ALPN_WEB path events lagged and direct IP path is not selected; cancelling active direct-only streams without closing QUIC connection"
+                                    );
                                     shared.transition_direct_lost_to_relayed(&gen_token);
                                 }
-                                HandoffOutcome::ConnectionClosed => {
-                                    shared.transition_to_closed();
-                                    return;
-                                }
                             }
-                        } else {
-                            warn!(
-                                "ALPN_WEB path events lagged and direct IP path is not selected; cancelling active direct-only streams without closing QUIC connection"
-                            );
-                            shared.transition_direct_lost_to_relayed(&gen_token);
                         }
+                        Some(_) => {}
+                    },
+                    _ = shared.wait_notify.notified() => {
+                        // State transitioned out of `DirectActive` (e.g. stale live-snapshot check
+                        // moved into `Waiting`); re-enter loop immediately so the deadline timer runs.
                     }
                 }
-                Some(_) => {}
-            },
+            }
 
             PublishedState::Waiting { wait_id, deadline } => {
                 tokio::select! {
@@ -1048,6 +1090,78 @@ mod tests {
             .expect("join")
             .expect("wave3 must recover");
         assert!(!guard.is_lost());
+        assert_eq!(ctrl.subscribe_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn direct_active_fast_path_checks_live_snapshot_and_enters_coalesced_wait_when_stale() {
+        let ctrl = MockPathController::new(SNAP_DIRECT);
+        let monitor = Arc::new(DirectPathMonitor::from_source(
+            Arc::clone(&ctrl) as Arc<dyn DirectPathSource>,
+        ));
+
+        let initial_guard = monitor
+            .acquire_direct_only_guard(Duration::from_secs(5))
+            .await
+            .expect("initial direct guard");
+        assert!(!initial_guard.is_lost());
+
+        // Path switches to relayed BEFORE the monitor task receives the event!
+        ctrl.set_snapshot(SNAP_RELAYED);
+
+        // Case 1: Fresh acquire MUST NOT hand out a stale DirectOnlyGuard; it cancels the
+        // stale generation and enters the coalesced wait path, timing out if still relayed
+        // (even if the delayed Selected { is_ip: false } event arrives mid-wait).
+        let m1 = Arc::clone(&monitor);
+        let wait_timeout = tokio::spawn(async move {
+            m1.acquire_direct_only_guard(Duration::from_millis(80))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert!(
+            initial_guard.is_lost(),
+            "stale DirectActive generation must be cancelled immediately when snapshot is non-direct"
+        );
+        assert!(
+            !wait_timeout.is_finished(),
+            "caller must enter coalesced Waiting rather than failing or succeeding instantaneously"
+        );
+        // Delayed non-IP event arrives mid-wait: MUST NOT prematurely fail the wait before deadline.
+        ctrl.emit(PathMonitorEvent::Selected { is_ip: false });
+        let res1 = tokio::time::timeout(Duration::from_secs(1), wait_timeout)
+            .await
+            .expect("wait must complete")
+            .expect("join");
+        assert_eq!(res1.unwrap_err(), DirectOnlyDenied::Timeout);
+        assert_eq!(ctrl.subscribe_count(), 1);
+
+        // Case 2: Recover to DirectActive, flip snapshot stale again, then recover during wait.
+        ctrl.set_snapshot(SNAP_DIRECT);
+        ctrl.emit(PathMonitorEvent::Selected { is_ip: true });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let gen2_guard = monitor
+            .acquire_direct_only_guard(Duration::from_secs(5))
+            .await
+            .expect("recovered direct guard");
+        assert!(!gen2_guard.is_lost());
+
+        ctrl.set_snapshot(SNAP_RELAYED);
+        let m2 = Arc::clone(&monitor);
+        let wait_recover = tokio::spawn(async move {
+            m2.acquire_direct_only_guard(Duration::from_secs(2)).await
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(gen2_guard.is_lost());
+        assert!(!wait_recover.is_finished());
+
+        ctrl.set_snapshot(SNAP_DIRECT);
+        ctrl.emit(PathMonitorEvent::Selected { is_ip: true });
+        let gen3_guard = tokio::time::timeout(Duration::from_secs(1), wait_recover)
+            .await
+            .expect("wait must wake on Direct recovery")
+            .expect("join")
+            .expect("recovered guard");
+        assert!(!gen3_guard.is_lost());
         assert_eq!(ctrl.subscribe_count(), 1);
     }
 }

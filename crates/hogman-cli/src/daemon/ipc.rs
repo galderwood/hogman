@@ -56,6 +56,7 @@ use hogman_dag::AuthorityState;
 use hogman_dag::{Ed25519PublicKey, GroupId};
 #[cfg(any(unix, test))]
 use hogman_hostd::ssrf::unmap_ip;
+use hogman_hostd::config::{LocalShareSpec, LocalStreamSpec};
 use hogman_hostd::stream_host::{
     DEFAULT_STREAM_MAX_BODY_BYTES, DEFAULT_STREAM_MAX_CONCURRENT, DEFAULT_STREAM_MAX_PER_PEER,
     DEFAULT_STREAM_UPSTREAM_RESPONSE_HEADER_TIMEOUT_SECS,
@@ -95,7 +96,7 @@ use crate::stream_forward::{
     splice_quic_and_stream, splice_unix_and_stdio,
 };
 
-use super::dials::DialListEntry;
+use super::dials::{DialListEntry, LocalDialSpec};
 #[cfg(unix)]
 use super::dials::{EphemeralDialEntry, EphemeralDialGuard};
 #[cfg(unix)]
@@ -133,8 +134,10 @@ pub const MAX_IPC_EVENT_BYTES: usize = 16 * 1024;
 #[cfg(unix)]
 const MAX_IPC_HANDSHAKE_CONNS: usize = 64;
 
-/// Maximum serialized byte size (including trailing newline) of a single [`DaemonIpcRequest`].
-pub const MAX_IPC_REQUEST_BYTES: usize = 16 * 1024;
+/// Maximum serialized byte size (including trailing newline) of a single [`DaemonIpcRequest`]
+/// on the `0600` owner-only `ipc.sock` (`512 KiB`, sized to carry `ValidatePenConfig` payloads
+/// up to `256 KiB` shares + `streams` + `dials` without accepting arbitrary filesystem paths).
+pub const MAX_IPC_REQUEST_BYTES: usize = 512 * 1024;
 
 /// Maximum serialized byte size (including trailing newline) of a single [`DaemonIpcResponse`]
 /// or close notice frame (sized to carry up to 64 persistent + 64 ephemeral dials in `list_dials`
@@ -333,6 +336,22 @@ pub enum DaemonIpcRequest {
     ReloadStreams { group_id_hex: String },
     /// Immediate reconciliation nudge after writing `<state_dir>/pens/<gid>/dials.json`.
     ReloadDials { group_id_hex: String },
+    /// Read-only pre-publish validation of candidate `shares`, `streams`, and `dials` for one
+    /// active pen against live daemon `DialGuard`, ephemeral listeners/dials, and
+    /// `TargetValidationPolicy`. Never mutates disk or runtime state (`@swinherd` `#6204` #2).
+    ValidatePenConfig {
+        group_id_hex: String,
+        #[serde(default)]
+        shares: Vec<LocalShareSpec>,
+        #[serde(default)]
+        streams: Vec<LocalStreamSpec>,
+        #[serde(default)]
+        dials: Vec<LocalDialSpec>,
+    },
+    /// Atomic single-reload nudge after writing `<state_dir>/pens/<gid>/{shares,streams,dials}.json`:
+    /// re-validates via `validate_pen_config_candidate`, reconciles in `RT-5` order
+    /// (`dials -> shares -> streams`), and refreshes `LivePenRouteTable` + `NativeHostSnapshot`.
+    ReloadPenConfig { group_id_hex: String },
     /// Post-upload wake handoff from `hogman msg` CLI to the running daemon's `WakeDispatcher`
     /// (Design v2.1 §7.1). Carries ONLY `group_id_hex` and accepted recipient device pubkeys —
     /// zero webhook URLs, headers, tokens, or message payloads.
@@ -1614,6 +1633,28 @@ async fn handle_ipc_connection(
             handle_reload_dials(group_id_hex, reader, write_half, inner).await;
             drop(handshake_permit);
         }
+        DaemonIpcRequest::ValidatePenConfig {
+            group_id_hex,
+            shares,
+            streams,
+            dials,
+        } => {
+            handle_validate_pen_config(
+                group_id_hex,
+                shares,
+                streams,
+                dials,
+                reader,
+                write_half,
+                inner,
+            )
+            .await;
+            drop(handshake_permit);
+        }
+        DaemonIpcRequest::ReloadPenConfig { group_id_hex } => {
+            handle_reload_pen_config(group_id_hex, reader, write_half, inner).await;
+            drop(handshake_permit);
+        }
         DaemonIpcRequest::WakeNotify {
             group_id_hex,
             recipient_device_pubkeys_hex,
@@ -2179,6 +2220,82 @@ async fn handle_reload_dials(
         return;
     }
     match inner.reconcile_dials_for_pen(&gid).await {
+        Ok(()) => {
+            let _ = write_json_line(
+                &mut write_half,
+                &DaemonIpcResponse::ok_reload(),
+                IPC_CONNECT_TIMEOUT,
+            )
+            .await;
+            let _ = write_half.shutdown().await;
+        }
+        Err(err) => {
+            send_error_and_drain(&mut write_half, &mut reader, &err.to_string()).await;
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn handle_validate_pen_config(
+    group_id_hex: String,
+    shares: Vec<LocalShareSpec>,
+    streams: Vec<LocalStreamSpec>,
+    dials: Vec<LocalDialSpec>,
+    mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+    mut write_half: tokio::net::unix::OwnedWriteHalf,
+    inner: Arc<DaemonInner>,
+) {
+    let gid = match GroupId::from_hex(&group_id_hex) {
+        Ok(g) => g,
+        Err(err) => {
+            send_error_and_drain(
+                &mut write_half,
+                &mut reader,
+                &format!("invalid group_id_hex: {err}"),
+            )
+            .await;
+            return;
+        }
+    };
+    match inner
+        .validate_pen_config_candidate(&gid, &shares, &streams, &dials)
+        .await
+    {
+        Ok(()) => {
+            let _ = write_json_line(
+                &mut write_half,
+                &DaemonIpcResponse::ok_reload(),
+                IPC_CONNECT_TIMEOUT,
+            )
+            .await;
+            let _ = write_half.shutdown().await;
+        }
+        Err(err) => {
+            send_error_and_drain(&mut write_half, &mut reader, &err.to_string()).await;
+        }
+    }
+}
+
+#[cfg(unix)]
+async fn handle_reload_pen_config(
+    group_id_hex: String,
+    mut reader: BufReader<tokio::net::unix::OwnedReadHalf>,
+    mut write_half: tokio::net::unix::OwnedWriteHalf,
+    inner: Arc<DaemonInner>,
+) {
+    let gid = match GroupId::from_hex(&group_id_hex) {
+        Ok(g) => g,
+        Err(err) => {
+            send_error_and_drain(
+                &mut write_half,
+                &mut reader,
+                &format!("invalid group_id_hex: {err}"),
+            )
+            .await;
+            return;
+        }
+    };
+    match inner.reload_pen_config(&gid).await {
         Ok(()) => {
             let _ = write_json_line(
                 &mut write_half,
@@ -3420,6 +3537,41 @@ pub async fn reload_dials_via_daemon_ipc(
     group_id_hex: String,
 ) -> Result<(), DaemonIpcError> {
     let req = DaemonIpcRequest::ReloadDials { group_id_hex };
+    let (_resp, _reader, _write_half) =
+        send_ipc_request_and_read_response(socket_path, &req).await?;
+    Ok(())
+}
+
+/// Validates a candidate pen configuration (`shares`, `streams`, `dials`) read-only against the
+/// running `hogman daemon`'s live `DialGuard`, ephemeral listeners/dials, and
+/// `TargetValidationPolicy` BEFORE publishing `SignedHostShares` (`@swinherd` `#6204` #2).
+#[cfg(unix)]
+pub async fn validate_pen_config_via_daemon_ipc(
+    socket_path: &Path,
+    group_id_hex: String,
+    shares: Vec<LocalShareSpec>,
+    streams: Vec<LocalStreamSpec>,
+    dials: Vec<LocalDialSpec>,
+) -> Result<(), DaemonIpcError> {
+    let req = DaemonIpcRequest::ValidatePenConfig {
+        group_id_hex,
+        shares,
+        streams,
+        dials,
+    };
+    let (_resp, _reader, _write_half) =
+        send_ipc_request_and_read_response(socket_path, &req).await?;
+    Ok(())
+}
+
+/// Requests `hogman daemon` to validate and atomically reconcile `<state_dir>/pens/<gid>/`
+/// (`dials -> shares -> streams`) and refresh `LivePenRouteTable` + `NativeHostSnapshot`.
+#[cfg(unix)]
+pub async fn reload_pen_config_via_daemon_ipc(
+    socket_path: &Path,
+    group_id_hex: String,
+) -> Result<(), DaemonIpcError> {
+    let req = DaemonIpcRequest::ReloadPenConfig { group_id_hex };
     let (_resp, _reader, _write_half) =
         send_ipc_request_and_read_response(socket_path, &req).await?;
     Ok(())

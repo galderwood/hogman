@@ -1383,6 +1383,88 @@ PATH="$LINUX_RC_PATH" HOME="$H16D" SHELL="/bin/bash" sh "$LINUX_RC_INST" >/dev/n
 [ ! -e "$H16D/.bash_profile" ] && [ ! -L "$H16D/.bash_profile" ] \
   || fail "Test 16d: Linux bash rerun must not create ~/.bash_profile"
 
-pass "Test 16: macOS bash (~/.bash_profile + optional existing ~/.bashrc + symlink guards) and Linux bash (~/.bashrc) verified"
+# 16e: darwin + SHELL=/bin/bash with only ~/.profile existing -> appends to ~/.profile
+#      (must NOT shadow it by creating ~/.bash_profile), prints `source ~/.profile`, idempotent.
+H16E="$TMPDIR_ROOT/home16e"
+mkdir -p "$H16E"
+printf '# existing profile\n' > "$H16E/.profile"
+out16e="$(PATH="$DARWIN_RC_PATH" HOME="$H16E" SHELL="/bin/bash" sh "$DARWIN_RC_INST")" \
+  || fail "Test 16e: darwin bash install (with existing .profile) failed"
+[ ! -e "$H16E/.bash_profile" ] && [ ! -L "$H16E/.bash_profile" ] \
+  || fail "Test 16e: must not create ~/.bash_profile when ~/.profile already exists"
+[ ! -e "$H16E/.bash_login" ] && [ ! -L "$H16E/.bash_login" ] \
+  || fail "Test 16e: must not create ~/.bash_login"
+[ ! -e "$H16E/.bashrc" ] && [ ! -L "$H16E/.bashrc" ] \
+  || fail "Test 16e: must not create a stray ~/.bashrc"
+[ "$(grep -Fxc "$EXPECTED_PATH_LINE" "$H16E/.profile")" = "1" ] \
+  || fail "Test 16e: expected 1 PATH line in ~/.profile"
+grep -Fxq '# existing profile' "$H16E/.profile" \
+  || fail "Test 16e: existing ~/.profile content was not preserved"
+printf '%s\n' "$out16e" | grep -Fq "source ~/.profile" \
+  || fail "Test 16e: expected 'source ~/.profile' reload hint in output: $out16e"
+if printf '%s\n' "$out16e" | grep -Fq "source ~/.bash_profile"; then
+  fail "Test 16e: must not print 'source ~/.bash_profile' when updating ~/.profile: $out16e"
+fi
+out16e_rerun="$(PATH="$DARWIN_RC_PATH" HOME="$H16E" SHELL="/bin/bash" sh "$DARWIN_RC_INST")" \
+  || fail "Test 16e: darwin bash rerun (with existing .profile) failed"
+[ "$(grep -Fxc "$EXPECTED_PATH_LINE" "$H16E/.profile")" = "1" ] \
+  || fail "Test 16e: ~/.profile PATH line duplicated on rerun"
+[ ! -e "$H16E/.bash_profile" ] && [ ! -L "$H16E/.bash_profile" ] \
+  || fail "Test 16e: rerun must not create ~/.bash_profile"
+printf '%s\n' "$out16e_rerun" | grep -Fq "source ~/.profile" \
+  || fail "Test 16e: expected 'source ~/.profile' reload hint on rerun: $out16e_rerun"
+
+# 16f: darwin + SHELL=/bin/bash with only ~/.bash_login existing -> appends to ~/.bash_login
+#      (must NOT shadow it by creating ~/.bash_profile), prints `source ~/.bash_login`, idempotent.
+H16F="$TMPDIR_ROOT/home16f"
+mkdir -p "$H16F"
+printf '# existing bash_login\n' > "$H16F/.bash_login"
+out16f="$(PATH="$DARWIN_RC_PATH" HOME="$H16F" SHELL="/bin/bash" sh "$DARWIN_RC_INST")" \
+  || fail "Test 16f: darwin bash install (with existing .bash_login) failed"
+[ ! -e "$H16F/.bash_profile" ] && [ ! -L "$H16F/.bash_profile" ] \
+  || fail "Test 16f: must not create ~/.bash_profile when ~/.bash_login already exists"
+[ ! -e "$H16F/.bashrc" ] && [ ! -L "$H16F/.bashrc" ] \
+  || fail "Test 16f: must not create a stray ~/.bashrc"
+[ "$(grep -Fxc "$EXPECTED_PATH_LINE" "$H16F/.bash_login")" = "1" ] \
+  || fail "Test 16f: expected 1 PATH line in ~/.bash_login"
+grep -Fxq '# existing bash_login' "$H16F/.bash_login" \
+  || fail "Test 16f: existing ~/.bash_login content was not preserved"
+printf '%s\n' "$out16f" | grep -Fq "source ~/.bash_login" \
+  || fail "Test 16f: expected 'source ~/.bash_login' reload hint in output: $out16f"
+if printf '%s\n' "$out16f" | grep -Fq "source ~/.bash_profile"; then
+  fail "Test 16f: must not print 'source ~/.bash_profile' when updating ~/.bash_login: $out16f"
+fi
+out16f_rerun="$(PATH="$DARWIN_RC_PATH" HOME="$H16F" SHELL="/bin/bash" sh "$DARWIN_RC_INST")" \
+  || fail "Test 16f: darwin bash rerun (with existing .bash_login) failed"
+[ "$(grep -Fxc "$EXPECTED_PATH_LINE" "$H16F/.bash_login")" = "1" ] \
+  || fail "Test 16f: ~/.bash_login PATH line duplicated on rerun"
+[ ! -e "$H16F/.bash_profile" ] && [ ! -L "$H16F/.bash_profile" ] \
+  || fail "Test 16f: rerun must not create ~/.bash_profile"
+printf '%s\n' "$out16f_rerun" | grep -Fq "source ~/.bash_login" \
+  || fail "Test 16f: expected 'source ~/.bash_login' reload hint on rerun: $out16f_rerun"
+
+# 16g: darwin + SHELL=/bin/bash with symlinked ~/.bash_profile AND regular ~/.profile ->
+#      skips ~/.bash_profile fail-closed, does NOT fall through to ~/.profile, prints manual export.
+H16G="$TMPDIR_ROOT/home16g"
+BP_DECOY_G="$TMPDIR_ROOT/bp-decoy-g"
+mkdir -p "$H16G"
+printf 'bp-g-keep\n' > "$BP_DECOY_G"
+ln -s "$BP_DECOY_G" "$H16G/.bash_profile"
+printf '# keep profile untouched\n' > "$H16G/.profile"
+out16g="$(PATH="$DARWIN_RC_PATH" HOME="$H16G" SHELL="/bin/bash" sh "$DARWIN_RC_INST")" \
+  || fail "Test 16g: darwin bash install should still install binary when ~/.bash_profile is a symlink"
+[ -x "$H16G/.local/bin/hogman" ] || fail "Test 16g: hogman binary not installed"
+[ "$(cat "$BP_DECOY_G")" = "bp-g-keep" ] || fail "Test 16g: symlink ~/.bash_profile was written through"
+[ "$(cat "$H16G/.profile")" = "# keep profile untouched" ] \
+  || fail "Test 16g: must not fall through to modify ~/.profile when ~/.bash_profile is a symlink"
+printf '%s\n' "$out16g" | grep -Fq "Skipped updating $H16G/.bash_profile" \
+  || fail "Test 16g: missing skip notice for symlink ~/.bash_profile: $out16g"
+printf '%s\n' "$out16g" | grep -Fq "Run: $EXPECTED_PATH_LINE  (or open a new terminal)" \
+  || fail "Test 16g: expected manual export PATH hint when login rc was skipped: $out16g"
+if printf '%s\n' "$out16g" | grep -Fq "source ~/."; then
+  fail "Test 16g: must not print 'source ~/...' when login rc was skipped: $out16g"
+fi
+
+pass "Test 16: macOS bash login-file precedence (~/.bash_profile, ~/.bash_login, ~/.profile + optional ~/.bashrc + symlink guards) and Linux bash (~/.bashrc) verified"
 
 printf '\nALL INSTALLER TESTS PASSED.\n'

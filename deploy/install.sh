@@ -6,7 +6,7 @@
 # Flags:
 #   --version <tag>    Install a specific V2 release or prerelease tag (e.g. v0.2.1)
 #   --bin-dir <dir>    Install directory (default: $HOME/.local/bin)
-#   --no-path          Do not update shell startup files (~/.zshrc, ~/.bash_profile, ~/.bashrc, ~/.profile)
+#   --no-path          Do not update shell startup files (~/.zshrc, ~/.bash_profile, ~/.bash_login, ~/.bashrc, ~/.profile)
 #   -h, --help         Show this help text
 #
 # Security boundary:
@@ -1031,18 +1031,32 @@ if [ "$no_path" = "0" ] && [ "$in_path" = "0" ]; then
         ;;
       */bash)
         if [ "$os" = "darwin" ]; then
-          # macOS Terminal.app launches bash as a login shell (~/.bash_profile)
-          # and does not source ~/.bashrc by default.
-          if append_path_to_rc_file "$HOME/.bash_profile" "$path_line"; then
-            _bash_profile_ready=1
+          # macOS Terminal.app launches bash as a login shell, which reads only the
+          # first existing file among ~/.bash_profile, ~/.bash_login, and ~/.profile
+          # (and does not source ~/.bashrc by default).
+          if [ -L "$HOME/.bash_profile" ] || [ -e "$HOME/.bash_profile" ]; then
+            _login_rc="$HOME/.bash_profile"
+            _login_rc_display='~/.bash_profile'
+          elif [ -L "$HOME/.bash_login" ] || [ -e "$HOME/.bash_login" ]; then
+            _login_rc="$HOME/.bash_login"
+            _login_rc_display='~/.bash_login'
+          elif [ -L "$HOME/.profile" ] || [ -e "$HOME/.profile" ]; then
+            _login_rc="$HOME/.profile"
+            _login_rc_display='~/.profile'
           else
-            _bash_profile_ready=0
+            _login_rc="$HOME/.bash_profile"
+            _login_rc_display='~/.bash_profile'
+          fi
+          if append_path_to_rc_file "$_login_rc" "$path_line"; then
+            _login_rc_ready=1
+          else
+            _login_rc_ready=0
           fi
           if [ -L "$HOME/.bashrc" ] || [ -e "$HOME/.bashrc" ]; then
             append_path_to_rc_file "$HOME/.bashrc" "$path_line" || true
           fi
-          if [ "$_bash_profile_ready" = "1" ]; then
-            say "Run: source ~/.bash_profile  (or open a new terminal)"
+          if [ "$_login_rc_ready" = "1" ]; then
+            say "Run: source ${_login_rc_display}  (or open a new terminal)"
           else
             say "Run: $path_line  (or open a new terminal)"
           fi

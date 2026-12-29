@@ -1,0 +1,1 @@
+- `hogman-net` / `hogman-hostd`: added pure-safe Windows folder and reparse-point confinement (system root bans, ancestor handle verification, no-follow directory opens), Win32 forbidden wire filename character and `CONIN$`/`CONOUT$` validation, and Windows NTFS 8.3 short-name dotfile bypass plus trailing dot/space protection for confined static folder serving.

@@ -694,16 +694,7 @@ fn target_validation_game_protocol_parsing_and_hostd_error_mapping() {
 
 #[test]
 fn target_validation_folder_rejects_relative_files_traversal_and_symlinks() {
-    let nonce = {
-        #[cfg(unix)]
-        {
-            CONFIG_TMP_NONCE.fetch_add(1, Ordering::Relaxed)
-        }
-        #[cfg(not(unix))]
-        {
-            1u64
-        }
-    };
+    let nonce = CONFIG_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
     let base = std::env::temp_dir().join(format!(
         "hogman-hostd-folder-val-{}-{nonce}",
         std::process::id()
@@ -717,14 +708,14 @@ fn target_validation_folder_rejects_relative_files_traversal_and_symlinks() {
 
     let policy = TargetValidationPolicy::default();
 
-    // Valid absolute real directory succeeds on Unix (including under macOS /var -> /private/var),
-    // and fails closed on non-Unix platforms pending native reparse-point confinement.
-    #[cfg(unix)]
+    // Valid absolute real directory succeeds on Unix (including under macOS /var -> /private/var)
+    // and on Windows (with pure-safe reparse-point confinement), and fails closed elsewhere.
+    #[cfg(any(unix, windows))]
     {
         assert!(validate_folder_target(&real_dir, &policy).is_ok());
         assert!(crate::folder::ConfinedFolderServer::open(&real_dir, false).is_ok());
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         assert!(validate_folder_target(&real_dir, &policy).is_err());
         assert!(crate::folder::ConfinedFolderServer::open(&real_dir, false).is_err());
@@ -759,6 +750,36 @@ fn target_validation_folder_rejects_relative_files_traversal_and_symlinks() {
             validate_folder_target(&via_mid_link, &policy).is_err(),
             "intermediate symlink component in folder target must be refused"
         );
+    }
+
+    #[cfg(windows)]
+    {
+        // NTFS junction as leaf share root and as intermediate ancestor MUST fail closed.
+        let junction_root = base.join("junction-root");
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                junction_root.to_str().unwrap(),
+                real_dir.to_str().unwrap(),
+            ])
+            .status()
+            .expect("cmd /c mklink /J should run");
+        assert!(status.success(), "mklink /J failed: {status:?}");
+        assert!(
+            validate_folder_target(&junction_root, &policy).is_err(),
+            "NTFS junction share root must be refused"
+        );
+        assert!(
+            crate::folder::ConfinedFolderServer::open(&junction_root, false).is_err(),
+            "ConfinedFolderServer::open must refuse NTFS junction share root"
+        );
+        assert!(
+            validate_folder_target(&junction_root.join("child"), &policy).is_err(),
+            "NTFS junction intermediate component must be refused"
+        );
+        let _ = std::fs::remove_dir(&junction_root);
     }
 
     let _ = std::fs::remove_dir_all(&base);
@@ -929,6 +950,105 @@ fn target_validation_folder_refuses_dotfiles_home_system_sensitive_and_forbidden
         );
     }
     let _ = std::fs::remove_dir_all(&tmp_alias_base);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[cfg(windows)]
+#[test]
+fn target_validation_folder_refuses_windows_dotfiles_home_system_and_forbidden_roots() {
+    use super::target_validation::validate_folder_target_with_home;
+
+    let nonce = CONFIG_TMP_NONCE.fetch_add(1, Ordering::Relaxed);
+    let base = std::env::temp_dir().join(format!(
+        "hogman-hostd-win-sensitive-folder-{}-{nonce}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+
+    let fake_home = base.join("fake-home");
+    let home_downloads = fake_home.join("Downloads");
+    let home_ssh = fake_home.join(".ssh");
+    let hostd_state = base.join("hostd-state");
+    let hostd_keys = hostd_state.join("keys");
+    let hostd_acme = hostd_state.join("acme");
+    let hostd_logs = hostd_state.join("logs");
+    let hostd_shares_dir = hostd_state.join("shares");
+    let hostd_pid_dir = hostd_state.join("run");
+    let hostd_cert_dir = hostd_state.join("certs");
+    let safe_share = base.join("public-share");
+
+    for dir in [
+        &fake_home,
+        &home_downloads,
+        &home_ssh,
+        &hostd_keys,
+        &hostd_acme,
+        &hostd_logs,
+        &hostd_shares_dir,
+        &hostd_pid_dir,
+        &hostd_cert_dir,
+        &safe_share,
+    ] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+
+    let mut cfg = base_test_config(&"aa".repeat(32));
+    cfg.authority_log_path = Some(hostd_logs.join("authority.log"));
+    cfg.host_secret_key_file = Some(hostd_keys.join("hostd.key"));
+    cfg.acme_storage_dir = Some(hostd_acme.clone());
+    cfg.shares_file = Some(hostd_shares_dir.join("shares.json"));
+    cfg.cert_status_file = Some(hostd_cert_dir.join("cert_status.json"));
+    cfg.pid_file = Some(hostd_pid_dir.join("hostd.pid"));
+
+    let policy = cfg.target_validation_policy(std::iter::empty());
+
+    assert!(
+        validate_folder_target_with_home(&home_downloads, &policy, Some(&fake_home)).is_ok(),
+        "%USERPROFILE%\\Downloads must remain allowed"
+    );
+    assert!(
+        validate_folder_target_with_home(&safe_share, &policy, Some(&fake_home)).is_ok(),
+        "safe temp folder must remain allowed"
+    );
+
+    for bad in [
+        &fake_home,
+        &home_ssh,
+        &hostd_state,
+        &base,
+        &hostd_keys,
+        &hostd_acme,
+        &hostd_logs,
+        &hostd_shares_dir,
+        &hostd_cert_dir,
+        &hostd_pid_dir,
+    ] {
+        assert!(
+            validate_folder_target_with_home(bad, &policy, Some(&fake_home)).is_err(),
+            "forbidden Windows folder {} MUST be refused",
+            bad.display()
+        );
+    }
+
+    for sys_dir in [
+        r"C:\",
+        r"C:\Windows",
+        r"C:\Program Files",
+        r"C:\Program Files (x86)",
+        r"C:\ProgramData",
+        r"C:\Users",
+    ] {
+        assert!(
+            validate_folder_target_with_home(
+                std::path::Path::new(sys_dir),
+                &policy,
+                Some(&fake_home),
+            )
+            .is_err(),
+            "Windows system root {sys_dir} MUST be refused"
+        );
+    }
+
     let _ = std::fs::remove_dir_all(&base);
 }
 
@@ -1464,7 +1584,7 @@ fn static_folder_serde_defaults_preserve_legacy_download_only_and_support_truste
     );
     assert!(!serialized_site.contains("trusted_site"));
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         let configs = parsed
             .to_share_configs("pens.example", &TargetValidationPolicy::default())
@@ -1497,14 +1617,14 @@ fn static_folder_serde_defaults_preserve_legacy_download_only_and_support_truste
             }
         ));
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let err = parsed
             .to_share_configs("pens.example", &TargetValidationPolicy::default())
-            .expect_err("folder shares must fail closed on non-Unix platforms");
+            .expect_err("folder shares must fail closed on unsupported platforms");
         assert!(
-            err.to_string().contains("not yet supported on non-Unix"),
-            "unexpected non-Unix folder error: {err}"
+            err.to_string().contains("not supported"),
+            "unexpected unsupported-platform folder error: {err}"
         );
     }
 

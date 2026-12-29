@@ -650,7 +650,21 @@ pub(crate) fn apply_secret_key_event(
         }
         Event::Paste(mut pasted) => {
             let (line, saw_newline) = match pasted.find(['\r', '\n']) {
-                Some(idx) => (&pasted[..idx], true),
+                Some(idx) => {
+                    let after = &pasted[idx..];
+                    if after
+                        .chars()
+                        .any(|ch| !matches!(ch, '\r' | '\n' | ' ' | '\t'))
+                    {
+                        pasted.zeroize();
+                        buf.zeroize();
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "multi-line paste is not allowed; paste a single line",
+                        ));
+                    }
+                    (&pasted[..idx], true)
+                }
                 None => (pasted.as_str(), false),
             };
             if buf.len().saturating_add(line.len()) > max_bytes {
@@ -1400,11 +1414,10 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
         assert_eq!(sink_over, b"***");
 
-        // 5. Event::Paste emits exact star count and submits on embedded newline without consuming
-        //    trailing lines.
+        // 5. Event::Paste with trailing newline + whitespace submits cleanly and emits exact star count.
         let mut paste_events = VecDeque::from([
             Event::Paste("PIG-".to_owned()),
-            Event::Paste("AAAA-BBBB\nsecond".to_owned()),
+            Event::Paste("AAAA-BBBB\r\n".to_owned()),
         ]);
         let mut sink_paste = Vec::new();
         let pasted = read_line_from_event_source(
@@ -1416,7 +1429,7 @@ mod tests {
             || Ok(true),
             || Ok(paste_events.pop_front().expect("event")),
         )
-        .expect("paste succeeds")
+        .expect("single-line paste with trailing CRLF succeeds")
         .expect("not cancelled");
         assert_eq!(pasted.as_str(), "PIG-AAAA-BBBB");
         assert_eq!(sink_paste, vec![b'*'; "PIG-AAAA-BBBB".len()]);
@@ -1609,6 +1622,94 @@ mod tests {
         // Exactly one 5-col frame written + one erase sequence.
         let expected_paste_feedback = [PULSE_FRAMES[0].as_bytes(), PULSE_ERASE].concat();
         assert_eq!(sink_paste, expected_paste_feedback);
+    }
+
+    #[test]
+    fn secret_paste_rejects_multiline_fail_closed_and_accepts_trailing_whitespace_newline() {
+        use crossterm::event::KeyEvent;
+        use std::collections::VecDeque;
+
+        let press = |code: KeyCode, mods: KeyModifiers| -> Event {
+            Event::Key(KeyEvent::new_with_kind(code, mods, KeyEventKind::Press))
+        };
+        let cancel = AtomicBool::new(false);
+
+        // 1. Direct apply_secret_key_event: multi-line paste fails closed, zeroizes buffer, and
+        //    never leaks any portion of the pasted secret in the error message.
+        for bad in [
+            "secret-line-1\nsecret-line-2",
+            "secret-line-1\r\nsecret-line-2",
+            "secret-line-1\rsecret-line-2",
+            "\nsecret-line-2",
+            "secret-line-1\n  secret-line-2",
+        ] {
+            let mut buf = Zeroizing::new("prior-secret-prefix".to_owned());
+            let err = apply_secret_key_event(&mut buf, Event::Paste(bad.to_owned()), 1024)
+                .expect_err("multi-line paste must fail closed");
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+            let msg = err.to_string();
+            assert!(
+                msg.contains("multi-line paste"),
+                "unexpected error message for {bad:?}: {msg}"
+            );
+            assert!(!msg.contains("secret-line-1"));
+            assert!(!msg.contains("secret-line-2"));
+            assert!(!msg.contains("prior-secret-prefix"));
+            assert!(
+                buf.is_empty(),
+                "multi-line paste rejection must zeroize buffer for {bad:?}"
+            );
+        }
+
+        // 2. FixedPulse feedback erases indicator cleanly when multi-line paste is rejected mid-entry.
+        let mut events = VecDeque::from([
+            press(KeyCode::Char('a'), KeyModifiers::NONE),
+            Event::Paste("secret-line-1\nsecret-line-2".to_owned()),
+        ]);
+        let mut sink = Vec::new();
+        let err = read_line_from_event_source(
+            MAX_SECRET_LINE_BYTES,
+            false,
+            SecretFeedbackMode::FixedPulse,
+            &mut sink,
+            &cancel,
+            || Ok(true),
+            || Ok(events.pop_front().expect("event")),
+        )
+        .expect_err("multi-line paste must fail closed in FixedPulse mode");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let msg = err.to_string();
+        assert!(msg.contains("multi-line paste"), "unexpected err: {msg}");
+        assert!(!msg.contains("secret-line-1"));
+        assert!(!msg.contains("secret-line-2"));
+        assert!(
+            sink.ends_with(PULSE_ERASE),
+            "FixedPulse indicator must be cleanly erased on multi-line paste error"
+        );
+
+        // 3. Single-line pastes with trailing CRLF or newline + trailing whitespace submit cleanly.
+        for (input, trim, expected) in [
+            ("secret-line-1\r\n", true, "secret-line-1"),
+            ("secret-line-1\n  ", true, "secret-line-1"),
+            ("secret-line-1\r\n\t ", false, "secret-line-1"),
+            ("  keep-spaces  \r\n", false, "  keep-spaces  "),
+            ("  keep-spaces  \n  ", false, "  keep-spaces  "),
+        ] {
+            let mut ok_events = VecDeque::from([Event::Paste(input.to_owned())]);
+            let mut ok_sink = Vec::new();
+            let got = read_line_from_event_source(
+                MAX_SECRET_LINE_BYTES,
+                trim,
+                SecretFeedbackMode::FixedPulse,
+                &mut ok_sink,
+                &cancel,
+                || Ok(true),
+                || Ok(ok_events.pop_front().expect("event")),
+            )
+            .expect("single-line paste with trailing whitespace after newline must succeed")
+            .expect("not cancelled");
+            assert_eq!(got.as_str(), expected, "input={input:?}, trim={trim}");
+        }
     }
 
     #[test]

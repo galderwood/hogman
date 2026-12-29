@@ -6503,6 +6503,89 @@ fn step3_terminal_theme_emits_no_rgb_and_preserves_visible_selections_across_wor
 }
 
 #[test]
+fn vt100_color_capability_downgrade_emits_zero_rgb_in_color256_and_zero_indexed_in_basic16() {
+    use crate::tui::theme::{ColorCapability, detect_color_capability_from};
+
+    let mut state = sample_populated_state();
+    state.active_door = Some(sample_door_view(Vec::new()));
+    let now = Instant::now();
+
+    // Pre-macOS 26 Apple Terminal.app -> Color256: zero Color::Rgb in every rendered cell and OSC 8 link.
+    let pre_macos26_cap = detect_color_capability_from(
+        None,
+        Some("Apple_Terminal"),
+        None,
+        Some("xterm-256color"),
+    );
+    assert_eq!(pre_macos26_cap, ColorCapability::Color256);
+
+    for preset in [
+        Vt100ThemePreset::Amber,
+        Vt100ThemePreset::Green,
+        Vt100ThemePreset::White,
+        Vt100ThemePreset::Terminal,
+    ] {
+        let th = Theme::for_capability(preset, pre_macos26_cap);
+        for modal in [
+            None,
+            Some(ModalState::Help),
+            Some(ModalState::OpenDoorLive {
+                pen_slug: "homepen".to_owned(),
+            }),
+        ] {
+            state.modal = modal;
+            let (term, out) = render_with_output_to_terminal_at(120, 36, &state, &th, now);
+            let buf = term.backend().buffer();
+            for y in 0..buf.area.height {
+                for x in 0..buf.area.width {
+                    let cell = &buf[(x, y)];
+                    assert!(
+                        !matches!(cell.fg, Color::Rgb(..)),
+                        "preset {preset:?} Color256 emitted Rgb fg {:?} at ({x},{y})",
+                        cell.fg
+                    );
+                    assert!(
+                        !matches!(cell.bg, Color::Rgb(..)),
+                        "preset {preset:?} Color256 emitted Rgb bg {:?} at ({x},{y})",
+                        cell.bg
+                    );
+                }
+            }
+            for link in &out.links {
+                assert!(!matches!(link.style.fg, Some(Color::Rgb(..))));
+                assert!(!matches!(link.style.bg, Some(Color::Rgb(..))));
+            }
+        }
+    }
+
+    // Basic16 (e.g. TERM=vt100) -> Theme::terminal(): zero Color::Rgb AND zero Color::Indexed.
+    let basic_cap = detect_color_capability_from(None, None, None, Some("vt100"));
+    assert_eq!(basic_cap, ColorCapability::Basic16);
+    let basic_theme = Theme::for_capability(Vt100ThemePreset::Amber, basic_cap);
+    state.modal = None;
+    let (basic_term, basic_out) =
+        render_with_output_to_terminal_at(120, 36, &state, &basic_theme, now);
+    let basic_buf = basic_term.backend().buffer();
+    for y in 0..basic_buf.area.height {
+        for x in 0..basic_buf.area.width {
+            let cell = &basic_buf[(x, y)];
+            assert!(!matches!(cell.fg, Color::Rgb(..) | Color::Indexed(..)));
+            assert!(!matches!(cell.bg, Color::Rgb(..) | Color::Indexed(..)));
+        }
+    }
+    for link in &basic_out.links {
+        assert!(!matches!(
+            link.style.fg,
+            Some(Color::Rgb(..) | Color::Indexed(..))
+        ));
+        assert!(!matches!(
+            link.style.bg,
+            Some(Color::Rgb(..) | Color::Indexed(..))
+        ));
+    }
+}
+
+#[test]
 fn step3_timezone_and_time_format_formatting_and_rendering() {
     // 2023-11-14T22:13:20Z -> UTC 22:13 (10:13 PM)
     let ts_evening = 1_700_000_000i64;
@@ -7234,7 +7317,10 @@ fn vt100_owner_vault_unlock_modal_masks_cleartext_preserves_spaces_and_handles_u
     assert!(secret_in.is_empty());
     assert_eq!(secret_in.activity_tick(), 0);
     assert!(secret_in.paste("line1\nline2").is_err());
+    assert!(secret_in.paste("line1\r\nline2\r\n").is_err());
+    assert!(secret_in.paste("line1\rline2").is_err());
     assert_eq!(secret_in.activity_tick(), 0);
+    assert!(secret_in.is_empty());
     assert!(secret_in.paste("  keep-spaces  \r\n").is_ok());
     assert_eq!(secret_in.as_str(), "  keep-spaces  ");
     assert!(!secret_in.is_empty());

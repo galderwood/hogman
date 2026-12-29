@@ -12,13 +12,10 @@
 
 use std::net::SocketAddr;
 use std::path::{Component, Path, PathBuf};
-#[cfg(unix)]
 use std::sync::Arc;
-#[cfg(unix)]
 use std::time::Duration;
 
 use anyhow::bail;
-#[cfg(unix)]
 use serde::Serialize;
 
 use hogman_dag::{
@@ -29,9 +26,7 @@ use hogman_hostd::ssrf::unmap_ip;
 
 use crate::ops::device_name_matches_query;
 
-use super::args::{DialArgs, ListenArgs};
-#[cfg(any(unix, test))]
-use super::args::{DialCommand, ListenCommand};
+use super::args::{DialArgs, DialCommand, ListenArgs, ListenCommand};
 use super::CliContext;
 use super::terminal::sanitize_cli_display;
 
@@ -397,14 +392,12 @@ fn normalize_curdir_components(path: &Path) -> PathBuf {
     out
 }
 
-#[cfg(unix)]
 #[derive(Debug, Serialize)]
 struct StreamDialBindJson {
     addr: String,
     relayed: bool,
 }
 
-#[cfg(unix)]
 fn build_standalone_dial_guard(
     state_dir: &Path,
     endpoint: &hogman_net::endpoint::ManagedPenEndpoint,
@@ -428,7 +421,6 @@ fn build_standalone_dial_guard(
     guard
 }
 
-#[cfg(unix)]
 fn build_standalone_registry_http_client(
     state_dir: &Path,
     registry_url: &url::Url,
@@ -443,7 +435,6 @@ fn build_standalone_registry_http_client(
     Ok(builder.build()?)
 }
 
-#[cfg(unix)]
 fn verify_pen_active_and_load_state(
     store: &mut crate::state::ClientStore,
     pen_slug: &str,
@@ -499,7 +490,6 @@ fn verify_pen_active_and_load_state(
     Ok((rec, state))
 }
 
-#[cfg(unix)]
 #[derive(Debug, Serialize)]
 struct StreamListenListJson {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -508,7 +498,6 @@ struct StreamListenListJson {
     services: Vec<crate::daemon::StreamServiceListEntry>,
 }
 
-#[cfg(unix)]
 #[derive(Debug, Serialize)]
 struct StreamDialListJson {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -517,7 +506,6 @@ struct StreamDialListJson {
     dials: Vec<crate::daemon::DialListEntry>,
 }
 
-#[cfg(unix)]
 fn format_stream_dial_ipc_error(
     ipc_sock: &Path,
     peer_prefix: &str,
@@ -536,7 +524,6 @@ fn format_stream_dial_ipc_error(
     }
 }
 
-#[cfg(unix)]
 fn format_stream_listen_ipc_error(
     ipc_sock: &Path,
     service: &str,
@@ -600,11 +587,10 @@ fn format_listen_not_host_error(
     }
 }
 
-#[cfg(unix)]
 async fn run_listen_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Result<()> {
     use crate::daemon::{
         DaemonIpcError, StreamServiceListEntry, default_ipc_socket_path, is_daemon_lock_held,
-        list_stream_services_via_daemon_ipc,
+        is_ipc_endpoint_present, list_stream_services_via_daemon_ipc,
     };
     use crate::ops::{LocalStreamsFile, default_streams_file_path, parse_pen_target, resolve_pen};
     use crate::state::{ClientStore, PenLifecycleStatus};
@@ -619,10 +605,7 @@ async fn run_listen_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Resul
     };
 
     let ipc_sock = default_ipc_socket_path(&ctx.state_dir);
-    let sock_missing = matches!(
-        std::fs::symlink_metadata(&ipc_sock),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound
-    );
+    let sock_missing = !is_ipc_endpoint_present(&ipc_sock);
 
     let (daemon_running, services) = if sock_missing {
         if is_daemon_lock_held(&ctx.state_dir) {
@@ -748,7 +731,6 @@ async fn run_listen_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Resul
     Ok(())
 }
 
-#[cfg(unix)]
 pub(super) async fn run_listen(ctx: &CliContext, args: ListenArgs) -> anyhow::Result<()> {
     use std::collections::HashSet;
 
@@ -804,6 +786,12 @@ pub(super) async fn run_listen(ctx: &CliContext, args: ListenArgs) -> anyhow::Re
         )
     })?;
     let parsed_target = parse_stream_endpoint_arg(&target, false)?;
+    #[cfg(not(unix))]
+    if matches!(parsed_target, StreamEndpointArg::Unix(_)) {
+        bail!(
+            "Unix domain socket targets are not supported on Windows; pass a loopback TCP address such as 127.0.0.1:<port>"
+        );
+    }
     if allow_peers.is_empty() {
         bail!("at least one --allow-peer <64-hex | @handle/device> is required (default-deny)");
     }
@@ -941,7 +929,16 @@ pub(super) async fn run_listen(ctx: &CliContext, args: ListenArgs) -> anyhow::Re
     let stream_registry = StreamHostRegistry::new();
     let stream_target = match parsed_target {
         StreamEndpointArg::Tcp(addr) => StreamTarget::LoopbackTcp(addr),
+        #[cfg(unix)]
         StreamEndpointArg::Unix(path) => StreamTarget::UnixSocket(path),
+        #[cfg(not(unix))]
+        StreamEndpointArg::Unix(_) => {
+            endpoint.shutdown().await;
+            drop(standalone_lock);
+            bail!(
+                "Unix domain socket targets are not supported on Windows; pass a loopback TCP address such as 127.0.0.1:<port>"
+            );
+        }
     };
     let spec = StreamServiceSpec::new(service.clone(), stream_target, seen_pks);
     let registration = match stream_registry.register(spec, &dial_guard) {
@@ -1075,18 +1072,11 @@ pub(super) async fn run_listen(ctx: &CliContext, args: ListenArgs) -> anyhow::Re
     Ok(())
 }
 
-#[cfg(not(unix))]
-pub(super) async fn run_listen(_ctx: &CliContext, _args: ListenArgs) -> anyhow::Result<()> {
-    bail!(
-        "`hogman listen` is not yet supported on Windows (named-pipe IPC and loopback peer-UID verification are tracked in I-156)"
-    )
-}
-
-#[cfg(unix)]
 async fn run_dial_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Result<()> {
     use crate::daemon::{
         DaemonIpcError, DialListEntry, LocalDialsFile, default_dials_file_path,
-        default_ipc_socket_path, is_daemon_lock_held, list_dials_via_daemon_ipc,
+        default_ipc_socket_path, is_daemon_lock_held, is_ipc_endpoint_present,
+        list_dials_via_daemon_ipc,
     };
     use crate::ops::{parse_pen_target, resolve_pen};
     use crate::state::{ClientStore, PenLifecycleStatus};
@@ -1101,10 +1091,7 @@ async fn run_dial_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Result<
     };
 
     let ipc_sock = default_ipc_socket_path(&ctx.state_dir);
-    let sock_missing = matches!(
-        std::fs::symlink_metadata(&ipc_sock),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound
-    );
+    let sock_missing = !is_ipc_endpoint_present(&ipc_sock);
 
     let (daemon_running, dials) = if sock_missing {
         if is_daemon_lock_held(&ctx.state_dir) {
@@ -1232,7 +1219,6 @@ async fn run_dial_list(ctx: &CliContext, pen: Option<String>) -> anyhow::Result<
     Ok(())
 }
 
-#[cfg(unix)]
 pub(super) async fn run_dial(ctx: &CliContext, args: DialArgs) -> anyhow::Result<()> {
     use hogman_dag::derive_pen_transport_key;
     use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
@@ -1275,6 +1261,12 @@ pub(super) async fn run_dial(ctx: &CliContext, args: DialArgs) -> anyhow::Result
         Some(raw) => Some(parse_stream_endpoint_arg(raw, true)?),
         None => None,
     };
+    #[cfg(not(unix))]
+    if matches!(parsed_bind, Some(StreamEndpointArg::Unix(_))) {
+        bail!(
+            "Unix domain socket --bind paths are not supported on Windows; pass a loopback TCP address such as --bind 127.0.0.1:0"
+        );
+    }
 
     if ctx.json && parsed_bind.is_none() {
         bail!(
@@ -1544,6 +1536,7 @@ pub(super) async fn run_dial(ctx: &CliContext, args: DialArgs) -> anyhow::Result
                 Err(err) => Err(err),
             }
         }
+        #[cfg(unix)]
         Some(StreamEndpointArg::Unix(path)) => {
             match StreamLocalForwarder::start_unix(
                 &path,
@@ -1567,6 +1560,10 @@ pub(super) async fn run_dial(ctx: &CliContext, args: DialArgs) -> anyhow::Result
                 Err(err) => Err(err),
             }
         }
+        #[cfg(not(unix))]
+        Some(StreamEndpointArg::Unix(_)) => Err(anyhow::anyhow!(
+            "Unix domain socket --bind paths are not supported on Windows; pass a loopback TCP address such as --bind 127.0.0.1:0"
+        )),
     };
 
     session_cancel.cancel();
@@ -1575,13 +1572,6 @@ pub(super) async fn run_dial(ctx: &CliContext, args: DialArgs) -> anyhow::Result
     endpoint.shutdown().await;
     drop(standalone_lock);
     outcome
-}
-
-#[cfg(not(unix))]
-pub(super) async fn run_dial(_ctx: &CliContext, _args: DialArgs) -> anyhow::Result<()> {
-    bail!(
-        "`hogman dial` is not yet supported on Windows (named-pipe IPC and loopback peer-UID verification are tracked in I-156)"
-    )
 }
 
 #[cfg(test)]

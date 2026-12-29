@@ -2,22 +2,17 @@
 //! event drainers for `hogman vt100`.
 
 use std::collections::HashSet;
-#[cfg(unix)]
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-#[cfg(unix)]
-use std::time::Duration;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{Mutex as AsyncMutex, mpsc};
 use tokio::task::JoinHandle;
 
-#[cfg(unix)]
 use crate::daemon::{
     DaemonEvent, EventsConsumer, default_ipc_socket_path, receive_accept_via_daemon_ipc,
     receive_decline_via_daemon_ipc, receive_list_via_daemon_ipc, subscribe_events_via_daemon_ipc,
 };
-#[cfg(unix)]
 use crate::send::{PendingOfferSummary, TransferIpcStreamEvent};
 
 use super::super::commands::{
@@ -902,9 +897,8 @@ pub(crate) fn drain_door_events_at(
     door_lifecycle_changed
 }
 
-/// Asynchronous live P2P transfer update delivered from Unix `ipc.sock` tasks into the
+/// Asynchronous live P2P transfer update delivered from local daemon IPC tasks into the
 /// `hogman vt100` event loop (`EventsConsumer::Tui`, `ReceiveList`, `ReceiveAccept`, `ReceiveDecline`).
-#[cfg(unix)]
 #[derive(Debug, Clone)]
 pub(crate) enum TuiTransferUpdate {
     SyncedOffers {
@@ -932,7 +926,6 @@ pub(crate) enum TuiTransferUpdate {
 /// Applies one [`TuiTransferUpdate`] into [`TuiState`], returning `Some(transfer_id_hex)` when
 /// an operator-accepted inbound receive task reached a terminal state and can be removed from
 /// `active_receive_tasks`.
-#[cfg(unix)]
 pub(crate) fn apply_tui_transfer_update(
     state: &mut TuiState,
     update: TuiTransferUpdate,
@@ -1006,7 +999,6 @@ pub(crate) fn apply_tui_transfer_update(
 /// Spawns a lightweight background subscriber on `<state_dir>/ipc.sock` using the dedicated
 /// `events_tui` (`EventsConsumer::Tui`) pool with exponential reconnect backoff and immediate
 /// `ReceiveList` hydration on startup, reconnect, and manual refresh notifications.
-#[cfg(unix)]
 pub(super) fn spawn_daemon_transfer_watcher(
     state_dir: PathBuf,
     tx: mpsc::Sender<TuiTransferUpdate>,
@@ -1098,7 +1090,6 @@ pub(super) fn spawn_daemon_transfer_watcher(
 
 /// Spawns an independent background task accepting an incoming P2P transfer over `ipc.sock` and
 /// streaming progress + final saved path back to the `vt100` event loop without blocking the UI.
-#[cfg(unix)]
 pub(super) fn spawn_receive_accept_task(
     state_dir: PathBuf,
     pen_slug: String,
@@ -1163,7 +1154,6 @@ pub(super) fn spawn_receive_accept_task(
 }
 
 /// Spawns an asynchronous `ReceiveDecline` RPC over `ipc.sock` reporting completion back to `vt100`.
-#[cfg(unix)]
 pub(super) fn spawn_receive_decline_task(
     state_dir: PathBuf,
     group_id_hex: String,

@@ -21,11 +21,9 @@ use hogman_net::transport::PeerEndpointAddr;
 
 use crate::browser_setup::BrowserSetupEnv;
 use crate::daemon::{
-    DaemonConfig, DaemonLockGuard, DaemonRuntime, RotatingDaemonLog, default_ipc_socket_path,
-    is_daemon_lock_held,
+    DaemonConfig, DaemonIpcError, DaemonIpcRequest, DaemonLockGuard, DaemonRuntime,
+    RotatingDaemonLog, connect_game_via_daemon_ipc, default_ipc_socket_path, is_daemon_lock_held,
 };
-#[cfg(unix)]
-use crate::daemon::{DaemonIpcError, DaemonIpcRequest, connect_game_via_daemon_ipc};
 use crate::doctor::{
     DoctorConfig, OwnedPenKeyInfo, backup_and_reset_state_dir, discover_local_owned_pens,
     plan_state_dir_backup, run_doctor,
@@ -198,63 +196,53 @@ pub(super) async fn run_game(ctx: &CliContext, action: GameCommand) -> anyhow::R
             let Some(_standalone_lock) =
                 DaemonLockGuard::try_acquire_for_standalone_game(&ctx.state_dir)?
             else {
-                #[cfg(unix)]
-                {
-                    let ipc_sock = default_ipc_socket_path(&ctx.state_dir);
-                    let req_share_fqdn = resolved_fqdn.clone();
-                    let req = DaemonIpcRequest::GameConnect {
-                        group_id_hex: rec.group_id.to_hex(),
-                        share_fqdn: resolved_fqdn,
-                        host_pubkey_hex: peer_pk.to_hex(),
-                        direct_addrs,
-                        protocol: effective_proto.into(),
-                        local_tcp_port,
-                        local_udp_port,
-                        advisory_default_port,
-                        client_addr,
-                    };
-                    let mut session =
-                        connect_game_via_daemon_ipc(&ipc_sock, &req).await.map_err(|err| match err {
-                            DaemonIpcError::DaemonRejected(reason) => anyhow::anyhow!(
-                                "game tunnel to share '{}' failed: {reason}",
-                                sanitize_cli_display(&req_share_fqdn)
+                let ipc_sock = default_ipc_socket_path(&ctx.state_dir);
+                let req_share_fqdn = resolved_fqdn.clone();
+                let req = DaemonIpcRequest::GameConnect {
+                    group_id_hex: rec.group_id.to_hex(),
+                    share_fqdn: resolved_fqdn,
+                    host_pubkey_hex: peer_pk.to_hex(),
+                    direct_addrs,
+                    protocol: effective_proto.into(),
+                    local_tcp_port,
+                    local_udp_port,
+                    advisory_default_port,
+                    client_addr,
+                };
+                let mut session =
+                    connect_game_via_daemon_ipc(&ipc_sock, &req).await.map_err(|err| match err {
+                        DaemonIpcError::DaemonRejected(reason) => anyhow::anyhow!(
+                            "game tunnel to share '{}' failed: {reason}",
+                            sanitize_cli_display(&req_share_fqdn)
+                        ),
+                        DaemonIpcError::LocalIpc(err) => anyhow::anyhow!(
+                            "hogman daemon (or another standalone tunnel session) holds the state lock, and local daemon IPC via '{}' failed (refusing to bind a conflicting second pen endpoint): {err}",
+                            sanitize_cli_display(&ipc_sock.display().to_string())
+                        ),
+                    })?;
+                if let Some(tcp) = session.local_tcp_addr() {
+                    println!("Direct-Only Game TCP listening on {tcp}");
+                }
+                if let Some(udp) = session.local_udp_addr() {
+                    println!("Direct-Only Game UDP listening on {udp}");
+                }
+                println!("Press Ctrl-C to stop.");
+                tokio::select! {
+                    _ = wait_for_shutdown_signal() => {}
+                    closed_reason = session.wait_closed() => {
+                        match closed_reason {
+                            Some(reason) => eprintln!(
+                                "Direct-Only Game tunnel closed ({}).",
+                                sanitize_cli_display(&reason)
                             ),
-                            DaemonIpcError::LocalIpc(err) => anyhow::anyhow!(
-                                "hogman daemon (or another standalone tunnel session) holds the state lock, and local daemon IPC via '{}' failed (refusing to bind a conflicting second pen endpoint): {err}",
-                                sanitize_cli_display(&ipc_sock.display().to_string())
+                            None => eprintln!(
+                                "Direct-Only Game tunnel closed (remote host is no longer an active server or connection ended)."
                             ),
-                        })?;
-                    if let Some(tcp) = session.local_tcp_addr() {
-                        println!("Direct-Only Game TCP listening on {tcp}");
-                    }
-                    if let Some(udp) = session.local_udp_addr() {
-                        println!("Direct-Only Game UDP listening on {udp}");
-                    }
-                    println!("Press Ctrl-C to stop.");
-                    tokio::select! {
-                        _ = wait_for_shutdown_signal() => {}
-                        closed_reason = session.wait_closed() => {
-                            match closed_reason {
-                                Some(reason) => eprintln!(
-                                    "Direct-Only Game tunnel closed ({}).",
-                                    sanitize_cli_display(&reason)
-                                ),
-                                None => eprintln!(
-                                    "Direct-Only Game tunnel closed (remote host is no longer an active server or connection ended)."
-                                ),
-                            }
                         }
                     }
-                    drop(session);
-                    return Ok(());
                 }
-                #[cfg(not(unix))]
-                {
-                    bail!(
-                        "hogman daemon (or another standalone `hogman game connect` session) is currently running for '{}'; stop it before running `hogman game connect` on this platform so a conflicting second pen endpoint is not created",
-                        sanitize_cli_display(&ctx.state_dir.display().to_string())
-                    );
-                }
+                drop(session);
+                return Ok(());
             };
 
             // Enforce legacy hostd exclusion BEFORE binding a standalone `sk_transport` endpoint.
@@ -422,7 +410,20 @@ fn is_daemon_socket_live(socket_path: &Path) -> bool {
             }
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let Some(pipe_name) = socket_path.to_str() else {
+            return true;
+        };
+        match hogman_win_proc::probe_windows_pipe_security(pipe_name) {
+            Ok(true) => true,
+            Ok(false) => false,
+            // Fail closed: an existing pipe that failed verification or stayed busy is still
+            // treated as live/occupied so callers never assume the daemon is dead.
+            Err(_) => true,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         socket_path.exists()
     }
@@ -801,7 +802,15 @@ fn format_daemon_running_message(state_dir: &Path, sock_path: &Path) -> String {
             sock_path.display()
         )
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let _ = state_dir;
+        format!(
+            "Hogman daemon running (pipe: {}). Press Ctrl-C to stop.",
+            sock_path.display()
+        )
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = sock_path;
         format!(
@@ -884,6 +893,11 @@ mod daemon_startup_msg_tests {
     #[test]
     fn fric033_daemon_running_message_matches_platform() {
         let state_dir = Path::new("hogman-state");
+        #[cfg(unix)]
+        let sock_path = state_dir.join("daemon.sock");
+        #[cfg(windows)]
+        let sock_path = crate::config::default_daemon_socket_path(state_dir);
+        #[cfg(not(any(unix, windows)))]
         let sock_path = state_dir.join("daemon.sock");
         let msg = format_daemon_running_message(state_dir, &sock_path);
         #[cfg(unix)]
@@ -893,11 +907,18 @@ mod daemon_startup_msg_tests {
                 "Unix daemon startup message must report socket path: {msg}"
             );
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            assert!(
+                msg.contains("(pipe: ") && msg.contains(r"\\.\pipe\hogman-daemon-"),
+                "Windows daemon startup message must report named-pipe path: {msg}"
+            );
+        }
+        #[cfg(not(any(unix, windows)))]
         {
             assert!(
                 msg.contains("(state: ") && !msg.contains("daemon.sock"),
-                "non-Unix daemon startup message must report state_dir instead of daemon.sock: {msg}"
+                "non-Unix/Windows daemon startup message must report state_dir: {msg}"
             );
         }
     }

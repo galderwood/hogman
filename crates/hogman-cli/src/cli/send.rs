@@ -11,12 +11,9 @@
 #![forbid(unsafe_code)]
 
 use std::io::{self, IsTerminal, Write};
-use std::path::Path;
-#[cfg(unix)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::bail;
-#[cfg(unix)]
 use serde::Serialize;
 
 use hogman_dag::{
@@ -25,17 +22,13 @@ use hogman_dag::{
 };
 
 use crate::ops::device_name_matches_query;
-#[cfg(unix)]
-use crate::send::{MAX_OFFER_TIMEOUT_SECS, MIN_OFFER_TIMEOUT_SECS};
 use crate::send::{
-    DEFAULT_OFFER_TIMEOUT_SECS, SEND_DIRECT_IP_PRIVACY_NOTE, WINDOWS_UNSUPPORTED_SEND_MSG,
-    peer_short_fingerprint,
+    DEFAULT_OFFER_TIMEOUT_SECS, MAX_OFFER_TIMEOUT_SECS, MIN_OFFER_TIMEOUT_SECS,
+    SEND_DIRECT_IP_PRIVACY_NOTE, peer_short_fingerprint,
 };
 use crate::state::pen_has_local_owner_custody;
 
-use super::args::{ReceiveArgs, SendArgs};
-#[cfg(unix)]
-use super::args::ReceiveCommand;
+use super::args::{ReceiveArgs, ReceiveCommand, SendArgs};
 use super::terminal::sanitize_cli_display;
 use super::CliContext;
 
@@ -322,20 +315,11 @@ pub fn confirm_owner_vault_receive_enable_with_io(
 
 /// Entrypoint for `hogman send <TARGET> <PATH> [--pen <SLUG>]`.
 pub(crate) async fn run_send(ctx: &CliContext, args: SendArgs) -> anyhow::Result<()> {
-    #[cfg(not(unix))]
-    {
-        let _ = (ctx, args);
-        bail!("{WINDOWS_UNSUPPORTED_SEND_MSG}");
-    }
-    #[cfg(unix)]
-    {
-        let mut prompt_io = StdSendPromptIo;
-        run_send_unix(ctx, args, &mut prompt_io).await
-    }
+    let mut prompt_io = StdSendPromptIo;
+    run_send_impl(ctx, args, &mut prompt_io).await
 }
 
-#[cfg(unix)]
-async fn run_send_unix(
+async fn run_send_impl(
     ctx: &CliContext,
     args: SendArgs,
     prompt_io: &mut dyn SendPromptIo,
@@ -529,20 +513,11 @@ async fn run_send_unix(
 
 /// Entrypoint for `hogman receive`.
 pub(crate) async fn run_receive(ctx: &CliContext, args: ReceiveArgs) -> anyhow::Result<()> {
-    #[cfg(not(unix))]
-    {
-        let _ = (ctx, args);
-        bail!("{WINDOWS_UNSUPPORTED_SEND_MSG}");
-    }
-    #[cfg(unix)]
-    {
-        let mut prompt_io = StdSendPromptIo;
-        run_receive_unix(ctx, args, &mut prompt_io).await
-    }
+    let mut prompt_io = StdSendPromptIo;
+    run_receive_impl(ctx, args, &mut prompt_io).await
 }
 
-#[cfg(unix)]
-async fn run_receive_unix(
+async fn run_receive_impl(
     ctx: &CliContext,
     args: ReceiveArgs,
     prompt_io: &mut dyn SendPromptIo,
@@ -563,7 +538,6 @@ async fn run_receive_unix(
     }
 }
 
-#[cfg(unix)]
 async fn run_receive_list(
     ctx: &CliContext,
     pen: Option<String>,
@@ -648,7 +622,6 @@ async fn run_receive_list(
     Ok(())
 }
 
-#[cfg(unix)]
 async fn run_receive_decline(
     ctx: &CliContext,
     pen: Option<String>,
@@ -684,7 +657,6 @@ async fn run_receive_decline(
     Ok(())
 }
 
-#[cfg(unix)]
 async fn run_receive_set_enabled(
     ctx: &CliContext,
     pen: Option<String>,
@@ -763,7 +735,6 @@ async fn run_receive_set_enabled(
     Ok(())
 }
 
-#[cfg(unix)]
 async fn run_receive_clean(
     ctx: &CliContext,
     pen: Option<String>,
@@ -815,7 +786,6 @@ async fn run_receive_clean(
     Ok(())
 }
 
-#[cfg(unix)]
 async fn run_receive_interactive(
     ctx: &CliContext,
     transfer_id_arg: Option<String>,
@@ -1082,7 +1052,6 @@ async fn run_receive_interactive(
     }
 }
 
-#[cfg(unix)]
 fn format_offer_sender_label(o: &crate::send::PendingOfferSummary) -> String {
     match (&o.sender_handle, &o.sender_device_name) {
         (Some(h), Some(d)) => format!(
@@ -1124,7 +1093,5 @@ pub const RECEIVE_LONG_ABOUT: &str = "Receive direct peer-to-peer files or folde
 
 #[allow(dead_code)]
 const _ASSERT_PRIVACY_NOTE_USED: &str = SEND_DIRECT_IP_PRIVACY_NOTE;
-#[allow(dead_code)]
-const _ASSERT_WINDOWS_MSG_USED: &str = WINDOWS_UNSUPPORTED_SEND_MSG;
 #[allow(dead_code)]
 const _ASSERT_DEFAULT_TIMEOUT_USED: u64 = DEFAULT_OFFER_TIMEOUT_SECS;

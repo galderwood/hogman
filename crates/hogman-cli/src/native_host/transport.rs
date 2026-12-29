@@ -1,5 +1,5 @@
 //! Owner-verified local daemon IPC transports (Unix `0600` domain socket server/client
-//! and Windows local named-pipe client).
+//! and Windows authenticated owner-only local named-pipe server/client).
 
 use std::fmt;
 use std::io;
@@ -7,25 +7,18 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::AsyncReadExt;
-#[cfg(unix)]
-use tokio::io::AsyncWriteExt;
-#[cfg(unix)]
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Semaphore, watch};
-#[cfg(unix)]
 use tokio::task::JoinHandle;
-#[cfg(unix)]
 use tokio_util::sync::CancellationToken;
-#[cfg(unix)]
 use tracing::debug;
 
 use super::{DaemonSnapshotSource, NativeHostError, NativeHostSnapshot, SnapshotFuture};
 
-/// Maximum JSON snapshot payload accepted over the local daemon IPC socket (256 KiB).
+/// Maximum JSON snapshot payload accepted over the local daemon IPC socket/pipe (256 KiB).
 pub const MAX_DAEMON_IPC_BYTES: usize = 256 * 1024;
 
-/// Maximum concurrent client connections served by [`UnixDaemonSnapshotServer`].
-#[cfg(unix)]
+/// Maximum concurrent client connections served by [`DaemonSnapshotServer`].
 pub const MAX_DAEMON_SNAPSHOT_CONNS: usize = 32;
 
 /// Required local pipe namespace prefix on Windows (`\\.\pipe\`).
@@ -121,8 +114,8 @@ pub fn verify_unix_socket_ownership(socket_path: &Path) -> Result<u32, NativeHos
 }
 
 /// Checks whether the local daemon IPC socket/pipe exists and passes owner-only security
-/// verification. Returns `(ready, error_detail)` where a missing socket is `(false, None)`
-/// and an insecure/foreign-owned/symlink socket returns `(false, Some(detail))`.
+/// verification. Returns `(ready, error_detail)` where a missing socket/pipe is `(false, None)`
+/// and an insecure/foreign-owned/symlink socket or pipe returns `(false, Some(detail))`.
 pub fn check_daemon_socket_status(socket_path: &Path) -> (bool, Option<String>) {
     #[cfg(unix)]
     {
@@ -134,7 +127,21 @@ pub fn check_daemon_socket_status(socket_path: &Path) -> (bool, Option<String>) 
             },
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        let Some(pipe_name) = socket_path.to_str() else {
+            return (
+                false,
+                Some("Windows daemon pipe path is not valid UTF-8".to_owned()),
+            );
+        };
+        match hogman_win_proc::probe_windows_pipe_security(pipe_name) {
+            Ok(true) => (true, None),
+            Ok(false) => (false, None),
+            Err(err) => (false, Some(err.to_string())),
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         (socket_path.exists(), None)
     }
@@ -405,12 +412,13 @@ pub(crate) fn bind_hardened_unix_listener(
     Ok((listener, expected_uid))
 }
 
-/// Daemon-side read-only snapshot server bound to a `0600` local Unix socket.
+/// Daemon-side read-only snapshot server bound to a `0600` local Unix socket (Unix) or an
+/// owner-only server-write-only local Windows named pipe (Windows).
 ///
-/// Verifies connecting peer UID via `peer_cred()` and immediately streams the current
-/// read-only JSON snapshot (accepting zero inbound commands).
-#[cfg(unix)]
-pub struct UnixDaemonSnapshotServer {
+/// Verifies connecting peer identity (UID on Unix; exact user SID + non-AppContainer + Medium+ IL
+/// on Windows) and immediately streams the current bounded `<= 256 KiB` read-only JSON snapshot
+/// (accepting zero inbound commands).
+pub struct DaemonSnapshotServer {
     socket_path: PathBuf,
     tx: watch::Sender<NativeHostSnapshot>,
     serialized_tx: watch::Sender<Arc<[u8]>>,
@@ -418,27 +426,88 @@ pub struct UnixDaemonSnapshotServer {
     task: Option<JoinHandle<()>>,
 }
 
+/// Unix compatibility alias for [`DaemonSnapshotServer`].
 #[cfg(unix)]
-impl fmt::Debug for UnixDaemonSnapshotServer {
+pub type UnixDaemonSnapshotServer = DaemonSnapshotServer;
+
+impl fmt::Debug for DaemonSnapshotServer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("UnixDaemonSnapshotServer")
+        f.debug_struct("DaemonSnapshotServer")
             .field("socket_path", &self.socket_path)
             .finish()
     }
 }
 
-#[cfg(unix)]
-impl UnixDaemonSnapshotServer {
-    /// Binds a `0600` Unix domain socket at `socket_path` (inside a verified `0700`
-    /// owner-only parent dir) by staging inside a `0700` temp subdir → `chmod 0o600` →
-    /// atomic `fs::rename` onto `socket_path`.
+#[cfg(windows)]
+pub(crate) fn map_win_proc_pipe_bind_error(err: hogman_win_proc::WinProcError) -> NativeHostError {
+    match err {
+        hogman_win_proc::WinProcError::PipeAlreadyHeld { pipe_name } => {
+            NativeHostError::InsecureDaemonSocket(format!(
+                "pipe name already held by another user or process: '{pipe_name}' (refusing to attach a second server instance to a pre-existing pipe)"
+            ))
+        }
+        hogman_win_proc::WinProcError::InvalidPipeName(msg)
+        | hogman_win_proc::WinProcError::InsecurePipeSecurity(msg) => {
+            NativeHostError::InsecureDaemonSocket(msg)
+        }
+        other => NativeHostError::InsecureDaemonSocket(other.to_string()),
+    }
+}
+
+#[cfg(windows)]
+fn map_win_proc_pipe_connect_error(err: hogman_win_proc::WinProcError) -> NativeHostError {
+    use hogman_win_proc::WinProcError;
+    match err {
+        WinProcError::PipeNotFound { .. } => {
+            NativeHostError::Io(io::Error::new(io::ErrorKind::NotFound, err.to_string()))
+        }
+        WinProcError::PipeConnectTimeout { .. } => {
+            NativeHostError::Io(io::Error::new(io::ErrorKind::TimedOut, err.to_string()))
+        }
+        WinProcError::InsecurePipeSecurity(_)
+        | WinProcError::NullDacl
+        | WinProcError::PidMismatch { .. }
+        | WinProcError::AppContainerPeer { .. }
+        | WinProcError::LowIntegrityPeer { .. }
+        | WinProcError::InvalidPipeName(_)
+        | WinProcError::AccessDenied { .. } => NativeHostError::InsecureDaemonSocket(err.to_string()),
+        other => NativeHostError::Io(io::Error::other(other.to_string())),
+    }
+}
+
+impl DaemonSnapshotServer {
+    /// Binds the platform read-only daemon snapshot listener:
+    /// - Unix: `0600` Unix domain socket staged inside a verified `0700` temp subdir -> atomic rename.
+    /// - Windows: `WindowsNamedPipeListener::bind_server_write_only` with `FILE_FLAG_FIRST_PIPE_INSTANCE`,
+    ///   `PIPE_REJECT_REMOTE_CLIENTS`, and protected owner-only DACL.
     pub fn bind(
         socket_path: PathBuf,
         initial: NativeHostSnapshot,
     ) -> Result<Self, NativeHostError> {
         initial.validate()?;
-        let initial_bytes: Arc<[u8]> = serde_json::to_vec(&initial)?.into();
+        let initial_bytes_vec = serde_json::to_vec(&initial)?;
+        if initial_bytes_vec.len() > MAX_DAEMON_IPC_BYTES {
+            return Err(NativeHostError::FrameTooLarge {
+                len: initial_bytes_vec.len(),
+                max: MAX_DAEMON_IPC_BYTES,
+            });
+        }
+        let initial_bytes: Arc<[u8]> = initial_bytes_vec.into();
+
+        #[cfg(unix)]
         let (listener, expected_uid) = bind_hardened_unix_listener(&socket_path)?;
+
+        #[cfg(windows)]
+        let mut listener = {
+            let pipe_name = socket_path.to_str().ok_or_else(|| {
+                NativeHostError::InsecureDaemonSocket(
+                    "Windows daemon pipe path must be valid UTF-8".to_owned(),
+                )
+            })?;
+            validate_windows_pipe_name(pipe_name)?;
+            hogman_win_proc::WindowsNamedPipeListener::bind_server_write_only(pipe_name)
+                .map_err(map_win_proc_pipe_bind_error)?
+        };
 
         let (tx, _rx) = watch::channel(initial);
         let (serialized_tx, serialized_rx) = watch::channel(initial_bytes);
@@ -446,6 +515,7 @@ impl UnixDaemonSnapshotServer {
         let cancel = CancellationToken::new();
         let task_cancel = cancel.clone();
 
+        #[cfg(unix)]
         let task = tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -499,6 +569,43 @@ impl UnixDaemonSnapshotServer {
             }
         });
 
+        #[cfg(windows)]
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = task_cancel.cancelled() => break,
+                    accepted = listener.accept() => {
+                        let mut stream = match accepted {
+                            Ok(s) => s,
+                            Err(err) => {
+                                debug!(%err, "daemon snapshot named-pipe accept error");
+                                continue;
+                            }
+                        };
+                        let Ok(permit) = Arc::clone(&sem).try_acquire_owned() else {
+                            debug!("daemon snapshot server saturated; closing excess connection");
+                            drop(stream);
+                            continue;
+                        };
+                        let payload = Arc::clone(&*serialized_rx.borrow());
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            // Write bounded snapshot, flush, and DROP immediately (no 500 ms
+                            // Unix drain stall, and never DisconnectNamedPipe so buffered bytes
+                            // reach the client cleanly before EOF).
+                            let _ = tokio::time::timeout(DAEMON_IPC_TIMEOUT, async {
+                                let _ = stream.write_all(&payload).await;
+                                let _ = stream.flush().await;
+                            })
+                            .await;
+                            drop(stream);
+                        });
+                    }
+                }
+            }
+        });
+
         Ok(Self {
             socket_path,
             tx,
@@ -508,7 +615,7 @@ impl UnixDaemonSnapshotServer {
         })
     }
 
-    /// Returns the bound `0600` Unix socket path.
+    /// Returns the bound daemon socket or Windows named-pipe path.
     pub fn socket_path(&self) -> &Path {
         &self.socket_path
     }
@@ -516,7 +623,14 @@ impl UnixDaemonSnapshotServer {
     /// Atomically updates the read-only snapshot served to Native Messaging clients.
     pub fn publish(&self, snapshot: NativeHostSnapshot) -> Result<(), NativeHostError> {
         snapshot.validate()?;
-        let bytes: Arc<[u8]> = serde_json::to_vec(&snapshot)?.into();
+        let bytes_vec = serde_json::to_vec(&snapshot)?;
+        if bytes_vec.len() > MAX_DAEMON_IPC_BYTES {
+            return Err(NativeHostError::FrameTooLarge {
+                len: bytes_vec.len(),
+                max: MAX_DAEMON_IPC_BYTES,
+            });
+        }
+        let bytes: Arc<[u8]> = bytes_vec.into();
         let _ = self.serialized_tx.send(bytes);
         let _ = self.tx.send(snapshot);
         Ok(())
@@ -527,78 +641,55 @@ impl UnixDaemonSnapshotServer {
         self.tx.subscribe()
     }
 
-    /// Gracefully stops the daemon snapshot server and removes its socket file.
+    /// Gracefully stops the daemon snapshot server and cleans up its socket file (Unix) or
+    /// closes its named-pipe listener handle (Windows).
     pub async fn shutdown(mut self) {
-        use std::os::unix::fs::FileTypeExt;
-
         self.cancel.cancel();
         if let Some(task) = self.task.take() {
             let _ = task.await;
         }
-        if std::fs::symlink_metadata(&self.socket_path)
-            .is_ok_and(|meta| meta.file_type().is_socket())
+        #[cfg(unix)]
         {
-            let _ = std::fs::remove_file(&self.socket_path);
+            use std::os::unix::fs::FileTypeExt;
+            if std::fs::symlink_metadata(&self.socket_path)
+                .is_ok_and(|meta| meta.file_type().is_socket())
+            {
+                let _ = std::fs::remove_file(&self.socket_path);
+            }
         }
     }
 }
 
-#[cfg(unix)]
-impl Drop for UnixDaemonSnapshotServer {
+impl Drop for DaemonSnapshotServer {
     fn drop(&mut self) {
-        use std::os::unix::fs::FileTypeExt;
-
         self.cancel.cancel();
-        if std::fs::symlink_metadata(&self.socket_path)
-            .is_ok_and(|meta| meta.file_type().is_socket())
+        #[cfg(unix)]
         {
-            let _ = std::fs::remove_file(&self.socket_path);
+            use std::os::unix::fs::FileTypeExt;
+            if std::fs::symlink_metadata(&self.socket_path)
+                .is_ok_and(|meta| meta.file_type().is_socket())
+            {
+                let _ = std::fs::remove_file(&self.socket_path);
+            }
         }
     }
-}
-
-/// Win32 `SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS` flag preventing a rogue named-pipe
-/// server from impersonating the connecting Native Messaging host process.
-#[cfg(windows)]
-const WINDOWS_SECURITY_SQOS_ANONYMOUS: u32 = 0x0010_0000;
-
-#[cfg(windows)]
-fn reject_unverified_windows_pipe_owner(
-    _client: &tokio::net::windows::named_pipe::NamedPipeClient,
-) -> Result<(), NativeHostError> {
-    Err(NativeHostError::InsecureDaemonSocket(
-        "Windows named-pipe server owner SID verification requires Win32 GetSecurityInfo/EqualSid \
-         in a dedicated safe FFI wrapper (crate enforces #![forbid(unsafe_code)]); refusing unverified pipe"
-            .to_string(),
-    ))
 }
 
 /// Windows named-pipe snapshot client (`\\.\pipe\` local-only check, `SECURITY_ANONYMOUS`,
-/// owner SID verification gate, and hard `MAX_DAEMON_IPC_BYTES` framing cap).
+/// double server verification via `GetSecurityInfo` + `GetNamedPipeServerProcessId` in
+/// `hogman-win-proc`, and hard `MAX_DAEMON_IPC_BYTES` framing cap).
 #[cfg(windows)]
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct NamedPipeSnapshotSource {
     pipe_name: String,
-    owner_verifier:
-        fn(&tokio::net::windows::named_pipe::NamedPipeClient) -> Result<(), NativeHostError>,
-}
-
-#[cfg(windows)]
-impl fmt::Debug for NamedPipeSnapshotSource {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("NamedPipeSnapshotSource")
-            .field("pipe_name", &self.pipe_name)
-            .finish()
-    }
 }
 
 #[cfg(windows)]
 impl NamedPipeSnapshotSource {
-    /// Creates a snapshot source for a Windows local named pipe (e.g. `\\.\pipe\hogman-v2-daemon`).
+    /// Creates a snapshot source for a Windows local named pipe (e.g. `\\.\pipe\hogman-daemon-...`).
     pub fn new(pipe_name: impl Into<String>) -> Self {
         Self {
             pipe_name: pipe_name.into(),
-            owner_verifier: reject_unverified_windows_pipe_owner,
         }
     }
 }
@@ -608,12 +699,12 @@ impl DaemonSnapshotSource for NamedPipeSnapshotSource {
     fn fetch_snapshot(&self) -> SnapshotFuture<'_> {
         Box::pin(async move {
             validate_windows_pipe_name(&self.pipe_name)?;
-            let client = tokio::net::windows::named_pipe::ClientOptions::new()
-                .read(true)
-                .write(false)
-                .security_qos_flags(WINDOWS_SECURITY_SQOS_ANONYMOUS)
-                .open(&self.pipe_name)?;
-            (self.owner_verifier)(&client)?;
+            let client = hogman_win_proc::AuthenticatedNamedPipeClient::connect_readonly(
+                &self.pipe_name,
+                DAEMON_IPC_TIMEOUT,
+            )
+            .await
+            .map_err(map_win_proc_pipe_connect_error)?;
             let mut limited = client.take((MAX_DAEMON_IPC_BYTES + 1) as u64);
             let mut buf = Vec::with_capacity(1024);
             tokio::time::timeout(DAEMON_IPC_TIMEOUT, limited.read_to_end(&mut buf))
@@ -626,6 +717,63 @@ impl DaemonSnapshotSource for NamedPipeSnapshotSource {
                 })??;
             decode_daemon_snapshot_bytes(&buf)
         })
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_snapshot_transport_tests {
+    use super::*;
+    use crate::native_host::NativePenEntry;
+
+    #[tokio::test]
+    async fn windows_daemon_snapshot_server_and_named_pipe_source_roundtrip_and_squat_guard() {
+        let state_dir = std::env::temp_dir().join(format!(
+            "hm-win-snap-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pipe_path = crate::config::default_daemon_socket_path(&state_dir);
+        assert_eq!(check_daemon_socket_status(&pipe_path), (false, None));
+
+        let snap1 = NativeHostSnapshot::v2(vec![
+            NativePenEntry::new("alpha", "pens.example", 54321, true).expect("entry"),
+        ]);
+        let srv = DaemonSnapshotServer::bind(pipe_path.clone(), snap1.clone())
+            .expect("bind Windows snapshot pipe");
+
+        // Second bind on exact same pipe name MUST fail closed with explicit PipeAlreadyHeld message!
+        let squat_err = DaemonSnapshotServer::bind(pipe_path.clone(), snap1.clone())
+            .expect_err("duplicate bind must fail closed");
+        assert!(
+            squat_err
+                .to_string()
+                .contains("pipe name already held by another user or process"),
+            "unexpected squat error: {squat_err}"
+        );
+
+        let pipe_for_probe = pipe_path.clone();
+        let (ready, detail) =
+            tokio::task::spawn_blocking(move || check_daemon_socket_status(&pipe_for_probe))
+                .await
+                .unwrap();
+        assert!(ready, "live verified Windows snapshot pipe must be ready (err={detail:?})");
+        assert!(detail.is_none());
+
+        let client = NamedPipeSnapshotSource::new(pipe_path.to_string_lossy().into_owned());
+        let got1 = client.fetch_snapshot().await.expect("fetch snap1");
+        assert_eq!(got1, snap1);
+
+        let mut snap2 = NativeHostSnapshot::v2(vec![]);
+        snap2.psl_listed = true;
+        srv.publish(snap2.clone()).expect("publish snap2");
+        let got2 = client.fetch_snapshot().await.expect("fetch snap2");
+        assert_eq!(got2, snap2);
+
+        srv.shutdown().await;
+        assert_eq!(check_daemon_socket_status(&pipe_path), (false, None));
     }
 }
 

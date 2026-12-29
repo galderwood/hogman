@@ -12,8 +12,8 @@ Agent operating map for `galderwood/hogman` (Hogman V2 client, host daemon, exte
 
 ## Local tests
 
-- Run `deploy/run-tests.sh pr` before opening any PR into `dev` (`--list` to inspect suites, `--suite <name>` to filter, `--verbose` for full logs).
-- CI runs on `dev -> main` release PRs (not PRs into `dev`), so local `deploy/run-tests.sh pr` is mandatory.
+- **Routine `dev` PRs (targeted local checks):** Run fast invariant suites (`deploy/run-tests.sh pr --suite diff-guards --suite changelog-check --suite s1-crate-boundary --suite rust-clippy`) plus targeted `cargo test -p <changed-crates> --locked` for the crates you touched (and native Windows tests when touching Windows code). Avoid burning 8+ minutes re-running the entire workspace test suite on single-block `dev` PRs unless the change is workspace-wide.
+- **`dev -> main` release PRs (full gate):** Run the full `deploy/run-tests.sh pr` (`--list` to inspect suites, `--verbose` for full logs) before cutting a release PR; CI runs full checks on `dev -> main`.
 - Run `deploy/run-tests.sh full` for extended checks (`quint`, `cargo-deny`, `ios-check`, `sidecar-check`), or `deploy/run-tests.sh formal` for Quint only.
   - Prereqs for `full`/`formal`: `(cd formal && npm ci --ignore-scripts --no-audit --no-fund)`, `cargo-deny`, Docker buildx, `rustup target add aarch64-apple-ios`.
 
@@ -28,8 +28,10 @@ Agent operating map for `galderwood/hogman` (Hogman V2 client, host daemon, exte
 
 ## `@hogman` -> `@farmer` integration handoff
 
-- **`@hogman` owns:** design -> build -> local green (`deploy/run-tests.sh pr`) -> open PR into `dev` with the handoff contract below, then stop.
-- **`@farmer` owns:** read contract -> CI -> rebase -> gate verification -> merge -> release.
+- **Cohesive block PRs:** Land one cohesive PR per self-contained feature block instead of slicing a single feature into 3–4 serial micro-PRs. Split out a separate PR only when a `CODEOWNERS` path (`/.github/`, `/deploy/`, `/deny.toml`, `/formal/`, `/SECURITY.md`) requires isolated approval.
+- **Continuous `dev` merges, releases on demand:** Merge finished blocks continuously to `dev` and build dev binaries for testing against the dev server as needed. Hold formal `dev -> main` binary releases until explicitly requested by the maintainer.
+- **`@hogman` owns:** design -> build -> targeted local green -> open cohesive PR into `dev` with the handoff contract below, then stop.
+- **`@farmer` owns:** read contract -> CI -> rebase -> gate verification -> merge to `dev` (and cut `dev -> main` releases only when requested).
 - **2-round stall / bounce exit:** if CI or fix rounds fail twice without shrinking the error count, stop editing code and escalate with the exact failure output instead of spinning.
 - **Subagent fan-out:** pre-declare join mode (`ALL` for builds/tests, `SETTLED` for research/audits) and disjoint file ownership before spawning parallel workers.
 
@@ -42,7 +44,7 @@ done_when:
 rejected:
   - "<explicitly out-of-scope alternative or non-goal>"
 gates:
-  - "deploy/run-tests.sh pr"
+  - "targeted cargo test + clippy + s1-crate-boundary + diff-guards (full deploy/run-tests.sh pr on release PRs)"
 evidence:
   - "<command>: PASS (<summary>)"
 ```

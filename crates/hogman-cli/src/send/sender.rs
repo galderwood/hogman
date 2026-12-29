@@ -18,7 +18,6 @@
 
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
-use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -44,13 +43,15 @@ use hogman_net::transport::PeerConnection;
 use hogman_net::NetError;
 
 use crate::daemon::{DaemonEvent, DaemonEventBus};
+#[cfg(unix)]
 use crate::state::{unix_o_nofollow, unix_o_nonblock};
 
 use super::{
     DEFAULT_OFFER_TIMEOUT_SECS, MAX_OFFER_TIMEOUT_SECS, MIN_OFFER_TIMEOUT_SECS,
     PROGRESS_EMIT_INTERVAL, TransferIpcStreamEvent, format_direct_barrier_timeout_error,
     format_handshake_timeout_error, format_mid_transfer_direct_loss_error,
-    format_send_disabled_by_peer_error, transfer_kind_str,
+    format_send_disabled_by_peer_error, is_cap_reparse_point, is_std_reparse_point,
+    set_windows_open_no_reparse, transfer_kind_str,
 };
 
 const MAX_PREFLIGHT_OFFENDING_DISPLAY: usize = 50;
@@ -96,6 +97,122 @@ pub struct OutboundSendOutcome {
 
 fn is_auto_skipped_macos_metadata(name: &str) -> bool {
     name == ".DS_Store" || name.starts_with("._")
+}
+
+fn is_unsupported_special_file(ft: &std::fs::FileType) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        ft.is_fifo() || ft.is_socket() || ft.is_block_device() || ft.is_char_device()
+    }
+    #[cfg(not(unix))]
+    {
+        !ft.is_file() && !ft.is_dir() && !ft.is_symlink()
+    }
+}
+
+fn open_source_nofollow(path: &Path, is_dir: bool) -> std::io::Result<std::fs::File> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let _ = is_dir;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(unix_o_nofollow() | unix_o_nonblock())
+            .open(path)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut flags = super::WIN_FILE_FLAG_OPEN_REPARSE_POINT;
+        if is_dir {
+            flags |= super::WIN_FILE_FLAG_BACKUP_SEMANTICS;
+        }
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(flags)
+            .open(path)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = is_dir;
+        std::fs::OpenOptions::new().read(true).open(path)
+    }
+}
+
+/// On Windows, resolves and verifies the real long filename of `path` (rejecting trailing `.`/` `
+/// and 8.3 short aliases such as `SSH~1` that could otherwise bypass dotfile rejection).
+#[cfg(windows)]
+fn resolve_verified_windows_send_root_name(path: &Path) -> anyhow::Result<String> {
+    let raw_str = path.to_string_lossy();
+    let trimmed_sep = raw_str.trim_end_matches(['\\', '/']);
+    let raw_leaf = trimmed_sep
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(trimmed_sep);
+    if raw_leaf.ends_with('.') || raw_leaf.ends_with(' ') {
+        bail!(
+            "cannot send '{}': path segment {:?} has trailing dot or space",
+            path.display(),
+            raw_leaf
+        );
+    }
+
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let canon = std::fs::canonicalize(&abs)
+        .with_context(|| format!("cannot resolve path '{}'", path.display()))?;
+    let canon_name = canon
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "cannot send '{}': path has no valid UTF-8 file or folder name",
+                path.display()
+            )
+        })?
+        .to_owned();
+
+    // Match the caller-supplied leaf (when present and not `.`/`..`) against the parent's real
+    // long entry names from `read_dir` (which returns `cFileName`, never 8.3 `cAlternateFileName`)
+    // so an 8.3 short alias like `SSH~1` cannot masquerade as a non-dotfile!
+    if let (Some(parent), Some(raw_os)) = (abs.parent(), abs.file_name())
+        && let Some(raw_name) = raw_os.to_str()
+        && raw_name != "."
+        && raw_name != ".."
+        && let Ok(entries) = std::fs::read_dir(parent)
+    {
+        let mut matched_real: Option<String> = None;
+        for entry in entries.flatten() {
+            if let Some(long_name) = entry.file_name().to_str()
+                && long_name.to_lowercase() == raw_name.to_lowercase()
+            {
+                matched_real = Some(long_name.to_owned());
+                break;
+            }
+        }
+        let Some(real_name) = matched_real else {
+            bail!(
+                "cannot send '{}': leaf {:?} does not match a real long filename (8.3 short-name aliases are rejected)",
+                path.display(),
+                raw_name
+            );
+        };
+        if !real_name.eq_ignore_ascii_case(&canon_name) {
+            bail!(
+                "cannot send '{}': resolved filename {:?} differs from canonical name {:?}",
+                path.display(),
+                real_name,
+                canon_name
+            );
+        }
+        return Ok(real_name);
+    }
+
+    Ok(canon_name)
 }
 
 fn hash_std_file_prefix_or_full(
@@ -190,9 +307,11 @@ fn walk_folder_confined(
         };
         let ft = meta.file_type();
 
-        // Check symlinks BEFORE macOS metadata skip so a symlink named `.DS_Store` is NEVER skipped!
-        if ft.is_symlink() {
-            acc.offending.push(format!("{child_rel} (symlink)"));
+        // Check symlinks and Windows reparse points (junctions, mount points, symlinks)
+        // BEFORE macOS metadata skip so a symlink/reparse point named `.DS_Store` is NEVER skipped!
+        if ft.is_symlink() || is_cap_reparse_point(&meta) {
+            acc.offending
+                .push(format!("{child_rel} (symlink/reparse point)"));
             continue;
         }
 
@@ -262,7 +381,10 @@ fn walk_folder_confined(
                 continue;
             }
             let remaining = MAX_TOTAL_TRANSFER_BYTES.saturating_sub(acc.total_bytes);
-            let mut file = match dir.open(name) {
+            let mut open_opts = cap_std::fs::OpenOptions::new();
+            open_opts.read(true);
+            set_windows_open_no_reparse(&mut open_opts);
+            let mut file = match dir.open_with(name, &open_opts) {
                 Ok(f) => f,
                 Err(err) => {
                     acc.offending
@@ -271,7 +393,7 @@ fn walk_folder_confined(
                 }
             };
             let fmeta = file.metadata()?;
-            if !fmeta.is_file() {
+            if !fmeta.is_file() || is_cap_reparse_point(&fmeta) {
                 acc.offending
                     .push(format!("{child_rel} (not a regular file)"));
                 continue;
@@ -293,40 +415,51 @@ fn walk_folder_confined(
     Ok(had_any_included_child)
 }
 
-/// Runs strict pre-connect preflight on `<PATH>` (`O_NOFOLLOW | O_NONBLOCK`), computing
+/// Runs strict pre-connect preflight on `<PATH>` (no-follow / no-reparse), computing
 /// BLAKE3 hashes and constructing the validated [`TransferOffer`] + [`TransferManifest`].
 pub fn prepare_send_source(path: &Path) -> anyhow::Result<PreparedSend> {
-    // 1. Inspect with lstat first to reject symlinks explicitly.
+    // 1. Inspect with lstat/symlink_metadata first to reject symlinks & NTFS reparse points.
     let lmeta = std::fs::symlink_metadata(path)
         .with_context(|| format!("cannot access '{}'", path.display()))?;
     let lft = lmeta.file_type();
-    if lft.is_symlink() {
+    if lft.is_symlink() || is_std_reparse_point(&lmeta) {
         bail!(
-            "cannot send '{}': symlinks are not supported by `hogman send`.\nTo preserve symlinks, dotfiles, or POSIX permissions, archive with 'zip' or 'tar' first and send the archive.",
+            "cannot send '{}': symlinks and reparse points are not supported by `hogman send`.\nTo preserve symlinks, dotfiles, or POSIX permissions, archive with 'zip' or 'tar' first and send the archive.",
             path.display()
         );
     }
-    if lft.is_fifo() || lft.is_socket() || lft.is_block_device() || lft.is_char_device() {
+    if is_unsupported_special_file(&lft) {
         bail!(
             "cannot send '{}': special files (FIFOs, sockets, device nodes) are not supported",
             path.display()
         );
     }
 
-    // 2. Extract and validate root filename (strip trailing slashes safely via Path::file_name).
-    let canonical_for_name = if path.file_name().is_none() {
-        std::fs::canonicalize(path)
-            .with_context(|| format!("cannot resolve path '{}'", path.display()))?
-    } else {
-        path.to_path_buf()
+    // 2. Extract and validate root filename (strip trailing slashes safely; on Windows verify
+    //    real long filename against parent `read_dir` + `canonicalize` to block 8.3 short aliases).
+    #[cfg(windows)]
+    let root_name = resolve_verified_windows_send_root_name(path)?;
+    #[cfg(not(windows))]
+    let root_name = {
+        let canonical_for_name = if path.file_name().is_none() {
+            std::fs::canonicalize(path)
+                .with_context(|| format!("cannot resolve path '{}'", path.display()))?
+        } else {
+            path.to_path_buf()
+        };
+        let root_os = canonical_for_name.file_name().ok_or_else(|| {
+            anyhow::anyhow!(
+                "cannot send '{}': path has no valid file or folder name",
+                path.display()
+            )
+        })?;
+        root_os
+            .to_str()
+            .ok_or_else(|| {
+                anyhow::anyhow!("cannot send '{}': name is not valid UTF-8", path.display())
+            })?
+            .to_owned()
     };
-    let root_os = canonical_for_name.file_name().ok_or_else(|| {
-        anyhow::anyhow!("cannot send '{}': path has no valid file or folder name", path.display())
-    })?;
-    let root_name = root_os
-        .to_str()
-        .ok_or_else(|| anyhow::anyhow!("cannot send '{}': name is not valid UTF-8", path.display()))?
-        .to_owned();
     validate_send_root_name(&root_name).map_err(|err| {
         anyhow::anyhow!(
             "cannot send '{}': invalid transfer root name {:?}: {err}",
@@ -335,17 +468,20 @@ pub fn prepare_send_source(path: &Path) -> anyhow::Result<PreparedSend> {
         )
     })?;
 
-    // 3. Open strictly with O_NOFOLLOW | O_NONBLOCK and re-check fstat.
-    let mut opened = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(unix_o_nofollow() | unix_o_nonblock())
-        .open(path)
-        .with_context(|| format!("failed opening '{}' safely (O_NOFOLLOW)", path.display()))?;
+    // 3. Open strictly without following symlinks/reparse points and re-check handle metadata.
+    let mut opened = open_source_nofollow(path, lft.is_dir())
+        .with_context(|| format!("failed opening '{}' safely (no-follow)", path.display()))?;
     let fmeta = opened
         .metadata()
         .with_context(|| format!("failed stating opened handle for '{}'", path.display()))?;
     let fft = fmeta.file_type();
-    if fft.is_fifo() || fft.is_socket() || fft.is_block_device() || fft.is_char_device() {
+    if fft.is_symlink() || is_std_reparse_point(&fmeta) {
+        bail!(
+            "cannot send '{}': symlinks and reparse points are not supported by `hogman send`.",
+            path.display()
+        );
+    }
+    if is_unsupported_special_file(&fft) {
         bail!(
             "cannot send '{}': special files (FIFOs, sockets, device nodes) are not supported",
             path.display()

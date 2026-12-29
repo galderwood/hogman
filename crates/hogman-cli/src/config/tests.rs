@@ -410,11 +410,17 @@ async fn invariant6_non_default_endpoint_notice_and_doctor_visibility() {
 
     let work = TempDirGuard::new("doctor-vis");
     let state_dir = work.path().join("state");
+    #[cfg(unix)]
+    let custom_sock_str = "/tmp/custom-hogman.sock";
+    #[cfg(windows)]
+    let custom_sock_str = r"\\.\pipe\hogman-custom-doctor-test";
+    #[cfg(not(any(unix, windows)))]
+    let custom_sock_str = "/tmp/custom-hogman.sock";
     let custom_cfg = HogmanConfig {
         registry_url: Some("https://custom-reg.hogman.example".to_owned()),
         signup_url: Some("https://custom-signup.hogman.example".to_owned()),
         apex: Some("p.custom.example".to_owned()),
-        socket: Some("/tmp/custom-hogman.sock".to_owned()),
+        socket: Some(custom_sock_str.to_owned()),
         relays: Some(vec!["https://relay-custom.hogman.example".to_owned()]),
         proxy: Some("https://u:SUPERSECRET_PASS@proxy.custom.example:8443".to_owned()),
         ..Default::default()
@@ -427,7 +433,7 @@ async fn invariant6_non_default_endpoint_notice_and_doctor_visibility() {
     assert!(notice.contains("registry_url=https://custom-reg.hogman.example"));
     assert!(notice.contains("signup_url=https://custom-signup.hogman.example"));
     assert!(notice.contains("apex=p.custom.example"));
-    assert!(notice.contains("socket=/tmp/custom-hogman.sock"));
+    assert!(notice.contains(&format!("socket={custom_sock_str}")));
     assert!(notice.contains("relays=https://relay-custom.hogman.example"));
     assert!(notice.contains("proxy=https://***@proxy.custom.example:8443"));
     assert!(
@@ -453,7 +459,7 @@ async fn invariant6_non_default_endpoint_notice_and_doctor_visibility() {
     assert_eq!(ep_check.status, CheckStatus::Warn);
     assert!(ep_check.detail.contains("custom-reg.hogman.example"));
     assert!(ep_check.detail.contains("p.custom.example"));
-    assert!(ep_check.detail.contains("socket=/tmp/custom-hogman.sock"));
+    assert!(ep_check.detail.contains(&format!("socket={custom_sock_str}")));
     assert!(
         ep_check
             .detail
@@ -740,14 +746,34 @@ fn cc14_resolved_daemon_socket_path_honors_custom_config_socket_and_multicall_lo
     let work = TempDirGuard::new("cc14-sock");
     let state_dir = work.path().join("state");
 
-    // 1. Default config resolves to `<state_dir>/daemon.sock`.
+    // 1. Default config resolves to platform default (`<state_dir>/daemon.sock` on Unix;
+    //    `\\.\pipe\hogman-daemon-<32-hex>` on Windows) without creating `state_dir`.
+    let expected_default = default_daemon_socket_path(&state_dir);
     assert_eq!(
         HogmanConfig::default().resolved_daemon_socket_path(&state_dir),
-        state_dir.join("daemon.sock")
+        expected_default
     );
+    #[cfg(unix)]
+    assert_eq!(expected_default, state_dir.join("daemon.sock"));
+    #[cfg(windows)]
+    {
+        let pipe_str = expected_default.to_string_lossy();
+        assert!(
+            pipe_str.starts_with(r"\\.\pipe\hogman-daemon-"),
+            "unexpected Windows default daemon pipe: {pipe_str}"
+        );
+        crate::native_host::validate_windows_pipe_name(&pipe_str)
+            .expect("Windows default daemon pipe name must pass validation");
+    }
 
-    // 2. Custom `config.socket` overrides the default path.
+    // 2. Custom `config.socket` overrides the default path (and Windows rejects non-pipe strings).
+    #[cfg(unix)]
     let custom_sock = work.path().join("custom").join("hogman-custom.sock");
+    #[cfg(windows)]
+    let custom_sock = PathBuf::from(r"\\.\pipe\hogman-custom-test");
+    #[cfg(not(any(unix, windows)))]
+    let custom_sock = work.path().join("custom").join("hogman-custom.sock");
+
     let custom_cfg = HogmanConfig {
         socket: Some(custom_sock.to_string_lossy().into_owned()),
         ..Default::default()
@@ -756,13 +782,24 @@ fn cc14_resolved_daemon_socket_path_honors_custom_config_socket_and_multicall_lo
         custom_cfg.resolved_daemon_socket_path(&state_dir),
         custom_sock
     );
+    #[cfg(windows)]
+    {
+        let bad_win_cfg = HogmanConfig {
+            socket: Some(r"C:\Temp\not-a-pipe.sock".to_owned()),
+            ..Default::default()
+        };
+        assert!(
+            bad_win_cfg.validate(false).is_err(),
+            "Windows config.socket must reject non-named-pipe paths"
+        );
+    }
 
     // 3. `run_native_host_multicall` socket resolution defaults cleanly when config.json/state_dir
     //    is absent without creating files.
     let absent_resolved =
         crate::cli::runtime::resolve_native_host_multicall_socket_path(&state_dir)
             .expect("absent config defaults cleanly");
-    assert_eq!(absent_resolved, state_dir.join("daemon.sock"));
+    assert_eq!(absent_resolved, expected_default);
     assert!(
         !state_dir.exists(),
         "multicall socket resolution must remain read-only when state_dir is absent"

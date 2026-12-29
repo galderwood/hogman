@@ -18,9 +18,10 @@ use hogman_hostd::config::LocalSharesFile;
 use hogman_hostd::ssrf::DialGuard;
 
 use crate::cli::sanitize_cli_display;
-#[cfg(unix)]
-use crate::daemon::{default_ipc_socket_path, is_daemon_lock_held};
-use crate::daemon::{DialBindTarget, LocalDialsFile, default_dials_file_path};
+use crate::daemon::{
+    DialBindTarget, LocalDialsFile, default_dials_file_path, default_ipc_socket_path,
+    is_daemon_lock_held, is_ipc_endpoint_present,
+};
 use crate::ops::{
     default_hostd_pid_path, default_shares_file_path, default_streams_file_path,
     load_verified_host_context_hot_only, load_verified_pen_gmk, signal_hostd_sighup,
@@ -221,13 +222,9 @@ pub async fn apply_manifest_with_io(
         ClientStore::open(state_dir.to_path_buf())?
     };
 
-    // Determine whether `hogman daemon` `ipc.sock` is currently active on Unix.
-    #[cfg(unix)]
+    // Determine whether `hogman daemon` local IPC is currently active.
     let ipc_sock_path = default_ipc_socket_path(state_dir);
-    #[cfg(unix)]
-    let ipc_active = ipc_sock_path.exists() && is_daemon_lock_held(state_dir);
-    #[cfg(not(unix))]
-    let ipc_active = false;
+    let ipc_active = is_daemon_lock_held(state_dir) && is_ipc_endpoint_present(&ipc_sock_path);
 
     // Collect existing dial binds/counts from UNTOUCHED pens (so MAX_PERSISTENT_DIALS_TOTAL = 64
     // and cross-pen bind uniqueness are enforced across the whole machine in Phase 0!).
@@ -517,7 +514,6 @@ async fn apply_single_pen(
     let current_gmk_epoch = ctx.state.gmk_epoch();
 
     // --- Phase 1: Pre-Publish Live Daemon Validation (`ValidatePenConfig`) ---
-    #[cfg(unix)]
     let daemon_ipc_sock = if ipc_active {
         let sock = default_ipc_socket_path(state_dir);
         match crate::daemon::validate_pen_config_via_daemon_ipc(
@@ -558,8 +554,6 @@ async fn apply_single_pen(
     } else {
         None
     };
-    #[cfg(not(unix))]
-    let _ = ipc_active;
 
     // --- Phase 2: Single Idempotent `SignedHostShares` Publish (outside `.state.lock`) ---
     let mut published_seq: Option<u64> = None;
@@ -705,7 +699,6 @@ async fn apply_single_pen(
                 published_seq,
                 &prior_entries_for_rollback,
                 gmk_for_rollback.as_ref(),
-                #[cfg(unix)]
                 daemon_ipc_sock.as_deref(),
                 format!("failed snapshotting shares.json before commit: {err}"),
             )
@@ -727,7 +720,6 @@ async fn apply_single_pen(
                 published_seq,
                 &prior_entries_for_rollback,
                 gmk_for_rollback.as_ref(),
-                #[cfg(unix)]
                 daemon_ipc_sock.as_deref(),
                 format!("failed snapshotting streams.json before commit: {err}"),
             )
@@ -749,7 +741,6 @@ async fn apply_single_pen(
                 published_seq,
                 &prior_entries_for_rollback,
                 gmk_for_rollback.as_ref(),
-                #[cfg(unix)]
                 daemon_ipc_sock.as_deref(),
                 format!("failed snapshotting dials.json before commit: {err}"),
             )
@@ -771,7 +762,6 @@ async fn apply_single_pen(
             published_seq,
             &prior_entries_for_rollback,
             gmk_for_rollback.as_ref(),
-            #[cfg(unix)]
             daemon_ipc_sock.as_deref(),
             injected_err.clone(),
         )
@@ -793,7 +783,6 @@ async fn apply_single_pen(
                 published_seq,
                 &prior_entries_for_rollback,
                 gmk_for_rollback.as_ref(),
-                #[cfg(unix)]
                 daemon_ipc_sock.as_deref(),
                 format!("failed serializing dials.json: {err}"),
             )
@@ -815,7 +804,6 @@ async fn apply_single_pen(
                 published_seq,
                 &prior_entries_for_rollback,
                 gmk_for_rollback.as_ref(),
-                #[cfg(unix)]
                 daemon_ipc_sock.as_deref(),
                 format!("failed serializing shares.json: {err}"),
             )
@@ -837,7 +825,6 @@ async fn apply_single_pen(
                 published_seq,
                 &prior_entries_for_rollback,
                 gmk_for_rollback.as_ref(),
-                #[cfg(unix)]
                 daemon_ipc_sock.as_deref(),
                 format!("failed serializing streams.json: {err}"),
             )
@@ -991,7 +978,6 @@ async fn apply_single_pen(
                 published_seq,
                 &prior_entries_for_rollback,
                 gmk_for_rollback.as_ref(),
-                #[cfg(unix)]
                 daemon_ipc_sock.as_deref(),
                 format!("Phase 3 local commit failed: {err}"),
             )
@@ -1000,38 +986,38 @@ async fn apply_single_pen(
     };
 
     // --- Platform Reload Dispatch ---
+    if let Some(ref sock) = daemon_ipc_sock {
+        if let Err(reload_err) =
+            crate::daemon::reload_pen_config_via_daemon_ipc(sock, gid.to_hex()).await
+        {
+            return run_phase3_rollback(
+                store,
+                &ctx,
+                &shares_path,
+                &streams_path,
+                &dials_path,
+                prev_shares_bytes.as_deref(),
+                prev_streams_bytes.as_deref(),
+                prev_dials_bytes.as_deref(),
+                published_seq,
+                &prior_entries_for_rollback,
+                gmk_for_rollback.as_ref(),
+                Some(sock.as_path()),
+                format!("hogman daemon ReloadPenConfig failed: {reload_err}"),
+            )
+            .await;
+        }
+        return ApplyPenOutcome {
+            pen_slug,
+            status: ApplyPenStatus::Applied,
+            message: "applied (reloaded hogman daemon)".to_owned(),
+            published_seq: committed_seq,
+            registry_ahead: false,
+        };
+    }
+
     #[cfg(unix)]
     {
-        if let Some(ref sock) = daemon_ipc_sock {
-            if let Err(reload_err) =
-                crate::daemon::reload_pen_config_via_daemon_ipc(sock, gid.to_hex()).await
-            {
-                return run_phase3_rollback(
-                    store,
-                    &ctx,
-                    &shares_path,
-                    &streams_path,
-                    &dials_path,
-                    prev_shares_bytes.as_deref(),
-                    prev_streams_bytes.as_deref(),
-                    prev_dials_bytes.as_deref(),
-                    published_seq,
-                    &prior_entries_for_rollback,
-                    gmk_for_rollback.as_ref(),
-                    Some(sock.as_path()),
-                    format!("hogman daemon ReloadPenConfig failed: {reload_err}"),
-                )
-                .await;
-            }
-            return ApplyPenOutcome {
-                pen_slug,
-                status: ApplyPenStatus::Applied,
-                message: "applied (reloaded hogman daemon)".to_owned(),
-                published_seq: committed_seq,
-                registry_ahead: false,
-            };
-        }
-
         if ctx.plan.standalone_hostd.is_some() {
             // Standalone hogman-hostd has no control socket: signal via live-flock SIGHUP,
             // NEVER report "applied", and exit non-zero (`@swinherd` `#6204` #1b).
@@ -1071,7 +1057,7 @@ async fn apply_single_pen(
         ApplyPenOutcome {
             pen_slug,
             status: ApplyPenStatus::Applied,
-            message: "saved; daemon watcher will reload".to_owned(),
+            message: "saved; no running hogman daemon found — nothing has reloaded these changes yet".to_owned(),
             published_seq: committed_seq,
             registry_ahead: false,
         }
@@ -1091,7 +1077,7 @@ async fn run_phase3_rollback(
     published_seq: Option<u64>,
     prior_entries: &[HostShareEntry],
     gmk_for_rollback: Option<&hogman_dag::Gmk>,
-    #[cfg(unix)] daemon_ipc_sock: Option<&Path>,
+    daemon_ipc_sock: Option<&Path>,
     cause: String,
 ) -> ApplyPenOutcome {
     let pen_slug = ctx.plan.pen_slug.clone();
@@ -1116,7 +1102,6 @@ async fn run_phase3_rollback(
         );
     }
 
-    #[cfg(unix)]
     if let Some(sock) = daemon_ipc_sock {
         let _ = crate::daemon::reload_pen_config_via_daemon_ipc(sock, gid.to_hex()).await;
     }

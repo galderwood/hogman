@@ -2,21 +2,23 @@
 //! - Strict `TransferManifest` verification (`manifest_blake3`, counts, sums, NFC + Unicode 17 casefold)
 //! - Deterministic `.hogman-part-<resume_key_hex>/` staging inside `<dest>` with local BLAKE3 re-hash resume
 //! - Pre-write per-chunk BLAKE3 + hard byte counter + full-file BLAKE3 verification
-//! - Zero execute/setuid bits (`0644` masked by umask for files, `0755` for dirs)
-//! - macOS Gatekeeper `com.apple.quarantine` `fsetxattr` stamping on EVERY regular file FD
-//!   AND on the top-level received directory FD for folder sends (`@swinherd` `#6274`)
-//! - Atomic non-clobbering commit (`hard_link` + unlink for files; `O_EXCL` `create_dir` + rename for folders).
+//! - Zero execute/setuid bits on Unix (`0644` masked by umask for files, `0755` for dirs)
+//! - Platform untrusted-origin stamping BEFORE commit:
+//!   - macOS: `com.apple.quarantine` on every regular file FD AND claimed top-level directory FD
+//!   - Windows: TOCTOU-proof NTFS `:Zone.Identifier` (`ZoneId=3`) MOTW on every regular file handle
+//! - Atomic non-clobbering commit (`hard_link` + unlink for files; `O_EXCL` `create_dir` + rename for folders)
+//! - Strict NTFS open-handle discipline: EVERY open file/dir handle inside staging is explicitly
+//!   dropped BEFORE calling `dest_dir.remove_dir_all(&staging_dir_name)`.
 
 #![forbid(unsafe_code)]
 
 use std::ffi::OsString;
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
-use std::os::fd::{AsFd, BorrowedFd};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, bail};
-use cap_std::fs::{Dir, DirBuilder, DirBuilderExt, OpenOptions, OpenOptionsExt};
+use cap_std::fs::{Dir, DirBuilder, OpenOptions};
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -39,7 +41,9 @@ use super::{
     MAX_COLLISION_SUFFIX, PROGRESS_EMIT_INTERVAL, SEND_MIN_FREE_DISK_HEADROOM_BYTES,
     STAGING_DIR_PREFIX, SendStagingIndexEntry, StagingDirMeta, TransferIpcStreamEvent,
     available_disk_bytes_fd, collision_candidate_name, compute_manifest_content_digest,
-    stamp_quarantine_fd, transfer_kind_str, unix_now_secs, write_staging_dir_meta,
+    is_cap_reparse_point, set_unix_dir_mode, set_unix_open_mode, set_windows_open_no_reparse,
+    stamp_received_dir_quarantine, stamp_received_file_quarantine, transfer_kind_str,
+    unix_now_secs, write_staging_dir_meta,
 };
 
 const MANIFEST_READ_TIMEOUT: Duration = Duration::from_secs(15);
@@ -84,10 +88,28 @@ struct StagedFileResume {
 
 fn create_dir_all_confined(base: &Dir, rel_dir: &str, mode: u32) -> anyhow::Result<()> {
     let mut db = DirBuilder::new();
-    db.recursive(true).mode(mode);
+    db.recursive(true);
+    set_unix_dir_mode(&mut db, mode);
     base.create_dir_with(rel_dir, &db)
         .with_context(|| format!("failed creating confined directory '{rel_dir}'"))?;
     Ok(())
+}
+
+/// Drops the open `staging_dir` directory handle strictly BEFORE calling
+/// `dest_dir.remove_dir_all(staging_dir_name)` so Windows NTFS `RemoveDirectoryW` never fails
+/// with `ERROR_SHARING_VIOLATION` (`os error 32`).
+///
+/// Callers MUST also have dropped any open staged file handles strictly BEFORE invoking this.
+fn drop_and_remove_staging(
+    dest_dir: &Dir,
+    staging_dir: &mut Option<Dir>,
+    staging_dir_name: &str,
+    on_staging_remove: &(dyn Fn(&str) + Send + Sync),
+    resume_key_hex: &str,
+) {
+    let _ = staging_dir.take();
+    let _ = dest_dir.remove_dir_all(staging_dir_name);
+    on_staging_remove(resume_key_hex);
 }
 
 fn ensure_parent_dirs_confined(base: &Dir, rel_file_path: &str) -> anyhow::Result<()> {
@@ -116,13 +138,14 @@ fn inspect_staged_file_for_resume(
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok((None, None)),
         Err(err) => return Err(err.into()),
     };
-    if !meta.is_file() {
-        // Non-regular entry inside staging dir -> fail closed.
+    if !meta.is_file() || is_cap_reparse_point(&meta) {
+        // Non-regular entry or NTFS reparse point inside staging dir -> fail closed.
         bail!("unexpected non-regular staged entry '{rel_path}'");
     }
 
     let mut opts = OpenOptions::new();
     opts.read(true).write(true);
+    set_windows_open_no_reparse(&mut opts);
     let mut file = staging_dir.open_with(rel_path, &opts)?;
     let actual_len = file.metadata()?.len();
     let usable_len = actual_len.min(expected_size);
@@ -294,29 +317,34 @@ pub async fn receive_transfer_body(
     let staging_dir_name = format!("{STAGING_DIR_PREFIX}{resume_key_hex}");
 
     // 2. Open or create `.hogman-part-<resume_key_hex>/` (`0700`) inside confined `dest_dir`.
-    let staging_dir = match open_or_create_staging_dir(params.dest_dir, &staging_dir_name) {
-        Ok(d) => d,
-        Err(err) => {
-            let _ = send_done_aborted(
-                params.conn,
-                params.ctrl_send,
-                params.cancel,
-                params.disk_reservation,
-                params.offer.transfer_id,
-                AbortReason::IoError,
-            )
-            .await;
-            params.conn.close(SEND_CLOSE_CODE_PROTOCOL_ERROR, b"staging dir error");
-            return Err(ReceiveAbortError {
-                reason_token: "io_error",
-                message: format!("failed opening confined staging directory: {err}"),
-                preserve_staging_for_resume: false,
-            });
-        }
-    };
+    //    Held inside `Option<Dir>` so EVERY abort/commit path structurally drops the handle
+    //    strictly BEFORE `dest_dir.remove_dir_all(&staging_dir_name)` (NTFS open-handle invariant).
+    let mut staging_dir: Option<Dir> =
+        match open_or_create_staging_dir(params.dest_dir, &staging_dir_name) {
+            Ok(d) => Some(d),
+            Err(err) => {
+                let _ = send_done_aborted(
+                    params.conn,
+                    params.ctrl_send,
+                    params.cancel,
+                    params.disk_reservation,
+                    params.offer.transfer_id,
+                    AbortReason::IoError,
+                )
+                .await;
+                params
+                    .conn
+                    .close(SEND_CLOSE_CODE_PROTOCOL_ERROR, b"staging dir error");
+                return Err(ReceiveAbortError {
+                    reason_token: "io_error",
+                    message: format!("failed opening confined staging directory: {err}"),
+                    preserve_staging_for_resume: false,
+                });
+            }
+        };
 
     let now_unix = unix_now_secs();
-    let created_at_unix = super::read_staging_dir_meta(&staging_dir)
+    let created_at_unix = super::read_staging_dir_meta(staging_dir.as_ref().expect("staging_dir"))
         .map(|m| m.created_at_unix)
         .unwrap_or(now_unix);
 
@@ -328,7 +356,7 @@ pub async fn receive_transfer_body(
 
     for (idx, entry) in manifest.entries.iter().enumerate() {
         match inspect_staged_file_for_resume(
-            &staging_dir,
+            staging_dir.as_ref().expect("staging_dir"),
             &entry.rel_path,
             entry.size_bytes,
             &entry.file_blake3,
@@ -345,8 +373,13 @@ pub async fn receive_transfer_body(
                 resume_states.push(state_opt);
             }
             Err(err) => {
-                let _ = params.dest_dir.remove_dir_all(&staging_dir_name);
-                (params.on_staging_remove)(&resume_key_hex);
+                drop_and_remove_staging(
+                    params.dest_dir,
+                    &mut staging_dir,
+                    &staging_dir_name,
+                    params.on_staging_remove,
+                    &resume_key_hex,
+                );
                 let _ = send_done_aborted(
                     params.conn,
                     params.ctrl_send,
@@ -356,7 +389,9 @@ pub async fn receive_transfer_body(
                     AbortReason::IoError,
                 )
                 .await;
-                params.conn.close(SEND_CLOSE_CODE_PROTOCOL_ERROR, b"staging corrupt");
+                params
+                    .conn
+                    .close(SEND_CLOSE_CODE_PROTOCOL_ERROR, b"staging corrupt");
                 return Err(ReceiveAbortError {
                     reason_token: "io_error",
                     message: format!("failed inspecting staged partial file: {err}"),
@@ -366,25 +401,38 @@ pub async fn receive_transfer_body(
         }
     }
 
-    // 4. Adjust aggregate disk reservation to remaining bytes after resume and re-check fstatvfs!
+    // 4. Adjust aggregate disk reservation to remaining bytes after resume and re-check free disk!
     let remaining_bytes_needed = params
         .offer
         .total_bytes
         .saturating_sub(total_already_verified);
     let total_aggregate_reserved = params.disk_reservation.update_reserved(remaining_bytes_needed);
-    let avail_bytes = available_disk_bytes_fd(params.dest_dir).map_err(|err| {
-        let _ = params.dest_dir.remove_dir_all(&staging_dir_name);
-        (params.on_staging_remove)(&resume_key_hex);
-        ReceiveAbortError {
-            reason_token: "io_error",
-            message: format!("failed checking free disk space: {err}"),
-            preserve_staging_for_resume: false,
+    let avail_bytes = match available_disk_bytes_fd(params.dest_dir) {
+        Ok(b) => b,
+        Err(err) => {
+            drop_and_remove_staging(
+                params.dest_dir,
+                &mut staging_dir,
+                &staging_dir_name,
+                params.on_staging_remove,
+                &resume_key_hex,
+            );
+            return Err(ReceiveAbortError {
+                reason_token: "io_error",
+                message: format!("failed checking free disk space: {err}"),
+                preserve_staging_for_resume: false,
+            });
         }
-    })?;
+    };
     let required_free = total_aggregate_reserved.saturating_add(SEND_MIN_FREE_DISK_HEADROOM_BYTES);
     if avail_bytes < required_free {
-        let _ = params.dest_dir.remove_dir_all(&staging_dir_name);
-        (params.on_staging_remove)(&resume_key_hex);
+        drop_and_remove_staging(
+            params.dest_dir,
+            &mut staging_dir,
+            &staging_dir_name,
+            params.on_staging_remove,
+            &resume_key_hex,
+        );
         let _ = send_done_aborted(
             params.conn,
             params.ctrl_send,
@@ -418,9 +466,16 @@ pub async fn receive_transfer_body(
         created_at_unix,
         updated_at_unix: now_unix,
     };
-    if let Err(err) = write_staging_dir_meta(&staging_dir, &staging_meta) {
-        let _ = params.dest_dir.remove_dir_all(&staging_dir_name);
-        (params.on_staging_remove)(&resume_key_hex);
+    if let Err(err) =
+        write_staging_dir_meta(staging_dir.as_ref().expect("staging_dir"), &staging_meta)
+    {
+        drop_and_remove_staging(
+            params.dest_dir,
+            &mut staging_dir,
+            &staging_dir_name,
+            params.on_staging_remove,
+            &resume_key_hex,
+        );
         return Err(ReceiveAbortError {
             reason_token: "io_error",
             message: format!("failed writing staging metadata: {err}"),
@@ -459,8 +514,13 @@ pub async fn receive_transfer_body(
         biased;
         _ = params.cancel.cancelled() => {
             params.conn.close(SEND_CLOSE_CODE_REVOKED, b"receive cancelled");
-            let _ = params.dest_dir.remove_dir_all(&staging_dir_name);
-            (params.on_staging_remove)(&resume_key_hex);
+            drop_and_remove_staging(
+                params.dest_dir,
+                &mut staging_dir,
+                &staging_dir_name,
+                params.on_staging_remove,
+                &resume_key_hex,
+            );
             return Err(ReceiveAbortError {
                 reason_token: "cancelled",
                 message: "receive cancelled before data stream".to_owned(),
@@ -476,8 +536,13 @@ pub async fn receive_transfer_body(
                 Ok(Err(err)) => {
                     let preserve = !is_hash_or_protocol_close(params.conn);
                     if !preserve {
-                        let _ = params.dest_dir.remove_dir_all(&staging_dir_name);
-                        (params.on_staging_remove)(&resume_key_hex);
+                        drop_and_remove_staging(
+                            params.dest_dir,
+                            &mut staging_dir,
+                            &staging_dir_name,
+                            params.on_staging_remove,
+                            &resume_key_hex,
+                        );
                     }
                     return Err(ReceiveAbortError {
                         reason_token: if is_direct_loss_close(params.conn) { "direct_loss" } else { "io_error" },
@@ -507,9 +572,17 @@ pub async fn receive_transfer_body(
 
     for (idx, entry) in manifest.entries.iter().enumerate() {
         let file_index = idx as u32;
-        if let Err(err) = ensure_parent_dirs_confined(&staging_dir, &entry.rel_path) {
-            let _ = params.dest_dir.remove_dir_all(&staging_dir_name);
-            (params.on_staging_remove)(&resume_key_hex);
+        if let Err(err) = ensure_parent_dirs_confined(
+            staging_dir.as_ref().expect("staging_dir"),
+            &entry.rel_path,
+        ) {
+            drop_and_remove_staging(
+                params.dest_dir,
+                &mut staging_dir,
+                &staging_dir_name,
+                params.on_staging_remove,
+                &resume_key_hex,
+            );
             return Err(ReceiveAbortError {
                 reason_token: "io_error",
                 message: format!("failed preparing staging parent directory: {err}"),
@@ -543,27 +616,51 @@ pub async fn receive_transfer_body(
                 }
                 other => {
                     peeked_hdr = other;
-                    // Already complete & verified: stamp macOS quarantine on its open FD before commit.
+                    // Already complete & verified: stamp quarantine / Windows MOTW before commit.
                     let mut opts = OpenOptions::new();
                     opts.read(true).write(true);
-                    let f = staging_dir.open_with(&entry.rel_path, &opts).map_err(|err| {
-                        ReceiveAbortError {
-                            reason_token: "io_error",
-                            message: format!("failed opening resumed file for quarantine: {err}"),
-                            preserve_staging_for_resume: false,
-                        }
-                    })?;
-                    stamp_quarantine_fd(f.as_fd(), unix_now_secs().max(0) as u64).map_err(
-                        |err| {
-                            let _ = params.dest_dir.remove_dir_all(&staging_dir_name);
-                            (params.on_staging_remove)(&resume_key_hex);
-                            ReceiveAbortError {
+                    set_windows_open_no_reparse(&mut opts);
+                    let f = match staging_dir
+                        .as_ref()
+                        .expect("staging_dir")
+                        .open_with(&entry.rel_path, &opts)
+                    {
+                        Ok(f) => f,
+                        Err(err) => {
+                            drop_and_remove_staging(
+                                params.dest_dir,
+                                &mut staging_dir,
+                                &staging_dir_name,
+                                params.on_staging_remove,
+                                &resume_key_hex,
+                            );
+                            return Err(ReceiveAbortError {
                                 reason_token: "io_error",
-                                message: format!("failed stamping macOS quarantine xattr: {err}"),
+                                message: format!(
+                                    "failed opening resumed file for quarantine/MOTW: {err}"
+                                ),
                                 preserve_staging_for_resume: false,
-                            }
-                        },
-                    )?;
+                            });
+                        }
+                    };
+                    if let Err(err) =
+                        stamp_received_file_quarantine(&f, unix_now_secs().max(0) as u64)
+                    {
+                        drop(f);
+                        drop_and_remove_staging(
+                            params.dest_dir,
+                            &mut staging_dir,
+                            &staging_dir_name,
+                            params.on_staging_remove,
+                            &resume_key_hex,
+                        );
+                        return Err(ReceiveAbortError {
+                            reason_token: "io_error",
+                            message: format!("failed stamping quarantine/MOTW metadata: {err}"),
+                            preserve_staging_for_resume: false,
+                        });
+                    }
+                    drop(f);
                     files_done += 1;
                     emit_progress(
                         params.event_bus,
@@ -612,8 +709,13 @@ pub async fn receive_transfer_body(
                 params
                     .conn
                     .close(SEND_CLOSE_CODE_HASH_MISMATCH, b"zero-byte hash mismatch");
-                let _ = params.dest_dir.remove_dir_all(&staging_dir_name);
-                (params.on_staging_remove)(&resume_key_hex);
+                drop_and_remove_staging(
+                    params.dest_dir,
+                    &mut staging_dir,
+                    &staging_dir_name,
+                    params.on_staging_remove,
+                    &resume_key_hex,
+                );
                 return Err(ReceiveAbortError {
                     reason_token: "hash_mismatch",
                     message: format!("invalid zero-byte chunk for '{}'", entry.rel_path),
@@ -621,24 +723,46 @@ pub async fn receive_transfer_body(
                 });
             }
             let mut opts = OpenOptions::new();
-            opts.write(true).create(true).truncate(true).mode(0o644);
-            let file = staging_dir
+            opts.write(true).create(true).truncate(true);
+            set_unix_open_mode(&mut opts, 0o644);
+            let file = match staging_dir
+                .as_ref()
+                .expect("staging_dir")
                 .open_with(&entry.rel_path, &opts)
-                .map_err(|err| ReceiveAbortError {
-                    reason_token: "io_error",
-                    message: format!("failed creating empty staged file: {err}"),
-                    preserve_staging_for_resume: false,
-                })?;
-            stamp_quarantine_fd(file.as_fd(), unix_now_secs().max(0) as u64).map_err(|err| {
-                let _ = params.dest_dir.remove_dir_all(&staging_dir_name);
-                (params.on_staging_remove)(&resume_key_hex);
-                ReceiveAbortError {
-                    reason_token: "io_error",
-                    message: format!("failed stamping macOS quarantine xattr: {err}"),
-                    preserve_staging_for_resume: false,
+            {
+                Ok(f) => f,
+                Err(err) => {
+                    drop_and_remove_staging(
+                        params.dest_dir,
+                        &mut staging_dir,
+                        &staging_dir_name,
+                        params.on_staging_remove,
+                        &resume_key_hex,
+                    );
+                    return Err(ReceiveAbortError {
+                        reason_token: "io_error",
+                        message: format!("failed creating empty staged file: {err}"),
+                        preserve_staging_for_resume: false,
+                    });
                 }
-            })?;
+            };
+            if let Err(err) = stamp_received_file_quarantine(&file, unix_now_secs().max(0) as u64) {
+                drop(file);
+                drop_and_remove_staging(
+                    params.dest_dir,
+                    &mut staging_dir,
+                    &staging_dir_name,
+                    params.on_staging_remove,
+                    &resume_key_hex,
+                );
+                return Err(ReceiveAbortError {
+                    reason_token: "io_error",
+                    message: format!("failed stamping quarantine/MOTW metadata: {err}"),
+                    preserve_staging_for_resume: false,
+                });
+            }
             let _ = file.sync_data();
+            drop(file);
             files_done += 1;
             emit_progress(
                 params.event_bus,
@@ -655,36 +779,74 @@ pub async fn receive_transfer_body(
             continue;
         }
 
-        // Open non-empty regular file (`0644` masked by umask, ZERO execute/setuid bits!).
+        // Open non-empty regular file (`0644` masked by umask on Unix, ZERO execute/setuid bits!).
         let (mut expected_chunk, mut bytes_written, mut file_hasher, mut file) =
             if let Some(st) = file_resume {
                 let mut opts = OpenOptions::new();
-                opts.read(true).write(true).create(true).mode(0o644);
-                let mut f = staging_dir
+                opts.read(true).write(true).create(true);
+                set_unix_open_mode(&mut opts, 0o644);
+                let mut f = match staging_dir
+                    .as_ref()
+                    .expect("staging_dir")
                     .open_with(&entry.rel_path, &opts)
-                    .map_err(|err| ReceiveAbortError {
-                        reason_token: "io_error",
-                        message: format!("failed opening staged file for resume: {err}"),
-                        preserve_staging_for_resume: false,
-                    })?;
-                f.seek(SeekFrom::Start(st.verified_bytes)).map_err(|err| {
-                    ReceiveAbortError {
+                {
+                    Ok(f) => f,
+                    Err(err) => {
+                        drop_and_remove_staging(
+                            params.dest_dir,
+                            &mut staging_dir,
+                            &staging_dir_name,
+                            params.on_staging_remove,
+                            &resume_key_hex,
+                        );
+                        return Err(ReceiveAbortError {
+                            reason_token: "io_error",
+                            message: format!("failed opening staged file for resume: {err}"),
+                            preserve_staging_for_resume: false,
+                        });
+                    }
+                };
+                if let Err(err) = f.seek(SeekFrom::Start(st.verified_bytes)) {
+                    drop(f);
+                    drop_and_remove_staging(
+                        params.dest_dir,
+                        &mut staging_dir,
+                        &staging_dir_name,
+                        params.on_staging_remove,
+                        &resume_key_hex,
+                    );
+                    return Err(ReceiveAbortError {
                         reason_token: "io_error",
                         message: format!("failed seeking resumed staged file: {err}"),
                         preserve_staging_for_resume: false,
-                    }
-                })?;
+                    });
+                }
                 (st.verified_chunks, st.verified_bytes, st.hasher, f)
             } else {
                 let mut opts = OpenOptions::new();
-                opts.write(true).create(true).truncate(true).mode(0o644);
-                let f = staging_dir
+                opts.write(true).create(true).truncate(true);
+                set_unix_open_mode(&mut opts, 0o644);
+                let f = match staging_dir
+                    .as_ref()
+                    .expect("staging_dir")
                     .open_with(&entry.rel_path, &opts)
-                    .map_err(|err| ReceiveAbortError {
-                        reason_token: "io_error",
-                        message: format!("failed creating staged file: {err}"),
-                        preserve_staging_for_resume: false,
-                    })?;
+                {
+                    Ok(f) => f,
+                    Err(err) => {
+                        drop_and_remove_staging(
+                            params.dest_dir,
+                            &mut staging_dir,
+                            &staging_dir_name,
+                            params.on_staging_remove,
+                            &resume_key_hex,
+                        );
+                        return Err(ReceiveAbortError {
+                            reason_token: "io_error",
+                            message: format!("failed creating staged file: {err}"),
+                            preserve_staging_for_resume: false,
+                        });
+                    }
+                };
                 (0u32, 0u64, blake3::Hasher::new(), f)
             };
 
@@ -704,9 +866,13 @@ pub async fn receive_transfer_body(
                     Err(mut abort) => {
                         if abort.preserve_staging_for_resume {
                             let _ = file.sync_data();
+                            drop(file);
                             staging_meta.verified_bytes = total_bytes_verified;
                             staging_meta.updated_at_unix = unix_now_secs();
-                            let _ = write_staging_dir_meta(&staging_dir, &staging_meta);
+                            let _ = write_staging_dir_meta(
+                                staging_dir.as_ref().expect("staging_dir"),
+                                &staging_meta,
+                            );
                             (params.on_staging_update)(SendStagingIndexEntry {
                                 group_id: group_id_hex.clone(),
                                 sender_peer_id: sender_peer_hex.clone(),
@@ -721,8 +887,13 @@ pub async fn receive_transfer_body(
                             });
                         } else {
                             drop(file);
-                            let _ = params.dest_dir.remove_dir_all(&staging_dir_name);
-                            (params.on_staging_remove)(&resume_key_hex);
+                            drop_and_remove_staging(
+                                params.dest_dir,
+                                &mut staging_dir,
+                                &staging_dir_name,
+                                params.on_staging_remove,
+                                &resume_key_hex,
+                            );
                             abort.preserve_staging_for_resume = false;
                         }
                         return Err(abort);
@@ -731,21 +902,45 @@ pub async fn receive_transfer_body(
             };
 
             // Allow clean restart from chunk 0 on first chunk if sender saw prefix_blake3 mismatch.
-            if first_chunk_for_file && expected_chunk > 0 && hdr.file_index == file_index && hdr.chunk_index == 0 {
+            if first_chunk_for_file
+                && expected_chunk > 0
+                && hdr.file_index == file_index
+                && hdr.chunk_index == 0
+            {
                 total_bytes_verified = total_bytes_verified.saturating_sub(bytes_written);
                 bytes_written = 0;
                 expected_chunk = 0;
                 file_hasher = blake3::Hasher::new();
-                file.set_len(0).map_err(|err| ReceiveAbortError {
-                    reason_token: "io_error",
-                    message: format!("failed truncating staged file on restart: {err}"),
-                    preserve_staging_for_resume: false,
-                })?;
-                file.seek(SeekFrom::Start(0)).map_err(|err| ReceiveAbortError {
-                    reason_token: "io_error",
-                    message: format!("failed seeking staged file on restart: {err}"),
-                    preserve_staging_for_resume: false,
-                })?;
+                if let Err(err) = file.set_len(0) {
+                    drop(file);
+                    drop_and_remove_staging(
+                        params.dest_dir,
+                        &mut staging_dir,
+                        &staging_dir_name,
+                        params.on_staging_remove,
+                        &resume_key_hex,
+                    );
+                    return Err(ReceiveAbortError {
+                        reason_token: "io_error",
+                        message: format!("failed truncating staged file on restart: {err}"),
+                        preserve_staging_for_resume: false,
+                    });
+                }
+                if let Err(err) = file.seek(SeekFrom::Start(0)) {
+                    drop(file);
+                    drop_and_remove_staging(
+                        params.dest_dir,
+                        &mut staging_dir,
+                        &staging_dir_name,
+                        params.on_staging_remove,
+                        &resume_key_hex,
+                    );
+                    return Err(ReceiveAbortError {
+                        reason_token: "io_error",
+                        message: format!("failed seeking staged file on restart: {err}"),
+                        preserve_staging_for_resume: false,
+                    });
+                }
             }
             first_chunk_for_file = false;
 
@@ -769,8 +964,13 @@ pub async fn receive_transfer_body(
                 params
                     .conn
                     .close(SEND_CLOSE_CODE_PROTOCOL_ERROR, b"chunk bounds mismatch");
-                let _ = params.dest_dir.remove_dir_all(&staging_dir_name);
-                (params.on_staging_remove)(&resume_key_hex);
+                drop_and_remove_staging(
+                    params.dest_dir,
+                    &mut staging_dir,
+                    &staging_dir_name,
+                    params.on_staging_remove,
+                    &resume_key_hex,
+                );
                 return Err(ReceiveAbortError {
                     reason_token: "manifest_invalid",
                     message: format!(
@@ -793,9 +993,13 @@ pub async fn receive_transfer_body(
             {
                 if abort.preserve_staging_for_resume {
                     let _ = file.sync_data();
+                    drop(file);
                     staging_meta.verified_bytes = total_bytes_verified;
                     staging_meta.updated_at_unix = unix_now_secs();
-                    let _ = write_staging_dir_meta(&staging_dir, &staging_meta);
+                    let _ = write_staging_dir_meta(
+                        staging_dir.as_ref().expect("staging_dir"),
+                        &staging_meta,
+                    );
                     (params.on_staging_update)(SendStagingIndexEntry {
                         group_id: group_id_hex.clone(),
                         sender_peer_id: sender_peer_hex.clone(),
@@ -810,8 +1014,13 @@ pub async fn receive_transfer_body(
                     });
                 } else {
                     drop(file);
-                    let _ = params.dest_dir.remove_dir_all(&staging_dir_name);
-                    (params.on_staging_remove)(&resume_key_hex);
+                    drop_and_remove_staging(
+                        params.dest_dir,
+                        &mut staging_dir,
+                        &staging_dir_name,
+                        params.on_staging_remove,
+                        &resume_key_hex,
+                    );
                 }
                 return Err(abort);
             }
@@ -832,8 +1041,13 @@ pub async fn receive_transfer_body(
                 params
                     .conn
                     .close(SEND_CLOSE_CODE_HASH_MISMATCH, b"chunk blake3 mismatch");
-                let _ = params.dest_dir.remove_dir_all(&staging_dir_name);
-                (params.on_staging_remove)(&resume_key_hex);
+                drop_and_remove_staging(
+                    params.dest_dir,
+                    &mut staging_dir,
+                    &staging_dir_name,
+                    params.on_staging_remove,
+                    &resume_key_hex,
+                );
                 return Err(ReceiveAbortError {
                     reason_token: "hash_mismatch",
                     message: format!(
@@ -844,15 +1058,21 @@ pub async fn receive_transfer_body(
                 });
             }
 
-            file.write_all(slice).map_err(|err| {
-                let _ = params.dest_dir.remove_dir_all(&staging_dir_name);
-                (params.on_staging_remove)(&resume_key_hex);
-                ReceiveAbortError {
+            if let Err(err) = file.write_all(slice) {
+                drop(file);
+                drop_and_remove_staging(
+                    params.dest_dir,
+                    &mut staging_dir,
+                    &staging_dir_name,
+                    params.on_staging_remove,
+                    &resume_key_hex,
+                );
+                return Err(ReceiveAbortError {
                     reason_token: "io_error",
                     message: format!("failed writing verified chunk to staging: {err}"),
                     preserve_staging_for_resume: false,
-                }
-            })?;
+                });
+            }
             file_hasher.update(slice);
             bytes_written += expected_len as u64;
             expected_chunk = expected_chunk.saturating_add(1);
@@ -890,8 +1110,13 @@ pub async fn receive_transfer_body(
             params
                 .conn
                 .close(SEND_CLOSE_CODE_HASH_MISMATCH, b"file blake3 mismatch");
-            let _ = params.dest_dir.remove_dir_all(&staging_dir_name);
-            (params.on_staging_remove)(&resume_key_hex);
+            drop_and_remove_staging(
+                params.dest_dir,
+                &mut staging_dir,
+                &staging_dir_name,
+                params.on_staging_remove,
+                &resume_key_hex,
+            );
             return Err(ReceiveAbortError {
                 reason_token: "hash_mismatch",
                 message: format!("final file BLAKE3 mismatch on '{}'", entry.rel_path),
@@ -899,8 +1124,10 @@ pub async fn receive_transfer_body(
             });
         }
 
-        // Stamp macOS `com.apple.quarantine` directly on the open regular file FD BEFORE commit!
-        if let Err(err) = stamp_quarantine_fd(file.as_fd(), unix_now_secs().max(0) as u64) {
+        // Stamp platform untrusted-origin metadata (macOS `com.apple.quarantine` or Windows
+        // TOCTOU-proof NTFS `:Zone.Identifier` `ZoneId=3` MOTW) directly on the open file handle
+        // strictly BEFORE commit!
+        if let Err(err) = stamp_received_file_quarantine(&file, unix_now_secs().max(0) as u64) {
             drop(file);
             let _ = send_done_aborted(
                 params.conn,
@@ -914,12 +1141,17 @@ pub async fn receive_transfer_body(
             params
                 .conn
                 .close(SEND_CLOSE_CODE_PROTOCOL_ERROR, b"quarantine stamp failed");
-            let _ = params.dest_dir.remove_dir_all(&staging_dir_name);
-            (params.on_staging_remove)(&resume_key_hex);
+            drop_and_remove_staging(
+                params.dest_dir,
+                &mut staging_dir,
+                &staging_dir_name,
+                params.on_staging_remove,
+                &resume_key_hex,
+            );
             return Err(ReceiveAbortError {
                 reason_token: "io_error",
                 message: format!(
-                    "failed stamping macOS com.apple.quarantine on '{}': {err}",
+                    "failed stamping quarantine/MOTW metadata on '{}': {err}",
                     entry.rel_path
                 ),
                 preserve_staging_for_resume: false,
@@ -928,8 +1160,13 @@ pub async fn receive_transfer_body(
 
         if let Err(err) = file.sync_data() {
             drop(file);
-            let _ = params.dest_dir.remove_dir_all(&staging_dir_name);
-            (params.on_staging_remove)(&resume_key_hex);
+            drop_and_remove_staging(
+                params.dest_dir,
+                &mut staging_dir,
+                &staging_dir_name,
+                params.on_staging_remove,
+                &resume_key_hex,
+            );
             return Err(ReceiveAbortError {
                 reason_token: "io_error",
                 message: format!("failed syncing staged file: {err}"),
@@ -974,8 +1211,13 @@ pub async fn receive_transfer_body(
         params
             .conn
             .close(SEND_CLOSE_CODE_PROTOCOL_ERROR, b"trailing data bytes");
-        let _ = params.dest_dir.remove_dir_all(&staging_dir_name);
-        (params.on_staging_remove)(&resume_key_hex);
+        drop_and_remove_staging(
+            params.dest_dir,
+            &mut staging_dir,
+            &staging_dir_name,
+            params.on_staging_remove,
+            &resume_key_hex,
+        );
         return Err(ReceiveAbortError {
             reason_token: "manifest_invalid",
             message: "sender transmitted trailing bytes beyond declared manifest".to_owned(),
@@ -983,11 +1225,20 @@ pub async fn receive_transfer_body(
         });
     }
 
-    // 9. Create declared empty directories inside staging (`0755` masked by umask).
+    // 9. Create declared empty directories inside staging (`0755` masked by umask on Unix).
     for empty_dir in &manifest.empty_dirs {
-        if let Err(err) = create_dir_all_confined(&staging_dir, empty_dir, 0o755) {
-            let _ = params.dest_dir.remove_dir_all(&staging_dir_name);
-            (params.on_staging_remove)(&resume_key_hex);
+        if let Err(err) = create_dir_all_confined(
+            staging_dir.as_ref().expect("staging_dir"),
+            empty_dir,
+            0o755,
+        ) {
+            drop_and_remove_staging(
+                params.dest_dir,
+                &mut staging_dir,
+                &staging_dir_name,
+                params.on_staging_remove,
+                &resume_key_hex,
+            );
             return Err(ReceiveAbortError {
                 reason_token: "io_error",
                 message: format!("failed creating empty directory '{empty_dir}': {err}"),
@@ -997,18 +1248,22 @@ pub async fn receive_transfer_body(
     }
 
     // 10. Atomic non-clobbering commit inside confined `dest_dir` (+ macOS directory FD quarantine!).
+    //     Pass `staging_dir` BY VALUE so `commit_staged_transfer` drops every open directory handle
+    //     strictly BEFORE calling `dest_dir.remove_dir_all(&staging_dir_name)` on NTFS!
     let (saved_name, collided) = commit_staged_transfer(
         params.dest_dir,
-        &staging_dir,
+        staging_dir.take().expect("staging_dir"),
         &staging_dir_name,
         params.offer.kind,
         &params.offer.root_name,
     )
-    .map_err(|err| {
+    .map_err(|mut err| {
         if err.staging_intact {
-            staging_meta.verified_bytes = total_bytes_verified;
-            staging_meta.updated_at_unix = unix_now_secs();
-            let _ = write_staging_dir_meta(&staging_dir, &staging_meta);
+            if let Some(ref sd) = err.staging_dir {
+                staging_meta.verified_bytes = total_bytes_verified;
+                staging_meta.updated_at_unix = unix_now_secs();
+                let _ = write_staging_dir_meta(sd, &staging_meta);
+            }
             (params.on_staging_update)(SendStagingIndexEntry {
                 group_id: group_id_hex.clone(),
                 sender_peer_id: sender_peer_hex.clone(),
@@ -1022,6 +1277,8 @@ pub async fn receive_transfer_body(
                 updated_at_unix: staging_meta.updated_at_unix,
             });
         } else {
+            // Ensure any returned staging handle is dropped BEFORE NTFS RemoveDirectoryW.
+            drop(err.staging_dir.take());
             let _ = params.dest_dir.remove_dir_all(&staging_dir_name);
             (params.on_staging_remove)(&resume_key_hex);
         }
@@ -1090,13 +1347,13 @@ pub async fn receive_transfer_body(
 
 fn open_or_create_staging_dir(dest_dir: &Dir, staging_dir_name: &str) -> anyhow::Result<Dir> {
     let mut db = DirBuilder::new();
-    db.mode(0o700);
+    set_unix_dir_mode(&mut db, 0o700);
     match dest_dir.create_dir_with(staging_dir_name, &db) {
         Ok(()) => {}
         Err(err) if err.kind() == ErrorKind::AlreadyExists => {
             let meta = dest_dir.symlink_metadata(staging_dir_name)?;
-            if !meta.is_dir() {
-                bail!("existing staging path '{staging_dir_name}' is not a directory");
+            if !meta.is_dir() || is_cap_reparse_point(&meta) {
+                bail!("existing staging path '{staging_dir_name}' is not a regular directory");
             }
         }
         Err(err) => return Err(err.into()),
@@ -1107,10 +1364,15 @@ fn open_or_create_staging_dir(dest_dir: &Dir, staging_dir_name: &str) -> anyhow:
 
 /// Structured failure returned by [`commit_staged_transfer`] indicating whether staging
 /// remained cleanly intact for verified resume after rolling back any partial folder moves.
+///
+/// When `staging_intact == true`, `staging_dir` is returned so the caller can persist `.meta.json`;
+/// when `staging_intact == false`, every open handle inside staging has ALREADY been dropped so
+/// the caller can safely execute `dest_dir.remove_dir_all(staging_dir_name)` on Windows NTFS.
 #[derive(Debug)]
 pub(crate) struct CommitTransferError {
     pub(crate) message: String,
     pub(crate) staging_intact: bool,
+    pub(crate) staging_dir: Option<Dir>,
 }
 
 impl std::fmt::Display for CommitTransferError {
@@ -1121,17 +1383,18 @@ impl std::fmt::Display for CommitTransferError {
 
 impl std::error::Error for CommitTransferError {}
 
-/// Performs atomic non-clobbering finalization inside confined `dest_dir`:
+/// Performs atomic non-clobbering finalization inside confined `dest_dir`, consuming `staging_dir`
+/// by value so every open directory handle is strictly dropped BEFORE `remove_dir_all`:
 /// - `File`: atomic `hard_link` loop (`EEXIST` -> `stem (1).ext`, ..., `stem (999).ext`) +
-///   unlink staging file + remove staging dir.
+///   unlink staging file + `drop(staging_dir)` + remove staging dir.
 /// - `Folder`: atomic `create_dir` (`O_EXCL` loop -> `<name>`, `<name> (1)`, ..., `<name> (999)`)
-///   plus opening the claimed dir FD (`O_NOFOLLOW`), moving staged children in via `rename`
-///   (tracking every moved child and rolling them back into `staged_root` + removing `claimed_dir`
-///   on any partial rename or quarantine failure, `@swinherd` `#6294` Nit 1), stamping macOS
-///   `com.apple.quarantine` directly on the claimed top-level directory FD, and removing staging.
+///   plus opening the claimed dir handle, moving staged children in via `rename` (tracking every
+///   moved child and rolling them back into `staged_root` + removing `claimed_dir` on any partial
+///   rename or quarantine failure, `@swinherd` `#6294` Nit 1), stamping platform directory
+///   quarantine, dropping `claimed_dir`, `staged_root`, and `staging_dir`, and removing staging.
 fn commit_staged_transfer(
     dest_dir: &Dir,
-    staging_dir: &Dir,
+    staging_dir: Dir,
     staging_dir_name: &str,
     kind: TransferKind,
     root_name: &str,
@@ -1143,7 +1406,7 @@ fn commit_staged_transfer(
         kind,
         root_name,
         |staged_root, claimed_dir, child| staged_root.rename(child, claimed_dir, child),
-        |fd| stamp_quarantine_fd(fd, unix_now_secs().max(0) as u64),
+        |dir| stamp_received_dir_quarantine(dir, unix_now_secs().max(0) as u64),
     )
 }
 
@@ -1151,7 +1414,7 @@ fn commit_staged_transfer(
 /// directory-quarantine callbacks so unit tests can inject mid-folder failures cleanly.
 pub(crate) fn commit_staged_transfer_with_ops<FRename, FQuarantine>(
     dest_dir: &Dir,
-    staging_dir: &Dir,
+    staging_dir: Dir,
     staging_dir_name: &str,
     kind: TransferKind,
     root_name: &str,
@@ -1160,7 +1423,7 @@ pub(crate) fn commit_staged_transfer_with_ops<FRename, FQuarantine>(
 ) -> std::result::Result<(String, bool), CommitTransferError>
 where
     FRename: FnMut(&Dir, &Dir, &OsString) -> std::io::Result<()>,
-    FQuarantine: FnMut(BorrowedFd<'_>) -> std::io::Result<()>,
+    FQuarantine: FnMut(&Dir) -> std::io::Result<()>,
 {
     match kind {
         TransferKind::File => {
@@ -1179,6 +1442,7 @@ where
                         return Err(CommitTransferError {
                             message: err.to_string(),
                             staging_intact: true,
+                            staging_dir: Some(staging_dir),
                         });
                     }
                 }
@@ -1189,15 +1453,18 @@ where
                         "exceeded {MAX_COLLISION_SUFFIX} collision suffixes for '{root_name}'"
                     ),
                     staging_intact: true,
+                    staging_dir: Some(staging_dir),
                 });
             };
             let _ = staging_dir.remove_file(root_name);
+            // MUST drop `staging_dir` strictly BEFORE NTFS `RemoveDirectoryW`!
+            drop(staging_dir);
             let _ = dest_dir.remove_dir_all(staging_dir_name);
             Ok((saved_name, collided))
         }
         TransferKind::Folder => {
             let mut db = DirBuilder::new();
-            db.mode(0o755);
+            set_unix_dir_mode(&mut db, 0o755);
             let mut claimed_name = None;
             let mut collided = false;
             for n in 0..=MAX_COLLISION_SUFFIX {
@@ -1213,6 +1480,7 @@ where
                         return Err(CommitTransferError {
                             message: err.to_string(),
                             staging_intact: true,
+                            staging_dir: Some(staging_dir),
                         });
                     }
                 }
@@ -1223,6 +1491,7 @@ where
                         "exceeded {MAX_COLLISION_SUFFIX} collision suffixes for '{root_name}'"
                     ),
                     staging_intact: true,
+                    staging_dir: Some(staging_dir),
                 });
             };
 
@@ -1233,6 +1502,7 @@ where
                     return Err(CommitTransferError {
                         message: format!("failed opening claimed directory '{saved_name}': {err}"),
                         staging_intact: true,
+                        staging_dir: Some(staging_dir),
                     });
                 }
             };
@@ -1243,9 +1513,9 @@ where
             let staged_root = staging_dir.open_dir(root_name).ok();
             let mut moved_children: Vec<OsString> = Vec::new();
             let rollback_claimed_folder =
-                |claimed: Dir, staged: Option<&Dir>, moved: &[OsString]| -> bool {
+                |claimed: Dir, staged: Option<Dir>, moved: &[OsString]| -> bool {
                     let mut all_restored = true;
-                    if let Some(sr) = staged {
+                    if let Some(ref sr) = staged {
                         for child in moved.iter().rev() {
                             if claimed.rename(child, sr, child).is_err() {
                                 all_restored = false;
@@ -1255,21 +1525,38 @@ where
                         all_restored = false;
                     }
                     drop(claimed);
+                    drop(staged);
                     if dest_dir.remove_dir(&saved_name).is_err() {
                         let _ = dest_dir.remove_dir_all(&saved_name);
                     }
                     all_restored
                 };
 
-            if let Some(ref sr) = staged_root {
+            let make_err = |message: String, intact: bool, sd: Dir| -> CommitTransferError {
+                let returned_sd = if intact {
+                    Some(sd)
+                } else {
+                    drop(sd);
+                    None
+                };
+                CommitTransferError {
+                    message,
+                    staging_intact: intact,
+                    staging_dir: returned_sd,
+                }
+            };
+
+            if let Some(sr) = staged_root {
                 let entries = match sr.entries() {
                     Ok(it) => it,
                     Err(err) => {
-                        let intact = rollback_claimed_folder(claimed_dir, Some(sr), &moved_children);
-                        return Err(CommitTransferError {
-                            message: format!("failed listing staged folder '{root_name}': {err}"),
-                            staging_intact: intact,
-                        });
+                        let intact =
+                            rollback_claimed_folder(claimed_dir, Some(sr), &moved_children);
+                        return Err(make_err(
+                            format!("failed listing staged folder '{root_name}': {err}"),
+                            intact,
+                            staging_dir,
+                        ));
                     }
                 };
                 let mut children: Vec<OsString> = Vec::new();
@@ -1279,46 +1566,64 @@ where
                         Err(err) => {
                             let intact =
                                 rollback_claimed_folder(claimed_dir, Some(sr), &moved_children);
-                            return Err(CommitTransferError {
-                                message: format!(
+                            return Err(make_err(
+                                format!(
                                     "failed reading staged folder entry in '{root_name}': {err}"
                                 ),
-                                staging_intact: intact,
-                            });
+                                intact,
+                                staging_dir,
+                            ));
                         }
                     }
                 }
                 children.sort();
                 for child_name in children {
-                    if let Err(err) = rename_child(sr, &claimed_dir, &child_name) {
+                    if let Err(err) = rename_child(&sr, &claimed_dir, &child_name) {
                         let intact =
                             rollback_claimed_folder(claimed_dir, Some(sr), &moved_children);
-                        return Err(CommitTransferError {
-                            message: format!(
+                        return Err(make_err(
+                            format!(
                                 "failed moving staged entry '{}' into '{saved_name}': {err}",
                                 child_name.to_string_lossy()
                             ),
-                            staging_intact: intact,
-                        });
+                            intact,
+                            staging_dir,
+                        ));
                     }
                     moved_children.push(child_name);
                 }
+
+                // Stamp platform directory quarantine directly on the claimed top-level directory
+                // handle (`@swinherd` `#6274`)! Fails closed and rolls back moved children on error.
+                if let Err(err) = stamp_dir_quarantine(&claimed_dir) {
+                    let intact = rollback_claimed_folder(claimed_dir, Some(sr), &moved_children);
+                    return Err(make_err(
+                        format!(
+                            "failed stamping directory quarantine on received directory '{saved_name}': {err}"
+                        ),
+                        intact,
+                        staging_dir,
+                    ));
+                }
+                // MUST drop ALL open handles (`claimed_dir`, `sr`, `staging_dir`) strictly BEFORE
+                // NTFS `RemoveDirectoryW`!
+                drop(claimed_dir);
+                drop(sr);
+            } else {
+                if let Err(err) = stamp_dir_quarantine(&claimed_dir) {
+                    let intact = rollback_claimed_folder(claimed_dir, None, &moved_children);
+                    return Err(make_err(
+                        format!(
+                            "failed stamping directory quarantine on received directory '{saved_name}': {err}"
+                        ),
+                        intact,
+                        staging_dir,
+                    ));
+                }
+                drop(claimed_dir);
             }
 
-            // Stamp macOS `com.apple.quarantine` directly on the claimed top-level directory FD
-            // (`@swinherd` `#6274`)! Fails closed and rolls back moved children on error.
-            if let Err(err) = stamp_dir_quarantine(claimed_dir.as_fd()) {
-                let intact =
-                    rollback_claimed_folder(claimed_dir, staged_root.as_ref(), &moved_children);
-                return Err(CommitTransferError {
-                    message: format!(
-                        "failed stamping macOS com.apple.quarantine on received directory '{saved_name}': {err}"
-                    ),
-                    staging_intact: intact,
-                });
-            }
-            drop(claimed_dir);
-
+            drop(staging_dir);
             let _ = dest_dir.remove_dir_all(staging_dir_name);
             Ok((saved_name, collided))
         }

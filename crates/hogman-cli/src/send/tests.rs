@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{HashMap, HashSet};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
@@ -189,9 +190,12 @@ impl PairHarness {
         let root = unique_temp_root(label);
         let state_dir = root.join("state");
         let dest_dir = root.join("downloads");
-        std::fs::create_dir_all(&state_dir).unwrap();
         std::fs::create_dir_all(&dest_dir).unwrap();
-        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        #[cfg(unix)]
+        {
+            std::fs::create_dir_all(&state_dir).unwrap();
+            std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
 
         let group_id = GroupId([0x77u8; 32]);
         let sender_sk = Ed25519SecretKey::generate().unwrap();
@@ -297,7 +301,8 @@ async fn e2e_default_off_ephemeral_receive_single_file_strips_exec_and_stamps_qu
         .map(|i| (i % 251) as u8)
         .collect();
     std::fs::write(&src_file, &content).unwrap();
-    // Mark source executable (`0755`) to verify execute bits are NEVER propagated!
+    // Mark source executable (`0755`) on Unix to verify execute bits are NEVER propagated!
+    #[cfg(unix)]
     std::fs::set_permissions(&src_file, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     // 1. Default-OFF posture: ALPN_SEND is disabled -> sender fails with actionable hint!
@@ -383,17 +388,20 @@ async fn e2e_default_off_ephemeral_receive_single_file_strips_exec_and_stamps_qu
     assert!(saw_offer_ev, "expected TransferOfferReceived on event bus");
     assert!(saw_completed_ev, "expected TransferCompleted on event bus");
 
-    // Execute / setuid / setgid / sticky bits MUST be stripped (0644 & ~umask)!
-    let mode = std::fs::metadata(&recv_outcome.saved_path)
-        .unwrap()
-        .permissions()
-        .mode();
-    assert_eq!(
-        mode & 0o7111,
-        0,
-        "received file must have zero execute/setuid/setgid/sticky bits, got mode {:o}",
-        mode & 0o7777
-    );
+    // Execute / setuid / setgid / sticky bits MUST be stripped on Unix (`0644 & ~umask`)!
+    #[cfg(unix)]
+    {
+        let mode = std::fs::metadata(&recv_outcome.saved_path)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(
+            mode & 0o7111,
+            0,
+            "received file must have zero execute/setuid/setgid/sticky bits, got mode {:o}",
+            mode & 0o7777
+        );
+    }
 
     // On macOS: verify com.apple.quarantine xattr is stamped on the received file!
     #[cfg(target_os = "macos")]
@@ -403,6 +411,25 @@ async fn e2e_default_off_ephemeral_receive_single_file_strips_exec_and_stamps_qu
         assert!(
             q.starts_with("0081;") && q.ends_with(";Hogman;"),
             "unexpected quarantine xattr value: {q:?}"
+        );
+    }
+
+    // On Windows: verify NTFS `:Zone.Identifier` (`ZoneId=3`) MOTW is written & preserved
+    // across atomic `hard_link` commit AND zero `.hogman-part-*` staging dirs remain!
+    #[cfg(windows)]
+    {
+        let ads_path = format!("{}:Zone.Identifier", recv_outcome.saved_path.display());
+        let ads = std::fs::read(&ads_path)
+            .expect("Windows received file must carry :Zone.Identifier MOTW ADS");
+        assert_eq!(ads.as_slice(), hogman_win_proc::MOTW_ZONE_IDENTIFIER_PAYLOAD);
+        let leftovers: Vec<_> = std::fs::read_dir(&h.dest_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(STAGING_DIR_PREFIX))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "zero .hogman-part-* dirs may remain on NTFS after file commit: {leftovers:?}"
         );
     }
 
@@ -495,6 +522,30 @@ async fn e2e_folder_skips_macos_metadata_preserves_empty_dirs_and_stamps_dir_qua
         }
     }
 
+    // On Windows: verify EVERY regular file inside the committed folder (including 0-byte files)
+    // carries `:Zone.Identifier` (`ZoneId=3`) MOTW AND zero `.hogman-part-*` dirs remain!
+    #[cfg(windows)]
+    {
+        for p in [
+            recv_outcome.saved_path.join("a.txt"),
+            recv_outcome.saved_path.join("nested").join("empty.txt"),
+        ] {
+            let ads_path = format!("{}:Zone.Identifier", p.display());
+            let ads = std::fs::read(&ads_path)
+                .unwrap_or_else(|e| panic!("missing :Zone.Identifier on {}: {e}", p.display()));
+            assert_eq!(ads.as_slice(), hogman_win_proc::MOTW_ZONE_IDENTIFIER_PAYLOAD);
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(&h.dest_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(STAGING_DIR_PREFIX))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "zero .hogman-part-* dirs may remain on NTFS after folder commit: {leftovers:?}"
+        );
+    }
+
     h.shutdown().await;
 }
 
@@ -506,9 +557,37 @@ fn preflight_fails_closed_on_dotfiles_symlinks_and_unicode_casefold_collisions()
     std::fs::write(folder.join(".env"), b"SECRET=1").unwrap();
     std::fs::write(folder.join(".git/config"), b"[core]").unwrap();
     std::fs::write(folder.join("ok.txt"), b"ok").unwrap();
-    std::os::unix::fs::symlink(folder.join("ok.txt"), folder.join("link.txt")).unwrap();
-    // Symlink named `.DS_Store` must STILL be rejected (never skipped!).
-    std::os::unix::fs::symlink(folder.join("ok.txt"), folder.join(".DS_Store")).unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(folder.join("ok.txt"), folder.join("link.txt")).unwrap();
+        // Symlink named `.DS_Store` must STILL be rejected (never skipped!).
+        std::os::unix::fs::symlink(folder.join("ok.txt"), folder.join(".DS_Store")).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        // NTFS directory junctions require zero Administrator/Developer-Mode privilege and test
+        // real Windows `FILE_ATTRIBUTE_REPARSE_POINT` confinement pre-connect!
+        let j_target = root.join("j_target");
+        std::fs::create_dir_all(&j_target).unwrap();
+        for link_name in ["link.txt", ".DS_Store"] {
+            let link_path = folder.join(link_name);
+            let out = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &link_path.to_string_lossy(),
+                    &j_target.to_string_lossy(),
+                ])
+                .output()
+                .expect("run mklink /J");
+            assert!(
+                out.status.success(),
+                "mklink /J failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
 
     let err = prepare_send_source(&folder)
         .expect_err("folder with .env, .git, and symlinks must fail closed pre-connect");
@@ -518,18 +597,23 @@ fn preflight_fails_closed_on_dotfiles_symlinks_and_unicode_casefold_collisions()
     assert!(msg.contains("link.txt"), "expected link.txt in error:\n{msg}");
     assert!(
         msg.contains(".DS_Store") && msg.contains("symlink"),
-        "symlink named .DS_Store must be rejected:\n{msg}"
+        "symlink/reparse point named .DS_Store must be rejected:\n{msg}"
     );
     assert!(
         msg.contains("zip") && msg.contains("tar"),
         "expected zip/tar archive hint:\n{msg}"
     );
 
-    // Direct symlink root must fail closed pre-connect.
+    // Direct symlink/junction root must fail closed pre-connect.
     let err_root_sym = prepare_send_source(&folder.join("link.txt"))
-        .expect_err("root symlink must be rejected");
+        .expect_err("root symlink/reparse point must be rejected");
     assert!(err_root_sym.to_string().contains("symlink"));
 
+    #[cfg(windows)]
+    {
+        let _ = std::fs::remove_dir(folder.join("link.txt"));
+        let _ = std::fs::remove_dir(folder.join(".DS_Store"));
+    }
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -931,6 +1015,9 @@ async fn accept_time_toctou_rejects_revoked_sender_and_kick_purges_paused_stagin
         },
     )
     .unwrap();
+    // Release open staging dir handle before `on_peer_revoked` deletes `paused_dir` (NTFS sharing).
+    drop(cap_stage);
+    drop(cap_dest);
     super::save_send_staging_index(
         &h.state_dir,
         &super::SendStagingIndexFile {
@@ -1070,6 +1157,8 @@ async fn aggregate_in_flight_reserved_bytes_headroom_guard_and_staging_cleanup()
         },
     )
     .unwrap();
+    // Release open staging dir handle before sweeping `old_dir` (NTFS sharing semantics).
+    drop(cap_old);
     let swept = sweep_expired_partials_in_dir(&cap_dest, unix_now_secs());
     assert_eq!(swept, 1);
     assert!(!old_dir.exists());
@@ -1089,17 +1178,45 @@ fn receive_dir_confinement_rejects_root_home_state_dir_dotdirs_and_symlinks() {
     std::fs::create_dir_all(&state_dir).unwrap();
     std::fs::create_dir_all(&dot_dir).unwrap();
     std::fs::create_dir_all(&real_ok).unwrap();
+    #[cfg(unix)]
     std::os::unix::fs::symlink(&real_ok, &symlink_dir).unwrap();
+    #[cfg(windows)]
+    {
+        let out = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &symlink_dir.to_string_lossy(),
+                &real_ok.to_string_lossy(),
+            ])
+            .output()
+            .expect("run mklink /J");
+        assert!(
+            out.status.success(),
+            "mklink /J failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 
+    #[cfg(unix)]
     assert!(open_validated_receive_dir(Path::new("/"), &state_dir).is_err());
+    #[cfg(windows)]
+    assert!(open_validated_receive_dir(Path::new(r"C:\"), &state_dir).is_err());
     if let Some(home) = std::env::var_os("HOME") {
         assert!(open_validated_receive_dir(Path::new(&home), &state_dir).is_err());
+    }
+    #[cfg(windows)]
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        assert!(open_validated_receive_dir(Path::new(&profile), &state_dir).is_err());
     }
     assert!(open_validated_receive_dir(&state_dir, &state_dir).is_err());
     assert!(open_validated_receive_dir(&dot_dir, &state_dir).is_err());
     assert!(open_validated_receive_dir(&symlink_dir, &state_dir).is_err());
     assert!(open_validated_receive_dir(&real_ok, &state_dir).is_ok());
 
+    #[cfg(windows)]
+    let _ = std::fs::remove_dir(&symlink_dir);
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -1570,7 +1687,7 @@ fn partial_folder_commit_failure_rolls_back_moved_children_and_preserves_staging
     let mut moved_calls = 0usize;
     let err = super::receiver::commit_staged_transfer_with_ops(
         &dest_dir,
-        &staging_dir,
+        staging_dir,
         &staging_name,
         TransferKind::Folder,
         "bundle",
@@ -1581,13 +1698,16 @@ fn partial_folder_commit_failure_rolls_back_moved_children_and_preserves_staging
             }
             staged_root.rename(child, claimed_dir, child)
         },
-        |_fd| Ok(()),
+        |_dir| Ok(()),
     )
     .expect_err("mid-folder rename failure must return error");
     assert!(
         err.staging_intact,
         "rollback must restore all moved children into staging cleanly"
     );
+    let staging_dir = err
+        .staging_dir
+        .expect("intact staging_dir handle must be returned for resume metadata");
     assert!(
         !dest_path.join("bundle").exists(),
         "half-populated claimed folder MUST NOT be left behind in <dest>"
@@ -1608,15 +1728,16 @@ fn partial_folder_commit_failure_rolls_back_moved_children_and_preserves_staging
     // 2. Fail on top-level directory quarantine stamp AFTER all children were moved.
     let q_err = super::receiver::commit_staged_transfer_with_ops(
         &dest_dir,
-        &staging_dir,
+        staging_dir,
         &staging_name,
         TransferKind::Folder,
         "bundle",
         |staged_root, claimed_dir, child| staged_root.rename(child, claimed_dir, child),
-        |_fd| Err(io::Error::other("injected quarantine failure")),
+        |_dir| Err(io::Error::other("injected quarantine failure")),
     )
     .expect_err("quarantine stamp failure must return error");
     assert!(q_err.staging_intact);
+    assert!(q_err.staging_dir.is_some());
     assert!(
         !dest_path.join("bundle").exists(),
         "claimed folder MUST be removed when top-level directory quarantine fails"
@@ -1634,6 +1755,8 @@ fn partial_folder_commit_failure_rolls_back_moved_children_and_preserves_staging
         b"gamma-bytes"
     );
 
+    drop(q_err);
+    drop(dest_dir);
     let _ = std::fs::remove_dir_all(&root);
 }
 

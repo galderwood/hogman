@@ -186,9 +186,8 @@ fn infer_publish_target_inner(
 
     // Folder share detection (excluding other URL schemes such as `ftp://` or `ws://`):
     // - Explicit filesystem paths (absolute, containing `/` or `\`, or `.`/`..`) resolve lexically
-    //   against `base_dir` without canonicalizing symlinks; on Unix missing targets report a clear
-    //   "does not exist" error without creating directories, while non-Unix flows directly to the
-    //   fail-fast unsupported-folder-share error in `run_share` (`FRIC-028`).
+    //   against `base_dir` without canonicalizing symlinks; missing targets report a clear
+    //   "does not exist" error without creating directories on both Unix and Windows.
     // - Bare tokens (e.g. `myfolder`) infer a folder share only if an entry exists at
     //   `base_dir.join(trimmed)` via `symlink_metadata` (preserving symlink rejection downstream).
     // Folder shares default to `allow_directory_listing: true`, `download_only: false`,
@@ -212,7 +211,6 @@ fn infer_publish_target_inner(
                 resolve_base_dir()?
             };
             let resolved = resolve_cli_folder_target(trimmed, &base_dir)?;
-            #[cfg(unix)]
             if let Err(err) = std::fs::symlink_metadata(&resolved)
                 && err.kind() == std::io::ErrorKind::NotFound
             {
@@ -345,13 +343,6 @@ pub(super) async fn run_share(ctx: &CliContext, args: ShareArgs) -> anyhow::Resu
     }
 
     let target = infer_publish_target(&raw_target, args.game)?;
-
-    #[cfg(not(unix))]
-    if matches!(target, PublishShareTarget::Folder { .. }) {
-        bail!(
-            "folder shares are not yet supported on non-Unix platforms (pending native reparse-point confinement)"
-        );
-    }
 
     let mut store = ClientStore::open(ctx.state_dir.clone())?;
     let keychain = open_hot_keychain(&ctx.state_dir)?;

@@ -534,9 +534,14 @@ fn short_fingerprint_from_hex(peer_hex: &str) -> String {
     }
 }
 
-#[cfg(unix)]
 fn format_home_short_dir(path: &Path) -> String {
-    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from)
+    #[cfg(windows)]
+    let home_opt = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
+    #[cfg(not(windows))]
+    let home_opt = std::env::var_os("HOME").map(PathBuf::from);
+    if let Some(home) = home_opt
         && let Ok(rel) = path.strip_prefix(&home)
     {
         if rel.as_os_str().is_empty() {
@@ -556,60 +561,52 @@ pub fn resolve_send_dest_preview(
     kind_str: &str,
 ) -> (String, Option<PathBuf>, Option<String>) {
     let safe_root = sanitize_single_line(root_name);
-    #[cfg(not(unix))]
-    {
-        let _ = (state_dir, kind_str);
-        (
-            format!("~/Downloads/{safe_root} (unavailable)"),
-            None,
-            Some(crate::send::WINDOWS_UNSUPPORTED_SEND_MSG.to_owned()),
-        )
-    }
-    #[cfg(unix)]
-    {
-        let kind = crate::send::parse_transfer_kind_str(kind_str)
-            .unwrap_or(hogman_net::send::TransferKind::File);
-        let dir_path = match crate::send::resolve_default_receive_dir_path() {
-            Ok(p) => p,
-            Err(err) => {
-                let msg = sanitize_single_line(&err.to_string());
-                return (format!("~/Downloads/{safe_root} (unavailable)"), None, Some(msg));
-            }
-        };
-        let display_dir = format_home_short_dir(&dir_path);
-        if std::fs::symlink_metadata(&dir_path).is_err() {
+    let kind = crate::send::parse_transfer_kind_str(kind_str)
+        .unwrap_or(hogman_net::send::TransferKind::File);
+    let dir_path = match crate::send::resolve_default_receive_dir_path() {
+        Ok(p) => p,
+        Err(err) => {
+            let msg = sanitize_single_line(&err.to_string());
             return (
-                format!("{display_dir}/{safe_root} (unavailable)"),
+                format!("~/Downloads/{safe_root} (unavailable)"),
                 None,
-                Some(format!(
-                    "Default download directory {display_dir} does not exist; create it or use CLI --dir."
-                )),
+                Some(msg),
             );
         }
-        match crate::send::open_validated_receive_dir(&dir_path, state_dir) {
-            Ok(confined_dir) => {
-                let (candidate, collided) =
-                    crate::send::predict_collision_free_name(&confined_dir, root_name, kind);
-                let safe_cand = sanitize_single_line(&candidate);
-                let preview = if collided {
-                    let noun = match kind {
-                        hogman_net::send::TransferKind::Folder => "folder",
-                        hogman_net::send::TransferKind::File => "file",
-                    };
-                    format!("{display_dir}/{safe_cand} (existing {noun} kept)")
-                } else {
-                    format!("{display_dir}/{safe_cand}")
+    };
+    let display_dir = format_home_short_dir(&dir_path);
+    if std::fs::symlink_metadata(&dir_path).is_err() {
+        return (
+            format!("{display_dir}/{safe_root} (unavailable)"),
+            None,
+            Some(format!(
+                "Default download directory {display_dir} does not exist; create it or use CLI --dir."
+            )),
+        );
+    }
+    match crate::send::open_validated_receive_dir(&dir_path, state_dir) {
+        Ok(confined_dir) => {
+            let (candidate, collided) =
+                crate::send::predict_collision_free_name(&confined_dir, root_name, kind);
+            let safe_cand = sanitize_single_line(&candidate);
+            let preview = if collided {
+                let noun = match kind {
+                    hogman_net::send::TransferKind::Folder => "folder",
+                    hogman_net::send::TransferKind::File => "file",
                 };
-                (preview, Some(dir_path), None)
-            }
-            Err(err) => {
-                let msg = sanitize_single_line(&err.to_string());
-                (
-                    format!("{display_dir}/{safe_root} (unavailable)"),
-                    None,
-                    Some(msg),
-                )
-            }
+                format!("{display_dir}/{safe_cand} (existing {noun} kept)")
+            } else {
+                format!("{display_dir}/{safe_cand}")
+            };
+            (preview, Some(dir_path), None)
+        }
+        Err(err) => {
+            let msg = sanitize_single_line(&err.to_string());
+            (
+                format!("{display_dir}/{safe_root} (unavailable)"),
+                None,
+                Some(msg),
+            )
         }
     }
 }
@@ -2592,10 +2589,7 @@ impl TuiState {
                         .unwrap_or(&short_id);
                     let dest_suffix = match saved_path {
                         Some(p) => {
-                            #[cfg(unix)]
                             let p_disp = format_home_short_dir(&p);
-                            #[cfg(not(unix))]
-                            let p_disp = sanitize_single_line(&p.display().to_string());
                             let col_note = if collided {
                                 " (existing kept)"
                             } else {

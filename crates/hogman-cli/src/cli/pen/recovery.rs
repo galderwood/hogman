@@ -14,8 +14,8 @@ use crate::cli::admission::{read_regular_file_bounded, read_stdin_bounded};
 use crate::cli::knock::{ApprovePromptIo, StdApproveIo};
 use crate::cli::style;
 use crate::cli::terminal::{
-    MAX_SECRET_LINE_BYTES, read_bounded_secret_line, read_secret_line_no_echo_with_fallback,
-    sanitize_cli_display,
+    MAX_SECRET_LINE_BYTES, emit_secret_received_ok, read_bounded_secret_line,
+    read_structured_secret_line_masked, sanitize_cli_display,
 };
 use crate::ops::{
     RecoverRotateOwnerOutcome, RecoverRotateOwnerPlan, RecoveryDeviceSummary,
@@ -676,14 +676,22 @@ pub(crate) fn read_recovery_phrase_from_reader<R: BufRead>(
     parse_recovery_phrase_zeroizing(&mut line)
 }
 
+/// Interactively prompts for a 24-word recovery phrase with masked (`*`) feedback, parses and
+/// zeroizes the raw buffer on both `Ok` and `Err`, and emits a secret-free confirmation line on
+/// success.
+pub(super) async fn read_recovery_phrase_interactive_masked(
+    fallback_hint: &str,
+) -> anyhow::Result<RecoveryPhrase> {
+    let mut line =
+        read_structured_secret_line_masked("Enter 24-word recovery phrase: ", fallback_hint).await?;
+    let phrase = parse_recovery_phrase_zeroizing(&mut line)?;
+    emit_secret_received_ok("24 words received");
+    Ok(phrase)
+}
+
 async fn read_recovery_phrase_from_stdin() -> anyhow::Result<RecoveryPhrase> {
     if std::io::stdin().is_terminal() {
-        let mut line = read_secret_line_no_echo_with_fallback(
-            "Enter 24-word BIP-39 recovery phrase: ",
-            "pipe the recovery phrase via stdin instead",
-        )
-        .await?;
-        parse_recovery_phrase_zeroizing(&mut line)
+        read_recovery_phrase_interactive_masked("pipe the recovery phrase via stdin instead").await
     } else {
         read_recovery_phrase_from_reader(std::io::stdin().lock())
     }

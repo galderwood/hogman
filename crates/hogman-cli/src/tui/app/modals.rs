@@ -227,29 +227,28 @@ pub(super) fn handle_modal_key_event(
         return submit_active_modal(state, now);
     }
 
-    // Standard UTF-8 line editing inside the masked owner-vault unlock modal.
+    // End-of-buffer line editing inside the non-length-leaking owner-vault unlock modal.
+    // Invisible mid-buffer navigation (Left/Right/Home/End/Delete) is intentionally ignored
+    // because the fixed-width pulsing indicator does not reveal cursor column.
     let mut cap_warn = false;
     let mut cap_limit = MAX_INPUT_BYTES;
     if let Some(ref mut modal) = state.modal
         && let Some(secret_input) = modal.active_secret_input_mut()
     {
+        let ctrl_only =
+            modifiers.contains(KeyModifiers::CONTROL) && !modifiers.contains(KeyModifiers::ALT);
+        let alt_only =
+            modifiers.contains(KeyModifiers::ALT) && !modifiers.contains(KeyModifiers::CONTROL);
         match code {
-            KeyCode::Left => secret_input.move_left(),
-            KeyCode::Right => secret_input.move_right(),
-            KeyCode::Home => secret_input.move_home(),
-            KeyCode::End => secret_input.move_end(),
+            KeyCode::Char('u' | 'U') if ctrl_only => {
+                secret_input.clear();
+                modal.set_error(None);
+            }
             KeyCode::Backspace => {
                 secret_input.backspace();
                 modal.set_error(None);
             }
-            KeyCode::Delete => {
-                secret_input.delete_char();
-                modal.set_error(None);
-            }
-            KeyCode::Char(ch)
-                if !modifiers.contains(KeyModifiers::CONTROL)
-                    && !modifiers.contains(KeyModifiers::ALT) =>
-            {
+            KeyCode::Char(ch) if !ctrl_only && !alt_only && !ch.is_control() => {
                 match secret_input.insert_char(ch) {
                     ModalInputInsert::Inserted => modal.set_error(None),
                     ModalInputInsert::SaturatedFirst => {

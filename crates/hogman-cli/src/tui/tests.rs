@@ -7155,7 +7155,8 @@ fn vt100_owner_vault_unlock_modal_masks_cleartext_preserves_spaces_and_handles_u
     );
 
     // 2. Pressing `U` opens UnlockOwnerVault modal; typing password with spaces renders ONLY
-    //    bullets (`•`) with ZERO cleartext leaked in frame OR Debug output!
+    //    the fixed-width pulsing indicator (never cleartext and never length-leaking bullets!)
+    //    and redacts both content and length from Debug output.
     assert_eq!(press(&mut state, KeyCode::Char('U'), now), KeyAction::None);
     assert!(matches!(
         state.modal,
@@ -7170,18 +7171,37 @@ fn vt100_owner_vault_unlock_modal_masks_cleartext_preserves_spaces_and_handles_u
     let modal_dbg = format!("{:?}", state.modal);
     assert!(modal_dbg.contains("[REDACTED]"), "modal debug={modal_dbg}");
     assert!(
+        modal_dbg.contains("non_empty: true"),
+        "modal debug should report non_empty only: {modal_dbg}"
+    );
+    assert!(
+        !modal_dbg.contains("char_len"),
+        "Debug must never leak secret password length: {modal_dbg}"
+    );
+    assert!(
         !modal_dbg.contains("secret-pw-99!"),
         "Debug must never leak secret password: {modal_dbg}"
     );
 
-    let modal_frame = buffer_text(&render_to_terminal(110, 32, &state, &Theme::amber()));
+    let (modal_term, modal_out) = render_with_output_to_terminal(110, 32, &state, &Theme::amber());
+    let modal_frame = buffer_text(&modal_term);
     assert!(
         !modal_frame.contains("secret-pw-99!"),
         "Ratatui frame must NEVER render cleartext password:\n{modal_frame}"
     );
     assert!(
-        modal_frame.contains("•••••"),
-        "Ratatui unlock modal must render masked bullets:\n{modal_frame}"
+        !modal_frame.contains("••"),
+        "Ratatui unlock modal must NEVER render length-leaking repeated bullets:\n{modal_frame}"
+    );
+    assert!(
+        ["[•  ]", "[ • ]", "[  •]"]
+            .iter()
+            .any(|frame| modal_frame.contains(frame)),
+        "Ratatui unlock modal must render fixed-width pulse indicator:\n{modal_frame}"
+    );
+    assert_eq!(
+        modal_out.cursor_pos, None,
+        "cursor_pos must be None while password is non-empty so column never leaks length"
     );
 
     // 3. Pressing Enter submits exact untrimmed password in RedactedPassword and closes modal.
@@ -7208,9 +7228,145 @@ fn vt100_owner_vault_unlock_modal_masks_cleartext_preserves_spaces_and_handles_u
         KeyAction::LockOwnerVaults
     );
 
-    // 5. SecretModalInput rejects multi-line / control-char paste and oversized paste.
+    // 5. SecretModalInput rejects multi-line / control-char paste and oversized paste,
+    //    advances activity_tick on paste, and resets on clear.
     let mut secret_in = crate::tui::state::SecretModalInput::default();
+    assert!(secret_in.is_empty());
+    assert_eq!(secret_in.activity_tick(), 0);
     assert!(secret_in.paste("line1\nline2").is_err());
+    assert_eq!(secret_in.activity_tick(), 0);
     assert!(secret_in.paste("  keep-spaces  \r\n").is_ok());
     assert_eq!(secret_in.as_str(), "  keep-spaces  ");
+    assert!(!secret_in.is_empty());
+    assert_eq!(secret_in.activity_tick(), 1);
+    secret_in.clear();
+    assert!(secret_in.is_empty());
+    assert_eq!(secret_in.activity_tick(), 0);
+}
+
+#[test]
+fn vt100_owner_vault_unlock_modal_never_leaks_length_and_supports_pulse_clear_and_backspace() {
+    let mut state = sample_populated_state();
+    state.snapshot.dashboard.pens[0].owner_vault_sealed = true;
+    let now = Instant::now();
+    let theme = Theme::amber();
+
+    assert_eq!(press(&mut state, KeyCode::Char('U'), now), KeyAction::None);
+
+    let extract_password_row = |term: &Terminal<TestBackend>| -> String {
+        buffer_rows(term)
+            .into_iter()
+            .find(|r| r.contains("Owner password: "))
+            .expect("Owner password row must render")
+    };
+    let extract_indicator = |row: &str| -> String {
+        let after = row
+            .split_once("Owner password: ")
+            .expect("prompt prefix")
+            .1;
+        // Strip right modal border (`│`/`┃`/`║`) and surrounding padding spaces.
+        let inner = after.split(['│', '┃', '║']).next().unwrap_or(after);
+        inner.trim().to_owned()
+    };
+
+    // 1. Empty modal renders no pulse indicator and places cursor at fixed prompt end.
+    let (empty_term, empty_out) = render_with_output_to_terminal(110, 32, &state, &theme);
+    let empty_row = extract_password_row(&empty_term);
+    assert_eq!(extract_indicator(&empty_row), "");
+    let empty_cursor = empty_out
+        .cursor_pos
+        .expect("empty password field should show cursor at fixed prompt start");
+
+    // 2. Typing advances pulse frame through all 3 fixed-width frames without changing column
+    //    width or advancing cursor_pos.
+    let mut observed_indicators = Vec::new();
+    for ch in ['a', 'b', 'c', 'd'] {
+        assert_eq!(press(&mut state, KeyCode::Char(ch), now), KeyAction::None);
+        let (term, out) = render_with_output_to_terminal(110, 32, &state, &theme);
+        assert_eq!(
+            out.cursor_pos, None,
+            "cursor_pos must stay None for non-empty password"
+        );
+        let ind = extract_indicator(&extract_password_row(&term));
+        assert_eq!(ind.chars().count(), 5, "indicator width must stay 5: {ind:?}");
+        observed_indicators.push(ind);
+    }
+    assert_eq!(
+        observed_indicators,
+        vec!["[ • ]", "[  •]", "[•  ]", "[ • ]"]
+    );
+
+    // 3. Invisible cursor navigation (Left/Right/Home/End/Delete) is ignored so typing stays
+    //    predictably at end-of-buffer.
+    for nav in [
+        KeyCode::Left,
+        KeyCode::Home,
+        KeyCode::Right,
+        KeyCode::End,
+        KeyCode::Delete,
+    ] {
+        assert_eq!(press(&mut state, nav, now), KeyAction::None);
+    }
+    assert_eq!(press(&mut state, KeyCode::Char('e'), now), KeyAction::None);
+    if let Some(ModalState::UnlockOwnerVault { ref input, .. }) = state.modal {
+        assert_eq!(input.as_str(), "abcde");
+    } else {
+        panic!("expected UnlockOwnerVault modal");
+    }
+
+    // 4. Backspacing all 5 chars clears the indicator back to empty and restores fixed cursor.
+    for _ in 0..5 {
+        assert_eq!(
+            press(&mut state, KeyCode::Backspace, now),
+            KeyAction::None
+        );
+    }
+    let (backspaced_term, backspaced_out) =
+        render_with_output_to_terminal(110, 32, &state, &theme);
+    assert_eq!(extract_indicator(&extract_password_row(&backspaced_term)), "");
+    assert_eq!(backspaced_out.cursor_pos, Some(empty_cursor));
+
+    // 5. 1-char, 12-char, and 40-char passwords render identical 5-column footprint and
+    //    `cursor_pos == None`, and Ctrl+U clears back to empty.
+    for len in [1usize, 12, 40] {
+        assert_eq!(
+            handle_key_event_at(
+                &mut state,
+                KeyCode::Char('u'),
+                KeyModifiers::CONTROL,
+                KeyEventKind::Press,
+                now,
+            ),
+            KeyAction::None
+        );
+        let (cleared_term, cleared_out) =
+            render_with_output_to_terminal(110, 32, &state, &theme);
+        assert_eq!(extract_indicator(&extract_password_row(&cleared_term)), "");
+        assert_eq!(cleared_out.cursor_pos, Some(empty_cursor));
+
+        for _ in 0..len {
+            assert_eq!(press(&mut state, KeyCode::Char('z'), now), KeyAction::None);
+        }
+        let (term, out) = render_with_output_to_terminal(110, 32, &state, &theme);
+        let row = extract_password_row(&term);
+        let ind = extract_indicator(&row);
+        assert_eq!(
+            ind.chars().count(),
+            5,
+            "password of len {len} must have fixed 5-col indicator, got {ind:?}"
+        );
+        assert!(
+            ["[•  ]", "[ • ]", "[  •]"].contains(&ind.as_str()),
+            "unexpected pulse frame for len {len}: {ind:?}"
+        );
+        assert_eq!(
+            out.cursor_pos, None,
+            "password of len {len} must never expose cursor_pos"
+        );
+        assert_eq!(
+            row.chars().count(),
+            empty_row.chars().count(),
+            "rendered row width must be invariant for len {len}"
+        );
+    }
 }

@@ -839,51 +839,72 @@ fn share_list_cli_display_sanitizer_escapes_ansi_c1_and_bidi_controls() {
 }
 
 #[tokio::test]
-async fn terminal_no_echo_fails_closed_without_path_fallback_and_restores_guard_on_cancel() {
+async fn terminal_raw_mode_guard_fails_closed_non_tty_and_restores_guard_on_cancel() {
+    use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    #[cfg(unix)]
-    {
-        // Bare "stty" (relative PATH lookup) MUST NEVER be accepted.
-        assert_eq!(
-            super::terminal::resolve_trusted_stty_path_in(&["stty", "/nonexistent/stty"]),
-            None
-        );
-        for bad_bin in ["stty", "/nonexistent/hogman-missing-stty"] {
-            let err = super::terminal::NoEchoGuard::disable_echo_with_bin(bad_bin)
-                .err()
-                .expect("missing/relative stty path must fail closed");
-            assert!(
-                err.to_string().contains("--stdin"),
-                "expected actionable --stdin error, got: {err}"
-            );
-        }
+    // Non-TTY stdin MUST fail closed with caller's fallback hint before touching raw mode.
+    let err = super::terminal::ensure_tty_for_secret_prompt(
+        false,
+        "pass the door key via --stdin instead",
+    )
+    .expect_err("non-TTY stdin must fail closed");
+    assert!(
+        err.to_string().contains("--stdin"),
+        "expected actionable --stdin error, got: {err}"
+    );
+    super::terminal::ensure_tty_for_secret_prompt(true, "unused")
+        .expect("TTY stdin gate must allow entering raw mode");
 
-        // A failing absolute binary (/usr/bin/false or /bin/false) MUST fail closed instead of
-        // silently reading the invite key with echo ON.
-        let false_bin = ["/usr/bin/false", "/bin/false"]
-            .into_iter()
-            .find(|p| std::path::Path::new(p).is_file())
-            .expect("Unix system must have /usr/bin/false or /bin/false");
-        let err = super::terminal::NoEchoGuard::disable_echo_with_bin(false_bin)
-            .err()
-            .expect("non-zero stty exit must fail closed");
-        assert_eq!(err.to_string(), super::terminal::UNIX_NO_ECHO_FAIL_MSG);
+    // Verify Ctrl-C / cancellation drops the guard AND signals event-loop cancel BEFORE
+    // returning so terminal raw mode and bracketed paste are unconditionally restored.
+    struct TrackingCancelGuard {
+        cancel: Arc<AtomicBool>,
+        restored: Arc<AtomicBool>,
     }
-
-    // Verify Ctrl-C / cancellation drops the no-echo guard BEFORE returning so terminal echo is restored!
-    struct TrackingGuard(Arc<AtomicBool>);
-    impl Drop for TrackingGuard {
+    impl Drop for TrackingCancelGuard {
         fn drop(&mut self) {
-            self.0.store(true, Ordering::SeqCst);
+            self.cancel.store(true, Ordering::Release);
+            self.restored.store(true, Ordering::SeqCst);
         }
     }
 
+    let cancel = Arc::new(AtomicBool::new(false));
     let restored = Arc::new(AtomicBool::new(false));
-    let (_tx, rx) = tokio::sync::oneshot::channel();
+    let cancel_worker = Arc::clone(&cancel);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let worker = std::thread::spawn(move || {
+        let mut sink = Vec::new();
+        let res = super::terminal::read_line_from_event_source(
+            super::terminal::MAX_SECRET_LINE_BYTES,
+            true,
+            super::terminal::SecretFeedbackMode::MaskStars,
+            &mut sink,
+            &cancel_worker,
+            || {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                Ok(false)
+            },
+            || {
+                Ok(Event::Key(KeyEvent::new_with_kind(
+                    KeyCode::Char('x'),
+                    KeyModifiers::NONE,
+                    KeyEventKind::Press,
+                )))
+            },
+        )
+        .and_then(|opt| {
+            opt.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::Interrupted, "canceled"))
+        });
+        let _ = tx.send(res);
+    });
+
     let err = super::terminal::read_secret_with_guard_and_cancel(
-        TrackingGuard(Arc::clone(&restored)),
+        TrackingCancelGuard {
+            cancel: Arc::clone(&cancel),
+            restored: Arc::clone(&restored),
+        },
         rx,
         std::future::ready(()),
     )
@@ -892,8 +913,13 @@ async fn terminal_no_echo_fails_closed_without_path_fallback_and_restores_guard_
     assert!(err.to_string().contains("canceled"));
     assert!(
         restored.load(Ordering::SeqCst),
-        "L1: NoEchoGuard Drop MUST run on Ctrl-C interrupt before returning"
+        "raw-mode guard Drop MUST run on Ctrl-C interrupt before returning"
     );
+    assert!(
+        cancel.load(Ordering::Acquire),
+        "cancel flag MUST be set so background event source stops without reading stdin"
+    );
+    worker.join().expect("event-source worker exits cleanly");
 }
 
 #[test]

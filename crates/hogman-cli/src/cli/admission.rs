@@ -17,7 +17,9 @@ use hogman_dag::{
     is_v2_free_suffixed_pen_slug, validate_pen_slug,
 };
 
-use super::terminal::{read_secret_line_no_echo, sanitize_cli_display};
+use super::terminal::{
+    emit_secret_received_ok, read_structured_secret_line_masked, sanitize_cli_display,
+};
 
 /// Default Hogman V2 signup admission base URL (`https://get.hogman.network` in prod;
 /// `https://get.dev.hogman-test.jp.net` under `--features dev-client`).
@@ -354,12 +356,19 @@ pub fn read_claim_code_file(path: &Path) -> anyhow::Result<Zeroizing<String>> {
     validate_claim_code_text(&raw)
 }
 
-/// Reads a single-use signup claim code from stdin (piped `<= 256 B`) or prompts with
-/// no-echo terminal input when attached to an interactive TTY (`#4501`).
+/// Reads a single-use signup claim code from stdin (piped `<= 256 B`, zero echo) or prompts with
+/// masked (`*`) terminal feedback and post-Enter format confirmation when attached to an
+/// interactive TTY (`#4501`, `#6125`).
 pub async fn read_claim_code_stdin_or_prompt() -> anyhow::Result<Zeroizing<String>> {
     if std::io::stdin().is_terminal() {
-        let entered = read_secret_line_no_echo("Enter sign-up code (PIG-XXXX-XXXX): ").await?;
-        validate_claim_code_text(entered.as_bytes())
+        let entered = read_structured_secret_line_masked(
+            "Enter sign-up code (PIG-XXXX-XXXX): ",
+            "pass the sign-up code via --claim-code-stdin instead",
+        )
+        .await?;
+        let code = validate_claim_code_text(entered.as_bytes())?;
+        emit_secret_received_ok("Claim code received");
+        Ok(code)
     } else {
         let raw = read_stdin_bounded(MAX_CLAIM_CODE_FILE_BYTES, "claim code")?;
         validate_claim_code_text(&raw)

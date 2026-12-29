@@ -556,21 +556,23 @@ impl PendingRequestItem {
 
 /// Zeroizing single-line secret input used exclusively by [`ModalState::UnlockOwnerVault`].
 ///
-/// Always redacts its contents in `Debug` output, preserves leading and trailing spaces
+/// Always redacts its contents and length in `Debug` output, preserves leading and trailing spaces
 /// verbatim (never `.trim()`), bounds input strictly to [`MAX_OWNER_PASSWORD_BYTES`] without
-/// silent truncation, and zeroizes on clear/drop (`Crypto P2-2`).
+/// silent truncation, tracks a wrapping `activity_tick` for fixed-width non-length-leaking UI
+/// feedback, and zeroizes on clear/drop (`Crypto P2-2`).
 #[derive(Clone, Default)]
 pub struct SecretModalInput {
     text: Zeroizing<String>,
     pub cursor: usize,
     cap_warned: bool,
+    activity_tick: u8,
 }
 
 impl fmt::Debug for SecretModalInput {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SecretModalInput")
             .field("text", &"[REDACTED]")
-            .field("char_len", &self.char_len())
+            .field("non_empty", &!self.text.is_empty())
             .finish()
     }
 }
@@ -586,6 +588,14 @@ impl Eq for SecretModalInput {}
 impl SecretModalInput {
     pub fn as_str(&self) -> &str {
         self.text.as_str()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.text.is_empty()
+    }
+
+    pub fn activity_tick(&self) -> u8 {
+        self.activity_tick
     }
 
     pub fn to_zeroizing(&self) -> Zeroizing<String> {
@@ -613,6 +623,7 @@ impl SecretModalInput {
         self.text.insert(idx, ch);
         self.cursor = idx + ch.len_utf8();
         self.cap_warned = false;
+        self.activity_tick = self.activity_tick.wrapping_add(1);
         ModalInputInsert::Inserted
     }
 
@@ -627,6 +638,7 @@ impl SecretModalInput {
         self.text.replace_range(prev..self.cursor, "");
         self.cursor = prev;
         self.cap_warned = false;
+        self.activity_tick = self.activity_tick.wrapping_add(1);
     }
 
     pub fn delete_char(&mut self) {
@@ -639,6 +651,7 @@ impl SecretModalInput {
             .map_or(self.text.len(), |c| self.cursor + c.len_utf8());
         self.text.replace_range(self.cursor..next, "");
         self.cap_warned = false;
+        self.activity_tick = self.activity_tick.wrapping_add(1);
     }
 
     pub fn move_left(&mut self) {
@@ -673,6 +686,7 @@ impl SecretModalInput {
         self.text.zeroize();
         self.cursor = 0;
         self.cap_warned = false;
+        self.activity_tick = 0;
     }
 
     /// Pastes a single password line (stripping at most ONE trailing `\r?\n` without trimming
@@ -694,6 +708,9 @@ impl SecretModalInput {
         self.text.insert_str(idx, stripped);
         self.cursor = idx + stripped.len();
         self.cap_warned = false;
+        if !stripped.is_empty() {
+            self.activity_tick = self.activity_tick.wrapping_add(1);
+        }
         Ok(())
     }
 }

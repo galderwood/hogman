@@ -1,13 +1,15 @@
 //! Pure-Rust (`#![forbid(unsafe_code)]`) terminal input/display helpers:
 //! - OS hostname discovery sanitized for `DirectorySnapshot` `device_name`
-//! - RAII no-echo guard (`/bin/stty -echo` on Unix; `crossterm` raw mode on non-Unix) for
-//!   interactive secret/invite/door-key prompts
+//! - Cross-platform RAII `crossterm` raw-mode guard with masked (`*`) and fixed-width pulsing
+//!   feedback for interactive secret prompts (and zero-echo non-TTY reads)
 //! - Defensive display sanitization for terminal output.
 
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use anyhow::bail;
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -477,149 +479,21 @@ fn read_hostname_candidate() -> Option<String> {
     None
 }
 
-/// Trusted absolute `stty` locations on Unix (never falls back to PATH lookup).
-#[cfg(unix)]
-pub(crate) const TRUSTED_STTY_PATHS: &[&str] = &["/bin/stty", "/usr/bin/stty"];
-
-/// Actionable error message returned on Unix when disabling terminal echo fails.
-#[cfg(unix)]
-pub(crate) const UNIX_NO_ECHO_FAIL_MSG: &str =
-    "failed to disable terminal echo; pass the invite key via --stdin instead";
-
-/// Actionable error message returned on non-Unix platforms when disabling terminal echo fails.
-#[cfg(not(unix))]
-pub(crate) const NON_UNIX_NO_ECHO_FAIL_MSG: &str =
-    "failed to disable terminal echo; pass the invite key via --stdin instead";
-
-/// Pure-Rust RAII guard disabling terminal echo and restoring it unconditionally on [`Drop`]:
-/// - On Unix: invokes trusted absolute `/bin/stty -echo` or `/usr/bin/stty -echo` and restores
-///   `stty echo` on drop.
-/// - On non-Unix (Windows): enables raw mode via `crossterm::terminal::enable_raw_mode()` (which
-///   disables console echo) and restores `crossterm::terminal::disable_raw_mode()` on drop.
-///
-/// Always fails closed if terminal echo cannot be disabled so secrets are never echoed.
-pub struct NoEchoGuard {
-    #[cfg(unix)]
-    stty_bin: String,
-    #[cfg(not(unix))]
-    raw_mode_enabled: bool,
-}
-
-impl NoEchoGuard {
-    /// Disables terminal echo on the inherited TTY stdin, failing closed with `fallback_hint` if
-    /// disabling echo is unsupported or fails on this platform/terminal.
-    pub fn disable_echo_with_fallback(fallback_hint: &str) -> anyhow::Result<Self> {
-        #[cfg(unix)]
-        {
-            let msg = format!("failed to disable terminal echo; {fallback_hint}");
-            let Some(stty_bin) = resolve_stty_path() else {
-                anyhow::bail!("{msg}");
-            };
-            Self::disable_echo_with_bin_and_msg(stty_bin, &msg)
-        }
-        #[cfg(not(unix))]
-        {
-            use std::io::IsTerminal;
-            let msg = format!("failed to disable terminal echo; {fallback_hint}");
-            if !io::stdin().is_terminal() {
-                anyhow::bail!("{msg}");
-            }
-            if crossterm::terminal::enable_raw_mode().is_err() {
-                anyhow::bail!("{msg}");
-            }
-            Ok(Self {
-                raw_mode_enabled: true,
-            })
-        }
+/// Validates that stdin is an interactive TTY before enabling raw mode for a secret prompt,
+/// failing closed with `fallback_hint` otherwise.
+pub(crate) fn ensure_tty_for_secret_prompt(
+    stdin_is_tty: bool,
+    fallback_hint: &str,
+) -> anyhow::Result<()> {
+    if !stdin_is_tty {
+        anyhow::bail!("failed to disable terminal echo; {fallback_hint}");
     }
-
-    /// Disables terminal echo on the inherited TTY stdin, failing closed if disabling echo
-    /// is unsupported or fails on this platform/terminal.
-    pub fn disable_echo() -> anyhow::Result<Self> {
-        #[cfg(unix)]
-        {
-            let Some(stty_bin) = resolve_stty_path() else {
-                anyhow::bail!("{UNIX_NO_ECHO_FAIL_MSG}");
-            };
-            Self::disable_echo_with_bin(stty_bin)
-        }
-        #[cfg(not(unix))]
-        {
-            use std::io::IsTerminal;
-            if !io::stdin().is_terminal() {
-                anyhow::bail!("{NON_UNIX_NO_ECHO_FAIL_MSG}");
-            }
-            if crossterm::terminal::enable_raw_mode().is_err() {
-                anyhow::bail!("{NON_UNIX_NO_ECHO_FAIL_MSG}");
-            }
-            Ok(Self {
-                raw_mode_enabled: true,
-            })
-        }
-    }
-
-    #[cfg(unix)]
-    pub(crate) fn disable_echo_with_bin(stty_bin: &str) -> anyhow::Result<Self> {
-        Self::disable_echo_with_bin_and_msg(stty_bin, UNIX_NO_ECHO_FAIL_MSG)
-    }
-
-    #[cfg(unix)]
-    fn disable_echo_with_bin_and_msg(stty_bin: &str, fail_msg: &str) -> anyhow::Result<Self> {
-        let bin_path = Path::new(stty_bin);
-        if !bin_path.is_absolute() || !bin_path.is_file() {
-            anyhow::bail!("{fail_msg}");
-        }
-        let ok = Command::new(stty_bin)
-            .arg("-echo")
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
-        if !ok {
-            anyhow::bail!("{fail_msg}");
-        }
-        Ok(Self {
-            stty_bin: stty_bin.to_owned(),
-        })
-    }
-}
-
-impl Drop for NoEchoGuard {
-    fn drop(&mut self) {
-        #[cfg(unix)]
-        {
-            let _ = Command::new(&self.stty_bin)
-                .arg("echo")
-                .stdin(Stdio::inherit())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-        }
-        #[cfg(not(unix))]
-        {
-            if self.raw_mode_enabled {
-                let _ = crossterm::terminal::disable_raw_mode();
-            }
-        }
-    }
-}
-
-#[cfg(unix)]
-pub(crate) fn resolve_trusted_stty_path_in<'a>(candidates: &[&'a str]) -> Option<&'a str> {
-    candidates.iter().copied().find(|p| {
-        let path = Path::new(p);
-        path.is_absolute() && path.is_file()
-    })
-}
-
-#[cfg(unix)]
-fn resolve_stty_path() -> Option<&'static str> {
-    resolve_trusted_stty_path_in(TRUSTED_STTY_PATHS)
+    Ok(())
 }
 
 /// Races a blocking secret read receiver against a cancellation/SIGINT future while holding
-/// `guard`, guaranteeing `guard` is dropped (restoring terminal echo) BEFORE returning.
+/// `guard`, guaranteeing `guard` is dropped (restoring terminal raw mode and bracketed paste)
+/// BEFORE returning.
 pub(crate) async fn read_secret_with_guard_and_cancel<G, C>(
     guard: G,
     rx: tokio::sync::oneshot::Receiver<io::Result<Zeroizing<String>>>,
@@ -642,9 +516,27 @@ where
 }
 
 /// Maximum permitted byte length of a single secret line read via
-/// [`read_secret_line_no_echo`] (`1 KiB`). Inputs exceeding this bound are rejected
+/// [`read_structured_secret_line_masked`] (`1 KiB`). Inputs exceeding this bound are rejected
 /// fail-closed without truncation.
 pub const MAX_SECRET_LINE_BYTES: u64 = 1024;
+
+/// Fixed 5-column pulsing frames rendered for non-length-leaking password prompts.
+pub(crate) const PULSE_FRAMES: [&str; 3] = ["[•  ]", "[ • ]", "[  •]"];
+const PULSE_BACKSPACE: &[u8] = b"\x08\x08\x08\x08\x08";
+const PULSE_ERASE: &[u8] = b"\x08\x08\x08\x08\x08     \x08\x08\x08\x08\x08";
+
+/// Feedback strategy for interactive raw-mode secret prompts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SecretFeedbackMode {
+    /// Emit zero bytes (used when stderr is not a TTY).
+    None,
+    /// Emit one `*` per inserted character and `\x08 \x08` per backspace (structured secrets:
+    /// door keys, claim codes, 24-word recovery phrases).
+    MaskStars,
+    /// Emit a fixed 5-column pulsing indicator (`[•  ]` / `[ • ]` / `[  •]`) that advances on
+    /// edits and erases completely on empty/submit/cancel/error so password length is never leaked.
+    FixedPulse,
+}
 
 /// Reads a single newline-terminated secret line from `reader` bounded strictly to
 /// `max_bytes` using `Read::take(max_bytes + 1)`, rejecting oversized inputs without
@@ -675,8 +567,11 @@ pub(crate) fn read_bounded_secret_line<R: BufRead>(
 /// Step outcome returned by [`apply_secret_key_event`] when processing one terminal event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SecretKeyStep {
-    Continue,
+    NoOp,
+    Inserted(usize),
+    Backspaced(bool),
     Submit,
+    InsertedAndSubmit(usize),
     Cancel,
 }
 
@@ -685,8 +580,9 @@ pub(crate) enum SecretKeyStep {
 /// - Handles `KeyEventKind::Press` keystrokes only (ignoring `Release` / `Repeat` so Windows
 ///   console release events never double characters).
 /// - Supports `Enter` (and Ctrl+M / Ctrl+J) to submit, `Backspace` (and Ctrl+H) to delete,
-///   `Ctrl+C` to zeroize and abort cleanly, printable characters (including Windows AltGr where
-///   both `CONTROL` and `ALT` modifiers are set), and single-line `Event::Paste` payloads.
+///   `Esc` and `Ctrl+C` to zeroize and abort cleanly, printable characters (including Windows
+///   AltGr where both `CONTROL` and `ALT` modifiers are set), and single-line `Event::Paste`
+///   payloads.
 pub(crate) fn apply_secret_key_event(
     buf: &mut Zeroizing<String>,
     event: Event,
@@ -695,7 +591,7 @@ pub(crate) fn apply_secret_key_event(
     match event {
         Event::Key(key) => {
             if key.kind != KeyEventKind::Press {
-                return Ok(SecretKeyStep::Continue);
+                return Ok(SecretKeyStep::NoOp);
             }
             let ctrl_only = key.modifiers.contains(KeyModifiers::CONTROL)
                 && !key.modifiers.contains(KeyModifiers::ALT);
@@ -712,20 +608,30 @@ pub(crate) fn apply_secret_key_event(
                     | KeyCode::Char('j')
                     | KeyCode::Char('J') => Ok(SecretKeyStep::Submit),
                     KeyCode::Char('h') | KeyCode::Char('H') => {
-                        buf.pop();
-                        Ok(SecretKeyStep::Continue)
+                        if buf.pop().is_some() {
+                            Ok(SecretKeyStep::Backspaced(buf.is_empty()))
+                        } else {
+                            Ok(SecretKeyStep::NoOp)
+                        }
                     }
-                    _ => Ok(SecretKeyStep::Continue),
+                    _ => Ok(SecretKeyStep::NoOp),
                 };
             }
             if alt_only {
-                return Ok(SecretKeyStep::Continue);
+                return Ok(SecretKeyStep::NoOp);
             }
             match key.code {
+                KeyCode::Esc => {
+                    buf.zeroize();
+                    Ok(SecretKeyStep::Cancel)
+                }
                 KeyCode::Enter => Ok(SecretKeyStep::Submit),
                 KeyCode::Backspace => {
-                    buf.pop();
-                    Ok(SecretKeyStep::Continue)
+                    if buf.pop().is_some() {
+                        Ok(SecretKeyStep::Backspaced(buf.is_empty()))
+                    } else {
+                        Ok(SecretKeyStep::NoOp)
+                    }
                 }
                 KeyCode::Char('\r') | KeyCode::Char('\n') => Ok(SecretKeyStep::Submit),
                 KeyCode::Char(ch) if !ch.is_control() => {
@@ -737,9 +643,9 @@ pub(crate) fn apply_secret_key_event(
                         ));
                     }
                     buf.push(ch);
-                    Ok(SecretKeyStep::Continue)
+                    Ok(SecretKeyStep::Inserted(1))
                 }
-                _ => Ok(SecretKeyStep::Continue),
+                _ => Ok(SecretKeyStep::NoOp),
             }
         }
         Event::Paste(mut pasted) => {
@@ -755,26 +661,65 @@ pub(crate) fn apply_secret_key_event(
                     format!("secret input exceeds {max_bytes}-byte limit"),
                 ));
             }
+            let char_count = line.chars().count();
             buf.push_str(line);
             pasted.zeroize();
             if saw_newline {
-                Ok(SecretKeyStep::Submit)
+                if char_count > 0 {
+                    Ok(SecretKeyStep::InsertedAndSubmit(char_count))
+                } else {
+                    Ok(SecretKeyStep::Submit)
+                }
+            } else if char_count > 0 {
+                Ok(SecretKeyStep::Inserted(char_count))
             } else {
-                Ok(SecretKeyStep::Continue)
+                Ok(SecretKeyStep::NoOp)
             }
         }
-        _ => Ok(SecretKeyStep::Continue),
+        _ => Ok(SecretKeyStep::NoOp),
     }
 }
 
-/// Drives a cancellable terminal-event loop reading one no-echo secret line into a
-/// [`Zeroizing<String>`], bounded strictly to `max_bytes` without truncation.
+fn write_mask_stars<W: Write>(sink: &mut W, mut count: usize) {
+    const STARS: [u8; 64] = [b'*'; 64];
+    while count > 0 {
+        let chunk = count.min(STARS.len());
+        let _ = sink.write_all(&STARS[..chunk]);
+        count -= chunk;
+    }
+    let _ = sink.flush();
+}
+
+fn erase_fixed_pulse<W: Write>(sink: &mut W, shown: &mut bool) {
+    if *shown {
+        let _ = sink.write_all(PULSE_ERASE);
+        let _ = sink.flush();
+        *shown = false;
+    }
+}
+
+fn advance_fixed_pulse<W: Write>(sink: &mut W, shown: &mut bool, tick: &mut usize) {
+    *tick = (*tick + 1) % PULSE_FRAMES.len();
+    if *shown {
+        let _ = sink.write_all(PULSE_BACKSPACE);
+    } else {
+        *shown = true;
+    }
+    let _ = sink.write_all(PULSE_FRAMES[*tick].as_bytes());
+    let _ = sink.flush();
+}
+
+/// Drives a cancellable terminal-event loop reading one secret line into a
+/// [`Zeroizing<String>`], bounded strictly to `max_bytes` without truncation, emitting masked
+/// feedback to `sink` per [`SecretFeedbackMode`].
 ///
 /// When `trim_whitespace` is `false` (used for owner passwords), leading and trailing spaces
 /// are preserved verbatim so interactive prompts match `--password-file` byte-for-byte.
-pub(crate) fn read_line_from_event_source<P, R>(
+pub(crate) fn read_line_from_event_source<P, R, W>(
     max_bytes: u64,
     trim_whitespace: bool,
+    feedback: SecretFeedbackMode,
+    sink: &mut W,
     cancel: &AtomicBool,
     mut poll_fn: P,
     mut read_fn: R,
@@ -782,25 +727,104 @@ pub(crate) fn read_line_from_event_source<P, R>(
 where
     P: FnMut() -> io::Result<bool>,
     R: FnMut() -> io::Result<Event>,
+    W: Write,
 {
     let cap = usize::try_from(max_bytes).unwrap_or(usize::MAX);
     let mut buf = Zeroizing::new(String::new());
+    let mut shown = false;
+    let mut tick: usize = PULSE_FRAMES.len() - 1;
+
     loop {
         if cancel.load(Ordering::Acquire) {
+            if matches!(feedback, SecretFeedbackMode::FixedPulse) {
+                erase_fixed_pulse(sink, &mut shown);
+            }
             buf.zeroize();
             return Ok(None);
         }
-        if !poll_fn()? {
+        let ready = match poll_fn() {
+            Ok(ready) => ready,
+            Err(err) => {
+                if matches!(feedback, SecretFeedbackMode::FixedPulse) {
+                    erase_fixed_pulse(sink, &mut shown);
+                }
+                buf.zeroize();
+                return Err(err);
+            }
+        };
+        if !ready {
             continue;
         }
         if cancel.load(Ordering::Acquire) {
+            if matches!(feedback, SecretFeedbackMode::FixedPulse) {
+                erase_fixed_pulse(sink, &mut shown);
+            }
             buf.zeroize();
             return Ok(None);
         }
-        let event = read_fn()?;
-        match apply_secret_key_event(&mut buf, event, cap)? {
-            SecretKeyStep::Continue => {}
+        let event = match read_fn() {
+            Ok(ev) => ev,
+            Err(err) => {
+                if matches!(feedback, SecretFeedbackMode::FixedPulse) {
+                    erase_fixed_pulse(sink, &mut shown);
+                }
+                buf.zeroize();
+                return Err(err);
+            }
+        };
+        let step = match apply_secret_key_event(&mut buf, event, cap) {
+            Ok(step) => step,
+            Err(err) => {
+                if matches!(feedback, SecretFeedbackMode::FixedPulse) {
+                    erase_fixed_pulse(sink, &mut shown);
+                }
+                buf.zeroize();
+                return Err(err);
+            }
+        };
+        match step {
+            SecretKeyStep::NoOp => {}
+            SecretKeyStep::Inserted(n) => match feedback {
+                SecretFeedbackMode::None => {}
+                SecretFeedbackMode::MaskStars => write_mask_stars(sink, n),
+                SecretFeedbackMode::FixedPulse => {
+                    if n > 0 {
+                        advance_fixed_pulse(sink, &mut shown, &mut tick);
+                    }
+                }
+            },
+            SecretKeyStep::Backspaced(became_empty) => match feedback {
+                SecretFeedbackMode::None => {}
+                SecretFeedbackMode::MaskStars => {
+                    let _ = sink.write_all(b"\x08 \x08");
+                    let _ = sink.flush();
+                }
+                SecretFeedbackMode::FixedPulse => {
+                    if became_empty {
+                        erase_fixed_pulse(sink, &mut shown);
+                        tick = PULSE_FRAMES.len() - 1;
+                    } else {
+                        advance_fixed_pulse(sink, &mut shown, &mut tick);
+                    }
+                }
+            },
+            SecretKeyStep::InsertedAndSubmit(n) => {
+                match feedback {
+                    SecretFeedbackMode::None => {}
+                    SecretFeedbackMode::MaskStars => write_mask_stars(sink, n),
+                    SecretFeedbackMode::FixedPulse => erase_fixed_pulse(sink, &mut shown),
+                }
+                if trim_whitespace {
+                    let trimmed = Zeroizing::new(buf.trim().to_owned());
+                    buf.zeroize();
+                    return Ok(Some(trimmed));
+                }
+                return Ok(Some(buf));
+            }
             SecretKeyStep::Submit => {
+                if matches!(feedback, SecretFeedbackMode::FixedPulse) {
+                    erase_fixed_pulse(sink, &mut shown);
+                }
                 if trim_whitespace {
                     let trimmed = Zeroizing::new(buf.trim().to_owned());
                     buf.zeroize();
@@ -809,6 +833,9 @@ where
                 return Ok(Some(buf));
             }
             SecretKeyStep::Cancel => {
+                if matches!(feedback, SecretFeedbackMode::FixedPulse) {
+                    erase_fixed_pulse(sink, &mut shown);
+                }
                 buf.zeroize();
                 return Err(io::Error::new(
                     io::ErrorKind::Interrupted,
@@ -819,43 +846,81 @@ where
     }
 }
 
-/// Drives a cancellable terminal-event loop reading one trimmed no-echo secret line
-/// (for invite tokens, claim codes, and door keys).
-#[cfg(any(not(unix), test))]
-pub(crate) fn read_secret_line_from_event_source<P, R>(
-    max_bytes: u64,
-    cancel: &AtomicBool,
-    poll_fn: P,
-    read_fn: R,
-) -> io::Result<Option<Zeroizing<String>>>
-where
-    P: FnMut() -> io::Result<bool>,
-    R: FnMut() -> io::Result<Event>,
-{
-    read_line_from_event_source(max_bytes, true, cancel, poll_fn, read_fn)
+/// Pure-Rust RAII guard enabling `crossterm` raw mode (plus bracketed paste on non-Windows TTY
+/// stderr) and unconditionally restoring terminal state on [`Drop`].
+///
+/// Always fails closed if stdin is not an interactive terminal or raw mode cannot be entered.
+pub(crate) struct CrosstermRawModeGuard {
+    #[cfg(not(windows))]
+    bracketed_paste_enabled: bool,
 }
 
-struct CrosstermRawModeGuard;
-
 impl CrosstermRawModeGuard {
-    fn enter() -> anyhow::Result<Self> {
+    pub(crate) fn enter_with_fallback(fallback_hint: &str) -> anyhow::Result<Self> {
+        ensure_tty_for_secret_prompt(io::stdin().is_terminal(), fallback_hint)?;
         crossterm::terminal::enable_raw_mode().map_err(|err| {
-            anyhow::anyhow!(
-                "failed to disable terminal echo ({err}); pass --password-file <path|-> instead"
-            )
+            anyhow::anyhow!("failed to disable terminal echo ({err}); {fallback_hint}")
         })?;
-        Ok(Self)
+        #[cfg(not(windows))]
+        let bracketed_paste_enabled = if io::stderr().is_terminal() {
+            crossterm::execute!(io::stderr(), crossterm::event::EnableBracketedPaste).is_ok()
+        } else {
+            false
+        };
+        Ok(Self {
+            #[cfg(not(windows))]
+            bracketed_paste_enabled,
+        })
     }
 }
 
 impl Drop for CrosstermRawModeGuard {
     fn drop(&mut self) {
+        #[cfg(not(windows))]
+        if self.bracketed_paste_enabled {
+            let _ = crossterm::execute!(io::stderr(), crossterm::event::DisableBracketedPaste);
+        }
         let _ = crossterm::terminal::disable_raw_mode();
     }
 }
 
-/// Cross-platform pure-Rust no-echo owner-password prompt using `crossterm` raw mode
-/// (zero `/bin/stty` fork, zero `.trim()` — preserves leading and trailing spaces verbatim).
+/// RAII guard combining an event-loop cancellation flag with [`CrosstermRawModeGuard`], setting
+/// `cancel = true` BEFORE restoring terminal raw mode on [`Drop`].
+pub(crate) struct CancelAndRestoreGuard {
+    cancel: Arc<AtomicBool>,
+    _raw_mode: CrosstermRawModeGuard,
+}
+
+impl CancelAndRestoreGuard {
+    pub(crate) fn new(cancel: Arc<AtomicBool>, raw_mode: CrosstermRawModeGuard) -> Self {
+        Self {
+            cancel,
+            _raw_mode: raw_mode,
+        }
+    }
+}
+
+impl Drop for CancelAndRestoreGuard {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
+/// Prints a secret-free confirmation line (`✓ <msg>`) to stderr after an interactive structured
+/// secret prompt is validated.
+pub(crate) fn emit_secret_received_ok(msg: &str) {
+    let mut stderr = io::stderr().lock();
+    let _ = writeln!(
+        stderr,
+        "{} {msg}",
+        super::style::ok("✓", super::style::stderr_color(false))
+    );
+    let _ = stderr.flush();
+}
+
+/// Cross-platform pure-Rust owner-password prompt using `crossterm` raw mode with a fixed-width,
+/// non-length-leaking pulsing activity indicator (`[•  ]` / `[ • ]` / `[  •]`) when stderr is a
+/// TTY and zero echo otherwise (zero `.trim()` — preserves leading and trailing spaces verbatim).
 ///
 /// Fails closed if `hogman vt100` is active (must use the in-TUI unlock modal instead) or if
 /// stdin is not an interactive terminal.
@@ -868,16 +933,26 @@ pub fn read_password_no_echo(prompt: &str) -> anyhow::Result<Zeroizing<String>> 
             "owner password prompt requires an interactive terminal; pass --password-file <path|-> instead"
         );
     }
-    let guard = CrosstermRawModeGuard::enter()?;
-    let mut stderr = io::stderr().lock();
-    write!(stderr, "{prompt}")?;
-    stderr.flush()?;
-    drop(stderr);
+    let guard =
+        CrosstermRawModeGuard::enter_with_fallback("pass --password-file <path|-> instead")?;
+    let feedback = if io::stderr().is_terminal() {
+        SecretFeedbackMode::FixedPulse
+    } else {
+        SecretFeedbackMode::None
+    };
+    {
+        let mut stderr = io::stderr().lock();
+        write!(stderr, "{prompt}")?;
+        stderr.flush()?;
+    }
 
     let never_cancel = AtomicBool::new(false);
+    let mut stderr = io::stderr();
     let res = read_line_from_event_source(
         crate::state::MAX_OWNER_PASSWORD_BYTES as u64,
         false,
+        feedback,
+        &mut stderr,
         &never_cancel,
         || Ok(true),
         crossterm::event::read,
@@ -940,129 +1015,102 @@ pub fn read_password_from_file_or_stdin(path: &Path) -> anyhow::Result<Zeroizing
     Ok(pw)
 }
 
-/// Synchronously reads a single bounded secret line while `guard` is active:
-/// - On Unix: reads from canonical stdin with `stty -echo` active.
-/// - On non-Unix (Windows): reads keystrokes via `crossterm::event::read()` while raw mode is
-///   active (handling Enter, Backspace, and Ctrl-C cleanly without echoing).
-pub(crate) fn read_secret_line_with_active_guard(
-    _guard: &NoEchoGuard,
-    max_bytes: u64,
+/// Synchronously reads a single bounded, trimmed structured secret line (e.g. `hgd1.` door key)
+/// under [`CrosstermRawModeGuard`], displaying `*` per character when stderr is a TTY and zero
+/// echo otherwise.
+pub(crate) fn read_structured_secret_line_masked_sync(
+    fallback_hint: &str,
 ) -> io::Result<Zeroizing<String>> {
-    #[cfg(unix)]
-    {
-        read_bounded_secret_line(io::stdin().lock(), max_bytes)
-    }
-    #[cfg(not(unix))]
-    {
-        let never_cancel = AtomicBool::new(false);
-        read_secret_line_from_event_source(
-            max_bytes,
-            &never_cancel,
-            || Ok(true),
-            crossterm::event::read,
-        )?
-        .ok_or_else(|| io::Error::new(io::ErrorKind::Interrupted, "canceled by interrupt"))
+    let guard =
+        CrosstermRawModeGuard::enter_with_fallback(fallback_hint).map_err(io::Error::other)?;
+    let feedback = if io::stderr().is_terminal() {
+        SecretFeedbackMode::MaskStars
+    } else {
+        SecretFeedbackMode::None
+    };
+    let never_cancel = AtomicBool::new(false);
+    let mut stderr = io::stderr();
+    let res = read_line_from_event_source(
+        MAX_SECRET_LINE_BYTES,
+        true,
+        feedback,
+        &mut stderr,
+        &never_cancel,
+        || Ok(true),
+        crossterm::event::read,
+    );
+    drop(guard);
+    let _ = writeln!(io::stderr());
+    match res {
+        Ok(Some(secret)) => Ok(secret),
+        Ok(None) => Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "canceled by interrupt",
+        )),
+        Err(err) => Err(err),
     }
 }
 
-/// Prompts `prompt` on stderr with terminal echo disabled via [`NoEchoGuard`], reads one line
-/// from stdin into a bounded [`Zeroizing`] buffer (`<= MAX_SECRET_LINE_BYTES`) while handling
-/// Ctrl-C cleanly so echo is always restored, and returns the trimmed secret.
+/// Prompts `prompt` on stderr under [`CrosstermRawModeGuard`], reads one trimmed structured secret
+/// line (claim code, 24-word recovery phrase) into a bounded [`Zeroizing`] buffer
+/// (`<= MAX_SECRET_LINE_BYTES`) with `*` feedback when stderr is a TTY (zero echo otherwise), and
+/// handles `Ctrl-C`, `Esc`, and external future cancellation cleanly on all platforms so raw mode
+/// and bracketed paste are unconditionally restored before printing `\n`.
 ///
-/// Fails closed if terminal echo cannot be disabled (never reads the secret with echo ON)
-/// or if the entered line exceeds [`MAX_SECRET_LINE_BYTES`].
-pub async fn read_secret_line_no_echo(prompt: &str) -> anyhow::Result<Zeroizing<String>> {
-    // Fail closed BEFORE printing the interactive prompt if terminal echo cannot be disabled.
-    let guard = NoEchoGuard::disable_echo()?;
-    read_secret_line_with_guard(guard, prompt).await
-}
-
-/// Same as [`read_secret_line_no_echo`], using a caller-specific `fallback_hint` if disabling
-/// terminal echo fails.
-pub async fn read_secret_line_no_echo_with_fallback(
+/// Fails closed if stdin is not an interactive terminal, raw mode cannot be entered, or the
+/// entered line exceeds [`MAX_SECRET_LINE_BYTES`].
+pub async fn read_structured_secret_line_masked(
     prompt: &str,
     fallback_hint: &str,
 ) -> anyhow::Result<Zeroizing<String>> {
-    let guard = NoEchoGuard::disable_echo_with_fallback(fallback_hint)?;
-    read_secret_line_with_guard(guard, prompt).await
-}
-
-async fn read_secret_line_with_guard(
-    guard: NoEchoGuard,
-    prompt: &str,
-) -> anyhow::Result<Zeroizing<String>> {
-    let mut stderr = io::stderr().lock();
-    write!(stderr, "{prompt}")?;
-    stderr.flush()?;
-    drop(stderr);
+    // Fail closed BEFORE printing the interactive prompt if raw mode cannot be entered.
+    let raw_mode = CrosstermRawModeGuard::enter_with_fallback(fallback_hint)?;
+    let feedback = if io::stderr().is_terminal() {
+        SecretFeedbackMode::MaskStars
+    } else {
+        SecretFeedbackMode::None
+    };
+    {
+        let mut stderr = io::stderr().lock();
+        write!(stderr, "{prompt}")?;
+        stderr.flush()?;
+    }
 
     let (tx, rx) = tokio::sync::oneshot::channel::<io::Result<Zeroizing<String>>>();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_thread = Arc::clone(&cancel);
+    let guard = CancelAndRestoreGuard::new(cancel, raw_mode);
 
-    #[cfg(unix)]
-    {
-        std::thread::Builder::new()
-            .name("hogman-secret-stdin".to_owned())
-            .spawn(move || {
-                let res = read_bounded_secret_line(io::stdin().lock(), MAX_SECRET_LINE_BYTES);
-                let _ = tx.send(res);
-            })
-            .map_err(|err| anyhow::anyhow!("failed spawning stdin reader thread: {err}"))?;
-
-        let outcome = read_secret_with_guard_and_cancel(guard, rx, async {
-            let _ = tokio::signal::ctrl_c().await;
+    std::thread::Builder::new()
+        .name("hogman-secret-stdin".to_owned())
+        .spawn(move || {
+            let mut stderr = io::stderr();
+            let res = read_line_from_event_source(
+                MAX_SECRET_LINE_BYTES,
+                true,
+                feedback,
+                &mut stderr,
+                &cancel_thread,
+                || crossterm::event::poll(Duration::from_millis(50)),
+                crossterm::event::read,
+            )
+            .and_then(|opt| {
+                opt.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::Interrupted, "canceled by interrupt")
+                })
+            });
+            let _ = tx.send(res);
         })
-        .await;
-        let _ = writeln!(io::stderr());
-        outcome
-    }
+        .map_err(|err| anyhow::anyhow!("failed spawning stdin reader thread: {err}"))?;
 
-    #[cfg(not(unix))]
-    {
-        use std::sync::Arc;
-        use std::time::Duration;
-
-        struct CancelAndRestoreGuard {
-            cancel: Arc<AtomicBool>,
-            _no_echo: NoEchoGuard,
-        }
-
-        impl Drop for CancelAndRestoreGuard {
-            fn drop(&mut self) {
-                self.cancel.store(true, Ordering::Release);
-            }
-        }
-
-        let cancel = Arc::new(AtomicBool::new(false));
-        let cancel_thread = Arc::clone(&cancel);
-        std::thread::Builder::new()
-            .name("hogman-secret-stdin".to_owned())
-            .spawn(move || {
-                let res = read_secret_line_from_event_source(
-                    MAX_SECRET_LINE_BYTES,
-                    &cancel_thread,
-                    || crossterm::event::poll(Duration::from_millis(50)),
-                    crossterm::event::read,
-                )
-                .and_then(|opt| {
-                    opt.ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::Interrupted, "canceled by interrupt")
-                    })
-                });
-                let _ = tx.send(res);
-            })
-            .map_err(|err| anyhow::anyhow!("failed spawning stdin reader thread: {err}"))?;
-
-        let combined_guard = CancelAndRestoreGuard {
-            cancel,
-            _no_echo: guard,
-        };
-        let outcome = read_secret_with_guard_and_cancel(combined_guard, rx, async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await;
-        let _ = writeln!(io::stderr());
-        outcome
-    }
+    let outcome = read_secret_with_guard_and_cancel(guard, rx, async {
+        let _ = tokio::signal::ctrl_c().await;
+    })
+    .await;
+    // `guard` (and its `CrosstermRawModeGuard`) has already dropped inside
+    // `read_secret_with_guard_and_cancel`, so `ONLCR` is restored before `\n`.
+    let _ = writeln!(io::stderr());
+    outcome
 }
 
 /// Escapes any forbidden control, BiDi, zero-width, variation-selector, or Unicode tag
@@ -1229,7 +1277,7 @@ mod tests {
     }
 
     #[test]
-    fn secret_event_reader_handles_press_only_backspace_enter_altgr_paste_ctrl_c_and_cap() {
+    fn secret_event_reader_handles_press_only_backspace_enter_altgr_paste_ctrl_c_esc_and_cap() {
         use crossterm::event::KeyEvent;
         use std::collections::VecDeque;
 
@@ -1244,9 +1292,11 @@ mod tests {
             ))
         };
 
-        // 1. Press-only filtering (Windows Release events ignored), Backspace, AltGr, Ctrl-V
-        //    ignored, and Enter submission with trimming.
+        // 1. Press-only filtering (Windows Release events ignored), Backspace (including no-op at
+        //    empty), AltGr, Ctrl-V ignored, MaskStars feedback, and Enter submission with trimming.
         let mut events = VecDeque::from([
+            // Backspace at empty must be a no-op (must never erase prompt bytes).
+            press(KeyCode::Backspace, KeyModifiers::NONE),
             press(KeyCode::Char(' '), KeyModifiers::NONE),
             press(KeyCode::Char('P'), KeyModifiers::SHIFT),
             release(KeyCode::Char('P')),
@@ -1265,8 +1315,12 @@ mod tests {
             press(KeyCode::Enter, KeyModifiers::NONE),
         ]);
         let cancel = AtomicBool::new(false);
-        let got = read_secret_line_from_event_source(
+        let mut sink = Vec::new();
+        let got = read_line_from_event_source(
             MAX_SECRET_LINE_BYTES,
+            true,
+            SecretFeedbackMode::MaskStars,
+            &mut sink,
             &cancel,
             || Ok(true),
             || Ok(events.pop_front().expect("event")),
@@ -1274,41 +1328,90 @@ mod tests {
         .expect("event read succeeds")
         .expect("not cancelled");
         assert_eq!(got.as_str(), "PIG-1");
+        // ' ', 'P', 'I', 'X' => 4 stars; Backspace => "\x08 \x08"; 'G', '-', '1' => 3 stars.
+        assert_eq!(sink, b"****\x08 \x08***");
+        assert!(!String::from_utf8_lossy(&sink).contains('P'));
 
         // 2. Ctrl-C aborts cleanly with Interrupted.
         let mut ctrl_c_events = VecDeque::from([
             press(KeyCode::Char('A'), KeyModifiers::SHIFT),
             press(KeyCode::Char('c'), KeyModifiers::CONTROL),
         ]);
-        let err = read_secret_line_from_event_source(
+        let mut sink_ctrl_c = Vec::new();
+        let err = read_line_from_event_source(
             MAX_SECRET_LINE_BYTES,
+            true,
+            SecretFeedbackMode::MaskStars,
+            &mut sink_ctrl_c,
             &cancel,
             || Ok(true),
             || Ok(ctrl_c_events.pop_front().expect("event")),
         )
         .expect_err("Ctrl-C must abort");
         assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(sink_ctrl_c, b"*");
 
-        // 3. Oversized input fails closed without silent truncation.
+        // 3. Esc aborts cleanly with Interrupted and zeroizes buffer.
+        let mut esc_buf = Zeroizing::new("secret".to_owned());
+        let esc_step = apply_secret_key_event(
+            &mut esc_buf,
+            press(KeyCode::Esc, KeyModifiers::NONE),
+            64,
+        )
+        .expect("Esc returns Cancel");
+        assert_eq!(esc_step, SecretKeyStep::Cancel);
+        assert!(esc_buf.is_empty(), "Esc must zeroize secret buffer");
+
+        let mut esc_events = VecDeque::from([
+            press(KeyCode::Char('S'), KeyModifiers::SHIFT),
+            press(KeyCode::Esc, KeyModifiers::NONE),
+        ]);
+        let mut sink_esc = Vec::new();
+        let err_esc = read_line_from_event_source(
+            MAX_SECRET_LINE_BYTES,
+            true,
+            SecretFeedbackMode::MaskStars,
+            &mut sink_esc,
+            &cancel,
+            || Ok(true),
+            || Ok(esc_events.pop_front().expect("event")),
+        )
+        .expect_err("Esc must abort");
+        assert_eq!(err_esc.kind(), io::ErrorKind::Interrupted);
+
+        // 4. Oversized input fails closed without silent truncation.
         let mut over_events = VecDeque::from([
             press(KeyCode::Char('a'), KeyModifiers::NONE),
             press(KeyCode::Char('b'), KeyModifiers::NONE),
             press(KeyCode::Char('c'), KeyModifiers::NONE),
             press(KeyCode::Char('d'), KeyModifiers::NONE),
         ]);
-        let err = read_secret_line_from_event_source(
+        let mut sink_over = Vec::new();
+        let err = read_line_from_event_source(
             3,
+            true,
+            SecretFeedbackMode::MaskStars,
+            &mut sink_over,
             &cancel,
             || Ok(true),
             || Ok(over_events.pop_front().expect("event")),
         )
         .expect_err("oversized input must fail closed");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(sink_over, b"***");
 
-        // 4. Event::Paste submits on embedded newline without consuming trailing lines.
-        let mut paste_events = VecDeque::from([Event::Paste("PIG-AAAA-BBBB\nsecond".to_owned())]);
-        let pasted = read_secret_line_from_event_source(
+        // 5. Event::Paste emits exact star count and submits on embedded newline without consuming
+        //    trailing lines.
+        let mut paste_events = VecDeque::from([
+            Event::Paste("PIG-".to_owned()),
+            Event::Paste("AAAA-BBBB\nsecond".to_owned()),
+        ]);
+        let mut sink_paste = Vec::new();
+        let pasted = read_line_from_event_source(
             MAX_SECRET_LINE_BYTES,
+            true,
+            SecretFeedbackMode::MaskStars,
+            &mut sink_paste,
             &cancel,
             || Ok(true),
             || Ok(paste_events.pop_front().expect("event")),
@@ -1316,12 +1419,38 @@ mod tests {
         .expect("paste succeeds")
         .expect("not cancelled");
         assert_eq!(pasted.as_str(), "PIG-AAAA-BBBB");
+        assert_eq!(sink_paste, vec![b'*'; "PIG-AAAA-BBBB".len()]);
 
-        // 5. External cancel checked AFTER poll_fn prevents stealing a pending keystroke!
+        // 6. SecretFeedbackMode::None writes zero bytes across typing, backspace, paste, submit.
+        let mut none_events = VecDeque::from([
+            press(KeyCode::Char('x'), KeyModifiers::NONE),
+            press(KeyCode::Backspace, KeyModifiers::NONE),
+            Event::Paste("PIG-1111-2222\n".to_owned()),
+        ]);
+        let mut sink_none = Vec::new();
+        let got_none = read_line_from_event_source(
+            MAX_SECRET_LINE_BYTES,
+            true,
+            SecretFeedbackMode::None,
+            &mut sink_none,
+            &cancel,
+            || Ok(true),
+            || Ok(none_events.pop_front().expect("event")),
+        )
+        .expect("none-feedback read succeeds")
+        .expect("not cancelled");
+        assert_eq!(got_none.as_str(), "PIG-1111-2222");
+        assert!(sink_none.is_empty(), "non-TTY feedback mode must emit 0 bytes");
+
+        // 7. External cancel checked AFTER poll_fn prevents stealing a pending keystroke!
         let cancel_late = AtomicBool::new(false);
         let mut read_called = false;
-        let res = read_secret_line_from_event_source(
+        let mut sink_late = Vec::new();
+        let res = read_line_from_event_source(
             MAX_SECRET_LINE_BYTES,
+            true,
+            SecretFeedbackMode::MaskStars,
+            &mut sink_late,
             &cancel_late,
             || {
                 // Simulate browser callback setting cancel while poll() was waiting.
@@ -1339,6 +1468,147 @@ mod tests {
             !read_called,
             "read_fn must never be invoked once cancel flag is set"
         );
+        assert!(sink_late.is_empty());
+    }
+
+    #[test]
+    fn secret_event_reader_fixed_pulse_hides_length_and_erases_residue_on_all_exits() {
+        use crossterm::event::KeyEvent;
+        use std::collections::VecDeque;
+
+        let press = |code: KeyCode, mods: KeyModifiers| -> Event {
+            Event::Key(KeyEvent::new_with_kind(code, mods, KeyEventKind::Press))
+        };
+        let cancel = AtomicBool::new(false);
+
+        // Helper simulating a single terminal line with '\x08' cursor movement.
+        let render_terminal_line = |raw: &[u8]| -> (String, usize) {
+            let s = std::str::from_utf8(raw).expect("valid utf-8 feedback");
+            let mut cells: Vec<char> = Vec::new();
+            let mut col = 0usize;
+            for ch in s.chars() {
+                if ch == '\x08' {
+                    col = col.saturating_sub(1);
+                } else {
+                    if col < cells.len() {
+                        cells[col] = ch;
+                    } else {
+                        cells.push(ch);
+                    }
+                    col += 1;
+                }
+            }
+            let text: String = cells.into_iter().collect();
+            (text, col)
+        };
+
+        // 1. Typing cycles fixed 5-column frames, preserves leading/trailing spaces when
+        //    trim_whitespace=false, backspacing to empty erases pulse, and Enter leaves ZERO residue!
+        let mut events = VecDeque::from([
+            press(KeyCode::Backspace, KeyModifiers::NONE), // no-op at empty
+            press(KeyCode::Char(' '), KeyModifiers::NONE), // -> [•  ]
+            press(KeyCode::Char('a'), KeyModifiers::NONE), // -> [ • ]
+            press(KeyCode::Backspace, KeyModifiers::NONE), // non-empty -> [  •]
+            press(KeyCode::Backspace, KeyModifiers::NONE), // empty -> erase
+            press(KeyCode::Backspace, KeyModifiers::NONE), // no-op at empty
+            press(KeyCode::Char(' '), KeyModifiers::NONE), // -> [•  ]
+            press(KeyCode::Char('p'), KeyModifiers::NONE), // -> [ • ]
+            press(KeyCode::Char('w'), KeyModifiers::NONE), // -> [  •]
+            press(KeyCode::Char(' '), KeyModifiers::NONE), // -> [•  ]
+            press(KeyCode::Enter, KeyModifiers::NONE),     // -> erase
+        ]);
+        let mut sink = Vec::new();
+        let pw = read_line_from_event_source(
+            MAX_SECRET_LINE_BYTES,
+            false,
+            SecretFeedbackMode::FixedPulse,
+            &mut sink,
+            &cancel,
+            || Ok(true),
+            || Ok(events.pop_front().expect("event")),
+        )
+        .expect("password read succeeds")
+        .expect("not cancelled");
+        assert_eq!(pw.as_str(), " pw ");
+        let raw_str = std::str::from_utf8(&sink).unwrap();
+        assert!(raw_str.contains("[•  ]"));
+        assert!(raw_str.contains("[ • ]"));
+        assert!(raw_str.contains("[  •]"));
+        assert!(!raw_str.contains('p') && !raw_str.contains('w'));
+        assert!(sink.ends_with(PULSE_ERASE));
+        let (final_line, final_col) = render_terminal_line(&sink);
+        assert_eq!(final_line.trim(), "", "submit must leave zero visible pulse residue");
+        assert_eq!(final_col, 0, "cursor must return to column 0 after erase");
+
+        // 2. Esc cancel erases pulse before returning.
+        let mut esc_events = VecDeque::from([
+            press(KeyCode::Char('x'), KeyModifiers::NONE),
+            press(KeyCode::Esc, KeyModifiers::NONE),
+        ]);
+        let mut sink_esc = Vec::new();
+        let err = read_line_from_event_source(
+            MAX_SECRET_LINE_BYTES,
+            false,
+            SecretFeedbackMode::FixedPulse,
+            &mut sink_esc,
+            &cancel,
+            || Ok(true),
+            || Ok(esc_events.pop_front().expect("event")),
+        )
+        .expect_err("Esc must cancel");
+        assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert!(sink_esc.ends_with(PULSE_ERASE));
+        let (esc_line, esc_col) = render_terminal_line(&sink_esc);
+        assert_eq!(esc_line.trim(), "");
+        assert_eq!(esc_col, 0);
+
+        // 3. Oversize error erases pulse before returning.
+        let mut over_events = VecDeque::from([
+            press(KeyCode::Char('1'), KeyModifiers::NONE),
+            press(KeyCode::Char('2'), KeyModifiers::NONE),
+            press(KeyCode::Char('3'), KeyModifiers::NONE),
+        ]);
+        let mut sink_over = Vec::new();
+        let err_over = read_line_from_event_source(
+            2,
+            false,
+            SecretFeedbackMode::FixedPulse,
+            &mut sink_over,
+            &cancel,
+            || Ok(true),
+            || Ok(over_events.pop_front().expect("event")),
+        )
+        .expect_err("oversize must fail closed");
+        assert_eq!(err_over.kind(), io::ErrorKind::InvalidData);
+        assert!(sink_over.ends_with(PULSE_ERASE));
+        let (over_line, over_col) = render_terminal_line(&sink_over);
+        assert_eq!(over_line.trim(), "");
+        assert_eq!(over_col, 0);
+
+        // 4. Multi-char paste without newline advances pulse by 1 frame (width stays 5, never N).
+        let mut paste_events = VecDeque::from([
+            Event::Paste("super-long-passphrase-that-must-not-leak-length".to_owned()),
+            press(KeyCode::Enter, KeyModifiers::NONE),
+        ]);
+        let mut sink_paste = Vec::new();
+        let pasted_pw = read_line_from_event_source(
+            MAX_SECRET_LINE_BYTES,
+            false,
+            SecretFeedbackMode::FixedPulse,
+            &mut sink_paste,
+            &cancel,
+            || Ok(true),
+            || Ok(paste_events.pop_front().expect("event")),
+        )
+        .expect("paste password succeeds")
+        .expect("not cancelled");
+        assert_eq!(
+            pasted_pw.as_str(),
+            "super-long-passphrase-that-must-not-leak-length"
+        );
+        // Exactly one 5-col frame written + one erase sequence.
+        let expected_paste_feedback = [PULSE_FRAMES[0].as_bytes(), PULSE_ERASE].concat();
+        assert_eq!(sink_paste, expected_paste_feedback);
     }
 
     #[test]

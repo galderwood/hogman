@@ -243,7 +243,7 @@ def select_affected_crates(
 
 
 def check_dev_client_isolation(meta: dict) -> List[str]:
-    """Enforce RT-12a: prevent accidental dev-client feature unification into prod builds.
+    """Enforce RT-12a + test-support containment (#6523/#6533) across workspace crates.
 
     Checks:
       1. No workspace crate may unconditionally enable `dev-client` in any
@@ -252,6 +252,11 @@ def check_dev_client_isolation(meta: dict) -> List[str]:
          (or `dep:<crate>/dev-client`, `<crate>?/dev-client`) on other workspace crates.
       3. No workspace crate (including `hogman-cli`) may have its `default` feature
          transitively reach `dev-client` (bare or `<crate>/dev-client`).
+      4. No workspace crate may depend on `hogman-test-support` in normal/build
+         `[dependencies]`, enable `test-support` on any workspace crate in normal/build
+         `[dependencies]`, or enable `test-support` / `<crate>/test-support` via any
+         crate feature (including `default` transitively). Both `hogman-test-support`
+         and `<crate>/test-support` are restricted strictly to `[dev-dependencies]`.
     """
     violations: List[str] = []
     ws_ids = set(meta.get("workspace_members") or [])
@@ -265,23 +270,37 @@ def check_dev_client_isolation(meta: dict) -> List[str]:
             if dep_name not in ws_names:
                 continue
             kind = dep.get("kind")  # None = normal, "build", "dev"
-            if kind in (None, "build") and "dev-client" in (dep.get("features") or []):
+            dep_feats = dep.get("features") or []
+            if kind in (None, "build") and "dev-client" in dep_feats:
                 violations.append(
                     f"{pkg_name}: unconditional dev-client feature on {kind or 'normal'} dependency {dep_name}"
+                )
+            if kind in (None, "build") and dep_name == "hogman-test-support":
+                violations.append(
+                    f"{pkg_name}: {kind or 'normal'} dependency on hogman-test-support (must be [dev-dependencies] only)"
+                )
+            if kind in (None, "build") and "test-support" in dep_feats:
+                violations.append(
+                    f"{pkg_name}: unconditional test-support feature on {kind or 'normal'} dependency {dep_name} (must be [dev-dependencies] only)"
                 )
 
         features_map = p.get("features") or {}
         for feat_name, feat_deps in features_map.items():
             for item in feat_deps:
-                if "/dev-client" not in item:
-                    continue
-                target_crate = item.split("/", 1)[0].removeprefix("dep:").rstrip("?")
-                if target_crate in ws_names and not (
-                    pkg_name == "hogman-cli" and feat_name == "dev-client"
-                ):
-                    violations.append(
-                        f"{pkg_name}: feature '{feat_name}' enables '{item}' (only hogman-cli's dev-client feature may forward dev-client)"
-                    )
+                if "/dev-client" in item:
+                    target_crate = item.split("/", 1)[0].removeprefix("dep:").rstrip("?")
+                    if target_crate in ws_names and not (
+                        pkg_name == "hogman-cli" and feat_name == "dev-client"
+                    ):
+                        violations.append(
+                            f"{pkg_name}: feature '{feat_name}' enables '{item}' (only hogman-cli's dev-client feature may forward dev-client)"
+                        )
+                if "/test-support" in item:
+                    target_crate = item.split("/", 1)[0].removeprefix("dep:").rstrip("?")
+                    if target_crate in ws_names:
+                        violations.append(
+                            f"{pkg_name}: feature '{feat_name}' enables '{item}' (test-support must be [dev-dependencies] only)"
+                        )
 
         # Expand `default` transitively within this crate's own feature table.
         if "default" in features_map:
@@ -295,6 +314,16 @@ def check_dev_client_isolation(meta: dict) -> List[str]:
                             f"{pkg_name}: default feature transitively enables 'dev-client'"
                         )
                     elif "/dev-client" in item:
+                        target_crate = item.split("/", 1)[0].removeprefix("dep:").rstrip("?")
+                        if target_crate in ws_names:
+                            violations.append(
+                                f"{pkg_name}: default feature transitively enables '{item}'"
+                            )
+                    elif item == "test-support":
+                        violations.append(
+                            f"{pkg_name}: default feature transitively enables 'test-support'"
+                        )
+                    elif "/test-support" in item:
                         target_crate = item.split("/", 1)[0].removeprefix("dep:").rstrip("?")
                         if target_crate in ws_names:
                             violations.append(

@@ -114,6 +114,11 @@ impl NetSendStream {
         Self { inner }
     }
 
+    /// Consumes this wrapper and returns the underlying `iroh` [`iroh::endpoint::SendStream`].
+    pub fn into_inner(self) -> iroh::endpoint::SendStream {
+        self.inner
+    }
+
     /// Marks the send stream as cleanly finished.
     pub fn finish(&mut self) -> Result<()> {
         self.inner
@@ -163,6 +168,11 @@ impl fmt::Debug for NetRecvStream {
 impl NetRecvStream {
     pub(crate) fn new(inner: iroh::endpoint::RecvStream) -> Self {
         Self { inner }
+    }
+
+    /// Consumes this wrapper and returns the underlying `iroh` [`iroh::endpoint::RecvStream`].
+    pub fn into_inner(self) -> iroh::endpoint::RecvStream {
+        self.inner
     }
 
     /// Signals the peer to stop transmitting on this stream with an application error code.

@@ -7,12 +7,13 @@
 //!   periodic reconciliation loop
 //! - Live `NativeHostSnapshot` (`0600` Unix socket) and `AdminDashboardSnapshot` publishing.
 
-use hogman_api_server::{api_dial, api_server, developer_api_config, events};
+use hogman_api_server::{api_dial, api_listen, api_server, developer_api_config, events};
 
 mod api_dial_adapter;
 mod api_pobox;
 mod autorenew;
 mod connects;
+mod ephemeral_stream;
 mod hosting;
 mod inbound_router;
 mod ipc;
@@ -47,6 +48,20 @@ pub use api_dial::{
     ApiDialErrorCode, ApiDialRequest, ApiDialServerLimits, MAX_API_DIAL_GLOBAL_STREAMS,
     MAX_API_DIAL_HANDSHAKES, MAX_API_DIAL_PER_PEER_STREAMS, MAX_API_DIAL_REQUEST_BYTES,
     default_api_dial_socket_path, resolve_api_dial_socket_path,
+};
+pub use api_listen::{
+    API_LISTEN_DEFAULT_TTL_SECS, API_LISTEN_MAX_TTL_SECS, API_LISTEN_MIN_TTL_SECS,
+    API_LISTEN_SOCKET_FILE_NAME, ApiListenRequest, ApiListenServerLimits,
+    MAX_API_LISTEN_ALLOWED_PEERS, MAX_API_LISTEN_CONCURRENT, MAX_API_LISTEN_HANDSHAKES,
+    MAX_API_LISTEN_REQUEST_BYTES, default_api_listen_socket_path, resolve_api_listen_socket_path,
+};
+pub use ephemeral_stream::{
+    AcceptedEphemeralStream, EPHEMERAL_ACCEPT_BI_TIMEOUT, EPHEMERAL_ACCEPT_CLAIM_TIMEOUT,
+    EPHEMERAL_CLOSE_CODE_DISABLED, EPHEMERAL_DIRECT_BARRIER_TIMEOUT,
+    EPHEMERAL_PREAMBLE_READ_TIMEOUT, EphemeralDialError, EphemeralIncomingNotification,
+    EphemeralListenerReceiver, EphemeralRegisterError, EphemeralStreamTable,
+    MAX_CONCURRENT_EPHEMERAL_CONNS_PER_PEER, MAX_EPHEMERAL_LISTENERS_GLOBAL,
+    MAX_EPHEMERAL_LISTENERS_PER_PEN,
 };
 pub use api_dial_adapter::{
     API_DIAL_IDLE_CONN_CLOSE_AFTER, API_DIAL_NEGATIVE_BACKOFF_INITIAL_MS,
@@ -99,9 +114,10 @@ pub use ipc::{
 };
 pub use hosting::DEFAULT_SHARES_WATCH_INTERVAL;
 pub use inbound_router::{
-    DEFAULT_PEN_MAX_INBOUND_CONNECTIONS, DecliningSendHandler, EphemeralReceiveGuard,
-    InboundSendContext, MAX_CONCURRENT_SEND_CONNS_PER_PEER, PenInboundRouter,
-    SendConnectionHandler, is_send_peer_authorized_in_state,
+    DEFAULT_PEN_MAX_INBOUND_CONNECTIONS, DecliningSendHandler, EphemeralListenerGuard,
+    EphemeralReceiveGuard, InboundSendContext, MAX_CONCURRENT_SEND_CONNS_PER_PEER,
+    PenInboundRouter, RegisteredEphemeralListener, SendConnectionHandler,
+    is_send_peer_authorized_in_state,
 };
 pub use hogman_client_core::lock_log::{
     DAEMON_LOCK_FILE_NAME, DAEMON_LOG_FILE_NAME, DEFAULT_DAEMON_LOG_MAX_BYTES, DaemonLockGuard,

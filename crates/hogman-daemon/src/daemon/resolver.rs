@@ -9,8 +9,12 @@ use std::sync::{Arc, RwLock};
 
 use url::Url;
 
+use hogman_client_core::ephemeral_stream::VerifiedRemotePeer;
 use hogman_dag::names::ShareLabel;
-use hogman_dag::{AuthorityState, CanonicalCbor, Ed25519PublicKey};
+use hogman_dag::{
+    AuthorityState, CanonicalCbor, DirectorySnapshot, Ed25519PublicKey,
+    format_device_name_for_render, normalize_member_handle, sanitize_device_name_for_render,
+};
 use hogman_net::preamble::{MAX_PREAMBLE_GOSSIP_ENTRY_BYTES, MAX_PREAMBLE_TOTAL_BYTES};
 use hogman_net::transport::PeerEndpointAddr;
 
@@ -73,6 +77,49 @@ impl VerifiedAuthorityRoutes {
     }
 }
 
+/// Read-only in-memory Layer-1 peer identity metadata cached on [`LivePenRouteTable`]
+/// for resolving [`VerifiedRemotePeer`] on accepted ephemeral `ALPN_STREAM` connections
+/// without acquiring `store_lock` or reading disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LivePeerProfile {
+    pub handle: String,
+    pub device_name: String,
+    pub member_id: Option<[u8; 16]>,
+}
+
+fn build_live_peer_profiles(
+    active_members: &HashSet<Ed25519PublicKey>,
+    dir: Option<&DirectorySnapshot>,
+) -> HashMap<Ed25519PublicKey, LivePeerProfile> {
+    let Some(dir) = dir else {
+        return HashMap::new();
+    };
+    let phase_b = dir.is_phase_b_identity_active();
+    let mut out = HashMap::with_capacity(active_members.len());
+    for pk in active_members {
+        let Some(profile) = dir.members.get(pk) else {
+            continue;
+        };
+        let handle = normalize_member_handle(&profile.handle)
+            .unwrap_or_else(|_| sanitize_device_name_for_render(&profile.handle));
+        let device_name = format_device_name_for_render(&profile.device_name, pk);
+        let member_id = if phase_b {
+            profile.member_id.filter(|id| *id != [0u8; 16])
+        } else {
+            None
+        };
+        out.insert(
+            *pk,
+            LivePeerProfile {
+                handle,
+                device_name,
+                member_id,
+            },
+        );
+    }
+    out
+}
+
 /// Mutable in-memory routing snapshot for a single active pen powered by
 /// [`ops::resolve_effective_pen_shares`] and [`ops::resolve_effective_connect_services`].
 #[derive(Debug, Clone, Default)]
@@ -95,6 +142,8 @@ pub struct LivePenRouteTable {
     pub active_hosts: HashSet<Ed25519PublicKey>,
     /// Verified Layer-0 `owner_epoch` (`0` when uninitialized/cleared).
     pub owner_epoch: u64,
+    /// In-memory Layer-1 peer handle/device/member_id profiles for active pen members.
+    pub peer_profiles: HashMap<Ed25519PublicKey, LivePeerProfile>,
 }
 
 impl LivePenRouteTable {
@@ -121,6 +170,7 @@ impl LivePenRouteTable {
             active_members: authority.active_members,
             active_hosts: authority.active_hosts,
             owner_epoch: authority.owner_epoch,
+            peer_profiles: HashMap::new(),
         }
     }
 
@@ -134,6 +184,8 @@ impl LivePenRouteTable {
         now_unix: i64,
     ) -> Self {
         let authority = VerifiedAuthorityRoutes::from_authority_state(state);
+        let peer_profiles =
+            build_live_peer_profiles(&authority.active_members, rec.directory.as_ref());
         let shares = ops::resolve_effective_pen_shares(state, rec, now_unix);
         let mut table = Self::new(
             shares,
@@ -141,6 +193,7 @@ impl LivePenRouteTable {
             authority,
             direct_addrs,
         );
+        table.peer_profiles = peer_profiles;
         table.update_connect_services(
             ops::resolve_effective_connect_services(state, rec),
             rec.pinned_stream_hosts.clone(),
@@ -180,6 +233,12 @@ impl LivePenRouteTable {
         self.owner_epoch = authority.owner_epoch;
     }
 
+    /// Updates cached Layer-1 peer identity metadata (`handle`, `device_name`, `member_id`)
+    /// for all currently active Layer-0 members from `dir`.
+    pub fn update_peer_profiles(&mut self, dir: Option<&DirectorySnapshot>) {
+        self.peer_profiles = build_live_peer_profiles(&self.active_members, dir);
+    }
+
     /// Refreshes this route table directly from verified [`AuthorityState`] + [`PenClientRecord`].
     pub fn update_from_verified_state(
         &mut self,
@@ -188,13 +247,40 @@ impl LivePenRouteTable {
         now_unix: i64,
     ) {
         let authority = VerifiedAuthorityRoutes::from_authority_state(state);
+        let peer_profiles =
+            build_live_peer_profiles(&authority.active_members, rec.directory.as_ref());
         let shares = ops::resolve_effective_pen_shares(state, rec, now_unix);
         self.update(shares, rec.allowed_relay_urls.clone(), authority);
+        self.peer_profiles = peer_profiles;
         self.update_connect_services(
             ops::resolve_effective_connect_services(state, rec),
             rec.pinned_stream_hosts.clone(),
             rec.orphaned_stream_slugs.clone(),
         );
+    }
+
+    /// Resolves verified Layer-0 + cached Layer-1 identity metadata for `peer_pk`.
+    pub fn lookup_verified_peer(
+        &self,
+        peer_pk: Ed25519PublicKey,
+        relayed: bool,
+    ) -> VerifiedRemotePeer {
+        match self.peer_profiles.get(&peer_pk) {
+            Some(p) => VerifiedRemotePeer {
+                peer_id: peer_pk,
+                handle: Some(p.handle.clone()),
+                device_name: Some(p.device_name.clone()),
+                member_id: p.member_id,
+                relayed,
+            },
+            None => VerifiedRemotePeer {
+                peer_id: peer_pk,
+                handle: None,
+                device_name: None,
+                member_id: None,
+                relayed,
+            },
+        }
     }
 
     /// Clears all routes, authority sets, relays, gossip frames, and direct hints on revocation or freeze.
@@ -209,6 +295,7 @@ impl LivePenRouteTable {
         self.active_members.clear();
         self.active_hosts.clear();
         self.owner_epoch = 0;
+        self.peer_profiles.clear();
     }
 
     /// Sets optional direct socket address hints for a specific host public key.

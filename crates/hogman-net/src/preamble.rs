@@ -32,11 +32,12 @@ pub const MAX_PREAMBLE_TOTAL_BYTES: usize = 512 * 1024;
 pub const DEFAULT_PREAMBLE_READ_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub use crate::stream::preamble::{
+    EPHEMERAL_STREAM_TOKEN_LEN, EPHEMERAL_STREAM_TOKEN_LOOKUP_CONTEXT, EphemeralStreamToken,
     MAX_STREAM_ACK_BYTES, MAX_STREAM_ACK_CBOR_BYTES, MAX_STREAM_PREAMBLE_BYTES,
-    MAX_STREAM_PREAMBLE_CBOR_BYTES, MAX_STREAM_PREAMBLE_GOSSIP_COUNT,
-    MAX_STREAM_SERVICE_SLUG_LEN, MIN_STREAM_SERVICE_SLUG_LEN, STREAM_BIND_ACK_MAGIC,
-    STREAM_BIND_MAGIC, StreamBindAck, StreamBindMode, StreamBindPreamble, StreamBindStatus,
-    exchange_stream_bind, exchange_stream_bind_with_timeout, send_stream_udp_bind_control,
+    MAX_STREAM_PREAMBLE_CBOR_BYTES, MAX_STREAM_PREAMBLE_GOSSIP_COUNT, MAX_STREAM_SERVICE_SLUG_LEN,
+    MIN_STREAM_SERVICE_SLUG_LEN, STREAM_BIND_ACK_MAGIC, STREAM_BIND_MAGIC, StreamBindAck,
+    StreamBindMode, StreamBindPreamble, StreamBindStatus, StreamBindTarget, exchange_stream_bind,
+    exchange_stream_bind_with_timeout, send_stream_udp_bind_control,
     send_stream_udp_bind_control_with_timeout, validate_stream_service_slug,
 };
 

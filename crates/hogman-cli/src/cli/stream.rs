@@ -35,7 +35,7 @@ use hogman_net::target_validation::is_denied_game_port;
 use crate::ops::device_name_matches_query;
 
 use super::CliContext;
-use super::args::{ConnectArgs, ConnectCommand, ListenArgs, ListenCommand};
+use super::args::{ConnectArgs, ConnectCommand, ListenArgs, ListenCommand, StreamArgs, StreamCommand};
 use super::terminal::sanitize_cli_display;
 
 /// Parsed loopback TCP or absolutized Unix domain socket endpoint argument.
@@ -2333,6 +2333,294 @@ pub(super) async fn run_connect(ctx: &CliContext, args: ConnectArgs) -> anyhow::
     outcome
 }
 
+#[derive(Debug, Serialize)]
+struct EphemeralStreamListeningStderrEvent {
+    event: &'static str,
+    pen: String,
+    group_id: String,
+    listener_id: String,
+    token: String,
+    expires_at_unix: i64,
+}
+
+#[derive(Debug, Serialize)]
+struct EphemeralStreamAcceptedStderrEvent {
+    event: &'static str,
+    peer_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    handle: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    device_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    member_id: Option<String>,
+    relayed: bool,
+}
+
+fn emit_stderr_json_line<T: Serialize>(value: &T) -> anyhow::Result<()> {
+    let mut line = serde_json::to_vec(value)?;
+    line.push(b'\n');
+    let mut stderr = io::stderr().lock();
+    stderr.write_all(&line)?;
+    stderr.flush()?;
+    Ok(())
+}
+
+/// Splices pure binary bytes between `stdin`/`stdout` and a cross-platform
+/// [`hogman_client_core::ephemeral_stream::EphemeralStreamIo`] (raw kernel half-close on Unix;
+/// transparent `win_stdio_v1` framing via `FramedWinPipeIo` on Windows).
+pub(crate) async fn splice_ephemeral_io_and_stdio<R, W>(
+    io: hogman_client_core::ephemeral_stream::EphemeralStreamIo,
+    mut stdin: R,
+    mut stdout: W,
+    cancel: tokio_util::sync::CancellationToken,
+) -> anyhow::Result<()>
+where
+    R: tokio::io::AsyncRead + Unpin + Send,
+    W: tokio::io::AsyncWrite + Unpin + Send,
+{
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    const BUF_BYTES: usize = 32 * 1024;
+    let (mut io_read, mut io_write) = tokio::io::split(io);
+    let fatal_cancel = tokio_util::sync::CancellationToken::new();
+
+    let fatal_out = fatal_cancel.clone();
+    let cancel_out = cancel.clone();
+    let io_to_stdout = async move {
+        let mut buf = vec![0u8; BUF_BYTES];
+        loop {
+            let n = tokio::select! {
+                biased;
+                _ = cancel_out.cancelled() => return Ok::<(), io::Error>(()),
+                _ = fatal_out.cancelled() => return Ok(()),
+                res = io_read.read(&mut buf) => match res {
+                    Ok(n) => n,
+                    Err(err) => {
+                        fatal_out.cancel();
+                        return Err(err);
+                    }
+                },
+            };
+            if n == 0 {
+                let _ = stdout.flush().await;
+                return Ok(());
+            }
+            if let Err(err) = stdout.write_all(&buf[..n]).await {
+                fatal_out.cancel();
+                return Err(err);
+            }
+            if let Err(err) = stdout.flush().await {
+                fatal_out.cancel();
+                return Err(err);
+            }
+        }
+    };
+
+    let fatal_in = fatal_cancel.clone();
+    let cancel_in = cancel.clone();
+    let stdin_to_io = async move {
+        let mut buf = vec![0u8; BUF_BYTES];
+        loop {
+            let n = tokio::select! {
+                biased;
+                _ = cancel_in.cancelled() => return Ok::<(), io::Error>(()),
+                _ = fatal_in.cancelled() => return Ok(()),
+                res = stdin.read(&mut buf) => res?,
+            };
+            if n == 0 {
+                if let Err(err) = io_write.shutdown().await
+                    && !matches!(
+                        err.kind(),
+                        io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                    )
+                {
+                    fatal_in.cancel();
+                    return Err(err);
+                }
+                return Ok(());
+            }
+            if let Err(err) = io_write.write_all(&buf[..n]).await {
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                ) {
+                    return Ok(());
+                }
+                fatal_in.cancel();
+                return Err(err);
+            }
+            if let Err(err) = io_write.flush().await
+                && !matches!(
+                    err.kind(),
+                    io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+                )
+            {
+                fatal_in.cancel();
+                return Err(err);
+            }
+        }
+    };
+
+    let (out_res, in_res) = tokio::join!(io_to_stdout, stdin_to_io);
+    out_res?;
+    in_res?;
+    Ok(())
+}
+
+/// Executes `hogman stream <listen|dial>` using Core Primitive #3 (ephemeral peer-authenticated
+/// `ALPN_STREAM` via running `hogman daemon`).
+pub(super) async fn run_stream(ctx: &CliContext, args: StreamArgs) -> anyhow::Result<()> {
+    use hogman_client_core::ephemeral_stream::{
+        EPHEMERAL_STREAM_DEFAULT_TTL_SECS, EphemeralDialParams, EphemeralListenParams,
+        ephemeral_stream_dial, ephemeral_stream_listen_once,
+    };
+    use hogman_client_core::ipc_transport::{default_ipc_socket_path, is_ipc_endpoint_present};
+    use hogman_net::stream::EphemeralStreamToken;
+
+    let ipc_path = default_ipc_socket_path(&ctx.state_dir);
+    if !is_ipc_endpoint_present(&ipc_path) {
+        bail!(
+            "hogman daemon is not running (missing '{}'); start it with `hogman service start` or `hogman daemon`",
+            sanitize_cli_display(&ipc_path.display().to_string())
+        );
+    }
+
+    match args.action {
+        StreamCommand::Listen {
+            allow,
+            pen,
+            ttl,
+            allow_relay,
+        } => {
+            let mut store = crate::state::ClientStore::open_readonly(ctx.state_dir.clone())?;
+            let resolved_pen = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), false)?;
+            let (rec, state) = verify_pen_active_and_load_state(&mut store, &resolved_pen.pen)?;
+
+            let mut allowed_peers = Vec::with_capacity(allow.len());
+            let mut seen = HashSet::with_capacity(allow.len());
+            for raw_peer in &allow {
+                let trimmed = raw_peer.trim();
+                if trimmed.eq_ignore_ascii_case("all") || trimmed == "*" {
+                    bail!(
+                        "`hogman stream listen` requires explicit peer allowlist entries (`--allow @handle/device` or 64-hex peer_id); wildcard `all` is not permitted"
+                    );
+                }
+                let resolved =
+                    resolve_stream_peer_arg(&state, rec.directory.as_ref(), trimmed, false)?;
+                if resolved.peer_id == rec.device_pubkey {
+                    bail!("refusing to allow local device itself on `hogman stream listen`");
+                }
+                if seen.insert(resolved.peer_id) {
+                    allowed_peers.push(resolved.peer_id);
+                }
+            }
+            if allowed_peers.is_empty() {
+                bail!("at least one explicit --allow <peer> is required");
+            }
+
+            let params = EphemeralListenParams {
+                group_id: rec.group_id,
+                allowed_peers,
+                direct_only: !allow_relay,
+                ttl_secs: ttl.unwrap_or(EPHEMERAL_STREAM_DEFAULT_TTL_SECS),
+                max_connections: 1,
+            };
+            let listener = ephemeral_stream_listen_once(&ipc_path, params).await?;
+            let token_hex = listener.info().token.to_hex();
+            emit_stderr_json_line(&EphemeralStreamListeningStderrEvent {
+                event: "listening",
+                pen: rec.pen_slug.clone(),
+                group_id: rec.group_id.to_hex(),
+                listener_id: listener.info().listener_id.clone(),
+                token: token_hex.to_string(),
+                expires_at_unix: listener.info().expires_at_unix,
+            })?;
+            drop(token_hex);
+
+            let (remote_peer, stream_io) = tokio::select! {
+                biased;
+                _ = tokio::signal::ctrl_c() => {
+                    return Ok(());
+                }
+                res = listener.accept() => res?,
+            };
+
+            emit_stderr_json_line(&EphemeralStreamAcceptedStderrEvent {
+                event: "accepted",
+                peer_id: remote_peer.peer_id.to_hex(),
+                handle: remote_peer.handle,
+                device_name: remote_peer.device_name,
+                member_id: remote_peer.member_id.map(hex::encode),
+                relayed: remote_peer.relayed,
+            })?;
+
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let cancel_sig = cancel.clone();
+            let sig_task = tokio::spawn(async move {
+                let _ = tokio::signal::ctrl_c().await;
+                cancel_sig.cancel();
+            });
+            let res = splice_ephemeral_io_and_stdio(
+                stream_io,
+                tokio::io::stdin(),
+                tokio::io::stdout(),
+                cancel,
+            )
+            .await;
+            sig_task.abort();
+            res
+        }
+        StreamCommand::Dial {
+            peer,
+            token,
+            pen,
+            timeout,
+            allow_relay,
+        } => {
+            let token_str = zeroize::Zeroizing::new(token);
+            let parsed_token = EphemeralStreamToken::from_hex(token_str.trim()).map_err(|_| {
+                anyhow::anyhow!("invalid ephemeral stream token: expected 64 hexadecimal chars")
+            })?;
+            drop(token_str);
+
+            let mut store = crate::state::ClientStore::open_readonly(ctx.state_dir.clone())?;
+            let resolved_pen = ctx.resolve_effective_pen_or_pick(&store, pen.as_deref(), false)?;
+            let (rec, state) = verify_pen_active_and_load_state(&mut store, &resolved_pen.pen)?;
+
+            let resolved_peer =
+                resolve_stream_peer_arg(&state, rec.directory.as_ref(), &peer, false)?;
+            if resolved_peer.peer_id == rec.device_pubkey {
+                bail!("refusing self-dial to local device");
+            }
+
+            let params = EphemeralDialParams {
+                group_id: rec.group_id,
+                target_peer: resolved_peer.peer_id,
+                token: parsed_token,
+                allow_relay,
+                timeout_secs: timeout,
+            };
+            let (_info, stream_io) = ephemeral_stream_dial(&ipc_path, params).await?;
+
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let cancel_sig = cancel.clone();
+            let sig_task = tokio::spawn(async move {
+                let _ = tokio::signal::ctrl_c().await;
+                cancel_sig.cancel();
+            });
+            let res = splice_ephemeral_io_and_stdio(
+                stream_io,
+                tokio::io::stdin(),
+                tokio::io::stdout(),
+                cancel,
+            )
+            .await;
+            sig_task.abort();
+            res
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3271,5 +3559,166 @@ response_header_timeout_secs = 300
             .expect("stale same-UID socket returning ECONNREFUSED must be allowed");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stream_listen_and_dial_cli_parse_and_visible_flag_budget() {
+        use crate::cli::args::{Cli, Commands, StreamCommand};
+        use clap::CommandFactory;
+
+        let root = Cli::command();
+        let stream_cmd = root
+            .find_subcommand("stream")
+            .expect("stream subcommand present");
+
+        let count_visible = |sub_name: &str| -> Vec<String> {
+            stream_cmd
+                .find_subcommand(sub_name)
+                .unwrap_or_else(|| panic!("missing stream {sub_name}"))
+                .get_arguments()
+                .filter(|a| {
+                    !a.is_hide_set()
+                        && !a.is_positional()
+                        && !a.is_global_set()
+                        && !matches!(a.get_id().as_str(), "help" | "version")
+                })
+                .map(|a| a.get_id().as_str().to_owned())
+                .collect()
+        };
+
+        let listen_flags = count_visible("listen");
+        assert_eq!(
+            listen_flags.len(),
+            3,
+            "hogman stream listen must expose 3/3 visible flags (--allow, --pen, --ttl), got {listen_flags:?}"
+        );
+        let dial_flags = count_visible("dial");
+        assert_eq!(
+            dial_flags.len(),
+            2,
+            "hogman stream dial must expose 2/3 visible flags (--pen, --timeout), got {dial_flags:?}"
+        );
+
+        let parsed_listen = Cli::try_parse_from([
+            "hogman",
+            "stream",
+            "listen",
+            "--allow",
+            "@bob/laptop",
+            "--pen",
+            "lab",
+            "--ttl",
+            "120",
+        ])
+        .expect("parse hogman stream listen");
+        match parsed_listen.command {
+            Commands::Stream(args) => match args.action {
+                StreamCommand::Listen {
+                    allow,
+                    pen,
+                    ttl,
+                    allow_relay,
+                } => {
+                    assert_eq!(allow, vec!["@bob/laptop"]);
+                    assert_eq!(pen.as_deref(), Some("lab"));
+                    assert_eq!(ttl, Some(120));
+                    assert!(!allow_relay);
+                }
+                other => panic!("expected Listen, got {other:?}"),
+            },
+            other => panic!("expected Stream, got {other:?}"),
+        }
+
+        let tok = "ab".repeat(32);
+        let parsed_dial = Cli::try_parse_from([
+            "hogman",
+            "stream",
+            "dial",
+            "@alice/desktop",
+            &tok,
+            "--pen",
+            "lab",
+            "--timeout",
+            "15",
+        ])
+        .expect("parse hogman stream dial");
+        match parsed_dial.command {
+            Commands::Stream(args) => match args.action {
+                StreamCommand::Dial {
+                    peer,
+                    token,
+                    pen,
+                    timeout,
+                    allow_relay,
+                } => {
+                    assert_eq!(peer, "@alice/desktop");
+                    assert_eq!(token, tok);
+                    assert_eq!(pen.as_deref(), Some("lab"));
+                    assert_eq!(timeout, Some(15));
+                    assert!(!allow_relay);
+                }
+                other => panic!("expected Dial, got {other:?}"),
+            },
+            other => panic!("expected Stream, got {other:?}"),
+        }
+
+        // TTL bounds 5..=600 enforced by clap parser.
+        assert!(
+            Cli::try_parse_from(["hogman", "stream", "listen", "--allow", "@bob/a", "--ttl", "4"])
+                .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "hogman",
+                "stream",
+                "listen",
+                "--allow",
+                "@bob/a",
+                "--ttl",
+                "601"
+            ])
+            .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn splice_ephemeral_io_and_stdio_preserves_half_close_on_raw_and_framed_duplex() {
+        use hogman_client_core::ephemeral_stream::EphemeralStreamIo;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        for framed in [false, true] {
+            let (a_raw, b_raw) = tokio::io::duplex(4096);
+            let a_io = if framed {
+                EphemeralStreamIo::from_framed_duplex(a_raw)
+            } else {
+                EphemeralStreamIo::from_duplex(a_raw)
+            };
+            let mut b_io = if framed {
+                EphemeralStreamIo::from_framed_duplex(b_raw)
+            } else {
+                EphemeralStreamIo::from_duplex(b_raw)
+            };
+
+            let peer_task = tokio::spawn(async move {
+                let mut req = Vec::new();
+                b_io.read_to_end(&mut req).await.unwrap();
+                assert_eq!(req, b"stdio-in-payload");
+                b_io.write_all(b"stdio-out-reply").await.unwrap();
+                b_io.shutdown().await.unwrap();
+            });
+
+            let stdin = std::io::Cursor::new(b"stdio-in-payload".to_vec());
+            let mut stdout = Vec::new();
+            splice_ephemeral_io_and_stdio(
+                a_io,
+                stdin,
+                &mut stdout,
+                tokio_util::sync::CancellationToken::new(),
+            )
+            .await
+            .expect("splice succeeds");
+            peer_task.await.unwrap();
+            assert_eq!(stdout, b"stdio-out-reply");
+        }
     }
 }

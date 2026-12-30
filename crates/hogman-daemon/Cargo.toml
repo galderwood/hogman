@@ -25,6 +25,7 @@ bytes.workspace = true
 cap-std.workspace = true
 ciborium.workspace = true
 dashmap.workspace = true
+data-encoding.workspace = true
 hex.workspace = true
 hogman-api-server.workspace = true
 hogman-client-core.workspace = true
@@ -43,6 +44,7 @@ reqwest.workspace = true
 rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+subtle.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "fs", "io-std", "process"] }
 tokio-util.workspace = true

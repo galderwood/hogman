@@ -680,7 +680,7 @@ async fn gate3_stream_udp_tunnel_direct_only_tcp_and_1300b_fragmented_udp_loopba
             let bind = StreamBindPreamble::read_from(&mut bind_recv)
                 .await
                 .expect("read HGMS UdpDatagram bind preamble");
-            assert_eq!(bind.service, "valheim");
+            assert_eq!(bind.service(), Some("valheim"));
             assert_eq!(bind.mode, StreamBindMode::UdpDatagram);
             StreamBindAck::ok()
                 .write_to(&mut ack_send)
@@ -695,7 +695,7 @@ async fn gate3_stream_udp_tunnel_direct_only_tcp_and_1300b_fragmented_udp_loopba
                 let bind = StreamBindPreamble::read_from(&mut recv)
                     .await
                     .expect("read HGMS TcpStream bind preamble");
-                assert_eq!(bind.service, "valheim");
+                assert_eq!(bind.service(), Some("valheim"));
                 assert_eq!(bind.mode, StreamBindMode::TcpStream);
                 StreamBindAck::ok()
                     .write_to(&mut send)

@@ -417,6 +417,7 @@ impl DaemonInner {
                                 item.rec.allowed_relay_urls.clone(),
                                 item.authority_routes.clone(),
                             );
+                            tbl.update_peer_profiles(item.rec.directory.as_ref());
                             tbl.update_connect_services(
                                 item.resolved_connect_services.clone(),
                                 item.rec.pinned_stream_hosts.clone(),
@@ -740,6 +741,7 @@ impl DaemonInner {
             authority_routes,
             hints,
         );
+        route_table.update_peer_profiles(rec.directory.as_ref());
         route_table.update_connect_services(
             resolved_connect_services,
             rec.pinned_stream_hosts.clone(),
@@ -840,7 +842,7 @@ impl DaemonInner {
         let (routes_version, routes_version_rx) = watch::channel(0u64);
         let send_handler: Arc<dyn SendConnectionHandler> =
             Arc::clone(&self.transfer_manager) as Arc<dyn SendConnectionHandler>;
-        let inbound_router = PenInboundRouter::start(
+        let inbound_router = PenInboundRouter::start_with_ephemeral_budget(
             rec.group_id,
             rec.device_pubkey,
             Arc::clone(&endpoint),
@@ -851,6 +853,7 @@ impl DaemonInner {
             pen_cancel.child_token(),
             DEFAULT_PEN_MAX_INBOUND_CONNECTIONS,
             send_handler,
+            Arc::clone(&self.global_ephemeral_budget),
         );
         if rec.accept_incoming_sends {
             let _ = inbound_router.set_send_persistent_enabled(true);
@@ -1607,6 +1610,7 @@ impl DaemonInner {
                             rec.allowed_relay_urls.clone(),
                             authority_routes,
                         );
+                        tbl.update_peer_profiles(rec.directory.as_ref());
                         tbl.update_connect_services(
                             resolved_connect_services,
                             rec.pinned_stream_hosts.clone(),

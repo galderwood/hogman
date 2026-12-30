@@ -1350,7 +1350,7 @@ mod tests {
                 let bind = StreamBindPreamble::read_from(&mut bind_recv)
                     .await
                     .expect("read HGMS UDP bind preamble");
-                assert_eq!(bind.service, "valheim");
+                assert_eq!(bind.service(), Some("valheim"));
                 assert_eq!(bind.mode, StreamBindMode::UdpDatagram);
                 StreamBindAck::ok()
                     .write_to(&mut ack_send)
@@ -1364,7 +1364,7 @@ mod tests {
                 let tcp_bind = StreamBindPreamble::read_from(&mut recv)
                     .await
                     .expect("read HGMS TCP bind preamble");
-                assert_eq!(tcp_bind.service, "valheim");
+                assert_eq!(tcp_bind.service(), Some("valheim"));
                 assert_eq!(tcp_bind.mode, StreamBindMode::TcpStream);
                 StreamBindAck::ok().write_to(&mut send).await.unwrap();
                 let mut buf = [0u8; 4];

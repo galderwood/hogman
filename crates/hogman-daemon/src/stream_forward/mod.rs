@@ -381,9 +381,14 @@ impl StreamClientConnection {
         if !ack.is_ok() {
             let _ = send.reset(VarInt::from_u32(STREAM_ABORT_CODE));
             let _ = recv.stop(VarInt::from_u32(STREAM_ABORT_CODE));
+            let target_desc = match &preamble.target {
+                hogman_net::stream::StreamBindTarget::Named(svc) => format!("service '{svc}'"),
+                hogman_net::stream::StreamBindTarget::Ephemeral(_) => {
+                    "ephemeral stream".to_owned()
+                }
+            };
             return Err(StreamOpenError::Denied(format!(
-                "remote peer denied stream connection for service '{}' (unknown service, peer not allowlisted, concurrency limit, or upstream unavailable)",
-                preamble.service
+                "remote peer denied stream connection for {target_desc} (unknown target, peer not allowlisted, concurrency limit, or upstream unavailable)"
             )));
         }
         Ok((send, recv))
@@ -1606,7 +1611,7 @@ mod tests {
                             else {
                                 return;
                             };
-                            if preamble.service == "deny-svc" {
+                            if preamble.service() == Some("deny-svc") {
                                 let _ = StreamBindAck::denied().write_to(&mut send).await;
                                 let _ = send.finish();
                                 return;
@@ -1918,7 +1923,7 @@ mod tests {
                                 return;
                             };
                             hits_i.fetch_add(1, Ordering::SeqCst);
-                            if preamble.service == "deny-uds" {
+                            if preamble.service() == Some("deny-uds") {
                                 let _ = StreamBindAck::denied().write_to(&mut send).await;
                                 let _ = send.finish();
                                 return;

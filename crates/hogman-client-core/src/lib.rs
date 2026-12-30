@@ -9,10 +9,13 @@
 
 #![forbid(unsafe_code)]
 
+pub mod app_msg;
 pub mod browser_open;
 pub mod cert_status;
 pub mod config;
 pub mod dev_guard;
+pub mod ephemeral_stream;
+pub mod ipc_transport;
 pub mod lock_log;
 pub mod net_bind;
 pub mod pac;
@@ -22,6 +25,7 @@ pub mod registry_client;
 pub mod share_query;
 pub mod state;
 pub mod unix_sock;
+pub mod win_pipe_frame;
 pub mod windows_acl;
 
 use std::sync::atomic::{AtomicBool, Ordering};

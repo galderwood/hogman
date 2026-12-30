@@ -296,6 +296,9 @@ pub enum Commands {
     /// default; pass `--stdio` for raw TCP piping), or manage connects and TOFU host trust pins.
     Connect(ConnectArgs),
 
+    /// Open or dial an ephemeral peer-authenticated direct byte stream (`ALPN_STREAM`).
+    Stream(StreamArgs),
+
     /// Recover pen ownership forward-only using a 24-word BIP-39 offline recovery phrase (read from stdin).
     ///
     /// By default, revokes every active Layer-0 device except this local device (when active)
@@ -383,6 +386,67 @@ pub enum Commands {
     /// Receive direct peer-to-peer file or folder transfers from devices in your pen.
     #[command(long_about = super::send::RECEIVE_LONG_ABOUT)]
     Receive(ReceiveArgs),
+}
+
+/// Arguments for `hogman stream <listen|dial>`.
+#[derive(Debug, Args)]
+pub struct StreamArgs {
+    #[command(subcommand)]
+    pub action: StreamCommand,
+}
+
+/// Subcommands under `hogman stream`.
+#[derive(Debug, Subcommand)]
+pub enum StreamCommand {
+    /// Listen for one ephemeral peer-authenticated byte stream (JSON events on stderr; raw bytes on stdin/stdout).
+    Listen {
+        /// Allowed peer(s): `@handle/device` or 64-hex `peer_id` (repeatable, required).
+        #[arg(long = "allow", value_name = "PEER", required = true)]
+        allow: Vec<String>,
+
+        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long, value_name = "SLUG")]
+        pen: Option<String>,
+
+        /// Listener lifetime in seconds (`5..=600`, default `300`).
+        #[arg(
+            long,
+            value_name = "SECS",
+            value_parser = clap::value_parser!(u64).range(5..=600)
+        )]
+        ttl: Option<u64>,
+
+        /// Permit relay fallback instead of requiring a direct P2P path.
+        #[arg(long, hide = true)]
+        allow_relay: bool,
+    },
+
+    /// Dial a peer's ephemeral byte stream using its 64-hex token (raw bytes on stdin/stdout).
+    Dial {
+        /// Target peer: `@handle/device` or 64-hex `peer_id`.
+        #[arg(value_name = "PEER")]
+        peer: String,
+
+        /// 64-hex ephemeral stream capability token printed by `hogman stream listen`.
+        #[arg(value_name = "TOKEN")]
+        token: String,
+
+        /// Pen slug (defaults to sole active pen or `config.json` `default_pen`).
+        #[arg(long, value_name = "SLUG")]
+        pen: Option<String>,
+
+        /// Connect/bind timeout in seconds (`1..=60`, default `10`).
+        #[arg(
+            long,
+            value_name = "SECS",
+            value_parser = clap::value_parser!(u64).range(1..=60)
+        )]
+        timeout: Option<u64>,
+
+        /// Permit relay fallback instead of requiring a direct P2P path.
+        #[arg(long, hide = true)]
+        allow_relay: bool,
+    },
 }
 
 /// Arguments for `hogman send <TARGET> <PATH> [--pen <SLUG>]`.

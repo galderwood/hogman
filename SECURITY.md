@@ -15,7 +15,7 @@ This policy covers:
 
 - [`crates/`](crates/) — the Hogman Rust workspace
 - [`browser-ext/`](browser-ext/) — the Chrome and Firefox browser extension
-- Official released client binaries
+- Official released client binaries and container images
 
 ## What to expect
 

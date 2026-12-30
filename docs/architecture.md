@@ -248,7 +248,7 @@ Game shares (`hogman share <name> <host:port> --game <tcp|udp|tcp_udp>`, connect
 
 ### 7.5 Zero-Internet Sealed Docker Sidecar
 
-For hosting unmodified Dockerized web applications with zero outbound internet or LAN access (`network_mode: none`), `hogman-hostd` ships as a multi-arch `FROM scratch` static musl container image (`65532:65532`, no shell, baked Mozilla CA bundle with runtime `SSL_CERT_FILE` override). In the default 3-container topology, `hogman-bridge` shares the app container's `network_mode: none` namespace and bridges `127.0.0.1:8080` over a `0700`/`0600` Unix socket (`SO_PEERCRED` UID `65532`) to `hogman-sidecar` (`O_NOFOLLOW` + `SO_PEERCRED`); an optional 2-container `SharedGid` (`0750`/`0660`) topology supports apps that natively speak HTTP over a Unix socket. See [docs/sealed-server.md](sealed-server.md) for deployment details.
+For zero-network private services on Linux, see [docs/zero-network-systemd.md](zero-network-systemd.md) (native systemd `PrivateNetwork=yes` + Unix domain socket).
 
 ---
 

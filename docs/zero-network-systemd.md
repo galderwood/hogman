@@ -2,7 +2,7 @@
 
 Run an internal web app, ops dashboard, or admin panel on a Linux host with **no network access at all** (`PrivateNetwork=yes`) and **no open TCP ports**, reachable only by active members of a Hogman pen over mutually authenticated HTTPS (`ALPN_WEB`).
 
-Unlike the [Docker 3-container sealed sidecar](sealed-server.md), this setup needs no Docker daemon or bridge container — systemd isolates the app process directly, and the app binds a Unix domain socket that `hogman hostd` connects to.
+This setup needs no Docker daemon or bridge container — systemd isolates the app process directly, and the app binds a Unix domain socket that `hogman` connects to.
 
 ## Why use this pattern
 
@@ -178,7 +178,7 @@ WantedBy=multi-user.target
 | Option | Best for | Requires Docker? | App change needed? |
 | --- | --- | --- | --- |
 | **systemd `PrivateNetwork=yes` + Unix socket** (this guide) | Native Linux services, ops dashboards, and small Go/Rust/Python apps | No | Must listen on a Unix socket (and ideally check `SO_PEERCRED`) |
-| **[Docker 3-container sealed sidecar](sealed-server.md)** | Off-the-shelf container images that only listen on `127.0.0.1:<port>` | Yes | None (`hogman-bridge` handles Unix-to-loopback TCP) |
+| **Direct native service** | Services running directly on the host | No | Bind a Unix domain socket or loopback port |
 
 ## Security boundaries
 

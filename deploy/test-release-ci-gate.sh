@@ -21,7 +21,7 @@ python3 -I - "$RELEASE_YML" "$GATE_SNIPPET" <<'PY'
 import sys
 raw = open(sys.argv[1], encoding="utf-8").read().splitlines()
 start = next(i for i, l in enumerate(raw) if "check_ci_gate_green()" in l)
-end = next(i for i in range(start, len(raw)) if 'owner_lc="$' in raw[i])
+end = next(i for i in range(start, len(raw)) if 'echo "tag=$tag"' in raw[i]) - 1
 # Walk back to include the 40-hex guard line right before check_ci_gate_green()
 start -= 1
 body = [l[10:] if l.startswith("          ") else l for l in raw[start:end]]

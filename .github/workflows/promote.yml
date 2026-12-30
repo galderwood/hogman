@@ -5,24 +5,22 @@
 # strictly separate from `release.yml`'s `CORE_RELEASE_*` keys) and
 # `contents: write` are NEVER exposed to candidate artifact downloads or execution:
 #   1. `verify-candidate`: zero secrets, `contents: read`, `attestations: read`,
-#      `packages: read`, no protected environment. Validates governance refs,
-#      downloads assets, checks exact asset set (allowing and verifying a full
-#      pre-existing `hogman-PROMOTION*` triple against the pinned promotion
-#      keyring for safe re-runs), verifies dual-signed `hogman-SHA256SUMS`
-#      against the pinned release keyring + serial monotonicity + SLSA
-#      provenance + GHCR sidecar, runs Linux binary and sidecar `--version`
-#      smoke checks strictly inside `--network none --read-only --cap-drop ALL
-#      --security-opt no-new-privileges:true` containers, and emits strictly
-#      regex-validated outputs.
+#      no protected environment. Validates governance refs, downloads assets,
+#      checks exact asset set (allowing and verifying a full pre-existing
+#      `hogman-PROMOTION*` triple against the pinned promotion keyring for safe
+#      re-runs), verifies dual-signed `hogman-SHA256SUMS` against the pinned
+#      release keyring + serial monotonicity + SLSA provenance, runs Linux binary
+#      `--version` smoke checks strictly inside `--network none --read-only
+#      --cap-drop ALL --security-opt no-new-privileges:true` containers, and
+#      emits strictly regex-validated outputs.
 #   2. `sign-and-promote`: runs inside protected main-only `environment: promote`
-#      (maintainer approval) with `contents: write` and `packages: write`.
-#      NEVER downloads or executes any candidate binary or container. Re-validates
-#      every job output and governance ref, signs and self-verifies canonical LF
-#      `hogman-PROMOTION` against the pinned promotion keyring in an isolated
-#      step without `GH_TOKEN`, then uploads the promotion triple, flips GitHub
-#      Release to `latest` (asserting `publishedAt` invariance), and moves
-#      `ghcr.io/<owner>/hogman-sidecar:latest` to the attested digest in separate
-#      steps without signing keys.
+#      (maintainer approval) with `contents: write`. NEVER downloads or executes
+#      any candidate binary or container. Re-validates every job output and
+#      governance ref, signs and self-verifies canonical LF `hogman-PROMOTION`
+#      against the pinned promotion keyring in an isolated step without
+#      `GH_TOKEN`, then uploads the promotion triple and flips GitHub Release to
+#      `latest` (asserting `publishedAt` invariance) in separate steps without
+#      signing keys.
 name: promote
 
 on:
@@ -62,7 +60,6 @@ jobs:
     permissions:
       contents: read
       attestations: read
-      packages: read
     outputs:
       tag: ${{ steps.verify.outputs.tag }}
       cand_serial: ${{ steps.verify.outputs.cand_serial }}
@@ -70,7 +67,6 @@ jobs:
       prev_latest_tag: ${{ steps.verify.outputs.prev_latest_tag }}
       prev_latest_serial: ${{ steps.verify.outputs.prev_latest_serial }}
       published_at_before: ${{ steps.verify.outputs.published_at_before }}
-      sidecar_digest: ${{ steps.verify.outputs.sidecar_digest }}
     env:
       GH_TOKEN: ${{ github.token }}
       TAG_INPUT: ${{ inputs.tag }}
@@ -146,16 +142,14 @@ jobs:
           [[ "$tag" =~ ^v[0-9]{1,2}\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] && [[ "$tag" != *..* ]] \
             || { echo "promote: invalid V2 prerelease tag '$tag'" >&2; exit 1; }
           ver="${tag#v}"
-          owner_lc="$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')"
-          image="ghcr.io/$owner_lc/hogman-sidecar"
 
           meta="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" \
-            --json tagName,isDraft,isPrerelease,publishedAt,targetCommitish,body,assets)" \
+            --json tagName,isDraft,isPrerelease,publishedAt,targetCommitish,assets)" \
             || { echo "promote: release $tag not found in $GITHUB_REPOSITORY" >&2; exit 1; }
 
           parsed="$(python3 -c '
           import json, re, sys
-          want_tag, want_image = sys.argv[1:3]
+          want_tag = sys.argv[1]
           d = json.load(sys.stdin)
           got_tag = d.get("tagName")
           if got_tag != want_tag:
@@ -211,22 +205,14 @@ jobs:
                   f"promote: asset set mismatch (unexpected={unexpected}, missing_promo={missing_promo})\n"
               )
               sys.exit(1)
-          body = d.get("body") or ""
-          pat = re.compile(re.escape(want_image) + r":" + re.escape(want_tag) + r"@(sha256:[0-9a-f]{64})")
-          matches = sorted(set(pat.findall(body)))
-          if len(matches) != 1:
-              sys.stderr.write(f"promote: expected exactly one sidecar image ref for {want_image}:{want_tag} in release notes, found {len(matches)}\n")
-              sys.exit(1)
           print(pub_at)
           print(target)
-          print(matches[0])
           print(has_preexisting_promo)
-          ' "$tag" "$image" <<<"$meta")"
+          ' "$tag" <<<"$meta")"
 
           {
             IFS= read -r published_at_before
             IFS= read -r target_commit
-            IFS= read -r sidecar_digest
             IFS= read -r has_preexisting_promo
           } <<<"$parsed"
 
@@ -864,50 +850,6 @@ jobs:
           rm -f "$att_file"
           echo "verified asset digests, subject[].name bindings, and SLSA provenance (release.yml) for $tag"
 
-          # Verify GHCR sidecar :$TAG digest matches release notes, SLSA provenance
-          # (API + OCI referrer), multi-arch manifest list, UID 65532, no shell, and --version.
-          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
-          got_tag_digest="$(docker buildx imagetools inspect --format '{{json .Manifest.Digest}}' "$image:$tag" | jq -r .)"
-          [ "$got_tag_digest" = "$sidecar_digest" ] \
-            || { echo "promote: $image:$tag resolved to $got_tag_digest, expected attested $sidecar_digest" >&2; exit 1; }
-
-          sidecar_sha="${sidecar_digest#sha256:}"
-          rm -f "$att_file"
-          gh attestation verify "oci://$image@$sidecar_digest" \
-            --repo "$GITHUB_REPOSITORY" \
-            --deny-self-hosted-runners \
-            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
-            --format json > "$att_file"
-          verify_subject_and_ref "$image" "$sidecar_sha" "$tag" "$att_file"
-          rm -f "$att_file"
-          gh attestation verify "oci://$image@$sidecar_digest" \
-            --repo "$GITHUB_REPOSITORY" \
-            --bundle-from-oci \
-            --deny-self-hosted-runners \
-            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
-            --format json > "$att_file"
-          verify_subject_and_ref "$image" "$sidecar_sha" "$tag" "$att_file"
-          rm -f "$att_file"
-
-          insp="$(docker buildx imagetools inspect "$image@$sidecar_digest")"
-          grep -q 'linux/amd64' <<<"$insp" || { echo "promote: sidecar manifest list missing linux/amd64" >&2; exit 1; }
-          grep -q 'linux/arm64' <<<"$insp" || { echo "promote: sidecar manifest list missing linux/arm64" >&2; exit 1; }
-          docker pull -q "$image@$sidecar_digest"
-          img_user="$(docker inspect -f '{{.Config.User}}' "$image@$sidecar_digest")"
-          [ "$img_user" = "65532:65532" ] || { echo "promote: sidecar User = $img_user, want 65532:65532" >&2; exit 1; }
-          if docker run --rm --network none --read-only --cap-drop ALL \
-            --security-opt no-new-privileges:true --entrypoint /bin/sh \
-            "$image@$sidecar_digest" -c true >/dev/null 2>&1; then
-            echo "promote: sidecar image unexpectedly contains /bin/sh" >&2
-            exit 1
-          fi
-          ctr_ver_out="$(docker run --rm --network none --read-only --cap-drop ALL \
-            --security-opt no-new-privileges:true \
-            "$image@$sidecar_digest" --version)"
-          grep -qF "$ver" <<<"$ctr_ver_out" \
-            || { echo "promote: sidecar --version '$ctr_ver_out' != expected '$ver'" >&2; exit 1; }
-          echo "verified GHCR $image:$tag == $sidecar_digest (API + OCI provenance + UID 65532 + sandboxed --version '$ctr_ver_out')"
-
           # Strictly regex-validate every emitted job output before handing off to sign-and-promote.
           [[ "$tag" =~ ^v[0-9]{1,2}\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] && [[ "$tag" != *..* ]] \
             || { echo "promote: invalid output tag '$tag'" >&2; exit 1; }
@@ -925,8 +867,6 @@ jobs:
           fi
           [[ "$published_at_before" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$ ]] \
             || { echo "promote: invalid output published_at_before '$published_at_before'" >&2; exit 1; }
-          [[ "$sidecar_digest" =~ ^sha256:[0-9a-f]{64}$ ]] \
-            || { echo "promote: invalid output sidecar_digest '$sidecar_digest'" >&2; exit 1; }
 
           {
             echo "tag=$tag"
@@ -935,12 +875,7 @@ jobs:
             echo "prev_latest_tag=$prev_latest_tag"
             echo "prev_latest_serial=$prev_latest_serial"
             echo "published_at_before=$published_at_before"
-            echo "sidecar_digest=$sidecar_digest"
           } >> "$GITHUB_OUTPUT"
-
-      - name: Log out of GHCR
-        if: always()
-        run: docker logout ghcr.io >/dev/null 2>&1 || true
 
   sign-and-promote:
     name: sign promotion attestation and promote to latest
@@ -951,13 +886,11 @@ jobs:
     environment: promote
     permissions:
       contents: write      # upload promotion attestation + flip prerelease -> latest on GitHub Releases
-      packages: write      # tag ghcr.io/<owner>/hogman-sidecar:latest
     steps:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: "1.27.5"
           cache: false
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       # R2-B1, R2-C1: Dedicated promotion signing secrets are isolated strictly to
       # this step inside main-only `environment: promote` with ZERO candidate
@@ -1284,32 +1217,3 @@ jobs:
           done
           [ "$live" = "$ver" ] || { echo "promote: live latest returned '$live', expected '$ver'" >&2; exit 1; }
           echo "promoted $TAG (serial=$CAND_SERIAL, prev=${PREV_LATEST_TAG:-none}/${PREV_LATEST_SERIAL:-none}) to latest (publishedAt invariant: $PUBLISHED_AT_BEFORE)"
-
-      - name: Move sidecar :latest tag to attested digest
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ACTOR: ${{ github.actor }}
-          REPO_OWNER: ${{ github.repository_owner }}
-          TAG: ${{ needs.verify-candidate.outputs.tag }}
-          DIGEST: ${{ needs.verify-candidate.outputs.sidecar_digest }}
-        run: |
-          set -euo pipefail
-          [[ "$TAG" =~ ^v[0-9]{1,2}\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] && [[ "$TAG" != *..* ]] \
-            || { echo "promote: invalid TAG '$TAG'" >&2; exit 1; }
-          [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] \
-            || { echo "promote: invalid DIGEST '$DIGEST'" >&2; exit 1; }
-          owner_lc="$(printf '%s' "$REPO_OWNER" | tr '[:upper:]' '[:lower:]')"
-          image="ghcr.io/$owner_lc/hogman-sidecar"
-
-          printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
-          docker buildx imagetools create -t "$image:latest" "$image@$DIGEST"
-          for ref in "$image:$TAG" "$image:latest"; do
-            got="$(docker buildx imagetools inspect --format '{{json .Manifest.Digest}}' "$ref" | jq -r .)"
-            [ "$got" = "$DIGEST" ] \
-              || { echo "promote: $ref resolved to $got, expected $DIGEST" >&2; exit 1; }
-          done
-          echo "tagged $image:latest -> $DIGEST (matches attested $image:$TAG)"
-
-      - name: Log out of GHCR
-        if: always()
-        run: docker logout ghcr.io >/dev/null 2>&1 || true

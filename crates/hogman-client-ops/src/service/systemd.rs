@@ -8,9 +8,9 @@ use anyhow::{Context, bail};
 
 use super::{
     CmdOutput, CommandRunner, ServiceEnv, ServiceInstallOutcome, ServiceInstallRequest,
-    ServiceKind, ServicePlatform, ServiceStatus, ServiceUninstallOutcome,
-    UNIFIED_HOSTD_SERVICE_ERROR, atomic_write_verified_file, build_service_program_args,
-    remove_verified_regular_file, validate_no_control_chars, verify_executable_binary,
+    ServiceKind, ServicePlatform, ServiceStatus, ServiceUninstallOutcome, atomic_write_verified_file,
+    build_service_program_args, remove_verified_regular_file, validate_no_control_chars,
+    verify_executable_binary,
 };
 
 /// Resolves an absolute system `systemctl` path (`/usr/bin/systemctl` or `/bin/systemctl`)
@@ -24,18 +24,16 @@ pub(crate) fn resolve_systemctl_program() -> &'static str {
     "systemctl"
 }
 
-/// Linux systemd user unit filename (`hogman-{daemon,hostd}.service` in prod;
-/// `hogman-dev-{daemon,hostd}.service` under `--features dev-client`).
+/// Linux systemd user unit filename (`hogman-daemon.service` in prod;
+/// `hogman-dev-daemon.service` under `--features dev-client`).
 pub const fn systemd_unit_name(kind: ServiceKind) -> &'static str {
     if hogman_client_core::dev_guard::IS_DEV_CLIENT {
         match kind {
             ServiceKind::Daemon => "hogman-dev-daemon.service",
-            ServiceKind::Hostd => "hogman-dev-hostd.service",
         }
     } else {
         match kind {
             ServiceKind::Daemon => "hogman-daemon.service",
-            ServiceKind::Hostd => "hogman-hostd.service",
         }
     }
 }
@@ -99,9 +97,6 @@ pub fn escape_systemd_arg(label: &str, arg: &str) -> anyhow::Result<String> {
 /// Renders a hardened `systemd --user` unit for [`ServiceKind::Daemon`] (`UMask=0077`,
 /// `NoNewPrivileges=yes`, `PrivateTmp=yes`, `Restart=on-failure`, `RestartSec=5`).
 pub fn render_systemd_unit(kind: ServiceKind, program_args: &[String]) -> anyhow::Result<String> {
-    if kind == ServiceKind::Hostd {
-        bail!("{UNIFIED_HOSTD_SERVICE_ERROR}");
-    }
     if program_args.is_empty() {
         bail!("systemd ExecStart arguments must not be empty");
     }
@@ -226,9 +221,6 @@ pub(super) fn install(
     runner: &dyn CommandRunner,
     req: &ServiceInstallRequest,
 ) -> anyhow::Result<ServiceInstallOutcome> {
-    if req.kind == ServiceKind::Hostd {
-        bail!("{UNIFIED_HOSTD_SERVICE_ERROR}");
-    }
     // Always enforce #4401 binary ownership & permission rules first, even on headless hosts.
     let verified_bin = verify_executable_binary(&req.binary_path)?;
 
@@ -370,9 +362,6 @@ pub(super) fn start(
     runner: &dyn CommandRunner,
     kind: ServiceKind,
 ) -> anyhow::Result<String> {
-    if kind == ServiceKind::Hostd {
-        bail!("{UNIFIED_HOSTD_SERVICE_ERROR}");
-    }
     match check_systemd_user_available(env, runner) {
         SystemdAvailability::Available => {}
         SystemdAvailability::Unavailable(_) => bail!("{}", unavailable_hint(kind)),
@@ -429,9 +418,6 @@ pub(super) fn restart(
     runner: &dyn CommandRunner,
     kind: ServiceKind,
 ) -> anyhow::Result<String> {
-    if kind == ServiceKind::Hostd {
-        bail!("{UNIFIED_HOSTD_SERVICE_ERROR}");
-    }
     match check_systemd_user_available(env, runner) {
         SystemdAvailability::Available => {}
         SystemdAvailability::Unavailable(_) => bail!("{}", unavailable_hint(kind)),
@@ -630,227 +616,4 @@ pub(super) fn uninstall(
         detail,
         warnings,
     })
-}
-
-/// Checks one parsed `/proc/<pid>/{comm,status}` entry and returns an error reason if it
-/// represents a non-zombie process named `target_comm` belonging to `target_uid` (or a
-/// malformed `target_comm` entry whose UID/state cannot be proven safe).
-#[cfg(any(target_os = "linux", test))]
-pub(crate) fn check_proc_entry_live_match(
-    pid: u32,
-    comm: &str,
-    status_raw: &str,
-    target_comm: &str,
-    target_uid: u32,
-) -> Option<String> {
-    let mut status_name: Option<&str> = None;
-    let mut state_code: Option<char> = None;
-    let mut uids: Option<(u32, u32)> = None;
-
-    for line in status_raw.lines() {
-        if let Some(rest) = line.strip_prefix("Name:") {
-            status_name = Some(rest.trim());
-        } else if let Some(rest) = line.strip_prefix("State:") {
-            state_code = rest
-                .split_whitespace()
-                .next()
-                .and_then(|tok| tok.chars().next());
-        } else if let Some(rest) = line.strip_prefix("Uid:") {
-            let mut cols = rest.split_whitespace();
-            if let (Some(real_s), Some(eff_s)) = (cols.next(), cols.next())
-                && let (Ok(real), Ok(eff)) = (real_s.parse::<u32>(), eff_s.parse::<u32>())
-            {
-                uids = Some((real, eff));
-            }
-        }
-    }
-
-    let comm_trimmed = comm.trim_end_matches(['\r', '\n']);
-    let name_matches = comm_trimmed == target_comm || status_name == Some(target_comm);
-    if !name_matches {
-        return None;
-    }
-
-    let Some((real_uid, eff_uid)) = uids else {
-        return Some(format!(
-            "cannot confirm legacy {target_comm} (pid {pid}) exited: malformed /proc/{pid}/status Uid field"
-        ));
-    };
-    if real_uid != target_uid && eff_uid != target_uid {
-        return None;
-    }
-
-    if matches!(state_code, Some('Z' | 'X')) {
-        return None;
-    }
-
-    let state_desc = state_code
-        .map(|c| format!("state {c}"))
-        .unwrap_or_else(|| "unknown state".to_owned());
-    Some(format!(
-        "legacy {target_comm} process is still running (pid {pid}, uid {target_uid}, {state_desc}) while systemd --user bus is unavailable; stop it before starting unified hogman daemon to avoid duplicate NodeId collisions"
-    ))
-}
-
-/// Scans `<proc_root>/<pid>/{comm,status}` using pure safe Rust (zero external commands)
-/// and fails closed if `<proc_root>` cannot be read or if any non-zombie process belonging
-/// to `target_uid` is named `target_comm`.
-#[cfg(any(target_os = "linux", test))]
-pub(crate) fn ensure_no_live_same_uid_proc(
-    proc_root: &Path,
-    target_comm: &str,
-    target_uid: u32,
-) -> anyhow::Result<()> {
-    let entries = std::fs::read_dir(proc_root).with_context(|| {
-        format!(
-            "cannot confirm legacy {target_comm} exited while systemd --user bus is unavailable: failed reading {}",
-            proc_root.display()
-        )
-    })?;
-
-    let self_pid = std::process::id();
-    for entry_res in entries {
-        let entry = entry_res.with_context(|| {
-            format!(
-                "cannot confirm legacy {target_comm} exited: failed enumerating {}",
-                proc_root.display()
-            )
-        })?;
-        let file_name = entry.file_name();
-        let Some(name_str) = file_name.to_str() else {
-            continue;
-        };
-        if name_str.is_empty() || !name_str.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-        let Ok(pid) = name_str.parse::<u32>() else {
-            continue;
-        };
-        if pid == self_pid {
-            continue;
-        }
-
-        let pid_dir = entry.path();
-        let comm_raw = match std::fs::read_to_string(pid_dir.join("comm")) {
-            Ok(s) => s,
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
-                ) || err.raw_os_error() == Some(3) =>
-            {
-                // Process exited concurrently (ENOENT/ESRCH) or hidden by hidepid.
-                continue;
-            }
-            Err(err) => {
-                bail!(
-                    "cannot confirm legacy {target_comm} exited: failed reading {}/comm: {err}",
-                    pid_dir.display()
-                );
-            }
-        };
-        let comm = comm_raw.trim_end_matches(['\r', '\n']);
-        if comm != target_comm {
-            continue;
-        }
-
-        let status_raw = match std::fs::read_to_string(pid_dir.join("status")) {
-            Ok(s) => s,
-            Err(err) if err.kind() == io::ErrorKind::NotFound || err.raw_os_error() == Some(3) => {
-                // Process exited between reading `comm` and `status`.
-                continue;
-            }
-            Err(err) => {
-                bail!(
-                    "cannot confirm legacy {target_comm} (pid {pid}) exited: failed reading {}/status: {err}",
-                    pid_dir.display()
-                );
-            }
-        };
-
-        if let Some(reason) =
-            check_proc_entry_live_match(pid, comm, &status_raw, target_comm, target_uid)
-        {
-            bail!("{reason}");
-        }
-    }
-    Ok(())
-}
-
-/// Re-queries live `systemd --user` state AFTER [`uninstall`] removed the unit file so
-/// [`super::retire_legacy_user_hostd`] fails closed if `hogman-hostd` is still running (`B1`/`S6`).
-///
-/// Unlike [`status`], this does NOT short-circuit when the `.service` file is absent on disk.
-pub(super) fn verify_stopped(
-    env: &ServiceEnv,
-    runner: &dyn CommandRunner,
-    kind: ServiceKind,
-    was_running: bool,
-) -> anyhow::Result<()> {
-    let unit_name = systemd_unit_name(kind);
-    match check_systemd_user_available(env, runner) {
-        SystemdAvailability::Available => {}
-        SystemdAvailability::Unavailable(reason) => {
-            if was_running {
-                bail!(
-                    "cannot confirm legacy systemd user service {unit_name} exited: systemd --user bus unavailable ({reason})"
-                );
-            }
-            #[cfg(target_os = "linux")]
-            if kind == ServiceKind::Hostd {
-                let my_uid = env.effective_uid().with_context(|| {
-                    format!(
-                        "cannot confirm legacy {unit_name} exited while systemd --user bus is unavailable ({reason})"
-                    )
-                })?;
-                ensure_no_live_same_uid_proc(Path::new("/proc"), "hogman-hostd", my_uid)?;
-            }
-            return Ok(());
-        }
-        SystemdAvailability::TimedOut(msg) => {
-            bail!(
-                "cannot confirm legacy systemd user service {unit_name} exited: timed out ({msg})"
-            );
-        }
-    }
-
-    let show = run_systemctl(
-        runner,
-        &[
-            "--user",
-            "show",
-            "--property=ActiveState,UnitFileState,MainPID",
-            "--value",
-            unit_name,
-        ],
-    )
-    .with_context(|| {
-        format!("failed verifying stopped state via `systemctl --user show {unit_name}`")
-    })?;
-    if !show.success {
-        bail!(
-            "cannot confirm legacy systemd user service {unit_name} exited: `systemctl --user show` failed ({})",
-            show.stderr.trim()
-        );
-    }
-
-    let active_state = show
-        .stdout
-        .lines()
-        .next()
-        .map(str::trim)
-        .unwrap_or_default();
-    let (running, _enabled, pid, _detail) = parse_systemd_show_values(&show.stdout);
-    let still_active = running
-        || matches!(
-            active_state,
-            "active" | "activating" | "deactivating" | "reloading"
-        );
-    if still_active {
-        let pid_suffix = pid.map(|p| format!(" (pid {p})")).unwrap_or_default();
-        bail!(
-            "legacy systemd user service {unit_name} is still {active_state}{pid_suffix} after uninstall; stop it before starting unified hogman daemon to avoid duplicate NodeId collisions"
-        );
-    }
-    Ok(())
 }

@@ -288,25 +288,6 @@ fn check_background_service(
             });
         }
     }
-
-    if let Ok(h) = service_status(svc_env, command_runner, ServiceKind::Hostd)
-        && (h.installed || h.running)
-    {
-        checks.push(DoctorCheck {
-            name: "legacy_hostd_service".to_string(),
-            status: CheckStatus::Warn,
-            detail: format!(
-                "legacy per-user {} service ({}) is still {} — hosting is now unified into hogman-daemon",
-                h.label,
-                h.unit_path,
-                if h.running { "running" } else { "installed" }
-            ),
-            remediation: Some(
-                "Run `hogman service install` to cut over automatically, or `hogman service uninstall --hostd` to remove the legacy unit."
-                    .to_string(),
-            ),
-        });
-    }
 }
 
 fn check_browser_native_messaging(

@@ -372,23 +372,6 @@ fn clap_parses_all_v2_subcommands() {
             "homelab",
         ],
         vec!["hogman", "sync"],
-        vec!["hogman", "hostd", "init-config"],
-        vec!["hogman", "hostd", "init-config", "--no-acme"],
-        vec!["hogman", "hostd", "publish-shares", "--config", "/tmp/hostd.json"],
-        vec![
-            "hogman",
-            "hostd",
-            "publish-shares",
-            "--config",
-            "/tmp/hostd.json",
-            "--pen",
-            "homelab",
-            "--key-file",
-            "/tmp/hostd.key",
-            "--shares-file",
-            "/tmp/shares.json",
-            "--offline",
-        ],
         vec![
             "hogman",
             "listen",
@@ -437,28 +420,6 @@ fn clap_parses_all_v2_subcommands() {
         vec!["hogman", "share", "list", "--pen", "homelab"],
         vec!["hogman", "connect", "--pen", "homelab", "mc"],
         vec!["hogman", "share", "list", "--pen", "myfarm"],
-        vec![
-            "hogman",
-            "hostd",
-            "init-config",
-            "--pen",
-            "myfarm",
-            "--out",
-            "/tmp/hostd.json",
-            "--key-out",
-            "/tmp/hostd.key",
-            "--acme-ns1",
-            "https://ns1.example.net",
-            "--acme-dir",
-            "https://acme-staging-v02.api.letsencrypt.org/directory",
-            "--acme-storage-dir",
-            "/tmp/acme",
-            "--acme-contact",
-            "mailto:ops@example.net",
-            "--bind-addr",
-            "127.0.0.1:0",
-            "--force",
-        ],
         vec![
             "hogman",
             "connect",
@@ -510,13 +471,11 @@ fn clap_parses_all_v2_subcommands() {
             "hogman-browser@hogman.network",
         ],
         vec!["hogman", "service", "install"],
-        vec!["hogman", "service", "install", "--hostd"],
         vec!["hogman", "service", "status", "--json"],
-        vec!["hogman", "service", "status", "--hostd"],
         vec!["hogman", "service", "start"],
-        vec!["hogman", "service", "stop", "--hostd"],
+        vec!["hogman", "service", "stop"],
         vec!["hogman", "service", "restart"],
-        vec!["hogman", "service", "uninstall", "--all"],
+        vec!["hogman", "service", "uninstall"],
         vec!["hogman", "browser-setup"],
         vec!["hogman", "browser-setup", "--status", "--json"],
         vec!["hogman", "browser-setup", "--uninstall"],
@@ -1354,124 +1313,6 @@ async fn sync_with_no_flags_syncs_all_local_pens_and_errors_when_empty() {
     let _ = std::fs::remove_dir_all(&work);
 }
 
-#[tokio::test]
-async fn hostd_init_config_uses_smart_defaults_and_respects_no_acme() {
-    let mut rnd = [0u8; 8];
-    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
-    let work = std::env::temp_dir().join(format!("hm-cli-hostd-def-{}", hex::encode(rnd)));
-    let single_dir = work.join("single");
-    let multi_dir = work.join("multi");
-
-    // 1. Single HTTPS server pen -> `hogman hostd init-config` with ZERO flags defaults
-    //    `--pen`, `--out`, `--key-out`, and `--acme-ns1 https://acme.hogman.network`.
-    run_cli(
-        Cli::try_parse_from([
-            "hogman",
-            "--state-dir",
-            single_dir.to_str().unwrap(),
-            "init",
-            "--offline",
-            "--server",
-            "--pen",
-            "solepen",
-            "--handle",
-            "alice",
-            "--device-name",
-            "alice-srv",
-            "--registry",
-            DEFAULT_REGISTRY_URL,
-            "--no-service",
-            "--no-browser-setup",
-        ])
-        .unwrap(),
-    )
-    .await
-    .expect("offline init succeeds");
-
-    run_cli(
-        Cli::try_parse_from([
-            "hogman",
-            "--state-dir",
-            single_dir.to_str().unwrap(),
-            "hostd",
-            "init-config",
-        ])
-        .unwrap(),
-    )
-    .await
-    .expect("zero-flag hostd init-config succeeds");
-
-    let default_cfg_path = single_dir.join("hostd.json");
-    let default_key_path = single_dir.join("hostd.key");
-    assert!(default_cfg_path.exists());
-    assert!(default_key_path.exists());
-    let cfg_val: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&default_cfg_path).unwrap()).unwrap();
-    assert_eq!(
-        cfg_val["acme"]["ns1_url"],
-        format!("{}/", crate::ops::DEFAULT_ACME_NS1_URL)
-    );
-
-    // 2. `--no-acme` disables default ACME even on HTTPS registry.
-    run_cli(
-        Cli::try_parse_from([
-            "hogman",
-            "--state-dir",
-            single_dir.to_str().unwrap(),
-            "hostd",
-            "init-config",
-            "--no-acme",
-        ])
-        .unwrap(),
-    )
-    .await
-    .expect("hostd init-config --no-acme succeeds");
-    let cfg_no_acme: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&default_cfg_path).unwrap()).unwrap();
-    assert!(cfg_no_acme.get("acme").is_none());
-
-    // 3. Multiple pens without `--pen` fails clearly listing available pens.
-    for slug in ["alpha", "beta"] {
-        run_cli(
-            Cli::try_parse_from([
-                "hogman",
-                "--state-dir",
-                multi_dir.to_str().unwrap(),
-                "init",
-                "--offline",
-                "--server",
-                "--pen",
-                slug,
-                "--handle",
-                "alice",
-                "--device-name",
-                "alice-srv",
-                "--no-service",
-                "--no-browser-setup",
-            ])
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-    }
-    let multi_err = run_cli(
-        Cli::try_parse_from([
-            "hogman",
-            "--state-dir",
-            multi_dir.to_str().unwrap(),
-            "hostd",
-            "init-config",
-        ])
-        .unwrap(),
-    )
-    .await
-    .expect_err("multiple pens without --pen must fail clearly");
-    let msg = multi_err.to_string();
-    assert!(msg.contains("alpha") && msg.contains("beta"), "got: {msg}");
-
-    let _ = std::fs::remove_dir_all(&work);
-}
-
 #[test]
 fn recovery_phrase_callout_formats_ansi_box_for_tty_and_plain_text_for_no_color_or_pipe() {
     use std::ffi::OsStr;
@@ -1769,7 +1610,7 @@ async fn dashboard_snapshot_reflects_live_daemon_proxy_ports() {
 }
 
 #[tokio::test]
-async fn phase2b_pen_use_lifecycle_local_relays_and_hostd_config_isolation() {
+async fn phase2b_pen_use_lifecycle_and_local_relays_isolation() {
     #[cfg(unix)]
     use crate::config::config_path;
     use crate::config::{HogmanConfig, load_config, save_config};
@@ -1780,8 +1621,7 @@ async fn phase2b_pen_use_lifecycle_local_relays_and_hostd_config_isolation() {
     let state_dir = work.join("state");
 
     // Pre-configure local config.json with custom relays (`#4651` #9):
-    // - `config.relays` MUST stay strictly local preference (NEVER signed into DirectorySnapshot
-    //   and NEVER leaked into `hostd init-config`!).
+    // - `config.relays` MUST stay strictly local preference (NEVER signed into DirectorySnapshot).
     save_config(
         &state_dir,
         &HogmanConfig {
@@ -1895,35 +1735,33 @@ async fn phase2b_pen_use_lifecycle_local_relays_and_hostd_config_isolation() {
         assert_eq!(mode, 0o600);
     }
 
-    // Now `hostd init-config` resolves `alpha` implicitly via `default_pen` AND MUST NOT read
-    // `config.acme_ns1` / `config.acme_dir` / `config.acme_storage_dir` / `config.acme_contact` / `config.relays`!
+    // Now `hogman share` without `--pen` resolves `alpha` implicitly via `default_pen`.
     run_cli(
         Cli::try_parse_from([
             "hogman",
             "--state-dir",
             state_dir.to_str().unwrap(),
-            "hostd",
-            "init-config",
+            "--json",
+            "share",
+            "demo",
+            "http://127.0.0.1:8080",
+            "--offline",
+            "--no-wait",
         ])
         .unwrap(),
     )
     .await
-    .expect("hostd init-config resolves default_pen");
-    let hostd_json: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(state_dir.join("hostd.json")).unwrap()).unwrap();
-    let hostd_str = serde_json::to_string(&hostd_json).unwrap();
-    assert_eq!(
-        hostd_json["acme"]["ns1_url"],
-        format!("{}/", crate::ops::DEFAULT_ACME_NS1_URL),
-        "hostd init-config must use default ns1 URL, never config.acme_ns1"
-    );
-    assert!(
-        !hostd_str.contains("rogue-acme")
-            && !hostd_str.contains("rogue-ca")
-            && !hostd_str.contains("rogue@hogman.example")
-            && !hostd_str.contains("local-pref-relay"),
-        "hostd.json MUST NEVER inherit user config.json ACME or relay overrides: {hostd_str}"
-    );
+    .expect("share resolves default_pen implicitly");
+    {
+        let store = ClientStore::open_readonly(state_dir.clone()).unwrap();
+        let alpha_gid = store.find_by_slug("alpha").unwrap().group_id;
+        let shares = crate::ops::load_local_shares_file_optional(
+            &crate::ops::default_shares_file_path(&state_dir, &alpha_gid),
+        )
+        .unwrap()
+        .expect("alpha shares.json must be written via default_pen");
+        assert!(shares.shares.iter().any(|s| s.slug == "demo"));
+    }
 
     // `hogman pen use --clear` clears `default_pen` cleanly.
     run_cli(
@@ -1941,15 +1779,19 @@ async fn phase2b_pen_use_lifecycle_local_relays_and_hostd_config_isolation() {
     .expect("pen use --clear succeeds");
     assert_eq!(load_config(&state_dir, false).unwrap().default_pen, None);
 
-    // After clearing `default_pen`, multi-pen `hostd init-config` fails closed again.
+    // After clearing `default_pen`, multi-pen `hogman share` without `--pen` fails closed again.
     assert!(
         run_cli(
             Cli::try_parse_from([
                 "hogman",
                 "--state-dir",
                 state_dir.to_str().unwrap(),
-                "hostd",
-                "init-config",
+                "--json",
+                "share",
+                "demo2",
+                "http://127.0.0.1:8081",
+                "--offline",
+                "--no-wait",
             ])
             .unwrap(),
         )
@@ -2446,7 +2288,7 @@ fn phase2b_public_help_cleanliness_and_kick_yes_confirm_alias() {
     let root_help = root.render_help().to_string();
 
     // Hidden internal/plumbing commands MUST NOT appear in top-level `--help`.
-    for hidden_cmd in ["native-host", "daemon", "issue-grant", "hostd"] {
+    for hidden_cmd in ["native-host", "daemon", "issue-grant"] {
         assert!(
             !root_help.contains(&format!("  {hidden_cmd}")),
             "hidden plumbing command {hidden_cmd:?} leaked into root --help:\n{root_help}"
@@ -4631,7 +4473,6 @@ async fn step2a_publish_host_share_persists_identity_headers_and_rejects_lan_wit
                 tls_pin: None,
             },
             shares_file_override: None,
-            pid_file_override: None,
             forbidden_self_ports: Vec::new(),
             offline: true,
             allow_insecure_http: true,
@@ -4653,7 +4494,6 @@ async fn step2a_publish_host_share_persists_identity_headers_and_rejects_lan_wit
                 tls_pin: None,
             },
             shares_file_override: None,
-            pid_file_override: None,
             forbidden_self_ports: Vec::new(),
             offline: true,
             allow_insecure_http: true,
@@ -4928,203 +4768,6 @@ fn status_plain_displays_sanitized_owner_handle_without_leaking_peer_ids() {
         1,
         "pens with unknown owner_handle must omit Owner line:\n{plain}"
     );
-}
-
-#[tokio::test]
-async fn i160_cli_hostd_publish_shares_invocation_and_secret_free_output() {
-    use crate::mock_registry::MockRegistry;
-    use crate::ops::{
-        PublishHostdSharesRequest, load_master_seed_readonly, load_verified_pen_gmk,
-        publish_hostd_shares,
-    };
-    use crate::state::open_device_keychains;
-
-    let mut rnd = [0u8; 8];
-    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut rnd).unwrap();
-    let work = std::env::temp_dir().join(format!("hm-cli-i160-pub-{}", hex::encode(rnd)));
-    let state_dir = work.join("state");
-    let registry = MockRegistry::start().await;
-    let reg_url = registry.public_url().clone();
-
-    // 1. Initialize pen online via CLI (founding device defaults to is_host=true).
-    run_cli(
-        Cli::try_parse_from([
-            "hogman",
-            "--state-dir",
-            state_dir.to_str().unwrap(),
-            "--allow-insecure-http",
-            "init",
-            "--pen",
-            "opspen",
-            "--handle",
-            "alice",
-            "--device-name",
-            "ops-box",
-            "--registry",
-            reg_url.as_str(),
-            "--no-service",
-            "--no-browser-setup",
-        ])
-        .unwrap(),
-    )
-    .await
-    .expect("cli init");
-
-    // 2. Generate 0600 hostd.json and hostd.key via `hogman hostd init-config`.
-    let cfg_path = state_dir.join("hostd.json");
-    let key_path = state_dir.join("hostd.key");
-    run_cli(
-        Cli::try_parse_from([
-            "hogman",
-            "--state-dir",
-            state_dir.to_str().unwrap(),
-            "--allow-insecure-http",
-            "hostd",
-            "init-config",
-            "--pen",
-            "opspen",
-            "--out",
-            cfg_path.to_str().unwrap(),
-            "--key-out",
-            key_path.to_str().unwrap(),
-            "--no-acme",
-        ])
-        .unwrap(),
-    )
-    .await
-    .expect("cli hostd init-config");
-
-    // Patch hostd.json with a sealed UnixSocket share.
-    let sock_path = "/run/hogman-in/fleet-secret-sock.sock";
-    let mut hostd_cfg = hogman_hostd::config::HostdConfig::load_from_file(&cfg_path).unwrap();
-    let host_sk_hex = hex::encode(hostd_cfg.secret_key_bytes().unwrap());
-    hostd_cfg.sealed_sidecar = true;
-    hostd_cfg.shares.push(hogman_hostd::config::ShareConfig {
-        fqdn: format!("fleet--opspen.{}", hostd_cfg.pen_apex),
-        target: hogman_hostd::config::UpstreamTarget::UnixSocket {
-            path: std::path::PathBuf::from(sock_path),
-            access_mode: hogman_hostd::sidecar::UnixSocketAccessMode::SharedGid { gid: 999 },
-            peer_cred_policy: hogman_hostd::sidecar::UnixPeerCredPolicy::shared_gid(
-                Some(hogman_hostd::sidecar::SIDECAR_UID),
-                999,
-            ),
-        },
-        direct_only: false,
-    });
-    hostd_cfg.save_to_file(&cfg_path).unwrap();
-    let cfg_bytes_before = std::fs::read(&cfg_path).unwrap();
-
-    // 3. Run `hogman --state-dir ... --allow-insecure-http --json hostd publish-shares --config ...`!
-    run_cli(
-        Cli::try_parse_from([
-            "hogman",
-            "--state-dir",
-            state_dir.to_str().unwrap(),
-            "--allow-insecure-http",
-            "--json",
-            "hostd",
-            "publish-shares",
-            "--config",
-            cfg_path.to_str().unwrap(),
-        ])
-        .unwrap(),
-    )
-    .await
-    .expect("cli hostd publish-shares --json must succeed");
-
-    // Verify hostd.json was not modified and state advanced to shares_seq = 1.
-    assert_eq!(std::fs::read(&cfg_path).unwrap(), cfg_bytes_before);
-    let mut store = ClientStore::open(state_dir.clone()).unwrap();
-    let kc = open_device_keychains(&state_dir).unwrap();
-    let rec = store.find_by_slug("opspen").unwrap().clone();
-    assert_eq!(rec.local_host_shares_seq, 1);
-    assert_eq!(registry.count_host_shares(rec.group_id), 1);
-
-    // 4. Verify rendered CLI output (--json, plain, --verbose) for both changed and unchanged
-    //    contains ONLY expected metadata and NEVER any secret key, master seed, GMK, or socket path.
-    let state = store.load_pen_authority_log(&rec.group_id).unwrap().unwrap();
-    let gmk = load_verified_pen_gmk(&kc, &state).unwrap();
-    let master_seed = load_master_seed_readonly(&kc).unwrap();
-    let gmk_hex = hex::encode(gmk.as_bytes());
-    let master_seed_hex = hex::encode(master_seed);
-
-    let unchanged_out = publish_hostd_shares(
-        &mut store,
-        &kc,
-        PublishHostdSharesRequest {
-            config_path: cfg_path.clone(),
-            pen: None,
-            key_file_override: None,
-            shares_file_override: None,
-            streams_file_override: None,
-            offline: false,
-            allow_insecure_http: true,
-        },
-    )
-    .await
-    .unwrap();
-    assert!(!unchanged_out.changed);
-    assert_eq!(unchanged_out.shares_seq, 1);
-
-    let mut changed_out = unchanged_out.clone();
-    changed_out.changed = true;
-
-    let expected_fqdn = format!("fleet--opspen.{}", rec.pen_apex);
-    let short_host = style::short_hex_fingerprint(&rec.device_pubkey.to_hex());
-
-    for (label, out_val) in [("changed", &changed_out), ("unchanged", &unchanged_out)] {
-        let json_rendered =
-            share::format_publish_hostd_shares_output(out_val, true, false).unwrap();
-        let plain_rendered =
-            share::format_publish_hostd_shares_output(out_val, false, false).unwrap();
-        let verbose_rendered =
-            share::format_publish_hostd_shares_output(out_val, false, true).unwrap();
-
-        let parsed_json: serde_json::Value = serde_json::from_str(&json_rendered).unwrap();
-        assert_eq!(parsed_json["changed"], out_val.changed);
-        assert_eq!(parsed_json["gmk_epoch"], out_val.gmk_epoch);
-        assert_eq!(parsed_json["shares_seq"], out_val.shares_seq);
-        assert_eq!(parsed_json["host_pubkey"], rec.device_pubkey.to_hex());
-        assert_eq!(parsed_json["shares"][0]["fqdn"], expected_fqdn);
-        assert_eq!(parsed_json["shares"][0]["kind"], "web");
-
-        assert!(
-            plain_rendered.contains(&expected_fqdn)
-                && plain_rendered.contains("[web]")
-                && plain_rendered.contains(&short_host)
-                && plain_rendered.contains("gmk_epoch=1")
-                && plain_rendered.contains("shares_seq=1"),
-            "plain ({label}) missing expected metadata:\n{plain_rendered}"
-        );
-        if out_val.changed {
-            assert!(plain_rendered.contains("Published"));
-        } else {
-            assert!(plain_rendered.contains("unchanged"));
-        }
-
-        for (mode, rendered) in [
-            ("json", &json_rendered),
-            ("plain", &plain_rendered),
-            ("verbose", &verbose_rendered),
-        ] {
-            for (secret_name, secret_val) in [
-                ("host_secret_key_hex", host_sk_hex.as_str()),
-                ("master_seed_hex", master_seed_hex.as_str()),
-                ("gmk_hex", gmk_hex.as_str()),
-                ("unix_socket_path", sock_path),
-            ] {
-                assert!(
-                    !rendered
-                        .to_ascii_lowercase()
-                        .contains(&secret_val.to_ascii_lowercase()),
-                    "{mode} ({label}) output MUST NEVER contain {secret_name}:\n{rendered}"
-                );
-            }
-        }
-    }
-
-    registry.shutdown().await;
-    let _ = std::fs::remove_dir_all(&work);
 }
 
 #[test]
@@ -5755,7 +5398,6 @@ async fn share_direct_only_persists_locally_rejects_game_and_gates_share_list_js
             },
             direct_only: true,
             shares_file_override: None,
-            pid_file_override: None,
             forbidden_self_ports: Vec::new(),
             offline: true,
             allow_insecure_http: true,
@@ -5779,7 +5421,6 @@ async fn share_direct_only_persists_locally_rejects_game_and_gates_share_list_js
             },
             direct_only: false,
             shares_file_override: None,
-            pid_file_override: None,
             forbidden_self_ports: Vec::new(),
             offline: true,
             allow_insecure_http: true,

@@ -24,8 +24,8 @@ use crate::state::{
 
 use super::directory::load_or_hydrate_directory;
 use super::{
-    InitHostdConfigRequest, add_share, decrypt_latest_directory, init_hostd_config, kick_device,
-    list_shares, load_or_init_master_seed, load_pen_gmk, store_device_hybrid_kem, store_pen_gmk,
+    add_share, decrypt_latest_directory, kick_device, list_shares, load_or_init_master_seed,
+    load_pen_gmk, store_device_hybrid_kem, store_pen_gmk,
 };
 
 struct TempDirGuard(PathBuf);
@@ -190,218 +190,6 @@ fn build_active_host_pen_fixture(
         gmk,
         state,
     }
-}
-
-#[test]
-fn init_hostd_config_rejects_identical_and_normalized_out_and_key_paths() {
-    let work = TempDirGuard::new("hostd-same");
-    let mut store = ClientStore::open(work.path().join("state")).unwrap();
-    let keychain = InMemoryKeychain::new();
-    let _fix = build_active_host_pen_fixture(
-        &mut store,
-        &keychain,
-        Url::parse("https://registry.example.net").unwrap(),
-    );
-
-    let out_dir = work.path().join("out");
-    std::fs::create_dir_all(&out_dir).unwrap();
-    let same_path = out_dir.join("hostd.out");
-
-    // 1. Exact identical paths fail closed before writing anything.
-    let err = init_hostd_config(
-        &mut store,
-        &keychain,
-        InitHostdConfigRequest {
-            pen: "myfarm".to_owned(),
-            out_path: same_path.clone(),
-            key_out_path: same_path.clone(),
-            acme_ns1: None,
-            acme_dir: None,
-            acme_storage_dir: None,
-            acme_contact: None,
-            bind_addrs: Vec::new(),
-            allow_insecure_http: false,
-            force: false,
-        },
-    )
-    .expect_err("identical --out and --key-out must fail closed");
-    assert!(
-        err.to_string().contains("must not refer to the same path"),
-        "unexpected error: {err}"
-    );
-    assert!(!same_path.exists());
-
-    // 2. Lexically equivalent paths (dir/hostd.out vs dir/./hostd.out) also fail closed.
-    let equiv_path = out_dir.join(".").join("hostd.out");
-    let err_equiv = init_hostd_config(
-        &mut store,
-        &keychain,
-        InitHostdConfigRequest {
-            pen: "myfarm".to_owned(),
-            out_path: same_path.clone(),
-            key_out_path: equiv_path,
-            acme_ns1: None,
-            acme_dir: None,
-            acme_storage_dir: None,
-            acme_contact: None,
-            bind_addrs: Vec::new(),
-            allow_insecure_http: false,
-            force: false,
-        },
-    )
-    .expect_err("normalized identical --out and --key-out must fail closed");
-    assert!(
-        err_equiv
-            .to_string()
-            .contains("must not refer to the same path")
-    );
-    assert!(!same_path.exists());
-
-    // 3. Distinct valid paths succeed with strict 0600 permissions on Unix.
-    let cfg_path = out_dir.join("hostd.json");
-    let key_path = out_dir.join("hostd.key");
-    let outcome = init_hostd_config(
-        &mut store,
-        &keychain,
-        InitHostdConfigRequest {
-            pen: "myfarm".to_owned(),
-            out_path: cfg_path.clone(),
-            key_out_path: key_path.clone(),
-            acme_ns1: None,
-            acme_dir: None,
-            acme_storage_dir: None,
-            acme_contact: None,
-            bind_addrs: Vec::new(),
-            allow_insecure_http: false,
-            force: false,
-        },
-    )
-    .expect("distinct valid paths should succeed");
-    assert!(outcome.host_active_verified);
-    assert!(cfg_path.is_file());
-    assert!(key_path.is_file());
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        assert_eq!(
-            std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        assert_eq!(
-            std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-    }
-}
-
-#[cfg(unix)]
-#[test]
-fn init_hostd_config_rejects_existing_symlinks_and_leaves_targets_untouched() {
-    use std::os::unix::fs::symlink;
-
-    let work = TempDirGuard::new("hostd-symlink");
-    let mut store = ClientStore::open(work.path().join("state")).unwrap();
-    let keychain = InMemoryKeychain::new();
-    let _fix = build_active_host_pen_fixture(
-        &mut store,
-        &keychain,
-        Url::parse("https://registry.example.net").unwrap(),
-    );
-
-    let out_dir = work.path().join("out");
-    std::fs::create_dir_all(&out_dir).unwrap();
-    let sentinel = work.path().join("sentinel.txt");
-    std::fs::write(&sentinel, b"untouched-sentinel").unwrap();
-
-    // 1. Existing symlink at --key-out fails closed; sentinel untouched & --out not created.
-    let key_symlink = out_dir.join("key-link");
-    symlink(&sentinel, &key_symlink).unwrap();
-    let cfg_fresh = out_dir.join("hostd-a.json");
-    let err_key = init_hostd_config(
-        &mut store,
-        &keychain,
-        InitHostdConfigRequest {
-            pen: "myfarm".to_owned(),
-            out_path: cfg_fresh.clone(),
-            key_out_path: key_symlink.clone(),
-            acme_ns1: None,
-            acme_dir: None,
-            acme_storage_dir: None,
-            acme_contact: None,
-            bind_addrs: Vec::new(),
-            allow_insecure_http: false,
-            force: false,
-        },
-    )
-    .expect_err("symlink --key-out must fail closed");
-    assert!(err_key.to_string().contains("symlink"), "got: {err_key}");
-    assert_eq!(std::fs::read(&sentinel).unwrap(), b"untouched-sentinel");
-    assert!(
-        std::fs::symlink_metadata(&key_symlink)
-            .unwrap()
-            .file_type()
-            .is_symlink()
-    );
-    assert!(!cfg_fresh.exists());
-
-    // 2. Existing symlink at --out fails closed; sentinel untouched & --key-out not created.
-    let cfg_symlink = out_dir.join("cfg-link");
-    symlink(&sentinel, &cfg_symlink).unwrap();
-    let key_fresh = out_dir.join("hostd-b.key");
-    let err_cfg = init_hostd_config(
-        &mut store,
-        &keychain,
-        InitHostdConfigRequest {
-            pen: "myfarm".to_owned(),
-            out_path: cfg_symlink.clone(),
-            key_out_path: key_fresh.clone(),
-            acme_ns1: None,
-            acme_dir: None,
-            acme_storage_dir: None,
-            acme_contact: None,
-            bind_addrs: Vec::new(),
-            allow_insecure_http: false,
-            force: false,
-        },
-    )
-    .expect_err("symlink --out must fail closed");
-    assert!(err_cfg.to_string().contains("symlink"), "got: {err_cfg}");
-    assert_eq!(std::fs::read(&sentinel).unwrap(), b"untouched-sentinel");
-    assert!(
-        std::fs::symlink_metadata(&cfg_symlink)
-            .unwrap()
-            .file_type()
-            .is_symlink()
-    );
-    assert!(!key_fresh.exists());
-
-    // 3. Symlinked parent directory also fails closed without writing into the real target dir.
-    let real_parent = work.path().join("real-parent");
-    std::fs::create_dir_all(&real_parent).unwrap();
-    let parent_symlink = work.path().join("parent-link");
-    symlink(&real_parent, &parent_symlink).unwrap();
-    let err_parent = init_hostd_config(
-        &mut store,
-        &keychain,
-        InitHostdConfigRequest {
-            pen: "myfarm".to_owned(),
-            out_path: out_dir.join("hostd-c.json"),
-            key_out_path: parent_symlink.join("hostd-c.key"),
-            acme_ns1: None,
-            acme_dir: None,
-            acme_storage_dir: None,
-            acme_contact: None,
-            bind_addrs: Vec::new(),
-            allow_insecure_http: false,
-            force: false,
-        },
-    )
-    .expect_err("symlink parent directory must fail closed");
-    assert!(
-        err_parent.to_string().contains("symlink"),
-        "got: {err_parent}"
-    );
-    assert!(!real_parent.join("hostd-c.key").exists());
 }
 
 #[tokio::test]
@@ -1274,34 +1062,17 @@ async fn cutover_4487_clear_relays_after_owner_epoch_change_clears_retired_pins_
 
 #[test]
 fn hostd_default_acme_ns1_helpers_distinguish_prod_https_and_http_registries() {
-    use super::{
-        DEFAULT_ACME_NS1_URL, default_acme_ns1_for_auto_init, default_acme_ns1_for_init_config,
-    };
+    use super::{DEFAULT_ACME_NS1_URL, default_acme_ns1_for_auto_init, is_default_prod_registry};
 
     let default_reg = Url::parse(crate::dev_guard::DEFAULT_REGISTRY_URL).unwrap();
     let custom_https = Url::parse("https://registry.custom.example").unwrap();
     let local_http = Url::parse("http://127.0.0.1:8080").unwrap();
-    let want_acme = format!("{DEFAULT_ACME_NS1_URL}/");
 
-    // `hogman hostd init-config`: defaults to channel ACME for any HTTPS registry unless
-    // `--allow-insecure-http` is active or registry is `http://`.
-    assert_eq!(
-        default_acme_ns1_for_init_config(&default_reg, false)
-            .as_ref()
-            .map(Url::as_str),
-        Some(want_acme.as_str())
-    );
-    assert_eq!(
-        default_acme_ns1_for_init_config(&custom_https, false)
-            .as_ref()
-            .map(Url::as_str),
-        Some(want_acme.as_str())
-    );
-    assert_eq!(default_acme_ns1_for_init_config(&default_reg, true), None);
-    assert_eq!(default_acme_ns1_for_init_config(&local_http, true), None);
-    assert_eq!(default_acme_ns1_for_init_config(&local_http, false), None);
+    assert!(is_default_prod_registry(&default_reg));
+    assert!(!is_default_prod_registry(&custom_https));
+    assert!(!is_default_prod_registry(&local_http));
 
-    // Auto-init during server approval sync: uses default ACME ONLY for the build's default registry.
+    // Auto-init during embedded hosting: uses default ACME ONLY for the build's default registry.
     assert_eq!(
         default_acme_ns1_for_auto_init(&default_reg, false),
         Some(Url::parse(DEFAULT_ACME_NS1_URL).unwrap())

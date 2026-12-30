@@ -13,9 +13,7 @@ pub mod service;
 
 #[cfg(unix)]
 pub(crate) use hogman_client_core::peer_uid;
-pub(crate) use hogman_client_core::{
-    CliError, Result, config, dev_guard, lock_log, registry_client,
-};
+pub(crate) use hogman_client_core::{CliError, Result, config, dev_guard, registry_client};
 
 pub(crate) mod state {
     pub use hogman_client_core::state::*;

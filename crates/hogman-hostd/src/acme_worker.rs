@@ -348,11 +348,11 @@ pub struct AcmeWorkerParams {
     pub cert_status_file: Option<PathBuf>,
     pub acme_config: AcmeHostdConfig,
     /// Shared atomically reloadable `(pen_slug_binding, admission_voucher)` pair forwarded
-    /// to `ns1` (`challenge-dns`), updated live on `SIGHUP` when `hostd.json` refreshes.
+    /// to `ns1` (`challenge-dns`), updated live via `HostdServer::update_pen_admission`.
     pub pen_admission: Arc<ArcSwap<PenAdmissionState>>,
     pub shares: Vec<ShareConfig>,
     /// Optional watch channel publishing dynamically reloaded share tables from `HostdServer`
-    /// (`SIGHUP` / `reload_shares`). When `Some`, the worker stays alive even with 0 initial
+    /// (`reload_shares` / `set_shares_from_configs`). When `Some`, the worker stays alive even with 0 initial
     /// shares and immediately reconciles additions and removals (issuing new certs and
     /// unloading/GC'ing removed certs while preserving CA account keys).
     pub shares_watch: Option<tokio::sync::watch::Receiver<Vec<ShareConfig>>>,

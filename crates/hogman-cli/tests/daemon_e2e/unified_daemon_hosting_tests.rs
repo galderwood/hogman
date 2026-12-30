@@ -5,11 +5,7 @@
 //!   `#4665 §3` opt-in gate, debounced `pens/*/shares.json` watcher, and G2 demotion isolation.
 //! - `@swinherd` `#5425` Conditions 2 & 3 + Nit 2: live `DialGuard` dynamic self-port bans,
 //!   `<state_dir>` Unix/Folder share refusal, and disabled-ALPN drop in `dispatch_connection`.
-//! - G9 / S6: cross-process `daemon.lock` exclusion, legacy `<state_dir>/acme` -> `pens/<gid>/acme`
-//!   migration, and post-cutover `hostd.key` + `hostd.json` zeroization/removal.
-//! - S1 / S2 / S3 / S7: top-of-`main()` sealed `hogman hostd` subprocess isolation (`HOME` unset
-//!   and `HOME=/nonexistent/unwritable`), `hogman hostd update` rejection, `--version`, hidden
-//!   top-level `hostd` help, and `hogman service {install,start,restart} --hostd` rejection.
+//! - G9: cross-process `daemon.lock` exclusion and release on shutdown.
 
 
 use crate::common;
@@ -40,16 +36,16 @@ use common::mock_registry::MockRegistry;
 use hogman_acme::{AcmeProvider, AcmeStorage, CertMetadata, StoredCertificate};
 use hogman_cli::daemon::{DaemonConfig, DaemonRuntime, is_daemon_lock_held};
 use hogman_cli::ops::{
-    InitHostdConfigRequest, LocalShareKind, LocalShareSpec, LocalSharesFile,
-    default_shares_file_path, init_hostd_config, save_local_shares_file,
+    LocalShareKind, LocalShareSpec, LocalSharesFile, default_shares_file_path,
+    save_local_shares_file,
 };
 use hogman_cli::state::{ClientStore, HotKeySlot, HotKeychainStore, open_device_keychains, open_hot_keychain_readonly};
 use hogman_dag::{ALPN_GAME, ALPN_WEB, GroupId};
 use hogman_hostd::acl::ALPN_REVOCATION_PUSH;
 use hogman_hostd::config::{HostdConfig, ShareConfig, UpstreamTarget};
 use hogman_hostd::http_proxy::ShareCertResolver;
-use hogman_hostd::sidecar::{CaBundleConfig, UnixPeerCredPolicy, UnixSocketAccessMode};
 use hogman_hostd::ssrf::UpstreamPolicy;
+use hogman_hostd::unix_sock::{UnixPeerCredPolicy, UnixSocketAccessMode};
 use hogman_hostd::{EmbeddedHostdOptions, HostdError, HostdServer};
 use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
 
@@ -514,6 +510,7 @@ async fn run_hogman_timeout(
     (out.status.success(), out.stdout, out.stderr)
 }
 
+#[cfg(unix)]
 async fn run_hogman(state_dir: &Path, args: &[&str]) -> (bool, String, String) {
     run_hogman_timeout(state_dir, args, DEFAULT_SUBPROCESS_TIMEOUT).await
 }
@@ -1559,14 +1556,11 @@ async fn e2e_swinherd_5425_condition2_and_condition3_dial_guard_blocks_new_ports
     ep_cfg.allow_relay_disabled = true;
     ep_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
     let test_ep = ManagedPenEndpoint::bind(ep_cfg).await.unwrap();
-    let mut opts = EmbeddedHostdOptions::new(Arc::clone(&test_ep));
+    let mut opts = EmbeddedHostdOptions::new(Arc::clone(&test_ep), sk_b);
     opts.dial_guard = daemon.dial_guard().clone();
-    opts.host_secret_key = Some(sk_b);
     let unix_cfg = HostdConfig {
         group_id: gid_b,
         pen_apex: TEST_APEX.to_owned(),
-        host_secret_key_hex: String::new(),
-        host_secret_key_file: None,
         pinned_genesis_hash: Some(rec_b.genesis_hash),
         pinned_pk_owner: Some(rec_b.genesis_pk_owner),
         min_owner_epoch: rec_b.min_owner_epoch,
@@ -1574,28 +1568,21 @@ async fn e2e_swinherd_5425_condition2_and_condition3_dial_guard_blocks_new_ports
         allow_relay_disabled: true,
         allow_insecure_http: true,
         bind_addrs: vec!["127.0.0.1:0".parse().unwrap()],
-        authority_log_path: None,
         acme_storage_dir: None,
         acme: None,
         pen_slug_binding: None,
         admission_voucher: None,
-        registry_watch: None,
-        ca_bundle: CaBundleConfig::default(),
-        sealed_sidecar: false,
         upstream_policy: UpstreamPolicy::default(),
         shares: vec![ShareConfig {
             fqdn: format!("sock--laterpen.{TEST_APEX}"),
             target: UpstreamTarget::UnixSocket {
                 path: state_dir.join("daemon.sock"),
                 access_mode: UnixSocketAccessMode::PrivateOwnerOnly,
-                peer_cred_policy: UnixPeerCredPolicy::sealed_default(),
+                peer_cred_policy: UnixPeerCredPolicy::exact_uid(0),
             },
             direct_only: false,
         }],
-        config_path: None,
         shares_file: None,
-        streams_file: None,
-        pid_file: None,
         cert_status_file: None,
         max_streams_per_peer: 16,
         max_requests_per_share: 16,
@@ -1681,13 +1668,10 @@ async fn e2e_swinherd_5425_nit2_disabled_alpn_rejected_on_embedded_endpoint() {
     srv_ep_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
     let srv_ep = ManagedPenEndpoint::bind(srv_ep_cfg).await.unwrap();
 
-    let mut opts = EmbeddedHostdOptions::new(Arc::clone(&srv_ep));
-    opts.host_secret_key = Some(host_sk);
+    let opts = EmbeddedHostdOptions::new(Arc::clone(&srv_ep), host_sk);
     let hostd_cfg = HostdConfig {
         group_id: gid,
         pen_apex: TEST_APEX.to_owned(),
-        host_secret_key_hex: String::new(),
-        host_secret_key_file: None,
         pinned_genesis_hash: Some(rec.genesis_hash),
         pinned_pk_owner: Some(rec.genesis_pk_owner),
         min_owner_epoch: rec.min_owner_epoch,
@@ -1695,20 +1679,13 @@ async fn e2e_swinherd_5425_nit2_disabled_alpn_rejected_on_embedded_endpoint() {
         allow_relay_disabled: true,
         allow_insecure_http: true,
         bind_addrs: vec!["127.0.0.1:0".parse().unwrap()],
-        authority_log_path: None,
         acme_storage_dir: None,
         acme: None,
         pen_slug_binding: None,
         admission_voucher: None,
-        registry_watch: None,
-        ca_bundle: CaBundleConfig::default(),
-        sealed_sidecar: false,
         upstream_policy: UpstreamPolicy::default(),
         shares: Vec::new(),
-        config_path: None,
         shares_file: None,
-        streams_file: None,
-        pid_file: None,
         cert_status_file: None,
         max_streams_per_peer: 16,
         max_requests_per_share: 16,
@@ -1758,117 +1735,45 @@ async fn e2e_swinherd_5425_nit2_disabled_alpn_rejected_on_embedded_endpoint() {
 }
 
 // ============================================================================
-// 5. G9: Cross-process daemon.lock + live DaemonRuntime legacy acme/key cutover
+// 5. G9: Cross-process daemon.lock exclusion & release on shutdown
 // ============================================================================
 
 #[tokio::test]
-async fn e2e_g9_daemon_lock_and_live_legacy_hostd_cutover_migration() {
-    let tmp = TempDirGuard::new("g9-live");
+async fn e2e_daemon_lock_rejects_duplicate_daemon_and_releases_on_shutdown() {
+    let tmp = TempDirGuard::new("g9-daemon-lock");
     let state_dir = tmp.path().join("state");
     std::fs::create_dir_all(&state_dir).unwrap();
-
-    let registry = MockRegistry::start_with_relays(Vec::new()).await;
-    let reg_url = registry.url_str();
-
-    let init = run_hogman_json(
-        &state_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "init",
-            "--pen",
-            "cutpen",
-            "--apex",
-            TEST_APEX,
-            "--handle",
-            "alice",
-            "--device-name",
-            "macmini",
-            "--registry",
-            &reg_url,
-            "--no-service",
-            "--no-browser-setup",
-        ],
-    )
-    .await;
-    let gid = GroupId::from_hex(init["group_id"].as_str().unwrap()).unwrap();
-
-    let hits = Arc::new(AtomicUsize::new(0));
-    let (backend_addr, cancel_be) = spawn_test_http_backend("cutover-ok", Arc::clone(&hits)).await;
-    let fqdn = format!("app--cutpen.{TEST_APEX}");
 
     let _ = run_hogman_json(
         &state_dir,
         &[
             "--allow-insecure-http",
             "--json",
-            "share",
-            "app",
-            &format!("http://{backend_addr}"),
+            "init",
             "--pen",
-            "cutpen",
-            "--no-wait",
+            "lockpen",
+            "--apex",
+            TEST_APEX,
+            "--handle",
+            "alice",
+            "--device-name",
+            "macmini",
+            "--offline",
+            "--no-service",
+            "--no-browser-setup",
         ],
     )
     .await;
 
-    // Seed legacy workstation layout: <state_dir>/hostd.json, <state_dir>/hostd.key, and
-    // <state_dir>/acme/ containing the cached single-SAN cert!
-    let legacy_hostd_json = state_dir.join("hostd.json");
-    let legacy_hostd_key = state_dir.join("hostd.key");
-    let legacy_acme = state_dir.join("acme");
-    let cert_der = store_self_signed_cert_in_pen_acme(&legacy_acme, &fqdn);
-    std::fs::write(
-        &legacy_hostd_json,
-        serde_json::json!({ "group_id": gid.to_hex() }).to_string(),
-    )
-    .unwrap();
-    std::fs::write(
-        &legacy_hostd_key,
-        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n",
-    )
-    .unwrap();
-
-    // Start DaemonRuntime: must migrate <state_dir>/acme -> pens/<gid>/acme, start embedded
-    // HostdServer using the migrated cert, and zeroize+unlink hostd.key & hostd.json!
     let mut cfg = DaemonConfig::new(state_dir.clone());
     cfg.allow_insecure_http = true;
     cfg.allow_relay_disabled = true;
     cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
     let daemon = DaemonRuntime::start(cfg.clone())
         .await
-        .expect("first DaemonRuntime starts and completes legacy cutover");
+        .expect("first DaemonRuntime starts and acquires daemon.lock");
 
     assert!(is_daemon_lock_held(&state_dir));
-    assert!(
-        !legacy_acme.exists(),
-        "legacy <state_dir>/acme must be moved"
-    );
-    assert!(
-        state_dir
-            .join("pens")
-            .join(gid.to_hex())
-            .join("acme")
-            .is_dir(),
-        "migrated per-pen acme directory must exist"
-    );
-    assert!(
-        !legacy_hostd_key.exists(),
-        "legacy hostd.key must be zeroized & unlinked after cutover"
-    );
-    assert!(
-        !legacy_hostd_json.exists(),
-        "legacy hostd.json must be unlinked after cutover"
-    );
-
-    // Migrated cert works immediately on G1 self-dial!
-    let proxy_addr = daemon.pen_proxy_addr(&gid).await.unwrap();
-    let (st, _, body) =
-        connect_via_blind_proxy_tls_http1(proxy_addr, &fqdn, &fqdn, cert_der, false)
-            .await
-            .expect("self-dial must succeed using migrated per-pen ACME cert");
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(body, "cutover-ok");
 
     // Second DaemonRuntime::start on the SAME state_dir MUST fail closed on daemon.lock!
     let dup_err = DaemonRuntime::start(cfg)
@@ -1886,228 +1791,10 @@ async fn e2e_g9_daemon_lock_and_live_legacy_hostd_cutover_migration() {
         !is_daemon_lock_held(&state_dir),
         "daemon.lock must be released after shutdown"
     );
-
-    cancel_be.cancel();
-    registry.shutdown().await;
 }
 
 // ============================================================================
-// 6. S1 / S2 / S3 / S7: Sealed top-of-main() `hogman hostd` binary subprocess tests
-// ============================================================================
-
-#[tokio::test]
-async fn e2e_s1_s2_s3_s7_sealed_hogman_hostd_subprocess_isolation() {
-    let tmp = TempDirGuard::new("sealed-bin");
-
-    // S7: Top-level `hogman --help` hides `hostd` from casual pen sharing help.
-    let mut help_cmd = std::process::Command::new(hogman_bin());
-    help_cmd.arg("--help").env("NO_COLOR", "1");
-    let help_out = run_std_command_timeout(
-        "s7 hogman --help",
-        help_cmd,
-        DEFAULT_SUBPROCESS_TIMEOUT,
-    )
-    .await;
-    assert!(help_out.status.success());
-    let help_text = &help_out.stdout;
-    assert!(
-        !help_text
-            .lines()
-            .any(|l| l.trim_start().starts_with("hostd")),
-        "S7: top-level `hogman --help` must hide `hostd`:\n{help_text}"
-    );
-
-    // S3: `hogman hostd update` exits non-zero without touching client/updater code.
-    let mut update_cmd = std::process::Command::new(hogman_bin());
-    update_cmd.args(["hostd", "update"]).env_clear();
-    let update_out = run_std_command_timeout(
-        "s3 hogman hostd update",
-        update_cmd,
-        DEFAULT_SUBPROCESS_TIMEOUT,
-    )
-    .await;
-    assert!(
-        !update_out.status.success(),
-        "S3: `hogman hostd update` must exit non-zero"
-    );
-
-    // `hogman hostd --version` exits 0 with crate version (with env cleared!).
-    let mut ver_cmd = std::process::Command::new(hogman_bin());
-    ver_cmd.args(["hostd", "--version"]).env_clear();
-    let ver_out = run_std_command_timeout(
-        "hogman hostd --version",
-        ver_cmd,
-        DEFAULT_SUBPROCESS_TIMEOUT,
-    )
-    .await;
-    assert!(ver_out.status.success());
-    let ver_text = &ver_out.stdout;
-    assert!(
-        ver_text.contains(env!("CARGO_PKG_VERSION")),
-        "expected crate version in `hogman hostd --version`, got: {ver_text}"
-    );
-
-    // `hogman service {install,start,restart} --hostd` fail clearly explaining unification.
-    let svc_state = tmp.path().join("svc-state");
-    for subcmd in ["install", "start", "restart"] {
-        let (ok, _stdout, stderr) = run_hogman(&svc_state, &["service", subcmd, "--hostd"]).await;
-        assert!(!ok, "`hogman service {subcmd} --hostd` must exit non-zero");
-        assert!(
-            stderr.contains("unified into `hogman daemon`")
-                && stderr.contains("hogman hostd serve"),
-            "unexpected error for `hogman service {subcmd} --hostd`: {stderr}"
-        );
-    }
-
-    // S1 / S2: Generate a valid standalone hostd.json + hostd.key, then run
-    // `hogman hostd serve --config ...` with:
-    //   (a) HOME, XDG_STATE_HOME, XDG_CONFIG_HOME, HOGMAN_STATE_DIR completely unset
-    //   (b) HOME=/nonexistent/unwritable
-    // verifying it boots cleanly, writes hostd.pid, and creates ZERO client state files!
-    let setup_dir = tmp.path().join("setup");
-    std::fs::create_dir_all(&setup_dir).unwrap();
-    let init = run_hogman_json(
-        &setup_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "init",
-            "--pen",
-            "sealedpen",
-            "--apex",
-            TEST_APEX,
-            "--handle",
-            "ops",
-            "--device-name",
-            "sealed-srv",
-            "--offline",
-            "--no-service",
-            "--no-browser-setup",
-        ],
-    )
-    .await;
-    let gid = GroupId::from_hex(init["group_id"].as_str().unwrap()).unwrap();
-
-    let sealed_dir = tmp.path().join("sealed-run");
-    std::fs::create_dir_all(&sealed_dir).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&sealed_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    let hostd_cfg_path = sealed_dir.join("hostd.json");
-    let hostd_key_path = sealed_dir.join("hostd.key");
-    let pid_path = sealed_dir.join("hostd.pid");
-    let log_copy_path = sealed_dir.join("authority.json");
-    std::fs::copy(
-        setup_dir
-            .join("logs")
-            .join(format!("{}.json", gid.to_hex())),
-        &log_copy_path,
-    )
-    .unwrap();
-
-    let mut store = ClientStore::open(setup_dir.clone()).unwrap();
-    let kc = open_device_keychains(&setup_dir).unwrap();
-    init_hostd_config(
-        &mut store,
-        &kc,
-        InitHostdConfigRequest {
-            pen: gid.to_hex(),
-            out_path: hostd_cfg_path.clone(),
-            key_out_path: hostd_key_path.clone(),
-            acme_ns1: None,
-            acme_dir: None,
-            acme_storage_dir: None,
-            acme_contact: None,
-            bind_addrs: vec!["127.0.0.1:0".parse().unwrap()],
-            allow_insecure_http: true,
-            force: false,
-        },
-    )
-    .expect("init_hostd_config for sealed test");
-
-    // Patch config to point strictly inside sealed_dir (no reference to setup_dir or client state).
-    let mut cfg_doc: Value =
-        serde_json::from_slice(&std::fs::read(&hostd_cfg_path).unwrap()).unwrap();
-    cfg_doc["authority_log_path"] = Value::String(log_copy_path.display().to_string());
-    cfg_doc["shares_file"] = Value::Null;
-    cfg_doc["pid_file"] = Value::String(pid_path.display().to_string());
-    cfg_doc["registry_watch"] = Value::Null;
-    cfg_doc["allowed_relay_urls"] = Value::Array(Vec::new());
-    cfg_doc["allow_relay_disabled"] = Value::Bool(true);
-    std::fs::write(
-        &hostd_cfg_path,
-        serde_json::to_vec_pretty(&cfg_doc).unwrap(),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&hostd_cfg_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
-
-    for (label, home_val) in [
-        ("unset-env", None),
-        (
-            "unwritable-home",
-            Some("/nonexistent/unwritable-hogman-home"),
-        ),
-    ] {
-        let _ = std::fs::remove_file(&pid_path);
-        let mut cmd = std::process::Command::new(hogman_bin());
-        cmd.env_clear().args([
-            "hostd",
-            "serve",
-            "--config",
-            hostd_cfg_path.to_str().unwrap(),
-            "--allow-insecure-http",
-        ]);
-        if let Some(h) = home_val {
-            cmd.env("HOME", h);
-        }
-        let mut child = TestChildGuard::spawn(format!("sealed-hostd-{label}"), cmd);
-
-        let started = wait_until(Duration::from_secs(12), || async { pid_path.is_file() }).await;
-        if !started {
-            child
-                .kill_and_wait(
-                    &format!("kill sealed hostd after startup timeout ({label})"),
-                    Duration::from_secs(10),
-                )
-                .await;
-            panic!(
-                "S1/S2 ({label}): sealed `hogman hostd serve` failed to write pid_file:\nstdout:\n{}\nstderr:\n{}",
-                child.captured_stdout(),
-                child.captured_stderr(),
-            );
-        }
-
-        child
-            .kill_and_wait(
-                &format!("stop sealed hostd ({label})"),
-                Duration::from_secs(10),
-            )
-            .await;
-
-        // Verify ZERO client state artifacts were created in sealed_dir!
-        for forbidden in [
-            "client_state.json",
-            "daemon.lock",
-            "daemon.log",
-            "keys",
-            "config.json",
-        ] {
-            assert!(
-                !sealed_dir.join(forbidden).exists(),
-                "S2 ({label}): sealed `hogman hostd serve` must NEVER create client file {forbidden}"
-            );
-        }
-    }
-}
-
-// ============================================================================
-// 7. Adversarial Red-Team Regression Tests (P1-1, P1-2, P1-3, P2-2, P2-3, P2-4)
+// 6. Adversarial Red-Team Regression Tests (P1-1, P1-2, P1-3, P2-3, P2-4)
 // ============================================================================
 
 #[tokio::test]
@@ -2190,69 +1877,6 @@ async fn e2e_p1_1_empty_bind_addrs_bound_sockets_immediately_forbidden_ipv4_and_
     }
 
     daemon.shutdown().await;
-
-    // Also verify standalone HostdServer::start with empty bind_addrs registers all bound_sockets().
-    let mut store = ClientStore::open(state_dir.clone()).unwrap();
-    let rec = store.get_pen(&gid).unwrap().clone();
-    let state = store.load_pen_authority_log(&gid).unwrap().unwrap();
-    let kc = open_device_keychains(&state_dir).unwrap();
-    let seed = hogman_cli::ops::load_or_init_master_seed(&kc).unwrap();
-    let sk = hogman_dag::derive_pen_transport_key(&seed, &gid);
-
-    let standalone_cfg = HostdConfig {
-        group_id: gid,
-        pen_apex: TEST_APEX.to_owned(),
-        host_secret_key_hex: hex::encode(sk.as_bytes()),
-        host_secret_key_file: None,
-        pinned_genesis_hash: Some(rec.genesis_hash),
-        pinned_pk_owner: Some(rec.genesis_pk_owner),
-        min_owner_epoch: rec.min_owner_epoch.max(1),
-        allowed_relay_urls: Vec::new(),
-        allow_relay_disabled: true,
-        allow_insecure_http: true,
-        bind_addrs: Vec::new(),
-        authority_log_path: None,
-        acme_storage_dir: None,
-        acme: None,
-        pen_slug_binding: None,
-        admission_voucher: None,
-        registry_watch: None,
-        ca_bundle: CaBundleConfig::default(),
-        sealed_sidecar: false,
-        upstream_policy: UpstreamPolicy::default(),
-        shares: Vec::new(),
-        config_path: None,
-        shares_file: None,
-        streams_file: None,
-        pid_file: None,
-        cert_status_file: None,
-        max_streams_per_peer: 16,
-        max_requests_per_share: 16,
-        tls_handshake_timeout_ms: 5_000,
-        http_header_timeout_ms: 5_000,
-    };
-    let hostd = HostdServer::start(standalone_cfg, state, ShareCertResolver::new())
-        .await
-        .expect("standalone HostdServer::start with empty bind_addrs");
-    let hostd_bound = hostd.endpoint().bound_sockets();
-    assert!(!hostd_bound.is_empty());
-    let hostd_forbidden = hostd.dial_guard().snapshot_forbidden_ports();
-    let policy_forbidden = hostd.forbidden_self_ports();
-    for addr in &hostd_bound {
-        let port = addr.port();
-        assert!(hostd_forbidden.contains(&port));
-        assert!(policy_forbidden.contains(&port));
-        assert!(matches!(
-            hostd.dial_guard().validate_dial_addrs(
-                "::1",
-                vec![SocketAddr::from((Ipv6Addr::LOCALHOST, port))],
-                &UpstreamPolicy::default(),
-                Some(port),
-            ),
-            Err(HostdError::Ssrf(_))
-        ));
-    }
-    hostd.endpoint().shutdown().await;
 }
 
 #[tokio::test]
@@ -2359,13 +1983,13 @@ async fn e2e_p1_2_self_dial_drop_guard_cancels_hung_backend_and_releases_permits
 
     // Configure strict caps: max_streams_per_peer = 1, max_requests_per_share = 1!
     // Any leaked permit would immediately self-DoS the next request!
-    let mut opts = EmbeddedHostdOptions::new(Arc::clone(&endpoint));
-    opts.host_secret_key = Some(hogman_dag::Ed25519SecretKey::from_bytes(*sk.as_bytes()));
+    let opts = EmbeddedHostdOptions::new(
+        Arc::clone(&endpoint),
+        hogman_dag::Ed25519SecretKey::from_bytes(*sk.as_bytes()),
+    );
     let hostd_cfg = HostdConfig {
         group_id: gid,
         pen_apex: TEST_APEX.to_owned(),
-        host_secret_key_hex: String::new(),
-        host_secret_key_file: None,
         pinned_genesis_hash: Some(rec.genesis_hash),
         pinned_pk_owner: Some(rec.genesis_pk_owner),
         min_owner_epoch: rec.min_owner_epoch.max(1),
@@ -2373,20 +1997,13 @@ async fn e2e_p1_2_self_dial_drop_guard_cancels_hung_backend_and_releases_permits
         allow_relay_disabled: true,
         allow_insecure_http: true,
         bind_addrs: vec!["127.0.0.1:0".parse().unwrap()],
-        authority_log_path: None,
         acme_storage_dir: None,
         acme: None,
         pen_slug_binding: None,
         admission_voucher: None,
-        registry_watch: None,
-        ca_bundle: CaBundleConfig::default(),
-        sealed_sidecar: false,
         upstream_policy: UpstreamPolicy::default(),
         shares: Vec::new(),
-        config_path: None,
         shares_file: None,
-        streams_file: None,
-        pid_file: None,
         cert_status_file: None,
         max_streams_per_peer: 1,
         max_requests_per_share: 1,
@@ -2809,88 +2426,6 @@ async fn e2e_p1_3_acme_disk_certs_deleted_on_demotion_live_and_offline_and_self_
 }
 
 #[tokio::test]
-async fn e2e_p2_2_failed_embedded_host_startup_preserves_legacy_hostd_files_for_rollback() {
-    let tmp = TempDirGuard::new("p2-2-rollback-safe");
-    let state_dir = tmp.path().join("state");
-    std::fs::create_dir_all(&state_dir).unwrap();
-
-    let init = run_hogman_json(
-        &state_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "init",
-            "--pen",
-            "rollpen",
-            "--apex",
-            TEST_APEX,
-            "--handle",
-            "alice",
-            "--device-name",
-            "box1",
-            "--offline",
-            "--no-service",
-            "--no-browser-setup",
-        ],
-    )
-    .await;
-    let gid = GroupId::from_hex(init["group_id"].as_str().unwrap()).unwrap();
-
-    // Write a corrupt `pens/<gid>/shares.json` (mode 0600) so embedded HostdServer fails to start.
-    let shares_path = default_shares_file_path(&state_dir, &gid);
-    std::fs::create_dir_all(shares_path.parent().unwrap()).unwrap();
-    std::fs::write(&shares_path, b"{ this is not valid json").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&shares_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
-
-    // Seed legacy hostd.json and hostd.key for this pen.
-    let legacy_json_path = state_dir.join("hostd.json");
-    let legacy_key_path = state_dir.join("hostd.key");
-    let legacy_json_body = serde_json::json!({ "group_id": gid.to_hex() }).to_string();
-    let legacy_key_body = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n";
-    std::fs::write(&legacy_json_path, &legacy_json_body).unwrap();
-    std::fs::write(&legacy_key_path, legacy_key_body).unwrap();
-
-    let mut cfg = DaemonConfig::new(state_dir.clone());
-    cfg.allow_insecure_http = true;
-    cfg.allow_relay_disabled = true;
-    cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
-    let daemon = DaemonRuntime::start(cfg)
-        .await
-        .expect("daemon starts even when embedded hosting fails for corrupt shares.json");
-
-    assert!(
-        daemon.pen_proxy_addr(&gid).await.is_some(),
-        "outbound pen proxy should still be running"
-    );
-    assert!(
-        !daemon.is_pen_hosting(&gid).await,
-        "embedded HostdServer must NOT have started with corrupt shares.json"
-    );
-    assert!(
-        legacy_key_path.is_file(),
-        "P2-2: legacy hostd.key MUST remain intact for rollback when embedded host fails to start"
-    );
-    assert!(
-        legacy_json_path.is_file(),
-        "P2-2: legacy hostd.json MUST remain intact for rollback when embedded host fails to start"
-    );
-    assert_eq!(
-        std::fs::read_to_string(&legacy_key_path).unwrap(),
-        legacy_key_body
-    );
-    assert_eq!(
-        std::fs::read_to_string(&legacy_json_path).unwrap(),
-        legacy_json_body
-    );
-
-    daemon.shutdown().await;
-}
-
-#[tokio::test]
 async fn e2e_p2_3_equivocation_push_to_embedded_host_freezes_daemon_and_tears_down_pen() {
     use hogman_cli::state::{KeychainSlot, KeychainStore, PenLifecycleStatus};
     use hogman_dag::{LogOp, PROTOCOL_VERSION, SetDeviceHostOp, SigAlg, UnsignedLogEntry};
@@ -3255,163 +2790,6 @@ async fn e2e_p2_4_shares_watcher_reloads_after_chmod_0600_fixes_0644_file() {
 
     daemon.shutdown().await;
     cancel_be.cancel();
-    registry.shutdown().await;
-}
-
-// ============================================================================
-// B1 (S6/I-151): DaemonRuntime::start refuses to activate pen endpoints when
-// legacy hostd.json's pid_file names a live standalone hogman-hostd process.
-// ============================================================================
-
-#[cfg(unix)]
-#[tokio::test]
-async fn e2e_b1_daemon_refuses_to_activate_endpoints_when_legacy_hostd_pid_file_is_live() {
-    let tmp = TempDirGuard::new("b1-live-legacy-hostd-pid");
-    let owner_dir = tmp.path().join("owner");
-    let registry = MockRegistry::start_with_relays(Vec::new()).await;
-    let reg_url = registry.url_str();
-
-    let init = run_hogman_json(
-        &owner_dir,
-        &[
-            "--allow-insecure-http",
-            "--json",
-            "init",
-            "--pen",
-            "b1pen",
-            "--apex",
-            TEST_APEX,
-            "--handle",
-            "alice",
-            "--device-name",
-            "box1",
-            "--registry",
-            &reg_url,
-            "--no-service",
-            "--no-browser-setup",
-        ],
-    )
-    .await;
-    let gid = GroupId::from_hex(init["group_id"].as_str().unwrap()).unwrap();
-
-    // Seed legacy <state_dir>/acme, hostd.key, and hostd.json referencing a pid_file.
-    let legacy_acme = owner_dir.join("acme");
-    std::fs::create_dir_all(&legacy_acme).unwrap();
-    std::fs::write(legacy_acme.join("sentinel.txt"), b"untouched").unwrap();
-    let hostd_key = owner_dir.join("hostd.key");
-    std::fs::write(&hostd_key, b"0".repeat(64)).unwrap();
-    let pid_path = owner_dir.join("hostd.pid");
-    let hostd_json = owner_dir.join("hostd.json");
-    std::fs::write(
-        &hostd_json,
-        serde_json::json!({
-            "group_id": gid.to_hex(),
-            "pid_file": pid_path,
-        })
-        .to_string(),
-    )
-    .unwrap();
-
-    let mut cfg = DaemonConfig::new(owner_dir.clone());
-    cfg.allow_insecure_http = true;
-    cfg.allow_relay_disabled = true;
-    cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
-
-    // Case 0: World/group-readable 0644 hostd.pid -> DaemonRuntime::start MUST fail closed
-    // before migrating ACME or activating ANY endpoints!
-    let mut sleep_cmd = std::process::Command::new("/bin/sleep");
-    sleep_cmd.arg("30");
-    let mut child = TestChildGuard::spawn("b1-legacy-sleep", sleep_cmd);
-    let child_pid = child.pid();
-    std::fs::write(&pid_path, format!("{child_pid}\n")).unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&pid_path, std::fs::Permissions::from_mode(0o644)).unwrap();
-    }
-
-    let mode_err = match DaemonRuntime::start(cfg.clone()).await {
-        Ok(_) => panic!("DaemonRuntime::start must refuse unsafe 0644 legacy hostd.pid"),
-        Err(err) => err,
-    };
-    assert!(
-        mode_err.to_string().contains("unsafe permissions")
-            && mode_err.to_string().contains("0644"),
-        "expected unsafe permissions refusal for 0644 hostd.pid, got: {mode_err:#}"
-    );
-    assert!(
-        legacy_acme.join("sentinel.txt").is_file(),
-        "ACME directory must NOT be migrated on unsafe-mode hostd.pid refusal"
-    );
-    assert!(
-        hostd_json.is_file() && hostd_key.is_file(),
-        "legacy hostd.json and hostd.key must remain untouched on unsafe-mode refusal"
-    );
-
-    // Case 1: 0600 live hand-started process PID in hostd.pid (NO .lock file) ->
-    // DaemonRuntime::start MUST refuse before migrating ACME or activating ANY endpoints!
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&pid_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
-
-    let err = match DaemonRuntime::start(cfg.clone()).await {
-        Ok(_) => {
-            panic!("DaemonRuntime::start must refuse while legacy hostd.pid names a live process")
-        }
-        Err(err) => err,
-    };
-    assert!(
-        err.to_string()
-            .contains("refusing to activate pen endpoints")
-            && err.to_string().contains(&child_pid.to_string()),
-        "unexpected error: {err:#}"
-    );
-    assert!(
-        legacy_acme.join("sentinel.txt").is_file(),
-        "ACME directory must NOT be migrated while legacy hostd is live"
-    );
-    assert!(
-        hostd_json.is_file() && hostd_key.is_file(),
-        "legacy hostd.json and hostd.key must remain untouched on startup refusal"
-    );
-
-    // Stop the hand-started child process.
-    child
-        .kill_and_wait("b1 stop legacy sleep child", Duration::from_secs(10))
-        .await;
-
-    // Case 2: Active `hogman_hostd::config::write_pid_file` guard holding `<pid>.lock` ->
-    // DaemonRuntime::start MUST also refuse!
-    let _ = std::fs::remove_file(&pid_path);
-    let pid_guard = hogman_hostd::config::write_pid_file(&pid_path).expect("write_pid_file");
-    let lock_err = match DaemonRuntime::start(cfg.clone()).await {
-        Ok(_) => panic!("DaemonRuntime::start must refuse while hostd.pid.lock is held"),
-        Err(err) => err,
-    };
-    assert!(
-        lock_err.to_string().contains("active lock"),
-        "unexpected flock refusal error: {lock_err:#}"
-    );
-    drop(pid_guard);
-
-    // Case 3: Once legacy hostd exits, DaemonRuntime::start succeeds, activates the pen endpoint,
-    // migrates legacy ACME storage, and finalizes hostd.key/hostd.json cleanup!
-    let daemon = DaemonRuntime::start(cfg)
-        .await
-        .expect("DaemonRuntime::start must succeed once legacy hostd exited");
-    assert!(daemon.pen_proxy_addr(&gid).await.is_some());
-    assert!(
-        owner_dir
-            .join("pens")
-            .join(gid.to_hex())
-            .join("acme")
-            .join("sentinel.txt")
-            .is_file(),
-        "legacy ACME storage should migrate once legacy hostd is stopped"
-    );
-    assert!(!hostd_key.exists() && !hostd_json.exists());
-
-    daemon.shutdown().await;
     registry.shutdown().await;
 }
 

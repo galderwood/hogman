@@ -1543,7 +1543,7 @@ fn check_bind_unix_target_not_live(path: &Path, expected_uid: u32) -> anyhow::Re
 }
 
 /// Binds a hardened `0600` Unix domain socket at `path` for `hogman dial --bind /path.sock`:
-/// 1. Validates `path` via [`hogman_hostd::sidecar::validate_unix_socket_path`] and
+/// 1. Validates `path` via [`hogman_hostd::unix_sock::validate_unix_socket_path`] and
 ///    [`DialGuard::check_unix_socket_path`] (blocking `<state_dir>`, system sockets, symlinks).
 /// 2. Verifies the existing parent directory is a real directory owned by `current_uid()` with
 ///    strict mode `0700` (`mode & 0o077 == 0`) WITHOUT calling `chmod` / `set_permissions` on it.
@@ -1582,7 +1582,7 @@ fn bind_hardened_stream_unix_listener_inner(
 ) -> anyhow::Result<(tokio::net::UnixListener, u32, HardenedUnixSocketGuard)> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
-    use hogman_hostd::sidecar::{
+    use hogman_hostd::unix_sock::{
         UnixSocketAccessMode, validate_unix_socket_path, verify_unix_socket_parent_nofollow,
     };
 

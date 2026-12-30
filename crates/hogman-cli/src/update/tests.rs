@@ -1897,11 +1897,14 @@ async fn apply_update_replaces_single_hogman_binary_without_requiring_legacy_hos
     let bin_dir = dir.join("bin");
     std::fs::create_dir_all(&bin_dir).unwrap();
     let cli_path = bin_dir.join("hogman");
-    let legacy_sibling = bin_dir.join(crate::service::LEGACY_HOSTD_BINARY_NAME);
+    let legacy_sibling = bin_dir.join(if cfg!(windows) {
+        "hogman-hostd.exe"
+    } else {
+        "hogman-hostd"
+    });
     std::fs::write(&cli_path, &old_cli).unwrap();
-    // Even if a stale legacy sibling hogman-hostd file sits next to hogman, apply_update
-    // must strictly update hogman from the single-binary manifest and NEVER touch or delete
-    // the sibling before legacy ServiceKind::Hostd retirement runs in cli/update.rs!
+    // Even if an unrelated sibling `hogman-hostd` file sits next to `hogman`, `apply_update`
+    // must strictly update `hogman` from the single-binary manifest and leave unrelated siblings intact.
     std::fs::write(&legacy_sibling, b"#!/bin/sh\necho legacy-hostd\n").unwrap();
     #[cfg(unix)]
     {

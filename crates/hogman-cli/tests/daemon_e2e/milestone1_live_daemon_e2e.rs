@@ -4,12 +4,12 @@
 //!    - Boots the loopback in-memory mock HTTP registry (`MockRegistry`), direct loopback
 //!      `iroh` transport (`allow_relay_disabled = true`), local mock HTTPS ACME v2 CA +
 //!      mock `ns1`, and a real loopback HTTP app server (`GET /hello -> 200 "hello-from-hostd-v2"`).
-//!    - Owner runs `init`, Host runs `join --host`, Owner runs `approve --is-host`,
-//!      Owner runs `issue-grant`, Owner runs `share add` (`app--<pen>.p.hogman-test.jp.net`),
-//!      Host syncs and runs `ops::init_hostd_config`.
-//!    - Starts real `hogman-hostd` (`bootstrap_authority_log_from_registry` + `HostdServer::start` +
-//!      live registry SSE watch + background ACME worker), verifying `hogman-hostd` auto-mints a
-//!      real single-SAN TLS cert and hot-loads it into `ShareCertResolver`.
+//!    - Owner runs `init`, Host joins (`--server`), Owner runs `issue-grant`,
+//!      Owner runs `share assign` (`app--<pen>.p.hogman-test.jp.net`),
+//!      Host syncs and runs `hogman share app http://<app_addr> --no-wait`.
+//!    - Starts real Host `DaemonRuntime` (embedding `HostdServer` + live registry SSE watch +
+//!      background ACME worker), verifying the embedded host auto-mints a real single-SAN TLS cert
+//!      and hot-loads it into `ShareCertResolver`.
 //!    - Member joins -> approved -> starts `DaemonRuntime` (with `0600` `UnixDaemonSnapshotServer`).
 //!    - Verifies `UnixSocketSnapshotSource::fetch_snapshot()` returns `version == "2"`, `port > 0`,
 //!      `up == true`.
@@ -57,13 +57,12 @@ use common::mock_registry::MockRegistry;
 use hogman_acme::ns1::{IssuedCertRequest, TxtRecordRequest};
 use hogman_acme::{HostPoP, Ns1Action, compute_chain_pem_digest, verify_host_pop};
 use hogman_cli::daemon::{DaemonConfig, DaemonRuntime, Layer0RevocationVerifier};
-use hogman_cli::ops::{self, InitHostdConfigRequest};
+use hogman_cli::ops::{
+    default_cert_status_path, default_shares_file_path, load_cert_status_file_optional,
+};
 use hogman_cli::state::{ClientStore, KeychainSlot, KeychainStore, open_device_keychains};
 use hogman_dag::GroupId;
-use hogman_hostd::HostdServer;
-use hogman_hostd::acl::bootstrap_authority_log_from_registry;
-use hogman_hostd::config::{HostdConfig, ShareConfig, UpstreamTarget};
-use hogman_hostd::http_proxy::ShareCertResolver;
+use hogman_hostd::config::{AcmeHostdConfig, ShareCertStatus};
 use hogman_net::endpoint::{RevocationAction, RevocationVerifier};
 
 const TEST_PEN_SLUG: &str = "m1farm";
@@ -813,8 +812,6 @@ async fn milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_and_revocation(
     let owner_dir = work.path().join("owner");
     let host_dir = work.path().join("host");
     let member_dir = work.path().join("member");
-    let hostd_run_dir = work.path().join("hostd-run");
-    fs::create_dir_all(&hostd_run_dir).unwrap();
 
     // 1. Boot in-memory loopback mock HTTP registry (direct-only loopback iroh, zero relay),
     //    loopback app server, and mock ACME PKI.
@@ -914,7 +911,7 @@ async fn milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_and_revocation(
     )
     .await;
 
-    // Host syncs and runs `ops::init_hostd_config`.
+    // Host syncs and publishes `app` via 1-command `hogman share`.
     let host_sync = run_hogman_json(
         &host_dir,
         &[
@@ -929,90 +926,78 @@ async fn milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_and_revocation(
     .await;
     assert_eq!(host_sync["gmk_unwrap_ok"], true);
 
-    let hostd_cfg_path = hostd_run_dir.join("hostd.json");
-    let hostd_key_path = hostd_run_dir.join("hostd.key");
-    let hostd_acme_dir = hostd_run_dir.join("acme");
-    let init_hostd_out = {
-        let mut host_store = ClientStore::open(host_dir.clone()).unwrap();
-        let host_kc = open_device_keychains(&host_dir).unwrap();
-        ops::init_hostd_config(
-            &mut host_store,
-            &host_kc,
-            InitHostdConfigRequest {
-                pen: TEST_PEN_SLUG.to_owned(),
-                out_path: hostd_cfg_path.clone(),
-                key_out_path: hostd_key_path.clone(),
-                acme_ns1: Some(ns1_url),
-                acme_dir: Some(acme_dir_url),
-                acme_storage_dir: Some(hostd_acme_dir),
-                acme_contact: Some("mailto:ops@hogman-test.example".to_owned()),
-                bind_addrs: vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))],
-                allow_insecure_http: true,
-                force: false,
-            },
-        )
-        .unwrap()
-    };
-    assert!(init_hostd_out.host_active_verified);
-    assert!(init_hostd_out.acme_enabled);
+    let _ = run_hogman_json(
+        &host_dir,
+        &[
+            "--allow-insecure-http",
+            "--json",
+            "share",
+            "app",
+            &format!("http://{app_addr}"),
+            "--pen",
+            TEST_PEN_SLUG,
+            "--no-wait",
+        ],
+        None,
+    )
+    .await;
 
-    // 3. Load generated hostd.json, wire share route + test ACME root CA, cold-start bootstrap
-    //    Layer-0 log via `bootstrap_authority_log_from_registry`, start `HostdServer` + SSE watch
-    //    + background ACME worker, and verify auto-minted single-SAN cert hot-loads!
-    let mut hostd_cfg = HostdConfig::load_from_file_unvalidated(&hostd_cfg_path).unwrap();
-    let cold_log_path = hostd_run_dir.join("bootstrapped-authority-log.json");
-    hostd_cfg.authority_log_path = Some(cold_log_path.clone());
-    hostd_cfg.shares.push(ShareConfig {
-        fqdn: share_fqdn.clone(),
-        target: UpstreamTarget::Http {
-            url: Url::parse(&format!("http://{app_addr}")).unwrap(),
-        },
-        direct_only: false,
+    // 3. Start Host `DaemonRuntime` (embeds `HostdServer` + live registry SSE watch +
+    //    background ACME worker with mock HTTPS ns1/ACME CA), verifying auto-minted single-SAN
+    //    cert hot-loads and transitions `cert_status.json` to `Ready`!
+    let mut host_cfg = DaemonConfig::new(host_dir.clone());
+    host_cfg.allow_insecure_http = true;
+    host_cfg.allow_relay_disabled = true;
+    host_cfg.sync_interval = Duration::from_millis(250);
+    host_cfg.bind_addrs = vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))];
+    host_cfg.acme_override = Some(AcmeHostdConfig {
+        ns1_url,
+        directory_url: Some(acme_dir_url),
+        fallback_directory_url: None,
+        disable_gts_fallback: true,
+        contact_email: Some("mailto:ops@hogman-test.example".to_owned()),
+        custom_root_pem_path: Some(pki.ca_pem_path.clone()),
+        renewal_check_interval_secs: 3_600,
+        propagation_delay_ms: 5,
     });
-    if let Some(ref mut acme) = hostd_cfg.acme {
-        acme.custom_root_pem_path = Some(pki.ca_pem_path.clone());
-        acme.propagation_delay_ms = 5;
-        acme.renewal_check_interval_secs = 3_600;
-    }
-    if let Some(ref mut watch) = hostd_cfg.registry_watch {
-        watch.initial_backoff_ms = 50;
-        watch.max_backoff_ms = 250;
-        watch.allow_insecure_http = true;
-    }
-    hostd_cfg.validate().unwrap();
-
-    let (bootstrapped_state, observed_epoch) =
-        bootstrap_authority_log_from_registry(&hostd_cfg, &cold_log_path)
+    let host_daemon = Arc::new(
+        DaemonRuntime::start(host_cfg)
             .await
-            .expect("hostd cold-start bootstrap from registry");
-    assert_eq!(observed_epoch, 1);
-    assert!(cold_log_path.exists());
-
-    let cert_resolver = ShareCertResolver::new();
-    let hostd = HostdServer::start(hostd_cfg, bootstrapped_state, cert_resolver)
-        .await
-        .expect("start HostdServer");
-    let hostd_cancel = CancellationToken::new();
-    let hostd_srv_clone = Arc::clone(&hostd);
-    let hostd_cancel_clone = hostd_cancel.clone();
-    let hostd_task = tokio::spawn(async move {
-        let _ = hostd_srv_clone.run(hostd_cancel_clone).await;
-    });
-
-    let hostd_direct_addrs = hostd.local_addr().direct_addrs;
+            .expect("start host DaemonRuntime with embedded HostdServer"),
+    );
     assert!(
-        !hostd_direct_addrs.is_empty(),
-        "hostd must bind at least one direct loopback UDP address"
+        host_daemon.is_pen_hosting(&group_id).await,
+        "host daemon must activate embedded HostdServer"
     );
 
-    // Wait for hostd to auto-mint + hot-load the single-SAN TLS cert!
+    let hostd_direct_addrs = host_daemon
+        .pen_local_addr(&group_id)
+        .await
+        .expect("host pen local addr")
+        .direct_addrs;
+    assert!(
+        !hostd_direct_addrs.is_empty(),
+        "host daemon must bind at least one direct loopback UDP address"
+    );
+
+    // Wait for embedded host ACME worker to auto-mint + hot-load the single-SAN TLS cert!
+    let cert_status_path =
+        default_cert_status_path(&default_shares_file_path(&host_dir, &group_id));
     tokio::time::timeout(Duration::from_secs(15), async {
-        while !hostd.http_proxy().cert_resolver().has_cert(&share_fqdn) {
+        loop {
+            let ready = load_cert_status_file_optional(&cert_status_path)
+                .ok()
+                .flatten()
+                .and_then(|f| f.shares.get(&share_fqdn).cloned())
+                .is_some_and(|st| matches!(st, ShareCertStatus::Ready { .. }));
+            if ready {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
     })
     .await
-    .expect("hostd ACME worker must auto-mint and hot-load single-SAN TLS cert");
+    .expect("embedded host ACME worker must auto-mint and hot-load single-SAN TLS cert");
     assert_eq!(
         acme_state.lock().unwrap().issued_sans,
         vec![share_fqdn.clone()]
@@ -1032,19 +1017,21 @@ async fn milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_and_revocation(
     .await;
     let member_pk_hex = member_pk.to_hex();
 
-    // Wait for hostd to learn about Member via live registry SSE watch.
+    // Wait for host daemon to learn about Member via live registry SSE watch / sync loop.
     tokio::time::timeout(Duration::from_secs(5), async {
-        while hostd
-            .acl()
-            .register_and_authorize(member_pk)
-            .await
-            .is_err()
-        {
+        loop {
+            let known = ClientStore::open_readonly(host_dir.clone())
+                .ok()
+                .and_then(|st| st.load_pen_authority_log_readonly(&group_id).ok().flatten())
+                .is_some_and(|a| a.active_devices().contains_key(&member_pk));
+            if known {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await
-    .expect("hostd must see approved member via live SSE watch");
+    .expect("host daemon must see approved member via live SSE watch");
 
     // Start Member DaemonRuntime (performs initial sync, starts direct-loopback iroh endpoint
     // + BlindConnectProxy + 0600 UnixDaemonSnapshotServer + SSE watcher).
@@ -1141,19 +1128,41 @@ async fn milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_and_revocation(
     assert_eq!(kick_out["revoked_device"], member_pk_hex);
     assert_eq!(kick_out["gmk_rotated"], true);
 
-    // Verify hogman-hostd receives live revocation via registry SSE watch WITHOUT restarting!
+    // Verify host daemon receives live revocation via registry SSE watch WITHOUT restarting
+    // and rejects subsequent requests from the kicked member!
     tokio::time::timeout(Duration::from_secs(5), async {
-        while hostd
-            .acl()
-            .register_and_authorize(member_pk)
-            .await
-            .is_ok()
-        {
+        loop {
+            let revoked_on_host = ClientStore::open_readonly(host_dir.clone())
+                .ok()
+                .and_then(|st| st.load_pen_authority_log_readonly(&group_id).ok().flatten())
+                .is_some_and(|a| !a.active_devices().contains_key(&member_pk));
+            if revoked_on_host {
+                break;
+            }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
     .await
-    .expect("hostd must receive live RevokeDevice via registry SSE watch");
+    .expect("host daemon must receive live RevokeDevice via registry SSE watch");
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if connect_and_https_get_through_proxy(
+                proxy_addr,
+                &share_fqdn,
+                "/hello",
+                pki.client_tls_config(),
+            )
+            .await
+            .is_err()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("host daemon embedded ACL must reject kicked member without restarting");
 
     // Deliver the verified owner-signed Layer-0 entries (including RevokeDevice(member))
     // to Member's DaemonRuntime (simulating Layer-0 peer/owner gossip).
@@ -1218,8 +1227,7 @@ async fn milestone1_full_live_stack_hostd_auto_acme_daemon_proxy_and_revocation(
 
     // Clean shutdown of everything.
     member_daemon.shutdown_shared().await;
-    hostd_cancel.cancel();
-    let _ = hostd_task.await;
+    host_daemon.shutdown_shared().await;
     infra_cancel.cancel();
     let _ = app_task.await;
     let _ = ns1_task.await;

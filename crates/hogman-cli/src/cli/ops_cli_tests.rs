@@ -19,12 +19,12 @@ use hogman_dag::{
 use crate::mock_registry::MockRegistry;
 
 use crate::ops::{
-    AUTO_SERVER_CERT_GRANT_TTL_DAYS, InitHostdConfigRequest, LocalShareKind, LocalShareSpec,
-    LocalSharesFile, PenTarget, PublishHostShareRequest, PublishShareTarget, ResolveDeviceOpts,
-    ResolvedDeviceMatch, TargetValidationPolicy, add_share, load_or_init_master_seed,
-    load_verified_pen_gmk, parse_pen_target, publish_host_share, resolve_target_devices,
-    store_device_hybrid_kem, store_owner_kem_keypair, store_pen_gmk, sync_pen_once, unix_now_secs,
-    validate_folder_target, validate_game_target, validate_web_target,
+    AUTO_SERVER_CERT_GRANT_TTL_DAYS, LocalShareKind, LocalShareSpec, LocalSharesFile, PenTarget,
+    PublishHostShareRequest, PublishShareTarget, ResolveDeviceOpts, ResolvedDeviceMatch,
+    TargetValidationPolicy, add_share, load_or_init_master_seed, load_verified_pen_gmk,
+    parse_pen_target, publish_host_share, resolve_target_devices, store_device_hybrid_kem,
+    store_owner_kem_keypair, store_pen_gmk, sync_pen_once, unix_now_secs, validate_folder_target,
+    validate_game_target, validate_web_target,
 };
 use crate::registry_client::RegistryClient;
 use crate::state::{
@@ -3318,23 +3318,18 @@ async fn v0215_kick_typed_kick_escalation_and_commit_time_toctou_drift_abort() {
 }
 
 #[tokio::test]
-async fn r3_ops2_and_m1_init_signs_pen_slug_binding_freshness_and_writes_and_refreshes_hostd_config()
- {
+async fn r3_ops2_and_m1_init_signs_pen_slug_binding_freshness_and_rotate_cutover_artifacts() {
     use clap::Parser;
     use hogman_dag::{RotateOwnerOp, sign_acme_owner_rotate};
 
     use crate::cli::{Cli, run_cli};
-    use crate::state::open_device_keychains;
 
     use crate::ops::{
-        refresh_hostd_config_pen_slug_binding, sign_rotate_owner_cutover_artifacts,
-        sign_rotate_recovery_freshness, unix_now_secs,
+        sign_rotate_owner_cutover_artifacts, sign_rotate_recovery_freshness, unix_now_secs,
     };
 
     let work = TempDirGuard::new("r3-ops2-m1");
     let state_dir = work.path().join("state");
-    let hostd_cfg_path = work.path().join("hostd.json");
-    let hostd_key_path = work.path().join("hostd.key");
 
     // 1. `hogman init` signs PenSlugBinding (R3-ops-2), embeds allowed_relay_urls (L4),
     //    and mints a 90-day recovery-signed FreshnessAttestation (M1)!
@@ -3360,7 +3355,6 @@ async fn r3_ops2_and_m1_init_signs_pen_slug_binding_freshness_and_writes_and_ref
     run_cli(cli).await.expect("hogman init --offline succeeds");
 
     let mut store = ClientStore::open(state_dir.clone()).unwrap();
-    let keychain = open_device_keychains(&state_dir).unwrap();
     let rec = store.find_by_slug("myfarm").unwrap().clone();
     let state = store
         .load_pen_authority_log(&rec.group_id)
@@ -3404,33 +3398,8 @@ async fn r3_ops2_and_m1_init_signs_pen_slug_binding_freshness_and_writes_and_ref
         .verify_freshness_attestation(att, unix_now_secs())
         .expect("init FreshnessAttestation must verify against Layer-0 AuthorityState");
 
-    // 2. `init_hostd_config` embeds verified `pen_slug_binding` into `hostd.json` and parses cleanly
-    //    under `hogman_hostd::HostdConfig`!
-    crate::ops::init_hostd_config(
-        &mut store,
-        &keychain,
-        InitHostdConfigRequest {
-            pen: "myfarm".to_owned(),
-            out_path: hostd_cfg_path.clone(),
-            key_out_path: hostd_key_path.clone(),
-            acme_ns1: None,
-            acme_dir: None,
-            acme_storage_dir: None,
-            acme_contact: None,
-            bind_addrs: Vec::new(),
-            allow_insecure_http: false,
-            force: false,
-        },
-    )
-    .expect("init_hostd_config succeeds");
-
-    let cfg_bytes = std::fs::read(&hostd_cfg_path).unwrap();
-    let parsed_hostd: hogman_hostd::config::HostdConfig = serde_json::from_slice(&cfg_bytes)
-        .expect("hostd.json with pen_slug_binding must parse cleanly as hogman_hostd::HostdConfig");
-    assert_eq!(parsed_hostd.pen_slug_binding.as_ref(), Some(binding));
-
-    // 3. Simulate RotateOwner (owner_epoch 1 -> 2) with sign_rotate_owner_cutover_artifacts +
-    //    refresh_hostd_config_pen_slug_binding and verify hostd.json updates cleanly to epoch 2!
+    // 2. Simulate RotateOwner (owner_epoch 1 -> 2) with sign_rotate_owner_cutover_artifacts +
+    //    sign_rotate_recovery_freshness and verify epoch-2 cutover artifacts self-verify cleanly!
     let owner1 = Ed25519SecretKey::generate().unwrap();
     let owner2 = Ed25519SecretKey::generate().unwrap();
     let (gid_r, rb) = GeneratedRecoveryBundle::generate_for_genesis(
@@ -3570,65 +3539,6 @@ async fn r3_ops2_and_m1_init_signs_pen_slug_binding_freshness_and_writes_and_ref
     let att_rec = sign_rotate_recovery_freshness(&rb.sk_recovery, &rot_state, now)
         .expect("rotate-recovery freshness helper must verify");
     assert_eq!(att_rec.owner_epoch, 2);
-
-    // Verify refresh_hostd_config_pen_slug_binding updates hostd.json cleanly for matching group_id
-    // and never downgrades owner_epoch.
-    let rot_cfg_path = work.path().join("rot-hostd.json");
-    let binding1 = hogman_dag::sign_pen_slug_binding(&owner1, gid_r, 1, "rotpen").unwrap();
-    std::fs::write(
-        &rot_cfg_path,
-        serde_json::to_vec_pretty(&serde_json::json!({
-            "group_id": gid_r.to_hex(),
-            "pen_slug_binding": binding1,
-        }))
-        .unwrap(),
-    )
-    .unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        // CC-10: hostd.json with unsafe mode (0644) MUST fail closed before setting 0600!
-        std::fs::set_permissions(&rot_cfg_path, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(
-            refresh_hostd_config_pen_slug_binding(&rot_cfg_path, &gid_r, &binding2).is_err(),
-            "0644 hostd.json must be rejected fail-closed"
-        );
-        std::fs::set_permissions(&rot_cfg_path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    }
-    assert!(
-        refresh_hostd_config_pen_slug_binding(&rot_cfg_path, &gid_r, &binding2).unwrap(),
-        "newer epoch pen_slug_binding must update hostd.json"
-    );
-    let updated_json: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&rot_cfg_path).unwrap()).unwrap();
-    assert_eq!(updated_json["pen_slug_binding"]["owner_epoch"], 2);
-    assert!(
-        !refresh_hostd_config_pen_slug_binding(&rot_cfg_path, &gid_r, &binding1).unwrap(),
-        "older epoch pen_slug_binding must NOT downgrade hostd.json"
-    );
-
-    // C5: strip_stale_hostd_config_pen_slug_binding strips stale epoch-1 binding when
-    // owner_epoch advances without a current-epoch binding, while leaving current-epoch
-    // or other-pen configs untouched.
-    use crate::ops::strip_stale_hostd_config_pen_slug_binding;
-    assert!(
-        !strip_stale_hostd_config_pen_slug_binding(&rot_cfg_path, &gid_r, 2).unwrap(),
-        "current epoch-2 pen_slug_binding must NOT be stripped"
-    );
-    assert!(
-        strip_stale_hostd_config_pen_slug_binding(&rot_cfg_path, &gid_r, 3).unwrap(),
-        "stale epoch-2 pen_slug_binding MUST be stripped when active_owner_epoch=3"
-    );
-    let stripped_json: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&rot_cfg_path).unwrap()).unwrap();
-    assert!(
-        stripped_json.get("pen_slug_binding").is_none(),
-        "pen_slug_binding key must be removed cleanly from hostd.json"
-    );
-    assert!(
-        !strip_stale_hostd_config_pen_slug_binding(&rot_cfg_path, &gid_r, 3).unwrap(),
-        "second strip call when already absent returns Ok(false)"
-    );
 }
 
 #[tokio::test]
@@ -4118,13 +4028,6 @@ async fn server_approval_sync_auto_initializes_hostd_config_once_for_hosts_only(
     assert!(
         srv_store.find_by_slug("autohost").unwrap().is_host,
         "server record must still reflect verified is_host=true"
-    );
-    assert!(
-        srv_store
-            .find_by_slug("autohost")
-            .unwrap()
-            .hostd_config_path
-            .is_none()
     );
 
     // 5. Subsequent server sync also keeps workstation free of hostd.json/hostd.key.

@@ -506,31 +506,6 @@ fn append_pen_overview_lines(
     };
     lines.push(kv_row("Daemon:", daemon_text, daemon_style, theme));
 
-    if let Some(legacy) = state
-        .snapshot
-        .services
-        .legacy_hostd
-        .as_ref()
-        .filter(|s| s.installed || s.running)
-    {
-        let hostd_text = if legacy.running {
-            match legacy.pid {
-                Some(pid) => {
-                    format!("legacy running (pid {pid}) — run `hogman service install` to retire")
-                }
-                None => "legacy running — run `hogman service install` to retire".to_owned(),
-            }
-        } else {
-            "legacy installed — run `hogman service uninstall --hostd`".to_owned()
-        };
-        lines.push(kv_row(
-            "Legacy Hostd:",
-            hostd_text,
-            theme.warn_text(),
-            theme,
-        ));
-    }
-
     let pending_n = state.pending_count_for_pen(&pen.pen_slug);
     lines.push(kv_row(
         "Counts:",

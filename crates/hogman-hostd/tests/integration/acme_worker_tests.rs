@@ -22,10 +22,12 @@ use hogman_dag::{
 use hogman_hostd::acl::AclController;
 use hogman_hostd::acme_worker::{AcmeWorkerParams, spawn_acme_worker};
 use hogman_hostd::config::{
-    AcmeHostdConfig, ShareCertStatus, ShareConfig, UpstreamTarget,
+    AcmeHostdConfig, HostdConfig, ShareCertStatus, ShareConfig, UpstreamTarget,
     load_cert_status_file, load_cert_status_file_optional,
 };
 use hogman_hostd::http_proxy::ShareCertResolver;
+use hogman_hostd::{EmbeddedHostdOptions, HostdServer};
+use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, IsCa, Issuer, KeyIdMethod, KeyPair,
     PKCS_ECDSA_P256_SHA256, SerialNumber,
@@ -49,16 +51,43 @@ fn test_pinned_acl(
     let genesis_hash = state.genesis_hash();
     let genesis_pk_owner = state.genesis_pk_owner();
     let min_owner_epoch = state.owner_epoch().max(1);
-    AclController::with_pin_and_persistence(
+    AclController::with_pin(
         state,
         host_pk,
         host_sk,
         genesis_hash,
         genesis_pk_owner,
         min_owner_epoch,
-        None,
     )
     .unwrap()
+}
+
+async fn start_embedded_for_test(
+    cfg: HostdConfig,
+    host_sk: &Ed25519SecretKey,
+    state: AuthorityState,
+    cert_resolver: Arc<ShareCertResolver>,
+) -> hogman_hostd::Result<(Arc<HostdServer>, Arc<ManagedPenEndpoint>)> {
+    let mut ep_cfg = PenEndpointConfig::new(
+        *cfg.group_id.as_bytes(),
+        *host_sk.as_bytes(),
+        cfg.allowed_relay_urls.clone(),
+    );
+    ep_cfg.allow_relay_disabled = cfg.allow_relay_disabled;
+    ep_cfg.allow_insecure_http = cfg.allow_insecure_http;
+    ep_cfg.bind_addrs = cfg.bind_addrs.clone();
+    let endpoint = ManagedPenEndpoint::bind(ep_cfg).await?;
+    let opts = EmbeddedHostdOptions::new(
+        Arc::clone(&endpoint),
+        Ed25519SecretKey::from_bytes(*host_sk.as_bytes()),
+    );
+    match HostdServer::start_embedded(cfg, state, cert_resolver, opts).await {
+        Ok(server) => Ok((server, endpoint)),
+        Err(err) => {
+            endpoint.shutdown().await;
+            Err(err)
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1104,9 +1133,6 @@ async fn acme_worker_ca_failure_records_retry_backoff_without_crashing() {
 
 #[tokio::test]
 async fn hostd_server_run_wires_acme_worker_and_reuses_cached_cert_across_restarts() {
-    use hogman_hostd::HostdServer;
-    use hogman_hostd::config::HostdConfig;
-    use hogman_hostd::sidecar::CaBundleConfig;
     use hogman_hostd::ssrf::UpstreamPolicy;
 
     let pki = Arc::new(TestPki::new("hostd-server-run"));
@@ -1131,8 +1157,6 @@ async fn hostd_server_run_wires_acme_worker_and_reuses_cached_cert_across_restar
     let cfg = HostdConfig {
         group_id,
         pen_apex: TEST_APEX.to_owned(),
-        host_secret_key_hex: hex::encode(host_sk.as_bytes()),
-        host_secret_key_file: None,
         pinned_genesis_hash: Some(state.genesis_hash()),
         pinned_pk_owner: Some(owner_sk.public_key()),
         min_owner_epoch: 1,
@@ -1140,7 +1164,6 @@ async fn hostd_server_run_wires_acme_worker_and_reuses_cached_cert_across_restar
         allow_relay_disabled: true,
         allow_insecure_http: false,
         bind_addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)],
-        authority_log_path: None,
         acme_storage_dir: Some(storage_dir.clone()),
         acme: Some(AcmeHostdConfig {
             ns1_url: ns1.base_url.clone(),
@@ -1154,9 +1177,6 @@ async fn hostd_server_run_wires_acme_worker_and_reuses_cached_cert_across_restar
         }),
         pen_slug_binding: None,
         admission_voucher: None,
-        registry_watch: None,
-        ca_bundle: CaBundleConfig::default(),
-        sealed_sidecar: false,
         upstream_policy: UpstreamPolicy::default(),
         shares: vec![ShareConfig {
             fqdn: fqdn.to_owned(),
@@ -1170,16 +1190,14 @@ async fn hostd_server_run_wires_acme_worker_and_reuses_cached_cert_across_restar
         tls_handshake_timeout_ms: 5_000,
         http_header_timeout_ms: 10_000,
         shares_file: None,
-        streams_file: None,
-        pid_file: None,
         cert_status_file: None,
-        config_path: None,
     };
 
     // Start HostdServer with empty ShareCertResolver and no CertGrant yet.
-    let server1 = HostdServer::start(cfg.clone(), state.clone(), ShareCertResolver::new())
-        .await
-        .unwrap();
+    let (server1, ep1) =
+        start_embedded_for_test(cfg.clone(), &host_sk, state.clone(), ShareCertResolver::new())
+            .await
+            .unwrap();
     let cancel1 = CancellationToken::new();
     let run1 = {
         let srv = Arc::clone(&server1);
@@ -1240,12 +1258,14 @@ async fn hostd_server_run_wires_acme_worker_and_reuses_cached_cert_across_restar
         .unwrap()
         .unwrap()
         .unwrap();
+    ep1.shutdown().await;
 
     // Restart a fresh HostdServer with an EMPTY ShareCertResolver against the same storage_dir:
     // the worker must load the cached valid cert into ShareCertResolver with ZERO new ACME orders!
-    let server2 = HostdServer::start(cfg, state, ShareCertResolver::new())
-        .await
-        .unwrap();
+    let (server2, ep2) =
+        start_embedded_for_test(cfg, &host_sk, state, ShareCertResolver::new())
+            .await
+            .unwrap();
     let cancel2 = CancellationToken::new();
     let run2 = {
         let srv = Arc::clone(&server2);
@@ -1274,6 +1294,7 @@ async fn hostd_server_run_wires_acme_worker_and_reuses_cached_cert_across_restar
         .unwrap()
         .unwrap()
         .unwrap();
+    ep2.shutdown().await;
 }
 
 #[tokio::test]
@@ -1549,9 +1570,6 @@ async fn acme_worker_unloads_cached_cert_on_revoke_grant_and_grant_expiry_withou
 #[tokio::test]
 async fn hostd_run_with_active_acme_worker_clears_disk_certs_on_live_revocation() {
     use hogman_dag::{AddDeviceOp, RevokeDeviceOp};
-    use hogman_hostd::HostdServer;
-    use hogman_hostd::config::HostdConfig;
-    use hogman_hostd::sidecar::CaBundleConfig;
     use hogman_hostd::ssrf::UpstreamPolicy;
 
     let pki = Arc::new(TestPki::new("h2-live-hostd-revoke"));
@@ -1650,8 +1668,6 @@ async fn hostd_run_with_active_acme_worker_clears_disk_certs_on_live_revocation(
     let cfg = HostdConfig {
         group_id,
         pen_apex: TEST_APEX.to_owned(),
-        host_secret_key_hex: hex::encode(host_sk.as_bytes()),
-        host_secret_key_file: None,
         pinned_genesis_hash: Some(mirror_state.genesis_hash()),
         pinned_pk_owner: Some(owner_sk.public_key()),
         min_owner_epoch: 1,
@@ -1659,7 +1675,6 @@ async fn hostd_run_with_active_acme_worker_clears_disk_certs_on_live_revocation(
         allow_relay_disabled: true,
         allow_insecure_http: false,
         bind_addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)],
-        authority_log_path: None,
         acme_storage_dir: Some(storage_dir.clone()),
         acme: Some(AcmeHostdConfig {
             ns1_url: ns1.base_url.clone(),
@@ -1673,9 +1688,6 @@ async fn hostd_run_with_active_acme_worker_clears_disk_certs_on_live_revocation(
         }),
         pen_slug_binding: None,
         admission_voucher: None,
-        registry_watch: None,
-        ca_bundle: CaBundleConfig::default(),
-        sealed_sidecar: false,
         upstream_policy: UpstreamPolicy::default(),
         shares: vec![ShareConfig {
             fqdn: fqdn.to_owned(),
@@ -1689,16 +1701,14 @@ async fn hostd_run_with_active_acme_worker_clears_disk_certs_on_live_revocation(
         tls_handshake_timeout_ms: 5_000,
         http_header_timeout_ms: 10_000,
         shares_file: None,
-        streams_file: None,
-        pid_file: None,
         cert_status_file: None,
-        config_path: None,
     };
 
     let cert_resolver = ShareCertResolver::new();
-    let hostd = HostdServer::start(cfg, mirror_state.clone(), Arc::clone(&cert_resolver))
-        .await
-        .expect("start hostd with ACME worker");
+    let (hostd, host_ep) =
+        start_embedded_for_test(cfg, &host_sk, mirror_state.clone(), Arc::clone(&cert_resolver))
+            .await
+            .expect("start hostd with ACME worker");
     let cancel = CancellationToken::new();
     let run_task = {
         let srv = Arc::clone(&hostd);
@@ -1791,20 +1801,17 @@ async fn hostd_run_with_active_acme_worker_clears_disk_certs_on_live_revocation(
         storage_dir.join("account-le.json").exists(),
         "H2: CA account key must remain intact"
     );
+    host_ep.shutdown().await;
 }
 
-#[cfg(unix)]
 #[tokio::test]
-async fn hostd_live_sighup_reload_reconciles_acme_issues_new_cert_and_gcs_removed_share() {
-    use hogman_hostd::HostdServer;
-    use hogman_hostd::config::{HostdConfig, LocalShareSpec, LocalSharesFile, read_pid_file};
-    use hogman_hostd::sidecar::CaBundleConfig;
+async fn hostd_live_reload_shares_reconciles_acme_issues_new_cert_and_gcs_removed_share() {
+    use hogman_hostd::config::{LocalShareSpec, LocalSharesFile};
     use hogman_hostd::ssrf::UpstreamPolicy;
 
-    let pki = Arc::new(TestPki::new("hostd-sighup-acme"));
+    let pki = Arc::new(TestPki::new("hostd-reload-acme"));
     let storage_dir = pki.temp_dir.join("acme-store");
     let shares_path = pki.temp_dir.join("shares.json");
-    let pid_path = pki.temp_dir.join("hostd.pid");
 
     let owner_sk = Ed25519SecretKey::generate().unwrap();
     let host_sk = Ed25519SecretKey::generate().unwrap();
@@ -1858,8 +1865,6 @@ async fn hostd_live_sighup_reload_reconciles_acme_issues_new_cert_and_gcs_remove
     let cfg = HostdConfig {
         group_id,
         pen_apex: TEST_APEX.to_owned(),
-        host_secret_key_hex: hex::encode(host_sk.as_bytes()),
-        host_secret_key_file: None,
         pinned_genesis_hash: Some(state.genesis_hash()),
         pinned_pk_owner: Some(owner_sk.public_key()),
         min_owner_epoch: 1,
@@ -1867,7 +1872,6 @@ async fn hostd_live_sighup_reload_reconciles_acme_issues_new_cert_and_gcs_remove
         allow_relay_disabled: true,
         allow_insecure_http: false,
         bind_addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)],
-        authority_log_path: None,
         acme_storage_dir: Some(storage_dir.clone()),
         acme: Some(AcmeHostdConfig {
             ns1_url: ns1.base_url.clone(),
@@ -1881,29 +1885,21 @@ async fn hostd_live_sighup_reload_reconciles_acme_issues_new_cert_and_gcs_remove
         }),
         pen_slug_binding: None,
         admission_voucher: None,
-        registry_watch: None,
-        ca_bundle: CaBundleConfig::default(),
-        sealed_sidecar: false,
         upstream_policy: UpstreamPolicy::default(),
         shares: Vec::new(),
         shares_file: Some(shares_path.clone()),
-        streams_file: None,
-        pid_file: None,         // defaults to <shares_file_dir>/hostd.pid
         cert_status_file: None, // defaults to <shares_file_dir>/cert_status.json
         max_streams_per_peer: 16,
         max_requests_per_share: 16,
         tls_handshake_timeout_ms: 5_000,
         http_header_timeout_ms: 10_000,
-        config_path: None,
     };
 
     let cert_resolver = ShareCertResolver::new();
-    let hostd = HostdServer::start(cfg, state, Arc::clone(&cert_resolver))
-        .await
-        .expect("start hostd with shares_file + ACME worker");
-    assert_eq!(hostd.pid_file_path().as_deref(), Some(pid_path.as_path()));
-    let pid = read_pid_file(&pid_path).expect("hostd.pid must exist with 0600");
-    assert_eq!(pid, std::process::id());
+    let (hostd, host_ep) =
+        start_embedded_for_test(cfg, &host_sk, state, Arc::clone(&cert_resolver))
+            .await
+            .expect("start hostd with shares_file + ACME worker");
     assert!(hostd.http_proxy().has_route(fqdn1));
     assert!(!hostd.http_proxy().has_route(fqdn2));
 
@@ -1938,14 +1934,10 @@ async fn hostd_live_sighup_reload_reconciles_acme_issues_new_cert_and_gcs_remove
     assert!(storage_dir.join("account-le.json").exists());
     assert_eq!(acme.state.lock().unwrap().account_count, 1);
 
-    // 2. Add a 2nd share (`beta`) into shares.json and send real SIGHUP!
+    // 2. Add a 2nd share (`beta`) into shares.json and reload live!
     shares_file.upsert_share(LocalShareSpec::web("beta", "http://127.0.0.1:18082"));
     shares_file.save_to_file(&shares_path).unwrap();
-    let status = std::process::Command::new("/bin/kill")
-        .args(["-HUP", &pid.to_string()])
-        .status()
-        .expect("send SIGHUP via /bin/kill");
-    assert!(status.success(), "kill -HUP failed");
+    assert_eq!(hostd.reload_shares().await.unwrap(), 2);
 
     // Verify route + ACME cert for `beta` reconcile live while reusing the single CA account!
     tokio::time::timeout(Duration::from_secs(10), async {
@@ -1954,17 +1946,17 @@ async fn hostd_live_sighup_reload_reconciles_acme_issues_new_cert_and_gcs_remove
         }
     })
     .await
-    .expect("SIGHUP reload must add route and trigger ACME issuance for beta");
+    .expect("reload_shares must add route and trigger ACME issuance for beta");
     assert!(hostd.http_proxy().has_route(fqdn1));
     assert!(cert_resolver.has_cert(fqdn1));
     assert!(storage.load_cert(fqdn2).unwrap().is_some());
     assert_eq!(
         acme.state.lock().unwrap().account_count,
         1,
-        "ACME worker must reuse the single CA account across SIGHUP share additions"
+        "ACME worker must reuse the single CA account across share additions"
     );
 
-    // 3. Write an INVALID target (cloud metadata IMDS) into shares.json and send SIGHUP:
+    // 3. Write an INVALID target (cloud metadata IMDS) into shares.json and reload:
     //    hostd MUST reject the reload and keep BOTH alpha & beta routes and certs alive!
     let mut bad_file = LocalSharesFile::empty(Some("mypen".to_owned()));
     bad_file.upsert_share(LocalShareSpec::web(
@@ -1972,28 +1964,20 @@ async fn hostd_live_sighup_reload_reconciles_acme_issues_new_cert_and_gcs_remove
         "http://169.254.169.254/latest/meta-data/",
     ));
     bad_file.save_to_file(&shares_path).unwrap();
-    let status = std::process::Command::new("/bin/kill")
-        .args(["-HUP", &pid.to_string()])
-        .status()
-        .expect("send SIGHUP for invalid reload");
-    assert!(status.success());
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(hostd.reload_shares().await.is_err());
+    tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(hostd.http_proxy().has_route(fqdn1));
     assert!(hostd.http_proxy().has_route(fqdn2));
     assert!(!hostd.http_proxy().has_route("evil--mypen.pens.example"));
     assert!(cert_resolver.has_cert(fqdn1));
     assert!(cert_resolver.has_cert(fqdn2));
 
-    // 4. Remove `alpha` (keeping only `beta`) and send SIGHUP:
+    // 4. Remove `alpha` (keeping only `beta`) and reload:
     //    `alpha` route + in-memory cert + disk cert MUST be removed/GC'd while keeping `beta`
     //    AND preserving the ACME CA account key on disk!
     assert!(shares_file.remove_share("alpha"));
     shares_file.save_to_file(&shares_path).unwrap();
-    let status = std::process::Command::new("/bin/kill")
-        .args(["-HUP", &pid.to_string()])
-        .status()
-        .expect("send SIGHUP for share removal");
-    assert!(status.success());
+    assert_eq!(hostd.reload_shares().await.unwrap(), 1);
 
     tokio::time::timeout(Duration::from_secs(10), async {
         while hostd.http_proxy().has_route(fqdn1)
@@ -2004,13 +1988,13 @@ async fn hostd_live_sighup_reload_reconciles_acme_issues_new_cert_and_gcs_remove
         }
     })
     .await
-    .expect("SIGHUP share removal must unload alpha cert and GC disk cert");
+    .expect("share removal reload must unload alpha cert and GC disk cert");
 
     assert!(hostd.http_proxy().has_route(fqdn2));
     assert!(cert_resolver.has_cert(fqdn2));
     assert!(storage.load_cert(fqdn2).unwrap().is_some());
     let cert_status_after_prune = load_cert_status_file(&cert_status_path)
-        .expect("cert_status.json must remain valid after SIGHUP share removal");
+        .expect("cert_status.json must remain valid after share removal");
     assert!(
         !cert_status_after_prune.shares.contains_key(fqdn1),
         "removed share alpha must be pruned from cert_status.json"
@@ -2024,17 +2008,14 @@ async fn hostd_live_sighup_reload_reconciles_acme_issues_new_cert_and_gcs_remove
         "ACME CA account key MUST be preserved when GC'ing removed shares"
     );
 
-    // 5. Shutdown cleanly and verify hostd.pid is removed.
+    // 5. Shutdown cleanly.
     cancel.cancel();
     tokio::time::timeout(Duration::from_secs(5), run_task)
         .await
         .expect("HostdServer::run must exit cleanly on cancel")
         .unwrap()
         .unwrap();
-    assert!(
-        !pid_path.exists(),
-        "hostd.pid must be removed cleanly on shutdown"
-    );
+    host_ep.shutdown().await;
 }
 
 #[tokio::test]
@@ -2363,15 +2344,13 @@ async fn acme_worker_forwards_owner_signed_pen_slug_binding_to_ns1_and_hostd_rej
         "every POST /v1/txt must carry the configured admission_voucher: {seen_vouchers:?}"
     );
 
-    // Forged pen_slug_binding (signed by a non-owner key) MUST fail HostdServer::start!
+    // Forged pen_slug_binding (signed by a non-owner key) MUST fail HostdServer::start_embedded!
     let attacker_sk = Ed25519SecretKey::generate().unwrap();
     let forged =
         sign_pen_slug_binding(&attacker_sk, group_id, state.owner_epoch(), "mypen").unwrap();
-    let bad_cfg = hogman_hostd::config::HostdConfig {
+    let bad_cfg = HostdConfig {
         group_id,
         pen_apex: TEST_APEX.to_owned(),
-        host_secret_key_hex: hex::encode(host_sk.as_bytes()),
-        host_secret_key_file: None,
         pinned_genesis_hash: Some(state.genesis_hash()),
         pinned_pk_owner: Some(state.genesis_pk_owner()),
         min_owner_epoch: 1,
@@ -2379,29 +2358,22 @@ async fn acme_worker_forwards_owner_signed_pen_slug_binding_to_ns1_and_hostd_rej
         allow_relay_disabled: true,
         allow_insecure_http: false,
         bind_addrs: Vec::new(),
-        authority_log_path: None,
         acme_storage_dir: None,
         acme: None,
         pen_slug_binding: Some(forged),
         admission_voucher: None,
-        registry_watch: None,
-        ca_bundle: hogman_hostd::sidecar::CaBundleConfig::default(),
-        sealed_sidecar: false,
         upstream_policy: hogman_hostd::ssrf::UpstreamPolicy::default(),
         shares: Vec::new(),
         shares_file: None,
-        streams_file: None,
-        pid_file: None,
         cert_status_file: None,
         max_streams_per_peer: 16,
         max_requests_per_share: 16,
         tls_handshake_timeout_ms: 5_000,
         http_header_timeout_ms: 10_000,
-        config_path: None,
     };
-    let err = hogman_hostd::HostdServer::start(bad_cfg, state, ShareCertResolver::new())
+    let err = start_embedded_for_test(bad_cfg, &host_sk, state, ShareCertResolver::new())
         .await
-        .expect_err("HostdServer::start MUST reject forged pen_slug_binding");
+        .expect_err("HostdServer::start_embedded MUST reject forged pen_slug_binding");
     assert!(
         err.to_string().contains("PenSlugBinding"),
         "unexpected error for forged pen_slug_binding: {err}"
@@ -2414,9 +2386,6 @@ async fn c5_stale_pen_slug_binding_allows_startup_while_forged_stale_and_future_
         RotateOwnerOp, sign_acme_owner_rotate, sign_epoch_freshness_attestation,
         sign_pen_slug_binding,
     };
-    use hogman_hostd::HostdServer;
-    use hogman_hostd::config::HostdConfig;
-    use hogman_hostd::sidecar::CaBundleConfig;
     use hogman_hostd::ssrf::UpstreamPolicy;
     use std::collections::BTreeSet;
 
@@ -2489,8 +2458,6 @@ async fn c5_stale_pen_slug_binding_allows_startup_while_forged_stale_and_future_
     let make_cfg = |binding: Option<hogman_dag::PenSlugBinding>| HostdConfig {
         group_id,
         pen_apex: TEST_APEX.to_owned(),
-        host_secret_key_hex: hex::encode(host_sk.as_bytes()),
-        host_secret_key_file: None,
         pinned_genesis_hash: Some(state.genesis_hash()),
         pinned_pk_owner: Some(state.genesis_pk_owner()),
         min_owner_epoch: 1,
@@ -2498,82 +2465,78 @@ async fn c5_stale_pen_slug_binding_allows_startup_while_forged_stale_and_future_
         allow_relay_disabled: true,
         allow_insecure_http: false,
         bind_addrs: Vec::new(),
-        authority_log_path: None,
         acme_storage_dir: None,
         acme: None,
         pen_slug_binding: binding,
         admission_voucher: None,
-        registry_watch: None,
-        ca_bundle: CaBundleConfig::default(),
-        sealed_sidecar: false,
         upstream_policy: UpstreamPolicy::default(),
         shares: Vec::new(),
         shares_file: None,
-        streams_file: None,
-        pid_file: None,
         cert_status_file: None,
         max_streams_per_peer: 16,
         max_requests_per_share: 16,
         tls_handshake_timeout_ms: 5_000,
         http_header_timeout_ms: 10_000,
-        config_path: None,
     };
 
-    // 1. Genuinely signed stale epoch-1 binding MUST NOT prevent HostdServer::start; drops to None!
-    let srv = HostdServer::start(
+    // 1. Genuinely signed stale epoch-1 binding MUST NOT prevent HostdServer::start_embedded; drops to None!
+    let (srv, ep1) = start_embedded_for_test(
         make_cfg(Some(binding_ep1.clone())),
+        &host_sk,
         state.clone(),
         ShareCertResolver::new(),
     )
     .await
-    .expect("HostdServer::start MUST succeed with stale epoch-1 pen_slug_binding");
+    .expect("HostdServer::start_embedded MUST succeed with stale epoch-1 pen_slug_binding");
     assert_eq!(srv.active_pen_slug_binding(), None);
+    ep1.shutdown().await;
 
     // 2. Forged stale epoch-1 binding MUST still fail closed!
     let mut forged_stale = binding_ep1;
     forged_stale.signature[0] ^= 0xFF;
     assert!(
-        HostdServer::start(
+        start_embedded_for_test(
             make_cfg(Some(forged_stale)),
+            &host_sk,
             state.clone(),
             ShareCertResolver::new(),
         )
         .await
         .is_err(),
-        "forged stale-epoch pen_slug_binding MUST fail HostdServer::start"
+        "forged stale-epoch pen_slug_binding MUST fail HostdServer::start_embedded"
     );
 
     // 3. Future-epoch (epoch 3 > active 2) binding MUST fail closed!
     let future_binding = sign_pen_slug_binding(&owner2_sk, group_id, 3, "mypen").unwrap();
     assert!(
-        HostdServer::start(
+        start_embedded_for_test(
             make_cfg(Some(future_binding)),
+            &host_sk,
             state.clone(),
             ShareCertResolver::new(),
         )
         .await
         .is_err(),
-        "future-epoch pen_slug_binding MUST fail HostdServer::start"
+        "future-epoch pen_slug_binding MUST fail HostdServer::start_embedded"
     );
 
     // 4. Current epoch-2 binding starts cleanly and remains active!
     let binding_ep2 = sign_pen_slug_binding(&owner2_sk, group_id, 2, "mypen").unwrap();
-    let srv2 = HostdServer::start(
+    let (srv2, ep2) = start_embedded_for_test(
         make_cfg(Some(binding_ep2.clone())),
+        &host_sk,
         state,
         ShareCertResolver::new(),
     )
     .await
-    .expect("HostdServer::start with current epoch-2 binding succeeds");
+    .expect("HostdServer::start_embedded with current epoch-2 binding succeeds");
     assert_eq!(srv2.active_pen_slug_binding(), Some(binding_ep2));
+    ep2.shutdown().await;
 }
 
 #[tokio::test]
 async fn acme_worker_preserves_disk_certs_during_delete_pen_and_reloads_on_cancel_delete() {
     use hogman_dag::{CancelDeleteOp, DeletePenOp};
-    use hogman_hostd::HostdServer;
-    use hogman_hostd::config::HostdConfig;
-    use hogman_hostd::sidecar::CaBundleConfig;
     use hogman_hostd::ssrf::UpstreamPolicy;
 
     let pki = Arc::new(TestPki::new("delete-pen-preserve"));
@@ -2629,8 +2592,6 @@ async fn acme_worker_preserves_disk_certs_during_delete_pen_and_reloads_on_cance
     let cfg = HostdConfig {
         group_id,
         pen_apex: TEST_APEX.to_owned(),
-        host_secret_key_hex: hex::encode(host_sk.as_bytes()),
-        host_secret_key_file: None,
         pinned_genesis_hash: Some(state.genesis_hash()),
         pinned_pk_owner: Some(owner_sk.public_key()),
         min_owner_epoch: 1,
@@ -2638,7 +2599,6 @@ async fn acme_worker_preserves_disk_certs_during_delete_pen_and_reloads_on_cance
         allow_relay_disabled: true,
         allow_insecure_http: false,
         bind_addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)],
-        authority_log_path: None,
         acme_storage_dir: Some(storage_dir.clone()),
         acme: Some(AcmeHostdConfig {
             ns1_url: ns1.base_url.clone(),
@@ -2652,9 +2612,6 @@ async fn acme_worker_preserves_disk_certs_during_delete_pen_and_reloads_on_cance
         }),
         pen_slug_binding: None,
         admission_voucher: None,
-        registry_watch: None,
-        ca_bundle: CaBundleConfig::default(),
-        sealed_sidecar: false,
         upstream_policy: UpstreamPolicy::default(),
         shares: vec![ShareConfig {
             fqdn: fqdn.to_owned(),
@@ -2668,15 +2625,13 @@ async fn acme_worker_preserves_disk_certs_during_delete_pen_and_reloads_on_cance
         tls_handshake_timeout_ms: 5_000,
         http_header_timeout_ms: 10_000,
         shares_file: None,
-        streams_file: None,
-        pid_file: None,
         cert_status_file: None,
-        config_path: None,
     };
 
-    let server = HostdServer::start(cfg, state.clone(), ShareCertResolver::new())
-        .await
-        .unwrap();
+    let (server, ep) =
+        start_embedded_for_test(cfg, &host_sk, state.clone(), ShareCertResolver::new())
+            .await
+            .unwrap();
     let cancel = CancellationToken::new();
     let run_task = {
         let srv = Arc::clone(&server);
@@ -2771,15 +2726,13 @@ async fn acme_worker_preserves_disk_certs_during_delete_pen_and_reloads_on_cance
 
     cancel.cancel();
     let _ = run_task.await;
+    ep.shutdown().await;
 }
 
 #[tokio::test]
 async fn cached_cert_watcher_reloads_on_cancel_delete_live_and_after_restart() {
     use hogman_acme::{AcmeProvider, AcmeStorage, CertMetadata, StoredCertificate};
     use hogman_dag::{CancelDeleteOp, DeletePenOp};
-    use hogman_hostd::HostdServer;
-    use hogman_hostd::config::HostdConfig;
-    use hogman_hostd::sidecar::CaBundleConfig;
     use hogman_hostd::ssrf::UpstreamPolicy;
 
     let temp_dir = std::env::temp_dir().join(format!(
@@ -2832,8 +2785,6 @@ async fn cached_cert_watcher_reloads_on_cancel_delete_live_and_after_restart() {
     let make_cfg = || HostdConfig {
         group_id,
         pen_apex: TEST_APEX.to_owned(),
-        host_secret_key_hex: hex::encode(host_sk.as_bytes()),
-        host_secret_key_file: None,
         pinned_genesis_hash: Some(genesis_hash),
         pinned_pk_owner: Some(owner_sk.public_key()),
         min_owner_epoch: 1,
@@ -2841,14 +2792,10 @@ async fn cached_cert_watcher_reloads_on_cancel_delete_live_and_after_restart() {
         allow_relay_disabled: true,
         allow_insecure_http: false,
         bind_addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)],
-        authority_log_path: None,
         acme_storage_dir: Some(acme_dir.clone()),
         acme: None,
         pen_slug_binding: None,
         admission_voucher: None,
-        registry_watch: None,
-        ca_bundle: CaBundleConfig::default(),
-        sealed_sidecar: false,
         upstream_policy: UpstreamPolicy::default(),
         shares: vec![ShareConfig {
             fqdn: fqdn.to_owned(),
@@ -2862,10 +2809,7 @@ async fn cached_cert_watcher_reloads_on_cancel_delete_live_and_after_restart() {
         tls_handshake_timeout_ms: 5_000,
         http_header_timeout_ms: 10_000,
         shares_file: None,
-        streams_file: None,
-        pid_file: None,
         cert_status_file: None,
-        config_path: None,
     };
 
     // Case 1: Live DeletePen -> CancelDelete with acme: None and acme_storage_dir: Some(...).
@@ -2874,9 +2818,10 @@ async fn cached_cert_watcher_reloads_on_cancel_delete_live_and_after_restart() {
         fqdn,
         hogman_acme::build_certified_key(&cert_pem, &key_pem).unwrap(),
     );
-    let server1 = HostdServer::start(make_cfg(), state.clone(), resolver1)
-        .await
-        .unwrap();
+    let (server1, ep1) =
+        start_embedded_for_test(make_cfg(), &host_sk, state.clone(), resolver1)
+            .await
+            .unwrap();
     let cancel1 = CancellationToken::new();
     let run1 = {
         let srv = Arc::clone(&server1);
@@ -2949,6 +2894,7 @@ async fn cached_cert_watcher_reloads_on_cancel_delete_live_and_after_restart() {
     .expect("live CancelDelete must reload pre-cached cert from AcmeStorage");
     cancel1.cancel();
     let _ = run1.await;
+    ep1.shutdown().await;
 
     // Case 2: Simulated restart DURING pending_delete, followed by CancelDelete.
     let delete2 = UnsignedLogEntry {
@@ -2971,9 +2917,10 @@ async fn cached_cert_watcher_reloads_on_cancel_delete_live_and_after_restart() {
     let delete2_seq = delete2.body.seq;
     state.apply_entry(delete2, None).unwrap();
 
-    let server2 = HostdServer::start(make_cfg(), state.clone(), ShareCertResolver::new())
-        .await
-        .unwrap();
+    let (server2, ep2) =
+        start_embedded_for_test(make_cfg(), &host_sk, state.clone(), ShareCertResolver::new())
+            .await
+            .unwrap();
     let cancel2 = CancellationToken::new();
     let run2 = {
         let srv = Arc::clone(&server2);
@@ -3016,6 +2963,7 @@ async fn cached_cert_watcher_reloads_on_cancel_delete_live_and_after_restart() {
     .expect("restart during pending_delete followed by CancelDelete must reload pre-cached cert");
     cancel2.cancel();
     let _ = run2.await;
+    ep2.shutdown().await;
     let _ = std::fs::remove_dir_all(&temp_dir);
 }
 
@@ -3023,10 +2971,8 @@ async fn cached_cert_watcher_reloads_on_cancel_delete_live_and_after_restart() {
 async fn live_equivocation_freeze_clears_cert_resolver_wakes_watcher_and_preserves_disk_certs() {
     use hogman_acme::{AcmeProvider, CertMetadata, StoredCertificate};
     use hogman_dag::{CommitOwnerEkOp, DagError};
-    use hogman_hostd::config::HostdConfig;
-    use hogman_hostd::sidecar::CaBundleConfig;
+    use hogman_hostd::HostdError;
     use hogman_hostd::ssrf::UpstreamPolicy;
-    use hogman_hostd::{HostdError, HostdServer};
 
     hogman_net::ensure_crypto_provider();
     let mut rand_buf = [0u8; 6];
@@ -3088,8 +3034,6 @@ async fn live_equivocation_freeze_clears_cert_resolver_wakes_watcher_and_preserv
     let cfg = HostdConfig {
         group_id,
         pen_apex: TEST_APEX.to_owned(),
-        host_secret_key_hex: hex::encode(host_sk.as_bytes()),
-        host_secret_key_file: None,
         pinned_genesis_hash: Some(genesis_hash),
         pinned_pk_owner: Some(owner_sk.public_key()),
         min_owner_epoch: 1,
@@ -3097,14 +3041,10 @@ async fn live_equivocation_freeze_clears_cert_resolver_wakes_watcher_and_preserv
         allow_relay_disabled: true,
         allow_insecure_http: false,
         bind_addrs: vec![SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)],
-        authority_log_path: None,
         acme_storage_dir: Some(acme_dir),
         acme: None,
         pen_slug_binding: None,
         admission_voucher: None,
-        registry_watch: None,
-        ca_bundle: CaBundleConfig::default(),
-        sealed_sidecar: false,
         upstream_policy: UpstreamPolicy::default(),
         shares: vec![ShareConfig {
             fqdn: fqdn.to_owned(),
@@ -3118,15 +3058,13 @@ async fn live_equivocation_freeze_clears_cert_resolver_wakes_watcher_and_preserv
         tls_handshake_timeout_ms: 5_000,
         http_header_timeout_ms: 10_000,
         shares_file: None,
-        streams_file: None,
-        pid_file: None,
         cert_status_file: None,
-        config_path: None,
     };
 
-    let server = HostdServer::start(cfg, state.clone(), ShareCertResolver::new())
-        .await
-        .unwrap();
+    let (server, _ep) =
+        start_embedded_for_test(cfg, &host_sk, state.clone(), ShareCertResolver::new())
+            .await
+            .unwrap();
     let cancel = CancellationToken::new();
     let run_task = {
         let srv = Arc::clone(&server);

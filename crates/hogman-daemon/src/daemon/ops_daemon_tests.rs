@@ -740,7 +740,6 @@ async fn pr3_stream_signed_host_shares_merge_collision_cc10_and_rt4_isolation() 
                 tls_pin: None,
             },
             shares_file_override: None,
-            pid_file_override: None,
             forbidden_self_ports: Vec::new(),
             offline: false,
             allow_insecure_http: true,
@@ -788,7 +787,6 @@ async fn pr3_stream_signed_host_shares_merge_collision_cc10_and_rt4_isolation() 
                 tls_pin: None,
             },
             shares_file_override: None,
-            pid_file_override: None,
             forbidden_self_ports: Vec::new(),
             offline: false,
             allow_insecure_http: true,
@@ -833,7 +831,6 @@ async fn pr3_stream_signed_host_shares_merge_collision_cc10_and_rt4_isolation() 
                 tls_pin: None,
             },
             shares_file_override: None,
-            pid_file_override: None,
             forbidden_self_ports: Vec::new(),
             offline: false,
             allow_insecure_http: true,
@@ -965,10 +962,10 @@ async fn pr3_stream_signed_host_shares_merge_collision_cc10_and_rt4_isolation() 
     );
 
     // Remove both Web shares, add & remove stream again so empty `[]` republish path is verified.
-    remove_host_share(&mut host_store, &host_kc, &pen_target, "webapp", None, None, false, true)
+    remove_host_share(&mut host_store, &host_kc, &pen_target, "webapp", None, false, true)
         .await
         .unwrap();
-    remove_host_share(&mut host_store, &host_kc, &pen_target, "docs", None, None, false, true)
+    remove_host_share(&mut host_store, &host_kc, &pen_target, "docs", None, false, true)
         .await
         .unwrap();
     publish_host_stream_service(

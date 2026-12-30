@@ -209,25 +209,6 @@ fn assert_all_six_pen_slots_wiped(state_dir: &Path, gid: GroupId) {
     }
 }
 
-fn write_fake_hostd_artifacts(state_dir: &Path, gid: GroupId) -> (PathBuf, PathBuf, PathBuf) {
-    let hostd_json = state_dir.join("hostd.json");
-    let hostd_key = state_dir.join("hostd.key");
-    let acme_dir = state_dir.join("acme");
-    std::fs::create_dir_all(&acme_dir).unwrap();
-    std::fs::write(
-        &hostd_json,
-        serde_json::json!({
-            "group_id": gid.to_hex(),
-            "pen_slug": "stub"
-        })
-        .to_string(),
-    )
-    .unwrap();
-    std::fs::write(&hostd_key, [0x42u8; 32]).unwrap();
-    std::fs::write(acme_dir.join("cert.pem"), b"fake-cert").unwrap();
-    (hostd_json, hostd_key, acme_dir)
-}
-
 #[tokio::test]
 async fn d100_pen_delete_cli_guards_and_confirmation_flow() {
     let tmp = make_temp_dir("delete-guards");
@@ -741,8 +722,13 @@ async fn d100_leave_owner_guard_multi_pen_wipe_and_sole_device() {
             .contains("non-interactive leave requires --yes")
     );
 
-    // Seed synthetic hostd artifacts tied to pen-beta so leaving pen-alpha MUST preserve them.
-    let (hostd_json, hostd_key, acme_dir) = write_fake_hostd_artifacts(&member_dir, pen_b.group_id);
+    // Seed per-pen ACME state under pens/<pen-beta>/acme so leaving pen-alpha MUST preserve it.
+    let pen_b_acme_dir = member_dir
+        .join("pens")
+        .join(&pen_b.group_id_hex)
+        .join("acme");
+    std::fs::create_dir_all(&pen_b_acme_dir).unwrap();
+    std::fs::write(pen_b_acme_dir.join("cert.pem"), b"fake-cert").unwrap();
     // Seed PO Box state + ephemeral door slots for both pens; leaving pen-alpha MUST wipe
     // pen-alpha's PO Box directory and door slot while preserving pen-beta's door slot.
     let pobox_a_dir = member_dir.join("pobox").join(&pen_a.group_id_hex);
@@ -859,7 +845,6 @@ async fn d100_leave_owner_guard_multi_pen_wipe_and_sole_device() {
     let leave_a: Value = serde_json::from_str(&io.output).unwrap();
     assert_eq!(leave_a["revoked_on_registry"], true);
     assert!(leave_a["self_revoke_seq"].as_u64().is_some());
-    assert_eq!(leave_a["wipe"]["hostd_wiped"], false);
     assert_eq!(leave_a["wipe"]["master_seed_wiped"], false);
     assert_eq!(leave_a["wipe"]["remaining_pens"], 1);
 
@@ -883,9 +868,7 @@ async fn d100_leave_owner_guard_multi_pen_wipe_and_sole_device() {
         assert_eq!(idx.len(), 1);
         assert_eq!(idx[0].door_id_hex, hex::encode(door_b_id));
     }
-    assert!(hostd_json.exists(), "pen-beta hostd.json must survive");
-    assert!(hostd_key.exists(), "pen-beta hostd.key must survive");
-    assert!(acme_dir.exists(), "pen-beta acme/ must survive");
+    assert!(pen_b_acme_dir.exists(), "pen-beta acme/ must survive");
     {
         let kc = open_device_keychains(&member_dir).unwrap();
         assert!(
@@ -898,7 +881,7 @@ async fn d100_leave_owner_guard_multi_pen_wipe_and_sole_device() {
         assert!(cfg.default_pen.is_none());
     }
 
-    // Member leaves pen-beta (0 pens remaining -> hostd + master seed wiped!).
+    // Member leaves pen-beta (0 pens remaining -> per-pen dir + master seed wiped!).
     let mut io = MockIo::new([]);
     execute_leave_pen_with_io(
         &member_dir,
@@ -915,7 +898,6 @@ async fn d100_leave_owner_guard_multi_pen_wipe_and_sole_device() {
     .unwrap();
     let leave_b: Value = serde_json::from_str(&io.output).unwrap();
     assert_eq!(leave_b["revoked_on_registry"], true);
-    assert_eq!(leave_b["wipe"]["hostd_wiped"], true);
     assert_eq!(leave_b["wipe"]["master_seed_wiped"], true);
     assert_eq!(leave_b["wipe"]["remaining_pens"], 0);
 
@@ -931,9 +913,7 @@ async fn d100_leave_owner_guard_multi_pen_wipe_and_sole_device() {
             "pobox_doors.json must be removed once empty"
         );
     }
-    assert!(!hostd_json.exists());
-    assert!(!hostd_key.exists());
-    assert!(!acme_dir.exists());
+    assert!(!pen_b_acme_dir.exists());
     {
         let kc = open_device_keychains(&member_dir).unwrap();
         assert!(
@@ -1003,104 +983,6 @@ async fn d100_leave_unreachable_registry_still_wipes_and_prints_kick_hint() {
         );
     }
 
-    let _ = std::fs::remove_dir_all(&tmp);
-}
-
-#[tokio::test]
-async fn d100_wipe_hostd_rejects_traversal_root_curdir_protected_and_symlinks() {
-    let tmp = make_temp_dir("wipe-traversal");
-    let owner_dir = tmp.join("owner");
-    let outside_dir = tmp.join("outside");
-    std::fs::create_dir_all(&outside_dir).unwrap();
-    let victim_key = outside_dir.join("victim.key");
-    std::fs::write(&victim_key, b"DO-NOT-DELETE").unwrap();
-    let victim_acme_dir = outside_dir.join("victim-acme");
-    std::fs::create_dir_all(&victim_acme_dir).unwrap();
-    let victim_acme_file = victim_acme_dir.join("keep.pem");
-    std::fs::write(&victim_acme_file, b"DO-NOT-DELETE").unwrap();
-
-    let registry = MockRegistry::start().await;
-    let reg_url = registry.url_str();
-    let pen = init_pen(&owner_dir, &reg_url, "traversal", "alice").await;
-    let mut store = ClientStore::open(owner_dir.clone()).unwrap();
-    let kc = open_device_keychains(&owner_dir).unwrap();
-    let rec = store.get_pen(&pen.group_id).unwrap().clone();
-
-    // Case 1: parent traversal (`..`), protected dirs (`keys`), curdir (`.`), root (`/`).
-    let cases = [
-        ("../outside/victim.key", "../outside/victim-acme"),
-        ("keys", "logs"),
-        (".", "/"),
-        ("client_state.json", "pens"),
-        (
-            victim_key.to_str().unwrap(),
-            victim_acme_dir.to_str().unwrap(),
-        ),
-    ];
-
-    for (key_path, acme_path) in cases {
-        let hostd_json = owner_dir.join("hostd.json");
-        std::fs::write(
-            &hostd_json,
-            serde_json::json!({
-                "group_id": pen.group_id_hex,
-                "pen_slug": "traversal",
-                "host_secret_key_file": key_path,
-                "acme_storage_dir": acme_path,
-            })
-            .to_string(),
-        )
-        .unwrap();
-
-        let _report = hogman_cli::ops::wipe_pen_local_state(&mut store, &kc, &rec, false, true)
-            .expect("wipe must skip unsafe hostd paths without panicking");
-
-        assert!(victim_key.exists(), "victim key deleted for {key_path}");
-        assert!(
-            victim_acme_file.exists(),
-            "victim acme deleted for {acme_path}"
-        );
-        assert!(
-            owner_dir.join("keys").exists(),
-            "keys dir deleted for {key_path}"
-        );
-        assert!(
-            owner_dir.join("logs").exists(),
-            "logs dir deleted for {acme_path}"
-        );
-
-        // Re-seed pen record for next iteration.
-        store.upsert_pen(rec.clone()).unwrap();
-    }
-
-    // Case 2: symlink intermediate directory escaping state_dir.
-    #[cfg(unix)]
-    {
-        let link_dir = owner_dir.join("symlink-acme");
-        let _ = std::fs::remove_file(&link_dir);
-        std::os::unix::fs::symlink(&victim_acme_dir, &link_dir).unwrap();
-        let hostd_json = owner_dir.join("hostd.json");
-        std::fs::write(
-            &hostd_json,
-            serde_json::json!({
-                "group_id": pen.group_id_hex,
-                "pen_slug": "traversal",
-                "host_secret_key_file": "symlink-acme/keep.pem",
-                "acme_storage_dir": "symlink-acme",
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let _report = hogman_cli::ops::wipe_pen_local_state(&mut store, &kc, &rec, false, true)
-            .expect("wipe must refuse symlinked hostd paths");
-        assert!(
-            victim_acme_file.exists(),
-            "symlinked acme target must survive"
-        );
-        let _ = std::fs::remove_file(&link_dir);
-    }
-
-    registry.shutdown().await;
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
@@ -1494,238 +1376,6 @@ async fn d100_leave_allows_retired_owner_key_and_warns_on_unsigned_403() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
-#[tokio::test]
-async fn d100_wipe_hostd_rejects_case_insensitive_protected_store_entries() {
-    let tmp = make_temp_dir("wipe-ci-protected");
-    let owner_dir = tmp.join("owner");
-    let registry = MockRegistry::start().await;
-    let reg_url = registry.url_str();
-    let pen = init_pen(&owner_dir, &reg_url, "ciprot", "alice").await;
-    let mut store = ClientStore::open(owner_dir.clone()).unwrap();
-    let kc = open_device_keychains(&owner_dir).unwrap();
-    let rec = store.get_pen(&pen.group_id).unwrap().clone();
-
-    let sentinel = owner_dir.join("keys").join("keep-sentinel.bin");
-    std::fs::write(&sentinel, b"DO-NOT-WIPE").unwrap();
-    let client_state_path = owner_dir.join("client_state.json");
-    assert!(client_state_path.exists());
-
-    // Mixed/upper case aliases for protected store entries must be refused unconditionally.
-    let hostd_json = owner_dir.join("hostd.json");
-    std::fs::write(
-        &hostd_json,
-        serde_json::json!({
-            "group_id": pen.group_id_hex,
-            "pen_slug": "ciprot",
-            "host_secret_key_file": "Client_State.json",
-            "acme_storage_dir": "KEYS",
-        })
-        .to_string(),
-    )
-    .unwrap();
-
-    let report = hogman_cli::ops::wipe_pen_local_state(&mut store, &kc, &rec, false, true)
-        .expect("wipe must refuse case-insensitive protected entries without failing");
-    assert!(report.hostd_wiped);
-    assert!(!hostd_json.exists(), "matching hostd.json should be wiped");
-    assert!(
-        owner_dir.join("keys").exists() && sentinel.exists(),
-        "keys/ and its contents must survive KEYS alias"
-    );
-    assert!(
-        client_state_path.exists(),
-        "client_state.json must survive Client_State.json alias"
-    );
-    let _: Value =
-        serde_json::from_slice(&std::fs::read(&client_state_path).unwrap()).expect("valid json");
-
-    registry.shutdown().await;
-    let _ = std::fs::remove_dir_all(&tmp);
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn d100_leave_under_symlinked_parent_wipes_canonicalized_hostd_key() {
-    let tmp = make_temp_dir("wipe-symlink-parent");
-    let real_parent = tmp.join("real-parent");
-    let link_parent = tmp.join("link-parent");
-    std::fs::create_dir_all(&real_parent).unwrap();
-    std::os::unix::fs::symlink(&real_parent, &link_parent).unwrap();
-
-    let owner_dir = tmp.join("owner");
-    let member_dir = link_parent.join("member");
-    let registry = MockRegistry::start().await;
-    let reg_url = registry.url_str();
-
-    let _pen = init_pen(&owner_dir, &reg_url, "sympar", "alice").await;
-    enroll_member(
-        &owner_dir,
-        &member_dir,
-        &reg_url,
-        "sympar",
-        "bob",
-        "bob-host",
-    )
-    .await;
-
-    let hostd_json = member_dir.join("hostd.json");
-    let hostd_key = member_dir.join("hostd.key");
-    {
-        let mut store = ClientStore::open(member_dir.clone()).unwrap();
-        let kc = open_device_keychains(&member_dir).unwrap();
-        let out = hogman_cli::ops::init_hostd_config(
-            &mut store,
-            &kc,
-            hogman_cli::ops::InitHostdConfigRequest {
-                pen: "sympar".to_owned(),
-                out_path: hostd_json.clone(),
-                key_out_path: hostd_key.clone(),
-                acme_ns1: None,
-                acme_dir: None,
-                acme_storage_dir: None,
-                acme_contact: None,
-                bind_addrs: Vec::new(),
-                allow_insecure_http: true,
-                force: true,
-            },
-        )
-        .expect("init_hostd_config under symlinked parent should succeed");
-        let parsed: Value = serde_json::from_slice(&std::fs::read(&hostd_json).unwrap()).unwrap();
-        let recorded_key = parsed["host_secret_key_file"].as_str().unwrap();
-        let real_key = std::fs::canonicalize(&hostd_key).unwrap();
-        assert_eq!(PathBuf::from(recorded_key), real_key);
-        assert!(out.key_path.exists());
-    }
-
-    let mut io = MockIo::new([]);
-    execute_leave_pen_with_io(
-        &member_dir,
-        true,
-        false,
-        true,
-        "sympar".to_owned(),
-        true,
-        false,
-        false,
-        &mut io,
-    )
-    .await
-    .expect("leave under symlinked parent should wipe hostd.json and canonicalized hostd.key");
-
-    let leave_json: Value = serde_json::from_str(&io.output).unwrap();
-    assert_eq!(leave_json["wipe"]["hostd_wiped"], true);
-    assert!(!hostd_json.exists(), "hostd.json must be wiped");
-    assert!(
-        !hostd_key.exists() && !real_parent.join("member").join("hostd.key").exists(),
-        "canonicalized hostd.key must be wiped when leaving through symlinked parent"
-    );
-
-    registry.shutdown().await;
-    let _ = std::fs::remove_dir_all(&tmp);
-}
-
-#[tokio::test]
-async fn d100_wipe_skips_acme_subdir_inside_other_pens_protected_acme_dir() {
-    let tmp = make_temp_dir("wipe-child-protected");
-    let owner_a = tmp.join("owner-a");
-    let owner_b = tmp.join("owner-b");
-    let member_dir = tmp.join("member");
-    let registry = MockRegistry::start().await;
-    let reg_url = registry.url_str();
-
-    let pen_a = init_pen(&owner_a, &reg_url, "child-a", "alice").await;
-    let pen_b = init_pen(&owner_b, &reg_url, "child-b", "carol").await;
-    enroll_member(
-        &owner_a,
-        &member_dir,
-        &reg_url,
-        "child-a",
-        "bob",
-        "bob-laptop",
-    )
-    .await;
-    enroll_member(
-        &owner_b,
-        &member_dir,
-        &reg_url,
-        "child-b",
-        "bob",
-        "bob-laptop",
-    )
-    .await;
-
-    let acme_root = member_dir.join("acme");
-    let acme_sub = acme_root.join("sub");
-    std::fs::create_dir_all(&acme_sub).unwrap();
-    let keep_cert = acme_sub.join("keep.pem");
-    std::fs::write(&keep_cert, b"PROTECTED-BY-PEN-B").unwrap();
-
-    let hostd_b = member_dir.join("hostd-b.json");
-    std::fs::write(
-        &hostd_b,
-        serde_json::json!({
-            "group_id": pen_b.group_id_hex,
-            "pen_slug": "child-b",
-            "host_secret_key_file": "hostd-b.key",
-            "acme_storage_dir": "acme",
-        })
-        .to_string(),
-    )
-    .unwrap();
-    {
-        let mut store = ClientStore::open(member_dir.clone()).unwrap();
-        store
-            .mutate_pen_atomic(&pen_b.group_id, |r| {
-                r.hostd_config_path = Some(hostd_b.clone());
-                Ok(())
-            })
-            .unwrap();
-    }
-
-    let hostd_a = member_dir.join("hostd.json");
-    std::fs::write(
-        &hostd_a,
-        serde_json::json!({
-            "group_id": pen_a.group_id_hex,
-            "pen_slug": "child-a",
-            "host_secret_key_file": "hostd-a.key",
-            "acme_storage_dir": "acme/sub",
-        })
-        .to_string(),
-    )
-    .unwrap();
-    std::fs::write(member_dir.join("hostd-a.key"), b"key-a").unwrap();
-
-    let mut io = MockIo::new([]);
-    execute_leave_pen_with_io(
-        &member_dir,
-        true,
-        false,
-        true,
-        "child-a".to_owned(),
-        true,
-        false,
-        false,
-        &mut io,
-    )
-    .await
-    .expect("leave child-a must succeed while skipping protected acme/sub");
-
-    assert!(!hostd_a.exists(), "leaving pen hostd.json should be wiped");
-    assert!(
-        !member_dir.join("hostd-a.key").exists(),
-        "leaving pen key should be wiped"
-    );
-    assert!(
-        keep_cert.exists(),
-        "acme/sub/keep.pem inside remaining pen's protected acme/ dir must survive"
-    );
-    assert!(hostd_b.exists(), "remaining pen hostd-b.json must survive");
-
-    registry.shutdown().await;
-    let _ = std::fs::remove_dir_all(&tmp);
-}
-
 fn assert_no_pending_ops_for_pen(state_dir: &Path, gid: GroupId) {
     let pending_dir = state_dir.join("pending");
     let prefix = format!("{}-seq", gid.to_hex());
@@ -1804,14 +1454,6 @@ async fn d100_inflight_sync_after_wipe_fails_closed_without_resurrecting_state()
             .join(format!("{}.json", pen.group_id_hex))
             .exists(),
         "logs/<gid>.json must NOT be written back after wipe"
-    );
-    assert!(
-        !member_dir.join("hostd.json").exists(),
-        "hostd.json must NOT be written back after wipe"
-    );
-    assert!(
-        !member_dir.join("hostd.key").exists(),
-        "hostd.key must NOT be written back after wipe"
     );
     assert!(
         ClientStore::open_readonly(member_dir.clone())
@@ -1924,71 +1566,6 @@ async fn d100_inflight_server_first_sync_after_wipe_does_not_auto_init_or_promot
             .join(format!("{}.json", pen.group_id_hex))
             .exists(),
         "logs/<gid>.json must NOT exist"
-    );
-
-    registry.shutdown().await;
-    let _ = std::fs::remove_dir_all(&tmp);
-}
-
-#[tokio::test]
-async fn d100_init_hostd_config_on_stale_store_after_wipe_fails_closed() {
-    let tmp = make_temp_dir("wipe-race-hostd-init");
-    let owner_dir = tmp.join("owner");
-    let member_dir = tmp.join("member");
-    let registry = MockRegistry::start().await;
-    let reg_url = registry.url_str();
-
-    let pen = init_pen(&owner_dir, &reg_url, "race-hostd", "alice").await;
-    enroll_member(
-        &owner_dir,
-        &member_dir,
-        &reg_url,
-        "race-hostd",
-        "bob",
-        "bob-host",
-    )
-    .await;
-
-    let mut store_stale = ClientStore::open(member_dir.clone()).unwrap();
-    let mut store_wipe = ClientStore::open(member_dir.clone()).unwrap();
-    let kc = open_device_keychains(&member_dir).unwrap();
-    let rec = store_wipe.get_pen(&pen.group_id).unwrap().clone();
-
-    let report = hogman_cli::ops::wipe_pen_local_state(&mut store_wipe, &kc, &rec, false, true)
-        .expect("wipe should succeed");
-    assert_eq!(report.remaining_pens, 0);
-    assert!(report.master_seed_wiped);
-
-    let hostd_json = member_dir.join("hostd.json");
-    let hostd_key = member_dir.join("hostd.key");
-    let err = hogman_cli::ops::init_hostd_config(
-        &mut store_stale,
-        &kc,
-        hogman_cli::ops::InitHostdConfigRequest {
-            pen: "race-hostd".to_owned(),
-            out_path: hostd_json.clone(),
-            key_out_path: hostd_key.clone(),
-            acme_ns1: None,
-            acme_dir: None,
-            acme_storage_dir: None,
-            acme_contact: None,
-            bind_addrs: Vec::new(),
-            allow_insecure_http: true,
-            force: true,
-        },
-    )
-    .expect_err("init_hostd_config must fail closed after wipe");
-    assert!(
-        err.to_string().contains("not found"),
-        "unexpected error: {err}"
-    );
-    assert!(!hostd_json.exists(), "hostd.json must NOT be written");
-    assert!(!hostd_key.exists(), "hostd.key must NOT be written");
-    assert!(
-        kc.load_secret(&KeychainSlot::device_transport_master_seed())
-            .unwrap()
-            .is_none(),
-        "device transport master seed must NOT be regenerated by init_hostd_config"
     );
 
     registry.shutdown().await;

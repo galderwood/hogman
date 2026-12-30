@@ -335,7 +335,8 @@ impl SseLineParser {
 }
 
 /// Configuration for one pen's signed SSE `/watch` listener task.
-pub(super) struct PenSseWatchParams {
+#[derive(Debug)]
+pub struct PenSseWatchParams {
     pub group_id: GroupId,
     pub registry_url: Url,
     pub proxy: Option<Url>,
@@ -1057,8 +1058,7 @@ fn spawn_pobox_wake_worker(
 
 /// Spawns a signed SSE `/v2/pens/{group_id}/watch?since_seq={head_seq}` background listener
 /// that wakes `sync_notify` whenever `log_entry`, `directory_updated`, `host_shares`, or `resync` arrives.
-#[cfg(test)]
-pub(super) fn spawn_pen_sse_watcher(params: PenSseWatchParams) -> JoinHandle<()> {
+pub fn spawn_pen_sse_watcher(params: PenSseWatchParams) -> JoinHandle<()> {
     spawn_pen_sse_watcher_inner(params, None, None)
 }
 

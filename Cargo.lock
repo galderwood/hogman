@@ -1724,13 +1724,10 @@ dependencies = [
 name = "hogman-hostd"
 version = "0.2.14"
 dependencies = [
- "anyhow",
  "arc-swap",
  "aws-lc-rs",
- "blake3",
  "bytes",
  "cap-std",
- "clap",
  "dashmap",
  "futures-util",
  "hex",
@@ -1742,25 +1739,20 @@ dependencies = [
  "hyper",
  "hyper-util",
  "iroh",
- "libc",
  "rcgen",
- "reqwest",
  "rustls",
  "rustls-pemfile",
  "rustls-pki-types",
  "serde",
  "serde_json",
- "socket2",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
  "tokio-util",
  "tokio-websockets",
  "tracing",
- "tracing-subscriber",
  "url",
  "webpki-roots",
- "zeroize",
 ]
 
 [[package]]

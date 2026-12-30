@@ -460,7 +460,7 @@ fn peer_semaphores_prune_back_to_zero_across_50_peers_and_h2_limit_is_wired() {
 #[test]
 fn register_share_rejects_unix_socket_inside_forbidden_prefix() {
     use crate::config::{ShareConfig, UpstreamTarget};
-    use crate::sidecar::{UnixPeerCredPolicy, UnixSocketAccessMode};
+    use crate::unix_sock::{UnixPeerCredPolicy, UnixSocketAccessMode};
     use crate::ssrf::DialGuard;
 
     hogman_net::ensure_crypto_provider();
@@ -480,7 +480,7 @@ fn register_share_rejects_unix_socket_inside_forbidden_prefix() {
         target: UpstreamTarget::UnixSocket {
             path: state_dir.join("daemon.sock"),
             access_mode: UnixSocketAccessMode::PrivateOwnerOnly,
-            peer_cred_policy: UnixPeerCredPolicy::sealed_default(),
+            peer_cred_policy: UnixPeerCredPolicy::exact_uid(1000),
         },
         direct_only: false,
     };

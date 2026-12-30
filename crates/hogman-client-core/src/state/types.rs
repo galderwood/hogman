@@ -3,7 +3,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
@@ -375,7 +374,7 @@ pub struct PenClientRecord {
     /// for `ns1` (`challenge-dns`) ACME DNS-01 issuance (`R3-ops-2`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pen_slug_binding: Option<PenSlugBinding>,
-    /// Optional Ed25519-signed V2 signup admission voucher persisted for `hostd.json`
+    /// Optional Ed25519-signed V2 signup admission voucher persisted for embedded hosting
     /// (`ns1` initial pen-slug binding).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub admission_voucher: Option<SignupAdmissionVoucher>,
@@ -383,10 +382,6 @@ pub struct PenClientRecord {
     /// proving minimum `(owner_epoch, recovery_epoch, head_seq, head_hash)`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub freshness_attestation: Option<FreshnessAttestation>,
-    /// Optional persisted `hostd.json` output path written by `hogman hostd init-config`,
-    /// updated automatically on sync when a newer epoch's verified `pen_slug_binding` arrives.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub hostd_config_path: Option<PathBuf>,
     pub status: PenLifecycleStatus,
     pub directory: Option<DirectorySnapshot>,
     /// Monotonic out-of-log directory sequence pin within `(owner_epoch, gmk_epoch)`.
@@ -654,7 +649,6 @@ impl PenClientRecord {
             pen_slug_binding: None,
             admission_voucher: None,
             freshness_attestation: None,
-            hostd_config_path: None,
             status: PenLifecycleStatus::Active,
             directory,
             directory_seq: 0,
@@ -720,7 +714,6 @@ impl PenClientRecord {
             pen_slug_binding: None,
             admission_voucher: None,
             freshness_attestation: None,
-            hostd_config_path: None,
             status: PenLifecycleStatus::Active,
             directory: None,
             directory_seq: 0,

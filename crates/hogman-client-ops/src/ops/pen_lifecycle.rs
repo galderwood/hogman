@@ -28,7 +28,7 @@ use crate::state::{
 };
 
 use super::host_shares::default_shares_file_path;
-use super::local_shares_io::load_local_shares_file_optional;
+use super::share_target_validation::load_local_shares_file_optional;
 use super::pen_wipe::{LocalPenWipeReport, wipe_pen_local_state};
 use super::sync::{
     apply_pen_sync_result, fetch_pen_sync_network_with_owner_fallback, prepare_pen_sync,

@@ -660,8 +660,6 @@ async fn run_leave_pen_with_io<IO: ApprovePromptIo>(
                 "self_revoke_seq": out.self_revoke_seq,
                 "offline_kick_hint": out.offline_kick_hint,
                 "wipe": {
-                    "hostd_wiped": out.wipe.hostd_wiped,
-                    "hostd_service_uninstalled": out.wipe.hostd_service_uninstalled,
                     "daemon_service_uninstalled": out.wipe.daemon_service_uninstalled,
                     "master_seed_wiped": out.wipe.master_seed_wiped,
                     "remaining_pens": out.wipe.remaining_pens,
@@ -691,12 +689,6 @@ async fn run_leave_pen_with_io<IO: ApprovePromptIo>(
             "Wiped local keys, shares, authority log, and state for '{out_slug}' (remaining pens: {}).\n",
             out.wipe.remaining_pens
         ));
-        if out.wipe.hostd_wiped {
-            msg.push_str("  - Cleared matching hostd config, key, and ACME state.\n");
-        }
-        if out.wipe.hostd_service_uninstalled {
-            msg.push_str("  - Uninstalled hogman-hostd background service.\n");
-        }
         if out.wipe.daemon_service_uninstalled {
             msg.push_str("  - Uninstalled hogman-daemon background service.\n");
         }

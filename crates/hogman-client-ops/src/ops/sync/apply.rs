@@ -8,9 +8,6 @@ use hogman_dag::{
     format_device_name_for_render, normalize_member_handle,
 };
 
-use crate::ops::hostd_config::{
-    refresh_hostd_config_pen_slug_binding_locked, strip_stale_hostd_config_pen_slug_binding_locked,
-};
 use crate::ops::membership::format_device_fingerprint;
 use crate::ops::share_resolve::apply_fetched_host_shares_and_pins;
 use crate::ops::{
@@ -291,8 +288,6 @@ pub fn apply_pen_sync_result_split(
             let target_registry = prepared.target_registry.clone();
             let mut outcome_dir = None;
             let mut outcome_dir_seq = 0u64;
-            let refreshed_binding: std::cell::RefCell<Option<hogman_dag::PenSlugBinding>> =
-                std::cell::RefCell::new(None);
             let revoked_published_wakers: std::cell::RefCell<
                 Vec<crate::state::RevokedPublishedWaker>,
             > = std::cell::RefCell::new(Vec::new());
@@ -451,17 +446,7 @@ pub fn apply_pen_sync_result_split(
                             if let Some(ref binding) = dir.pen_slug_binding {
                                 match state.verify_pen_slug_binding(binding) {
                                     Ok(()) if binding.pen_slug == updated_rec.pen_slug => {
-                                        let should_refresh = updated_rec
-                                            .pen_slug_binding
-                                            .as_ref()
-                                            .is_none_or(|prev| {
-                                                binding.owner_epoch > prev.owner_epoch
-                                                    || prev != binding
-                                            });
                                         updated_rec.pen_slug_binding = Some(binding.clone());
-                                        if should_refresh {
-                                            *refreshed_binding.borrow_mut() = Some(binding.clone());
-                                        }
                                     }
                                     Ok(()) => {
                                         warn!(
@@ -510,7 +495,7 @@ pub fn apply_pen_sync_result_split(
                         outcome_dir_seq = effective_dir_seq;
                         Ok(())
                     },
-                    |validated_rec, root_dir| {
+                    |_validated_rec, root_dir| {
                         // N5: Reconcile staged `pending_owner_key` and `pending_owner_kem_key`
                         // against verified Layer-0 state ONLY after pen presence + monotonic pins
                         // pass under exclusive `.state.lock` (so a concurrent wipe cannot have
@@ -526,62 +511,6 @@ pub fn apply_pen_sync_result_split(
                         let wakes_report = wakes_res?;
                         *revoked_published_wakers.borrow_mut() =
                             wakes_report.revoked_published_wakers;
-
-                        // Unified single-daemon hosting never auto-creates workstation hostd.json /
-                        // hostd.key during sync. Keep pen_slug_binding refresh/strip strictly for
-                        // configs explicitly created via `hogman hostd init-config`.
-                        let default_hostd_cfg = root_dir.join("hostd.json");
-                        if let Some(ref binding) = *refreshed_binding.borrow() {
-                            if let Some(ref cfg_path) = validated_rec.hostd_config_path
-                                && let Err(err) = refresh_hostd_config_pen_slug_binding_locked(
-                                    cfg_path, &group_id, binding,
-                                )
-                            {
-                                warn!(
-                                    group_id = %group_id.to_hex(),
-                                    "failed refreshing pen_slug_binding in hostd config '{}': {err}",
-                                    cfg_path.display()
-                                );
-                            }
-                            if validated_rec.hostd_config_path.as_ref() != Some(&default_hostd_cfg)
-                                && let Err(err) = refresh_hostd_config_pen_slug_binding_locked(
-                                    &default_hostd_cfg,
-                                    &group_id,
-                                    binding,
-                                )
-                            {
-                                warn!(
-                                    group_id = %group_id.to_hex(),
-                                    "failed refreshing pen_slug_binding in default hostd.json: {err}"
-                                );
-                            }
-                        } else if validated_rec.pen_slug_binding.is_none() {
-                            if let Some(ref cfg_path) = validated_rec.hostd_config_path
-                                && let Err(err) = strip_stale_hostd_config_pen_slug_binding_locked(
-                                    cfg_path,
-                                    &group_id,
-                                    state.owner_epoch(),
-                                )
-                            {
-                                warn!(
-                                    group_id = %group_id.to_hex(),
-                                    "failed stripping stale pen_slug_binding from hostd config '{}': {err}",
-                                    cfg_path.display()
-                                );
-                            }
-                            if validated_rec.hostd_config_path.as_ref() != Some(&default_hostd_cfg)
-                                && let Err(err) = strip_stale_hostd_config_pen_slug_binding_locked(
-                                    &default_hostd_cfg,
-                                    &group_id,
-                                    state.owner_epoch(),
-                                )
-                            {
-                                warn!(
-                                    group_id = %group_id.to_hex(),
-                                    "failed stripping stale pen_slug_binding from default hostd.json: {err}"
-                                );
-                            }
-                        }
 
                         Ok(())
                     },

@@ -26,7 +26,7 @@ use super::super::commands::{
 use super::super::sanitize::{format_safe_error, sanitize_single_line};
 use super::super::state::{
     ActiveDoorView, LogLevel, ModalState, PenPendingApprovals, RightTab, TuiSnapshot, TuiState,
-    load_tui_snapshot_with_legacy_probe,
+    load_tui_snapshot,
 };
 use super::keys::open_door_config_for_pen;
 use super::{
@@ -80,16 +80,12 @@ pub(crate) struct BgApplyOutcome {
     pub refresh_approvals_pen: Option<String>,
 }
 
-pub(super) fn spawn_local_snapshot_refresh(
-    ctx: CommandContext,
-    probe_legacy_hostd_without_file: bool,
-) -> JoinHandle<TuiSnapshot> {
+pub(super) fn spawn_local_snapshot_refresh(ctx: CommandContext) -> JoinHandle<TuiSnapshot> {
     tokio::spawn(async move {
-        load_tui_snapshot_with_legacy_probe(
+        load_tui_snapshot(
             &ctx.state_dir,
             ctx.using_default_state_dir,
             &ctx.config,
-            probe_legacy_hostd_without_file,
         )
         .await
     })

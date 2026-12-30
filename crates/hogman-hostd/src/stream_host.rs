@@ -332,7 +332,7 @@ pub(crate) fn validate_stream_tcp_target(
 
 #[cfg(unix)]
 fn validate_stream_unix_target(path: &std::path::Path, dial_guard: &DialGuard) -> Result<PathBuf> {
-    use crate::sidecar::{
+    use crate::unix_sock::{
         UnixSocketAccessMode, validate_unix_socket_path, verify_unix_socket_nofollow,
         verify_unix_socket_parent_nofollow,
     };
@@ -1366,7 +1366,7 @@ impl StreamHostServer {
             StreamTarget::UnixSocket(path) => {
                 #[cfg(unix)]
                 {
-                    use crate::sidecar::{
+                    use crate::unix_sock::{
                         UnixPeerCredPolicy, UnixSocketAccessMode, connect_verified_unix_socket,
                     };
 

@@ -1,12 +1,10 @@
-//! Reusable Hogman V2 pen, membership, directory, sync, and `hostd` configuration
+//! Reusable Hogman V2 pen, membership, directory, sync, and host share
 //! operations shared between the `hogman` CLI, `DaemonRuntime`, and `hogman vt100`.
 
 mod cert_grants;
 mod cert_status;
 mod directory;
 mod host_shares;
-mod hostd_config;
-mod local_shares_io;
 mod membership;
 mod pen_lifecycle;
 mod pen_wipe;
@@ -65,34 +63,20 @@ pub use directory::{
 pub use host_shares::{
     AutoRepublishHostSharesOutcome, AutoRepublishHostSharesPlan, PreparedAutoRepublishHostShares,
     PublishHostShareOutcome, PublishHostShareRequest, PublishHostStreamOutcome,
-    PublishHostStreamRequest, PublishHostdSharesOutcome, PublishHostdSharesRequest,
-    PublishShareTarget, PublishedHostdShareSummary, RemoveHostShareOutcome,
-    RemoveHostStreamOutcome, auto_republish_local_host_shares_for_sync,
-    build_merged_host_share_entries, commit_auto_republish_local_host_shares,
-    compute_host_share_entries_hash, default_hostd_pid_path, default_shares_file_path,
-    emit_ct_log_notice_once, format_ct_log_visibility_notice, infer_publish_target,
-    infer_publish_target_with_base_dir, load_verified_host_context_hot_only,
+    PublishHostStreamRequest, PublishShareTarget, RemoveHostShareOutcome, RemoveHostStreamOutcome,
+    auto_republish_local_host_shares_for_sync, build_merged_host_share_entries,
+    commit_auto_republish_local_host_shares, compute_host_share_entries_hash,
+    default_shares_file_path, emit_ct_log_notice_once, format_ct_log_visibility_notice,
+    infer_publish_target, infer_publish_target_with_base_dir, load_verified_host_context_hot_only,
     prepare_auto_republish_local_host_shares, publish_host_share, publish_host_stream_service,
-    publish_host_stream_service_with_validator, publish_hostd_shares, remove_host_share,
-    remove_host_stream_service, restore_host_streams_file, should_emit_ct_log_notice_before_write,
+    publish_host_stream_service_with_validator, remove_host_share, remove_host_stream_service,
+    restore_host_streams_file, should_emit_ct_log_notice_before_write,
 };
-pub use hostd_config::{
-    DEFAULT_ACME_NS1_URL, InitHostdConfigOutcome, InitHostdConfigRequest,
-    default_acme_ns1_for_auto_init, default_acme_ns1_for_init_config, init_hostd_config,
-    is_default_prod_registry, refresh_hostd_config_pen_slug_binding,
-    strip_stale_hostd_config_pen_slug_binding,
-};
+pub use hogman_client_core::dev_guard::DEFAULT_ACME_NS1_URL;
 pub use hogman_hostd::config::{
     LOCAL_STREAMS_FILE_VERSION, LocalAllowedPeers, LocalStreamSpec, LocalStreamsFile,
     MAX_LOCAL_STREAMS_FILE_BYTES, MAX_PERSISTENT_STREAMS_PER_PEN, MAX_STREAM_ALLOWED_PEERS,
     default_streams_file_path,
-};
-#[cfg(unix)]
-pub use local_shares_io::{StandaloneHostdStatus, probe_standalone_hostd_live};
-pub use local_shares_io::{
-    DAEMON_AUTO_RELOAD_NOTE, HostdRuntimeModeFile, HostdSignalOutcome,
-    load_local_shares_file_optional, pid_lock_path, pid_mode_path, save_local_shares_file,
-    signal_hostd_sighup, signal_hostd_sighup_with_state_dir,
 };
 pub use membership::{
     KickDeviceOutcome, PreparedKickState, format_device_fingerprint, kick_device, kick_devices,
@@ -133,8 +117,9 @@ pub use share_resolve::{
 };
 pub use share_target_validation::{
     GAME_PORT_DENYLIST, GAME_PORT_MIN, LOCAL_SHARES_FILE_VERSION, LocalShareKind, LocalShareSpec,
-    LocalSharesFile, TargetValidationPolicy, is_denied_game_port, validate_folder_target,
-    validate_game_port, validate_game_target, validate_web_target,
+    LocalSharesFile, TargetValidationPolicy, is_denied_game_port, load_local_shares_file_optional,
+    save_local_shares_file, validate_folder_target, validate_game_port, validate_game_target,
+    validate_web_target,
 };
 pub use sync::{
     FetchedActivePenSync, FetchedPenSync, NEWER_FORMAT_UPGRADE_MSG, NewMemberDeviceNotice,
@@ -155,6 +140,37 @@ pub use wake_http::{
 };
 
 pub use hogman_client_core::{canonical_relay_url_str, unix_now_secs};
+
+/// Returns `true` when `registry_url` points at the default Hogman registry for this build
+/// (`https://registry.hogman.network` in prod; `https://registry.dev.hogman-test.jp.net` under
+/// `--features dev-client`).
+pub fn is_default_prod_registry(registry_url: &Url) -> bool {
+    let expected_host = if hogman_client_core::dev_guard::IS_DEV_CLIENT {
+        "registry.dev.hogman-test.jp.net"
+    } else {
+        "registry.hogman.network"
+    };
+
+    registry_url.scheme() == "https"
+        && registry_url
+            .host_str()
+            .is_some_and(|h| h.eq_ignore_ascii_case(expected_host))
+        && registry_url.port().is_none()
+}
+
+/// Resolves the default ACME `ns1` URL used during automatic embedded hosting initialization:
+/// uses [`DEFAULT_ACME_NS1_URL`] only for the default production registry, keeping custom/HTTP
+/// test registries ACME-free unless configured explicitly.
+pub fn default_acme_ns1_for_auto_init(
+    registry_url: &Url,
+    allow_insecure_http: bool,
+) -> Option<Url> {
+    if !allow_insecure_http && is_default_prod_registry(registry_url) {
+        Url::parse(DEFAULT_ACME_NS1_URL).ok()
+    } else {
+        None
+    }
+}
 
 /// Resolves a locally pinned pen by either 64-hex `GroupId` or `pen_slug`.
 pub fn resolve_pen<'a>(

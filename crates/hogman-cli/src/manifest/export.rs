@@ -4,9 +4,6 @@
 //! - Performs ZERO network calls (no `RegistryClient`, no `iroh::Endpoint`).
 //! - Opens ZERO secret stores (no `HotKeychain`, no `OwnerKeyVault`, no `wakes.json`,
 //!   no `developer_api.json`, no ACME key files).
-//! - Enforces D-56 truthfulness: inspects `hostd.json` and (if standalone `hogman-hostd` is
-//!   live) `<pid_file>.mode.json`, failing closed whenever `sealed_sidecar == true` or inline
-//!   `hostd.json` shares exist that `hogman.toml` cannot express.
 //! - ALWAYS prints `direct_only = true|false` explicitly on every exported listener.
 //! - `-o/--out` writes clean BOM-free UTF-8 atomically with normal umask/user permissions
 //!   while strictly rejecting symlinks and Windows reparse points at the destination path.
@@ -33,7 +30,6 @@ use super::schema::{
     AllowManifestValue, ConnectManifestEntry, HogmanManifest, ListenerManifestEntry, PenManifest,
     ShareManifestEntry,
 };
-use super::validate::inspect_pen_hostd_constraints;
 
 /// Options for [`export_manifest`].
 #[derive(Debug, Clone, Default)]
@@ -76,62 +72,10 @@ pub fn export_manifest(state_dir: &Path, opts: &ExportOptions) -> anyhow::Result
     };
     target_records.sort_by(|a, b| a.pen_slug.cmp(&b.pen_slug));
 
-    let ipc_sock_path = crate::daemon::default_ipc_socket_path(state_dir);
-    let ipc_active = crate::daemon::is_daemon_lock_held(state_dir)
-        && crate::daemon::is_ipc_endpoint_present(&ipc_sock_path);
-
     let mut manifest = HogmanManifest::empty();
     let mut warnings = Vec::new();
 
     for rec in &target_records {
-        // D-56 truthfulness check: never silently drop sealed_sidecar or inline hostd.json shares!
-        let hostd_info = inspect_pen_hostd_constraints(state_dir, rec, ipc_active)?;
-        if hostd_info.hostd_json_sealed_sidecar {
-            let src = hostd_info
-                .hostd_json_path
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "hostd.json".to_owned());
-            bail!(
-                "cannot truthfully export pen '{}': '{}' has sealed_sidecar = true, which hogman.toml cannot represent",
-                rec.pen_slug,
-                src
-            );
-        }
-        if hostd_info.hostd_json_inline_shares {
-            let src = hostd_info
-                .hostd_json_path
-                .as_ref()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "hostd.json".to_owned());
-            bail!(
-                "cannot truthfully export pen '{}': '{}' defines inline shares (such as UnixSocket shares) that hogman.toml cannot represent",
-                rec.pen_slug,
-                src
-            );
-        }
-        if let Some(ref live) = hostd_info.standalone_hostd {
-            match &live.mode {
-                Err(reason) => {
-                    bail!(
-                        "cannot truthfully export pen '{}': standalone hogman-hostd (PID {}) runtime mode file '{}' is missing or unreadable ({reason})",
-                        rec.pen_slug,
-                        live.pid,
-                        live.mode_path.display()
-                    );
-                }
-                Ok(mode) if mode.sealed_sidecar => {
-                    bail!(
-                        "cannot truthfully export pen '{}': standalone hogman-hostd (PID {}) is running in sealed_sidecar mode ('{}'), which hogman.toml cannot represent",
-                        rec.pen_slug,
-                        live.pid,
-                        live.mode_path.display()
-                    );
-                }
-                Ok(_) => {}
-            }
-        }
-
         let authority_state = store.load_pen_authority_log(&rec.group_id)?;
         let shares_path = default_shares_file_path(state_dir, &rec.group_id);
         let streams_path = default_streams_file_path(state_dir, &rec.group_id);

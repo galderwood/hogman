@@ -1,31 +1,27 @@
+//! Hardened Unix domain socket path, ancestor, `O_NOFOLLOW`, `O_PATH` (Linux), and
+//! kernel `SO_PEERCRED` (`LOCAL_PEERCRED` on macOS/BSD) verification helpers.
+//!
+//! Security contracts:
+//! - Enforces `0700` private owner-only socket parent directory and `0600` Unix socket mode.
+//! - Walks ancestor directories rejecting untrusted symlinks and non-sticky writable dirs.
+//! - Opens parent directories with `O_DIRECTORY | O_NOFOLLOW` and on Linux verifies the socket
+//!   leaf via kernel-atomic `O_PATH | O_NOFOLLOW` -> `fstat` -> `/proc/self/fd/<fd>` connect
+//!   in 100% safe Rust.
+//! - Verifies peer credentials (`SO_PEERCRED` / `LOCAL_PEERCRED`) fail-closed on connect.
+
 #[cfg(unix)]
 use std::fs;
-use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::{HostdError, Result};
-
-/// Default unprivileged numeric UID for sealed `FROM scratch` sidecar containers.
-pub const SIDECAR_UID: u32 = 65532;
-
-/// Default unprivileged numeric GID for sealed `FROM scratch` sidecar containers.
-pub const SIDECAR_GID: u32 = 65532;
 
 /// Default private socket parent directory mode (`rwx------`).
 pub const PRIVATE_DIR_MODE: u32 = 0o700;
 
 /// Default private Unix socket file mode (`rw-------`).
 pub const PRIVATE_SOCK_MODE: u32 = 0o600;
-
-/// Optional shared-GID socket parent directory mode (`rwxr-x---`).
-pub const SHARED_GID_DIR_MODE: u32 = 0o750;
-
-/// Optional shared-GID Unix socket file mode (`rw-rw----`).
-pub const SHARED_GID_SOCK_MODE: u32 = 0o660;
 
 /// Platform-exact `O_NONBLOCK`, `O_NOFOLLOW`, and `O_DIRECTORY` flag values re-exported
 /// from [`hogman_acme::storage`].
@@ -36,15 +32,13 @@ pub use hogman_acme::storage::{unix_o_directory, unix_o_nofollow, unix_o_nonbloc
 #[cfg(target_os = "linux")]
 pub use hogman_acme::storage::unix_o_path;
 
-/// Filesystem permission mode for the sealed sidecar <-> bridge Unix socket.
+/// Filesystem permission mode for local Unix domain sockets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum UnixSocketAccessMode {
-    /// Strict owner-only `0700` dir / `0600` socket (default 3-container topology).
+    /// Strict owner-only `0700` dir / `0600` socket.
     #[default]
     PrivateOwnerOnly,
-    /// Shared-GID `0750` dir / `0660` socket for direct Unix-socket apps sharing a GID.
-    SharedGid { gid: u32 },
 }
 
 impl UnixSocketAccessMode {
@@ -53,7 +47,6 @@ impl UnixSocketAccessMode {
     pub const fn dir_mode(self) -> u32 {
         match self {
             Self::PrivateOwnerOnly => PRIVATE_DIR_MODE,
-            Self::SharedGid { .. } => SHARED_GID_DIR_MODE,
         }
     }
 
@@ -62,51 +55,27 @@ impl UnixSocketAccessMode {
     pub const fn socket_mode(self) -> u32 {
         match self {
             Self::PrivateOwnerOnly => PRIVATE_SOCK_MODE,
-            Self::SharedGid { .. } => SHARED_GID_SOCK_MODE,
         }
     }
 }
 
 /// Peer credential (`SO_PEERCRED` / `LOCAL_PEERCRED`) verification policy for Unix sockets.
 ///
-/// Defaults strictly to [`Self::sealed_default`] (`expected_uid: Some(65532)`).
 /// Leaving both `expected_uid` and `allowed_gid` as `None` fails closed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnixPeerCredPolicy {
     /// If `Some(uid)`, peer effective UID must match `uid` (unless `allowed_gid` matches).
     pub expected_uid: Option<u32>,
-    /// Optional shared GID permitted when connecting in `0750`/`0660` direct-socket mode.
+    /// Optional allowed GID permitted when evaluating peer credentials.
     pub allowed_gid: Option<u32>,
 }
 
-impl Default for UnixPeerCredPolicy {
-    fn default() -> Self {
-        Self::sealed_default()
-    }
-}
-
 impl UnixPeerCredPolicy {
-    /// Strict default policy for sealed containers (`UID 65532`).
-    pub const fn sealed_default() -> Self {
-        Self {
-            expected_uid: Some(SIDECAR_UID),
-            allowed_gid: None,
-        }
-    }
-
     /// Policy requiring exact UID match.
     pub const fn exact_uid(uid: u32) -> Self {
         Self {
             expected_uid: Some(uid),
             allowed_gid: None,
-        }
-    }
-
-    /// Policy permitting either `expected_uid` or shared group `gid`.
-    pub const fn shared_gid(expected_uid: Option<u32>, gid: u32) -> Self {
-        Self {
-            expected_uid,
-            allowed_gid: Some(gid),
         }
     }
 
@@ -197,35 +166,6 @@ pub fn validate_unix_socket_path(raw: &str) -> Result<PathBuf> {
         )));
     }
     Ok(path)
-}
-
-/// Validates that `addr` is strictly a loopback TCP literal (`127.0.0.1:<port>` or `[::1]:<port>`)
-/// with a non-zero port (`1..=65535`).
-pub fn validate_loopback_tcp_addr(flag_name: &str, addr: &str) -> Result<SocketAddr> {
-    let sock: SocketAddr = addr.parse().map_err(|err| {
-        HostdError::Sidecar(format!(
-            "invalid {flag_name} address {addr:?} (expected 127.0.0.1:<port> or [::1]:<port>): {err}"
-        ))
-    })?;
-    if sock.port() == 0 {
-        return Err(HostdError::Sidecar(format!(
-            "{flag_name} port must be 1..=65535, got {addr:?}"
-        )));
-    }
-    let ip = crate::ssrf::unmap_ip(sock.ip());
-    if !ip.is_loopback() {
-        return Err(HostdError::Sidecar(format!(
-            "{flag_name} {addr:?} must be a loopback IP literal (127.0.0.1 or [::1])"
-        )));
-    }
-    match ip {
-        IpAddr::V4(_) | IpAddr::V6(_) => Ok(SocketAddr::new(ip, sock.port())),
-    }
-}
-
-/// Validates that `addr` is strictly a loopback TCP literal (`127.0.0.1:<port>` or `[::1]:<port>`).
-pub fn validate_loopback_tcp_target(addr: &str) -> Result<SocketAddr> {
-    validate_loopback_tcp_addr("--forward-tcp", addr)
 }
 
 #[cfg(unix)]
@@ -340,21 +280,13 @@ fn check_owner_against_access_mode(
                 )));
             }
         }
-        UnixSocketAccessMode::SharedGid { gid: allowed_gid } => {
-            if uid != expected_uid && gid != allowed_gid {
-                return Err(HostdError::Sidecar(format!(
-                    "SharedGid {label} {} has owner uid={uid} gid={gid}, expected uid={expected_uid} or gid={allowed_gid}",
-                    path.display()
-                )));
-            }
-        }
     }
     Ok(())
 }
 
 /// Verifies `parent` is a real non-symlink directory (opened with `O_DIRECTORY | O_NOFOLLOW`),
-/// with safe ancestors, strict permissions matching `access_mode` (`0700` for `PrivateOwnerOnly`,
-/// max `0750` for `SharedGid`), and owner UID/GID matching the current process (or `SharedGid`).
+/// with safe ancestors, strict permissions matching `access_mode` (`0700` for `PrivateOwnerOnly`),
+/// and owner UID matching the current process.
 #[cfg(unix)]
 pub fn verify_unix_socket_parent_nofollow(
     parent: &Path,
@@ -417,15 +349,6 @@ fn verify_unix_socket_parent_nofollow_inner(
             if (perm & 0o077) != 0 {
                 return Err(HostdError::Sidecar(format!(
                     "PrivateOwnerOnly Unix socket parent {} must not grant group or world permissions (mode {:04o}; require 0700)",
-                    parent.display(),
-                    perm
-                )));
-            }
-        }
-        UnixSocketAccessMode::SharedGid { .. } => {
-            if (perm & 0o027) != 0 {
-                return Err(HostdError::Sidecar(format!(
-                    "SharedGid Unix socket parent {} must not be group-writable or grant world permissions (mode {:04o}; max 0750)",
                     parent.display(),
                     perm
                 )));
@@ -512,15 +435,6 @@ fn verify_unix_socket_nofollow_inner(
                 )));
             }
         }
-        UnixSocketAccessMode::SharedGid { .. } => {
-            if (sock_mode & 0o007) != 0 {
-                return Err(HostdError::Sidecar(format!(
-                    "SharedGid Unix socket {} must not grant world permissions (mode {:04o})",
-                    sock_path.display(),
-                    sock_mode
-                )));
-            }
-        }
     }
 
     check_owner_against_access_mode(
@@ -592,15 +506,6 @@ fn open_and_verify_unix_socket_o_path(
                 )));
             }
         }
-        UnixSocketAccessMode::SharedGid { .. } => {
-            if (sock_mode & 0o007) != 0 {
-                return Err(HostdError::Sidecar(format!(
-                    "SharedGid Unix socket {} must not grant world permissions (mode {:04o})",
-                    sock_path.display(),
-                    sock_mode
-                )));
-            }
-        }
     }
 
     check_owner_against_access_mode(
@@ -614,7 +519,7 @@ fn open_and_verify_unix_socket_o_path(
     Ok(leaf_fd)
 }
 
-/// Connects to a sealed Unix domain socket after `O_NOFOLLOW` parent verification
+/// Connects to a local Unix domain socket after `O_NOFOLLOW` parent verification
 /// (and kernel-atomic `O_PATH | O_NOFOLLOW` -> `fstat` -> `/proc/self/fd/<fd>` connect on Linux,
 /// offloaded to `spawn_blocking` in 100% safe Rust) and verifies the peer's kernel credentials
 /// (`SO_PEERCRED` / `LOCAL_PEERCRED`).
@@ -691,24 +596,196 @@ pub async fn connect_verified_unix_socket(
     Ok(stream)
 }
 
-/// Healthcheck probe for `hogman-hostd bridge --check-unix <path>`.
-#[cfg(unix)]
-pub async fn check_unix_socket_health(
-    sock_path: &Path,
-    access_mode: UnixSocketAccessMode,
-    cred_policy: &UnixPeerCredPolicy,
-    timeout: Duration,
-) -> Result<()> {
-    let _stream = tokio::time::timeout(
-        timeout,
-        connect_verified_unix_socket(sock_path, access_mode, cred_policy),
-    )
-    .await
-    .map_err(|_| {
-        HostdError::Sidecar(format!(
-            "timed out checking Unix socket {}",
-            sock_path.display()
-        ))
-    })??;
-    Ok(())
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    use std::fs;
+    #[cfg(unix)]
+    use std::path::PathBuf;
+    #[cfg(unix)]
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+    use crate::HostdError;
+
+    #[test]
+    fn validates_unix_socket_paths() {
+        assert!(validate_unix_socket_path("/run/hogman-in/app.sock").is_ok());
+        assert!(validate_unix_socket_path("@abstract").is_err());
+        assert!(validate_unix_socket_path("relative/app.sock").is_err());
+        assert!(validate_unix_socket_path("/run/hogman-in/../app.sock").is_err());
+        assert!(validate_unix_socket_path("/run/hogman-in/").is_err());
+        assert!(validate_unix_socket_path("/run/hogman\0.sock").is_err());
+    }
+
+    #[test]
+    fn peer_cred_policy_checks_uid_and_fails_closed_when_empty() {
+        let strict = UnixPeerCredPolicy::exact_uid(1000);
+        assert!(strict.validate().is_ok());
+        assert!(strict.check(1000, 1000).is_ok());
+        assert!(strict.check(1001, 1000).is_err());
+
+        // B-H2: explicit (None, None) MUST fail closed!
+        let empty = UnixPeerCredPolicy {
+            expected_uid: None,
+            allowed_gid: None,
+        };
+        assert!(matches!(empty.validate(), Err(HostdError::Forbidden(_))));
+        assert!(matches!(
+            empty.check(1000, 1000),
+            Err(HostdError::Forbidden(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_socket_verification_rejects_group_writable_parent_and_world_accessible_socket() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use std::os::unix::net::UnixListener;
+
+        let base = PathBuf::from("/tmp").join(format!(
+            "hgb-perm-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        let sock_dir = base.join("sock");
+        fs::create_dir_all(&sock_dir).unwrap();
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let sock_path = sock_dir.join("app.sock");
+        let _listener = UnixListener::bind(&sock_path).unwrap();
+
+        // 0770, 0755, and 0750 parent directories must all be rejected in PrivateOwnerOnly.
+        for bad_mode in [0o770, 0o755, 0o750] {
+            fs::set_permissions(&sock_dir, fs::Permissions::from_mode(bad_mode)).unwrap();
+            assert!(
+                verify_unix_socket_parent_nofollow(
+                    &sock_dir,
+                    UnixSocketAccessMode::PrivateOwnerOnly
+                )
+                .is_err(),
+                "PrivateOwnerOnly must reject {:04o} parent directory",
+                bad_mode
+            );
+        }
+
+        // Mismatched expected UID policy must fail parent/socket verification fail-closed.
+        fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let current_uid = fs::metadata(&sock_dir).unwrap().uid();
+        assert!(
+            verify_unix_socket_nofollow_for_policy(
+                &sock_path,
+                UnixSocketAccessMode::PrivateOwnerOnly,
+                &UnixPeerCredPolicy::exact_uid(current_uid.wrapping_add(1)),
+            )
+            .is_err(),
+            "mismatched expected UID policy must fail parent/socket verification"
+        );
+        assert!(
+            verify_unix_socket_nofollow_for_policy(
+                &sock_path,
+                UnixSocketAccessMode::PrivateOwnerOnly,
+                &UnixPeerCredPolicy::exact_uid(current_uid),
+            )
+            .is_ok()
+        );
+
+        // 0666 and 0660 sockets must be rejected in PrivateOwnerOnly.
+        for bad_sock_mode in [0o666, 0o660] {
+            fs::set_permissions(&sock_path, fs::Permissions::from_mode(bad_sock_mode)).unwrap();
+            assert!(
+                verify_unix_socket_nofollow(&sock_path, UnixSocketAccessMode::PrivateOwnerOnly)
+                    .is_err()
+            );
+        }
+
+        // 0700 parent + 0600 socket: allowed in PrivateOwnerOnly.
+        fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            verify_unix_socket_nofollow(&sock_path, UnixSocketAccessMode::PrivateOwnerOnly).is_ok()
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn connect_verified_unix_socket_rejects_symlinks_and_wrong_uid() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::UnixListener;
+
+        let base = PathBuf::from("/tmp").join(format!(
+            "hgb-conn-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        let sock_dir = base.join("sock");
+        fs::create_dir_all(&sock_dir).unwrap();
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let sock_path = sock_dir.join("app.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let current_uid = fs::metadata(&sock_dir).unwrap().uid();
+
+        let echo_task = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = [0u8; 32];
+                if let Ok(n) = stream.read(&mut buf).await
+                    && n > 0
+                {
+                    let _ = stream.write_all(&buf[..n]).await;
+                }
+            }
+        });
+
+        // Symlink pointing to the real socket must be rejected fail-closed.
+        let symlink_path = sock_dir.join("evil-link.sock");
+        std::os::unix::fs::symlink(&sock_path, &symlink_path).unwrap();
+        assert!(
+            connect_verified_unix_socket(
+                &symlink_path,
+                UnixSocketAccessMode::PrivateOwnerOnly,
+                &UnixPeerCredPolicy::exact_uid(current_uid),
+            )
+            .await
+            .is_err()
+        );
+
+        // Wrong expected UID must fail SO_PEERCRED verification.
+        assert!(
+            connect_verified_unix_socket(
+                &sock_path,
+                UnixSocketAccessMode::PrivateOwnerOnly,
+                &UnixPeerCredPolicy::exact_uid(current_uid.wrapping_add(1)),
+            )
+            .await
+            .is_err()
+        );
+
+        // Valid UID connects and exchanges data cleanly.
+        let mut client = connect_verified_unix_socket(
+            &sock_path,
+            UnixSocketAccessMode::PrivateOwnerOnly,
+            &UnixPeerCredPolicy::exact_uid(current_uid),
+        )
+        .await
+        .unwrap();
+        client.write_all(b"ping-uds").await.unwrap();
+        let mut reply = [0u8; 8];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"ping-uds");
+
+        let _ = echo_task.await;
+        let _ = fs::remove_dir_all(&base);
+    }
 }

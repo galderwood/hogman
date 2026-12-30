@@ -56,10 +56,10 @@ pub use admission::{
 };
 pub use args::{
     ApplyArgs, BrowserSetupArgs, BrowserTarget, Cli, CliGameProto, Commands, ConnectArgs,
-    ConnectCommand, ExportArgs, HostdCommand, HostdInitConfigArgs, InboxArgs, InboxCommand,
-    InitArgs, KeyCommand, KnockArgs, ListenArgs, ListenCommand, MemberCommand, MsgArgs,
-    NativeHostArgs, PenCommand, ReceiveArgs, ReceiveCommand, RecoverArgs, SendArgs, ServerCommand,
-    ServiceCommand, ShareArgs, ShareCommand, WakeCommand,
+    ConnectCommand, ExportArgs, InboxArgs, InboxCommand, InitArgs, KeyCommand, KnockArgs,
+    ListenArgs, ListenCommand, MemberCommand, MsgArgs, NativeHostArgs, PenCommand, ReceiveArgs,
+    ReceiveCommand, RecoverArgs, SendArgs, ServerCommand, ServiceCommand, ShareArgs, ShareCommand,
+    WakeCommand,
 };
 pub use events::format_daemon_event_plain;
 pub use kick::execute_kick_with_io;
@@ -586,7 +586,6 @@ fn dispatch_cli_command(
         Commands::Unshare { name, pen, offline } => {
             Box::pin(async move { share::run_unshare(&ctx, name, pen, offline).await })
         }
-        Commands::Hostd { action } => Box::pin(async move { share::run_hostd(&ctx, action).await }),
         Commands::Listen(args) => Box::pin(async move { stream::run_listen(&ctx, args).await }),
         Commands::Connect(args) => Box::pin(async move { stream::run_connect(&ctx, args).await }),
         Commands::Recover(args) => Box::pin(async move {

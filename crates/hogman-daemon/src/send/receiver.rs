@@ -23,7 +23,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use hogman_dag::{Ed25519PublicKey, GroupId};
-use hogman_net::game::DirectLossReason;
+use hogman_net::direct::DirectLossReason;
 use hogman_net::send::{
     AbortReason, CHUNK_HEADER_LEN, ChunkHeader, DoneStatus, ResumeCursor, ResumePlan,
     SEND_CHUNK_BYTES, SEND_CLOSE_CODE_CANCELLED, SEND_CLOSE_CODE_HASH_MISMATCH,

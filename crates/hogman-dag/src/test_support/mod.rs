@@ -70,7 +70,7 @@ mod tests {
             slug: "web".to_owned(),
             kind: HostShareKind::Web,
             display_name: Some("Web App".to_owned()),
-            game_proto: None,
+            stream_proto: None,
             default_port: None,
             stream_http_identity: false,
             stream_allow_relay: false,

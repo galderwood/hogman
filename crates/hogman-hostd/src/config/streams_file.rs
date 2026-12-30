@@ -1,28 +1,25 @@
 //! Strictly local `0600` `O_NOFOLLOW` persistent listeners file
 //! (`<state_dir>/pens/<gid_hex>/streams.json`, schema `version = 2`) for `hogman-hostd`.
 //!
-//! Stores BOTH TCP (`ALPN_STREAM`) and UDP / TCP+UDP (`ALPN_GAME`) persistent listeners
-//! cleanly separated from `shares.json` so listener-only hosts never touch ACME, WebPKI, or
-//! `ALPN_WEB` routing, while validating every `service` slug with strict `validate_share_slug`
-//! (`3..=20` chars, no `--`, not reserved).
+//! Stores TCP, UDP, and TCP+UDP (`ALPN_STREAM`) persistent listeners cleanly separated from
+//! `shares.json` so listener-only hosts never touch ACME, WebPKI, or `ALPN_WEB` routing,
+//! while validating every `service` slug with strict `validate_share_slug` (`3..=20` chars,
+//! no `--`, not reserved).
 
 use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
-use hogman_acme::ShareFqdn;
 use hogman_dag::names::validate_share_slug;
-use hogman_dag::{Ed25519PublicKey, GroupId};
+use hogman_dag::{Ed25519PublicKey, GroupId, StreamProto};
 use serde::de::{self, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use super::share::GameProtocol;
 use super::shares_file::{
     read_strict_owner_file, read_strict_owner_file_optional, write_strict_owner_file,
 };
 use crate::acl::AllowedPeers;
-use crate::game_host::{GameListenerSpec, GameRegistrationSource, validate_game_listener_spec};
-use crate::ssrf::{DialGuard, UpstreamPolicy, unmap_ip};
+use crate::ssrf::{DialGuard, unmap_ip};
 use crate::stream_host::{StreamServiceSpec, StreamTarget, validate_stream_service_spec};
 use crate::{HostdError, Result};
 
@@ -194,11 +191,7 @@ impl<'de> Deserialize<'de> for LocalAllowedPeers {
 pub struct LocalStreamsFile {
     /// Schema version (must equal [`LOCAL_STREAMS_FILE_VERSION`] = `2`).
     pub version: u32,
-    /// Optional pen slug used to derive canonical `<service>--<pen_slug>.<pen_apex>` bind FQDNs
-    /// for `udp` / `tcp_udp` (`ALPN_GAME`) listeners even on UDP-only hosts with zero `shares.json`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pen_slug: Option<String>,
-    /// Persistent TCP (`ALPN_STREAM`) and UDP / TCP+UDP (`ALPN_GAME`) listener specifications.
+    /// Persistent `ALPN_STREAM` listener specifications (TCP, UDP, and TCP+UDP).
     #[serde(default)]
     pub streams: Vec<LocalStreamSpec>,
 }
@@ -216,16 +209,16 @@ pub struct LocalStreamSpec {
     /// Strict share slug (`3..=20` chars, `[a-z0-9-]`, no `--`, not reserved).
     pub service: String,
     /// Loopback TCP/UDP target (`127.0.0.1:<port>` or `[::1]:<port>`). Exactly one of
-    /// `target_tcp` or `target_unix` must be `Some`.
+    /// `target_addr` or `target_unix` must be `Some`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub target_tcp: Option<SocketAddr>,
+    pub target_addr: Option<SocketAddr>,
     /// Absolute owner-only Unix socket path (`<= 103` bytes, never `unix://`; TCP only).
-    /// Exactly one of `target_tcp` or `target_unix` must be `Some`.
+    /// Exactly one of `target_addr` or `target_unix` must be `Some`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_unix: Option<String>,
-    /// Transport protocol (`"tcp"` default -> `ALPN_STREAM`; `"udp"` / `"tcp_udp"` -> `ALPN_GAME`).
+    /// Transport protocol (`"tcp"` default, `"udp"`, or `"tcp_udp"` — all over `ALPN_STREAM`).
     #[serde(default)]
-    pub proto: GameProtocol,
+    pub proto: StreamProto,
     /// Peer allowlist: `"all"` or explicit 64-hex Ed25519 peer public keys (`1..=128`).
     pub allowed_peers: LocalAllowedPeers,
     /// Direct peer-to-peer path requirement (`true` by default; `false` allows relay fallback on
@@ -239,17 +232,17 @@ pub struct LocalStreamSpec {
 }
 
 impl LocalStreamSpec {
-    /// Constructs a persistent TCP (`ALPN_STREAM`) listener targeting a loopback TCP address.
+    /// Constructs a persistent TCP (`ALPN_STREAM`) listener targeting a loopback address.
     pub fn tcp(
         service: impl Into<String>,
-        target_tcp: SocketAddr,
+        target_addr: SocketAddr,
         allowed_peers: LocalAllowedPeers,
     ) -> Self {
         Self {
             service: service.into(),
-            target_tcp: Some(target_tcp),
+            target_addr: Some(target_addr),
             target_unix: None,
-            proto: GameProtocol::Tcp,
+            proto: StreamProto::Tcp,
             allowed_peers: allowed_peers.normalized(),
             direct_only: true,
             http_identity: false,
@@ -264,43 +257,43 @@ impl LocalStreamSpec {
     ) -> Self {
         Self {
             service: service.into(),
-            target_tcp: None,
+            target_addr: None,
             target_unix: Some(target_unix.into()),
-            proto: GameProtocol::Tcp,
+            proto: StreamProto::Tcp,
             allowed_peers: allowed_peers.normalized(),
             direct_only: true,
             http_identity: false,
         }
     }
 
-    /// Constructs a persistent Direct-Only UDP (`ALPN_GAME`) listener targeting loopback UDP.
+    /// Constructs a persistent Direct-Only UDP (`ALPN_STREAM`) listener targeting loopback UDP.
     pub fn udp(
         service: impl Into<String>,
-        target_tcp: SocketAddr,
+        target_addr: SocketAddr,
         allowed_peers: LocalAllowedPeers,
     ) -> Self {
         Self {
             service: service.into(),
-            target_tcp: Some(target_tcp),
+            target_addr: Some(target_addr),
             target_unix: None,
-            proto: GameProtocol::Udp,
+            proto: StreamProto::Udp,
             allowed_peers: allowed_peers.normalized(),
             direct_only: true,
             http_identity: false,
         }
     }
 
-    /// Constructs a persistent Direct-Only TCP+UDP (`ALPN_GAME`) listener targeting loopback.
+    /// Constructs a persistent Direct-Only TCP+UDP (`ALPN_STREAM`) listener targeting loopback.
     pub fn tcp_udp(
         service: impl Into<String>,
-        target_tcp: SocketAddr,
+        target_addr: SocketAddr,
         allowed_peers: LocalAllowedPeers,
     ) -> Self {
         Self {
             service: service.into(),
-            target_tcp: Some(target_tcp),
+            target_addr: Some(target_addr),
             target_unix: None,
-            proto: GameProtocol::TcpUdp,
+            proto: StreamProto::TcpUdp,
             allowed_peers: allowed_peers.normalized(),
             direct_only: true,
             http_identity: false,
@@ -308,7 +301,7 @@ impl LocalStreamSpec {
     }
 
     /// Sets `proto` on this spec.
-    pub const fn with_proto(mut self, proto: GameProtocol) -> Self {
+    pub const fn with_proto(mut self, proto: StreamProto) -> Self {
         self.proto = proto;
         self
     }
@@ -325,13 +318,8 @@ impl LocalStreamSpec {
         self
     }
 
-    /// Returns `true` iff this listener uses `ALPN_GAME` (`udp` or `tcp_udp`).
-    #[inline]
-    pub const fn is_game_protocol(&self) -> bool {
-        matches!(self.proto, GameProtocol::Udp | GameProtocol::TcpUdp)
-    }
-
-    /// Validates a TCP (`proto == Tcp`) spec and converts it into a runtime [`StreamServiceSpec`].
+    /// Validates this persistent listener spec (TCP, UDP, or TCP+UDP) and converts it into a
+    /// runtime [`StreamServiceSpec`].
     pub fn to_stream_service_spec(&self, dial_guard: &DialGuard) -> Result<StreamServiceSpec> {
         validate_share_slug(&self.service).map_err(|err| {
             HostdError::Config(format!(
@@ -339,25 +327,26 @@ impl LocalStreamSpec {
                 self.service
             ))
         })?;
-        if self.is_game_protocol() {
-            return Err(HostdError::Config(format!(
-                "listener {:?} uses proto {:?}; use to_game_listener_spec instead of to_stream_service_spec",
-                self.service, self.proto
-            )));
-        }
 
-        let target = match (&self.target_tcp, &self.target_unix) {
+        let target = match (&self.target_addr, &self.target_unix) {
             (Some(addr), None) => {
                 let canonical_ip = unmap_ip(addr.ip());
                 if !canonical_ip.is_loopback() {
                     return Err(HostdError::Ssrf(format!(
-                        "persistent listener {:?} target_tcp {addr} must be a loopback address",
+                        "persistent listener {:?} target_addr {addr} must be a loopback address",
                         self.service
                     )));
                 }
-                StreamTarget::LoopbackTcp(SocketAddr::new(canonical_ip, addr.port()))
+                StreamTarget::LoopbackAddr(SocketAddr::new(canonical_ip, addr.port()))
             }
             (None, Some(raw_unix)) => {
+                if self.proto.allows_udp() {
+                    return Err(HostdError::Config(format!(
+                        "listener {:?}: proto {} does not support Unix socket targets (TCP-only)",
+                        self.service,
+                        self.proto.as_str()
+                    )));
+                }
                 if raw_unix.starts_with("unix://") {
                     return Err(HostdError::Config(format!(
                         "persistent listener {:?} target_unix must be a raw absolute filesystem path, not a unix:// URL",
@@ -368,20 +357,38 @@ impl LocalStreamSpec {
             }
             (Some(_), Some(_)) => {
                 return Err(HostdError::Config(format!(
-                    "persistent listener {:?} must set exactly one of target_tcp or target_unix, not both",
+                    "persistent listener {:?} must set exactly one of target_addr or target_unix, not both",
                     self.service
                 )));
             }
             (None, None) => {
                 return Err(HostdError::Config(format!(
-                    "persistent listener {:?} must set either target_tcp or target_unix",
+                    "persistent listener {:?} must set either target_addr or target_unix",
                     self.service
                 )));
             }
         };
 
+        if self.proto.allows_udp() {
+            if !self.direct_only {
+                return Err(HostdError::Config(format!(
+                    "listener {:?}: proto {} is strictly direct-only (direct_only = false is forbidden)",
+                    self.service,
+                    self.proto.as_str()
+                )));
+            }
+            if self.http_identity {
+                return Err(HostdError::Config(format!(
+                    "listener {:?}: proto {} cannot enable http_identity (TCP-only)",
+                    self.service,
+                    self.proto.as_str()
+                )));
+            }
+        }
+
         let allowed_peers = self.allowed_peers.to_allowed_peers(&self.service)?;
-        let mut spec = StreamServiceSpec::new(self.service.clone(), target, allowed_peers);
+        let mut spec = StreamServiceSpec::new(self.service.clone(), target, allowed_peers)
+            .with_proto(self.proto);
         spec.direct_only = self.direct_only;
         spec.http_identity = self.http_identity;
 
@@ -389,88 +396,6 @@ impl LocalStreamSpec {
             validate_stream_service_spec(&spec, dial_guard)?;
         spec.service = validated_service;
         spec.target = canonical_target;
-        Ok(spec)
-    }
-
-    /// Validates a UDP / TCP+UDP (`proto == Udp | TcpUdp`) spec and converts it into a runtime
-    /// [`GameListenerSpec`] with canonical bind FQDN `<service>--<pen_slug>.<pen_apex>`.
-    pub fn to_game_listener_spec(
-        &self,
-        pen_slug: &str,
-        pen_apex: &str,
-        upstream_policy: UpstreamPolicy,
-        dial_guard: &DialGuard,
-    ) -> Result<GameListenerSpec> {
-        validate_share_slug(&self.service).map_err(|err| {
-            HostdError::Config(format!(
-                "invalid persistent listener slug {:?}: {err}",
-                self.service
-            ))
-        })?;
-        if !self.is_game_protocol() {
-            return Err(HostdError::Config(format!(
-                "listener {:?} uses proto tcp; use to_stream_service_spec",
-                self.service
-            )));
-        }
-        if self.target_unix.is_some() {
-            return Err(HostdError::Config(format!(
-                "listener {:?}: proto {} does not support Unix socket targets (TCP-only)",
-                self.service,
-                self.proto.as_str()
-            )));
-        }
-        if !self.direct_only {
-            return Err(HostdError::Config(format!(
-                "listener {:?}: proto {} is strictly direct-only (direct_only = false is forbidden)",
-                self.service,
-                self.proto.as_str()
-            )));
-        }
-        if self.http_identity {
-            return Err(HostdError::Config(format!(
-                "listener {:?}: proto {} cannot enable http_identity (TCP-only)",
-                self.service,
-                self.proto.as_str()
-            )));
-        }
-        let Some(addr) = self.target_tcp else {
-            return Err(HostdError::Config(format!(
-                "listener {:?}: proto {} requires target_tcp",
-                self.service,
-                self.proto.as_str()
-            )));
-        };
-        let canonical_ip = unmap_ip(addr.ip());
-        if !canonical_ip.is_loopback() && !upstream_policy.allow_lan_upstreams {
-            return Err(HostdError::Ssrf(format!(
-                "persistent listener {:?} target_tcp {addr} must be a loopback address",
-                self.service
-            )));
-        }
-
-        let allowed_peers = self.allowed_peers.to_allowed_peers(&self.service)?;
-        let fqdn_raw = format!("{}--{pen_slug}.{pen_apex}", self.service);
-        let parsed_fqdn = ShareFqdn::parse(&fqdn_raw, pen_apex).map_err(|err| {
-            HostdError::Config(format!(
-                "invalid bind FQDN {fqdn_raw:?} for listener {:?}: {err}",
-                self.service
-            ))
-        })?;
-        let spec = GameListenerSpec::new(
-            self.service.clone(),
-            parsed_fqdn.as_str().to_owned(),
-            self.proto,
-            SocketAddr::new(canonical_ip, addr.port()),
-            allowed_peers,
-        );
-        let _ = validate_game_listener_spec(
-            &spec,
-            upstream_policy,
-            dial_guard,
-            GameRegistrationSource::Persistent,
-            0,
-        )?;
         Ok(spec)
     }
 }
@@ -490,16 +415,6 @@ impl LocalStreamsFile {
     pub fn new(streams: Vec<LocalStreamSpec>) -> Self {
         Self {
             version: LOCAL_STREAMS_FILE_VERSION,
-            pen_slug: None,
-            streams,
-        }
-    }
-
-    /// Creates a new v2 [`LocalStreamsFile`] tagged with `pen_slug`.
-    pub fn with_pen_slug(pen_slug: Option<String>, streams: Vec<LocalStreamSpec>) -> Self {
-        Self {
-            version: LOCAL_STREAMS_FILE_VERSION,
-            pen_slug,
             streams,
         }
     }
@@ -566,70 +481,12 @@ impl LocalStreamsFile {
         write_strict_owner_file(path, &bytes, MAX_LOCAL_STREAMS_FILE_BYTES)
     }
 
-    /// Splits and validates every listener entry in this file into:
-    /// - TCP (`ALPN_STREAM`) runtime [`StreamServiceSpec`]s, AND
-    /// - UDP / TCP+UDP (`ALPN_GAME`) runtime [`GameListenerSpec`]s.
+    /// Validates every listener entry in this file (TCP, UDP, and TCP+UDP) and converts them
+    /// into runtime [`StreamServiceSpec`]s.
     ///
-    /// Enforces `version == 2`, `MAX_PERSISTENT_STREAMS_PER_PEN`, unique `service` slugs across
-    /// both planes, strict `validate_share_slug`,
-    /// `allow = "all"` sensitive-port / `http_identity` bans, [`UpstreamPolicy`], and [`DialGuard`].
-    pub fn to_listener_specs(
-        &self,
-        pen_slug_fallback: Option<&str>,
-        pen_apex: &str,
-        upstream_policy: UpstreamPolicy,
-        dial_guard: &DialGuard,
-    ) -> Result<(Vec<StreamServiceSpec>, Vec<GameListenerSpec>)> {
-        if self.version != LOCAL_STREAMS_FILE_VERSION {
-            return Err(HostdError::Config(format!(
-                "unsupported LocalStreamsFile version {} (expected {LOCAL_STREAMS_FILE_VERSION})",
-                self.version
-            )));
-        }
-        if self.streams.len() > MAX_PERSISTENT_STREAMS_PER_PEN {
-            return Err(HostdError::Config(format!(
-                "persistent listener count {} exceeds maximum ({MAX_PERSISTENT_STREAMS_PER_PEN}) per pen",
-                self.streams.len()
-            )));
-        }
-
-        let effective_pen_slug = self.pen_slug.as_deref().or(pen_slug_fallback);
-        let mut tcp_out = Vec::new();
-        let mut game_out = Vec::new();
-        let mut seen_services = HashSet::with_capacity(self.streams.len());
-
-        for spec in &self.streams {
-            if !seen_services.insert(spec.service.clone()) {
-                return Err(HostdError::Config(format!(
-                    "duplicate persistent listener service {:?} in streams.json",
-                    spec.service
-                )));
-            }
-            if spec.is_game_protocol() {
-                let Some(pen_slug) = effective_pen_slug else {
-                    return Err(HostdError::Config(format!(
-                        "UDP/TCP+UDP listener {:?} requires pen_slug in streams.json (or hostd pen_slug_binding) to derive its bind FQDN",
-                        spec.service
-                    )));
-                };
-                let game_spec = spec.to_game_listener_spec(
-                    pen_slug,
-                    pen_apex,
-                    upstream_policy,
-                    dial_guard,
-                )?;
-                game_out.push(game_spec);
-            } else {
-                let stream_spec = spec.to_stream_service_spec(dial_guard)?;
-                tcp_out.push(stream_spec);
-            }
-        }
-
-        Ok((tcp_out, game_out))
-    }
-
-    /// Validates TCP-only listener files (convenience wrapper failing closed if any UDP/TCP+UDP
-    /// entry is present without a `pen_slug` / `pen_apex`).
+    /// Enforces `version == 2`, `MAX_PERSISTENT_STREAMS_PER_PEN`, unique `service` slugs,
+    /// strict `validate_share_slug`, `allow = "all"` sensitive-port / `http_identity` bans,
+    /// UDP direct-only / no-`http_identity` / no-Unix-socket bans, and [`DialGuard`].
     pub fn to_stream_service_specs(&self, dial_guard: &DialGuard) -> Result<Vec<StreamServiceSpec>> {
         if self.version != LOCAL_STREAMS_FILE_VERSION {
             return Err(HostdError::Config(format!(
@@ -730,7 +587,7 @@ mod tests {
 
         let peer_a = sample_peer_hex();
         let peer_b = sample_peer_hex();
-        let mut file = LocalStreamsFile::with_pen_slug(Some("homepen".to_owned()), Vec::new());
+        let mut file = LocalStreamsFile::empty();
         file.upsert_stream(LocalStreamSpec::tcp(
             "api-svc",
             "127.0.0.1:18080".parse().unwrap(),
@@ -747,7 +604,6 @@ mod tests {
             .unwrap()
             .expect("streams.json exists");
         assert_eq!(loaded.version, LOCAL_STREAMS_FILE_VERSION);
-        assert_eq!(loaded.pen_slug.as_deref(), Some("homepen"));
         assert_eq!(loaded.streams.len(), 2);
         assert_eq!(
             loaded.streams[0].allowed_peers.explicit_peers().unwrap().len(),
@@ -756,16 +612,13 @@ mod tests {
         assert!(loaded.streams[1].allowed_peers.is_all());
 
         let dg = DialGuard::new();
-        let (tcp_specs, game_specs) = loaded
-            .to_listener_specs(None, "pens.example", UpstreamPolicy::default(), &dg)
-            .unwrap();
-        assert_eq!(tcp_specs.len(), 1);
-        assert_eq!(tcp_specs[0].service, "api-svc");
-        assert_eq!(game_specs.len(), 1);
-        assert_eq!(game_specs[0].service, "valheim");
-        assert_eq!(game_specs[0].fqdn, "valheim--homepen.pens.example");
-        assert_eq!(game_specs[0].protocol, GameProtocol::Udp);
-        assert!(game_specs[0].allowed_peers.is_all());
+        let specs = loaded.to_stream_service_specs(&dg).unwrap();
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].service, "api-svc");
+        assert_eq!(specs[0].proto, StreamProto::Tcp);
+        assert_eq!(specs[1].service, "valheim");
+        assert_eq!(specs[1].proto, StreamProto::Udp);
+        assert!(specs[1].allowed_peers.is_all());
 
         // Legacy version 1 file fails closed with actionable migration hint!
         let v1_path = dir.join("streams-v1.json");
@@ -801,16 +654,23 @@ mod tests {
         let peer = sample_peer_hex();
         let dg = DialGuard::new();
 
-        // Unknown fields (including removed v1 knobs) rejected (deny_unknown_fields).
+        // Unknown fields (including removed v1/legacy fields such as target_tcp and pen_slug)
+        // rejected fail-closed (deny_unknown_fields).
         for unknown_json in [
             format!(
-                r#"{{"version":2,"streams":[{{"service":"api","target_tcp":"127.0.0.1:18080","allowed_peers":["{peer}"],"bogus":true}}]}}"#
+                r#"{{"version":2,"streams":[{{"service":"api","target_addr":"127.0.0.1:18080","allowed_peers":["{peer}"],"bogus":true}}]}}"#
             ),
             format!(
-                r#"{{"version":2,"streams":[{{"service":"api","target_tcp":"127.0.0.1:18080","allowed_peers":["{peer}"],"allow_relay":true}}]}}"#
+                r#"{{"version":2,"streams":[{{"service":"api","target_tcp":"127.0.0.1:18080","allowed_peers":["{peer}"]}}]}}"#
             ),
             format!(
-                r#"{{"version":2,"streams":[{{"service":"api","target_tcp":"127.0.0.1:18080","allowed_peers":["{peer}"],"max_body_bytes":1024}}]}}"#
+                r#"{{"version":2,"pen_slug":"homepen","streams":[{{"service":"api","target_addr":"127.0.0.1:18080","allowed_peers":["{peer}"]}}]}}"#
+            ),
+            format!(
+                r#"{{"version":2,"streams":[{{"service":"api","target_addr":"127.0.0.1:18080","allowed_peers":["{peer}"],"allow_relay":true}}]}}"#
+            ),
+            format!(
+                r#"{{"version":2,"streams":[{{"service":"api","target_addr":"127.0.0.1:18080","allowed_peers":["{peer}"],"max_body_bytes":1024}}]}}"#
             ),
         ] {
             assert!(
@@ -822,7 +682,7 @@ mod tests {
         // Legacy string values "*" or "pen" rejected fail-closed!
         for bad_allow_str in [r#""*""#, r#""pen""#, r#""ALL""#] {
             let raw = format!(
-                r#"{{"version":2,"streams":[{{"service":"api","target_tcp":"127.0.0.1:18080","allowed_peers":{bad_allow_str}}}]}}"#
+                r#"{{"version":2,"streams":[{{"service":"api","target_addr":"127.0.0.1:18080","allowed_peers":{bad_allow_str}}}]}}"#
             );
             assert!(
                 serde_json::from_str::<LocalStreamsFile>(&raw).is_err(),
@@ -878,14 +738,7 @@ mod tests {
                 LocalAllowedPeers::All,
             );
             assert!(
-                udp_sens
-                    .to_game_listener_spec(
-                        "homepen",
-                        "pens.example",
-                        UpstreamPolicy::default(),
-                        &dg,
-                    )
-                    .is_err(),
+                udp_sens.to_stream_service_spec(&dg).is_err(),
                 "allow=all on UDP sensitive port {sensitive_port} must fail closed"
             );
         }
@@ -915,50 +768,23 @@ mod tests {
             LocalAllowedPeers::All,
         )
         .with_direct_only(false);
-        assert!(
-            udp_relay
-                .to_game_listener_spec(
-                    "homepen",
-                    "pens.example",
-                    UpstreamPolicy::default(),
-                    &dg,
-                )
-                .is_err()
-        );
+        assert!(udp_relay.to_stream_service_spec(&dg).is_err());
         let udp_http = LocalStreamSpec::udp(
             "game",
             "127.0.0.1:2456".parse().unwrap(),
             LocalAllowedPeers::explicit(vec![peer.clone()]),
         )
         .with_http_identity(true);
-        assert!(
-            udp_http
-                .to_game_listener_spec(
-                    "homepen",
-                    "pens.example",
-                    UpstreamPolicy::default(),
-                    &dg,
-                )
-                .is_err()
-        );
+        assert!(udp_http.to_stream_service_spec(&dg).is_err());
         let mut udp_unix = LocalStreamSpec::unix(
             "game",
             "/tmp/game.sock",
             LocalAllowedPeers::explicit(vec![peer.clone()]),
         );
-        udp_unix.proto = GameProtocol::Udp;
-        assert!(
-            udp_unix
-                .to_game_listener_spec(
-                    "homepen",
-                    "pens.example",
-                    UpstreamPolicy::default(),
-                    &dg,
-                )
-                .is_err()
-        );
+        udp_unix.proto = StreamProto::Udp;
+        assert!(udp_unix.to_stream_service_spec(&dg).is_err());
 
-        // Exactly one of target_tcp / target_unix required, and unix:// strings forbidden.
+        // Exactly one of target_addr / target_unix required, and unix:// strings forbidden.
         let mut both = LocalStreamSpec::tcp(
             "api",
             "127.0.0.1:18080".parse().unwrap(),
@@ -972,7 +798,7 @@ mod tests {
             "127.0.0.1:18080".parse().unwrap(),
             LocalAllowedPeers::explicit(vec![peer.clone()]),
         );
-        neither.target_tcp = None;
+        neither.target_addr = None;
         assert!(neither.to_stream_service_spec(&dg).is_err());
 
         let unix_url = LocalStreamSpec::unix(
@@ -1047,10 +873,10 @@ mod tests {
 
         // Default direct_only == true and proto == tcp when omitted in JSON!
         let minimal = format!(
-            r#"{{"version":2,"streams":[{{"service":"ollama","target_tcp":"127.0.0.1:11434","allowed_peers":["{peer}"]}}]}}"#
+            r#"{{"version":2,"streams":[{{"service":"ollama","target_addr":"127.0.0.1:11434","allowed_peers":["{peer}"]}}]}}"#
         );
         let parsed_default: LocalStreamsFile = serde_json::from_str(&minimal).unwrap();
-        assert_eq!(parsed_default.streams[0].proto, GameProtocol::Tcp);
+        assert_eq!(parsed_default.streams[0].proto, StreamProto::Tcp);
         assert!(parsed_default.streams[0].direct_only);
         assert!(!parsed_default.streams[0].http_identity);
         assert!(parsed_default.to_stream_service_specs(&dg).is_ok());

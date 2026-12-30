@@ -1,28 +1,42 @@
-//! Generic direct-first bidirectional stream transport (`ALPN_STREAM = b"hogman-stream/1"`).
+//! Generic direct-first bidirectional TCP and framed-UDP stream transport
+//! (`ALPN_STREAM = b"hogman-stream/1"`).
 //!
-//! Enforces `iroh 1.7.0` PQ-safe flow-control window invariants (`Sec P0-1`):
+//! Enforces `iroh 1.7.0` PQ-safe flow-control window and datagram buffer invariants (`Sec P0-1`):
 //! - Endpoint-level default [`QuicTransportConfig`] starts fail-closed with `256 KiB`
-//!   connection `receive_window` (`8 MiB` `stream_receive_window`, `8 MiB` `send_window`) so
-//!   every unauthenticated, revoked, 2-packet PQ (`rustls/prefer-post-quantum`), or relayed
-//!   peer can push at most `256 KiB` before ACL authorization and path verification.
+//!   connection `receive_window` (`8 MiB` `stream_receive_window`, `8 MiB` `send_window`) and
+//!   **`datagram_receive_buffer_size(None)`** (overriding `noq-proto 1.7.0`'s `1.25 MiB`
+//!   default so unauthenticated/TCP-only peers cannot queue DATAGRAM frames).
 //! - Post-ACL server promotion:
 //!   - `ALPN_WEB`: promoted to `8 MiB` via [`promote_web_connection_receive_window`] strictly
 //!     after `AclController` authorizes the connection.
-//!   - `ALPN_STREAM`: promoted to `16 MiB` via [`spawn_stream_path_window_adjuster`] strictly
-//!     after `AclController` authorizes AND `PathEvent::Selected { DirectIp }` is active
-//!     (shrinking back to `256 KiB` on relay fallback).
-//!   - `ALPN_GAME`: remains at `256 KiB` (with defense-in-depth
-//!     [`clamp_game_connection_receive_window`]).
-//! - Direct-only `ALPN_STREAM` clients use `8 MiB` stream rx / `16 MiB` conn rx / `16 MiB`
-//!   send (`5 s` keepalive, `90 s` max idle timeout), enforce the Direct-Path Barrier before
-//!   sending application bytes, and arm [`watch_direct_only`].
-//! - Explicitly relayed `ALPN_STREAM` clients (`--allow-relay`) clamp `stream_receive_window`,
-//!   `receive_window`, and `send_window` to `256 KiB` and enforce a `10 s` connect timeout.
+//!   - `ALPN_STREAM` TCP (`proto == Tcp`): promoted to `16 MiB` via
+//!     [`spawn_stream_path_window_adjuster`] strictly after `AclController` authorizes AND
+//!     the first authorized `TcpStream` bind for a TCP-only service succeeds AND
+//!     `PathEvent::Selected { DirectIp }` is active (shrinking back to `256 KiB` on relay
+//!     fallback). `Udp`/`TcpUdp` connections stay clamped at `256 KiB`.
+//! - When `any_allows_udp == true`, server `ALPN_STREAM` and PQ 2-packet fallback configs
+//!   enable bounded RFC 9221 datagram buffers (`32 KiB` send / `256 KiB` receive). When
+//!   `any_allows_udp == false`, `datagram_receive_buffer_size(None)` stays disabled so
+//!   incoming DATAGRAM frames fail closed with `PROTOCOL_VIOLATION`.
+//! - Direct-only TCP `ALPN_STREAM` clients use `8 MiB` stream rx / `16 MiB` conn rx / `16 MiB`
+//!   send (`5 s` keepalive, `90 s` max idle timeout, datagrams disabled), enforce the
+//!   Direct-Path Barrier before sending application bytes, and arm [`watch_direct_only`].
+//! - Direct-only UDP / TCP+UDP `ALPN_STREAM` clients use [`stream_udp_direct_transport_config`]
+//!   (`256 KiB` stream/conn/send windows, `32 KiB` datagram send / `256 KiB` datagram recv,
+//!   `1 s` keepalive, `5 s` path & conn max idle).
+//! - Explicitly relayed TCP `ALPN_STREAM` clients (`--allow-relay`) clamp
+//!   `stream_receive_window`, `receive_window`, and `send_window` to `256 KiB` (datagrams
+//!   disabled) and enforce a `10 s` connect timeout.
 
 pub mod preamble;
 mod splice;
+pub mod udp_framing;
 
 pub use splice::splice_quic_and_stream;
+pub use udp_framing::{
+    REASSEMBLER_EXPIRY, REASSEMBLER_MAX_BYTES, REASSEMBLER_MAX_SLOTS, UdpFragmenter,
+    UdpReassembler, fragment_chunk_cap, fragment_datagram,
+};
 
 use std::time::Duration;
 
@@ -34,9 +48,9 @@ use iroh::{Endpoint, EndpointAddr};
 use tokio::task::AbortHandle;
 use tracing::debug;
 
-use crate::game::{
-    DIRECT_BARRIER_TIMEOUT, DirectPathGuard, GAME_RECEIVE_WINDOW_BYTES,
-    connect_direct_only_with_alpn, is_direct_selected, wait_for_direct_path, watch_direct_only,
+use crate::direct::{
+    DIRECT_BARRIER_TIMEOUT, DirectPathGuard, connect_direct_only_with_alpn, is_direct_selected,
+    wait_for_direct_path, watch_direct_only,
 };
 use crate::{ALPN_STREAM, NetError, Result};
 
@@ -44,8 +58,9 @@ pub use preamble::{
     DEFAULT_PREAMBLE_READ_TIMEOUT, MAX_STREAM_ACK_BYTES, MAX_STREAM_ACK_CBOR_BYTES,
     MAX_STREAM_PREAMBLE_BYTES, MAX_STREAM_PREAMBLE_CBOR_BYTES, MAX_STREAM_PREAMBLE_GOSSIP_COUNT,
     MAX_STREAM_SERVICE_SLUG_LEN, MIN_STREAM_SERVICE_SLUG_LEN, STREAM_BIND_ACK_MAGIC,
-    STREAM_BIND_MAGIC, StreamBindAck, StreamBindPreamble, StreamBindStatus, exchange_stream_bind,
-    exchange_stream_bind_with_timeout, validate_stream_service_slug,
+    STREAM_BIND_MAGIC, StreamBindAck, StreamBindMode, StreamBindPreamble, StreamBindStatus,
+    exchange_stream_bind, exchange_stream_bind_with_timeout, send_stream_udp_bind_control,
+    send_stream_udp_bind_control_with_timeout, validate_stream_service_slug,
 };
 
 /// Fail-closed initial connection-level receive window on [`ManagedPenEndpoint`] (`256 KiB`).
@@ -69,15 +84,36 @@ pub const STREAM_DIRECT_RECEIVE_WINDOW_BYTES: u32 = 16 * 1024 * 1024;
 /// Direct `ALPN_STREAM` send window (`16 MiB`).
 pub const STREAM_DIRECT_SEND_WINDOW_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Clamped per-stream receive window for relayed `ALPN_STREAM`, `ALPN_GAME`, and
+/// Clamped per-stream receive window for relayed `ALPN_STREAM`, UDP `ALPN_STREAM`, and
 /// `ALPN_REVOCATION_PUSH` (`256 KiB`).
 pub const STREAM_RELAYED_STREAM_RECEIVE_WINDOW_BYTES: u32 = 256 * 1024;
 
-/// Clamped connection-level receive window for relayed `ALPN_STREAM` and `ALPN_GAME` (`256 KiB`).
+/// Clamped connection-level receive window for relayed `ALPN_STREAM` and UDP `ALPN_STREAM` (`256 KiB`).
 pub const STREAM_RELAYED_RECEIVE_WINDOW_BYTES: u32 = 256 * 1024;
 
-/// Clamped send window for relayed `ALPN_STREAM`, `ALPN_GAME`, and `ALPN_REVOCATION_PUSH` (`256 KiB`).
+/// Clamped send window for relayed `ALPN_STREAM`, UDP `ALPN_STREAM`, and `ALPN_REVOCATION_PUSH` (`256 KiB`).
 pub const STREAM_RELAYED_SEND_WINDOW_BYTES: u64 = 256 * 1024;
+
+/// Per-path & connection idle timeout for direct-only UDP / TCP+UDP `ALPN_STREAM` connections (`5 s`).
+pub const STREAM_UDP_PATH_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Per-path & connection keepalive interval for direct-only UDP / TCP+UDP `ALPN_STREAM` connections (`1 s`).
+pub const STREAM_UDP_PATH_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Clamped `send_window` for direct-only UDP / TCP+UDP `ALPN_STREAM` client connections (`256 KiB`).
+pub const STREAM_UDP_SEND_WINDOW_BYTES: u64 = 256 * 1024;
+
+/// Clamped `stream_receive_window` for direct-only UDP / TCP+UDP `ALPN_STREAM` client connections (`256 KiB`).
+pub const STREAM_UDP_STREAM_RECEIVE_WINDOW_BYTES: u32 = 256 * 1024;
+
+/// Clamped connection-level `receive_window` for direct-only UDP / TCP+UDP `ALPN_STREAM` client connections (`256 KiB`).
+pub const STREAM_UDP_RECEIVE_WINDOW_BYTES: u32 = 256 * 1024;
+
+/// Clamped `datagram_send_buffer_size` for UDP-enabled `ALPN_STREAM` connections (`32 KiB`).
+pub const STREAM_UDP_DATAGRAM_SEND_BUFFER_BYTES: usize = 32 * 1024;
+
+/// Clamped `datagram_receive_buffer_size` for UDP-enabled `ALPN_STREAM` connections (`256 KiB`).
+pub const STREAM_UDP_DATAGRAM_RECEIVE_BUFFER_BYTES: usize = 256 * 1024;
 
 /// Default Direct-Path Barrier timeout for `ALPN_STREAM` direct-only connections (`5 s`).
 pub const STREAM_DIRECT_BARRIER_TIMEOUT: Duration = DIRECT_BARRIER_TIMEOUT;
@@ -97,103 +133,157 @@ fn stream_direct_idle_timeout() -> IdleTimeout {
         .expect("90s fits in QUIC VarInt IdleTimeout")
 }
 
+fn stream_udp_idle_timeout() -> IdleTimeout {
+    IdleTimeout::try_from(STREAM_UDP_PATH_MAX_IDLE_TIMEOUT)
+        .expect("5s fits in QUIC VarInt IdleTimeout")
+}
+
 /// Builds the fail-closed endpoint-level [`QuicTransportConfig`] used by
 /// [`crate::endpoint::ManagedPenEndpoint`] (`8 MiB` stream rx / `256 KiB` initial conn rx /
-/// `8 MiB` send, keeping `iroh 1.7.0`'s default `30 s` `max_idle_timeout` rather than `90 s`
-/// for non-stream `hogman-mobile` / `ALPN_WEB` endpoints, `#5974`).
+/// `8 MiB` send, `datagram_receive_buffer_size(None)`, keeping `iroh 1.7.0`'s default `30 s`
+/// `max_idle_timeout` rather than `90 s` for non-stream `ALPN_WEB` endpoints, `#5974`).
 ///
 /// Note: `iroh 1.7.0`'s `QuicTransportConfig::builder()` itself defaults to `5 s`
 /// `keep_alive_interval` / `default_path_keep_alive_interval` (`QuicTransportConfigBuilder` does
-/// not expose `None`), and `hogman-mobile` explicitly tears down proxies/endpoints on `stop_scope`,
-/// `on_background`, and `shutdown_all`.
+/// not expose `None`) and `Some(1.25 MiB)` `datagram_receive_buffer_size` — we explicitly set
+/// `.datagram_receive_buffer_size(None)` so datagrams are disabled fail-closed unless UDP is
+/// enabled on the server/client config.
 ///
 /// QUIC enforces `min(conn_max_data, stream_max_data)`, so every peer is capped to `256 KiB`
-/// until `HostdServer` promotes the connection after ACL (and `DirectIp` for `ALPN_STREAM`).
+/// until `HostdServer` promotes the connection after ACL (and `DirectIp` for TCP `ALPN_STREAM`).
 pub fn endpoint_default_transport_config() -> QuicTransportConfig {
     QuicTransportConfig::builder()
         .stream_receive_window(VarInt::from_u32(STREAM_DIRECT_STREAM_RECEIVE_WINDOW_BYTES))
         .receive_window(VarInt::from_u32(ENDPOINT_INITIAL_RECEIVE_WINDOW_BYTES))
         .send_window(WEB_SEND_WINDOW_BYTES)
+        .datagram_receive_buffer_size(None)
         .build()
+}
+
+/// Builds a server-side multi-ALPN PQ 2-packet fallback [`QuicTransportConfig`] parameterized
+/// by `any_allow_relay` and `any_allows_udp`.
+///
+/// Explicitly disables datagrams (`None`) whenever `any_allows_udp == false`, and caps them to
+/// `32 KiB` send / `256 KiB` receive whenever `any_allows_udp == true`.
+pub fn endpoint_stream_fallback_transport_config(
+    any_allow_relay: bool,
+    any_allows_udp: bool,
+) -> QuicTransportConfig {
+    let send_window = if any_allow_relay {
+        STREAM_RELAYED_SEND_WINDOW_BYTES
+    } else {
+        WEB_SEND_WINDOW_BYTES
+    };
+    let builder = QuicTransportConfig::builder()
+        .default_path_keep_alive_interval(STREAM_KEEP_ALIVE_INTERVAL)
+        .keep_alive_interval(STREAM_KEEP_ALIVE_INTERVAL)
+        .max_idle_timeout(Some(stream_direct_idle_timeout()))
+        .stream_receive_window(VarInt::from_u32(STREAM_DIRECT_STREAM_RECEIVE_WINDOW_BYTES))
+        .receive_window(VarInt::from_u32(ENDPOINT_INITIAL_RECEIVE_WINDOW_BYTES))
+        .send_window(send_window);
+    if any_allows_udp {
+        builder
+            .datagram_send_buffer_size(STREAM_UDP_DATAGRAM_SEND_BUFFER_BYTES)
+            .datagram_receive_buffer_size(Some(STREAM_UDP_DATAGRAM_RECEIVE_BUFFER_BYTES))
+            .build()
+    } else {
+        builder.datagram_receive_buffer_size(None).build()
+    }
 }
 
 /// Builds the server-side direct-stream multi-ALPN fallback [`QuicTransportConfig`] used by
-/// `HostdServer` for 2-packet PQ ClientHellos when at least one `ALPN_STREAM` listener is
-/// active and all stream services are `direct_only` (`8 MiB` stream rx / `256 KiB` initial
-/// conn rx / `8 MiB` send, `5 s` QUIC keepalive, `90 s` max idle, `#5962`/`#5974`).
+/// `HostdServer` for 2-packet PQ ClientHellos when at least one TCP-only `ALPN_STREAM` listener
+/// is active and all stream services are `direct_only` (`8 MiB` stream rx / `256 KiB` initial
+/// conn rx / `8 MiB` send, `5 s` QUIC keepalive, `90 s` max idle, datagrams disabled).
 pub fn endpoint_stream_direct_fallback_transport_config() -> QuicTransportConfig {
-    QuicTransportConfig::builder()
-        .default_path_keep_alive_interval(STREAM_KEEP_ALIVE_INTERVAL)
-        .keep_alive_interval(STREAM_KEEP_ALIVE_INTERVAL)
-        .max_idle_timeout(Some(stream_direct_idle_timeout()))
-        .stream_receive_window(VarInt::from_u32(STREAM_DIRECT_STREAM_RECEIVE_WINDOW_BYTES))
-        .receive_window(VarInt::from_u32(ENDPOINT_INITIAL_RECEIVE_WINDOW_BYTES))
-        .send_window(WEB_SEND_WINDOW_BYTES)
-        .build()
+    endpoint_stream_fallback_transport_config(false, false)
 }
 
 /// Builds the relay-clamped multi-ALPN fallback [`QuicTransportConfig`] used for 2-packet PQ
-/// ClientHellos whenever any registered `ALPN_STREAM` service permits relay fallback
-/// (`8 MiB` stream rx / `256 KiB` initial conn rx / `256 KiB` send).
+/// ClientHellos whenever any registered TCP `ALPN_STREAM` service permits relay fallback and
+/// no UDP service is active (`8 MiB` stream rx / `256 KiB` initial conn rx / `256 KiB` send,
+/// datagrams disabled).
 pub fn endpoint_relay_clamped_fallback_transport_config() -> QuicTransportConfig {
-    QuicTransportConfig::builder()
-        .default_path_keep_alive_interval(STREAM_KEEP_ALIVE_INTERVAL)
-        .keep_alive_interval(STREAM_KEEP_ALIVE_INTERVAL)
-        .max_idle_timeout(Some(stream_direct_idle_timeout()))
-        .stream_receive_window(VarInt::from_u32(STREAM_DIRECT_STREAM_RECEIVE_WINDOW_BYTES))
-        .receive_window(VarInt::from_u32(ENDPOINT_INITIAL_RECEIVE_WINDOW_BYTES))
-        .send_window(STREAM_RELAYED_SEND_WINDOW_BYTES)
-        .build()
+    endpoint_stream_fallback_transport_config(true, false)
 }
 
 /// Builds the single-ALPN server [`QuicTransportConfig`] for `ALPN_WEB`
-/// (`8 MiB` stream rx / `256 KiB` initial conn rx / `8 MiB` send).
+/// (`8 MiB` stream rx / `256 KiB` initial conn rx / `8 MiB` send, datagrams disabled).
 pub fn server_web_transport_config() -> QuicTransportConfig {
     QuicTransportConfig::builder()
         .stream_receive_window(VarInt::from_u32(STREAM_DIRECT_STREAM_RECEIVE_WINDOW_BYTES))
         .receive_window(VarInt::from_u32(ENDPOINT_INITIAL_RECEIVE_WINDOW_BYTES))
         .send_window(WEB_SEND_WINDOW_BYTES)
+        .datagram_receive_buffer_size(None)
         .build()
 }
 
-/// Builds the single-ALPN server [`QuicTransportConfig`] for `ALPN_GAME` and
-/// `ALPN_REVOCATION_PUSH` (`256 KiB` stream rx / `256 KiB` conn rx / `256 KiB` send).
+/// Builds the single-ALPN server [`QuicTransportConfig`] for `ALPN_REVOCATION_PUSH`
+/// (`256 KiB` stream rx / `256 KiB` conn rx / `256 KiB` send, datagrams disabled).
 pub fn server_clamped_control_transport_config() -> QuicTransportConfig {
     QuicTransportConfig::builder()
         .stream_receive_window(VarInt::from_u32(STREAM_RELAYED_STREAM_RECEIVE_WINDOW_BYTES))
         .receive_window(VarInt::from_u32(ENDPOINT_INITIAL_RECEIVE_WINDOW_BYTES))
         .send_window(STREAM_RELAYED_SEND_WINDOW_BYTES)
+        .datagram_receive_buffer_size(None)
         .build()
+}
+
+/// Builds the single-ALPN server [`QuicTransportConfig`] for `ALPN_STREAM` parameterized by
+/// `any_allow_relay` and `any_allows_udp`.
+///
+/// Explicitly sets `datagram_receive_buffer_size(None)` when `any_allows_udp == false` and
+/// clamps datagram buffers to `32 KiB` send / `256 KiB` receive when `any_allows_udp == true`.
+pub fn server_stream_transport_config(
+    any_allow_relay: bool,
+    any_allows_udp: bool,
+) -> QuicTransportConfig {
+    let send_window = if any_allow_relay {
+        STREAM_RELAYED_SEND_WINDOW_BYTES
+    } else {
+        STREAM_DIRECT_SEND_WINDOW_BYTES
+    };
+    let builder = QuicTransportConfig::builder()
+        .default_path_keep_alive_interval(STREAM_KEEP_ALIVE_INTERVAL)
+        .keep_alive_interval(STREAM_KEEP_ALIVE_INTERVAL)
+        .max_idle_timeout(Some(stream_direct_idle_timeout()))
+        .stream_receive_window(VarInt::from_u32(STREAM_DIRECT_STREAM_RECEIVE_WINDOW_BYTES))
+        .receive_window(VarInt::from_u32(ENDPOINT_INITIAL_RECEIVE_WINDOW_BYTES))
+        .send_window(send_window);
+    if any_allows_udp {
+        builder
+            .datagram_send_buffer_size(STREAM_UDP_DATAGRAM_SEND_BUFFER_BYTES)
+            .datagram_receive_buffer_size(Some(STREAM_UDP_DATAGRAM_RECEIVE_BUFFER_BYTES))
+            .build()
+    } else {
+        builder.datagram_receive_buffer_size(None).build()
+    }
 }
 
 /// Builds the single-ALPN server [`QuicTransportConfig`] for `ALPN_STREAM` when all registered
-/// services are `direct_only` (`8 MiB` stream rx / `256 KiB` initial conn rx / `16 MiB` send).
+/// services are direct-only TCP (`8 MiB` stream rx / `256 KiB` initial conn rx / `16 MiB` send,
+/// datagrams disabled).
 pub fn server_stream_direct_transport_config() -> QuicTransportConfig {
-    QuicTransportConfig::builder()
-        .default_path_keep_alive_interval(STREAM_KEEP_ALIVE_INTERVAL)
-        .keep_alive_interval(STREAM_KEEP_ALIVE_INTERVAL)
-        .max_idle_timeout(Some(stream_direct_idle_timeout()))
-        .stream_receive_window(VarInt::from_u32(STREAM_DIRECT_STREAM_RECEIVE_WINDOW_BYTES))
-        .receive_window(VarInt::from_u32(ENDPOINT_INITIAL_RECEIVE_WINDOW_BYTES))
-        .send_window(STREAM_DIRECT_SEND_WINDOW_BYTES)
-        .build()
+    server_stream_transport_config(false, false)
 }
 
 /// Builds the single-ALPN server [`QuicTransportConfig`] for `ALPN_STREAM` when any registered
-/// service permits relay fallback (`8 MiB` stream rx / `256 KiB` initial conn rx / `256 KiB` send).
+/// TCP service permits relay fallback and no UDP service is active (`8 MiB` stream rx /
+/// `256 KiB` initial conn rx / `256 KiB` send, datagrams disabled).
 pub fn server_stream_relayed_transport_config() -> QuicTransportConfig {
-    QuicTransportConfig::builder()
-        .default_path_keep_alive_interval(STREAM_KEEP_ALIVE_INTERVAL)
-        .keep_alive_interval(STREAM_KEEP_ALIVE_INTERVAL)
-        .max_idle_timeout(Some(stream_direct_idle_timeout()))
-        .stream_receive_window(VarInt::from_u32(STREAM_DIRECT_STREAM_RECEIVE_WINDOW_BYTES))
-        .receive_window(VarInt::from_u32(ENDPOINT_INITIAL_RECEIVE_WINDOW_BYTES))
-        .send_window(STREAM_RELAYED_SEND_WINDOW_BYTES)
-        .build()
+    server_stream_transport_config(true, false)
 }
 
-/// Builds the client [`QuicTransportConfig`] for direct `ALPN_STREAM` connections
-/// (`8 MiB` stream rx / `16 MiB` conn rx / `16 MiB` send, `5 s` QUIC keepalive, `90 s` max idle).
+/// Builds the single-ALPN server [`QuicTransportConfig`] for `ALPN_STREAM` when all registered
+/// services are direct-only and at least one allows UDP (`8 MiB` stream rx / `256 KiB` initial
+/// conn rx / `16 MiB` send, `32 KiB` datagram send / `256 KiB` datagram receive).
+pub fn server_stream_udp_transport_config() -> QuicTransportConfig {
+    server_stream_transport_config(false, true)
+}
+
+/// Builds the client [`QuicTransportConfig`] for direct TCP `ALPN_STREAM` connections
+/// (`8 MiB` stream rx / `16 MiB` conn rx / `16 MiB` send, `5 s` QUIC keepalive, `90 s` max idle,
+/// datagrams disabled).
 pub fn stream_direct_transport_config() -> QuicTransportConfig {
     QuicTransportConfig::builder()
         .default_path_keep_alive_interval(STREAM_KEEP_ALIVE_INTERVAL)
@@ -202,11 +292,30 @@ pub fn stream_direct_transport_config() -> QuicTransportConfig {
         .stream_receive_window(VarInt::from_u32(STREAM_DIRECT_STREAM_RECEIVE_WINDOW_BYTES))
         .receive_window(VarInt::from_u32(STREAM_DIRECT_RECEIVE_WINDOW_BYTES))
         .send_window(STREAM_DIRECT_SEND_WINDOW_BYTES)
+        .datagram_receive_buffer_size(None)
         .build()
 }
 
-/// Builds the client [`QuicTransportConfig`] for explicitly relayed `ALPN_STREAM` connections
-/// (`256 KiB` stream rx / `256 KiB` conn rx / `256 KiB` send, `5 s` QUIC keepalive).
+/// Builds the client [`QuicTransportConfig`] for direct-only UDP / TCP+UDP `ALPN_STREAM`
+/// connections (`256 KiB` stream/conn/send windows, `32 KiB` datagram send / `256 KiB` datagram
+/// receive, `1 s` keepalive, `5 s` path & conn max idle).
+pub fn stream_udp_direct_transport_config() -> QuicTransportConfig {
+    QuicTransportConfig::builder()
+        .default_path_max_idle_timeout(STREAM_UDP_PATH_MAX_IDLE_TIMEOUT)
+        .default_path_keep_alive_interval(STREAM_UDP_PATH_KEEP_ALIVE_INTERVAL)
+        .keep_alive_interval(STREAM_UDP_PATH_KEEP_ALIVE_INTERVAL)
+        .max_idle_timeout(Some(stream_udp_idle_timeout()))
+        .stream_receive_window(VarInt::from_u32(STREAM_UDP_STREAM_RECEIVE_WINDOW_BYTES))
+        .receive_window(VarInt::from_u32(STREAM_UDP_RECEIVE_WINDOW_BYTES))
+        .send_window(STREAM_UDP_SEND_WINDOW_BYTES)
+        .datagram_send_buffer_size(STREAM_UDP_DATAGRAM_SEND_BUFFER_BYTES)
+        .datagram_receive_buffer_size(Some(STREAM_UDP_DATAGRAM_RECEIVE_BUFFER_BYTES))
+        .build()
+}
+
+/// Builds the client [`QuicTransportConfig`] for explicitly relayed TCP `ALPN_STREAM` connections
+/// (`256 KiB` stream rx / `256 KiB` conn rx / `256 KiB` send, `5 s` QUIC keepalive,
+/// datagrams disabled).
 pub fn stream_relayed_transport_config() -> QuicTransportConfig {
     QuicTransportConfig::builder()
         .default_path_keep_alive_interval(STREAM_KEEP_ALIVE_INTERVAL)
@@ -214,17 +323,24 @@ pub fn stream_relayed_transport_config() -> QuicTransportConfig {
         .stream_receive_window(VarInt::from_u32(STREAM_RELAYED_STREAM_RECEIVE_WINDOW_BYTES))
         .receive_window(VarInt::from_u32(STREAM_RELAYED_RECEIVE_WINDOW_BYTES))
         .send_window(STREAM_RELAYED_SEND_WINDOW_BYTES)
+        .datagram_receive_buffer_size(None)
         .build()
 }
 
-/// Builds [`ConnectOptions`] configured for direct `ALPN_STREAM` connections
-/// (`8 MiB` stream rx / `16 MiB` conn rx / `16 MiB` send).
+/// Builds [`ConnectOptions`] configured for direct TCP `ALPN_STREAM` connections
+/// (`8 MiB` stream rx / `16 MiB` conn rx / `16 MiB` send, datagrams disabled).
 pub fn stream_direct_connect_options() -> ConnectOptions {
     ConnectOptions::new().with_transport_config(stream_direct_transport_config())
 }
 
-/// Builds [`ConnectOptions`] configured for explicitly relayed `ALPN_STREAM` connections
-/// (`256 KiB` stream rx / `256 KiB` conn rx / `256 KiB` send).
+/// Builds [`ConnectOptions`] configured for direct-only UDP / TCP+UDP `ALPN_STREAM` connections
+/// (`256 KiB` stream/conn/send, `32 KiB` datagram send / `256 KiB` datagram recv, `1 s`/`5 s`).
+pub fn stream_udp_direct_connect_options() -> ConnectOptions {
+    ConnectOptions::new().with_transport_config(stream_udp_direct_transport_config())
+}
+
+/// Builds [`ConnectOptions`] configured for explicitly relayed TCP `ALPN_STREAM` connections
+/// (`256 KiB` stream rx / `256 KiB` conn rx / `256 KiB` send, datagrams disabled).
 pub fn stream_relayed_connect_options() -> ConnectOptions {
     ConnectOptions::new().with_transport_config(stream_relayed_transport_config())
 }
@@ -233,11 +349,6 @@ pub fn stream_relayed_connect_options() -> ConnectOptions {
 /// `256 KiB` endpoint default to `8 MiB`.
 pub fn promote_web_connection_receive_window(conn: &Connection) {
     conn.set_receive_window(VarInt::from_u32(WEB_RECEIVE_WINDOW_BYTES));
-}
-
-/// Clamps an accepted `ALPN_GAME` connection's receive window to `256 KiB` post-handshake.
-pub fn clamp_game_connection_receive_window(conn: &Connection) {
-    conn.set_receive_window(VarInt::from_u32(GAME_RECEIVE_WINDOW_BYTES));
 }
 
 #[inline]
@@ -295,9 +406,9 @@ pub fn spawn_stream_path_window_adjuster(conn: Connection) -> AbortHandle {
 /// Server-side Direct-Path Barrier helper for `ALPN_STREAM` connections bound to a
 /// `direct_only` (`allow_relay = false`) service.
 ///
-/// Reuses the exact `ALPN_GAME` Direct-Path Barrier (`wait_for_direct_path`), closing
-/// `conn` and failing closed with [`NetError::DirectPathRequired`] if a direct IP path
-/// is not selected within `timeout`.
+/// Reuses the generic Direct-Path Barrier (`wait_for_direct_path`), closing `conn` and
+/// failing closed with [`NetError::DirectPathRequired`] if a direct IP path is not selected
+/// within `timeout`.
 pub async fn enforce_stream_direct_only(conn: &Connection, timeout: Duration) -> Result<()> {
     if conn.alpn() != ALPN_STREAM {
         return Err(NetError::Connection(format!(
@@ -308,10 +419,10 @@ pub async fn enforce_stream_direct_only(conn: &Connection, timeout: Duration) ->
     wait_for_direct_path(conn, timeout).await
 }
 
-/// Opens a direct-only `ALPN_STREAM` connection on `endpoint` with `8 MiB` / `16 MiB` /
-/// `16 MiB` windows, enforces the full-window Direct-Path Barrier (no 2.5 s split, retrying
-/// once only on pre-QNT handshake error), and immediately arms [`watch_direct_only`] before
-/// returning `(conn, direct_guard)`.
+/// Opens a direct-only TCP `ALPN_STREAM` connection on `endpoint` with `8 MiB` / `16 MiB` /
+/// `16 MiB` windows (datagrams disabled), enforces the full-window Direct-Path Barrier (no
+/// 2.5 s split, retrying once only on pre-QNT handshake error), and immediately arms
+/// [`watch_direct_only`] before returning `(conn, direct_guard)`.
 pub async fn connect_stream_direct(
     endpoint: &Endpoint,
     peer_addr: EndpointAddr,
@@ -322,6 +433,31 @@ pub async fn connect_stream_direct(
         peer_addr,
         ALPN_STREAM,
         stream_direct_connect_options,
+        timeout,
+    )
+    .await?;
+
+    let guard = watch_direct_only(conn.clone());
+    if !is_direct_selected(&conn) {
+        return Err(NetError::DirectPathRequired);
+    }
+    Ok((conn, guard))
+}
+
+/// Opens a direct-only UDP / TCP+UDP `ALPN_STREAM` connection on `endpoint` with tight
+/// game/UDP transport bounds (`256 KiB` stream/conn/send, `32 KiB` datagram send / `256 KiB`
+/// datagram recv, `1 s` keepalive, `5 s` idle), enforces the Direct-Path Barrier, and
+/// immediately arms [`watch_direct_only`] before returning `(conn, direct_guard)`.
+pub async fn connect_stream_udp_direct(
+    endpoint: &Endpoint,
+    peer_addr: EndpointAddr,
+    timeout: Duration,
+) -> Result<(Connection, DirectPathGuard)> {
+    let conn = connect_direct_only_with_alpn(
+        endpoint,
+        peer_addr,
+        ALPN_STREAM,
+        stream_udp_direct_connect_options,
         timeout,
     )
     .await?;
@@ -448,12 +584,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn connect_stream_relayed_and_clamp_game_window_succeed() {
+    async fn connect_stream_relayed_and_enforce_stream_direct_only_rejects_non_stream_alpn() {
         let pen_id = [0x43u8; 32];
         let server_ep = bind_loopback_endpoint(
             pen_id,
             0x31,
-            vec![ALPN_STREAM.to_vec(), crate::ALPN_GAME.to_vec()],
+            vec![ALPN_STREAM.to_vec(), crate::ALPN_WEB.to_vec()],
         )
         .await;
         let client_ep = bind_loopback_endpoint(pen_id, 0x32, Vec::new()).await;
@@ -463,8 +599,7 @@ mod tests {
             for _ in 0..2 {
                 let incoming = server_bg.endpoint().accept().await.expect("incoming");
                 let conn = incoming.await.expect("accept");
-                if conn.alpn() == crate::ALPN_GAME {
-                    clamp_game_connection_receive_window(&conn);
+                if conn.alpn() == crate::ALPN_WEB {
                     assert!(
                         enforce_stream_direct_only(&conn, Duration::from_millis(200))
                             .await
@@ -472,6 +607,11 @@ mod tests {
                         "enforce_stream_direct_only must reject non-ALPN_STREAM connection"
                     );
                 } else {
+                    // Default TCP-only endpoint MUST have datagrams disabled!
+                    assert!(
+                        conn.max_datagram_size().is_none(),
+                        "TCP-only ALPN_STREAM server must not enable QUIC datagrams"
+                    );
                     let adjuster = spawn_stream_path_window_adjuster(conn.clone());
                     let (mut send, mut recv) = conn.accept_bi().await.expect("accept_bi");
                     let _ = StreamBindPreamble::read_from(&mut recv).await.unwrap();
@@ -487,6 +627,10 @@ mod tests {
         let relayed_conn = connect_stream_relayed(client_ep.endpoint(), server_addr.clone())
             .await
             .expect("connect_stream_relayed");
+        assert!(
+            relayed_conn.max_datagram_size().is_none(),
+            "relayed ALPN_STREAM client must not negotiate QUIC datagrams"
+        );
         let (mut send, mut recv) = relayed_conn.open_bi().await.unwrap();
         let ack = exchange_stream_bind(
             &mut send,
@@ -498,17 +642,101 @@ mod tests {
         assert_eq!(ack, StreamBindAck::denied());
         relayed_conn.close(VarInt::from_u32(0), b"done");
 
-        let game_conn = client_ep
+        let web_conn = client_ep
             .endpoint()
-            .connect(server_addr, crate::ALPN_GAME)
+            .connect(server_addr, crate::ALPN_WEB)
             .await
-            .expect("connect ALPN_GAME");
-        clamp_game_connection_receive_window(&game_conn);
-        game_conn.close(VarInt::from_u32(0), b"done");
+            .expect("connect ALPN_WEB");
+        web_conn.close(VarInt::from_u32(0), b"done");
 
         srv_task.await.expect("server task");
         client_ep.shutdown().await;
         server_ep.shutdown().await;
+    }
+
+    #[test]
+    fn noq_datagram_receive_buffer_disabled_on_all_non_udp_builders_and_bounded_on_udp() {
+        let non_udp_builders: &[(&str, QuicTransportConfig)] = &[
+            (
+                "endpoint_default_transport_config",
+                endpoint_default_transport_config(),
+            ),
+            (
+                "endpoint_stream_direct_fallback_transport_config",
+                endpoint_stream_direct_fallback_transport_config(),
+            ),
+            (
+                "endpoint_relay_clamped_fallback_transport_config",
+                endpoint_relay_clamped_fallback_transport_config(),
+            ),
+            ("server_web_transport_config", server_web_transport_config()),
+            (
+                "server_clamped_control_transport_config",
+                server_clamped_control_transport_config(),
+            ),
+            (
+                "server_stream_direct_transport_config",
+                server_stream_direct_transport_config(),
+            ),
+            (
+                "server_stream_relayed_transport_config",
+                server_stream_relayed_transport_config(),
+            ),
+            (
+                "stream_direct_transport_config",
+                stream_direct_transport_config(),
+            ),
+            (
+                "stream_relayed_transport_config",
+                stream_relayed_transport_config(),
+            ),
+            (
+                "send_client_transport_config",
+                crate::send::send_client_transport_config(),
+            ),
+            (
+                "send_server_transport_config",
+                crate::send::send_server_transport_config(),
+            ),
+        ];
+        for (name, cfg) in non_udp_builders {
+            let dbg = format!("{cfg:?}");
+            assert!(
+                dbg.contains("datagram_receive_buffer_size: None"),
+                "{name} MUST explicitly disable datagram_receive_buffer_size (got: {dbg})"
+            );
+        }
+
+        let udp_builders: &[(&str, QuicTransportConfig)] = &[
+            (
+                "server_stream_udp_transport_config",
+                server_stream_udp_transport_config(),
+            ),
+            (
+                "server_stream_transport_config(true, true)",
+                server_stream_transport_config(true, true),
+            ),
+            (
+                "endpoint_stream_fallback_transport_config(false, true)",
+                endpoint_stream_fallback_transport_config(false, true),
+            ),
+            (
+                "endpoint_stream_fallback_transport_config(true, true)",
+                endpoint_stream_fallback_transport_config(true, true),
+            ),
+            (
+                "stream_udp_direct_transport_config",
+                stream_udp_direct_transport_config(),
+            ),
+        ];
+        for (name, cfg) in udp_builders {
+            let dbg = format!("{cfg:?}");
+            assert!(
+                dbg.contains("datagram_send_buffer_size: 32768")
+                    && dbg.contains("datagram_receive_buffer_size: Some(262144)"),
+                "{name} MUST cap datagrams to 32 KiB send / 256 KiB recv (got: {dbg})"
+            );
+        }
     }
 
     #[test]

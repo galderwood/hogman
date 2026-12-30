@@ -19,11 +19,10 @@ use url::Url;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use super::ca::{CaRootMode, build_ca_tls_config};
-use crate::game::connect_game_direct_only;
 use crate::transport::{
     BoxFuture, IrohPeerConnection, PeerEndpointAddr, PeerId, PenId, endpoint_id_to_peer_id,
 };
-use crate::{ALPN_GAME, ALPN_WEB, NetError, Result, ensure_crypto_provider};
+use crate::{ALPN_STREAM, ALPN_WEB, NetError, Result, ensure_crypto_provider};
 
 /// Action returned by [`RevocationVerifier`] when a home relay denies authentication.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,7 +56,7 @@ pub struct PenEndpointConfig {
     pub allow_relay_disabled: bool,
     /// Allow plaintext `http://` relay URLs (defaults to `false`; set `true` only in local tests).
     pub allow_insecure_http: bool,
-    /// ALPN protocols accepted by this endpoint (defaults to `[ALPN_WEB, ALPN_GAME]`).
+    /// ALPN protocols accepted by this endpoint (defaults to `[ALPN_WEB, ALPN_STREAM]`).
     pub alpns: Vec<Vec<u8>>,
     /// CA trust configuration for external TLS connections.
     pub ca_mode: CaRootMode,
@@ -100,7 +99,7 @@ impl Drop for PenEndpointConfig {
 impl ZeroizeOnDrop for PenEndpointConfig {}
 
 impl PenEndpointConfig {
-    /// Creates a hardened V2.0 pen endpoint config with `ALPN_WEB` + `ALPN_GAME`,
+    /// Creates a hardened V2.0 pen endpoint config with `ALPN_WEB` + `ALPN_STREAM`,
     /// `https_probes = true`, `captive_portal_check = false`, and V3 relay pinning.
     pub fn new(pen_id: PenId, secret_key_bytes: [u8; 32], allowed_relay_urls: Vec<Url>) -> Self {
         Self {
@@ -109,7 +108,7 @@ impl PenEndpointConfig {
             allowed_relay_urls,
             allow_relay_disabled: false,
             allow_insecure_http: false,
-            alpns: vec![ALPN_WEB.to_vec(), ALPN_GAME.to_vec()],
+            alpns: vec![ALPN_WEB.to_vec(), ALPN_STREAM.to_vec()],
             ca_mode: CaRootMode::default(),
             https_probes: true,
             relay_quic_port: Some(7842),
@@ -368,7 +367,7 @@ impl ManagedPenEndpoint {
     /// sockets or changing `local_peer_id()`.
     ///
     /// Passing an empty `Vec` immediately stops accepting new inbound handshakes while keeping
-    /// outbound `connect` / `connect_game` fully operational.
+    /// outbound `connect` fully operational.
     pub fn set_alpns(&self, alpns: Vec<Vec<u8>>) -> Result<()> {
         if self.endpoint.is_closed() {
             return Err(NetError::Closed);
@@ -413,13 +412,6 @@ impl ManagedPenEndpoint {
             .connect(target, alpn)
             .await
             .map_err(|err| NetError::Connection(format!("connect failed: {err}")))?;
-        Ok(IrohPeerConnection::new(conn))
-    }
-
-    /// Opens a dedicated `ALPN_GAME` direct-only connection on this same endpoint.
-    pub async fn connect_game(&self, addr: PeerEndpointAddr) -> Result<IrohPeerConnection> {
-        let target = addr.to_iroh_addr()?;
-        let conn = connect_game_direct_only(&self.endpoint, target).await?;
         Ok(IrohPeerConnection::new(conn))
     }
 

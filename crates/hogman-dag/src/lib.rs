@@ -30,10 +30,7 @@ pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// ALPN for HTTPS/WebSocket streams over per-pen `iroh` connections.
 pub const ALPN_WEB: &[u8] = b"hogman-web/2";
 
-/// ALPN for dedicated direct-only game port sharing connections.
-pub const ALPN_GAME: &[u8] = b"hogman-game/2";
-
-/// ALPN for generic direct-first raw bidirectional stream tunnels (`hogman listen` / `hogman dial`).
+/// ALPN for generic direct-first TCP and framed-UDP stream tunnels (`hogman listen` / `hogman connect`).
 pub const ALPN_STREAM: &[u8] = b"hogman-stream/1";
 
 /// ALPN for direct-only peer-to-peer file and folder transfers (`hogman send` / `hogman receive`).
@@ -197,7 +194,7 @@ pub use crate::cbor::CanonicalCbor;
 pub use crate::crypto::{
     AEAD_TAG_LEN, DIRECTORY_SNAPSHOT_SIGNING_CONTEXT, DefaultDeviceNameProposal, DeviceKeyPop,
     DirectorySnapshot, DirectorySnapshotBody, Ed25519PublicKey, Ed25519SecretKey, Ed25519Signature,
-    EncryptedDirectory, EntryHash, GameProtocol, Gmk, GrantId, GroupId, HOST_SHARES_AAD_DOMAIN,
+    EncryptedDirectory, EntryHash, Gmk, GrantId, GroupId, HOST_SHARES_AAD_DOMAIN,
     HOST_SHARES_AEAD_KEY_CONTEXT, HOST_SHARES_MAX_BYTES, HOST_SHARES_MAX_ENTRIES,
     HOST_SHARES_MIN_GAME_PORT, HOST_SHARES_PAD_BUCKETS, HOST_SHARES_SIGNING_CONTEXT,
     HOST_SHARES_VERSION_V1, HYBRID_SEAL_AAD_HASH_DOMAIN, HYBRID_SEAL_KDF_CONTEXT, HostShareEntry,
@@ -206,7 +203,7 @@ pub use crate::crypto::{
     MAX_DIRECTORY_RELAY_URL_BYTES, MAX_DIRECTORY_RELAY_URLS, MAX_RETIRED_HANDLES, MEMBER_ID_LEN,
     MemberProfile, MlKem768EncapsulationKey, MlKem768KeyPair,
     PAD_LEN_PREFIX_BYTES, ShareDefinition, SigAlg, SignedDirectorySnapshot, SignedHostShares,
-    WrapAlg, WrappedGmk, X25519PublicKey, X25519SecretKey, compute_key_commit,
+    StreamProto, WrapAlg, WrappedGmk, X25519PublicKey, X25519SecretKey, compute_key_commit,
     compute_owner_ek_hash, decrypt_directory, decrypt_directory_bytes, derive_host_shares_key,
     derive_pen_transport_key, encrypt_and_sign_host_shares, encrypt_directory,
     encrypt_directory_bytes, format_device_name_for_render, is_forbidden_display_char,

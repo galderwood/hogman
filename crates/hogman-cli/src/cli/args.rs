@@ -6,8 +6,6 @@ use std::path::PathBuf;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use url::Url;
 
-use crate::game_client::GameProtocol;
-
 use super::DEFAULT_PEN_APEX;
 
 const SHARE_AFTER_HELP: &str = "For persistent config and TLS pinning (tls_pin), use hogman.toml + hogman apply. For raw TCP/UDP ports or game servers, use hogman listen.";
@@ -1457,17 +1455,7 @@ pub enum CliGameProto {
     TcpAndUdp,
 }
 
-impl From<CliGameProto> for GameProtocol {
-    fn from(v: CliGameProto) -> Self {
-        match v {
-            CliGameProto::Tcp => Self::Tcp,
-            CliGameProto::Udp => Self::Udp,
-            CliGameProto::TcpAndUdp => Self::TcpAndUdp,
-        }
-    }
-}
-
-impl From<CliGameProto> for hogman_dag::GameProtocol {
+impl From<CliGameProto> for hogman_dag::StreamProto {
     fn from(v: CliGameProto) -> Self {
         match v {
             CliGameProto::Tcp => Self::Tcp,

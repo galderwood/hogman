@@ -3024,9 +3024,9 @@ impl TuiState {
                         hogman_dag::HostShareKind::Stream => {
                             format!("stream:{}:{}", s.host_pubkey_hex, s.share_slug)
                         }
-                        hogman_dag::HostShareKind::Web
-                        | hogman_dag::HostShareKind::Folder
-                        | hogman_dag::HostShareKind::Game => format!("share:{}", s.fqdn),
+                        hogman_dag::HostShareKind::Web | hogman_dag::HostShareKind::Folder => {
+                            format!("share:{}", s.fqdn)
+                        }
                     })
                     .collect()
             })

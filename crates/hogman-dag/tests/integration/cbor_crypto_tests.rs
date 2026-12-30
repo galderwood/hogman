@@ -798,7 +798,7 @@ fn cbor_map_golden_wire_parity() {
     use std::collections::BTreeSet;
     use hogman_dag::acme_proof::{FreshnessAttestation, KeyRotationProof, PenSlugBinding};
     use hogman_dag::crypto::{
-        GameProtocol, HostShareEntry, HostShareKind, HostSharesPayload, HybridKemPublicKey,
+        HostShareEntry, HostShareKind, HostSharesPayload, HybridKemPublicKey, StreamProto,
         HybridSealedBox, SigAlg, SignedHostShares, WrappedGmk, X25519SecretKey,
     };
     use hogman_dag::log::{
@@ -1026,16 +1026,16 @@ fn cbor_map_golden_wire_parity() {
         slug: "ssh-box".to_owned(),
         kind: HostShareKind::Stream,
         display_name: Some("SSH".to_owned()),
-        game_proto: None,
+        stream_proto: None,
         default_port: Some(2222),
         stream_http_identity: true,
         stream_allow_relay: true,
     };
-    let host_share_game = HostShareEntry {
+    let host_share_udp_stream = HostShareEntry {
         slug: "mc1".to_owned(),
-        kind: HostShareKind::Game,
+        kind: HostShareKind::Stream,
         display_name: None,
-        game_proto: Some(GameProtocol::TcpUdp),
+        stream_proto: Some(StreamProto::TcpUdp),
         default_port: Some(25565),
         stream_http_identity: false,
         stream_allow_relay: false,
@@ -1045,7 +1045,7 @@ fn cbor_map_golden_wire_parity() {
         host_pubkey: dev_pk,
         gmk_epoch: 1,
         shares_seq: 2,
-        shares: vec![host_share_game.clone(), host_share_stream.clone()],
+        shares: vec![host_share_udp_stream.clone(), host_share_stream.clone()],
     };
     let signed_host_shares = SignedHostShares {
         version: hogman_dag::crypto::HOST_SHARES_VERSION_V1,
@@ -1339,7 +1339,7 @@ fn cbor_map_golden_wire_parity() {
         capture("DirectorySnapshotBody", &dir_snap_body),
         capture("SignedDirectorySnapshot", &signed_dir_snap),
         capture("HostShareEntry(stream)", &host_share_stream),
-        capture("HostShareEntry(game)", &host_share_game),
+        capture("HostShareEntry(stream_udp)", &host_share_udp_stream),
         capture("HostSharesPayload", &host_shares_payload),
         capture("SignedHostShares", &signed_host_shares),
         capture("EncryptedRecoveryDk", &enc_rec_dk),
@@ -1414,8 +1414,8 @@ fn cbor_map_golden_wire_parity() {
         ("DirectorySnapshotBody", 173, "4b583087e558d6ac131fa274772e5e89d4ea27371ad3f3e6bcf960969a144891"),
         ("SignedDirectorySnapshot", 242, "56bc07493cdd42fe284488851ae9e4a6ccb015bff17cf3472395286cf2607e7f"),
         ("HostShareEntry(stream)", 25, "cdbb54412a455f4c4d0b4c270d1309e77d908444455099164f120e0758bdc918"),
-        ("HostShareEntry(game)", 14, "63e24e4d90aaca9d4f65f8732c521baf7f2638599d0ed0ab464902c5c725c1b3"),
-        ("HostSharesPayload", 116, "926c799d09c7a79c5f54319ec3260cb80d2292d203510260dd7e9a2a7373a23b"),
+        ("HostShareEntry(stream_udp)", 14, "7922ea0428a6748a36917403f08d429b305c648b950860283e8ac67b44c03abd"),
+        ("HostSharesPayload", 116, "5517bf9fe09025af0a26698c8407e168dcb1e3280f593d6556735f92e232e775"),
         ("SignedHostShares", 238, "4a6b358493f6f8d5b866e8ac04e5496df488918b895b8b00215e977d446107d0"),
         ("EncryptedRecoveryDk", 3696, "bcf6e58c99fe5a4e9a5f2604bb5223ae71fedae33bcc336c8155b865b2d7268c"),
         ("FreshnessAttestation", 158, "8e903c09187d783563f1e4f0ce816908b5aa90212f7911cf63bd7fd3c52aa667"),

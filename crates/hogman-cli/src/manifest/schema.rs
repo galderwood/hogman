@@ -194,8 +194,9 @@ impl<'de> Deserialize<'de> for AllowManifestValue {
 
 /// One persistent listener declaration under `[pens.<pen_slug>.listeners.<service>]`.
 ///
-/// Supports TCP (`ALPN_STREAM`, loopback TCP or absolute Unix socket), UDP (`ALPN_GAME`,
-/// loopback TCP/UDP only, direct-only), and TCP+UDP (`ALPN_GAME`, loopback only, direct-only).
+/// Supports TCP (`ALPN_STREAM`, loopback TCP or absolute Unix socket), UDP (`ALPN_STREAM`
+/// datagram mode, loopback only, direct-only), and TCP+UDP (`ALPN_STREAM` datagram + stream
+/// mode, loopback only, direct-only).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ListenerManifestEntry {

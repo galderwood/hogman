@@ -265,17 +265,12 @@ fn count_server_stream_services_local(
         .map_or(0, |entries| {
             entries
                 .iter()
-                .filter(|e| {
-                    matches!(
-                        e.kind,
-                        hogman_dag::HostShareKind::Stream | hogman_dag::HostShareKind::Game
-                    ) && e.validate().is_ok()
-                })
+                .filter(|e| e.kind == hogman_dag::HostShareKind::Stream && e.validate().is_ok())
                 .count()
         })
 }
 
-/// Collects strictly read-only Web/Folder/Game [`ShareStatusView`] entries for one pen
+/// Collects strictly read-only Web/Folder [`ShareStatusView`] entries for one pen
 /// (`resolve_effective_pen_shares` excluding `HostShareKind::Stream`, plus active non-orphaned
 /// `DirectorySnapshot.shares` with `grant_active: false`), never exposing `grant_id` or 64-hex
 /// `host_pubkey` (`#4665` §5, `#6101`).
@@ -314,7 +309,6 @@ pub(crate) fn collect_pen_shares_readonly(
             let (kind_str, url) = match route.kind {
                 HostShareKind::Web => ("web", Some(format!("https://{safe_fqdn}/"))),
                 HostShareKind::Folder => ("folder", Some(format!("https://{safe_fqdn}/"))),
-                HostShareKind::Game => ("game", None),
                 HostShareKind::Stream => continue,
             };
             let (host_device_name, host_handle) = lookup_host_identity(&route.host_pubkey);
@@ -379,7 +373,6 @@ pub(crate) fn collect_pen_shares_readonly(
             let (kind_str, url) = match kind {
                 HostShareKind::Web => ("web", Some(format!("https://{safe_fqdn}/"))),
                 HostShareKind::Folder => ("folder", Some(format!("https://{safe_fqdn}/"))),
-                HostShareKind::Game => ("game", None),
                 HostShareKind::Stream => continue,
             };
             let (host_device_name, host_handle) = lookup_host_identity(&def.host_pubkey);
@@ -2099,7 +2092,7 @@ mod tests {
                     slug: "app".to_owned(),
                     display_name: Some("App".to_owned()),
                     kind: hogman_dag::HostShareKind::Web,
-                    game_proto: None,
+                    stream_proto: None,
                     default_port: None,
                     stream_http_identity: false,
                     stream_allow_relay: false,
@@ -2186,7 +2179,7 @@ mod tests {
     #[test]
     fn status_renders_clickable_web_folder_urls_and_game_connect_without_secrets() {
         use hogman_dag::{
-            GameProtocol, HostShareEntry, IssueCertGrantOp, sign_acme_root_grant,
+            HostShareEntry, IssueCertGrantOp, StreamProto, sign_acme_root_grant,
         };
 
         let work = TempDirGuard::new("shares-urls");
@@ -2379,7 +2372,7 @@ mod tests {
                     slug: "photos".to_owned(),
                     display_name: Some("Photos".to_owned()),
                     kind: HostShareKind::Web,
-                    game_proto: None,
+                    stream_proto: None,
                     default_port: None,
                     stream_http_identity: false,
                     stream_allow_relay: false,
@@ -2388,7 +2381,7 @@ mod tests {
                     slug: "docs".to_owned(),
                     display_name: Some("Docs".to_owned()),
                     kind: HostShareKind::Folder,
-                    game_proto: None,
+                    stream_proto: None,
                     default_port: None,
                     stream_http_identity: false,
                     stream_allow_relay: false,
@@ -2396,8 +2389,8 @@ mod tests {
                 HostShareEntry {
                     slug: "mcraft".to_owned(),
                     display_name: Some("Minecraft".to_owned()),
-                    kind: HostShareKind::Game,
-                    game_proto: Some(GameProtocol::Tcp),
+                    kind: HostShareKind::Stream,
+                    stream_proto: Some(StreamProto::TcpUdp),
                     default_port: Some(25565),
                     stream_http_identity: false,
                     stream_allow_relay: false,
@@ -2406,7 +2399,7 @@ mod tests {
                     slug: "internalrpc".to_owned(),
                     display_name: Some("Internal RPC".to_owned()),
                     kind: HostShareKind::Stream,
-                    game_proto: None,
+                    stream_proto: None,
                     default_port: None,
                     stream_http_identity: true,
                     stream_allow_relay: false,
@@ -2745,7 +2738,7 @@ mod tests {
             slug: "plex".to_owned(),
             display_name: None,
             kind: HostShareKind::Web,
-            game_proto: None,
+            stream_proto: None,
             default_port: None,
             stream_http_identity: false,
             stream_allow_relay: false,

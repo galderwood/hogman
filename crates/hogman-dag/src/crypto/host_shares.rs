@@ -32,7 +32,7 @@ pub const HOST_SHARES_MAX_BYTES: usize = 32 * 1024;
 /// Maximum number of [`HostShareEntry`] items permitted inside a single [`HostSharesPayload`].
 pub const HOST_SHARES_MAX_ENTRIES: usize = 256;
 
-/// Minimum allowed `default_port` for `HostShareKind::Game` and `HostShareKind::Stream` entries
+/// Minimum allowed `default_port` for `HostShareKind::Stream` entries
 /// (`#4420`: unprivileged ports only).
 pub const HOST_SHARES_MIN_GAME_PORT: u16 = 1024;
 
@@ -51,29 +51,34 @@ pub const HOST_SHARES_AEAD_KEY_CONTEXT: &str = "hogman v2 2026 host shares aead"
 pub const HOST_SHARES_PAD_BUCKETS: &[usize] = &[512, 1024, 2048, 4096, 8192, 16384, 31744];
 
 /// Share kind published in a host's encrypted [`HostSharesPayload`].
+///
+/// Tag `3` was retired from legacy `HostShareKind::Game` (folded into [`HostShareKind::Stream`]
+/// with optional `stream_proto`) and MUST NEVER be reused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[repr(u8)]
 pub enum HostShareKind {
     Web = 1,
     Folder = 2,
-    Game = 3,
+    // Tag 3 retired (`HostShareKind::Game`); fails closed in `from_u8` and must never be reused.
     Stream = 4,
 }
 
 impl HostShareKind {
-    /// Canonical numeric CBOR tag (`1` = Web, `2` = Folder, `3` = Game, `4` = Stream).
+    /// Canonical numeric CBOR tag (`1` = Web, `2` = Folder, `4` = Stream; `3` retired).
     #[inline]
     pub const fn as_u8(self) -> u8 {
         self as u8
     }
 
-    /// Parses from canonical numeric tag, failing closed on unknown values.
+    /// Parses from canonical numeric tag, failing closed on retired (`3`) or unknown values.
     pub fn from_u8(v: u8) -> Result<Self> {
         match v {
             1 => Ok(Self::Web),
             2 => Ok(Self::Folder),
-            3 => Ok(Self::Game),
+            3 => Err(DagError::CanonicalCbor(
+                "HostShareKind tag 3 (retired Game) is not supported".to_owned(),
+            )),
             4 => Ok(Self::Stream),
             other => Err(DagError::CanonicalCbor(format!(
                 "unknown HostShareKind tag {other}"
@@ -87,20 +92,18 @@ impl HostShareKind {
         match self {
             Self::Web => "web",
             Self::Folder => "folder",
-            Self::Game => "game",
             Self::Stream => "stream",
         }
     }
 
-    /// Strictly parses lowercase share kind (`"web"`, `"folder"`, `"game"`, or `"stream"`).
+    /// Strictly parses lowercase share kind (`"web"`, `"folder"`, or `"stream"`).
     pub fn parse_strict(raw: &str) -> Result<Self> {
         match raw {
             "web" => Ok(Self::Web),
             "folder" => Ok(Self::Folder),
-            "game" => Ok(Self::Game),
             "stream" => Ok(Self::Stream),
             other => Err(DagError::CanonicalCbor(format!(
-                "unknown HostShareKind {other:?} (expected web, folder, game, or stream)"
+                "unknown HostShareKind {other:?} (expected web, folder, or stream)"
             ))),
         }
     }
@@ -110,7 +113,7 @@ impl HostShareKind {
     pub const fn requires_cert_grant(self) -> bool {
         match self {
             Self::Web | Self::Folder => true,
-            Self::Game | Self::Stream => false,
+            Self::Stream => false,
         }
     }
 
@@ -119,7 +122,7 @@ impl HostShareKind {
     pub const fn has_https_url(self) -> bool {
         match self {
             Self::Web | Self::Folder => true,
-            Self::Game | Self::Stream => false,
+            Self::Stream => false,
         }
     }
 }
@@ -140,17 +143,21 @@ impl CborField for HostShareKind {
     }
 }
 
-/// Transport protocol for a [`HostShareKind::Game`] share entry (never coerced on unknown values).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+/// Canonical transport protocol for a [`HostShareKind::Stream`] listener or share entry
+/// (never coerced on unknown values).
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 #[repr(u8)]
-pub enum GameProtocol {
+pub enum StreamProto {
+    #[default]
     Tcp = 1,
     Udp = 2,
     TcpUdp = 3,
 }
 
-impl GameProtocol {
+impl StreamProto {
     /// Canonical numeric CBOR tag (`1` = Tcp, `2` = Udp, `3` = TcpUdp).
     #[inline]
     pub const fn as_u8(self) -> u8 {
@@ -164,12 +171,12 @@ impl GameProtocol {
             2 => Ok(Self::Udp),
             3 => Ok(Self::TcpUdp),
             other => Err(DagError::CanonicalCbor(format!(
-                "unknown GameProtocol tag {other}"
+                "unknown StreamProto tag {other}"
             ))),
         }
     }
 
-    /// Canonical lowercase string representation.
+    /// Canonical lowercase string representation (`"tcp"`, `"udp"`, or `"tcp_udp"`).
     #[inline]
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -179,16 +186,34 @@ impl GameProtocol {
         }
     }
 
-    /// Strictly parses lowercase game protocol (`"tcp"`, `"udp"`, or `"tcp_udp"`).
+    /// Strictly parses lowercase stream protocol (`"tcp"`, `"udp"`, or `"tcp_udp"`).
     pub fn parse_strict(raw: &str) -> Result<Self> {
         match raw {
             "tcp" => Ok(Self::Tcp),
             "udp" => Ok(Self::Udp),
             "tcp_udp" => Ok(Self::TcpUdp),
             other => Err(DagError::CanonicalCbor(format!(
-                "unknown GameProtocol {other:?} (expected tcp, udp, or tcp_udp)"
+                "unknown StreamProto {other:?} (expected tcp, udp, or tcp_udp)"
             ))),
         }
+    }
+
+    /// Returns `true` iff this protocol permits TCP streams (`Tcp` or `TcpUdp`).
+    #[inline]
+    pub const fn allows_tcp(self) -> bool {
+        matches!(self, Self::Tcp | Self::TcpUdp)
+    }
+
+    /// Returns `true` iff this protocol permits framed UDP datagrams (`Udp` or `TcpUdp`).
+    #[inline]
+    pub const fn allows_udp(self) -> bool {
+        matches!(self, Self::Udp | Self::TcpUdp)
+    }
+}
+
+impl std::fmt::Display for StreamProto {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -206,21 +231,39 @@ pub struct HostShareEntry {
     pub kind: HostShareKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_name: Option<String>,
+    /// Optional non-TCP protocol for [`HostShareKind::Stream`] (CBOR key `4`):
+    /// omitted (`None`) means `StreamProto::Tcp` (explicit `Some(StreamProto::Tcp)` / `1` is
+    /// rejected fail-closed for canonical uniqueness); `Some(Udp)` = `2`; `Some(TcpUdp)` = `3`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub game_proto: Option<GameProtocol>,
+    pub stream_proto: Option<StreamProto>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_port: Option<u16>,
-    /// Display-only hint for [`HostShareKind::Stream`]: whether listener uses `--http-identity`.
-    /// Omitted on the wire when `false` (CBOR key `6`; explicit `false` rejected fail-closed).
+    /// Display-only hint for TCP-only [`HostShareKind::Stream`]: whether listener uses
+    /// `--http-identity`. Omitted on the wire when `false` (CBOR key `6`; explicit `false`
+    /// rejected fail-closed; forbidden on non-TCP streams and `Web`/`Folder`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub stream_http_identity: bool,
-    /// Display-only hint for [`HostShareKind::Stream`]: whether listener permits `--allow-relay`.
-    /// Omitted on the wire when `false` (CBOR key `7`; explicit `false` rejected fail-closed).
+    /// Display-only hint for TCP-only [`HostShareKind::Stream`]: whether listener permits
+    /// `--allow-relay`. Omitted on the wire when `false` (CBOR key `7`; explicit `false`
+    /// rejected fail-closed; forbidden on non-TCP streams and `Web`/`Folder`).
     #[serde(default, skip_serializing_if = "is_false")]
     pub stream_allow_relay: bool,
 }
 
 impl HostShareEntry {
+    /// Returns the effective [`StreamProto`] for [`HostShareKind::Stream`] entries
+    /// (`None` => [`StreamProto::Tcp`]), or `None` for `Web`/`Folder`.
+    #[inline]
+    pub const fn effective_stream_proto(&self) -> Option<StreamProto> {
+        match self.kind {
+            HostShareKind::Stream => Some(match self.stream_proto {
+                Some(proto) => proto,
+                None => StreamProto::Tcp,
+            }),
+            HostShareKind::Web | HostShareKind::Folder => None,
+        }
+    }
+
     /// Strictly validates slug grammar, display string safety, and kind-specific field invariants.
     pub fn validate(&self) -> Result<()> {
         validate_share_slug(&self.slug)?;
@@ -228,34 +271,10 @@ impl HostShareEntry {
             validate_directory_display_str("host_share.display_name", dn)?;
         }
         match self.kind {
-            HostShareKind::Game => {
-                if self.game_proto.is_none() {
-                    return Err(DagError::CanonicalCbor(
-                        "HostShareEntry kind=game requires game_proto".to_owned(),
-                    ));
-                }
-                if let Some(port) = self.default_port
-                    && port < HOST_SHARES_MIN_GAME_PORT
-                {
-                    return Err(DagError::CanonicalCbor(format!(
-                        "HostShareEntry default_port {port} must be >= {HOST_SHARES_MIN_GAME_PORT}"
-                    )));
-                }
-                if self.stream_http_identity {
-                    return Err(DagError::CanonicalCbor(
-                        "HostShareEntry stream_http_identity is forbidden for kind=game".to_owned(),
-                    ));
-                }
-                if self.stream_allow_relay {
-                    return Err(DagError::CanonicalCbor(
-                        "HostShareEntry stream_allow_relay is forbidden for kind=game".to_owned(),
-                    ));
-                }
-            }
             HostShareKind::Web | HostShareKind::Folder => {
-                if self.game_proto.is_some() {
+                if self.stream_proto.is_some() {
                     return Err(DagError::CanonicalCbor(format!(
-                        "HostShareEntry game_proto is forbidden for kind={}",
+                        "HostShareEntry stream_proto is forbidden for kind={}",
                         self.kind.as_str()
                     )));
                 }
@@ -279,10 +298,25 @@ impl HostShareEntry {
                 }
             }
             HostShareKind::Stream => {
-                if self.game_proto.is_some() {
+                if self.stream_proto == Some(StreamProto::Tcp) {
                     return Err(DagError::CanonicalCbor(
-                        "HostShareEntry game_proto is forbidden for kind=stream".to_owned(),
+                        "HostShareEntry stream_proto must be omitted for tcp (explicit 1 is rejected for canonical uniqueness)"
+                            .to_owned(),
                     ));
+                }
+                if self.stream_proto.is_some() {
+                    if self.stream_http_identity {
+                        return Err(DagError::CanonicalCbor(
+                            "HostShareEntry stream_http_identity is forbidden for non-TCP streams"
+                                .to_owned(),
+                        ));
+                    }
+                    if self.stream_allow_relay {
+                        return Err(DagError::CanonicalCbor(
+                            "HostShareEntry stream_allow_relay is forbidden for non-TCP streams"
+                                .to_owned(),
+                        ));
+                    }
                 }
                 if let Some(port) = self.default_port
                     && port < HOST_SHARES_MIN_GAME_PORT
@@ -297,7 +331,7 @@ impl HostShareEntry {
     }
 }
 
-impl CborField for GameProtocol {
+impl CborField for StreamProto {
     #[inline]
     fn to_cbor_field(&self) -> Result<Value> {
         Ok(cbor_u64(u64::from(self.as_u8())))
@@ -307,7 +341,7 @@ impl CborField for GameProtocol {
     fn from_cbor_field(value: &Value) -> Result<Self> {
         let tag = expect_u64(value)?;
         let tag_u8 = u8::try_from(tag).map_err(|_| {
-            DagError::CanonicalCbor(format!("GameProtocol tag {tag} out of u8 range"))
+            DagError::CanonicalCbor(format!("StreamProto tag {tag} out of u8 range"))
         })?;
         Self::from_u8(tag_u8)
     }
@@ -317,7 +351,7 @@ crate::cbor_map!(HostShareEntry, validate = Self::validate {
     0 => slug,
     2 => kind,
     3 => opt display_name,
-    4 => opt game_proto,
+    4 => opt stream_proto,
     5 => opt default_port,
     6 => flag_true stream_http_identity,
     7 => flag_true stream_allow_relay,

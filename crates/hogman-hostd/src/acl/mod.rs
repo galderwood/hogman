@@ -19,11 +19,10 @@ use std::collections::HashSet;
 
 use hogman_dag::Ed25519PublicKey;
 
-/// Peer authorization policy for a hosted TCP (`ALPN_STREAM`) or UDP/TCP+UDP (`ALPN_GAME`)
-/// listener.
+/// Peer authorization policy for a hosted `ALPN_STREAM` (TCP, UDP, or TCP+UDP) listener.
 ///
 /// Hard security invariants (enforced across CLI, manifest validation, `streams.json`,
-/// `stream_host.rs`, and `game_host.rs`):
+/// and `stream_host.rs`):
 /// - [`AllowedPeers::AllPenMembers`] is unconditionally forbidden on `< 1024` / D-92 sensitive
 ///   ports and whenever `http_identity == true`.
 /// - [`AllowedPeers::Explicit`] is default-deny and must contain `1..=128` valid Ed25519 keys.

@@ -36,7 +36,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::Component;
 use std::path::{Path, PathBuf};
 
-use hogman_dag::GameProtocol;
+use hogman_dag::StreamProto;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::{Host, Url};
@@ -663,13 +663,13 @@ pub fn validate_game_backend_addr(
     Ok(SocketAddr::new(canonical_ip, port))
 }
 
-/// Strictly validates a Direct-Only Game share backend (`<ip>:<port>` or `localhost:<port>`)
-/// paired with a [`GameProtocol`] against D-92 port restrictions and [`TargetValidationPolicy`].
+/// Strictly validates a Direct-Only Game/UDP stream backend (`<ip>:<port>` or `localhost:<port>`)
+/// paired with a [`StreamProto`] against D-92 port restrictions and [`TargetValidationPolicy`].
 pub fn validate_game_target(
-    proto: GameProtocol,
+    proto: StreamProto,
     backend_addr: &str,
     policy: &TargetValidationPolicy,
-) -> std::result::Result<(GameProtocol, SocketAddr), TargetValidationError> {
+) -> std::result::Result<(StreamProto, SocketAddr), TargetValidationError> {
     let addr = validate_game_backend_addr(backend_addr, policy)?;
     Ok((proto, addr))
 }
@@ -1825,14 +1825,14 @@ mod tests {
         let policy = TargetValidationPolicy::with_forbidden_self_ports([25566]);
 
         let allowed = [
-            (GameProtocol::Tcp, "127.0.0.1:25565", "127.0.0.1:25565"),
-            (GameProtocol::Udp, "[::1]:2456", "[::1]:2456"),
-            (GameProtocol::TcpUdp, "localhost:25565", "127.0.0.1:25565"),
-            (GameProtocol::Tcp, "10.0.0.5:25565", "10.0.0.5:25565"),
-            (GameProtocol::Udp, "172.16.0.5:7777", "172.16.0.5:7777"),
-            (GameProtocol::TcpUdp, "192.168.1.20:27015", "192.168.1.20:27015"),
-            (GameProtocol::Tcp, "[fd00::1]:25565", "[fd00::1]:25565"),
-            (GameProtocol::Tcp, "[::ffff:127.0.0.1]:25565", "127.0.0.1:25565"),
+            (StreamProto::Tcp, "127.0.0.1:25565", "127.0.0.1:25565"),
+            (StreamProto::Udp, "[::1]:2456", "[::1]:2456"),
+            (StreamProto::TcpUdp, "localhost:25565", "127.0.0.1:25565"),
+            (StreamProto::Tcp, "10.0.0.5:25565", "10.0.0.5:25565"),
+            (StreamProto::Udp, "172.16.0.5:7777", "172.16.0.5:7777"),
+            (StreamProto::TcpUdp, "192.168.1.20:27015", "192.168.1.20:27015"),
+            (StreamProto::Tcp, "[fd00::1]:25565", "[fd00::1]:25565"),
+            (StreamProto::Tcp, "[::ffff:127.0.0.1]:25565", "127.0.0.1:25565"),
         ];
         for (proto, addr, expected_addr) in allowed {
             let (got_proto, got_addr) = validate_game_target(proto, addr, &policy)
@@ -1872,7 +1872,7 @@ mod tests {
             "localhost:+25565",
         ] {
             assert!(
-                validate_game_target(GameProtocol::Tcp, bad_addr, &policy).is_err(),
+                validate_game_target(StreamProto::Tcp, bad_addr, &policy).is_err(),
                 "game target {bad_addr:?} must be refused"
             );
         }
@@ -1903,11 +1903,11 @@ mod tests {
             "192.168.1.50:7843",
             "[fd00::1]:7843",
         ] {
-            assert!(validate_game_target(GameProtocol::Udp, blocked_game, &wildcard_policy).is_err());
+            assert!(validate_game_target(StreamProto::Udp, blocked_game, &wildcard_policy).is_err());
         }
         assert!(validate_web_target("http://192.168.1.50:8080", &wildcard_policy).is_ok());
         assert!(validate_web_target("http://[fd00::1]:8080", &wildcard_policy).is_ok());
-        assert!(validate_game_target(GameProtocol::Udp, "192.168.1.50:25565", &wildcard_policy).is_ok());
+        assert!(validate_game_target(StreamProto::Udp, "192.168.1.50:25565", &wildcard_policy).is_ok());
     }
 
     #[cfg(unix)]

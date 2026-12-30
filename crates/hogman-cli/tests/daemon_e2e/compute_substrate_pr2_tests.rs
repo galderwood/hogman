@@ -34,11 +34,11 @@ use tokio_util::sync::CancellationToken;
 
 use hogman_cli::daemon::{
     API_DIAL_PRE_ACK_PIPELINING_MESSAGE, API_DIAL_UNIFORM_DENIED_MESSAGE, DaemonConfig,
-    DaemonEvent, DaemonIpcRequest, DaemonRuntime, GameProtocolIpc,
-    connect_stream_listen_via_daemon_ipc, default_api_dial_socket_path, default_api_socket_dir,
-    default_api_socket_path, default_ipc_socket_path, developer_api_config_path,
+    DaemonEvent, DaemonIpcRequest, DaemonRuntime, connect_stream_listen_via_daemon_ipc,
+    default_api_dial_socket_path, default_api_socket_dir, default_api_socket_path,
+    default_ipc_socket_path, developer_api_config_path,
 };
-use hogman_dag::{Ed25519PublicKey, GroupId};
+use hogman_dag::{Ed25519PublicKey, GroupId, StreamProto};
 
 use common::mock_registry::MockRegistry;
 
@@ -782,9 +782,9 @@ async fn pr2_e2e_dial_sock_pooled_streams_http_identity_banner_anti_oracle_and_p
         &DaemonIpcRequest::StreamListen {
             group_id_hex: gid.to_hex(),
             service: "echo-direct".to_owned(),
-            target_tcp: Some(banner_addr),
+            target_addr: Some(banner_addr),
             target_unix: None,
-            proto: GameProtocolIpc::Tcp,
+            proto: StreamProto::Tcp,
             allow_all: false,
             allowed_peer_ids_hex: vec![bob_pk.to_hex()],
             direct_only: true,
@@ -799,9 +799,9 @@ async fn pr2_e2e_dial_sock_pooled_streams_http_identity_banner_anti_oracle_and_p
         &DaemonIpcRequest::StreamListen {
             group_id_hex: gid.to_hex(),
             service: "http-svc".to_owned(),
-            target_tcp: Some(http_addr),
+            target_addr: Some(http_addr),
             target_unix: None,
-            proto: GameProtocolIpc::Tcp,
+            proto: StreamProto::Tcp,
             allow_all: false,
             allowed_peer_ids_hex: vec![bob_pk.to_hex()],
             direct_only: true,
@@ -816,9 +816,9 @@ async fn pr2_e2e_dial_sock_pooled_streams_http_identity_banner_anti_oracle_and_p
         &DaemonIpcRequest::StreamListen {
             group_id_hex: gid.to_hex(),
             service: "relay-svc".to_owned(),
-            target_tcp: Some(relay_addr),
+            target_addr: Some(relay_addr),
             target_unix: None,
-            proto: GameProtocolIpc::Tcp,
+            proto: StreamProto::Tcp,
             allow_all: false,
             allowed_peer_ids_hex: vec![bob_pk.to_hex()],
             direct_only: false,
@@ -833,9 +833,9 @@ async fn pr2_e2e_dial_sock_pooled_streams_http_identity_banner_anti_oracle_and_p
         &DaemonIpcRequest::StreamListen {
             group_id_hex: gid.to_hex(),
             service: "private-svc".to_owned(),
-            target_tcp: Some(relay_addr),
+            target_addr: Some(relay_addr),
             target_unix: None,
-            proto: GameProtocolIpc::Tcp,
+            proto: StreamProto::Tcp,
             allow_all: false,
             allowed_peer_ids_hex: vec![eve_pk.to_hex()],
             direct_only: true,
@@ -1164,9 +1164,9 @@ async fn pr2_e2e_mid_stream_and_mid_connect_revocation_teardown_and_is_host_even
         &DaemonIpcRequest::StreamListen {
             group_id_hex: gid.to_hex(),
             service: "ollama".to_owned(),
-            target_tcp: Some(echo_addr),
+            target_addr: Some(echo_addr),
             target_unix: None,
-            proto: GameProtocolIpc::Tcp,
+            proto: StreamProto::Tcp,
             allow_all: false,
             allowed_peer_ids_hex: vec![router_pk.to_hex()],
             direct_only: true,

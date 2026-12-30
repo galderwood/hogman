@@ -42,7 +42,6 @@ const DAEMON_ACQUIRE_RETRY_DELAY: Duration = Duration::from_millis(20);
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DaemonLockHolder {
     Daemon,
-    StandaloneGameConnect,
     StandaloneStream,
 }
 
@@ -50,7 +49,6 @@ impl DaemonLockHolder {
     const fn label(self) -> &'static [u8] {
         match self {
             Self::Daemon => b"daemon\n",
-            Self::StandaloneGameConnect => b"game-connect\n",
             Self::StandaloneStream => b"stream\n",
         }
     }
@@ -58,7 +56,6 @@ impl DaemonLockHolder {
     fn parse(raw: &str) -> Option<Self> {
         match raw.trim() {
             "daemon" => Some(Self::Daemon),
-            "game-connect" => Some(Self::StandaloneGameConnect),
             "stream" => Some(Self::StandaloneStream),
             _ => None,
         }
@@ -83,8 +80,8 @@ fn read_lock_holder(file: &File) -> Option<DaemonLockHolder> {
     DaemonLockHolder::parse(text)
 }
 
-/// Exclusive cross-process advisory file lock held by a running [`super::DaemonRuntime`]
-/// or standalone `hogman game connect` session on `<state_dir>/daemon.lock`
+/// Exclusive cross-process advisory file lock held by a running `DaemonRuntime`
+/// or standalone `hogman listen` / `hogman connect` session on `<state_dir>/daemon.lock`
 /// (`O_NOFOLLOW`, `0600` on Unix, regular-file & same-UID verified).
 ///
 /// The lock file inode is intentionally NOT unlinked on drop to avoid flock inode-swap races.
@@ -115,10 +112,6 @@ impl DaemonLockGuard {
             }
         }
         match last_holder {
-            Some(DaemonLockHolder::StandaloneGameConnect) => bail!(
-                "a standalone `hogman game connect` session is already running for state directory {} (stop it before starting `hogman daemon`, or start `hogman daemon` first to share its pen endpoint)",
-                state_dir.display()
-            ),
             Some(DaemonLockHolder::StandaloneStream) => bail!(
                 "a standalone `hogman listen` or `hogman connect` session is already running for state directory {} (stop it before starting `hogman daemon`, or start `hogman daemon` first to share its pen endpoint)",
                 state_dir.display()
@@ -135,22 +128,7 @@ impl DaemonLockGuard {
     }
 
     /// Attempts to acquire the exclusive non-blocking lock on `<state_dir>/daemon.lock` for a
-    /// standalone `hogman game connect` session.
-    ///
-    /// - Returns `Ok(Some(guard))` if the lock was acquired (caller MUST hold `guard` until its
-    ///   standalone `ManagedPenEndpoint` has shut down).
-    /// - Returns `Ok(None)` ONLY when another process already holds `daemon.lock` (`WouldBlock`),
-    ///   signaling the caller to coordinate over `ipc.sock` fail-closed.
-    /// - Returns `Err(...)` on any symlink, non-regular file, ownership, permission, or I/O error.
-    pub fn try_acquire_for_standalone_game(state_dir: &Path) -> anyhow::Result<Option<Self>> {
-        match Self::try_acquire_with_holder(state_dir, DaemonLockHolder::StandaloneGameConnect)? {
-            Ok(guard) => Ok(Some(guard)),
-            Err(_holder) => Ok(None),
-        }
-    }
-
-    /// Attempts to acquire the exclusive non-blocking lock on `<state_dir>/daemon.lock` for a
-    /// standalone `hogman listen` or `hogman dial` session.
+    /// standalone `hogman listen` or `hogman connect` session.
     ///
     /// - Returns `Ok(Some(guard))` if the lock was acquired (caller MUST hold `guard` until its
     ///   standalone `ManagedPenEndpoint` has shut down).
@@ -272,8 +250,7 @@ pub fn is_daemon_lock_held(state_dir: &Path) -> bool {
 }
 
 /// Returns `true` when `<state_dir>/daemon.lock` is actively held by `hogman daemon`
-/// (specifically holder `Daemon`, NOT a standalone `hogman game connect` or `hogman listen`/
-/// `dial` session).
+/// (specifically holder `Daemon`, NOT a standalone `hogman listen`/`connect` session).
 ///
 /// Fails closed (returns `false`) when `daemon.lock` is missing, unlocked, unreadable,
 /// or fails symlink/regular-file/UID checks. On non-Unix platforms where mandatory file
@@ -609,24 +586,24 @@ mod tests {
     }
 
     #[test]
-    fn standalone_game_lock_blocks_daemon_with_clear_error_and_vice_versa() {
-        let dir = temp_dir("game-lock");
+    fn standalone_stream_lock_blocks_daemon_with_clear_error_and_vice_versa() {
+        let dir = temp_dir("stream-lock");
         assert!(!is_daemon_lock_held(&dir));
 
-        // Order 1: standalone game connect acquires first -> daemon fails closed naming it,
-        // and a second standalone game connect sees WouldBlock (Ok(None)).
-        let game_guard = DaemonLockGuard::try_acquire_for_standalone_game(&dir)
-            .expect("standalone game lock acquire")
+        // Order 1: standalone stream session acquires first -> daemon fails closed naming it,
+        // and a second standalone session sees WouldBlock (Ok(None)).
+        let stream_guard = DaemonLockGuard::try_acquire_for_standalone_stream(&dir)
+            .expect("standalone stream lock acquire")
             .expect("lock should be free");
         assert!(is_daemon_lock_held(&dir));
 
         let daemon_err = DaemonLockGuard::acquire(&dir)
-            .expect_err("daemon start must fail closed while standalone game connect holds lock");
+            .expect_err("daemon start must fail closed while standalone stream session holds lock");
         let err_msg = daemon_err.to_string();
         #[cfg(unix)]
         assert!(
-            err_msg.contains("standalone `hogman game connect` session"),
-            "daemon error must name standalone game session, got: {err_msg}"
+            err_msg.contains("standalone `hogman listen` or `hogman connect` session"),
+            "daemon error must name standalone stream session, got: {err_msg}"
         );
         #[cfg(not(unix))]
         assert!(
@@ -635,35 +612,35 @@ mod tests {
         );
 
         assert!(
-            DaemonLockGuard::try_acquire_for_standalone_game(&dir)
+            DaemonLockGuard::try_acquire_for_standalone_stream(&dir)
                 .expect("second standalone try_acquire returns Ok(None)")
                 .is_none(),
-            "second standalone game connect must observe WouldBlock"
+            "second standalone stream session must observe WouldBlock"
         );
 
-        drop(game_guard);
+        drop(stream_guard);
         assert!(!is_daemon_lock_held(&dir));
 
-        // Order 2: daemon acquires first -> standalone game connect observes Ok(None) (signals
+        // Order 2: daemon acquires first -> standalone stream session observes Ok(None) (signals
         // ipc.sock coordination) instead of binding a second endpoint.
         let daemon_guard = DaemonLockGuard::acquire(&dir).expect("daemon lock acquire after drop");
         assert!(
-            DaemonLockGuard::try_acquire_for_standalone_game(&dir)
+            DaemonLockGuard::try_acquire_for_standalone_stream(&dir)
                 .expect("standalone try_acquire while daemon holds lock")
                 .is_none(),
-            "standalone game connect must yield to running daemon"
+            "standalone stream session must yield to running daemon"
         );
         drop(daemon_guard);
 
         // Security invariant: symlink daemon.lock returns Err (never Ok(None)).
         #[cfg(unix)]
         {
-            let sym_dir = temp_dir("game-lock-sym");
+            let sym_dir = temp_dir("stream-lock-sym");
             let victim = sym_dir.join("victim.txt");
             std::fs::write(&victim, b"keep").unwrap();
             std::os::unix::fs::symlink(&victim, sym_dir.join(DAEMON_LOCK_FILE_NAME)).unwrap();
             assert!(
-                DaemonLockGuard::try_acquire_for_standalone_game(&sym_dir).is_err(),
+                DaemonLockGuard::try_acquire_for_standalone_stream(&sym_dir).is_err(),
                 "symlink daemon.lock must fail closed with Err, not Ok(None)"
             );
             assert_eq!(std::fs::read(&victim).unwrap(), b"keep");
@@ -682,16 +659,6 @@ mod tests {
         assert!(is_daemon_running(&dir));
         drop(daemon_guard);
         assert!(!is_daemon_running(&dir));
-
-        let game_guard = DaemonLockGuard::try_acquire_for_standalone_game(&dir)
-            .expect("acquire standalone game lock")
-            .expect("lock free");
-        #[cfg(unix)]
-        assert!(
-            !is_daemon_running(&dir),
-            "StandaloneGameConnect holder must NOT be reported as running hogman daemon"
-        );
-        drop(game_guard);
 
         let stream_guard = DaemonLockGuard::try_acquire_for_standalone_stream(&dir)
             .expect("acquire standalone stream lock")

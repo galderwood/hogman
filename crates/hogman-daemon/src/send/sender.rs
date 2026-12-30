@@ -29,7 +29,7 @@ use tokio_util::sync::CancellationToken;
 
 use hogman_dag::GroupId;
 use hogman_net::endpoint::ManagedPenEndpoint;
-use hogman_net::game::DirectLossReason;
+use hogman_net::direct::DirectLossReason;
 use hogman_net::send::{
     AbortReason, ChunkHeader, DeclineReason, DoneStatus, MAX_FILES_PER_TRANSFER,
     MAX_MANIFEST_BYTES, MAX_TOTAL_TRANSFER_BYTES, ManifestEntry, OfferDecision, ResumeCursor,

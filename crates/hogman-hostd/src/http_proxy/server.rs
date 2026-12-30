@@ -7,7 +7,7 @@ use std::time::Duration;
 use arc_swap::ArcSwap;
 use dashmap::DashMap;
 use hogman_dag::Ed25519PublicKey;
-use hogman_net::game::{DIRECT_BARRIER_TIMEOUT, WEB_DIRECT_ONLY_STOP_CODE};
+use hogman_net::direct::{DIRECT_BARRIER_TIMEOUT, WEB_DIRECT_ONLY_STOP_CODE};
 use hogman_net::preamble::WebStreamPreamble;
 use hogman_net::transport::{NetRecvStream, NetSendStream};
 use http::{Request, Response, StatusCode, Version};
@@ -506,7 +506,7 @@ impl HttpProxyServer {
 
     /// Registers a locally configured HTTP/HTTPS/Unix/StaticFolder share route.
     ///
-    /// Game shares are ignored here (handled by `game_host.rs`).
+    /// Stream listeners (TCP/UDP/TCP+UDP) are handled by `stream_host.rs` and ignored here.
     pub fn register_share(&self, share: &ShareConfig) -> Result<()> {
         let default_folder_policy = crate::config::TargetValidationPolicy::default();
         let Some((fqdn, route)) =

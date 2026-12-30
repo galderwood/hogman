@@ -17,7 +17,7 @@
 //! - Zero `\x1b` bytes are ever written into Ratatui `Buffer` cells.
 //! - Post-draw OSC 8 hyperlinks are emitted ONLY for validated Web/Folder `https://<fqdn>` URLs
 //!   when un-truncated, visible in the viewport, and `state.modal.is_none()` — NEVER for
-//!   `HostShareKind::Game`.
+//!   `HostShareKind::Stream`.
 //! - 6-digit SAS verification codes are strictly hidden in passive list & detail views (`B1`) and
 //!   rendered ONLY inside [`super::state::ModalState::ApproveKnock`].
 //! - `NO_COLOR` (`Theme::monochrome()`) emits zero `Color::Rgb` values.

@@ -5,7 +5,7 @@
 //! - Read-only Native Messaging host (`u32 LE` framing + `0600` Unix socket ownership +
 //!   mutation rejection + insecure-mode/symlink rejection)
 //! - Static 1-line PAC exact-suffix routing
-//! - Direct-only `GameClientTunnel` TCP + 1300 B fragmented UDP over loopback `iroh` endpoints
+//! - Direct-only `StreamUdpTunnel` TCP + 1300 B fragmented UDP over loopback `ALPN_STREAM` endpoints
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -27,8 +27,8 @@ use hogman_daemon::blind_proxy::{
     BlindConnectProxy, BlindProxyConfig, BlindProxyError, BoxedPenTunnelStream, DialFuture,
     PenTunnelDialer,
 };
-use hogman_daemon::game_client::{
-    DEFAULT_UDP_CLIENT_IDLE_TIMEOUT, GameClientTunnel, GameProtocol, GameTunnelConfig,
+use hogman_daemon::stream_forward::{
+    DEFAULT_UDP_CLIENT_IDLE_TIMEOUT, StreamUdpTunnel, StreamUdpTunnelConfig,
 };
 #[cfg(unix)]
 use hogman_daemon::native_host::{
@@ -36,8 +36,13 @@ use hogman_daemon::native_host::{
     run_native_host_loop, write_native_frame,
 };
 use hogman_dag::names::ShareLabel;
+use hogman_dag::{ALPN_STREAM, StreamProto};
+use hogman_net::direct::DIRECT_BARRIER_TIMEOUT;
 use hogman_net::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
-use hogman_net::game::{UdpFragmenter, UdpReassembler, enforce_server_direct_only};
+use hogman_net::stream::{
+    StreamBindAck, StreamBindMode, StreamBindPreamble, UdpFragmenter, UdpReassembler,
+    enforce_stream_direct_only, server_stream_transport_config,
+};
 
 /// Builds a synthetic TLS 1.3 `ClientHello` handshake payload >= `min_handshake_len` bytes
 /// (simulating a >= 2.4 KiB post-quantum `ClientHello` with SNI = `sni` and a valid TLS
@@ -627,12 +632,13 @@ assert.equal(FindProxyForURL("https://example.com/", "example.com"), "DIRECT");
 }
 
 #[tokio::test]
-async fn gate3_game_client_tunnel_direct_only_tcp_and_1300b_fragmented_udp_loopback() {
+async fn gate3_stream_udp_tunnel_direct_only_tcp_and_1300b_fragmented_udp_loopback() {
     hogman_net::ensure_crypto_provider();
 
     let pen_id = [0x42u8; 32];
     let mut host_cfg = PenEndpointConfig::new(pen_id, [0x11u8; 32], Vec::new());
     host_cfg.allow_relay_disabled = true;
+    host_cfg.alpns = vec![ALPN_STREAM.to_vec()];
     host_cfg.bind_addrs = vec![SocketAddr::from((Ipv4Addr::LOCALHOST, 0))];
     let host_ep = ManagedPenEndpoint::bind(host_cfg)
         .await
@@ -646,26 +652,38 @@ async fn gate3_game_client_tunnel_direct_only_tcp_and_1300b_fragmented_udp_loopb
         .expect("bind client endpoint");
 
     let host_addr = host_ep.local_addr();
+    let host_udp_cfg = Arc::new(
+        host_ep
+            .endpoint()
+            .create_server_config_builder(vec![ALPN_STREAM.to_vec()])
+            .set_transport_config(server_stream_transport_config(false, true))
+            .build(),
+    );
 
-    // Host accepts ALPN_GAME connection, enforces server-side Direct-Only barrier, and
-    // echoes both TCP bi-streams and 6-byte fragmented UDP datagrams back.
+    // Host accepts unified ALPN_STREAM connection with datagrams enabled, enforces server-side
+    // Direct-Only barrier, and echoes both TCP bi-streams and 6-byte fragmented UDP datagrams back.
     let host_ep_clone = host_ep.clone();
     let host_task = tokio::spawn(async move {
         let incoming = host_ep_clone.endpoint().accept().await.expect("incoming");
-        let conn = incoming.await.expect("accept conn");
-        enforce_server_direct_only(&conn)
+        let conn = incoming
+            .accept_with(host_udp_cfg)
+            .expect("accept_with udp transport")
+            .await
+            .expect("accept conn");
+        enforce_stream_direct_only(&conn, DIRECT_BARRIER_TIMEOUT)
             .await
             .expect("host direct-only barrier");
 
-        // Read & acknowledge the HGMG GameBindPreamble control stream (matching hogman-hostd).
+        // Read & acknowledge the HGMS StreamBindPreamble (UdpDatagram) control stream (matching hogman-hostd).
         {
             let (mut ack_send, mut bind_recv) = conn.accept_bi().await.expect("bind stream");
-            let bind = hogman_net::preamble::GameBindPreamble::read_from(&mut bind_recv)
+            let bind = StreamBindPreamble::read_from(&mut bind_recv)
                 .await
-                .expect("read HGMG bind preamble");
-            assert_eq!(bind.share_fqdn, "valheim--myfarm.pens.example");
-            ack_send
-                .write_all(&[hogman_net::preamble::GameBindStatus::Authorized.as_byte()])
+                .expect("read HGMS UdpDatagram bind preamble");
+            assert_eq!(bind.service, "valheim");
+            assert_eq!(bind.mode, StreamBindMode::UdpDatagram);
+            StreamBindAck::ok()
+                .write_to(&mut ack_send)
                 .await
                 .expect("write bind ack");
             ack_send.finish().expect("finish bind ack");
@@ -674,6 +692,15 @@ async fn gate3_game_client_tunnel_direct_only_tcp_and_1300b_fragmented_udp_loopb
         let tcp_conn = conn.clone();
         let tcp_echo = tokio::spawn(async move {
             if let Ok((mut send, mut recv)) = tcp_conn.accept_bi().await {
+                let bind = StreamBindPreamble::read_from(&mut recv)
+                    .await
+                    .expect("read HGMS TcpStream bind preamble");
+                assert_eq!(bind.service, "valheim");
+                assert_eq!(bind.mode, StreamBindMode::TcpStream);
+                StreamBindAck::ok()
+                    .write_to(&mut send)
+                    .await
+                    .expect("write tcp bind ack");
                 let mut buf = [0u8; 16];
                 if recv.read_exact(&mut buf).await.is_ok() {
                     let _ = send.write_all(&buf).await;
@@ -703,12 +730,13 @@ async fn gate3_game_client_tunnel_direct_only_tcp_and_1300b_fragmented_udp_loopb
         let _ = tokio::time::timeout(Duration::from_secs(5), conn.closed()).await;
     });
 
-    let tunnel = GameClientTunnel::start(
+    let tunnel = StreamUdpTunnel::start(
         client_ep.clone(),
-        GameTunnelConfig {
-            share_fqdn: "valheim--myfarm.pens.example".to_string(),
+        StreamUdpTunnelConfig {
+            service: "valheim".to_string(),
+            gossip_entries_cbor: Vec::new(),
             host_addr,
-            protocol: GameProtocol::TcpAndUdp,
+            proto: StreamProto::TcpUdp,
             local_tcp_port: 0,
             local_udp_port: 0,
             advisory_default_port: None,
@@ -718,7 +746,7 @@ async fn gate3_game_client_tunnel_direct_only_tcp_and_1300b_fragmented_udp_loopb
         },
     )
     .await
-    .expect("start direct-only game tunnel");
+    .expect("start direct-only stream UDP tunnel");
 
     // 1. Verify local TCP game forwarding.
     let tcp_addr = tunnel.local_tcp_addr().expect("tcp addr");
@@ -800,10 +828,10 @@ async fn gate3_game_client_tunnel_direct_only_tcp_and_1300b_fragmented_udp_loopb
 async fn put_and_get_host_shares_roundtrip_against_mock_registry() {
     use hogman_client_core::registry_client::RegistryClient;
     use hogman_dag::{
-        DirectorySnapshot, Ed25519SecretKey, EntryHash, GameProtocol as DagGameProtocol,
-        GeneratedRecoveryBundle, GenesisOp, Gmk, HostShareEntry, HostShareKind, HostSharesPayload,
-        HybridKemKeyPair, LogOp, PROTOCOL_VERSION, SigAlg, UnsignedLogEntry, WrapAlg,
-        compute_key_commit, encrypt_and_sign_host_shares, encrypt_directory, sign_device_pop,
+        DirectorySnapshot, Ed25519SecretKey, EntryHash, GeneratedRecoveryBundle, GenesisOp, Gmk,
+        HostShareEntry, HostShareKind, HostSharesPayload, HybridKemKeyPair, LogOp,
+        PROTOCOL_VERSION, SigAlg, StreamProto, UnsignedLogEntry, WrapAlg, compute_key_commit,
+        encrypt_and_sign_host_shares, encrypt_directory, sign_device_pop,
         verify_and_decrypt_host_shares, wrap_gmk,
     };
 
@@ -903,9 +931,9 @@ async fn put_and_get_host_shares_roundtrip_against_mock_registry() {
         shares_seq: 1,
         shares: vec![HostShareEntry {
             slug: "valheim".to_owned(),
-            kind: HostShareKind::Game,
+            kind: HostShareKind::Stream,
             display_name: Some("Valheim".to_owned()),
-            game_proto: Some(DagGameProtocol::TcpUdp),
+            stream_proto: Some(StreamProto::TcpUdp),
             default_port: Some(2456),
             stream_http_identity: false,
             stream_allow_relay: false,

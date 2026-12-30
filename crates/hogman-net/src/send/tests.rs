@@ -6,8 +6,8 @@ use iroh::endpoint::VarInt;
 
 use super::*;
 use crate::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
-use crate::game::{
-    GAME_CLOSE_CODE_BARRIER_TIMEOUT, GAME_CLOSE_CODE_RELAY_FALLBACK, WEB_DIRECT_ONLY_STOP_CODE,
+use crate::direct::{
+    DIRECT_CLOSE_CODE_BARRIER_TIMEOUT, DIRECT_CLOSE_CODE_RELAY_FALLBACK, WEB_DIRECT_ONLY_STOP_CODE,
     is_direct_selected,
 };
 use crate::stream::ENDPOINT_INITIAL_RECEIVE_WINDOW_BYTES;
@@ -77,8 +77,8 @@ fn send_close_codes_are_distinct_from_all_existing_transport_and_hostd_codes() {
         SEND_CLOSE_CODE_CANCELLED,
     ];
     let other_codes = [
-        GAME_CLOSE_CODE_RELAY_FALLBACK,
-        GAME_CLOSE_CODE_BARRIER_TIMEOUT,
+        DIRECT_CLOSE_CODE_RELAY_FALLBACK,
+        DIRECT_CLOSE_CODE_BARRIER_TIMEOUT,
         WEB_DIRECT_ONLY_STOP_CODE,
         // HOSTD_CLOSE_CODE_* (0x484F_5301..=0x484F_5304)
         0x484F_5301,
@@ -776,7 +776,7 @@ async fn connect_send_direct_maps_refused_and_disabled_to_send_disabled_by_peer(
     web_only_ep.shutdown().await;
 
     // 3. Direct-only close code classification checks
-    let barrier_err = crate::game::direct::classify_connecting_connection_error(
+    let barrier_err = crate::direct::classify_connecting_connection_error(
         ALPN_SEND,
         &iroh::endpoint::ConnectionError::ApplicationClosed(iroh::endpoint::ApplicationClose {
             error_code: VarInt::from_u32(SEND_CLOSE_CODE_BARRIER_TIMEOUT),
@@ -786,7 +786,7 @@ async fn connect_send_direct_maps_refused_and_disabled_to_send_disabled_by_peer(
     .0;
     assert!(matches!(barrier_err, NetError::DirectPathRequired));
 
-    let disabled_err = crate::game::direct::classify_connecting_connection_error(
+    let disabled_err = crate::direct::classify_connecting_connection_error(
         ALPN_SEND,
         &iroh::endpoint::ConnectionError::ApplicationClosed(iroh::endpoint::ApplicationClose {
             error_code: VarInt::from_u32(SEND_CLOSE_CODE_DISABLED),

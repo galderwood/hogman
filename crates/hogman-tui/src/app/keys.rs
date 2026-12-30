@@ -262,13 +262,12 @@ pub(crate) fn resolve_copy_payload(state: &TuiState) -> Result<(String, String),
         },
         FocusPanel::Shares => match state.selected_share() {
             Ok(Some(share)) => match share.kind {
-                HostShareKind::Game | HostShareKind::Stream => {
+                HostShareKind::Stream => {
                     let multi_host = pen
                         .shares
                         .iter()
                         .filter(|s| {
-                            matches!(s.kind, HostShareKind::Stream | HostShareKind::Game)
-                                && s.share_slug == share.share_slug
+                            s.kind == HostShareKind::Stream && s.share_slug == share.share_slug
                         })
                         .count()
                         > 1;
@@ -347,7 +346,7 @@ pub(crate) fn resolve_open_share_url(state: &TuiState) -> Result<(String, String
         }
     };
     match share.kind {
-        HostShareKind::Game | HostShareKind::Stream => {
+        HostShareKind::Stream => {
             return Err(
                 "Listeners use hogman connect, not a browser — press y to copy the connect command."
                     .to_owned(),
@@ -1293,7 +1292,7 @@ fn trigger_remove_share(state: &mut TuiState, now: Instant) {
             return;
         }
     };
-    if matches!(share.kind, HostShareKind::Stream | HostShareKind::Game) {
+    if share.kind == HostShareKind::Stream {
         let safe_slug = sanitize_single_line(&share.share_slug);
         let safe_pen = sanitize_single_line(&pen.pen_slug);
         let msg = if share.hosted_by_this_device {

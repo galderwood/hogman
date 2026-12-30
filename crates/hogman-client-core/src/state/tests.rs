@@ -1578,7 +1578,7 @@ fn cross_process_mutate_pen_atomic_and_upsert_preserve_host_shares_pins_and_reje
         slug: "app".to_owned(),
         kind: HostShareKind::Web,
         display_name: Some("App".to_owned()),
-        game_proto: None,
+        stream_proto: None,
         default_port: None,
         stream_http_identity: false,
         stream_allow_relay: false,

@@ -10,41 +10,6 @@ use crate::{HostdError, Result};
 
 pub use hogman_net::target_validation::{GAME_PORT_DENYLIST, GAME_PORT_MIN, is_denied_game_port};
 
-/// Transport protocol for a hosted TCP (`ALPN_STREAM`) or Direct-Only UDP/TCP+UDP (`ALPN_GAME`)
-/// listener.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GameProtocol {
-    #[default]
-    Tcp,
-    Udp,
-    TcpUdp,
-}
-
-impl GameProtocol {
-    /// Returns `true` if TCP streams are enabled for this listener.
-    #[inline]
-    pub const fn allows_tcp(self) -> bool {
-        matches!(self, Self::Tcp | Self::TcpUdp)
-    }
-
-    /// Returns `true` if 6-byte framed UDP datagrams are enabled for this listener.
-    #[inline]
-    pub const fn allows_udp(self) -> bool {
-        matches!(self, Self::Udp | Self::TcpUdp)
-    }
-
-    /// Returns the canonical lowercase string label (`"tcp"`, `"udp"`, or `"tcp_udp"`).
-    #[inline]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Tcp => "tcp",
-            Self::Udp => "udp",
-            Self::TcpUdp => "tcp_udp",
-        }
-    }
-}
-
 fn is_false(v: &bool) -> bool {
     !*v
 }

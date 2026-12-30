@@ -10,9 +10,9 @@ use serde::Serialize;
 
 use hogman_dag::names::{ShareLabel, validate_share_slug};
 use hogman_dag::{
-    AuthorityState, CanonicalCbor, Ed25519PublicKey, Ed25519SecretKey, GameProtocol, GroupId,
+    AuthorityState, CanonicalCbor, Ed25519PublicKey, Ed25519SecretKey, GroupId,
     HOST_SHARES_MAX_BYTES, HOST_SHARES_MAX_ENTRIES, HOST_SHARES_MIN_GAME_PORT, HostShareEntry,
-    HostShareKind, HostSharesPayload, SignedHostShares, derive_pen_transport_key,
+    HostShareKind, HostSharesPayload, SignedHostShares, StreamProto, derive_pen_transport_key,
     encrypt_and_sign_host_shares, format_device_name_for_render, sanitize_device_name_for_render,
 };
 
@@ -111,7 +111,7 @@ pub fn build_merged_host_share_entries(
                 slug: spec.slug.clone(),
                 kind,
                 display_name: None,
-                game_proto: None,
+                stream_proto: None,
                 default_port: None,
                 stream_http_identity: false,
                 stream_allow_relay: false,
@@ -130,42 +130,30 @@ pub fn build_merged_host_share_entries(
                     spec.service
                 );
             }
-            // Strictly publish discovery metadata only — NEVER target_tcp, target_unix,
-            // or allowed_peers.
-            // - TCP -> HostShareKind::Stream (default_port: None in v0.2.15 for v0.2.14 compat)
-            // - UDP / TCP+UDP -> HostShareKind::Game (100% v0.2.14 wire-compatible, auto-derived
-            //   default_port from target_tcp when >= 1024 and non-D-92).
+            // Strictly publish discovery metadata only — NEVER target_addr, target_unix,
+            // or allowed_peers. All stream listeners (TCP, UDP, TCP+UDP) publish under
+            // HostShareKind::Stream with uniform default_port when target_addr port is >= 1024
+            // and non-D-92.
+            let default_port = spec
+                .target_addr
+                .map(|a| a.port())
+                .filter(|&p| p >= HOST_SHARES_MIN_GAME_PORT && !is_denied_game_port(p));
             let entry = match spec.proto {
-                hogman_hostd::config::GameProtocol::Tcp => HostShareEntry {
+                StreamProto::Tcp => HostShareEntry {
                     slug: spec.service.clone(),
                     kind: HostShareKind::Stream,
                     display_name: None,
-                    game_proto: None,
-                    default_port: None,
+                    stream_proto: None,
+                    default_port,
                     stream_http_identity: spec.http_identity,
                     stream_allow_relay: !spec.direct_only,
                 },
-                hogman_hostd::config::GameProtocol::Udp => HostShareEntry {
+                StreamProto::Udp | StreamProto::TcpUdp => HostShareEntry {
                     slug: spec.service.clone(),
-                    kind: HostShareKind::Game,
+                    kind: HostShareKind::Stream,
                     display_name: None,
-                    game_proto: Some(GameProtocol::Udp),
-                    default_port: spec
-                        .target_tcp
-                        .map(|a| a.port())
-                        .filter(|&p| p >= HOST_SHARES_MIN_GAME_PORT && !is_denied_game_port(p)),
-                    stream_http_identity: false,
-                    stream_allow_relay: false,
-                },
-                hogman_hostd::config::GameProtocol::TcpUdp => HostShareEntry {
-                    slug: spec.service.clone(),
-                    kind: HostShareKind::Game,
-                    display_name: None,
-                    game_proto: Some(GameProtocol::TcpUdp),
-                    default_port: spec
-                        .target_tcp
-                        .map(|a| a.port())
-                        .filter(|&p| p >= HOST_SHARES_MIN_GAME_PORT && !is_denied_game_port(p)),
+                    stream_proto: Some(spec.proto),
+                    default_port,
                     stream_http_identity: false,
                     stream_allow_relay: false,
                 },
@@ -1185,7 +1173,6 @@ fn apply_local_streams_mutation(
     match mutation {
         LocalStreamsMutation::Upsert { spec } => {
             let mut next_file = existing.clone().unwrap_or_else(LocalStreamsFile::empty);
-            next_file.pen_slug = Some(pen_slug.to_owned());
             next_file.upsert_stream(*spec);
             validate_streams(&next_file).map_err(|e| crate::CliError::Config(e.to_string()))?;
             Ok((existing, Some(next_file)))
@@ -1200,9 +1187,6 @@ fn apply_local_streams_mutation(
                 return Err(crate::CliError::Config(format!(
                     "no persistent listener named '{service}' in pen '{pen_slug}'"
                 )));
-            }
-            if file.pen_slug.is_none() {
-                file.pen_slug = Some(pen_slug.to_owned());
             }
             let next_file = if file.streams.is_empty() {
                 None
@@ -1357,9 +1341,6 @@ pub async fn publish_host_stream_service(
     req: PublishHostStreamRequest,
 ) -> anyhow::Result<PublishHostStreamOutcome> {
     let state_dir = store.root_dir().to_path_buf();
-    let rec = resolve_pen(store, &req.pen_target.pen_slug)?.clone();
-    let pen_slug = rec.pen_slug.clone();
-    let pen_apex = rec.pen_apex.clone();
     publish_host_stream_service_with_validator(store, keychain, req, move |file| {
         let mut prefixes = vec![state_dir.clone()];
         if let Ok(canon) = std::fs::canonicalize(&state_dir)
@@ -1368,12 +1349,7 @@ pub async fn publish_host_stream_service(
             prefixes.push(canon);
         }
         let dg = hogman_hostd::ssrf::DialGuard::new().with_forbidden_unix_prefixes(prefixes);
-        file.to_listener_specs(
-            Some(&pen_slug),
-            &pen_apex,
-            hogman_hostd::ssrf::UpstreamPolicy::default(),
-            &dg,
-        )?;
+        file.to_stream_service_specs(&dg)?;
         Ok(())
     })
     .await
@@ -1607,12 +1583,7 @@ fn load_and_validate_local_host_entries_fresh(
     if let Some(ref stf) = streams_file
         && !stf.streams.is_empty()
     {
-        let _ = stf.to_listener_specs(
-            Some(&rec.pen_slug),
-            &rec.pen_apex,
-            hogman_hostd::ssrf::UpstreamPolicy::default(),
-            dg_ref,
-        )?;
+        let _ = stf.to_stream_service_specs(dg_ref)?;
     }
 
     let entries = build_merged_host_share_entries(shares_file.as_ref(), streams_file.as_ref())?;

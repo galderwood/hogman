@@ -7,6 +7,11 @@
 //!   Canonical integer-key CBOR map:
 //!   - Key `1`: `service` (`tstr`, validated via [`validate_stream_service_slug`])
 //!   - Key `2` (optional): `gossip_entries` (`array` of non-empty `bstr`, `<= 16` items)
+//!   - Key `3` (reserved for Wart #2): `ephemeral_token` (`bstr`, 32 B; mutually exclusive with
+//!     Key `1` and forbidden alongside Key `4`; currently rejected fail-closed)
+//!   - Key `4` (optional): `mode` (`uint`: omitted => [`StreamBindMode::TcpStream`],
+//!     `1` => [`StreamBindMode::UdpDatagram`]; explicit `0` or any value `!= 1` rejected
+//!     fail-closed; forbidden alongside Key `3`)
 //!
 //!   Enforces `D-56` fail-closed bounds: total frame length is validated BEFORE allocating
 //!   or reading payload bytes; oversize frames, bad magic, malformed or non-canonical CBOR,
@@ -29,6 +34,7 @@ use hogman_dag::cbor::{
     decode_canonical_value_int_keys, encode_canonical_value_int_keys, expect_array, expect_bytes,
     expect_text, expect_u64,
 };
+use iroh::endpoint::Connection;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub use crate::preamble::DEFAULT_PREAMBLE_READ_TIMEOUT;
@@ -67,7 +73,23 @@ pub const MAX_STREAM_SERVICE_SLUG_LEN: usize = 32;
 
 const PREAMBLE_KEY_SERVICE: u64 = 1;
 const PREAMBLE_KEY_GOSSIP_ENTRIES: u64 = 2;
+// Key 3 is reserved for Wart #2 (`ephemeral_token`, 32 B; mutually exclusive with Key 1 and
+// forbidden alongside Key 4). Rejecting Key 3 fail-closed ensures forward compatibility.
+const PREAMBLE_KEY_EPHEMERAL_TOKEN_RESERVED: u64 = 3;
+const PREAMBLE_KEY_MODE: u64 = 4;
+const PREAMBLE_MODE_UDP_DATAGRAM: u64 = 1;
 const ACK_KEY_STATUS: u64 = 1;
+
+/// Bind mode carried in [`StreamBindPreamble`] CBOR key `4`.
+///
+/// Omitted on the wire for [`Self::TcpStream`] (canonical default) and encoded as `1` for
+/// [`Self::UdpDatagram`]. Explicit `0` or any value `!= 1` is rejected fail-closed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum StreamBindMode {
+    #[default]
+    TcpStream,
+    UdpDatagram,
+}
 
 /// Validates an `ALPN_STREAM` service slug:
 /// - `3..=32` ASCII characters
@@ -104,29 +126,52 @@ pub fn validate_stream_service_slug(slug: &str) -> Result<String> {
     Ok(slug.to_owned())
 }
 
-/// Bounded 1-frame `ALPN_STREAM` bind preamble sent at the head of each bidirectional stream.
+/// Bounded 1-frame `ALPN_STREAM` bind preamble sent at the head of each bidirectional stream
+/// (either a raw TCP data stream or a 1-shot UDP datagram control bind stream).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StreamBindPreamble {
     pub service: String,
     pub gossip_entries_cbor: Vec<Vec<u8>>,
+    pub mode: StreamBindMode,
 }
 
 impl StreamBindPreamble {
-    /// Creates a validated [`StreamBindPreamble`] with no gossip entries.
+    /// Creates a validated TCP [`StreamBindPreamble`] with no gossip entries.
     pub fn new(service: &str) -> Result<Self> {
         Ok(Self {
             service: validate_stream_service_slug(service)?,
             gossip_entries_cbor: Vec::new(),
+            mode: StreamBindMode::TcpStream,
         })
     }
 
-    /// Creates a validated [`StreamBindPreamble`] carrying optional Layer-0 gossip entries.
+    /// Creates a validated UDP datagram control [`StreamBindPreamble`] with no gossip entries.
+    pub fn new_udp(service: &str) -> Result<Self> {
+        Ok(Self {
+            service: validate_stream_service_slug(service)?,
+            gossip_entries_cbor: Vec::new(),
+            mode: StreamBindMode::UdpDatagram,
+        })
+    }
+
+    /// Creates a validated TCP [`StreamBindPreamble`] carrying optional Layer-0 gossip entries.
     pub fn with_gossip(service: &str, gossip_entries_cbor: Vec<Vec<u8>>) -> Result<Self> {
+        Self::with_gossip_and_mode(service, gossip_entries_cbor, StreamBindMode::TcpStream)
+    }
+
+    /// Creates a validated [`StreamBindPreamble`] carrying optional Layer-0 gossip entries and
+    /// an explicit [`StreamBindMode`].
+    pub fn with_gossip_and_mode(
+        service: &str,
+        gossip_entries_cbor: Vec<Vec<u8>>,
+        mode: StreamBindMode,
+    ) -> Result<Self> {
         let service = validate_stream_service_slug(service)?;
         validate_gossip_entries(&gossip_entries_cbor)?;
         Ok(Self {
             service,
             gossip_entries_cbor,
+            mode,
         })
     }
 
@@ -147,6 +192,12 @@ impl StreamBindPreamble {
                 .map(cbor_bytes)
                 .collect();
             map.insert(PREAMBLE_KEY_GOSSIP_ENTRIES, Value::Array(items));
+        }
+        match self.mode {
+            StreamBindMode::TcpStream => {}
+            StreamBindMode::UdpDatagram => {
+                map.insert(PREAMBLE_KEY_MODE, cbor_u64(PREAMBLE_MODE_UDP_DATAGRAM));
+            }
         }
 
         let cbor = encode_canonical_value_int_keys(&map.build())?;
@@ -233,11 +284,43 @@ impl StreamBindPreamble {
                 entries
             }
         };
+        let has_reserved_ephemeral_token =
+            reader.take_optional(PREAMBLE_KEY_EPHEMERAL_TOKEN_RESERVED).is_some();
+        let mode = match reader.take_optional(PREAMBLE_KEY_MODE) {
+            None => StreamBindMode::TcpStream,
+            Some(raw_mode) => {
+                if has_reserved_ephemeral_token {
+                    return Err(NetError::Framing(
+                        "ALPN_STREAM preamble key 4 (mode) is forbidden alongside reserved key 3 (ephemeral_token)"
+                            .to_owned(),
+                    ));
+                }
+                match expect_u64(raw_mode)? {
+                    PREAMBLE_MODE_UDP_DATAGRAM => StreamBindMode::UdpDatagram,
+                    0 => {
+                        return Err(NetError::Framing(
+                            "ALPN_STREAM preamble mode=0 must be omitted for TcpStream".to_owned(),
+                        ));
+                    }
+                    other => {
+                        return Err(NetError::Framing(format!(
+                            "unsupported ALPN_STREAM preamble mode {other}"
+                        )));
+                    }
+                }
+            }
+        };
+        if has_reserved_ephemeral_token {
+            return Err(NetError::Framing(
+                "ALPN_STREAM preamble key 3 (ephemeral_token) is not supported".to_owned(),
+            ));
+        }
         reader.finish()?;
 
         Ok(Self {
             service,
             gossip_entries_cbor,
+            mode,
         })
     }
 
@@ -547,6 +630,49 @@ where
     })?
 }
 
+/// Opens a 1-shot `ALPN_STREAM` control bi-stream on `conn`, sends a
+/// [`StreamBindMode::UdpDatagram`] [`StreamBindPreamble`], finishes the send half, and
+/// awaits the host's [`StreamBindAck`] within [`DEFAULT_PREAMBLE_READ_TIMEOUT`] (`5 s`).
+pub async fn send_stream_udp_bind_control(
+    conn: &Connection,
+    preamble: &StreamBindPreamble,
+) -> Result<StreamBindAck> {
+    send_stream_udp_bind_control_with_timeout(conn, preamble, DEFAULT_PREAMBLE_READ_TIMEOUT).await
+}
+
+/// Like [`send_stream_udp_bind_control`], bounded by an explicit overall `timeout` covering
+/// `open_bi`, preamble transmission, `finish`, and [`StreamBindAck`] read.
+pub async fn send_stream_udp_bind_control_with_timeout(
+    conn: &Connection,
+    preamble: &StreamBindPreamble,
+    timeout: Duration,
+) -> Result<StreamBindAck> {
+    if preamble.mode != StreamBindMode::UdpDatagram {
+        return Err(NetError::Framing(
+            "send_stream_udp_bind_control requires StreamBindMode::UdpDatagram".to_owned(),
+        ));
+    }
+    preamble.to_wire_bytes()?;
+
+    tokio::time::timeout(timeout, async {
+        let (mut send, mut recv) = conn.open_bi().await.map_err(|err| {
+            NetError::Connection(format!("ALPN_STREAM UDP bind open_bi failed: {err}"))
+        })?;
+        preamble.write_to(&mut send).await?;
+        send.finish().map_err(|err| {
+            NetError::Connection(format!("ALPN_STREAM UDP bind finish failed: {err}"))
+        })?;
+        StreamBindAck::read_from_inner(&mut recv).await
+    })
+    .await
+    .map_err(|_| {
+        NetError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "ALPN_STREAM UDP bind control timed out",
+        ))
+    })?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -814,5 +940,139 @@ mod tests {
             StreamBindAck::read_from(&mut over.as_slice()).await,
             Err(NetError::Framing(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn udp_datagram_mode_canonical_encoding_and_fail_closed_rejections() {
+        // 1. TcpStream omits key 4 completely on the wire; UdpDatagram encodes key 4 = 1.
+        let tcp = StreamBindPreamble::new("valheim").unwrap();
+        let tcp_wire = tcp.to_wire_bytes().unwrap();
+        let tcp_val = decode_canonical_value_int_keys(&tcp_wire[STREAM_FRAME_HEADER_LEN..]).unwrap();
+        let tcp_map = tcp_val.as_map().expect("CBOR map");
+        assert!(
+            !tcp_map
+                .iter()
+                .any(|(k, _)| k.as_integer().and_then(|i| u64::try_from(i).ok()) == Some(4)),
+            "TcpStream preamble must omit CBOR key 4"
+        );
+
+        let udp = StreamBindPreamble::with_gossip_and_mode(
+            "valheim",
+            vec![vec![0xDE, 0xAD]],
+            StreamBindMode::UdpDatagram,
+        )
+        .unwrap();
+        let udp_wire = udp.to_wire_bytes().unwrap();
+        let decoded_udp = StreamBindPreamble::from_wire_bytes(&udp_wire).unwrap();
+        assert_eq!(decoded_udp, udp);
+        assert_eq!(decoded_udp.mode, StreamBindMode::UdpDatagram);
+
+        // 2. Explicit mode = 0 and unsupported mode values (!= 1) fail closed!
+        for bad_mode in [0u64, 2, 3, 255] {
+            let mut m = CborMapBuilder::new();
+            m.insert(PREAMBLE_KEY_SERVICE, cbor_text("valheim"));
+            m.insert(PREAMBLE_KEY_MODE, cbor_u64(bad_mode));
+            let cbor = encode_canonical_value_int_keys(&m.build()).unwrap();
+            let mut wire = Vec::new();
+            wire.extend_from_slice(STREAM_BIND_MAGIC);
+            wire.extend_from_slice(&(cbor.len() as u16).to_be_bytes());
+            wire.extend_from_slice(&cbor);
+            assert!(
+                StreamBindPreamble::from_wire_bytes(&wire).is_err(),
+                "explicit preamble mode={bad_mode} must fail closed"
+            );
+        }
+
+        // 3. Reserved key 3 (ephemeral_token) rejected alone AND alongside key 4 (mode)!
+        for include_mode in [false, true] {
+            let mut m = CborMapBuilder::new();
+            m.insert(PREAMBLE_KEY_SERVICE, cbor_text("valheim"));
+            m.insert(PREAMBLE_KEY_EPHEMERAL_TOKEN_RESERVED, cbor_bytes([0xAAu8; 32]));
+            if include_mode {
+                m.insert(PREAMBLE_KEY_MODE, cbor_u64(PREAMBLE_MODE_UDP_DATAGRAM));
+            }
+            let cbor = encode_canonical_value_int_keys(&m.build()).unwrap();
+            let mut wire = Vec::new();
+            wire.extend_from_slice(STREAM_BIND_MAGIC);
+            wire.extend_from_slice(&(cbor.len() as u16).to_be_bytes());
+            wire.extend_from_slice(&cbor);
+            assert!(
+                StreamBindPreamble::from_wire_bytes(&wire).is_err(),
+                "reserved key 3 (include_mode={include_mode}) must fail closed"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn send_stream_udp_bind_control_times_out_when_host_stalls_without_ack() {
+        use crate::ALPN_STREAM;
+        use crate::endpoint::{ManagedPenEndpoint, PenEndpointConfig};
+
+        crate::ensure_crypto_provider();
+        let pen_id = [0x55u8; 32];
+
+        let mut host_cfg = PenEndpointConfig::new(pen_id, [0x11u8; 32], Vec::new());
+        host_cfg.allow_relay_disabled = true;
+        host_cfg.https_probes = false;
+        host_cfg.alpns = vec![ALPN_STREAM.to_vec()];
+        host_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+        let host_ep = ManagedPenEndpoint::bind(host_cfg).await.expect("bind host");
+
+        let mut cli_cfg = PenEndpointConfig::new(pen_id, [0x22u8; 32], Vec::new());
+        cli_cfg.allow_relay_disabled = true;
+        cli_cfg.https_probes = false;
+        cli_cfg.alpns = Vec::new();
+        cli_cfg.bind_addrs = vec!["127.0.0.1:0".parse().unwrap()];
+        let cli_ep = ManagedPenEndpoint::bind(cli_cfg)
+            .await
+            .expect("bind client");
+
+        let host_bg = host_ep.clone();
+        let host_task = tokio::spawn(async move {
+            let incoming = host_bg.endpoint().accept().await.expect("incoming");
+            let conn = incoming.await.expect("accept conn");
+            let (_send, mut recv) = conn.accept_bi().await.expect("accept_bi");
+            let _ = StreamBindPreamble::read_from(&mut recv).await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
+        });
+
+        let cli_conn = cli_ep
+            .endpoint()
+            .connect(host_ep.local_addr().to_iroh_addr().unwrap(), ALPN_STREAM)
+            .await
+            .expect("connect ALPN_STREAM");
+
+        // Reject TcpStream preamble passed to UDP bind helper.
+        assert!(
+            send_stream_udp_bind_control_with_timeout(
+                &cli_conn,
+                &StreamBindPreamble::new("valheim").unwrap(),
+                Duration::from_millis(100),
+            )
+            .await
+            .is_err()
+        );
+
+        let start = std::time::Instant::now();
+        let err = send_stream_udp_bind_control_with_timeout(
+            &cli_conn,
+            &StreamBindPreamble::new_udp("valheim").unwrap(),
+            Duration::from_millis(120),
+        )
+        .await
+        .expect_err("stalled UDP stream bind control must time out");
+        assert!(
+            matches!(err, NetError::Io(ref io_err) if io_err.kind() == std::io::ErrorKind::TimedOut),
+            "expected TimedOut error, got {err:?}"
+        );
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "bind control timeout took too long: {:?}",
+            start.elapsed()
+        );
+
+        host_task.abort();
+        cli_ep.shutdown().await;
+        host_ep.shutdown().await;
     }
 }

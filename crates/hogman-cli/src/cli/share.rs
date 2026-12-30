@@ -626,7 +626,6 @@ fn build_share_list_json_value(
             // shares and omit completely on remote shares.
             let direct_only: Option<bool> = if local_owned {
                 match r.kind {
-                    HostShareKind::Game => Some(true),
                     HostShareKind::Web | HostShareKind::Folder => Some(
                         state
                             .local_shares_direct_only
@@ -889,7 +888,6 @@ pub(crate) fn format_share_list_line_with_direct_only(
     local_direct_only: bool,
 ) -> String {
     let status_tag = match kind {
-        HostShareKind::Game => Some("game (direct-only)".to_owned()),
         HostShareKind::Stream => Some("stream (ALPN_STREAM)".to_owned()),
         HostShareKind::Web | HostShareKind::Folder => {
             if let Some(cs) = cert_status {

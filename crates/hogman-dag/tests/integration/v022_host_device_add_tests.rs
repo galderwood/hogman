@@ -135,7 +135,7 @@ fn set_device_host_enable_disable_grants_host_shares_checkpoint_and_rollback() {
             slug: "portal".to_owned(),
             kind: HostShareKind::Web,
             display_name: Some("Portal".to_owned()),
-            game_proto: None,
+            stream_proto: None,
             default_port: None,
             stream_http_identity: false,
             stream_allow_relay: false,

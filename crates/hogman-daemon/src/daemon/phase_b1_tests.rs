@@ -442,7 +442,7 @@ async fn anti_hijack_host_b_with_valid_cert_never_hijacks_host_a_share_even_afte
         slug: "plex".to_owned(),
         kind: HostShareKind::Web,
         display_name: Some("Host A Plex".to_owned()),
-        game_proto: None,
+        stream_proto: None,
         default_port: None,
         stream_http_identity: false,
         stream_allow_relay: false,
@@ -610,7 +610,7 @@ fn attach_active_web_share_in_cache(
                     slug: slug.to_owned(),
                     kind: HostShareKind::Web,
                     display_name: Some(slug.to_owned()),
-                    game_proto: None,
+                    stream_proto: None,
                     default_port: None,
                     stream_http_identity: false,
                     stream_allow_relay: false,
@@ -818,7 +818,7 @@ async fn unpinned_share_requires_active_cert_grant_and_blocks_unauthorized_squat
         slug: "app".to_owned(),
         kind: HostShareKind::Web,
         display_name: Some("App".to_owned()),
-        game_proto: None,
+        stream_proto: None,
         default_port: None,
         stream_http_identity: false,
         stream_allow_relay: false,
@@ -1563,7 +1563,7 @@ async fn v0215_idle_host_zero_autorenew_churn_and_resumes_when_https_share_added
     let exp1 = approve_h1.auto_cert_expires_at_unix.unwrap();
     let exp2 = approve_h2.auto_cert_expires_at_unix.unwrap();
 
-    // Give h1 a Game-only share (still non-HTTPS!) and h2 zero shares.
+    // Give h1 a Stream-only share (still non-HTTPS!) and h2 zero shares.
     {
         let mut store = ClientStore::open(fx.owner_dir.clone()).unwrap();
         store
@@ -1573,8 +1573,8 @@ async fn v0215_idle_host_zero_autorenew_churn_and_resumes_when_https_share_added
                     vec![HostShareEntry {
                         slug: "mcraft".to_owned(),
                         display_name: None,
-                        kind: HostShareKind::Game,
-                        game_proto: Some(hogman_dag::GameProtocol::Tcp),
+                        kind: HostShareKind::Stream,
+                        stream_proto: Some(hogman_dag::StreamProto::TcpUdp),
                         default_port: Some(25565),
                         stream_http_identity: false,
                         stream_allow_relay: false,

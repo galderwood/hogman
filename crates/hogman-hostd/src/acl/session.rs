@@ -90,7 +90,7 @@ impl RegisteredSession {
 /// RAII guard for a pre-ACL registered peer session.
 ///
 /// Must be kept alive for the entire lifetime of the HTTP request, upgraded `wss://`
-/// bidirectional copy task, or `ALPN_GAME` bridge. Dropping the guard cleans up the
+/// bidirectional copy task, or UDP datagram bridge. Dropping the guard cleans up the
 /// registration automatically.
 pub struct SessionCancellationGuard {
     pub(super) controller: Arc<AclController>,

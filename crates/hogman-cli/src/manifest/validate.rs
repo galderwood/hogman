@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use anyhow::bail;
 use hogman_dag::names::{ShareLabel, validate_pen_slug, validate_share_slug};
 use hogman_dag::{
-    AuthorityState, CanonicalCbor, Ed25519PublicKey, GameProtocol, GroupId, HOST_SHARES_MAX_BYTES,
-    HOST_SHARES_MAX_ENTRIES, HostShareEntry, HostSharesPayload,
+    AuthorityState, CanonicalCbor, Ed25519PublicKey, GroupId, HOST_SHARES_MAX_BYTES,
+    HOST_SHARES_MAX_ENTRIES, HostShareEntry, HostSharesPayload, StreamProto,
 };
 use hogman_hostd::config::{
     LocalAllowedPeers, LocalShareKind, LocalShareSpec, LocalSharesFile, LocalStreamSpec,
@@ -412,14 +412,8 @@ pub(crate) fn build_and_validate_pen_plan(
             desired_streams_vec.len()
         );
     }
-    let mut desired_streams_file = LocalStreamsFile::new(desired_streams_vec);
-    desired_streams_file.pen_slug = Some(pen_slug.clone());
-    let _validated_listeners = desired_streams_file.to_listener_specs(
-        Some(&pen_slug),
-        &pen_apex,
-        hogman_hostd::ssrf::UpstreamPolicy::default(),
-        &temp_dial_guard,
-    )?;
+    let desired_streams_file = LocalStreamsFile::new(desired_streams_vec);
+    let _validated_listeners = desired_streams_file.to_stream_service_specs(&temp_dial_guard)?;
     let streams_json_len = serde_json::to_vec_pretty(&desired_streams_file)?.len() as u64;
     if streams_json_len > MAX_LOCAL_STREAMS_FILE_BYTES {
         bail!(
@@ -582,7 +576,7 @@ pub(crate) fn build_and_validate_pen_plan(
                         ns.proto.as_str(),
                         ns.direct_only
                     ),
-                    target_badge: if ns.target_tcp.is_some() {
+                    target_badge: if ns.target_addr.is_some() {
                         Some("[loopback]")
                     } else {
                         None
@@ -626,7 +620,7 @@ pub(crate) fn build_and_validate_pen_plan(
                         ns.proto.as_str(),
                         ns.direct_only
                     ),
-                    target_badge: if ns.target_tcp.is_some() {
+                    target_badge: if ns.target_addr.is_some() {
                         Some("[loopback]")
                     } else {
                         None
@@ -894,8 +888,8 @@ fn synthesize_listener_spec(
     })?;
 
     let proto = match entry.proto.as_deref() {
-        None => GameProtocol::Tcp,
-        Some(raw) => GameProtocol::parse_strict(raw).map_err(|err| {
+        None => StreamProto::Tcp,
+        Some(raw) => StreamProto::parse_strict(raw).map_err(|err| {
             anyhow::anyhow!(
                 "pen '{pen_slug}' listener '{service_slug}' invalid proto {raw:?}: {err}"
             )
@@ -903,7 +897,7 @@ fn synthesize_listener_spec(
     };
 
     let raw_target = entry.target.trim();
-    let (target_tcp, target_unix) = if raw_target.starts_with("unix://") {
+    let (target_addr, target_unix) = if raw_target.starts_with("unix://") {
         bail!(
             "pen '{pen_slug}' listener '{service_slug}' target must be a raw absolute Unix socket path (e.g. /run/app.sock), not a unix:// URL"
         );
@@ -928,7 +922,7 @@ fn synthesize_listener_spec(
         (Some(SocketAddr::new(canonical_ip, parsed.port())), None)
     };
 
-    if matches!(proto, GameProtocol::Udp | GameProtocol::TcpUdp) {
+    if matches!(proto, StreamProto::Udp | StreamProto::TcpUdp) {
         if target_unix.is_some() {
             bail!(
                 "pen '{pen_slug}' listener '{service_slug}': proto '{}' does not support Unix socket targets",
@@ -951,7 +945,7 @@ fn synthesize_listener_spec(
 
     let (allowed_peers, peers_desc) = match &entry.allow {
         AllowManifestValue::All => {
-            if let Some(addr) = target_tcp
+            if let Some(addr) = target_addr
                 && is_denied_game_port(addr.port())
             {
                 bail!(
@@ -995,17 +989,11 @@ fn synthesize_listener_spec(
         }
     };
 
-    let hostd_proto = match proto {
-        GameProtocol::Tcp => hogman_hostd::config::GameProtocol::Tcp,
-        GameProtocol::Udp => hogman_hostd::config::GameProtocol::Udp,
-        GameProtocol::TcpUdp => hogman_hostd::config::GameProtocol::TcpUdp,
-    };
-
     let spec = LocalStreamSpec {
         service: service_slug.to_owned(),
-        target_tcp,
+        target_addr,
         target_unix,
-        proto: hostd_proto,
+        proto,
         allowed_peers,
         direct_only: entry.direct_only,
         http_identity: entry.http_identity,
@@ -1243,27 +1231,27 @@ fn check_listener_elevations(
 
     // E1: Listener targeting a sensitive port (`< 1024` or 29-port D-92 denylist).
     //     Re-triggers on: initial bind, target change, OR any new peer added to `allow`.
-    if let Some(next_tcp) = next.target_tcp
-        && is_denied_game_port(next_tcp.port())
+    if let Some(next_addr) = next.target_addr
+        && is_denied_game_port(next_addr.port())
     {
         let prev_was_sensitive =
-            prev.is_some_and(|p| p.target_tcp.is_some_and(|a| is_denied_game_port(a.port())));
+            prev.is_some_and(|p| p.target_addr.is_some_and(|a| is_denied_game_port(a.port())));
         let reason = match prev {
             None => Some(format!(
                 "new listener exposing privileged/sensitive port {} to listed peer(s)",
-                next_tcp.port()
+                next_addr.port()
             )),
             Some(_) if !prev_was_sensitive => Some(format!(
                 "listener retargeted to sensitive port {}",
-                next_tcp.port()
+                next_addr.port()
             )),
-            Some(p) if p.target_tcp != next.target_tcp => Some(format!(
+            Some(p) if p.target_addr != next.target_addr => Some(format!(
                 "target changed on sensitive-port listener (port {})",
-                next_tcp.port()
+                next_addr.port()
             )),
             Some(_) if added_peers => Some(format!(
                 "new peer(s) added to 'allow' on sensitive-port listener (port {})",
-                next_tcp.port()
+                next_addr.port()
             )),
             Some(_) => None,
         };
@@ -1278,11 +1266,11 @@ fn check_listener_elevations(
         }
     }
 
-    // E2: Listener with `http_identity = true` targeting loopback TCP (`target_tcp.is_some()`).
+    // E2: Listener with `http_identity = true` targeting loopback TCP (`target_addr.is_some()`).
     //     NOT triggered for `0600` owner-only Unix sockets.
     //     Re-triggers on: newly enabled OR loopback target changed.
-    if next.http_identity && next.target_tcp.is_some() {
-        let prev_loopback_http = prev.is_some_and(|p| p.http_identity && p.target_tcp.is_some());
+    if next.http_identity && next.target_addr.is_some() {
+        let prev_loopback_http = prev.is_some_and(|p| p.http_identity && p.target_addr.is_some());
         let reason = match prev {
             None => Some(
                 "new loopback TCP listener with http_identity = true (other local processes can connect to loopback and spoof X-Hogman-* headers; prefer a 0600 Unix socket)",
@@ -1290,7 +1278,7 @@ fn check_listener_elevations(
             Some(_) if !prev_loopback_http => Some(
                 "http_identity = true enabled on loopback TCP listener (other local processes can spoof X-Hogman-* headers; prefer a 0600 Unix socket)",
             ),
-            Some(p) if p.target_tcp != next.target_tcp => Some(
+            Some(p) if p.target_addr != next.target_addr => Some(
                 "loopback TCP target changed on http_identity = true listener",
             ),
             Some(_) => None,
@@ -1308,8 +1296,8 @@ fn check_listener_elevations(
 }
 
 fn format_stream_target(spec: &LocalStreamSpec) -> String {
-    match (&spec.target_tcp, &spec.target_unix) {
-        (Some(tcp), _) => tcp.to_string(),
+    match (&spec.target_addr, &spec.target_unix) {
+        (Some(addr), _) => addr.to_string(),
         (_, Some(unix)) => sanitize_cli_display(unix),
         (None, None) => "<missing>".to_owned(),
     }

@@ -13,9 +13,10 @@
 //!   1. `incoming.refuse()` immediately when `active_alpns.is_empty()` or when packet-1 ALPNs
 //!      are visible and none match `active_alpns` (never accept-then-close for inactive ALPNs).
 //!   2. Global per-pen `inbound_conn_sem` (`try_acquire_owned`) BEFORE spawning/accepting.
-//!   3. Per-ALPN `ServerConfig`s (`ALPN_WEB`, `ALPN_GAME`, `ALPN_STREAM`, `ALPN_REVOCATION_PUSH`,
+//!   3. Per-ALPN `ServerConfig`s (`ALPN_WEB`, `ALPN_STREAM`, `ALPN_REVOCATION_PUSH`,
 //!      `ALPN_SEND`) and cached 2-packet PQ (`X25519MLKEM768`) union `ServerConfig` strictly
-//!      clamped to `ENDPOINT_INITIAL_RECEIVE_WINDOW_BYTES` (`256 KiB`).
+//!      clamped to `ENDPOINT_INITIAL_RECEIVE_WINDOW_BYTES` (`256 KiB`) with datagram receive
+//!      buffers disabled unless `any_stream_allows_udp()` is `true`.
 //!   4. Post-handshake ALPN re-check + zero hosting dispatch when embedded `HostdServer` is off.
 //!   5. `ALPN_SEND` Layer-0 `AuthorityState` ACL (ZERO `is_host` check!) + per-peer connection
 //!      cap + [`hogman_net::send::enforce_send_direct_only`] (`5 s` direct barrier +
@@ -43,20 +44,17 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
-use hogman_dag::{
-    ALPN_GAME, ALPN_SEND, ALPN_STREAM, ALPN_WEB, AuthorityState, Ed25519PublicKey, GroupId,
-};
+use hogman_dag::{ALPN_SEND, ALPN_STREAM, ALPN_WEB, AuthorityState, Ed25519PublicKey, GroupId};
 use hogman_hostd::acl::{ALPN_REVOCATION_PUSH, HOSTD_CLOSE_CODE_REVOKED};
 use hogman_hostd::{DEFAULT_MAX_INBOUND_CONNECTIONS, HostdServer};
+use hogman_net::direct::{DIRECT_BARRIER_TIMEOUT, DirectPathGuard};
 use hogman_net::endpoint::ManagedPenEndpoint;
-use hogman_net::game::{DIRECT_BARRIER_TIMEOUT, DirectPathGuard};
 use hogman_net::send::{
     DeclineReason, OfferDecision, SEND_CLOSE_CODE_DISABLED, SEND_CLOSE_CODE_REVOKED, TransferOffer,
     enforce_send_direct_only, send_server_transport_config,
 };
 use hogman_net::stream::{
-    endpoint_default_transport_config, endpoint_relay_clamped_fallback_transport_config,
-    endpoint_stream_direct_fallback_transport_config,
+    endpoint_default_transport_config, endpoint_stream_fallback_transport_config,
 };
 use hogman_net::transport::IrohPeerConnection;
 
@@ -195,6 +193,7 @@ impl SendConnectionHandler for DecliningSendHandler {
 struct PqUnionCacheKey {
     alpns: Vec<Vec<u8>>,
     any_allow_relay: bool,
+    any_allows_udp: bool,
     has_stream_listeners: bool,
     send_enabled: bool,
     has_non_send_hosting: bool,
@@ -802,6 +801,7 @@ impl PenInboundRouter {
         &self,
         active_alpns: &[Vec<u8>],
         any_allow_relay: bool,
+        any_allows_udp: bool,
         has_stream_listeners: bool,
         send_enabled: bool,
     ) -> Arc<iroh::endpoint::ServerConfig> {
@@ -809,6 +809,7 @@ impl PenInboundRouter {
         let key = PqUnionCacheKey {
             alpns: active_alpns.to_vec(),
             any_allow_relay,
+            any_allows_udp,
             has_stream_listeners,
             send_enabled,
             has_non_send_hosting,
@@ -822,10 +823,8 @@ impl PenInboundRouter {
 
         let transport_cfg = if send_enabled && !has_non_send_hosting {
             send_server_transport_config()
-        } else if any_allow_relay {
-            endpoint_relay_clamped_fallback_transport_config()
-        } else if has_stream_listeners || send_enabled {
-            endpoint_stream_direct_fallback_transport_config()
+        } else if any_allow_relay || any_allows_udp || has_stream_listeners || send_enabled {
+            endpoint_stream_fallback_transport_config(any_allow_relay, any_allows_udp)
         } else {
             endpoint_default_transport_config()
         };
@@ -920,11 +919,14 @@ impl PenInboundRouter {
                 // fail-closed to `256 KiB` initial connection `receive_window`.
                 let any_allow_relay =
                     active_host.is_some_and(|(h, _)| h.any_stream_allows_relay());
+                let any_allows_udp =
+                    active_host.is_some_and(|(h, _)| h.any_stream_allows_udp());
                 let has_stream_listeners =
                     active_host.is_some_and(|(h, _)| h.has_stream_listeners());
                 let union_cfg = self.get_or_build_pq_union_config(
                     &active_alpns,
                     any_allow_relay,
+                    any_allows_udp,
                     has_stream_listeners,
                     send_enabled,
                 );
@@ -960,7 +962,7 @@ impl PenInboundRouter {
         }
 
         match alpn.as_slice() {
-            ALPN_WEB | ALPN_GAME | ALPN_STREAM | ALPN_REVOCATION_PUSH => {
+            ALPN_WEB | ALPN_STREAM | ALPN_REVOCATION_PUSH => {
                 let host_opt = {
                     let guard = self.host_slot.load();
                     (**guard).clone()

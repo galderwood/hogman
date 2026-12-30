@@ -33,12 +33,12 @@ use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use hogman_cli::daemon::{
-    DaemonConfig, DaemonIpcRequest, DaemonRuntime, GameProtocolIpc,
-    connect_stream_dial_bind_via_daemon_ipc, connect_stream_dial_stdio_via_daemon_ipc,
-    connect_stream_listen_via_daemon_ipc, default_ipc_socket_path,
+    DaemonConfig, DaemonIpcRequest, DaemonRuntime, connect_stream_dial_bind_via_daemon_ipc,
+    connect_stream_dial_stdio_via_daemon_ipc, connect_stream_listen_via_daemon_ipc,
+    default_ipc_socket_path,
 };
 use hogman_dag::test_support::TempStateDir;
-use hogman_dag::{ALPN_STREAM, Ed25519PublicKey, GroupId};
+use hogman_dag::{ALPN_STREAM, Ed25519PublicKey, GroupId, StreamProto};
 use hogman_hostd::acl::ALPN_REVOCATION_PUSH;
 
 use common::mock_registry::MockRegistry;
@@ -181,16 +181,16 @@ async fn run_apply_toml_json(
 fn listen_tcp_req(
     gid: GroupId,
     service: &str,
-    target_tcp: SocketAddr,
+    target_addr: SocketAddr,
     allowed_peer: Ed25519PublicKey,
     http_identity: bool,
 ) -> DaemonIpcRequest {
     DaemonIpcRequest::StreamListen {
         group_id_hex: gid.to_hex(),
         service: service.to_owned(),
-        target_tcp: Some(target_tcp),
+        target_addr: Some(target_addr),
         target_unix: None,
-        proto: GameProtocolIpc::Tcp,
+        proto: StreamProto::Tcp,
         allow_all: false,
         allowed_peer_ids_hex: vec![allowed_peer.to_hex()],
         direct_only: true,
@@ -208,9 +208,9 @@ fn listen_unix_req(
     DaemonIpcRequest::StreamListen {
         group_id_hex: gid.to_hex(),
         service: service.to_owned(),
-        target_tcp: None,
+        target_addr: None,
         target_unix: Some(target_unix),
-        proto: GameProtocolIpc::Tcp,
+        proto: StreamProto::Tcp,
         allow_all: false,
         allowed_peer_ids_hex: vec![allowed_peer.to_hex()],
         direct_only: true,
@@ -223,10 +223,13 @@ fn dial_stdio_req(gid: GroupId, service: &str, target_peer: Ed25519PublicKey) ->
         group_id_hex: gid.to_hex(),
         service: service.to_owned(),
         target_peer_hex: target_peer.to_hex(),
+        proto: StreamProto::Tcp,
         bind_tcp: None,
         bind_unix: None,
+        advisory_default_port: None,
         http_mode: false,
         allow_relay: false,
+        auto_reconnect: false,
     }
 }
 
@@ -240,10 +243,13 @@ fn dial_tcp_req(
         group_id_hex: gid.to_hex(),
         service: service.to_owned(),
         target_peer_hex: target_peer.to_hex(),
+        proto: StreamProto::Tcp,
         bind_tcp: Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
         bind_unix: None,
+        advisory_default_port: None,
         http_mode,
         allow_relay: false,
+        auto_reconnect: false,
     }
 }
 
@@ -257,10 +263,13 @@ fn dial_unix_req(
         group_id_hex: gid.to_hex(),
         service: service.to_owned(),
         target_peer_hex: target_peer.to_hex(),
+        proto: StreamProto::Tcp,
         bind_tcp: None,
         bind_unix: Some(sock),
+        advisory_default_port: None,
         http_mode: false,
         allow_relay: false,
+        auto_reconnect: false,
     }
 }
 
@@ -600,7 +609,7 @@ async fn e2e_step1b_zero_share_listen_stdio_banner_duplicate_self_dial_and_demot
         .expect("StreamListen succeeds on zero-share host");
 
     // Zero-share host MUST have auto-started HostdServer advertising EXACTLY
-    // {ALPN_STREAM, ALPN_REVOCATION_PUSH} (NO ALPN_WEB/ALPN_GAME!).
+    // {ALPN_STREAM, ALPN_REVOCATION_PUSH} (NO ALPN_WEB!).
     assert!(
         host_daemon.is_pen_hosting(&gid).await,
         "StreamListen on zero-share host must auto-start embedded HostdServer"

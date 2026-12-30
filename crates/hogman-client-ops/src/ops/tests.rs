@@ -1472,7 +1472,7 @@ impl ShareAssignE2eFixture {
                     slug: slug.to_owned(),
                     kind: hogman_dag::HostShareKind::Web,
                     display_name: Some(slug.to_owned()),
-                    game_proto: None,
+                    stream_proto: None,
                     default_port: None,
                     stream_http_identity: false,
                     stream_allow_relay: false,

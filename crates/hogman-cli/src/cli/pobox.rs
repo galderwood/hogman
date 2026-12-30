@@ -1326,7 +1326,7 @@ pub(crate) async fn run_inbox_watch_to_writer<W: std::io::Write>(
 
     // Explicit `--standalone` mode: acquire exclusive `daemon.lock` fail-closed.
     let Some(_standalone_lock) =
-        DaemonLockGuard::try_acquire_for_standalone_game(&ctx.state_dir)?
+        DaemonLockGuard::try_acquire_for_standalone_stream(&ctx.state_dir)?
     else {
         bail!(
             "daemon.lock is already held by hogman daemon or another standalone process; omit `--standalone` to watch through the running daemon"

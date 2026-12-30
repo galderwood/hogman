@@ -1,5 +1,5 @@
 //! Local loopback UDP reply-address lock and bounded negative UID verification cache
-//! for [`super::GameClientTunnel`] (`#4322 #6`, `#4324`).
+//! for [`super::StreamUdpTunnel`] (`#4322 #6`, `#4324`).
 
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -32,9 +32,9 @@ pub enum UdpLockCheck {
     DropLocked { locked: SocketAddr },
 }
 
-/// Reply-address lock for the local UDP game forwarder (`#4322 #6`).
+/// Reply-address lock for the local UDP stream forwarder (`#4322 #6`).
 ///
-/// Prevents a second local process/port from hijacking inbound game server replies by
+/// Prevents a second local process/port from hijacking inbound server replies by
 /// locking onto the first verified same-UID client address (or an explicit `client_addr`)
 /// and rejecting packets from other source ports until `idle_timeout` elapses.
 #[derive(Debug, Clone)]
@@ -206,5 +206,137 @@ where
             reply_lock.write().await.commit_verified_sender(src, now);
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::Ipv4Addr;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    #[test]
+    fn udp_reply_lock_prevents_hijack_while_active_and_re_verifies_after_idle_timeout() {
+        let idle = Duration::from_secs(30);
+        let mut lock = UdpReplyLock::new(None, idle);
+        let client_a = SocketAddr::from((Ipv4Addr::LOCALHOST, 40001));
+        let hijacker_b = SocketAddr::from((Ipv4Addr::LOCALHOST, 40002));
+        let t0 = Instant::now();
+
+        assert_eq!(
+            lock.check_sender(client_a, t0),
+            UdpLockCheck::RequiresUidVerification
+        );
+        assert_eq!(lock.reply_target(), None);
+
+        lock.commit_verified_sender(client_a, t0);
+        assert_eq!(lock.reply_target(), Some(client_a));
+        assert_eq!(
+            lock.check_sender(client_a, t0 + Duration::from_secs(5)),
+            UdpLockCheck::AcceptLocked
+        );
+
+        assert_eq!(
+            lock.check_sender(hijacker_b, t0 + Duration::from_secs(10)),
+            UdpLockCheck::DropLocked { locked: client_a }
+        );
+        assert_eq!(lock.reply_target(), Some(client_a));
+
+        assert_eq!(lock.active_reply_addr(t0 + Duration::from_secs(36)), None);
+        assert_eq!(lock.reply_target(), None);
+        assert_eq!(
+            lock.check_sender(hijacker_b, t0 + Duration::from_secs(36)),
+            UdpLockCheck::RequiresUidVerification
+        );
+        assert_eq!(lock.active_reply_addr(t0 + Duration::from_secs(36)), None);
+
+        let mut explicit_lock = UdpReplyLock::new(Some(client_a), idle);
+        assert_eq!(
+            explicit_lock.active_reply_addr(t0),
+            None,
+            "unverified explicit client_addr must not receive server->client replies"
+        );
+        assert_eq!(
+            explicit_lock.check_sender(hijacker_b, t0 + Duration::from_secs(120)),
+            UdpLockCheck::DropLocked { locked: client_a }
+        );
+        assert_eq!(
+            explicit_lock.check_sender(client_a, t0),
+            UdpLockCheck::RequiresUidVerification
+        );
+        explicit_lock.commit_verified_sender(client_a, t0);
+        assert_eq!(
+            explicit_lock.active_reply_addr(t0 + Duration::from_secs(5)),
+            Some(client_a)
+        );
+        assert_eq!(
+            explicit_lock.active_reply_addr(t0 + Duration::from_secs(35)),
+            None
+        );
+        assert_eq!(explicit_lock.reply_target(), None);
+    }
+
+    #[tokio::test]
+    async fn negative_uid_cache_throttles_repeated_unverified_udp_flood_and_bounds_entries() {
+        let reply_lock = RwLock::new(UdpReplyLock::new(None, Duration::from_secs(30)));
+        let mut neg_cache = UdpNegativeUidCache::new(
+            UDP_UID_NEGATIVE_CACHE_TTL,
+            UDP_UID_NEGATIVE_CACHE_MAX_ENTRIES,
+        );
+        let attacker = SocketAddr::from((Ipv4Addr::LOCALHOST, 55555));
+        let verifier_calls = Arc::new(AtomicUsize::new(0));
+        let t0 = Instant::now();
+
+        for i in 0..50u64 {
+            let calls = Arc::clone(&verifier_calls);
+            let res = authorize_udp_sender_with_verifier(
+                &reply_lock,
+                &mut neg_cache,
+                attacker,
+                t0 + Duration::from_millis(i * 10),
+                move |_| async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Err("UID mismatch".to_owned())
+                },
+            )
+            .await;
+            assert!(res.is_err());
+        }
+        assert_eq!(
+            verifier_calls.load(Ordering::SeqCst),
+            1,
+            "negative UID cache MUST prevent repeated sysctl/UID checks during 5s TTL"
+        );
+        assert_eq!(reply_lock.write().await.active_reply_addr(t0), None);
+
+        let calls = Arc::clone(&verifier_calls);
+        assert!(
+            authorize_udp_sender_with_verifier(
+                &reply_lock,
+                &mut neg_cache,
+                attacker,
+                t0 + Duration::from_secs(6),
+                move |_| async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    Err("UID mismatch".to_owned())
+                },
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(verifier_calls.load(Ordering::SeqCst), 2);
+
+        for port in 20_000u16..20_400u16 {
+            let src = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+            neg_cache.record_failure(src, t0 + Duration::from_secs(7));
+        }
+        assert!(
+            neg_cache.len() <= UDP_UID_NEGATIVE_CACHE_MAX_ENTRIES,
+            "negative UID cache size {} exceeded cap {}",
+            neg_cache.len(),
+            UDP_UID_NEGATIVE_CACHE_MAX_ENTRIES
+        );
     }
 }

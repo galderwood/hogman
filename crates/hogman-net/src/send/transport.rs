@@ -16,11 +16,10 @@ use std::time::Duration;
 use iroh::endpoint::{ConnectOptions, Connection, IdleTimeout, QuicTransportConfig, VarInt};
 use iroh::{Endpoint, EndpointAddr};
 
-use crate::game::direct::{
-    connect_direct_only_with_alpn_and_close_code, wait_for_direct_path_with_close_code,
-    watch_direct_only_with_close_code,
+use crate::direct::{
+    DIRECT_BARRIER_TIMEOUT, DirectPathGuard, connect_direct_only_with_alpn_and_close_code,
+    is_direct_selected, wait_for_direct_path_with_close_code, watch_direct_only_with_close_code,
 };
-use crate::game::{DIRECT_BARRIER_TIMEOUT, DirectPathGuard, is_direct_selected};
 use crate::stream::ENDPOINT_INITIAL_RECEIVE_WINDOW_BYTES;
 use crate::transport::IrohPeerConnection;
 use crate::{ALPN_SEND, NetError, Result};
@@ -48,7 +47,7 @@ pub const SEND_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(5);
 /// Default Direct-Path Barrier timeout for `ALPN_SEND` (`5 s`).
 pub const SEND_DIRECT_BARRIER_TIMEOUT: Duration = DIRECT_BARRIER_TIMEOUT;
 
-// Application QUIC close codes (`"SND\x01"..`, distinct from `GAME_CLOSE_CODE_* = 0x4741_4D*`,
+// Application QUIC close codes (`"SND\x01"..`, distinct from `DIRECT_CLOSE_CODE_* = 0x4741_4D*`,
 // `WEB_DIRECT_ONLY_STOP_CODE = 0x5745_4201`, and `HOSTD_CLOSE_CODE_* = 0x484F_53*`).
 
 /// Application QUIC close code sent when an `ALPN_SEND` connection loses its direct IP path.
@@ -87,6 +86,7 @@ pub fn send_client_transport_config() -> QuicTransportConfig {
         .stream_receive_window(VarInt::from_u32(SEND_STREAM_RECEIVE_WINDOW_BYTES))
         .receive_window(VarInt::from_u32(SEND_CONN_RECEIVE_WINDOW_BYTES))
         .send_window(SEND_CONN_SEND_WINDOW_BYTES)
+        .datagram_receive_buffer_size(None)
         .build()
 }
 
@@ -109,6 +109,7 @@ pub fn send_server_transport_config() -> QuicTransportConfig {
         .stream_receive_window(VarInt::from_u32(SEND_STREAM_RECEIVE_WINDOW_BYTES))
         .receive_window(VarInt::from_u32(ENDPOINT_INITIAL_RECEIVE_WINDOW_BYTES))
         .send_window(SEND_SERVER_INITIAL_SEND_WINDOW_BYTES)
+        .datagram_receive_buffer_size(None)
         .build()
 }
 

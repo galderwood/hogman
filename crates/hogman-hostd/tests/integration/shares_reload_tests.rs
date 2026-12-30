@@ -346,16 +346,15 @@ async fn hostd_reload_shares_updates_live_http_folder_game_routes_and_preserves_
     let fqdn1 = "app1--mypen.pens.example";
     let fqdn2 = "app2--mypen.pens.example";
     let fqdn_folder = "files--mypen.pens.example";
-    let fqdn_game = "mcsrv--mypen.pens.example";
 
     // Start with 1 Web share (`app1`) and empty `streams.json` v2.
     let mut file = LocalSharesFile::empty(Some("mypen".to_owned()));
     file.upsert_share(LocalShareSpec::web("app1", format!("http://{up1_addr}")));
     file.save_to_file(&shares_path).unwrap();
 
-    let mut streams_file = LocalStreamsFile::empty();
-    streams_file.pen_slug = Some("mypen".to_owned());
+    let streams_file = LocalStreamsFile::empty();
     streams_file.save_to_file(&streams_path).unwrap();
+    let mut streams_file = streams_file;
 
     let (group_id, owner_sk, host_sk, state) = make_test_pen();
     let host_pk = host_sk.public_key();
@@ -375,9 +374,9 @@ async fn hostd_reload_shares_updates_live_http_folder_game_routes_and_preserves_
     assert_eq!(body1, "from-share-one");
     let (st2_before, _) = send_https_get(&hostd, &ca, host_pk, fqdn2, "/").await;
     assert_eq!(st2_before, StatusCode::NOT_FOUND);
-    assert!(!hostd.game_host().has_share(fqdn_game));
+    assert!(hostd.stream_registry().get("mcsrv").is_none());
 
-    // 2. Add app2 (Web) and files (Folder) to shares.json v2, and mcsrv (tcp_udp) via reload_game_listeners!
+    // 2. Add app2 (Web) and files (Folder) to shares.json v2, and mcsrv (tcp_udp) via reload_streams!
     file.upsert_share(LocalShareSpec::web("app2", format!("http://{up2_addr}")));
     file.upsert_share(LocalShareSpec::folder("files", &folder_dir));
     file.save_to_file(&shares_path).unwrap();
@@ -394,13 +393,13 @@ async fn hostd_reload_shares_updates_live_http_folder_game_routes_and_preserves_
         .await
         .expect("valid reload_shares must succeed");
     assert_eq!(new_count, 3);
-    let (_, game_specs) = LocalStreamsFile::load_from_file(&streams_path)
+    let stream_specs = LocalStreamsFile::load_from_file(&streams_path)
         .unwrap()
-        .to_listener_specs(None, TEST_APEX, UpstreamPolicy::default(), hostd.dial_guard())
+        .to_stream_service_specs(hostd.dial_guard())
         .expect("valid streams.json");
     hostd
-        .reload_game_listeners(game_specs)
-        .expect("valid reload_game_listeners must succeed");
+        .reload_streams(stream_specs)
+        .expect("valid reload_streams must succeed");
 
     let (st1, body1) = send_https_get(&hostd, &ca, host_pk, fqdn1, "/").await;
     assert_eq!(st1, StatusCode::OK);
@@ -411,7 +410,7 @@ async fn hostd_reload_shares_updates_live_http_folder_game_routes_and_preserves_
     let (st_dir, body_dir) = send_https_get(&hostd, &ca, host_pk, fqdn_folder, "/hello.txt").await;
     assert_eq!(st_dir, StatusCode::OK);
     assert_eq!(body_dir, "folder-payload-v1");
-    assert!(hostd.game_host().has_share(fqdn_game));
+    assert!(hostd.stream_registry().get("mcsrv").is_some());
 
     // 3. Invalid edits MUST fail closed WITHOUT dropping any of the existing live shares/listeners!
     let self_port = *hostd
@@ -499,23 +498,23 @@ async fn hostd_reload_shares_updates_live_http_folder_game_routes_and_preserves_
     let (st2_after, body2_after) = send_https_get(&hostd, &ca, host_pk, fqdn2, "/").await;
     assert_eq!(st2_after, StatusCode::OK);
     assert_eq!(body2_after, "from-share-two");
-    assert!(hostd.game_host().has_share(fqdn_game));
+    assert!(hostd.stream_registry().get("mcsrv").is_some());
 
-    // 4. Remove app1 from shares.json and mcsrv from game_host -> routes & cert unloaded!
+    // 4. Remove app1 from shares.json and mcsrv from stream_registry -> routes & cert unloaded!
     assert!(file.remove_share("app1"));
     file.save_to_file(&shares_path).unwrap();
     assert_eq!(hostd.reload_shares().await.unwrap(), 2);
 
     assert!(streams_file.remove_stream("mcsrv"));
     streams_file.save_to_file(&streams_path).unwrap();
-    hostd.reload_game_listeners(Vec::new()).unwrap();
+    hostd.reload_streams(Vec::new()).unwrap();
 
     assert!(!hostd.http_proxy().has_route(fqdn1));
     assert!(
         !cert_resolver.has_cert(fqdn1),
         "removed share cert must be unloaded from ShareCertResolver"
     );
-    assert!(!hostd.game_host().has_share(fqdn_game));
+    assert!(hostd.stream_registry().get("mcsrv").is_none());
     assert!(hostd.http_proxy().has_route(fqdn2));
     assert!(hostd.http_proxy().has_route(fqdn_folder));
 

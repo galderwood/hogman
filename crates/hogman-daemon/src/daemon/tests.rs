@@ -1344,7 +1344,7 @@ fn native_host_snapshot_emits_verified_sorted_http_shares_and_excludes_game_and_
     use std::collections::BTreeMap;
 
     use hogman_dag::{
-        AddDeviceOp, GameProtocol, GrantId, HostShareEntry, HostShareKind, IssueCertGrantOp,
+        AddDeviceOp, GrantId, HostShareEntry, HostShareKind, IssueCertGrantOp, StreamProto,
         sign_acme_root_grant,
     };
 
@@ -1563,17 +1563,17 @@ fn native_host_snapshot_emits_verified_sorted_http_shares_and_excludes_game_and_
                 slug: "zebra".to_owned(),
                 kind: HostShareKind::Web,
                 display_name: Some("Zebra Host Label".to_owned()),
-                game_proto: None,
+                stream_proto: None,
                 default_port: None,
                 stream_http_identity: false,
                 stream_allow_relay: false,
             },
-            // Invalid game metadata (missing required game_proto) must NOT fall back to Web!
+            // Invalid stream metadata (explicit StreamProto::Tcp is non-canonical) must NOT fall back to Web!
             HostShareEntry {
                 slug: "badgame".to_owned(),
-                kind: HostShareKind::Game,
-                display_name: Some("Broken Game".to_owned()),
-                game_proto: None,
+                kind: HostShareKind::Stream,
+                display_name: Some("Broken Stream".to_owned()),
+                stream_proto: Some(StreamProto::Tcp),
                 default_port: Some(25565),
                 stream_http_identity: false,
                 stream_allow_relay: false,
@@ -1582,16 +1582,16 @@ fn native_host_snapshot_emits_verified_sorted_http_shares_and_excludes_game_and_
                 slug: "alpha".to_owned(),
                 kind: HostShareKind::Folder,
                 display_name: Some("Alpha Files".to_owned()),
-                game_proto: None,
+                stream_proto: None,
                 default_port: None,
                 stream_http_identity: false,
                 stream_allow_relay: false,
             },
             HostShareEntry {
                 slug: "minecraft".to_owned(),
-                kind: HostShareKind::Game,
+                kind: HostShareKind::Stream,
                 display_name: Some("Survival".to_owned()),
-                game_proto: Some(GameProtocol::Tcp),
+                stream_proto: Some(StreamProto::TcpUdp),
                 default_port: Some(25565),
                 stream_http_identity: false,
                 stream_allow_relay: false,
@@ -1646,7 +1646,7 @@ fn native_host_snapshot_emits_verified_sorted_http_shares_and_excludes_game_and_
             slug: format!("app{i:03}"),
             kind: HostShareKind::Web,
             display_name: Some(format!("App {i:03}")),
-            game_proto: None,
+            stream_proto: None,
             default_port: None,
             stream_http_identity: false,
             stream_allow_relay: false,
@@ -1853,12 +1853,12 @@ fn native_host_snapshot_excludes_shares_with_missing_or_invalid_host_metadata() 
         host_pk,
         vec![
             // `missing` intentionally has NO entry in cached_host_shares.
-            // `invalidgame` fails HostShareEntry::validate() (Game missing game_proto).
+            // `invalidgame` fails HostShareEntry::validate() (explicit StreamProto::Tcp is non-canonical).
             HostShareEntry {
                 slug: "invalidgame".to_owned(),
-                kind: HostShareKind::Game,
-                display_name: Some("Broken Game".to_owned()),
-                game_proto: None,
+                kind: HostShareKind::Stream,
+                display_name: Some("Broken Stream".to_owned()),
+                stream_proto: Some(hogman_dag::StreamProto::Tcp),
                 default_port: Some(25565),
                 stream_http_identity: false,
                 stream_allow_relay: false,
@@ -1868,7 +1868,7 @@ fn native_host_snapshot_excludes_shares_with_missing_or_invalid_host_metadata() 
                 slug: "invalidweb".to_owned(),
                 kind: HostShareKind::Web,
                 display_name: Some("Broken Web".to_owned()),
-                game_proto: None,
+                stream_proto: None,
                 default_port: Some(8080),
                 stream_http_identity: false,
                 stream_allow_relay: false,
@@ -1878,7 +1878,7 @@ fn native_host_snapshot_excludes_shares_with_missing_or_invalid_host_metadata() 
                 slug: "validweb".to_owned(),
                 kind: HostShareKind::Web,
                 display_name: Some("Host Verified Web".to_owned()),
-                game_proto: None,
+                stream_proto: None,
                 default_port: None,
                 stream_http_identity: false,
                 stream_allow_relay: false,
@@ -2596,8 +2596,8 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
     use std::collections::BTreeMap;
 
     use hogman_dag::{
-        AddDeviceOp, GameProtocol, GrantId, HostShareEntry, HostShareKind, IssueCertGrantOp,
-        SelfRevokeDeviceOp, SetDeviceHostOp, sign_acme_root_grant,
+        AddDeviceOp, GrantId, HostShareEntry, HostShareKind, IssueCertGrantOp,
+        SelfRevokeDeviceOp, SetDeviceHostOp, StreamProto, sign_acme_root_grant,
     };
 
     use crate::ops::{
@@ -2937,7 +2937,7 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
                 slug: "photos".to_owned(),
                 kind: HostShareKind::Web,
                 display_name: Some("Photos".to_owned()),
-                game_proto: None,
+                stream_proto: None,
                 default_port: None,
                 stream_http_identity: false,
                 stream_allow_relay: false,
@@ -2946,16 +2946,16 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
                 slug: "docs".to_owned(),
                 kind: HostShareKind::Folder,
                 display_name: Some("Docs".to_owned()),
-                game_proto: None,
+                stream_proto: None,
                 default_port: None,
                 stream_http_identity: false,
                 stream_allow_relay: false,
             },
             HostShareEntry {
                 slug: "minecraft".to_owned(),
-                kind: HostShareKind::Game,
+                kind: HostShareKind::Stream,
                 display_name: Some("Minecraft".to_owned()),
-                game_proto: Some(GameProtocol::Tcp),
+                stream_proto: Some(StreamProto::TcpUdp),
                 default_port: Some(25565),
                 stream_http_identity: false,
                 stream_allow_relay: false,
@@ -3029,14 +3029,13 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
     };
     save_local_shares_file(&shares_path, &local_shares_file).unwrap();
     let streams_path = default_streams_file_path(&state_dir, &group_id);
-    let mut local_streams_file = LocalStreamsFile::new(vec![
+    let local_streams_file = LocalStreamsFile::new(vec![
         hogman_hostd::config::LocalStreamSpec::tcp_udp(
             "minecraft",
             "127.0.0.1:25565".parse().unwrap(),
             hogman_hostd::config::LocalAllowedPeers::All,
         ),
     ]);
-    local_streams_file.pen_slug = Some("myfarm".to_owned());
     local_streams_file.save_to_file(&streams_path).unwrap();
 
     // Populate PO Box inbox, sealed secret, and agent result.
@@ -3187,7 +3186,7 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
     };
     let s_photos = find_share("photos");
     assert_eq!(s_photos.kind, HostShareKind::Web);
-    assert_eq!(s_photos.game_proto, None);
+    assert_eq!(s_photos.stream_proto, None);
     assert_eq!(s_photos.default_port, None);
     assert_eq!(s_photos.host_device_name, "laptop");
     assert!(s_photos.hosted_by_this_device);
@@ -3205,8 +3204,8 @@ fn admin_dashboard_snapshot_populates_enriched_member_share_and_pen_metadata() {
     );
 
     let s_mc = find_share("minecraft");
-    assert_eq!(s_mc.kind, HostShareKind::Game);
-    assert_eq!(s_mc.game_proto, Some(GameProtocol::Tcp));
+    assert_eq!(s_mc.kind, HostShareKind::Stream);
+    assert_eq!(s_mc.stream_proto, Some(StreamProto::TcpUdp));
     assert_eq!(s_mc.default_port, Some(25565));
     assert!(s_mc.hosted_by_this_device);
     assert_eq!(s_mc.upstream_target.as_deref(), Some("127.0.0.1:25565"));

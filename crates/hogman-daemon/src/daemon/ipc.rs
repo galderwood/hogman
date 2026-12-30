@@ -1,6 +1,6 @@
 //! Dedicated host-only local IPC server and client (`<state_dir>/ipc.sock` on Unix;
 //! deterministic owner-only `\\.\pipe\hogman-ipc-<32-hex>` on Windows) coordinating
-//! process-tethered `ALPN_GAME`, `ALPN_STREAM`, events, and `ALPN_SEND` sessions with
+//! process-tethered `ALPN_STREAM` (TCP, UDP, TCP+UDP), events, and `ALPN_SEND` sessions with
 //! `hogman daemon`.
 //!
 //! Security & transport contracts:
@@ -14,7 +14,7 @@
 //!   + Medium+ IL on EVERY accept (server) and `GetSecurityInfo` + `GetNamedPipeServerProcessId`
 //!     before I/O (client).
 //! - Tagged JSON schema (`#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]`)
-//!   with partitioned concurrency semaphores (`game_connect: 16`, `stream_listen: 16`,
+//!   with partitioned concurrency semaphores (`stream_listen: 16`,
 //!   `stream_dial: 64`, `events_inbox_watch: 16`, `events_cli: 16`, `events_tui: 4`,
 //!   `send_outbound: 8`, `send_receive: 4`) so active listeners, `ProxyCommand` sessions,
 //!   `hogman inbox --watch`, `hogman events`, `hogman vt100`, and transfers never starve each other.
@@ -50,21 +50,16 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use hogman_dag::names::{ShareLabel, validate_pen_slug};
-use hogman_dag::{AuthorityState, Ed25519PublicKey, GroupId};
+use hogman_dag::names::validate_pen_slug;
+use hogman_dag::{AuthorityState, Ed25519PublicKey, GroupId, StreamProto};
 use hogman_hostd::acl::AllowedPeers;
 use hogman_hostd::config::{LocalShareSpec, LocalStreamSpec};
-use hogman_hostd::game_host::{GameListenerRegistration, GameListenerSpec};
 use hogman_hostd::ssrf::unmap_ip;
-use hogman_hostd::stream_host::{StreamServiceRegistration, StreamServiceSpec, StreamTarget};
+use hogman_hostd::stream_host::{StreamServiceSpec, StreamTarget};
 use hogman_net::stream::validate_stream_service_slug;
 use hogman_net::target_validation::is_denied_game_port;
 use hogman_net::transport::PeerEndpointAddr;
 
-use crate::game_client::{
-    DEFAULT_HOST_ACTIVITY_CHECK_INTERVAL, DEFAULT_UDP_CLIENT_IDLE_TIMEOUT, GameClientTunnel,
-    GameProtocol, GameTunnelConfig, LiveHostActivityMonitor, verify_game_host_active,
-};
 use crate::native_host::NativeHostError;
 #[cfg(unix)]
 use crate::native_host::{bind_hardened_unix_listener, verify_unix_socket_ownership};
@@ -79,7 +74,9 @@ use crate::state::{ClientStore, PenClientRecord, PenLifecycleStatus, validate_co
 #[cfg(unix)]
 use crate::stream_forward::{splice_quic_and_stream, splice_unix_and_stdio};
 use crate::stream_forward::{
-    StreamClientConnection, StreamLocalForwarder, build_stream_bind_preamble,
+    DEFAULT_HOST_ACTIVITY_CHECK_INTERVAL, DEFAULT_UDP_CLIENT_IDLE_TIMEOUT,
+    LiveHostActivityMonitor, StreamClientConnection, StreamLocalForwarder, StreamUdpTunnel,
+    StreamUdpTunnelConfig, build_stream_bind_preamble, verify_stream_host_active,
 };
 
 use super::connects::{
@@ -94,9 +91,6 @@ use super::runtime::DaemonInner;
 
 /// Default filename for the dedicated host-only CLI ↔ daemon IPC socket (`<state_dir>/ipc.sock`).
 pub const IPC_SOCKET_FILE_NAME: &str = "ipc.sock";
-
-/// Hard upper bound on simultaneous daemon-coordinated `GameClientTunnel` instances.
-pub const MAX_CONCURRENT_DAEMON_GAME_TUNNELS: usize = 16;
 
 /// Hard upper bound on simultaneous daemon-coordinated `ALPN_STREAM` listener registrations.
 pub const MAX_CONCURRENT_DAEMON_STREAM_LISTENERS: usize = 16;
@@ -137,11 +131,11 @@ pub const MAX_IPC_REQUEST_BYTES: usize = 512 * 1024;
 /// and all registered listeners in `stream_list`).
 pub const MAX_IPC_RESPONSE_BYTES: usize = 64 * 1024;
 
-/// Maximum number of explicit `direct_addrs` accepted in a `game_connect` request.
-pub const MAX_GAME_IPC_DIRECT_ADDRS: usize = 16;
-
 /// Maximum number of explicit `allowed_peer_ids_hex` accepted in a `stream_listen` request.
 pub const MAX_STREAM_LISTEN_ALLOWED_PEERS: usize = 128;
+
+/// Maximum number of `direct_addrs` hints accepted in a `send_start` IPC request.
+const MAX_SEND_IPC_DIRECT_ADDRS: usize = 16;
 
 /// Server-side timeout for reading a single newline-delimited [`DaemonIpcRequest`].
 pub const IPC_REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(5);
@@ -211,15 +205,6 @@ pub fn is_ipc_endpoint_present(ipc_path: &Path) -> bool {
     }
 }
 
-/// Wire protocol enum for `game_connect` requests.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum GameProtocolIpc {
-    Tcp,
-    Udp,
-    TcpAndUdp,
-}
-
 /// Consumer pool selector for host-only `ipc.sock` `events` subscriptions so `hogman events`
 /// scripts cannot starve `hogman inbox --watch` sessions (and vice versa, `RT-1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -228,30 +213,6 @@ pub enum EventsConsumer {
     InboxWatch,
     EventsCli,
     Tui,
-}
-
-impl From<GameProtocol> for GameProtocolIpc {
-    fn from(proto: GameProtocol) -> Self {
-        match proto {
-            GameProtocol::Tcp => Self::Tcp,
-            GameProtocol::Udp => Self::Udp,
-            GameProtocol::TcpAndUdp => Self::TcpAndUdp,
-        }
-    }
-}
-
-impl From<GameProtocolIpc> for GameProtocol {
-    fn from(proto: GameProtocolIpc) -> Self {
-        match proto {
-            GameProtocolIpc::Tcp => Self::Tcp,
-            GameProtocolIpc::Udp => Self::Udp,
-            GameProtocolIpc::TcpAndUdp => Self::TcpAndUdp,
-        }
-    }
-}
-
-const fn default_stream_listen_proto() -> GameProtocolIpc {
-    GameProtocolIpc::Tcp
 }
 
 const fn default_true() -> bool {
@@ -270,7 +231,7 @@ pub enum DaemonIpcError {
     DaemonRejected(String),
 }
 
-/// Read-only metadata entry for one active listener (`ALPN_STREAM` TCP or `ALPN_GAME` UDP/TCP+UDP)
+/// Read-only metadata entry for one active `ALPN_STREAM` listener (TCP, UDP, or TCP+UDP)
 /// returned by `stream_list`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -295,31 +256,15 @@ pub struct StreamServiceListEntry {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DaemonIpcRequest {
-    GameConnect {
-        group_id_hex: String,
-        share_fqdn: String,
-        host_pubkey_hex: String,
-        #[serde(default)]
-        direct_addrs: Vec<SocketAddr>,
-        protocol: GameProtocolIpc,
-        #[serde(default)]
-        local_tcp_port: u16,
-        #[serde(default)]
-        local_udp_port: u16,
-        #[serde(default)]
-        advisory_default_port: Option<u16>,
-        #[serde(default)]
-        client_addr: Option<SocketAddr>,
-    },
     StreamListen {
         group_id_hex: String,
         service: String,
         #[serde(default)]
-        target_tcp: Option<SocketAddr>,
+        target_addr: Option<SocketAddr>,
         #[serde(default)]
         target_unix: Option<PathBuf>,
-        #[serde(default = "default_stream_listen_proto")]
-        proto: GameProtocolIpc,
+        #[serde(default)]
+        proto: StreamProto,
         #[serde(default)]
         allow_all: bool,
         #[serde(default)]
@@ -334,13 +279,19 @@ pub enum DaemonIpcRequest {
         service: String,
         target_peer_hex: String,
         #[serde(default)]
+        proto: StreamProto,
+        #[serde(default)]
         bind_tcp: Option<SocketAddr>,
         #[serde(default)]
         bind_unix: Option<PathBuf>,
         #[serde(default)]
+        advisory_default_port: Option<u16>,
+        #[serde(default)]
         http_mode: bool,
         #[serde(default)]
         allow_relay: bool,
+        #[serde(default)]
+        auto_reconnect: bool,
     },
     /// Read-only listing of currently registered TCP & UDP/TCP+UDP listeners in `hogman daemon`.
     StreamList {
@@ -480,15 +431,6 @@ impl DaemonIpcResponse {
         }
     }
 
-    /// Constructs a successful `game_connect` response carrying daemon-bound loopback addresses.
-    pub fn ok_game(local_tcp_addr: Option<SocketAddr>, local_udp_addr: Option<SocketAddr>) -> Self {
-        Self {
-            local_tcp_addr,
-            local_udp_addr,
-            ..Self::ok_empty()
-        }
-    }
-
     /// Constructs a successful `stream_listen` response.
     pub fn ok_listen() -> Self {
         Self::ok_empty()
@@ -520,14 +462,16 @@ impl DaemonIpcResponse {
         Self::ok_empty()
     }
 
-    /// Constructs a successful `stream_dial` response (stdio or `--bind`).
+    /// Constructs a successful `stream_dial` response (stdio, TCP, UDP, TCP+UDP, or UDS bind).
     pub fn ok_stream_dial(
         local_tcp_addr: Option<SocketAddr>,
+        local_udp_addr: Option<SocketAddr>,
         local_unix_path: Option<PathBuf>,
         relayed: bool,
     ) -> Self {
         Self {
             local_tcp_addr,
+            local_udp_addr,
             local_unix_path,
             relayed: Some(relayed),
             ..Self::ok_empty()
@@ -607,25 +551,12 @@ impl DaemonIpcNotice {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct ValidatedGameConnectRequest {
-    pub group_id: GroupId,
-    pub share_fqdn: String,
-    pub host_pubkey: Ed25519PublicKey,
-    pub direct_addrs: Vec<SocketAddr>,
-    pub protocol: GameProtocol,
-    pub local_tcp_port: u16,
-    pub local_udp_port: u16,
-    pub advisory_default_port: Option<u16>,
-    pub client_addr: Option<SocketAddr>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ValidatedStreamListenRequest {
     pub group_id: GroupId,
     pub service: String,
-    pub target_tcp: Option<SocketAddr>,
+    pub target_addr: Option<SocketAddr>,
     pub target_unix: Option<PathBuf>,
-    pub proto: GameProtocol,
+    pub proto: StreamProto,
     pub allowed_peers: AllowedPeers,
     pub direct_only: bool,
     pub http_identity: bool,
@@ -636,10 +567,13 @@ pub(crate) struct ValidatedStreamDialRequest {
     pub group_id: GroupId,
     pub service: String,
     pub target_peer: Ed25519PublicKey,
+    pub proto: StreamProto,
     pub bind_tcp: Option<SocketAddr>,
     pub bind_unix: Option<PathBuf>,
+    pub advisory_default_port: Option<u16>,
     pub http_mode: bool,
     pub allow_relay: bool,
+    pub auto_reconnect: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -670,99 +604,13 @@ pub(crate) fn validate_events_fields(
     }
 }
 
-/// Validates a game share FQDN as a strict ASCII hostname (`1..=253` bytes, RFC 1035 labels)
-/// and returns its canonical lowercase form.
-pub(crate) fn validate_share_fqdn(raw: &str) -> Result<String, String> {
-    if raw.is_empty() {
-        return Err("share_fqdn must not be empty".to_owned());
-    }
-    if raw.len() > 253 {
-        return Err(format!(
-            "share_fqdn length {} exceeds maximum 253 bytes",
-            raw.len()
-        ));
-    }
-    if raw.starts_with('.') || raw.ends_with('.') {
-        return Err("share_fqdn must not start or end with '.'".to_owned());
-    }
-    for label in raw.split('.') {
-        if label.is_empty() || label.len() > 63 {
-            return Err("share_fqdn contains an empty or >63-byte label".to_owned());
-        }
-        let bytes = label.as_bytes();
-        if bytes[0] == b'-' || bytes[bytes.len() - 1] == b'-' {
-            return Err("share_fqdn label must not start or end with '-'".to_owned());
-        }
-        if !bytes
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || *b == b'-')
-        {
-            return Err("share_fqdn contains invalid hostname characters".to_owned());
-        }
-    }
-    Ok(raw.to_ascii_lowercase())
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn validate_game_connect_fields(
-    group_id_hex: String,
-    share_fqdn: String,
-    host_pubkey_hex: String,
-    direct_addrs: Vec<SocketAddr>,
-    protocol: GameProtocolIpc,
-    local_tcp_port: u16,
-    local_udp_port: u16,
-    advisory_default_port: Option<u16>,
-    client_addr: Option<SocketAddr>,
-) -> Result<ValidatedGameConnectRequest, String> {
-    let group_id =
-        GroupId::from_hex(&group_id_hex).map_err(|err| format!("invalid group_id_hex: {err}"))?;
-    let host_pubkey = Ed25519PublicKey::from_hex(&host_pubkey_hex)
-        .map_err(|err| format!("invalid host_pubkey_hex: {err}"))?;
-    host_pubkey
-        .validate()
-        .map_err(|err| format!("invalid host_pubkey: {err}"))?;
-    let share_fqdn = validate_share_fqdn(&share_fqdn)?;
-    if direct_addrs.len() > MAX_GAME_IPC_DIRECT_ADDRS {
-        return Err(format!(
-            "direct_addrs count {} exceeds maximum ({MAX_GAME_IPC_DIRECT_ADDRS})",
-            direct_addrs.len()
-        ));
-    }
-    for addr in &direct_addrs {
-        if addr.port() == 0 || addr.ip().is_unspecified() {
-            return Err(format!(
-                "invalid direct_addrs entry {addr}: port must be non-zero and IP must be specified"
-            ));
-        }
-    }
-    if let Some(ca) = client_addr
-        && !ca.ip().is_loopback()
-    {
-        return Err(format!(
-            "refusing non-loopback client_addr {ca}; game tunnel binds loopback (127.0.0.1 / ::1) ONLY"
-        ));
-    }
-    Ok(ValidatedGameConnectRequest {
-        group_id,
-        share_fqdn,
-        host_pubkey,
-        direct_addrs,
-        protocol: protocol.into(),
-        local_tcp_port,
-        local_udp_port,
-        advisory_default_port,
-        client_addr,
-    })
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn validate_stream_listen_fields(
     group_id_hex: String,
     service: String,
-    target_tcp: Option<SocketAddr>,
+    target_addr: Option<SocketAddr>,
     target_unix: Option<PathBuf>,
-    proto: GameProtocolIpc,
+    proto: StreamProto,
     allow_all: bool,
     allowed_peer_ids_hex: Vec<String>,
     direct_only: bool,
@@ -772,13 +620,11 @@ pub(crate) fn validate_stream_listen_fields(
         GroupId::from_hex(&group_id_hex).map_err(|err| format!("invalid group_id_hex: {err}"))?;
     let service = validate_stream_service_slug(&service)
         .map_err(|err| format!("invalid stream service slug: {err}"))?;
-    let proto: GameProtocol = proto.into();
 
-    let is_game_proto = matches!(proto, GameProtocol::Udp | GameProtocol::TcpAndUdp);
-    if is_game_proto {
+    if proto.allows_udp() {
         if target_unix.is_some() {
             return Err(
-                "UDP / TCP+UDP listeners do not support target_unix; use loopback target_tcp"
+                "UDP / TCP+UDP listeners do not support target_unix; use loopback target_addr"
                     .to_owned(),
             );
         }
@@ -793,15 +639,15 @@ pub(crate) fn validate_stream_listen_fields(
         }
     }
 
-    match (&target_tcp, &target_unix) {
+    match (&target_addr, &target_unix) {
         (Some(addr), None) => {
             if !unmap_ip(addr.ip()).is_loopback() {
                 return Err(format!(
-                    "refusing non-loopback target_tcp {addr}; listeners target loopback (127.0.0.1 / ::1) ONLY"
+                    "refusing non-loopback target_addr {addr}; listeners target loopback (127.0.0.1 / ::1) ONLY"
                 ));
             }
             if addr.port() == 0 {
-                return Err("target_tcp port must be non-zero".to_owned());
+                return Err("target_addr port must be non-zero".to_owned());
             }
             if allow_all && is_denied_game_port(addr.port()) {
                 return Err(format!(
@@ -820,12 +666,12 @@ pub(crate) fn validate_stream_listen_fields(
         }
         (Some(_), Some(_)) => {
             return Err(
-                "stream_listen must specify exactly one of target_tcp or target_unix, not both"
+                "stream_listen must specify exactly one of target_addr or target_unix, not both"
                     .to_owned(),
             );
         }
         (None, None) => {
-            return Err("stream_listen must specify either target_tcp or target_unix".to_owned());
+            return Err("stream_listen must specify either target_addr or target_unix".to_owned());
         }
     }
 
@@ -871,7 +717,7 @@ pub(crate) fn validate_stream_listen_fields(
     Ok(ValidatedStreamListenRequest {
         group_id,
         service,
-        target_tcp,
+        target_addr,
         target_unix,
         proto,
         allowed_peers,
@@ -885,10 +731,13 @@ pub(crate) fn validate_stream_dial_fields(
     group_id_hex: String,
     service: String,
     target_peer_hex: String,
+    proto: StreamProto,
     bind_tcp: Option<SocketAddr>,
     bind_unix: Option<PathBuf>,
+    advisory_default_port: Option<u16>,
     http_mode: bool,
     allow_relay: bool,
+    auto_reconnect: bool,
 ) -> Result<ValidatedStreamDialRequest, String> {
     let group_id =
         GroupId::from_hex(&group_id_hex).map_err(|err| format!("invalid group_id_hex: {err}"))?;
@@ -902,6 +751,29 @@ pub(crate) fn validate_stream_dial_fields(
 
     if bind_tcp.is_some() && bind_unix.is_some() {
         return Err("stream_dial cannot set both bind_tcp and bind_unix".to_owned());
+    }
+    if proto.allows_udp() {
+        if bind_unix.is_some() {
+            return Err(
+                "UDP / TCP+UDP connect does not support bind_unix (use loopback bind_tcp)"
+                    .to_owned(),
+            );
+        }
+        if bind_tcp.is_none() {
+            return Err(
+                "UDP / TCP+UDP connect does not support stdio mode (bind_tcp is required)"
+                    .to_owned(),
+            );
+        }
+        if http_mode {
+            return Err("UDP / TCP+UDP connect does not support http_mode".to_owned());
+        }
+        if allow_relay {
+            return Err(
+                "UDP / TCP+UDP connect is strictly Direct-Only (allow_relay must be false)"
+                    .to_owned(),
+            );
+        }
     }
     if http_mode && bind_tcp.is_none() && bind_unix.is_none() {
         return Err("http_mode requires bind_tcp or bind_unix".to_owned());
@@ -921,15 +793,20 @@ pub(crate) fn validate_stream_dial_fields(
             path.display()
         ));
     }
+    let advisory_default_port =
+        advisory_default_port.filter(|&p| p >= 1024 && !is_denied_game_port(p));
 
     Ok(ValidatedStreamDialRequest {
         group_id,
         service,
         target_peer,
+        proto,
         bind_tcp,
         bind_unix,
+        advisory_default_port,
         http_mode,
         allow_relay,
+        auto_reconnect,
     })
 }
 
@@ -1000,7 +877,7 @@ pub(crate) fn verify_pen_active_host_by_group_id(
     host_pubkey: &Ed25519PublicKey,
 ) -> anyhow::Result<(PenClientRecord, AuthorityState)> {
     let (rec, state) = verify_active_pen_authority_by_group_id(store, group_id)?;
-    verify_game_host_active(&state, host_pubkey)?;
+    verify_stream_host_active(&state, host_pubkey)?;
     Ok((rec, state))
 }
 
@@ -1293,7 +1170,6 @@ fn unlink_if_socket(path: &Path) {
 /// Partitioned per-operation concurrency semaphores for local daemon IPC.
 struct IpcConcurrencyPools {
     handshake: Arc<Semaphore>,
-    game_connect: Arc<Semaphore>,
     stream_listen: Arc<Semaphore>,
     stream_dial: Arc<Semaphore>,
     events_inbox_watch: Arc<Semaphore>,
@@ -1307,7 +1183,6 @@ impl IpcConcurrencyPools {
     fn new() -> Self {
         Self {
             handshake: Arc::new(Semaphore::new(MAX_IPC_HANDSHAKE_CONNS)),
-            game_connect: Arc::new(Semaphore::new(MAX_CONCURRENT_DAEMON_GAME_TUNNELS)),
             stream_listen: Arc::new(Semaphore::new(MAX_CONCURRENT_DAEMON_STREAM_LISTENERS)),
             stream_dial: Arc::new(Semaphore::new(MAX_CONCURRENT_DAEMON_STREAM_DIALS)),
             events_inbox_watch: Arc::new(Semaphore::new(MAX_CONCURRENT_INBOX_WATCH_STREAMS)),
@@ -1588,58 +1463,10 @@ async fn handle_ipc_connection(
     // 2. Acquire the partitioned op-specific semaphore permit, then release `handshake_permit`
     //    immediately so long-lived listeners or tunnels never starve other IPC operations.
     match request {
-        DaemonIpcRequest::GameConnect {
-            group_id_hex,
-            share_fqdn,
-            host_pubkey_hex,
-            direct_addrs,
-            protocol,
-            local_tcp_port,
-            local_udp_port,
-            advisory_default_port,
-            client_addr,
-        } => {
-            let Ok(op_permit) = Arc::clone(&pools.game_connect).try_acquire_owned() else {
-                drop(handshake_permit);
-                let msg = format!(
-                    "maximum concurrent daemon game tunnels reached ({MAX_CONCURRENT_DAEMON_GAME_TUNNELS})"
-                );
-                send_error_and_drain(&mut write_half, &mut reader, &msg).await;
-                return;
-            };
-            drop(handshake_permit);
-
-            let validated = match validate_game_connect_fields(
-                group_id_hex,
-                share_fqdn,
-                host_pubkey_hex,
-                direct_addrs,
-                protocol,
-                local_tcp_port,
-                local_udp_port,
-                advisory_default_port,
-                client_addr,
-            ) {
-                Ok(v) => v,
-                Err(err) => {
-                    send_error_and_drain(&mut write_half, &mut reader, &err).await;
-                    return;
-                }
-            };
-            handle_game_connect(
-                validated,
-                reader,
-                write_half,
-                inner,
-                server_cancel,
-                op_permit,
-            )
-            .await;
-        }
         DaemonIpcRequest::StreamListen {
             group_id_hex,
             service,
-            target_tcp,
+            target_addr,
             target_unix,
             proto,
             allow_all,
@@ -1660,7 +1487,7 @@ async fn handle_ipc_connection(
             let validated = match validate_stream_listen_fields(
                 group_id_hex,
                 service,
-                target_tcp,
+                target_addr,
                 target_unix,
                 proto,
                 allow_all,
@@ -1726,10 +1553,13 @@ async fn handle_ipc_connection(
             group_id_hex,
             service,
             target_peer_hex,
+            proto,
             bind_tcp,
             bind_unix,
+            advisory_default_port,
             http_mode,
             allow_relay,
+            auto_reconnect,
         } => {
             let Ok(op_permit) = Arc::clone(&pools.stream_dial).try_acquire_owned() else {
                 drop(handshake_permit);
@@ -1745,10 +1575,13 @@ async fn handle_ipc_connection(
                 group_id_hex,
                 service,
                 target_peer_hex,
+                proto,
                 bind_tcp,
                 bind_unix,
+                advisory_default_port,
                 http_mode,
                 allow_relay,
+                auto_reconnect,
             ) {
                 Ok(v) => v,
                 Err(err) => {
@@ -1898,309 +1731,6 @@ async fn handle_ipc_connection(
     }
 }
 
-async fn handle_game_connect(
-    validated: ValidatedGameConnectRequest,
-    mut reader: BufReader<IpcReadHalf>,
-    mut write_half: IpcWriteHalf,
-    inner: Arc<DaemonInner>,
-    server_cancel: CancellationToken,
-    _permit: OwnedSemaphorePermit,
-) {
-    let daemon_cancel = inner.cancel.clone();
-
-    let (
-        endpoint,
-        pen_cancel,
-        routes,
-        mut routes_rx,
-        running_relays,
-        route_direct_addrs,
-        route_relays,
-        ephemeral_connects,
-        ephemeral_connect_id,
-    ) = {
-        let pens = inner.active_pens.lock().await;
-        let Some(running) = pens.get(&validated.group_id) else {
-            drop(pens);
-            send_error_and_drain(
-                &mut write_half,
-                &mut reader,
-                &format!(
-                    "pen {} is not active in hogman daemon",
-                    validated.group_id.to_hex()
-                ),
-            )
-            .await;
-            return;
-        };
-
-        let endpoint_peer_pk = Ed25519PublicKey(running.endpoint.local_peer_id());
-        if validated.host_pubkey == running.local_device_pubkey
-            || validated.host_pubkey == endpoint_peer_pk
-        {
-            drop(pens);
-            send_error_and_drain(
-                &mut write_half,
-                &mut reader,
-                "listener is hosted locally on this device — connect directly to its local port instead",
-            )
-            .await;
-            return;
-        }
-
-        let (route_direct_addrs, route_relays) = {
-            let tbl = running.routes.read().expect("route table lock poisoned");
-            (
-                tbl.direct_addrs
-                    .get(&validated.host_pubkey)
-                    .cloned()
-                    .unwrap_or_default(),
-                tbl.allowed_relay_urls.clone(),
-            )
-        };
-        let eph_id = running
-            .next_ephemeral_connect_id
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        (
-            Arc::clone(&running.endpoint),
-            running.cancel.clone(),
-            Arc::clone(&running.routes),
-            running.routes_version.subscribe(),
-            running.allowed_relays.clone(),
-            route_direct_addrs,
-            route_relays,
-            Arc::clone(&running.ephemeral_connects),
-            eph_id,
-        )
-    };
-
-    let hint_direct_addrs = inner
-        .direct_hints
-        .read()
-        .expect("direct_hints lock poisoned")
-        .get(&validated.group_id)
-        .and_then(|m| m.get(&validated.host_pubkey))
-        .cloned()
-        .unwrap_or_default();
-
-    let (rec, state) = {
-        let _store_guard = inner.store_lock.lock().await;
-        let state_dir = inner.config.state_dir.clone();
-        let gid = validated.group_id;
-        let host_pk = validated.host_pubkey;
-        let verify_res = tokio::task::spawn_blocking(move || {
-            let mut store = ClientStore::open(state_dir)?;
-            verify_pen_active_host_by_group_id(&mut store, &gid, &host_pk)
-        })
-        .await;
-        match verify_res {
-            Ok(Ok(pair)) => pair,
-            Ok(Err(err)) => {
-                send_error_and_drain(&mut write_half, &mut reader, &err.to_string()).await;
-                return;
-            }
-            Err(err) => {
-                send_error_and_drain(
-                    &mut write_half,
-                    &mut reader,
-                    &format!("host verification task failed: {err}"),
-                )
-                .await;
-                return;
-            }
-        }
-    };
-
-    if validated.host_pubkey == rec.device_pubkey {
-        send_error_and_drain(
-            &mut write_half,
-            &mut reader,
-            "game share is hosted locally on this device — connect directly to its local port instead",
-        )
-        .await;
-        return;
-    }
-
-    let mut host_addr = PeerEndpointAddr::new(*validated.host_pubkey.as_bytes());
-    let mut seen_addrs: Vec<SocketAddr> = Vec::new();
-    for addr in validated
-        .direct_addrs
-        .into_iter()
-        .chain(route_direct_addrs)
-        .chain(hint_direct_addrs)
-    {
-        if !seen_addrs.contains(&addr) {
-            seen_addrs.push(addr);
-            host_addr = host_addr.with_direct_addr(addr);
-        }
-    }
-
-    let mut seen_relays = Vec::new();
-    for relay in route_relays
-        .into_iter()
-        .chain(running_relays)
-        .chain(rec.allowed_relay_urls)
-    {
-        if let Err(err) =
-            validate_control_plane_url("relay", &relay, inner.config.allow_insecure_http)
-        {
-            send_error_and_drain(&mut write_half, &mut reader, &err.to_string()).await;
-            return;
-        }
-        if !seen_relays.contains(&relay) {
-            seen_relays.push(relay.clone());
-            host_addr = host_addr.with_relay_url(relay);
-        }
-    }
-
-    let monitor_state_dir = inner.config.state_dir.clone();
-    let monitor_group_id = validated.group_id;
-    let monitor_host_pk = validated.host_pubkey;
-    let host_monitor = LiveHostActivityMonitor {
-        check_host_active: Arc::new(move || {
-            let mut live_store =
-                ClientStore::open(monitor_state_dir.clone()).map_err(|err| err.to_string())?;
-            Ok(verify_pen_active_host_by_group_id(
-                &mut live_store,
-                &monitor_group_id,
-                &monitor_host_pk,
-            )
-            .is_ok())
-        }),
-        check_interval: DEFAULT_HOST_ACTIVITY_CHECK_INTERVAL,
-    };
-
-    let tunnel_cfg = GameTunnelConfig {
-        share_fqdn: validated.share_fqdn.clone(),
-        host_addr,
-        protocol: validated.protocol,
-        local_tcp_port: validated.local_tcp_port,
-        local_udp_port: validated.local_udp_port,
-        advisory_default_port: validated.advisory_default_port,
-        auto_reconnect: true,
-        client_addr: validated.client_addr,
-        udp_client_idle_timeout: DEFAULT_UDP_CLIENT_IDLE_TIMEOUT,
-    };
-
-    let mut ports_guard = ForbiddenPortsGuard::new(Arc::clone(&inner));
-
-    let tunnel = tokio::select! {
-        biased;
-        _ = daemon_cancel.cancelled() => {
-            send_error_and_drain(&mut write_half, &mut reader, "hogman daemon is shutting down").await;
-            return;
-        }
-        _ = server_cancel.cancelled() => {
-            send_error_and_drain(&mut write_half, &mut reader, "hogman daemon is shutting down").await;
-            return;
-        }
-        _ = pen_cancel.cancelled() => {
-            send_error_and_drain(&mut write_half, &mut reader, "pen stopped or revoked").await;
-            return;
-        }
-        _ = wait_for_client_disconnect(&mut reader) => {
-            return;
-        }
-        res = GameClientTunnel::start_verified_with_on_bound(
-            endpoint,
-            tunnel_cfg,
-            &state,
-            Some(host_monitor),
-            |tcp, udp| {
-                if let Some(addr) = tcp {
-                    ports_guard.register(addr.port());
-                }
-                if let Some(addr) = udp {
-                    ports_guard.register(addr.port());
-                }
-            },
-        ) => {
-            match res {
-                Ok(t) => t,
-                Err(err) => {
-                    send_error_and_drain(&mut write_half, &mut reader, &err.to_string()).await;
-                    return;
-                }
-            }
-        }
-    };
-
-    let local_tcp_addr = tunnel.local_tcp_addr();
-    let local_udp_addr = tunnel.local_udp_addr();
-    let service_slug = validated
-        .share_fqdn
-        .split("--")
-        .next()
-        .unwrap_or(&validated.share_fqdn)
-        .to_owned();
-    let proto_str = match validated.protocol {
-        GameProtocol::Tcp => "tcp",
-        GameProtocol::Udp => "udp",
-        GameProtocol::TcpAndUdp => "tcp_udp",
-    };
-    let bind_display = match (local_tcp_addr, local_udp_addr) {
-        (Some(t), Some(u)) if t == u => t.to_string(),
-        (Some(t), Some(u)) => format!("{t} (udp {u})"),
-        (Some(t), None) => t.to_string(),
-        (None, Some(u)) => u.to_string(),
-        (None, None) => "loopback".to_owned(),
-    };
-    let _ephemeral_guard = EphemeralConnectGuard::register(
-        ephemeral_connects,
-        ephemeral_connect_id,
-        EphemeralConnectEntry {
-            service: service_slug,
-            peer_id: validated.host_pubkey.to_hex(),
-            proto: proto_str.to_owned(),
-            bind: bind_display,
-            http_mode: false,
-            direct_only: true,
-            state: "connected".to_owned(),
-        },
-    );
-
-    if let Err(err) = write_json_line(
-        &mut write_half,
-        &DaemonIpcResponse::ok_game(local_tcp_addr, local_udp_addr),
-        IPC_CONNECT_TIMEOUT,
-    )
-    .await
-    {
-        debug!(%err, "failed writing game IPC ok response; tearing down tunnel");
-        tunnel.shutdown().await;
-        drop(ports_guard);
-        return;
-    }
-
-    info!(
-        group_id = %validated.group_id.to_hex(),
-        tcp = ?local_tcp_addr,
-        udp = ?local_udp_addr,
-        "started daemon-coordinated Direct-Only game tunnel on shared pen endpoint"
-    );
-
-    let close_reason: Option<&'static str> = tokio::select! {
-        biased;
-        _ = daemon_cancel.cancelled() => Some("daemon shutting down"),
-        _ = server_cancel.cancelled() => Some("daemon shutting down"),
-        _ = pen_cancel.cancelled() => Some("pen stopped or revoked"),
-        _ = wait_for_host_inactive_in_routes(&mut routes_rx, &routes, validated.host_pubkey) => {
-            Some("remote game host is no longer an active server")
-        }
-        _ = tunnel.closed() => Some("direct-only game tunnel closed"),
-        _ = wait_for_client_disconnect(&mut reader) => None,
-    };
-
-    if let Some(reason) = close_reason {
-        let notice = DaemonIpcNotice::closed(reason);
-        let _ = write_json_line(&mut write_half, &notice, Duration::from_secs(1)).await;
-        let _ = write_half.shutdown().await;
-    }
-
-    tunnel.shutdown().await;
-    drop(ports_guard);
-}
-
 async fn handle_stream_list(
     group_id_hex: Option<String>,
     mut reader: BufReader<IpcReadHalf>,
@@ -2234,7 +1764,7 @@ async fn handle_stream_list(
             }
             for info in running.stream_registry.list_services() {
                 let target = match info.target {
-                    StreamTarget::LoopbackTcp(addr) => addr.to_string(),
+                    StreamTarget::LoopbackAddr(addr) => addr.to_string(),
                     StreamTarget::UnixSocket(path) => path.display().to_string(),
                 };
                 entries.push(StreamServiceListEntry {
@@ -2242,7 +1772,7 @@ async fn handle_stream_list(
                     group_id: gid.to_hex(),
                     service: info.service,
                     target,
-                    proto: "tcp".to_owned(),
+                    proto: info.proto.as_str().to_owned(),
                     persistent: info.persistent,
                     http_identity: info.http_identity,
                     direct_only: info.direct_only,
@@ -2252,29 +1782,6 @@ async fn handle_stream_list(
                         .explicit_peers()
                         .map_or(0, |s| s.len()),
                     active_streams: info.active_streams,
-                });
-            }
-            for info in running.game_registry.list_listeners() {
-                let proto = match info.protocol {
-                    hogman_hostd::config::GameProtocol::Tcp => "tcp",
-                    hogman_hostd::config::GameProtocol::Udp => "udp",
-                    hogman_hostd::config::GameProtocol::TcpUdp => "tcp_udp",
-                };
-                entries.push(StreamServiceListEntry {
-                    pen_slug: running.pen_slug.clone(),
-                    group_id: gid.to_hex(),
-                    service: info.service,
-                    target: info.target.to_string(),
-                    proto: proto.to_owned(),
-                    persistent: info.persistent,
-                    http_identity: false,
-                    direct_only: true,
-                    allow_all: info.allowed_peers.is_all(),
-                    allowed_peers_count: info
-                        .allowed_peers
-                        .explicit_peers()
-                        .map_or(0, |s| s.len()),
-                    active_streams: info.active_sessions,
                 });
             }
         }
@@ -2559,17 +2066,8 @@ async fn handle_stream_listen(
         }
     };
 
-    // 2. Look up the live RunningPen and obtain its TCP StreamHostRegistry & UDP GameHostRegistry.
-    let (
-        pen_slug,
-        pen_apex,
-        stream_registry,
-        game_registry,
-        pen_cancel,
-        routes,
-        mut routes_rx,
-        local_device_pubkey,
-    ) = {
+    // 2. Look up the live RunningPen and obtain its unified StreamHostRegistry.
+    let (stream_registry, pen_cancel, routes, mut routes_rx, local_device_pubkey) = {
         let pens = inner.active_pens.lock().await;
         let Some(running) = pens.get(&validated.group_id) else {
             drop(pens);
@@ -2585,10 +2083,7 @@ async fn handle_stream_listen(
             return;
         };
         (
-            running.pen_slug.clone(),
-            running.pen_apex.clone(),
             Arc::clone(&running.stream_registry),
-            Arc::clone(&running.game_registry),
             running.cancel.clone(),
             Arc::clone(&running.routes),
             running.routes_version.subscribe(),
@@ -2596,140 +2091,41 @@ async fn handle_stream_listen(
         )
     };
 
-    enum EphemeralListenerGuard {
-        Tcp(StreamServiceRegistration),
-        Game(GameListenerRegistration),
-    }
-
-    impl EphemeralListenerGuard {
-        fn cancel_token(&self) -> CancellationToken {
-            match self {
-                Self::Tcp(r) => r.cancel_token(),
-                Self::Game(r) => r.cancel_token(),
-            }
+    // 3. Register atomically in unified StreamHostRegistry (TCP, UDP, or TCP+UDP).
+    let target = match (validated.target_addr, validated.target_unix) {
+        (Some(addr), None) => StreamTarget::LoopbackAddr(addr),
+        #[cfg(unix)]
+        (None, Some(path)) => StreamTarget::UnixSocket(path),
+        #[cfg(not(unix))]
+        (None, Some(_)) => {
+            send_error_and_drain(
+                &mut write_half,
+                &mut reader,
+                "Unix domain socket stream targets are not supported on this platform (use loopback target_addr instead)",
+            )
+            .await;
+            return;
         }
-    }
-
-    // 3. Register atomically in either StreamHostRegistry (TCP) or GameHostRegistry (UDP / TCP+UDP),
-    //    checking cross-registry slug collisions fail-closed.
-    let registration = match validated.proto {
-        GameProtocol::Tcp => {
-            if game_registry
-                .list_listeners()
-                .iter()
-                .any(|l| l.service == validated.service)
-            {
-                send_error_and_drain(
-                    &mut write_half,
-                    &mut reader,
-                    &format!(
-                        "listener '{}' is already registered as a UDP/TCP+UDP listener in this pen",
-                        validated.service
-                    ),
-                )
-                .await;
-                return;
-            }
-            let target = match (validated.target_tcp, validated.target_unix) {
-                (Some(addr), None) => StreamTarget::LoopbackTcp(addr),
-                #[cfg(unix)]
-                (None, Some(path)) => StreamTarget::UnixSocket(path),
-                #[cfg(not(unix))]
-                (None, Some(_)) => {
-                    send_error_and_drain(
-                        &mut write_half,
-                        &mut reader,
-                        "Unix domain socket stream targets are not supported on this platform (use loopback TCP target_tcp instead)",
-                    )
-                    .await;
-                    return;
-                }
-                _ => {
-                    send_error_and_drain(
-                        &mut write_half,
-                        &mut reader,
-                        "invalid stream target specification",
-                    )
-                    .await;
-                    return;
-                }
-            };
-            let mut spec =
-                StreamServiceSpec::new(validated.service.clone(), target, validated.allowed_peers);
-            spec.direct_only = validated.direct_only;
-            spec.http_identity = validated.http_identity;
-
-            match stream_registry.register(spec, &inner.dial_guard) {
-                Ok(reg) => EphemeralListenerGuard::Tcp(reg),
-                Err(err) => {
-                    send_error_and_drain(&mut write_half, &mut reader, &err.to_string()).await;
-                    return;
-                }
-            }
+        _ => {
+            send_error_and_drain(
+                &mut write_half,
+                &mut reader,
+                "invalid stream target specification",
+            )
+            .await;
+            return;
         }
-        GameProtocol::Udp | GameProtocol::TcpAndUdp => {
-            if stream_registry
-                .list_services()
-                .iter()
-                .any(|s| s.service == validated.service)
-            {
-                send_error_and_drain(
-                    &mut write_half,
-                    &mut reader,
-                    &format!(
-                        "listener '{}' is already registered as a TCP listener in this pen",
-                        validated.service
-                    ),
-                )
-                .await;
-                return;
-            }
-            let Some(backend_addr) = validated.target_tcp else {
-                send_error_and_drain(
-                    &mut write_half,
-                    &mut reader,
-                    "UDP / TCP+UDP listeners require loopback target_tcp",
-                )
-                .await;
-                return;
-            };
-            let fqdn = match ShareLabel::new(&validated.service, &pen_slug)
-                .and_then(|l| l.to_fqdn(&pen_apex))
-            {
-                Ok(fqdn) => fqdn,
-                Err(err) => {
-                    send_error_and_drain(
-                        &mut write_half,
-                        &mut reader,
-                        &format!("failed deriving listener FQDN: {err}"),
-                    )
-                    .await;
-                    return;
-                }
-            };
-            let hostd_proto = match validated.proto {
-                GameProtocol::Udp => hogman_hostd::config::GameProtocol::Udp,
-                GameProtocol::TcpAndUdp => hogman_hostd::config::GameProtocol::TcpUdp,
-                GameProtocol::Tcp => unreachable!(),
-            };
-            let spec = GameListenerSpec::new(
-                validated.service.clone(),
-                fqdn,
-                hostd_proto,
-                backend_addr,
-                validated.allowed_peers,
-            );
-            match game_registry.register_ephemeral(
-                spec,
-                hogman_hostd::ssrf::UpstreamPolicy::default(),
-                &inner.dial_guard,
-            ) {
-                Ok(reg) => EphemeralListenerGuard::Game(reg),
-                Err(err) => {
-                    send_error_and_drain(&mut write_half, &mut reader, &err.to_string()).await;
-                    return;
-                }
-            }
+    };
+    let mut spec = StreamServiceSpec::new(validated.service.clone(), target, validated.allowed_peers);
+    spec.proto = validated.proto;
+    spec.direct_only = validated.direct_only;
+    spec.http_identity = validated.http_identity;
+
+    let registration = match stream_registry.register(spec, &inner.dial_guard) {
+        Ok(reg) => reg,
+        Err(err) => {
+            send_error_and_drain(&mut write_half, &mut reader, &err.to_string()).await;
+            return;
         }
     };
 
@@ -2974,6 +2370,190 @@ async fn handle_stream_dial(
     } else {
         route_gossip
     };
+
+    // 2b. Unified Direct-Only UDP / TCP+UDP path over `ALPN_STREAM` (`StreamUdpTunnel`).
+    if validated.proto.allows_udp() {
+        let Some(bind_addr) = validated.bind_tcp else {
+            send_error_and_drain(
+                &mut write_half,
+                &mut reader,
+                "UDP / TCP+UDP connect requires loopback bind_tcp",
+            )
+            .await;
+            return;
+        };
+        if bind_addr.port() != 0 {
+            let canonical = SocketAddr::new(unmap_ip(bind_addr.ip()), bind_addr.port());
+            let collides = inner
+                .claimed_connect_tcp_binds
+                .lock()
+                .expect("claimed_connect_tcp_binds lock poisoned")
+                .contains(&canonical);
+            if collides {
+                send_error_and_drain(
+                    &mut write_half,
+                    &mut reader,
+                    &format!(
+                        "loopback bind address {canonical} is already claimed by a persistent connect"
+                    ),
+                )
+                .await;
+                return;
+            }
+        }
+        let advisory_port = validated.advisory_default_port.filter(|&p| {
+            let candidate = SocketAddr::new(unmap_ip(bind_addr.ip()), p);
+            !inner
+                .claimed_connect_tcp_binds
+                .lock()
+                .expect("claimed_connect_tcp_binds lock poisoned")
+                .contains(&candidate)
+        });
+
+        let monitor_state_dir = inner.config.state_dir.clone();
+        let monitor_group_id = validated.group_id;
+        let monitor_host_pk = validated.target_peer;
+        let host_monitor = LiveHostActivityMonitor {
+            check_host_active: Arc::new(move || {
+                let mut live_store =
+                    ClientStore::open(monitor_state_dir.clone()).map_err(|err| err.to_string())?;
+                Ok(verify_pen_active_host_by_group_id(
+                    &mut live_store,
+                    &monitor_group_id,
+                    &monitor_host_pk,
+                )
+                .is_ok())
+            }),
+            check_interval: DEFAULT_HOST_ACTIVITY_CHECK_INTERVAL,
+        };
+
+        let tunnel_cfg = StreamUdpTunnelConfig {
+            service: validated.service.clone(),
+            gossip_entries_cbor: gossip,
+            host_addr: peer_addr,
+            proto: validated.proto,
+            local_tcp_port: if validated.proto.allows_tcp() {
+                bind_addr.port()
+            } else {
+                0
+            },
+            local_udp_port: bind_addr.port(),
+            advisory_default_port: advisory_port,
+            auto_reconnect: validated.auto_reconnect,
+            client_addr: None,
+            udp_client_idle_timeout: DEFAULT_UDP_CLIENT_IDLE_TIMEOUT,
+        };
+
+        let mut ports_guard = ForbiddenPortsGuard::new(Arc::clone(&inner));
+        let tunnel = tokio::select! {
+            biased;
+            _ = daemon_cancel.cancelled() => {
+                send_error_and_drain(&mut write_half, &mut reader, "hogman daemon is shutting down").await;
+                return;
+            }
+            _ = server_cancel.cancelled() => {
+                send_error_and_drain(&mut write_half, &mut reader, "hogman daemon is shutting down").await;
+                return;
+            }
+            _ = pen_cancel.cancelled() => {
+                send_error_and_drain(&mut write_half, &mut reader, "pen stopped or revoked").await;
+                return;
+            }
+            _ = wait_for_client_disconnect(&mut reader) => {
+                return;
+            }
+            res = StreamUdpTunnel::start_verified_with_on_bound(
+                endpoint,
+                tunnel_cfg,
+                &state,
+                Some(host_monitor),
+                |tcp, udp| {
+                    if let Some(addr) = tcp {
+                        ports_guard.register(addr.port());
+                    }
+                    if let Some(addr) = udp {
+                        ports_guard.register(addr.port());
+                    }
+                },
+            ) => {
+                match res {
+                    Ok(t) => t,
+                    Err(err) => {
+                        send_error_and_drain(&mut write_half, &mut reader, &err.to_string()).await;
+                        return;
+                    }
+                }
+            }
+        };
+
+        let local_tcp_addr = tunnel.local_tcp_addr();
+        let local_udp_addr = tunnel.local_udp_addr();
+        let bind_display = match (local_tcp_addr, local_udp_addr) {
+            (Some(t), Some(u)) if t == u => t.to_string(),
+            (Some(t), Some(u)) => format!("{t} (udp {u})"),
+            (Some(t), None) => t.to_string(),
+            (None, Some(u)) => u.to_string(),
+            (None, None) => "loopback".to_owned(),
+        };
+        let _ephemeral_guard = EphemeralConnectGuard::register(
+            ephemeral_connects,
+            ephemeral_connect_id,
+            EphemeralConnectEntry {
+                service: validated.service.clone(),
+                peer_id: validated.target_peer.to_hex(),
+                proto: validated.proto.as_str().to_owned(),
+                bind: bind_display,
+                http_mode: false,
+                direct_only: true,
+                state: "connected".to_owned(),
+            },
+        );
+
+        if let Err(err) = write_json_line(
+            &mut write_half,
+            &DaemonIpcResponse::ok_stream_dial(local_tcp_addr, local_udp_addr, None, false),
+            IPC_CONNECT_TIMEOUT,
+        )
+        .await
+        {
+            debug!(%err, "failed writing stream_dial UDP ok response; tearing down tunnel");
+            tunnel.shutdown().await;
+            drop(ports_guard);
+            return;
+        }
+
+        info!(
+            group_id = %validated.group_id.to_hex(),
+            service = %validated.service,
+            proto = validated.proto.as_str(),
+            tcp = ?local_tcp_addr,
+            udp = ?local_udp_addr,
+            "started daemon-coordinated Direct-Only ALPN_STREAM UDP tunnel on shared pen endpoint"
+        );
+
+        let close_reason: Option<&'static str> = tokio::select! {
+            biased;
+            _ = daemon_cancel.cancelled() => Some("daemon shutting down"),
+            _ = server_cancel.cancelled() => Some("daemon shutting down"),
+            _ = pen_cancel.cancelled() => Some("pen stopped or revoked"),
+            _ = wait_for_host_inactive_in_routes(&mut routes_rx, &routes, validated.target_peer) => {
+                Some("remote stream host is no longer an active server")
+            }
+            _ = tunnel.closed() => Some("direct-only stream UDP tunnel closed"),
+            _ = wait_for_client_disconnect(&mut reader) => None,
+        };
+
+        if let Some(reason) = close_reason {
+            let notice = DaemonIpcNotice::closed(reason);
+            let _ = write_json_line(&mut write_half, &notice, Duration::from_secs(1)).await;
+            let _ = write_half.shutdown().await;
+        }
+
+        tunnel.shutdown().await;
+        drop(ports_guard);
+        return;
+    }
+
     let preamble = match build_stream_bind_preamble(&validated.service, &gossip) {
         Ok(p) => p,
         Err(err) => {
@@ -3057,7 +2637,7 @@ async fn handle_stream_dial(
 
             if let Err(err) = write_json_line(
                 &mut write_half,
-                &DaemonIpcResponse::ok_stream_dial(None, None, relayed),
+                &DaemonIpcResponse::ok_stream_dial(None, None, None, relayed),
                 IPC_CONNECT_TIMEOUT,
             )
             .await
@@ -3145,9 +2725,18 @@ async fn handle_stream_dial(
                     return;
                 }
             }
+            let advisory_port = validated.advisory_default_port.filter(|&p| {
+                let candidate = SocketAddr::new(unmap_ip(bind_addr.ip()), p);
+                !inner
+                    .claimed_connect_tcp_binds
+                    .lock()
+                    .expect("claimed_connect_tcp_binds lock poisoned")
+                    .contains(&candidate)
+            });
             let mut ports_guard = ForbiddenPortsGuard::new(Arc::clone(&inner));
-            let forwarder = match StreamLocalForwarder::start_tcp(
+            let forwarder = match StreamLocalForwarder::start_tcp_with_advisory(
                 bind_addr,
+                advisory_port,
                 validated.http_mode,
                 Arc::clone(&stream_conn),
                 preamble,
@@ -3181,7 +2770,7 @@ async fn handle_stream_dial(
 
             if let Err(err) = write_json_line(
                 &mut write_half,
-                &DaemonIpcResponse::ok_stream_dial(Some(local_tcp_addr), None, relayed),
+                &DaemonIpcResponse::ok_stream_dial(Some(local_tcp_addr), None, None, relayed),
                 IPC_CONNECT_TIMEOUT,
             )
             .await
@@ -3279,7 +2868,12 @@ async fn handle_stream_dial(
 
             if let Err(err) = write_json_line(
                 &mut write_half,
-                &DaemonIpcResponse::ok_stream_dial(None, Some(local_unix_path.clone()), relayed),
+                &DaemonIpcResponse::ok_stream_dial(
+                    None,
+                    None,
+                    Some(local_unix_path.clone()),
+                    relayed,
+                ),
                 IPC_CONNECT_TIMEOUT,
             )
             .await
@@ -3533,12 +3127,12 @@ async fn handle_send_start(
             return;
         }
     };
-    if direct_addrs.len() > MAX_GAME_IPC_DIRECT_ADDRS {
+    if direct_addrs.len() > MAX_SEND_IPC_DIRECT_ADDRS {
         drop(permit);
         send_error_and_drain(
             &mut write_half,
             &mut reader,
-            &format!("too many direct_addrs (max {MAX_GAME_IPC_DIRECT_ADDRS})"),
+            &format!("too many direct_addrs (max {MAX_SEND_IPC_DIRECT_ADDRS})"),
         )
         .await;
         return;
@@ -4402,95 +3996,6 @@ async fn send_ipc_request_and_read_response(
     Ok((resp, reader, write_half))
 }
 
-/// Live client-side tether returned by [`connect_game_via_daemon_ipc`].
-pub struct DaemonGameIpcSession {
-    local_tcp_addr: Option<SocketAddr>,
-    local_udp_addr: Option<SocketAddr>,
-    reader: BufReader<IpcReadHalf>,
-    _write_half: IpcWriteHalf,
-}
-
-impl fmt::Debug for DaemonGameIpcSession {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("DaemonGameIpcSession")
-            .field("local_tcp_addr", &self.local_tcp_addr)
-            .field("local_udp_addr", &self.local_udp_addr)
-            .finish_non_exhaustive()
-    }
-}
-
-impl DaemonGameIpcSession {
-    pub fn local_tcp_addr(&self) -> Option<SocketAddr> {
-        self.local_tcp_addr
-    }
-
-    pub fn local_udp_addr(&self) -> Option<SocketAddr> {
-        self.local_udp_addr
-    }
-
-    pub async fn wait_closed(&mut self) -> Option<String> {
-        read_ipc_close_notice(&mut self.reader).await
-    }
-}
-
-/// Connects to `hogman daemon`'s owner-only `ipc.sock` with a `game_connect` request.
-pub async fn connect_game_via_daemon_ipc(
-    socket_path: &Path,
-    request: &DaemonIpcRequest,
-) -> Result<DaemonGameIpcSession, DaemonIpcError> {
-    let DaemonIpcRequest::GameConnect { protocol, .. } = request else {
-        return Err(DaemonIpcError::LocalIpc(
-            "expected DaemonIpcRequest::GameConnect".to_owned(),
-        ));
-    };
-    let (resp, reader, write_half) =
-        send_ipc_request_and_read_response(socket_path, request).await?;
-
-    if let Some(tcp) = resp.local_tcp_addr
-        && !tcp.ip().is_loopback()
-    {
-        return Err(DaemonIpcError::LocalIpc(format!(
-            "daemon returned non-loopback TCP game address {tcp}"
-        )));
-    }
-    if let Some(udp) = resp.local_udp_addr
-        && !udp.ip().is_loopback()
-    {
-        return Err(DaemonIpcError::LocalIpc(format!(
-            "daemon returned non-loopback UDP game address {udp}"
-        )));
-    }
-
-    match protocol {
-        GameProtocolIpc::Tcp if resp.local_tcp_addr.is_none() => {
-            return Err(DaemonIpcError::LocalIpc(
-                "daemon IPC response missing local_tcp_addr for TCP tunnel".to_owned(),
-            ));
-        }
-        GameProtocolIpc::Udp if resp.local_udp_addr.is_none() => {
-            return Err(DaemonIpcError::LocalIpc(
-                "daemon IPC response missing local_udp_addr for UDP tunnel".to_owned(),
-            ));
-        }
-        GameProtocolIpc::TcpAndUdp
-            if resp.local_tcp_addr.is_none() || resp.local_udp_addr.is_none() =>
-        {
-            return Err(DaemonIpcError::LocalIpc(
-                "daemon IPC response missing local TCP/UDP addresses for tcp_and_udp tunnel"
-                    .to_owned(),
-            ));
-        }
-        _ => {}
-    }
-
-    Ok(DaemonGameIpcSession {
-        local_tcp_addr: resp.local_tcp_addr,
-        local_udp_addr: resp.local_udp_addr,
-        reader,
-        _write_half: write_half,
-    })
-}
-
 /// Live client-side tether returned by [`connect_stream_listen_via_daemon_ipc`].
 ///
 /// Dropping this handle closes `ipc.sock`, causing `hogman daemon` to immediately unregister
@@ -4719,9 +4224,10 @@ pub async fn connect_stream_dial_stdio_via_daemon_ipc(
     })
 }
 
-/// Live `--bind` (loopback TCP or Unix socket) `ALPN_STREAM` session tether over `ipc.sock`.
+/// Live `--bind` (loopback TCP, UDP, TCP+UDP, or Unix socket) `ALPN_STREAM` session tether over `ipc.sock`.
 pub struct DaemonStreamBindSession {
     local_tcp_addr: Option<SocketAddr>,
+    local_udp_addr: Option<SocketAddr>,
     local_unix_path: Option<PathBuf>,
     relayed: bool,
     reader: BufReader<IpcReadHalf>,
@@ -4732,6 +4238,7 @@ impl fmt::Debug for DaemonStreamBindSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("DaemonStreamBindSession")
             .field("local_tcp_addr", &self.local_tcp_addr)
+            .field("local_udp_addr", &self.local_udp_addr)
             .field("local_unix_path", &self.local_unix_path)
             .field("relayed", &self.relayed)
             .finish_non_exhaustive()
@@ -4741,6 +4248,10 @@ impl fmt::Debug for DaemonStreamBindSession {
 impl DaemonStreamBindSession {
     pub fn local_tcp_addr(&self) -> Option<SocketAddr> {
         self.local_tcp_addr
+    }
+
+    pub fn local_udp_addr(&self) -> Option<SocketAddr> {
+        self.local_udp_addr
     }
 
     pub fn local_unix_path(&self) -> Option<&Path> {
@@ -4762,6 +4273,7 @@ pub async fn connect_stream_dial_bind_via_daemon_ipc(
     request: &DaemonIpcRequest,
 ) -> Result<DaemonStreamBindSession, DaemonIpcError> {
     let DaemonIpcRequest::StreamDial {
+        proto,
         bind_tcp,
         bind_unix,
         ..
@@ -4786,10 +4298,24 @@ pub async fn connect_stream_dial_bind_via_daemon_ipc(
             "daemon returned non-loopback TCP stream bind address {tcp}"
         )));
     }
-    if bind_tcp.is_some() && resp.local_tcp_addr.is_none() {
-        return Err(DaemonIpcError::LocalIpc(
-            "daemon IPC response missing local_tcp_addr for TCP stream forwarder".to_owned(),
-        ));
+    if let Some(udp) = resp.local_udp_addr
+        && !udp.ip().is_loopback()
+    {
+        return Err(DaemonIpcError::LocalIpc(format!(
+            "daemon returned non-loopback UDP stream bind address {udp}"
+        )));
+    }
+    if bind_tcp.is_some() {
+        if proto.allows_tcp() && resp.local_tcp_addr.is_none() {
+            return Err(DaemonIpcError::LocalIpc(
+                "daemon IPC response missing local_tcp_addr for TCP stream forwarder".to_owned(),
+            ));
+        }
+        if proto.allows_udp() && resp.local_udp_addr.is_none() {
+            return Err(DaemonIpcError::LocalIpc(
+                "daemon IPC response missing local_udp_addr for UDP stream forwarder".to_owned(),
+            ));
+        }
     }
     if bind_unix.is_some() && resp.local_unix_path.is_none() {
         return Err(DaemonIpcError::LocalIpc(
@@ -4799,6 +4325,7 @@ pub async fn connect_stream_dial_bind_via_daemon_ipc(
 
     Ok(DaemonStreamBindSession {
         local_tcp_addr: resp.local_tcp_addr,
+        local_udp_addr: resp.local_udp_addr,
         local_unix_path: resp.local_unix_path,
         relayed: resp.relayed.unwrap_or(false),
         reader,
@@ -5071,38 +4598,42 @@ mod tests {
     use super::*;
     use hogman_dag::Ed25519SecretKey;
 
-    fn sample_game_request() -> DaemonIpcRequest {
+    fn sample_stream_dial_request() -> DaemonIpcRequest {
         let host_pk = Ed25519SecretKey::generate().unwrap().public_key();
-        DaemonIpcRequest::GameConnect {
+        DaemonIpcRequest::StreamDial {
             group_id_hex: GroupId([0x42u8; 32]).to_hex(),
-            share_fqdn: "Valheim--MyFarm.p.example.net".to_owned(),
-            host_pubkey_hex: host_pk.to_hex(),
-            direct_addrs: vec!["127.0.0.1:45555".parse().unwrap()],
-            protocol: GameProtocolIpc::TcpAndUdp,
-            local_tcp_port: 0,
-            local_udp_port: 0,
+            service: "valheim".to_owned(),
+            target_peer_hex: host_pk.to_hex(),
+            proto: StreamProto::TcpUdp,
+            bind_tcp: Some("127.0.0.1:0".parse().unwrap()),
+            bind_unix: None,
             advisory_default_port: Some(25565),
-            client_addr: Some("127.0.0.1:50000".parse().unwrap()),
+            http_mode: false,
+            allow_relay: false,
+            auto_reconnect: true,
         }
     }
 
     #[test]
     fn tagged_ipc_schema_serializes_and_rejects_untagged_or_unknown_fields() {
-        let req = sample_game_request();
+        let req = sample_stream_dial_request();
         let json = serde_json::to_string(&req).unwrap();
-        assert!(json.contains("\"op\":\"game_connect\""));
+        assert!(json.contains("\"op\":\"stream_dial\""));
+        assert!(json.contains("\"proto\":\"tcp_udp\""));
         assert_eq!(
             serde_json::from_str::<DaemonIpcRequest>(&json).unwrap(),
             req
         );
 
-        // Untagged legacy GameConnect JSON MUST fail closed (zero legacy shims).
+        // Retired `game_connect` op and untagged JSON MUST fail closed (zero legacy shims).
+        let retired = r#"{"op":"game_connect","group_id_hex":"00","share_fqdn":"a.b","host_pubkey_hex":"00","protocol":"tcp"}"#;
+        assert!(serde_json::from_str::<DaemonIpcRequest>(retired).is_err());
         let untagged =
-            r#"{"group_id_hex":"00","share_fqdn":"a.b","host_pubkey_hex":"00","protocol":"tcp"}"#;
+            r#"{"group_id_hex":"00","service":"ssh","target_peer_hex":"00"}"#;
         assert!(serde_json::from_str::<DaemonIpcRequest>(untagged).is_err());
 
         // Unknown fields rejected fail-closed.
-        let extra = r#"{"op":"game_connect","group_id_hex":"00","share_fqdn":"a.b","host_pubkey_hex":"00","protocol":"tcp","extra_field":1}"#;
+        let extra = r#"{"op":"stream_dial","group_id_hex":"00","service":"ssh","target_peer_hex":"00","extra_field":1}"#;
         assert!(serde_json::from_str::<DaemonIpcRequest>(extra).is_err());
 
         // StreamDial must reject client-supplied `direct_addrs` (deny_unknown_fields).
@@ -5136,7 +4667,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_game_stream_listen_and_dial_requests_fail_closed() {
+    fn validate_stream_listen_and_dial_requests_fail_closed() {
         let pk = Ed25519SecretKey::generate().unwrap().public_key();
         let gid = GroupId([0x42u8; 32]).to_hex();
         #[cfg(unix)]
@@ -5144,39 +4675,7 @@ mod tests {
         #[cfg(not(unix))]
         let abs_sock = PathBuf::from(r"C:\run\app.sock");
 
-        // GameConnect valid + normalization
-        let v = validate_game_connect_fields(
-            gid.clone(),
-            "Valheim--MyFarm.p.example.net".to_owned(),
-            pk.to_hex(),
-            vec!["127.0.0.1:45555".parse().unwrap()],
-            GameProtocolIpc::TcpAndUdp,
-            0,
-            0,
-            Some(25565),
-            Some("127.0.0.1:50000".parse().unwrap()),
-        )
-        .expect("valid game_connect");
-        assert_eq!(v.share_fqdn, "valheim--myfarm.p.example.net");
-
-        // GameConnect non-loopback client_addr rejected
-        assert!(
-            validate_game_connect_fields(
-                gid.clone(),
-                "a.example".to_owned(),
-                pk.to_hex(),
-                Vec::new(),
-                GameProtocolIpc::Udp,
-                0,
-                0,
-                None,
-                Some("192.168.1.5:50000".parse().unwrap()),
-            )
-            .unwrap_err()
-            .contains("non-loopback")
-        );
-
-        // StreamListen: explicit peers XOR allow_all, TCP XOR Unix, loopback-only,
+        // StreamListen: explicit peers XOR allow_all, loopback XOR Unix, loopback-only,
         // sensitive-port + http_identity ban on allow_all, and UDP/TCP+UDP bans on UDS/relay/http_identity.
         assert!(
             validate_stream_listen_fields(
@@ -5184,7 +4683,7 @@ mod tests {
                 "box-ssh".to_owned(),
                 Some("127.0.0.1:22".parse().unwrap()),
                 None,
-                GameProtocolIpc::Tcp,
+                StreamProto::Tcp,
                 false,
                 vec![pk.to_hex()],
                 true,
@@ -5199,7 +4698,7 @@ mod tests {
                 "box-ssh".to_owned(),
                 Some("127.0.0.1:22".parse().unwrap()),
                 None,
-                GameProtocolIpc::Tcp,
+                StreamProto::Tcp,
                 false,
                 Vec::new(),
                 true,
@@ -5214,7 +4713,7 @@ mod tests {
                 "box-ssh".to_owned(),
                 Some("127.0.0.1:22".parse().unwrap()),
                 None,
-                GameProtocolIpc::Tcp,
+                StreamProto::Tcp,
                 true,
                 Vec::new(),
                 true,
@@ -5229,7 +4728,7 @@ mod tests {
                 "app-tcp".to_owned(),
                 Some("127.0.0.1:18080".parse().unwrap()),
                 None,
-                GameProtocolIpc::Tcp,
+                StreamProto::Tcp,
                 true,
                 Vec::new(),
                 true,
@@ -5244,7 +4743,7 @@ mod tests {
                 "id-api".to_owned(),
                 Some("127.0.0.1:18080".parse().unwrap()),
                 None,
-                GameProtocolIpc::Tcp,
+                StreamProto::Tcp,
                 true,
                 Vec::new(),
                 true,
@@ -5259,7 +4758,7 @@ mod tests {
                 "box-ssh".to_owned(),
                 Some("192.168.1.2:22".parse().unwrap()),
                 None,
-                GameProtocolIpc::Tcp,
+                StreamProto::Tcp,
                 false,
                 vec![pk.to_hex()],
                 true,
@@ -5267,14 +4766,14 @@ mod tests {
             )
             .is_err()
         );
-        // Both TCP and Unix rejected.
+        // Both loopback and Unix rejected.
         assert!(
             validate_stream_listen_fields(
                 gid.clone(),
                 "box-ssh".to_owned(),
                 Some("127.0.0.1:22".parse().unwrap()),
                 Some(abs_sock.clone()),
-                GameProtocolIpc::Tcp,
+                StreamProto::Tcp,
                 false,
                 vec![pk.to_hex()],
                 true,
@@ -5289,7 +4788,7 @@ mod tests {
                 "box-ssh".to_owned(),
                 None,
                 Some(PathBuf::from("relative.sock")),
-                GameProtocolIpc::Tcp,
+                StreamProto::Tcp,
                 false,
                 vec![pk.to_hex()],
                 true,
@@ -5304,7 +4803,7 @@ mod tests {
                 "id-api".to_owned(),
                 Some("127.0.0.1:18080".parse().unwrap()),
                 None,
-                GameProtocolIpc::Tcp,
+                StreamProto::Tcp,
                 false,
                 vec![pk.to_hex()],
                 false,
@@ -5319,7 +4818,7 @@ mod tests {
                 "valheim".to_owned(),
                 Some("127.0.0.1:2456".parse().unwrap()),
                 None,
-                GameProtocolIpc::Udp,
+                StreamProto::Udp,
                 true,
                 Vec::new(),
                 true,
@@ -5333,7 +4832,7 @@ mod tests {
                 "valheim".to_owned(),
                 None,
                 Some(abs_sock.clone()),
-                GameProtocolIpc::Udp,
+                StreamProto::Udp,
                 false,
                 vec![pk.to_hex()],
                 true,
@@ -5347,7 +4846,7 @@ mod tests {
                 "valheim".to_owned(),
                 Some("127.0.0.1:2456".parse().unwrap()),
                 None,
-                GameProtocolIpc::TcpAndUdp,
+                StreamProto::TcpUdp,
                 false,
                 vec![pk.to_hex()],
                 false,
@@ -5361,7 +4860,7 @@ mod tests {
                 "valheim".to_owned(),
                 Some("127.0.0.1:2456".parse().unwrap()),
                 None,
-                GameProtocolIpc::Udp,
+                StreamProto::Udp,
                 false,
                 vec![pk.to_hex()],
                 true,
@@ -5370,15 +4869,17 @@ mod tests {
             .is_err()
         );
 
-        // StreamDial: http_mode requires bind_tcp or bind_unix (rejected in stdio mode),
-        // non-loopback bind rejected, bind_tcp XOR bind_unix.
+        // StreamDial: TCP stdio/TCP/UDS, plus UDP/TCP+UDP Direct-Only bans on stdio/UDS/http_mode/allow_relay.
         assert!(
             validate_stream_dial_fields(
                 gid.clone(),
                 "box-ssh".to_owned(),
                 pk.to_hex(),
+                StreamProto::Tcp,
                 None,
                 None,
+                None,
+                false,
                 false,
                 false,
             )
@@ -5389,9 +4890,12 @@ mod tests {
                 gid.clone(),
                 "box-ssh".to_owned(),
                 pk.to_hex(),
+                StreamProto::Tcp,
+                None,
                 None,
                 None,
                 true,
+                false,
                 false,
             )
             .is_err()
@@ -5401,9 +4905,12 @@ mod tests {
                 gid.clone(),
                 "box-ssh".to_owned(),
                 pk.to_hex(),
+                StreamProto::Tcp,
                 None,
                 Some(abs_sock.clone()),
+                None,
                 true,
+                false,
                 false,
             )
             .is_ok()
@@ -5413,8 +4920,11 @@ mod tests {
                 gid.clone(),
                 "box-ssh".to_owned(),
                 pk.to_hex(),
+                StreamProto::Tcp,
                 Some("192.168.1.9:0".parse().unwrap()),
                 None,
+                None,
+                false,
                 false,
                 false,
             )
@@ -5422,16 +4932,57 @@ mod tests {
         );
         assert!(
             validate_stream_dial_fields(
-                gid,
+                gid.clone(),
                 "box-ssh".to_owned(),
                 pk.to_hex(),
+                StreamProto::Tcp,
                 Some("127.0.0.1:0".parse().unwrap()),
-                Some(abs_sock),
+                Some(abs_sock.clone()),
+                None,
+                false,
                 false,
                 false,
             )
             .is_err()
         );
+        assert!(
+            validate_stream_dial_fields(
+                gid.clone(),
+                "valheim".to_owned(),
+                pk.to_hex(),
+                StreamProto::TcpUdp,
+                Some("127.0.0.1:0".parse().unwrap()),
+                None,
+                Some(2456),
+                false,
+                false,
+                true,
+            )
+            .is_ok()
+        );
+        for (bad_bind_tcp, bad_bind_unix, bad_http, bad_relay) in [
+            (None, None, false, false),
+            (None, Some(abs_sock), false, false),
+            (Some("127.0.0.1:0".parse().unwrap()), None, true, false),
+            (Some("127.0.0.1:0".parse().unwrap()), None, false, true),
+        ] {
+            assert!(
+                validate_stream_dial_fields(
+                    gid.clone(),
+                    "valheim".to_owned(),
+                    pk.to_hex(),
+                    StreamProto::Udp,
+                    bad_bind_tcp,
+                    bad_bind_unix,
+                    None,
+                    bad_http,
+                    bad_relay,
+                    true,
+                )
+                .is_err(),
+                "UDP StreamDial with unsupported option must fail closed"
+            );
+        }
     }
 
     #[tokio::test]
@@ -5483,9 +5034,10 @@ mod tests {
         assert!(err.to_string().contains("symlink"));
         assert!(target.exists(), "symlink target must remain untouched");
 
-        let client_err = connect_game_via_daemon_ipc(&sock_link, &sample_game_request())
-            .await
-            .unwrap_err();
+        let client_err =
+            connect_stream_dial_bind_via_daemon_ipc(&sock_link, &sample_stream_dial_request())
+                .await
+                .unwrap_err();
         assert!(client_err.to_string().contains("symlink"));
 
         let _ = std::fs::remove_dir_all(&root);

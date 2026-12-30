@@ -5770,7 +5770,7 @@ async fn i160_publish_hostd_shares_merges_inline_and_shares_file_and_rejects_dup
     )
     .unwrap();
 
-    // Inline hostd.json shares: UnixSocket (`fleet`) + (on Unix) StaticFolder (`files`).
+    // Inline hostd.json shares: UnixSocket (`fleet`) + StaticFolder (`files`).
     let mut hostd_cfg = hogman_hostd::config::HostdConfig::load_from_file(&cfg_path).unwrap();
     hostd_cfg.shares.push(make_unix_socket_share(
         "fleet--myfarm.pens.example",
@@ -5778,10 +5778,27 @@ async fn i160_publish_hostd_shares_merges_inline_and_shares_file_and_rejects_dup
         999,
     ));
 
+    struct TempDirCleanup(PathBuf);
+    impl Drop for TempDirCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     let folder_root = {
         let dir = unique_tmp_dir("hm-i160-folder");
-        std::fs::canonicalize(&dir).unwrap_or(dir)
+        // On Windows `std::fs::canonicalize` yields a `\\?\` verbatim path, which
+        // `hogman-hostd` intentionally rejects (matching `cli/share.rs`).
+        #[cfg(windows)]
+        {
+            dir
+        }
+        #[cfg(not(windows))]
+        {
+            std::fs::canonicalize(&dir).unwrap_or(dir)
+        }
     };
+    let _folder_root_cleanup = TempDirCleanup(folder_root.clone());
     hostd_cfg.shares.push(hogman_hostd::config::ShareConfig {
         fqdn: "files--myfarm.pens.example".to_owned(),
         scope: hogman_hostd::config::ShareScope::RootPen,
@@ -5897,11 +5914,15 @@ async fn i160_publish_hostd_shares_merges_inline_and_shares_file_and_rejects_dup
     // Folder share pointing inside ClientStore root_dir must fail closed!
     {
         let mut bad_folder_cfg = hostd_cfg.clone();
+        #[cfg(windows)]
+        let bad_folder_root = host_dir.clone();
+        #[cfg(not(windows))]
+        let bad_folder_root = std::fs::canonicalize(&host_dir).unwrap_or_else(|_| host_dir.clone());
         bad_folder_cfg.shares = vec![hogman_hostd::config::ShareConfig {
             fqdn: "leak--myfarm.pens.example".to_owned(),
             scope: hogman_hostd::config::ShareScope::RootPen,
             target: hogman_hostd::config::UpstreamTarget::StaticFolder {
-                root_dir: std::fs::canonicalize(&host_dir).unwrap_or(host_dir.clone()),
+                root_dir: bad_folder_root,
             },
             direct_only: false,
         }];
@@ -5910,25 +5931,25 @@ async fn i160_publish_hostd_shares_merges_inline_and_shares_file_and_rejects_dup
             &bad_folder_cfg_path,
             &serde_json::to_vec_pretty(&bad_folder_cfg).unwrap(),
         );
+        let bad_err = publish_hostd_shares(
+            &mut host_store,
+            &host_kc,
+            PublishHostdSharesRequest {
+                config_path: bad_folder_cfg_path,
+                pen: None,
+                key_file_override: None,
+                shares_file_override: None,
+                streams_file_override: None,
+                offline: true,
+                allow_insecure_http: true,
+            },
+        )
+        .await
+        .expect_err("folder share exposing ClientStore state_dir must fail closed");
         assert!(
-            publish_hostd_shares(
-                &mut host_store,
-                &host_kc,
-                PublishHostdSharesRequest {
-                    config_path: bad_folder_cfg_path,
-                    pen: None,
-                    key_file_override: None,
-                    shares_file_override: None,
-                    streams_file_override: None,
-                    offline: true,
-                    allow_insecure_http: true,
-                },
-            )
-            .await
-            .is_err(),
-            "folder share exposing ClientStore state_dir must fail closed"
+            format!("{bad_err:#}").contains("overlaps forbidden host/state directory"),
+            "unexpected forbidden state_dir error: {bad_err:#}"
         );
-        let _ = std::fs::remove_dir_all(&folder_root);
     }
 
     fx.shutdown().await;
